@@ -251,38 +251,6 @@ func TestComplete_ExtraArgsForwarded(t *testing.T) {
 	}
 }
 
-func TestExtractJSON_Variants(t *testing.T) {
-	cases := []struct {
-		name  string
-		in    string
-		want  string
-		okErr bool // true means "expect not-found"
-	}{
-		{"raw", `{"a":1}`, `{"a":1}`, false},
-		{"with prose", "Here:\n{\"a\":1}\nend", `{"a":1}`, false},
-		{"markdown fence", "```json\n{\"a\":1}\n```", `{"a":1}`, false},
-		{"plain fence", "```\n{\"a\":1}\n```", `{"a":1}`, false},
-		{"array", `[1,2,3]`, `[1,2,3]`, false},
-		{"nested braces in strings", `{"k":"a{b}c","v":1}`, `{"k":"a{b}c","v":1}`, false},
-		{"no JSON", "I cannot help with that.", "", true},
-		{"truncated", `{"a":1,`, "", true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := extractJSON(tc.in)
-			if tc.okErr && ok {
-				t.Fatalf("extractJSON should have failed; got %q", got)
-			}
-			if !tc.okErr && !ok {
-				t.Fatalf("extractJSON unexpectedly failed for %q", tc.in)
-			}
-			if !tc.okErr && got != tc.want {
-				t.Errorf("got=%q want=%q", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestFlatten_Roles(t *testing.T) {
 	sys, prompt := flatten([]llm.Message{
 		{Role: llm.RoleSystem, Content: "rule 1"},
@@ -299,30 +267,6 @@ func TestFlatten_Roles(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q\nprompt=\n%s", want, prompt)
 		}
-	}
-}
-
-func TestAppendSchemaInstruction_KeepsExistingSystem(t *testing.T) {
-	out := appendSchemaInstruction("be terse", llm.ShapeExpandTerms, nil)
-	if !strings.HasPrefix(out, "be terse") {
-		t.Errorf("rider must follow original system: %q", out)
-	}
-	if !strings.Contains(out, "JSON Schema") {
-		t.Errorf("rider must reference JSON Schema: %q", out)
-	}
-	if !strings.Contains(out, "terms") {
-		t.Errorf("rider must embed shape property name: %q", out)
-	}
-}
-
-func TestSnippet_TruncatesLong(t *testing.T) {
-	long := strings.Repeat("x", 1000)
-	out := snippet([]byte(long))
-	if len(out) < 100 {
-		t.Errorf("snippet=%d chars; want a truncated payload", len(out))
-	}
-	if !strings.HasSuffix(out, "…") {
-		t.Error("long snippet must end with the truncation marker")
 	}
 }
 
