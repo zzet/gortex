@@ -338,6 +338,9 @@ type Resolver struct {
 	// lock as csharpGlobalByDir above.
 	csharpTypeNodesByName map[string][]*graph.Node
 	csharpAncestorsByType map[string]*csharpAncestors
+	// csharpMemberNamesByType memoises each type's declared member-name
+	// set for the instance-member claims gate. Same lifetime and lock.
+	csharpMemberNamesByType map[string]map[string]struct{}
 
 	// incrementalSkip holds the source-shapes of a single re-resolved file's
 	// out-edges that were already unresolved before the edit; the forward
@@ -1989,6 +1992,7 @@ func (r *Resolver) clearCSharpVisibilityCaches() {
 	r.csharpNSByFile = nil
 	r.csharpTypeNodesByName = nil
 	r.csharpAncestorsByType = nil
+	r.csharpMemberNamesByType = nil
 	r.csharpGlobalDecls = nil
 	r.csharpGlobalStaticDecls = nil
 	r.csharpGlobalStaticByDir = nil
