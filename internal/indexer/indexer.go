@@ -4366,6 +4366,14 @@ func (idx *Indexer) indexFile(
 		if markerBatch.add(graphPath, providersPresent) {
 			idx.flushReparsePendingEnrichment(markerBatch)
 		}
+		// A global-using change re-prices unit-wide dependents even on
+		// this exceptional path — the deferred catch-up re-resolves only
+		// the changed file's own frontier, never the visibility
+		// dependents.
+		if visCaptured && priorVis.globals != freshVis.globals {
+			idx.reresolveCSharpGlobalUsingDependents(
+				[]string{graphPath}, map[string]struct{}{graphPath: {}})
+		}
 	}
 
 	// Update mtime for this file, keyed by mtimeKey (the relKey slash
@@ -5855,6 +5863,24 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// their incoming adjacency. The helper performs one batched node/edge
 	// frontier read for the whole deletion set.
 	deletedDependencyFiles := idx.semanticDependencyFrontierForDeletedFiles(deletedFiles)
+	// Same pre-eviction capture as the single-file eviction API: a deleted
+	// global-usings file (or csproj — it draws the unit boundaries) takes
+	// visibility away from every dependent's extension bind, and this
+	// batched path is the one fsnotify deletes and branch switches ride.
+	var evictedGlobalsFiles []string
+	if len(deletedFiles) > 0 {
+		graphPaths := make([]string, len(deletedFiles))
+		for i, relPath := range deletedFiles {
+			graphPaths[i] = idx.prefixPath(filepath.FromSlash(relPath))
+		}
+		nodesByFile := idx.graph.GetFileNodesByPaths(graphPaths)
+		for _, graphPath := range graphPaths {
+			if csharpVisibilityStampForNodes(nodesByFile[graphPath]).globals != "" ||
+				strings.HasSuffix(strings.ToLower(graphPath), ".csproj") {
+				evictedGlobalsFiles = append(evictedGlobalsFiles, graphPath)
+			}
+		}
+	}
 	sourceStaleFiles, manifestFiles := splitIncrementalContractManifests(idx, staleFiles)
 	markerBatch := &reparsePendingEnrichmentBatch{}
 	if len(markerBatches) > 0 && markerBatches[0] != nil {
@@ -5870,6 +5896,13 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	invalidation.Files = appendUniqueSorted(invalidation.Files, deletedDependencyFiles...)
 	idx.pruneDeletedFileMtimes(deletedFiles)
 	idx.flushReparsePendingEnrichment(markerBatch)
+	if len(evictedGlobalsFiles) > 0 {
+		evicted := make(map[string]struct{}, len(evictedGlobalsFiles))
+		for _, p := range evictedGlobalsFiles {
+			evicted[p] = struct{}{}
+		}
+		idx.reresolveCSharpGlobalUsingDependents(evictedGlobalsFiles, evicted)
+	}
 
 	// Structural and metadata refreshes maintain both the in-memory search
 	// backend and persistent FTS one symbol at a time; deletions remove the
