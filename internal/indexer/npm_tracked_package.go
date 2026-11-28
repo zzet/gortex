@@ -2,10 +2,12 @@ package indexer
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -113,30 +115,40 @@ func (mi *MultiIndexer) loadNpmPackageSnapshotFor(roots, workspaces map[string]s
 	watch := func(file string) { files[file] = npmPackageStamp(file) }
 	packages := map[string][]entry{}
 	repoPackages := map[string]map[string]struct{}{}
-	for prefix, root := range roots {
-		watch(root)
+	h := sha256.New()
+	for _, prefix := range slices.Sorted(maps.Keys(roots)) {
+		root := roots[prefix]
 		watch(filepath.Join(root, "package.json"))
 		watch(filepath.Join(root, "pnpm-workspace.yaml"))
-		rootSrc, _ := readDiskFile(joinPath(root, "package.json"))
+		rootSrc, rootOK := readDiskFile(joinPath(root, "package.json"))
 		workspace := &modules.WorkspaceManifest{Ecosystem: modules.WorkspaceNPM, Patterns: modules.ParsePackageJSONWorkspaces(rootSrc)}
 		if len(workspace.Patterns) == 0 {
 			src, _ := readDiskFile(joinPath(root, "pnpm-workspace.yaml"))
 			workspace.Ecosystem = modules.WorkspacePnpm
 			workspace.Patterns = modules.ParsePnpmWorkspaceYAML(src)
 		}
-		watchNpmWorkspacePaths(root, workspace.Patterns, watch)
+		if len(workspace.Patterns) > 0 {
+			watch(root)
+			watchNpmWorkspacePaths(root, workspace.Patterns, watch)
+		}
 		dirs := []string{"."}
 		for _, member := range modules.ResolveWorkspaceMembers(root, workspace) {
 			dirs = append(dirs, member.Dir)
 		}
+		writeFingerprintString(h, prefix)
+		writeFingerprintString(h, workspaces[prefix])
 		for _, dir := range dirs {
 			if path.IsAbs(dir) || hasDotDotSegment(dir) {
 				continue
 			}
-			src := rootSrc
+			src, ok := rootSrc, rootOK
 			if dir != "." {
-				src, _ = readDiskFile(joinPath(root, joinRel(dir, "package.json")))
+				src, ok = readDiskFile(joinPath(root, joinRel(dir, "package.json")))
 			}
+			writeFingerprintBool(h, true)
+			writeFingerprintString(h, dir)
+			writeFingerprintBool(h, ok)
+			writeFingerprintBytes(h, src)
 			var manifest struct {
 				Name    string          `json:"name"`
 				Exports json.RawMessage `json:"exports"`
@@ -173,6 +185,7 @@ func (mi *MultiIndexer) loadNpmPackageSnapshotFor(roots, workspaces map[string]s
 			}
 			repoPackages[prefix][manifest.Name] = struct{}{}
 		}
+		writeFingerprintBool(h, false)
 	}
 	lookup := func(specifier string) map[string]resolver.NpmPackageTarget {
 		name, sub := splitPackageSpecifier(specifier)
@@ -223,16 +236,25 @@ func (mi *MultiIndexer) loadNpmPackageSnapshotFor(roots, workspaces map[string]s
 		}
 		return targets
 	}
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
 	snap := &npmPackageSnapshot{
-		revision:     revision,
-		roots:        roots,
-		workspaces:   workspaces,
-		files:        files,
-		stampedAt:    stampedAt,
-		lookup:       lookup,
-		repoPackages: repoPackages,
+		revision:       revision,
+		roots:          roots,
+		workspaces:     workspaces,
+		files:          files,
+		stampedAt:      stampedAt,
+		manifestDigest: digest,
+		lookup:         lookup,
+		repoPackages:   repoPackages,
 	}
 	mi.npmPackageCache = snap
+	if prior != nil && prior.revision == snap.revision &&
+		maps.Equal(prior.roots, snap.roots) &&
+		maps.Equal(prior.workspaces, snap.workspaces) &&
+		prior.manifestDigest == snap.manifestDigest {
+		mi.npmRequireChecked.CompareAndSwap(prior, snap)
+	}
 	return snap
 }
 

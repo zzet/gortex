@@ -127,6 +127,16 @@ func jsTSImportCallerFile(e *graph.Edge) string {
 	return e.From
 }
 
+// ExpandJSTSRelativePath joins a relative JS/TS specifier (`./...` or `../...`)
+// against callerFile's directory, returning "" when spec is non-relative or
+// walks above the root.
+func ExpandJSTSRelativePath(callerFile, spec string) string {
+	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
+		return ""
+	}
+	return expandJSTSSpecifier(nil, callerFile, spec)
+}
+
 // expandJSTSSpecifier turns a JS/TS module specifier into a repo-prefixed,
 // extension-stripped file stem, or "" when it is a genuine third-party
 // package. Relative specifiers are joined against the importing file's

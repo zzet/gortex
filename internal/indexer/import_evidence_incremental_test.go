@@ -1198,3 +1198,254 @@ func TestImportEvidence_LocalRequireRenamedDestructuringAndMember(t *testing.T) 
 		persistRefFactsForFilesInGraph(db, "app1", []string{"app1/main.ts"}, nil)
 	})
 }
+
+type npmConsumerScanCountingStore struct {
+	graph.Store
+	lightSeqCalls         int
+	unresolvedScanCalls   int
+	fileNodesByPathsCalls int
+	inEdgeIdentityCalls   int
+}
+
+func (s *npmConsumerScanCountingStore) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
+	s.lightSeqCalls++
+	return graph.EdgesLightSeq(s.Store, kinds...)
+}
+
+func (s *npmConsumerScanCountingStore) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
+	s.unresolvedScanCalls++
+	return s.Store.EdgesWithUnresolvedTarget()
+}
+
+func (s *npmConsumerScanCountingStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph.UnresolvedEdgeScan, error) {
+	if pager, ok := s.Store.(graph.UnresolvedEdgePager); ok {
+		return pager.BeginUnresolvedEdgeScan(ctx)
+	}
+	return graph.UnresolvedEdgeScan{}, nil
+}
+
+func (s *npmConsumerScanCountingStore) ReadUnresolvedEdgePage(ctx context.Context, scan graph.UnresolvedEdgeScan, afterID int64, limit int, byteBudget int) (graph.UnresolvedEdgePage, error) {
+	s.unresolvedScanCalls++
+	if pager, ok := s.Store.(graph.UnresolvedEdgePager); ok {
+		return pager.ReadUnresolvedEdgePage(ctx, scan, afterID, limit, byteBudget)
+	}
+	var edges []*graph.Edge
+	for e := range s.Store.EdgesWithUnresolvedTarget() {
+		edges = append(edges, e)
+	}
+	return graph.UnresolvedEdgePage{Edges: edges, Exhausted: true}, nil
+}
+
+func (s *npmConsumerScanCountingStore) GetFileNodesByPaths(paths []string) map[string][]*graph.Node {
+	s.fileNodesByPathsCalls++
+	return s.Store.GetFileNodesByPaths(paths)
+}
+
+func (s *npmConsumerScanCountingStore) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]graph.EdgeIdentity {
+	s.inEdgeIdentityCalls++
+	return graph.InEdgeIdentitiesByNodeIDs(s.Store, ids)
+}
+
+func (s *npmConsumerScanCountingStore) resetCounts() {
+	s.lightSeqCalls = 0
+	s.unresolvedScanCalls = 0
+	s.fileNodesByPathsCalls = 0
+	s.inEdgeIdentityCalls = 0
+}
+
+func TestNpmConsumerFilesForRepoNonProviderFastPaths(t *testing.T) {
+	openStore := func(t *testing.T, backend string) graph.Store {
+		t.Helper()
+		if backend == "sqlite" {
+			sq, err := store_sqlite.Open(filepath.Join(t.TempDir(), "consumer-fast.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sq.Close()) })
+			return sq
+		}
+		return graph.New()
+	}
+
+	t.Run("Go non-provider skips scans and in-repo JS/TS skips foreign barrel BFS", func(t *testing.T) {
+		for _, backend := range []string{"memory", "sqlite"} {
+			t.Run(backend, func(t *testing.T) {
+				counted := &npmConsumerScanCountingStore{Store: openStore(t, backend)}
+				prov, foreign, goRepo, inRepoTS, inRepoJS := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+
+				writePackageJSON(t, prov, `{"name":"p","exports":"./index.js"}`)
+				writeWorkspaceFile(t, prov, "index.js", "export function foo() { return 42 }\n")
+
+				writePackageJSON(t, foreign, `{"private":true,"dependencies":{"p":"^1"}}`)
+				writeWorkspaceFile(t, foreign, "barrel.js", "export { foo } from 'p'\n")
+
+				writeWorkspaceFile(t, goRepo, "go.mod", "module example.com/g\n\ngo 1.23\n")
+				writeWorkspaceFile(t, goRepo, "main.go", "package main\nfunc main() {}\n")
+
+				// TS consumer with purely in-repo relative + directly-claimed require() (emits no cross-repo EdgeImports).
+				writePackageJSON(t, inRepoTS, `{"private":true,"dependencies":{"p":"^1"}}`)
+				writeWorkspaceFile(t, inRepoTS, "util.ts", "export function localFn() { return 1 }\n")
+				writeWorkspaceFile(t, inRepoTS, "main.ts", "export function run() { const { localFn } = require('./util'); const { foo } = require('p'); return localFn() + foo() }\n")
+
+				// JS consumer tracked before prov so its require('p') EdgeImports stays parked at external::p.
+				writePackageJSON(t, inRepoJS, `{"private":true,"dependencies":{"p":"^1"}}`)
+				writeWorkspaceFile(t, inRepoJS, "util.js", "export function localFn() { return 1 }\n")
+				writeWorkspaceFile(t, inRepoJS, "main.js", "export function run() { const { localFn } = require('./util'); const { foo } = require('p'); return localFn() + foo() }\n")
+
+				reg := newTestRegistry()
+				reg.Register(languages.NewJavaScriptExtractor())
+				reg.Register(languages.NewTypeScriptExtractor())
+				reg.Register(languages.NewGoExtractor())
+				mi := NewMultiIndexer(counted, reg, search.NewNull(), newTestConfigManager(t), zap.NewNop())
+				t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+
+				// Track inrepoJS first while prov is absent so its EdgeImports stays external::p.
+				_, err := mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "inrepoJS", Path: inRepoJS, Workspace: "ws"})
+				require.NoError(t, err)
+				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "prov", Path: prov, Workspace: "ws"})
+				require.NoError(t, err)
+				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "foreign", Path: foreign, Workspace: "ws"})
+				require.NoError(t, err)
+				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "gorepo", Path: goRepo, Workspace: "ws"})
+				require.NoError(t, err)
+				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "inrepoTS", Path: inRepoTS, Workspace: "ws"})
+				require.NoError(t, err)
+
+				// (a) Non-provider Go repo exits immediately without EdgesLightSeq or ReadUnresolvedEdgePage.
+				counted.resetCounts()
+				require.Empty(t, mi.npmConsumerFilesForRepo("gorepo"))
+				require.Zero(t, counted.lightSeqCalls, "non-provider Go repo must skip EdgesLightSeq")
+				require.Zero(t, counted.unresolvedScanCalls, "non-provider Go repo must skip unresolved require scan")
+				require.Zero(t, counted.fileNodesByPathsCalls, "non-provider Go repo must skip barrel BFS")
+				require.Zero(t, counted.inEdgeIdentityCalls, "non-provider Go repo must skip barrel BFS")
+
+				// (b) Non-provider JS/TS repo with purely in-repo relative + directly-claimed require()
+				// (plus stub dep:: EdgeImports) skips foreign-repo barrel BFS even when foreign/barrel.js
+				// re-exports tracked package p.
+				counted.AddBatch(nil, []*graph.Edge{
+					{
+						From: "inrepoTS/main.ts", To: "dep::@scope/third-party",
+						Kind: graph.EdgeImports, FilePath: "inrepoTS/main.ts", Line: 98,
+					},
+					{
+						From: "inrepoTS/main.ts::run", To: graph.UnresolvedMarker + "foo",
+						Kind: graph.EdgeCalls, FilePath: "inrepoTS/main.ts", Line: 99,
+						Meta: map[string]any{
+							graph.JSLexicalBindingMeta:      graph.JSLexicalRequire,
+							graph.JSLexicalRequireSpecMeta:  "p",
+							graph.JSLexicalRequireLocalMeta: "foo",
+						},
+					},
+					{
+						From: "inrepoTS/main.ts::run", To: graph.UnresolvedMarker + "localFn",
+						Kind: graph.EdgeCalls, FilePath: "inrepoTS/main.ts", Line: 100,
+						Meta: map[string]any{
+							graph.JSLexicalBindingMeta:      graph.JSLexicalRequire,
+							graph.JSLexicalRequireSpecMeta:  "./util",
+							graph.JSLexicalRequireLocalMeta: "localFn",
+						},
+					},
+				})
+				counted.resetCounts()
+				got := mi.npmConsumerFilesForRepo("inrepoTS")
+				require.Equal(t, []string{"inrepoTS/main.ts"}, got)
+				require.Zero(t, counted.fileNodesByPathsCalls, "purely in-repo/direct-claim TS repo must skip foreign barrel BFS")
+				require.Zero(t, counted.inEdgeIdentityCalls, "purely in-repo/direct-claim TS repo must skip foreign barrel BFS")
+
+				// Verify inrepoJS also resolves directly via TrackRepoCtx(prov) without breaking JS consumers.
+				var jsFound *graph.Edge
+				for _, e := range counted.GetOutEdges("inrepoJS/main.js::run") {
+					if e != nil && e.Kind == graph.EdgeCalls && e.To == "prov/index.js::foo" {
+						jsFound = e
+						break
+					}
+				}
+				require.NotNil(t, jsFound, "inrepoJS require('p') must bind when prov is tracked")
+			})
+		}
+	})
+
+	t.Run("unnamed non-provider local barrel -> foreign unnamed barrel -> provider resolves cleanly when app tracked last", func(t *testing.T) {
+		for _, backend := range []string{"memory", "sqlite"} {
+			t.Run(backend, func(t *testing.T) {
+				g := openStore(t, backend)
+				prov, shared, app := t.TempDir(), t.TempDir(), t.TempDir()
+
+				writePackageJSON(t, prov, `{"name":"p","exports":"./index.js"}`)
+				writeWorkspaceFile(t, prov, "index.js", "export function foo() { return 42 }\n")
+
+				// shared is an unnamed non-provider repo re-exporting from tracked package p.
+				writePackageJSON(t, shared, `{"private":true,"dependencies":{"p":"^1"}}`)
+				writeWorkspaceFile(t, shared, "barrel.js", "export { foo } from 'p'\n")
+
+				// app is an unnamed non-provider repo whose local barrel re-exports from shared/barrel.js.
+				writePackageJSON(t, app, `{"private":true}`)
+				writeWorkspaceFile(t, app, "local_barrel.js", "export { foo } from '../shared/barrel'\n")
+				writeWorkspaceFile(t, app, "main.js", "export function run() { const { foo } = require('./local_barrel'); return foo() }\n")
+
+				reg := newTestRegistry()
+				reg.Register(languages.NewJavaScriptExtractor())
+				reg.Register(languages.NewTypeScriptExtractor())
+				mi := NewMultiIndexer(g, reg, search.NewNull(), newTestConfigManager(t), zap.NewNop())
+				t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+
+				_, err := mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "prov", Path: prov, Workspace: "ws"})
+				require.NoError(t, err)
+				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "shared", Path: shared, Workspace: "ws"})
+				require.NoError(t, err)
+				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "app", Path: app, Workspace: "ws"})
+				require.NoError(t, err)
+
+				if backend == "sqlite" {
+					// On SQLite, single-repo TrackRepoCtx resolves app in an isolated
+					// shadow graph where ../shared/barrel cannot see shared/barrel.js;
+					// link app/local_barrel.js -> shared/barrel.js::foo (as cross-repo
+					// resolution produces) and verify npmConsumerFilesForRepo("app")
+					// buffers & merges foreignBarrels order-independently and resolves
+					// app/main.js::run cleanly via runCrossRepoResolveFiles.
+					var reindex []graph.EdgeReindex
+					for _, from := range []string{"app/local_barrel.js", "app/local_barrel.js::foo"} {
+						for _, e := range g.GetOutEdges(from) {
+							if e != nil && e.Kind == graph.EdgeReExports {
+								oldTo := e.To
+								e.To = "shared/barrel.js::foo"
+								e.CrossRepo = true
+								reindex = append(reindex, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+							}
+						}
+					}
+					require.NotEmpty(t, reindex)
+					g.ReindexEdges(reindex)
+					consumers := mi.npmConsumerFilesForRepo("app")
+					require.Contains(t, consumers, "app/local_barrel.js")
+					require.Contains(t, consumers, "app/main.js")
+					mi.runCrossRepoResolveFiles(consumers)
+				}
+
+				var found *graph.Edge
+				for _, e := range g.GetOutEdges("app/main.js::run") {
+					if e != nil && e.Kind == graph.EdgeCalls && e.To == "prov/index.js::foo" {
+						found = e
+						break
+					}
+				}
+				require.NotNil(t, found, "app/main.js::run must resolve through app/local_barrel.js -> shared/barrel.js -> prov/index.js::foo")
+				require.True(t, found.CrossRepo)
+				require.Equal(t, "p", found.Meta[resolver.NpmImportSpecifierMeta])
+
+				// Also verify npmConsumerFilesForRepo("app") triggers foreign barrel discovery
+				// on both backends when an unresolved local_barrel require edge exists in app.
+				g.AddEdge(&graph.Edge{
+					From: "app/main.js::run", To: graph.UnresolvedMarker + "foo",
+					Kind: graph.EdgeCalls, FilePath: "app/main.js", Line: 99,
+					Meta: map[string]any{
+						graph.JSLexicalBindingMeta:      graph.JSLexicalRequire,
+						graph.JSLexicalRequireSpecMeta:  "./local_barrel",
+						graph.JSLexicalRequireLocalMeta: "foo",
+					},
+				})
+				consumers := mi.npmConsumerFilesForRepo("app")
+				require.Contains(t, consumers, "app/local_barrel.js")
+				require.Contains(t, consumers, "app/main.js")
+			})
+		}
+	})
+}

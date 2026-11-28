@@ -33,12 +33,14 @@ func edgeCallerFile(g graph.Store, edge *graph.Edge) string {
 	return jstsNodeFilePath(edge.From)
 }
 
+var jstsNpmExtensions = []string{
+	"js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "vue", "svelte", "astro",
+}
+
 // Park only npm-linked incoming imports and their calls before replacing or
 // removing a provider. Other references keep their existing eviction rules.
 func restubTrackedNpmRepoIncoming(g graph.Store, repo string) {
-	if repo == "" || len(graph.ReadRepoFilePaths(g, repo, "", nil, []string{
-		"js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "vue", "svelte", "astro",
-	})) == 0 {
+	if repo == "" || len(graph.ReadRepoFilePaths(g, repo, "", nil, jstsNpmExtensions)) == 0 {
 		return
 	}
 	var ids []string
@@ -352,6 +354,9 @@ func (mi *MultiIndexer) npmConsumerFilesForRepoContext(ctx context.Context, repo
 	lookup := snap.lookup
 	declaredByRepo := snap.repoPackages[repo]
 	isProvider := len(declaredByRepo) > 0
+	if !isProvider && len(graph.ReadRepoFilePaths(mi.graph, repo, "", nil, jstsNpmExtensions)) == 0 {
+		return nil
+	}
 	var competingProviderRepos map[string]bool
 	if isProvider {
 		for pkgName := range declaredByRepo {
@@ -402,6 +407,14 @@ func (mi *MultiIndexer) npmConsumerFilesForRepoContext(ctx context.Context, repo
 		}
 		return false
 	}
+	needForeignBarrels := false
+	isInRepoRelative := func(callerFile, spec string) bool {
+		if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
+			return false
+		}
+		stem := resolver.ExpandJSTSRelativePath(callerFile, spec)
+		return stem != "" && graph.RepoPrefixOfID(stem) == repo
+	}
 	var resolvedImportSites []graph.EdgeSite
 	importSiteSeen := make(map[graph.EdgeSite]struct{})
 	for edge := range graph.EdgesLightSeq(mi.graph, graph.EdgeImports) {
@@ -413,13 +426,25 @@ func (mi *MultiIndexer) npmConsumerFilesForRepoContext(ctx context.Context, repo
 			checkSpec(spec, edge.From)
 			continue
 		}
-		if isProvider && edge.CrossRepo && isJSTSNpmPath(edge.From) {
-			targetRepo := graph.RepoPrefixOfID(edge.To)
-			if targetRepo == repo || competingProviderRepos[targetRepo] {
-				site := graph.EdgeSite{From: edge.From, Line: edge.Line, Kind: graph.EdgeImports}
-				if _, dup := importSiteSeen[site]; !dup {
-					importSiteSeen[site] = struct{}{}
-					resolvedImportSites = append(resolvedImportSites, site)
+		if isProvider {
+			if edge.CrossRepo && isJSTSNpmPath(edge.From) {
+				targetRepo := graph.RepoPrefixOfID(edge.To)
+				if targetRepo == repo || competingProviderRepos[targetRepo] {
+					site := graph.EdgeSite{From: edge.From, Line: edge.Line, Kind: graph.EdgeImports}
+					if _, dup := importSiteSeen[site]; !dup {
+						importSiteSeen[site] = struct{}{}
+						resolvedImportSites = append(resolvedImportSites, site)
+					}
+				}
+			}
+			continue
+		}
+		if !needForeignBarrels && graph.RepoPrefixOfID(edge.From) == repo {
+			if edge.CrossRepo {
+				needForeignBarrels = true
+			} else if !graph.IsUnresolvedTarget(edge.To) && !strings.HasPrefix(edge.To, "dep::") && !graph.IsStub(edge.To) {
+				if targetRepo := graph.RepoPrefixOfID(edge.To); targetRepo != "" && targetRepo != repo {
+					needForeignBarrels = true
 				}
 			}
 		}
@@ -488,6 +513,20 @@ func (mi *MultiIndexer) npmConsumerFilesForRepoContext(ctx context.Context, repo
 	if !isProvider {
 		for edge := range unresolvedRequireCalls(ctx, mi.graph, repo, mi.logger) {
 			repoReqEdges = append(repoReqEdges, edge)
+			if !needForeignBarrels {
+				spec, _ := edge.Meta[graph.JSLexicalRequireSpecMeta].(string)
+				mod, _, _ := strings.Cut(spec, "::")
+				if mod == "" || edge.FilePath == "" {
+					continue
+				}
+				if strings.HasPrefix(mod, "./") || strings.HasPrefix(mod, "../") {
+					if !isInRepoRelative(edge.FilePath, mod) {
+						needForeignBarrels = true
+					}
+				} else if len(lookupCached(mod)) == 0 {
+					needForeignBarrels = true
+				}
+			}
 		}
 	}
 
@@ -499,6 +538,14 @@ func (mi *MultiIndexer) npmConsumerFilesForRepoContext(ctx context.Context, repo
 	}
 	npmBarrels := make(map[string]struct{})
 	var trackedExtReExports []trackedExtReExport
+	var foreignBarrels map[string]struct{}
+	var foreignExtReExports []trackedExtReExport
+	addForeignBarrel := func(file string) {
+		if foreignBarrels == nil {
+			foreignBarrels = make(map[string]struct{})
+		}
+		foreignBarrels[file] = struct{}{}
+	}
 	for edge := range graph.EdgesLightSeq(mi.graph, graph.EdgeReExports) {
 		ownerFile := edge.FilePath
 		if ownerFile == "" {
@@ -525,8 +572,17 @@ func (mi *MultiIndexer) npmConsumerFilesForRepoContext(ctx context.Context, repo
 					npmBarrels[ownerFile] = struct{}{}
 					files[ownerFile] = struct{}{}
 				}
-			} else if len(repoReqEdges) > 0 && len(snap.repoPackages[targetRepo]) > 0 {
-				npmBarrels[ownerFile] = struct{}{}
+			} else {
+				if ownerInRepo && (edge.CrossRepo || (targetRepo != "" && targetRepo != repo)) {
+					needForeignBarrels = true
+				}
+				if len(repoReqEdges) > 0 && len(snap.repoPackages[targetRepo]) > 0 {
+					if ownerInRepo {
+						npmBarrels[ownerFile] = struct{}{}
+					} else {
+						addForeignBarrel(ownerFile)
+					}
+				}
 			}
 			continue
 		}
@@ -541,15 +597,29 @@ func (mi *MultiIndexer) npmConsumerFilesForRepoContext(ctx context.Context, repo
 				seeded = true
 			}
 		} else if len(repoReqEdges) > 0 && len(lookupCached(spec)) > 0 {
-			npmBarrels[ownerFile] = struct{}{}
+			addForeignBarrel(ownerFile)
 			seeded = true
 		}
+		if !isProvider && ownerInRepo && !seeded && !isInRepoRelative(ownerFile, spec) {
+			needForeignBarrels = true
+		}
 		if !seeded && len(lookupCached(spec)) > 0 {
-			trackedExtReExports = append(trackedExtReExports, trackedExtReExport{
+			ext := trackedExtReExport{
 				ownerFile: ownerFile,
 				spec:      spec,
-			})
+			}
+			if isProvider || ownerInRepo {
+				trackedExtReExports = append(trackedExtReExports, ext)
+			} else {
+				foreignExtReExports = append(foreignExtReExports, ext)
+			}
 		}
+	}
+	if !isProvider && needForeignBarrels {
+		for f := range foreignBarrels {
+			npmBarrels[f] = struct{}{}
+		}
+		trackedExtReExports = append(trackedExtReExports, foreignExtReExports...)
 	}
 
 	var transitiveNpmBarrels map[string]struct{}
