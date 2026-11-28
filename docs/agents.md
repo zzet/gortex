@@ -2,7 +2,7 @@
 
 `gortex install` (once per machine) and `gortex init` (once per repo)
 auto-configure Gortex for every AI coding assistant detected on your
-machine. 20 adapters ship today.
+machine. 21 adapters ship today.
 
 - `gortex install` writes user-level machinery: `~/.claude.json` MCP,
   `~/.claude/skills/gortex-*`, `~/.claude/commands/gortex-*.md`,
@@ -43,6 +43,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `kilocode`      | `mcp_settings.json` + `.kilocode/mcp.json`, `.kilocoderules` communities block                  | both       | https://kilo.ai/docs/features/mcp/using-mcp-in-kilo-code            |
 | `kimi`          | `.kimi-code/mcp.json` (project) or `~/.kimi-code/mcp.json` + `~/.kimi-code/config.toml` (`UserPromptSubmit` / `PreToolUse` / `Stop` / `SubagentStart` hooks) | both       | https://www.kimi.com/code/docs/en/kimi-code-cli/customization/hooks.html |
 | `kiro`          | `.kiro/settings/mcp.json` + steering/hooks or user-level                                        | both       | https://kiro.dev/docs/mcp/configuration                             |
+| `muse`          | `.mcp.json` (project) or `~/.config/muse/settings.json`, repo `AGENTS.md` block, repo/global `gortex-*` skills | both       | https://meta-models.github.io/muse-code-sdk/next/guides/extend/mcp-servers/ |
 | `oh-my-pi`      | `.omp/mcp.json`                                                                                 | project    | https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md   |
 | `opencode`      | `opencode.json` (or existing `opencode.jsonc`) and `~/.config/opencode/opencode.json` MCP stanzas, `AGENTS.md` communities block, repo `.opencode/skills/gortex-*`, `~/.config/opencode/skills/gortex-*`, `~/.config/opencode/commands/gortex-*.md`, `~/.config/opencode/plugin/gortex.js` | both       | https://opencode.ai/docs/mcp                                        |
 | `openclaw`      | `~/.openclaw/openclaw.json` (`mcp.servers.gortex`)                                              | user       | https://docs.openclaw.ai/cli/mcp                                    |
@@ -540,6 +541,25 @@ init`; `~/.kiro/settings/mcp.json` via `gortex install` (steering
 and hooks are project-scoped in Kiro's runtime so they stay per-repo).
 The MCP entry carries `autoApprove` and explicit `disabled: false`
 keys Kiro's UI expects.
+
+### muse
+
+Muse Code (Meta's terminal coding agent) keeps MCP servers under the
+`mcpServers` key: `.mcp.json` at the repo root (project, via
+`gortex init` — the same file the Claude Code adapter owns, so the
+two converge on one `gortex` entry) or `settings.json` inside
+`$XDG_CONFIG_HOME/muse` (default `~/.config/muse`, user, via
+`gortex install`). The entry carries the stdio `type` discriminator
+Muse requires; a Gortex-authored stanza that lacks it is healed in
+place, and a user-owned `gortex` entry is never touched. `gortex
+init` also merges the communities routing block into the repo's
+`AGENTS.md` (what `muse init` scaffolds) and writes generated
+per-community skills to `.agents/skills/gortex-*`; `gortex install`
+writes the codebase-agnostic curated pack to
+`~/.config/muse/skills/gortex-*`. Lifecycle hooks and a user-level
+rule block are not installed yet — Muse's hook surface is managed
+outside the config file here — so the first version is MCP +
+routing + skills.
 
 ### opencode
 
