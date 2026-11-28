@@ -18,6 +18,21 @@ func jstsNodeFilePath(id string) string {
 	return before
 }
 
+func edgeCallerFile(g graph.Store, edge *graph.Edge) string {
+	if edge == nil {
+		return ""
+	}
+	if edge.FilePath != "" {
+		return edge.FilePath
+	}
+	if g != nil && edge.From != "" {
+		if src := g.GetNode(edge.From); src != nil && src.FilePath != "" {
+			return src.FilePath
+		}
+	}
+	return jstsNodeFilePath(edge.From)
+}
+
 // Park only npm-linked incoming imports and their calls before replacing or
 // removing a provider. Other references keep their existing eviction rules.
 func restubTrackedNpmRepoIncoming(g graph.Store, repo string) {
@@ -137,7 +152,10 @@ func restubTrackedNpmRepoIncoming(g graph.Store, repo string) {
 			}
 			sort.Strings(targets)
 			incoming := g.GetInEdgesByNodeIDs(targets)
-			evicted := make(map[string]struct{})
+			evicted := make(map[string]struct{}, len(targets))
+			for _, target := range targets {
+				evicted[target] = struct{}{}
+			}
 			for _, edges := range incoming {
 				for _, edge := range edges {
 					if edge != nil && graph.RepoPrefixOfID(edge.From) == repo {
@@ -163,8 +181,8 @@ func restubTrackedNpmRepoIncoming(g graph.Store, repo string) {
 }
 
 func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{}, incoming map[string][]*graph.Edge) []string {
-	var consumerFiles []string
-	consumers := make(map[string]map[string]string)
+	var consumerSet map[string]struct{}
+	var consumers map[string]map[string]string
 	var batch []graph.EdgeReindex
 	for _, edges := range incoming {
 		for _, edge := range edges {
@@ -175,11 +193,19 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 			if _, sourceEvicted := evicted[edge.From]; spec == "" || sourceEvicted {
 				continue
 			}
-			consumerFiles = appendUniqueSorted(consumerFiles, edge.From)
+			if edge.From != "" {
+				if consumerSet == nil {
+					consumerSet = make(map[string]struct{})
+				}
+				consumerSet[edge.From] = struct{}{}
+			}
 			oldTo := edge.To
 			if _, name, symbol := strings.Cut(oldTo, "::"); symbol {
 				if alias, _ := edge.Meta["import_alias"].(string); alias != "" {
 					name = alias
+				}
+				if consumers == nil {
+					consumers = make(map[string]map[string]string)
 				}
 				if consumers[oldTo] == nil {
 					consumers[oldTo] = make(map[string]string)
@@ -195,7 +221,7 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 		}
 	}
 	var obsolete []*graph.Edge
-	restubbed := make(map[graph.EdgeIdentity]struct{})
+	var restubbed map[graph.EdgeIdentity]struct{}
 	resetNpmCall := func(edge *graph.Edge, name string) {
 		delete(edge.Meta, resolver.NpmImportSpecifierMeta)
 		delete(edge.Meta, "resolution")
@@ -218,14 +244,19 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 			if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
 				continue
 			}
-			name, imported := files[edge.FilePath]
+			name, imported := files[edgeCallerFile(g, edge)]
 			if !imported {
 				continue
 			}
+			if restubbed == nil {
+				restubbed = make(map[graph.EdgeIdentity]struct{})
+			}
 			restubbed[graph.EdgeIdentityFor(edge)] = struct{}{}
-			parallel := *edge
-			parallel.Kind = graph.EdgeCrossRepoCalls
-			obsolete = append(obsolete, &parallel)
+			if _, targetEvicted := evicted[target]; !targetEvicted {
+				parallel := *edge
+				parallel.Kind = graph.EdgeCrossRepoCalls
+				obsolete = append(obsolete, &parallel)
+			}
 			// Preserve restub provenance for ES-import calls so unchanged
 			// consumer files do not enter receipt.UnresolvedFiles on provider save.
 			graph.StashRestubProvenance(edge)
@@ -258,13 +289,21 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 					continue
 				}
 			}
-			restubbed[id] = struct{}{}
-			if edge.FilePath != "" {
-				consumerFiles = appendUniqueSorted(consumerFiles, edge.FilePath)
+			if restubbed == nil {
+				restubbed = make(map[graph.EdgeIdentity]struct{})
 			}
-			parallel := *edge
-			parallel.Kind = graph.EdgeCrossRepoCalls
-			obsolete = append(obsolete, &parallel)
+			restubbed[id] = struct{}{}
+			if callerFile := edgeCallerFile(g, edge); callerFile != "" {
+				if consumerSet == nil {
+					consumerSet = make(map[string]struct{})
+				}
+				consumerSet[callerFile] = struct{}{}
+			}
+			if _, targetEvicted := evicted[target]; !targetEvicted {
+				parallel := *edge
+				parallel.Kind = graph.EdgeCrossRepoCalls
+				obsolete = append(obsolete, &parallel)
+			}
 			resetNpmCall(edge, name)
 			batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: target})
 		}
@@ -276,7 +315,10 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 	if len(batch) > 0 {
 		g.ReindexEdges(batch)
 	}
-	return consumerFiles
+	if len(consumerSet) == 0 {
+		return nil
+	}
+	return sortedStringKeys(consumerSet)
 }
 
 func isJSTSNpmPath(path string) bool {

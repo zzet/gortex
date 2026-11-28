@@ -156,7 +156,12 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsScoped(ctx context.Context,
 }
 
 func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, edges iter.Seq[*graph.Edge], scopedEdges []*graph.Edge, scoped bool, stats *CrossRepoStats) ([]*graph.Edge, error) {
-	defer cr.clearRequireCache()
+	mutated := false
+	defer func() {
+		if mutated {
+			cr.clearRequireCache()
+		}
+	}()
 	if cr.npmPackages == nil {
 		return nil, ctx.Err()
 	}
@@ -228,6 +233,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			}
 		}
 		if len(batch) > 0 {
+			mutated = true
 			cr.graph.ReindexEdges(batch)
 			changed := cr.restubCallsForChangedNpmImports(batch, alreadyRestubbed)
 			if scoped {
@@ -240,9 +246,15 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 	// or ambiguity restub them before the pending call pass. Scoped passes only
 	// inspect in-scope edges so unrelated consumers are never orphaned.
 	if scoped {
-		restubbed = append(restubbed, cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)...)
+		stale := cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)
+		if len(stale) > 0 {
+			mutated = true
+			restubbed = append(restubbed, stale...)
+		}
 	} else {
-		cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		if cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo) {
+			mutated = true
+		}
 	}
 	return restubbed, ctx.Err()
 }
@@ -417,9 +429,9 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsScoped(
 // require() calls graph-wide in bounded pages, flushing each page
 // (RemoveEdgesExact + ReindexEdges) before checking cancellation for the next
 // page so cancellation never leaves mutated live edges un-reindexed.
-func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Context, memo *npmImportMemo) {
+func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Context, memo *npmImportMemo) bool {
 	if cr.npmPackages == nil {
-		return
+		return false
 	}
 	var targetRepos []string
 	var done func()
@@ -430,7 +442,23 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 		if done != nil && ctx.Err() == nil {
 			done()
 		}
-		return
+		return false
+	}
+	var targetRepoSet map[string]struct{}
+	if len(targetRepos) > 8 {
+		canUseSet := true
+		for _, repo := range targetRepos {
+			if repo == "" || strings.ContainsRune(repo, '/') {
+				canUseSet = false
+				break
+			}
+		}
+		if canUseSet {
+			targetRepoSet = make(map[string]struct{}, len(targetRepos))
+			for _, repo := range targetRepos {
+				targetRepoSet[repo] = struct{}{}
+			}
+		}
 	}
 	var lightSeq iter.Seq[*graph.Edge]
 	var lightErr func() error
@@ -443,12 +471,19 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 	siteSeen := make(map[graph.EdgeSite]struct{})
 	for e := range lightSeq {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if e == nil || (e.Origin != graph.OriginASTResolved && e.Origin != graph.OriginLSPResolved) {
 			continue
 		}
-		if !isJSTSPath(e.FilePath) || (targetRepos != nil && !idInRepos(e.To, targetRepos)) {
+		if !isJSTSPath(e.FilePath) {
+			continue
+		}
+		if targetRepoSet != nil {
+			if _, ok := targetRepoSet[graph.RepoPrefixOfID(e.To)]; !ok {
+				continue
+			}
+		} else if targetRepos != nil && !idInRepos(e.To, targetRepos) {
 			continue
 		}
 		site := graph.EdgeSite{From: e.From, Line: e.Line, Kind: graph.EdgeCalls}
@@ -463,14 +498,15 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 			if cr.logger != nil {
 				cr.logger.Debug("cross-repo resolve: require re-check aborted", zap.Error(err))
 			}
-			return
+			return false
 		}
 	}
 	checkedCandidates, hasCheckedCandidates := cr.graph.(graph.CheckedEdgeCandidateLookup)
 	seen := make(map[graph.EdgeIdentity]struct{})
+	mutated := false
 	for start := 0; start < len(sites); start += resolvePendingPageRows {
 		if ctx.Err() != nil {
-			return
+			return mutated
 		}
 		page := sites[start:min(start+resolvePendingPageRows, len(sites))]
 		var full graph.EdgeCandidateSet
@@ -481,7 +517,7 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 				if cr.logger != nil {
 					cr.logger.Debug("cross-repo resolve: require re-check aborted", zap.Error(err))
 				}
-				return
+				return mutated
 			}
 		} else {
 			full = cr.graph.GetEdgeCandidates(nil, page)
@@ -511,6 +547,10 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 				addWarm(call.From)
 				addWarm(call.To)
 				addWarm(call.FilePath)
+				if targetFile, _, ok := strings.Cut(call.To, "::"); ok {
+					targetFile, _, _ = strings.Cut(targetFile, "#")
+					addWarm(targetFile)
+				}
 			}
 		}
 		if len(warmIDs) > 0 {
@@ -544,6 +584,7 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 			}
 		}
 		if len(batch) > 0 {
+			mutated = true
 			graph.RemoveEdgesExact(cr.graph, obsolete)
 			cr.graph.ReindexEdges(batch)
 		}
@@ -551,12 +592,13 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 	if done != nil && ctx.Err() == nil {
 		done()
 	}
+	return mutated
 }
 
-// idInRepos reports whether id belongs to one of repos.
+// idInRepos reports whether id belongs to one of repos without allocating.
 func idInRepos(id string, repos []string) bool {
 	for _, repo := range repos {
-		if strings.HasPrefix(id, repo+"/") {
+		if len(id) > len(repo) && id[len(repo)] == '/' && strings.HasPrefix(id, repo) {
 			return true
 		}
 	}

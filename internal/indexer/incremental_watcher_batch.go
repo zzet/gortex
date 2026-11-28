@@ -630,6 +630,43 @@ func filterSameRepoPaths(repoPrefix string, paths []string) []string {
 	return appendUniqueSorted(nil, out...)
 }
 
+func excludeForeignPaths(repoPrefix string, paths []string, foreignGroups ...[]string) []string {
+	if repoPrefix == "" || len(paths) == 0 {
+		return paths
+	}
+	var foreignSet map[string]struct{}
+	for _, group := range foreignGroups {
+		for _, f := range group {
+			if f != "" && graph.RepoPrefixOfID(f) != repoPrefix {
+				if foreignSet == nil {
+					foreignSet = make(map[string]struct{})
+				}
+				foreignSet[f] = struct{}{}
+			}
+		}
+	}
+	if len(foreignSet) == 0 {
+		return paths
+	}
+	var out []string
+	for i, p := range paths {
+		if _, drop := foreignSet[p]; drop {
+			if out == nil {
+				out = make([]string, 0, len(paths)-1)
+				out = append(out, paths[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, p)
+		}
+	}
+	if out == nil {
+		return paths
+	}
+	return out
+}
+
 func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	repoPrefix string,
 	result *IndexResult,
@@ -643,29 +680,44 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	if result == nil || result.DeletedFileCount > 0 {
 		batch.dropDeferredPriorBindings()
 	}
-	crossRepoFiles := appendUniqueSorted(nil, files...)
+	var crossRepoFiles []string
+	if len(files) > 0 {
+		crossRepoFiles = appendUniqueSorted(crossRepoFiles, files...)
+	}
 	var sameRepoRenamed, foreignRepoRenamed []string
 	if batch != nil {
-		crossRepoFiles = appendUniqueSorted(crossRepoFiles, batch.npmConsumerFiles...)
-		crossRepoFiles = appendUniqueSorted(crossRepoFiles, batch.renamedRequireCallers...)
-		for _, f := range batch.renamedRequireCallers {
-			if f == "" {
-				continue
+		if len(batch.npmConsumerFiles) > 0 {
+			crossRepoFiles = appendUniqueSorted(crossRepoFiles, batch.npmConsumerFiles...)
+		}
+		if len(batch.renamedRequireCallers) > 0 {
+			crossRepoFiles = appendUniqueSorted(crossRepoFiles, batch.renamedRequireCallers...)
+			for _, f := range batch.renamedRequireCallers {
+				if f == "" {
+					continue
+				}
+				if repoPrefix == "" || graph.RepoPrefixOfID(f) == repoPrefix {
+					sameRepoRenamed = append(sameRepoRenamed, f)
+				} else {
+					foreignRepoRenamed = append(foreignRepoRenamed, f)
+				}
 			}
-			if repoPrefix == "" || graph.RepoPrefixOfID(f) == repoPrefix {
-				sameRepoRenamed = append(sameRepoRenamed, f)
-			} else {
-				foreignRepoRenamed = append(foreignRepoRenamed, f)
+			if len(sameRepoRenamed) > 0 {
+				sameRepoRenamed = appendUniqueSorted(nil, sameRepoRenamed...)
+			}
+			if len(foreignRepoRenamed) > 0 {
+				foreignRepoRenamed = appendUniqueSorted(nil, foreignRepoRenamed...)
 			}
 		}
-		sameRepoRenamed = appendUniqueSorted(nil, sameRepoRenamed...)
-		foreignRepoRenamed = appendUniqueSorted(nil, foreignRepoRenamed...)
 	}
-	if result != nil {
+	if result != nil && len(result.DerivedInvalidation.Files) > 0 {
 		crossRepoFiles = appendUniqueSorted(crossRepoFiles, result.DerivedInvalidation.Files...)
 	}
-	if repoPrefix != "" && len(files) > 0 {
-		files = filterSameRepoPaths(repoPrefix, files)
+	var foreignAffected []string
+	if batch != nil && repoPrefix != "" {
+		if len(files) > 0 {
+			files = excludeForeignPaths(repoPrefix, files, batch.npmConsumerFiles, batch.renamedRequireCallers)
+		}
+		foreignAffected = batch.takeForeignDeferredAffected(repoPrefix, batch.npmConsumerFiles, batch.renamedRequireCallers)
 	}
 	if !fallbackWholeRepo && len(sameRepoRenamed) > 0 {
 		files = appendUniqueSorted(files, sameRepoRenamed...)
@@ -684,7 +736,9 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			stats := mi.runMasterResolveFilesObserved(frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver())
 			idx.observePointRebind(batch, stats)
 		})
-		crossRepoFiles = appendUniqueSorted(crossRepoFiles, resolvedFiles...)
+		if len(resolvedFiles) > 0 {
+			crossRepoFiles = appendUniqueSorted(crossRepoFiles, resolvedFiles...)
+		}
 	} else if needed && len(files) > 0 {
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
 		mi.runMasterResolveFilesObserved(files, false, nil, batch.publicationStamps().mutationResolveMutexObserver())
@@ -702,12 +756,14 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		// second graph-wide dataflow or durable-fact scan.
 		if idx != nil && (result != nil || len(sameRepoRenamed) > 0) {
 			var known []string
-			if result != nil {
+			if result != nil && len(result.DerivedInvalidation.Files) > 0 {
 				known = appendUniqueSorted(known, result.DerivedInvalidation.Files...)
 			}
-			known = appendUniqueSorted(known, sameRepoRenamed...)
-			crossRepoFiles = appendUniqueSorted(crossRepoFiles, known...)
+			if len(sameRepoRenamed) > 0 {
+				known = appendUniqueSorted(known, sameRepoRenamed...)
+			}
 			if len(known) > 0 {
+				crossRepoFiles = appendUniqueSorted(crossRepoFiles, known...)
 				idx.observeIncrementalCatchup("dataflow", known)
 				idx.materializeDataflowParamsForFiles(known)
 				idx.observeIncrementalCatchup("ref_facts", known)
@@ -730,7 +786,9 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		} else {
 			semanticFiles = idx.runIncrementalWatcherSemantic(result.DerivedInvalidation.Files)
 		}
-		crossRepoFiles = appendUniqueSorted(crossRepoFiles, semanticFiles...)
+		if len(semanticFiles) > 0 {
+			crossRepoFiles = appendUniqueSorted(crossRepoFiles, semanticFiles...)
+		}
 	}
 	if needed || len(semanticFiles) > 0 || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0)) {
 		if idx != nil {
@@ -744,10 +802,29 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			mi.runCrossRepoResolve(false)
 		}
 		cross.end()
+		var foreignPostCrossRepo []string
 		if len(foreignRepoRenamed) > 0 {
+			foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignRepoRenamed...)
+		}
+		if len(foreignAffected) > 0 {
+			foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignAffected...)
+		}
+		if batch != nil && result != nil && result.DeletedFileCount > 0 && repoPrefix != "" && len(batch.npmConsumerFiles) > 0 {
+			var deletedForeignConsumers []string
+			for _, f := range batch.npmConsumerFiles {
+				if f != "" && graph.RepoPrefixOfID(f) != repoPrefix {
+					deletedForeignConsumers = append(deletedForeignConsumers, f)
+				}
+			}
+			if len(deletedForeignConsumers) > 0 {
+				foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, deletedForeignConsumers...)
+			}
+		}
+		if len(foreignPostCrossRepo) > 0 {
+			materializeDataflowParamsForFilesInGraph(mi.graph, foreignPostCrossRepo)
 			byOwner := make(map[string][]string)
 			var owners []string
-			for _, f := range foreignRepoRenamed {
+			for _, f := range foreignPostCrossRepo {
 				owner := graph.RepoPrefixOfID(f)
 				if _, exists := byOwner[owner]; !exists {
 					owners = append(owners, owner)
@@ -756,9 +833,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			}
 			sort.Strings(owners)
 			for _, owner := range owners {
-				ownerFiles := byOwner[owner]
-				materializeDataflowParamsForFilesInGraph(mi.graph, ownerFiles)
-				persistRefFactsForFilesInGraph(mi.graph, owner, ownerFiles, mi.logger)
+				persistRefFactsForFilesInGraph(mi.graph, owner, byOwner[owner], mi.logger)
 			}
 		}
 	}

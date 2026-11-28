@@ -1095,12 +1095,11 @@ func (cr *CrossRepoResolver) resolveJSRequireTargetUncached(e *graph.Edge, calle
 			return jsRequireTarget{target: to}
 		}
 	}
-	triedTrackedNpm := false
 	if cr.npmPackages != nil && cr.eligibleTrackedNpmImport(e, spec) {
-		triedTrackedNpm = true
 		if node := cr.trackedNpmImportWith(callerRepo, callerWS, spec, memo, getNode); node != nil {
 			return jsRequireTarget{target: node.ID, trackedNpmSpec: spec}
 		}
+		return jsRequireTarget{}
 	}
 	for _, imp := range cr.cachedOutEdges(callerFile) {
 		if imp == nil || imp.Kind != graph.EdgeImports {
@@ -1121,9 +1120,6 @@ func (cr *CrossRepoResolver) resolveJSRequireTargetUncached(e *graph.Edge, calle
 			}
 			return jsRequireTarget{target: to, trackedNpmSpec: trackedSpec}
 		}
-	}
-	if triedTrackedNpm {
-		return jsRequireTarget{}
 	}
 	return cr.resolveJSBareOrTrackedNpmTargetMemo(e, callerFile, callerRepo, callerWS, spec, memo, getNode)
 }

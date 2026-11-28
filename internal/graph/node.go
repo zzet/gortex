@@ -335,8 +335,8 @@ type Node struct {
 	StartColumn int            `json:"start_column,omitempty"`
 	EndColumn   int            `json:"end_column,omitempty"`
 	Language    string         `json:"language"`
-	Meta       map[string]any `json:"meta,omitempty"`
-	RepoPrefix string         `json:"repo_prefix,omitempty"`
+	Meta        map[string]any `json:"meta,omitempty"`
+	RepoPrefix  string         `json:"repo_prefix,omitempty"`
 	// WorkspaceID is the hard graph boundary slug. Two nodes with
 	// different WorkspaceIDs are not allowed to be matched as contract
 	// provider/consumer pairs and queries scope by it by default.

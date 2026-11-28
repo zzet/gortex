@@ -6177,7 +6177,7 @@ func (idx *Indexer) restubIncomingRefsWithCallers(graphPath string, result *pars
 	npmConsumers := restubTrackedNpmImportsFromView(idx.graph, evicted, inEdges)
 	var batch []graph.EdgeReindex
 	var carried []*graph.Edge
-	var renamedCallers []string
+	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
 	for _, n := range nodes {
 		if n != nil && n.Kind == graph.KindFile {
@@ -6233,8 +6233,11 @@ func (idx *Indexer) restubIncomingRefsWithCallers(graphPath string, result *pars
 				delete(e.Meta, "resolution")
 				delete(e.Meta, graph.EdgeMetaResolveTerminal)
 				delete(e.Meta, graph.EdgeMetaResolveTerminalReason)
-				if e.FilePath != "" {
-					renamedCallers = appendUniqueSorted(renamedCallers, e.FilePath)
+				if callerFile := edgeCallerFile(idx.graph, e); callerFile != "" {
+					if renamedCallerSet == nil {
+						renamedCallerSet = make(map[string]struct{})
+					}
+					renamedCallerSet[callerFile] = struct{}{}
 				}
 			} else {
 				// Stash + clear the edge's resolved provenance before restubbing:
@@ -6253,6 +6256,10 @@ func (idx *Indexer) restubIncomingRefsWithCallers(graphPath string, result *pars
 	}
 	if len(batch) > 0 {
 		idx.graph.ReindexEdges(batch)
+	}
+	var renamedCallers []string
+	if len(renamedCallerSet) > 0 {
+		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
 	return mergeCarriedReExports(carried), npmConsumers, renamedCallers
 }

@@ -1228,8 +1228,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.applyLap("prior_bindings")
 	carried, npmConsumers, renamedCallers := restubIncomingRefsFromViewWithCallers(idx.graph, stages, view)
 	if markerBatch != nil {
-		markerBatch.npmConsumerFiles = appendUniqueSorted(markerBatch.npmConsumerFiles, npmConsumers...)
-		markerBatch.renamedRequireCallers = appendUniqueSorted(markerBatch.renamedRequireCallers, renamedCallers...)
+		if len(npmConsumers) > 0 {
+			markerBatch.npmConsumerFiles = appendUniqueSorted(markerBatch.npmConsumerFiles, npmConsumers...)
+		}
+		if len(renamedCallers) > 0 {
+			markerBatch.renamedRequireCallers = appendUniqueSorted(markerBatch.renamedRequireCallers, renamedCallers...)
+		}
 	}
 	idx.applyLap("restub")
 	// The capability state of the files, read before the eviction below
@@ -1705,7 +1709,7 @@ func restubIncomingRefsFromViewWithCallers(
 	npmConsumers := restubTrackedNpmImportsFromView(g, evicted, view.inByNode)
 	var reindexes []graph.EdgeReindex
 	var carried []*graph.Edge
-	var renamedCallers []string
+	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
 	for _, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
@@ -1891,8 +1895,11 @@ func restubIncomingRefsFromViewWithCallers(
 					delete(edge.Meta, "resolution")
 					delete(edge.Meta, graph.EdgeMetaResolveTerminal)
 					delete(edge.Meta, graph.EdgeMetaResolveTerminalReason)
-					if edge.FilePath != "" {
-						renamedCallers = appendUniqueSorted(renamedCallers, edge.FilePath)
+					if callerFile := edgeCallerFile(g, edge); callerFile != "" {
+						if renamedCallerSet == nil {
+							renamedCallerSet = make(map[string]struct{})
+						}
+						renamedCallerSet[callerFile] = struct{}{}
 					}
 				} else {
 					graph.StashRestubProvenance(edge)
@@ -1907,6 +1914,10 @@ func restubIncomingRefsFromViewWithCallers(
 	}
 	if len(reindexes) > 0 {
 		g.ReindexEdges(reindexes)
+	}
+	var renamedCallers []string
+	if len(renamedCallerSet) > 0 {
+		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
 	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), npmConsumers, renamedCallers
 }
@@ -2677,6 +2688,33 @@ func (b *reparsePendingEnrichmentBatch) deferredAffectedUnion() affectedByBatchP
 // widens past the cap, and the cut is not reported a second time here.
 func (b *reparsePendingEnrichmentBatch) deferredAffectedPlan() affectedByBatchPlan {
 	return b.deferredAffectedUnion()
+}
+
+// takeForeignDeferredAffected removes and returns any deferred affected files
+// owned by another repository that appear in foreignGroups. Returns nil with
+// zero allocations when b is nil, repoPrefix is empty, or no deferred affected
+// files match.
+func (b *reparsePendingEnrichmentBatch) takeForeignDeferredAffected(repoPrefix string, foreignGroups ...[]string) []string {
+	if b == nil || repoPrefix == "" || len(b.deferredAffectedFiles) == 0 {
+		return nil
+	}
+	var foreign []string
+	for _, group := range foreignGroups {
+		for _, f := range group {
+			if f == "" || graph.RepoPrefixOfID(f) == repoPrefix {
+				continue
+			}
+			if _, ok := b.deferredAffectedFiles[f]; ok {
+				delete(b.deferredAffectedFiles, f)
+				foreign = append(foreign, f)
+			}
+		}
+	}
+	if len(foreign) == 0 {
+		return nil
+	}
+	sort.Strings(foreign)
+	return foreign
 }
 
 func (idx *Indexer) planAffectedByStages(stages []*incrementalBatchStage) affectedByBatchPlan {

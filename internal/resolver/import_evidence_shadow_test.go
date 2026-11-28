@@ -2134,15 +2134,15 @@ func TestImportEvidence_LocalRequireCommonJSBarrels(t *testing.T) {
 		for _, backend := range []string{"memory", "sqlite"} {
 			t.Run(backend, func(t *testing.T) {
 				files := map[string]string{
-					"lib/impl.js":        "export function foo() { return 1 }\nexport function bar() { return 2 }\n",
-					"lib/cjs_barrel.js":  "const m = require('./impl'); module.exports = { foo: m.foo, bar: m.bar }\n",
-					"lib/es_multi.js":    "export { foo, bar } from './cjs_barrel'\n",
-					"lib/es_dupalias.js": "export { foo as a, foo as b } from './impl'\n",
+					"lib/impl.js":         "export function foo() { return 1 }\nexport function bar() { return 2 }\n",
+					"lib/cjs_barrel.js":   "const m = require('./impl'); module.exports = { foo: m.foo, bar: m.bar }\n",
+					"lib/es_multi.js":     "export { foo, bar } from './cjs_barrel'\n",
+					"lib/es_dupalias.js":  "export { foo as a, foo as b } from './impl'\n",
 					"lib/cjs_dupalias.js": "const m = require('./impl'); module.exports = { a: m.foo, b: m.foo }\n",
-					"lib/cjs_mix.js":     "module.exports = { ...require('./cjs_barrel'), a: require('./cjs_barrel').foo }\n",
-					"lib/cyc_a.js":       "export { foo } from './cyc_b'\n",
-					"lib/cyc_b.js":       "export { foo } from './cyc_c'\n",
-					"lib/cyc_c.js":       "export { foo } from './cyc_b'\n",
+					"lib/cjs_mix.js":      "module.exports = { ...require('./cjs_barrel'), a: require('./cjs_barrel').foo }\n",
+					"lib/cyc_a.js":        "export { foo } from './cyc_b'\n",
+					"lib/cyc_b.js":        "export { foo } from './cyc_c'\n",
+					"lib/cyc_c.js":        "export { foo } from './cyc_b'\n",
 					"app/main.js": strings.Join([]string{
 						"export function r1() { const { foo, bar } = require('../lib/es_multi'); return foo() + bar() }",
 						"export function r2() {",
@@ -2223,18 +2223,18 @@ func TestImportEvidence_LocalRequireCommonJSBarrels(t *testing.T) {
 		// Diamond barrel + 2-step CJS inner-barrel diamond + wildcard+named exact promotion diamond.
 		t.Run("diamonds_converge_to_single_canonical", func(t *testing.T) {
 			store := buildRawStore(t, "memory", map[string]string{
-				"lib/impl.js":   "export function foo() { return 1 }\n",
-				"lib/a.js":      "export * from './impl'\n",
-				"lib/b.js":      "export * from './impl'\n",
-				"lib/diam.js":   "export * from './a'\nexport * from './b'\n",
-				"lib/mid.js":    "const foo = require('./impl').foo\nmodule.exports = { foo }\n",
-				"lib/ca.js":     "module.exports = require('./mid')\n",
-				"lib/cb.js":     "exports.foo = require('./mid').foo\n",
-				"lib/cdiam.js":  "module.exports = { ...require('./ca'), ...require('./cb') }\n",
-				"lib/priv.js":   "function foo() { return 99 }\n",
-				"lib/wa.js":     "export * from './impl'\n",
-				"lib/wb.js":     "exports.foo = require('./impl').foo\n",
-				"lib/wdiam.js":  "module.exports = { ...require('./wa'), ...require('./wb'), ...require('./priv') }\n",
+				"lib/impl.js":  "export function foo() { return 1 }\n",
+				"lib/a.js":     "export * from './impl'\n",
+				"lib/b.js":     "export * from './impl'\n",
+				"lib/diam.js":  "export * from './a'\nexport * from './b'\n",
+				"lib/mid.js":   "const foo = require('./impl').foo\nmodule.exports = { foo }\n",
+				"lib/ca.js":    "module.exports = require('./mid')\n",
+				"lib/cb.js":    "exports.foo = require('./mid').foo\n",
+				"lib/cdiam.js": "module.exports = { ...require('./ca'), ...require('./cb') }\n",
+				"lib/priv.js":  "function foo() { return 99 }\n",
+				"lib/wa.js":    "export * from './impl'\n",
+				"lib/wb.js":    "exports.foo = require('./impl').foo\n",
+				"lib/wdiam.js": "module.exports = { ...require('./wa'), ...require('./wb'), ...require('./priv') }\n",
 				"app/main.js": strings.Join([]string{
 					"export function r1() { const { foo } = require('../lib/diam'); return foo() }",
 					"export function r2() { const { foo } = require('../lib/cdiam'); return foo() }",
@@ -2742,4 +2742,42 @@ func TestCrossRepoResolveAllMidChunkCancelRevertsInMemory(t *testing.T) {
 		cr.ResolveAll()
 		require.Empty(t, cr.TakeDemotedGoModuleCallFiles(), "cold extern without go_import must not mark demoted file")
 	})
+}
+
+func TestResolveJSRequireTarget_UntrackedEligibleNpmPackageSkipsGetOutEdges(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "app/main.js", Kind: graph.KindFile, Name: "main.js", FilePath: "app/main.js", Language: "javascript", RepoPrefix: "app", WorkspaceID: "ws"},
+		{ID: "app/main.js::run", Kind: graph.KindFunction, Name: "run", FilePath: "app/main.js", Language: "javascript", RepoPrefix: "app", WorkspaceID: "ws"},
+	}, []*graph.Edge{
+		{
+			From: "app/main.js::run", To: graph.UnresolvedMarker + "foo", Kind: graph.EdgeCalls,
+			FilePath: "app/main.js", Line: 1,
+			Meta: map[string]any{
+				graph.JSLexicalBindingMeta:      graph.JSLexicalRequire,
+				graph.JSLexicalRequireSpecMeta:  "untracked-pkg",
+				graph.JSLexicalRequireLocalMeta: "foo",
+			},
+		},
+	})
+
+	counting := &outEdgesCountingStore{Store: g}
+	cr := NewCrossRepo(counting)
+	cr.SetNpmDependencyLookup(func(_, spec string) bool { return spec == "untracked-pkg" })
+	var pkgLookups atomic.Int64
+	cr.SetNpmPackageLookup(func(spec string) map[string]NpmPackageTarget {
+		if spec == "untracked-pkg" {
+			pkgLookups.Add(1)
+		}
+		return nil
+	})
+
+	cr.ResolveAll()
+
+	require.Equal(t, int64(1), pkgLookups.Load(),
+		"trackedNpmImportWith must be consulted once for eligible require('untracked-pkg') before returning early")
+	require.Zero(t, counting.outEdgeCalls.Load(),
+		"unresolved eligible require('untracked-pkg') must return early without scanning caller GetOutEdges")
+	require.NotNil(t, findCallEdge(g, "app/main.js::run", graph.UnresolvedMarker+"foo"),
+		"untracked external require must remain unresolved")
 }
