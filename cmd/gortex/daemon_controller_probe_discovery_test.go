@@ -139,6 +139,12 @@ func TestProbeDiscoversNewWorktreeWithoutTopologySweep(t *testing.T) {
 				c.multiIndexer = indexer.NewMultiIndexer(c.graph, reg, search.NewNull(), c.configManager, zap.NewNop())
 				c.multiIndexer.DeclareRepos([]config.RepoEntry{{Path: filepath.Join(dir, "unrelated-pending")}})
 				require.True(t, c.multiIndexer.RepoIdentityPending())
+				// Exercise discovery before a reconcile can match the sibling. A pending
+				// declaration must not stop registration of an unmatched Git path.
+				observed, _, err := c.observeProbeCheckout(ctx, linked, before, &probeCheckoutDiscovery{})
+				require.NoError(t, err)
+				require.True(t, observed.Matched)
+				require.NotEqual(t, registered.CheckoutID, observed.CheckoutID)
 			}
 			configPath := c.configManager.Global().ConfigPath()
 			configBefore, err := os.ReadFile(configPath)

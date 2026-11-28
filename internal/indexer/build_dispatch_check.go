@@ -6,8 +6,8 @@ import (
 )
 
 // Dispatch checks are advisory cancellation, not publication authorization.
-// Bound Git fallback work on platforms without usable HEAD metadata; phase
-// boundaries still call checkNeeded directly, and publication re-samples HEAD.
+// Throttle dispatch checks on all platforms: without usable HEAD metadata,
+// each check launches Git. Phase boundaries and publication remain unthrottled.
 func rateLimitedDispatchCheck(check func(context.Context) error, now func() time.Time) func(context.Context) error {
 	if check == nil {
 		return nil

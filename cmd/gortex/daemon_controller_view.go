@@ -129,7 +129,9 @@ func recordProbeAnswer(answer *daemon.ProbeView) {
 }
 
 // selectProbeView is resolveProbeView's decision, split out so every path
-// through it is counted exactly once.
+// through it is counted exactly once. When descendant discovery is deferred,
+// even a known primary or dedicated checkout can answer exact:false; file_coverage
+// then omits mutation_state rather than claiming the working copy is ready.
 func (c *realController) selectProbeView(ctx context.Context, path string) (selected probeView) {
 	base := probeView{servable: true, release: noopRelease}
 	if c == nil || path == "" || c.lifecycle == nil || c.viewMaterializer == nil {
@@ -158,7 +160,7 @@ func (c *realController) selectProbeView(ctx context.Context, path string) (sele
 		// corpus. Until nested-marker discovery finishes it is only a labelled
 		// fallback, never evidence that this is the requested working copy.
 		defer func() {
-			if selected.answer != nil {
+			if selected.answer != nil && selected.answer.Exact {
 				selected.answer.Exact = false
 				selected.answer.FallbackReason = daemon.FallbackViewBuilding
 			}
