@@ -2832,6 +2832,11 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 				sg = definitions
 			} else if s.retryAfterSummaryCanonicalToolCommit(ctx, canonical) {
 				return nil, errProjectedSourceMoved
+			} else if published := s.storeSummaryDefinitions(ctx, s.readerFor(ctx), fp, canonical); published != nil {
+				// The canonical parse did not fit what was left of the
+				// projection window. The request proved its bytes equal the
+				// index, so the file's own published rows answer, still pending.
+				sg = published
 			}
 		}
 	} else if storeErr != nil {
