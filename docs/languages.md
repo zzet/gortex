@@ -341,6 +341,7 @@ What is **not** covered:
 
 | Language | Extensions | What it extracts |
 |----------|------------|------------------|
+| CeeSafe | `.cee` | `struct` / `enum` / `interface`, `fn` declarations and methods in types / `impl` blocks, `import` |
 | Mojo | `.mojo`, `.🔥` | `fn` / `def`, `struct` / `trait`, `from … import` / `import` |
 | Odin | `.odin` | `name :: proc`, `name :: struct` / `enum` / `union`, `import "X"` / `foreign import` |
 | V | `.v`, `.vsh` | `fn`, `struct` / `interface` / `enum` / `type`, `import`, `module` |
