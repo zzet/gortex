@@ -149,8 +149,9 @@ type IndexResult struct {
 	// serialized: coordinated callers surface it only after the committed graph
 	// has reached a coherent post-mutation state.
 	mutationErr error
-	// failuresRetryable: every failed file is in the persisted failure ledger,
-	// which retries it, and no directory walk failed.
+	// failuresRetryable: every failure is recorded in the persisted failure
+	// ledger (and neither an incremental discovery walk nor a full root walk
+	// failed).
 	failuresRetryable bool
 	// resolutionErr is a failed whole-graph catch-up. It withholds the alias
 	// receipt so the next pass rebinds the callers this one left unresolved.
@@ -2896,11 +2897,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 		}
 	}
-	walkDirFailed := false
+	rootWalkFailed := false
 	defer func() {
 		defer idx.clearAliasPass()
 		if retErr == nil && result != nil {
-			result.failuresRetryable = !walkDirFailed && idx.failedFilesSafelyRetryable(result.FailedFiles)
+			result.failuresRetryable = !rootWalkFailed && idx.fullIndexFailuresSafelyRetryable(result)
 		}
 		switch {
 		case retErr != nil:
@@ -3115,7 +3116,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		err = idx.walkDisk(absRoot, absRoot, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
-					walkDirFailed = true
+					if filepath.Clean(path) == absRoot {
+						rootWalkFailed = true
+					}
 					recordFileOutcome(path, err)
 					walkFailures = append(walkFailures, IndexError{FilePath: path, Error: err.Error()})
 				}
@@ -4829,6 +4832,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		switch {
 		case resolveErr != nil && ctx.Err() != nil:
 			return nil, resolveErr
+		case isReindexWriteRefused(resolveErr):
+			// The index still completes; alias certification is withheld and
+			// ResolutionWriteRefused flags the result for retry.
+			idx.logger.Warn("indexer: full resolution write refused; alias certification withheld", zap.Error(resolveErr))
+			fullResolveErr = resolveErr
 		case resolveErr != nil:
 			// The index still completes, as it did before resolution was
 			// checked. resolutionErr withholds the alias receipt, so only a
