@@ -150,8 +150,9 @@ type IndexResult struct {
 	// serialized: coordinated callers surface it only after the committed graph
 	// has reached a coherent post-mutation state.
 	mutationErr error
-	// failuresRetryable: every failed file is in the persisted failure ledger,
-	// which retries it, and no directory walk failed.
+	// failuresRetryable: every failure is recorded in the persisted failure
+	// ledger (and neither an incremental discovery walk nor a full root walk
+	// failed).
 	failuresRetryable bool
 	// resolutionErr is a failed whole-graph catch-up. It withholds the alias
 	// receipt so the next pass rebinds the callers this one left unresolved.
@@ -2873,10 +2874,10 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (*IndexResult, er
 func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *IndexResult, retErr error) {
 	var inputs *resolutionInputs
 	inputsCertified := false
-	walkDirFailed := false
+	rootWalkFailed := false
 	defer func() {
 		if retErr == nil && result != nil {
-			result.failuresRetryable = !walkDirFailed && idx.failedFilesSafelyRetryable(result.FailedFiles)
+			result.failuresRetryable = !rootWalkFailed && idx.fullIndexFailuresSafelyRetryable(result)
 		}
 		work := resolutionCompletion{
 			inputs:                inputs,
@@ -2884,7 +2885,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			alwaysSuppressRefusal: true,
 			warm:                  idx.deferResolve.Load(),
 		}
-		if !work.success && retErr == nil && result != nil && !walkDirFailed && len(result.Errors) == 0 {
+		if !work.success && retErr == nil && result != nil && !rootWalkFailed && len(result.Errors) == 0 {
 			work.failed = result.FailedFiles
 		}
 		// A failed whole-graph resolve always withholds the certificate, but
@@ -3122,7 +3123,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		err = idx.walkDisk(absRoot, absRoot, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
-					walkDirFailed = true
+					if filepath.Clean(path) == absRoot {
+						rootWalkFailed = true
+					}
 					recordFileOutcome(path, err)
 					walkFailures = append(walkFailures, IndexError{FilePath: path, Error: err.Error()})
 				}
@@ -3182,19 +3185,47 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 		return nil, err
 	}
-	// Resolution inputs are prepared after the walk, which writes nothing to
-	// the graph, so the pass knows whether its scope admitted any JS/TS file.
-	// A Go-only checkout with no JS/TS callers then skips discovery entirely.
-	scopeHasJSTS := slices.ContainsFunc(files, func(wf walkedFile) bool { return closureJSTSPath(wf.path) })
-	inputs, err = idx.refreshResolutionInputsFor(absRoot, scopeHasJSTS, "")
-	if err != nil {
-		return nil, err
-	}
-	// The fence below clears the in-memory certificate, so decide now
-	// whether a failed resolve would leave an uncertified policy behind.
-	inputsCertified = idx.resolutionCertifiedFor(inputs)
-	if err := idx.fenceResolutionWrites(inputs, true); err != nil {
-		return nil, err
+	if rootWalkFailed {
+		// The root directory itself could not be read, so resolution discovery
+		// cannot open it either. Drop any prior certificate and leave inputs
+		// unset so this pass records the root failure without failing the index
+		// or certifying an empty policy.
+		invalidateResolutionInputs(absRoot)
+		idx.resolutionMu.Lock()
+		hadNonInert := idx.warmResolution != nil && !idx.warmResolution.inputs.inert()
+		idx.warmResolution = nil
+		idx.resolutionMu.Unlock()
+		if idx.resolutionRetry != nil && !idx.resolutionRetry.inputs.inert() {
+			hadNonInert = true
+		}
+		if applied := idx.appliedResolution.Load(); applied != nil && !applied.inert() {
+			hadNonInert = true
+		}
+		if hadNonInert {
+			idx.resolutionRetry = &resolutionRetry{}
+		} else {
+			idx.resolutionRetry = nil
+		}
+		idx.resolutionInputsChanged = false
+		idx.resolutionInputsUncertified = false
+		if err := idx.invalidateResolutionDigest(); err != nil {
+			return nil, err
+		}
+	} else {
+		// Resolution inputs are prepared after the walk, which writes nothing to
+		// the graph, so the pass knows whether its scope admitted any JS/TS file.
+		// A Go-only checkout with no JS/TS callers then skips discovery entirely.
+		scopeHasJSTS := slices.ContainsFunc(files, func(wf walkedFile) bool { return closureJSTSPath(wf.path) })
+		inputs, err = idx.refreshResolutionInputsFor(absRoot, scopeHasJSTS, "")
+		if err != nil {
+			return nil, err
+		}
+		// The fence below clears the in-memory certificate, so decide now
+		// whether a failed resolve would leave an uncertified policy behind.
+		inputsCertified = idx.resolutionCertifiedFor(inputs)
+		if err := idx.fenceResolutionWrites(inputs, true); err != nil {
+			return nil, err
+		}
 	}
 	if skippedLarge > 0 {
 		idx.logger.Info("indexer: skipped large files over MaxFileSize",
@@ -4844,6 +4875,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		switch {
 		case resolveErr != nil && ctx.Err() != nil:
 			return nil, resolveErr
+		case isReindexWriteRefused(resolveErr):
+			// The index still completes; alias certification is withheld and
+			// ResolutionWriteRefused flags the result for retry.
+			idx.logger.Warn("indexer: full resolution write refused; alias certification withheld", zap.Error(resolveErr))
+			fullResolveErr = resolveErr
 		case resolveErr != nil:
 			// The index still completes, as it did before resolution was
 			// checked. resolutionErr withholds the alias receipt, so only a
