@@ -70,6 +70,15 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// LLMTR (https://llmtr.com) is an OpenAI-compatible gateway; model
+	// ids carry a vendor prefix (list: GET /v1/models).
+	"llmtr": {
+		BaseURL:       "https://llmtr.com/v1",
+		Model:         "qwen/qwen3.8-flash",
+		APIKeyEnv:     "LLMTR_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible
 	// gateway at /v3/compat (no /v1); model ids are bare pool names, and a
 	// "provider/model" id such as "azure/gpt-5.5" pins one route.
@@ -109,6 +118,18 @@ var gatewayPresets = map[string]CustomProvider{
 		APIKeyEnv:     "STANDARDCOMPUTE_API_KEY",
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
+	},
+	// TeamoRouter (https://teamorouter.com) is an OpenAI-compatible gateway;
+	// model ids are bare slugs (list: GET /v1/models with the key). Its default
+	// model reasons by default (127-226 reasoning tokens on a 192-token expand
+	// request); "none" turns that off and the JSON still comes back.
+	"teamorouter": {
+		BaseURL:         "https://api.teamorouter.com/v1",
+		Model:           "deepseek-v4-flash",
+		APIKeyEnv:       "TEAMOROUTER_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
 	},
 	// UberLLM (https://uberllm.dev/docs/quickstart) is an OpenAI-compatible
 	// gateway; model ids carry a vendor prefix (list: GET /v1/models).

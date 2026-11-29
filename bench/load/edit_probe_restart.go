@@ -117,9 +117,11 @@ func (r *editProbeRuntime) doRestartEdit(ctx context.Context, step editProbeStep
 	killedOutstanding := !answered && edit.err != nil && callCtx.Err() == nil
 	if edit.err != nil && !killedOutstanding {
 		s.mu.Lock()
-		switch {
+		switch code := editProbeDeclinedResend(edit.err); {
 		case ctx.Err() != nil:
 			s.record.Outcome = "phase_censored"
+		case code != "":
+			s.record.Outcome, s.record.DeadlineReason = "product_deadline", code
 		case callCtx.Err() != nil:
 			s.record.Outcome = "product_deadline"
 		default:
@@ -214,7 +216,7 @@ func (r *editProbeRuntime) finishRestart(ctx, callCtx context.Context, s *editPr
 		s.cancel = cancel
 		s.mu.Unlock()
 		r.probe(probeCtx, cancel, s)
-		end, correct := r.immediateReadbacks(callCtx, s, step, []string{"file", "source"}, nil)
+		end, correct := r.immediateReadbacks(callCtx, s, step, []string{"file", "source"}, nil, nil)
 		if correct {
 			s.mu.Lock()
 			s.record.Readback = measured(float64(end.Sub(started))/float64(time.Millisecond), "ms")
