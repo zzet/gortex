@@ -46,6 +46,11 @@ type sqliteWriteGate struct {
 	reclaimBurstCheck                            atomic.Pointer[func() bool]
 	reclaimBulkExceptions, reclaimHardExceptions atomic.Int64
 	reclaimWait                                  durationHistogram
+	// admit, when installed, runs before a foreground caller takes or waits
+	// for the token (wal_background_bound.go): a background writer may wait
+	// there, holding nothing, while the WAL reclaim resets the log. The
+	// reclaim's own acquisitions (foreground=false) and TryLock never call it.
+	admit atomic.Pointer[func(context.Context) error]
 }
 
 // gateEpoch anchors gateClock to the monotonic clock, so a wall-clock step
@@ -87,6 +92,13 @@ func (g *sqliteWriteGate) lockContext(ctx context.Context, foreground bool) erro
 	// maintenance deadline can never start work after it has expired.
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if foreground {
+		if admit := g.admit.Load(); admit != nil {
+			if err := (*admit)(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	// Decided before waiting, outside the hold: a goroutine blocked here
 	// cannot enter or leave a writer attribution.
