@@ -25,15 +25,18 @@ const (
 )
 
 // openWALBoundStore opens an on-disk store whose reclaim loop (and with it
-// the bound) runs at the case threshold, seeds the churn table and resets
-// the log the seed wrote. The store closes at cleanup.
+// the bound) runs at the case threshold and attempts only when woken, seeds
+// the churn table and resets the log the seed wrote. The store closes at
+// cleanup.
 func openWALBoundStore(t *testing.T) (*Store, string) {
 	t.Helper()
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", strconv.Itoa(walBoundCaseThresholdMB))
 	if _, set := os.LookupEnv("GORTEX_SQLITE_WAL_BOUND_MB"); !set {
 		t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", strconv.Itoa(walBoundCaseMB))
 	}
-	setWALReclaimCadence(t, 20*time.Millisecond, 10*time.Millisecond, 50*time.Millisecond)
+	// No periodic attempts: every attempt is one the bound's wake asked for,
+	// so a reset under the load is the bound's, not a lucky ordinary one.
+	setWALReclaimCadence(t, time.Hour, 10*time.Millisecond, 50*time.Millisecond)
 	s, path := openWALReclaimStore(t)
 	t.Cleanup(func() { _ = s.Close() })
 	seedWALChurnTable(t, s)
@@ -603,8 +606,9 @@ func TestWALBoundAdmissionDoesNoIOForEdits(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			s.writeMu.Lock()
-			s.writeMu.Unlock()
+			if err := s.writeMu.LockContext(context.Background()); err == nil {
+				s.writeMu.Unlock()
+			}
 		}()
 		select {
 		case <-done:
@@ -653,7 +657,9 @@ func BenchmarkWriteGateLockUncontended(b *testing.B) {
 			}
 			b.ResetTimer()
 			for range b.N {
-				s.writeMu.Lock()
+				if err := s.writeMu.LockContext(context.Background()); err != nil {
+					b.Fatal(err)
+				}
 				s.writeMu.Unlock()
 			}
 		})
