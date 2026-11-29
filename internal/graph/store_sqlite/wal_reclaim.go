@@ -335,6 +335,13 @@ type WALReclaimStats struct {
 	ShrinkSlices        int64
 	ShrinkBytes         int64
 	ShrinkSliceHoldMax  time.Duration
+	// The background write bound (wal_background_bound.go): writers that
+	// waited at the gate for a reset, bound attempts that reset the log,
+	// episodes that missed (a reader outlasted the wait, or the park cap),
+	// how long each writer waited, and the bound itself (0: off).
+	BoundParks, BoundResets, BoundMisses int64
+	BoundParkWait                        DurationHistogram
+	BoundBytes                           int64
 }
 
 type walReclaimState struct {
@@ -379,6 +386,11 @@ func (s *Store) WALReclaimStats() WALReclaimStats {
 	out.RetirementWaitTimeouts = cycle.retirementTimeouts.Load()
 	out.RetirementEditYields = cycle.retirementEditYields.Load()
 	out.RetirementEditYieldTimeouts = cycle.retirementEditYieldTimeouts.Load()
+	out.BoundParks = s.walBound.parks.Load()
+	out.BoundResets = s.walBound.resets.Load()
+	out.BoundMisses = s.walBound.misses.Load()
+	out.BoundParkWait = s.walBound.parkWait.snapshot()
+	out.BoundBytes = s.walBound.bytes.Load()
 	if g := s.readGate; g != nil {
 		out.ReaderWaits = g.waits.Load()
 		out.ReaderWaitTotal = time.Duration(g.waitNanos.Load())
@@ -527,6 +539,18 @@ type walReclaimResult struct {
 	passDiscarded bool
 	// pressure: the attempt ran through a busy lane over the pressure mark.
 	pressure bool
+	// bound: the attempt serves writers waiting at the gate on the
+	// background write bound (wal_background_bound.go). It yields like an
+	// ordinary attempt but is not refused by a generation lease or a pinned
+	// bulk connection; boundParked is how many waited when it ended.
+	bound       bool
+	boundParked int
+}
+
+// pinnedWriterAllowed reports an attempt whose writer step may run on a
+// pinned bulk connection: a lease override, or a bound attempt.
+func (r *walReclaimResult) pinnedWriterAllowed() bool {
+	return r.leaseOverride || r.bound
 }
 
 // stampSuffix renders the attempt's stamp for the log line.
@@ -552,6 +576,9 @@ func (r walReclaimResult) stampSuffix() string {
 	}
 	if r.pressure {
 		s += " pressure=true"
+	}
+	if r.bound {
+		s += fmt.Sprintf(" bound=true parked=%d", r.boundParked)
 	}
 	return s + r.copy.suffix()
 }
@@ -633,6 +660,10 @@ func (s *Store) reclaimWALOnce(cfg walReclaimConfig, ckptDB *sql.DB, walPath str
 			st.UrgentAttempts++
 		}
 	})
+	if res.bound {
+		res.boundParked = int(s.walBound.waiting.Load())
+		s.noteWALBoundAttempt(res)
+	}
 	return res
 }
 
@@ -651,7 +682,10 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	policy := checkpointYieldsToCycle
 	laneBusy := s.cycleYieldEnabled() && s.buildLaneBusy()
 	hardCap, pressure := false, false
-	if cfg.ceilingBytes > 0 {
+	// A bound attempt (writers wait at the gate for it) keeps the ordinary
+	// yielding policy: it never becomes pressure, hard cap or last resort.
+	bound := s.walBoundAttempt()
+	if cfg.ceilingBytes > 0 && !bound {
 		size := s.observedWALFileSize(walPath)
 		if laneBusy && size >= walReclaimHardCapFactor*cfg.ceilingBytes && s.hardCapDue(time.Now()) {
 			policy, hardCap = checkpointIgnoresCycle, true
@@ -674,7 +708,19 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_in_flight"}
 	}
 	leaseOverride := false
-	if errors.Is(berr, errWALCheckpointDeferredBulk) {
+	if errors.Is(berr, errWALCheckpointDeferredBulk) && bound {
+		// The window's own writer is one of the waiting writers, so the lease
+		// does not refuse a bound attempt, at any size and without the
+		// override spacing. It still yields to edit cycles.
+		attempt, berr = s.beginCheckpointAttempt(checkpointOverridesLease, true)
+		if errors.Is(berr, errWALCheckpointYieldedToCycle) {
+			s.walReclaim.cycle.refusals.Add(1)
+			return walReclaimResult{outcome: walReclaimSkipped, reason: "build_lane_busy"}
+		}
+		if berr != nil {
+			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_in_flight"}
+		}
+	} else if errors.Is(berr, errWALCheckpointDeferredBulk) {
 		// A generation bulk window holds the checkpoint lease. Bulk windows
 		// can last many minutes while their writes grow the log, so over the
 		// ceiling one attempt runs anyway — bounded by the writer-hold cap,
@@ -723,12 +769,12 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			attempt.copy.hardCapBytes = min(attempt.copy.hardCapBytes, mark)
 		}
 	}
-	if !hardCap && !pressure && !s.copyStartAllowed(time.Now()) {
+	if !hardCap && !pressure && !bound && !s.copyStartAllowed(time.Now()) {
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "copy_budget"}
 	}
 
-	res := walReclaimResult{attempt: attempt, bytesBefore: s.observedWALFileSize(walPath), leaseOverride: leaseOverride, began: true, copy: attempt.copy, pressure: pressure, hardCap: hardCap, bulkCompletion: leaseOverride}
-	if mark := walReclaimLastResortBytes(cfg); mark > 0 && res.bytesBefore >= mark {
+	res := walReclaimResult{attempt: attempt, bytesBefore: s.observedWALFileSize(walPath), leaseOverride: leaseOverride, began: true, copy: attempt.copy, pressure: pressure, hardCap: hardCap, bulkCompletion: leaseOverride, bound: bound}
+	if mark := walReclaimLastResortBytes(cfg); mark > 0 && res.bytesBefore >= mark && !bound {
 		res.lastResort = true
 	}
 	// Nothing in the log and nothing to shrink: never touch the writer.
@@ -738,7 +784,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	// A below-ceiling standalone bulk writer cannot grant reset authority.
 	// Observe it only in an immediately available writer gap; never wait for
 	// this optimization, and retain the existing late authoritative checks.
-	if !res.leaseOverride && !res.hardCap && !res.lastResort &&
+	if !res.leaseOverride && !res.bound && !res.hardCap && !res.lastResort &&
 		cfg.ceilingBytes > 0 && res.bytesBefore < cfg.ceilingBytes &&
 		!editGateClosedSeedPolicy(cfg) && s.writeMu.TryLock() {
 		standalone := s.bulkConn != nil && s.generationBulkLoad == 0 && !s.coordinatedBulkLoad
@@ -783,6 +829,11 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	if !pressure && !hardCap && !res.lastResort && !res.bulkCompletion && !walReclaimSkipQuiescence && !walReclaimSkipOpenGate && s.readGate != nil && cfg.readerWait > 0 {
 		started := time.Now()
 		deadline := started.Add(cfg.readerWait)
+		if res.bound {
+			// Writers wait for this attempt at most walBoundMaxPark: a reader
+			// that outlasts that is the episode's miss.
+			deadline = started.Add(min(cfg.readerWait, walBoundMaxPark))
+		}
 		// The rounds end when the log reaches the last resort's mark: the
 		// attempt goes on to it at once (reclaimWALInLane).
 		wctx, stopWatch := s.watchWALMark(attempt.ctx, walPath, walReclaimLastResortBytes(cfg))
@@ -998,7 +1049,9 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 // writer credit or reset authority. A usable reader-limited result can hand off
 // too, while cancelled/failed SQL and bulk overrides retain their own policy.
 func (s *Store) walAttemptHandsOverToPressure(ctx context.Context, cfg walReclaimConfig, walPath string, res *walReclaimResult, result walCheckpointResult, err error) bool {
-	if ctx.Err() != nil || walPressureOff || res.pressure || res.hardCap || res.leaseOverride {
+	// A bound attempt keeps its class: the writers it serves are waiting for
+	// its reset, and a re-admitted attempt would be a bound attempt again.
+	if ctx.Err() != nil || walPressureOff || res.pressure || res.hardCap || res.leaseOverride || res.bound {
 		return false
 	}
 	if result.WALFrames < 0 || result.CheckpointedFrames < 0 || (err != nil && !errors.Is(err, errSQLiteCheckpointIncomplete)) {
@@ -1095,7 +1148,7 @@ func (s *Store) reclaimWALInLane(ctx context.Context, cfg walReclaimConfig, ckpt
 		res.writerHold = max(res.writerHold, writer.longest)
 		res.writerSpent += writer.spent
 	}()
-	if s.bulkConn != nil && !res.leaseOverride {
+	if s.bulkConn != nil && !res.pinnedWriterAllowed() {
 		res.outcome, res.reason = walReclaimSkipped, "bulk_writer"
 		return errWALCheckpointDeferredBulk
 	}
@@ -1138,7 +1191,7 @@ func (s *Store) reclaimWALInLane(ctx context.Context, cfg walReclaimConfig, ckpt
 	// retry: an interrupted or refused PASSIVE reports 0/0 and must not be
 	// spun on while the writer is held.
 	backfill := func() (walCheckpointResult, error) {
-		result, err := writer.passive(yctx, ctx, ckptDB, allowance, res.leaseOverride)
+		result, err := writer.passive(yctx, ctx, ckptDB, allowance, res.pinnedWriterAllowed())
 		yctx = writer.resetContext(yctx)
 		if err != nil && errors.Is(err, errSQLiteCheckpointIncomplete) && yctx.Err() == nil {
 			// Incomplete is a result, not a failure: a reader still needs
@@ -1501,7 +1554,10 @@ func (s *Store) startWALReclaimLoop(walPath string) (join func()) {
 	wake := make(chan struct{}, 1)
 	s.walReclaimWake.Store(&wake)
 	s.walReclaim.cycle.loopThreshold.Store(cfg.thresholdBytes)
+	// The bound lives exactly as long as the loop that resets for it.
+	s.installWALBound(cfg)
 	go func() {
+		defer s.uninstallWALBound()
 		defer s.walReclaim.cycle.loopThreshold.Store(0)
 		defer s.walReclaimWake.Store(nil)
 		s.runWALReclaimLoop(cfg, walPath, walReclaimPollInterval, done)
@@ -1898,7 +1954,7 @@ func (s *Store) reclaimWALResetHoldOnce(ctx context.Context, cfg walReclaimConfi
 	if hook := walIdleResetHook; hook != nil {
 		hook()
 	}
-	if s.bulkConn != nil && !res.leaseOverride {
+	if s.bulkConn != nil && !res.pinnedWriterAllowed() {
 		res.outcome, res.reason = walReclaimSkipped, "bulk_writer"
 		return false, errWALCheckpointDeferredBulk
 	}
@@ -1940,7 +1996,7 @@ func (s *Store) reclaimWALResetHoldOnce(ctx context.Context, cfg walReclaimConfi
 		}
 		adaptiveCopy = true
 	}
-	delta, derr := writer.passive(yctx, ctx, ckptDB, copyCredit, res.leaseOverride)
+	delta, derr := writer.passive(yctx, ctx, ckptDB, copyCredit, res.pinnedWriterAllowed())
 	yctx = writer.resetContext(yctx)
 	if ok && (derr == nil || errors.Is(derr, errSQLiteCheckpointIncomplete)) {
 		noteWALHoldCopy(int64(delta.CheckpointedFrames)-int64(snap.NBackfill), time.Since(copyStart))
