@@ -228,7 +228,7 @@ func TestResolutionDiscovery_RacyStatDoesNotVouchForInputs(t *testing.T) {
 	abs := absRootForTest(t, root)
 	tick := time.Now().Truncate(time.Second)
 	require.NoError(t, os.Chtimes(configPath, tick, tick))
-	current, err := discoverResolutionInputs(abs, nil)
+	current, err := discoverResolutionInputsWithClock(abs, nil, func() time.Time { return tick.Add(time.Second) })
 	require.NoError(t, err)
 	require.True(t, current.stats["tsconfig.json"].racy)
 

@@ -67,7 +67,10 @@ type resolutionInputStat struct {
 const racyStatWindow = 2 * time.Second
 
 func statResolutionInput(dir *os.Root, rel string) resolutionInputStat {
-	now := time.Now()
+	return statResolutionInputAt(dir, rel, time.Now())
+}
+
+func statResolutionInputAt(dir *os.Root, rel string, now time.Time) resolutionInputStat {
 	info, err := dir.Stat(filepath.FromSlash(rel))
 	if err != nil {
 		return resolutionInputStat{missing: true}
@@ -109,6 +112,7 @@ type resolutionTree struct {
 	reads map[string]string
 	stats map[string]resolutionInputStat
 	proof *buildContentProof
+	clock func() time.Time
 }
 
 func (t *resolutionTree) Files(visit func(string)) {
@@ -119,7 +123,11 @@ func (t *resolutionTree) Files(visit func(string)) {
 
 func (t *resolutionTree) Read(rel string) ([]byte, bool) {
 	if t.dir != nil {
-		t.stats[rel] = statResolutionInput(t.dir, rel)
+		now := time.Now()
+		if t.clock != nil {
+			now = t.clock()
+		}
+		t.stats[rel] = statResolutionInputAt(t.dir, rel, now)
 	}
 	data, sum := readResolutionInput(t.dir, t.root, rel, t.proof)
 	t.reads[rel] = sum
@@ -246,6 +254,10 @@ func resolutionDiscoveryWalkCount(root string) int64 {
 }
 
 func discoverResolutionInputs(root string, proof *buildContentProof) (*resolutionInputs, error) {
+	return discoverResolutionInputsWithClock(root, proof, nil)
+}
+
+func discoverResolutionInputsWithClock(root string, proof *buildContentProof, clock func() time.Time) (*resolutionInputs, error) {
 	proof.noteUnboundedReader()
 	counter, _ := resolutionDiscoveryWalks.LoadOrStore(root, new(atomic.Int64))
 	counter.(*atomic.Int64).Add(1)
@@ -255,6 +267,7 @@ func discoverResolutionInputs(root string, proof *buildContentProof) (*resolutio
 	}
 	defer dir.Close()
 	t := newResolutionTree(root, dir, proof)
+	t.clock = clock
 	t.Tree.Files(func(rel string) { t.paths = append(t.paths, rel) })
 	return t.load(), nil
 }
