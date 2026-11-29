@@ -25,7 +25,14 @@ import (
 type writerCacheCounters struct {
 	hits, misses, spills atomic.Int64
 	skipped              atomic.Int64
+	releases             atomic.Uint64
 }
+
+// Counter status is cumulative/reset-on-read. Sampling less often preserves
+// totals while avoiding a context/timer + SQL pool acquisition on every short
+// write. An explicit collector bypasses this cadence to support catch-up and
+// tests; the first power-of-two interval remains bounded to 16 releases.
+const writerCacheSampleEvery = 16
 
 // writerCacheTakeWait bounds the wait for the writer connection at a release:
 // a free connection is taken at once, a held one is not waited for.
@@ -68,6 +75,13 @@ func (s *Store) collectWriterCacheCounters() {
 	if s.bulkConn != nil {
 		// A bulk window keeps the writer connection pinned across its
 		// holds; its counters are read when the window ends.
+		return
+	}
+	if s.writerDB.Stats().Idle == 0 {
+		s.writerCache.skipped.Add(1)
+		return
+	}
+	if s.writerCache.releases.Add(1)%writerCacheSampleEvery != 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), writerCacheTakeWait)
