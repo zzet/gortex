@@ -2,7 +2,9 @@ package store_sqlite
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -30,9 +32,13 @@ import (
 // existing short open-gate hold. The reclaim may reset while those writers
 // wait, including inside a bulk window (wal_reclaim.go: a bound attempt).
 //
-// It is a bound at commit boundaries, not a byte quota: a writer already
-// holding the gate commits what it has, and one transaction larger than the
-// bound (a lazy index build, an index seal) still writes all its frames.
+// The bound is checked when a writer takes the write gate, not at every
+// commit and not as a byte quota: one gate hold, which may span several
+// commits (a resolver pass reindexing in chunks under one hold), commits
+// everything it writes past the bound, and so does one transaction larger
+// than the bound (a lazy index build, an index seal). On the gortex
+// repository the warm-up peak at the 1 GiB bound was 1.09-1.46 GB (median
+// 1.12 GB) for that reason.
 //
 // It never applies to an edit. A caller waits only when all of these hold,
 // checked cheapest first so an edit pays a few atomic loads and no I/O:
@@ -66,6 +72,10 @@ var (
 	walBoundWakeEvery = 100 * time.Millisecond
 )
 
+// walBoundEnvWarned keeps the invalid-override warning to one line per
+// process.
+var walBoundEnvWarned atomic.Bool
+
 // walBoundFactor places the bound in multiples of the reclaim threshold: 1 GiB
 // with the default threshold, the pressure mark's size, below the ceiling, the
 // hard cap and the last resort. At twice the threshold (512 MiB) warm-up of
@@ -84,10 +94,15 @@ func resolveWALBoundBytes(cfg walReclaimConfig) int64 {
 	}
 	bound := walBoundFactor * cfg.thresholdBytes
 	if raw := strings.TrimSpace(os.Getenv("GORTEX_SQLITE_WAL_BOUND_MB")); raw != "" {
-		if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb >= 0 {
-			if mb == 0 {
-				return 0
+		mb, err := strconv.ParseInt(raw, 10, 64)
+		switch {
+		case err != nil || mb < 0:
+			if walBoundEnvWarned.CompareAndSwap(false, true) {
+				log.Printf("store_sqlite: WARN GORTEX_SQLITE_WAL_BOUND_MB=%q is not a non-negative number of MiB; using the default bound (%d bytes); 0 turns the bound off", raw, max(min(bound, cfg.ceilingBytes), cfg.thresholdBytes))
 			}
+		case mb == 0:
+			return 0
+		default:
 			bound = min(mb, 1<<22) << 20
 		}
 	}
@@ -293,7 +308,7 @@ func (s *Store) waitForWALBound(ctx context.Context, at WALWriteMark) error {
 			return nil
 		}
 		if now.Sub(ep.started) >= walBoundMaxPark {
-			s.walBoundMiss(ep, "park_cap", "")
+			s.walBoundMiss(ep, "park_cap", s.walBoundOldestReader(now))
 			return nil
 		}
 		if now.Sub(lastWake) >= walBoundWakeEvery {
@@ -301,6 +316,16 @@ func (s *Store) waitForWALBound(ctx context.Context, at WALWriteMark) error {
 			lastWake = now
 		}
 	}
+}
+
+// walBoundOldestReader names the longest-active pool reader, the usual
+// reason a reset could not happen within the park cap ("" when none).
+func (s *Store) walBoundOldestReader(now time.Time) string {
+	reader, ok := s.readGate.oldestOlderThan(math.MaxUint64, now)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%s (age %s)", reader.Label, reader.Age.Round(time.Millisecond))
 }
 
 // wakeWALReclaimForBound asks the loop for an attempt now. It does not go
@@ -357,7 +382,9 @@ func (s *Store) noteWALBoundAttempt(res walReclaimResult) {
 		if ep != nil {
 			b.end(ep)
 		}
-	case res.hasBlocker && ep != nil:
-		s.walBoundMiss(ep, "reader", res.blocker.Label)
+	case res.hasBlocker && ep != nil && s.walBoundAttempt():
+		// Only while the attempt's conditions still hold: an edit that cut
+		// the attempt short releases the writers itself and is no miss.
+		s.walBoundMiss(ep, "reader", fmt.Sprintf("%s (age %s)", res.blocker.Label, res.blocker.Age.Round(time.Millisecond)))
 	}
 }
