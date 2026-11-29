@@ -4803,10 +4803,6 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
 }
 
-func (stats *ResolveStats) applyReindexes(g graph.Store, batch []graph.EdgeReindex) bool {
-	return stats.applyReindexesWithWindow(g, batch, 0)
-}
-
 func (stats *ResolveStats) applyReindexesWithWindow(g graph.Store, batch []graph.EdgeReindex, maxWait time.Duration) bool {
 	if maxWait <= 0 {
 		dropped := graph.ApplyEdgeReindexes(g, batch)

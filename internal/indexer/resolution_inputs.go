@@ -704,15 +704,6 @@ func (idx *Indexer) resolutionCertifiedFor(inputs *resolutionInputs) bool {
 	return err == nil && stored != "" && stored == inputs.digest
 }
 
-func (idx *Indexer) hasUncertifiedResolutionPass() bool {
-	active := idx.activeResolution.Load()
-	if active == nil {
-		return idx.resolutionRetry != nil || idx.resolutionInputsChanged
-	}
-	applied := idx.appliedResolution.Load()
-	return applied == nil || applied.digest != active.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged
-}
-
 // hasUncertifiedInputChange reports whether the current or pending pass has an
 // uncertified tsconfig/Nuxt input change (distinct from a scoped binding-write
 // refusal on an already-certified checkout or a Go-only inert retry).

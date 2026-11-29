@@ -471,8 +471,8 @@ type Indexer struct {
 	resolutionInputsChanged     bool
 	resolutionInputsUncertified bool
 	resolutionRetry             *resolutionRetry
-	warmResolution          *resolutionCompletion // guarded by resolutionMu
-	deltaResolution         *resolutionInputs     // private to a single edit-delta builder
+	warmResolution              *resolutionCompletion // guarded by resolutionMu
+	deltaResolution             *resolutionInputs     // private to a single edit-delta builder
 
 	// pendingResolution* remembers incremental resolution frontiers whose
 	// writes were refused under SQLite writer-gate contention so a Watcher

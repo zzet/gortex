@@ -241,9 +241,9 @@ type reparsePendingEnrichmentBatch struct {
 	requestedScopeRels map[string]bool
 	requestedFullRoot  bool
 	// npmConsumerFiles are unchanged importers parked by this mutation.
-	npmConsumerFiles      []string
-	bindingCallers        []string
-	resolution            resolutionCompletion
+	npmConsumerFiles []string
+	bindingCallers   []string
+	resolution       resolutionCompletion
 	// renamedRequireCallers are unchanged files whose renamed/aliased
 	// JSLexicalRequire call edges were restubbed to their local name and need
 	// outgoing re-resolution plus dataflow/ref-facts refresh.
