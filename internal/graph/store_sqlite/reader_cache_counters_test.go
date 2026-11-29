@@ -182,3 +182,36 @@ func BenchmarkWriterCacheCounters(b *testing.B) {
 	b.StopTimer()
 	require.Zero(b, s.writerCache.skipped.Load())
 }
+
+func TestWriterCacheSampleCadenceStillObservesSkipAndReset(t *testing.T) {
+	s, _ := openWALReclaimStore(t)
+	defer func() { _ = s.Close() }()
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+	seedWALChurnTable(t, s)
+	ctx := t.Context()
+	runtimeSampler := s.writeMu.onRelease.Load()
+	s.writeMu.onRelease.Store(runtimeSampler)
+	defer s.writeMu.onRelease.Store(runtimeSampler)
+	// Force all 16 cadence positions once. Under an idle writer, one sample
+	// must be performed and all 16 releases have been observed. Explicit
+	// sampling is intentionally unaffected by the cadence counter.
+	before := s.writerCache.releases.Load()
+	for range writerCacheSampleEvery {
+		s.writeMu.Lock()
+		s.writeMu.Unlock()
+	}
+	require.Equal(t, int64(writerCacheSampleEvery), int64(s.writerCache.releases.Load()-before))
+	s.writerCache.releases.Store(0)
+	conn, err := s.writerDB.Conn(ctx)
+	require.NoError(t, err)
+	beforeSkip := s.ReaderWaitMark().WriterCacheSkipped
+	for range writerCacheSampleEvery - 1 {
+		s.writeMu.Lock()
+		s.writeMu.Unlock()
+	}
+	s.writeMu.Lock()
+	s.writeMu.Unlock()
+	require.Equal(t, beforeSkip+writerCacheSampleEvery, s.ReaderWaitMark().WriterCacheSkipped)
+	require.NoError(t, conn.Close())
+}
