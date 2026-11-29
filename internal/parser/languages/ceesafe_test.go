@@ -1,0 +1,197 @@
+package languages
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+func ceeSafeNodes(t *testing.T, src string) (map[string]*graph.Node, []*graph.Edge) {
+	t.Helper()
+	res, err := NewCeeSafeExtractor().Extract("geo.cee", []byte(src))
+	require.NoError(t, err)
+	nodes := make(map[string]*graph.Node, len(res.Nodes))
+	for _, n := range res.Nodes {
+		require.NotContains(t, nodes, n.ID, "duplicate node ID")
+		nodes[n.ID] = n
+	}
+	return nodes, res.Edges
+}
+
+func assertCeeSafeNode(t *testing.T, nodes map[string]*graph.Node, id string, kind graph.NodeKind, name string, start, end int) *graph.Node {
+	t.Helper()
+	n, ok := nodes[id]
+	require.True(t, ok, "missing node %s", id)
+	assert.Equal(t, kind, n.Kind, id)
+	assert.Equal(t, name, n.Name, id)
+	assert.Equal(t, start, n.StartLine, id+" start")
+	assert.Equal(t, end, n.EndLine, id+" end")
+	assert.Equal(t, "ceesafe", n.Language, id)
+	return n
+}
+
+func hasCeeSafeEdge(edges []*graph.Edge, kind graph.EdgeKind, from, to string) bool {
+	for _, e := range edges {
+		if e.Kind == kind && e.From == from && e.To == to {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCeeSafeExtractor_Basics(t *testing.T) {
+	src := `import geo.shapes;
+import base;
+
+public struct Point {
+    x: f64;
+    y: f64;
+
+    public fn norm(this) -> f64 {
+        return sqrt(this.x * this.x + this.y * this.y);
+    }
+}
+
+enum Color {
+    Red,
+    Green,
+}
+
+public interface Shape {
+    fn area(borrow this) -> f64;
+    fn name(borrow this) -> String {
+        return "shape";
+    }
+}
+
+impl Shape for Point {
+    fn area(borrow this) -> f64 {
+        return 0.0;
+    }
+}
+
+public async fn distance(a: Point, b: Point) -> f64 {
+    let dx = a.x - b.x;
+    return dx;
+}
+
+fn first<T: Into<Vector<U>>, U>(items: Slice<T>) -> T {
+    return items[0];
+}
+`
+	nodes, edges := ceeSafeNodes(t, src)
+
+	assertCeeSafeNode(t, nodes, "geo.cee::Point", graph.KindType, "Point", 4, 11)
+	assertCeeSafeNode(t, nodes, "geo.cee::Color", graph.KindType, "Color", 13, 16)
+	assertCeeSafeNode(t, nodes, "geo.cee::Shape", graph.KindInterface, "Shape", 18, 23)
+
+	assertCeeSafeNode(t, nodes, "geo.cee::distance", graph.KindFunction, "distance", 31, 34)
+	generic := assertCeeSafeNode(t, nodes, "geo.cee::first", graph.KindFunction, "first", 36, 38)
+	assert.Nil(t, generic.Meta)
+
+	// A method in a type body and one in an `impl ... for ...` block are
+	// KindMethod nodes named by the bare method, owned by the type.
+	norm := assertCeeSafeNode(t, nodes, "geo.cee::Point.norm", graph.KindMethod, "norm", 8, 10)
+	assert.Equal(t, "Point", norm.Meta["receiver"])
+	implArea := assertCeeSafeNode(t, nodes, "geo.cee::Point.area", graph.KindMethod, "area", 26, 28)
+	assert.Equal(t, "Point", implArea.Meta["receiver"])
+	assert.True(t, hasCeeSafeEdge(edges, graph.EdgeMemberOf, "geo.cee::Point.norm", "geo.cee::Point"))
+	assert.True(t, hasCeeSafeEdge(edges, graph.EdgeMemberOf, "geo.cee::Point.area", "geo.cee::Point"))
+
+	// An interface method signature ending in `;` stays on its own line
+	// instead of running into the next method.
+	sig := assertCeeSafeNode(t, nodes, "geo.cee::Shape.area", graph.KindMethod, "area", 19, 19)
+	assert.Equal(t, "Shape", sig.Meta["receiver"])
+	assertCeeSafeNode(t, nodes, "geo.cee::Shape.name", graph.KindMethod, "name", 20, 22)
+	assert.True(t, hasCeeSafeEdge(edges, graph.EdgeMemberOf, "geo.cee::Shape.area", "geo.cee::Shape"))
+
+	for _, id := range []string{"geo.cee::Point", "geo.cee::distance", "geo.cee::Point.norm", "geo.cee::Shape.area"} {
+		assert.True(t, hasCeeSafeEdge(edges, graph.EdgeDefines, "geo.cee", id), id)
+	}
+
+	assert.True(t, hasCeeSafeEdge(edges, graph.EdgeImports, "geo.cee", "unresolved::import::geo.shapes"))
+	assert.True(t, hasCeeSafeEdge(edges, graph.EdgeImports, "geo.cee", "unresolved::import::base"))
+	for _, e := range edges {
+		if e.Kind == graph.EdgeImports && e.To == "unresolved::import::geo.shapes" {
+			assert.Equal(t, 1, e.Line)
+		}
+	}
+}
+
+func TestCeeSafeExtractor_BodilessDeclarations(t *testing.T) {
+	src := `extern "C" {
+    fn puts(s: borrow u8) -> i32;
+    fn memset(dst: borrow mut u8, value: i32, n: [u8; 4]) -> borrow mut u8;
+    struct FILE;
+}
+
+fn twice(x: i32) -> i32 => x * 2;
+
+fn after() {
+    puts("x");
+}
+`
+	nodes, _ := ceeSafeNodes(t, src)
+
+	assertCeeSafeNode(t, nodes, "geo.cee::puts", graph.KindFunction, "puts", 2, 2)
+	// The `;` inside `[u8; 4]` does not end the declaration early.
+	assertCeeSafeNode(t, nodes, "geo.cee::memset", graph.KindFunction, "memset", 3, 3)
+	assertCeeSafeNode(t, nodes, "geo.cee::FILE", graph.KindType, "FILE", 4, 4)
+	assertCeeSafeNode(t, nodes, "geo.cee::twice", graph.KindFunction, "twice", 7, 7)
+	assertCeeSafeNode(t, nodes, "geo.cee::after", graph.KindFunction, "after", 9, 11)
+}
+
+// Two impl blocks may give one type methods with the same name, one per
+// interface. They stay separate nodes: the first keeps the plain ID and the
+// second gets a line suffix.
+func TestCeeSafeExtractor_SameMethodInTwoImpls(t *testing.T) {
+	src := `struct Money {
+    cents: i64;
+}
+
+impl Display for Money {
+    fn fmt(borrow this) -> String {
+        return "display";
+    }
+}
+
+impl<T> Debug<T> for geo.Money<T> {
+    fn fmt(borrow this) -> String {
+        return "debug";
+    }
+}
+
+impl Into<Remote> for Remote {
+    fn into(this) -> Remote {
+        return this;
+    }
+}
+`
+	nodes, edges := ceeSafeNodes(t, src)
+
+	first := assertCeeSafeNode(t, nodes, "geo.cee::Money.fmt", graph.KindMethod, "fmt", 6, 8)
+	second := assertCeeSafeNode(t, nodes, "geo.cee::Money.fmt_L12", graph.KindMethod, "fmt", 12, 14)
+	assert.Equal(t, "Money", first.Meta["receiver"])
+	assert.Equal(t, "Money", second.Meta["receiver"])
+	assert.True(t, hasCeeSafeEdge(edges, graph.EdgeMemberOf, "geo.cee::Money.fmt_L12", "geo.cee::Money"))
+
+	// A receiver type defined elsewhere gets no member_of edge.
+	remote := assertCeeSafeNode(t, nodes, "geo.cee::Remote.into", graph.KindMethod, "into", 18, 20)
+	assert.Equal(t, "Remote", remote.Meta["receiver"])
+	for _, e := range edges {
+		if e.Kind == graph.EdgeMemberOf {
+			assert.NotEqual(t, "geo.cee::Remote.into", e.From)
+		}
+	}
+}
+
+func TestCeeSafeExtractor_EmptyInput(t *testing.T) {
+	res, err := NewCeeSafeExtractor().Extract("e.cee", []byte(""))
+	require.NoError(t, err)
+	require.Len(t, res.Nodes, 1)
+	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
+	assert.Empty(t, res.Edges)
+}
