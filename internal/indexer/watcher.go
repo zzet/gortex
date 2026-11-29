@@ -377,13 +377,12 @@ var (
 	errStartupBarrierIncomplete = errors.New("watcher: startup marker barrier incomplete")
 )
 
-// defaultStartupBarrierTimeout bounds the Darwin startup marker barrier.
+// defaultStartupBarrierTimeout bounds backend readiness and the Darwin startup marker barrier.
 const defaultStartupBarrierTimeout = 5 * time.Second
 
-// startupBarrierTimeout returns the Darwin startup-barrier budget.
-// GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT overrides it with any Go duration
-// ("15s", "500ms") for installs whose FSEvents delivery is slower than the
-// default allows — a very large tree, a busy machine, or a network volume.
+// startupBarrierTimeout returns the backend readiness and Darwin marker budgets.
+// GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT overrides each with a Go duration
+// ("15s", "500ms") for large directory trees, busy hosts, and slower mounts.
 // An unparseable or non-positive value keeps the default.
 func startupBarrierTimeout() time.Duration {
 	raw := os.Getenv("GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT")
@@ -674,6 +673,8 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	}()
 	// Wait for the backend to become ready or fail fast on early
 	// initialisation errors (e.g. an inotify add returning ENOSPC).
+	// Linux registers the initial directory tree before signalling ready.
+	startupTimeout := startupBarrierTimeout()
 	select {
 	case <-ready:
 	case err := <-watchErr:
@@ -694,9 +695,9 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 			return nil
 		}
 		return err
-	case <-time.After(5 * time.Second):
+	case <-time.After(startupTimeout):
 		cancel()
-		return errors.New("watcher: backend did not become ready within 5s")
+		return fmt.Errorf("watcher: backend did not become ready within %s", startupTimeout)
 	}
 	// FSEvents reports its stream as "started" before its startup replay has
 	// drained. Synthetic exists events and genuine writes are indistinguishable,
