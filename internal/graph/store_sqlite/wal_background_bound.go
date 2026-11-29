@@ -66,9 +66,13 @@ var (
 	walBoundWakeEvery = 100 * time.Millisecond
 )
 
-// walBoundFactor places the bound in multiples of the reclaim threshold:
-// the reclaim's urgent line, 512 MiB with the default threshold.
-const walBoundFactor = walReclaimUrgentFactor
+// walBoundFactor places the bound in multiples of the reclaim threshold: 1 GiB
+// with the default threshold, the pressure mark's size, below the ceiling, the
+// hard cap and the last resort. At twice the threshold (512 MiB) warm-up of
+// the gortex repository took 16% longer than without the bound, because every
+// episode stops the producers while the remainder is copied and synced; a
+// larger bound means half the episodes.
+const walBoundFactor = walPressureMarkFactor
 
 // resolveWALBoundBytes is the bound for a reclaim configuration:
 // walBoundFactor x the threshold, or GORTEX_SQLITE_WAL_BOUND_MB, clamped to

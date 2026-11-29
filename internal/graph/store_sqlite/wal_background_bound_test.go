@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -15,11 +16,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The bound cases run the reclaim loop at a 2 MiB threshold, so the bound is
-// 4 MiB: walBoundCaseBytes. One churn write appends about 1 MiB of frames.
+// The bound cases run the reclaim loop at a 2 MiB threshold with a 4 MiB
+// bound: walBoundCaseBytes. One churn write appends about 1 MiB of frames.
 const (
 	walBoundCaseThresholdMB = 2
-	walBoundCaseBytes       = 2 * walBoundCaseThresholdMB << 20
+	walBoundCaseMB          = 4
+	walBoundCaseBytes       = walBoundCaseMB << 20
 )
 
 // openWALBoundStore opens an on-disk store whose reclaim loop (and with it
@@ -28,6 +30,9 @@ const (
 func openWALBoundStore(t *testing.T) (*Store, string) {
 	t.Helper()
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", strconv.Itoa(walBoundCaseThresholdMB))
+	if _, set := os.LookupEnv("GORTEX_SQLITE_WAL_BOUND_MB"); !set {
+		t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", strconv.Itoa(walBoundCaseMB))
+	}
 	setWALReclaimCadence(t, 20*time.Millisecond, 10*time.Millisecond, 50*time.Millisecond)
 	s, path := openWALReclaimStore(t)
 	t.Cleanup(func() { _ = s.Close() })
@@ -556,6 +561,7 @@ func TestWALBoundKillSwitch(t *testing.T) {
 		want int64
 	}{
 		{"", walBoundCaseBytes},
+		{"default", walBoundFactor * walBoundCaseThresholdMB << 20},
 		{"6", 6 << 20},
 		{"1", walBoundCaseThresholdMB << 20}, // clamped up to the threshold
 		{"999999", 1 << 30},                  // clamped down to the ceiling
@@ -563,7 +569,12 @@ func TestWALBoundKillSwitch(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("bound_mb=%q", tc.env), func(t *testing.T) {
-			if tc.env != "" {
+			switch tc.env {
+			case "":
+			case "default":
+				// Empty reads as unset: the bound nothing overrides.
+				t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "")
+			default:
 				t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", tc.env)
 			}
 			s, path := openWALBoundStore(t)

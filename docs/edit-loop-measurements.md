@@ -415,7 +415,7 @@ that keeps the log pinned past the reclaim's wait, or the cap, ends the wait as
 a miss, after which nobody waits for 30 s and one `wal bound missed` log line
 names the blocker.
 
-The bound defaults to twice `GORTEX_SQLITE_WAL_RECLAIM_MB` (512 MiB at the
+The bound defaults to four times `GORTEX_SQLITE_WAL_RECLAIM_MB` (1 GiB at the
 default 256 MiB threshold). `GORTEX_SQLITE_WAL_BOUND_MB` overrides it, clamped
 between the reclaim threshold and the WAL ceiling; `GORTEX_SQLITE_WAL_BOUND_MB=0`
 turns the bound off. It is a bound at commit boundaries, not a byte quota: a
