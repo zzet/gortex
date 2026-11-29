@@ -750,7 +750,7 @@ func (idx *placeholderSourceIndex) applyDeferredForScopeApplied(
 		for i := range moves {
 			moves[i].identity = idx.currentIdentity(moves[i].identity)
 		}
-		moved, ok := reconcileIndexedPlaceholderSourcesApplied(g, finder, moves, 0)
+		moved, ok := reconcileIndexedPlaceholderSourcesAppliedWithWindow(g, finder, moves, 0)
 		if !ok {
 			// Retain idx.deferred for retry and clear the pass census so the
 			// next pass re-discovers surviving unresolved-from sites with their
@@ -804,6 +804,14 @@ func (idx *placeholderSourceIndex) applyDeferredForScopeApplied(
 // graph locks) before ReindexEdges runs, so the SQLite one-connection contract
 // and in-memory mutation safety are both preserved.
 func reconcileIndexedPlaceholderSourcesApplied(
+	g graph.Store,
+	finder graph.EdgeIdentityBatchFinder,
+	moves []placeholderSourceMove,
+) (int, bool) {
+	return reconcileIndexedPlaceholderSourcesAppliedWithWindow(g, finder, moves, 0)
+}
+
+func reconcileIndexedPlaceholderSourcesAppliedWithWindow(
 	g graph.Store,
 	finder graph.EdgeIdentityBatchFinder,
 	moves []placeholderSourceMove,
@@ -881,7 +889,7 @@ func reconcilePlaceholderSourcesWithWindow(g graph.Store, idx *placeholderSource
 	if idx != nil {
 		idx.ensure(g)
 		if finder, ok := g.(graph.EdgeIdentityBatchFinder); ok {
-			moved, ok := reconcileIndexedPlaceholderSourcesApplied(g, finder, idx.take(repoints), maxWait)
+			moved, ok := reconcileIndexedPlaceholderSourcesAppliedWithWindow(g, finder, idx.take(repoints), maxWait)
 			if !ok {
 				idx.beginPass()
 			}

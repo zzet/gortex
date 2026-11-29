@@ -565,3 +565,87 @@ func missingHelper() {}
 	}
 	require.True(t, sawImplements, "derived InferImplements pass must still run when ResolveAllContext returns ErrReindexWriteRefused")
 }
+
+func TestMultiIndexerRunPreEnrichResolveAbortsOnMasterRefusalAndWithholdsCertification(t *testing.T) {
+	appRoot := t.TempDir()
+	libRoot := t.TempDir()
+	configPath := aliasRebindFixture(t, appRoot)
+	writeFileMk(t, filepath.Join(libRoot, "lib.ts"), "export function sharedHelper() { return 42 }\n")
+
+	appEntry := config.RepoEntry{Path: appRoot, Name: "app", Workspace: "ws"}
+	libEntry := config.RepoEntry{Path: libRoot, Name: "lib", Workspace: "ws"}
+	configFile := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{appEntry, libEntry}}
+	gc.SetConfigPath(configFile)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(configFile)
+	require.NoError(t, err)
+
+	seed, store := newSQLiteIndexer(t)
+	invalidateTSAliasCollection(appRoot)
+	invalidateTSAliasCollection(libRoot)
+	mi := NewMultiIndexer(store, seed.registry, search.NewNull(), cm, zap.NewNop())
+	_, err = mi.TrackRepoCtx(t.Context(), libEntry)
+	require.NoError(t, err)
+	_, err = mi.TrackRepoCtx(t.Context(), appEntry)
+	require.NoError(t, err)
+
+	// Trigger a deferred alias pass in app that also adds a cross-repo unresolved call.
+	writeFileMk(t, configPath, `{"compilerOptions":{"paths":{"~/*":["new/*"]}}}`)
+	idx := mi.GetIndexer("app")
+	idx.SetDeferResolve(true)
+	_, err = idx.IndexCtx(t.Context(), appRoot)
+	require.NoError(t, err)
+
+	// Add a legacy node without WorkspaceID to prove BackfillWorkspaceSlugs is
+	// skipped on master refusal, plus a cross-repo call edge that only
+	// CrossRepoResolver resolves.
+	store.AddBatch([]*graph.Node{
+		{ID: "app/legacy.ts", Kind: graph.KindFile, Name: "legacy.ts", FilePath: "app/legacy.ts", RepoPrefix: "app", Language: "typescript"},
+		{ID: "app/legacy.ts::caller", Kind: graph.KindFunction, Name: "caller", FilePath: "app/legacy.ts", RepoPrefix: "app", Language: "typescript"},
+	}, []*graph.Edge{
+		{From: "app/legacy.ts", To: "lib/lib.ts", Kind: graph.EdgeImports, FilePath: "app/legacy.ts", Line: 1, CrossRepo: true},
+		{From: "app/legacy.ts::caller", To: "unresolved::sharedHelper", Kind: graph.EdgeCalls, FilePath: "app/legacy.ts", Line: 2},
+	})
+
+	restoreTimeout := store.SetBusyRetryTimeoutForTest(40 * time.Millisecond)
+	defer restoreTimeout()
+	contended := &gateHoldingReindexStore{Store: store}
+	mi.graph = contended
+	err = mi.RunPreEnrichResolve(t.Context(), nil, nil)
+	mi.graph = store
+
+	require.ErrorIs(t, err, resolver.ErrReindexWriteRefused)
+	require.Equal(t, int32(1), contended.dropped.Load())
+
+	legacy := store.GetNode("app/legacy.ts")
+	require.NotNil(t, legacy)
+	require.Empty(t, legacy.WorkspaceID, "BackfillWorkspaceSlugs must not run after master ErrReindexWriteRefused")
+
+	callerEdges := store.GetOutEdges("app/legacy.ts::caller")
+	require.Len(t, callerEdges, 1)
+	require.Equal(t, "unresolved::sharedHelper", callerEdges[0].To, "CrossRepoResolver must not run after master ErrReindexWriteRefused")
+
+	digest, err := store.TSAliasDigest("app")
+	require.NoError(t, err)
+	require.Empty(t, digest, "deferred alias certification must be withheld on master refusal")
+	require.NotNil(t, idx.deferredAliases.Load())
+
+	// Retry without contention completes master, backfill, cross-repo, and certification.
+	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+	legacy = store.GetNode("app/legacy.ts")
+	require.NotNil(t, legacy)
+	require.Equal(t, "ws", legacy.WorkspaceID)
+	var sawCrossBound bool
+	for _, e := range store.GetOutEdges("app/legacy.ts::caller") {
+		if e.Kind == graph.EdgeCalls && e.To == "lib/lib.ts::sharedHelper" {
+			sawCrossBound = true
+		}
+	}
+	require.True(t, sawCrossBound)
+	require.Equal(t, "app/new/auth.ts::useRedirect", callTargetForName(t, store, "app/pages/index.ts", "run"))
+	digest, err = store.TSAliasDigest("app")
+	require.NoError(t, err)
+	require.NotEmpty(t, digest)
+	require.Nil(t, idx.deferredAliases.Load())
+}
