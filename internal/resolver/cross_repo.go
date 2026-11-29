@@ -117,10 +117,12 @@ type CrossRepoResolver struct {
 	importedDirsByFile map[string]map[string]struct{}
 	jsTSBindingsByFile map[string]map[string]string
 	// Per-pass cache for JS/TS local require() resolution so parallel workers
-	// share out-edge adjacency and tracked-npm target lookups without N+1 reads.
+	// share out-edge adjacency, node lookups, and tracked-npm target/probe lookups without N+1 reads.
 	requireCacheMu     sync.RWMutex
 	outEdgesByFile     map[string][]*graph.Edge
 	requireTargetCache map[string]jsRequireTarget
+	requireNodeByID    map[string]*graph.Node
+	npmProbeCache      map[npmProbeKey]*graph.Node
 	// depModuleIndex bridges Go imports to dep::<module> contract
 	// nodes from the caller's go.mod. Same shape and rationale as
 	// the field of the same name on Resolver — see resolver.go for
@@ -777,6 +779,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 	})
 	defer bridge.finish()
 	defer cr.clearRequireCache()
+	defer cr.clearDirIndexes()
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
@@ -848,7 +851,6 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 	}
 
 	cr.buildDirIndexes()
-	defer cr.clearDirIndexes()
 	cr.buildDepModuleIndex()
 	defer cr.clearDepModuleIndex()
 	cr.buildReachableReposIndex()
@@ -937,6 +939,15 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 			if workers < 1 {
 				workers = 1
 			}
+			cloneImports := cr.edgesEnabled && cr.prober != nil
+			if !cloneImports {
+				for _, e := range sc {
+					if e != nil && e.Meta != nil && e.Meta[graph.JSLexicalBindingMeta] == graph.JSLexicalRequire {
+						cloneImports = true
+						break
+					}
+				}
+			}
 			type crossRepoJob struct {
 				orig            *graph.Edge
 				oldTo           string
@@ -948,8 +959,14 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 				origin          string
 				tier            string
 				meta            map[string]any
+				demotedGoFile   string
 			}
-			perWorkerJobs := make([][]crossRepoJob, workers)
+			perWorkerBatch := make([][]graph.EdgeReindex, workers)
+			perWorkerUndo := make([][]crossRepoEdgeUndo, workers)
+			var perWorkerJobs [][]crossRepoJob
+			if cloneImports {
+				perWorkerJobs = make([][]crossRepoJob, workers)
+			}
 			perWorkerStats := make([]*CrossRepoStats, workers)
 			var wg sync.WaitGroup
 			chunk := (len(sc) + workers - 1) / workers
@@ -966,104 +983,157 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 				go func(idx int, slice []*graph.Edge) {
 					defer wg.Done()
 					ws := &CrossRepoStats{ByRepo: make(map[string]int)}
+					var batch []graph.EdgeReindex
+					var undo []crossRepoEdgeUndo
 					var jobs []crossRepoJob
 					var scratchBatch []graph.EdgeReindex
 					for _, edge := range slice {
 						if ctx.Err() != nil {
 							break
 						}
-						// Operate on a shallow clone so sibling workers reading
-						// graph adjacency (e.g. local require() barrel walks)
-						// never race with in-place Edge.To / Edge.Meta writes.
-						clone := cloneEdgeForResolve(edge)
-						scratchBatch = scratchBatch[:0]
-						cr.resolveEdge(clone, ws, &scratchBatch)
-						if len(scratchBatch) > 0 {
-							jobs = append(jobs, crossRepoJob{
-								orig:            edge,
-								oldTo:           scratchBatch[0].OldTo,
-								newTo:           clone.To,
-								kind:            clone.Kind,
-								crossRepo:       clone.CrossRepo,
-								confidence:      clone.Confidence,
-								confidenceLabel: clone.ConfidenceLabel,
-								origin:          clone.Origin,
-								tier:            clone.Tier,
-								meta:            clone.Meta,
-							})
+						if cloneImports && (edge.Kind == graph.EdgeImports || edge.Kind == graph.EdgeReExports) {
+							// Clone only import/re-export edges when sibling workers may
+							// walk adjacency (require() chunks or remote-stitch probes).
+							clone := cloneEdgeForResolve(edge)
+							scratchBatch = scratchBatch[:0]
+							demoted := cr.resolveEdge(clone, ws, &scratchBatch)
+							if len(scratchBatch) > 0 {
+								jobs = append(jobs, crossRepoJob{
+									orig:            edge,
+									oldTo:           scratchBatch[0].OldTo,
+									newTo:           clone.To,
+									kind:            clone.Kind,
+									crossRepo:       clone.CrossRepo,
+									confidence:      clone.Confidence,
+									confidenceLabel: clone.ConfidenceLabel,
+									origin:          clone.Origin,
+									tier:            clone.Tier,
+									meta:            clone.Meta,
+									demotedGoFile:   demoted,
+								})
+							}
+							releaseResolverClone(clone)
+						} else {
+							origTo := edge.To
+							origKind := edge.Kind
+							origCrossRepo := edge.CrossRepo
+							origConf := edge.Confidence
+							origConfLabel := edge.ConfidenceLabel
+							origOrigin := edge.Origin
+							origTier := edge.Tier
+							origMeta := edge.Meta
+							demoted := cr.resolveEdge(edge, ws, &batch)
+							if edge.To != origTo {
+								undo = append(undo, crossRepoEdgeUndo{
+									edge:            edge,
+									to:              origTo,
+									kind:            origKind,
+									crossRepo:       origCrossRepo,
+									confidence:      origConf,
+									confidenceLabel: origConfLabel,
+									origin:          origOrigin,
+									tier:            origTier,
+									meta:            origMeta,
+									demotedGoFile:   demoted,
+								})
+							}
 						}
-						releaseResolverClone(clone)
 						processed.Add(1)
 					}
 					perWorkerStats[idx] = ws
-					perWorkerJobs[idx] = jobs
+					perWorkerBatch[idx] = batch
+					perWorkerUndo[idx] = undo
+					if cloneImports {
+						perWorkerJobs[idx] = jobs
+					}
 				}(w, sc[start:end])
 			}
 			wg.Wait()
 			if err := ctx.Err(); err != nil {
+				for i := range perWorkerUndo {
+					for _, u := range perWorkerUndo[i] {
+						u.restore()
+					}
+				}
 				return stats, err
 			}
 
 			var scBatch []graph.EdgeReindex
-			var scClones []graph.Edge
-			var scJobs []crossRepoJob
-			totalJobs := 0
-			for i := range perWorkerJobs {
-				totalJobs += len(perWorkerJobs[i])
+			var demotedByEdge map[*graph.Edge]string
+			var undoByEdge map[*graph.Edge]crossRepoEdgeUndo
+			for i := range perWorkerBatch {
+				scBatch = append(scBatch, perWorkerBatch[i]...)
 			}
-			if totalJobs > 0 {
-				scBatch = make([]graph.EdgeReindex, 0, totalJobs)
-				scClones = make([]graph.Edge, 0, totalJobs)
-				scJobs = make([]crossRepoJob, 0, totalJobs)
-				for i := range perWorkerJobs {
-					for _, job := range perWorkerJobs[i] {
-						c := *job.orig
-						c.To = job.newTo
-						c.Kind = job.kind
-						c.CrossRepo = job.crossRepo
-						c.Confidence = job.confidence
-						c.ConfidenceLabel = job.confidenceLabel
-						c.Origin = job.origin
-						c.Tier = job.tier
-						c.Meta = job.meta
-						scClones = append(scClones, c)
-						scJobs = append(scJobs, job)
-						scBatch = append(scBatch, graph.EdgeReindex{Edge: &scClones[len(scClones)-1], OldTo: job.oldTo})
+			for i := range perWorkerUndo {
+				for _, u := range perWorkerUndo[i] {
+					if u.demotedGoFile != "" {
+						if demotedByEdge == nil {
+							demotedByEdge = make(map[*graph.Edge]string)
+						}
+						demotedByEdge[u.edge] = u.demotedGoFile
 					}
+					if undoByEdge == nil {
+						undoByEdge = make(map[*graph.Edge]crossRepoEdgeUndo)
+					}
+					undoByEdge[u.edge] = u
+				}
+			}
+			for i := range perWorkerJobs {
+				for _, job := range perWorkerJobs[i] {
+					if undoByEdge == nil {
+						undoByEdge = make(map[*graph.Edge]crossRepoEdgeUndo)
+					}
+					undoByEdge[job.orig] = crossRepoEdgeUndo{
+						edge:            job.orig,
+						to:              job.orig.To,
+						kind:            job.orig.Kind,
+						crossRepo:       job.orig.CrossRepo,
+						confidence:      job.orig.Confidence,
+						confidenceLabel: job.orig.ConfidenceLabel,
+						origin:          job.orig.Origin,
+						tier:            job.orig.Tier,
+						meta:            job.orig.Meta,
+					}
+					job.orig.To = job.newTo
+					job.orig.Kind = job.kind
+					job.orig.CrossRepo = job.crossRepo
+					job.orig.Confidence = job.confidence
+					job.orig.ConfidenceLabel = job.confidenceLabel
+					job.orig.Origin = job.origin
+					job.orig.Tier = job.tier
+					job.orig.Meta = job.meta
+					if job.demotedGoFile != "" {
+						if demotedByEdge == nil {
+							demotedByEdge = make(map[*graph.Edge]string)
+						}
+						demotedByEdge[job.orig] = job.demotedGoFile
+					}
+					scBatch = append(scBatch, graph.EdgeReindex{Edge: job.orig, OldTo: job.oldTo})
 				}
 			}
 			if len(scBatch) > 0 {
 				if cr.validateLiveness {
-					scBatch = cr.filterLiveReindex(scBatch)
+					scBatch = cr.filterLiveReindexWithUndo(scBatch, undoByEdge)
 				}
 				if len(scBatch) > 0 {
 					if !cr.applyReindexEdges(scBatch) {
+						for _, ri := range scBatch {
+							if u, ok := undoByEdge[ri.Edge]; ok {
+								u.restore()
+							}
+						}
 						stats.WriteRefused = true
 						stats.Unresolved += len(sc)
 						return stats, fmt.Errorf("%w: %d cross-repo edge(s)", ErrReindexWriteRefused, len(scBatch))
-					}
-					live := make(map[*graph.Edge]struct{}, len(scBatch))
-					for _, ri := range scBatch {
-						live[ri.Edge] = struct{}{}
-					}
-					for i, job := range scJobs {
-						if _, ok := live[&scClones[i]]; !ok {
-							continue
-						}
-						job.orig.To = job.newTo
-						job.orig.Kind = job.kind
-						job.orig.CrossRepo = job.crossRepo
-						job.orig.Confidence = job.confidence
-						job.orig.ConfidenceLabel = job.confidenceLabel
-						job.orig.Origin = job.origin
-						job.orig.Tier = job.tier
-						job.orig.Meta = job.meta
 					}
 					// Moves wait for the last page, as in ResolveAll
 					// (placeholderSourceIndex.deferRepoints).
 					cr.placeholderSrcIdx.deferRepoints(cr.graph, scBatch, cr.inMemoryRepoForEdge)
 					for _, ri := range scBatch {
 						cr.noteRetargetedCall(ri.Edge)
+						if f := demotedByEdge[ri.Edge]; f != "" {
+							cr.noteDemotedGoModuleFile(f)
+						}
 					}
 					reindexTotal += len(scBatch)
 					DetectCrossRepoEdgesForReindexes(cr.graph, scBatch)
@@ -1262,6 +1332,7 @@ func (cr *CrossRepoResolver) drainNonFrontierRepointsLocked(allowedRepoint func(
 // scopes. Caller holds cr.mu.
 func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepoStats {
 	defer cr.clearRequireCache()
+	defer cr.clearDirIndexes()
 	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	if len(edges) == 0 {
 		return stats
@@ -1296,42 +1367,104 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 		return stats
 	}
 
+	var importPending, restPending []*graph.Edge
+	for _, edge := range pending {
+		if (edge.Kind == graph.EdgeImports || edge.Kind == graph.EdgeReExports) &&
+			strings.HasPrefix(graph.UnresolvedName(edge.To), "import::") {
+			importPending = append(importPending, edge)
+		} else {
+			restPending = append(restPending, edge)
+		}
+	}
+
 	cr.buildDirIndexes()
-	defer cr.clearDirIndexes()
 	cr.buildDepModuleIndex()
 	defer cr.clearDepModuleIndex()
-	cr.buildReachableReposIndex()
-	defer cr.clearReachableReposIndex()
 	cr.warmLookupCache(pending)
 	defer cr.clearLookupCache()
 
-	batchStats := &CrossRepoStats{ByRepo: make(map[string]int)}
-	var reindexBatch []graph.EdgeReindex
-	for _, edge := range pending {
-		c := *edge
-		c.Meta = maps.Clone(edge.Meta)
-		cr.resolveEdge(&c, batchStats, &reindexBatch)
-	}
-	if len(reindexBatch) > 0 && !cr.applyReindexEdges(reindexBatch) {
-		stats.WriteRefused = true
-		stats.Unresolved += len(pending)
-		return stats
-	}
-	stats.Resolved += batchStats.Resolved
-	stats.Unresolved += batchStats.Unresolved
-	stats.CrossRepoEdges += batchStats.CrossRepoEdges
-	for repo, n := range batchStats.ByRepo {
-		stats.ByRepo[repo] += n
-	}
-	if len(reindexBatch) > 0 {
-		for _, ri := range reindexBatch {
-			cr.noteRetargetedCall(ri.Edge)
+	if len(importPending) > 0 {
+		phase1Stats := &CrossRepoStats{ByRepo: make(map[string]int)}
+		var importReindexBatch []graph.EdgeReindex
+		var demotedFiles []string
+		for _, edge := range importPending {
+			c := *edge
+			c.Meta = maps.Clone(edge.Meta)
+			if demoted := cr.resolveEdge(&c, phase1Stats, &importReindexBatch); demoted != "" {
+				demotedFiles = append(demotedFiles, demoted)
+			}
 		}
-		// nil index: scoped batches are repo- or file-sized, direct
-		// probes beat a whole-graph placeholder-source stream.
-		if _, ok := reconcilePlaceholderSourcesWithWindow(cr.graph, nil, reindexBatch, cr.passReindexMaxWait); !ok {
-			cr.placeholderSrcIdx.retainRepoints(repointsFromReindexes(reindexBatch, cr.inMemoryRepoForEdge))
+		if len(importReindexBatch) > 0 && !cr.applyReindexEdges(importReindexBatch) {
 			stats.WriteRefused = true
+			stats.Unresolved += len(pending)
+			return stats
+		}
+		stats.Resolved += phase1Stats.Resolved
+		stats.Unresolved += phase1Stats.Unresolved
+		stats.CrossRepoEdges += phase1Stats.CrossRepoEdges
+		for repo, n := range phase1Stats.ByRepo {
+			stats.ByRepo[repo] += n
+		}
+		for _, f := range demotedFiles {
+			cr.noteDemotedGoModuleFile(f)
+		}
+		if len(importReindexBatch) > 0 {
+			for _, ri := range importReindexBatch {
+				cr.noteRetargetedCall(ri.Edge)
+			}
+			if _, ok := reconcilePlaceholderSourcesWithWindow(cr.graph, nil, importReindexBatch, cr.passReindexMaxWait); !ok {
+				cr.placeholderSrcIdx.retainRepoints(repointsFromReindexes(importReindexBatch, cr.inMemoryRepoForEdge))
+				stats.WriteRefused = true
+				stats.Unresolved += len(restPending)
+				return stats
+			}
+			// Phase 1 committed resolved EdgeImports / EdgeReExports; invalidate
+			// per-file out-edge caches before Phase 2 inspects barrels/imports.
+			cr.clearRequireCache()
+		}
+	}
+
+	if len(restPending) > 0 {
+		// Build reachableReposByFile AFTER Phase 1 so newly resolved EdgeImports
+		// are visible to scopedCandidates; skipped completely when no Phase 2 edges exist.
+		cr.buildReachableReposIndex()
+		defer cr.clearReachableReposIndex()
+
+		phase2Stats := &CrossRepoStats{ByRepo: make(map[string]int)}
+		var restReindexBatch []graph.EdgeReindex
+		var demotedFiles []string
+		for _, edge := range restPending {
+			c := *edge
+			c.Meta = maps.Clone(edge.Meta)
+			if demoted := cr.resolveEdge(&c, phase2Stats, &restReindexBatch); demoted != "" {
+				demotedFiles = append(demotedFiles, demoted)
+			}
+		}
+		if len(restReindexBatch) > 0 && !cr.applyReindexEdges(restReindexBatch) {
+			stats.WriteRefused = true
+			stats.Unresolved += len(restPending)
+			return stats
+		}
+		stats.Resolved += phase2Stats.Resolved
+		stats.Unresolved += phase2Stats.Unresolved
+		stats.CrossRepoEdges += phase2Stats.CrossRepoEdges
+		for repo, n := range phase2Stats.ByRepo {
+			stats.ByRepo[repo] += n
+		}
+		for _, f := range demotedFiles {
+			cr.noteDemotedGoModuleFile(f)
+		}
+		if len(restReindexBatch) > 0 {
+			for _, ri := range restReindexBatch {
+				cr.noteRetargetedCall(ri.Edge)
+			}
+			// nil index: scoped batches are repo- or file-sized, direct
+			// probes beat a whole-graph placeholder-source stream.
+			if _, ok := reconcilePlaceholderSourcesWithWindow(cr.graph, nil, restReindexBatch, cr.passReindexMaxWait); !ok {
+				cr.placeholderSrcIdx.retainRepoints(repointsFromReindexes(restReindexBatch, cr.inMemoryRepoForEdge))
+				stats.WriteRefused = true
+				return stats
+			}
 		}
 	}
 	return stats
@@ -1350,6 +1483,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 // These maps are torn down via clearDirIndexes when the pass completes
 // so we don't keep ~N pointers alive between resolves.
 func (cr *CrossRepoResolver) buildDirIndexes() {
+	if cr.dirIndex != nil {
+		return
+	}
 	cr.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	cr.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	for file := range graph.FileNodeIdentitiesSeq(cr.graph, nil) {
@@ -1532,6 +1668,8 @@ func (cr *CrossRepoResolver) clearRequireCache() {
 	cr.requireCacheMu.Lock()
 	cr.outEdgesByFile = nil
 	cr.requireTargetCache = nil
+	cr.requireNodeByID = nil
+	cr.npmProbeCache = nil
 	cr.requireCacheMu.Unlock()
 }
 
@@ -1625,10 +1763,21 @@ func (cr *CrossRepoResolver) warmLookupCache(pending []*graph.Edge) {
 		if e == nil {
 			continue
 		}
+		bare := graph.UnresolvedName(e.To)
+		if b := jsLexicalCallBinding(e, bare); b != "" {
+			switch b {
+			case graph.JSPendingParameter, graph.JSLexicalLocal:
+				continue
+			case graph.JSLexicalRequire:
+				if e.From != "" {
+					idSet[e.From] = struct{}{}
+				}
+				continue
+			}
+		}
 		if e.From != "" {
 			idSet[e.From] = struct{}{}
 		}
-		bare := graph.UnresolvedName(e.To)
 		if name := identifierFromTarget(bare); name != "" {
 			nameSet[name] = struct{}{}
 		}
@@ -1829,13 +1978,40 @@ func (cr *CrossRepoResolver) cachedFindNodesByQualName(qualName string) []*graph
 	return cr.graph.GetNodesByQualNames([]string{qualName})[qualName]
 }
 
-func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) {
+type crossRepoEdgeUndo struct {
+	edge            *graph.Edge
+	to              string
+	kind            graph.EdgeKind
+	crossRepo       bool
+	confidence      float64
+	confidenceLabel string
+	origin          string
+	tier            string
+	meta            map[string]any
+	demotedGoFile   string
+}
+
+func (u crossRepoEdgeUndo) restore() {
+	if u.edge == nil {
+		return
+	}
+	u.edge.To = u.to
+	u.edge.Kind = u.kind
+	u.edge.CrossRepo = u.crossRepo
+	u.edge.Confidence = u.confidence
+	u.edge.ConfidenceLabel = u.confidenceLabel
+	u.edge.Origin = u.origin
+	u.edge.Tier = u.tier
+	u.edge.Meta = u.meta
+}
+
+func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string) {
 	oldTo := e.To
 	// Shared with the master resolver: a derived tests clone is never
 	// bound independently on any path (see resolutionExempt).
 	if resolutionExempt(e) {
 		stats.Unresolved++
-		return
+		return ""
 	}
 	// UnresolvedName handles BOTH the bare `unresolved::X` and the
 	// multi-repo `<repo>::unresolved::X` forms; a plain TrimPrefix only
@@ -1851,7 +2027,7 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 
 	switch {
 	case strings.HasSuffix(e.FilePath, ".go") && strings.HasPrefix(target, "extern::"):
-		cr.resolveGoExtern(e, strings.TrimPrefix(target, "extern::"), stats)
+		demotedGoFile = cr.resolveGoExtern(e, strings.TrimPrefix(target, "extern::"), stats)
 	case strings.HasPrefix(target, "import::"):
 		cr.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
 	case strings.HasPrefix(target, "*."):
@@ -1878,10 +2054,14 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 
 	if e.To != oldTo {
 		if !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
-			delete(e.Meta, "guard_reverted")
+			if _, has := e.Meta["guard_reverted"]; has {
+				e.Meta = maps.Clone(e.Meta)
+				delete(e.Meta, "guard_reverted")
+			}
 		}
 		*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 	}
+	return demotedGoFile
 }
 
 // filterLiveReindex validates a resolved batch before applying it on the
@@ -1891,6 +2071,10 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 // target is gone. O(batch) — only the edges that actually resolved, NOT the
 // whole pending set (an O(pending*out-degree) per-edge check stalled the pass).
 func (cr *CrossRepoResolver) filterLiveReindex(batch []graph.EdgeReindex) []graph.EdgeReindex {
+	return cr.filterLiveReindexWithUndo(batch, nil)
+}
+
+func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex, undoByEdge map[*graph.Edge]crossRepoEdgeUndo) []graph.EdgeReindex {
 	sites := make([]graph.EdgeSite, 0, len(batch))
 	targetIDs := make([]string, 0, len(batch))
 	for _, reindex := range batch {
@@ -1923,7 +2107,11 @@ func (cr *CrossRepoResolver) filterLiveReindex(batch []graph.EdgeReindex) []grap
 			continue
 		}
 		if !isSyntheticResolveTarget(edge.To) && targets[edge.To] == nil {
-			edge.To = reindex.OldTo
+			if u, ok := undoByEdge[edge]; ok {
+				u.restore()
+			} else {
+				edge.To = reindex.OldTo
+			}
 			continue
 		}
 		out = append(out, reindex)
@@ -2025,7 +2213,10 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	}
 	if target := cr.jsTSBindingsByFile[file][funcName]; target != "" {
 		if imported := cr.cachedGetNode(target); imported != nil && (imported.Kind == graph.KindFunction || imported.Kind == graph.KindMethod) {
-			delete(e.Meta, graph.JSPendingBindingMeta)
+			if _, has := e.Meta[graph.JSPendingBindingMeta]; has {
+				e.Meta = maps.Clone(e.Meta)
+				delete(e.Meta, graph.JSPendingBindingMeta)
+			}
 			e.To = imported.ID
 			stats.Resolved++
 			if isCrossRepoHop(cr.callerRepoPrefix(e), imported.RepoPrefix) {
@@ -2114,13 +2305,15 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
 	callerRepo := cr.callerRepoPrefix(e)
 	callerWS := cr.callerWorkspaceID(e)
+	callerFile := jsTSImportCallerFile(e)
+	origImportPath := importPath
 	ambiguousQualName := false
 
 	// npm-alias rewrite: see Resolver.resolveImport. Applied here too
 	// so a JS/TS import of an alias key resolves cross-repo to a
 	// locally-vendored real package when the per-repo pass left it
 	// unresolved.
-	importPath, npmAliased := rewriteNpmAliasImport(cr.npmAlias, e.FilePath, importPath)
+	importPath, npmAliased := rewriteNpmAliasImport(cr.npmAlias, callerFile, importPath)
 
 	// JS/TS relative + tsconfig-path-alias / baseUrl import: resolve the
 	// specifier onto the in-repo file (or exported symbol) it names, the
@@ -2128,7 +2321,7 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	// mostly a no-op once the per-repo pass has run; kept for parity so a
 	// JS/TS import edge reaching the cross-repo pass still unresolved gets
 	// the same treatment (issue #136).
-	if to := resolveJSTSImportTarget(cr.cachedGetNode, cr.pathAlias, jsTSImportCallerFile(e), importPath); to != "" {
+	if to := resolveJSTSImportTarget(cr.cachedGetNode, cr.pathAlias, callerFile, importPath); to != "" {
 		e.To = to
 		if picked := cr.cachedGetNode(to); picked != nil && isCrossRepoHop(callerRepo, picked.RepoPrefix) {
 			e.CrossRepo = true
@@ -2180,10 +2373,14 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	// A JS/TS bare specifier names a node_modules package or a workspace
 	// member — only a directory entry point is evidence. Mirrors
 	// Resolver.resolveImport; see isJSTSDirEntryPoint (issue #450).
-	bareJSTS := isJSTSBareSpecifier(jsTSImportCallerFile(e), importPath)
+	bareJSTS := isJSTSBareSpecifier(callerFile, importPath)
 	// Declared node_modules package — no in-repo directory is a candidate.
 	// Mirrors Resolver.resolveImport; see declaresExternalNpmDep.
-	externalNpmDep := bareJSTS && declaresExternalNpmDep(cr.npmDep, jsTSImportCallerFile(e), importPath)
+	externalNpmDep := bareJSTS && (declaresExternalNpmDep(cr.npmDep, callerFile, origImportPath) || declaresExternalNpmDep(cr.npmDep, callerFile, importPath))
+	bareMod, bareSym := importPath, ""
+	if bareJSTS {
+		bareMod, bareSym = splitImportSpecSymbol(importPath)
+	}
 	var sameRepo graph.FileNodeIdentity
 	var sameRepoFound bool
 	var sameRepoAll, crossRepoAll []graph.FileNodeIdentity
@@ -2207,7 +2404,7 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		// `*/bindings/go` directory sorts first. Collect every match so
 		// the workspace-aware pick below can prefer the importer's own
 		// workspace instead of the first one encountered.
-		if dirMatchesImport(filePathDir(file.FilePath), importPath) {
+		if dirMatchesImport(filePathDir(file.FilePath), bareMod) {
 			crossRepoAll = append(crossRepoAll, file)
 		}
 	}
@@ -2215,14 +2412,14 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	if externalNpmDep {
 		// Declared node_modules package — skip the cascade outright.
 	} else if cr.dirIndex != nil {
-		for _, file := range cr.dirIndex[importPath] {
+		for _, file := range cr.dirIndex[bareMod] {
 			consider(file)
 			if stop() {
 				break
 			}
 		}
 		if !sameRepoFound || collectAll {
-			for _, file := range cr.lastDirIndex[lastPathComponent(importPath)] {
+			for _, file := range cr.lastDirIndex[lastPathComponent(bareMod)] {
 				consider(file)
 				if stop() {
 					break
@@ -2232,7 +2429,7 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	} else {
 		for file := range graph.FileNodeIdentitiesSeq(cr.graph, nil) {
 			dir := filePathDir(file.FilePath)
-			if strings.HasSuffix(dir, lastPathComponent(importPath)) || dir == importPath {
+			if strings.HasSuffix(dir, lastPathComponent(bareMod)) || dir == bareMod {
 				consider(file)
 				if stop() {
 					break
@@ -2244,10 +2441,16 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	if sameRepoFound {
 		// Name-collision tie-break: prefer the same-repo file in the
 		// importing file's own package-manager workspace.
-		if workspaceFile, ok := cr.preferSameWorkspaceFile(e.FilePath, sameRepoAll); ok {
+		if workspaceFile, ok := cr.preferSameWorkspaceFile(callerFile, sameRepoAll); ok {
 			sameRepo = workspaceFile
 		}
-		e.To = sameRepo.ID
+		to := sameRepo.ID
+		if bareJSTS && bareSym != "" {
+			if symID := to + "::" + bareSym; cr.cachedGetNode(symID) != nil {
+				to = symID
+			}
+		}
+		e.To = to
 		stats.Resolved++
 		return
 	}
@@ -2256,8 +2459,14 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	// on the first ineligible candidate — a same-workspace instance (a
 	// worktree of the imported module tracked under its own prefix) may
 	// appear later in the list.
-	if picked, ok := cr.pickImportCandidate(callerWS, importPath, crossRepoAll); ok {
-		e.To = picked.ID
+	if picked, ok := cr.pickImportCandidate(callerWS, bareMod, crossRepoAll); ok {
+		to := picked.ID
+		if bareJSTS && bareSym != "" {
+			if symID := to + "::" + bareSym; cr.cachedGetNode(symID) != nil {
+				to = symID
+			}
+		}
+		e.To = to
 		stats.Resolved++
 		if isCrossRepoHop(callerRepo, picked.RepoPrefix) {
 			e.CrossRepo = true
@@ -2304,7 +2513,13 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	}
 
 	// External/unresolvable import.
-	e.To = "external::" + importPath
+	fallbackSpec := importPath
+	if npmAliased {
+		if _, origSym := splitImportSpecSymbol(origImportPath); origSym != "" {
+			fallbackSpec = origImportPath
+		}
+	}
+	e.To = "external::" + fallbackSpec
 	stats.Unresolved++
 }
 

@@ -61,9 +61,9 @@ func parkExactCall(e *graph.Edge) bool {
 
 // Eviction removes edges by destination, even though the import syntax is
 // owned by the consumer. Preserve its raw specifier for resolution after the edit.
-func restubJSImports(edges []*graph.Edge, evicted map[string]struct{}, moves []graph.EdgeReindex, callers []string) ([]graph.EdgeReindex, []string) {
+func restubJSImports(edges []*graph.Edge, evicted map[string]struct{}, moves []graph.EdgeReindex, callers []string, skipReExports bool) ([]graph.EdgeReindex, []string) {
 	for _, e := range edges {
-		if e == nil || (e.Kind != graph.EdgeImports && e.Kind != graph.EdgeReExports) || graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
+		if e == nil || (e.Kind != graph.EdgeImports && (skipReExports || e.Kind != graph.EdgeReExports)) || graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
 			continue
 		}
 		spec, _ := e.Meta[graph.JSImportSourceMeta].(string)

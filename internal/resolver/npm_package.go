@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -53,21 +55,63 @@ type npmProbeKey struct {
 	dir, spec string
 }
 
+type npmRequireResolveKey struct {
+	callerRepo, callerWS, pickedFile, lookupName, initialSpec string
+}
+
+type npmRequireResolveVal struct {
+	pick    *graph.Node
+	npmSpec string
+}
+
 type npmImportMemo struct {
-	probes map[npmProbeKey]*graph.Node
-	nodes  map[string]*graph.Node
+	probes   map[npmProbeKey]*graph.Node
+	nodes    map[string]*graph.Node
+	resolved map[npmRequireResolveKey]npmRequireResolveVal
 }
 
 func (m *npmImportMemo) getNode(cr *CrossRepoResolver, id string) *graph.Node {
 	if node, seen := m.nodes[id]; seen {
 		return node
 	}
-	node := cr.cachedGetNode(id)
+	node := cr.requireGetNode(id)
 	m.nodes[id] = node
 	return node
 }
 
+func (m *npmImportMemo) resolveTarget(
+	cr *CrossRepoResolver,
+	callerRepo, callerWS, pickedFile, lookupName, initialSpec string,
+	getNode func(string) *graph.Node,
+) (*graph.Node, string) {
+	key := npmRequireResolveKey{
+		callerRepo:  callerRepo,
+		callerWS:    callerWS,
+		pickedFile:  pickedFile,
+		lookupName:  lookupName,
+		initialSpec: initialSpec,
+	}
+	if m.resolved != nil {
+		if val, ok := m.resolved[key]; ok {
+			return val.pick, val.npmSpec
+		}
+	}
+	env := cr.jsRequireEnvMemo(callerRepo, callerWS, m, getNode)
+	pick, resolvedNpmSpec := resolveJSRequireFromTargetFile(env, pickedFile, lookupName, initialSpec)
+	if m.resolved == nil {
+		m.resolved = make(map[npmRequireResolveKey]npmRequireResolveVal)
+	}
+	m.resolved[key] = npmRequireResolveVal{pick: pick, npmSpec: resolvedNpmSpec}
+	return pick, resolvedNpmSpec
+}
+
 func (cr *CrossRepoResolver) trackedNpmImport(callerRepo, callerWS, importPath string, memo *npmImportMemo) *graph.Node {
+	return cr.trackedNpmImportWith(callerRepo, callerWS, importPath, memo, func(id string) *graph.Node {
+		return memo.getNode(cr, id)
+	})
+}
+
+func (cr *CrossRepoResolver) trackedNpmImportWith(callerRepo, callerWS, importPath string, memo *npmImportMemo, getNode func(string) *graph.Node) *graph.Node {
 	spec, symbol := splitImportSpecSymbol(importPath)
 	packages := cr.npmPackages(spec)
 	// Manifest ownership, not a successful probe, blocks linking a monorepo
@@ -99,20 +143,37 @@ func (cr *CrossRepoResolver) trackedNpmImport(callerRepo, callerWS, importPath s
 	}
 	dir := candidates[0]
 	key := npmProbeKey{dir: dir, spec: spec}
-	node, seen := memo.probes[key]
+	var node *graph.Node
+	var seen bool
+	if memo != nil {
+		node, seen = memo.probes[key]
+	} else {
+		cr.requireCacheMu.RLock()
+		node, seen = cr.npmProbeCache[key]
+		cr.requireCacheMu.RUnlock()
+	}
 	if !seen {
 		for _, stem := range packages[dir].Entries {
-			if node = probeJSTSFile(cr.cachedGetNode, stem); node != nil {
+			if node = probeJSTSFile(getNode, stem); node != nil {
 				break
 			}
 		}
-		memo.probes[key] = node
+		if memo != nil {
+			memo.probes[key] = node
+		} else {
+			cr.requireCacheMu.Lock()
+			if cr.npmProbeCache == nil {
+				cr.npmProbeCache = make(map[npmProbeKey]*graph.Node)
+			}
+			cr.npmProbeCache[key] = node
+			cr.requireCacheMu.Unlock()
+		}
 	}
 	if node == nil {
 		return nil
 	}
 	if symbol != "" {
-		exported := memo.getNode(cr, node.ID+"::"+symbol)
+		exported := getNode(node.ID + "::" + symbol)
 		if exported == nil || exported.Meta["visibility"] != "public" {
 			return nil
 		}
@@ -133,6 +194,12 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsScoped(ctx context.Context,
 }
 
 func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, edges iter.Seq[*graph.Edge], scopedEdges []*graph.Edge, scoped bool, stats *CrossRepoStats) ([]*graph.Edge, error) {
+	mutated := false
+	defer func() {
+		if mutated {
+			cr.clearRequireCache()
+		}
+	}()
 	if cr.npmPackages == nil {
 		return nil, ctx.Err()
 	}
@@ -186,6 +253,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			sites = append(sites, graph.EdgeSite{From: e.From, Line: e.Line, Kind: graph.EdgeImports})
 		}
 		full := cr.graph.GetEdgeCandidates(nil, sites)
+		cr.warmTrackedNpmImportPage(page, full, memo)
 		pageStats := &CrossRepoStats{ByRepo: make(map[string]int)}
 		type npmProjectionUpdate struct {
 			projected *graph.Edge
@@ -196,7 +264,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 		var projections []npmProjectionUpdate
 		for _, projected := range page {
 			for _, e := range full.Site(projected.From, projected.Line, graph.EdgeImports) {
-				if e.To != projected.To {
+				if e == nil || e.To != projected.To {
 					continue
 				}
 				spec := trackedNpmImportSpec(e)
@@ -219,7 +287,10 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			// the import update: if either write is refused, the old import edge
 			// remains in the store so retry re-derives the restub instead of
 			// seeing an already-updated import and stranding stale cross-repo calls.
-			changed, err := cr.restubCallsForChangedNpmImports(batch, alreadyRestubbed)
+			changed, callsMutated, err := cr.restubCallsForChangedNpmImports(batch, alreadyRestubbed)
+			if callsMutated {
+				mutated = true
+			}
 			if err != nil {
 				if stats != nil {
 					stats.WriteRefused = true
@@ -232,6 +303,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 				}
 				return restubbed, fmt.Errorf("%w: %d npm import edge(s)", ErrReindexWriteRefused, len(batch))
 			}
+			mutated = true
 			for _, u := range projections {
 				u.projected.To, u.projected.CrossRepo = u.to, u.crossRepo
 			}
@@ -255,7 +327,10 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 	// or ambiguity restub them before the pending call pass. Scoped passes only
 	// inspect in-scope edges so unrelated consumers are never orphaned.
 	if scoped {
-		stale, err := cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)
+		stale, staleMutated, err := cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)
+		if staleMutated {
+			mutated = true
+		}
 		if err != nil {
 			if stats != nil && errors.Is(err, ErrReindexWriteRefused) {
 				stats.WriteRefused = true
@@ -264,7 +339,11 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 		}
 		restubbed = append(restubbed, stale...)
 	} else {
-		if err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo); err != nil {
+		m, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		if m {
+			mutated = true
+		}
+		if err != nil {
 			if stats != nil && errors.Is(err, ErrReindexWriteRefused) {
 				stats.WriteRefused = true
 			}
@@ -277,6 +356,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 func resetRestubbedNpmCall(call *graph.Edge, name string) {
 	delete(call.Meta, NpmImportSpecifierMeta)
 	delete(call.Meta, "resolution")
+	clearEdgeTerminal(call)
 	call.To = graph.UnresolvedMarker + name
 	call.CrossRepo = false
 	call.Origin, call.Tier, call.Confidence, call.ConfidenceLabel = "", "", 0, ""
@@ -286,16 +366,34 @@ func resetRestubbedNpmCall(call *graph.Edge, name string) {
 // SQLite's 5,000-row reindexChunkSize so each chunk commits atomically as one
 // transaction and its matching parallel EdgeCrossRepoCalls are removed
 // immediately after; a refusal on chunk 2+ then cannot orphan chunk 1's parallels.
-func (cr *CrossRepoResolver) applyNpmCallRestubs(batch []graph.EdgeReindex, obsolete []*graph.Edge) error {
+func (cr *CrossRepoResolver) applyNpmCallRestubs(batch []graph.EdgeReindex, obsolete []*graph.Edge) (bool, error) {
 	const npmRestubChunkSize = 2048
+	anyApplied := false
 	for start := 0; start < len(batch); start += npmRestubChunkSize {
 		end := min(start+npmRestubChunkSize, len(batch))
 		if !cr.applyReindexEdges(batch[start:end]) {
-			return fmt.Errorf("%w: %d npm call restub(s)", ErrReindexWriteRefused, len(batch)-start)
+			return anyApplied, fmt.Errorf("%w: %d npm call restub(s)", ErrReindexWriteRefused, len(batch)-start)
 		}
+		anyApplied = true
 		graph.RemoveEdgesExact(cr.graph, obsolete[start:end])
 	}
-	return nil
+	return anyApplied, nil
+}
+
+func requireRestubLocalName(call *graph.Edge, getNode func(string) *graph.Node) string {
+	if call == nil {
+		return ""
+	}
+	if local, _ := call.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
+		return local
+	}
+	_, name, hasSym := strings.Cut(call.To, "::")
+	if (!hasSym || name == "") && getNode != nil {
+		if n := getNode(call.To); n != nil {
+			name = n.Name
+		}
+	}
+	return name
 }
 
 func (cr *CrossRepoResolver) staleTrackedNpmRequireCallName(call *graph.Edge, memo *npmImportMemo) (string, bool) {
@@ -303,31 +401,77 @@ func (cr *CrossRepoResolver) staleTrackedNpmRequireCallName(call *graph.Edge, me
 		return "", false
 	}
 	marked, _ := call.Meta[NpmImportSpecifierMeta].(string)
+	reqSpec, _ := call.Meta[graph.JSLexicalRequireSpecMeta].(string)
 	spec := marked
 	if spec == "" {
-		spec, _ = call.Meta[graph.JSLexicalRequireSpecMeta].(string)
+		spec = reqSpec
 	}
 	if spec == "" {
 		return "", false
 	}
-	eligible := cr.eligibleTrackedNpmImport(call, spec)
-	if marked == "" && !eligible {
-		return "", false
+	memoGetNode := func(id string) *graph.Node {
+		return memo.getNode(cr, id)
 	}
-	stillValid := false
-	if eligible {
-		from := memo.getNode(cr, call.From)
-		callerRepo := ""
-		if from != nil {
-			callerRepo = from.RepoPrefix
+	from := memoGetNode(call.From)
+	callerRepo := ""
+	if from != nil {
+		callerRepo = from.RepoPrefix
+	}
+	callerWS := candidateWorkspaceID(from)
+	localName, _ := call.Meta[graph.JSLexicalRequireLocalMeta].(string)
+	lookupName, _ := call.Meta[graph.JSLexicalRequireSymbolMeta].(string)
+	if lookupName == "" {
+		lookupName = localName
+	}
+	if lookupName == "" {
+		_, sym, hasSym := strings.Cut(call.To, "::")
+		if hasSym && sym != "" {
+			lookupName = sym
+		} else if n := memoGetNode(call.To); n != nil {
+			lookupName = n.Name
 		}
-		if picked := cr.trackedNpmImport(callerRepo, candidateWorkspaceID(from), spec, memo); picked != nil {
-			targetFile := cr.nodeFilePath(call.To)
-			if targetFile != "" {
-				if targetFile == cr.nodeFilePath(picked.ID) {
-					stillValid = true
-				} else {
-					_, stillValid = cr.importClosureFiles(picked.ID)[targetFile]
+	}
+
+	stillValid := false
+	if reqSpec != "" && marked != "" && reqSpec != marked {
+		// Indirect require (local barrel, chained tracked-npm barrel, or
+		// npm-aliased dependency): bypass eligibleTrackedNpmImport(call, marked)
+		// on call.FilePath, re-evaluate reqSpec from call.FilePath, and run the
+		// shared Steps 1-5 resolution with innermost-hop trackedNpmSpec.
+		callerFile := call.FilePath
+		if callerFile == "" && from != nil {
+			callerFile = from.FilePath
+		}
+		resolved := cr.resolveJSRequireTargetMemo(call, callerFile, callerRepo, callerWS, reqSpec, memo, memoGetNode)
+		if pickedFile := nodeFilePathWith(memoGetNode, resolved.target); pickedFile != "" && lookupName != "" {
+			pick, resolvedNpmSpec := memo.resolveTarget(cr, callerRepo, callerWS, pickedFile, lookupName, resolved.trackedNpmSpec, memoGetNode)
+			if pick != nil && pick.ID == call.To && resolvedNpmSpec == marked {
+				stillValid = true
+			}
+		}
+	} else {
+		eligible := cr.eligibleTrackedNpmImport(call, spec)
+		if marked == "" && !eligible {
+			return "", false
+		}
+		if eligible {
+			if picked := cr.trackedNpmImportWith(callerRepo, callerWS, spec, memo, memoGetNode); picked != nil {
+				if pickedFile := nodeFilePathWith(memoGetNode, picked.ID); pickedFile != "" {
+					if localName != "" {
+						pick, resolvedNpmSpec := memo.resolveTarget(cr, callerRepo, callerWS, pickedFile, lookupName, spec, memoGetNode)
+						if pick != nil && pick.ID == call.To && (marked == "" || resolvedNpmSpec == marked) {
+							stillValid = true
+						}
+					} else {
+						targetFile := nodeFilePathWith(memoGetNode, call.To)
+						if targetFile != "" {
+							if targetFile == pickedFile {
+								stillValid = true
+							} else {
+								_, stillValid = cr.importClosureFilesMemo(picked.ID, memo, memoGetNode)[targetFile]
+							}
+						}
+					}
 				}
 			}
 		}
@@ -335,12 +479,7 @@ func (cr *CrossRepoResolver) staleTrackedNpmRequireCallName(call *graph.Edge, me
 	if stillValid {
 		return "", false
 	}
-	_, name, hasSym := strings.Cut(call.To, "::")
-	if !hasSym || name == "" {
-		if n := memo.getNode(cr, call.To); n != nil {
-			name = n.Name
-		}
-	}
+	name := requireRestubLocalName(call, memoGetNode)
 	if name == "" {
 		return "", false
 	}
@@ -354,9 +493,9 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsScoped(
 	edges []*graph.Edge,
 	alreadyRestubbed map[graph.EdgeIdentity]struct{},
 	memo *npmImportMemo,
-) ([]*graph.Edge, error) {
+) ([]*graph.Edge, bool, error) {
 	if cr.npmPackages == nil || len(edges) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	var batch []graph.EdgeReindex
 	var obsolete []*graph.Edge
@@ -391,32 +530,75 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsScoped(
 		batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
 		restubbed = append(restubbed, &c)
 	}
-	if err := cr.applyNpmCallRestubs(batch, obsolete); err != nil {
-		return nil, err
+	applied, err := cr.applyNpmCallRestubs(batch, obsolete)
+	if err != nil {
+		return nil, applied, err
 	}
-	return restubbed, nil
+	return restubbed, applied, nil
 }
 
 // restubStaleTrackedNpmRequireCallsAll re-evaluates resolved cross-repo local
 // require() calls graph-wide in bounded pages, flushing each page in atomic
 // chunks (ReindexEdgesApplied + RemoveEdgesExact) before checking cancellation
 // for the next page so cancellation never leaves mutated live edges un-reindexed.
-func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Context, memo *npmImportMemo) error {
+func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Context, memo *npmImportMemo) (bool, error) {
 	if cr.npmPackages == nil {
-		return nil
+		return false, nil
 	}
 	var targetRepos []string
 	var done func()
 	if cr.npmRequireRecheck != nil {
 		targetRepos, done = cr.npmRequireRecheck()
 	}
+	if targetRepos != nil && len(targetRepos) == 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if done != nil {
+			done()
+		}
+		return false, nil
+	}
+	var targetRepoSet map[string]struct{}
+	if len(targetRepos) > 8 {
+		canUseSet := true
+		for _, repo := range targetRepos {
+			if repo == "" || strings.ContainsRune(repo, '/') {
+				canUseSet = false
+				break
+			}
+		}
+		if canUseSet {
+			targetRepoSet = make(map[string]struct{}, len(targetRepos))
+			for _, repo := range targetRepos {
+				targetRepoSet[repo] = struct{}{}
+			}
+		}
+	}
+	var lightSeq iter.Seq[*graph.Edge]
+	var lightErr func() error
+	if checked, ok := cr.graph.(graph.CheckedLightEdgeSequencer); ok {
+		lightSeq, lightErr = checked.EdgesLightSeqErr(ctx, graph.EdgeCrossRepoCalls)
+	} else {
+		lightSeq = graph.EdgesLightSeq(cr.graph, graph.EdgeCrossRepoCalls)
+	}
 	var sites []graph.EdgeSite
 	siteSeen := make(map[graph.EdgeSite]struct{})
-	for e := range graph.EdgesLightSeq(cr.graph, graph.EdgeCrossRepoCalls) {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for e := range lightSeq {
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
-		if !isJSTSPath(e.FilePath) || (targetRepos != nil && !idInRepos(e.To, targetRepos)) {
+		if e == nil || (e.Origin != graph.OriginASTResolved && e.Origin != graph.OriginLSPResolved) {
+			continue
+		}
+		if !isJSTSPath(e.FilePath) {
+			continue
+		}
+		if targetRepoSet != nil {
+			if _, ok := targetRepoSet[graph.RepoPrefixOfID(e.To)]; !ok {
+				continue
+			}
+		} else if targetRepos != nil && !idInRepos(e.To, targetRepos) {
 			continue
 		}
 		site := graph.EdgeSite{From: e.From, Line: e.Line, Kind: graph.EdgeCalls}
@@ -426,13 +608,51 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 		siteSeen[site] = struct{}{}
 		sites = append(sites, site)
 	}
+	if lightErr != nil {
+		if err := lightErr(); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return false, ctxErr
+				}
+				return false, err
+			}
+			if cr.logger != nil {
+				cr.logger.Debug("cross-repo resolve: require re-check aborted", zap.Error(err))
+			}
+			return false, nil
+		}
+	}
+	checkedCandidates, hasCheckedCandidates := cr.graph.(graph.CheckedEdgeCandidateLookup)
 	seen := make(map[graph.EdgeIdentity]struct{})
+	mutated := false
 	for start := 0; start < len(sites); start += resolvePendingPageRows {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return mutated, err
 		}
 		page := sites[start:min(start+resolvePendingPageRows, len(sites))]
-		full := cr.graph.GetEdgeCandidates(nil, page)
+		var full graph.EdgeCandidateSet
+		if hasCheckedCandidates {
+			var err error
+			full, err = checkedCandidates.GetEdgeCandidatesErr(ctx, nil, page)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return mutated, ctxErr
+					}
+					return mutated, err
+				}
+				if cr.logger != nil {
+					cr.logger.Debug("cross-repo resolve: require re-check aborted", zap.Error(err))
+				}
+				return mutated, nil
+			}
+		} else {
+			full = cr.graph.GetEdgeCandidates(nil, page)
+		}
+		// Batch-warm caller, target, file, barrel, and provider nodes/out-edges
+		// for require() calls on this page in batched store queries instead of
+		// point GetNode / GetOutEdges misses.
+		cr.warmTrackedNpmRequirePage(page, full, memo)
 		var batch []graph.EdgeReindex
 		var obsolete []*graph.Edge
 		for _, site := range page {
@@ -459,28 +679,426 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 				batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
 			}
 		}
-		if err := cr.applyNpmCallRestubs(batch, obsolete); err != nil {
-			return err
+		if len(batch) > 0 {
+			applied, err := cr.applyNpmCallRestubs(batch, obsolete)
+			if applied {
+				mutated = true
+			}
+			if err != nil {
+				return mutated, err
+			}
 		}
 	}
-	if done != nil && ctx.Err() == nil {
+	if err := ctx.Err(); err != nil {
+		return mutated, err
+	}
+	if done != nil {
 		done()
 	}
-	return ctx.Err()
+	return mutated, nil
 }
 
-// idInRepos reports whether id belongs to one of repos.
+// idInRepos reports whether id belongs to one of repos without allocating.
 func idInRepos(id string, repos []string) bool {
 	for _, repo := range repos {
-		if strings.HasPrefix(id, repo+"/") {
+		if len(id) > len(repo) && id[len(repo)] == '/' && strings.HasPrefix(id, repo) {
 			return true
 		}
 	}
 	return false
 }
 
+func (cr *CrossRepoResolver) warmTrackedNpmImportPage(page []*graph.Edge, full graph.EdgeCandidateSet, memo *npmImportMemo) {
+	type modSymKey struct{ mod, sym string }
+
+	var warmIDs []string
+	warmSeen := make(map[string]struct{})
+	addWarm := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := memo.nodes[id]; ok {
+			return
+		}
+		if _, dup := warmSeen[id]; dup {
+			return
+		}
+		warmSeen[id] = struct{}{}
+		warmIDs = append(warmIDs, id)
+	}
+	modPackages := make(map[string]map[string]NpmPackageTarget)
+	var stubModSyms []modSymKey
+	seenStubModSym := make(map[modSymKey]struct{})
+	for _, projected := range page {
+		for _, e := range full.Site(projected.From, projected.Line, graph.EdgeImports) {
+			if e == nil || e.To != projected.To {
+				continue
+			}
+			spec := trackedNpmImportSpec(e)
+			if spec == "" {
+				continue
+			}
+			addWarm(e.From)
+			isStub := e.To == "" || strings.HasPrefix(e.To, "external::") || graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "dep::") || graph.IsStub(e.To)
+			if !isStub {
+				addWarm(e.To)
+				targetFile, _, _ := strings.Cut(e.To, "::")
+				targetFile, _, _ = strings.Cut(targetFile, "#")
+				addWarm(targetFile)
+			}
+			mod, sym := splitImportSpecSymbol(spec)
+			if mod != "" {
+				pkgs, known := modPackages[mod]
+				if !known {
+					pkgs = cr.npmPackages(mod)
+					modPackages[mod] = pkgs
+					for _, pkg := range pkgs {
+						for _, stem := range pkg.Entries {
+							probeJSTSFileBy(func(id string) bool {
+								addWarm(id)
+								return false
+							}, stem)
+						}
+					}
+				}
+				if isStub && sym != "" && len(pkgs) > 0 {
+					key := modSymKey{mod: mod, sym: sym}
+					if _, dup := seenStubModSym[key]; !dup {
+						seenStubModSym[key] = struct{}{}
+						stubModSyms = append(stubModSyms, key)
+					}
+				}
+			}
+		}
+	}
+	if len(warmIDs) > 0 {
+		loaded := cr.graph.GetNodesByIDs(warmIDs)
+		for _, id := range warmIDs {
+			memo.nodes[id] = loaded[id]
+		}
+	}
+	if len(stubModSyms) == 0 {
+		return
+	}
+	memoLookupOnly := func(id string) *graph.Node { return memo.nodes[id] }
+	var warm2IDs []string
+	warm2Seen := make(map[string]struct{})
+	addWarm2 := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := memo.nodes[id]; ok {
+			return
+		}
+		if _, dup := warm2Seen[id]; dup {
+			return
+		}
+		warm2Seen[id] = struct{}{}
+		warm2IDs = append(warm2IDs, id)
+	}
+	for _, ms := range stubModSyms {
+		for _, pkg := range modPackages[ms.mod] {
+			for _, stem := range pkg.Entries {
+				if f := probeJSTSFile(memoLookupOnly, stem); f != nil {
+					addWarm2(f.ID + "::" + ms.sym)
+					break
+				}
+			}
+		}
+	}
+	if len(warm2IDs) > 0 {
+		loaded := cr.graph.GetNodesByIDs(warm2IDs)
+		for _, id := range warm2IDs {
+			memo.nodes[id] = loaded[id]
+		}
+	}
+}
+
+func (cr *CrossRepoResolver) warmTrackedNpmRequirePage(page []graph.EdgeSite, full graph.EdgeCandidateSet, memo *npmImportMemo) {
+	type fileSpecKey struct{ file, spec string }
+	type indirectStems struct{ stem, rewrittenStem string }
+
+	var warmIDs []string
+	warmSeen := make(map[string]struct{})
+	addWarm := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := memo.nodes[id]; ok {
+			return
+		}
+		if _, dup := warmSeen[id]; dup {
+			return
+		}
+		warmSeen[id] = struct{}{}
+		warmIDs = append(warmIDs, id)
+	}
+	enqueueStem := func(stem string) {
+		if stem == "" {
+			return
+		}
+		probeJSTSFileBy(func(id string) bool {
+			addWarm(id)
+			return false
+		}, stem)
+	}
+	modPackages := make(map[string]map[string]NpmPackageTarget)
+	warmModPackages := func(callerFile, rawSpec string) {
+		if rawSpec == "" || !isJSTSBareSpecifier(callerFile, rawSpec) {
+			return
+		}
+		mod, _ := splitImportSpecSymbol(rawSpec)
+		if mod == "" {
+			return
+		}
+		if _, known := modPackages[mod]; known {
+			return
+		}
+		pkgs := cr.npmPackages(mod)
+		modPackages[mod] = pkgs
+		for _, pkg := range pkgs {
+			for _, entryStem := range pkg.Entries {
+				enqueueStem(entryStem)
+			}
+		}
+	}
+
+	var indirectCalls []*graph.Edge
+	var directCJSOutCalls []*graph.Edge
+	expandedIndirect := make(map[fileSpecKey]indirectStems)
+	for _, site := range page {
+		for _, call := range full.Site(site.From, site.Line, graph.EdgeCalls) {
+			if call == nil || !call.CrossRepo || call.Meta[graph.JSLexicalBindingMeta] != graph.JSLexicalRequire {
+				continue
+			}
+			addWarm(call.From)
+			addWarm(call.To)
+			addWarm(call.FilePath)
+			if targetFile, _, ok := strings.Cut(call.To, "::"); ok {
+				targetFile, _, _ = strings.Cut(targetFile, "#")
+				addWarm(targetFile)
+			}
+			marked, _ := call.Meta[NpmImportSpecifierMeta].(string)
+			reqSpec, _ := call.Meta[graph.JSLexicalRequireSpecMeta].(string)
+			warmModPackages(call.FilePath, marked)
+			warmModPackages(call.FilePath, reqSpec)
+
+			isIndirect := reqSpec != "" && marked != "" && reqSpec != marked
+			if isIndirect {
+				if call.FilePath != "" {
+					indirectCalls = append(indirectCalls, call)
+					key := fileSpecKey{file: call.FilePath, spec: reqSpec}
+					if _, seen := expandedIndirect[key]; !seen {
+						spec, _ := splitImportSpecSymbol(reqSpec)
+						stem := expandJSTSSpecifier(cr.pathAlias, call.FilePath, spec)
+						enqueueStem(stem)
+						var rewrittenStem string
+						if rewritten, aliased := rewriteNpmAliasImport(cr.npmAlias, call.FilePath, spec); aliased {
+							rewrittenStem = expandJSTSSpecifier(cr.pathAlias, call.FilePath, rewritten)
+							enqueueStem(rewrittenStem)
+						}
+						expandedIndirect[key] = indirectStems{stem: stem, rewrittenStem: rewrittenStem}
+					}
+				}
+			} else {
+				spec := marked
+				if spec == "" {
+					spec = reqSpec
+				}
+				localName, _ := call.Meta[graph.JSLexicalRequireLocalMeta].(string)
+				if spec != "" && localName != "" {
+					directCJSOutCalls = append(directCJSOutCalls, call)
+				}
+			}
+		}
+	}
+	if len(warmIDs) > 0 {
+		loaded := cr.graph.GetNodesByIDs(warmIDs)
+		for _, id := range warmIDs {
+			memo.nodes[id] = loaded[id]
+		}
+	}
+	if len(indirectCalls) == 0 && len(directCJSOutCalls) == 0 {
+		return
+	}
+
+	memoLookupOnly := func(id string) *graph.Node { return memo.nodes[id] }
+	callLookupName := func(call *graph.Edge) string {
+		lookupName, _ := call.Meta[graph.JSLexicalRequireSymbolMeta].(string)
+		if lookupName == "" {
+			lookupName, _ = call.Meta[graph.JSLexicalRequireLocalMeta].(string)
+		}
+		if lookupName == "" {
+			_, sym, hasSym := strings.Cut(call.To, "::")
+			if hasSym && sym != "" {
+				lookupName = sym
+			} else if n := memoLookupOnly(call.To); n != nil {
+				lookupName = n.Name
+			}
+		}
+		return lookupName
+	}
+
+	var allSymIDs []string
+	var uncachedSymIDs []string
+	symSeen := make(map[string]struct{})
+	addSymID := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, dup := symSeen[id]; dup {
+			return
+		}
+		symSeen[id] = struct{}{}
+		allSymIDs = append(allSymIDs, id)
+		if _, cached := memo.nodes[id]; !cached {
+			uncachedSymIDs = append(uncachedSymIDs, id)
+		}
+	}
+
+	var outEdgeIDs []string
+	outSeen := make(map[string]struct{})
+	addOutEdgeID := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, dup := outSeen[id]; dup {
+			return
+		}
+		outSeen[id] = struct{}{}
+		outEdgeIDs = append(outEdgeIDs, id)
+	}
+
+	for _, call := range indirectCalls {
+		reqSpec, _ := call.Meta[graph.JSLexicalRequireSpecMeta].(string)
+		marked, _ := call.Meta[NpmImportSpecifierMeta].(string)
+		lookupName := callLookupName(call)
+		targetFile := nodeFilePathWith(memoLookupOnly, call.To)
+
+		pair := expandedIndirect[fileSpecKey{file: call.FilePath, spec: reqSpec}]
+		var pickedFiles []string
+		if f := probeJSTSFile(memoLookupOnly, pair.stem); f != nil {
+			pickedFiles = append(pickedFiles, f.ID)
+		} else if f := probeJSTSFile(memoLookupOnly, pair.rewrittenStem); f != nil {
+			pickedFiles = append(pickedFiles, f.ID)
+		} else {
+			isBareReq := isJSTSBareSpecifier(call.FilePath, reqSpec)
+			if isBareReq {
+				reqMod, _ := splitImportSpecSymbol(reqSpec)
+				for _, pkg := range modPackages[reqMod] {
+					for _, entryStem := range pkg.Entries {
+						if f := probeJSTSFile(memoLookupOnly, entryStem); f != nil {
+							pickedFiles = append(pickedFiles, f.ID)
+							break
+						}
+					}
+				}
+			}
+			if !isBareReq || !cr.eligibleTrackedNpmImport(call, reqSpec) {
+				addOutEdgeID(call.FilePath)
+			}
+		}
+		for _, pf := range pickedFiles {
+			if lookupName != "" {
+				addSymID(pf + "::" + lookupName)
+			}
+			addOutEdgeID(pf)
+		}
+		addOutEdgeID(targetFile)
+
+		if isJSTSBareSpecifier(call.FilePath, marked) {
+			markedMod, _ := splitImportSpecSymbol(marked)
+			for _, pkg := range modPackages[markedMod] {
+				for _, entryStem := range pkg.Entries {
+					if mf := probeJSTSFile(memoLookupOnly, entryStem); mf != nil {
+						addOutEdgeID(mf.ID)
+						if lookupName != "" && (mf.ID != targetFile || mf.ID+"::"+lookupName != call.To) {
+							addSymID(mf.ID + "::" + lookupName)
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+
+	for _, call := range directCJSOutCalls {
+		marked, _ := call.Meta[NpmImportSpecifierMeta].(string)
+		reqSpec, _ := call.Meta[graph.JSLexicalRequireSpecMeta].(string)
+		spec := marked
+		if spec == "" {
+			spec = reqSpec
+		}
+		lookupName := callLookupName(call)
+		if lookupName == "" || !isJSTSBareSpecifier(call.FilePath, spec) {
+			continue
+		}
+		targetFile := nodeFilePathWith(memoLookupOnly, call.To)
+		specMod, _ := splitImportSpecSymbol(spec)
+		for _, pkg := range modPackages[specMod] {
+			for _, entryStem := range pkg.Entries {
+				pf := probeJSTSFile(memoLookupOnly, entryStem)
+				if pf == nil {
+					continue
+				}
+				symID := pf.ID + "::" + lookupName
+				if pf.ID != targetFile || symID != call.To {
+					addSymID(symID)
+					addOutEdgeID(pf.ID)
+					addOutEdgeID(targetFile)
+				} else {
+					n := memo.nodes[call.To]
+					if n == nil || !isJSNamedExportNode(memoLookupOnly, targetFile, lookupName, n) || n.Meta["js_cjs_reexport_binding"] == true || graph.IsReExportNode(n) {
+						addOutEdgeID(targetFile)
+					}
+					if graph.IsReExportNode(n) {
+						addOutEdgeID(symID)
+					}
+				}
+				break
+			}
+		}
+	}
+
+	if len(uncachedSymIDs) > 0 {
+		loaded := cr.graph.GetNodesByIDs(uncachedSymIDs)
+		for _, id := range uncachedSymIDs {
+			memo.nodes[id] = loaded[id]
+		}
+	}
+	for _, symID := range allSymIDs {
+		if graph.IsReExportNode(memo.nodes[symID]) {
+			addOutEdgeID(symID)
+		}
+	}
+
+	if len(outEdgeIDs) > 0 {
+		var missingOutIDs []string
+		cr.requireCacheMu.RLock()
+		for _, id := range outEdgeIDs {
+			if _, ok := cr.outEdgesByFile[id]; !ok {
+				missingOutIDs = append(missingOutIDs, id)
+			}
+		}
+		cr.requireCacheMu.RUnlock()
+		if len(missingOutIDs) > 0 {
+			loaded := cr.graph.GetOutEdgesByNodeIDs(missingOutIDs)
+			cr.requireCacheMu.Lock()
+			if cr.outEdgesByFile == nil {
+				cr.outEdgesByFile = make(map[string][]*graph.Edge, len(missingOutIDs))
+			}
+			for _, id := range missingOutIDs {
+				if _, exists := cr.outEdgesByFile[id]; !exists {
+					cr.outEdgesByFile[id] = loaded[id]
+				}
+			}
+			cr.requireCacheMu.Unlock()
+		}
+	}
+}
+
 // A call resolved through a binding cannot outlive that binding's target.
-func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.EdgeReindex, recorded map[graph.EdgeIdentity]struct{}) ([]*graph.Edge, error) {
+func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.EdgeReindex, recorded map[graph.EdgeIdentity]struct{}) ([]*graph.Edge, bool, error) {
 	callers := make(map[string]map[string]string)
 	changedModuleSpecs := make(map[string]map[string]struct{})
 	var ids []string
@@ -509,7 +1127,7 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 		callers[change.OldTo][change.Edge.From] = name
 	}
 	if len(ids) == 0 && len(changedModuleSpecs) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	var batch []graph.EdgeReindex
 	var obsolete []*graph.Edge
@@ -577,12 +1195,7 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 					continue
 				}
 				oldTo := call.To
-				_, name, hasSym := strings.Cut(oldTo, "::")
-				if !hasSym || name == "" {
-					if n := cr.cachedGetNode(oldTo); n != nil {
-						name = n.Name
-					}
-				}
+				name := requireRestubLocalName(call, cr.requireGetNode)
 				if name == "" {
 					continue
 				}
@@ -598,10 +1211,11 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 			}
 		}
 	}
-	if err := cr.applyNpmCallRestubs(batch, obsolete); err != nil {
-		return nil, err
+	applied, err := cr.applyNpmCallRestubs(batch, obsolete)
+	if err != nil {
+		return nil, applied, err
 	}
-	return restubbedList, nil
+	return restubbedList, applied, nil
 }
 
 func trackedNpmRequireCall(e *graph.Edge) bool {

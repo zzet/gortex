@@ -5389,27 +5389,32 @@ func (idx *Indexer) indexFile(
 	var legacyCarried []*graph.Edge
 	var bindingCallers []string
 	var oldFuncIDs []string
+	var renamedRequireCallers []string
+	deferredResolverCatchup := markerBatch != nil && markerBatch.deferResolverCatchup
 	evictExisting := func(result *parser.ExtractionResult) error {
 		idx.invalidateGoModuleSourceStamp(relPath)
-		var npmConsumers []string
+		var npmConsumers, batchRenamed []string
 		var err error
 		if len(legacyIDs) == 0 {
-			npmConsumers, err = idx.restubIncomingRefsForReplacement(graphPath, !parseSkipped(extractionNodes(result)), &bindingCallers, markerBatch)
+			legacyCarried, npmConsumers, batchRenamed, err = idx.restubIncomingRefsForReplacement(graphPath, result, !parseSkipped(extractionNodes(result)), &bindingCallers, markerBatch)
 		} else {
 			// Extraction is still unprefixed here. Build only the identity surface
 			// needed by the same incoming frontier used by the structural batch.
-			fresh := &parser.ExtractionResult{}
-			for _, node := range extractionNodes(result) {
-				if node == nil {
-					continue
+			var fresh *parser.ExtractionResult
+			if result != nil {
+				fresh = &parser.ExtractionResult{}
+				for _, node := range extractionNodes(result) {
+					if node == nil {
+						continue
+					}
+					copied := *node
+					copied.ID = idx.prefixPath(node.ID)
+					fresh.Nodes = append(fresh.Nodes, &copied)
 				}
-				copied := *node
-				copied.ID = idx.prefixPath(node.ID)
-				fresh.Nodes = append(fresh.Nodes, &copied)
 			}
 			stage := &incrementalBatchStage{graphPath: graphPath, legacyPath: legacyPath, priorNodes: priorNodes, result: fresh}
 			stages := []*incrementalBatchStage{stage}
-			legacyCarried, npmConsumers, err = restubIncomingRefsFromView(idx.graph, stages, loadIncrementalPriorView(idx.graph, stages), markerBatch)
+			legacyCarried, npmConsumers, batchRenamed, err = restubIncomingRefsFromViewWithCallers(idx.graph, stages, loadIncrementalPriorView(idx.graph, stages), markerBatch)
 			bindingCallers = stage.bindingCallers
 		}
 		if err != nil {
@@ -5432,8 +5437,12 @@ func (idx *Indexer) indexFile(
 		// batch replacement by deleting its prior documents explicitly;
 		// canonical contracts follow the store's owner-retention decision.
 		idx.deleteSymbolFTS(oldFTSNodeIDs)
+		if len(batchRenamed) > 0 {
+			renamedRequireCallers = appendUniqueSorted(renamedRequireCallers, batchRenamed...)
+		}
 		if markerBatch != nil {
 			markerBatch.npmConsumerFiles = appendUniqueSorted(markerBatch.npmConsumerFiles, npmConsumers...)
+			markerBatch.renamedRequireCallers = appendUniqueSorted(markerBatch.renamedRequireCallers, batchRenamed...)
 		}
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
@@ -5441,6 +5450,18 @@ func (idx *Indexer) indexFile(
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
 		return nil
+	}
+	flushRenamedRequireCallers := func() {
+		if !resolve || deferredResolverCatchup || idx.resolver == nil || len(renamedRequireCallers) == 0 {
+			return
+		}
+		sameRepoRenamed := filterSameRepoPaths(idx.repoPrefix, renamedRequireCallers)
+		if len(sameRepoRenamed) == 0 {
+			return
+		}
+		markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))
+		idx.materializeDataflowParamsForFiles(sameRepoRenamed)
+		idx.persistRefFactsForFiles(sameRepoRenamed)
 	}
 
 	// A delta probe already owns a shared admission lease together with its
@@ -5517,6 +5538,7 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
 			}
@@ -5547,6 +5569,7 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
 			}
@@ -5629,7 +5652,6 @@ func (idx *Indexer) indexFile(
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
 	visCaptured := false
-	deferredResolverCatchup := markerBatch != nil && markerBatch.deferResolverCatchup
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
 		abSnap = idx.snapshotAffectedBy(graphPath)
@@ -5808,6 +5830,7 @@ func (idx *Indexer) indexFile(
 		// out-edges — not a whole-graph AllEdges scan — so an
 		// incremental edit stays O(file), not O(all edges).
 		idx.materializeDataflowParamsForFile(graphPath, result.Edges)
+		flushRenamedRequireCallers()
 		// Clone detection. EvictFile above removed this file's
 		// EdgeSimilarTo edges in both directions. When the incremental
 		// clone index is built, re-bank just this file's bodies
@@ -6274,14 +6297,25 @@ func (idx *Indexer) reresolveFileScopedRaw(filePath string) error {
 // resolver uses, so this behaves identically on the in-memory and disk
 // stores.
 func (idx *Indexer) restubIncomingRefs(graphPath string) ([]string, error) {
-	return idx.restubIncomingRefsForReplacement(graphPath, true, nil, nil)
+	_, npmConsumers, _, err := idx.restubIncomingRefsForReplacement(graphPath, nil, true, nil, nil)
+	return npmConsumers, err
 }
 
 // jsBindings is false for a skipped parse, which says nothing about exports.
-func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, jsBindings bool, bindingCallers *[]string, markerBatch *reparsePendingEnrichmentBatch) ([]string, error) {
+func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *parser.ExtractionResult, jsBindings bool, bindingCallers *[]string, markerBatch *reparsePendingEnrichmentBatch) ([]*graph.Edge, []string, []string, error) {
 	nodes := idx.graph.GetFileNodes(graphPath)
 	if len(nodes) == 0 {
-		return nil, nil
+		return nil, nil, nil, nil
+	}
+	var survivingIDs map[string]struct{}
+	if result != nil {
+		freshNodes := extractionNodes(result)
+		survivingIDs = make(map[string]struct{}, len(freshNodes))
+		for _, fn := range freshNodes {
+			if fn != nil && fn.ID != "" {
+				survivingIDs[idx.prefixPath(fn.ID)] = struct{}{}
+			}
+		}
 	}
 	evicted := make(map[string]struct{}, len(nodes))
 	refIDs := make([]string, 0, len(nodes))
@@ -6295,7 +6329,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, jsBinding
 		}
 	}
 	if len(refIDs) == 0 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	// Fetch the whole changed file's incoming adjacency in one bounded store
 	// operation. On SQLite this is chunked under the parameter limit; more
@@ -6303,24 +6337,57 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, jsBinding
 	inEdges := idx.graph.GetInEdgesByNodeIDs(refIDs)
 	npmConsumers, err := restubTrackedNpmImportsFromView(idx.graph, evicted, inEdges)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	var batch []graph.EdgeReindex
-	if jsBindings && closureJSTSPath(graphPath) {
-		for _, edges := range inEdges {
+	var carried []*graph.Edge
+	var renamedCallerSet map[string]struct{}
+	carriedSeen := make(map[*graph.Edge]struct{})
+	jsModule := jsBindings && closureJSTSPath(graphPath)
+	_, fileSurvives := survivingIDs[graphPath]
+	for _, n := range nodes {
+		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
-			batch, files = restubJSImports(edges, evicted, batch, files)
+			batch, files = restubJSImports(inEdges[n.ID], evicted, batch, files, fileSurvives)
 			if bindingCallers != nil {
 				*bindingCallers = append(*bindingCallers, files...)
 			}
 		}
-	}
-	for _, n := range nodes {
+		if n != nil && n.Kind == graph.KindFile {
+			if _, survives := survivingIDs[n.ID]; survives {
+				for _, e := range inEdges[n.ID] {
+					if e == nil || (e.Kind != graph.EdgeImports && e.Kind != graph.EdgeReExports) || e.To != n.ID {
+						continue
+					}
+					if _, fromEvicted := evicted[e.From]; fromEvicted {
+						continue
+					}
+					if _, dup := carriedSeen[e]; !dup {
+						carriedSeen[e] = struct{}{}
+						carried = append(carried, e)
+					}
+				}
+			}
+			continue
+		}
 		if n == nil || n.Name == "" || !graph.IsReferenceableSymbol(n.Kind) {
 			continue
 		}
-		stub := graph.UnresolvedMarker + n.Name
+		defaultStub := graph.UnresolvedMarker + n.Name
 		for _, e := range inEdges[n.ID] {
+			if e != nil && e.Kind == graph.EdgeReExports {
+				if _, fromEvicted := evicted[e.From]; !fromEvicted && survivingIDs != nil && e.To == n.ID {
+					if _, survives := survivingIDs[n.ID]; survives {
+						if _, dup := carriedSeen[e]; !dup {
+							carriedSeen[e] = struct{}{}
+							carried = append(carried, e)
+						}
+					} else if fileSurvives {
+						carried = append(carried, repointReExportToFile(e, graphPath, n.Name))
+					}
+				}
+				continue
+			}
 			if e == nil || !graph.IsResolvableRefEdge(e.Kind) {
 				continue
 			}
@@ -6338,18 +6405,41 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, jsBinding
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
-			// Stash + clear the edge's resolved provenance before restubbing:
-			// an `unresolved::` stub must not keep advertising a resolved
-			// tier. The incoming-resolve pass restores it verbatim if the stub
-			// rebinds to the same target (idempotent re-parse); a deleted or
-			// moved target leaves the stub honestly unresolved.
-			graph.StashRestubProvenance(e)
-			e.To = goModuleRestubTarget(e, stub)
+			edgeStub, isRenamed := restubStubForEdge(e, n.Name, defaultStub)
+			if isRenamed {
+				e.To = edgeStub
+				e.CrossRepo = false
+				e.Origin, e.Tier, e.Confidence, e.ConfidenceLabel = "", "", 0, ""
+				delete(e.Meta, "resolution")
+				delete(e.Meta, graph.EdgeMetaResolveTerminal)
+				delete(e.Meta, graph.EdgeMetaResolveTerminalReason)
+				if callerFile := edgeCallerFile(idx.graph, e); callerFile != "" {
+					if renamedCallerSet == nil {
+						renamedCallerSet = make(map[string]struct{})
+					}
+					renamedCallerSet[callerFile] = struct{}{}
+				}
+			} else {
+				// Stash + clear the edge's resolved provenance before restubbing:
+				// an `unresolved::` stub must not keep advertising a resolved
+				// tier. The incoming-resolve pass restores it verbatim if the stub
+				// rebinds to the same target (idempotent re-parse); a deleted or
+				// moved target leaves the stub honestly unresolved.
+				graph.StashRestubProvenance(e)
+				e.To = goModuleRestubTarget(e, edgeStub)
+				if e.To != edgeStub {
+					e.CrossRepo, e.ConfidenceLabel = false, ""
+				}
+			}
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(idx.graph, batch))
-	return npmConsumers, nil
+	var renamedCallers []string
+	if len(renamedCallerSet) > 0 {
+		renamedCallers = sortedStringKeys(renamedCallerSet)
+	}
+	return mergeCarriedReExports(carried), npmConsumers, renamedCallers, nil
 }
 
 // embeddingDimsOrDefault returns the embedder's reported vector width,

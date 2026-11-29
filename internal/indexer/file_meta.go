@@ -244,6 +244,10 @@ type reparsePendingEnrichmentBatch struct {
 	npmConsumerFiles      []string
 	bindingCallers        []string
 	resolution            resolutionCompletion
+	// renamedRequireCallers are unchanged files whose renamed/aliased
+	// JSLexicalRequire call edges were restubbed to their local name and need
+	// outgoing re-resolution plus dataflow/ref-facts refresh.
+	renamedRequireCallers []string
 	byFile                map[string]bool
 	deferResolverCatchup  bool
 	deferredAffectedFiles map[string]struct{}
