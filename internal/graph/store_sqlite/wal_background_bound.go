@@ -1,0 +1,351 @@
+package store_sqlite
+
+import (
+	"context"
+	"log"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Background writers wait for the WAL reclaim at the write gate.
+//
+// The log shrinks only at a reset, and a reset needs one instant at which the
+// backfill is complete, no reader holds a WAL read mark and no writer
+// appends. Writers never checkpoint in their own commit (the writer DSN runs
+// at wal_autocheckpoint(0)), so only the background reclaim can produce that
+// instant, and it yields to every writer parked on the gate and refuses to
+// reset while a bulk connection is pinned. During warm-up and bulk loads the
+// resolver, the deferred passes and the cold drains commit back to back, so
+// the reclaim's writer-free copy never converges and the log grew to several
+// gigabytes before the last resort or the end of the window.
+//
+// So outside an edit session a foreground writer that is about to take the
+// gate while the log is at or over walBoundBytes waits first, holding
+// nothing, until the reclaim has reset the log. The producers stop, the
+// writer-free copy converges on a fixed target, and the reset needs only the
+// existing short open-gate hold. The reclaim may reset while those writers
+// wait, including inside a bulk window (wal_reclaim.go: a bound attempt).
+//
+// It is a bound at commit boundaries, not a byte quota: a writer already
+// holding the gate commits what it has, and one transaction larger than the
+// bound (a lazy index build, an index seal) still writes all its frames.
+//
+// It never applies to an edit. A caller waits only when all of these hold,
+// checked cheapest first so an edit pays a few atomic loads and no I/O:
+//
+//  1. the bound is installed (an on-disk store whose reclaim loop runs, not
+//     closing) and no miss cool-down is active;
+//  2. no announced mutation, no interactive read, the build lane is idle;
+//  3. no edit session: the lane was not busy and nothing was announced
+//     within walCopyEditSession;
+//  4. no other maintenance job holds the maintenance lane;
+//  5. the log, read from the wal-index header, is at or over the bound.
+//
+// A waiting writer proceeds at the first of: the log was reset or is under
+// the reclaim threshold; any of 2-4 stops holding (every waiting writer
+// proceeds then); its context ended; or a miss — the reclaim reported a
+// reader that outlasted its wait, or walBoundMaxPark elapsed — after which
+// nobody waits for walBoundMissCooldown and one line names what blocked it.
+
+// Vars, not consts, only so the in-package cases can shorten them;
+// production never assigns them.
+var (
+	// walBoundMaxPark bounds one episode of waiting writers (the reclaim's
+	// lane budget).
+	walBoundMaxPark = walReclaimLaneBudget
+	// walBoundMissCooldown: after a miss nobody waits for this long.
+	walBoundMissCooldown = 30 * time.Second
+	// walBoundPoll is how often a waiting writer rechecks the log and the
+	// edit conditions.
+	walBoundPoll = 5 * time.Millisecond
+	// walBoundWakeEvery re-wakes the reclaim loop while writers wait.
+	walBoundWakeEvery = 100 * time.Millisecond
+)
+
+// walBoundFactor places the bound in multiples of the reclaim threshold:
+// the reclaim's urgent line, 512 MiB with the default threshold.
+const walBoundFactor = walReclaimUrgentFactor
+
+// resolveWALBoundBytes is the bound for a reclaim configuration:
+// walBoundFactor x the threshold, or GORTEX_SQLITE_WAL_BOUND_MB, clamped to
+// [threshold, ceiling]. 0 (also the result for GORTEX_SQLITE_WAL_BOUND_MB=0)
+// installs no bound.
+func resolveWALBoundBytes(cfg walReclaimConfig) int64 {
+	if cfg.thresholdBytes <= 0 {
+		return 0
+	}
+	bound := walBoundFactor * cfg.thresholdBytes
+	if raw := strings.TrimSpace(os.Getenv("GORTEX_SQLITE_WAL_BOUND_MB")); raw != "" {
+		if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb >= 0 {
+			if mb == 0 {
+				return 0
+			}
+			bound = min(mb, 1<<22) << 20
+		}
+	}
+	if cfg.ceilingBytes > 0 {
+		bound = min(bound, cfg.ceilingBytes)
+	}
+	return max(bound, cfg.thresholdBytes)
+}
+
+// walBoundState is the store's bound: its size, the writers waiting on it
+// and its counters.
+type walBoundState struct {
+	bytes     atomic.Int64 // the installed bound, 0 when none
+	threshold atomic.Int64 // the reclaim threshold it was installed with
+	waiting   atomic.Int32 // writers waiting now (mirror of count)
+	cooldown  atomic.Int64 // unix nanos until which nobody waits after a miss
+
+	parks, resets, misses atomic.Int64
+	parkWait              durationHistogram
+	// logReads counts the wal-index reads admission made (test witness that
+	// an edit's acquisition reads nothing).
+	logReads atomic.Int64
+
+	mu      sync.Mutex
+	count   int32
+	episode *walBoundEpisode
+}
+
+// walBoundEpisode is one stretch of waiting writers, from the first that
+// waits to the reset, release or miss that lets them all go.
+type walBoundEpisode struct {
+	started  time.Time
+	released chan struct{}
+	ended    bool
+}
+
+// installWALBound installs the bound for the running reclaim loop.
+func (s *Store) installWALBound(cfg walReclaimConfig) {
+	bound := resolveWALBoundBytes(cfg)
+	b := &s.walBound
+	b.threshold.Store(cfg.thresholdBytes)
+	b.bytes.Store(bound)
+	if bound <= 0 {
+		return
+	}
+	admit := s.admitWALBound
+	s.writeMu.admit.Store(&admit)
+}
+
+// uninstallWALBound removes the bound; every waiting writer proceeds.
+func (s *Store) uninstallWALBound() {
+	if s.coreless() {
+		return
+	}
+	b := &s.walBound
+	b.bytes.Store(0)
+	s.writeMu.admit.Store(nil)
+	b.mu.Lock()
+	ep := b.episode
+	b.mu.Unlock()
+	if ep != nil {
+		b.end(ep)
+	}
+}
+
+// walBoundQuiet reports conditions 2-4: no edit, no edit session, no other
+// maintenance job. Atomic loads first; the lane predicate and the clock only
+// when nothing is announced.
+func (s *Store) walBoundQuiet(now time.Time) bool {
+	if s.writeIntents.Load() > 0 || s.walReclaim.interactive.active.Load() > 0 {
+		return false
+	}
+	if s.maintenanceOtherJobs.Load() > 0 {
+		return false
+	}
+	if s.buildLaneBusy() {
+		return false
+	}
+	return !s.walCopy.editing(now)
+}
+
+// walBoundAttempt reports a reclaim attempt that serves waiting writers.
+func (s *Store) walBoundAttempt() bool {
+	if s.coreless() || s.walBound.bytes.Load() <= 0 || s.walBound.waiting.Load() <= 0 {
+		return false
+	}
+	if s.writeIntents.Load() > 0 || s.walReclaim.interactive.active.Load() > 0 || s.buildLaneBusy() {
+		return false
+	}
+	return !s.walCopy.editing(time.Now())
+}
+
+func walMarkBytes(mark WALWriteMark) int64 {
+	return int64(mark.MxFrame) * (int64(mark.PageSize) + walFrameHeaderBytes)
+}
+
+// admitWALBound is the write gate's admission hook.
+func (s *Store) admitWALBound(ctx context.Context) error {
+	b := &s.walBound
+	limit := b.bytes.Load()
+	if limit <= 0 {
+		return nil
+	}
+	if s.writeIntents.Load() > 0 || s.walReclaim.interactive.active.Load() > 0 {
+		return nil
+	}
+	now := time.Now()
+	if until := b.cooldown.Load(); until != 0 && now.UnixNano() < until {
+		return nil
+	}
+	if !s.walBoundQuiet(now) {
+		return nil
+	}
+	b.logReads.Add(1)
+	mark := s.WALWriteMark()
+	if !mark.Valid || walMarkBytes(mark) < limit {
+		return nil
+	}
+	return s.waitForWALBound(ctx, mark)
+}
+
+// join enters the current episode (or starts one); nil during a cool-down.
+func (b *walBoundState) join(now time.Time) *walBoundEpisode {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if until := b.cooldown.Load(); until != 0 && now.UnixNano() < until {
+		return nil
+	}
+	if b.episode == nil {
+		b.episode = &walBoundEpisode{started: now, released: make(chan struct{})}
+	}
+	b.count++
+	b.waiting.Store(b.count)
+	return b.episode
+}
+
+// leave ends one writer's wait; the last to leave closes its episode.
+func (b *walBoundState) leave(ep *walBoundEpisode) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.count--
+	b.waiting.Store(b.count)
+	if b.count == 0 && b.episode == ep && !ep.ended {
+		ep.ended = true
+		close(ep.released)
+		b.episode = nil
+	}
+}
+
+// end releases every writer of ep. It reports whether this call ended it.
+func (b *walBoundState) end(ep *walBoundEpisode) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ep == nil || ep.ended {
+		return false
+	}
+	ep.ended = true
+	close(ep.released)
+	if b.episode == ep {
+		b.episode = nil
+	}
+	return true
+}
+
+// waitForWALBound waits, holding nothing, until the reclaim resets the log,
+// an edit arrives, ctx ends or the episode misses.
+func (s *Store) waitForWALBound(ctx context.Context, at WALWriteMark) error {
+	b := &s.walBound
+	started := time.Now()
+	ep := b.join(started)
+	if ep == nil {
+		return nil
+	}
+	b.parks.Add(1)
+	defer func() {
+		b.parkWait.observe(time.Since(started))
+		b.leave(ep)
+	}()
+	s.wakeWALReclaimForBound()
+	poll := time.NewTicker(walBoundPoll)
+	defer poll.Stop()
+	lastWake := started
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ep.released:
+			return nil
+		case <-poll.C:
+		}
+		now := time.Now()
+		if b.bytes.Load() <= 0 {
+			return nil
+		}
+		if !s.walBoundQuiet(now) {
+			// An edit arrived (or an edit session, or another maintenance
+			// job): every waiting writer proceeds, the parent behaviour.
+			b.end(ep)
+			return nil
+		}
+		mark := s.WALWriteMark()
+		if !mark.Valid || mark.Salt != at.Salt || walMarkBytes(mark) < b.threshold.Load() {
+			return nil
+		}
+		if now.Sub(ep.started) >= walBoundMaxPark {
+			s.walBoundMiss(ep, "park_cap", "")
+			return nil
+		}
+		if now.Sub(lastWake) >= walBoundWakeEvery {
+			s.wakeWALReclaimForBound()
+			lastWake = now
+		}
+	}
+}
+
+// wakeWALReclaimForBound asks the loop for an attempt now. It does not go
+// through RequestWALReclaim: a request opens the pressure window, which
+// would change the reclaim's policy inside an edit session that starts just
+// after warm-up.
+func (s *Store) wakeWALReclaimForBound() {
+	s.walReclaimNudged.Store(true)
+	if wake := s.walReclaimWake.Load(); wake != nil {
+		select {
+		case *wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// walBoundMiss ends ep for a miss: every waiting writer proceeds, nobody
+// waits for walBoundMissCooldown, and one line says why.
+func (s *Store) walBoundMiss(ep *walBoundEpisode, cause, blocker string) {
+	b := &s.walBound
+	b.mu.Lock()
+	parked := b.count
+	b.mu.Unlock()
+	if !b.end(ep) {
+		return
+	}
+	b.misses.Add(1)
+	b.cooldown.Store(time.Now().Add(walBoundMissCooldown).UnixNano())
+	st := s.WALReclaimStats()
+	log.Printf("store_sqlite: wal bound missed cause=%s parked=%d waited=%s wal_bytes=%d bound=%d reclaim_last=%s/%s blocker=%q cooldown=%s",
+		cause, parked, time.Since(ep.started).Round(time.Millisecond), s.retirementLogBytes(), b.bytes.Load(),
+		st.LastOutcome, st.LastReason, blocker, walBoundMissCooldown)
+}
+
+// noteWALBoundAttempt hands a bound attempt's outcome to the waiting
+// writers: a reset lets them go, a reader that outlasted the attempt's wait
+// is a miss.
+func (s *Store) noteWALBoundAttempt(res walReclaimResult) {
+	b := &s.walBound
+	b.mu.Lock()
+	ep := b.episode
+	b.mu.Unlock()
+	switch {
+	case res.outcome == walReclaimReset:
+		b.resets.Add(1)
+		if ep != nil {
+			b.end(ep)
+		}
+	case res.hasBlocker && ep != nil:
+		s.walBoundMiss(ep, "reader", res.blocker.Label)
+	}
+}
