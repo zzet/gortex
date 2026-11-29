@@ -25,7 +25,24 @@ func (c *contractCapturedCore) repoForID(id string) (string, error) {
 	repo := ""
 	found := false
 	for candidate := range c.readers {
-		if candidate != "" && strings.HasPrefix(id, candidate+"/") && (!found || len(candidate) > len(repo)) {
+		if candidate == "" {
+			continue
+		}
+		// Match the kind after the repository prefix. IsStub(id) also accepts
+		// legacy IDs and cannot distinguish a repository named "stdlib".
+		scopedStub := false
+		for _, kind := range []string{graph.StubKindStdlib, graph.StubKindBuiltin, graph.StubKindExternalCall, graph.StubKindModule} {
+			if strings.HasPrefix(id, candidate+"::"+kind+"::") {
+				scopedStub = true
+				break
+			}
+		}
+		if _, legacy := c.readers[""]; legacy && scopedStub && graph.StubKind(id) == candidate {
+			// Both legacy stdlib::builtin::go::len and a "stdlib" repository's
+			// builtin stub have this spelling. Do not guess their owner.
+			return "", fmt.Errorf("contract capture: ambiguous legacy and repository stub %q", id)
+		}
+		if (strings.HasPrefix(id, candidate+"/") || scopedStub) && (!found || len(candidate) > len(repo)) {
 			repo = candidate
 			found = true
 		}
