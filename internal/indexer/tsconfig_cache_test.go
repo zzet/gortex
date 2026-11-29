@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitstate"
@@ -333,13 +335,19 @@ func TestTSConfigPathAlias_RefusedFullResolveWriteIsNotCertified(t *testing.T) {
 	writeFileMk(t, configPath, `{"compilerOptions":{"paths":{"~/*":["new/*"]}}}`)
 	restoreTimeout := store.SetBusyRetryTimeoutForTest(40 * time.Millisecond)
 	defer restoreTimeout()
+	core, logs := observer.New(zap.WarnLevel)
+	prevLogger := idx.logger
+	idx.logger = zap.New(core)
 	contended := &gateHoldingReindexStore{Store: store}
 	idx.resolver.SetGraph(contended)
 	res, err := idx.Index(root)
 	idx.resolver.SetGraph(store)
+	idx.logger = prevLogger
 	require.NoError(t, err, "a refused resolver write during full index must still publish the graph")
 	require.NotNil(t, res)
 	require.True(t, res.ResolutionWriteRefused)
+	require.Equal(t, 1, logs.FilterMessage("indexer: full resolution write refused; alias certification withheld").Len())
+	require.Equal(t, 0, logs.FilterMessage("indexer: full resolution failed").Len())
 	require.Equal(t, int32(1), contended.dropped.Load(), "SQLite must have dropped the contended rebind batch")
 	require.Positive(t, contended.droppedEdges.Load())
 	require.Equal(t, "unresolved::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
@@ -524,6 +532,119 @@ func TestTSConfigPathAlias_FullIndexFailedGoFileInMixedRepoDoesNotWidenLaterSave
 	_, err = idx.IncrementalReindexPaths(root, []string{lockedGo})
 	require.NoError(t, err)
 	require.NotEmpty(t, fnNodeID(t, store, "broken.go", "Helper"))
+}
+
+func TestTSConfigPathAlias_UnreadableSubdirStillCertifies(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory permissions do not force a read error on Windows or as root")
+	}
+	root := t.TempDir()
+	aliasRebindFixture(t, root)
+	writeFileMk(t, filepath.Join(root, "pages/second.ts"), "import { useRedirect } from '~/auth'\nexport function run2() { return useRedirect() }\n")
+	writeFileMk(t, filepath.Join(root, "pages/third.ts"), "import { useRedirect } from '~/auth'\nexport function run3() { return useRedirect() }\n")
+	volDir := filepath.Join(root, "volume-data")
+	writeFileMk(t, filepath.Join(volDir, "opaque.dat"), "container data\n")
+	require.NoError(t, os.Chmod(volDir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(volDir, 0o755) })
+
+	idx, store := newSQLiteIndexer(t)
+	result, err := idx.Index(root)
+	require.NoError(t, err)
+	require.Contains(t, result.FailedFiles, volDir)
+	rows, err := store.FileIndexFailuresForRepo(idx.repoPrefix)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "volume-data", rows[0].Path)
+	require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
+	digest, err := store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.NotEmpty(t, digest, "an unreadable subdirectory recorded in the failure ledger must still certify the alias policy")
+
+	caller := filepath.Join(root, "pages/index.ts")
+	bumpMtime(t, caller, "import { useRedirect } from '~/auth'\nexport function run() { useRedirect(); return useRedirect() }\n")
+	result, err = idx.IncrementalReindexPaths(root, []string{caller})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.StaleFileCount, "a save after an unreadable subdirectory must restage only itself")
+}
+
+func TestTSConfigPathAlias_UnreadableRootDoesNotCertify(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory permissions do not force a read error on Windows or as root")
+	}
+	repoRoot := filepath.Join(t.TempDir(), "repo")
+	aliasRebindFixture(t, repoRoot)
+
+	idx, store := newSQLiteIndexer(t)
+	_, err := idx.Index(repoRoot)
+	require.NoError(t, err)
+	wantDigest, err := store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.NotEmpty(t, wantDigest)
+
+	require.NoError(t, os.Chmod(repoRoot, 0o000))
+	restore := func() { _ = os.Chmod(repoRoot, 0o755) }
+	t.Cleanup(restore)
+
+	result, err := idx.Index(repoRoot)
+	require.NoError(t, err)
+	require.Contains(t, result.FailedFiles, repoRoot)
+	digest, err := store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.Empty(t, digest, "an unreadable repository root must not certify an empty alias policy")
+
+	restore()
+	result, err = idx.Index(repoRoot)
+	require.NoError(t, err)
+	require.Empty(t, result.FailedFiles)
+	digest, err = store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.Equal(t, wantDigest, digest)
+}
+
+func TestTSConfigPathAlias_UnledgeredFullIndexErrorDoesNotCertify(t *testing.T) {
+	root, err := filepath.Abs(t.TempDir())
+	require.NoError(t, err)
+	aliasRebindFixture(t, root)
+	idx, store := newSQLiteIndexer(t)
+	idx.storeRootPath(root)
+	idx.loadFileIndexFailures()
+
+	unledgered := filepath.Join(root, "pages/missing-from-ledger.ts")
+	require.NoError(t, idx.beginAliasPass(context.Background(), root, []string{root}, true))
+	defer idx.clearAliasPass()
+
+	emptyPathRes := &IndexResult{
+		Errors: []IndexError{{Error: "walk failed without path"}},
+	}
+	require.False(t, idx.fullIndexFailuresSafelyRetryable(emptyPathRes))
+	emptyPathRes.failuresRetryable = idx.fullIndexFailuresSafelyRetryable(emptyPathRes)
+	require.NoError(t, idx.finishAliasPass(emptyPathRes))
+	digest, err := store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.Empty(t, digest, "an unattributed full-index error must not certify the alias digest")
+
+	unledgeredRes := &IndexResult{
+		Errors: []IndexError{{FilePath: unledgered, Error: "permission denied"}},
+	}
+	require.False(t, idx.fullIndexFailuresSafelyRetryable(unledgeredRes))
+	unledgeredRes.failuresRetryable = idx.fullIndexFailuresSafelyRetryable(unledgeredRes)
+	require.NoError(t, idx.finishAliasPass(unledgeredRes))
+	digest, err = store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.Empty(t, digest, "a full-index error absent from the persisted failure ledger must not certify")
+
+	idx.noteFileIndexFailure(unledgered, errors.New("permission denied"))
+	idx.flushFileIndexFailures()
+	ledgeredRes := &IndexResult{
+		FailedFiles: []string{unledgered},
+		Errors:      []IndexError{{FilePath: unledgered, Error: "permission denied"}},
+	}
+	require.True(t, idx.fullIndexFailuresSafelyRetryable(ledgeredRes))
+	ledgeredRes.failuresRetryable = idx.fullIndexFailuresSafelyRetryable(ledgeredRes)
+	require.NoError(t, idx.finishAliasPass(ledgeredRes))
+	digest, err = store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.NotEmpty(t, digest)
 }
 
 func TestIndexerResolveAllRunsDerivedPassesOnRefusedWrite(t *testing.T) {
