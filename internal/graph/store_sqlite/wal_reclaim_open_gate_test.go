@@ -46,6 +46,8 @@ func runLongReaderChurn(t *testing.T, skipOpenGate bool, writes int64) (WALRecla
 // held the writer up to 2 s, and the log stayed within three times the
 // threshold.
 func TestPerformanceWALReclaimResetsUnderReadersLongerThanTheDrain(t *testing.T) {
+	// Pins the last resort under long readers: with the background write bound on, its writers would wait at the bound and the log would not reach the last-resort mark.
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_CEILING_MB", "12")
 	prevFloor := walReclaimCeilingFloor
 	walReclaimCeilingFloor = 0
@@ -67,6 +69,8 @@ func TestPerformanceWALReclaimResetsUnderReadersLongerThanTheDrain(t *testing.T)
 // 250 ms, so the reclaim mostly defers and the WAL outgrows twice the
 // threshold — the live daemon's `resets=0 deferrals=8`.
 func TestPerformanceWALReclaimClosedGateAloneNeverResetsUnderLongReaders(t *testing.T) {
+	// Pins the closed-gate path alone: with the background write bound on, its writers would wait at the gate and the log would not outgrow the threshold as the case requires.
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
 	stats, churn, threshold := runLongReaderChurn(t, true, 80)
 	require.Zero(t, stats.OpenGateResets)
 	require.Greater(t, stats.Deferrals, int64(0))
