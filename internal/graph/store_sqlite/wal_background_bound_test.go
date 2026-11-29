@@ -610,6 +610,106 @@ func TestWALBoundCopiesOnlyOnTheCheckpointConnection(t *testing.T) {
 	}
 }
 
+// slowBoundCopyQueryer delays the return of a writer-credit copy (the PASSIVE
+// a reset hold runs while it holds the writer).
+type slowBoundCopyQueryer struct {
+	walCheckpointQueryer
+	delay  time.Duration
+	copies *atomic.Int64
+}
+
+func (q slowBoundCopyQueryer) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	row := q.walCheckpointQueryer.QueryRowContext(ctx, query, args...)
+	q.copies.Add(1)
+	time.Sleep(q.delay)
+	return row
+}
+
+// A reset hold gives its copy half the hold as writer credit. A copy that
+// outlives it hands the writer back and takes it again for the reset; inside
+// a cold window that second acquisition must accept the pinned connection for
+// a bound attempt too, or the window's writers wait out their cap.
+func TestWALBoundResetsWhenTheHeldCopyOutlivesItsCredit(t *testing.T) {
+	var copies atomic.Int64
+	prevObserver := walReclaimCreditPassiveQueryerObserver
+	walReclaimCreditPassiveQueryerObserver = func(_ context.Context, _ *Store, db *sql.DB) (walCheckpointQueryer, func()) {
+		return slowBoundCopyQueryer{walCheckpointQueryer: db, delay: 3 * walReclaimResetHold / 2, copies: &copies}, nil
+	}
+	t.Cleanup(func() { walReclaimCreditPassiveQueryerObserver = prevObserver })
+	setWALBoundTiming(t, 5*time.Second, time.Minute)
+	s, path := openWALBoundStore(t)
+	require.True(t, s.BeginCoordinatedBulkLoad())
+	defer func() { _ = s.EndCoordinatedBulkLoad() }()
+
+	load := newWALBoundLoad(s, path)
+	defer load.finish()
+	load.startWriters(2, int64(4*walBoundCaseBytes), func(k int) (int64, error) { return boundChurnWrite(s, k) })
+	load.waitWriters(t, 2*time.Minute)
+	load.finish()
+	require.NoError(t, load.firstErr())
+	got := walBoundProbe(s)
+	t.Logf("copies=%d parks=%d resets=%d misses=%d peak=%d", copies.Load(), got.parks, got.resets, got.misses, load.peak.Load())
+	require.Positive(t, copies.Load(), "the reset holds ran their writer-credit copy")
+	require.Positive(t, got.resets, "a bound attempt must reset inside the cold window after a slow held copy")
+	require.Zero(t, got.misses)
+	require.LessOrEqual(t, load.peak.Load(), int64(3*walBoundCaseBytes))
+}
+
+// With the reclaim's default reader wait the park cap ends the episode first;
+// its line still names the reader that kept the log from resetting.
+func TestWALBoundParkCapMissNamesTheOldestReader(t *testing.T) {
+	setWALBoundTiming(t, 500*time.Millisecond, time.Minute)
+	logs := captureReclaimLog(t)
+	s, _ := openWALBoundStore(t)
+	unpin := pinWAL(t, s)
+	defer unpin()
+	for k := 0; s.retirementLogBytes() < int64(walBoundCaseBytes); k++ {
+		_, err := boundChurnWrite(s, k)
+		require.NoError(t, err)
+	}
+	_, err := boundChurnWrite(s, 0) // waits, then misses
+	require.NoError(t, err)
+	require.Equal(t, int64(1), walBoundProbe(s).misses)
+	line := ""
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "wal bound missed") {
+			line = l
+		}
+	}
+	require.Contains(t, line, `blocker="SELECT count(*) FROM wal_churn (age `, "the miss names the pinning reader: %s", line)
+}
+
+// An edit that cuts a bound attempt short releases the waiting writers
+// itself; the attempt's reader report afterwards is no miss.
+func TestWALBoundEditCutAttemptIsNotAMiss(t *testing.T) {
+	s, _ := openWALBoundStore(t)
+	b := &s.walBound
+	ep := b.join(time.Now()) // a writer waiting on the bound
+	require.NotNil(t, ep)
+	defer b.leave(ep)
+	release := s.AnnounceWrite()
+	defer release()
+	s.noteWALBoundAttempt(walReclaimResult{bound: true, outcome: walReclaimDeferred, hasBlocker: true,
+		blocker: activeReader{Label: "SELECT 1", Age: time.Second}})
+	require.Zero(t, b.misses.Load(), "an attempt an edit cut short is not a reader miss")
+	require.Zero(t, b.cooldown.Load(), "and starts no cool-down")
+}
+
+// A malformed override keeps the default bound and says so once.
+func TestWALBoundWarnsOnceOnAMalformedOverride(t *testing.T) {
+	prev := walBoundEnvWarned.Load()
+	walBoundEnvWarned.Store(false)
+	t.Cleanup(func() { walBoundEnvWarned.Store(prev) })
+	logs := captureReclaimLog(t)
+	cfg := walReclaimConfig{thresholdBytes: 2 << 20, ceilingBytes: 1 << 30}
+	for _, raw := range []string{"lots", "-5"} {
+		t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", raw)
+		require.Equal(t, walBoundFactor*cfg.thresholdBytes, resolveWALBoundBytes(cfg), raw)
+	}
+	require.Equal(t, 1, strings.Count(logs.String(), "GORTEX_SQLITE_WAL_BOUND_MB="), "one warning per process")
+	require.Contains(t, logs.String(), `GORTEX_SQLITE_WAL_BOUND_MB="lots"`)
+}
+
 func TestWALBoundKillSwitch(t *testing.T) {
 	cases := []struct {
 		env  string
