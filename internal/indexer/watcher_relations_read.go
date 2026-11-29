@@ -1,8 +1,6 @@
 package indexer
 
 import (
-	"errors"
-
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -61,41 +59,6 @@ func (idx *Indexer) observePointRebind(batch *reparsePendingEnrichmentBatch, sta
 	}
 }
 
-// ownedPointRebindOnly reports whether a resolution write refusal belongs
-// exclusively to the checked point-rebind path owned by Watcher.pointRelationsMode:
-// no uncertified resolution-input pass, no carried resolution retry, no dropped
-// invalidation writes, and no refused caller files outside the owned path.
-// In that case Watcher.markRefusedRelationTiers records the partial/refused state
-// on the ticket and preserves it across same-byte duplicate saves without turning
-// the already-landed structural write into a failed mutation or forcing a silent
-// duplicate rebind.
-func (idx *Indexer) ownedPointRebindOnly(
-	batch *reparsePendingEnrichmentBatch,
-	result *IndexResult,
-	extraRefused bool,
-) bool {
-	read := batch.relationsReadFrontier()
-	if idx == nil || read == nil || batch == nil || !batch.pointRebindRefused || extraRefused {
-		return false
-	}
-	if idx.hasUncertifiedResolutionPass() || (result != nil && result.retriedResolution) {
-		return false
-	}
-	if len(batch.resolution.dropped) > 0 {
-		return false
-	}
-	if !errors.Is(batch.resolution.catchupErr, resolver.ErrReindexWriteRefused) {
-		return false
-	}
-	ownedPath := idx.prefixPath(idx.relKey(read.path))
-	for _, f := range batch.resolution.retryResolveFiles {
-		if f != ownedPath {
-			return false
-		}
-	}
-	return true
-}
-
 func (w *Watcher) pointRelationsMode(path string, generation uint64, stamps *PublicationStamps) incrementalPathMode {
 	read := &relationsReadFrontier{path: path, capture: func() uint64 {
 		w.mu.Lock()
@@ -108,7 +71,7 @@ func (w *Watcher) pointRelationsMode(path string, generation uint64, stamps *Pub
 		return admitted
 	}}
 	return incrementalPathMode{
-		detectDeletions: true, forceExplicitFiles: true, publication: stamps,
+		detectDeletions: true, forceExplicitFiles: true, returnResolutionRefusal: true, publication: stamps,
 		relationsRead: read,
 		onRelations: func(refused bool) {
 			if refused {
@@ -117,5 +80,6 @@ func (w *Watcher) pointRelationsMode(path string, generation uint64, stamps *Pub
 			}
 			w.markRelations(path, max(generation, read.covered), generation)
 		},
+		onRepairedFiles: w.markRepairedFailedPaths,
 	}
 }

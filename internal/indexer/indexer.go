@@ -136,6 +136,14 @@ type IndexResult struct {
 	// CrossRepoResolveFiles contains parked consumers outside this repository's
 	// derived frontier. Batch callers must include them in cross-repo resolution.
 	CrossRepoResolveFiles []string `json:"cross_repo_resolve_files,omitempty"`
+	// ResolutionWriteRefused reports that whole-graph or incremental post-parse
+	// edge resolution encountered a refused store write (e.g. a timed-out SQLite
+	// writer gate) and queued an internal retry. Callers that treat reindex
+	// errors as hard parse/I/O failures still observe a nil error (except when
+	// an uncertified alias pass withholds certification or a watcher caller
+	// explicitly opts into refusal errors) while remaining able to inspect this
+	// flag.
+	ResolutionWriteRefused bool `json:"resolution_write_refused,omitempty"`
 
 	// mutationErr carries a point-operation compatibility error through the
 	// resolver/semantic/derived tail. It is intentionally unexported and never
@@ -152,6 +160,10 @@ type IndexResult struct {
 	// refused resolution retry frontier (so topology invalidation must run even
 	// if the re-parsed files classified inert or 0-stale).
 	retriedResolution bool
+}
+
+func isReindexWriteRefused(err error) bool {
+	return errors.Is(err, resolver.ErrReindexWriteRefused)
 }
 
 // EdgeSanityViolated reports the post-reindex sanity-check failure: an
@@ -454,10 +466,11 @@ type Indexer struct {
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
-	activeResolution        atomic.Pointer[resolutionInputs]
-	appliedResolution       atomic.Pointer[resolutionInputs]
-	resolutionInputsChanged bool
-	resolutionRetry         *resolutionRetry
+	activeResolution            atomic.Pointer[resolutionInputs]
+	appliedResolution           atomic.Pointer[resolutionInputs]
+	resolutionInputsChanged     bool
+	resolutionInputsUncertified bool
+	resolutionRetry             *resolutionRetry
 	warmResolution          *resolutionCompletion // guarded by resolutionMu
 	deltaResolution         *resolutionInputs     // private to a single edit-delta builder
 
@@ -465,10 +478,11 @@ type Indexer struct {
 	// writes were refused under SQLite writer-gate contention so a Watcher
 	// retry (whose reparse sees identical bytes and an empty receipt) still
 	// re-runs resolution instead of short-circuiting as a duplicate no-op.
-	pendingResolutionMu      sync.Mutex
-	pendingResolutionFiles   map[string]struct{}
-	pendingResolutionFull    bool
-	pendingResolutionDerived DerivedInvalidationPlan
+	pendingResolutionMu       sync.Mutex
+	pendingResolutionFiles    map[string]struct{}
+	pendingResolutionFull     bool
+	pendingResolutionDerived  DerivedInvalidationPlan
+	pendingResolutionRefusals atomic.Uint64
 
 	// embedChunkOpts tunes the AST sub-chunking applied while preparing a
 	// vector publication plan. The zero value makes the chunker fall back to
@@ -1872,6 +1886,9 @@ func (idx *Indexer) RelKey(absPath string) string { return idx.relKey(absPath) }
 // When non-empty, all node IDs and file paths are prefixed with "<repoPrefix>/".
 func (idx *Indexer) SetRepoPrefix(prefix string) {
 	idx.repoPrefix = prefix
+	if idx.resolver != nil {
+		idx.resolver.SetRetryBridgeRepoPrefix(prefix)
+	}
 	if idx.repositoryMutationOwner != nil && prefix != "" {
 		idx.attachRepositoryMutationCoordinator(idx.repositoryMutationOwner.repositoryMutationCoordinator(prefix))
 	}
@@ -2856,15 +2873,24 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (*IndexResult, er
 func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *IndexResult, retErr error) {
 	var inputs *resolutionInputs
 	inputsCertified := false
+	walkDirFailed := false
 	defer func() {
-		work := resolutionCompletion{inputs: inputs, success: retErr == nil && result != nil && len(result.Errors) == 0 && len(result.FailedFiles) == 0, warm: idx.deferResolve.Load()}
-		if retErr == nil && result != nil && len(result.Errors) == 0 {
+		if retErr == nil && result != nil {
+			result.failuresRetryable = !walkDirFailed && idx.failedFilesSafelyRetryable(result.FailedFiles)
+		}
+		work := resolutionCompletion{
+			inputs:                inputs,
+			success:               retErr == nil && result != nil && ((len(result.Errors) == 0 && len(result.FailedFiles) == 0) || result.failuresRetryable),
+			alwaysSuppressRefusal: true,
+			warm:                  idx.deferResolve.Load(),
+		}
+		if !work.success && retErr == nil && result != nil && !walkDirFailed && len(result.Errors) == 0 {
 			work.failed = result.FailedFiles
 		}
 		// A failed whole-graph resolve always withholds the certificate, but
 		// it fails the index only when this pass's resolution inputs are not
-		// the certified ones; otherwise the index completes as it did before
-		// resolution was checked, and the retry repairs the bindings.
+		// the certified ones (and never on ErrReindexWriteRefused, which sets
+		// result.ResolutionWriteRefused so metadata/mtimes still publish).
 		var resolveErr error
 		reportResolve := false
 		if retErr == nil && result != nil && result.resolutionErr != nil {
@@ -3096,6 +3122,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		err = idx.walkDisk(absRoot, absRoot, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
+					walkDirFailed = true
 					recordFileOutcome(path, err)
 					walkFailures = append(walkFailures, IndexError{FilePath: path, Error: err.Error()})
 				}
@@ -4436,6 +4463,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 						}
 					}
 
+					priorAliasFile := ""
+					if diskTarget == nil && !skipped && err == nil && idx.inputsStaleForFile(relPath) {
+						priorAliasFile = idx.prefixPath(relPath)
+					}
+
 					// Stream this file's content (data_class=content) section
 					// bodies into the dedicated content index and lean the
 					// nodes to a snippet BEFORE AddBatch, so the bulk text
@@ -4443,6 +4475,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					// materialising code passes.
 					contentHandled := false
 					if contentBatch != nil {
+						if priorAliasFile != "" && firstContentFilePath(result.Nodes) != "" {
+							idx.removePriorAliasEdges(priorAliasFile)
+							priorAliasFile = ""
+						}
 						durablePath, durableMtime := path, wf.mtimeNano
 						contentHandled = contentBatch.add(result.Nodes, result.Edges, func() {
 							recordStreamedMtime(durablePath, durableMtime)
@@ -4462,15 +4498,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					// AddBatch. Direct SQLite writes enter a bounded cross-file
 					// accumulator, amortising transaction/statement setup without
 					// retaining a repository-sized graph in Go memory.
-					if diskTarget == nil && !skipped && err == nil && idx.inputsStaleForFile(relPath) {
-						idx.removePriorAliasEdges(idx.prefixPath(relPath))
-					}
 					if !contentHandled {
 						batchStart := time.Now()
 						durablePath, durableMtime := path, wf.mtimeNano
-						if !graphBatch.add(result.Nodes, result.Edges, func() {
+						if !graphBatch.addWithPriorAlias(result.Nodes, result.Edges, priorAliasFile, func() {
 							recordStreamedMtime(durablePath, durableMtime)
 						}) {
+							if priorAliasFile != "" {
+								idx.removePriorAliasEdges(priorAliasFile)
+							}
 							idx.graph.AddBatch(result.Nodes, result.Edges)
 							recordStreamedMtime(durablePath, durableMtime)
 						}
@@ -5049,14 +5085,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		graph.MaybeEnsurePlannerStatsFresh(ctx, idx.indexStateTarget(nil))
 	}
 	result = &IndexResult{
-		NodeCount:        nodes,
-		EdgeCount:        edges,
-		FileCount:        int(fileCount),
-		QuarantinedFiles: quarantine.Len(),
-		SkippedFiles:     len(skippedBySize) + len(skippedByContent) + int(skippedByTimeout) + int(skippedByMinified) + int(skippedByBinary),
-		DurationMs:       time.Since(start).Milliseconds(),
-		Errors:           errors,
-		resolutionErr:    fullResolveErr,
+		NodeCount:              nodes,
+		EdgeCount:              edges,
+		FileCount:              int(fileCount),
+		QuarantinedFiles:       quarantine.Len(),
+		SkippedFiles:           len(skippedBySize) + len(skippedByContent) + int(skippedByTimeout) + int(skippedByMinified) + int(skippedByBinary),
+		DurationMs:             time.Since(start).Milliseconds(),
+		Errors:                 errors,
+		ResolutionWriteRefused: isReindexWriteRefused(fullResolveErr),
+		resolutionErr:          fullResolveErr,
 	}
 	idx.warnIfEdgeSanityViolated(result)
 	// A whole-repo (re-)track that observed files did work: mark the repo for
@@ -6069,8 +6106,9 @@ func (idx *Indexer) ResolveAll() {
 
 func (idx *Indexer) resolveAll() error {
 	idx.populateCppIncludeDirs(true)
-	if _, err := idx.resolver.ResolveAllContext(context.Background()); err != nil {
-		return err
+	_, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
+		return resolveErr
 	}
 	idx.resolver.InferImplements()
 	idx.resolver.InferOverrides()
@@ -6093,7 +6131,7 @@ func (idx *Indexer) resolveAll() error {
 	// Seed the durable reference-facts sidecar from the fully-resolved graph
 	// (no-op on the in-memory backend).
 	idx.persistAllRefFacts()
-	return nil
+	return resolveErr
 }
 
 // EvictFile removes all nodes and edges belonging to filePath.
@@ -6194,7 +6232,7 @@ func (idx *Indexer) reresolveFileScopedRaw(filePath string) error {
 		idx.setReparsePendingEnrichment(graphPath, true)
 	}
 	if stats := idx.resolver.ResolveFileAndIncoming(graphPath); stats != nil && (len(stats.DroppedFiles) != 0 || stats.WriteRefused) {
-		work := resolutionCompletion{dropped: stats.DroppedFiles}
+		work := resolutionCompletion{dropped: stats.DroppedFiles, returnRefusal: true}
 		if len(stats.DroppedFiles) == 0 {
 			work.catchupErr = resolver.ErrReindexWriteRefused
 		}
@@ -7319,13 +7357,15 @@ type incrementalPathMode struct {
 	forceExplicitFiles        bool
 	surfaceFirstVersionChange bool
 	exactPointSemantic        bool
+	returnResolutionRefusal   bool
 	// publication carries only a canonical point attempt's local collector.
 	// Existing batch/reconcile/direct callers leave it nil. No live receipt or
 	// mutable Indexer tracing state is installed by this per-call observation.
-	publication   *PublicationStamps
-	readRepair    *ReadRepairObservation
-	relationsRead *relationsReadFrontier // optional point-only validated read coverage
-	onRelations   func(bool)             // file publication complete; true means the owned rebind was refused
+	publication     *PublicationStamps
+	readRepair      *ReadRepairObservation
+	relationsRead   *relationsReadFrontier // optional point-only validated read coverage
+	onRelations     func(bool)             // file publication complete; true means the owned rebind was refused
+	onRepairedFiles func(absPaths []string, all bool)
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph
@@ -7393,6 +7433,25 @@ func (idx *Indexer) graphPathRelKey(graphPath string) (relPath string, owned boo
 	// slash contract (or arrives through another spelling) still matches
 	// diskFiles and fileMtimes.
 	return pathkey.Normalize(filepath.ToSlash(rel)), true
+}
+
+func (idx *Indexer) absPathsForGraphPaths(gps []string) []string {
+	if idx == nil || len(gps) == 0 {
+		return nil
+	}
+	root := idx.RootPath()
+	if root == "" {
+		return nil
+	}
+	out := make([]string, 0, len(gps))
+	for _, gp := range gps {
+		rel, owned := idx.graphPathRelKey(gp)
+		if !owned {
+			continue
+		}
+		out = append(out, filepath.Clean(filepath.Join(root, filepath.FromSlash(rel))))
+	}
+	return out
 }
 
 func (idx *Indexer) incrementalPathOwned(absPath string) bool {
@@ -7474,6 +7533,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	}
 	completion := &markerBatch.resolution
 	completion.inputs = inputs
+	completion.returnRefusal = mode.returnResolutionRefusal
 	defer func() {
 		if retErr == nil && markerBatch.deferResolverCatchup {
 			return
@@ -7631,6 +7691,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				staleFiles = append(staleFiles, absPath)
 			}
 		}
+	}
+	if len(markerBatches) > 0 && markerBatches[0] != nil {
+		markerBatches[0].requestedScopeRels = scopeRels
+		markerBatches[0].requestedFullRoot = fullRoot
 	}
 
 	staleFiles = append(staleFiles, idx.legacyFileCandidates(diskFiles)...)
@@ -7974,6 +8038,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			}
 		}
 		if markerBatch.resolutionWriteRefused() {
+			result.ResolutionWriteRefused = true
 			retrySaveFiles := appendUniqueSorted(
 				appendUniqueSorted(nil, markerBatch.resolution.retryResolveFiles...),
 				carriedRetryFiles...,
@@ -7983,7 +8048,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			}
 			fullRetry := retryFull || len(retrySaveFiles) == 0
 			idx.recordPendingResolutionRetry(retrySaveFiles, fullRetry, result.DerivedInvalidation)
-			if !fullRetry && len(completion.dropped) == 0 {
+			if len(completion.dropped) == 0 {
 				completion.retryScoped = true
 			}
 		}

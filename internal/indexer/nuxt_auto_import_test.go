@@ -433,6 +433,10 @@ type refuseBindingInvalidation struct{ *store_sqlite.Store }
 
 func (s refuseBindingInvalidation) ReindexEdgesApplied([]graph.EdgeReindex) bool { return false }
 
+func (s refuseBindingInvalidation) ReindexEdgesTryApplied(batch []graph.EdgeReindex, _ time.Duration) bool {
+	return s.ReindexEdgesApplied(batch)
+}
+
 func TestDroppedBindingInvalidationRetriesCaller(t *testing.T) {
 	root := t.TempDir()
 	barrel := filepath.Join(root, "barrel.ts")
@@ -472,15 +476,19 @@ func TestDroppedEvictionAndCatchupRetry(t *testing.T) {
 				idx.graph = refuseBindingInvalidation{store}
 				_, _, err = idx.incrementalEvictWatcherPath("lib.js")
 				idx.graph = store
+				require.ErrorContains(t, err, "binding write did not apply")
 			} else {
 				caller, want = "changed", "lib.js::impl"
 				bumpMtime(t, page, "import {impl} from './lib'; export function changed(){impl()}")
 				original := idx.resolver
 				idx.resolver = resolver.New(refuseBindingInvalidation{store})
-				_, err = idx.incrementalPointWatcherPath(root, page)
+				var res *IndexResult
+				res, err = idx.incrementalPointWatcherPath(root, page)
 				idx.resolver = original
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.True(t, res.ResolutionWriteRefused)
 			}
-			require.ErrorContains(t, err, "binding write did not apply")
 			require.False(t, idx.censusResolutionCurrent(root))
 			_, err = idx.IncrementalReindexPaths(root, []string{module})
 			require.NoError(t, err)
@@ -501,8 +509,10 @@ func TestDroppedGoBindingRetriesUnchangedCaller(t *testing.T) {
 	bumpMtime(t, page, "package p\nfunc Changed(){Impl()}")
 	original := idx.resolver
 	idx.resolver = resolver.New(refuseBindingInvalidation{store})
-	_, err = idx.incrementalPointWatcherPath(root, page)
-	require.ErrorContains(t, err, "binding write did not apply")
+	res, err := idx.incrementalPointWatcherPath(root, page)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.True(t, res.ResolutionWriteRefused)
 	require.False(t, idx.censusResolutionCurrent(root))
 	idx.resolver = original
 	_, err = idx.IncrementalReindexPaths(root, []string{lib})
@@ -522,6 +532,10 @@ func (s refuseGuardWrite) ReindexEdgesApplied(batch []graph.EdgeReindex) bool {
 	return s.Store.ReindexEdgesApplied(batch)
 }
 
+func (s refuseGuardWrite) ReindexEdgesTryApplied(batch []graph.EdgeReindex, _ time.Duration) bool {
+	return s.ReindexEdgesApplied(batch)
+}
+
 func TestDroppedGuardWriteCannotCertify(t *testing.T) {
 	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
 	root := t.TempDir()
@@ -531,8 +545,10 @@ func TestDroppedGuardWriteCannotCertify(t *testing.T) {
 	idx, store := newSQLiteIndexer(t)
 	original := idx.resolver
 	idx.resolver = resolver.New(refuseGuardWrite{store})
-	_, err := idx.Index(root)
-	require.ErrorContains(t, err, "binding write did not apply")
+	res, err := idx.Index(root)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.True(t, res.ResolutionWriteRefused)
 	require.False(t, idx.censusResolutionCurrent(root))
 	idx.resolver = original
 	_, err = idx.IncrementalReindexPaths(root, []string{page})
@@ -548,8 +564,10 @@ func TestDroppedFullBindingWriteCannotCertify(t *testing.T) {
 	idx, store := newSQLiteIndexer(t)
 	original := idx.resolver
 	idx.resolver = resolver.New(refuseBindingInvalidation{store})
-	_, err := idx.Index(root)
-	require.ErrorContains(t, err, "binding write did not apply")
+	res, err := idx.Index(root)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.True(t, res.ResolutionWriteRefused)
 	require.False(t, idx.censusResolutionCurrent(root))
 	idx.resolver = original
 	_, err = idx.IncrementalReindexPaths(root, []string{filepath.Join(root, "lib.js")})

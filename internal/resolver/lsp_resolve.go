@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"errors"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -402,8 +403,11 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 	}
 
 	var stats ResolveStats
+	clones := make([]graph.Edge, 0, len(edges))
+	origDeferred := make([]deferredLSPEdge, 0, len(edges))
 	reindexBatch := make([]graph.EdgeReindex, 0, len(edges))
 	stopped := false
+	var nextCursor deferredLSPWorkKey
 	cursorRecorded := false
 	for offset := 0; offset < len(edges); offset++ {
 		de := edges[(start+offset)%len(edges)]
@@ -453,8 +457,7 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 			}
 			result.retry[workKey] = de
 			if !cursorRecorded {
-				r.lspDeferredCursor = workKey
-				r.lspDeferredCursorSet = true
+				nextCursor = workKey
 				cursorRecorded = true
 			}
 			// Every skipped record is excluded from terminal stamping —
@@ -473,39 +476,56 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		oldKind := e.Kind
 		wasUnresolved := graph.IsUnresolvedTarget(oldTo)
 		result.attempted++
+		clone := *e
+		clone.Meta = maps.Clone(e.Meta)
 		attemptStart := time.Now()
-		resolvedViaLSP := r.tryResolveViaLSP(e, de.target, &stats)
+		resolvedViaLSP := r.tryResolveViaLSP(&clone, de.target, &stats)
 		result.attemptsDur += time.Since(attemptStart)
 		if resolvedViaLSP {
-			if !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
-				delete(e.Meta, "guard_reverted")
+			if !graph.IsUnresolvedTarget(clone.To) && clone.Meta != nil {
+				delete(clone.Meta, "guard_reverted")
 			}
 			result.resolved++
-			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: e, OldTo: oldTo, OldKind: oldKind})
+			clones = append(clones, clone)
+			origDeferred = append(origDeferred, de)
+			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: &clones[len(clones)-1], OldTo: oldTo, OldKind: oldKind})
 			if wasUnresolved {
 				result.newlyResolved++
 			}
 		}
 	}
-	if result.skipped == 0 {
-		r.lspDeferredCursor = deferredLSPWorkKey{}
-		r.lspDeferredCursorSet = false
-	}
 	if len(reindexBatch) > 0 {
-		r.noteImportEdgeReindexes(reindexBatch)
-		if !stats.applyReindexes(r.graph, reindexBatch) {
+		if !stats.applyReindexesWithWindow(r.graph, reindexBatch, r.passReindexMaxWait) {
 			result.dropped = stats.DroppedFiles
 			result.writeRefused = true
 			result.resolved, result.newlyResolved = 0, 0
+			r.notePassWriteRefused()
 			return result
 		}
-		if _, ok := reconcilePlaceholderSourcesApplied(r.graph, &r.placeholderSrcIdx, reindexBatch); !ok {
-			r.placeholderSrcIdx.retainRepoints(graph.PlaceholderSourceRepoints(reindexBatch))
+		for i, de := range origDeferred {
+			de.edge.To = clones[i].To
+			de.edge.Kind = clones[i].Kind
+			de.edge.CrossRepo = clones[i].CrossRepo
+			de.edge.Confidence = clones[i].Confidence
+			de.edge.Origin = clones[i].Origin
+			de.edge.Meta = clones[i].Meta
+		}
+		r.noteImportEdgeReindexes(reindexBatch)
+		if _, ok := reconcilePlaceholderSourcesWithWindow(r.graph, &r.placeholderSrcIdx, reindexBatch, r.passReindexMaxWait); !ok {
+			r.placeholderSrcIdx.retainRepoints(repointsFromReindexes(reindexBatch, r.inMemoryRepoForEdge))
+			r.notePassWriteRefused()
 			result.writeRefused = true
 		}
 		for _, ri := range reindexBatch {
 			r.noteRetargetedCall(ri.Edge)
 		}
+	}
+	if result.skipped == 0 {
+		r.lspDeferredCursor = deferredLSPWorkKey{}
+		r.lspDeferredCursorSet = false
+	} else if cursorRecorded {
+		r.lspDeferredCursor = nextCursor
+		r.lspDeferredCursorSet = true
 	}
 	return result
 }

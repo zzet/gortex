@@ -37,6 +37,10 @@ func (s *gateHoldingReindexStore) ReindexEdges(batch []graph.EdgeReindex) {
 }
 
 func (s *gateHoldingReindexStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool {
+	return s.ReindexEdgesTryApplied(batch, 0)
+}
+
+func (s *gateHoldingReindexStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, maxWait time.Duration) bool {
 	var release func()
 	s.holdOnce.Do(func() {
 		var err error
@@ -48,7 +52,7 @@ func (s *gateHoldingReindexStore) ReindexEdgesApplied(batch []graph.EdgeReindex)
 	if release != nil {
 		defer release()
 	}
-	applied := s.Store.ReindexEdgesApplied(batch)
+	applied := s.Store.ReindexEdgesTryApplied(batch, maxWait)
 	if !applied {
 		s.dropped.Add(1)
 		s.droppedEdges.Add(int32(len(batch)))
@@ -349,9 +353,11 @@ func TestTSConfigPathAlias_RefusedFullResolveWriteIsNotCertified(t *testing.T) {
 	defer restoreTimeout()
 	contended := &gateHoldingReindexStore{Store: store}
 	idx.resolver.SetGraph(contended)
-	_, err = idx.Index(root)
+	res, err := idx.Index(root)
 	idx.resolver.SetGraph(store)
-	require.ErrorIs(t, err, resolver.ErrReindexWriteRefused)
+	require.NoError(t, err, "a refused resolver write during full index must still publish the graph")
+	require.NotNil(t, res)
+	require.True(t, res.ResolutionWriteRefused)
 	require.Equal(t, int32(1), contended.dropped.Load(), "SQLite must have dropped the contended rebind batch")
 	require.Positive(t, contended.droppedEdges.Load())
 	require.Equal(t, "unresolved::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
@@ -360,8 +366,10 @@ func TestTSConfigPathAlias_RefusedFullResolveWriteIsNotCertified(t *testing.T) {
 	require.Empty(t, digest, "a refused resolver write must not certify the new alias digest")
 	require.Nil(t, idx.appliedResolution.Load())
 
-	_, err = idx.Index(root)
+	res, err = idx.Index(root)
 	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.False(t, res.ResolutionWriteRefused)
 	require.Equal(t, "new/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
 	digest, err = store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
@@ -450,4 +458,216 @@ func TestTSConfigPathAlias_RefusedDeferredSharedResolveWriteIsNotCertified(t *te
 	idx.resolutionMu.Lock()
 	defer idx.resolutionMu.Unlock()
 	require.Nil(t, idx.warmResolution)
+}
+
+func TestTSConfigPathAlias_TrackRepoPublishesMetadataOnRefusedFullResolveWrite(t *testing.T) {
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+	root := t.TempDir()
+	aliasRebindFixture(t, root)
+	entry := config.RepoEntry{Path: root, Name: "repo"}
+	configFile := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{entry}}
+	gc.SetConfigPath(configFile)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(configFile)
+	require.NoError(t, err)
+	seed, store := newSQLiteIndexer(t)
+	restoreTimeout := store.SetBusyRetryTimeoutForTest(40 * time.Millisecond)
+	defer restoreTimeout()
+	contended := &gateHoldingReindexStore{Store: store}
+	invalidateResolutionInputs(root)
+	mi := NewMultiIndexer(contended, seed.registry, search.NewNull(), cm, zap.NewNop())
+
+	res, err := mi.TrackRepoCtx(t.Context(), entry)
+	require.NoError(t, err, "TrackRepoCtx must complete and publish metadata when resolution hits a refused write")
+	require.NotNil(t, res)
+	require.True(t, res.ResolutionWriteRefused)
+	require.Equal(t, int32(1), contended.dropped.Load())
+	digest, err := store.TSAliasDigest("repo")
+	require.NoError(t, err)
+	require.Empty(t, digest, "alias digest must be withheld when a full resolve write was refused")
+	meta := mi.GetMetadata("repo")
+	require.NotNil(t, meta, "RepoMetadata must be published on refused resolve write")
+	require.Positive(t, meta.FileCount)
+	require.NotEmpty(t, mi.FileMtimes("repo"), "FileMtimes must be published on refused resolve write")
+}
+
+func TestTSConfigPathAlias_FullIndexFailedTSFileDoesNotWidenLaterSaves(t *testing.T) {
+	root := t.TempDir()
+	aliasRebindFixture(t, root)
+	locked := filepath.Join(root, "pages/locked.ts")
+	writeFileMk(t, locked, "import { useRedirect } from '~/auth'\nexport function other() { return useRedirect() }\n")
+	restore := denyFileRead(t, locked)
+
+	idx, store := newSQLiteIndexer(t)
+	result, err := idx.Index(root)
+	require.NoError(t, err)
+	require.Contains(t, result.FailedFiles, locked)
+	require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
+	digest, err := store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.NotEmpty(t, digest, "retryable file failure during full index must still certify the alias policy")
+
+	caller := filepath.Join(root, "pages/index.ts")
+	bumpMtime(t, caller, "import { useRedirect } from '~/auth'\nexport function run() { useRedirect(); return useRedirect() }\n")
+	result, err = idx.IncrementalReindexPaths(root, []string{caller})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.StaleFileCount, "a save must restage only itself")
+
+	restore()
+	_, err = idx.IncrementalReindexPaths(root, []string{locked})
+	require.NoError(t, err)
+	require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, store, "pages/locked.ts", "other"))
+}
+
+func TestTSConfigPathAlias_FullIndexFailedGoFileInMixedRepoDoesNotWidenLaterSaves(t *testing.T) {
+	root := t.TempDir()
+	aliasRebindFixture(t, root)
+	lockedGo := filepath.Join(root, "broken.go")
+	writeFileMk(t, lockedGo, "package p\nfunc Helper() {}\n")
+	restore := denyFileRead(t, lockedGo)
+
+	idx, store := newSQLiteIndexer(t)
+	result, err := idx.Index(root)
+	require.NoError(t, err)
+	require.Contains(t, result.FailedFiles, lockedGo)
+	require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
+	digest, err := store.TSAliasDigest(idx.repoPrefix)
+	require.NoError(t, err)
+	require.NotEmpty(t, digest, "a retryable non-JS/TS file failure during full index must still certify the alias policy")
+
+	caller := filepath.Join(root, "pages/index.ts")
+	bumpMtime(t, caller, "import { useRedirect } from '~/auth'\nexport function run() { useRedirect(); return useRedirect() }\n")
+	result, err = idx.IncrementalReindexPaths(root, []string{caller})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.StaleFileCount, "a save must restage only itself")
+
+	restore()
+	_, err = idx.IncrementalReindexPaths(root, []string{lockedGo})
+	require.NoError(t, err)
+	require.NotEmpty(t, fnNodeID(t, store, "broken.go", "Helper"))
+}
+
+func TestIndexerResolveAllRunsDerivedPassesOnRefusedWrite(t *testing.T) {
+	root := t.TempDir()
+	writeFileMk(t, filepath.Join(root, "iface.go"), `package p
+type Runner interface {
+	Run()
+}
+type Worker struct{}
+func (Worker) Run() {}
+func invoke() { missingHelper() }
+func missingHelper() {}
+`)
+	idx, store := newSQLiteIndexer(t)
+	idx.SetDeferResolve(true)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	idx.SetDeferResolve(false)
+
+	restoreTimeout := store.SetBusyRetryTimeoutForTest(40 * time.Millisecond)
+	defer restoreTimeout()
+	contended := &gateHoldingReindexStore{Store: store}
+	idx.resolver.SetGraph(contended)
+	err = idx.resolveAll()
+	idx.resolver.SetGraph(store)
+	require.ErrorIs(t, err, resolver.ErrReindexWriteRefused)
+	require.Equal(t, int32(1), contended.dropped.Load())
+
+	var sawImplements bool
+	for e := range store.EdgesByKind(graph.EdgeImplements) {
+		if e.From == "iface.go::Worker" && e.To == "iface.go::Runner" {
+			sawImplements = true
+			break
+		}
+	}
+	require.True(t, sawImplements, "derived InferImplements pass must still run when ResolveAllContext returns ErrReindexWriteRefused")
+}
+
+func TestMultiIndexerRunPreEnrichResolveAbortsOnMasterRefusalAndWithholdsCertification(t *testing.T) {
+	appRoot := t.TempDir()
+	libRoot := t.TempDir()
+	configPath := aliasRebindFixture(t, appRoot)
+	writeFileMk(t, filepath.Join(libRoot, "lib.ts"), "export function sharedHelper() { return 42 }\n")
+
+	appEntry := config.RepoEntry{Path: appRoot, Name: "app", Workspace: "ws"}
+	libEntry := config.RepoEntry{Path: libRoot, Name: "lib", Workspace: "ws"}
+	configFile := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{appEntry, libEntry}}
+	gc.SetConfigPath(configFile)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(configFile)
+	require.NoError(t, err)
+
+	seed, store := newSQLiteIndexer(t)
+	invalidateResolutionInputs(appRoot)
+	invalidateResolutionInputs(libRoot)
+	mi := NewMultiIndexer(store, seed.registry, search.NewNull(), cm, zap.NewNop())
+	_, err = mi.TrackRepoCtx(t.Context(), libEntry)
+	require.NoError(t, err)
+	_, err = mi.TrackRepoCtx(t.Context(), appEntry)
+	require.NoError(t, err)
+
+	// Trigger a deferred alias pass in app that also adds a cross-repo unresolved call.
+	writeFileMk(t, configPath, `{"compilerOptions":{"paths":{"~/*":["new/*"]}}}`)
+	idx := mi.GetIndexer("app")
+	idx.SetDeferResolve(true)
+	_, err = idx.IndexCtx(t.Context(), appRoot)
+	require.NoError(t, err)
+
+	// Add a legacy node without WorkspaceID to prove BackfillWorkspaceSlugs is
+	// skipped on master refusal, plus a cross-repo call edge that only
+	// CrossRepoResolver resolves.
+	store.AddBatch([]*graph.Node{
+		{ID: "app/legacy.ts", Kind: graph.KindFile, Name: "legacy.ts", FilePath: "app/legacy.ts", RepoPrefix: "app", Language: "typescript"},
+		{ID: "app/legacy.ts::caller", Kind: graph.KindFunction, Name: "caller", FilePath: "app/legacy.ts", RepoPrefix: "app", Language: "typescript"},
+	}, []*graph.Edge{
+		{From: "app/legacy.ts", To: "lib/lib.ts", Kind: graph.EdgeImports, FilePath: "app/legacy.ts", Line: 1, CrossRepo: true},
+		{From: "app/legacy.ts::caller", To: "unresolved::sharedHelper", Kind: graph.EdgeCalls, FilePath: "app/legacy.ts", Line: 2},
+	})
+
+	restoreTimeout := store.SetBusyRetryTimeoutForTest(40 * time.Millisecond)
+	defer restoreTimeout()
+	contended := &gateHoldingReindexStore{Store: store}
+	mi.graph = contended
+	err = mi.RunPreEnrichResolve(t.Context(), nil, nil)
+	mi.graph = store
+
+	require.ErrorIs(t, err, resolver.ErrReindexWriteRefused)
+	require.Equal(t, int32(1), contended.dropped.Load())
+
+	legacy := store.GetNode("app/legacy.ts")
+	require.NotNil(t, legacy)
+	require.Empty(t, legacy.WorkspaceID, "BackfillWorkspaceSlugs must not run after master ErrReindexWriteRefused")
+
+	callerEdges := store.GetOutEdges("app/legacy.ts::caller")
+	require.Len(t, callerEdges, 1)
+	require.Equal(t, "unresolved::sharedHelper", callerEdges[0].To, "CrossRepoResolver must not run after master ErrReindexWriteRefused")
+
+	digest, err := store.TSAliasDigest("app")
+	require.NoError(t, err)
+	require.Empty(t, digest, "deferred alias certification must be withheld on master refusal")
+	idx.resolutionMu.Lock()
+	require.NotNil(t, idx.warmResolution)
+	idx.resolutionMu.Unlock()
+
+	// Retry without contention completes master, backfill, cross-repo, and certification.
+	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+	legacy = store.GetNode("app/legacy.ts")
+	require.NotNil(t, legacy)
+	require.Equal(t, "ws", legacy.WorkspaceID)
+	var sawCrossBound bool
+	for _, e := range store.GetOutEdges("app/legacy.ts::caller") {
+		if e.Kind == graph.EdgeCalls && e.To == "lib/lib.ts::sharedHelper" {
+			sawCrossBound = true
+		}
+	}
+	require.True(t, sawCrossBound)
+	require.Equal(t, "app/new/auth.ts::useRedirect", callTargetForName(t, store, "app/pages/index.ts", "run"))
+	digest, err = store.TSAliasDigest("app")
+	require.NoError(t, err)
+	require.NotEmpty(t, digest)
+	idx.resolutionMu.Lock()
+	require.Nil(t, idx.warmResolution)
+	idx.resolutionMu.Unlock()
 }

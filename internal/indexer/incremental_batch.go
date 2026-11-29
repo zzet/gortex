@@ -2641,7 +2641,11 @@ func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
 			return forcedFileEviction{result: result, batch: batch}
 		}
 		// Eviction catches up its own frontier, not a pending config edit.
-		batch.resolution = resolutionCompletion{inputs: inputs, success: !idx.resolutionInputsChanged && idx.resolutionRetry == nil}
+		batch.resolution = resolutionCompletion{
+			inputs:      inputs,
+			success:     !idx.resolutionInputsChanged && idx.resolutionRetry == nil,
+			retryScoped: idx.resolutionRetry != nil && idx.resolutionRetry.scopedOnly && !idx.resolutionInputsChanged,
+		}
 	}
 	// Explicit eviction is intentionally unconditional. Ownership sidecars may
 	// be partially missing after an interrupted or older indexing pass; the

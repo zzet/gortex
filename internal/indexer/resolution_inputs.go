@@ -336,20 +336,23 @@ func restoreResolutionInputs(root, digest string, recorded map[string]string) *r
 }
 
 type resolutionCompletion struct {
-	inputs            *resolutionInputs
-	success           bool
-	failed            []string // absolute paths; empty on a failure of unknown extent
-	dropped           []string // graph paths from partially applied invalidation reindexes requiring re-extraction
-	retryResolveFiles []string // graph paths from refused binding writes retried by resolution without re-extraction
-	retryScoped       bool     // true when catchupErr is a scoped refusal captured in pendingResolutionRetry
-	catchupErr        error    // interrupted whole-pass or refused-write catch-up error
-	warm              bool
-	frontier          []string // nil means a deferred full build
+	inputs                *resolutionInputs
+	success               bool
+	failed                []string // absolute paths; empty on a failure of unknown extent
+	dropped               []string // graph paths from partially applied invalidation reindexes requiring re-extraction
+	retryResolveFiles     []string // graph paths from refused binding writes retried by resolution without re-extraction
+	retryScoped           bool     // true when catchupErr is a scoped refusal captured in pendingResolutionRetry
+	alwaysSuppressRefusal bool     // true on full index / eviction: suppress post-parse ErrReindexWriteRefused while surfacing DB invalidation errors
+	returnRefusal         bool     // true on watcher point/storm retry and forced single-file ReresolveFile
+	catchupErr            error    // interrupted whole-pass or refused-write catch-up error
+	warm                  bool
+	frontier              []string // nil means a deferred full build
 }
 
 type resolutionRetry struct {
-	inputs *resolutionInputs
-	files  map[string]bool // relative paths; nil means the pass did not complete discovery
+	inputs     *resolutionInputs
+	files      map[string]bool // relative paths; nil means the pass did not complete discovery
+	scopedOnly bool            // true when created solely by a scoped refusal on already-certified inputs
 }
 
 func (idx *Indexer) resolutionStore() aliasStateStore {
@@ -479,6 +482,7 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 		if !needed {
 			// Certify the gated pass like any other, so a refused write in it
 			// still clears the fence; lookups stay lazy (no active inputs).
+			idx.resolutionInputsUncertified = false
 			return inertResolutionInputs(), nil
 		}
 	}
@@ -535,6 +539,7 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 		}
 	}
 	cacheResolutionInputs(root, current)
+	idx.resolutionInputsUncertified = idx.resolutionInputsChanged || (retry != nil && !retry.scopedOnly && !retry.inputs.inert())
 	idx.activeResolution.Store(current)
 	return current, nil
 }
@@ -695,7 +700,19 @@ func (idx *Indexer) hasUncertifiedResolutionPass() bool {
 	return applied == nil || applied.digest != active.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged
 }
 
+// hasUncertifiedInputChange reports whether the current or pending pass has an
+// uncertified tsconfig/Nuxt input change (distinct from a scoped binding-write
+// refusal on an already-certified checkout or a Go-only inert retry).
+func (idx *Indexer) hasUncertifiedInputChange() bool {
+	return idx.resolutionInputsChanged || idx.resolutionInputsUncertified ||
+		(idx.resolutionRetry != nil && !idx.resolutionRetry.scopedOnly && !idx.resolutionRetry.inputs.inert())
+}
+
 func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr error) {
+	hadUncertifiedInputs := idx.hasUncertifiedInputChange()
+	shouldSuppressRefusal := len(work.dropped) == 0 &&
+		isReindexWriteRefused(work.catchupErr) &&
+		(work.alwaysSuppressRefusal || (!work.returnRefusal && !hadUncertifiedInputs))
 	if dropped := work.dropped; len(dropped) > 0 {
 		if work.inputs == nil {
 			// A forced re-resolve or non-JS eviction is not an input pass.
@@ -727,14 +744,21 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 		if !work.retryScoped {
 			work.failed = nil
 		}
-		passErr = errors.Join(passErr, work.catchupErr, idx.invalidateResolutionDigest())
+		invErr := idx.invalidateResolutionDigest()
+		if shouldSuppressRefusal {
+			passErr = errors.Join(passErr, invErr)
+		} else {
+			passErr = errors.Join(passErr, work.catchupErr, invErr)
+		}
 	}
 	if work.inputs == nil && len(work.dropped) == 0 {
 		return passErr
 	}
 	prior := idx.appliedResolution.Load()
-	needsStamp := prior == nil || work.inputs == nil || prior.digest != work.inputs.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged
+	pendingRetry := idx.hasPendingResolutionRetry()
+	needsStamp := prior == nil || work.inputs == nil || prior.digest != work.inputs.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged || pendingRetry
 	idx.resolutionInputsChanged = false
+	idx.resolutionInputsUncertified = false
 	if !work.warm {
 		defer idx.activeResolution.Store(nil)
 	}
@@ -757,9 +781,21 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 			} else {
 				retry.files = map[string]bool{}
 			}
+			retry.scopedOnly = !hadUncertifiedInputs
 		}
 		idx.resolutionRetry = retry
 		idx.appliedResolution.Store(nil)
+	} else if !work.warm && pendingRetry {
+		// Step 3 overflow or refusal left pending resolution retries queued;
+		// withhold certification without widening the next save to full-repo scan.
+		invErr := idx.invalidateResolutionDigest()
+		files := map[string]bool{}
+		if prev := idx.resolutionRetry; prev != nil && prev.files != nil {
+			files = prev.files
+		}
+		idx.resolutionRetry = &resolutionRetry{inputs: work.inputs, files: files, scopedOnly: !hadUncertifiedInputs}
+		idx.appliedResolution.Store(nil)
+		return errors.Join(passErr, invErr)
 	} else {
 		idx.resolutionRetry = nil
 	}
@@ -846,22 +882,57 @@ func finishWarmResolutions(pending map[*Indexer]*resolutionCompletion) error {
 }
 
 // The direct full pass upserts raw extraction rows and resolves after every
-// worker has finished. Remove this caller's old outgoing rows only once its
+// worker has finished. Remove each caller's old outgoing rows only once its
 // replacement is ready. EvictFile would also remove other files' incoming
 // edges, including ones already written by another worker.
 func (idx *Indexer) removePriorAliasEdges(file string) {
-	nodes := idx.graph.GetFileNodes(file)
-	ids := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		ids = append(ids, n.ID)
+	if file == "" {
+		return
+	}
+	removePriorAliasEdgesBatch(idx.graph, []string{file})
+}
+
+func removePriorAliasEdgesBatch(store graph.Store, files []string) {
+	if store == nil || len(files) == 0 {
+		return
+	}
+	var ids []string
+	var nodeFiles map[string]string
+	{
+		fileNodes := store.GetFileNodesByPaths(files)
+		if len(fileNodes) == 0 {
+			return
+		}
+		nodeFiles = make(map[string]string)
+		for file, nodes := range fileNodes {
+			if file == "" {
+				continue
+			}
+			for _, n := range nodes {
+				if n == nil || n.ID == "" {
+					continue
+				}
+				if _, seen := nodeFiles[n.ID]; !seen {
+					ids = append(ids, n.ID)
+					nodeFiles[n.ID] = file
+				}
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return
 	}
 	var prior []*graph.Edge
-	for _, edges := range idx.graph.GetOutEdgesByNodeIDs(ids) {
+	for fromID, edges := range store.GetOutEdgesByNodeIDs(ids) {
+		file := nodeFiles[fromID]
+		if file == "" {
+			continue
+		}
 		for _, e := range edges {
-			if e.FilePath == file {
+			if e != nil && e.FilePath == file {
 				prior = append(prior, e)
 			}
 		}
 	}
-	graph.RemoveEdgesExact(idx.graph, prior)
+	graph.RemoveEdgesExact(store, prior)
 }

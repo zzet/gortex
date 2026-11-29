@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"slices"
 	"strings"
 
@@ -185,6 +186,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			sites = append(sites, graph.EdgeSite{From: e.From, Line: e.Line, Kind: graph.EdgeImports})
 		}
 		full := cr.graph.GetEdgeCandidates(nil, sites)
+		pageStats := &CrossRepoStats{ByRepo: make(map[string]int)}
 		type npmProjectionUpdate struct {
 			projected *graph.Edge
 			to        string
@@ -202,10 +204,12 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 					continue // A non-npm cross-repo import keeps its semantics.
 				}
 				oldTo := e.To
-				if cr.resolveTrackedNpmImport(e, spec, stats, memo) {
-					batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+				c := *e
+				c.Meta = maps.Clone(e.Meta)
+				if cr.resolveTrackedNpmImport(&c, spec, pageStats, memo) {
+					batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
 					projections = append(projections, npmProjectionUpdate{
-						projected: projected, to: e.To, crossRepo: e.CrossRepo,
+						projected: projected, to: c.To, crossRepo: c.CrossRepo,
 					})
 				}
 			}
@@ -222,7 +226,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 				}
 				return restubbed, err
 			}
-			if !reindexEdgesApplied(cr.graph, batch) {
+			if !cr.applyReindexEdges(batch) {
 				if stats != nil {
 					stats.WriteRefused = true
 				}
@@ -233,6 +237,16 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			}
 			if scoped {
 				restubbed = append(restubbed, changed...)
+			}
+			if stats != nil {
+				stats.Resolved += pageStats.Resolved
+				stats.CrossRepoEdges += pageStats.CrossRepoEdges
+				if len(pageStats.ByRepo) > 0 && stats.ByRepo == nil {
+					stats.ByRepo = make(map[string]int, len(pageStats.ByRepo))
+				}
+				for repo, n := range pageStats.ByRepo {
+					stats.ByRepo[repo] += n
+				}
 			}
 		}
 	}
@@ -276,7 +290,7 @@ func (cr *CrossRepoResolver) applyNpmCallRestubs(batch []graph.EdgeReindex, obso
 	const npmRestubChunkSize = 2048
 	for start := 0; start < len(batch); start += npmRestubChunkSize {
 		end := min(start+npmRestubChunkSize, len(batch))
-		if !reindexEdgesApplied(cr.graph, batch[start:end]) {
+		if !cr.applyReindexEdges(batch[start:end]) {
 			return fmt.Errorf("%w: %d npm call restub(s)", ErrReindexWriteRefused, len(batch)-start)
 		}
 		graph.RemoveEdgesExact(cr.graph, obsolete[start:end])
@@ -371,9 +385,11 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsScoped(
 		parallel := *call
 		parallel.Kind = graph.EdgeCrossRepoCalls
 		obsolete = append(obsolete, &parallel)
-		resetRestubbedNpmCall(call, name)
-		batch = append(batch, graph.EdgeReindex{Edge: call, OldTo: oldTo})
-		restubbed = append(restubbed, call)
+		c := *call
+		c.Meta = maps.Clone(call.Meta)
+		resetRestubbedNpmCall(&c, name)
+		batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
+		restubbed = append(restubbed, &c)
 	}
 	if err := cr.applyNpmCallRestubs(batch, obsolete); err != nil {
 		return nil, err
@@ -437,8 +453,10 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 				parallel := *call
 				parallel.Kind = graph.EdgeCrossRepoCalls
 				obsolete = append(obsolete, &parallel)
-				resetRestubbedNpmCall(call, name)
-				batch = append(batch, graph.EdgeReindex{Edge: call, OldTo: oldTo})
+				c := *call
+				c.Meta = maps.Clone(call.Meta)
+				resetRestubbedNpmCall(&c, name)
+				batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
 			}
 		}
 		if err := cr.applyNpmCallRestubs(batch, obsolete); err != nil {
@@ -485,7 +503,7 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 			ids = append(ids, change.OldTo)
 		}
 		_, name, _ := strings.Cut(change.OldTo, "::")
-		if alias, _ := change.Edge.Meta["import_alias"].(string); alias != "" {
+		if alias := importBindingAlias(change.Edge); alias != "" {
 			name = alias
 		}
 		callers[change.OldTo][change.Edge.From] = name
@@ -522,9 +540,13 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 				parallel := *call
 				parallel.Kind = graph.EdgeCrossRepoCalls
 				obsolete = append(obsolete, &parallel)
-				resetRestubbedNpmCall(call, name)
-				batch = append(batch, graph.EdgeReindex{Edge: call, OldTo: target})
-				restubbedList = append(restubbedList, call)
+				c := *call
+				c.Meta = maps.Clone(call.Meta)
+				graph.StashRestubProvenance(&c)
+				c.To = graph.UnresolvedMarker + name
+				c.CrossRepo, c.ConfidenceLabel = false, ""
+				batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: target})
+				restubbedList = append(restubbedList, &c)
 			}
 		}
 	}
@@ -568,9 +590,11 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 				parallel := *call
 				parallel.Kind = graph.EdgeCrossRepoCalls
 				obsolete = append(obsolete, &parallel)
-				resetRestubbedNpmCall(call, name)
-				batch = append(batch, graph.EdgeReindex{Edge: call, OldTo: oldTo})
-				restubbedList = append(restubbedList, call)
+				c := *call
+				c.Meta = maps.Clone(call.Meta)
+				resetRestubbedNpmCall(&c, name)
+				batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
+				restubbedList = append(restubbedList, &c)
 			}
 		}
 	}
