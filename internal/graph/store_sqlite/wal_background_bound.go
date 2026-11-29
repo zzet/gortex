@@ -318,13 +318,21 @@ func (s *Store) wakeWALReclaimForBound() {
 func (s *Store) walBoundMiss(ep *walBoundEpisode, cause, blocker string) {
 	b := &s.walBound
 	b.mu.Lock()
-	parked := b.count
-	b.mu.Unlock()
-	if !b.end(ep) {
+	if ep == nil || ep.ended {
+		b.mu.Unlock()
 		return
 	}
-	b.misses.Add(1)
+	// The cool-down starts before the episode ends, under the same lock join
+	// takes, so no writer can start a new episode in between.
 	b.cooldown.Store(time.Now().Add(walBoundMissCooldown).UnixNano())
+	parked := b.count
+	ep.ended = true
+	close(ep.released)
+	if b.episode == ep {
+		b.episode = nil
+	}
+	b.mu.Unlock()
+	b.misses.Add(1)
 	st := s.WALReclaimStats()
 	log.Printf("store_sqlite: wal bound missed cause=%s parked=%d waited=%s wal_bytes=%d bound=%d reclaim_last=%s/%s blocker=%q cooldown=%s",
 		cause, parked, time.Since(ep.started).Round(time.Millisecond), s.retirementLogBytes(), b.bytes.Load(),
