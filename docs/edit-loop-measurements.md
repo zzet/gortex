@@ -401,6 +401,29 @@ status collection call or I/O; the new MCP block does not call the daemon's
 file-size/WAL-index collection path. Other daemon storage/status fields keep
 their existing semantics.
 
+### Background write bound
+
+Outside an edit session, a background writer (resolve, deferred passes, cold
+drains, generation builds) that is about to take the store's write gate while
+the write-ahead log holds at least the bound waits, holding nothing, until the
+WAL reclaim has reset the log. The reclaim may reset while those writers wait,
+including inside a bulk-load window. An edit never waits: an announced
+mutation, an interactive read, a busy build lane, or any of them within the
+last minute (the edit session) turns the bound off, and a waiting writer
+proceeds as soon as one of them appears. A wait is capped at 10 s; a reader
+that keeps the log pinned past the reclaim's wait, or the cap, ends the wait as
+a miss, after which nobody waits for 30 s and one `wal bound missed` log line
+names the blocker.
+
+The bound defaults to twice `GORTEX_SQLITE_WAL_RECLAIM_MB` (512 MiB at the
+default 256 MiB threshold). `GORTEX_SQLITE_WAL_BOUND_MB` overrides it, clamped
+between the reclaim threshold and the WAL ceiling; `GORTEX_SQLITE_WAL_BOUND_MB=0`
+turns the bound off. It is a bound at commit boundaries, not a byte quota: a
+transaction already holding the gate, or one larger than the bound, still
+writes all its frames. Daemon status reports `bound_parks`, `bound_resets`,
+`bound_misses`, `bound_park_wait` and `bound_bytes` under
+`storage.wal_reclaim`.
+
 ## Private acknowledgement ownership (transport pending)
 
 Measured source-tool calls now own one private, call-scoped acknowledgement
