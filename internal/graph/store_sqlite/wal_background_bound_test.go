@@ -358,6 +358,7 @@ func TestWALBoundNeverParksAnAnnouncedEdit(t *testing.T) {
 
 	load := newWALBoundLoad(s, path)
 	defer load.finish()
+	defer unpin() // first, so a failed case never leaves writers waiting on the pinned log
 	load.startWriters(2, 0, func(k int) (int64, error) { return boundChurnWrite(s, k) })
 	waitParked := func(want int32) {
 		t.Helper()
@@ -427,10 +428,10 @@ func TestWALBoundIsOffInsideAnEditSession(t *testing.T) {
 	var busy atomic.Bool
 	s.SetBuildLaneBusy(busy.Load)
 	unpin := pinWAL(t, s)
-	defer unpin()
 
 	load := newWALBoundLoad(s, path)
 	defer load.finish()
+	defer unpin() // first, so a failed case never leaves writers waiting on the pinned log
 	load.startWriters(1, 0, func(k int) (int64, error) { return boundChurnWrite(s, k) })
 	require.Eventually(t, func() bool { return walBoundProbe(s).waiting == 1 }, 20*time.Second, time.Millisecond,
 		"outside an edit session the background writer waits on the bound")
@@ -465,6 +466,7 @@ func TestWALBoundReleasesWritersWhenAReaderPinsTheLog(t *testing.T) {
 
 	load := newWALBoundLoad(s, path)
 	defer load.finish()
+	defer unpin() // first, so a failed case never leaves writers waiting on the pinned log
 	load.startWriters(1, 0, func(k int) (int64, error) {
 		bytes, err := boundChurnWrite(s, k)
 		time.Sleep(25 * time.Millisecond) // a paced producer: the cool-down must not grow a huge log
@@ -491,6 +493,56 @@ func TestWALBoundReleasesWritersWhenAReaderPinsTheLog(t *testing.T) {
 	require.Equal(t, int64(1), walBoundProbe(s).misses)
 	lines := strings.Count(logs.String(), "wal bound missed")
 	require.Equal(t, 1, lines, "one line per missed episode")
+}
+
+// An episode ends with its last writer, however that writer leaves (here its
+// context): a writer that waits later starts a fresh episode with its own park
+// cap, rather than inheriting an old one that has already run out.
+func TestWALBoundStartsAFreshEpisodeAfterTheLastWriterLeaves(t *testing.T) {
+	setWALBoundTiming(t, time.Second, time.Minute)
+	s, _ := openWALBoundStore(t)
+	unpin := pinWAL(t, s) // no reset can end either episode
+	defer unpin()
+	for k := 0; s.retirementLogBytes() < int64(walBoundCaseBytes); k++ {
+		_, err := boundChurnWrite(s, k)
+		require.NoError(t, err)
+	}
+	waitParked := func(want int32) {
+		t.Helper()
+		require.Eventually(t, func() bool { return walBoundProbe(s).waiting == want }, 20*time.Second, time.Millisecond)
+	}
+	// The first writer waits, then gives up through its context.
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		err := s.writeMu.LockContext(ctx)
+		if err == nil {
+			s.writeMu.Unlock()
+		}
+		first <- err
+	}()
+	waitParked(1)
+	cancel()
+	require.ErrorIs(t, <-first, context.Canceled)
+	waitParked(0)
+	// Longer than the park cap after the first episode began.
+	time.Sleep(1200 * time.Millisecond)
+
+	second := make(chan error, 1)
+	go func() {
+		err := s.writeMu.LockContext(context.Background())
+		if err == nil {
+			s.writeMu.Unlock()
+		}
+		second <- err
+	}()
+	waitParked(1)
+	time.Sleep(200 * time.Millisecond)
+	got := walBoundProbe(s)
+	require.Zero(t, got.misses, "the second writer's episode is new: its park cap has not run out")
+	require.Equal(t, int32(1), got.waiting)
+	require.NoError(t, <-second) // its own cap releases it
+	require.Equal(t, int64(1), walBoundProbe(s).misses)
 }
 
 func TestWALBoundWakeDoesNotOpenTheReclaimRequestWindow(t *testing.T) {
