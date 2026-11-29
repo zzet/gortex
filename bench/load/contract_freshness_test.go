@@ -203,6 +203,119 @@ func TestContractFreshnessWitnessOutcomes(t *testing.T) {
 	}
 }
 
+type contractFreshnessCaller struct {
+	onRead func(ctx context.Context, read int) (json.RawMessage, error)
+	reads  int
+}
+
+func (c *contractFreshnessCaller) call(ctx context.Context, _ string, params any) (json.RawMessage, error) {
+	p, _ := params.(map[string]any)
+	encode := func(body map[string]any) json.RawMessage {
+		data, _ := json.Marshal(stubContent(body))
+		return data
+	}
+	if p["name"] == "edit" {
+		return encode(map[string]any{"status": "applied"}), nil
+	}
+	c.reads++
+	if c.reads == 1 {
+		return encode(map[string]any{"by_repo": map[string]any{}, "truncated": false}), nil
+	}
+	return c.onRead(ctx, c.reads-1)
+}
+
+func TestContractFreshnessReadDeadlineClassification(t *testing.T) {
+	encode := func(body map[string]any) json.RawMessage {
+		data, _ := json.Marshal(stubContent(body))
+		return data
+	}
+	absentFlagged := encode(map[string]any{
+		"by_repo":           map[string]any{},
+		"truncated":         false,
+		"contract_analysis": map[string]any{"capability": "graph.contracts", "state": "building", "fresh": false},
+	})
+	repo := privateRepo{Corpus: contractFreshnessCorpus(), Prefix: "sample"}
+
+	t.Run("read cut off by product deadline", func(t *testing.T) {
+		plan := newContractFreshnessPlan(1)
+		plan.ReadIntervalMS = 0
+		caller := &contractFreshnessCaller{
+			onRead: func(callCtx context.Context, read int) (json.RawMessage, error) {
+				if read == 1 {
+					return absentFlagged, nil
+				}
+				<-callCtx.Done()
+				return nil, callCtx.Err()
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		observation, rows := observeContractFreshness(ctx, 50*time.Millisecond, plan, caller, repo, 0, 0)
+		if observation.Outcome != "never_fresh" || observation.Reads != 2 || observation.ReadOutcomes["absent_flagged"] != 1 || observation.ReadOutcomes["deadline"] != 1 || observation.ReadOutcomes["error"] != 0 {
+			t.Fatalf("product-deadline read misclassified: %+v", observation)
+		}
+		if len(rows) == 0 || rows[len(rows)-1].Outcome != "product_deadline" {
+			t.Fatalf("last attempt outcome not product_deadline: %+v", rows)
+		}
+	})
+
+	t.Run("read error before deadline stays error", func(t *testing.T) {
+		plan := newContractFreshnessPlan(1)
+		plan.ReadIntervalMS = 0
+		fresh := encode(map[string]any{
+			"by_repo": map[string]any{
+				"sample": map[string]any{
+					"contracts": map[string]any{
+						"http": []any{map[string]any{"id": plan.witness(0).Identity, "type": "http", "role": "provider"}},
+					},
+				},
+			},
+			"truncated": false,
+		})
+		caller := &contractFreshnessCaller{
+			onRead: func(_ context.Context, read int) (json.RawMessage, error) {
+				switch read {
+				case 1:
+					return absentFlagged, nil
+				case 2:
+					return nil, &rpcError{Code: -32602, Message: "invalid_argument: read failed"}
+				default:
+					return fresh, nil
+				}
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		observation, _ := observeContractFreshness(ctx, time.Second, plan, caller, repo, 0, 0)
+		if observation.Outcome != "fresh" || observation.Reads != 3 || observation.ReadOutcomes["absent_flagged"] != 1 || observation.ReadOutcomes["error"] != 1 || observation.ReadOutcomes["fresh"] != 1 || observation.ReadOutcomes["deadline"] != 0 {
+			t.Fatalf("read error before deadline misclassified: %+v", observation)
+		}
+	})
+
+	t.Run("read cut off by phase deadline", func(t *testing.T) {
+		plan := newContractFreshnessPlan(1)
+		plan.ReadIntervalMS = 0
+		caller := &contractFreshnessCaller{
+			onRead: func(callCtx context.Context, read int) (json.RawMessage, error) {
+				if read == 1 {
+					return absentFlagged, nil
+				}
+				<-callCtx.Done()
+				return nil, callCtx.Err()
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		observation, rows := observeContractFreshness(ctx, time.Second, plan, caller, repo, 0, 0)
+		if observation.Outcome != "phase_censored" || observation.Reads != 2 || observation.ReadOutcomes["absent_flagged"] != 1 || observation.ReadOutcomes["deadline"] != 1 || observation.ReadOutcomes["error"] != 0 {
+			t.Fatalf("phase-censored read misclassified: %+v", observation)
+		}
+		if len(rows) == 0 || rows[len(rows)-1].Outcome != "phase_censored" {
+			t.Fatalf("last attempt outcome not phase_censored: %+v", rows)
+		}
+	})
+}
+
 func TestContractFreshnessReadClassification(t *testing.T) {
 	const identity = "http::GET::/gortex-contract-witness/GortexContractWitnessE7"
 	wrap := func(body string) json.RawMessage {
