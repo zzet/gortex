@@ -192,8 +192,6 @@ type deferredLSPBatchResult struct {
 	skipped             int
 	budgetExhausted     bool
 	writeRefused        bool
-	reindexRefused      bool
-	refused             map[deferredLSPWorkKey]struct{}
 	terminalityExcluded map[deferredLSPWorkKey]struct{}
 	livenessDur         time.Duration
 	attemptsDur         time.Duration
@@ -408,6 +406,7 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 	origDeferred := make([]deferredLSPEdge, 0, len(edges))
 	reindexBatch := make([]graph.EdgeReindex, 0, len(edges))
 	stopped := false
+	var nextCursor deferredLSPWorkKey
 	cursorRecorded := false
 	for offset := 0; offset < len(edges); offset++ {
 		de := edges[(start+offset)%len(edges)]
@@ -457,8 +456,7 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 			}
 			result.retry[workKey] = de
 			if !cursorRecorded {
-				r.lspDeferredCursor = workKey
-				r.lspDeferredCursorSet = true
+				nextCursor = workKey
 				cursorRecorded = true
 			}
 			// Every skipped record is excluded from terminal stamping —
@@ -496,17 +494,7 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		if !r.applyReindexEdges(reindexBatch) {
 			result.resolved = 0
 			result.newlyResolved = 0
-			result.reindexRefused = true
 			result.writeRefused = true
-			result.refused = make(map[deferredLSPWorkKey]struct{}, len(origDeferred))
-			if result.terminalityExcluded == nil {
-				result.terminalityExcluded = make(map[deferredLSPWorkKey]struct{}, len(origDeferred))
-			}
-			for _, de := range origDeferred {
-				workKey := deferredLSPWorkKeyFor(de)
-				result.refused[workKey] = struct{}{}
-				result.terminalityExcluded[workKey] = struct{}{}
-			}
 			return result
 		}
 		for i, de := range origDeferred {
@@ -526,9 +514,12 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 			r.noteRetargetedCall(ri.Edge)
 		}
 	}
-	if result.skipped == 0 && !result.reindexRefused {
+	if result.skipped == 0 {
 		r.lspDeferredCursor = deferredLSPWorkKey{}
 		r.lspDeferredCursorSet = false
+	} else if cursorRecorded {
+		r.lspDeferredCursor = nextCursor
+		r.lspDeferredCursorSet = true
 	}
 	return result
 }

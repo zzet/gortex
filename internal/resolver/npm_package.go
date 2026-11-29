@@ -145,7 +145,6 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImports(ctx context.Context, edges
 	memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
 	// Close the light-edge cursor before reading or writing full edges. Hydrate
 	// only one bounded page at a time; metadata never accumulates across pages.
-	writeRefused := false
 	for start := 0; start < len(eligible); start += resolvePendingPageRows {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -191,15 +190,13 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImports(ctx context.Context, edges
 				if stats != nil {
 					stats.WriteRefused = true
 				}
-				writeRefused = true
-				continue
+				return err
 			}
 			if !reindexEdgesApplied(cr.graph, batch) {
 				if stats != nil {
 					stats.WriteRefused = true
 				}
-				writeRefused = true
-				continue
+				return fmt.Errorf("%w: %d npm import edge(s)", ErrReindexWriteRefused, len(batch))
 			}
 			for _, upd := range projectedUpdates {
 				upd.projected.To, upd.projected.CrossRepo = upd.to, upd.crossRepo
@@ -216,13 +213,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImports(ctx context.Context, edges
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if writeRefused {
-		return fmt.Errorf("%w: npm imports", ErrReindexWriteRefused)
-	}
-	return nil
+	return ctx.Err()
 }
 
 // A call resolved through a binding cannot outlive that binding's target.

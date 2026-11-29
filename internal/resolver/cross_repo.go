@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -412,10 +411,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (*CrossRepoS
 	// normal flush below); it runs before the deferred unlock above.
 	defer cr.placeholderSrcIdx.applyDeferred(cr.graph)
 	if err := cr.resolveTrackedNpmImports(ctx, graph.EdgesLightSeq(cr.graph, graph.EdgeImports), stats); err != nil {
-		if !errors.Is(err, ErrReindexWriteRefused) {
-			return stats, err
-		}
-		stats.WriteRefused = true
+		return stats, err
 	}
 	// Share the master resolver's stable high-water/keyset stream. The cold
 	// residual can exceed 200k edges; retaining it plus the cross-repo name,
@@ -440,9 +436,6 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (*CrossRepoS
 	}
 	pendingLoaded.Store(int64(len(pending)))
 	if len(pending) == 0 && streamDone {
-		if stats.WriteRefused {
-			return stats, fmt.Errorf("%w: cross-repo resolve had refused write(s)", ErrReindexWriteRefused)
-		}
 		return stats, nil
 	}
 
@@ -576,41 +569,36 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (*CrossRepoS
 			for i := range perWorkerBatch {
 				scBatch = append(scBatch, perWorkerBatch[i]...)
 			}
-			applied := true
 			if len(scBatch) > 0 {
 				if cr.validateLiveness {
 					scBatch = cr.filterLiveReindex(scBatch)
 				}
 				if len(scBatch) > 0 {
-					applied = reindexEdgesApplied(cr.graph, scBatch)
-					if applied {
-						// Moves wait for the last page, as in ResolveAll
-						// (placeholderSourceIndex.deferRepoints).
-						cr.placeholderSrcIdx.deferRepoints(cr.graph, scBatch)
-						for _, ri := range scBatch {
-							cr.noteRetargetedCall(ri.Edge)
-						}
-						reindexTotal += len(scBatch)
-						DetectCrossRepoEdgesForReindexes(cr.graph, scBatch)
-					} else {
+					if !reindexEdgesApplied(cr.graph, scBatch) {
 						stats.WriteRefused = true
+						stats.Unresolved += len(sc)
+						return stats, fmt.Errorf("%w: %d cross-repo edge(s)", ErrReindexWriteRefused, len(scBatch))
 					}
+					// Moves wait for the last page, as in ResolveAll
+					// (placeholderSourceIndex.deferRepoints).
+					cr.placeholderSrcIdx.deferRepoints(cr.graph, scBatch)
+					for _, ri := range scBatch {
+						cr.noteRetargetedCall(ri.Edge)
+					}
+					reindexTotal += len(scBatch)
+					DetectCrossRepoEdgesForReindexes(cr.graph, scBatch)
 				}
 			}
-			if applied {
-				for _, ws := range perWorkerStats {
-					if ws == nil {
-						continue
-					}
-					stats.Resolved += ws.Resolved
-					stats.Unresolved += ws.Unresolved
-					stats.CrossRepoEdges += ws.CrossRepoEdges
-					for repo, n := range ws.ByRepo {
-						stats.ByRepo[repo] += n
-					}
+			for _, ws := range perWorkerStats {
+				if ws == nil {
+					continue
 				}
-			} else {
-				stats.Unresolved += len(sc)
+				stats.Resolved += ws.Resolved
+				stats.Unresolved += ws.Unresolved
+				stats.CrossRepoEdges += ws.CrossRepoEdges
+				for repo, n := range ws.ByRepo {
+					stats.ByRepo[repo] += n
+				}
 			}
 			if cr.validateLiveness && (hi < len(pending) || !streamDone) {
 				revBefore, revKnown := loadMutationRevision(cr.graph)
@@ -645,6 +633,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (*CrossRepoS
 	}
 	if _, ok := cr.placeholderSrcIdx.applyDeferredApplied(cr.graph); !ok {
 		stats.WriteRefused = true
+		return stats, fmt.Errorf("%w: cross-repo placeholder sources", ErrReindexWriteRefused)
 	}
 	stopProgress()
 	cr.logger.Info("cross-repo resolve: compute done",
@@ -652,9 +641,6 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (*CrossRepoS
 		zap.Int("reindex_batch", reindexTotal),
 		zap.Int("super_chunk", superChunk),
 		zap.Duration("elapsed", time.Since(passStart)))
-	if stats.WriteRefused {
-		return stats, fmt.Errorf("%w: cross-repo resolve had refused write(s)", ErrReindexWriteRefused)
-	}
 	return stats, nil
 }
 
@@ -727,6 +713,7 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	if err := cr.resolveTrackedNpmImports(context.Background(), slices.Values(edges), stats); err != nil {
 		stats.WriteRefused = true
+		return stats
 	}
 	pending := make([]*graph.Edge, 0, len(edges))
 	for _, edge := range edges {
@@ -747,17 +734,25 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 	cr.warmLookupCache(pending)
 	defer cr.clearLookupCache()
 
+	batchStats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	var reindexBatch []graph.EdgeReindex
 	for _, edge := range pending {
 		c := *edge
 		c.Meta = maps.Clone(edge.Meta)
-		cr.resolveEdge(&c, stats, &reindexBatch)
+		cr.resolveEdge(&c, batchStats, &reindexBatch)
+	}
+	if len(reindexBatch) > 0 && !reindexEdgesApplied(cr.graph, reindexBatch) {
+		stats.WriteRefused = true
+		stats.Unresolved += len(pending)
+		return stats
+	}
+	stats.Resolved += batchStats.Resolved
+	stats.Unresolved += batchStats.Unresolved
+	stats.CrossRepoEdges += batchStats.CrossRepoEdges
+	for repo, n := range batchStats.ByRepo {
+		stats.ByRepo[repo] += n
 	}
 	if len(reindexBatch) > 0 {
-		if !reindexEdgesApplied(cr.graph, reindexBatch) {
-			stats.WriteRefused = true
-			return stats
-		}
 		for _, ri := range reindexBatch {
 			cr.noteRetargetedCall(ri.Edge)
 		}

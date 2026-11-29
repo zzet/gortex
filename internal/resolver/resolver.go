@@ -892,13 +892,11 @@ func (r *Resolver) ResolveAll() *ResolveStats {
 }
 
 // ResolveAllContext is ResolveAll with cancellation propagated through the
-// native unresolved-edge pager. On cancellation or hard store errors it returns
-// early with the counts accumulated up to the failure and does not publish
-// compute readiness or run refinement tails. On ErrReindexWriteRefused it
-// continues remaining pages and refinement tails while still withholding
-// compute readiness (OnComputeDone) and terminal stamping, returning
-// ErrReindexWriteRefused at the end. ResolveAll retains the historical
-// best-effort API for callers that do not own a lifecycle context.
+// native unresolved-edge pager. On error (including ErrReindexWriteRefused) it
+// returns early with the counts accumulated for applied batches up to the
+// failure and does not publish compute readiness, run refinement tails, or
+// stamp terminal edges. ResolveAll retains the historical best-effort API for
+// callers that do not own a lifecycle context.
 func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1128,11 +1126,17 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	defer guardSpool.close()
 	guardRepos := make(map[string]struct{})
 	total := &ResolveStats{}
+	var tailWriteRefused bool
 	resolveError := func(err error) (*ResolveStats, error) {
+		if tailWriteRefused {
+			total.WriteRefused = true
+		}
 		// Moves the pass deferred belong to references it already bound; an
 		// interrupted pass must not strand them (no later pass re-derives a
 		// repoint once its reference is resolved).
-		r.placeholderSrcIdx.applyDeferred(r.graph)
+		if _, ok := r.placeholderSrcIdx.applyDeferredApplied(r.graph); !ok {
+			total.WriteRefused = true
+		}
 		total.PendingBefore = pendingBefore
 		total.PendingAfter = pendingAfter
 		return total, err
@@ -1351,93 +1355,87 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				}
 				perWorkerJobs[i] = kept
 			}
-			applied := true
 			if len(reindexBatch) > 0 {
 				storeStart := time.Now()
-				applied = reindexEdgesApplied(r.graph, reindexBatch)
+				applied := reindexEdgesApplied(r.graph, reindexBatch)
 				applyStoreElapsed += time.Since(storeStart)
-				if applied {
-					for i := range perWorkerJobs {
-						for _, j := range perWorkerJobs[i] {
-							j.edge.To = j.newTo
-							j.edge.Kind = j.kind
-							j.edge.CrossRepo = j.crossRepo
-							j.edge.Confidence = j.confidence
-							j.edge.Origin = j.origin
-							j.edge.Meta = j.meta
-							if j.hasModuleLabel {
-								j.edge.ConfidenceLabel = j.moduleLabel
-							}
-							if graph.IsUnresolvedTarget(j.oldTo) && !graph.IsUnresolvedTarget(j.newTo) {
-								reindexConversions++
-							} else {
-								reindexChurn++
-								switch churnShape(j.oldTo, j.newTo, j.oldKind, j.kind) {
-								case churnShapeRetarget:
-									churnRetargeted++
-								case churnShapeKind:
-									churnKindPromoted++
-								default:
-									churnAttrsOnly++
-								}
-							}
-						}
-					}
-					noteStart := time.Now()
-					r.noteImportEdgeReindexes(reindexBatch)
-					applyNoteElapsed += time.Since(noteStart)
-					placeholderStart := time.Now()
-					// Moves wait for the last page (placeholderSourceIndex.deferRepoints):
-					// applying them per page made the result depend on the paging.
-					r.placeholderSrcIdx.deferRepoints(r.graph, reindexBatch)
-					applyPlaceholderElapsed += time.Since(placeholderStart)
-					for _, ri := range reindexBatch {
-						r.noteRetargetedCall(ri.Edge)
-					}
-					// Without a cold shadow this pass can bind straight into another
-					// tracked repository; give those calls their parallel here.
-					DetectCrossRepoEdgesForReindexes(r.graph, crossRepoReindexes(reindexBatch))
-					reindexTotal += len(reindexBatch)
-					if pageRevisionKnown {
-						// Ignore this pass's own committed mutations. A later delta
-						// can then only come from work that ran while mu was yielded.
-						pageRevision, _ = loadEdgeMutationRevision(r.graph)
-					}
-					if pageMutationRevisionKnown {
-						pageMutationRevision, _ = loadMutationRevision(r.graph)
-					}
-				} else {
+				if !applied {
 					total.WriteRefused = true
-				}
-			}
-			if applied {
-				if guardSpoolErr == nil {
-					spoolStart := time.Now()
-					guardSpoolErr = guardSpool.appendJobs(perWorkerJobs)
-					applyGuardSpoolElapsed += time.Since(spoolStart)
-					if guardSpoolErr != nil {
-						r.logger.Error("resolver: append guard spool", zap.Error(guardSpoolErr))
+					for i := range perWorkerStats {
+						total.Unresolved += perWorkerStats[i].Unresolved + perWorkerStats[i].Resolved + perWorkerStats[i].External
 					}
+					return resolveError(fmt.Errorf("%w: %d edge(s)", ErrReindexWriteRefused, len(reindexBatch)))
 				}
 				for i := range perWorkerJobs {
-					for j := range perWorkerJobs[i] {
-						if guardCandidateJob(&perWorkerJobs[i][j]) {
-							guardRepos[graph.RepoPrefixOfID(perWorkerJobs[i][j].edge.From)] = struct{}{}
+					for _, j := range perWorkerJobs[i] {
+						j.edge.To = j.newTo
+						j.edge.Kind = j.kind
+						j.edge.CrossRepo = j.crossRepo
+						j.edge.Confidence = j.confidence
+						j.edge.Origin = j.origin
+						j.edge.Meta = j.meta
+						if j.hasModuleLabel {
+							j.edge.ConfidenceLabel = j.moduleLabel
 						}
+						if graph.IsUnresolvedTarget(j.oldTo) && !graph.IsUnresolvedTarget(j.newTo) {
+							reindexConversions++
+						} else {
+							reindexChurn++
+							switch churnShape(j.oldTo, j.newTo, j.oldKind, j.kind) {
+							case churnShapeRetarget:
+								churnRetargeted++
+							case churnShapeKind:
+								churnKindPromoted++
+							default:
+								churnAttrsOnly++
+							}
+						}
+					}
+				}
+				noteStart := time.Now()
+				r.noteImportEdgeReindexes(reindexBatch)
+				applyNoteElapsed += time.Since(noteStart)
+				placeholderStart := time.Now()
+				// Moves wait for the last page (placeholderSourceIndex.deferRepoints):
+				// applying them per page made the result depend on the paging.
+				r.placeholderSrcIdx.deferRepoints(r.graph, reindexBatch)
+				applyPlaceholderElapsed += time.Since(placeholderStart)
+				for _, ri := range reindexBatch {
+					r.noteRetargetedCall(ri.Edge)
+				}
+				// Without a cold shadow this pass can bind straight into another
+				// tracked repository; give those calls their parallel here.
+				DetectCrossRepoEdgesForReindexes(r.graph, crossRepoReindexes(reindexBatch))
+				reindexTotal += len(reindexBatch)
+				if pageRevisionKnown {
+					// Ignore this pass's own committed mutations. A later delta
+					// can then only come from work that ran while mu was yielded.
+					pageRevision, _ = loadEdgeMutationRevision(r.graph)
+				}
+				if pageMutationRevisionKnown {
+					pageMutationRevision, _ = loadMutationRevision(r.graph)
+				}
+			}
+			if guardSpoolErr == nil {
+				spoolStart := time.Now()
+				guardSpoolErr = guardSpool.appendJobs(perWorkerJobs)
+				applyGuardSpoolElapsed += time.Since(spoolStart)
+				if guardSpoolErr != nil {
+					r.logger.Error("resolver: append guard spool", zap.Error(guardSpoolErr))
+				}
+			}
+			for i := range perWorkerJobs {
+				for j := range perWorkerJobs[i] {
+					if guardCandidateJob(&perWorkerJobs[i][j]) {
+						guardRepos[graph.RepoPrefixOfID(perWorkerJobs[i][j].edge.From)] = struct{}{}
 					}
 				}
 			}
 			applyElapsed += time.Since(applyStart)
-			if applied {
-				for i := range perWorkerStats {
-					total.Resolved += perWorkerStats[i].Resolved
-					total.Unresolved += perWorkerStats[i].Unresolved
-					total.External += perWorkerStats[i].External
-				}
-			} else {
-				for i := range perWorkerStats {
-					total.Unresolved += perWorkerStats[i].Unresolved + perWorkerStats[i].Resolved + perWorkerStats[i].External
-				}
+			for i := range perWorkerStats {
+				total.Resolved += perWorkerStats[i].Resolved
+				total.Unresolved += perWorkerStats[i].Unresolved
+				total.External += perWorkerStats[i].External
 			}
 			for i := range perWorkerDeferred {
 				pageDeferredLSP = append(pageDeferredLSP, perWorkerDeferred[i]...)
@@ -1497,7 +1495,6 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			return resolveError(err)
 		}
 	}
-	var tailWriteRefused bool
 	defer r.trackPassWriteRefused(&tailWriteRefused)()
 	placeholderFlushStart := time.Now()
 	_, placeholderOK := r.placeholderSrcIdx.applyDeferredApplied(r.graph)
@@ -1506,6 +1503,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	loopElapsed := time.Since(passStart) - warmElapsed
 	if !placeholderOK {
 		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: deferred placeholder sources", ErrReindexWriteRefused))
 	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
@@ -1517,7 +1515,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// a cold pass — it has no business inside the time-to-queryable window.
 	// Like the guard and cross-repo tails that already run after this hook,
 	// its rewrites land on an already-queryable graph.
-	if r.OnComputeDone != nil && !total.WriteRefused {
+	if r.OnComputeDone != nil {
 		r.OnComputeDone()
 	}
 
@@ -1527,6 +1525,21 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// spool for the next compatible pass, so retry state never grows a Go map.
 	lspDeferred := 0
 	lspResult := deferredLSPBatchResult{}
+	lspFolded := false
+	syncLSPStats := func() {
+		total.LSPDeferred = lspDeferred
+		total.LSPAttempted = lspResult.attempted
+		total.LSPResolved = lspResult.resolved
+		total.LSPBudgetSkipped = lspResult.skipped
+		total.LSPBudgetExhausted = lspResult.budgetExhausted
+		if !lspFolded {
+			lspFolded = true
+			if lspResult.newlyResolved > 0 {
+				total.Resolved += lspResult.newlyResolved
+				total.Unresolved = max(0, total.Unresolved-lspResult.newlyResolved)
+			}
+		}
+	}
 	lspStart := time.Now()
 	lspCtx := ctx
 	lspPassBudget := &deferredLSPPassBudget{duration: r.lspResolvePassBudget}
@@ -1732,14 +1745,6 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				origKeys[i] = deferredLSPWorkKeyFor(edge)
 			}
 			pageResult := r.resolveDeferredLSPWithPassBudget(lspCtx, edges, lspPassBudget)
-			if pageResult.writeRefused {
-				total.WriteRefused = true
-			}
-			if pageResult.budgetExhausted && pageResult.skipped > 0 {
-				// resolveDeferredLSPWithPassBudget pinned the resume cursor
-				// to its first skipped key.
-				attemptCursorSet = true
-			}
 			lspResult.newlyResolved += pageResult.newlyResolved
 			lspResult.resolved += pageResult.resolved
 			lspResult.attempted += pageResult.attempted
@@ -1747,6 +1752,16 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			lspResult.budgetExhausted = lspResult.budgetExhausted || pageResult.budgetExhausted
 			lspResult.livenessDur += pageResult.livenessDur
 			lspResult.attemptsDur += pageResult.attemptsDur
+			if pageResult.writeRefused {
+				syncLSPStats()
+				total.WriteRefused = true
+				return resolveError(fmt.Errorf("%w: deferred LSP batch", ErrReindexWriteRefused))
+			}
+			if pageResult.budgetExhausted && pageResult.skipped > 0 {
+				// resolveDeferredLSPWithPassBudget pinned the resume cursor
+				// to its first skipped key.
+				attemptCursorSet = true
+			}
 			// Merge the skip exclusions: terminal stamping runs even on a
 			// budget-exhausted pass and must see every edge whose LSP verdict
 			// is still pending, across all spool pages.
@@ -1777,23 +1792,22 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				terminalClears = append(terminalClears, graph.EdgeReindex{Edge: &termClones[len(termClones)-1], OldTo: edge.edge.To})
 			}
 			if len(terminalClears) > 0 {
-				if r.applyReindexEdges(terminalClears) {
-					for i, orig := range origTerm {
-						orig.Meta = termClones[i].Meta
-					}
-					r.noteImportEdgeReindexes(terminalClears)
-				} else {
+				if !r.applyReindexEdges(terminalClears) {
+					syncLSPStats()
 					total.WriteRefused = true
+					return resolveError(fmt.Errorf("%w: %d terminal clear(s)", ErrReindexWriteRefused, len(terminalClears)))
 				}
+				for i, orig := range origTerm {
+					orig.Meta = termClones[i].Meta
+				}
+				r.noteImportEdgeReindexes(terminalClears)
 			}
 
 			completed := append([]deferredLSPWorkKey(nil), stale...)
-			carried := make([]deferredLSPWorkKey, 0, len(pageResult.retry)+len(pageResult.refused))
+			carried := make([]deferredLSPWorkKey, 0, len(pageResult.retry))
 			for i, edge := range edges {
 				key := origKeys[i]
-				if _, refused := pageResult.refused[key]; refused {
-					carried = append(carried, key)
-				} else if _, retry := pageResult.retry[key]; retry {
+				if _, retry := pageResult.retry[key]; retry {
 					if edge.edge != nil && graph.IsUnresolvedTarget(edge.edge.To) {
 						// The graph's normal pending set is already the durable
 						// retry queue for an unresolved edge.
@@ -1840,11 +1854,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// guard and tail attribution passes below run identically to the single-
 	// file path. (The deferred defer() is the panic-safety net.)
 	r.bulkMode = false
-	total.LSPDeferred = lspDeferred
-	total.LSPAttempted = lspResult.attempted
-	total.LSPResolved = lspResult.resolved
-	total.LSPBudgetSkipped = lspResult.skipped
-	total.LSPBudgetExhausted = lspResult.budgetExhausted
+	syncLSPStats()
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1929,6 +1939,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			r.clearLookupCache()
 			if tailWriteRefused {
 				total.WriteRefused = true
+				return resolveError(fmt.Errorf("%w: cross-package guard", ErrReindexWriteRefused))
 			}
 			guardPages++
 			guardJobs += len(jobs)
@@ -2101,7 +2112,11 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// left the entire unresolved residual unstamped, so every subsequent
 	// full pass re-paged ~300k edges that the first pass had already proven
 	// unbindable.
-	if r.stampTerminal && len(r.scope) == 0 && !total.WriteRefused && !tailWriteRefused {
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: post-resolution tail", ErrReindexWriteRefused))
+	}
+	if r.stampTerminal && len(r.scope) == 0 {
 		if err := ctx.Err(); err != nil {
 			return resolveError(err)
 		}
@@ -2112,6 +2127,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				zap.Int("stamped", stamped),
 				zap.Int("unstamped", unstamped))
 		}
+	}
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: terminal stamping", ErrReindexWriteRefused))
 	}
 	// Unresolved skipped work is already represented by the graph's pending
 	// set; retain explicit pointers only for skipped edges a heuristic or tail
@@ -2162,29 +2181,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 		}
 		total.Unresolved += guarded
 	}
-	// Fold the deferred LSP batch into the pass total. Each edge was tallied
-	// Unresolved by the heuristic cascade that left it pending; binding it in
-	// the batch moves it back to Resolved, matching the non-bulk path where
-	// the inline LSP win would have counted a Resolved and no Unresolved.
-	if lspResult.newlyResolved > 0 {
-		total.Resolved += lspResult.newlyResolved
-		if total.Unresolved >= lspResult.newlyResolved {
-			total.Unresolved -= lspResult.newlyResolved
-		} else {
-			total.Unresolved = 0
-		}
-	}
-	total.LSPDeferred = lspDeferred
-	total.LSPAttempted = lspResult.attempted
-	total.LSPResolved = lspResult.resolved
-	total.LSPBudgetSkipped = lspResult.skipped
-	total.LSPBudgetExhausted = lspResult.budgetExhausted
 	total.PendingBefore = pendingBefore
 	total.PendingAfter = pendingAfter
-	if total.WriteRefused || tailWriteRefused {
-		total.WriteRefused = true
-		return total, fmt.Errorf("%w: whole-graph resolve had refused write(s)", ErrReindexWriteRefused)
-	}
 	return total, nil
 }
 
@@ -3614,7 +3612,6 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 ) {
 	legs := r.applyLegs
 	if len(reindexBatch) > 0 {
-		r.noteImportEdgeReindexes(reindexBatch)
 		applied := r.applyReindexEdges(reindexBatch)
 		legs.lap("reindex")
 		recordRefusedRebindFiles := func() {
@@ -3635,6 +3632,7 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 			recordRefusedRebindFiles()
 			return
 		}
+		r.noteImportEdgeReindexes(reindexBatch)
 		// nil index: incremental batches are file-sized, direct probes
 		// stay under the single-save latency budget.
 		if _, ok := reconcilePlaceholderSourcesApplied(r.graph, nil, reindexBatch); !ok {

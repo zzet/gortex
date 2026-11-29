@@ -209,7 +209,6 @@ func reconcileIndexedPlaceholderSourcesApplied(
 	moves []placeholderSourceMove,
 ) (int, bool) {
 	moved := 0
-	allApplied := true
 	for start := 0; start < len(moves); start += placeholderSourceReindexBatchSize {
 		end := start + placeholderSourceReindexBatchSize
 		if end > len(moves) {
@@ -246,12 +245,11 @@ func reconcileIndexedPlaceholderSourcesApplied(
 			continue
 		}
 		if !reindexEdgesApplied(g, batch) {
-			allApplied = false
-			continue
+			return moved, false
 		}
 		moved += len(batch)
 	}
-	return moved, allApplied
+	return moved, true
 }
 
 // reconcilePlaceholderSources re-points dataflow edges keyed FROM an
