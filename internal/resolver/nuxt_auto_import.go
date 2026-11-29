@@ -21,9 +21,10 @@ func (r *Resolver) tryResolveNuxtAutoImport(e *graph.Edge, name string, stats *R
 		return false
 	}
 	var file string
-	if n := probeJSTSFile(r.cachedGetNode, stem); n != nil {
-		file = n.ID
+	fileNode := probeJSTSFile(r.requireGetNode, stem)
+	if fileNode != nil {
+		file = fileNode.ID
 	}
-	r.resolveExactCall(e, name, stem, file, exported, graph.JSPendingGenerated, "nuxt_auto_import", stats)
+	r.resolveExactCallWithNode(e, name, stem, file, fileNode, exported, graph.JSPendingGenerated, resolutionNuxtAutoImport, stats)
 	return true
 }

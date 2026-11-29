@@ -352,6 +352,42 @@ func AppendJSBinding(b *strings.Builder, local, original string) {
 }
 
 func JSBinding(bindings, local string) string {
+	if bindings == "" {
+		return ""
+	}
+	// Fast path: AppendJSBinding produces single-ASCII-space-separated tokens.
+	// Fall back to JSBindingPairs if any control or non-ASCII byte appears.
+	for i := 0; i < len(bindings); {
+		for i < len(bindings) && bindings[i] == ' ' {
+			i++
+		}
+		if i >= len(bindings) {
+			break
+		}
+		if bindings[i] < ' ' || bindings[i] >= 0x80 {
+			return jsBindingSlow(bindings, local)
+		}
+		j := i
+		for j < len(bindings) && bindings[j] != ' ' {
+			if bindings[j] < ' ' || bindings[j] >= 0x80 {
+				return jsBindingSlow(bindings, local)
+			}
+			j++
+		}
+		tok := bindings[i:j]
+		if colon := strings.IndexByte(tok, ':'); colon < 0 {
+			if tok == local {
+				return tok
+			}
+		} else if tok[:colon] == local {
+			return tok[colon+1:]
+		}
+		i = j + 1
+	}
+	return ""
+}
+
+func jsBindingSlow(bindings, local string) string {
 	for name, orig := range JSBindingPairs(bindings) {
 		if name == local {
 			return orig

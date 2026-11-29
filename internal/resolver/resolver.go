@@ -889,6 +889,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingTailRetryAll = false
 	r.pendingTailRetryScopes = nil
 	r.pendingAttribFiles = nil
+	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
 	}
@@ -5456,12 +5457,17 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	if resolutionExempt(e) {
 		return oldTo, false
 	}
-	priorBinding, _ := e.Meta[graph.JSPendingBindingMeta].(string)
-	delete(e.Meta, graph.JSPendingBindingMeta)
-	priorModule, _ := e.Meta[graph.JSBindingModuleMeta].(string)
-	if e.Meta[graph.JSImportSourceMeta] != nil && (e.Kind == graph.EdgeReExports || e.Meta[graph.JSForwardsImportMeta] == true) {
-		if stem, _ := r.jsBindingSource(e); stem != "" {
-			e.Meta[graph.JSBindingModuleMeta] = graph.JSModuleStem(stem)
+	var priorBinding, priorModule string
+	if e.Meta != nil {
+		if v, ok := e.Meta[graph.JSPendingBindingMeta]; ok {
+			priorBinding, _ = v.(string)
+			delete(e.Meta, graph.JSPendingBindingMeta)
+		}
+		priorModule, _ = e.Meta[graph.JSBindingModuleMeta].(string)
+		if e.Meta[graph.JSImportSourceMeta] != nil && (e.Kind == graph.EdgeReExports || e.Meta[graph.JSForwardsImportMeta] == true) {
+			if stem := r.jsBindingStem(e); stem != "" {
+				e.Meta[graph.JSBindingModuleMeta] = graph.JSModuleStem(stem)
+			}
 		}
 	}
 	// graph.UnresolvedName handles both `unresolved::Name` (legacy)
@@ -6161,29 +6167,46 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		stats.Unresolved++
 		return
 	}
-	callerRepo := r.callerRepoPrefix(e)
-	if e.Kind == graph.EdgeCalls && isJSTSPath(e.FilePath) && e.Meta != nil {
-		switch e.Meta[graph.JSLexicalBindingMeta] {
+	isJSTSCall := e.Kind == graph.EdgeCalls && isJSTSPath(e.FilePath)
+	var jsLexical, jsAmbient string
+	if isJSTSCall && e.Meta != nil {
+		jsLexical, _ = e.Meta[graph.JSLexicalBindingMeta].(string)
+		jsAmbient, _ = e.Meta[graph.JSAmbientShadowMeta].(string)
+	}
+	if isJSTSCall {
+		switch jsLexical {
 		case graph.JSPendingParameter:
 			parkJSBinding(e, graph.JSPendingParameter, stats)
 			return
 		case graph.JSLexicalRequire:
-			r.handleJSLexicalRequire(e, funcName, callerRepo, stats)
+			r.handleJSLexicalRequire(e, funcName, r.callerRepoPrefix(e), stats)
 			return
+		case "":
+			if !strings.Contains(funcName, ".") {
+				if jsAmbient != graph.JSShadowModule && r.tryResolveExplicitImport(e, funcName, stats) {
+					return
+				}
+				if jsAmbient == "" && r.tryResolveNuxtAutoImport(e, funcName, stats) {
+					return
+				}
+			}
 		}
 	}
+	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
-	if e.Kind == graph.EdgeCalls && isJSTSPath(e.FilePath) {
-		lexical, _ := e.Meta[graph.JSLexicalBindingMeta].(string)
-		switch lexical {
+	if isJSTSCall {
+		switch jsLexical {
 		case graph.JSLexicalLocal:
 			if !hasSameFileValue(e.FilePath, candidates) {
 				parkJSBinding(e, graph.JSPendingParameter, stats)
 				return
 			}
 		case "":
-			if !strings.Contains(funcName, ".") && r.tryResolveUnshadowedBinding(e, funcName, candidates, stats) {
-				return
+			if !strings.Contains(funcName, ".") && jsAmbient == graph.JSShadowModule && r.nuxtAutoImport != nil && !hasSameFileValue(e.FilePath, candidates) {
+				if stem, _ := r.nuxtAutoImport(e.FilePath, funcName); stem != "" {
+					parkJSBinding(e, graph.JSPendingParameter, stats)
+					return
+				}
 			}
 		}
 	}
@@ -6307,7 +6330,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 
 	// Only file-level evidence remains after the explicit and generated binding tiers.
 	if pick := r.pickImportEvidenceCallee(e.FilePath, funcName, candidates); pick != nil {
-		bindImportCall(e, pick, "import_closure", stats)
+		bindImportCall(e, pick, resolutionImportClosure, stats)
 		return
 	}
 
