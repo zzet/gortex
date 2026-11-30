@@ -15,8 +15,7 @@ import (
 )
 
 // importWorkSpy counts the reads the unbound import ranking issues below the
-// contract-core wrapper. Target hydration uses GetNodesByIDsContext; the
-// wrapper's own mask classification uses GetNodesByIDs.
+// contract-core wrapper. Target hydration uses GetNodesByIDsContext.
 type importWorkSpy struct {
 	graph.Reader
 	onStats               func()
@@ -25,7 +24,6 @@ type importWorkSpy struct {
 	allEdges              int
 	getNode               int
 	edgeKinds             map[graph.EdgeKind]int
-	maskBatches           [][]string
 	targetBatches         [][]string
 	openKindEnumerations  int
 	hydratedDuringIterate bool
@@ -46,11 +44,6 @@ func (s *importWorkSpy) AllEdges() []*graph.Edge {
 func (s *importWorkSpy) GetNode(id string) *graph.Node {
 	s.getNode++
 	return s.Reader.GetNode(id)
-}
-
-func (s *importWorkSpy) GetNodesByIDs(ids []string) map[string]*graph.Node {
-	s.maskBatches = append(s.maskBatches, append([]string(nil), ids...))
-	return s.Reader.GetNodesByIDs(ids)
 }
 
 func (s *importWorkSpy) GetNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
@@ -183,7 +176,6 @@ func TestOutlineUnboundImportsUseKindCountsNotAllEdges(t *testing.T) {
 	require.False(t, spy.hydratedDuringIterate, "counting must finish before any target read")
 	require.Len(t, spy.targetBatches, 1)
 	require.ElementsMatch(t, []string{"shared", "other", "third"}, flattenImportBatches(spy.targetBatches))
-	require.NotEmpty(t, spy.maskBatches, "wrapper endpoint classification is not target hydration")
 }
 
 func TestOutlineUnboundImportsCountEdgesThenFiles(t *testing.T) {
@@ -443,15 +435,28 @@ func TestOutlineUnboundImportsHonorCancellationAndCheckedFailures(t *testing.T) 
 type failingKindReadStore struct {
 	*store_sqlite.Store
 	err         error
+	failAt      int // 1-based classification batch that fails
+	reads       int
 	nodeBatches int
 }
 
+func (s *failingKindReadStore) classify() bool {
+	s.reads++
+	return s.reads < s.failAt
+}
+
 func (s *failingKindReadStore) GetNodeKindsByIDsContext(context.Context, []string) (map[string]graph.NodeKindRow, error) {
-	return nil, s.err
+	if !s.classify() {
+		return nil, s.err
+	}
+	return map[string]graph.NodeKindRow{}, nil
 }
 
 func (s *failingKindReadStore) GetNodeIDsByKindsContext(context.Context, []string, []graph.NodeKind) (map[string]struct{}, error) {
-	return nil, s.err
+	if !s.classify() {
+		return nil, s.err
+	}
+	return map[string]struct{}{}, nil
 }
 
 func (s *failingKindReadStore) GetNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
@@ -460,15 +465,31 @@ func (s *failingKindReadStore) GetNodesByIDsContext(ctx context.Context, ids []s
 }
 
 func TestOutlineUnboundImportsStopOnRecordedReadError(t *testing.T) {
+	// Enough import edges for two endpoint-classification batches: the first
+	// 256 survive, so without the recorded-error stop their targets would be
+	// hydrated. The second batch fails and records the read error.
+	store := openContractCoreCapStore(t)
+	nodes := make([]*graph.Node, 0, 600)
+	edges := make([]*graph.Edge, 0, 300)
+	for i := range 300 {
+		nodes = append(nodes,
+			&graph.Node{ID: fmt.Sprintf("imp-%03d", i), Kind: graph.KindFile, FilePath: fmt.Sprintf("src/%03d.go", i)},
+			&graph.Node{ID: fmt.Sprintf("dep-%03d", i), Kind: graph.KindFile, FilePath: fmt.Sprintf("dep/%03d.go", i)},
+		)
+		edges = append(edges, &graph.Edge{From: fmt.Sprintf("imp-%03d", i), To: fmt.Sprintf("dep-%03d", i), Kind: graph.EdgeImports})
+	}
+	store.AddBatch(nodes, edges)
+
 	sentinel := errors.New("endpoint classification unavailable")
-	store := &failingKindReadStore{Store: openImportRankingStore(t), err: sentinel}
+	failing := &failingKindReadStore{Store: store, err: sentinel, failAt: 2}
 	ctx := withContractCoreReadErrors(t.Context())
-	reader := newContractCoreEdges(store, ctx, nil)
+	reader := newContractCoreEdges(failing, ctx, nil)
 
 	rows, err := mostImportedFiles(ctx, reader, nil, outlineMostImportedLimit)
 	require.ErrorIs(t, err, sentinel)
 	require.Nil(t, rows)
-	require.Zero(t, store.nodeBatches, "a recorded count failure must stop before target hydration")
+	require.Equal(t, 2, failing.reads, "the first classification batch must succeed so edges remain counted")
+	require.Zero(t, failing.nodeBatches, "a recorded count failure must stop before target hydration")
 }
 
 func TestSuggestQueriesPropagatesUnboundImportReadFailure(t *testing.T) {
@@ -525,8 +546,9 @@ func TestOutlineUnboundImportsHandlerHonorsMidEnumerationCancellation(t *testing
 	s, store := outlineFixture(t)
 	installContractCoreKindTestRuntime(t, s)
 	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel only once the import counter starts enumerating, so the
-	// ranking's own post-count cancellation path is the one that reports.
+	// Cancel only once the import counter starts enumerating. The handler may
+	// report cancellation from its own final check, so this proves the import
+	// section was reached and the request still fails, not which check fired.
 	spy := &importWorkSpy{Reader: store}
 	spy.onEdgeKind = func(kind graph.EdgeKind) {
 		if kind == graph.EdgeImports {
