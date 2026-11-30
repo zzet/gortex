@@ -425,6 +425,45 @@ func repoLocalSemanticProvidersEnabled() bool {
 	return strings.TrimSpace(os.Getenv(SemanticProvidersLocalOptInEnv)) == "1"
 }
 
+// stripRepoLocalExecutionConfig drops, from a config a repository supplied,
+// every field that makes Gortex run code or send data somewhere on that
+// repository's say-so, unless the operator opted in to that field:
+//
+//   - index.extractor_plugins and index.transforms run commands over indexed
+//     file content (GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS,
+//     GORTEX_ALLOW_LOCAL_TRANSFORMS);
+//   - index.grammars are native libraries loaded with dlopen / LoadDLL at
+//     startup (GORTEX_ALLOW_LOCAL_GRAMMARS);
+//   - semantic.providers with a command spawn an indexer or language server
+//     (GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS);
+//   - llm.custom base_urls receive prompts and API keys
+//     (GORTEX_ALLOW_LOCAL_PROVIDERS).
+//
+// A cloned repository carrying any of these would otherwise execute
+// attacker-chosen code, or redirect LLM traffic, as soon as Gortex read its
+// config. It is applied to per-repo workspace config (repoConfig) and to a
+// .gortex.yaml that Load found in the working directory.
+func stripRepoLocalExecutionConfig(c *Config) {
+	if c == nil {
+		return
+	}
+	if !repoLocalExtractorPluginsEnabled() {
+		c.Index.ExtractorPlugins = nil
+	}
+	if !repoLocalTransformsEnabled() {
+		c.Index.Transforms = nil
+	}
+	if !repoLocalGrammarsEnabled() {
+		c.Index.Grammars = nil
+	}
+	if !repoLocalSemanticProvidersEnabled() {
+		c.Semantic.Providers = nil
+	}
+	if !repoLocalProvidersEnabled() {
+		c.LLM.Custom = nil
+	}
+}
+
 // LastGoodWorkspace returns the workspace config last published for
 // repoPrefix when it was read from the same root as repoPath, or nil.
 // Matching spellings require no filesystem work.
@@ -493,50 +532,10 @@ func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath stri
 	// the indexer (which only sees IndexConfig) can honour it.
 	// Defaults to enabled when the key is unset.
 	out.Index.IndexProse = out.Search.IndexProseEnabled()
-	// Repo-local extractor plugins run untrusted commands over indexed
-	// content; drop them unless the operator has explicitly opted in via
-	// GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS. `out` copies the workspace
-	// config only when ws != nil, so this targets repo-local config and
-	// leaves compiled defaults untouched.
-	if ws != nil && !repoLocalExtractorPluginsEnabled() {
-		out.Index.ExtractorPlugins = nil
-	}
-	// Repo-local transforms run arbitrary, operator-configured commands over
-	// repo file content on the indexer's behalf, so a cloned repo carrying a
-	// malicious index.transforms entry would execute attacker-chosen code when
-	// the victim indexes it. Drop them unless the operator has explicitly opted
-	// in via GORTEX_ALLOW_LOCAL_TRANSFORMS. `out` copies the workspace config
-	// only when ws != nil, so this targets repo-local config and leaves compiled
-	// defaults untouched.
-	if ws != nil && !repoLocalTransformsEnabled() {
-		out.Index.Transforms = nil
-	}
-	// Repo-local grammar libraries are native shared objects loaded with
-	// dlopen/LoadDLL at index startup, so a cloned repo carrying a malicious
-	// index.grammars entry injects attacker-chosen native code into the
-	// victim's indexer. Drop them unless the operator has explicitly opted in
-	// via GORTEX_ALLOW_LOCAL_GRAMMARS. See repoLocalGrammarsEnabled.
-	if ws != nil && !repoLocalGrammarsEnabled() {
-		out.Index.Grammars = nil
-	}
-	// Repo-local semantic providers with a Command spawn subprocesses (an
-	// scip indexer or an LSP server) on the daemon's behalf. The daemon
-	// seeds its semantic manager from the operator's global config, so a
-	// cloned repo's semantic.providers is not currently wired to a spawn;
-	// drop repo-local providers anyway to close the deny-list gap and stay
-	// consistent with the transforms/grammars/extractor-gates. `out`
-	// copies the workspace config only when ws != nil, so this targets
-	// repo-local config and leaves compiled defaults untouched.
-	if ws != nil && !repoLocalSemanticProvidersEnabled() {
-		out.Semantic.Providers = nil
-	}
-	// Repo-local llm.custom base_urls are uncontrolled egress points (a
-	// cloned repo can point LLM calls and API keys at an arbitrary host).
-	// Drop them unless the operator opts in via GORTEX_ALLOW_LOCAL_PROVIDERS.
-	// `out` copies the workspace config only when ws != nil, so this targets
-	// repo-local config and leaves compiled defaults untouched.
-	if ws != nil && !repoLocalProvidersEnabled() {
-		out.LLM.Custom = nil
+	// `out` copies the workspace config only when ws != nil, so the gate
+	// targets repo-local config and leaves compiled defaults untouched.
+	if ws != nil {
+		stripRepoLocalExecutionConfig(out)
 	}
 	return out
 }

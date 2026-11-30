@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/zzet/gortex/internal/llm"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -1973,12 +1975,39 @@ func Load(configPath string) (*Config, error) {
 		v.IsSet("mcp.tools.preset") || v.IsSet("mcp.tools.mode") ||
 		v.IsSet("mcp.tools.allow") || v.IsSet("mcp.tools.deny")
 	cfg.Scope = cfg.Scope.MergeEnv()
+	// With no explicit path the working directory is searched first, and
+	// editors start `gortex mcp` (which may start the daemon) with the opened
+	// repository as the working directory. A file found there is that
+	// repository's config, so it gets the same gate as any repo-local config.
+	// An explicit path and the platform config dir are the operator's own.
+	if configPath == "" && loadedFromWorkingDir(v.ConfigFileUsed()) {
+		stripRepoLocalExecutionConfig(cfg)
+	}
 
 	if err := cfg.validateWorkspaceSchema(); err != nil {
 		return nil, err
 	}
 
 	return cfg, nil
+}
+
+// loadedFromWorkingDir reports whether the config file Load used came from
+// somewhere other than the platform config dir — i.e. the working directory.
+func loadedFromWorkingDir(used string) bool {
+	if used == "" {
+		return false
+	}
+	return !pathkey.EqualPaths(resolveConfigDir(filepath.Dir(used)), resolveConfigDir(platform.ConfigDir()))
+}
+
+func resolveConfigDir(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	return filepath.Clean(dir)
 }
 
 // validateWorkspaceSchema enforces the defaults / boundaries that

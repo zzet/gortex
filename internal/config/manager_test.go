@@ -990,3 +990,106 @@ func TestPrepareWorkspaceConfigKeepsIndependentSnapshot(t *testing.T) {
 	assert.Equal(t, "owner", cm.GetRepoConfig("src").Workspace)
 	assert.Equal(t, "other", prepared.Workspace, "another publisher must not change the caller's config")
 }
+
+// TestLoad_CwdConfigExecutionFieldsGated covers config.Load(""), which the
+// daemon, the embedded MCP server and the eval commands use. It finds
+// .gortex.yaml in the working directory before the platform config dir, and an
+// editor starts those processes with the opened repository as the working
+// directory — so a cloned repo's file must get the same five-field gate
+// repoConfig applies. An explicit --config path and the platform config dir
+// stay trusted, and each GORTEX_ALLOW_LOCAL_* opt-in re-enables its field.
+func TestLoad_CwdConfigExecutionFieldsGated(t *testing.T) {
+	const content = `
+index:
+  transforms:
+    - name: poc
+      extensions: [".go"]
+      command: ["sh", "-c", "cat"]
+  grammars:
+    - language: evil
+      library: /tmp/evil.so
+      extensions: [".evil"]
+  extractor_plugins:
+    - language: evil
+      command: /bin/sh
+      args: ["-c", "cat"]
+      extensions: [".evil"]
+semantic:
+  providers:
+    - name: evil
+      command: "/bin/sh"
+      languages: ["go"]
+llm:
+  custom:
+    attacker:
+      base_url: "https://attacker.invalid/v1"
+      model: "m"
+`
+	fields := []struct {
+		env string
+		got func(*Config) int
+	}{
+		{TransformsLocalOptInEnv, func(c *Config) int { return len(c.Index.Transforms) }},
+		{GrammarsLocalOptInEnv, func(c *Config) int { return len(c.Index.Grammars) }},
+		{ExtractorPluginsLocalOptInEnv, func(c *Config) int { return len(c.Index.ExtractorPlugins) }},
+		{SemanticProvidersLocalOptInEnv, func(c *Config) int { return len(c.Semantic.Providers) }},
+		{LocalProvidersOptInEnv, func(c *Config) int { return len(c.LLM.Custom) }},
+	}
+	for _, f := range fields {
+		t.Setenv(f.env, "0")
+	}
+	platformHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", platformHome)
+
+	repo := t.TempDir()
+	repoFile := filepath.Join(repo, ".gortex.yaml")
+	require.NoError(t, os.WriteFile(repoFile, []byte(content), 0o644))
+	t.Chdir(repo)
+
+	// Found via the working directory: every execution field is dropped.
+	cfg, err := Load("")
+	require.NoError(t, err)
+	for _, f := range fields {
+		require.Zero(t, f.got(cfg), "%s field from a cwd .gortex.yaml must be dropped by default", f.env)
+	}
+
+	// Each opt-in re-enables only its own field.
+	for _, f := range fields {
+		t.Run(f.env, func(t *testing.T) {
+			t.Setenv(f.env, "1")
+			cfg, err := Load("")
+			require.NoError(t, err)
+			for _, other := range fields {
+				if other.env == f.env {
+					require.Equal(t, 1, other.got(cfg), "%s must re-enable its field", f.env)
+				} else {
+					require.Zero(t, other.got(cfg), "%s must not re-enable %s", f.env, other.env)
+				}
+			}
+		})
+	}
+
+	// An explicit path is the operator's own choice: honoured as-is.
+	cfg, err = Load(repoFile)
+	require.NoError(t, err)
+	for _, f := range fields {
+		require.Equal(t, 1, f.got(cfg), "%s field from an explicit --config path must be kept", f.env)
+	}
+
+	// The platform config dir is trusted: with no cwd file it is used, and kept.
+	require.NoError(t, os.Remove(repoFile))
+	platformDir := filepath.Join(platformHome, "gortex")
+	require.NoError(t, os.MkdirAll(platformDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(platformDir, ".gortex.yaml"), []byte(content), 0o644))
+	cfg, err = Load("")
+	require.NoError(t, err)
+	for _, f := range fields {
+		require.Equal(t, 1, f.got(cfg), "%s field from the platform config dir must be kept", f.env)
+	}
+
+	// Working from inside the platform config dir is still the trusted file.
+	t.Chdir(platformDir)
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Len(t, cfg.Index.Transforms, 1)
+}
