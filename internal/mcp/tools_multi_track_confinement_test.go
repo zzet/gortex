@@ -132,7 +132,8 @@ func TestTrackRepositoryAgentSessionRootPolicy(t *testing.T) {
 
 // A devcontainer or CI job often sets HOME inside the checked-out workspace.
 // The operator can track that workspace without force because it is a real
-// git work-tree root; an agent session still cannot.
+// git work-tree root. An agent session can track it only when it is the
+// session's own work tree — the directory the harness started it in.
 func TestTrackRepositoryWorkspaceContainingHome(t *testing.T) {
 	srv, _ := newWorktreeMCPServer(t)
 	workspace := filepath.Join(t.TempDir(), "workspace")
@@ -141,6 +142,8 @@ func TestTrackRepositoryWorkspaceContainingHome(t *testing.T) {
 	require.NoError(t, os.MkdirAll(home, 0o755))
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	other := filepath.Join(t.TempDir(), "other")
+	gitInitWorktreeRepo(t, other)
 
 	call := func(ctx context.Context) *mcplib.CallToolResult {
 		req := mcplib.CallToolRequest{}
@@ -149,10 +152,47 @@ func TestTrackRepositoryWorkspaceContainingHome(t *testing.T) {
 		require.NoError(t, err)
 		return res
 	}
-	res := call(WithSessionCWD(context.Background(), workspace))
-	require.True(t, res.IsError, "an agent session tracked a workspace containing HOME: %s",
+	res := call(WithSessionCWD(context.Background(), other))
+	require.True(t, res.IsError, "an agent session elsewhere tracked a workspace containing HOME: %s",
+		extractTextFromContent(t, res.Content))
+	sub := filepath.Join(workspace, "src")
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+	res = call(WithSessionCWD(context.Background(), sub))
+	require.False(t, res.IsError, "an agent session could not track its own workspace: %s",
 		extractTextFromContent(t, res.Content))
 	res = call(context.Background())
 	require.False(t, res.IsError, "the operator could not track a git workspace containing HOME: %s",
 		extractTextFromContent(t, res.Content))
+}
+
+// The session's own work tree is exempt from the hidden-directory rule (an
+// agent started inside ~/.config/nvim can track it), but never when it is
+// the home directory itself.
+func TestTrackRepositoryOwnWorkTreeExemption(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	home := filepath.Join(t.TempDir(), "me")
+	gitInitWorktreeRepo(t, home) // a dotfiles repository at $HOME
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	nvim := filepath.Join(home, ".config", "nvim")
+	gitInitWorktreeRepo(t, nvim)
+	lua := filepath.Join(nvim, "lua")
+	require.NoError(t, os.MkdirAll(lua, 0o755))
+	project := filepath.Join(home, "code", "project")
+	gitInitWorktreeRepo(t, project)
+
+	track := func(cwd, path string) *mcplib.CallToolResult {
+		t.Helper()
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"path": path}
+		res, err := srv.handleTrackRepository(WithSessionCWD(context.Background(), cwd), req)
+		require.NoError(t, err)
+		return res
+	}
+	res := track(project, nvim)
+	require.True(t, res.IsError, "~/.config/nvim was tracked from a session elsewhere: %s", extractTextFromContent(t, res.Content))
+	res = track(home, home)
+	require.True(t, res.IsError, "$HOME was tracked from a session whose own work tree is $HOME: %s", extractTextFromContent(t, res.Content))
+	res = track(lua, nvim)
+	require.False(t, res.IsError, "an agent started inside ~/.config/nvim could not track it: %s", extractTextFromContent(t, res.Content))
 }

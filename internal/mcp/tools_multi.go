@@ -131,7 +131,7 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 	}
 	absPath = pathkey.NormalizeVolume(absPath) // lexical only; no serving-path EvalSymlinks
 	if s.confineCallerPaths(ctx) {
-		if refusal := s.agentTrackRootRefusal(absPath); refusal != "" {
+		if refusal := s.agentTrackRootRefusal(ctx, absPath); refusal != "" {
 			return mcp.NewToolResultError(refusal), nil
 		}
 	}
@@ -229,30 +229,42 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 // agentTrackRootRefusal is the extra root policy for an agent session's track
 // call, or "" when absPath may be tracked. Tracking widens the file-path
 // confinement boundary of every tool and persists to the global config, so an
-// agent session may add only:
+// agent session may add only a real git work-tree root
+// (indexer.IsGitWorkTreeRoot — a stray .git marker does not count) that is:
 //
-//   - a real git work-tree root (indexer.IsGitWorkTreeRoot — a stray .git
-//     marker does not count),
-//   - that is not the filesystem or a drive root, home, or any ancestor of
-//     home, even one that is itself a repository (no exemption, no force),
-//   - and not inside a hidden directory under home (~/.config, ~/.ssh, ...)
-//     or a system or tool tree (/etc, /usr, Homebrew, %ProgramFiles%, ...).
+//   - never the filesystem or a drive root or the home directory itself,
+//     whatever the spelling (no exemption, no force);
+//   - not an ancestor of home, even one that is itself a repository;
+//   - not inside a hidden directory under home (~/.config, ~/.ssh, ...) or a
+//     system or tool tree (/etc, /usr/bin, Homebrew, %ProgramFiles%, ...) —
+//     see indexer.AgentProtectedTreeReason for the ordering that keeps
+//     /root/<project>, /var/home/<u>/..., /var/www and /opt/<app> trackable.
 //
-// It can still track any other git repository the daemon's user can read;
-// cross-repository work is a supported flow. The operator CLI is not bound by
-// the last two rules.
+// Two exemptions lift the last two rules. The work tree containing the
+// session's own working directory is allowed: the harness chose that
+// directory, not the model, so an agent started inside ~/.config/nvim or in a
+// devcontainer workspace that contains $HOME can track it. And re-tracking a
+// root that is already registered or configured is allowed, since it adds
+// nothing to the boundary; it is how a session repairs a configured
+// repository whose load failed.
 //
-// Re-tracking a root that is already registered or configured skips the
-// work-tree and protected-tree rules (not the home rule): it adds nothing to
-// the boundary, and it is how a session repairs a configured repository whose
-// load failed. A path that does not name an existing directory is left to the
-// ordinary track flow, which reports it precisely.
-func (s *Server) agentTrackRootRefusal(absPath string) string {
+// An agent session can still track any other git repository the daemon's
+// user can read; cross-repository work is a supported flow. A path that does
+// not name an existing directory is left to the ordinary track flow, which
+// reports it precisely.
+func (s *Server) agentTrackRootRefusal(ctx context.Context, absPath string) string {
 	if info, err := os.Stat(absPath); err != nil || !info.IsDir() {
 		return ""
 	}
+	const agentCannot = ". An agent session cannot track it; track the specific repository you need instead."
+	if reason := indexer.HomeOrFilesystemRootReason(absPath); reason != "" {
+		return reason + agentCannot
+	}
+	if isOwnWorkTreeRoot(ctx, absPath) {
+		return ""
+	}
 	if reason := indexer.AgentUnsafeRootReason(absPath); reason != "" {
-		return reason + ". An agent session cannot track it; track the specific repository you need instead."
+		return reason + agentCannot
 	}
 	if s.isKnownTrackRoot(absPath) {
 		return ""
@@ -268,6 +280,32 @@ func (s *Server) agentTrackRootRefusal(absPath string) string {
 			"root instead. %s", absPath, operatorHint)
 	}
 	return ""
+}
+
+// isOwnWorkTreeRoot reports whether absPath is the git work-tree root that
+// contains the session's own working directory: the nearest ancestor of the
+// session cwd (inclusive) that is a real work-tree root, compared by
+// filesystem identity.
+func isOwnWorkTreeRoot(ctx context.Context, absPath string) bool {
+	cwd := SessionCWDFromContext(ctx)
+	if cwd == "" {
+		return false
+	}
+	target, err := os.Stat(absPath)
+	if err != nil {
+		return false
+	}
+	for cur := filepath.Clean(cwd); ; {
+		if indexer.IsGitWorkTreeRoot(cur) {
+			info, err := os.Stat(cur)
+			return err == nil && os.SameFile(info, target)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 // isKnownTrackRoot reports whether absPath is exactly — not merely inside —
