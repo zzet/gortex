@@ -42,3 +42,29 @@ func TestTrack_OfflineForcePersistsBroadRootOptIn(t *testing.T) {
 		t.Fatalf("a forced broad root must persist allow_broad_root; entry=%+v", entry)
 	}
 }
+
+// `gortex init --force` in a broad root records the same opt-in on the
+// global config entry it writes, so the daemon loads that root on start.
+func TestEnsureGlobalConfigRecordsBroadRootOptInOnForce(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "users")
+	home := filepath.Join(parent, "me")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testenv.SandboxAt(t, home)
+	prev := initForce
+	initForce = true
+	t.Cleanup(func() { initForce = prev })
+
+	if err := ensureGlobalConfig(parent); err != nil {
+		t.Fatal(err)
+	}
+	gc, err := config.LoadGlobal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := gc.FindRepoByPath(parent)
+	if entry == nil || !entry.AllowBroadRoot {
+		t.Fatalf("init --force in a broad root must record allow_broad_root; entry=%+v", entry)
+	}
+}
