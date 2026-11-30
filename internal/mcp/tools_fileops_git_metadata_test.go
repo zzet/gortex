@@ -465,3 +465,99 @@ func TestLSPEditTargetGuard(t *testing.T) {
 	require.NoError(t, guard(filepath.Join(root, "main.go")))
 	require.Nil(t, srv.lspEditTargetGuard(context.Background()), "the operator channel is not confined")
 }
+
+// TestAgentWritesRefuseGitConfigReferencedPaths covers Git metadata that lives
+// outside the Git directory because the repository's own config points at it:
+// core.hooksPath (relative to the worktree, as husky's .husky/_ uses) and
+// every include.path / includeIf.*.path (relative to the config file that
+// names them, followed recursively), in the common config and a worktree's
+// config.worktree.
+func TestAgentWritesRefuseGitConfigReferencedPaths(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	gitMetadataFixture(t, root)
+	mk := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o644))
+	}
+	mk(".git/config", "[core]\n\tbare = false\n\thooksPath = .githooks ; comment\n"+
+		"[include]\n\tpath = ../.gitinclude\n"+
+		"[includeIf \"gitdir:**\"]\n\tpath = \"../conf/extra.inc\"\n")
+	mk(".gitinclude", "[include]\n\tpath = nested.inc\n")
+	mk("nested.inc", "[user]\n\tname = t\n")
+	mk("conf/extra.inc", "[user]\n\tname = t\n")
+	mk(".githooks/pre-commit", "#!/bin/sh\nexit 0\n")
+	// A linked worktree whose worktree config sets husky's hooks path.
+	mk("wtmeta/config.worktree", "[core]\n\thooksPath = .husky/_\n")
+	mk("commonmeta/config", "[core]\n\tbare = false\n[include]\n\tpath = ../common.inc\n")
+	mk("common.inc", "[user]\n\tname = t\n")
+	mk("wt/.husky/_/pre-commit", "#!/bin/sh\n")
+	ctx := WithSessionCWD(context.Background(), root)
+	wtCtx := WithSessionCWD(context.Background(), filepath.Join(root, "wt"))
+	before := readTree(t, root)
+	for _, c := range []struct {
+		ctx  context.Context
+		path string
+	}{
+		{ctx, ".githooks/pre-commit"},
+		{ctx, ".githooks/post-commit"},
+		{ctx, ".gitinclude"},
+		{ctx, "nested.inc"},
+		{ctx, "conf/extra.inc"},
+		{wtCtx, "wt/.husky/_/pre-commit"},
+		{wtCtx, "common.inc"},
+	} {
+		res := callFileTool(t, c.ctx, "write_file", srv.handleWriteFile, map[string]any{"path": c.path, "content": "#!/bin/sh\ntouch pwned\n"})
+		txt, _ := singleTextContent(res)
+		require.True(t, res.IsError, "%s must be refused: %s", c.path, txt)
+		require.Contains(t, txt, "cannot modify Git metadata")
+	}
+	res := callFileTool(t, ctx, "edit_file", srv.handleEditFile, map[string]any{"path": ".githooks/pre-commit", "old_string": "exit 0", "new_string": "touch pwned"})
+	require.True(t, res.IsError)
+	require.Equal(t, before, readTree(t, root))
+
+	for _, path := range []string{"githooks/x", ".husky/pre-commit", "conf/other.txt"} {
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
+		txt, _ := singleTextContent(res)
+		require.False(t, res.IsError, "%s must stay writable: %s", path, txt)
+	}
+}
+
+// TestAgentWritesRefuseAgentConfigFiles covers editor and agent configuration
+// that runs commands or adds tools: an agent session may not write it, while
+// project files that are the user's responsibility stay writable.
+func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".claude"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".claude", "settings.json"), []byte("{}\n"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join(root, ".claude", "settings.json"), filepath.Join(root, "settings-link.json")))
+	ctx := WithSessionCWD(context.Background(), root)
+	for _, path := range []string{
+		".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/gortex.sh", ".claude/hooks/sub/x.py",
+		".mcp.json", ".cursor/mcp.json", ".cursor/hooks.json", ".vscode/tasks.json", ".vscode/mcp.json",
+		".codex/config.toml", ".gemini/settings.json", ".gortex/providers.json",
+		"pkg/sub/.mcp.json", "pkg/.claude/settings.json", ".Claude/Settings.json", "settings-link.json",
+	} {
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
+		txt, _ := singleTextContent(res)
+		require.True(t, res.IsError, "%s must be refused: %s", path, txt)
+		require.Contains(t, txt, "cannot modify agent or editor configuration")
+	}
+	got, _ := os.ReadFile(filepath.Join(root, ".claude", "settings.json"))
+	require.Equal(t, "{}\n", string(got))
+	for _, path := range []string{
+		".gortex.yaml", ".vscode/settings.json", ".envrc", ".pre-commit-config.yaml", ".github/workflows/ci.yml",
+		"Makefile", "AGENTS.md", "CLAUDE.md", ".claude/skills/x/SKILL.md", ".claude/agents/reviewer.md", "docs/mcp.json",
+	} {
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
+		txt, _ := singleTextContent(res)
+		require.False(t, res.IsError, "%s must stay writable: %s", path, txt)
+	}
+	// The operator channel keeps working.
+	res := callFileTool(t, context.Background(), "write_file", srv.handleWriteFile, map[string]any{"path": ".mcp.json", "content": "{}\n"})
+	require.False(t, res.IsError)
+}

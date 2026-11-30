@@ -117,6 +117,24 @@ presence of one:
   control. A directory that looks like a Git directory (a `HEAD` file next to
   `objects/`, `refs/`, `config` or `commondir`) counts as one, so agent writes
   into a test fixture shaped like a bare repository are refused too.
+- **Paths the repository's git config names are Git metadata too.** The
+  `core.hooksPath` directory (husky's `.husky/_`, a tracked `.githooks/`) and
+  every `include.path` / `includeIf.*.path` file, read from the repository's
+  config and a worktree's `config.worktree` and followed through nested
+  includes, are refused for agent sessions like `.git` itself. Scripts those
+  hooks merely call (husky's `.husky/pre-commit`), like a `Makefile`, stay
+  writable and are yours to review.
+- **Agent and editor configuration that runs commands or adds tools is not
+  writable from the agent channel:** `.claude/settings.json`,
+  `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
+  `.cursor/mcp.json`, `.cursor/hooks.json`, `.vscode/tasks.json`,
+  `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json` and
+  `.gortex/providers.json`, in any directory, any case, after symlinks are
+  resolved. Other files that influence what runs remain writable and are your
+  responsibility to review like any agent-authored change: `.gortex.yaml`,
+  `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
+  `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
+  `CLAUDE.md`.
 - These agent-channel checks apply to sessions that carry a working directory.
   A client that sends none — the embedded stdio fallback
   (`mcp.allow_embedded`), or a Streamable HTTP request without `X-Gortex-Cwd` —

@@ -19,9 +19,15 @@ import (
 // because its target lies inside a repository's Git metadata.
 var errGitMetadataMutation = errors.New("agent sessions cannot modify Git metadata")
 
+// errAgentConfigMutation marks a mutation an agent session may not make
+// because its target is agent or editor configuration that runs commands or
+// registers tools.
+var errAgentConfigMutation = errors.New("agent sessions cannot modify agent or editor configuration that runs commands or adds tools")
+
 // guardGitMetadataMutation refuses an agent-session mutation (write, edit,
 // move, delete, rename, generated output) whose target resolves inside Git
-// metadata. Git executes hooks and honours configuration such as
+// metadata, or onto agent / editor configuration that runs commands
+// (agentConfigTarget). Git executes hooks and honours configuration such as
 // core.hooksPath, core.sshCommand and aliases from that directory, so a write
 // there turns the next git command the user runs into code execution — a
 // different class of change from editing source the user reviews.
@@ -37,7 +43,10 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 	// alone cannot find the .git file that names them.
 	anchors := []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root}
 	if gitPath, ok := gitMetadataTarget(path, anchors...); ok {
-		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory; change Git configuration, hooks and refs with git itself", errGitMetadataMutation, path, gitPath)
+		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory or a path its config names; change Git configuration, hooks and refs with git itself", errGitMetadataMutation, path, gitPath)
+	}
+	if cfgPath, ok := agentConfigTarget(path); ok {
+		return fmt.Errorf("%w: %q resolves to %q; edit it yourself", errAgentConfigMutation, path, cfgPath)
 	}
 	return nil
 }
@@ -117,18 +126,32 @@ func isGitComponent(name string) bool {
 	return strings.EqualFold(name, ".git")
 }
 
-// gitDirPointerTargets walks from dir to the filesystem root and returns the
-// gitdir every ".git" file on the way names, plus that gitdir's commondir. The
+// gitDirPointerTargets walks from dir to the filesystem root and returns, for
+// every repository on the way, the Git metadata that lives outside a .git
+// path component: the gitdir a ".git" file names and that gitdir's commondir,
+// plus the paths the repository's own config points at — core.hooksPath and
+// every include.path / includeIf.*.path (gitConfigReferencedPaths). The
 // pointed-at directory need not be a valid Git directory yet, so a tree cannot
 // be grown into one file by file.
 func gitDirPointerTargets(dir string) []string {
 	var out []string
 	for ; ; dir = filepath.Dir(dir) {
-		if gitDir, ok := readGitDirPointer(filepath.Join(dir, ".git")); ok {
-			out = append(out, gitDir)
-			if common, ok := readCommonDir(gitDir); ok {
-				out = append(out, common)
+		dotGit := filepath.Join(dir, ".git")
+		gitDir, pointer := readGitDirPointer(dotGit)
+		if !pointer && isDir(dotGit) {
+			gitDir = dotGit
+		}
+		if gitDir != "" {
+			common := gitDir
+			if pointer {
+				out = append(out, gitDir)
+				if c, ok := readCommonDir(gitDir); ok {
+					common = c
+					out = append(out, c)
+				}
 			}
+			out = append(out, gitConfigReferencedPaths(dir,
+				filepath.Join(common, "config"), filepath.Join(gitDir, "config.worktree"))...)
 		}
 		if parent := filepath.Dir(dir); parent == dir {
 			return out
@@ -316,7 +339,7 @@ func readFirstLine(path string) (string, bool) {
 // mutationLockError formats an acquireMutationPaths failure for a tool
 // response: a refusal is reported as-is, anything else as the wait it was.
 func mutationLockError(op string, err error) string {
-	if errors.Is(err, errGitMetadataMutation) {
+	if errors.Is(err, errGitMetadataMutation) || errors.Is(err, errAgentConfigMutation) {
 		return err.Error()
 	}
 	return op + " cancelled while waiting for exclusive file access: " + err.Error()
