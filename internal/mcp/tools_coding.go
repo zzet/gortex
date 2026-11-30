@@ -1033,7 +1033,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	// Withhold secret-shaped values when serving a config / data-leaf symbol
 	// (e.g. a populated .env / yaml key) unless the caller opts out.
 	secretsRedacted := false
-	if red, did := s.maybeRedactConfigLeaf(node.Language, node.FilePath, req.GetBool("allow_secrets", false), source); did {
+	if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
 		source = red
 		secretsRedacted = true
 	}
@@ -1337,6 +1337,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
+					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
+						source = red
+					}
 					entry["source"] = source
 					entry["from_line"] = fromLine
 					pending = append(pending, pendingSavings{
@@ -1704,7 +1707,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 		if absPath, err := s.resolveNodePath(ctx, node); err == nil {
 			if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
 				source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
-				result["example_source"] = elideSourceForPattern(source, maxSourceLines)
+				result["example_source"] = elideSourceForPattern(s.redactNodeForRead(node, source), maxSourceLines)
 			}
 		}
 	}
@@ -1754,7 +1757,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 				if ns, err := s.readNodeSource(ctx, cn, absPath); err == nil {
 					source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
 					entry["start_line"] = ns.startLine
-					entry["source"] = elideSourceForPattern(source, maxSourceLines)
+					entry["source"] = elideSourceForPattern(s.redactNodeForRead(cn, source), maxSourceLines)
 				}
 			}
 		}
@@ -1786,7 +1789,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 					if ns, err := s.readNodeSource(ctx, tn, absPath); err == nil {
 						source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
 						entry["start_line"] = ns.startLine
-						entry["source"] = elideSourceForPattern(source, maxSourceLines)
+						entry["source"] = elideSourceForPattern(s.redactNodeForRead(tn, source), maxSourceLines)
 					}
 				}
 			}
@@ -2300,7 +2303,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 				if ns, err := s.readNodeSource(ctx, sym, absPath); err == nil {
 					source, _, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
 					entry["start_line"] = ns.startLine
-					if red, did := s.maybeRedactConfigLeaf(sym.Language, sym.FilePath, false, source); did {
+					if red, did := s.maybeRedactNodeSource(sym, false, source); did {
 						source = red
 					}
 					entry["source"] = source

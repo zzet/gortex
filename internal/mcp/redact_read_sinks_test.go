@@ -1,0 +1,146 @@
+package mcp
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/query"
+)
+
+// TestReadSinksWithholdConfigSecrets indexes a repository holding credential
+// files of several formats and checks every tool that serves their content —
+// file reads, symbol source, summaries, usages, text and symbol search,
+// pattern examples, batch source, diff context, prefetch and the search-assist
+// verifier body — returns none of the secret values.
+func TestReadSinksWithholdConfigSecrets(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	files := map[string]string{
+		"main.go":              "package main\n\nfunc main() { helper() }\n\nfunc helper() {}\n",
+		".env":                 "DB_PASSWORD=EnvSecretValue123\nPLAIN=hello\n",
+		"config/app.yaml":      "db:\n  password: YamlSecretValue123\n  host: localhost\n",
+		"service-account.json": "{\n  \"type\": \"service_account\",\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nJsonPemBodyAAAA\\n-----END PRIVATE KEY-----\\n\",\n  \"client_secret\": \"JsonSecretValue123\"\n}\n",
+		"id_rsa":               "-----BEGIN OPENSSH PRIVATE KEY-----\nIdRsaBodyAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+		"terraform.tfvars":     "db_password = \"TfvarsSecretValue123\"\n",
+		"kube/config":          "users:\n- name: a\n  user:\n    token: KubeTokenValue123456\n",
+		"settings.toml":        "api_key = \"TomlSecretValue123\"\n",
+		"app.properties":       "db.password=PropsSecretValue123\n",
+		"docker/config.json":   "{\"auths\":{\"ghcr.io\":{\"auth\":\"RG9ja2VyQXV0aFZhbHVlMTIz\"}}}\n",
+		"deploy/secret.yaml":   "apiVersion: v1\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZTEyMw==\nstringData:\n  conn: postgres://u:UrlPassValue123@db/x\n",
+	}
+	for p, c := range files {
+		abs := filepath.Join(dir, p)
+		require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+		require.NoError(t, os.WriteFile(abs, []byte(c), 0o644))
+	}
+	git := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		_ = cmd.Run()
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "t@t")
+	git("config", "user.name", "t")
+	git("add", "-f", ".")
+	git("commit", "-m", "base")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config/app.yaml"), []byte(files["config/app.yaml"]+"  token: YamlSecretValue456\n"), 0o644))
+
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	t.Cleanup(idx.Close)
+	_, err = idx.Index(dir)
+	require.NoError(t, err)
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+	srv.RunAnalysis()
+
+	secrets := []string{"EnvSecretValue123", "YamlSecretValue123", "YamlSecretValue456", "JsonPemBodyAAAA", "JsonSecretValue123",
+		"IdRsaBodyAAAA", "TfvarsSecretValue123", "KubeTokenValue123456", "TomlSecretValue123", "PropsSecretValue123",
+		"RG9ja2VyQXV0aFZhbHVlMTIz", "S3ViZURhdGFWYWx1ZTEyMw", "UrlPassValue123"}
+	leaks := func(text string) []string {
+		var hit []string
+		for _, sec := range secrets {
+			if strings.Contains(text, sec) {
+				hit = append(hit, sec)
+			}
+		}
+		return hit
+	}
+
+	// Graph metadata (search signatures, parser signatures) must not carry
+	// the values either.
+	var ids []string
+	for _, n := range g.AllNodes() {
+		require.Empty(t, leaks(n.ID+"|"+n.Name+"|"+toString(n.Meta)), "node %s metadata", n.ID)
+		if !strings.HasSuffix(n.FilePath, ".go") {
+			ids = append(ids, n.ID)
+		}
+	}
+
+	ctx := WithSessionCWD(context.Background(), dir)
+	call := func(name string, args map[string]any) string {
+		tool := srv.MCPServer().GetTool(name)
+		require.NotNil(t, tool, name)
+		res, err := tool.Handler(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Name: name, Arguments: args}})
+		require.NoError(t, err)
+		var sb strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(mcplib.TextContent); ok {
+				sb.WriteString(tc.Text)
+			}
+		}
+		return sb.String()
+	}
+	check := func(label, name string, args map[string]any) {
+		t.Helper()
+		require.Empty(t, leaks(call(name, args)), label)
+	}
+	for p := range files {
+		check("read_file "+p, "read_file", map[string]any{"path": p})
+		check("get_file_summary "+p, "get_file_summary", map[string]any{"path": p})
+	}
+	for _, q := range []string{"SecretValue", "password", "PRIVATE KEY", "token"} {
+		check("search_text "+q, "search_text", map[string]any{"query": q})
+		check("search_text regex "+q, "search_text", map[string]any{"query": q + ".*", "regex": true})
+		check("search_symbols "+q, "search_symbols", map[string]any{"query": q, "assist": "off"})
+	}
+	for _, id := range ids {
+		check("get_symbol_source "+id, "get_symbol_source", map[string]any{"id": id})
+		check("find_usages "+id, "find_usages", map[string]any{"id": id})
+		check("suggest_pattern "+id, "suggest_pattern", map[string]any{"id": id})
+	}
+	check("batch_symbols", "batch_symbols", map[string]any{"ids": strings.Join(ids, ","), "include_source": true})
+	check("diff_context", "diff_context", map[string]any{"include_source": true})
+	check("prefetch_context", "prefetch_context", map[string]any{"task": "change db password", "include_source": true})
+	for _, id := range ids {
+		if n := g.GetNode(id); n != nil {
+			require.Empty(t, leaks(extractBodyForVerify(ctx, srv, n)), "search-assist verify body for %s", id)
+		}
+	}
+	// get_artifact serves a declared artifact's bytes through the same sink.
+	require.Empty(t, leaks(srv.redactForRead("", "deploy/secret.yaml", files["deploy/secret.yaml"])))
+}
+
+func toString(m map[string]any) string {
+	var sb strings.Builder
+	for k, v := range m {
+		sb.WriteString(k)
+		sb.WriteString("=")
+		if s, ok := v.(string); ok {
+			sb.WriteString(s)
+		}
+		sb.WriteString(";")
+	}
+	return sb.String()
+}

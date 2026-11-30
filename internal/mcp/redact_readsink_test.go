@@ -31,10 +31,15 @@ func TestHandleReadFile_Redact(t *testing.T) {
 		t.Errorf("allow_secrets should serve verbatim: did=%v out=%q", did, raw)
 	}
 
-	// A non-config-leaf file (source code) is never redacted.
-	const code = "apiKey := \"ghp_0123456789abcdefghijklmnopqrstuvwxyz\"\n"
+	// Source code keeps credential-named literals (config redaction is for
+	// config files) but has high-precision token shapes withheld.
+	const code = "apiKey := \"hunter2hunter2hunter\"\n"
 	if got, did := s.maybeRedactConfigLeaf("go", "main.go", false, code); did || got != code {
-		t.Errorf("source code should not be redacted: did=%v", did)
+		t.Errorf("source code without a credential shape should not be redacted: did=%v", did)
+	}
+	const token = "apiKey := \"ghp_0123456789abcdefghijklmnopqrstuvwxyz\"\n"
+	if got, did := s.maybeRedactConfigLeaf("go", "main.go", false, token); !did || strings.Contains(got, "ghp_0123") {
+		t.Errorf("a GitHub token in source must be withheld: did=%v out=%q", did, got)
 	}
 }
 

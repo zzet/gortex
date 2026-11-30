@@ -546,7 +546,8 @@ func extractBodyForVerify(ctx context.Context, s *Server, n *graph.Node) string 
 	if err != nil {
 		return ""
 	}
-	return truncateBody(source, verifyBodyMaxLines, verifyBodyMaxChars)
+	// The body is sent to the configured LLM: withhold secrets first.
+	return truncateBody(s.redactNodeForRead(n, source), verifyBodyMaxLines, verifyBodyMaxChars)
 }
 
 // truncateBody keeps the first maxLines non-blank lines, then

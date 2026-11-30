@@ -1,0 +1,128 @@
+package secretredact
+
+import (
+	"strings"
+	"testing"
+)
+
+// TestConfigLeafRedactsCredentialForms covers the credential formats a config
+// file read must withhold: provider token shapes, key blocks, tool credential
+// files, connection strings, header values, extended key vocabulary, values
+// spread over following lines, quoting forms, and placeholder look-alikes.
+func TestConfigLeafRedactsCredentialForms(t *testing.T) {
+	cases := []struct{ name, path, body, secret string }{
+		{"stripe sk_live", ".env", "STRIPE=sk_live_51H8abcdEFGHijklMNOPqrstuv\n", "sk_live_51H8abcdEFGHijklMNOPqrstuv"},
+		{"stripe rk_live", ".env", "STRIPE_R=rk_live_51H8abcdEFGHijklMNOPqrstuv\n", "rk_live_51H8"},
+		{"slack webhook", "c.yaml", "hook: https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX\n", "XXXXXXXXXXXXXXXXXXXXXXXX"},
+		{"slack xoxe", ".env", "S=xoxe-1-abcdefghijklmnop\n", "xoxe-1-abcdefghijklmnop"},
+		{"gitlab pat", ".env", "GL=glpat-abcdefghij0123456789\n", "glpat-abcdefghij0123456789"},
+		{"npm token value", ".env", "N=npm_abcdefghijklmnopqrstuvwxyz0123456789\n", "npm_abcdefghij"},
+		{"sendgrid", ".env", "SG=SG.abcdefghijklmnopqrstuv.abcdefghijklmnopqrstuvwxyz0123456789abcdefg\n", "SG.abcdefghij"},
+		{"pgp block", "k.asc", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nPgpBodyAAAA\n-----END PGP PRIVATE KEY BLOCK-----\n", "PgpBodyAAAA"},
+		{"bare key file no armor", "tls/server.key", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n", "MIIEvQIBADANBg"},
+		{"id_rsa unarmored", "home/.ssh/id_ed25519", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n", "b3BlbnNzaC1rZXkt"},
+		{"putty ppk", "id.ppk", "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 1\nAAAAPuttyBodyAAAA\nPrivate-MAC: ab\n", "AAAAPuttyBodyAAAA"},
+		{"docker auth", "config.yaml", "auths:\n  ghcr.io:\n    auth: RG9ja2VyQXV0aFZhbHVlMTIz\n", "RG9ja2VyQXV0aFZhbHVlMTIz"},
+		{"kube client-key-data", "kube.yaml", "users:\n- user:\n    client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVk\n", "LS0tLS1CRUdJTiBSU0Eg"},
+		{"k8s secret data", "secret.yaml", "kind: Secret\ndata:\n  db: c3VwZXJzZWNyZXR2YWx1ZQ==\nstringData:\n  conn: plain-text-value-123\n", "c3VwZXJzZWNyZXR2YWx1ZQ"},
+		{"k8s secret stringData", "secret.yaml", "kind: Secret\nstringData:\n  conn: plain-text-value-123\n", "plain-text-value-123"},
+		{"basic auth header", "c.yaml", "headers:\n  Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==\n", "dXNlcjpwYXNzd29yZDEyMw"},
+		{"passphrase", ".env", "SSH_PASSPHRASE=CorrectHorseBattery\n", "CorrectHorseBattery"},
+		{"pwd", ".env", "DB_PWD=CorrectHorseBattery\n", "CorrectHorseBattery"},
+		{"auth", ".env", "REDIS_AUTH=CorrectHorseBattery\n", "CorrectHorseBattery"},
+		{"credentials", ".env", "GOOGLE_CREDENTIALS=CorrectHorseBattery\n", "CorrectHorseBattery"},
+		{"master key", ".env", "RAILS_MASTER_KEY=0123456789abcdef0123456789abcdef\n", "0123456789abcdef0123456789abcdef"},
+		{"hmac key", ".env", "HMAC_KEY=0123456789abcdef0123456789abcdef\n", "0123456789abcdef0123456789abcdef"},
+		{"client key", ".env", "CLIENT_KEY=0123456789abcdef0123456789abcdef\n", "0123456789abcdef0123456789abcdef"},
+		{"dsn key userinfo", ".env", "SENTRY_DSN=https://0123456789abcdef0123456789abcdef@o1.ingest.sentry.io/1\n", "0123456789abcdef0123456789abcdef"},
+		{"azure conn string", ".env", "AZURE_STORAGE=DefaultEndpointsProtocol=https;AccountName=x;AccountKey=AzureKeyValue1234567890==;EndpointSuffix=core.windows.net\n", "AzureKeyValue1234567890"},
+		{"yaml next-line value", "c.yaml", "password:\n  NextLineSecret123\n", "NextLineSecret123"},
+		{"yaml block scalar", "c.yaml", "password: |\n  BlockScalarSecret123\n", "BlockScalarSecret123"},
+		{"yaml list under credential", "c.yaml", "token:\n  - ListTokenSecret123\n", "ListTokenSecret123"},
+		{"value with spaces", ".env", "DB_PASSWORD=correct horse battery staple\n", "battery staple"},
+		{"json multi-line", "c.json", "{\"password\":\n  \"JsonNextLine123\"}\n", "JsonNextLine123"},
+		{"placeholder-prefixed real", ".env", "DB_PASSWORD=example-But-Real-Pass-123\n", "example-But-Real-Pass-123"},
+		{"your- prefixed real", ".env", "API_TOKEN=your-company-prod-token-8472\n", "your-company-prod-token-8472"},
+		{"angle-prefixed", ".env", "DB_PASSWORD=<Tr0ub4dor&3>\n", "Tr0ub4dor"},
+		{"htpasswd", ".htpasswd", "admin:$apr1$abcdefgh$ijklmnopqrstuvwxyz0123\n", "$apr1$abcdefgh"},
+		{"pgpass", ".pgpass", "db.example.com:5432:app:appuser:PgPassSecret123\n", "PgPassSecret123"},
+		{"netrc multiline", ".netrc", "machine github.com\n  login u\n  password\n  NetrcSecret456\n", "NetrcSecret456"},
+		{"url short pass", ".env", "DATABASE_URL=postgres://u:ab12@db/x\n", "ab12@"},
+		{"url pass with slash", ".env", "DATABASE_URL=postgres://u:ab/cdefgh12@db/x\n", "cdefgh12"},
+		{"tfstate", "terraform.tfstate", "{\"outputs\":{\"db_password\":{\"value\":\"TfStateSecret123\",\"sensitive\":true}}}", "TfStateSecret123"},
+		{"toml triple", "c.toml", "password = \"\"\"TomlTriple123\"\"\"\n", "TomlTriple123"},
+		{"backslash-escaped quote", "c.yaml", "password: \"abc\\\"EscSecret123\"\n", "EscSecret123"},
+		{"value with apostrophe", "c.yaml", "password: \"it's-ApoSecret123\"\n", "ApoSecret123"},
+		{"value with comma", ".env", "DB_PASSWORD=abc,CommaSecret123\n", "CommaSecret123"},
+		{"value with paren", ".env", "DB_PASSWORD=abc)ParenSecret123\n", "ParenSecret123"},
+		{"hcl tfvars", "terraform.tfvars", "db_password = \"TfvarsSecretValue123\"\n", "TfvarsSecretValue123"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, hits := ConfigLeaf(c.path, c.body)
+			if hits == 0 || strings.Contains(out, c.secret) {
+				t.Fatalf("secret %q survived: hits=%d out=%q", c.secret, hits, out)
+			}
+		})
+	}
+}
+
+// TestConfigLeafKeepsNonSecrets pins the false-positive side of the extended
+// vocabulary and the placeholder rules.
+func TestConfigLeafKeepsNonSecrets(t *testing.T) {
+	for _, body := range []string{
+		"AUTH_PROVIDER=google-workspace\n",
+		"auth_mode=oauth2-pkce\n",
+		"PWD=/home/user/project\n",
+		"monkey = banana-split\n",
+		"keyboard_layout = us-intl\n",
+		"KEY_ID=key-identifier-01\n",
+		"primary_key = user_uuid_col\n",
+		"sort_key=created_at_desc\n",
+		"foreign_key: users.id_column\n",
+		"client_key_path=/etc/ssl/client.key\n",
+		"remote = ssh://git@github.com/o/r.git\n",
+		"homepage = https://user@example.com/\n",
+		"DB_PASSWORD=your-password-here\n",
+		"API_TOKEN=<your api token>\n",
+		"SECRET_KEY=CHANGEME\n",
+		"password:\n  # set via env\n",
+		"secrets:\n  - name: db\n    key: password\n",
+		"kind: ConfigMap\ndata:\n  color: blue-green-teal\n",
+	} {
+		if out, hits := ConfigLeaf("c.yaml", body); hits != 0 || out != body {
+			t.Errorf("non-secret was redacted: %q -> %q", body, out)
+		}
+	}
+}
+
+func TestIsSecretNamedPath(t *testing.T) {
+	for _, p := range []string{
+		"id_rsa", "home/.ssh/id_ed25519", "home/.ssh/id_dsa", "k.ppk", "key.asc", "prod.tfvars", "terraform.tfstate",
+		"terraform.tfstate.backup", "home/.kube/config", "deploy/kube/config", "kubeconfig", ".htpasswd", ".pgpass", ".my.cnf", "home/.aws/config",
+		"home/.aws/credentials", ".vault-token", ".terraformrc", ".dockercfg", "home/.docker/config.json", "settings.xml",
+		"nuget.config", "appsettings.Production.json", "client_secret_123.apps.googleusercontent.com.json",
+		"gcp-service-account.json",
+	} {
+		if !IsConfigLeafPath(p) {
+			t.Errorf("IsConfigLeafPath(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go"} {
+		if IsConfigLeafPath(p) {
+			t.Errorf("IsConfigLeafPath(%q) = true, want false", p)
+		}
+	}
+}
+
+// TestValuesIsHighPrecisionOnly: the always-on value patterns do not touch
+// ordinary source.
+func TestValuesIsHighPrecisionOnly(t *testing.T) {
+	src := "func f() string {\n\tpassword := getPassword()\n\treturn \"postgres://u:p@localhost/db\"\n}\n"
+	if out, hits := Values(src); hits != 0 || out != src {
+		t.Fatalf("source was redacted: %q", out)
+	}
+	if _, hits := Values("key := \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\""); hits == 0 {
+		t.Fatal("a GitHub token in source must be withheld")
+	}
+}

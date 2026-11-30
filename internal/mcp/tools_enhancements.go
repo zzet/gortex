@@ -654,7 +654,7 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 			if n.StartLine > 0 && n.EndLine > 0 {
 				if absPath, err := s.resolveNodePath(ctx, n); err == nil {
 					if source, _, _, err := readLines(absPath, n.StartLine, n.EndLine, 0); err == nil {
-						candidates[i].Source = source
+						candidates[i].Source = s.redactNodeForRead(n, source)
 					}
 				}
 			}
@@ -3142,7 +3142,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if node.StartLine > 0 && node.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
 				if source, _, _, readErr := readLines(absPath, node.StartLine, node.EndLine, 0); readErr == nil {
-					info.Source = source
+					info.Source = s.redactNodeForRead(node, source)
 				}
 			}
 		}

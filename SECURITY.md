@@ -239,6 +239,30 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
   with `--config` are trusted as yours — pass `--config` only for a file you
   wrote.
 
+### Secrets in served content
+
+- **What is withheld.** The tools that serve file content to an agent —
+  `read_file`, `get_symbol_source`, `batch_symbols`, `smart_context`,
+  `suggest_pattern`, `diff_context`, `prefetch_context`, `search_text` and
+  `search_symbols` content matches, `get_artifact`, and the source the
+  search-assist verifier sends to an LLM — withhold credential values from
+  config files: `.env` variants, YAML / TOML / INI / properties / HCL, and
+  files named like credential stores (key material, `.npmrc`, `.netrc`,
+  `.pgpass`, `.htpasswd`, docker / kube / aws / vault / terraform config and
+  state, cloud-credential JSON). Values under credential-named keys, URL
+  passwords, a Kubernetes Secret's data, and values on the lines after a
+  credential key are replaced with `«redacted»`. From every other file,
+  high-precision credential shapes (private-key blocks, provider tokens such as
+  AWS, GitHub, GitLab, Slack, Stripe, npm, SendGrid, JWTs) are withheld. The
+  values stored as search signatures for config-file symbols are redacted when
+  indexed, so file summaries, usages and exports do not carry them either.
+- **What is not.** Redaction is pattern-based: a secret with no recognisable
+  key name or shape in a file that is not a config file is served as-is. Pass
+  `allow_secrets: true` on `read_file` / `get_symbol_source` when you need the
+  real value; `mcp.redact_config_secrets: false` in your operator config turns
+  config redaction off. Review comment bodies posted to a forge go through the
+  same redactor before any request is sent.
+
 ### Data at rest
 
 - The graph, along with session notes and development memories, is persisted
