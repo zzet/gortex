@@ -465,7 +465,29 @@ func pathContainedIn(abs, root string) bool {
 // target, or a control client with no known roots, is left to the normal read
 // path — there is nothing to leak.
 func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) error {
-	return s.guardResolvedPathWithinRepo(ctx, absPath, guardRealPath(absPath))
+	roots := s.guardRepoRoots(ctx)
+	if err := refuseUnrootedNetworkPath(roots, absPath); err != nil {
+		return err
+	}
+	return s.guardResolvedPathWithinRoots(ctx, roots, absPath, guardRealPath(absPath))
+}
+
+// refuseUnrootedNetworkPath refuses, without touching the filesystem, a
+// Windows UNC or device path that is not lexically inside an indexed root:
+// resolving it would make an outbound connection (and send the daemon
+// user's credentials) to whatever server it names. A repository that itself
+// lives on a share keeps working, since its own paths are under its root.
+func refuseUnrootedNetworkPath(roots []string, absPath string) error {
+	if len(roots) == 0 || !pathguard.IsNetworkOrDevicePath(absPath) {
+		return nil
+	}
+	clean := filepath.Clean(absPath)
+	for _, root := range roots {
+		if pathContainedIn(clean, root) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q is a network or device path outside every indexed repository root", errPathEscape, absPath)
 }
 
 // symlinkGuardForRequest is guardSymlinkWithinRepo for a caller that checks
@@ -474,6 +496,9 @@ func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) err
 func (s *Server) symlinkGuardForRequest(ctx context.Context) func(absPath string) error {
 	roots := s.guardRepoRoots(ctx)
 	return func(absPath string) error {
+		if err := refuseUnrootedNetworkPath(roots, absPath); err != nil {
+			return err
+		}
 		return s.guardResolvedPathWithinRoots(ctx, roots, absPath, guardRealPath(absPath))
 	}
 }
@@ -551,7 +576,9 @@ func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []strin
 	if _, routed, err := s.routedCheckoutForPath(ctx, real); err == nil && routed {
 		return nil
 	}
-	return fmt.Errorf("%w: %q resolves to %q, outside every indexed repository root", errPathEscape, requestedPath, real)
+	// The resolved target is deliberately not echoed: naming it would let a
+	// caller read link targets anywhere on the host one refusal at a time.
+	return fmt.Errorf("%w: %q resolves outside every indexed repository root", errPathEscape, requestedPath)
 }
 
 // resolveNearestExistingAncestor symlink-resolves the longest existing prefix

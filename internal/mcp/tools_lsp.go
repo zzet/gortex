@@ -72,6 +72,11 @@ func (s *Server) lspEnrichmentTarget(
 	if err != nil {
 		return "", nil, nil
 	}
+	// Opening the document hands its bytes to the language server; a file
+	// that now resolves outside the indexed roots is not opened.
+	if s.guardSymlinkWithinRepo(ctx, absPath) != nil {
+		return "", nil, nil
+	}
 	root, err := s.workspaceRootFor(absPath)
 	if err != nil {
 		return "", nil, nil
@@ -275,6 +280,11 @@ func (s *Server) handleGetDiagnostics(ctx context.Context, req mcp.CallToolReque
 	wait := req.GetBool("wait", false)
 	timeoutMs := req.GetInt("timeout_ms", 5000)
 
+	// Opening the document sends its full text to the language server, so
+	// an agent's path is confined like the write tools' (guardCallerPath).
+	if err := s.guardCallerPath(ctx, path); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	provider, absPath, err := s.lspProviderForPath(path)
 	if err != nil {
 		return s.lspNoProviderResult(path, err), nil
@@ -309,6 +319,11 @@ func (s *Server) handleGetCodeActions(ctx context.Context, req mcp.CallToolReque
 	rng := rangeFromRequest(req)
 	only := splitCSV(req.GetString("only", ""))
 
+	// Opening the document sends its full text to the language server, so
+	// an agent's path is confined like the write tools' (guardCallerPath).
+	if err := s.guardCallerPath(ctx, path); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	provider, absPath, err := s.lspProviderForPath(path)
 	if err != nil {
 		return s.lspNoProviderResult(path, err), nil

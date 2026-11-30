@@ -288,6 +288,10 @@ func TestGraphReadHandlersRefuseFileSwappedForOutsideSymlink(t *testing.T) {
 			res := tc.run(t, f)
 			require.NotContains(t, toolText(res), swapCanary,
 				"%s served bytes from outside the repository", tc.name)
+			realOutside, err := filepath.EvalSymlinks(f.outside)
+			require.NoError(t, err)
+			require.NotContains(t, toolText(res), realOutside,
+				"%s named the link's target outside the repository", tc.name)
 			outside, err := os.ReadFile(f.outside)
 			require.NoError(t, err)
 			require.Equal(t, swapOutsideSource, string(outside), "%s modified the file outside the repository", tc.name)

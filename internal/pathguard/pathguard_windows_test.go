@@ -279,3 +279,18 @@ func TestLinkDestination(t *testing.T) {
 		})
 	}
 }
+
+func TestIsNetworkOrDevicePath(t *testing.T) {
+	for path, want := range map[string]bool{
+		`\\server\share\x.go`: true,
+		`//server/share/x.go`: true,
+		`\\?\C:\repo\x.go`:    true,
+		`\\.\pipe\name`:       true,
+		`C:\repo\x.go`:        false,
+		`repo\x.go`:           false,
+	} {
+		if got := IsNetworkOrDevicePath(path); got != want {
+			t.Errorf("IsNetworkOrDevicePath(%q) = %v, want %v", path, got, want)
+		}
+	}
+}

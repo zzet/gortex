@@ -9,6 +9,15 @@ import (
 	"strings"
 )
 
+// IsNetworkOrDevicePath reports whether path names a UNC share
+// (\\server\share, also spelled //server/share) or the device and
+// extended-length namespaces (\\.\, \\?\). Resolving such a path can open
+// an outbound network connection, so a confinement check refuses one it has
+// no root for before touching the filesystem.
+func IsNetworkOrDevicePath(path string) bool {
+	return strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//")
+}
+
 // maxLinkHops bounds link expansion. mklink accepts a junction cycle, so
 // resolving one would otherwise never end.
 const maxLinkHops = 255
