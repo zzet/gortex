@@ -45,19 +45,27 @@ A tracked root is also the file-access boundary for every path-taking tool (see
   of these roots is refused the same way. `gortex track --force <path>`
   tracks it anyway and records `allow_broad_root: true` on the entry, which
   later daemon starts honour. No other directory is refused here. The same
-  rule stops `gortex init` (override: `--force`) and the embedded
+  rule stops `gortex init` (override: `--force`, which records the same
+  `allow_broad_root` opt-in) and the embedded
   `gortex mcp` index from starting in such a directory, and keeps a session
   opened there from binding to the repositories below it.
 - **Agent sessions** (`track_repository` /
   `workspace_admin(operation:"track")` over MCP): only the root of a real git
-  work tree, and never the filesystem or a drive root, your home directory,
-  any ancestor of it (repository or not), a hidden directory under home such
-  as `~/.config` or `~/.ssh` (or anything inside one), or a system or tool
-  tree such as `/etc`, `/usr` or `/opt/homebrew`. `force` is refused. The
-  refusal names the `gortex track <path>` command to run from a terminal.
-  Re-tracking a root that is already tracked or configured skips the
-  work-tree and hidden/system-tree checks, since it adds nothing to the
-  boundary.
+  work tree, and never the filesystem or a drive root or your home directory.
+  Also refused: any ancestor of home (repository or not), a hidden directory
+  under home such as `~/.config` or `~/.ssh` (or anything inside one, except a
+  registered linked worktree of an ordinary repository, which is where agent
+  tools such as Cursor and Codex keep theirs), and a system or tool tree such
+  as `/etc`, `/usr/bin`, `/var/lib` or `/opt/homebrew`. A path in a non-hidden
+  part of home — `/root/project` in a container, a Silverblue
+  `/var/home/<user>` — or under the OS temp directory is not a system tree,
+  and neither are `/usr/src`, `/usr/local/src`, `/var/www` or `/opt/<app>`.
+  The git work tree containing the session's own working directory is exempt
+  from the ancestor, hidden and system rules, so an agent started inside
+  `~/.config/nvim` or in a devcontainer workspace that contains `HOME` can
+  track it. Re-tracking a root that is already tracked or configured is
+  exempt the same way. `force` is refused. The refusal names the
+  `gortex track <path>` command to run from a terminal.
 
 ## Tracking and temporary outages
 

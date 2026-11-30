@@ -123,16 +123,26 @@ presence of one:
     itself a repository;
   - anything that is, or lies inside, a hidden directory directly under your
     home directory (`~/.config`, `~/.ssh`, `~/.oh-my-zsh`,
-    `~/.password-store`, ...);
-  - anything inside a system or tool tree (`/etc`, `/usr`, `/var`, `/opt`,
-    `/System`, `/Library`, the Homebrew prefixes, `%ProgramFiles%`,
-    `%WINDIR%`, ...).
+    `~/.password-store`, ...), except a registered linked worktree of a
+    repository outside those directories (agent tools keep these under
+    `~/.cursor/worktrees`, `~/.codex/worktrees`, ...);
+  - anything inside a system or tool tree (`/etc`, `/bin`, `/usr/bin`,
+    `/usr/lib`, `/usr/share`, `/var/lib`, `/var/log`, `/System`, `/Library`,
+    the Homebrew prefixes, `%ProgramFiles%`, `%WINDIR%`, ...), unless it lies
+    in a non-hidden part of your home directory (so `/root/<project>` or a
+    `/var/home/<user>` home still works) or under the OS temp directory.
+    Project locations such as `/usr/src`, `/usr/local/src`, `/var/www` and
+    `/opt/<app>` are not system trees.
 
   Paths are compared by filesystem identity as well as by spelling, so a
   symlink, a macOS firmlink (`/System/Volumes/Data/...`) or a bind mount of one
-  of these locations is refused like the location itself. Re-tracking a root
-  you already track or configured skips the work-tree, hidden-directory and
-  system-tree checks, since it adds nothing to the boundary.
+  of these locations is refused like the location itself; the home and temp
+  allowances are decided on the symlink-resolved path, so a link from either
+  into `/etc` is still `/etc`. Two exemptions lift the ancestor, hidden and
+  system rules (never the home / filesystem-root one): the git work tree that
+  contains the session's own working directory — the harness chose it, not
+  the model — and a root you already track or configured, which adds nothing
+  to the boundary.
   What remains: **an agent session can still track any other git repository
   the daemon's user can read**, which puts that repository inside the
   boundary for every session — cross-repository work depends on it. The
