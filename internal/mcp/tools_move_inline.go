@@ -18,6 +18,7 @@ import (
 	"golang.org/x/tools/go/ast/astutil"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // registerMoveInlineTools registers the move_symbol and inline_symbol
@@ -502,6 +503,12 @@ func (s *Server) writeMoveFile(ctx context.Context, tool, absPath string, conten
 	perm := os.FileMode(0o644)
 	if info, err := os.Stat(absPath); err == nil {
 		perm = info.Mode().Perm()
+	}
+	// Create the parent only for a path the caller already holds, so the
+	// directory is subject to the same admission (and Git metadata refusal)
+	// as the file written into it.
+	if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
+		return nil, fmt.Errorf("%w: source path is not held for mutation", errMutationNotApplied)
 	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 		return nil, fmt.Errorf("could not create parent dir for %s: %w", absPath, err)

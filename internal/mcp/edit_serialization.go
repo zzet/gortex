@@ -210,6 +210,12 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 	for _, path := range paths {
 		// Admission applies to every spelling, even when two names resolve
 		// to the same lock. A denied alias must never disappear in dedupe.
+		// Every source mutation is admitted here (commitFileMutation refuses
+		// an unadmitted path), which makes this the choke point for the Git
+		// metadata refusal as well.
+		if err := guardGitMetadataMutation(ctx, path); err != nil {
+			return ctx, nil, err
+		}
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
 			return ctx, nil, err
 		}

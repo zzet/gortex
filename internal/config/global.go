@@ -99,6 +99,9 @@ type GlobalConfig struct {
 	// in the user config rather than a repo's .gortex.yaml: checked-in content
 	// must not be able to authorize extra in-process servers on the machine.
 	MCP GlobalMCPConfig `mapstructure:"mcp" yaml:"mcp,omitempty"`
+	// Review holds the user-level review settings that a repository's own
+	// config may not set: today only review.post.allow_public.
+	Review GlobalReviewConfig `mapstructure:"review" yaml:"review,omitempty"`
 
 	// Agents carries policy for the agent files Gortex generates.
 	Agents AgentsConfig `mapstructure:"agents" yaml:"agents,omitempty"`
@@ -214,13 +217,24 @@ func (gc *GlobalConfig) MergeEmbeddingInto(local EmbeddingConfig) EmbeddingConfi
 	return local
 }
 
+// GlobalReviewConfig is the review block of ~/.gortex/config.yaml.
+type GlobalReviewConfig struct {
+	Post GlobalReviewPostConfig `mapstructure:"post" yaml:"post,omitempty"`
+}
+
+// GlobalReviewPostConfig carries review.post.allow_public: posting review
+// comments to public / fork pull requests.
+type GlobalReviewPostConfig struct {
+	AllowPublic bool `mapstructure:"allow_public" yaml:"allow_public,omitempty"`
+}
+
 // knownGlobalTopLevelKeys is the set of top-level keys LoadGlobal understands.
 // Anything else in ~/.gortex/config.yaml is silently dropped by yaml.Unmarshal,
 // so UnknownGlobalKeys surfaces it for a startup warning.
 var knownGlobalTopLevelKeys = map[string]bool{
 	"projects": true, "repos": true, "active_project": true,
 	"exclude": true, "llm": true, "embedding": true, "mcp": true,
-	"daemon": true,
+	"daemon": true, "review": true,
 }
 
 // UnknownGlobalKeys returns the top-level keys present in the global config file

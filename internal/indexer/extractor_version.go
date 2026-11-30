@@ -49,6 +49,16 @@ var extractorVersions = map[string]int{
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"javascript": 3,                                      // directly named exports and lexically shadowed bare calls carry binding evidence
 	"typescript": 4,                                      // same binding evidence as JavaScript
+	// Config files: node metadata (signatures, search signatures) now has
+	// credential values redacted at extraction, so stores re-extract them
+	// once on upgrade instead of keeping the old, unredacted signatures.
+	"yaml":       2,
+	"toml":       2,
+	"json":       2,
+	"hcl":        2,
+	"properties": 2,
+	"ini":        2,
+	"dotenv":     2,
 }
 
 // extractorSaltExtLang maps a lower-case file extension to the language
@@ -101,6 +111,19 @@ var extractorSaltExtLang = map[string]string{
 	".bash":   "bash",
 	".jl":     "julia",
 	".sql":    "sql",
+	// Config formats, so a redaction-policy bump re-extracts only them.
+	".yaml":       "yaml",
+	".yml":        "yaml",
+	".toml":       "toml",
+	".json":       "json",
+	".json5":      "json",
+	".jsonc":      "json",
+	".tf":         "hcl",
+	".tfvars":     "hcl",
+	".hcl":        "hcl",
+	".properties": "properties",
+	".ini":        "ini",
+	".env":        "dotenv",
 }
 
 // ExtractorLangForFile returns the extractor-staleness language key for a

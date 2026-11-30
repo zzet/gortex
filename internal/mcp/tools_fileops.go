@@ -1012,7 +1012,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError("edit cancelled while waiting for exclusive file access: " + lockErr.Error()), nil
+		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
 	}
 	defer releaseMutation()
 
@@ -1211,7 +1211,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError("write cancelled while waiting for exclusive file access: " + lockErr.Error()), nil
+		return mcp.NewToolResultError(mutationLockError("write", lockErr)), nil
 	}
 	defer releaseMutation()
 
@@ -1923,7 +1923,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// now allowed through, which is correct: the digest describes disk, and the
 	// overlay bytes are still redacted in the response.
 	if physicalEvidenceRequested && !allowSecrets {
-		if _, wouldRedact := s.maybeRedactConfigLeaf(language, relPath, false, string(diskContent)); wouldRedact {
+		if s.configLeafWouldRedact(language, relPath, string(diskContent)) {
 			return mcp.NewToolResultError("physical_evidence for redacted content requires allow_secrets=true"), nil
 		}
 	}
@@ -2043,8 +2043,11 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 			fmt.Sprintf("returned lines %d-%d of %d; the rest of the file was not included (offset/limit window)", winStart, winEnd, winTotal)))
 	}
 	if secretsRedacted {
-		omissions = append(omissions, omission("secrets_withheld",
-			"secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"))
+		detail := "secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"
+		if !isConfigLeafContent(language, relPath, string(diskContent)) {
+			detail = "credential-shaped values (private keys, provider tokens) in this file were withheld; pass allow_secrets:true to read them"
+		}
+		omissions = append(omissions, omission("secrets_withheld", detail))
 	}
 	if len(omissions) > 0 {
 		result["omissions"] = omissions

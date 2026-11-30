@@ -235,6 +235,9 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 				plan.err = "old_string and new_string are identical"
 			default:
 				absPath, relPath, err := s.resolveFilePath(ctx, edit.Path)
+				if err == nil {
+					err = guardGitMetadataMutation(ctx, absPath)
+				}
 				if err != nil {
 					plan.err = err.Error()
 				} else {
@@ -253,11 +256,17 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 				plan.err = "expected_sha256 must be exactly 64 hexadecimal characters"
 			default:
 				sourcePath, sourceRel, err := s.resolveFilePath(ctx, edit.SourcePath)
+				if err == nil {
+					err = guardGitMetadataMutation(ctx, sourcePath)
+				}
 				if err != nil {
 					plan.err = err.Error()
 					break
 				}
 				destinationPath, destinationRel, err := s.resolveFilePath(ctx, edit.DestinationPath)
+				if err == nil {
+					err = guardGitMetadataMutation(ctx, destinationPath)
+				}
 				if err != nil {
 					plan.err = err.Error()
 					break
@@ -279,6 +288,9 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 				plan.err = "expected_sha256 must be exactly 64 hexadecimal characters"
 			default:
 				absPath, relPath, err := s.resolveFilePath(ctx, edit.Path)
+				if err == nil {
+					err = guardGitMetadataMutation(ctx, absPath)
+				}
 				if err != nil {
 					plan.err = err.Error()
 				} else {
@@ -1113,7 +1125,7 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 	}
 	ctx, release, lockErr := acquireMutationPaths(ctx, paths)
 	if lockErr != nil {
-		receipt.Results = batchFailureResults(plans, 0, "edit cancelled while waiting for exclusive file access: "+lockErr.Error())
+		receipt.Results = batchFailureResults(plans, 0, mutationLockError("edit", lockErr))
 		receipt.Summary = batchSummary(receipt.Results)
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", receipt.Results[0].Error), nil
 	}

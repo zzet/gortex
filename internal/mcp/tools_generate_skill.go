@@ -136,6 +136,17 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 		}
 		absOutputDir = resolved
 	}
+	if gerr := guardGitMetadataMutation(ctx, absOutputDir); gerr != nil {
+		return mcp.NewToolResultError(gerr.Error()), nil
+	}
+	// The references/ tree and SKILL.md are written below the checked
+	// directory; a symlinked references/ (or a deeper link) would carry those
+	// writes elsewhere, so each target is checked again before it is written.
+	if !dryRun {
+		if gerr := s.guardAgentOutputFile(ctx, filepath.Join(absOutputDir, "references")); gerr != nil {
+			return mcp.NewToolResultError(gerr.Error()), nil
+		}
+	}
 
 	// Walk the directory once, collecting candidates that pass
 	// every filter. The walk also enforces the cap so the work
@@ -209,10 +220,10 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 			return nil
 		}
 		destPath := filepath.Join(absOutputDir, "references", rel)
-		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-			return fmt.Errorf("mkdir %s: %w", filepath.Dir(destPath), err)
+		if err := s.guardAgentOutputFile(ctx, destPath); err != nil {
+			return err
 		}
-		if err := os.WriteFile(destPath, body, 0o644); err != nil {
+		if err := writeOutputFile(destPath, body); err != nil {
 			return fmt.Errorf("write %s: %w", destPath, err)
 		}
 		return nil
@@ -234,10 +245,10 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 	skillPath := filepath.Join(absOutputDir, "SKILL.md")
 
 	if !dryRun {
-		if err := os.MkdirAll(absOutputDir, 0o755); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("mkdir %s: %v", absOutputDir, err)), nil
+		if err := s.guardAgentOutputFile(ctx, skillPath); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
 		}
-		if err := os.WriteFile(skillPath, []byte(skillBody), 0o644); err != nil {
+		if err := writeOutputFile(skillPath, []byte(skillBody)); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("write SKILL.md: %v", err)), nil
 		}
 	}

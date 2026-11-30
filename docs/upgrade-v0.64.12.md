@@ -57,6 +57,33 @@ or start the daemon with `GORTEX_CONTRACT_LINKED_POLICY=eager`. `throttled`
 runs one linked job at a time instead. See
 [Contract analysis in linked worktrees](multi-repo.md#contract-analysis-in-linked-worktrees).
 
+## Security hardening that changes behaviour
+
+- **Your config is no longer replaced by a repository's.** A `.gortex.yaml` in the
+  directory the daemon or `gortex mcp` starts in no longer replaces your
+  `~/.gortex/.gortex.yaml`: yours is read underneath and wins for the keys a
+  repository may not set. A repository's `index.transforms`,
+  `index.extractor_plugins`, `index.grammars`, `semantic.providers`, `llm:` block
+  and `embedding.provider` / `api_url` / `api_model` are ignored unless the
+  matching `GORTEX_ALLOW_LOCAL_*` variable is set (move an `llm:` block to
+  `~/.gortex/config.yaml`). A repository may still choose its `mcp.tools`
+  preset, mode and allow list and add deny entries, but cannot drop your deny
+  entries or loosen a hard-blocking (`hide`) policy, and may turn
+  `semantic.enabled` off but not on. `mcp.redact_config_secrets` and
+  `review.post.allow_public` come only from your config (`allow_public` is
+  also read from `~/.gortex/config.yaml`). The daemon prints one warning
+  naming anything it ignored.
+- **Agent sessions cannot write Git metadata or tool configuration.** Writes
+  into `.git`, the `core.hooksPath` directory, files named by `include.path`,
+  and root-level agent / editor configuration that runs commands
+  (`.claude/settings.json`, `.mcp.json`, `.vscode/tasks.json`, …) are refused
+  with a message asking the agent to hand the change to you. See
+  [SECURITY.md](../SECURITY.md#file-system-access).
+- **Config files are re-extracted once.** Credential values are now redacted
+  from the signatures stored for config-file symbols. YAML, TOML, JSON, HCL,
+  properties, INI and dotenv files carry a new extractor version, so the first
+  start re-extracts those files (only those) and replaces the old signatures.
+
 ## The store schema upgrade
 
 The first daemon start after upgrading from v0.64.10 (store schema v21) or

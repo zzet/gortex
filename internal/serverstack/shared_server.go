@@ -871,6 +871,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 		ScopeProject:        cfg.ScopeProject,
 		ToolPolicy:          &toolPolicyCfg,
 		ScopeIntentDefaults: &scopeIntentDefaults,
+		RedactConfigSecrets: conf.MCP.RedactConfigSecrets,
+		ReviewAllowPublic:   conf.Review.Post.AllowPublic || (embGlobal != nil && embGlobal.Review.Post.AllowPublic),
 	}}
 
 	eng := query.NewEngine(g)
