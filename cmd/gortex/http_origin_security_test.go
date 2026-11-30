@@ -52,10 +52,10 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 					h = composeDaemonHTTPHandler(http.NotFoundHandler(), api, func() string { return "" }, corsOrigin)
 				case "eval-server":
 					// The handler runEvalServer actually serves.
-					h = newEvalHTTPServer(eval.NewHandler(srv.MCPServer(), g, "test", logger), "127.0.0.1:0", "").Handler
+					h = newEvalHTTPServer(eval.NewHandler(srv.MCPServer(), g, "test", logger), "127.0.0.1:0", "", nil).Handler
 				default:
 					api := server.NewHandler(srv.MCPServer(), g, "test", logger)
-					h = composeMCPServerHandler(api, "", corsOrigin)
+					h = composeMCPServerHandler(api, "", corsOrigin, nil)
 				}
 
 				target := filepath.Join(root, ".git", "hooks", "pre-commit")
@@ -119,7 +119,7 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 					rec := serve(http.MethodGet, "/v1/graph", "", bc)
 					require.Equal(t, http.StatusOK, rec.Code, "GET /v1/graph %s: %s", bc.name, rec.Body.String())
 					require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
-					if surface == "eval-server" {
+					if surface == "eval-server" && bc.fetchMode != "navigate" {
 						rec := serve(http.MethodPost, "/v1/augment", `{"pattern":"main"}`, bc)
 						require.Equal(t, http.StatusOK, rec.Code, "POST /v1/augment %s: %s", bc.name, rec.Body.String())
 					}
@@ -147,19 +147,29 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 // Sec-Fetch-Site metadata a browser attaches. Empty fields mean a local
 // client: loopback Host, no Origin, no fetch metadata.
 type browserContext struct {
-	name, origin, host, fetchSite string
+	name, origin, host, fetchSite, fetchMode, fetchDest string
 }
+
+// hostAbsent as a browserContext host sends no Host at all, as an HTTP/1.0
+// health check does.
+const hostAbsent = "(absent)"
 
 func (bc browserContext) apply(req *http.Request) {
 	req.Host = "127.0.0.1:7411"
-	if bc.host != "" {
+	switch bc.host {
+	case "":
+	case hostAbsent:
+		req.Host = ""
+	default:
 		req.Host = bc.host
 	}
 	if bc.origin != "" {
 		req.Header.Set("Origin", bc.origin)
 	}
-	if bc.fetchSite != "" {
-		req.Header.Set("Sec-Fetch-Site", bc.fetchSite)
+	for k, v := range map[string]string{"Sec-Fetch-Site": bc.fetchSite, "Sec-Fetch-Mode": bc.fetchMode, "Sec-Fetch-Dest": bc.fetchDest} {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 }
 
@@ -181,25 +191,34 @@ var blockedBrowserContexts = []browserContext{
 	{name: "cross-origin", origin: "https://evil.example"},
 	{name: "opaque origin", origin: "null"},
 	{name: "dns rebinding", host: "rebind.attacker.example:7411", fetchSite: "same-origin"},
-	{name: "cross-site no-cors", fetchSite: "cross-site"},
+	{name: "cross-site no-cors", fetchSite: "cross-site", fetchMode: "no-cors", fetchDest: "image"},
 	{name: "same-site no-cors", host: "localhost:7411", fetchSite: "same-site"},
+	{name: "cross-site iframe", fetchSite: "cross-site", fetchMode: "navigate", fetchDest: "iframe"},
 }
 
 // localBrowserContexts are local clients that must keep working: CLI and
-// MCP clients (no fetch metadata) on each loopback spelling, and a user
-// typing the URL into the address bar (Sec-Fetch-Site: none).
+// MCP clients (no fetch metadata) on each loopback spelling, a container
+// reaching the host through Docker's names, an HTTP/1.0 health check with no
+// Host, a user typing the URL into the address bar (Sec-Fetch-Site: none),
+// and a link the user follows to it from another site (a top-level
+// navigation, whose response the linking page cannot read).
 var localBrowserContexts = []browserContext{
 	{name: "127.0.0.1"},
 	{name: "localhost", host: "localhost:7411"},
+	{name: "localhost trailing dot", host: "localhost.:7411"},
 	{name: "ipv6 loopback", host: "[::1]:7411"},
+	{name: "docker host", host: "host.docker.internal:7411"},
+	{name: "docker gateway", host: "gateway.docker.internal:7411"},
+	{name: "no Host", host: hostAbsent},
 	{name: "address bar", fetchSite: "none"},
 	{name: "same-origin page", fetchSite: "same-origin"},
+	{name: "followed link", fetchSite: "cross-site", fetchMode: "navigate", fetchDest: "document"},
 }
 
 func TestHTTPBrowserOriginPolicy(t *testing.T) {
 	const trusted = "https://ui.example"
-	savedOrigins := daemonHTTPAllowedOrigins
-	t.Cleanup(func() { daemonHTTPAllowedOrigins = savedOrigins })
+	savedOrigins, savedHosts := daemonHTTPAllowedOrigins, daemonHTTPAllowedHosts
+	t.Cleanup(func() { daemonHTTPAllowedOrigins, daemonHTTPAllowedHosts = savedOrigins, savedHosts })
 	for _, surface := range []string{"mcp-server", "daemon", "eval-server"} {
 		t.Run(surface, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -207,6 +226,9 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 				origin        string
 				host          string
 				fetchSite     string
+				fetchMode     string
+				fetchDest     string
+				allowedHosts  []string
 				cors          string
 				allowed       []string
 				token         string
@@ -241,12 +263,21 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 				{name: "address bar", fetchSite: "none", want: http.StatusOK},
 				{name: "trusted cross-site", origin: trusted, fetchSite: "cross-site", cors: trusted, allowed: []string{trusted}, want: http.StatusOK},
 				{name: "null allowlist entry does not admit null", origin: "null", cors: "null", allowed: []string{"null"}, want: http.StatusForbidden},
+				{name: "docker host", host: "host.docker.internal:7411", want: http.StatusOK},
+				{name: "localhost trailing dot", host: "localhost.", want: http.StatusOK},
+				{name: "no Host", host: hostAbsent, want: http.StatusOK},
+				{name: "allowed host", host: "box.local:7411", allowedHosts: []string{"box.local"}, want: http.StatusOK},
+				{name: "allowed host is exact", host: "box.local.evil.example:7411", allowedHosts: []string{"box.local"}, want: http.StatusForbidden},
+				{name: "top-level navigation", fetchSite: "cross-site", fetchMode: "navigate", fetchDest: "document", methods: []string{http.MethodGet}, want: http.StatusOK},
+				{name: "cross-site navigation is GET-only", fetchSite: "cross-site", fetchMode: "navigate", fetchDest: "document", methods: []string{http.MethodPost}, want: http.StatusForbidden},
+				{name: "cross-site iframe navigation", fetchSite: "cross-site", fetchMode: "navigate", fetchDest: "iframe", want: http.StatusForbidden},
 			} {
 				if surface == "eval-server" && tc.allowed != nil {
 					continue // eval-server has no trusted-origin allowlist
 				}
 				t.Run(tc.name, func(t *testing.T) {
 					daemonHTTPAllowedOrigins = tc.allowed
+					daemonHTTPAllowedHosts = tc.allowedHosts
 					reached := false
 					inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 						reached = true
@@ -264,10 +295,10 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 					} else if surface == "eval-server" {
 						// The handler runEvalServer serves, with or without
 						// a token. eval-server has no CORS option.
-						h = newEvalHTTPServer(inner, "127.0.0.1:0", tc.token).Handler
+						h = newEvalHTTPServer(inner, "127.0.0.1:0", tc.token, tc.allowedHosts).Handler
 						paths = append(paths, "/v1/augment")
 					} else {
-						h = composeMCPServerHandler(inner, tc.token, tc.cors)
+						h = composeMCPServerHandler(inner, tc.token, tc.cors, tc.allowedHosts)
 					}
 					methods := tc.methods
 					if methods == nil {
@@ -279,7 +310,7 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 								reached = false
 								req := httptest.NewRequest(method, path, nil)
 								req.Header.Set("Content-Type", contentType)
-								browserContext{origin: tc.origin, host: tc.host, fetchSite: tc.fetchSite}.apply(req)
+								browserContext{origin: tc.origin, host: tc.host, fetchSite: tc.fetchSite, fetchMode: tc.fetchMode, fetchDest: tc.fetchDest}.apply(req)
 								req.Header.Set("Authorization", tc.authorization)
 								if method == http.MethodOptions {
 									req.Header.Set("Access-Control-Request-Method", http.MethodPost)
@@ -331,28 +362,45 @@ func TestDaemonCORSDoesNotAuthorizeBrowserOrigin(t *testing.T) {
 	require.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
 }
 
-// An allowlist entry that names no single site is a configuration mistake,
-// not a grant: "*" would mean every page, and "null" is the opaque origin
-// any sandboxed iframe or file:// page can send.
-func TestHTTPBrowserOriginAllowlistValidation(t *testing.T) {
-	for _, bad := range [][]string{{"null"}, {"*"}, {"https://ui.example", " NULL "}} {
-		require.Error(t, validateBrowserOriginAllowlist(bad), "%q", bad)
-	}
-	for _, good := range [][]string{nil, {""}, {"https://ui.example", "http://localhost:3000"}} {
-		require.NoError(t, validateBrowserOriginAllowlist(good), "%q", good)
+// An allowlist entry that names no single site grants nothing: "*" would
+// mean every page, and "null" is the opaque origin any sandboxed iframe or
+// file:// page can send. The guard ignores both; startup warns about each
+// rather than failing, so an existing configuration keeps starting.
+func TestHTTPBrowserOriginAllowlistWarnsOnWildcards(t *testing.T) {
+	for _, tc := range []struct {
+		origins []string
+		ignored []string
+	}{
+		{[]string{"null"}, []string{"null"}},
+		{[]string{"*"}, []string{"*"}},
+		{[]string{"https://ui.example", " NULL "}, []string{"NULL"}},
+		{nil, nil},
+		{[]string{"", "https://ui.example", "http://localhost:3000"}, nil},
+	} {
+		var warned []string
+		warnIgnoredBrowserOrigins("--http-allowed-origin", tc.origins, func(msg string) { warned = append(warned, msg) })
+		require.Len(t, warned, len(tc.ignored), "%q", tc.origins)
+		for i, entry := range tc.ignored {
+			require.Contains(t, warned[i], `"`+entry+`"`)
+			require.Contains(t, warned[i], "--http-allowed-origin")
+		}
 	}
 }
 
-// The daemon's --conversation-host list names the extra Host values (beyond
-// loopback) its token-less listener answers to, for every route.
+// The daemon's --http-allowed-host list, and its older spelling
+// --conversation-host, name the extra Host values (beyond loopback) its
+// token-less listener answers to, for every route. A refusal names the
+// remedies.
 func TestDaemonHTTPAllowedHosts(t *testing.T) {
-	saved := daemonHTTPConversationAllow
+	savedConv, savedHosts := daemonHTTPConversationAllow, daemonHTTPAllowedHosts
 	daemonHTTPConversationAllow = []string{"gortex.internal"}
-	t.Cleanup(func() { daemonHTTPConversationAllow = saved })
+	daemonHTTPAllowedHosts = []string{"devbox.lan"}
+	t.Cleanup(func() { daemonHTTPConversationAllow, daemonHTTPAllowedHosts = savedConv, savedHosts })
 	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	h := composeDaemonHTTPHandler(inner, inner, func() string { return "" }, "")
 	for host, want := range map[string]int{
 		"gortex.internal:7411":         http.StatusOK,
+		"devbox.lan:7411":              http.StatusOK,
 		"127.0.0.1:7411":               http.StatusOK,
 		"rebind.attacker.example:7411": http.StatusForbidden,
 	} {
@@ -362,6 +410,11 @@ func TestDaemonHTTPAllowedHosts(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			require.Equal(t, want, rec.Code, "%s %s", host, path)
+			if want == http.StatusForbidden {
+				for _, remedy := range []string{"localhost", "127.0.0.1", "--http-allowed-host", "auth token"} {
+					require.Contains(t, rec.Body.String(), remedy)
+				}
+			}
 		}
 	}
 }

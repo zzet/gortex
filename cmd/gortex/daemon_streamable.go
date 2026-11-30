@@ -26,8 +26,8 @@ import (
 // clients (the web UI) can reach either surface cross-origin, and the
 // browser Origin guard wraps the whole mux outside CORS, so both surfaces
 // and preflight requests enforce the same explicit allowlist. While no
-// token is configured the same outer guard answers only to a loopback Host
-// or a --conversation-host entry (loopbackHostGuard).
+// token is configured the same outer guard answers only to a local Host or
+// an --http-allowed-host entry (loopbackHostGuard).
 // The /v1 handler is built by the daemon from the same MCP server the
 // streamable surface dispatches into, but it is handed only the mcp-go server
 // and the store — not the routed-view machinery. Its non-tool endpoints
@@ -51,7 +51,7 @@ func composeDaemonHTTPHandler(streamH, v1 http.Handler, tokenFn func() string, c
 	if corsOrigin != "" {
 		handler = server.WithCORS(handler, server.CORSOptions{AllowOrigins: []string{corsOrigin}})
 	}
-	return localHTTPGuard(handler, daemonHTTPAllowedOrigins, tokenFn, daemonHTTPConversationAllow)
+	return localHTTPGuard(handler, daemonHTTPAllowedOrigins, tokenFn, daemonExtraHosts())
 }
 
 // daemonStreamableDispatcher bridges streamable.Transport (which has
@@ -304,7 +304,7 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	// have used for the same request.
 	handler := localHTTPGuard(
 		bearerAuthMiddleware(proxyIdentityMiddleware(mux, sessionCWDLookup(wrapped)), tokenFn),
-		daemonHTTPAllowedOrigins, tokenFn, daemonHTTPConversationAllow)
+		daemonHTTPAllowedOrigins, tokenFn, daemonExtraHosts())
 	return &daemonHTTPSurface{
 		Handler:    handler,
 		baseLeases: baseCorpusLeasesFor(disp),
@@ -483,13 +483,14 @@ func toolCallFrameCWD(frame []byte) string {
 // A request whose Origin is not on the allowlist is refused. A request with
 // NO Origin header is refused too when its Sec-Fetch-Site metadata says a
 // browser sent it from another site ("cross-site" or "same-site"): that is a
-// no-cors GET from an <img>, <script> or link, which carries no Origin but
-// still runs the handler. Requests without either header — ordinary MCP and
+// no-cors GET from an <img> or <script>, or an iframe load, which carries no
+// Origin but still runs the handler. A top-level navigation (the user
+// following a link) is the exception; see isTopLevelNavigation. Requests without either header — ordinary MCP and
 // CLI clients, which are not browsers — and same-origin or user-initiated
 // ("none") browser requests pass, so the guard costs nothing for real
 // clients. Operators serving a genuine web front end name its origin
 // explicitly. "*" and "null" are never allowlist entries: neither names one
-// site.
+// site (startup warns about them; see warnIgnoredBrowserOrigins).
 //
 // Every response carries X-Content-Type-Options: nosniff and
 // Cross-Origin-Resource-Policy: same-origin, so a page that does get a
@@ -516,34 +517,74 @@ func browserOriginGuard(next http.Handler, allowed []string) http.Handler {
 		}
 		switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
 		case "cross-site", "same-site":
-			http.Error(w, "forbidden: cross-site browser requests are not accepted", http.StatusForbidden)
-			return
+			if !isTopLevelNavigation(r) {
+				http.Error(w, "forbidden: cross-site browser requests are not accepted", http.StatusForbidden)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
+// isTopLevelNavigation reports whether r is the user following a link to the
+// listener: a GET loaded as the whole document. The linking page cannot read
+// the response, and no GET route changes state, so a navigation is let
+// through where an <img>, <script> or iframe load from another site is not.
+func isTopLevelNavigation(r *http.Request) bool {
+	return r.Method == http.MethodGet &&
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "navigate") &&
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "document")
+}
+
 // loopbackHostGuard refuses a request whose Host is not a loopback name or
-// address (or one of extraHosts) while the surface has no auth token.
+// address, a default local alias, or one of extraHosts while the surface has
+// no auth token.
 //
 // The Origin guard cannot see DNS rebinding: a page whose name has been
 // re-pointed at 127.0.0.1 is same-origin with the listener, so its GETs carry
 // no Origin and no cross-site fetch metadata. Its Host header still names the
 // attacker's domain. A token-less listener only ever binds loopback, and
 // local clients address it as localhost, 127.0.0.1 or [::1], so the Host check
-// costs them nothing. With a token configured the check is skipped: a rebound
-// page cannot present the token, and a non-loopback bind (which requires one)
-// is legitimately reached by its own name. tokenFn is resolved per request,
-// matching the daemon's rotatable token; nil means no token.
+// costs them nothing. Also accepted by default, because no rebinding page can
+// produce them: Docker's host.docker.internal and gateway.docker.internal (a
+// container reaching the host), "localhost." with its trailing dot, and an
+// absent Host (an HTTP/1.0 health check; browsers always send one). With a
+// token configured the check is skipped: a rebound page cannot present the
+// token, and a non-loopback bind (which requires one) is legitimately reached
+// by its own name. tokenFn is resolved per request, matching the daemon's
+// rotatable token; nil means no token.
 func loopbackHostGuard(next http.Handler, tokenFn func() string, extraHosts []string) http.Handler {
+	allowed := tokenlessAllowedHosts(extraHosts)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if (tokenFn == nil || tokenFn() == "") && !server.HostAllowed(r.Host, extraHosts) {
-			http.Error(w, "forbidden: this listener has no auth token and answers only to a loopback Host; "+
-				"address it as localhost or 127.0.0.1, or configure an auth token", http.StatusForbidden)
+		if tokenFn != nil && tokenFn() != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if host := strings.TrimSpace(r.Host); host != "" && !server.HostAllowed(host, allowed) {
+			http.Error(w, "forbidden: this listener has no auth token and answers only to local Host names; "+
+				"address it as localhost or 127.0.0.1, pass --http-allowed-host <name> to accept this name, "+
+				"or configure an auth token", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// defaultTokenlessHosts are the Host names, beyond loopback literals and
+// "localhost", that a token-less listener answers to without configuration.
+var defaultTokenlessHosts = []string{"localhost.", "host.docker.internal", "gateway.docker.internal"}
+
+// daemonExtraHosts is the daemon's --http-allowed-host list together with its
+// older spelling, --conversation-host.
+func daemonExtraHosts() []string {
+	return append(append([]string(nil), daemonHTTPAllowedHosts...), daemonHTTPConversationAllow...)
+}
+
+// tokenlessAllowedHosts is the extra-Host list a token-less listener (and the
+// conversation routes behind it) accepts: the defaults plus the operator's
+// --http-allowed-host entries.
+func tokenlessAllowedHosts(extra []string) []string {
+	return append(append([]string(nil), defaultTokenlessHosts...), extra...)
 }
 
 // localHTTPGuard is the outermost wrapper of every loopback HTTP surface
@@ -558,18 +599,19 @@ func staticToken(token string) func() string {
 	return func() string { return token }
 }
 
-// validateBrowserOriginAllowlist refuses allowlist entries that do not name
-// one site: "*" would mean every page, and "null" is the opaque origin any
-// sandboxed iframe or file:// page sends. The guard ignores both anyway; a
-// startup error tells the operator the entry grants nothing.
-func validateBrowserOriginAllowlist(origins []string) error {
+// warnIgnoredBrowserOrigins reports, through warn, each allowlist entry that
+// names no single site: "*" would mean every page, and "null" is the opaque
+// origin any sandboxed iframe or file:// page sends. The guard ignores both;
+// the warning tells the operator the entry grants nothing, without refusing to
+// start a configuration that used to start.
+func warnIgnoredBrowserOrigins(flag string, origins []string, warn func(string)) {
 	for _, o := range origins {
-		switch strings.ToLower(strings.TrimSpace(o)) {
+		o = strings.TrimSpace(o)
+		switch strings.ToLower(o) {
 		case "*", "null":
-			return fmt.Errorf("browser origin %q is not allowed: name the exact trusted web origin (scheme://host[:port])", strings.TrimSpace(o))
+			warn(fmt.Sprintf("%s %q is ignored: it does not name one site, so it grants no browser access; name the exact trusted web origin (scheme://host[:port])", flag, o))
 		}
 	}
-	return nil
 }
 
 // bearerAuthMiddleware gates every request behind a bearer token resolved

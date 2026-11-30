@@ -267,17 +267,18 @@ func (h *Handler) peekRouteContext(body []byte, r *http.Request) (scope, cwd str
 }
 
 // requestViewCWD returns the workspace boundary this request names: the
-// `X-Gortex-Cwd` header. There is no `?cwd=` query fallback: a query can be
-// set by any page that makes the browser issue a GET (an <img>, a link), and
-// naming a path starts checkout discovery for it; a custom header needs a
-// script, which the listeners' browser guards refuse. Trimmed at every read
-// site, exactly as peekRouteContext and the Streamable transport trim it, so
-// a padded value never silently becomes a different workspace boundary.
+// `X-Gortex-Cwd` header, or the `?cwd=` query fallback for a browser / curl
+// client that cannot set headers. Trimmed at every read site, exactly as
+// peekRouteContext and the Streamable transport trim it, so a padded value
+// never silently becomes a different workspace boundary.
 func requestViewCWD(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	return strings.TrimSpace(r.Header.Get("X-Gortex-Cwd"))
+	if cwd := strings.TrimSpace(r.Header.Get("X-Gortex-Cwd")); cwd != "" {
+		return cwd
+	}
+	return strings.TrimSpace(r.URL.Query().Get("cwd"))
 }
 
 // requestSessionID returns the caller's real MCP session id for this request:

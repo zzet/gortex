@@ -34,14 +34,16 @@ var evalServerCmd = &cobra.Command{
 }
 
 var (
-	evalBind      string
-	evalAuthToken string
+	evalBind         string
+	evalAuthToken    string
+	evalAllowedHosts []string
 )
 
 func init() {
 	evalServerCmd.Flags().IntVar(&evalPort, "port", 4747, "HTTP port to listen on")
 	evalServerCmd.Flags().StringVar(&evalBind, "bind", "127.0.0.1", "bind address; a non-loopback bind requires --auth-token")
 	evalServerCmd.Flags().StringVar(&evalAuthToken, "auth-token", "", "bearer token required for every request; prefer $GORTEX_EVAL_TOKEN, since a flag value is visible to other local users in the process list")
+	evalServerCmd.Flags().StringSliceVar(&evalAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less listener answers to (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
 	evalServerCmd.Flags().StringVar(&evalIndex, "index", "", "repository path to index on startup")
 	rootCmd.AddCommand(evalServerCmd)
 }
@@ -108,7 +110,7 @@ func runEvalServer(cmd *cobra.Command, args []string) error {
 	if authToken == "" {
 		fmt.Fprintln(os.Stderr, "[gortex] eval-server: unauthenticated mode; localhost only")
 	}
-	httpServer := newEvalHTTPServer(handler, addr, authToken)
+	httpServer := newEvalHTTPServer(handler, addr, authToken, evalAllowedHosts)
 
 	fmt.Fprintf(os.Stderr, "[gortex] eval-server listening on http://%s\n", addr)
 
@@ -147,16 +149,16 @@ func runEvalServer(cmd *cobra.Command, args []string) error {
 // no Origin header and keep working. Without a token the listener also
 // answers only to a loopback Host (see loopbackHostGuard), which is what
 // stops a DNS-rebound page.
-func composeEvalServerHandler(handler http.Handler, token string) http.Handler {
-	return localHTTPGuard(server.WithAuth(handler, token), nil, staticToken(token), nil)
+func composeEvalServerHandler(handler http.Handler, token string, allowedHosts []string) http.Handler {
+	return localHTTPGuard(server.WithAuth(handler, token), nil, staticToken(token), allowedHosts)
 }
 
 // newEvalHTTPServer builds the eval-server's listener with its handler
 // composed by composeEvalServerHandler, so the served handler is always
 // the guarded one.
-func newEvalHTTPServer(handler http.Handler, addr, token string) *http.Server {
+func newEvalHTTPServer(handler http.Handler, addr, token string, allowedHosts []string) *http.Server {
 	return &http.Server{
 		Addr:    addr,
-		Handler: composeEvalServerHandler(handler, token),
+		Handler: composeEvalServerHandler(handler, token, allowedHosts),
 	}
 }

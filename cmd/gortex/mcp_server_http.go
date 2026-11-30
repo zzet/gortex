@@ -12,10 +12,10 @@ import (
 // simple POSTs can bypass it. A wildcard CORS setting is not an origin grant.
 // Without a token the listener also answers only to a loopback Host, which
 // is what stops a DNS-rebound page (see loopbackHostGuard).
-func composeMCPServerHandler(api http.Handler, token, corsOrigin string) http.Handler {
+func composeMCPServerHandler(api http.Handler, token, corsOrigin string, allowedHosts []string) http.Handler {
 	h := server.WithAuth(api, token)
 	if corsOrigin != "" {
 		h = server.WithCORS(h, server.CORSOptions{AllowOrigins: []string{corsOrigin}})
 	}
-	return localHTTPGuard(h, []string{corsOrigin}, staticToken(token), nil)
+	return localHTTPGuard(h, []string{corsOrigin}, staticToken(token), allowedHosts)
 }

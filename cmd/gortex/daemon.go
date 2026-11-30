@@ -56,6 +56,7 @@ var (
 	daemonHTTPAddr              string
 	daemonHTTPAuthToken         string
 	daemonHTTPAllowedOrigins    []string
+	daemonHTTPAllowedHosts      []string
 	daemonHTTPCORSOrigin        string
 	daemonHTTPConversationAllow []string
 	daemonBackend               string
@@ -164,8 +165,10 @@ func init() {
 		"web origin permitted to call /mcp and /v1 cross-origin (e.g. https://ui.example); repeatable. Empty refuses every browser origin — a loopback bind is reachable from any page the user visits")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
 		"CORS response origin for /mcp and /v1 (default: disabled); browser access also requires --http-allowed-origin, even with '*'")
+	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedHosts, "http-allowed-host", nil,
+		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPConversationAllow, "conversation-host", nil,
-		"extra Host values (beyond localhost, 127.0.0.1 and [::1]) the token-less HTTP listener answers to, on /mcp and every /v1 route; repeatable")
+		"older spelling of --http-allowed-host; repeatable")
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "sqlite",
 		"storage backend: sqlite (pure-Go embedded SQL, persists to --backend-path so warm restarts skip re-indexing). It is the only backend; point --backend-path at a throwaway file for a store that does not outlive the run")
 	daemonStartCmd.Flags().StringVar(&daemonBackendPath, "backend-path", "",
@@ -313,11 +316,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			startupReporter.Fail(err)
 			return err
 		}
-		if err := validateBrowserOriginAllowlist(daemonHTTPAllowedOrigins); err != nil {
-			err = fmt.Errorf("--http-allowed-origin: %w", err)
-			startupReporter.Fail(err)
-			return err
-		}
+		warnIgnoredBrowserOrigins("--http-allowed-origin", daemonHTTPAllowedOrigins, func(msg string) {
+			logger.Warn("daemon: " + msg)
+		})
 		httpHandoff = &migrationHTTPHandler{available: srv.StartupPublished}
 		srv.HTTPAddr, srv.HTTPHandler = httpAddr, httpHandoff
 	}
@@ -640,7 +641,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// The directory resolves through the same env helper the sink
 		// writer uses, so reader and writer always agree.
 		v1.SetConversationDir(conversationlog.DirFromEnv())
-		v1.SetConversationGuard(daemonHTTPConversationAllow, tokenFn)
+		v1.SetConversationGuard(tokenlessAllowedHosts(daemonExtraHosts()), tokenFn)
 
 		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin))
 		logger.Info("daemon: HTTP surface configured (/mcp + /v1)",
