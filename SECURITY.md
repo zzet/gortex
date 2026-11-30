@@ -106,9 +106,21 @@ presence of one:
   `.git` path component (any case), the `gitdir:` a `.git` file points at
   (linked worktrees, submodules, separated git dirs), the repository's common
   git dir, or any other directory git recognises as one — is refused for agent
-  sessions, after symlinks are resolved. Hooks and settings such as
-  `core.hooksPath` or `core.sshCommand` there run on your next git command, so
-  change them with git yourself. Reading those files is unaffected.
+  sessions, after symlinks (including dangling ones) are resolved. Hooks and
+  settings such as `core.hooksPath` or `core.sshCommand` there run on your next
+  git command, so change them with git yourself. Reading those files is
+  unaffected. The output tools (`export_graph`, `generate_docs`,
+  `generate_wiki`, `generate_skill`) check every file they write, not just the
+  directory you name, and the files a language server's code action would edit
+  (`apply_code_action`, `fix_all_in_file`) are checked the same way before any
+  is written; a command a language server executes itself is outside Gortex's
+  control. A directory that looks like a Git directory (a `HEAD` file next to
+  `objects/`, `refs/`, `config` or `commondir`) counts as one, so agent writes
+  into a test fixture shaped like a bare repository are refused too.
+- These agent-channel checks apply to sessions that carry a working directory.
+  A client that sends none — the embedded stdio fallback
+  (`mcp.allow_embedded`), or a Streamable HTTP request without `X-Gortex-Cwd` —
+  gets the operator posture, and the checks above do not apply to it.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
 - The confinement boundary is the **union of every tracked repository root**,
@@ -183,16 +195,22 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     (`semantic.providers`), when configured.
 - These run with your privileges and may make their own network calls; they are
   invoked only when the corresponding feature is configured or requested.
-- A repository's own `.gortex.yaml` cannot opt you in. `index.transforms`,
-  `index.extractor_plugins`, `index.grammars`, `semantic.providers` and
-  `llm.custom` endpoints declared there are ignored unless you set the matching
-  `GORTEX_ALLOW_LOCAL_TRANSFORMS`, `GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS`,
-  `GORTEX_ALLOW_LOCAL_GRAMMARS`, `GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS` or
-  `GORTEX_ALLOW_LOCAL_PROVIDERS`. That includes a `.gortex.yaml` in the
-  directory `gortex` starts in (editors start `gortex mcp`, and through it the
-  daemon, in the opened repository). Your config in the Gortex config directory
-  (`~/.gortex/.gortex.yaml`, or `$XDG_CONFIG_HOME/gortex/`) and a file you pass
-  with `--config` are honoured.
+- A repository's own `.gortex.yaml` cannot opt you in. These settings declared
+  there are ignored unless you set the matching variable:
+  - `index.transforms` — `GORTEX_ALLOW_LOCAL_TRANSFORMS`
+  - `index.extractor_plugins` — `GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS`
+  - `index.grammars` — `GORTEX_ALLOW_LOCAL_GRAMMARS`
+  - `semantic.providers` — `GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS`
+  - the whole `llm:` block (provider, CLI-provider `binary` / `args`,
+    `base_url` / `host`, `api_key_env`, the local model path, `llm.custom`) and
+    `embedding.provider` / `api_url` / `api_model` — `GORTEX_ALLOW_LOCAL_PROVIDERS`
+
+  That includes a `.gortex.yaml` in the directory `gortex` starts in (editors
+  start `gortex mcp`, and through it the daemon, in the opened repository), and
+  a `~/.gortex.yaml` read because the daemon started in your home directory.
+  Gortex prints a warning naming what it ignored. Your config in the Gortex
+  config directory (`~/.gortex/.gortex.yaml`, or `$XDG_CONFIG_HOME/gortex/`),
+  `~/.gortex/config.yaml`, and a file you pass with `--config` are honoured.
 
 ### Data at rest
 

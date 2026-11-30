@@ -29,7 +29,7 @@ The backend is chosen by the `llm.provider` key. Every provider except `local` i
 
 ## Configuration
 
-The `llm:` block goes in `~/.gortex/config.yaml` or a per-repo `.gortex.yaml` (repo-local wins per field, global fills the rest). Configure only the provider you use:
+The `llm:` block goes in `~/.gortex/config.yaml` or a per-repo `.gortex.yaml` (repo-local wins per field, global fills the rest). A repository's own `.gortex.yaml` — including one in the directory the daemon or `gortex mcp` starts in — is ignored for `llm:` (and for `embedding.provider` / `api_url` / `api_model`) unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1` is set, so a cloned repository cannot choose which program runs or where your prompts and keys go. Configure only the provider you use:
 
 ```yaml
 # ~/.gortex/config.yaml (or per-repo .gortex.yaml)
