@@ -20,17 +20,23 @@ import (
 )
 
 type sample struct {
-	Tool         string    `json:"tool"`
-	CWD          string    `json:"cwd"`
-	Calls        int       `json:"calls"`
-	FirstMS      float64   `json:"first_ms"`
-	P50MS        float64   `json:"p50_ms"`
-	P95MS        float64   `json:"p95_ms"`
-	MaxMS        float64   `json:"max_ms"`
-	WarmMS       []float64 `json:"warm_ms"`
-	ResponseSHA  string    `json:"response_sha256"`
-	ResponseSize int       `json:"response_bytes"`
-	Error        string    `json:"error,omitempty"`
+	Tool               string    `json:"tool"`
+	CWD                string    `json:"cwd"`
+	Calls              int       `json:"calls"`
+	FirstMS            float64   `json:"first_ms"`
+	FirstSinceConnect  float64   `json:"first_since_connect_ms"`
+	P50MS              float64   `json:"p50_ms"`
+	P95MS              float64   `json:"p95_ms"`
+	MaxMS              float64   `json:"max_ms"`
+	P50AllMS           float64   `json:"p50_all_ms"`
+	P95AllMS           float64   `json:"p95_all_ms"`
+	MaxAllMS           float64   `json:"max_all_ms"`
+	Discarded          int       `json:"discarded_calls"`
+	WarmMS             []float64 `json:"warm_ms"`
+	WarmSinceConnectMS []float64 `json:"warm_since_connect_ms"`
+	ResponseSHA        string    `json:"response_sha256"`
+	ResponseSize       int       `json:"response_bytes"`
+	Error              string    `json:"error,omitempty"`
 }
 
 func main() {
@@ -42,6 +48,7 @@ func main() {
 	out := flag.String("out", "", "output JSON path (warm samples included)")
 	responseOut := flag.String("response-out", "", "write the first tool payload here")
 	probe := flag.Bool("probe", false, "connect and call graph_stats once, then exit")
+	discard := flag.Int("discard", 0, "drop the first N warm calls from p50/p95/max")
 	deadline := flag.Duration("deadline", 180*time.Second, "per-call deadline")
 	flag.Parse()
 
@@ -153,14 +160,17 @@ func main() {
 		return payload, elapsed.Seconds() * 1000, err
 	}
 
+	connectedAt := time.Now()
 	result := sample{Tool: *tool, CWD: *cwd, Calls: *calls}
 	first, firstMS, err := call()
 	if err != nil {
 		fail("first call: %v", err)
 	}
 	result.FirstMS = firstMS
+	result.FirstSinceConnect = float64(time.Since(connectedAt).Milliseconds())
 
 	var warm []float64
+	var warmSinceConnect []float64
 	for i := range *calls {
 		payload, ms, err := call()
 		if err != nil {
@@ -170,13 +180,18 @@ func main() {
 			fail("warm call %d payload differs from first", i)
 		}
 		warm = append(warm, ms)
+		warmSinceConnect = append(warmSinceConnect, float64(time.Since(connectedAt).Milliseconds()))
 	}
 	sum := sha256.Sum256([]byte(first))
 	result.ResponseSHA = hex.EncodeToString(sum[:])
 	result.ResponseSize = len(first)
 	result.WarmMS = warm
-	if len(warm) > 0 {
-		sorted := append([]float64(nil), warm...)
+	result.WarmSinceConnectMS = warmSinceConnect
+	stats := func(vals []float64) (p50, p95, maxMS float64) {
+		if len(vals) == 0 {
+			return 0, 0, 0
+		}
+		sorted := append([]float64(nil), vals...)
 		sort.Float64s(sorted)
 		percentile := func(p float64) float64 {
 			idx := int(math.Ceil(p/100*float64(len(sorted)))) - 1
@@ -185,10 +200,19 @@ func main() {
 			}
 			return sorted[idx]
 		}
-		result.P50MS = percentile(50)
-		result.P95MS = percentile(95)
-		result.MaxMS = sorted[len(sorted)-1]
+		return percentile(50), percentile(95), sorted[len(sorted)-1]
 	}
+	result.P50AllMS, result.P95AllMS, result.MaxAllMS = stats(warm)
+	kept := warm
+	if *discard > 0 {
+		if *discard >= len(kept) {
+			kept = nil
+		} else {
+			kept = kept[*discard:]
+		}
+	}
+	result.Discarded = len(warm) - len(kept)
+	result.P50MS, result.P95MS, result.MaxMS = stats(kept)
 	if *responseOut != "" {
 		if err := os.WriteFile(*responseOut, []byte(first), 0o644); err != nil {
 			fail("write response: %v", err)
