@@ -101,7 +101,12 @@ presence of one:
   relative or absolute — is resolved against the roots of the tracked
   repositories, and access outside every indexed root is refused. Symlinks and
   Windows directory junctions are resolved before the check so a link cannot
-  be used to escape a root.
+  be used to escape a root. The same check runs when a tool reads or writes a
+  file it located through the graph (a symbol's source, a structural search,
+  a review pack, an edit, delete or rename), when an edit simulation reads its
+  pre-edit content, and when the agent-config audit reads its files, so an
+  indexed file or directory that is later replaced by a link pointing outside
+  every root is refused or left out of the response rather than followed.
 - **Git metadata is not writable from the agent channel.** A write, edit, move,
   delete or generated-output target that resolves inside a Git directory — a
   `.git` path component (any case), the `gitdir:` a `.git` file points at
@@ -149,6 +154,11 @@ presence of one:
   gets the operator posture, and the checks above do not apply to it.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
+- One deliberate exception: the read-only source of an external dependency
+  symbol (`ext::` nodes, such as a Go standard-library or module declaration)
+  is served from GOROOT and the Go module cache, which sit outside the indexed
+  repositories. Those reads are confined to those directories, but the module
+  cache can hold private modules the daemon user has downloaded.
 - The confinement boundary is the **union of every tracked repository root**,
   not the workspace of the session making the call. A session working in one
   tracked repository can read and write files in another tracked repository by
@@ -195,7 +205,8 @@ presence of one:
   your home directory is dropped from the boundary unless its config entry
   carries the `allow_broad_root` opt-in. Agent sessions must not be
   able to write Git metadata either (including `.git/worktrees`, which the
-  linked-worktree allowance trusts); see the Git metadata section.
+  linked-worktree allowance trusts); see the "Git metadata is not writable
+  from the agent channel" entry earlier under File system access.
   What remains: **an agent session can still track any other git repository
   the daemon's user can read**, which puts that repository inside the
   boundary for every session — cross-repository work depends on it. The

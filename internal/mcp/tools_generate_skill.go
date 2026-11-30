@@ -186,6 +186,12 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 			skipped++
 			return nil
 		}
+		// A link whose target leaves the indexed repositories is not copied
+		// into the bundle; links that stay inside are followed as before.
+		if d.Type()&os.ModeSymlink != 0 && s.guardSymlinkWithinRepo(ctx, path) != nil {
+			skipped++
+			return nil
+		}
 
 		body, readErr := os.ReadFile(path)
 		if readErr != nil {

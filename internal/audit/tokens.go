@@ -167,7 +167,7 @@ func classifyToken(tok string) tokenKind {
 // signal — a known file extension, a leading `./` / `~` / `/`, or a
 // recognised directory leaf. Bare slash-separated identifiers (e.g.
 // `notifications/tools/list_changed`, `pkg/foo`) are NOT paths because
-// the audit can't pathExists() them without a stat against the repo
+// the audit can't stat them against the repo
 // root, and slash-separated identifiers are common in MCP method names,
 // JSON pointer fragments, and HTTP routes that the audit should leave
 // alone.

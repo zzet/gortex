@@ -466,6 +466,40 @@ func pathContainedIn(abs, root string) bool {
 // target, or a control client with no known roots, is left to the normal read
 // path — there is nothing to leak.
 func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) error {
+	roots, known := s.guardRepoRootSet(ctx)
+	if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
+		return err
+	}
+	return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, guardRealPath(absPath))
+}
+
+// refuseUnrootedNetworkPath refuses, without touching the filesystem, a
+// Windows UNC or device path that is not lexically inside an indexed root:
+// resolving it would make an outbound connection (and send the daemon
+// user's credentials) to whatever server it names. A repository that itself
+// lives on a share keeps working, since its own paths are under its root.
+func refuseUnrootedNetworkPath(roots []string, known bool, absPath string) error {
+	if !known || !pathguard.NetworkPathOutsideRoots(absPath, roots) {
+		return nil
+	}
+	return fmt.Errorf("%w: %q is a network or device path outside every indexed repository root", errPathEscape, absPath)
+}
+
+// symlinkGuardForRequest is guardSymlinkWithinRepo for a caller that checks
+// many paths in one request (a structural search over every indexed file): the
+// root set is resolved once instead of once per path.
+func (s *Server) symlinkGuardForRequest(ctx context.Context) func(absPath string) error {
+	roots, known := s.guardRepoRootSet(ctx)
+	return func(absPath string) error {
+		if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
+			return err
+		}
+		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, guardRealPath(absPath))
+	}
+}
+
+// guardRealPath is the real location the confinement guards compare.
+func guardRealPath(absPath string) string {
 	real, err := pathguard.EvalLinks(absPath)
 	if err != nil {
 		// Not-yet-created file (or broken symlink): EvalLinks can't resolve
@@ -473,10 +507,37 @@ func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) err
 		// trailing components. This keeps a brand-new file under a symlinked
 		// root (e.g. macOS /var -> /private/var, or a symlinked checkout) inside
 		// the root, while an out-of-repo target still resolves outside and is
-		// refused below.
+		// refused.
 		real = resolveNearestExistingAncestor(absPath)
 	}
-	return s.guardResolvedPathWithinRepo(ctx, absPath, real)
+	return real
+}
+
+// readFileWithinRepo is the disk read for a path resolved from the graph
+// (resolveNodePath / resolveGraphPath) whose bytes a handler uses or serves.
+// Those resolvers only join a stored repo-relative path onto its root, so a
+// file indexed as a regular file and later replaced by a link out of the
+// repository would otherwise be followed. Confinement is checked here, at the
+// read, so a caller cannot serve bytes from beyond the indexed roots by
+// forgetting the guard.
+func (s *Server) readFileWithinRepo(ctx context.Context, absPath string) ([]byte, error) {
+	if err := s.guardSymlinkWithinRepo(ctx, absPath); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(absPath)
+}
+
+// guardMutationWithinRepo refuses a source write whose real destination is
+// outside every indexed repository root. Graph-resolved paths are only joined
+// onto a root, so a file or directory replaced by a link pointing out of the
+// repository after indexing would otherwise let a write land outside it. A
+// removal deletes the final link itself rather than its target, so only its
+// parent directory has to stay inside.
+func (s *Server) guardMutationWithinRepo(ctx context.Context, absPath string, remove bool) error {
+	if remove {
+		return s.guardSymlinkWithinRepo(ctx, filepath.Dir(absPath))
+	}
+	return s.guardSymlinkWithinRepo(ctx, absPath)
 }
 
 // guardResolvedPathWithinRepo validates the resolved target that was actually
@@ -486,6 +547,12 @@ func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) err
 // the request returns.
 func (s *Server) guardResolvedPathWithinRepo(ctx context.Context, requestedPath, resolvedPath string) error {
 	roots, known := s.guardRepoRootSet(ctx)
+	return s.guardResolvedPathWithinRoots(ctx, roots, known, requestedPath, resolvedPath)
+}
+
+// guardResolvedPathWithinRoots is guardResolvedPathWithinRepo against an
+// already-resolved guardRepoRootSet result.
+func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []string, known bool, requestedPath, resolvedPath string) error {
 	if !known {
 		return nil // no known roots (control client / unindexed) — nothing to enforce
 	}
@@ -505,7 +572,9 @@ func (s *Server) guardResolvedPathWithinRepo(ctx context.Context, requestedPath,
 	if _, routed, err := s.routedCheckoutForPath(ctx, real); err == nil && routed {
 		return nil
 	}
-	return fmt.Errorf("%w: %q resolves to %q, outside every indexed repository root", errPathEscape, requestedPath, real)
+	// The resolved target is deliberately not echoed: naming it would let a
+	// caller read link targets anywhere on the host one refusal at a time.
+	return fmt.Errorf("%w: %q resolves outside every indexed repository root", errPathEscape, requestedPath)
 }
 
 // resolveNearestExistingAncestor symlink-resolves the longest existing prefix
@@ -1013,7 +1082,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 		return s.respondJSONOrTOON(ctx, req, replay)
 	}
 
-	content, err := os.ReadFile(absPath)
+	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}

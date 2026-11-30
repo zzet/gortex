@@ -320,6 +320,13 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 						plan.err = err.Error()
 						break
 					}
+					// Caller paths are confined by resolveFilePath; a graph-resolved
+					// path is not, and must be refused here, before the commit
+					// boundary, when its file has been swapped for an outward link.
+					if err := s.guardSymlinkWithinRepo(ctx, absPath); err != nil {
+						plan.err = err.Error()
+						break
+					}
 					plan.absPath = absPath
 				}
 				switch plan.node.Kind {
