@@ -299,12 +299,13 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		return observation, attempts
 	}
 	observation.AcknowledgedMS = measured(milliseconds(acknowledged.Sub(start)), "ms")
-	readCtx, cancel := context.WithDeadline(ctx, start.Add(deadline))
+	windowEnd := start.Add(deadline)
+	readCtx, cancel := context.WithDeadline(ctx, windowEnd)
 	defer cancel()
 	notBefore := 0.0 // before its dispatch the edit cannot be read back
 	for slot := 1; readCtx.Err() == nil; slot++ {
 		readStarted := time.Now()
-		result, rows, err := callTool(ctx, client, read, contractReadArgs(plan, repo), "probe", agent, ordinal, slot, time.Until(start.Add(deadline)), waitContext)
+		result, rows, err := callTool(ctx, client, read, contractReadArgs(plan, repo), "probe", agent, ordinal, slot, time.Until(windowEnd), waitContext)
 		readFinished := time.Now()
 		attempts = append(attempts, rows...)
 		observation.Reads++
@@ -312,8 +313,8 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		switch {
 		case err == nil:
 			outcome, report = classifyContractRead(result, witness.Identity)
-		case readCtx.Err() != nil:
-			outcome = "deadline" // cut off by the product deadline or the phase
+		default:
+			outcome = failedContractReadOutcome(err, readFinished, windowEnd, readCtx.Err())
 		}
 		observation.ReadOutcomes[outcome]++
 		if outcome == "fresh" {
@@ -337,6 +338,18 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		observation.Outcome = "phase_censored"
 	}
 	return observation, attempts
+}
+
+// failedContractReadOutcome labels a failed post-edit read. A read the window
+// cut off is a deadline, not an error. The window context's timer can lag the
+// clock, so a socket or call deadline may end the read first with readCtxErr
+// still nil (the race callToolPolicy guards against); the window's clock end
+// and the error itself therefore count as well.
+func failedContractReadOutcome(err error, readFinished, windowEnd time.Time, readCtxErr error) string {
+	if readCtxErr != nil || !readFinished.Before(windowEnd) || errors.Is(err, context.DeadlineExceeded) {
+		return "deadline"
+	}
+	return "error"
 }
 
 // validateContractFreshnessReport ties the witness report to its offered

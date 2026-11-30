@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -506,6 +508,52 @@ func TestContractFreshnessWarmGateWaitsForACompleteAnswer(t *testing.T) {
 			}
 			if !tc.fails && (receipt.Outcomes["absent"] != 1 || receipt.Outcomes["incomplete"]+receipt.Outcomes["absent_flagged"] != tc.reads-1) {
 				t.Fatalf("gate outcomes %v", receipt.Outcomes)
+			}
+		})
+	}
+}
+
+// failingContractCaller answers the baseline read without the witness,
+// acknowledges the edit, and fails every later read with fail's error.
+type failingContractCaller struct {
+	reads int
+	fail  func(context.Context) error
+}
+
+func (c *failingContractCaller) call(ctx context.Context, _ string, params any) (json.RawMessage, error) {
+	if name, _ := params.(map[string]any)["name"].(string); name == "edit" {
+		return json.Marshal(stubContent(map[string]any{"status": "applied"}))
+	}
+	c.reads++
+	if c.reads == 1 {
+		return json.Marshal(stubContent(map[string]any{"by_repo": map[string]any{}, "truncated": false}))
+	}
+	return nil, c.fail(ctx)
+}
+
+// A post-edit read the window cut off is a deadline even when its own call
+// deadline ends it before the window context's timer has fired.
+func TestContractFreshnessFailedReadOutcome(t *testing.T) {
+	rpc := errors.New("rpc failed")
+	for _, tc := range []struct {
+		name string
+		fail func(context.Context) error
+		want string
+	}{
+		{"call deadline before the window timer", func(context.Context) error { return fmt.Errorf("read contracts: %w", context.DeadlineExceeded) }, "deadline"},
+		{"joined call deadline", func(context.Context) error { return errors.Join(rpc, context.DeadlineExceeded) }, "deadline"},
+		{"read held past the window end", func(ctx context.Context) error { <-ctx.Done(); return rpc }, "deadline"},
+		{"failure inside the window", func(context.Context) error { return rpc }, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := newContractFreshnessPlan(1)
+			plan.ReadIntervalMS = 60000 // one post-edit read, then the window runs out
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client := &failingContractCaller{fail: tc.fail}
+			observation, _ := observeContractFreshness(ctx, 300*time.Millisecond, plan, client, privateRepo{Corpus: contractFreshnessCorpus(), Prefix: "sample"}, 0, 0)
+			if observation.Outcome != "never_fresh" || observation.Baseline != "absent" || observation.Reads != 1 || client.reads != 2 || observation.ReadOutcomes[tc.want] != 1 {
+				t.Fatalf("failed read not counted as %s: %+v", tc.want, observation)
 			}
 		})
 	}
