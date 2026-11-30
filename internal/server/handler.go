@@ -53,7 +53,7 @@ type Handler struct {
 	mcpServer     *mcpserver.MCPServer
 	graph         graph.Store
 	repoSnapshot  repoSnapshotCache
-	constellation constellationCache
+	graphPreview  graphPreviewCache
 	version       string
 	logger        *zap.Logger
 	mux           *http.ServeMux
@@ -151,6 +151,7 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /v1/stats", h.handleStats)
 	h.mux.HandleFunc("GET /v1/graph", h.handleGetGraph)
 	h.mux.HandleFunc("GET /v1/graph/constellation", h.handleConstellation)
+	h.mux.HandleFunc("GET /v1/graph/3d", h.handleGraph3D)
 	h.mux.HandleFunc("GET /v1/subgraph", h.handleSubGraph)
 	h.mux.HandleFunc("GET /v1/events", h.handleEvents)
 	h.mux.HandleFunc("GET /v1/activity", h.handleActivity)

@@ -2,7 +2,6 @@ package server
 
 import (
 	"cmp"
-	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -19,12 +18,12 @@ import (
 )
 
 const (
-	constellationNodeLimit  = 1600
-	constellationEdgeLimit  = 3000
-	constellationCacheLimit = 4
+	constellationNodeLimit = 1600
+	constellationEdgeLimit = 3000
+	graphPreviewCacheLimit = 4
 )
 
-type constellationNode struct {
+type graphPreviewNode struct {
 	ID     string         `json:"id"`
 	Name   string         `json:"name"`
 	Kind   graph.NodeKind `json:"kind"`
@@ -32,12 +31,21 @@ type constellationNode struct {
 	Repo   string         `json:"repo_prefix,omitempty"`
 	Line   int            `json:"start_line,omitempty"`
 	Degree int            `json:"degree"`
-	X      int            `json:"x"`
-	Y      int            `json:"y"`
+}
+
+type constellationNode struct {
+	graphPreviewNode
+	X int `json:"x"`
+	Y int `json:"y"`
 }
 
 // Edges contain source index, target index and a cross-repository flag (0/1).
 type constellationEdge [3]int
+
+const (
+	previewCross = 1 << iota
+	previewCall
+)
 
 type constellationSnapshot struct {
 	Nodes      []constellationNode `json:"nodes"`
@@ -47,21 +55,21 @@ type constellationSnapshot struct {
 	View       *BaseScopedRider    `json:"view,omitempty"`
 }
 
-type constellationEntry struct {
+type graphPreviewEntry struct {
 	key      string
 	revision uint64
 	body     []byte
 	etag     string
 }
 
-type constellationCache struct {
+type graphPreviewCache struct {
 	mu      sync.Mutex
-	entries []constellationEntry
+	entries []graphPreviewEntry
 	once    sync.Once
 	build   chan struct{}
 }
 
-func (c *constellationCache) lookup(key string) (constellationEntry, bool) {
+func (c *graphPreviewCache) lookup(key string) (graphPreviewEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := range c.entries {
@@ -69,23 +77,31 @@ func (c *constellationCache) lookup(key string) (constellationEntry, bool) {
 			return c.entries[i], true
 		}
 	}
-	return constellationEntry{}, false
+	return graphPreviewEntry{}, false
 }
 
-func (c *constellationCache) remember(entry constellationEntry) {
+func (c *graphPreviewCache) remember(entry graphPreviewEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries = slices.DeleteFunc(c.entries, func(old constellationEntry) bool { return old.key == entry.key })
-	if len(c.entries) == constellationCacheLimit {
+	c.entries = slices.DeleteFunc(c.entries, func(old graphPreviewEntry) bool { return old.key == entry.key })
+	if len(c.entries) == graphPreviewCacheLimit {
 		c.entries = slices.Delete(c.entries, 0, 1)
 	}
 	c.entries = append(c.entries, entry)
 }
 
 func (h *Handler) handleConstellation(w http.ResponseWriter, r *http.Request) {
+	h.handleGraphPreview(w, r, false)
+}
+
+func (h *Handler) handleGraph3D(w http.ResponseWriter, r *http.Request) {
+	h.handleGraphPreview(w, r, true)
+}
+
+func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, threeD bool) {
 	q := r.URL.Query()
 	if len(r.URL.RawQuery) > 4096 || len(q["repo"]) > 64 || len(q["kind"]) > 64 {
-		WriteJSONError(w, http.StatusBadRequest, "Constellation filters exceed their limits")
+		WriteJSONError(w, http.StatusBadRequest, "Graph preview filters exceed their limits")
 		return
 	}
 	repos, err := h.resolveRepoFilter(strings.TrimSpace(q.Get("project")), "")
@@ -109,17 +125,23 @@ func (h *Handler) handleConstellation(w http.ResponseWriter, r *http.Request) {
 	}
 	// A cache key records resolved scope (rather than a potentially changed
 	// project configuration) and the request's view selector for the rider.
-	keyJSON, _ := json.Marshal([3]any{repos, kinds, requestViewCWD(r)})
+	keyJSON, _ := json.Marshal([4]any{threeD, repos, kinds, requestViewCWD(r)})
 	key := string(keyJSON)
-	read := h.beginBaseRead(r, strings.TrimSpace(q.Get("repo")), graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
+	var prefix string
+	if len(repos) == 1 {
+		for repo := range repos {
+			prefix = repo
+		}
+	}
+	read := h.beginBaseRead(r, prefix, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
 	revision, hasRevision := h.graph.(interface{ MutationRevision() uint64 })
-	current := func(entry constellationEntry) bool {
+	current := func(entry graphPreviewEntry) bool {
 		return hasRevision && revision.MutationRevision() == entry.revision && read.pin.ValidateCurrent() != graphview.ErrBaseCorpusChanged
 	}
-	c := &h.constellation
+	c := &h.graphPreview
 	if entry, ok := c.lookup(key); ok && current(entry) {
-		writeConstellation(w, r, entry, false)
+		writeGraphPreview(w, r, entry, false)
 		return
 	}
 	c.once.Do(func() { c.build = make(chan struct{}, 1) })
@@ -130,9 +152,9 @@ func (h *Handler) handleConstellation(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 		if entry, ok := c.lookup(key); ok {
-			writeConstellation(w, r, entry, !current(entry))
+			writeGraphPreview(w, r, entry, !current(entry))
 		} else {
-			WriteJSONError(w, http.StatusServiceUnavailable, "Constellation snapshot is being prepared; retry shortly")
+			WriteJSONError(w, http.StatusServiceUnavailable, "Graph preview is being prepared; retry shortly")
 		}
 		return
 	}
@@ -140,43 +162,54 @@ func (h *Handler) handleConstellation(w http.ResponseWriter, r *http.Request) {
 	if hasRevision {
 		start = revision.MutationRevision()
 	}
-	snapshot, err := buildConstellation(r.Context(), h.graph, repos, kinds)
+	corpus, err := readGraphPreview(r.Context(), h.graph, threeD)
+	var snapshot any
+	var view **BaseScopedRider
+	if err == nil {
+		if threeD {
+			scene := buildGraph3D(r.Context(), corpus, repos, kinds)
+			snapshot, view = &scene, &scene.View
+		} else {
+			preview := selectConstellation(r.Context(), corpus, repos, kinds)
+			snapshot, view = &preview, &preview.View
+		}
+	}
 	if r.Context().Err() != nil {
 		return
 	}
 	if err != nil {
-		h.logger.Warn("constellation read failed", zap.Error(err))
-		WriteJSONError(w, http.StatusInternalServerError, "Constellation snapshot could not be read")
+		h.logger.Warn("graph preview read failed", zap.Error(err))
+		WriteJSONError(w, http.StatusInternalServerError, "Graph preview could not be read")
 		return
 	}
-	snapshot.View = read.close()
-	changed := (hasRevision && revision.MutationRevision() != start) || (snapshot.View != nil && snapshot.View.BaseChanged)
+	*view = read.close()
+	changed := (hasRevision && revision.MutationRevision() != start) || (*view != nil && (*view).BaseChanged)
 	if changed {
 		if entry, ok := c.lookup(key); ok {
-			writeConstellation(w, r, entry, true)
+			writeGraphPreview(w, r, entry, true)
 			return
 		}
 		// SQLite reads both projections in one transaction. A concurrent change
 		// can make that snapshot old, but it cannot mix its node/edge positions.
 		// A generic graph reader cannot make the same snapshot guarantee.
-		if _, ok := h.graph.(constellationReader); !ok {
-			WriteJSONError(w, http.StatusServiceUnavailable, "Graph changed during Constellation read; retry shortly")
+		if _, ok := h.graph.(graphPreviewReader); !ok {
+			WriteJSONError(w, http.StatusServiceUnavailable, "Graph changed during preview read; retry shortly")
 			return
 		}
 	}
 	body, err := json.Marshal(snapshot)
 	if err != nil {
-		WriteJSONError(w, http.StatusInternalServerError, "Constellation encoding failed")
+		WriteJSONError(w, http.StatusInternalServerError, "Graph preview encoding failed")
 		return
 	}
-	entry := constellationEntry{key: key, revision: start, body: body, etag: fmt.Sprintf(`"%x"`, sha256.Sum256(body))}
+	entry := graphPreviewEntry{key: key, revision: start, body: body, etag: fmt.Sprintf(`"%x"`, sha256.Sum256(body))}
 	if hasRevision && !changed {
 		c.remember(entry)
 	}
-	writeConstellation(w, r, entry, changed)
+	writeGraphPreview(w, r, entry, changed)
 }
 
-func writeConstellation(w http.ResponseWriter, r *http.Request, entry constellationEntry, stale bool) {
+func writeGraphPreview(w http.ResponseWriter, r *http.Request, entry graphPreviewEntry, stale bool) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Add("Access-Control-Expose-Headers", "X-Gortex-Snapshot-Stale")
 	if stale {
@@ -196,42 +229,47 @@ func writeConstellation(w http.ResponseWriter, r *http.Request, entry constellat
 	_, _ = w.Write(entry.body)
 }
 
-type constellationReader interface {
-	ReadConstellation(context.Context, func(graph.Node), func(string, string, bool)) error
+type graphPreviewReader interface {
+	ReadGraphPreview(context.Context, bool, func(int, int), func(graph.Node), func(string, string, int)) error
 }
 
-func buildConstellation(ctx context.Context, store graph.Store, repos map[string]struct{}, kinds map[string]bool) (constellationSnapshot, error) {
-	var nodes []constellationNode
-	var degree []int
+type graphPreviewCorpus struct {
+	nodes []graphPreviewNode
+	edges []constellationEdge
+}
+
+func readGraphPreview(ctx context.Context, store graph.Store, includeCalls bool) (graphPreviewCorpus, error) {
+	var corpus graphPreviewCorpus
 	ids := make(map[string]int)
-	var edges []constellationEdge
 	acceptNode := func(n graph.Node) {
-		ids[n.ID] = len(nodes)
-		nodes = append(nodes, constellationNode{ID: n.ID, Name: n.Name, Kind: n.Kind, File: n.FilePath, Line: n.StartLine, Repo: n.RepoPrefix})
-		degree = append(degree, 0)
+		ids[n.ID] = len(corpus.nodes)
+		corpus.nodes = append(corpus.nodes, graphPreviewNode{ID: n.ID, Name: n.Name, Kind: n.Kind, File: n.FilePath, Line: n.StartLine, Repo: n.RepoPrefix})
 	}
-	acceptEdge := func(from, to string, cross bool) {
+	acceptEdge := func(from, to string, flags int) {
 		a, aok := ids[from]
 		b, bok := ids[to]
 		if !aok || !bok {
 			return
 		}
-		degree[a]++
-		degree[b]++
-		flag := 0
-		if cross {
-			flag = 1
-		}
-		edges = append(edges, constellationEdge{a, b, flag})
+		corpus.nodes[a].Degree++
+		corpus.nodes[b].Degree++
+		corpus.edges = append(corpus.edges, constellationEdge{a, b, flags})
 	}
-	if reader, ok := store.(constellationReader); ok {
-		if err := reader.ReadConstellation(ctx, acceptNode, acceptEdge); err != nil {
-			return constellationSnapshot{}, err
+	if reader, ok := store.(graphPreviewReader); ok {
+		if err := reader.ReadGraphPreview(ctx, includeCalls, func(nodes, edges int) {
+			// These are capacity hints only. Cap up-front allocation on very
+			// large stores so cancellation doesn't immediately reserve it all.
+			const maxHint = 1 << 17
+			corpus.nodes = make([]graphPreviewNode, 0, min(nodes, maxHint))
+			corpus.edges = make([]constellationEdge, 0, min(edges, maxHint))
+			ids = make(map[string]int, min(nodes, maxHint))
+		}, acceptNode, acceptEdge); err != nil {
+			return graphPreviewCorpus{}, err
 		}
 	} else {
 		for n := range graph.NodesLightSeq(graph.BindReadContext(store, ctx)) {
-			if ctx.Err() != nil {
-				return constellationSnapshot{}, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return graphPreviewCorpus{}, err
 			}
 			acceptNode(*n)
 		}
@@ -240,28 +278,43 @@ func buildConstellation(ctx context.Context, store graph.Store, repos map[string
 			all = func() []*graph.Edge { return light.AllEdgesLight() }
 		}
 		for _, e := range all() {
-			if ctx.Err() != nil {
-				return constellationSnapshot{}, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return graphPreviewCorpus{}, err
 			}
-			acceptEdge(e.From, e.To, e.CrossRepo)
+			var flags int
+			if e.CrossRepo {
+				flags |= previewCross
+			}
+			if includeCalls && e.Kind == graph.EdgeCalls {
+				flags |= previewCall
+			}
+			acceptEdge(e.From, e.To, flags)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return constellationSnapshot{}, err
+	return corpus, ctx.Err()
+}
+
+func previewNodeVisible(n graphPreviewNode, repos map[string]struct{}, kinds map[string]bool) bool {
+	if _, ok := repos[n.Repo]; repos != nil && !ok {
+		return false
 	}
+	if len(kinds) == 0 {
+		return n.Kind != graph.KindFile
+	}
+	return kinds[string(n.Kind)]
+}
+
+func selectConstellation(ctx context.Context, corpus graphPreviewCorpus, repos map[string]struct{}, kinds map[string]bool) constellationSnapshot {
+	nodes, edges := corpus.nodes, corpus.edges
 	result := constellationSnapshot{Nodes: []constellationNode{}, Edges: []constellationEdge{}, TotalNodes: len(nodes), TotalEdges: len(edges)}
 	visible := make([]int, 0, len(nodes))
 	for i, n := range nodes {
-		if _, ok := repos[n.Repo]; repos != nil && !ok {
-			continue
+		if previewNodeVisible(n, repos, kinds) {
+			visible = append(visible, i)
 		}
-		if len(kinds) > 0 && !kinds[string(n.Kind)] || len(kinds) == 0 && n.Kind == graph.KindFile {
-			continue
-		}
-		visible = append(visible, i)
 	}
 	slices.SortFunc(visible, func(a, b int) int {
-		if order := cmp.Compare(degree[b], degree[a]); order != 0 {
+		if order := cmp.Compare(nodes[b].Degree, nodes[a].Degree); order != 0 {
 			return order
 		}
 		return cmp.Compare(nodes[a].ID, nodes[b].ID)
@@ -273,9 +326,7 @@ func buildConstellation(ctx context.Context, store graph.Store, repos map[string
 	}
 	for _, i := range visible {
 		selected[i] = len(result.Nodes)
-		n := nodes[i]
-		n.Degree = degree[i]
-		result.Nodes = append(result.Nodes, n)
+		result.Nodes = append(result.Nodes, constellationNode{graphPreviewNode: nodes[i]})
 	}
 	ranked := make(constellationEdgeHeap, 0, constellationEdgeLimit)
 	// Rank by the degree on the complete corpus, as the browser did before
@@ -285,20 +336,12 @@ func buildConstellation(ctx context.Context, store graph.Store, repos map[string
 		if a < 0 || b < 0 || a == b {
 			continue
 		}
-		row := rankedConstellationEdge{constellationEdge{a, b, e[2]}, degree[e[0]] + degree[e[1]]}
-		if len(ranked) < constellationEdgeLimit {
-			heap.Push(&ranked, row)
-		} else if compareConstellationEdge(row, ranked[0]) > 0 {
-			ranked[0] = row
-			heap.Fix(&ranked, 0)
-		}
+		row := rankedConstellationEdge{constellationEdge{a, b, e[2]}, nodes[e[0]].Degree + nodes[e[1]].Degree}
+		keepPreviewEdge(&ranked, row)
 	}
-	slices.SortFunc(ranked, func(a, b rankedConstellationEdge) int { return compareConstellationEdge(b, a) })
-	for _, e := range ranked {
-		result.Edges = append(result.Edges, e.edge)
-	}
+	result.Edges = sortedPreviewEdges(ranked)
 	layoutConstellation(ctx, result.Nodes, result.Edges)
-	return result, ctx.Err()
+	return result
 }
 
 type rankedConstellationEdge struct {
