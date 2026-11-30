@@ -100,11 +100,12 @@ presence of one:
   relative or absolute — is resolved against the roots of the tracked
   repositories, and access outside every indexed root is refused. Symlinks and
   Windows directory junctions are resolved before the check so a link cannot
-  be used to escape a root. The same check runs when a tool reads a file it
-  located through the graph (a symbol's source, a structural search, a
-  delete or rename preview), so an indexed file that is later replaced by a
-  link pointing outside every root is refused or left out of the response
-  rather than followed.
+  be used to escape a root. The same check runs when a tool reads or writes a
+  file it located through the graph (a symbol's source, a structural search,
+  a review pack, an edit, delete or rename), when an edit simulation reads its
+  pre-edit content, and when the agent-config audit reads its files, so an
+  indexed file or directory that is later replaced by a link pointing outside
+  every root is refused or left out of the response rather than followed.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
 - The confinement boundary is the **union of every tracked repository root**,
