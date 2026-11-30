@@ -205,7 +205,8 @@ presence of one:
   your home directory is dropped from the boundary unless its config entry
   carries the `allow_broad_root` opt-in. Agent sessions must not be
   able to write Git metadata either (including `.git/worktrees`, which the
-  linked-worktree allowance trusts); see the Git metadata section.
+  linked-worktree allowance trusts); see the "Git metadata is not writable
+  from the agent channel" entry earlier under File system access.
   What remains: **an agent session can still track any other git repository
   the daemon's user can read**, which puts that repository inside the
   boundary for every session — cross-repository work depends on it. The
