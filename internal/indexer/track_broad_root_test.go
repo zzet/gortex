@@ -248,6 +248,9 @@ func TestAgentProtectedTreeReasonLayouts(t *testing.T) {
 		{elsewhere, "/opt/homebrew", true},
 		{elsewhere, "/usr/bin", true},
 		{elsewhere, "/usr/local/bin", true},
+		{elsewhere, "/home/linuxbrew/.linuxbrew", true},
+		{elsewhere, "/home/linuxbrew/.linuxbrew/bin", true},
+		{"/home/u", "/home/u/code/x", false},
 		// A home at the filesystem root does not turn every path into a
 		// home path.
 		{"/", "/etc", true},

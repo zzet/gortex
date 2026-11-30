@@ -492,6 +492,7 @@ func systemTreeRoots() []string {
 		"/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/libexec",
 		"/usr/share", "/usr/include",
 		"/usr/local/bin", "/usr/local/etc", "/usr/local/Homebrew", "/opt/homebrew",
+		"/home/linuxbrew/.linuxbrew",
 		"/var/lib", "/var/db", "/var/log", "/var/spool", "/var/run",
 		"/private/etc", "/private/var/db",
 		"/System", "/Library", "/Applications",
