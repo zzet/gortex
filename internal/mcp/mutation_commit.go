@@ -916,8 +916,17 @@ func (s *Server) commitFileMutation(
 			}
 			return nil, s.removeAcknowledgedBatchFile(ctx, remover, absPath)
 		case batchRestoreWrite:
+			// Rollback must not write through a directory swapped for an
+			// outward link mid-batch either; a refused restore is reported
+			// and the path left as it is.
+			if err := s.guardMutationWithinRepo(ctx, absPath, false); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			return nil, ops.writeFile(absPath, data, perm)
 		case batchRestoreRemove:
+			if err := s.guardMutationWithinRepo(ctx, absPath, true); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			return nil, ops.removeFile(absPath)
 		default:
 			return nil, fmt.Errorf("%w: invalid batch source operation", errMutationNotApplied)
