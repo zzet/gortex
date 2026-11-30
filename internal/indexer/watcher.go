@@ -1772,6 +1772,14 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		w.forgetDirIgnores(path, event.Types)
 	}
 
+	// Skip events from excluded paths. A single matcher call covers
+	// what the old code split across inExcludedDir + isExcluded. The rules
+	// run first: they are cheap, and an excluded path was never indexed, so
+	// it has no rows the confinement check below could need to purge.
+	if info, err := os.Lstat(path); w.isExcludedByRules(path, info, err) {
+		return
+	}
+
 	// A path now reached through a link out of the repository — the file,
 	// or a directory above it, replaced after indexing — is never read
 	// through. When it was indexed it is scheduled as a deletion so its rows
@@ -1780,12 +1788,6 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		if w.indexer.IsTracked(w.indexer.relKey(path)) {
 			w.scheduleNativeEvent(path, ChangeDeleted)
 		}
-		return
-	}
-
-	// Skip events from excluded paths. A single matcher call covers
-	// what the old code split across inExcludedDir + isExcluded.
-	if info, err := os.Lstat(path); w.isExcludedByRules(path, info, err) {
 		return
 	}
 
@@ -3801,15 +3803,16 @@ func pickKind(types []fswatcher.EventType) ChangeKind {
 // mutations) funnels through here, so one check covers them all.
 func (w *Watcher) isExcluded(path string) bool {
 	root := w.indexer.rootPath
-	// One Lstat serves both the link check and the folder check. The whole
-	// path is resolved, not only a linked final component: a directory above
-	// it may have been replaced by a link out of the repository after the
-	// walk that admitted it.
+	// One Lstat serves both the folder check and the link check. The cheap
+	// rules run first; only a path they admit pays for confinement, which
+	// resolves the whole path, not only a linked final component: a
+	// directory above it may have been replaced by a link out of the
+	// repository after the walk that admitted it.
 	info, err := os.Lstat(path)
-	if err == nil && root != "" && pathguard.RealPathEscapes(path, root) {
+	if w.isExcludedByRules(path, info, err) {
 		return true
 	}
-	return w.isExcludedByRules(path, info, err)
+	return err == nil && root != "" && pathguard.RealPathEscapes(path, root)
 }
 
 // isExcludedByRules is isExcluded without the confinement check, for a
