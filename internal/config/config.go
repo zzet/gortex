@@ -1985,6 +1985,17 @@ func Load(configPath string) (*Config, error) {
 			fmt.Fprintf(os.Stderr, "gortex: warning: ignoring settings from %s, a .gortex.yaml in the working directory: %s\n",
 				v.ConfigFileUsed(), strings.Join(dropped, "; "))
 		}
+		// GORTEX_EMBEDDING_* reach these keys through viper while the file is
+		// read; they are the operator's own, so keep them.
+		for env, field := range map[string]*string{
+			"GORTEX_EMBEDDING_PROVIDER":  &cfg.Embedding.Provider,
+			"GORTEX_EMBEDDING_API_URL":   &cfg.Embedding.APIURL,
+			"GORTEX_EMBEDDING_API_MODEL": &cfg.Embedding.APIModel,
+		} {
+			if val := strings.TrimSpace(os.Getenv(env)); val != "" {
+				*field = val
+			}
+		}
 	}
 
 	if err := cfg.validateWorkspaceSchema(); err != nil {

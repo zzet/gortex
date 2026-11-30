@@ -1034,6 +1034,13 @@ func TestLoad_CwdConfigExecutionFieldsGated(t *testing.T) {
 		})
 	}
 
+	// The operator's own environment still sets the embedding endpoint.
+	t.Setenv("GORTEX_EMBEDDING_PROVIDER", "static")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "static", cfg.Embedding.Provider)
+	t.Setenv("GORTEX_EMBEDDING_PROVIDER", "")
+
 	// An explicit path is the operator's own choice: honoured as-is.
 	cfg, err = Load(repoFile)
 	require.NoError(t, err)
