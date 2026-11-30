@@ -59,12 +59,13 @@ choices, and the risk is yours once made.
 | Give several repos the same `workspace:` slug | A session opened *above* your repos binds to the whole slug — including repos that share it from **elsewhere on disk**, outside the directory you opened | A slug is an explicit grouping you declared, so it is honoured over the narrower "what this folder contains" inference |
 | Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
 | `--http-addr` (even `127.0.0.1`) | **Every local process, and any page your browser loads**, can reach the MCP surface | The unix socket's permissions do not cover a TCP port. Prefer the socket |
-| Omit `--http-auth-token` on a loopback bind | Unauthenticated access to that port | Permitted by design; a non-loopback bind refuses to start without a token |
-| `--http-allowed-origin <origin>` | That website can drive the full daemon tool surface **with your privileges** | Off by default: browser Origins on both `/mcp` and `/v1` are refused, including preflights |
+| Omit `--http-auth-token` on a loopback bind | Unauthenticated access to that port | Permitted by design; a non-loopback bind refuses to start without a token. Without a token the listener answers only to a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`), which refuses DNS-rebinding pages; `--conversation-host` names extra hosts |
+| `--conversation-host <name>` | A token-less listener also answers to that Host name, on every route | Empty by default (loopback only) |
+| `--http-allowed-origin <origin>` | That website can drive the full daemon tool surface **with your privileges** | Off by default: browser Origins on both `/mcp` and `/v1` are refused, including preflights, as are cross-site and same-site browser requests without an Origin (`Sec-Fetch-Site`). `*` and `null` are refused at startup |
 | Daemon `--cors-origin <origin>` | CORS response headers for an origin already permitted by `--http-allowed-origin` | Disabled by default; `'*'` never bypasses the Origin guard |
 | Embedded `mcp --server --cors-origin <origin>` | That specific website can drive the REST tool surface **with your privileges** | Off by default; `'*'` does not grant browser access. Set `--auth-token` even on loopback |
-| `gortex eval-server` | An HTTP tool surface for benchmarking | Loopback-only unless you pass a token |
-| `GORTEX_DAEMON_PPROF_ADDR` | Unauthenticated heap dumps (**containing indexed source**) and `/debug/pprof/cmdline` (**containing your auth token**) | Loopback-only; opt-in |
+| `gortex eval-server` | An HTTP tool surface for benchmarking | Loopback-only unless you pass a token; browser Origins are refused, and without a token only a loopback `Host` is answered |
+| `GORTEX_DAEMON_PPROF_ADDR` | Unauthenticated heap and goroutine dumps (**containing indexed source**) to local processes | Loopback-only; opt-in. Served from its own mux behind the same Host and browser guards; `/debug/pprof/cmdline` is not served, and the `view_match` switch on `/debug/gortex/answer-path` requires POST |
 | Configure a hosted or subprocess **LLM provider** | Prompts derived from your source leave the machine | No provider is configured by default |
 | Enable **federation / proxy** | Graph queries go to the daemons you configure | Off unless configured; read-only by default |
 | Index a repository you do not trust | Its content reaches the agent's context, widening the prompt-injection surface | This is the threat the confinement boundaries exist for |
@@ -211,8 +212,11 @@ choice hands out. This is the short actionable form:
   unset unless a trusted web front end needs it.
 - **Never bind a non-loopback address without a token.** Gortex refuses to start
   that way; do not work around it. Use an SSH tunnel instead.
+- **Pass tokens through the environment** (`$GORTEX_DAEMON_HTTP_TOKEN`,
+  `$GORTEX_SERVER_TOKEN`, `$GORTEX_EVAL_TOKEN`) rather than the `--*-token`
+  flags: argv is visible to other local users in the process list.
 - **Leave `GORTEX_DAEMON_PPROF_ADDR` unset** outside a debugging session — it
-  serves your argv (including auth tokens) and heap unauthenticated.
+  serves your heap unauthenticated to local processes.
 - **Treat a configured LLM provider as data egress**: prompts derived from your
   source go to that endpoint or subprocess. None is configured by default.
 - **Review agent-authored edits.** Write tools are first-class, and changed
