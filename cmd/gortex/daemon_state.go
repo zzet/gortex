@@ -429,7 +429,7 @@ func (frontier *warmupDeltaFrontier) invalidate() {
 func (frontier *warmupDeltaFrontier) record(result *indexer.IndexResult) {
 	frontier.mu.Lock()
 	defer frontier.mu.Unlock()
-	if result == nil || result.RepoPrefix == "" || result.FullRetrack || len(result.FailedFiles) > 0 {
+	if result == nil || result.RepoPrefix == "" || result.FullRetrack || result.ColdCompletionPending || len(result.FailedFiles) > 0 {
 		frontier.exact = false
 		return
 	}
@@ -845,6 +845,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Duration("elapsed", elapsed))
 		}
 	}
+	coldCompletionOK := true
 	if err := state.multiIndexer.RunRepositoryTopologyBatch(ctx, func(batchCtx context.Context) error {
 		coordinatedBulk, _ := state.graph.(graph.CoordinatedBulkLoader)
 		coordinatedBulkActive := coordinatedBulk != nil && coordinatedBulk.BeginCoordinatedBulkLoad()
@@ -918,6 +919,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 
 		if coordinatedBulkActive {
 			if finalizeErr != nil {
+				coldCompletionOK = false
 				logger.Error("daemon: coordinated cold bulk-load finalize failed", zap.Error(finalizeErr))
 			} else {
 				logger.Info("daemon: coordinated cold bulk-load complete",
@@ -930,6 +932,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		if ctx.Err() != nil {
 			logger.Info("daemon: warmup canceled", zap.String("phase", "parallel_parse"), zap.Error(ctx.Err()))
 		} else {
+			coldCompletionOK = false
 			logger.Error("daemon: repository topology batch failed", zap.Error(err))
 		}
 	}
@@ -1288,8 +1291,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			logger.Info("daemon: contract-edge catch-up complete; skipped full cross-repo sweep",
 				zap.Int("contract_edges", reconciled))
 		case warmGlobalResolveFull:
-			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil && ctx.Err() == nil {
-				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
+			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
+				resolveOK = false
+				if ctx.Err() == nil {
+					logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
+				}
 			}
 		}
 		fullCrossRepo := globalResolveAction == warmGlobalResolveFull
@@ -1390,9 +1396,20 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// bases include them. This runs after readiness and before watcher startup.
 	finishModuleSeed := startWarmupStep(logger, "go_module_seed")
 	if err := state.multiIndexer.SeedGoModuleDeps(ctx); err != nil {
+		coldCompletionOK = false
 		logger.Warn("daemon: seed Go module retries", zap.Error(err))
 	}
 	finishModuleSeed()
+	if coldCompletionOK && resolveOK && ctx.Err() == nil {
+		pending := state.multiIndexer.PendingColdIndexes()
+		if err := state.multiIndexer.CompleteColdIndexes(ctx); err != nil {
+			logger.Error("daemon: cold completion remains pending", zap.Error(err))
+		} else {
+			for _, prefix := range pending {
+				state.basePublisher.Schedule(prefix)
+			}
+		}
+	}
 	if ctx.Err() != nil {
 		return nil, timings
 	}

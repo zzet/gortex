@@ -468,7 +468,7 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 		// (indexCtxRaw), so the accepted namespace excludes exactly that set.
 		for prefix, result := range finalResults {
 			if result != nil {
-				if err := mi.acceptInstalledContractCoreInputs(context.Background(), prefix); err != nil {
+				if err := mi.acceptInstalledContractCoreInputs(context.Background(), prefix, true); err != nil {
 					return err
 				}
 			}

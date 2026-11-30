@@ -49,10 +49,19 @@ func (idx *Indexer) prepareConstValues(result *parser.ExtractionResult) ([]graph
 }
 
 func persistConstantValueRows(target graph.Store, repoPrefix string, files []string, rows []graph.ConstantValueRow) {
+	_ = persistConstantValueRowsChecked(target, repoPrefix, files, rows)
+}
+
+func persistConstantValueRowsChecked(target graph.Store, repoPrefix string, files []string, rows []graph.ConstantValueRow) error {
 	cw, ok := target.(graph.ConstantValueWriter)
-	if !ok || len(rows) == 0 {
-		return
+	if !ok || len(files) == 0 {
+		return nil
 	}
-	_ = cw.DeleteConstantValuesByFiles(repoPrefix, files)
-	_ = cw.BulkSetConstantValues(repoPrefix, rows)
+	if err := cw.DeleteConstantValuesByFiles(repoPrefix, files); err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return cw.BulkSetConstantValues(repoPrefix, rows)
 }

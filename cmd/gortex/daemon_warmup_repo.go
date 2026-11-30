@@ -63,7 +63,7 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 			a.changed.Add(1)
 			a.unknown.Store(true)
 			a.frontier.invalidate()
-		case res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 || res.FullRetrack):
+		case res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 || res.FullRetrack || res.ColdCompletionPending):
 			a.changed.Add(1)
 			a.files.Add(int64(reconcileFileCount(res)))
 			a.frontier.record(res)
@@ -101,7 +101,7 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 	}
 	// Scheduling does no indexing here; the existing publisher drains only
 	// after readiness. A skipped root must never enqueue the owner's prefix.
-	if indexed != "" {
+	if indexed != "" && (res == nil || !res.ColdCompletionPending) {
 		state.basePublisher.Schedule(indexed)
 	}
 	return pathFn, err

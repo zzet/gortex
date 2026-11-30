@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -147,6 +148,12 @@ func (s *Store) RebindGoMethodReceivers(filePath string) (changed int, err error
 	var result sql.Result
 	if filePath == "" {
 		result, err = conn.ExecContext(ctx, insertSQL, s.viewGen, s.viewGen, s.viewGen, s.viewGen)
+		// Missing INDEXED BY fails preparation before any candidate insert.
+		// Never retry the later graph mutation transaction.
+		if isNoSuchIndexErr(err) {
+			unhinted := strings.Replace(insertSQL, " INDEXED BY edges_by_kind", "", 1)
+			result, err = conn.ExecContext(ctx, unhinted, s.viewGen, s.viewGen, s.viewGen, s.viewGen)
+		}
 	} else {
 		insertSQL = `INSERT INTO temp.go_receiver_rebind_candidates (edge_id, new_to) ` +
 			goMethodReceiverCandidatesForFileSQL
