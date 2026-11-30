@@ -101,6 +101,14 @@ presence of one:
   repositories, and access outside every indexed root is refused. Symlinks and
   Windows directory junctions are resolved before the check so a link cannot
   be used to escape a root.
+- **Git metadata is not writable from the agent channel.** A write, edit, move,
+  delete or generated-output target that resolves inside a Git directory — a
+  `.git` path component (any case), the `gitdir:` a `.git` file points at
+  (linked worktrees, submodules, separated git dirs), the repository's common
+  git dir, or any other directory git recognises as one — is refused for agent
+  sessions, after symlinks are resolved. Hooks and settings such as
+  `core.hooksPath` or `core.sshCommand` there run on your next git command, so
+  change them with git yourself. Reading those files is unaffected.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
 - The confinement boundary is the **union of every tracked repository root**,
@@ -168,8 +176,23 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     code actions, when an LSP is configured and available.
   - **Subprocess LLM providers** and **forge tools** (`claude`, `codex`,
     `copilot`, `cursor-agent`, `opencode`, `gh`), when configured.
+  - **Index transforms and extractor plugins** (`index.transforms`,
+    `index.extractor_plugins`), which run the command you configure over
+    matching file content, **custom grammars** (`index.grammars`, native
+    libraries loaded into the process), and **semantic providers**
+    (`semantic.providers`), when configured.
 - These run with your privileges and may make their own network calls; they are
   invoked only when the corresponding feature is configured or requested.
+- A repository's own `.gortex.yaml` cannot opt you in. `index.transforms`,
+  `index.extractor_plugins`, `index.grammars`, `semantic.providers` and
+  `llm.custom` endpoints declared there are ignored unless you set the matching
+  `GORTEX_ALLOW_LOCAL_TRANSFORMS`, `GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS`,
+  `GORTEX_ALLOW_LOCAL_GRAMMARS`, `GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS` or
+  `GORTEX_ALLOW_LOCAL_PROVIDERS`. That includes a `.gortex.yaml` in the
+  directory `gortex` starts in (editors start `gortex mcp`, and through it the
+  daemon, in the opened repository). Your config in the Gortex config directory
+  (`~/.gortex/.gortex.yaml`, or `$XDG_CONFIG_HOME/gortex/`) and a file you pass
+  with `--config` are honoured.
 
 ### Data at rest
 
