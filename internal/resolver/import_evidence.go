@@ -31,7 +31,15 @@ import (
 // exactly one candidate in the caller's imported files (including transitive
 // barrel re-exports) wins. Otherwise leave the locality cascade unchanged.
 // Same-file declarations block both import tiers. Restrict these rules to
-// JS/TS: importing a package does not put its bare names in scope in Go.
+// languages whose imports create file-scoped name visibility rather than
+// ambient directory scope: JS/TS modules and Dart libraries. Go and the other
+// directory-scoped languages keep the plain cascade — importing a package
+// there does not put its bare names in scope. Dart matters because its
+// packages do not follow the directory-as-package convention the cascade
+// assumes: `lib/core/util.dart` is imported by `lib/screens/home.dart` through
+// `import '../core/util.dart'`, which resolves to a file-level import edge but
+// leaves the caller and callee in different directories, so every cross-package
+// bare call used to fall through to `unresolved::*.name`.
 
 // handleJSLexicalBinding handles a bare JS/TS call whose name is bound in an
 // enclosing scope. A parameter always stays unresolved; a local with a
@@ -85,8 +93,12 @@ func pickUniqueFileCandidate(files map[string]struct{}, funcName string, candida
 	return pick
 }
 
+func acceptsImportEvidence(path string) bool {
+	return isJSTSPath(path) || strings.HasSuffix(path, ".dart")
+}
+
 func (r *Resolver) pickImportEvidenceCallee(callerFile, funcName string, candidates []*graph.Node) (*graph.Node, string) {
-	if callerFile == "" || len(candidates) == 0 || !isJSTSPath(callerFile) {
+	if callerFile == "" || len(candidates) == 0 || !acceptsImportEvidence(callerFile) {
 		return nil, ""
 	}
 	// A candidate defined in the caller's own file is (or may be) module-
@@ -264,12 +276,71 @@ func (r *Resolver) importedTargetOf(e *graph.Edge) string {
 		if !ok || payload == "" {
 			return ""
 		}
+		// Dart relative imports are still `unresolved::import::../x.dart` when
+		// the call sweep runs: resolveRelativeImports rewrites them onto their
+		// file node in a later pass. Join the URI against the importing file's
+		// directory here so the import-evidence tier sees the same closure it
+		// would see after that pass.
+		//
+		// `package:<name>/<rest>` is the idiomatic Flutter import and covers the
+		// majority of cross-library calls, so it resolves too: the package root
+		// is the directory above the importing file's `lib/`, and the remainder
+		// is a path under it. A `package:` that names a third-party dependency
+		// has no file in the graph and resolves to nothing, which is correct —
+		// those symbols are outside the index. `dart:` is stdlib; skip it.
+		if strings.HasSuffix(e.FilePath, ".dart") {
+			if rest, ok := strings.CutPrefix(payload, "package:"); ok {
+				_, libPath, found := strings.Cut(rest, "/")
+				if !found || libPath == "" {
+					return ""
+				}
+				if base, ok := dartLibRoot(e.FilePath); ok {
+					return r.dartFileNode(base + libPath)
+				}
+				return ""
+			}
+			if strings.HasPrefix(payload, "dart:") {
+				return ""
+			}
+			dir := ""
+			if i := strings.LastIndex(e.FilePath, "/"); i >= 0 {
+				dir = e.FilePath[:i]
+			}
+			return r.dartFileNode(joinRelativePath(dir, payload))
+		}
 		return r.resolveJSTSSpecTarget(e, payload)
 	}
 	if strings.HasPrefix(to, "external::") || strings.HasPrefix(to, "dep::") || graph.IsStdlibStub(to) {
 		return ""
 	}
 	return to
+}
+
+// dartLibRoot returns the prefix that a `package:<name>/…` import's remainder
+// is joined onto — the package's `lib/` directory, repo prefix included. Ok is
+// false when the importing file does not live under a `lib/` root, which is the
+// only case where a Dart file cannot be named by its package URI.
+func dartLibRoot(filePath string) (string, bool) {
+	if strings.HasPrefix(filePath, "lib/") {
+		return "lib/", true
+	}
+	if i := strings.LastIndex(filePath, "/lib/"); i > 0 {
+		return filePath[:i+len("/lib/")], true
+	}
+	return "", false
+}
+
+// dartFileNode resolves a repo-relative candidate to a file node id, or "" when
+// no such file is indexed. Existence is the only guard Dart needs: an import
+// that names a file the index does not contain puts no in-repo symbol in scope.
+func (r *Resolver) dartFileNode(target string) string {
+	if target == "" {
+		return ""
+	}
+	if n := r.cachedGetNode(target); n != nil && n.Kind == graph.KindFile {
+		return target
+	}
+	return ""
 }
 
 // nodeFilePath returns the file path of the node id names — the node's own
@@ -340,7 +411,7 @@ func (r *Resolver) prefetchImportEdges(edges []*graph.Edge, known map[string][]*
 			continue
 		}
 		caller := e.FilePath
-		if caller == "" || !isJSTSPath(caller) {
+		if caller == "" || !acceptsImportEvidence(caller) {
 			continue
 		}
 		if _, dup := seen[caller]; dup {
