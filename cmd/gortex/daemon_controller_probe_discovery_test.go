@@ -142,9 +142,16 @@ func TestProbeDiscoversNewWorktreeWithoutTopologySweep(t *testing.T) {
 				// Exercise discovery before a reconcile can match the sibling. A pending
 				// declaration must not stop registration of an unmatched Git path.
 				observed, _, err := c.observeProbeCheckout(ctx, linked, before, &probeCheckoutDiscovery{})
-				require.NoError(t, err)
-				require.True(t, observed.Matched)
-				require.NotEqual(t, registered.CheckoutID, observed.CheckoutID)
+				if err != nil {
+					// Slow Git may outlast one observation. Only lifecycle discovery,
+					// not the unrelated identity guard, can report in-progress work.
+					var pending *indexer.CheckoutDiscoveryPendingError
+					require.ErrorAs(t, err, &pending)
+					require.Equal(t, "in_progress", pending.Reason)
+				} else {
+					require.True(t, observed.Matched)
+					require.NotEqual(t, registered.CheckoutID, observed.CheckoutID)
+				}
 			}
 			configPath := c.configManager.Global().ConfigPath()
 			configBefore, err := os.ReadFile(configPath)
@@ -161,6 +168,7 @@ func TestProbeDiscoversNewWorktreeWithoutTopologySweep(t *testing.T) {
 				return err == nil && result.View != nil && result.View.CheckoutID != ""
 			}, 5*time.Second, 10*time.Millisecond)
 			require.False(t, result.View.Exact)
+			require.NotEqual(t, registered.CheckoutID, result.View.CheckoutID)
 			intents, err := catalog.ListTrackingIntents(ctx, result.View.CheckoutID)
 			require.NoError(t, err)
 			require.Empty(t, intents)
