@@ -286,19 +286,20 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 					})
 					var h http.Handler
 					paths := []string{"/v1/tools/write_file", "/v1/graph", "/v1/conversations"}
-					if surface == "daemon" {
+					switch surface {
+					case "daemon":
 						h = composeDaemonHTTPHandler(inner, inner, func() string { return tc.token }, tc.cors)
 						// The streamable handler has its own auth; here the fake
 						// only checks the outer Origin gate and CORS ordering.
 						if tc.token == "" {
 							paths = append(paths, "/mcp", "/healthz")
 						}
-					} else if surface == "eval-server" {
+					case "eval-server":
 						// The handler runEvalServer serves, with or without
 						// a token. eval-server has no CORS option.
 						h = newEvalHTTPServer(inner, "127.0.0.1:0", tc.token, tc.allowedHosts).Handler
 						paths = append(paths, "/v1/augment")
-					} else {
+					default:
 						h = composeMCPServerHandler(inner, tc.token, tc.cors, tc.allowedHosts)
 					}
 					methods := tc.methods
