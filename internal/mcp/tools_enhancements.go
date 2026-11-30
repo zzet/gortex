@@ -316,7 +316,7 @@ func (s *Server) registerEnhancementTools() {
 	// audit_agent_config
 	s.addTool(
 		mcp.NewTool("audit_agent_config",
-			mcp.WithDescription("Scans agent config files (CLAUDE.md, AGENTS.md, .cursor/rules, .github/copilot-instructions.md, etc.) for stale symbol references, dead file paths, and bloat — validated against the Gortex graph."),
+			mcp.WithDescription("Scans agent config files (CLAUDE.md, AGENTS.md, .cursor/rules, .github/copilot-instructions.md, etc.) for stale symbol references, dead file paths, and bloat — validated against the Gortex graph. Files and roots outside the indexed repositories are not read, and cited paths outside them are listed under unchecked_paths rather than checked for existence."),
 			mcp.WithString("files", mcp.Description("Optional comma-separated file paths to audit (relative to repo root). If omitted, auto-discovers known agent config files.")),
 			mcp.WithString("root", mcp.Description("Optional repo root override. Defaults to the indexer's root.")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-finding text output")),
