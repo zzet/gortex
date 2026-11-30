@@ -179,6 +179,15 @@ func (v *RepoView) CheckoutMutationRoute() (store_sqlite.CheckoutRoute, bool) {
 	return v.checkoutRoute, true
 }
 
+// ServesReadyRoute reports whether this view was materialized from a checkout
+// route that RouteReady accepts. MaterializeCheckout composes whatever route
+// its own read finds, so a caller that checked readiness on an earlier read
+// asks this to learn whether the stack it got is still a ready one. Ref views
+// and hand-assembled handles carry no route and report false.
+func (v *RepoView) ServesReadyRoute() bool {
+	return v != nil && RouteReady(v.checkoutRoute)
+}
+
 // Generations lists every payload generation this view holds a lease on,
 // bottom first: any dedicated base ancestry, the commit generation, then the
 // working-tree one when the route named it.
