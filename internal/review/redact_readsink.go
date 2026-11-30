@@ -2,6 +2,7 @@ package review
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -39,6 +40,8 @@ func isSecretNamedPath(path string) bool {
 		return true
 	case base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env."):
 		return true
+	case base == ".npmrc" || base == ".pypirc" || base == ".git-credentials" || isNetrcPath(base):
+		return true
 	case strings.HasPrefix(base, "credentials") || strings.HasPrefix(base, "secrets"):
 		// Data files only: secrets.go or credentials.py is source code.
 		switch ext {
@@ -57,4 +60,30 @@ func isSecretNamedPath(path string) bool {
 // left intact.
 func RedactConfigLeaf(body string) (string, int) {
 	return RedactSecrets(body)
+}
+
+// RedactConfigLeafFile is RedactConfigLeaf with the file's path, so formats
+// that are not `key = value` can be handled too: a .netrc / _netrc file's
+// `password <value>` tokens are withheld as well.
+func RedactConfigLeafFile(path, body string) (string, int) {
+	out, hits := RedactSecrets(body)
+	if isNetrcPath(strings.ToLower(filepath.Base(path))) {
+		out = netrcPasswordPattern.ReplaceAllStringFunc(out, func(m string) string {
+			sub := netrcPasswordPattern.FindStringSubmatch(m)
+			if len(sub) < 3 || sub[2] == redactPlaceholder {
+				return m
+			}
+			hits++
+			return sub[1] + redactPlaceholder
+		})
+	}
+	return out, hits
+}
+
+// netrcPasswordPattern matches a netrc `password <token>`; group 1 keeps the
+// keyword and its spacing.
+var netrcPasswordPattern = regexp.MustCompile(`(\bpassword[ \t]+)(\S+)`)
+
+func isNetrcPath(base string) bool {
+	return base == ".netrc" || base == "_netrc"
 }

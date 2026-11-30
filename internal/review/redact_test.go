@@ -125,6 +125,18 @@ func TestRedactSecrets_AssignmentKeys(t *testing.T) {
 		{"password = MyTestPass123", "MyTestPass123"},
 		{"API_KEY=prod-demo-cluster-7731", "prod-demo-cluster-7731"},
 		{"token: ABCnullDEF123", "ABCnullDEF123"},
+		// camelCase keys (.npmrc, JSON, JS/TS objects).
+		{"//registry.npmjs.org/:_authToken=npm_q8Zr2Lm4Np6Vx0", "npm_q8Zr2Lm4Np6Vx0"},
+		{`"accessToken": "h7Gk2Lq9Wz"`, "h7Gk2Lq9Wz"},
+		{"clientSecret: h7Gk2Lq9Wz", "h7Gk2Lq9Wz"},
+		{"dbPassword=h7Gk2Lq9Wz", "h7Gk2Lq9Wz"},
+		{"APIKey = h7Gk2Lq9Wz", "h7Gk2Lq9Wz"},
+		// A quoted value is a literal even when it looks like code.
+		{`password = "config.value(1)"`, "config.value(1"},
+		// A dotted value that is not a lower-case identifier path is data.
+		{"DISCORD_TOKEN=MTEx.Gabc12.xyz789", "MTEx.Gabc12.xyz789"},
+		// Credentials embedded in a URL (.git-credentials, remotes).
+		{"https://alice:ghs_q8Zr2Lm4Np6Vx0@github.com", "ghs_q8Zr2Lm4Np6Vx0"},
 	}
 	for _, tc := range redacted {
 		t.Run("redact/"+tc.body, func(t *testing.T) {
@@ -153,6 +165,17 @@ func TestRedactSecrets_AssignmentKeys(t *testing.T) {
 		"password: '********'",
 		"passwordless = enabled-for-all",
 		"mysecretary = alice-smith",
+		"tokenizerName = sentencepiece",
+		// Code: the value is an expression, not a literal.
+		"auth_token = get_token(request)",
+		"access_token = response.json()['access_token']",
+		"password = os.environ['DB_PASSWORD']",
+		"self.token = self.config.token",
+		"const apiKey = process.env.API_KEY;",
+		"password:=getPassword()",
+		// The separator may not span a line break.
+		"password\nhunter2hunter2",
+		"https://github.com/owner/repo.git",
 	}
 	for _, body := range untouched {
 		t.Run("keep/"+body, func(t *testing.T) {

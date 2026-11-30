@@ -3,6 +3,7 @@ package review
 import (
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // redactPlaceholder replaces a matched secret span in a comment body before the
@@ -44,14 +45,60 @@ var secretValuePatterns = []*regexp.Regexp{
 // secret / api_key / token / aws_secret_key / access_key / private_key), so the
 // redactor and the detector agree on what "looks like a credential".
 //
-// The credential word may be any `_` / `-` / `.`-separated segment of the key —
-// DB_PASSWORD, GITHUB_TOKEN, AWS_ACCESS_KEY_ID, app.db-password — but never part
-// of a longer word (TOKENIZER, tokens_total, passwordless). The key may be quoted
-// (JSON / YAML). The key (group 1) and value run (group 2) are captured
-// separately so only the value is redacted, leaving the key readable.
+// The pattern only finds candidates: a key containing a credential word, an
+// optional closing quote (JSON / YAML keys), a separator that stays on the line,
+// and a value run. secretKeyIsCredential then decides on the key's segments, so
+// the word must be a whole `_` / `-` / `.` / camelCase segment — DB_PASSWORD,
+// GITHUB_TOKEN, AWS_ACCESS_KEY_ID, _authToken, clientSecret — never part of a
+// longer word (TOKENIZER, tokens_total, passwordless). Group 1 is the key,
+// group 2 an opening quote on the value, group 3 the value run, so only the
+// value is redacted.
 var secretAssignPattern = regexp.MustCompile(
-	`(?i)(?:^|[^A-Za-z0-9])((?:[A-Za-z0-9]+[_.-])*(?:password|passwd|secret|api[_-]?key|token|aws[_-]?secret(?:[_-]?key)?|access[_-]?key|private[_-]?key)(?:[_.-][A-Za-z0-9]+)*)['"]?\s*[:=]\s*['"` + "`" + `]?([^'"` + "`" + `\s,;)]{6,})['"` + "`" + `]?`,
+	`(?i)(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*?(?:password|passwd|secret|api[_-]?key|token|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*)['"]?[ \t]*(?::=|[:=])[ \t]*(['"` + "`" + `]?)([^'"` + "`" + `\s,;)]{6,})['"` + "`" + `]?`,
 )
+
+// secretKeySegments splits a key into lower-cased words on `_`, `-`, `.` and
+// camelCase boundaries: "AWS_ACCESS_KEY_ID" → aws access key id,
+// "_authToken" → auth token, "APIKey" → api key.
+func secretKeySegments(key string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(key, func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
+		runes := []rune(part)
+		start := 0
+		for i := 1; i < len(runes); i++ {
+			prev, cur := runes[i-1], runes[i]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsUpper(cur) && (unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower)) {
+				out = append(out, strings.ToLower(string(runes[start:i])))
+				start = i
+			}
+		}
+		out = append(out, strings.ToLower(string(runes[start:])))
+	}
+	return out
+}
+
+// secretKeyIsCredential reports whether a key names a credential: one of its
+// segments (or an adjacent api/access/private + key pair) is a credential
+// word, and its last segment does not turn it into a setting about the
+// credential (TOKEN_URL, PASSWORD_FILE, SECRET_NAME, API_KEY_HEADER).
+func secretKeyIsCredential(key string) bool {
+	segs := secretKeySegments(key)
+	if len(segs) == 0 || secretKeyNonSecretSuffixes[segs[len(segs)-1]] {
+		return false
+	}
+	for i, seg := range segs {
+		switch seg {
+		case "password", "passwd", "secret", "token", "apikey", "accesskey", "privatekey":
+			return true
+		case "api", "access", "private":
+			if i+1 < len(segs) && segs[i+1] == "key" {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // secretKeyNonSecretSuffixes are trailing key segments that turn a
 // credential-named key into a setting about the credential rather than the
@@ -65,36 +112,30 @@ var secretKeyNonSecretSuffixes = map[string]bool{
 	"mode": true, "policy": true, "version": true, "limit": true,
 }
 
-// secretKeyNamesSetting reports whether a matched credential key ends in a
-// segment that names a property of the credential, not the credential.
-func secretKeyNamesSetting(key string) bool {
-	low := strings.ToLower(key)
-	i := strings.LastIndexAny(low, "_.-")
-	if i < 0 {
-		return false
-	}
-	return secretKeyNonSecretSuffixes[low[i+1:]]
-}
+// secretCodeValuePattern matches an unquoted value that is a code expression
+// rather than a literal: a call or index on an identifier (get_token(request),
+// response.json(), os.environ[...]) or a lower-case dotted identifier path
+// (self.config.token, process.env.API_KEY). Read sinks and review comments
+// quote source lines, and redacting `auth_token = get_token(request)` hides
+// code without hiding a secret. A quoted value is always treated as a literal.
+var secretCodeValuePattern = regexp.MustCompile(
+	`^(?:[A-Za-z_$][A-Za-z0-9_$.]*[(\[]|[a-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$)`,
+)
 
-// secretPlaceholderMarkers are obvious non-secret values the assignment matcher
-// must NOT redact: example / fixture / placeholder strings that happen to sit
-// under a credential-looking key. This is the same rejection vocabulary the SAST
-// secret detectors apply (secretLiteralLooksReal), so a body quoting
+// secretPlaceholderPrefixes are obvious non-secret values the assignment
+// matcher must NOT redact: example / fixture / placeholder strings that happen
+// to sit under a credential-looking key. It is the rejection vocabulary the
+// SAST secret detectors apply (secretLiteralLooksReal), so a body quoting
 // `password = changeme` is left intact rather than noisily redacted.
 //
-// A marker exempts a value only when it IS the whole value (`password = test`)
-// or, for the markers in secretPlaceholderPrefixes, when it opens the value
-// (`your-api-key-here`, `TODO_set_me_later`). A real secret that merely contains
-// one (`MyTestPass123`, `prod-demo-cluster-7731`) is still redacted.
-var secretPlaceholderMarkers = []string{
-	"todo", "fixme", "changeme", "placeholder", "example", "your-", "xxx",
-	"***", "...", "<", "redacted", "dummy", "sample", "test", "demo", "none", "null",
-}
-
-// secretPlaceholderPrefixes are the markers that read as a placeholder even
-// with more text after them.
+// A marker exempts a value only when the value starts with it
+// (`your-api-key-here`, `TODO_set_me_later`, `changeme`). The value run is at
+// least six characters, so short words such as "test" or "demo" can never be a
+// whole value; a real secret that merely contains one (`MyTestPass123`,
+// `prod-demo-cluster-7731`) is redacted.
 var secretPlaceholderPrefixes = []string{
-	"todo", "fixme", "changeme", "placeholder", "example", "your-", "your_", "<",
+	"todo", "fixme", "changeme", "placeholder", "example", "sample", "dummy",
+	"redacted", "your-", "your_", "<",
 }
 
 // looksLikePlaceholder reports whether a value is an obvious non-secret
@@ -104,11 +145,6 @@ func looksLikePlaceholder(val string) bool {
 	if low == "" {
 		return true
 	}
-	for _, m := range secretPlaceholderMarkers {
-		if low == m {
-			return true
-		}
-	}
 	for _, p := range secretPlaceholderPrefixes {
 		if strings.HasPrefix(low, p) {
 			return true
@@ -117,6 +153,11 @@ func looksLikePlaceholder(val string) bool {
 	// A mask: xxxxxx, ******, ......
 	return strings.Trim(low, "x*.") == ""
 }
+
+// secretURLCredentialPattern matches the password in a URL's userinfo
+// (`https://user:password@host`, as in .git-credentials or a remote URL);
+// group 2 is the password.
+var secretURLCredentialPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]{6,})@`)
 
 // RedactSecrets scrubs secrets out of a comment body before it egresses to a
 // forge. It reuses the SAST secret-detector vocabulary (the same credential key
@@ -149,14 +190,26 @@ func RedactSecrets(body string) (string, int) {
 
 	// Assignment form: redact only the value, and only when it does not look like
 	// an obvious placeholder (so example / fixture strings stay readable).
+	out = secretURLCredentialPattern.ReplaceAllStringFunc(out, func(m string) string {
+		sub := secretURLCredentialPattern.FindStringSubmatch(m)
+		if len(sub) < 3 || looksLikePlaceholder(sub[2]) {
+			return m
+		}
+		hits++
+		return sub[1] + redactPlaceholder + "@"
+	})
+
 	out = secretAssignPattern.ReplaceAllStringFunc(out, func(m string) string {
 		sub := secretAssignPattern.FindStringSubmatch(m)
-		if len(sub) < 3 || secretKeyNamesSetting(sub[1]) || looksLikePlaceholder(sub[2]) {
+		if len(sub) < 4 || !secretKeyIsCredential(sub[1]) || looksLikePlaceholder(sub[3]) {
+			return m
+		}
+		if sub[2] == "" && secretCodeValuePattern.MatchString(sub[3]) {
 			return m
 		}
 		hits++
 		// Preserve the leading `key<sep>` framing, redact the value span.
-		keyPart := m[:strings.LastIndex(m, sub[2])]
+		keyPart := m[:strings.LastIndex(m, sub[3])]
 		return keyPart + redactPlaceholder
 	})
 

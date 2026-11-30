@@ -20,7 +20,8 @@ func TestIsConfigLeafLanguage(t *testing.T) {
 
 func TestIsConfigLeafPath(t *testing.T) {
 	for _, p := range []string{"config.yaml", "app.yml", "settings.toml", ".env", "db.ini", "app.properties", "deploy/values.yaml",
-		".env.production", "svc/.env.local", ".envrc", "certs/server.pem", "tls/server.key", "credentials", "aws/credentials.json", "config/secrets.json"} {
+		".env.production", "svc/.env.local", ".envrc", "certs/server.pem", "tls/server.key", "credentials", "aws/credentials.json", "config/secrets.json",
+		".npmrc", "home/.netrc", "_netrc", ".pypirc", ".git-credentials"} {
 		if !IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = false, want true", p)
 		}
@@ -59,5 +60,21 @@ func TestRedactConfigLeaf(t *testing.T) {
 	gotPlaceholder, phHits := RedactConfigLeaf(placeholder)
 	if phHits != 0 || gotPlaceholder != placeholder {
 		t.Errorf("RedactConfigLeaf withheld a placeholder value: hits=%d out=%q", phHits, gotPlaceholder)
+	}
+}
+
+func TestRedactConfigLeafFile_Netrc(t *testing.T) {
+	body := "machine api.example.com\n  login alice\n  password h7Gk2Lq9Wz\nmachine x login bob password Q8zr2Lm4Np\n"
+	out, hits := RedactConfigLeafFile(".netrc", body)
+	if hits != 2 || strings.Contains(out, "h7Gk2Lq9Wz") || strings.Contains(out, "Q8zr2Lm4Np") {
+		t.Fatalf("netrc passwords survived: hits=%d out=%q", hits, out)
+	}
+	if !strings.Contains(out, "login alice") {
+		t.Fatalf("netrc framing was dropped: %q", out)
+	}
+	// The netrc form is only applied to netrc files: prose elsewhere keeps it.
+	prose := "the password field must be filled in"
+	if got, n := RedactConfigLeafFile("config.yaml", prose); n != 0 || got != prose {
+		t.Fatalf("netrc form applied outside a netrc file: %q", got)
 	}
 }

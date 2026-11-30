@@ -18,7 +18,7 @@ func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bo
 	if !s.redactConfigSecretsEnabled(relPath) {
 		return content, false
 	}
-	red, hits := review.RedactConfigLeaf(content)
+	red, hits := review.RedactConfigLeafFile(relPath, content)
 	if hits == 0 {
 		return content, false
 	}
