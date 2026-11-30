@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/viper"
@@ -1982,8 +1983,11 @@ func Load(configPath string) (*Config, error) {
 	// An explicit path and the platform config dir are the operator's own.
 	if configPath == "" && loadedFromWorkingDir(v.ConfigFileUsed()) {
 		if dropped := stripRepoLocalExecutionConfig(cfg); len(dropped) > 0 {
-			fmt.Fprintf(os.Stderr, "gortex: warning: ignoring settings from %s, a .gortex.yaml in the working directory: %s\n",
-				v.ConfigFileUsed(), strings.Join(dropped, "; "))
+			// Load runs more than once per daemon start; say it once.
+			cwdConfigWarning.Do(func() {
+				fmt.Fprintf(os.Stderr, "gortex: warning: ignoring settings from %s, a .gortex.yaml in the working directory: %s\n",
+					v.ConfigFileUsed(), strings.Join(dropped, "; "))
+			})
 		}
 		// GORTEX_EMBEDDING_* reach these keys through viper while the file is
 		// read; they are the operator's own, so keep them.
@@ -2004,6 +2008,10 @@ func Load(configPath string) (*Config, error) {
 
 	return cfg, nil
 }
+
+// cwdConfigWarning prints the working-directory config warning once per
+// process.
+var cwdConfigWarning sync.Once
 
 // loadedFromWorkingDir reports whether the config file Load used came from
 // somewhere other than the platform config dir — i.e. the working directory.
