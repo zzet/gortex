@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -102,4 +103,136 @@ func TestConfigRedactAcrossReadTools(t *testing.T) {
 	raw := readFileTool(t, srv, map[string]any{"path": cfgPath, "allow_secrets": true})
 	require.False(t, raw.IsError)
 	require.Contains(t, readText(t, raw), secretVal, "allow_secrets must serve the value verbatim")
+}
+
+// swapCanary is an identifier-safe marker that only the out-of-repo file
+// carries, so it survives body elision and AST capture and no handler can
+// produce it from graph metadata alone.
+const swapCanary = "GortexSwapCanary9f3a1c"
+
+const (
+	swapIndexedSource = "package app\n\nfunc Hello(name string) string {\n\treturn name\n}\n"
+	swapOutsideSource = "package app\n\nfunc Hello(" + swapCanary + " string) string {\n\treturn \"" + swapCanary + "\"\n}\n"
+)
+
+// swapIndexedFileForOutsideLink indexes a committed repo holding a regular
+// main.go, then replaces that file with a symlink to a same-shaped file
+// outside the repository. The graph keeps the node for the regular file.
+func swapIndexedFileForOutsideLink(t *testing.T) (*Server, string) {
+	t.Helper()
+	outside := filepath.Join(t.TempDir(), "outside.go")
+	require.NoError(t, os.WriteFile(outside, []byte(swapOutsideSource), 0o600))
+	repo := t.TempDir()
+	main := filepath.Join(repo, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(swapIndexedSource), 0o644))
+	initGitRepo(t, repo, "main.go")
+	srv := newSymlinkTestServer(t, repo)
+	require.NotNil(t, srv.graph.GetNode("main.go::Hello"), "fixture must index Hello")
+
+	require.NoError(t, os.Remove(main))
+	if err := os.Symlink(outside, main); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+	return srv, repo
+}
+
+func allResultText(res *mcplib.CallToolResult) string {
+	if res == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := mcplib.AsTextContent(c); ok {
+			b.WriteString(tc.Text)
+		}
+	}
+	return b.String()
+}
+
+// TestGraphReadHandlersRefuseFileSwappedForOutsideSymlink covers the handlers
+// that resolve a graph node to a path and read it: once an indexed file has
+// been replaced by a link out of the repository, none of them may serve the
+// link target's bytes.
+func TestGraphReadHandlersRefuseFileSwappedForOutsideSymlink(t *testing.T) {
+	call := func(t *testing.T, h func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error), args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = args
+		res, err := h(context.Background(), req)
+		require.NoError(t, err)
+		return res
+	}
+	cases := []struct {
+		name string
+		run  func(t *testing.T, srv *Server) *mcplib.CallToolResult
+	}{
+		{"nav_read", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			goTo := call(t, srv.handleNav, map[string]any{"action": "goto", "id": "main.go::Hello"})
+			require.False(t, goTo.IsError, allResultText(goTo))
+			return call(t, srv.handleNav, map[string]any{"action": "read"})
+		}},
+		{"prefetch_context_include_source", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			return call(t, srv.handlePrefetchContext, map[string]any{"task": "Hello", "include_source": true})
+		}},
+		{"diff_context", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			return call(t, srv.handleDiffContext, map[string]any{"scope": "unstaged", "format": "json"})
+		}},
+		{"get_editing_context_compress_bodies", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			return call(t, srv.handleGetEditingContext, map[string]any{"path": "main.go", "compress_bodies": true})
+		}},
+		{"search_ast", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			return call(t, srv.handleSearchAST, map[string]any{"pattern": "(function_declaration) @match", "language": "go"})
+		}},
+		{"safe_delete_symbol_dry_run", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			return call(t, srv.handleSafeDeleteSymbol, map[string]any{"id": "main.go::Hello", "dry_run": true})
+		}},
+		{"rename_symbol_dry_run", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			return call(t, srv.handleRenameSymbol, map[string]any{"id": "main.go::Hello", "new_name": "Greet", "dry_run": true})
+		}},
+		{"get_symbol_source", func(t *testing.T, srv *Server) *mcplib.CallToolResult {
+			return call(t, srv.handleGetSymbolSource, map[string]any{"id": "main.go::Hello"})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := swapIndexedFileForOutsideLink(t)
+			res := tc.run(t, srv)
+			require.NotContains(t, allResultText(res), swapCanary,
+				"%s served bytes from outside the repository", tc.name)
+		})
+	}
+}
+
+// TestGraphReadHandlersStillFollowInRepoSymlink pins the other half: an
+// indexed file replaced by a link to another file inside the same repository
+// is still served, so the guard is about leaving the repository, not links.
+func TestGraphReadHandlersStillFollowInRepoSymlink(t *testing.T) {
+	repo := t.TempDir()
+	main := filepath.Join(repo, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(swapIndexedSource), 0o644))
+	srv := newSymlinkTestServer(t, repo)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "shared"), 0o755))
+	shared := filepath.Join(repo, "shared", "hello.go.txt")
+	require.NoError(t, os.WriteFile(shared, []byte(swapOutsideSource), 0o644))
+	require.NoError(t, os.Remove(main))
+	if err := os.Symlink(shared, main); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"action": "goto", "id": "main.go::Hello"}
+	_, err := srv.handleNav(context.Background(), req)
+	require.NoError(t, err)
+	req.Params.Arguments = map[string]any{"action": "read"}
+	res, err := srv.handleNav(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, allResultText(res))
+	require.Contains(t, allResultText(res), swapCanary, "an in-repo link must still be served")
+
+	astReq := mcplib.CallToolRequest{}
+	astReq.Params.Arguments = map[string]any{"pattern": "(function_declaration) @match", "language": "go"}
+	astRes, err := srv.handleSearchAST(context.Background(), astReq)
+	require.NoError(t, err)
+	require.Contains(t, allResultText(astRes), swapCanary, "search_ast must still parse an in-repo link")
 }

@@ -478,6 +478,20 @@ func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) err
 	return s.guardResolvedPathWithinRepo(ctx, absPath, real)
 }
 
+// readFileWithinRepo is the disk read for a path resolved from the graph
+// (resolveNodePath / resolveGraphPath) whose bytes a handler uses or serves.
+// Those resolvers only join a stored repo-relative path onto its root, so a
+// file indexed as a regular file and later replaced by a link out of the
+// repository would otherwise be followed. Confinement is checked here, at the
+// read, so a caller cannot serve bytes from beyond the indexed roots by
+// forgetting the guard.
+func (s *Server) readFileWithinRepo(ctx context.Context, absPath string) ([]byte, error) {
+	if err := s.guardSymlinkWithinRepo(ctx, absPath); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(absPath)
+}
+
 // guardResolvedPathWithinRepo validates the resolved target that was actually
 // observed, not a fresh resolution of the caller's path. Physical reads use
 // this to bind repository confinement to the file handle whose bytes were

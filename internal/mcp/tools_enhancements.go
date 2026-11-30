@@ -653,7 +653,7 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 			n := candidates[i].Node
 			if n.StartLine > 0 && n.EndLine > 0 {
 				if absPath, err := s.resolveNodePath(ctx, n); err == nil {
-					if source, _, _, err := readLines(absPath, n.StartLine, n.EndLine, 0); err == nil {
+					if source, _, _, err := s.readLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0); err == nil {
 						candidates[i].Source = source
 					}
 				}
@@ -2806,7 +2806,7 @@ func (r scaffoldReader) ScaffoldNodeSource(node *graph.Node) (string, int, int, 
 	if path == "" {
 		return "", 0, 0, fmt.Errorf("could not resolve %s", node.FilePath)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := r.s.readFileWithinRepo(r.ctx, path)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -3141,7 +3141,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		// Source
 		if node.StartLine > 0 && node.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-				if source, _, _, readErr := readLines(absPath, node.StartLine, node.EndLine, 0); readErr == nil {
+				if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
 					info.Source = source
 				}
 			}

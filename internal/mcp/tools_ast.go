@@ -146,6 +146,10 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 		return nil, fmt.Errorf("search_ast: no graph available")
 	}
 	out := make([]astquery.Target, 0, 256)
+	// The engine re-reads every target from disk; confine each read to the
+	// indexed roots so a file swapped for a link out of the repository after
+	// indexing is skipped rather than parsed and echoed back in matches.
+	confine := func(absPath string) error { return s.guardSymlinkWithinRepo(ctx, absPath) }
 	// File nodes are a fraction of the node table; iterating the
 	// KindFile bucket via NodesByKind lets the backend stream only
 	// those rows instead of materialising the full table over cgo.
@@ -179,6 +183,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 			AbsPath:   abs,
 			GraphPath: n.FilePath,
 			Language:  lang,
+			Confine:   confine,
 		})
 		// .tsx files use the tsx grammar (a strict superset of the
 		// typescript grammar that adds JSX nodes). Emit a parallel
@@ -190,6 +195,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 				AbsPath:   abs,
 				GraphPath: n.FilePath,
 				Language:  "tsx",
+				Confine:   confine,
 			})
 		}
 	}
