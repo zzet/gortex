@@ -64,10 +64,8 @@ const (
 	// event storm, short enough that a view is current before the next query.
 	defaultCheckoutQuietWindow = 300 * time.Millisecond
 
-	// defaultCheckoutPollInterval is how often a coordinator signals itself.
-	// It is the only signal source an automatic checkout has today (see
-	// CheckoutCoordinatorConfig.PollInterval), so it bounds how stale a
-	// worktree's view can be.
+	// defaultCheckoutPollInterval is the fallback when native file events are
+	// unavailable. A live watcher may use a longer backstop between samples.
 	defaultCheckoutPollInterval = 15 * time.Second
 
 	// maxCheckoutPollBackoff caps how far the poll backs off, for a missing
@@ -296,6 +294,9 @@ type CheckoutCoordinatorConfig struct {
 	// probed with exponential backoff up to five minutes (or PollInterval if
 	// longer); lifecycle reconciliation owns retirement.
 	PollInterval time.Duration
+	// BackstopPoll spaces routine samples while the file watcher is live.
+	// Values no greater than PollInterval leave the schedule unchanged.
+	BackstopPoll time.Duration
 	// Retain bounds the commit generations kept for re-routing; <= 0 takes
 	// defaultRetainedCommitLayers.
 	Retain int
@@ -536,6 +537,7 @@ type CheckoutCoordinator struct {
 
 	quiet           time.Duration
 	poll            time.Duration
+	backstopPoll    time.Duration
 	retain          int
 	configHash      string
 	extractors      string
@@ -918,6 +920,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		requestBase:     cfg.RequestBase,
 		quiet:           cfg.Debounce,
 		poll:            cfg.PollInterval,
+		backstopPoll:    cfg.BackstopPoll,
 		retain:          cfg.Retain,
 		config:          frozen,
 		configSections:  slices.Clone(cfg.ConfigSections),
@@ -1158,6 +1161,7 @@ func (c *CheckoutCoordinator) run() {
 	defer stopTimer(quiet)
 
 	pollDelay := c.poll
+	var nextBackstop time.Time
 	var pollC <-chan time.Time
 	var pollTimer *time.Timer
 	if c.poll > 0 {
@@ -1218,6 +1222,8 @@ func (c *CheckoutCoordinator) run() {
 			// for explicit demand and leave clocks, routes and leases to the
 			// lifecycle, but do not fork git against a missing directory.
 			if _, err := os.Stat(c.root); errors.Is(err, os.ErrNotExist) {
+				nextBackstop = time.Time{}
+				pollDelay = max(c.poll, pollDelay)
 				limit := max(c.poll, maxCheckoutPollBackoff)
 				if pollDelay > limit/2 {
 					pollDelay = limit
@@ -1226,7 +1232,19 @@ func (c *CheckoutCoordinator) run() {
 				}
 			} else {
 				pollDelay = c.failedCyclePollDelay()
-				c.Signal("poll")
+				// Keep the cheap root/liveness probe on its ordinary cadence: a
+				// stopped watcher or a failed cycle must not wait out the backstop.
+				if c.backstopPoll > c.poll && c.failedCycles.Load() == 0 && c.filesystemWatchLive() {
+					now := time.Now()
+					if !now.Before(nextBackstop) {
+						c.Signal("poll")
+						nextBackstop = now.Add(c.backstopPoll)
+					}
+					pollDelay = min(pollDelay, nextBackstop.Sub(now))
+				} else {
+					nextBackstop = time.Time{}
+					c.Signal("poll")
+				}
 			}
 			pollTimer.Reset(pollDelay)
 		case <-armed:

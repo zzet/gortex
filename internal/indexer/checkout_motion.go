@@ -192,6 +192,23 @@ func (c *CheckoutCoordinator) attachFilesystemWatch(w *checkoutWatch) {
 	}
 }
 
+// filesystemWatchLive distinguishes an attached watcher from one whose
+// event loop has exited. The loop closes done on every exit path.
+func (c *CheckoutCoordinator) filesystemWatchLive() bool {
+	c.motion.mu.Lock()
+	defer c.motion.mu.Unlock()
+	w := c.motion.watch
+	if w == nil || w.done == nil {
+		return false
+	}
+	select {
+	case <-w.done:
+		return false
+	default:
+		return true
+	}
+}
+
 // startFilesystemWatch owns a startup admitted before Cancel. Admission and
 // WaitGroup Add share the source gate, so Close cannot miss a late attachment.
 func (c *CheckoutCoordinator) startFilesystemWatch(start func(context.Context) (*checkoutWatch, error)) bool {

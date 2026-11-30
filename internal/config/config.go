@@ -559,10 +559,7 @@ type ContractAnalysisConfig struct {
 	LinkedThrottleInterval string `mapstructure:"linked_throttle_interval" yaml:"linked_throttle_interval,omitempty"`
 }
 
-// ViewsConfig is the `views:` block. It bounds how much payload the
-// generations behind pinned ref views keep, per graph. Nothing else in a
-// repository's configuration governs a view: which views exist is decided by
-// what callers select, so retention is the only knob there is.
+// ViewsConfig governs ref-view retention and automatic checkout behavior.
 type ViewsConfig struct {
 	// RetainInactive is how long a generation survives after the last
 	// selection of the view serving it, as a Go duration ("168h"). Empty
@@ -580,6 +577,9 @@ type ViewsConfig struct {
 	// worktree add` after the daemon is up builds its view eagerly on
 	// discovery. The GORTEX_WORKTREE_LAZY_ACTIVATION env var overrides it.
 	LazyWorktreeActivation bool `mapstructure:"lazy_worktree_activation" yaml:"lazy_worktree_activation,omitempty"`
+	// BackstopPoll spaces background samples of checkouts with a live watcher.
+	// Empty keeps the ordinary polling interval, including for Git-only changes.
+	BackstopPoll string `mapstructure:"backstop_poll" yaml:"backstop_poll,omitempty"`
 }
 
 // RetainInactiveDuration parses RetainInactive. An empty or malformed value

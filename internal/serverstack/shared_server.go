@@ -747,12 +747,19 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			logger.Warn("serverstack: views.retain_inactive is not a positive duration; using the shipped window",
 				zap.String("value", conf.Views.RetainInactive))
 		}
+		backstop, err := time.ParseDuration(conf.Views.BackstopPoll)
+		if conf.Views.BackstopPoll != "" && (err != nil || backstop <= 0) {
+			logger.Warn("serverstack: views.backstop_poll is not a positive duration; using ordinary checkout polling",
+				zap.String("value", conf.Views.BackstopPoll))
+			backstop = 0
+		}
 		lifecycle, lerr := indexer.NewCheckoutLifecycle(indexer.CheckoutLifecycleConfig{
 			MultiIndexer:  mi,
 			ConfigManager: cm,
 			Graph:         g,
 			Logger:        logger,
 			LazyWorktrees: conf.Views.LazyWorktreeActivation,
+			BackstopPoll:  backstop,
 			// A linked worktree's plain save wakes its coordinator.
 			WatchCheckouts: true,
 			RefViews: indexer.RefViewRetention{

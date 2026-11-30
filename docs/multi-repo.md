@@ -288,6 +288,14 @@ while the daemon is running is built eagerly on discovery by default — set
 which overrides the file either way) to defer those too, for worktree-heavy trees
 that never want an unselected view built.
 
+**Reducing idle Git processes.** To sample a watched worktree less often,
+set `views.backstop_poll: 10m` in the daemon configuration and restart it.
+File edits, watcher overflow and explicit refreshes still wake the coordinator
+without waiting for the backstop. Changes that produce no watched file event
+(for example, a Git ref update) can take until the next sample to appear.
+The default is unchanged: a routine poll every 15 seconds. Worktrees without
+a running watcher keep that cadence regardless of the setting.
+
 **One corpus, layered per checkout.** The primary corpus is the index built
 from one checkout of the family; every automatic checkout is served by composing
 two generations on top of it — a **commit layer** that turns the corpus at the

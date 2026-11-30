@@ -3,14 +3,24 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/zzet/gortex/internal/gitstate"
 )
 
 func scheduleOnlyCoordinator(checkoutID, root string, poll, quiet time.Duration, cycleDone func()) *CheckoutCoordinator {
-	c := &CheckoutCoordinator{
+	c := newScheduleOnlyCoordinator(checkoutID, root, poll, quiet, cycleDone)
+	go c.run()
+	return c
+}
+
+func newScheduleOnlyCoordinator(checkoutID, root string, poll, quiet time.Duration, cycleDone func()) *CheckoutCoordinator {
+	return &CheckoutCoordinator{
 		checkoutID: checkoutID,
 		root:       root,
 		quiet:      quiet,
@@ -27,8 +37,6 @@ func scheduleOnlyCoordinator(checkoutID, root string, poll, quiet time.Duration,
 			}
 		},
 	}
-	go c.run()
-	return c
 }
 
 func TestInitialCheckoutPollDelayIsStableAndDistributed(t *testing.T) {
@@ -162,5 +170,59 @@ func TestCheckoutExplicitSignalDoesNotWaitForPollPhase(t *testing.T) {
 		if err := coordinator.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
+	})
+}
+
+func TestCheckoutWatchedBackstop(t *testing.T) {
+	const interval, quiet = 15 * time.Second, time.Millisecond
+	const backstop = 10*time.Minute + 3*time.Second // not a multiple of the probe interval
+	const id = "watched-checkout"
+	builderIsolateGit(t)
+	root := t.TempDir()
+	builderGit(t, root, "init")
+	path := filepath.Join(root, "tracked.go")
+	if err := os.WriteFile(path, []byte("package old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	builderGit(t, root, "add", "tracked.go")
+	builderGit(t, root, "commit", "-m", "baseline")
+	synctest.Test(t, func(t *testing.T) {
+		sampler, err := gitstate.NewDirtySampler(root, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := newScheduleOnlyCoordinator(id, root, interval, quiet, nil)
+		c.sampler = sampler
+		c.backstopPoll = backstop
+		done := make(chan struct{})
+		stopWatch := sync.OnceFunc(func() { close(done) })
+		c.motion.watch = &checkoutWatch{done: done, cancel: stopWatch}
+		go c.run()
+		defer func() { _ = c.Close() }()
+		advance := func(d time.Duration, want uint64) {
+			t.Helper()
+			time.Sleep(d)
+			synctest.Wait()
+			if got := sampler.SamplesTaken(); got != want {
+				t.Fatalf("after advancing %s: %d fenced Git samples, want %d", d, got, want)
+			}
+		}
+		advance(initialCheckoutPollDelay(id, interval)+quiet, 1)
+		advance(backstop-2*time.Second, 1)
+		if err := os.WriteFile(path, []byte("package changed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c.noteFilesystemChange([]string{path})
+		advance(quiet, 2)
+		snap, _, ok := sampler.LatestSampleSince(sampler.LastSampleStarted())
+		if !ok || len(snap.Entries) != 1 || snap.Entries[0].Path != "tracked.go" {
+			t.Fatalf("watcher-triggered sample did not see the tracked edit: %+v", snap.Entries)
+		}
+		c.noteFilesystemChange(nil) // overflow must still request a sample
+		advance(quiet, 3)
+		advance(2*time.Second, 4) // bounded repair for a missed event
+		stopWatch()               // the pointer remains attached after backend failure
+		advance(interval, 5)
+		advance(interval, 6)
 	})
 }

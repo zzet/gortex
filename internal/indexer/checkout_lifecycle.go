@@ -108,6 +108,8 @@ type CheckoutLifecycleConfig struct {
 	// it is selected, the same way the startup inventory is always deferred.
 	// The GORTEX_WORKTREE_LAZY_ACTIVATION env var overrides it either way.
 	LazyWorktrees bool
+	// BackstopPoll is the optional longer poll interval for watched checkouts.
+	BackstopPoll time.Duration
 	// WatchCheckouts gives every automatic checkout's coordinator a file
 	// watcher rooted at its working tree (checkout_watch.go), so a plain save
 	// in a linked worktree wakes its coordinator instead of waiting for the
@@ -385,6 +387,7 @@ type CheckoutLifecycle struct {
 	cfgLazyWorktrees bool
 	// cfgWatchCheckouts is CheckoutLifecycleConfig.WatchCheckouts.
 	cfgWatchCheckouts bool
+	backstopPoll      time.Duration
 
 	// refViewMu guards the per-repository ref-view manager cache alone. A
 	// manager holds no per-request state, so the lock covers only the map.
@@ -505,6 +508,7 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	// out of it — without editing the file the daemon reads.
 	l.cfgLazyWorktrees = cfg.LazyWorktrees
 	l.cfgWatchCheckouts = cfg.WatchCheckouts
+	l.backstopPoll = cfg.BackstopPoll
 	if value, ok := worktreeLazyActivationEnv(); ok {
 		l.cfgLazyWorktrees = value
 	}
@@ -2788,7 +2792,8 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		// The watcher's own debounce is the quiet window: both coalesce the
 		// same event storms, and a checkout whose watch configuration says how
 		// long to wait means it for its views too.
-		Debounce: time.Duration(watch.DebounceMs) * time.Millisecond,
+		Debounce:     time.Duration(watch.DebounceMs) * time.Millisecond,
+		BackstopPoll: l.backstopPoll,
 	})
 	if err != nil {
 		return nil, err
