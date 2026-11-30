@@ -25,7 +25,11 @@ func (c *contractCapturedCore) repoForID(id string) (string, error) {
 	repo := ""
 	found := false
 	for candidate := range c.readers {
-		if candidate != "" && strings.HasPrefix(id, candidate+"/") && (!found || len(candidate) > len(repo)) {
+		// Resolver stubs have repository identity but no source-file path:
+		// repo::stdlib::net/http::HandlerFunc. Route only recognised stub
+		// namespaces of an admitted repository, never arbitrary repo:: IDs.
+		owned := strings.HasPrefix(id, candidate+"/") || (graph.IsStub(id) && strings.HasPrefix(id, candidate+"::"))
+		if candidate != "" && owned && (!found || len(candidate) > len(repo)) {
 			repo = candidate
 			found = true
 		}

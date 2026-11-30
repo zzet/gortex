@@ -1,3 +1,26 @@
+PROJECT_NAME := gortex
+PROJECT_PATHS := $(shell PROJECT=$(PROJECT_NAME) bash scripts/project-tmp.sh init)
+ifneq ($(.SHELLSTATUS),0)
+$(error Invalid project temporary root)
+endif
+$(foreach pair,$(PROJECT_PATHS),$(eval $(pair)))
+export PROJECT_TMP_ROOT
+export TMPDIR := $(TEST_ROOT)
+export TMP := $(TEST_ROOT)
+export TEMP := $(TEST_ROOT)
+export GOCACHE := $(CACHE_ROOT)/go-build
+export GOMODCACHE := $(CACHE_ROOT)/go-mod
+export GOPATH := $(CACHE_ROOT)/go-path
+LOCAL_GO := /workspace/apps/gortex/toolchains/go1.27.3/bin/go
+GO ?= $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
+ifneq ($(wildcard $(LOCAL_GO)),)
+export GOROOT := /workspace/apps/gortex/toolchains/go1.27.3
+export GOTOOLCHAIN := local
+export PATH := /workspace/apps/gortex/toolchains/go1.27.3/bin:$(PATH)
+else
+export GOTOOLCHAIN := auto
+endif
+
 BINARY    := gortex
 
 # Disable strict aliasing in tree-sitter C/C++ dependencies (see #821).
@@ -308,3 +331,9 @@ eval-compare:
 
 eval-tools:
 	$(EVAL_ANALYZE) tool-usage results/
+
+.PHONY: local-release-build local-profile
+local-release-build:
+	$(GO) build -trimpath -tags netgo,osusergo,static_link -ldflags '-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)' -o $(BUILD_ROOT)/gortex ./cmd/gortex/
+local-profile:
+	$(GO) test -trimpath $(PROFILE_ARGS) $(PROFILE_PACKAGE)
