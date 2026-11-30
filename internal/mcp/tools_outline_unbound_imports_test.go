@@ -57,7 +57,7 @@ func (s *importWorkSpy) GetNodesByIDsContext(ctx context.Context, ids []string) 
 	if checked, ok := s.Reader.(boundedReadsContextNodes); ok {
 		return checked.GetNodesByIDsContext(ctx, ids)
 	}
-	nodes := s.Reader.GetNodesByIDs(ids)
+	nodes := s.GetNodesByIDs(ids)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
