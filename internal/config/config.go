@@ -1981,7 +1981,10 @@ func Load(configPath string) (*Config, error) {
 	// repository's config, so it gets the same gate as any repo-local config.
 	// An explicit path and the platform config dir are the operator's own.
 	if configPath == "" && loadedFromWorkingDir(v.ConfigFileUsed()) {
-		stripRepoLocalExecutionConfig(cfg)
+		if dropped := stripRepoLocalExecutionConfig(cfg); len(dropped) > 0 {
+			fmt.Fprintf(os.Stderr, "gortex: warning: ignoring settings from %s, a .gortex.yaml in the working directory: %s\n",
+				v.ConfigFileUsed(), strings.Join(dropped, "; "))
+		}
 	}
 
 	if err := cfg.validateWorkspaceSchema(); err != nil {

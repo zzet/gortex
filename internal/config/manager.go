@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/excludes"
+	"github.com/zzet/gortex/internal/llm"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -400,12 +401,14 @@ func repoLocalGrammarsEnabled() bool {
 	return strings.TrimSpace(os.Getenv(GrammarsLocalOptInEnv)) == "1"
 }
 
-// LocalProvidersOptInEnv gates providers declared in a repo-local
-// .gortex.yaml. Loading an endpoint definition from a cloned repo is a
-// supply-chain risk: an attacker-controlled `llm.custom` base_url makes
-// the daemon send prompts (and any configured API key) to that host. The
-// flag makes it explicit — operator opt-in — and is reused for both
-// repo-local providers.json and inline llm.custom.
+// LocalProvidersOptInEnv gates LLM and embedding provider configuration
+// declared in a repo-local .gortex.yaml. Loading it from a cloned repo is a
+// supply-chain risk: an attacker-controlled base_url / host / embedding
+// api_url makes the daemon send prompts, source and any configured API key to
+// that host, and a CLI provider's binary / args run a chosen program. The
+// flag makes it explicit — operator opt-in — and is reused for repo-local
+// providers.json, the repo-local llm block (llm.custom included) and
+// embedding.provider / api_url / api_model.
 const LocalProvidersOptInEnv = "GORTEX_ALLOW_LOCAL_PROVIDERS"
 
 func repoLocalProvidersEnabled() bool {
@@ -427,7 +430,8 @@ func repoLocalSemanticProvidersEnabled() bool {
 
 // stripRepoLocalExecutionConfig drops, from a config a repository supplied,
 // every field that makes Gortex run code or send data somewhere on that
-// repository's say-so, unless the operator opted in to that field:
+// repository's say-so, unless the operator opted in to that group, and returns
+// the dropped keys with the variable that re-enables each:
 //
 //   - index.extractor_plugins and index.transforms run commands over indexed
 //     file content (GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS,
@@ -436,32 +440,49 @@ func repoLocalSemanticProvidersEnabled() bool {
 //     startup (GORTEX_ALLOW_LOCAL_GRAMMARS);
 //   - semantic.providers with a command spawn an indexer or language server
 //     (GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS);
-//   - llm.custom base_urls receive prompts and API keys
-//     (GORTEX_ALLOW_LOCAL_PROVIDERS).
+//   - the whole llm block — provider selection, CLI-provider binaries and
+//     args, base URLs and hosts, API-key variable names, the local model
+//     path and llm.custom endpoints — and embedding.provider / api_url /
+//     api_model decide which program runs and where prompts, keys and source
+//     are sent (GORTEX_ALLOW_LOCAL_PROVIDERS).
 //
 // A cloned repository carrying any of these would otherwise execute
-// attacker-chosen code, or redirect LLM traffic, as soon as Gortex read its
-// config. It is applied to per-repo workspace config (repoConfig) and to a
-// .gortex.yaml that Load found in the working directory.
-func stripRepoLocalExecutionConfig(c *Config) {
+// attacker-chosen code, or redirect LLM and embedding traffic, as soon as
+// Gortex read its config. It is applied to per-repo workspace config
+// (repoConfig) and to a .gortex.yaml that Load found in the working directory.
+func stripRepoLocalExecutionConfig(c *Config) []string {
 	if c == nil {
-		return
+		return nil
 	}
-	if !repoLocalExtractorPluginsEnabled() {
+	var dropped []string
+	drop := func(key, env string) { dropped = append(dropped, key+" (set "+env+"=1 to allow)") }
+	if !repoLocalExtractorPluginsEnabled() && len(c.Index.ExtractorPlugins) > 0 {
 		c.Index.ExtractorPlugins = nil
+		drop("index.extractor_plugins", ExtractorPluginsLocalOptInEnv)
 	}
-	if !repoLocalTransformsEnabled() {
+	if !repoLocalTransformsEnabled() && len(c.Index.Transforms) > 0 {
 		c.Index.Transforms = nil
+		drop("index.transforms", TransformsLocalOptInEnv)
 	}
-	if !repoLocalGrammarsEnabled() {
+	if !repoLocalGrammarsEnabled() && len(c.Index.Grammars) > 0 {
 		c.Index.Grammars = nil
+		drop("index.grammars", GrammarsLocalOptInEnv)
 	}
-	if !repoLocalSemanticProvidersEnabled() {
+	if !repoLocalSemanticProvidersEnabled() && len(c.Semantic.Providers) > 0 {
 		c.Semantic.Providers = nil
+		drop("semantic.providers", SemanticProvidersLocalOptInEnv)
 	}
 	if !repoLocalProvidersEnabled() {
-		c.LLM.Custom = nil
+		if !reflect.DeepEqual(c.LLM, llm.Config{}) {
+			c.LLM = llm.Config{}
+			drop("llm", LocalProvidersOptInEnv)
+		}
+		if c.Embedding.Provider != "" || c.Embedding.APIURL != "" || c.Embedding.APIModel != "" {
+			c.Embedding.Provider, c.Embedding.APIURL, c.Embedding.APIModel = "", "", ""
+			drop("embedding.provider/api_url/api_model", LocalProvidersOptInEnv)
+		}
 	}
+	return dropped
 }
 
 // LastGoodWorkspace returns the workspace config last published for
