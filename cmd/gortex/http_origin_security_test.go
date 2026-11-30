@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -28,9 +29,13 @@ import (
 // The token-less loopback bind is the case under test: a page the user opens
 // must not read repository files, query the graph, or overwrite files, and
 // local clients (no Origin header) must keep working.
-func TestHTTPBrowserOriginBlocksFileWrites(t *testing.T) {
+func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 	for _, surface := range []string{"mcp-server", "daemon", "eval-server"} {
-		for _, corsOrigin := range []string{"", "*"} {
+		corsOrigins := []string{"", "*"}
+		if surface == "eval-server" {
+			corsOrigins = []string{""} // eval-server has no CORS option
+		}
+		for _, corsOrigin := range corsOrigins {
 			t.Run(surface+"/cors="+corsOrigin, func(t *testing.T) {
 				root := t.TempDir()
 				g := graph.New()
@@ -38,19 +43,17 @@ func TestHTTPBrowserOriginBlocksFileWrites(t *testing.T) {
 				idx := indexer.New(g, parser.NewRegistry(), config.IndexConfig{}, logger)
 				idx.SetRootPath(root)
 				srv := gortexmcp.NewServer(query.NewEngine(g), g, idx, nil, logger, nil)
-				api := server.NewHandler(srv.MCPServer(), g, "test", logger)
 				var h http.Handler
-				if surface == "daemon" {
+				switch surface {
+				case "daemon":
+					api := server.NewHandler(srv.MCPServer(), g, "test", logger)
 					h = composeDaemonHTTPHandler(http.NotFoundHandler(), api, func() string { return "" }, corsOrigin)
-				} else {
+				case "eval-server":
+					// The handler runEvalServer actually serves.
+					h = newEvalHTTPServer(eval.NewHandler(srv.MCPServer(), g, "test", logger), "127.0.0.1:0", "").Handler
+				default:
+					api := server.NewHandler(srv.MCPServer(), g, "test", logger)
 					h = composeMCPServerHandler(api, "", corsOrigin)
-				}
-				// The eval-server composes its handler via
-				// composeEvalServerHandler (WithAuth inside browserOriginGuard,
-				// mirroring the daemon and mcp --server surfaces).
-				if surface == "eval-server" {
-					evalHandler := eval.NewHandler(srv.MCPServer(), g, "test", logger)
-					h = composeEvalServerHandler(evalHandler, "")
 				}
 
 				target := filepath.Join(root, ".git", "hooks", "pre-commit")
@@ -99,6 +102,30 @@ func TestHTTPBrowserOriginBlocksFileWrites(t *testing.T) {
 					}
 				}
 
+				if surface == "eval-server" {
+					// The eval-only augment route and a plain graph read go
+					// through the same guard.
+					serve := func(method, path, origin, body string) *httptest.ResponseRecorder {
+						req := httptest.NewRequest(method, path, strings.NewReader(body))
+						req.Header.Set("Content-Type", "text/plain")
+						if origin != "" {
+							req.Header.Set("Origin", origin)
+						}
+						rec := httptest.NewRecorder()
+						h.ServeHTTP(rec, req)
+						return rec
+					}
+					for _, r := range []struct{ method, path, body string }{
+						{http.MethodPost, "/v1/augment", `{"pattern":"main"}`},
+						{http.MethodGet, "/v1/graph", ""},
+					} {
+						blocked := serve(r.method, r.path, "https://evil.example", r.body)
+						require.Equal(t, http.StatusForbidden, blocked.Code, "%s %s: %s", r.method, r.path, blocked.Body.String())
+						local := serve(r.method, r.path, "", r.body)
+						require.Equal(t, http.StatusOK, local.Code, "%s %s: %s", r.method, r.path, local.Body.String())
+					}
+				}
+
 				// Prove the fixture really can read, query, and write through
 				// these routes, and that non-browser loopback clients retain
 				// their existing access.
@@ -144,6 +171,9 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 				{name: "trusted authenticated", origin: trusted, cors: trusted, allowed: []string{trusted}, token: "secret", authorization: "Bearer secret", want: http.StatusOK},
 				{name: "auth does not bypass origin", origin: "https://evil.example", cors: "*", token: "secret", authorization: "Bearer secret", want: http.StatusForbidden},
 			} {
+				if surface == "eval-server" && tc.allowed != nil {
+					continue // eval-server has no trusted-origin allowlist
+				}
 				t.Run(tc.name, func(t *testing.T) {
 					daemonHTTPAllowedOrigins = tc.allowed
 					reached := false
@@ -161,10 +191,9 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 							paths = append(paths, "/mcp", "/healthz")
 						}
 					} else if surface == "eval-server" {
-						// eval-server has no CORS or trusted-origin
-						// configuration: every browser origin is refused,
-						// with or without a token.
-						h = composeEvalServerHandler(inner, tc.token)
+						// The handler runEvalServer serves, with or without
+						// a token. eval-server has no CORS option.
+						h = newEvalHTTPServer(inner, "127.0.0.1:0", tc.token).Handler
 						paths = append(paths, "/v1/augment")
 					} else {
 						h = composeMCPServerHandler(inner, tc.token, tc.cors)
@@ -184,9 +213,6 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 								rec := httptest.NewRecorder()
 								h.ServeHTTP(rec, req)
 								want := tc.want
-								if surface == "eval-server" && tc.origin != "" {
-									want = http.StatusForbidden
-								}
 								if method == http.MethodOptions && tc.cors != "" && want != http.StatusForbidden {
 									want = http.StatusNoContent
 								}

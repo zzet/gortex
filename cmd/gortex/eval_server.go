@@ -108,10 +108,7 @@ func runEvalServer(cmd *cobra.Command, args []string) error {
 	if authToken == "" {
 		fmt.Fprintln(os.Stderr, "[gortex] eval-server: unauthenticated mode; localhost only")
 	}
-	httpServer := &http.Server{
-		Addr:    addr,
-		Handler: composeEvalServerHandler(handler, authToken),
-	}
+	httpServer := newEvalHTTPServer(handler, addr, authToken)
 
 	fmt.Fprintf(os.Stderr, "[gortex] eval-server listening on http://%s\n", addr)
 
@@ -150,4 +147,14 @@ func runEvalServer(cmd *cobra.Command, args []string) error {
 // no Origin header and keep working.
 func composeEvalServerHandler(handler http.Handler, token string) http.Handler {
 	return browserOriginGuard(server.WithAuth(handler, token), nil)
+}
+
+// newEvalHTTPServer builds the eval-server's listener with its handler
+// composed by composeEvalServerHandler, so the served handler is always
+// the guarded one.
+func newEvalHTTPServer(handler http.Handler, addr, token string) *http.Server {
+	return &http.Server{
+		Addr:    addr,
+		Handler: composeEvalServerHandler(handler, token),
+	}
 }
