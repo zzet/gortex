@@ -142,7 +142,13 @@ presence of one:
   system rules (never the home / filesystem-root one): the git work tree that
   contains the session's own working directory — the harness chose it, not
   the model — and a root you already track or configured, which adds nothing
-  to the boundary.
+  to the boundary. That working directory is the one the client reports for
+  the session (the stdio proxy stamps its host process's current directory on
+  each call), not a value a tool argument can set. Tracked roots are resolved
+  again on every request, and one that has since become a symlink to `/` or
+  your home directory is dropped from the boundary. Agent sessions must not be
+  able to write Git metadata either (including `.git/worktrees`, which the
+  linked-worktree allowance trusts); see the Git metadata section.
   What remains: **an agent session can still track any other git repository
   the daemon's user can read**, which puts that repository inside the
   boundary for every session — cross-repository work depends on it. The
