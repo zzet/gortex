@@ -52,7 +52,7 @@ var sourceValuePatterns = []valuePattern{
 	// Stripe live secret / restricted keys.
 	{re: regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{16,}\b`)},
 	// Slack tokens and incoming-webhook URLs.
-	{re: regexp.MustCompile(`\bxox[abpe]-[A-Za-z0-9-]{10,}\b`)},
+	{re: regexp.MustCompile(`\bxox[abpers]-[A-Za-z0-9-]{10,}\b`)},
 	{re: regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+`)},
 	// npm access token.
 	{re: regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`)},
@@ -199,7 +199,7 @@ var nonSecretSuffixes = map[string]bool{
 	"min": true, "max": true, "size": true, "ttl": true, "timeout": true, "expiry": true,
 	"expires": true, "count": true, "enabled": true, "disabled": true, "required": true,
 	"format": true, "prefix": true, "field": true, "param": true, "env": true, "var": true,
-	"mode": true, "policy": true, "version": true, "limit": true, "ref": true,
+	"mode": true, "policy": true, "version": true, "limit": true, "ref": true, "id": true,
 }
 
 // codeValuePattern matches an unquoted value that is a code expression rather
@@ -270,7 +270,7 @@ var urlKeyUserPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([A-Za-z
 // userinfo passwords and keys, and the values of credential-named keys. It
 // returns the redacted text and the number of spans withheld.
 func Secrets(body string) (string, int) {
-	return redact(body, false)
+	return redact(body, false, false)
 }
 
 // SecretsInCode is Secrets for text that quotes source code (review comment
@@ -278,7 +278,7 @@ func Secrets(body string) (string, int) {
 // readable and stops at statement punctuation. Literals are redacted as
 // Secrets does.
 func SecretsInCode(body string) (string, int) {
-	return redact(body, true)
+	return redact(body, true, false)
 }
 
 // Values redacts only the high-precision value-shaped credentials
@@ -288,7 +288,9 @@ func Values(body string) (string, int) {
 	return applyValuePatterns(body, sourceValuePatterns)
 }
 
-func redact(body string, code bool) (string, int) {
+// redact is Secrets / SecretsInCode; env marks dotenv-style text, where a
+// quoted sentence is still a value, never a UI string.
+func redact(body string, code, env bool) (string, int) {
 	if body == "" {
 		return body, 0
 	}
@@ -313,14 +315,14 @@ func redact(body string, code bool) (string, int) {
 		return sub[1] + Placeholder + "@"
 	})
 	n := 0
-	out, n = redactAssignments(out, code, 0)
+	out, n = redactAssignments(out, code, env, 0)
 	return out, hits + n
 }
 
 // redactAssignments redacts the value of every credential-named assignment. A
 // candidate whose key is not a credential is searched again inside its value,
 // so a connection string such as `STORAGE=…;AccountKey=…` is still found.
-func redactAssignments(body string, code bool, depth int) (string, int) {
+func redactAssignments(body string, code, env bool, depth int) (string, int) {
 	re := assignPattern
 	if code {
 		re = assignCodePattern
@@ -359,7 +361,7 @@ func redactAssignments(body string, code bool, depth int) (string, int) {
 		}
 		if !KeyIsCredential(key) {
 			if depth < 3 && !quoted {
-				inner, n := redactAssignments(value, code, depth+1)
+				inner, n := redactAssignments(value, code, env, depth+1)
 				hits += n
 				return m[:start] + inner + m[end:]
 			}
@@ -371,6 +373,11 @@ func redactAssignments(body string, code bool, depth int) (string, int) {
 		keep := IsNonSecretValue(value)
 		if !keep && !quoted {
 			keep = IsNonSecretValue(strings.Fields(value)[0])
+		}
+		// A quoted human sentence (a locale string under forgot_password) is
+		// UI text — except in a dotenv file, where every value is a value.
+		if !keep && quoted && !env {
+			keep = sentencePattern.MatchString(strings.TrimSpace(value))
 		}
 		if len([]rune(strings.TrimSpace(value))) < 6 || keep || value == Placeholder {
 			return m
@@ -390,7 +397,7 @@ func redactAssignments(body string, code bool, depth int) (string, int) {
 // referencePattern matches a value that refers to a secret held elsewhere
 // rather than holding it: ${VAR}, $VAR, ${{ expr }}, {{ template }}, %(name)s,
 // #{interp}, <%= erb %>.
-var referencePattern = regexp.MustCompile(`^(?:\$\{\{.*\}\}|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|%\([A-Za-z0-9_.-]+\)[sdr]|#\{[^}]*\}|<%=?.*%>)(?:\s|$)`)
+var referencePattern = regexp.MustCompile(`^(?:\$\{\{.*\}\}|\$\{[^}]*\}|\$[A-Z_][A-Z0-9_]*|\{\{.*\}\}|%\([A-Za-z0-9_.-]+\)[sdr]|#\{[^}]*\}|<%=?.*%>)(?:\s|$)`)
 
 // nonSecretWords are values a credential-named key takes when it holds a
 // setting, not a secret: booleans and the enums auth / fetch options use.
@@ -403,23 +410,54 @@ var nonSecretWords = map[string]bool{
 	"jwt": true, "hmac": true, "token": true, "password": true, "secret": true, "inherit": true,
 }
 
-// identifierRefPattern matches a value that names another identifier
-// (user_session_id, secretName, db-password-ref).
-var identifierRefPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*(?:[_.-][A-Za-z0-9]+)*(?:[_.-](?:id|name|ref|key_ref|secret_ref)|Id|Name|Ref)$`)
+// pathRoots are the top-level directories a credential's file path starts
+// with; an arbitrary leading slash is not enough (base64 contains '/').
+var pathRoots = []string{"/etc/", "/run/", "/var/", "/usr/", "/opt/", "/home/", "/Users/", "/tmp/",
+	"/private/", "/srv/", "/mnt/", "/proc/", "/dev/", "/root/", "/secrets/", "/certs/"}
 
-// pathValuePattern matches a file-system path (/etc/ssl/private/client.key,
-// ./certs/key.pem, ~/.ssh/id_rsa, C:\keys\a.pfx): where the secret lives,
-// not the secret.
-var pathValuePattern = regexp.MustCompile(`^(?:/|\./|\.\./|~/|[A-Za-z]:\\)[^\s]*[/\\][^\s]*$`)
+// pathExtPattern matches a file extension on a path's last segment.
+var pathExtPattern = regexp.MustCompile(`/[^/\s]*\.[A-Za-z0-9]{1,8}$`)
+
+// base64SecretPattern matches a long base64 run, which is a secret even when
+// it happens to start with or contain '/'.
+var base64SecretPattern = regexp.MustCompile(`^[A-Za-z0-9+/=]{20,}$`)
+
+// isPathValue reports a file-system path (/etc/ssl/private/client.key,
+// ./certs/key.pem, ~/.ssh/id_rsa, C:\keys\a.pfx): where a secret lives, not
+// the secret. A long base64 value with mixed case and digits never counts.
+func isPathValue(t string) bool {
+	if t == "" || strings.ContainsAny(t, " \t") {
+		return false
+	}
+	if base64SecretPattern.MatchString(t) && strings.ContainsAny(t, "0123456789") &&
+		strings.ToLower(t) != t && strings.ToUpper(t) != t {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") || strings.HasPrefix(t, "~/"):
+		return true
+	case len(t) > 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/'):
+		return true
+	case strings.HasPrefix(t, "/"):
+		for _, root := range pathRoots {
+			if strings.HasPrefix(t, root) {
+				return true
+			}
+		}
+		return pathExtPattern.MatchString(t)
+	}
+	return false
+}
 
 // sentencePattern matches human text such as a locale string under a key like
-// forgot_password: three or more words of letters ending in punctuation.
+// forgot_password: three or more words of letters ending in punctuation. It
+// only exempts quoted values outside dotenv files (see redactAssignments).
 var sentencePattern = regexp.MustCompile(`^[\p{L}'’,]+(?:\s+[\p{L}'’,]+){2,}[.?!…:]$`)
 
 // IsNonSecretValue reports a value that is evidently not a secret even under
 // a credential-named key: a placeholder, a reference to a secret held
-// elsewhere, a boolean or enum setting, a file path, a reference to another
-// identifier, or a human sentence.
+// elsewhere (${VAR}, $UPPER_CASE, ${{ … }}, {{ … }}, …), a boolean or enum
+// setting, or a file path.
 func IsNonSecretValue(v string) bool {
 	t := strings.TrimSpace(v)
 	if LooksLikePlaceholder(t) {
@@ -428,5 +466,5 @@ func IsNonSecretValue(v string) bool {
 	if referencePattern.MatchString(t) || nonSecretWords[strings.ToLower(t)] {
 		return true
 	}
-	return pathValuePattern.MatchString(t) || identifierRefPattern.MatchString(t) || sentencePattern.MatchString(t)
+	return isPathValue(t)
 }

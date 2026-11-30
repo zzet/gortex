@@ -137,8 +137,9 @@ var (
 // Kubernetes Secret's data, and YAML / JSON values that sit on the lines after
 // a credential key (block scalars, next-line values, list items).
 func ConfigLeaf(path, body string) (string, int) {
-	out, hits := Secrets(body)
 	base := strings.ToLower(filepath.Base(filepath.ToSlash(path)))
+	env := base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.")
+	out, hits := redact(body, false, env)
 	count := func(n int) { hits += n }
 	switch {
 	case isNetrcPath(base):

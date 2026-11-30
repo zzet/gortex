@@ -135,8 +135,9 @@ presence of one:
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
-  symlinks are resolved. Copies under `testdata/`, `fixtures/`, `examples/` or
-  `templates/` stay writable. Other files that influence what runs remain writable and are your
+  symlinks are resolved. Agent configuration in a subdirectory with no project
+  manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
+  tree, stays writable and is your responsibility to review. Other files that influence what runs remain writable and are your
   responsibility to review like any agent-authored change: `.gortex.yaml`,
   `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /

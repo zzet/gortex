@@ -56,6 +56,16 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"value with comma", ".env", "DB_PASSWORD=abc,CommaSecret123\n", "CommaSecret123"},
 		{"value with paren", ".env", "DB_PASSWORD=abc)ParenSecret123\n", "ParenSecret123"},
 		{"hcl tfvars", "terraform.tfvars", "db_password = \"TfvarsSecretValue123\"\n", "TfvarsSecretValue123"},
+		// Final review: tighter exemptions.
+		{"slash-leading base64", ".env", "AWS_SECRET_ACCESS_KEY=/Jalr/XUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n", "XUtnFEMI"},
+		{"slash in unknown root", "c.yaml", "secret: /abc123XYZ/def456\n", "abc123XYZ"},
+		{"lower-case dollar value", "c.yaml", "password: $uperSecret1\n", "uperSecret1"},
+		{"name-shaped value", ".env", "DB_PASSWORD=MyDogsName\n", "MyDogsName"},
+		{"id-shaped value", ".env", "API_TOKEN=prod-service-id\n", "prod-service-id"},
+		{"identifier value under credential key", "c.yaml", "session_key: user_session_id\n", "user_session_id"},
+		{"unquoted sentence", "c.yaml", "forgot_password: Forgot your password?\n", "Forgot your"},
+		{"quoted sentence in dotenv", ".env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
+		{"slack xoxs", "c.yaml", "S: xoxs-1234567890-abcdefghij\n", "xoxs-1234567890"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -103,7 +113,13 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 		"credentials: include\n",
 		"auth: required\n",
 		"client_key: /etc/ssl/private/client.key\n",
-		"session_key: user_session_id\n",
+		"api_key_id: a1b2c3d4e5f6\n",
+		"secret_name: prod-db-credentials\n",
+		"tls_key: ./certs/server.key\n",
+		"ssh_key: ~/.ssh/id_ed25519\n",
+		"secret_file_location: /srv/app/secret.txt\n",
+		"token: ${API_TOKEN}\n",
+		"password: $DB_PASSWORD\n",
 		"secret_key_ref: mysecretname\n",
 		"data:\n  DATABASE_HOST: postgresservice\n  LOG: info\n",
 		"data:\n  config: c2VydmljZTogd2Vi\n",
@@ -171,6 +187,8 @@ func TestValuesSourcePrecision(t *testing.T) {
 		`key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz"`,
 		`key = "sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"`,
 		"AKIA2E0A8F3B244C9986",
+		"t := \"xoxs-1234567890-abcdefghij\"",
+		"t := \"xoxr-1234567890-abcdefghij\"",
 	} {
 		if _, hits := Values(src); hits == 0 {
 			t.Errorf("credential in source survived: %q", src)
