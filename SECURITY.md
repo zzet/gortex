@@ -108,6 +108,11 @@ presence of one:
   every root is refused or left out of the response rather than followed.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
+- One deliberate exception: the read-only source of an external dependency
+  symbol (`ext::` nodes, such as a Go standard-library or module declaration)
+  is served from GOROOT and the Go module cache, which sit outside the indexed
+  repositories. Those reads are confined to those directories, but the module
+  cache can hold private modules the daemon user has downloaded.
 - The confinement boundary is the **union of every tracked repository root**,
   not the workspace of the session making the call. A session working in one
   tracked repository can read and write files in another tracked repository by
