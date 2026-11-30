@@ -159,9 +159,51 @@ presence of one:
 - Because the tracked-root set defines that boundary, the tools that extend it
   (`track_repository` / `workspace_admin(operation:"track")`) are part of the
   boundary. Tracking a new root widens file access for every tool and persists
-  to your global config; the `force` option, which would allow tracking `/` or
-  your home directory, is refused for agent sessions and available only from
-  the CLI you run yourself.
+  to your global config, so an agent session can track **only the root of a
+  real git work tree** — a `.git` directory that is a git dir (a `HEAD` plus
+  `objects/` and `refs/`), or a worktree / submodule `.git` file pointing at
+  one; a stray `.git` marker does not count. Even then, an agent session is
+  refused:
+  - the filesystem root, a drive root, your home directory, and every
+    ancestor of it (`/home`, `/Users`, `C:\Users`), including one that is
+    itself a repository;
+  - anything that is, or lies inside, a hidden directory directly under your
+    home directory (`~/.config`, `~/.ssh`, `~/.oh-my-zsh`,
+    `~/.password-store`, ...), except a registered linked worktree of a
+    repository outside those directories (agent tools keep these under
+    `~/.cursor/worktrees`, `~/.codex/worktrees`, ...);
+  - anything inside a system or tool tree (`/etc`, `/bin`, `/usr/bin`,
+    `/usr/lib`, `/usr/share`, `/var/lib`, `/var/log`, `/System`, `/Library`,
+    the Homebrew prefixes, `%ProgramFiles%`, `%WINDIR%`, ...), unless it lies
+    in a non-hidden part of your home directory (so `/root/<project>` or a
+    `/var/home/<user>` home still works) or under the OS temp directory.
+    Project locations such as `/usr/src`, `/usr/local/src`, `/var/www` and
+    `/opt/<app>` are not system trees.
+
+  Paths are compared by filesystem identity as well as by spelling, so a
+  symlink, a macOS firmlink (`/System/Volumes/Data/...`) or a bind mount of one
+  of these locations is refused like the location itself; the home and temp
+  allowances are decided on the symlink-resolved path, so a link from either
+  into `/etc` is still `/etc`. Two exemptions lift the ancestor, hidden and
+  system rules (never the home / filesystem-root one): the git work tree that
+  contains the session's own working directory — the harness chose it, not
+  the model — and a root you already track or configured, which adds nothing
+  to the boundary. That working directory is the one the client reports for
+  the session (the stdio proxy stamps its host process's current directory on
+  each call), not a value a tool argument can set. Tracked roots are resolved
+  again on every request, and one that now resolves to `/`, a drive root or
+  your home directory is dropped from the boundary unless its config entry
+  carries the `allow_broad_root` opt-in. Agent sessions must not be
+  able to write Git metadata either (including `.git/worktrees`, which the
+  linked-worktree allowance trusts); see the Git metadata section.
+  What remains: **an agent session can still track any other git repository
+  the daemon's user can read**, which puts that repository inside the
+  boundary for every session — cross-repository work depends on it. The
+  `force` option is refused for agent sessions. From a terminal,
+  `gortex track <path>` tracks a directory an agent session may not, and
+  `gortex track --force <path>` additionally tracks a filesystem root, your
+  home directory, or a non-repository ancestor of it, recording
+  `allow_broad_root: true` on that config entry.
 
 ### The daemon socket is the trust boundary
 
