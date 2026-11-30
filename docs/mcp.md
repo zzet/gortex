@@ -285,6 +285,15 @@ structured `error_code: prefix_collision`, `prefix`, `owner_path` and
 invalidates reuse, so choosing a different name can repair the request. Native
 file reads and edits remain available while a collision prevents graph access.
 
+From an agent session, `track_repository` and `workspace_admin(operation:"track")`
+accept only the root of a real git work tree, never your home directory or a
+filesystem root, and refuse `force`. Ancestors of home, hidden directories
+under home and system trees are refused too, except for the work tree that
+contains the session's own working directory. An agent-session refusal comes back before
+any indexing starts and names the `gortex track <path>` command an operator
+can run instead; see
+[Roots that cannot be tracked](multi-repo.md#roots-that-cannot-be-tracked).
+
 ## Request lifetime (why a call can never hang)
 
 Every tool call and resource read is bounded, on every transport. A request that

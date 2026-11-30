@@ -2899,6 +2899,16 @@ type preparedTrackRepo struct {
 	checkConfigured func(string, string) error
 }
 
+// configuredAllowsBroadRoot reports whether the global config already holds
+// an allow_broad_root opt-in for absPath.
+func (mi *MultiIndexer) configuredAllowsBroadRoot(absPath string) bool {
+	if mi.configMgr == nil {
+		return false
+	}
+	entry := mi.configMgr.Global().FindRepoByPath(absPath)
+	return entry != nil && entry.AllowBroadRoot
+}
+
 // prepareTrackRepo resolves the existing pre-index inputs and runs the existing
 // hook. It does not itself construct or register an Indexer; config loading and
 // the hook remain side effects, so this is not a pure preflight operation.
@@ -2932,8 +2942,13 @@ func (mi *MultiIndexer) prepareTrackRepoContext(ctx context.Context, entry confi
 		return nil, fmt.Errorf("path is not a directory: %s", absPath)
 	}
 
-	if reason, blocked := unsafeRootBlocked(absPath, entry.Force); blocked {
-		return nil, fmt.Errorf("%s; pass force to track it anyway", reason)
+	if reason, blocked := unsafeRootBlocked(absPath, false); blocked {
+		if !entry.Force && !entry.AllowBroadRoot && !mi.configuredAllowsBroadRoot(absPath) {
+			return nil, fmt.Errorf("%s; %s", reason, broadRootRemedy(absPath))
+		}
+		// Persist the opt-in with the entry: Force is transient, and warmup
+		// re-tracks from the saved config without it.
+		entry.AllowBroadRoot = true
 	}
 	entry, err = mi.resolveConfiguredTrackAnchor(ctx, entry, absPath, before)
 	if err != nil {

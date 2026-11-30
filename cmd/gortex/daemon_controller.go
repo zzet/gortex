@@ -191,7 +191,7 @@ func (c *realController) Track(ctx context.Context, p daemon.TrackParams) (json.
 	if c.lifecycle == nil {
 		return nil, fmt.Errorf("checkout lifecycle not initialized")
 	}
-	entry := config.RepoEntry{Path: absPath, Name: p.Name, Ref: p.Ref, AsWorktree: p.AsWorktree}
+	entry := config.RepoEntry{Path: absPath, Name: p.Name, Ref: p.Ref, AsWorktree: p.AsWorktree, Force: p.Force}
 	if err := c.lifecycle.PreflightTrack(ctx, entry); err != nil {
 		return nil, err
 	}

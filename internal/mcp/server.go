@@ -180,6 +180,13 @@ type Server struct {
 	// second call for the same path would start a duplicate full index:
 	// TrackRepoCtx's already-tracked check only sees repos that finished.
 	trackInFlight sync.Map
+	// broadGuardRoots caches, per resolved guard root, whether it is the
+	// filesystem root, a drive root or the home directory (bool); see
+	// isBroadGuardRoot.
+	broadGuardRoots sync.Map
+	// droppedGuardRoots remembers the tracked roots already logged as
+	// dropped by guardRepoRootSet, so each is logged once.
+	droppedGuardRoots sync.Map
 	// scopeWorkspace / scopeProject default-scope every query at this
 	// server instance to a single (workspace, project) tuple. Set by
 	// `gortex server --workspace <slug> [--scope-project <slug>]`.

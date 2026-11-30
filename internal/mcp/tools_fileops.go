@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/elide"
 	"github.com/zzet/gortex/internal/graph"
@@ -465,11 +466,11 @@ func pathContainedIn(abs, root string) bool {
 // target, or a control client with no known roots, is left to the normal read
 // path — there is nothing to leak.
 func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) error {
-	roots := s.guardRepoRoots(ctx)
-	if err := refuseUnrootedNetworkPath(roots, absPath); err != nil {
+	roots, known := s.guardRepoRootSet(ctx)
+	if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
 		return err
 	}
-	return s.guardResolvedPathWithinRoots(ctx, roots, absPath, guardRealPath(absPath))
+	return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, guardRealPath(absPath))
 }
 
 // refuseUnrootedNetworkPath refuses, without touching the filesystem, a
@@ -477,8 +478,8 @@ func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) err
 // resolving it would make an outbound connection (and send the daemon
 // user's credentials) to whatever server it names. A repository that itself
 // lives on a share keeps working, since its own paths are under its root.
-func refuseUnrootedNetworkPath(roots []string, absPath string) error {
-	if len(roots) == 0 || !pathguard.NetworkPathOutsideRoots(absPath, roots) {
+func refuseUnrootedNetworkPath(roots []string, known bool, absPath string) error {
+	if !known || !pathguard.NetworkPathOutsideRoots(absPath, roots) {
 		return nil
 	}
 	return fmt.Errorf("%w: %q is a network or device path outside every indexed repository root", errPathEscape, absPath)
@@ -488,12 +489,12 @@ func refuseUnrootedNetworkPath(roots []string, absPath string) error {
 // many paths in one request (a structural search over every indexed file): the
 // root set is resolved once instead of once per path.
 func (s *Server) symlinkGuardForRequest(ctx context.Context) func(absPath string) error {
-	roots := s.guardRepoRoots(ctx)
+	roots, known := s.guardRepoRootSet(ctx)
 	return func(absPath string) error {
-		if err := refuseUnrootedNetworkPath(roots, absPath); err != nil {
+		if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
 			return err
 		}
-		return s.guardResolvedPathWithinRoots(ctx, roots, absPath, guardRealPath(absPath))
+		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, guardRealPath(absPath))
 	}
 }
 
@@ -545,13 +546,14 @@ func (s *Server) guardMutationWithinRepo(ctx context.Context, absPath string, re
 // hashed, even if a symlink is retargeted out of the repo and restored before
 // the request returns.
 func (s *Server) guardResolvedPathWithinRepo(ctx context.Context, requestedPath, resolvedPath string) error {
-	return s.guardResolvedPathWithinRoots(ctx, s.guardRepoRoots(ctx), requestedPath, resolvedPath)
+	roots, known := s.guardRepoRootSet(ctx)
+	return s.guardResolvedPathWithinRoots(ctx, roots, known, requestedPath, resolvedPath)
 }
 
 // guardResolvedPathWithinRoots is guardResolvedPathWithinRepo against an
-// already-resolved guardRepoRoots set.
-func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []string, requestedPath, resolvedPath string) error {
-	if len(roots) == 0 {
+// already-resolved guardRepoRootSet result.
+func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []string, known bool, requestedPath, resolvedPath string) error {
+	if !known {
 		return nil // no known roots (control client / unindexed) — nothing to enforce
 	}
 	real := filepath.Clean(resolvedPath)
@@ -607,28 +609,81 @@ func resolveNearestExistingAncestor(absPath string) string {
 // and it is where every path this request resolves now lands. Without it the
 // confinement guard would refuse the view's own files.
 func (s *Server) guardRepoRoots(ctx context.Context) []string {
-	var roots []string
-	add := func(root string) {
+	roots, _ := s.guardRepoRootSet(ctx)
+	return roots
+}
+
+// guardRepoRootSet is guardRepoRoots plus whether any root was known at all.
+//
+// A tracked root that resolves to the filesystem root, a drive root or the
+// home directory (by identity) is dropped unless the operator opted in for it
+// (`allow_broad_root`, written by `gortex track --force`). Tracking refuses
+// such roots without that opt-in, so one that resolves there now was swapped
+// for a symlink after it was tracked. The decision rests on the opt-in, not
+// on the spelling: a home legitimately reached through a symlink (/home ->
+// /var/home, an automount) resolves to a different spelling too.
+//
+// A dropped root still counts as known, so a boundary whose only root was
+// swapped stays enforced instead of falling back to "nothing to enforce".
+// The single-repo indexer root and a routed view's checkout root are not
+// tracked entries and are not re-checked.
+func (s *Server) guardRepoRootSet(ctx context.Context) (roots []string, known bool) {
+	add := func(root string, tracked bool) {
 		if root == "" {
 			return
 		}
+		known = true
+		configured := filepath.Clean(root)
 		if real, err := pathguard.EvalLinks(root); err == nil {
 			root = real
 		}
-		roots = append(roots, filepath.Clean(root))
+		root = filepath.Clean(root)
+		if tracked && s.isBroadGuardRoot(root) && !s.broadRootOptedIn(configured) {
+			if _, logged := s.droppedGuardRoots.LoadOrStore(configured, true); !logged && s.logger != nil {
+				s.logger.Warn("dropping a tracked root from the file-access boundary: it resolves to a filesystem or home root without an allow_broad_root opt-in",
+					zap.String("root", configured), zap.String("resolved", root))
+			}
+			return
+		}
+		roots = append(roots, root)
 	}
 	if s.multiIndexer != nil {
 		for _, prefix := range s.multiIndexer.RepoPrefixes() {
 			if root, ok := s.multiIndexer.RepoRoot(prefix); ok {
-				add(root)
+				add(root, true)
 			}
 		}
 	}
 	if s.indexer != nil {
-		add(s.indexer.RootPath())
+		add(s.indexer.RootPath(), false)
 	}
-	add(requestViewPathRoot(ctx).root)
-	return roots
+	add(requestViewPathRoot(ctx).root, false)
+	return roots, known
+}
+
+// broadRootOptedIn reports whether the global config entry for a tracked root
+// carries the operator's allow_broad_root opt-in. It is consulted only for a
+// root that already resolves to a broad location, so the config lookup stays
+// off the common request path.
+func (s *Server) broadRootOptedIn(root string) bool {
+	if s.configManager == nil {
+		return false
+	}
+	entry := s.configManager.Global().FindRepoByPath(root)
+	return entry != nil && entry.AllowBroadRoot
+}
+
+// isBroadGuardRoot reports whether a resolved guard root is the filesystem
+// root, a drive root or the home directory, by spelling or identity. The
+// verdict is cached per resolved spelling: it depends only on that path's
+// identity.
+func (s *Server) isBroadGuardRoot(root string) bool {
+	if v, ok := s.broadGuardRoots.Load(root); ok {
+		return v.(bool)
+	}
+	broad := indexer.HomeOrFilesystemRootReason(root) != ""
+	s.broadGuardRoots.Store(root, broad)
+	return broad
 }
 
 // resolveNodePath returns the absolute filesystem path for a graph node.
