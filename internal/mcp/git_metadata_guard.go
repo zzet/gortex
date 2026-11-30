@@ -87,7 +87,7 @@ func gitMetadataTarget(path string, anchors ...string) (string, bool) {
 // hasGitComponent reports whether any component of p names a .git entry.
 func hasGitComponent(p string) bool {
 	vol := filepath.VolumeName(p)
-	for _, part := range strings.FieldsFunc(p[len(vol):], func(r rune) bool { return os.IsPathSeparator(uint8(r)) }) {
+	for _, part := range strings.FieldsFunc(p[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator }) {
 		if isGitComponent(part) {
 			return true
 		}
