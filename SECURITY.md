@@ -113,9 +113,16 @@ presence of one:
 - Because the tracked-root set defines that boundary, the tools that extend it
   (`track_repository` / `workspace_admin(operation:"track")`) are part of the
   boundary. Tracking a new root widens file access for every tool and persists
-  to your global config; the `force` option, which would allow tracking `/` or
-  your home directory, is refused for agent sessions and available only from
-  the CLI you run yourself.
+  to your global config, so an agent session can track **only a git
+  repository root** — a directory that holds a `.git` directory or file. It can
+  never track your home directory, any ancestor of it (such as `/home`,
+  `/Users` or `C:\Users`), a filesystem or drive root, or a directory that is
+  not a repository root, such as `~/.config`, `~/.ssh` or `/etc`. A symlink
+  to one of those locations is refused like the location itself. The `force`
+  option, which overrides the home / filesystem-root refusal, is refused for
+  agent sessions and available only from the CLI you run yourself; likewise,
+  tracking a directory that is not a repository root takes a
+  `gortex track <path>` you run from a terminal.
 
 ### The daemon socket is the trust boundary
 

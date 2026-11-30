@@ -24,6 +24,26 @@ Such a session has no single workspace slug, so `_meta.scope_applied` reports `r
 
 A directory that neither lies inside nor contains a tracked repo still fails closed with the structured `repo_not_tracked` error — tracking the parent of your repos is not required, and doing so would index every child a second time. The error preserves the attempted path and points to `gortex repos` to list tracked repositories. Reconnect MCP with its working directory inside the intended repository, or track the current directory if it is a new repository. Tool-level `path` or `repo` arguments do not change this session admission check. A configured repo that warmup has not registered yet after a daemon start is not "untracked": its sessions get `repo_loading` (retryable) until it is ready, then work in place without reconnecting — see [Startup states](mcp.md#startup-states). Over the HTTP surface (`gortex daemon start --http-addr ...`) the `/v1/graph` route accepts `?project=` and `?repo=` to narrow the dump, so a typo'd value returns an empty result for that request instead of bringing the whole index up empty.
 
+## Roots that cannot be tracked
+
+A tracked root is also the file-access boundary for every path-taking tool (see
+[SECURITY.md](../SECURITY.md#file-system-access)), so some roots are refused:
+
+- **Everywhere, unless forced:** the filesystem root, a Windows drive root, your
+  home directory, and any ancestor of it (`/home`, `/Users`, `C:\Users`). Each
+  of these spans every project and dotfile under home. A symlink to one of
+  them is refused the same way. The same rule stops `gortex init` and the
+  embedded `gortex mcp` index from starting in such a directory, and keeps a
+  session opened there from binding to the repositories below it.
+- **From an agent session** (`track_repository` /
+  `workspace_admin(operation:"track")` over MCP): only a git repository root —
+  a directory that holds a `.git` directory or file — can be tracked, and
+  `force` is refused. A subdirectory of a repository or a non-repository
+  directory such as `~/.config` is refused with a message that names the
+  `gortex track <path>` command; run it from a terminal to track that
+  directory as the operator. Re-tracking a root that is already tracked or
+  configured is allowed, since it adds nothing to the boundary.
+
 ## Tracking and temporary outages
 
 The daemon never untracks a repository on its own. A failed Git family inventory
