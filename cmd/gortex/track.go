@@ -741,9 +741,13 @@ func untrackViaDaemon(cmd *cobra.Command, w io.Writer, index, target string) err
 		// it came rather than squeezed into a summary card.
 		return emitDaemonJSON(cmd, raw)
 	}
-	if payload.Status == "preview" {
+	switch payload.Status {
+	case "preview":
 		renderCheckoutOutcome(cmd.OutOrStdout(), target, payload,
 			"gortex untrack "+target+" --confirm")
+		return nil
+	case "already_automatic":
+		fmt.Fprintf(w, "[gortex] %s is already automatic; no index rows removed\n", target)
 		return nil
 	}
 	emitUntrackSummary(w, target, untrackResult{viaDaemon: true, demoted: payload.Demoted})
