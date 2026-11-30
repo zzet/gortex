@@ -54,7 +54,9 @@ func buildGraph3D(ctx context.Context, corpus graphPreviewCorpus, repos map[stri
 		if i%1024 == 0 && ctx.Err() != nil {
 			return result
 		}
-		if previewNodeVisible(n, repos, kinds) {
+		// 3D groups represent indexed repositories, not global builtin and
+		// dependency nodes. Their links still contribute to corpus degree.
+		if n.Repo != "" && previewNodeVisible(n, repos, kinds) {
 			buckets[n.Repo] = append(buckets[n.Repo], i)
 		}
 	}
