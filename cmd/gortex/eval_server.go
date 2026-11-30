@@ -41,7 +41,7 @@ var (
 func init() {
 	evalServerCmd.Flags().IntVar(&evalPort, "port", 4747, "HTTP port to listen on")
 	evalServerCmd.Flags().StringVar(&evalBind, "bind", "127.0.0.1", "bind address; a non-loopback bind requires --auth-token")
-	evalServerCmd.Flags().StringVar(&evalAuthToken, "auth-token", "", "bearer token required for every request (fallback: $GORTEX_EVAL_TOKEN)")
+	evalServerCmd.Flags().StringVar(&evalAuthToken, "auth-token", "", "bearer token required for every request; prefer $GORTEX_EVAL_TOKEN, since a flag value is visible to other local users in the process list")
 	evalServerCmd.Flags().StringVar(&evalIndex, "index", "", "repository path to index on startup")
 	rootCmd.AddCommand(evalServerCmd)
 }
@@ -144,9 +144,11 @@ func runEvalServer(cmd *cobra.Command, args []string) error {
 // surfaces. With the guard outermost, any request carrying an Origin
 // header is refused before the handler runs. eval-server has no web UI,
 // so all browser origins are refused by default; local MCP clients send
-// no Origin header and keep working.
+// no Origin header and keep working. Without a token the listener also
+// answers only to a loopback Host (see loopbackHostGuard), which is what
+// stops a DNS-rebound page.
 func composeEvalServerHandler(handler http.Handler, token string) http.Handler {
-	return browserOriginGuard(server.WithAuth(handler, token), nil)
+	return localHTTPGuard(server.WithAuth(handler, token), nil, staticToken(token), nil)
 }
 
 // newEvalHTTPServer builds the eval-server's listener with its handler

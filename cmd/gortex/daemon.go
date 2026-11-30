@@ -159,13 +159,13 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAddr, "http-addr", "",
 		"also expose /mcp and /v1 on this TCP address (e.g. 127.0.0.1:7411); non-empty overrides $GORTEX_DAEMON_HTTP_ADDR and daemon.http_addr config; unset in all three disables HTTP")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAuthToken, "http-auth-token", "",
-		"bearer token required on every Streamable HTTP request (default: read $GORTEX_DAEMON_HTTP_TOKEN; empty allows unauthenticated localhost binds)")
+		"bearer token required on every Streamable HTTP request; prefer $GORTEX_DAEMON_HTTP_TOKEN, since a flag value is visible to other local users in the process list (empty allows unauthenticated localhost binds)")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedOrigins, "http-allowed-origin", nil,
 		"web origin permitted to call /mcp and /v1 cross-origin (e.g. https://ui.example); repeatable. Empty refuses every browser origin — a loopback bind is reachable from any page the user visits")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
 		"CORS response origin for /mcp and /v1 (default: disabled); browser access also requires --http-allowed-origin, even with '*'")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPConversationAllow, "conversation-host", nil,
-		"extra Host values (beyond loopback) the conversation-log inspector accepts without a token; repeatable")
+		"extra Host values (beyond localhost, 127.0.0.1 and [::1]) the token-less HTTP listener answers to, on /mcp and every /v1 route; repeatable")
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "sqlite",
 		"storage backend: sqlite (pure-Go embedded SQL, persists to --backend-path so warm restarts skip re-indexing). It is the only backend; point --backend-path at a throwaway file for a store that does not outlive the run")
 	daemonStartCmd.Flags().StringVar(&daemonBackendPath, "backend-path", "",
@@ -310,6 +310,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
 		}
 		if err := httpTokenRequirementError(httpAddr, token); err != nil {
+			startupReporter.Fail(err)
+			return err
+		}
+		if err := validateBrowserOriginAllowlist(daemonHTTPAllowedOrigins); err != nil {
+			err = fmt.Errorf("--http-allowed-origin: %w", err)
 			startupReporter.Fail(err)
 			return err
 		}

@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,8 +27,10 @@ import (
 // filesystem sink. text/plain is deliberate: browsers can POST it without a
 // CORS preflight, so removing CORS headers alone cannot prevent the mutation.
 // The token-less loopback bind is the case under test: a page the user opens
-// must not read repository files, query the graph, or overwrite files, and
-// local clients (no Origin header) must keep working.
+// — cross-origin, from an opaque origin, through DNS rebinding (a foreign Host
+// with no Origin), or as a cross-site no-cors request — must not read
+// repository files, query the graph, or overwrite files, and local clients
+// (no Origin header, loopback Host) must keep working.
 func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 	for _, surface := range []string{"mcp-server", "daemon", "eval-server"} {
 		corsOrigins := []string{"", "*"}
@@ -65,76 +67,73 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 				const secret = "origin-guard-fixture-credential"
 				require.NoError(t, os.WriteFile(gitConfig, []byte("[remote \"origin\"]\n\turl = https://user:"+secret+"@example.invalid/repo.git\n"), 0o644))
 
-				call := func(tool, origin string, args map[string]any) *httptest.ResponseRecorder {
-					body, err := json.Marshal(args)
-					require.NoError(t, err)
-					req := httptest.NewRequest(http.MethodPost, "/v1/tools/"+tool, bytes.NewReader(body))
+				// serve sends one request as the browser context bc would.
+				// The zero context is a local client: loopback Host, no
+				// Origin, no fetch metadata.
+				serve := func(method, path, body string, bc browserContext) *httptest.ResponseRecorder {
+					req := httptest.NewRequest(method, path, strings.NewReader(body))
 					req.Header.Set("Content-Type", "text/plain")
-					if origin != "" {
-						req.Header.Set("Origin", origin)
-					}
+					bc.apply(req)
 					rec := httptest.NewRecorder()
 					h.ServeHTTP(rec, req)
 					return rec
+				}
+				call := func(tool string, args map[string]any, bc browserContext) *httptest.ResponseRecorder {
+					body, err := json.Marshal(args)
+					require.NoError(t, err)
+					return serve(http.MethodPost, "/v1/tools/"+tool, string(body), bc)
 				}
 				writeArgs := map[string]any{"path": target, "content": replacement}
 				readArgs := map[string]any{"path": gitConfig}
 				searchArgs := map[string]any{"query": "main"}
 
-				// "null" is the opaque origin sandboxed iframes and file:// pages
-				// send; it must not be treated as a missing Origin.
-				for _, origin := range []string{"https://evil.example", "null"} {
-					blocked := call("write_file", origin, writeArgs)
+				for _, bc := range blockedBrowserContexts {
+					blocked := call("write_file", writeArgs, bc)
 					got, err := os.ReadFile(target)
 					require.NoError(t, err)
-					require.Equal(t, http.StatusForbidden, blocked.Code, "origin=%s file changed=%t; response=%s", origin, string(got) != original, blocked.Body.String())
-					require.Equal(t, original, string(got), "origin=%s", origin)
+					require.Equal(t, http.StatusForbidden, blocked.Code, "%s: file changed=%t; response=%s", bc.name, string(got) != original, blocked.Body.String())
+					require.Equal(t, original, string(got), bc.name)
 					require.Empty(t, blocked.Header().Get("Access-Control-Allow-Origin"))
 
 					for _, tc := range []struct {
 						tool string
 						args map[string]any
 					}{{"read_file", readArgs}, {"search_symbols", searchArgs}} {
-						rec := call(tc.tool, origin, tc.args)
-						require.Equal(t, http.StatusForbidden, rec.Code, "%s origin=%s; response=%s", tc.tool, origin, rec.Body.String())
-						require.NotContains(t, rec.Body.String(), secret, "%s origin=%s", tc.tool, origin)
+						rec := call(tc.tool, tc.args, bc)
+						require.Equal(t, http.StatusForbidden, rec.Code, "%s %s; response=%s", tc.tool, bc.name, rec.Body.String())
+						require.NotContains(t, rec.Body.String(), secret, "%s %s", tc.tool, bc.name)
 						require.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+					}
+
+					// A plain graph read: the rebinding page's same-origin GET
+					// and the cross-site <img>-style GET both land here.
+					rec := serve(http.MethodGet, "/v1/graph", "", bc)
+					require.Equal(t, http.StatusForbidden, rec.Code, "GET /v1/graph %s", bc.name)
+					if surface == "eval-server" {
+						rec := serve(http.MethodPost, "/v1/augment", `{"pattern":"main"}`, bc)
+						require.Equal(t, http.StatusForbidden, rec.Code, "POST /v1/augment %s", bc.name)
 					}
 				}
 
-				if surface == "eval-server" {
-					// The eval-only augment route and a plain graph read go
-					// through the same guard.
-					serve := func(method, path, origin, body string) *httptest.ResponseRecorder {
-						req := httptest.NewRequest(method, path, strings.NewReader(body))
-						req.Header.Set("Content-Type", "text/plain")
-						if origin != "" {
-							req.Header.Set("Origin", origin)
-						}
-						rec := httptest.NewRecorder()
-						h.ServeHTTP(rec, req)
-						return rec
-					}
-					for _, r := range []struct{ method, path, body string }{
-						{http.MethodPost, "/v1/augment", `{"pattern":"main"}`},
-						{http.MethodGet, "/v1/graph", ""},
-					} {
-						blocked := serve(r.method, r.path, "https://evil.example", r.body)
-						require.Equal(t, http.StatusForbidden, blocked.Code, "%s %s: %s", r.method, r.path, blocked.Body.String())
-						local := serve(r.method, r.path, "", r.body)
-						require.Equal(t, http.StatusOK, local.Code, "%s %s: %s", r.method, r.path, local.Body.String())
+				for _, bc := range localBrowserContexts {
+					rec := serve(http.MethodGet, "/v1/graph", "", bc)
+					require.Equal(t, http.StatusOK, rec.Code, "GET /v1/graph %s: %s", bc.name, rec.Body.String())
+					require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+					if surface == "eval-server" {
+						rec := serve(http.MethodPost, "/v1/augment", `{"pattern":"main"}`, bc)
+						require.Equal(t, http.StatusOK, rec.Code, "POST /v1/augment %s: %s", bc.name, rec.Body.String())
 					}
 				}
 
 				// Prove the fixture really can read, query, and write through
 				// these routes, and that non-browser loopback clients retain
 				// their existing access.
-				read := call("read_file", "", readArgs)
+				read := call("read_file", readArgs, browserContext{})
 				require.Equal(t, http.StatusOK, read.Code, read.Body.String())
 				require.Contains(t, read.Body.String(), secret)
-				search := call("search_symbols", "", searchArgs)
+				search := call("search_symbols", searchArgs, browserContext{})
 				require.Equal(t, http.StatusOK, search.Code, search.Body.String())
-				local := call("write_file", "", writeArgs)
+				local := call("write_file", writeArgs, browserContext{})
 				require.Equal(t, http.StatusOK, local.Code, local.Body.String())
 				got, err := os.ReadFile(target)
 				require.NoError(t, err)
@@ -142,6 +141,59 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 			})
 		}
 	}
+}
+
+// browserContext is how one request arrives: its Origin, its Host, and the
+// Sec-Fetch-Site metadata a browser attaches. Empty fields mean a local
+// client: loopback Host, no Origin, no fetch metadata.
+type browserContext struct {
+	name, origin, host, fetchSite string
+}
+
+func (bc browserContext) apply(req *http.Request) {
+	req.Host = "127.0.0.1:7411"
+	if bc.host != "" {
+		req.Host = bc.host
+	}
+	if bc.origin != "" {
+		req.Header.Set("Origin", bc.origin)
+	}
+	if bc.fetchSite != "" {
+		req.Header.Set("Sec-Fetch-Site", bc.fetchSite)
+	}
+}
+
+// newLoopbackRequest is httptest.NewRequest addressed the way a local client
+// addresses a token-less listener (its default Host, example.com, is exactly
+// what the DNS-rebinding guard refuses).
+func newLoopbackRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.Host = "127.0.0.1:7411"
+	return req
+}
+
+// blockedBrowserContexts are the ways a page the user opens can reach a
+// token-less loopback listener. "null" is the opaque origin sandboxed
+// iframes and file:// pages send; it must not be treated as a missing
+// Origin. A rebound page is same-origin with the listener, so it sends no
+// Origin on a GET; only its Host gives it away.
+var blockedBrowserContexts = []browserContext{
+	{name: "cross-origin", origin: "https://evil.example"},
+	{name: "opaque origin", origin: "null"},
+	{name: "dns rebinding", host: "rebind.attacker.example:7411", fetchSite: "same-origin"},
+	{name: "cross-site no-cors", fetchSite: "cross-site"},
+	{name: "same-site no-cors", host: "localhost:7411", fetchSite: "same-site"},
+}
+
+// localBrowserContexts are local clients that must keep working: CLI and
+// MCP clients (no fetch metadata) on each loopback spelling, and a user
+// typing the URL into the address bar (Sec-Fetch-Site: none).
+var localBrowserContexts = []browserContext{
+	{name: "127.0.0.1"},
+	{name: "localhost", host: "localhost:7411"},
+	{name: "ipv6 loopback", host: "[::1]:7411"},
+	{name: "address bar", fetchSite: "none"},
+	{name: "same-origin page", fetchSite: "same-origin"},
 }
 
 func TestHTTPBrowserOriginPolicy(t *testing.T) {
@@ -153,10 +205,13 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 			for _, tc := range []struct {
 				name          string
 				origin        string
+				host          string
+				fetchSite     string
 				cors          string
 				allowed       []string
 				token         string
 				authorization string
+				methods       []string
 				want          int
 			}{
 				{name: "local client", want: http.StatusOK},
@@ -170,6 +225,22 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 				{name: "trusted still requires auth", origin: trusted, cors: trusted, allowed: []string{trusted}, token: "secret", want: http.StatusUnauthorized},
 				{name: "trusted authenticated", origin: trusted, cors: trusted, allowed: []string{trusted}, token: "secret", authorization: "Bearer secret", want: http.StatusOK},
 				{name: "auth does not bypass origin", origin: "https://evil.example", cors: "*", token: "secret", authorization: "Bearer secret", want: http.StatusForbidden},
+				{name: "loopback name", host: "localhost:7411", want: http.StatusOK},
+				{name: "ipv6 loopback", host: "[::1]:7411", want: http.StatusOK},
+				{name: "rebind without token", host: "rebind.attacker.example:7411", fetchSite: "same-origin", want: http.StatusForbidden},
+				{name: "foreign host without token", host: "gortex.example:7411", want: http.StatusForbidden},
+				// With a token the Host is not checked: a rebound page cannot
+				// present the token, and a non-loopback bind (which requires
+				// one) is reached by its own name.
+				{name: "foreign host needs the token", host: "gortex.example:7411", token: "secret", methods: []string{http.MethodGet, http.MethodPost}, want: http.StatusUnauthorized},
+				{name: "foreign host with the token", host: "gortex.example:7411", token: "secret", authorization: "Bearer secret", want: http.StatusOK},
+				{name: "cross-site no-cors", fetchSite: "cross-site", want: http.StatusForbidden},
+				{name: "same-site no-cors", fetchSite: "same-site", want: http.StatusForbidden},
+				{name: "cross-site with the token", fetchSite: "cross-site", token: "secret", authorization: "Bearer secret", want: http.StatusForbidden},
+				{name: "same-origin fetch metadata", fetchSite: "same-origin", want: http.StatusOK},
+				{name: "address bar", fetchSite: "none", want: http.StatusOK},
+				{name: "trusted cross-site", origin: trusted, fetchSite: "cross-site", cors: trusted, allowed: []string{trusted}, want: http.StatusOK},
+				{name: "null allowlist entry does not admit null", origin: "null", cors: "null", allowed: []string{"null"}, want: http.StatusForbidden},
 			} {
 				if surface == "eval-server" && tc.allowed != nil {
 					continue // eval-server has no trusted-origin allowlist
@@ -198,13 +269,17 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 					} else {
 						h = composeMCPServerHandler(inner, tc.token, tc.cors)
 					}
+					methods := tc.methods
+					if methods == nil {
+						methods = []string{http.MethodGet, http.MethodPost, http.MethodOptions}
+					}
 					for _, path := range paths {
-						for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodOptions} {
+						for _, method := range methods {
 							for _, contentType := range []string{"application/json", "text/plain"} {
 								reached = false
 								req := httptest.NewRequest(method, path, nil)
 								req.Header.Set("Content-Type", contentType)
-								req.Header.Set("Origin", tc.origin)
+								browserContext{origin: tc.origin, host: tc.host, fetchSite: tc.fetchSite}.apply(req)
 								req.Header.Set("Authorization", tc.authorization)
 								if method == http.MethodOptions {
 									req.Header.Set("Access-Control-Request-Method", http.MethodPost)
@@ -218,6 +293,8 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 								}
 								require.Equal(t, want, rec.Code, "%s %s (%s)", method, path, contentType)
 								require.Equal(t, want == http.StatusOK, reached, "%s %s", method, path)
+								require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"), "%s %s", method, path)
+								require.Equal(t, "same-origin", rec.Header().Get("Cross-Origin-Resource-Policy"), "%s %s", method, path)
 								if want == http.StatusForbidden {
 									require.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
 								} else if tc.origin == trusted {
@@ -252,4 +329,39 @@ func TestDaemonCORSDoesNotAuthorizeBrowserOrigin(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusForbidden, rec.Code)
 	require.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+}
+
+// An allowlist entry that names no single site is a configuration mistake,
+// not a grant: "*" would mean every page, and "null" is the opaque origin
+// any sandboxed iframe or file:// page can send.
+func TestHTTPBrowserOriginAllowlistValidation(t *testing.T) {
+	for _, bad := range [][]string{{"null"}, {"*"}, {"https://ui.example", " NULL "}} {
+		require.Error(t, validateBrowserOriginAllowlist(bad), "%q", bad)
+	}
+	for _, good := range [][]string{nil, {""}, {"https://ui.example", "http://localhost:3000"}} {
+		require.NoError(t, validateBrowserOriginAllowlist(good), "%q", good)
+	}
+}
+
+// The daemon's --conversation-host list names the extra Host values (beyond
+// loopback) its token-less listener answers to, for every route.
+func TestDaemonHTTPAllowedHosts(t *testing.T) {
+	saved := daemonHTTPConversationAllow
+	daemonHTTPConversationAllow = []string{"gortex.internal"}
+	t.Cleanup(func() { daemonHTTPConversationAllow = saved })
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := composeDaemonHTTPHandler(inner, inner, func() string { return "" }, "")
+	for host, want := range map[string]int{
+		"gortex.internal:7411":         http.StatusOK,
+		"127.0.0.1:7411":               http.StatusOK,
+		"rebind.attacker.example:7411": http.StatusForbidden,
+	} {
+		for _, path := range []string{"/v1/graph", "/mcp"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Host = host
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			require.Equal(t, want, rec.Code, "%s %s", host, path)
+		}
+	}
 }
