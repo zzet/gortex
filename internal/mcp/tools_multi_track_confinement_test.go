@@ -69,6 +69,30 @@ func TestTrackRepositoryAgentSessionRootPolicy(t *testing.T) {
 			extractTextFromContent(t, res.Content))
 	})
 
+	// A stray .git marker does not make a directory a work tree, and a hidden
+	// directory under home is refused even when it is a real repository.
+	t.Run("dot directories under home refused", func(t *testing.T) {
+		emptyMarker := filepath.Join(home, ".config")
+		require.NoError(t, os.MkdirAll(filepath.Join(emptyMarker, ".git"), 0o755))
+		garbageMarker := filepath.Join(home, ".ssh")
+		require.NoError(t, os.MkdirAll(garbageMarker, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(garbageMarker, ".git"), []byte("garbage\n"), 0o644))
+		realRepo := filepath.Join(home, ".config", "nvim")
+		gitInitWorktreeRepo(t, realRepo)
+		for _, p := range []string{emptyMarker, garbageMarker, realRepo} {
+			res := track(agent, map[string]any{"path": p})
+			require.True(t, res.IsError, "an agent session tracked %s: %s", p, extractTextFromContent(t, res.Content))
+		}
+	})
+
+	t.Run("stray git marker refused", func(t *testing.T) {
+		stray := filepath.Join(base, "stray")
+		require.NoError(t, os.MkdirAll(filepath.Join(stray, ".git"), 0o755))
+		res := track(agent, map[string]any{"path": stray})
+		require.True(t, res.IsError, "an agent session tracked a directory with an empty .git: %s",
+			extractTextFromContent(t, res.Content))
+	})
+
 	t.Run("force refused", func(t *testing.T) {
 		res := track(agent, map[string]any{"path": repo, "force": true})
 		require.True(t, res.IsError, "an agent session used force: %s", extractTextFromContent(t, res.Content))
@@ -96,4 +120,39 @@ func TestTrackRepositoryAgentSessionRootPolicy(t *testing.T) {
 			extractTextFromContent(t, res.Content))
 		require.Len(t, mi.AllMetadata(), 2)
 	})
+
+	t.Run("git repository under home accepted", func(t *testing.T) {
+		project := filepath.Join(home, "code", "project")
+		gitInitWorktreeRepo(t, project)
+		res := track(agent, map[string]any{"path": project})
+		require.False(t, res.IsError, "an agent session could not track a repository under home: %s",
+			extractTextFromContent(t, res.Content))
+	})
+}
+
+// A devcontainer or CI job often sets HOME inside the checked-out workspace.
+// The operator can track that workspace without force because it is a real
+// git work-tree root; an agent session still cannot.
+func TestTrackRepositoryWorkspaceContainingHome(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	gitInitWorktreeRepo(t, workspace)
+	home := filepath.Join(workspace, ".home")
+	require.NoError(t, os.MkdirAll(home, 0o755))
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	call := func(ctx context.Context) *mcplib.CallToolResult {
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"path": workspace}
+		res, err := srv.handleTrackRepository(ctx, req)
+		require.NoError(t, err)
+		return res
+	}
+	res := call(WithSessionCWD(context.Background(), workspace))
+	require.True(t, res.IsError, "an agent session tracked a workspace containing HOME: %s",
+		extractTextFromContent(t, res.Content))
+	res = call(context.Background())
+	require.False(t, res.IsError, "the operator could not track a git workspace containing HOME: %s",
+		extractTextFromContent(t, res.Content))
 }

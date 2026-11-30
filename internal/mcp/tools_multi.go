@@ -31,10 +31,10 @@ func (s *Server) registerMultiRepoTools() {
 	s.addTool(
 		mcp.NewTool("track_repository",
 			mcp.WithDescription("Add a repository to the tracked workspace at runtime. Indexes immediately and persists to config."),
-			mcp.WithString("path", mcp.Required(), mcp.Description("Absolute path to repository. From an agent session it must be a git repository root (a directory holding .git).")),
+			mcp.WithString("path", mcp.Required(), mcp.Description("Absolute path to repository. From an agent session it must be a git repository root outside home's hidden directories and system trees.")),
 			mcp.WithString("name", mcp.Description("Optional repo prefix override")),
 			mcp.WithBoolean("as_worktree", mcp.Description("Track a linked git worktree as an independent instance (derived `<base>@<workspace>` prefix) even when its repo is already tracked elsewhere. Auto-detected when the worktree's .gortex.yaml declares a different workspace; set this to force it.")),
-			mcp.WithBoolean("force", mcp.Description("Track even when the path is the home directory, an ancestor of it, or a filesystem root (refused by default to avoid an unbounded crawl). Operator/CLI channel only — refused for agent sessions, since the tracked-root set is the file-access boundary.")),
+			mcp.WithBoolean("force", mcp.Description("Track even when the path is the home directory, a non-repository ancestor of it, or a filesystem root (refused by default to avoid an unbounded crawl); records allow_broad_root on the entry. Operator channel only — refused for agent sessions, since the tracked-root set is the file-access boundary.")),
 		),
 		s.handleTrackRepository,
 	)
@@ -104,8 +104,8 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 	}
 	if force, ok := req.GetArguments()["force"].(bool); ok && force {
 		// force skips unsafeRootBlocked, the guard that refuses `/`, a
-		// Windows drive root, $HOME and its ancestors. That guard is not only a crawl
-		// bound: the tracked-root set IS the confinement boundary for
+		// Windows drive root, $HOME and its ancestors. That guard is not
+		// only a crawl bound: the tracked-root set IS the confinement boundary for
 		// every file-path tool (guardRepoRoots), so tracking `/` would
 		// widen read and write access to the whole filesystem — and the
 		// change persists to the global config. An agent session must not
@@ -229,31 +229,45 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 // agentTrackRootRefusal is the extra root policy for an agent session's track
 // call, or "" when absPath may be tracked. Tracking widens the file-path
 // confinement boundary of every tool and persists to the global config, so an
-// agent session may add only a git work-tree root — a directory holding a
-// `.git` directory or file — and never home, an ancestor of home, or a
-// filesystem root. That keeps dotfile and config trees (~/.config, ~/.ssh,
-// /etc) out of reach. The operator CLI is not bound by this rule.
+// agent session may add only:
 //
-// Re-tracking a root the operator already tracks or configured is not refused
-// for lacking `.git`: it adds nothing to the boundary, and it is how a session
-// repairs a configured repository whose load failed. A path that does not name
-// an existing directory is left to the ordinary track flow, which reports it
-// precisely.
+//   - a real git work-tree root (indexer.IsGitWorkTreeRoot — a stray .git
+//     marker does not count),
+//   - that is not the filesystem or a drive root, home, or any ancestor of
+//     home, even one that is itself a repository (no exemption, no force),
+//   - and not inside a hidden directory under home (~/.config, ~/.ssh, ...)
+//     or a system or tool tree (/etc, /usr, Homebrew, %ProgramFiles%, ...).
+//
+// It can still track any other git repository the daemon's user can read;
+// cross-repository work is a supported flow. The operator CLI is not bound by
+// the last two rules.
+//
+// Re-tracking a root that is already registered or configured skips the
+// work-tree and protected-tree rules (not the home rule): it adds nothing to
+// the boundary, and it is how a session repairs a configured repository whose
+// load failed. A path that does not name an existing directory is left to the
+// ordinary track flow, which reports it precisely.
 func (s *Server) agentTrackRootRefusal(absPath string) string {
 	if info, err := os.Stat(absPath); err != nil || !info.IsDir() {
 		return ""
 	}
-	if reason := indexer.UnsafeIndexRootReason(absPath); reason != "" {
+	if reason := indexer.AgentUnsafeRootReason(absPath); reason != "" {
 		return reason + ". An agent session cannot track it; track the specific repository you need instead."
 	}
-	if isGitWorkTreeRoot(absPath) || s.isKnownTrackRoot(absPath) {
+	if s.isKnownTrackRoot(absPath) {
 		return ""
 	}
-	return fmt.Sprintf("refusing to track %s from an agent session: it is not a git repository root "+
-		"(it has no .git directory or file). Tracking widens file access for every tool, so an agent "+
-		"session may track only a repository's root directory. Track that root instead, or ask the "+
-		"operator to run `gortex track %s` from a terminal if this directory should be indexed.",
-		absPath, absPath)
+	operatorHint := fmt.Sprintf("Ask the operator to run `gortex track %s` from a terminal if this directory should be indexed.", absPath)
+	if reason := indexer.AgentProtectedTreeReason(absPath); reason != "" {
+		return reason + ". " + operatorHint
+	}
+	if !indexer.IsGitWorkTreeRoot(absPath) {
+		return fmt.Sprintf("refusing to track %s from an agent session: it is not a git repository root "+
+			"(no .git directory or worktree file pointing at a git dir). Tracking widens file access for "+
+			"every tool, so an agent session may track only a repository's root directory. Track that "+
+			"root instead. %s", absPath, operatorHint)
+	}
+	return ""
 }
 
 // isKnownTrackRoot reports whether absPath is exactly — not merely inside —
@@ -280,13 +294,6 @@ func (s *Server) isKnownTrackRoot(absPath string) bool {
 		}
 	}
 	return false
-}
-
-// isGitWorkTreeRoot reports whether dir holds a `.git` entry: a directory for
-// an ordinary clone, or a file for a linked worktree or submodule.
-func isGitWorkTreeRoot(dir string) bool {
-	info, err := os.Stat(filepath.Join(dir, ".git"))
-	return err == nil && (info.IsDir() || info.Mode().IsRegular())
 }
 
 // handleUntrackRepository removes a repo from the workspace and persists to GlobalConfig.
