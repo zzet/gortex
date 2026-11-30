@@ -101,6 +101,62 @@ func RealPathEscapes(path, root string) bool {
 	return linkTargetEscapes(path, ResolveRoot(root))
 }
 
+// Confiner answers RealPathEscapes for many paths under one root without
+// re-resolving shared prefixes: the root is resolved once, each directory at
+// most once, and a regular file then costs a single Lstat. A scan over every
+// file of a large repository stays close to the leaf-only SymlinkEscapes cost
+// while still catching a directory that was replaced by a link after the
+// tree was walked. A missing final component is judged by its directory —
+// there is nothing behind it to read. A Confiner caches directory resolution,
+// so make one per scan rather than keeping it, and do not share it between
+// goroutines.
+type Confiner struct {
+	root     string            // ResolveRoot spelling
+	realRoot string            // root through any junction; "" if unresolvable
+	dirs     map[string]string // directory -> real location; "" = unresolvable
+}
+
+// NewConfiner returns a Confiner for root. An empty root confines nothing.
+func NewConfiner(root string) *Confiner {
+	c := &Confiner{root: ResolveRoot(root), dirs: make(map[string]string)}
+	if c.root != "" {
+		if real, err := EvalLinks(c.root); err == nil {
+			c.realRoot = real
+		}
+	}
+	return c
+}
+
+// Escapes reports whether path's real location lies outside the root.
+func (c *Confiner) Escapes(path string) bool {
+	if c == nil || c.root == "" {
+		return false
+	}
+	path = filepath.Clean(path)
+	realDir, ok := c.dirs[filepath.Dir(path)]
+	if !ok {
+		if resolved, err := EvalLinks(filepath.Dir(path)); err == nil {
+			realDir = resolved
+		}
+		c.dirs[filepath.Dir(path)] = realDir
+	}
+	if realDir == "" {
+		return true
+	}
+	real := filepath.Join(realDir, filepath.Base(path))
+	if info, err := os.Lstat(path); err == nil && IsLink(path, info) {
+		resolved, err := EvalLinks(path)
+		if err != nil {
+			return true
+		}
+		real = resolved
+	}
+	if WithinRoot(real, c.root) {
+		return false
+	}
+	return c.realRoot == "" || !WithinRoot(real, c.realRoot)
+}
+
 // IsLink reports whether info, the os.Lstat result for path, is a link the
 // operating system follows: a symbolic link or a Windows directory junction.
 // Go reports a junction as ModeIrregular rather than ModeSymlink, so checking

@@ -4,12 +4,12 @@ import (
 	"bufio"
 	"context"
 	"math/bits"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/zzet/gortex/internal/pathguard"
 )
 
 // BoundedSearchStats reports whether a search examined its whole candidate
@@ -172,12 +172,13 @@ func grepPathsBoundedMatch(
 	matches := make([]Match, 0, matchCapacity)
 	scanBuffer := make([]byte, 64*1024)
 	sniff := bufio.NewReaderSize(nil, binarySniffBytes)
+	confine := pathguard.NewConfiner(root)
 	for _, rel := range paths {
 		if ctx.Err() != nil {
 			stats.Incomplete = true
 			break
 		}
-		f, err := os.Open(filepath.Join(root, filepath.FromSlash(rel)))
+		f, err := openConfined(confine, root, rel)
 		if err != nil {
 			stats.Incomplete = true
 			continue
@@ -251,12 +252,13 @@ func grepLiteralPathsBounded(
 	matches := make([]Match, 0, matchCapacity)
 	scanBuffer := make([]byte, 64*1024)
 	sniff := bufio.NewReaderSize(nil, binarySniffBytes)
+	confine := pathguard.NewConfiner(root)
 	for _, rel := range paths {
 		if ctx.Err() != nil {
 			stats.Incomplete = true
 			break
 		}
-		f, err := os.Open(filepath.Join(root, filepath.FromSlash(rel)))
+		f, err := openConfined(confine, root, rel)
 		if err != nil {
 			stats.Incomplete = true
 			continue

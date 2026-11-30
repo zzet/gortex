@@ -86,20 +86,25 @@ func TestSymlinkEscapes(t *testing.T) {
 	underOutDir := filepath.Join(root, "outdir", "secret.txt")
 
 	// wantReal is RealPathEscapes, which also resolves intermediate
-	// directories and refuses what it cannot resolve.
+	// directories and refuses what it cannot resolve; wantConfiner is
+	// Confiner.Escapes, which agrees except that a missing final component
+	// is judged by its directory.
 	cases := []struct {
-		name     string
-		path     string
-		want     bool
-		wantReal bool
+		name         string
+		path         string
+		want         bool
+		wantReal     bool
+		wantConfiner bool
 	}{
-		{"a regular file never escapes", realFile, false, false},
-		{"a link out of the root escapes", escaping, true, true},
-		{"a link within the root does not escape", internal, false, false},
-		{"a broken link is refused", broken, true, true},
-		{"a missing path is left to the caller", filepath.Join(root, "absent.go"), false, true},
-		{"a file under a directory link out of the root", underOutDir, false, true},
+		{"a regular file never escapes", realFile, false, false, false},
+		{"a link out of the root escapes", escaping, true, true, true},
+		{"a link within the root does not escape", internal, false, false, false},
+		{"a broken link is refused", broken, true, true, true},
+		{"a missing path is left to the caller", filepath.Join(root, "absent.go"), false, true, false},
+		{"a file under a directory link out of the root", underOutDir, false, true, true},
+		{"a missing file under a directory link out of the root", filepath.Join(root, "outdir", "absent.go"), false, true, true},
 	}
+	confiner := NewConfiner(root)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := SymlinkEscapes(tc.path, root); got != tc.want {
@@ -111,6 +116,9 @@ func TestSymlinkEscapes(t *testing.T) {
 			}
 			if got := RealPathEscapes(tc.path, root); got != tc.wantReal {
 				t.Fatalf("RealPathEscapes(%q) = %v, want %v", tc.path, got, tc.wantReal)
+			}
+			if got := confiner.Escapes(tc.path); got != tc.wantConfiner {
+				t.Fatalf("Confiner.Escapes(%q) = %v, want %v", tc.path, got, tc.wantConfiner)
 			}
 		})
 	}

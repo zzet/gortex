@@ -24,9 +24,8 @@ type Match struct {
 // set of files. Build it once against a repo's file list, then Grep it
 // repeatedly. It is safe for concurrent Grep calls.
 type Searcher struct {
-	root         string
-	resolvedRoot string // root with symlinks evaluated, for confinement tests
-	ix           *Index
+	root string
+	ix   *Index
 
 	// mu guards the path metadata below against a concurrent Update.
 	// Index has its own lock for the postings. Existing path entries are
@@ -67,13 +66,13 @@ type Searcher struct {
 // turning this searcher into an arbitrary-file-read primitive.
 func Build(root string, relPaths []string) *Searcher {
 	s := &Searcher{
-		root:         root,
-		resolvedRoot: pathguard.ResolveRoot(root),
-		ix:           New(),
-		paths:        make([]string, len(relPaths)),
-		pathIndex:    make(map[string]uint32, len(relPaths)),
-		pathSorted:   true,
+		root:       root,
+		ix:         New(),
+		paths:      make([]string, len(relPaths)),
+		pathIndex:  make(map[string]uint32, len(relPaths)),
+		pathSorted: true,
 	}
+	confine := pathguard.NewConfiner(root)
 	for i, rel := range relPaths {
 		rel = filepath.ToSlash(rel)
 		s.paths[i] = rel
@@ -82,7 +81,7 @@ func Build(root string, relPaths []string) *Searcher {
 			s.pathSorted = false
 		}
 		abs := filepath.Join(root, filepath.FromSlash(rel))
-		if pathguard.EscapesResolvedRoot(abs, s.resolvedRoot) {
+		if confine.Escapes(abs) {
 			continue
 		}
 		// Stat first: an oversized file must not be read at all, which is
@@ -129,7 +128,7 @@ func (s *Searcher) Update(rel string) {
 	s.mu.Unlock()
 
 	abs := filepath.Join(s.root, filepath.FromSlash(rel))
-	if pathguard.EscapesResolvedRoot(abs, s.resolvedRoot) {
+	if pathguard.NewConfiner(s.root).Escapes(abs) {
 		s.dropDoc(docID)
 		return
 	}
@@ -226,18 +225,17 @@ func (s *Searcher) ApproxIndexBytes() int64 {
 	return s.ix.approxBytes() + int64(len(s.snapshotPaths()))*40
 }
 
-// openConfined opens the indexed file at rel for scanning, refusing one
-// whose real location escapes the searcher's root.
+// openConfined opens the file at rel under root for scanning, refusing one
+// whose real location escapes root.
 //
-// Only the leaf is Lstat'd. That is sufficient rather than sloppy: an
-// intermediate directory cannot be a symlink, because filepath.WalkDir
-// never descends one, so no path in the corpus reaches through a linked
-// directory. Checking the leaf costs one Lstat per scanned file; fully
-// resolving every component would cost several per file on the hot search
-// path and buy nothing given that provenance.
-func (s *Searcher) openConfined(rel string) (*os.File, error) {
-	abs := filepath.Join(s.root, filepath.FromSlash(rel))
-	if pathguard.EscapesResolvedRoot(abs, s.resolvedRoot) {
+// The walk never descends a linked directory, but the corpus outlives the
+// walk: a file or a directory can be replaced by a link pointing outside
+// the repository after it was indexed. confine resolves every directory
+// along the path (once per directory per scan) as well as a linked leaf, so
+// both shapes are refused while a regular file still costs one Lstat.
+func openConfined(confine *pathguard.Confiner, root, rel string) (*os.File, error) {
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if confine.Escapes(abs) {
 		return nil, os.ErrPermission
 	}
 	return os.Open(abs)
@@ -272,6 +270,7 @@ func (s *Searcher) GrepPathsExcept(query string, prefixes []string, excluded map
 	}
 	paths, reorder := s.snapshotOrder()
 	var matches []Match
+	confine := pathguard.NewConfiner(s.root)
 	for _, docID := range orderedDocIDs(s.candidates(query), paths, reorder) {
 		if int(docID) >= len(paths) {
 			continue
@@ -280,7 +279,7 @@ func (s *Searcher) GrepPathsExcept(query string, prefixes []string, excluded map
 		if _, skip := excluded[rel]; skip || !PathUnderAnyPrefix(rel, prefixes) {
 			continue
 		}
-		f, err := s.openConfined(rel)
+		f, err := openConfined(confine, s.root, rel)
 		if err != nil {
 			continue
 		}
@@ -413,6 +412,7 @@ func (s *Searcher) grepRegexpUnder(re *regexp.Regexp, requiredLiterals []string,
 
 	paths, reorder := s.snapshotOrder()
 	var matches []Match
+	confine := pathguard.NewConfiner(s.root)
 	for _, docID := range orderedDocIDs(docIDs, paths, reorder) {
 		if int(docID) >= len(paths) {
 			continue
@@ -421,7 +421,7 @@ func (s *Searcher) grepRegexpUnder(re *regexp.Regexp, requiredLiterals []string,
 		if !under(rel) {
 			continue
 		}
-		f, err := s.openConfined(rel)
+		f, err := openConfined(confine, s.root, rel)
 		if err != nil {
 			continue
 		}
