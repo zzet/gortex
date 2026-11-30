@@ -213,24 +213,6 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     (`semantic.providers`), when configured.
 - These run with your privileges and may make their own network calls; they are
   invoked only when the corresponding feature is configured or requested.
-
-#### Language servers and repository build code
-
-When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
-a language server for each language it finds whose server binary is on your
-`PATH`. Several language servers execute code from the repository they open,
-as you: rust-analyzer runs build scripts and proc-macros, Gradle- and
-Maven-based Java/Kotlin servers run the build, the C# server runs MSBuild /
-`dotnet restore`, Ruby servers run Bundler, and SwiftPM, mix, cabal / stack,
-dune, `zig build`, Terraform providers and `tsserver` plugins from the
-workspace's `node_modules` behave similarly. Indexing a repository can
-therefore run its build code. Track and index only repositories you trust, and
-review cloned code before indexing it. For untrusted code, turn language
-servers off: `GORTEX_LSP_DISABLE=all` in the daemon's environment skips them
-all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
-`semantic.enabled: false` in your config turns semantic enrichment off, and
-`gortex mcp --no-semantic` does the same for the embedded server.
-
 - A repository's own `.gortex.yaml` cannot opt you in. These settings declared
   there are ignored unless you set the matching variable:
   - `index.transforms` — `GORTEX_ALLOW_LOCAL_TRANSFORMS`
@@ -256,6 +238,23 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   in the Gortex config directory, `~/.gortex/config.yaml`, and a file you pass
   with `--config` are trusted as yours — pass `--config` only for a file you
   wrote.
+
+#### Language servers and repository build code
+
+When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
+a language server for each language it finds whose server binary is on your
+`PATH`. Several language servers execute code from the repository they open,
+as you: rust-analyzer runs build scripts and proc-macros, Gradle- and
+Maven-based Java/Kotlin servers run the build, the C# server runs MSBuild /
+`dotnet restore`, Ruby servers run Bundler, and SwiftPM, mix, cabal / stack,
+dune, `zig build`, Terraform providers and `tsserver` plugins from the
+workspace's `node_modules` behave similarly. Indexing a repository can
+therefore run its build code. Track and index only repositories you trust, and
+review cloned code before indexing it. For untrusted code, turn language
+servers off: `GORTEX_LSP_DISABLE=all` in the daemon's environment skips them
+all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
+`semantic.enabled: false` in your config turns semantic enrichment off, and
+`gortex mcp --no-semantic` does the same for the embedded server.
 
 ### Secrets in served content
 
