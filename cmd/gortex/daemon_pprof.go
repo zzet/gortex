@@ -4,10 +4,11 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux
+	"net/http/pprof"
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"go.uber.org/zap"
@@ -45,10 +46,10 @@ func startPProfIfEnabled(logger *zap.Logger) {
 	if addr == "" {
 		return
 	}
-	// pprof serves the DefaultServeMux with no auth, and /debug/pprof/cmdline
-	// echoes the daemon's argv — which carries --http-auth-token. The heap it
-	// dumps holds indexed source from every tracked repository. Keep it on
-	// loopback: an operator who wants it reachable can port-forward.
+	// The listener has no auth. Its heap and goroutine dumps hold indexed
+	// source from every tracked repository, so keep it on loopback (an
+	// operator who wants it reachable can port-forward) and behind the same
+	// browser guards as the other loopback surfaces (newPProfHandler).
 	if !isLocalhostBind(addr) {
 		logger.Warn("daemon: refusing non-loopback pprof bind",
 			zap.String("addr", addr),
@@ -67,13 +68,35 @@ func startPProfIfEnabled(logger *zap.Logger) {
 	logger.Info("daemon: pprof endpoint open",
 		zap.String("addr", bound),
 		zap.String("hint", "go tool pprof -http=: http://"+bound+"/debug/pprof/heap"))
-	http.HandleFunc("/debug/gortex/answer-path", serveAnswerPathDiagnostics)
+	handler := newPProfHandler()
 	go func() {
-		// Serve on the DefaultServeMux which net/http/pprof registers on.
-		if err := http.Serve(ln, nil); err != nil && err != http.ErrServerClosed {
+		if err := http.Serve(ln, handler); err != nil && err != http.ErrServerClosed {
 			logger.Warn("daemon: pprof serve exited", zap.Error(err))
 		}
 	}()
+}
+
+// newPProfHandler is the pprof listener's handler: its own mux, not
+// http.DefaultServeMux, behind the loopback-Host and browser
+// Origin/fetch-metadata guards every other loopback surface uses (it has no
+// token, so a DNS-rebound page or a cross-site <img> is refused).
+// /debug/pprof/cmdline is deliberately not mounted: it echoes argv, which can
+// carry --http-auth-token. The named profiles (heap, goroutine, block,
+// mutex, allocs, threadcreate) are served through pprof.Index.
+func newPProfHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimPrefix(r.URL.Path, "/debug/pprof/") == "cmdline" {
+			http.NotFound(w, r)
+			return
+		}
+		pprof.Index(w, r)
+	})
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("/debug/gortex/answer-path", serveAnswerPathDiagnostics)
+	return localHTTPGuard(mux, nil, nil, nil)
 }
 
 // applyContentionProfiling turns on the block and mutex profiles the pprof
@@ -99,10 +122,16 @@ func applyContentionProfiling(logger *zap.Logger, getenv func(string) string, se
 // in-memory full-text ranker served, and the generation-row preloads a route
 // flip made. A measurement reads them per edit without a tool call.
 //
-// ?view_match=off|selective|on switches the ranker's one-MATCH read for the
-// process, so one daemon can be measured both ways.
+// POST ?view_match=off|selective|on switches the ranker's one-MATCH read for
+// the process, so one daemon can be measured both ways. The switch changes
+// process-wide state, so a GET naming it is refused rather than honoured.
 func serveAnswerPathDiagnostics(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
+	if query.Has("view_match") && r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "view_match changes process state; send it with POST", http.StatusMethodNotAllowed)
+		return
+	}
 	switch query.Get("view_match") {
 	case "off":
 		search.SetFTSViewMatchMode(search.FTSViewMatchOff)
