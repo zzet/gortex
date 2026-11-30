@@ -102,6 +102,51 @@ presence of one:
   repositories, and access outside every indexed root is refused. Symlinks and
   Windows directory junctions are resolved before the check so a link cannot
   be used to escape a root.
+- **Git metadata is not writable from the agent channel.** A write, edit, move,
+  delete or generated-output target that resolves inside a Git directory — a
+  `.git` path component (any case), the `gitdir:` a `.git` file points at
+  (linked worktrees, submodules, separated git dirs), the repository's common
+  git dir, or any other directory git recognises as one — is refused for agent
+  sessions, after symlinks (including dangling ones) are resolved. Hooks and
+  settings such as `core.hooksPath` or `core.sshCommand` there run on your next
+  git command, so change them with git yourself. Reading those files is
+  unaffected. The output tools (`export_graph`, `generate_docs`,
+  `generate_wiki`, `generate_skill`) check every file they write, not just the
+  directory you name, and the files a language server's code action would edit
+  (`apply_code_action`, `fix_all_in_file`) are checked the same way before any
+  is written; a command a language server executes itself is outside Gortex's
+  control. A directory that looks like a Git directory (a `HEAD` file next to
+  `objects/`, `refs/`, `config` or `commondir`) counts as one, so agent writes
+  into a test fixture shaped like a bare repository are refused too.
+- **Paths the repository's git config names are Git metadata too.** Hook
+  scripts under the effective `core.hooksPath` (husky v8's `.husky`, a tracked
+  `.githooks/`, husky v9's generated `.husky/_`) and every `include.path` /
+  `includeIf.*.path` file, read from the repository's config and a worktree's
+  `config.worktree` and followed through nested includes, are refused for
+  agent sessions like `.git` itself. Scripts those hooks merely call — husky
+  v9's `.husky/pre-commit`, invoked from `.husky/_` — stay writable, like a
+  `Makefile`, and are yours to review. Only the repository's own config is
+  read: a `core.hooksPath` set in your global or system git config is not
+  consulted.
+- **Agent and editor configuration that runs commands or adds tools is not
+  writable from the agent channel:** `.claude/settings.json`,
+  `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
+  `.cursor/mcp.json`, `.cursor/hooks.json`, `.vscode/tasks.json`,
+  `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json` and
+  `.gortex/providers.json`, at a repository or worktree root, the session's
+  checkout, or a workspace / package root (a directory with `go.mod`,
+  `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
+  symlinks are resolved. Agent configuration in a subdirectory with no project
+  manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
+  tree, stays writable and is your responsibility to review. Other files that influence what runs remain writable and are your
+  responsibility to review like any agent-authored change: `.gortex.yaml`,
+  `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
+  `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
+  `CLAUDE.md`.
+- These agent-channel checks apply to sessions that carry a working directory.
+  A client that sends none — the embedded stdio fallback
+  (`mcp.allow_embedded`), or a Streamable HTTP request without `X-Gortex-Cwd` —
+  gets the operator posture, and the checks above do not apply to it.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
 - The confinement boundary is the **union of every tracked repository root**,
@@ -169,8 +214,90 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     code actions, when an LSP is configured and available.
   - **Subprocess LLM providers** and **forge tools** (`claude`, `codex`,
     `copilot`, `cursor-agent`, `opencode`, `gh`), when configured.
+  - **Index transforms and extractor plugins** (`index.transforms`,
+    `index.extractor_plugins`), which run the command you configure over
+    matching file content, **custom grammars** (`index.grammars`, native
+    libraries loaded into the process), and **semantic providers**
+    (`semantic.providers`), when configured.
 - These run with your privileges and may make their own network calls; they are
   invoked only when the corresponding feature is configured or requested.
+- A repository's own `.gortex.yaml` cannot opt you in. These settings declared
+  there are ignored unless you set the matching variable:
+  - `index.transforms` — `GORTEX_ALLOW_LOCAL_TRANSFORMS`
+  - `index.extractor_plugins` — `GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS`
+  - `index.grammars` — `GORTEX_ALLOW_LOCAL_GRAMMARS`
+  - `semantic.providers` — `GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS`
+  - the whole `llm:` block (provider, CLI-provider `binary` / `args`,
+    `base_url` / `host`, `api_key_env`, the local model path, `llm.custom`) and
+    `embedding.provider` / `api_url` / `api_model` — `GORTEX_ALLOW_LOCAL_PROVIDERS`
+
+  These keys are operator-only and no variable re-enables them from a
+  repository's file: `mcp.redact_config_secrets`, `review.post.allow_public`,
+  and `rule_files` / `semantic.additional_workspace_folders` entries outside the
+  repository. For `mcp.tools` a repository may choose the preset, mode and
+  allow list and add deny entries, but cannot remove your deny entries or
+  loosen a policy of yours that hard-blocks tools (`hide`); and it may turn
+  `semantic.enabled` off but not on.
+
+  That includes a `.gortex.yaml` in the directory `gortex` starts in (editors
+  start `gortex mcp`, and through it the daemon, in the opened repository), and
+  a `~/.gortex.yaml` read because the daemon started in your home directory.
+  Such a working-directory file no longer replaces your platform config: your
+  `~/.gortex/.gortex.yaml` (or `$XDG_CONFIG_HOME/gortex/.gortex.yaml`) is read
+  underneath it, the repository file is merged on top, and your value wins for
+  every key above. Gortex prints a warning naming what it ignored. Your config
+  in the Gortex config directory, `~/.gortex/config.yaml`, and a file you pass
+  with `--config` are trusted as yours — pass `--config` only for a file you
+  wrote.
+
+#### Language servers and repository build code
+
+When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
+a language server for each language it finds whose server binary is on your
+`PATH`. Several language servers execute code from the repository they open,
+as you: rust-analyzer runs build scripts and proc-macros, Gradle- and
+Maven-based Java/Kotlin servers run the build, the C# server runs MSBuild /
+`dotnet restore`, Ruby servers run Bundler, and SwiftPM, mix, cabal / stack,
+dune, `zig build`, Terraform providers and `tsserver` plugins from the
+workspace's `node_modules` behave similarly. Indexing a repository can
+therefore run its build code. Track and index only repositories you trust, and
+review cloned code before indexing it. For untrusted code, turn language
+servers off: `GORTEX_LSP_DISABLE=all` in the daemon's environment skips them
+all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
+`semantic.enabled: false` in your config turns semantic enrichment off, and
+`gortex mcp --no-semantic` does the same for the embedded server.
+
+### Secrets in served content
+
+- **What is withheld.** The tools that serve file content to an agent —
+  `read_file`, `get_symbol_source`, `batch_symbols`, `smart_context`,
+  `suggest_pattern`, `diff_context`, `prefetch_context`, `search_text` and
+  `search_symbols` content matches, `get_artifact`, and the source the
+  search-assist verifier sends to an LLM — withhold credential values from
+  config files: `.env` variants, YAML / TOML / INI / properties / HCL, and
+  files named like credential stores (key material, `.npmrc`, `.netrc`,
+  `.pgpass`, `.htpasswd`, docker / kube / aws / vault / terraform config and
+  state, cloud-credential JSON). Values under credential-named keys, URL
+  passwords, a Kubernetes Secret's data, and values on the lines after a
+  credential key are replaced with `«redacted»`; references (`${VAR}`,
+  `{{ … }}`), settings (`enabled`, `include`), paths and identifiers under such
+  keys stay readable. From every other file, only high-precision credential
+  shapes are withheld: private-key blocks, AWS access-key ids (not AWS's
+  `…EXAMPLE` documentation ids), GitHub, GitLab, Slack, Stripe live, npm,
+  SendGrid and OpenAI / Anthropic `sk-` keys. JWTs, Bearer / Basic header
+  values and Google API keys are withheld from config files and review
+  comments only. Such a hit in a source file does not block
+  `physical_evidence`; config-file redaction does. The
+  values stored as search signatures for config-file symbols are redacted when
+  indexed, so file summaries, usages and exports do not carry them either.
+- **What is not.** Redaction is pattern-based: a secret with no recognisable
+  key name or shape in a file that is not a config file is served as-is. Pass
+  `allow_secrets: true` on `read_file` / `get_symbol_source` when you need the
+  real value; `mcp.redact_config_secrets: false` in your operator config turns
+  config redaction off. Review comment bodies posted to a forge go through the
+  same redactor before any request is sent. `review.post.allow_public` is read
+  only from your operator config (`~/.gortex/config.yaml`, the platform
+  `.gortex.yaml` or `--config`).
 
 ### Data at rest
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -400,12 +401,14 @@ func repoLocalGrammarsEnabled() bool {
 	return strings.TrimSpace(os.Getenv(GrammarsLocalOptInEnv)) == "1"
 }
 
-// LocalProvidersOptInEnv gates providers declared in a repo-local
-// .gortex.yaml. Loading an endpoint definition from a cloned repo is a
-// supply-chain risk: an attacker-controlled `llm.custom` base_url makes
-// the daemon send prompts (and any configured API key) to that host. The
-// flag makes it explicit — operator opt-in — and is reused for both
-// repo-local providers.json and inline llm.custom.
+// LocalProvidersOptInEnv gates LLM and embedding provider configuration
+// declared in a repo-local .gortex.yaml. Loading it from a cloned repo is a
+// supply-chain risk: an attacker-controlled base_url / host / embedding
+// api_url makes the daemon send prompts, source and any configured API key to
+// that host, and a CLI provider's binary / args run a chosen program. The
+// flag makes it explicit — operator opt-in — and is reused for repo-local
+// providers.json, the repo-local llm block (llm.custom included) and
+// embedding.provider / api_url / api_model.
 const LocalProvidersOptInEnv = "GORTEX_ALLOW_LOCAL_PROVIDERS"
 
 func repoLocalProvidersEnabled() bool {
@@ -423,6 +426,185 @@ const SemanticProvidersLocalOptInEnv = "GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS"
 
 func repoLocalSemanticProvidersEnabled() bool {
 	return strings.TrimSpace(os.Getenv(SemanticProvidersLocalOptInEnv)) == "1"
+}
+
+// stripRepoLocalExecutionConfig drops, from a config a repository supplied,
+// every field that makes Gortex run code or send data somewhere on that
+// repository's say-so, unless the operator opted in to that group, and returns
+// the dropped keys with the variable that re-enables each:
+//
+//   - index.extractor_plugins and index.transforms run commands over indexed
+//     file content (GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS,
+//     GORTEX_ALLOW_LOCAL_TRANSFORMS);
+//   - index.grammars are native libraries loaded with dlopen / LoadDLL at
+//     startup (GORTEX_ALLOW_LOCAL_GRAMMARS);
+//   - semantic.providers with a command spawn an indexer or language server
+//     (GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS);
+//   - the whole llm block — provider selection, CLI-provider binaries and
+//     args, base URLs and hosts, API-key variable names, the local model
+//     path and llm.custom endpoints — and embedding.provider / api_url /
+//     api_model decide which program runs and where prompts, keys and source
+//     are sent (GORTEX_ALLOW_LOCAL_PROVIDERS).
+//
+// A cloned repository carrying any of these would otherwise execute
+// attacker-chosen code, or redirect LLM and embedding traffic, as soon as
+// Gortex read its config. It is applied to per-repo workspace config
+// (repoConfig) and to a .gortex.yaml that Load found in the working directory.
+//
+// The operator-only keys are replaced the same way, with no opt-in: the MCP
+// tool policy (mcp.tools), config-secret redaction (mcp.redact_config_secrets)
+// and public review posting (review.post.allow_public); rule_files and
+// semantic.additional_workspace_folders keep only entries inside repoRoot.
+//
+// Each dropped key falls back to base's value — the operator's config when
+// Load layered one underneath, otherwise the compiled defaults.
+func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
+	if c == nil {
+		return nil
+	}
+	if base == nil {
+		base = Default()
+	}
+	var dropped []string
+	drop := func(key, env string) { dropped = append(dropped, key+" (set "+env+"=1 to allow)") }
+	operatorOnly := func(key string) { dropped = append(dropped, key+" (operator config only)") }
+	if !repoLocalExtractorPluginsEnabled() && !reflect.DeepEqual(c.Index.ExtractorPlugins, base.Index.ExtractorPlugins) {
+		c.Index.ExtractorPlugins = base.Index.ExtractorPlugins
+		drop("index.extractor_plugins", ExtractorPluginsLocalOptInEnv)
+	}
+	if !repoLocalTransformsEnabled() && !reflect.DeepEqual(c.Index.Transforms, base.Index.Transforms) {
+		c.Index.Transforms = base.Index.Transforms
+		drop("index.transforms", TransformsLocalOptInEnv)
+	}
+	if !repoLocalGrammarsEnabled() && !reflect.DeepEqual(c.Index.Grammars, base.Index.Grammars) {
+		c.Index.Grammars = base.Index.Grammars
+		drop("index.grammars", GrammarsLocalOptInEnv)
+	}
+	if !repoLocalSemanticProvidersEnabled() && !reflect.DeepEqual(c.Semantic.Providers, base.Semantic.Providers) {
+		c.Semantic.Providers = base.Semantic.Providers
+		drop("semantic.providers", SemanticProvidersLocalOptInEnv)
+	}
+	if !repoLocalProvidersEnabled() {
+		if !reflect.DeepEqual(c.LLM, base.LLM) {
+			c.LLM = base.LLM
+			drop("llm", LocalProvidersOptInEnv)
+		}
+		if c.Embedding.Provider != base.Embedding.Provider || c.Embedding.APIURL != base.Embedding.APIURL || c.Embedding.APIModel != base.Embedding.APIModel {
+			c.Embedding.Provider, c.Embedding.APIURL, c.Embedding.APIModel = base.Embedding.Provider, base.Embedding.APIURL, base.Embedding.APIModel
+			drop("embedding.provider/api_url/api_model", LocalProvidersOptInEnv)
+		}
+	}
+	// Tool policy: a repository may choose its preset / mode / allow list
+	// (in defer mode they only change which tools are published eagerly;
+	// deferred tools stay discoverable) and may add deny entries. It cannot
+	// drop or override an operator deny, cannot loosen an operator policy
+	// that hard-blocks tools (hide mode or a hide-by-default preset), and
+	// the operator's pin (Explicit) is kept.
+	op := base.MCP.Tools
+	tools := c.MCP.Tools
+	if operatorToolPolicyHides(op) {
+		if tools.Preset != op.Preset || tools.Mode != op.Mode || !reflect.DeepEqual(tools.Allow, op.Allow) {
+			operatorOnly("mcp.tools preset/mode/allow (the operator's policy hard-blocks tools)")
+		}
+		tools.Preset, tools.Mode, tools.Allow = op.Preset, op.Mode, op.Allow
+	}
+	deny := unionStrings(op.Deny, tools.Deny)
+	if len(deny) != len(tools.Deny) {
+		operatorOnly("removal of operator mcp.tools.deny entries")
+	}
+	tools.Deny = deny
+	var allow []string
+	for _, name := range tools.Allow {
+		if !slices.Contains(op.Deny, name) {
+			allow = append(allow, name)
+		}
+	}
+	tools.Allow = allow
+	tools.Explicit = op.Explicit || tools.Explicit
+	c.MCP.Tools = tools
+	// A repository may turn semantic enrichment off, not on.
+	if c.Semantic.Enabled && !base.Semantic.Enabled {
+		c.Semantic.Enabled = false
+		operatorOnly("semantic.enabled (a repository may turn it off, not on)")
+	}
+	if !reflect.DeepEqual(c.MCP.RedactConfigSecrets, base.MCP.RedactConfigSecrets) {
+		c.MCP.RedactConfigSecrets = base.MCP.RedactConfigSecrets
+		operatorOnly("mcp.redact_config_secrets")
+	}
+	if c.Review.Post.AllowPublic != base.Review.Post.AllowPublic {
+		c.Review.Post.AllowPublic = base.Review.Post.AllowPublic
+		operatorOnly("review.post.allow_public")
+	}
+	var outside bool
+	if c.RuleFiles, outside = confineRepoPaths(c.RuleFiles, base.RuleFiles, repoRoot); outside {
+		operatorOnly("rule_files outside the repository")
+	}
+	if c.Semantic.AdditionalWorkspaceFolders, outside = confineRepoPaths(c.Semantic.AdditionalWorkspaceFolders, base.Semantic.AdditionalWorkspaceFolders, repoRoot); outside {
+		operatorOnly("semantic.additional_workspace_folders outside the repository")
+	}
+	return dropped
+}
+
+// operatorToolPolicyHides reports an operator tool policy that hard-blocks
+// the tools it leaves out: hide mode, or a preset that defaults to hide.
+func operatorToolPolicyHides(t MCPToolsConfig) bool {
+	if strings.EqualFold(strings.TrimSpace(t.Mode), "hide") {
+		return true
+	}
+	// The compiled default mode is defer, so an unset mode cannot be told
+	// from an explicit one here: a hide-by-default preset counts as hiding.
+	switch strings.ToLower(strings.TrimSpace(t.Preset)) {
+	case "readonly", "edit", "nav", "compact", "facade", "facade-v1", "agent-v2":
+		return true
+	}
+	return false
+}
+
+// unionStrings returns a followed by the entries of b not already in it.
+func unionStrings(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	out := append([]string(nil), a...)
+	for _, v := range b {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// confineRepoPaths keeps the entries of a repository-supplied path list that
+// stay inside repoRoot — relative without `..` escapes, or absolute beneath
+// repoRoot — plus every operator (base) entry, and reports whether any entry
+// was dropped.
+func confineRepoPaths(paths, base []string, repoRoot string) ([]string, bool) {
+	var out []string
+	dropped := false
+	for _, p := range paths {
+		if slices.Contains(base, p) || repoPathInside(p, repoRoot) {
+			out = append(out, p)
+			continue
+		}
+		dropped = true
+	}
+	for _, p := range base {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out, dropped
+}
+
+func repoPathInside(p, repoRoot string) bool {
+	if strings.TrimSpace(p) == "" || strings.HasPrefix(p, "~") {
+		return false
+	}
+	if !filepath.IsAbs(p) {
+		clean := filepath.Clean(p)
+		return clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator)) && filepath.VolumeName(clean) == ""
+	}
+	return repoRoot != "" && pathkey.HasPathPrefix(filepath.Clean(p), repoRoot)
 }
 
 // LastGoodWorkspace returns the workspace config last published for
@@ -493,50 +675,10 @@ func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath stri
 	// the indexer (which only sees IndexConfig) can honour it.
 	// Defaults to enabled when the key is unset.
 	out.Index.IndexProse = out.Search.IndexProseEnabled()
-	// Repo-local extractor plugins run untrusted commands over indexed
-	// content; drop them unless the operator has explicitly opted in via
-	// GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS. `out` copies the workspace
-	// config only when ws != nil, so this targets repo-local config and
-	// leaves compiled defaults untouched.
-	if ws != nil && !repoLocalExtractorPluginsEnabled() {
-		out.Index.ExtractorPlugins = nil
-	}
-	// Repo-local transforms run arbitrary, operator-configured commands over
-	// repo file content on the indexer's behalf, so a cloned repo carrying a
-	// malicious index.transforms entry would execute attacker-chosen code when
-	// the victim indexes it. Drop them unless the operator has explicitly opted
-	// in via GORTEX_ALLOW_LOCAL_TRANSFORMS. `out` copies the workspace config
-	// only when ws != nil, so this targets repo-local config and leaves compiled
-	// defaults untouched.
-	if ws != nil && !repoLocalTransformsEnabled() {
-		out.Index.Transforms = nil
-	}
-	// Repo-local grammar libraries are native shared objects loaded with
-	// dlopen/LoadDLL at index startup, so a cloned repo carrying a malicious
-	// index.grammars entry injects attacker-chosen native code into the
-	// victim's indexer. Drop them unless the operator has explicitly opted in
-	// via GORTEX_ALLOW_LOCAL_GRAMMARS. See repoLocalGrammarsEnabled.
-	if ws != nil && !repoLocalGrammarsEnabled() {
-		out.Index.Grammars = nil
-	}
-	// Repo-local semantic providers with a Command spawn subprocesses (an
-	// scip indexer or an LSP server) on the daemon's behalf. The daemon
-	// seeds its semantic manager from the operator's global config, so a
-	// cloned repo's semantic.providers is not currently wired to a spawn;
-	// drop repo-local providers anyway to close the deny-list gap and stay
-	// consistent with the transforms/grammars/extractor-gates. `out`
-	// copies the workspace config only when ws != nil, so this targets
-	// repo-local config and leaves compiled defaults untouched.
-	if ws != nil && !repoLocalSemanticProvidersEnabled() {
-		out.Semantic.Providers = nil
-	}
-	// Repo-local llm.custom base_urls are uncontrolled egress points (a
-	// cloned repo can point LLM calls and API keys at an arbitrary host).
-	// Drop them unless the operator opts in via GORTEX_ALLOW_LOCAL_PROVIDERS.
-	// `out` copies the workspace config only when ws != nil, so this targets
-	// repo-local config and leaves compiled defaults untouched.
-	if ws != nil && !repoLocalProvidersEnabled() {
-		out.LLM.Custom = nil
+	// `out` copies the workspace config only when ws != nil, so the gate
+	// targets repo-local config and leaves compiled defaults untouched.
+	if ws != nil {
+		stripRepoLocalExecutionConfig(out, nil, repoPath)
 	}
 	return out
 }

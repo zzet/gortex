@@ -366,7 +366,22 @@ func (s *Server) guardCallerPath(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	if err := guardGitMetadataMutation(ctx, abs); err != nil {
+		return err
+	}
 	return s.guardSymlinkWithinRepo(ctx, abs)
+}
+
+// lspEditTargetGuard returns the check applied to every file a language
+// server's workspace edit would write. The edit is chosen by the server, not
+// the caller, and may name files other than the one the caller passed, so
+// each target gets the same Git metadata refusal and repository confinement
+// as a caller-named path. Nil for the operator channel.
+func (s *Server) lspEditTargetGuard(ctx context.Context) func(string) error {
+	if !s.confineCallerPaths(ctx) {
+		return nil
+	}
+	return func(absPath string) error { return s.guardAgentOutputFile(ctx, absPath) }
 }
 
 // handleApplyCodeAction implements the `apply_code_action` tool.
@@ -406,7 +421,7 @@ func (s *Server) handleApplyCodeAction(ctx context.Context, req mcp.CallToolRequ
 		return mcp.NewToolResultError(fmt.Sprintf("index %d out of range (have %d actions)", idx, len(actions))), nil
 	}
 	chosen := actions[idx]
-	files, err := provider.ApplyCodeAction(chosen)
+	files, err := provider.ApplyCodeActionGuarded(chosen, s.lspEditTargetGuard(ctx))
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("apply failed: %v", err)), nil
 	}
@@ -441,6 +456,7 @@ func (s *Server) handleFixAllInFile(ctx context.Context, req mcp.CallToolRequest
 		MaxIterations:     req.GetInt("max_iterations", 5),
 		MaxActionsPerIter: req.GetInt("max_actions_per_iter", 50),
 		DiagnosticTimeout: time.Duration(req.GetInt("diagnostic_timeout_ms", 5000)) * time.Millisecond,
+		PathGuard:         s.lspEditTargetGuard(ctx),
 	}
 	res, err := provider.FixAllInFile(opts)
 	if err != nil {

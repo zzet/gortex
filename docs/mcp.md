@@ -125,7 +125,13 @@ After upgrading, `gortex instructions switch full` (or your selected profile) re
 - `defer` (the default mode for `core`) — non-allowed tools are kept out of the cold `tools/list` but stay reachable through `tools_search`, which returns their schema inline and promotes them (firing `notifications/tools/list_changed`). The lean-but-complete surface: nothing is lost, the rare tool is one discovery call away.
 - `hide` (the default for `facade-v1` and the explicit `edit` / `nav` / `readonly` harness presets) — non-allowed tools are removed from `tools/list` **and** calls to them are hard-blocked. The locked-down surface; works identically on every client.
 
-Select a preset three ways (precedence: **env > flag > config > default**):
+Select a preset three ways (precedence: **env > flag > config > default**).
+A repository's own `.gortex.yaml` (including one in the directory the daemon
+starts in) may set `preset`, `mode` and `allow`, and may add `deny` entries,
+but your operator config (`~/.gortex/.gortex.yaml` or `--config`) keeps its
+`deny` entries, its pin over instruction profiles and client defaults, and —
+when it hard-blocks tools (`hide` mode or the `readonly` / `edit` / `nav` /
+`compact` presets) — its preset, mode and allow list:
 
 ```yaml
 # .gortex.yaml — config file
