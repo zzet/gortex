@@ -35,12 +35,25 @@ func callSearchAST(t *testing.T, srv *Server, args map[string]any) map[string]an
 	return out
 }
 
-// writeTempGoFile drops fixture content into a temp dir and returns
-// the absolute path. Tests register a KindFile node pointing at the
-// returned path so the engine can find and parse it.
-func writeTempGoFile(t *testing.T, name, src string) string {
+// fixtureDirInRepo returns a fresh directory inside srv's indexed root.
+// Structural-search reads are confined to the indexed roots, so a fixture
+// file the engine must parse has to live under one.
+func fixtureDirInRepo(t *testing.T, srv *Server) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp(srv.indexer.RootPath(), "fixture-")
+	if err != nil {
+		t.Fatalf("fixture dir: %v", err)
+	}
+	return dir
+}
+
+// writeTempGoFile drops fixture content into a fresh directory under the
+// server's indexed root and returns the absolute path. Tests register a
+// KindFile node pointing at the returned path so the engine can find and
+// parse it.
+func writeTempGoFile(t *testing.T, srv *Server, name, src string) string {
+	t.Helper()
+	dir := fixtureDirInRepo(t, srv)
 	abs := filepath.Join(dir, name)
 	if err := os.WriteFile(abs, []byte(src), 0o644); err != nil {
 		t.Fatalf("write fixture: %v", err)
@@ -50,7 +63,7 @@ func writeTempGoFile(t *testing.T, name, src string) string {
 
 func TestSearchAST_RawPattern_GoPanic(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	abs := writeTempGoFile(t, "lib.go", `package x
+	abs := writeTempGoFile(t, srv, "lib.go", `package x
 
 func F() {
 	panic("boom")
@@ -87,13 +100,13 @@ func F() {
 
 func TestSearchASTUsesBoundedEnclosingProjection(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	abs := writeTempGoFile(t, "bounded.go", `package x
+	abs := writeTempGoFile(t, srv, "bounded.go", `package x
 
 func Bounded() {
 	panic("boom")
 }
 `)
-	quietAbs := writeTempGoFile(t, "quiet.go", `package x
+	quietAbs := writeTempGoFile(t, srv, "quiet.go", `package x
 
 func Quiet() {}
 `)
@@ -136,7 +149,7 @@ func Quiet() {}
 
 func TestSearchAST_BundledDetector_HardcodedSecret(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	abs := writeTempGoFile(t, "creds.go", `package x
+	abs := writeTempGoFile(t, srv, "creds.go", `package x
 
 func F() {
 	password := "hunter2hunter2hunter"
@@ -165,10 +178,10 @@ func F() {
 
 func TestSearchAST_PathPrefixFilter(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	matched := writeTempGoFile(t, "match.go", `package x
+	matched := writeTempGoFile(t, srv, "match.go", `package x
 func F() { panic("hit") }
 `)
-	excluded := writeTempGoFile(t, "skip.go", `package x
+	excluded := writeTempGoFile(t, srv, "skip.go", `package x
 func G() { panic("skip") }
 `)
 	for _, p := range []string{matched, excluded} {
@@ -256,7 +269,7 @@ func TestSearchAST_RejectsBadInputs(t *testing.T) {
 
 func TestSearchAST_MinFanInOfEnclosingFunc(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	abs := writeTempGoFile(t, "two.go", `package x
+	abs := writeTempGoFile(t, srv, "two.go", `package x
 
 func Hot() { panic("a") }
 func Cold() { panic("b") }
