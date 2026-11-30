@@ -26,9 +26,34 @@ func TestPProfHandlerRefusesBrowsers(t *testing.T) {
 	}
 
 	t.Run("profiles are served to local clients", func(t *testing.T) {
-		for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap?debug=1", "/debug/pprof/goroutine?debug=1", "/debug/gortex/answer-path"} {
-			rec := serve(http.MethodGet, path, browserContext{})
-			require.Equal(t, http.StatusOK, rec.Code, path)
+		for _, bc := range []browserContext{
+			{name: "127.0.0.1"},
+			{name: "localhost", host: "localhost:6060"},
+			{name: "localhost trailing dot", host: "localhost.:6060"},
+			{name: "ipv6 loopback", host: "[::1]:6060"},
+			{name: "no Host", host: hostAbsent},
+			{name: "typed URL", fetchSite: "none", fetchMode: "navigate", fetchDest: "document"},
+		} {
+			for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap?debug=1", "/debug/pprof/goroutine?debug=1", "/debug/gortex/answer-path"} {
+				rec := serve(http.MethodGet, path, bc)
+				require.Equal(t, http.StatusOK, rec.Code, "%s %s", bc.name, path)
+			}
+		}
+	})
+
+	// The listener is loopback-only and has no token, so the Docker aliases
+	// the tool listeners accept are not accepted here, and a link from
+	// another site must not start a CPU profile or trace.
+	t.Run("loopback hosts only, and no cross-site navigation", func(t *testing.T) {
+		for _, bc := range []browserContext{
+			{name: "docker host", host: "host.docker.internal:6060"},
+			{name: "docker gateway", host: "gateway.docker.internal:6060"},
+			{name: "followed link", fetchSite: "cross-site", fetchMode: "navigate", fetchDest: "document"},
+		} {
+			for _, path := range []string{"/debug/pprof/profile?seconds=1", "/debug/pprof/trace?seconds=1", "/debug/pprof/heap?debug=1"} {
+				rec := serve(http.MethodGet, path, bc)
+				require.Equal(t, http.StatusForbidden, rec.Code, "%s %s", bc.name, path)
+			}
 		}
 	})
 

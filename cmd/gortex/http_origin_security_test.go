@@ -209,6 +209,7 @@ var localBrowserContexts = []browserContext{
 	{name: "ipv6 loopback", host: "[::1]:7411"},
 	{name: "docker host", host: "host.docker.internal:7411"},
 	{name: "docker gateway", host: "gateway.docker.internal:7411"},
+	{name: "docker host trailing dot", host: "host.docker.internal.:7411"},
 	{name: "no Host", host: hostAbsent},
 	{name: "address bar", fetchSite: "none"},
 	{name: "same-origin page", fetchSite: "same-origin"},

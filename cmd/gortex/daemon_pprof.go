@@ -77,9 +77,11 @@ func startPProfIfEnabled(logger *zap.Logger) {
 }
 
 // newPProfHandler is the pprof listener's handler: its own mux, not
-// http.DefaultServeMux, behind the loopback-Host and browser
-// Origin/fetch-metadata guards every other loopback surface uses (it has no
-// token, so a DNS-rebound page or a cross-site <img> is refused).
+// http.DefaultServeMux, behind a stricter form of the guards the tool
+// listeners use: only loopback Host names (no Docker aliases, no extra
+// hosts), and browser requests from another site refused including
+// top-level navigations, so neither a DNS-rebound page, a cross-site <img>
+// nor a link can read a profile or start a CPU profile or trace.
 // /debug/pprof/cmdline is deliberately not mounted: it echoes argv, which can
 // carry --http-auth-token. The named profiles (heap, goroutine, block,
 // mutex, allocs, threadcreate) are served through pprof.Index.
@@ -96,7 +98,7 @@ func newPProfHandler() http.Handler {
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	mux.HandleFunc("/debug/gortex/answer-path", serveAnswerPathDiagnostics)
-	return localHTTPGuard(mux, nil, nil, nil)
+	return originGuard(loopbackOnlyHostGuard(mux), nil, false)
 }
 
 // applyContentionProfiling turns on the block and mutex profiles the pprof

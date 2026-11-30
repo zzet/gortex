@@ -496,6 +496,13 @@ func toolCallFrameCWD(frame []byte) string {
 // Cross-Origin-Resource-Policy: same-origin, so a page that does get a
 // response cannot load it as a script, stylesheet or image.
 func browserOriginGuard(next http.Handler, allowed []string) http.Handler {
+	return originGuard(next, allowed, true)
+}
+
+// originGuard is browserOriginGuard with the top-level-navigation exception
+// optional: the pprof listener turns it off, so a link from another site
+// cannot start a CPU profile or trace.
+func originGuard(next http.Handler, allowed []string, allowNavigation bool) http.Handler {
 	allowSet := make(map[string]struct{}, len(allowed))
 	for _, o := range allowed {
 		if o = strings.ToLower(strings.TrimSpace(o)); o != "" && o != "*" && o != "null" {
@@ -517,7 +524,7 @@ func browserOriginGuard(next http.Handler, allowed []string) http.Handler {
 		}
 		switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
 		case "cross-site", "same-site":
-			if !isTopLevelNavigation(r) {
+			if !allowNavigation || !isTopLevelNavigation(r) {
 				http.Error(w, "forbidden: cross-site browser requests are not accepted", http.StatusForbidden)
 				return
 			}
@@ -526,10 +533,12 @@ func browserOriginGuard(next http.Handler, allowed []string) http.Handler {
 	})
 }
 
-// isTopLevelNavigation reports whether r is the user following a link to the
-// listener: a GET loaded as the whole document. The linking page cannot read
-// the response, and no GET route changes state, so a navigation is let
-// through where an <img>, <script> or iframe load from another site is not.
+// isTopLevelNavigation reports whether r is a top-level navigation to the
+// listener — for example the user following a link, or a script-driven
+// redirect — a GET loaded as the whole document. The page that started it
+// cannot read the response, and no GET route on the tool listeners changes
+// state, so a navigation is let through where an <img>, <script> or iframe
+// load from another site is not.
 func isTopLevelNavigation(r *http.Request) bool {
 	return r.Method == http.MethodGet &&
 		strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "navigate") &&
@@ -545,10 +554,15 @@ func isTopLevelNavigation(r *http.Request) bool {
 // no Origin and no cross-site fetch metadata. Its Host header still names the
 // attacker's domain. A token-less listener only ever binds loopback, and
 // local clients address it as localhost, 127.0.0.1 or [::1], so the Host check
-// costs them nothing. Also accepted by default, because no rebinding page can
-// produce them: Docker's host.docker.internal and gateway.docker.internal (a
-// container reaching the host), "localhost." with its trailing dot, and an
-// absent Host (an HTTP/1.0 health check; browsers always send one). With a
+// costs them nothing. Also accepted by default: "localhost." with its
+// trailing dot, an absent Host (an HTTP/1.0 health check; browsers always
+// send one), and Docker's host.docker.internal and gateway.docker.internal
+// (a container reaching the host). The Docker names are a residual: where
+// they are not pinned in the hosts file, an attacker who controls DNS on the
+// user's network could resolve one of them to the attacker's page and then
+// rebind it to 127.0.0.1. Such a page reaches only GET routes — tool calls
+// and other POSTs carry its Origin and are refused. Configure a token, or
+// reach the listener by loopback name only, to close it. With a
 // token configured the check is skipped: a rebound page cannot present the
 // token, and a non-loopback bind (which requires one) is legitimately reached
 // by its own name. tokenFn is resolved per request, matching the daemon's
@@ -572,7 +586,11 @@ func loopbackHostGuard(next http.Handler, tokenFn func() string, extraHosts []st
 
 // defaultTokenlessHosts are the Host names, beyond loopback literals and
 // "localhost", that a token-less listener answers to without configuration.
-var defaultTokenlessHosts = []string{"localhost.", "host.docker.internal", "gateway.docker.internal"}
+var defaultTokenlessHosts = []string{
+	"localhost.",
+	"host.docker.internal", "host.docker.internal.",
+	"gateway.docker.internal", "gateway.docker.internal.",
+}
 
 // daemonExtraHosts is the daemon's --http-allowed-host list together with its
 // older spelling, --conversation-host.
@@ -587,8 +605,22 @@ func tokenlessAllowedHosts(extra []string) []string {
 	return append(append([]string(nil), defaultTokenlessHosts...), extra...)
 }
 
-// localHTTPGuard is the outermost wrapper of every loopback HTTP surface
-// (daemon /mcp and /v1, mcp --server, eval-server, pprof): the browser
+// loopbackOnlyHostGuard refuses any Host but a loopback name or address
+// ("localhost", "localhost.", 127.0.0.0/8, [::1]) or an absent Host. Unlike
+// loopbackHostGuard it takes no aliases: it guards the pprof listener, which
+// is loopback-only and never has a token.
+func loopbackOnlyHostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if host := strings.TrimSpace(r.Host); host != "" && !server.HostAllowed(host, []string{"localhost."}) {
+			http.Error(w, "forbidden: this listener answers only to localhost or 127.0.0.1", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// localHTTPGuard is the outermost wrapper of every loopback tool surface
+// (daemon /mcp and /v1, mcp --server, eval-server): the browser
 // Origin / fetch-metadata guard around the token-less Host check.
 func localHTTPGuard(next http.Handler, allowedOrigins []string, tokenFn func() string, extraHosts []string) http.Handler {
 	return browserOriginGuard(loopbackHostGuard(next, tokenFn, extraHosts), allowedOrigins)
