@@ -58,7 +58,18 @@ func setFakeHome(t *testing.T) (base, home string) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	pinAccountHome(t, home)
 	return base, home
+}
+
+// pinAccountHome replaces the account-home lookup for one test, so the
+// broad-root rules never compare against the developer's real home
+// directory. Not parallel-safe.
+func pinAccountHome(t *testing.T, home string) {
+	t.Helper()
+	prev := accountHomeDir
+	accountHomeDir = func() string { return home }
+	t.Cleanup(func() { accountHomeDir = prev })
 }
 
 // An ancestor of the home directory contains every project and dotfile under

@@ -179,7 +179,7 @@ func TestAgentProtectedTreeReason(t *testing.T) {
 	}
 
 	if runtime.GOOS != "windows" {
-		for _, p := range []string{"/etc", "/usr/local", "/usr/bin", "/var/lib", "/opt/homebrew"} {
+		for _, p := range []string{"/etc", "/usr/local/bin", "/usr/bin", "/var/lib", "/opt/homebrew"} {
 			if _, err := os.Stat(p); err != nil {
 				continue
 			}
@@ -197,25 +197,128 @@ func TestAgentProtectedTreeReason(t *testing.T) {
 
 // The OS temp dir is exempt from the system-tree rule even when it lies under
 // one (macOS's TMPDIR is under /var/folders), but a TMPDIR that is itself a
-// system tree root must not unlock that tree.
+// system tree root, or above one, must not unlock that tree. Paths need not
+// exist: the lexical arm decides them.
 func TestAgentProtectedTreeReasonTempDirExemption(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX system trees")
 	}
-	if info, err := os.Stat("/var/tmp"); err != nil || !info.IsDir() {
-		t.Skip("/var/tmp unavailable")
+	setFakeHome(t)
+	for _, c := range []struct {
+		tmp, path string
+		refused   bool
+	}{
+		{"/var/lib/gortex-tmp", "/var/lib/gortex-tmp/job/repo", false},
+		{"/var/lib/gortex-tmp", "/var/lib/other/repo", true},
+		{"/var/lib", "/var/lib/x/repo", true},
+		{"/var", "/var/lib/x/repo", true},
+		{"/", "/etc/x", true},
+	} {
+		t.Setenv("TMPDIR", c.tmp)
+		if got := AgentProtectedTreeReason(c.path); (got != "") != c.refused {
+			t.Errorf("TMPDIR=%s %s: refused=%v (%q), want %v", c.tmp, c.path, got != "", got, c.refused)
+		}
 	}
-	dir, err := os.MkdirTemp("/var/tmp", "gortex-agent-tree-*")
-	if err != nil {
-		t.Skipf("/var/tmp not writable: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	elsewhere := t.TempDir()
+}
 
-	t.Setenv("TMPDIR", "/var/tmp")
-	require.Empty(t, AgentProtectedTreeReason(dir), "a directory under the OS temp dir is not a system tree")
-	t.Setenv("TMPDIR", "/var")
-	require.NotEmpty(t, AgentProtectedTreeReason(dir), "a TMPDIR of /var must not exempt /var")
-	t.Setenv("TMPDIR", elsewhere)
-	require.NotEmpty(t, AgentProtectedTreeReason(dir), "outside the temp dir, /var/tmp is a system tree")
+// Ordinary layouts must stay trackable from an agent session: a home that
+// lives under a system-looking prefix (root in a container, Fedora Silverblue
+// /var/home), and the usual server and container project roots. Paths need
+// not exist: the lexical arm decides them.
+func TestAgentProtectedTreeReasonLayouts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX layouts")
+	}
+	elsewhere := t.TempDir()
+	cases := []struct {
+		home, path string
+		refused    bool
+	}{
+		{"/root", "/root/project", false},
+		{"/var/home/u", "/var/home/u/code/x", false},
+		{elsewhere, "/usr/src/app", false},
+		{elsewhere, "/usr/local/src/x", false},
+		{elsewhere, "/var/www/html", false},
+		{elsewhere, "/opt/myapp", false},
+		{"/var/home/u", "/var/home/u/.ssh", true},
+		{"/root", "/root/.config/nvim", true},
+		{elsewhere, "/etc", true},
+		{elsewhere, "/etc/nginx", true},
+		{elsewhere, "/var/lib/x", true},
+		{elsewhere, "/opt/homebrew", true},
+		{elsewhere, "/usr/bin", true},
+		{elsewhere, "/usr/local/bin", true},
+		// A home at the filesystem root does not turn every path into a
+		// home path.
+		{"/", "/etc", true},
+	}
+	for _, c := range cases {
+		t.Setenv("HOME", c.home)
+		t.Setenv("TMPDIR", elsewhere)
+		pinAccountHome(t, c.home)
+		got := AgentProtectedTreeReason(c.path)
+		if (got != "") != c.refused {
+			t.Errorf("HOME=%s %s: refused=%v (%q), want refused=%v", c.home, c.path, got != "", got, c.refused)
+		}
+	}
+}
+
+// The temp-dir exemption is decided on the resolved path: a symlink in the
+// temp dir that points at a system tree is that system tree.
+func TestAgentProtectedTreeReasonTempSymlinkToSystemTree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX system trees")
+	}
+	base := t.TempDir()
+	t.Setenv("TMPDIR", base)
+	setFakeHome(t)
+	for _, target := range []string{"/etc", "/opt/homebrew"} {
+		if _, err := os.Stat(target); err != nil {
+			continue
+		}
+		link := filepath.Join(base, filepath.Base(target))
+		require.NoError(t, os.Symlink(target, link))
+		require.NotEmpty(t, AgentProtectedTreeReason(link), "temp-dir symlink to %s must be refused", target)
+	}
+}
+
+// Agent tools keep linked worktrees of the user's repositories under hidden
+// directories in home (~/.cursor/worktrees, ~/.codex/worktrees, ...). Such a
+// worktree is allowed when it is a registered linked worktree of a repository
+// that is not itself in a protected tree; a linked worktree of a repository
+// inside a hidden directory is not.
+func TestAgentProtectedTreeReasonToolWorktrees(t *testing.T) {
+	requireGit(t)
+	_, home := setFakeHome(t)
+	repo := filepath.Join(home, "code", "repo")
+	gitInitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "lib.go"), "package lib\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+	toolWorktree := filepath.Join(home, ".cursor", "worktrees", "repo", "abc1")
+	require.NoError(t, os.MkdirAll(filepath.Dir(toolWorktree), 0o755))
+	runGit(t, repo, "worktree", "add", "-q", "-b", "agent-abc1", toolWorktree)
+	require.Empty(t, AgentProtectedTreeReason(toolWorktree), "a tool worktree of an ordinary repository is allowed")
+	require.NotEmpty(t, AgentProtectedTreeReason(filepath.Dir(toolWorktree)), "the tool's directory itself stays refused")
+	require.NotEmpty(t, AgentProtectedTreeReason(filepath.Join(toolWorktree, "sub")), "only the worktree root is allowed")
+
+	hidden := filepath.Join(home, ".config", "nvim")
+	gitInitRepo(t, hidden)
+	writeFile(t, filepath.Join(hidden, "init.lua"), "-- x\n")
+	runGit(t, hidden, "add", ".")
+	runGit(t, hidden, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+	hiddenWorktree := filepath.Join(home, ".codex", "worktrees", "nvim-1")
+	require.NoError(t, os.MkdirAll(filepath.Dir(hiddenWorktree), 0o755))
+	runGit(t, hidden, "worktree", "add", "-q", "-b", "agent-1", hiddenWorktree)
+	require.NotEmpty(t, AgentProtectedTreeReason(hiddenWorktree), "a worktree of a repository in a hidden directory stays refused")
+
+	// A forged .git file in a hidden directory naming the ordinary repo's
+	// admin dir does not match the admin dir's back-pointer.
+	forged := filepath.Join(home, ".ssh")
+	require.NoError(t, os.MkdirAll(forged, 0o755))
+	admin, err := filepath.Glob(filepath.Join(repo, ".git", "worktrees", "*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, admin)
+	require.NoError(t, os.WriteFile(filepath.Join(forged, ".git"), []byte("gitdir: "+admin[0]+"\n"), 0o644))
+	require.NotEmpty(t, AgentProtectedTreeReason(forged), "a forged worktree pointer is not a registered worktree")
 }

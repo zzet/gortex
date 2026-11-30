@@ -76,23 +76,10 @@ func broadRootReason(path string, strict bool) string {
 	if !ok {
 		return ""
 	}
-	homes := homeDirs()
-	class, home := rootSafe, ""
-	for _, spelling := range spellingsOf(abs) {
-		if c, h := lexicalRootClass(spelling, homes); c > class {
-			class, home = c, h
-		}
-	}
-	if c, h := identityRootClass(abs, homes); c > class {
-		class, home = c, h
-	}
+	class, home := classifyRoot(abs)
 	switch class {
-	case rootFilesystem:
-		return "refusing to index the filesystem root " + abs + " — this would crawl the entire machine"
-	case rootDrive:
-		return "refusing to index the drive root " + abs + " — this would crawl the entire drive"
-	case rootHome:
-		return "refusing to index the home directory " + abs + " — this would crawl every project and dotfile under it"
+	case rootFilesystem, rootDrive, rootHome:
+		return exactRootReason(class, abs)
 	case rootHomeAncestor:
 		if strict {
 			return "refusing to index " + abs + " — it contains the home directory " + home +
@@ -105,6 +92,49 @@ func broadRootReason(path string, strict bool) string {
 			" and is not a git repository root, so this would crawl every project and dotfile under it"
 	}
 	return ""
+}
+
+// HomeOrFilesystemRootReason returns a reason when path is the filesystem
+// root, a drive root, or the home directory itself — by spelling or by
+// filesystem identity — and "" otherwise, ancestors of home included. It is
+// the part of the broad-root rule no exemption can lift.
+func HomeOrFilesystemRootReason(path string) string {
+	abs, ok := cleanAbs(path)
+	if !ok {
+		return ""
+	}
+	class, _ := classifyRoot(abs)
+	if class >= rootHome {
+		return exactRootReason(class, abs)
+	}
+	return ""
+}
+
+func exactRootReason(class rootClass, abs string) string {
+	switch class {
+	case rootFilesystem:
+		return "refusing to index the filesystem root " + abs + " — this would crawl the entire machine"
+	case rootDrive:
+		return "refusing to index the drive root " + abs + " — this would crawl the entire drive"
+	default:
+		return "refusing to index the home directory " + abs + " — this would crawl every project and dotfile under it"
+	}
+}
+
+// classifyRoot returns the strongest broad-root class of abs across its
+// spellings and its filesystem identity, with the home directory involved.
+func classifyRoot(abs string) (rootClass, string) {
+	homes := homeDirs()
+	class, home := rootSafe, ""
+	for _, spelling := range spellingsOf(abs) {
+		if c, h := lexicalRootClass(spelling, homes); c > class {
+			class, home = c, h
+		}
+	}
+	if c, h := identityRootClass(abs, homes); c > class {
+		class, home = c, h
+	}
+	return class, home
 }
 
 // lexicalRootClass classifies one clean absolute spelling by comparing
@@ -169,27 +199,89 @@ func identityRootClass(abs string, homes []string) (rootClass, string) {
 }
 
 // AgentProtectedTreeReason returns a reason when an agent session must not
-// track path because it is, or lies inside, a hidden directory directly under
-// home (~/.config, ~/.ssh, ~/.oh-my-zsh, ~/.password-store, ...) or a system
-// or tool tree (/etc, /usr, /var, /opt, /System, /Library, Homebrew,
-// %ProgramFiles%, %WINDIR%, ...). Those trees hold configuration, credentials
-// and executables, so putting them inside the file-access boundary hands an
-// agent a code-execution primitive even when they contain a git repository.
-// "" means path is not in such a tree. Paths below the OS temp directory are
-// not treated as system trees.
+// track path, or "" when it may. Refused: anything that is, or lies inside, a
+// hidden directory directly under home (~/.config, ~/.ssh, ~/.oh-my-zsh,
+// ~/.password-store, ...), and anything inside a system or tool tree (/etc,
+// /usr/bin, /var/lib, /System, /Library, Homebrew, %ProgramFiles%,
+// %WINDIR%, ...). Those trees hold configuration, credentials and
+// executables, so putting them inside the file-access boundary hands an agent
+// a code-execution primitive even when they contain a git repository.
 //
-// Like UnsafeIndexRootReason, the check runs on the given, symlink-resolved
-// and filesystem-identity forms of the path.
+// The rules run in this order, so ordinary layouts stay trackable:
+//
+//  1. Hidden directory under home: refused — unless path is a registered
+//     linked worktree (agent tools keep these under ~/.cursor/worktrees,
+//     ~/.codex/worktrees, ...) of a repository that is not itself in a
+//     protected tree.
+//  2. Inside a non-hidden part of a home directory: allowed, even when home
+//     sits under a system-looking prefix (/root, /var/home/<u>). A home that
+//     is a filesystem root or contains a system tree does not count.
+//  3. Inside the OS temp directory: allowed (macOS keeps it under /var).
+//  4. Inside a system or tool tree: refused.
+//
+// Spellings, the symlink-resolved path and filesystem identity are all
+// checked; the allowances in steps 2 and 3 are decided on the resolved path
+// only, so a symlink from home or the temp dir into /etc is /etc.
 func AgentProtectedTreeReason(path string) string {
+	return agentProtectedTreeReason(path, true)
+}
+
+func agentProtectedTreeReason(path string, allowToolWorktree bool) string {
 	abs, ok := cleanAbs(path)
 	if !ok {
 		return ""
 	}
 	homes := homeDirs()
 	spellings := spellingsOf(abs)
-	chain := ancestorChain(abs)
+	resolved := spellings[len(spellings)-1]
+	chain := ancestorChain(resolved)
+	roots := expandSpellings(systemTreeRoots())
+	rootInfos := statAll(roots)
 
-	// A hidden directory directly under home, by spelling ...
+	if reason := hiddenUnderHome(abs, spellings, chain, homes); reason != "" {
+		if allowToolWorktree {
+			if common, ok := registeredLinkedWorktreeCommon(resolved); ok {
+				main := common
+				if filepath.Base(common) == ".git" {
+					main = filepath.Dir(common)
+				}
+				if agentProtectedTreeReason(main, false) == "" {
+					return ""
+				}
+			}
+		}
+		return reason
+	}
+
+	for _, anchors := range [][]string{qualifyingAnchors(homes, roots, rootInfos), qualifyingAnchors(spellingsOf(cleanTempDir()), roots, rootInfos)} {
+		if below, ok := belowAnchor(chain, anchors); ok {
+			// Nothing between the path and its anchor may itself be a system
+			// tree (a bind mount of /etc into home, say).
+			if r := systemRootIn(chain[:below], roots, rootInfos); r != "" {
+				return systemTreeReason(abs, r)
+			}
+			return ""
+		}
+	}
+
+	for _, s := range spellings {
+		for _, r := range roots {
+			if pathkey.HasPathPrefix(s, r) {
+				return systemTreeReason(abs, r)
+			}
+		}
+	}
+	if r := systemRootIn(chain, roots, rootInfos); r != "" {
+		return systemTreeReason(abs, r)
+	}
+	return ""
+}
+
+// hiddenUnderHome returns the refusal when abs is, or lies inside, a
+// dot-directory directly under a home directory — by any spelling, or by
+// identity (the parent of some dot-named ancestor of the resolved path is a
+// home directory).
+func hiddenUnderHome(abs string, spellings []string, chain []chainLink, homes []string) string {
 	for _, s := range spellings {
 		for _, h := range homes {
 			if dot := hiddenHomeChild(s, h); dot != "" {
@@ -197,7 +289,6 @@ func AgentProtectedTreeReason(path string) string {
 			}
 		}
 	}
-	// ... and by identity: the parent of some dot-named ancestor IS home.
 	homeInfos := statAll(homes)
 	for i := 0; i+1 < len(chain); i++ {
 		name := filepath.Base(chain[i].path)
@@ -207,29 +298,6 @@ func AgentProtectedTreeReason(path string) string {
 		for j, hi := range homeInfos {
 			if hi != nil && os.SameFile(chain[i+1].info, hi) {
 				return hiddenHomeReason(abs, filepath.Join(homes[j], name))
-			}
-		}
-	}
-
-	roots := systemTreeRoots()
-	if insideTempDir(spellings, chain, roots) {
-		return ""
-	}
-	for _, s := range spellings {
-		for _, r := range roots {
-			if pathkey.HasPathPrefix(s, r) {
-				return systemTreeReason(abs, r)
-			}
-		}
-	}
-	rootInfos := statAll(roots)
-	for _, link := range chain {
-		if link.info == nil {
-			continue
-		}
-		for j, ri := range rootInfos {
-			if ri != nil && os.SameFile(link.info, ri) {
-				return systemTreeReason(abs, roots[j])
 			}
 		}
 	}
@@ -263,44 +331,151 @@ func hiddenHomeChild(abs, home string) string {
 	return ""
 }
 
-// insideTempDir reports whether the path lies below the OS temp directory,
-// provided that directory is not itself a system tree root or an ancestor of
-// one (a TMPDIR of /var or / must not unlock /var).
-func insideTempDir(spellings []string, chain []chainLink, roots []string) bool {
-	tmp, ok := cleanAbs(os.TempDir())
-	if !ok {
-		return false
-	}
-	tmps := spellingsOf(tmp)
-	for _, t := range tmps {
+// qualifyingAnchors keeps the directories that may vouch for the paths below
+// them: not a filesystem or drive root, not equal to or above a system tree
+// root by any spelling, and not the same directory as one (a HOME or TMPDIR
+// of /, /usr, /var or /var/lib must not unlock it). roots carries every
+// spelling of each system tree root.
+func qualifyingAnchors(anchors, roots []string, rootInfos []os.FileInfo) []string {
+	var out []string
+	for _, a := range anchors {
+		if a == "" || filepath.Dir(a) == a {
+			continue
+		}
+		ok := true
 		for _, r := range roots {
-			if pathkey.HasPathPrefix(r, t) {
-				return false
+			if pathkey.HasPathPrefix(r, a) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			if ai, err := os.Stat(a); err == nil {
+				for _, ri := range rootInfos {
+					if ri != nil && os.SameFile(ai, ri) {
+						ok = false
+						break
+					}
+				}
+			}
+		}
+		if ok {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// expandSpellings returns paths followed by the symlink-resolved spelling of
+// each that differs (macOS: /var/lib -> /private/var/lib), without duplicates.
+func expandSpellings(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		for _, s := range spellingsOf(p) {
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
 			}
 		}
 	}
-	for _, s := range spellings {
-		for _, t := range tmps {
-			if pathkey.HasPathPrefix(s, t) {
-				return true
+	return out
+}
+
+// belowAnchor reports whether the resolved path whose ancestor chain is given
+// lies strictly below one of anchors, by spelling or by identity, and how many
+// chain entries sit below that anchor.
+func belowAnchor(chain []chainLink, anchors []string) (below int, ok bool) {
+	if len(anchors) == 0 {
+		return 0, false
+	}
+	infos := statAll(anchors)
+	for k := 1; k < len(chain); k++ {
+		for j, a := range anchors {
+			if pathkey.EqualPaths(chain[k].path, a) ||
+				(chain[k].info != nil && infos[j] != nil && os.SameFile(chain[k].info, infos[j])) {
+				return k, true
 			}
 		}
 	}
-	ti, err := os.Stat(tmp)
+	return 0, false
+}
+
+// systemRootIn returns the system tree root that one of links is, by spelling
+// or identity, or "".
+func systemRootIn(links []chainLink, roots []string, rootInfos []os.FileInfo) string {
+	for _, link := range links {
+		for j, r := range roots {
+			if pathkey.EqualPaths(link.path, r) ||
+				(link.info != nil && rootInfos[j] != nil && os.SameFile(link.info, rootInfos[j])) {
+				return r
+			}
+		}
+	}
+	return ""
+}
+
+// cleanTempDir is the clean absolute OS temp directory, or "".
+func cleanTempDir() string {
+	tmp, _ := cleanAbs(os.TempDir())
+	return tmp
+}
+
+// registeredLinkedWorktreeCommon returns the common git dir of the linked
+// worktree rooted at dir. dir's .git file must name an admin dir
+// <common>/worktrees/<name> that is a git dir, whose commondir is <common>,
+// and whose gitdir back-pointer is this very .git file — so a hand-written
+// pointer in some other directory does not qualify.
+func registeredLinkedWorktreeCommon(dir string) (string, bool) {
+	marker := filepath.Join(dir, ".git")
+	content, err := readSmallFile(marker)
 	if err != nil {
-		return false
+		return "", false
 	}
-	for _, link := range chain {
-		if link.info != nil && os.SameFile(link.info, ti) {
-			return true
-		}
+	line, _, _ := strings.Cut(content, "\n")
+	admin, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
+	admin = strings.TrimSpace(admin)
+	if !ok || admin == "" {
+		return "", false
 	}
-	return false
+	if !filepath.IsAbs(admin) {
+		admin = filepath.Join(dir, admin)
+	}
+	admin = filepath.Clean(admin)
+	if filepath.Base(filepath.Dir(admin)) != "worktrees" || !isGitDir(admin) {
+		return "", false
+	}
+	common, err := readSmallFile(filepath.Join(admin, "commondir"))
+	if err != nil || common == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(admin, common)
+	}
+	common = filepath.Clean(common)
+	if !sameDir(common, filepath.Dir(filepath.Dir(admin))) || !hasObjectsAndRefs(common) {
+		return "", false
+	}
+	back, err := readSmallFile(filepath.Join(admin, "gitdir"))
+	if err != nil || back == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(back) {
+		back = filepath.Join(admin, back)
+	}
+	bi, berr := os.Stat(back)
+	mi, merr := os.Stat(marker)
+	if berr != nil || merr != nil || !os.SameFile(bi, mi) {
+		return "", false
+	}
+	return common, true
 }
 
 // systemTreeRoots lists the system and tool trees an agent session may not
-// track into. Only the host's own conventions are listed; entries that do not
-// exist never match by identity.
+// track into: the places that hold the OS, its configuration and installed
+// tools. Project roots that merely sit under a system-looking prefix
+// (/usr/src, /usr/local/src, /var/www, /opt/<app>) are deliberately absent.
+// Entries that do not exist never match by identity.
 func systemTreeRoots() []string {
 	if runtime.GOOS == "windows" {
 		var roots []string
@@ -312,10 +487,14 @@ func systemTreeRoots() []string {
 		return roots
 	}
 	return []string{
-		"/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
-		"/boot", "/dev", "/proc", "/sys", "/var", "/opt", "/root", "/snap",
-		"/System", "/Library", "/Applications", "/private/etc", "/private/var",
-		"/opt/homebrew", "/usr/local/Homebrew",
+		"/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+		"/boot", "/dev", "/proc", "/sys", "/run", "/snap",
+		"/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/libexec",
+		"/usr/share", "/usr/include",
+		"/usr/local/bin", "/usr/local/etc", "/usr/local/Homebrew", "/opt/homebrew",
+		"/var/lib", "/var/db", "/var/log", "/var/spool", "/var/run",
+		"/private/etc", "/private/var/db",
+		"/System", "/Library", "/Applications",
 	}
 }
 
