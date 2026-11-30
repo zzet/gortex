@@ -82,17 +82,23 @@ func TestSymlinkEscapes(t *testing.T) {
 	mustSymlink(t, realFile, internal)
 	broken := filepath.Join(root, "broken.go")
 	mustSymlink(t, filepath.Join(outside, "does-not-exist"), broken)
+	mustSymlink(t, outside, filepath.Join(root, "outdir"))
+	underOutDir := filepath.Join(root, "outdir", "secret.txt")
 
+	// wantReal is RealPathEscapes, which also resolves intermediate
+	// directories and refuses what it cannot resolve.
 	cases := []struct {
-		name string
-		path string
-		want bool
+		name     string
+		path     string
+		want     bool
+		wantReal bool
 	}{
-		{"a regular file never escapes", realFile, false},
-		{"a link out of the root escapes", escaping, true},
-		{"a link within the root does not escape", internal, false},
-		{"a broken link is refused", broken, true},
-		{"a missing path is left to the caller", filepath.Join(root, "absent.go"), false},
+		{"a regular file never escapes", realFile, false, false},
+		{"a link out of the root escapes", escaping, true, true},
+		{"a link within the root does not escape", internal, false, false},
+		{"a broken link is refused", broken, true, true},
+		{"a missing path is left to the caller", filepath.Join(root, "absent.go"), false, true},
+		{"a file under a directory link out of the root", underOutDir, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -102,6 +108,9 @@ func TestSymlinkEscapes(t *testing.T) {
 			// The pre-resolved variant must agree with the convenience one.
 			if got := EscapesResolvedRoot(tc.path, ResolveRoot(root)); got != tc.want {
 				t.Fatalf("EscapesResolvedRoot(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+			if got := RealPathEscapes(tc.path, root); got != tc.wantReal {
+				t.Fatalf("RealPathEscapes(%q) = %v, want %v", tc.path, got, tc.wantReal)
 			}
 		})
 	}

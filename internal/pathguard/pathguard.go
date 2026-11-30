@@ -91,6 +91,16 @@ func EscapesResolvedRoot(path, resolvedRoot string) bool {
 	return linkTargetEscapes(path, resolvedRoot)
 }
 
+// RealPathEscapes reports whether path's real location lies outside root, with
+// every link along the path resolved — an intermediate directory as well as
+// the final component. SymlinkEscapes inspects only the final component, which
+// is enough for a walk that never descends through a link but not for a reader
+// handed a stored path long after the tree was walked. A path that cannot be
+// resolved (missing, broken, a resolution loop) is reported as an escape.
+func RealPathEscapes(path, root string) bool {
+	return linkTargetEscapes(path, ResolveRoot(root))
+}
+
 // IsLink reports whether info, the os.Lstat result for path, is a link the
 // operating system follows: a symbolic link or a Windows directory junction.
 // Go reports a junction as ModeIrregular rather than ModeSymlink, so checking

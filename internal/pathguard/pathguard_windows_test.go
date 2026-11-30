@@ -69,6 +69,9 @@ func TestSymlinkEscapesJunction(t *testing.T) {
 			if got := EscapesResolvedRoot(path, ResolveRoot(root)); got != tc.want {
 				t.Fatalf("EscapesResolvedRoot(%q) = %v, want %v", path, got, tc.want)
 			}
+			if got := RealPathEscapes(path, root); got != tc.want {
+				t.Fatalf("RealPathEscapes(%q) = %v, want %v", path, got, tc.want)
+			}
 		})
 	}
 }
