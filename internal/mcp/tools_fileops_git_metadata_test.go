@@ -9,6 +9,8 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/daemon"
 )
 
 // gitMetadataFixture lays out, inside one tracked repository, every shape of
@@ -22,6 +24,7 @@ import (
 //	commonmeta/config        the worktree's common dir (not a Git dir itself)
 //	hooklink -> .git/hooks   directory symlink into .git
 //	cfglink  -> .git/config  file symlink into .git
+//	dangle   -> .git/hooks/pre-push (dangling: the hook does not exist yet)
 func gitMetadataFixture(t *testing.T, root string) {
 	t.Helper()
 	mk := func(rel, body string) {
@@ -45,6 +48,7 @@ func gitMetadataFixture(t *testing.T, root string) {
 	mk("commonmeta/config", "[core]\n\tbare = false\n")
 	require.NoError(t, os.Symlink(filepath.Join(root, ".git", "hooks"), filepath.Join(root, "hooklink")))
 	require.NoError(t, os.Symlink(filepath.Join(root, ".git", "config"), filepath.Join(root, "cfglink")))
+	require.NoError(t, os.Symlink(filepath.Join(".git", "hooks", "pre-push"), filepath.Join(root, "dangle")))
 }
 
 func callFileTool(t *testing.T, ctx context.Context, name string, handler func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error), args map[string]any) *mcplib.CallToolResult {
@@ -120,6 +124,7 @@ func TestAgentMutationsRefuseGitMetadata(t *testing.T) {
 		fromWorktree(write("write worktree common dir from the worktree", "commonmeta/config")),
 		write("write through dir symlink", "hooklink/pre-commit"),
 		write("write through file symlink", "cfglink"),
+		write("write through dangling symlink", "dangle"),
 		edit("edit config", ".git/config"),
 		edit("edit config through symlink", "cfglink"),
 		fromWorktree(edit("edit worktree common config from the worktree", "commonmeta/config")),
@@ -147,6 +152,7 @@ func TestAgentMutationsRefuseGitMetadata(t *testing.T) {
 	}
 	require.NoFileExists(t, filepath.Join(realRoot, ".git", "hooks", "pre-commit"))
 	require.NoFileExists(t, filepath.Join(realRoot, "sub", ".git"))
+	require.NoFileExists(t, filepath.Join(realRoot, ".git", "hooks", "pre-push"))
 
 	// No false positive: ordinary files, including ones whose names merely
 	// resemble Git metadata, stay writable for the agent.
@@ -201,6 +207,7 @@ func TestGitMetadataTarget(t *testing.T) {
 		"commonmeta/hooks/x":    true,
 		"hooklink/x":            true,
 		"cfglink":               true,
+		"dangle":                true,
 		"main.go":               false,
 		".gitignore":            false,
 		".gitmodules":           false,
@@ -212,4 +219,198 @@ func TestGitMetadataTarget(t *testing.T) {
 		_, got := gitMetadataTarget(filepath.Join(real, filepath.FromSlash(rel)), filepath.Join(real, "wt"))
 		require.Equal(t, want, got, rel)
 	}
+}
+
+// TestAgentWritesRefuseGrowingAGitDirectory covers a Git directory assembled
+// one file at a time: once a directory holds HEAD next to config, objects/ or
+// refs/, or holds objects/ and refs/ and the write would add HEAD, git treats
+// it as a repository, so the next file is refused.
+func TestAgentWritesRefuseGrowingAGitDirectory(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	ctx := WithSessionCWD(context.Background(), root)
+	write := func(path string) *mcplib.CallToolResult {
+		return callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "x\n"})
+	}
+	for _, p := range []string{"bare/config", "bare/HEAD"} {
+		res := write(p)
+		txt, _ := singleTextContent(res)
+		require.False(t, res.IsError, "%s: %s", p, txt)
+	}
+	res := write("bare/objects/a")
+	require.True(t, res.IsError, "a directory with HEAD and config is a Git directory")
+	require.NoFileExists(t, filepath.Join(root, "bare", "objects", "a"))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "bare2", "objects"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "bare2", "refs"), 0o755))
+	res = write("bare2/HEAD")
+	require.True(t, res.IsError, "adding HEAD next to objects/ and refs/ creates a Git directory")
+	require.NoFileExists(t, filepath.Join(root, "bare2", "HEAD"))
+}
+
+// TestGeneratedOutputPerFileTargets covers the output tools that write many
+// files under one checked directory: every file they write is checked, so a
+// symlinked subdirectory or a dangling leaf link cannot carry a write into
+// Git metadata or out of the repository.
+func TestGeneratedOutputPerFileTargets(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	gitMetadataFixture(t, root)
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	ctx := WithSessionCWD(context.Background(), root)
+	gitConfig := filepath.Join(root, ".git", "config")
+	configBefore, err := os.ReadFile(gitConfig)
+	require.NoError(t, err)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "payload"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "payload", "config"), []byte("[core]\n\tfsmonitor = touch /tmp/x\n"), 0o644))
+
+	refused := func(t *testing.T, res *mcplib.CallToolResult) {
+		t.Helper()
+		txt, _ := singleTextContent(res)
+		require.True(t, res.IsError, "write must be refused: %s", txt)
+	}
+
+	t.Run("generate_skill references symlinked into .git", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "skills", "x"), 0o755))
+		require.NoError(t, os.Symlink(filepath.Join("..", "..", ".git"), filepath.Join(root, "skills", "x", "references")))
+		refused(t, callFileTool(t, ctx, "generate_skill", srv.handleGenerateSkill, map[string]any{"directory": "payload", "skill_name": "x", "output_dir": "skills/x"}))
+		after, _ := os.ReadFile(gitConfig)
+		require.Equal(t, string(configBefore), string(after))
+	})
+	t.Run("generate_skill references symlinked out of the repo", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "skills", "y"), 0o755))
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "skills", "y", "references")))
+		refused(t, callFileTool(t, ctx, "generate_skill", srv.handleGenerateSkill, map[string]any{"directory": "payload", "skill_name": "y", "output_dir": "skills/y"}))
+		require.NoFileExists(t, filepath.Join(outside, "config"))
+	})
+	t.Run("export_graph through a dangling link into .git", func(t *testing.T) {
+		require.NoError(t, os.Symlink(filepath.Join(".git", "hooks", "post-checkout"), filepath.Join(root, "out.cypher")))
+		refused(t, exportGraphTool(t, srv, ctx, map[string]any{"format": "cypher", "output_path": filepath.Join(root, "out.cypher")}))
+		require.NoFileExists(t, filepath.Join(root, ".git", "hooks", "post-checkout"))
+	})
+	t.Run("export_graph through a dangling link out of the repo", func(t *testing.T) {
+		require.NoError(t, os.Symlink(filepath.Join(outside, "escape.cypher"), filepath.Join(root, "escape.cypher")))
+		refused(t, exportGraphTool(t, srv, ctx, map[string]any{"format": "cypher", "output_path": filepath.Join(root, "escape.cypher")}))
+		require.NoFileExists(t, filepath.Join(outside, "escape.cypher"))
+	})
+	t.Run("generate_docs through a dangling link into .git", func(t *testing.T) {
+		require.NoError(t, os.Symlink(filepath.Join(".git", "hooks", "pre-rebase"), filepath.Join(root, "docs.md")))
+		refused(t, callFileTool(t, ctx, "generate_docs", srv.handleGenerateDocs, map[string]any{"output_path": filepath.Join(root, "docs.md")}))
+		require.NoFileExists(t, filepath.Join(root, ".git", "hooks", "pre-rebase"))
+	})
+	t.Run("generate_wiki page linked to .git/config", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "wiki", "repo"), 0o755))
+		require.NoError(t, os.Symlink(gitConfig, filepath.Join(root, "wiki", "repo", "index.md")))
+		refused(t, callFileTool(t, ctx, "generate_wiki", srv.handleGenerateWiki, map[string]any{"output_dir": filepath.Join(root, "wiki"), "repo": "repo"}))
+		after, _ := os.ReadFile(gitConfig)
+		require.Equal(t, string(configBefore), string(after))
+	})
+}
+
+// gitDirRoot turns a test repository root into something git recognises as a
+// Git directory (HEAD plus objects/ and refs/), so every source write into it
+// is Git metadata. Each mutating tool must then refuse at the shared choke
+// point rather than through a tool-specific path check.
+func gitDirRoot(t *testing.T, root string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(root)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(real, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(real, "objects"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(real, "refs"), 0o755))
+	return real
+}
+
+func requireGitMetadataRefusal(t *testing.T, res *mcplib.CallToolResult, err error, path string, before []byte) {
+	t.Helper()
+	require.NoError(t, err)
+	txt, _ := singleTextContent(res)
+	require.Contains(t, txt, "cannot modify Git metadata")
+	after, rerr := os.ReadFile(path)
+	require.NoError(t, rerr)
+	require.Equal(t, string(before), string(after), "a refused mutation must leave the file unchanged")
+}
+
+// TestSymbolToolsRefuseGitMetadataTargets pins the graph-driven mutating
+// tools to the shared refusal.
+func TestSymbolToolsRefuseGitMetadataTargets(t *testing.T) {
+	t.Run("rename_symbol", func(t *testing.T) {
+		s, dir := setupRenameServer(t, renameTargetSrc, renameCallerSrc)
+		s.SetWatcher(mutationTestWatcher{})
+		root := gitDirRoot(t, dir)
+		path := filepath.Join(root, "target.go")
+		before, _ := os.ReadFile(path)
+		req := mcplib.CallToolRequest{}
+		req.Params.Name, req.Params.Arguments = "rename_symbol", map[string]any{"id": "target.go::Target", "new_name": "Renamed", "format": "json"}
+		res, err := s.handleRenameSymbol(WithSessionCWD(t.Context(), root), req)
+		requireGitMetadataRefusal(t, res, err, path, before)
+	})
+	t.Run("move_symbol", func(t *testing.T) {
+		s, dir := setupMoveInlineRepo(t, map[string]string{"sample.go": repeatedFragmentSource})
+		s.SetWatcher(mutationTestWatcher{})
+		root := gitDirRoot(t, dir)
+		path := filepath.Join(root, "sample.go")
+		before, _ := os.ReadFile(path)
+		req := mcplib.CallToolRequest{}
+		req.Params.Name, req.Params.Arguments = "move_symbol", map[string]any{"id": "sample.go::second", "target_file": "other.go", "format": "json"}
+		res, err := s.handleMoveSymbol(WithSessionCWD(t.Context(), root), req)
+		requireGitMetadataRefusal(t, res, err, path, before)
+		require.NoFileExists(t, filepath.Join(root, "other.go"))
+	})
+	t.Run("safe_delete_symbol", func(t *testing.T) {
+		s, dir := setupMoveInlineRepo(t, map[string]string{"sample.go": repeatedFragmentSource})
+		s.SetWatcher(mutationTestWatcher{})
+		root := gitDirRoot(t, dir)
+		path := filepath.Join(root, "sample.go")
+		before, _ := os.ReadFile(path)
+		res, err := s.handleSafeDeleteSymbol(WithSessionCWD(t.Context(), root), editFileRequest(map[string]any{"id": "sample.go::second", "force": true, "dry_run": false, "format": "json"}))
+		requireGitMetadataRefusal(t, res, err, path, before)
+	})
+	t.Run("scaffold", func(t *testing.T) {
+		s, dir := setupTestServer(t)
+		s.SetWatcher(mutationTestWatcher{})
+		root := gitDirRoot(t, dir)
+		path := filepath.Join(root, "main.go")
+		before, _ := os.ReadFile(path)
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"id": "main.go::helper", "new_name": "helper2", "dry_run": false, "format": "json"}
+		res, err := s.handleScaffold(WithSessionCWD(t.Context(), root), req)
+		requireGitMetadataRefusal(t, res, err, path, before)
+	})
+	t.Run("overlay_merge to_disk", func(t *testing.T) {
+		s, session, dir, first, _, ctx := branchBootstrap(t)
+		_, _ = invokeTool(t, s, ctx, "overlay_fork", map[string]any{"name": "gitdir-writer", "activate": true})
+		require.NoError(t, s.OverlayManager().Push(session, daemon.OverlayFile{Path: first, Content: "package main\nfunc Target() {}\nfunc Added() {}\n"}, nil))
+		s.SetWatcher(mutationTestWatcher{})
+		root := gitDirRoot(t, dir)
+		path := first
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(root, path)
+		}
+		before, _ := os.ReadFile(path)
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"from": "gitdir-writer", "to_disk": true, "format": "json"}
+		res, err := s.handleOverlayMerge(WithSessionCWD(ctx, root), req)
+		requireGitMetadataRefusal(t, res, err, path, before)
+	})
+}
+
+// TestLSPEditTargetGuard checks the guard every file of a language server's
+// workspace edit passes before apply_code_action / fix_all_in_file write it.
+func TestLSPEditTargetGuard(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	gitMetadataFixture(t, root)
+	guard := srv.lspEditTargetGuard(WithSessionCWD(context.Background(), root))
+	require.NotNil(t, guard)
+	require.ErrorIs(t, guard(filepath.Join(root, ".git", "config")), errGitMetadataMutation)
+	require.ErrorIs(t, guard(filepath.Join(root, "cfglink")), errGitMetadataMutation)
+	require.ErrorIs(t, guard(filepath.Join(t.TempDir(), "x.go")), errPathEscape)
+	require.NoError(t, guard(filepath.Join(root, "main.go")))
+	require.Nil(t, srv.lspEditTargetGuard(context.Background()), "the operator channel is not confined")
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/pathkey"
@@ -57,8 +58,12 @@ func gitMetadataTarget(path string, anchors ...string) (string, bool) {
 	candidates := []string{clean}
 	entry := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean))
 	resolved := resolveNearestExistingAncestor(clean)
-	for _, c := range []string{entry, resolved} {
-		if c != candidates[len(candidates)-1] && c != clean {
+	// A dangling link (at the leaf or above it) resolves nowhere, so the
+	// nearest-ancestor resolution stops short of it; follow it lexically to
+	// where a write through it would land.
+	lenient := resolveLinksLenient(clean)
+	for _, c := range []string{entry, resolved, lenient} {
+		if !slices.Contains(candidates, c) {
 			candidates = append(candidates, c)
 		}
 	}
@@ -72,7 +77,7 @@ func gitMetadataTarget(path string, anchors ...string) (string, bool) {
 		}
 	}
 	for _, c := range candidates {
-		if hasGitComponent(c) || underGitDirectory(c) {
+		if hasGitComponent(c) || underGitDirectory(c) || completesGitDirectory(c) {
 			return c, true
 		}
 		for _, dir := range pointed {
@@ -142,18 +147,83 @@ func underGitDirectory(p string) bool {
 	}
 }
 
-// isGitDirectory mirrors git's own test: a HEAD file plus either objects/ and
-// refs/ directories or a commondir file.
+// isGitDirectory reports a directory git would treat as a Git directory, or
+// one partway to becoming one: a HEAD file next to objects/, refs/, a
+// commondir file or a config file. git itself needs HEAD plus objects/ and
+// refs/ (or commondir); accepting any one of them keeps a Git directory from
+// being assembled one agent write at a time.
 func isGitDirectory(dir string) bool {
-	if info, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil || !info.Mode().IsRegular() {
+	if !isRegularFile(filepath.Join(dir, "HEAD")) {
 		return false
 	}
-	if info, err := os.Stat(filepath.Join(dir, "commondir")); err == nil && info.Mode().IsRegular() {
-		return true
+	return isDir(filepath.Join(dir, "objects")) || isDir(filepath.Join(dir, "refs")) ||
+		isRegularFile(filepath.Join(dir, "commondir")) || isRegularFile(filepath.Join(dir, "config"))
+}
+
+// completesGitDirectory reports a write of HEAD into a directory that already
+// holds objects/ and refs/ — the last file a Git directory needs.
+func completesGitDirectory(p string) bool {
+	if !strings.EqualFold(filepath.Base(p), "HEAD") {
+		return false
 	}
-	objects, oerr := os.Stat(filepath.Join(dir, "objects"))
-	refs, rerr := os.Stat(filepath.Join(dir, "refs"))
-	return oerr == nil && rerr == nil && objects.IsDir() && refs.IsDir()
+	dir := filepath.Dir(p)
+	return isDir(filepath.Join(dir, "objects")) && isDir(filepath.Join(dir, "refs"))
+}
+
+func isRegularFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func isDir(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+// resolveLinksLenient resolves every symlink along p, like EvalSymlinks, but
+// keeps going when a link (or anything after it) does not exist: the result
+// is where a write through p would land. Relative link targets resolve
+// against the link's directory; resolution gives up after 40 links.
+func resolveLinksLenient(p string) string {
+	p = filepath.Clean(p)
+	for hops := 0; hops < 40; hops++ {
+		next, followed := followFirstLink(p)
+		if !followed {
+			return p
+		}
+		p = next
+	}
+	return p
+}
+
+// followFirstLink replaces the first symlinked component of p with its target.
+func followFirstLink(p string) (string, bool) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	cur := vol
+	if strings.HasPrefix(rest, string(filepath.Separator)) {
+		cur += string(filepath.Separator)
+	}
+	parts := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == filepath.Separator })
+	for i, part := range parts {
+		next := filepath.Join(cur, part)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return p, false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(next)
+			if err != nil {
+				return p, false
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(cur, target)
+			}
+			return filepath.Clean(filepath.Join(append([]string{target}, parts[i+1:]...)...)), true
+		}
+		cur = next
+	}
+	return p, false
 }
 
 // readGitDirPointer parses a ".git" file's "gitdir: <path>" line, resolving a
