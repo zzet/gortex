@@ -79,11 +79,12 @@ func IsSecretNamedPath(path string) bool {
 	return false
 }
 
-// isKeyMaterialPath reports private-key files: *.pem, *.key, *.ppk, *.asc,
-// *.p8, and ssh's id_rsa / id_ed25519 / id_ecdsa / id_dsa (not their .pub).
+// isKeyMaterialPath reports private-key files: *.pem, *.key, *.ppk, *.p8,
+// and ssh's id_rsa / id_ed25519 / id_ecdsa / id_dsa (not their .pub). An .asc
+// file is usually AsciiDoc; an armored PGP key in one is caught by its shape.
 func isKeyMaterialPath(base string) bool {
 	switch filepath.Ext(base) {
-	case ".pem", ".key", ".ppk", ".asc", ".p8":
+	case ".pem", ".key", ".ppk", ".p8":
 		return true
 	}
 	for _, name := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
@@ -124,9 +125,6 @@ var (
 	// yamlDataPattern matches a Secret's data: / stringData: key; group 2 is
 	// the key.
 	yamlDataPattern = regexp.MustCompile(`^([ \t]*)(data|stringData)[ \t]*:[ \t]*$`)
-	// base64ValuePattern matches a base64-encoded value as a Secret's data:
-	// holds it.
-	base64ValuePattern = regexp.MustCompile(`^[A-Za-z0-9+/]{12,}={0,2}$`)
 	// yamlEntryPattern splits an indented line into indent, an optional list
 	// marker and / or key, and the value.
 	yamlEntryPattern = regexp.MustCompile(`^([ \t]*)((?:- )?(?:["']?[A-Za-z0-9_.-]+["']?[ \t]*:[ \t]*)?)(.*)$`)
@@ -151,16 +149,36 @@ func ConfigLeaf(path, body string) (string, int) {
 		out = redactFields(out, ":", 4, count)
 	case strings.HasSuffix(base, ".tfstate") || strings.HasSuffix(base, ".tfstate.backup"):
 		out = replaceGroup(tfstateValuePattern, out, 2, count)
-	case strings.HasSuffix(base, ".ppk"):
+	}
+	if strings.Contains(out, "PuTTY-User-Key-File") {
 		out = replaceGroup(ppkPrivatePattern, out, 2, count)
 	}
-	if isKeyMaterialPath(base) && hits == 0 && strings.TrimSpace(out) != "" && !strings.Contains(out, "-----BEGIN") {
-		// Unarmored key material (base64 DER, a bare token): withhold it all.
+	if isKeyMaterialPath(base) && hits == 0 && looksLikeBareKeyMaterial(out) {
+		// Unarmored key material (base64 DER): withhold it all.
 		return Placeholder + "\n", 1
 	}
 	out, n := redactFollowingLines(out, kubeSecretPattern.MatchString(out))
 	return out, hits + n
 }
+
+// looksLikeBareKeyMaterial reports text that is only base64 lines of key
+// material, with no armor around it.
+func looksLikeBareKeyMaterial(s string) bool {
+	lines := 0
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !base64LinePattern.MatchString(line) {
+			return false
+		}
+		lines++
+	}
+	return lines > 0
+}
+
+var base64LinePattern = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
 
 // replaceGroup replaces capture group g of every match of re with Placeholder.
 func replaceGroup(re *regexp.Regexp, s string, g int, count func(int)) string {
@@ -170,7 +188,7 @@ func replaceGroup(re *regexp.Regexp, s string, g int, count func(int)) string {
 			return m
 		}
 		value := m[idx[2*g]:idx[2*g+1]]
-		if value == Placeholder || LooksLikePlaceholder(value) {
+		if value == Placeholder || IsNonSecretValue(value) {
 			return m
 		}
 		count(1)
@@ -208,16 +226,15 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 	lines := strings.Split(s, "\n")
 	hits := 0
 	for i := 0; i < len(lines); i++ {
-		// data: values are withheld when the text is a Secret manifest, or —
-		// for a fragment such as one symbol's source, where the kind line is
-		// out of view — when they are base64 as a Secret stores them.
-		// stringData: exists only on Secrets.
-		indent, data, onlyBase64 := "", false, false
+		// data: / stringData: values are withheld only inside a Secret
+		// manifest; a ConfigMap's data is ordinary configuration. (A
+		// Secret's data entries served one at a time are handled by the
+		// node-aware read sink.)
+		indent, data := "", false
 		if m := yamlKeyOnlyPattern.FindStringSubmatch(lines[i]); m != nil && KeyIsCredential(m[2]) {
 			indent = m[1]
-		} else if m := yamlDataPattern.FindStringSubmatch(lines[i]); m != nil {
+		} else if m := yamlDataPattern.FindStringSubmatch(lines[i]); kubeSecret && m != nil {
 			indent, data = m[1], true
-			onlyBase64 = !kubeSecret && m[2] == "data"
 		} else {
 			continue
 		}
@@ -243,7 +260,7 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 			value := strings.TrimSpace(e[3])
 			value = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(value, "}"), ","))
 			value = strings.Trim(value, `"'`)
-			if value == "" || value == Placeholder || LooksLikePlaceholder(value) || (onlyBase64 && !base64ValuePattern.MatchString(value)) {
+			if value == "" || value == Placeholder || IsNonSecretValue(value) {
 				continue
 			}
 			lines[j] = e[1] + e[2] + Placeholder

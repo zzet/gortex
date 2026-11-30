@@ -36,6 +36,19 @@ func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bo
 	return red, true
 }
 
+// configLeafWouldRedact reports whether config redaction would withhold
+// anything from content. It is the gate for physical evidence: a digest of a
+// config file's secret values must not be published, but a value-shaped
+// token (often a test fixture) in a source file must not block evidence on
+// reads and edits of that file.
+func (s *Server) configLeafWouldRedact(language, relPath, content string) bool {
+	if content == "" || !s.redactConfigSecretsEnabled(relPath) || !isConfigLeafContent(language, relPath, content) {
+		return false
+	}
+	_, hits := review.RedactConfigLeafFile(relPath, content)
+	return hits > 0
+}
+
 func isConfigLeafContent(language, relPath, content string) bool {
 	if review.IsConfigLeafLanguage(language) || review.IsConfigLeafPath(relPath) {
 		return true

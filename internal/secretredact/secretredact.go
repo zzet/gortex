@@ -16,41 +16,82 @@ import (
 // present without the secret itself leaving the machine.
 const Placeholder = "«redacted»"
 
-// valuePatterns are value-shaped credential matchers: a secret is recognised
-// by the SHAPE of the string regardless of any surrounding key name. They are
-// high-precision provider formats and key blocks, so Values applies them to
-// any file a read tool serves, not only config files. Every pattern is applied.
-var valuePatterns = []*regexp.Regexp{
+// valuePattern is one value-shaped credential matcher: a secret recognised by
+// the SHAPE of the string regardless of any surrounding key name. keep, when
+// set, vetoes a match that only looks like the shape (an AWS documentation
+// id, a CSS class that happens to start with sk-).
+type valuePattern struct {
+	re   *regexp.Regexp
+	keep func(match string) bool
+}
+
+// sourceValuePatterns are the high-precision provider formats and key blocks
+// Values withholds from any file a read tool serves, source included: they
+// essentially never occur except as real (or test-fixture) credentials.
+var sourceValuePatterns = []valuePattern{
 	// PEM private-key block (RSA / EC / OPENSSH / ENCRYPTED / generic) and
-	// PGP private-key armor. Matched whole so the armored body is replaced.
-	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
-	regexp.MustCompile(`(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?-----END PGP PRIVATE KEY BLOCK-----`),
-	// AWS access-key id (AKIA / ASIA / AGPA / AIDA / AROA …) — 16 trailing A-Z0-9.
-	regexp.MustCompile(`\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}\b`),
-	// GitHub personal-access / app / refresh / OAuth tokens and fine-grained PATs.
-	regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{30,}\b`),
-	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{40,}\b`),
+	// PGP private-key armor, replaced whole (line count preserved).
+	{re: regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)},
+	{re: regexp.MustCompile(`(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?-----END PGP PRIVATE KEY BLOCK-----`)},
+	// AWS access-key id; AWS's documentation ids end in EXAMPLE.
+	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`), keep: func(m string) bool { return strings.HasSuffix(m, "EXAMPLE") }},
+	// GitHub personal-access / OAuth / user-to-server / server / refresh
+	// tokens and fine-grained PATs.
+	{re: regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{30,}\b`)},
+	{re: regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{40,}\b`)},
 	// GitLab personal access token.
-	regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`),
-	// OpenAI-style secret keys (sk-… / sk-proj-…).
-	regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`),
+	{re: regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
+	// OpenAI / Anthropic style secret keys: a known prefix, or a long key
+	// with a digit and an upper-case letter (sk-cube-grid is a CSS class).
+	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}\b`), keep: func(m string) bool {
+		if strings.HasPrefix(m, "sk-proj-") || strings.HasPrefix(m, "sk-ant-") {
+			return false
+		}
+		return len(m) < 35 || !strings.ContainsAny(m, "0123456789") || !strings.ContainsAny(m, "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	}},
 	// Stripe live secret / restricted keys.
-	regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{16,}\b`),
+	{re: regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{16,}\b`)},
 	// Slack tokens and incoming-webhook URLs.
-	regexp.MustCompile(`\bxox[abprse]-[A-Za-z0-9-]{10,}\b`),
-	regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+`),
+	{re: regexp.MustCompile(`\bxox[abpe]-[A-Za-z0-9-]{10,}\b`)},
+	{re: regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+`)},
 	// npm access token.
-	regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`),
+	{re: regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`)},
 	// SendGrid API key.
-	regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`),
+	{re: regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`)},
+}
+
+// configValuePatterns are shapes that also appear in ordinary source and docs
+// (sample JWTs, `"Bearer " + token`, Google browser keys), so they are only
+// applied to config files and to review comment bodies leaving the machine.
+var configValuePatterns = []valuePattern{
+	// Any sk- key: in a config file it is a key, not a CSS class.
+	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}\b`)},
 	// Google API key.
-	regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+	{re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
 	// JWT (three base64url segments).
-	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
-	// Bearer / Authorization token in prose, and an Authorization header with
-	// Basic credentials.
-	regexp.MustCompile(`(?i)\b(?:bearer|authorization:\s*bearer)\s+[A-Za-z0-9._~+/=-]{12,}`),
-	regexp.MustCompile(`(?i)\bauthorization["']?[ \t]*[:=][ \t]*["']?basic[ \t]+[A-Za-z0-9+/=]{8,}`),
+	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)},
+	// Bearer token (same line, at least one digit) and an Authorization
+	// header with Basic credentials.
+	{re: regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{12,}`), keep: func(m string) bool {
+		return !strings.ContainsAny(m[6:], "0123456789")
+	}},
+	{re: regexp.MustCompile(`(?i)\bauthorization["']?[ \t]*[:=][ \t]*["']?basic[ \t]+[A-Za-z0-9+/=]{8,}`)},
+}
+
+// applyValuePatterns replaces every match of patterns with Placeholder,
+// keeping a multi-line match's line count so line numbers stay valid.
+func applyValuePatterns(body string, patterns []valuePattern) (string, int) {
+	hits := 0
+	for _, p := range patterns {
+		body = p.re.ReplaceAllStringFunc(body, func(m string) string {
+			if p.keep != nil && p.keep(m) {
+				return m
+			}
+			hits++
+			return Placeholder + strings.Repeat("\n", strings.Count(m, "\n"))
+		})
+	}
+	return body, hits
 }
 
 // assignPattern catches the `name = value` / `name: value` form where the key
@@ -158,7 +199,7 @@ var nonSecretSuffixes = map[string]bool{
 	"min": true, "max": true, "size": true, "ttl": true, "timeout": true, "expiry": true,
 	"expires": true, "count": true, "enabled": true, "disabled": true, "required": true,
 	"format": true, "prefix": true, "field": true, "param": true, "env": true, "var": true,
-	"mode": true, "policy": true, "version": true, "limit": true,
+	"mode": true, "policy": true, "version": true, "limit": true, "ref": true,
 }
 
 // codeValuePattern matches an unquoted value that is a code expression rather
@@ -240,17 +281,11 @@ func SecretsInCode(body string) (string, int) {
 	return redact(body, true)
 }
 
-// Values redacts only the value-shaped credentials (valuePatterns): the
-// high-precision formats a read tool withholds from any file it serves.
+// Values redacts only the high-precision value-shaped credentials
+// (sourceValuePatterns): what a read tool withholds from any file it serves,
+// source code included.
 func Values(body string) (string, int) {
-	hits := 0
-	for _, re := range valuePatterns {
-		body = re.ReplaceAllStringFunc(body, func(string) string {
-			hits++
-			return Placeholder
-		})
-	}
-	return body, hits
+	return applyValuePatterns(body, sourceValuePatterns)
 }
 
 func redact(body string, code bool) (string, int) {
@@ -258,6 +293,9 @@ func redact(body string, code bool) (string, int) {
 		return body, 0
 	}
 	out, hits := Values(body)
+	more := 0
+	out, more = applyValuePatterns(out, configValuePatterns)
+	hits += more
 	out = urlCredentialPattern.ReplaceAllStringFunc(out, func(m string) string {
 		sub := urlCredentialPattern.FindStringSubmatch(m)
 		if len(sub) < 3 || sub[2] == Placeholder || LooksLikePlaceholder(sub[2]) {
@@ -289,46 +327,106 @@ func redactAssignments(body string, code bool, depth int) (string, int) {
 	}
 	hits := 0
 	out := re.ReplaceAllStringFunc(body, func(m string) string {
-		sub := re.FindStringSubmatch(m)
-		if len(sub) < 7 {
+		idx := re.FindStringSubmatchIndex(m)
+		if len(idx) < 14 {
 			return m
 		}
-		quoted := sub[2] + sub[3] + sub[4] + sub[5]
-		unquoted := strings.TrimRight(sub[6], " \t\r")
-		value := quoted + unquoted
+		key := m[idx[2]:idx[3]]
+		// The value is whichever of groups 2–6 matched; an unquoted run
+		// drops trailing whitespace.
+		start, end, quoted := -1, -1, false
+		for g := 2; g <= 6; g++ {
+			if idx[2*g] >= 0 {
+				start, end, quoted = idx[2*g], idx[2*g+1], g < 6
+				break
+			}
+		}
+		if start < 0 {
+			return m
+		}
+		if !quoted {
+			end = start + len(strings.TrimRight(m[start:end], " \t\r"))
+			// A command-line flag (`--token=…`) ends at whitespace.
+			if strings.HasPrefix(key, "-") {
+				if j := strings.IndexAny(m[start:end], " \t"); j >= 0 {
+					end = start + j
+				}
+			}
+		}
+		value := m[start:end]
 		if value == "" {
 			return m
 		}
-		i := strings.LastIndex(m, value)
-		if i < 0 {
-			return m
-		}
-		if !KeyIsCredential(sub[1]) {
-			if depth < 3 && unquoted != "" {
+		if !KeyIsCredential(key) {
+			if depth < 3 && !quoted {
 				inner, n := redactAssignments(value, code, depth+1)
 				hits += n
-				return m[:i] + inner + m[i+len(value):]
+				return m[:start] + inner + m[end:]
 			}
 			return m
 		}
-		// The placeholder check looks at the first word of an unquoted
-		// config value (`your-token-here in the env`), the whole value
-		// otherwise.
-		placeholder := LooksLikePlaceholder(value)
-		if !placeholder && unquoted != "" {
-			placeholder = LooksLikePlaceholder(strings.Fields(unquoted)[0])
+		// The non-secret check looks at the whole value and, for an
+		// unquoted config value, at its first word (`your-token-here in the
+		// env`, `${{ secrets.X }} --access public`).
+		keep := IsNonSecretValue(value)
+		if !keep && !quoted {
+			keep = IsNonSecretValue(strings.Fields(value)[0])
 		}
-		if len([]rune(strings.TrimSpace(value))) < 6 || placeholder || value == Placeholder {
+		if len([]rune(strings.TrimSpace(value))) < 6 || keep || value == Placeholder {
 			return m
 		}
 		// `:=` is a Go / Makefile assignment, so even config text treats a
 		// code-shaped value after it as code; `=` and `:` do so only in code.
-		codeSep := strings.HasSuffix(strings.TrimRight(m[:i], " \t"), ":=")
-		if quoted == "" && (code || codeSep) && codeValuePattern.MatchString(value) {
+		codeSep := strings.HasSuffix(strings.TrimRight(m[:start], " \t"), ":=")
+		if !quoted && (code || codeSep) && codeValuePattern.MatchString(value) {
 			return m
 		}
 		hits++
-		return m[:i] + Placeholder + m[i+len(value):]
+		return m[:start] + Placeholder + m[end:]
 	})
 	return out, hits
+}
+
+// referencePattern matches a value that refers to a secret held elsewhere
+// rather than holding it: ${VAR}, $VAR, ${{ expr }}, {{ template }}, %(name)s,
+// #{interp}, <%= erb %>.
+var referencePattern = regexp.MustCompile(`^(?:\$\{\{.*\}\}|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|%\([A-Za-z0-9_.-]+\)[sdr]|#\{[^}]*\}|<%=?.*%>)(?:\s|$)`)
+
+// nonSecretWords are values a credential-named key takes when it holds a
+// setting, not a secret: booleans and the enums auth / fetch options use.
+var nonSecretWords = map[string]bool{
+	"true": true, "false": true, "yes": true, "no": true, "on": true, "off": true,
+	"enabled": true, "disabled": true, "enable": true, "disable": true, "required": true,
+	"optional": true, "include": true, "exclude": true, "omit": true, "same-origin": true,
+	"none": true, "null": true, "nil": true, "always": true, "never": true, "auto": true,
+	"default": true, "basic": true, "bearer": true, "digest": true, "oauth": true, "oauth2": true,
+	"jwt": true, "hmac": true, "token": true, "password": true, "secret": true, "inherit": true,
+}
+
+// identifierRefPattern matches a value that names another identifier
+// (user_session_id, secretName, db-password-ref).
+var identifierRefPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*(?:[_.-][A-Za-z0-9]+)*(?:[_.-](?:id|name|ref|key_ref|secret_ref)|Id|Name|Ref)$`)
+
+// pathValuePattern matches a file-system path (/etc/ssl/private/client.key,
+// ./certs/key.pem, ~/.ssh/id_rsa, C:\keys\a.pfx): where the secret lives,
+// not the secret.
+var pathValuePattern = regexp.MustCompile(`^(?:/|\./|\.\./|~/|[A-Za-z]:\\)[^\s]*[/\\][^\s]*$`)
+
+// sentencePattern matches human text such as a locale string under a key like
+// forgot_password: three or more words of letters ending in punctuation.
+var sentencePattern = regexp.MustCompile(`^[\p{L}'’,]+(?:\s+[\p{L}'’,]+){2,}[.?!…:]$`)
+
+// IsNonSecretValue reports a value that is evidently not a secret even under
+// a credential-named key: a placeholder, a reference to a secret held
+// elsewhere, a boolean or enum setting, a file path, a reference to another
+// identifier, or a human sentence.
+func IsNonSecretValue(v string) bool {
+	t := strings.TrimSpace(v)
+	if LooksLikePlaceholder(t) {
+		return true
+	}
+	if referencePattern.MatchString(t) || nonSecretWords[strings.ToLower(t)] {
+		return true
+	}
+	return pathValuePattern.MatchString(t) || identifierRefPattern.MatchString(t) || sentencePattern.MatchString(t)
 }

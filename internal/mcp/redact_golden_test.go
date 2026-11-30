@@ -33,7 +33,7 @@ func TestReadSinkRedactionGolden(t *testing.T) {
 		return c, m
 	}
 
-	const secret = "AKIAIOSFODNN7EXAMPLE" // value-shape AWS access-key id
+	const secret = "AKIA2E0A8F3B244C9986" // value-shape AWS access-key id (not a documentation EXAMPLE id)
 
 	// 1. config-leaf secret withheld by default; benign keys/values survive.
 	secretYAML := write("secrets.yaml", "service:\n  name: billing\n  api_key: "+secret+"\n  timeout: 30\n")

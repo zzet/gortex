@@ -18,7 +18,7 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"gitlab pat", ".env", "GL=glpat-abcdefghij0123456789\n", "glpat-abcdefghij0123456789"},
 		{"npm token value", ".env", "N=npm_abcdefghijklmnopqrstuvwxyz0123456789\n", "npm_abcdefghij"},
 		{"sendgrid", ".env", "SG=SG.abcdefghijklmnopqrstuv.abcdefghijklmnopqrstuvwxyz0123456789abcdefg\n", "SG.abcdefghij"},
-		{"pgp block", "k.asc", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nPgpBodyAAAA\n-----END PGP PRIVATE KEY BLOCK-----\n", "PgpBodyAAAA"},
+		{"pgp block", "k.pem", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nPgpBodyAAAA\n-----END PGP PRIVATE KEY BLOCK-----\n", "PgpBodyAAAA"},
 		{"bare key file no armor", "tls/server.key", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n", "MIIEvQIBADANBg"},
 		{"id_rsa unarmored", "home/.ssh/id_ed25519", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n", "b3BlbnNzaC1rZXkt"},
 		{"putty ppk", "id.ppk", "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 1\nAAAAPuttyBodyAAAA\nPrivate-MAC: ab\n", "AAAAPuttyBodyAAAA"},
@@ -89,6 +89,24 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 		"password:\n  # set via env\n",
 		"secrets:\n  - name: db\n    key: password\n",
 		"kind: ConfigMap\ndata:\n  color: blue-green-teal\n",
+		// References to a secret held elsewhere.
+		"GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+		"password: ${DB_PASSWORD}\n",
+		"run: npm publish --token=${{ secrets.NPM_TOKEN }} --access public\n",
+		"ENV API_KEY=$API_KEY\n",
+		"token: {{ .Values.token }}\n",
+		"db_password = %(db_password)s\n",
+		// Settings, paths, identifiers and human text under credential keys.
+		"password: Password\n",
+		"forgot_password: \"Forgot your password?\"\n",
+		"basic_auth: enabled\n",
+		"credentials: include\n",
+		"auth: required\n",
+		"client_key: /etc/ssl/private/client.key\n",
+		"session_key: user_session_id\n",
+		"secret_key_ref: mysecretname\n",
+		"data:\n  DATABASE_HOST: postgresservice\n  LOG: info\n",
+		"data:\n  config: c2VydmljZTogd2Vi\n",
 	} {
 		if out, hits := ConfigLeaf("c.yaml", body); hits != 0 || out != body {
 			t.Errorf("non-secret was redacted: %q -> %q", body, out)
@@ -98,7 +116,7 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 
 func TestIsSecretNamedPath(t *testing.T) {
 	for _, p := range []string{
-		"id_rsa", "home/.ssh/id_ed25519", "home/.ssh/id_dsa", "k.ppk", "key.asc", "prod.tfvars", "terraform.tfstate",
+		"id_rsa", "home/.ssh/id_ed25519", "home/.ssh/id_dsa", "k.ppk", "prod.tfvars", "terraform.tfstate",
 		"terraform.tfstate.backup", "home/.kube/config", "deploy/kube/config", "kubeconfig", ".htpasswd", ".pgpass", ".my.cnf", "home/.aws/config",
 		"home/.aws/credentials", ".vault-token", ".terraformrc", ".dockercfg", "home/.docker/config.json", "settings.xml",
 		"nuget.config", "appsettings.Production.json", "client_secret_123.apps.googleusercontent.com.json",
@@ -108,7 +126,7 @@ func TestIsSecretNamedPath(t *testing.T) {
 			t.Errorf("IsConfigLeafPath(%q) = false, want true", p)
 		}
 	}
-	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go"} {
+	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go", "docs/guide.asc"} {
 		if IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = true, want false", p)
 		}
@@ -124,5 +142,57 @@ func TestValuesIsHighPrecisionOnly(t *testing.T) {
 	}
 	if _, hits := Values("key := \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\""); hits == 0 {
 		t.Fatal("a GitHub token in source must be withheld")
+	}
+}
+
+// TestValuesSourcePrecision: in source files only high-precision shapes are
+// withheld; sample JWTs, Bearer prose, Google browser keys, AWS documentation
+// ids and CSS that starts with sk- are left alone.
+func TestValuesSourcePrecision(t *testing.T) {
+	for _, src := range []string{
+		"// uses Bearer authentication for all requests",
+		"securitySchemes:\n  bearerAuth:\n    type: http\n    scheme: bearer\n    bearerFormat: JWT",
+		"the standard-bearer organizations of the field",
+		`req.Header.Set("Authorization", "Bearer "+token)`,
+		`curl -H "Authorization: Bearer YOUR_ACCESS_TOKEN" https://api`,
+		".sk-cube-grid-scale-delay-animation { }",
+		"@keyframes sk-circle-fade-delay-keyframes {",
+		`const tok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"`,
+		`apiKey: "AIzaSyA-1234567890abcdefghijklmnopqrstu",`,
+		"AKIAIOSFODNN7EXAMPLE",
+	} {
+		if out, hits := Values(src); hits != 0 || out != src {
+			t.Errorf("source was redacted: %q -> %q", src, out)
+		}
+	}
+	for _, src := range []string{
+		`token := "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"`,
+		`key = "sk-proj-abcdefghijklmnopqrstuvwxyz"`,
+		`key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz"`,
+		`key = "sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"`,
+		"AKIA2E0A8F3B244C9986",
+	} {
+		if _, hits := Values(src); hits == 0 {
+			t.Errorf("credential in source survived: %q", src)
+		}
+	}
+	pem := "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\nAAAA\n-----END RSA PRIVATE KEY-----\nb\n"
+	out, _ := Values(pem)
+	if strings.Count(out, "\n") != strings.Count(pem, "\n") || strings.Contains(out, "MIIE") {
+		t.Errorf("a key block must be replaced keeping its line count: %q", out)
+	}
+	// The broader shapes still apply to config files and review comments.
+	for _, body := range []string{
+		"token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n",
+		"headers:\n  Authorization: Bearer abcdef0123456789ABCDEF\n",
+		"maps: AIzaSyA-1234567890abcdefghijklmnopqrstu\n",
+	} {
+		if _, hits := ConfigLeaf("c.yaml", body); hits == 0 {
+			t.Errorf("config value survived: %q", body)
+		}
+	}
+	// A Bearer token cannot span a line break.
+	if out, hits := Secrets("type: bearer\n  abcdefghij0123456789\n"); hits != 0 {
+		t.Errorf("bearer matched across lines: %q", out)
 	}
 }

@@ -145,6 +145,11 @@ func keepCredentialKey(v string) string {
 		// No inline value: a mapping, a list or a block scalar follows.
 		return v
 	}
+	// A setting, a reference to a secret held elsewhere, a path or a
+	// placeholder is not a secret: `secret: false` should not read as withheld.
+	if secretredact.IsNonSecretValue(strings.Trim(strings.TrimSuffix(rest, ","), `"'`)) {
+		return v
+	}
 	return v[:i+1] + " " + secretredact.Placeholder
 }
 
