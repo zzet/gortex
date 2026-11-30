@@ -78,3 +78,21 @@ func TestRedactConfigLeafFile_Netrc(t *testing.T) {
 		t.Fatalf("netrc form applied outside a netrc file: %q", got)
 	}
 }
+
+// TestRedactConfigLeaf_ValuesThatLookLikeCode: a config value is data even
+// when it would parse as code, so the config-leaf redactor never applies the
+// code-expression exemption.
+func TestRedactConfigLeaf_ValuesThatLookLikeCode(t *testing.T) {
+	for _, tc := range []struct{ body, secret string }{
+		{"DB_PASSWORD=aB3[kL9$mQ2x\n", "aB3[kL9$mQ2x"},
+		{"DB_PASSWORD=Hunter(2024!x\n", "Hunter(2024!x"},
+		{"DB_PASSWORD=my.pass.word\n", "my.pass.word"},
+		{"secret=abcdef.ghijkl\n", "abcdef.ghijkl"},
+	} {
+		for _, redact := range []func(string) (string, int){RedactConfigLeaf, func(b string) (string, int) { return RedactConfigLeafFile(".env", b) }} {
+			if out, hits := redact(tc.body); hits == 0 || strings.Contains(out, tc.secret) {
+				t.Errorf("config value survived: %q -> %q", tc.body, out)
+			}
+		}
+	}
+}

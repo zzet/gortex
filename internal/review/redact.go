@@ -51,11 +51,22 @@ var secretValuePatterns = []*regexp.Regexp{
 // the word must be a whole `_` / `-` / `.` / camelCase segment — DB_PASSWORD,
 // GITHUB_TOKEN, AWS_ACCESS_KEY_ID, _authToken, clientSecret — never part of a
 // longer word (TOKENIZER, tokens_total, passwordless). Group 1 is the key,
-// group 2 an opening quote on the value, group 3 the value run, so only the
-// value is redacted.
-var secretAssignPattern = regexp.MustCompile(
-	`(?i)(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*?(?:password|passwd|secret|api[_-]?key|token|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*)['"]?[ \t]*(?::=|[:=])[ \t]*(['"` + "`" + `]?)([^'"` + "`" + `\s,;)]{6,})['"` + "`" + `]?`,
+// group 2 a quoted value (which may contain spaces), group 3 an unquoted value
+// run, so only the value is redacted.
+//
+// Two variants differ only in the unquoted run: in config text ';' is part of
+// a value, in code it ends a statement.
+var (
+	secretAssignPattern     = secretAssignRegexp(`[^'"` + "`" + `\s,)]`)
+	secretAssignCodePattern = secretAssignRegexp(`[^'"` + "`" + `\s,;)]`)
 )
+
+func secretAssignRegexp(unquotedRun string) *regexp.Regexp {
+	return regexp.MustCompile(
+		`(?i)(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*?(?:pass|secret|api[_-]?key|token|access[_-]?key|private[_-]?key|encryption[_-]?key|signing[_-]?key)[A-Za-z0-9_.-]*)['"]?[ \t]*(?::=|[:=])[ \t]*` +
+			`(?:['"` + "`" + `]([^'"` + "`" + `\n]{6,})['"` + "`" + `]|(` + unquotedRun + `{6,}))`,
+	)
+}
 
 // secretKeySegments splits a key into lower-cased words on `_`, `-`, `.` and
 // camelCase boundaries: "AWS_ACCESS_KEY_ID" → aws access key id,
@@ -89,16 +100,23 @@ func secretKeyIsCredential(key string) bool {
 	}
 	for i, seg := range segs {
 		switch seg {
-		case "password", "passwd", "secret", "token", "apikey", "accesskey", "privatekey":
+		case "password", "passwd", "pass", "pgpassword", "secret", "token",
+			"apikey", "accesskey", "privatekey", "encryptionkey", "signingkey":
 			return true
-		case "api", "access", "private":
+		case "api", "access", "private", "encryption", "signing":
 			if i+1 < len(segs) && segs[i+1] == "key" {
 				return true
 			}
 		}
+		if numberedPasswordSegment.MatchString(seg) {
+			return true
+		}
 	}
 	return false
 }
+
+// numberedPasswordSegment matches PASSWORD2, passwd1 and the like.
+var numberedPasswordSegment = regexp.MustCompile(`^passw(?:or)?d[0-9]+$`)
 
 // secretKeyNonSecretSuffixes are trailing key segments that turn a
 // credential-named key into a setting about the credential rather than the
@@ -115,9 +133,11 @@ var secretKeyNonSecretSuffixes = map[string]bool{
 // secretCodeValuePattern matches an unquoted value that is a code expression
 // rather than a literal: a call or index on an identifier (get_token(request),
 // response.json(), os.environ[...]) or a lower-case dotted identifier path
-// (self.config.token, process.env.API_KEY). Read sinks and review comments
+// (self.config.token, process.env.API_KEY). Review comments and source windows
 // quote source lines, and redacting `auth_token = get_token(request)` hides
-// code without hiding a secret. A quoted value is always treated as a literal.
+// code without hiding a secret, so RedactSecretsInCode skips such values. It is
+// never applied to config text, where `DB_PASSWORD=my.pass.word` is data. A
+// quoted value is always treated as a literal.
 var secretCodeValuePattern = regexp.MustCompile(
 	`^(?:[A-Za-z_$][A-Za-z0-9_$.]*[(\[]|[a-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$)`,
 )
@@ -157,7 +177,7 @@ func looksLikePlaceholder(val string) bool {
 // secretURLCredentialPattern matches the password in a URL's userinfo
 // (`https://user:password@host`, as in .git-credentials or a remote URL);
 // group 2 is the password.
-var secretURLCredentialPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]{6,})@`)
+var secretURLCredentialPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^@\s/]{6,})@`)
 
 // RedactSecrets scrubs secrets out of a comment body before it egresses to a
 // forge. It reuses the SAST secret-detector vocabulary (the same credential key
@@ -172,7 +192,23 @@ var secretURLCredentialPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://
 // finding's identity key already folds the flagged source text in, confirming
 // source text flows into findings. RedactSecrets ensures the secret is gone
 // before any payload is built or any request is sent.
+//
+// RedactSecrets treats every assigned value as data, which is right for config
+// files and anything else that is not source code. RedactSecretsInCode is the
+// variant for quoted source.
 func RedactSecrets(body string) (string, int) {
+	return redactSecrets(body, false)
+}
+
+// RedactSecretsInCode is RedactSecrets for text that quotes source code
+// (review comment bodies, source windows): an unquoted value that is a code
+// expression (secretCodeValuePattern) is left readable, and ';' ends an
+// unquoted value. Literals are redacted exactly as RedactSecrets does.
+func RedactSecretsInCode(body string) (string, int) {
+	return redactSecrets(body, true)
+}
+
+func redactSecrets(body string, code bool) (string, int) {
 	if body == "" {
 		return body, 0
 	}
@@ -199,18 +235,30 @@ func RedactSecrets(body string) (string, int) {
 		return sub[1] + redactPlaceholder + "@"
 	})
 
-	out = secretAssignPattern.ReplaceAllStringFunc(out, func(m string) string {
-		sub := secretAssignPattern.FindStringSubmatch(m)
-		if len(sub) < 4 || !secretKeyIsCredential(sub[1]) || looksLikePlaceholder(sub[3]) {
+	assign := secretAssignPattern
+	if code {
+		assign = secretAssignCodePattern
+	}
+	out = assign.ReplaceAllStringFunc(out, func(m string) string {
+		sub := assign.FindStringSubmatch(m)
+		if len(sub) < 4 || !secretKeyIsCredential(sub[1]) {
 			return m
 		}
-		if sub[2] == "" && secretCodeValuePattern.MatchString(sub[3]) {
+		quoted, value := sub[2] != "", sub[2]+sub[3]
+		if looksLikePlaceholder(value) {
+			return m
+		}
+		i := strings.LastIndex(m, value)
+		// `:=` is a Go / Makefile assignment, so even config text treats a
+		// code-shaped value after it as code; `=` and `:` do so only in code.
+		codeSep := strings.HasSuffix(strings.TrimRight(m[:i], " \t"), ":=")
+		if !quoted && (code || codeSep) && secretCodeValuePattern.MatchString(value) {
 			return m
 		}
 		hits++
-		// Preserve the leading `key<sep>` framing, redact the value span.
-		keyPart := m[:strings.LastIndex(m, sub[3])]
-		return keyPart + redactPlaceholder
+		// Preserve the leading `key<sep>` framing and any closing quote;
+		// redact the value span.
+		return m[:i] + redactPlaceholder + m[i+len(value):]
 	})
 
 	return out, hits
