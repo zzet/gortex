@@ -26,13 +26,9 @@ func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bo
 }
 
 // redactConfigSecretsEnabled reports whether config-leaf secret redaction is
-// active for the repo that owns relPath. It defaults to on (the safe default)
-// when no config manager is wired — the single-repo and test paths.
-func (s *Server) redactConfigSecretsEnabled(relPath string) bool {
-	if s.configManager == nil {
-		return true
-	}
-	// Base read: the repo prefix keys a config lookup, and config is a
-	// property of the indexed repo, not of a session's edits.
-	return s.configManager.GetRepoConfig(repoPrefixForPath(s.graph, relPath)).MCP.RedactConfigSecretsEnabled()
+// active. It is the operator's mcp.redact_config_secrets and defaults to on;
+// a repository's own .gortex.yaml cannot turn it off, since the files it
+// guards are that repository's.
+func (s *Server) redactConfigSecretsEnabled(string) bool {
+	return s.operatorRedactConfigSecrets == nil || *s.operatorRedactConfigSecrets
 }

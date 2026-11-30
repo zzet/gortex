@@ -223,12 +223,21 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     `base_url` / `host`, `api_key_env`, the local model path, `llm.custom`) and
     `embedding.provider` / `api_url` / `api_model` — `GORTEX_ALLOW_LOCAL_PROVIDERS`
 
+  These keys are operator-only and no variable re-enables them from a
+  repository's file: the MCP tool policy (`mcp.tools`),
+  `mcp.redact_config_secrets`, `review.post.allow_public`, and `rule_files` /
+  `semantic.additional_workspace_folders` entries outside the repository.
+
   That includes a `.gortex.yaml` in the directory `gortex` starts in (editors
   start `gortex mcp`, and through it the daemon, in the opened repository), and
   a `~/.gortex.yaml` read because the daemon started in your home directory.
-  Gortex prints a warning naming what it ignored. Your config in the Gortex
-  config directory (`~/.gortex/.gortex.yaml`, or `$XDG_CONFIG_HOME/gortex/`),
-  `~/.gortex/config.yaml`, and a file you pass with `--config` are honoured.
+  Such a working-directory file no longer replaces your platform config: your
+  `~/.gortex/.gortex.yaml` (or `$XDG_CONFIG_HOME/gortex/.gortex.yaml`) is read
+  underneath it, the repository file is merged on top, and your value wins for
+  every key above. Gortex prints a warning naming what it ignored. Your config
+  in the Gortex config directory, `~/.gortex/config.yaml`, and a file you pass
+  with `--config` are trusted as yours — pass `--config` only for a file you
+  wrote.
 
 ### Data at rest
 

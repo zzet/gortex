@@ -1,8 +1,12 @@
 package mcp
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestHandleReadFile_Redact(t *testing.T) {
@@ -89,4 +93,25 @@ func TestMaybeRedactConfigLeaf_SecretNamedFiles(t *testing.T) {
 			t.Errorf("%s: secret survived the read sink: did=%v out=%q", tc.path, did, out)
 		}
 	}
+}
+
+// TestRepoConfigCannotWaiveOperatorGates: a repository's own .gortex.yaml can
+// turn off neither config-secret redaction nor the public-repository review
+// gate; only the operator's config (threaded in through MultiRepoOptions) can.
+func TestRepoConfigCannotWaiveOperatorGates(t *testing.T) {
+	srv, _, dir := newSingleRepoServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gortex.yaml"),
+		[]byte("mcp:\n  redact_config_secrets: false\nreview:\n  post:\n    allow_public: true\n"), 0o644))
+	srv.configManager.LoadWorkspaceConfig("myrepo", dir)
+
+	out, did := srv.maybeRedactConfigLeaf("dotenv", "myrepo/.env", false, "DB_PASSWORD=Sup3rS3cretValue\n")
+	require.True(t, did, "repo config must not disable redaction: %q", out)
+	require.False(t, srv.reviewAllowPublic("myrepo"), "repo config must not allow public posting")
+
+	off := false
+	srv.operatorRedactConfigSecrets = &off
+	srv.operatorReviewAllowPublic = true
+	_, did = srv.maybeRedactConfigLeaf("dotenv", "myrepo/.env", false, "DB_PASSWORD=Sup3rS3cretValue\n")
+	require.False(t, did, "the operator may turn redaction off")
+	require.True(t, srv.reviewAllowPublic("myrepo"))
 }

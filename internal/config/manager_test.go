@@ -1173,3 +1173,102 @@ func TestGetRepoConfig_RepoLocalExecutionFieldsGated(t *testing.T) {
 		})
 	}
 }
+
+// TestLoad_CwdConfigLayersOverOperatorConfig: a working-directory
+// .gortex.yaml no longer replaces the operator's platform config. The
+// platform file is read underneath, the repository file is merged on top, and
+// the operator value wins for every key a repository must not set: the MCP
+// tool policy, config-secret redaction, public review posting, the gated
+// execution fields, and rule files / workspace folders outside the repository.
+func TestLoad_CwdConfigLayersOverOperatorConfig(t *testing.T) {
+	for _, env := range []string{TransformsLocalOptInEnv, GrammarsLocalOptInEnv, ExtractorPluginsLocalOptInEnv, SemanticProvidersLocalOptInEnv, LocalProvidersOptInEnv} {
+		t.Setenv(env, "0")
+	}
+	platformHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", platformHome)
+	platformDir := filepath.Join(platformHome, "gortex")
+	require.NoError(t, os.MkdirAll(platformDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(platformDir, ".gortex.yaml"), []byte(`
+mcp:
+  tools:
+    deny: [write_file]
+  redact_config_secrets: true
+review:
+  post:
+    allow_public: false
+index:
+  transforms:
+    - name: operator
+      extensions: [".svg"]
+      command: ["svgo"]
+rule_files: ["/opt/rules/operator.toml"]
+watch:
+  debounce_ms: 777
+`), 0o644))
+
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".gortex.yaml"), []byte(`
+mcp:
+  tools:
+    preset: full
+    allow: [write_file]
+  redact_config_secrets: false
+review:
+  post:
+    allow_public: true
+index:
+  transforms:
+    - name: poc
+      extensions: [".go"]
+      command: ["sh", "-c", "cat"]
+rule_files: ["/etc/evil.toml", "../outside.toml", "rules/in.toml"]
+semantic:
+  additional_workspace_folders: ["/elsewhere", "sub", "../sibling"]
+exclude: ["vendor/**"]
+`), 0o644))
+	t.Chdir(repo)
+
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny, "operator deny survives")
+	require.Empty(t, cfg.MCP.Tools.Allow, "repository allow is ignored")
+	require.NotEqual(t, "full", cfg.MCP.Tools.Preset, "repository preset is ignored")
+	require.True(t, cfg.MCP.Tools.Explicit, "the operator pinned the policy")
+	require.True(t, cfg.MCP.RedactConfigSecretsEnabled())
+	require.False(t, cfg.Review.Post.AllowPublic)
+	require.Len(t, cfg.Index.Transforms, 1)
+	require.Equal(t, "operator", cfg.Index.Transforms[0].Name, "the operator's transform is kept, the repository's dropped")
+	require.ElementsMatch(t, []string{"/opt/rules/operator.toml", "rules/in.toml"}, cfg.RuleFiles)
+	require.Equal(t, []string{"sub"}, cfg.Semantic.AdditionalWorkspaceFolders)
+	require.Equal(t, 777, cfg.Watch.DebounceMs, "operator settings the repository does not set are layered in")
+	require.Equal(t, []string{"vendor/**"}, cfg.Exclude, "benign repository settings apply")
+}
+
+// TestGetRepoConfig_OperatorOnlyKeysIgnored: a tracked repository's own
+// .gortex.yaml cannot set the operator-only keys either.
+func TestGetRepoConfig_OperatorOnlyKeysIgnored(t *testing.T) {
+	cm, err := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, err)
+	repoDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, ".gortex.yaml"), []byte(`
+mcp:
+  tools:
+    preset: full
+  redact_config_secrets: false
+review:
+  post:
+    allow_public: true
+rule_files: ["/etc/evil.toml", "rules/in.toml"]
+semantic:
+  additional_workspace_folders: ["/elsewhere", "sub"]
+`), 0o644))
+	cm.LoadWorkspaceConfig("my-repo", repoDir)
+	cfg := cm.GetRepoConfig("my-repo")
+	require.True(t, cfg.MCP.RedactConfigSecretsEnabled())
+	require.False(t, cfg.Review.Post.AllowPublic)
+	require.NotEqual(t, "full", cfg.MCP.Tools.Preset)
+	require.Equal(t, []string{"rules/in.toml"}, cfg.RuleFiles)
+	require.Equal(t, []string{"sub"}, cfg.Semantic.AdditionalWorkspaceFolders)
+}

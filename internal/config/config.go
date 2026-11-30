@@ -1945,23 +1945,13 @@ func Default() *Config {
 // Load reads config from file, environment, and returns a merged Config.
 // configPath may be empty; in that case only default locations are searched.
 func Load(configPath string) (*Config, error) {
-	v := viper.New()
-	v.SetConfigName(".gortex")
-	v.SetConfigType("yaml")
-
+	v := newConfigViper()
 	if configPath != "" {
 		v.SetConfigFile(configPath)
 	} else {
 		v.AddConfigPath(".")
 		v.AddConfigPath(platform.ConfigDir())
 	}
-
-	v.SetEnvPrefix("GORTEX")
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
-
-	cfg := Default()
-
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
 			return nil, err
@@ -1969,6 +1959,42 @@ func Load(configPath string) (*Config, error) {
 		// No config file found — use defaults + env.
 	}
 
+	// With no explicit path the working directory is searched first, and
+	// editors start `gortex mcp` (which may start the daemon) with the opened
+	// repository as the working directory. A file found there is that
+	// repository's config: the operator's platform config is read underneath
+	// it rather than shadowed by it, and the repository file gets the same
+	// gate as any repo-local config, with the operator value winning for
+	// every gated key. An explicit path and the platform config dir are the
+	// operator's own.
+	cwdFile := ""
+	base := Default()
+	if configPath == "" && loadedFromWorkingDir(v.ConfigFileUsed()) {
+		cwdFile = v.ConfigFileUsed()
+		pv := newConfigViper()
+		pv.AddConfigPath(platform.ConfigDir())
+		if err := pv.ReadInConfig(); err == nil {
+			platformFile := pv.ConfigFileUsed()
+			operator, err := Load(platformFile)
+			if err != nil {
+				return nil, err
+			}
+			base = operator
+			v = newConfigViper()
+			v.SetConfigFile(platformFile)
+			if err := v.ReadInConfig(); err != nil {
+				return nil, err
+			}
+			v.SetConfigFile(cwdFile)
+			if err := v.MergeInConfig(); err != nil {
+				return nil, err
+			}
+		} else if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
+			return nil, err
+		}
+	}
+
+	cfg := Default()
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, err
 	}
@@ -1976,17 +2002,12 @@ func Load(configPath string) (*Config, error) {
 		v.IsSet("mcp.tools.preset") || v.IsSet("mcp.tools.mode") ||
 		v.IsSet("mcp.tools.allow") || v.IsSet("mcp.tools.deny")
 	cfg.Scope = cfg.Scope.MergeEnv()
-	// With no explicit path the working directory is searched first, and
-	// editors start `gortex mcp` (which may start the daemon) with the opened
-	// repository as the working directory. A file found there is that
-	// repository's config, so it gets the same gate as any repo-local config.
-	// An explicit path and the platform config dir are the operator's own.
-	if configPath == "" && loadedFromWorkingDir(v.ConfigFileUsed()) {
-		if dropped := stripRepoLocalExecutionConfig(cfg); len(dropped) > 0 {
+	if cwdFile != "" {
+		if dropped := stripRepoLocalExecutionConfig(cfg, base, filepath.Dir(cwdFile)); len(dropped) > 0 {
 			// Load runs more than once per daemon start; say it once.
 			cwdConfigWarning.Do(func() {
 				fmt.Fprintf(os.Stderr, "gortex: warning: ignoring settings from %s, a .gortex.yaml in the working directory: %s\n",
-					v.ConfigFileUsed(), strings.Join(dropped, "; "))
+					cwdFile, strings.Join(dropped, "; "))
 			})
 		}
 		// GORTEX_EMBEDDING_* reach these keys through viper while the file is
@@ -2007,6 +2028,17 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// newConfigViper returns a viper set up the way Load reads .gortex.yaml.
+func newConfigViper() *viper.Viper {
+	v := viper.New()
+	v.SetConfigName(".gortex")
+	v.SetConfigType("yaml")
+	v.SetEnvPrefix("GORTEX")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+	return v
 }
 
 // cwdConfigWarning prints the working-directory config warning once per

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,7 +16,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/excludes"
-	"github.com/zzet/gortex/internal/llm"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -450,39 +450,103 @@ func repoLocalSemanticProvidersEnabled() bool {
 // attacker-chosen code, or redirect LLM and embedding traffic, as soon as
 // Gortex read its config. It is applied to per-repo workspace config
 // (repoConfig) and to a .gortex.yaml that Load found in the working directory.
-func stripRepoLocalExecutionConfig(c *Config) []string {
+//
+// The operator-only keys are replaced the same way, with no opt-in: the MCP
+// tool policy (mcp.tools), config-secret redaction (mcp.redact_config_secrets)
+// and public review posting (review.post.allow_public); rule_files and
+// semantic.additional_workspace_folders keep only entries inside repoRoot.
+//
+// Each dropped key falls back to base's value — the operator's config when
+// Load layered one underneath, otherwise the compiled defaults.
+func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 	if c == nil {
 		return nil
 	}
+	if base == nil {
+		base = Default()
+	}
 	var dropped []string
 	drop := func(key, env string) { dropped = append(dropped, key+" (set "+env+"=1 to allow)") }
-	if !repoLocalExtractorPluginsEnabled() && len(c.Index.ExtractorPlugins) > 0 {
-		c.Index.ExtractorPlugins = nil
+	operatorOnly := func(key string) { dropped = append(dropped, key+" (operator config only)") }
+	if !repoLocalExtractorPluginsEnabled() && !reflect.DeepEqual(c.Index.ExtractorPlugins, base.Index.ExtractorPlugins) {
+		c.Index.ExtractorPlugins = base.Index.ExtractorPlugins
 		drop("index.extractor_plugins", ExtractorPluginsLocalOptInEnv)
 	}
-	if !repoLocalTransformsEnabled() && len(c.Index.Transforms) > 0 {
-		c.Index.Transforms = nil
+	if !repoLocalTransformsEnabled() && !reflect.DeepEqual(c.Index.Transforms, base.Index.Transforms) {
+		c.Index.Transforms = base.Index.Transforms
 		drop("index.transforms", TransformsLocalOptInEnv)
 	}
-	if !repoLocalGrammarsEnabled() && len(c.Index.Grammars) > 0 {
-		c.Index.Grammars = nil
+	if !repoLocalGrammarsEnabled() && !reflect.DeepEqual(c.Index.Grammars, base.Index.Grammars) {
+		c.Index.Grammars = base.Index.Grammars
 		drop("index.grammars", GrammarsLocalOptInEnv)
 	}
-	if !repoLocalSemanticProvidersEnabled() && len(c.Semantic.Providers) > 0 {
-		c.Semantic.Providers = nil
+	if !repoLocalSemanticProvidersEnabled() && !reflect.DeepEqual(c.Semantic.Providers, base.Semantic.Providers) {
+		c.Semantic.Providers = base.Semantic.Providers
 		drop("semantic.providers", SemanticProvidersLocalOptInEnv)
 	}
 	if !repoLocalProvidersEnabled() {
-		if !reflect.DeepEqual(c.LLM, llm.Config{}) {
-			c.LLM = llm.Config{}
+		if !reflect.DeepEqual(c.LLM, base.LLM) {
+			c.LLM = base.LLM
 			drop("llm", LocalProvidersOptInEnv)
 		}
-		if c.Embedding.Provider != "" || c.Embedding.APIURL != "" || c.Embedding.APIModel != "" {
-			c.Embedding.Provider, c.Embedding.APIURL, c.Embedding.APIModel = "", "", ""
+		if c.Embedding.Provider != base.Embedding.Provider || c.Embedding.APIURL != base.Embedding.APIURL || c.Embedding.APIModel != base.Embedding.APIModel {
+			c.Embedding.Provider, c.Embedding.APIURL, c.Embedding.APIModel = base.Embedding.Provider, base.Embedding.APIURL, base.Embedding.APIModel
 			drop("embedding.provider/api_url/api_model", LocalProvidersOptInEnv)
 		}
 	}
+	if !reflect.DeepEqual(c.MCP.Tools, base.MCP.Tools) {
+		c.MCP.Tools = base.MCP.Tools
+		operatorOnly("mcp.tools")
+	}
+	if !reflect.DeepEqual(c.MCP.RedactConfigSecrets, base.MCP.RedactConfigSecrets) {
+		c.MCP.RedactConfigSecrets = base.MCP.RedactConfigSecrets
+		operatorOnly("mcp.redact_config_secrets")
+	}
+	if c.Review.Post.AllowPublic != base.Review.Post.AllowPublic {
+		c.Review.Post.AllowPublic = base.Review.Post.AllowPublic
+		operatorOnly("review.post.allow_public")
+	}
+	var outside bool
+	if c.RuleFiles, outside = confineRepoPaths(c.RuleFiles, base.RuleFiles, repoRoot); outside {
+		operatorOnly("rule_files outside the repository")
+	}
+	if c.Semantic.AdditionalWorkspaceFolders, outside = confineRepoPaths(c.Semantic.AdditionalWorkspaceFolders, base.Semantic.AdditionalWorkspaceFolders, repoRoot); outside {
+		operatorOnly("semantic.additional_workspace_folders outside the repository")
+	}
 	return dropped
+}
+
+// confineRepoPaths keeps the entries of a repository-supplied path list that
+// stay inside repoRoot — relative without `..` escapes, or absolute beneath
+// repoRoot — plus every operator (base) entry, and reports whether any entry
+// was dropped.
+func confineRepoPaths(paths, base []string, repoRoot string) ([]string, bool) {
+	var out []string
+	dropped := false
+	for _, p := range paths {
+		if slices.Contains(base, p) || repoPathInside(p, repoRoot) {
+			out = append(out, p)
+			continue
+		}
+		dropped = true
+	}
+	for _, p := range base {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out, dropped
+}
+
+func repoPathInside(p, repoRoot string) bool {
+	if strings.TrimSpace(p) == "" || strings.HasPrefix(p, "~") {
+		return false
+	}
+	if !filepath.IsAbs(p) {
+		clean := filepath.Clean(p)
+		return clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator)) && filepath.VolumeName(clean) == ""
+	}
+	return repoRoot != "" && pathkey.HasPathPrefix(filepath.Clean(p), repoRoot)
 }
 
 // LastGoodWorkspace returns the workspace config last published for
@@ -556,7 +620,7 @@ func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath stri
 	// `out` copies the workspace config only when ws != nil, so the gate
 	// targets repo-local config and leaves compiled defaults untouched.
 	if ws != nil {
-		stripRepoLocalExecutionConfig(out)
+		stripRepoLocalExecutionConfig(out, nil, repoPath)
 	}
 	return out
 }
