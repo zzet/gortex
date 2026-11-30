@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // gitConfigReadLimit bounds how much of one git config file is parsed.
@@ -216,15 +218,29 @@ var agentConfigFiles = [][]string{
 }
 
 // agentConfigTarget reports whether path — as spelled or symlink-resolved —
-// is agent or editor configuration that runs commands or adds tools: the
-// files in agentConfigFiles in any directory, and anything under a
-// .claude/hooks directory. Names compare case-insensitively.
-func agentConfigTarget(path string) (string, bool) {
+// is agent or editor configuration that runs commands or adds tools: a file in
+// agentConfigFiles, or anything under a .claude/hooks directory, sitting at a
+// project root. A project root is a repository or worktree root (it holds a
+// .git entry), the session's checkout (anchors), or a workspace / package root
+// (it holds a manifest such as go.mod or package.json) that is not inside a
+// test-fixture, example or template tree. Names compare case-insensitively.
+// Copies of such files in fixtures (testdata/.vscode/tasks.json) stay
+// writable: no tool loads them from there.
+func agentConfigTarget(path string, anchors ...string) (string, bool) {
 	clean := filepath.Clean(path)
 	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
-		parts := strings.FieldsFunc(c[len(filepath.VolumeName(c)):], func(r rune) bool { return r == '/' || r == filepath.Separator })
+		vol := filepath.VolumeName(c)
+		parts := strings.FieldsFunc(c[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator })
 		for _, pattern := range agentConfigFiles {
-			if matchesAgentConfig(parts, pattern) {
+			start, ok := matchAgentConfig(parts, pattern)
+			if !ok {
+				continue
+			}
+			dir := vol + string(filepath.Separator) + filepath.Join(parts[:start]...)
+			if !filepath.IsAbs(c) {
+				dir = filepath.Join(parts[:start]...)
+			}
+			if isAgentConfigRoot(dir, anchors) {
 				return c, true
 			}
 		}
@@ -232,20 +248,74 @@ func agentConfigTarget(path string) (string, bool) {
 	return "", false
 }
 
-func matchesAgentConfig(parts, pattern []string) bool {
-	// hooks directories match anywhere below them; files match as the leaf.
+// matchAgentConfig returns where pattern starts in parts: as the trailing
+// components for a file, or anywhere with something beneath it for a hooks
+// directory.
+func matchAgentConfig(parts, pattern []string) (int, bool) {
 	if pattern[len(pattern)-1] == "hooks" {
 		for i := 0; i+len(pattern) < len(parts); i++ {
 			if componentsEqualFold(parts[i:i+len(pattern)], pattern) {
-				return true
+				return i, true
 			}
 		}
-		return false
+		return 0, false
 	}
 	if len(parts) < len(pattern) {
+		return 0, false
+	}
+	start := len(parts) - len(pattern)
+	return start, componentsEqualFold(parts[start:], pattern)
+}
+
+// projectManifests mark a workspace or package root.
+var projectManifests = []string{
+	"go.mod", "go.work", "package.json", "pyproject.toml", "setup.py", "Cargo.toml", "pom.xml",
+	"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "Gemfile",
+	"composer.json", "mix.exs", "deno.json", "Package.swift", "pubspec.yaml", "project.json",
+}
+
+// fixtureDirs are trees whose files are data, not configuration a tool loads.
+var fixtureDirs = map[string]bool{
+	"testdata": true, "fixtures": true, "__fixtures__": true, "examples": true, "templates": true,
+}
+
+func isAgentConfigRoot(dir string, anchors []string) bool {
+	if isRepoOrAnchor(dir, anchors) {
+		return true
+	}
+	manifest := false
+	for _, name := range projectManifests {
+		if isRegularFile(filepath.Join(dir, name)) {
+			manifest = true
+			break
+		}
+	}
+	if !manifest {
 		return false
 	}
-	return componentsEqualFold(parts[len(parts)-len(pattern):], pattern)
+	// A manifest inside a fixture tree (below the enclosing repository or
+	// checkout) is test data.
+	for d := dir; ; d = filepath.Dir(d) {
+		if isRepoOrAnchor(d, anchors) {
+			return true
+		}
+		if fixtureDirs[strings.ToLower(filepath.Base(d))] {
+			return false
+		}
+		if parent := filepath.Dir(d); parent == d {
+			return true
+		}
+	}
+}
+
+func isRepoOrAnchor(dir string, anchors []string) bool {
+	for _, a := range anchors {
+		if a != "" && pathkey.EqualPaths(resolveNearestExistingAncestor(a), resolveNearestExistingAncestor(dir)) {
+			return true
+		}
+	}
+	_, err := os.Lstat(filepath.Join(dir, ".git"))
+	return err == nil
 }
 
 func componentsEqualFold(a, b []string) bool {

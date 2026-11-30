@@ -22,7 +22,7 @@ var errGitMetadataMutation = errors.New("agent sessions cannot modify Git metada
 // errAgentConfigMutation marks a mutation an agent session may not make
 // because its target is agent or editor configuration that runs commands or
 // registers tools.
-var errAgentConfigMutation = errors.New("agent sessions cannot modify agent or editor configuration that runs commands or adds tools")
+var errAgentConfigMutation = errors.New("agent or editor configuration is not writable from agent sessions")
 
 // guardGitMetadataMutation refuses an agent-session mutation (write, edit,
 // move, delete, rename, generated output) whose target resolves inside Git
@@ -43,10 +43,13 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 	// alone cannot find the .git file that names them.
 	anchors := []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root}
 	if gitPath, ok := gitMetadataTarget(path, anchors...); ok {
-		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory or a path its config names; change Git configuration, hooks and refs with git itself", errGitMetadataMutation, path, gitPath)
+		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory or a hooks/include path its config names. "+
+			"Gortex does not let agent sessions modify Git hooks or configuration; ask the user to make this change or use your editor's file tool, which asks the user",
+			errGitMetadataMutation, path, gitPath)
 	}
-	if cfgPath, ok := agentConfigTarget(path); ok {
-		return fmt.Errorf("%w: %q resolves to %q; edit it yourself", errAgentConfigMutation, path, cfgPath)
+	if cfgPath, ok := agentConfigTarget(path, anchors...); ok {
+		return fmt.Errorf("%w: Gortex does not write agent or editor configuration (%s) for agent sessions; "+
+			"ask the user, or use your editor's own file tool, which asks the user", errAgentConfigMutation, cfgPath)
 	}
 	return nil
 }

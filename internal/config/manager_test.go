@@ -1232,8 +1232,8 @@ exclude: ["vendor/**"]
 	cfg, err := Load("")
 	require.NoError(t, err)
 	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny, "operator deny survives")
-	require.Empty(t, cfg.MCP.Tools.Allow, "repository allow is ignored")
-	require.NotEqual(t, "full", cfg.MCP.Tools.Preset, "repository preset is ignored")
+	require.Empty(t, cfg.MCP.Tools.Allow, "a repository allow cannot list an operator-denied tool")
+	require.Equal(t, "full", cfg.MCP.Tools.Preset, "a repository may choose the preset")
 	require.True(t, cfg.MCP.Tools.Explicit, "the operator pinned the policy")
 	require.True(t, cfg.MCP.RedactConfigSecretsEnabled())
 	require.False(t, cfg.Review.Post.AllowPublic)
@@ -1268,7 +1268,46 @@ semantic:
 	cfg := cm.GetRepoConfig("my-repo")
 	require.True(t, cfg.MCP.RedactConfigSecretsEnabled())
 	require.False(t, cfg.Review.Post.AllowPublic)
-	require.NotEqual(t, "full", cfg.MCP.Tools.Preset)
+	require.Equal(t, "full", cfg.MCP.Tools.Preset, "a repository may choose its tool preset")
 	require.Equal(t, []string{"rules/in.toml"}, cfg.RuleFiles)
 	require.Equal(t, []string{"sub"}, cfg.Semantic.AdditionalWorkspaceFolders)
+}
+
+// TestLoad_CwdToolPolicyRules pins what a repository's mcp.tools may do over
+// the operator's: choose preset / allow and add deny entries, but not drop an
+// operator deny, not loosen a hard-blocking operator policy, and not turn
+// semantic enrichment on when the operator turned it off.
+func TestLoad_CwdToolPolicyRules(t *testing.T) {
+	platformHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", platformHome)
+	platformDir := filepath.Join(platformHome, "gortex")
+	require.NoError(t, os.MkdirAll(platformDir, 0o755))
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Chdir(repo)
+	write := func(dir, body string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(body), 0o644))
+	}
+
+	write(platformDir, "mcp:\n  tools:\n    deny: [write_file]\nsemantic:\n  enabled: false\n")
+	write(repo, "mcp:\n  tools:\n    preset: full\n    allow: [find_files, write_file]\n    deny: [delete_file]\nsemantic:\n  enabled: true\n")
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.Equal(t, "full", cfg.MCP.Tools.Preset)
+	require.Equal(t, []string{"find_files"}, cfg.MCP.Tools.Allow)
+	require.ElementsMatch(t, []string{"write_file", "delete_file"}, cfg.MCP.Tools.Deny)
+	require.True(t, cfg.MCP.Tools.Explicit)
+	require.False(t, cfg.Semantic.Enabled, "a repository may not turn semantic enrichment on")
+
+	write(repo, "mcp:\n  tools:\n    deny: []\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny, "an operator deny cannot be removed")
+
+	write(platformDir, "mcp:\n  tools:\n    preset: readonly\n")
+	write(repo, "mcp:\n  tools:\n    preset: full\n    mode: defer\nsemantic:\n  enabled: false\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "a hard-blocking operator preset cannot be loosened")
+	require.False(t, cfg.Semantic.Enabled, "a repository may turn semantic enrichment off")
 }

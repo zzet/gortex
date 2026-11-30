@@ -117,20 +117,26 @@ presence of one:
   control. A directory that looks like a Git directory (a `HEAD` file next to
   `objects/`, `refs/`, `config` or `commondir`) counts as one, so agent writes
   into a test fixture shaped like a bare repository are refused too.
-- **Paths the repository's git config names are Git metadata too.** The
-  `core.hooksPath` directory (husky's `.husky/_`, a tracked `.githooks/`) and
-  every `include.path` / `includeIf.*.path` file, read from the repository's
-  config and a worktree's `config.worktree` and followed through nested
-  includes, are refused for agent sessions like `.git` itself. Scripts those
-  hooks merely call (husky's `.husky/pre-commit`), like a `Makefile`, stay
-  writable and are yours to review.
+- **Paths the repository's git config names are Git metadata too.** Hook
+  scripts under the effective `core.hooksPath` (husky v8's `.husky`, a tracked
+  `.githooks/`, husky v9's generated `.husky/_`) and every `include.path` /
+  `includeIf.*.path` file, read from the repository's config and a worktree's
+  `config.worktree` and followed through nested includes, are refused for
+  agent sessions like `.git` itself. Scripts those hooks merely call — husky
+  v9's `.husky/pre-commit`, invoked from `.husky/_` — stay writable, like a
+  `Makefile`, and are yours to review. Only the repository's own config is
+  read: a `core.hooksPath` set in your global or system git config is not
+  consulted.
 - **Agent and editor configuration that runs commands or adds tools is not
   writable from the agent channel:** `.claude/settings.json`,
   `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
   `.cursor/mcp.json`, `.cursor/hooks.json`, `.vscode/tasks.json`,
   `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json` and
-  `.gortex/providers.json`, in any directory, any case, after symlinks are
-  resolved. Other files that influence what runs remain writable and are your
+  `.gortex/providers.json`, at a repository or worktree root, the session's
+  checkout, or a workspace / package root (a directory with `go.mod`,
+  `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
+  symlinks are resolved. Copies under `testdata/`, `fixtures/`, `examples/` or
+  `templates/` stay writable. Other files that influence what runs remain writable and are your
   responsibility to review like any agent-authored change: `.gortex.yaml`,
   `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
@@ -224,9 +230,12 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     `embedding.provider` / `api_url` / `api_model` — `GORTEX_ALLOW_LOCAL_PROVIDERS`
 
   These keys are operator-only and no variable re-enables them from a
-  repository's file: the MCP tool policy (`mcp.tools`),
-  `mcp.redact_config_secrets`, `review.post.allow_public`, and `rule_files` /
-  `semantic.additional_workspace_folders` entries outside the repository.
+  repository's file: `mcp.redact_config_secrets`, `review.post.allow_public`,
+  and `rule_files` / `semantic.additional_workspace_folders` entries outside the
+  repository. For `mcp.tools` a repository may choose the preset, mode and
+  allow list and add deny entries, but cannot remove your deny entries or
+  loosen a policy of yours that hard-blocks tools (`hide`); and it may turn
+  `semantic.enabled` off but not on.
 
   That includes a `.gortex.yaml` in the directory `gortex` starts in (editors
   start `gortex mcp`, and through it the daemon, in the opened repository), and
@@ -268,9 +277,15 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   `.pgpass`, `.htpasswd`, docker / kube / aws / vault / terraform config and
   state, cloud-credential JSON). Values under credential-named keys, URL
   passwords, a Kubernetes Secret's data, and values on the lines after a
-  credential key are replaced with `«redacted»`. From every other file,
-  high-precision credential shapes (private-key blocks, provider tokens such as
-  AWS, GitHub, GitLab, Slack, Stripe, npm, SendGrid, JWTs) are withheld. The
+  credential key are replaced with `«redacted»`; references (`${VAR}`,
+  `{{ … }}`), settings (`enabled`, `include`), paths and identifiers under such
+  keys stay readable. From every other file, only high-precision credential
+  shapes are withheld: private-key blocks, AWS access-key ids (not AWS's
+  `…EXAMPLE` documentation ids), GitHub, GitLab, Slack, Stripe live, npm,
+  SendGrid and OpenAI / Anthropic `sk-` keys. JWTs, Bearer / Basic header
+  values and Google API keys are withheld from config files and review
+  comments only. Such a hit in a source file does not block
+  `physical_evidence`; config-file redaction does. The
   values stored as search signatures for config-file symbols are redacted when
   indexed, so file summaries, usages and exports do not carry them either.
 - **What is not.** Redaction is pattern-based: a secret with no recognisable
@@ -278,7 +293,9 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   `allow_secrets: true` on `read_file` / `get_symbol_source` when you need the
   real value; `mcp.redact_config_secrets: false` in your operator config turns
   config redaction off. Review comment bodies posted to a forge go through the
-  same redactor before any request is sent.
+  same redactor before any request is sent. `review.post.allow_public` is read
+  only from your operator config (`~/.gortex/config.yaml`, the platform
+  `.gortex.yaml` or `--config`).
 
 ### Data at rest
 

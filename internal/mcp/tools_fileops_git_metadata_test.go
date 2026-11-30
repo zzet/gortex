@@ -534,6 +534,12 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".claude"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".claude", "settings.json"), []byte("{}\n"), 0o644))
+	// Package roots: their own agent config is loaded by tools run there.
+	for _, manifest := range []string{"pkg/package.json", "pkg/sub/go.mod", "testdata/fixtures/app/go.mod"} {
+		p := filepath.Join(root, filepath.FromSlash(manifest))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte("x\n"), 0o644))
+	}
 	require.NoError(t, os.Symlink(filepath.Join(root, ".claude", "settings.json"), filepath.Join(root, "settings-link.json")))
 	ctx := WithSessionCWD(context.Background(), root)
 	for _, path := range []string{
@@ -545,13 +551,16 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
 		txt, _ := singleTextContent(res)
 		require.True(t, res.IsError, "%s must be refused: %s", path, txt)
-		require.Contains(t, txt, "cannot modify agent or editor configuration")
+		require.Contains(t, txt, "does not write agent or editor configuration")
 	}
 	got, _ := os.ReadFile(filepath.Join(root, ".claude", "settings.json"))
 	require.Equal(t, "{}\n", string(got))
 	for _, path := range []string{
 		".gortex.yaml", ".vscode/settings.json", ".envrc", ".pre-commit-config.yaml", ".github/workflows/ci.yml",
 		"Makefile", "AGENTS.md", "CLAUDE.md", ".claude/skills/x/SKILL.md", ".claude/agents/reviewer.md", "docs/mcp.json",
+		// Copies in fixtures and non-root directories are data, not config a
+		// tool loads.
+		"testdata/.vscode/tasks.json", "testdata/fixtures/app/.mcp.json", "docs/examples/.claude/settings.json",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)
@@ -560,4 +569,29 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 	// The operator channel keeps working.
 	res := callFileTool(t, context.Background(), "write_file", srv.handleWriteFile, map[string]any{"path": ".mcp.json", "content": "{}\n"})
 	require.False(t, res.IsError)
+}
+
+// TestAgentWritesHuskyHooks: hook scripts in the effective core.hooksPath are
+// refused (husky v8 points it at .husky), while husky v9's user scripts in
+// .husky — called from the .husky/_ hooks — stay writable.
+func TestAgentWritesHuskyHooks(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	gitMetadataFixture(t, root)
+	ctx := WithSessionCWD(context.Background(), root)
+	write := func(path string) *mcplib.CallToolResult {
+		return callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "npx lint-staged\n"})
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n\thooksPath = .husky\n"), 0o644))
+	res := write(".husky/pre-commit")
+	txt, _ := singleTextContent(res)
+	require.True(t, res.IsError, "husky v8 hook must be refused: %s", txt)
+	require.Contains(t, txt, "Gortex does not let agent sessions modify Git hooks or configuration")
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n\thooksPath = .husky/_\n"), 0o644))
+	res = write(".husky/pre-commit")
+	txt, _ = singleTextContent(res)
+	require.False(t, res.IsError, "husky v9 user script stays writable: %s", txt)
+	require.True(t, write(".husky/_/pre-commit").IsError, "husky v9 generated hook is refused")
 }
