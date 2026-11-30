@@ -177,6 +177,7 @@ function callHook(envelope) {
       maxBuffer: 16 * 1024 * 1024,
       timeout: HOOK_TIMEOUT_MS,
       stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
     });
     const trimmed = String(out || "").trim();
     if (!trimmed) return {};
