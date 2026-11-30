@@ -289,3 +289,36 @@ func TestGuardRepoRootsKeepsDeliberateBroadRoot(t *testing.T) {
 	require.False(t, res.IsError, "%s", extractTextFromContent(t, res.Content))
 	require.Contains(t, srv.guardRepoRoots(context.Background()), realHome)
 }
+
+// The same holds when home is reached through a symlink (Fedora Silverblue
+// /home -> /var/home, an automount, a relocated home): the configured spelling
+// differs from the resolved one, but the operator opted in, so the root stays
+// and files inside it are served.
+func TestGuardRepoRootsKeepsDeliberateBroadRootBehindSymlink(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	base := t.TempDir()
+	realHome := filepath.Join(base, "var", "home", "u")
+	require.NoError(t, os.MkdirAll(realHome, 0o755))
+	if err := os.Symlink(filepath.Join(base, "var", "home"), filepath.Join(base, "home")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	home := filepath.Join(base, "home", "u")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	notes := filepath.Join(realHome, "notes.go")
+	require.NoError(t, os.WriteFile(notes, []byte("package notes\n"), 0o644))
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"path": home, "force": true}
+	res, err := srv.handleTrackRepository(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, "%s", extractTextFromContent(t, res.Content))
+
+	resolvedHome, err := filepath.EvalSymlinks(home)
+	require.NoError(t, err)
+	require.Contains(t, srv.guardRepoRoots(context.Background()), resolvedHome,
+		"a force-tracked home behind a symlink must stay in the boundary")
+	resolvedNotes, err := filepath.EvalSymlinks(notes)
+	require.NoError(t, err)
+	require.NoError(t, srv.guardResolvedPathWithinRepo(context.Background(), filepath.Join(home, "notes.go"), resolvedNotes))
+}

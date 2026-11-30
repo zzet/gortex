@@ -145,8 +145,9 @@ presence of one:
   to the boundary. That working directory is the one the client reports for
   the session (the stdio proxy stamps its host process's current directory on
   each call), not a value a tool argument can set. Tracked roots are resolved
-  again on every request, and one that has since become a symlink to `/` or
-  your home directory is dropped from the boundary. Agent sessions must not be
+  again on every request, and one that now resolves to `/`, a drive root or
+  your home directory is dropped from the boundary unless its config entry
+  carries the `allow_broad_root` opt-in. Agent sessions must not be
   able to write Git metadata either (including `.git/worktrees`, which the
   linked-worktree allowance trusts); see the Git metadata section.
   What remains: **an agent session can still track any other git repository

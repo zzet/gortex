@@ -178,7 +178,7 @@ type Server struct {
 	// filesystem root, a drive root or the home directory (bool); see
 	// isBroadGuardRoot.
 	broadGuardRoots sync.Map
-	// droppedGuardRoots remembers the configured roots already logged as
+	// droppedGuardRoots remembers the tracked roots already logged as
 	// dropped by guardRepoRootSet, so each is logged once.
 	droppedGuardRoots sync.Map
 	// scopeWorkspace / scopeProject default-scope every query at this

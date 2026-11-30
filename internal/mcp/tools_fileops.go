@@ -545,11 +545,21 @@ func (s *Server) guardRepoRoots(ctx context.Context) []string {
 }
 
 // guardRepoRootSet is guardRepoRoots plus whether any root was known at all.
-// A root dropped as broad (see isBroadGuardRoot) still counts as known, so a
-// boundary whose only root was swapped for a link to $HOME stays enforced
-// instead of falling back to "nothing to enforce".
+//
+// A tracked root that resolves to the filesystem root, a drive root or the
+// home directory (by identity) is dropped unless the operator opted in for it
+// (`allow_broad_root`, written by `gortex track --force`). Tracking refuses
+// such roots without that opt-in, so one that resolves there now was swapped
+// for a symlink after it was tracked. The decision rests on the opt-in, not
+// on the spelling: a home legitimately reached through a symlink (/home ->
+// /var/home, an automount) resolves to a different spelling too.
+//
+// A dropped root still counts as known, so a boundary whose only root was
+// swapped stays enforced instead of falling back to "nothing to enforce".
+// The single-repo indexer root and a routed view's checkout root are not
+// tracked entries and are not re-checked.
 func (s *Server) guardRepoRootSet(ctx context.Context) (roots []string, known bool) {
-	add := func(root string) {
+	add := func(root string, tracked bool) {
 		if root == "" {
 			return
 		}
@@ -559,12 +569,9 @@ func (s *Server) guardRepoRootSet(ctx context.Context) (roots []string, known bo
 			root = real
 		}
 		root = filepath.Clean(root)
-		// A root that only became / or $HOME through a symlink was swapped
-		// after it was tracked; a root deliberately tracked there (operator
-		// --force) is spelled that way and is kept.
-		if root != configured && s.isBroadGuardRoot(root) {
+		if tracked && s.isBroadGuardRoot(root) && !s.broadRootOptedIn(configured) {
 			if _, logged := s.droppedGuardRoots.LoadOrStore(configured, true); !logged && s.logger != nil {
-				s.logger.Warn("dropping a tracked root from the file-access boundary: it now resolves to a filesystem or home root",
+				s.logger.Warn("dropping a tracked root from the file-access boundary: it resolves to a filesystem or home root without an allow_broad_root opt-in",
 					zap.String("root", configured), zap.String("resolved", root))
 			}
 			return
@@ -574,23 +581,33 @@ func (s *Server) guardRepoRootSet(ctx context.Context) (roots []string, known bo
 	if s.multiIndexer != nil {
 		for _, prefix := range s.multiIndexer.RepoPrefixes() {
 			if root, ok := s.multiIndexer.RepoRoot(prefix); ok {
-				add(root)
+				add(root, true)
 			}
 		}
 	}
 	if s.indexer != nil {
-		add(s.indexer.RootPath())
+		add(s.indexer.RootPath(), false)
 	}
-	add(requestViewPathRoot(ctx).root)
+	add(requestViewPathRoot(ctx).root, false)
 	return roots, known
 }
 
+// broadRootOptedIn reports whether the global config entry for a tracked root
+// carries the operator's allow_broad_root opt-in. It is consulted only for a
+// root that already resolves to a broad location, so the config lookup stays
+// off the common request path.
+func (s *Server) broadRootOptedIn(root string) bool {
+	if s.configManager == nil {
+		return false
+	}
+	entry := s.configManager.Global().FindRepoByPath(root)
+	return entry != nil && entry.AllowBroadRoot
+}
+
 // isBroadGuardRoot reports whether a resolved guard root is the filesystem
-// root, a drive root or the home directory. Tracking refuses those without
-// an operator opt-in, but a tracked root is resolved again on every request,
-// so one later replaced by a symlink to / or $HOME would otherwise widen the
-// boundary to that whole tree. The verdict is cached per resolved spelling:
-// it depends only on that path's identity.
+// root, a drive root or the home directory, by spelling or identity. The
+// verdict is cached per resolved spelling: it depends only on that path's
+// identity.
 func (s *Server) isBroadGuardRoot(root string) bool {
 	if v, ok := s.broadGuardRoots.Load(root); ok {
 		return v.(bool)
