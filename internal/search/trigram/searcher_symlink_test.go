@@ -125,6 +125,14 @@ func TestSearcherRefusesDirectorySwappedOutOfRootAfterBuild(t *testing.T) {
 			}
 		}
 	}
+	// A refused file is skipped, not an unreadable one: the bounded scans
+	// must not report every search incomplete because of one swapped link.
+	if _, stats := GrepPathsBounded(ctx, root, paths, "needle", 0, 0); stats.Incomplete {
+		t.Fatalf("GrepPathsBounded reported a refused file as an incomplete search: %+v", stats)
+	}
+	if _, stats := GrepLiteralPathsBounded(ctx, root, paths, "needle", 0, 0, nil); stats.Incomplete {
+		t.Fatalf("GrepLiteralPathsBounded reported a refused file as an incomplete search: %+v", stats)
+	}
 	s.Update("pkg/x.go")
 	if got := s.Grep("needle", 0); len(got) != 0 {
 		t.Fatalf("Update re-indexed a file reached through an outward directory link: %+v", got)

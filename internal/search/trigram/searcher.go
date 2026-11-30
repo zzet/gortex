@@ -2,6 +2,7 @@ package trigram
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -236,10 +237,15 @@ func (s *Searcher) ApproxIndexBytes() int64 {
 func openConfined(confine *pathguard.Confiner, root, rel string) (*os.File, error) {
 	abs := filepath.Join(root, filepath.FromSlash(rel))
 	if confine.Escapes(abs) {
-		return nil, os.ErrPermission
+		return nil, errOutsideRoot
 	}
 	return os.Open(abs)
 }
+
+// errOutsideRoot is openConfined's refusal. A refused file is no longer part
+// of the repository's searchable content, so scans skip it without treating
+// the search as incomplete.
+var errOutsideRoot = errors.New("trigram: path resolves outside the searcher root")
 
 // Grep returns up to limit lines, across the indexed files, that
 // contain the literal query. The trigram index narrows the file set;

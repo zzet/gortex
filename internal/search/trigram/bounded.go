@@ -3,6 +3,7 @@ package trigram
 import (
 	"bufio"
 	"context"
+	"errors"
 	"math/bits"
 	"regexp"
 	"strings"
@@ -179,6 +180,9 @@ func grepPathsBoundedMatch(
 			break
 		}
 		f, err := openConfined(confine, root, rel)
+		if errors.Is(err, errOutsideRoot) {
+			continue
+		}
 		if err != nil {
 			stats.Incomplete = true
 			continue
@@ -259,6 +263,9 @@ func grepLiteralPathsBounded(
 			break
 		}
 		f, err := openConfined(confine, root, rel)
+		if errors.Is(err, errOutsideRoot) {
+			continue
+		}
 		if err != nil {
 			stats.Incomplete = true
 			continue
