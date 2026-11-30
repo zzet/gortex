@@ -196,3 +196,96 @@ func TestTrackRepositoryOwnWorkTreeExemption(t *testing.T) {
 	res = track(lua, nvim)
 	require.False(t, res.IsError, "an agent started inside ~/.config/nvim could not track it: %s", extractTextFromContent(t, res.Content))
 }
+
+// The guard roots are resolved at request time. A tracked root later replaced
+// by a symlink to the home directory (or the filesystem root) must not turn
+// the file-access boundary into that whole tree: such a resolved root is
+// dropped, and an ordinary root is kept.
+func TestGuardRepoRootsDropsRootResolvingToHome(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	base := t.TempDir()
+	home := filepath.Join(base, "home", "me")
+	require.NoError(t, os.MkdirAll(home, 0o755))
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	kept := filepath.Join(base, "kept")
+	gitInitWorktreeRepo(t, kept)
+	swapped := filepath.Join(base, "swapped")
+	gitInitWorktreeRepo(t, swapped)
+	for _, p := range []string{kept, swapped} {
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"path": p}
+		res, err := srv.handleTrackRepository(context.Background(), req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, "%s", extractTextFromContent(t, res.Content))
+	}
+
+	require.NoError(t, os.Rename(swapped, swapped+".moved"))
+	if err := os.Symlink(home, swapped); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	realHome, err := filepath.EvalSymlinks(home)
+	require.NoError(t, err)
+	realKept, err := filepath.EvalSymlinks(kept)
+	require.NoError(t, err)
+	roots := srv.guardRepoRoots(context.Background())
+	require.Contains(t, roots, realKept, "an ordinary tracked root stays in the boundary")
+	for _, r := range roots {
+		require.NotEqual(t, realHome, r, "a root resolving to $HOME must be dropped from the boundary: %v", roots)
+		require.NotEqual(t, string(filepath.Separator), r, "a root resolving to / must be dropped: %v", roots)
+	}
+}
+
+// When the only tracked root is the one swapped for a link to $HOME, the
+// boundary stays enforced: dropping it must not leave "no known roots", which
+// would mean nothing is enforced at all.
+func TestGuardRepoRootsSwappedOnlyRootStillEnforced(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	base := t.TempDir()
+	home := filepath.Join(base, "home", "me")
+	require.NoError(t, os.MkdirAll(home, 0o755))
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	secret := filepath.Join(home, ".gitconfig")
+	require.NoError(t, os.WriteFile(secret, []byte("[core]\n"), 0o600))
+
+	swapped := filepath.Join(base, "swapped")
+	gitInitWorktreeRepo(t, swapped)
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"path": swapped}
+	res, err := srv.handleTrackRepository(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, "%s", extractTextFromContent(t, res.Content))
+
+	require.NoError(t, os.Rename(swapped, swapped+".moved"))
+	if err := os.Symlink(home, swapped); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	realSecret, err := filepath.EvalSymlinks(secret)
+	require.NoError(t, err)
+	err = srv.guardResolvedPathWithinRepo(context.Background(), filepath.Join(swapped, ".gitconfig"), realSecret)
+	require.ErrorIs(t, err, errPathEscape, "a file under $HOME reached through a swapped root must be refused")
+}
+
+// A root the operator deliberately tracked at $HOME (gortex track --force) is
+// spelled that way, not reached through a swapped link, and stays in the
+// boundary.
+func TestGuardRepoRootsKeepsDeliberateBroadRoot(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	home := filepath.Join(t.TempDir(), "me")
+	require.NoError(t, os.MkdirAll(home, 0o755))
+	realHome, err := filepath.EvalSymlinks(home)
+	require.NoError(t, err)
+	t.Setenv("HOME", realHome)
+	t.Setenv("USERPROFILE", realHome)
+	require.NoError(t, os.WriteFile(filepath.Join(realHome, "notes.go"), []byte("package notes\n"), 0o644))
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"path": realHome, "force": true}
+	res, err := srv.handleTrackRepository(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, "%s", extractTextFromContent(t, res.Content))
+	require.Contains(t, srv.guardRepoRoots(context.Background()), realHome)
+}
