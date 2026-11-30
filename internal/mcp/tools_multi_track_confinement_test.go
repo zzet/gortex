@@ -1,0 +1,99 @@
+package mcp
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+)
+
+// The tracked-root set is the file-path confinement boundary for every tool,
+// so an agent session may only extend it by a git repository root: never
+// $HOME, an ancestor of it, or a non-repository directory such as a dotfile
+// or config tree. The operator CLI keeps the wider policy.
+func TestTrackRepositoryAgentSessionRootPolicy(t *testing.T) {
+	srv, mi := newWorktreeMCPServer(t)
+
+	base := t.TempDir()
+	// A home ancestor that is itself a git work-tree root, so only the
+	// home-ancestry rule can refuse it.
+	users := filepath.Join(base, "users")
+	gitInitWorktreeRepo(t, users)
+	home := filepath.Join(users, "me")
+	require.NoError(t, os.MkdirAll(home, 0o755))
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	dotfiles := filepath.Join(base, "dotconfig")
+	require.NoError(t, os.MkdirAll(dotfiles, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dotfiles, "settings.go"),
+		[]byte("package settings\n"), 0o644))
+
+	repo := filepath.Join(base, "repo")
+	gitInitWorktreeRepo(t, repo)
+
+	agent := WithSessionCWD(context.Background(), repo)
+	track := func(ctx context.Context, args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = args
+		res, err := srv.handleTrackRepository(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		return res
+	}
+
+	t.Run("home ancestor refused", func(t *testing.T) {
+		res := track(agent, map[string]any{"path": users})
+		require.True(t, res.IsError, "an agent session tracked an ancestor of $HOME: %s",
+			extractTextFromContent(t, res.Content))
+		require.Contains(t, extractTextFromContent(t, res.Content), "home directory")
+	})
+
+	t.Run("non-git directory refused", func(t *testing.T) {
+		res := track(agent, map[string]any{"path": dotfiles})
+		text := extractTextFromContent(t, res.Content)
+		require.True(t, res.IsError, "an agent session tracked a non-repository directory: %s", text)
+		require.Contains(t, text, "git repository root")
+		require.Contains(t, text, "gortex track")
+	})
+
+	t.Run("subdirectory of a repository refused", func(t *testing.T) {
+		sub := filepath.Join(repo, "pkg")
+		require.NoError(t, os.MkdirAll(sub, 0o755))
+		res := track(agent, map[string]any{"path": sub})
+		require.True(t, res.IsError, "an agent session tracked a directory that is not a work-tree root: %s",
+			extractTextFromContent(t, res.Content))
+	})
+
+	t.Run("force refused", func(t *testing.T) {
+		res := track(agent, map[string]any{"path": repo, "force": true})
+		require.True(t, res.IsError, "an agent session used force: %s", extractTextFromContent(t, res.Content))
+		require.Contains(t, extractTextFromContent(t, res.Content), "force is not available")
+	})
+
+	require.Empty(t, mi.AllMetadata(), "no refused call may register a repository")
+
+	t.Run("git repository root accepted", func(t *testing.T) {
+		res := track(agent, map[string]any{"path": repo})
+		require.False(t, res.IsError, "an agent session could not track a git repository root: %s",
+			extractTextFromContent(t, res.Content))
+		require.Len(t, mi.AllMetadata(), 1)
+	})
+
+	// A root the operator already tracks adds nothing to the boundary, so an
+	// agent re-tracking it (the repair for a failed configured load) is not
+	// refused for lacking .git. The operator channel has no git-root rule.
+	t.Run("operator-tracked non-git root re-track allowed", func(t *testing.T) {
+		res := track(context.Background(), map[string]any{"path": dotfiles})
+		require.False(t, res.IsError, "the operator channel must keep tracking non-git roots: %s",
+			extractTextFromContent(t, res.Content))
+		res = track(agent, map[string]any{"path": dotfiles})
+		require.False(t, res.IsError, "re-tracking an already tracked root was refused: %s",
+			extractTextFromContent(t, res.Content))
+		require.Len(t, mi.AllMetadata(), 2)
+	})
+}
