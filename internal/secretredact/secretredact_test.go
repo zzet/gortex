@@ -214,3 +214,21 @@ func TestValuesSourcePrecision(t *testing.T) {
 		t.Errorf("bearer matched across lines: %q", out)
 	}
 }
+
+func TestLooksLikeServiceAccountJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name, in string
+		want     bool
+	}{
+		{"private key member", `{"private_key": "x"}`, true},
+		{"type with space", `{"type": "service_account"}`, true},
+		{"type compact", `{"type":"service_account"}`, true},
+		{"two spaces not matched", `{"type":  "service_account"}`, false},
+		{"other type", `{"type": "authorized_user"}`, false},
+		{"plain text", `service_account`, false},
+	} {
+		if got := LooksLikeServiceAccountJSON(tc.in); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
