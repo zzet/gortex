@@ -478,14 +478,8 @@ func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) err
 // user's credentials) to whatever server it names. A repository that itself
 // lives on a share keeps working, since its own paths are under its root.
 func refuseUnrootedNetworkPath(roots []string, absPath string) error {
-	if len(roots) == 0 || !pathguard.IsNetworkOrDevicePath(absPath) {
+	if len(roots) == 0 || !pathguard.NetworkPathOutsideRoots(absPath, roots) {
 		return nil
-	}
-	clean := filepath.Clean(absPath)
-	for _, root := range roots {
-		if pathContainedIn(clean, root) {
-			return nil
-		}
 	}
 	return fmt.Errorf("%w: %q is a network or device path outside every indexed repository root", errPathEscape, absPath)
 }

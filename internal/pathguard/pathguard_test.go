@@ -149,3 +149,50 @@ func TestSymlinkEscapesUnderSymlinkedRoot(t *testing.T) {
 		t.Fatal("an in-repo link under a symlinked root must not be treated as an escape")
 	}
 }
+
+// TestResolutionFailureFallsBackForPlainPaths covers volumes on which link
+// resolution fails for ordinary existing paths. A path with no link below the
+// root is then judged by its spelling, so the repository keeps working, while
+// an actual link that cannot be resolved still fails closed.
+func TestResolutionFailureFallsBackForPlainPaths(t *testing.T) {
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(root, "pkg", "plain.go")
+	if err := os.WriteFile(plain, []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escaping := filepath.Join(root, "escaping.go")
+	mustSymlink(t, filepath.Join(outside, "secret.txt"), escaping)
+	mustSymlink(t, outside, filepath.Join(root, "outdir"))
+	underOutDir := filepath.Join(root, "outdir", "secret.txt")
+
+	prev := resolveLinks
+	resolveLinks = func(string) (string, error) { return "", os.ErrInvalid }
+	t.Cleanup(func() { resolveLinks = prev })
+
+	cases := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{"a plain file is judged by its spelling", plain, false},
+		{"a link that cannot be resolved fails closed", escaping, true},
+		{"a file under a link that cannot be resolved fails closed", underOutDir, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RealPathEscapes(tc.path, root); got != tc.want {
+				t.Fatalf("RealPathEscapes(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+			if got := NewConfiner(root).Escapes(tc.path); got != tc.want {
+				t.Fatalf("Confiner.Escapes(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}
