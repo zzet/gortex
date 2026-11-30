@@ -420,6 +420,11 @@ type Server struct {
 	// mutationRouteWaitEntered observes a real pending source-mutation route
 	// after selection and before polling. Nil outside deterministic tests.
 	mutationRouteWaitEntered func(context.Context)
+	// viewRouteGatePassed runs after materializeRequestView's readiness gate
+	// passes and before MaterializeCheckout reads the route again, with the
+	// checkout id. A writer that moves the route inside that window is a race
+	// no outside caller can hold open. Nil outside deterministic tests.
+	viewRouteGatePassed func(ctx context.Context, checkoutID string)
 	// releaseDispatchSlot replaces daemon.MoveMCPDispatchToSlowLane in tests.
 	releaseDispatchSlot func(context.Context, <-chan struct{}) bool
 

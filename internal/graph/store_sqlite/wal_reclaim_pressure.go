@@ -209,7 +209,7 @@ func (s *Store) reclaimWALPressureResetOnce(ctx context.Context, ckptDB *sql.DB,
 			return demand
 		}
 	}
-	if s.bulkConn != nil && !res.leaseOverride {
+	if s.bulkConn != nil && !res.pinnedWriterAllowed() {
 		res.outcome, res.reason = walReclaimSkipped, "bulk_writer"
 		return errWALCheckpointDeferredBulk
 	}
@@ -249,7 +249,7 @@ func (s *Store) reclaimWALPressureResetOnce(ctx context.Context, ckptDB *sql.DB,
 		}
 		adaptiveCopy = true
 	}
-	if _, err := writer.passive(hctx, ctx, ckptDB, copyCredit, res.leaseOverride); err != nil && !errors.Is(err, errSQLiteCheckpointIncomplete) {
+	if _, err := writer.passive(hctx, ctx, ckptDB, copyCredit, res.pinnedWriterAllowed()); err != nil && !errors.Is(err, errSQLiteCheckpointIncomplete) {
 		res.reason = fmt.Sprintf("pressure_backfill error=%v", err)
 		s.walCopy.pressureGiveUps.Add(1)
 		return fmt.Errorf("%w: %w", errWALPressureHold, err)

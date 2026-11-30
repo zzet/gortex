@@ -253,6 +253,8 @@ func TestPerformanceWALGrowsWithoutResetUnderReaderChurn(t *testing.T) {
 // It replaced a contract under which the reclaim held the writer up to 2 s
 // at every urgent attempt and the log never outgrew journal_size_limit.
 func TestPerformanceWALReclaimBoundsWALUnderReaderChurn(t *testing.T) {
+	// Pins the reclaim alone under reader churn: with the background write bound on, its writers would wait at the gate and the bound would do the resets.
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "16")
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_CEILING_MB", "12")
 	prevFloor := walReclaimCeilingFloor
@@ -308,6 +310,8 @@ func avgPause(st WALReclaimStats) time.Duration {
 // own transactions), so the log stays near the ceiling while the window stays
 // open and keeps writing.
 func TestPerformanceWALReclaimRunsInsideALongBulkWindowOverTheCeiling(t *testing.T) {
+	// Pins the over-ceiling lease override: with the background write bound on, the window's writer waits at the bound and the log never reaches the ceiling.
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "8")
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_CEILING_MB", "48")
 	prevFloor, prevSpacing := walReclaimCeilingFloor, walReclaimLeaseOverrideSpacing
@@ -470,6 +474,8 @@ activationLoop:
 // the reclaim waited for older readers: writes waited up to 2 s, and the log
 // stayed within three times the threshold.
 func TestPerformanceWALReclaimResetsUnderLongOverlappingReadersAndBurstyWrites(t *testing.T) {
+	// Pins the reclaim alone against bursty writers: with the background write bound on, its writers would wait at the gate for the reset.
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "16")
 	// A production-like cadence (the daemon polls every 5 s).
 	setWALReclaimCadence(t, time.Second, time.Second, 4*time.Second)

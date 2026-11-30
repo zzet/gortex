@@ -30,8 +30,9 @@ import (
 // view to the request themselves rather than letting the middleware select
 // one: the shape they pin (a routed checkout whose route withdrew its
 // working-tree layer between materializeRequestView's readiness check and
-// MaterializeCheckout's own route read) exists only for the width of that
-// race, and there is no seam to hold it open from outside.
+// MaterializeCheckout's own route read) is one that selection now refuses
+// (view_route_withdrawn_test.go), so the byte lane's own refusal can only be
+// reached by a view bound directly.
 
 const coherenceWorkingCopyMarker = "zephyr-working-copy-marker"
 

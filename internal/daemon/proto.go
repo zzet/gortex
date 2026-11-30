@@ -635,6 +635,14 @@ type WALReclaimStatus struct {
 	CancelledOther        int64  `json:"cancelled_other"`
 	ObservedPeakWALBytes  *int64 `json:"observed_peak_wal_bytes"`
 	WALPeakObserved       bool   `json:"wal_peak_observed"`
+	// Background write bound: writers that waited at the write gate for a
+	// reset, bound attempts that reset the log, episodes that missed, how
+	// long each writer waited, and the bound itself (0: off).
+	BoundParks    int64                      `json:"bound_parks"`
+	BoundResets   int64                      `json:"bound_resets"`
+	BoundMisses   int64                      `json:"bound_misses"`
+	BoundParkWait WALDurationHistogramStatus `json:"bound_park_wait"`
+	BoundBytes    int64                      `json:"bound_bytes"`
 
 	ThresholdBytes int64 `json:"threshold_bytes"`
 	Attempts       int64 `json:"attempts"`
