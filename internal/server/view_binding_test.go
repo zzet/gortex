@@ -294,17 +294,17 @@ func TestCWDBoundCallerIsToldTheBaseCorpusAnswered(t *testing.T) {
 	}
 }
 
-// TestTheCWDQueryFallbackIsHonoredToo: a browser or curl client that cannot
-// set headers names its checkout with ?cwd=, exactly as the tool front door
-// accepts it in the body.
-func TestTheCWDQueryFallbackIsHonoredToo(t *testing.T) {
+// TestTheCWDQueryParameterIsIgnored: the workspace boundary comes from the
+// X-Gortex-Cwd header only. A ?cwd= query would let any page that can make the
+// browser issue a GET (an <img>, a link) point the server at a path and set
+// off checkout discovery for it; a header needs a script the browser guards
+// already refuse.
+func TestTheCWDQueryParameterIsIgnored(t *testing.T) {
 	leases := graphview.NewLeaseManager()
 	h := viewBindingHandler(t, seededGraph(t), leases)
 	body := getJSON(t, h, "/v1/stats?cwd=/work/checkout", nil)
-	view, ok := body["view"].(map[string]any)
-	require.True(t, ok, "the ?cwd= fallback produced no rider: %v", body)
-	require.Equal(t, "worktree:path:/work/checkout", view["requested_view"])
-	require.Equal(t, false, view["exact"])
+	_, present := body["view"]
+	require.False(t, present, "a ?cwd= query named a view: %v", body)
 }
 
 // TestAnUnboundReadStaysByteIdentical: a caller that names no view asked for
