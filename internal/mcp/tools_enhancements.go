@@ -2887,7 +2887,7 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 		ordered := slices.Sorted(maps.Keys(grouped))
 		for _, path := range ordered {
 			edits := grouped[path]
-			content, readErr := os.ReadFile(path)
+			content, readErr := s.readFileWithinRepo(ctx, path)
 			if readErr != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("could not read %s: %v", edits[0].FilePath, readErr)), nil
 			}
@@ -5210,6 +5210,9 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	if root == "" {
 		return mcp.NewToolResultError("could not determine repo root — pass 'root' argument"), nil
 	}
+	if err := s.guardSymlinkWithinRepo(ctx, root); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	var files []string
 	if filesArg := req.GetString("files", ""); filesArg != "" {
@@ -5222,6 +5225,7 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	} else {
 		files = audit.DiscoverConfigFiles(root)
 	}
+	files = s.auditFilesWithinRepo(ctx, root, files)
 
 	if len(files) == 0 {
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -5256,6 +5260,27 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	}
 
 	return s.respondJSONOrTOON(ctx, req, report)
+}
+
+// auditFilesWithinRepo resolves the agent-config files an audit will read
+// (relative to root, or absolute) and keeps only those whose real location is
+// inside an indexed repository root. The audit echoes tokens and lines from
+// each file, so a caller-named path outside the roots, or a config file that is
+// a link pointing out of the repository, is left out rather than read.
+func (s *Server) auditFilesWithinRepo(ctx context.Context, root string, files []string) []string {
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		abs := f
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(root, f)
+		}
+		abs = filepath.Clean(abs)
+		if s.guardSymlinkWithinRepo(ctx, abs) != nil {
+			continue
+		}
+		out = append(out, abs)
+	}
+	return out
 }
 
 // coverageByID batch-loads the coverage sidecar off the base store.

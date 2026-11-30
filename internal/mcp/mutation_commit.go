@@ -934,6 +934,11 @@ func (s *Server) commitFileMutation(
 		record.markNotApplied(err)
 		return record, err
 	}
+	if err := s.guardMutationWithinRepo(ctx, absPath, remove); err != nil {
+		err = fmt.Errorf("%w: %w", errMutationNotApplied, err)
+		record.markNotApplied(err)
+		return record, err
+	}
 	// UTF-16 sources refuse every write (#846): the indexer decodes them for
 	// extraction, so their symbols are discoverable and every tool that
 	// writes from graph positions — present or future — funnels here.

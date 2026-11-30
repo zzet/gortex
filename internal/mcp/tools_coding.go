@@ -3116,7 +3116,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// patch operate on the same byte snapshot so a concurrent
 	// writer cannot wedge a diff between the SHA we accept and the
 	// content we splice into.
-	content, err := os.ReadFile(absPath)
+	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}

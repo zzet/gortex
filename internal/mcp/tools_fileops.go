@@ -465,6 +465,21 @@ func pathContainedIn(abs, root string) bool {
 // target, or a control client with no known roots, is left to the normal read
 // path — there is nothing to leak.
 func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) error {
+	return s.guardResolvedPathWithinRepo(ctx, absPath, guardRealPath(absPath))
+}
+
+// symlinkGuardForRequest is guardSymlinkWithinRepo for a caller that checks
+// many paths in one request (a structural search over every indexed file): the
+// root set is resolved once instead of once per path.
+func (s *Server) symlinkGuardForRequest(ctx context.Context) func(absPath string) error {
+	roots := s.guardRepoRoots(ctx)
+	return func(absPath string) error {
+		return s.guardResolvedPathWithinRoots(ctx, roots, absPath, guardRealPath(absPath))
+	}
+}
+
+// guardRealPath is the real location the confinement guards compare.
+func guardRealPath(absPath string) string {
 	real, err := pathguard.EvalLinks(absPath)
 	if err != nil {
 		// Not-yet-created file (or broken symlink): EvalLinks can't resolve
@@ -472,10 +487,10 @@ func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) err
 		// trailing components. This keeps a brand-new file under a symlinked
 		// root (e.g. macOS /var -> /private/var, or a symlinked checkout) inside
 		// the root, while an out-of-repo target still resolves outside and is
-		// refused below.
+		// refused.
 		real = resolveNearestExistingAncestor(absPath)
 	}
-	return s.guardResolvedPathWithinRepo(ctx, absPath, real)
+	return real
 }
 
 // readFileWithinRepo is the disk read for a path resolved from the graph
@@ -492,13 +507,31 @@ func (s *Server) readFileWithinRepo(ctx context.Context, absPath string) ([]byte
 	return os.ReadFile(absPath)
 }
 
+// guardMutationWithinRepo refuses a source write whose real destination is
+// outside every indexed repository root. Graph-resolved paths are only joined
+// onto a root, so a file or directory replaced by a link pointing out of the
+// repository after indexing would otherwise let a write land outside it. A
+// removal deletes the final link itself rather than its target, so only its
+// parent directory has to stay inside.
+func (s *Server) guardMutationWithinRepo(ctx context.Context, absPath string, remove bool) error {
+	if remove {
+		return s.guardSymlinkWithinRepo(ctx, filepath.Dir(absPath))
+	}
+	return s.guardSymlinkWithinRepo(ctx, absPath)
+}
+
 // guardResolvedPathWithinRepo validates the resolved target that was actually
 // observed, not a fresh resolution of the caller's path. Physical reads use
 // this to bind repository confinement to the file handle whose bytes were
 // hashed, even if a symlink is retargeted out of the repo and restored before
 // the request returns.
 func (s *Server) guardResolvedPathWithinRepo(ctx context.Context, requestedPath, resolvedPath string) error {
-	roots := s.guardRepoRoots(ctx)
+	return s.guardResolvedPathWithinRoots(ctx, s.guardRepoRoots(ctx), requestedPath, resolvedPath)
+}
+
+// guardResolvedPathWithinRoots is guardResolvedPathWithinRepo against an
+// already-resolved guardRepoRoots set.
+func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []string, requestedPath, resolvedPath string) error {
 	if len(roots) == 0 {
 		return nil // no known roots (control client / unindexed) — nothing to enforce
 	}
@@ -973,7 +1006,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 		return s.respondJSONOrTOON(ctx, req, replay)
 	}
 
-	content, err := os.ReadFile(absPath)
+	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}

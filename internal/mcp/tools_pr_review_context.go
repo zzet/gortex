@@ -437,7 +437,7 @@ func (s *Server) buildConfigAuditSection(ctx context.Context, repoRoot string) *
 	if root == "" {
 		return nil
 	}
-	files := audit.DiscoverConfigFiles(root)
+	files := s.auditFilesWithinRepo(ctx, root, audit.DiscoverConfigFiles(root))
 	if len(files) == 0 {
 		return &audit.Report{Root: root, FilesScanned: 0}
 	}

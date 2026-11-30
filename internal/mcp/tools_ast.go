@@ -149,7 +149,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	// The engine re-reads every target from disk; confine each read to the
 	// indexed roots so a file swapped for a link out of the repository after
 	// indexing is skipped rather than parsed and echoed back in matches.
-	confine := func(absPath string) error { return s.guardSymlinkWithinRepo(ctx, absPath) }
+	confine := s.symlinkGuardForRequest(ctx)
 	// File nodes are a fraction of the node table; iterating the
 	// KindFile bucket via NodesByKind lets the backend stream only
 	// those rows instead of materialising the full table over cgo.

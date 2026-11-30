@@ -239,7 +239,7 @@ func (s *Server) handleResourceAudit(ctx context.Context, req mcp.ReadResourceRe
 		})
 	}
 
-	files := audit.DiscoverConfigFiles(root)
+	files := s.auditFilesWithinRepo(ctx, root, audit.DiscoverConfigFiles(root))
 	if len(files) == 0 {
 		return jsonResource(req.Params.URI, map[string]any{
 			"files_scanned": 0,
