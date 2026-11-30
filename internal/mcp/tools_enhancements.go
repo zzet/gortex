@@ -5237,7 +5237,7 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	// The audit scans config files on disk against the indexed corpus, so its
 	// stale-ref verdicts are computed over the base corpus even when the
 	// request carries an overlay or a routed view, and say so under one.
-	report := audit.Audit(s.graph, root, files)
+	report := audit.AuditConfined(s.graph, root, files, s.auditMayStat(ctx))
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph)
 
 	if isCompact(req) {
@@ -5281,6 +5281,14 @@ func (s *Server) auditFilesWithinRepo(ctx context.Context, root string, files []
 		out = append(out, abs)
 	}
 	return out
+}
+
+// auditMayStat limits the audit's dead-path check to cited paths inside the
+// indexed roots, so a config file cannot be used to probe whether arbitrary
+// paths exist; the rest are reported as unchecked.
+func (s *Server) auditMayStat(ctx context.Context) func(abs string) bool {
+	guard := s.symlinkGuardForRequest(ctx)
+	return func(abs string) bool { return guard(abs) == nil }
 }
 
 // coverageByID batch-loads the coverage sidecar off the base store.

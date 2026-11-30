@@ -897,6 +897,12 @@ func (s *Server) commitFileMutation(
 		ops := s.batchDurability()
 		switch operation.kind {
 		case batchForwardWrite:
+			// Planning confined this path; re-check at the write so a link
+			// swapped in between cannot carry the forward write outside. A
+			// refusal here is a failed write the batch already rolls back.
+			if err := s.guardMutationWithinRepo(ctx, absPath, false); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			writer := ops.writeFile
 			if s.batchWriteOverride != nil {
 				writer = s.batchWriteOverride

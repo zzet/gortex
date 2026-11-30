@@ -441,7 +441,7 @@ func (s *Server) buildConfigAuditSection(ctx context.Context, repoRoot string) *
 	if len(files) == 0 {
 		return &audit.Report{Root: root, FilesScanned: 0}
 	}
-	return audit.Audit(s.readerFor(ctx), root, files)
+	return audit.AuditConfined(s.readerFor(ctx), root, files, s.auditMayStat(ctx))
 }
 
 // buildPRReviewSimulation runs the optional simulation section. It is gated

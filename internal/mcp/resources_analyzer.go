@@ -248,7 +248,7 @@ func (s *Server) handleResourceAudit(ctx context.Context, req mcp.ReadResourceRe
 		})
 	}
 
-	return jsonResource(req.Params.URI, audit.Audit(s.readerFor(ctx), root, files))
+	return jsonResource(req.Params.URI, audit.AuditConfined(s.readerFor(ctx), root, files, s.auditMayStat(ctx)))
 }
 
 func (s *Server) handleResourceQuestions(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {

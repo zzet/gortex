@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -202,6 +203,27 @@ func TestGraphReadHandlersRefuseFileSwappedForOutsideSymlink(t *testing.T) {
 	editApply := func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
 		return callHandler(t, f.srv.handleEditSymbol, map[string]any{"id": f.id, "old_source": "return", "new_source": "return /*x*/"})
 	}
+	searchText := func(regexp bool) func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
+		return func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
+			// A prefix of the canary, so the echoed query cannot itself
+			// contain the full marker.
+			query := "GortexSwap"
+			if regexp {
+				query = "GortexSwap.*"
+			}
+			return callTool(t, f.srv, "search_text", map[string]any{"query": query, "regexp": regexp})
+		}
+	}
+	noTextMatch := func(t *testing.T, _ swapFixture, res *mcplib.CallToolResult) {
+		require.False(t, res.IsError, toolText(res))
+		require.Contains(t, toolText(res), `"count":0`, "no line of the linked file is served")
+	}
+	searchSymbolsCanary := func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
+		return callTool(t, f.srv, "search_symbols", map[string]any{"query": swapCanary, "format": "json"})
+	}
+	noContentMatch := func(t *testing.T, _ swapFixture, res *mcplib.CallToolResult) {
+		require.NotContains(t, toolText(res), `"content_matches":[{`, "no line of the linked file is served")
+	}
 	cases := []struct {
 		name    string
 		dirLink bool
@@ -248,6 +270,12 @@ func TestGraphReadHandlersRefuseFileSwappedForOutsideSymlink(t *testing.T) {
 		{name: "scaffold_dry_run", run: func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
 			return callHandler(t, f.srv.handleScaffold, map[string]any{"id": f.id, "new_name": "Greet", "dry_run": true})
 		}, check: refused},
+		{name: "search_text_literal", run: searchText(false), check: noTextMatch},
+		{name: "search_text_literal_dir_link", dirLink: true, run: searchText(false), check: noTextMatch},
+		{name: "search_text_regexp", run: searchText(true), check: noTextMatch},
+		{name: "search_text_regexp_dir_link", dirLink: true, run: searchText(true), check: noTextMatch},
+		{name: "search_symbols_content_fallback", run: searchSymbolsCanary, check: noContentMatch},
+		{name: "search_symbols_content_fallback_dir_link", dirLink: true, run: searchSymbolsCanary, check: noContentMatch},
 		// get_editing_context refuses a linked file before its compressed
 		// whole-file read is reached; pinned so that stays true.
 		{name: "get_editing_context_compress_bodies", run: func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
@@ -341,6 +369,24 @@ func TestAuditAgentConfigConfinesFiles(t *testing.T) {
 	root := callHandler(t, srv.handleAuditAgentConfig, map[string]any{"root": filepath.Dir(outside), "files": "notes.md"})
 	require.NotContains(t, toolText(root), swapCanary)
 	requireOutsideRefusal(t, root)
+
+	// A config file inside the repo citing paths: only those inside the roots
+	// are checked for existence; an outside one is reported as unchecked
+	// rather than answering whether it exists.
+	outsideCited := filepath.Join(filepath.Dir(outside), "absent.go")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "AGENTS.md"),
+		[]byte("See `"+outsideCited+"` and `missing/inrepo.go`.\n"), 0o644))
+	cited := callHandler(t, srv.handleAuditAgentConfig, map[string]any{"files": "AGENTS.md", "format": "json"})
+	require.False(t, cited.IsError, toolText(cited))
+	var report struct {
+		DeadPaths      []struct{ Path string } `json:"dead_paths"`
+		UncheckedPaths []struct{ Path string } `json:"unchecked_paths"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolText(cited)), &report))
+	require.Len(t, report.DeadPaths, 1, toolText(cited))
+	require.Equal(t, "missing/inrepo.go", report.DeadPaths[0].Path)
+	require.Len(t, report.UncheckedPaths, 1, toolText(cited))
+	require.Equal(t, outsideCited, report.UncheckedPaths[0].Path)
 }
 
 // TestGraphReadHandlersStillFollowInRepoSymlink pins the other half: an
