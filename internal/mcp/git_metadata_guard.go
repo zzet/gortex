@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -153,21 +154,52 @@ func underGitDirectory(p string) bool {
 // refs/ (or commondir); accepting any one of them keeps a Git directory from
 // being assembled one agent write at a time.
 func isGitDirectory(dir string) bool {
-	if !isRegularFile(filepath.Join(dir, "HEAD")) {
+	if !isGitHEAD(filepath.Join(dir, "HEAD")) {
 		return false
 	}
 	return isDir(filepath.Join(dir, "objects")) || isDir(filepath.Join(dir, "refs")) ||
 		isRegularFile(filepath.Join(dir, "commondir")) || isRegularFile(filepath.Join(dir, "config"))
 }
 
-// completesGitDirectory reports a write of HEAD into a directory that already
-// holds objects/ and refs/ — the last file a Git directory needs.
+// completesGitDirectory reports a write that supplies the last file a Git
+// directory needs: HEAD into a directory that already holds objects/ and
+// refs/ or a commondir file, or commondir / gitdir next to an existing HEAD
+// (a linked-worktree Git directory is HEAD + commondir + gitdir).
 func completesGitDirectory(p string) bool {
-	if !strings.EqualFold(filepath.Base(p), "HEAD") {
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	switch {
+	case strings.EqualFold(base, "HEAD"):
+		return (isDir(filepath.Join(dir, "objects")) && isDir(filepath.Join(dir, "refs"))) ||
+			isRegularFile(filepath.Join(dir, "commondir"))
+	case strings.EqualFold(base, "commondir"), strings.EqualFold(base, "gitdir"):
+		return isGitHEAD(filepath.Join(dir, "HEAD"))
+	}
+	return false
+}
+
+// isGitHEAD reports a regular file that reads like a HEAD git would accept: a
+// symbolic ref ("ref: refs/...") or an object id. Checking the content keeps
+// an ordinary file named head (or HEAD) from making its directory look like a
+// Git directory, notably on case-insensitive filesystems.
+func isGitHEAD(p string) bool {
+	if !isRegularFile(p) {
 		return false
 	}
-	dir := filepath.Dir(p)
-	return isDir(filepath.Join(dir, "objects")) && isDir(filepath.Join(dir, "refs"))
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 256)
+	n, _ := io.ReadFull(f, buf)
+	head := strings.TrimSpace(string(buf[:n]))
+	if strings.HasPrefix(head, "ref:") {
+		return strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(head, "ref:")), "refs/")
+	}
+	if len(head) != 40 && len(head) != 64 {
+		return false
+	}
+	return strings.Trim(strings.ToLower(head), "0123456789abcdef") == ""
 }
 
 func isRegularFile(p string) bool {

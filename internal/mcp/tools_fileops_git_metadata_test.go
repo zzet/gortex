@@ -231,7 +231,11 @@ func TestAgentWritesRefuseGrowingAGitDirectory(t *testing.T) {
 	require.NoError(t, err)
 	ctx := WithSessionCWD(context.Background(), root)
 	write := func(path string) *mcplib.CallToolResult {
-		return callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "x\n"})
+		content := "x\n"
+		if filepath.Base(path) == "HEAD" {
+			content = "ref: refs/heads/main\n"
+		}
+		return callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": content})
 	}
 	for _, p := range []string{"bare/config", "bare/HEAD"} {
 		res := write(p)
@@ -247,6 +251,53 @@ func TestAgentWritesRefuseGrowingAGitDirectory(t *testing.T) {
 	res = write("bare2/HEAD")
 	require.True(t, res.IsError, "adding HEAD next to objects/ and refs/ creates a Git directory")
 	require.NoFileExists(t, filepath.Join(root, "bare2", "HEAD"))
+
+	// A worktree-style gitdir needs only HEAD plus a commondir naming a
+	// directory with objects/, refs/ and config: refuse whichever of the
+	// pair comes second, in either order.
+	for _, p := range []string{"common/objects/a", "common/refs/a", "common/config"} {
+		res := write(p)
+		txt, _ := singleTextContent(res)
+		require.False(t, res.IsError, "%s: %s", p, txt)
+	}
+	for _, order := range [][2]string{{"wt1/commondir", "wt1/HEAD"}, {"wt2/HEAD", "wt2/commondir"}} {
+		res := write(order[0])
+		txt, _ := singleTextContent(res)
+		require.False(t, res.IsError, "%s: %s", order[0], txt)
+		res = write(order[1])
+		require.True(t, res.IsError, "%s after %s assembles a Git directory", order[1], order[0])
+		require.NoFileExists(t, filepath.Join(root, filepath.FromSlash(order[1])))
+	}
+	res = write("wt3/HEAD")
+	require.False(t, res.IsError)
+	res = write("wt3/gitdir")
+	require.True(t, res.IsError, "a gitdir file next to HEAD marks a worktree Git directory")
+}
+
+// TestGitDirectoryNeedsARealHEAD: a directory whose HEAD (or, on a
+// case-insensitive filesystem, head) is not a ref or object id is not a Git
+// directory, so ordinary files named head / config do not block writes.
+func TestGitDirectoryNeedsARealHEAD(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	ctx := WithSessionCWD(context.Background(), root)
+	for dir, head := range map[string]string{"notes": "head", "docs": "HEAD"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, dir, head), []byte("Meeting notes: the head of the queue\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, dir, "config"), []byte("color = blue\n"), 0o644))
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": dir + "/todo.txt", "content": "x\n"})
+		txt, _ := singleTextContent(res)
+		require.False(t, res.IsError, "%s: %s", dir, txt)
+	}
+	for _, head := range []string{"ref: refs/heads/main\n", "0123456789abcdef0123456789abcdef01234567\n"} {
+		dir := filepath.Join(root, "real")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "HEAD"), []byte(head), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config"), []byte("[core]\n"), 0o644))
+		_, ok := gitMetadataTarget(filepath.Join(dir, "x"))
+		require.True(t, ok, "HEAD %q makes a Git directory", head)
+	}
 }
 
 // TestGeneratedOutputPerFileTargets covers the output tools that write many
