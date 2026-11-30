@@ -562,9 +562,13 @@ topology gates the holder takes. Daemon status (`repository_lanes`,
 `reach_topology`) and `index_health` (`repository_lanes`) report the same
 lanes, with past tenures in daemon status.
 
-A linked checkout's receipt closes its timing accounting on the same poll that
-first reads it published, as a primary receipt does. A checkout ticket is
-served by one coordinator refresh cycle, not a watcher's debounced attempt:
+The receipt of a committed single-file linked edit (`edit_file`, `write_file`,
+`edit_symbol`) closes its timing accounting on the same poll that first reads
+it published, as a primary receipt does. Batch tickets (a linked `batch_edit`
+and its journal recovery) and refresh or recovery tickets keep their existing
+accounting: they carry neither the background refusal nor the physical attempt
+below. The edit's checkout ticket is served by one coordinator refresh cycle,
+not a watcher's debounced attempt:
 
 - **Generations.** `reindex_generation` and `applied_generation` are both in the
   ticket's admission-sequence domain. The coordinator completes a ticket only
@@ -574,13 +578,15 @@ served by one coordinator refresh cycle, not a watcher's debounced attempt:
   cycle arms no requested-background timer. The receipt carries the frozen
   `requested_background_unavailable` refusal instead: `serving_attempt_binding_mismatch`,
   `binding_predicate: checkout_refresh_cycle`.
-- **Physical attempt.** `phase_timing.patch_wall_ms` and
-  `phase_timing.patch_accounting` describe the cycle that served the ticket, from
-  its `cycle_started` instant to `ticket_completed`, with
+- **Physical attempt.** When the first cycle that owes the ticket completes it,
+  `phase_timing.patch_wall_ms` and `phase_timing.patch_accounting` describe that
+  cycle, from its `cycle_started` instant to `ticket_completed`, with
   `execution_disposition: checkout_refresh_cycle`. The builder's phases stay on
   `publication_phases` and are not relabelled as patch laps, so the patch-lap
   partition reads `not_observed`. A ticket that rode a cycle already in flight
-  for other tickets has no patch window.
+  for other tickets has no patch window. A ticket carried across deferred,
+  rescheduled, or retried cycles has no patch window either: the final serving
+  cycle by itself is not a first-try physical attempt.
 - **Acknowledgement.** The edit ACK returns before publication, so
   `acknowledgement` counts `reindex_wait` as `not_applicable`, with a null
   duration.
