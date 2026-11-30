@@ -366,6 +366,9 @@ func (s *Server) guardCallerPath(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	if err := guardGitMetadataMutation(ctx, abs); err != nil {
+		return err
+	}
 	return s.guardSymlinkWithinRepo(ctx, abs)
 }
 

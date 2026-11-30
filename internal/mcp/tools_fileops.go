@@ -944,7 +944,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError("edit cancelled while waiting for exclusive file access: " + lockErr.Error()), nil
+		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
 	}
 	defer releaseMutation()
 
@@ -1143,7 +1143,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError("write cancelled while waiting for exclusive file access: " + lockErr.Error()), nil
+		return mcp.NewToolResultError(mutationLockError("write", lockErr)), nil
 	}
 	defer releaseMutation()
 

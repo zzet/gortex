@@ -136,6 +136,9 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 		}
 		absOutputDir = resolved
 	}
+	if gerr := guardGitMetadataMutation(ctx, absOutputDir); gerr != nil {
+		return mcp.NewToolResultError(gerr.Error()), nil
+	}
 
 	// Walk the directory once, collecting candidates that pass
 	// every filter. The walk also enforces the cap so the work

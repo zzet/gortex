@@ -137,5 +137,8 @@ func (s *Server) guardGeneratedOutputPath(ctx context.Context, path string) erro
 	if err != nil {
 		return fmt.Errorf("resolve output path %q: %w", path, err)
 	}
+	if err := guardGitMetadataMutation(ctx, abs); err != nil {
+		return err
+	}
 	return s.guardSymlinkWithinRepo(ctx, abs)
 }

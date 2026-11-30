@@ -1,0 +1,221 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/zzet/gortex/internal/pathkey"
+)
+
+// errGitMetadataMutation marks a mutation an agent session may not make
+// because its target lies inside a repository's Git metadata.
+var errGitMetadataMutation = errors.New("agent sessions cannot modify Git metadata")
+
+// guardGitMetadataMutation refuses an agent-session mutation (write, edit,
+// move, delete, rename, generated output) whose target resolves inside Git
+// metadata. Git executes hooks and honours configuration such as
+// core.hooksPath, core.sshCommand and aliases from that directory, so a write
+// there turns the next git command the user runs into code execution — a
+// different class of change from editing source the user reviews.
+//
+// It is a no-op for the operator channel (no session cwd; see
+// confineCallerPaths): an operator naming such a path asks in their own name.
+func guardGitMetadataMutation(ctx context.Context, path string) error {
+	if path == "" || SessionCWDFromContext(ctx) == "" {
+		return nil
+	}
+	// The session's own checkout is an anchor too: a linked worktree's gitdir
+	// and common dir live outside the worktree, so walking up from the target
+	// alone cannot find the .git file that names them.
+	anchors := []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root}
+	if gitPath, ok := gitMetadataTarget(path, anchors...); ok {
+		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory; change Git configuration, hooks and refs with git itself", errGitMetadataMutation, path, gitPath)
+	}
+	return nil
+}
+
+// gitMetadataTarget reports whether path — as spelled, with its parent
+// directories symlink-resolved, or fully symlink-resolved — lies inside Git
+// metadata, returning the spelling that matched. A path is Git metadata when
+//
+//   - any component is ".git" (compared case-insensitively, plus the NTFS
+//     aliases Windows resolves to the same entry),
+//   - it is under the gitdir a ".git" file points at (linked worktrees,
+//     submodules, --separate-git-dir) or that gitdir's commondir, for any
+//     ".git" file enclosing the target or one of the anchor directories, or
+//   - any ancestor directory is itself a Git directory (HEAD plus objects/
+//     and refs/, or a commondir file), which covers bare and separated
+//     repositories wherever they live.
+func gitMetadataTarget(path string, anchors ...string) (string, bool) {
+	clean := filepath.Clean(path)
+	candidates := []string{clean}
+	entry := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean))
+	resolved := resolveNearestExistingAncestor(clean)
+	for _, c := range []string{entry, resolved} {
+		if c != candidates[len(candidates)-1] && c != clean {
+			candidates = append(candidates, c)
+		}
+	}
+	var pointed []string
+	for _, c := range candidates {
+		pointed = append(pointed, gitDirPointerTargets(filepath.Dir(c))...)
+	}
+	for _, anchor := range anchors {
+		if anchor != "" && filepath.IsAbs(anchor) {
+			pointed = append(pointed, gitDirPointerTargets(resolveNearestExistingAncestor(anchor))...)
+		}
+	}
+	for _, c := range candidates {
+		if hasGitComponent(c) || underGitDirectory(c) {
+			return c, true
+		}
+		for _, dir := range pointed {
+			if pathkey.HasPathPrefix(c, dir) {
+				return c, true
+			}
+		}
+	}
+	return "", false
+}
+
+// hasGitComponent reports whether any component of p names a .git entry.
+func hasGitComponent(p string) bool {
+	vol := filepath.VolumeName(p)
+	for _, part := range strings.FieldsFunc(p[len(vol):], func(r rune) bool { return os.IsPathSeparator(uint8(r)) }) {
+		if isGitComponent(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func isGitComponent(name string) bool {
+	if runtime.GOOS == "windows" {
+		// NTFS resolves ".git." / ".git " / ".git::$INDEX_ALLOCATION" to the
+		// same directory entry, and "GIT~1" is the usual 8.3 short name.
+		if i := strings.IndexByte(name, ':'); i >= 0 {
+			name = name[:i]
+		}
+		name = strings.TrimRight(name, ". ")
+		upper := strings.ToUpper(name)
+		if strings.HasPrefix(upper, "GIT~") && len(upper) > 4 && strings.Trim(upper[4:], "0123456789") == "" {
+			return true
+		}
+	}
+	return strings.EqualFold(name, ".git")
+}
+
+// gitDirPointerTargets walks from dir to the filesystem root and returns the
+// gitdir every ".git" file on the way names, plus that gitdir's commondir. The
+// pointed-at directory need not be a valid Git directory yet, so a tree cannot
+// be grown into one file by file.
+func gitDirPointerTargets(dir string) []string {
+	var out []string
+	for ; ; dir = filepath.Dir(dir) {
+		if gitDir, ok := readGitDirPointer(filepath.Join(dir, ".git")); ok {
+			out = append(out, gitDir)
+			if common, ok := readCommonDir(gitDir); ok {
+				out = append(out, common)
+			}
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return out
+		}
+	}
+}
+
+// underGitDirectory reports whether p or any ancestor is a Git directory.
+func underGitDirectory(p string) bool {
+	for dir := p; ; dir = filepath.Dir(dir) {
+		if isGitDirectory(dir) {
+			return true
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return false
+		}
+	}
+}
+
+// isGitDirectory mirrors git's own test: a HEAD file plus either objects/ and
+// refs/ directories or a commondir file.
+func isGitDirectory(dir string) bool {
+	if info, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(dir, "commondir")); err == nil && info.Mode().IsRegular() {
+		return true
+	}
+	objects, oerr := os.Stat(filepath.Join(dir, "objects"))
+	refs, rerr := os.Stat(filepath.Join(dir, "refs"))
+	return oerr == nil && rerr == nil && objects.IsDir() && refs.IsDir()
+}
+
+// readGitDirPointer parses a ".git" file's "gitdir: <path>" line, resolving a
+// relative target against the file's directory and following symlinks.
+func readGitDirPointer(dotGit string) (string, bool) {
+	info, err := os.Stat(dotGit)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return "", false
+	}
+	line, ok := readFirstLine(dotGit)
+	if !ok {
+		return "", false
+	}
+	target, found := strings.CutPrefix(line, "gitdir:")
+	if !found {
+		return "", false
+	}
+	return resolveGitRelative(filepath.Dir(dotGit), strings.TrimSpace(target))
+}
+
+// readCommonDir returns the directory a gitdir's commondir file names.
+func readCommonDir(gitDir string) (string, bool) {
+	file := filepath.Join(gitDir, "commondir")
+	info, err := os.Stat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return "", false
+	}
+	line, ok := readFirstLine(file)
+	if !ok {
+		return "", false
+	}
+	return resolveGitRelative(gitDir, strings.TrimSpace(line))
+}
+
+func resolveGitRelative(base, target string) (string, bool) {
+	if target == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(base, target)
+	}
+	return resolveNearestExistingAncestor(target), true
+}
+
+func readFirstLine(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return "", false
+	}
+	return strings.TrimSpace(sc.Text()), true
+}
+
+// mutationLockError formats an acquireMutationPaths failure for a tool
+// response: a refusal is reported as-is, anything else as the wait it was.
+func mutationLockError(op string, err error) string {
+	if errors.Is(err, errGitMetadataMutation) {
+		return err.Error()
+	}
+	return op + " cancelled while waiting for exclusive file access: " + err.Error()
+}
