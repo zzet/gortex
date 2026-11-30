@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -237,6 +238,10 @@ func (s *Store) ScanTestCallProjections(sourceIDs []string, sourceBatchSize, pag
 			return
 		}
 		rows, err := s.db.Query(testCallProjectionSQL, string(payload), graph.EdgeCalls, s.viewGen, highWater.Int64)
+		if isNoSuchIndexErr(err) {
+			query := strings.Replace(testCallProjectionSQL, " INDEXED BY edges_by_from", "", 1)
+			rows, err = s.db.Query(query, string(payload), graph.EdgeCalls, s.viewGen, highWater.Int64)
+		}
 		if err != nil {
 			panicOnFatal(err)
 			return
