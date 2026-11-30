@@ -72,3 +72,21 @@ func TestSmartContext_Redact(t *testing.T) {
 		t.Errorf("benign key framing was dropped: %q", out)
 	}
 }
+
+// TestMaybeRedactConfigLeaf_SecretNamedFiles covers the secret-named files a
+// read sink serves (.env variants, credentials, keys) and credential keys that
+// carry a prefix, which the read path previously returned verbatim.
+func TestMaybeRedactConfigLeaf_SecretNamedFiles(t *testing.T) {
+	s := &Server{}
+	for _, tc := range []struct{ path, body, secret string }{
+		{".env", "DB_PASSWORD=Sup3rS3cretValue\n", "Sup3rS3cretValue"},
+		{".env.production", "GITHUB_TOKEN=ab12cd34ef56gh78\n", "ab12cd34ef56gh78"},
+		{"deploy/credentials", "aws_secret_access_key = wJalrXUtnFEMI0K7\n", "wJalrXUtnFEMI0K7"},
+		{"tls/server.pem", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----\n", "MIIEvQIBADANBg"},
+	} {
+		out, did := s.maybeRedactConfigLeaf("", tc.path, false, tc.body)
+		if !did || strings.Contains(out, tc.secret) {
+			t.Errorf("%s: secret survived the read sink: did=%v out=%q", tc.path, did, out)
+		}
+	}
+}

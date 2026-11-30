@@ -104,3 +104,61 @@ func TestRedactSecrets_KeepsKeyFramingReadable(t *testing.T) {
 		t.Fatalf("expected key name to survive, got %q", clean)
 	}
 }
+
+// TestRedactSecrets_AssignmentKeys pins which `key = value` forms the
+// assignment matcher treats as credentials. A credential word that is one
+// segment of a longer key (DB_PASSWORD, GITHUB_TOKEN, AWS_ACCESS_KEY_ID) is a
+// credential; a value is only exempt as a placeholder when the whole value is
+// one, not when it merely contains a marker such as "test".
+func TestRedactSecrets_AssignmentKeys(t *testing.T) {
+	redacted := []struct{ body, secret string }{
+		{"DB_PASSWORD=Sup3rS3cretValue", "Sup3rS3cretValue"},
+		{"MY_SECRET=q8Zr2Lm4Np6Vx0", "q8Zr2Lm4Np6Vx0"},
+		{"GITHUB_TOKEN=ab12cd34ef56gh78", "ab12cd34ef56gh78"},
+		{"export AWS_ACCESS_KEY=wJalrXUtnFEMI0K7", "wJalrXUtnFEMI0K7"},
+		{"AWS_ACCESS_KEY_ID=Q7x9P2m4R8t6", "Q7x9P2m4R8t6"},
+		{"STRIPE_SECRET: 'rk_live_51Hxyz0123'", "rk_live_51Hxyz0123"},
+		{"FAKE_PROBE_TOKEN_B=probe-value-9182", "probe-value-9182"},
+		{"app.db-password = h7Gk2Lq9Wz", "h7Gk2Lq9Wz"},
+		{`"db_password": "h7Gk2Lq9Wz"`, "h7Gk2Lq9Wz"},
+		{"  client_secret: 'h7Gk2Lq9Wz'", "h7Gk2Lq9Wz"},
+		{"password = MyTestPass123", "MyTestPass123"},
+		{"API_KEY=prod-demo-cluster-7731", "prod-demo-cluster-7731"},
+		{"token: ABCnullDEF123", "ABCnullDEF123"},
+	}
+	for _, tc := range redacted {
+		t.Run("redact/"+tc.body, func(t *testing.T) {
+			clean, hits := RedactSecrets(tc.body)
+			if hits == 0 || strings.Contains(clean, tc.secret) {
+				t.Fatalf("secret %q survived: hits=%d out=%q", tc.secret, hits, clean)
+			}
+		})
+	}
+
+	untouched := []string{
+		"TOKENIZER=sentencepiece",
+		"tokens_total=1234567",
+		"max_tokens = 4096000",
+		"password := getPassword()",
+		"PASSWORD_MIN_LENGTH=12",
+		"TOKEN_URL=https://auth.internal/oauth/token",
+		"SECRET_NAME=prod-db-credentials",
+		"password = sample",
+		"API_TOKEN: placeholder",
+		"DB_PASSWORD=changeme",
+		"API_KEY=your-api-key-here",
+		"secret = TODO_set_me_later",
+		"MY_TOKEN=<your token>",
+		"token: xxxxxxxx",
+		"password: '********'",
+		"passwordless = enabled-for-all",
+		"mysecretary = alice-smith",
+	}
+	for _, body := range untouched {
+		t.Run("keep/"+body, func(t *testing.T) {
+			if clean, hits := RedactSecrets(body); hits != 0 || clean != body {
+				t.Fatalf("non-secret body was redacted: hits=%d out=%q", hits, clean)
+			}
+		})
+	}
+}

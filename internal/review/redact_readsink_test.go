@@ -19,12 +19,13 @@ func TestIsConfigLeafLanguage(t *testing.T) {
 }
 
 func TestIsConfigLeafPath(t *testing.T) {
-	for _, p := range []string{"config.yaml", "app.yml", "settings.toml", ".env", "db.ini", "app.properties", "deploy/values.yaml"} {
+	for _, p := range []string{"config.yaml", "app.yml", "settings.toml", ".env", "db.ini", "app.properties", "deploy/values.yaml",
+		".env.production", "svc/.env.local", ".envrc", "certs/server.pem", "tls/server.key", "credentials", "aws/credentials.json", "config/secrets.json"} {
 		if !IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = false, want true", p)
 		}
 	}
-	for _, p := range []string{"main.go", "README.md", "data.json", "src/index.ts"} {
+	for _, p := range []string{"main.go", "README.md", "data.json", "src/index.ts", "internal/secrets/secrets.go", "credentials.py", "src/.environment.ts"} {
 		if IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = true, want false", p)
 		}

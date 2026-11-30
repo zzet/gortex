@@ -42,21 +42,59 @@ var secretValuePatterns = []*regexp.Regexp{
 // key name reads like a credential. The credential-name alternation is the same
 // vocabulary the SAST hardcoded-secret detector keys on (password / passwd /
 // secret / api_key / token / aws_secret_key / access_key / private_key), so the
-// redactor and the detector agree on what "looks like a credential". The value
-// run is captured separately so only the value is redacted, leaving the key
-// readable in the comment.
+// redactor and the detector agree on what "looks like a credential".
+//
+// The credential word may be any `_` / `-` / `.`-separated segment of the key —
+// DB_PASSWORD, GITHUB_TOKEN, AWS_ACCESS_KEY_ID, app.db-password — but never part
+// of a longer word (TOKENIZER, tokens_total, passwordless). The key may be quoted
+// (JSON / YAML). The key (group 1) and value run (group 2) are captured
+// separately so only the value is redacted, leaving the key readable.
 var secretAssignPattern = regexp.MustCompile(
-	`(?i)\b(password|passwd|secret|api[_-]?key|token|aws[_-]?secret(?:[_-]?key)?|access[_-]?key|private[_-]?key)\b\s*[:=]\s*['"` + "`" + `]?([^'"` + "`" + `\s,;)]{6,})['"` + "`" + `]?`,
+	`(?i)(?:^|[^A-Za-z0-9])((?:[A-Za-z0-9]+[_.-])*(?:password|passwd|secret|api[_-]?key|token|aws[_-]?secret(?:[_-]?key)?|access[_-]?key|private[_-]?key)(?:[_.-][A-Za-z0-9]+)*)['"]?\s*[:=]\s*['"` + "`" + `]?([^'"` + "`" + `\s,;)]{6,})['"` + "`" + `]?`,
 )
+
+// secretKeyNonSecretSuffixes are trailing key segments that turn a
+// credential-named key into a setting about the credential rather than the
+// credential itself: TOKEN_URL, PASSWORD_FILE, SECRET_NAME, API_KEY_HEADER.
+var secretKeyNonSecretSuffixes = map[string]bool{
+	"url": true, "uri": true, "endpoint": true, "host": true, "file": true, "path": true,
+	"dir": true, "name": true, "type": true, "header": true, "length": true, "len": true,
+	"min": true, "max": true, "size": true, "ttl": true, "timeout": true, "expiry": true,
+	"expires": true, "count": true, "enabled": true, "disabled": true, "required": true,
+	"format": true, "prefix": true, "field": true, "param": true, "env": true, "var": true,
+	"mode": true, "policy": true, "version": true, "limit": true,
+}
+
+// secretKeyNamesSetting reports whether a matched credential key ends in a
+// segment that names a property of the credential, not the credential.
+func secretKeyNamesSetting(key string) bool {
+	low := strings.ToLower(key)
+	i := strings.LastIndexAny(low, "_.-")
+	if i < 0 {
+		return false
+	}
+	return secretKeyNonSecretSuffixes[low[i+1:]]
+}
 
 // secretPlaceholderMarkers are obvious non-secret values the assignment matcher
 // must NOT redact: example / fixture / placeholder strings that happen to sit
 // under a credential-looking key. This is the same rejection vocabulary the SAST
 // secret detectors apply (secretLiteralLooksReal), so a body quoting
 // `password = changeme` is left intact rather than noisily redacted.
+//
+// A marker exempts a value only when it IS the whole value (`password = test`)
+// or, for the markers in secretPlaceholderPrefixes, when it opens the value
+// (`your-api-key-here`, `TODO_set_me_later`). A real secret that merely contains
+// one (`MyTestPass123`, `prod-demo-cluster-7731`) is still redacted.
 var secretPlaceholderMarkers = []string{
 	"todo", "fixme", "changeme", "placeholder", "example", "your-", "xxx",
 	"***", "...", "<", "redacted", "dummy", "sample", "test", "demo", "none", "null",
+}
+
+// secretPlaceholderPrefixes are the markers that read as a placeholder even
+// with more text after them.
+var secretPlaceholderPrefixes = []string{
+	"todo", "fixme", "changeme", "placeholder", "example", "your-", "your_", "<",
 }
 
 // looksLikePlaceholder reports whether a value is an obvious non-secret
@@ -67,11 +105,17 @@ func looksLikePlaceholder(val string) bool {
 		return true
 	}
 	for _, m := range secretPlaceholderMarkers {
-		if strings.Contains(low, m) {
+		if low == m {
 			return true
 		}
 	}
-	return false
+	for _, p := range secretPlaceholderPrefixes {
+		if strings.HasPrefix(low, p) {
+			return true
+		}
+	}
+	// A mask: xxxxxx, ******, ......
+	return strings.Trim(low, "x*.") == ""
 }
 
 // RedactSecrets scrubs secrets out of a comment body before it egresses to a
@@ -107,7 +151,7 @@ func RedactSecrets(body string) (string, int) {
 	// an obvious placeholder (so example / fixture strings stay readable).
 	out = secretAssignPattern.ReplaceAllStringFunc(out, func(m string) string {
 		sub := secretAssignPattern.FindStringSubmatch(m)
-		if len(sub) < 3 || looksLikePlaceholder(sub[2]) {
+		if len(sub) < 3 || secretKeyNamesSetting(sub[1]) || looksLikePlaceholder(sub[2]) {
 			return m
 		}
 		hits++
