@@ -27,22 +27,37 @@ A directory that neither lies inside nor contains a tracked repo still fails clo
 ## Roots that cannot be tracked
 
 A tracked root is also the file-access boundary for every path-taking tool (see
-[SECURITY.md](../SECURITY.md#file-system-access)), so some roots are refused:
+[SECURITY.md](../SECURITY.md#file-system-access)), so some roots are refused.
 
-- **Everywhere, unless forced:** the filesystem root, a Windows drive root, your
-  home directory, and any ancestor of it (`/home`, `/Users`, `C:\Users`). Each
-  of these spans every project and dotfile under home. A symlink to one of
-  them is refused the same way. The same rule stops `gortex init` and the
-  embedded `gortex mcp` index from starting in such a directory, and keeps a
-  session opened there from binding to the repositories below it.
-- **From an agent session** (`track_repository` /
-  `workspace_admin(operation:"track")` over MCP): only a git repository root —
-  a directory that holds a `.git` directory or file — can be tracked, and
-  `force` is refused. A subdirectory of a repository or a non-repository
-  directory such as `~/.config` is refused with a message that names the
-  `gortex track <path>` command; run it from a terminal to track that
-  directory as the operator. Re-tracking a root that is already tracked or
-  configured is allowed, since it adds nothing to the boundary.
+> **Changed in this release:** tracking an ancestor of your home directory
+> (`/home`, `/Users`, `C:\Users`) is now refused unless it is a git
+> repository root, like `$HOME` itself already was. If a daemon start or a
+> `gortex track` reports this, run `gortex track --force <path>`, or add
+> `allow_broad_root: true` to that entry under `repos:` in the global config
+> and run `gortex daemon reload`.
+
+- **Operator channels** (`gortex track`, the control socket): the filesystem
+  root, a Windows drive root, your home directory, and an ancestor of it that
+  is not a git repository root. Each spans every project and dotfile under
+  home. A workspace that is a git repository and has `HOME` inside it (a
+  devcontainer or CI checkout) is allowed. Spellings are compared by
+  filesystem identity too, so a symlink, macOS firmlink or bind mount of one
+  of these roots is refused the same way. `gortex track --force <path>`
+  tracks it anyway and records `allow_broad_root: true` on the entry, which
+  later daemon starts honour. No other directory is refused here. The same
+  rule stops `gortex init` (override: `--force`) and the embedded
+  `gortex mcp` index from starting in such a directory, and keeps a session
+  opened there from binding to the repositories below it.
+- **Agent sessions** (`track_repository` /
+  `workspace_admin(operation:"track")` over MCP): only the root of a real git
+  work tree, and never the filesystem or a drive root, your home directory,
+  any ancestor of it (repository or not), a hidden directory under home such
+  as `~/.config` or `~/.ssh` (or anything inside one), or a system or tool
+  tree such as `/etc`, `/usr` or `/opt/homebrew`. `force` is refused. The
+  refusal names the `gortex track <path>` command to run from a terminal.
+  Re-tracking a root that is already tracked or configured skips the
+  work-tree and hidden/system-tree checks, since it adds nothing to the
+  boundary.
 
 ## Tracking and temporary outages
 
