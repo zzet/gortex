@@ -158,15 +158,15 @@ func requestReadsCommittedTree(ctx context.Context) bool {
 //   - A routed checkout whose route has withdrawn its working-tree layer. The
 //     stack is then the commit generation alone while the request still
 //     carries the checkout's root, and the bytes on that root are free to have
-//     moved past the tree the view reads. The window is real rather than
-//     theoretical: materializeRequestView's RouteReady check
-//     (view_request.go: "!found || !graphview.RouteReady(route)",
-//     graphview/binding.go RouteReady, which requires DirtyGenerationID > 0)
-//     and MaterializeCheckout's own route read (graphview/materialize.go,
-//     which appends the dirty generation only when the route still names one)
-//     are two separate reads, and CheckoutCoordinator.clearDirtySlot
-//     (indexer/checkout_coordinator.go) between them materializes the commit
-//     generation alone under a root the request keeps.
+//     moved past the tree the view reads. MaterializeCheckout produces it
+//     whenever its own route read finds the dirty slot empty
+//     (graphview/materialize.go appends the dirty generation only when the
+//     route still names one), for example after CheckoutCoordinator's
+//     clearDirtySlot (indexer/checkout_coordinator.go). materializeRequestView
+//     checks RouteReady both before that read and on the route the view
+//     pinned (RepoView.ServesReadyRoute), so request selection does not bind
+//     this stack today. The classification stays because a view bound any
+//     other way must still be refused here rather than read off the root.
 //
 // The text lane already refuses that second shape from both ends — the
 // coordinator's route check (indexer/checkout_text_search.go) and the

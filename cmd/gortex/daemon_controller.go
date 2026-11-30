@@ -95,6 +95,10 @@ type realController struct {
 	// selects a ready, automatic, unrouted working copy. nil in production →
 	// the real lifecycle call; a test substitutes it to observe the nudge.
 	probeActivateCheckout func(string) bool
+	// probeViewBindingRead runs after a probe's binding found a ready route
+	// and before MaterializeCheckout reads the route again, with the checkout
+	// id. nil in production; a test moves the route inside that window.
+	probeViewBindingRead func(ctx context.Context, checkoutID string)
 	// A slot owns the watcher before Start, but readers see it only after
 	// publication. A non-nil slot with no watcher is the terminal stopped
 	// state. Stop can revoke an in-flight start without taking mu or holding
