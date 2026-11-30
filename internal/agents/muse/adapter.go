@@ -4,7 +4,8 @@
 // Muse reads MCP servers from the `mcpServers` key of its settings
 // file — `$XDG_CONFIG_HOME/muse/settings.json`, defaulting to
 // `~/.config/muse/settings.json` — for the user scope, and from
-// `<root>/.mcp.json` for the project scope. Both are stdio entries:
+// `<root>/.mcp.json` for the project scope. Both resolve to a stdio
+// server launched from `command` + `args`:
 //
 //	{
 //	  "mcpServers": {
@@ -12,13 +13,19 @@
 //	  }
 //	}
 //
-// `muse mcp add gortex --user -- gortex mcp` writes exactly this shape;
-// the adapter merges it programmatically so `gortex install` and
-// `gortex init` stay hermetic and idempotent. The `type` discriminator
-// is load-bearing — without it Muse rejects the entry — so a
-// Gortex-authored stanza that lacks it (shared with a client that
-// omits the key) is healed in place. A user-owned `gortex` entry is
-// never touched.
+// `muse mcp add gortex --user -- gortex mcp` writes exactly this shape.
+// The adapter merges the equivalent programmatically so
+// `gortex install` and `gortex init` stay hermetic and idempotent, with
+// one deliberate asymmetry between the scopes, verified against a live
+// host: a project entry with no `type` at all loads and serves calls,
+// and so does `"type": "stdio"`, but `"type": "local"` (which the
+// copilot-cli adapter writes for the same shared `.mcp.json` entry)
+// does not load. Project scope therefore never writes or rewrites the
+// `type` key — typeless stays typeless, `local` stays `local` — so the
+// two adapters converge instead of rewriting the entry back and forth.
+// The user settings file always carries the explicit `"type": "stdio"`
+// the host's own `mcp add` writes. A user-owned `gortex` entry is never
+// touched in either scope.
 //
 // Project rules live in `<root>/AGENTS.md` (that is what `muse init`
 // scaffolds), so the communities routing block lands there, converging
@@ -84,8 +91,7 @@ func (a *Adapter) CommunitiesRoutingPath(env agents.Env) string {
 
 // ConfigDir returns the Muse config directory: $XDG_CONFIG_HOME/muse
 // when set (per Meta's docs), otherwise ~/.config/muse. Exported
-// because the render fence and uninstall paths resolve the same
-// directory.
+// because the render fence resolves the same directory.
 func ConfigDir(home string) string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 		return filepath.Join(xdg, "muse")
@@ -191,7 +197,7 @@ func (a *Adapter) applyProject(env agents.Env, opts agents.ApplyOpts) (*agents.R
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Muse Code integration...")
 
 	action, err := agents.MergeJSON(env.Stderr, projectMCPPath(env.Root), func(root map[string]any, _ bool) (bool, error) {
-		return upsertMuseMCPServer(root, opts), nil
+		return upsertMuseMCPServer(root, opts, false), nil
 	}, opts)
 	if err != nil {
 		return nil, err
@@ -225,8 +231,20 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	}
 	internalutil.Logf(env.Stderr, "[gortex install] setting up Muse Code integration...")
 
-	mcpAction, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-		return upsertMuseMCPServer(root, opts), nil
+	mcpAction, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, existed bool) (bool, error) {
+		changed := false
+		if !existed {
+			// A settings file without schema_version is refused by
+			// the host, so a file we create must carry it from the
+			// start. An existing file is never touched here: the
+			// key is the user's to own or remove.
+			root["schema_version"] = 1
+			changed = true
+		}
+		if upsertMuseMCPServer(root, opts, true) {
+			changed = true
+		}
+		return changed, nil
 	}, opts)
 	if err != nil {
 		return res, fmt.Errorf("muse global settings: %w", err)
@@ -238,32 +256,64 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	return res, nil
 }
 
-// gortexMCPEntry is the shared {command, args} stanza plus the stdio
-// transport discriminator Muse requires. Built from
-// agents.DefaultGortexMCPEntry so the launch command and args stay in
-// lockstep with every other adapter — only "type" is Muse-specific.
-func gortexMCPEntry() map[string]any {
+// gortexGlobalMCPEntry is the shared {command, args} stanza plus the
+// stdio transport discriminator the host's own `mcp add` writes. Built
+// from agents.DefaultGortexMCPEntry so the launch command and args
+// stay in lockstep with every other adapter — only "type" is
+// Muse-specific. Project scope never uses this: a project entry
+// carries no `type` at all (see upsertMuseMCPServer).
+func gortexGlobalMCPEntry() map[string]any {
 	entry := agents.DefaultGortexMCPEntry()
 	entry["type"] = stdioTransport
 	return entry
 }
 
-// upsertMuseMCPServer registers Gortex under "mcpServers". An entry we
-// did not author is left exactly as it is (the user owns it); one we
-// did author is healed in place — command/args normalised and the
-// "type" discriminator added — which is how a stanza written before
-// the discriminator was known, or shared typeless with another
-// client, converges on the next run without losing user extras like
-// env or timeout.
-func upsertMuseMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
-	servers, ok := root["mcpServers"].(map[string]any)
+// gortexProjectMCPEntry is the project-scope stanza: the shared
+// {command, args} with no `type` key. An entry with `command` is
+// already treated as stdio by the host, and another adapter owns the
+// `type` values that appear here (`local`), so writing one would start
+// a rewrite war on every init.
+func gortexProjectMCPEntry() map[string]any {
+	return agents.DefaultGortexMCPEntry()
+}
+
+// upsertMuseMCPServer registers Gortex under the "mcpServers" map —
+// or under the legacy "mcp_servers" map when that is the key the file
+// already uses, since mixing the two spellings turns every MCP server
+// in the file off. manageType selects the scope behaviour: the user
+// settings file always carries the explicit `"type": "stdio"` the
+// host's own `mcp add` writes, while project scope never adds, changes
+// or removes `type` (typeless and `local` entries are both left
+// exactly as they are — verified live: typeless loads, `local` does
+// not, and rewriting it would fight the adapter that wrote it).
+//
+// Otherwise both scopes behave the same: an entry we did not author is
+// left exactly as it is (the user owns it), including a
+// Gortex-launching entry that uses the legacy `"transport"` key; one we
+// did author is healed in place — command/args normalised — which is
+// how a stale stanza converges on the next run without losing user
+// extras like env or timeout.
+func upsertMuseMCPServer(root map[string]any, opts agents.ApplyOpts, manageType bool) bool {
+	serversKey := "mcpServers"
+	servers, ok := root[serversKey].(map[string]any)
 	if !ok {
-		if _, exists := root["mcpServers"]; exists {
+		if _, exists := root[serversKey]; exists {
 			// Present but not an object: a shape we don't understand
 			// and must not overwrite.
 			return false
 		}
-		servers = make(map[string]any)
+		if legacy, ok := root["mcp_servers"].(map[string]any); ok {
+			serversKey = "mcp_servers"
+			servers = legacy
+		} else {
+			servers = make(map[string]any)
+		}
+	}
+	fresh := func() map[string]any {
+		if manageType {
+			return gortexGlobalMCPEntry()
+		}
+		return gortexProjectMCPEntry()
 	}
 	if existing, exists := servers[serverName]; exists && !opts.Force {
 		if !agents.IsGortexAuthoredMCPEntry(existing) {
@@ -273,29 +323,34 @@ func upsertMuseMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 		if !ok {
 			return false
 		}
-		want := gortexMCPEntry()
-		if agents.MCPEntriesEqual(existing, want) {
+		if _, hasTransport := entry["transport"]; hasTransport {
+			// Legacy spelling on a Gortex-launching entry: it loads
+			// as-is, so leave it rather than mix spellings.
 			return false
 		}
 		changed := false
 		if !agents.GortexMCPEntryCurrent(existing) {
+			want := agents.DefaultGortexMCPEntry()
 			entry["command"] = want["command"]
 			entry["args"] = want["args"]
 			changed = true
 		}
-		if t, _ := entry["type"].(string); t != stdioTransport {
-			entry["type"] = want["type"]
-			changed = true
+		if manageType {
+			if t, _ := entry["type"].(string); t != stdioTransport {
+				entry["type"] = stdioTransport
+				changed = true
+			}
 		}
 		if !changed {
-			// Gortex-authored with user extras (env, timeout, ...)
-			// on an otherwise current stanza: nothing to do.
+			// Current stanza, possibly with user extras (env,
+			// timeout, ...) or, in project scope, another
+			// adapter's `type`: nothing to do.
 			return false
 		}
 		servers[serverName] = entry
 	} else {
-		servers[serverName] = gortexMCPEntry()
+		servers[serverName] = fresh()
 	}
-	root["mcpServers"] = servers
+	root[serversKey] = servers
 	return true
 }

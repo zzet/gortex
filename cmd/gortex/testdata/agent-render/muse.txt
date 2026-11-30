@@ -23,8 +23,7 @@ Routing stub for the example-two community.
       "args": [
         "mcp"
       ],
-      "command": "gortex",
-      "type": "stdio"
+      "command": "gortex"
     }
   }
 }
@@ -43,7 +42,8 @@ Routing stub for the example-two community.
       "command": "gortex",
       "type": "stdio"
     }
-  }
+  },
+  "schema_version": 1
 }
 === global/home/.config/muse/skills/gortex-add-test/SKILL.md ===
 ---

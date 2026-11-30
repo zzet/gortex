@@ -549,13 +549,20 @@ Muse Code (Meta's terminal coding agent) keeps MCP servers under the
 `gortex init` — the same file the Claude Code adapter owns, so the
 two converge on one `gortex` entry) or `settings.json` inside
 `$XDG_CONFIG_HOME/muse` (default `~/.config/muse`, user, via
-`gortex install`). The entry carries the stdio `type` discriminator
-Muse requires; a Gortex-authored stanza that lacks it is healed in
-place, and a user-owned `gortex` entry is never touched. `gortex
-init` also merges the communities routing block into the repo's
-`AGENTS.md` (what `muse init` scaffolds) and writes generated
-per-community skills to `.agents/skills/gortex-*`; `gortex install`
-writes the codebase-agnostic curated pack to
+`gortex install`, which is created with the required
+`schema_version`). A project entry carries no `type` key — an entry
+with `command` is already treated as stdio — and project scope never
+adds or rewrites one, so it converges with the copilot-cli adapter
+instead of fighting over it (verified live: typeless and `stdio`
+load, `local` does not). The user settings entry carries the explicit
+`"type": "stdio"` the host's own `mcp add` writes, under whichever
+root key the file already uses (`mcpServers`, or legacy
+`mcp_servers` — never both). A Gortex-authored stanza with a stale
+launch is healed in place, and a user-owned `gortex` entry is never
+touched. `gortex init` also merges the communities routing block into
+the repo's `AGENTS.md` (what `muse init` scaffolds) and writes
+generated per-community skills to `.agents/skills/gortex-*`;
+`gortex install` writes the codebase-agnostic curated pack to
 `~/.config/muse/skills/gortex-*`. Lifecycle hooks and a user-level
 rule block are not installed yet — Muse's hook surface is managed
 outside the config file here — so the first version is MCP +

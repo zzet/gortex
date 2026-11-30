@@ -7,6 +7,7 @@ import (
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/agentstest"
+	"github.com/zzet/gortex/internal/agents/copilotcli"
 )
 
 func museTestEnv(t *testing.T) agents.Env {
@@ -51,8 +52,8 @@ func TestMuseProjectWritesMCPRoutingAndSkill(t *testing.T) {
 	if entry["command"] != "gortex" {
 		t.Fatalf("command = %#v, want gortex", entry["command"])
 	}
-	if entry["type"] != "stdio" {
-		t.Fatalf("type = %#v, want stdio", entry["type"])
+	if _, hasType := entry["type"]; hasType {
+		t.Fatalf("project entries carry no type key, got %#v", entry["type"])
 	}
 
 	if _, err := os.Stat(filepath.Join(ConfigDir(env.Home), "settings.json")); !os.IsNotExist(err) {
@@ -85,13 +86,17 @@ func TestMuseProjectPreservesOtherServers(t *testing.T) {
 	}
 }
 
-func TestMuseProjectHealsTypelessAuthoredEntry(t *testing.T) {
+func TestMuseProjectHealsStaleCommandKeepsTypeless(t *testing.T) {
 	env := museTestEnv(t)
 	path := projectMCPPath(env.Root)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	seed := `{"mcpServers":{"gortex":{"command":"gortex","args":["mcp"],"env":{"GORTEX_EXTRA":"1"}}}}`
+	// Stale legacy args on a typeless entry: the launch normalises
+	// but no `type` key is added — project scope never writes one.
+	// (An absolute-path gortex binary is a recognised legacy form and
+	// is deliberately left in place.)
+	seed := `{"mcpServers":{"gortex":{"command":"gortex","args":["mcp","--index","."],"env":{"GORTEX_EXTRA":"1"}}}}`
 	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -101,11 +106,38 @@ func TestMuseProjectHealsTypelessAuthoredEntry(t *testing.T) {
 	}
 
 	entry := readMCPServer(t, path)
-	if entry["type"] != "stdio" {
-		t.Fatalf("type = %#v, want healed stdio", entry["type"])
+	if args, ok := entry["args"].([]any); !ok || len(args) != 1 || args[0] != "mcp" {
+		t.Fatalf("args = %#v, want normalised [mcp]", entry["args"])
+	}
+	if _, hasType := entry["type"]; hasType {
+		t.Fatalf("project heal must not add a type key, got %#v", entry["type"])
 	}
 	if envMap, ok := entry["env"].(map[string]any); !ok || envMap["GORTEX_EXTRA"] != "1" {
 		t.Fatalf("user extras were not preserved: %#v", entry)
+	}
+}
+
+func TestMuseProjectLeavesForeignTypeAlone(t *testing.T) {
+	env := museTestEnv(t)
+	path := projectMCPPath(env.Root)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The copilot-cli adapter forces "type": "local" on this same
+	// entry. It does not load in Muse, but rewriting it would start a
+	// back-and-forth on every init, so it stays exactly as it is.
+	for _, typ := range []string{"local", "stdio"} {
+		seed := `{"mcpServers":{"gortex":{"type":"` + typ + `","command":"gortex","args":["mcp"]}}}`
+		if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+		entry := readMCPServer(t, path)
+		if entry["type"] != typ {
+			t.Fatalf("type = %#v, want untouched %q", entry["type"], typ)
+		}
 	}
 }
 
@@ -171,6 +203,134 @@ func TestMuseGlobalPreservesSettingsKeys(t *testing.T) {
 	cfg := agentstest.ReadJSON(t, path)
 	if cfg["model"] != "muse-spark-1.3" {
 		t.Fatalf("user settings keys were not preserved: %#v", cfg)
+	}
+}
+
+func TestMuseGlobalSeedsSchemaVersionOnNewFile(t *testing.T) {
+	env := museTestEnv(t)
+	env.Mode = agents.ModeGlobal
+	path := SettingsPath(env.Home)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("test setup should start without settings.json: %v", err)
+	}
+
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	// The host refuses to start on a settings file without
+	// schema_version, so a file we create must carry it.
+	cfg := agentstest.ReadJSON(t, path)
+	if cfg["schema_version"] != float64(1) {
+		t.Fatalf("schema_version = %#v, want 1", cfg["schema_version"])
+	}
+	entry := readMCPServer(t, path)
+	if entry["type"] != "stdio" {
+		t.Fatalf("type = %#v, want stdio", entry["type"])
+	}
+}
+
+func TestMuseGlobalUsesLegacyRootKey(t *testing.T) {
+	env := museTestEnv(t)
+	env.Mode = agents.ModeGlobal
+	path := SettingsPath(env.Home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seed := `{"schema_version":1,"mcp_servers":{"other":{"command":"other","args":[]}}}`
+	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	// The entry lands under the legacy key the file already uses;
+	// adding "mcpServers" next to "mcp_servers" would turn every
+	// server in the file off.
+	cfg := agentstest.ReadJSON(t, path)
+	if _, exists := cfg["mcpServers"]; exists {
+		t.Fatalf("must not add mcpServers next to mcp_servers: %#v", cfg)
+	}
+	legacy, ok := cfg["mcp_servers"].(map[string]any)
+	if !ok {
+		t.Fatalf("legacy root key lost: %#v", cfg)
+	}
+	entry, ok := legacy["gortex"].(map[string]any)
+	if !ok || entry["command"] != "gortex" {
+		t.Fatalf("gortex entry missing under mcp_servers: %#v", cfg)
+	}
+}
+
+func TestMuseGlobalLeavesTransportEntryAlone(t *testing.T) {
+	env := museTestEnv(t)
+	env.Mode = agents.ModeGlobal
+	path := SettingsPath(env.Home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seed := `{"schema_version":1,"mcpServers":{"gortex":{"transport":"stdio","command":"gortex","args":["mcp"]}}}`
+	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	// A legacy transport spelling loads as-is; adding "type" next to
+	// it would mix spellings, so the entry stays untouched.
+	entry := readMCPServer(t, path)
+	if entry["transport"] != "stdio" {
+		t.Fatalf("transport = %#v, want untouched stdio", entry["transport"])
+	}
+	if _, hasType := entry["type"]; hasType {
+		t.Fatalf("must not add type next to transport, got %#v", entry["type"])
+	}
+}
+
+func TestMuseProjectAndCopilotConverge(t *testing.T) {
+	env := museTestEnv(t)
+	force := agents.ApplyOpts{ForceDetect: true}
+	mcpPath := projectMCPPath(env.Root)
+
+	fileAction := func(res *agents.Result) agents.FileAction {
+		t.Helper()
+		for _, f := range res.Files {
+			if f.Path == mcpPath {
+				return f
+			}
+		}
+		t.Fatalf("no .mcp.json action in %#v", res.Files)
+		return agents.FileAction{}
+	}
+
+	// Pass 1-2: muse creates the typeless entry, copilot reconciles its
+	// own "type": "local" onto it. Passes 3-4 must then both skip the
+	// file: muse leaves copilot's type alone and copilot finds its own
+	// value already current.
+	if _, err := New().Apply(env, force); err != nil {
+		t.Fatalf("muse apply 1: %v", err)
+	}
+	if _, err := copilotcli.New().Apply(env, force); err != nil {
+		t.Fatalf("copilot apply 1: %v", err)
+	}
+
+	res3, err := New().Apply(env, force)
+	if err != nil {
+		t.Fatalf("muse apply 2: %v", err)
+	}
+	if got := fileAction(res3); got.Action != agents.ActionSkip {
+		t.Fatalf("muse second pass: .mcp.json action = %v, want skip", got.Action)
+	}
+
+	res4, err := copilotcli.New().Apply(env, force)
+	if err != nil {
+		t.Fatalf("copilot apply 2: %v", err)
+	}
+	if got := fileAction(res4); got.Action != agents.ActionSkip {
+		t.Fatalf("copilot second pass: .mcp.json action = %v, want skip", got.Action)
 	}
 }
 
