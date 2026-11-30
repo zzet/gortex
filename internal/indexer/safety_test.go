@@ -1,12 +1,16 @@
 package indexer
 
 import (
+	"context"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -162,5 +166,117 @@ func TestTrackUnsafeRootGate(t *testing.T) {
 	}
 	if _, blocked := unsafeRootBlocked(parent, true); blocked {
 		t.Error("force should override the unsafe-root block for a home ancestor")
+	}
+}
+
+// macOS firmlinks give the data volume a second spelling of every user
+// directory (/System/Volumes/Data/Users/<u>) that EvalSymlinks does not
+// resolve. It is the same directory, so it must be refused like the plain
+// spelling.
+func TestUnsafeIndexRootReasonFirmlinkAlias(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("firmlinks are macOS-only")
+	}
+	home, err := user.Current()
+	if err != nil || home.HomeDir == "" {
+		t.Skip("no account home directory")
+	}
+	for _, p := range []string{home.HomeDir, filepath.Dir(home.HomeDir)} {
+		alias := "/System/Volumes/Data" + p
+		ai, aerr := os.Stat(alias)
+		pi, perr := os.Stat(p)
+		if aerr != nil || perr != nil || !os.SameFile(ai, pi) {
+			t.Skipf("no firmlink alias for %s", p)
+		}
+		if r := UnsafeIndexRootReason(alias); r == "" {
+			t.Errorf("firmlink alias %q of %q was not flagged unsafe", alias, p)
+		}
+	}
+	// The data-volume root contains home through the firmlinks, though it is
+	// not the same directory as any ancestor of /Users/<u>.
+	if r := UnsafeIndexRootReason("/System/Volumes/Data"); r == "" {
+		t.Error("the data-volume root /System/Volumes/Data was not flagged unsafe")
+	}
+}
+
+// os.UserHomeDir reads only $HOME, so an unset HOME used to disable the
+// home rule entirely. The account's home directory still counts.
+func TestUnsafeIndexRootReasonFallsBackToAccountHome(t *testing.T) {
+	u, err := user.Current()
+	if err != nil || u.HomeDir == "" || !filepath.IsAbs(u.HomeDir) || filepath.Dir(u.HomeDir) == u.HomeDir {
+		t.Skip("no usable account home directory")
+	}
+	if _, err := os.Stat(u.HomeDir); err != nil {
+		t.Skipf("account home directory missing: %v", err)
+	}
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	if r := UnsafeIndexRootReason(u.HomeDir); r == "" {
+		t.Errorf("account home %q was not flagged unsafe with HOME unset", u.HomeDir)
+	}
+	if r := UnsafeIndexRootReason(filepath.Dir(u.HomeDir)); r == "" {
+		t.Errorf("parent of account home %q was not flagged unsafe with HOME unset", u.HomeDir)
+	}
+}
+
+// A devcontainer or CI job often sets HOME inside the checked-out
+// workspace. An operator tracking that workspace — a real git work-tree root
+// that happens to contain home — is not refused; a non-repository ancestor,
+// or one holding only a stray .git marker, still is.
+func TestUnsafeIndexRootReasonAllowsGitWorkspaceContainingHome(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	gitInitRepo(t, workspace)
+	home := filepath.Join(workspace, ".home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	if r := UnsafeIndexRootReason(workspace); r != "" {
+		t.Errorf("a git workspace containing HOME was refused for the operator: %q", r)
+	}
+	if r := UnsafeIndexRootReason(home); r == "" {
+		t.Error("HOME itself must still be refused")
+	}
+	// The parent of the workspace is not a repository root.
+	if r := UnsafeIndexRootReason(base); r == "" {
+		t.Errorf("non-repository ancestor %q of HOME was not refused", base)
+	}
+
+	// An ancestor carrying only an empty .git directory is not a work tree.
+	fake := filepath.Join(t.TempDir(), "fake")
+	fakeHome := filepath.Join(fake, "me")
+	if err := os.MkdirAll(filepath.Join(fake, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fakeHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	if r := UnsafeIndexRootReason(fake); r == "" {
+		t.Errorf("ancestor %q with a stray .git marker was not refused", fake)
+	}
+}
+
+// The refusal names the exact operator remedy instead of a force option the
+// CLI did not have.
+func TestTrackHomeAncestorRefusalNamesRemedy(t *testing.T) {
+	_, home := setFakeHome(t)
+	parent := filepath.Dir(home)
+	_, mi, _ := newWorktreeTestIndexer(t)
+	_, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: parent})
+	if err == nil {
+		t.Fatal("tracking a home ancestor without an opt-in must fail")
+	}
+	for _, want := range []string{"gortex track --force", "allow_broad_root"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q does not name the remedy %q", err.Error(), want)
+		}
 	}
 }

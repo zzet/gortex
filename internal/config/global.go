@@ -59,6 +59,13 @@ type RepoEntry struct {
 	// overrides the home / filesystem-root safety guard so a deliberately
 	// chosen root location is tracked anyway.
 	Force bool `mapstructure:"-" yaml:"-"`
+	// AllowBroadRoot is the persisted operator opt-in that lets this entry be
+	// a root the safety guard otherwise refuses — the filesystem root, a
+	// drive root, the home directory, or a non-repository ancestor of home.
+	// `gortex track --force` writes it, and warmup honours it, since Force
+	// itself is never persisted. Agent sessions can neither set it nor rely
+	// on it.
+	AllowBroadRoot bool `mapstructure:"allow_broad_root" yaml:"allow_broad_root,omitempty"`
 }
 
 // ProjectConfig defines a named project grouping repos.
@@ -740,10 +747,16 @@ func (gc *GlobalConfig) AddRepo(entry RepoEntry) error {
 	// directory on a case-insensitive filesystem is recognised as the
 	// same repo. The existing entry's stored Path spelling is preserved
 	// as the identity anchor — we never append a second entry for it.
-	for _, existing := range gc.Repos {
+	for i, existing := range gc.Repos {
 		existingAbs := normalizePath(existing.Path)
 		if pathkey.SamePathIdentity(existingAbs, absPath) {
-			return nil // already tracked, skip
+			// Already tracked. A forced re-track still records its broad-root
+			// opt-in on the existing entry, or the next warmup refuses it.
+			if entry.AllowBroadRoot && !existing.AllowBroadRoot {
+				gc.Repos[i].AllowBroadRoot = true
+				gc.repoRevision++
+			}
+			return nil
 		}
 	}
 
