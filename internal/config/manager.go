@@ -279,6 +279,7 @@ func (cm *ConfigManager) readWorkspaceConfig(repoPrefix, repoPath string) (*Conf
 			zap.Strings("keys", unknown))
 	}
 
+	sanitizeRepoSlugs(cfg, configPath, cm.logger)
 	return cfg, true
 }
 
