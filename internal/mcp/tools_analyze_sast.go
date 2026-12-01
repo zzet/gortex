@@ -153,6 +153,8 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 	// tags) keyed by name so row + rollup metadata survives the
 	// graph-grounding post-pass, which works on the flat Match list.
 	detMeta := make(map[string]*astquery.Detector, len(bundle))
+	selected := make([]*astquery.Detector, 0, len(bundle))
+	detectorNames := make([]string, 0, len(bundle))
 	var collected []astquery.Match
 
 	for _, d := range bundle {
@@ -180,45 +182,53 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 		}
 
 		detMeta[d.Name] = d
+		selected = append(selected, d)
+		detectorNames = append(detectorNames, d.Name)
+	}
 
-		opts := astquery.Options{
-			Detector: d.Name,
-			Targets:  targets,
-			Resolver: astquery.DefaultLanguageResolver,
-			Limit:    5000,
-		}
-		if excludeTestsSet {
-			opts.ExcludeTests = excludeTests
-		} else {
-			opts.ExcludeTests = true
-		}
+	bundleExcludeTests := true
+	if excludeTestsSet {
+		bundleExcludeTests = excludeTests
+	}
 
-		res, runErr := astquery.Run(ctx, opts)
-		if runErr != nil {
-			errsAcc = append(errsAcc, fmt.Sprintf("%s: %v", d.Name, runErr))
-			continue
-		}
-		errsAcc = append(errsAcc, res.Errors...)
-
-		// Ensure a summary entry exists even when grounding later
-		// removes every row for this detector (Count stays 0 and the
-		// entry is dropped in the rollup pass).
-		if summary[d.Name] == nil {
-			summary[d.Name] = &sastSummary{Detector: d.Name, Severity: d.Severity, CWE: d.CWE}
-		}
-
-		for _, m := range res.Matches {
-			if len(languageFilter) > 0 {
-				if _, ok := languageFilter[strings.ToLower(m.Language)]; !ok {
-					continue
-				}
+	if len(detectorNames) > 0 {
+		// Per-detector errors (including ctx.Err() for runnable detectors) are
+		// populated on each DetectorResult.Err, matching the per-detector Run loop.
+		bundleResults, _ := astquery.RunBundle(ctx, astquery.BundleOptions{
+			Detectors:    detectorNames,
+			Targets:      targets,
+			Resolver:     astquery.DefaultLanguageResolver,
+			Limit:        5000,
+			ExcludeTests: bundleExcludeTests,
+		})
+		for i, dr := range bundleResults {
+			d := selected[i]
+			if dr.Err != nil {
+				errsAcc = append(errsAcc, fmt.Sprintf("%s: %v", d.Name, dr.Err))
+				continue
 			}
-			if len(severityFilter) > 0 {
-				if _, ok := severityFilter[strings.ToLower(m.Severity)]; !ok {
-					continue
-				}
+			errsAcc = append(errsAcc, dr.Result.Errors...)
+
+			// Ensure a summary entry exists even when grounding later
+			// removes every row for this detector (Count stays 0 and the
+			// entry is dropped in the rollup pass).
+			if summary[d.Name] == nil {
+				summary[d.Name] = &sastSummary{Detector: d.Name, Severity: d.Severity, CWE: d.CWE}
 			}
-			collected = append(collected, m)
+
+			for _, m := range dr.Result.Matches {
+				if len(languageFilter) > 0 {
+					if _, ok := languageFilter[strings.ToLower(m.Language)]; !ok {
+						continue
+					}
+				}
+				if len(severityFilter) > 0 {
+					if _, ok := severityFilter[strings.ToLower(m.Severity)]; !ok {
+						continue
+					}
+				}
+				collected = append(collected, m)
+			}
 		}
 	}
 
