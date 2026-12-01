@@ -74,10 +74,10 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 // component swapped for a link after this check is still followed: no
 // portable API closes that last window. The leaf is not resolved: writing
 // replaces a link at the leaf rather than following it, and removing one
-// removes the link. The operator channel (no session cwd) gets absPath back
-// unchanged.
+// removes the link. The operator channel (IsOperatorRole) gets absPath back
+// unchanged; an agent session without a cwd is re-checked like any other.
 func agentWriteTarget(ctx context.Context, absPath string) (string, error) {
-	if absPath == "" || SessionCWDFromContext(ctx) == "" {
+	if absPath == "" || IsOperatorRole(ctx) {
 		return absPath, nil
 	}
 	clean := filepath.Clean(absPath)

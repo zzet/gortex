@@ -155,7 +155,8 @@ func TestOutputWriteRechecksGitMetadataAfterParentSwap(t *testing.T) {
 
 // TestAgentWriteTarget pins the commit-time check itself: the resolved parent
 // plus the spelled leaf is returned for an ordinary path, a parent that now
-// links into .git/hooks is refused, and the operator channel is untouched.
+// links into .git/hooks is refused (with or without a session cwd), and the
+// operator channel is untouched.
 func TestAgentWriteTarget(t *testing.T) {
 	_, realRoot, agentCtx, swap := gitRecheckFixture(t, "sub/keep.txt")
 	spelled := filepath.Join(realRoot, "sub", "pre-commit")
@@ -168,7 +169,10 @@ func TestAgentWriteTarget(t *testing.T) {
 	_, err = agentWriteTarget(agentCtx, spelled)
 	require.ErrorIs(t, err, errGitMetadataMutation)
 
-	got, err = agentWriteTarget(context.Background(), spelled)
+	_, err = agentWriteTarget(context.Background(), spelled)
+	require.ErrorIs(t, err, errGitMetadataMutation, "an agent session without a cwd is re-checked too")
+
+	got, err = agentWriteTarget(WithOperatorRole(context.Background()), spelled)
 	require.NoError(t, err, "the operator channel keeps its posture")
 	require.Equal(t, spelled, got)
 
