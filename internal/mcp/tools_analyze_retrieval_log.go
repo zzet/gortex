@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/daemon"
 )
 
 // handleAnalyzeRetrievalLog mines the append-only retrieval query log
@@ -50,6 +52,7 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 	}
 
 	records, scanned, readErr := readQueryLogTail(path, limit)
+	records = s.retrievalLogVisible(ctx, records)
 	if readErr != nil && len(records) == 0 {
 		// No log yet is the common cold-start case, not an error.
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -198,6 +201,35 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 		out["recent"] = filtered[start:]
 	}
 	return s.respondJSONOrTOON(ctx, req, out)
+}
+
+// retrievalLogVisible keeps the query-log records this caller may read. The
+// log is machine-wide, so an agent session sees only the records from its own
+// workspace (or, when it is bound to no single workspace, its own session's);
+// the operator channel sees every record.
+func (s *Server) retrievalLogVisible(ctx context.Context, records []queryLogRecord) []queryLogRecord {
+	if IsOperatorRole(ctx) {
+		return records
+	}
+	ws, in, bound := s.sessionSideStoreScope(ctx)
+	session := daemon.StatusSessionID(SessionIDFromContext(ctx))
+	keep := func(r queryLogRecord) bool {
+		switch {
+		case bound && ws != "":
+			return r.Workspace == ws
+		case bound && len(in) > 0:
+			return r.Workspace != "" && in[r.Workspace]
+		default:
+			return session != "" && r.Session == session
+		}
+	}
+	out := records[:0:0]
+	for _, r := range records {
+		if keep(r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // zeroQ tallies a distinct zero-result (tool, question) pair.
