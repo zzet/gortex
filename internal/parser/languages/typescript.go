@@ -1024,17 +1024,21 @@ func isTSDeclarationFile(filePath string) bool {
 }
 
 // emitTSInterfaceMethodNodes emits one method node per method signature of an
-// interface declaration, so the declared member is something a call can land
-// on.
+// interface declaration, so the declared member exists in the graph.
 //
 // A call through an interface-typed value — `device.stop()` where `device` is a
 // `Device` — is a call to `Device.stop`. With only the member's name in the
-// interface's "methods" list there is no node for it: the resolver has nothing
-// to bind the call to, and a compiler-made index that names the member has
-// nothing to attach its references to. The node is stamped "iface_member", the
-// marker the C# extractor uses for the same thing, so the analyzers that tell a
-// declared dispatch member from a concrete method (and must not call a
+// interface's "methods" list there is no node for it: the override pass has no
+// parent method to link an implementation to, and a compiler-made index that
+// names the member has nothing to attach its references to. The resolver does
+// not yet bind a receiver-typed call to the member on its own; that is
+// separate work. The node is stamped "iface_member", the marker the C#
+// extractor uses for the same thing, and "bodyless", so the analyzers that
+// tell a declared dispatch member from a concrete method (and must not call a
 // body-less member dead for lacking one) recognise it.
+//
+// A member named by a string or number literal gets the node of that value; a
+// computed name (`[Symbol.iterator]()`) has no static spelling and gets none.
 //
 // Scope is deliberately narrow. Only `method_signature` members get a node:
 // a property signature, function-typed or not, stays a name in the "methods"
@@ -1058,18 +1062,12 @@ func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, i
 		if member.Type() != "method_signature" {
 			continue
 		}
-		var name string
-		for j, _nc := 0, int(member.NamedChildCount()); j < _nc; j++ {
-			if c := member.NamedChild(j); c.Type() == "property_identifier" {
-				name = c.Content(src)
-				break
-			}
-		}
+		name := tsPropertyName(member.ChildByFieldName("name"), src)
 		if name == "" {
 			continue
 		}
 		startLine := int(member.StartPoint().Row)
-		methodID, ok := disambiguateID(seenIDs, ifaceID+"."+name, startLine+1)
+		methodID, ok := disambiguateIDAt(seenIDs, ifaceID+"."+name, startLine+1, int(member.StartPoint().Column)+1)
 		if !ok {
 			continue
 		}
@@ -1080,6 +1078,9 @@ func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, i
 			Meta: map[string]any{
 				"receiver":     ifaceName,
 				"iface_member": true,
+				// A signature only: the dead-code report must not call it
+				// dead for having no caller of its own.
+				"bodyless": true,
 				// Interface members carry no accessibility modifier; they are public.
 				"visibility": VisibilityPublic,
 			},
@@ -1096,6 +1097,26 @@ func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, i
 			FilePath: filePath, Line: startLine + 1,
 		})
 	}
+}
+
+// tsPropertyName returns the name a member's name node spells: an identifier
+// as written, and a string or number literal by its value, since
+// `"stop"(): void` declares the same member `device.stop()` calls. A computed
+// name (`[Symbol.iterator]()`) has no static spelling and yields "".
+func tsPropertyName(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Type() {
+	case "property_identifier", "private_property_identifier", "number":
+		return n.Content(src)
+	case "string":
+		raw := n.Content(src)
+		if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[len(raw)-1] == raw[0] {
+			return raw[1 : len(raw)-1]
+		}
+	}
+	return ""
 }
 
 // emitTSInterfaceMemberTypeRefs emits a type-reference edge from an interface to

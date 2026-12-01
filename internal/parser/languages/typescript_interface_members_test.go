@@ -11,10 +11,10 @@ import (
 // method signature gets.
 //
 // A call through an interface-typed value — `device.stop()` where `device` is a
-// `Device` — is a call to `Device.stop`. Without a node for that member the
-// call has nowhere to land: the resolver cannot bind it, and a compiler-made
-// index that names the member has nothing to attach its references to, so
-// "who calls Device.stop" cannot be asked at all. The C# and Rust extractors
+// `Device` — is a call to `Device.stop`. Without a node for that member there
+// is nothing for an implementation's overrides link to point at, and a
+// compiler-made index that names the member has nothing to attach its
+// references to, so "who calls Device.stop" cannot be asked at all. The C# and Rust extractors
 // already emit the declared member (iface_member / trait_decl); this is the
 // TypeScript counterpart.
 //
@@ -54,6 +54,7 @@ class DeviceA implements Device {
 			require.Equal(t, 3, stop.EndLine)
 			require.Equal(t, "Device", stop.Meta["receiver"])
 			require.Equal(t, true, stop.Meta["iface_member"])
+			require.Equal(t, true, stop.Meta["bodyless"], "a signature has no body")
 			require.Equal(t, VisibilityPublic, stop.Meta["visibility"])
 			require.Contains(t, stop.Meta["doc"], "Stops the device")
 
@@ -110,6 +111,51 @@ func TestTypeScriptExtractor_InterfaceMethodOverloads(t *testing.T) {
 		lines = append(lines, n.StartLine)
 	}
 	require.ElementsMatch(t, []int{2, 3}, lines)
+}
+
+// TestTypeScriptExtractor_InterfaceMethodOverloadsOnOneLine: overloads written
+// on one line are still separate declarations. Identifying a declaration by
+// its line alone took the second for the first seen twice and dropped it.
+func TestTypeScriptExtractor_InterfaceMethodOverloadsOnOneLine(t *testing.T) {
+	const src = `interface Emitter { on(event: "open"): void; on(event: "close"): void; on(event: "error"): void }
+`
+	result, err := NewTypeScriptExtractor().Extract("emitter.ts", []byte(src))
+	require.NoError(t, err)
+
+	ids := map[string]bool{}
+	for _, n := range nodesOfKind(result.Nodes, graph.KindMethod) {
+		require.Equal(t, "on", n.Name)
+		require.False(t, ids[n.ID], "duplicate node %s", n.ID)
+		ids[n.ID] = true
+	}
+	require.Len(t, ids, 3, "each overload on the line keeps its own node")
+	require.True(t, ids["emitter.ts::Emitter.on"], "the first keeps the plain ID")
+}
+
+// TestTypeScriptExtractor_InterfaceMethodLiteralNames: a member name may be a
+// string or number literal. `"stop"(): void` declares the member that
+// `device.stop()` calls, so it gets the node `Device.stop`. A computed name
+// has no static spelling and gets none.
+func TestTypeScriptExtractor_InterfaceMethodLiteralNames(t *testing.T) {
+	const src = `interface Device {
+  "stop"(): void;
+  'reset'(hard: boolean): void;
+  0(): void;
+  [Symbol.iterator](): Iterator<number>;
+}
+`
+	result, err := NewTypeScriptExtractor().Extract("device.ts", []byte(src))
+	require.NoError(t, err)
+
+	names := map[string]string{}
+	for _, n := range nodesOfKind(result.Nodes, graph.KindMethod) {
+		names[n.Name] = n.ID
+	}
+	require.Equal(t, map[string]string{
+		"stop":  "device.ts::Device.stop",
+		"reset": "device.ts::Device.reset",
+		"0":     "device.ts::Device.0",
+	}, names)
 }
 
 // TestTypeScriptExtractor_DeclarationFilesGetNoInterfaceMethodNodes pins the
