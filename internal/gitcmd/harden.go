@@ -694,83 +694,19 @@ func locateIndex(ctx context.Context, r repoRef) (top, index string, hashSize in
 	return top, index, hashSize, nil
 }
 
-// populated reports whether git would look inside the submodule at sub:
-// its .git (followed if it is a symbolic link) is, or is a gitfile pointing
-// at, what git itself accepts as a git directory. A directory git does not
-// accept is skipped by git too (or makes git fail outright), so no driver
-// of it can run; one it does accept is walked, and a lookup failing there
-// refuses to run git. Every test here is at most as strict as git's, and
-// where git reads a path more literally than a lenient reading would, both
-// readings are tried.
+// populated reports whether the gitlink directory sub is a submodule
+// candidate: its .git exists (following a symbolic link). Whether git can
+// open it as a repository is left to git itself — the walk reads the
+// candidate's config and gitlinks with `--git-dir=.git` in sub, exactly as
+// git's own child would open it, and a lookup that fails there refuses to
+// run git (git fails the superproject's command in that case too). Only a
+// missing .git or a dangling link is skipped, as git skips it. Judging the
+// directory in Go instead would have to mirror every way git reads HEAD,
+// gitfiles and commondir, including paths resolved through symbolic links,
+// and any mismatch would let a submodule's drivers run unseen.
 func populated(sub string) bool {
-	dotgit := filepath.Join(sub, ".git")
-	info, err := os.Stat(dotgit)
-	if err != nil {
-		return false
-	}
-	if info.IsDir() {
-		return isGitDirectory(dotgit)
-	}
-	data, err := os.ReadFile(dotgit)
-	if err != nil {
-		return false
-	}
-	// git takes everything after "gitdir: " up to trailing CR/LF; a lenient
-	// reading also trims spaces.
-	var targets []string
-	if rest, ok := strings.CutPrefix(string(data), "gitdir: "); ok {
-		targets = append(targets, strings.TrimRight(rest, "\r\n"))
-	}
-	if rest, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:"); ok {
-		targets = append(targets, strings.TrimSpace(rest))
-	}
-	for _, target := range targets {
-		if target == "" {
-			continue
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(sub, target)
-		}
-		if isGitDirectory(target) {
-			return true
-		}
-	}
-	return false
-}
-
-// isGitDirectory is a superset of git's is_git_directory: a HEAD that
-// exists (git also checks its content; any content is accepted here), and
-// objects/ and refs/ in the directory or in the common directory its
-// commondir file names. git reads commondir up to trailing CR/LF; the
-// space-trimmed and first-line readings are tried as well. Reporting a
-// directory git rejects as one only costs a refusal; the reverse would let
-// its drivers run unseen.
-func isGitDirectory(dir string) bool {
-	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); err != nil {
-		return false
-	}
-	dirs := []string{dir}
-	if data, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
-		raw := strings.TrimRight(string(data), "\r\n")
-		first, _, _ := strings.Cut(string(data), "\n")
-		for _, c := range []string{raw, strings.TrimSpace(raw), strings.TrimRight(first, "\r")} {
-			if c == "" {
-				continue
-			}
-			if !filepath.IsAbs(c) {
-				c = filepath.Join(dir, c)
-			}
-			dirs = append(dirs, c)
-		}
-	}
-	for _, d := range dirs {
-		_, objErr := os.Stat(filepath.Join(d, "objects"))
-		_, refErr := os.Stat(filepath.Join(d, "refs"))
-		if objErr == nil && refErr == nil {
-			return true
-		}
-	}
-	return false
+	_, err := os.Stat(filepath.Join(sub, ".git"))
+	return err == nil
 }
 
 func stampOrigins(dir string, entries []configEntry) []fileStamp {

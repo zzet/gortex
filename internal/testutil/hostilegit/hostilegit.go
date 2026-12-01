@@ -111,17 +111,67 @@ func (r *Repo) TrailHEAD(t testing.TB) {
 // found as written.
 func (r *Repo) MoveToCommonDir(t testing.TB, name string) {
 	t.Helper()
+	common := filepath.Join(r.Dir, ".git", name)
+	if err := os.Mkdir(common, 0o755); err != nil {
+		t.Fatalf("mkdir common dir: %v", err)
+	}
+	r.moveGitDirInto(t, common)
+	writeFile(t, filepath.Join(r.Dir, ".git", "commondir"), name+"\n")
+}
+
+// GitfileThroughSymlink moves the repository's git directory out of the
+// working tree and replaces .git with a gitfile whose target runs through a
+// symbolic link and then "..": `gitdir: sym/../realgit`, with sym linking
+// to a directory elsewhere. The operating system follows the link before
+// "..", so the target is realgit beside that directory, not sym's sibling a
+// lexical path join would name.
+func (r *Repo) GitfileThroughSymlink(t testing.TB) {
+	t.Helper()
+	base := t.TempDir()
+	elsewhere := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Rename(filepath.Join(r.Dir, ".git"), filepath.Join(base, "realgit")); err != nil {
+		t.Fatalf("move .git: %v", err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(r.Dir, "sym")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(r.Dir, ".git"), "gitdir: sym/../realgit\n")
+}
+
+// CommonDirThroughSymlink is MoveToCommonDir with a commondir that runs
+// through a symbolic link and then "..": `sym/../common`, with .git/sym
+// linking to a directory elsewhere and the common directory beside it.
+func (r *Repo) CommonDirThroughSymlink(t testing.TB) {
+	t.Helper()
+	base := t.TempDir()
+	elsewhere := filepath.Join(base, "elsewhere")
+	common := filepath.Join(base, "common")
+	for _, d := range []string{elsewhere, common} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+	r.moveGitDirInto(t, common)
+	if err := os.Symlink(elsewhere, filepath.Join(r.Dir, ".git", "sym")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(r.Dir, ".git", "commondir"), "sym/../common\n")
+}
+
+// moveGitDirInto moves everything in .git except HEAD and index into
+// common, leaving a copy of HEAD there too.
+func (r *Repo) moveGitDirInto(t testing.TB, common string) {
+	t.Helper()
 	gd := filepath.Join(r.Dir, ".git")
-	common := filepath.Join(gd, name)
 	entries, err := os.ReadDir(gd)
 	if err != nil {
 		t.Fatalf("read .git: %v", err)
 	}
-	if err := os.Mkdir(common, 0o755); err != nil {
-		t.Fatalf("mkdir common dir: %v", err)
-	}
 	for _, e := range entries {
-		if e.Name() == "HEAD" || e.Name() == "index" {
+		if e.Name() == "HEAD" || e.Name() == "index" || filepath.Join(gd, e.Name()) == common {
 			continue
 		}
 		if err := os.Rename(filepath.Join(gd, e.Name()), filepath.Join(common, e.Name())); err != nil {
@@ -133,7 +183,6 @@ func (r *Repo) MoveToCommonDir(t testing.TB, name string) {
 		t.Fatalf("read HEAD: %v", err)
 	}
 	writeFile(t, filepath.Join(common, "HEAD"), string(head))
-	writeFile(t, filepath.Join(gd, "commondir"), name+"\n")
 }
 
 // NewPromisor creates a repository configured as a partial clone whose

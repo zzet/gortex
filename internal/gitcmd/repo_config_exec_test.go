@@ -100,6 +100,18 @@ func TestRunNeverExecutesNestedRepositoryPrograms(t *testing.T) {
 			sub.MoveToCommonDir(t, "c ")
 			return root, sub
 		}},
+		// Paths through a symbolic link and then "..", which the operating
+		// system resolves differently from a lexical path join.
+		{"gitfile-through-symlink", func(t testing.TB) (string, *hostilegit.Repo) {
+			root, sub := hostilegit.NewNested(t)
+			sub.GitfileThroughSymlink(t)
+			return root, sub
+		}},
+		{"commondir-through-symlink", func(t testing.TB) (string, *hostilegit.Repo) {
+			root, sub := hostilegit.NewNested(t)
+			sub.CommonDirThroughSymlink(t)
+			return root, sub
+		}},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			root, sub := layout.build(t)
