@@ -45,6 +45,11 @@ func (mi *MultiIndexer) resolveRepoSlugs(entry *config.RepoEntry, cfg *config.Co
 		return resolveWorkspaceID(entry, cfg, prefix), resolveProjectID(entry, cfg, prefix)
 	}
 	self := &slugCandidate{prefix: prefix, root: root, entry: entry, cfg: cfg}
+	if entry != nil && (entry.Workspace != "" || entry.Project != "") {
+		// Remember the operator names this repo was tracked with, so a later
+		// re-evaluation agrees even when the entry is not in the global config.
+		mi.slugEntries.Store(prefix, *entry)
+	}
 	mi.mu.RLock()
 	roots := make(map[string]string, len(mi.repos))
 	for p, meta := range mi.repos {
@@ -137,7 +142,14 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 	}
 	for p, r := range roots {
 		seen[pathkey.CanonicalPath(r)] = true
-		cands = append(cands, &slugCandidate{prefix: p, root: r, rank: rankOf(r, true), entry: lookup(r), cfg: mi.configMgr.GetRepoConfig(p)})
+		e := lookup(r)
+		if e == nil {
+			if v, ok := mi.slugEntries.Load(p); ok {
+				remembered := v.(config.RepoEntry)
+				e = &remembered
+			}
+		}
+		cands = append(cands, &slugCandidate{prefix: p, root: r, rank: rankOf(r, true), entry: e, cfg: mi.configMgr.GetRepoConfig(p)})
 	}
 	// Configured repositories that are not live yet still own their names, so
 	// the outcome does not depend on the order warmup tracks them in.

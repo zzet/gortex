@@ -168,7 +168,14 @@ func TestGoModuleCrossWorkspaceRuleAdded(t *testing.T) {
 				require.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, g).To)
 				ruled := repos[0]
 				ruled.CrossWorkspaceDeps = []config.CrossWorkspaceDep{{Workspace: "w2", Modules: []string{"example.org/library"}, Mode: "read-only"}}
-				require.NoError(t, mi.configMgr.Global().AddRepo(ruled))
+				require.NoError(t, mi.configMgr.Global().AddRepo(ruled)) // may be a no-op: the track already persisted the entry
+				for i, e := range mi.configMgr.Global().ReposSnapshot() {
+					if e.Path == ruled.Path {
+						mi.configMgr.Global().Repos[i].CrossWorkspaceDeps = ruled.CrossWorkspaceDeps
+					}
+				}
+				require.NoError(t, mi.configMgr.Global().Save())
+				require.NoError(t, mi.configMgr.Reload())
 				mi.RefreshRepoConfigs()
 				if trigger == "global" {
 					mi.RunGlobalResolve()
