@@ -347,12 +347,8 @@ func symbolSpan(g graph.Reader, sym analysis.ChangedSymbol) (int, int) {
 	return 0, 0
 }
 
-// fullSource renders a caller's complete source (tier 2). It reads the node's
-// [StartLine,EndLine] span from the ChangeView.
-func fullSource(g graph.Reader, view *ChangeView, id string) string {
-	return fullSourceCached(g, view, id, nil)
-}
-
+// fullSourceCached renders a caller's complete source (tier 2). It reads the
+// node's [StartLine,EndLine] span from the ChangeView using lineCache.
 func fullSourceCached(g graph.Reader, view *ChangeView, id string, lineCache map[string][]string) string {
 	if g == nil {
 		return ""

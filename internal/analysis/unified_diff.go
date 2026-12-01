@@ -423,12 +423,8 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder) (UnifiedFileDiff, bool) {
 			stripAB = true
 		}
 		if stripAB {
-			if strings.HasPrefix(oldHdr, "a/") {
-				oldHdr = oldHdr[2:]
-			}
-			if strings.HasPrefix(newHdr, "b/") {
-				newHdr = newHdr[2:]
-			}
+			oldHdr = strings.TrimPrefix(oldHdr, "a/")
+			newHdr = strings.TrimPrefix(newHdr, "b/")
 		}
 	}
 

@@ -213,7 +213,7 @@ func planReview(g graph.Reader, opts Options, llmEnabled bool) (*reviewPlan, err
 	depth := ClassifyDepth(ChangedLinesFromDiff(diff), ChangedFilesFromDiff(diff), opts.Config)
 
 	var pack *ReviewPack
-	needPack := opts.IncludePack || (opts.UseLLM && llmEnabled && !(depthConfigured(opts.Config) && depth == DepthQuick))
+	needPack := opts.IncludePack || (opts.UseLLM && llmEnabled && (!depthConfigured(opts.Config) || depth != DepthQuick))
 	if needPack {
 		// The pack is built from a flat impact over the changed symbols so the
 		// caller's per-symbol impact map (used for risk ranking) need not be a
@@ -237,7 +237,8 @@ func planReview(g graph.Reader, opts Options, llmEnabled bool) (*reviewPlan, err
 // (off-disk / test path), and otherwise shelling out via the landed git
 // substrate.
 func buildSubstrate(g graph.Reader, opts Options, llmEnabled bool) (*ChangeView, *analysis.DiffResult, error) {
-	if opts.DiffResult != nil && (opts.ChangeView != nil || (!(opts.UseLLM && llmEnabled) && !opts.IncludePack)) {
+	useLLM := opts.UseLLM && llmEnabled
+	if opts.DiffResult != nil && (opts.ChangeView != nil || (!useLLM && !opts.IncludePack)) {
 		return opts.ChangeView, opts.DiffResult, nil
 	}
 
