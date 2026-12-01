@@ -284,7 +284,10 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 				for _, rr := range resolved {
 					fixtureRoots[rr.prefix] = rr.absPath
 				}
-				grants := mi.assignSlugs(nil, fixtureRoots, false)
+				var grants map[string]slugPair
+				if mi.configMgr != nil {
+					grants = mi.assignSlugs(nil, fixtureRoots, false)
+				}
 				for _, rr := range resolved {
 					wg.Add(1)
 					go func(r resolvedRepo) {
@@ -293,9 +296,13 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 						idx := mi.newPerRepoIndexerGuardedWithMode(r.cfg.Index, batchMode)
 						idx.SetRepoPrefix(r.prefix)
 						entryCopy := r.entry
-						_ = entryCopy
-						idx.SetWorkspaceID(grants[r.prefix].ws)
-						idx.SetProjectID(grants[r.prefix].proj)
+						if g, ok := grants[r.prefix]; ok {
+							idx.SetWorkspaceID(g.ws)
+							idx.SetProjectID(g.proj)
+						} else {
+							idx.SetWorkspaceID(resolveWorkspaceID(&entryCopy, r.cfg, r.prefix))
+							idx.SetProjectID(resolveProjectID(&entryCopy, r.cfg, r.prefix))
+						}
 						idx.SetTrackedRepoModules(trackedModules)
 						// Defer the per-repo cross-cutting passes (ResolveAll,
 						// semantic enrich, contract extract+commit) so they don't
