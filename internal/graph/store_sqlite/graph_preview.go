@@ -14,7 +14,7 @@ func (s *Store) ReadGraphPreview(ctx context.Context, includeCalls bool, size fu
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	// Use counts from the same snapshot to avoid repeatedly copying growing
 	// slices of display rows. The counts don't affect selection or degree.
 	var nodes, edges int
