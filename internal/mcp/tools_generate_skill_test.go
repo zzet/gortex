@@ -266,7 +266,7 @@ func TestMatchPathPattern(t *testing.T) {
 }
 
 func TestValidateSkillNameComponent(t *testing.T) {
-	valid := []string{"gortex-explore", "a", "skill_1", "...", "-leading-dash"}
+	valid := []string{"gortex-explore", "a", "skill_1", ".hidden", "-leading-dash"}
 	for _, name := range valid {
 		require.NoError(t, validateSkillNameComponent(name), "%q should be a valid component", name)
 	}
@@ -281,6 +281,9 @@ func TestValidateSkillNameComponent(t *testing.T) {
 		"trailing/",
 		`back\slash`,
 		"/absolute",
+		// Windows strips a trailing dot, so these name a different directory there.
+		"...",
+		"skill.",
 	}
 	for _, name := range invalid {
 		require.Error(t, validateSkillNameComponent(name), "%q must be refused", name)

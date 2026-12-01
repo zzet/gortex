@@ -72,7 +72,9 @@ Claude Code loads it.
 An agent session cannot write `.claude/skills/` (see
 [SECURITY.md](../SECURITY.md#file-system-access)), so for an agent the default
 destination is a staging folder, `.gortex/generated-skills/<name>/`. That
-folder is not indexed and is ignored by git. The result is marked
+folder is not indexed and is ignored by git; re-running the tool replaces a
+skill staged there before, and staging is refused if `.gortex` or the staging
+folder is a link. The result is marked
 `"staged": true` and carries a `next_step` message and a `move_command` that
 installs the skill once you have reviewed it, for example:
 

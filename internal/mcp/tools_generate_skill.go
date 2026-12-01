@@ -144,7 +144,7 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultError(gerr.Error()), nil
 	}
 	if delivery != nil && !dryRun {
-		if err := delivery.prepare(repoRoot); err != nil {
+		if err := delivery.prepare(ctx, s, repoRoot, absOutputDir); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -517,7 +517,30 @@ func validateSkillNameComponent(name string) error {
 			return fmt.Errorf("skill_name %q may only contain letters, digits, '-', '_' and '.' (got %q)", name, r)
 		}
 	}
+	// The skill directory is meant to move between machines, so names
+	// Windows cannot create (device names, with or without an extension) or
+	// silently alters (a trailing dot) are refused everywhere.
+	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return fmt.Errorf("skill_name %q may not end in '.' or a space", name)
+	}
+	if isWindowsReservedName(name) {
+		return fmt.Errorf("skill_name %q is a name Windows reserves for a device", name)
+	}
 	return nil
+}
+
+// isWindowsReservedName reports CON, PRN, AUX, NUL, COM1-9 and LPT1-9, in any
+// case, with or without an extension.
+func isWindowsReservedName(name string) bool {
+	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) {
+		return stem[3] >= '1' && stem[3] <= '9'
+	}
+	return false
 }
 
 // isAlwaysSkipped lists the directory bases that are noise in every

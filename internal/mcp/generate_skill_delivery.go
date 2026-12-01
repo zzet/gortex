@@ -20,8 +20,8 @@ type skillDelivery interface {
 	// defaultOutputDir is the directory SKILL.md and references/ are
 	// written to when output_dir is empty.
 	defaultOutputDir(repoRoot, skillName string) string
-	// prepare runs once before the first file is written there.
-	prepare(repoRoot string) error
+	// prepare runs once before the first file is written to outputDir.
+	prepare(ctx context.Context, s *Server, repoRoot, outputDir string) error
 	// annotate adds the delivery's own fields to the tool result.
 	annotate(result map[string]any, repoRoot, skillName, outputDir string, dryRun bool)
 }
@@ -44,7 +44,7 @@ func (installedSkillDelivery) defaultOutputDir(repoRoot, skillName string) strin
 	return installedSkillDir(repoRoot, skillName)
 }
 
-func (installedSkillDelivery) prepare(string) error { return nil }
+func (installedSkillDelivery) prepare(context.Context, *Server, string, string) error { return nil }
 
 func (installedSkillDelivery) annotate(map[string]any, string, string, string, bool) {}
 
@@ -62,15 +62,40 @@ func (stagedSkillDelivery) defaultOutputDir(repoRoot, skillName string) string {
 	return filepath.Join(repoRoot, stagedSkillsDir, skillName)
 }
 
-// prepare makes sure the state directory carries Gortex's git-ignore file, so
-// a staged skill never shows up as an untracked change to commit by accident.
-func (stagedSkillDelivery) prepare(repoRoot string) error {
-	dir := filepath.Join(repoRoot, workspace.IndexDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create %s: %w", dir, err)
+// prepare readies the staging directory. Every directory on the way —
+// .gortex, generated-skills and the skill's own — must be a real directory
+// (or not exist yet): a link there would carry the staged files, or the
+// git-ignore file, into whatever it points at, even another directory in the
+// repository that the ignore file would then hide from git. A skill staged
+// before is removed first, so a re-run leaves no stale references. The state
+// directory's git-ignore file is written, through the guarded output writer,
+// only when there is none.
+func (stagedSkillDelivery) prepare(ctx context.Context, s *Server, repoRoot, outputDir string) error {
+	stateDir := filepath.Join(repoRoot, workspace.IndexDir)
+	for _, dir := range []string{stateDir, filepath.Dir(outputDir), outputDir} {
+		fi, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", dir, err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("cannot stage the skill: %s is not a plain directory (a link or a file); remove it and retry", dir)
+		}
 	}
-	if _, err := workspace.EnsureIndexDirGitignore(dir); err != nil {
-		return fmt.Errorf("git-ignore %s: %w", dir, err)
+	if err := os.RemoveAll(outputDir); err != nil {
+		return fmt.Errorf("clear the previously staged skill %s: %w", outputDir, err)
+	}
+	gitignore := filepath.Join(stateDir, ".gitignore")
+	fi, err := os.Lstat(gitignore)
+	switch {
+	case os.IsNotExist(err):
+		return s.writeOutputFile(ctx, gitignore, []byte(workspace.DefaultIndexGitignore))
+	case err != nil:
+		return fmt.Errorf("inspect %s: %w", gitignore, err)
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("cannot stage the skill: %s is not a regular file (a link?); remove it and retry", gitignore)
 	}
 	return nil
 }
