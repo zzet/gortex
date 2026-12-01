@@ -306,6 +306,11 @@ func warnOnForeignProjectType(env agents.Env, path string) {
 	if !ok {
 		return
 	}
+	if !agents.IsGortexAuthoredMCPEntry(entry) {
+		// The user owns this entry; a foreign `type` on it is
+		// their deliberate config, not something we left behind.
+		return
+	}
 	if t, _ := entry["type"].(string); t != "" && t != stdioTransport {
 		internalutil.Warnf(env.Stderr,
 			"muse: %s carries \"type\": %q from another client, which this host does not load; Gortex tools will be missing here until the entry is typeless or \"stdio\"",

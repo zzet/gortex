@@ -134,7 +134,7 @@ func installGeneratedSkills(env agents.Env, opts agents.ApplyOpts) []agents.File
 	out := make([]agents.FileAction, 0, len(env.GeneratedSkills))
 	for _, s := range env.GeneratedSkills {
 		if !validSkillDir(s.DirName) {
-			internalutil.Warnf(env.Stderr, "skipping generated skill %q: Muse requires a lowercase, hyphenated name", s.DirName)
+			internalutil.Warnf(env.Stderr, "skipping generated skill %q: not a valid lowercase, hyphenated skill ID", s.DirName)
 			continue
 		}
 		path := generatedSkillPath(env.Root, s.DirName)

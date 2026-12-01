@@ -1,8 +1,10 @@
 package muse
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -322,6 +324,44 @@ func TestMuseGlobalLeavesTransportEntryAlone(t *testing.T) {
 	}
 	if _, hasType := entry["type"]; hasType {
 		t.Fatalf("must not add type next to transport, got %#v", entry["type"])
+	}
+}
+
+func TestMuseProjectWarnsOnForeignTypeOnly(t *testing.T) {
+	setup := func(t *testing.T, seed string) (agents.Env, *bytes.Buffer) {
+		t.Helper()
+		t.Setenv("XDG_CONFIG_HOME", "")
+		env, buf := agentstest.NewEnv(t)
+		if err := os.MkdirAll(configDir(env.Home), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := projectMCPPath(env.Root)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return env, buf
+	}
+
+	// Copilot's `local` on a Gortex-launching entry: warn, since the
+	// host will not load it.
+	env, buf := setup(t, `{"mcpServers":{"gortex":{"type":"local","command":"gortex","args":["mcp"]}}}`)
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !strings.Contains(buf.String(), "does not load") {
+		t.Fatalf("expected foreign-type warning, got: %q", buf.String())
+	}
+
+	// A user-owned remote entry is their deliberate config: silent.
+	env, buf = setup(t, `{"mcpServers":{"gortex":{"type":"http","command":"other-server","args":[]}}}`)
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if strings.Contains(buf.String(), "does not load") {
+		t.Fatalf("user-owned entry must not warn, got: %q", buf.String())
 	}
 }
 
