@@ -452,12 +452,24 @@ func scipNodesForDocuments(g graph.Store, index *SCIPIndex, repoPrefix string, l
 	return byFile, byID
 }
 
+// scipGraphPath turns a document's relative_path into the graph's file path.
+//
+// relative_path is relative to the root the indexer ran in, and the provider
+// runs every indexer with the repository root as its working directory, so the
+// graph path is the repo prefix joined to it — always. A path that happens to
+// begin with the prefix is not one that already carries it: a repository with a
+// top-level folder named after itself (a solution folder named for the product)
+// has files at <prefix>/<prefix>/…, and returning such a path unchanged filed
+// them one level too high, where nothing matched.
+//
+// The separator is normalised by hand rather than through filepath: an index
+// written on Windows uses backslashes, and it may be read on any host.
 func scipGraphPath(repoPrefix, relativePath string) string {
-	path := filepath.ToSlash(filepath.Clean(relativePath))
+	path := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(relativePath, `\`, "/")))
 	if path == "." || path == "" {
 		return ""
 	}
-	if repoPrefix == "" || path == repoPrefix || strings.HasPrefix(path, repoPrefix+"/") {
+	if repoPrefix == "" {
 		return path
 	}
 	return repoPrefix + "/" + strings.TrimPrefix(path, "/")
