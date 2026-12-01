@@ -1000,8 +1000,27 @@ func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, file
 		emitTSInterfaceMemberTypeRefs(def.Node, src, id, filePath, result)
 		// Generic-constraint type references (`interface Box<T extends Foo>`).
 		emitTSConstraintRefs(def.Node, id, filePath, src, result)
-		emitTSInterfaceMethodNodes(def.Node, src, name, id, filePath, result, seenIDs)
+		if !isTSDeclarationFile(filePath) {
+			emitTSInterfaceMethodNodes(def.Node, src, name, id, filePath, result, seenIDs)
+		}
 	}
+}
+
+// isTSDeclarationFile reports whether a path names a TypeScript declaration
+// file: `.d.ts`, `.d.mts` or `.d.cts`, the suffixes the compiler reserves for
+// files that carry declarations and no code.
+//
+// Such a file describes an API implemented somewhere else, usually outside the
+// repository, and is nothing but signatures — the DOM library's alone holds
+// about 1,500 interfaces and 3,600 method signatures. Interface members get no
+// node there: each would be a member with no body here, no implementation here
+// and almost never a caller here, and together they would outnumber the
+// repository's own symbols.
+func isTSDeclarationFile(filePath string) bool {
+	lower := strings.ToLower(filePath)
+	return strings.HasSuffix(lower, ".d.ts") ||
+		strings.HasSuffix(lower, ".d.mts") ||
+		strings.HasSuffix(lower, ".d.cts")
 }
 
 // emitTSInterfaceMethodNodes emits one method node per method signature of an
@@ -1021,6 +1040,7 @@ func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, file
 // a property signature, function-typed or not, stays a name in the "methods"
 // list as before. And only an interface declaration's members do: an object
 // type in a type alias or an inline annotation declares no named member.
+// Declaration files are left out by the caller (see isTSDeclarationFile).
 func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, ifaceID, filePath string, result *parser.ExtractionResult, seenIDs map[string]bool) {
 	var body *sitter.Node
 	for i, _nc := 0, int(ifaceNode.NamedChildCount()); i < _nc; i++ {

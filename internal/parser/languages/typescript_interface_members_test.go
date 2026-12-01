@@ -112,6 +112,46 @@ func TestTypeScriptExtractor_InterfaceMethodOverloads(t *testing.T) {
 	require.ElementsMatch(t, []int{2, 3}, lines)
 }
 
+// TestTypeScriptExtractor_DeclarationFilesGetNoInterfaceMethodNodes pins the
+// one place an interface's method signatures still get no node.
+//
+// A declaration file (`.d.ts`, `.d.mts`, `.d.cts` — the suffix the compiler
+// itself reserves for files that hold declarations and no code) describes an
+// API that is implemented somewhere else, usually outside the repository. It
+// is nothing but signatures: the DOM library's declaration file alone has
+// about 1,500 interfaces and 3,600 method signatures. A node for each would
+// swamp the graph with members that have no body here, no implementation here,
+// and almost never a caller here. The interface node and its "methods" list
+// are still emitted, exactly as before.
+func TestTypeScriptExtractor_DeclarationFilesGetNoInterfaceMethodNodes(t *testing.T) {
+	const src = `export interface Device {
+  stop(): void;
+  start(rate: number): Promise<void>;
+}
+`
+	for _, file := range []string{"types/device.d.ts", "types/device.d.mts", "types/device.d.cts"} {
+		t.Run(file, func(t *testing.T) {
+			result, err := NewTypeScriptExtractor().Extract(file, []byte(src))
+			require.NoError(t, err)
+			require.Empty(t, nodesOfKind(result.Nodes, graph.KindMethod))
+
+			var iface *graph.Node
+			for _, n := range result.Nodes {
+				if n.ID == file+"::Device" {
+					iface = n
+				}
+			}
+			require.NotNil(t, iface, "the interface itself is still extracted")
+			require.Equal(t, []string{"stop", "start"}, iface.Meta["methods"])
+		})
+	}
+
+	// A source file whose name merely contains ".d." is not a declaration file.
+	result, err := NewTypeScriptExtractor().Extract("src/device.d.model.ts", []byte(src))
+	require.NoError(t, err)
+	require.Len(t, nodesOfKind(result.Nodes, graph.KindMethod), 2)
+}
+
 // TestTypeScriptExtractor_ObjectTypeMethodsStayUnextracted: a method signature
 // in an object type that is not an interface declaration — a type alias, an
 // inline parameter type — names no declared member and gets no node.
