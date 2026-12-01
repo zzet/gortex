@@ -713,6 +713,7 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// Last remote removed — tear the router down so local dispatch
 		// returns to the direct in-process path.
 		c.liveRouter = nil
+		daemon.ClearRemoteWorkspaces()
 		if c.publishRouter != nil {
 			c.publishRouter(nil)
 		}
@@ -739,6 +740,10 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 			c.publishRouter(c.liveRouter)
 		}
 		wired = true
+	}
+	if c.multiIndexer != nil {
+		// The set of remote-hosted names changed with the servers config.
+		c.multiIndexer.RefreshSlugAssignments()
 	}
 	return json.Marshal(map[string]any{"servers": count, "router_wired": wired})
 }

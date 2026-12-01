@@ -4,12 +4,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -204,6 +206,18 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 			projTaken[c.opProj] = operator
 		}
 	}
+	// Names an operator-configured remote hosts are operator-owned too.
+	remote := map[string]bool{}
+	if hosts := mi.remoteHostsWorkspace; hosts != nil {
+		for _, c := range cands {
+			if cw := claimWS(c); cw != "" && hosts(cw) && c.opWS == "" {
+				remote[cw] = true
+				if _, taken := wsTaken[cw]; !taken || wsTaken[cw] == c.prefix {
+					wsTaken[cw] = operator
+				}
+			}
+		}
+	}
 	out := make(map[string]slugPair, len(cands))
 	grant := func(c *slugCandidate, kind, op, claim string, taken map[string]string) string {
 		if op != "" {
@@ -226,9 +240,10 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		return c.prefix
 	}
 	for _, c := range cands {
-		var cw, cp string
+		cw := claimWS(c)
+		var cp string
 		if c.cfg != nil {
-			cw, cp = c.cfg.Workspace, c.cfg.Project
+			cp = c.cfg.Project
 		}
 		out[c.prefix] = slugPair{
 			ws:   grant(c, "workspace", c.opWS, cw, wsTaken),
@@ -239,25 +254,130 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 }
 
 // gitFamily is the git common directory of root: the key every linked worktree
-// of one repository shares with its canonical checkout. "" when unknown.
+// of one repository shares with its canonical checkout. "" when unknown, and
+// "" for a linked worktree that git itself does not list under that common
+// directory: the worktree's gitdir must carry a `gitdir` file pointing back at
+// root's `.git`, so a hand-written `.git` file naming another repository's
+// directory cannot join its family.
 func gitFamily(root string) string {
 	if root == "" {
 		return ""
 	}
-	if dir := ResolveWorktree(root).GitCommonDir; dir != "" {
-		return pathkey.CanonicalPath(dir)
+	info := ResolveWorktree(root)
+	if info.GitCommonDir == "" {
+		return ""
 	}
-	return ""
+	if info.IsWorktree && !worktreeBackLinked(root) {
+		return ""
+	}
+	return pathkey.CanonicalPath(info.GitCommonDir)
 }
+
+// worktreeBackLinked reports whether the gitdir that root's `.git` file names
+// has a `gitdir` file pointing back at root's `.git`.
+func worktreeBackLinked(root string) bool {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	gitFile := filepath.Join(abs, ".git")
+	raw, err := os.ReadFile(gitFile)
+	if err != nil {
+		return false
+	}
+	wtGitDir := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(raw)), "gitdir:"))
+	if wtGitDir == "" {
+		return false
+	}
+	if !filepath.IsAbs(wtGitDir) {
+		wtGitDir = filepath.Join(abs, wtGitDir)
+	}
+	back, err := os.ReadFile(filepath.Join(wtGitDir, "gitdir"))
+	if err != nil {
+		return false
+	}
+	target := strings.TrimSpace(string(back))
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(wtGitDir, target)
+	}
+	return pathkey.EqualPaths(pathkey.CanonicalPath(target), pathkey.CanonicalPath(gitFile))
+}
+
+func claimWS(c *slugCandidate) string {
+	if c.cfg == nil {
+		return ""
+	}
+	return c.cfg.Workspace
+}
+
+// SetRemoteHostsWorkspace installs the predicate for workspace names hosted by
+// operator-configured remote servers (servers.toml workspaces and the cached
+// roster). A repo-local claim of such a name is refused: the name belongs to
+// the operator, so a repository cannot route its session to a remote by
+// claiming it. The function must be cheap and safe for concurrent use.
+func (mi *MultiIndexer) SetRemoteHostsWorkspace(fn func(name string) bool) {
+	if mi == nil {
+		return
+	}
+	mi.remoteHostsWorkspace = fn
+	mi.scheduleSlugReconcile()
+}
+
+// RefreshSlugAssignments re-evaluates the granted names now (after the remote
+// server set changed, for instance) and re-stamps any repo whose names differ.
+func (mi *MultiIndexer) RefreshSlugAssignments() { mi.scheduleSlugReconcile() }
 
 type slugReconciler struct {
 	mu      sync.Mutex
 	running bool
 	again   bool
+	// pending holds repos whose re-index failed or was interrupted; they stay
+	// stale until a re-index succeeds. verified remembers, per repo, the grant
+	// its stored stamps were last confirmed against.
+	pending  map[string]bool
+	verified map[string]string
 }
 
+func (r *slugReconciler) markPending(prefix string, on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if on {
+		if r.pending == nil {
+			r.pending = map[string]bool{}
+		}
+		r.pending[prefix] = true
+	} else {
+		delete(r.pending, prefix)
+	}
+}
+
+func (r *slugReconciler) isPending(prefix string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pending[prefix]
+}
+
+func (r *slugReconciler) verifiedFor(prefix, grant string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.verified[prefix] == grant
+}
+
+func (r *slugReconciler) setVerified(prefix, grant string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.verified == nil {
+		r.verified = map[string]string{}
+	}
+	r.verified[prefix] = grant
+}
+
+// slugRetryDelay spaces the retries of a failed name re-index.
+var slugRetryDelay = 5 * time.Second
+
 // scheduleSlugReconcile re-evaluates the granted names after the tracked set or
-// its config changed, coalescing bursts into one background pass.
+// its config changed, coalescing bursts into one background pass. A repo whose
+// re-index failed is retried.
 func (mi *MultiIndexer) scheduleSlugReconcile() {
 	if mi == nil || mi.configMgr == nil {
 		return
@@ -277,64 +397,108 @@ func (mi *MultiIndexer) scheduleSlugReconcile() {
 	r.running = true
 	r.mu.Unlock()
 	go func() {
-		for {
-			mi.ReconcileSlugAssignments()
+		for attempt := 0; ; {
+			_, failed := mi.reconcileSlugAssignments()
 			r.mu.Lock()
-			if !r.again {
+			retry := failed > 0 && attempt < 6
+			if !r.again && !retry {
 				r.running = false
 				r.mu.Unlock()
 				return
 			}
 			r.again = false
 			r.mu.Unlock()
+			if retry {
+				attempt++
+				time.Sleep(slugRetryDelay * time.Duration(attempt))
+			}
 		}
 	}()
 }
 
 // staleSlugRepos lists live repos whose stamped names differ from what the
-// current tracked set grants. A repo stamped with empty names is left to the
-// legacy backfill.
+// current tracked set grants: the live indexer's stamps differ, a previous
+// re-index of the repo did not finish, or (once per repo and grant) the names
+// stored on its nodes differ — which is what a restart leaves behind when the
+// grant changed while the daemon was down. A repo stamped with empty names is
+// left to the legacy backfill.
 func (mi *MultiIndexer) staleSlugRepos() []string {
 	want := mi.liveRepoSlugs()
 	var changed []string
+	checker, canCheck := mi.graph.(graph.RepoSlugMismatchChecker)
 	mi.mu.RLock()
+	idxs := make(map[string]*Indexer, len(want))
+	for prefix := range want {
+		idxs[prefix] = mi.indexers[prefix]
+	}
+	mi.mu.RUnlock()
 	for prefix, w := range want {
-		idx := mi.indexers[prefix]
-		if idx == nil || idx.WorkspaceID() == "" || idx.ProjectID() == "" {
+		idx := idxs[prefix]
+		if idx == nil {
+			continue
+		}
+		if mi.slugRec.isPending(prefix) {
+			changed = append(changed, prefix)
+			continue
+		}
+		if idx.WorkspaceID() == "" || idx.ProjectID() == "" {
 			continue
 		}
 		if idx.WorkspaceID() != w.ws || idx.ProjectID() != w.proj {
 			changed = append(changed, prefix)
+			continue
+		}
+		grant := w.ws + "\x00" + w.proj
+		if canCheck && !mi.slugRec.verifiedFor(prefix, grant) {
+			if checker.RepoSlugMismatch(prefix, w.ws, w.proj) {
+				changed = append(changed, prefix)
+				continue
+			}
+			mi.slugRec.setVerified(prefix, grant)
 		}
 	}
-	mi.mu.RUnlock()
 	return changed
 }
 
 // ReconcileSlugAssignments compares the names each live repo was stamped with
-// to what the current tracked set grants, and fully re-indexes any repo whose
-// names changed (a later-tracked repo's own name, or an operator pin, outranks
-// an earlier repo-local claim), so its nodes and contracts carry the new names.
-// A repo stamped with empty names is left to the legacy backfill. It returns
-// the number of repos re-indexed.
+// (live and stored) to what the current tracked set grants, and fully
+// re-indexes any repo whose names differ (a later-tracked repo's own name, or
+// an operator pin, outranks an earlier repo-local claim), so its nodes and
+// contracts carry the granted names. A repo stamped with empty names is left to
+// the legacy backfill. It returns the number of repos re-indexed.
 func (mi *MultiIndexer) ReconcileSlugAssignments() int {
+	n, _ := mi.reconcileSlugAssignments()
+	return n
+}
+
+func (mi *MultiIndexer) reconcileSlugAssignments() (reindexed, failed int) {
 	if mi == nil || mi.configMgr == nil {
-		return 0
+		return 0, 0
 	}
 	changed := mi.staleSlugRepos()
 	sort.Strings(changed)
-	n := 0
+	// A repo stays pending until its re-index succeeds, so an interrupted or
+	// failed pass is retried instead of only logged.
+	for _, prefix := range changed {
+		mi.slugRec.markPending(prefix, true)
+	}
+	want := mi.liveRepoSlugs()
 	for _, prefix := range changed {
 		if _, err := mi.IndexRepo(prefix); err != nil {
+			failed++
 			if mi.logger != nil {
-				mi.logger.Warn("re-indexing a repository after its workspace/project name changed failed", zap.String("repo", prefix), zap.Error(err))
+				mi.logger.Warn("re-indexing a repository after its workspace/project name changed failed; it will be retried", zap.String("repo", prefix), zap.Error(err))
 			}
 			continue
 		}
-		n++
+		mi.slugRec.markPending(prefix, false)
+		if w, ok := want[prefix]; ok {
+			mi.slugRec.setVerified(prefix, w.ws+"\x00"+w.proj)
+		}
+		reindexed++
 	}
-	if n > 0 {
+	if reindexed > 0 {
 		mi.ReconcileContractEdges()
 	}
-	return n
+	return reindexed, failed
 }

@@ -594,7 +594,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// One-time: keep repos that already share a repo-local workspace/project
 	// name, or declare cross_workspace_deps in their own config, working by
 	// pinning those as operator assignments. Runs before anything is tracked.
-	config.PinSharedRepoLocalSlugs(state.configManager.Global(), filepath.Join(platform.DataDir(), "repo-slug-pinning.done"), logger)
+	config.PinSharedRepoLocalSlugs(state.configManager.Global(), config.SlugPinningMarkerPath(state.configManager.Global()), daemon.HostsRemoteWorkspace, logger)
 
 	// Heal any duplicate tracked-repo entries that name the same directory
 	// under a different path spelling (case, or Unicode normalisation)

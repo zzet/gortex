@@ -381,6 +381,10 @@ func (mi *MultiIndexer) backfillWorkspaceSlugsWithImpact() (nodesStamped, contra
 	for prefix, sp := range mi.liveRepoSlugs() {
 		bySlug[prefix] = slugs(sp)
 	}
+	// Stored names that no longer match the grant (a restart after a name
+	// changed) are re-stamped in the background.
+	defer mi.scheduleSlugReconcile()
+
 	slugRows := make([]graph.WorkspaceSlug, 0, len(bySlug))
 	for prefix, s := range bySlug {
 		slugRows = append(slugRows, graph.WorkspaceSlug{

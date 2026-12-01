@@ -204,7 +204,16 @@ func VerificationCommand(testTargets []string, lang string) string {
 		if len(testTargets) == 0 {
 			return "pytest"
 		}
-		if words, ok := textsafe.ShellWords(uniqueSorted(testTargets)...); ok {
+		targets := uniqueSorted(testTargets)
+		rooted := make([]string, len(targets))
+		for i, t := range targets {
+			// A leading dash must not read as an option.
+			rooted[i] = t
+			if strings.HasPrefix(t, "-") {
+				rooted[i] = "./" + t
+			}
+		}
+		if words, ok := textsafe.ShellWords(rooted...); ok {
 			return "pytest " + words
 		}
 		return "pytest"

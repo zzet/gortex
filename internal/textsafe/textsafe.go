@@ -38,7 +38,7 @@ func InlineLabel(s string, max int) string {
 			space = b.Len() > 0
 			continue
 		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), unicode.Is(unicode.Zl, r), unicode.Is(unicode.Zp, r),
-			unicode.Is(unicode.Co, r), invisibleRune(r):
+			unicode.Is(unicode.Co, r), Invisible(r):
 			continue
 		case r == '`':
 			r = 'ʼ'
@@ -107,22 +107,27 @@ func ShellWords(parts ...string) (string, bool) {
 // ShellArg is ShellQuote for a command hint: the real value, quoted, or the
 // placeholder when the value cannot be quoted safely.
 func ShellArg(raw, placeholder string) string {
+	if len(raw) > 512 || strings.Contains(raw, "`") {
+		// Too long to show, or it would end the Markdown code span the hint
+		// sits in: no command is suggested for it.
+		return placeholder
+	}
 	if q, ok := ShellQuote(raw); ok {
 		return q
 	}
 	return placeholder
 }
 
-// invisibleRune reports characters that render as nothing (or as blanks) yet
+// Invisible reports characters that render as nothing (or as blanks) yet
 // are not whitespace or format characters: variation selectors, Hangul fillers,
 // the braille blank and the combining grapheme joiner.
-func invisibleRune(r rune) bool {
+func Invisible(r rune) bool {
 	switch {
 	case r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF:
 		return true
 	}
 	switch r {
-	case 0x3164, 0x115F, 0x1160, 0xFFA0, 0x2800, 0x034F:
+	case 0x3164, 0x115F, 0x1160, 0xFFA0, 0x2800, 0x034F, 0x180E, 0x17B4, 0x17B5, 0x2063, 0x2064, 0x061C:
 		return true
 	}
 	return false

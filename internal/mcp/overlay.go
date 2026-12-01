@@ -90,7 +90,7 @@ func (s *Server) wrapControlToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.T
 func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay bool) mcpserver.ToolHandlerFunc {
 	// Prompt-injection screening sits closest to the handler so it
 	// sees the real arguments and the real result (see sanitize.go).
-	h = s.sanitizeToolHandler(h)
+	h = s.sanitizeToolHandler(s.compactControlHandler(h))
 	// The hang firewall is the OUTERMOST layer (applied last, at the bottom
 	// of this function) so it bounds the whole middleware chain, not just the
 	// leaf handler — the overlay build, the freshness sweep, and the response

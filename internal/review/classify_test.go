@@ -147,3 +147,9 @@ func TestVerificationCommandQuotesRepoPaths(t *testing.T) {
 		t.Errorf("pytest target must be quoted: %q", got)
 	}
 }
+
+func TestVerificationCommandKeepsDashedPytestTargetsOutOfOptions(t *testing.T) {
+	if got := VerificationCommand([]string{"-k/test_a.py"}, "python"); got != "pytest ./-k/test_a.py" {
+		t.Errorf("a leading dash must not read as a pytest option: %q", got)
+	}
+}

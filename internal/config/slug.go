@@ -6,6 +6,8 @@ import (
 	"unicode/utf8"
 
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // ValidSlug reports whether s is an acceptable workspace / project name read
@@ -16,10 +18,13 @@ import (
 // all outside that set.
 func ValidSlug(s string) bool {
 	n := utf8.RuneCountInString(s)
-	if n < 1 || n > 64 || s[0] == ' ' || s[len(s)-1] == ' ' {
+	if n < 1 || n > 64 || s[0] == ' ' || s[len(s)-1] == ' ' || s == "." || s == ".." {
 		return false
 	}
 	for _, r := range s {
+		if textsafe.Invisible(r) {
+			return false
+		}
 		plain := unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '.' || r == '_' || r == '-'
 		if r == utf8.RuneError || !plain {
 			return false

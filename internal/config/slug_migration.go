@@ -27,9 +27,12 @@ import (
 // and returns without writing the marker, so the next start retries (the pins
 // stay in memory for this run). A rerun after the marker was lost pins only the
 // repo that holds a shared name today (the first by config order, or an entry
-// already pinned to it), never a repo that arrived later.
+// already pinned to it), never a repo that arrived later, and never
+// cross_workspace_deps. A workspace name an operator-configured remote hosts is
+// pinned the same way even when only one repo claims it, so existing routing
+// keeps working.
 // It returns the "repo kind=name" lines pinned.
-func PinSharedRepoLocalSlugs(gc *GlobalConfig, markerPath string, logger *zap.Logger) []string {
+func PinSharedRepoLocalSlugs(gc *GlobalConfig, markerPath string, hostsRemote func(string) bool, logger *zap.Logger) []string {
 	if gc == nil {
 		return nil
 	}
@@ -91,7 +94,8 @@ func PinSharedRepoLocalSlugs(gc *GlobalConfig, markerPath string, logger *zap.Lo
 		}
 	}
 	pin := func(name string, count int, held map[string]bool, current *string, label, kind string) {
-		if *current != "" || name == "" || count < 2 {
+		shared := count >= 2 || (kind == "workspace" && hostsRemote != nil && hostsRemote(name))
+		if *current != "" || name == "" || !shared {
 			return
 		}
 		if rerun && held[name] {
@@ -108,7 +112,7 @@ func PinSharedRepoLocalSlugs(gc *GlobalConfig, markerPath string, logger *zap.Lo
 	for _, c := range claims {
 		pin(c.localWS, byWS[c.ws], heldWS, &c.entry.Workspace, c.label, "workspace")
 		pin(c.localP, byProj[c.proj], heldProj, &c.entry.Project, c.label, "project")
-		if len(c.entry.CrossWorkspaceDeps) == 0 {
+		if !rerun && len(c.entry.CrossWorkspaceDeps) == 0 {
 			var keep []CrossWorkspaceDep
 			for _, d := range c.deps {
 				if d.Workspace != "" && textsafe.InlineLabel(d.Workspace, 200) == d.Workspace {
@@ -167,4 +171,13 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// SlugPinningMarkerPath is the marker file for the pinning pass: a separate
+// file next to the global config, so the config itself is not touched.
+func SlugPinningMarkerPath(gc *GlobalConfig) string {
+	if gc == nil || gc.ConfigPath() == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(gc.ConfigPath()), ".repo-slug-pinning.done")
 }

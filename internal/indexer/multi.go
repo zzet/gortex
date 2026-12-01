@@ -91,21 +91,22 @@ type MultiIndexer struct {
 	contractCoreRuntime atomic.Pointer[ContractCoreRuntimeHooks]
 	// contractSources caches the accepted bytes each journal fingerprinted,
 	// by source fingerprint, for contract analysis reads.
-	contractSources     *contractAcceptedSourceCache
-	contractSourcesOnce sync.Once
-	contractBaselineMu  sync.Mutex
-	contractBaselines   map[string]int
-	registry            *parser.Registry
-	search              search.Backend
-	embedder            embedding.Provider
-	repos               map[string]*RepoMetadata // repoPrefix → metadata
-	indexers            map[string]*Indexer      // repoPrefix → per-repo indexer
-	slugRec             slugReconciler           // coalesces name re-evaluation after tracking changes
-	slugEntries         sync.Map                 // repoPrefix → config.RepoEntry the repo was tracked with (operator names when not in the global config)
-	configMgr           *config.ConfigManager
-	logger              *zap.Logger
-	loggedCollisions    sync.Map
-	canonicalRoot       func(string) string
+	contractSources      *contractAcceptedSourceCache
+	contractSourcesOnce  sync.Once
+	contractBaselineMu   sync.Mutex
+	contractBaselines    map[string]int
+	registry             *parser.Registry
+	search               search.Backend
+	embedder             embedding.Provider
+	repos                map[string]*RepoMetadata // repoPrefix → metadata
+	indexers             map[string]*Indexer      // repoPrefix → per-repo indexer
+	remoteHostsWorkspace func(string) bool        // reports a workspace name hosted by a configured remote (operator-owned)
+	slugRec              slugReconciler           // coalesces name re-evaluation after tracking changes
+	slugEntries          sync.Map                 // repoPrefix → config.RepoEntry the repo was tracked with (operator names when not in the global config)
+	configMgr            *config.ConfigManager
+	logger               *zap.Logger
+	loggedCollisions     sync.Map
+	canonicalRoot        func(string) string
 	// prefixStats bounds only the filesystem observations used to establish
 	// prefix ownership. A timed-out native Stat is not a store producer.
 	prefixStats prefixStatAllowance

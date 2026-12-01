@@ -512,6 +512,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		return ready, phase
 	}
 	disp := newMCPDispatcher(state.mcpServer, state.multiIndexer, logger)
+	state.multiIndexer.SetRemoteHostsWorkspace(daemon.HostsRemoteWorkspace)
 	installRepoLoadTracking(state, disp)
 	// The local executor + the dispatcher's SetRouter are handed to the
 	// controller so ControlProxy can build/publish/tear-down the router

@@ -69,3 +69,15 @@ func TestShellQuote(t *testing.T) {
 		t.Errorf("words: %q", w)
 	}
 }
+
+func TestShellArgSkipsBacktickAndOverlongValues(t *testing.T) {
+	if got := ShellArg("/p/a`b", "<path>"); got != "<path>" {
+		t.Errorf("a backtick would end the Markdown code span: %q", got)
+	}
+	if got := ShellArg(strings.Repeat("a", 600), "<path>"); got != "<path>" {
+		t.Errorf("an overlong value must not be shown: %d", len(got))
+	}
+	if got := ShellArg("/p/a b", "<path>"); got != "'/p/a b'" {
+		t.Errorf("ordinary values are quoted: %q", got)
+	}
+}

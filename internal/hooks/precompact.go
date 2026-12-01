@@ -257,6 +257,18 @@ func jsonRows(v any) []map[string]any {
 	return nil
 }
 
+// inertText renders multi-line tool text one inert line at a time: each line
+// loses control, bidi and invisible characters and backticks and is bounded to
+// width runes. Lines already split from the tool's text stay lines; a hostile
+// name cannot add formatting to them.
+func inertText(s string, width int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = textsafe.InlineLabel(l, width)
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
 // inertLines is cappedLines for compact tool text that quotes repo-derived
 // symbol names: each line is rendered as one bounded, inert line.
 func inertLines(s string, max int) string {

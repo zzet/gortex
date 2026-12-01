@@ -69,7 +69,7 @@ func TestRepoLocalCrossWorkspaceDepsAreOperatorOnly(t *testing.T) {
 	require.Empty(t, cm.GetRepoConfig("r").CrossWorkspaceDeps, "a repo cannot widen its own workspace reach")
 
 	marker := filepath.Join(t.TempDir(), "done")
-	pinned := PinSharedRepoLocalSlugs(cm.Global(), marker, nil)
+	pinned := PinSharedRepoLocalSlugs(cm.Global(), marker, nil, nil)
 	require.Len(t, pinned, 1)
 	cm.LoadWorkspaceConfig("r", repo)
 	deps := cm.GetRepoConfig("r").CrossWorkspaceDeps
@@ -77,7 +77,71 @@ func TestRepoLocalCrossWorkspaceDepsAreOperatorOnly(t *testing.T) {
 	assert.Equal(t, "other", deps[0].Workspace)
 	// Nothing needed pinning twice, and a start with nothing to pin never rewrites the config.
 	before, _ := os.ReadFile(gp)
-	assert.Empty(t, PinSharedRepoLocalSlugs(cm.Global(), filepath.Join(t.TempDir(), "other-marker"), nil))
+	assert.Empty(t, PinSharedRepoLocalSlugs(cm.Global(), filepath.Join(t.TempDir(), "other-marker"), nil, nil))
 	after, _ := os.ReadFile(gp)
 	assert.Equal(t, string(before), string(after))
+}
+
+func TestValidSlugRejectsInvisibleAndDotNames(t *testing.T) {
+	for _, bad := range []string{".", "..", "aㅤb", "ᅟ", "a⠀b", "a​b", "ㅤ", "a️b"} {
+		assert.False(t, ValidSlug(bad), "%q", bad)
+	}
+	assert.True(t, ValidSlug("a.b"))
+	assert.True(t, ValidSlug("..a"))
+}
+
+// TestPinningRerunAfterMarkerLoss: with the marker lost, only the current
+// holder of a shared name keeps it; a repo that arrived later is not pinned and
+// cross_workspace_deps are never pinned on a rerun.
+func TestPinningRerunAfterMarkerLoss(t *testing.T) {
+	a, b, c := t.TempDir(), t.TempDir(), t.TempDir()
+	yaml := "workspace: team\n"
+	for _, d := range []string{a, b} {
+		require.NoError(t, os.WriteFile(filepath.Join(d, ".gortex.yaml"), []byte(yaml), 0o644))
+	}
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(gp, []byte("repos:\n  - path: "+a+"\n    name: ra\n  - path: "+b+"\n    name: rb\n"), 0o644))
+	cm, err := NewConfigManager(gp)
+	require.NoError(t, err)
+	marker := SlugPinningMarkerPath(cm.Global())
+	assert.Equal(t, filepath.Dir(gp), filepath.Dir(marker), "the marker lives next to the config, not in it")
+	require.Len(t, PinSharedRepoLocalSlugs(cm.Global(), marker, nil, nil), 2)
+	_, err = os.Stat(marker)
+	require.NoError(t, err)
+
+	// A third repo claims the same name later, and declares dependencies; the marker is lost.
+	require.NoError(t, os.WriteFile(filepath.Join(c, ".gortex.yaml"),
+		[]byte(yaml+"cross_workspace_deps:\n  - workspace: x\n    modules: [m]\n    mode: read-only\n"), 0o644))
+	require.NoError(t, cm.Global().AddRepo(RepoEntry{Path: c, Name: "rc"}))
+	require.NoError(t, os.Remove(marker))
+	assert.Empty(t, PinSharedRepoLocalSlugs(cm.Global(), marker, nil, nil), "a rerun pins neither the late claimant nor its dependencies")
+	for _, e := range cm.Global().ReposSnapshot() {
+		if e.Name == "rc" {
+			assert.Empty(t, e.Workspace)
+			assert.Empty(t, e.CrossWorkspaceDeps)
+		}
+	}
+}
+
+// TestPinningGrandfathersRemoteHostedNames: a repo-local claim of a workspace a
+// configured remote hosts is pinned into the operator config even when only one
+// repo claims it.
+func TestPinningGrandfathersRemoteHostedNames(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(a, ".gortex.yaml"), []byte("workspace: remote-ws\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(b, ".gortex.yaml"), []byte("workspace: private\n"), 0o644))
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(gp, []byte("repos:\n  - path: "+a+"\n    name: ra\n  - path: "+b+"\n    name: rb\n"), 0o644))
+	cm, err := NewConfigManager(gp)
+	require.NoError(t, err)
+	pinned := PinSharedRepoLocalSlugs(cm.Global(), filepath.Join(t.TempDir(), "m"), func(n string) bool { return n == "remote-ws" }, nil)
+	require.Len(t, pinned, 1)
+	for _, e := range cm.Global().ReposSnapshot() {
+		switch e.Name {
+		case "ra":
+			assert.Equal(t, "remote-ws", e.Workspace)
+		case "rb":
+			assert.Empty(t, e.Workspace, "a private lone claim is not operator-owned")
+		}
+	}
 }

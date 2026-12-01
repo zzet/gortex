@@ -1621,16 +1621,16 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		}
 		for _, t := range targets {
 			if len(t.Functions) > 0 {
-				fmt.Fprintf(&b, "%s %s\n", t.File, strings.Join(t.Functions, " "))
+				fmt.Fprintf(&b, "%s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
 			} else {
-				fmt.Fprintf(&b, "%s\n", t.File)
+				fmt.Fprintf(&b, "%s\n", compactField(t.File))
 			}
 		}
 		for _, c := range runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
 		if len(uncovered) > 0 {
-			fmt.Fprintf(&b, "uncovered: %s\n", strings.Join(uncovered, " "))
+			fmt.Fprintf(&b, "uncovered: %s\n", compactField(strings.Join(uncovered, " ")))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}

@@ -100,7 +100,9 @@ func NewRouter(rc RouterConfig) *Router {
 		clients:      make(map[string]*ServerClient),
 		localExecute: rc.LocalExecute,
 	}
-	r.state.Store(&routerState{cfg: rc.Servers, rosters: rc.Rosters})
+	st := &routerState{cfg: rc.Servers, rosters: rc.Rosters}
+	r.state.Store(st)
+	currentRouterState.Store(st)
 	if r.logger == nil {
 		r.logger = zap.NewNop()
 	}
@@ -383,7 +385,9 @@ func (r *Router) ReloadConfig(cfg *ServersConfig, rosters *WorkspaceRosterCache)
 	if r == nil {
 		return
 	}
-	old := r.state.Swap(&routerState{cfg: cfg, rosters: rosters})
+	next := &routerState{cfg: cfg, rosters: rosters}
+	currentRouterState.Store(next)
+	old := r.state.Swap(next)
 	if old != nil && old.rosters != nil {
 		old.rosters.Invalidate()
 	}
@@ -436,4 +440,35 @@ func (r *Router) LookupForCwd(cwd, scopeOverride string) LookupResult {
 		return LookupResult{}
 	}
 	return RouteForCwd(st.cfg, st.rosters, r.resolveCwd, cwd, scopeOverride)
+}
+
+// currentRouterState is the routing state of the process's router, kept so the
+// indexer can ask which workspace names a configured remote hosts.
+var currentRouterState atomic.Pointer[routerState]
+
+// ClearRemoteWorkspaces forgets the configured remotes (the last remote was
+// removed).
+func ClearRemoteWorkspaces() { currentRouterState.Store(nil) }
+
+// HostsRemoteWorkspace reports whether an operator-configured remote server
+// hosts the named workspace, by its declared workspaces list or its fresh
+// cached roster.
+func HostsRemoteWorkspace(name string) bool {
+	st := currentRouterState.Load()
+	if st == nil || st.cfg == nil || name == "" {
+		return false
+	}
+	for i := range st.cfg.Server {
+		for _, w := range st.cfg.Server[i].Workspaces {
+			if w == name {
+				return true
+			}
+		}
+		if st.rosters != nil {
+			if _, exists, fresh := st.rosters.Lookup(st.cfg.Server[i].Slug, name); exists && fresh {
+				return true
+			}
+		}
+	}
+	return false
 }

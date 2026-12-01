@@ -73,3 +73,12 @@ func TestInertRowsSanitisesEachItemBeforeJoining(t *testing.T) {
 		t.Errorf("fallback changed: %q", got)
 	}
 }
+
+func TestInertTextKeepsEachLineInertAndBounded(t *testing.T) {
+	got := inertText("ok\nsrc/a.go::F`x\u202e "+strings.Repeat("y", 5000)+"\n", 100)
+	for _, line := range strings.Split(strings.TrimSpace(got), "\n") {
+		if utf8.RuneCountInString(line) > 100 || strings.ContainsAny(line, "`\u202e") {
+			t.Errorf("line not inert or bounded: %q", line)
+		}
+	}
+}
