@@ -673,8 +673,25 @@ func TestIsGitDirectory(t *testing.T) {
 	if isGitDirectory(mk(t, map[string]string{"HEAD": "ref: refs/heads/main\n"})) {
 		t.Error("HEAD alone is not a git directory")
 	}
-	if isGitDirectory(mk(t, map[string]string{"HEAD": "garbage\n"}, "objects", "refs")) {
-		t.Error("an invalid HEAD is not a git directory")
+	// git also rejects a HEAD it cannot parse; accepting it is the safe
+	// direction (a superset only costs a refusal).
+	if !isGitDirectory(mk(t, map[string]string{"HEAD": "garbage\n"}, "objects", "refs")) {
+		t.Error("any HEAD with objects and refs counts")
+	}
+	if !isGitDirectory(mk(t, map[string]string{"HEAD": strings.Repeat("a", 40) + "\njunk\n"}, "objects", "refs")) {
+		t.Error("a HEAD with trailing data after the object id counts")
+	}
+	for _, name := range []string{" c", "c ", "c"} {
+		d := mk(t, map[string]string{"HEAD": "ref: refs/heads/main\n", "commondir": name + "\n"})
+		if err := os.MkdirAll(filepath.Join(d, name, "objects"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(d, name, "refs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !isGitDirectory(d) {
+			t.Errorf("commondir %q read literally must be found", name)
+		}
 	}
 	common := mk(t, nil, "objects", "refs")
 	if !isGitDirectory(mk(t, map[string]string{"HEAD": "ref: refs/heads/wt\n", "commondir": common + "\n"})) {

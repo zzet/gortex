@@ -95,6 +95,47 @@ func NewNestedPath(t testing.TB, rootName string, levels ...string) (string, *Re
 	return root, sub
 }
 
+// TrailHEAD rewrites the repository's HEAD as its commit id followed by
+// trailing data. git still reads that as a detached HEAD; a reader that
+// insists the whole file be an object id would not.
+func (r *Repo) TrailHEAD(t testing.TB) {
+	t.Helper()
+	oid := gitT(t, r.Dir, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(r.Dir, ".git", "HEAD"), oid+"\njunk after the object id\n")
+}
+
+// MoveToCommonDir moves everything in the repository's .git except HEAD and
+// index into a common directory named name inside it, and points .git's
+// commondir at it, as linked worktrees do. git reads commondir literally up
+// to trailing CR/LF, so a name with leading or trailing spaces must be
+// found as written.
+func (r *Repo) MoveToCommonDir(t testing.TB, name string) {
+	t.Helper()
+	gd := filepath.Join(r.Dir, ".git")
+	common := filepath.Join(gd, name)
+	entries, err := os.ReadDir(gd)
+	if err != nil {
+		t.Fatalf("read .git: %v", err)
+	}
+	if err := os.Mkdir(common, 0o755); err != nil {
+		t.Fatalf("mkdir common dir: %v", err)
+	}
+	for _, e := range entries {
+		if e.Name() == "HEAD" || e.Name() == "index" {
+			continue
+		}
+		if err := os.Rename(filepath.Join(gd, e.Name()), filepath.Join(common, e.Name())); err != nil {
+			t.Fatalf("move %s: %v", e.Name(), err)
+		}
+	}
+	head, err := os.ReadFile(filepath.Join(gd, "HEAD"))
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+	writeFile(t, filepath.Join(common, "HEAD"), string(head))
+	writeFile(t, filepath.Join(gd, "commondir"), name+"\n")
+}
+
 // NewPromisor creates a repository configured as a partial clone whose
 // promisor remote is an ext:: transport running a planted program, and
 // removes one committed blob so reading it would trigger a lazy fetch.

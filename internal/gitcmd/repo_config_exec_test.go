@@ -82,6 +82,24 @@ func TestRunNeverExecutesNestedRepositoryPrograms(t *testing.T) {
 		{"newline-mid", func(t testing.TB) (string, *hostilegit.Repo) {
 			return hostilegit.NewNestedPath(t, "root", "mi\nd", "sub")
 		}},
+		// A .git git accepts though a stricter reading would not: a HEAD
+		// with data after the object id, and a commondir naming a directory
+		// with leading or trailing spaces.
+		{"trailing-head", func(t testing.TB) (string, *hostilegit.Repo) {
+			root, sub := hostilegit.NewNested(t)
+			sub.TrailHEAD(t)
+			return root, sub
+		}},
+		{"spaced-commondir-leading", func(t testing.TB) (string, *hostilegit.Repo) {
+			root, sub := hostilegit.NewNested(t)
+			sub.MoveToCommonDir(t, " c")
+			return root, sub
+		}},
+		{"spaced-commondir-trailing", func(t testing.TB) (string, *hostilegit.Repo) {
+			root, sub := hostilegit.NewNested(t)
+			sub.MoveToCommonDir(t, "c ")
+			return root, sub
+		}},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			root, sub := layout.build(t)

@@ -697,59 +697,71 @@ func locateIndex(ctx context.Context, r repoRef) (top, index string, hashSize in
 // populated reports whether git would look inside the submodule at sub:
 // its .git (followed if it is a symbolic link) is, or is a gitfile pointing
 // at, what git itself accepts as a git directory. A directory git does not
-// accept is skipped by git too, so no driver of it can run; one it does
-// accept is walked, and a lookup failing there refuses to run git.
+// accept is skipped by git too (or makes git fail outright), so no driver
+// of it can run; one it does accept is walked, and a lookup failing there
+// refuses to run git. Every test here is at most as strict as git's, and
+// where git reads a path more literally than a lenient reading would, both
+// readings are tried.
 func populated(sub string) bool {
 	dotgit := filepath.Join(sub, ".git")
 	info, err := os.Stat(dotgit)
 	if err != nil {
 		return false
 	}
-	gitdir := dotgit
-	if !info.IsDir() {
-		data, err := os.ReadFile(dotgit)
-		if err != nil {
-			return false
+	if info.IsDir() {
+		return isGitDirectory(dotgit)
+	}
+	data, err := os.ReadFile(dotgit)
+	if err != nil {
+		return false
+	}
+	// git takes everything after "gitdir: " up to trailing CR/LF; a lenient
+	// reading also trims spaces.
+	var targets []string
+	if rest, ok := strings.CutPrefix(string(data), "gitdir: "); ok {
+		targets = append(targets, strings.TrimRight(rest, "\r\n"))
+	}
+	if rest, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:"); ok {
+		targets = append(targets, strings.TrimSpace(rest))
+	}
+	for _, target := range targets {
+		if target == "" {
+			continue
 		}
-		target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
-		if !ok {
-			return false
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(sub, target)
 		}
-		gitdir = strings.TrimSpace(target)
-		if !filepath.IsAbs(gitdir) {
-			gitdir = filepath.Join(sub, gitdir)
+		if isGitDirectory(target) {
+			return true
 		}
 	}
-	return isGitDirectory(gitdir)
+	return false
 }
 
-// isGitDirectory mirrors git's is_git_directory: a HEAD that names a ref or
-// an object, and objects/ and refs/ in the directory or in the common
-// directory its commondir file names. Each test is at most as strict as
-// git's, so a directory git accepts is never reported as not one (which
-// would let its drivers run unseen); one git rejects may still be reported
-// as one, which only costs a refusal.
+// isGitDirectory is a superset of git's is_git_directory: a HEAD that
+// exists (git also checks its content; any content is accepted here), and
+// objects/ and refs/ in the directory or in the common directory its
+// commondir file names. git reads commondir up to trailing CR/LF; the
+// space-trimmed and first-line readings are tried as well. Reporting a
+// directory git rejects as one only costs a refusal; the reverse would let
+// its drivers run unseen.
 func isGitDirectory(dir string) bool {
-	head := filepath.Join(dir, "HEAD")
-	if info, err := os.Lstat(head); err != nil {
+	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); err != nil {
 		return false
-	} else if info.Mode()&os.ModeSymlink == 0 {
-		data, err := os.ReadFile(head)
-		if err != nil {
-			return false
-		}
-		content := strings.TrimSpace(string(data))
-		if !strings.HasPrefix(content, "ref:") && !isHexObjectID(content) {
-			return false
-		}
 	}
 	dirs := []string{dir}
 	if data, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
-		common := strings.TrimSpace(string(data))
-		if !filepath.IsAbs(common) {
-			common = filepath.Join(dir, common)
+		raw := strings.TrimRight(string(data), "\r\n")
+		first, _, _ := strings.Cut(string(data), "\n")
+		for _, c := range []string{raw, strings.TrimSpace(raw), strings.TrimRight(first, "\r")} {
+			if c == "" {
+				continue
+			}
+			if !filepath.IsAbs(c) {
+				c = filepath.Join(dir, c)
+			}
+			dirs = append(dirs, c)
 		}
-		dirs = append(dirs, common)
 	}
 	for _, d := range dirs {
 		_, objErr := os.Stat(filepath.Join(d, "objects"))
@@ -759,18 +771,6 @@ func isGitDirectory(dir string) bool {
 		}
 	}
 	return false
-}
-
-func isHexObjectID(s string) bool {
-	if len(s) < 40 {
-		return false
-	}
-	for _, c := range s {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
-			return false
-		}
-	}
-	return true
 }
 
 func stampOrigins(dir string, entries []configEntry) []fileStamp {
