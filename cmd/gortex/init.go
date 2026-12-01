@@ -27,6 +27,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/kilocode"
 	"github.com/zzet/gortex/internal/agents/kimi"
 	"github.com/zzet/gortex/internal/agents/kiro"
+	"github.com/zzet/gortex/internal/agents/muse"
 	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/openclaw"
 	"github.com/zzet/gortex/internal/agents/opencode"
@@ -134,6 +135,7 @@ func buildRegistry() *agents.Registry {
 	r.Register(kimi.New())
 	r.Register(kilocode.New())
 	r.Register(kiro.New())
+	r.Register(muse.New())
 	r.Register(ohmypi.New())
 	r.Register(opencode.New())
 	r.Register(openclaw.New())

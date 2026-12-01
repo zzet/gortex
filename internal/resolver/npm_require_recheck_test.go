@@ -52,7 +52,8 @@ func TestNpmRequireRecheckScopesHydration(t *testing.T) {
 		cr.SetNpmPackageLookup(func(string) map[string]NpmPackageTarget { return nil })
 		cr.SetNpmRequireRecheck(recheck)
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		_, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		require.NoError(t, err)
 		return wrapped
 	}
 
@@ -127,7 +128,8 @@ func TestNpmRequireRecheckSkipsPlainESCrossRepoCalls(t *testing.T) {
 	doneCalls := 0
 	cr.SetNpmRequireRecheck(func() ([]string, func()) { return nil, func() { doneCalls++ } })
 	memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-	cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+	_, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+	require.NoError(t, err)
 	require.Zero(t, wrapped.sitesHydrated, "unstamped ES-import cross-repo calls must not be hydrated")
 	require.Equal(t, 1, doneCalls)
 
@@ -136,7 +138,8 @@ func TestNpmRequireRecheckSkipsPlainESCrossRepoCalls(t *testing.T) {
 	cr2 := NewCrossRepo(counted)
 	cr2.SetNpmPackageLookup(func(string) map[string]NpmPackageTarget { return nil })
 	cr2.SetNpmRequireRecheck(func() ([]string, func()) { return []string{}, func() { doneCalls++ } })
-	cr2.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+	_, err = cr2.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+	require.NoError(t, err)
 	require.Zero(t, counted.seqCalls, "empty targetRepos must short-circuit before scanning EdgeCrossRepoCalls")
 	require.Equal(t, 2, doneCalls)
 }
@@ -171,7 +174,8 @@ func TestNpmRequireRecheckReadErrorDoesNotMarkDone(t *testing.T) {
 		doneCalls := 0
 		cr.SetNpmRequireRecheck(func() ([]string, func()) { return nil, func() { doneCalls++ } })
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+		_, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+		require.NoError(t, err)
 		require.Zero(t, doneCalls)
 		require.NotEmpty(t, logs.All())
 	})
@@ -186,7 +190,8 @@ func TestNpmRequireRecheckReadErrorDoesNotMarkDone(t *testing.T) {
 		doneCalls := 0
 		cr.SetNpmRequireRecheck(func() ([]string, func()) { return nil, func() { doneCalls++ } })
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+		_, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+		require.NoError(t, err)
 		require.Zero(t, doneCalls)
 	})
 
@@ -203,7 +208,8 @@ func TestNpmRequireRecheckReadErrorDoesNotMarkDone(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		_, err = cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		require.NoError(t, err)
 		require.Zero(t, doneCalls)
 	})
 }
@@ -445,7 +451,8 @@ func TestTrackedNpmBatchWarmZeroPointReads(t *testing.T) {
 				counted := &npmBatchWarmCountingStore{Store: base}
 				cr1 := makeResolver(counted)
 				memo1 := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-				mutated := cr1.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo1)
+				mutated, err := cr1.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo1)
+				require.NoError(t, err)
 				require.False(t, mutated, "all valid require calls must stay resolved")
 				require.Empty(t, counted.pointGetNodeIDs, "phase 1 must issue 0 point GetNode calls")
 				require.Empty(t, counted.pointGetOutEdgeIDs, "phase 1 must issue 0 point GetOutEdges calls")
@@ -462,7 +469,8 @@ func TestTrackedNpmBatchWarmZeroPointReads(t *testing.T) {
 				counted.resetCounts()
 				cr2 := makeResolver(counted)
 				memo2 := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-				mutated = cr2.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo2)
+				mutated, err = cr2.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo2)
+				require.NoError(t, err)
 				require.True(t, mutated, "ambiguous/retargeted barrel calls must be restubbed")
 				require.Empty(t, counted.pointGetNodeIDs, "phase 2 restub must issue 0 point GetNode calls")
 				require.Empty(t, counted.pointGetOutEdgeIDs, "phase 2 restub must issue 0 point GetOutEdges calls")

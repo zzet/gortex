@@ -3,7 +3,9 @@ package scip
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestSCIPContextHelper(t *testing.T) {
@@ -33,6 +36,69 @@ func TestEnrichRepoContextCancelsIndexerProcess(t *testing.T) {
 	assert.True(t, result.Partial)
 	assert.Contains(t, result.AbortReason, "deadline exceeded")
 	assert.Less(t, time.Since(start), 2*time.Second, "cancelled SCIP child must not outlive the manager deadline")
+}
+
+// TestSCIPTreeHelper stands in for an index tool started through a launcher:
+// as "launcher" it starts itself again as "tool", handing over its output, and
+// waits; as "tool" it records its process ID and runs for a minute.
+func TestSCIPTreeHelper(t *testing.T) {
+	switch os.Getenv("GORTEX_SCIP_TREE_HELPER") {
+	case "launcher":
+		tool := exec.Command(os.Args[0], "-test.run=^TestSCIPTreeHelper$")
+		tool.Env = append(os.Environ(), "GORTEX_SCIP_TREE_HELPER=tool")
+		tool.Stdout, tool.Stderr = os.Stdout, os.Stderr
+		if err := tool.Start(); err != nil {
+			os.Exit(3)
+		}
+		time.Sleep(time.Minute)
+	case "tool":
+		_ = os.WriteFile(os.Getenv("GORTEX_SCIP_TREE_PIDFILE"), []byte(strconv.Itoa(os.Getpid())), 0o644)
+		time.Sleep(time.Minute)
+	}
+}
+
+// TestEnrichRepoContextStopsTheToolBehindALauncher: Gortex is often pointed at
+// a launcher (a .cmd file, npm's wrapper for a Node program) rather than the
+// index tool itself. Stopping a run — at its time limit, or when the daemon
+// stops — must stop the tool too, and the run must return. Killing only the
+// launcher left the tool running, and because the tool held the launcher's
+// output open, the run waited for it to finish: a Python index ran on for 46
+// minutes after the daemon that started it had stopped.
+func TestEnrichRepoContextStopsTheToolBehindALauncher(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "tool.pid")
+	t.Setenv("GORTEX_SCIP_TREE_HELPER", "launcher")
+	t.Setenv("GORTEX_SCIP_TREE_PIDFILE", pidFile)
+	p := NewProvider(os.Args[0], []string{"-test.run=^TestSCIPTreeHelper$", "--"}, []string{"go"}, 30, zap.NewNop())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		// Cancel once the tool is running, not before the launcher started it.
+		for range 200 {
+			if _, err := os.Stat(pidFile); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	start := time.Now()
+	result, err := p.EnrichRepoContext(ctx, graph.New(), "", t.TempDir(), nil)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Partial)
+	assert.Less(t, time.Since(start), 20*time.Second, "a stopped run must return without waiting for the tool")
+
+	raw, err := os.ReadFile(pidFile)
+	require.NoError(t, err, "the launcher never started the tool")
+	toolPID, err := strconv.Atoi(string(raw))
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool { return !platform.ProcessAlive(toolPID) }, 5*time.Second, 50*time.Millisecond,
+		"the tool behind the launcher must be stopped with it")
+	if platform.ProcessAlive(toolPID) {
+		_ = platform.KillProcess(toolPID)
+	}
 }
 
 func TestSCIPProtobufRoundTrip(t *testing.T) {

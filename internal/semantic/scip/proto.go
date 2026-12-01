@@ -127,9 +127,9 @@ func encodeSCIPForTesting(index *SCIPIndex) []byte {
 func encodeSCIPDocumentForTesting(doc *SCIPDocument) []byte {
 	var buf []byte
 
-	// field 4: relative_path
+	// field 1: relative_path
 	if doc.RelativePath != "" {
-		buf = appendTag(buf, 4, 2)
+		buf = appendTag(buf, 1, 2)
 		buf = appendBytes(buf, []byte(doc.RelativePath))
 	}
 
@@ -210,8 +210,12 @@ func encodeSCIPRelationshipForTesting(rel *SCIPRelationship) []byte {
 		buf = appendTag(buf, 1, 2)
 		buf = appendBytes(buf, []byte(rel.Symbol))
 	}
-	if rel.IsImplementation {
+	if rel.IsReference {
 		buf = appendTag(buf, 2, 0)
+		buf = binary.AppendUvarint(buf, 1)
+	}
+	if rel.IsImplementation {
+		buf = appendTag(buf, 3, 0)
 		buf = binary.AppendUvarint(buf, 1)
 	}
 

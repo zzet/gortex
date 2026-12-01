@@ -60,7 +60,13 @@ func (s *Server) handleGetRepoOutline(ctx context.Context, req mcp.CallToolReque
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
-const outlineMostImportedLimit = 10
+const (
+	outlineMostImportedLimit = 10
+	// outlineImportTargetBatchSize bounds how many distinct import targets
+	// one hydration read asks for. It is deliberately independent of the
+	// communities candidate window: the two read different shapes.
+	outlineImportTargetBatchSize = 128
+)
 
 type outlineLanguage struct {
 	Name  string `json:"name"`
@@ -326,7 +332,11 @@ func (s *Server) buildRepoOutline(ctx context.Context, reader graph.Reader, opts
 			entries = entryPointsForNodes(mains, candidateScope, topEntryPointsN)
 		}
 	} else {
-		imported = mostImportedFiles(reader, inScope, outlineMostImportedLimit)
+		var importErr error
+		imported, importErr = mostImportedFiles(ctx, reader, inScope, outlineMostImportedLimit)
+		if importErr != nil {
+			return nil, importErr
+		}
 		entries = entryPoints(reader, inScope, topEntryPointsN)
 	}
 	if candidateErr != nil {
@@ -381,9 +391,15 @@ func topCommunitiesSummary(comms []analysis.Community) []map[string]any {
 // Picks the FileImportAggregator capability when the backend
 // implements it (one server-side aggregate ships back the per-file count
 // instead of materialising every edge over cgo just to bucket).
-// Falls back to the AllEdges-driven loop on backends that don't — which
-// is what an overlay view takes, since it implements no aggregate.
-func mostImportedFiles(g graph.Reader, inScope map[string]bool, topN int) []map[string]any {
+// An unbound contract-core reader has no file aggregate but does implement
+// InEdgeCounter: count only the imports kind, then hydrate the distinct
+// targets in bounded batches instead of one point lookup per import edge.
+// Scoped requests (a non-nil scope) and readers with neither capability take
+// the AllEdges-driven loop.
+func mostImportedFiles(ctx context.Context, g graph.Reader, inScope map[string]bool, topN int) ([]map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	counts := make(map[string]int)
 	if ag, ok := g.(graph.FileImportAggregator); ok {
 		var scope []string
@@ -402,32 +418,114 @@ func mostImportedFiles(g graph.Reader, inScope map[string]bool, topN int) []map[
 		for _, r := range ag.FileImportCounts(scope) {
 			counts[r.FilePath] = r.Count
 		}
-	} else {
-		// Fallback for readers without the import aggregate; outline scoping is
-		// tracked separately from the read-tool work.
-		for _, e := range g.AllEdges() {
-			if e.Kind != graph.EdgeImports {
-				continue
-			}
-			target := g.GetNode(e.To)
+		return rankImportedFiles(counts, topN), nil
+	}
+	// A non-nil scope, even an empty one, is a bound request: it must not
+	// count the whole store, so only the truly unbound path takes the kind
+	// counter.
+	if inScope == nil {
+		if ic, ok := g.(graph.InEdgeCounter); ok {
+			return unboundImportedFiles(ctx, g, ic, topN)
+		}
+	}
+
+	// Fallback for readers without the import aggregate; outline scoping is
+	// tracked separately from the read-tool work.
+	for _, e := range g.AllEdges() {
+		if e.Kind != graph.EdgeImports {
+			continue
+		}
+		target := g.GetNode(e.To)
+		if target == nil {
+			continue
+		}
+		if inScope != nil && !inScope[target.ID] {
+			continue
+		}
+		// Aggregate at the file level. For Import-kind nodes the node's
+		// FilePath is the file being imported; for File-kind nodes the
+		// ID is already the path.
+		path := target.FilePath
+		if path == "" {
+			path = target.ID
+		}
+		counts[path]++
+	}
+
+	return rankImportedFiles(counts, topN), nil
+}
+
+// unboundImportedFiles counts the imports kind once, then maps the distinct
+// target IDs to files in bounded batches. The count finishes before any
+// target read, so no target query is issued from inside an open edge
+// iterator. Each present target contributes its edge count; an absent target
+// is skipped exactly as the per-edge fallback skipped it.
+func unboundImportedFiles(ctx context.Context, g graph.Reader, ic graph.InEdgeCounter, topN int) ([]map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	perTarget := ic.InEdgeCountsByKind([]graph.EdgeKind{graph.EdgeImports})
+	// Cancellation or a recorded classification failure aborts the count and
+	// leaves a partial map; never hydrate or rank it as a complete answer.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := contractCoreReadError(ctx); err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int)
+	ids := make([]string, 0, outlineImportTargetBatchSize)
+	flush := func() error {
+		if len(ids) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		nodes, err := unboundImportTargets(ctx, g, ids)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			target := nodes[id]
 			if target == nil {
 				continue
 			}
-			if inScope != nil && !inScope[target.ID] {
-				continue
-			}
-			// Aggregate at the file level. For Import-kind nodes the node's
-			// FilePath is the file being imported; for File-kind nodes the
-			// ID is already the path.
 			path := target.FilePath
 			if path == "" {
 				path = target.ID
 			}
-			counts[path]++
+			counts[path] += perTarget[id]
+		}
+		ids = ids[:0]
+		return nil
+	}
+	for id := range perTarget {
+		ids = append(ids, id)
+		if len(ids) == outlineImportTargetBatchSize {
+			if err := flush(); err != nil {
+				return nil, err
+			}
 		}
 	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return rankImportedFiles(counts, topN), nil
+}
 
-	return rankImportedFiles(counts, topN)
+// unboundImportTargets hydrates one bounded target batch through the same
+// selected reader. The checked batch read is preferred; a reader without it
+// still observes cancellation between batches.
+func unboundImportTargets(ctx context.Context, g graph.Reader, ids []string) (map[string]*graph.Node, error) {
+	if checked, ok := g.(boundedReadsContextNodes); ok {
+		return checked.GetNodesByIDsContext(ctx, ids)
+	}
+	nodes := g.GetNodesByIDs(ids)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nodes, nil
 }
 
 func rankImportedFiles(counts map[string]int, topN int) []map[string]any {

@@ -80,6 +80,9 @@ type Detector struct {
 	ExcludeTests bool
 
 	// PostFilter is optional. Return true to keep the match.
+	// QueryResult.Captures (including its *CapturedNode and *sitter.Node
+	// pointers) and src are valid only for the duration of the callback and
+	// must not be retained past its return.
 	PostFilter func(parser.QueryResult, []byte) bool
 }
 

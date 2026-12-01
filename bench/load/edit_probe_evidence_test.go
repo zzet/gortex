@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -232,4 +233,41 @@ func TestEditProbeObservedDuplicateWaitsForPublisherCoverage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Reasons are retained in edit records and joined into receipt accounting
+// errors, so identical status replies must give identical reasons whatever
+// order the decoded maps iterate in (#1643).
+func TestEditProbeAccountingReasonsDoNotDependOnMapOrder(t *testing.T) {
+	const repeats = 20
+	t.Run("phase_mismatches", func(t *testing.T) {
+		body := editProbeAccountingFixture()
+		// Five P laps disagree with their B copies; the B window stays valid.
+		background := body["requested_background"].(map[string]any)
+		for _, name := range []string{"search_lap", "apply", "lane_wait", "derived", "gate_wait"} {
+			background["phases_ms"].(map[string]any)[name] = json.Number("2")
+		}
+		background["background_wall_ms"] = json.Number("25")
+		want := []string{"B/P phase mismatch: apply", "B/P phase mismatch: derived", "B/P phase mismatch: gate_wait", "B/P phase mismatch: lane_wait", "B/P phase mismatch: search_lap"}
+		wantGap := "A/P/B accounting unavailable: " + strings.Join(want, "; ")
+		for range repeats {
+			got := checkEditProbeAccounting(body, "receipt-a")
+			if !slices.Equal(got.Reasons, want) || editProbeAccountingGap(got) != wantGap {
+				t.Fatalf("reasons = %q, want %q", got.Reasons, want)
+			}
+		}
+	})
+	t.Run("shared_owner_claim", func(t *testing.T) {
+		body := editProbeAccountingFixture()
+		// A frozen shared proof carries both v1 fields; an unknown version may ride along.
+		body["shared_owner_accounting_v1_availability"] = map[string]any{"state": "frozen", "reason": nil}
+		body["shared_owner_accounting_v1"] = map[string]any{}
+		body["shared_owner_accounting_v2"] = map[string]any{}
+		want := []string{"shared-owner claim requires explicit bound owner validation: shared_owner_accounting_v1"}
+		for range repeats {
+			if got := checkEditProbeAccounting(body, "receipt-a"); !slices.Equal(got.Reasons, want) {
+				t.Fatalf("reasons = %q, want %q", got.Reasons, want)
+			}
+		}
+	})
 }
