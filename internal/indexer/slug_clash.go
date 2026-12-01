@@ -67,7 +67,8 @@ func (p slugPair) pair() (string, string) { return p.ws, p.proj }
 func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string, selfRoot string, selfLive bool) map[string]slugPair {
 	lookup := mi.configMgr.RepoPathLookup()
 	order := map[string]int{}
-	for i, e := range mi.configMgr.Global().Repos {
+	configured := mi.configMgr.Global().ReposSnapshot()
+	for i, e := range configured {
 		order[pathkey.CanonicalPath(e.Path)] = i
 	}
 	// Configured repos rank by their position in the global config; live
@@ -95,8 +96,7 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 	}
 	// Configured repositories that are not live yet still own their names, so
 	// the outcome does not depend on the order warmup tracks them in.
-	for i := range mi.configMgr.Global().Repos {
-		e := mi.configMgr.Global().Repos[i]
+	for _, e := range configured {
 		if seen[pathkey.CanonicalPath(e.Path)] {
 			continue
 		}
