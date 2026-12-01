@@ -133,9 +133,17 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 				require.Contains(t, read.Body.String(), secret)
 				search := call("search_symbols", searchArgs, browserContext{})
 				require.Equal(t, http.StatusOK, search.Code, search.Body.String())
-				local := call("write_file", writeArgs, browserContext{})
-				require.Equal(t, http.StatusOK, local.Code, local.Body.String())
+				// An HTTP client is an agent session even without a browser
+				// Origin: Git hooks stay out of its reach, ordinary repository
+				// files do not.
+				hook := call("write_file", writeArgs, browserContext{})
 				got, err := os.ReadFile(target)
+				require.NoError(t, err)
+				require.Equal(t, original, string(got), hook.Body.String())
+				plain := filepath.Join(root, "notes.txt")
+				local := call("write_file", map[string]any{"path": plain, "content": replacement}, browserContext{})
+				require.Equal(t, http.StatusOK, local.Code, local.Body.String())
+				got, err = os.ReadFile(plain)
 				require.NoError(t, err)
 				require.Equal(t, replacement, string(got), local.Body.String())
 			})
