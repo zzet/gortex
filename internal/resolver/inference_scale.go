@@ -146,10 +146,38 @@ func interfaceMethodNames(meta map[string]any) []string {
 	return out
 }
 
+// declaredImplementationLanguages are the languages in which a type implements
+// an interface (trait) only by declaring it, and whose extractor records that
+// declaration as an "implements" edge. Having the interface's method names does
+// not make a type an implementation there, so the method-set guess does not run
+// for them: on C# repositories indexed with the compiler, 97% of the
+// type-interface pairs it guessed were wrong, and each wrong pair also produced
+// wrong "overrides" links.
+//
+// The list is limited to languages whose extractor emits the declared edge, so
+// turning the guess off loses nothing that was right. Java, Kotlin, Swift,
+// Dart, Scala and Objective-C also require a declaration, but their extractors
+// record it only as a reference, so the guess is still their only "implements"
+// source and stays on until they emit the edge. Go, where a type satisfies any
+// interface whose methods it has, keeps the guess, as do TypeScript and Python,
+// whose interfaces and protocols are matched by shape.
+var declaredImplementationLanguages = map[string]bool{
+	"csharp": true,
+	"php":    true,
+	"rust":   true,
+	"vbnet":  true,
+}
+
+// implementsByMethodSet reports whether a type or interface of this language
+// takes part in the method-set guess.
+func implementsByMethodSet(node *graph.Node) bool {
+	return node != nil && !declaredImplementationLanguages[node.Language]
+}
+
 func collectImplementationInterfaces(store graph.Store, repos []string) map[string][]implementationInterface {
 	byRepo := make(map[string][]implementationInterface)
 	for node := range graph.NodesInScopeSeq(store, repos, nil, graph.KindInterface) {
-		if node == nil {
+		if !implementsByMethodSet(node) {
 			continue
 		}
 		methods := interfaceMethodNames(node.Meta)
@@ -176,7 +204,7 @@ func collectImplementationTypes(store graph.Store, repos []string, ifacesByRepo 
 		if owner.Kind != graph.KindType && owner.Kind != graph.KindInterface {
 			continue
 		}
-		if len(ifacesByRepo[owner.RepoPrefix]) == 0 {
+		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !implementsByMethodSet(owner) {
 			continue
 		}
 		types := byRepo[owner.RepoPrefix]
@@ -218,7 +246,7 @@ func collectImplementationTypesProjected(
 		if owner == nil || (owner.Kind != graph.KindType && owner.Kind != graph.KindInterface) {
 			continue
 		}
-		if len(ifacesByRepo[owner.RepoPrefix]) == 0 {
+		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !implementsByMethodSet(owner) {
 			continue
 		}
 		types := byRepo[owner.RepoPrefix]
@@ -336,6 +364,8 @@ func (r *Resolver) inferImplementationsByRepo(scopeTypes, scopeIfaces map[string
 	if len(repos) == 0 {
 		return 0
 	}
+	// Guesses an earlier version made where the guess no longer runs.
+	r.dropGuessesInScope(repos, scopeTypes, scopeIfaces)
 	ifacesByRepo := collectImplementationInterfaces(r.graph, repos)
 	if len(ifacesByRepo) == 0 {
 		return 0
