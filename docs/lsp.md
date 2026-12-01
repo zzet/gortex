@@ -256,7 +256,7 @@ Tools the import has been run against:
 | C#                      | `scip-dotnet` 0.2.16             | Run on a 19,900-file repository with several solutions. `index` with no path uses the solution in the repository root; list the solutions after `index` when there are several or they live in subdirectories. |
 | Rust                    | `rust-analyzer scip` (1.95.0)    | Small sample only. Calls through a trait object and a generic resolve. |
 | TypeScript / JavaScript | `scip-typescript` 0.5.2          | Small sample only. Needs a `tsconfig.json` in the repository root, or add `--infer-tsconfig`. Calls through an interface method are not attributed, because the TypeScript extractor emits no node for an interface's method signatures. |
-| Python                  | `scip-python` 0.6.8              | Small sample only. On Windows this release stops at start-up with an invalid regular expression error (it builds a pattern from the path separator), so it needs a fixed build there. |
+| Python                  | `scip-python` 0.6.8              | Two repositories of about 300 Python files each, in under 30 seconds. It reads every Python file under the repository root, tracked or not, so a local virtual environment or generated output inside the checkout multiplies its work: one such checkout had not finished after 46 minutes, and its tracked files alone took four. It also needs git, or `--project-version`, to name the project. On Windows this release stops at start-up with an invalid regular expression error (it builds a pattern from the path separator), so it needs a fixed build there. |
 
 ## Lifecycle
 
