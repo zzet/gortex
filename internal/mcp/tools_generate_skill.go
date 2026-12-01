@@ -193,7 +193,7 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 			return nil
 		}
 
-		body, readErr := os.ReadFile(path)
+		body, readErr := readRegularFile(path)
 		if readErr != nil {
 			skipped++
 			return nil

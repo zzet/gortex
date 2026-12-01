@@ -463,8 +463,8 @@ func pathContainedIn(abs, root string) bool {
 // by resolving the real path and requiring it to stay within an indexed root.
 // Roots are symlink-resolved too, so a repo under a symlinked prefix (macOS
 // /tmp -> /private/tmp, a temp-dir test root) still matches. A broken / missing
-// target, or a control client with no known roots, is left to the normal read
-// path — there is nothing to leak.
+// target is left to the normal read path. With no known roots at all an agent
+// session is refused and only the operator channel proceeds.
 func (s *Server) guardSymlinkWithinRepo(ctx context.Context, absPath string) error {
 	roots, known := s.guardRepoRootSet(ctx)
 	if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
@@ -554,7 +554,14 @@ func (s *Server) guardResolvedPathWithinRepo(ctx context.Context, requestedPath,
 // already-resolved guardRepoRootSet result.
 func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []string, known bool, requestedPath, resolvedPath string) error {
 	if !known {
-		return nil // no known roots (control client / unindexed) — nothing to enforce
+		// No repository is tracked yet (a fresh install, the startup
+		// window before configured repositories register). The operator
+		// channel has nothing to be confined to; an agent session gets no
+		// file access until a repository is tracked.
+		if !s.confineCallerPaths(ctx) {
+			return nil
+		}
+		return fmt.Errorf("%w: %q cannot be checked against an indexed repository root: no repository is tracked yet", errPathEscape, requestedPath)
 	}
 	real := filepath.Clean(resolvedPath)
 	for _, root := range roots {
@@ -1289,6 +1296,9 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		if info.IsDir() {
 			return mcp.NewToolResultError(fmt.Sprintf("path %q is a directory", rawPath)), nil
 		}
+		if !info.Mode().IsRegular() {
+			return mcp.NewToolResultError(fmt.Sprintf("path %q is not a regular file (%s)", rawPath, info.Mode().Type())), nil
+		}
 		status = "overwritten"
 		perm = info.Mode().Perm()
 		fileExists = true
@@ -1305,7 +1315,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		if !fileExists {
 			return mcp.NewToolResultError(errBaseSHADrift), nil
 		}
-		existing, readErr := os.ReadFile(absPath)
+		existing, readErr := readRegularFile(absPath)
 		if readErr != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("could not read file for drift check: %v", readErr)), nil
 		}
@@ -1323,7 +1333,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	priorContentKnown := fileExistenceKnown && !fileExists
 	if fileExists {
 		var readErr error
-		priorContent, readErr = os.ReadFile(absPath)
+		priorContent, readErr = readRegularFile(absPath)
 		priorContentKnown = readErr == nil
 	}
 	// Before anything is written, so a withheld receipt never leaves an
@@ -1351,7 +1361,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		oldContent := ""
 		if status == "overwritten" {
 			dryStatus = "would_overwrite"
-			if existing, e := os.ReadFile(absPath); e == nil {
+			if existing, e := readRegularFile(absPath); e == nil {
 				oldContent = string(existing)
 			}
 		}

@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -40,15 +41,33 @@ func TestReadFileRefusesSpecialFiles(t *testing.T) {
 			t.Fatalf("read_file %s blocked on a FIFO", path)
 		}
 	}
-	done := make(chan struct{})
-	go func() {
-		_ = srv.detectLanguageForPath(ctx, fifo, "pipe.go")
-		_, _ = srv.readFileWithinRepo(ctx, fifo)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a graph-path read or the language probe blocked on a FIFO")
+	for label, fn := range map[string]func() string{
+		"write_file": func() string {
+			text, _ := singleTextContent(callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": fifo, "content": "package x\n"}))
+			return text
+		},
+		"edit_file": func() string {
+			text, _ := singleTextContent(callFileTool(t, ctx, "edit_file", srv.handleEditFile, map[string]any{"path": fifo, "old_string": "a", "new_string": "b"}))
+			return text
+		},
+		"language probe": func() string { return srv.detectLanguageForPath(ctx, fifo, "pipe.go") },
+		"graph-path read": func() string {
+			_, err := srv.readFileWithinRepo(ctx, fifo)
+			return fmt.Sprint(err)
+		},
+		"utf16 probe":      func() string { return fmt.Sprint(fileLooksUTF16(fifo)) },
+		"overlay sha":      func() string { return fmt.Sprint(overlaySHAMatches(fifo, "abc")) },
+		"single-line read": func() string { return srv.readSingleLineAt(ctx, fifo, 1) },
+	} {
+		done := make(chan string, 1)
+		go func() { done <- fn() }()
+		select {
+		case text := <-done:
+			if label == "write_file" || label == "edit_file" {
+				require.Contains(t, text, "not a regular file", label)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s blocked on a FIFO", label)
+		}
 	}
 }

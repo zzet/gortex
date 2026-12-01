@@ -85,7 +85,7 @@ func gitConfigRefs(file string) (hooks, includes []string) {
 			return e.hooks, e.includes
 		}
 	}
-	f, err := os.Open(file)
+	f, err := openRegularFile(file)
 	if err != nil {
 		return nil, nil
 	}

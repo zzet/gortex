@@ -254,7 +254,7 @@ func isGitHEAD(p string) bool {
 	if !isRegularFile(p) {
 		return false
 	}
-	f, err := os.Open(p)
+	f, err := openRegularFile(p)
 	if err != nil {
 		return false
 	}
@@ -370,7 +370,7 @@ func resolveGitRelative(base, target string) (string, bool) {
 }
 
 func readFirstLine(path string) (string, bool) {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return "", false
 	}

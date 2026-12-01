@@ -690,7 +690,7 @@ func inferGoPackageForDirObserved(ack *editAcknowledgement, dir, override string
 			if !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 				continue
 			}
-			content, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+			content, rerr := readRegularFile(filepath.Join(dir, e.Name()))
 			if rerr != nil {
 				continue
 			}
@@ -717,7 +717,7 @@ func resolveGoImportPathForFile(absPath string) (string, error) {
 	cur := dir
 	for {
 		modPath := filepath.Join(cur, "go.mod")
-		if data, err := os.ReadFile(modPath); err == nil {
+		if data, err := readRegularFile(modPath); err == nil {
 			mod := parseGoModModule(data)
 			if mod == "" {
 				return "", fmt.Errorf("could not parse module path from %s", modPath)
