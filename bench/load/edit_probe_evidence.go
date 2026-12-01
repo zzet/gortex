@@ -608,7 +608,9 @@ func checkEditProbeAccountingWithWaitDisposition(status map[string]any, receipt,
 	// Shared execution has a distinct owner/domain proof. Even malformed or
 	// unknown versions cannot fall through to valid-looking per-file numbers.
 	// Preserve the independently validated A window without borrowing P/B.
-	for name := range status {
+	// In name order: a frozen proof carries several such fields, and the
+	// reason must name the same one for identical status replies.
+	for _, name := range slices.Sorted(maps.Keys(status)) {
 		if strings.HasPrefix(name, "shared_owner_accounting_v") {
 			fail("shared-owner claim requires explicit bound owner validation: " + name)
 			return out

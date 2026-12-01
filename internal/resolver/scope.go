@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -176,6 +177,10 @@ func (r *Resolver) preferScopeCandidate(e *graph.Edge, name string, candidates [
 		return nil
 	}
 	switch caller.Language {
+	case "abap":
+		if perform, _ := e.Meta["abap_perform"].(bool); perform {
+			return r.preferABAPForm(caller, candidates)
+		}
 	case "c":
 		return r.preferCStaticCandidate(e, caller, candidates)
 	case "cpp":
@@ -186,6 +191,48 @@ func (r *Resolver) preferScopeCandidate(e *graph.Edge, name string, candidates [
 		return r.preferPhpScopeCandidate(e, caller, name, candidates)
 	}
 	return nil
+}
+
+// ABAP includes share the enclosing program's FORM definitions, even when
+// an export puts each include in its own directory.
+func (r *Resolver) preferABAPForm(caller *graph.Node, candidates []*graph.Node) *graph.Node {
+	owners := r.abapIncludeOwners(caller)
+	var match *graph.Node
+	for _, candidate := range candidates {
+		if form, _ := candidate.Meta["abap_form"].(bool); !form || candidate.RepoPrefix != caller.RepoPrefix {
+			continue
+		}
+		if candidate.FilePath == caller.FilePath {
+			return candidate
+		}
+		for owner := range r.abapIncludeOwners(candidate) {
+			if owners[owner] {
+				if match != nil && match.ID != candidate.ID {
+					return nil
+				}
+				match = candidate
+			}
+		}
+	}
+	return match
+}
+
+func (r *Resolver) abapIncludeOwners(n *graph.Node) map[string]bool {
+	base := strings.ToLower(path.Base(n.FilePath))
+	name := strings.TrimSuffix(strings.TrimSuffix(base, ".abap"), ".prog")
+	owners := map[string]bool{n.FilePath: true}
+	// INCLUDE edges can still be pending, resolved to a file, or stored as
+	// external when generic import resolution could not map the SAP name.
+	for _, id := range []string{n.FilePath, "unresolved::import::" + name, "external::" + name} {
+		for _, edge := range r.graph.GetInEdges(id) {
+			if edge.Kind == graph.EdgeImports {
+				if parent := r.cachedGetNode(edge.From); parent != nil && parent.Language == "abap" && parent.RepoPrefix == n.RepoPrefix {
+					owners[parent.FilePath] = true
+				}
+			}
+		}
+	}
+	return owners
 }
 
 // preferCStaticCandidate — C scope rule: a `static` function has
