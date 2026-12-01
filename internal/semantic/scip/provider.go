@@ -189,7 +189,7 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 	for _, doc := range index.Documents {
 		relPath := scipGraphPath(repoPrefix, doc.RelativePath)
 		for _, occ := range doc.Occurrences {
-			if !occ.IsDefinition() {
+			if !occ.IsDefinition() || isDocumentLocalSymbol(occ.Symbol) {
 				continue
 			}
 			line := occ.StartLine()
@@ -260,7 +260,7 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 	for _, doc := range index.Documents {
 		relPath := scipGraphPath(repoPrefix, doc.RelativePath)
 		for _, occ := range doc.Occurrences {
-			if occ.IsDefinition() {
+			if occ.IsDefinition() || isDocumentLocalSymbol(occ.Symbol) {
 				continue
 			}
 
@@ -508,6 +508,19 @@ func matchSCIPNodeByName(nodes []*graph.Node, name string) *graph.Node {
 		}
 	}
 	return nil
+}
+
+// isDocumentLocalSymbol reports whether a SCIP symbol is scoped to the one
+// document it appears in. The schema spells such a symbol "local <id>" and
+// indexers restart the ids in every document, so "local 7" in one file and
+// "local 7" in another are unrelated: a local variable here, a lambda parameter
+// there. Keying them in the repository-wide symbol map joins every file's
+// locals to whichever file was read last, and a reference to one then becomes a
+// compiler-grade "calls" edge from its enclosing method to an unrelated method
+// in another file. Locals are not graph nodes, so there is nothing for them to
+// confirm; they are left out of the import entirely.
+func isDocumentLocalSymbol(symbol string) bool {
+	return strings.HasPrefix(symbol, "local ")
 }
 
 // inferEdgeKind determines the edge kind from the node types.
