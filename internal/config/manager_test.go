@@ -1311,3 +1311,47 @@ func TestLoad_CwdToolPolicyRules(t *testing.T) {
 	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "a hard-blocking operator preset cannot be loosened")
 	require.False(t, cfg.Semantic.Enabled, "a repository may turn semantic enrichment off")
 }
+
+// TestLoad_CwdOnlyReadsGortexYAML pins that a working directory contributes
+// config only through .gortex.yaml: viper's extension search would otherwise
+// pick up .gortex.json / .toml / .yml / .env / .ini or a bare .gortex there,
+// and a .gortex.json beside .gortex.yaml would win over it.
+func TestLoad_CwdOnlyReadsGortexYAML(t *testing.T) {
+	platformHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", platformHome)
+	require.NoError(t, os.MkdirAll(filepath.Join(platformHome, "gortex"), 0o755))
+
+	for _, name := range []string{".gortex.json", ".gortex.toml", ".gortex.yml", ".gortex.env", ".gortex.ini", ".gortex.properties", ".gortex.hcl"} {
+		t.Run(name, func(t *testing.T) {
+			repo, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			var body string
+			switch name {
+			case ".gortex.json":
+				body = `{"watch": {"debounce_ms": 4242}}`
+			case ".gortex.toml":
+				body = "[watch]\ndebounce_ms = 4242\n"
+			case ".gortex.yml":
+				body = "watch:\n  debounce_ms: 4242\n"
+			default:
+				body = "watch.debounce_ms=4242\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(repo, name), []byte(body), 0o644))
+			t.Chdir(repo)
+			cfg, err := Load("")
+			require.NoError(t, err)
+			require.NotEqual(t, 4242, cfg.Watch.DebounceMs, "%s in the working directory must not be loaded", name)
+		})
+	}
+
+	t.Run(".gortex.yaml wins over a .gortex.json beside it", func(t *testing.T) {
+		repo, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(repo, ".gortex.json"), []byte(`{"watch": {"debounce_ms": 4242}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(repo, ".gortex.yaml"), []byte("watch:\n  debounce_ms: 1313\n"), 0o644))
+		t.Chdir(repo)
+		cfg, err := Load("")
+		require.NoError(t, err)
+		require.Equal(t, 1313, cfg.Watch.DebounceMs)
+	})
+}

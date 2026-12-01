@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -556,6 +557,18 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		// .gortex.yaml is read from every directory above a session's cwd
 		// (workspace routing), so it is refused at any depth.
 		".gortex.yaml", "docs/.gortex.yaml", "testdata/fixtures/app/.gortex.yaml", ".GORTEX.YAML",
+		// Every name viper's ".gortex" lookup would load, at any depth.
+		".gortex", ".gortex.json", ".gortex.toml", ".gortex.yml", ".gortex.properties", ".gortex.props",
+		".gortex.prop", ".gortex.hcl", ".gortex.tfvars", ".gortex.dotenv", ".gortex.env", ".gortex.ini",
+		"docs/.gortex.json",
+		// Claude Code discovers nested commands / agents / skills, so these are
+		// refused at any depth outside fixture trees.
+		"docs/.claude/commands/x.md", "pkg/nested/.claude/agents/a.md",
+		// Other tools' files that define MCP servers, hooks or runnable commands.
+		".cursor/cli.json", "opencode.json", "opencode.jsonc", ".opencode/agent/x.md", ".opencode/plugin/p.js",
+		".roo/mcp.json", ".amazonq/mcp.json", ".windsurf/hooks.json", ".aider.conf.yml", "app.code-workspace",
+		".vscode/launch.json", ".github/hooks/pre.json", ".idea/runConfigurations/Run.xml",
+		"buildServer.json", ".bsp/conn", ".sourcekit-lsp/config.json",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
 		txt, _ := singleTextContent(res)
@@ -566,8 +579,9 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 	require.Equal(t, "{}\n", string(got))
 	for _, path := range []string{
 		".envrc", ".pre-commit-config.yaml", ".github/workflows/ci.yml",
-		"Makefile", "AGENTS.md", "CLAUDE.md", "docs/mcp.json", ".gortex.yml", "docs/gortex.yaml",
-		"docs/.claude/commands/x.md", ".claude/README.md",
+		"Makefile", "AGENTS.md", "CLAUDE.md", "docs/mcp.json", "docs/gortex.yaml", ".gortex.yaml.bak",
+		".claude/README.md", ".claude/rules/style.md", ".gortexignore", ".gortex/generated-skills/x/SKILL.md",
+		".github/hooks/README.md", ".idea/workspace.xml", "docs/app.code-workspace", "docs/opencode.json",
 		".vscode/extensions.json", ".vscode/launch-notes.md", ".zed/notes.md", ".kiro/steering/style.md", ".vibe/notes.md",
 		"docs/.devcontainer/devcontainer.json", "docs/.vscode/settings.json",
 		// Copies in fixtures and non-root directories are data, not config a
@@ -579,6 +593,15 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)
 		require.False(t, res.IsError, "%s must stay writable: %s", path, txt)
+	}
+	// Windows resolves a trailing dot or space and the ::$DATA stream to the
+	// same file, so those spellings are refused too.
+	if runtime.GOOS == "windows" {
+		for _, path := range []string{".mcp.json.", ".mcp.json ", ".mcp.json::$DATA", ".claude/settings.json.", ".gortex.yaml::$DATA"} {
+			res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
+			txt, _ := singleTextContent(res)
+			require.True(t, res.IsError, "%s must be refused: %s", path, txt)
+		}
 	}
 	// The operator channel keeps working.
 	res := callFileTool(t, context.Background(), "write_file", srv.handleWriteFile, map[string]any{"path": ".mcp.json", "content": "{}\n"})

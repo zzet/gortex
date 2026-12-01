@@ -3,10 +3,15 @@ package mcp
 import (
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/spf13/viper"
 
 	"github.com/zzet/gortex/internal/pathkey"
 )
@@ -201,23 +206,24 @@ func parseGitConfigValue(raw string) string {
 }
 
 // agentConfigFiles are the agent and editor configuration files that run
-// commands, register tools or instruct agents, as trailing path components. A
-// pattern ending in "**" covers everything beneath that directory, and a "*"
-// component matches any one directory name.
+// commands, register tools or instruct agents, as trailing path components,
+// refused at a project root. A pattern ending in "**" covers everything
+// beneath that directory; a component with glob characters ("*",
+// "*.code-workspace") is matched with path.Match.
 var agentConfigFiles = [][]string{
 	{".claude", "settings.json"},
 	{".claude", "settings.local.json"},
 	{".claude", "hooks", "**"},
-	{".claude", "commands", "**"}, // slash commands, which may pre-approve tools
-	{".claude", "agents", "**"},   // subagent definitions: prompts and tool grants
-	{".claude", "skills", "**"},   // model-invoked skills, which may pre-approve tools
 	{".mcp.json"},
 	{".cursor", "mcp.json"},
 	{".cursor", "hooks.json"},
 	{".cursor", "environment.json"}, // install / start / terminal commands
+	{".cursor", "cli.json"},         // Cursor CLI permissions, incl. shell commands
 	{".vscode", "tasks.json"},
 	{".vscode", "mcp.json"},
 	{".vscode", "settings.json"}, // MCP servers, tool and interpreter paths
+	{".vscode", "launch.json"},   // debug configurations run programs and pre-launch tasks
+	{"*.code-workspace"},         // settings, tasks, launch and MCP in one file
 	{".devcontainer.json"},       // initializeCommand runs on the host
 	{".devcontainer", "devcontainer.json"},
 	{".devcontainer", "*", "devcontainer.json"},
@@ -227,50 +233,105 @@ var agentConfigFiles = [][]string{
 	{".kiro", "hooks", "**"},
 	{".vibe", "config.toml"}, // MCP servers, tool permissions
 	{".vibe", "hooks.toml"},
+	{"opencode.json"}, // MCP servers, commands, permissions
+	{"opencode.jsonc"},
+	{".opencode", "**"}, // agents, commands, plugins (code opencode runs)
+	{".roo", "mcp.json"},
+	{".amazonq", "mcp.json"},
+	{".windsurf", "hooks.json"},
+	{".aider.conf.yml"}, // lint / test commands aider runs
+	{".github", "hooks", "*.json"},
+	{".idea", "runConfigurations", "**"},
 	{".codex", "config.toml"},
 	{".gemini", "settings.json"},
 	{".gortex", "providers.json"},
+	// sourcekit-lsp: a build server config names a command it runs, and its
+	// own config can change the server's initialization options. Also gated
+	// where the server starts (internal/semantic/lsp); refused here too.
+	{"buildServer.json"},
+	{".bsp", "**"},
+	{".sourcekit-lsp", "config.json"},
 }
 
-// gortexRepoConfig is Gortex's own repository config. It is refused at any
-// depth, not only at a project root: besides the copy a tracked repository's
-// root carries, the daemon reads the workspace (and with it the remote daemon
-// a query is routed to) from the nearest .gortex.yaml above a client's
-// working directory, so a copy in any directory can take effect.
-const gortexRepoConfig = ".gortex.yaml"
+// anyDepthAgentConfig are agent configuration directories refused at any
+// depth outside a fixture, example or template tree, not only at a project
+// root: Claude Code discovers nested .claude/commands, agents and skills.
+var anyDepthAgentConfig = [][]string{
+	{".claude", "commands", "**"}, // slash commands, which may pre-approve tools
+	{".claude", "agents", "**"},   // subagent definitions: prompts and tool grants
+	{".claude", "skills", "**"},   // model-invoked skills, which may pre-approve tools
+}
+
+// isGortexConfigName reports a leaf Gortex reads as its own config, refused
+// at any depth: .gortex.yaml (a tracked repository's root copy, and the
+// nearest one above a client's working directory, which picks the workspace
+// and with it the remote daemon a query is routed to), plus every other name
+// the ".gortex" config lookup has accepted (a bare .gortex or .gortex.<ext>
+// for any extension viper parses).
+func isGortexConfigName(leaf string) bool {
+	lower := strings.ToLower(leaf)
+	if lower == ".gortex" {
+		return true
+	}
+	ext, ok := strings.CutPrefix(lower, ".gortex.")
+	return ok && slices.Contains(viper.SupportedExts, ext)
+}
 
 // agentConfigTarget reports whether path — as spelled or symlink-resolved —
 // is agent or editor configuration that runs commands or adds tools: a file in
-// agentConfigFiles, or anything under a directory pattern, sitting at a
-// project root, or a .gortex.yaml anywhere. A project root is a repository or worktree root (it holds a
-// .git entry), the session's checkout (anchors), or a workspace / package root
-// (it holds a manifest such as go.mod or package.json) that is not inside a
-// test-fixture, example or template tree. Names compare case-insensitively.
-// Copies of such files in fixtures (testdata/.vscode/tasks.json) stay
-// writable: no tool loads them from there.
+// agentConfigFiles (or under one of its directory patterns) sitting at a
+// project root, anything under an anyDepthAgentConfig directory outside a
+// fixture tree, or a Gortex config name anywhere. A project root is a
+// repository or worktree root (it holds a .git entry), the session's checkout
+// (anchors), or a workspace / package root (it holds a manifest such as go.mod
+// or package.json) that is not inside a test-fixture, example or template
+// tree. Names compare case-insensitively, and on Windows a trailing dot or
+// space and an NTFS stream suffix are ignored, as the filesystem does. Copies
+// of such files in fixtures (testdata/.vscode/tasks.json) stay writable: no
+// tool loads them from there.
 func agentConfigTarget(path string, anchors ...string) (string, bool) {
 	clean := filepath.Clean(path)
 	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
 		vol := filepath.VolumeName(c)
-		parts := strings.FieldsFunc(c[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator })
-		if len(parts) > 0 && strings.EqualFold(parts[len(parts)-1], gortexRepoConfig) {
+		raw := strings.FieldsFunc(c[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator })
+		parts := make([]string, len(raw))
+		for i, part := range raw {
+			parts[i] = normalizeConfigComponent(part)
+		}
+		if len(parts) > 0 && isGortexConfigName(parts[len(parts)-1]) {
 			return c, true
 		}
-		for _, pattern := range agentConfigFiles {
-			start, ok := matchAgentConfig(parts, pattern)
-			if !ok {
-				continue
-			}
-			dir := vol + string(filepath.Separator) + filepath.Join(parts[:start]...)
+		dirOf := func(start int) string {
 			if !filepath.IsAbs(c) {
-				dir = filepath.Join(parts[:start]...)
+				return filepath.Join(raw[:start]...)
 			}
-			if isAgentConfigRoot(dir, anchors) {
+			return vol + string(filepath.Separator) + filepath.Join(raw[:start]...)
+		}
+		for _, pattern := range anyDepthAgentConfig {
+			if start, ok := matchAgentConfig(parts, pattern); ok && !inFixtureTree(dirOf(start), anchors) {
+				return c, true
+			}
+		}
+		for _, pattern := range agentConfigFiles {
+			if start, ok := matchAgentConfig(parts, pattern); ok && isAgentConfigRoot(dirOf(start), anchors) {
 				return c, true
 			}
 		}
 	}
 	return "", false
+}
+
+// normalizeConfigComponent folds the spellings Windows resolves to the same
+// directory entry — a trailing dot or space, an NTFS stream suffix such as
+// "::$DATA" — onto the plain name. Elsewhere those are distinct names.
+func normalizeConfigComponent(name string) string {
+	if runtime.GOOS != "windows" {
+		return name
+	}
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		name = name[:i]
+	}
+	return strings.TrimRight(name, ". ")
 }
 
 // matchAgentConfig returns where pattern starts in parts: as the trailing
@@ -291,6 +352,22 @@ func matchAgentConfig(parts, pattern []string) (int, bool) {
 	}
 	start := len(parts) - len(pattern)
 	return start, componentsEqualFold(parts[start:], pattern)
+}
+
+// inFixtureTree reports whether dir lies in a fixture, example or template
+// tree below its enclosing repository or checkout.
+func inFixtureTree(dir string, anchors []string) bool {
+	for d := dir; ; d = filepath.Dir(d) {
+		if isRepoOrAnchor(d, anchors) {
+			return false
+		}
+		if fixtureDirs[strings.ToLower(filepath.Base(d))] {
+			return true
+		}
+		if parent := filepath.Dir(d); parent == d {
+			return false
+		}
+	}
 }
 
 // projectManifests mark a workspace or package root.
@@ -345,10 +422,14 @@ func isRepoOrAnchor(dir string, anchors []string) bool {
 }
 
 // componentsEqualFold compares path components a against pattern b, case
-// insensitively; a "*" in b matches any one component.
+// insensitively; a component of b with glob characters is matched with
+// path.Match ("*" matches any one component).
 func componentsEqualFold(a, b []string) bool {
 	for i := range a {
-		if b[i] == "*" {
+		if strings.ContainsAny(b[i], "*?[") {
+			if ok, _ := path.Match(strings.ToLower(b[i]), strings.ToLower(a[i])); !ok {
+				return false
+			}
 			continue
 		}
 		if !strings.EqualFold(a[i], b[i]) {

@@ -420,9 +420,15 @@ func TestGenerateSkill_AgentSessionDefaultOutputStaged(t *testing.T) {
 		return res
 	}
 
-	res := call(map[string]any{"directory": srcDir, "skill_name": "demo-skill"})
-	require.False(t, res.IsError, "an agent's default destination is staged, not refused: %s", readText(t, res))
 	staged := filepath.Join(realRoot, ".gortex", "generated-skills", "demo-skill")
+	res := call(map[string]any{"directory": srcDir, "skill_name": "demo-skill", "dry_run": true})
+	require.False(t, res.IsError, "an agent's dry run reports the staging path: %s", readText(t, res))
+	require.Contains(t, readText(t, res), `"staged":true`)
+	require.Contains(t, readText(t, res), "would be staged")
+	require.NoDirExists(t, staged, "a dry run writes nothing")
+
+	res = call(map[string]any{"directory": srcDir, "skill_name": "demo-skill"})
+	require.False(t, res.IsError, "an agent's default destination is staged, not refused: %s", readText(t, res))
 	active := filepath.Join(realRoot, ".claude", "skills", "demo-skill")
 	require.FileExists(t, filepath.Join(staged, "SKILL.md"))
 	require.FileExists(t, filepath.Join(staged, "references", "main.go"))

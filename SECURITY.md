@@ -136,26 +136,35 @@ presence of one:
 - **Agent and editor configuration that runs commands, adds tools or
   instructs agents is not writable from the agent channel:**
   `.claude/settings.json`, `.claude/settings.local.json`, anything under
-  `.claude/hooks/`, `.claude/commands/`, `.claude/agents/` or
-  `.claude/skills/` (for an agent, `generate_skill` stages its skill in
-  `.gortex/generated-skills/<name>/` instead, for you to review and move into
-  place), `.mcp.json`,
-  `.cursor/mcp.json`, `.cursor/hooks.json`, `.cursor/environment.json`,
-  `.vscode/tasks.json`, `.vscode/mcp.json`, `.vscode/settings.json`,
-  `.devcontainer.json`, `.devcontainer/devcontainer.json` (and
-  `.devcontainer/<name>/devcontainer.json`), `.zed/tasks.json`,
+  `.claude/hooks/`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json`,
+  `.cursor/environment.json`, `.cursor/cli.json`, `.vscode/tasks.json`,
+  `.vscode/mcp.json`, `.vscode/settings.json`, `.vscode/launch.json`,
+  `*.code-workspace`, `.devcontainer.json`, `.devcontainer/devcontainer.json`
+  (and `.devcontainer/<name>/devcontainer.json`), `.zed/tasks.json`,
   `.zed/settings.json`, `.kiro/settings/mcp.json`, anything under
-  `.kiro/hooks/`, `.vibe/config.toml`, `.vibe/hooks.toml`,
+  `.kiro/hooks/`, `.vibe/config.toml`, `.vibe/hooks.toml`, `opencode.json`,
+  `opencode.jsonc`, anything under `.opencode/`, `.roo/mcp.json`,
+  `.amazonq/mcp.json`, `.windsurf/hooks.json`, `.aider.conf.yml`,
+  `.github/hooks/*.json`, anything under `.idea/runConfigurations/`,
+  `buildServer.json`, anything under `.bsp/`, `.sourcekit-lsp/config.json`,
   `.codex/config.toml`, `.gemini/settings.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
   symlinks are resolved. Agent configuration in a subdirectory with no project
   manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
-  tree, stays writable and is your responsibility to review. Gortex's own
-  `.gortex.yaml` is refused in every directory, fixtures included: the daemon
-  reads the workspace a session is routed to from the nearest one above the
-  client's working directory. Other files that influence what runs remain
+  tree, stays writable and is your responsibility to review. Anything under
+  `.claude/commands/`, `.claude/agents/` or `.claude/skills/` is refused at
+  any depth outside such a fixture, example or template tree, since Claude
+  Code discovers nested ones (for an agent, `generate_skill` stages its skill
+  in `.gortex/generated-skills/<name>/` instead, for you to review and move
+  into place). Gortex's own `.gortex.yaml` — and a bare `.gortex` or
+  `.gortex.<ext>` for any extension the config loader has accepted — is
+  refused in every directory, fixtures included: the daemon reads the
+  workspace a session is routed to from the nearest `.gortex.yaml` above the
+  client's working directory. Only `.gortex.yaml` is read as config from a
+  working directory. On Windows, a trailing dot or space and an NTFS stream
+  suffix (`::$DATA`) on these names are refused like the plain name. Other files that influence what runs remain
   writable and are your responsibility to review like any agent-authored
   change: `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
@@ -333,12 +342,21 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
 `gortex mcp --no-semantic` does the same for the embedded server.
 
 One case is refused by default: `sourcekit-lsp` launches the command a
-repository's Build Server Protocol config (`buildServer.json`, `.bsp/*.json`)
-names as soon as it starts, so Gortex does not start it — or open a Swift file
-beside such a config — unless `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in
-the daemon's environment (environment only; no config file can set it). Swift
-enrichment for that workspace is reported as skipped. See
+repository's Build Server Protocol config (`buildServer.json`, or any file in
+`.bsp/`) names, so Gortex does not start it beside such a config at a workspace
+root, and does not open a Swift file under a directory that has one, unless
+`GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
+(environment only; no config file can set it). Swift enrichment for that
+workspace, or that subtree, is reported as skipped. See
 [docs/lsp.md](docs/lsp.md).
+
+Other Swift build code is not gated, on the same terms as MSBuild or Gradle
+above: on Linux, `sourcekit-lsp` builds a `Package.swift` manifest without a
+sandbox when a Swift file under it is opened, which runs that manifest's code,
+and a repository's `.sourcekit-lsp/config.json` can change the server's
+initialization options. Agent sessions cannot write `buildServer.json`, `.bsp/`
+or `.sourcekit-lsp/config.json` at a project root (see the agent configuration
+list above).
 
 ### Secrets in served content
 

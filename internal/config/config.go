@@ -1948,8 +1948,13 @@ func Load(configPath string) (*Config, error) {
 	v := newConfigViper()
 	if configPath != "" {
 		v.SetConfigFile(configPath)
+	} else if cwdConfig := workingDirConfigFile(); cwdConfig != "" {
+		// Only .gortex.yaml is read from the working directory. Viper's
+		// name search would also load .gortex.json / .toml / .yml / .env /
+		// .ini or a bare .gortex there (and prefer some of them over
+		// .gortex.yaml), none of which Gortex documents or guards.
+		v.SetConfigFile(cwdConfig)
 	} else {
-		v.AddConfigPath(".")
 		v.AddConfigPath(platform.ConfigDir())
 	}
 	if err := v.ReadInConfig(); err != nil {
@@ -2028,6 +2033,19 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// workingDirConfigFile returns the absolute path of ./.gortex.yaml when it is
+// a file, or "".
+func workingDirConfigFile() string {
+	abs, err := filepath.Abs(".gortex.yaml")
+	if err != nil {
+		return ""
+	}
+	if fi, err := os.Stat(abs); err != nil || fi.IsDir() {
+		return ""
+	}
+	return abs
 }
 
 // newConfigViper returns a viper set up the way Load reads .gortex.yaml.
