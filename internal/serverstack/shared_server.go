@@ -854,11 +854,12 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	})
 
 	toolPolicyCfg := gortexmcp.ToolPolicyConfig{
-		Preset:         conf.MCP.Tools.Preset,
-		Mode:           conf.MCP.Tools.Mode,
-		Allow:          conf.MCP.Tools.Allow,
-		Deny:           conf.MCP.Tools.Deny,
-		OperatorPinned: conf.MCP.Tools.Explicit,
+		Preset:          conf.MCP.Tools.Preset,
+		Mode:            conf.MCP.Tools.Mode,
+		Allow:           conf.MCP.Tools.Allow,
+		Deny:            conf.MCP.Tools.Deny,
+		OperatorPinned:  conf.MCP.Tools.Explicit,
+		ProvenanceKnown: true,
 	}
 	scopeIntentDefaults := conf.Scope.IntentDefaults
 	multiOpts := []gortexmcp.MultiRepoOptions{{

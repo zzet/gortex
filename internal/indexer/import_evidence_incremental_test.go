@@ -475,7 +475,6 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 					writePackageJSON(t, provC, `{"name":"p","exports":"./index`+ext+`"}`)
 					writeWorkspaceFile(t, provC, "index"+ext, "export function f() { return 3; }\n")
 					writePackageJSON(t, consumer, `{"name":"app","dependencies":{"p":"^1"}}`)
-					writeWorkspaceFile(t, consumer, ".gortex.yaml", "workspace: wsB\ncross_workspace_deps:\n  - workspace: wsA\n    modules: [p]\n    mode: read-only\n")
 					writeWorkspaceFile(t, consumer, "app"+ext, "export function run() { const { f } = require('p'); return f(); }\n")
 
 					reg := newTestRegistry()
@@ -499,7 +498,16 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 					// 1. Track foreign provA + consumer in wsB -> binds to provA.
 					_, err := mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "provA", Path: provA, Workspace: "wsA"})
 					require.NoError(t, err)
-					_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "app", Path: consumer, Workspace: "wsB"})
+					appEntry := config.RepoEntry{
+						Name:      "app",
+						Path:      consumer,
+						Workspace: "wsB",
+						CrossWorkspaceDeps: []config.CrossWorkspaceDep{
+							{Workspace: "wsA", Modules: []string{"p"}, Mode: "read-only"},
+						},
+					}
+					require.NoError(t, mi.configMgr.Global().AddRepo(appEntry))
+					_, err = mi.TrackRepoCtx(t.Context(), appEntry)
 					require.NoError(t, err)
 					require.Equal(t, "provA/index"+ext+"::f", reqCall().To)
 
@@ -542,7 +550,6 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 				writePackageJSON(t, provC, `{"name":"p","exports":"./index.ts"}`)
 				writeWorkspaceFile(t, provC, "index.ts", "export function f() { return 3; }\n")
 				writePackageJSON(t, consumer, `{"name":"app","dependencies":{"p":"^1"}}`)
-				writeWorkspaceFile(t, consumer, ".gortex.yaml", "workspace: wsB\ncross_workspace_deps:\n  - workspace: wsA\n    modules: [p]\n    mode: read-only\n")
 				writeWorkspaceFile(t, consumer, "app.ts", "import { f } from 'p'\nexport function run() { return f(); }\n")
 
 				reg := newTestRegistry()
@@ -564,7 +571,16 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 
 				_, err := mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "provA", Path: provA, Workspace: "wsA"})
 				require.NoError(t, err)
-				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "app", Path: consumer, Workspace: "wsB"})
+				appEntry := config.RepoEntry{
+					Name:      "app",
+					Path:      consumer,
+					Workspace: "wsB",
+					CrossWorkspaceDeps: []config.CrossWorkspaceDep{
+						{Workspace: "wsA", Modules: []string{"p"}, Mode: "read-only"},
+					},
+				}
+				require.NoError(t, mi.configMgr.Global().AddRepo(appEntry))
+				_, err = mi.TrackRepoCtx(t.Context(), appEntry)
 				require.NoError(t, err)
 				require.Equal(t, "provA/index.ts::f", esCall().To)
 

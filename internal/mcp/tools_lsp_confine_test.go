@@ -59,8 +59,8 @@ func TestLSPWrite_ConfinesAgentPaths(t *testing.T) {
 		inTxt, _ := singleTextContent(res)
 		require.NotContains(t, inTxt, confined, "%s: in-repo path must pass confinement", tool)
 
-		// CLI / control channel (no session cwd) + out-of-repo path → exempt.
-		res = lspWriteTool(t, srv, context.Background(), tool, map[string]any{"path": outside, "index": 0})
+		// The operator channel (the gortex CLI) + out-of-repo path → exempt.
+		res = lspWriteTool(t, srv, WithOperatorRole(context.Background()), tool, map[string]any{"path": outside, "index": 0})
 		cliTxt, _ := singleTextContent(res)
 		require.NotContains(t, cliTxt, confined, "%s: CLI path must be exempt from confinement", tool)
 	}

@@ -1124,6 +1124,7 @@ func TestRepositoryCleanupLeavesPersistenceSidecarsAlone(t *testing.T) {
 		{Path: repoA, Name: "sidecar-a"},
 		{Path: repoB, Name: "sidecar-b"},
 	}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	if err := gc.Save(); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -1232,6 +1233,7 @@ func TestDuplicateTrackedEntriesForOneRepositoryRootTakeOneReceipt(t *testing.T)
 		{Path: root, Name: "dupe-one"},
 		{Path: root, Name: "dupe-two"},
 	}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	if err := gc.Save(); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -1298,6 +1300,7 @@ func TestTrackedRepositoryMutationMovesTheBaseWitnessThroughIndexAll(t *testing.
 	root := setupRepoDir(t, "witness-repo")
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: root, Name: "witness-repo"}}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	if err := gc.Save(); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -1452,6 +1455,7 @@ func TestColdBatchOpensOneReceiptPerRepositoryOwner(t *testing.T) {
 		{Path: repoA, Name: "batch-a"},
 		{Path: repoB, Name: "batch-b"},
 	}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	if err := gc.Save(); err != nil {
 		t.Fatalf("save config: %v", err)

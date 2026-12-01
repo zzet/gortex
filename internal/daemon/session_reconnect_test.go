@@ -317,3 +317,61 @@ func TestDaemonInstanceChangesAcrossServerProcesses(t *testing.T) {
 		t.Fatalf("daemon instance IDs are not unique: %q %q", first.instanceID, second.instanceID)
 	}
 }
+
+// unixServerConn returns the daemon side of a connected Unix socket whose
+// kernel-reported peer is this test process.
+func unixServerConn(t *testing.T) net.Conn {
+	t.Helper()
+	ln, err := net.Listen("unix", filepath.Join(testenv.ShortTempDir(t), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.Dial("unix", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	return server
+}
+
+// TestSessionRegistryRefusesLogicalRebindFromAnotherProcess: a handshake
+// that names a logical session and its owner's PID only inherits the session
+// when the kernel reports that PID as the socket peer.
+func TestSessionRegistryRefusesLogicalRebindFromAnotherProcess(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("kernel peer PID is only read on Linux and macOS")
+	}
+	registry := NewSessionRegistry()
+	h := Handshake{Mode: ModeMCP, PID: os.Getppid(), LogicalSessionID: "logical-session-owner", CWD: "/workspace"}
+	pipe, peer := net.Pipe()
+	defer peer.Close()
+	first := registry.Register(pipe, h)
+	registry.Remove(pipe)
+
+	second := registry.Register(unixServerConn(t), h)
+	if second == first || second.ID == h.LogicalSessionID {
+		t.Fatal("a connection from another process inherited the logical session")
+	}
+	if registry.GetByID(h.LogicalSessionID) != first {
+		t.Fatal("the original logical session was displaced")
+	}
+
+	own := h
+	own.PID = os.Getpid()
+	own.LogicalSessionID = "logical-session-self"
+	conn := unixServerConn(t)
+	mine := registry.Register(conn, own)
+	if mine.ID != own.LogicalSessionID {
+		t.Fatalf("matching peer PID did not get its logical session: %q", mine.ID)
+	}
+	registry.Remove(conn)
+	if again := registry.Register(unixServerConn(t), own); again != mine {
+		t.Fatal("matching peer PID did not rebind its logical session")
+	}
+}

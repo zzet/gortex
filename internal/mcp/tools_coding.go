@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/rerank"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tokens"
 )
 
@@ -1584,12 +1585,18 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	for _, t := range targets {
 		if strings.HasSuffix(t.File, "_test.go") {
 			dir := filepath.Dir(t.File)
+			pkg, pkgOK := textsafe.ShellQuote("./" + filepath.ToSlash(dir) + "/")
+			if !pkgOK {
+				continue // never build a command around a path with control characters
+			}
 			if len(t.Functions) > 0 {
-				runCommands = append(runCommands,
-					fmt.Sprintf("go test -run %s ./%s/", strings.Join(t.Functions, "|"), dir))
+				names, namesOK := textsafe.ShellQuote(strings.Join(t.Functions, "|"))
+				if !namesOK {
+					continue
+				}
+				runCommands = append(runCommands, fmt.Sprintf("go test -run %s %s", names, pkg))
 			} else {
-				runCommands = append(runCommands,
-					fmt.Sprintf("go test ./%s/", dir))
+				runCommands = append(runCommands, fmt.Sprintf("go test %s", pkg))
 			}
 		}
 	}
@@ -1614,16 +1621,16 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		}
 		for _, t := range targets {
 			if len(t.Functions) > 0 {
-				fmt.Fprintf(&b, "%s %s\n", t.File, strings.Join(t.Functions, " "))
+				fmt.Fprintf(&b, "%s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
 			} else {
-				fmt.Fprintf(&b, "%s\n", t.File)
+				fmt.Fprintf(&b, "%s\n", compactField(t.File))
 			}
 		}
 		for _, c := range runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
 		if len(uncovered) > 0 {
-			fmt.Fprintf(&b, "uncovered: %s\n", strings.Join(uncovered, " "))
+			fmt.Fprintf(&b, "uncovered: %s\n", compactField(strings.Join(uncovered, " ")))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
@@ -3259,7 +3266,7 @@ func (s *Server) readSingleLineAt(ctx context.Context, absPath string, lineNum i
 	if absPath == "" || s.guardSymlinkWithinRepo(ctx, absPath) != nil {
 		return ""
 	}
-	f, err := os.Open(absPath)
+	f, err := openRegularFile(absPath)
 	if err != nil {
 		return ""
 	}

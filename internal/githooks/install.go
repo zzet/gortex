@@ -7,11 +7,13 @@ package githooks
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // Begin and end markers wrap the gortex-managed block inside a hook
@@ -369,8 +371,10 @@ func isInstallerStub(s string) bool {
 // runGit invokes `git` from inside repoRoot and returns trimmed
 // stdout. Errors carry stderr context.
 func runGit(repoRoot string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = repoRoot
+	cmd, err := gitcmd.Command(context.Background(), repoRoot, args...)
+	if err != nil {
+		return "", err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

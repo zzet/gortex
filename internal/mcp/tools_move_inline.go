@@ -510,7 +510,13 @@ func (s *Server) writeMoveFile(ctx context.Context, tool, absPath string, conten
 	if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
 		return nil, fmt.Errorf("%w: source path is not held for mutation", errMutationNotApplied)
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+	// Re-check before creating anything, and create the resolved parent, so
+	// a parent swapped for a link since admission gets no directory either.
+	target, err := agentWriteTarget(ctx, absPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return nil, fmt.Errorf("could not create parent dir for %s: %w", absPath, err)
 	}
 	return s.commitFileMutation(ctx, tool, "", "", s.repoRelative(absPath), absPath, content, perm)
@@ -690,7 +696,7 @@ func inferGoPackageForDirObserved(ack *editAcknowledgement, dir, override string
 			if !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 				continue
 			}
-			content, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+			content, rerr := readRegularFile(filepath.Join(dir, e.Name()))
 			if rerr != nil {
 				continue
 			}
@@ -717,7 +723,7 @@ func resolveGoImportPathForFile(absPath string) (string, error) {
 	cur := dir
 	for {
 		modPath := filepath.Join(cur, "go.mod")
-		if data, err := os.ReadFile(modPath); err == nil {
+		if data, err := readRegularFile(modPath); err == nil {
 			mod := parseGoModModule(data)
 			if mod == "" {
 				return "", fmt.Errorf("could not parse module path from %s", modPath)

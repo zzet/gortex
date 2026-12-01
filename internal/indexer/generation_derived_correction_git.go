@@ -5,9 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // gitBatchContent opens one `git cat-file --batch` process for a commit's
@@ -15,7 +16,10 @@ import (
 // git process (2,068 processes and 2m10s for one base on the clone).
 func gitBatchContent(root, commit string) func(ctx context.Context) (func(ctx context.Context, rel string) ([]byte, bool), func(), error) {
 	return func(ctx context.Context) (func(ctx context.Context, rel string) ([]byte, bool), func(), error) {
-		cmd := exec.CommandContext(ctx, "git", "-C", root, "cat-file", "--batch")
+		cmd, err := gitcmd.Command(ctx, root, "cat-file", "--batch")
+		if err != nil {
+			return nil, nil, err
+		}
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, nil, err

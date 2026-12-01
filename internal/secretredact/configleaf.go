@@ -123,9 +123,9 @@ var (
 	// kubeSecretPattern recognises a Kubernetes Secret manifest.
 	kubeSecretPattern = regexp.MustCompile(`(?m)^kind:[ \t]*Secret[ \t]*$`)
 	// yamlKeyOnlyPattern matches a mapping key whose value is on the next
-	// lines (`password:`, `password: |`, `"password":`); group 1 is the
-	// indent, group 2 the key.
-	yamlKeyOnlyPattern = regexp.MustCompile(`^([ \t]*)(?:- |\{[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?[ \t]*:[ \t]*(?:[|>][-+0-9]*)?[ \t]*(?:#.*)?$`)
+	// lines (`password:`, `password: |`, `"password":`, `"password": {`);
+	// group 1 is the indent, group 2 the key.
+	yamlKeyOnlyPattern = regexp.MustCompile(`^([ \t]*)(?:- |\{[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?[ \t]*:[ \t]*(?:[|>][-+0-9]*|[{\[])?[ \t]*(?:#.*)?$`)
 	// yamlDataPattern matches a Secret's data: / stringData: key; group 2 is
 	// the key.
 	yamlDataPattern = regexp.MustCompile(`^([ \t]*)(data|stringData)[ \t]*:[ \t]*$`)
@@ -258,9 +258,27 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 			if e == nil {
 				break
 			}
-			hasKey := strings.Contains(e[2], ":")
-			if hasKey && !data {
-				continue
+			if !data {
+				// Inside a credential key's value every pair on the line is
+				// checked (redactAssignments in structure mode): schema
+				// structural keys ($ref and x-* included) keep their values,
+				// every other scalar entry is withheld, and nested objects
+				// get the same rule. A key whose value is on the next line
+				// leaves that line to the scalar check below.
+				body := strings.TrimLeft(line, " \t")
+				marker := ""
+				if strings.HasPrefix(body, "- ") {
+					marker, body = "- ", body[2:]
+				}
+				if anyKeyAssignPattern.MatchString(body) || structuredValue(body) {
+					red, n := redactAssignments(body, false, false, 1, true)
+					lines[j] = lineIndent + marker + red
+					hits += n
+					continue
+				}
+				if strings.Contains(e[2], ":") {
+					continue // a key whose value is on the following lines
+				}
 			}
 			value := strings.TrimSpace(e[3])
 			value = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(value, "}"), ","))

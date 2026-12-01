@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/llm/conversationlog"
 	"github.com/zzet/gortex/internal/platform"
@@ -256,6 +257,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	}
 	logger, closeLog := configureDaemonLogger(newLogger(), logPolicy, daemon.LogFilePath(), &os.Stderr, &os.Stdout)
 	defer closeLog()
+	gitcmd.SetLogger(logger)
 	exitGuard, guardErr := installDaemonExitGuard(daemon.LogFilePath(), os.Stderr)
 	if guardErr != nil {
 		logger.Warn("daemon: shutdown diagnostic log unavailable", zap.Error(guardErr))
@@ -512,6 +514,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		return ready, phase
 	}
 	disp := newMCPDispatcher(state.mcpServer, state.multiIndexer, logger)
+	state.multiIndexer.SetRemoteHostsWorkspace(daemon.HostsRemoteWorkspace)
 	installRepoLoadTracking(state, disp)
 	// The local executor + the dispatcher's SetRouter are handed to the
 	// controller so ControlProxy can build/publish/tear-down the router
@@ -529,12 +532,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// a remote marked default=true must still be proxied to, not
 		// treated as the daemon's own graph.
 		router := daemon.NewRouter(daemon.RouterConfig{
-			Servers:      scfg,
-			Rosters:      rosters,
-			LocalSlug:    daemon.LocalServerSentinel,
-			LocalExecute: localExec,
-			Logger:       logger,
-			Federation:   resolveFederationConfig(),
+			Servers:         scfg,
+			Rosters:         rosters,
+			CwdResolver:     daemon.GrantedWorkspaceResolver(state.multiIndexer),
+			OnRosterLearned: state.multiIndexer.RefreshSlugAssignments,
+			LocalSlug:       daemon.LocalServerSentinel,
+			LocalExecute:    localExec,
+			Logger:          logger,
+			Federation:      resolveFederationConfig(),
 		})
 		disp.SetRouter(router)
 		controller.liveRouter = router

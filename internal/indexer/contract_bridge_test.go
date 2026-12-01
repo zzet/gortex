@@ -191,6 +191,7 @@ func TestContractBridge_TwoRepoIntegration(t *testing.T) {
 			{Path: consumerRoot, Name: "client-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)
@@ -380,6 +381,9 @@ func TestReconcileContractEdges_ConcurrentNoRaceOrTear(t *testing.T) {
 			consumerEntry,
 		},
 	}
+	pinRepoYAMLSlugs(gc)
+	consumerEntry = gc.Repos[1]
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

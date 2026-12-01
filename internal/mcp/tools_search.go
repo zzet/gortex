@@ -100,7 +100,13 @@ func (s *Server) handleToolsSearch(ctx context.Context, req mcp.CallToolRequest)
 	hits, total := s.lazy.QueryWithTotal(query, max)
 	entries := make([]toolsSearchEntry, 0, len(hits))
 	names := make([]string, 0, len(hits))
+	policy := s.effectiveSessionPolicy(ctx)
 	for _, dt := range hits {
+		if policy.blocks(dt.tool.Name) {
+			// A denied tool is not offered or promoted for this session.
+			total--
+			continue
+		}
 		schema, err := json.Marshal(dt.tool.InputSchema)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("tools_search: marshal schema for %q: %v", dt.tool.Name, err)), nil

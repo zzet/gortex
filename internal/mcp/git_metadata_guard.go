@@ -32,16 +32,26 @@ var errAgentConfigMutation = errors.New("agent or editor configuration is not wr
 // there turns the next git command the user runs into code execution — a
 // different class of change from editing source the user reviews.
 //
-// It is a no-op for the operator channel (no session cwd; see
+// It is a no-op for the operator channel (IsOperatorRole; see
 // confineCallerPaths): an operator naming such a path asks in their own name.
+// An agent session without a cwd (an HTTP client that sent no cwd header) is
+// still guarded: the target's own enclosing .git entries anchor the check.
 func guardGitMetadataMutation(ctx context.Context, path string) error {
-	if path == "" || SessionCWDFromContext(ctx) == "" {
+	if path == "" || IsOperatorRole(ctx) {
 		return nil
 	}
 	// The session's own checkout is an anchor too: a linked worktree's gitdir
 	// and common dir live outside the worktree, so walking up from the target
 	// alone cannot find the .git file that names them.
-	anchors := []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root}
+	var anchors []string
+	for _, a := range []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root} {
+		if a != "" {
+			anchors = append(anchors, a)
+		}
+	}
+	if SessionCWDFromContext(ctx) == "" {
+		anchors = append(anchors, guardRepoRootsFor(ctx, path)...)
+	}
 	if gitPath, ok := gitMetadataTarget(path, anchors...); ok {
 		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory or a hooks/include path its config names. "+
 			"Gortex does not let agent sessions modify Git hooks or configuration; ask the user to make this change or use your editor's file tool, which asks the user",
@@ -52,6 +62,63 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 			"ask the user, or use your editor's own file tool, which asks the user", errAgentConfigMutation, cfgPath)
 	}
 	return nil
+}
+
+// agentWriteTarget is the last check before an agent session's write or
+// remove reaches the disk. Admission ran guardGitMetadataMutation on the path
+// as it resolved then; a parent directory swapped for a link since would carry
+// the I/O somewhere admission never saw. It re-runs the Git-metadata and
+// agent-config refusal on the symlink-resolved parent joined with the leaf as
+// spelled, and returns that path for the I/O to use, so the write does not
+// follow a parent link that was in place when this check resolved it. A
+// component swapped for a link after this check is still followed: no
+// portable API closes that last window. The leaf is not resolved: writing
+// replaces a link at the leaf rather than following it, and removing one
+// removes the link. The operator channel (IsOperatorRole) gets absPath back
+// unchanged; an agent session without a cwd is re-checked like any other.
+func agentWriteTarget(ctx context.Context, absPath string) (string, error) {
+	if absPath == "" || IsOperatorRole(ctx) {
+		return absPath, nil
+	}
+	clean := filepath.Clean(absPath)
+	target := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean))
+	if err := guardGitMetadataMutation(ctx, target); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// guardRootsCtxKey carries the tracked repository roots for a request whose
+// session has no cwd, so the Git-metadata and agent-config guards can anchor
+// on the repository that holds the target. Set by withGuardRepoRoots.
+type guardRootsCtxKey struct{}
+
+// withGuardRepoRoots attaches a lazy tracked-root lookup to an agent request
+// that carries no session cwd (an HTTP client without a cwd header, a raw
+// socket client). The lookup runs only if a mutation guard needs it.
+func (s *Server) withGuardRepoRoots(ctx context.Context) context.Context {
+	if s == nil || IsOperatorRole(ctx) || SessionCWDFromContext(ctx) != "" {
+		return ctx
+	}
+	base := ctx
+	return context.WithValue(ctx, guardRootsCtxKey{}, func() []string { return s.guardRepoRoots(base) })
+}
+
+// guardRepoRootsFor returns the tracked roots that contain path, as spelled
+// or symlink-resolved.
+func guardRepoRootsFor(ctx context.Context, path string) []string {
+	roots, _ := ctx.Value(guardRootsCtxKey{}).(func() []string)
+	if roots == nil {
+		return nil
+	}
+	resolved := resolveNearestExistingAncestor(filepath.Clean(path))
+	var out []string
+	for _, root := range roots() {
+		if pathContainedIn(path, root) || pathContainedIn(resolved, root) {
+			out = append(out, root)
+		}
+	}
+	return out
 }
 
 // gitMetadataTarget reports whether path — as spelled, with its parent
@@ -211,7 +278,7 @@ func isGitHEAD(p string) bool {
 	if !isRegularFile(p) {
 		return false
 	}
-	f, err := os.Open(p)
+	f, err := openRegularFile(p)
 	if err != nil {
 		return false
 	}
@@ -327,7 +394,7 @@ func resolveGitRelative(base, target string) (string, bool) {
 }
 
 func readFirstLine(path string) (string, bool) {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return "", false
 	}

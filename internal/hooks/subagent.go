@@ -99,5 +99,5 @@ func renderTaskContext(port int, task string) string {
 	if raw == "" {
 		return ""
 	}
-	return cappedLines(raw, 12)
+	return inertLines(raw, 12)
 }

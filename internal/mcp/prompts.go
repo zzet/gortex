@@ -9,6 +9,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 func (s *Server) registerPrompts() {
@@ -107,7 +108,7 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 
 	b.WriteString("### Changed Symbols\n")
 	for _, cs := range diff.ChangedSymbols {
-		fmt.Fprintf(&b, "- `%s` (%s)\n", cs.ID, cs.Kind)
+		fmt.Fprintf(&b, "- `%s` (%s)\n", instructionLabel(cs.ID), instructionLabel(cs.Kind))
 	}
 
 	if len(impact.ByDepth) > 0 {
@@ -124,7 +125,7 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 			}
 			fmt.Fprintf(&b, "\n**d=%d (%s):**\n", depth, label)
 			for _, entry := range entries {
-				fmt.Fprintf(&b, "- `%s`\n", entry.ID)
+				fmt.Fprintf(&b, "- `%s`\n", instructionLabel(entry.ID))
 			}
 		}
 	}
@@ -133,10 +134,14 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 	if len(testFiles) > 0 {
 		b.WriteString("\n### Tests to Run\n")
 		for file, names := range testFiles {
-			fmt.Fprintf(&b, "- `%s`", file)
+			fmt.Fprintf(&b, "- `%s`", instructionLabel(file))
 			if len(names) > 0 && strings.HasSuffix(file, "_test.go") {
 				dir := file[:strings.LastIndex(file, "/")]
-				fmt.Fprintf(&b, "\n  ```\n  go test -run %s ./%s/\n  ```", strings.Join(names, "|"), dir)
+				run, runOK := textsafe.ShellQuote(strings.Join(names, "|"))
+				pkg, pkgOK := textsafe.ShellQuote("./" + dir + "/")
+				if runOK && pkgOK {
+					fmt.Fprintf(&b, "\n  ```\n  go test -run %s %s\n  ```", run, pkg)
+				}
 			}
 			b.WriteString("\n")
 		}
@@ -145,7 +150,7 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 	if len(impact.AffectedProcesses) > 0 {
 		b.WriteString("\n### Affected Processes\n")
 		for _, p := range impact.AffectedProcesses {
-			fmt.Fprintf(&b, "- %s\n", p)
+			fmt.Fprintf(&b, "- %s\n", instructionLabel(p))
 		}
 	}
 
@@ -185,7 +190,7 @@ func (s *Server) handlePromptOrientation(ctx context.Context, _ mcp.GetPromptReq
 	if len(byLang) > 0 {
 		b.WriteString("### Languages\n")
 		for lang, count := range byLang {
-			fmt.Fprintf(&b, "- %s: %d nodes\n", lang, count)
+			fmt.Fprintf(&b, "- %s: %d nodes\n", instructionLabel(lang), count)
 		}
 		b.WriteString("\n")
 	}
@@ -193,7 +198,7 @@ func (s *Server) handlePromptOrientation(ctx context.Context, _ mcp.GetPromptReq
 	if len(byKind) > 0 {
 		b.WriteString("### Symbol Breakdown\n")
 		for kind, count := range byKind {
-			fmt.Fprintf(&b, "- %s: %d\n", kind, count)
+			fmt.Fprintf(&b, "- %s: %d\n", instructionLabel(string(kind)), count)
 		}
 		b.WriteString("\n")
 	}
@@ -209,7 +214,7 @@ func (s *Server) handlePromptOrientation(ctx context.Context, _ mcp.GetPromptReq
 		b.WriteString("### Functional Areas (Communities)\n")
 		for _, community := range communities {
 			fmt.Fprintf(&b, "- **%s** — %d symbols, %d files (cohesion: %.2f)\n",
-				community.Label, community.Size, len(community.Files), community.Cohesion)
+				instructionLabel(community.Label), community.Size, len(community.Files), community.Cohesion)
 		}
 		b.WriteString("\n")
 	}
@@ -219,7 +224,7 @@ func (s *Server) handlePromptOrientation(ctx context.Context, _ mcp.GetPromptReq
 		b.WriteString("### Execution Flows (Processes)\n")
 		for _, process := range processes {
 			fmt.Fprintf(&b, "- **%s** — %d steps, entry: `%s`\n",
-				process.Name, process.StepCount, process.EntryPoint)
+				instructionLabel(process.Name), process.StepCount, instructionLabel(process.EntryPoint))
 		}
 		b.WriteString("\n")
 	}
@@ -228,7 +233,7 @@ func (s *Server) handlePromptOrientation(ctx context.Context, _ mcp.GetPromptReq
 	if len(topRefs) > 0 {
 		b.WriteString("### Most-Referenced Symbols\n")
 		for _, r := range topRefs {
-			fmt.Fprintf(&b, "- `%s` — %d references\n", r.id, r.count)
+			fmt.Fprintf(&b, "- `%s` — %d references\n", instructionLabel(r.id), r.count)
 		}
 		b.WriteString("\n")
 	}
@@ -266,7 +271,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 	b.WriteString("## Safety Analysis\n\n")
 
 	if len(notFound) > 0 {
-		fmt.Fprintf(&b, "**Warning:** symbols not found: %s\n\n", strings.Join(notFound, ", "))
+		fmt.Fprintf(&b, "**Warning:** symbols not found: %s\n\n", instructionLabel(strings.Join(notFound, ", ")))
 	}
 	if len(validIDs) == 0 {
 		return promptError("No valid symbols found"), nil
@@ -275,7 +280,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 	impact := s.analyzeImpactLazy(ctx, validIDs)
 
 	fmt.Fprintf(&b, "**Risk: %s**\n\n", impact.Risk)
-	fmt.Fprintf(&b, "Symbols to change: %s\n\n", strings.Join(validIDs, ", "))
+	fmt.Fprintf(&b, "Symbols to change: %s\n\n", instructionLabel(strings.Join(validIDs, ", ")))
 
 	if len(impact.ByDepth) > 0 {
 		b.WriteString("### Blast Radius\n")
@@ -291,7 +296,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 			}
 			fmt.Fprintf(&b, "\n**d=%d (%s):**\n", depth, label)
 			for _, entry := range entries {
-				fmt.Fprintf(&b, "- `%s`\n", entry.ID)
+				fmt.Fprintf(&b, "- `%s`\n", instructionLabel(entry.ID))
 			}
 		}
 		b.WriteString("\n")
@@ -303,12 +308,12 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 		if node == nil {
 			continue
 		}
-		fmt.Fprintf(&b, "1. `%s` — definition\n", node.FilePath)
+		fmt.Fprintf(&b, "1. `%s` — definition\n", instructionLabel(node.FilePath))
 
 		if node.Kind == graph.KindInterface {
 			impls := s.scopedNodeSlice(ctx, s.engineFor(ctx).FindImplementations(id))
 			for _, impl := range impls {
-				fmt.Fprintf(&b, "2. `%s` — implements %s\n", impl.FilePath, node.Name)
+				fmt.Fprintf(&b, "2. `%s` — implements %s\n", instructionLabel(impl.FilePath), instructionLabel(node.Name))
 			}
 		}
 
@@ -317,7 +322,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 		for _, dn := range dependents.Nodes {
 			if dn.Kind != graph.KindFile && dn.FilePath != node.FilePath && !isTestFile(dn.FilePath) && !depFiles[dn.FilePath] {
 				depFiles[dn.FilePath] = true
-				fmt.Fprintf(&b, "3. `%s` — dependent\n", dn.FilePath)
+				fmt.Fprintf(&b, "3. `%s` — dependent\n", instructionLabel(dn.FilePath))
 			}
 		}
 	}
@@ -326,7 +331,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 	if len(testFiles) > 0 {
 		b.WriteString("\n### Tests to Verify\n")
 		for file := range testFiles {
-			fmt.Fprintf(&b, "- `%s`\n", file)
+			fmt.Fprintf(&b, "- `%s`\n", instructionLabel(file))
 		}
 	} else {
 		b.WriteString("\n**Warning:** No test coverage found for these symbols.\n")
@@ -335,7 +340,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 	if len(impact.AffectedProcesses) > 0 {
 		b.WriteString("\n### Affected Processes\n")
 		for _, p := range impact.AffectedProcesses {
-			fmt.Fprintf(&b, "- %s\n", p)
+			fmt.Fprintf(&b, "- %s\n", instructionLabel(p))
 		}
 	}
 

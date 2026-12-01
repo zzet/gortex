@@ -91,19 +91,23 @@ type MultiIndexer struct {
 	contractCoreRuntime atomic.Pointer[ContractCoreRuntimeHooks]
 	// contractSources caches the accepted bytes each journal fingerprinted,
 	// by source fingerprint, for contract analysis reads.
-	contractSources     *contractAcceptedSourceCache
-	contractSourcesOnce sync.Once
-	contractBaselineMu  sync.Mutex
-	contractBaselines   map[string]int
-	registry            *parser.Registry
-	search              search.Backend
-	embedder            embedding.Provider
-	repos               map[string]*RepoMetadata // repoPrefix → metadata
-	indexers            map[string]*Indexer      // repoPrefix → per-repo indexer
-	configMgr           *config.ConfigManager
-	logger              *zap.Logger
-	loggedCollisions    sync.Map
-	canonicalRoot       func(string) string
+	contractSources      *contractAcceptedSourceCache
+	contractSourcesOnce  sync.Once
+	contractBaselineMu   sync.Mutex
+	contractBaselines    map[string]int
+	registry             *parser.Registry
+	search               search.Backend
+	embedder             embedding.Provider
+	repos                map[string]*RepoMetadata // repoPrefix → metadata
+	indexers             map[string]*Indexer      // repoPrefix → per-repo indexer
+	remoteHostsMu        sync.RWMutex
+	remoteHostsWorkspace func(string) bool // a workspace name hosted by a configured remote (operator-owned); guarded by remoteHostsMu
+	slugRec              slugReconciler    // coalesces name re-evaluation after tracking changes
+	slugEntries          sync.Map          // repoPrefix → config.RepoEntry the repo was tracked with (operator names when not in the global config)
+	configMgr            *config.ConfigManager
+	logger               *zap.Logger
+	loggedCollisions     sync.Map
+	canonicalRoot        func(string) string
 	// prefixStats bounds only the filesystem observations used to establish
 	// prefix ownership. A timed-out native Stat is not a store producer.
 	prefixStats prefixStatAllowance
@@ -3359,8 +3363,9 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string) (*IndexResult, error) {
 	// purely additive.
 	idx.SetRepoPrefix(repoPrefix)
 	entry := mi.configMgr.RepoPathLookup()(meta.RootPath)
-	idx.SetWorkspaceID(resolveWorkspaceID(entry, cfg, repoPrefix))
-	idx.SetProjectID(resolveProjectID(entry, cfg, repoPrefix))
+	ws, proj := mi.resolveRepoSlugs(entry, cfg, repoPrefix, meta.RootPath)
+	idx.SetWorkspaceID(ws)
+	idx.SetProjectID(proj)
 
 	if _, err := idx.beginInstalledContractCoreInputs(context.Background()); err != nil {
 		return nil, err
@@ -3455,6 +3460,7 @@ func (mi *MultiIndexer) RefreshRepoConfigs() int {
 			idx.SetIgnorePatterns(cfg.Index.Exclude, cfg.Index.Include)
 		}
 	}
+	mi.scheduleSlugReconcile()
 	return len(roots)
 }
 
@@ -3948,6 +3954,11 @@ func (mi *MultiIndexer) trackRepoSourceCtx(
 	ctx context.Context, entry config.RepoEntry, content source.ContentSource,
 ) (result *IndexResult, err error) {
 	defer func() {
+		if err == nil {
+			mi.scheduleSlugReconcile()
+		}
+	}()
+	defer func() {
 		var collision *PrefixCollisionError
 		if errors.As(err, &collision) {
 			mi.logCollision(collision)
@@ -4109,8 +4120,9 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	// WorkspaceID-keyed contract registry and the boundary-enforced
 	// matcher both consume the result.
 	entryCopy := entry
-	idx.SetWorkspaceID(resolveWorkspaceID(&entryCopy, cfg, prefix))
-	idx.SetProjectID(resolveProjectID(&entryCopy, cfg, prefix))
+	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
+	idx.SetWorkspaceID(ws)
+	idx.SetProjectID(proj)
 
 	var result *IndexResult
 	installed := false
@@ -4299,8 +4311,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	idx := mi.newPerRepoIndexerForMutation(ctx, cfg.Index)
 	idx.SetRepoPrefix(prefix)
 	entryCopy := entry
-	idx.SetWorkspaceID(resolveWorkspaceID(&entryCopy, cfg, prefix))
-	idx.SetProjectID(resolveProjectID(&entryCopy, cfg, prefix))
+	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
+	idx.SetWorkspaceID(ws)
+	idx.SetProjectID(proj)
 	idx.SetRootPath(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {
@@ -4647,6 +4660,7 @@ func (mi *MultiIndexer) ReconcileAllCtx(ctx context.Context) map[string]*IndexRe
 
 // UntrackRepo evicts a repo from the graph and removes it from config.
 func (mi *MultiIndexer) UntrackRepo(repoPrefix string) (int, int) {
+	defer mi.scheduleSlugReconcile()
 	nodesRemoved, edgesRemoved, err := mi.untrackRepoChecked(
 		context.Background(), repoPrefix, false,
 		func(meta *RepoMetadata) error {

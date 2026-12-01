@@ -232,7 +232,7 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 				fmt.Fprintf(&sb, "- (+%d more)\n", len(files)-show)
 				break
 			}
-			fmt.Fprintf(&sb, "- `%s`\n", f)
+			fmt.Fprintf(&sb, "- `%s`\n", hookLabel(f))
 		}
 	}
 	return sb.String(), true
@@ -247,9 +247,9 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 func briefingScope(repo, repoRoot string) string {
 	switch {
 	case strings.TrimSpace(repoRoot) != "":
-		return "`" + strings.TrimSpace(repoRoot) + "`"
+		return "`" + hookLabel(repoRoot) + "`"
 	case strings.TrimSpace(repo) != "":
-		return "repo `" + strings.TrimSpace(repo) + "`"
+		return "repo `" + hookLabel(repo) + "`"
 	default:
 		return "the working tree Gortex resolved for this session"
 	}
@@ -309,7 +309,7 @@ func renderUnattributedFiles(files []string, capped bool) string {
 	}
 	quoted := make([]string, len(shown))
 	for i, f := range shown {
-		quoted[i] = "`" + f + "`"
+		quoted[i] = "`" + hookLabel(f) + "`"
 	}
 	out := "_Also dirty, not attributed to this session:_ " + strings.Join(quoted, ", ") + suffix + "\n"
 	if capped {
@@ -499,7 +499,7 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 	}
 	out.WriteString("Uncommitted symbols in scope:\n")
 	for _, id := range ids {
-		fmt.Fprintf(&out, "- `%s`\n", id)
+		fmt.Fprintf(&out, "- `%s`\n", hookLabel(id))
 	}
 	out.WriteString("\n")
 	if tests := renderTestTargets(port, idsCSV); tests != "" {
@@ -532,7 +532,7 @@ func renderTestTargets(port int, idsCSV string) string {
 	if raw == "" || raw == "no test targets found" {
 		return ""
 	}
-	return cappedText(raw, 15, 2000)
+	return inertText(cappedText(raw, 15, 2000), 2000)
 }
 
 // renderGuardViolations asks the bridge for .gortex.yaml guard rule violations.
@@ -549,7 +549,7 @@ func renderGuardViolations(port int, idsCSV string) string {
 		strings.HasPrefix(raw, "no guard rules configured") {
 		return ""
 	}
-	return cappedText(raw, 10, 1500)
+	return inertText(cappedText(raw, 10, 1500), 1500)
 }
 
 // renderDeadCodeHits filters analyze:dead_code results to the intersection
@@ -600,7 +600,7 @@ func renderDeadCodeHits(port int, ids []string) string {
 	if len(hits) > 8 {
 		hits = hits[:8]
 	}
-	return strings.Join(hits, "\n") + "\n"
+	return inertText(strings.Join(hits, "\n")+"\n", 1500)
 }
 
 // renderCoverageGapsHits filters analyze:coverage_gaps results to
@@ -641,7 +641,7 @@ func renderCoverageGapsHits(port int, ids []string) string {
 	if len(hits) > 8 {
 		hits = hits[:8]
 	}
-	return strings.Join(hits, "\n") + "\n"
+	return inertText(strings.Join(hits, "\n")+"\n", 1500)
 }
 
 // renderStaleFlagHits filters analyze:stale_flags results to the
@@ -681,7 +681,7 @@ func renderStaleFlagHits(port int, ids []string) string {
 	if len(hits) > 8 {
 		hits = hits[:8]
 	}
-	return strings.Join(hits, "\n") + "\n"
+	return inertText(strings.Join(hits, "\n")+"\n", 1500)
 }
 
 // renderContractMismatches runs the contracts check and returns only the

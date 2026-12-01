@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -199,6 +200,14 @@ func TestDaemon_ControlStatus(t *testing.T) {
 	assert.Equal(t, socket, st.SocketPath)
 	require.Len(t, st.TrackedRepos, 1)
 	assert.Equal(t, "myrepo", st.TrackedRepos[0].Prefix)
+	// Session ids can be bearer tokens (a logical MCP session, a Streamable
+	// HTTP session): status shows a stable digest, never the id itself.
+	require.NotEmpty(t, st.MCPSessions)
+	for _, row := range st.MCPSessions {
+		assert.NotEqual(t, c.Ack.SessionID, row.ID)
+		assert.NotContains(t, row.ID, strings.TrimPrefix(c.Ack.SessionID, "sess_"))
+		assert.Equal(t, StatusSessionID(c.Ack.SessionID), row.ID)
+	}
 }
 
 func TestDaemon_ControlTrackUntrack(t *testing.T) {

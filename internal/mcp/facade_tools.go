@@ -613,6 +613,10 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidOperation, time.Since(started))
 		return result, nil
 	}
+	if s.facadeOperationBlocked(ctx, spec) {
+		s.recordFacadeTelemetry(facade, operation, facadeOutcomeBlocked, time.Since(started))
+		return facadeBlockedByPolicy(spec), nil
+	}
 	if invalid := s.validateFacadeInput(spec, input); invalid != nil {
 		if completion, consumed := terminal.consumeInvalidRecovery(facade, operation, recoveryGeneration); consumed {
 			invalid, _ = decorateExhaustedLocalizationReadFailure(invalid, nil, completion, spec)
@@ -1017,6 +1021,33 @@ func defaultFacadeOperation(facade string) string {
 	}
 }
 
+// facadeOperationBlocked reports whether the tool a compact-surface operation
+// dispatches to is blocked for this session: denied by the session policy or
+// outside its operator ceiling, or named in a configured deny list. The
+// compact surface is a closed set of dispatcher names, so its policy carries
+// no per-tool deltas of its own; without this check a deny entry for a legacy
+// tool would not reach the operation that calls it. The operator channel is
+// exempt from the configured deny list, as it is on the legacy surface.
+func (s *Server) facadeOperationBlocked(ctx context.Context, spec facadeOperationSpec) bool {
+	if spec.Legacy == "" {
+		return false
+	}
+	if s.effectiveSessionPolicy(ctx).blocks(spec.Legacy) {
+		return true
+	}
+	return !IsOperatorRole(ctx) && s.toolPolicyOperatorDeny[spec.Legacy]
+}
+
+// facadeBlockedByPolicy is the refusal for a compact-surface operation whose
+// tool the session's tool policy blocks.
+func facadeBlockedByPolicy(spec facadeOperationSpec) *mcpgo.CallToolResult {
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeToolBlockedByMode,
+		Message:   fmt.Sprintf("%s.%s is not available: the tool policy blocks %q in this session", spec.Facade, spec.Operation, spec.Legacy),
+		Data:      map[string]any{"facade": spec.Facade, "operation": spec.Operation, "legacy_tool": spec.Legacy},
+	})
+}
+
 func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest, spec facadeOperationSpec) (result *mcpgo.CallToolResult, err error) {
 	started := time.Now()
 	outcome := ""
@@ -1026,6 +1057,10 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 		s.recordFacadeTelemetry(spec.Facade, spec.Operation, outcome, time.Since(started))
 	}()
+	if s.facadeOperationBlocked(ctx, spec) {
+		outcome = facadeOutcomeBlocked
+		return facadeBlockedByPolicy(spec), nil
+	}
 	legacy, ok := s.facades.legacy(spec.Legacy)
 	if !ok {
 		outcome = facadeOutcomeUnavailable
@@ -2581,7 +2616,7 @@ func applyFacadeTarget(legacy string, out, target map[string]any) {
 	}
 }
 
-func (s *Server) handleCapabilities(_ context.Context, req mcpgo.CallToolRequest) (result *mcpgo.CallToolResult, err error) {
+func (s *Server) handleCapabilities(ctx context.Context, req mcpgo.CallToolRequest) (result *mcpgo.CallToolResult, err error) {
 	started := time.Now()
 	telemetryOperation := "list"
 	outcome := ""
@@ -2624,11 +2659,11 @@ func (s *Server) handleCapabilities(_ context.Context, req mcpgo.CallToolRequest
 				ErrorCode: ErrCodeInvalidArgument, Message: fmt.Sprintf("unknown %s operation %q", domain, operation),
 			}), nil
 		}
-		return mcpgo.NewToolResultJSON(s.facadeCapability(spec, detail == "schema"))
+		return mcpgo.NewToolResultJSON(s.sessionFacadeCapability(ctx, spec, detail == "schema"))
 	}
 	ops := make([]map[string]any, 0)
 	for _, spec := range s.capabilityOperations(domain) {
-		ops = append(ops, s.facadeCapability(spec, detail == "schema"))
+		ops = append(ops, s.sessionFacadeCapability(ctx, spec, detail == "schema"))
 	}
 	return mcpgo.NewToolResultJSON(map[string]any{
 		"surface_version": FacadeSurfaceVersion, "domain": domain, "operations": ops,
@@ -2719,6 +2754,18 @@ func publicAnalyzeFixedArguments(kind string) map[string]any {
 		fixed["materialize"] = false
 	}
 	return fixed
+}
+
+// sessionFacadeCapability is facadeCapability marked unavailable when the
+// session's tool policy blocks the operation's tool.
+func (s *Server) sessionFacadeCapability(ctx context.Context, spec facadeOperationSpec, includeSchema bool) map[string]any {
+	capability := s.facadeCapability(spec, includeSchema)
+	if s.facadeOperationBlocked(ctx, spec) {
+		capability["available"] = false
+		capability["blocked_by"] = "tool policy"
+		delete(capability, "input_schema")
+	}
+	return capability
 }
 
 func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) map[string]any {
