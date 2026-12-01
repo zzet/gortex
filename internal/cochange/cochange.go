@@ -23,8 +23,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/platform"
 )
 
 // Tuning defaults for a history scan.
@@ -106,11 +106,14 @@ func MineContext(ctx context.Context, root string, opts Options) (Result, error)
 	// %x00 emits a NUL before each commit record; --name-only appends
 	// the changed file list. The format body is empty — we only need
 	// the file lists, grouped per commit by the NUL separator.
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "log", "--no-merges", //nolint:gosec // root is daemon-internal
+	cmd, err := gitcmd.Command(ctx, root, "log", "--no-merges",
 		"-n", strconv.Itoa(opts.MaxCommits), "--name-only", "--format=%x00")
-	platform.ConfigureBackgroundCommand(cmd)
+	if err != nil {
+		return empty, fmt.Errorf("cochange git log: %w", err)
+	}
 	out, err := mineCommandOutput(ctx, cmd)
 	if err != nil {
+		gitcmd.NoteMissingObjects(root, err)
 		return empty, fmt.Errorf("cochange git log: %w", err)
 	}
 

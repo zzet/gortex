@@ -287,6 +287,17 @@ func committedOverlay(ctx context.Context) map[string][]byte {
 	return scope.Overlay
 }
 
+// noVCSStamping returns flags with -buildvcs=false appended, for every
+// go/packages load. A go command that stamps version-control information
+// runs git inside the checkout being loaded, and that git honours the
+// checkout's own config (an fsmonitor or filter it names would run).
+// go/packages passes -buildvcs=false itself today; repeating it here keeps
+// that true if the loader stops doing so. A flag rather than GOFLAGS, so the
+// user's GOFLAGS (environment or `go env -w`) is left untouched.
+func noVCSStamping(flags []string) []string {
+	return append(append([]string(nil), flags...), "-buildvcs=false")
+}
+
 // committedEnv is the environment of a committed-tree pass's go command, nil
 // (the process's) for every other load.
 func committedEnv(ctx context.Context) []string {
@@ -2033,10 +2044,11 @@ func (p *Provider) loadDepModuleIndex(ctx context.Context, dir string) (map[stri
 			packages.NeedImports |
 			packages.NeedDeps |
 			packages.NeedModule,
-		Dir:     dir,
-		Tests:   p.includeTest,
-		Overlay: committedOverlay(ctx),
-		Env:     committedEnv(ctx),
+		Dir:        dir,
+		Tests:      p.includeTest,
+		Overlay:    committedOverlay(ctx),
+		Env:        committedEnv(ctx),
+		BuildFlags: noVCSStamping(nil),
 	}
 	load := p.packagesLoad
 	if load == nil {
@@ -2130,14 +2142,15 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 	}
 
 	cfg := &packages.Config{
-		Context:   ctx,
-		Mode:      mode,
-		Dir:       dir,
-		Tests:     p.includeTest,
-		Fset:      token.NewFileSet(),
-		ParseFile: parseFile,
-		Overlay:   committedOverlay(ctx),
-		Env:       committedEnv(ctx),
+		Context:    ctx,
+		Mode:       mode,
+		Dir:        dir,
+		Tests:      p.includeTest,
+		Fset:       token.NewFileSet(),
+		ParseFile:  parseFile,
+		Overlay:    committedOverlay(ctx),
+		Env:        committedEnv(ctx),
+		BuildFlags: noVCSStamping(nil),
 	}
 
 	load := p.packagesLoad

@@ -218,19 +218,41 @@ presence of one:
   `Makefile`, and are yours to review. Only the repository's own config is
   read: a `core.hooksPath` set in your global or system git config is not
   consulted.
-- **Agent and editor configuration that runs commands or adds tools is not
-  writable from the agent channel:** `.claude/settings.json`,
-  `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
-  `.cursor/mcp.json`, `.cursor/hooks.json`, `.vscode/tasks.json`,
-  `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json` and
+- **Agent and editor configuration that runs commands, adds tools or
+  instructs agents is not writable from the agent channel:**
+  `.claude/settings.json`, `.claude/settings.local.json`, anything under
+  `.claude/hooks/`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json`,
+  `.cursor/environment.json`, `.cursor/cli.json`, `.vscode/tasks.json`,
+  `.vscode/mcp.json`, `.vscode/settings.json`, `.vscode/launch.json`,
+  `*.code-workspace`, `.devcontainer.json`, `.devcontainer/devcontainer.json`
+  (and `.devcontainer/<name>/devcontainer.json`), `.zed/tasks.json`,
+  `.zed/settings.json`, `.kiro/settings/mcp.json`, anything under
+  `.kiro/hooks/`, `.vibe/config.toml`, `.vibe/hooks.toml`, `opencode.json`,
+  `opencode.jsonc`, anything under `.opencode/`, `.roo/mcp.json`,
+  `.amazonq/mcp.json`, `.windsurf/hooks.json`, `.aider.conf.yml`,
+  `.github/hooks/*.json`, anything under `.idea/runConfigurations/`,
+  `.sourcekit-lsp/config.json`,
+  `.codex/config.toml`, `.gemini/settings.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
   symlinks are resolved. Agent configuration in a subdirectory with no project
   manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
-  tree, stays writable and is your responsibility to review. Other files that influence what runs remain writable and are your
-  responsibility to review like any agent-authored change: `.gortex.yaml`,
-  `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
+  tree, stays writable and is your responsibility to review. Anything under
+  `.claude/commands/`, `.claude/agents/` or `.claude/skills/`, and any
+  `buildServer.json` or file under `.bsp/`, is refused at any depth outside
+  such a fixture, example or template tree, since Claude Code and
+  sourcekit-lsp discover nested ones (for an agent, `generate_skill` stages its skill
+  in `.gortex/generated-skills/<name>/` instead, for you to review and move
+  into place). Gortex's own `.gortex.yaml` — and a bare `.gortex` or
+  `.gortex.<ext>` for any extension the config loader has accepted — is
+  refused in every directory, fixtures included: the daemon reads the
+  workspace a session is routed to from the nearest `.gortex.yaml` above the
+  client's working directory. Only `.gortex.yaml` is read as config from a
+  working directory. On Windows, a trailing dot or space and an NTFS stream
+  suffix (`::$DATA`) on these names are refused like the plain name. Other files that influence what runs remain
+  writable and are your responsibility to review like any agent-authored
+  change: `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
   `CLAUDE.md`.
 - These agent-channel checks apply to sessions that carry a working directory.
@@ -347,7 +369,10 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
 ### Process execution
 
 - Gortex executes external programs only for features you opt into:
-  - **Git**, for history-derived features (blame, churn, co-change, diff review).
+  - **Git**, while indexing (HEAD and dirty-state probes, committed content)
+    and for history-derived features (blame, churn, co-change, diff review),
+    with the repository's own configuration neutralised (see
+    [Git and repository configuration](#git-and-repository-configuration)).
   - **Language servers** (e.g. `tsserver`), for cross-file resolution and LSP
     code actions, when an LSP is configured and available.
   - **Subprocess LLM providers** and **forge tools** (`claude`, `codex`,
@@ -388,6 +413,77 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
   with `--config` are trusted as yours — pass `--config` only for a file you
   wrote.
 
+#### Git and repository configuration
+
+Gortex runs `git` inside every repository it tracks (status, diff, log, blame,
+rev-parse, worktree list, cat-file, ...), including repositories it did not
+create. Git honours the repository's own configuration (`.git/config`,
+`config.worktree` and anything they include), and some of its keys name a
+program git runs. Gortex therefore starts every git process with that
+configuration neutralised:
+
+- **On every call:** `--no-pager`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`
+  (`NUL` on Windows), `-c core.pager=cat`, `-c core.editor=:`,
+  `-c sequence.editor=:`, `-c log.showSignature=false`, `-c credential.helper=`,
+  `-c protocol.allow=never`, `-c diff.submodule=short`,
+  `-c status.submoduleSummary=false`, `-c submodule.recurse=false`, and the
+  environment `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=` (no transport at all),
+  `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_PAGER=cat`,
+  `GIT_EDITOR=:`, `GIT_SEQUENCE_EDITOR=:`. Gortex never fetches: in a partial
+  clone, a blame or history read that needs an object that is not present
+  fails instead of downloading it, so a repository-chosen transport, ssh
+  command, upload-pack or credential helper is never started. (`rev-parse`
+  keeps your `core.hooksPath`, so `gortex githook install` still finds your hooks
+  directory; it runs no hooks.)
+- **On diff, log, show and blame:** `--no-ext-diff --no-textconv` (blame:
+  `--no-textconv`), so `diff.external`, `diff.<driver>.command` and
+  `diff.<driver>.textconv` never run.
+- **Per repository**, before any command that can hash working-tree content
+  or write the index: Gortex lists the visible config (`git config --list`,
+  which runs nothing), disables every config-defined hook
+  (`hook.<name>.enabled=false`), and replaces each `filter.<driver>.clean`,
+  `.smudge` and `.process` that comes from repository config with your own
+  value for that key from your global or system config, or with an empty
+  command (and `filter.<driver>.required=false`) when you have none. A driver
+  with an empty name (`[filter ""]`, `[hook ""]`) is covered too. Filters
+  defined only in your global or system config, and the commands
+  `git lfs install` writes, are left alone, so LFS checkouts keep accurate
+  dirty detection — unless repository config defines git-lfs extensions
+  (`lfs.extension.<name>.clean` / `.smudge`), which git-lfs runs from inside
+  its filter: then no git-lfs filter runs in that repository at all. A driver
+  name that cannot be expressed as a `-c` key makes Gortex refuse to run git
+  in that repository.
+- **Submodules:** when git checks a populated submodule for local changes it
+  runs itself inside the submodule, reading the submodule's own config. That
+  child inherits every override above, and before a command that can descend
+  into submodules (status, worktree diffs) Gortex also lists the config of
+  every populated submodule, nested ones included, and adds the overrides
+  their filter and hook drivers need. A submodule is read the way git's own
+  child reads it (`--git-dir=.git` in its directory), so a symbolic-link
+  `.git` or a submodule that fails git's ownership check is covered. Git
+  still produces the output, so submodule state is reported exactly as plain
+  git reports it.
+
+System git config is still read: it is administrator-owned, and it is where Git
+for Windows installs the LFS filter. Your global config is still read too, so
+your identity and filters keep working.
+
+Residual risk and visible effects:
+
+- If a repository and one of its submodules both name the same filter driver
+  and only one of them needs it overridden, a single value applies to both:
+  the repository's own kept value when it has one, otherwise the user's value
+  or an empty filter. When either defines git-lfs extensions, no git-lfs
+  filter runs in either.
+- Submodules nested more than 16 levels deep make Gortex refuse to run git
+  in that repository.
+- A repository-local filter that is not git-lfs (`git-crypt`, `nbstripout`,
+  ...) is not run by Gortex's git calls, so a file whose stat data is stale may
+  be reported as modified until your own git refreshes the index.
+- In a partial clone, history-derived features (blame, churn, co-change) cover
+  only the objects present locally; Gortex logs this once per repository the
+  first time a history read fails for want of a promised object.
+
 #### Language servers and repository build code
 
 When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
@@ -404,6 +500,23 @@ servers off: `GORTEX_LSP_DISABLE=all` in the daemon's environment skips them
 all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
 `semantic.enabled: false` in your config turns semantic enrichment off, and
 `gortex mcp --no-semantic` does the same for the embedded server.
+
+One case is refused by default: `sourcekit-lsp` launches the command a
+repository's Build Server Protocol config (`buildServer.json`, or any file in
+`.bsp/`) names, so Gortex does not start it beside such a config at a workspace
+root, and does not open a Swift file under a directory that has one, unless
+`GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
+(environment only; no config file can set it). Swift enrichment for that
+workspace, or that subtree, is reported as skipped. See
+[docs/lsp.md](docs/lsp.md).
+
+Other Swift build code is not gated, on the same terms as MSBuild or Gradle
+above: on Linux, `sourcekit-lsp` builds a `Package.swift` manifest without a
+sandbox when a Swift file under it is opened, which runs that manifest's code,
+and a repository's `.sourcekit-lsp/config.json` can change the server's
+initialization options. Agent sessions cannot write `buildServer.json` or
+`.bsp/` outside fixture trees, nor `.sourcekit-lsp/config.json` at a project
+root (see the agent configuration list above).
 
 ### Secrets in served content
 

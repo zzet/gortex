@@ -575,6 +575,34 @@ allow full Maven / Gradle import + autobuild for higher-fidelity resolution —
 **opt-in**, because it executes the repository's build tooling. Enable it only
 for repositories you trust.
 
+### Swift — build server configs (`sourcekit-lsp`)
+
+`sourcekit-lsp` reads Build Server Protocol configs — a `buildServer.json`, or
+any file in a `.bsp/` directory (including a `.bsp` that is a symlink) — and
+launches the command they name, so such a file in a repository is code that
+runs when Gortex opens it. Without the opt-in below Gortex therefore:
+
+- does not start `sourcekit-lsp` (or any server that serves Swift, whatever
+  launcher starts it) when the workspace root or an additional workspace folder
+  has such a config, checked through the root's resolved path on every start
+  and restart; and
+- never opens a Swift file, during enrichment or on demand, whose directory or
+  any directory above it up to the root has one, since opening it would make a
+  running server discover that directory as a workspace. A config in a
+  subdirectory skips only the files beneath it; the rest of the repository is
+  still enriched.
+
+A skipped enrichment pass is reported with the reason (`index_health`),
+on-demand tools such as `get_diagnostics` return the same reason, and the
+daemon logs one warning per workspace naming the variable below. Every other
+language, and Swift repositories without such a file, are unaffected.
+
+Set `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` (or `true`) in the daemon's
+environment to allow it for repositories you trust. It is read from the
+environment only; no repository or user config file can set it. The check runs
+on every server start, so after setting it restart the daemon; re-index the
+repository if you want the skipped enrichment pass to run at the same commit.
+
 ### Java — heap cap (`jdtls`)
 
 Gortex starts `jdtls` with a 2 GiB maximum heap (`--jvm-arg=-Xmx2G`). Without
