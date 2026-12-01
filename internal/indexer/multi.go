@@ -2306,8 +2306,9 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string) (*IndexResult, error) {
 	// purely additive.
 	idx.SetRepoPrefix(repoPrefix)
 	entry := mi.configMgr.RepoPathLookup()(meta.RootPath)
-	idx.SetWorkspaceID(resolveWorkspaceID(entry, cfg, repoPrefix))
-	idx.SetProjectID(resolveProjectID(entry, cfg, repoPrefix))
+	ws, proj := mi.resolveRepoSlugs(entry, cfg, repoPrefix, meta.RootPath)
+	idx.SetWorkspaceID(ws)
+	idx.SetProjectID(proj)
 
 	if _, err := idx.beginInstalledContractCoreInputs(context.Background()); err != nil {
 		return nil, err
@@ -3037,8 +3038,9 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	// WorkspaceID-keyed contract registry and the boundary-enforced
 	// matcher both consume the result.
 	entryCopy := entry
-	idx.SetWorkspaceID(resolveWorkspaceID(&entryCopy, cfg, prefix))
-	idx.SetProjectID(resolveProjectID(&entryCopy, cfg, prefix))
+	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
+	idx.SetWorkspaceID(ws)
+	idx.SetProjectID(proj)
 
 	var result *IndexResult
 	installed := false
@@ -3227,8 +3229,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	idx := mi.newPerRepoIndexerForMutation(ctx, cfg.Index)
 	idx.SetRepoPrefix(prefix)
 	entryCopy := entry
-	idx.SetWorkspaceID(resolveWorkspaceID(&entryCopy, cfg, prefix))
-	idx.SetProjectID(resolveProjectID(&entryCopy, cfg, prefix))
+	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
+	idx.SetWorkspaceID(ws)
+	idx.SetProjectID(proj)
 	idx.SetRootPath(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {

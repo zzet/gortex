@@ -369,21 +369,18 @@ func (mi *MultiIndexer) backfillWorkspaceSlugsWithImpact() (nodesStamped, contra
 	bySlug := make(map[string]slugs, len(repoMeta))
 	// Map each repo prefix to its global-config RepoEntry so we honour
 	// the user-level workspace/project override even on backfill.
-	lookup := mi.configMgr.RepoPathLookup()
 	for prefix, root := range repoMeta {
 		// Make sure the per-repo `.gortex.yaml` is loaded — at warmup
 		// time TrackRepoCtx/ReconcileRepoCtx already calls this, but
 		// run defensively in case BackfillWorkspaceSlugs is invoked
 		// on a path that didn't.
 		mi.configMgr.LoadWorkspaceConfig(prefix, root)
-		cfg := mi.configMgr.GetRepoConfig(prefix)
-		entryPtr := lookup(root)
-		bySlug[prefix] = slugs{
-			ws:   resolveWorkspaceID(entryPtr, cfg, prefix),
-			proj: resolveProjectID(entryPtr, cfg, prefix),
-		}
 	}
-
+	// Operator overrides (global-config entries) and the one-owner-per-name
+	// rule for repo-local names are applied together, once for all repos.
+	for prefix, sp := range mi.liveRepoSlugs() {
+		bySlug[prefix] = slugs(sp)
+	}
 	slugRows := make([]graph.WorkspaceSlug, 0, len(bySlug))
 	for prefix, s := range bySlug {
 		slugRows = append(slugRows, graph.WorkspaceSlug{
@@ -628,14 +625,13 @@ func (mi *MultiIndexer) collectCrossWorkspaceRules() (map[string][]resolver.Cros
 	sort.Strings(repoPrefixes)
 	// Live prefixes already have an owner. Read overrides by that owner's
 	// root without resolving configured collisions or reading other workspaces.
-	lookup := mi.configMgr.RepoPathLookup()
+	liveSlugs := mi.liveRepoSlugs()
 	for _, prefix := range repoPrefixes {
 		cfg := mi.configMgr.GetRepoConfig(prefix)
 		if cfg == nil {
 			continue
 		}
-		entryPtr := lookup(roots[prefix])
-		repoWS := resolveWorkspaceID(entryPtr, cfg, prefix)
+		repoWS := liveSlugs[prefix].ws
 		for _, dep := range cfg.CrossWorkspaceDeps {
 			if dep.Workspace == "" {
 				continue

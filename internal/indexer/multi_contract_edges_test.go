@@ -104,6 +104,7 @@ func TestReconcileContractEdges_BridgesConsumerToProvider(t *testing.T) {
 			{Path: consumerRoot, Name: "consumer-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -198,6 +199,7 @@ func TestReconcileContractEdges_TemplateLiteralConsumer(t *testing.T) {
 			{Path: consumerRoot, Name: "web-ui"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -280,6 +282,7 @@ func TestReconcileContractEdges_DartConsumer(t *testing.T) {
 			{Path: consumerRoot, Name: "mobile-app"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -440,6 +443,7 @@ func TestInlineWrappers_TuckShape(t *testing.T) {
 			{Path: consumerRoot, Name: "web-ui"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -546,6 +550,7 @@ func TestReconcileContractEdges_TopicBridge(t *testing.T) {
 			{Path: subRoot, Name: "consumer-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -601,6 +606,7 @@ func TestEnvConsumer_SymbolIDSet(t *testing.T) {
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{{Path: repo, Name: "svc"}},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)
@@ -718,6 +724,7 @@ func TestReconcileContractEdges_GRPCBridge(t *testing.T) {
 			{Path: consumerRoot, Name: "client-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)
@@ -834,6 +841,7 @@ func TestReconcileContractEdges_OpenAPIBridge(t *testing.T) {
 			{Path: consumerRoot, Name: "client-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)
@@ -904,6 +912,7 @@ func TestReconcileContractEdges_PurgesStaleOnUntrack(t *testing.T) {
 			{Path: consumerRoot, Name: "consumer-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 

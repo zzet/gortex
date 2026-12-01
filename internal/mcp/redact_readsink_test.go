@@ -135,7 +135,7 @@ func TestMaybeRedactConfigLeaf_URLPasswordsEverywhere(t *testing.T) {
 			t.Errorf("%s: DSN password survived: did=%v out=%q", tc.path, did, got)
 		}
 	}
-	const plain = "see https://example.com:8443/docs and https://github.com/zzet/gortex\n"
+	const plain = "see https://example.com:8443/docs, http://host:8080/x@y and https://github.com/zzet/gortex\n"
 	if got, did := s.maybeRedactConfigLeaf("markdown", "README.md", false, plain); did || got != plain {
 		t.Errorf("ordinary URLs must be untouched: did=%v out=%q", did, got)
 	}

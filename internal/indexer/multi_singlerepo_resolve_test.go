@@ -22,6 +22,7 @@ func indexSingleRepoForTest(t *testing.T) (*MultiIndexer, string) {
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{{Path: dir, Name: "myrepo"}},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -47,6 +48,7 @@ func indexTwoReposForTest(t *testing.T) (*MultiIndexer, string, string) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -117,6 +119,7 @@ func TestMultiIndexer_ResolveFilePath_UnprefixedMultiRepoStaysEmpty(t *testing.T
 func TestMultiIndexer_RunPreEnrichResolve_BindsInboundCrossRepoEdge(t *testing.T) {
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

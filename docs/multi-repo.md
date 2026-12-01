@@ -6,13 +6,15 @@ Gortex can index multiple repositories into a single shared graph, enabling cros
 
 Every node and contract is keyed on a **workspace slug**, which is the hard graph boundary for cross-repo work.
 
-> **Scope of this boundary.** It bounds *graph queries* — what symbols, callers and analysis a session can observe. It does **not** bound filesystem access: `read_file`, `edit_file` and the other path-argument tools are confined to the union of every tracked repository root, not to the session's workspace. See [SECURITY.md](../SECURITY.md#file-system-access). Two repos that should pair their contracts (an HTTP server and the client that calls it, a Kafka producer and its consumer, etc.) must declare the same `workspace:` in their `.gortex.yaml` — otherwise contract matching stops at the boundary and they look like orphans.
+> **Scope of this boundary.** It bounds *graph queries* — what symbols, callers and analysis a session can observe. It does **not** bound filesystem access: `read_file`, `edit_file` and the other path-argument tools are confined to the union of every tracked repository root, not to the session's workspace. See [SECURITY.md](../SECURITY.md#file-system-access). Two repos that should pair their contracts (an HTTP server and the client that calls it, a Kafka producer and its consumer, etc.) must be placed in the same workspace by operator config (`workspace:` on each `repos` entry in `~/.gortex/config.yaml`, or a workspace definition) — otherwise contract matching stops at the boundary and they look like orphans.
 
 Slug resolution precedence (first match wins):
 
 1. `RepoEntry.workspace` in `~/.gortex/config.yaml` — overrides everything, ideal for OSS / read-only repos where you don't want to leave an artifact in the tree
-2. `workspace:` in the repo's own `.gortex.yaml` — the default for first-party repos
+2. `workspace:` in the repo's own `.gortex.yaml` — honoured only while no other tracked repository already uses that name (see below)
 3. The repo prefix — fallback when neither is set, so each unconfigured repo gets its own isolated workspace
+
+A slug from a repo's own `.gortex.yaml` must match `^[A-Za-z0-9._-]{1,64}$`; otherwise it is ignored with one warning. A repository can claim a name for itself but cannot join a workspace or project another repository already uses: when a second repository claims a name that another tracked repository already holds (by operator config, by its own claim, or as its default name), the second repository gets its own default-derived name and a warning is logged once. The first owner is the one earlier in the global config `repos` list, or the repo already tracked, so the result does not depend on track order, and nothing is written back. Only operator config can place two repositories in one workspace, and operator assignments always win.
 
 The same chain applies to the optional `project:` slug (a sub-bucket inside a workspace). The daemon loads every tracked repo into one shared graph; you scope a query to a single workspace or project at request time rather than at startup.
 

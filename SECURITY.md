@@ -366,7 +366,7 @@ cannot open a code span, and the length is capped with an ellipsis. Machine
 fields (JSON ids, the symbols a localization gate compares) keep their exact
 spelling. A `workspace:` or `project:` slug in a repository's `.gortex.yaml`
 must match `^[A-Za-z0-9._-]{1,64}$`; otherwise it is ignored with one warning
-and the default derived slug applies.
+and the default derived slug applies. A repository's own name is also honoured only if no other tracked repository already uses it; otherwise the repository gets its default name, so only operator config (global config `repos` entries or workspace definitions) can place two repositories in one workspace.
 
 ### Data at rest
 
