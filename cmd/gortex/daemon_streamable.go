@@ -38,18 +38,26 @@ import (
 // (daemonHTTPSurface.baseLeases, lifted off the dispatcher's MCP server) so
 // the composition step can wire it in without either side reaching for a
 // global.
-func composeDaemonHTTPHandler(streamH, v1 http.Handler, tokenFn func() string, corsOrigin string) http.Handler {
+func composeDaemonHTTPHandler(streamH, v1 http.Handler, tokenFn func() string, corsOrigin string, web ...http.Handler) http.Handler {
 	if h, ok := v1.(*server.Handler); ok && h != nil {
 		if s, ok := streamH.(*daemonHTTPSurface); ok && s != nil && s.baseLeases != nil {
 			h.SetBaseCorpusLeases(s.baseLeases)
 		}
 	}
 	top := http.NewServeMux()
-	top.Handle("/", streamH)
+	bundled := len(web) > 0 && web[0] != nil
+	if bundled {
+		top.Handle("/", daemonWebRoutes(streamH, web[0]))
+	} else {
+		top.Handle("/", streamH)
+	}
 	top.Handle("/v1/", server.WithAuthFunc(v1, tokenFn))
 	var handler http.Handler = top
 	if corsOrigin != "" {
 		handler = server.WithCORS(handler, server.CORSOptions{AllowOrigins: []string{corsOrigin}})
+	}
+	if bundled {
+		return originGuardWithLocalWeb(loopbackHostGuard(handler, tokenFn, daemonExtraHosts()), daemonHTTPAllowedOrigins, true, true)
 	}
 	return localHTTPGuard(handler, daemonHTTPAllowedOrigins, tokenFn, daemonExtraHosts())
 }
@@ -503,6 +511,10 @@ func browserOriginGuard(next http.Handler, allowed []string) http.Handler {
 // optional: the pprof listener turns it off, so a link from another site
 // cannot start a CPU profile or trace.
 func originGuard(next http.Handler, allowed []string, allowNavigation bool) http.Handler {
+	return originGuardWithLocalWeb(next, allowed, allowNavigation, false)
+}
+
+func originGuardWithLocalWeb(next http.Handler, allowed []string, allowNavigation, localWeb bool) http.Handler {
 	allowSet := make(map[string]struct{}, len(allowed))
 	for _, o := range allowed {
 		if o = strings.ToLower(strings.TrimSpace(o)); o != "" && o != "*" && o != "null" {
@@ -514,7 +526,9 @@ func originGuard(next http.Handler, allowed []string, allowNavigation bool) http
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
 		if origin != "" {
-			if _, ok := allowSet[origin]; ok {
+			_, explicitlyAllowed := allowSet[origin]
+			if explicitlyAllowed || localWeb && origin == "http://"+strings.ToLower(r.Host) &&
+				server.HostAllowed(r.Host, []string{"localhost."}) {
 				next.ServeHTTP(w, r)
 				return
 			}
