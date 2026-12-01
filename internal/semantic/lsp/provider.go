@@ -829,6 +829,16 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 
+	// Build-server preflight: sourcekit-lsp would run the argv of a Build
+	// Server Protocol config in this workspace, so the pass is skipped (not
+	// failed) unless the operator opted in — reported the same way as the
+	// project-readiness skip above.
+	if reason, refused := p.localBuildServerRefusal(absRoot); refused {
+		result.DegradedReason = reason
+		result.DurationMs = time.Since(start).Milliseconds()
+		return result, nil
+	}
+
 	// Compile-database preflight: a server that needs a compilation database
 	// (clangd) but has none rebuilds a full fallback AST on every didOpen, so
 	// the hover / hierarchy sweep churns for little signal and a directly
@@ -2119,6 +2129,13 @@ func (p *Provider) dialOrSpawn(workspaceRoot string) (*Client, error) {
 	if p.command == "" {
 		return nil, fmt.Errorf("lsp: no command configured and no passive attach available")
 	}
+	// sourcekit-lsp runs the argv a Build Server Protocol config in the
+	// workspace names as soon as it initializes; refuse to start it beside
+	// one unless the operator opted in. Checked on every spawn, restarts
+	// included, so a config written after the daemon started is still caught.
+	if reason, refused := p.localBuildServerRefusal(workspaceRoot); refused {
+		return nil, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	}
 	args := p.args
 	// jdtls with no -data lets the launcher default its Eclipse workspace to
 	// ~/Library/Caches/jdtls/<hash>, outside Gortex's cache isolation. Pin it
@@ -2829,6 +2846,9 @@ func uriToAbsPath(uri string) string {
 // starts clean.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
+	if reason, refused := p.documentBuildServerRefusal(repoRoot, absPath); refused {
+		return fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	}
 	p.docMu.Lock()
 	if p.openDocs[absPath] {
 		p.docMu.Unlock()

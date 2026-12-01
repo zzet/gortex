@@ -575,6 +575,26 @@ allow full Maven / Gradle import + autobuild for higher-fidelity resolution —
 **opt-in**, because it executes the repository's build tooling. Enable it only
 for repositories you trust.
 
+### Swift — build server configs (`sourcekit-lsp`)
+
+`sourcekit-lsp` reads Build Server Protocol configs — a `buildServer.json`, or
+a `.json` connection file in a `.bsp/` directory — and launches the command
+they name as soon as it starts, so such a file in a repository is code that
+runs when Gortex opens it. Gortex therefore does not start `sourcekit-lsp` for
+a workspace that has one anywhere in its tree (outside `.git`), or in an
+additional workspace folder, and does not open a Swift file under a directory
+that gained one after the server started. Swift enrichment for that workspace
+is reported as skipped with the reason (`index_health`), on-demand tools such
+as `get_diagnostics` return the same reason, and the daemon logs one warning
+per workspace naming the variable below. Every other language, and Swift
+repositories without such a file, are unaffected.
+
+Set `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` (or `true`) in the daemon's
+environment to allow it for repositories you trust. It is read from the
+environment only; no repository or user config file can set it. The check runs
+on every server start, so after setting it restart the daemon; re-index the
+repository if you want the skipped enrichment pass to run at the same commit.
+
 ### Java — heap cap (`jdtls`)
 
 Gortex starts `jdtls` with a 2 GiB maximum heap (`--jvm-arg=-Xmx2G`). Without

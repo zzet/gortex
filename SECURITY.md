@@ -320,6 +320,14 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
 `semantic.enabled: false` in your config turns semantic enrichment off, and
 `gortex mcp --no-semantic` does the same for the embedded server.
 
+One case is refused by default: `sourcekit-lsp` launches the command a
+repository's Build Server Protocol config (`buildServer.json`, `.bsp/*.json`)
+names as soon as it starts, so Gortex does not start it — or open a Swift file
+beside such a config — unless `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in
+the daemon's environment (environment only; no config file can set it). Swift
+enrichment for that workspace is reported as skipped. See
+[docs/lsp.md](docs/lsp.md).
+
 ### Secrets in served content
 
 - **What is withheld.** The tools that serve file content to an agent —
