@@ -16,6 +16,9 @@ import (
 // detectors share a single file confinement, bounded disk read, and per-grammar
 // tree-sitter parse per target while preserving independent per-detector
 // limits, ordering, error attribution, and test-exclusion semantics.
+//
+// Unlike Options, BundleOptions intentionally omits a per-match Filter callback;
+// callers needing pre-limit match filtering or redaction (e.g. search_ast) use Run.
 type BundleOptions struct {
 	// Detectors is the ordered list of detector names to run. Each entry
 	// produces a corresponding DetectorResult at the same index in the
