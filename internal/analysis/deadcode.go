@@ -299,6 +299,14 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		if gen, _ := n.Meta["generated"].(bool); gen {
 			continue
 		}
+		// A declared interface member (C#, TypeScript: Meta["iface_member"]) is
+		// a signature with no body. It is a contract, not code: nothing can
+		// call a body that is not there, every call lands on an implementation,
+		// and so the member has no usage edge of its own. Whether it is "used"
+		// is a question about the interface, which is reported on its own.
+		if member, _ := n.Meta["iface_member"].(bool); member {
+			continue
+		}
 
 		// Framework entry points, and everything in an entry-point
 		// file, are invoked by a runtime — never dead.
