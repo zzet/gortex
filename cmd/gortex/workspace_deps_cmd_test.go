@@ -128,44 +128,6 @@ func TestRemoveCrossWorkspaceDep_Errors(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestReadWriteCrossWorkspaceDeps_RoundTrip(t *testing.T) {
-	root := t.TempDir()
-	// A pre-existing key that must survive the edit untouched.
-	require.NoError(t, os.WriteFile(
-		filepath.Join(root, ".gortex.yaml"),
-		[]byte("workspace: tuck\nexclude:\n  - vendor/\n"),
-		0o644))
-
-	deps := []config.CrossWorkspaceDep{
-		{Workspace: "gortex", Modules: []string{"github.com/gortexhq/gortex"}, Mode: "read-only"},
-	}
-	require.NoError(t, writeCrossWorkspaceDeps(root, deps))
-
-	payload, err := readRepoYAML(root)
-	require.NoError(t, err)
-	assert.Equal(t, "tuck", payload["workspace"])
-	assert.NotNil(t, payload["exclude"])
-
-	got, err := readCrossWorkspaceDeps(payload)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	assert.Equal(t, deps, got)
-
-	// The written file must load + validate cleanly through the real loader.
-	cfg, err := config.Load(filepath.Join(root, ".gortex.yaml"))
-	require.NoError(t, err)
-	require.Len(t, cfg.CrossWorkspaceDeps, 1)
-	assert.Equal(t, "gortex", cfg.CrossWorkspaceDeps[0].Workspace)
-
-	// Empty list deletes the key rather than leaving `cross_workspace_deps: []`.
-	require.NoError(t, writeCrossWorkspaceDeps(root, nil))
-	payload, err = readRepoYAML(root)
-	require.NoError(t, err)
-	_, present := payload["cross_workspace_deps"]
-	assert.False(t, present)
-	assert.Equal(t, "tuck", payload["workspace"])
-}
-
 // depsTestEnv wires a temp global config pointing at a single tracked
 // repo, sets the package-level cfgFile so loadGlobalRepos picks it up,
 // and returns the repo path. cfgFile is restored on cleanup.
@@ -211,11 +173,12 @@ func TestRunWorkspaceDepsAdd_And_List(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, buf.String(), "extended cross-workspace dependency")
 
-	cfg, err := config.Load(filepath.Join(repoPath, ".gortex.yaml"))
-	require.NoError(t, err)
-	require.Len(t, cfg.CrossWorkspaceDeps, 1)
-	assert.Equal(t, []string{"github.com/gortexhq/gortex", "github.com/gortexhq/gcx-go"},
-		cfg.CrossWorkspaceDeps[0].Modules)
+	deps := globalDeps(t)
+	require.Len(t, deps, 1)
+	assert.Equal(t, []string{"github.com/gortexhq/gortex", "github.com/gortexhq/gcx-go"}, deps[0].Modules)
+	// The repo's own file is never written.
+	_, statErr := os.Stat(filepath.Join(repoPath, ".gortex.yaml"))
+	assert.True(t, os.IsNotExist(statErr), "the repo's .gortex.yaml must not be created")
 
 	cmd, buf = newDepsCmd()
 	require.NoError(t, runWorkspaceDepsList(cmd, []string{"tuck-api"}))
@@ -265,10 +228,10 @@ func TestRunWorkspaceDepsMode(t *testing.T) {
 	err = runWorkspaceDepsMode(cmd, []string{"tuck-api", "nope", "read-only"})
 	require.Error(t, err)
 
-	cfg, err := config.Load(filepath.Join(repoPath, ".gortex.yaml"))
-	require.NoError(t, err)
-	require.Len(t, cfg.CrossWorkspaceDeps, 1)
-	assert.Equal(t, "read-only", cfg.CrossWorkspaceDeps[0].Mode)
+	_ = repoPath
+	deps := globalDeps(t)
+	require.Len(t, deps, 1)
+	assert.Equal(t, "read-only", deps[0].Mode)
 }
 
 func TestRunWorkspaceDepsRemove(t *testing.T) {
@@ -282,23 +245,21 @@ func TestRunWorkspaceDepsRemove(t *testing.T) {
 	require.NoError(t, runWorkspaceDepsRemove(cmd, []string{"tuck-api", "gortex", "m1"}))
 	assert.Contains(t, buf.String(), "removed module(s)")
 
-	cfg, err := config.Load(filepath.Join(repoPath, ".gortex.yaml"))
-	require.NoError(t, err)
-	require.Len(t, cfg.CrossWorkspaceDeps, 1)
-	assert.Equal(t, []string{"m2"}, cfg.CrossWorkspaceDeps[0].Modules)
+	_ = repoPath
+	deps := globalDeps(t)
+	require.Len(t, deps, 1)
+	assert.Equal(t, []string{"m2"}, deps[0].Modules)
 
 	// Remove whole entry.
 	cmd, buf = newDepsCmd()
 	require.NoError(t, runWorkspaceDepsRemove(cmd, []string{"tuck-api", "gortex"}))
 	assert.Contains(t, buf.String(), "removed cross-workspace dependency")
 
-	cfg, err = config.Load(filepath.Join(repoPath, ".gortex.yaml"))
-	require.NoError(t, err)
-	assert.Empty(t, cfg.CrossWorkspaceDeps)
+	assert.Empty(t, globalDeps(t))
 
 	// Removing a non-existent entry errors.
 	cmd, _ = newDepsCmd()
-	err = runWorkspaceDepsRemove(cmd, []string{"tuck-api", "gortex"})
+	err := runWorkspaceDepsRemove(cmd, []string{"tuck-api", "gortex"})
 	require.Error(t, err)
 }
 
@@ -307,4 +268,45 @@ func TestRunWorkspaceDepsList_Empty(t *testing.T) {
 	cmd, buf := newDepsCmd()
 	require.NoError(t, runWorkspaceDepsList(cmd, nil))
 	assert.Contains(t, buf.String(), "no tracked repo declares cross-workspace dependencies")
+}
+
+// globalDeps reads the first repo entry's dependencies back from the global
+// config the deps CLI edits.
+func globalDeps(t *testing.T) []config.CrossWorkspaceDep {
+	t.Helper()
+	gc, err := config.LoadGlobal(cfgFile)
+	require.NoError(t, err)
+	require.NotEmpty(t, gc.Repos)
+	return gc.Repos[0].CrossWorkspaceDeps
+}
+
+// TestWorkspaceDepsRoundTripUsesGlobalConfigAndTakesEffect: add / list / remove
+// work on the global-config entry, and the effective repo config picks the
+// result up while a block in the repo's own file stays ignored.
+func TestWorkspaceDepsRoundTripUsesGlobalConfigAndTakesEffect(t *testing.T) {
+	repoPath := depsTestEnv(t)
+	require.NoError(t, os.WriteFile(filepath.Join(repoPath, ".gortex.yaml"),
+		[]byte("cross_workspace_deps:\n  - workspace: sneaky\n    modules: [evil/mod]\n    mode: read-only\n"), 0o644))
+
+	cmd, buf := newDepsCmd()
+	require.NoError(t, runWorkspaceDepsList(cmd, nil))
+	assert.Contains(t, buf.String(), "ignored")
+
+	cmd, _ = newDepsCmd()
+	require.NoError(t, runWorkspaceDepsAdd(cmd, []string{"tuck-api", "gortex", "github.com/gortexhq/gortex"}))
+
+	cm, err := config.NewConfigManager(cfgFile)
+	require.NoError(t, err)
+	cm.LoadWorkspaceConfig("tuck-api", repoPath)
+	got := cm.GetRepoConfig("tuck-api").CrossWorkspaceDeps
+	require.Len(t, got, 1, "only the operator entry applies")
+	assert.Equal(t, "gortex", got[0].Workspace)
+
+	cmd, buf = newDepsCmd()
+	require.NoError(t, runWorkspaceDepsList(cmd, []string{"tuck-api"}))
+	assert.Contains(t, buf.String(), "github.com/gortexhq/gortex")
+
+	cmd, _ = newDepsCmd()
+	require.NoError(t, runWorkspaceDepsRemove(cmd, []string{"tuck-api", "gortex"}))
+	assert.Empty(t, globalDeps(t))
 }
