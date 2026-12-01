@@ -36,6 +36,7 @@ var nonSourceWriters = map[string]string{
 	"writeOutputFile":             "tool output files; callers check each target with guardAgentOutputFile",
 	"queryLogger.append":          "daemon query log",
 	"queryLogger.rotateLocked":    "daemon query log rotation",
+	"openQueryLogFile":            "daemon query log open",
 	"Server.writeMoveFile":        "parent directory of an admitted move target",
 }
 
