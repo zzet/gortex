@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -320,6 +322,30 @@ func TestContractFreshnessReadDeadlineClassification(t *testing.T) {
 			t.Fatalf("read error before deadline misclassified: %+v", observation)
 		}
 	})
+
+	// The label follows the attempt row, not the error's contents: an early
+	// failure that merely wraps DeadlineExceeded is still an error.
+	for name, earlyErr := range map[string]error{
+		"early wrapped DeadlineExceeded stays error": fmt.Errorf("read contracts: %w", context.DeadlineExceeded),
+		"early joined DeadlineExceeded stays error":  errors.Join(errors.New("rpc failed"), context.DeadlineExceeded),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := newContractFreshnessPlan(1)
+			plan.ReadIntervalMS = 60000 // one post-edit read, then the window runs out
+			caller := &contractFreshnessCaller{
+				onRead: func(context.Context, int) (json.RawMessage, error) { return nil, earlyErr },
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			observation, rows := observeContractFreshness(ctx, 300*time.Millisecond, plan, caller, repo, 0, 0)
+			if observation.Outcome != "never_fresh" || observation.Reads != 1 || observation.ReadOutcomes["error"] != 1 || observation.ReadOutcomes["deadline"] != 0 {
+				t.Fatalf("early deadline-wrapping read misclassified: %+v", observation)
+			}
+			if len(rows) == 0 || rows[len(rows)-1].Outcome != "error" {
+				t.Fatalf("last attempt outcome not error: %+v", rows)
+			}
+		})
+	}
 
 	t.Run("read cut off by phase deadline", func(t *testing.T) {
 		plan := newContractFreshnessPlan(1)
