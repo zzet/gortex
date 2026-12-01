@@ -669,19 +669,23 @@ func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []strin
 		return nil
 	}
 
+	detectorNames := make([]string, len(bundle))
+	for i, d := range bundle {
+		detectorNames[i] = d.Name
+	}
+	bundleResults, _ := astquery.RunBundle(ctx, astquery.BundleOptions{
+		Detectors:    detectorNames,
+		Targets:      targets,
+		Resolver:     astquery.DefaultLanguageResolver,
+		Limit:        5000,
+		ExcludeTests: true,
+	})
 	var collected []astquery.Match
-	for _, d := range bundle {
-		res, runErr := astquery.Run(ctx, astquery.Options{
-			Detector:     d.Name,
-			Targets:      targets,
-			Resolver:     astquery.DefaultLanguageResolver,
-			Limit:        5000,
-			ExcludeTests: true,
-		})
-		if runErr != nil {
+	for _, dr := range bundleResults {
+		if dr.Err != nil {
 			continue
 		}
-		collected = append(collected, res.Matches...)
+		collected = append(collected, dr.Result.Matches...)
 	}
 
 	// Graph-grounding post-pass: drop the N+1 / check-then-act rows the resolved
