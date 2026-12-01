@@ -234,6 +234,19 @@ func TestBuildServerConfigInAncestorsThroughLinks(t *testing.T) {
 	assert.Equal(t, "pkg/.bsp/conn", buildServerConfigInAncestors(real, filepath.Join(link, "pkg", "src", "a.swift"), nil))
 }
 
+// TestBuildServerMemoKeepsOnlyPositives pins that a directory checked once and
+// found clean is checked again: a config written into it later in the same
+// pass is still caught.
+func TestBuildServerMemoKeepsOnlyPositives(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "pkg", "a.swift")
+	require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+	memo := map[string]string{}
+	assert.Empty(t, buildServerConfigInAncestors(root, file, memo))
+	writeBuildServerConfig(t, root, "pkg/buildServer.json")
+	assert.Equal(t, "pkg/buildServer.json", buildServerConfigInAncestors(root, file, memo))
+}
+
 // TestSourceKitSpecIsGated keeps the shipped registry entry on the gated name.
 func TestSourceKitSpecIsGated(t *testing.T) {
 	for i := range Servers {

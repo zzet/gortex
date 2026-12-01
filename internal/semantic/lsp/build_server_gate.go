@@ -133,7 +133,7 @@ func buildServerRefusalReason(cfg string) string {
 // subdirectory, is caught before the document that would reach it is sent.
 // The chain is checked as spelled and symlink-resolved, so a root or document
 // reached through a link cannot route around it. memo, when non-nil, caches
-// the answer per directory for the length of one pass.
+// the directories found to hold a config for the length of one pass.
 func buildServerConfigInAncestors(root, absPath string, memo map[string]string) string {
 	dir := filepath.Dir(filepath.Clean(absPath))
 	if cfg := ancestorChainConfig(filepath.Clean(root), dir, memo); cfg != "" {
@@ -151,10 +151,12 @@ func ancestorChainConfig(root, dir string, memo map[string]string) string {
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return ""
 		}
-		cfg, seen := memo[dir]
-		if !seen {
+		// Only finds are memoised: a directory found clean is checked again,
+		// so a config written into it later in the pass is still caught.
+		cfg := memo[dir]
+		if cfg == "" {
 			cfg = dirBuildServerConfig(dir)
-			if memo != nil {
+			if cfg != "" && memo != nil {
 				memo[dir] = cfg
 			}
 		}
