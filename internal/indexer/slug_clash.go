@@ -542,8 +542,9 @@ func (mi *MultiIndexer) OperatorWorkspaceForCWD(cwd string) (workspace, repoPref
 		remembered := v.(config.RepoEntry)
 		entry = &remembered
 	}
-	if entry == nil || entry.Workspace == "" || entry.Workspace != ws {
+	if entry == nil || entry.Workspace == "" {
 		return "", "", false
 	}
-	return ws, prefix, true
+	// An operator assignment always wins, so it is the granted workspace.
+	return entry.Workspace, prefix, true
 }
