@@ -47,7 +47,9 @@ func callGenerateSkill(t *testing.T, s *Server, args map[string]any) map[string]
 	t.Helper()
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = args
-	res, err := s.handleGenerateSkill(context.Background(), req)
+	// The operator channel installs into .claude/skills; agent sessions
+	// (TestGenerateSkill_AgentSessionDefaultOutputStaged) stage instead.
+	res, err := s.handleGenerateSkill(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	if res.IsError {

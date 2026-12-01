@@ -305,7 +305,9 @@ func generateSkillTool(t *testing.T, srv *Server, args map[string]any) *mcplib.C
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = "generate_skill"
 	req.Params.Arguments = args
-	res, err := srv.handleGenerateSkill(context.Background(), req)
+	// The operator channel installs into .claude/skills; agent sessions
+	// (TestGenerateSkill_AgentSessionDefaultOutputStaged) stage instead.
+	res, err := srv.handleGenerateSkill(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	return res
 }
