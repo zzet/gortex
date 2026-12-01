@@ -342,6 +342,13 @@ configuration neutralised:
   `git lfs install` writes, are left alone, so LFS checkouts keep accurate
   dirty detection. A driver name that cannot be expressed as a `-c` key makes
   Gortex refuse to run git in that repository.
+- **Submodules:** when git checks a populated submodule for local changes it
+  runs itself inside the submodule, reading the submodule's own config. That
+  child inherits every override above, and before a command that can descend
+  into submodules (status, worktree diffs) Gortex also lists the config of
+  every populated submodule, nested ones included, and adds the overrides
+  their filter and hook drivers need. Git still produces the output, so
+  submodule state is reported exactly as plain git reports it.
 
 System git config is still read: it is administrator-owned, and it is where Git
 for Windows installs the LFS filter. Your global config is still read too, so
@@ -349,14 +356,12 @@ your identity and filters keep working.
 
 Residual risk and visible effects:
 
-- A **populated submodule's own** filter drivers are not neutralised when
-  `git status` in the superproject descends into it: git checks a submodule for
-  local changes in a child process that reads the submodule's configuration,
-  and filter drivers are keyed by names only that configuration knows. Every
-  other key listed above reaches that child through the overrides it inherits.
-  Exploiting this needs control of the submodule's git directory (for example
-  a repository received as an archive with its `.git`), so treat such archives
-  as untrusted.
+- If a repository and one of its submodules both name the same filter driver
+  and only one of them needs it overridden, a single value applies to both:
+  the repository's own kept value when it has one, otherwise the user's value
+  or an empty filter.
+- Submodules nested more than 16 levels deep make Gortex refuse to run git
+  in that repository.
 - A repository-local filter that is not git-lfs (`git-crypt`, `nbstripout`,
   ...) is not run by Gortex's git calls, so a file whose stat data is stale may
   be reported as modified until your own git refreshes the index.
