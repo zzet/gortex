@@ -209,8 +209,11 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 				if node != nil && !container && isContainerNodeKind(node.Kind) {
 					// The symbol is a member and the only node on its line is the
 					// type or namespace around it: the graph has no node for this
-					// member. The container must not stand in for it.
-					node = nil
+					// member. The container must not stand in for it, and neither
+					// may a same-named member elsewhere in the file — with a single
+					// implementing class, the name lookup below would hand the
+					// interface's member to that class's method.
+					continue
 				}
 				if node == nil {
 					// Try by name.
