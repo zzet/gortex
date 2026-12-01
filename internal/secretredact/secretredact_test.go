@@ -253,3 +253,29 @@ func TestConfigLeafKeepsStructureUnderCredentialKeys(t *testing.T) {
 		t.Errorf("a next-line value under a credential key was served:\n%s", out)
 	}
 }
+
+// TestConfigLeafWithholdsValuesInsideCredentialObjects: inside an object under
+// a credential key only schema structural keys keep their values; any other
+// scalar entry (value, default, example, …) is withheld, at any depth, in
+// JSON on one line or several and in YAML.
+func TestConfigLeafWithholdsValuesInsideCredentialObjects(t *testing.T) {
+	for name, body := range map[string]string{
+		"json one line":   "{\n  \"password\": {\"value\": \"SecretInObject1\"},\n  \"token\": {\"type\": \"string\", \"minLength\": 8, \"default\": \"SecretDefault1\"}\n}\n",
+		"json multi line": "{\n  \"password\": {\n    \"type\": \"string\",\n    \"value\": \"SecretInObject1\",\n    \"nested\": {\"example\": \"SecretDefault1\"}\n  }\n}\n",
+		"yaml":            "password:\n  type: string\n  value: SecretInObject1\ntoken:\n  default: SecretDefault1\napi_keys:\n  - name: primary\n    value: SecretInObject1\n",
+	} {
+		path := "conf.json"
+		if strings.HasPrefix(name, "yaml") {
+			path = "conf.yaml"
+		}
+		out, _ := ConfigLeaf(path, body)
+		for _, secret := range []string{"SecretInObject1", "SecretDefault1"} {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s: %s served from an object under a credential key:\n%s", name, secret, out)
+			}
+		}
+		if !strings.Contains(out, "string") && name != "yaml" || (name == "yaml" && !strings.Contains(out, "type: string")) {
+			t.Errorf("%s: a structural entry was withheld:\n%s", name, out)
+		}
+	}
+}

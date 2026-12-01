@@ -110,6 +110,13 @@ func applyValuePatterns(body string, patterns []valuePattern) (string, int) {
 var (
 	assignPattern     = assignRegexp(`[^'"` + "`" + `\s][^\n]*`)
 	assignCodePattern = assignRegexp(`[^'"` + "`" + `\s,;)]+`)
+	// anyKeyAssignPattern is assignPattern for every key, not only
+	// credential-shaped ones: inside an object under a credential key every
+	// entry is checked (schemaStructuralKey).
+	anyKeyAssignPattern = regexp.MustCompile(
+		`(?:^|[^A-Za-z0-9_.$-])([A-Za-z0-9_.$-]+)['"]?[ \t]*(?::=|[:=])[ \t]*` +
+			`(?:"""([^"]*?)"""|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|` + "`([^`\\n]*)`" + `|([^'"` + "`" + `\s][^\n]*))`,
+	)
 )
 
 func assignRegexp(unquoted string) *regexp.Regexp {
@@ -335,7 +342,7 @@ func redact(body string, code, env bool) (string, int) {
 		return sub[1] + Placeholder + "@"
 	})
 	n := 0
-	out, n = redactAssignments(out, code, env, 0)
+	out, n = redactAssignments(out, code, env, 0, false)
 	return out, hits + n
 }
 
@@ -355,9 +362,39 @@ func structuredValue(value string) bool {
 	return false
 }
 
-func redactAssignments(body string, code, env bool, depth int) (string, int) {
+// schemaStructuralKeys are the JSON Schema / OpenAPI keys that describe a
+// value rather than hold one. Inside an object under a credential key only
+// these stay readable; every other scalar entry is withheld.
+var schemaStructuralKeys = map[string]bool{
+	"type": true, "format": true, "description": true, "title": true, "$ref": true, "$id": true,
+	"$schema": true, "items": true, "properties": true, "additionalproperties": true,
+	"required": true, "enum": true, "const": true, "pattern": true, "minlength": true,
+	"maxlength": true, "minimum": true, "maximum": true, "nullable": true, "readonly": true,
+	"writeonly": true, "deprecated": true, "oneof": true, "anyof": true, "allof": true,
+	"in": true, "name": true, "schema": true, "style": true, "explode": true,
+}
+
+// schemaStructuralKey reports a key schemaStructuralKeys names, or an x-*
+// extension.
+func schemaStructuralKey(key string) bool {
+	k := strings.ToLower(strings.Trim(strings.TrimSpace(key), `"'`))
+	return strings.HasPrefix(k, "x-") || schemaStructuralKeys[k]
+}
+
+// maxStructureDepth bounds the recursion through one line's nested pairs
+// inside a credential key's structure; deeper text is withheld.
+const maxStructureDepth = 32
+
+// redactAssignments withholds credential-named values. under marks text that
+// lies inside an object under a credential key: there only schema structural
+// keys keep their scalar values (schemaStructuralKey), nested objects get the
+// same rule, and every other scalar entry is withheld.
+func redactAssignments(body string, code, env bool, depth int, under bool) (string, int) {
 	re := assignPattern
-	if code {
+	switch {
+	case under:
+		re = anyKeyAssignPattern
+	case code:
 		re = assignCodePattern
 	}
 	hits := 0
@@ -392,22 +429,43 @@ func redactAssignments(body string, code, env bool, depth int) (string, int) {
 		if value == "" {
 			return m
 		}
-		// An object, or a list of objects, under a credential key is
+		// An object, or a list of objects, under a credential key may be
 		// structure — a JSON Schema / OpenAPI property definition such as
-		// "password": {"type": "string"} — not a credential: its own
-		// entries are checked instead of withholding it whole. Scalars and
-		// scalar lists stay withheld.
-		if !quoted && structuredValue(value) {
-			if depth < 3 {
-				inner, n := redactAssignments(value, code, env, depth+1)
+		// "password": {"type": "string"} — so it is not withheld whole: its
+		// structural entries stay readable and every other scalar entry in
+		// it, at any depth, is withheld ("password": {"value": "…"}).
+		// Scalars and scalar lists under a credential key stay withheld.
+		if !quoted && structuredValue(value) && (under || KeyIsCredential(key)) {
+			if depth < maxStructureDepth {
+				inner, n := redactAssignments(value, code, env, depth+1, true)
 				hits += n
 				return m[:start] + inner + m[end:]
 			}
-			return m
+			hits++
+			return m[:start] + Placeholder + m[end:]
+		}
+		if under {
+			if schemaStructuralKey(key) {
+				// An unquoted value runs to the end of the line and can
+				// carry further pairs (`"minLength": 8, "default": "…"`).
+				if !quoted && depth < maxStructureDepth {
+					inner, n := redactAssignments(value, code, env, depth+1, true)
+					hits += n
+					return m[:start] + inner + m[end:]
+				}
+				if quoted || depth < maxStructureDepth {
+					return m
+				}
+			}
+			if value == Placeholder {
+				return m
+			}
+			hits++
+			return m[:start] + Placeholder + m[end:]
 		}
 		if !KeyIsCredential(key) {
 			if depth < 3 && !quoted {
-				inner, n := redactAssignments(value, code, env, depth+1)
+				inner, n := redactAssignments(value, code, env, depth+1, false)
 				hits += n
 				return m[:start] + inner + m[end:]
 			}

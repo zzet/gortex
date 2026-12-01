@@ -123,9 +123,9 @@ var (
 	// kubeSecretPattern recognises a Kubernetes Secret manifest.
 	kubeSecretPattern = regexp.MustCompile(`(?m)^kind:[ \t]*Secret[ \t]*$`)
 	// yamlKeyOnlyPattern matches a mapping key whose value is on the next
-	// lines (`password:`, `password: |`, `"password":`); group 1 is the
-	// indent, group 2 the key.
-	yamlKeyOnlyPattern = regexp.MustCompile(`^([ \t]*)(?:- |\{[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?[ \t]*:[ \t]*(?:[|>][-+0-9]*)?[ \t]*(?:#.*)?$`)
+	// lines (`password:`, `password: |`, `"password":`, `"password": {`);
+	// group 1 is the indent, group 2 the key.
+	yamlKeyOnlyPattern = regexp.MustCompile(`^([ \t]*)(?:- |\{[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?[ \t]*:[ \t]*(?:[|>][-+0-9]*|[{\[])?[ \t]*(?:#.*)?$`)
 	// yamlDataPattern matches a Secret's data: / stringData: key; group 2 is
 	// the key.
 	yamlDataPattern = regexp.MustCompile(`^([ \t]*)(data|stringData)[ \t]*:[ \t]*$`)
@@ -259,8 +259,22 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 				break
 			}
 			hasKey := strings.Contains(e[2], ":")
-			if hasKey && !data {
-				continue
+			raw := strings.TrimSpace(e[3])
+			if !data && (hasKey || structuredValue(raw)) {
+				// Inside a credential key's value only schema structural
+				// keys keep their values (a JSON Schema / OpenAPI property
+				// definition); an object's other scalar entries, at any
+				// depth, are withheld.
+				key := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(e[2]), "- ")), ":"))
+				switch {
+				case structuredValue(raw):
+					red, n := redactAssignments(raw, false, false, 1, true)
+					lines[j] = e[1] + e[2] + red
+					hits += n
+					continue
+				case !hasKey || schemaStructuralKey(key):
+					continue
+				}
 			}
 			value := strings.TrimSpace(e[3])
 			value = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(value, "}"), ","))
