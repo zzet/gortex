@@ -71,13 +71,53 @@ func TestShellQuote(t *testing.T) {
 }
 
 func TestShellArgSkipsBacktickAndOverlongValues(t *testing.T) {
-	if got := ShellArg("/p/a`b", "<path>"); got != "<path>" {
+	if got := shellArgFor("/p/a`b", "<path>", false); got != "<path>" {
 		t.Errorf("a backtick would end the Markdown code span: %q", got)
 	}
-	if got := ShellArg(strings.Repeat("a", 600), "<path>"); got != "<path>" {
+	if got := shellArgFor(strings.Repeat("a", 600), "<path>", false); got != "<path>" {
 		t.Errorf("an overlong value must not be shown: %d", len(got))
 	}
-	if got := ShellArg("/p/a b", "<path>"); got != "'/p/a b'" {
+	if got := shellArgFor("/p/a b", "<path>", false); got != "'/p/a b'" {
 		t.Errorf("ordinary values are quoted: %q", got)
+	}
+}
+
+func TestShellArgStyles(t *testing.T) {
+	cases := []struct {
+		raw, posix, windows string
+	}{
+		{`C:\tmp\playground`, `'C:\tmp\playground'`, `C:\tmp\playground`},
+		{`C:\Users\RUNNER~1\Temp`, `'C:\Users\RUNNER~1\Temp'`, `C:\Users\RUNNER~1\Temp`},
+		{`~\x`, `'~\x'`, `"~\x"`},
+		{`/home/u/repo`, `/home/u/repo`, `/home/u/repo`},
+		{`C:\Program Files\my repo`, `'C:\Program Files\my repo'`, `"C:\Program Files\my repo"`},
+		{`C:\a(b)\c`, `'C:\a(b)\c'`, `"C:\a(b)\c"`},
+		{`C:\it's`, `'C:\it'\''s'`, `"C:\it's"`},
+		{"C:\\a\u201d ; calc ; \u201cb", "'C:\\a\u201d ; calc ; \u201cb'", "<p>"},
+		{"C:\\a\u2018b", "'C:\\a\u2018b'", "<p>"},
+		{"C:\\a\u201eb", "'C:\\a\u201eb'", "<p>"},
+		{`C:\my dir\`, `'C:\my dir\'`, `"C:\my dir\\"`},
+		{`C:\my dir\\`, `'C:\my dir\\'`, `"C:\my dir\\\\"`},
+		{`\\srv\share\repo`, `'\\srv\share\repo'`, `\\srv\share\repo`},
+		{`\\srv\my share\`, `'\\srv\my share\'`, `"\\srv\my share\\"`},
+		{`C:\a&b`, `'C:\a&b'`, `"C:\a&b"`},
+		{`C:\a"b`, `'C:\a"b'`, "<p>"},
+		{`C:\%TEMP%`, `'C:\%TEMP%'`, "<p>"},
+		{`C:\hi!`, `'C:\hi!'`, "<p>"},
+		{`C:\a^b`, `'C:\a^b'`, "<p>"},
+		{`C:\$x`, `'C:\$x'`, "<p>"},
+		{"C:\\a\nb", "<p>", "<p>"},
+		{"", "<p>", "<p>"},
+	}
+	for _, c := range cases {
+		if got := shellArgFor(c.raw, "<p>", false); got != c.posix {
+			t.Errorf("posix %q: got %q want %q", c.raw, got, c.posix)
+		}
+		if got := shellArgFor(c.raw, "<p>", true); got != c.windows {
+			t.Errorf("windows %q: got %q want %q", c.raw, got, c.windows)
+		}
+	}
+	if got := shellArgFor("C:\\a`b", "<p>", true); got != "<p>" {
+		t.Errorf("backtick: %q", got)
 	}
 }
