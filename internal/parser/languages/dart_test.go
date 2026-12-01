@@ -274,8 +274,8 @@ void greet(String name) {
 	for _, c := range calls {
 		targets[c.To] = true
 	}
-	assert.True(t, targets["unresolved::*.print"], "missing print call")
-	assert.True(t, targets["unresolved::*.greet"], "missing greet call")
+	assert.True(t, targets["unresolved::print"], "missing print call")
+	assert.True(t, targets["unresolved::greet"], "missing greet call")
 }
 
 func TestDartExtractor_FlutterWidget(t *testing.T) {

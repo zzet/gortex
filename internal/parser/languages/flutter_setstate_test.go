@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -22,7 +23,7 @@ func TestFlutterSetState_EmitsSetStateCallEdge(t *testing.T) {
 	}
 	var hasSetStateCall, hasBuildMember bool
 	for _, e := range res.Edges {
-		if e.Kind == graph.EdgeCalls && e.From == "counter.dart::_CounterState.increment" && len(e.To) >= 9 && e.To[len(e.To)-9:] == ".setState" {
+		if e.Kind == graph.EdgeCalls && e.From == "counter.dart::_CounterState.increment" && strings.HasSuffix(e.To, "setState") {
 			hasSetStateCall = true
 		}
 		if e.Kind == graph.EdgeMemberOf && e.From == "counter.dart::_CounterState.build" && e.To == "counter.dart::_CounterState" {

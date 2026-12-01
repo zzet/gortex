@@ -835,7 +835,18 @@ func (e *DartExtractor) extractCalls(
 			return
 		}
 
-		target := "unresolved::*." + callName
+		// A bare identifier invocation (`frobnicate(x)`, `title(x, y)`) has no
+		// receiver: Dart's call_expression names the callee directly. Emit the
+		// bare-name placeholder so the resolver's name tiers (same-file, import
+		// evidence, directory locality) can bind it. `unresolved::*.<name>` is
+		// reserved for receiver-qualified selectors — stamping it on a receiverless
+		// call makes the member tier answer for a symbol that carries no type, and
+		// the bare tiers never see it, so every top-level Dart function called from
+		// another library stayed unbound.
+		target := "unresolved::" + callName
+		if leadingReceiver != "" {
+			target = "unresolved::*." + callName
+		}
 		aliased := false
 		if leadingReceiver != "" {
 			if uri, ok := imports[leadingReceiver]; ok {
