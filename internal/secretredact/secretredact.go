@@ -267,17 +267,31 @@ var urlKeyUserPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([A-Za-z
 
 // URLPasswords withholds the password in every URL userinfo
 // (`scheme://user:pass@host`, including an empty user or a short password) and
-// leaves ordinary URLs without credentials untouched. It is safe for any file
-// type, so read tools apply it to every file they serve, not only config files.
+// leaves ordinary URLs without credentials untouched. It is the broad form for
+// config files, where the password may contain '/'.
 func URLPasswords(body string) (string, int) {
+	return replaceURLPasswords(body, urlCredentialPattern)
+}
+
+// urlCredentialStrictPattern is the narrower shape for prose, Markdown and
+// source: the password has no '/' and the authority is followed by a host, so
+// `http://host:8080/x@y` is not mistaken for credentials.
+var urlCredentialStrictPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^@\s/]+)@([A-Za-z0-9.\[_-])`)
+
+// URLPasswordsStrict is URLPasswords for files that are not config files.
+func URLPasswordsStrict(body string) (string, int) {
+	return replaceURLPasswords(body, urlCredentialStrictPattern)
+}
+
+func replaceURLPasswords(body string, re *regexp.Regexp) (string, int) {
 	hits := 0
-	out := urlCredentialPattern.ReplaceAllStringFunc(body, func(m string) string {
-		sub := urlCredentialPattern.FindStringSubmatch(m)
+	out := re.ReplaceAllStringFunc(body, func(m string) string {
+		sub := re.FindStringSubmatch(m)
 		if len(sub) < 3 || sub[2] == Placeholder || LooksLikePlaceholder(sub[2]) {
 			return m
 		}
 		hits++
-		return sub[1] + Placeholder + "@"
+		return sub[1] + Placeholder + m[len(sub[1])+len(sub[2]):]
 	})
 	return out, hits
 }

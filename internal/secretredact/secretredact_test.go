@@ -255,3 +255,22 @@ func TestURLPasswords(t *testing.T) {
 		}
 	}
 }
+
+// TestURLPasswordsStrict: the narrow shape used for non-config files redacts
+// real DSN passwords but leaves prose URLs with an '@' further along alone.
+func TestURLPasswordsStrict(t *testing.T) {
+	for _, src := range []string{"postgres://u:pw1234@db/x", "redis://:pw1234@host", "https://bot:xy@git.example.com/r.git"} {
+		if out, hits := URLPasswordsStrict(src); hits != 1 || strings.Contains(out, "pw1234") || strings.Contains(out, ":xy@") {
+			t.Errorf("password survived: %q -> %q", src, out)
+		}
+	}
+	for _, src := range []string{"http://host:8080/x@y", "see http://localhost:3000/@user now", "https://example.com:8443/docs", "mail me: a@b.c"} {
+		if out, hits := URLPasswordsStrict(src); hits != 0 || out != src {
+			t.Errorf("prose URL changed: %q -> %q", src, out)
+		}
+	}
+	// The broad config-file form keeps its reach.
+	if _, hits := URLPasswords("http://host:8080/x@y"); hits != 1 {
+		t.Error("config-file pattern must stay broad")
+	}
+}

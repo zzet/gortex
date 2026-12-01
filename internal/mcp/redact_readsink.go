@@ -32,7 +32,7 @@ func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bo
 		red, hits = secretredact.Values(content)
 		// A DSN or credential URL can sit in any file (Markdown, plain
 		// text, source), so the URL password shape is withheld everywhere.
-		red, more = secretredact.URLPasswords(red)
+		red, more = secretredact.URLPasswordsStrict(red)
 		hits += more
 	}
 	if hits == 0 {
