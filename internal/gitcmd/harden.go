@@ -796,6 +796,12 @@ type repoPolicy struct {
 	lfsUnsafe bool
 }
 
+// lfsAllows reports whether a filter command may run in this repository:
+// anything but git-lfs when the repository defines git-lfs extensions.
+func (p *repoPolicy) lfsAllows(command string) bool {
+	return !p.lfsUnsafe || !runsGitLFS(command)
+}
+
 // splitDriverKey splits section.<name>.verb. The name may be empty
 // (`[filter ""]`), which git honours as a driver named "".
 func splitDriverKey(key string) (section, name, verb string, ok bool) {
@@ -852,12 +858,12 @@ func newRepoPolicy(entries []configEntry) *repoPolicy {
 	for _, k := range p.order {
 		st := states[k]
 		value := st.last.value
-		if (trustedScope(st.last.scope) || lfsCommands[strings.TrimSpace(value)]) && !(p.lfsUnsafe && runsGitLFS(value)) {
+		if (trustedScope(st.last.scope) || lfsCommands[strings.TrimSpace(value)]) && p.lfsAllows(value) {
 			p.filters[k] = filterDecision{keep: true, value: value}
 			continue
 		}
 		d := filterDecision{}
-		if st.hasTrusted && !(p.lfsUnsafe && runsGitLFS(st.trusted)) {
+		if st.hasTrusted && p.lfsAllows(st.trusted) {
 			d.value = st.trusted
 		}
 		p.filters[k] = d
@@ -888,7 +894,7 @@ func argsFor(policies []*repoPolicy) ([]string, error) {
 			}
 		}
 	}
-	usable := func(v string) bool { return !(lfsUnsafe && runsGitLFS(v)) }
+	usable := func(v string) bool { return !lfsUnsafe || !runsGitLFS(v) }
 	var out []string
 	blanked := map[string]bool{}
 	var blankedOrder []string
