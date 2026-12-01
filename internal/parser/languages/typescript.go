@@ -273,7 +273,7 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			}
 
 		case m.Captures["iface.def"] != nil:
-			e.emitInterface(m, filePath, fileID, src, result)
+			e.emitInterface(m, filePath, fileID, src, result, seenIDs)
 
 		case m.Captures["type.def"] != nil:
 			e.emitTypeAlias(m, filePath, fileID, src, result)
@@ -972,7 +972,7 @@ func (e *TypeScriptExtractor) emitClass(m parser.QueryResult, filePath, fileID s
 	return id
 }
 
-func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
+func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
 	name := m.Captures["iface.name"].Text
 	def := m.Captures["iface.def"]
 	id := filePath + "::" + name
@@ -1000,6 +1000,81 @@ func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, file
 		emitTSInterfaceMemberTypeRefs(def.Node, src, id, filePath, result)
 		// Generic-constraint type references (`interface Box<T extends Foo>`).
 		emitTSConstraintRefs(def.Node, id, filePath, src, result)
+		emitTSInterfaceMethodNodes(def.Node, src, name, id, filePath, result, seenIDs)
+	}
+}
+
+// emitTSInterfaceMethodNodes emits one method node per method signature of an
+// interface declaration, so the declared member is something a call can land
+// on.
+//
+// A call through an interface-typed value — `device.stop()` where `device` is a
+// `Device` — is a call to `Device.stop`. With only the member's name in the
+// interface's "methods" list there is no node for it: the resolver has nothing
+// to bind the call to, and a compiler-made index that names the member has
+// nothing to attach its references to. The node is stamped "iface_member", the
+// marker the C# extractor uses for the same thing, so the analyzers that tell a
+// declared dispatch member from a concrete method (and must not call a
+// body-less member dead for lacking one) recognise it.
+//
+// Scope is deliberately narrow. Only `method_signature` members get a node:
+// a property signature, function-typed or not, stays a name in the "methods"
+// list as before. And only an interface declaration's members do: an object
+// type in a type alias or an inline annotation declares no named member.
+func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, ifaceID, filePath string, result *parser.ExtractionResult, seenIDs map[string]bool) {
+	var body *sitter.Node
+	for i, _nc := 0, int(ifaceNode.NamedChildCount()); i < _nc; i++ {
+		c := ifaceNode.NamedChild(i)
+		if c.Type() == "interface_body" || c.Type() == "object_type" {
+			body = c
+			break
+		}
+	}
+	if body == nil {
+		return
+	}
+	for i, _nc := 0, int(body.NamedChildCount()); i < _nc; i++ {
+		member := body.NamedChild(i)
+		if member.Type() != "method_signature" {
+			continue
+		}
+		var name string
+		for j, _nc := 0, int(member.NamedChildCount()); j < _nc; j++ {
+			if c := member.NamedChild(j); c.Type() == "property_identifier" {
+				name = c.Content(src)
+				break
+			}
+		}
+		if name == "" {
+			continue
+		}
+		startLine := int(member.StartPoint().Row)
+		methodID, ok := disambiguateID(seenIDs, ifaceID+"."+name, startLine+1)
+		if !ok {
+			continue
+		}
+		node := &graph.Node{
+			ID: methodID, Kind: graph.KindMethod, Name: name,
+			FilePath: filePath, StartLine: startLine + 1, EndLine: int(member.EndPoint().Row) + 1,
+			Language: "typescript",
+			Meta: map[string]any{
+				"receiver":     ifaceName,
+				"iface_member": true,
+				// Interface members carry no accessibility modifier; they are public.
+				"visibility": VisibilityPublic,
+			},
+		}
+		if rt := extractTSMethodReturnType(member, src); rt != "" {
+			node.Meta["return_type"] = rt
+		}
+		if doc := ExtractDocAbove(src, startLine, DocLangBlockStar); doc != "" {
+			node.Meta["doc"] = doc
+		}
+		result.Nodes = append(result.Nodes, node)
+		result.Edges = append(result.Edges, &graph.Edge{
+			From: methodID, To: ifaceID, Kind: graph.EdgeMemberOf,
+			FilePath: filePath, Line: startLine + 1,
+		})
 	}
 }
 
