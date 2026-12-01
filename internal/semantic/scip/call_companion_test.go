@@ -71,3 +71,48 @@ func TestEnrichFromIndexRecordsTheCallBesideItsCompanionEdge(t *testing.T) {
 	require.NotNil(t, companion)
 	assert.Equal(t, 1.0, companion.Confidence, "the companion the index vouches for is still confirmed")
 }
+
+// TestEnrichFromIndexAddsNoCallBesideACallbackReference: a function passed as
+// a callback already has a "references" edge from the site that passes it.
+// The index's reference there is a reference, not an invocation, so the
+// import confirms that edge and records no call — and a "spawns" companion at
+// another line does not license a call at this one either.
+func TestEnrichFromIndexAddsNoCallBesideACallbackReference(t *testing.T) {
+	p := NewProvider("scip-dotnet", nil, []string{"csharp"}, 120, zap.NewNop())
+
+	const (
+		caller = "Manager.cs::Manager.Wire"
+		target = "Handlers.cs::Handlers.OnStop"
+	)
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: caller, Kind: graph.KindMethod, Name: "Wire", FilePath: "Manager.cs", StartLine: 1, EndLine: 10, Language: "csharp"},
+		{ID: target, Kind: graph.KindMethod, Name: "OnStop", FilePath: "Handlers.cs", StartLine: 3, EndLine: 3, Language: "csharp"},
+	}, []*graph.Edge{
+		// bus.Subscribe(Handlers.OnStop) on line 5; an awaited call elsewhere on line 8.
+		{From: caller, To: target, Kind: graph.EdgeReferences, FilePath: "Manager.cs", Line: 5, Confidence: 0.7, ConfidenceLabel: "INFERRED"},
+		{From: caller, To: target, Kind: graph.EdgeSpawns, FilePath: "Manager.cs", Line: 8, Confidence: 0.7, ConfidenceLabel: "INFERRED"},
+	})
+
+	const (
+		callerSymbol = "scip-dotnet nuget . . Manager#Wire()."
+		targetSymbol = "scip-dotnet nuget . . Handlers#OnStop()."
+	)
+	index := &SCIPIndex{Documents: []SCIPDocument{
+		{RelativePath: "Handlers.cs", Occurrences: []SCIPOccurrence{
+			{Range: []int32{2, 9, 2, 15}, Symbol: targetSymbol, SymbolRoles: 1},
+		}},
+		{RelativePath: "Manager.cs", Occurrences: []SCIPOccurrence{
+			{Range: []int32{0, 16, 0, 20}, Symbol: callerSymbol, SymbolRoles: 1},
+			{Range: []int32{4, 22, 4, 28}, Symbol: targetSymbol}, // the callback, line 5
+		}},
+	}}
+
+	p.enrichFromIndexScoped(g, index, "", "/tmp/repo")
+
+	for _, e := range g.GetOutEdges(caller) {
+		if e.To == target && e.Kind == graph.EdgeCalls {
+			t.Fatalf("a callback reference became a call: %+v", e)
+		}
+	}
+}

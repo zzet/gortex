@@ -338,13 +338,17 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 			confirmedEdges = append(confirmedEdges, existing)
 			result.EdgesConfirmed++
 		}
-		// An edge of some other kind between the two symbols does not stand in
-		// for the call. An awaited call carries a "spawns" companion beside its
-		// "calls" edge, and when the extractor could not type the receiver the
-		// companion can be bound while the call is still a placeholder. Callers
-		// are read from "calls" edges, so settling for the companion left the
-		// compiler-proven call out of every who-calls answer.
-		if existing != nil && (kind != graph.EdgeCalls || existing.Kind == graph.EdgeCalls) {
+		// A "spawns" companion at this same site does not stand in for the
+		// call. An awaited call carries one beside its "calls" edge, and when
+		// the extractor could not type the receiver the companion can be bound
+		// while the call is still a placeholder. Callers are read from "calls"
+		// edges, so settling for the companion left the compiler-proven call
+		// out of every who-calls answer. Any other existing edge stands: a
+		// "references" edge to a function passed as a callback is what the
+		// index's reference means there, and SCIP proves a reference, not an
+		// invocation.
+		spawnsCompanion := existing != nil && kind == graph.EdgeCalls && existing.Kind == graph.EdgeSpawns && existing.Line == ref.line
+		if existing != nil && !spawnsCompanion {
 			continue
 		}
 		if kind == graph.EdgeCalls {
