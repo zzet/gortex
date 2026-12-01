@@ -245,21 +245,24 @@ var agentConfigFiles = [][]string{
 	{".codex", "config.toml"},
 	{".gemini", "settings.json"},
 	{".gortex", "providers.json"},
-	// sourcekit-lsp: a build server config names a command it runs, and its
-	// own config can change the server's initialization options. Also gated
-	// where the server starts (internal/semantic/lsp); refused here too.
-	{"buildServer.json"},
-	{".bsp", "**"},
+	// sourcekit-lsp's own config can change the server's initialization
+	// options. (Build server configs are refused at any depth, below.)
 	{".sourcekit-lsp", "config.json"},
 }
 
-// anyDepthAgentConfig are agent configuration directories refused at any
-// depth outside a fixture, example or template tree, not only at a project
-// root: Claude Code discovers nested .claude/commands, agents and skills.
+// anyDepthAgentConfig are agent configuration paths refused at any depth
+// outside a fixture, example or template tree, not only at a project root:
+// Claude Code discovers nested .claude/commands, agents and skills, and
+// sourcekit-lsp nested build server configs.
 var anyDepthAgentConfig = [][]string{
 	{".claude", "commands", "**"}, // slash commands, which may pre-approve tools
 	{".claude", "agents", "**"},   // subagent definitions: prompts and tool grants
 	{".claude", "skills", "**"},   // model-invoked skills, which may pre-approve tools
+	// A build server config names a command sourcekit-lsp runs, and the
+	// server discovers one in any directory above an opened Swift file. Also
+	// gated where the server starts and opens files (internal/semantic/lsp).
+	{"buildServer.json"},
+	{".bsp", "**"},
 }
 
 // isGortexConfigName reports a leaf Gortex reads as its own config, refused

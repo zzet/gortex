@@ -24,9 +24,10 @@
   `.vibe/config.toml`, `.vibe/hooks.toml`, `opencode.json(c)`, `.opencode/`,
   `.roo/mcp.json`, `.amazonq/mcp.json`, `.windsurf/hooks.json`,
   `.aider.conf.yml`, `.github/hooks/*.json`, `.idea/runConfigurations/`,
-  `buildServer.json`, `.bsp/` and `.sourcekit-lsp/config.json`, on the same
-  terms as the existing list; `.claude/commands|agents|skills/` at any depth
-  outside fixture trees; and a bare `.gortex` or `.gortex.<ext>` anywhere. See
+  and `.sourcekit-lsp/config.json`, on the same terms as the existing list;
+  `.claude/commands|agents|skills/`, `buildServer.json` and `.bsp/` at any
+  depth outside fixture trees; and a bare `.gortex` or `.gortex.<ext>`
+  anywhere. See
   [SECURITY.md](../SECURITY.md#file-system-access).
 - **Only `.gortex.yaml` is read from the working directory.** The config loader
   used to accept `.gortex.json`, `.gortex.toml`, `.gortex.yml` and other

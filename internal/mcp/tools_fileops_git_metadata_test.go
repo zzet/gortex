@@ -569,6 +569,8 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		".roo/mcp.json", ".amazonq/mcp.json", ".windsurf/hooks.json", ".aider.conf.yml", "app.code-workspace",
 		".vscode/launch.json", ".github/hooks/pre.json", ".idea/runConfigurations/Run.xml",
 		"buildServer.json", ".bsp/conn", ".sourcekit-lsp/config.json",
+		// Build server configs are refused at any depth outside fixture trees.
+		"docs/buildServer.json", "a/b/.bsp/conn",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
 		txt, _ := singleTextContent(res)
@@ -589,6 +591,7 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		"testdata/.vscode/tasks.json", "testdata/fixtures/app/.mcp.json", "docs/examples/.claude/settings.json",
 		"testdata/fixtures/app/.devcontainer/devcontainer.json", "templates/.vscode/settings.json",
 		"testdata/fixtures/app/.claude/skills/x/SKILL.md", "examples/.claude/commands/x.md",
+		"testdata/swift/buildServer.json", "fixtures/swift/.bsp/conn",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)

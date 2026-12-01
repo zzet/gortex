@@ -146,7 +146,7 @@ presence of one:
   `opencode.jsonc`, anything under `.opencode/`, `.roo/mcp.json`,
   `.amazonq/mcp.json`, `.windsurf/hooks.json`, `.aider.conf.yml`,
   `.github/hooks/*.json`, anything under `.idea/runConfigurations/`,
-  `buildServer.json`, anything under `.bsp/`, `.sourcekit-lsp/config.json`,
+  `.sourcekit-lsp/config.json`,
   `.codex/config.toml`, `.gemini/settings.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
@@ -154,9 +154,10 @@ presence of one:
   symlinks are resolved. Agent configuration in a subdirectory with no project
   manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
   tree, stays writable and is your responsibility to review. Anything under
-  `.claude/commands/`, `.claude/agents/` or `.claude/skills/` is refused at
-  any depth outside such a fixture, example or template tree, since Claude
-  Code discovers nested ones (for an agent, `generate_skill` stages its skill
+  `.claude/commands/`, `.claude/agents/` or `.claude/skills/`, and any
+  `buildServer.json` or file under `.bsp/`, is refused at any depth outside
+  such a fixture, example or template tree, since Claude Code and
+  sourcekit-lsp discover nested ones (for an agent, `generate_skill` stages its skill
   in `.gortex/generated-skills/<name>/` instead, for you to review and move
   into place). Gortex's own `.gortex.yaml` — and a bare `.gortex` or
   `.gortex.<ext>` for any extension the config loader has accepted — is
@@ -354,9 +355,9 @@ Other Swift build code is not gated, on the same terms as MSBuild or Gradle
 above: on Linux, `sourcekit-lsp` builds a `Package.swift` manifest without a
 sandbox when a Swift file under it is opened, which runs that manifest's code,
 and a repository's `.sourcekit-lsp/config.json` can change the server's
-initialization options. Agent sessions cannot write `buildServer.json`, `.bsp/`
-or `.sourcekit-lsp/config.json` at a project root (see the agent configuration
-list above).
+initialization options. Agent sessions cannot write `buildServer.json` or
+`.bsp/` outside fixture trees, nor `.sourcekit-lsp/config.json` at a project
+root (see the agent configuration list above).
 
 ### Secrets in served content
 
