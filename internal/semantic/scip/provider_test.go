@@ -40,15 +40,19 @@ func TestEnrichRepoContextCancelsIndexerProcess(t *testing.T) {
 
 // TestSCIPTreeHelper stands in for an index tool started through a launcher:
 // as "launcher" it starts itself again as "tool", handing over its output, and
-// waits; as "tool" it records its process ID and runs for a minute.
+// waits; as "early-launcher" it does the same and exits at once; as "tool" it
+// records its process ID and runs for a minute.
 func TestSCIPTreeHelper(t *testing.T) {
-	switch os.Getenv("GORTEX_SCIP_TREE_HELPER") {
-	case "launcher":
+	switch mode := os.Getenv("GORTEX_SCIP_TREE_HELPER"); mode {
+	case "launcher", "early-launcher":
 		tool := exec.Command(os.Args[0], "-test.run=^TestSCIPTreeHelper$")
 		tool.Env = append(os.Environ(), "GORTEX_SCIP_TREE_HELPER=tool")
 		tool.Stdout, tool.Stderr = os.Stdout, os.Stderr
 		if err := tool.Start(); err != nil {
 			os.Exit(3)
+		}
+		if mode == "early-launcher" {
+			os.Exit(0)
 		}
 		time.Sleep(time.Minute)
 	case "tool":
@@ -96,6 +100,32 @@ func TestEnrichRepoContextStopsTheToolBehindALauncher(t *testing.T) {
 	require.NoError(t, err)
 	assert.Eventually(t, func() bool { return !platform.ProcessAlive(toolPID) }, 5*time.Second, 50*time.Millisecond,
 		"the tool behind the launcher must be stopped with it")
+	if platform.ProcessAlive(toolPID) {
+		_ = platform.KillProcess(toolPID)
+	}
+}
+
+// TestEnrichRepoContextStopsTheToolAnEarlyLauncherLeft: a launcher can exit at
+// once while the tool it started runs on, holding the output open. The run
+// gives up on the output after its wait limit and fails; it must not return
+// (and remove the tool's working files) with the tool still running.
+func TestEnrichRepoContextStopsTheToolAnEarlyLauncherLeft(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "tool.pid")
+	t.Setenv("GORTEX_SCIP_TREE_HELPER", "early-launcher")
+	t.Setenv("GORTEX_SCIP_TREE_PIDFILE", pidFile)
+	p := NewProvider(os.Args[0], []string{"-test.run=^TestSCIPTreeHelper$", "--"}, []string{"go"}, 30, zap.NewNop())
+
+	start := time.Now()
+	_, err := p.EnrichRepoContext(context.Background(), graph.New(), "", t.TempDir(), nil)
+	require.Error(t, err, "a run whose output never closed has no index to read")
+	assert.Less(t, time.Since(start), scipIndexerWaitDelay+15*time.Second, "the run must not wait for the tool")
+
+	raw, err := os.ReadFile(pidFile)
+	require.NoError(t, err, "the launcher never started the tool")
+	toolPID, err := strconv.Atoi(string(raw))
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool { return !platform.ProcessAlive(toolPID) }, 5*time.Second, 50*time.Millisecond,
+		"the tool the launcher left running must be stopped before the run returns")
 	if platform.ProcessAlive(toolPID) {
 		_ = platform.KillProcess(toolPID)
 	}
