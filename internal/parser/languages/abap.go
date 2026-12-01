@@ -22,7 +22,11 @@ var (
 	abapClassRe    = regexp.MustCompile(`(?im)^\s*CLASS\s+(\w+)\s+DEFINITION`)
 	abapReportRe   = regexp.MustCompile(`(?im)^\s*(?:REPORT|PROGRAM)\s+(\w+)`)
 	abapIncludeRe  = regexp.MustCompile(`(?im)^\s*INCLUDE\s+(\w+)`)
-	abapCallRe     = regexp.MustCompile(`(?i)\b(?:PERFORM|CALL\s+FUNCTION)\s+['"]?(\w+)['"]?`)
+	// Consume comments and text literals before looking for the next call.
+	abapCallRe = regexp.MustCompile(`(?im)^\*[^\n]*|"[^\n]*` +
+		`|'(?:''|[^'\n])*'|\x60(?:\x60\x60|[^\x60\n])*\x60|\|(?:\\.|[^|\\])*\|` +
+		`|\b(?:PERFORM|CALL\s+FUNCTION)\s+'?(\w+)'?`)
+	abapLocalPerformTail = regexp.MustCompile(`(?i)^\s*(?:\.|(?:USING|CHANGING|TABLES|ON\s+(?:COMMIT|ROLLBACK))\b)`)
 )
 
 // ABAPExtractor extracts SAP ABAP source using regex.
@@ -35,6 +39,10 @@ func (e *ABAPExtractor) Extensions() []string { return []string{".abap"} }
 
 func (e *ABAPExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
 	lines := strings.Split(string(src), "\n")
+	// Block-end lookup only needs the keyword before the ABAP statement terminator.
+	for i, line := range lines {
+		lines[i], _, _ = strings.Cut(line, ".")
+	}
 	result := &parser.ExtractionResult{}
 
 	fileNode := &graph.Node{
@@ -45,31 +53,35 @@ func (e *ABAPExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	result.Nodes = append(result.Nodes, fileNode)
 
 	seen := make(map[string]bool)
-	add := func(name string, kind graph.NodeKind, start, end int) {
+	add := func(name string, kind graph.NodeKind, start, end int) *graph.Node {
 		if name == "" {
-			return
+			return nil
 		}
 		id := filePath + "::" + name
 		if seen[id] {
-			return
+			return nil
 		}
 		seen[id] = true
-		result.Nodes = append(result.Nodes, &graph.Node{
+		node := &graph.Node{
 			ID: id, Kind: kind, Name: name,
 			FilePath: filePath, StartLine: start, EndLine: end,
 			Language: "abap",
-		})
+		}
+		result.Nodes = append(result.Nodes, node)
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileNode.ID, To: id, Kind: graph.EdgeDefines,
 			FilePath: filePath, Line: start,
 		})
+		return node
 	}
 
 	for _, m := range abapFormRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
 		end := findKeywordBlockEnd(lines, line, "endform")
-		add(name, graph.KindFunction, line, end)
+		if form := add(name, graph.KindFunction, line, end); form != nil {
+			form.Meta = map[string]any{"abap_form": true}
+		}
 	}
 	for _, m := range abapFunctionRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
@@ -96,7 +108,7 @@ func (e *ABAPExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	for _, m := range abapIncludeRe.FindAllSubmatchIndex(src, -1) {
-		mod := string(src[m[2]:m[3]])
+		mod := strings.ToLower(string(src[m[2]:m[3]]))
 		line := lineAt(src, m[0])
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileNode.ID, To: "unresolved::import::" + mod,
@@ -106,16 +118,27 @@ func (e *ABAPExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	funcRanges := buildFuncRanges(result)
 	for _, m := range abapCallRe.FindAllSubmatchIndex(src, -1) {
+		if m[2] < 0 {
+			continue
+		}
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
 		callerID := findEnclosingFunc(funcRanges, line)
-		if callerID == "" || strings.HasSuffix(callerID, "::"+name) {
+		if callerID == "" {
+			// Report event blocks may live in a separate include.
+			callerID = fileNode.ID
+		}
+		if strings.HasSuffix(callerID, "::"+name) {
 			continue
 		}
-		result.Edges = append(result.Edges, &graph.Edge{
+		call := &graph.Edge{
 			From: callerID, To: "unresolved::" + name,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
-		})
+		}
+		if (src[m[0]] == 'P' || src[m[0]] == 'p') && abapLocalPerformTail.Match(src[m[1]:]) {
+			call.Meta = map[string]any{"abap_perform": true}
+		}
+		result.Edges = append(result.Edges, call)
 	}
 
 	return result, nil
