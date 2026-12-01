@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
@@ -13,21 +14,45 @@ type initialYieldCopyProbe struct {
 	calls  int
 	before func()
 	err    error
+	// then, when set, performs every call after the first.
+	then GenerationPayloadCopier
 }
 
-func (p *initialYieldCopyProbe) CopyPayloadGeneration(context.Context, int64, int64, string) (GenerationCopyCounts, error) {
+func (p *initialYieldCopyProbe) CopyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
 	p.calls++
 	if p.before != nil {
 		p.before()
 	}
+	if p.calls > 1 && p.then != nil {
+		return p.then.CopyPayloadGeneration(ctx, from, to, repoPrefix)
+	}
 	return GenerationCopyCounts{}, p.err
 }
 
-func TestClaimedInitialCopyYieldFallsBackOnceAndCompletesSameReservation(t *testing.T) {
+// TestClaimedInitialCopyYieldCopiesAgainHoldingTheWriter: a copy that yields to
+// a queued writer is followed by a second copy, not by a re-parse of the tree.
+// Generation zero carries enrichment a re-parse cannot reproduce — a semantic
+// provider's compiler-grade edges — and every checkout composed over the base
+// reads it from there. A re-parsed base dropped all of it: on a C# repository
+// indexed with a compiler-made index, a worktree differing from the primary in
+// one unrelated file answered who-calls with 1 guessed caller where the primary
+// answered with 27 compiler-confirmed ones.
+func TestClaimedInitialCopyYieldCopiesAgainHoldingTheWriter(t *testing.T) {
 	b, req, claim, logs := claimedCopyFixture(t)
 	indexGenerationZero(t, b, req)
 	assertGenerationZeroMatchesTheReservedExtractors(t, b, req)
-	probe := &initialYieldCopyProbe{err: store_sqlite.ErrGenerationCopyYielded}
+
+	// Enrichment generation zero received after its index pass: an edge only a
+	// compiler-grade provider produces.
+	from := req.RepoPrefix + "/base.go::Committed"
+	if b.Store.AtGeneration(0).GetNode(from) == nil {
+		t.Fatalf("fixture lacks %s", from)
+	}
+	enriched := &graph.Edge{From: from, To: from, Kind: graph.EdgeReferences, FilePath: req.RepoPrefix + "/base.go", Line: 1,
+		Origin: graph.OriginLSPResolved, Confidence: 1, ConfidenceLabel: "EXTRACTED"}
+	b.Store.AtGeneration(0).AddBatch(nil, []*graph.Edge{enriched})
+
+	probe := &initialYieldCopyProbe{err: store_sqlite.ErrGenerationCopyYielded, then: b.Store}
 	probe.before = func() {
 		row, ok, err := b.Store.Catalog().GetViewGeneration(t.Context(), claim.GenerationID)
 		if err != nil || !ok || row.State != store_sqlite.ViewGenerationBuilding {
@@ -35,19 +60,28 @@ func TestClaimedInitialCopyYieldFallsBackOnceAndCompletesSameReservation(t *test
 		}
 	}
 	id, report := buildClaimedBaseWithReport(t, b, ClaimedDedicatedBaseRequest{Claim: claim, RootPath: req.RootPath, WorkspaceID: req.WorkspaceID, ProjectID: req.ProjectID, CopySource: probe})
-	if id != claim.GenerationID || report.Coalesced || probe.calls != 1 {
-		t.Fatalf("not exactly one copy and same reservation: id=%d report=%+v calls=%d", id, report, probe.calls)
+	if id != claim.GenerationID || report.Coalesced || probe.calls != 2 {
+		t.Fatalf("not two copies into the same reservation: id=%d report=%+v calls=%d", id, report, probe.calls)
 	}
 	plans := logs.FilterMessage("claimed dedicated base source plan").All()
-	if len(plans) != 2 || plans[0].ContextMap()["route"] != "copy_generation_zero" || plans[1].ContextMap()["route"] != "reparse_git_tree" {
-		t.Fatalf("wrong route sequence: %+v", plans)
+	if len(plans) != 2 || plans[0].ContextMap()["route"] != "copy_generation_zero" || plans[1].ContextMap()["route"] != "copy_generation_zero" {
+		t.Fatalf("wrong route sequence, want two copies: %+v", plans)
 	}
-	reference, rreq, rclaim, _ := claimedCopyFixture(t)
-	rid, _ := buildClaimedBaseWithReport(t, reference, ClaimedDedicatedBaseRequest{Claim: rclaim, RootPath: rreq.RootPath, WorkspaceID: rreq.WorkspaceID, ProjectID: rreq.ProjectID})
-	gotN, gotE := claimedBasePayload(materializeClaimedBase(t, b, req.Identity.GraphID, id).Reader)
-	wantN, wantE := claimedBasePayload(materializeClaimedBase(t, reference, rreq.Identity.GraphID, rid).Reader)
+
+	base := materializeClaimedBase(t, b, req.Identity.GraphID, id).Reader
+	found := false
+	for _, e := range base.GetOutEdges(from) {
+		if e.Kind == graph.EdgeReferences && e.To == from && e.Origin == graph.OriginLSPResolved {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the base lost generation zero's compiler-grade edge")
+	}
+	gotN, gotE := claimedBasePayload(base)
+	wantN, wantE := claimedBasePayload(b.Store.AtGeneration(0))
 	if !reflect.DeepEqual(gotN, wantN) || !reflect.DeepEqual(gotE, wantE) {
-		t.Fatal("fallback differs from independent committed-tree reparse")
+		t.Fatal("the base is not generation zero's payload")
 	}
 }
 

@@ -118,22 +118,44 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // BuildClaimedDedicatedBase consumes the positive reserved generation rather
 // than allocating a second one. It is an initial-full-snapshot primitive, not
 // the later incremental committed-base advancement path.
+//
+// A copy first runs cooperatively and rolls back if another writer queues. The
+// second attempt copies again holding the writer, rather than re-parsing the
+// tree: a re-parse carries none of the post-ready enrichment generation zero
+// holds — a semantic provider's compiler-grade edges above all, since the
+// committed re-parse runs only providers that read a committed tree — so every
+// checkout composed over a re-parsed base answered from guesses where the
+// primary answered exactly. Holding the writer for one copy keeps the
+// guarantee the re-parse fallback gave (the build cannot be starved by
+// restarting), at the price of queued writers waiting for that one copy.
 func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest) (int64, BuildReport, error) {
-	generation, report, err := b.buildClaimedDedicatedBase(ctx, request, true)
+	generation, report, err := b.buildClaimedDedicatedBase(ctx, request, claimedBaseCopyCooperative)
 	if !errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
 		return generation, report, err
 	}
 	if err := ctx.Err(); err != nil {
 		return generation, report, err
 	}
-	b.Logger.Info("initial committed base copy yielded; reparse in cooperative batches", zap.Int64("generation", request.Claim.GenerationID))
+	b.Logger.Info("initial committed base copy yielded; copying again without yielding", zap.Int64("generation", request.Claim.GenerationID))
 	// The first attempt has synchronously rolled back and closed its bulk
 	// window. Re-enter all claim/source guards, retaining the same reservation.
-	// Exactly one reparse avoids starvation from repeatedly restarting a copy.
-	return b.buildClaimedDedicatedBase(ctx, request, false)
+	// The second copy cannot yield, so this is the last attempt either way.
+	return b.buildClaimedDedicatedBase(ctx, request, claimedBaseCopyHoldingWriter)
 }
 
-func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest, allowCopy bool) (builtGeneration int64, builtReport BuildReport, buildErr error) {
+// claimedBaseCopyMode is how a claimed base build may copy generation zero.
+type claimedBaseCopyMode int
+
+const (
+	// claimedBaseCopyCooperative copies in one transaction that rolls back
+	// when another writer queues.
+	claimedBaseCopyCooperative claimedBaseCopyMode = iota
+	// claimedBaseCopyHoldingWriter copies in one transaction that keeps the
+	// writer until it commits.
+	claimedBaseCopyHoldingWriter
+)
+
+func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest, copyMode claimedBaseCopyMode) (builtGeneration int64, builtReport BuildReport, buildErr error) {
 	started := time.Now()
 	claim := request.Claim
 	if ctx == nil || b == nil || b.Store == nil || b.Registry == nil || b.Logger == nil {
@@ -232,10 +254,11 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		adopted = false
 	} else {
 		takeCopy, zeroState, why = b.claimedBaseCopyPlan(ctx, handle, request.RootPath, req.RepoPrefix,
-			identity.TreeOID, identity.ExtractorVersions, hasCopier && allowCopy)
+			identity.TreeOID, identity.ExtractorVersions, hasCopier)
 	}
 	if takeCopy {
-		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState)
+		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState,
+			copyMode == claimedBaseCopyCooperative)
 		// The copy route re-derives the whole generation from generation zero
 		// and has just proved the reservation carries no rows of its own, which
 		// is exactly the property the runner's recovery gate protects: an
@@ -901,11 +924,12 @@ func (b *SparseGenerationBuilder) prepareCopiedDedicatedBase(
 	generationID int64,
 	handle *store_sqlite.Store,
 	zeroState graph.RepoIndexState,
+	cooperative bool,
 ) generationPayloadPreparation {
 	return func(ctx context.Context) (source.ContentSource, buildPlan, BuildReport, error) {
 		var counts GenerationCopyCounts
 		var err error
-		if native, ok := copier.(*store_sqlite.Store); ok {
+		if native, ok := copier.(*store_sqlite.Store); ok && cooperative {
 			counts, err = native.CopyPayloadGenerationCooperatively(ctx, generationZero, generationID, repoPrefix)
 		} else {
 			counts, err = copier.CopyPayloadGeneration(ctx, generationZero, generationID, repoPrefix)

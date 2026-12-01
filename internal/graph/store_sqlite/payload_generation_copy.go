@@ -114,8 +114,9 @@ func (s *Store) CopyPayloadGeneration(ctx context.Context, from, to int64, repoP
 }
 
 // CopyPayloadGenerationCooperatively preserves the atomic copy, but rolls it
-// back if another writer queues. Initial-base callers may then reparse through
-// bounded write batches; retrying an entire copy indefinitely could starve it.
+// back if another writer queues. Retrying a cooperative copy indefinitely could
+// starve it, so the initial-base caller follows a yield with one
+// CopyPayloadGeneration, which keeps the writer until it commits.
 func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
 	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, true)
 }
