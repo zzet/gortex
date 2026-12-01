@@ -1775,8 +1775,21 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	}
 
 	// Skip events from excluded paths. A single matcher call covers
-	// what the old code split across inExcludedDir + isExcluded.
-	if w.isExcluded(path) {
+	// what the old code split across inExcludedDir + isExcluded. The rules
+	// run first: they are cheap, and an excluded path was never indexed, so
+	// it has no rows the confinement check below could need to purge.
+	if info, err := os.Lstat(path); w.isExcludedByRules(path, info, err) {
+		return
+	}
+
+	// A path now reached through a link out of the repository — the file,
+	// or a directory above it, replaced after indexing — is never read
+	// through. When it was indexed it is scheduled as a deletion so its rows
+	// are purged; a link that was never indexed is simply ignored.
+	if pathEscapesRoot(path, w.indexer.rootPath) {
+		if w.indexer.IsTracked(w.indexer.relKey(path)) {
+			w.scheduleNativeEvent(path, ChangeDeleted)
+		}
 		return
 	}
 
@@ -3058,7 +3071,9 @@ func (w *Watcher) patchGraphNoResolve(path string, kind ChangeKind) {
 // in-place write (same inode) is already a bare Modify, so it is unaffected.
 func (w *Watcher) reconcileKindWithDisk(path string, kind ChangeKind) ChangeKind {
 	info, err := os.Stat(path)
-	exists := err == nil && info.Mode().IsRegular()
+	// A path now reached through a link out of the repository is not the
+	// repository's file any more: it reconciles as a deletion.
+	exists := err == nil && info.Mode().IsRegular() && !pathEscapesRoot(path, w.indexer.rootPath)
 	switch kind {
 	case ChangeDeleted, ChangeRenamed:
 		if exists {
@@ -3857,12 +3872,23 @@ func pickKind(types []fswatcher.EventType) ChangeKind {
 // mutations) funnels through here, so one check covers them all.
 func (w *Watcher) isExcluded(path string) bool {
 	root := w.indexer.rootPath
-	// One Lstat serves both the link check and the folder check; only a
-	// link pays for resolving its target.
+	// One Lstat serves both the folder check and the link check. The cheap
+	// rules run first; only a path they admit pays for confinement, which
+	// resolves the whole path, not only a linked final component: a
+	// directory above it may have been replaced by a link out of the
+	// repository after the walk that admitted it.
 	info, err := os.Lstat(path)
-	if err == nil && pathguard.IsLink(path, info) && pathguard.SymlinkEscapes(path, root) {
+	if w.isExcludedByRules(path, info, err) {
 		return true
 	}
+	return err == nil && root != "" && pathguard.RealPathEscapes(path, root)
+}
+
+// isExcludedByRules is isExcluded without the confinement check, for a
+// caller that has already established the path does not escape. info and
+// err are path's Lstat result.
+func (w *Watcher) isExcludedByRules(path string, info os.FileInfo, err error) bool {
+	root := w.indexer.rootPath
 	m := w.currentExcludeMatcher()
 	if root == "" {
 		return m.MatchRel(filepath.Base(path))

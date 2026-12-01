@@ -12,6 +12,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -43,6 +44,7 @@ type queryLogRecord struct {
 	CanonicalTool string  `json:"canonical_tool,omitempty"`
 	Repo          string  `json:"repo,omitempty"`
 	Project       string  `json:"project,omitempty"`
+	Workspace     string  `json:"workspace,omitempty"`
 	Question      string  `json:"question"`
 	Corpus        string  `json:"corpus,omitempty"`
 	NodesReturned int     `json:"nodes_returned"`
@@ -216,7 +218,10 @@ func (q *queryLogger) record(s *Server, ctx context.Context, req mcp.CallToolReq
 	}
 	if s != nil {
 		rec.Repo, rec.Project = s.sessionLocality(ctx)
-		rec.Session = SessionIDFromContext(ctx)
+		rec.Workspace = sessionWorkspaceIDOrEmpty(s, ctx)
+		// A session id can be a bearer token; the log keeps the same
+		// digest daemon status shows, which still groups by session.
+		rec.Session = daemon.StatusSessionID(SessionIDFromContext(ctx))
 		if p := s.effectiveSessionPolicy(ctx); p != nil && p.preset == FacadeSurfaceVersion && isFacadeToolName(tool) {
 			rec.Surface = FacadeSurfaceVersion
 			rec.Facade = tool
@@ -273,7 +278,7 @@ func (q *queryLogger) append(line []byte) {
 			q.enabled = false
 			return
 		}
-		f, err := os.OpenFile(q.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := openQueryLogFile(q.path)
 		if err != nil {
 			q.enabled = false
 			return
@@ -298,6 +303,18 @@ func (q *queryLogger) append(line []byte) {
 	q.written += int64(n)
 }
 
+// openQueryLogFile opens the log for appending, readable by the owner only:
+// it records every question asked. A log an older build created with wider
+// permissions is tightened.
+func openQueryLogFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Chmod(0o600)
+	return f, nil
+}
+
 // rotateLocked renames the current log to "<path>.1" (keeping one
 // backup) and reopens a fresh file. Caller holds q.mu.
 func (q *queryLogger) rotateLocked() {
@@ -306,7 +323,7 @@ func (q *queryLogger) rotateLocked() {
 		q.file = nil
 	}
 	_ = os.Rename(q.path, q.path+".1")
-	f, err := os.OpenFile(q.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := openQueryLogFile(q.path)
 	if err != nil {
 		q.enabled = false
 		return

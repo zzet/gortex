@@ -55,7 +55,7 @@ func TestGenerateDocs_ConfinesAgentOutputPath(t *testing.T) {
 	// The operator-driven CLI / control channel carries no session cwd and
 	// stays free to write where the user names — same rule as export_graph.
 	cliEscape := filepath.Join(outside, "cli.md")
-	res = wikiTool(t, srv, context.Background(), "generate_docs", srv.handleGenerateDocs,
+	res = wikiTool(t, srv, WithOperatorRole(context.Background()), "generate_docs", srv.handleGenerateDocs,
 		map[string]any{"output_path": cliEscape})
 	require.False(t, res.IsError, "the CLI channel must stay unconfined: %v", res)
 	require.FileExists(t, cliEscape)

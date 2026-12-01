@@ -97,18 +97,13 @@ func (s *Server) handlePostReview(ctx context.Context, req mcp.CallToolRequest) 
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
-// reviewAllowPublic reads the configured review.post.allow_public gate for the
-// given repo prefix. No config manager (or no review block) reports false — the
-// safe default so a misconfigured token never leaks comments to a public PR.
-func (s *Server) reviewAllowPublic(repo string) bool {
-	if s.configManager == nil {
-		return false
-	}
-	cfg := s.configManager.GetRepoConfig(repo)
-	if cfg == nil {
-		return false
-	}
-	return cfg.Review.Post.AllowPublic
+// reviewAllowPublic reports the operator's review.post.allow_public gate. It
+// defaults to false — the safe default so a misconfigured token never leaks
+// comments to a public PR — and ignores the repository's own config.
+func (s *Server) reviewAllowPublic(string) bool {
+	// Operator config only: a repository's own .gortex.yaml must not be able
+	// to waive the public-repository gate for itself.
+	return s.operatorReviewAllowPublic
 }
 
 // postReviewFindingsFor resolves the findings to post: an explicit `findings`

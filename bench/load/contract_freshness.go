@@ -259,6 +259,13 @@ func awaitContractAnswer(ctx context.Context, client toolCaller, plan contractFr
 	}
 }
 
+func lastAttemptOutcome(rows []Attempt) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	return rows[len(rows)-1].Outcome
+}
+
 // observeContractFreshness runs one witness edit. A read before the edit must
 // lack the identity. After the acknowledgement, reads repeat every plan
 // interval until one carries the identity or the product deadline, measured
@@ -279,7 +286,7 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		return observation, attempts
 	case "absent", "absent_flagged":
 	default:
-		if ctx.Err() != nil {
+		if lastAttemptOutcome(attempts) == "phase_censored" || ctx.Err() != nil {
 			observation.Outcome = "phase_censored"
 		}
 		return observation, attempts
@@ -293,18 +300,23 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 	attempts = append(attempts, rows...)
 	observation.Acknowledgement = ack
 	if err != nil {
-		if ctx.Err() != nil {
+		if lastAttemptOutcome(rows) == "phase_censored" || ctx.Err() != nil {
 			observation.Outcome = "phase_censored"
 		}
 		return observation, attempts
 	}
 	observation.AcknowledgedMS = measured(milliseconds(acknowledged.Sub(start)), "ms")
-	readCtx, cancel := context.WithDeadline(ctx, start.Add(deadline))
+	productEnd := start.Add(deadline)
+	readCtx, cancel := context.WithDeadline(ctx, productEnd)
 	defer cancel()
+	readDeadline, _ := readCtx.Deadline()
 	notBefore := 0.0 // before its dispatch the edit cannot be read back
 	for slot := 1; readCtx.Err() == nil; slot++ {
 		readStarted := time.Now()
-		result, rows, err := callTool(ctx, client, read, contractReadArgs(plan, repo), "probe", agent, ordinal, slot, time.Until(start.Add(deadline)), waitContext)
+		if !readStarted.Before(readDeadline) {
+			break
+		}
+		result, rows, err := callTool(ctx, client, read, contractReadArgs(plan, repo), "probe", agent, ordinal, slot, productEnd.Sub(readStarted), waitContext)
 		readFinished := time.Now()
 		attempts = append(attempts, rows...)
 		observation.Reads++
@@ -312,7 +324,9 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		switch {
 		case err == nil:
 			outcome, report = classifyContractRead(result, witness.Identity)
-		case readCtx.Err() != nil:
+		case lastAttemptOutcome(rows) == "product_deadline" || lastAttemptOutcome(rows) == "phase_censored":
+			// callTool enforces its own deadline timer and clock check, which can
+			// fire before readCtx's independent AfterFunc goroutine runs.
 			outcome = "deadline" // cut off by the product deadline or the phase
 		}
 		observation.ReadOutcomes[outcome]++
@@ -325,6 +339,9 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 			observation.FreshReport = report
 			return observation, attempts
 		}
+		if outcome == "deadline" {
+			break
+		}
 		if outcome == "absent" || outcome == "absent_flagged" {
 			notBefore = milliseconds(readStarted.Sub(start))
 		}
@@ -333,7 +350,7 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		}
 	}
 	observation.Outcome = "never_fresh"
-	if end, ok := ctx.Deadline(); ok && end.Before(start.Add(deadline)) || ctx.Err() == context.Canceled {
+	if end, ok := ctx.Deadline(); ok && end.Before(productEnd) || ctx.Err() == context.Canceled {
 		observation.Outcome = "phase_censored"
 	}
 	return observation, attempts

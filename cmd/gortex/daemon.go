@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/llm/conversationlog"
 	"github.com/zzet/gortex/internal/platform"
@@ -56,6 +57,7 @@ var (
 	daemonHTTPAddr              string
 	daemonHTTPAuthToken         string
 	daemonHTTPAllowedOrigins    []string
+	daemonHTTPAllowedHosts      []string
 	daemonHTTPCORSOrigin        string
 	daemonHTTPConversationAllow []string
 	daemonBackend               string
@@ -159,13 +161,15 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAddr, "http-addr", "",
 		"also expose /mcp and /v1 on this TCP address (e.g. 127.0.0.1:7411); non-empty overrides $GORTEX_DAEMON_HTTP_ADDR and daemon.http_addr config; unset in all three disables HTTP")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAuthToken, "http-auth-token", "",
-		"bearer token required on every Streamable HTTP request (default: read $GORTEX_DAEMON_HTTP_TOKEN; empty allows unauthenticated localhost binds)")
+		"bearer token required on every Streamable HTTP request; prefer $GORTEX_DAEMON_HTTP_TOKEN, since a flag value is visible to other local users in the process list (empty allows unauthenticated localhost binds)")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedOrigins, "http-allowed-origin", nil,
 		"web origin permitted to call /mcp and /v1 cross-origin (e.g. https://ui.example); repeatable. Empty refuses every browser origin — a loopback bind is reachable from any page the user visits")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
 		"CORS response origin for /mcp and /v1 (default: disabled); browser access also requires --http-allowed-origin, even with '*'")
+	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedHosts, "http-allowed-host", nil,
+		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPConversationAllow, "conversation-host", nil,
-		"extra Host values (beyond loopback) the conversation-log inspector accepts without a token; repeatable")
+		"older spelling of --http-allowed-host; repeatable")
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "sqlite",
 		"storage backend: sqlite (pure-Go embedded SQL, persists to --backend-path so warm restarts skip re-indexing). It is the only backend; point --backend-path at a throwaway file for a store that does not outlive the run")
 	daemonStartCmd.Flags().StringVar(&daemonBackendPath, "backend-path", "",
@@ -253,6 +257,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	}
 	logger, closeLog := configureDaemonLogger(newLogger(), logPolicy, daemon.LogFilePath(), &os.Stderr, &os.Stdout)
 	defer closeLog()
+	gitcmd.SetLogger(logger)
 	exitGuard, guardErr := installDaemonExitGuard(daemon.LogFilePath(), os.Stderr)
 	if guardErr != nil {
 		logger.Warn("daemon: shutdown diagnostic log unavailable", zap.Error(guardErr))
@@ -313,6 +318,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			startupReporter.Fail(err)
 			return err
 		}
+		warnIgnoredBrowserOrigins("--http-allowed-origin", daemonHTTPAllowedOrigins, func(msg string) {
+			logger.Warn("daemon: " + msg)
+		})
 		httpHandoff = &migrationHTTPHandler{available: srv.StartupPublished}
 		srv.HTTPAddr, srv.HTTPHandler = httpAddr, httpHandoff
 	}
@@ -506,6 +514,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		return ready, phase
 	}
 	disp := newMCPDispatcher(state.mcpServer, state.multiIndexer, logger)
+	state.multiIndexer.SetRemoteHostsWorkspace(daemon.HostsRemoteWorkspace)
 	installRepoLoadTracking(state, disp)
 	// The local executor + the dispatcher's SetRouter are handed to the
 	// controller so ControlProxy can build/publish/tear-down the router
@@ -523,12 +532,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// a remote marked default=true must still be proxied to, not
 		// treated as the daemon's own graph.
 		router := daemon.NewRouter(daemon.RouterConfig{
-			Servers:      scfg,
-			Rosters:      rosters,
-			LocalSlug:    daemon.LocalServerSentinel,
-			LocalExecute: localExec,
-			Logger:       logger,
-			Federation:   resolveFederationConfig(),
+			Servers:         scfg,
+			Rosters:         rosters,
+			CwdResolver:     daemon.GrantedWorkspaceResolver(state.multiIndexer),
+			OnRosterLearned: state.multiIndexer.RefreshSlugAssignments,
+			LocalSlug:       daemon.LocalServerSentinel,
+			LocalExecute:    localExec,
+			Logger:          logger,
+			Federation:      resolveFederationConfig(),
 		})
 		disp.SetRouter(router)
 		controller.liveRouter = router
@@ -635,7 +646,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// The directory resolves through the same env helper the sink
 		// writer uses, so reader and writer always agree.
 		v1.SetConversationDir(conversationlog.DirFromEnv())
-		v1.SetConversationGuard(daemonHTTPConversationAllow, tokenFn)
+		v1.SetConversationGuard(tokenlessAllowedHosts(daemonExtraHosts()), tokenFn)
 
 		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin))
 		logger.Info("daemon: HTTP surface configured (/mcp + /v1)",

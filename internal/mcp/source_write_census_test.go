@@ -33,9 +33,12 @@ var nonSourceWriters = map[string]string{
 	"Server.cleanupBatchBackups":  "removes transaction backups only",
 	"symbolPageStorage.close":     "symbol page spill directory",
 	"symbolPageStorage.spill":     "symbol page spill directory",
-	"Server.handleExportGraph":    "export output path",
-	"Server.handleGenerateSkill":  "skill files",
-	"writeWikiFile":               "wiki output",
+	"Server.writeOutputFile":      "tool output files; callers check each target with guardAgentOutputFile, and the writer re-checks it",
+	"stagedSkillDelivery.prepare": "clears a previously staged skill inside .gortex/generated-skills after checking every directory on the way is a real one; its git-ignore file goes through writeOutputFile",
+	"queryLogger.append":          "daemon query log",
+	"queryLogger.rotateLocked":    "daemon query log rotation",
+	"openQueryLogFile":            "daemon query log open",
+	"Server.writeMoveFile":        "parent directory of an admitted move target",
 }
 
 // sourceWriteSink names the file writer n refers to, called or passed as a
@@ -48,7 +51,8 @@ func sourceWriteSink(n ast.Node) string {
 	switch x := sel.X.(type) {
 	case *ast.Ident:
 		switch {
-		case x.Name == "os" && (sel.Sel.Name == "WriteFile" || sel.Sel.Name == "Remove"):
+		case x.Name == "os" && (sel.Sel.Name == "WriteFile" || sel.Sel.Name == "Remove" ||
+			sel.Sel.Name == "RemoveAll" || sel.Sel.Name == "Create" || sel.Sel.Name == "Rename" || sel.Sel.Name == "MkdirAll"):
 			return "os." + sel.Sel.Name
 		case x.Name == "agents" && sel.Sel.Name == "AtomicWriteFile":
 			return "agents.AtomicWriteFile"
@@ -61,6 +65,36 @@ func sourceWriteSink(n ast.Node) string {
 		if inner, ok := x.Fun.(*ast.SelectorExpr); ok && inner.Sel.Name == "batchDurability" && (sel.Sel.Name == "writeFile" || sel.Sel.Name == "removeFile") {
 			return "batchDurability()." + sel.Sel.Name
 		}
+	}
+	return ""
+}
+
+// openFileWriteSink reports an os.OpenFile call that can write: any flag
+// argument naming O_WRONLY, O_RDWR, O_CREATE, O_APPEND or O_TRUNC.
+func openFileWriteSink(n ast.Node) string {
+	call, ok := n.(*ast.CallExpr)
+	if !ok || len(call.Args) < 2 {
+		return ""
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "OpenFile" {
+		return ""
+	}
+	if x, ok := sel.X.(*ast.Ident); !ok || x.Name != "os" {
+		return ""
+	}
+	writes := false
+	ast.Inspect(call.Args[1], func(f ast.Node) bool {
+		if fs, ok := f.(*ast.SelectorExpr); ok {
+			switch fs.Sel.Name {
+			case "O_WRONLY", "O_RDWR", "O_CREATE", "O_APPEND", "O_TRUNC":
+				writes = true
+			}
+		}
+		return true
+	})
+	if writes {
+		return "os.OpenFile(write)"
 	}
 	return ""
 }
@@ -96,6 +130,9 @@ func sourceWriteBypasses(files map[string]*ast.File) []string {
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				if sink := sourceWriteSink(n); sink != "" {
+					out = append(out, fmt.Sprintf("%s: %s -> %s", name, key, sink))
+				}
+				if sink := openFileWriteSink(n); sink != "" {
 					out = append(out, fmt.Sprintf("%s: %s -> %s", name, key, sink))
 				}
 				return true
@@ -141,13 +178,22 @@ func (s *Server) handleFixture() {
 	ops := s.batchDurability()
 	_ = ops.removeFile
 	platform.RemoveFile("x")
+	os.MkdirAll("d", 0o755)
+	os.Create("x")
+	os.Rename("x", "y")
+	os.OpenFile("x", os.O_RDONLY, 0)
+	os.OpenFile("x", os.O_CREATE|os.O_WRONLY, 0o644)
 }
 `, parser.SkipObjectResolution)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"fixture.go: Server.handleFixture -> batchDurability().writeFile",
 		"fixture.go: Server.handleFixture -> durable.removeFile",
+		"fixture.go: Server.handleFixture -> os.Create",
+		"fixture.go: Server.handleFixture -> os.MkdirAll",
+		"fixture.go: Server.handleFixture -> os.OpenFile(write)",
 		"fixture.go: Server.handleFixture -> os.Remove",
+		"fixture.go: Server.handleFixture -> os.Rename",
 		"fixture.go: Server.handleFixture -> platform.RemoveFile",
 	}, sourceWriteBypasses(map[string]*ast.File{"fixture.go": fixture}))
 }

@@ -21,6 +21,7 @@ gortex repos <sub>           families / explain-view / forget / reconcile / set-
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
 gortex workspace <sub>       list [--json] / set / set-all — manage workspace + project slugs across tracked repos
+gortex workspace deps <sub>  list / add / mode / remove — edit a repo's `cross_workspace_deps` on its entry in `~/.gortex/config.yaml` (operator-only; a block in the repo's own `.gortex.yaml` is ignored). Offline: it edits the file, then `gortex daemon reload`
 gortex config exclude ...    add / list / remove entries in the effective ignore list
 gortex query <sub>           Query the knowledge graph from the CLI
 gortex prs [number]          List open PRs with a one-shot review-state classification, or deep-dive one PR's blast radius (gortex prs bundle <n> writes a reviewer graph bundle)
@@ -74,11 +75,15 @@ gortex daemon uninstall-service
 
 # Track / untrack repos (daemon-first dispatch; falls back to config-only when no daemon):
 gortex track ~/projects/backend
+gortex track --force /srv/all-projects   # a root the safety guard refuses (see multi-repo.md); records allow_broad_root: true
 gortex untrack backend
 
 # Per-repo status + daemon-wide status share the same command — it picks:
 gortex status
 ```
+
+Untracking a linked checkout that is already automatic reports that no index
+rows were removed. It does not restart cleanup of a former dedicated graph.
 
 Offline `untrack` requires a repository path; a bare prefix is resolved by the
 running daemon. To recover from an unwanted warmup, stop first, then run

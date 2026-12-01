@@ -151,3 +151,132 @@ func TestIndexSkipsSymlinkOutOfRepo(t *testing.T) {
 		t.Fatalf("the ordinary file dropped out of the corpus: %v", idx.fileMtimes)
 	}
 }
+
+func graphHasName(idx *Indexer, name string) bool {
+	for _, n := range idx.graph.AllNodes() {
+		if n.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// dirSwapFixture indexes a repository with sub/a.go (Inside), then replaces
+// sub with a link to a directory outside the repository holding a same-named
+// file (OutsideSecretFn). alias is an in-repo directory link to shared/,
+// which must keep working through explicit paths.
+func dirSwapFixture(t *testing.T) (*Indexer, string) {
+	t.Helper()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "a.go"), []byte("package sub\n\nfunc OutsideSecretFn() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	for rel, src := range map[string]string{
+		"main.go":     "package app\n\nfunc Main() {}\n",
+		"sub/a.go":    "package sub\n\nfunc Inside() {}\n",
+		"shared/b.go": "package shared\n\nfunc SharedFn() {}\n",
+	} {
+		abs := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	idx := New(graph.New(), reg, config.Default().Index, zap.NewNop())
+	if _, err := idx.Index(repo); err != nil {
+		t.Fatal(err)
+	}
+	if !graphHasName(idx, "Inside") {
+		t.Fatal("fixture must index Inside")
+	}
+	if err := os.RemoveAll(filepath.Join(repo, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "sub")); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(repo, "shared"), filepath.Join(repo, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	return idx, repo
+}
+
+// TestDirectorySwappedForOutsideLinkNeverEntersGraph covers the point
+// admission sites that take a path from stored state rather than from the
+// cold walk: once an indexed directory has been replaced by a link out of the
+// repository, no reindex may admit the outside file's symbols, and the stale
+// rows of the file that used to be there are purged.
+func TestDirectorySwappedForOutsideLinkNeverEntersGraph(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, idx *Indexer, repo string)
+	}{
+		{"IndexFile", func(t *testing.T, idx *Indexer, repo string) {
+			if err := idx.IndexFile(filepath.Join(repo, "sub", "a.go")); err == nil {
+				t.Fatal("IndexFile must refuse a file reached through an outward directory link")
+			}
+		}},
+		{"IncrementalReindexPaths_file", func(t *testing.T, idx *Indexer, repo string) {
+			if _, err := idx.IncrementalReindexPaths(repo, []string{filepath.Join(repo, "sub", "a.go")}); err != nil {
+				t.Fatal(err)
+			}
+			if graphHasName(idx, "Inside") {
+				t.Fatal("the stale rows of the swapped file must be purged")
+			}
+		}},
+		{"IncrementalReindexPaths_dir", func(t *testing.T, idx *Indexer, repo string) {
+			if _, err := idx.IncrementalReindexPaths(repo, []string{filepath.Join(repo, "sub")}); err != nil {
+				t.Fatal(err)
+			}
+			if graphHasName(idx, "Inside") {
+				t.Fatal("the stale rows under the swapped directory must be purged")
+			}
+		}},
+		{"Index", func(t *testing.T, idx *Indexer, repo string) {
+			if _, err := idx.Index(repo); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"StructuralSymbols", func(t *testing.T, idx *Indexer, repo string) {
+			if syms, ok := idx.StructuralSymbols(filepath.Join(repo, "sub", "a.go")); ok {
+				t.Fatalf("StructuralSymbols read through an outward directory link: %v", syms)
+			}
+		}},
+		{"watcher", func(t *testing.T, idx *Indexer, repo string) {
+			w := &Watcher{indexer: idx, excludes: excludes.New(excludes.Builtin)}
+			path := filepath.Join(repo, "sub", "a.go")
+			if !w.isExcluded(path) {
+				t.Fatal("the watcher must not admit a file reached through an outward directory link")
+			}
+			if got := w.reconcileKindWithDisk(path, ChangeModified); got != ChangeDeleted {
+				t.Fatalf("a file reached through an outward directory link reconciles as %q, want %q", got, ChangeDeleted)
+			}
+			if w.isExcluded(filepath.Join(repo, "alias", "b.go")) {
+				t.Fatal("the watcher must keep admitting a file under an in-repo directory link")
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idx, repo := dirSwapFixture(t)
+			tc.run(t, idx, repo)
+			if graphHasName(idx, "OutsideSecretFn") {
+				t.Fatalf("%s admitted a symbol from outside the repository", tc.name)
+			}
+		})
+	}
+
+	// An in-repo directory link keeps working through an explicit path.
+	idx, repo := dirSwapFixture(t)
+	if _, err := idx.IncrementalReindexPaths(repo, []string{filepath.Join(repo, "alias", "b.go")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.graph.GetFileNodes("alias/b.go")) == 0 {
+		t.Fatal("a file under an in-repo directory link must stay indexable")
+	}
+}

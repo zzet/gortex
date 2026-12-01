@@ -443,6 +443,11 @@ type Indexer struct {
 	// shelling out to git (see headAndDirty).
 	headProvenance *repoHeadProvenance
 
+	// passCheckNeeded lets a private sparse pass stop dispatching obsolete
+	// checkout work. Sample on the dispatch goroutine, at most once per 64
+	// files, and after joining workers; ordinary full indexes leave it nil.
+	passCheckNeeded func(context.Context) error
+
 	// passCorpusFilter is the read-only-context mode. When a caller installs
 	// one, the pass corpus it produces is held in memory for the whole
 	// pipeline — parse, resolve, every subpass — and this hook is handed that
@@ -1614,16 +1619,26 @@ func (idx *Indexer) runDeferredEnrich() {
 //	documents never closed. The ledger names exactly the outstanding files, so
 //	the resumed pass is file-scoped rather than a whole-repo re-enrich.
 //
-// Returns whether this repo will enrich (already pending, or newly seeded). A
-// no-op — false — for a repo without semantic providers, and for one whose
-// completion marker is current with an empty ledger; that decline is logged at
-// debug with the reason, since it is the ordinary warm-restart outcome.
+// Returns whether this repo will enrich (already pending, newly seeded, or
+// forced by GORTEX_WARMUP_FORCE_ENRICH=1, which enriches every repo that has
+// providers). A no-op — false — for a repo without semantic providers, and
+// for one whose completion marker is current with an empty ledger; that
+// decline is logged at debug with the reason, since it is the ordinary
+// warm-restart outcome.
 func (idx *Indexer) MaybeSeedPendingEnrich() bool {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
 		return false
 	}
 	if idx.pendingEnrich.Load() {
 		// This run's re-indexing work already armed the gate.
+		return true
+	}
+	if os.Getenv("GORTEX_WARMUP_FORCE_ENRICH") == "1" {
+		// The override re-enriches this repo whatever its marker says —
+		// runDeferredEnrich bypasses its own gate and widens to the whole repo.
+		// Report it, or a restart that changed nothing skips the drain that
+		// would run it. The gate itself is left unarmed: the forced pass is a
+		// one-off, not outstanding work to resume.
 		return true
 	}
 	// Cheap probe first: only the sha is needed to tell a repo whose marker is
@@ -4196,7 +4211,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// times — once for the non-streaming path, repeatedly for the
 	// streaming-flush large-repo path where each call processes a
 	// bounded slice into a per-chunk in-memory shadow.
-	parseChunk := func(chunkFiles []walkedFile) {
+	dispatchCheck := rateLimitedDispatchCheck(idx.passCheckNeeded, time.Now)
+	parseChunk := func(chunkFiles []walkedFile) error {
 		sidecars := newParseSidecarBatch(idx)
 		contentBatch := newParseContentBatch(idx)
 		graphBatch := newParseGraphBatch(idx.graph)
@@ -4555,8 +4571,14 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}()
 		}
 
+		var neededErr error
 	dispatch:
-		for _, f := range chunkFiles {
+		for i, f := range chunkFiles {
+			if dispatchCheck != nil && i%64 == 0 {
+				if neededErr = dispatchCheck(ctx); neededErr != nil {
+					break dispatch
+				}
+			}
 			select {
 			case fileCh <- f:
 			case <-ctx.Done():
@@ -4592,6 +4614,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		maybeReleaseHeapAfterLargeDirectParse(
 			graphBatch != nil, idx.repoPrefix, len(chunkFiles), chunkInputBytes, idx.logger,
 		)
+		if neededErr != nil {
+			return neededErr
+		}
+		if idx.passCheckNeeded != nil {
+			return idx.passCheckNeeded(ctx)
+		}
+		return nil
 	}
 
 	// Dispatch the largest files first. Both dispatch paths below
@@ -4626,7 +4655,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			chunkEnd := min(chunkStart+chunkSize, len(files))
 			chunkShadow := idx.newStructuralIntegrityShadow(streamingDisk, graph.StructuralPathShadowStreaming)
 			idx.graph = chunkShadow
-			parseChunk(files[chunkStart:chunkEnd])
+			if err := parseChunk(files[chunkStart:chunkEnd]); err != nil {
+				idx.graph = streamingDisk
+				return nil, err
+			}
 			if err := ctx.Err(); err != nil {
 				// This chunk has not crossed the durable boundary yet. Drop it
 				// and retain only prior fully-flushed chunks; never stamp mtimes
@@ -4683,7 +4715,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// the resolver and subpasses read/mutate the merged state.
 		idx.graph = streamingDisk
 	} else {
-		parseChunk(files)
+		if err := parseChunk(files); err != nil {
+			flushStreamedMtimes()
+			return nil, err
+		}
 		if err := ctx.Err(); err != nil {
 			// Direct SQLite batches have committed all completed files at this
 			// point. Persist their under-threshold mtime tail before returning;
@@ -5997,7 +6032,7 @@ func (idx *Indexer) StructuralSymbols(filePath string) ([]*graph.Node, bool) {
 	// must parse under the same slash-separated key the index pass stamps.
 	relPath := idx.relKey(absPath)
 
-	src, err := os.ReadFile(absPath)
+	src, err := readFileWithinRoot(idx.rootPath, absPath)
 	if err != nil {
 		return nil, false
 	}
@@ -7528,6 +7563,17 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// keys when deletion detection intersects the two below.
 		scopeRels[idx.relKey(absPath)] = true
 
+		// A file, or a directory above it, replaced by a link out of the
+		// repository after indexing is gone as far as the repository is
+		// concerned: never read through it, and let deletion detection
+		// purge its rows like a removed path's.
+		if pathEscapesRoot(absPath, absRoot) {
+			if mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
+				forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
+			}
+			continue
+		}
+
 		info, statErr := os.Stat(absPath)
 		if statErr != nil {
 			// A path that no longer exists is not an error: it may be
@@ -7730,8 +7776,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				idx.contentProof.probe(absPath, statErr == nil && !info.IsDir(), true)
 			}
 			if statErr == nil {
-				// Present-but-excluded must be purged (same as full-tree reconciliation).
-				if idx.shouldExclude(absPath, absRoot, false) {
+				// Present-but-excluded must be purged (same as full-tree
+				// reconciliation), and so must a file now reached through a
+				// link out of the repository.
+				if idx.shouldExclude(absPath, absRoot, false) || pathEscapesRoot(absPath, absRoot) {
 					deletedFiles = append(deletedFiles, relPath)
 				}
 				continue
@@ -10863,7 +10911,7 @@ func (idx *Indexer) changedSinceMtimesCensus(root string) (
 		absPath := filepath.Join(absRoot, filepath.FromSlash(rel))
 		_, statErr := os.Stat(absPath)
 		switch {
-		case statErr == nil && idx.shouldExclude(absPath, absRoot, false):
+		case statErr == nil && (idx.shouldExclude(absPath, absRoot, false) || pathEscapesRoot(absPath, absRoot)):
 			deleted = append(deleted, rel)
 		case errors.Is(statErr, os.ErrNotExist):
 			deleted = append(deleted, rel)

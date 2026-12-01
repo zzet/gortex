@@ -8,6 +8,7 @@ import (
 
 var _ graph.WorkspaceSlugBackfiller = (*Store)(nil)
 var _ graph.WorkspaceSlugImpactBackfiller = (*Store)(nil)
+var _ graph.RepoSlugMismatchChecker = (*Store)(nil)
 
 const workspaceSlugChunkSize = 300 // 900 slug values plus two literals, below SQLite's conservative 999 limit.
 
@@ -179,4 +180,20 @@ func workspaceSlugUpdate(viewGen int64, slugs []graph.WorkspaceSlug) (string, []
 		AND ((n.workspace_id = '' AND u.workspace_id <> '')
 			OR (n.project_id = '' AND u.project_id <> ''))`
 	return query, args
+}
+
+// RepoSlugMismatch reports whether any stored node of repoPrefix carries a
+// non-empty workspace or project stamp other than the given names.
+func (s *Store) RepoSlugMismatch(repoPrefix, workspace, project string) bool {
+	var found bool
+	err := s.db.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM nodes
+		WHERE repo_prefix = ? AND view_gen = ? AND kind <> ?
+			AND ((workspace_id <> '' AND workspace_id <> ?) OR (project_id <> '' AND project_id <> ?))
+	)`, repoPrefix, s.viewGen, graph.KindBuiltin, workspace, project).Scan(&found)
+	if err != nil {
+		panicOnFatal(err)
+		return false
+	}
+	return found
 }

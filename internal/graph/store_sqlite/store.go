@@ -135,6 +135,9 @@ type storeCore struct {
 	walPassive walPassiveState
 	// walCopy is the reclaim copy's budget and counters (wal_copy_pause.go).
 	walCopy walCopyState
+	// walBound holds background writers at the write gate while the reclaim
+	// resets an over-bound log (wal_background_bound.go).
+	walBound walBoundState
 	// writerCache sums the writer connection's page-cache counters.
 	writerCache writerCacheCounters
 	// walReclaimRequestedAt: when a writer refused on the log's size last
@@ -304,6 +307,10 @@ type storeCore struct {
 	// after. Every writeMu holder inside this package therefore stays free to
 	// finish; nothing that holds the write gate may enter the lane.
 	maintenanceGate sqliteWriteGate
+	// maintenanceOtherJobs counts lane holders other than the WAL reclaim:
+	// while one runs, writers do not wait on the WAL bound (the reclaim could
+	// not enter the lane).
+	maintenanceOtherJobs atomic.Int32
 
 	// maintenanceCtx is the lane's own lifetime, created with the store and
 	// cancelled by Close. It lives on the core deliberately: a scheduled pass
@@ -1912,6 +1919,9 @@ func (s *Store) Close() (closeErr error) {
 	}
 	unwatchHolds(s.storeCore)
 	forgetFreshFTS(s.storeCore)
+	// Writers waiting on the WAL bound proceed before anything is joined;
+	// Close's own acquisition of the gate never waits on it.
+	s.uninstallWALBound()
 	s.stopCheckpointLoop()
 	// Join the maintenance lane before anything is torn down: a pass in flight
 	// writes through the same pools this method is about to close, and it runs
@@ -2426,7 +2436,7 @@ func (s *Store) AddNode(n *graph.Node) {
 }
 
 func (s *Store) insertNodeLocked(stmt *sql.Stmt, n *graph.Node) (bool, error) {
-	p, blobMeta := extractPromotedMeta(stripCloneShingles(n.Meta))
+	p, blobMeta := extractPromotedMeta(WithoutCloneTransportMeta(n.Meta))
 	metaBlob, err := encodeMeta(blobMeta)
 	if err != nil {
 		return false, err

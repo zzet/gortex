@@ -77,7 +77,7 @@ func TestGetTestTargets_CompactIsText(t *testing.T) {
 	for _, want := range []string{
 		"pkg/a_test.go TestAlpha TestZeta", // one line per file, functions sorted
 		"pkg/b_test.go TestBeta",
-		"run: go test -run TestAlpha|TestZeta ./pkg/",
+		"run: go test -run 'TestAlpha|TestZeta' ./pkg/",
 		"uncovered: pkg/u.go::Uncovered",
 	} {
 		if !strings.Contains(out, want) {

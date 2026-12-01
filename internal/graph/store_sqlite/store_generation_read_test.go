@@ -2335,6 +2335,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.ScopedIncomingSourceReader)(nil), probe: "FindIncomingSourcesScoped"},
 		{iface: (*graph.ScopedProjectionSequencer)(nil), probe: "EdgesInScopeSeq"},
 		{iface: (*graph.ScopedSymbolBundleSearcher)(nil), probe: "SearchSymbolBundles"},
+		{iface: (*graph.SemanticBindingFileReader)(nil), skip: skipSidecar},
 		{iface: (*graph.SemanticBindingTypeStore)(nil), skip: skipSidecar},
 		{iface: (*graph.SemanticNodeStampWriter)(nil), skip: skipWrite, writeFence: writerFamilyFence("semantic_node_stamps")},
 		{iface: (*graph.StructuralIntegrityAuditor)(nil), probe: "AuditStructuralIntegrity"},
@@ -2357,6 +2358,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.UnresolvedFrontierCounter)(nil), probe: "CountUnresolvedFrontier"},
 		{iface: (*graph.ValueRefPlaceholderScanner)(nil), probe: "ValueRefPlaceholderEdges"},
 		{iface: (*graph.VectorSearcher)(nil), skip: skipSidecar},
+		{iface: (*graph.RepoSlugMismatchChecker)(nil), skip: "existence check over the handle's own rows (view_gen = ?); the fixture nodes carry no workspace or project stamps, so the two handles cannot be told apart by its answer"},
 		{iface: (*graph.WorkspaceSlugBackfiller)(nil), skip: skipWrite, writeFence: writerFamilyFence("workspace_slug_backfill")},
 		{iface: (*graph.WorkspaceSlugImpactBackfiller)(nil), skip: skipWrite, writeFence: writerFamilyFence("workspace_slug_backfill_with_impact")},
 	}

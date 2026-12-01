@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -136,6 +137,9 @@ func TestConversations_UI_HTML(t *testing.T) {
 	if body := rec.Body.String(); len(body) == 0 || body[:9] != "<!DOCTYPE" {
 		t.Fatalf("ui body does not look like HTML: %.40q", body)
 	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("ui CSP does not forbid framing: %q", csp)
+	}
 }
 
 // TestConversations_RouteGuard is the route-scoped DNS-rebind table test.
@@ -233,5 +237,14 @@ func TestConversations_BearerTokenAuth(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("bearer-token auth should pass on a conversation route, got %d", rec.Code)
+	}
+
+	// The same token in the query string is not a credential.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/v1/conversations?token="+token, nil)
+	req.Host = "evil.example"
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("a ?token= query must not pass the conversation guard, got %d", rec.Code)
 	}
 }

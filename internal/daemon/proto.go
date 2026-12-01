@@ -61,7 +61,23 @@ type Handshake struct {
 	// "no client preference — use the daemon default / client-name default".
 	Tools     string `json:"tools,omitempty"`
 	ToolsMode string `json:"tools_mode,omitempty"`
+	// Role is RoleOperator for the Gortex CLI's own connections; empty for
+	// every other client. An operator session may name paths outside the
+	// indexed repositories, force-track broad roots and widen past the
+	// operator's tool-policy ceiling. The role stops MCP and HTTP clients
+	// from claiming that posture; it is not a boundary against code already
+	// running as the user, which can open the socket itself.
+	Role string `json:"role,omitempty"`
 }
+
+// RoleOperator is the Handshake.Role the Gortex CLI declares.
+const RoleOperator = "operator"
+
+// RoleHook is the Handshake.Role Gortex's own editor hooks declare. A hook
+// session gets a fixed, read-mostly tool allowlist (feedback recording is the
+// one durable write), exempt from the operator's surface ceiling but still
+// subject to deny entries and to path confinement.
+const RoleHook = "hook"
 
 // HandshakeAck is the daemon's reply to a handshake. On failure ErrorCode
 // is non-empty and the connection is closed after the ack is written.
@@ -268,6 +284,11 @@ type TrackParams struct {
 	// to be registered as an independent instance (the `--as-worktree`
 	// flag) rather than coalescing into the canonical checkout.
 	AsWorktree bool `json:"as_worktree,omitempty"`
+	// Force tracks a root the safety guard refuses (the filesystem or a
+	// drive root, the home directory, a non-repository ancestor of it) and
+	// records allow_broad_root on the persisted entry — the `--force` flag.
+	// The control socket is an operator channel; agent sessions never reach it.
+	Force bool `json:"force,omitempty"`
 }
 
 // UntrackParams is the payload for ControlUntrack.
@@ -635,6 +656,14 @@ type WALReclaimStatus struct {
 	CancelledOther        int64  `json:"cancelled_other"`
 	ObservedPeakWALBytes  *int64 `json:"observed_peak_wal_bytes"`
 	WALPeakObserved       bool   `json:"wal_peak_observed"`
+	// Background write bound: writers that waited at the write gate for a
+	// reset, bound attempts that reset the log, episodes that missed, how
+	// long each writer waited, and the bound itself (0: off).
+	BoundParks    int64                      `json:"bound_parks"`
+	BoundResets   int64                      `json:"bound_resets"`
+	BoundMisses   int64                      `json:"bound_misses"`
+	BoundParkWait WALDurationHistogramStatus `json:"bound_park_wait"`
+	BoundBytes    int64                      `json:"bound_bytes"`
 
 	ThresholdBytes int64 `json:"threshold_bytes"`
 	Attempts       int64 `json:"attempts"`
@@ -1380,6 +1409,7 @@ type WorkspaceSummary struct {
 // remote agent identifier when the client supplied one in MCP's
 // `clientInfo`.
 type MCPSessionStatus struct {
+	// ID is StatusSessionID of the session id, never the id itself.
 	ID            string `json:"id"`
 	Cwd           string `json:"cwd,omitempty"`
 	ClientName    string `json:"client_name,omitempty"`

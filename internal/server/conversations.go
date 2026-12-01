@@ -36,10 +36,10 @@ func (h *Handler) SetConversationGuard(allow []string, tokenFn func() string) {
 }
 
 // conversationTokenOK reports whether the request carries a valid auth
-// token, matching the source-of-truth check in WithAuthFunc (Bearer
-// header or ?token=). When no token is configured, there is nothing to
-// present, so this returns false and the guard falls back to the
-// loopback/allowlist check.
+// token, matching the source-of-truth check in WithAuthFunc (the Bearer
+// header only; a query-string token is not a credential). When no token
+// is configured, there is nothing to present, so this returns false and
+// the guard falls back to the loopback/allowlist check.
 func (h *Handler) conversationTokenOK(r *http.Request) bool {
 	if h.convTokenFn == nil {
 		return false
@@ -48,13 +48,7 @@ func (h *Handler) conversationTokenOK(r *http.Request) bool {
 	if expected == "" {
 		return false
 	}
-	if authMatches([]byte(r.Header.Get("Authorization")), []byte("Bearer "+expected)) {
-		return true
-	}
-	if q := r.URL.Query().Get("token"); q != "" && tokenMatches([]byte(q), []byte(expected)) {
-		return true
-	}
-	return false
+	return authMatches([]byte(r.Header.Get("Authorization")), []byte("Bearer "+expected))
 }
 
 // guardConversation runs the route-scoped guard for one request and
@@ -144,7 +138,7 @@ func (h *Handler) handleConversationsUI(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(conversationInspectorHTML))
 }

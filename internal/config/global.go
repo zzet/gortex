@@ -48,6 +48,11 @@ type RepoEntry struct {
 	// Project is the matching override for the project slug. Same
 	// precedence rules as Workspace.
 	Project string `mapstructure:"project" yaml:"project,omitempty"`
+	// CrossWorkspaceDeps is the operator-owned list of opt-in dependencies from
+	// this repo's workspace into others. A repository's own .gortex.yaml cannot
+	// declare them: they widen what the repo's workspace may resolve against,
+	// so only this config may.
+	CrossWorkspaceDeps []CrossWorkspaceDep `mapstructure:"cross_workspace_deps" yaml:"cross_workspace_deps,omitempty"`
 	// AsWorktree is a transient track-time directive (the `--as-worktree`
 	// flag), never persisted: when set, a linked git worktree of an
 	// already-tracked repo is registered as an INDEPENDENT instance under
@@ -59,6 +64,13 @@ type RepoEntry struct {
 	// overrides the home / filesystem-root safety guard so a deliberately
 	// chosen root location is tracked anyway.
 	Force bool `mapstructure:"-" yaml:"-"`
+	// AllowBroadRoot is the persisted operator opt-in that lets this entry be
+	// a root the safety guard otherwise refuses — the filesystem root, a
+	// drive root, the home directory, or a non-repository ancestor of home.
+	// `gortex track --force` writes it, and warmup honours it, since Force
+	// itself is never persisted. Agent sessions can neither set it nor rely
+	// on it.
+	AllowBroadRoot bool `mapstructure:"allow_broad_root" yaml:"allow_broad_root,omitempty"`
 }
 
 // ProjectConfig defines a named project grouping repos.
@@ -99,6 +111,9 @@ type GlobalConfig struct {
 	// in the user config rather than a repo's .gortex.yaml: checked-in content
 	// must not be able to authorize extra in-process servers on the machine.
 	MCP GlobalMCPConfig `mapstructure:"mcp" yaml:"mcp,omitempty"`
+	// Review holds the user-level review settings that a repository's own
+	// config may not set: today only review.post.allow_public.
+	Review GlobalReviewConfig `mapstructure:"review" yaml:"review,omitempty"`
 
 	// Agents carries policy for the agent files Gortex generates.
 	Agents AgentsConfig `mapstructure:"agents" yaml:"agents,omitempty"`
@@ -155,6 +170,11 @@ type GlobalMCPConfig struct {
 	// when the shared daemon is unavailable. It is off by default so multiple
 	// MCP clients cannot silently build duplicate indexes.
 	AllowEmbedded bool `mapstructure:"allow_embedded" yaml:"allow_embedded,omitempty"`
+	// Tools is the operator's MCP tool policy (preset / mode / allow /
+	// deny). Load layers it under the platform .gortex.yaml: that file's
+	// fields win, deny entries from both are kept, and setting it pins the
+	// policy the same way an operator .gortex.yaml does.
+	Tools MCPToolsConfig `mapstructure:"tools" yaml:"tools,omitempty"`
 }
 
 // MergeLLMInto layers a repo-local llm.Config over the global user
@@ -214,13 +234,24 @@ func (gc *GlobalConfig) MergeEmbeddingInto(local EmbeddingConfig) EmbeddingConfi
 	return local
 }
 
+// GlobalReviewConfig is the review block of ~/.gortex/config.yaml.
+type GlobalReviewConfig struct {
+	Post GlobalReviewPostConfig `mapstructure:"post" yaml:"post,omitempty"`
+}
+
+// GlobalReviewPostConfig carries review.post.allow_public: posting review
+// comments to public / fork pull requests.
+type GlobalReviewPostConfig struct {
+	AllowPublic bool `mapstructure:"allow_public" yaml:"allow_public,omitempty"`
+}
+
 // knownGlobalTopLevelKeys is the set of top-level keys LoadGlobal understands.
 // Anything else in ~/.gortex/config.yaml is silently dropped by yaml.Unmarshal,
 // so UnknownGlobalKeys surfaces it for a startup warning.
 var knownGlobalTopLevelKeys = map[string]bool{
 	"projects": true, "repos": true, "active_project": true,
 	"exclude": true, "llm": true, "embedding": true, "mcp": true,
-	"daemon": true,
+	"daemon": true, "review": true,
 }
 
 // UnknownGlobalKeys returns the top-level keys present in the global config file
@@ -457,6 +488,22 @@ func ResolvePrefix(entry RepoEntry) string {
 		return entry.Name
 	}
 	return filepath.Base(entry.Path)
+}
+
+// AllRepoEntries snapshots every configured entry: top-level repos first, then
+// each project's repos in project-name order. It is the same set the root
+// lookup resolves operator overrides from.
+func (gc *GlobalConfig) AllRepoEntries() []RepoEntry {
+	if gc == nil {
+		return nil
+	}
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	entries := append([]RepoEntry(nil), gc.Repos...)
+	for _, name := range sortedProjectNames(gc) {
+		entries = append(entries, gc.Projects[name].Repos...)
+	}
+	return entries
 }
 
 // ReposSnapshot returns a copy of the top-level tracked-repo list taken
@@ -740,10 +787,16 @@ func (gc *GlobalConfig) AddRepo(entry RepoEntry) error {
 	// directory on a case-insensitive filesystem is recognised as the
 	// same repo. The existing entry's stored Path spelling is preserved
 	// as the identity anchor — we never append a second entry for it.
-	for _, existing := range gc.Repos {
+	for i, existing := range gc.Repos {
 		existingAbs := normalizePath(existing.Path)
 		if pathkey.SamePathIdentity(existingAbs, absPath) {
-			return nil // already tracked, skip
+			// Already tracked. A forced re-track still records its broad-root
+			// opt-in on the existing entry, or the next warmup refuses it.
+			if entry.AllowBroadRoot && !existing.AllowBroadRoot {
+				gc.Repos[i].AllowBroadRoot = true
+				gc.repoRevision++
+			}
+			return nil
 		}
 	}
 

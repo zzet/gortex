@@ -74,6 +74,12 @@ type realController struct {
 	// build-lane block out.
 	buildGate *indexer.ViewBuildGate
 
+	// Probe-only filesystem discovery is coalesced and bounded separately from
+	// the controller lock. A stalled mount must not pin a probe or grow workers.
+	probeDiscoveryMu sync.Mutex
+	probeDiscoveries map[string]*probeCheckoutDiscovery
+	probeGitRoot     func(string) (string, bool)
+
 	// probeNudgeMu guards probeNudgedAt alone. It is deliberately not mu: the
 	// whole point of the nudge is to be raised from the probe path, which
 	// must never queue behind a track / reload / enrichment.
@@ -95,6 +101,10 @@ type realController struct {
 	// selects a ready, automatic, unrouted working copy. nil in production →
 	// the real lifecycle call; a test substitutes it to observe the nudge.
 	probeActivateCheckout func(string) bool
+	// probeViewBindingRead runs after a probe's binding found a ready route
+	// and before MaterializeCheckout reads the route again, with the checkout
+	// id. nil in production; a test moves the route inside that window.
+	probeViewBindingRead func(ctx context.Context, checkoutID string)
 	// A slot owns the watcher before Start, but readers see it only after
 	// publication. A non-nil slot with no watcher is the terminal stopped
 	// state. Stop can revoke an in-flight start without taking mu or holding
@@ -187,7 +197,7 @@ func (c *realController) Track(ctx context.Context, p daemon.TrackParams) (json.
 	if c.lifecycle == nil {
 		return nil, fmt.Errorf("checkout lifecycle not initialized")
 	}
-	entry := config.RepoEntry{Path: absPath, Name: p.Name, Ref: p.Ref, AsWorktree: p.AsWorktree}
+	entry := config.RepoEntry{Path: absPath, Name: p.Name, Ref: p.Ref, AsWorktree: p.AsWorktree, Force: p.Force}
 	if err := c.lifecycle.PreflightTrack(ctx, entry); err != nil {
 		return nil, err
 	}
@@ -709,6 +719,7 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// Last remote removed — tear the router down so local dispatch
 		// returns to the direct in-process path.
 		c.liveRouter = nil
+		daemon.ClearRemoteWorkspaces()
 		if c.publishRouter != nil {
 			c.publishRouter(nil)
 		}
@@ -723,17 +734,23 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// First remote added after a router-less startup — build and
 		// publish a fresh router into the dispatch path.
 		c.liveRouter = daemon.NewRouter(daemon.RouterConfig{
-			Servers:      scfg,
-			Rosters:      daemon.NewWorkspaceRosterCache(60 * time.Second),
-			LocalSlug:    daemon.LocalServerSentinel,
-			LocalExecute: c.localExecute,
-			Logger:       c.logger,
-			Federation:   resolveFederationConfig(),
+			Servers:         scfg,
+			Rosters:         daemon.NewWorkspaceRosterCache(60 * time.Second),
+			CwdResolver:     daemon.GrantedWorkspaceResolver(c.multiIndexer),
+			OnRosterLearned: c.multiIndexer.RefreshSlugAssignments,
+			LocalSlug:       daemon.LocalServerSentinel,
+			LocalExecute:    c.localExecute,
+			Logger:          c.logger,
+			Federation:      resolveFederationConfig(),
 		})
 		if c.publishRouter != nil {
 			c.publishRouter(c.liveRouter)
 		}
 		wired = true
+	}
+	if c.multiIndexer != nil {
+		// The set of remote-hosted names changed with the servers config.
+		c.multiIndexer.RefreshSlugAssignments()
 	}
 	return json.Marshal(map[string]any{"servers": count, "router_wired": wired})
 }

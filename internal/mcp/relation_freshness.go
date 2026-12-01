@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -290,7 +289,7 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 		}
 		hit, seen := named[absPath]
 		if !seen && len(names) > 0 {
-			data, err := os.ReadFile(absPath)
+			data, err := readRegularFile(absPath)
 			// Unknown pending bytes cannot establish that a new caller is unrelated.
 			hit = err != nil || namesAnyIdentifier(data, names)
 			if !hit && pathContainedIn(absPath, boundary.root) &&
@@ -465,7 +464,7 @@ func (s *Server) provisionalSites(g graph.Reader, gaps []*mutationReceipt, node 
 			sites = append(sites, provisionalSite{File: file})
 			continue
 		}
-		data, err := os.ReadFile(receipt.path)
+		data, err := readRegularFile(receipt.path)
 		if err != nil || !namesAnyIdentifier(data, names) {
 			continue
 		}

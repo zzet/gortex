@@ -2,8 +2,6 @@ package review
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -346,8 +344,8 @@ func symbolSource(g graph.Reader, view *ChangeView, id string, start, end int) s
 	if end < start {
 		end = start
 	}
-	data, err := os.ReadFile(filepath.Join(view.RepoRoot, cleanPath(n.FilePath)))
-	if err != nil {
+	data, ok := view.readFile(cleanPath(n.FilePath))
+	if !ok {
 		return ""
 	}
 	lines := strings.Split(string(data), "\n")

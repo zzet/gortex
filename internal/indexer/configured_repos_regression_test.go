@@ -138,13 +138,9 @@ func TestConfiguredOwnerFirstWorkspaceConsumers(t *testing.T) {
 	f := newLifecycleFixture(t)
 	t.Cleanup(f.close)
 	owner, loser := f.gitRepo("owner"), f.gitRepo("loser")
-	writeFile(t, filepath.Join(owner, ".gortex.yaml"), `workspace: local-owner
-cross_workspace_deps:
-  - workspace: shared
-    modules: [example.com/shared]
-    mode: read-only
-`)
-	ownerEntry := config.RepoEntry{Path: owner, Name: "src", Workspace: "owner-ws", Project: "owner-project"}
+	writeFile(t, filepath.Join(owner, ".gortex.yaml"), "workspace: local-owner\n")
+	ownerEntry := config.RepoEntry{Path: owner, Name: "src", Workspace: "owner-ws", Project: "owner-project",
+		CrossWorkspaceDeps: []config.CrossWorkspaceDep{{Workspace: "shared", Modules: []string{"example.com/shared"}, Mode: "read-only"}}}
 	_, err := f.lc.Register(t.Context(), ownerEntry, TrackSourceCLI)
 	require.NoError(t, err)
 	f.cm.Global().Repos = []config.RepoEntry{
