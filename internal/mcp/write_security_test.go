@@ -2,14 +2,19 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"github.com/zzet/gortex/internal/excludes"
 )
 
 // These tests pin the SECURITY.md "confined to indexed repository roots"
@@ -397,10 +402,12 @@ func TestGenerateSkill_DefaultOutputInRootStillAllowed(t *testing.T) {
 	require.FileExists(t, filepath.Join(repoRoot, ".claude", "skills", "demo-skill", "references", "main.go"))
 }
 
-// An agent session cannot write the default .claude/skills/<name>/ destination:
-// a skill instructs every later agent in the repository, so it is agent
-// configuration like .claude/settings.json. An output_dir elsewhere still works.
-func TestGenerateSkill_AgentSessionDefaultOutputRefused(t *testing.T) {
+// An agent session cannot write .claude/skills (a skill instructs every later
+// agent in the repository, so it is agent configuration), so its default
+// destination is a staging folder under .gortex/ that is not indexed, and the
+// result tells the user how to review and install it. An explicit output_dir
+// under .claude/skills is still refused; one elsewhere still works.
+func TestGenerateSkill_AgentSessionDefaultOutputStaged(t *testing.T) {
 	srv, repoRoot, srcDir := setupSkillRepo(t)
 	realRoot, err := filepath.EvalSymlinks(repoRoot)
 	require.NoError(t, err)
@@ -414,13 +421,57 @@ func TestGenerateSkill_AgentSessionDefaultOutputRefused(t *testing.T) {
 	}
 
 	res := call(map[string]any{"directory": srcDir, "skill_name": "demo-skill"})
+	require.False(t, res.IsError, "an agent's default destination is staged, not refused: %s", readText(t, res))
+	staged := filepath.Join(realRoot, ".gortex", "generated-skills", "demo-skill")
+	active := filepath.Join(realRoot, ".claude", "skills", "demo-skill")
+	require.FileExists(t, filepath.Join(staged, "SKILL.md"))
+	require.FileExists(t, filepath.Join(staged, "references", "main.go"))
+	require.NoDirExists(t, active, "an agent session must not activate a skill")
+	gitignore, err := os.ReadFile(filepath.Join(realRoot, ".gortex", ".gitignore"))
+	require.NoError(t, err, "the staging folder's state dir must be git-ignored")
+	require.Contains(t, string(gitignore), "*")
+
+	var out struct {
+		Staged      bool   `json:"staged"`
+		OutputDir   string `json:"output_dir"`
+		ActivateDir string `json:"activate_dir"`
+		MoveCommand string `json:"move_command"`
+		NextStep    string `json:"next_step"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(readText(t, res)), &out))
+	require.True(t, out.Staged)
+	require.Equal(t, staged, out.OutputDir)
+	require.Equal(t, active, out.ActivateDir)
+	require.Contains(t, out.NextStep, "NOT active")
+	require.Contains(t, out.NextStep, active)
+	require.Contains(t, out.NextStep, out.MoveCommand)
+
+	// The staging folder is generated content: never indexed, and not agent
+	// configuration.
+	require.True(t, excludes.New(excludes.Builtin).MatchRel(".gortex/generated-skills/demo-skill/SKILL.md"))
+	_, isConfig := agentConfigTarget(filepath.Join(staged, "SKILL.md"), realRoot)
+	require.False(t, isConfig)
+
+	// The move command the user is given installs the skill.
+	if runtime.GOOS != "windows" {
+		cmd := exec.Command("sh", "-c", out.MoveCommand)
+		outBytes, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(outBytes))
+		require.FileExists(t, filepath.Join(active, "SKILL.md"))
+		require.NoDirExists(t, staged)
+	}
+
+	// An explicit .claude/skills destination stays refused for an agent.
+	res = call(map[string]any{"directory": srcDir, "skill_name": "other", "output_dir": filepath.Join(realRoot, ".claude", "skills", "other")})
 	require.True(t, res.IsError, "an agent must not write .claude/skills: %s", readText(t, res))
 	require.Contains(t, readText(t, res), "does not write agent or editor configuration")
-	require.NoDirExists(t, filepath.Join(repoRoot, ".claude", "skills", "demo-skill"))
+	require.NoDirExists(t, filepath.Join(realRoot, ".claude", "skills", "other"))
 
+	// An explicit destination elsewhere works and is not reported as staged.
 	res = call(map[string]any{"directory": srcDir, "skill_name": "demo-skill", "output_dir": filepath.Join(realRoot, "skills", "demo-skill")})
 	require.False(t, res.IsError, "an output_dir outside .claude/skills must still work: %s", readText(t, res))
 	require.FileExists(t, filepath.Join(realRoot, "skills", "demo-skill", "SKILL.md"))
+	require.NotContains(t, readText(t, res), `"staged"`)
 }
 
 // --- generate_skill: what lands INSIDE the generated SKILL.md ---------------

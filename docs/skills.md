@@ -61,3 +61,25 @@ Each generated skill includes:
 - **MCP tool invocations** — pre-written `get_communities`, `smart_context`, `find_usages` calls
 
 For Claude Code, skills are written to `.claude/skills/generated/<DirName>/SKILL.md`, while the routing table is inserted once into canonical `AGENTS.md` between `<!-- gortex:communities:start/end -->` markers. `CLAUDE.md` imports that file with `@AGENTS.md`. Every other detected agent gets the same routing table inside its per-repo instructions surface (`AGENTS.md` for Codex/OpenCode, `.windsurfrules` for Windsurf, `GEMINI.md` for Gemini CLI, `.cursor/rules/gortex-communities.mdc` for Cursor, etc.) — so the routing is consistent across tools on the same repo without duplicating the Claude copy.
+
+## Bundling a directory as a skill (`generate_skill`)
+
+The `generate_skill` MCP tool bundles a directory into a skill: a graph-aware
+`SKILL.md` plus a `references/` copy of the kept files. Called from the operator
+channel (the CLI), it writes to `.claude/skills/<name>/` by default, where
+Claude Code loads it.
+
+An agent session cannot write `.claude/skills/` (see
+[SECURITY.md](../SECURITY.md#file-system-access)), so for an agent the default
+destination is a staging folder, `.gortex/generated-skills/<name>/`. That
+folder is not indexed and is ignored by git. The result is marked
+`"staged": true` and carries a `next_step` message and a `move_command` that
+installs the skill once you have reviewed it, for example:
+
+```sh
+mkdir -p '/path/to/repo/.claude/skills' && mv '/path/to/repo/.gortex/generated-skills/<name>' '/path/to/repo/.claude/skills/<name>'
+```
+
+On Windows the command is the PowerShell equivalent. An explicit `output_dir`
+is honoured on the usual terms, so one under `.claude/skills/` is still refused
+for an agent.

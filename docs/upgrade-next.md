@@ -5,12 +5,17 @@
 - **Agents can no longer write Claude Code commands, agents or skills, or
   `.gortex.yaml`.** Agent sessions are refused writes under `.claude/commands/`,
   `.claude/agents/` and `.claude/skills/` at a repository, checkout or package
-  root, and to `.gortex.yaml` in any directory. `generate_skill` therefore
-  cannot write its default `.claude/skills/<name>/` destination for an agent:
-  pass an `output_dir` elsewhere and move the result into place yourself.
-  When an agent needs one of these changed, it is told to ask you or to
-  use your editor's own file tool, which asks you. The operator channel (the
-  CLI) is unchanged.
+  root, and to `.gortex.yaml` in any directory. When an agent needs one of
+  these changed, it is told to ask you or to use your editor's own file tool,
+  which asks you. The operator channel (the CLI) is unchanged.
+- **Agent-generated skills are staged, not installed.** For an agent session,
+  `generate_skill` now writes to `.gortex/generated-skills/<name>/` (not
+  indexed, git-ignored) instead of `.claude/skills/<name>/`, and its result
+  says the skill is not active and gives the exact command to move it into
+  `.claude/skills/<name>/` once you have reviewed it. An explicit `output_dir`
+  under `.claude/skills/` is refused for an agent. From the CLI, skills are
+  still written to `.claude/skills/<name>/`. See
+  [docs/skills.md](skills.md#bundling-a-directory-as-a-skill-generate_skill).
 - **More editor and agent configs are refused for agents:**
   `.vscode/settings.json`, `.cursor/environment.json`, `.devcontainer.json` and
   `.devcontainer/[<name>/]devcontainer.json`, `.zed/tasks.json`,

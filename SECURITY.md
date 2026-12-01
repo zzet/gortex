@@ -137,8 +137,9 @@ presence of one:
   instructs agents is not writable from the agent channel:**
   `.claude/settings.json`, `.claude/settings.local.json`, anything under
   `.claude/hooks/`, `.claude/commands/`, `.claude/agents/` or
-  `.claude/skills/` (so `generate_skill` cannot write its default
-  `.claude/skills/<name>/` destination for an agent), `.mcp.json`,
+  `.claude/skills/` (for an agent, `generate_skill` stages its skill in
+  `.gortex/generated-skills/<name>/` instead, for you to review and move into
+  place), `.mcp.json`,
   `.cursor/mcp.json`, `.cursor/hooks.json`, `.cursor/environment.json`,
   `.vscode/tasks.json`, `.vscode/mcp.json`, `.vscode/settings.json`,
   `.devcontainer.json`, `.devcontainer/devcontainer.json` (and

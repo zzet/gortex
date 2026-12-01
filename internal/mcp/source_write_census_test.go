@@ -34,6 +34,7 @@ var nonSourceWriters = map[string]string{
 	"symbolPageStorage.close":     "symbol page spill directory",
 	"symbolPageStorage.spill":     "symbol page spill directory",
 	"Server.writeOutputFile":      "tool output files; callers check each target with guardAgentOutputFile, and the writer re-checks it",
+	"stagedSkillDelivery.prepare": "Gortex's own state directory and its git-ignore file for staged skills",
 	"queryLogger.append":          "daemon query log",
 	"queryLogger.rotateLocked":    "daemon query log rotation",
 	"Server.writeMoveFile":        "parent directory of an admitted move target",
