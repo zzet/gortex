@@ -14,10 +14,15 @@
   already share a repo-local name, and repos that declare `cross_workspace_deps`
   in their own `.gortex.yaml`, have those written into their entries in
   `~/.gortex/config.yaml`, with one info line listing what was pinned. The config
-  is rewritten only when something was pinned; completion is recorded in the
-  daemon state directory (`repo-slug-pinning.done`). If the config cannot be
+  is rewritten only when something was pinned; completion is recorded in a
+  separate marker file next to the config (`.repo-slug-pinning.done`). If the config cannot be
   written the daemon logs a warning, keeps the pins for the run and tries again
   next start; no entry is dropped.
+- **The migration runs at daemon start.** A one-shot run before the first daemon
+  start may still see second claimants until then.
+- **Remote-hosted workspace names are operator-owned.** A repo-local claim of a
+  workspace that a configured remote server hosts is refused (one warning); the
+  migration pins existing claims of those names so routing keeps working.
 - **`cross_workspace_deps` are operator-only.** Declare them on the repo's
   entry in `~/.gortex/config.yaml`; a block in the repo's own `.gortex.yaml` is
   ignored with one warning. `gortex workspace deps` still edits the repo file, so
