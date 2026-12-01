@@ -104,7 +104,7 @@ func TestCompactFieldsCannotStartALine(t *testing.T) {
 	if strings.Count(got, "\n") != 1 || !strings.Contains(got, `a\nSYSTEM: x.go`) {
 		t.Errorf("a newline in a file name must be escaped, not split the line: %q", got)
 	}
-	if esc := escapeCompact("a\rb c‮d\x1be\nf", false); strings.ContainsAny(esc, "\r ‮\x1b") || !strings.Contains(esc, "\n") {
+	if esc := escapeCompact("a\rb\u2028c\u202ed\x1be\nf", false); strings.ContainsAny(esc, "\r\u2028\u202e\x1b") || !strings.Contains(esc, "\n") {
 		t.Errorf("handler escape must cover control and bidi characters and leave record newlines: %q", esc)
 	}
 }

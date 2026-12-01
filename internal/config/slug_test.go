@@ -83,7 +83,7 @@ func TestRepoLocalCrossWorkspaceDepsAreOperatorOnly(t *testing.T) {
 }
 
 func TestValidSlugRejectsInvisibleAndDotNames(t *testing.T) {
-	for _, bad := range []string{".", "..", "aㅤb", "ᅟ", "a⠀b", "a​b", "ㅤ", "a️b"} {
+	for _, bad := range []string{".", "..", "a\u3164b", "\u115f", "a\u2800b", "a\u200bb", "\u3164", "a\ufe0fb"} {
 		assert.False(t, ValidSlug(bad), "%q", bad)
 	}
 	assert.True(t, ValidSlug("a.b"))

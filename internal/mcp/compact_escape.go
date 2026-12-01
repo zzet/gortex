@@ -31,7 +31,7 @@ func compactField(s string) string {
 
 func compactEscapable(r rune, newlines bool) bool {
 	switch r {
-	case '\n', '\r', ' ', ' ':
+	case '\n', '\r', '\u2028', '\u2029':
 		return newlines || r != '\n'
 	case '\t':
 		return false
