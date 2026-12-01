@@ -134,6 +134,12 @@ type Server struct {
 	sharedIdentity   sharedServerIdentity
 	editAckMode      config.EditAckMode
 	editAckConfigErr error
+
+	// operatorRedactConfigSecrets / operatorReviewAllowPublic carry the
+	// operator's mcp.redact_config_secrets and review.post.allow_public.
+	operatorRedactConfigSecrets *bool
+	operatorReviewAllowPublic   bool
+
 	// editOperations covers actual source-edit handler completions across this
 	// Server's sessions/views, including handlers that outlive their caller.
 	// Native filesystem stimuli remain harness-owned, not inferred from events.
@@ -174,6 +180,13 @@ type Server struct {
 	// second call for the same path would start a duplicate full index:
 	// TrackRepoCtx's already-tracked check only sees repos that finished.
 	trackInFlight sync.Map
+	// broadGuardRoots caches, per resolved guard root, whether it is the
+	// filesystem root, a drive root or the home directory (bool); see
+	// isBroadGuardRoot.
+	broadGuardRoots sync.Map
+	// droppedGuardRoots remembers the tracked roots already logged as
+	// dropped by guardRepoRootSet, so each is logged once.
+	droppedGuardRoots sync.Map
 	// scopeWorkspace / scopeProject default-scope every query at this
 	// server instance to a single (workspace, project) tuple. Set by
 	// `gortex server --workspace <slug> [--scope-project <slug>]`.
@@ -1519,6 +1532,13 @@ type MultiRepoOptions struct {
 	// ScopeIntentDefaults overrides the default-on intent scoping flag
 	// from `.gortex.yaml::scope.intent_defaults`.
 	ScopeIntentDefaults *bool
+	// RedactConfigSecrets is the operator's mcp.redact_config_secrets. Nil
+	// keeps the default (redaction on). A repository's own .gortex.yaml
+	// cannot change it.
+	RedactConfigSecrets *bool
+	// ReviewAllowPublic is the operator's review.post.allow_public. A
+	// repository's own .gortex.yaml cannot change it.
+	ReviewAllowPublic bool
 }
 
 // serverInstructions is the server-level `instructions` field returned
@@ -1987,6 +2007,8 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 		s.activeProject = o.ActiveProject
 		s.scopeWorkspace = o.ScopeWorkspace
 		s.scopeProject = o.ScopeProject
+		s.operatorRedactConfigSecrets = o.RedactConfigSecrets
+		s.operatorReviewAllowPublic = o.ReviewAllowPublic
 		if o.ScopeIntentDefaults != nil {
 			s.scopeIntentDefaults = *o.ScopeIntentDefaults
 		}

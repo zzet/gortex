@@ -392,7 +392,7 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 			// present, otherwise the on-disk file. Missing files
 			// are treated as empty (the edit's new content seeds
 			// a fresh file).
-			pre, hadPre := contentForSim(current, fe.absPath, fe.overlayPath)
+			pre, hadPre := s.contentForSim(ctx, current, fe.absPath, fe.overlayPath)
 
 			if fe.deleted {
 				current[filepath.Clean(fe.overlayPath)] = daemon.OverlayFile{
@@ -956,6 +956,15 @@ func (s *Server) groupEditByFileCtx(ctx context.Context, edit lsp.WorkspaceEdit)
 		if err != nil {
 			return err
 		}
+		// The pre-edit content is read from abs, and keep:true promotes the
+		// result into the session overlay. A caller-supplied absolute path
+		// outside every indexed root, or an indexed file since replaced by an
+		// outward link, is refused before any of its bytes are read.
+		if abs != "" {
+			if err := s.guardSymlinkWithinRepo(ctx, abs); err != nil {
+				return err
+			}
+		}
 		key := abs
 		if key == "" {
 			key = path
@@ -1015,7 +1024,7 @@ func normaliseEditURI(raw string) string {
 // inherit_overlay) wins; otherwise we read from disk. Deleted-overlay
 // markers fall through as ("", false) so the caller treats them as
 // the file being absent.
-func contentForSim(current map[string]daemon.OverlayFile, absPath, overlayPath string) (string, bool) {
+func (s *Server) contentForSim(ctx context.Context, current map[string]daemon.OverlayFile, absPath, overlayPath string) (string, bool) {
 	key := filepath.Clean(overlayPath)
 	if cur, ok := current[key]; ok {
 		if cur.Deleted {
@@ -1024,7 +1033,7 @@ func contentForSim(current map[string]daemon.OverlayFile, absPath, overlayPath s
 		return cur.Content, true
 	}
 	if absPath != "" {
-		if b, err := readSimFile(absPath); err == nil {
+		if b, err := s.readSimFile(ctx, absPath); err == nil {
 			return b, true
 		}
 	}
@@ -1186,7 +1195,7 @@ func (s *Server) simulateDiagnosticsAtStep(ctx context.Context, sim *simulation,
 			continue
 		}
 		// Read the on-disk authoritative content so we can restore.
-		original, readErr := readSimFile(absPath)
+		original, readErr := s.readSimFile(ctx, absPath)
 		if readErr != nil {
 			// File may not exist on disk yet (new file via overlay).
 			// Treat the LSP server as having "" as the prior state;

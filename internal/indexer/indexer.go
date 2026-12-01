@@ -5879,7 +5879,7 @@ func (idx *Indexer) StructuralSymbols(filePath string) ([]*graph.Node, bool) {
 	// must parse under the same slash-separated key the index pass stamps.
 	relPath := idx.relKey(absPath)
 
-	src, err := os.ReadFile(absPath)
+	src, err := readFileWithinRoot(idx.rootPath, absPath)
 	if err != nil {
 		return nil, false
 	}
@@ -7376,6 +7376,17 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// keys when deletion detection intersects the two below.
 		scopeRels[idx.relKey(absPath)] = true
 
+		// A file, or a directory above it, replaced by a link out of the
+		// repository after indexing is gone as far as the repository is
+		// concerned: never read through it, and let deletion detection
+		// purge its rows like a removed path's.
+		if pathEscapesRoot(absPath, absRoot) {
+			if mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
+				forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
+			}
+			continue
+		}
+
 		info, statErr := os.Stat(absPath)
 		if statErr != nil {
 			// A path that no longer exists is not an error: it may be
@@ -7548,8 +7559,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				idx.contentProof.probe(absPath, statErr == nil && !info.IsDir(), true)
 			}
 			if statErr == nil {
-				// Present-but-excluded must be purged (same as full-tree reconciliation).
-				if idx.shouldExclude(absPath, absRoot, false) {
+				// Present-but-excluded must be purged (same as full-tree
+				// reconciliation), and so must a file now reached through a
+				// link out of the repository.
+				if idx.shouldExclude(absPath, absRoot, false) || pathEscapesRoot(absPath, absRoot) {
 					deletedFiles = append(deletedFiles, relPath)
 				}
 				continue
@@ -10678,7 +10691,7 @@ func (idx *Indexer) changedSinceMtimesCensus(root string) (
 		absPath := filepath.Join(absRoot, filepath.FromSlash(rel))
 		_, statErr := os.Stat(absPath)
 		switch {
-		case statErr == nil && idx.shouldExclude(absPath, absRoot, false):
+		case statErr == nil && (idx.shouldExclude(absPath, absRoot, false) || pathEscapesRoot(absPath, absRoot)):
 			deleted = append(deleted, rel)
 		case errors.Is(statErr, os.ErrNotExist):
 			deleted = append(deleted, rel)

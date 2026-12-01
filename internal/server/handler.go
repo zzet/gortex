@@ -281,6 +281,12 @@ func requestViewCWD(r *http.Request) string {
 	if cwd := strings.TrimSpace(r.Header.Get("X-Gortex-Cwd")); cwd != "" {
 		return cwd
 	}
+	// A browser loading the URL from another site (an <img>, a link) can set
+	// the query but not the header; it must not name a path to discover.
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "cross-site", "same-site":
+		return ""
+	}
 	return strings.TrimSpace(r.URL.Query().Get("cwd"))
 }
 

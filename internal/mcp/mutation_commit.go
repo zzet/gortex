@@ -897,6 +897,12 @@ func (s *Server) commitFileMutation(
 		ops := s.batchDurability()
 		switch operation.kind {
 		case batchForwardWrite:
+			// Planning confined this path; re-check at the write so a link
+			// swapped in between cannot carry the forward write outside. A
+			// refusal here is a failed write the batch already rolls back.
+			if err := s.guardMutationWithinRepo(ctx, absPath, false); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			writer := ops.writeFile
 			if s.batchWriteOverride != nil {
 				writer = s.batchWriteOverride
@@ -910,8 +916,17 @@ func (s *Server) commitFileMutation(
 			}
 			return nil, s.removeAcknowledgedBatchFile(ctx, remover, absPath)
 		case batchRestoreWrite:
+			// Rollback must not write through a directory swapped for an
+			// outward link mid-batch either; a refused restore is reported
+			// and the path left as it is.
+			if err := s.guardMutationWithinRepo(ctx, absPath, false); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			return nil, ops.writeFile(absPath, data, perm)
 		case batchRestoreRemove:
+			if err := s.guardMutationWithinRepo(ctx, absPath, true); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			return nil, ops.removeFile(absPath)
 		default:
 			return nil, fmt.Errorf("%w: invalid batch source operation", errMutationNotApplied)
@@ -931,6 +946,11 @@ func (s *Server) commitFileMutation(
 	}
 	if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
 		err := fmt.Errorf("%w: source path is not held for mutation", errMutationNotApplied)
+		record.markNotApplied(err)
+		return record, err
+	}
+	if err := s.guardMutationWithinRepo(ctx, absPath, remove); err != nil {
+		err = fmt.Errorf("%w: %w", errMutationNotApplied, err)
 		record.markNotApplied(err)
 		return record, err
 	}

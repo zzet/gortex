@@ -167,6 +167,8 @@ func TestBootstrapGateRefusesDirectFailedFamilyPrimary(t *testing.T) {
 	require.Equal(t, before, after)
 	require.Empty(t, f.mi.AllMetadata())
 	unrelated := t.TempDir()
+	// An agent session may track only a git repository root.
+	guidanceGit(t, unrelated, "init", "-q")
 	require.NoError(t, os.WriteFile(filepath.Join(unrelated, "other.go"), []byte("package other\nfunc Other() {}\n"), 0o600))
 	frame, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": map[string]any{"name": "workspace_admin", "arguments": map[string]any{"operation": "track", "arguments": map[string]any{"path": unrelated}}}})
 	require.NoError(t, err)
@@ -207,6 +209,8 @@ func TestBootstrapGateRefusesFamilyMemberTrack(t *testing.T) {
 	require.Equal(t, before, after)
 	require.Len(t, f.mi.AllMetadata(), count)
 	unrelated := t.TempDir()
+	// An agent session may track only a git repository root.
+	guidanceGit(t, unrelated, "init", "-q")
 	require.NoError(t, os.WriteFile(filepath.Join(unrelated, "other.go"), []byte("package other\nfunc Other() {}\n"), 0o600))
 	frame, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": map[string]any{"name": "workspace_admin", "arguments": map[string]any{"operation": "track", "arguments": map[string]any{"path": unrelated}}}})
 	require.NoError(t, err)

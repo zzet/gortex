@@ -24,6 +24,52 @@ Such a session has no single workspace slug, so `_meta.scope_applied` reports `r
 
 A directory that neither lies inside nor contains a tracked repo still fails closed with the structured `repo_not_tracked` error — tracking the parent of your repos is not required, and doing so would index every child a second time. The error preserves the attempted path and points to `gortex repos` to list tracked repositories. Reconnect MCP with its working directory inside the intended repository, or track the current directory if it is a new repository. Tool-level `path` or `repo` arguments do not change this session admission check. A configured repo that warmup has not registered yet after a daemon start is not "untracked": its sessions get `repo_loading` (retryable) until it is ready, then work in place without reconnecting — see [Startup states](mcp.md#startup-states). Over the HTTP surface (`gortex daemon start --http-addr ...`) the `/v1/graph` route accepts `?project=` and `?repo=` to narrow the dump, so a typo'd value returns an empty result for that request instead of bringing the whole index up empty.
 
+## Roots that cannot be tracked
+
+A tracked root is also the file-access boundary for every path-taking tool (see
+[SECURITY.md](../SECURITY.md#file-system-access)), so some roots are refused.
+
+> **Changed in this release:** tracking an ancestor of your home directory
+> (`/home`, `/Users`, `C:\Users`) is now refused unless it is a git
+> repository root, like `$HOME` itself already was. If a daemon start or a
+> `gortex track` reports this, run `gortex track --force <path>`, or add
+> `allow_broad_root: true` to that entry under `repos:` in the global config
+> and run `gortex daemon reload`.
+
+- **Operator channels** (`gortex track`, the control socket): the filesystem
+  root, a Windows drive root, your home directory, and an ancestor of it that
+  is not a git repository root. Each spans every project and dotfile under
+  home. A workspace that is a git repository and has `HOME` inside it (a
+  devcontainer or CI checkout) is allowed. Spellings are compared by
+  filesystem identity too, so a symlink, macOS firmlink or bind mount of one
+  of these roots is refused the same way. `gortex track --force <path>`
+  tracks it anyway and records `allow_broad_root: true` on the entry, which
+  later daemon starts honour. No other directory is refused here. The same
+  rule stops `gortex init` (override: `--force`, which records the same
+  `allow_broad_root` opt-in) and the embedded
+  `gortex mcp` index from starting in such a directory, and keeps a session
+  opened there from binding to the repositories below it.
+- **Agent sessions** (`track_repository` /
+  `workspace_admin(operation:"track")` over MCP): only the root of a real git
+  work tree, and never the filesystem or a drive root or your home directory.
+  Also refused: any ancestor of home (repository or not), a hidden directory
+  under home such as `~/.config` or `~/.ssh` (or anything inside one, except a
+  registered linked worktree of an ordinary repository, which is where agent
+  tools such as Cursor and Codex keep theirs), and a system or tool tree such
+  as `/etc`, `/usr/bin`, `/var/lib`, `/opt/homebrew` or
+  `/home/linuxbrew/.linuxbrew`. A path in a non-hidden
+  part of home — `/root/project` in a container, a Silverblue
+  `/var/home/<user>` — or under the OS temp directory is not a system tree,
+  and neither are `/usr/src`, `/usr/local/src`, `/var/www` or `/opt/<app>`.
+  The git work tree containing the session's own working directory is exempt
+  from the ancestor, hidden and system rules, so an agent started inside
+  `~/.config/nvim` or in a devcontainer workspace that contains `HOME` can
+  track it. That directory is the one the client reports for the session —
+  the stdio proxy stamps its host process's current directory on each call —
+  so it follows where the agent was launched, not a tool argument. Re-tracking a root that is already tracked or configured is
+  exempt the same way. `force` is refused. The refusal names the
+  `gortex track <path>` command to run from a terminal.
+
 ## Tracking and temporary outages
 
 The daemon never untracks a repository on its own. A failed Git family inventory

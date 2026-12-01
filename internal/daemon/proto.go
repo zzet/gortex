@@ -268,6 +268,11 @@ type TrackParams struct {
 	// to be registered as an independent instance (the `--as-worktree`
 	// flag) rather than coalescing into the canonical checkout.
 	AsWorktree bool `json:"as_worktree,omitempty"`
+	// Force tracks a root the safety guard refuses (the filesystem or a
+	// drive root, the home directory, a non-repository ancestor of it) and
+	// records allow_broad_root on the persisted entry — the `--force` flag.
+	// The control socket is an operator channel; agent sessions never reach it.
+	Force bool `json:"force,omitempty"`
 }
 
 // UntrackParams is the payload for ControlUntrack.
