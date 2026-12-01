@@ -653,10 +653,15 @@ func decodeSCIPProtobuf(data []byte) (*SCIPIndex, error) {
 	// Minimal protobuf wire format decoder for SCIP Index message.
 	// SCIP Index has: field 1 = Metadata, field 2 = Document[], field 3 = ExternalSymbol[]
 	//
-	// Document has: field 4 = relative_path, field 2 = Occurrence[], field 3 = SymbolInformation[]
+	// Document has: field 1 = relative_path, field 2 = Occurrence[], field 3 = SymbolInformation[]
+	// (field 4 is the document's language, not its path)
 	// Occurrence has: field 1 = range (repeated int32), field 2 = symbol (string), field 3 = symbol_roles (int32)
 	// SymbolInformation has: field 1 = symbol (string), field 3 = documentation (repeated string), field 4 = Relationship[]
-	// Relationship has: field 1 = symbol (string), field 2 = is_implementation (bool)
+	// Relationship has: field 1 = symbol (string), field 2 = is_reference (bool),
+	// field 3 = is_implementation (bool), field 4 = is_type_definition (bool)
+	//
+	// These numbers are the published schema's (scip.proto in
+	// github.com/sourcegraph/scip); wire_format_test.go pins them.
 
 	index := &SCIPIndex{}
 
@@ -713,7 +718,7 @@ func decodeSCIPDocument(data []byte) (*SCIPDocument, error) {
 		}
 
 		switch fieldNum {
-		case 4: // relative_path (string)
+		case 1: // relative_path (string)
 			s, err := reader.readString(wireType)
 			if err != nil {
 				return nil, err
@@ -863,18 +868,18 @@ func decodeSCIPRelationship(data []byte) (*SCIPRelationship, error) {
 				return nil, err
 			}
 			rel.Symbol = s
-		case 2: // is_implementation (bool)
-			v, err := reader.readVarint()
-			if err != nil {
-				return nil, err
-			}
-			rel.IsImplementation = v != 0
-		case 3: // is_reference (bool)
+		case 2: // is_reference (bool)
 			v, err := reader.readVarint()
 			if err != nil {
 				return nil, err
 			}
 			rel.IsReference = v != 0
+		case 3: // is_implementation (bool)
+			v, err := reader.readVarint()
+			if err != nil {
+				return nil, err
+			}
+			rel.IsImplementation = v != 0
 		case 4: // is_type_definition (bool)
 			v, err := reader.readVarint()
 			if err != nil {
