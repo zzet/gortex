@@ -555,10 +555,12 @@ func (s *Server) guardResolvedPathWithinRepo(ctx context.Context, requestedPath,
 func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []string, known bool, requestedPath, resolvedPath string) error {
 	if !known {
 		// No repository is tracked yet (a fresh install, the startup
-		// window before configured repositories register). The operator
-		// channel has nothing to be confined to; an agent session gets no
-		// file access until a repository is tracked.
-		if !s.confineCallerPaths(ctx) {
+		// window before configured repositories register, an embedded
+		// server with nothing to index). The operator channel has nothing
+		// to be confined to; an agent session gets no file access until a
+		// repository is tracked. A server with no repository registry at
+		// all serves no repository files and has nothing to confine to.
+		if !s.confineCallerPaths(ctx) || (s.multiIndexer == nil && s.indexer == nil) {
 			return nil
 		}
 		return fmt.Errorf("%w: %q cannot be checked against an indexed repository root: no repository is tracked yet", errPathEscape, requestedPath)

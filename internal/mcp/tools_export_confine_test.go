@@ -77,7 +77,8 @@ func TestExportGraph_ConfinesAgentOutputPaths(t *testing.T) {
 // fresh install, the startup window) an agent session's paths are refused
 // rather than unconfined; the operator channel proceeds.
 func TestConfinementFailsClosedWithoutRoots(t *testing.T) {
-	srv := &Server{}
+	srv, mi := newWorktreeMCPServer(t)
+	require.Empty(t, mi.AllMetadata(), "the fixture tracks no repository")
 	path := filepath.Join(t.TempDir(), "file.go")
 	require.ErrorIs(t, srv.guardSymlinkWithinRepo(context.Background(), path), errPathEscape)
 	require.ErrorIs(t, srv.guardSymlinkWithinRepo(WithSessionCWD(context.Background(), t.TempDir()), path), errPathEscape)
