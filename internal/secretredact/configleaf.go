@@ -258,22 +258,26 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 			if e == nil {
 				break
 			}
-			hasKey := strings.Contains(e[2], ":")
-			raw := strings.TrimSpace(e[3])
-			if !data && (hasKey || structuredValue(raw)) {
-				// Inside a credential key's value only schema structural
-				// keys keep their values (a JSON Schema / OpenAPI property
-				// definition); an object's other scalar entries, at any
-				// depth, are withheld.
-				key := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(e[2]), "- ")), ":"))
-				switch {
-				case structuredValue(raw):
-					red, n := redactAssignments(raw, false, false, 1, true)
-					lines[j] = e[1] + e[2] + red
+			if !data {
+				// Inside a credential key's value every pair on the line is
+				// checked (redactAssignments in structure mode): schema
+				// structural keys ($ref and x-* included) keep their values,
+				// every other scalar entry is withheld, and nested objects
+				// get the same rule. A key whose value is on the next line
+				// leaves that line to the scalar check below.
+				body := strings.TrimLeft(line, " \t")
+				marker := ""
+				if strings.HasPrefix(body, "- ") {
+					marker, body = "- ", body[2:]
+				}
+				if anyKeyAssignPattern.MatchString(body) || structuredValue(body) {
+					red, n := redactAssignments(body, false, false, 1, true)
+					lines[j] = lineIndent + marker + red
 					hits += n
 					continue
-				case !hasKey || schemaStructuralKey(key):
-					continue
+				}
+				if strings.Contains(e[2], ":") {
+					continue // a key whose value is on the following lines
 				}
 			}
 			value := strings.TrimSpace(e[3])

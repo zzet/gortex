@@ -42,7 +42,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		"deploy/secret.yaml":   "apiVersion: v1\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZTEyMw==\nstringData:\n  conn: postgres://u:UrlPassValue123@db/x\n",
 		"config/multi.yaml":    "password: |\n  BlockSecretValue1\napi_key:\n  NextLineSecret1\napi_token:\n  - ListSecretValue1\napi_keys:\n  - PluralKeyValue1\nsecrets:\n  - PluralSecretValue1\nname: plain\n",
 		"conf.json":            "{\n  \"client_secret\":\n    \"JsonNextLineSecret77\",\n  \"password\": {\"value\": \"SecretInObject1\"},\n  \"token\": {\"default\": \"SecretDefault1\"},\n  \"name\": \"x\"\n}\n",
-		"api/openapi.json":     "{\n  \"components\": {\n    \"schemas\": {\n      \"Login\": {\n        \"properties\": {\n          \"password\": {\"type\": \"string\", \"format\": \"password\"},\n          \"token\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  }\n}\n",
+		"api/openapi.json":     "{\n  \"components\": {\n    \"schemas\": {\n      \"Login\": {\n        \"properties\": {\n          \"password\": {\"type\": \"string\", \"format\": \"password\"},\n          \"token\": {\n            \"type\": \"string\",\n            \"$ref\": \"#/components/schemas/Token\"\n          }\n        }\n      }\n    }\n  }\n}\n",
 	}
 	for p, c := range files {
 		abs := filepath.Join(dir, p)
@@ -146,6 +146,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	schema := call("read_file", map[string]any{"path": "api/openapi.json"})
 	require.Contains(t, schema, `\"password\": {\"type\": \"string\", \"format\": \"password\"}`, schema)
 	require.NotContains(t, schema, "«redacted»", schema)
+	require.Contains(t, schema, `#/components/schemas/Token`, schema)
 	// Values spanning lines (a block scalar, a value on the line after its
 	// key, a list under a credential key) are withheld by file reads, and
 	// text search must not serve or confirm them either.

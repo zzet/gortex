@@ -457,7 +457,10 @@ func redactAssignments(body string, code, env bool, depth int, under bool) (stri
 					return m
 				}
 			}
-			if value == Placeholder {
+			// An obvious non-secret (a placeholder, a reference such as
+			// `key: password` naming a Secret's key) is left as everywhere
+			// else in the redactor.
+			if value == Placeholder || IsNonSecretValue(strings.TrimSpace(value)) {
 				return m
 			}
 			hits++

@@ -279,3 +279,22 @@ func TestConfigLeafWithholdsValuesInsideCredentialObjects(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigLeafChecksEveryPairInsideCredentialBlocks: in a multi-line block
+// under a credential key, a line whose first key is structural still has its
+// other pairs checked, a scalar on the line after a structural key is
+// withheld unless it opens an object or list, and a $ref stays readable.
+func TestConfigLeafChecksEveryPairInsideCredentialBlocks(t *testing.T) {
+	body := "{\n  \"token\": {\n    \"type\": \"bearer\", \"value\": \"PairSecret1\",\n    \"minLength\": 8, \"default\": \"PairSecret2\",\n    \"properties\":\n      \"PairSecret3\",\n    \"items\":\n      {\"$ref\": \"#/components/schemas/Key\"},\n    \"$ref\": \"#/components/schemas/Token\"\n  }\n}\n"
+	out, _ := ConfigLeaf("conf.json", body)
+	for _, secret := range []string{"PairSecret1", "PairSecret2", "PairSecret3"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("%s served from a credential block:\n%s", secret, out)
+		}
+	}
+	for _, kept := range []string{`"type": "bearer"`, `"minLength": 8`, `"$ref": "#/components/schemas/Token"`, `"$ref": "#/components/schemas/Key"`} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("structural entry %q was withheld:\n%s", kept, out)
+		}
+	}
+}
