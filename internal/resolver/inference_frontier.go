@@ -27,6 +27,8 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 	if len(ids) == 0 {
 		return 0
 	}
+	// Guesses an earlier version made where the guess no longer runs.
+	r.dropGuessesAtFrontier(ids)
 	repos := implementationInferenceRepos(r.graph, frontier, frontier)
 	if len(repos) == 0 {
 		return 0
@@ -91,7 +93,7 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 	}
 	sort.Strings(ownerIDs)
 	types := r.frontierMemberMethodSets(ownerIDs, repoSet, func(owner *graph.Node) bool {
-		return len(ifacesByRepo[owner.RepoPrefix]) > 0
+		return len(ifacesByRepo[owner.RepoPrefix]) > 0 && implementsByMethodSet(owner)
 	})
 	if len(types) == 0 {
 		return 0

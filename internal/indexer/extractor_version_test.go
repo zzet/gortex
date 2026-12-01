@@ -215,6 +215,19 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"csharp": 10})); !reflect.DeepEqual(got, []string{"csharp"}) {
 			t.Errorf("stored pre-params C# version = %v, want [csharp]", got)
 		}
+		// A store resolved while the method-set guess still ran for C#, PHP,
+		// Rust and VB.NET holds guessed implements edges that no content
+		// change removes; its files in those languages must re-extract. A
+		// previous release's snapshot has no vbnet key at all, because .vb
+		// had no salt then.
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{
+			"csharp": 24, "php": 2, "rust": 1,
+		}, "vbnet")); !reflect.DeepEqual(got, []string{"csharp", "php", "rust", "vbnet"}) {
+			t.Errorf("stored pre-declared-implements versions = %v, want csharp, php, rust, vbnet", got)
+		}
+		if got := ExtractorLangForFile("Module1.vb"); got != "vbnet" {
+			t.Errorf("ExtractorLangForFile(.vb) = %q, want vbnet", got)
+		}
 		// The Julia tree-sitter extractor shipped `.jl` into the salt map
 		// for the first time, so a previous release's snapshot has no julia
 		// key at all — the shape that must still restage.
@@ -245,7 +258,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
-		for path, want := range map[string]string{"model.js": policySalt + "|javascript@4", "model.ts": policySalt + "|typescript@5"} {
+		for path, want := range map[string]string{"model.js": policySalt + "|javascript@4", "model.ts": policySalt + "|typescript@6"} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
@@ -255,13 +268,19 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@24"
+			want := policySalt + "|csharp@26"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@2"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@3"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@2"; got != want {
+			t.Errorf("Rust extractor salt = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
+			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@2"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
