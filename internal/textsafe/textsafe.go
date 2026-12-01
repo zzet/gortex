@@ -6,6 +6,7 @@
 package textsafe
 
 import (
+	"runtime"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -104,18 +105,62 @@ func ShellWords(parts ...string) (string, bool) {
 	return strings.Join(out, " "), true
 }
 
-// ShellArg is ShellQuote for a command hint: the real value, quoted, or the
-// placeholder when the value cannot be quoted safely.
+// ShellArg is ShellQuote for a command hint the user runs in their own shell:
+// the real value, quoted for that shell, or the placeholder when the value
+// cannot be quoted safely. On Windows the hint is quoted for cmd.exe and
+// PowerShell (see windowsShellArg); elsewhere it is a POSIX word.
 func ShellArg(raw, placeholder string) string {
+	return shellArgFor(raw, placeholder, runtime.GOOS == "windows")
+}
+
+// shellArgFor is ShellArg with the quoting style chosen explicitly.
+func shellArgFor(raw, placeholder string, windows bool) string {
 	if len(raw) > 512 || strings.Contains(raw, "`") {
 		// Too long to show, or it would end the Markdown code span the hint
 		// sits in: no command is suggested for it.
+		return placeholder
+	}
+	if windows {
+		if q, ok := windowsShellArg(raw); ok {
+			return q
+		}
 		return placeholder
 	}
 	if q, ok := ShellQuote(raw); ok {
 		return q
 	}
 	return placeholder
+}
+
+// windowsShellArg returns s as one word valid in both cmd.exe and PowerShell.
+// Single quotes are not quoting in cmd.exe, so a path made only of path-safe
+// characters (and a non-leading ~, as in 8.3 short names like RUNNER~1) stays bare and anything else (spaces, parentheses, ...) is wrapped
+// in double quotes. ok is false for an empty value and for one holding a
+// character that stays live inside double quotes in either shell: a double
+// quote, %, !, ^, a backtick, $, or any control or format character.
+func windowsShellArg(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	bare := true
+	for i, r := range s {
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return "", false
+		}
+		switch r {
+		case '"', '%', '!', '^', '`', '$':
+			return "", false
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', strings.ContainsRune(`\/:._-`, r), r == '~' && i > 0:
+		default:
+			bare = false
+		}
+	}
+	if bare && s[0] != '-' {
+		return s, true
+	}
+	return `"` + s + `"`, true
 }
 
 // Invisible reports characters that render as nothing (or as blanks) yet
