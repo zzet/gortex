@@ -20,7 +20,8 @@ func ValidSlug(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if r == utf8.RuneError || !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '.' || r == '_' || r == '-') {
+		plain := unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '.' || r == '_' || r == '-'
+		if r == utf8.RuneError || !plain {
 			return false
 		}
 	}

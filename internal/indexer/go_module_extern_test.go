@@ -110,8 +110,6 @@ func Caller() { library.Hello(); child.Nested() }
 					goMod := "module example.org/consumer\n\ngo 1.27.0\n\nrequire " + tc.module + " v1.0.0\nreplace " + tc.module + " => " + filepath.ToSlash(library) + "\n"
 					writeFile(t, filepath.Join(caller, "go.mod"), goMod)
 				}
-				if tc.declaration != "" {
-				}
 				repos := []config.RepoEntry{
 					{Path: caller, Name: "a", Workspace: "shared"},
 					{Path: library, Name: tc.prefix, Workspace: tc.workspace},
