@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -637,15 +638,15 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 
 				// Neither gorepo nor unnamed declares any npm package; scanning
 				// consumers for them must perform zero GetEdgeCandidates hydrations.
-				counting.candidateCalls = 0
+				counting.candidateCalls.Store(0)
 				assert.Empty(t, mi.npmConsumerFilesForRepo("gorepo"))
 				assert.Empty(t, mi.npmConsumerFilesForRepo("unnamed"))
-				assert.Zero(t, counting.candidateCalls, "non-provider repos must not hydrate workspace cross-repo JS/TS edges")
+				assert.Zero(t, counting.candidateCalls.Load(), "non-provider repos must not hydrate workspace cross-repo JS/TS edges")
 
 				// Provider repo DOES hydrate and find app/app.ts.
-				counting.candidateCalls = 0
+				counting.candidateCalls.Store(0)
 				assert.Equal(t, []string{"app/app.ts"}, mi.npmConsumerFilesForRepo("prov"))
-				assert.Positive(t, counting.candidateCalls)
+				assert.Positive(t, counting.candidateCalls.Load())
 			})
 		}
 	})
@@ -653,16 +654,17 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 
 type candidateCountingStore struct {
 	graph.Store
-	candidateCalls int
+	candidateCalls atomic.Int64
 }
 
 func (s *candidateCountingStore) GetEdgeCandidates(endpoints []graph.EdgeEndpoint, sites []graph.EdgeSite) graph.EdgeCandidateSet {
-	s.candidateCalls++
+	s.candidateCalls.Add(1)
 	return s.Store.GetEdgeCandidates(endpoints, sites)
 }
 
 type siteKindCountingStore struct {
 	graph.Store
+	mu            sync.Mutex
 	repoNodeScans int
 	importSites   int
 	callSites     int
@@ -670,11 +672,14 @@ type siteKindCountingStore struct {
 }
 
 func (s *siteKindCountingStore) RepoNodeIdentitiesSeq(repos []string, kinds ...graph.NodeKind) iter.Seq[graph.RepoNodeIdentity] {
+	s.mu.Lock()
 	s.repoNodeScans++
+	s.mu.Unlock()
 	return graph.RepoNodeIdentitiesSeq(s.Store, repos, kinds...)
 }
 
 func (s *siteKindCountingStore) GetEdgeCandidates(endpoints []graph.EdgeEndpoint, sites []graph.EdgeSite) graph.EdgeCandidateSet {
+	s.mu.Lock()
 	for _, site := range sites {
 		switch site.Kind {
 		case graph.EdgeImports:
@@ -684,7 +689,21 @@ func (s *siteKindCountingStore) GetEdgeCandidates(endpoints []graph.EdgeEndpoint
 			s.seenCallSites = append(s.seenCallSites, site)
 		}
 	}
+	s.mu.Unlock()
 	return s.Store.GetEdgeCandidates(endpoints, sites)
+}
+
+func (s *siteKindCountingStore) resetSites() {
+	s.mu.Lock()
+	s.importSites, s.callSites, s.seenCallSites = 0, 0, nil
+	s.mu.Unlock()
+}
+
+func (s *siteKindCountingStore) snapshot() (repoNodeScans, importSites, callSites int, seen []graph.EdgeSite) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen = append([]graph.EdgeSite(nil), s.seenCallSites...)
+	return s.repoNodeScans, s.importSites, s.callSites, seen
 }
 
 func TestNpmConsumerFilesForRepoSkipsCrossRepoCallScanForSoleProvider(t *testing.T) {
@@ -735,10 +754,11 @@ func TestNpmConsumerFilesForRepoSkipsCrossRepoCallScanForSoleProvider(t *testing
 				// so npmConsumerFilesForRepo("prov") must do ZERO EdgeImports & EdgeCalls hydrations.
 				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "prov", Path: prov, Workspace: "ws"})
 				require.NoError(t, err)
-				counting.importSites, counting.callSites, counting.seenCallSites = 0, 0, nil
+				counting.resetSites()
 				assert.Empty(t, mi.npmConsumerFilesForRepo("prov"))
-				assert.Zero(t, counting.importSites, "sole provider must not hydrate unrelated EdgeImports")
-				assert.Zero(t, counting.callSites, "sole provider must not hydrate unrelated EdgeCalls: %+v", counting.seenCallSites)
+				_, importSites, callSites, seenCallSites := counting.snapshot()
+				assert.Zero(t, importSites, "sole provider must not hydrate unrelated EdgeImports")
+				assert.Zero(t, callSites, "sole provider must not hydrate unrelated EdgeCalls: %+v", seenCallSites)
 
 				// Track app (already-resolved TS require consumer into sole provider prov): must be discovered.
 				_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Name: "app", Path: app, Workspace: "ws"})
@@ -865,8 +885,9 @@ func TestRestubTrackedNpmRepoIncomingSkipsCallsForMarkedTargets(t *testing.T) {
 		})
 		counting := &siteKindCountingStore{Store: g}
 		require.NoError(t, restubTrackedNpmRepoIncoming(counting, "prov"))
-		assert.Equal(t, 1, counting.repoNodeScans, "must perform exactly one RepoNodeIdentitiesSeq pass")
-		assert.Zero(t, counting.callSites, "Stage 2 must issue 0 EdgeCalls hydrations when target is marked by Stage 1 or non-JSTS")
+		repoNodeScans, _, callSites, _ := counting.snapshot()
+		assert.Equal(t, 1, repoNodeScans, "must perform exactly one RepoNodeIdentitiesSeq pass")
+		assert.Zero(t, callSites, "Stage 2 must issue 0 EdgeCalls hydrations when target is marked by Stage 1 or non-JSTS")
 
 		// Both ES-import and require calls into prov/index.ts::foo were restubbed; Go call untouched.
 		require.Equal(t, graph.UnresolvedMarker+"foo", g.GetOutEdges("app/main.ts::viaES")[0].To)
@@ -1232,19 +1253,19 @@ func TestImportEvidence_LocalRequireRenamedDestructuringAndMember(t *testing.T) 
 
 type npmConsumerScanCountingStore struct {
 	graph.Store
-	lightSeqCalls         int
-	unresolvedScanCalls   int
-	fileNodesByPathsCalls int
-	inEdgeIdentityCalls   int
+	lightSeqCalls         atomic.Int64
+	unresolvedScanCalls   atomic.Int64
+	fileNodesByPathsCalls atomic.Int64
+	inEdgeIdentityCalls   atomic.Int64
 }
 
 func (s *npmConsumerScanCountingStore) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
-	s.lightSeqCalls++
+	s.lightSeqCalls.Add(1)
 	return graph.EdgesLightSeq(s.Store, kinds...)
 }
 
 func (s *npmConsumerScanCountingStore) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
-	s.unresolvedScanCalls++
+	s.unresolvedScanCalls.Add(1)
 	return s.Store.EdgesWithUnresolvedTarget()
 }
 
@@ -1256,7 +1277,7 @@ func (s *npmConsumerScanCountingStore) BeginUnresolvedEdgeScan(ctx context.Conte
 }
 
 func (s *npmConsumerScanCountingStore) ReadUnresolvedEdgePage(ctx context.Context, scan graph.UnresolvedEdgeScan, afterID int64, limit int, byteBudget int) (graph.UnresolvedEdgePage, error) {
-	s.unresolvedScanCalls++
+	s.unresolvedScanCalls.Add(1)
 	if pager, ok := s.Store.(graph.UnresolvedEdgePager); ok {
 		return pager.ReadUnresolvedEdgePage(ctx, scan, afterID, limit, byteBudget)
 	}
@@ -1268,20 +1289,20 @@ func (s *npmConsumerScanCountingStore) ReadUnresolvedEdgePage(ctx context.Contex
 }
 
 func (s *npmConsumerScanCountingStore) GetFileNodesByPaths(paths []string) map[string][]*graph.Node {
-	s.fileNodesByPathsCalls++
+	s.fileNodesByPathsCalls.Add(1)
 	return s.Store.GetFileNodesByPaths(paths)
 }
 
 func (s *npmConsumerScanCountingStore) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]graph.EdgeIdentity {
-	s.inEdgeIdentityCalls++
+	s.inEdgeIdentityCalls.Add(1)
 	return graph.InEdgeIdentitiesByNodeIDs(s.Store, ids)
 }
 
 func (s *npmConsumerScanCountingStore) resetCounts() {
-	s.lightSeqCalls = 0
-	s.unresolvedScanCalls = 0
-	s.fileNodesByPathsCalls = 0
-	s.inEdgeIdentityCalls = 0
+	s.lightSeqCalls.Store(0)
+	s.unresolvedScanCalls.Store(0)
+	s.fileNodesByPathsCalls.Store(0)
+	s.inEdgeIdentityCalls.Store(0)
 }
 
 func TestNpmConsumerFilesForRepoNonProviderFastPaths(t *testing.T) {
@@ -1343,10 +1364,10 @@ func TestNpmConsumerFilesForRepoNonProviderFastPaths(t *testing.T) {
 				// (a) Non-provider Go repo exits immediately without EdgesLightSeq or ReadUnresolvedEdgePage.
 				counted.resetCounts()
 				require.Empty(t, mi.npmConsumerFilesForRepo("gorepo"))
-				require.Zero(t, counted.lightSeqCalls, "non-provider Go repo must skip EdgesLightSeq")
-				require.Zero(t, counted.unresolvedScanCalls, "non-provider Go repo must skip unresolved require scan")
-				require.Zero(t, counted.fileNodesByPathsCalls, "non-provider Go repo must skip barrel BFS")
-				require.Zero(t, counted.inEdgeIdentityCalls, "non-provider Go repo must skip barrel BFS")
+				require.Zero(t, counted.lightSeqCalls.Load(), "non-provider Go repo must skip EdgesLightSeq")
+				require.Zero(t, counted.unresolvedScanCalls.Load(), "non-provider Go repo must skip unresolved require scan")
+				require.Zero(t, counted.fileNodesByPathsCalls.Load(), "non-provider Go repo must skip barrel BFS")
+				require.Zero(t, counted.inEdgeIdentityCalls.Load(), "non-provider Go repo must skip barrel BFS")
 
 				// (b) Non-provider JS/TS repo with purely in-repo relative + directly-claimed require()
 				// (plus stub dep:: EdgeImports) skips foreign-repo barrel BFS even when foreign/barrel.js
@@ -1378,8 +1399,8 @@ func TestNpmConsumerFilesForRepoNonProviderFastPaths(t *testing.T) {
 				counted.resetCounts()
 				got := mi.npmConsumerFilesForRepo("inrepoTS")
 				require.Equal(t, []string{"inrepoTS/main.ts"}, got)
-				require.Zero(t, counted.fileNodesByPathsCalls, "purely in-repo/direct-claim TS repo must skip foreign barrel BFS")
-				require.Zero(t, counted.inEdgeIdentityCalls, "purely in-repo/direct-claim TS repo must skip foreign barrel BFS")
+				require.Zero(t, counted.fileNodesByPathsCalls.Load(), "purely in-repo/direct-claim TS repo must skip foreign barrel BFS")
+				require.Zero(t, counted.inEdgeIdentityCalls.Load(), "purely in-repo/direct-claim TS repo must skip foreign barrel BFS")
 
 				// Verify inrepoJS also resolves directly via TrackRepoCtx(prov) without breaking JS consumers.
 				var jsFound *graph.Edge

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"iter"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -223,6 +224,7 @@ func TestNpmRequireRecheckReadErrorDoesNotMarkDone(t *testing.T) {
 
 type npmBatchWarmCountingStore struct {
 	graph.Store
+	mu                 sync.Mutex
 	pointGetNodeIDs    []string
 	pointGetOutEdgeIDs []string
 	batchGetNodeCalls  int
@@ -230,30 +232,46 @@ type npmBatchWarmCountingStore struct {
 }
 
 func (s *npmBatchWarmCountingStore) GetNode(id string) *graph.Node {
+	s.mu.Lock()
 	s.pointGetNodeIDs = append(s.pointGetNodeIDs, id)
+	s.mu.Unlock()
 	return s.Store.GetNode(id)
 }
 
 func (s *npmBatchWarmCountingStore) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	s.mu.Lock()
 	s.batchGetNodeCalls++
+	s.mu.Unlock()
 	return s.Store.GetNodesByIDs(ids)
 }
 
 func (s *npmBatchWarmCountingStore) GetOutEdges(id string) []*graph.Edge {
+	s.mu.Lock()
 	s.pointGetOutEdgeIDs = append(s.pointGetOutEdgeIDs, id)
+	s.mu.Unlock()
 	return s.Store.GetOutEdges(id)
 }
 
 func (s *npmBatchWarmCountingStore) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	s.mu.Lock()
 	s.batchGetOutCalls++
+	s.mu.Unlock()
 	return s.Store.GetOutEdgesByNodeIDs(ids)
 }
 
 func (s *npmBatchWarmCountingStore) resetCounts() {
+	s.mu.Lock()
 	s.pointGetNodeIDs = nil
 	s.pointGetOutEdgeIDs = nil
 	s.batchGetNodeCalls = 0
 	s.batchGetOutCalls = 0
+	s.mu.Unlock()
+}
+
+func (s *npmBatchWarmCountingStore) snapshot() (pointNodes, pointOutEdges []string, batchNodes, batchOut int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.pointGetNodeIDs...), append([]string(nil), s.pointGetOutEdgeIDs...), s.batchGetNodeCalls, s.batchGetOutCalls
 }
 
 func TestTrackedNpmBatchWarmZeroPointReads(t *testing.T) {
@@ -300,17 +318,19 @@ func TestTrackedNpmBatchWarmZeroPointReads(t *testing.T) {
 				stats := &CrossRepoStats{ByRepo: map[string]int{}}
 				require.NoError(t, cr.resolveTrackedNpmImports(t.Context(), graph.EdgesLightSeq(base, graph.EdgeImports), stats))
 				require.Equal(t, 2, stats.Resolved)
-				require.Empty(t, counted.pointGetNodeIDs, "cold EdgeImports pass must make 0 point GetNode calls")
-				require.Empty(t, counted.pointGetOutEdgeIDs, "cold EdgeImports pass must make 0 point GetOutEdges calls")
-				require.Equal(t, 2, counted.batchGetNodeCalls, "cold stub symbol EdgeImports must run Batch 1 + Batch 2")
+				pointNodes, pointOutEdges, batchNodes, _ := counted.snapshot()
+				require.Empty(t, pointNodes, "cold EdgeImports pass must make 0 point GetNode calls")
+				require.Empty(t, pointOutEdges, "cold EdgeImports pass must make 0 point GetOutEdges calls")
+				require.Equal(t, 2, batchNodes, "cold stub symbol EdgeImports must run Batch 1 + Batch 2")
 
 				// Steady-state pass (already-resolved e.To) must run only Batch 1 (0 Batch 2, 0 point GetNode).
 				counted.resetCounts()
 				stats2 := &CrossRepoStats{ByRepo: map[string]int{}}
 				require.NoError(t, cr.resolveTrackedNpmImports(t.Context(), graph.EdgesLightSeq(base, graph.EdgeImports), stats2))
 				require.Zero(t, stats2.Resolved)
-				require.Empty(t, counted.pointGetNodeIDs, "steady-state EdgeImports pass must make 0 point GetNode calls")
-				require.Equal(t, 1, counted.batchGetNodeCalls, "steady-state resolved EdgeImports must skip Batch 2")
+				pointNodes, _, batchNodes, _ = counted.snapshot()
+				require.Empty(t, pointNodes, "steady-state EdgeImports pass must make 0 point GetNode calls")
+				require.Equal(t, 1, batchNodes, "steady-state resolved EdgeImports must skip Batch 2")
 			})
 		}
 	})
@@ -461,8 +481,9 @@ func TestTrackedNpmBatchWarmZeroPointReads(t *testing.T) {
 				mutated, err := cr1.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo1)
 				require.NoError(t, err)
 				require.False(t, mutated, "all valid require calls must stay resolved")
-				require.Empty(t, counted.pointGetNodeIDs, "phase 1 must issue 0 point GetNode calls")
-				require.Empty(t, counted.pointGetOutEdgeIDs, "phase 1 must issue 0 point GetOutEdges calls")
+				pointNodes, pointOutEdges, _, _ := counted.snapshot()
+				require.Empty(t, pointNodes, "phase 1 must issue 0 point GetNode calls")
+				require.Empty(t, pointOutEdges, "phase 1 must issue 0 point GetOutEdges calls")
 				require.NotEmpty(t, memo1.resolved, "memo.resolved must cache target resolutions")
 				// Verify 0-edge leaf file provB/index.ts was cached as present nil slice.
 				cr1.requireCacheMu.RLock()
@@ -479,8 +500,9 @@ func TestTrackedNpmBatchWarmZeroPointReads(t *testing.T) {
 				mutated, err = cr2.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo2)
 				require.NoError(t, err)
 				require.True(t, mutated, "ambiguous/retargeted barrel calls must be restubbed")
-				require.Empty(t, counted.pointGetNodeIDs, "phase 2 restub must issue 0 point GetNode calls")
-				require.Empty(t, counted.pointGetOutEdgeIDs, "phase 2 restub must issue 0 point GetOutEdges calls")
+				pointNodes, pointOutEdges, _, _ = counted.snapshot()
+				require.Empty(t, pointNodes, "phase 2 restub must issue 0 point GetNode calls")
+				require.Empty(t, pointOutEdges, "phase 2 restub must issue 0 point GetOutEdges calls")
 
 				byLine := make(map[int]*graph.Edge)
 				for _, e := range base.GetOutEdges("app/main.js::run") {
