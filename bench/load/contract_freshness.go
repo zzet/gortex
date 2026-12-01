@@ -302,6 +302,8 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 	windowEnd := start.Add(deadline)
 	readCtx, cancel := context.WithDeadline(ctx, windowEnd)
 	defer cancel()
+	// windowEnd, or an earlier phase end that cuts the window short.
+	readEnd, _ := readCtx.Deadline()
 	notBefore := 0.0 // before its dispatch the edit cannot be read back
 	for slot := 1; readCtx.Err() == nil; slot++ {
 		readStarted := time.Now()
@@ -314,7 +316,7 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		case err == nil:
 			outcome, report = classifyContractRead(result, witness.Identity)
 		default:
-			outcome = failedContractReadOutcome(err, readFinished, windowEnd, readCtx.Err())
+			outcome = failedContractReadOutcome(readFinished, readEnd, readCtx.Err())
 		}
 		observation.ReadOutcomes[outcome]++
 		if outcome == "fresh" {
@@ -329,7 +331,7 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 		if outcome == "absent" || outcome == "absent_flagged" {
 			notBefore = milliseconds(readStarted.Sub(start))
 		}
-		if waitContext(readCtx, plan.interval()) != nil {
+		if outcome == "deadline" || waitContext(readCtx, plan.interval()) != nil {
 			break
 		}
 	}
@@ -340,13 +342,15 @@ func observeContractFreshness(ctx context.Context, deadline time.Duration, plan 
 	return observation, attempts
 }
 
-// failedContractReadOutcome labels a failed post-edit read. A read the window
-// cut off is a deadline, not an error. The window context's timer can lag the
-// clock, so a socket or call deadline may end the read first with readCtxErr
-// still nil (the race callToolPolicy guards against); the window's clock end
-// and the error itself therefore count as well.
-func failedContractReadOutcome(err error, readFinished, windowEnd time.Time, readCtxErr error) string {
-	if readCtxErr != nil || !readFinished.Before(windowEnd) || errors.Is(err, context.DeadlineExceeded) {
+// failedContractReadOutcome labels a failed post-edit read. A read cut off at
+// readEnd, the read context's deadline (the window end, or an earlier phase
+// end), is a deadline, not an error. The context's timer can lag the clock, so
+// the read's own call deadline may end it first with readCtxErr still nil;
+// that deadline is never earlier than readEnd, so a finish at or after readEnd
+// covers it. An early error is an error whatever it wraps, which keeps the
+// label in line with the read's attempt outcome.
+func failedContractReadOutcome(readFinished, readEnd time.Time, readCtxErr error) string {
+	if readCtxErr != nil || !readFinished.Before(readEnd) {
 		return "deadline"
 	}
 	return "error"

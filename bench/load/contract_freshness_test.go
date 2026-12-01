@@ -531,8 +531,9 @@ func (c *failingContractCaller) call(ctx context.Context, _ string, params any) 
 	return nil, c.fail(ctx)
 }
 
-// A post-edit read the window cut off is a deadline even when its own call
-// deadline ends it before the window context's timer has fired.
+// A post-edit read is a deadline only when the window cut it off, and the
+// label agrees with the read's last attempt row. An early error that merely
+// wraps DeadlineExceeded stays an error.
 func TestContractFreshnessFailedReadOutcome(t *testing.T) {
 	rpc := errors.New("rpc failed")
 	for _, tc := range []struct {
@@ -540,8 +541,8 @@ func TestContractFreshnessFailedReadOutcome(t *testing.T) {
 		fail func(context.Context) error
 		want string
 	}{
-		{"call deadline before the window timer", func(context.Context) error { return fmt.Errorf("read contracts: %w", context.DeadlineExceeded) }, "deadline"},
-		{"joined call deadline", func(context.Context) error { return errors.Join(rpc, context.DeadlineExceeded) }, "deadline"},
+		{"early wrapped DeadlineExceeded stays error", func(context.Context) error { return fmt.Errorf("read contracts: %w", context.DeadlineExceeded) }, "error"},
+		{"early joined DeadlineExceeded stays error", func(context.Context) error { return errors.Join(rpc, context.DeadlineExceeded) }, "error"},
 		{"read held past the window end", func(ctx context.Context) error { <-ctx.Done(); return rpc }, "deadline"},
 		{"failure inside the window", func(context.Context) error { return rpc }, "error"},
 	} {
@@ -551,10 +552,45 @@ func TestContractFreshnessFailedReadOutcome(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			client := &failingContractCaller{fail: tc.fail}
-			observation, _ := observeContractFreshness(ctx, 300*time.Millisecond, plan, client, privateRepo{Corpus: contractFreshnessCorpus(), Prefix: "sample"}, 0, 0)
+			observation, rows := observeContractFreshness(ctx, 300*time.Millisecond, plan, client, privateRepo{Corpus: contractFreshnessCorpus(), Prefix: "sample"}, 0, 0)
 			if observation.Outcome != "never_fresh" || observation.Baseline != "absent" || observation.Reads != 1 || client.reads != 2 || observation.ReadOutcomes[tc.want] != 1 {
 				t.Fatalf("failed read not counted as %s: %+v", tc.want, observation)
 			}
+			wantAttempt := map[string]string{"deadline": "product_deadline", "error": "error"}[tc.want]
+			if len(rows) == 0 || rows[len(rows)-1].Outcome != wantAttempt {
+				t.Fatalf("read label %s disagrees with attempt rows %+v", tc.want, rows)
+			}
 		})
+	}
+}
+
+// phaseEndCtx reports a phase deadline with no timer behind it, so the clock
+// passes it while Err stays nil: the timer lag of #1644, made deterministic.
+type phaseEndCtx struct {
+	context.Context
+	end time.Time
+}
+
+func (c phaseEndCtx) Deadline() (time.Time, bool) { return c.end, true }
+
+// A read the phase deadline cuts off inside the window is a deadline, like its
+// phase_censored attempt row, even before the phase context's timer fires.
+func TestContractFreshnessPhaseClippedReadOutcome(t *testing.T) {
+	plan := newContractFreshnessPlan(1)
+	plan.ReadIntervalMS = 60000
+	parent, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx := phaseEndCtx{Context: parent, end: time.Now().Add(300 * time.Millisecond)}
+	client := &failingContractCaller{fail: func(ctx context.Context) error {
+		end, _ := ctx.Deadline()
+		time.Sleep(time.Until(end))
+		return errors.New("rpc failed")
+	}}
+	observation, rows := observeContractFreshness(ctx, 2*time.Second, plan, client, privateRepo{Corpus: contractFreshnessCorpus(), Prefix: "sample"}, 0, 0)
+	if observation.Outcome != "phase_censored" || observation.Reads != 1 || client.reads != 2 || observation.ReadOutcomes["deadline"] != 1 {
+		t.Fatalf("phase-clipped read not counted as deadline: %+v", observation)
+	}
+	if len(rows) == 0 || rows[len(rows)-1].Outcome != "phase_censored" {
+		t.Fatalf("phase-clipped read attempt rows %+v", rows)
 	}
 }
