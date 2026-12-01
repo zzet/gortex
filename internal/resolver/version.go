@@ -46,7 +46,9 @@ import (
 // Direct named JS/TS import bindings now disambiguate otherwise competing files,
 // and lexically shadowed bare calls no longer bind by name.
 // Relative tsconfig extends can change bindings without changing source bytes.
-const ResolutionSemanticsVersion = 10
+// The method-set implements guess links a type only to interfaces of a
+// language sharing its runtime, and no longer runs for Razor.
+const ResolutionSemanticsVersion = 11
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
