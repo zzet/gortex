@@ -161,6 +161,9 @@ active_project: my-saas
 
 mcp:
   allow_embedded: false               # Require the shared daemon (default)
+  # tools:                            # Operator tool policy (~/.gortex/.gortex.yaml wins per field)
+  #   preset: core
+  #   deny: [write_file]
 
 # daemon:
 #   http_addr: 127.0.0.1:7411         # Opt in to /mcp + /v1 over HTTP (unset: socket only)
@@ -191,7 +194,7 @@ projects:
         ref: opensource
 ```
 
-The embedded MCP fallback is a machine-level, default-off policy. Enable `mcp.allow_embedded` only in the user-level config; see [Daemon availability and embedded fallback](mcp.md#daemon-availability-and-embedded-fallback).
+The embedded MCP fallback is a machine-level, default-off policy. Enable `mcp.allow_embedded` only in the user-level config; see [Daemon availability and embedded fallback](mcp.md#daemon-availability-and-embedded-fallback). The embedded server is an agent session: its paths stay confined to the indexed repository, and out-of-repository writes or force-tracking need the `gortex` CLI against a daemon.
 
 `synthesize_external_calls: true` (opt-in, default off — set in `.gortex.yaml` or the global config) makes the resolver synthesize placeholder nodes for calls into un-indexed external packages or sibling services, so call-chains keep the external hop instead of terminating at the indexed boundary.
 

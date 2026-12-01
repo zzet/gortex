@@ -115,3 +115,28 @@ func TestSessionPresetForward_KeepsOperatorDeny(t *testing.T) {
 		require.NotEqual(t, "get_architecture", e.Name, "tools_search does not offer a denied tool")
 	}
 }
+
+// TestSessionPresetForward_OperatorCeiling: under an operator readonly or
+// hide pin, a forwarded `full` spec can only narrow the surface; the operator
+// channel (the Gortex CLI) is not capped.
+func TestSessionPresetForward_OperatorCeiling(t *testing.T) {
+	for name, cfg := range map[string]ToolPolicyConfig{
+		"readonly": {Preset: "readonly", Mode: "defer", OperatorPinned: true},
+		"hide":     {Preset: "nav", Mode: "hide", OperatorPinned: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := setupPresetServer(t, cfg)
+			srv.NoteSessionToolPolicy("sess_agent", "full", "")
+			agent := listToolNamesForSession(t, srv, "sess_agent")
+			require.True(t, agent["search_symbols"], "the operator surface stays available")
+			require.False(t, agent["edit_file"], "a forwarded full spec cannot widen past the operator pin")
+			ctx := WithSessionID(context.Background(), "sess_agent")
+			require.NotNil(t, srv.checkToolGate(ctx, "edit_file"))
+			require.Nil(t, srv.checkToolGate(ctx, "search_symbols"))
+
+			srv.NoteSessionToolPolicy("sess_cli", "full", "")
+			cli := WithOperatorRole(WithSessionID(context.Background(), "sess_cli"))
+			require.Nil(t, srv.checkToolGate(cli, "edit_file"), "the operator channel is not capped")
+		})
+	}
+}

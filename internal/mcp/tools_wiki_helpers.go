@@ -111,8 +111,8 @@ func (a *watcherHistoryAdapter) HistorySince(since time.Time) []docs.HistoryEven
 // output_dir became the writer root. A prompt-injected agent could therefore
 // drive the daemon into creating a tree — or truncating a file — anywhere the
 // daemon user can write, which is exactly what the export path was hardened
-// against. The guard is skipped for the operator-driven CLI / control channel
-// (confineCallerPaths), which asks for the write in the user's own name.
+// against. The guard is skipped for the operator channel (the Gortex CLI; see
+// confineCallerPaths), which asks for the write in the user's own name.
 func (s *Server) guardGeneratedOutputPath(ctx context.Context, path string) error {
 	return s.guardAgentOutputFile(ctx, path)
 }

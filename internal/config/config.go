@@ -1996,9 +1996,6 @@ func Load(configPath string) (*Config, error) {
 			// No platform .gortex.yaml: the operator's tool policy is the
 			// global config's mcp.tools and any GORTEX_MCP_TOOLS_* env.
 			layerGlobalToolPolicy(&base.MCP.Tools, func(string) bool { return false })
-			if toolPolicyEnvSet() {
-				base.MCP.Tools.Explicit = true
-			}
 		}
 	}
 
@@ -2019,6 +2016,8 @@ func Load(configPath string) (*Config, error) {
 					cwdFile, strings.Join(dropped, "; "))
 			})
 		}
+		// GORTEX_MCP_TOOLS_* are the operator's own too.
+		applyToolPolicyEnv(&cfg.MCP.Tools)
 		// GORTEX_EMBEDDING_* reach these keys through viper while the file is
 		// read; they are the operator's own, so keep them.
 		for env, field := range map[string]*string{
@@ -2080,15 +2079,21 @@ func globalToolPolicy() (MCPToolsConfig, bool) {
 	return *doc.MCP.Tools, true
 }
 
-// toolPolicyEnvSet reports whether a GORTEX_MCP_TOOLS_* variable sets the
-// tool policy; the environment is the operator's own.
-func toolPolicyEnvSet() bool {
+// applyToolPolicyEnv re-applies GORTEX_MCP_TOOLS_PRESET / _MODE after the
+// repository gate reset the tool policy to the operator's: the environment
+// is the operator's own, and any GORTEX_MCP_TOOLS_* variable pins the policy.
+func applyToolPolicyEnv(t *MCPToolsConfig) {
+	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_PRESET")); v != "" {
+		t.Preset = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_MODE")); v != "" {
+		t.Mode = v
+	}
 	for _, k := range []string{"PRESET", "MODE", "ALLOW", "DENY"} {
 		if strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_"+k)) != "" {
-			return true
+			t.Explicit = true
 		}
 	}
-	return false
 }
 
 // newConfigViper returns a viper set up the way Load reads .gortex.yaml.

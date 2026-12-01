@@ -102,7 +102,7 @@ func (s *Server) handleToolsSearch(ctx context.Context, req mcp.CallToolRequest)
 	names := make([]string, 0, len(hits))
 	policy := s.effectiveSessionPolicy(ctx)
 	for _, dt := range hits {
-		if policy.denies(dt.tool.Name) {
+		if policy.blocks(dt.tool.Name) {
 			// A denied tool is not offered or promoted for this session.
 			total--
 			continue

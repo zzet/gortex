@@ -218,6 +218,11 @@ type toolPolicy struct {
 	// agent surface stays inside its byte ceiling. The full parameter prose
 	// is always one tools_search / `full` preset away.
 	lean bool
+	// ceiling, when set, is the operator's restrictive policy (hide mode or
+	// the readonly preset) a client-forwarded spec was resolved under: the
+	// session may only narrow it, so a tool the ceiling does not allow is
+	// neither published nor callable whatever the forwarded preset says.
+	ceiling *toolPolicy
 }
 
 func toToolSet(names []string) map[string]bool {
@@ -334,6 +339,9 @@ func (p *toolPolicy) allows(name string) bool {
 	if p.deny[name] {
 		return false
 	}
+	if p.ceiling != nil && !p.ceiling.allows(name) {
+		return false
+	}
 	if isAlwaysKeptTool(name) {
 		// capabilities replaces legacy discovery/introspection on the closed
 		// facade-v1 surface. Keeping these two names would make tools/list and
@@ -355,9 +363,14 @@ func (p *toolPolicy) allows(name string) bool {
 	return true
 }
 
-// denies reports whether name is explicitly denied. A deny entry is a hard
-// block in every mode, not only a visibility rule.
-func (p *toolPolicy) denies(name string) bool { return p.isActive() && p.deny[name] }
+// blocks reports whether name is explicitly denied or outside the operator
+// ceiling. Either is a hard block in every mode, not only a visibility rule.
+func (p *toolPolicy) blocks(name string) bool {
+	if !p.isActive() {
+		return false
+	}
+	return p.deny[name] || (p.ceiling != nil && !p.ceiling.allows(name))
+}
 
 func (p *toolPolicy) isActive() bool  { return p != nil && p.active }
 func (p *toolPolicy) hideMode() bool  { return p.isActive() && p.mode == toolPolicyModeHide }
@@ -539,7 +552,7 @@ func (s *Server) effectiveSessionPolicy(ctx context.Context) *toolPolicy {
 	spec, mode, client := sess.toolSpec, sess.toolMode, sess.clientName
 	sess.mu.Unlock()
 
-	p := s.resolveSessionPolicy(spec, mode, connected || strings.TrimSpace(client) != "")
+	p := s.resolveSessionPolicy(spec, mode, connected || strings.TrimSpace(client) != "", IsOperatorRole(ctx))
 
 	sess.mu.Lock()
 	sess.resolvedToolPolicy = p
@@ -557,8 +570,9 @@ func (s *Server) effectiveSessionPolicy(ctx context.Context) *toolPolicy {
 // returns nil to fall back to the server's global policy. A forwarded spec
 // inherits the server's mode when the client did not pin one, so a bare
 // `GORTEX_TOOLS=nav` keeps the daemon's defer semantics instead of silently
-// switching to hide.
-func (s *Server) resolveSessionPolicy(spec, mode string, identified bool) *toolPolicy {
+// switching to hide. Outside the operator channel a forwarded spec stays
+// under the operator's denies and restrictive policy (withOperatorCeiling).
+func (s *Server) resolveSessionPolicy(spec, mode string, identified, operator bool) *toolPolicy {
 	if strings.TrimSpace(spec) != "" {
 		cfg := parseToolSpec(spec)
 		switch {
@@ -572,7 +586,11 @@ func (s *Server) resolveSessionPolicy(spec, mode string, identified bool) *toolP
 		case s.toolPolicy != nil:
 			cfg.Mode = s.toolPolicy.mode
 		}
-		return s.withOperatorDeny(newToolPolicy(cfg, s.logger))
+		p := newToolPolicy(cfg, s.logger)
+		if !operator {
+			p = s.withOperatorCeiling(p)
+		}
+		return p
 	}
 	// A deliberate server/operator policy outranks machine instruction
 	// profiles and client-aware defaults. Returning nil makes
@@ -589,22 +607,30 @@ func (s *Server) resolveSessionPolicy(spec, mode string, identified bool) *toolP
 	return nil
 }
 
-// withOperatorDeny adds the operator's deny entries to p. A client-forwarded
-// spec chooses the session's preset, but it cannot publish or call a tool the
-// operator denied.
-func (s *Server) withOperatorDeny(p *toolPolicy) *toolPolicy {
-	if p == nil || len(s.toolPolicyOperatorDeny) == 0 {
+// withOperatorCeiling keeps a client-forwarded policy under the operator's.
+// The forwarded spec chooses the session's preset, but it cannot publish or
+// call a tool the operator denied, and when the operator pinned a restrictive
+// policy — hide mode or the readonly preset — it can only narrow that policy,
+// never widen it. The operator channel (the Gortex CLI) is exempt.
+func (s *Server) withOperatorCeiling(p *toolPolicy) *toolPolicy {
+	if p == nil {
 		return p
 	}
-	deny := make(map[string]bool, len(p.deny)+len(s.toolPolicyOperatorDeny))
-	for name := range p.deny {
-		deny[name] = true
+	if len(s.toolPolicyOperatorDeny) > 0 {
+		deny := make(map[string]bool, len(p.deny)+len(s.toolPolicyOperatorDeny))
+		for name := range p.deny {
+			deny[name] = true
+		}
+		for name := range s.toolPolicyOperatorDeny {
+			deny[name] = true
+		}
+		p.deny = deny
+		p.active = true
 	}
-	for name := range s.toolPolicyOperatorDeny {
-		deny[name] = true
+	if s.toolPolicyOperatorPinned && (s.toolPolicy.hideMode() || (s.toolPolicy.isActive() && s.toolPolicy.denyMutating)) {
+		p.ceiling = s.toolPolicy
+		p.active = true
 	}
-	p.deny = deny
-	p.active = true
 	return p
 }
 

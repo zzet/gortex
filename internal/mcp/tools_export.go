@@ -36,17 +36,19 @@ func (s *Server) registerExportTools() {
 // confineCallerPaths reports whether caller-supplied filesystem paths in the
 // current request must be confined to an indexed repository root.
 //
-// It is true for an MCP agent session — the prompt-injection surface, where a
-// tool's path argument can be attacker-influenced — and false for the local
-// control / CLI channel, which is operator-driven and may write anywhere it
-// likes (e.g. `gortex export --out /any/path`).
+// It is true for every agent session — the prompt-injection surface, where a
+// tool's path argument can be attacker-influenced — and false only for the
+// operator channel, which may write anywhere it likes (e.g. `gortex export
+// --out /any/path`).
 //
-// The discriminator is the session cwd: the MCP proxy stamps every agent
-// session with the connecting client's working directory (daemon.Handshake.CWD)
-// before any tool call, and an agent cannot clear it from a tool-call frame.
-// The control / CLI channel and the embedded stdio server carry none.
+// The discriminator is the explicit operator marker (WithOperatorRole), set
+// only for a daemon session whose handshake declared the operator role — the
+// Gortex CLI. MCP proxy sessions, Streamable HTTP and /v1 sessions (with or
+// without a cwd header), the embedded stdio server and raw socket clients
+// that declare no role are agent sessions. A missing cwd no longer implies
+// the operator.
 func (s *Server) confineCallerPaths(ctx context.Context) bool {
-	return SessionCWDFromContext(ctx) != ""
+	return !IsOperatorRole(ctx)
 }
 
 func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

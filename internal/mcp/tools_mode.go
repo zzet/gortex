@@ -130,7 +130,7 @@ func (s *Server) shapeToolSurface(tools []mcp.Tool, p *toolPolicy) []mcp.Tool {
 			// A deny entry stays off the list even after a promotion.
 			kept := make([]mcp.Tool, 0, len(tools))
 			for _, t := range tools {
-				if !p.denies(t.Name) {
+				if !p.blocks(t.Name) {
 					kept = append(kept, t)
 				}
 			}
@@ -264,7 +264,7 @@ func (s *Server) checkFacadeSurfaceGate(ctx context.Context, toolName string) *m
 // registered live until a call by name (or tools_search) promotes them.
 func (s *Server) checkToolPresetGate(ctx context.Context, toolName string) *mcp.CallToolResult {
 	p := s.effectiveSessionPolicy(ctx)
-	if !p.denies(toolName) && (!p.hideMode() || p.allows(toolName)) {
+	if !p.blocks(toolName) && (!p.hideMode() || p.allows(toolName)) {
 		return nil
 	}
 	guidance := "Call tool_profile to see the available tools."

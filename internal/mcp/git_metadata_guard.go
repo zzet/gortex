@@ -32,16 +32,26 @@ var errAgentConfigMutation = errors.New("agent or editor configuration is not wr
 // there turns the next git command the user runs into code execution — a
 // different class of change from editing source the user reviews.
 //
-// It is a no-op for the operator channel (no session cwd; see
+// It is a no-op for the operator channel (IsOperatorRole; see
 // confineCallerPaths): an operator naming such a path asks in their own name.
+// An agent session without a cwd (an HTTP client that sent no cwd header) is
+// still guarded: the target's own enclosing .git entries anchor the check.
 func guardGitMetadataMutation(ctx context.Context, path string) error {
-	if path == "" || SessionCWDFromContext(ctx) == "" {
+	if path == "" || IsOperatorRole(ctx) {
 		return nil
 	}
 	// The session's own checkout is an anchor too: a linked worktree's gitdir
 	// and common dir live outside the worktree, so walking up from the target
 	// alone cannot find the .git file that names them.
-	anchors := []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root}
+	var anchors []string
+	for _, a := range []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root} {
+		if a != "" {
+			anchors = append(anchors, a)
+		}
+	}
+	if SessionCWDFromContext(ctx) == "" {
+		anchors = append(anchors, guardRepoRootsFor(ctx, path)...)
+	}
 	if gitPath, ok := gitMetadataTarget(path, anchors...); ok {
 		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory or a hooks/include path its config names. "+
 			"Gortex does not let agent sessions modify Git hooks or configuration; ask the user to make this change or use your editor's file tool, which asks the user",
@@ -52,6 +62,39 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 			"ask the user, or use your editor's own file tool, which asks the user", errAgentConfigMutation, cfgPath)
 	}
 	return nil
+}
+
+// guardRootsCtxKey carries the tracked repository roots for a request whose
+// session has no cwd, so the Git-metadata and agent-config guards can anchor
+// on the repository that holds the target. Set by withGuardRepoRoots.
+type guardRootsCtxKey struct{}
+
+// withGuardRepoRoots attaches a lazy tracked-root lookup to an agent request
+// that carries no session cwd (an HTTP client without a cwd header, a raw
+// socket client). The lookup runs only if a mutation guard needs it.
+func (s *Server) withGuardRepoRoots(ctx context.Context) context.Context {
+	if s == nil || IsOperatorRole(ctx) || SessionCWDFromContext(ctx) != "" {
+		return ctx
+	}
+	base := ctx
+	return context.WithValue(ctx, guardRootsCtxKey{}, func() []string { return s.guardRepoRoots(base) })
+}
+
+// guardRepoRootsFor returns the tracked roots that contain path, as spelled
+// or symlink-resolved.
+func guardRepoRootsFor(ctx context.Context, path string) []string {
+	roots, _ := ctx.Value(guardRootsCtxKey{}).(func() []string)
+	if roots == nil {
+		return nil
+	}
+	resolved := resolveNearestExistingAncestor(filepath.Clean(path))
+	var out []string
+	for _, root := range roots() {
+		if pathContainedIn(path, root) || pathContainedIn(resolved, root) {
+			out = append(out, root)
+		}
+	}
+	return out
 }
 
 // gitMetadataTarget reports whether path — as spelled, with its parent

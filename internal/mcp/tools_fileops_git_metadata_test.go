@@ -81,7 +81,7 @@ func readTree(t *testing.T, root string) map[string]string {
 // mutating tools — whether the target is spelled through .git, a case alias,
 // a separated or linked-worktree gitdir, a worktree's common dir, or a
 // symlink — while ordinary files in the same repository stay writable and the
-// operator channel (no session cwd) is unaffected.
+// operator channel (WithOperatorRole) is unaffected.
 func TestAgentMutationsRefuseGitMetadata(t *testing.T) {
 	srv, _, repoRoot := newSingleRepoServer(t)
 	realRoot, err := filepath.EvalSymlinks(repoRoot)
@@ -164,7 +164,9 @@ func TestAgentMutationsRefuseGitMetadata(t *testing.T) {
 	}
 
 	// Operator channel (no session cwd) keeps its unconfined posture.
-	res := callFileTool(t, context.Background(), "write_file", srv.handleWriteFile, map[string]any{"path": ".git/info/exclude", "content": "*.log\n"})
+	noCWD := callFileTool(t, context.Background(), "write_file", srv.handleWriteFile, map[string]any{"path": ".git/info/exclude", "content": "*.log\n"})
+	require.True(t, noCWD.IsError, "a session without a cwd or the operator role is an agent session")
+	res := callFileTool(t, WithOperatorRole(context.Background()), "write_file", srv.handleWriteFile, map[string]any{"path": ".git/info/exclude", "content": "*.log\n"})
 	txt, _ := singleTextContent(res)
 	require.False(t, res.IsError, "operator write into .git must keep working: %s", txt)
 	require.FileExists(t, filepath.Join(realRoot, ".git", "info", "exclude"))
@@ -463,7 +465,8 @@ func TestLSPEditTargetGuard(t *testing.T) {
 	require.ErrorIs(t, guard(filepath.Join(root, "cfglink")), errGitMetadataMutation)
 	require.ErrorIs(t, guard(filepath.Join(t.TempDir(), "x.go")), errPathEscape)
 	require.NoError(t, guard(filepath.Join(root, "main.go")))
-	require.Nil(t, srv.lspEditTargetGuard(context.Background()), "the operator channel is not confined")
+	require.NotNil(t, srv.lspEditTargetGuard(context.Background()), "a session without a cwd is still confined")
+	require.Nil(t, srv.lspEditTargetGuard(WithOperatorRole(context.Background())), "the operator channel is not confined")
 }
 
 // TestAgentWritesRefuseGitConfigReferencedPaths covers Git metadata that lives
@@ -567,7 +570,11 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		require.False(t, res.IsError, "%s must stay writable: %s", path, txt)
 	}
 	// The operator channel keeps working.
-	res := callFileTool(t, context.Background(), "write_file", srv.handleWriteFile, map[string]any{"path": ".mcp.json", "content": "{}\n"})
+	tool := srv.MCPServer().GetTool("write_file")
+	require.NotNil(t, tool)
+	res := callFileTool(t, context.Background(), "write_file", tool.Handler, map[string]any{"path": ".mcp.json", "content": "{}\n"})
+	require.True(t, res.IsError, "a session without a cwd is an agent session; the guard anchors on the tracked root")
+	res = callFileTool(t, WithOperatorRole(context.Background()), "write_file", srv.handleWriteFile, map[string]any{"path": ".mcp.json", "content": "{}\n"})
 	require.False(t, res.IsError)
 }
 

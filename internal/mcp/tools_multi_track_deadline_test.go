@@ -33,7 +33,7 @@ func TestTrackRepositoryDetachesFirstIndexFromRequestLifetime(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "lib.go"),
 		[]byte("package lib\n\nfunc Tracked() {}\n"), 0o644))
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(WithOperatorRole(context.Background()))
 	cancel() // the daemon ended the request lifetime
 
 	req := mcplib.CallToolRequest{}
@@ -59,7 +59,7 @@ func TestTrackRepositoryDetachesFirstIndexFromRequestLifetime(t *testing.T) {
 	require.Len(t, mi.AllMetadata(), 1,
 		"the first index must register the repo even though the request was cancelled")
 
-	second, err := srv.handleTrackRepository(context.Background(), req)
+	second, err := srv.handleTrackRepository(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.False(t, second.IsError)
 	// The property is that the second call finds the repo instead of starting
@@ -87,7 +87,7 @@ func TestTrackRepositoryAnswersBeforeTheRequestDeadline(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "lib.go"),
 		[]byte("package lib\n\nfunc Deadlined() {}\n"), 0o644))
 
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	ctx, cancel := context.WithDeadline(WithOperatorRole(context.Background()), time.Now().Add(-time.Second))
 	defer cancel()
 
 	req := mcplib.CallToolRequest{}
@@ -115,7 +115,7 @@ func TestTrackRepositoryAnswersBeforeTheRequestDeadline(t *testing.T) {
 	// once that goroutine released its in-flight guard, so polling it is both
 	// the assertion and the barrier.
 	require.Eventually(t, func() bool {
-		follow, followErr := srv.handleTrackRepository(context.Background(), req)
+		follow, followErr := srv.handleTrackRepository(WithOperatorRole(context.Background()), req)
 		return followErr == nil && follow != nil && !follow.IsError &&
 			strings.Contains(extractTextFromContent(t, follow.Content), "already tracked")
 	}, 30*time.Second, 25*time.Millisecond,
@@ -133,7 +133,7 @@ func TestTrackRepositoryPrefixCollisionNamesMCPParameter(t *testing.T) {
 	require.NoError(t, err)
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"path": second}
-	res, err := srv.handleTrackRepository(t.Context(), req)
+	res, err := srv.handleTrackRepository(WithOperatorRole(t.Context()), req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	text := extractTextFromContent(t, res.Content)
@@ -151,7 +151,7 @@ func TestTrackRepositoryPrefixCollisionNamesMCPParameter(t *testing.T) {
 	_, stored := srv.trackInFlight.Load(trackRequestKey(pathkey.NormalizeVolume(absSecond), config.RepoEntry{Path: second}))
 	require.False(t, stored, "a preflight collision must not store a track job")
 	require.NoError(t, os.RemoveAll(first))
-	res, err = srv.handleTrackRepository(t.Context(), req)
+	res, err = srv.handleTrackRepository(WithOperatorRole(t.Context()), req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	text = extractTextFromContent(t, res.Content)

@@ -495,33 +495,26 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 			drop("embedding.provider/api_url/api_model", LocalProvidersOptInEnv)
 		}
 	}
-	// Tool policy: a repository may choose its preset / mode / allow list
-	// (in defer mode they only change which tools are published eagerly;
-	// deferred tools stay discoverable) and may add deny entries. It cannot
-	// drop or override an operator deny, cannot loosen an operator policy
-	// that hard-blocks tools (hide mode or a hide-by-default preset). Only
-	// the operator can pin the policy (Explicit): a repository file never
-	// does, so its preset cannot outrank named-client defaults.
+	// Tool policy is deny-only for a repository: its file may add deny
+	// entries, nothing else. Preset, mode and allow could widen the surface
+	// an agent working in the repository gets, so they keep the operator's
+	// values (or the defaults); a repository that wants a wider surface for
+	// its own agents sets GORTEX_TOOLS / --tools in the MCP client config.
+	// An operator deny is never dropped or overridden by a repository allow,
+	// and only the operator can pin the policy (Explicit).
 	op := base.MCP.Tools
 	tools := c.MCP.Tools
-	if operatorToolPolicyHides(op) {
-		if tools.Preset != op.Preset || tools.Mode != op.Mode || !reflect.DeepEqual(tools.Allow, op.Allow) {
-			operatorOnly("mcp.tools preset/mode/allow (the operator's policy hard-blocks tools)")
-		}
-		tools.Preset, tools.Mode, tools.Allow = op.Preset, op.Mode, op.Allow
+	if tools.Preset != op.Preset || tools.Mode != op.Mode || !slices.Equal(tools.Allow, op.Allow) {
+		dropped = append(dropped, "mcp.tools preset/mode/allow (a repository may only add deny entries; "+
+			"widen the tool surface with GORTEX_TOOLS or --tools in the MCP client config)")
 	}
+	tools.Preset, tools.Mode = op.Preset, op.Mode
+	tools.Allow = op.Allow
 	deny := unionStrings(op.Deny, tools.Deny)
 	if len(deny) != len(tools.Deny) {
 		operatorOnly("removal of operator mcp.tools.deny entries")
 	}
 	tools.Deny = deny
-	var allow []string
-	for _, name := range tools.Allow {
-		if !slices.Contains(op.Deny, name) {
-			allow = append(allow, name)
-		}
-	}
-	tools.Allow = allow
 	tools.Explicit = op.Explicit
 	c.MCP.Tools = tools
 	// A repository may turn semantic enrichment off, not on.
@@ -545,21 +538,6 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 		operatorOnly("semantic.additional_workspace_folders outside the repository")
 	}
 	return dropped
-}
-
-// operatorToolPolicyHides reports an operator tool policy that hard-blocks
-// the tools it leaves out: hide mode, or a preset that defaults to hide.
-func operatorToolPolicyHides(t MCPToolsConfig) bool {
-	if strings.EqualFold(strings.TrimSpace(t.Mode), "hide") {
-		return true
-	}
-	// The compiled default mode is defer, so an unset mode cannot be told
-	// from an explicit one here: a hide-by-default preset counts as hiding.
-	switch strings.ToLower(strings.TrimSpace(t.Preset)) {
-	case "readonly", "edit", "nav", "compact", "facade", "facade-v1", "agent-v2":
-		return true
-	}
-	return false
 }
 
 // unionStrings returns a followed by the entries of b not already in it.

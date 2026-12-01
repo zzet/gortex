@@ -21,7 +21,7 @@ func (s *Server) IsToolEnabled(name string) bool {
 	// A hide-mode preset removes the tool from the surface entirely
 	// (filtered from tools/list and call-gated), even though it stays
 	// registered in the underlying MCP server.
-	if s.toolPolicy.denies(name) || (s.toolPolicy.hideMode() && !s.toolPolicy.allows(name)) {
+	if s.toolPolicy.blocks(name) || (s.toolPolicy.hideMode() && !s.toolPolicy.allows(name)) {
 		return false
 	}
 	if _, ok := s.mcpServer.ListTools()[name]; ok {
@@ -36,7 +36,7 @@ func (s *Server) IsToolEnabled(name string) bool {
 // toolStatus classifies one tool name as live (eagerly in tools/list),
 // deferred (hidden behind tools_search), or absent (not registered).
 func (s *Server) toolStatus(name string) string {
-	if s.toolPolicy.denies(name) || (s.toolPolicy.hideMode() && !s.toolPolicy.allows(name)) {
+	if s.toolPolicy.blocks(name) || (s.toolPolicy.hideMode() && !s.toolPolicy.allows(name)) {
 		return "blocked"
 	}
 	if _, ok := s.mcpServer.ListTools()[name]; ok {
@@ -57,7 +57,7 @@ func (s *Server) liveToolNames() []string {
 		// In hide mode the toolSurfaceFilter strips non-allowed tools
 		// from tools/list; mirror that here so the reported live surface
 		// matches what the agent actually sees.
-		if s.toolPolicy.denies(n) || (s.toolPolicy.hideMode() && !s.toolPolicy.allows(n)) {
+		if s.toolPolicy.blocks(n) || (s.toolPolicy.hideMode() && !s.toolPolicy.allows(n)) {
 			continue
 		}
 		out = append(out, n)

@@ -61,7 +61,17 @@ type Handshake struct {
 	// "no client preference — use the daemon default / client-name default".
 	Tools     string `json:"tools,omitempty"`
 	ToolsMode string `json:"tools_mode,omitempty"`
+	// Role is RoleOperator for the Gortex CLI's own connections; empty for
+	// every other client. An operator session may name paths outside the
+	// indexed repositories, force-track broad roots and widen past the
+	// operator's tool-policy ceiling. The role stops MCP and HTTP clients
+	// from claiming that posture; it is not a boundary against code already
+	// running as the user, which can open the socket itself.
+	Role string `json:"role,omitempty"`
 }
+
+// RoleOperator is the Handshake.Role the Gortex CLI declares.
+const RoleOperator = "operator"
 
 // HandshakeAck is the daemon's reply to a handshake. On failure ErrorCode
 // is non-empty and the connection is closed after the ack is written.

@@ -3601,8 +3601,21 @@ func (s *Server) SetEventRules(rules []config.EventRule) {
 
 // ServeStdio starts the MCP server on stdin/stdout.
 func (s *Server) ServeStdio() error {
+	return s.ServeStdioInDir("")
+}
+
+// ServeStdioInDir serves the embedded stdio transport with cwd as the
+// session's working directory (empty keeps none). The embedded server is an
+// agent session like any other MCP client: it never carries the operator
+// marker, so caller-named paths stay confined to the indexed repository.
+func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
-	return server.ServeStdio(s.mcpServer)
+	if cwd == "" {
+		return server.ServeStdio(s.mcpServer)
+	}
+	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
+		return WithSessionCWD(ctx, cwd)
+	}))
 }
 
 // MCPServer returns the underlying MCP server instance.

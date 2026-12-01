@@ -10,6 +10,33 @@ import (
 // transport. Unexported: use WithClientConnection / isClientConnection.
 type clientConnectionCtxKey struct{}
 
+// operatorRoleCtxKey marks a request from a session that declared the
+// operator role in the daemon handshake. Unexported: use WithOperatorRole /
+// IsOperatorRole.
+type operatorRoleCtxKey struct{}
+
+// WithOperatorRole marks ctx as coming from the operator channel: the Gortex
+// CLI, which declares the operator role when it connects to the daemon. Every
+// other caller — MCP proxy sessions, Streamable HTTP and /v1 sessions, the
+// embedded stdio server, raw socket clients that declare no role, and
+// internal callers — is an agent session: caller-named paths are confined to
+// the indexed repositories and Git metadata / agent configuration is not
+// writable. The marker separates MCP and HTTP-only clients from the operator;
+// it is not a boundary against code already running as the same user, which
+// can declare the role itself.
+func WithOperatorRole(ctx context.Context) context.Context {
+	return context.WithValue(ctx, operatorRoleCtxKey{}, true)
+}
+
+// IsOperatorRole reports whether ctx carries the operator marker.
+func IsOperatorRole(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(operatorRoleCtxKey{}).(bool)
+	return marked
+}
+
 // WithClientConnection marks ctx as a frame from an MCP client connection
 // (the daemon's socket or Streamable HTTP dispatcher), as opposed to an
 // internal caller that invokes handlers directly (dashboard, REST). The

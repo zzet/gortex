@@ -48,7 +48,7 @@ func TestMCPDeferredCollisionOutcome(t *testing.T) {
 	})
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"path": loser}
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(trackAcceptedHeadroom+time.Millisecond))
+	ctx, cancel := context.WithDeadline(WithOperatorRole(context.Background()), time.Now().Add(trackAcceptedHeadroom+time.Millisecond))
 	defer cancel()
 	first, err := s.handleTrackRepository(ctx, req)
 	require.NoError(t, err)
@@ -71,7 +71,7 @@ func TestMCPDeferredCollisionOutcome(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("detached track did not physically finish")
 	}
-	second, err := s.handleTrackRepository(t.Context(), req)
+	second, err := s.handleTrackRepository(WithOperatorRole(t.Context()), req)
 	require.NoError(t, err)
 	require.True(t, second.IsError)
 	payload := second.StructuredContent.(map[string]any)
@@ -83,7 +83,7 @@ func TestMCPDeferredCollisionOutcome(t *testing.T) {
 	// A remediation request has a different identity and must not replay the
 	// previous collision for the same physical root.
 	req.Params.Arguments = map[string]any{"path": loser, "name": "other-src"}
-	third, err := s.handleTrackRepository(t.Context(), req)
+	third, err := s.handleTrackRepository(WithOperatorRole(t.Context()), req)
 	require.NoError(t, err)
 	require.False(t, third.IsError, "%+v", third.Content)
 	require.NotNil(t, mi.GetMetadata("other-src"))
