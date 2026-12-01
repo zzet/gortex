@@ -397,6 +397,32 @@ func TestGenerateSkill_DefaultOutputInRootStillAllowed(t *testing.T) {
 	require.FileExists(t, filepath.Join(repoRoot, ".claude", "skills", "demo-skill", "references", "main.go"))
 }
 
+// An agent session cannot write the default .claude/skills/<name>/ destination:
+// a skill instructs every later agent in the repository, so it is agent
+// configuration like .claude/settings.json. An output_dir elsewhere still works.
+func TestGenerateSkill_AgentSessionDefaultOutputRefused(t *testing.T) {
+	srv, repoRoot, srcDir := setupSkillRepo(t)
+	realRoot, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	ctx := WithSessionCWD(context.Background(), realRoot)
+	call := func(args map[string]any) *mcplib.CallToolResult {
+		req := mcplib.CallToolRequest{}
+		req.Params.Name, req.Params.Arguments = "generate_skill", args
+		res, err := srv.handleGenerateSkill(ctx, req)
+		require.NoError(t, err)
+		return res
+	}
+
+	res := call(map[string]any{"directory": srcDir, "skill_name": "demo-skill"})
+	require.True(t, res.IsError, "an agent must not write .claude/skills: %s", readText(t, res))
+	require.Contains(t, readText(t, res), "does not write agent or editor configuration")
+	require.NoDirExists(t, filepath.Join(repoRoot, ".claude", "skills", "demo-skill"))
+
+	res = call(map[string]any{"directory": srcDir, "skill_name": "demo-skill", "output_dir": filepath.Join(realRoot, "skills", "demo-skill")})
+	require.False(t, res.IsError, "an output_dir outside .claude/skills must still work: %s", readText(t, res))
+	require.FileExists(t, filepath.Join(realRoot, "skills", "demo-skill", "SKILL.md"))
+}
+
 // --- generate_skill: what lands INSIDE the generated SKILL.md ---------------
 //
 // Confining where the file is written does not settle what goes into it.

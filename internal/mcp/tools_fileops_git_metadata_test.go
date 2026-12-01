@@ -551,6 +551,11 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		".devcontainer/backend/devcontainer.json", ".devcontainer.json", ".zed/tasks.json", ".zed/settings.json",
 		".kiro/settings/mcp.json", ".kiro/hooks/on-save.kiro.hook", ".vibe/config.toml", ".vibe/hooks.toml",
 		"pkg/.devcontainer/devcontainer.json",
+		".claude/commands/deploy.md", ".claude/agents/reviewer.md", ".claude/skills/x/SKILL.md",
+		"pkg/.claude/skills/y/SKILL.md", ".Claude/Commands/x.md",
+		// .gortex.yaml is read from every directory above a session's cwd
+		// (workspace routing), so it is refused at any depth.
+		".gortex.yaml", "docs/.gortex.yaml", "testdata/fixtures/app/.gortex.yaml", ".GORTEX.YAML",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
 		txt, _ := singleTextContent(res)
@@ -560,14 +565,16 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(root, ".claude", "settings.json"))
 	require.Equal(t, "{}\n", string(got))
 	for _, path := range []string{
-		".gortex.yaml", ".envrc", ".pre-commit-config.yaml", ".github/workflows/ci.yml",
-		"Makefile", "AGENTS.md", "CLAUDE.md", ".claude/skills/x/SKILL.md", ".claude/agents/reviewer.md", "docs/mcp.json",
+		".envrc", ".pre-commit-config.yaml", ".github/workflows/ci.yml",
+		"Makefile", "AGENTS.md", "CLAUDE.md", "docs/mcp.json", ".gortex.yml", "docs/gortex.yaml",
+		"docs/.claude/commands/x.md", ".claude/README.md",
 		".vscode/extensions.json", ".vscode/launch-notes.md", ".zed/notes.md", ".kiro/steering/style.md", ".vibe/notes.md",
 		"docs/.devcontainer/devcontainer.json", "docs/.vscode/settings.json",
 		// Copies in fixtures and non-root directories are data, not config a
 		// tool loads.
 		"testdata/.vscode/tasks.json", "testdata/fixtures/app/.mcp.json", "docs/examples/.claude/settings.json",
 		"testdata/fixtures/app/.devcontainer/devcontainer.json", "templates/.vscode/settings.json",
+		"testdata/fixtures/app/.claude/skills/x/SKILL.md", "examples/.claude/commands/x.md",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)

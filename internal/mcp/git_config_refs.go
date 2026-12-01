@@ -201,13 +201,16 @@ func parseGitConfigValue(raw string) string {
 }
 
 // agentConfigFiles are the agent and editor configuration files that run
-// commands or register tools, as trailing path components. A directory entry
-// (hooks) covers everything beneath it, and a "*" component matches any one
-// directory name.
+// commands, register tools or instruct agents, as trailing path components. A
+// pattern ending in "**" covers everything beneath that directory, and a "*"
+// component matches any one directory name.
 var agentConfigFiles = [][]string{
 	{".claude", "settings.json"},
 	{".claude", "settings.local.json"},
-	{".claude", "hooks"},
+	{".claude", "hooks", "**"},
+	{".claude", "commands", "**"}, // slash commands, which may pre-approve tools
+	{".claude", "agents", "**"},   // subagent definitions: prompts and tool grants
+	{".claude", "skills", "**"},   // model-invoked skills, which may pre-approve tools
 	{".mcp.json"},
 	{".cursor", "mcp.json"},
 	{".cursor", "hooks.json"},
@@ -221,7 +224,7 @@ var agentConfigFiles = [][]string{
 	{".zed", "tasks.json"},
 	{".zed", "settings.json"}, // context servers, language server binaries
 	{".kiro", "settings", "mcp.json"},
-	{".kiro", "hooks"},
+	{".kiro", "hooks", "**"},
 	{".vibe", "config.toml"}, // MCP servers, tool permissions
 	{".vibe", "hooks.toml"},
 	{".codex", "config.toml"},
@@ -229,10 +232,17 @@ var agentConfigFiles = [][]string{
 	{".gortex", "providers.json"},
 }
 
+// gortexRepoConfig is Gortex's own repository config. It is refused at any
+// depth, not only at a project root: besides the copy a tracked repository's
+// root carries, the daemon reads the workspace (and with it the remote daemon
+// a query is routed to) from the nearest .gortex.yaml above a client's
+// working directory, so a copy in any directory can take effect.
+const gortexRepoConfig = ".gortex.yaml"
+
 // agentConfigTarget reports whether path — as spelled or symlink-resolved —
 // is agent or editor configuration that runs commands or adds tools: a file in
-// agentConfigFiles, or anything under a .claude/hooks directory, sitting at a
-// project root. A project root is a repository or worktree root (it holds a
+// agentConfigFiles, or anything under a directory pattern, sitting at a
+// project root, or a .gortex.yaml anywhere. A project root is a repository or worktree root (it holds a
 // .git entry), the session's checkout (anchors), or a workspace / package root
 // (it holds a manifest such as go.mod or package.json) that is not inside a
 // test-fixture, example or template tree. Names compare case-insensitively.
@@ -243,6 +253,9 @@ func agentConfigTarget(path string, anchors ...string) (string, bool) {
 	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
 		vol := filepath.VolumeName(c)
 		parts := strings.FieldsFunc(c[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator })
+		if len(parts) > 0 && strings.EqualFold(parts[len(parts)-1], gortexRepoConfig) {
+			return c, true
+		}
 		for _, pattern := range agentConfigFiles {
 			start, ok := matchAgentConfig(parts, pattern)
 			if !ok {
@@ -261,12 +274,13 @@ func agentConfigTarget(path string, anchors ...string) (string, bool) {
 }
 
 // matchAgentConfig returns where pattern starts in parts: as the trailing
-// components for a file, or anywhere with something beneath it for a hooks
-// directory.
+// components for a file, or anywhere with something beneath it for a
+// directory pattern ending in "**".
 func matchAgentConfig(parts, pattern []string) (int, bool) {
-	if pattern[len(pattern)-1] == "hooks" {
-		for i := 0; i+len(pattern) < len(parts); i++ {
-			if componentsEqualFold(parts[i:i+len(pattern)], pattern) {
+	if pattern[len(pattern)-1] == "**" {
+		dir := pattern[:len(pattern)-1]
+		for i := 0; i+len(dir) < len(parts); i++ {
+			if componentsEqualFold(parts[i:i+len(dir)], dir) {
 				return i, true
 			}
 		}

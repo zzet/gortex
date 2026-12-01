@@ -133,9 +133,12 @@ presence of one:
   `Makefile`, and are yours to review. Only the repository's own config is
   read: a `core.hooksPath` set in your global or system git config is not
   consulted.
-- **Agent and editor configuration that runs commands or adds tools is not
-  writable from the agent channel:** `.claude/settings.json`,
-  `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
+- **Agent and editor configuration that runs commands, adds tools or
+  instructs agents is not writable from the agent channel:**
+  `.claude/settings.json`, `.claude/settings.local.json`, anything under
+  `.claude/hooks/`, `.claude/commands/`, `.claude/agents/` or
+  `.claude/skills/` (so `generate_skill` cannot write its default
+  `.claude/skills/<name>/` destination for an agent), `.mcp.json`,
   `.cursor/mcp.json`, `.cursor/hooks.json`, `.cursor/environment.json`,
   `.vscode/tasks.json`, `.vscode/mcp.json`, `.vscode/settings.json`,
   `.devcontainer.json`, `.devcontainer/devcontainer.json` (and
@@ -148,9 +151,12 @@ presence of one:
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
   symlinks are resolved. Agent configuration in a subdirectory with no project
   manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
-  tree, stays writable and is your responsibility to review. Other files that influence what runs remain writable and are your
-  responsibility to review like any agent-authored change: `.gortex.yaml`,
-  `.envrc`, `.pre-commit-config.yaml`,
+  tree, stays writable and is your responsibility to review. Gortex's own
+  `.gortex.yaml` is refused in every directory, fixtures included: the daemon
+  reads the workspace a session is routed to from the nearest one above the
+  client's working directory. Other files that influence what runs remain
+  writable and are your responsibility to review like any agent-authored
+  change: `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
   `CLAUDE.md`.
 - These agent-channel checks apply to sessions that carry a working directory.
