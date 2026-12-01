@@ -542,11 +542,12 @@ func extractBodyForVerify(ctx context.Context, s *Server, n *graph.Node) string 
 		return ""
 	}
 	disablePendingSymbolCapture(ctx)
-	source, _, _, err := readLines(abs, n.StartLine, n.EndLine, 0)
+	source, _, _, err := s.readLinesForCtx(ctx, abs, n.StartLine, n.EndLine, 0)
 	if err != nil {
 		return ""
 	}
-	return truncateBody(source, verifyBodyMaxLines, verifyBodyMaxChars)
+	// The body is sent to the configured LLM: withhold secrets first.
+	return truncateBody(s.redactNodeForRead(n, source), verifyBodyMaxLines, verifyBodyMaxChars)
 }
 
 // truncateBody keeps the first maxLines non-blank lines, then

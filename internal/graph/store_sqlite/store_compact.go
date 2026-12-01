@@ -207,6 +207,10 @@ func (s *Store) runMaintenance(ctx context.Context, job maintenanceJob, quiesce 
 		return fmt.Errorf("%w: %s: lane occupied: %w", ErrMaintenanceBusy, job, err)
 	}
 	defer s.maintenanceGate.Unlock()
+	if job != maintenanceWALReclaim {
+		s.maintenanceOtherJobs.Add(1)
+		defer s.maintenanceOtherJobs.Add(-1)
+	}
 	if quiesce {
 		if err := s.awaitMaintenanceQuiescence(runCtx, job, deadline); err != nil {
 			s.maintenanceDeferrals.Add(1)

@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -1372,7 +1371,7 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 		if ir == nil || len(ir.ByDepth[1]) < highRiskD1Threshold {
 			continue
 		}
-		edit, ok := s.identityEditForSymbol(cs.ID)
+		edit, ok := s.identityEditForSymbol(ctx, cs.ID)
 		if !ok {
 			continue
 		}
@@ -1402,7 +1401,7 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 // [StartLine,EndLine] range with its current source. Fed to buildSimulation it
 // yields the symbol's broken-callers / impact preview without changing disk. Only
 // nodes with a known range under the indexed root are eligible.
-func (s *Server) identityEditForSymbol(id string) (lsp.WorkspaceEdit, bool) {
+func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.WorkspaceEdit, bool) {
 	// Base read on purpose: this range is the "before" side the simulation
 	// is compared against.
 	n := s.graph.GetNode(id)
@@ -1413,7 +1412,7 @@ func (s *Server) identityEditForSymbol(id string) (lsp.WorkspaceEdit, bool) {
 	if err != nil || abs == "" {
 		return lsp.WorkspaceEdit{}, false
 	}
-	data, rerr := os.ReadFile(abs)
+	data, rerr := s.readFileWithinRepo(ctx, abs)
 	if rerr != nil {
 		return lsp.WorkspaceEdit{}, false
 	}

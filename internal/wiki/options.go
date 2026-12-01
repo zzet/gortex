@@ -108,6 +108,11 @@ type Options struct {
 	// Force suppresses any "already exists" diagnostics — the
 	// writer is idempotent regardless.
 	Force bool
+	// GuardWrite, when set, vets every absolute path the writer is about to
+	// create or replace; a non-nil error aborts the flush before that file
+	// is written. The MCP tool uses it to apply its per-file write
+	// confinement beneath OutputDir.
+	GuardWrite func(absPath string) error
 	// GeneratedAt is the timestamp stamped into the page front-matter.
 	// Captured once so a single generation is internally consistent and
 	// so callers/tests can pin it for reproducible output. Defaults to

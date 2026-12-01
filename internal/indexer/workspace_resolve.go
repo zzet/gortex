@@ -187,9 +187,10 @@ func (mi *MultiIndexer) bestRepoPrefixForSpellingLocked(path string, canonicalRo
 // closed exactly as before.
 //
 // A root too broad to be anyone's project — `/`, a Windows drive root,
-// the home directory — is refused outright even though it lexically
-// contains every tracked repo. Containment is only a meaningful boundary
-// when the directory was a deliberate choice, and those three are what an
+// the home directory, or an ancestor of it that is not a git work-tree
+// root — is refused outright even though it lexically contains every
+// tracked repo. Containment is only a meaningful boundary when the
+// directory was a deliberate choice, and the first three are what an
 // editor hands us when it has NOT made one: resolveLaunchCWD falls back to
 // them when no workspace hint is available. Binding them would turn "the
 // client forgot to set a cwd" into a session scoped to the entire graph.
@@ -228,19 +229,14 @@ func (mi *MultiIndexer) ContainedReposScope(cwd string) (repos []string, workspa
 	return repos, workspaces, true
 }
 
-// unsafeScopeRootReason applies the broad-root guard to both the spelling a
-// client supplied and the existing filesystem identity behind it. Without the
-// canonical arm, a symlink to $HOME or / could pass the lexical check and bind
-// a session to every repository below that dangerous root.
+// unsafeScopeRootReason applies the broad-root guard to a session cwd before
+// it binds the repositories below it. UnsafeIndexRootReason already checks
+// the spelling a client supplied, its symlink-resolved form and its
+// filesystem identity, so a link to $HOME or / cannot bind a session to every
+// repository below that root. A git workspace that contains $HOME (a
+// devcontainer) binds, consistent with tracking it.
 func unsafeScopeRootReason(root string) string {
-	if reason := UnsafeIndexRootReason(root); reason != "" {
-		return reason
-	}
-	canonical := pathkey.CanonicalExistingRoot(root)
-	if canonical == filepath.Clean(root) {
-		return ""
-	}
-	return UnsafeIndexRootReason(canonical)
+	return UnsafeIndexRootReason(root)
 }
 
 // effectiveWorkspaceLocked returns a tracked repo's effective workspace

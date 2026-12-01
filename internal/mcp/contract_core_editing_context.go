@@ -58,6 +58,9 @@ func fileEditingContextContext(ctx context.Context, reader graph.Reader, path st
 	return result, nil
 }
 
+// fileStoreRowsBudget caps the one checked store scope of a file response.
+const fileStoreRowsBudget = 30 * time.Millisecond
+
 // withFileStoreRows gives every section of one file response the SAME 30ms
 // cancellable, coherent selected-store scope. No legacy API is a fallback.
 func withFileStoreRows(ctx context.Context, reader graph.Reader, consume func(graph.FileEditingContextRows) error) error {
@@ -65,7 +68,14 @@ func withFileStoreRows(ctx context.Context, reader graph.Reader, consume func(gr
 	// it expires, a labelled pending reply may still read useful canonical
 	// rows. This scope earns no projection freshness or retry permission and
 	// remains bounded by both the caller's hard deadline and its own 30ms cap.
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	return withCheckedStoreRows(ctx, reader, fileStoreRowsBudget, consume)
+}
+
+// withCheckedStoreRows runs consume in one checked, revision-validated
+// selected-store scope capped at budget and by the caller's deadline. The
+// rows are usable only when it returns nil.
+func withCheckedStoreRows(ctx context.Context, reader graph.Reader, budget time.Duration, consume func(graph.FileEditingContextRows) error) error {
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	selected := reader
 	var core *contractCoreEdges

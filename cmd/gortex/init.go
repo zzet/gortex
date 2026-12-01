@@ -677,7 +677,13 @@ func ensureGlobalConfig(root string) error {
 	if err != nil {
 		return err
 	}
-	if err := gc.AddRepo(config.RepoEntry{Path: root}); err != nil {
+	entry := config.RepoEntry{Path: root}
+	// `init --force` past the broad-root guard records the same opt-in as
+	// `gortex track --force`, or the daemon refuses this entry on every start.
+	if initForce && indexer.UnsafeIndexRootReason(root) != "" {
+		entry.AllowBroadRoot = true
+	}
+	if err := gc.AddRepo(entry); err != nil {
 		return err
 	}
 	if err := gc.Save(); err != nil {

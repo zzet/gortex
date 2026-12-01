@@ -111,7 +111,7 @@ func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
 		return false
 	}
 
-	src, err := os.ReadFile(absPath)
+	src, err := readFileWithinRoot(idx.rootPath, absPath)
 	if err != nil {
 		return false
 	}

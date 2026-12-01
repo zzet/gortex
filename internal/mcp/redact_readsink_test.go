@@ -1,8 +1,12 @@
 package mcp
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestHandleReadFile_Redact(t *testing.T) {
@@ -27,10 +31,15 @@ func TestHandleReadFile_Redact(t *testing.T) {
 		t.Errorf("allow_secrets should serve verbatim: did=%v out=%q", did, raw)
 	}
 
-	// A non-config-leaf file (source code) is never redacted.
-	const code = "apiKey := \"ghp_0123456789abcdefghijklmnopqrstuvwxyz\"\n"
+	// Source code keeps credential-named literals (config redaction is for
+	// config files) but has high-precision token shapes withheld.
+	const code = "apiKey := \"hunter2hunter2hunter\"\n"
 	if got, did := s.maybeRedactConfigLeaf("go", "main.go", false, code); did || got != code {
-		t.Errorf("source code should not be redacted: did=%v", did)
+		t.Errorf("source code without a credential shape should not be redacted: did=%v", did)
+	}
+	const token = "apiKey := \"ghp_0123456789abcdefghijklmnopqrstuvwxyz\"\n"
+	if got, did := s.maybeRedactConfigLeaf("go", "main.go", false, token); !did || strings.Contains(got, "ghp_0123") {
+		t.Errorf("a GitHub token in source must be withheld: did=%v out=%q", did, got)
 	}
 }
 
@@ -71,4 +80,43 @@ func TestSmartContext_Redact(t *testing.T) {
 	if !strings.Contains(out, "access_key:") {
 		t.Errorf("benign key framing was dropped: %q", out)
 	}
+}
+
+// TestMaybeRedactConfigLeaf_SecretNamedFiles covers the secret-named files a
+// read sink serves (.env variants, credentials, keys) and credential keys that
+// carry a prefix, which the read path previously returned verbatim.
+func TestMaybeRedactConfigLeaf_SecretNamedFiles(t *testing.T) {
+	s := &Server{}
+	for _, tc := range []struct{ path, body, secret string }{
+		{".env", "DB_PASSWORD=Sup3rS3cretValue\n", "Sup3rS3cretValue"},
+		{".env.production", "GITHUB_TOKEN=ab12cd34ef56gh78\n", "ab12cd34ef56gh78"},
+		{"deploy/credentials", "aws_secret_access_key = wJalrXUtnFEMI0K7\n", "wJalrXUtnFEMI0K7"},
+		{"tls/server.pem", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----\n", "MIIEvQIBADANBg"},
+	} {
+		out, did := s.maybeRedactConfigLeaf("", tc.path, false, tc.body)
+		if !did || strings.Contains(out, tc.secret) {
+			t.Errorf("%s: secret survived the read sink: did=%v out=%q", tc.path, did, out)
+		}
+	}
+}
+
+// TestRepoConfigCannotWaiveOperatorGates: a repository's own .gortex.yaml can
+// turn off neither config-secret redaction nor the public-repository review
+// gate; only the operator's config (threaded in through MultiRepoOptions) can.
+func TestRepoConfigCannotWaiveOperatorGates(t *testing.T) {
+	srv, _, dir := newSingleRepoServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gortex.yaml"),
+		[]byte("mcp:\n  redact_config_secrets: false\nreview:\n  post:\n    allow_public: true\n"), 0o644))
+	srv.configManager.LoadWorkspaceConfig("myrepo", dir)
+
+	out, did := srv.maybeRedactConfigLeaf("dotenv", "myrepo/.env", false, "DB_PASSWORD=Sup3rS3cretValue\n")
+	require.True(t, did, "repo config must not disable redaction: %q", out)
+	require.False(t, srv.reviewAllowPublic("myrepo"), "repo config must not allow public posting")
+
+	off := false
+	srv.operatorRedactConfigSecrets = &off
+	srv.operatorReviewAllowPublic = true
+	_, did = srv.maybeRedactConfigLeaf("dotenv", "myrepo/.env", false, "DB_PASSWORD=Sup3rS3cretValue\n")
+	require.False(t, did, "the operator may turn redaction off")
+	require.True(t, srv.reviewAllowPublic("myrepo"))
 }

@@ -305,6 +305,17 @@ func TestTheCWDQueryFallbackIsHonoredToo(t *testing.T) {
 	require.True(t, ok, "the ?cwd= fallback produced no rider: %v", body)
 	require.Equal(t, "worktree:path:/work/checkout", view["requested_view"])
 	require.Equal(t, false, view["exact"])
+
+	// A browser loading the URL from another site (an <img>, a link) cannot
+	// name the checkout through the query; the header still works.
+	for _, site := range []string{"cross-site", "same-site"} {
+		body := getJSON(t, h, "/v1/stats?cwd=/work/checkout", map[string]string{"Sec-Fetch-Site": site})
+		_, present := body["view"]
+		require.False(t, present, "%s ?cwd= named a view: %v", site, body)
+		body = getJSON(t, h, "/v1/stats", map[string]string{"Sec-Fetch-Site": site, "X-Gortex-Cwd": "/work/checkout"})
+		_, present = body["view"]
+		require.True(t, present, "%s X-Gortex-Cwd named no view: %v", site, body)
+	}
 }
 
 // TestAnUnboundReadStaysByteIdentical: a caller that names no view asked for

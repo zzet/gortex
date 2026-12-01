@@ -210,6 +210,12 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 	for _, path := range paths {
 		// Admission applies to every spelling, even when two names resolve
 		// to the same lock. A denied alias must never disappear in dedupe.
+		// Every source mutation is admitted here (commitFileMutation refuses
+		// an unadmitted path), which makes this the choke point for the Git
+		// metadata refusal as well.
+		if err := guardGitMetadataMutation(ctx, path); err != nil {
+			return ctx, nil, err
+		}
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
 			return ctx, nil, err
 		}
@@ -652,9 +658,7 @@ func (s *Server) awaitSourceMutations(ctx context.Context, admission sourceMutat
 			if outcome.checkoutScoped {
 				// A queued checkout publication is asynchronous: the
 				// acknowledgement never waits on it, as a local ACK does not.
-				lap := s.beginAcknowledgementLap(ctx, editAckReindexWait)
-				lap.applicable = false
-				lap.finish()
+				s.recordUnwaitedReindex(ctx)
 			}
 			if outcome.Err == nil && outcome.Receipt != "" {
 				outcome.Err = editGateCheckoutACKSeed(ctx, s)
@@ -689,9 +693,7 @@ func (s *Server) awaitSourceMutations(ctx context.Context, admission sourceMutat
 	}
 	if admission.policy.local() {
 		// The committed source call took the local path without a publication wait.
-		lap := s.beginAcknowledgementLap(ctx, editAckReindexWait)
-		lap.applicable = false
-		lap.finish()
+		s.recordUnwaitedReindex(ctx)
 		outcome := receipt.outcome(true)
 		if err := editGateCheckoutACKSeed(ctx, s); err != nil {
 			outcome.Err = err
