@@ -236,9 +236,10 @@ How an entry is read:
 What to expect:
 
 - The tool runs when a repository is first indexed, and again on a daemon
-  start that finds the repository's files changed. It is a whole-repository
-  run each time: an edit is not reflected in the imported edges until the
-  next run.
+  start that finds the repository's files changed. To run it again with
+  nothing changed, start the daemon once with
+  `GORTEX_WARMUP_FORCE_ENRICH=1`. It is a whole-repository run each time:
+  an edit is not reflected in the imported edges until the next run.
 - An entry that lists two languages runs the tool once for each.
 - The run shares the per-repository enrichment time limit: ten minutes
   plus 40 ms per symbol node, capped at ninety minutes, or exactly
