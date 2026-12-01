@@ -26,14 +26,29 @@ import (
 // A already-cancelled request context reproduces that deterministically: with
 // the index bound to it, TrackRepoCtx fails immediately and nothing registers.
 func TestTrackRepositoryDetachesFirstIndexFromRequestLifetime(t *testing.T) {
+	forEachTrackRole(t, testTrackRepositoryDetachesFirstIndexFromRequestLifetime)
+}
+
+// forEachTrackRole runs a track test from the operator channel and from an
+// agent session (whose track target must be a git work-tree root).
+func forEachTrackRole(t *testing.T, run func(t *testing.T, role func(context.Context) context.Context, repo string)) {
+	t.Run("operator", func(t *testing.T) {
+		repo := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(repo, "lib.go"), []byte("package lib\n\nfunc Tracked() {}\n"), 0o644))
+		run(t, WithOperatorRole, repo)
+	})
+	t.Run("agent", func(t *testing.T) {
+		repo := filepath.Join(t.TempDir(), "repo")
+		gitInitWorktreeRepo(t, repo)
+		run(t, func(ctx context.Context) context.Context { return WithSessionCWD(ctx, repo) }, repo)
+	})
+}
+
+func testTrackRepositoryDetachesFirstIndexFromRequestLifetime(t *testing.T, role func(context.Context) context.Context, repo string) {
 	srv, mi := newWorktreeMCPServer(t)
 	require.Empty(t, mi.AllMetadata(), "fixture must start with no tracked repo")
 
-	repo := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(repo, "lib.go"),
-		[]byte("package lib\n\nfunc Tracked() {}\n"), 0o644))
-
-	ctx, cancel := context.WithCancel(WithOperatorRole(context.Background()))
+	ctx, cancel := context.WithCancel(role(context.Background()))
 	cancel() // the daemon ended the request lifetime
 
 	req := mcplib.CallToolRequest{}
@@ -59,7 +74,7 @@ func TestTrackRepositoryDetachesFirstIndexFromRequestLifetime(t *testing.T) {
 	require.Len(t, mi.AllMetadata(), 1,
 		"the first index must register the repo even though the request was cancelled")
 
-	second, err := srv.handleTrackRepository(WithOperatorRole(context.Background()), req)
+	second, err := srv.handleTrackRepository(role(context.Background()), req)
 	require.NoError(t, err)
 	require.False(t, second.IsError)
 	// The property is that the second call finds the repo instead of starting
@@ -81,13 +96,13 @@ func TestTrackRepositoryDetachesFirstIndexFromRequestLifetime(t *testing.T) {
 // already passed leaves no room to wait, so the answer must come back
 // immediately and must not be an error.
 func TestTrackRepositoryAnswersBeforeTheRequestDeadline(t *testing.T) {
+	forEachTrackRole(t, testTrackRepositoryAnswersBeforeTheRequestDeadline)
+}
+
+func testTrackRepositoryAnswersBeforeTheRequestDeadline(t *testing.T, role func(context.Context) context.Context, repo string) {
 	srv, mi := newWorktreeMCPServer(t)
 
-	repo := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(repo, "lib.go"),
-		[]byte("package lib\n\nfunc Deadlined() {}\n"), 0o644))
-
-	ctx, cancel := context.WithDeadline(WithOperatorRole(context.Background()), time.Now().Add(-time.Second))
+	ctx, cancel := context.WithDeadline(role(context.Background()), time.Now().Add(-time.Second))
 	defer cancel()
 
 	req := mcplib.CallToolRequest{}
@@ -115,7 +130,7 @@ func TestTrackRepositoryAnswersBeforeTheRequestDeadline(t *testing.T) {
 	// once that goroutine released its in-flight guard, so polling it is both
 	// the assertion and the barrier.
 	require.Eventually(t, func() bool {
-		follow, followErr := srv.handleTrackRepository(WithOperatorRole(context.Background()), req)
+		follow, followErr := srv.handleTrackRepository(role(context.Background()), req)
 		return followErr == nil && follow != nil && !follow.IsError &&
 			strings.Contains(extractTextFromContent(t, follow.Content), "already tracked")
 	}, 30*time.Second, 25*time.Millisecond,
