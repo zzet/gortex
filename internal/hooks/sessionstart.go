@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/profiles"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/toolref"
 )
 
@@ -401,14 +402,14 @@ func renderCwdCoverage(cwd string, s *daemon.StatusResponse) string {
 		// A repo still warming up reports zero nodes; that is not its size.
 		if exact.Loading || (!s.Ready && exact.Nodes == 0) {
 			return fmt.Sprintf("**cwd `%s` is tracked** as repo `%s` (workspace: `%s`, still loading). Enforcement is active.\n",
-				abs, name, exact.Workspace)
+				hookLabel(abs), name, hookLabel(exact.Workspace))
 		}
 		if s.CountsUnknown {
 			return fmt.Sprintf("**cwd `%s` is tracked** as repo `%s` (workspace: `%s`). Enforcement is active.\n",
-				abs, name, exact.Workspace)
+				hookLabel(abs), name, hookLabel(exact.Workspace))
 		}
 		return fmt.Sprintf("**cwd `%s` is tracked** as repo `%s` (workspace: `%s`, %d nodes). Enforcement is active.\n",
-			abs, name, exact.Workspace, exact.Nodes)
+			hookLabel(abs), name, hookLabel(exact.Workspace), exact.Nodes)
 	case len(contained) > 0:
 		// cwd is a parent of one or more tracked repos.
 		names := make([]string, 0, len(contained))
@@ -435,17 +436,17 @@ func renderCwdCoverage(cwd string, s *daemon.StatusResponse) string {
 			"This cwd is not itself a tracked repo, so a tool call with no explicit scope fans out across "+
 			"all %d repos. To target one repo, prefix file paths with the repo name "+
 			"(e.g. `%s/path/to/file.go`) or pass an explicit `repo:` filter.\n",
-			abs, len(contained), summary, len(contained), example)
+			hookLabel(abs), len(contained), summary, len(contained), example)
 	default:
 		if pendingAutomaticCheckout(abs, s.TrackedRepos) {
 			if view := routedAutomaticCheckout(abs); view != nil {
 				return fmt.Sprintf("**cwd `%s` is tracked** as an automatic checkout of repo `%s` (checkout `%s`). Enforcement is active.\n",
-					abs, view.RepoPrefix, view.CheckoutID)
+					hookLabel(abs), hookLabel(view.RepoPrefix), hookLabel(view.CheckoutID))
 			}
-			return fmt.Sprintf("⏳ **Checkout discovery is pending for cwd `%s`.** %s\n", abs, agents.PendingAutomaticCheckoutGuidance)
+			return fmt.Sprintf("⏳ **Checkout discovery is pending for cwd `%s`.** %s\n", hookLabel(abs), agents.PendingAutomaticCheckoutGuidance)
 		}
 		return fmt.Sprintf("⚠️  **cwd `%s` is not covered by any tracked repo.** Read/Grep/Glob/Bash will fall through to soft guidance only — graph tools won't be available for this directory.\n\nTo enable enforcement: `gortex track %s`\n",
-			abs, abs)
+			hookLabel(abs), hookLabel(abs))
 	}
 }
 
@@ -463,9 +464,9 @@ func prefixCollisionCoverage(cwd string, repos []daemon.TrackedRepoStatus) strin
 	}
 	remedy := "Set a unique name in the global config and run `gortex daemon reload`."
 	if collision.OwnerState == "missing" {
-		remedy = fmt.Sprintf("The owner no longer exists; inspect `gortex untrack %s` for that owner before retrying.", collision.OwnerPath)
+		remedy = fmt.Sprintf("The owner no longer exists; inspect `gortex untrack %s` for that owner before retrying.", hookLabel(collision.OwnerPath))
 	}
-	return fmt.Sprintf("Gortex cannot admit `%s`: prefix_collision for `%s`, owned by `%s`. %s Native file reads and edits remain available.\n", collision.Path, collision.Prefix, collision.OwnerPath, remedy)
+	return fmt.Sprintf("Gortex cannot admit `%s`: prefix_collision for `%s`, owned by `%s`. %s Native file reads and edits remain available.\n", hookLabel(collision.Path), hookLabel(collision.Prefix), hookLabel(collision.OwnerPath), remedy)
 }
 
 // trackedRepoName labels a tracked repo for display. The daemon leaves Name
@@ -473,12 +474,12 @@ func prefixCollisionCoverage(cwd string, repos []daemon.TrackedRepoStatus) strin
 // then to the checkout directory's base name (#933).
 func trackedRepoName(r daemon.TrackedRepoStatus) string {
 	if r.Name != "" {
-		return r.Name
+		return hookLabel(r.Name)
 	}
 	if r.Prefix != "" {
-		return r.Prefix
+		return hookLabel(r.Prefix)
 	}
-	return filepath.Base(r.Path)
+	return hookLabel(filepath.Base(r.Path))
 }
 
 func pendingAutomaticCheckout(cwd string, repos []daemon.TrackedRepoStatus) bool {
@@ -603,3 +604,7 @@ func formatDuration(secs int64) string {
 		return fmt.Sprintf("%ds", s)
 	}
 }
+
+// hookLabel renders a repository-controlled string (repo name, prefix,
+// workspace, path) as one bounded, inert line for hook output.
+func hookLabel(s string) string { return textsafe.InlineLabel(s, 200) }

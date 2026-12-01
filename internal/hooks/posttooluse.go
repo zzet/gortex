@@ -181,11 +181,11 @@ func postGrep(input postHookInput) string {
 		if n == nil {
 			continue
 		}
-		label := n.Name
+		label := hookLabel(n.Name)
 		if n.Kind != "" {
-			label = n.Kind + " " + n.Name
+			label = hookLabel(n.Kind) + " " + label
 		}
-		enriched = append(enriched, fmt.Sprintf("  %s:%d → %s", h.path, h.line, label))
+		enriched = append(enriched, fmt.Sprintf("  %s:%d → %s", hookLabel(h.path), h.line, label))
 	}
 	if len(enriched) == 0 {
 		return ""

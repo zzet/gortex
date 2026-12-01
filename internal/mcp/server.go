@@ -40,6 +40,7 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/telemetry"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tokens"
 	"github.com/zzet/gortex/internal/toolref"
 )
@@ -1839,6 +1840,10 @@ func (s *Server) liveInstructionFacts(cwd string) string {
 
 	if repos := s.trackedRepoNames(cwd); len(repos) > 0 {
 		const maxNames = 8
+		repos = append([]string(nil), repos...)
+		for i := range repos {
+			repos[i] = textsafe.InlineLabel(repos[i], 64)
+		}
 		shown, suffix := repos, ""
 		if len(repos) > maxNames {
 			shown = repos[:maxNames]
@@ -1849,7 +1854,7 @@ func (s *Server) liveInstructionFacts(cwd string) string {
 	}
 
 	if proj := s.activeProjectName(cwd); proj != "" {
-		lines = append(lines, fmt.Sprintf("Active project: %s.", proj))
+		lines = append(lines, fmt.Sprintf("Active project: %s.", textsafe.InlineLabel(proj, 64)))
 	}
 
 	if s.readinessBroadcaster != nil {

@@ -123,7 +123,7 @@ func worktreeViewNote(root string, view *daemon.ProbeView) string {
 func worktreeReadDeny(filePath, root string, st fileIndexStatus) string {
 	sel := worktreeViewSelector(root)
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Gortex] BLOCKED: Read of %s (%d symbols indexed). Call `explore` first, then use `read` instead — both with the worktree's view:\n", filePath, st.Count)
+	fmt.Fprintf(&b, "[Gortex] BLOCKED: Read of %s (%d symbols indexed). Call `explore` first, then use `read` instead — both with the worktree's view:\n", hookLabel(filePath), st.Count)
 	b.WriteString(worktreeViewNote(root, st.View))
 	fmt.Fprintf(&b, "  - `read(target:{symbol:\"<id>\"}, %s)` — one symbol\n", sel)
 	fmt.Fprintf(&b, "  - `read(target:{symbols:[\"<id>\"]}, %s)` — several symbols\n", sel)
@@ -139,7 +139,7 @@ func worktreeReadDeny(filePath, root string, st fileIndexStatus) string {
 // Read proceeds; the advice is what to do once the view answers.
 func worktreeReadAdvisory(filePath, root string, st fileIndexStatus) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Gortex] %s is not in the graph yet; this Read proceeds.\n", filePath)
+	fmt.Fprintf(&b, "[Gortex] %s is not in the graph yet; this Read proceeds.\n", hookLabel(filePath))
 	b.WriteString(worktreeViewNote(root, st.View))
 	fmt.Fprintf(&b, "  - once indexed: `read(operation:\"summary\", target:{file:\"<path>\"}, %s)`\n", worktreeViewSelector(root))
 	b.WriteString(toolref.MCPRequiredLine())
@@ -151,7 +151,7 @@ func worktreeReadAdvisory(filePath, root string, st fileIndexStatus) string {
 func worktreeSearchDeny(tool, query, root string) string {
 	sel := worktreeViewSelector(root)
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Gortex] BLOCKED: %s `%s` targets indexed source. Use the indexed search surface instead, with the worktree's view:\n", tool, query)
+	fmt.Fprintf(&b, "[Gortex] BLOCKED: %s `%s` targets indexed source. Use the indexed search surface instead, with the worktree's view:\n", tool, hookLabel(query))
 	b.WriteString(worktreeViewNote(root, nil))
 	fmt.Fprintf(&b, "  - `search(operation:\"text\", query:\"<literal>\", %s)` — literal or regex-related source lookup\n", sel)
 	fmt.Fprintf(&b, "  - `search(operation:\"symbols\", query:\"<name>\", %s)` — symbol lookup\n", sel)

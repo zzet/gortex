@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // Startup admission for configured repositories.
@@ -30,6 +31,7 @@ func ServerInstructionsLoading(repo, phase string, percent int) string {
 	if strings.TrimSpace(repo) == "" {
 		repo = "this repository"
 	}
+	repo = instructionLabel(repo)
 	return fmt.Sprintf("Gortex is LOADING %s after a restart (%s, %d%%). "+
 		"Graph tools return repo_loading (retryable) until it is ready; they start working in place, "+
 		"no reconnect is needed. Until then, retry shortly, continue with work that does not need the graph, "+
@@ -62,6 +64,7 @@ func ServerInstructionsUnavailable(repo, reason string) string {
 	if strings.TrimSpace(repo) == "" {
 		repo = "this repository"
 	}
+	repo, reason = instructionLabel(repo), instructionLabel(reason)
 	return fmt.Sprintf("Gortex is connected but could not load %s after the restart: %s.\n\n"+
 		"Graph tools return repo_unavailable for it. To repair, run `gortex track %s` to index it again, "+
 		"or `gortex doctor` to diagnose. Until then fall back to your own file reads and text search.",
@@ -71,6 +74,7 @@ func ServerInstructionsUnavailable(repo, reason string) string {
 // RepoLoadingSuggestion is the remedy text a repo_loading refusal carries. It
 // never suggests tracking: the repository is already configured.
 func RepoLoadingSuggestion(repo string) string {
+	repo = instructionLabel(repo)
 	return fmt.Sprintf("Gortex is still loading %s after a restart; tools start working in place, no reconnect needed. "+
 		"Retry shortly. Do not change tracking configuration.", repo)
 }
@@ -81,6 +85,7 @@ func RepoUnavailableSuggestion(rec indexer.RepoLoad) string {
 	if rec.ErrorCode == string(ErrCodePrefixCollision) {
 		return PrefixCollisionSuggestion(rec)
 	}
+	rec.Root, rec.OwnerPath = instructionLabel(rec.Root), instructionLabel(rec.OwnerPath)
 	if rec.State == indexer.RepoLoadMissing {
 		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`.", rec.Root, rec.Root)
 	}
@@ -90,6 +95,7 @@ func RepoUnavailableSuggestion(rec indexer.RepoLoad) string {
 // PrefixCollisionSuggestion uses only the captured owner evidence. Missing
 // means an observed ENOENT, never a timeout or permission failure.
 func PrefixCollisionSuggestion(rec indexer.RepoLoad) string {
+	rec.Root, rec.OwnerPath, rec.Prefix = instructionLabel(rec.Root), instructionLabel(rec.OwnerPath), instructionLabel(rec.Prefix)
 	if rec.OwnerState == "missing" {
 		return fmt.Sprintf("The owner %s no longer exists. Inspect `gortex untrack %s` for that owner before retrying %s.", rec.OwnerPath, rec.OwnerPath, rec.Root)
 	}
@@ -100,6 +106,11 @@ func ServerInstructionsPrefixCollision(rec indexer.RepoLoad) string {
 	return "Gortex cannot admit this configured root (prefix_collision). " + PrefixCollisionSuggestion(rec) +
 		" Graph tools cannot answer for this root until its prefix is unique. Native file reads and edits remain available."
 }
+
+// instructionLabel renders a repository-controlled string (repo name, prefix,
+// root path, failure reason) as one bounded, inert line before it is formatted
+// into guidance an agent is told to follow.
+func instructionLabel(s string) string { return textsafe.InlineLabel(s, 200) }
 
 // loadingPhaseLabel names the warmup phase; before the first phase is
 // published the daemon is still seeding its checkout catalog.

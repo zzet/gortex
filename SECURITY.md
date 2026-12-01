@@ -334,8 +334,9 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   passwords, a Kubernetes Secret's data, and values on the lines after a
   credential key are replaced with `«redacted»`; references (`${VAR}`,
   `{{ … }}`), settings (`enabled`, `include`), paths and identifiers under such
-  keys stay readable. From every other file, only high-precision credential
-  shapes are withheld: private-key blocks, AWS access-key ids (not AWS's
+  keys stay readable. From every other file (Markdown, plain text, source),
+  URL userinfo passwords (`scheme://user:pass@host`) and high-precision
+  credential shapes are withheld: private-key blocks, AWS access-key ids (not AWS's
   `…EXAMPLE` documentation ids), GitHub, GitLab, Slack, Stripe live, npm,
   SendGrid and OpenAI / Anthropic `sk-` keys. JWTs, Bearer / Basic header
   values and Google API keys are withheld from config files and review
@@ -351,6 +352,21 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   same redactor before any request is sent. `review.post.allow_public` is read
   only from your operator config (`~/.gortex/config.yaml`, the platform
   `.gortex.yaml` or `--config`).
+
+### Repository-controlled text in agent guidance
+
+Repository, directory, workspace and project names, file paths, and symbol ids
+and signatures are chosen by whoever authored the repository, and Gortex
+formats them into text an agent is told to follow: the initialize
+instructions, hook deny reasons and context, and localization completion text.
+Before they are formatted in, each is rendered as one bounded line: control
+and Unicode bidi / format characters are dropped, whitespace and newlines
+collapse to single spaces, backticks become a modifier apostrophe so the text
+cannot open a code span, and the length is capped with an ellipsis. Machine
+fields (JSON ids, the symbols a localization gate compares) keep their exact
+spelling. A `workspace:` or `project:` slug in a repository's `.gortex.yaml`
+must match `^[A-Za-z0-9._-]{1,64}$`; otherwise it is ignored with one warning
+and the default derived slug applies.
 
 ### Data at rest
 
