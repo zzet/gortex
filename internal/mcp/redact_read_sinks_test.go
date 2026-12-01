@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
@@ -134,6 +136,42 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	}
 	require.Contains(t, call("search_text", map[string]any{"query": "DB_PASSWORD"}), ".env",
 		"a query that still matches the redacted line keeps its row")
+	// Differential probes: a right and a wrong guess at the withheld value
+	// must produce byte-identical answers — rows, counts, the limit cut and
+	// the truncation stamp.
+	for label, pair := range map[string][2]map[string]any{
+		"regex alternation matching the placeholder": {
+			{"query": "DB_PASSWORD=(EnvS|[^A-Za-z0-9])", "regexp": true, "format": "json"},
+			{"query": "DB_PASSWORD=(EnvX|[^A-Za-z0-9])", "regexp": true, "format": "json"},
+		},
+		"truncation stamp at limit 1": {
+			{"query": "DB_PASSWORD=Env[S]", "regexp": true, "limit": 1, "format": "json"},
+			{"query": "DB_PASSWORD=Env[X]", "regexp": true, "limit": 1, "format": "json"},
+		},
+		"result slot consumption": {
+			{"query": "DB_PASSWORD=Env[S]|PLAIN=hello|host: localhost|func helper", "regexp": true, "limit": 1, "format": "json"},
+			{"query": "DB_PASSWORD=Env[X]|PLAIN=hello|host: localhost|func helper", "regexp": true, "limit": 1, "format": "json"},
+		},
+		"literal containing the placeholder word": {
+			{"query": "redacted", "format": "json"},
+			{"query": "redactex", "format": "json"},
+		},
+	} {
+		right, wrong := pair[0], pair[1]
+		require.Equal(t, stripQuery(call("search_text", wrong)), stripQuery(call("search_text", right)), "search_text %s", label)
+	}
+	for label, pair := range map[string][2]map[string]any{
+		"env value":  {{"use_site": "DB_PASSWORD=Env[S]", "regex": true, "format": "json"}, {"use_site": "DB_PASSWORD=Env[X]", "regex": true, "format": "json"}},
+		"yaml value": {{"use_site": "password: Yaml[S]", "regex": true, "format": "json"}, {"use_site": "password: Yaml[X]", "regex": true, "format": "json"}},
+	} {
+		right, wrong := pair[0], pair[1]
+		require.Equal(t, stripQuery(call("find_declaration", wrong)), stripQuery(call("find_declaration", right)), "find_declaration %s", label)
+	}
+	// search_ast predicates run over raw source: a match on a redacted line
+	// is withheld before the limit and the total.
+	filter := srv.astRedactionFilter(ctx, []astquery.Target{{AbsPath: filepath.Join(dir, ".env"), GraphPath: ".env"}})
+	require.False(t, filter(&astquery.Match{File: ".env", Line: 1, EndLine: 1}), "a match on the redacted line is withheld")
+	require.True(t, filter(&astquery.Match{File: ".env", Line: 2, EndLine: 2}), "a match on a clean line is kept")
 	require.NotContains(t, call("search_symbols", map[string]any{"query": "EnvSecretValue123", "assist": "off"}), ".env",
 		"the search_symbols content fallback must not confirm a withheld value")
 	check("batch_symbols", "batch_symbols", map[string]any{"ids": strings.Join(ids, ","), "include_source": true})
@@ -146,6 +184,15 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	}
 	// get_artifact serves a declared artifact's bytes through the same sink.
 	require.Empty(t, leaks(srv.redactForRead("", "deploy/secret.yaml", files["deploy/secret.yaml"])))
+}
+
+// stripQuery removes the echoed query / use_site and the once-per-session
+// rider so two probe answers compare on their results alone.
+func stripQuery(text string) string {
+	if i := strings.Index(text, "(Session note:"); i >= 0 {
+		text = text[:i]
+	}
+	return regexp.MustCompile(`"(query|use_site)":"(\\.|[^"\\])*"`).ReplaceAllString(text, "")
 }
 
 func toString(m map[string]any) string {

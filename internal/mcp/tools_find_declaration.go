@@ -77,10 +77,23 @@ func (s *Server) handleFindDeclaration(ctx context.Context, req mcp.CallToolRequ
 	kindFilter := parseDeclKindCSV(req.GetString("kind", ""))
 
 	// Stage 1 — locate the use sites.
-	matches, stage1Err := s.findUseSiteMatches(useSite, isRegex, pathPrefix, limit)
-	if stage1Err != nil {
-		return mcp.NewToolResultError("find_declaration: " + stage1Err.Error()), nil
+	// Lines with withheld secret values are redacted, and a row the redacted
+	// line alone does not support is withheld before the limit cut, so the
+	// use sites, the scan count and the truncation signal never depend on a
+	// withheld value (see redactTextMatches).
+	matches, scanned, refusal := searchRedactedTextMatches(limit, func(n int) ([]trigram.Match, *mcp.CallToolResult) {
+		found, err := s.findUseSiteMatches(useSite, isRegex, pathPrefix, n)
+		if err != nil {
+			return nil, mcp.NewToolResultError("find_declaration: " + err.Error())
+		}
+		return found, nil
+	}, func(found []trigram.Match) ([]trigram.Match, int) {
+		return s.redactTextMatches(found, useSite, isRegex, nil)
+	})
+	if refusal != nil {
+		return refusal, nil
 	}
+	matches = limitTextMatches(matches, limit)
 	if len(matches) == 0 {
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
 			"use_site":     useSite,
@@ -139,7 +152,7 @@ func (s *Server) handleFindDeclaration(ctx context.Context, req mcp.CallToolRequ
 	// number exactly like search_text's count did (#672). The signal is
 	// measured before the resolution pass drops sites, so a scan of
 	// exactly limit sites is disclosed even when every site resolved.
-	if boundByLimit(len(matches), limit) {
+	if boundByLimit(scanned, limit) {
 		stampLimitTruncation(resp, requestedLimit, limit, findDeclTruncationNote)
 	}
 	return s.respondJSONOrTOON(ctx, req, resp)

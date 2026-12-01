@@ -107,6 +107,7 @@ func (s *Server) searchSymbolsContentFallback(
 		}
 	}
 	exact = s.filterTextMatchesByResolvedScope(ctx, exact, resolved)
+	exact, _ = s.redactTextMatches(exact, term, false, exploreTextHasExactLiteral)
 	if len(exact) > searchSymbolsContentFallbackMaxMatches {
 		exact = exact[:searchSymbolsContentFallbackMaxMatches]
 	}
@@ -115,7 +116,6 @@ func (s *Server) searchSymbolsContentFallback(
 	}
 
 	enriched, _ := s.enrichTextMatchesContext(boundedCtx, exact, scope)
-	enriched = dropRedactedNonMatches(enriched, func(text string) bool { return exploreTextHasExactLiteral(text, term) })
 	if len(enriched) == 0 {
 		return nil
 	}

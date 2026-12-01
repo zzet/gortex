@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -104,6 +105,7 @@ func (s *Server) handleSearchAST(ctx context.Context, req mcp.CallToolRequest) (
 		Targets:  targets,
 		Resolver: astquery.DefaultLanguageResolver,
 		Limit:    limit,
+		Filter:   s.astRedactionFilter(ctx, targets),
 	}
 	// Honor explicit override; otherwise let the engine apply
 	// its per-mode default (true for detectors, false for raw
@@ -261,4 +263,74 @@ func intArg(args map[string]any, key string, def int) int {
 		return int(v)
 	}
 	return def
+}
+
+// astRedactionFilter returns the search_ast match filter that withholds a
+// structural match overlapping a line whose secret-shaped values are redacted.
+// Query predicates (#match?, #eq?) run over the raw source, so serving such a
+// match — even with its values replaced by the placeholder — would confirm the
+// withheld value. The filter runs before the limit and the total, so neither
+// depends on it either. Each file's redacted lines are computed once.
+func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Target) func(*astquery.Match) bool {
+	abs := make(map[string]string, len(targets))
+	for _, t := range targets {
+		abs[t.GraphPath] = t.AbsPath
+	}
+	type redactedLines struct {
+		all   bool
+		lines map[int]bool
+	}
+	cache := map[string]*redactedLines{}
+	var mu sync.Mutex
+	linesFor := func(m *astquery.Match) *redactedLines {
+		mu.Lock()
+		defer mu.Unlock()
+		if r, ok := cache[m.File]; ok {
+			return r
+		}
+		r := &redactedLines{}
+		cache[m.File] = r
+		path, ok := abs[m.File]
+		if !ok {
+			r.all = true
+			return r
+		}
+		raw, err := s.readFileWithinRepo(ctx, path)
+		if err != nil {
+			r.all = true
+			return r
+		}
+		red := s.redactForRead(m.Language, m.File, string(raw))
+		if red == string(raw) {
+			return r
+		}
+		before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
+		if len(before) != len(after) {
+			r.all = true
+			return r
+		}
+		r.lines = map[int]bool{}
+		for i := range before {
+			if before[i] != after[i] {
+				r.lines[i+1] = true
+			}
+		}
+		return r
+	}
+	return func(m *astquery.Match) bool {
+		r := linesFor(m)
+		if r.all {
+			return false
+		}
+		end := m.EndLine
+		if end < m.Line {
+			end = m.Line
+		}
+		for line := m.Line; line <= end; line++ {
+			if r.lines[line] {
+				return false
+			}
+		}
+		return true
+	}
 }

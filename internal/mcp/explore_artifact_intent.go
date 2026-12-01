@@ -393,8 +393,8 @@ func (s *Server) gatherExploreArtifactLane(ctx context.Context, intent exploreAr
 		} else {
 			matches = s.indexer.GrepText(probe, exploreArtifactTextHitLimit)
 		}
+		matches, _ = s.redactTextMatches(matches, probe, false, nil)
 		enriched, _ := s.enrichTextMatchesContext(ctx, matches, scope)
-		enriched = dropRedactedNonMatches(enriched, func(text string) bool { return strings.Contains(text, probe) })
 		for _, match := range enriched {
 			hit := byPath[strings.ToLower(strings.ReplaceAll(match.Path, "\\", "/"))]
 			if hit == nil || !exploreArtifactFile(hit.path) {
