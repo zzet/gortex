@@ -1,7 +1,6 @@
-// Command outline-import-gate replays one MCP tool call against a running
-// gortex daemon over its AF_UNIX socket and records raw latency samples.
-// It measures the unbound outline import ranking through the daemon socket;
-// the session CWD selects bound vs unbound sessions.
+// Command daemon-mcp-replay replays one MCP tool call against a running
+// gortex daemon over its socket and records raw latency samples.
+// The session CWD selects bound vs unbound sessions.
 package main
 
 import (
@@ -57,7 +56,7 @@ func main() {
 	}
 	client, err := daemon.DialTo(*socket, daemon.Handshake{
 		Mode:       daemon.ModeMCP,
-		ClientName: "outline-import-gate",
+		ClientName: "daemon-mcp-replay",
 		CWD:        *cwd,
 	})
 	if err != nil {
@@ -116,7 +115,7 @@ func main() {
 	if _, _, err := rpc("initialize", map[string]any{
 		"protocolVersion": "2025-06-18",
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "outline-import-gate", "version": "1"},
+		"clientInfo":      map[string]any{"name": "daemon-mcp-replay", "version": "1"},
 	}, true); err != nil {
 		fail("initialize: %v", err)
 	}
@@ -254,6 +253,6 @@ func toolPayload(msg map[string]json.RawMessage) (string, error) {
 }
 
 func fail(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "outline-import-gate: "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, "daemon-mcp-replay: "+format+"\n", args...)
 	os.Exit(1)
 }
