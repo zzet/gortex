@@ -160,6 +160,9 @@ func TestUnboundSessionWritesOnlyItsOwnEntries(t *testing.T) {
 	} {
 		require.True(t, res.IsError, "%s: an unbound session edited another session's entry", name)
 	}
+	refused := callInContext(t, unbound, s.handleStoreMemory, map[string]any{"body": "replacement", "supersedes": memID})
+	require.True(t, refused.IsError, "a supersedes the session may not write is refused, not skipped")
+	require.Contains(t, resultText(refused), "supersedes")
 	own := unmarshalMemResult(t, callInContext(t, unbound, s.handleStoreMemory, map[string]any{"body": "mine"}))["id"].(string)
 	res := callInContext(t, unbound, s.handleStoreMemory, map[string]any{"id": own, "body": "still mine"})
 	require.False(t, res.IsError, resultText(res))

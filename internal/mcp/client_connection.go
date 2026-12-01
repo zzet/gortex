@@ -42,7 +42,7 @@ func IsOperatorRole(ctx context.Context) bool {
 type hookRoleCtxKey struct{}
 
 // WithHookRole marks ctx as coming from a Gortex hook. A hook session is an
-// agent session for confinement; its tool surface is the fixed read-only
+// agent session for confinement; its tool surface is the fixed, read-mostly
 // hookToolAllowlist, exempt from the operator's surface ceiling.
 func WithHookRole(ctx context.Context) context.Context {
 	return context.WithValue(ctx, hookRoleCtxKey{}, true)

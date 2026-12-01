@@ -74,9 +74,9 @@ type Handshake struct {
 const RoleOperator = "operator"
 
 // RoleHook is the Handshake.Role Gortex's own editor hooks declare. A hook
-// session gets a fixed read-only tool allowlist, exempt from the operator's
-// surface ceiling but still subject to its deny entries and to path
-// confinement.
+// session gets a fixed, read-mostly tool allowlist (feedback recording is the
+// one durable write), exempt from the operator's surface ceiling but still
+// subject to deny entries and to path confinement.
 const RoleHook = "hook"
 
 // HandshakeAck is the daemon's reply to a handshake. On failure ErrorCode

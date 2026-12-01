@@ -42,7 +42,7 @@ func (s *Server) registerMemoriesTools() {
 			mcp.WithNumber("importance", mcp.Description("1..5 — operator-assigned weight; surfaced higher in ranking (default: 3).")),
 			mcp.WithNumber("confidence", mcp.Description("0.0..1.0 — how sure we are this still holds (default: 1.0). Decays the surfacing score.")),
 			mcp.WithBoolean("pinned", mcp.Description("Pinned memories are never evicted by the store cap and float to the top of surfacing.")),
-			mcp.WithString("supersedes", mcp.Description("Comma-separated memory IDs that this new memory replaces. Each older entry is marked SupersededBy=<new id> and hidden from surface_memories by default.")),
+			mcp.WithString("supersedes", mcp.Description("Comma-separated memory IDs that this new memory replaces. Each older entry is marked SupersededBy=<new id> and hidden from surface_memories by default. An id outside this session's scope is refused.")),
 			mcp.WithString("superseded_by", mcp.Description("(Update-only) explicitly mark this memory as superseded by another memory ID — hides it from surface_memories.")),
 			mcp.WithString("id", mcp.Description("Existing memory ID — passing it switches the call from create to update.")),
 			mcp.WithBoolean("no_autolink", mcp.Description("Skip the body→symbol auto-linker.")),
@@ -134,6 +134,18 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 
 	if id == "" && body == "" && len(symbolIDs) == 0 && len(filePaths) == 0 {
 		return mcp.NewToolResultError("store_memory requires at least one of: body, symbol_ids, file_paths"), nil
+	}
+	// A supersedes target this session may not write is refused up front,
+	// not skipped: the caller would otherwise believe the old memory was
+	// retired. Missing and out-of-scope ids answer alike.
+	for _, oldID := range supersedes {
+		if oldID == id {
+			continue
+		}
+		if _, ok := s.memoryInSessionScope(ctx, store, oldID); !ok {
+			return mcp.NewToolResultError(fmt.Sprintf("supersedes: memory %q not found in this session's scope; "+
+				"retiring a memory another session wrote needs a session bound to its workspace or the gortex CLI", oldID)), nil
+		}
 	}
 
 	// Update path.
