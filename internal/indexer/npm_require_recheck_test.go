@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -48,13 +49,13 @@ func TestNpmRequireRecheckNarrowsOnlyForCheckedSnapshot(t *testing.T) {
 
 type recheckCrossRepoScanCountingStore struct {
 	graph.Store
-	crossRepoCallScans int
+	crossRepoCallScans atomic.Int64
 }
 
 func (s *recheckCrossRepoScanCountingStore) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (iter.Seq[*graph.Edge], func() error) {
 	for _, k := range kinds {
 		if k == graph.EdgeCrossRepoCalls {
-			s.crossRepoCallScans++
+			s.crossRepoCallScans.Add(1)
 		}
 	}
 	if checked, ok := s.Store.(graph.CheckedLightEdgeSequencer); ok {
@@ -89,7 +90,7 @@ func TestNpmRequireRecheckPreservedWithinRacyWindow(t *testing.T) {
 
 				// Pass 1 completes the initial unscoped require re-check.
 				mi.runCrossRepoResolve(false)
-				require.Equal(t, 1, counted.crossRepoCallScans, "Go-only Pass 1 must run the initial unscoped EdgesLightSeqErr(EdgeCrossRepoCalls) scan")
+				require.Equal(t, int64(1), counted.crossRepoCallScans.Load(), "Go-only Pass 1 must run the initial unscoped EdgesLightSeqErr(EdgeCrossRepoCalls) scan")
 				snap1 := mi.npmPackageCache
 				require.NotNil(t, snap1)
 
@@ -98,9 +99,9 @@ func TestNpmRequireRecheckPreservedWithinRacyWindow(t *testing.T) {
 				require.True(t, snap1.unchanged(), "non-workspace repo root mtime change must not invalidate npm snapshot")
 
 				// Pass 2 must preserve npmRequireChecked and skip EdgesLightSeqErr(EdgeCrossRepoCalls).
-				counted.crossRepoCallScans = 0
+				counted.crossRepoCallScans.Store(0)
 				mi.runCrossRepoResolve(false)
-				require.Zero(t, counted.crossRepoCallScans, "Go-only Pass 2 must issue 0 EdgesLightSeqErr(EdgeCrossRepoCalls) scans")
+				require.Zero(t, counted.crossRepoCallScans.Load(), "Go-only Pass 2 must issue 0 EdgesLightSeqErr(EdgeCrossRepoCalls) scans")
 			})
 		}
 	})
