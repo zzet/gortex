@@ -307,22 +307,38 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 
 	// Phase 2: Process reference occurrences — confirm/add edges.
 	for _, ref := range references {
+		// Determine edge kind from context.
+		kind := inferEdgeKind(ref.refNode, nodesByID[ref.defNodeID])
 		existing := candidates.Endpoint(ref.refNode.ID, ref.defNodeID)
-		if existing != nil {
-			if existing.Confidence < 1.0 {
-				semantic.ConfirmEdge(existing, p.Name())
-				confirmedEdges = append(confirmedEdges, existing)
-				result.EdgesConfirmed++
+		if existing != nil && existing.Confidence < 1.0 {
+			semantic.ConfirmEdge(existing, p.Name())
+			confirmedEdges = append(confirmedEdges, existing)
+			result.EdgesConfirmed++
+		}
+		// An edge of some other kind between the two symbols does not stand in
+		// for the call. An awaited call carries a "spawns" companion beside its
+		// "calls" edge, and when the extractor could not type the receiver the
+		// companion can be bound while the call is still a placeholder. Callers
+		// are read from "calls" edges, so settling for the companion left the
+		// compiler-proven call out of every who-calls answer.
+		if existing != nil && (kind != graph.EdgeCalls || existing.Kind == graph.EdgeCalls) {
+			continue
+		}
+		if kind == graph.EdgeCalls {
+			if call := candidates.EndpointKind(ref.refNode.ID, ref.defNodeID, graph.EdgeCalls); call != nil {
+				if call.Confidence < 1.0 {
+					semantic.ConfirmEdge(call, p.Name())
+					confirmedEdges = append(confirmedEdges, call)
+					result.EdgesConfirmed++
+				}
+				continue
 			}
-		} else {
-			// Determine edge kind from context.
-			kind := inferEdgeKind(ref.refNode, nodesByID[ref.defNodeID])
-			if kind != "" {
-				edge := semantic.NewSemanticEdge(ref.refNode.ID, ref.defNodeID, kind, ref.filePath, ref.line, p.Name())
-				addedEdges = append(addedEdges, edge)
-				candidates.Add(edge)
-				result.EdgesAdded++
-			}
+		}
+		if kind != "" {
+			edge := semantic.NewSemanticEdge(ref.refNode.ID, ref.defNodeID, kind, ref.filePath, ref.line, p.Name())
+			addedEdges = append(addedEdges, edge)
+			candidates.Add(edge)
+			result.EdgesAdded++
 		}
 	}
 
