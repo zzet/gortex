@@ -166,7 +166,9 @@ func TestGoModuleCrossWorkspaceRuleAdded(t *testing.T) {
 				}
 				mi.RunGlobalResolve()
 				require.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, g).To)
-				writeFile(t, filepath.Join(repos[0].Path, ".gortex.yaml"), "workspace: w1\ncross_workspace_deps:\n  - workspace: w2\n    modules: [example.org/library]\n    mode: read-only\n")
+				ruled := repos[0]
+				ruled.CrossWorkspaceDeps = []config.CrossWorkspaceDep{{Workspace: "w2", Modules: []string{"example.org/library"}, Mode: "read-only"}}
+				require.NoError(t, mi.configMgr.Global().AddRepo(ruled))
 				mi.RefreshRepoConfigs()
 				if trigger == "global" {
 					mi.RunGlobalResolve()

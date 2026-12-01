@@ -109,6 +109,9 @@ func pinRepoYAMLSlugs(gc *config.GlobalConfig) {
 		if gc.Repos[i].Project == "" {
 			gc.Repos[i].Project = cfg.Project
 		}
+		if len(gc.Repos[i].CrossWorkspaceDeps) == 0 {
+			gc.Repos[i].CrossWorkspaceDeps = cfg.CrossWorkspaceDeps
+		}
 	}
 }
 

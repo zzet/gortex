@@ -111,7 +111,6 @@ func Caller() { library.Hello(); child.Nested() }
 					writeFile(t, filepath.Join(caller, "go.mod"), goMod)
 				}
 				if tc.declaration != "" {
-					writeFile(t, filepath.Join(caller, ".gortex.yaml"), "cross_workspace_deps:\n  - workspace: other\n    modules: ["+tc.declaration+"]\n    mode: read-only\n")
 				}
 				repos := []config.RepoEntry{
 					{Path: caller, Name: "a", Workspace: "shared"},
@@ -121,6 +120,9 @@ func Caller() { library.Hello(); child.Nested() }
 					decoy := t.TempDir()
 					writeFile(t, filepath.Join(decoy, "library.go"), "package library\nfunc Hello() {}\n")
 					repos = append(repos, config.RepoEntry{Path: decoy, Name: "library", Workspace: "shared"})
+				}
+				if tc.declaration != "" {
+					repos[0].CrossWorkspaceDeps = []config.CrossWorkspaceDep{{Workspace: "other", Modules: []string{tc.declaration}, Mode: "read-only"}}
 				}
 				cm := newTestConfigManager(t)
 				cm.Global().Repos = repos

@@ -250,6 +250,11 @@ func (mi *MultiIndexer) scheduleSlugReconcile() {
 	if mi == nil || mi.configMgr == nil {
 		return
 	}
+	// The comparison is cheap and runs on the caller's goroutine; only a repo
+	// that actually needs re-stamping starts background work.
+	if len(mi.staleSlugRepos()) == 0 {
+		return
+	}
 	r := &mi.slugRec
 	r.mu.Lock()
 	if r.running {
@@ -274,16 +279,10 @@ func (mi *MultiIndexer) scheduleSlugReconcile() {
 	}()
 }
 
-// ReconcileSlugAssignments compares the names each live repo was stamped with
-// to what the current tracked set grants, and fully re-indexes any repo whose
-// names changed (a later-tracked repo's own name, or an operator pin, outranks
-// an earlier repo-local claim), so its nodes and contracts carry the new names.
-// A repo stamped with empty names is left to the legacy backfill. It returns
-// the number of repos re-indexed.
-func (mi *MultiIndexer) ReconcileSlugAssignments() int {
-	if mi == nil || mi.configMgr == nil {
-		return 0
-	}
+// staleSlugRepos lists live repos whose stamped names differ from what the
+// current tracked set grants. A repo stamped with empty names is left to the
+// legacy backfill.
+func (mi *MultiIndexer) staleSlugRepos() []string {
 	want := mi.liveRepoSlugs()
 	var changed []string
 	mi.mu.RLock()
@@ -297,6 +296,20 @@ func (mi *MultiIndexer) ReconcileSlugAssignments() int {
 		}
 	}
 	mi.mu.RUnlock()
+	return changed
+}
+
+// ReconcileSlugAssignments compares the names each live repo was stamped with
+// to what the current tracked set grants, and fully re-indexes any repo whose
+// names changed (a later-tracked repo's own name, or an operator pin, outranks
+// an earlier repo-local claim), so its nodes and contracts carry the new names.
+// A repo stamped with empty names is left to the legacy backfill. It returns
+// the number of repos re-indexed.
+func (mi *MultiIndexer) ReconcileSlugAssignments() int {
+	if mi == nil || mi.configMgr == nil {
+		return 0
+	}
+	changed := mi.staleSlugRepos()
 	sort.Strings(changed)
 	n := 0
 	for _, prefix := range changed {
