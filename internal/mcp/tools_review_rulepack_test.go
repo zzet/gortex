@@ -334,3 +334,35 @@ func TestReviewPack_PrefixShadowAttributesOnlyTheChangedFile(t *testing.T) {
 	require.Equal(t, changed, filepath.ToSlash(out.FileRisk[0].File),
 		"the risk row must name the changed file, not the unchanged shadow %q", shadow)
 }
+
+// TestReviewRulepackMatches_ParsesChangedGoFileOnce verifies the parse budget
+// on the review rulepack path: across all four built-in Go review rules, one
+// changed Go file is parsed exactly once and an unchanged sibling Go file is
+// not parsed or reported at all.
+//
+// Deliberately non-parallel because it asserts global parser.ParseCount deltas.
+func TestReviewRulepackMatches_ParsesChangedGoFileOnce(t *testing.T) {
+	srv, prefix := setupPrefixedReviewServer(t, map[string]string{
+		"pkg/widget.go":    reviewRulepackFixture,
+		"pkg/unchanged.go": reviewRulepackFixture,
+	})
+
+	before := parser.ParseCount()
+	matches := srv.reviewRulepackMatches(
+		context.Background(),
+		[]string{"pkg/widget.go"},
+		analysis.RepoRelativePath,
+		prefix,
+		nil,
+	)
+	after := parser.ParseCount()
+
+	require.Equal(t, uint64(1), after-before,
+		"4 Go review rules over 1 changed Go file (+ 1 unchanged Go file) must parse exactly once")
+	require.NotEmpty(t, matches, "expected grounded review finding for changed Go file")
+	for _, m := range matches {
+		require.Equal(t, "pkg/widget.go", m.File,
+			"findings must come only from the changed file, not unchanged sibling")
+		require.NotEmpty(t, m.SymbolID, "finding must carry enclosing-symbol enrichment")
+	}
+}

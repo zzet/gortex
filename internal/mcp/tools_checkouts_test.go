@@ -810,6 +810,13 @@ func TestUntrackDemotesAWorktreeWithoutAConfirm(t *testing.T) {
 		assert.Equal(t, store_sqlite.CheckoutModeAutomatic, checkout.EffectiveMode)
 	}
 	assert.True(t, found, "the demoted checkout keeps its identity")
+
+	require.NoError(t, json.Unmarshal(
+		callAdminTool(t, f.srv.handleUntrackRepository, map[string]any{"path": f.worktree}),
+		&payload))
+	assert.Equal(t, "already_automatic", payload.Status)
+	assert.Equal(t, "already_automatic", payload.Plan)
+	assert.NotNil(t, f.mi.GetMetadata(f.prefix), "retry must not touch the family primary")
 }
 
 // TestReconcileCheckoutsReportsWhatItDecided covers both scopes of the

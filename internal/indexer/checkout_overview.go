@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sync"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -626,6 +627,9 @@ func (l *CheckoutLifecycle) checkoutForPath(
 		return store_sqlite.Checkout{}, false, err
 	}
 	spellings := pathSpellings(path)
+	// Resolve the request once, lazily: a catalog of unrelated roots must
+	// not repeat symlink resolution for the same input on every comparison.
+	canonicalPath := sync.OnceValue(func() string { return pathkey.CanonicalPath(path) })
 	var (
 		best  store_sqlite.Checkout
 		found bool
@@ -640,7 +644,7 @@ func (l *CheckoutLifecycle) checkoutForPath(
 				continue
 			}
 			root := filepath.Clean(checkout.RootPath)
-			if !containsAnySpelling(spellings, root) {
+			if !containsAnySpelling(spellings, root, canonicalPath) {
 				continue
 			}
 			if !found || len(root) > len(filepath.Clean(best.RootPath)) {
@@ -674,13 +678,13 @@ func pathSpellings(path string) []string {
 }
 
 // containsAnySpelling reports whether root contains any spelling of a path.
-func containsAnySpelling(spellings []string, root string) bool {
+func containsAnySpelling(spellings []string, root string, canonicalPath func() string) bool {
 	for _, spelling := range spellings {
-		if pathkey.CanonicalHasPathPrefix(spelling, root) {
+		if pathkey.HasPathPrefix(spelling, root) {
 			return true
 		}
 	}
-	return false
+	return pathkey.HasPathPrefix(canonicalPath(), pathkey.CanonicalPath(root))
 }
 
 // --- forced reconciliation ----------------------------------------------
