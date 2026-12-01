@@ -364,9 +364,19 @@ and Unicode bidi / format characters are dropped, whitespace and newlines
 collapse to single spaces, backticks become a modifier apostrophe so the text
 cannot open a code span, and the length is capped with an ellipsis. Machine
 fields (JSON ids, the symbols a localization gate compares) keep their exact
-spelling. A `workspace:` or `project:` slug in a repository's `.gortex.yaml`
-must match `^[A-Za-z0-9._-]{1,64}$`; otherwise it is ignored with one warning
-and the default derived slug applies. A repository's own name is also honoured only if no other tracked repository already uses it; otherwise the repository gets its default name, so only operator config (global config `repos` entries or workspace definitions) can place two repositories in one workspace.
+spelling. A `workspace:` or `project:` name in a repository's `.gortex.yaml`
+may use Unicode letters and digits, spaces, `.`, `_` and `-` (up to 64
+characters, no leading or trailing space); anything else is ignored with one
+warning and the default name applies. A repository's own name is honoured only
+if no other tracked repository already uses it (its own default name outranks
+an earlier repo-local claim, and a repo whose name changes is re-stamped);
+otherwise the repository gets its default name, so only operator config (global
+config `repos` entries) can place two repositories in one workspace. A
+repository's own `cross_workspace_deps` are ignored for the same reason, and
+remote routing follows the workspace the daemon granted the repository rather
+than its raw config text. Suggested shell commands built from repository paths
+quote every argument and are not produced at all when a path contains control
+characters.
 
 ### Data at rest
 

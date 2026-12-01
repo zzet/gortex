@@ -1,0 +1,41 @@
+# Upgrading to v0.64.13
+
+## A repository's own workspace / project name
+
+- **A repository can no longer join a workspace or project that another
+  repository already uses.** Names a repository sets in its own `.gortex.yaml`
+  (`workspace:`, `project:`) are honoured only while no other tracked repository
+  holds them; otherwise the repository gets its default name and the daemon logs
+  one warning. A repository's own default name outranks an earlier repo-local
+  claim. Only your config (`workspace:` / `project:` on a `repos` entry in
+  `~/.gortex/config.yaml`) can place two repositories in one workspace. Linked
+  worktrees of one git repository share their canonical checkout's claim.
+- **Existing setups are grandfathered once.** On the first start, repos that
+  already share a repo-local name, and repos that declare `cross_workspace_deps`
+  in their own `.gortex.yaml`, have those written into their entries in
+  `~/.gortex/config.yaml`, with one info line listing what was pinned. The config
+  is rewritten only when something was pinned; completion is recorded in the
+  daemon state directory (`repo-slug-pinning.done`). If the config cannot be
+  written the daemon logs a warning, keeps the pins for the run and tries again
+  next start; no entry is dropped.
+- **`cross_workspace_deps` are operator-only.** Declare them on the repo's
+  entry in `~/.gortex/config.yaml`; a block in the repo's own `.gortex.yaml` is
+  ignored with one warning. `gortex workspace deps` still edits the repo file, so
+  its changes do not take effect until moved to your config.
+- **Names are validated.** A repo-local name may use Unicode letters and digits,
+  spaces, `.`, `_` and `-`, up to 64 characters; anything else is ignored with a
+  warning.
+- **Remote routing** follows the workspace the daemon granted the working
+  directory's repository, not the raw `.gortex.yaml` text.
+
+## Redaction
+
+- A URL password (`scheme://user:pass@host`) is withheld from every file a read
+  tool serves. Config files use the broad pattern; other files use a narrower
+  one that leaves URLs like `http://host:8080/x@y` alone.
+
+## Guidance text
+
+- Repository, directory and symbol names are rendered as one bounded, inert line
+  wherever they appear in initialize instructions, hook output and localization
+  text, and suggested shell commands quote every path.
