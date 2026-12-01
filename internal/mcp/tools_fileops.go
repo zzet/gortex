@@ -524,7 +524,7 @@ func (s *Server) readFileWithinRepo(ctx context.Context, absPath string) ([]byte
 	if err := s.guardSymlinkWithinRepo(ctx, absPath); err != nil {
 		return nil, err
 	}
-	return os.ReadFile(absPath)
+	return readRegularFile(absPath)
 }
 
 // guardMutationWithinRepo refuses a source write whose real destination is
@@ -1800,6 +1800,9 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		if info != nil && info.IsDir() {
 			return mcp.NewToolResultError(fmt.Sprintf("path %q is a directory", rawPath)), nil
 		}
+		if info != nil && !info.Mode().IsRegular() {
+			return mcp.NewToolResultError(fmt.Sprintf("path %q is not a regular file (%s)", rawPath, info.Mode().Type())), nil
+		}
 
 		if physicalEvidenceRequested || (sourceView != nil && info != nil) {
 			var readErr error
@@ -1842,7 +1845,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		} else if physicalEvidenceRequested || sourceRequestView(ctx) != nil {
 			content = diskContent
 		} else {
-			b, rerr := os.ReadFile(absPath)
+			b, rerr := readRegularFile(absPath)
 			if rerr != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", rerr)), nil
 			}
@@ -2202,7 +2205,7 @@ func (s *Server) detectLanguageForPath(ctx context.Context, absPath, relPath str
 	// A bounded prefix read lets the registry's content probe place
 	// an ambiguous extension (.h, .m) or an unknown-extension script.
 	var head []byte
-	if f, err := os.Open(absPath); err == nil {
+	if f, err := openRegularFile(absPath); err == nil {
 		buf := make([]byte, 512)
 		if n, _ := f.Read(buf); n > 0 {
 			head = buf[:n]
