@@ -171,10 +171,18 @@ func TestNpmRequireRecheckPreservedWithinRacyWindow(t *testing.T) {
 		repos, _ = recheck()
 		require.Equal(t, []string{"prov"}, repos)
 
-		// (c) Advancing configMgr.Revision() (e.g. cross_workspace_deps change) with
-		// unchanged package.json invalidates npmRequireChecked.
-		writeWorkspaceFile(t, consumer, ".gortex.yaml", "workspace: wsB\ncross_workspace_deps:\n  - workspace: wsA\n    modules: [p]\n    mode: read-only\n")
-		cm.LoadWorkspaceConfig("app", consumer)
+		// (c) Advancing configMgr.Revision() (e.g. operator cross_workspace_deps reload)
+		// with unchanged package.json invalidates npmRequireChecked.
+		require.NoError(t, cm.Global().AddRepo(config.RepoEntry{
+			Name:      "app",
+			Path:      consumer,
+			Workspace: "wsB",
+			CrossWorkspaceDeps: []config.CrossWorkspaceDep{
+				{Workspace: "wsA", Modules: []string{"p"}, Mode: "read-only"},
+			},
+		}))
+		require.NoError(t, cm.Global().Save())
+		require.NoError(t, cm.Reload())
 		_, recheck = mi.npmPackageLookups()
 		repos, _ = recheck()
 		require.Nil(t, repos, "advancing configMgr.Revision() must invalidate npmRequireChecked")
