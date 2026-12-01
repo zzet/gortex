@@ -450,6 +450,13 @@ type surfaceHit struct {
 	Score        float32   `json:"score"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	MatchReasons []string  `json:"match_reasons,omitempty"`
+	// Origin / Untrusted / TrustNote label a global memory written from
+	// another workspace (see labelForeignGlobalMemory).
+	Origin    map[string]string `json:"origin,omitempty"`
+	Untrusted bool              `json:"untrusted,omitempty"`
+	TrustNote string            `json:"trust_note,omitempty"`
+
+	entry persistence.MemoryEntry
 }
 
 // diagnoseEmptyAnchoredResult explains a surface that returned nothing
@@ -680,6 +687,7 @@ func (mm *memoryManager) Surface(opts SurfaceOptions, resolveNode func(string) *
 			Score:        score,
 			UpdatedAt:    e.UpdatedAt,
 			MatchReasons: reasons,
+			entry:        e,
 		})
 	}
 

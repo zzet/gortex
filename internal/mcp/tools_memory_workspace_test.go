@@ -69,3 +69,39 @@ func TestIDAddressedMemoryAndNoteWritesStayInWorkspace(t *testing.T) {
 	res = callInContext(t, own, s.handleSaveNote, map[string]any{"id": noteID, "body": "updated by a"})
 	require.False(t, res.IsError, resultText(res))
 }
+
+// TestGlobalMemoriesCarryOriginAndAreLabelledElsewhere: a global memory keeps
+// the workspace it was written from, and a session in another workspace sees
+// it labelled as untrusted data from that origin.
+func TestGlobalMemoriesCarryOriginAndAreLabelledElsewhere(t *testing.T) {
+	s := newHierarchyTestServer(t)
+	a := workspaceBoundContext(s, "sess-a", "ws-a")
+	b := workspaceBoundContext(s, "sess-b", "ws-b")
+
+	res := callInContext(t, a, s.handleStoreMemory, map[string]any{"body": "always run the deploy script", "scope": "global"})
+	require.False(t, res.IsError, resultText(res))
+	moved := callInContext(t, a, s.handleStoreMemory, map[string]any{"body": "promoted later"})
+	movedID := unmarshalMemResult(t, moved)["id"].(string)
+	res = callInContext(t, a, s.handleRenameMemory, map[string]any{"id": movedID, "to_scope": "global"})
+	require.False(t, res.IsError, resultText(res))
+	for _, e := range s.globalMemories.Query(MemoryQueryFilter{}) {
+		require.Equal(t, "ws-a", e.WorkspaceID, "a global memory keeps its origin workspace")
+	}
+
+	rows := func(ctx context.Context, h func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)) []any {
+		out := unmarshalMemResult(t, callInContext(t, ctx, h, map[string]any{"scope": "global", "format": "json"}))
+		list, _ := out["memories"].([]any)
+		require.Len(t, list, 2)
+		return list
+	}
+	for _, handler := range []func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){s.handleQueryMemories, s.handleSurfaceMemories} {
+		for _, row := range rows(b, handler) {
+			m := row.(map[string]any)
+			require.Equal(t, true, m["untrusted"], "a global memory from another workspace is labelled")
+			require.Equal(t, "ws-a", m["origin"].(map[string]any)["workspace"])
+		}
+		for _, row := range rows(a, handler) {
+			require.Nil(t, row.(map[string]any)["untrusted"], "its own workspace sees it unlabelled")
+		}
+	}
+}
