@@ -65,7 +65,7 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 				require.NoError(t, os.WriteFile(target, []byte(original), 0o755))
 				gitConfig := filepath.Join(root, ".git", "config")
 				const secret = "origin-guard-fixture-credential"
-				require.NoError(t, os.WriteFile(gitConfig, []byte("[remote \"origin\"]\n\turl = https://user:"+secret+"@example.invalid/repo.git\n"), 0o644))
+				require.NoError(t, os.WriteFile(gitConfig, []byte("[remote \"origin\"]\n\turl = https://example.invalid/repo.git\n# "+secret+"\n"), 0o644))
 
 				// serve sends one request as the browser context bc would.
 				// The zero context is a local client: loopback Host, no
