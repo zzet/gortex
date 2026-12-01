@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -601,10 +602,27 @@ func repoPathInside(p, repoRoot string) bool {
 		return false
 	}
 	if !filepath.IsAbs(p) {
+		if rootedOrVolume(p, runtime.GOOS == "windows") {
+			return false
+		}
 		clean := filepath.Clean(p)
 		return clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator)) && filepath.VolumeName(clean) == ""
 	}
 	return repoRoot != "" && pathkey.HasPathPrefix(filepath.Clean(p), repoRoot)
+}
+
+// rootedOrVolume reports a path that names a location outside the current
+// directory tree without being absolute: on Windows a leading separator
+// ("/etc/x", `\x`, UNC), a drive volume ("C:x") or a drive-relative form.
+// It is a no-op elsewhere, where such spellings are plain relative names.
+func rootedOrVolume(p string, windows bool) bool {
+	if !windows {
+		return false
+	}
+	if p != "" && (p[0] == '/' || p[0] == '\\') {
+		return true
+	}
+	return len(p) >= 2 && p[1] == ':' && (p[0]|0x20) >= 'a' && (p[0]|0x20) <= 'z'
 }
 
 // LastGoodWorkspace returns the workspace config last published for
