@@ -151,6 +151,10 @@ func windowsShellArg(s string) (string, bool) {
 		case '"', '%', '!', '^', '`', '$':
 			return "", false
 		}
+		if r >= '\u2018' && r <= '\u201e' {
+			// PowerShell reads typographic quotes as quote delimiters.
+			return "", false
+		}
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', strings.ContainsRune(`\/:._-`, r), r == '~' && i > 0:
 		default:
@@ -160,7 +164,10 @@ func windowsShellArg(s string) (string, bool) {
 	if bare && s[0] != '-' {
 		return s, true
 	}
-	return `"` + s + `"`, true
+	// A run of backslashes before the closing quote would escape it for
+	// CommandLineToArgvW; double that run.
+	trimmed := strings.TrimRight(s, `\`)
+	return `"` + s + s[len(trimmed):] + `"`, true
 }
 
 // Invisible reports characters that render as nothing (or as blanks) yet
