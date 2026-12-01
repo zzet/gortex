@@ -147,7 +147,9 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 	// program) with the real tool as its child. Stopping the run must stop
 	// the tool too, and must not wait for it: ProcessTree kills every process
 	// the indexer started, and WaitDelay bounds the wait on output a stray
-	// descendant may still hold open.
+	// descendant may still hold open. Close then ends anything still running,
+	// such as a tool whose launcher exited first, before the run's temporary
+	// directory is removed.
 	cmd := exec.CommandContext(ctx, p.command, args...)
 	platform.ConfigureBackgroundCommand(cmd)
 	cmd.Dir = repoRoot
