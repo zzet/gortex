@@ -139,7 +139,12 @@ startup warning for the directory the daemon starts in), because it would widen
 the surface every agent working in that repository gets; to widen the surface
 for your own client, set `GORTEX_TOOLS` / `--tools` in the MCP client config
 instead. The `.gortex.yaml` in the directory the daemon starts in is not
-operator config: it never sets the server-wide policy. Your operator config
+operator config: it never sets the server-wide policy. A repository's limits are read when it is tracked or reindexed, or on
+`gortex daemon reload`; a newly committed narrowing applies after that. A
+session opened in a parent directory that contains exactly one tracked
+repository inherits that repository's limits; one containing several gets
+none. Narrowing limits the repository's own sessions; it does not restrict
+other sessions' access to its files. Your operator config
 (`~/.gortex/.gortex.yaml` or `--config`) sets the preset, mode and allow list,
 keeps its `deny` entries, and is the only config that pins the policy over
 instruction profiles and client defaults. An `mcp.tools` block in the global

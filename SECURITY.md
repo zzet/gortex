@@ -70,8 +70,13 @@ or the client-aware default can only narrow it. A tracked repository's own
 `.gortex.yaml` may add `deny` entries or narrow the surface (a restrictive
 preset or `hide` mode), never widen it, and only for the sessions whose working
 directory lies in that repository; the `.gortex.yaml` in the directory the
-daemon starts in never sets the server-wide policy. Hook sessions are exempt
-from the ceilings, not from deny entries.
+daemon starts in never sets the server-wide policy. A repository's limits are read when it is tracked or reindexed, or on
+`gortex daemon reload`; a newly committed narrowing applies after that. A
+session opened in a parent directory that contains exactly one tracked
+repository inherits that repository's limits; one containing several gets
+none. Narrowing limits the repository's own sessions; it does not restrict
+other sessions' access to its files. Hook sessions
+are exempt from the ceilings, not from deny entries.
 
 The roles are markers, not an authentication boundary between processes of
 the same user: they stop MCP and HTTP-only clients from claiming operator
@@ -114,6 +119,10 @@ kept apart:
   placeholder. Withheld rows take no result slot and do not change counts or
   the truncation signal. `search_ast` withholds a match on a redacted line
   before its limit and total.
+- JSON files get the credential-key redaction other config files get, and a
+  plural credential key (`api_keys:`, `secrets:`, `passwords:`) withholds the
+  list under it. Node source fragments are redacted with their whole file as
+  context.
 - File reads and the pre-reads of write and edit tools refuse FIFOs, sockets
   and devices instead of blocking on them.
 
