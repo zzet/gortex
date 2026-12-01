@@ -56,6 +56,7 @@ func TestMultiIndexer_SecondRepoDrainRefreshesPlannerStats(t *testing.T) {
 		{Path: dirA, Name: "repo-small"},
 		{Path: dirB, Name: "repo-large"},
 	}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

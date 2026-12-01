@@ -48,6 +48,11 @@ type RepoEntry struct {
 	// Project is the matching override for the project slug. Same
 	// precedence rules as Workspace.
 	Project string `mapstructure:"project" yaml:"project,omitempty"`
+	// CrossWorkspaceDeps is the operator-owned list of opt-in dependencies from
+	// this repo's workspace into others. A repository's own .gortex.yaml cannot
+	// declare them: they widen what the repo's workspace may resolve against,
+	// so only this config may.
+	CrossWorkspaceDeps []CrossWorkspaceDep `mapstructure:"cross_workspace_deps" yaml:"cross_workspace_deps,omitempty"`
 	// AsWorktree is a transient track-time directive (the `--as-worktree`
 	// flag), never persisted: when set, a linked git worktree of an
 	// already-tracked repo is registered as an INDEPENDENT instance under
@@ -165,6 +170,11 @@ type GlobalMCPConfig struct {
 	// when the shared daemon is unavailable. It is off by default so multiple
 	// MCP clients cannot silently build duplicate indexes.
 	AllowEmbedded bool `mapstructure:"allow_embedded" yaml:"allow_embedded,omitempty"`
+	// Tools is the operator's MCP tool policy (preset / mode / allow /
+	// deny). Load layers it under the platform .gortex.yaml: that file's
+	// fields win, deny entries from both are kept, and setting it pins the
+	// policy the same way an operator .gortex.yaml does.
+	Tools MCPToolsConfig `mapstructure:"tools" yaml:"tools,omitempty"`
 }
 
 // MergeLLMInto layers a repo-local llm.Config over the global user
@@ -478,6 +488,22 @@ func ResolvePrefix(entry RepoEntry) string {
 		return entry.Name
 	}
 	return filepath.Base(entry.Path)
+}
+
+// AllRepoEntries snapshots every configured entry: top-level repos first, then
+// each project's repos in project-name order. It is the same set the root
+// lookup resolves operator overrides from.
+func (gc *GlobalConfig) AllRepoEntries() []RepoEntry {
+	if gc == nil {
+		return nil
+	}
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	entries := append([]RepoEntry(nil), gc.Repos...)
+	for _, name := range sortedProjectNames(gc) {
+		entries = append(entries, gc.Projects[name].Repos...)
+	}
+	return entries
 }
 
 // ReposSnapshot returns a copy of the top-level tracked-repo list taken

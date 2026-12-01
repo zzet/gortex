@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/zzet/gortex/internal/config"
-	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
@@ -24,10 +23,7 @@ func TestBuildCommitLayerNeverFetchesPromisedRenameBlobs(t *testing.T) {
 	}
 
 	legacyControl := fixture.Clone(t, "blob:none")
-	if _, err := gitcmd.Run(context.Background(), legacyControl.Dir,
-		"diff", "--name-status", "-M", "-C", "-z", fixture.BaseTreeOID, fixture.RootTreeOID); err != nil {
-		t.Fatalf("legacy rename-detecting diff: %v", err)
-	}
+	legacyControl.RunGit(t, "diff", "--name-status", "-M", "-C", "-z", fixture.BaseTreeOID, fixture.RootTreeOID)
 	if got := legacyControl.RequestCount(t); got == 0 {
 		t.Fatal("positive control rename diff did not trigger upload-pack")
 	}

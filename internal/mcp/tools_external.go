@@ -257,7 +257,7 @@ func externalDeclarationSource(ctx context.Context, node *graph.Node, contextLin
 	if !confineExternalSource(ctx, sourceFile) {
 		return externalSourceResult{reason: "source file outside the allowed roots"}
 	}
-	raw, err := os.ReadFile(sourceFile)
+	raw, err := readRegularFile(sourceFile)
 	if err != nil {
 		return externalSourceResult{reason: "source file not found"}
 	}

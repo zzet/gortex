@@ -601,7 +601,7 @@ func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 			}
 		}
 		var reason strings.Builder
-		fmt.Fprintf(&reason, "[Gortex] BLOCKED: Read of %s (%d symbols indexed). Call `explore` first, then use `read` instead:\n", filePath, st.Count)
+		fmt.Fprintf(&reason, "[Gortex] BLOCKED: Read of %s (%d symbols indexed). Call `explore` first, then use `read` instead:\n", hookLabel(filePath), st.Count)
 		reason.WriteString("  - `read(target:{symbol:\"<id>\"})` — one symbol\n")
 		reason.WriteString("  - `read(target:{symbols:[\"<id>\"]})` — several symbols\n")
 		reason.WriteString("  - `read(operation:\"editing_context\", target:{file:\"<path>\"})` — full editing context\n")
@@ -826,7 +826,7 @@ func scopeNamesFile(cwd, scope string) bool {
 
 func formatTrackedSearchDeny(tool, query string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Gortex] BLOCKED: %s `%s` targets indexed source. Use the indexed search surface instead:\n", tool, query)
+	fmt.Fprintf(&b, "[Gortex] BLOCKED: %s `%s` targets indexed source. Use the indexed search surface instead:\n", tool, hookLabel(query))
 	b.WriteString("  - `search(operation:\"text\", query:\"<literal>\")` — literal or regex-related source lookup\n")
 	b.WriteString("  - `search(operation:\"symbols\", query:\"<name>\")` — symbol lookup\n")
 	b.WriteString(gcxTip)
@@ -1017,7 +1017,7 @@ func defaultGrepGuidance() string {
 
 func formatGrepDeny(pattern string, hits []grepSymbolHit) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Gortex] BLOCKED: \"%s\" matches %d indexed symbol(s). Use `search(operation:\"symbols\")` or `relations(operation:\"usages\")`:\n\n", pattern, len(hits))
+	fmt.Fprintf(&b, "[Gortex] BLOCKED: \"%s\" matches %d indexed symbol(s). Use `search(operation:\"symbols\")` or `relations(operation:\"usages\")`:\n\n", hookLabel(pattern), len(hits))
 	b.WriteString(grepHitEvidence(hits))
 	b.WriteString("\n")
 	b.WriteString("Localizing a task rather than one symbol? `explore` returns the ranked neighborhood (symbols + source + call paths) in one call.\n")
@@ -1089,9 +1089,9 @@ func denyEvidenceBlock(header string, rows []denyEvidenceRow) string {
 
 func formatDenyEvidenceRow(row denyEvidenceRow) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "  %s — %s:%d", row.Label, row.File, row.Line)
+	fmt.Fprintf(&b, "  %s — %s:%d", hookLabel(row.Label), hookLabel(row.File), row.Line)
 	if row.Note != "" {
-		fmt.Fprintf(&b, " (%s)", row.Note)
+		fmt.Fprintf(&b, " (%s)", hookLabel(row.Note))
 	}
 	b.WriteString("\n")
 	return b.String()
@@ -1211,7 +1211,7 @@ func repoLoadingNativeAllowance(repo string) string {
 		return "[Gortex] Graph admission for this path is still resolving and is not yet established (repo_loading, identity_pending). Native tools are allowed while this temporary state resolves. Retry shortly without changing tracking configuration.\n"
 	}
 	return fmt.Sprintf("[Gortex] %s is still loading after a restart; graph tools return repo_loading until it is ready. "+
-		"Native reads are allowed until then.\n", repo)
+		"Native reads are allowed until then.\n", hookLabel(repo))
 }
 
 // noGraphAnswer reports whether a redirect to graph tools has nothing true to
@@ -1754,7 +1754,7 @@ func enrichGlob(toolInput map[string]any, cwdArg ...string) enrichResult {
 		return enrichResult{}
 	case searchScopeIndexed:
 		var b strings.Builder
-		fmt.Fprintf(&b, "[Gortex] BLOCKED: Glob `%s` targets indexed source. Use:\n", pattern)
+		fmt.Fprintf(&b, "[Gortex] BLOCKED: Glob `%s` targets indexed source. Use:\n", hookLabel(pattern))
 		b.WriteString("  - `explore(operation:\"outline\")` — repository/file outline\n")
 		b.WriteString("  - `search(operation:\"files\", query:\"<name>\")` — filename lookup\n")
 		b.WriteString("  - `search(operation:\"symbols\", query:\"<name>\")` — symbols with file paths\n")
@@ -1874,7 +1874,7 @@ func enrichEditWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 		return enrichResult{}
 	}
 	return writeRedirect(
-		fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", filePath),
+		fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
 		"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
 		"`refactor(operation:\"rename\")` for a coordinated rename",
 	)
@@ -1906,7 +1906,7 @@ func enrichWriteWithProbe(toolInput map[string]any, cwd string, probe fileScopeP
 		return enrichResult{}
 	}
 	return writeRedirect(
-		fmt.Sprintf("Write of %s (indexed source — would overwrite existing tracked file). Use:", filePath),
+		fmt.Sprintf("Write of %s (indexed source — would overwrite existing tracked file). Use:", hookLabel(filePath)),
 		"`edit(operation:\"write\")` for a whole-file write",
 		"`edit(operation:\"file\")` for a guarded replacement",
 	)

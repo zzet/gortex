@@ -378,7 +378,7 @@ func (s *Server) writeOverlayMergeFileHeld(ctx context.Context, file daemon.Over
 		return committedSourceMutation{}, fmt.Errorf("merge to_disk: %s: %w", file.Path, err)
 	}
 	if file.BaseSHA != "" {
-		current, readErr := os.ReadFile(path)
+		current, readErr := readRegularFile(path)
 		if file.Deleted && errors.Is(readErr, os.ErrNotExist) {
 			return committedSourceMutation{}, nil
 		}

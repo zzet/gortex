@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/review"
@@ -17,7 +20,7 @@ import (
 // content) gets the full config redaction: credential-named values, URL
 // passwords, and the file-format specific forms. Any other file still has
 // its high-precision value-shaped credentials (key blocks, provider tokens)
-// withheld. Redaction is skipped when the caller passed allow_secrets or the
+// withheld, as are URL userinfo passwords. Redaction is skipped when the caller passed allow_secrets or the
 // operator turned it off, and benign content is returned untouched.
 func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bool, content string) (string, bool) {
 	if allowSecrets || content == "" || !s.redactConfigSecretsEnabled(relPath) {
@@ -28,7 +31,12 @@ func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bo
 	if isConfigLeafContent(language, relPath, content) {
 		red, hits = review.RedactConfigLeafFile(relPath, content)
 	} else {
+		var more int
 		red, hits = secretredact.Values(content)
+		// A DSN or credential URL can sit in any file (Markdown, plain
+		// text, source), so the URL password shape is withheld everywhere.
+		red, more = secretredact.URLPasswordsStrict(red)
+		hits += more
 	}
 	if hits == 0 {
 		return content, false
@@ -53,8 +61,10 @@ func isConfigLeafContent(language, relPath, content string) bool {
 	if review.IsConfigLeafLanguage(language) || review.IsConfigLeafPath(relPath) {
 		return true
 	}
-	jsonLike := strings.EqualFold(language, "json") || strings.EqualFold(filepath.Ext(relPath), ".json")
-	return jsonLike && secretredact.LooksLikeServiceAccountJSON(content)
+	// A JSON file gets the config redaction too: a credential-named key
+	// (client_secret, api_key, …) holds a credential whether its value sits
+	// on the key's line or the next one.
+	return strings.EqualFold(language, "json") || strings.EqualFold(filepath.Ext(relPath), ".json")
 }
 
 // redactForRead is maybeRedactConfigLeaf for the read sinks that have no
@@ -73,6 +83,11 @@ func (s *Server) maybeRedactNodeSource(n *graph.Node, allowSecrets bool, content
 		return content, false
 	}
 	red, did := s.maybeRedactConfigLeaf(n.Language, n.FilePath, allowSecrets, content)
+	if !allowSecrets && s.redactConfigSecretsEnabled(n.FilePath) {
+		if more, hit := s.redactNodeFileContext(n, red); hit {
+			red, did = more, true
+		}
+	}
 	if allowSecrets || !isSecretDataNode(n) || !s.redactConfigSecretsEnabled(n.FilePath) {
 		return red, did
 	}
@@ -100,4 +115,81 @@ func (s *Server) redactNodeForRead(n *graph.Node, content string) string {
 // guards are that repository's.
 func (s *Server) redactConfigSecretsEnabled(string) bool {
 	return s.operatorRedactConfigSecrets == nil || *s.operatorRedactConfigSecrets
+}
+
+// nodeFileRedactionCache holds, per config-leaf file, how redaction changes
+// it, keyed by its size and modification time.
+type nodeFileRedactionEntry struct {
+	size  int64
+	mtime time.Time
+	fr    fileRedaction
+}
+
+const nodeFileRedactionCacheMax = 256
+
+// redactNodeFileContext withholds, in a config node's source fragment, every
+// line whole-file redaction withholds. A fragment redacted on its own lacks the
+// context a multi-line value needs — a value on the line after its key, a YAML
+// block scalar, a list under a credential key — so such a value was served
+// when the fragment, or the context a sink adds around the node, held it
+// without its key. Lines are matched by text: a line identical to a withheld
+// one is replaced wherever it appears. Only config-leaf and JSON files are
+// read for this, once per change (cached by size and modification time), so
+// source-code reads are unaffected.
+func (s *Server) redactNodeFileContext(n *graph.Node, content string) (string, bool) {
+	configFile := review.IsConfigLeafLanguage(n.Language) || review.IsConfigLeafPath(n.FilePath) ||
+		strings.EqualFold(filepath.Ext(n.FilePath), ".json")
+	if content == "" || n.FilePath == "" || !configFile {
+		return content, false
+	}
+	ctx := context.Background()
+	abs, err := s.resolveNodePath(ctx, n)
+	if err != nil {
+		return content, false
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return content, false
+	}
+	var fr fileRedaction
+	if cached, ok := s.nodeFileRedactions.Load(abs); ok && cached.(nodeFileRedactionEntry).size == info.Size() && cached.(nodeFileRedactionEntry).mtime.Equal(info.ModTime()) {
+		fr = cached.(nodeFileRedactionEntry).fr
+	} else {
+		raw, err := s.readFileWithinRepo(ctx, abs)
+		if err != nil {
+			return content, false
+		}
+		fr = s.computeFileRedaction(n.Language, n.FilePath, raw)
+		if s.nodeFileRedactionCount.Add(1) > nodeFileRedactionCacheMax {
+			s.nodeFileRedactions.Clear()
+			s.nodeFileRedactionCount.Store(0)
+		}
+		s.nodeFileRedactions.Store(abs, nodeFileRedactionEntry{size: info.Size(), mtime: info.ModTime(), fr: fr})
+	}
+	if fr.all {
+		return secretredact.Placeholder, true
+	}
+	hit := false
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSuffix(line, "\r")
+		// Lines are matched by text, not by the node's line range: a sink
+		// may serve context around the node (leading lines, a sibling),
+		// and replacing a line identical to a withheld one only redacts
+		// more.
+		for ln, raw := range fr.raw {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			if trimmed == raw {
+				lines[i] = fr.lines[ln]
+				hit = true
+				break
+			}
+		}
+	}
+	if !hit {
+		return content, false
+	}
+	return strings.Join(lines, "\n"), true
 }

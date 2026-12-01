@@ -24,9 +24,10 @@ type FileResult struct {
 // differs from what's already on disk so re-running the wiki keeps
 // mtimes stable for unchanged pages.
 type Writer struct {
-	root  string
-	files map[string][]byte // relative path → contents
-	guard func(absPath string) error
+	root    string
+	files   map[string][]byte // relative path → contents
+	guard   func(absPath string) error
+	resolve func(absPath string) (string, error)
 }
 
 // NewWriter creates a writer rooted at outputDir. The root directory
@@ -42,6 +43,13 @@ func NewWriter(outputDir string) *Writer {
 // it; an error aborts the flush with that file unwritten.
 func (w *Writer) SetGuard(guard func(absPath string) error) {
 	w.guard = guard
+}
+
+// SetResolver installs a hook run right before each file is written; it
+// returns the path to write to, or an error that aborts the flush with that
+// file unwritten.
+func (w *Writer) SetResolver(resolve func(absPath string) (string, error)) {
+	w.resolve = resolve
 }
 
 // Write queues a file. Path is interpreted relative to the writer's
@@ -77,11 +85,19 @@ func (w *Writer) Flush() ([]FileResult, error) {
 				return nil, err
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return nil, fmt.Errorf("mkdir %q: %w", filepath.Dir(abs), err)
+		target := abs
+		if w.resolve != nil {
+			resolved, err := w.resolve(abs)
+			if err != nil {
+				return nil, err
+			}
+			target = resolved
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return nil, fmt.Errorf("mkdir %q: %w", filepath.Dir(target), err)
 		}
 		// Idempotency: skip the write when on-disk bytes match.
-		if existing, err := os.ReadFile(abs); err == nil && bytesEqual(existing, body) {
+		if existing, err := os.ReadFile(target); err == nil && bytesEqual(existing, body) {
 			out = append(out, FileResult{
 				Path:   abs,
 				Bytes:  len(body),
@@ -89,7 +105,7 @@ func (w *Writer) Flush() ([]FileResult, error) {
 			})
 			continue
 		}
-		if err := replaceFile(abs, body); err != nil {
+		if err := replaceFile(target, body); err != nil {
 			return nil, fmt.Errorf("write %q: %w", abs, err)
 		}
 		out = append(out, FileResult{

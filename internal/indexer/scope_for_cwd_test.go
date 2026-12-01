@@ -41,6 +41,7 @@ func TestScopeForCWD_And_ReposInWorkspace(t *testing.T) {
 			{Path: repoC, Name: "repo-c"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -228,6 +229,7 @@ func TestScopeForCWD_WorkspaceRoot(t *testing.T) {
 			{Path: y, Name: "y"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -313,6 +315,7 @@ func TestContainedReposScope(t *testing.T) {
 			{Path: outsider, Name: "outsider"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -395,6 +398,7 @@ func TestContainedReposScope_RefusesOverbroadRoots(t *testing.T) {
 			{Path: repoB, Name: "contained-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -448,6 +452,7 @@ func TestScopeForCWD_RefusesOverbroadRootSharedWorkspace(t *testing.T) {
 
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{Repos: repos}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 

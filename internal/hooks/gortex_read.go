@@ -120,7 +120,7 @@ func mergeReadControls(values ...any) map[string]any {
 func gortexReadAdvisory(toolName, path string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Gortex] %s on %s without compress_bodies — a full-body read can dominate context.\n",
-		shortGortexToolName(toolName), path)
+		shortGortexToolName(toolName), hookLabel(path))
 	b.WriteString("  - Locate sites with `search(operation:\"text\", query:\"<literal>\")`; it reads no bodies.\n")
 	b.WriteString("  - Read with `read(target:{file:\"<path>\"}, options:{compress_bodies:true})` when full bodies are unnecessary.\n")
 	b.WriteString("  - Add `options:{keep:\"Name1,Name2\"}` when selected bodies must stay complete.\n")

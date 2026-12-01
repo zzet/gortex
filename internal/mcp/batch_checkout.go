@@ -114,7 +114,7 @@ func verifyBatchAfterImages(ctx context.Context, receipt batchTransactionReceipt
 				return fmt.Errorf("batch committed absence changed: %s", file.RelativePath)
 			}
 		} else {
-			bytes, err := os.ReadFile(file.Path)
+			bytes, err := readRegularFile(file.Path)
 			if err != nil || digestBatchBytes(bytes) != file.AfterSHA256 {
 				return fmt.Errorf("batch committed content changed: %s", file.RelativePath)
 			}

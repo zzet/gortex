@@ -90,6 +90,10 @@ func NewPlanner(root string) *Planner {
 	}
 	return &Planner{Root: root, Env: os.Environ(), command: metadataCommand}
 }
+
+// exec runs a metadata command (git) in the checkout under test. It is not
+// built through internal/gitcmd: this planner runs only in CI, against
+// Gortex's own checkout, never inside a repository Gortex indexes.
 func (p *Planner) exec(ctx context.Context, env []string, args ...string) (string, error) {
 	fn := p.command
 	if fn == nil {

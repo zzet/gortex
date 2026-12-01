@@ -480,7 +480,7 @@ func rewrittenCodexBashInput(input HookInput, probe fileScopeProbe) (map[string]
 	}
 	updated := cloneStringAnyMap(input.ToolInput)
 	updated["command"] = "gortex call read --json " + shellSingleQuote(string(args))
-	return updated, fmt.Sprintf("[Gortex] Rewrote indexed source read %s to the exact public read mirror.", classification.Path), true
+	return updated, fmt.Sprintf("[Gortex] Rewrote indexed source read %s to the exact public read mirror.", hookLabel(classification.Path)), true
 }
 
 func shellSingleQuote(value string) string {

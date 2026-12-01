@@ -97,6 +97,13 @@ func TestTrackRepositoryAgentSessionRootPolicy(t *testing.T) {
 		res := track(agent, map[string]any{"path": repo, "force": true})
 		require.True(t, res.IsError, "an agent session used force: %s", extractTextFromContent(t, res.Content))
 		require.Contains(t, extractTextFromContent(t, res.Content), "force is not available")
+		// No cwd (HTTP without the header, a raw socket client with no
+		// declared role) is an agent session too.
+		res = track(context.Background(), map[string]any{"path": repo, "force": true})
+		require.True(t, res.IsError, "a session without a cwd used force: %s", extractTextFromContent(t, res.Content))
+		require.Contains(t, extractTextFromContent(t, res.Content), "force is not available")
+		res = track(context.Background(), map[string]any{"path": dotfiles})
+		require.True(t, res.IsError, "a session without a cwd tracked a non-repository directory")
 	})
 
 	require.Empty(t, mi.AllMetadata(), "no refused call may register a repository")
@@ -112,7 +119,7 @@ func TestTrackRepositoryAgentSessionRootPolicy(t *testing.T) {
 	// agent re-tracking it (the repair for a failed configured load) is not
 	// refused for lacking .git. The operator channel has no git-root rule.
 	t.Run("operator-tracked non-git root re-track allowed", func(t *testing.T) {
-		res := track(context.Background(), map[string]any{"path": dotfiles})
+		res := track(WithOperatorRole(context.Background()), map[string]any{"path": dotfiles})
 		require.False(t, res.IsError, "the operator channel must keep tracking non-git roots: %s",
 			extractTextFromContent(t, res.Content))
 		res = track(agent, map[string]any{"path": dotfiles})
@@ -160,7 +167,7 @@ func TestTrackRepositoryWorkspaceContainingHome(t *testing.T) {
 	res = call(WithSessionCWD(context.Background(), sub))
 	require.False(t, res.IsError, "an agent session could not track its own workspace: %s",
 		extractTextFromContent(t, res.Content))
-	res = call(context.Background())
+	res = call(WithOperatorRole(context.Background()))
 	require.False(t, res.IsError, "the operator could not track a git workspace containing HOME: %s",
 		extractTextFromContent(t, res.Content))
 }
@@ -284,7 +291,7 @@ func TestGuardRepoRootsKeepsDeliberateBroadRoot(t *testing.T) {
 
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"path": realHome, "force": true}
-	res, err := srv.handleTrackRepository(context.Background(), req)
+	res, err := srv.handleTrackRepository(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.False(t, res.IsError, "%s", extractTextFromContent(t, res.Content))
 	require.Contains(t, srv.guardRepoRoots(context.Background()), realHome)
@@ -310,7 +317,7 @@ func TestGuardRepoRootsKeepsDeliberateBroadRootBehindSymlink(t *testing.T) {
 
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"path": home, "force": true}
-	res, err := srv.handleTrackRepository(context.Background(), req)
+	res, err := srv.handleTrackRepository(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.False(t, res.IsError, "%s", extractTextFromContent(t, res.Content))
 
