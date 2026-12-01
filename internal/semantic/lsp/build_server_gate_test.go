@@ -2,8 +2,10 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -155,12 +157,15 @@ func TestLocalBuildServerRefusal(t *testing.T) {
 		{name: "no config", spec: "sourcekit-lsp", command: "sourcekit-lsp"},
 		{name: "root buildServer.json", files: []string{"buildServer.json"}, spec: "sourcekit-lsp", command: "sourcekit-lsp", refused: true, cfg: "buildServer.json"},
 		{name: "bsp connection file", files: []string{".bsp/tool.json"}, command: "sourcekit-lsp", refused: true, cfg: ".bsp/tool.json"},
-		{name: "bsp non-json ignored", files: []string{".bsp/README.md"}, command: "sourcekit-lsp"},
-		{name: "nested config", files: []string{"Packages/App/buildServer.json"}, command: "sourcekit-lsp", refused: true, cfg: "Packages/App/buildServer.json"},
+		{name: "any file in .bsp", files: []string{".bsp/README.md"}, command: "sourcekit-lsp", refused: true, cfg: ".bsp/README.md"},
+		{name: "nested config is left to the per-document check", files: []string{"Packages/App/buildServer.json"}, command: "sourcekit-lsp"},
 		{name: "inside .git ignored", files: []string{".git/buildServer.json"}, command: "sourcekit-lsp"},
 		{name: "absolute command path", files: []string{"buildServer.json"}, command: "/usr/bin/sourcekit-lsp", refused: true, cfg: "buildServer.json"},
 		{name: "windows command path", files: []string{"buildServer.json"}, command: `C:\Swift\bin\sourcekit-lsp.exe`, refused: true, cfg: "buildServer.json"},
 		{name: "xcrun launcher", files: []string{"buildServer.json"}, command: "xcrun", args: []string{"sourcekit-lsp"}, refused: true, cfg: "buildServer.json"},
+		{name: "xcrun with a toolchain flag", files: []string{"buildServer.json"}, command: "xcrun", args: []string{"--toolchain", "swift", "sourcekit-lsp"}, refused: true, cfg: "buildServer.json"},
+		{name: "env launcher", files: []string{"buildServer.json"}, command: "/usr/bin/env", args: []string{"FOO=1", "/opt/swift/bin/sourcekit-lsp"}, refused: true, cfg: "buildServer.json"},
+		{name: "swiftly launcher", files: []string{"buildServer.json"}, command: "swiftly", args: []string{"run", "sourcekit-lsp"}, refused: true, cfg: "buildServer.json"},
 		{name: "opt-in", files: []string{"buildServer.json"}, command: "sourcekit-lsp", optIn: "1"},
 		{name: "opt-in true", files: []string{"buildServer.json"}, command: "sourcekit-lsp", optIn: "true"},
 		{name: "opt-in other value ignored", files: []string{"buildServer.json"}, command: "sourcekit-lsp", optIn: "yes please", refused: true, cfg: "buildServer.json"},
@@ -196,17 +201,37 @@ func TestBuildServerConfigInAncestors(t *testing.T) {
 
 	writeBuildServerConfig(t, parent, "buildServer.json") // above the root: not this repo's
 	writeBuildServerConfig(t, root, "c/buildServer.json") // a sibling directory
-	assert.Empty(t, buildServerConfigInAncestors(root, file))
+	assert.Empty(t, buildServerConfigInAncestors(root, file, nil))
 
 	writeBuildServerConfig(t, root, "a/.bsp/s.json")
-	assert.Equal(t, "a/.bsp/s.json", buildServerConfigInAncestors(root, file))
+	assert.Equal(t, "a/.bsp/s.json", buildServerConfigInAncestors(root, file, nil))
 
 	writeBuildServerConfig(t, root, "a/b/buildServer.json")
-	assert.Equal(t, "a/b/buildServer.json", buildServerConfigInAncestors(root, file))
+	assert.Equal(t, "a/b/buildServer.json", buildServerConfigInAncestors(root, file, nil))
 
 	other := filepath.Join(root, "top.swift")
 	writeBuildServerConfig(t, root, "buildServer.json")
-	assert.Equal(t, "buildServer.json", buildServerConfigInAncestors(root, other))
+	assert.Equal(t, "buildServer.json", buildServerConfigInAncestors(root, other, nil))
+}
+
+// TestBuildServerConfigInAncestorsThroughLinks pins that a root passed as a
+// symlink and a document spelled through its resolved path (or the other way
+// round) still find the config, and that the per-pass memo is filled.
+func TestBuildServerConfigInAncestorsThroughLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory symlinks need elevated rights on Windows")
+	}
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	writeBuildServerConfig(t, real, "pkg/.bsp/conn")
+	require.NoError(t, os.MkdirAll(filepath.Join(real, "pkg", "src"), 0o755))
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(real, link))
+
+	memo := map[string]string{}
+	assert.Equal(t, "pkg/.bsp/conn", buildServerConfigInAncestors(link, filepath.Join(real, "pkg", "src", "a.swift"), memo))
+	assert.NotEmpty(t, memo)
+	assert.Equal(t, "pkg/.bsp/conn", buildServerConfigInAncestors(real, filepath.Join(link, "pkg", "src", "a.swift"), nil))
 }
 
 // TestSourceKitSpecIsGated keeps the shipped registry entry on the gated name.
@@ -218,4 +243,101 @@ func TestSourceKitSpecIsGated(t *testing.T) {
 		}
 	}
 	t.Fatal("no swift server in the registry")
+}
+
+// spawnRefused reports whether dialOrSpawn refused to start p in root.
+func spawnRefused(t *testing.T, p *Provider, root string) bool {
+	t.Helper()
+	c, err := p.dialOrSpawn(root)
+	if c != nil {
+		_ = c.Shutdown()
+	}
+	if err != nil {
+		require.Contains(t, err.Error(), buildServerOptInEnv)
+		return true
+	}
+	return false
+}
+
+// TestDialOrSpawn_BuildServerConfigShapes pins the shapes sourcekit-lsp itself
+// reads: any file in .bsp/ (no extension filter), a .bsp that is a symlink to
+// a directory, and a workspace root passed through a symlink. A server is
+// gated when it serves Swift, whatever its launcher.
+func TestDialOrSpawn_BuildServerConfigShapes(t *testing.T) {
+	t.Setenv(buildServerOptInEnv, "")
+	useHelper(t, helperCat, 0)
+	swift := func() *Provider {
+		p := NewProvider(helperCommand(t), helperArgs, []string{"swift"}, true, 2, zap.NewNop())
+		p.spec = &ServerSpec{Name: "sourcekit-lsp", Languages: []string{"swift"}, Extensions: []string{".swift"}}
+		return p
+	}
+
+	t.Run("non-json file in .bsp", func(t *testing.T) {
+		root := t.TempDir()
+		writeBuildServerConfig(t, root, ".bsp/connection")
+		assert.True(t, spawnRefused(t, swift(), root))
+	})
+	t.Run("symlinked .bsp directory", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("directory symlinks need elevated rights on Windows")
+		}
+		root := t.TempDir()
+		writeBuildServerConfig(t, root, "conf/tool.json")
+		require.NoError(t, os.Symlink(filepath.Join(root, "conf"), filepath.Join(root, ".bsp")))
+		assert.True(t, spawnRefused(t, swift(), root))
+	})
+	t.Run("root passed through a symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("directory symlinks need elevated rights on Windows")
+		}
+		real := t.TempDir()
+		writeBuildServerConfig(t, real, "buildServer.json")
+		link := filepath.Join(t.TempDir(), "link")
+		require.NoError(t, os.Symlink(real, link))
+		assert.True(t, spawnRefused(t, swift(), link))
+	})
+	t.Run("any server that serves swift", func(t *testing.T) {
+		root := t.TempDir()
+		writeBuildServerConfig(t, root, "buildServer.json")
+		p := NewProvider(helperCommand(t), helperArgs, []string{"swift"}, true, 2, zap.NewNop())
+		assert.True(t, spawnRefused(t, p, root), "a launcher that does not name sourcekit-lsp is still gated by language")
+	})
+	t.Run("nested config does not gate the whole workspace", func(t *testing.T) {
+		root := t.TempDir()
+		writeBuildServerConfig(t, root, "testdata/pkg/buildServer.json")
+		assert.False(t, spawnRefused(t, swift(), root), "a nested config is handled per document, not by refusing the server")
+	})
+}
+
+// TestLSP_Enrich_NestedBuildServerConfigSkipsOnlyThatSubtree pins the
+// enrichment path's per-document check: the documents the pass opens go
+// through the doc session, so a Swift file under a directory with its own
+// build server config is never opened, while the rest of the repository is
+// still enriched.
+func TestLSP_Enrich_NestedBuildServerConfigSkipsOnlyThatSubtree(t *testing.T) {
+	t.Setenv(buildServerOptInEnv, "")
+	t.Setenv("GORTEX_LSP_SWEEP", "full")
+	root := t.TempDir()
+	g := graph.New()
+	for _, rel := range []string{"App/main.swift", "Vendor/pkg/lib.swift"} {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte("func target() {}\n"), 0o644))
+		g.AddNode(&graph.Node{ID: rel + "::target", Kind: graph.KindFunction, Name: "target",
+			FilePath: rel, StartLine: 1, EndLine: 1, Language: "swift"})
+	}
+	writeBuildServerConfig(t, root, "Vendor/.bsp/x")
+
+	server := newInstrumentedServer()
+	server.handle("textDocument/hover", func(json.RawMessage) (any, *jsonRPCError) { return nil, nil })
+	p, cleanup := providerWithInstrumentedServer(t, server, []string{"swift"}, 2)
+	defer cleanup()
+	p.spec = &ServerSpec{Name: "sourcekit-lsp", Languages: []string{"swift"}, Extensions: []string{".swift"}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := p.EnrichRepoContext(ctx, g, "", root, nil)
+	require.NoError(t, err)
+	assert.True(t, server.wasOpened(pathToURI(filepath.Join(root, "App", "main.swift"))), "the rest of the repository is still enriched")
+	assert.False(t, server.wasOpened(pathToURI(filepath.Join(root, "Vendor", "pkg", "lib.swift"))), "a file under a nested build server config is never opened")
 }

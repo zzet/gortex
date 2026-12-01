@@ -881,6 +881,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// instead of being reopened, and every open is paired with a didClose
 	// (evicted under cap, or by closeAll here at pass end).
 	session := newDocSession(p)
+	session.root = absRoot
 	defer session.closeAll()
 
 	// Total symbols scoped to repo + language. langNodes now holds only the
@@ -2846,7 +2847,7 @@ func uriToAbsPath(uri string) string {
 // starts clean.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
-	if reason, refused := p.documentBuildServerRefusal(repoRoot, absPath); refused {
+	if reason, refused := p.documentBuildServerRefusal(repoRoot, absPath, nil); refused {
 		return fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
 	}
 	p.docMu.Lock()

@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"container/list"
+	"fmt"
 	"os"
 	"sync"
 )
@@ -41,6 +42,12 @@ type docSession struct {
 	curOpen    int
 	peakOpen   int
 	openCounts map[string]int // absPath → number of didOpens across the pass
+
+	// root is the workspace root of the pass, the upper bound of the
+	// per-document build server check; buildServerDirs memoises that check
+	// per directory for the pass (guarded by mu).
+	root            string
+	buildServerDirs map[string]string
 }
 
 // clientDocs tracks the documents open on one client. lru holds the
@@ -95,6 +102,19 @@ func (s *docSession) acquire(c *Client, absPath string) ([]byte, func(), error) 
 	if cd == nil {
 		cd = &clientDocs{open: map[string]*docEntry{}, lru: list.New()}
 		s.perClient[c] = cd
+	}
+
+	// A document under a directory with its own build server config is
+	// never sent: opening it would make sourcekit-lsp discover that
+	// directory as a workspace and run the config's command. Checked even
+	// when no didOpen is sent, since a position request names the file too.
+	if s.root != "" {
+		if s.buildServerDirs == nil {
+			s.buildServerDirs = map[string]string{}
+		}
+		if reason, refused := s.p.documentBuildServerRefusal(s.root, absPath, s.buildServerDirs); refused {
+			return nil, func() {}, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+		}
 	}
 
 	if e, ok := cd.open[absPath]; ok {
