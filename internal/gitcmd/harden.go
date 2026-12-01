@@ -694,9 +694,11 @@ func locateIndex(ctx context.Context, r repoRef) (top, index string, hashSize in
 	return top, index, hashSize, nil
 }
 
-// populated reports whether git would look inside the submodule at sub: its
-// .git (followed if it is a symbolic link) is a git directory or a gitfile
-// pointing at one. Erring towards "populated" only costs a config listing.
+// populated reports whether git would look inside the submodule at sub:
+// its .git (followed if it is a symbolic link) is, or is a gitfile pointing
+// at, what git itself accepts as a git directory. A directory git does not
+// accept is skipped by git too, so no driver of it can run; one it does
+// accept is walked, and a lookup failing there refuses to run git.
 func populated(sub string) bool {
 	dotgit := filepath.Join(sub, ".git")
 	info, err := os.Stat(dotgit)
@@ -718,8 +720,57 @@ func populated(sub string) bool {
 			gitdir = filepath.Join(sub, gitdir)
 		}
 	}
-	_, err = os.Stat(filepath.Join(gitdir, "HEAD"))
-	return err == nil
+	return isGitDirectory(gitdir)
+}
+
+// isGitDirectory mirrors git's is_git_directory: a HEAD that names a ref or
+// an object, and objects/ and refs/ in the directory or in the common
+// directory its commondir file names. Each test is at most as strict as
+// git's, so a directory git accepts is never reported as not one (which
+// would let its drivers run unseen); one git rejects may still be reported
+// as one, which only costs a refusal.
+func isGitDirectory(dir string) bool {
+	head := filepath.Join(dir, "HEAD")
+	if info, err := os.Lstat(head); err != nil {
+		return false
+	} else if info.Mode()&os.ModeSymlink == 0 {
+		data, err := os.ReadFile(head)
+		if err != nil {
+			return false
+		}
+		content := strings.TrimSpace(string(data))
+		if !strings.HasPrefix(content, "ref:") && !isHexObjectID(content) {
+			return false
+		}
+	}
+	dirs := []string{dir}
+	if data, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
+		common := strings.TrimSpace(string(data))
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(dir, common)
+		}
+		dirs = append(dirs, common)
+	}
+	for _, d := range dirs {
+		_, objErr := os.Stat(filepath.Join(d, "objects"))
+		_, refErr := os.Stat(filepath.Join(d, "refs"))
+		if objErr == nil && refErr == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexObjectID(s string) bool {
+	if len(s) < 40 {
+		return false
+	}
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
+			return false
+		}
+	}
+	return true
 }
 
 func stampOrigins(dir string, entries []configEntry) []fileStamp {

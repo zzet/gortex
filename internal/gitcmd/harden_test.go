@@ -565,3 +565,119 @@ func TestSinglePathKeepsInnerNewlines(t *testing.T) {
 		}
 	}
 }
+
+// TestRunMatchesGitOnHalfPopulatedSubmodules: for a gitlink directory in
+// every half-populated shape, the superproject's status through gitcmd
+// succeeds or fails exactly as plain git's does, and reports the same
+// output when it succeeds. Git skips a gitlink with no .git (or a dangling
+// .git link) and fails outright on a .git it does not accept as a
+// repository; Gortex must neither refuse what git runs nor hide what git
+// would descend into. A real submodule beside it is reported as usual.
+func TestRunMatchesGitOnHalfPopulatedSubmodules(t *testing.T) {
+	shapes := []struct {
+		name     string
+		make     func(t *testing.T, fake string)
+		populate bool // what git itself accepts
+	}{
+		{"no .git", func(t *testing.T, fake string) { writeTestFile(t, filepath.Join(fake, "x"), "x\n") }, false},
+		{"dangling .git link", func(t *testing.T, fake string) {
+			if err := os.MkdirAll(fake, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(fake, "missing"), filepath.Join(fake, ".git")); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+		}, false},
+		{"HEAD only", func(t *testing.T, fake string) {
+			writeTestFile(t, filepath.Join(fake, ".git", "HEAD"), "ref: refs/heads/main\n")
+		}, false},
+		{"HEAD and refs, no objects", func(t *testing.T, fake string) {
+			writeTestFile(t, filepath.Join(fake, ".git", "HEAD"), "ref: refs/heads/main\n")
+			writeTestFile(t, filepath.Join(fake, ".git", "refs", "heads", ".keep"), "")
+		}, false},
+		{"gitfile to nowhere", func(t *testing.T, fake string) {
+			writeTestFile(t, filepath.Join(fake, ".git"), "gitdir: "+filepath.Join(fake, "nowhere")+"\n")
+		}, false},
+		{"minimal repository", func(t *testing.T, fake string) {
+			writeTestFile(t, filepath.Join(fake, ".git", "HEAD"), "ref: refs/heads/main\n")
+			writeTestFile(t, filepath.Join(fake, ".git", "objects", ".keep"), "")
+			writeTestFile(t, filepath.Join(fake, ".git", "refs", ".keep"), "")
+		}, true},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			root := initRepo(t)
+			git := func(dir string, args ...string) {
+				t.Helper()
+				full := append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)
+				if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v: %s", args, err, out)
+				}
+			}
+			real := filepath.Join(root, "real")
+			git(root, "init", "--quiet", "real")
+			writeTestFile(t, filepath.Join(real, "f.txt"), "one\n")
+			git(real, "add", ".")
+			git(real, "commit", "--quiet", "-m", "real")
+			writeTestFile(t, filepath.Join(root, "top.txt"), "top\n")
+			git(root, "add", "top.txt", "real")
+			git(root, "update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",fake")
+			git(root, "commit", "--quiet", "-m", "root")
+			fake := filepath.Join(root, "fake")
+			shape.make(t, fake)
+			writeTestFile(t, filepath.Join(real, "f.txt"), "two\n")
+
+			if got := populated(fake); got != shape.populate {
+				t.Fatalf("populated = %v, want %v (git's own view)", got, shape.populate)
+			}
+			for _, args := range [][]string{
+				{"status", "--porcelain"},
+				{"diff", "--name-status", "HEAD"},
+			} {
+				plain := exec.Command("git", append([]string{"-C", root}, args...)...)
+				plain.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+				want, plainErr := plain.Output()
+				got, err := Run(context.Background(), root, args...)
+				if (err == nil) != (plainErr == nil) {
+					t.Fatalf("git %v: gitcmd err = %v, plain git err = %v", args, err, plainErr)
+				}
+				if err == nil && string(got) != string(want) {
+					t.Errorf("git %v through gitcmd =\n%q\nplain git =\n%q", args, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestIsGitDirectory pins the git-directory test against git's own rules.
+func TestIsGitDirectory(t *testing.T) {
+	mk := func(t *testing.T, files map[string]string, dirs ...string) string {
+		t.Helper()
+		d := t.TempDir()
+		for _, sub := range dirs {
+			if err := os.MkdirAll(filepath.Join(d, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, content := range files {
+			writeTestFile(t, filepath.Join(d, name), content)
+		}
+		return d
+	}
+	if !isGitDirectory(mk(t, map[string]string{"HEAD": "ref: refs/heads/main\n"}, "objects", "refs")) {
+		t.Error("HEAD + objects + refs is a git directory")
+	}
+	if !isGitDirectory(mk(t, map[string]string{"HEAD": strings.Repeat("a", 40) + "\n"}, "objects", "refs")) {
+		t.Error("a detached HEAD is a git directory")
+	}
+	if isGitDirectory(mk(t, map[string]string{"HEAD": "ref: refs/heads/main\n"})) {
+		t.Error("HEAD alone is not a git directory")
+	}
+	if isGitDirectory(mk(t, map[string]string{"HEAD": "garbage\n"}, "objects", "refs")) {
+		t.Error("an invalid HEAD is not a git directory")
+	}
+	common := mk(t, nil, "objects", "refs")
+	if !isGitDirectory(mk(t, map[string]string{"HEAD": "ref: refs/heads/wt\n", "commondir": common + "\n"})) {
+		t.Error("a linked worktree's git dir with a commondir is a git directory")
+	}
+}
