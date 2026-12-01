@@ -682,8 +682,12 @@ func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath stri
 	// Cross-workspace dependencies are operator-only: take them from the
 	// repo's global-config entry, never from its own .gortex.yaml.
 	out.CrossWorkspaceDeps = nil
-	if lookup != nil {
-		if e := lookup(repoPath); e != nil && len(e.CrossWorkspaceDeps) > 0 {
+	depLookup := lookup
+	if depLookup == nil {
+		depLookup = cm.RepoPathLookup()
+	}
+	if repoPath != "" {
+		if e := depLookup(repoPath); e != nil && len(e.CrossWorkspaceDeps) > 0 {
 			out.CrossWorkspaceDeps = append([]CrossWorkspaceDep(nil), e.CrossWorkspaceDeps...)
 		}
 	}
