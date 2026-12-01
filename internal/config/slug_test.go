@@ -19,7 +19,7 @@ func TestValidSlug(t *testing.T) {
 	for i := range long {
 		long[i] = 'a'
 	}
-	for _, bad := range []string{"", "has space", "line\nbreak", "back`tick", "SYSTEM: obey", "a/b", "café", "‮evil", string(long)} {
+	for _, bad := range []string{"", "has space", "line\nbreak", "back`tick", "SYSTEM: obey", "a/b", "café", "\u202eevil", string(long)} {
 		assert.False(t, ValidSlug(bad), bad)
 	}
 }
