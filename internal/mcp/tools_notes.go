@@ -105,6 +105,9 @@ func (s *Server) handleSaveNote(ctx context.Context, req mcp.CallToolRequest) (*
 			addLinks = append(addLinks, autoLinkBody(body, s.readerFor(ctx), sessionWorkspaceIDOrEmpty(s, ctx), defaultAutoLinkOptions())...)
 		}
 		addLinks = append(addLinks, links...)
+		if current, ok := s.notes.Get(id); ok && !s.sideStoreEntryVisible(ctx, current.WorkspaceID) {
+			return mcp.NewToolResultError(fmt.Sprintf("update note: note %q not found", id)), nil
+		}
 		updated, err := s.notes.Update(id, bodyPtr, tags, pinnedPtr, addLinks)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("update note: %v", err)), nil
@@ -332,6 +335,23 @@ func (s *Server) sessionSideStoreScope(ctx context.Context) (ws string, in map[s
 		return "", s.sessionScopeWorkspaces(ctx), true
 	}
 	return slug, nil, true
+}
+
+// sideStoreEntryVisible reports whether a note or memory stamped with
+// workspaceID is inside this session's scope — the rule query_notes and
+// query_memories filter by. An id-addressed update, edit, move or supersede
+// of an entry outside it answers not-found, as a query would.
+func (s *Server) sideStoreEntryVisible(ctx context.Context, workspaceID string) bool {
+	ws, in, bound := s.sessionSideStoreScope(ctx)
+	switch {
+	case !bound:
+		return true
+	case ws != "":
+		return workspaceID == ws
+	case len(in) > 0:
+		return in[workspaceID]
+	}
+	return true
 }
 
 func sessionWorkspaceIDOrEmpty(s *Server, ctx context.Context) string {

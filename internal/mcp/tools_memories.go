@@ -175,6 +175,11 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 		if !noAutolink && body != "" {
 			patch.AddLinks = autoLinkBody(body, s.readerFor(ctx), sessionWorkspaceIDOrEmpty(s, ctx), defaultAutoLinkOptions())
 		}
+		if _, ok := store.Get(id); ok {
+			if _, visible := s.memoryInSessionScope(ctx, store, id); !visible {
+				return mcp.NewToolResultError(fmt.Sprintf("update memory: memory %q not found", id)), nil
+			}
+		}
 		updated, err := store.Update(id, patch)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("update memory: %v", err)), nil
@@ -185,7 +190,7 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 			if oldID == id {
 				continue
 			}
-			if _, ok := store.Get(oldID); !ok {
+			if _, ok := s.memoryInSessionScope(ctx, store, oldID); !ok {
 				continue
 			}
 			newID := id
@@ -248,7 +253,7 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 		if oldID == newID {
 			continue
 		}
-		if _, ok := store.Get(oldID); !ok {
+		if _, ok := s.memoryInSessionScope(ctx, store, oldID); !ok {
 			continue
 		}
 		nid := newID
@@ -554,6 +559,17 @@ func (s *Server) registerMemoryHierarchyTools() {
 	)
 }
 
+// memoryInSessionScope reports whether the memory id exists in store and is
+// visible to this session. Global-scope entries carry no workspace and are
+// visible to every session; workspace entries follow sideStoreEntryVisible.
+func (s *Server) memoryInSessionScope(ctx context.Context, store *memoryManager, id string) (persistence.MemoryEntry, bool) {
+	e, ok := store.Get(id)
+	if !ok || (store != s.globalMemories && !s.sideStoreEntryVisible(ctx, e.WorkspaceID)) {
+		return persistence.MemoryEntry{}, false
+	}
+	return e, true
+}
+
 // handleEditMemory applies an in-place find/replace to the memory's
 // body and persists the result. Regex mode is the default — pass
 // mode=literal for a verbatim substring replace.
@@ -574,7 +590,7 @@ func (s *Server) handleEditMemory(ctx context.Context, req mcp.CallToolRequest) 
 	if store == nil {
 		return mcp.NewToolResultError("memories storage not initialised"), nil
 	}
-	current, ok := store.Get(id)
+	current, ok := s.memoryInSessionScope(ctx, store, id)
 	if !ok {
 		return mcp.NewToolResultError(fmt.Sprintf("memory %q not found in %s scope", id, defaultIfEmpty(scope, "workspace"))), nil
 	}
@@ -634,7 +650,7 @@ func (s *Server) handleRenameMemory(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(fmt.Sprintf("%s memory store not initialised", toScope)), nil
 	}
 
-	current, ok := fromStore.Get(id)
+	current, ok := s.memoryInSessionScope(ctx, fromStore, id)
 	if !ok {
 		return mcp.NewToolResultError(fmt.Sprintf("memory %q not found in %s scope", id, fromScope)), nil
 	}
