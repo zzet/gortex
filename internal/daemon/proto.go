@@ -1393,6 +1393,7 @@ type WorkspaceSummary struct {
 // remote agent identifier when the client supplied one in MCP's
 // `clientInfo`.
 type MCPSessionStatus struct {
+	// ID is StatusSessionID of the session id, never the id itself.
 	ID            string `json:"id"`
 	Cwd           string `json:"cwd,omitempty"`
 	ClientName    string `json:"client_name,omitempty"`
