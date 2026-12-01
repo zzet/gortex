@@ -1,0 +1,104 @@
+package gitcmd
+
+import (
+	"context"
+	"testing"
+
+	"github.com/zzet/gortex/internal/testutil/hostilegit"
+)
+
+// repoCommands is every shape of git command Gortex runs inside a
+// repository, grouped by what it can make git execute: index-refreshing
+// commands (fsmonitor, clean filters, hooks on index write), diff-rendering
+// commands (textconv, external diff, signature display) and plumbing.
+var repoCommands = []struct {
+	name    string
+	refresh bool
+	args    []string
+}{
+	{name: "status", args: []string{"status", "--porcelain"}},
+	{name: "status-no-locks", args: []string{"--no-optional-locks", "status", "--porcelain"}},
+	{name: "status-v2", args: []string{"--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames"}},
+	{name: "update-index-refresh", refresh: true, args: []string{"update-index", "-q", "--refresh"}},
+	{name: "diff-worktree", args: []string{"diff"}},
+	{name: "diff-head", args: []string{"diff", "-U0", "HEAD"}},
+	{name: "diff-name-status", args: []string{"diff", "--name-status", "HEAD"}},
+	{name: "diff-files", args: []string{"diff-files", "-p"}},
+	{name: "diff-index", args: []string{"diff-index", "-p", "HEAD"}},
+	{name: "ls-files-modified", args: []string{"ls-files", "-m"}},
+	{name: "log-patch", args: []string{"log", "-p", "-n", "3"}},
+	{name: "log-numstat", args: []string{"log", "--numstat", "--format=%H"}},
+	{name: "log-name-only", args: []string{"log", "--no-merges", "--name-only", "--format=%x00%s"}},
+	{name: "show", args: []string{"show", "HEAD"}},
+	{name: "blame-worktree", args: []string{"blame", "-p", "a.txt"}},
+	{name: "blame-rev", args: []string{"blame", "-p", "HEAD", "--", "a.txt"}},
+	{name: "rev-parse", args: []string{"rev-parse", "HEAD"}},
+	{name: "worktree-list", args: []string{"worktree", "list", "--porcelain", "-z"}},
+	{name: "cat-file", args: []string{"cat-file", "-p", "HEAD:a.txt"}},
+	{name: "ls-tree", args: []string{"ls-tree", "-r", "HEAD"}},
+}
+
+// TestRunNeverExecutesRepositoryConfiguredPrograms runs every command shape
+// in a repository whose own config points each program-executing key at a
+// marker script, and requires that none of them runs. The command's own
+// success is not asserted: a neutralised filter may legitimately make git
+// report a difference.
+func TestRunNeverExecutesRepositoryConfiguredPrograms(t *testing.T) {
+	repo := hostilegit.New(t)
+	for _, tc := range repoCommands {
+		t.Run(tc.name, func(t *testing.T) {
+			repo.Reset(t)
+			repo.Dirty(t)
+			if tc.refresh {
+				_, _ = RunIndexRefresh(context.Background(), repo.Dir, tc.args...)
+			} else {
+				_, _ = Run(context.Background(), repo.Dir, tc.args...)
+			}
+			_, _ = RunNoLazy(context.Background(), repo.Dir, tc.args...)
+			repo.RequireNotFired(t, "git "+tc.name)
+		})
+	}
+}
+
+// TestRunNeverExecutesNestedRepositoryPrograms covers a hostile repository
+// nested inside a tracked root as a gitlink: commands run directly inside it
+// see its config, and status in the root descends into it in a child
+// process. That child inherits every override except per-driver filter
+// names, which only the nested config knows (the documented residual).
+func TestRunNeverExecutesNestedRepositoryPrograms(t *testing.T) {
+	root, sub := hostilegit.NewNested(t)
+	for _, tc := range repoCommands {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, dir := range []string{sub.Dir, root} {
+				sub.Reset(t)
+				sub.Dirty(t)
+				if tc.refresh {
+					_, _ = RunIndexRefresh(context.Background(), dir, tc.args...)
+				} else {
+					_, _ = Run(context.Background(), dir, tc.args...)
+				}
+				if dir == root {
+					sub.RequireNotFiredExcept(t, "git "+tc.name+" in the root", hostilegit.SubmoduleFilterResidual)
+				} else {
+					sub.RequireNotFired(t, "git "+tc.name+" in the nested repository")
+				}
+			}
+		})
+	}
+}
+
+// TestRunNeverFetchesFromRepositoryConfiguredRemote reads a blob a partial
+// clone does not hold. Git would lazily fetch it from the promisor remote,
+// whose transport the repository chose; Gortex never fetches.
+func TestRunNeverFetchesFromRepositoryConfiguredRemote(t *testing.T) {
+	repo := hostilegit.NewPromisor(t)
+	for _, args := range [][]string{
+		{"cat-file", "-p", repo.MissingBlob},
+		{"log", "-p", "-n", "1"},
+		{"blame", "-p", "HEAD", "--", "big.txt"},
+	} {
+		repo.Reset(t)
+		_, _ = Run(context.Background(), repo.Dir, args...)
+		repo.RequireNotFired(t, "git "+args[0])
+	}
+}

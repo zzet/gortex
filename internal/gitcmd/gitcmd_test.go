@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +24,10 @@ func withFakeGit(t *testing.T, body string) string {
 		t.Skip("fake-git shim is a POSIX shell script")
 	}
 	dir := t.TempDir()
-	script := "#!/bin/sh\n" + body
+	// Answer the repository-config listing the hardening layer reads before
+	// a worktree-touching command with an empty config, so each test's body
+	// only sees the command under test.
+	script := "#!/bin/sh\nfor a; do [ \"$a\" = --list ] && exit 0; done\n" + body
 	gitPath := filepath.Join(dir, "git")
 	if err := os.WriteFile(gitPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake git: %v", err)
@@ -281,7 +285,8 @@ exit 128
 // propagates the wrapped error.
 func TestOutputTrimsAndCarriesError(t *testing.T) {
 	withFakeGit(t, `
-if [ "$1" = "ok" ]; then
+for a; do last=$a; done
+if [ "$last" = "ok" ]; then
   printf '  deadbeef\n\n'
   exit 0
 fi
@@ -320,14 +325,9 @@ exit 0
 		t.Fatalf("read args file: %v", err)
 	}
 	lines := splitNonEmpty(string(data))
-	want := []string{"-C", "/some/dir", "status"}
-	if len(lines) != len(want) {
+	want := append(append([]string{"-C", "/some/dir"}, staticConfig("status")...), "status")
+	if !slices.Equal(lines, want) {
 		t.Fatalf("args = %v, want %v", lines, want)
-	}
-	for i := range want {
-		if lines[i] != want[i] {
-			t.Fatalf("arg[%d] = %q, want %q (full %v)", i, lines[i], want[i], lines)
-		}
 	}
 
 	// Empty dir: no -C prefix.
@@ -336,8 +336,8 @@ exit 0
 	}
 	data, _ = os.ReadFile(argsFile)
 	lines = splitNonEmpty(string(data))
-	if len(lines) != 1 || lines[0] != "status" {
-		t.Fatalf("empty-dir args = %v, want [status]", lines)
+	if want := append(staticConfig("status"), "status"); !slices.Equal(lines, want) {
+		t.Fatalf("empty-dir args = %v, want %v", lines, want)
 	}
 }
 
