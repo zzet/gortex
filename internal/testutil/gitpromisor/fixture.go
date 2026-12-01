@@ -174,6 +174,14 @@ func (c *Client) FetchAndRequireRequest(t testing.TB, oid string) {
 	}
 }
 
+// RunGit runs plain git in the client with lazy fetching enabled, as a
+// positive control for what an unhardened git would fetch. Gortex's own git
+// calls never fetch.
+func (c *Client) RunGit(t testing.TB, args ...string) string {
+	t.Helper()
+	return runGit(t, "", append([]string{"-C", c.Dir}, args...)...)
+}
+
 // RequestCount returns the number of upload-pack wrapper invocations.
 func (c *Client) RequestCount(t testing.TB) int {
 	t.Helper()
