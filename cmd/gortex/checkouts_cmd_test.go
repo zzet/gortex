@@ -390,3 +390,17 @@ func TestUntrackReportsADemotion(t *testing.T) {
 	require.Contains(t, buf.String(),
 		"[gortex] demoted /repo/wt to its family's automatic lane (via daemon)")
 }
+
+func TestUntrackReportsAnAlreadyAutomaticCheckout(t *testing.T) {
+	orig := untrackDaemonTool
+	t.Cleanup(func() { untrackDaemonTool = orig })
+	t.Cleanup(func() { untrackConfirm, untrackFormat = false, "text" })
+	untrackConfirm, untrackFormat = false, "text"
+	untrackDaemonTool = func(_, _ string, _ map[string]any) (json.RawMessage, error) {
+		return json.RawMessage(`{"status":"already_automatic","plan":"already_automatic","nodes_removed":0,"edges_removed":0}`), nil
+	}
+	cmd, buf := newCheckoutsTestCmd(t)
+	require.NoError(t, untrackViaDaemon(cmd, buf, ".", "/repo/wt"))
+	require.Contains(t, buf.String(), "already automatic; no index rows removed")
+	require.NotContains(t, buf.String(), "untracked /repo/wt")
+}

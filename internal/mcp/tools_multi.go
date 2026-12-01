@@ -373,7 +373,10 @@ func (s *Server) handleUntrackRepository(ctx context.Context, req mcp.CallToolRe
 		return untrackFailure(path, err), nil
 	}
 	status := "untracked"
-	if result.Demoted {
+	switch {
+	case result.Plan == indexer.UntrackPlanAlreadyAutomatic:
+		status = "already_automatic"
+	case result.Demoted:
 		status = "demoted"
 	}
 	return s.respondJSONOrTOON(ctx, req, untrackResultPayload(status, result))

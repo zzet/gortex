@@ -1389,6 +1389,26 @@ func (l *CheckoutLifecycle) applyUntrack(
 			store_sqlite.ErrCatalogStaleGuard, preview.Prefix)
 	}
 
+	if preview.Plan == UntrackPlanAlreadyAutomatic || preview.Plan == UntrackPlanDemote && automaticUntrackTarget(checkout) {
+		if !automaticUntrackTarget(checkout) {
+			return out, fmt.Errorf("%w: checkout %s is no longer automatic; preview the untrack again",
+				store_sqlite.ErrCatalogStaleGuard, checkout.CheckoutID)
+		}
+		// Confirm it is not the primary before treating an old demote preview
+		// as an idempotent retry. Do not start cleanup or revoke new intents.
+		owned, found, err := l.catalog.GetDedicatedGraphByOwner(ctx, checkout.CheckoutID)
+		if err != nil {
+			return out, err
+		}
+		if found && owned.IsPrimaryBase {
+			return out, fmt.Errorf("%w: checkout %s now owns the primary; preview the untrack again",
+				ErrUntrackBlocked, checkout.CheckoutID)
+		}
+		out.Plan = UntrackPlanAlreadyAutomatic
+		out.Dependents = nil
+		return out, nil
+	}
+
 	// The demote plan is the one whose precondition is a pair of rows rather
 	// than the checkout's own, so it is re-asked here — before anything is
 	// revoked, so a refusal leaves the tracked set exactly as the preview
