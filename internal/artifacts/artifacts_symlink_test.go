@@ -4,6 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // TestExpandGlobSkipsSymlinkOutOfRepo covers the symlink-confinement bug
@@ -89,5 +92,27 @@ func TestExpandGlobKeepsInRepoSymlink(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("an in-repo symlink must still expand; got %v", got)
+	}
+}
+
+// TestArtifactsRefuseDirectoryLinkOutOfRepo: a directory linked out of the
+// repository (schemas -> /elsewhere) redirects every file beneath it, so
+// neither glob expansion nor the read itself may follow it.
+func TestArtifactsRefuseDirectoryLinkOutOfRepo(t *testing.T) {
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "users.sql"), []byte("SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(repo, "schemas")); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+	for _, pattern := range []string{"schemas/users.sql", "schemas/*.sql"} {
+		if got := expandGlob(repo, pattern); len(got) != 0 {
+			t.Fatalf("expandGlob(%q) followed a directory link out of the repo: %v", pattern, got)
+		}
+	}
+	if _, ok := materializeOne(graph.New(), repo, "schemas/users.sql", config.ArtifactEntry{Path: "schemas/users.sql"}, "", nil); ok {
+		t.Fatal("materializeOne read through a directory link out of the repo")
 	}
 }

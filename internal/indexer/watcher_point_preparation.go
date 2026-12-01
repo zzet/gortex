@@ -105,7 +105,8 @@ func (p *watcherPointPreparation) prepare(ctx context.Context) {
 		return
 	}
 	idx := p.watcher.currentMutationIndexer()
-	if idx == nil || dependencyManifestPath(filepath.ToSlash(p.path)) || idx.shouldExclude(p.path, idx.rootPath, false) {
+	if idx == nil || dependencyManifestPath(filepath.ToSlash(p.path)) || idx.shouldExclude(p.path, idx.rootPath, false) ||
+		pathEscapesRoot(p.path, idx.rootPath) {
 		return
 	}
 	before := idx.capturePointDuplicateState(ctx, p.path)

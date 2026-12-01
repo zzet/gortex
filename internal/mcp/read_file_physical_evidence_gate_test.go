@@ -77,3 +77,27 @@ func TestReadFilePhysicalEvidenceSecretGateAllowsCleanConfigLeaf(t *testing.T) {
 	require.Equal(t, hex.EncodeToString(sum[:]), got["content_sha256"])
 	require.Equal(t, true, got["same_buffer_as_content"])
 }
+
+// A credential-shaped fixture in a source file (a test token, a sample JWT)
+// is withheld from the content but does not gate physical evidence: only
+// config-file redaction does, so reads and edits of ordinary source keep their
+// receipts.
+func TestPhysicalEvidenceNotGatedBySourceTokenShapes(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	src := "package main\n\nconst fixtureToken = \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\n" +
+		"const sampleJWT = \"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.go"), []byte(src), 0o644))
+
+	read := callTool(t, srv, "read_file", map[string]any{"path": "fixture.go", "physical_evidence": true})
+	require.False(t, read.IsError, toolResultText(read))
+	body := toolResultText(read)
+	require.NotContains(t, body, "ghp_ABCDEFGH", "the token is still withheld from the content")
+	require.Contains(t, body, "eyJhbGciOiJIUzI1NiJ9", "a sample JWT in source is not a high-precision shape")
+	require.NotContains(t, body, "in this config file")
+
+	edit := callTool(t, srv, "edit_file", map[string]any{
+		"path": "fixture.go", "old_string": "const sampleJWT", "new_string": "const exampleJWT",
+		"physical_evidence": true, "digest": "sha256",
+	})
+	require.False(t, edit.IsError, toolResultText(edit))
+}

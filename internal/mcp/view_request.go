@@ -2276,6 +2276,9 @@ func (s *Server) materializeRequestView(
 		return &requestView{kind: requestViewKindWorktree, rider: rider, viewRoot: checkout.RootPath, deferred: true}, nil
 	}
 	indexer.StampPublicationPhase(ctx, indexer.PublicationViewUseNoted)
+	if hook := s.viewRouteGatePassed; hook != nil {
+		hook(ctx, checkout.CheckoutID)
+	}
 	_, missesBefore, _ := s.materializer.LayerCacheStats()
 	materializeStarted := time.Now()
 	view, err := s.materializer.MaterializeCheckout(ctx, checkout.CheckoutID)
@@ -2291,6 +2294,21 @@ func (s *Server) materializeRequestView(
 		// generation; kick a rebuild the same way before falling back.
 		s.activateSelectedCheckout(checkout.CheckoutID, "view requested but materialization failed")
 		return viewFallback(strict, rider, err)
+	}
+	// MaterializeCheckout reads the route again instead of using the one the
+	// gate above passed, and it composes whatever that second read names,
+	// including a route whose working-tree slot is empty. A writer that
+	// withdraws the dirty slot between the two reads (a checkout mutation's
+	// Prepare, the coordinator's own withdrawal, batch recovery, a HEAD move)
+	// leaves the commit generation alone here, and the exact rider below would
+	// present it as the checkout's working tree. So the route the view pinned
+	// must pass the same rule. A route that moved on to another ready state
+	// passes: it is a published state of this checkout, not a partial one.
+	if !view.ServesReadyRoute() {
+		view.Close()
+		s.activateSelectedCheckout(checkout.CheckoutID, "view requested but its route was withdrawn while materializing")
+		return viewFallback(strict, rider, graphview.NewViewError(graphview.CodeViewBuilding,
+			fmt.Sprintf("checkout %q is not fully routed yet", checkout.CheckoutID)))
 	}
 	rider.MarkExact(requested.String())
 	rider.GraphID = view.ID.BaseGraphID

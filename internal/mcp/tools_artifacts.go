@@ -139,7 +139,7 @@ func (s *Server) handleGetArtifact(ctx context.Context, req mcp.CallToolRequest)
 				content = content[:maxArtifactContentBytes]
 				truncated = true
 			}
-			result["content"] = string(content)
+			result["content"] = s.redactForRead("", art.Path, string(content))
 			result["content_truncated"] = truncated
 		}
 	}

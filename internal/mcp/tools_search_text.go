@@ -437,7 +437,7 @@ func (s *Server) enrichTextMatchesContext(
 	}
 	indexes := s.buildFileSymbolIndexForOrderedPathsScopedContext(ctx, orderedPaths, opts)
 	for _, match := range matches {
-		enriched := enrichedTextMatch{Path: match.Path, Line: match.Line, Text: match.Text}
+		enriched := enrichedTextMatch{Path: match.Path, Line: match.Line, Text: s.redactForRead("", match.Path, match.Text)}
 		index := fileSymbolIndexForPath(indexes, match.Path)
 		if index != nil {
 			enriched.SymbolID, enriched.SymbolName = index.find(match.Line)

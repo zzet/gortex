@@ -20,7 +20,6 @@ package mcp
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -92,7 +91,7 @@ func (p *serverSourceProvider) fileBody(abs string) (string, bool) {
 	if b, ok := p.cache[abs]; ok {
 		return b, b != ""
 	}
-	raw, err := os.ReadFile(abs)
+	raw, err := p.s.readFileWithinRepo(p.ctx, abs)
 	if err != nil {
 		p.cache[abs] = ""
 		return "", false

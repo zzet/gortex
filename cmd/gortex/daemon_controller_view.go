@@ -180,8 +180,23 @@ func (c *realController) selectProbeView(ctx context.Context, path string) probe
 	}
 
 	if binding.Composed {
+		if hook := c.probeViewBindingRead; hook != nil {
+			hook(ctx, binding.CheckoutID)
+		}
 		view, viewErr := c.viewMaterializer.MaterializeCheckout(ctx, binding.CheckoutID)
-		if viewErr == nil {
+		switch {
+		case viewErr != nil:
+			if c.logger != nil {
+				c.logger.Debug("probe view: could not materialize the checkout's view",
+					zap.String("checkout", binding.CheckoutID), zap.Error(viewErr))
+			}
+		case !view.ServesReadyRoute():
+			// The binding saw a ready route, but MaterializeCheckout read it
+			// again and found the working-tree slot withdrawn. That stack is
+			// the commit generation alone, not this working copy, so it is
+			// answered below as unrouted rather than as exact.
+			view.Close()
+		default:
 			return probeView{
 				answer:      exactProbeView(daemon.ProbeViewWorktree, binding.CheckoutID, binding.RepoPrefix),
 				reader:      view.Reader,
@@ -191,10 +206,6 @@ func (c *realController) selectProbeView(ctx context.Context, path string) probe
 				servable:    true,
 				release:     view.Close,
 			}
-		}
-		if c.logger != nil {
-			c.logger.Debug("probe view: could not materialize the checkout's view",
-				zap.String("checkout", binding.CheckoutID), zap.Error(viewErr))
 		}
 	}
 

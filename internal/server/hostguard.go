@@ -9,15 +9,14 @@ import (
 // Route-scoped DNS-rebinding guard for the conversation-log routes.
 //
 // The conversation routes egress raw LLM request/response text, so they
-// carry a tighter check than the rest of the HTTP surface. The guard is
-// deliberately NOT a global Host-allowlist layer in ServeHTTP — adding
-// one there would 403 a legitimately token-authed non-loopback dashboard
-// deployment. Instead it is applied only inside the conversation
-// handlers and COOPERATES with the existing --http-auth-token model: a
+// carry their own check inside the handler, independent of how the
+// handler is mounted. It COOPERATES with the --http-auth-token model: a
 // request is allowed when EITHER its Host is loopback / explicitly
 // allowlisted, OR a valid auth token was presented. An un-authed
 // cross-origin / DNS-rebind request to a conversation route is the only
-// thing rejected.
+// thing rejected. The command layer's listeners additionally apply the
+// same Host rule to every route while no token is configured (and skip it
+// when one is, so a token-authed non-loopback deployment keeps working).
 
 // guardConversationRoute reports whether a request to a /v1/conversations*
 // route is allowed. It passes when the Host is loopback or in the
@@ -27,13 +26,15 @@ func guardConversationRoute(r *http.Request, allow []string, tokenOK bool) bool 
 	if tokenOK {
 		return true
 	}
-	return hostAllowed(r.Host, allow)
+	return HostAllowed(r.Host, allow)
 }
 
-// hostAllowed reports whether host (a request's Host header, possibly
+// HostAllowed reports whether host (a request's Host header, possibly
 // with a port) is a loopback address/name or appears in the extra
-// allowlist. An empty Host is treated as not allowed.
-func hostAllowed(host string, extra []string) bool {
+// allowlist. An empty Host is treated as not allowed. The command
+// layer's token-less listeners apply it to every request, as their
+// DNS-rebinding guard.
+func HostAllowed(host string, extra []string) bool {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return false

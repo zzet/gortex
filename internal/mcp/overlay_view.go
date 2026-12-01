@@ -1542,7 +1542,10 @@ func (s *Server) validateOverlaySnapshotDrift(ctx context.Context, snapshot *ove
 		if abs == "" {
 			continue
 		}
-		if !overlaySHAMatches(abs, ov.BaseSHA) {
+		// A path that now resolves outside the repository is drift too: its
+		// bytes are not the working copy's, and hashing them would answer
+		// whether an outside file matches a guessed digest.
+		if s.guardSymlinkWithinRepo(ctx, abs) != nil || !overlaySHAMatches(abs, ov.BaseSHA) {
 			return fmt.Errorf("%w: %s", daemon.ErrOverlayDrift, ov.Path)
 		}
 	}
