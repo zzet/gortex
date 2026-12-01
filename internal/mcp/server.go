@@ -700,6 +700,10 @@ type Server struct {
 	// repoToolLimits caches, per repository prefix, the tool limits that
 	// repository's own config sets for its sessions (repoToolLimitsEntry).
 	repoToolLimits sync.Map
+	// nodeFileRedactions caches, per config-leaf file, how whole-file
+	// redaction changes it (redactNodeFileContext); bounded by count.
+	nodeFileRedactions     sync.Map
+	nodeFileRedactionCount atomic.Int64
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions

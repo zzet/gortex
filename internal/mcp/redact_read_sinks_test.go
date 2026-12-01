@@ -70,7 +70,8 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 
 	secrets := []string{"EnvSecretValue123", "YamlSecretValue123", "YamlSecretValue456", "JsonPemBodyAAAA", "JsonSecretValue123",
 		"IdRsaBodyAAAA", "TfvarsSecretValue123", "KubeTokenValue123456", "TomlSecretValue123", "PropsSecretValue123",
-		"RG9ja2VyQXV0aFZhbHVlMTIz", "S3ViZURhdGFWYWx1ZTEyMw", "UrlPassValue123"}
+		"RG9ja2VyQXV0aFZhbHVlMTIz", "S3ViZURhdGFWYWx1ZTEyMw", "UrlPassValue123",
+		"BlockSecretValue1", "NextLineSecret1", "ListSecretValue1"}
 	leaks := func(text string) []string {
 		var hit []string
 		for _, sec := range secrets {
@@ -199,6 +200,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	check("batch_symbols", "batch_symbols", map[string]any{"ids": strings.Join(ids, ","), "include_source": true})
 	check("diff_context", "diff_context", map[string]any{"include_source": true})
 	check("prefetch_context", "prefetch_context", map[string]any{"task": "change db password", "include_source": true})
+	check("smart_context", "smart_context", map[string]any{"task": "change the api key and password config", "include_source": true})
 	for _, id := range ids {
 		if n := g.GetNode(id); n != nil {
 			require.Empty(t, leaks(extractBodyForVerify(ctx, srv, n)), "search-assist verify body for %s", id)

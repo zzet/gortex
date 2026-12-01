@@ -36,6 +36,30 @@ type fileRedaction struct {
 	ok    bool
 	all   bool
 	lines map[int]string
+	// raw holds the original text of each line in lines.
+	raw map[int]string
+}
+
+// computeFileRedaction compares a file's content with its redaction.
+func (s *Server) computeFileRedaction(language, path string, raw []byte) fileRedaction {
+	fr := fileRedaction{ok: true}
+	red := s.redactForRead(language, path, string(raw))
+	if red == string(raw) {
+		return fr
+	}
+	before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
+	if len(before) != len(after) {
+		fr.all = true
+		return fr
+	}
+	fr.lines, fr.raw = map[int]string{}, map[int]string{}
+	for i := range before {
+		if before[i] != after[i] {
+			fr.lines[i+1] = strings.TrimSuffix(after[i], "\r")
+			fr.raw[i+1] = strings.TrimSuffix(before[i], "\r")
+		}
+	}
+	return fr
 }
 
 // fileRedactionLookup returns a per-request lookup of how redaction changes
@@ -63,21 +87,7 @@ func (s *Server) fileRedactionLookup(ctx context.Context, abs func(string) (stri
 		fr := fileRedaction{}
 		if file, ok := abs(path); ok {
 			if raw, err := s.readFileWithinRepo(ctx, file); err == nil {
-				fr.ok = true
-				red := s.redactForRead(language, path, string(raw))
-				if red != string(raw) {
-					before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
-					if len(before) != len(after) {
-						fr.all = true
-					} else {
-						fr.lines = map[int]string{}
-						for i := range before {
-							if before[i] != after[i] {
-								fr.lines[i+1] = strings.TrimSuffix(after[i], "\r")
-							}
-						}
-					}
-				}
+				fr = s.computeFileRedaction(language, path, raw)
 			}
 		}
 		cache[path] = fr
