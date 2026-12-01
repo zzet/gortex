@@ -198,19 +198,26 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 				continue
 			}
 			line := occ.StartLine()
-			container := scipSymbolNamesContainer(occ.Symbol)
-			node := matchSCIPNodeByLine(nodesByFile[relPath], line, true)
-			if node != nil && !container && isContainerNodeKind(node.Kind) {
-				// The symbol is a member and the only node on its line is the
-				// type or namespace around it: the graph has no node for this
-				// member. The container must not stand in for it.
-				node = nil
-			}
-			if node == nil {
-				// Try by name.
-				symName := extractSymbolName(occ.Symbol)
-				if symName != "" {
-					node = matchSCIPNodeByName(nodesByFile[relPath], symName, container)
+			var node *graph.Node
+			if paramKind, paramName, ok := scipParameterSymbol(occ.Symbol); ok {
+				// A parameter is mapped to its own node or to none: the
+				// declaration it belongs to must not stand in for it.
+				node = matchSCIPParameterNode(nodesByFile[relPath], line, paramKind, paramName)
+			} else {
+				container := scipSymbolNamesContainer(occ.Symbol)
+				node = matchSCIPNodeByLine(nodesByFile[relPath], line, true)
+				if node != nil && !container && isContainerNodeKind(node.Kind) {
+					// The symbol is a member and the only node on its line is the
+					// type or namespace around it: the graph has no node for this
+					// member. The container must not stand in for it.
+					node = nil
+				}
+				if node == nil {
+					// Try by name.
+					symName := extractSymbolName(occ.Symbol)
+					if symName != "" {
+						node = matchSCIPNodeByName(nodesByFile[relPath], symName, container)
+					}
 				}
 			}
 			if node != nil {
@@ -504,11 +511,23 @@ func scipGraphPath(repoPrefix, relativePath string) string {
 	return repoPrefix + "/" + strings.TrimPrefix(path, "/")
 }
 
-func matchSCIPNodeByLine(nodes []*graph.Node, line int, nearest bool) *graph.Node {
+// matchSCIPNodeByLine finds the smallest node containing a line.
+//
+// With declaration set the line is where a symbol other than a parameter is
+// defined. Parameter nodes are then passed over: a parameter spans the one line
+// it is written on, usually the line of the method or generic type it belongs
+// to, so it is the smallest node there and would take that declaration's
+// symbol — and with it every call and "implements" the index records for the
+// declaration. A declaration may also sit up to two lines from its node (an
+// attribute or a doc comment in between), so the nearest node is accepted.
+func matchSCIPNodeByLine(nodes []*graph.Node, line int, declaration bool) *graph.Node {
 	var best *graph.Node
 	bestSize := int(^uint(0) >> 1)
 	for _, n := range nodes {
 		if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+			continue
+		}
+		if declaration && isParameterNodeKind(n.Kind) {
 			continue
 		}
 		if n.StartLine <= line && line <= n.EndLine {
@@ -519,12 +538,12 @@ func matchSCIPNodeByLine(nodes []*graph.Node, line int, nearest bool) *graph.Nod
 			}
 		}
 	}
-	if best != nil || !nearest {
+	if best != nil || !declaration {
 		return best
 	}
 	bestDistance := int(^uint(0) >> 1)
 	for _, node := range nodes {
-		if node == nil || node.Kind == graph.KindFile || node.Kind == graph.KindImport {
+		if node == nil || node.Kind == graph.KindFile || node.Kind == graph.KindImport || isParameterNodeKind(node.Kind) {
 			continue
 		}
 		distance := node.StartLine - line
@@ -547,11 +566,12 @@ func matchSCIPNodeByLine(nodes []*graph.Node, line int, nearest bool) *graph.Nod
 // of that kind so named. Several classes of one file routinely declare the same
 // method name, and taking the first would hand one class's method the facts the
 // index recorded for another's — or for an interface member the graph has no
-// node for at all. An ambiguous name therefore matches nothing.
+// node for at all. An ambiguous name therefore matches nothing. Parameter nodes
+// are not candidates: a parameter symbol is matched by matchSCIPParameterNode.
 func matchSCIPNodeByName(nodes []*graph.Node, name string, container bool) *graph.Node {
 	var found *graph.Node
 	for _, node := range nodes {
-		if node == nil || node.Name != name || isContainerNodeKind(node.Kind) != container {
+		if node == nil || node.Name != name || isContainerNodeKind(node.Kind) != container || isParameterNodeKind(node.Kind) {
 			continue
 		}
 		if found != nil {
@@ -560,6 +580,55 @@ func matchSCIPNodeByName(nodes []*graph.Node, name string, container bool) *grap
 		found = node
 	}
 	return found
+}
+
+// matchSCIPParameterNode finds the node a parameter symbol names: a node of
+// that kind, on that line, with that name. The parameters of one declaration
+// usually share a line, so the line alone cannot tell them apart.
+func matchSCIPParameterNode(nodes []*graph.Node, line int, kind graph.NodeKind, name string) *graph.Node {
+	for _, node := range nodes {
+		if node != nil && node.Kind == kind && node.Name == name && node.StartLine <= line && line <= node.EndLine {
+			return node
+		}
+	}
+	return nil
+}
+
+// scipParameterSymbol reports whether a SCIP symbol names a parameter or a type
+// parameter and, if so, the kind of node it can only mean and its name. The
+// schema writes a parameter descriptor "(name)" and a type parameter "[name]",
+// with the name in backticks when it is not a plain identifier. A method ends
+// "()." and so is neither.
+func scipParameterSymbol(symbol string) (graph.NodeKind, string, bool) {
+	var kind graph.NodeKind
+	var open byte
+	switch {
+	case strings.HasSuffix(symbol, ")"):
+		kind, open = graph.KindParam, '('
+	case strings.HasSuffix(symbol, "]"):
+		kind, open = graph.KindGenericParam, '['
+	default:
+		return "", "", false
+	}
+	body := symbol[:len(symbol)-1]
+	if strings.HasSuffix(body, "`") {
+		start := strings.LastIndexByte(body[:len(body)-1], '`')
+		if start < 1 || body[start-1] != open {
+			return "", "", false
+		}
+		return kind, body[start+1 : len(body)-1], true
+	}
+	start := strings.LastIndexByte(body, open)
+	if start < 0 || start == len(body)-1 {
+		return "", "", false
+	}
+	return kind, body[start+1:], true
+}
+
+// isParameterNodeKind reports whether a graph node is the kind of thing a
+// "(name)" or "[name]" symbol names.
+func isParameterNodeKind(kind graph.NodeKind) bool {
+	return kind == graph.KindParam || kind == graph.KindGenericParam
 }
 
 // scipSymbolNamesContainer reports whether a SCIP symbol names a type or a
