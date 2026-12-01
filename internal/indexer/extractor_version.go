@@ -39,8 +39,10 @@ var extractorVersions = map[string]int{
 	// the same change that alters a language's extraction logic, e.g.
 	//   "go": 2,
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
-	"php":        2,                                      // class/interface inheritance now emits typed structural edges
-	"csharp":     24,                                     // receiverless calls bound by a local function / delegate parameter / local carry local_shadow (was: partial / conditionally-compiled properties carry their recorded ownership span)
+	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
+	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
+	"rust":       2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared impls are kept
+	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
 	"cpp":        2,                                      // templated and namespace-qualified calls emit call edges
@@ -48,7 +50,7 @@ var extractorVersions = map[string]int{
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"javascript": 5,                                      // module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding
-	"typescript": 6,                                      // same export and shadowing evidence as JavaScript, plus ambient function declarations
+	"typescript": 7,                                      // same export and shadowing evidence as JavaScript, plus ambient function declarations (was: each interface method signature gets its own node)
 	"vue":        2,                                      // embedded JS/TS export bindings (normal script) and shared script-tag parsing
 	"svelte":     2,
 	"astro":      2,
@@ -106,6 +108,7 @@ var extractorSaltExtLang = map[string]string{
 	".razor":  "csharp",
 	".cshtml": "csharp",
 	".php":    "php",
+	".vb":     "vbnet",
 	".swift":  "swift",
 	".kt":     "kotlin",
 	".kts":    "kotlin",

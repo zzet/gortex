@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -18,12 +19,31 @@ import (
 
 // shFor returns an ExtractorPluginSpec whose command is `sh -c <script>`
 // — the script consumes stdin and echoes a fixed JSON document.
-func shFor(language, ext, script string) config.ExtractorPluginSpec {
+//
+// The scripts need a POSIX shell and its tools (cat, printf, sleep, dd). On
+// Windows those come with Git for Windows, in its usr\bin directory, which is
+// on PATH in a Git Bash shell and on GitHub's Windows runners but not in a
+// plain PowerShell or cmd session. Without sh every plugin degrades to its
+// file node, so the tests would report the plugin feature broken when only
+// the shell is missing; they are skipped with that reason instead.
+func shFor(t *testing.T, language, ext, script string) config.ExtractorPluginSpec {
+	t.Helper()
+	requireSh(t)
 	return config.ExtractorPluginSpec{
 		Language:   language,
 		Extensions: []string{ext},
 		Command:    "sh",
 		Args:       []string{"-c", script},
+	}
+}
+
+// requireSh skips t when no POSIX sh is on PATH (see shFor). A test that
+// builds its plugin inside subtests calls it first: a subtest cannot skip its
+// parent.
+func requireSh(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("needs a POSIX sh on PATH (on Windows, Git for Windows' usr\\bin)")
 	}
 }
 
@@ -66,7 +86,7 @@ func TestSubprocessExtractor_EmitsNodesAndEdges(t *testing.T) {
 		`],"edges":[` +
 		`{"from":"foo.ml","to":"foo.ml::main","kind":"defines","line":3}` +
 		`]}`
-	ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf '%s' '"+json+"'"), nil)
+	ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf '%s' '"+json+"'"), nil)
 
 	res, err := ext.Extract("foo.ml", []byte("let\nx\nmain () = ()\n"))
 	require.NoError(t, err)
@@ -95,7 +115,7 @@ func TestSubprocessExtractor_EmitsNodesAndEdges(t *testing.T) {
 
 func TestSubprocessExtractor_SynthesizesMissingID(t *testing.T) {
 	const json = `{"nodes":[{"kind":"type","name":"Widget"}]}`
-	ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf '%s' '"+json+"'"), nil)
+	ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf '%s' '"+json+"'"), nil)
 
 	res, err := ext.Extract("w.ml", []byte("x"))
 	require.NoError(t, err)
@@ -108,7 +128,7 @@ func TestSubprocessExtractor_DropsInvalidKind(t *testing.T) {
 		`{"id":"bad","kind":"not_a_real_kind","name":"x"},` +
 		`{"id":"good","kind":"function","name":"y"}` +
 		`]}`
-	ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf '%s' '"+json+"'"), nil)
+	ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf '%s' '"+json+"'"), nil)
 
 	res, err := ext.Extract("z.ml", []byte("x"))
 	require.NoError(t, err)
@@ -118,7 +138,7 @@ func TestSubprocessExtractor_DropsInvalidKind(t *testing.T) {
 }
 
 func TestSubprocessExtractor_FailingCommandDegradesToFileNode(t *testing.T) {
-	ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; exit 3"), nil)
+	ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; exit 3"), nil)
 
 	res, err := ext.Extract("e.ml", []byte("x\ny\n"))
 	require.NoError(t, err) // never fails the index
@@ -128,7 +148,7 @@ func TestSubprocessExtractor_FailingCommandDegradesToFileNode(t *testing.T) {
 }
 
 func TestSubprocessExtractor_BadJSONDegradesToFileNode(t *testing.T) {
-	ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf 'not json'"), nil)
+	ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf 'not json'"), nil)
 
 	res, err := ext.Extract("b.ml", []byte("x"))
 	require.NoError(t, err)
@@ -241,8 +261,9 @@ func TestDecodePluginDocument_WireAndSynthesizedIDBounds(t *testing.T) {
 }
 
 func TestSubprocessExtractor_BoundedExactAndPlusOne(t *testing.T) {
+	requireSh(t)
 	run := func(wire string, limits parser.ExtractionLimits) (*parser.ExtractionResult, parser.ExtractionUsage, error) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf '%s' '"+wire+"'"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf '%s' '"+wire+"'"), nil)
 		return ext.ExtractBounded(context.Background(), "x.ml", nil, limits)
 	}
 
@@ -332,7 +353,7 @@ func TestSubprocessExtractor_ReportsConservativeUsage(t *testing.T) {
 	limits := parser.DefaultExtractionLimits()
 
 	t.Run("null charges only exact stdout and file node", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf 'null'"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf 'null'"), nil)
 		result, usage, err := ext.ExtractBounded(context.Background(), "x.ml", nil, limits)
 		require.NoError(t, err)
 		require.Len(t, result.Nodes, 1)
@@ -341,7 +362,7 @@ func TestSubprocessExtractor_ReportsConservativeUsage(t *testing.T) {
 
 	t.Run("duplicate and invalid rows remain charged", func(t *testing.T) {
 		const wire = `{"nodes":[{"id":"ignored","kind":"invalid"},{"id":"old","kind":"function"}],"NODES":[{"kind":"function","name":"last"}],"edges":[{"from":"","to":"x","kind":"calls"}],"EDGES":[{"from":"a","to":"b","kind":"calls"}]}`
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf '%s' '"+wire+"'"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf '%s' '"+wire+"'"), nil)
 		result, usage, err := ext.ExtractBounded(context.Background(), "x.ml", nil, limits)
 		require.NoError(t, err)
 		require.Len(t, result.Nodes, 2)
@@ -357,7 +378,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	limits := parser.DefaultExtractionLimits()
 
 	t.Run("zero node budget rejects before command", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf 'null'"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf 'null'"), nil)
 		zero := limits
 		zero.MaxNodes = 0
 		result, usage, err := ext.ExtractBounded(context.Background(), "x.ml", nil, zero)
@@ -372,7 +393,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 			"malformed": "cat >/dev/null; printf 'not-json'",
 		} {
 			t.Run(name, func(t *testing.T) {
-				ext := NewSubprocessExtractor(shFor("ml", ".ml", script), nil)
+				ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", script), nil)
 				result, usage, err := ext.ExtractBounded(context.Background(), "x.ml", nil, limits)
 				assert.Nil(t, result)
 				assert.Empty(t, usage)
@@ -382,7 +403,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	})
 
 	t.Run("stderr cap is retention only", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf 'abcdefghijklmnopqrstuvwxyz' >&2; printf 'null'"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf 'abcdefghijklmnopqrstuvwxyz' >&2; printf 'null'"), nil)
 		for _, retained := range []int{0, 8} {
 			bounded := limits
 			bounded.MaxStderrBytes = retained
@@ -394,7 +415,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	})
 
 	t.Run("caller cancellation is prompt and exact", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; exec sleep 10"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; exec sleep 10"), nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		timer := time.AfterFunc(25*time.Millisecond, cancel)
 		defer timer.Stop()
@@ -407,7 +428,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	})
 
 	t.Run("caller deadline is prompt and exact", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; exec sleep 10"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; exec sleep 10"), nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 		defer cancel()
 		started := time.Now()
@@ -419,7 +440,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	})
 
 	t.Run("descendant-held stdout is bounded by WaitDelay", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; (sleep 1) & printf 'null'"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; (sleep 1) & printf 'null'"), nil)
 		started := time.Now()
 		result, usage, err := ext.ExtractBounded(context.Background(), "x.ml", nil, limits)
 		assert.Nil(t, result)
@@ -429,7 +450,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	})
 
 	t.Run("stdout overflow cancels a sleeping plugin", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "cat >/dev/null; printf '0123456789'; exec sleep 10"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf '0123456789'; exec sleep 10"), nil)
 		bounded := limits
 		bounded.MaxStdoutBytes = 4
 		started := time.Now()
@@ -441,7 +462,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	})
 
 	t.Run("internal timeout is ordinary", func(t *testing.T) {
-		spec := shFor("ml", ".ml", "cat >/dev/null; exec sleep 10")
+		spec := shFor(t, "ml", ".ml", "cat >/dev/null; exec sleep 10")
 		spec.TimeoutMs = 25
 		ext := NewSubprocessExtractor(spec, nil)
 		result, usage, err := ext.ExtractBounded(context.Background(), "x.ml", nil, limits)
@@ -453,7 +474,7 @@ func TestSubprocessExtractor_BoundedProcessAndFailureSemantics(t *testing.T) {
 	})
 
 	t.Run("legacy stdout overflow degrades to file only", func(t *testing.T) {
-		ext := NewSubprocessExtractor(shFor("ml", ".ml", "exec dd if=/dev/zero bs=1048576 count=17 2>/dev/null"), nil)
+		ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "exec dd if=/dev/zero bs=1048576 count=17 2>/dev/null"), nil)
 		result, err := ext.Extract("x.ml", nil)
 		require.NoError(t, err)
 		require.Len(t, result.Nodes, 1)

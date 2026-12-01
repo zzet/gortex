@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -38,7 +39,21 @@ func writeSparsePluginOutput(t *testing.T, size int64, prefix string) string {
 	return path
 }
 
+// requirePOSIXTools skips t unless sh and cat are on PATH. On Windows they
+// come with Git for Windows, in its usr\bin directory, which a plain
+// PowerShell or cmd session does not have on PATH. Without them every plugin
+// fails to start, which these tests would misread as the failures they test.
+func requirePOSIXTools(t *testing.T) {
+	t.Helper()
+	for _, tool := range []string{"sh", "cat"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("needs %s on PATH (on Windows, Git for Windows' usr\\bin)", tool)
+		}
+	}
+}
+
 func TestOverlaySubprocessExtractorFailuresDoNotBuildOrCacheReplacement(t *testing.T) {
+	requirePOSIXTools(t)
 	resultPrefix := `{"nodes":[{"kind":"function","name":"Synthesized"}]}`
 	resultLimited := writeSparsePluginOutput(t, int64(overlayLayerParsedResultBytesMax), resultPrefix)
 	stdoutOverflow := writeSparsePluginOutput(t, int64(overlayLayerParsedResultBytesMax)+1, "")
@@ -104,6 +119,7 @@ func TestOverlaySubprocessExtractorFailuresDoNotBuildOrCacheReplacement(t *testi
 }
 
 func TestOverlaySubprocessLegacyExtractStillDegradesOperationalFailure(t *testing.T) {
+	requirePOSIXTools(t)
 	extractor := newOverlaySubprocessExtractor("sh", "-c", "cat >/dev/null; printf 'not-json'")
 	result, err := extractor.Extract("target.plug", []byte("overlay"))
 	require.NoError(t, err)
