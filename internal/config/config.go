@@ -2020,6 +2020,12 @@ func Load(configPath string) (*Config, error) {
 					cwdFile, strings.Join(dropped, "; "))
 			})
 		}
+		// The server-wide tool policy is the operator's alone. What the
+		// working directory's .gortex.yaml may set — deny entries and
+		// narrowing — applies to that repository's own sessions, through
+		// its per-repository config (ConfigManager.RepoToolsConfig), never
+		// to every session on the daemon.
+		cfg.MCP.Tools = base.MCP.Tools
 		// GORTEX_MCP_TOOLS_* are the operator's own too.
 		applyToolPolicyEnv(&cfg.MCP.Tools)
 		// GORTEX_EMBEDDING_* reach these keys through viper while the file is

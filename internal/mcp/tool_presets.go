@@ -9,6 +9,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/profiles"
 )
@@ -220,11 +221,20 @@ type toolPolicy struct {
 	// agent surface stays inside its byte ceiling. The full parameter prose
 	// is always one tools_search / `full` preset away.
 	lean bool
+	// repoCeiling, when set, is the narrowing a session's own repository
+	// configured; it caps that session like ceiling (repoToolLimits).
+	repoCeiling *toolPolicy
+	// derivedFrom is the session policy this one was derived from by adding
+	// the session repository's limits; surface shaping treats the two alike.
+	derivedFrom *toolPolicy
 	// ceiling, when set, is the operator's restrictive policy (hide mode or
 	// the readonly preset) a client-forwarded spec was resolved under: the
 	// session may only narrow it, so a tool the ceiling does not allow is
 	// neither published nor callable whatever the forwarded preset says.
 	ceiling *toolPolicy
+	// noDiscovery drops the always-kept discovery tools (tools_search,
+	// tool_profile) from a fixed allowlist that does not name them.
+	noDiscovery bool
 }
 
 func toToolSet(names []string) map[string]bool {
@@ -344,6 +354,9 @@ func (p *toolPolicy) allows(name string) bool {
 	if p.outsideCeiling(name) {
 		return false
 	}
+	if isAlwaysKeptTool(name) && p.noDiscovery {
+		return p.explicit[name]
+	}
 	if isAlwaysKeptTool(name) {
 		// capabilities replaces legacy discovery/introspection on the closed
 		// facade-v1 surface. Keeping these two names would make tools/list and
@@ -378,10 +391,10 @@ func (p *toolPolicy) blocks(name string) bool {
 // compact surface the dispatcher names themselves are not checked: each
 // operation is checked by the tool it dispatches to (facadeOperationBlocked).
 func (p *toolPolicy) outsideCeiling(name string) bool {
-	if p.ceiling == nil || (p.preset == FacadeSurfaceVersion && isFacadeToolName(name)) {
+	if (p.ceiling == nil && p.repoCeiling == nil) || (p.preset == FacadeSurfaceVersion && isFacadeToolName(name)) {
 		return false
 	}
-	return !p.ceiling.allows(name)
+	return (p.ceiling != nil && !p.ceiling.allows(name)) || (p.repoCeiling != nil && !p.repoCeiling.allows(name))
 }
 
 func (p *toolPolicy) isActive() bool  { return p != nil && p.active }
@@ -556,10 +569,10 @@ func (s *Server) effectiveSessionPolicy(ctx context.Context) *toolPolicy {
 	if sess.toolPolicyResolved && !stale {
 		p := sess.resolvedToolPolicy
 		sess.mu.Unlock()
-		if p != nil {
-			return p
+		if p == nil {
+			p = s.toolPolicy
 		}
-		return s.toolPolicy
+		return s.withSessionRepoLimits(ctx, sess, p)
 	}
 	spec, mode, client := sess.toolSpec, sess.toolMode, sess.clientName
 	sess.mu.Unlock()
@@ -571,10 +584,97 @@ func (s *Server) effectiveSessionPolicy(ctx context.Context) *toolPolicy {
 	sess.toolPolicyResolved = true
 	sess.mu.Unlock()
 
-	if p != nil {
+	if p == nil {
+		p = s.toolPolicy
+	}
+	return s.withSessionRepoLimits(ctx, sess, p)
+}
+
+// repoToolLimits is what a repository's own .gortex.yaml adds to the tool
+// policy of the sessions working in it: deny entries and a narrowing
+// ceiling. It never reaches a session in another repository.
+type repoToolLimits struct {
+	ceiling *toolPolicy
+	deny    map[string]bool
+}
+
+type repoToolLimitsEntry struct {
+	rev    *config.Config
+	limits *repoToolLimits
+}
+
+// sessionRepoToolLimits returns the limits of the repository the session's
+// cwd lies in, or nil (no repository, or one that configures none). Cached
+// per repository config revision.
+func (s *Server) sessionRepoToolLimits(ctx context.Context) *repoToolLimits {
+	if s.configManager == nil || SessionCWDFromContext(ctx) == "" {
+		return nil
+	}
+	prefix, _ := s.sessionLocality(ctx)
+	if prefix == "" {
+		return nil
+	}
+	rev := s.configManager.RepoConfigRevision(prefix)
+	if rev == nil {
+		return nil
+	}
+	if cached, ok := s.repoToolLimits.Load(prefix); ok && cached.(repoToolLimitsEntry).rev == rev {
+		return cached.(repoToolLimitsEntry).limits
+	}
+	tools, rev := s.configManager.RepoToolsConfig(prefix)
+	var limits *repoToolLimits
+	def := config.Default().MCP.Tools
+	norm := func(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+	narrowed := norm(tools.Preset) != norm(def.Preset) || norm(tools.Mode) != norm(def.Mode)
+	if narrowed || len(tools.Deny) > 0 {
+		limits = &repoToolLimits{}
+		if narrowed {
+			limits.ceiling = newToolPolicy(ToolPolicyConfig{Preset: tools.Preset, Mode: tools.Mode}, s.logger)
+		}
+		if len(tools.Deny) > 0 {
+			limits.deny = toToolSet(tools.Deny)
+		}
+	}
+	s.repoToolLimits.Store(prefix, repoToolLimitsEntry{rev: rev, limits: limits})
+	return limits
+}
+
+// withSessionRepoLimits applies the session repository's limits to p: its
+// deny entries for agent and hook sessions, its narrowing for agent sessions.
+// The operator channel is exempt. The derived policy is cached on the
+// session while p and the limits are unchanged.
+func (s *Server) withSessionRepoLimits(ctx context.Context, sess *sessionState, p *toolPolicy) *toolPolicy {
+	role := sessionRoleOf(ctx)
+	if role == sessionRoleOperator {
 		return p
 	}
-	return s.toolPolicy
+	limits := s.sessionRepoToolLimits(ctx)
+	if limits == nil || (limits.deny == nil && role == sessionRoleHook) {
+		return p
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.repoLimitedFrom == p && sess.repoLimits == limits && sess.repoLimited != nil {
+		return sess.repoLimited
+	}
+	q := *p
+	q.derivedFrom = p
+	if limits.deny != nil {
+		deny := make(map[string]bool, len(p.deny)+len(limits.deny))
+		for name := range p.deny {
+			deny[name] = true
+		}
+		for name := range limits.deny {
+			deny[name] = true
+		}
+		q.deny = deny
+	}
+	if limits.ceiling != nil && role != sessionRoleHook {
+		q.repoCeiling = limits.ceiling
+	}
+	q.active = true
+	sess.repoLimitedFrom, sess.repoLimits, sess.repoLimited = p, limits, &q
+	return &q
 }
 
 // Session roles resolveSessionPolicy distinguishes (see WithOperatorRole and
@@ -594,9 +694,10 @@ func sessionRoleOf(ctx context.Context) string {
 	return ""
 }
 
-// hookToolAllowlist is the fixed, read-only set of tools Gortex's own editor
-// hooks call (internal/hooks). A hook session gets exactly these, in hide
-// mode, whatever it forwards.
+// hookToolAllowlist is the fixed set of tools Gortex's own editor hooks call
+// (internal/hooks). It is read-mostly: feedback is the one durable writer
+// (the hooks record which symbols helped). A hook session gets exactly these,
+// in hide mode and without the discovery tools, whatever it forwards.
 var hookToolAllowlist = []string{
 	"analyze", "check_guards", "contracts", "detect_changes", "explain_change_impact",
 	"feedback", "get_file_summary", "get_symbol_history", "graph_stats", "search_text", "smart_context",
@@ -631,11 +732,12 @@ func hookAnalyzeRefusal(ctx context.Context, req mcp.CallToolRequest) *mcp.CallT
 // switching to hide. Outside the operator channel every policy stays under
 // the configured denies and restrictive policy (withOperatorCeiling). A hook
 // session gets the fixed hookToolAllowlist: configured denies apply to it, the
-// surface ceiling does not, since the hooks need their fixed read-only tools
+// surface ceiling does not, since the hooks need their fixed tools
 // under any preset.
 func (s *Server) resolveSessionPolicy(spec, mode string, identified bool, role string) *toolPolicy {
 	if role == sessionRoleHook {
 		p := newToolPolicy(ToolPolicyConfig{Allow: hookToolAllowlist, Mode: toolPolicyModeHide}, s.logger)
+		p.noDiscovery = true
 		return s.withConfiguredDeny(p)
 	}
 	ceiling := func(p *toolPolicy) *toolPolicy {

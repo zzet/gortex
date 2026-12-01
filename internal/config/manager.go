@@ -680,6 +680,33 @@ func (cm *ConfigManager) GetRepoConfig(repoPrefix string) *Config {
 	return cm.repoConfig(repoPrefix, ws, repoPath, nil)
 }
 
+// RepoToolsConfig returns the tool policy a repository's own .gortex.yaml
+// leaves in force for sessions working in it — its deny entries and any
+// narrowing, gated like every repository-local key against the compiled
+// defaults — and rev, the workspace config it came from (nil when the
+// repository has none). rev changes whenever the repository's config is
+// reloaded, so callers may cache on it. It skips the exclude layering
+// GetRepoConfig does.
+// RepoConfigRevision returns the workspace config RepoToolsConfig would read
+// for repoPrefix (nil when there is none), for cache validation.
+func (cm *ConfigManager) RepoConfigRevision(repoPrefix string) *Config {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.workspace[repoPrefix]
+}
+
+func (cm *ConfigManager) RepoToolsConfig(repoPrefix string) (MCPToolsConfig, *Config) {
+	cm.mu.RLock()
+	ws, repoPath := cm.workspace[repoPrefix], cm.workspacePaths[repoPrefix]
+	cm.mu.RUnlock()
+	if ws == nil {
+		return MCPToolsConfig{}, nil
+	}
+	dup := *ws
+	stripRepoLocalExecutionConfig(&dup, nil, repoPath)
+	return dup.MCP.Tools, ws
+}
+
 func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath string, lookup RepoPathLookup) *Config {
 	var out *Config
 	if ws != nil {

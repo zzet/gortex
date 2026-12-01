@@ -115,7 +115,11 @@ func (s *Server) applySessionPreset(ctx context.Context, tools []mcp.Tool) []mcp
 // shapeToolSurface narrows / widens the tool list to the session policy
 // (see applySessionPreset for the two regimes).
 func (s *Server) shapeToolSurface(tools []mcp.Tool, p *toolPolicy) []mcp.Tool {
-	override := p != s.toolPolicy
+	root := p
+	if p.derivedFrom != nil {
+		root = p.derivedFrom
+	}
+	override := root != s.toolPolicy
 	// A non-lean global preset preserves the server's own behaviour: a defer
 	// preset leaves the eager set alone (so promote-on-demand tools stay
 	// visible), a hide preset removes non-allowed tools. The lean `agent`
@@ -124,10 +128,11 @@ func (s *Server) shapeToolSurface(tools []mcp.Tool, p *toolPolicy) []mcp.Tool {
 	// simulate_chain), so a coding agent's cold surface is exactly its set.
 	if !override && !p.lean {
 		if !p.hideMode() {
-			if len(p.deny) == 0 {
+			if len(p.deny) == 0 && p.ceiling == nil && p.repoCeiling == nil {
 				return tools
 			}
-			// A deny entry stays off the list even after a promotion.
+			// A deny entry or a ceiling keeps a tool off the list even
+			// after a promotion.
 			kept := make([]mcp.Tool, 0, len(tools))
 			for _, t := range tools {
 				if !p.blocks(t.Name) {

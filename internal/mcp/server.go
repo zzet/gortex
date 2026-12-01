@@ -697,6 +697,9 @@ type Server struct {
 	// plus GORTEX_TOOLS -name entries). Every session policy, including one
 	// built from a client-forwarded spec, excludes these tools.
 	toolPolicyOperatorDeny map[string]bool
+	// repoToolLimits caches, per repository prefix, the tool limits that
+	// repository's own config sets for its sessions (repoToolLimitsEntry).
+	repoToolLimits sync.Map
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions
@@ -840,6 +843,13 @@ type sessionState struct {
 	scopeRepoAllow   map[string]bool
 	scopeWorkspaces  map[string]bool
 	scopeCWD         string
+
+	// repoLimited caches the session policy with its repository's tool
+	// limits applied (withSessionRepoLimits), valid while the policy it was
+	// derived from and the limits are unchanged. Guarded by mu.
+	repoLimitedFrom *toolPolicy
+	repoLimits      *repoToolLimits
+	repoLimited     *toolPolicy
 
 	// createdMemories are the memory ids this session created. A session
 	// bound to no workspace may update or move only these by id. Guarded
