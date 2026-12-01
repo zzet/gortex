@@ -315,7 +315,7 @@ create. Git honours the repository's own configuration (`.git/config`,
 program git runs. Gortex therefore starts every git process with that
 configuration neutralised:
 
-- **On every call:** `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`
+- **On every call:** `--no-pager`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`
   (`NUL` on Windows), `-c core.pager=cat`, `-c core.editor=:`,
   `-c sequence.editor=:`, `-c log.showSignature=false`, `-c credential.helper=`,
   `-c protocol.allow=never`, `-c diff.submodule=short`,
@@ -337,18 +337,25 @@ configuration neutralised:
   (`hook.<name>.enabled=false`), and replaces each `filter.<driver>.clean`,
   `.smudge` and `.process` that comes from repository config with your own
   value for that key from your global or system config, or with an empty
-  command (and `filter.<driver>.required=false`) when you have none. Filters
+  command (and `filter.<driver>.required=false`) when you have none. A driver
+  with an empty name (`[filter ""]`, `[hook ""]`) is covered too. Filters
   defined only in your global or system config, and the commands
   `git lfs install` writes, are left alone, so LFS checkouts keep accurate
-  dirty detection. A driver name that cannot be expressed as a `-c` key makes
-  Gortex refuse to run git in that repository.
+  dirty detection — unless repository config defines git-lfs extensions
+  (`lfs.extension.<name>.clean` / `.smudge`), which git-lfs runs from inside
+  its filter: then no git-lfs filter runs in that repository at all. A driver
+  name that cannot be expressed as a `-c` key makes Gortex refuse to run git
+  in that repository.
 - **Submodules:** when git checks a populated submodule for local changes it
   runs itself inside the submodule, reading the submodule's own config. That
   child inherits every override above, and before a command that can descend
   into submodules (status, worktree diffs) Gortex also lists the config of
   every populated submodule, nested ones included, and adds the overrides
-  their filter and hook drivers need. Git still produces the output, so
-  submodule state is reported exactly as plain git reports it.
+  their filter and hook drivers need. A submodule is read the way git's own
+  child reads it (`--git-dir=.git` in its directory), so a symbolic-link
+  `.git` or a submodule that fails git's ownership check is covered. Git
+  still produces the output, so submodule state is reported exactly as plain
+  git reports it.
 
 System git config is still read: it is administrator-owned, and it is where Git
 for Windows installs the LFS filter. Your global config is still read too, so
@@ -359,14 +366,16 @@ Residual risk and visible effects:
 - If a repository and one of its submodules both name the same filter driver
   and only one of them needs it overridden, a single value applies to both:
   the repository's own kept value when it has one, otherwise the user's value
-  or an empty filter.
+  or an empty filter. When either defines git-lfs extensions, no git-lfs
+  filter runs in either.
 - Submodules nested more than 16 levels deep make Gortex refuse to run git
   in that repository.
 - A repository-local filter that is not git-lfs (`git-crypt`, `nbstripout`,
   ...) is not run by Gortex's git calls, so a file whose stat data is stale may
   be reported as modified until your own git refreshes the index.
 - In a partial clone, history-derived features (blame, churn, co-change) cover
-  only the objects present locally.
+  only the objects present locally; Gortex logs this once per repository the
+  first time a history read fails for want of a promised object.
 
 #### Language servers and repository build code
 
