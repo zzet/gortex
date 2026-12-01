@@ -110,18 +110,40 @@ const generationCopyFTSChunk = 100
 // write gate is held for the length of a payload the caller has already
 // decided to write in one piece.
 func (s *Store) CopyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
-	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, false)
+	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, copyPlain)
 }
 
 // CopyPayloadGenerationCooperatively preserves the atomic copy, but rolls it
 // back if another writer queues. Retrying a cooperative copy indefinitely could
 // starve it, so the initial-base caller follows a yield with one
-// CopyPayloadGeneration, which keeps the writer until it commits.
+// CopyPayloadGenerationHoldingWriter.
 func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
-	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, true)
+	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, copyYieldingToWriters)
 }
 
-func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string, cooperative bool) (GenerationCopyCounts, error) {
+// CopyPayloadGenerationHoldingWriter is the cooperative copy without the
+// yield: it keeps the write gate until it commits, however many writers
+// queue. It keeps the cooperative copy's transaction lifetime: a cancelled
+// copy finishes rolling back before the gate is released, which the plain
+// CopyPayloadGeneration does not promise.
+func (s *Store) CopyPayloadGenerationHoldingWriter(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
+	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, copyHoldingWriter)
+}
+
+type copyMode int
+
+const (
+	copyPlain copyMode = iota
+	copyYieldingToWriters
+	copyHoldingWriter
+)
+
+// copyPayloadGenerationStepHook, when set by a test, runs inside an
+// initial-base copy's transaction after the payload is written and before it
+// commits.
+var copyPayloadGenerationStepHook func(context.Context)
+
+func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string, mode copyMode) (GenerationCopyCounts, error) {
 	var counts GenerationCopyCounts
 	if ctx == nil {
 		return counts, fmt.Errorf("%w: nil context", ErrCatalogInvalidValue)
@@ -157,8 +179,8 @@ func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoP
 		return counts, err
 	}
 
-	if cooperative {
-		err := s.withInitialCopyTx(ctx, destination, func(step context.Context, tx *sql.Tx) error {
+	if mode != copyPlain {
+		err := s.withCopyTx(ctx, destination, mode == copyYieldingToWriters, func(step context.Context, tx *sql.Tx) error {
 			empty, err := generationPayloadEmptyTx(step, tx, to)
 			if err != nil {
 				return err
@@ -167,6 +189,9 @@ func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoP
 				return fmt.Errorf("%w: generation %d", ErrGenerationBulkLoadPopulated, to)
 			}
 			counts, err = copyGenerationPayloadTx(step, tx, from, to, repoPrefix)
+			if err == nil && copyPayloadGenerationStepHook != nil {
+				copyPayloadGenerationStepHook(step)
+			}
 			return err
 		})
 		if err != nil {

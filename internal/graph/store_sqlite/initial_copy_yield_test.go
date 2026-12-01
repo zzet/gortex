@@ -85,6 +85,91 @@ func TestInitialCopyYieldsAfterSQLAndRollsBackBeforeWriter(t *testing.T) {
 	}
 }
 
+// TestHoldingCopyCompletesWithAWriterQueued: the copy that follows a yield must
+// not yield again. A writer that queues while it is mid-transaction waits for
+// it to commit, and the copied payload is generation zero's.
+func TestHoldingCopyCompletesWithAWriterQueued(t *testing.T) {
+	store := openCatalogStore(t)
+	store.stopCheckpointLoop()
+	seedGenerationZero(t, store, copyFixtureRepo, 32, 64)
+	// Enrichment generation zero received after its index pass: an edge only
+	// a compiler-grade provider produces, which a re-parse cannot rebuild.
+	seeded := store.GetRepoNodes(copyFixtureRepo)[0]
+	enrichedFrom := seeded.ID
+	enriched := &graph.Edge{From: enrichedFrom, To: enrichedFrom, Kind: graph.EdgeReferences, FilePath: seeded.FilePath,
+		Line: 1, Origin: graph.OriginLSPResolved, Confidence: 1, ConfidenceLabel: "EXTRACTED"}
+	if err := store.AddBatchChecked(nil, []*graph.Edge{enriched}); err != nil {
+		t.Fatal(err)
+	}
+	to := reservedGeneration(t, store, "holding")
+	handle, err := store.AtManagedGeneration(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := handle.BeginGenerationBulkLoad(to)
+	if err != nil || !opened {
+		t.Fatalf("bulk open=%v err=%v", opened, err)
+	}
+	defer func() {
+		if err := handle.EndGenerationBulkLoad(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	entered := make(chan struct{})
+	copyPayloadGenerationStepHook = func(context.Context) {
+		close(entered)
+		// Stay in the transaction until a writer is queued behind it, and a
+		// few yield polls longer, so a yielding copy would have given up.
+		deadline := time.Now().Add(3 * time.Second)
+		for store.writeMu.waiting() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(5 * chainFoldYieldPoll)
+	}
+	t.Cleanup(func() { copyPayloadGenerationStepHook = nil })
+
+	copied, writer := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := store.CopyPayloadGenerationHoldingWriter(t.Context(), 0, to, copyFixtureRepo)
+		copied <- err
+	}()
+	<-entered
+	go func() {
+		writer <- store.AddBatchChecked([]*graph.Node{{ID: "queued", Name: "queued", Kind: graph.KindFunction}}, nil)
+	}()
+	select {
+	case err := <-copied:
+		if err != nil {
+			t.Fatalf("holding copy did not complete: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("holding copy did not return")
+	}
+	select {
+	case err := <-writer:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued writer never ran after the copy committed")
+	}
+	for _, table := range append([]string{"nodes", "edges"}, payloadSweepTables()...) {
+		if !reflect.DeepEqual(generationRows(t, store, table, 0, copyFixtureRepo), generationRows(t, store, table, to, copyFixtureRepo)) {
+			t.Fatalf("holding copy changed %s payload", table)
+		}
+	}
+	kept := false
+	for _, e := range handle.GetOutEdges(enrichedFrom) {
+		if e.Kind == graph.EdgeReferences && e.To == enrichedFrom && e.Origin == graph.OriginLSPResolved {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatal("the copied base lost generation zero's lsp_resolved edge")
+	}
+}
+
 func TestInitialCopyCancellationRollsBackAndLeavesWriterUsable(t *testing.T) {
 	store := openCatalogStore(t)
 	store.stopCheckpointLoop()

@@ -893,6 +893,15 @@ func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(
 	return outside, nil
 }
 
+// initialBaseCopier is the copy a store that can yield to queued writers
+// offers for the initial base (store_sqlite.Store): a cooperative copy first,
+// and after a yield one that holds the writer until it commits. A copier
+// without it gets the plain CopyPayloadGeneration.
+type initialBaseCopier interface {
+	CopyPayloadGenerationCooperatively(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error)
+	CopyPayloadGenerationHoldingWriter(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error)
+}
+
 // prepareCopiedDedicatedBase is the copy route's payload production.
 //
 // It occupies exactly the slot the git-tree preparation occupies, which is why
@@ -929,9 +938,15 @@ func (b *SparseGenerationBuilder) prepareCopiedDedicatedBase(
 	return func(ctx context.Context) (source.ContentSource, buildPlan, BuildReport, error) {
 		var counts GenerationCopyCounts
 		var err error
-		if native, ok := copier.(*store_sqlite.Store); ok && cooperative {
+		switch native, ok := copier.(initialBaseCopier); {
+		case ok && cooperative:
 			counts, err = native.CopyPayloadGenerationCooperatively(ctx, generationZero, generationID, repoPrefix)
-		} else {
+		case ok:
+			// The copy after a yield keeps the writer until it commits, with
+			// the cooperative copy's transaction lifetime: a cancellation
+			// still rolls back before the writer is released.
+			counts, err = native.CopyPayloadGenerationHoldingWriter(ctx, generationZero, generationID, repoPrefix)
+		default:
 			counts, err = copier.CopyPayloadGeneration(ctx, generationZero, generationID, repoPrefix)
 		}
 		if err != nil {
