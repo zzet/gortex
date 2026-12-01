@@ -1564,16 +1564,26 @@ func (idx *Indexer) runDeferredEnrich() {
 //	documents never closed. The ledger names exactly the outstanding files, so
 //	the resumed pass is file-scoped rather than a whole-repo re-enrich.
 //
-// Returns whether this repo will enrich (already pending, or newly seeded). A
-// no-op — false — for a repo without semantic providers, and for one whose
-// completion marker is current with an empty ledger; that decline is logged at
-// debug with the reason, since it is the ordinary warm-restart outcome.
+// Returns whether this repo will enrich (already pending, newly seeded, or
+// forced by GORTEX_WARMUP_FORCE_ENRICH=1, which enriches every repo that has
+// providers). A no-op — false — for a repo without semantic providers, and
+// for one whose completion marker is current with an empty ledger; that
+// decline is logged at debug with the reason, since it is the ordinary
+// warm-restart outcome.
 func (idx *Indexer) MaybeSeedPendingEnrich() bool {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
 		return false
 	}
 	if idx.pendingEnrich.Load() {
 		// This run's re-indexing work already armed the gate.
+		return true
+	}
+	if os.Getenv("GORTEX_WARMUP_FORCE_ENRICH") == "1" {
+		// The override re-enriches this repo whatever its marker says —
+		// runDeferredEnrich bypasses its own gate and widens to the whole repo.
+		// Report it, or a restart that changed nothing skips the drain that
+		// would run it. The gate itself is left unarmed: the forced pass is a
+		// one-off, not outstanding work to resume.
 		return true
 	}
 	// Cheap probe first: only the sha is needed to tell a repo whose marker is
