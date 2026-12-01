@@ -8,7 +8,10 @@
 // regular files and symlinks only — directories, devices, sockets and
 // git submodule pointers are not part of it, because a committed tree
 // cannot serve them and a caller that switched sources would otherwise
-// change behaviour. Nothing here filters paths by ignore rules or size:
+// change behaviour. A submodule's CONTENT can be: a committed tree built
+// WithSubmodules serves the files of every submodule a local repository
+// holds, under the gitlink's path, which is what a checkout of the same
+// commit holds on disk (see submodule.go). Nothing here filters paths by ignore rules or size:
 // admission is the caller's decision, and a source answers for every
 // path it holds.
 //
