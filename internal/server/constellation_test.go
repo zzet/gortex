@@ -62,13 +62,13 @@ func TestConstellationCacheAndScope(t *testing.T) {
 			require.Empty(t, result.Edges)
 			g.AddNode(&graph.Node{ID: "a.go::C", Name: "C", Kind: graph.KindFunction, FilePath: "a.go", RepoPrefix: "a"})
 			// A concurrent build can return a complete older snapshot, never a 304.
-			h.constellation.build <- struct{}{}
+			h.graphPreview.build <- struct{}{}
 			stale := constellationRequest(h, "", tag)
 			require.Equal(t, http.StatusOK, stale.Code)
 			require.Equal(t, "true", stale.Header().Get("X-Gortex-Snapshot-Stale"))
 			require.Equal(t, "no-store", stale.Header().Get("Cache-Control"))
 			require.Equal(t, http.StatusServiceUnavailable, constellationRequest(h, "?repo=unseen", "").Code)
-			<-h.constellation.build
+			<-h.graphPreview.build
 			fresh := constellationRequest(h, "", tag)
 			require.Equal(t, http.StatusOK, fresh.Code, fresh.Body.String())
 			require.Empty(t, fresh.Header().Get("X-Gortex-Snapshot-Stale"))
@@ -92,7 +92,9 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 			g.AddEdge(&graph.Edge{From: fmt.Sprintf("n%04d", i), To: fmt.Sprintf("n%04d", (i+j)%1600), Kind: graph.EdgeCalls})
 		}
 	}
-	s, err := buildConstellation(t.Context(), g, nil, nil)
+	corpus, err := readGraphPreview(t.Context(), g, false)
+	require.NoError(t, err)
+	s := selectConstellation(t.Context(), corpus, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, s.Nodes, constellationNodeLimit)
 	require.Len(t, s.Edges, constellationEdgeLimit)
@@ -107,12 +109,11 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 		require.Less(t, e[1], len(s.Nodes))
 		require.NotEqual(t, e[0], e[1])
 	}
-	s2, err := buildConstellation(t.Context(), g, nil, nil)
-	require.NoError(t, err)
+	s2 := selectConstellation(t.Context(), corpus, nil, nil)
 	require.Equal(t, s, s2)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = buildConstellation(ctx, g, nil, nil)
+	_, err = readGraphPreview(ctx, g, false)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
