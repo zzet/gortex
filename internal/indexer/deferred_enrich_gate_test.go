@@ -82,6 +82,7 @@ func newEmptyMultiIndexer(t *testing.T, g graph.Store) *MultiIndexer {
 	t.Helper()
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

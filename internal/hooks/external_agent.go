@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // external_agent.go handles lifecycle hooks for the non-Claude agents
@@ -132,7 +133,7 @@ func buildStaleIndexHint(cwd string) string {
 				}
 				return fmt.Sprintf("[Gortex] checkout discovery is pending for cwd `%s`. %s", abs, agents.PendingAutomaticCheckoutGuidance)
 			}
-			return fmt.Sprintf("[Gortex] cwd `%s` is not tracked — run `gortex track %s` to enable graph context here.", abs, abs)
+			return fmt.Sprintf("[Gortex] cwd `%s` is not tracked — run `gortex track %s` to enable graph context here.", hookLabel(abs), textsafe.ShellArg(abs, "<path>"))
 		}
 	}
 	return ""

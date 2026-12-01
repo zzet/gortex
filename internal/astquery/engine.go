@@ -101,6 +101,11 @@ type Options struct {
 	// Limit caps the total returned matches. 0 means use Default.
 	Limit int
 
+	// Filter, when set, sees every match before the limit cut and the
+	// total are applied; returning false drops the match. It may rewrite
+	// the match (e.g. redact Text and Captures).
+	Filter func(*Match) bool
+
 	// MaxMatchText truncates each row's `MatchText` to this many
 	// bytes (utf-8 safe — we cut on rune boundaries). 0 → 200.
 	MaxMatchText int
@@ -226,6 +231,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	for batch := range results {
 		out.Matches = append(out.Matches, batch...)
 	}
+	out.Matches = applyMatchFilter(out.Matches, opts.Filter)
 	for e := range errCh {
 		out.Errors = append(out.Errors, e)
 	}
@@ -515,8 +521,8 @@ func RunOnSource(ctx context.Context, opts Options, filePath, language string, s
 	if runErr != nil {
 		out.Errors = []string{fmt.Sprintf("%s: %v", filePath, runErr)}
 	}
-	out.Matches = matches
-	out.Total = len(matches)
+	out.Matches = applyMatchFilter(matches, opts.Filter)
+	out.Total = len(out.Matches)
 	if out.Total > opts.Limit {
 		out.Matches = out.Matches[:opts.Limit]
 		out.Truncated = true
@@ -562,3 +568,17 @@ func IsTestPath(absPath string) bool {
 // pointer; ensure we never lose the reference and force-close it under
 // us. The plan owns every query and closes them in plan.close().
 var _ = parser.RunPrepared
+
+// applyMatchFilter keeps the matches filter accepts (all when filter is nil).
+func applyMatchFilter(matches []Match, filter func(*Match) bool) []Match {
+	if filter == nil {
+		return matches
+	}
+	kept := matches[:0]
+	for i := range matches {
+		if filter(&matches[i]) {
+			kept = append(kept, matches[i])
+		}
+	}
+	return kept
+}

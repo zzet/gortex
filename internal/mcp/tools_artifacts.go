@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"os"
 	"sort"
 	"strings"
 
@@ -132,7 +131,7 @@ func (s *Server) handleGetArtifact(ctx context.Context, req mcp.CallToolRequest)
 	// the confinement check every other content-serving tool applies is
 	// required here too before the bytes go into the response.
 	if abs, _, err := s.resolveFilePath(ctx, art.Path); err == nil && s.guardSymlinkWithinRepo(ctx, abs) == nil {
-		if data, err := os.ReadFile(abs); err == nil { //nolint:gosec // path resolved from the indexed manifest
+		if data, err := readRegularFile(abs); err == nil { //nolint:gosec // path resolved from the indexed manifest
 			content := data
 			truncated := false
 			if len(content) > maxArtifactContentBytes {

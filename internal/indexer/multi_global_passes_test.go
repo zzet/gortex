@@ -75,6 +75,7 @@ func TestMultiIndexer_IndexAll_GlobalPassesProduceEdges(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -127,6 +128,7 @@ func TestMultiIndexer_GlobalGraphPassPipeline_Idempotent(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -166,6 +168,7 @@ func TestMultiIndexer_BeginEndBatch_DefersGlobalPasses(t *testing.T) {
 
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -206,6 +209,7 @@ func TestMultiIndexer_TrackRepoCtx_NoBatch_RunsGlobalPassesInline(t *testing.T) 
 
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -253,6 +257,7 @@ func setupForeignRepoRetargetFrontier(t *testing.T) (*MultiIndexer, graph.Store)
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

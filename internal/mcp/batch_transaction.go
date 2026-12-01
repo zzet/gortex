@@ -630,7 +630,7 @@ func batchPathBytes(path, relPath string) (os.FileInfo, []byte, error) {
 	case err != nil:
 		return nil, nil, fmt.Errorf("could not stat %s: %w", relPath, err)
 	}
-	content, readErr := os.ReadFile(path)
+	content, readErr := readRegularFile(path)
 	if readErr != nil {
 		return info, nil, fmt.Errorf("could not read %s: %w", relPath, readErr)
 	}

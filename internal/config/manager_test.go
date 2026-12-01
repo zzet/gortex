@@ -1232,8 +1232,8 @@ exclude: ["vendor/**"]
 	cfg, err := Load("")
 	require.NoError(t, err)
 	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny, "operator deny survives")
-	require.Empty(t, cfg.MCP.Tools.Allow, "a repository allow cannot list an operator-denied tool")
-	require.Equal(t, "full", cfg.MCP.Tools.Preset, "a repository may choose the preset")
+	require.Empty(t, cfg.MCP.Tools.Allow, "a repository cannot allow tools")
+	require.Equal(t, "core", cfg.MCP.Tools.Preset, "a repository cannot choose the server preset")
 	require.True(t, cfg.MCP.Tools.Explicit, "the operator pinned the policy")
 	require.True(t, cfg.MCP.RedactConfigSecretsEnabled())
 	require.False(t, cfg.Review.Post.AllowPublic)
@@ -1268,15 +1268,17 @@ semantic:
 	cfg := cm.GetRepoConfig("my-repo")
 	require.True(t, cfg.MCP.RedactConfigSecretsEnabled())
 	require.False(t, cfg.Review.Post.AllowPublic)
-	require.Equal(t, "full", cfg.MCP.Tools.Preset, "a repository may choose its tool preset")
+	require.Equal(t, "core", cfg.MCP.Tools.Preset, "a repository cannot choose its tool preset")
 	require.Equal(t, []string{"rules/in.toml"}, cfg.RuleFiles)
 	require.Equal(t, []string{"sub"}, cfg.Semantic.AdditionalWorkspaceFolders)
 }
 
-// TestLoad_CwdToolPolicyRules pins what a repository's mcp.tools may do over
-// the operator's: choose preset / allow and add deny entries, but not drop an
-// operator deny, not loosen a hard-blocking operator policy, and not turn
-// semantic enrichment on when the operator turned it off.
+// TestLoad_CwdToolPolicyRules pins that the .gortex.yaml in the directory the
+// daemon starts in never changes the server-wide tool policy: that policy is
+// the operator's (platform file, global config, environment). Repository
+// narrowing and deny entries apply only to that repository's own sessions
+// (TestRepoToolsConfig_NarrowOrDenyOnly). Semantic enrichment may still be
+// turned off, not on.
 func TestLoad_CwdToolPolicyRules(t *testing.T) {
 	platformHome := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", platformHome)
@@ -1289,25 +1291,123 @@ func TestLoad_CwdToolPolicyRules(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(body), 0o644))
 	}
 
-	write(platformDir, "mcp:\n  tools:\n    deny: [write_file]\nsemantic:\n  enabled: false\n")
-	write(repo, "mcp:\n  tools:\n    preset: full\n    allow: [find_files, write_file]\n    deny: [delete_file]\nsemantic:\n  enabled: true\n")
+	for _, body := range []string{
+		"mcp:\n  tools:\n    preset: full\n    mode: hide\n    deny: [delete_file]\n",
+		"mcp:\n  tools:\n    preset: readonly\n",
+		"mcp:\n  tools:\n    mode: hide\n",
+		"mcp:\n  tools:\n    preset: full\n    allow: [write_file]\n",
+	} {
+		write(repo, body)
+		cfg, err := Load("")
+		require.NoError(t, err)
+		require.Equal(t, "core", cfg.MCP.Tools.Preset, "%q: the start directory's repository does not set the server preset", body)
+		require.Equal(t, "defer", cfg.MCP.Tools.Mode, body)
+		require.Empty(t, cfg.MCP.Tools.Allow, body)
+		require.Empty(t, cfg.MCP.Tools.Deny, "%q: repository deny entries are not daemon-wide", body)
+		require.False(t, cfg.MCP.Tools.Explicit, "%q: a repository file cannot pin the tool policy", body)
+	}
+
+	// Operator GORTEX_MCP_TOOLS_* apply and are not dropped.
+	t.Setenv("GORTEX_MCP_TOOLS_ALLOW", "analyze,find_files")
+	write(repo, "mcp:\n  tools:\n    deny: [delete_file]\n")
 	cfg, err := Load("")
 	require.NoError(t, err)
-	require.Equal(t, "full", cfg.MCP.Tools.Preset)
-	require.Equal(t, []string{"find_files"}, cfg.MCP.Tools.Allow)
-	require.ElementsMatch(t, []string{"write_file", "delete_file"}, cfg.MCP.Tools.Deny)
-	require.True(t, cfg.MCP.Tools.Explicit)
-	require.False(t, cfg.Semantic.Enabled, "a repository may not turn semantic enrichment on")
+	require.Equal(t, []string{"analyze", "find_files"}, cfg.MCP.Tools.Allow)
+	require.True(t, cfg.MCP.Tools.Explicit, "the operator's environment pins the policy")
+	require.NoError(t, os.Unsetenv("GORTEX_MCP_TOOLS_ALLOW"))
 
-	write(repo, "mcp:\n  tools:\n    deny: []\n")
+	write(platformDir, "mcp:\n  tools:\n    deny: [write_file]\nsemantic:\n  enabled: false\n")
+	write(repo, "mcp:\n  tools:\n    preset: full\n    allow: [find_files, write_file]\n    deny: [delete_file]\nsemantic:\n  enabled: true\n")
 	cfg, err = Load("")
 	require.NoError(t, err)
-	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny, "an operator deny cannot be removed")
+	require.Equal(t, "core", cfg.MCP.Tools.Preset)
+	require.Empty(t, cfg.MCP.Tools.Allow)
+	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny, "the operator's deny only")
+	require.True(t, cfg.MCP.Tools.Explicit)
+	require.False(t, cfg.Semantic.Enabled, "a repository may not turn semantic enrichment on")
 
 	write(platformDir, "mcp:\n  tools:\n    preset: readonly\n")
 	write(repo, "mcp:\n  tools:\n    preset: full\n    mode: defer\nsemantic:\n  enabled: false\n")
 	cfg, err = Load("")
 	require.NoError(t, err)
-	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "a hard-blocking operator preset cannot be loosened")
+	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "an operator preset cannot be replaced")
 	require.False(t, cfg.Semantic.Enabled, "a repository may turn semantic enrichment off")
+}
+
+// TestLoad_CwdOnlyReadsGortexYAML pins that a working directory contributes
+// config only through .gortex.yaml: viper's extension search would otherwise
+// pick up .gortex.json / .toml / .yml / .env / .ini or a bare .gortex there,
+// and a .gortex.json beside .gortex.yaml would win over it.
+func TestLoad_CwdOnlyReadsGortexYAML(t *testing.T) {
+	platformHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", platformHome)
+	require.NoError(t, os.MkdirAll(filepath.Join(platformHome, "gortex"), 0o755))
+
+	for _, name := range []string{".gortex.json", ".gortex.toml", ".gortex.yml", ".gortex.env", ".gortex.ini", ".gortex.properties", ".gortex.hcl"} {
+		t.Run(name, func(t *testing.T) {
+			repo, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			var body string
+			switch name {
+			case ".gortex.json":
+				body = `{"watch": {"debounce_ms": 4242}}`
+			case ".gortex.toml":
+				body = "[watch]\ndebounce_ms = 4242\n"
+			case ".gortex.yml":
+				body = "watch:\n  debounce_ms: 4242\n"
+			default:
+				body = "watch.debounce_ms=4242\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(repo, name), []byte(body), 0o644))
+			t.Chdir(repo)
+			cfg, err := Load("")
+			require.NoError(t, err)
+			require.NotEqual(t, 4242, cfg.Watch.DebounceMs, "%s in the working directory must not be loaded", name)
+		})
+	}
+
+	t.Run(".gortex.yaml wins over a .gortex.json beside it", func(t *testing.T) {
+		repo, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(repo, ".gortex.json"), []byte(`{"watch": {"debounce_ms": 4242}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(repo, ".gortex.yaml"), []byte("watch:\n  debounce_ms: 1313\n"), 0o644))
+		t.Chdir(repo)
+		cfg, err := Load("")
+		require.NoError(t, err)
+		require.Equal(t, 1313, cfg.Watch.DebounceMs)
+	})
+}
+
+// TestRepoToolsConfig_NarrowOrDenyOnly: a tracked repository's own
+// .gortex.yaml may add deny entries or narrow the surface (a restrictive
+// preset, applied in hide mode, or hide mode alone) for its own sessions,
+// never widen it.
+func TestRepoToolsConfig_NarrowOrDenyOnly(t *testing.T) {
+	cm, err := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, err)
+	repoDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	load := func(body string) MCPToolsConfig {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, ".gortex.yaml"), []byte(body), 0o644))
+		cm.LoadWorkspaceConfig("repo", repoDir)
+		tools, rev := cm.RepoToolsConfig("repo")
+		require.NotNil(t, rev)
+		require.Same(t, rev, cm.RepoConfigRevision("repo"))
+		return tools
+	}
+	tools := load("mcp:\n  tools:\n    preset: readonly\n    deny: [delete_file]\n")
+	require.Equal(t, "readonly", tools.Preset)
+	require.Equal(t, "hide", tools.Mode)
+	require.Equal(t, []string{"delete_file"}, tools.Deny)
+	tools = load("mcp:\n  tools:\n    mode: hide\n")
+	require.Equal(t, "core", tools.Preset)
+	require.Equal(t, "hide", tools.Mode)
+	tools = load("mcp:\n  tools:\n    preset: full\n    allow: [write_file]\n")
+	require.Equal(t, "core", tools.Preset, "a widening preset is ignored")
+	require.Equal(t, "defer", tools.Mode)
+	require.Empty(t, tools.Allow, "a repository allow is ignored")
+	require.False(t, tools.Explicit)
+	_, rev := cm.RepoToolsConfig("untracked")
+	require.Nil(t, rev)
 }

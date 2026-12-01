@@ -213,7 +213,7 @@ const baselineSampleBytes = 8192
 // read error, which makes EstimateFromSample fall back to its chars/4
 // heuristic rather than skipping the file.
 func fileHeadSample(abs string) string {
-	f, err := os.Open(abs)
+	f, err := openRegularFile(abs)
 	if err != nil {
 		return ""
 	}

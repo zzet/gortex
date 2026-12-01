@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/llm/conversationlog"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/savings"
 	"github.com/zzet/gortex/internal/server"
@@ -514,8 +515,17 @@ func runMCP(cmd *cobra.Command, args []string) error {
 
 	// Start MCP stdio in a goroutine so we can do background init.
 	errCh := make(chan error, 1)
+	// The launch directory is the embedded session's cwd when it lies in
+	// the indexed tree; a client launched elsewhere keeps no cwd rather than
+	// binding a scope outside the graph it serves.
+	stdioCWD := ""
+	if launchCWD != "" && mcpIndex != "" {
+		if root, err := filepath.Abs(mcpIndex); err == nil && pathkey.HasPathPrefix(filepath.Clean(launchCWD), filepath.Clean(root)) {
+			stdioCWD = launchCWD
+		}
+	}
 	go func() {
-		errCh <- srv.ServeStdio()
+		errCh <- srv.ServeStdioInDir(stdioCWD)
 	}()
 
 	// Background: index, watch, analyze — graph populates while MCP is live.
