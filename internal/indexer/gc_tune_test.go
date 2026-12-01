@@ -245,8 +245,9 @@ func TestApplyIndexGCTuningRestores(t *testing.T) {
 	// Pin both inputs the GC-percent knob keys on instead of inheriting them
 	// from the host: an unbounded standing limit, and a budget the window can
 	// own. Reading the budget from the machine makes the assertion below a
-	// property of the runner — a host with no physical-memory reader (Windows)
-	// derives no budget at all, and the knob is then never installed.
+	// property of the runner — a host with no physical-memory reader (e.g.,
+	// BSDs/unknown OSes) derives no budget at all, and the knob is then never
+	// installed.
 	standingLimit := int64(math.MaxInt64)
 	debug.SetMemoryLimit(standingLimit)
 	const windowBudget = int64(2) << 30
