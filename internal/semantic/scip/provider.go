@@ -186,6 +186,11 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 	nodesByFile, nodesByID := scipNodesForDocuments(g, index, repoPrefix, p.languages)
 
 	// Phase 1: Build symbol mapping from definitions.
+	//
+	// Coverage counts graph nodes, not definitions: an index names a method
+	// and each of its parameters, and lists a file once per project that
+	// compiles it, so several definitions land on one node.
+	covered := make(map[string]struct{})
 	for _, doc := range index.Documents {
 		relPath := scipGraphPath(repoPrefix, doc.RelativePath)
 		for _, occ := range doc.Occurrences {
@@ -210,10 +215,11 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 			}
 			if node != nil {
 				symMap.Add(occ.Symbol, node.ID)
-				result.SymbolsCovered++
+				covered[node.ID] = struct{}{}
 			}
 		}
 	}
+	result.SymbolsCovered = len(covered)
 
 	// Count total symbols through language predicates. A provider language list
 	// is tiny, and each store evaluates it without materializing unrelated nodes.
