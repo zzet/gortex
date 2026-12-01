@@ -58,12 +58,12 @@ func TestInstructionProfilePolicy_AppliesOnDefaultConfig(t *testing.T) {
 	require.False(t, p.allows("edit_file"), "the localization surface is read-only")
 
 	// Session resolution: the profile beats the client-aware default…
-	sp := srv.resolveSessionPolicy("", "", true)
+	sp := srv.resolveSessionPolicy("", "", true, "")
 	require.NotNil(t, sp)
 	require.Equal(t, "localization", sp.preset)
 
 	// …but a forwarded spec beats the profile.
-	sp = srv.resolveSessionPolicy("edit", "", true)
+	sp = srv.resolveSessionPolicy("edit", "", true, "")
 	require.NotNil(t, sp)
 	require.Equal(t, "edit", sp.preset)
 }
@@ -96,6 +96,10 @@ func TestOperatorPinnedToolPolicy(t *testing.T) {
 		{"named preset", ToolPolicyConfig{Preset: "agent", Mode: "defer"}, true},
 		{"allow delta", ToolPolicyConfig{Preset: "core", Mode: "defer", Allow: []string{"analyze"}}, true},
 		{"deny delta", ToolPolicyConfig{Deny: []string{"edit_file"}}, true},
+		// Loaded config states its provenance: a repository's preset or
+		// deltas are not an operator pin.
+		{"config without operator pin", ToolPolicyConfig{Preset: "full", Mode: "defer", Allow: []string{"analyze"}, ProvenanceKnown: true}, false},
+		{"config with operator pin", ToolPolicyConfig{Preset: "full", ProvenanceKnown: true, OperatorPinned: true}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

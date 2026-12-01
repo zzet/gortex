@@ -119,7 +119,7 @@ func TestHandleContracts_ReflectsRuntimeTrackedRepos(t *testing.T) {
 		"path": consumerRepo,
 		"name": "consumer-svc",
 	}
-	trackRes, err := srv.handleTrackRepository(context.Background(), trackReq)
+	trackRes, err := srv.handleTrackRepository(WithOperatorRole(context.Background()), trackReq)
 	require.NoError(t, err)
 	require.NotNil(t, trackRes)
 	assert.False(t, trackRes.IsError,

@@ -63,6 +63,9 @@ func EnsureRepo(cacheDir string, repo BenchRepo) (string, error) {
 		args = append(args, "--branch", repo.Ref)
 	}
 	args = append(args, repo.URL, dir)
+	// Not built through internal/gitcmd on purpose: this evaluation helper
+	// must fetch (gitcmd allows no transport), and a clone into a new
+	// directory has no repository config of its own to neutralise yet.
 	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("git clone %s: %w: %s", repo.URL, err, strings.TrimSpace(string(out)))
 	}

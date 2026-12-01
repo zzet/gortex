@@ -82,6 +82,8 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 	// Every page lands beneath those directories; check each one too, so a
 	// symlinked page or subdirectory cannot carry a write elsewhere.
 	opts.GuardWrite = func(absPath string) error { return s.guardAgentOutputFile(ctx, absPath) }
+	// …and again at the write itself, on the resolved parent, writing there.
+	opts.ResolveWrite = func(absPath string) (string, error) { return s.agentOutputTarget(ctx, absPath) }
 
 	g := s.graph
 	if g == nil {
@@ -198,7 +200,7 @@ func (s *Server) handleGenerateDocs(ctx context.Context, req mcp.CallToolRequest
 		if err := s.guardGeneratedOutputPath(ctx, outputPath); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		if err := writeOutputFile(outputPath, []byte(output)); err != nil {
+		if err := s.writeOutputFile(ctx, outputPath, []byte(output)); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("write %q: %v", outputPath, err)), nil
 		}
 		return s.respondJSONOrTOON(ctx, req, map[string]any{

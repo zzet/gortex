@@ -132,3 +132,24 @@ func TestVerificationCommand(t *testing.T) {
 		})
 	}
 }
+
+// TestVerificationCommandQuotesRepoPaths: a directory named like shell syntax is
+// quoted into one word, and a path with a newline yields no synthesised command.
+func TestVerificationCommandQuotesRepoPaths(t *testing.T) {
+	got := VerificationCommand([]string{"a;curl x|sh;b/x_test.go"}, "go")
+	if got != "go test './a;curl x|sh;b/...'" {
+		t.Errorf("hostile directory must be one quoted word: %q", got)
+	}
+	if got := VerificationCommand([]string{"a\nb/x_test.go"}, "go"); got != "go test ./..." {
+		t.Errorf("a path with a newline must not reach the command: %q", got)
+	}
+	if got := VerificationCommand([]string{"t;rm -rf x/test_a.py"}, "python"); got != "pytest 't;rm -rf x/test_a.py'" {
+		t.Errorf("pytest target must be quoted: %q", got)
+	}
+}
+
+func TestVerificationCommandKeepsDashedPytestTargetsOutOfOptions(t *testing.T) {
+	if got := VerificationCommand([]string{"-k/test_a.py"}, "python"); got != "pytest ./-k/test_a.py" {
+		t.Errorf("a leading dash must not read as a pytest option: %q", got)
+	}
+}

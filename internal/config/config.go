@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 
 	"github.com/zzet/gortex/internal/llm"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -1948,8 +1949,13 @@ func Load(configPath string) (*Config, error) {
 	v := newConfigViper()
 	if configPath != "" {
 		v.SetConfigFile(configPath)
+	} else if cwdConfig := workingDirConfigFile(); cwdConfig != "" {
+		// Only .gortex.yaml is read from the working directory. Viper's
+		// name search would also load .gortex.json / .toml / .yml / .env /
+		// .ini or a bare .gortex there (and prefer some of them over
+		// .gortex.yaml), none of which Gortex documents or guards.
+		v.SetConfigFile(cwdConfig)
 	} else {
-		v.AddConfigPath(".")
 		v.AddConfigPath(platform.ConfigDir())
 	}
 	if err := v.ReadInConfig(); err != nil {
@@ -1991,6 +1997,10 @@ func Load(configPath string) (*Config, error) {
 			}
 		} else if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
 			return nil, err
+		} else {
+			// No platform .gortex.yaml: the operator's tool policy is the
+			// global config's mcp.tools and any GORTEX_MCP_TOOLS_* env.
+			layerGlobalToolPolicy(&base.MCP.Tools, func(string) bool { return false })
 		}
 	}
 
@@ -2001,8 +2011,13 @@ func Load(configPath string) (*Config, error) {
 	cfg.MCP.Tools.Explicit = v.IsSet("mcp.tools") ||
 		v.IsSet("mcp.tools.preset") || v.IsSet("mcp.tools.mode") ||
 		v.IsSet("mcp.tools.allow") || v.IsSet("mcp.tools.deny")
+	layerGlobalToolPolicy(&cfg.MCP.Tools, v.IsSet)
 	cfg.Scope = cfg.Scope.MergeEnv()
 	if cwdFile != "" {
+		// GORTEX_MCP_TOOLS_* are the operator's: they belong to the base the
+		// repository file is compared against, not to the repository.
+		applyToolPolicyEnv(&base.MCP.Tools)
+		applyToolPolicyEnv(&cfg.MCP.Tools)
 		if dropped := stripRepoLocalExecutionConfig(cfg, base, filepath.Dir(cwdFile)); len(dropped) > 0 {
 			// Load runs more than once per daemon start; say it once.
 			cwdConfigWarning.Do(func() {
@@ -2010,6 +2025,14 @@ func Load(configPath string) (*Config, error) {
 					cwdFile, strings.Join(dropped, "; "))
 			})
 		}
+		// The server-wide tool policy is the operator's alone. What the
+		// working directory's .gortex.yaml may set — deny entries and
+		// narrowing — applies to that repository's own sessions, through
+		// its per-repository config (ConfigManager.RepoToolsConfig), never
+		// to every session on the daemon.
+		cfg.MCP.Tools = base.MCP.Tools
+		// GORTEX_MCP_TOOLS_* are the operator's own too.
+		applyToolPolicyEnv(&cfg.MCP.Tools)
 		// GORTEX_EMBEDDING_* reach these keys through viper while the file is
 		// read; they are the operator's own, so keep them.
 		for env, field := range map[string]*string{
@@ -2028,6 +2051,87 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// workingDirConfigFile returns the absolute path of ./.gortex.yaml when it is
+// a file, or "".
+func workingDirConfigFile() string {
+	abs, err := filepath.Abs(".gortex.yaml")
+	if err != nil {
+		return ""
+	}
+	if fi, err := os.Stat(abs); err != nil || fi.IsDir() {
+		return ""
+	}
+	return abs
+}
+
+// layerGlobalToolPolicy puts the mcp.tools block of the user's global
+// config.yaml under t, an operator-level tool policy: each preset / mode /
+// allow field applies unless isSet reports the .gortex.yaml (or env) set it,
+// global deny entries are always kept, and a global block pins the policy.
+func layerGlobalToolPolicy(t *MCPToolsConfig, isSet func(string) bool) {
+	g, ok := globalToolPolicy()
+	if !ok || (g.Preset == "" && g.Mode == "" && len(g.Allow) == 0 && len(g.Deny) == 0) {
+		// An absent or empty block sets nothing and pins nothing.
+		return
+	}
+	if g.Preset != "" && !isSet("mcp.tools.preset") {
+		t.Preset = g.Preset
+	}
+	if g.Mode != "" && !isSet("mcp.tools.mode") {
+		t.Mode = g.Mode
+	}
+	if len(g.Allow) > 0 && !isSet("mcp.tools.allow") {
+		t.Allow = g.Allow
+	}
+	t.Deny = unionStrings(g.Deny, t.Deny)
+	t.Explicit = true
+}
+
+// globalToolPolicy reads mcp.tools from the global config.yaml. A missing or
+// unreadable file, or one without the block, reports false; LoadGlobal is
+// where a malformed global config is reported.
+func globalToolPolicy() (MCPToolsConfig, bool) {
+	data, err := os.ReadFile(DefaultGlobalConfigPath())
+	if err != nil {
+		return MCPToolsConfig{}, false
+	}
+	var doc struct {
+		MCP struct {
+			Tools *MCPToolsConfig `yaml:"tools"`
+		} `yaml:"mcp"`
+	}
+	if yaml.Unmarshal(data, &doc) != nil || doc.MCP.Tools == nil {
+		return MCPToolsConfig{}, false
+	}
+	return *doc.MCP.Tools, true
+}
+
+// applyToolPolicyEnv applies GORTEX_MCP_TOOLS_PRESET / _MODE / _ALLOW /
+// _DENY (lists split on commas or spaces) to t: the environment is the
+// operator's own, and any GORTEX_MCP_TOOLS_* variable pins the policy.
+func applyToolPolicyEnv(t *MCPToolsConfig) {
+	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_PRESET")); v != "" {
+		t.Preset = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_MODE")); v != "" {
+		t.Mode = v
+	}
+	split := func(v string) []string {
+		return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+	}
+	if v := split(os.Getenv("GORTEX_MCP_TOOLS_ALLOW")); len(v) > 0 {
+		t.Allow = v
+	}
+	if v := split(os.Getenv("GORTEX_MCP_TOOLS_DENY")); len(v) > 0 {
+		t.Deny = unionStrings(t.Deny, v)
+	}
+	for _, k := range []string{"PRESET", "MODE", "ALLOW", "DENY"} {
+		if strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_"+k)) != "" {
+			t.Explicit = true
+		}
+	}
 }
 
 // newConfigViper returns a viper set up the way Load reads .gortex.yaml.

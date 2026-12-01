@@ -979,7 +979,7 @@ func lockPlannedSources(ctx context.Context, plans []plannedSource) (context.Con
 		return ctx, nil, err
 	}
 	for _, plan := range plans {
-		current, readErr := os.ReadFile(plan.path)
+		current, readErr := readRegularFile(plan.path)
 		if !plan.existed && errors.Is(readErr, os.ErrNotExist) {
 			continue
 		}

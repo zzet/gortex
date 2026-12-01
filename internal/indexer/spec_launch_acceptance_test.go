@@ -87,6 +87,7 @@ func TestSpecLaunch_4_5_OrphansAreReportedPerWorkspace(t *testing.T) {
 			{Path: personalRoot, Name: "personal-app"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -152,6 +153,7 @@ func TestSpecLaunch_4_5_NoCrossWorkspacePairs(t *testing.T) {
 			{Path: personalConsumerRoot, Name: "personal-cli"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -195,6 +197,7 @@ func TestSpecLaunch_4_5_FindUsagesScopedToWorkspace(t *testing.T) {
 			{Path: personalRoot, Name: "personal-app"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -267,6 +270,7 @@ func TestSpecLaunch_4_5_CrossWorkspaceHappyPath(t *testing.T) {
 			{Path: clientRoot, Name: "client-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -319,6 +323,7 @@ func TestSpecLaunch_4_5_MonorepoProjectBoundary(t *testing.T) {
 			{Path: workerRoot, Name: "monorepo-worker"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 

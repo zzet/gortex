@@ -8,11 +8,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/trigram"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 // enrichedTextMatch is a trigram literal-search hit decorated with the
@@ -25,6 +27,136 @@ type enrichedTextMatch struct {
 	Text       string `json:"text"`
 	SymbolID   string `json:"symbol_id,omitempty"`
 	SymbolName string `json:"symbol_name,omitempty"`
+}
+
+// fileRedaction is how redaction changes one file: the redacted text of each
+// line it changes (lines), or all when it changes the line structure. ok is
+// false when the file could not be read.
+type fileRedaction struct {
+	ok    bool
+	all   bool
+	lines map[int]string
+	// raw holds the original text of each line in lines.
+	raw map[int]string
+}
+
+// computeFileRedaction compares a file's content with its redaction.
+func (s *Server) computeFileRedaction(language, path string, raw []byte) fileRedaction {
+	fr := fileRedaction{ok: true}
+	red := s.redactForRead(language, path, string(raw))
+	if red == string(raw) {
+		return fr
+	}
+	before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
+	if len(before) != len(after) {
+		fr.all = true
+		return fr
+	}
+	fr.lines, fr.raw = map[int]string{}, map[int]string{}
+	for i := range before {
+		if before[i] != after[i] {
+			fr.lines[i+1] = strings.TrimSuffix(after[i], "\r")
+			fr.raw[i+1] = strings.TrimSuffix(before[i], "\r")
+		}
+	}
+	return fr
+}
+
+// fileRedactionLookup returns a per-request lookup of how redaction changes
+// each file, reading and redacting each file at most once. A multi-line value
+// (a YAML block scalar, a value on the line after its key, a list under a
+// credential key, a PEM body) is only withheld when the whole file is
+// redacted, so a line's own redaction is not enough to tell whether it holds
+// a secret. abs maps a match path to the file to read; nil resolves graph
+// paths.
+func (s *Server) fileRedactionLookup(ctx context.Context, abs func(string) (string, bool)) func(path, language string) fileRedaction {
+	if abs == nil {
+		abs = func(path string) (string, bool) {
+			p, err := s.resolveGraphPath(ctx, path)
+			return p, err == nil
+		}
+	}
+	var mu sync.Mutex
+	cache := map[string]fileRedaction{}
+	return func(path, language string) fileRedaction {
+		mu.Lock()
+		defer mu.Unlock()
+		if fr, ok := cache[path]; ok {
+			return fr
+		}
+		fr := fileRedaction{}
+		if file, ok := abs(path); ok {
+			if raw, err := s.readFileWithinRepo(ctx, file); err == nil {
+				fr = s.computeFileRedaction(language, path, raw)
+			}
+		}
+		cache[path] = fr
+		return fr
+	}
+}
+
+// redactTextMatches redacts each match's line and keeps only the rows the
+// redacted text alone supports. The text searchers match raw file bytes, so a
+// row whose line had a value withheld would otherwise confirm that value: a
+// regex or literal probing the secret one character at a time selects the
+// row only when its guess is right, while the served text shows only the
+// placeholder. Whether a line is redacted is decided over the whole file
+// (fileRedactionLookup), so a value spanning lines counts. In regexp mode
+// every row whose line was redacted is withheld (an alternation can always
+// match the placeholder); in literal mode a row is kept only when the literal
+// occurs in the redacted line outside every placeholder — those bytes are on
+// disk whatever the secret is. literal, when set, replaces the plain
+// substring test (e.g. a word-boundary match). It returns the kept matches,
+// their Text redacted, and how many were withheld.
+func (s *Server) redactTextMatches(ctx context.Context, matches []trigram.Match, query string, regexpMode bool, literal func(text, query string) bool) ([]trigram.Match, int) {
+	if literal == nil {
+		literal = strings.Contains
+	}
+	lookup := s.fileRedactionLookup(ctx, nil)
+	kept := matches[:0:0]
+	dropped := 0
+	for _, m := range matches {
+		text := s.redactForRead("", m.Path, m.Text)
+		redacted := text != m.Text
+		if fr := lookup(m.Path, ""); fr.ok {
+			if fr.all {
+				redacted, text = true, ""
+			} else if line, ok := fr.lines[m.Line]; ok {
+				redacted, text = true, line
+			}
+		}
+		if redacted {
+			masked := strings.ReplaceAll(text, secretredact.Placeholder, "\x00")
+			if regexpMode || text == "" || !literal(masked, query) {
+				dropped++
+				continue
+			}
+		}
+		m.Text = text
+		kept = append(kept, m)
+	}
+	return kept, dropped
+}
+
+// searchRedactedTextMatches runs search with the requested limit, filters the
+// rows, and — when the filter withheld redacted rows from a search that
+// stopped at its limit — re-runs it with room for them, so a withheld row
+// never takes a result slot or changes the truncation signal. It returns the
+// kept rows and the searcher's raw row count, less the withheld rows, for the
+// limit test.
+func searchRedactedTextMatches(limit int, search func(int) ([]trigram.Match, *mcp.CallToolResult), filter func([]trigram.Match) ([]trigram.Match, int)) ([]trigram.Match, int, *mcp.CallToolResult) {
+	n := limit
+	for attempt := 0; ; attempt++ {
+		raw, refusal := search(n)
+		if refusal != nil {
+			return nil, 0, refusal
+		}
+		kept, dropped := filter(raw)
+		if dropped == 0 || limit <= 0 || len(raw) < n || attempt == 3 {
+			return kept, len(raw) - dropped, nil
+		}
+		n = limit + dropped*(attempt+1)
+	}
 }
 
 // handleSearchText runs a trigram-accelerated literal code search
@@ -112,78 +244,91 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if s.multiIndexer != nil && len(pathFilter) > 0 {
 		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, s.multiIndexer.RepoPrefixes())
 	}
-	var matches []trigram.Match
-	needsFinalLimit := false
-	if len(pendingFiles) > 0 {
-		if s.multiIndexer != nil {
-			if useRegexp {
-				matches, pendingErr = s.multiIndexer.GrepRegexpForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, limit)
-			} else {
-				matches = s.multiIndexer.GrepTextForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, limit)
-			}
-		} else if useRegexp {
-			matches, pendingErr = s.indexer.GrepRegexpPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], limit)
-		} else {
-			matches = s.indexer.GrepTextPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], limit)
-		}
-		if pendingErr != nil {
-			return mcp.NewToolResultError("search_text: " + pendingErr.Error()), nil
-		}
-		needsFinalLimit = true
-	} else if view := requestViewFromContext(ctx); view.routed() {
-		// A request reading through a view answers out of that view's own
-		// working copy, or not at all. The canonical searchers below are built
-		// over a different tree.
-		viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, limit)
-		if refusal != nil {
-			return refusal, nil
-		}
-		matches = viewMatches
-	} else if useRegexp {
+	// search runs the trigram search with the searcher limit n. It is a
+	// closure so a search whose redaction filter dropped rows can be re-run
+	// with room for them (see searchRedactedTextMatches).
+	search := func(n int) ([]trigram.Match, *mcp.CallToolResult) {
+		var matches []trigram.Match
 		var err error
-		if scopedMultiGrep {
-			matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, limit)
-			needsFinalLimit = true
+		if len(pendingFiles) > 0 {
+			if s.multiIndexer != nil {
+				if useRegexp {
+					matches, err = s.multiIndexer.GrepRegexpForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
+				} else {
+					matches = s.multiIndexer.GrepTextForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
+				}
+			} else if useRegexp {
+				matches, err = s.indexer.GrepRegexpPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
+			} else {
+				matches = s.indexer.GrepTextPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
+			}
+			if err != nil {
+				return nil, mcp.NewToolResultError("search_text: " + err.Error())
+			}
+		} else if view := requestViewFromContext(ctx); view.routed() {
+			// A request reading through a view answers out of that view's own
+			// working copy, or not at all. The canonical searchers below are built
+			// over a different tree.
+			viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, n)
+			if refusal != nil {
+				return nil, refusal
+			}
+			matches = viewMatches
+		} else if useRegexp {
+			if scopedMultiGrep {
+				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
+			} else if s.multiIndexer != nil {
+				matches, err = s.multiIndexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), n)
+			} else {
+				matches, err = s.indexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), n)
+			}
+			if err != nil {
+				return nil, mcp.NewToolResultError("search_text: invalid regexp: " + err.Error())
+			}
+		} else if scopedMultiGrep {
+			matches = s.multiIndexer.GrepTextForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
 		} else if s.multiIndexer != nil {
-			matches, err = s.multiIndexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), limit)
+			matches = s.multiIndexer.GrepText(query, n)
 		} else {
-			matches, err = s.indexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), limit)
+			matches = s.indexer.GrepTextPaths(query, normalizePathPrefixes(pathFilter), n)
 		}
-		if err != nil {
-			return mcp.NewToolResultError("search_text: invalid regexp: " + err.Error()), nil
+		return matches, nil
+	}
+	var repoPrefixes []string
+	if len(pathFilter) > 0 && s.multiIndexer != nil {
+		repoPrefixes = s.multiIndexer.RepoPrefixes()
+	}
+	// filter applies the path and scope filters, then withholds rows whose
+	// line had secret values redacted and that the redacted text alone does
+	// not support (redactTextMatches), so neither the rows, the counts nor
+	// the limit cut depend on a withheld value.
+	filter := func(matches []trigram.Match) ([]trigram.Match, int) {
+		// Sub-path scoping: a `path` argument or a `scope:`-named saved
+		// scope's paths narrow the literal hits to a monorepo service
+		// slice. In multi-repo mode MultiIndexer.GrepText stamps a repo
+		// prefix onto every match path, so the repo-relative filter is
+		// expanded with the tracked repo prefixes before the anchored test.
+		if len(pathFilter) > 0 {
+			matches = filterTextMatchesByPath(matches, pathFilter, repoPrefixes)
 		}
-	} else if scopedMultiGrep {
-		matches = s.multiIndexer.GrepTextForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, limit)
-		needsFinalLimit = true
-	} else if s.multiIndexer != nil {
-		matches = s.multiIndexer.GrepText(query, limit)
-	} else {
-		matches = s.indexer.GrepTextPaths(query, normalizePathPrefixes(pathFilter), limit)
+		matches = s.filterTextMatchesByResolvedScope(ctx, matches, resolved)
+		return s.redactTextMatches(ctx, matches, query, useRegexp, nil)
+	}
+	matches, searchedRaw, refusal := searchRedactedTextMatches(limit, search, filter)
+	if refusal != nil {
+		return refusal, nil
 	}
 
-	// Counted BEFORE the filters below, and that ordering is the whole point.
-	// The searcher stops at `limit`; the path and scope filters then run over
+	// Counted BEFORE the path and scope filters, and that ordering is the
+	// whole point. The searcher stops at `limit`; the filters then run over
 	// what survived, so a response holding 952 matches can be a truncated
 	// 1000 rather than a complete 952. Measuring after the filters would miss
-	// exactly the case a caller cannot detect on its own.
-	rawMatches := len(matches) + len(pendingMatches)
-
-	// Sub-path scoping: a `path` argument or a `scope:`-named saved
-	// scope's paths narrow the literal hits to a monorepo service
-	// slice. In multi-repo mode MultiIndexer.GrepText stamps a repo
-	// prefix onto every match path, so the repo-relative filter is
-	// expanded with the tracked repo prefixes before the anchored test.
-	if len(pathFilter) > 0 {
-		var repoPrefixes []string
-		if s.multiIndexer != nil {
-			repoPrefixes = s.multiIndexer.RepoPrefixes()
-		}
-		matches = filterTextMatchesByPath(matches, pathFilter, repoPrefixes)
-	}
-	matches = s.filterTextMatchesByResolvedScope(ctx, matches, resolved)
-	if needsFinalLimit {
-		matches = limitTextMatches(matches, limit)
-	}
+	// exactly the case a caller cannot detect on its own. Rows withheld for
+	// redaction are not counted: searchRedactedTextMatches re-ran the search
+	// with room for them.
+	rawMatches := searchedRaw + len(pendingMatches)
+	// A re-run with room for withheld rows can return more than limit.
+	matches = limitTextMatches(matches, limit)
 
 	enriched, fileIndexes := s.enrichTextMatchesContext(ctx, matches, queryOptionsForResolvedScope(resolved))
 	if len(pendingFiles) > 0 {

@@ -713,6 +713,7 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// Last remote removed — tear the router down so local dispatch
 		// returns to the direct in-process path.
 		c.liveRouter = nil
+		daemon.ClearRemoteWorkspaces()
 		if c.publishRouter != nil {
 			c.publishRouter(nil)
 		}
@@ -727,17 +728,23 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// First remote added after a router-less startup — build and
 		// publish a fresh router into the dispatch path.
 		c.liveRouter = daemon.NewRouter(daemon.RouterConfig{
-			Servers:      scfg,
-			Rosters:      daemon.NewWorkspaceRosterCache(60 * time.Second),
-			LocalSlug:    daemon.LocalServerSentinel,
-			LocalExecute: c.localExecute,
-			Logger:       c.logger,
-			Federation:   resolveFederationConfig(),
+			Servers:         scfg,
+			Rosters:         daemon.NewWorkspaceRosterCache(60 * time.Second),
+			CwdResolver:     daemon.GrantedWorkspaceResolver(c.multiIndexer),
+			OnRosterLearned: c.multiIndexer.RefreshSlugAssignments,
+			LocalSlug:       daemon.LocalServerSentinel,
+			LocalExecute:    c.localExecute,
+			Logger:          c.logger,
+			Federation:      resolveFederationConfig(),
 		})
 		if c.publishRouter != nil {
 			c.publishRouter(c.liveRouter)
 		}
 		wired = true
+	}
+	if c.multiIndexer != nil {
+		// The set of remote-hosted names changed with the servers config.
+		c.multiIndexer.RefreshSlugAssignments()
 	}
 	return json.Marshal(map[string]any{"servers": count, "router_wired": wired})
 }

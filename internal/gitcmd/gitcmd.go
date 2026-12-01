@@ -10,6 +10,10 @@
 // poller and git watcher), not per-package. Callers acquire a slot
 // before spawning and release it when the subprocess exits.
 //
+// Every invocation carries the repository-config hardening in harden.go:
+// git run inside a checkout Gortex did not create must not execute a
+// program that checkout's own config names.
+//
 // Run captures stdout and stderr separately and, on a non-nil exec
 // error, wraps git's own stderr into the returned error so the failure
 // reason survives. Callers that previously ignored git errors keep
@@ -85,7 +89,7 @@ func currentSem() *semaphore.Weighted {
 }
 
 // Run acquires the global semaphore (ctx-cancellable), runs
-// `git [-C dir] args...`, and on error wraps git's own stderr into the
+// `git [-C dir] <hardening> args...`, and on error wraps git's own stderr into the
 // returned error. The acquire aborts before spawning the subprocess
 // when ctx is already cancelled, returning ctx.Err().
 //
@@ -129,14 +133,12 @@ func run(ctx context.Context, dir string, env []string, configure func(*exec.Cmd
 	}
 	defer s.Release(1)
 
-	full := args
-	if dir != "" {
-		full = append([]string{"-C", dir}, args...)
+	full, err := hardenArgs(ctx, dir, args)
+	if err != nil {
+		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, "git", full...)
-	if env != nil {
-		cmd.Env = env
-	}
+	cmd.Env = Env(env)
 	platform.ConfigureBackgroundCommand(cmd)
 	if configure != nil {
 		configure(cmd)
@@ -148,6 +150,9 @@ func run(ctx context.Context, dir string, env []string, configure func(*exec.Cmd
 		name := "git"
 		if len(args) > 0 {
 			name = args[0]
+		}
+		if env == nil {
+			noteMissingObjects(dir, stderr.Bytes())
 		}
 		// A child the context killed exits on the signal, and exec reports
 		// that exit status, not ctx.Err(). Wrap both, so a caller can tell its

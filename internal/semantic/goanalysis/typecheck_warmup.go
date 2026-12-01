@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/tools/go/packages"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/semantic"
 )
 
@@ -1162,10 +1163,11 @@ func (p *Provider) planWarmup(ctx context.Context, loadDir string) ([]string, in
 // package path, in queue order.
 func (p *Provider) planWarmupTargets(ctx context.Context, loadDir string, dirty map[string]bool) ([]string, map[string]string, error) {
 	cfg := &packages.Config{
-		Context: ctx,
-		Mode:    packages.NeedName | packages.NeedFiles,
-		Dir:     loadDir,
-		Tests:   false,
+		Context:    ctx,
+		Mode:       packages.NeedName | packages.NeedFiles,
+		Dir:        loadDir,
+		Tests:      false,
+		BuildFlags: noVCSStamping(nil),
 	}
 	load := p.packagesLoad
 	if load == nil {
@@ -1256,7 +1258,11 @@ func dirtyGoDirs(ctx context.Context, dir string) map[string]bool {
 	out := map[string]bool{}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	top, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	topCmd, err := gitcmd.Command(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return out
+	}
+	top, err := topCmd.Output()
 	if err != nil {
 		return out
 	}
@@ -1264,7 +1270,11 @@ func dirtyGoDirs(ctx context.Context, dir string) map[string]bool {
 	if resolved, err := filepath.EvalSymlinks(toplevel); err == nil {
 		toplevel = resolved
 	}
-	status, err := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", dir, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
+	statusCmd, err := gitcmd.Command(ctx, dir, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if err != nil {
+		return out
+	}
+	status, err := statusCmd.Output()
 	if err != nil {
 		return out
 	}

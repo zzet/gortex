@@ -232,3 +232,111 @@ func TestLooksLikeServiceAccountJSON(t *testing.T) {
 		}
 	}
 }
+
+// TestURLPasswords: the URL-userinfo password is withheld in any text, short
+// passwords and an empty user included; credential-free URLs are untouched.
+func TestURLPasswords(t *testing.T) {
+	for _, src := range []string{
+		"postgres://app:S3cr3tPw@db:5432/app",
+		"redis://:hunter2@cache:6379",
+		"https://bot:xy@git.example.com/r.git",
+	} {
+		out, hits := URLPasswords("see " + src + " here")
+		if hits != 1 || strings.Contains(out, ":S3cr3tPw@") || strings.Contains(out, "hunter2") || strings.Contains(out, ":xy@") {
+			t.Errorf("password survived: %q -> %q", src, out)
+		}
+	}
+	for _, src := range []string{
+		"https://example.com:8443/docs", "https://github.com/zzet/gortex", "mailto:a@b.c", "ssh://git@host/r.git",
+		"postgres://u:<password>@host/db",
+	} {
+		if out, hits := URLPasswords(src); hits != 0 || out != src {
+			t.Errorf("benign text changed: %q -> %q", src, out)
+		}
+	}
+}
+
+// TestURLPasswordsStrict: the narrow shape used for non-config files redacts
+// real DSN passwords but leaves prose URLs with an '@' further along alone.
+func TestURLPasswordsStrict(t *testing.T) {
+	for _, src := range []string{"postgres://u:pw1234@db/x", "redis://:pw1234@host", "https://bot:xy@git.example.com/r.git", "postgres://u:p@ss@word@db/x", "redis://:pw1234@${HOST}:6379", "amqp://u:pw1234@münchen.example/x"} {
+		if out, hits := URLPasswordsStrict(src); hits != 1 || strings.Contains(out, "pw1234") || strings.Contains(out, ":xy@") {
+			t.Errorf("password survived: %q -> %q", src, out)
+		}
+	}
+	for _, src := range []string{"http://host:8080/x@y", "see http://localhost:3000/@user now", "https://example.com:8443/docs", "mail me: a@b.c", "https://shop.example/p?email=a@b.c", "http://host:80?x@y.z", "http://host:80#frag@x.y"} {
+		if out, hits := URLPasswordsStrict(src); hits != 0 || out != src {
+			t.Errorf("prose URL changed: %q -> %q", src, out)
+		}
+	}
+	// The broad config-file form keeps its reach.
+	if _, hits := URLPasswords("http://host:8080/x@y"); hits != 1 {
+		t.Error("config-file pattern must stay broad")
+	}
+}
+
+// TestConfigLeafKeepsStructureUnderCredentialKeys: an object or a list of
+// objects under a credential key is structure (a JSON Schema / OpenAPI
+// property definition), not a credential; scalars, scalar lists and a value
+// on the next line stay withheld.
+func TestConfigLeafKeepsStructureUnderCredentialKeys(t *testing.T) {
+	schema := "{\n  \"properties\": {\n    \"password\": {\"type\": \"string\", \"minLength\": 8},\n    \"token\": {\n      \"type\": \"string\"\n    },\n    \"api_keys\": [{\"name\": \"x\"}],\n    \"secrets\": [\"ScalarListSecret1\"]\n  }\n}\n"
+	out, _ := ConfigLeaf("openapi.json", schema)
+	for _, kept := range []string{`"password": {"type": "string", "minLength": 8}`, `"type": "string"`, `"api_keys": [{"name": "x"}]`} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("structure under a credential key was withheld: want %q in\n%s", kept, out)
+		}
+	}
+	if strings.Contains(out, "ScalarListSecret1") {
+		t.Errorf("a scalar list under a credential key was served:\n%s", out)
+	}
+	conf := "{\n  \"client_secret\":\n    \"JsonNextLineSecret77\",\n  \"name\": \"x\"\n}\n"
+	if out, _ := ConfigLeaf("conf.json", conf); strings.Contains(out, "JsonNextLineSecret77") {
+		t.Errorf("a next-line value under a credential key was served:\n%s", out)
+	}
+}
+
+// TestConfigLeafWithholdsValuesInsideCredentialObjects: inside an object under
+// a credential key only schema structural keys keep their values; any other
+// scalar entry (value, default, example, …) is withheld, at any depth, in
+// JSON on one line or several and in YAML.
+func TestConfigLeafWithholdsValuesInsideCredentialObjects(t *testing.T) {
+	for name, body := range map[string]string{
+		"json one line":   "{\n  \"password\": {\"value\": \"SecretInObject1\"},\n  \"token\": {\"type\": \"string\", \"minLength\": 8, \"default\": \"SecretDefault1\"}\n}\n",
+		"json multi line": "{\n  \"password\": {\n    \"type\": \"string\",\n    \"value\": \"SecretInObject1\",\n    \"nested\": {\"example\": \"SecretDefault1\"}\n  }\n}\n",
+		"yaml":            "password:\n  type: string\n  value: SecretInObject1\ntoken:\n  default: SecretDefault1\napi_keys:\n  - name: primary\n    value: SecretInObject1\n",
+	} {
+		path := "conf.json"
+		if strings.HasPrefix(name, "yaml") {
+			path = "conf.yaml"
+		}
+		out, _ := ConfigLeaf(path, body)
+		for _, secret := range []string{"SecretInObject1", "SecretDefault1"} {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s: %s served from an object under a credential key:\n%s", name, secret, out)
+			}
+		}
+		if !strings.Contains(out, "string") && name != "yaml" || (name == "yaml" && !strings.Contains(out, "type: string")) {
+			t.Errorf("%s: a structural entry was withheld:\n%s", name, out)
+		}
+	}
+}
+
+// TestConfigLeafChecksEveryPairInsideCredentialBlocks: in a multi-line block
+// under a credential key, a line whose first key is structural still has its
+// other pairs checked, a scalar on the line after a structural key is
+// withheld unless it opens an object or list, and a $ref stays readable.
+func TestConfigLeafChecksEveryPairInsideCredentialBlocks(t *testing.T) {
+	body := "{\n  \"token\": {\n    \"type\": \"bearer\", \"value\": \"PairSecret1\",\n    \"minLength\": 8, \"default\": \"PairSecret2\",\n    \"properties\":\n      \"PairSecret3\",\n    \"items\":\n      {\"$ref\": \"#/components/schemas/Key\"},\n    \"$ref\": \"#/components/schemas/Token\"\n  }\n}\n"
+	out, _ := ConfigLeaf("conf.json", body)
+	for _, secret := range []string{"PairSecret1", "PairSecret2", "PairSecret3"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("%s served from a credential block:\n%s", secret, out)
+		}
+	}
+	for _, kept := range []string{`"type": "bearer"`, `"minLength": 8`, `"$ref": "#/components/schemas/Token"`, `"$ref": "#/components/schemas/Key"`} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("structural entry %q was withheld:\n%s", kept, out)
+		}
+	}
+}

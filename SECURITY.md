@@ -41,6 +41,91 @@ every exemption in this document:
   can be steered by content Gortex indexed. Path arguments are checked against
   the tracked roots, and the operations that would widen those roots are refused.
 
+### How a session is classified
+
+A session is on the operator channel only when its daemon handshake declares
+the operator role, which the `gortex` CLI does for its own connections. Every
+other session is an agent session: MCP proxy sessions (`gortex mcp`), Streamable
+HTTP `/mcp` and `/v1/tools` sessions with or without an `X-Gortex-Cwd` header,
+the embedded stdio server (`mcp.allow_embedded`), and raw socket clients that
+declare no role. A session without a working directory is not treated as the
+operator. For an agent session without one, the Git-metadata and agent-config
+guards anchor on the tracked root that holds the target, and every path stays
+confined to the tracked roots. While no repository is tracked at all (a fresh
+install, the startup window) an agent session's paths are refused rather than
+left unconfined. Out-of-repository writes (`gortex export --out`, generated
+docs) and `track_repository force` need the CLI.
+
+Gortex's own editor hooks declare a hook role. A hook session gets a fixed,
+read-mostly tool allowlist (the tools the hooks call, without the discovery
+tools, and only the `analyze` kinds they use; recording `feedback` is its one
+durable write), whatever it forwards; it is confined like an agent session.
+
+The operator's tool policy is a ceiling for agent sessions. Its `deny` entries
+apply to every agent and hook session — on the legacy surface and to every
+compact-surface operation that dispatches to a denied tool, which
+`capabilities` reports as unavailable. When it is restrictive (`hide` mode or
+the `readonly` preset), a session's forwarded `GORTEX_TOOLS` / `--tools` spec
+or the client-aware default can only narrow it. A tracked repository's own
+`.gortex.yaml` may add `deny` entries or narrow the surface (a restrictive
+preset or `hide` mode), never widen it, and only for the sessions whose working
+directory lies in that repository; the `.gortex.yaml` in the directory the
+daemon starts in never sets the server-wide policy. A repository's limits are read when it is tracked or reindexed, or on
+`gortex daemon reload`; a newly committed narrowing applies after that. A
+session opened in a parent directory that contains exactly one tracked
+repository inherits that repository's limits; one containing several gets
+none. Narrowing limits the repository's own sessions; it does not restrict
+other sessions' access to its files. Hook sessions
+are exempt from the ceilings, not from deny entries.
+
+The roles are markers, not an authentication boundary between processes of
+the same user: they stop MCP and HTTP-only clients from claiming operator
+posture, but code already running as you can open the daemon socket and
+declare a role itself, as it could run any command you can.
+
+### Session isolation on a shared daemon
+
+Several agents can share one daemon, so per-session and per-workspace data is
+kept apart:
+
+- A reconnecting `gortex mcp` proxy resumes its logical session only when the
+  kernel-reported peer PID of the new socket matches the PID it claims (Linux
+  and macOS; elsewhere the claimed PID is not verified). PIDs are compared in
+  the daemon's PID namespace: a proxy in another namespace (a container sharing
+  the socket) reports a PID that does not match, so it gets a fresh session on
+  every reconnect instead of resuming one. `gortex daemon status`, note rows
+  and the agent registry show a digest of each session id, never the id
+  itself.
+- Memories and notes addressed by id (update, edit, move, supersede) answer
+  not-found for an entry outside the session's workspace; a session bound to
+  no workspace (no cwd) may write only the entries it created, and a
+  `supersedes` naming an entry it may not write is refused rather than
+  skipped — retiring another session's memory needs a session bound to its
+  workspace or the CLI. A global memory
+  records the workspace it was last written from — an edit from another
+  workspace restamps it — and is labelled untrusted reference data when
+  surfaced to a different workspace; one from before origins were recorded is
+  labelled as of unknown origin.
+- The retrieval query log (`<cache>/query-log.jsonl`) is created readable by
+  the owner only, and `analyze kind=retrieval_log` shows an agent session only
+  its own workspace's queries, without the log's location or size.
+- Text and structural search never confirm a withheld value. `search_text`,
+  `find_declaration` and the `search_symbols` content fallback serve a line
+  with secret-shaped values only redacted, and only when the redacted line
+  alone supports the match — decided over the whole file, so a value that
+  spans lines (a YAML block scalar, a value on the line after its key, a list
+  under a credential key) counts: in regexp mode a redacted line is withheld, in
+  literal mode it is kept only when the literal occurs outside the
+  placeholder. Withheld rows take no result slot and do not change counts or
+  the truncation signal. `search_ast` withholds a match on a redacted line
+  before its limit and total.
+- JSON files get the credential-key redaction other config files get, and a
+  plural credential key (`api_keys:`, `secrets:`, `passwords:`) withholds the
+  list under it. Node source fragments are redacted with their whole file as
+  context.
+- File reads and the pre-reads of write and edit tools refuse FIFOs, sockets
+  and devices instead of blocking on them.
+
 When something below says "operator only" or "you opted in", it means exactly
 this: Gortex stopped enforcing at that point because you made the decision, not
 because the operation is safe. Those decisions are enumerated next so you can
@@ -133,19 +218,41 @@ presence of one:
   `Makefile`, and are yours to review. Only the repository's own config is
   read: a `core.hooksPath` set in your global or system git config is not
   consulted.
-- **Agent and editor configuration that runs commands or adds tools is not
-  writable from the agent channel:** `.claude/settings.json`,
-  `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
-  `.cursor/mcp.json`, `.cursor/hooks.json`, `.vscode/tasks.json`,
-  `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json` and
+- **Agent and editor configuration that runs commands, adds tools or
+  instructs agents is not writable from the agent channel:**
+  `.claude/settings.json`, `.claude/settings.local.json`, anything under
+  `.claude/hooks/`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json`,
+  `.cursor/environment.json`, `.cursor/cli.json`, `.vscode/tasks.json`,
+  `.vscode/mcp.json`, `.vscode/settings.json`, `.vscode/launch.json`,
+  `*.code-workspace`, `.devcontainer.json`, `.devcontainer/devcontainer.json`
+  (and `.devcontainer/<name>/devcontainer.json`), `.zed/tasks.json`,
+  `.zed/settings.json`, `.kiro/settings/mcp.json`, anything under
+  `.kiro/hooks/`, `.vibe/config.toml`, `.vibe/hooks.toml`, `opencode.json`,
+  `opencode.jsonc`, anything under `.opencode/`, `.roo/mcp.json`,
+  `.amazonq/mcp.json`, `.windsurf/hooks.json`, `.aider.conf.yml`,
+  `.github/hooks/*.json`, anything under `.idea/runConfigurations/`,
+  `.sourcekit-lsp/config.json`,
+  `.codex/config.toml`, `.gemini/settings.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
   symlinks are resolved. Agent configuration in a subdirectory with no project
   manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
-  tree, stays writable and is your responsibility to review. Other files that influence what runs remain writable and are your
-  responsibility to review like any agent-authored change: `.gortex.yaml`,
-  `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
+  tree, stays writable and is your responsibility to review. Anything under
+  `.claude/commands/`, `.claude/agents/` or `.claude/skills/`, and any
+  `buildServer.json` or file under `.bsp/`, is refused at any depth outside
+  such a fixture, example or template tree, since Claude Code and
+  sourcekit-lsp discover nested ones (for an agent, `generate_skill` stages its skill
+  in `.gortex/generated-skills/<name>/` instead, for you to review and move
+  into place). Gortex's own `.gortex.yaml` — and a bare `.gortex` or
+  `.gortex.<ext>` for any extension the config loader has accepted — is
+  refused in every directory, fixtures included: the daemon reads the
+  workspace a session is routed to from the nearest `.gortex.yaml` above the
+  client's working directory. Only `.gortex.yaml` is read as config from a
+  working directory. On Windows, a trailing dot or space and an NTFS stream
+  suffix (`::$DATA`) on these names are refused like the plain name. Other files that influence what runs remain
+  writable and are your responsibility to review like any agent-authored
+  change: `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
   `CLAUDE.md`.
 - These agent-channel checks apply to sessions that carry a working directory.
@@ -262,7 +369,10 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
 ### Process execution
 
 - Gortex executes external programs only for features you opt into:
-  - **Git**, for history-derived features (blame, churn, co-change, diff review).
+  - **Git**, while indexing (HEAD and dirty-state probes, committed content)
+    and for history-derived features (blame, churn, co-change, diff review),
+    with the repository's own configuration neutralised (see
+    [Git and repository configuration](#git-and-repository-configuration)).
   - **Language servers** (e.g. `tsserver`), for cross-file resolution and LSP
     code actions, when an LSP is configured and available.
   - **Subprocess LLM providers** and **forge tools** (`claude`, `codex`,
@@ -303,6 +413,77 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
   with `--config` are trusted as yours — pass `--config` only for a file you
   wrote.
 
+#### Git and repository configuration
+
+Gortex runs `git` inside every repository it tracks (status, diff, log, blame,
+rev-parse, worktree list, cat-file, ...), including repositories it did not
+create. Git honours the repository's own configuration (`.git/config`,
+`config.worktree` and anything they include), and some of its keys name a
+program git runs. Gortex therefore starts every git process with that
+configuration neutralised:
+
+- **On every call:** `--no-pager`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`
+  (`NUL` on Windows), `-c core.pager=cat`, `-c core.editor=:`,
+  `-c sequence.editor=:`, `-c log.showSignature=false`, `-c credential.helper=`,
+  `-c protocol.allow=never`, `-c diff.submodule=short`,
+  `-c status.submoduleSummary=false`, `-c submodule.recurse=false`, and the
+  environment `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=` (no transport at all),
+  `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_PAGER=cat`,
+  `GIT_EDITOR=:`, `GIT_SEQUENCE_EDITOR=:`. Gortex never fetches: in a partial
+  clone, a blame or history read that needs an object that is not present
+  fails instead of downloading it, so a repository-chosen transport, ssh
+  command, upload-pack or credential helper is never started. (`rev-parse`
+  keeps your `core.hooksPath`, so `gortex githook install` still finds your hooks
+  directory; it runs no hooks.)
+- **On diff, log, show and blame:** `--no-ext-diff --no-textconv` (blame:
+  `--no-textconv`), so `diff.external`, `diff.<driver>.command` and
+  `diff.<driver>.textconv` never run.
+- **Per repository**, before any command that can hash working-tree content
+  or write the index: Gortex lists the visible config (`git config --list`,
+  which runs nothing), disables every config-defined hook
+  (`hook.<name>.enabled=false`), and replaces each `filter.<driver>.clean`,
+  `.smudge` and `.process` that comes from repository config with your own
+  value for that key from your global or system config, or with an empty
+  command (and `filter.<driver>.required=false`) when you have none. A driver
+  with an empty name (`[filter ""]`, `[hook ""]`) is covered too. Filters
+  defined only in your global or system config, and the commands
+  `git lfs install` writes, are left alone, so LFS checkouts keep accurate
+  dirty detection — unless repository config defines git-lfs extensions
+  (`lfs.extension.<name>.clean` / `.smudge`), which git-lfs runs from inside
+  its filter: then no git-lfs filter runs in that repository at all. A driver
+  name that cannot be expressed as a `-c` key makes Gortex refuse to run git
+  in that repository.
+- **Submodules:** when git checks a populated submodule for local changes it
+  runs itself inside the submodule, reading the submodule's own config. That
+  child inherits every override above, and before a command that can descend
+  into submodules (status, worktree diffs) Gortex also lists the config of
+  every populated submodule, nested ones included, and adds the overrides
+  their filter and hook drivers need. A submodule is read the way git's own
+  child reads it (`--git-dir=.git` in its directory), so a symbolic-link
+  `.git` or a submodule that fails git's ownership check is covered. Git
+  still produces the output, so submodule state is reported exactly as plain
+  git reports it.
+
+System git config is still read: it is administrator-owned, and it is where Git
+for Windows installs the LFS filter. Your global config is still read too, so
+your identity and filters keep working.
+
+Residual risk and visible effects:
+
+- If a repository and one of its submodules both name the same filter driver
+  and only one of them needs it overridden, a single value applies to both:
+  the repository's own kept value when it has one, otherwise the user's value
+  or an empty filter. When either defines git-lfs extensions, no git-lfs
+  filter runs in either.
+- Submodules nested more than 16 levels deep make Gortex refuse to run git
+  in that repository.
+- A repository-local filter that is not git-lfs (`git-crypt`, `nbstripout`,
+  ...) is not run by Gortex's git calls, so a file whose stat data is stale may
+  be reported as modified until your own git refreshes the index.
+- In a partial clone, history-derived features (blame, churn, co-change) cover
+  only the objects present locally; Gortex logs this once per repository the
+  first time a history read fails for want of a promised object.
+
 #### Language servers and repository build code
 
 When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
@@ -320,6 +501,23 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
 `semantic.enabled: false` in your config turns semantic enrichment off, and
 `gortex mcp --no-semantic` does the same for the embedded server.
 
+One case is refused by default: `sourcekit-lsp` launches the command a
+repository's Build Server Protocol config (`buildServer.json`, or any file in
+`.bsp/`) names, so Gortex does not start it beside such a config at a workspace
+root, and does not open a Swift file under a directory that has one, unless
+`GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
+(environment only; no config file can set it). Swift enrichment for that
+workspace, or that subtree, is reported as skipped. See
+[docs/lsp.md](docs/lsp.md).
+
+Other Swift build code is not gated, on the same terms as MSBuild or Gradle
+above: on Linux, `sourcekit-lsp` builds a `Package.swift` manifest without a
+sandbox when a Swift file under it is opened, which runs that manifest's code,
+and a repository's `.sourcekit-lsp/config.json` can change the server's
+initialization options. Agent sessions cannot write `buildServer.json` or
+`.bsp/` outside fixture trees, nor `.sourcekit-lsp/config.json` at a project
+root (see the agent configuration list above).
+
 ### Secrets in served content
 
 - **What is withheld.** The tools that serve file content to an agent —
@@ -334,8 +532,9 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   passwords, a Kubernetes Secret's data, and values on the lines after a
   credential key are replaced with `«redacted»`; references (`${VAR}`,
   `{{ … }}`), settings (`enabled`, `include`), paths and identifiers under such
-  keys stay readable. From every other file, only high-precision credential
-  shapes are withheld: private-key blocks, AWS access-key ids (not AWS's
+  keys stay readable. From every other file (Markdown, plain text, source),
+  URL userinfo passwords (`scheme://user:pass@host`) and high-precision
+  credential shapes are withheld: private-key blocks, AWS access-key ids (not AWS's
   `…EXAMPLE` documentation ids), GitHub, GitLab, Slack, Stripe live, npm,
   SendGrid and OpenAI / Anthropic `sk-` keys. JWTs, Bearer / Basic header
   values and Google API keys are withheld from config files and review
@@ -351,6 +550,35 @@ all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   same redactor before any request is sent. `review.post.allow_public` is read
   only from your operator config (`~/.gortex/config.yaml`, the platform
   `.gortex.yaml` or `--config`).
+
+### Repository-controlled text in agent guidance
+
+Repository, directory, workspace and project names, file paths, and symbol ids
+and signatures are chosen by whoever authored the repository, and Gortex
+formats them into text an agent is told to follow: the initialize
+instructions, hook deny reasons and context, and localization completion text.
+Before they are formatted in, each is rendered as one bounded line: control
+and Unicode bidi / format characters are dropped, whitespace and newlines
+collapse to single spaces, backticks become a modifier apostrophe so the text
+cannot open a code span, and the length is capped with an ellipsis. Machine
+fields (JSON ids, the symbols a localization gate compares) keep their exact
+spelling. A `workspace:` or `project:` name in a repository's `.gortex.yaml`
+may use Unicode letters and digits, spaces, `.`, `_` and `-` (up to 64
+characters, no leading or trailing space); anything else is ignored with one
+warning and the default name applies. A repository's own name is honoured only
+if no other tracked repository already uses it (its own default name outranks
+an earlier repo-local claim, and a repo whose name changes is re-stamped);
+otherwise the repository gets its default name, so only operator config (global
+config `repos` entries) can place two repositories in one workspace. A
+repository's own `cross_workspace_deps` are ignored for the same reason, and
+remote routing follows only the workspace an operator assigned the repository
+in the global config, never a repo-local grant or its raw config text.
+Suggested shell commands built from repository paths quote every argument and
+are not produced at all when a path contains control characters. Compact
+(one-line-per-item) tool results escape control and bidi characters for every
+tool and newlines in the node, subgraph, test-target and guard formatters; the
+remaining compact formatters still print a newline inside a name as a newline
+(documented follow-up).
 
 ### Data at rest
 

@@ -279,6 +279,14 @@ func (cm *ConfigManager) readWorkspaceConfig(repoPrefix, repoPath string) (*Conf
 			zap.Strings("keys", unknown))
 	}
 
+	sanitizeRepoSlugs(cfg, configPath, cm.logger)
+	if len(cfg.CrossWorkspaceDeps) > 0 {
+		if slugWarned.First(configPath + "\x00cross_workspace_deps") {
+			cm.logger.Warn("ignoring cross_workspace_deps in a repository's own config; declare them on the repo's entry in the global config (cross_workspace_deps under repos) instead",
+				zap.String("path", configPath))
+		}
+		cfg.CrossWorkspaceDeps = nil
+	}
 	return cfg, true
 }
 
@@ -495,33 +503,30 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 			drop("embedding.provider/api_url/api_model", LocalProvidersOptInEnv)
 		}
 	}
-	// Tool policy: a repository may choose its preset / mode / allow list
-	// (in defer mode they only change which tools are published eagerly;
-	// deferred tools stay discoverable) and may add deny entries. It cannot
-	// drop or override an operator deny, cannot loosen an operator policy
-	// that hard-blocks tools (hide mode or a hide-by-default preset), and
-	// the operator's pin (Explicit) is kept.
+	// Tool policy from a repository may only add deny entries or narrow
+	// the surface. A restrictive preset (readonly / edit / nav /
+	// localization) or hide mode is honoured over an operator policy that
+	// does not hard-block tools itself, since every tool it leaves out was
+	// reachable before. Anything that would widen the surface — another
+	// preset, defer mode over a hiding policy, allow entries — keeps the
+	// operator's values (or the defaults); a repository that wants a wider
+	// surface for its own agents sets GORTEX_TOOLS / --tools in the MCP
+	// client config. An operator deny is never dropped, and only the
+	// operator can pin the policy (Explicit).
 	op := base.MCP.Tools
 	tools := c.MCP.Tools
-	if operatorToolPolicyHides(op) {
-		if tools.Preset != op.Preset || tools.Mode != op.Mode || !reflect.DeepEqual(tools.Allow, op.Allow) {
-			operatorOnly("mcp.tools preset/mode/allow (the operator's policy hard-blocks tools)")
-		}
-		tools.Preset, tools.Mode, tools.Allow = op.Preset, op.Mode, op.Allow
+	preset, mode, widened := narrowedToolPolicy(op, tools)
+	if widened || !slices.Equal(tools.Allow, op.Allow) {
+		dropped = append(dropped, "mcp.tools preset/mode/allow that widen the tool surface (a repository may only add deny entries or narrow it; "+
+			"widen it with GORTEX_TOOLS or --tools in the MCP client config)")
 	}
+	tools.Preset, tools.Mode, tools.Allow = preset, mode, op.Allow
 	deny := unionStrings(op.Deny, tools.Deny)
 	if len(deny) != len(tools.Deny) {
 		operatorOnly("removal of operator mcp.tools.deny entries")
 	}
 	tools.Deny = deny
-	var allow []string
-	for _, name := range tools.Allow {
-		if !slices.Contains(op.Deny, name) {
-			allow = append(allow, name)
-		}
-	}
-	tools.Allow = allow
-	tools.Explicit = op.Explicit || tools.Explicit
+	tools.Explicit = op.Explicit
 	c.MCP.Tools = tools
 	// A repository may turn semantic enrichment off, not on.
 	if c.Semantic.Enabled && !base.Semantic.Enabled {
@@ -546,16 +551,42 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 	return dropped
 }
 
-// operatorToolPolicyHides reports an operator tool policy that hard-blocks
-// the tools it leaves out: hide mode, or a preset that defaults to hide.
-func operatorToolPolicyHides(t MCPToolsConfig) bool {
-	if strings.EqualFold(strings.TrimSpace(t.Mode), "hide") {
-		return true
+// narrowingToolPresets hard-block every tool outside a fixed set.
+var narrowingToolPresets = map[string]bool{"readonly": true, "edit": true, "nav": true, "localization": true}
+
+// narrowedToolPolicy returns the preset and mode a repository's mcp.tools
+// leaves in force over the operator's, and whether the repository asked for
+// something that would widen the surface. Over an operator policy that does
+// not hard-block tools (the default defer mode), a narrowing preset is taken
+// in hide mode — the mode a repository leaves at the operator's value counts
+// as unset, so an explicit defer equal to it cannot be told apart and is
+// read as unset too — and hide mode alone is taken over the operator preset.
+// Over a hard-blocking operator policy nothing the repository sets is
+// narrower in a way this layer can verify, so the operator's preset and mode
+// stay.
+func narrowedToolPolicy(op, repo MCPToolsConfig) (preset, mode string, widened bool) {
+	preset, mode = op.Preset, op.Mode
+	norm := func(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+	presetChanged, modeChanged := norm(repo.Preset) != norm(op.Preset), norm(repo.Mode) != norm(op.Mode)
+	if !presetChanged && !modeChanged {
+		return preset, mode, false
 	}
-	// The compiled default mode is defer, so an unset mode cannot be told
-	// from an explicit one here: a hide-by-default preset counts as hiding.
-	switch strings.ToLower(strings.TrimSpace(t.Preset)) {
-	case "readonly", "edit", "nav", "compact", "facade", "facade-v1", "agent-v2":
+	opHides := norm(op.Mode) == "hide" || narrowingToolPresets[norm(op.Preset)] || isCompactToolPreset(norm(op.Preset))
+	if opHides {
+		return preset, mode, true
+	}
+	switch {
+	case presetChanged && narrowingToolPresets[norm(repo.Preset)] && (!modeChanged || norm(repo.Mode) == "hide"):
+		return repo.Preset, "hide", false
+	case !presetChanged && norm(repo.Mode) == "hide":
+		return preset, "hide", false
+	}
+	return preset, mode, true
+}
+
+func isCompactToolPreset(p string) bool {
+	switch p {
+	case "compact", "facade", "facade-v1", "agent-v2":
 		return true
 	}
 	return false
@@ -657,6 +688,33 @@ func (cm *ConfigManager) GetRepoConfig(repoPrefix string) *Config {
 	return cm.repoConfig(repoPrefix, ws, repoPath, nil)
 }
 
+// RepoToolsConfig returns the tool policy a repository's own .gortex.yaml
+// leaves in force for sessions working in it — its deny entries and any
+// narrowing, gated like every repository-local key against the compiled
+// defaults — and rev, the workspace config it came from (nil when the
+// repository has none). rev changes whenever the repository's config is
+// reloaded, so callers may cache on it. It skips the exclude layering
+// GetRepoConfig does.
+// RepoConfigRevision returns the workspace config RepoToolsConfig would read
+// for repoPrefix (nil when there is none), for cache validation.
+func (cm *ConfigManager) RepoConfigRevision(repoPrefix string) *Config {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.workspace[repoPrefix]
+}
+
+func (cm *ConfigManager) RepoToolsConfig(repoPrefix string) (MCPToolsConfig, *Config) {
+	cm.mu.RLock()
+	ws, repoPath := cm.workspace[repoPrefix], cm.workspacePaths[repoPrefix]
+	cm.mu.RUnlock()
+	if ws == nil {
+		return MCPToolsConfig{}, nil
+	}
+	dup := *ws
+	stripRepoLocalExecutionConfig(&dup, nil, repoPath)
+	return dup.MCP.Tools, ws
+}
+
 func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath string, lookup RepoPathLookup) *Config {
 	var out *Config
 	if ws != nil {
@@ -671,6 +729,18 @@ func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath stri
 	out.Watch.Exclude = effective
 	out.Index.Include = out.Include
 	out.Watch.Include = out.Include
+	// Cross-workspace dependencies are operator-only: take them from the
+	// repo's global-config entry, never from its own .gortex.yaml.
+	out.CrossWorkspaceDeps = nil
+	depLookup := lookup
+	if depLookup == nil {
+		depLookup = cm.RepoPathLookup()
+	}
+	if repoPath != "" {
+		if e := depLookup(repoPath); e != nil && len(e.CrossWorkspaceDeps) > 0 {
+			out.CrossWorkspaceDeps = append([]CrossWorkspaceDep(nil), e.CrossWorkspaceDeps...)
+		}
+	}
 	// Plumb semantic.skip_embed through to the indexer's config so the
 	// embedder can filter without a new setter. Workspace > compiled
 	// defaults.

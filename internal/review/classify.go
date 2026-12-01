@@ -8,6 +8,7 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // Change classes — the coarse intent of a single changed symbol. The packaged
@@ -203,7 +204,19 @@ func VerificationCommand(testTargets []string, lang string) string {
 		if len(testTargets) == 0 {
 			return "pytest"
 		}
-		return "pytest " + strings.Join(uniqueSorted(testTargets), " ")
+		targets := uniqueSorted(testTargets)
+		rooted := make([]string, len(targets))
+		for i, t := range targets {
+			// A leading dash must not read as an option.
+			rooted[i] = t
+			if strings.HasPrefix(t, "-") {
+				rooted[i] = "./" + t
+			}
+		}
+		if words, ok := textsafe.ShellWords(rooted...); ok {
+			return "pytest " + words
+		}
+		return "pytest"
 	case "javascript", "typescript":
 		return "npm test"
 	case "rust":
@@ -247,7 +260,12 @@ func goVerificationCommand(testTargets []string) string {
 		pkgs = append(pkgs, "./"+d+"/...")
 	}
 	sort.Strings(pkgs)
-	return "go test " + strings.Join(pkgs, " ")
+	words, ok := textsafe.ShellWords(pkgs...)
+	if !ok {
+		// A path with control characters is never put into a command.
+		return "go test ./..."
+	}
+	return "go test " + words
 }
 
 // detectLang resolves the toolchain for the verification command: an explicit

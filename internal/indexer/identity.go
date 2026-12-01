@@ -1,14 +1,14 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/zzet/gortex/internal/config"
-	"github.com/zzet/gortex/internal/platform"
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // RepoIdentity holds the canonical identity of a repository.
@@ -52,8 +52,10 @@ func DetectIdentity(repoPath string) (*RepoIdentity, error) {
 
 // gitRemoteOrigin runs `git -C <path> remote get-url origin` and returns the URL.
 func gitRemoteOrigin(repoPath string) (string, error) {
-	cmd := exec.Command("git", "-C", repoPath, "remote", "get-url", "origin")
-	platform.ConfigureBackgroundCommand(cmd)
+	cmd, err := gitcmd.Command(context.Background(), repoPath, "remote", "get-url", "origin")
+	if err != nil {
+		return "", err
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

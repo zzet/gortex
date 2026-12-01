@@ -993,11 +993,11 @@ func compactNodes(nodes []*graph.Node) string {
 		if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
 			continue
 		}
-		fmt.Fprintf(&b, "%s %s %s:%d", n.Kind, qualifiedName(n), n.FilePath, n.StartLine)
+		fmt.Fprintf(&b, "%s %s %s:%d", n.Kind, compactField(qualifiedName(n)), compactField(n.FilePath), n.StartLine)
 		// Append the enclosing owner when the node is declared inside
 		// one -- a method on a type, a field of a struct, a closure.
 		if _, ename := graph.EnclosingFromID(n.ID, n.Kind); ename != "" {
-			fmt.Fprintf(&b, " (in %s)", ename)
+			fmt.Fprintf(&b, " (in %s)", compactField(ename))
 		}
 		b.WriteByte('\n')
 	}
@@ -1102,7 +1102,7 @@ func compactSubGraph(sg *query.SubGraph) string {
 		if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
 			continue
 		}
-		fmt.Fprintf(&b, "%s %s %s:%d\n", n.Kind, qualifiedName(n), n.FilePath, n.StartLine)
+		fmt.Fprintf(&b, "%s %s %s:%d\n", n.Kind, compactField(qualifiedName(n)), compactField(n.FilePath), n.StartLine)
 	}
 	if sg.Truncated {
 		fmt.Fprintf(&b, "... truncated (%d total)\n", sg.TotalNodes)

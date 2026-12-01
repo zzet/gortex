@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/persistence"
 )
@@ -187,7 +188,9 @@ func (nm *notesManager) Query(f NoteQueryFilter) []persistence.NoteEntry {
 	tagNeedle := strings.ToLower(f.Tag)
 
 	for _, e := range nm.store.Entries {
-		if f.SessionID != "" && e.SessionID != f.SessionID {
+		// Rows show a digest of the session id (it can be a bearer token),
+		// so a filter accepts either spelling.
+		if f.SessionID != "" && e.SessionID != f.SessionID && daemon.StatusSessionID(e.SessionID) != f.SessionID {
 			continue
 		}
 		if f.WorkspaceID != "" && e.WorkspaceID != f.WorkspaceID {

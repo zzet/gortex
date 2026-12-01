@@ -113,6 +113,11 @@ type Options struct {
 	// is written. The MCP tool uses it to apply its per-file write
 	// confinement beneath OutputDir.
 	GuardWrite func(absPath string) error
+	// ResolveWrite, when set, is called right before each file is written
+	// and returns the path to write it to (or a refusal). The MCP tool uses
+	// it to re-check the target at the write, on its symlink-resolved
+	// parent, and to write to that resolved path.
+	ResolveWrite func(absPath string) (string, error)
 	// GeneratedAt is the timestamp stamped into the page front-matter.
 	// Captured once so a single generation is internally consistent and
 	// so callers/tests can pin it for reproducible output. Defaults to

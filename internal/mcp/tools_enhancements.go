@@ -404,7 +404,7 @@ func (s *Server) handleCheckGuards(ctx context.Context, req mcp.CallToolRequest)
 	if isCompact(req) {
 		var b strings.Builder
 		for _, v := range violations {
-			fmt.Fprintf(&b, "%s %s %s\n", v.Kind, v.RuleName, v.Description)
+			fmt.Fprintf(&b, "%s %s %s\n", compactField(string(v.Kind)), compactField(v.RuleName), compactField(v.Description))
 		}
 		if len(violations) == 0 {
 			b.WriteString("no guard rule violations\n")

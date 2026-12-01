@@ -3,7 +3,6 @@ package mcp
 import (
 	"errors"
 	"io"
-	"os"
 
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -41,7 +40,7 @@ func utf16DecodedOmission() map[string]any {
 // a bounded prefix read, enough for the BOM and the NUL-parity sniff. Used by
 // handlers whose read helper hides the raw bytes.
 func fileLooksUTF16(absPath string) bool {
-	f, err := os.Open(absPath)
+	f, err := openRegularFile(absPath)
 	if err != nil {
 		return false
 	}
