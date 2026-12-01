@@ -62,9 +62,12 @@ func TestRetrievalLogScopedToSessionWorkspace(t *testing.T) {
 	agent := analyze(workspaceBoundContext(s, "sess-b", "ws-b"))
 	require.Equal(t, 1, total(agent), "an agent session sees only its workspace's queries")
 	require.NotContains(t, resultTextOf(agent), "secret plan of a")
+	require.NotContains(t, agent, "log_path", "the machine-wide log location is the operator's")
+	require.EqualValues(t, 1, agent["scanned"], "an agent sees only its own records' line count")
 
 	operator := analyze(WithOperatorRole(workspaceBoundContext(s, "sess-cli", "ws-b")))
 	require.Equal(t, 2, total(operator), "the operator channel sees every query")
+	require.Contains(t, operator, "log_path")
 }
 
 func resultTextOf(v map[string]any) string {

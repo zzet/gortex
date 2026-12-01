@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
@@ -53,14 +52,23 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 
 	records, scanned, readErr := readQueryLogTail(path, limit)
 	records = s.retrievalLogVisible(ctx, records)
+	// The log is machine-wide: its location and line count are the
+	// operator's; an agent session sees only its own records' figures.
+	operator := IsOperatorRole(ctx)
+	if !operator {
+		scanned = len(records)
+	}
 	if readErr != nil && len(records) == 0 {
 		// No log yet is the common cold-start case, not an error.
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
-			"enabled":  true,
-			"log_path": path,
-			"total":    0,
-			"message":  "no query log records yet",
-		})
+		resp := map[string]any{
+			"enabled": true,
+			"total":   0,
+			"message": "no query log records yet",
+		}
+		if operator {
+			resp["log_path"] = path
+		}
+		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
 	// Per-tool aggregation.
@@ -192,6 +200,9 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 		"by_tool":                toolRows,
 		"zero_result_questions":  zeroRows,
 	}
+	if !operator {
+		delete(out, "log_path")
+	}
 	if includeRecent {
 		n := len(filtered)
 		start := n - 50
@@ -244,7 +255,7 @@ type zeroQ struct {
 // `limit` parsed records (in chronological order) plus the total number
 // of lines scanned. Malformed lines are skipped.
 func readQueryLogTail(path string, limit int) ([]queryLogRecord, int, error) {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return nil, 0, err
 	}
