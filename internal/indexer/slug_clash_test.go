@@ -106,3 +106,58 @@ func pinRepoYAMLSlugs(gc *config.GlobalConfig) {
 		}
 	}
 }
+
+// TestSharedRepoLocalNameIsGrandfathered: repos that already share a repo-local
+// name keep co-locating after the one-time migration pins it as operator
+// config; a repo tracked afterwards cannot join the name.
+func TestSharedRepoLocalNameIsGrandfathered(t *testing.T) {
+	a, b, c := t.TempDir(), t.TempDir(), t.TempDir()
+	yaml := "workspace: team\nproject: pteam\n"
+	for _, d := range []string{a, b} {
+		if err := os.WriteFile(filepath.Join(d, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: repo-a\n  - path: %q\n    name: repo-b\n", a, b)
+	if err := os.WriteFile(gp, []byte(global), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := config.PinSharedRepoLocalSlugs(cm.Global(), nil)
+	if len(pinned) != 4 {
+		t.Fatalf("both repos must be pinned for workspace and project: %v", pinned)
+	}
+	if again := config.PinSharedRepoLocalSlugs(cm.Global(), nil); len(again) != 0 {
+		t.Errorf("migration must be idempotent: %v", again)
+	}
+	reloaded, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Global().RepoSlugPinningMigrated || len(reloaded.Global().Repos) != 2 || reloaded.Global().Repos[0].Workspace != "team" || reloaded.Global().Repos[1].Project != "pteam" {
+		t.Fatalf("pins and marker must persist without dropping entries: %+v", reloaded.Global())
+	}
+	// A third repo claiming the same name later gets its default name.
+	if err := os.WriteFile(filepath.Join(c, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mi := &MultiIndexer{configMgr: reloaded, repos: map[string]*RepoMetadata{
+		"repo-a": {RepoPrefix: "repo-a", RootPath: a}, "repo-b": {RepoPrefix: "repo-b", RootPath: b},
+	}}
+	for p, d := range map[string]string{"repo-a": a, "repo-b": b} {
+		reloaded.LoadWorkspaceConfig(p, d)
+	}
+	got := mi.liveRepoSlugs()
+	if got["repo-a"].ws != "team" || got["repo-b"].ws != "team" {
+		t.Errorf("existing repos must stay paired: %+v", got)
+	}
+	reloaded.LoadWorkspaceConfig("repo-c", c)
+	ws, proj := mi.resolveRepoSlugs(nil, reloaded.GetRepoConfig("repo-c"), "repo-c", c)
+	if ws != "repo-c" || proj != "repo-c" {
+		t.Errorf("a repo tracked after the migration must not join: ws=%q proj=%q", ws, proj)
+	}
+}

@@ -79,6 +79,16 @@ runs one linked job at a time instead. See
   (`.claude/settings.json`, `.mcp.json`, `.vscode/tasks.json`, …) are refused
   with a message asking the agent to hand the change to you. See
   [SECURITY.md](../SECURITY.md#file-system-access).
+- **A repository's own workspace / project name can no longer join one another
+  repository already uses.** Repositories that already share a `workspace:` or
+  `project:` name from their own `.gortex.yaml` are grandfathered on the first
+  start: the daemon writes that name into each repo's entry in
+  `~/.gortex/config.yaml`, logs one line listing what it pinned, and records
+  `repo_slug_pinning_migrated: true`; they keep pairing as before. Repos tracked
+  afterwards get their own default name unless you assign the shared one in your
+  config (`workspace:` on the `repos` entry). A slug in a repo's `.gortex.yaml`
+  must also match `^[A-Za-z0-9._-]{1,64}$`. See
+  [multi-repo](multi-repo.md#workspace-boundary).
 - **Config files are re-extracted once.** Credential values are now redacted
   from the signatures stored for config-file symbols. YAML, TOML, JSON, HCL,
   properties, INI and dotenv files carry a new extractor version, so the first

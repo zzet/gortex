@@ -113,6 +113,10 @@ type GlobalConfig struct {
 	// Agents carries policy for the agent files Gortex generates.
 	Agents AgentsConfig `mapstructure:"agents" yaml:"agents,omitempty"`
 
+	// RepoSlugPinningMigrated records that the one-time pass pinning names
+	// repositories already shared through their own .gortex.yaml has run.
+	RepoSlugPinningMigrated bool `mapstructure:"repo_slug_pinning_migrated" yaml:"repo_slug_pinning_migrated,omitempty"`
+
 	// configPath stores the file path used for Save(). Set by LoadGlobal or SetConfigPath.
 	configPath string `yaml:"-"`
 	// repoRevision invalidates ConfigManager's root lookup after list edits.

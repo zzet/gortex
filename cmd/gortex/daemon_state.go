@@ -596,6 +596,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// BEFORE the warmup loop registers them. Two spellings of one directory
 	// would otherwise both reach the indexer and flip the daemon into
 	// multi-repo mode, desyncing the unprefixed graph (#270).
+	// One-time: keep repos that already share a repo-local workspace/project
+	// name co-located by pinning it as an operator assignment.
+	config.PinSharedRepoLocalSlugs(state.configManager.Global(), logger)
+
 	finishHeal := startWarmupStep(logger, "heal_duplicate_repos")
 	removedDuplicates := healDuplicateRepos(state.configManager.Global(), logger)
 	finishHeal(zap.Int("removed", removedDuplicates))
