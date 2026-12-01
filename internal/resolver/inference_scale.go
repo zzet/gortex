@@ -146,10 +146,44 @@ func interfaceMethodNames(meta map[string]any) []string {
 	return out
 }
 
+// declaredImplementationLanguages are the languages in which a type implements
+// an interface (trait, protocol) only by declaring it. Having the interface's
+// method names does not make a type an implementation there, so the method-set
+// guess does not run for them: on C# repositories indexed with the compiler,
+// 97% of the type-interface pairs it guessed were wrong, and each wrong pair
+// also produced wrong "overrides" links. Declared relationships come from the
+// extractors and from semantic providers. Go, where a type satisfies any
+// interface whose methods it has, keeps the guess, as do TypeScript and Python,
+// whose interfaces and protocols are matched by shape.
+var declaredImplementationLanguages = map[string]bool{
+	"actionscript": true,
+	"apex":         true,
+	"csharp":       true,
+	"dart":         true,
+	"fsharp":       true,
+	"java":         true,
+	"kotlin":       true,
+	"mql":          true,
+	"objc":         true,
+	"pascal":       true,
+	"php":          true,
+	"rust":         true,
+	"scala":        true,
+	"solidity":     true,
+	"swift":        true,
+	"vbnet":        true,
+}
+
+// implementsByMethodSet reports whether a type or interface of this language
+// takes part in the method-set guess.
+func implementsByMethodSet(node *graph.Node) bool {
+	return node != nil && !declaredImplementationLanguages[node.Language]
+}
+
 func collectImplementationInterfaces(store graph.Store, repos []string) map[string][]implementationInterface {
 	byRepo := make(map[string][]implementationInterface)
 	for node := range graph.NodesInScopeSeq(store, repos, nil, graph.KindInterface) {
-		if node == nil {
+		if !implementsByMethodSet(node) {
 			continue
 		}
 		methods := interfaceMethodNames(node.Meta)
@@ -176,7 +210,7 @@ func collectImplementationTypes(store graph.Store, repos []string, ifacesByRepo 
 		if owner.Kind != graph.KindType && owner.Kind != graph.KindInterface {
 			continue
 		}
-		if len(ifacesByRepo[owner.RepoPrefix]) == 0 {
+		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !implementsByMethodSet(owner) {
 			continue
 		}
 		types := byRepo[owner.RepoPrefix]
@@ -218,7 +252,7 @@ func collectImplementationTypesProjected(
 		if owner == nil || (owner.Kind != graph.KindType && owner.Kind != graph.KindInterface) {
 			continue
 		}
-		if len(ifacesByRepo[owner.RepoPrefix]) == 0 {
+		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !implementsByMethodSet(owner) {
 			continue
 		}
 		types := byRepo[owner.RepoPrefix]
