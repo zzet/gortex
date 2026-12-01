@@ -232,3 +232,24 @@ func TestLooksLikeServiceAccountJSON(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigLeafKeepsStructureUnderCredentialKeys: an object or a list of
+// objects under a credential key is structure (a JSON Schema / OpenAPI
+// property definition), not a credential; scalars, scalar lists and a value
+// on the next line stay withheld.
+func TestConfigLeafKeepsStructureUnderCredentialKeys(t *testing.T) {
+	schema := "{\n  \"properties\": {\n    \"password\": {\"type\": \"string\", \"minLength\": 8},\n    \"token\": {\n      \"type\": \"string\"\n    },\n    \"api_keys\": [{\"name\": \"x\"}],\n    \"secrets\": [\"ScalarListSecret1\"]\n  }\n}\n"
+	out, _ := ConfigLeaf("openapi.json", schema)
+	for _, kept := range []string{`"password": {"type": "string", "minLength": 8}`, `"type": "string"`, `"api_keys": [{"name": "x"}]`} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("structure under a credential key was withheld: want %q in\n%s", kept, out)
+		}
+	}
+	if strings.Contains(out, "ScalarListSecret1") {
+		t.Errorf("a scalar list under a credential key was served:\n%s", out)
+	}
+	conf := "{\n  \"client_secret\":\n    \"JsonNextLineSecret77\",\n  \"name\": \"x\"\n}\n"
+	if out, _ := ConfigLeaf("conf.json", conf); strings.Contains(out, "JsonNextLineSecret77") {
+		t.Errorf("a next-line value under a credential key was served:\n%s", out)
+	}
+}

@@ -342,6 +342,19 @@ func redact(body string, code, env bool) (string, int) {
 // redactAssignments redacts the value of every credential-named assignment. A
 // candidate whose key is not a credential is searched again inside its value,
 // so a connection string such as `STORAGE=…;AccountKey=…` is still found.
+// structuredValue reports an unquoted value that opens an object or a list of
+// objects.
+func structuredValue(value string) bool {
+	v := strings.TrimSpace(value)
+	if strings.HasPrefix(v, "{") {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(v, "["); ok {
+		return strings.HasPrefix(strings.TrimSpace(rest), "{")
+	}
+	return false
+}
+
 func redactAssignments(body string, code, env bool, depth int) (string, int) {
 	re := assignPattern
 	if code {
@@ -377,6 +390,19 @@ func redactAssignments(body string, code, env bool, depth int) (string, int) {
 		}
 		value := m[start:end]
 		if value == "" {
+			return m
+		}
+		// An object, or a list of objects, under a credential key is
+		// structure — a JSON Schema / OpenAPI property definition such as
+		// "password": {"type": "string"} — not a credential: its own
+		// entries are checked instead of withholding it whole. Scalars and
+		// scalar lists stay withheld.
+		if !quoted && structuredValue(value) {
+			if depth < 3 {
+				inner, n := redactAssignments(value, code, env, depth+1)
+				hits += n
+				return m[:start] + inner + m[end:]
+			}
 			return m
 		}
 		if !KeyIsCredential(key) {

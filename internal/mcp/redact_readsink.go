@@ -132,8 +132,9 @@ const nodeFileRedactionCacheMax = 256
 // read for this, once per change (cached by size and modification time), so
 // source-code reads are unaffected.
 func (s *Server) redactNodeFileContext(n *graph.Node, content string) (string, bool) {
-	if content == "" || n.FilePath == "" || !(review.IsConfigLeafLanguage(n.Language) || review.IsConfigLeafPath(n.FilePath) ||
-		strings.EqualFold(filepath.Ext(n.FilePath), ".json")) {
+	configFile := review.IsConfigLeafLanguage(n.Language) || review.IsConfigLeafPath(n.FilePath) ||
+		strings.EqualFold(filepath.Ext(n.FilePath), ".json")
+	if content == "" || n.FilePath == "" || !configFile {
 		return content, false
 	}
 	ctx := context.Background()
