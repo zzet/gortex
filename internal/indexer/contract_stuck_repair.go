@@ -698,7 +698,7 @@ func (r *ContractStuckRepair) driftedRow(ctx context.Context, store *store_sqlit
 		return false
 	}
 	rel := strings.TrimPrefix(path, repo+"/")
-	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	raw, err := readFileWithinRoot(root, filepath.Join(root, filepath.FromSlash(rel)))
 	if err != nil {
 		return false
 	}

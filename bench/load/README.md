@@ -254,6 +254,37 @@ probes and immediate same-editing-session file/source readbacks. Session setup
 is outside the edit window. Future arrivals do not wait for earlier ACKs or
 probe replies. Canceled/unstarted edits remain in the offered denominator.
 
+On a linked checkout the full ACK returns before the checkout's queued
+publication (`reindex_pending: true`, `graph_status: pending`), and until the
+checkout's route republishes a cwd-bound graph read on the same session is
+answered from the labelled read-only base fallback. An immediate graph
+readback (`source`, `old_source_absent`, `summary`, `search_visible`, `text`)
+is therefore **pending**, not incorrect, when all of these hold: the edit's
+route is the run's own admitted linked checkout; its ACK is applied,
+committed, carries the step's `mutation_id`, reports `reindex_pending: true`
+and `graph_status: pending`, names that checkout in its `freshness` view and is
+not replayed; the reply's `_meta.freshness` rider requests that checkout's own
+view (`worktree:<checkout_id>`), answers from another view with `exact: false`
+and gives `fallback_reason` `view_building` or `discovery_pending`; and the
+kind's oracle did not accept the reply. A pending row keeps `correct: false`
+with `pending: true` and `pending_reason`, and adds no record error. LOAD
+re-issues the identical request on the same session every 25 ms. The first
+reply whose rider is exact for the requested view is scored by the kind's
+oracle and recorded as a second row of the same kind with `reread: true`; a
+wrong exact answer is the record error `<kind> readback incorrect after view
+published`. A reply that names another view or reason, or carries no rider,
+is the record error `<kind> readback left the pending contract`. A view that
+never publishes before the edit's deadline makes the record a
+`product_deadline` with `deadline_reason: immediate_readbacks_outstanding`.
+Each re-read is an ordinary spool call with its own rows; pending re-reads are
+not folded, so every call keeps its wire interval. The record's
+`readback_pending.<kind>` gives `pending_reason`, `first_pending_ms` and
+`first_exact_ms` (edit send to the first pending and the first exact reply),
+`rereads` and `first_exact_correct`. A `file` or `source_file_after_move`
+readback is served from disk and is never pending. A primary edit, a wrong
+answer claimed exact, a fallback for `route_moved` or any other reason, and an
+ACK that waited for its publication all stay incorrect.
+
 `--edit-consumer-probes` adds opt-in dry-run rename, signature verification,
 dead-code and unstaged-change probes. It requires one primary Go
 `add_intrafile_call` / `edit.file` fixture with an unexported callee and an
@@ -444,11 +475,24 @@ checkouts require their own exact public view admission even though their
 repository prefix is shared. Linked edit records retain that admitted checkout
 ID; a missing or different receipt checkout ID cannot supply terminal graph
 or accounting evidence. Each route restores its admitted original bytes
-through its own editor and transaction after mutation outcomes settle. The
-source repositories stay read-only. Route steps preserve the original merged
-editor arrival stream and global marker/mutation IDs; a route with no offered
-ordinal is not silently given an extra edit. Implementation and fixture tests
-do not establish a completed live or reference campaign.
+through its own editor and transaction after mutation outcomes settle. A
+checkout whose bytes already equal its admitted original gets no write, and
+its restore row records `"unchanged": true`. If the product refused every edit
+on a route before admission, each record carrying `not_admitted` and no
+receipt, yet the checkout's bytes moved, the byte-guarded rewrite still runs
+and the row records `"not_admitted_but_changed": true`. That flag is recorded
+evidence, not a failure. The source repositories stay read-only. Route steps
+preserve the original merged editor arrival stream and global marker/mutation
+IDs; a route with no offered ordinal is not silently given an extra edit.
+Implementation and fixture tests do not establish a completed live or
+reference campaign.
+
+A linked full ACK returns before its checkout's queued publication, and its
+receipt counts that wait as one not-applicable `reindex_wait` lap. The A check
+credits that counted lap, as it does for a local ACK, only when the ACK still
+reports `reindex_pending` and both its view and its receipt name the route's
+admitted checkout, for the same mutation, receipt, commit and bytes. A primary
+full ACK must still measure its wait.
 
 `--edit-wait-cochange` adds one setup step to the six-repository,
 six-editor cell, under either `--edit-ack` policy. The daemon's startup
@@ -480,13 +524,56 @@ was first-correct and every assigned post-ACK witness was present, so only the
 required accounting was outstanding. Unchanged accounting ends that wait
 after eight status cycles (see the status-cycle bound below), so this
 reason means the accounting was still changing, or the deadline came first.
-Relocation and batch cells have no reason. `t_graph_terminal_ms` is the
+Relocation and batch cells have no reason. An edit that ended on a typed
+checkout refusal it could not re-send in time has the refusal code instead
+(see below). `t_graph_terminal_ms` is the
 client time from edit send to the first own status reply that reported the
 graph terminal. `busy_refusals` counts
 dispatcher busy refusals (`-32002`) by call purpose (`oracle:<name>`, `status`,
 `readback:<kind>`, `edit`). The summary adds `deadline_reasons` and
 `busy_refusals` totals. None of these changes an outcome, an error or a client
 time.
+
+An edit refused before admission while its linked checkout is still routing,
+or because the checkout's selected route moved, is re-sent with the same
+mutation id. Only two product texts qualify: `view_building: checkout "<id>"
+is not fully routed yet`, and the `view_read_only` admission refusal
+(`checkout mutation was not admitted; no files were changed: ...`) whose cause
+is the selected route moving. Any other wording, a second content item, or
+another JSON-RPC code stays terminal, and so does the admission refusal for a
+checkout whose disk changed. The product waits for the route before it
+refuses, so one refusal can take most of its tool deadline. A re-send is made
+only when the time left before the call's deadline exceeds the refused
+attempt's own time plus the longest backoff wait. Otherwise the call ends on
+the product's refusal: the phase attempt stays an error with that text, and
+the record ends as `product_deadline` with the refusal code (`view_building`
+or `view_read_only`) as `deadline_reason`. There is no other per-record retry
+cap. The post-run restore batch follows the same rule within its own
+deadline. `edit_refusal_retries` counts the edit call's re-sends after a
+retryable typed refusal, by code: the wire `error_code` (such as
+`repo_loading`), else the code that leads a plain-text tool error. Busy
+re-sends stay in `busy_refusals`, and other calls' re-sends are not counted.
+`resent_edit_replayed: true` marks a re-sent edit whose acknowledgement said
+`replayed: true`: the mutation ledger answered from an earlier attempt that
+committed, although that attempt's reply refused the edit. It changes no
+outcome.
+
+An edit record adds `not_admitted` when its logical call ended without the
+product admitting any attempt. It names the refusal that ended the call:
+- `view_read_only`: the checkout or byte admission refusal, whose text states
+  that no files were changed;
+- `view_building`: the session checkout gate's refusal of a checkout that is
+  not fully routed yet, which comes before any handler runs;
+- `server_busy`, or a retryable refusal's code such as `repo_loading`: the
+  deadline ended during the backoff after that refusal, with no further
+  request sent.
+
+Every earlier attempt must be a busy or retryable refusal, which LOAD already
+re-sends as not admitted. The exact texts are in
+`edit_probe_refusal_text.go`; any other wording leaves the field absent. So do
+a request still without a reply at the deadline, a tool deadline that
+abandoned running work, and a busy reply whose delivery is unknown: each may
+hide a write. The field does not change an outcome, an error or a client time.
 
 `edit_sender` selects a native or lifecycle traffic cell; without it every plan
 is unchanged, and paired runs refuse it. A native write goes around MCP, so its
@@ -545,15 +632,30 @@ touch only the registered fixture file, or the step's own created file.
 Each edit-and-probe report names its `role`. A standalone run is the candidate
 unless `--edit-probe-role baseline` is given; the paired command assigns roles
 by build order and refuses the flag. A candidate still fails any record whose
-phase accounting is missing. Every record carries `phases_ms` for each ACK and
+accounting does not reach a terminal state; a typed terminal unavailable state
+(`terminal_unavailable_background`, `terminal_partial_physical`,
+`terminal_unavailable_shared_owner`) is disclosed in the summary censuses and
+does not fail the record. Only required accounting that never became terminal
+(the status-cycle bound, a deadline or a malformed receipt) is the record error
+`A/P/B accounting not terminal: <reasons>`. A record that ended
+`terminal_unavailable_background` carries `accounting.background_refusal`
+(the receipt's typed `reason`, `binding_predicate`, `background_stage`,
+`accepted_attempt_stage`, `requested_generation` and
+`last_observed_generation`); `summary.accounting_states` counts records per
+accounting state and `summary.accounting_unavailable` counts those refusals per
+`reason|binding_predicate`. The coalesced, functional-unavailable and
+superseded qualifiers still rewrite a record whose only shortfall is its
+accounting to their own outcome, and never one with any other error. Every record carries `phases_ms` for each ACK and
 patch lap the daemon names, taken from the record's own latest receipt status
 (the per-file observation status for batches). A build without `phases_ms`
 reports each lap unavailable with that reason, a producer null keeps the
 producer's phase state as its reason, and a relocation keeps its per-file move
 accounting instead. Missing laps are never zero.
 
-Records also carry client times from edit send: `t_readback_ms` (last correct
-immediate same-session readback), `t_file_graph_ms` (source, summary, editing
+Records also carry client times from edit send: `t_readback_ms` (the agent has
+its edit back once every required immediate readback kind has answered exactly
+and correctly on its own session; for a pending linked kind that is its first
+exact correct reply, otherwise the immediate reply itself), `t_file_graph_ms` (source, summary, editing
 context and old-source absence), `t_relations_ms` (callers and call chain) and
 `t_search_ms` (symbol and text search). A group time is its slowest member's
 first-correct time; any member that never answered correctly leaves the group
@@ -581,16 +683,20 @@ completeness, and its node count, when the reply has them), `typed_refusal`
 (the structured `error_code`, `retriable`, `retry_scope` and `reason`),
 `untyped_tool_error`, `rpc_error` (numeric code, with the dispatcher's outcome
 and retryable flag when present), `deadline`, `transport_error`,
-`undecodable_answer` or `expected_absence`. A typed read-only
+`undecodable_answer` or `expected_absence`. Every disposition, tool errors
+included, also carries the reply's `_meta.freshness` rider when the product
+sent one: `requested_view`, `actual_view`, `exact`, `fallback_reason` and
+`freshness_scope`; an absent rider field stays absent. A typed read-only
 `projection_superseded` summary refusal adds the daemon's bounded projection
 predicate, which the daemon emits only under its refusal-evidence opt-in;
 otherwise the predicate is `unavailable`. `concurrent_same_file_commits` lists
 the other edits of the same file whose edit RPC overlapped the readback's wire
 window, with their ACK `commit_seq`, receipt and whether that ACK returned
 inside the window; `none_observed` and `unavailable` stay distinct. Neither
-field changes `correct`, the record's errors or its outcome: a truthful
-pending reply without the edited definition and wrong content both remain
-incorrect, but they are no longer indistinguishable.
+field changes `correct`: a truthful pending reply without the edited
+definition and wrong content both remain incorrect, but they are no longer
+indistinguishable. Only the linked pending rule above reads the rider to keep
+a labelled fallback reply from being a record error.
 
 The report `summary` covers the complete offered denominator: outcome counts
 and, for every per-record time, each readback, each `phases_ms` lap and each
@@ -607,7 +713,12 @@ record does not carry, is `not_applicable`. When any record carries
 on a record's final status had not been published yet, so it is censored even
 for a completed edit; a completed record without the figure does not apply.
 An interval needs at least 2, 20 or 100 ranked records for p50, p95 or p99 and
-is unavailable below that. Nothing is sampled as zero.
+is unavailable below that. Nothing is sampled as zero. `readback_ms.<kind>` is
+the immediate attempt's latency; a pending kind's exact re-read row is not
+ranked there. `summary.readback_pending.<kind>`, present when any record had a
+pending linked readback, counts those records (`count`) and their `rereads`
+and ranks `first_exact_ms` the same way; a pending record that never answered
+exactly is censored.
 
 Beside `stats_before` and `stats_after`, every edit-and-probe report carries
 `projection_before` and `projection_after`: the live
@@ -647,8 +758,13 @@ coalesces small-row bursts without a separate message-count refusal. Exhaustion 
 `harness_evidence_incomplete`, never product failure or a successful check.
 Reference inputs require a reviewed evidence budget before execution. One timed
 public batch restores the file after the measurement window; unknown/pending
-mutations prevent that cleanup rewrite. The native paired path uses the same
-cell machinery; other cells and reference acceptance remain separate gates.
+mutations prevent that cleanup rewrite. A record with `not_admitted` and no
+receipt is a known no-mutation outcome and does not block it. When the source
+bytes, and a move's destination bytes, already equal their originals, no write
+is sent, since the product refuses a rewrite of identical bytes; the restore
+records `{"status":"unchanged","write_sent":false}`. The native paired path
+uses the same cell machinery; other cells and reference acceptance remain
+separate gates.
 An owner-matching immutable physical return with explicitly missing or invalid
 deep laps ends that edit as failed coverage once its graph and read evidence
 have arrived. Receipt terminality alone still waits for late physical evidence.
@@ -674,6 +790,23 @@ not yet fresh, outstanding post-ACK coverage, or a qualified functional
 candidate waiting for its live tiers resets it; a cycle whose status read
 fails neither counts nor resets it. That includes a multi-file cycle in which
 one member's status read fails; the member is still recorded as missing.
+
+Before that cleanup rewrite, the restore reads once more each receipt that was
+not graph-terminal when its edit's deadline ended (batch, move, native-write
+and restart records keep their own evidence). The reads run concurrently, each
+on its edit's fixed editor session (on a routed run, the session the restore
+writes that checkout through), inside the restore's deadline and the 20 s
+per-read budget (never longer than `--deadline`). The prober session is not
+reused: a probe canceled mid-write when its edit ended closes that session.
+The record keeps the answer as `post_workload_receipt`: `state` (`terminal`,
+`pending` or `unavailable`), `reason`, `graph_status`, `mutation_tiers`,
+`attempts` and `poll_ms`. A terminal answer that names the edit's own
+mutation, and on a linked route its admitted checkout, lets the restore past
+that record. A pending answer, one for another checkout or mutation, one that
+is not a JSON object, an RPC error, or no answer before the restore deadline
+keeps the rewrite blocked as unknown. The answer is post-workload evidence: the
+record's outcome, errors, `graph_terminal`, `mutation_tiers` and client times
+keep what the workload observed.
 
 Requested B supports ordered native timer handoffs only when each previous
 timer's actual `Stop` succeeds before its callback starts. Watcher, path and
@@ -718,7 +851,9 @@ counts may be zero outside edit scenarios. The floor still permits at most four
 total active agents (for example, zero readers plus four combined editors, or
 two plus two). `saturation` is an explicit closed-loop opt-in. Both profiles back
 off on busy refusal `-32002`: 50, 100, 200, 400, 800 ms, then at most 1 second.
-Busy refusals never cause an immediate retry loop.
+Busy refusals never cause an immediate retry loop. Edit-probe calls use the
+same schedule plus up to half again as jitter, also before re-sending after a
+retryable typed refusal (see `edit_refusal_retries`).
 
 Sustained reading uses ten operations: search symbols/text; read source/file/
 editing_context/summary; relations callers/usages; explore context; change

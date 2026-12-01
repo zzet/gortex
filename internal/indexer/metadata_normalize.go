@@ -9,6 +9,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 // normalizeExtractionMetadata adds retrieval-only metadata at the shared
@@ -92,6 +93,64 @@ func normalizeExtractionMetadata(result *parser.ExtractionResult, src []byte) {
 			Doc:       doc,
 		})
 	}
+	for _, n := range result.Nodes {
+		redactConfigNodeMeta(n)
+	}
+}
+
+// redactConfigNodeMeta withholds credential values a config file's node
+// carries in its metadata. Config extractors keep the declaring line as the
+// node's signature (`api_key = "…"`, `"private_key": "…"`), and that string
+// is persisted as the search signature and served by file summaries, usages
+// and exports. For a node of a config-leaf file (by language or path, JSON and
+// HCL included) every string metadata value is passed through the config
+// redactor, and a credential-named node keeps only its key.
+func redactConfigNodeMeta(n *graph.Node) {
+	if n == nil || len(n.Meta) == 0 {
+		return
+	}
+	lang := strings.ToLower(n.Language)
+	if !secretredact.IsConfigLeafLanguage(lang) && !secretredact.IsConfigLeafPath(n.FilePath) && lang != "json" && lang != "jsonc" {
+		return
+	}
+	credential := secretredact.KeyIsCredential(n.Name)
+	for key, raw := range n.Meta {
+		v, ok := raw.(string)
+		if !ok || v == "" {
+			continue
+		}
+		if credential {
+			v = keepCredentialKey(v)
+		}
+		if red, hits := secretredact.ConfigLeaf(n.FilePath, v); hits > 0 {
+			v = red
+		}
+		if v != raw {
+			n.Meta[key] = v
+		}
+	}
+}
+
+// keepCredentialKey cuts a `key = value` / `key: value` declaration after its
+// separator, so a credential's value cannot survive even when the stored text
+// is truncated or not a full assignment.
+func keepCredentialKey(v string) string {
+	i := strings.IndexAny(v, "=:")
+	if i < 0 {
+		return v
+	}
+	rest := strings.TrimSpace(v[i+1:])
+	switch rest {
+	case "", secretredact.Placeholder, "{", "[", "|", ">":
+		// No inline value: a mapping, a list or a block scalar follows.
+		return v
+	}
+	// A setting, a reference to a secret held elsewhere, a path or a
+	// placeholder is not a secret: `secret: false` should not read as withheld.
+	if secretredact.IsNonSecretValue(strings.Trim(strings.TrimSuffix(rest, ","), `"'`)) {
+		return v
+	}
+	return v[:i+1] + " " + secretredact.Placeholder
 }
 
 func legacyLocalVariable(n *graph.Node, edgeLocal bool) bool {

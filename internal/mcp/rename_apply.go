@@ -54,7 +54,7 @@ func (s *Server) unindexedRenameRecovery(ctx context.Context, id, newName string
 		return nil
 	}
 
-	content, err := os.ReadFile(absPath)
+	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
 		return nil
 	}
@@ -356,7 +356,7 @@ func (s *Server) planRenameWrites(ctx context.Context, edits []renameEdit, allow
 		if err != nil {
 			return s.finishRenamePlans(ctx, writes, allowParseErrors, fmt.Errorf("could not resolve %s: %w", relPath, err))
 		}
-		content, err := os.ReadFile(absPath)
+		content, err := s.readFileWithinRepo(ctx, absPath)
 		if err != nil {
 			return s.finishRenamePlans(ctx, writes, allowParseErrors, fmt.Errorf("could not read %s: %w", relPath, err))
 		}

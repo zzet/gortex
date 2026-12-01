@@ -59,12 +59,13 @@ choices, and the risk is yours once made.
 | Give several repos the same `workspace:` slug | A session opened *above* your repos binds to the whole slug — including repos that share it from **elsewhere on disk**, outside the directory you opened | A slug is an explicit grouping you declared, so it is honoured over the narrower "what this folder contains" inference |
 | Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
 | `--http-addr` (even `127.0.0.1`) | **Every local process, and any page your browser loads**, can reach the MCP surface | The unix socket's permissions do not cover a TCP port. Prefer the socket |
-| Omit `--http-auth-token` on a loopback bind | Unauthenticated access to that port | Permitted by design; a non-loopback bind refuses to start without a token |
-| `--http-allowed-origin <origin>` | That website can drive the full daemon tool surface **with your privileges** | Off by default: browser Origins on both `/mcp` and `/v1` are refused, including preflights |
+| Omit `--http-auth-token` on a loopback bind | Unauthenticated access to that port | Permitted by design; a non-loopback bind refuses to start without a token. Without a token the listener answers only to local `Host` names (`localhost`, `127.0.0.1`, `[::1]`, `host.docker.internal`, `gateway.docker.internal`, or none), which refuses DNS-rebinding pages. Residual: where the Docker names are not pinned in the hosts file, an attacker controlling DNS on your network could rebind one of them; such a page reaches GET routes only (tool calls and POSTs stay refused). Set a token to close it |
+| `--http-allowed-host <name>` (daemon, `mcp --server`, `eval-server`; daemon alias `--conversation-host`) | A token-less listener also answers to that Host name, on every route | Empty by default |
+| `--http-allowed-origin <origin>` | That website can drive the full daemon tool surface **with your privileges** | Off by default: browser Origins on both `/mcp` and `/v1` are refused, including preflights, as are cross-site and same-site browser requests without an Origin (`Sec-Fetch-Site`) other than a top-level navigation. `*` and `null` entries are ignored with a startup warning |
 | Daemon `--cors-origin <origin>` | CORS response headers for an origin already permitted by `--http-allowed-origin` | Disabled by default; `'*'` never bypasses the Origin guard |
 | Embedded `mcp --server --cors-origin <origin>` | That specific website can drive the REST tool surface **with your privileges** | Off by default; `'*'` does not grant browser access. Set `--auth-token` even on loopback |
-| `gortex eval-server` | An HTTP tool surface for benchmarking | Loopback-only unless you pass a token |
-| `GORTEX_DAEMON_PPROF_ADDR` | Unauthenticated heap dumps (**containing indexed source**) and `/debug/pprof/cmdline` (**containing your auth token**) | Loopback-only; opt-in |
+| `gortex eval-server` | An HTTP tool surface for benchmarking | Loopback-only unless you pass a token; browser Origins are refused, and without a token only local `Host` names are answered (`--http-allowed-host` adds more) |
+| `GORTEX_DAEMON_PPROF_ADDR` | Unauthenticated heap and goroutine dumps (**containing indexed source**) to local processes | Loopback-only; opt-in. Served from its own mux that answers only to loopback Host names and refuses every cross-site browser request, links included; `/debug/pprof/cmdline` is not served, and the `view_match` switch on `/debug/gortex/answer-path` requires POST |
 | Configure a hosted or subprocess **LLM provider** | Prompts derived from your source leave the machine | No provider is configured by default |
 | Enable **federation / proxy** | Graph queries go to the daemons you configure | Off unless configured; read-only by default |
 | Index a repository you do not trust | Its content reaches the agent's context, widening the prompt-injection surface | This is the threat the confinement boundaries exist for |
@@ -100,9 +101,64 @@ presence of one:
   relative or absolute — is resolved against the roots of the tracked
   repositories, and access outside every indexed root is refused. Symlinks and
   Windows directory junctions are resolved before the check so a link cannot
-  be used to escape a root.
+  be used to escape a root. The same check runs when a tool reads or writes a
+  file it located through the graph (a symbol's source, a structural search,
+  a review pack, an edit, delete or rename), when an edit simulation reads its
+  pre-edit content, and when the agent-config audit reads its files, so an
+  indexed file or directory that is later replaced by a link pointing outside
+  every root is refused or left out of the response rather than followed.
+- **Git metadata is not writable from the agent channel.** A write, edit, move,
+  delete or generated-output target that resolves inside a Git directory — a
+  `.git` path component (any case), the `gitdir:` a `.git` file points at
+  (linked worktrees, submodules, separated git dirs), the repository's common
+  git dir, or any other directory git recognises as one — is refused for agent
+  sessions, after symlinks (including dangling ones) are resolved. Hooks and
+  settings such as `core.hooksPath` or `core.sshCommand` there run on your next
+  git command, so change them with git yourself. Reading those files is
+  unaffected. The output tools (`export_graph`, `generate_docs`,
+  `generate_wiki`, `generate_skill`) check every file they write, not just the
+  directory you name, and the files a language server's code action would edit
+  (`apply_code_action`, `fix_all_in_file`) are checked the same way before any
+  is written; a command a language server executes itself is outside Gortex's
+  control. A directory that looks like a Git directory (a `HEAD` file next to
+  `objects/`, `refs/`, `config` or `commondir`) counts as one, so agent writes
+  into a test fixture shaped like a bare repository are refused too.
+- **Paths the repository's git config names are Git metadata too.** Hook
+  scripts under the effective `core.hooksPath` (husky v8's `.husky`, a tracked
+  `.githooks/`, husky v9's generated `.husky/_`) and every `include.path` /
+  `includeIf.*.path` file, read from the repository's config and a worktree's
+  `config.worktree` and followed through nested includes, are refused for
+  agent sessions like `.git` itself. Scripts those hooks merely call — husky
+  v9's `.husky/pre-commit`, invoked from `.husky/_` — stay writable, like a
+  `Makefile`, and are yours to review. Only the repository's own config is
+  read: a `core.hooksPath` set in your global or system git config is not
+  consulted.
+- **Agent and editor configuration that runs commands or adds tools is not
+  writable from the agent channel:** `.claude/settings.json`,
+  `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
+  `.cursor/mcp.json`, `.cursor/hooks.json`, `.vscode/tasks.json`,
+  `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json` and
+  `.gortex/providers.json`, at a repository or worktree root, the session's
+  checkout, or a workspace / package root (a directory with `go.mod`,
+  `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
+  symlinks are resolved. Agent configuration in a subdirectory with no project
+  manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
+  tree, stays writable and is your responsibility to review. Other files that influence what runs remain writable and are your
+  responsibility to review like any agent-authored change: `.gortex.yaml`,
+  `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
+  `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
+  `CLAUDE.md`.
+- These agent-channel checks apply to sessions that carry a working directory.
+  A client that sends none — the embedded stdio fallback
+  (`mcp.allow_embedded`), or a Streamable HTTP request without `X-Gortex-Cwd` —
+  gets the operator posture, and the checks above do not apply to it.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
+- One deliberate exception: the read-only source of an external dependency
+  symbol (`ext::` nodes, such as a Go standard-library or module declaration)
+  is served from GOROOT and the Go module cache, which sit outside the indexed
+  repositories. Those reads are confined to those directories, but the module
+  cache can hold private modules the daemon user has downloaded.
 - The confinement boundary is the **union of every tracked repository root**,
   not the workspace of the session making the call. A session working in one
   tracked repository can read and write files in another tracked repository by
@@ -113,9 +169,52 @@ presence of one:
 - Because the tracked-root set defines that boundary, the tools that extend it
   (`track_repository` / `workspace_admin(operation:"track")`) are part of the
   boundary. Tracking a new root widens file access for every tool and persists
-  to your global config; the `force` option, which would allow tracking `/` or
-  your home directory, is refused for agent sessions and available only from
-  the CLI you run yourself.
+  to your global config, so an agent session can track **only the root of a
+  real git work tree** — a `.git` directory that is a git dir (a `HEAD` plus
+  `objects/` and `refs/`), or a worktree / submodule `.git` file pointing at
+  one; a stray `.git` marker does not count. Even then, an agent session is
+  refused:
+  - the filesystem root, a drive root, your home directory, and every
+    ancestor of it (`/home`, `/Users`, `C:\Users`), including one that is
+    itself a repository;
+  - anything that is, or lies inside, a hidden directory directly under your
+    home directory (`~/.config`, `~/.ssh`, `~/.oh-my-zsh`,
+    `~/.password-store`, ...), except a registered linked worktree of a
+    repository outside those directories (agent tools keep these under
+    `~/.cursor/worktrees`, `~/.codex/worktrees`, ...);
+  - anything inside a system or tool tree (`/etc`, `/bin`, `/usr/bin`,
+    `/usr/lib`, `/usr/share`, `/var/lib`, `/var/log`, `/System`, `/Library`,
+    the Homebrew prefixes, `%ProgramFiles%`, `%WINDIR%`, ...), unless it lies
+    in a non-hidden part of your home directory (so `/root/<project>` or a
+    `/var/home/<user>` home still works) or under the OS temp directory.
+    Project locations such as `/usr/src`, `/usr/local/src`, `/var/www` and
+    `/opt/<app>` are not system trees.
+
+  Paths are compared by filesystem identity as well as by spelling, so a
+  symlink, a macOS firmlink (`/System/Volumes/Data/...`) or a bind mount of one
+  of these locations is refused like the location itself; the home and temp
+  allowances are decided on the symlink-resolved path, so a link from either
+  into `/etc` is still `/etc`. Two exemptions lift the ancestor, hidden and
+  system rules (never the home / filesystem-root one): the git work tree that
+  contains the session's own working directory — the harness chose it, not
+  the model — and a root you already track or configured, which adds nothing
+  to the boundary. That working directory is the one the client reports for
+  the session (the stdio proxy stamps its host process's current directory on
+  each call), not a value a tool argument can set. Tracked roots are resolved
+  again on every request, and one that now resolves to `/`, a drive root or
+  your home directory is dropped from the boundary unless its config entry
+  carries the `allow_broad_root` opt-in. Agent sessions must not be
+  able to write Git metadata either (including `.git/worktrees`, which the
+  linked-worktree allowance trusts); see the "Git metadata is not writable
+  from the agent channel" entry earlier under File system access.
+  What remains: **an agent session can still track any other git repository
+  the daemon's user can read**, which puts that repository inside the
+  boundary for every session — cross-repository work depends on it. The
+  `force` option is refused for agent sessions. From a terminal,
+  `gortex track <path>` tracks a directory an agent session may not, and
+  `gortex track --force <path>` additionally tracks a filesystem root, your
+  home directory, or a non-repository ancestor of it, recording
+  `allow_broad_root: true` on that config entry.
 
 ### The daemon socket is the trust boundary
 
@@ -168,8 +267,90 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     code actions, when an LSP is configured and available.
   - **Subprocess LLM providers** and **forge tools** (`claude`, `codex`,
     `copilot`, `cursor-agent`, `opencode`, `gh`), when configured.
+  - **Index transforms and extractor plugins** (`index.transforms`,
+    `index.extractor_plugins`), which run the command you configure over
+    matching file content, **custom grammars** (`index.grammars`, native
+    libraries loaded into the process), and **semantic providers**
+    (`semantic.providers`), when configured.
 - These run with your privileges and may make their own network calls; they are
   invoked only when the corresponding feature is configured or requested.
+- A repository's own `.gortex.yaml` cannot opt you in. These settings declared
+  there are ignored unless you set the matching variable:
+  - `index.transforms` — `GORTEX_ALLOW_LOCAL_TRANSFORMS`
+  - `index.extractor_plugins` — `GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS`
+  - `index.grammars` — `GORTEX_ALLOW_LOCAL_GRAMMARS`
+  - `semantic.providers` — `GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS`
+  - the whole `llm:` block (provider, CLI-provider `binary` / `args`,
+    `base_url` / `host`, `api_key_env`, the local model path, `llm.custom`) and
+    `embedding.provider` / `api_url` / `api_model` — `GORTEX_ALLOW_LOCAL_PROVIDERS`
+
+  These keys are operator-only and no variable re-enables them from a
+  repository's file: `mcp.redact_config_secrets`, `review.post.allow_public`,
+  and `rule_files` / `semantic.additional_workspace_folders` entries outside the
+  repository. For `mcp.tools` a repository may choose the preset, mode and
+  allow list and add deny entries, but cannot remove your deny entries or
+  loosen a policy of yours that hard-blocks tools (`hide`); and it may turn
+  `semantic.enabled` off but not on.
+
+  That includes a `.gortex.yaml` in the directory `gortex` starts in (editors
+  start `gortex mcp`, and through it the daemon, in the opened repository), and
+  a `~/.gortex.yaml` read because the daemon started in your home directory.
+  Such a working-directory file no longer replaces your platform config: your
+  `~/.gortex/.gortex.yaml` (or `$XDG_CONFIG_HOME/gortex/.gortex.yaml`) is read
+  underneath it, the repository file is merged on top, and your value wins for
+  every key above. Gortex prints a warning naming what it ignored. Your config
+  in the Gortex config directory, `~/.gortex/config.yaml`, and a file you pass
+  with `--config` are trusted as yours — pass `--config` only for a file you
+  wrote.
+
+#### Language servers and repository build code
+
+When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
+a language server for each language it finds whose server binary is on your
+`PATH`. Several language servers execute code from the repository they open,
+as you: rust-analyzer runs build scripts and proc-macros, Gradle- and
+Maven-based Java/Kotlin servers run the build, the C# server runs MSBuild /
+`dotnet restore`, Ruby servers run Bundler, and SwiftPM, mix, cabal / stack,
+dune, `zig build`, Terraform providers and `tsserver` plugins from the
+workspace's `node_modules` behave similarly. Indexing a repository can
+therefore run its build code. Track and index only repositories you trust, and
+review cloned code before indexing it. For untrusted code, turn language
+servers off: `GORTEX_LSP_DISABLE=all` in the daemon's environment skips them
+all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
+`semantic.enabled: false` in your config turns semantic enrichment off, and
+`gortex mcp --no-semantic` does the same for the embedded server.
+
+### Secrets in served content
+
+- **What is withheld.** The tools that serve file content to an agent —
+  `read_file`, `get_symbol_source`, `batch_symbols`, `smart_context`,
+  `suggest_pattern`, `diff_context`, `prefetch_context`, `search_text` and
+  `search_symbols` content matches, `get_artifact`, and the source the
+  search-assist verifier sends to an LLM — withhold credential values from
+  config files: `.env` variants, YAML / TOML / INI / properties / HCL, and
+  files named like credential stores (key material, `.npmrc`, `.netrc`,
+  `.pgpass`, `.htpasswd`, docker / kube / aws / vault / terraform config and
+  state, cloud-credential JSON). Values under credential-named keys, URL
+  passwords, a Kubernetes Secret's data, and values on the lines after a
+  credential key are replaced with `«redacted»`; references (`${VAR}`,
+  `{{ … }}`), settings (`enabled`, `include`), paths and identifiers under such
+  keys stay readable. From every other file, only high-precision credential
+  shapes are withheld: private-key blocks, AWS access-key ids (not AWS's
+  `…EXAMPLE` documentation ids), GitHub, GitLab, Slack, Stripe live, npm,
+  SendGrid and OpenAI / Anthropic `sk-` keys. JWTs, Bearer / Basic header
+  values and Google API keys are withheld from config files and review
+  comments only. Such a hit in a source file does not block
+  `physical_evidence`; config-file redaction does. The
+  values stored as search signatures for config-file symbols are redacted when
+  indexed, so file summaries, usages and exports do not carry them either.
+- **What is not.** Redaction is pattern-based: a secret with no recognisable
+  key name or shape in a file that is not a config file is served as-is. Pass
+  `allow_secrets: true` on `read_file` / `get_symbol_source` when you need the
+  real value; `mcp.redact_config_secrets: false` in your operator config turns
+  config redaction off. Review comment bodies posted to a forge go through the
+  same redactor before any request is sent. `review.post.allow_public` is read
+  only from your operator config (`~/.gortex/config.yaml`, the platform
+  `.gortex.yaml` or `--config`).
 
 ### Data at rest
 
@@ -211,8 +392,11 @@ choice hands out. This is the short actionable form:
   unset unless a trusted web front end needs it.
 - **Never bind a non-loopback address without a token.** Gortex refuses to start
   that way; do not work around it. Use an SSH tunnel instead.
+- **Pass tokens through the environment** (`$GORTEX_DAEMON_HTTP_TOKEN`,
+  `$GORTEX_SERVER_TOKEN`, `$GORTEX_EVAL_TOKEN`) rather than the `--*-token`
+  flags: argv is visible to other local users in the process list.
 - **Leave `GORTEX_DAEMON_PPROF_ADDR` unset** outside a debugging session — it
-  serves your argv (including auth tokens) and heap unauthenticated.
+  serves your heap unauthenticated to local processes.
 - **Treat a configured LLM provider as data egress**: prompts derived from your
   source go to that endpoint or subprocess. None is configured by default.
 - **Review agent-authored edits.** Write tools are first-class, and changed

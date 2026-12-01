@@ -18,6 +18,7 @@ import (
 	"golang.org/x/tools/go/ast/astutil"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // registerMoveInlineTools registers the move_symbol and inline_symbol
@@ -117,7 +118,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	tgtDir := filepath.Dir(tgtAbs)
 	samePackage := srcDir == tgtDir
 
-	srcContent, err := os.ReadFile(srcAbs)
+	srcContent, err := s.readFileWithinRepo(ctx, srcAbs)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("could not read source file: %v", err)), nil
 	}
@@ -140,7 +141,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	}
 
 	// Determine target package name.
-	tgtContent, tgtExists, err := readGoFileIfExists(tgtAbs)
+	tgtContent, tgtExists, err := s.readGoFileIfExists(ctx, tgtAbs)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -277,7 +278,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	}
 
 	for absPath := range callerFiles {
-		content, rerr := os.ReadFile(absPath)
+		content, rerr := s.readFileWithinRepo(ctx, absPath)
 		if rerr != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("could not read caller file %s: %v", absPath, rerr)), nil
 		}
@@ -503,6 +504,12 @@ func (s *Server) writeMoveFile(ctx context.Context, tool, absPath string, conten
 	if info, err := os.Stat(absPath); err == nil {
 		perm = info.Mode().Perm()
 	}
+	// Create the parent only for a path the caller already holds, so the
+	// directory is subject to the same admission (and Git metadata refusal)
+	// as the file written into it.
+	if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
+		return nil, fmt.Errorf("%w: source path is not held for mutation", errMutationNotApplied)
+	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 		return nil, fmt.Errorf("could not create parent dir for %s: %w", absPath, err)
 	}
@@ -654,9 +661,10 @@ func spliceOutGoDecl(src []byte, fset *token.FileSet, decl ast.Decl) ([]byte, er
 
 // readGoFileIfExists returns the file's content if it exists and an empty
 // slice with exists=false otherwise. Errors other than os.IsNotExist are
-// surfaced.
-func readGoFileIfExists(absPath string) ([]byte, bool, error) {
-	content, err := os.ReadFile(absPath)
+// surfaced, including a path whose real location is outside the indexed
+// repository roots.
+func (s *Server) readGoFileIfExists(ctx context.Context, absPath string) ([]byte, bool, error) {
+	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err == nil {
 		return content, true, nil
 	}
@@ -1135,7 +1143,7 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	calleeContent, err := os.ReadFile(calleeAbs)
+	calleeContent, err := s.readFileWithinRepo(ctx, calleeAbs)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("could not read callee file: %v", err)), nil
 	}
@@ -1221,7 +1229,7 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		total    int
 	)
 	for absPath := range callerFiles {
-		raw, rerr := os.ReadFile(absPath)
+		raw, rerr := s.readFileWithinRepo(ctx, absPath)
 		if rerr != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("could not read caller %s: %v", absPath, rerr)), nil
 		}

@@ -74,6 +74,7 @@ gortex daemon uninstall-service
 
 # Track / untrack repos (daemon-first dispatch; falls back to config-only when no daemon):
 gortex track ~/projects/backend
+gortex track --force /srv/all-projects   # a root the safety guard refuses (see multi-repo.md); records allow_broad_root: true
 gortex untrack backend
 
 # Per-repo status + daemon-wide status share the same command — it picks:

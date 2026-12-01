@@ -8,10 +8,44 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
 var errEmptyRepositoryMutationPath = errors.New("repository mutation path is empty")
+
+// errPathOutsideRoot refuses a read of a path whose real location has left
+// its repository.
+var errPathOutsideRoot = errors.New("path resolves outside the repository root")
+
+// pathEscapesRoot reports whether an existing path's real location — every
+// link along it resolved, a directory above it as well as the file itself —
+// lies outside root. A missing path does not escape: there is nothing behind
+// it, and deletion handling owns it.
+//
+// The cold walk never descends a linked directory, so shouldExclude only has
+// to look at the final component. A path taken from stored state (a watcher
+// event, an explicit reindex scope, a graph node) has no such provenance: a
+// directory may have been replaced by a link out of the repository after it
+// was indexed. Those point admission sites check the whole path here.
+func pathEscapesRoot(absPath, root string) bool {
+	if root == "" {
+		return false
+	}
+	if _, err := os.Lstat(absPath); err != nil {
+		return false
+	}
+	return pathguard.RealPathEscapes(absPath, root)
+}
+
+// readFileWithinRoot reads a file located from stored state, refusing one
+// whose real location has left root (see pathEscapesRoot).
+func readFileWithinRoot(root, absPath string) ([]byte, error) {
+	if pathEscapesRoot(absPath, root) {
+		return nil, fmt.Errorf("%w: %s", errPathOutsideRoot, absPath)
+	}
+	return os.ReadFile(absPath)
+}
 
 // canonicalRepositoryMutationPaths validates one caller's explicit scope before
 // it can join a coalesced coordinator generation. Returned paths are
@@ -89,6 +123,9 @@ func canonicalRepositoryMutationPath(root, path string) (string, error) {
 
 func validateRepositoryMutationRegularFile(root, relPath string) error {
 	absPath := filepath.Join(root, filepath.FromSlash(relPath))
+	if pathEscapesRoot(absPath, root) {
+		return fmt.Errorf("index file %q: %w", relPath, errPathOutsideRoot)
+	}
 	info, err := os.Stat(absPath)
 	if err != nil {
 		return fmt.Errorf("index file %q: %w", relPath, err)

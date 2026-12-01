@@ -160,7 +160,12 @@ func (s *Server) localizationSourceWindowForHit(
 		return nil
 	}
 
-	redacted, redactions := review.RedactSecrets(strings.Join(lines, "\n"))
+	// Config files hold data, not code: redact every assigned value there.
+	redact := review.RedactSecretsInCode
+	if review.IsConfigLeafPath(absPath) {
+		redact = review.RedactSecrets
+	}
+	redacted, redactions := redact(strings.Join(lines, "\n"))
 	if !utf8.ValidString(redacted) {
 		return nil
 	}
