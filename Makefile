@@ -337,3 +337,15 @@ local-release-build:
 	$(GO) build -trimpath -tags netgo,osusergo,static_link -ldflags '-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)' -o $(BUILD_ROOT)/gortex ./cmd/gortex/
 local-profile:
 	$(GO) test -trimpath $(PROFILE_ARGS) $(PROFILE_PACKAGE)
+
+# Fork release binaries have no runtime C/C++ dependencies. Use the matching
+# native or cross compiler and run the same ELF gate as the upstream release.
+LINUX_ARCH ?= amd64
+LINUX_CC ?= $(if $(filter arm64,$(LINUX_ARCH)),aarch64-linux-gnu-gcc,gcc)
+LINUX_CXX ?= $(if $(filter arm64,$(LINUX_ARCH)),aarch64-linux-gnu-g++,g++)
+.PHONY: fork-linux-release
+fork-linux-release:
+	@case '$(LINUX_ARCH)' in amd64|arm64) ;; *) echo 'LINUX_ARCH must be amd64 or arm64' >&2; exit 1 ;; esac
+	mkdir -p "$(BUILD_ROOT)/linux-$(LINUX_ARCH)"
+	CGO_ENABLED=1 GOOS=linux GOARCH=$(LINUX_ARCH) CC=$(LINUX_CC) CXX=$(LINUX_CXX) $(GO) build -trimpath -tags netgo,osusergo,static_link -ldflags '$(LDFLAGS) -linkmode external -extldflags "-static"' -o "$(BUILD_ROOT)/linux-$(LINUX_ARCH)/gortex" ./cmd/gortex/
+	sh scripts/verify-static-elf.sh "$(BUILD_ROOT)/linux-$(LINUX_ARCH)/gortex"

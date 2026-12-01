@@ -116,3 +116,13 @@ npm install && npm run dev
 | **Contracts** | API contracts (HTTP, gRPC, GraphQL, topics, WebSocket, env vars) with provider/consumer matching, request/response type tracing, `yours / tests / deps / all` scope filter |
 | **Services** | Service-level graph visualization with per-repo stats |
 | **AI Chat** | LLM-powered chat with code context (placeholder) |
+
+## Serving the packaged web UI locally
+
+Extract the release archive and run from its directory:
+
+```sh
+./gortex daemon start --http-addr 127.0.0.1:7411 --web-dir ./web
+```
+
+Open <http://127.0.0.1:7411/>. The static export uses the daemon on the same origin; Node.js is unnecessary at runtime. The daemon accepts `--web-dir` only on a tokenless loopback address. Point it at a trusted export: its scripts can call the local tool API. Existing cross-origin, Host, and bearer-token checks apply to other clients. For network access, use a separately authenticated web gateway.
