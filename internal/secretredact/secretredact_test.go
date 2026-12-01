@@ -232,3 +232,26 @@ func TestLooksLikeServiceAccountJSON(t *testing.T) {
 		}
 	}
 }
+
+// TestURLPasswords: the URL-userinfo password is withheld in any text, short
+// passwords and an empty user included; credential-free URLs are untouched.
+func TestURLPasswords(t *testing.T) {
+	for _, src := range []string{
+		"postgres://app:S3cr3tPw@db:5432/app",
+		"redis://:hunter2@cache:6379",
+		"https://bot:xy@git.example.com/r.git",
+	} {
+		out, hits := URLPasswords("see " + src + " here")
+		if hits != 1 || strings.Contains(out, ":S3cr3tPw@") || strings.Contains(out, "hunter2") || strings.Contains(out, ":xy@") {
+			t.Errorf("password survived: %q -> %q", src, out)
+		}
+	}
+	for _, src := range []string{
+		"https://example.com:8443/docs", "https://github.com/zzet/gortex", "mailto:a@b.c", "ssh://git@host/r.git",
+		"postgres://u:<password>@host/db",
+	} {
+		if out, hits := URLPasswords(src); hits != 0 || out != src {
+			t.Errorf("benign text changed: %q -> %q", src, out)
+		}
+	}
+}

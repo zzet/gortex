@@ -17,7 +17,7 @@ import (
 // content) gets the full config redaction: credential-named values, URL
 // passwords, and the file-format specific forms. Any other file still has
 // its high-precision value-shaped credentials (key blocks, provider tokens)
-// withheld. Redaction is skipped when the caller passed allow_secrets or the
+// withheld, as are URL userinfo passwords. Redaction is skipped when the caller passed allow_secrets or the
 // operator turned it off, and benign content is returned untouched.
 func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bool, content string) (string, bool) {
 	if allowSecrets || content == "" || !s.redactConfigSecretsEnabled(relPath) {
@@ -28,7 +28,12 @@ func (s *Server) maybeRedactConfigLeaf(language, relPath string, allowSecrets bo
 	if isConfigLeafContent(language, relPath, content) {
 		red, hits = review.RedactConfigLeafFile(relPath, content)
 	} else {
+		var more int
 		red, hits = secretredact.Values(content)
+		// A DSN or credential URL can sit in any file (Markdown, plain
+		// text, source), so the URL password shape is withheld everywhere.
+		red, more = secretredact.URLPasswords(red)
+		hits += more
 	}
 	if hits == 0 {
 		return content, false

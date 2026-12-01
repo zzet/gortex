@@ -120,3 +120,23 @@ func TestRepoConfigCannotWaiveOperatorGates(t *testing.T) {
 	require.False(t, did, "the operator may turn redaction off")
 	require.True(t, srv.reviewAllowPublic("myrepo"))
 }
+
+// TestMaybeRedactConfigLeaf_URLPasswordsEverywhere: a DSN in Markdown or plain
+// text is withheld like one in a config file; ordinary URLs are untouched.
+func TestMaybeRedactConfigLeaf_URLPasswordsEverywhere(t *testing.T) {
+	s := &Server{}
+	for _, tc := range []struct{ lang, path, src, leak string }{
+		{"markdown", "README.md", "DB: postgres://app:S3cr3tPw@db.internal:5432/app\n", "S3cr3tPw"},
+		{"", "notes.txt", "redis://:hunter2@cache:6379\n", "hunter2"},
+		{"markdown", "docs/a.md", "clone https://bot:xy@git.example.com/r.git\n", ":xy@"},
+	} {
+		got, did := s.maybeRedactConfigLeaf(tc.lang, tc.path, false, tc.src)
+		if !did || strings.Contains(got, tc.leak) {
+			t.Errorf("%s: DSN password survived: did=%v out=%q", tc.path, did, got)
+		}
+	}
+	const plain = "see https://example.com:8443/docs and https://github.com/zzet/gortex\n"
+	if got, did := s.maybeRedactConfigLeaf("markdown", "README.md", false, plain); did || got != plain {
+		t.Errorf("ordinary URLs must be untouched: did=%v out=%q", did, got)
+	}
+}

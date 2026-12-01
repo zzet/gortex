@@ -265,6 +265,23 @@ var urlCredentialPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:
 // Sentry DSN (`https://<32 hex>@o1.ingest.sentry.io/1`); group 2 is the key.
 var urlKeyUserPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([A-Za-z0-9_-]{16,})@`)
 
+// URLPasswords withholds the password in every URL userinfo
+// (`scheme://user:pass@host`, including an empty user or a short password) and
+// leaves ordinary URLs without credentials untouched. It is safe for any file
+// type, so read tools apply it to every file they serve, not only config files.
+func URLPasswords(body string) (string, int) {
+	hits := 0
+	out := urlCredentialPattern.ReplaceAllStringFunc(body, func(m string) string {
+		sub := urlCredentialPattern.FindStringSubmatch(m)
+		if len(sub) < 3 || sub[2] == Placeholder || LooksLikePlaceholder(sub[2]) {
+			return m
+		}
+		hits++
+		return sub[1] + Placeholder + "@"
+	})
+	return out, hits
+}
+
 // Secrets redacts text that is not source code — config files and other data
 // — treating every assigned value as data: value-shaped credentials, URL
 // userinfo passwords and keys, and the values of credential-named keys. It
@@ -298,14 +315,8 @@ func redact(body string, code, env bool) (string, int) {
 	more := 0
 	out, more = applyValuePatterns(out, configValuePatterns)
 	hits += more
-	out = urlCredentialPattern.ReplaceAllStringFunc(out, func(m string) string {
-		sub := urlCredentialPattern.FindStringSubmatch(m)
-		if len(sub) < 3 || sub[2] == Placeholder || LooksLikePlaceholder(sub[2]) {
-			return m
-		}
-		hits++
-		return sub[1] + Placeholder + "@"
-	})
+	out, more = URLPasswords(out)
+	hits += more
 	out = urlKeyUserPattern.ReplaceAllStringFunc(out, func(m string) string {
 		sub := urlKeyUserPattern.FindStringSubmatch(m)
 		if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
