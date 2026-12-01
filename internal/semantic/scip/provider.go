@@ -1,6 +1,7 @@
 package scip
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,10 @@ type Provider struct {
 	// for full reference resolution.
 	definitionsOnly bool
 }
+
+// scipIndexerWaitDelay bounds how long a stopped indexer run waits for its
+// output to close after the indexer's processes have been killed.
+const scipIndexerWaitDelay = 5 * time.Second
 
 var _ semantic.ContextEnricher = (*Provider)(nil)
 var _ semantic.PreselectionDeadlineEnricher = (*Provider)(nil)
@@ -138,15 +143,28 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 	copy(args, p.args)
 	args = append(args, "--output", outputPath)
 
+	// The indexer is often a launcher (a .cmd file, npm's wrapper for a Node
+	// program) with the real tool as its child. Stopping the run must stop
+	// the tool too, and must not wait for it: ProcessTree kills every process
+	// the indexer started, and WaitDelay bounds the wait on output a stray
+	// descendant may still hold open.
 	cmd := exec.CommandContext(ctx, p.command, args...)
 	platform.ConfigureBackgroundCommand(cmd)
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "SCIP_OUTPUT="+outputPath)
-
-	output, err := cmd.CombinedOutput()
+	cmd.WaitDelay = scipIndexerWaitDelay
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	tree := platform.NewProcessTree(cmd)
+	err = tree.Start()
+	if err == nil {
+		err = cmd.Wait()
+		tree.Close()
+	}
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return "", fmt.Errorf("%s failed: %w\noutput: %s", p.command, err, string(output))
+		return "", fmt.Errorf("%s failed: %w\noutput: %s", p.command, err, output.String())
 	}
 
 	// Check if the output file exists.
