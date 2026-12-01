@@ -204,27 +204,50 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 	nodesByFile, nodesByID := scipNodesForDocuments(g, index, repoPrefix, p.languages)
 
 	// Phase 1: Build symbol mapping from definitions.
+	//
+	// Coverage counts graph nodes, not definitions: an index names a method
+	// and each of its parameters, and lists a file once per project that
+	// compiles it, so several definitions land on one node.
+	covered := make(map[string]struct{})
 	for _, doc := range index.Documents {
 		relPath := scipGraphPath(repoPrefix, doc.RelativePath)
 		for _, occ := range doc.Occurrences {
-			if !occ.IsDefinition() {
+			if !occ.IsDefinition() || isDocumentLocalSymbol(occ.Symbol) {
 				continue
 			}
 			line := occ.StartLine()
-			node := matchSCIPNodeByLine(nodesByFile[relPath], line, true)
-			if node == nil {
-				// Try by name.
-				symName := extractSymbolName(occ.Symbol)
-				if symName != "" {
-					node = matchSCIPNodeByName(nodesByFile[relPath], symName)
+			var node *graph.Node
+			if paramKind, paramName, ok := scipParameterSymbol(occ.Symbol); ok {
+				// A parameter is mapped to its own node or to none: the
+				// declaration it belongs to must not stand in for it.
+				node = matchSCIPParameterNode(nodesByFile[relPath], line, paramKind, paramName)
+			} else {
+				container := scipSymbolNamesContainer(occ.Symbol)
+				node = matchSCIPNodeByLine(nodesByFile[relPath], line, true)
+				if node != nil && !container && isContainerNodeKind(node.Kind) {
+					// The symbol is a member and the only node on its line is the
+					// type or namespace around it: the graph has no node for this
+					// member. The container must not stand in for it, and neither
+					// may a same-named member elsewhere in the file — with a single
+					// implementing class, the name lookup below would hand the
+					// interface's member to that class's method.
+					continue
+				}
+				if node == nil {
+					// Try by name.
+					symName := extractSymbolName(occ.Symbol)
+					if symName != "" {
+						node = matchSCIPNodeByName(nodesByFile[relPath], symName, container)
+					}
 				}
 			}
 			if node != nil {
 				symMap.Add(occ.Symbol, node.ID)
-				result.SymbolsCovered++
+				covered[node.ID] = struct{}{}
 			}
 		}
 	}
+	result.SymbolsCovered = len(covered)
 
 	// Count total symbols through language predicates. A provider language list
 	// is tiny, and each store evaluates it without materializing unrelated nodes.
@@ -278,7 +301,7 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 	for _, doc := range index.Documents {
 		relPath := scipGraphPath(repoPrefix, doc.RelativePath)
 		for _, occ := range doc.Occurrences {
-			if occ.IsDefinition() {
+			if occ.IsDefinition() || isDocumentLocalSymbol(occ.Symbol) {
 				continue
 			}
 
@@ -325,22 +348,42 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 
 	// Phase 2: Process reference occurrences — confirm/add edges.
 	for _, ref := range references {
+		// Determine edge kind from context.
+		kind := inferEdgeKind(ref.refNode, nodesByID[ref.defNodeID])
 		existing := candidates.Endpoint(ref.refNode.ID, ref.defNodeID)
-		if existing != nil {
-			if existing.Confidence < 1.0 {
-				semantic.ConfirmEdge(existing, p.Name())
-				confirmedEdges = append(confirmedEdges, existing)
-				result.EdgesConfirmed++
+		if existing != nil && existing.Confidence < 1.0 {
+			semantic.ConfirmEdge(existing, p.Name())
+			confirmedEdges = append(confirmedEdges, existing)
+			result.EdgesConfirmed++
+		}
+		// A "spawns" companion at this same site does not stand in for the
+		// call. An awaited call carries one beside its "calls" edge, and when
+		// the extractor could not type the receiver the companion can be bound
+		// while the call is still a placeholder. Callers are read from "calls"
+		// edges, so settling for the companion left the compiler-proven call
+		// out of every who-calls answer. Any other existing edge stands: a
+		// "references" edge to a function passed as a callback is what the
+		// index's reference means there, and SCIP proves a reference, not an
+		// invocation.
+		spawnsCompanion := existing != nil && kind == graph.EdgeCalls && existing.Kind == graph.EdgeSpawns && existing.Line == ref.line
+		if existing != nil && !spawnsCompanion {
+			continue
+		}
+		if kind == graph.EdgeCalls {
+			if call := candidates.EndpointKind(ref.refNode.ID, ref.defNodeID, graph.EdgeCalls); call != nil {
+				if call.Confidence < 1.0 {
+					semantic.ConfirmEdge(call, p.Name())
+					confirmedEdges = append(confirmedEdges, call)
+					result.EdgesConfirmed++
+				}
+				continue
 			}
-		} else {
-			// Determine edge kind from context.
-			kind := inferEdgeKind(ref.refNode, nodesByID[ref.defNodeID])
-			if kind != "" {
-				edge := semantic.NewSemanticEdge(ref.refNode.ID, ref.defNodeID, kind, ref.filePath, ref.line, p.Name())
-				addedEdges = append(addedEdges, edge)
-				candidates.Add(edge)
-				result.EdgesAdded++
-			}
+		}
+		if kind != "" {
+			edge := semantic.NewSemanticEdge(ref.refNode.ID, ref.defNodeID, kind, ref.filePath, ref.line, p.Name())
+			addedEdges = append(addedEdges, edge)
+			candidates.Add(edge)
+			result.EdgesAdded++
 		}
 	}
 
@@ -470,22 +513,46 @@ func scipNodesForDocuments(g graph.Store, index *SCIPIndex, repoPrefix string, l
 	return byFile, byID
 }
 
+// scipGraphPath turns a document's relative_path into the graph's file path.
+//
+// relative_path is relative to the root the indexer ran in, and the provider
+// runs every indexer with the repository root as its working directory, so the
+// graph path is the repo prefix joined to it — always. A path that happens to
+// begin with the prefix is not one that already carries it: a repository with a
+// top-level folder named after itself (a solution folder named for the product)
+// has files at <prefix>/<prefix>/…, and returning such a path unchanged filed
+// them one level too high, where nothing matched.
+//
+// The separator is normalised by hand rather than through filepath: an index
+// written on Windows uses backslashes, and it may be read on any host.
 func scipGraphPath(repoPrefix, relativePath string) string {
-	path := filepath.ToSlash(filepath.Clean(relativePath))
+	path := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(relativePath, `\`, "/")))
 	if path == "." || path == "" {
 		return ""
 	}
-	if repoPrefix == "" || path == repoPrefix || strings.HasPrefix(path, repoPrefix+"/") {
+	if repoPrefix == "" {
 		return path
 	}
 	return repoPrefix + "/" + strings.TrimPrefix(path, "/")
 }
 
-func matchSCIPNodeByLine(nodes []*graph.Node, line int, nearest bool) *graph.Node {
+// matchSCIPNodeByLine finds the smallest node containing a line.
+//
+// With declaration set the line is where a symbol other than a parameter is
+// defined. Parameter nodes are then passed over: a parameter spans the one line
+// it is written on, usually the line of the method or generic type it belongs
+// to, so it is the smallest node there and would take that declaration's
+// symbol — and with it every call and "implements" the index records for the
+// declaration. A declaration may also sit up to two lines from its node (an
+// attribute or a doc comment in between), so the nearest node is accepted.
+func matchSCIPNodeByLine(nodes []*graph.Node, line int, declaration bool) *graph.Node {
 	var best *graph.Node
 	bestSize := int(^uint(0) >> 1)
 	for _, n := range nodes {
 		if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+			continue
+		}
+		if declaration && isParameterNodeKind(n.Kind) {
 			continue
 		}
 		if n.StartLine <= line && line <= n.EndLine {
@@ -496,12 +563,12 @@ func matchSCIPNodeByLine(nodes []*graph.Node, line int, nearest bool) *graph.Nod
 			}
 		}
 	}
-	if best != nil || !nearest {
+	if best != nil || !declaration {
 		return best
 	}
 	bestDistance := int(^uint(0) >> 1)
 	for _, node := range nodes {
-		if node == nil || node.Kind == graph.KindFile || node.Kind == graph.KindImport {
+		if node == nil || node.Kind == graph.KindFile || node.Kind == graph.KindImport || isParameterNodeKind(node.Kind) {
 			continue
 		}
 		distance := node.StartLine - line
@@ -519,13 +586,105 @@ func matchSCIPNodeByLine(nodes []*graph.Node, line int, nearest bool) *graph.Nod
 	return best
 }
 
-func matchSCIPNodeByName(nodes []*graph.Node, name string) *graph.Node {
+// matchSCIPNodeByName finds the one node of a file that a symbol can only mean
+// by its name: the same kind of thing (container or member) and the only node
+// of that kind so named. Several classes of one file routinely declare the same
+// method name, and taking the first would hand one class's method the facts the
+// index recorded for another's — or for an interface member the graph has no
+// node for at all. An ambiguous name therefore matches nothing. Parameter nodes
+// are not candidates: a parameter symbol is matched by matchSCIPParameterNode.
+func matchSCIPNodeByName(nodes []*graph.Node, name string, container bool) *graph.Node {
+	var found *graph.Node
 	for _, node := range nodes {
-		if node != nil && node.Name == name {
+		if node == nil || node.Name != name || isContainerNodeKind(node.Kind) != container || isParameterNodeKind(node.Kind) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = node
+	}
+	return found
+}
+
+// matchSCIPParameterNode finds the node a parameter symbol names: a node of
+// that kind, on that line, with that name. The parameters of one declaration
+// usually share a line, so the line alone cannot tell them apart.
+func matchSCIPParameterNode(nodes []*graph.Node, line int, kind graph.NodeKind, name string) *graph.Node {
+	for _, node := range nodes {
+		if node != nil && node.Kind == kind && node.Name == name && node.StartLine <= line && line <= node.EndLine {
 			return node
 		}
 	}
 	return nil
+}
+
+// scipParameterSymbol reports whether a SCIP symbol names a parameter or a type
+// parameter and, if so, the kind of node it can only mean and its name. The
+// schema writes a parameter descriptor "(name)" and a type parameter "[name]",
+// with the name in backticks when it is not a plain identifier. A method ends
+// "()." and so is neither.
+func scipParameterSymbol(symbol string) (graph.NodeKind, string, bool) {
+	var kind graph.NodeKind
+	var open byte
+	switch {
+	case strings.HasSuffix(symbol, ")"):
+		kind, open = graph.KindParam, '('
+	case strings.HasSuffix(symbol, "]"):
+		kind, open = graph.KindGenericParam, '['
+	default:
+		return "", "", false
+	}
+	body := symbol[:len(symbol)-1]
+	if strings.HasSuffix(body, "`") {
+		start := strings.LastIndexByte(body[:len(body)-1], '`')
+		if start < 1 || body[start-1] != open {
+			return "", "", false
+		}
+		return kind, body[start+1 : len(body)-1], true
+	}
+	start := strings.LastIndexByte(body, open)
+	if start < 0 || start == len(body)-1 {
+		return "", "", false
+	}
+	return kind, body[start+1:], true
+}
+
+// isParameterNodeKind reports whether a graph node is the kind of thing a
+// "(name)" or "[name]" symbol names.
+func isParameterNodeKind(kind graph.NodeKind) bool {
+	return kind == graph.KindParam || kind == graph.KindGenericParam
+}
+
+// scipSymbolNamesContainer reports whether a SCIP symbol names a type or a
+// namespace rather than a member of one. The schema's last descriptor suffix
+// says which: "#" closes a type, "/" a namespace; a method ends "().", a term
+// ".", a parameter ")", a type parameter "]".
+func scipSymbolNamesContainer(symbol string) bool {
+	return strings.HasSuffix(symbol, "#") || strings.HasSuffix(symbol, "/")
+}
+
+// isContainerNodeKind reports whether a graph node is the kind of thing a
+// "#" or "/" symbol names.
+func isContainerNodeKind(kind graph.NodeKind) bool {
+	switch kind {
+	case graph.KindType, graph.KindInterface, graph.KindPackage, graph.KindModule:
+		return true
+	}
+	return false
+}
+
+// isDocumentLocalSymbol reports whether a SCIP symbol is scoped to the one
+// document it appears in. The schema spells such a symbol "local <id>" and
+// indexers restart the ids in every document, so "local 7" in one file and
+// "local 7" in another are unrelated: a local variable here, a lambda parameter
+// there. Keying them in the repository-wide symbol map joins every file's
+// locals to whichever file was read last, and a reference to one then becomes a
+// compiler-grade "calls" edge from its enclosing method to an unrelated method
+// in another file. Locals are not graph nodes, so there is nothing for them to
+// confirm; they are left out of the import entirely.
+func isDocumentLocalSymbol(symbol string) bool {
+	return strings.HasPrefix(symbol, "local ")
 }
 
 // inferEdgeKind determines the edge kind from the node types.
@@ -671,10 +830,15 @@ func decodeSCIPProtobuf(data []byte) (*SCIPIndex, error) {
 	// Minimal protobuf wire format decoder for SCIP Index message.
 	// SCIP Index has: field 1 = Metadata, field 2 = Document[], field 3 = ExternalSymbol[]
 	//
-	// Document has: field 4 = relative_path, field 2 = Occurrence[], field 3 = SymbolInformation[]
+	// Document has: field 1 = relative_path, field 2 = Occurrence[], field 3 = SymbolInformation[]
+	// (field 4 is the document's language, not its path)
 	// Occurrence has: field 1 = range (repeated int32), field 2 = symbol (string), field 3 = symbol_roles (int32)
 	// SymbolInformation has: field 1 = symbol (string), field 3 = documentation (repeated string), field 4 = Relationship[]
-	// Relationship has: field 1 = symbol (string), field 2 = is_implementation (bool)
+	// Relationship has: field 1 = symbol (string), field 2 = is_reference (bool),
+	// field 3 = is_implementation (bool), field 4 = is_type_definition (bool)
+	//
+	// These numbers are the published schema's (scip.proto in
+	// github.com/sourcegraph/scip); wire_format_test.go pins them.
 
 	index := &SCIPIndex{}
 
@@ -731,7 +895,7 @@ func decodeSCIPDocument(data []byte) (*SCIPDocument, error) {
 		}
 
 		switch fieldNum {
-		case 4: // relative_path (string)
+		case 1: // relative_path (string)
 			s, err := reader.readString(wireType)
 			if err != nil {
 				return nil, err
@@ -881,18 +1045,18 @@ func decodeSCIPRelationship(data []byte) (*SCIPRelationship, error) {
 				return nil, err
 			}
 			rel.Symbol = s
-		case 2: // is_implementation (bool)
-			v, err := reader.readVarint()
-			if err != nil {
-				return nil, err
-			}
-			rel.IsImplementation = v != 0
-		case 3: // is_reference (bool)
+		case 2: // is_reference (bool)
 			v, err := reader.readVarint()
 			if err != nil {
 				return nil, err
 			}
 			rel.IsReference = v != 0
+		case 3: // is_implementation (bool)
+			v, err := reader.readVarint()
+			if err != nil {
+				return nil, err
+			}
+			rel.IsImplementation = v != 0
 		case 4: // is_type_definition (bool)
 			v, err := reader.readVarint()
 			if err != nil {

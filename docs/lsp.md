@@ -171,6 +171,93 @@ line per running server carrying its workspace, `last_used` age, and
 `in_use` pin count. Newly enabled specs show up only after the first
 request that needs them.
 
+## SCIP index tools
+
+A language server answers one request at a time. A
+[SCIP](https://github.com/sourcegraph/scip) indexer instead compiles the
+whole repository once and writes every definition, reference and
+implementation relationship to one file. Gortex can run such a tool and
+import its index, which confirms the edges the compiler agrees with and
+adds the ones tree-sitter could not see, at the `lsp_resolved` tier.
+
+No SCIP indexer runs unless an entry names it. Add one per tool:
+
+```yaml
+semantic:
+  enabled: true
+  providers:
+    - name: scip-csharp
+      command: scip-dotnet
+      args: [index]
+      languages: [csharp]
+      priority: 1
+      enabled: true
+    - name: scip-rust
+      command: rust-analyzer
+      args: [scip, .]
+      languages: [rust]
+      priority: 1
+      enabled: true
+    - name: scip-typescript
+      command: scip-typescript
+      args: [index]
+      languages: [typescript, javascript]
+      priority: 1
+      enabled: true
+    - name: scip-python
+      command: scip-python
+      args: [index]
+      languages: [python]
+      priority: 1
+      enabled: true
+```
+
+How an entry is read:
+
+- `name` must start with `scip-` and `command` must be set; that pair is
+  what selects the SCIP importer rather than a language server. In logs
+  and `gortex daemon status` the provider is reported as
+  `scip-<first language>`, so naming the entry the same way keeps the two
+  in step.
+- `command` is looked up on `PATH`, or give a full path. The provider is
+  skipped when the command cannot be found.
+- Gortex runs the command in the repository root with `--output <file>`
+  appended to `args`, and sets `SCIP_OUTPUT` to the same path. A tool
+  that ignores both and writes `index.scip` or `dump.scip` in the
+  repository root is picked up from there.
+- `mode: definitions` imports definitions only and skips the reference
+  edges.
+- The entries are read from the daemon's own configuration, for example
+  the file given to `gortex daemon start --config`. A repository's own
+  `.gortex.yaml` does not add one: an entry is a command the daemon
+  executes, and the daemon builds its provider list from its own
+  configuration only.
+
+What to expect:
+
+- The tool runs when a repository is first indexed, and again on a daemon
+  start that finds the repository's files changed. To run it again with
+  nothing changed, start the daemon once with
+  `GORTEX_WARMUP_FORCE_ENRICH=1`. It is a whole-repository run each time:
+  an edit is not reflected in the imported edges until the next run.
+- An entry that lists two languages runs the tool once for each.
+- The run shares the per-repository enrichment time limit: ten minutes
+  plus 40 ms per symbol node, capped at ninety minutes, or exactly
+  `GORTEX_LSP_ENRICH_TIMEOUT` when that is set. A tool still running at
+  the limit is stopped and nothing is imported.
+- The tool has to be able to compile the repository. Restore or install
+  its dependencies first (`dotnet restore`, `npm install`, a Python
+  environment); a project the tool cannot load contributes no edges.
+
+Tools the import has been run against:
+
+| Language                | Tool                             | Notes |
+| ----------------------- | -------------------------------- | ----- |
+| C#                      | `scip-dotnet` 0.2.16             | Run on a 19,900-file repository with several solutions. `index` with no path uses the solution in the repository root; list the solutions after `index` when there are several or they live in subdirectories. |
+| Rust                    | `rust-analyzer scip` (1.95.0)    | Small sample only. Calls through a trait object and a generic resolve. |
+| TypeScript / JavaScript | `scip-typescript` 0.5.2          | Small sample only. Needs a `tsconfig.json` in the repository root, or add `--infer-tsconfig`. Calls through an interface method are not attributed, because the TypeScript extractor emits no node for an interface's method signatures. |
+| Python                  | `scip-python` 0.6.8              | Two repositories of about 300 Python files each, in under 30 seconds. It reads every Python file under the repository root, tracked or not, so a local virtual environment or generated output inside the checkout multiplies its work: one such checkout had not finished after 46 minutes, and its tracked files alone took four. It also needs git, or `--project-version`, to name the project. On Windows this release stops at start-up with an invalid regular expression error (it builds a pattern from the path separator), so it needs a fixed build there. |
+
 ## Lifecycle
 
 The router applies these defaults in `cmd/gortex/server.go` and
