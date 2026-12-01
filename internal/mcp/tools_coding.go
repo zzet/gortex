@@ -3266,7 +3266,7 @@ func (s *Server) readSingleLineAt(ctx context.Context, absPath string, lineNum i
 	if absPath == "" || s.guardSymlinkWithinRepo(ctx, absPath) != nil {
 		return ""
 	}
-	f, err := os.Open(absPath)
+	f, err := openRegularFile(absPath)
 	if err != nil {
 		return ""
 	}

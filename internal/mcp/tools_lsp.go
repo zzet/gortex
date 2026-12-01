@@ -367,8 +367,8 @@ func (s *Server) handleGetCodeActions(ctx context.Context, req mcp.CallToolReque
 }
 
 // guardCallerPath confines an agent-supplied file path to an indexed
-// repository root. It is a no-op for the local CLI / control channel
-// (confineCallerPaths == false, e.g. the `gortex` CLI verbs). It returns a
+// repository root. It is a no-op for the operator channel
+// (confineCallerPaths == false: the `gortex` CLI verbs). It returns a
 // non-nil error when an MCP agent names a path resolving outside every
 // indexed root, so a prompt-injected agent cannot drive an LSP write
 // (apply_code_action / fix_all_in_file) onto a file outside the repo that

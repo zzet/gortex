@@ -110,6 +110,13 @@ func applyValuePatterns(body string, patterns []valuePattern) (string, int) {
 var (
 	assignPattern     = assignRegexp(`[^'"` + "`" + `\s][^\n]*`)
 	assignCodePattern = assignRegexp(`[^'"` + "`" + `\s,;)]+`)
+	// anyKeyAssignPattern is assignPattern for every key, not only
+	// credential-shaped ones: inside an object under a credential key every
+	// entry is checked (schemaStructuralKey).
+	anyKeyAssignPattern = regexp.MustCompile(
+		`(?:^|[^A-Za-z0-9_.$-])([A-Za-z0-9_.$-]+)['"]?[ \t]*(?::=|[:=])[ \t]*` +
+			`(?:"""([^"]*?)"""|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|` + "`([^`\\n]*)`" + `|([^'"` + "`" + `\s][^\n]*))`,
+	)
 )
 
 func assignRegexp(unquoted string) *regexp.Regexp {
@@ -149,6 +156,23 @@ var keyPairPrefixes = map[string]bool{
 	"license": true, "storage": true, "shared": true, "session": true,
 }
 
+// pluralCredentialSegments are the credential words whose plural names a
+// list of credentials (api_keys, secrets, passwords). "tokens" is left out:
+// max_tokens and tokens_total count tokens, they do not hold any.
+var pluralCredentialSegments = map[string]bool{
+	"password": true, "passwd": true, "passphrase": true, "secret": true,
+	"apikey": true, "accesskey": true, "privatekey": true, "encryptionkey": true,
+	"signingkey": true, "masterkey": true, "accountkey": true, "key": true,
+}
+
+// singularCredentialSegment maps a plural credential word to its singular.
+func singularCredentialSegment(seg string) string {
+	if len(seg) > 1 && strings.HasSuffix(seg, "s") && pluralCredentialSegments[seg[:len(seg)-1]] {
+		return seg[:len(seg)-1]
+	}
+	return seg
+}
+
 // KeyIsCredential reports whether a key names a credential: one of its
 // segments (or a keyPairPrefixes word followed by "key") is a credential
 // word, and its last segment does not turn it into a setting about the
@@ -156,6 +180,8 @@ var keyPairPrefixes = map[string]bool{
 // counts only as the last segment (REDIS_AUTH, a docker `auth`), and "pwd"
 // only beside another segment (DB_PWD), since AUTH_PROVIDER and a bare PWD
 // are settings.
+// A plural credential word (api_keys, secrets, passwords) counts as its
+// singular: it names a list of credentials.
 func KeyIsCredential(key string) bool {
 	segs := keySegments(key)
 	if len(segs) == 0 || nonSecretSuffixes[segs[len(segs)-1]] {
@@ -163,6 +189,7 @@ func KeyIsCredential(key string) bool {
 	}
 	last := len(segs) - 1
 	for i, seg := range segs {
+		seg = singularCredentialSegment(seg)
 		switch seg {
 		case "password", "passwd", "pass", "pgpassword", "passphrase", "secret", "token",
 			"credential", "credentials", "apikey", "accesskey", "privatekey",
@@ -177,7 +204,7 @@ func KeyIsCredential(key string) bool {
 				return true
 			}
 		}
-		if keyPairPrefixes[seg] && i+1 < len(segs) && segs[i+1] == "key" {
+		if keyPairPrefixes[seg] && i+1 < len(segs) && singularCredentialSegment(segs[i+1]) == "key" {
 			return true
 		}
 		if numberedPasswordSegment.MatchString(seg) {
@@ -345,16 +372,59 @@ func redact(body string, code, env bool) (string, int) {
 		return sub[1] + Placeholder + "@"
 	})
 	n := 0
-	out, n = redactAssignments(out, code, env, 0)
+	out, n = redactAssignments(out, code, env, 0, false)
 	return out, hits + n
 }
 
 // redactAssignments redacts the value of every credential-named assignment. A
 // candidate whose key is not a credential is searched again inside its value,
 // so a connection string such as `STORAGE=…;AccountKey=…` is still found.
-func redactAssignments(body string, code, env bool, depth int) (string, int) {
+// structuredValue reports an unquoted value that opens an object or a list of
+// objects.
+func structuredValue(value string) bool {
+	v := strings.TrimSpace(value)
+	if strings.HasPrefix(v, "{") {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(v, "["); ok {
+		return strings.HasPrefix(strings.TrimSpace(rest), "{")
+	}
+	return false
+}
+
+// schemaStructuralKeys are the JSON Schema / OpenAPI keys that describe a
+// value rather than hold one. Inside an object under a credential key only
+// these stay readable; every other scalar entry is withheld.
+var schemaStructuralKeys = map[string]bool{
+	"type": true, "format": true, "description": true, "title": true, "$ref": true, "$id": true,
+	"$schema": true, "items": true, "properties": true, "additionalproperties": true,
+	"required": true, "enum": true, "const": true, "pattern": true, "minlength": true,
+	"maxlength": true, "minimum": true, "maximum": true, "nullable": true, "readonly": true,
+	"writeonly": true, "deprecated": true, "oneof": true, "anyof": true, "allof": true,
+	"in": true, "name": true, "schema": true, "style": true, "explode": true,
+}
+
+// schemaStructuralKey reports a key schemaStructuralKeys names, or an x-*
+// extension.
+func schemaStructuralKey(key string) bool {
+	k := strings.ToLower(strings.Trim(strings.TrimSpace(key), `"'`))
+	return strings.HasPrefix(k, "x-") || schemaStructuralKeys[k]
+}
+
+// maxStructureDepth bounds the recursion through one line's nested pairs
+// inside a credential key's structure; deeper text is withheld.
+const maxStructureDepth = 32
+
+// redactAssignments withholds credential-named values. under marks text that
+// lies inside an object under a credential key: there only schema structural
+// keys keep their scalar values (schemaStructuralKey), nested objects get the
+// same rule, and every other scalar entry is withheld.
+func redactAssignments(body string, code, env bool, depth int, under bool) (string, int) {
 	re := assignPattern
-	if code {
+	switch {
+	case under:
+		re = anyKeyAssignPattern
+	case code:
 		re = assignCodePattern
 	}
 	hits := 0
@@ -389,9 +459,46 @@ func redactAssignments(body string, code, env bool, depth int) (string, int) {
 		if value == "" {
 			return m
 		}
+		// An object, or a list of objects, under a credential key may be
+		// structure — a JSON Schema / OpenAPI property definition such as
+		// "password": {"type": "string"} — so it is not withheld whole: its
+		// structural entries stay readable and every other scalar entry in
+		// it, at any depth, is withheld ("password": {"value": "…"}).
+		// Scalars and scalar lists under a credential key stay withheld.
+		if !quoted && structuredValue(value) && (under || KeyIsCredential(key)) {
+			if depth < maxStructureDepth {
+				inner, n := redactAssignments(value, code, env, depth+1, true)
+				hits += n
+				return m[:start] + inner + m[end:]
+			}
+			hits++
+			return m[:start] + Placeholder + m[end:]
+		}
+		if under {
+			if schemaStructuralKey(key) {
+				// An unquoted value runs to the end of the line and can
+				// carry further pairs (`"minLength": 8, "default": "…"`).
+				if !quoted && depth < maxStructureDepth {
+					inner, n := redactAssignments(value, code, env, depth+1, true)
+					hits += n
+					return m[:start] + inner + m[end:]
+				}
+				if quoted || depth < maxStructureDepth {
+					return m
+				}
+			}
+			// An obvious non-secret (a placeholder, a reference such as
+			// `key: password` naming a Secret's key) is left as everywhere
+			// else in the redactor.
+			if value == Placeholder || IsNonSecretValue(strings.TrimSpace(value)) {
+				return m
+			}
+			hits++
+			return m[:start] + Placeholder + m[end:]
+		}
 		if !KeyIsCredential(key) {
 			if depth < 3 && !quoted {
-				inner, n := redactAssignments(value, code, env, depth+1)
+				inner, n := redactAssignments(value, code, env, depth+1, false)
 				hits += n
 				return m[:start] + inner + m[end:]
 			}

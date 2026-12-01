@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/llm/conversationlog"
 	"github.com/zzet/gortex/internal/platform"
@@ -256,6 +257,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	}
 	logger, closeLog := configureDaemonLogger(newLogger(), logPolicy, daemon.LogFilePath(), &os.Stderr, &os.Stdout)
 	defer closeLog()
+	gitcmd.SetLogger(logger)
 	exitGuard, guardErr := installDaemonExitGuard(daemon.LogFilePath(), os.Stderr)
 	if guardErr != nil {
 		logger.Warn("daemon: shutdown diagnostic log unavailable", zap.Error(guardErr))

@@ -459,6 +459,12 @@ type Server struct {
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
 
+	// outputPreWriteHook is a fault-injection seam, nil in production. It
+	// fires in writeOutputFile between the output tool's admission check and
+	// the write, the window in which a parent directory can be swapped for a
+	// link.
+	outputPreWriteHook func(path string)
+
 	// batchTransactions holds daemon-lifetime delivery receipts for atomic
 	// batch edits. sync.Map's zero value keeps directly-constructed test and
 	// embedded servers usable without constructor wiring. The write/remove
@@ -694,6 +700,17 @@ type Server struct {
 	// shipped default, or GORTEX_TOOLS) — when true, the active
 	// instruction profile does not adjust session tool surfaces.
 	toolPolicyOperatorPinned bool
+	// toolPolicyOperatorDeny is the operator's deny list (mcp.tools.deny
+	// plus GORTEX_TOOLS -name entries). Every session policy, including one
+	// built from a client-forwarded spec, excludes these tools.
+	toolPolicyOperatorDeny map[string]bool
+	// repoToolLimits caches, per repository prefix, the tool limits that
+	// repository's own config sets for its sessions (repoToolLimitsEntry).
+	repoToolLimits sync.Map
+	// nodeFileRedactions caches, per config-leaf file, how whole-file
+	// redaction changes it (redactNodeFileContext); bounded by count.
+	nodeFileRedactions     sync.Map
+	nodeFileRedactionCount atomic.Int64
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions
@@ -837,6 +854,18 @@ type sessionState struct {
 	scopeRepoAllow   map[string]bool
 	scopeWorkspaces  map[string]bool
 	scopeCWD         string
+
+	// repoLimited caches the session policy with its repository's tool
+	// limits applied (withSessionRepoLimits), valid while the policy it was
+	// derived from and the limits are unchanged. Guarded by mu.
+	repoLimitedFrom *toolPolicy
+	repoLimits      *repoToolLimits
+	repoLimited     *toolPolicy
+
+	// createdMemories are the memory ids this session created. A session
+	// bound to no workspace may update or move only these by id. Guarded
+	// by mu.
+	createdMemories map[string]bool
 
 	// planningMode, when true, removes every editing tool from this
 	// session's tool surface and hard-blocks edit calls — a runtime
@@ -2070,6 +2099,9 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	toolPolicyBase := toolPolicyBaseFromOptions(opts)
 	s.toolPolicyOperatorPinned = operatorPinnedToolPolicy(toolPolicyBase)
 	s.toolPolicy = resolveToolPolicy(toolPolicyBase, logger)
+	if deny := mergeToolPolicyEnv(toolPolicyBase).Deny; len(deny) > 0 {
+		s.toolPolicyOperatorDeny = toToolSet(deny)
+	}
 	s.lazy = newLazyToolRegistry(lazyEnabledFromEnv() || s.toolPolicy.deferMode())
 	if s.toolPolicy.deferMode() {
 		s.lazy.SetEagerPredicate(s.toolPolicy.allows)
@@ -3603,8 +3635,21 @@ func (s *Server) SetEventRules(rules []config.EventRule) {
 
 // ServeStdio starts the MCP server on stdin/stdout.
 func (s *Server) ServeStdio() error {
+	return s.ServeStdioInDir("")
+}
+
+// ServeStdioInDir serves the embedded stdio transport with cwd as the
+// session's working directory (empty keeps none). The embedded server is an
+// agent session like any other MCP client: it never carries the operator
+// marker, so caller-named paths stay confined to the indexed repository.
+func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
-	return server.ServeStdio(s.mcpServer)
+	if cwd == "" {
+		return server.ServeStdio(s.mcpServer)
+	}
+	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
+		return WithSessionCWD(ctx, cwd)
+	}))
 }
 
 // MCPServer returns the underlying MCP server instance.

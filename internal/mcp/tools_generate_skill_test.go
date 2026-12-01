@@ -47,7 +47,9 @@ func callGenerateSkill(t *testing.T, s *Server, args map[string]any) map[string]
 	t.Helper()
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = args
-	res, err := s.handleGenerateSkill(context.Background(), req)
+	// The operator channel installs into .claude/skills; agent sessions
+	// (TestGenerateSkill_AgentSessionDefaultOutputStaged) stage instead.
+	res, err := s.handleGenerateSkill(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	if res.IsError {
@@ -266,7 +268,7 @@ func TestMatchPathPattern(t *testing.T) {
 }
 
 func TestValidateSkillNameComponent(t *testing.T) {
-	valid := []string{"gortex-explore", "a", "skill_1", "...", "-leading-dash"}
+	valid := []string{"gortex-explore", "a", "skill_1", ".hidden", "-leading-dash"}
 	for _, name := range valid {
 		require.NoError(t, validateSkillNameComponent(name), "%q should be a valid component", name)
 	}
@@ -281,6 +283,9 @@ func TestValidateSkillNameComponent(t *testing.T) {
 		"trailing/",
 		`back\slash`,
 		"/absolute",
+		// Windows strips a trailing dot, so these name a different directory there.
+		"...",
+		"skill.",
 	}
 	for _, name := range invalid {
 		require.Error(t, validateSkillNameComponent(name), "%q must be refused", name)

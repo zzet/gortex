@@ -54,6 +54,9 @@ type Session struct {
 	// serving the full graph to everyone else. Empty = no preference.
 	ToolSpec string
 	ToolMode string
+	// Role is the handshake's declared role (RoleOperator for the Gortex
+	// CLI, empty for agent sessions).
+	Role string
 
 	// Conn is the underlying socket. Kept for close-on-shutdown and
 	// logging; handlers should not read from or write to it directly —
@@ -467,6 +470,15 @@ func (r *SessionRegistry) Register(conn net.Conn, h Handshake) *Session {
 	if h.Mode == ModeMCP && h.PID > 0 {
 		logicalID = h.LogicalSessionID
 	}
+	// A logical session belongs to the proxy process that claimed it. When
+	// the kernel reports a different peer for this socket, the claimed PID is
+	// not the caller's: it neither creates nor inherits a logical session.
+	// Platforms without peer credentials (zero) keep the PID-only check.
+	if logicalID != "" {
+		if peer := peerProcessID(conn); peer > 0 && peer != h.PID {
+			logicalID = ""
+		}
+	}
 
 	r.mu.Lock()
 	if logicalID != "" {
@@ -476,7 +488,8 @@ func (r *SessionRegistry) Register(conn net.Conn, h Handshake) *Session {
 			existing.ClientPID == h.PID &&
 			existing.CWD == h.CWD &&
 			existing.ToolSpec == h.Tools &&
-			existing.ToolMode == h.ToolsMode {
+			existing.ToolMode == h.ToolsMode &&
+			existing.Role == h.Role {
 			oldConn := existing.Conn
 			if oldConn != nil {
 				delete(r.byConn, oldConn)
@@ -510,6 +523,7 @@ func (r *SessionRegistry) Register(conn net.Conn, h Handshake) *Session {
 		ClientPID:        h.PID,
 		ToolSpec:         h.Tools,
 		ToolMode:         h.ToolsMode,
+		Role:             h.Role,
 		StartedAt:        time.Now(),
 		Conn:             conn,
 	}
@@ -538,6 +552,7 @@ func (r *SessionRegistry) RegisterDetached(id string, h Handshake) *Session {
 		ClientPID:        h.PID,
 		ToolSpec:         h.Tools,
 		ToolMode:         h.ToolsMode,
+		Role:             h.Role,
 		StartedAt:        time.Now(),
 	}
 	r.mu.Lock()
@@ -673,6 +688,17 @@ func (r *SessionRegistry) All() []*Session {
 // newSessionID generates a short URL-safe identifier. 8 bytes of entropy
 // gives us 16 hex chars — collision-resistant enough for a per-user
 // single-process registry without bloating log lines.
+// StatusSessionID is the form of a session id that status output shows: a
+// stable short digest. A logical MCP session id or a Streamable HTTP session
+// id works as a bearer token, so the id itself never leaves the daemon.
+func StatusSessionID(id string) string {
+	if id == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "sess#" + hex.EncodeToString(sum[:5])
+}
+
 func newSessionID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])

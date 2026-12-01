@@ -106,7 +106,7 @@ func probeTrackFamilyRoots() ([]string, error) {
 func explainTrackWorktree(path string) (json.RawMessage, error) {
 	// An unbound CWD is deliberate for this metadata-only diagnostic, just as
 	// checkoutsRelayPath avoids binding to the checkout being explained.
-	client, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeMCP, ClientName: "cli-track-guidance", Tools: cliLegacyToolSurface, ToolsMode: cliLegacyToolMode})
+	client, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeMCP, ClientName: "cli-track-guidance", Tools: cliLegacyToolSurface, ToolsMode: cliLegacyToolMode, Role: daemon.RoleOperator})
 	if err != nil {
 		return nil, err
 	}

@@ -5,7 +5,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +95,10 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 	// leaf handler — the overlay build, the freshness sweep, and the response
 	// capture below all touch the graph and can block on the same locks.
 	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
+		ctx = s.withGuardRepoRoots(ctx)
+		if refusal := hookAnalyzeRefusal(ctx, req); refusal != nil {
+			return refusal, nil
+		}
 		s.noteAcknowledgementMiddleware(ctx)
 		callerOwnsProjectionFacts := ctx.Value(requestProjectionFactsKey{}) != nil
 		acceptedBefore := 0
@@ -700,7 +703,7 @@ func overlaySHAMatches(absPath, expected string) bool {
 	if expected == "" {
 		return true
 	}
-	data, err := os.ReadFile(absPath)
+	data, err := readRegularFile(absPath)
 	if err != nil {
 		return false
 	}
