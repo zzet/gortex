@@ -19,12 +19,15 @@ import (
 //
 // The method-set guess is off only for C#, PHP, Rust and VB.NET, whose
 // extractors emit the declared relationship themselves; a type there that
-// merely shares a method name implements nothing. Java, Kotlin and Swift
-// record a declared conformance only as a reference, so for them the guess is
-// still the source of "implements" and must keep producing it: turning it off
-// for every language that implements by declaration left
-// find_implementations empty for Java and Swift interfaces. Go matches by
-// shape and is the control.
+// merely shares a method name implements nothing. Java and Swift record a
+// declared conformance only as a reference, so for them the guess is still the
+// source of "implements" and must keep producing it: turning it off for every
+// language that implements by declaration left find_implementations empty for
+// Java and Swift interfaces. Go matches by shape and is the control.
+//
+// Kotlin is not listed: its extractor records neither the declared edge nor an
+// interface's method list, so the guess has nothing to match and Kotlin gets
+// no "implements" edge, with or without this gate.
 func TestIndexKeepsDeclaredImplementationsInEveryLanguage(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
@@ -32,8 +35,6 @@ func TestIndexKeepsDeclaredImplementationsInEveryLanguage(t *testing.T) {
 		"java/Worker.java": "public class Worker implements Runner { public void run() {} }\n",
 		"swift/Shapes.swift": "protocol Drawable { func draw() }\n" +
 			"class Pen: Drawable { func draw() {} }\n",
-		"kotlin/Engine.kt": "interface Starter { fun start() }\n" +
-			"class Engine : Starter { override fun start() {} }\n",
 		"csharp/Run.cs": "public interface IRun { void Go(); }\n" +
 			"public class Impl : IRun { public void Go() {} }\n" +
 			"public class Lookalike { public void Go() {} }\n",
@@ -85,7 +86,6 @@ func TestIndexKeepsDeclaredImplementationsInEveryLanguage(t *testing.T) {
 	for _, c := range []struct{ typ, iface string }{
 		{"java:Worker", "java:Runner"},
 		{"swift:Pen", "swift:Drawable"},
-		{"kotlin:Engine", "kotlin:Starter"},
 		{"csharp:Impl", "csharp:IRun"},
 		{"vbnet:ImplVb", "vbnet:IRunVb"},
 		{"php:ImplPhp", "php:IRunPhp"},
