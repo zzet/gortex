@@ -40,6 +40,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		"app.properties":       "db.password=PropsSecretValue123\n",
 		"docker/config.json":   "{\"auths\":{\"ghcr.io\":{\"auth\":\"RG9ja2VyQXV0aFZhbHVlMTIz\"}}}\n",
 		"deploy/secret.yaml":   "apiVersion: v1\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZTEyMw==\nstringData:\n  conn: postgres://u:UrlPassValue123@db/x\n",
+		"config/multi.yaml":    "password: |\n  BlockSecretValue1\napi_key:\n  NextLineSecret1\napi_token:\n  - ListSecretValue1\nname: plain\n",
 	}
 	for p, c := range files {
 		abs := filepath.Join(dir, p)
@@ -136,6 +137,13 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	}
 	require.Contains(t, call("search_text", map[string]any{"query": "DB_PASSWORD"}), ".env",
 		"a query that still matches the redacted line keeps its row")
+	// Values spanning lines (a block scalar, a value on the line after its
+	// key, a list under a credential key) are withheld by file reads, and
+	// text search must not serve or confirm them either.
+	for _, sec := range []string{"BlockSecretValue1", "NextLineSecret1", "ListSecretValue1"} {
+		require.NotContains(t, call("read_file", map[string]any{"path": "config/multi.yaml"}), sec)
+		require.NotContains(t, call("search_text", map[string]any{"query": sec[:len(sec)-1], "format": "json"}), sec)
+	}
 	// Differential probes: a right and a wrong guess at the withheld value
 	// must produce byte-identical answers — rows, counts, the limit cut and
 	// the truncation stamp.
@@ -152,6 +160,18 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 			{"query": "DB_PASSWORD=Env[S]|PLAIN=hello|host: localhost|func helper", "regexp": true, "limit": 1, "format": "json"},
 			{"query": "DB_PASSWORD=Env[X]|PLAIN=hello|host: localhost|func helper", "regexp": true, "limit": 1, "format": "json"},
 		},
+		"block scalar value": {
+			{"query": "BlockSecretValue[1]", "regexp": true, "format": "json"},
+			{"query": "BlockSecretValue[9]", "regexp": true, "format": "json"},
+		},
+		"value on the line after its key": {
+			{"query": "NextLineSecret[1]", "regexp": true, "format": "json"},
+			{"query": "NextLineSecret[9]", "regexp": true, "format": "json"},
+		},
+		"list item under a credential key": {
+			{"query": "ListSecretValue1", "format": "json"},
+			{"query": "ListSecretValue9", "format": "json"},
+		},
 		"literal containing the placeholder word": {
 			{"query": "redacted", "format": "json"},
 			{"query": "redactex", "format": "json"},
@@ -161,8 +181,10 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		require.Equal(t, stripQuery(call("search_text", wrong)), stripQuery(call("search_text", right)), "search_text %s", label)
 	}
 	for label, pair := range map[string][2]map[string]any{
-		"env value":  {{"use_site": "DB_PASSWORD=Env[S]", "regex": true, "format": "json"}, {"use_site": "DB_PASSWORD=Env[X]", "regex": true, "format": "json"}},
-		"yaml value": {{"use_site": "password: Yaml[S]", "regex": true, "format": "json"}, {"use_site": "password: Yaml[X]", "regex": true, "format": "json"}},
+		"env value":    {{"use_site": "DB_PASSWORD=Env[S]", "regex": true, "format": "json"}, {"use_site": "DB_PASSWORD=Env[X]", "regex": true, "format": "json"}},
+		"yaml value":   {{"use_site": "password: Yaml[S]", "regex": true, "format": "json"}, {"use_site": "password: Yaml[X]", "regex": true, "format": "json"}},
+		"block scalar": {{"use_site": "BlockSecretValue[1]", "regex": true, "format": "json"}, {"use_site": "BlockSecretValue[9]", "regex": true, "format": "json"}},
+		"list item":    {{"use_site": "ListSecretValue1", "format": "json"}, {"use_site": "ListSecretValue9", "format": "json"}},
 	} {
 		right, wrong := pair[0], pair[1]
 		require.Equal(t, stripQuery(call("find_declaration", wrong)), stripQuery(call("find_declaration", right)), "find_declaration %s", label)

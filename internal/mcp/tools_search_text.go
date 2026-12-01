@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -28,28 +29,95 @@ type enrichedTextMatch struct {
 	SymbolName string `json:"symbol_name,omitempty"`
 }
 
+// fileRedaction is how redaction changes one file: the redacted text of each
+// line it changes (lines), or all when it changes the line structure. ok is
+// false when the file could not be read.
+type fileRedaction struct {
+	ok    bool
+	all   bool
+	lines map[int]string
+}
+
+// fileRedactionLookup returns a per-request lookup of how redaction changes
+// each file, reading and redacting each file at most once. A multi-line value
+// (a YAML block scalar, a value on the line after its key, a list under a
+// credential key, a PEM body) is only withheld when the whole file is
+// redacted, so a line's own redaction is not enough to tell whether it holds
+// a secret. abs maps a match path to the file to read; nil resolves graph
+// paths.
+func (s *Server) fileRedactionLookup(ctx context.Context, abs func(string) (string, bool)) func(path, language string) fileRedaction {
+	if abs == nil {
+		abs = func(path string) (string, bool) {
+			p, err := s.resolveGraphPath(ctx, path)
+			return p, err == nil
+		}
+	}
+	var mu sync.Mutex
+	cache := map[string]fileRedaction{}
+	return func(path, language string) fileRedaction {
+		mu.Lock()
+		defer mu.Unlock()
+		if fr, ok := cache[path]; ok {
+			return fr
+		}
+		fr := fileRedaction{}
+		if file, ok := abs(path); ok {
+			if raw, err := s.readFileWithinRepo(ctx, file); err == nil {
+				fr.ok = true
+				red := s.redactForRead(language, path, string(raw))
+				if red != string(raw) {
+					before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
+					if len(before) != len(after) {
+						fr.all = true
+					} else {
+						fr.lines = map[int]string{}
+						for i := range before {
+							if before[i] != after[i] {
+								fr.lines[i+1] = strings.TrimSuffix(after[i], "\r")
+							}
+						}
+					}
+				}
+			}
+		}
+		cache[path] = fr
+		return fr
+	}
+}
+
 // redactTextMatches redacts each match's line and keeps only the rows the
 // redacted text alone supports. The text searchers match raw file bytes, so a
 // row whose line had a value withheld would otherwise confirm that value: a
 // regex or literal probing the secret one character at a time selects the
 // row only when its guess is right, while the served text shows only the
-// placeholder. In regexp mode every row whose line was redacted is withheld
-// (an alternation can always match the placeholder); in literal mode a row is
-// kept only when the literal occurs in the redacted line outside every
-// placeholder — those bytes are on disk whatever the secret is. literal, when
-// set, replaces the plain substring test (e.g. a word-boundary match). It
-// returns the kept matches, their Text redacted, and how many were withheld.
-func (s *Server) redactTextMatches(matches []trigram.Match, query string, regexpMode bool, literal func(text, query string) bool) ([]trigram.Match, int) {
+// placeholder. Whether a line is redacted is decided over the whole file
+// (fileRedactionLookup), so a value spanning lines counts. In regexp mode
+// every row whose line was redacted is withheld (an alternation can always
+// match the placeholder); in literal mode a row is kept only when the literal
+// occurs in the redacted line outside every placeholder — those bytes are on
+// disk whatever the secret is. literal, when set, replaces the plain
+// substring test (e.g. a word-boundary match). It returns the kept matches,
+// their Text redacted, and how many were withheld.
+func (s *Server) redactTextMatches(ctx context.Context, matches []trigram.Match, query string, regexpMode bool, literal func(text, query string) bool) ([]trigram.Match, int) {
 	if literal == nil {
 		literal = strings.Contains
 	}
+	lookup := s.fileRedactionLookup(ctx, nil)
 	kept := matches[:0:0]
 	dropped := 0
 	for _, m := range matches {
 		text := s.redactForRead("", m.Path, m.Text)
-		if text != m.Text {
+		redacted := text != m.Text
+		if fr := lookup(m.Path, ""); fr.ok {
+			if fr.all {
+				redacted, text = true, ""
+			} else if line, ok := fr.lines[m.Line]; ok {
+				redacted, text = true, line
+			}
+		}
+		if redacted {
 			masked := strings.ReplaceAll(text, secretredact.Placeholder, "\x00")
-			if regexpMode || !literal(masked, query) {
+			if regexpMode || text == "" || !literal(masked, query) {
 				dropped++
 				continue
 			}
@@ -234,7 +302,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 			matches = filterTextMatchesByPath(matches, pathFilter, repoPrefixes)
 		}
 		matches = s.filterTextMatchesByResolvedScope(ctx, matches, resolved)
-		return s.redactTextMatches(matches, query, useRegexp, nil)
+		return s.redactTextMatches(ctx, matches, query, useRegexp, nil)
 	}
 	matches, searchedRaw, refusal := searchRedactedTextMatches(limit, search, filter)
 	if refusal != nil {

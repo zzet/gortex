@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -276,50 +275,13 @@ func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Targ
 	for _, t := range targets {
 		abs[t.GraphPath] = t.AbsPath
 	}
-	type redactedLines struct {
-		all   bool
-		lines map[int]bool
-	}
-	cache := map[string]*redactedLines{}
-	var mu sync.Mutex
-	linesFor := func(m *astquery.Match) *redactedLines {
-		mu.Lock()
-		defer mu.Unlock()
-		if r, ok := cache[m.File]; ok {
-			return r
-		}
-		r := &redactedLines{}
-		cache[m.File] = r
-		path, ok := abs[m.File]
-		if !ok {
-			r.all = true
-			return r
-		}
-		raw, err := s.readFileWithinRepo(ctx, path)
-		if err != nil {
-			r.all = true
-			return r
-		}
-		red := s.redactForRead(m.Language, m.File, string(raw))
-		if red == string(raw) {
-			return r
-		}
-		before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
-		if len(before) != len(after) {
-			r.all = true
-			return r
-		}
-		r.lines = map[int]bool{}
-		for i := range before {
-			if before[i] != after[i] {
-				r.lines[i+1] = true
-			}
-		}
-		return r
-	}
+	lookup := s.fileRedactionLookup(ctx, func(path string) (string, bool) {
+		p, ok := abs[path]
+		return p, ok
+	})
 	return func(m *astquery.Match) bool {
-		r := linesFor(m)
-		if r.all {
+		fr := lookup(m.File, m.Language)
+		if !fr.ok || fr.all {
 			return false
 		}
 		end := m.EndLine
@@ -327,7 +289,7 @@ func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Targ
 			end = m.Line
 		}
 		for line := m.Line; line <= end; line++ {
-			if r.lines[line] {
+			if _, redacted := fr.lines[line]; redacted {
 				return false
 			}
 		}

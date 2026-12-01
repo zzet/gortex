@@ -88,7 +88,7 @@ func (s *Server) handleFindDeclaration(ctx context.Context, req mcp.CallToolRequ
 		}
 		return found, nil
 	}, func(found []trigram.Match) ([]trigram.Match, int) {
-		return s.redactTextMatches(found, useSite, isRegex, nil)
+		return s.redactTextMatches(ctx, found, useSite, isRegex, nil)
 	})
 	if refusal != nil {
 		return refusal, nil
