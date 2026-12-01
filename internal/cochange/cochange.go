@@ -113,6 +113,7 @@ func MineContext(ctx context.Context, root string, opts Options) (Result, error)
 	}
 	out, err := mineCommandOutput(ctx, cmd)
 	if err != nil {
+		gitcmd.NoteMissingObjects(root, err)
 		return empty, fmt.Errorf("cochange git log: %w", err)
 	}
 

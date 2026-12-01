@@ -44,6 +44,7 @@ func mineFixCommits(ctx context.Context, root string, maxScan int) []fixCommit {
 	}
 	out, err := cmd.Output()
 	if err != nil {
+		gitcmd.NoteMissingObjects(root, err)
 		return nil
 	}
 	var commits []fixCommit

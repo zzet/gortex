@@ -151,6 +151,9 @@ func run(ctx context.Context, dir string, env []string, configure func(*exec.Cmd
 		if len(args) > 0 {
 			name = args[0]
 		}
+		if env == nil {
+			noteMissingObjects(dir, stderr.Bytes())
+		}
 		// A child the context killed exits on the signal, and exec reports
 		// that exit status, not ctx.Err(). Wrap both, so a caller can tell its
 		// own cancellation from a git failure and still read the exit status.

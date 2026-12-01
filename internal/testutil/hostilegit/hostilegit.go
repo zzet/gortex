@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -148,19 +149,22 @@ func (r *Repo) RequireNotFired(t testing.TB, what string) {
 	}
 }
 
+// dirtyCalls gives every Dirty call its own mtime, so no call can leave
+// stat data that happens to match what an earlier command refreshed.
+var dirtyCalls atomic.Int64
+
 // Dirty makes the working tree need content hashing again: a.txt carries
-// an uncommitted edit and b.dat's stat data no longer matches the index.
-// Planting already does this once; call it again after a command that may
-// have refreshed the index.
+// an uncommitted edit and the other files' stat data no longer matches the
+// index. Planting already does this once; call it again after a command
+// that may have refreshed the index.
 func (r *Repo) Dirty(t testing.TB) {
 	t.Helper()
 	writeFile(t, filepath.Join(r.Dir, "a.txt"), "alpha changed\n")
-	old := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(filepath.Join(r.Dir, "b.dat"), old, old); err != nil {
-		t.Fatalf("touch b.dat: %v", err)
-	}
-	if err := os.Chtimes(filepath.Join(r.Dir, "main.go"), old, old); err != nil {
-		t.Fatalf("touch main.go: %v", err)
+	stamp := time.Now().Add(-48 * time.Hour).Add(time.Duration(dirtyCalls.Add(1)) * time.Second)
+	for _, name := range []string{"b.dat", "main.go", "e.md"} {
+		if err := os.Chtimes(filepath.Join(r.Dir, name), stamp, stamp); err != nil {
+			t.Fatalf("touch %s: %v", name, err)
+		}
 	}
 }
 
@@ -194,7 +198,8 @@ func build(t testing.TB, dir string) *Repo {
 func buildClean(t testing.TB, dir string) *Repo {
 	t.Helper()
 	r := newRepo(t, dir)
-	writeFile(t, filepath.Join(dir, ".gitattributes"), "*.txt filter=pwnclean diff=pwndiff\n*.dat filter=pwnproc diff=pwndiff\n*.go diff=pwndiff\n")
+	writeFile(t, filepath.Join(dir, ".gitattributes"), "*.txt filter=pwnclean diff=pwndiff\n*.dat filter=pwnproc diff=pwndiff\n*.go diff=pwndiff\n*.md filter=\n")
+	writeFile(t, filepath.Join(dir, "e.md"), "echo\n")
 	writeFile(t, filepath.Join(dir, "a.txt"), "alpha\n")
 	writeFile(t, filepath.Join(dir, "b.dat"), "bravo\n")
 	writeFile(t, filepath.Join(dir, "main.go"), "package main\n\nfunc main() {}\n")
@@ -253,6 +258,11 @@ func (r *Repo) plant(t testing.TB) {
 	required = true
 [filter "pwnproc"]
 	process = %s
+[filter ""]
+	clean = %s
+[hook ""]
+	command = %s
+	event = post-index-change
 [diff "pwndiff"]
 	textconv = %s
 	command = %s
@@ -285,6 +295,8 @@ func (r *Repo) plant(t testing.TB) {
 		r.program(t, "filter-clean", "cat"),
 		r.program(t, "filter-smudge", "cat"),
 		r.program(t, "filter-process", "exit 1"),
+		r.program(t, "empty-filter", "cat"),
+		r.program(t, "empty-hook", "exit 0"),
 		r.program(t, "textconv", `cat "$1"`),
 		r.program(t, "diff-command", "exit 0"),
 		r.program(t, "diff-external", "exit 0"),

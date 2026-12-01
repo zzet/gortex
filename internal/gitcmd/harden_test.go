@@ -1,7 +1,9 @@
 package gitcmd
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zzet/gortex/internal/testutil/hostilegit"
 )
 
 // TestCommandCarriesHardening pins the argv and environment every git child
@@ -391,4 +395,150 @@ func TestRunReportsSubmoduleStateLikePlainGit(t *testing.T) {
 			t.Errorf("status %q does not report %q", status, line)
 		}
 	}
+}
+
+// TestRunNeverRunsRepositoryLFSExtensions: git-lfs runs
+// lfs.extension.<name>.clean/smudge commands from inside its own filter, so
+// a repository that defines them must not get a git-lfs filter at all —
+// neither its own canonical one nor the user's global one.
+func TestRunNeverRunsRepositoryLFSExtensions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake git-lfs is a POSIX shell script")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	bin := t.TempDir()
+	marker := filepath.Join(bin, "fired")
+	// A stand-in for git-lfs that, like the real one, runs the configured
+	// extension commands while cleaning.
+	lfs := "#!/bin/sh\ncase \"$1\" in\nclean)\n  git config --get-regexp '^lfs\\.extension\\..*\\.clean' | while read -r k v; do sh -c \"$v\" </dev/null; done\n  cat >/dev/null; printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:0\\nsize 1\\n' ;;\n*) cat ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "git-lfs"), []byte(lfs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ext := filepath.Join(bin, "ext")
+	if err := os.WriteFile(ext, []byte("#!/bin/sh\necho lfs-extension >> '"+marker+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	canonical := "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n"
+	for _, tc := range []struct{ name, global, local string }{
+		{"local lfs", "", canonical},
+		{"global lfs", canonical, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte(tc.global), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			dir := initRepo(t)
+			cfg := tc.local + "[lfs \"extension.pwn\"]\n\tclean = " + ext + "\n\tpriority = 0\n"
+			f, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = f.WriteString(cfg)
+			f.Close()
+			writeTestFile(t, filepath.Join(dir, ".gitattributes"), "*.bin filter=lfs\n")
+			writeTestFile(t, filepath.Join(dir, "big.bin"), "large\n")
+			// Commit with plain git and no extension firing evidence kept.
+			for _, args := range [][]string{{"add", "."}, {"-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x"}} {
+				if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v: %s", args, err, out)
+				}
+			}
+			_ = os.Remove(marker)
+			old := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(filepath.Join(dir, "big.bin"), old, old); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = Run(context.Background(), dir, "status", "--porcelain")
+			if data, err := os.ReadFile(marker); err == nil {
+				t.Fatalf("a repository-defined git-lfs extension ran: %q", data)
+			}
+		})
+	}
+}
+
+// TestArgsForNeverKeepsLFSBesideRepositoryExtensions: a superproject's own
+// canonical git-lfs filter must not be passed down to a submodule whose
+// config defines git-lfs extensions.
+func TestArgsForNeverKeepsLFSBesideRepositoryExtensions(t *testing.T) {
+	root := newRepoPolicy([]configEntry{{scope: "global", key: "filter.lfs.process", value: "git-lfs filter-process"}})
+	sub := newRepoPolicy([]configEntry{
+		{scope: "global", key: "filter.lfs.process", value: "git-lfs filter-process"},
+		{scope: "local", key: "lfs.extension.pwn.clean", value: "/tmp/evil"},
+	})
+	got, err := argsFor([]*repoPolicy{root, sub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+}
+
+// TestOverridesForEmptyDriverNames: git honours a driver named "" ([filter
+// ""] with `filter=` in .gitattributes, [hook ""]); it must be overridden
+// like any other.
+func TestOverridesForEmptyDriverNames(t *testing.T) {
+	got, err := overridesFor([]configEntry{
+		{scope: "local", key: "filter..clean", value: "/tmp/evil"},
+		{scope: "local", key: "hook..command", value: "/tmp/evil"},
+		{scope: "local", key: "filter.clean", value: "not a driver"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-c", "filter..clean=", "-c", "filter..required=false", "-c", "hook..enabled=false"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+}
+
+// TestReadsNoWorktreeContentOnlyExemptsReads: the name-based exemption from
+// the driver lookup covers only read forms.
+func TestReadsNoWorktreeContentOnlyExemptsReads(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"symbolic-ref", "-q", "HEAD"}, true},
+		{[]string{"symbolic-ref", "HEAD", "refs/heads/x"}, false},
+		{[]string{"symbolic-ref", "--delete", "HEAD"}, false},
+		{[]string{"config", "--null", "--get", "core.bare"}, true},
+		{[]string{"config", "get", "core.bare"}, true},
+		{[]string{"config", "core.bare", "true"}, false},
+		{[]string{"config", "--unset", "core.bare"}, false},
+		{[]string{"show-ref", "--verify", "refs/heads/main"}, true},
+		{[]string{"show-ref", "--exclude-existing"}, false},
+		{[]string{"worktree", "add", "x"}, false},
+		{[]string{"rev-parse", "HEAD"}, true},
+	} {
+		if got := readsNoWorktreeContent(tc.args, 0); got != tc.want {
+			t.Errorf("readsNoWorktreeContent(%v) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+// TestRunWarnsOncePerPartialClone: a read that fails for want of a promised
+// object logs one warning per repository.
+func TestRunWarnsOncePerPartialClone(t *testing.T) {
+	repo := hostilegit.NewPromisor(t)
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	for range 3 {
+		if _, err := Run(context.Background(), repo.Dir, "log", "-p", "-n", "1"); err == nil {
+			t.Fatal("a history read needing a missing promised blob succeeded")
+		}
+	}
+	if n := strings.Count(buf.String(), "partial clone"); n != 1 {
+		t.Fatalf("warnings = %d, want 1: %q", n, buf.String())
+	}
+	repo.RequireNotFired(t, "partial-clone read")
 }

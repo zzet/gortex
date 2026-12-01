@@ -2,6 +2,9 @@ package gitcmd
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/zzet/gortex/internal/testutil/hostilegit"
@@ -106,4 +109,48 @@ func TestRunNeverFetchesFromRepositoryConfiguredRemote(t *testing.T) {
 		_, _ = Run(context.Background(), repo.Dir, args...)
 		repo.RequireNotFired(t, "git "+args[0])
 	}
+}
+
+// TestRunNeverExecutesUnusualSubmodulePrograms covers submodule layouts git
+// still descends into: a .git that is a symbolic link to the git directory,
+// and a submodule that fails the ownership check discovery applies (git's
+// own child runs there with GIT_DIR=.git, which skips it).
+func TestRunNeverExecutesUnusualSubmodulePrograms(t *testing.T) {
+	shapes := [][]string{
+		{"status", "--porcelain"},
+		{"--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all"},
+		{"diff", "--name-status", "HEAD"},
+		{"diff-index", "--name-status", "HEAD"},
+	}
+	t.Run("symlinked-dotgit", func(t *testing.T) {
+		root, sub := hostilegit.NewNested(t)
+		moved := filepath.Join(root, ".git", "subgit")
+		if err := os.Rename(filepath.Join(sub.Dir, ".git"), moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(moved, filepath.Join(sub.Dir, ".git")); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		for _, args := range shapes {
+			sub.Reset(t)
+			sub.Dirty(t)
+			_, _ = Run(context.Background(), root, args...)
+			sub.RequireNotFired(t, fmt.Sprintf("git %v", args))
+		}
+	})
+	t.Run("unsafe-ownership", func(t *testing.T) {
+		root, sub := hostilegit.NewNested(t)
+		global := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(global, []byte("[safe]\n\tdirectory = "+root+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", global)
+		t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+		for _, args := range shapes {
+			sub.Reset(t)
+			sub.Dirty(t)
+			_, _ = Run(context.Background(), root, args...)
+			sub.RequireNotFired(t, fmt.Sprintf("git %v", args))
+		}
+	})
 }
