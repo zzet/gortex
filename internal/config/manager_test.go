@@ -1289,9 +1289,17 @@ func TestLoad_CwdToolPolicyRules(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(body), 0o644))
 	}
 
+	// With no operator config, a repository may still pick its preset, but
+	// that choice is not an operator pin.
+	write(repo, "mcp:\n  tools:\n    preset: full\n")
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.Equal(t, "full", cfg.MCP.Tools.Preset)
+	require.False(t, cfg.MCP.Tools.Explicit, "a repository file cannot pin the tool policy")
+
 	write(platformDir, "mcp:\n  tools:\n    deny: [write_file]\nsemantic:\n  enabled: false\n")
 	write(repo, "mcp:\n  tools:\n    preset: full\n    allow: [find_files, write_file]\n    deny: [delete_file]\nsemantic:\n  enabled: true\n")
-	cfg, err := Load("")
+	cfg, err = Load("")
 	require.NoError(t, err)
 	require.Equal(t, "full", cfg.MCP.Tools.Preset)
 	require.Equal(t, []string{"find_files"}, cfg.MCP.Tools.Allow)

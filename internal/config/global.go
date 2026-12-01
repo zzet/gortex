@@ -165,6 +165,11 @@ type GlobalMCPConfig struct {
 	// when the shared daemon is unavailable. It is off by default so multiple
 	// MCP clients cannot silently build duplicate indexes.
 	AllowEmbedded bool `mapstructure:"allow_embedded" yaml:"allow_embedded,omitempty"`
+	// Tools is the operator's MCP tool policy (preset / mode / allow /
+	// deny). Load layers it under the platform .gortex.yaml: that file's
+	// fields win, deny entries from both are kept, and setting it pins the
+	// policy the same way an operator .gortex.yaml does.
+	Tools MCPToolsConfig `mapstructure:"tools" yaml:"tools,omitempty"`
 }
 
 // MergeLLMInto layers a repo-local llm.Config over the global user

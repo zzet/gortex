@@ -50,3 +50,47 @@ func TestLoad_MCPToolsExplicitCoreDeferKeepsProvenance(t *testing.T) {
 	require.Equal(t, "defer", cfg.MCP.Tools.Mode)
 	require.True(t, cfg.MCP.Tools.Explicit, "explicit rollback must remain distinguishable from defaults")
 }
+
+// TestLoad_GlobalConfigToolPolicy: mcp.tools in the user's global
+// config.yaml is operator policy. It applies when nothing else sets the tool
+// policy, sits under the platform .gortex.yaml field by field, its deny
+// entries are always kept, and a repository file cannot drop them.
+func TestLoad_GlobalConfigToolPolicy(t *testing.T) {
+	platformHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", platformHome)
+	platformDir := filepath.Join(platformHome, "gortex")
+	require.NoError(t, os.MkdirAll(platformDir, 0o755))
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Chdir(repo)
+	write := func(path, body string) {
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+	}
+	write(filepath.Join(platformDir, "config.yaml"), "mcp:\n  allow_embedded: true\n  tools:\n    preset: full\n    deny: [write_file]\n")
+
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.Equal(t, "full", cfg.MCP.Tools.Preset, "global mcp.tools applies with no other config")
+	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny)
+	require.True(t, cfg.MCP.Tools.Explicit, "global mcp.tools is an operator pin")
+
+	gc, err := LoadGlobal(filepath.Join(platformDir, "config.yaml"))
+	require.NoError(t, err)
+	require.True(t, gc.MCP.AllowEmbedded)
+	require.Equal(t, "full", gc.MCP.Tools.Preset, "global mcp.tools survives LoadGlobal / Save")
+
+	write(filepath.Join(platformDir, ".gortex.yaml"), "mcp:\n  tools:\n    preset: readonly\n    deny: [delete_file]\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "the platform .gortex.yaml wins over the global config")
+	require.ElementsMatch(t, []string{"write_file", "delete_file"}, cfg.MCP.Tools.Deny, "global denies are kept")
+
+	require.NoError(t, os.Remove(filepath.Join(platformDir, ".gortex.yaml")))
+	write(filepath.Join(repo, ".gortex.yaml"), "mcp:\n  tools:\n    deny: []\n    allow: [write_file]\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny, "a repository cannot drop a global deny")
+	require.Empty(t, cfg.MCP.Tools.Allow)
+	require.Equal(t, "full", cfg.MCP.Tools.Preset)
+	require.True(t, cfg.MCP.Tools.Explicit)
+}

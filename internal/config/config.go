@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 
 	"github.com/zzet/gortex/internal/llm"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -1991,6 +1992,13 @@ func Load(configPath string) (*Config, error) {
 			}
 		} else if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
 			return nil, err
+		} else {
+			// No platform .gortex.yaml: the operator's tool policy is the
+			// global config's mcp.tools and any GORTEX_MCP_TOOLS_* env.
+			layerGlobalToolPolicy(&base.MCP.Tools, func(string) bool { return false })
+			if toolPolicyEnvSet() {
+				base.MCP.Tools.Explicit = true
+			}
 		}
 	}
 
@@ -2001,6 +2009,7 @@ func Load(configPath string) (*Config, error) {
 	cfg.MCP.Tools.Explicit = v.IsSet("mcp.tools") ||
 		v.IsSet("mcp.tools.preset") || v.IsSet("mcp.tools.mode") ||
 		v.IsSet("mcp.tools.allow") || v.IsSet("mcp.tools.deny")
+	layerGlobalToolPolicy(&cfg.MCP.Tools, v.IsSet)
 	cfg.Scope = cfg.Scope.MergeEnv()
 	if cwdFile != "" {
 		if dropped := stripRepoLocalExecutionConfig(cfg, base, filepath.Dir(cwdFile)); len(dropped) > 0 {
@@ -2028,6 +2037,58 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// layerGlobalToolPolicy puts the mcp.tools block of the user's global
+// config.yaml under t, an operator-level tool policy: each preset / mode /
+// allow field applies unless isSet reports the .gortex.yaml (or env) set it,
+// global deny entries are always kept, and a global block pins the policy.
+func layerGlobalToolPolicy(t *MCPToolsConfig, isSet func(string) bool) {
+	g, ok := globalToolPolicy()
+	if !ok {
+		return
+	}
+	if g.Preset != "" && !isSet("mcp.tools.preset") {
+		t.Preset = g.Preset
+	}
+	if g.Mode != "" && !isSet("mcp.tools.mode") {
+		t.Mode = g.Mode
+	}
+	if len(g.Allow) > 0 && !isSet("mcp.tools.allow") {
+		t.Allow = g.Allow
+	}
+	t.Deny = unionStrings(g.Deny, t.Deny)
+	t.Explicit = true
+}
+
+// globalToolPolicy reads mcp.tools from the global config.yaml. A missing or
+// unreadable file, or one without the block, reports false; LoadGlobal is
+// where a malformed global config is reported.
+func globalToolPolicy() (MCPToolsConfig, bool) {
+	data, err := os.ReadFile(DefaultGlobalConfigPath())
+	if err != nil {
+		return MCPToolsConfig{}, false
+	}
+	var doc struct {
+		MCP struct {
+			Tools *MCPToolsConfig `yaml:"tools"`
+		} `yaml:"mcp"`
+	}
+	if yaml.Unmarshal(data, &doc) != nil || doc.MCP.Tools == nil {
+		return MCPToolsConfig{}, false
+	}
+	return *doc.MCP.Tools, true
+}
+
+// toolPolicyEnvSet reports whether a GORTEX_MCP_TOOLS_* variable sets the
+// tool policy; the environment is the operator's own.
+func toolPolicyEnvSet() bool {
+	for _, k := range []string{"PRESET", "MODE", "ALLOW", "DENY"} {
+		if strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_"+k)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // newConfigViper returns a viper set up the way Load reads .gortex.yaml.

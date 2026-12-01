@@ -499,8 +499,9 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 	// (in defer mode they only change which tools are published eagerly;
 	// deferred tools stay discoverable) and may add deny entries. It cannot
 	// drop or override an operator deny, cannot loosen an operator policy
-	// that hard-blocks tools (hide mode or a hide-by-default preset), and
-	// the operator's pin (Explicit) is kept.
+	// that hard-blocks tools (hide mode or a hide-by-default preset). Only
+	// the operator can pin the policy (Explicit): a repository file never
+	// does, so its preset cannot outrank named-client defaults.
 	op := base.MCP.Tools
 	tools := c.MCP.Tools
 	if operatorToolPolicyHides(op) {
@@ -521,7 +522,7 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 		}
 	}
 	tools.Allow = allow
-	tools.Explicit = op.Explicit || tools.Explicit
+	tools.Explicit = op.Explicit
 	c.MCP.Tools = tools
 	// A repository may turn semantic enrichment off, not on.
 	if c.Semantic.Enabled && !base.Semantic.Enabled {
