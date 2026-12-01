@@ -100,7 +100,8 @@ type MultiIndexer struct {
 	embedder             embedding.Provider
 	repos                map[string]*RepoMetadata // repoPrefix → metadata
 	indexers             map[string]*Indexer      // repoPrefix → per-repo indexer
-	remoteHostsWorkspace func(string) bool        // reports a workspace name hosted by a configured remote (operator-owned)
+	remoteHostsMu        sync.RWMutex
+	remoteHostsWorkspace func(string) bool // a workspace name hosted by a configured remote (operator-owned); guarded by remoteHostsMu
 	slugRec              slugReconciler           // coalesces name re-evaluation after tracking changes
 	slugEntries          sync.Map                 // repoPrefix → config.RepoEntry the repo was tracked with (operator names when not in the global config)
 	configMgr            *config.ConfigManager

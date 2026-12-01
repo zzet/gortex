@@ -145,3 +145,27 @@ func TestPinningGrandfathersRemoteHostedNames(t *testing.T) {
 		}
 	}
 }
+
+// TestPinningMarkerIsWrittenWhenNothingNeededPinning: a first start that pinned
+// nothing still records completion, so a later rerun cannot pin a late
+// claimant or its dependencies.
+func TestPinningMarkerIsWrittenWhenNothingNeededPinning(t *testing.T) {
+	a, late := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(a, ".gortex.yaml"), []byte("workspace: solo\\n"), 0o644))
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(gp, []byte("repos:\\n  - path: "+a+"\\n    name: ra\\n"), 0o644))
+	cm, err := NewConfigManager(gp)
+	require.NoError(t, err)
+	marker := SlugPinningMarkerPath(cm.Global())
+	before, _ := os.ReadFile(gp)
+	assert.Empty(t, PinSharedRepoLocalSlugs(cm.Global(), marker, nil, nil))
+	_, err = os.Stat(marker)
+	require.NoError(t, err, "the marker is written even though nothing was pinned")
+	after, _ := os.ReadFile(gp)
+	assert.Equal(t, string(before), string(after), "and the config is left alone")
+
+	require.NoError(t, os.WriteFile(filepath.Join(late, ".gortex.yaml"),
+		[]byte("workspace: solo\\ncross_workspace_deps:\\n  - workspace: x\\n    modules: [m]\\n    mode: read-only\\n"), 0o644))
+	require.NoError(t, cm.Global().AddRepo(RepoEntry{Path: late, Name: "late"}))
+	assert.Empty(t, PinSharedRepoLocalSlugs(cm.Global(), marker, nil, nil), "a later start never pins the late claimant")
+}

@@ -63,6 +63,9 @@ type Router struct {
 	clientsMu    sync.Mutex
 	clients      map[string]*ServerClient
 	localExecute LocalExecutor
+	// onRosterLearned runs when roster discovery learns that a configured
+	// server hosts a workspace, so name assignments are re-evaluated.
+	onRosterLearned func()
 	// federator augments a LOCAL read result with enabled remotes'
 	// results via the read-only fan-out. nil disables federation entirely.
 	federator *Federator
@@ -82,7 +85,9 @@ type RouterConfig struct {
 	CwdResolver  CwdResolver
 	LocalSlug    string
 	LocalExecute LocalExecutor
-	Logger       *zap.Logger
+	// OnRosterLearned, when set, is called after discovery caches a hosted name.
+	OnRosterLearned func()
+	Logger          *zap.Logger
 	// Federation tunes the read-only fan-out. When the daemon builds a
 	// router it also builds a Federator over these knobs; a zero value
 	// uses the defaults. --oneshot passes no router and so no Federator.
@@ -94,11 +99,12 @@ type RouterConfig struct {
 // CwdResolver defaults to DefaultCwdResolver.
 func NewRouter(rc RouterConfig) *Router {
 	r := &Router{
-		resolveCwd:   rc.CwdResolver,
-		localSlug:    rc.LocalSlug,
-		logger:       rc.Logger,
-		clients:      make(map[string]*ServerClient),
-		localExecute: rc.LocalExecute,
+		resolveCwd:      rc.CwdResolver,
+		localSlug:       rc.LocalSlug,
+		logger:          rc.Logger,
+		clients:         make(map[string]*ServerClient),
+		localExecute:    rc.LocalExecute,
+		onRosterLearned: rc.OnRosterLearned,
 	}
 	st := &routerState{cfg: rc.Servers, rosters: rc.Rosters}
 	r.state.Store(st)
@@ -357,6 +363,9 @@ func (r *Router) discoverRoster(workspace string) {
 			continue
 		}
 		st.rosters.Set(slug, workspace, repos)
+		if r.onRosterLearned != nil {
+			r.onRosterLearned()
+		}
 		return
 	}
 }

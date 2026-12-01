@@ -530,13 +530,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// a remote marked default=true must still be proxied to, not
 		// treated as the daemon's own graph.
 		router := daemon.NewRouter(daemon.RouterConfig{
-			Servers:      scfg,
-			Rosters:      rosters,
-			CwdResolver:  daemon.GrantedWorkspaceResolver(state.multiIndexer),
-			LocalSlug:    daemon.LocalServerSentinel,
-			LocalExecute: localExec,
-			Logger:       logger,
-			Federation:   resolveFederationConfig(),
+			Servers:         scfg,
+			Rosters:         rosters,
+			CwdResolver:     daemon.GrantedWorkspaceResolver(state.multiIndexer),
+			OnRosterLearned: state.multiIndexer.RefreshSlugAssignments,
+			LocalSlug:       daemon.LocalServerSentinel,
+			LocalExecute:    localExec,
+			Logger:          logger,
+			Federation:      resolveFederationConfig(),
 		})
 		disp.SetRouter(router)
 		controller.liveRouter = router

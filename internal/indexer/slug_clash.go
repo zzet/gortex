@@ -208,7 +208,10 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 	}
 	// Names an operator-configured remote hosts are operator-owned too.
 	remote := map[string]bool{}
-	if hosts := mi.remoteHostsWorkspace; hosts != nil {
+	mi.remoteHostsMu.RLock()
+	hosts := mi.remoteHostsWorkspace
+	mi.remoteHostsMu.RUnlock()
+	if hosts != nil {
 		for _, c := range cands {
 			if cw := claimWS(c); cw != "" && hosts(cw) && c.opWS == "" {
 				remote[cw] = true
@@ -267,15 +270,16 @@ func gitFamily(root string) string {
 	if info.GitCommonDir == "" {
 		return ""
 	}
-	if info.IsWorktree && !worktreeBackLinked(root) {
+	if info.IsWorktree && !worktreeBackLinked(root, info.GitCommonDir) {
 		return ""
 	}
 	return pathkey.CanonicalPath(info.GitCommonDir)
 }
 
 // worktreeBackLinked reports whether the gitdir that root's `.git` file names
-// has a `gitdir` file pointing back at root's `.git`.
-func worktreeBackLinked(root string) bool {
+// lives directly under `<commonDir>/worktrees/` and has a `gitdir` file pointing
+// back at root's `.git`.
+func worktreeBackLinked(root, commonDir string) bool {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return false
@@ -291,6 +295,12 @@ func worktreeBackLinked(root string) bool {
 	}
 	if !filepath.IsAbs(wtGitDir) {
 		wtGitDir = filepath.Join(abs, wtGitDir)
+	}
+	// The admin directory must be one git created under the common directory's
+	// `worktrees/`; a directory inside the (hostile) tree can fake the files but
+	// not live there.
+	if !pathkey.EqualPaths(pathkey.CanonicalPath(filepath.Dir(wtGitDir)), pathkey.CanonicalPath(filepath.Join(commonDir, "worktrees"))) {
+		return false
 	}
 	back, err := os.ReadFile(filepath.Join(wtGitDir, "gitdir"))
 	if err != nil {
@@ -319,7 +329,9 @@ func (mi *MultiIndexer) SetRemoteHostsWorkspace(fn func(name string) bool) {
 	if mi == nil {
 		return
 	}
+	mi.remoteHostsMu.Lock()
 	mi.remoteHostsWorkspace = fn
+	mi.remoteHostsMu.Unlock()
 	mi.scheduleSlugReconcile()
 }
 
@@ -501,4 +513,37 @@ func (mi *MultiIndexer) reconcileSlugAssignments() (reindexed, failed int) {
 		mi.ReconcileContractEdges()
 	}
 	return reindexed, failed
+}
+
+// OperatorWorkspaceForCWD returns the workspace the cwd's repository holds by
+// operator assignment (its global-config entry's workspace, including names
+// the migration pinned), and false for a repo whose workspace is only its own
+// default or a name it claimed in its own .gortex.yaml. Remote routing follows
+// this value only: a repository cannot route its session to a remote server by
+// writing a workspace name into its own config.
+func (mi *MultiIndexer) OperatorWorkspaceForCWD(cwd string) (workspace, repoPrefix string, ok bool) {
+	if mi == nil || mi.configMgr == nil {
+		return "", "", false
+	}
+	ws, _, prefix, found := mi.ScopeForCWD(cwd)
+	if !found || ws == "" {
+		return "", "", false
+	}
+	mi.mu.RLock()
+	meta := mi.repos[prefix]
+	mi.mu.RUnlock()
+	if meta == nil {
+		return "", "", false
+	}
+	var entry *config.RepoEntry
+	if e := mi.configMgr.RepoPathLookup()(meta.RootPath); e != nil {
+		entry = e
+	} else if v, has := mi.slugEntries.Load(prefix); has {
+		remembered := v.(config.RepoEntry)
+		entry = &remembered
+	}
+	if entry == nil || entry.Workspace == "" || entry.Workspace != ws {
+		return "", "", false
+	}
+	return ws, prefix, true
 }

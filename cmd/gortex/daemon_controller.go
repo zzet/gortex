@@ -728,13 +728,14 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// First remote added after a router-less startup — build and
 		// publish a fresh router into the dispatch path.
 		c.liveRouter = daemon.NewRouter(daemon.RouterConfig{
-			Servers:      scfg,
-			Rosters:      daemon.NewWorkspaceRosterCache(60 * time.Second),
-			CwdResolver:  daemon.GrantedWorkspaceResolver(c.multiIndexer),
-			LocalSlug:    daemon.LocalServerSentinel,
-			LocalExecute: c.localExecute,
-			Logger:       c.logger,
-			Federation:   resolveFederationConfig(),
+			Servers:         scfg,
+			Rosters:         daemon.NewWorkspaceRosterCache(60 * time.Second),
+			CwdResolver:     daemon.GrantedWorkspaceResolver(c.multiIndexer),
+			OnRosterLearned: c.multiIndexer.RefreshSlugAssignments,
+			LocalSlug:       daemon.LocalServerSentinel,
+			LocalExecute:    c.localExecute,
+			Logger:          c.logger,
+			Federation:      resolveFederationConfig(),
 		})
 		if c.publishRouter != nil {
 			c.publishRouter(c.liveRouter)

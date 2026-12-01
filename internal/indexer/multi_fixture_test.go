@@ -278,6 +278,13 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 					}
 				}()
 
+				// Names go through the same grant as a tracked repo: a repo-local
+				// claim another repo already holds is not stamped here either.
+				fixtureRoots := make(map[string]string, len(resolved))
+				for _, rr := range resolved {
+					fixtureRoots[rr.prefix] = rr.absPath
+				}
+				grants := mi.assignSlugs(nil, fixtureRoots, false)
 				for _, rr := range resolved {
 					wg.Add(1)
 					go func(r resolvedRepo) {
@@ -286,8 +293,9 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 						idx := mi.newPerRepoIndexerGuardedWithMode(r.cfg.Index, batchMode)
 						idx.SetRepoPrefix(r.prefix)
 						entryCopy := r.entry
-						idx.SetWorkspaceID(resolveWorkspaceID(&entryCopy, r.cfg, r.prefix))
-						idx.SetProjectID(resolveProjectID(&entryCopy, r.cfg, r.prefix))
+						_ = entryCopy
+						idx.SetWorkspaceID(grants[r.prefix].ws)
+						idx.SetProjectID(grants[r.prefix].proj)
 						idx.SetTrackedRepoModules(trackedModules)
 						// Defer the per-repo cross-cutting passes (ResolveAll,
 						// semantic enrich, contract extract+commit) so they don't

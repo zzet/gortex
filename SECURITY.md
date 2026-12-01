@@ -373,10 +373,14 @@ an earlier repo-local claim, and a repo whose name changes is re-stamped);
 otherwise the repository gets its default name, so only operator config (global
 config `repos` entries) can place two repositories in one workspace. A
 repository's own `cross_workspace_deps` are ignored for the same reason, and
-remote routing follows the workspace the daemon granted the repository rather
-than its raw config text. Suggested shell commands built from repository paths
-quote every argument and are not produced at all when a path contains control
-characters.
+remote routing follows only the workspace an operator assigned the repository
+in the global config, never a repo-local grant or its raw config text.
+Suggested shell commands built from repository paths quote every argument and
+are not produced at all when a path contains control characters. Compact
+(one-line-per-item) tool results escape control and bidi characters for every
+tool and newlines in the node, subgraph, test-target and guard formatters; the
+remaining compact formatters still print a newline inside a name as a newline
+(documented follow-up).
 
 ### Data at rest
 

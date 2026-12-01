@@ -2,9 +2,9 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
-	"unicode"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -12,13 +12,13 @@ import (
 
 // compactField escapes the characters that could end or start a line in
 // one-line-per-item compact text: newlines, carriage returns, the Unicode line
-// and paragraph separators, other control characters and format (bidi)
-// characters. The value stays recognisable and nothing is refused, so a repo
-// with an odd filename still indexes and answers.
+// and paragraph separators, other control characters and bidi overrides and
+// isolates. The value stays recognisable and nothing is refused, so a repo with
+// an odd filename still indexes and answers.
 func compactField(s string) string {
 	clean := true
 	for _, r := range s {
-		if compactEscapable(r, true) {
+		if r == '\r' || r == '\n' || escapableRune(r) {
 			clean = false
 			break
 		}
@@ -26,37 +26,45 @@ func compactField(s string) string {
 	if clean {
 		return s
 	}
-	return escapeCompact(s, true)
+	return escapeCompactText(s, true)
 }
 
-func compactEscapable(r rune, newlines bool) bool {
-	switch r {
-	case '\n', '\r', '\u2028', '\u2029':
-		return newlines || r != '\n'
-	case '\t':
+// escapableRune reports the runes that are escaped in compact text: C0 and C1
+// controls other than tab and newline (carriage return is handled apart),
+// DEL, the Unicode line and paragraph separators, and bidi embeddings,
+// overrides and isolates. Zero-width joiners, soft hyphens and variation
+// selectors are ordinary text (emoji sequences, hyphenation) and stay.
+func escapableRune(r rune) bool {
+	switch {
+	case r == '\t' || r == '\n' || r == '\r':
 		return false
+	case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+		return true
+	case r == 0x2028 || r == 0x2029:
+		return true
+	case r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
+		return true
 	}
-	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	return false
 }
 
-func escapeCompact(s string, newlines bool) string {
+// escapeCompactText escapes escapableRune characters as \uXXXX. A carriage
+// return before a line feed is part of a CRLF line end and stays unless
+// allNewlines is set (field values, where it must not end the line); any other
+// carriage return is escaped. With allNewlines the line feed is escaped too.
+func escapeCompactText(s string, allNewlines bool) string {
 	var b strings.Builder
-	for _, r := range s {
-		if !compactEscapable(r, newlines) {
-			b.WriteRune(r)
-			continue
-		}
-		switch r {
-		case '\n':
+	rs := []rune(s)
+	for i, r := range rs {
+		switch {
+		case r == '\n' && allNewlines:
 			b.WriteString(`\n`)
-		case '\r':
+		case r == '\r' && (allNewlines || i+1 >= len(rs) || rs[i+1] != '\n'):
 			b.WriteString(`\r`)
+		case escapableRune(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
 		default:
-			if r > 0xFFFF {
-				fmt.Fprintf(&b, `\U%08x`, r)
-			} else {
-				fmt.Fprintf(&b, `\u%04x`, r)
-			}
+			b.WriteRune(r)
 		}
 	}
 	return b.String()
@@ -75,7 +83,12 @@ func (s *Server) compactControlHandler(h mcpserver.ToolHandlerFunc) mcpserver.To
 		}
 		for i, c := range res.Content {
 			if tc, ok := c.(mcp.TextContent); ok {
-				tc.Text = escapeCompact(tc.Text, false)
+				// A JSON answer already escapes its control characters; rewriting
+				// it would corrupt the encoding.
+				if json.Valid([]byte(tc.Text)) {
+					continue
+				}
+				tc.Text = escapeCompactText(tc.Text, false)
 				res.Content[i] = tc
 			}
 		}

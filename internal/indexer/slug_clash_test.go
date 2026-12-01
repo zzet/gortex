@@ -277,6 +277,20 @@ func TestWorktreeFamilyNeedsGitsBackLink(t *testing.T) {
 	write(filepath.Join(admin, "gitdir"), filepath.Join(wt, ".git")+"\n")
 	write(filepath.Join(wt, ".git"), "gitdir: "+admin+"\n")
 	write(filepath.Join(fake, ".git"), "gitdir: "+admin+"\n") // names the same admin dir, but git never listed it
+	// An in-tree admin dir that fakes every file git writes, but lives outside
+	// <common>/worktrees/.
+	spoof := filepath.Join(fake, "gitdir")
+	if err := os.MkdirAll(spoof, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(spoof, "commondir"), filepath.Join(main, ".git")+"\n")
+	write(filepath.Join(spoof, "gitdir"), filepath.Join(fake, ".git")+"\n")
+	spoofed := filepath.Join(root, "spoofed")
+	if err := os.MkdirAll(spoofed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(spoofed, ".git"), "gitdir: "+spoof+"\n")
+	write(filepath.Join(spoof, "gitdir"), filepath.Join(spoofed, ".git")+"\n")
 	want := gitFamily(main)
 	if want == "" {
 		t.Fatal("the canonical checkout has a family")
@@ -286,6 +300,9 @@ func TestWorktreeFamilyNeedsGitsBackLink(t *testing.T) {
 	}
 	if got := gitFamily(fake); got != "" {
 		t.Errorf("a hand-written .git file must not join the family: %q", got)
+	}
+	if got := gitFamily(spoofed); got != "" {
+		t.Errorf("an in-tree admin directory with every file faked must not join the family: %q", got)
 	}
 }
 
@@ -366,5 +383,64 @@ func TestStoredStampsAreReconciledAfterRestart(t *testing.T) {
 	}
 	if st.RepoSlugMismatch("hostile", "victim", "victim") == false {
 		t.Fatal("the checker must see a mismatch against another name")
+	}
+}
+
+// TestIndexAllStampsTheGrantedNameImmediately: two repos claim one name; the
+// stamp read right after IndexAll already has the second repo on its own name.
+func TestIndexAllStampsTheGrantedNameImmediately(t *testing.T) {
+	mk := func(name string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package x\n\nfunc Run() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte("workspace: team\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	a, b := mk("first"), mk("second")
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(gp, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: first\n  - path: %q\n    name: second\n", a, b)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	if _, err := mi.IndexAll(); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range g.AllNodes() {
+		switch n.RepoPrefix {
+		case "first":
+			if n.WorkspaceID != "team" {
+				t.Fatalf("the first claimant keeps the name: %s %q", n.ID, n.WorkspaceID)
+			}
+		case "second":
+			if n.WorkspaceID != "second" {
+				t.Fatalf("the second claimant is stamped with its own name at once: %s %q", n.ID, n.WorkspaceID)
+			}
+		}
+	}
+}
+
+// TestOperatorWorkspaceForCWDIgnoresRepoLocalGrants: remote routing follows an
+// operator assignment only, never a granted repo-local claim.
+func TestOperatorWorkspaceForCWDIgnoresRepoLocalGrants(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: claimant\n  - path: %q\n    name: assigned\n    workspace: ops-ws\n", a, b)
+	mi := slugClashMI(t, global, map[string]string{"claimant": a, "assigned": b}, map[string]string{"claimant": "workspace: roster-only\n"})
+	if ws, _, ok := mi.OperatorWorkspaceForCWD(a); ok {
+		t.Errorf("a repo-local grant must not route: %q", ws)
+	}
+	if ws, _, ok := mi.OperatorWorkspaceForCWD(b); !ok || ws != "ops-ws" {
+		t.Errorf("an operator-assigned workspace routes: %q %v", ws, ok)
 	}
 }

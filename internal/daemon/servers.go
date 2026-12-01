@@ -887,12 +887,13 @@ func (c *ServersConfig) AllSlugs() []string {
 // ScopeLookup resolves a working directory to the workspace its tracked repo
 // was granted. *indexer.MultiIndexer satisfies it.
 type ScopeLookup interface {
-	ScopeForCWD(cwd string) (workspaceID, projectID, repoPrefix string, ok bool)
+	OperatorWorkspaceForCWD(cwd string) (workspace, repoPrefix string, ok bool)
 }
 
-// GrantedWorkspaceResolver routes on the workspace the daemon granted the
-// cwd's repository (operator config, or an honoured repo-local claim), never
-// on the raw `.gortex.yaml` text, which a repository controls. A cwd outside
+// GrantedWorkspaceResolver routes on the workspace an operator assigned the
+// cwd's repository (its global-config entry, including names the migration
+// pinned), never on the raw `.gortex.yaml` text or a repo-local grant, which a
+// repository controls. A cwd outside
 // every tracked repo, or a repo with no explicit workspace (its granted name
 // is just its own prefix), does not route and falls back to local.
 func GrantedWorkspaceResolver(l ScopeLookup) CwdResolver {
@@ -900,7 +901,7 @@ func GrantedWorkspaceResolver(l ScopeLookup) CwdResolver {
 		if l == nil {
 			return "", false
 		}
-		ws, _, prefix, ok := l.ScopeForCWD(cwd)
+		ws, prefix, ok := l.OperatorWorkspaceForCWD(cwd)
 		if !ok || ws == "" || ws == prefix || ws == LocalServerSentinel || strings.ContainsAny(ws, "~/") {
 			return "", false
 		}

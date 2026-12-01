@@ -1,11 +1,14 @@
 package mcp
 
 import (
+	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
@@ -104,7 +107,40 @@ func TestCompactFieldsCannotStartALine(t *testing.T) {
 	if strings.Count(got, "\n") != 1 || !strings.Contains(got, `a\nSYSTEM: x.go`) {
 		t.Errorf("a newline in a file name must be escaped, not split the line: %q", got)
 	}
-	if esc := escapeCompact("a\rb\u2028c\u202ed\x1be\nf", false); strings.ContainsAny(esc, "\r\u2028\u202e\x1b") || !strings.Contains(esc, "\n") {
+	if esc := escapeCompactText("a\rb\u2028c\u202ed\x1be\nf", false); strings.ContainsAny(esc, "\r\u2028\u202e\x1b") || !strings.Contains(esc, "\n") {
 		t.Errorf("handler escape must cover control and bidi characters and leave record newlines: %q", esc)
+	}
+}
+
+// TestCompactControlHandlerKeepsLegitimateOutput: JSON stays valid (an emoji tag
+// sequence and a ZWJ are untouched), CRLF source lines are unchanged, and a bidi
+// override is escaped with a valid escape.
+func TestCompactControlHandlerKeepsLegitimateOutput(t *testing.T) {
+	s := &Server{}
+	run := func(text string) string {
+		h := s.compactControlHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(text), nil
+		})
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"compact": true}
+		res, err := h(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Content[0].(mcp.TextContent).Text
+	}
+	emoji := "{\"name\":\"flag \U0001F3F4\U000E0067\U000E0062\U000E007F \u200d\u00ad\"}"
+	if got := run(emoji); got != emoji || !json.Valid([]byte(got)) {
+		t.Errorf("JSON must pass through untouched: %q", got)
+	}
+	if got := run("line one\r\nline two\r\n"); got != "line one\r\nline two\r\n" {
+		t.Errorf("CRLF source must be unchanged: %q", got)
+	}
+	if got := run("a\u200db\u00adc\ufe0f"); got != "a\u200db\u00adc\ufe0f" {
+		t.Errorf("ZWJ, soft hyphen and variation selector are text: %q", got)
+	}
+	got := run("x\u202ey\rz\x1b")
+	if strings.ContainsAny(got, "\u202e\x1b") || !strings.Contains(got, `\u202e`) || !strings.Contains(got, `\r`) {
+		t.Errorf("bidi override, lone CR and ESC are escaped with valid escapes: %q", got)
 	}
 }

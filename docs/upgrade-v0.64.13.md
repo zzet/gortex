@@ -23,6 +23,14 @@
 - **Remote-hosted workspace names are operator-owned.** A repo-local claim of a
   workspace that a configured remote server hosts is refused (one warning); the
   migration pins existing claims of those names so routing keeps working.
+- **Routing to a remote server follows operator-assigned names only.** A session
+  is routed to a configured remote when its repository's workspace was assigned
+  in your config; a `workspace:` a repository writes in its own `.gortex.yaml`
+  no longer selects a remote, and a name that only a remote's roster knows is
+  not claimable. Names listed in `servers.toml` `workspaces` that repos already
+  claimed are pinned for you on the first start. To route a repo to a remote
+  workspace, assign it in your config:
+  `gortex workspace set <repo> <workspace> --global`.
 - **`cross_workspace_deps` are operator-only.** Declare them on the repo's
   entry in `~/.gortex/config.yaml`; a block in the repo's own `.gortex.yaml` is
   ignored with one warning. `gortex workspace deps` still edits the repo file, so

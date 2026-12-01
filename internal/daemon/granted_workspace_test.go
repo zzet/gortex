@@ -7,8 +7,8 @@ type fakeScope struct {
 	ok         bool
 }
 
-func (f fakeScope) ScopeForCWD(string) (string, string, string, bool) {
-	return f.ws, "", f.prefix, f.ok
+func (f fakeScope) OperatorWorkspaceForCWD(string) (string, string, bool) {
+	return f.ws, f.prefix, f.ok
 }
 
 // TestGrantedWorkspaceResolverRoutesOnTheGrantedName: the router follows the
