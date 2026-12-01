@@ -40,7 +40,8 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		"app.properties":       "db.password=PropsSecretValue123\n",
 		"docker/config.json":   "{\"auths\":{\"ghcr.io\":{\"auth\":\"RG9ja2VyQXV0aFZhbHVlMTIz\"}}}\n",
 		"deploy/secret.yaml":   "apiVersion: v1\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZTEyMw==\nstringData:\n  conn: postgres://u:UrlPassValue123@db/x\n",
-		"config/multi.yaml":    "password: |\n  BlockSecretValue1\napi_key:\n  NextLineSecret1\napi_token:\n  - ListSecretValue1\nname: plain\n",
+		"config/multi.yaml":    "password: |\n  BlockSecretValue1\napi_key:\n  NextLineSecret1\napi_token:\n  - ListSecretValue1\napi_keys:\n  - PluralKeyValue1\nsecrets:\n  - PluralSecretValue1\nname: plain\n",
+		"conf.json":            "{\n  \"client_secret\":\n    \"JsonNextLineSecret77\",\n  \"name\": \"x\"\n}\n",
 	}
 	for p, c := range files {
 		abs := filepath.Join(dir, p)
@@ -71,7 +72,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	secrets := []string{"EnvSecretValue123", "YamlSecretValue123", "YamlSecretValue456", "JsonPemBodyAAAA", "JsonSecretValue123",
 		"IdRsaBodyAAAA", "TfvarsSecretValue123", "KubeTokenValue123456", "TomlSecretValue123", "PropsSecretValue123",
 		"RG9ja2VyQXV0aFZhbHVlMTIz", "S3ViZURhdGFWYWx1ZTEyMw", "UrlPassValue123",
-		"BlockSecretValue1", "NextLineSecret1", "ListSecretValue1"}
+		"BlockSecretValue1", "NextLineSecret1", "ListSecretValue1", "PluralKeyValue1", "PluralSecretValue1", "JsonNextLineSecret77"}
 	leaks := func(text string) []string {
 		var hit []string
 		for _, sec := range secrets {

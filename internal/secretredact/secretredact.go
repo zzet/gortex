@@ -149,6 +149,23 @@ var keyPairPrefixes = map[string]bool{
 	"license": true, "storage": true, "shared": true, "session": true,
 }
 
+// pluralCredentialSegments are the credential words whose plural names a
+// list of credentials (api_keys, secrets, passwords). "tokens" is left out:
+// max_tokens and tokens_total count tokens, they do not hold any.
+var pluralCredentialSegments = map[string]bool{
+	"password": true, "passwd": true, "passphrase": true, "secret": true,
+	"apikey": true, "accesskey": true, "privatekey": true, "encryptionkey": true,
+	"signingkey": true, "masterkey": true, "accountkey": true, "key": true,
+}
+
+// singularCredentialSegment maps a plural credential word to its singular.
+func singularCredentialSegment(seg string) string {
+	if len(seg) > 1 && strings.HasSuffix(seg, "s") && pluralCredentialSegments[seg[:len(seg)-1]] {
+		return seg[:len(seg)-1]
+	}
+	return seg
+}
+
 // KeyIsCredential reports whether a key names a credential: one of its
 // segments (or a keyPairPrefixes word followed by "key") is a credential
 // word, and its last segment does not turn it into a setting about the
@@ -156,6 +173,8 @@ var keyPairPrefixes = map[string]bool{
 // counts only as the last segment (REDIS_AUTH, a docker `auth`), and "pwd"
 // only beside another segment (DB_PWD), since AUTH_PROVIDER and a bare PWD
 // are settings.
+// A plural credential word (api_keys, secrets, passwords) counts as its
+// singular: it names a list of credentials.
 func KeyIsCredential(key string) bool {
 	segs := keySegments(key)
 	if len(segs) == 0 || nonSecretSuffixes[segs[len(segs)-1]] {
@@ -163,6 +182,7 @@ func KeyIsCredential(key string) bool {
 	}
 	last := len(segs) - 1
 	for i, seg := range segs {
+		seg = singularCredentialSegment(seg)
 		switch seg {
 		case "password", "passwd", "pass", "pgpassword", "passphrase", "secret", "token",
 			"credential", "credentials", "apikey", "accesskey", "privatekey",
@@ -177,7 +197,7 @@ func KeyIsCredential(key string) bool {
 				return true
 			}
 		}
-		if keyPairPrefixes[seg] && i+1 < len(segs) && segs[i+1] == "key" {
+		if keyPairPrefixes[seg] && i+1 < len(segs) && singularCredentialSegment(segs[i+1]) == "key" {
 			return true
 		}
 		if numberedPasswordSegment.MatchString(seg) {

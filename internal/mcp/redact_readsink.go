@@ -56,8 +56,10 @@ func isConfigLeafContent(language, relPath, content string) bool {
 	if review.IsConfigLeafLanguage(language) || review.IsConfigLeafPath(relPath) {
 		return true
 	}
-	jsonLike := strings.EqualFold(language, "json") || strings.EqualFold(filepath.Ext(relPath), ".json")
-	return jsonLike && secretredact.LooksLikeServiceAccountJSON(content)
+	// A JSON file gets the config redaction too: a credential-named key
+	// (client_secret, api_key, …) holds a credential whether its value sits
+	// on the key's line or the next one.
+	return strings.EqualFold(language, "json") || strings.EqualFold(filepath.Ext(relPath), ".json")
 }
 
 // redactForRead is maybeRedactConfigLeaf for the read sinks that have no
@@ -120,13 +122,15 @@ type nodeFileRedactionEntry struct {
 
 const nodeFileRedactionCacheMax = 256
 
-// redactNodeFileContext withholds, in a config-leaf node's source fragment,
-// the lines whole-file redaction changes. A fragment redacted on its own
-// lacks the context a multi-line value needs — a value on the line after its
-// key, a YAML block scalar, a list under a credential key — so such a value
-// was served when the node's range covered it without its key. Only
-// config-leaf files are read (once per change, cached), so source code reads
-// are unaffected.
+// redactNodeFileContext withholds, in a config node's source fragment, every
+// line whole-file redaction withholds. A fragment redacted on its own lacks the
+// context a multi-line value needs — a value on the line after its key, a YAML
+// block scalar, a list under a credential key — so such a value was served
+// when the fragment, or the context a sink adds around the node, held it
+// without its key. Lines are matched by text: a line identical to a withheld
+// one is replaced wherever it appears. Only config-leaf and JSON files are
+// read for this, once per change (cached by size and modification time), so
+// source-code reads are unaffected.
 func (s *Server) redactNodeFileContext(n *graph.Node, content string) (string, bool) {
 	if content == "" || n.FilePath == "" || !(review.IsConfigLeafLanguage(n.Language) || review.IsConfigLeafPath(n.FilePath) ||
 		strings.EqualFold(filepath.Ext(n.FilePath), ".json")) {
