@@ -175,3 +175,148 @@ func TestRenderSummary_NoCostStillEmitsZeroLine(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderSummary_ChecksHonestyHumanAndAgent(t *testing.T) {
+	t.Run("rulepack_ran_approve_vs_review", func(t *testing.T) {
+		r := &ReviewReport{
+			Verdict: VerdictApprove,
+			Checks: &ReviewChecks{
+				Rulepack: CheckStatus{Status: CheckRan, FilesChecked: 1},
+				Impact:   CheckStatus{Status: CheckRan, FilesChecked: 1},
+			},
+		}
+		human := RenderSummary(r, AudienceHuman)
+		if !strings.Contains(human, "✓ No inline findings — the deterministic rulepack passed.") {
+			t.Fatalf("expected passed line with checkmark, got:\n%s", human)
+		}
+		if strings.Contains(human, "Note:") {
+			t.Fatalf("ran checks must not emit Note lines:\n%s", human)
+		}
+		agent := RenderSummary(r, AudienceAgent)
+		if strings.Contains(agent, "checks:") {
+			t.Fatalf("agent summary must omit checks: line when all checks ran:\n%s", agent)
+		}
+
+		// Non-APPROVE omits the checkmark.
+		r.Verdict = VerdictReview
+		humanRev := RenderSummary(r, AudienceHuman)
+		if strings.Contains(humanRev, "✓ No inline findings") {
+			t.Fatalf("non-APPROVE must omit checkmark:\n%s", humanRev)
+		}
+		if !strings.Contains(humanRev, "No inline findings — the deterministic rulepack passed.") {
+			t.Fatalf("expected passed line without checkmark:\n%s", humanRev)
+		}
+	})
+
+	t.Run("rulepack_not_applicable", func(t *testing.T) {
+		r := &ReviewReport{
+			Verdict: VerdictApprove,
+			Checks: &ReviewChecks{
+				Rulepack: CheckStatus{Status: CheckNotApplicable, Reason: "no review-language files changed"},
+				Impact:   CheckStatus{Status: CheckNotApplicable},
+			},
+		}
+		human := RenderSummary(r, AudienceHuman)
+		if strings.Contains(human, "the deterministic rulepack passed") {
+			t.Fatalf("not_applicable must never claim rulepack passed:\n%s", human)
+		}
+		if !strings.Contains(human, "✓ No inline findings — no deterministic review rules applied (no review-language files changed).") {
+			t.Fatalf("unexpected human text:\n%s", human)
+		}
+		agent := RenderSummary(r, AudienceAgent)
+		if strings.Contains(agent, "checks:") {
+			t.Fatalf("agent summary must omit checks: when not_applicable:\n%s", agent)
+		}
+
+		r.Verdict = VerdictReview
+		humanRev := RenderSummary(r, AudienceHuman)
+		if !strings.Contains(humanRev, "! No inline findings — no deterministic review rules applied") {
+			t.Fatalf("non-APPROVE not_applicable must use ! prefix:\n%s", humanRev)
+		}
+	})
+
+	t.Run("rulepack_partial_and_skipped_no_duplicate_note_and_distinct_impact", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			rpStatus    CheckState
+			rpExpect    string
+			impStatus   CheckState
+			impNoteWant string
+		}{
+			{
+				name:        "partial_rp_partial_impact",
+				rpStatus:    CheckPartial,
+				rpExpect:    "! No inline findings — deterministic rulepack was incomplete (hunk fragment); review manually.",
+				impStatus:   CheckPartial,
+				impNoteWant: "Note: impact analysis partial (1 file unindexed).",
+			},
+			{
+				name:        "skipped_rp_skipped_impact",
+				rpStatus:    CheckSkipped,
+				rpExpect:    "! No inline findings — deterministic rulepack did not run (oversized); review manually.",
+				impStatus:   CheckSkipped,
+				impNoteWant: "Note: impact analysis skipped (off-disk diff).",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rpReason := "hunk fragment"
+				impReason := "1 file unindexed"
+				if tc.rpStatus == CheckSkipped {
+					rpReason = "oversized"
+					impReason = "off-disk diff"
+				}
+				r := &ReviewReport{
+					Verdict: VerdictReview,
+					Checks: &ReviewChecks{
+						Rulepack: CheckStatus{Status: tc.rpStatus, Reason: rpReason},
+						Impact:   CheckStatus{Status: tc.impStatus, Reason: impReason},
+					},
+				}
+				human := RenderSummary(r, AudienceHuman)
+				if strings.Contains(human, "the deterministic rulepack passed") {
+					t.Fatalf("must never claim rulepack passed:\n%s", human)
+				}
+				if !strings.Contains(human, tc.rpExpect) {
+					t.Fatalf("missing expected rulepack line %q in:\n%s", tc.rpExpect, human)
+				}
+				if !strings.Contains(human, tc.impNoteWant) {
+					t.Fatalf("missing expected impact note %q in:\n%s", tc.impNoteWant, human)
+				}
+				if strings.Contains(human, "Note: deterministic rulepack") {
+					t.Fatalf("must not emit duplicate rulepack Note when len(Findings)==0:\n%s", human)
+				}
+				agent := RenderSummary(r, AudienceAgent)
+				wantChecks := "checks: rulepack=" + string(tc.rpStatus) + " impact=" + string(tc.impStatus) + "\n"
+				if !strings.Contains(agent, wantChecks) {
+					t.Fatalf("agent summary missing %q:\n%s", wantChecks, agent)
+				}
+				if strings.Index(agent, wantChecks) > strings.Index(agent, "cost:") {
+					t.Fatalf("checks: line must precede cost: line:\n%s", agent)
+				}
+			})
+		}
+	})
+
+	t.Run("rulepack_note_emitted_when_findings_present", func(t *testing.T) {
+		r := fixedReport()
+		r.Checks = &ReviewChecks{
+			Rulepack: CheckStatus{Status: CheckPartial, Reason: "1 file skipped"},
+			Impact:   CheckStatus{Status: CheckRan, FilesChecked: 2},
+		}
+		human := RenderSummary(r, AudienceHuman)
+		if !strings.Contains(human, "Note: deterministic rulepack partial (1 file skipped).") {
+			t.Fatalf("expected rulepack Note when findings exist:\n%s", human)
+		}
+	})
+
+	t.Run("nil_checks_never_claims_passed", func(t *testing.T) {
+		r := &ReviewReport{Verdict: VerdictApprove}
+		human := RenderSummary(r, AudienceHuman)
+		if strings.Contains(human, "the deterministic rulepack passed") {
+			t.Fatalf("nil checks must never claim rulepack passed:\n%s", human)
+		}
+		if !strings.Contains(human, "No inline findings — deterministic rulepack status not reported.") {
+			t.Fatalf("unexpected nil checks rendering:\n%s", human)
+		}
+	})
+}

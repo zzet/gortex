@@ -70,6 +70,18 @@ func renderAgentSummary(report *ReviewReport) string {
 		}
 	}
 
+	if report.Checks != nil && (isIncompleteCheck(report.Checks.Rulepack.Status) || isIncompleteCheck(report.Checks.Impact.Status)) {
+		rp := report.Checks.Rulepack.Status
+		if rp == "" {
+			rp = "unknown"
+		}
+		imp := report.Checks.Impact.Status
+		if imp == "" {
+			imp = "unknown"
+		}
+		fmt.Fprintf(&b, "checks: rulepack=%s impact=%s\n", rp, imp)
+	}
+
 	b.WriteString(costLine(report.Cost))
 	b.WriteByte('\n')
 	return b.String()
@@ -143,7 +155,37 @@ func renderHumanSummary(report *ReviewReport) string {
 	}
 
 	if len(report.Findings) == 0 {
-		b.WriteString("\n✓ No inline findings — the deterministic rulepack passed.\n")
+		if report.Checks == nil {
+			b.WriteString("\nNo inline findings — deterministic rulepack status not reported.\n")
+		} else {
+			switch report.Checks.Rulepack.Status {
+			case CheckRan:
+				if verdict == VerdictApprove {
+					b.WriteString("\n✓ No inline findings — the deterministic rulepack passed.\n")
+				} else {
+					b.WriteString("\nNo inline findings — the deterministic rulepack passed.\n")
+				}
+			case CheckNotApplicable:
+				reason := strings.TrimSpace(report.Checks.Rulepack.Reason)
+				prefix := "✓ "
+				if verdict != VerdictApprove {
+					prefix = "! "
+				}
+				if reason != "" {
+					fmt.Fprintf(&b, "\n%sNo inline findings — no deterministic review rules applied (%s).\n", prefix, reason)
+				} else {
+					fmt.Fprintf(&b, "\n%sNo inline findings — no deterministic review rules applied.\n", prefix)
+				}
+			case CheckPartial:
+				reason := checkReasonOrStatus(report.Checks.Rulepack)
+				fmt.Fprintf(&b, "\n! No inline findings — deterministic rulepack was incomplete (%s); review manually.\n", reason)
+			case CheckSkipped:
+				reason := checkReasonOrStatus(report.Checks.Rulepack)
+				fmt.Fprintf(&b, "\n! No inline findings — deterministic rulepack did not run (%s); review manually.\n", reason)
+			default:
+				b.WriteString("\nNo inline findings — deterministic rulepack status not reported.\n")
+			}
+		}
 	} else {
 		fmt.Fprintf(&b, "\nFindings (%d):\n", len(report.Findings))
 		for _, file := range findingFilesSorted(report.Findings) {
@@ -157,6 +199,31 @@ func renderHumanSummary(report *ReviewReport) string {
 				if rule != "" {
 					fmt.Fprintf(&b, "  [%s]", strings.Trim(rule, "/"))
 				}
+				b.WriteByte('\n')
+			}
+		}
+	}
+
+	if report.Checks != nil {
+		var notes []string
+		if len(report.Findings) > 0 && isIncompleteCheck(report.Checks.Rulepack.Status) {
+			if r := strings.TrimSpace(report.Checks.Rulepack.Reason); r != "" {
+				notes = append(notes, fmt.Sprintf("Note: deterministic rulepack %s (%s).", report.Checks.Rulepack.Status, r))
+			} else {
+				notes = append(notes, fmt.Sprintf("Note: deterministic rulepack %s.", report.Checks.Rulepack.Status))
+			}
+		}
+		if isIncompleteCheck(report.Checks.Impact.Status) {
+			if r := strings.TrimSpace(report.Checks.Impact.Reason); r != "" {
+				notes = append(notes, fmt.Sprintf("Note: impact analysis %s (%s).", report.Checks.Impact.Status, r))
+			} else {
+				notes = append(notes, fmt.Sprintf("Note: impact analysis %s.", report.Checks.Impact.Status))
+			}
+		}
+		if len(notes) > 0 {
+			b.WriteByte('\n')
+			for _, note := range notes {
+				b.WriteString(note)
 				b.WriteByte('\n')
 			}
 		}
