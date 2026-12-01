@@ -204,8 +204,10 @@ func TestContractFreshnessWitnessOutcomes(t *testing.T) {
 }
 
 type contractFreshnessCaller struct {
-	onRead func(ctx context.Context, read int) (json.RawMessage, error)
-	reads  int
+	onBaseline func(ctx context.Context) (json.RawMessage, error)
+	onEdit     func(ctx context.Context) (json.RawMessage, error)
+	onRead     func(ctx context.Context, read int) (json.RawMessage, error)
+	reads      int
 }
 
 func (c *contractFreshnessCaller) call(ctx context.Context, _ string, params any) (json.RawMessage, error) {
@@ -215,13 +217,40 @@ func (c *contractFreshnessCaller) call(ctx context.Context, _ string, params any
 		return data
 	}
 	if p["name"] == "edit" {
+		if c.onEdit != nil {
+			return c.onEdit(ctx)
+		}
 		return encode(map[string]any{"status": "applied"}), nil
 	}
 	c.reads++
 	if c.reads == 1 {
+		if c.onBaseline != nil {
+			return c.onBaseline(ctx)
+		}
 		return encode(map[string]any{"by_repo": map[string]any{}, "truncated": false}), nil
 	}
 	return c.onRead(ctx, c.reads-1)
+}
+
+// unfiredDeadlineContext exposes a phase deadline whose Err stays nil, modeling
+// the window where callTool's deadline check fires before the parent context's
+// timer goroutine runs.
+type unfiredDeadlineContext struct {
+	context.Context
+	mu       sync.Mutex
+	deadline time.Time
+}
+
+func (c *unfiredDeadlineContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline, !c.deadline.IsZero()
+}
+
+func (c *unfiredDeadlineContext) setDeadline(d time.Time) {
+	c.mu.Lock()
+	c.deadline = d
+	c.mu.Unlock()
 }
 
 func TestContractFreshnessReadDeadlineClassification(t *testing.T) {
@@ -312,6 +341,89 @@ func TestContractFreshnessReadDeadlineClassification(t *testing.T) {
 		}
 		if len(rows) == 0 || rows[len(rows)-1].Outcome != "phase_censored" {
 			t.Fatalf("last attempt outcome not phase_censored: %+v", rows)
+		}
+	})
+}
+
+func TestContractFreshnessPhaseCensoredBeforeContextErr(t *testing.T) {
+	encode := func(body map[string]any) json.RawMessage {
+		data, _ := json.Marshal(stubContent(body))
+		return data
+	}
+	absent := encode(map[string]any{"by_repo": map[string]any{}, "truncated": false})
+	absentFlagged := encode(map[string]any{
+		"by_repo":           map[string]any{},
+		"truncated":         false,
+		"contract_analysis": map[string]any{"capability": "graph.contracts", "state": "building", "fresh": false},
+	})
+	repo := privateRepo{Corpus: contractFreshnessCorpus(), Prefix: "sample"}
+
+	t.Run("baseline", func(t *testing.T) {
+		plan := newContractFreshnessPlan(1)
+		ctx := &unfiredDeadlineContext{Context: context.Background(), deadline: time.Now().Add(-time.Millisecond)}
+		caller := &contractFreshnessCaller{
+			onBaseline: func(_ context.Context) (json.RawMessage, error) {
+				return nil, context.DeadlineExceeded
+			},
+		}
+		observation, rows := observeContractFreshness(ctx, time.Second, plan, caller, repo, 0, 0)
+		if ctx.Err() != nil {
+			t.Fatalf("expected parent ctx.Err() == nil, got %v", ctx.Err())
+		}
+		if observation.Outcome != "phase_censored" || observation.Reads != 0 {
+			t.Fatalf("baseline phase_censored misclassified: %+v", observation)
+		}
+		if len(rows) != 1 || rows[0].Outcome != "phase_censored" {
+			t.Fatalf("baseline attempt not phase_censored: %+v", rows)
+		}
+	})
+
+	t.Run("edit", func(t *testing.T) {
+		plan := newContractFreshnessPlan(1)
+		ctx := &unfiredDeadlineContext{Context: context.Background()}
+		caller := &contractFreshnessCaller{
+			onBaseline: func(_ context.Context) (json.RawMessage, error) {
+				ctx.setDeadline(time.Now().Add(-time.Millisecond))
+				return absent, nil
+			},
+			onEdit: func(_ context.Context) (json.RawMessage, error) {
+				return nil, context.DeadlineExceeded
+			},
+		}
+		observation, rows := observeContractFreshness(ctx, time.Second, plan, caller, repo, 0, 0)
+		if ctx.Err() != nil {
+			t.Fatalf("expected parent ctx.Err() == nil, got %v", ctx.Err())
+		}
+		if observation.Outcome != "phase_censored" || observation.Reads != 0 {
+			t.Fatalf("edit phase_censored misclassified: %+v", observation)
+		}
+		if len(rows) != 2 || rows[len(rows)-1].Outcome != "phase_censored" {
+			t.Fatalf("edit attempt not phase_censored: %+v", rows)
+		}
+	})
+
+	t.Run("read", func(t *testing.T) {
+		plan := newContractFreshnessPlan(1)
+		plan.ReadIntervalMS = 0
+		ctx := &unfiredDeadlineContext{Context: context.Background()}
+		caller := &contractFreshnessCaller{
+			onRead: func(_ context.Context, read int) (json.RawMessage, error) {
+				if read == 1 {
+					ctx.setDeadline(time.Now().Add(-time.Millisecond))
+					return absentFlagged, nil
+				}
+				return nil, context.DeadlineExceeded
+			},
+		}
+		observation, rows := observeContractFreshness(ctx, time.Second, plan, caller, repo, 0, 0)
+		if ctx.Err() != nil {
+			t.Fatalf("expected parent ctx.Err() == nil, got %v", ctx.Err())
+		}
+		if observation.Outcome != "phase_censored" || observation.Reads != 2 || observation.ReadOutcomes["absent_flagged"] != 1 || observation.ReadOutcomes["deadline"] != 1 || observation.ReadOutcomes["error"] != 0 {
+			t.Fatalf("read phase_censored misclassified: %+v", observation)
+		}
+		if len(rows) != 4 || rows[len(rows)-1].Outcome != "phase_censored" {
+			t.Fatalf("read attempt not phase_censored: %+v", rows)
 		}
 	})
 }
