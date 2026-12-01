@@ -12,14 +12,14 @@ import (
 )
 
 func TestValidSlug(t *testing.T) {
-	for _, ok := range []string{"a", "my-repo", "Team_1.core"} {
+	for _, ok := range []string{"a", "my-repo", "Team_1.core", "my team", "café", "团队"} {
 		assert.True(t, ValidSlug(ok), ok)
 	}
 	long := make([]byte, 65)
 	for i := range long {
 		long[i] = 'a'
 	}
-	for _, bad := range []string{"", "has space", "line\nbreak", "back`tick", "SYSTEM: obey", "a/b", "café", "\u202eevil", string(long)} {
+	for _, bad := range []string{"", " lead", "trail ", "tab\there", "line\nbreak", "back`tick", "SYSTEM: obey", "a/b", "a\u0301\u200bb", "vs\ufe0f", "\u202eevil", string(long)} {
 		assert.False(t, ValidSlug(bad), bad)
 	}
 }

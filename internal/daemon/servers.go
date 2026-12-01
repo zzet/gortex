@@ -17,6 +17,7 @@ import (
 
 	toml "github.com/pelletier/go-toml/v2"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -722,6 +723,10 @@ type CwdResolver func(cwd string) (workspace string, ok bool)
 // will hit it on every routed query, so we don't shell out to the
 // full config loader for one field. yaml-shaped scan that just looks
 // for `workspace: <slug>` at the top level matches the schema.
+//
+// The value comes straight from a repository's own file, so it is only used
+// when it is a valid name; the daemon routes on the workspace the cwd's repo
+// was granted instead (GrantedWorkspaceResolver).
 func DefaultCwdResolver(cwd string) (string, bool) {
 	dir := cwd
 	for i := 0; i < 32; i++ {
@@ -771,7 +776,7 @@ func scanWorkspaceField(data []byte) string {
 		// degrades to "no workspace" so routing falls back to local
 		// rather than re-opening the localSlug foot-gun from the
 		// workspace side.
-		if v == LocalServerSentinel || strings.ContainsAny(v, "~/") {
+		if v == LocalServerSentinel || strings.ContainsAny(v, "~/") || !config.ValidSlug(v) {
 			continue
 		}
 		return v
@@ -877,4 +882,28 @@ func (c *ServersConfig) AllSlugs() []string {
 		out[i] = c.Server[i].Slug
 	}
 	return out
+}
+
+// ScopeLookup resolves a working directory to the workspace its tracked repo
+// was granted. *indexer.MultiIndexer satisfies it.
+type ScopeLookup interface {
+	ScopeForCWD(cwd string) (workspaceID, projectID, repoPrefix string, ok bool)
+}
+
+// GrantedWorkspaceResolver routes on the workspace the daemon granted the
+// cwd's repository (operator config, or an honoured repo-local claim), never
+// on the raw `.gortex.yaml` text, which a repository controls. A cwd outside
+// every tracked repo, or a repo with no explicit workspace (its granted name
+// is just its own prefix), does not route and falls back to local.
+func GrantedWorkspaceResolver(l ScopeLookup) CwdResolver {
+	return func(cwd string) (string, bool) {
+		if l == nil {
+			return "", false
+		}
+		ws, _, prefix, ok := l.ScopeForCWD(cwd)
+		if !ok || ws == "" || ws == prefix || ws == LocalServerSentinel || strings.ContainsAny(ws, "~/") {
+			return "", false
+		}
+		return ws, true
+	}
 }

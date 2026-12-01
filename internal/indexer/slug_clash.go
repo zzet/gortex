@@ -1,9 +1,11 @@
 package indexer
 
 import (
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -11,30 +13,38 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
-// slugClashWarned remembers which clashes were already reported.
-var slugClashWarned sync.Map
+var slugClashWarned = &config.WarnOnce{}
 
 type slugCandidate struct {
 	prefix       string
+	root         string
 	rank         int
 	entry        *config.RepoEntry
 	cfg          *config.Config
 	opWS, opProj string // operator-configured values ("" = none)
+	family       string // git common dir shared by linked worktrees ("" = none)
 }
 
-// resolveRepoSlugs returns the workspace and project slugs for the repo with
-// the given prefix and root. Operator config (a global-config repos entry)
-// always wins and may place several repos in one workspace. A name a
-// repository claims in its own .gortex.yaml is honoured only when no other
-// tracked repository already uses it; on a clash the repo gets its default
-// derived name, as if it had claimed nothing. The outcome is a function of the
-// configured set and a fixed owner order (global-config order, then prefix),
-// not of the order repos were tracked in, and nothing is persisted.
+type slugPair struct{ ws, proj string }
+
+func (p slugPair) pair() (string, string) { return p.ws, p.proj }
+
+// resolveRepoSlugs returns the workspace and project names for the repo with
+// the given prefix and root.
+//
+// Precedence for one name: operator config (a global-config repos entry)
+// always wins and may place several repos in one workspace; then every
+// repository's own default name (its prefix); then names repositories claim in
+// their own .gortex.yaml, granted in owner order (global-config order, then
+// repos already tracked, then prefix). A repo-local claim that another
+// repository already holds is not honoured: the repo gets its default name and
+// one warning is logged. Linked worktrees of one git repository share their
+// canonical checkout's claim. Nothing is persisted.
 func (mi *MultiIndexer) resolveRepoSlugs(entry *config.RepoEntry, cfg *config.Config, prefix, root string) (ws, proj string) {
 	if mi == nil || mi.configMgr == nil {
 		return resolveWorkspaceID(entry, cfg, prefix), resolveProjectID(entry, cfg, prefix)
 	}
-	self := &slugCandidate{prefix: prefix, rank: 1 << 30, entry: entry, cfg: cfg}
+	self := &slugCandidate{prefix: prefix, root: root, entry: entry, cfg: cfg}
 	mi.mu.RLock()
 	roots := make(map[string]string, len(mi.repos))
 	for p, meta := range mi.repos {
@@ -44,10 +54,10 @@ func (mi *MultiIndexer) resolveRepoSlugs(entry *config.RepoEntry, cfg *config.Co
 	}
 	_, selfLive := mi.repos[prefix]
 	mi.mu.RUnlock()
-	return mi.assignSlugs(self, roots, root, selfLive)[prefix].pair()
+	return mi.assignSlugs(self, roots, selfLive)[prefix].pair()
 }
 
-// liveRepoSlugs resolves every live repo's slugs in one pass.
+// liveRepoSlugs resolves every live repo's names in one pass.
 func (mi *MultiIndexer) liveRepoSlugs() map[string]slugPair {
 	mi.mu.RLock()
 	roots := make(map[string]string, len(mi.repos))
@@ -57,19 +67,52 @@ func (mi *MultiIndexer) liveRepoSlugs() map[string]slugPair {
 		}
 	}
 	mi.mu.RUnlock()
-	return mi.assignSlugs(nil, roots, "", false)
+	return mi.assignSlugs(nil, roots, false)
 }
 
-type slugPair struct{ ws, proj string }
+// parsedClaim is one repo's own workspace/project claims, cached by file
+// identity so a warmup that resolves N repos does not re-parse N files N times.
+type parsedClaim struct {
+	mtime time.Time
+	size  int64
+	ws    string
+	proj  string
+}
 
-func (p slugPair) pair() (string, string) { return p.ws, p.proj }
+var claimCache sync.Map // path -> parsedClaim
 
-func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string, selfRoot string, selfLive bool) map[string]slugPair {
+func repoLocalClaims(root string) (ws, proj string) {
+	path := filepath.Join(root, ".gortex.yaml")
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", ""
+	}
+	if v, ok := claimCache.Load(path); ok {
+		if pc := v.(parsedClaim); pc.mtime.Equal(fi.ModTime()) && pc.size == fi.Size() {
+			return pc.ws, pc.proj
+		}
+	}
+	pc := parsedClaim{mtime: fi.ModTime(), size: fi.Size()}
+	if cfg, err := config.ParseWorkspaceFile(path); err == nil {
+		if config.ValidSlug(cfg.Workspace) {
+			pc.ws = cfg.Workspace
+		}
+		if config.ValidSlug(cfg.Project) {
+			pc.proj = cfg.Project
+		}
+	}
+	claimCache.Store(path, pc)
+	return pc.ws, pc.proj
+}
+
+func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string, selfLive bool) map[string]slugPair {
 	lookup := mi.configMgr.RepoPathLookup()
+	configured := mi.configMgr.Global().AllRepoEntries()
 	order := map[string]int{}
-	configured := mi.configMgr.Global().ReposSnapshot()
 	for i, e := range configured {
-		order[pathkey.CanonicalPath(e.Path)] = i
+		if _, dup := order[pathkey.CanonicalPath(e.Path)]; !dup {
+			order[pathkey.CanonicalPath(e.Path)] = i
+		}
 	}
 	// Configured repos rank by their position in the global config; live
 	// repos outside it keep their place ahead of a repo being tracked now.
@@ -86,13 +129,15 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 	seen := map[string]bool{}
 	if self != nil {
 		cands = append(cands, self)
-		self.entry = lookupOr(self.entry, lookup, selfRoot)
-		self.rank = rankOf(selfRoot, selfLive)
-		seen[pathkey.CanonicalPath(selfRoot)] = true
+		if self.entry == nil {
+			self.entry = lookup(self.root)
+		}
+		self.rank = rankOf(self.root, selfLive)
+		seen[pathkey.CanonicalPath(self.root)] = true
 	}
 	for p, r := range roots {
 		seen[pathkey.CanonicalPath(r)] = true
-		cands = append(cands, &slugCandidate{prefix: p, rank: rankOf(r, true), entry: lookup(r), cfg: mi.configMgr.GetRepoConfig(p)})
+		cands = append(cands, &slugCandidate{prefix: p, root: r, rank: rankOf(r, true), entry: lookup(r), cfg: mi.configMgr.GetRepoConfig(p)})
 	}
 	// Configured repositories that are not live yet still own their names, so
 	// the outcome does not depend on the order warmup tracks them in.
@@ -100,33 +145,27 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		if seen[pathkey.CanonicalPath(e.Path)] {
 			continue
 		}
-		var wcfg *config.Config
-		if parsed, err := config.ParseWorkspaceFile(filepath.Join(e.Path, ".gortex.yaml")); err == nil {
-			wcfg = parsed
-			if !config.ValidSlug(wcfg.Workspace) {
-				wcfg.Workspace = ""
-			}
-			if !config.ValidSlug(wcfg.Project) {
-				wcfg.Project = ""
-			}
-		}
-		entry := e
+		seen[pathkey.CanonicalPath(e.Path)] = true
 		pfx := config.ResolvePrefix(e)
 		dup := false
 		for _, c := range cands {
 			dup = dup || c.prefix == pfx
 		}
 		if dup {
-			// A configured repo whose prefix is already owned lost the
-			// prefix collision; it owns no names.
-			continue
+			continue // lost the prefix collision; it owns no names
 		}
-		cands = append(cands, &slugCandidate{prefix: pfx, rank: rankOf(e.Path, false), entry: &entry, cfg: wcfg})
+		entry := e
+		var wcfg *config.Config
+		if ws, proj := repoLocalClaims(e.Path); ws != "" || proj != "" {
+			wcfg = &config.Config{Workspace: ws, Project: proj}
+		}
+		cands = append(cands, &slugCandidate{prefix: pfx, root: e.Path, rank: rankOf(e.Path, false), entry: &entry, cfg: wcfg})
 	}
 	for _, c := range cands {
 		if c.entry != nil {
 			c.opWS, c.opProj = c.entry.Workspace, c.entry.Project
 		}
+		c.family = gitFamily(c.root)
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].rank != cands[j].rank {
@@ -134,10 +173,13 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		}
 		return cands[i].prefix < cands[j].prefix
 	})
-	// Reserve every operator-pinned name and every repo's default name, then
+	familyOf := map[string]string{}
+	for _, c := range cands {
+		familyOf[c.prefix] = c.family
+	}
+	// Reserve every operator-pinned name, then every repo's default name, then
 	// grant repo-local claims in owner order.
-	wsTaken := map[string]string{}
-	projTaken := map[string]string{}
+	wsTaken, projTaken := map[string]string{}, map[string]string{}
 	const operator = "\x00operator"
 	for _, c := range cands {
 		wsTaken[c.prefix], projTaken[c.prefix] = c.prefix, c.prefix
@@ -158,11 +200,14 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		if claim == "" {
 			return c.prefix
 		}
-		if owner, used := taken[claim]; !used || owner == c.prefix {
-			taken[claim] = c.prefix
+		owner, used := taken[claim]
+		if !used || owner == c.prefix || (c.family != "" && familyOf[owner] == c.family) {
+			if !used {
+				taken[claim] = c.prefix
+			}
 			return claim
 		}
-		if _, dup := slugClashWarned.LoadOrStore(kind+"\x00"+c.prefix+"\x00"+claim, struct{}{}); !dup && mi.logger != nil {
+		if slugClashWarned.First(kind+"\x00"+c.prefix+"\x00"+claim) && mi.logger != nil {
 			mi.logger.Warn("repo config "+kind+" name is already used by another tracked repository; using the default name instead. Only operator config (global config repos entries or workspace definitions) can place two repositories in one "+kind,
 				zap.String("repo", c.prefix), zap.String("name", claim))
 		}
@@ -181,9 +226,90 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 	return out
 }
 
-func lookupOr(e *config.RepoEntry, lookup config.RepoPathLookup, root string) *config.RepoEntry {
-	if e != nil {
-		return e
+// gitFamily is the git common directory of root: the key every linked worktree
+// of one repository shares with its canonical checkout. "" when unknown.
+func gitFamily(root string) string {
+	if root == "" {
+		return ""
 	}
-	return lookup(root)
+	if dir := ResolveWorktree(root).GitCommonDir; dir != "" {
+		return pathkey.CanonicalPath(dir)
+	}
+	return ""
+}
+
+type slugReconciler struct {
+	mu      sync.Mutex
+	running bool
+	again   bool
+}
+
+// scheduleSlugReconcile re-evaluates the granted names after the tracked set or
+// its config changed, coalescing bursts into one background pass.
+func (mi *MultiIndexer) scheduleSlugReconcile() {
+	if mi == nil || mi.configMgr == nil {
+		return
+	}
+	r := &mi.slugRec
+	r.mu.Lock()
+	if r.running {
+		r.again = true
+		r.mu.Unlock()
+		return
+	}
+	r.running = true
+	r.mu.Unlock()
+	go func() {
+		for {
+			mi.ReconcileSlugAssignments()
+			r.mu.Lock()
+			if !r.again {
+				r.running = false
+				r.mu.Unlock()
+				return
+			}
+			r.again = false
+			r.mu.Unlock()
+		}
+	}()
+}
+
+// ReconcileSlugAssignments compares the names each live repo was stamped with
+// to what the current tracked set grants, and fully re-indexes any repo whose
+// names changed (a later-tracked repo's own name, or an operator pin, outranks
+// an earlier repo-local claim), so its nodes and contracts carry the new names.
+// A repo stamped with empty names is left to the legacy backfill. It returns
+// the number of repos re-indexed.
+func (mi *MultiIndexer) ReconcileSlugAssignments() int {
+	if mi == nil || mi.configMgr == nil {
+		return 0
+	}
+	want := mi.liveRepoSlugs()
+	var changed []string
+	mi.mu.RLock()
+	for prefix, w := range want {
+		idx := mi.indexers[prefix]
+		if idx == nil || idx.WorkspaceID() == "" || idx.ProjectID() == "" {
+			continue
+		}
+		if idx.WorkspaceID() != w.ws || idx.ProjectID() != w.proj {
+			changed = append(changed, prefix)
+		}
+	}
+	mi.mu.RUnlock()
+	sort.Strings(changed)
+	n := 0
+	for _, prefix := range changed {
+		if _, err := mi.IndexRepo(prefix); err != nil {
+			if mi.logger != nil {
+				mi.logger.Warn("re-indexing a repository after its workspace/project name changed failed", zap.String("repo", prefix), zap.Error(err))
+			}
+			continue
+		}
+		n++
+	}
+	if n > 0 {
+		mi.ReconcileContractEdges()
+	}
+	return n
 }

@@ -1,12 +1,17 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/search"
 )
 
 func slugClashMI(t *testing.T, globalRepos string, repos map[string]string, files map[string]string) *MultiIndexer {
@@ -127,18 +132,19 @@ func TestSharedRepoLocalNameIsGrandfathered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pinned := config.PinSharedRepoLocalSlugs(cm.Global(), nil)
+	marker := filepath.Join(t.TempDir(), "pinned.done")
+	pinned := config.PinSharedRepoLocalSlugs(cm.Global(), marker, nil)
 	if len(pinned) != 4 {
 		t.Fatalf("both repos must be pinned for workspace and project: %v", pinned)
 	}
-	if again := config.PinSharedRepoLocalSlugs(cm.Global(), nil); len(again) != 0 {
+	if again := config.PinSharedRepoLocalSlugs(cm.Global(), marker, nil); len(again) != 0 {
 		t.Errorf("migration must be idempotent: %v", again)
 	}
 	reloaded, err := config.NewConfigManager(gp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded.Global().RepoSlugPinningMigrated || len(reloaded.Global().Repos) != 2 || reloaded.Global().Repos[0].Workspace != "team" || reloaded.Global().Repos[1].Project != "pteam" {
+	if _, err := os.Stat(marker); err != nil || len(reloaded.Global().Repos) != 2 || reloaded.Global().Repos[0].Workspace != "team" || reloaded.Global().Repos[1].Project != "pteam" {
 		t.Fatalf("pins and marker must persist without dropping entries: %+v", reloaded.Global())
 	}
 	// A third repo claiming the same name later gets its default name.
@@ -159,5 +165,64 @@ func TestSharedRepoLocalNameIsGrandfathered(t *testing.T) {
 	ws, proj := mi.resolveRepoSlugs(nil, reloaded.GetRepoConfig("repo-c"), "repo-c", c)
 	if ws != "repo-c" || proj != "repo-c" {
 		t.Errorf("a repo tracked after the migration must not join: ws=%q proj=%q", ws, proj)
+	}
+}
+
+// TestLateArrivalCannotJoinAnEarlierClaim: repo H claims the workspace
+// "victim" while it is free; when repo "victim" is tracked later its own
+// default name outranks the claim, and H is re-stamped rather than left
+// sharing victim's workspace.
+func TestLateArrivalCannotJoinAnEarlierClaim(t *testing.T) {
+	mk := func(name, yaml string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package x\n\nfunc Run() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if yaml != "" {
+			if err := os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	h := mk("hostile", "workspace: victim\n")
+	v := mk("victim", "")
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(gp, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: hostile\n", h)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	if _, err := mi.TrackRepoCtx(context.Background(), cm.Global().ReposSnapshot()[0]); err != nil {
+		t.Fatal(err)
+	}
+	if ws := mi.indexers["hostile"].WorkspaceID(); ws != "victim" {
+		t.Fatalf("a free claim is honoured: %q", ws)
+	}
+	if err := cm.Global().AddRepo(config.RepoEntry{Path: v, Name: "victim"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: v, Name: "victim"}); err != nil {
+		t.Fatal(err)
+	}
+	mi.ReconcileSlugAssignments()
+	if ws := mi.indexers["hostile"].WorkspaceID(); ws != "hostile" {
+		t.Errorf("late arrival must displace the claim, hostile is in %q", ws)
+	}
+	if ws := mi.indexers["victim"].WorkspaceID(); ws != "victim" {
+		t.Errorf("victim keeps its own name: %q", ws)
+	}
+	for _, n := range g.AllNodes() {
+		if n.RepoPrefix == "hostile" && n.WorkspaceID != "hostile" {
+			t.Fatalf("node %s still stamped %q", n.ID, n.WorkspaceID)
+		}
 	}
 }

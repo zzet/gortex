@@ -729,6 +729,7 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		c.liveRouter = daemon.NewRouter(daemon.RouterConfig{
 			Servers:      scfg,
 			Rosters:      daemon.NewWorkspaceRosterCache(60 * time.Second),
+			CwdResolver:  daemon.GrantedWorkspaceResolver(c.multiIndexer),
 			LocalSlug:    daemon.LocalServerSentinel,
 			LocalExecute: c.localExecute,
 			Logger:       c.logger,

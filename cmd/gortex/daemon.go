@@ -531,6 +531,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		router := daemon.NewRouter(daemon.RouterConfig{
 			Servers:      scfg,
 			Rosters:      rosters,
+			CwdResolver:  daemon.GrantedWorkspaceResolver(state.multiIndexer),
 			LocalSlug:    daemon.LocalServerSentinel,
 			LocalExecute: localExec,
 			Logger:       logger,

@@ -100,6 +100,7 @@ type MultiIndexer struct {
 	embedder            embedding.Provider
 	repos               map[string]*RepoMetadata // repoPrefix → metadata
 	indexers            map[string]*Indexer      // repoPrefix → per-repo indexer
+	slugRec             slugReconciler           // coalesces name re-evaluation after tracking changes
 	configMgr           *config.ConfigManager
 	logger              *zap.Logger
 	loggedCollisions    sync.Map
@@ -2401,6 +2402,7 @@ func (mi *MultiIndexer) RefreshRepoConfigs() int {
 			idx.SetIgnorePatterns(cfg.Index.Exclude, cfg.Index.Include)
 		}
 	}
+	mi.scheduleSlugReconcile()
 	return len(roots)
 }
 
@@ -2876,6 +2878,11 @@ func (mi *MultiIndexer) TrackRepoCtx(ctx context.Context, entry config.RepoEntry
 func (mi *MultiIndexer) trackRepoSourceCtx(
 	ctx context.Context, entry config.RepoEntry, content source.ContentSource,
 ) (result *IndexResult, err error) {
+	defer func() {
+		if err == nil {
+			mi.scheduleSlugReconcile()
+		}
+	}()
 	defer func() {
 		var collision *PrefixCollisionError
 		if errors.As(err, &collision) {
@@ -3574,6 +3581,7 @@ func (mi *MultiIndexer) ReconcileAllCtx(ctx context.Context) map[string]*IndexRe
 
 // UntrackRepo evicts a repo from the graph and removes it from config.
 func (mi *MultiIndexer) UntrackRepo(repoPrefix string) (int, int) {
+	defer mi.scheduleSlugReconcile()
 	nodesRemoved, edgesRemoved, err := mi.untrackRepoChecked(
 		context.Background(), repoPrefix, false,
 		func(meta *RepoMetadata) error {

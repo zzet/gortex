@@ -280,6 +280,13 @@ func (cm *ConfigManager) readWorkspaceConfig(repoPrefix, repoPath string) (*Conf
 	}
 
 	sanitizeRepoSlugs(cfg, configPath, cm.logger)
+	if len(cfg.CrossWorkspaceDeps) > 0 {
+		if slugWarned.First(configPath + "\x00cross_workspace_deps") {
+			cm.logger.Warn("ignoring cross_workspace_deps in a repository's own config; declare them on the repo's entry in the global config (cross_workspace_deps under repos) instead",
+				zap.String("path", configPath))
+		}
+		cfg.CrossWorkspaceDeps = nil
+	}
 	return cfg, true
 }
 
@@ -672,6 +679,14 @@ func (cm *ConfigManager) repoConfig(repoPrefix string, ws *Config, repoPath stri
 	out.Watch.Exclude = effective
 	out.Index.Include = out.Include
 	out.Watch.Include = out.Include
+	// Cross-workspace dependencies are operator-only: take them from the
+	// repo's global-config entry, never from its own .gortex.yaml.
+	out.CrossWorkspaceDeps = nil
+	if lookup != nil {
+		if e := lookup(repoPath); e != nil && len(e.CrossWorkspaceDeps) > 0 {
+			out.CrossWorkspaceDeps = append([]CrossWorkspaceDep(nil), e.CrossWorkspaceDeps...)
+		}
+	}
 	// Plumb semantic.skip_embed through to the indexer's config so the
 	// embedder can filter without a new setter. Workspace > compiled
 	// defaults.
