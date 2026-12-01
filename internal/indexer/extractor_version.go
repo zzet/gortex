@@ -39,8 +39,10 @@ var extractorVersions = map[string]int{
 	// the same change that alters a language's extraction logic, e.g.
 	//   "go": 2,
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
-	"php":        2,                                      // class/interface inheritance now emits typed structural edges
-	"csharp":     24,                                     // receiverless calls bound by a local function / delegate parameter / local carry local_shadow (was: partial / conditionally-compiled properties carry their recorded ownership span)
+	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
+	"csharp":     25,                                     // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: receiverless calls bound by a local function / delegate parameter / local carry local_shadow)
+	"rust":       2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared impls are kept
+	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
 	"cpp":        2,                                      // templated and namespace-qualified calls emit call edges
@@ -97,6 +99,7 @@ var extractorSaltExtLang = map[string]string{
 	".razor":  "csharp",
 	".cshtml": "csharp",
 	".php":    "php",
+	".vb":     "vbnet",
 	".swift":  "swift",
 	".kt":     "kotlin",
 	".kts":    "kotlin",

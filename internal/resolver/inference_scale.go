@@ -147,31 +147,25 @@ func interfaceMethodNames(meta map[string]any) []string {
 }
 
 // declaredImplementationLanguages are the languages in which a type implements
-// an interface (trait, protocol) only by declaring it. Having the interface's
-// method names does not make a type an implementation there, so the method-set
-// guess does not run for them: on C# repositories indexed with the compiler,
-// 97% of the type-interface pairs it guessed were wrong, and each wrong pair
-// also produced wrong "overrides" links. Declared relationships come from the
-// extractors and from semantic providers. Go, where a type satisfies any
+// an interface (trait) only by declaring it, and whose extractor records that
+// declaration as an "implements" edge. Having the interface's method names does
+// not make a type an implementation there, so the method-set guess does not run
+// for them: on C# repositories indexed with the compiler, 97% of the
+// type-interface pairs it guessed were wrong, and each wrong pair also produced
+// wrong "overrides" links.
+//
+// The list is limited to languages whose extractor emits the declared edge, so
+// turning the guess off loses nothing that was right. Java, Kotlin, Swift,
+// Dart, Scala and Objective-C also require a declaration, but their extractors
+// record it only as a reference, so the guess is still their only "implements"
+// source and stays on until they emit the edge. Go, where a type satisfies any
 // interface whose methods it has, keeps the guess, as do TypeScript and Python,
 // whose interfaces and protocols are matched by shape.
 var declaredImplementationLanguages = map[string]bool{
-	"actionscript": true,
-	"apex":         true,
-	"csharp":       true,
-	"dart":         true,
-	"fsharp":       true,
-	"java":         true,
-	"kotlin":       true,
-	"mql":          true,
-	"objc":         true,
-	"pascal":       true,
-	"php":          true,
-	"rust":         true,
-	"scala":        true,
-	"solidity":     true,
-	"swift":        true,
-	"vbnet":        true,
+	"csharp": true,
+	"php":    true,
+	"rust":   true,
+	"vbnet":  true,
 }
 
 // implementsByMethodSet reports whether a type or interface of this language
@@ -370,6 +364,8 @@ func (r *Resolver) inferImplementationsByRepo(scopeTypes, scopeIfaces map[string
 	if len(repos) == 0 {
 		return 0
 	}
+	// Guesses an earlier version made where the guess no longer runs.
+	r.dropGuessesInScope(repos, scopeTypes, scopeIfaces)
 	ifacesByRepo := collectImplementationInterfaces(r.graph, repos)
 	if len(ifacesByRepo) == 0 {
 		return 0

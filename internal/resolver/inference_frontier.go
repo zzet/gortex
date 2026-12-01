@@ -27,6 +27,8 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 	if len(ids) == 0 {
 		return 0
 	}
+	// Guesses an earlier version made where the guess no longer runs.
+	r.dropGuessesAtFrontier(ids)
 	repos := implementationInferenceRepos(r.graph, frontier, frontier)
 	if len(repos) == 0 {
 		return 0
