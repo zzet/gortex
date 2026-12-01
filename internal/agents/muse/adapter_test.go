@@ -17,7 +17,7 @@ func museTestEnv(t *testing.T) agents.Env {
 	// Detect keys off the config directory, so materialise it: this
 	// keeps the tests hermetic whether or not the `muse` binary is on
 	// PATH.
-	if err := os.MkdirAll(ConfigDir(env.Home), 0o755); err != nil {
+	if err := os.MkdirAll(configDir(env.Home), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return env
@@ -56,7 +56,7 @@ func TestMuseProjectWritesMCPRoutingAndSkill(t *testing.T) {
 		t.Fatalf("project entries carry no type key, got %#v", entry["type"])
 	}
 
-	if _, err := os.Stat(filepath.Join(ConfigDir(env.Home), "settings.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(configDir(env.Home), "settings.json")); !os.IsNotExist(err) {
 		t.Fatalf("project mode should not write user settings.json, stat err=%v", err)
 	}
 
@@ -230,6 +230,41 @@ func TestMuseGlobalSeedsSchemaVersionOnNewFile(t *testing.T) {
 	}
 }
 
+func TestMuseGlobalSeedsSchemaVersionOnDegenerateFile(t *testing.T) {
+	for name, seed := range map[string]string{
+		"empty":     ``,
+		"malformed": `{not json`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := museTestEnv(t)
+			env.Mode = agents.ModeGlobal
+			path := SettingsPath(env.Home)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+
+			// Both arrive as an empty map (a malformed file is
+			// backed up to .bak first), so both must end up with
+			// the schema the host requires.
+			cfg := agentstest.ReadJSON(t, path)
+			if cfg["schema_version"] != float64(1) {
+				t.Fatalf("schema_version = %#v, want 1", cfg["schema_version"])
+			}
+			entry := readMCPServer(t, path)
+			if entry["command"] != "gortex" {
+				t.Fatalf("command = %#v, want gortex", entry["command"])
+			}
+		})
+	}
+}
+
 func TestMuseGlobalUsesLegacyRootKey(t *testing.T) {
 	env := museTestEnv(t)
 	env.Mode = agents.ModeGlobal
@@ -334,17 +369,17 @@ func TestMuseProjectAndCopilotConverge(t *testing.T) {
 	}
 }
 
-func TestMuseDetectRequiresBinaryOrConfigDir(t *testing.T) {
+func TestMuseDetectRequiresBinaryOrconfigDir(t *testing.T) {
 	env, _ := agentstest.NewEnv(t)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	a := New()
 
 	// PATH may or may not carry a muse binary in CI; the config-dir
 	// half must hold either way.
-	if _, err := os.Stat(ConfigDir(env.Home)); !os.IsNotExist(err) {
+	if _, err := os.Stat(configDir(env.Home)); !os.IsNotExist(err) {
 		t.Fatalf("fresh test home should not carry a muse config dir")
 	}
-	if err := os.MkdirAll(ConfigDir(env.Home), 0o755); err != nil {
+	if err := os.MkdirAll(configDir(env.Home), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if detected, _ := a.Detect(env); !detected {

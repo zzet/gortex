@@ -51,7 +51,7 @@ func museSkillFromShared(skill skillpack.Skill) string {
 }
 
 func curatedSkillsRoot(home string) string {
-	if dir := ConfigDir(home); dir != "" {
+	if dir := configDir(home); dir != "" {
 		return filepath.Join(dir, skillsDirName)
 	}
 	return ""

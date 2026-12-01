@@ -563,7 +563,14 @@ touched. `gortex init` also merges the communities routing block into
 the repo's `AGENTS.md` (what `muse init` scaffolds) and writes
 generated per-community skills to `.agents/skills/gortex-*`;
 `gortex install` writes the codebase-agnostic curated pack to
-`~/.config/muse/skills/gortex-*`. Lifecycle hooks and a user-level
+`~/.config/muse/skills/gortex-*`. One known limit: in a repository the
+copilot-cli adapter has also configured, the shared entry ends up with
+`"type": "local"`, which this host does not load — and the project file
+layers over `settings.json`, so the user-level entry is overridden
+there too. `gortex init` still reports success (there is nothing to
+converge: rewriting the value would restart the back-and-forth), and
+logs a line saying why the server will be missing. Choosing one value
+both clients accept is a separate cross-adapter call. Lifecycle hooks and a user-level
 rule block are not installed yet — Muse's hook surface is managed
 outside the config file here — so the first version is MCP +
 routing + skills.

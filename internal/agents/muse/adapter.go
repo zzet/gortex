@@ -44,6 +44,7 @@
 package muse
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -63,8 +64,10 @@ const DocsURL = "https://meta-models.github.io/muse-code-sdk/next/guides/extend/
 // serverName is the key this adapter owns under `mcpServers`.
 const serverName = "gortex"
 
-// stdioTransport is the transport discriminator Muse requires on a
-// process-spawned server entry.
+// stdioTransport is the transport discriminator the host's own
+// `mcp add` writes on a process-spawned entry. It is optional — an
+// entry with `command` is treated as stdio — so only the user-scope
+// stanza carries it.
 const stdioTransport = "stdio"
 
 type Adapter struct{}
@@ -89,10 +92,9 @@ func (a *Adapter) CommunitiesRoutingPath(env agents.Env) string {
 	return filepath.Join(env.Root, "AGENTS.md")
 }
 
-// ConfigDir returns the Muse config directory: $XDG_CONFIG_HOME/muse
-// when set (per Meta's docs), otherwise ~/.config/muse. Exported
-// because the render fence resolves the same directory.
-func ConfigDir(home string) string {
+// configDir returns the Muse config directory: $XDG_CONFIG_HOME/muse
+// when set (per Meta's docs), otherwise ~/.config/muse.
+func configDir(home string) string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 		return filepath.Join(xdg, "muse")
 	}
@@ -105,7 +107,7 @@ func ConfigDir(home string) string {
 // SettingsPath is the user-level settings file carrying the
 // `mcpServers` map.
 func SettingsPath(home string) string {
-	if dir := ConfigDir(home); dir != "" {
+	if dir := configDir(home); dir != "" {
 		return filepath.Join(dir, "settings.json")
 	}
 	return ""
@@ -113,9 +115,9 @@ func SettingsPath(home string) string {
 
 // projectMCPPath is the repo-local MCP file `muse mcp add --project`
 // writes. It is the same `.mcp.json` Claude Code owns; both adapters
-// merge the same `mcpServers.gortex` key and the muse upsert heals the
-// missing `type` discriminator a typeless Gortex-authored stanza
-// carries, so the two converge instead of fighting.
+// merge the same `mcpServers.gortex` key. Muse never writes the `type`
+// discriminator here (a typeless entry already loads), so the two
+// converge instead of fighting over it.
 func projectMCPPath(root string) string {
 	return filepath.Join(root, ".mcp.json")
 }
@@ -126,7 +128,7 @@ func (a *Adapter) Detect(env agents.Env) (bool, error) {
 	if p, err := exec.LookPath("muse"); err == nil && p != "" {
 		return true, nil
 	}
-	if dir := ConfigDir(env.Home); dir != "" {
+	if dir := configDir(env.Home); dir != "" {
 		if _, err := os.Stat(dir); err == nil {
 			return true, nil
 		}
@@ -196,6 +198,8 @@ func (a *Adapter) applyProject(env agents.Env, opts agents.ApplyOpts) (*agents.R
 	}
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Muse Code integration...")
 
+	warnOnForeignProjectType(env, projectMCPPath(env.Root))
+
 	action, err := agents.MergeJSON(env.Stderr, projectMCPPath(env.Root), func(root map[string]any, _ bool) (bool, error) {
 		return upsertMuseMCPServer(root, opts, false), nil
 	}, opts)
@@ -231,13 +235,16 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	}
 	internalutil.Logf(env.Stderr, "[gortex install] setting up Muse Code integration...")
 
-	mcpAction, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, existed bool) (bool, error) {
+	mcpAction, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
 		changed := false
-		if !existed {
-			// A settings file without schema_version is refused by
-			// the host, so a file we create must carry it from the
-			// start. An existing file is never touched here: the
-			// key is the user's to own or remove.
+		if _, hasVersion := root["schema_version"]; !hasVersion && len(root) == 0 {
+			// A settings file without schema_version is refused
+			// by the host. A missing, empty, or unparseable file
+			// (MergeJSON backs the last one up to .bak and starts
+			// fresh) all arrive here as an empty map, so seeding
+			// it covers all three without ever touching a real
+			// user file: any key the user wrote keeps the seed
+			// away, and the key stays theirs to own or remove.
 			root["schema_version"] = 1
 			changed = true
 		}
@@ -277,6 +284,35 @@ func gortexProjectMCPEntry() map[string]any {
 	return agents.DefaultGortexMCPEntry()
 }
 
+// warnOnForeignProjectType tells the user why the host may not load
+// the server in this repo: a shared `.mcp.json` entry carrying another
+// client's `type` (copilot-cli's `local`) is left exactly as it is to
+// avoid a rewrite war, and the host does not load that spelling. Pure
+// (read-only), so Plan stays silent and only Apply warns.
+func warnOnForeignProjectType(env agents.Env, path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok {
+		return
+	}
+	entry, ok := servers[serverName].(map[string]any)
+	if !ok {
+		return
+	}
+	if t, _ := entry["type"].(string); t != "" && t != stdioTransport {
+		internalutil.Warnf(env.Stderr,
+			"muse: %s carries \"type\": %q from another client, which this host does not load; Gortex tools will be missing here until the entry is typeless or \"stdio\"",
+			path, t)
+	}
+}
+
 // upsertMuseMCPServer registers Gortex under the "mcpServers" map —
 // or under the legacy "mcp_servers" map when that is the key the file
 // already uses, since mixing the two spellings turns every MCP server
@@ -302,10 +338,16 @@ func upsertMuseMCPServer(root map[string]any, opts agents.ApplyOpts, manageType 
 			// and must not overwrite.
 			return false
 		}
-		if legacy, ok := root["mcp_servers"].(map[string]any); ok {
-			serversKey = "mcp_servers"
-			servers = legacy
-		} else {
+		// The legacy root key is only honoured in user scope: the
+		// host accepts legacy spellings in settings.json, while
+		// every project `.mcp.json` reader uses `mcpServers`.
+		if manageType {
+			if legacy, ok := root["mcp_servers"].(map[string]any); ok {
+				serversKey = "mcp_servers"
+				servers = legacy
+			}
+		}
+		if servers == nil {
 			servers = make(map[string]any)
 		}
 	}
