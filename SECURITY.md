@@ -57,19 +57,21 @@ left unconfined. Out-of-repository writes (`gortex export --out`, generated
 docs) and `track_repository force` need the CLI.
 
 Gortex's own editor hooks declare a hook role. A hook session gets a fixed,
-read-only tool allowlist (the tools the hooks call, and only the `analyze`
-kinds they use), whatever it forwards; it is confined like an agent session.
+read-mostly tool allowlist (the tools the hooks call, without the discovery
+tools, and only the `analyze` kinds they use; recording `feedback` is its one
+durable write), whatever it forwards; it is confined like an agent session.
 
-The server's tool policy is a ceiling for agent sessions. Configured `deny`
-entries (operator or repository) apply to every agent and hook session — on the
-legacy surface and to every compact-surface operation that dispatches to a
-denied tool, which `capabilities` reports as unavailable. When the server
-policy is restrictive (`hide` mode or the `readonly` preset), whether from the
-operator config or a repository narrowing it, a session's forwarded
-`GORTEX_TOOLS` / `--tools` spec or the client-aware default can only narrow it;
-hook sessions are exempt from that ceiling, not from denies. A repository's own
+The operator's tool policy is a ceiling for agent sessions. Its `deny` entries
+apply to every agent and hook session — on the legacy surface and to every
+compact-surface operation that dispatches to a denied tool, which
+`capabilities` reports as unavailable. When it is restrictive (`hide` mode or
+the `readonly` preset), a session's forwarded `GORTEX_TOOLS` / `--tools` spec
+or the client-aware default can only narrow it. A tracked repository's own
 `.gortex.yaml` may add `deny` entries or narrow the surface (a restrictive
-preset or `hide` mode), never widen it.
+preset or `hide` mode), never widen it, and only for the sessions whose working
+directory lies in that repository; the `.gortex.yaml` in the directory the
+daemon starts in never sets the server-wide policy. Hook sessions are exempt
+from the ceilings, not from deny entries.
 
 The roles are markers, not an authentication boundary between processes of
 the same user: they stop MCP and HTTP-only clients from claiming operator
@@ -91,7 +93,10 @@ kept apart:
   itself.
 - Memories and notes addressed by id (update, edit, move, supersede) answer
   not-found for an entry outside the session's workspace; a session bound to
-  no workspace (no cwd) may write only the entries it created. A global memory
+  no workspace (no cwd) may write only the entries it created, and a
+  `supersedes` naming an entry it may not write is refused rather than
+  skipped — retiring another session's memory needs a session bound to its
+  workspace or the CLI. A global memory
   records the workspace it was last written from — an edit from another
   workspace restamps it — and is labelled untrusted reference data when
   surfaced to a different workspace; one from before origins were recorded is
@@ -102,7 +107,9 @@ kept apart:
 - Text and structural search never confirm a withheld value. `search_text`,
   `find_declaration` and the `search_symbols` content fallback serve a line
   with secret-shaped values only redacted, and only when the redacted line
-  alone supports the match: in regexp mode a redacted line is withheld, in
+  alone supports the match — decided over the whole file, so a value that
+  spans lines (a YAML block scalar, a value on the line after its key, a list
+  under a credential key) counts: in regexp mode a redacted line is withheld, in
   literal mode it is kept only when the literal occurs outside the
   placeholder. Withheld rows take no result slot and do not change counts or
   the truncation signal. `search_ast` withholds a match on a redacted line
