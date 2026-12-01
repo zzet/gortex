@@ -136,8 +136,13 @@ presence of one:
 - **Agent and editor configuration that runs commands or adds tools is not
   writable from the agent channel:** `.claude/settings.json`,
   `.claude/settings.local.json`, anything under `.claude/hooks/`, `.mcp.json`,
-  `.cursor/mcp.json`, `.cursor/hooks.json`, `.vscode/tasks.json`,
-  `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json` and
+  `.cursor/mcp.json`, `.cursor/hooks.json`, `.cursor/environment.json`,
+  `.vscode/tasks.json`, `.vscode/mcp.json`, `.vscode/settings.json`,
+  `.devcontainer.json`, `.devcontainer/devcontainer.json` (and
+  `.devcontainer/<name>/devcontainer.json`), `.zed/tasks.json`,
+  `.zed/settings.json`, `.kiro/settings/mcp.json`, anything under
+  `.kiro/hooks/`, `.vibe/config.toml`, `.vibe/hooks.toml`,
+  `.codex/config.toml`, `.gemini/settings.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
@@ -145,7 +150,7 @@ presence of one:
   manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
   tree, stays writable and is your responsibility to review. Other files that influence what runs remain writable and are your
   responsibility to review like any agent-authored change: `.gortex.yaml`,
-  `.vscode/settings.json`, `.envrc`, `.pre-commit-config.yaml`,
+  `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
   `CLAUDE.md`.
 - These agent-channel checks apply to sessions that carry a working directory.

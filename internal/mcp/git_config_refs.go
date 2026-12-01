@@ -202,7 +202,8 @@ func parseGitConfigValue(raw string) string {
 
 // agentConfigFiles are the agent and editor configuration files that run
 // commands or register tools, as trailing path components. A directory entry
-// (hooks) covers everything beneath it.
+// (hooks) covers everything beneath it, and a "*" component matches any one
+// directory name.
 var agentConfigFiles = [][]string{
 	{".claude", "settings.json"},
 	{".claude", "settings.local.json"},
@@ -210,8 +211,19 @@ var agentConfigFiles = [][]string{
 	{".mcp.json"},
 	{".cursor", "mcp.json"},
 	{".cursor", "hooks.json"},
+	{".cursor", "environment.json"}, // install / start / terminal commands
 	{".vscode", "tasks.json"},
 	{".vscode", "mcp.json"},
+	{".vscode", "settings.json"}, // MCP servers, tool and interpreter paths
+	{".devcontainer.json"},       // initializeCommand runs on the host
+	{".devcontainer", "devcontainer.json"},
+	{".devcontainer", "*", "devcontainer.json"},
+	{".zed", "tasks.json"},
+	{".zed", "settings.json"}, // context servers, language server binaries
+	{".kiro", "settings", "mcp.json"},
+	{".kiro", "hooks"},
+	{".vibe", "config.toml"}, // MCP servers, tool permissions
+	{".vibe", "hooks.toml"},
 	{".codex", "config.toml"},
 	{".gemini", "settings.json"},
 	{".gortex", "providers.json"},
@@ -318,8 +330,13 @@ func isRepoOrAnchor(dir string, anchors []string) bool {
 	return err == nil
 }
 
+// componentsEqualFold compares path components a against pattern b, case
+// insensitively; a "*" in b matches any one component.
 func componentsEqualFold(a, b []string) bool {
 	for i := range a {
+		if b[i] == "*" {
+			continue
+		}
 		if !strings.EqualFold(a[i], b[i]) {
 			return false
 		}
