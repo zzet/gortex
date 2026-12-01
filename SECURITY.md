@@ -262,7 +262,10 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
 ### Process execution
 
 - Gortex executes external programs only for features you opt into:
-  - **Git**, for history-derived features (blame, churn, co-change, diff review).
+  - **Git**, while indexing (HEAD and dirty-state probes, committed content)
+    and for history-derived features (blame, churn, co-change, diff review),
+    with the repository's own configuration neutralised (see
+    [Git and repository configuration](#git-and-repository-configuration)).
   - **Language servers** (e.g. `tsserver`), for cross-file resolution and LSP
     code actions, when an LSP is configured and available.
   - **Subprocess LLM providers** and **forge tools** (`claude`, `codex`,
@@ -302,6 +305,63 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
   in the Gortex config directory, `~/.gortex/config.yaml`, and a file you pass
   with `--config` are trusted as yours — pass `--config` only for a file you
   wrote.
+
+#### Git and repository configuration
+
+Gortex runs `git` inside every repository it tracks (status, diff, log, blame,
+rev-parse, worktree list, cat-file, ...), including repositories it did not
+create. Git honours the repository's own configuration (`.git/config`,
+`config.worktree` and anything they include), and some of its keys name a
+program git runs. Gortex therefore starts every git process with that
+configuration neutralised:
+
+- **On every call:** `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`
+  (`NUL` on Windows), `-c core.pager=cat`, `-c core.editor=:`,
+  `-c sequence.editor=:`, `-c log.showSignature=false`, `-c credential.helper=`,
+  `-c protocol.allow=never`, `-c diff.submodule=short`,
+  `-c status.submoduleSummary=false`, `-c submodule.recurse=false`, and the
+  environment `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=` (no transport at all),
+  `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_PAGER=cat`,
+  `GIT_EDITOR=:`, `GIT_SEQUENCE_EDITOR=:`. Gortex never fetches: in a partial
+  clone, a blame or history read that needs an object that is not present
+  fails instead of downloading it, so a repository-chosen transport, ssh
+  command, upload-pack or credential helper is never started. (`rev-parse`
+  keeps your `core.hooksPath`, so `gortex githook install` still finds your hooks
+  directory; it runs no hooks.)
+- **On diff, log, show and blame:** `--no-ext-diff --no-textconv` (blame:
+  `--no-textconv`), so `diff.external`, `diff.<driver>.command` and
+  `diff.<driver>.textconv` never run.
+- **Per repository**, before any command that can hash working-tree content
+  or write the index: Gortex lists the visible config (`git config --list`,
+  which runs nothing), disables every config-defined hook
+  (`hook.<name>.enabled=false`), and replaces each `filter.<driver>.clean`,
+  `.smudge` and `.process` that comes from repository config with your own
+  value for that key from your global or system config, or with an empty
+  command (and `filter.<driver>.required=false`) when you have none. Filters
+  defined only in your global or system config, and the commands
+  `git lfs install` writes, are left alone, so LFS checkouts keep accurate
+  dirty detection. A driver name that cannot be expressed as a `-c` key makes
+  Gortex refuse to run git in that repository.
+
+System git config is still read: it is administrator-owned, and it is where Git
+for Windows installs the LFS filter. Your global config is still read too, so
+your identity and filters keep working.
+
+Residual risk and visible effects:
+
+- A **populated submodule's own** filter drivers are not neutralised when
+  `git status` in the superproject descends into it: git checks a submodule for
+  local changes in a child process that reads the submodule's configuration,
+  and filter drivers are keyed by names only that configuration knows. Every
+  other key listed above reaches that child through the overrides it inherits.
+  Exploiting this needs control of the submodule's git directory (for example
+  a repository received as an archive with its `.git`), so treat such archives
+  as untrusted.
+- A repository-local filter that is not git-lfs (`git-crypt`, `nbstripout`,
+  ...) is not run by Gortex's git calls, so a file whose stat data is stale may
+  be reported as modified until your own git refreshes the index.
+- In a partial clone, history-derived features (blame, churn, co-change) cover
+  only the objects present locally.
 
 #### Language servers and repository build code
 
