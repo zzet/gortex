@@ -115,7 +115,7 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 			if werr != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("write mermaid %s: %v", sc, werr)), nil
 			}
-			if err := writeOutputFile(p, scopeBuf.Bytes()); err != nil {
+			if err := s.writeOutputFile(ctx, p, scopeBuf.Bytes()); err != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("write %q: %v", p, err)), nil
 			}
 			total.NodesWritten += st.NodesWritten
@@ -137,7 +137,7 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	if outputPath != "" {
-		if err := writeOutputFile(outputPath, buf.Bytes()); err != nil {
+		if err := s.writeOutputFile(ctx, outputPath, buf.Bytes()); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("write %q: %v", outputPath, err)), nil
 		}
 		return s.respondJSONOrTOON(ctx, req, map[string]any{

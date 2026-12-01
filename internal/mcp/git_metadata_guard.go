@@ -54,6 +54,27 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 	return nil
 }
 
+// agentWriteTarget is the last check before an agent session's write or
+// remove reaches the disk. Admission ran guardGitMetadataMutation on the path
+// as it resolved then; a parent directory swapped for a link since would carry
+// the I/O somewhere admission never saw. It re-runs the Git-metadata and
+// agent-config refusal on the symlink-resolved parent joined with the leaf as
+// spelled, and returns that path for the I/O to use, so the write no longer
+// follows a parent link at all. The leaf is not resolved: writing replaces a
+// link at the leaf rather than following it, and removing one removes the
+// link. The operator channel (no session cwd) gets absPath back unchanged.
+func agentWriteTarget(ctx context.Context, absPath string) (string, error) {
+	if absPath == "" || SessionCWDFromContext(ctx) == "" {
+		return absPath, nil
+	}
+	clean := filepath.Clean(absPath)
+	target := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean))
+	if err := guardGitMetadataMutation(ctx, target); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
 // gitMetadataTarget reports whether path — as spelled, with its parent
 // directories symlink-resolved, or fully symlink-resolved — lies inside Git
 // metadata, returning the spelling that matched. A path is Git metadata when

@@ -33,7 +33,7 @@ var nonSourceWriters = map[string]string{
 	"Server.cleanupBatchBackups":  "removes transaction backups only",
 	"symbolPageStorage.close":     "symbol page spill directory",
 	"symbolPageStorage.spill":     "symbol page spill directory",
-	"writeOutputFile":             "tool output files; callers check each target with guardAgentOutputFile",
+	"Server.writeOutputFile":      "tool output files; callers check each target with guardAgentOutputFile, and the writer re-checks it",
 	"queryLogger.append":          "daemon query log",
 	"queryLogger.rotateLocked":    "daemon query log rotation",
 	"Server.writeMoveFile":        "parent directory of an admitted move target",

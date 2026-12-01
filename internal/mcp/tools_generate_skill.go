@@ -223,7 +223,7 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 		if err := s.guardAgentOutputFile(ctx, destPath); err != nil {
 			return err
 		}
-		if err := writeOutputFile(destPath, body); err != nil {
+		if err := s.writeOutputFile(ctx, destPath, body); err != nil {
 			return fmt.Errorf("write %s: %w", destPath, err)
 		}
 		return nil
@@ -248,7 +248,7 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 		if err := s.guardAgentOutputFile(ctx, skillPath); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		if err := writeOutputFile(skillPath, []byte(skillBody)); err != nil {
+		if err := s.writeOutputFile(ctx, skillPath, []byte(skillBody)); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("write SKILL.md: %v", err)), nil
 		}
 	}

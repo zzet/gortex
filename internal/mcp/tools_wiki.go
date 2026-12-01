@@ -198,7 +198,7 @@ func (s *Server) handleGenerateDocs(ctx context.Context, req mcp.CallToolRequest
 		if err := s.guardGeneratedOutputPath(ctx, outputPath); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		if err := writeOutputFile(outputPath, []byte(output)); err != nil {
+		if err := s.writeOutputFile(ctx, outputPath, []byte(output)); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("write %q: %v", outputPath, err)), nil
 		}
 		return s.respondJSONOrTOON(ctx, req, map[string]any{

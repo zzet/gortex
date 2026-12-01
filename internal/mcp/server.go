@@ -458,6 +458,12 @@ type Server struct {
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
 
+	// outputPreWriteHook is a fault-injection seam, nil in production. It
+	// fires in writeOutputFile between the output tool's admission check and
+	// the write, the window in which a parent directory can be swapped for a
+	// link.
+	outputPreWriteHook func(path string)
+
 	// batchTransactions holds daemon-lifetime delivery receipts for atomic
 	// batch edits. sync.Map's zero value keeps directly-constructed test and
 	// embedded servers usable without constructor wiring. The write/remove

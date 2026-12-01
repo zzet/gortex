@@ -41,9 +41,29 @@ func (s *Server) guardAgentOutputFile(ctx context.Context, path string) error {
 // writeOutputFile writes a tool output file, creating its parent directories.
 // The bytes go to a temporary file that is renamed over path, so a symlink
 // already sitting at path is replaced rather than written through.
-func writeOutputFile(path string, data []byte) error {
+//
+// For an agent session the target is checked again here, at the write: an
+// output tool vets its paths before rendering, and a parent directory swapped
+// for a link in between would otherwise carry the write into Git metadata or
+// out of every indexed repository. The check runs on the symlink-resolved
+// parent plus the leaf, and the bytes go to that resolved path.
+func (s *Server) writeOutputFile(ctx context.Context, path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create parent directory: %w", err)
 	}
-	return agents.AtomicWriteFile(path, data, 0o644)
+	if s.outputPreWriteHook != nil {
+		s.outputPreWriteHook(path)
+	}
+	target := path
+	if s.confineCallerPaths(ctx) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return fmt.Errorf("resolve output path %q: %w", path, err)
+		}
+		target = filepath.Join(resolveNearestExistingAncestor(filepath.Dir(abs)), filepath.Base(abs))
+		if err := s.guardAgentOutputFile(ctx, target); err != nil {
+			return err
+		}
+	}
+	return agents.AtomicWriteFile(target, data, 0o644)
 }
