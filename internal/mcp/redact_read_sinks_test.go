@@ -120,6 +120,22 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		check("find_usages "+id, "find_usages", map[string]any{"id": id})
 		check("suggest_pattern "+id, "suggest_pattern", map[string]any{"id": id})
 	}
+	// A withheld value must not be confirmable through the match itself: a
+	// query that only matches the secret (a literal prefix, a regex probing
+	// it character by character) returns no row for the redacted line.
+	for label, args := range map[string]map[string]any{
+		"literal prefix":   {"query": "EnvSecretVal"},
+		"regex probe":      {"query": "DB_PASSWORD=Env[S]ecret", "regexp": true},
+		"regex probe yaml": {"query": "password: Yaml[A-Z]", "regexp": true},
+	} {
+		out := call("search_text", args)
+		require.NotContains(t, out, ".env", "search_text %s confirmed a withheld value", label)
+		require.NotContains(t, out, "config/app.yaml", "search_text %s confirmed a withheld value", label)
+	}
+	require.Contains(t, call("search_text", map[string]any{"query": "DB_PASSWORD"}), ".env",
+		"a query that still matches the redacted line keeps its row")
+	require.NotContains(t, call("search_symbols", map[string]any{"query": "EnvSecretValue123", "assist": "off"}), ".env",
+		"the search_symbols content fallback must not confirm a withheld value")
 	check("batch_symbols", "batch_symbols", map[string]any{"ids": strings.Join(ids, ","), "include_source": true})
 	check("diff_context", "diff_context", map[string]any{"include_source": true})
 	check("prefetch_context", "prefetch_context", map[string]any{"task": "change db password", "include_source": true})

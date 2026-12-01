@@ -25,6 +25,24 @@ type enrichedTextMatch struct {
 	Text       string `json:"text"`
 	SymbolID   string `json:"symbol_id,omitempty"`
 	SymbolName string `json:"symbol_name,omitempty"`
+	// redacted reports that Text had secret-shaped values withheld.
+	redacted bool
+}
+
+// dropRedactedNonMatches removes rows whose line had values withheld and no
+// longer matches the query once redacted. The text searchers match the raw
+// bytes, so serving such a row would confirm the withheld value — a prefix or
+// a regex probe could recover it one character at a time — while showing only
+// the redaction marker.
+func dropRedactedNonMatches(rows []enrichedTextMatch, matches func(string) bool) []enrichedTextMatch {
+	out := rows[:0]
+	for _, row := range rows {
+		if row.redacted && !matches(row.Text) {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out
 }
 
 // handleSearchText runs a trigram-accelerated literal code search
@@ -186,6 +204,13 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	}
 
 	enriched, fileIndexes := s.enrichTextMatchesContext(ctx, matches, queryOptionsForResolvedScope(resolved))
+	matchesQuery := func(text string) bool { return strings.Contains(text, query) }
+	if useRegexp {
+		if expression, err := regexp.Compile(query); err == nil {
+			matchesQuery = expression.MatchString
+		}
+	}
+	enriched = dropRedactedNonMatches(enriched, matchesQuery)
 	if len(pendingFiles) > 0 {
 		// Current-byte rows carry no stale canonical enclosing-symbol label.
 		enriched = append(enriched, pendingMatches...)
@@ -437,7 +462,8 @@ func (s *Server) enrichTextMatchesContext(
 	}
 	indexes := s.buildFileSymbolIndexForOrderedPathsScopedContext(ctx, orderedPaths, opts)
 	for _, match := range matches {
-		enriched := enrichedTextMatch{Path: match.Path, Line: match.Line, Text: s.redactForRead("", match.Path, match.Text)}
+		text := s.redactForRead("", match.Path, match.Text)
+		enriched := enrichedTextMatch{Path: match.Path, Line: match.Line, Text: text, redacted: text != match.Text}
 		index := fileSymbolIndexForPath(indexes, match.Path)
 		if index != nil {
 			enriched.SymbolID, enriched.SymbolName = index.find(match.Line)

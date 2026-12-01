@@ -115,6 +115,7 @@ func (s *Server) searchSymbolsContentFallback(
 	}
 
 	enriched, _ := s.enrichTextMatchesContext(boundedCtx, exact, scope)
+	enriched = dropRedactedNonMatches(enriched, func(text string) bool { return exploreTextHasExactLiteral(text, term) })
 	if len(enriched) == 0 {
 		return nil
 	}
