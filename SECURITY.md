@@ -50,20 +50,31 @@ HTTP `/mcp` and `/v1/tools` sessions with or without an `X-Gortex-Cwd` header,
 the embedded stdio server (`mcp.allow_embedded`), and raw socket clients that
 declare no role. A session without a working directory is not treated as the
 operator. For an agent session without one, the Git-metadata and agent-config
-guards anchor on the target path's own repository, and every path stays
-confined to the tracked roots. Out-of-repository writes (`gortex export
---out`, generated docs) and `track_repository force` need the CLI.
+guards anchor on the tracked root that holds the target, and every path stays
+confined to the tracked roots. While no repository is tracked at all (a fresh
+install, the startup window) an agent session's paths are refused rather than
+left unconfined. Out-of-repository writes (`gortex export --out`, generated
+docs) and `track_repository force` need the CLI.
 
-The operator's tool policy is also a ceiling for agent sessions: operator
-`deny` entries apply to every agent session, and when the operator config pins
-a restrictive policy (`hide` mode or the `readonly` preset) a client-forwarded
-`GORTEX_TOOLS` / `--tools` spec can only narrow it. A repository's own
-`.gortex.yaml` may only add `deny` entries to the tool policy.
+Gortex's own editor hooks declare a hook role. A hook session gets a fixed,
+read-only tool allowlist (the tools the hooks call, and only the `analyze`
+kinds they use), whatever it forwards; it is confined like an agent session.
 
-The role is a marker, not an authentication boundary between processes of the
-same user: it stops MCP and HTTP-only clients from claiming operator posture,
-but code already running as you can open the daemon socket and declare the role
-itself, as it could run any command you can.
+The server's tool policy is a ceiling for agent sessions. Configured `deny`
+entries (operator or repository) apply to every agent and hook session — on the
+legacy surface and to every compact-surface operation that dispatches to a
+denied tool, which `capabilities` reports as unavailable. When the server
+policy is restrictive (`hide` mode or the `readonly` preset), whether from the
+operator config or a repository narrowing it, a session's forwarded
+`GORTEX_TOOLS` / `--tools` spec or the client-aware default can only narrow it;
+hook sessions are exempt from that ceiling, not from denies. A repository's own
+`.gortex.yaml` may add `deny` entries or narrow the surface (a restrictive
+preset or `hide` mode), never widen it.
+
+The roles are markers, not an authentication boundary between processes of
+the same user: they stop MCP and HTTP-only clients from claiming operator
+posture, but code already running as you can open the daemon socket and
+declare a role itself, as it could run any command you can.
 
 ### Session isolation on a shared daemon
 
@@ -72,19 +83,32 @@ kept apart:
 
 - A reconnecting `gortex mcp` proxy resumes its logical session only when the
   kernel-reported peer PID of the new socket matches the PID it claims (Linux
-  and macOS); `gortex daemon status` shows a digest of each session id, never
-  the id itself.
+  and macOS; elsewhere the claimed PID is not verified). PIDs are compared in
+  the daemon's PID namespace: a proxy in another namespace (a container sharing
+  the socket) reports a PID that does not match, so it gets a fresh session on
+  every reconnect instead of resuming one. `gortex daemon status`, note rows
+  and the agent registry show a digest of each session id, never the id
+  itself.
 - Memories and notes addressed by id (update, edit, move, supersede) answer
-  not-found for an entry in another workspace. A global memory keeps the
-  workspace it was written from and is labelled untrusted reference data when
-  surfaced to a different workspace.
+  not-found for an entry outside the session's workspace; a session bound to
+  no workspace (no cwd) may write only the entries it created. A global memory
+  records the workspace it was last written from — an edit from another
+  workspace restamps it — and is labelled untrusted reference data when
+  surfaced to a different workspace; one from before origins were recorded is
+  labelled as of unknown origin.
 - The retrieval query log (`<cache>/query-log.jsonl`) is created readable by
   the owner only, and `analyze kind=retrieval_log` shows an agent session only
-  its own workspace's queries.
-- `search_text` and the `search_symbols` content fallback drop a row whose
-  line had secret-shaped values withheld and no longer matches the query once
-  redacted, so a match cannot confirm a withheld value.
-- File reads refuse FIFOs, sockets and devices instead of blocking on them.
+  its own workspace's queries, without the log's location or size.
+- Text and structural search never confirm a withheld value. `search_text`,
+  `find_declaration` and the `search_symbols` content fallback serve a line
+  with secret-shaped values only redacted, and only when the redacted line
+  alone supports the match: in regexp mode a redacted line is withheld, in
+  literal mode it is kept only when the literal occurs outside the
+  placeholder. Withheld rows take no result slot and do not change counts or
+  the truncation signal. `search_ast` withholds a match on a redacted line
+  before its limit and total.
+- File reads and the pre-reads of write and edit tools refuse FIFOs, sockets
+  and devices instead of blocking on them.
 
 When something below says "operator only" or "you opted in", it means exactly
 this: Gortex stopped enforcing at that point because you made the decision, not
