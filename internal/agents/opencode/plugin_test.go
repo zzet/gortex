@@ -221,6 +221,23 @@ func TestPluginFailsOpen(t *testing.T) {
 	}
 }
 
+// TestPluginHidesWindowsConsole verifies callHook passes windowsHide: true
+// to execFileSync so OpenCode's console-less Bun host on Windows does not
+// flash a console window on every hook invocation (#1682).
+func TestPluginHidesWindowsConsole(t *testing.T) {
+	_, after, ok := strings.Cut(pluginSource, "function callHook(envelope) {")
+	if !ok {
+		t.Fatalf("callHook is gone")
+	}
+	body, _, ok := strings.Cut(after, "\n}\n")
+	if !ok {
+		t.Fatalf("callHook has no closing brace this test can find")
+	}
+	if !strings.Contains(body, "windowsHide: true") {
+		t.Fatalf("callHook must pass windowsHide: true to execFileSync to prevent console flashes on Windows:\n%s", body)
+	}
+}
+
 // TestRenderedPluginParses runs `node --check` on the rendered bridge,
 // which is the only cheap way to catch a template edit that produces
 // invalid JavaScript — OpenCode's own failure mode is to skip the plugin
@@ -264,36 +281,67 @@ func TestPluginHasNoPackageDependencies(t *testing.T) {
 }
 
 // TestOwnedPluginRefreshKeepsPosture: a bridge an older release rendered
-// (here the v0.64.5 template, OpenCode 1.x only) is recognised as Gortex's
-// and re-rendered with the running binary and current template, keeping the
-// installed posture instead of the install default.
+// (the v0.64.5 OpenCode 1.x template and the v0.64.11 template before
+// windowsHide) is recognised as Gortex's and re-rendered with the running
+// binary and current template, keeping the installed posture instead of
+// the install default.
 func TestOwnedPluginRefreshKeepsPosture(t *testing.T) {
-	legacy, err := os.ReadFile(filepath.Join("testdata", "gortex-v0.64.5.js"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldArgv := []string{"/old/bin/gortex", "hook", "--agent=" + Name, "--mode=enrich"}
-	installed := substituteSentinel(string(legacy), sentinelBin, jsonValue(oldArgv[0]))
-	installed = substituteSentinel(installed, sentinelArgv, jsonValue(oldArgv))
-	installed = substituteSentinel(installed, sentinelEnforce, jsonValue(true))
+	for _, tc := range []struct {
+		name    string
+		fixture string
+	}{
+		{name: "v0.64.5", fixture: "gortex-v0.64.5.js"},
+		{name: "v0.64.11", fixture: "gortex-v0.64.11.js"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, err := os.ReadFile(filepath.Join("testdata", tc.fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldArgv := []string{"/old/bin/gortex", "hook", "--agent=" + Name, "--mode=enrich"}
+			installed := substituteSentinel(string(legacy), sentinelBin, jsonValue(oldArgv[0]))
+			installed = substituteSentinel(installed, sentinelArgv, jsonValue(oldArgv))
+			installed = substituteSentinel(installed, sentinelEnforce, jsonValue(true))
 
-	env, _ := globalEnv(t)
-	env.HookCommand = "/new/bin/gortex hook"
-	files := New().OwnedFiles(env)
-	if len(files) == 0 || files[0].Path != PluginPath(env.Home) {
-		t.Fatalf("owned files = %d, want the bridge first", len(files))
-	}
-	content, recognized := files[0].Render([]byte(installed))
-	if !recognized {
-		t.Fatal("a bridge rendered from a shipped template was not recognised")
-	}
-	env.HookMode, env.InstallHooks = "enrich", true
-	if content != renderPlugin(env) || !strings.Contains(content, `"--mode=enrich"`) {
-		t.Fatalf("refreshed bridge lost its posture or binary:\n%s", content)
-	}
+			env, pluginPath := globalEnv(t)
+			env.HookCommand = "/new/bin/gortex hook"
+			files := New().OwnedFiles(env)
+			if len(files) == 0 || files[0].Path != pluginPath {
+				t.Fatalf("owned files = %d, want the bridge first", len(files))
+			}
+			content, recognized := files[0].Render([]byte(installed))
+			if !recognized {
+				t.Fatal("a bridge rendered from a shipped template was not recognised")
+			}
+			env.HookMode, env.InstallHooks = "enrich", true
+			if content != renderPlugin(env) || !strings.Contains(content, `"--mode=enrich"`) {
+				t.Fatalf("refreshed bridge lost its posture or binary:\n%s", content)
+			}
+			if !strings.Contains(content, "windowsHide: true") {
+				t.Fatalf("refreshed bridge missing windowsHide: true:\n%s", content)
+			}
 
-	if _, recognized := files[0].Render([]byte(installed + "// my tweak\n")); recognized {
-		t.Fatal("an edited bridge was recognised as a shipped render")
+			if err := os.MkdirAll(filepath.Dir(pluginPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(pluginPath, []byte(installed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if mode, ok := InstalledHookMode(env.Home); !ok || mode != "enrich" {
+				t.Fatalf("InstalledHookMode() = (%q, %v), want (%q, true)", mode, ok, "enrich")
+			}
+
+			edited := []byte(installed + "// my tweak\n")
+			if _, recognized := files[0].Render(edited); recognized {
+				t.Fatal("an edited bridge was recognised as a shipped render")
+			}
+			if err := os.WriteFile(pluginPath, edited, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if mode, ok := InstalledHookMode(env.Home); ok {
+				t.Fatalf("InstalledHookMode() recognised an edited bridge: (%q, %v)", mode, ok)
+			}
+		})
 	}
 }
 
