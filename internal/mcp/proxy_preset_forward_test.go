@@ -92,3 +92,26 @@ func TestSessionPresetForward_ExplicitList(t *testing.T) {
 	require.False(t, names["smart_context"], "a tool outside the explicit list is hidden")
 	require.False(t, names["analyze"], "a tool outside the explicit list is hidden")
 }
+
+// TestSessionPresetForward_KeepsOperatorDeny: a forwarded spec chooses the
+// session's preset but cannot drop the operator's deny entries — a denied
+// tool is neither published nor callable in that session, in defer mode too.
+func TestSessionPresetForward_KeepsOperatorDeny(t *testing.T) {
+	srv := setupPresetServer(t, ToolPolicyConfig{Preset: "core", Mode: "defer", Deny: []string{"write_file", "get_architecture"}})
+	srv.NoteSessionToolPolicy("sess_full", "full", "")
+	full := listToolNamesForSession(t, srv, "sess_full")
+	require.True(t, full["find_overrides"], "the forwarded preset still widens the surface")
+	require.False(t, full["write_file"], "an operator-denied tool is not published")
+	require.False(t, full["get_architecture"], "an operator-denied deferred tool is not widened in")
+
+	ctx := WithSessionID(context.Background(), "sess_full")
+	require.NotNil(t, srv.checkToolGate(ctx, "write_file"), "an operator-denied tool is not callable")
+	require.NotNil(t, srv.checkToolGate(ctx, "get_architecture"))
+	require.Nil(t, srv.checkToolGate(ctx, "find_overrides"))
+
+	res, err := srv.handleToolsSearch(ctx, makeReq(LazyToolsSearchName, map[string]any{"query": "select:get_architecture"}))
+	require.NoError(t, err)
+	for _, e := range decodeStructured(t, res).Tools {
+		require.NotEqual(t, "get_architecture", e.Name, "tools_search does not offer a denied tool")
+	}
+}

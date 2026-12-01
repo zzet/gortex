@@ -693,6 +693,10 @@ type Server struct {
 	// shipped default, or GORTEX_TOOLS) — when true, the active
 	// instruction profile does not adjust session tool surfaces.
 	toolPolicyOperatorPinned bool
+	// toolPolicyOperatorDeny is the operator's deny list (mcp.tools.deny
+	// plus GORTEX_TOOLS -name entries). Every session policy, including one
+	// built from a client-forwarded spec, excludes these tools.
+	toolPolicyOperatorDeny map[string]bool
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions
@@ -2061,6 +2065,9 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	toolPolicyBase := toolPolicyBaseFromOptions(opts)
 	s.toolPolicyOperatorPinned = operatorPinnedToolPolicy(toolPolicyBase)
 	s.toolPolicy = resolveToolPolicy(toolPolicyBase, logger)
+	if deny := mergeToolPolicyEnv(toolPolicyBase).Deny; len(deny) > 0 {
+		s.toolPolicyOperatorDeny = toToolSet(deny)
+	}
 	s.lazy = newLazyToolRegistry(lazyEnabledFromEnv() || s.toolPolicy.deferMode())
 	if s.toolPolicy.deferMode() {
 		s.lazy.SetEagerPredicate(s.toolPolicy.allows)

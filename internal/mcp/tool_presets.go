@@ -23,6 +23,11 @@ type ToolPolicyConfig struct {
 	Allow          []string
 	Deny           []string
 	OperatorPinned bool // explicit config provenance, including core/defer
+	// ProvenanceKnown marks a policy built from loaded config, where
+	// OperatorPinned is authoritative: a preset or delta that a repository's
+	// .gortex.yaml chose is honoured but does not pin the surface. Without
+	// it, any non-default preset or delta counts as a pin.
+	ProvenanceKnown bool
 }
 
 const (
@@ -350,6 +355,10 @@ func (p *toolPolicy) allows(name string) bool {
 	return true
 }
 
+// denies reports whether name is explicitly denied. A deny entry is a hard
+// block in every mode, not only a visibility rule.
+func (p *toolPolicy) denies(name string) bool { return p.isActive() && p.deny[name] }
+
 func (p *toolPolicy) isActive() bool  { return p != nil && p.active }
 func (p *toolPolicy) hideMode() bool  { return p.isActive() && p.mode == toolPolicyModeHide }
 func (p *toolPolicy) deferMode() bool { return p.isActive() && p.mode == toolPolicyModeDefer }
@@ -563,7 +572,7 @@ func (s *Server) resolveSessionPolicy(spec, mode string, identified bool) *toolP
 		case s.toolPolicy != nil:
 			cfg.Mode = s.toolPolicy.mode
 		}
-		return newToolPolicy(cfg, s.logger)
+		return s.withOperatorDeny(newToolPolicy(cfg, s.logger))
 	}
 	// A deliberate server/operator policy outranks machine instruction
 	// profiles and client-aware defaults. Returning nil makes
@@ -578,6 +587,25 @@ func (s *Server) resolveSessionPolicy(spec, mode string, identified bool) *toolP
 		return s.clientSurfacePolicy()
 	}
 	return nil
+}
+
+// withOperatorDeny adds the operator's deny entries to p. A client-forwarded
+// spec chooses the session's preset, but it cannot publish or call a tool the
+// operator denied.
+func (s *Server) withOperatorDeny(p *toolPolicy) *toolPolicy {
+	if p == nil || len(s.toolPolicyOperatorDeny) == 0 {
+		return p
+	}
+	deny := make(map[string]bool, len(p.deny)+len(s.toolPolicyOperatorDeny))
+	for name := range p.deny {
+		deny[name] = true
+	}
+	for name := range s.toolPolicyOperatorDeny {
+		deny[name] = true
+	}
+	p.deny = deny
+	p.active = true
+	return p
 }
 
 func isFacadePreset(name string) bool {
@@ -627,6 +655,9 @@ func operatorPinnedToolPolicy(base ToolPolicyConfig) bool {
 	}
 	if base.OperatorPinned {
 		return true
+	}
+	if base.ProvenanceKnown {
+		return false
 	}
 	if len(base.Allow) > 0 || len(base.Deny) > 0 {
 		return true

@@ -114,7 +114,7 @@ For legacy presets, `tool_profile` and `tools_search` are always kept. The compa
 
 **Client-aware default.** With no higher-precedence selection, every MCP client connection gets the compact 21-tool surface in `hide` mode. `clientInfo.name` is informational and does not select the surface: an empty name gets the same tools as a named client. Only internal session-less callers (the HTTP dashboard and `/v1` REST routes) retain the server default. Client identity and wire format are separate: an unknown named client still gets the compact tools but remains on JSON unless it is independently GCX-capable. `GORTEX_TOOLS` always overrides. The `gortex mcp` proxy forwards its `GORTEX_TOOLS` / `--tools` to the daemon in the handshake, so a client's preset applies over the shared daemon (it can both narrow and widen the surface, not just subtract).
 
-**Instruction profiles.** The machine's active instruction profile (`gortex instructions switch <core|localization|full>` — see [`cli.md`](cli.md#gortex-instructions--instruction-profiles)) can carry a tool preset; sessions pick it up between the forwarded spec and the client-aware default. Full precedence: **forwarded spec (`GORTEX_TOOLS` / `--tools`) > operator-pinned `mcp.tools` config > active instruction profile > client-aware default > server default**. The shipped `core` profile carries no preset, so nothing changes until a machine explicitly switches; profile changes apply to new sessions only.
+**Instruction profiles.** The machine's active instruction profile (`gortex instructions switch <core|localization|full>` — see [`cli.md`](cli.md#gortex-instructions--instruction-profiles)) can carry a tool preset; sessions pick it up between the forwarded spec and the client-aware default. Full precedence: **forwarded spec (`GORTEX_TOOLS` / `--tools`) > operator-pinned `mcp.tools` config > active instruction profile > client-aware default > server default**. The operator's `deny` entries apply on top of every level, a forwarded spec included: a denied tool is never published, offered by `tools_search`, or callable in any session, in `defer` mode as well as `hide`. The shipped `core` profile carries no preset, so nothing changes until a machine explicitly switches; profile changes apply to new sessions only.
 
 Tool names in installed instructions are examples, subject to the tools actually advertised for the session. An explicit legacy preset such as `GORTEX_TOOLS=core,+distill_session,+query_notes,+query_memories` keeps its legacy editors; the absence of the compact `change` alias does not disable those callable editors. Follow the server's session guidance, including read-only policies and explicit denials.
 
@@ -131,7 +131,11 @@ starts in) may set `preset`, `mode` and `allow`, and may add `deny` entries,
 but your operator config (`~/.gortex/.gortex.yaml` or `--config`) keeps its
 `deny` entries, its pin over instruction profiles and client defaults, and —
 when it hard-blocks tools (`hide` mode or the `readonly` / `edit` / `nav` /
-`compact` presets) — its preset, mode and allow list:
+`compact` presets) — its preset, mode and allow list. Only operator config pins
+the policy: a repository's preset never outranks the client-aware default.
+An `mcp.tools` block in the global `~/.gortex/config.yaml` is operator config
+too; it sits under `~/.gortex/.gortex.yaml` (that file's fields win, `deny`
+entries from both are kept):
 
 ```yaml
 # .gortex.yaml — config file

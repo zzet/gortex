@@ -36,7 +36,7 @@ type migrationMetadataDispatcher struct {
 }
 
 func newMigrationMetadataDispatcher(cfg *config.Config, repos []config.RepoEntry, logger *zap.Logger, reporter *daemonStartupReporter) *migrationMetadataDispatcher {
-	policy := gortexmcp.ToolPolicyConfig{Preset: cfg.MCP.Tools.Preset, Mode: cfg.MCP.Tools.Mode, Allow: cfg.MCP.Tools.Allow, Deny: cfg.MCP.Tools.Deny, OperatorPinned: cfg.MCP.Tools.Explicit}
+	policy := gortexmcp.ToolPolicyConfig{Preset: cfg.MCP.Tools.Preset, Mode: cfg.MCP.Tools.Mode, Allow: cfg.MCP.Tools.Allow, Deny: cfg.MCP.Tools.Deny, OperatorPinned: cfg.MCP.Tools.Explicit, ProvenanceKnown: true}
 	// Metadata registration needs no graph or query engine. Every graph call
 	// is refused by this dispatcher until the real durable runtime is handed
 	// over, so constructing an in-memory persistence substitute is unnecessary.

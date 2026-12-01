@@ -124,7 +124,17 @@ func (s *Server) shapeToolSurface(tools []mcp.Tool, p *toolPolicy) []mcp.Tool {
 	// simulate_chain), so a coding agent's cold surface is exactly its set.
 	if !override && !p.lean {
 		if !p.hideMode() {
-			return tools
+			if len(p.deny) == 0 {
+				return tools
+			}
+			// A deny entry stays off the list even after a promotion.
+			kept := make([]mcp.Tool, 0, len(tools))
+			for _, t := range tools {
+				if !p.denies(t.Name) {
+					kept = append(kept, t)
+				}
+			}
+			return kept
 		}
 		return narrowToPolicy(tools, p)
 	}
@@ -250,11 +260,11 @@ func (s *Server) checkFacadeSurfaceGate(ctx context.Context, toolName string) *m
 // (forwarded GORTEX_TOOLS / --tools, else the client-aware default, else
 // the server global) so a client that scoped its own pipe to a hide-mode
 // preset is enforced on ITS calls without affecting other sessions. Defer
-// mode needs no gate — non-allowed tools simply aren't registered live
-// until a call by name (or tools_search) promotes them.
+// mode gates only deny entries — other non-allowed tools simply aren't
+// registered live until a call by name (or tools_search) promotes them.
 func (s *Server) checkToolPresetGate(ctx context.Context, toolName string) *mcp.CallToolResult {
 	p := s.effectiveSessionPolicy(ctx)
-	if !p.hideMode() || p.allows(toolName) {
+	if !p.denies(toolName) && (!p.hideMode() || p.allows(toolName)) {
 		return nil
 	}
 	guidance := "Call tool_profile to see the available tools."
