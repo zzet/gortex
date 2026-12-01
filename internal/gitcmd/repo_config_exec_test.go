@@ -74,6 +74,14 @@ func TestRunNeverExecutesNestedRepositoryPrograms(t *testing.T) {
 	}{
 		{"nested", hostilegit.NewNested},
 		{"deep", hostilegit.NewDeepNested},
+		// A newline in a path must not be read as a separator in git's
+		// output: in the root's name, in a gitlink path, and in the path of
+		// an intermediate submodule hiding a nested one.
+		{"newline-root", func(t testing.TB) (string, *hostilegit.Repo) { return hostilegit.NewNestedPath(t, "ro\not", "sub") }},
+		{"newline-gitlink", func(t testing.TB) (string, *hostilegit.Repo) { return hostilegit.NewNestedPath(t, "root", "mi\nd/sub") }},
+		{"newline-mid", func(t testing.TB) (string, *hostilegit.Repo) {
+			return hostilegit.NewNestedPath(t, "root", "mi\nd", "sub")
+		}},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			root, sub := layout.build(t)

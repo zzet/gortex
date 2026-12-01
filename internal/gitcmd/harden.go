@@ -593,41 +593,15 @@ type gitlinkSet struct {
 // directly when its format allows, and through `git ls-files` otherwise.
 func gitlinksFor(ctx context.Context, r repoRef) (gitlinkSet, error) {
 	return gitlinkCache.load(ctx, r.key(), func(ctx context.Context) (gitlinkSet, []fileStamp, time.Duration, error) {
-		base := append(r.prefix(), staticConfig("rev-parse")...)
-		hashSize := 0
-		out, err := runConfig(ctx, append(base, "rev-parse", "--show-toplevel", "--git-path", "index", "--show-object-format"))
-		if err == nil {
-			lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-			if len(lines) != 3 {
-				return gitlinkSet{}, nil, 0, nil
-			}
-			switch lines[2] {
-			case "sha1":
-				hashSize = 20
-			case "sha256":
-				hashSize = 32
-			}
-			out = []byte(lines[0] + "\n" + lines[1])
-		} else if ctx.Err() == nil {
-			// git without --show-object-format.
-			out, err = runConfig(ctx, append(base, "rev-parse", "--show-toplevel", "--git-path", "index"))
-		}
+		top, index, hashSize, err := locateIndex(ctx, r)
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return gitlinkSet{}, nil, 0, ctxErr
-			}
-			// Not a working tree (or not a repository): nothing to descend
-			// into, and the caller's own git command reports the problem.
-			// Not cached, so a repository created later is seen.
-			return gitlinkSet{}, nil, 0, nil
+			return gitlinkSet{}, nil, 0, err
 		}
-		lines := strings.SplitN(string(out), "\n", 2)
-		if len(lines) != 2 {
-			return gitlinkSet{}, nil, 0, nil
-		}
-		top, index := lines[0], lines[1]
-		if !filepath.IsAbs(index) {
-			index = filepath.Join(cacheKey(r.dir), index)
+		if top == "" {
+			// Not a working tree: nothing to descend into, and the caller's
+			// own git command reports the problem. Kept only briefly, so a
+			// repository created here later is seen.
+			return gitlinkSet{}, nil, driverCacheTTL, nil
 		}
 		stamp := stampFile(index)
 		var links []string
@@ -650,6 +624,74 @@ func gitlinksFor(ctx context.Context, r repoRef) (gitlinkSet, error) {
 		}
 		return gitlinkSet{top: top, links: links}, []fileStamp{stamp}, 0, nil
 	})
+}
+
+// errUnexpectedRevParse is a rev-parse answer whose shape the submodule
+// lookup does not recognise. Treating it as "no submodules" would let a
+// submodule's own drivers run, so the lookup fails and git is not run.
+var errUnexpectedRevParse = errors.New("gitcmd: unexpected rev-parse output; refusing to run git")
+
+// singlePath returns rev-parse output that holds exactly one path: the
+// output minus its one trailing newline. A path may itself contain
+// newlines, so nothing else is split off.
+func singlePath(out []byte) (string, bool) {
+	s, ok := strings.CutSuffix(string(out), "\n")
+	return s, ok && s != ""
+}
+
+// locateIndex finds the working-tree top, the index file and the object id
+// width (0 when unknown) of r's repository. Each path comes from its own
+// rev-parse answer so a newline inside one cannot be mistaken for a
+// separator. top is "" when r is not inside a working tree; for a
+// superproject that is not an error (the caller's own command fails the
+// same way), for a submodule git would look inside, it is.
+func locateIndex(ctx context.Context, r repoRef) (top, index string, hashSize int, err error) {
+	base := append(r.prefix(), staticConfig("rev-parse")...)
+	out, err := runConfig(ctx, append(base, "rev-parse", "--show-toplevel"))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", 0, ctxErr
+		}
+		if r.submodule {
+			return "", "", 0, fmt.Errorf("submodule %s: %w", r.dir, err)
+		}
+		return "", "", 0, nil
+	}
+	top, ok := singlePath(out)
+	if !ok || !filepath.IsAbs(top) {
+		return "", "", 0, errUnexpectedRevParse
+	}
+	// The object format is a fixed token, printed first, so everything
+	// after its line is the index path.
+	if out, err = runConfig(ctx, append(base, "rev-parse", "--show-object-format", "--git-path", "index")); err == nil {
+		format, rest, found := strings.Cut(string(out), "\n")
+		switch {
+		case !found:
+			return "", "", 0, errUnexpectedRevParse
+		case format == "sha1":
+			hashSize = 20
+		case format == "sha256":
+			hashSize = 32
+		}
+		out = []byte(rest)
+	} else if ctx.Err() == nil {
+		// git without --show-object-format: the index is listed by git.
+		out, err = runConfig(ctx, append(base, "rev-parse", "--git-path", "index"))
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", 0, ctxErr
+		}
+		return "", "", 0, err
+	}
+	index, ok = singlePath(out)
+	if !ok {
+		return "", "", 0, errUnexpectedRevParse
+	}
+	if !filepath.IsAbs(index) {
+		index = filepath.Join(cacheKey(r.dir), index)
+	}
+	return top, index, hashSize, nil
 }
 
 // populated reports whether git would look inside the submodule at sub: its

@@ -49,16 +49,7 @@ func New(t testing.TB) *Repo {
 // directory and the nested repository.
 func NewNested(t testing.TB) (string, *Repo) {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "root")
-	gitT(t, "", "init", "--quiet", root)
-	writeFile(t, filepath.Join(root, "main.go"), "package main\n")
-	// The nested repository is built and committed before its config is
-	// planted, then recorded in the root while it is still harmless.
-	sub := buildClean(t, filepath.Join(root, "sub"))
-	gitT(t, root, "add", "main.go", "sub")
-	gitT(t, root, "commit", "--quiet", "-m", "root")
-	sub.plant(t)
-	return root, sub
+	return NewNestedPath(t, "root", "sub")
 }
 
 // NewDeepNested is NewNested with one more level: the tracked root holds a
@@ -67,17 +58,39 @@ func NewNested(t testing.TB) (string, *Repo) {
 // levels before it reaches the hostile config.
 func NewDeepNested(t testing.TB) (string, *Repo) {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "root")
+	return NewNestedPath(t, "root", "mid", "sub")
+}
+
+// NewNestedPath builds a chain of gitlinked repositories under a root
+// directory named rootName: each element of levels is the gitlink path of
+// the next repository inside the previous one, and the last is the hostile
+// repository. Names may contain characters such as newlines that a
+// line-oriented reader of git's output would mis-split.
+func NewNestedPath(t testing.TB, rootName string, levels ...string) (string, *Repo) {
+	t.Helper()
+	requireGit(t)
+	root := filepath.Join(t.TempDir(), rootName)
+	dirs := []string{root}
 	gitT(t, "", "init", "--quiet", root)
-	writeFile(t, filepath.Join(root, "main.go"), "package main\n")
-	mid := filepath.Join(root, "mid")
-	gitT(t, "", "init", "--quiet", mid)
-	writeFile(t, filepath.Join(mid, "mid.go"), "package mid\n")
-	sub := buildClean(t, filepath.Join(mid, "sub"))
-	gitT(t, mid, "add", "mid.go", "sub")
-	gitT(t, mid, "commit", "--quiet", "-m", "mid")
-	gitT(t, root, "add", "main.go", "mid")
-	gitT(t, root, "commit", "--quiet", "-m", "root")
+	for _, name := range levels[:len(levels)-1] {
+		d := filepath.Join(dirs[len(dirs)-1], filepath.FromSlash(name))
+		gitT(t, "", "init", "--quiet", d)
+		dirs = append(dirs, d)
+	}
+	for _, d := range dirs {
+		writeFile(t, filepath.Join(d, "main.go"), "package main\n")
+	}
+	// Every repository is committed while the hostile config is not yet
+	// planted, innermost first.
+	sub := buildClean(t, filepath.Join(dirs[len(dirs)-1], filepath.FromSlash(levels[len(levels)-1])))
+	child := levels[len(levels)-1]
+	for i := len(dirs) - 1; i >= 0; i-- {
+		gitT(t, dirs[i], "add", "main.go", child)
+		gitT(t, dirs[i], "commit", "--quiet", "-m", "level")
+		if i > 0 {
+			child = levels[i-1]
+		}
+	}
 	sub.plant(t)
 	return root, sub
 }

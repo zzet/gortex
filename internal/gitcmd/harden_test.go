@@ -1,9 +1,7 @@
 package gitcmd
 
 import (
-	"bytes"
 	"context"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/testutil/hostilegit"
 )
@@ -529,16 +530,38 @@ func TestReadsNoWorktreeContentOnlyExemptsReads(t *testing.T) {
 // object logs one warning per repository.
 func TestRunWarnsOncePerPartialClone(t *testing.T) {
 	repo := hostilegit.NewPromisor(t)
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	core, logs := observer.New(zap.WarnLevel)
+	SetLogger(zap.New(core))
+	t.Cleanup(func() { SetLogger(nil) })
 	for range 3 {
 		if _, err := Run(context.Background(), repo.Dir, "log", "-p", "-n", "1"); err == nil {
 			t.Fatal("a history read needing a missing promised blob succeeded")
 		}
 	}
-	if n := strings.Count(buf.String(), "partial clone"); n != 1 {
-		t.Fatalf("warnings = %d, want 1: %q", n, buf.String())
+	if n := logs.FilterMessageSnippet("partial clone").Len(); n != 1 {
+		t.Fatalf("warnings = %d, want 1: %v", n, logs.All())
 	}
 	repo.RequireNotFired(t, "partial-clone read")
+}
+
+// TestSinglePathKeepsInnerNewlines: rev-parse answers holding one path are
+// stripped of their trailing newline only.
+func TestSinglePathKeepsInnerNewlines(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"/a/b\n", "/a/b", true},
+		{"/ro\not\n", "/ro\not", true},
+		{"/a\n\n", "/a\n", true},
+		{"/a", "", false},
+		{"\n", "", false},
+		{"", "", false},
+	} {
+		got, ok := singlePath([]byte(tc.in))
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Errorf("singlePath(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
 }
