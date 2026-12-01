@@ -82,6 +82,8 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 	// Every page lands beneath those directories; check each one too, so a
 	// symlinked page or subdirectory cannot carry a write elsewhere.
 	opts.GuardWrite = func(absPath string) error { return s.guardAgentOutputFile(ctx, absPath) }
+	// …and again at the write itself, on the resolved parent, writing there.
+	opts.ResolveWrite = func(absPath string) (string, error) { return s.agentOutputTarget(ctx, absPath) }
 
 	g := s.graph
 	if g == nil {

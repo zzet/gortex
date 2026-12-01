@@ -59,10 +59,13 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 // as it resolved then; a parent directory swapped for a link since would carry
 // the I/O somewhere admission never saw. It re-runs the Git-metadata and
 // agent-config refusal on the symlink-resolved parent joined with the leaf as
-// spelled, and returns that path for the I/O to use, so the write no longer
-// follows a parent link at all. The leaf is not resolved: writing replaces a
-// link at the leaf rather than following it, and removing one removes the
-// link. The operator channel (no session cwd) gets absPath back unchanged.
+// spelled, and returns that path for the I/O to use, so the write does not
+// follow a parent link that was in place when this check resolved it. A
+// component swapped for a link after this check is still followed: no
+// portable API closes that last window. The leaf is not resolved: writing
+// replaces a link at the leaf rather than following it, and removing one
+// removes the link. The operator channel (no session cwd) gets absPath back
+// unchanged.
 func agentWriteTarget(ctx context.Context, absPath string) (string, error) {
 	if absPath == "" || SessionCWDFromContext(ctx) == "" {
 		return absPath, nil
