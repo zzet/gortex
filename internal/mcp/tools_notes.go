@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/persistence"
 )
@@ -105,7 +106,8 @@ func (s *Server) handleSaveNote(ctx context.Context, req mcp.CallToolRequest) (*
 			addLinks = append(addLinks, autoLinkBody(body, s.readerFor(ctx), sessionWorkspaceIDOrEmpty(s, ctx), defaultAutoLinkOptions())...)
 		}
 		addLinks = append(addLinks, links...)
-		if current, ok := s.notes.Get(id); ok && !s.sideStoreEntryVisible(ctx, current.WorkspaceID) {
+		if current, ok := s.notes.Get(id); ok && !s.sideStoreEntryWritable(ctx, current.WorkspaceID,
+			current.SessionID == SessionIDFromContext(ctx)) {
 			return mcp.NewToolResultError(fmt.Sprintf("update note: note %q not found", id)), nil
 		}
 		updated, err := s.notes.Update(id, bodyPtr, tags, pinnedPtr, addLinks)
@@ -284,7 +286,7 @@ func noteEntryToWire(e persistence.NoteEntry) map[string]any {
 		"body":       e.Body,
 	}
 	if e.SessionID != "" {
-		m["session_id"] = e.SessionID
+		m["session_id"] = daemon.StatusSessionID(e.SessionID)
 	}
 	if e.ClientName != "" {
 		m["client_name"] = e.ClientName
@@ -337,21 +339,51 @@ func (s *Server) sessionSideStoreScope(ctx context.Context) (ws string, in map[s
 	return slug, nil, true
 }
 
-// sideStoreEntryVisible reports whether a note or memory stamped with
-// workspaceID is inside this session's scope — the rule query_notes and
-// query_memories filter by. An id-addressed update, edit, move or supersede
-// of an entry outside it answers not-found, as a query would.
-func (s *Server) sideStoreEntryVisible(ctx context.Context, workspaceID string) bool {
+// sideStoreEntryWritable reports whether this session may update, edit, move
+// or supersede, by id, a note or memory stamped with workspaceID. A session
+// bound to a workspace may touch the entries of its scope — the rule
+// query_notes and query_memories filter by; one bound to no workspace (no
+// cwd) only the entries it created itself (createdHere); the operator channel
+// any. An entry outside that answers not-found.
+func (s *Server) sideStoreEntryWritable(ctx context.Context, workspaceID string, createdHere bool) bool {
+	if IsOperatorRole(ctx) {
+		return true
+	}
 	ws, in, bound := s.sessionSideStoreScope(ctx)
 	switch {
 	case !bound:
-		return true
+		return createdHere
 	case ws != "":
 		return workspaceID == ws
 	case len(in) > 0:
 		return in[workspaceID]
 	}
-	return true
+	return createdHere
+}
+
+// noteMemoryCreated records a memory id this session created.
+func (s *Server) noteMemoryCreated(ctx context.Context, id string) {
+	sess := s.sessionFor(ctx)
+	if sess == nil || id == "" {
+		return
+	}
+	sess.mu.Lock()
+	if sess.createdMemories == nil {
+		sess.createdMemories = map[string]bool{}
+	}
+	sess.createdMemories[id] = true
+	sess.mu.Unlock()
+}
+
+// memoryCreatedHere reports whether this session created the memory id.
+func (s *Server) memoryCreatedHere(ctx context.Context, id string) bool {
+	sess := s.sessionFor(ctx)
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.createdMemories[id]
 }
 
 func sessionWorkspaceIDOrEmpty(s *Server, ctx context.Context) string {

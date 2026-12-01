@@ -841,6 +841,11 @@ type sessionState struct {
 	scopeWorkspaces  map[string]bool
 	scopeCWD         string
 
+	// createdMemories are the memory ids this session created. A session
+	// bound to no workspace may update or move only these by id. Guarded
+	// by mu.
+	createdMemories map[string]bool
+
 	// planningMode, when true, removes every editing tool from this
 	// session's tool surface and hard-blocks edit calls — a runtime
 	// no-writes guarantee toggled by set_planning_mode (tools_mode.go).

@@ -120,7 +120,20 @@ type MemoryPatch struct {
 	SymbolIDs    []string
 	FilePaths    []string
 	AddLinks     []string
+	// Origin, when set, restamps the workspace / project / repo / author the
+	// entry was written from (a global memory edited from another session).
+	Origin *memoryOrigin
 }
+
+// memoryOrigin is where a global memory was last written from.
+type memoryOrigin struct {
+	WorkspaceID, ProjectID, RepoPrefix, AuthorAgent string
+}
+
+// memoryOriginUnbound is the origin workspace recorded for a global memory
+// written from a session bound to no workspace (no cwd), so it is not
+// mistaken for a memory from before origins were recorded.
+const memoryOriginUnbound = "(unbound session)"
 
 // Save persists a new entry, returning the generated ID. Defaults
 // for missing fields: Confidence=1.0, Importance=3, Kind="reference",
@@ -207,6 +220,12 @@ func (mm *memoryManager) Update(id string, patch MemoryPatch) (persistence.Memor
 	}
 	if patch.FilePaths != nil {
 		e.FilePaths = dedupeStrings(patch.FilePaths)
+	}
+	if patch.Origin != nil {
+		e.WorkspaceID, e.ProjectID, e.RepoPrefix = patch.Origin.WorkspaceID, patch.Origin.ProjectID, patch.Origin.RepoPrefix
+		if patch.Origin.AuthorAgent != "" {
+			e.AuthorAgent = patch.Origin.AuthorAgent
+		}
 	}
 	if len(patch.AddLinks) > 0 {
 		e.AutoLinks = dedupeStrings(append(append([]string{}, e.AutoLinks...), patch.AddLinks...))
