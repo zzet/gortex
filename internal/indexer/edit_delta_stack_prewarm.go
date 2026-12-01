@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/resolver"
 )
@@ -319,7 +319,11 @@ func likelyEditedFiles(ctx context.Context, root string) []string {
 	run := func(args ...string) string {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		data, _ := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...).Output()
+		cmd, err := gitcmd.Command(ctx, root, args...)
+		if err != nil {
+			return ""
+		}
+		data, _ := cmd.Output()
 		return string(data)
 	}
 	for _, line := range strings.Split(run("--no-optional-locks", "status", "--porcelain", "--untracked-files=no"), "\n") {
@@ -932,7 +936,11 @@ func gitHeadCommit(ctx context.Context, root string) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "HEAD").Output()
+	cmd, err := gitcmd.Command(ctx, root, "rev-parse", "HEAD")
+	if err != nil {
+		return ""
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

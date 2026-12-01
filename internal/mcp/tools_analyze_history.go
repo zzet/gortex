@@ -6,15 +6,14 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/platform"
 )
 
 // fixSubjectRe matches a commit subject that describes a bug fix:
@@ -38,9 +37,11 @@ func mineFixCommits(ctx context.Context, root string, maxScan int) []fixCommit {
 	}
 	// %x00 starts each commit record with the subject on its own
 	// line; --name-only appends the changed files below it.
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "log", "--no-merges", //nolint:gosec // root is daemon-internal
+	cmd, err := gitcmd.Command(ctx, root, "log", "--no-merges",
 		"-n", strconv.Itoa(maxScan), "--name-only", "--format=%x00%s")
-	platform.ConfigureBackgroundCommand(cmd)
+	if err != nil {
+		return nil
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
