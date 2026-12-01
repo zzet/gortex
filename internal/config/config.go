@@ -2009,6 +2009,10 @@ func Load(configPath string) (*Config, error) {
 	layerGlobalToolPolicy(&cfg.MCP.Tools, v.IsSet)
 	cfg.Scope = cfg.Scope.MergeEnv()
 	if cwdFile != "" {
+		// GORTEX_MCP_TOOLS_* are the operator's: they belong to the base the
+		// repository file is compared against, not to the repository.
+		applyToolPolicyEnv(&base.MCP.Tools)
+		applyToolPolicyEnv(&cfg.MCP.Tools)
 		if dropped := stripRepoLocalExecutionConfig(cfg, base, filepath.Dir(cwdFile)); len(dropped) > 0 {
 			// Load runs more than once per daemon start; say it once.
 			cwdConfigWarning.Do(func() {
@@ -2044,7 +2048,8 @@ func Load(configPath string) (*Config, error) {
 // global deny entries are always kept, and a global block pins the policy.
 func layerGlobalToolPolicy(t *MCPToolsConfig, isSet func(string) bool) {
 	g, ok := globalToolPolicy()
-	if !ok {
+	if !ok || (g.Preset == "" && g.Mode == "" && len(g.Allow) == 0 && len(g.Deny) == 0) {
+		// An absent or empty block sets nothing and pins nothing.
 		return
 	}
 	if g.Preset != "" && !isSet("mcp.tools.preset") {
@@ -2079,15 +2084,24 @@ func globalToolPolicy() (MCPToolsConfig, bool) {
 	return *doc.MCP.Tools, true
 }
 
-// applyToolPolicyEnv re-applies GORTEX_MCP_TOOLS_PRESET / _MODE after the
-// repository gate reset the tool policy to the operator's: the environment
-// is the operator's own, and any GORTEX_MCP_TOOLS_* variable pins the policy.
+// applyToolPolicyEnv applies GORTEX_MCP_TOOLS_PRESET / _MODE / _ALLOW /
+// _DENY (lists split on commas or spaces) to t: the environment is the
+// operator's own, and any GORTEX_MCP_TOOLS_* variable pins the policy.
 func applyToolPolicyEnv(t *MCPToolsConfig) {
 	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_PRESET")); v != "" {
 		t.Preset = v
 	}
 	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_MODE")); v != "" {
 		t.Mode = v
+	}
+	split := func(v string) []string {
+		return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+	}
+	if v := split(os.Getenv("GORTEX_MCP_TOOLS_ALLOW")); len(v) > 0 {
+		t.Allow = v
+	}
+	if v := split(os.Getenv("GORTEX_MCP_TOOLS_DENY")); len(v) > 0 {
+		t.Deny = unionStrings(t.Deny, v)
 	}
 	for _, k := range []string{"PRESET", "MODE", "ALLOW", "DENY"} {
 		if strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_"+k)) != "" {

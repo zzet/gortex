@@ -495,21 +495,24 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 			drop("embedding.provider/api_url/api_model", LocalProvidersOptInEnv)
 		}
 	}
-	// Tool policy is deny-only for a repository: its file may add deny
-	// entries, nothing else. Preset, mode and allow could widen the surface
-	// an agent working in the repository gets, so they keep the operator's
-	// values (or the defaults); a repository that wants a wider surface for
-	// its own agents sets GORTEX_TOOLS / --tools in the MCP client config.
-	// An operator deny is never dropped or overridden by a repository allow,
-	// and only the operator can pin the policy (Explicit).
+	// Tool policy from a repository may only add deny entries or narrow
+	// the surface. A restrictive preset (readonly / edit / nav /
+	// localization) or hide mode is honoured over an operator policy that
+	// does not hard-block tools itself, since every tool it leaves out was
+	// reachable before. Anything that would widen the surface — another
+	// preset, defer mode over a hiding policy, allow entries — keeps the
+	// operator's values (or the defaults); a repository that wants a wider
+	// surface for its own agents sets GORTEX_TOOLS / --tools in the MCP
+	// client config. An operator deny is never dropped, and only the
+	// operator can pin the policy (Explicit).
 	op := base.MCP.Tools
 	tools := c.MCP.Tools
-	if tools.Preset != op.Preset || tools.Mode != op.Mode || !slices.Equal(tools.Allow, op.Allow) {
-		dropped = append(dropped, "mcp.tools preset/mode/allow (a repository may only add deny entries; "+
-			"widen the tool surface with GORTEX_TOOLS or --tools in the MCP client config)")
+	preset, mode, widened := narrowedToolPolicy(op, tools)
+	if widened || !slices.Equal(tools.Allow, op.Allow) {
+		dropped = append(dropped, "mcp.tools preset/mode/allow that widen the tool surface (a repository may only add deny entries or narrow it; "+
+			"widen it with GORTEX_TOOLS or --tools in the MCP client config)")
 	}
-	tools.Preset, tools.Mode = op.Preset, op.Mode
-	tools.Allow = op.Allow
+	tools.Preset, tools.Mode, tools.Allow = preset, mode, op.Allow
 	deny := unionStrings(op.Deny, tools.Deny)
 	if len(deny) != len(tools.Deny) {
 		operatorOnly("removal of operator mcp.tools.deny entries")
@@ -538,6 +541,47 @@ func stripRepoLocalExecutionConfig(c, base *Config, repoRoot string) []string {
 		operatorOnly("semantic.additional_workspace_folders outside the repository")
 	}
 	return dropped
+}
+
+// narrowingToolPresets hard-block every tool outside a fixed set.
+var narrowingToolPresets = map[string]bool{"readonly": true, "edit": true, "nav": true, "localization": true}
+
+// narrowedToolPolicy returns the preset and mode a repository's mcp.tools
+// leaves in force over the operator's, and whether the repository asked for
+// something that would widen the surface. Over an operator policy that does
+// not hard-block tools (the default defer mode), a narrowing preset is taken
+// in hide mode — the mode a repository leaves at the operator's value counts
+// as unset, so an explicit defer equal to it cannot be told apart and is
+// read as unset too — and hide mode alone is taken over the operator preset.
+// Over a hard-blocking operator policy nothing the repository sets is
+// narrower in a way this layer can verify, so the operator's preset and mode
+// stay.
+func narrowedToolPolicy(op, repo MCPToolsConfig) (preset, mode string, widened bool) {
+	preset, mode = op.Preset, op.Mode
+	norm := func(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+	presetChanged, modeChanged := norm(repo.Preset) != norm(op.Preset), norm(repo.Mode) != norm(op.Mode)
+	if !presetChanged && !modeChanged {
+		return preset, mode, false
+	}
+	opHides := norm(op.Mode) == "hide" || narrowingToolPresets[norm(op.Preset)] || isCompactToolPreset(norm(op.Preset))
+	if opHides {
+		return preset, mode, true
+	}
+	switch {
+	case presetChanged && narrowingToolPresets[norm(repo.Preset)] && (!modeChanged || norm(repo.Mode) == "hide"):
+		return repo.Preset, "hide", false
+	case !presetChanged && norm(repo.Mode) == "hide":
+		return preset, "hide", false
+	}
+	return preset, mode, true
+}
+
+func isCompactToolPreset(p string) bool {
+	switch p {
+	case "compact", "facade", "facade-v1", "agent-v2":
+		return true
+	}
+	return false
 }
 
 // unionStrings returns a followed by the entries of b not already in it.

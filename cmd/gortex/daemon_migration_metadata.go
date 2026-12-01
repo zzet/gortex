@@ -168,8 +168,11 @@ func (d *migrationMetadataDispatcher) Dispatch(ctx context.Context, session *dae
 		return jsonRPCErrorFrame(frame, "store schema is opening or migrating", map[string]any{"error_code": string(gortexmcp.ErrCodeRepoLoading), "retryable": true, "path": cwd, "phase": d.phase(), "percent": 0}), nil
 	}
 	ctx = gortexmcp.WithClientConnection(gortexmcp.WithSessionCWD(gortexmcp.WithSessionID(ctx, session.ID), cwd))
-	if session.Role == daemon.RoleOperator {
+	switch session.Role {
+	case daemon.RoleOperator:
 		ctx = gortexmcp.WithOperatorRole(ctx)
+	case daemon.RoleHook:
+		ctx = gortexmcp.WithHookRole(ctx)
 	}
 	ctx = srv.WithClientSession(ctx, session.ID)
 	srv.NoteSessionToolPolicy(session.ID, session.ToolSpec, session.ToolMode)

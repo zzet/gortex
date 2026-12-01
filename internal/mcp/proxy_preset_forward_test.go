@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -139,4 +140,90 @@ func TestSessionPresetForward_OperatorCeiling(t *testing.T) {
 			require.Nil(t, srv.checkToolGate(cli, "edit_file"), "the operator channel is not capped")
 		})
 	}
+}
+
+// facadeCallText dispatches one compact-surface tools/call for the session.
+func facadeCallText(t *testing.T, srv *Server, ctx context.Context, name string, args map[string]any) string {
+	t.Helper()
+	frame, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}})
+	require.NoError(t, err)
+	out, err := json.Marshal(srv.MCPServer().HandleMessage(ctx, frame))
+	require.NoError(t, err)
+	return string(out)
+}
+
+// TestCompactSurfaceHonoursToolDeny: a deny entry for a legacy tool reaches
+// the compact-surface operation that dispatches to it, for a forwarded
+// facade-v1 spec and for the default client surface alike.
+func TestCompactSurfaceHonoursToolDeny(t *testing.T) {
+	deny := []string{"index_health", "save_note", "search_text"}
+	for name, cfg := range map[string]ToolPolicyConfig{
+		"operator pin":   {Preset: "core", Mode: "defer", Deny: deny, OperatorPinned: true, ProvenanceKnown: true},
+		"repo deny only": {Preset: "core", Mode: "defer", Deny: deny, ProvenanceKnown: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := setupPresetServer(t, cfg)
+			dir := srv.indexer.RootPath()
+			srv.NoteSessionToolPolicy("facade", FacadeSurfaceVersion, "")
+			sessions := []string{"facade"}
+			if !cfg.OperatorPinned {
+				sessions = append(sessions, "default-client")
+			}
+			for _, id := range sessions {
+				ctx := WithClientConnection(WithSessionCWD(WithSessionID(context.Background(), id), dir))
+				for _, c := range []struct {
+					tool string
+					args map[string]any
+				}{
+					{"workspace", map[string]any{"operation": "index"}},
+					{"remember", map[string]any{"operation": "note", "body": "x"}},
+					{"search", map[string]any{"operation": "text", "query": "Main"}},
+				} {
+					require.Contains(t, facadeCallText(t, srv, ctx, c.tool, c.args), "the tool policy blocks", "%s: %s.%s", id, c.tool, c.args["operation"])
+				}
+				require.NotContains(t, facadeCallText(t, srv, ctx, "search", map[string]any{"operation": "symbols", "query": "Main"}), "the tool policy blocks", id)
+				caps := facadeCallText(t, srv, ctx, "capabilities", map[string]any{"domain": "search"})
+				require.Contains(t, caps, "blocked_by", "%s: capabilities marks the denied operation", id)
+			}
+		})
+	}
+}
+
+// TestRepositoryNarrowingIsACeiling: a restrictive server policy that did not
+// come from an operator pin (a repository narrowing the surface to readonly)
+// still caps the default client surface, operation by operation.
+func TestRepositoryNarrowingIsACeiling(t *testing.T) {
+	srv := setupPresetServer(t, ToolPolicyConfig{Preset: "readonly", Mode: "hide", ProvenanceKnown: true})
+	ctx := WithClientConnection(WithSessionCWD(WithSessionID(context.Background(), "client"), srv.indexer.RootPath()))
+	for _, op := range []string{"write", "file", "symbol"} {
+		spec, ok := srv.facades.operation("edit", op)
+		require.True(t, ok, op)
+		require.True(t, srv.facadeOperationBlocked(ctx, spec), "edit.%s is outside the readonly ceiling", op)
+	}
+	require.NotContains(t, facadeCallText(t, srv, ctx, "search", map[string]any{"operation": "text", "query": "Main"}), "the tool policy blocks")
+}
+
+// TestHookRoleSurface: a hook session gets the fixed read-only hook tool
+// allowlist whatever it forwards — not capped by the operator's surface
+// ceiling, still subject to configured denies — and only the analyze kinds
+// the hooks use.
+func TestHookRoleSurface(t *testing.T) {
+	srv := setupPresetServer(t, ToolPolicyConfig{Preset: "edit", Mode: "hide", OperatorPinned: true, Deny: []string{"graph_stats"}})
+	srv.NoteSessionToolPolicy("hook", "full", "defer")
+	ctx := WithHookRole(WithSessionCWD(WithSessionID(context.Background(), "hook"), srv.indexer.RootPath()))
+	require.Nil(t, srv.checkToolGate(ctx, "contracts"), "a hook tool outside the operator's edit surface stays callable")
+	require.Nil(t, srv.checkToolGate(ctx, "analyze"))
+	require.NotNil(t, srv.checkToolGate(ctx, "graph_stats"), "a configured deny still applies to hooks")
+	require.NotNil(t, srv.checkToolGate(ctx, "write_file"), "a hook session cannot call tools outside its allowlist")
+	require.NotNil(t, srv.checkToolGate(ctx, "edit_file"))
+
+	req := func(kind string) mcplib.CallToolRequest {
+		r := mcplib.CallToolRequest{}
+		r.Params.Name = "analyze"
+		r.Params.Arguments = map[string]any{"kind": kind}
+		return r
+	}
+	require.Nil(t, hookAnalyzeRefusal(ctx, req("hotspots")))
+	require.NotNil(t, hookAnalyzeRefusal(ctx, req("temporal_verify")), "a hook session runs only the hooks' analyze kinds")
+	require.Nil(t, hookAnalyzeRefusal(context.Background(), req("temporal_verify")), "other sessions are not affected")
 }

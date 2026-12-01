@@ -1299,6 +1299,35 @@ func TestLoad_CwdToolPolicyRules(t *testing.T) {
 	require.Equal(t, []string{"delete_file"}, cfg.MCP.Tools.Deny, "a repository may add deny entries")
 	require.False(t, cfg.MCP.Tools.Explicit, "a repository file cannot pin the tool policy")
 
+	// Narrowing is honoured: a restrictive preset (in hide mode) or hide
+	// mode alone, still without a pin.
+	write(repo, "mcp:\n  tools:\n    preset: readonly\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "a repository may narrow to readonly")
+	require.Equal(t, "hide", cfg.MCP.Tools.Mode)
+	require.False(t, cfg.MCP.Tools.Explicit)
+	write(repo, "mcp:\n  tools:\n    mode: hide\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "core", cfg.MCP.Tools.Preset)
+	require.Equal(t, "hide", cfg.MCP.Tools.Mode, "a repository may switch the operator's preset to hide mode")
+	write(repo, "mcp:\n  tools:\n    preset: full\n    allow: [write_file]\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "core", cfg.MCP.Tools.Preset, "a widening preset is ignored")
+	require.Empty(t, cfg.MCP.Tools.Allow, "a repository allow is ignored")
+
+	// Operator GORTEX_MCP_TOOLS_* are not the repository's: they apply and
+	// are not dropped.
+	t.Setenv("GORTEX_MCP_TOOLS_ALLOW", "analyze,find_files")
+	write(repo, "mcp:\n  tools:\n    deny: [delete_file]\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, []string{"analyze", "find_files"}, cfg.MCP.Tools.Allow)
+	require.True(t, cfg.MCP.Tools.Explicit, "the operator's environment pins the policy")
+	require.NoError(t, os.Unsetenv("GORTEX_MCP_TOOLS_ALLOW"))
+
 	write(platformDir, "mcp:\n  tools:\n    deny: [write_file]\nsemantic:\n  enabled: false\n")
 	write(repo, "mcp:\n  tools:\n    preset: full\n    allow: [find_files, write_file]\n    deny: [delete_file]\nsemantic:\n  enabled: true\n")
 	cfg, err = Load("")
@@ -1320,4 +1349,9 @@ func TestLoad_CwdToolPolicyRules(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "an operator preset cannot be replaced")
 	require.False(t, cfg.Semantic.Enabled, "a repository may turn semantic enrichment off")
+
+	write(repo, "mcp:\n  tools:\n    preset: nav\n")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "readonly", cfg.MCP.Tools.Preset, "over a hard-blocking operator policy the operator's preset stays")
 }

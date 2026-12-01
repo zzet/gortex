@@ -37,6 +37,26 @@ func IsOperatorRole(ctx context.Context) bool {
 	return marked
 }
 
+// hookRoleCtxKey marks a request from a session that declared the hook role
+// (Gortex's own editor hooks). Unexported: use WithHookRole / IsHookRole.
+type hookRoleCtxKey struct{}
+
+// WithHookRole marks ctx as coming from a Gortex hook. A hook session is an
+// agent session for confinement; its tool surface is the fixed read-only
+// hookToolAllowlist, exempt from the operator's surface ceiling.
+func WithHookRole(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hookRoleCtxKey{}, true)
+}
+
+// IsHookRole reports whether ctx carries the hook marker.
+func IsHookRole(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(hookRoleCtxKey{}).(bool)
+	return marked
+}
+
 // WithClientConnection marks ctx as a frame from an MCP client connection
 // (the daemon's socket or Streamable HTTP dispatcher), as opposed to an
 // internal caller that invokes handlers directly (dashboard, REST). The

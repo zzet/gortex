@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
@@ -339,7 +341,7 @@ func (p *toolPolicy) allows(name string) bool {
 	if p.deny[name] {
 		return false
 	}
-	if p.ceiling != nil && !p.ceiling.allows(name) {
+	if p.outsideCeiling(name) {
 		return false
 	}
 	if isAlwaysKeptTool(name) {
@@ -369,7 +371,17 @@ func (p *toolPolicy) blocks(name string) bool {
 	if !p.isActive() {
 		return false
 	}
-	return p.deny[name] || (p.ceiling != nil && !p.ceiling.allows(name))
+	return p.deny[name] || p.outsideCeiling(name)
+}
+
+// outsideCeiling reports whether name is outside the policy's ceiling. On the
+// compact surface the dispatcher names themselves are not checked: each
+// operation is checked by the tool it dispatches to (facadeOperationBlocked).
+func (p *toolPolicy) outsideCeiling(name string) bool {
+	if p.ceiling == nil || (p.preset == FacadeSurfaceVersion && isFacadeToolName(name)) {
+		return false
+	}
+	return !p.ceiling.allows(name)
 }
 
 func (p *toolPolicy) isActive() bool  { return p != nil && p.active }
@@ -552,7 +564,7 @@ func (s *Server) effectiveSessionPolicy(ctx context.Context) *toolPolicy {
 	spec, mode, client := sess.toolSpec, sess.toolMode, sess.clientName
 	sess.mu.Unlock()
 
-	p := s.resolveSessionPolicy(spec, mode, connected || strings.TrimSpace(client) != "", IsOperatorRole(ctx))
+	p := s.resolveSessionPolicy(spec, mode, connected || strings.TrimSpace(client) != "", sessionRoleOf(ctx))
 
 	sess.mu.Lock()
 	sess.resolvedToolPolicy = p
@@ -565,14 +577,73 @@ func (s *Server) effectiveSessionPolicy(ctx context.Context) *toolPolicy {
 	return s.toolPolicy
 }
 
+// Session roles resolveSessionPolicy distinguishes (see WithOperatorRole and
+// WithHookRole); the empty role is an ordinary agent session.
+const (
+	sessionRoleOperator = "operator"
+	sessionRoleHook     = "hook"
+)
+
+func sessionRoleOf(ctx context.Context) string {
+	switch {
+	case IsOperatorRole(ctx):
+		return sessionRoleOperator
+	case IsHookRole(ctx):
+		return sessionRoleHook
+	}
+	return ""
+}
+
+// hookToolAllowlist is the fixed, read-only set of tools Gortex's own editor
+// hooks call (internal/hooks). A hook session gets exactly these, in hide
+// mode, whatever it forwards.
+var hookToolAllowlist = []string{
+	"analyze", "check_guards", "contracts", "detect_changes", "explain_change_impact",
+	"feedback", "get_file_summary", "get_symbol_history", "graph_stats", "search_text", "smart_context",
+}
+
+// hookAnalyzeKinds are the analyze kinds the hooks request; a hook session
+// may run no other kind.
+var hookAnalyzeKinds = map[string]bool{"dead_code": true, "coverage_gaps": true, "stale_flags": true, "hotspots": true}
+
+// hookAnalyzeRefusal confines a hook session's analyze calls to the kinds the
+// hooks request (hookAnalyzeKinds).
+func hookAnalyzeRefusal(ctx context.Context, req mcp.CallToolRequest) *mcp.CallToolResult {
+	if !IsHookRole(ctx) || req.Params.Name != "analyze" {
+		return nil
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.GetString("kind", "")))
+	if hookAnalyzeKinds[kind] {
+		return nil
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeToolBlockedByMode,
+		Message:   fmt.Sprintf("analyze kind %q is not available to a hook session", kind),
+		Data:      map[string]any{"tool": "analyze", "kind": kind},
+	})
+}
+
 // resolveSessionPolicy builds the effective policy from a client-forwarded
 // spec + mode and whether the session is an MCP client connection, or
 // returns nil to fall back to the server's global policy. A forwarded spec
 // inherits the server's mode when the client did not pin one, so a bare
 // `GORTEX_TOOLS=nav` keeps the daemon's defer semantics instead of silently
-// switching to hide. Outside the operator channel a forwarded spec stays
-// under the operator's denies and restrictive policy (withOperatorCeiling).
-func (s *Server) resolveSessionPolicy(spec, mode string, identified, operator bool) *toolPolicy {
+// switching to hide. Outside the operator channel every policy stays under
+// the configured denies and restrictive policy (withOperatorCeiling). A hook
+// session gets the fixed hookToolAllowlist: configured denies apply to it, the
+// surface ceiling does not, since the hooks need their fixed read-only tools
+// under any preset.
+func (s *Server) resolveSessionPolicy(spec, mode string, identified bool, role string) *toolPolicy {
+	if role == sessionRoleHook {
+		p := newToolPolicy(ToolPolicyConfig{Allow: hookToolAllowlist, Mode: toolPolicyModeHide}, s.logger)
+		return s.withConfiguredDeny(p)
+	}
+	ceiling := func(p *toolPolicy) *toolPolicy {
+		if role == sessionRoleOperator {
+			return p
+		}
+		return s.withOperatorCeiling(p)
+	}
 	if strings.TrimSpace(spec) != "" {
 		cfg := parseToolSpec(spec)
 		switch {
@@ -586,11 +657,7 @@ func (s *Server) resolveSessionPolicy(spec, mode string, identified, operator bo
 		case s.toolPolicy != nil:
 			cfg.Mode = s.toolPolicy.mode
 		}
-		p := newToolPolicy(cfg, s.logger)
-		if !operator {
-			p = s.withOperatorCeiling(p)
-		}
-		return p
+		return ceiling(newToolPolicy(cfg, s.logger))
 	}
 	// A deliberate server/operator policy outranks machine instruction
 	// profiles and client-aware defaults. Returning nil makes
@@ -599,36 +666,47 @@ func (s *Server) resolveSessionPolicy(spec, mode string, identified, operator bo
 		return nil
 	}
 	if p := s.instructionProfilePolicy(); p != nil {
-		return p
+		return ceiling(p)
 	}
 	if identified {
-		return s.clientSurfacePolicy()
+		return ceiling(s.clientSurfacePolicy())
 	}
 	return nil
 }
 
-// withOperatorCeiling keeps a client-forwarded policy under the operator's.
-// The forwarded spec chooses the session's preset, but it cannot publish or
-// call a tool the operator denied, and when the operator pinned a restrictive
-// policy — hide mode or the readonly preset — it can only narrow that policy,
-// never widen it. The operator channel (the Gortex CLI) is exempt.
+// withConfiguredDeny adds the configured deny entries (operator and
+// repository mcp.tools.deny, GORTEX_TOOLS -name) to p.
+func (s *Server) withConfiguredDeny(p *toolPolicy) *toolPolicy {
+	if p == nil || len(s.toolPolicyOperatorDeny) == 0 {
+		return p
+	}
+	deny := make(map[string]bool, len(p.deny)+len(s.toolPolicyOperatorDeny))
+	for name := range p.deny {
+		deny[name] = true
+	}
+	for name := range s.toolPolicyOperatorDeny {
+		deny[name] = true
+	}
+	p.deny = deny
+	p.active = true
+	return p
+}
+
+// withOperatorCeiling keeps a session policy under the configured one. The
+// session's own spec (or the client-aware default) chooses its preset, but it
+// cannot publish or call a denied tool, and when the server policy is
+// restrictive — hide mode or the readonly preset, from operator config or a
+// repository's narrowing — it can only narrow that policy, never widen it.
+// The compact surface's closed contract is not a ceiling: every legacy tool
+// maps to one of its operations. The operator channel is exempt.
 func (s *Server) withOperatorCeiling(p *toolPolicy) *toolPolicy {
+	p = s.withConfiguredDeny(p)
 	if p == nil {
 		return p
 	}
-	if len(s.toolPolicyOperatorDeny) > 0 {
-		deny := make(map[string]bool, len(p.deny)+len(s.toolPolicyOperatorDeny))
-		for name := range p.deny {
-			deny[name] = true
-		}
-		for name := range s.toolPolicyOperatorDeny {
-			deny[name] = true
-		}
-		p.deny = deny
-		p.active = true
-	}
-	if s.toolPolicyOperatorPinned && (s.toolPolicy.hideMode() || (s.toolPolicy.isActive() && s.toolPolicy.denyMutating)) {
-		p.ceiling = s.toolPolicy
+	g := s.toolPolicy
+	if g.isActive() && g.preset != FacadeSurfaceVersion && (g.hideMode() || g.denyMutating) {
+		p.ceiling = g
 		p.active = true
 	}
 	return p

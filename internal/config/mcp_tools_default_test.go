@@ -66,9 +66,15 @@ func TestLoad_GlobalConfigToolPolicy(t *testing.T) {
 	write := func(path, body string) {
 		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
 	}
+	write(filepath.Join(platformDir, "config.yaml"), "mcp:\n  allow_embedded: true\n  tools: {}\n")
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.False(t, cfg.MCP.Tools.Explicit, "an empty global mcp.tools block does not pin")
+	require.Equal(t, "core", cfg.MCP.Tools.Preset)
+
 	write(filepath.Join(platformDir, "config.yaml"), "mcp:\n  allow_embedded: true\n  tools:\n    preset: full\n    deny: [write_file]\n")
 
-	cfg, err := Load("")
+	cfg, err = Load("")
 	require.NoError(t, err)
 	require.Equal(t, "full", cfg.MCP.Tools.Preset, "global mcp.tools applies with no other config")
 	require.Equal(t, []string{"write_file"}, cfg.MCP.Tools.Deny)
