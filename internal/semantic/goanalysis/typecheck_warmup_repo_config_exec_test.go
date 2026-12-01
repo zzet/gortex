@@ -20,5 +20,5 @@ func TestDirtyGoDirsRunsNoRepositoryPrograms(t *testing.T) {
 	dirtyGoDirs(context.Background(), filepath.Join(nested.Dir))
 	nested.RequireNotFired(t, "dirtyGoDirs in a nested repository")
 	dirtyGoDirs(context.Background(), root)
-	nested.RequireNotFiredExcept(t, "dirtyGoDirs in the tracked root", hostilegit.SubmoduleFilterResidual)
+	nested.RequireNotFired(t, "dirtyGoDirs in the tracked root")
 }

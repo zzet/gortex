@@ -24,10 +24,10 @@ func withFakeGit(t *testing.T, body string) string {
 		t.Skip("fake-git shim is a POSIX shell script")
 	}
 	dir := t.TempDir()
-	// Answer the repository-config listing the hardening layer reads before
-	// a worktree-touching command with an empty config, so each test's body
-	// only sees the command under test.
-	script := "#!/bin/sh\nfor a; do [ \"$a\" = --list ] && exit 0; done\n" + body
+	// Answer the config and submodule lookups the hardening layer makes
+	// before a worktree-touching command with empty results, so each test's
+	// body only sees the command under test.
+	script := "#!/bin/sh\nfor a; do case \"$a\" in --list|--git-path) exit 0 ;; esac; done\n" + body
 	gitPath := filepath.Join(dir, "git")
 	if err := os.WriteFile(gitPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake git: %v", err)

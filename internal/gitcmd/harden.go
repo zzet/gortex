@@ -181,6 +181,23 @@ func readsNoWorktreeContent(args []string, sub int) bool {
 	return false
 }
 
+// mayDescendIntoSubmodules reports whether git may check a populated
+// submodule for local changes by running itself inside it (status, the
+// worktree diffs, describe --dirty, and anything with --recurse-submodules).
+// That child reads the submodule's own config, so the superproject call
+// must also carry the overrides that config needs. Index-only commands
+// that never start such a child are exempt, to save the lookup.
+func mayDescendIntoSubmodules(args []string, sub int) bool {
+	if slices.Contains(args, "--recurse-submodules") {
+		return true
+	}
+	switch args[sub] {
+	case "update-index", "ls-files", "hash-object", "check-attr", "check-ignore":
+		return false
+	}
+	return true
+}
+
 // hardenArgs returns the argv after "git": -C dir, the overrides, and args
 // with diff-render flags inserted after the subcommand.
 func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error) {
@@ -195,7 +212,7 @@ func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error
 	}
 	full = append(full, staticConfig(name)...)
 	if !readsNoWorktreeContent(args, sub) {
-		drivers, err := driverOverrides(ctx, dir)
+		drivers, err := driverOverrides(ctx, dir, mayDescendIntoSubmodules(args, sub))
 		if err != nil {
 			return nil, err
 		}
@@ -235,13 +252,25 @@ func CommandEnv(ctx context.Context, dir string, env []string, args ...string) (
 }
 
 // ---- per-repository driver overrides ----
+//
+// A child git that the superproject starts inside a submodule inherits the
+// superproject's -c overrides (git exports them in GIT_CONFIG_PARAMETERS)
+// but reads the submodule's own config. Filter and hook drivers are named
+// only in that config, so for a command that may descend into submodules the
+// overrides of every populated submodule, found recursively, are added to
+// the superproject's. Git still produces the output itself, so what a caller
+// sees is unchanged.
 
-// driverCacheTTL bounds how long a directory's driver list is reused even
-// when no config file it was read from changed (a config.worktree or an
-// include target created afterwards is not among those files).
+// driverCacheTTL bounds how long a directory's driver policy or submodule
+// list is reused even when the files it was read from did not change (a
+// config.worktree, an include target or a submodule checkout created
+// afterwards is not among them).
 const driverCacheTTL = 5 * time.Second
 
 const driverCacheMax = 1024
+
+// maxSubmoduleDepth bounds the nested-submodule walk.
+const maxSubmoduleDepth = 16
 
 type fileStamp struct {
 	path    string
@@ -249,15 +278,23 @@ type fileStamp struct {
 	modTime time.Time
 }
 
-type driverEntry struct {
-	args    []string
+type policyEntry struct {
+	policy  *repoPolicy
 	stamps  []fileStamp
 	expires time.Time
 }
 
+type gitlinkEntry struct {
+	toplevel string
+	links    []string // gitlink paths, slash-separated, relative to toplevel
+	stamps   []fileStamp
+	expires  time.Time
+}
+
 var (
-	driverMu    sync.Mutex
-	driverCache = map[string]*driverEntry{}
+	driverMu     sync.Mutex
+	policyCache  = map[string]*policyEntry{}
+	gitlinkCache = map[string]*gitlinkEntry{}
 )
 
 // lfsCommands are the commands `git lfs install` writes, in any scope. They
@@ -270,19 +307,51 @@ var lfsCommands = map[string]bool{
 	"git-lfs filter-process --skip": true,
 }
 
-func driverOverrides(ctx context.Context, dir string) ([]string, error) {
-	key := dir
-	if key == "" {
+func cacheKey(dir string) string {
+	if dir == "" {
 		if wd, err := os.Getwd(); err == nil {
-			key = wd
+			return wd
 		}
 	}
+	return dir
+}
+
+// driverOverrides returns the -c overrides for dir's repository and, when
+// withSubmodules is set, for every populated submodule below it.
+func driverOverrides(ctx context.Context, dir string, withSubmodules bool) ([]string, error) {
+	root, err := policyFor(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	policies := []*repoPolicy{root}
+	if withSubmodules {
+		subs, err := populatedSubmodules(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, sub := range subs {
+			p, err := policyFor(ctx, sub)
+			if err != nil {
+				return nil, fmt.Errorf("submodule %s: %w", sub, err)
+			}
+			policies = append(policies, p)
+		}
+	}
+	args, err := argsFor(policies)
+	if err != nil {
+		return nil, fmt.Errorf("gitcmd: %s: %w", cacheKey(dir), err)
+	}
+	return args, nil
+}
+
+func policyFor(ctx context.Context, dir string) (*repoPolicy, error) {
+	key := cacheKey(dir)
 	now := time.Now()
 	driverMu.Lock()
-	if e, ok := driverCache[key]; ok && now.Before(e.expires) && stampsValid(e.stamps) {
-		args := e.args
+	if e, ok := policyCache[key]; ok && now.Before(e.expires) && stampsValid(e.stamps) {
+		p := e.policy
 		driverMu.Unlock()
-		return args, nil
+		return p, nil
 	}
 	driverMu.Unlock()
 
@@ -290,18 +359,134 @@ func driverOverrides(ctx context.Context, dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	args, err := overridesFor(entries)
-	if err != nil {
-		return nil, fmt.Errorf("gitcmd: %s: %w", key, err)
-	}
-	e := &driverEntry{args: args, stamps: stampOrigins(dir, entries), expires: now.Add(driverCacheTTL)}
+	p := newRepoPolicy(entries)
+	e := &policyEntry{policy: p, stamps: stampOrigins(dir, entries), expires: now.Add(driverCacheTTL)}
 	driverMu.Lock()
-	if len(driverCache) >= driverCacheMax {
-		clear(driverCache)
+	if len(policyCache) >= driverCacheMax {
+		clear(policyCache)
 	}
-	driverCache[key] = e
+	policyCache[key] = e
 	driverMu.Unlock()
-	return args, nil
+	return p, nil
+}
+
+// populatedSubmodules returns the working trees of every populated
+// submodule of dir's repository, nested ones included.
+func populatedSubmodules(ctx context.Context, dir string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	var walk func(dir string, depth int) error
+	walk = func(dir string, depth int) error {
+		if depth > maxSubmoduleDepth {
+			return fmt.Errorf("gitcmd: submodules nested deeper than %d below %s; refusing to run git", maxSubmoduleDepth, dir)
+		}
+		top, links, err := gitlinksFor(ctx, dir)
+		if err != nil {
+			return err
+		}
+		for _, link := range links {
+			sub := filepath.Join(top, filepath.FromSlash(link))
+			if seen[sub] || !populated(sub) {
+				continue
+			}
+			seen[sub] = true
+			out = append(out, sub)
+			if err := walk(sub, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(dir, 1); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// gitlinksFor lists the gitlink entries in the index of dir's repository,
+// cached against the index file's stat data.
+func gitlinksFor(ctx context.Context, dir string) (string, []string, error) {
+	key := cacheKey(dir)
+	now := time.Now()
+	driverMu.Lock()
+	if e, ok := gitlinkCache[key]; ok && now.Before(e.expires) && stampsValid(e.stamps) {
+		top, links := e.toplevel, e.links
+		driverMu.Unlock()
+		return top, links, nil
+	}
+	driverMu.Unlock()
+
+	base := []string{}
+	if dir != "" {
+		base = append(base, "-C", dir)
+	}
+	base = append(base, staticConfig("rev-parse")...)
+	out, err := runConfig(ctx, append(base, "rev-parse", "--show-toplevel", "--git-path", "index"))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", nil, ctxErr
+		}
+		// Not a working tree (or not a repository): nothing to descend into,
+		// and the caller's own git command reports the problem.
+		return "", nil, nil
+	}
+	lines := strings.SplitN(strings.TrimRight(string(out), "\n"), "\n", 2)
+	if len(lines) != 2 {
+		return "", nil, nil
+	}
+	top, index := lines[0], lines[1]
+	if !filepath.IsAbs(index) {
+		index = filepath.Join(cacheKey(dir), index)
+	}
+	var stamps []fileStamp
+	if info, err := os.Stat(index); err == nil {
+		stamps = append(stamps, fileStamp{path: index, size: info.Size(), modTime: info.ModTime()})
+	}
+	listed, err := runConfig(ctx, append(append([]string{"-C", top}, staticConfig("ls-files")...), "ls-files", "--stage", "-z"))
+	if err != nil {
+		return "", nil, err
+	}
+	var links []string
+	for _, rec := range strings.Split(string(listed), "\x00") {
+		meta, path, ok := strings.Cut(rec, "\t")
+		if ok && strings.HasPrefix(meta, "160000 ") && !slices.Contains(links, path) {
+			links = append(links, path)
+		}
+	}
+	driverMu.Lock()
+	if len(gitlinkCache) >= driverCacheMax {
+		clear(gitlinkCache)
+	}
+	gitlinkCache[key] = &gitlinkEntry{toplevel: top, links: links, stamps: stamps, expires: now.Add(driverCacheTTL)}
+	driverMu.Unlock()
+	return top, links, nil
+}
+
+// populated mirrors git's own test for a submodule it will look inside: the
+// gitlink's directory holds a .git that is, or points at, a git directory.
+func populated(sub string) bool {
+	dotgit := filepath.Join(sub, ".git")
+	info, err := os.Lstat(dotgit)
+	if err != nil {
+		return false
+	}
+	gitdir := dotgit
+	if !info.IsDir() {
+		data, err := os.ReadFile(dotgit)
+		if err != nil {
+			return false
+		}
+		target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+		if !ok {
+			return false
+		}
+		gitdir = strings.TrimSpace(target)
+		if !filepath.IsAbs(gitdir) {
+			gitdir = filepath.Join(sub, gitdir)
+		}
+	}
+	_, err = os.Stat(filepath.Join(gitdir, "HEAD"))
+	return err == nil
 }
 
 func stampsValid(stamps []fileStamp) bool {
@@ -361,6 +546,9 @@ func listConfig(ctx context.Context, dir string) ([]configEntry, error) {
 	return parseConfigList(out, false), nil
 }
 
+// runConfig runs one of the lookups above. They never start a configured
+// program, and they go straight to exec rather than through hardenArgs so
+// the lookup cannot recurse into itself.
 func runConfig(ctx context.Context, argv []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", argv...)
 	cmd.Env = Env(nil)
@@ -369,10 +557,14 @@ func runConfig(ctx context.Context, argv []string) ([]byte, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-			return nil, fmt.Errorf("git config: %w: %s (%w)", err, bytes.TrimSpace(stderr.Bytes()), ctxErr)
+		name := "git"
+		if sub := subcommandIndex(argv); sub >= 0 {
+			name += " " + argv[sub]
 		}
-		return nil, fmt.Errorf("git config: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			return nil, fmt.Errorf("%s: %w: %s (%w)", name, err, bytes.TrimSpace(stderr.Bytes()), ctxErr)
+		}
+		return nil, fmt.Errorf("%s: %w: %s", name, err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	return stdout.Bytes(), nil
 }
@@ -402,21 +594,34 @@ func trustedScope(scope string) bool {
 	return scope == "system" || scope == "global" || scope == "command"
 }
 
-// overridesFor turns the visible config into -c overrides: every
-// config-defined hook is disabled, and every filter command that comes from
-// repository config is replaced by the user's own value for that key, or
-// emptied (which git treats as "no filter") when the user has none.
-func overridesFor(entries []configEntry) ([]string, error) {
-	type filterKey struct{ name, verb string }
-	type filterState struct {
+type filterKey struct{ name, verb string }
+
+// filterDecision is one repository's answer for one filter command key.
+type filterDecision struct {
+	// keep is true when the effective value is the user's own (system,
+	// global or command-line scope) or a canonical git-lfs command.
+	keep bool
+	// value is the effective value when keep is set, and otherwise the
+	// replacement: the user's own value for the key, or "" (no filter).
+	value string
+}
+
+// repoPolicy is what one repository's visible config needs overridden.
+type repoPolicy struct {
+	filters map[filterKey]filterDecision
+	order   []filterKey
+	hooks   []string // sorted names of config-defined hooks
+}
+
+func newRepoPolicy(entries []configEntry) *repoPolicy {
+	type state struct {
 		trusted    string
 		hasTrusted bool
 		last       configEntry
 	}
-	filters := map[filterKey]*filterState{}
-	var filterOrder []filterKey
+	states := map[filterKey]*state{}
+	p := &repoPolicy{filters: map[filterKey]filterDecision{}}
 	hooks := map[string]bool{}
-
 	for _, e := range entries {
 		section, rest, ok := strings.Cut(e.key, ".")
 		if !ok {
@@ -437,11 +642,11 @@ func overridesFor(entries []configEntry) ([]string, error) {
 				continue
 			}
 			k := filterKey{name, verb}
-			st := filters[k]
+			st := states[k]
 			if st == nil {
-				st = &filterState{}
-				filters[k] = st
-				filterOrder = append(filterOrder, k)
+				st = &state{}
+				states[k] = st
+				p.order = append(p.order, k)
 			}
 			if trustedScope(e.scope) {
 				st.trusted, st.hasTrusted = e.value, true
@@ -449,21 +654,74 @@ func overridesFor(entries []configEntry) ([]string, error) {
 			st.last = e
 		}
 	}
+	for _, k := range p.order {
+		st := states[k]
+		if trustedScope(st.last.scope) || lfsCommands[strings.TrimSpace(st.last.value)] {
+			p.filters[k] = filterDecision{keep: true, value: st.last.value}
+			continue
+		}
+		d := filterDecision{}
+		if st.hasTrusted {
+			d.value = st.trusted
+		}
+		p.filters[k] = d
+	}
+	for name := range hooks {
+		p.hooks = append(p.hooks, name)
+	}
+	slices.Sort(p.hooks)
+	return p
+}
 
+// argsFor merges the policies of a repository (first) and its submodules
+// into one -c list: a filter key is overridden when any of them needs it,
+// to a value that is safe for all of them and leaves the first repository's
+// own effective value in place when that value is kept; every config hook
+// of any of them is disabled.
+func argsFor(policies []*repoPolicy) ([]string, error) {
+	var order []filterKey
+	seen := map[filterKey]bool{}
+	for _, p := range policies {
+		for _, k := range p.order {
+			if !seen[k] {
+				seen[k] = true
+				order = append(order, k)
+			}
+		}
+	}
 	var out []string
 	blanked := map[string]bool{}
 	var blankedOrder []string
-	for _, k := range filterOrder {
-		st := filters[k]
-		if trustedScope(st.last.scope) || lfsCommands[strings.TrimSpace(st.last.value)] {
+	for _, k := range order {
+		var needs, haveKept, rootKeeps bool
+		var kept, replacement string
+		haveReplacement := false
+		for i, p := range policies {
+			d, ok := p.filters[k]
+			if !ok {
+				continue
+			}
+			switch {
+			case d.keep && i == 0:
+				rootKeeps, kept = true, d.value
+			case d.keep && !haveKept && !rootKeeps:
+				haveKept, kept = true, d.value
+			case !d.keep:
+				needs = true
+				if !haveReplacement {
+					haveReplacement, replacement = true, d.value
+				}
+			}
+		}
+		if !needs {
 			continue
 		}
 		if err := checkDriverName("filter", k.name); err != nil {
 			return nil, err
 		}
-		value := ""
-		if st.hasTrusted {
-			value = st.trusted
+		value := replacement
+		if rootKeeps || haveKept {
+			value = kept
 		}
 		out = append(out, "-c", "filter."+k.name+"."+k.verb+"="+value)
 		if value == "" && !blanked[k.name] {
@@ -471,23 +729,28 @@ func overridesFor(entries []configEntry) ([]string, error) {
 			blankedOrder = append(blankedOrder, k.name)
 		}
 	}
-	// An emptied filter that the repository marks required would make git
+	// An emptied filter that a repository marks required would make git
 	// fail every command that touches a matching path.
 	for _, name := range blankedOrder {
 		out = append(out, "-c", "filter."+name+".required=false")
 	}
-	names := make([]string, 0, len(hooks))
-	for name := range hooks {
-		names = append(names, name)
+	var hooks []string
+	for _, p := range policies {
+		hooks = append(hooks, p.hooks...)
 	}
-	slices.Sort(names)
-	for _, name := range names {
+	slices.Sort(hooks)
+	for _, name := range slices.Compact(hooks) {
 		if err := checkDriverName("hook", name); err != nil {
 			return nil, err
 		}
 		out = append(out, "-c", "hook."+name+".enabled=false")
 	}
 	return out, nil
+}
+
+// overridesFor is argsFor for a single repository's config.
+func overridesFor(entries []configEntry) ([]string, error) {
+	return argsFor([]*repoPolicy{newRepoPolicy(entries)})
 }
 
 // checkDriverName refuses a driver name that cannot be written as a -c key:

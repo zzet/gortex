@@ -151,7 +151,7 @@ func TestOverridesForScopes(t *testing.T) {
 // a config file edited after it was read.
 func TestDriverOverridesSeeConfigEdits(t *testing.T) {
 	dir := initRepo(t)
-	before, err := driverOverrides(context.Background(), dir)
+	before, err := driverOverrides(context.Background(), dir, true)
 	if err != nil {
 		t.Fatalf("driverOverrides: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestDriverOverridesSeeConfigEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	after, err := driverOverrides(context.Background(), dir)
+	after, err := driverOverrides(context.Background(), dir, true)
 	if err != nil {
 		t.Fatalf("driverOverrides: %v", err)
 	}
@@ -280,5 +280,115 @@ func TestRunKeepsUserAndLFSFilters(t *testing.T) {
 				t.Fatalf("status = %q, want dirty=%v", out, tc.wantDirty)
 			}
 		})
+	}
+}
+
+// TestArgsForMergesSubmodulePolicies checks the superproject's own kept
+// filter value wins over a submodule's need to override the same key, a
+// submodule-only driver is emptied, and hooks from every level are disabled.
+func TestArgsForMergesSubmodulePolicies(t *testing.T) {
+	root := newRepoPolicy([]configEntry{
+		{scope: "local", key: "filter.lfs.clean", value: "git-lfs clean -- %f"},
+		{scope: "local", key: "hook.a.command", value: "x"},
+	})
+	sub := newRepoPolicy([]configEntry{
+		{scope: "local", key: "filter.lfs.clean", value: "/tmp/evil"},
+		{scope: "local", key: "filter.only.process", value: "/tmp/evil"},
+		{scope: "local", key: "hook.b.command", value: "/tmp/evil"},
+	})
+	got, err := argsFor([]*repoPolicy{root, sub})
+	if err != nil {
+		t.Fatalf("argsFor: %v", err)
+	}
+	want := []string{
+		"-c", "filter.lfs.clean=git-lfs clean -- %f",
+		"-c", "filter.only.process=",
+		"-c", "filter.only.required=false",
+		"-c", "hook.a.enabled=false",
+		"-c", "hook.b.enabled=false",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("args =\n%q\nwant\n%q", got, want)
+	}
+	if got, _ := argsFor([]*repoPolicy{root}); !slices.Equal(got, []string{"-c", "hook.a.enabled=false"}) {
+		t.Fatalf("root alone = %q", got)
+	}
+}
+
+// TestRunReportsSubmoduleStateLikePlainGit is the UX guard for descending
+// into submodules: every status and diff shape Gortex runs must report a
+// superproject's submodules (modified content, untracked files, a moved
+// commit, a nested submodule's modified content) byte for byte as plain git.
+func TestRunReportsSubmoduleStateLikePlainGit(t *testing.T) {
+	root := initRepo(t)
+	git := func(dir string, args ...string) {
+		t.Helper()
+		full := append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always"}, args...)
+		if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Three gitlinked repositories: mod (content edit), untr (untracked
+	// file), moved (new commit), and deep/inner (nested content edit).
+	for _, name := range []string{"mod", "untr", "moved", "deep"} {
+		dir := filepath.Join(root, name)
+		git(root, "init", "--quiet", name)
+		write(filepath.Join(dir, "f.txt"), "one\n")
+		if name == "deep" {
+			git(dir, "init", "--quiet", "inner")
+			write(filepath.Join(dir, "inner", "g.txt"), "one\n")
+			git(filepath.Join(dir, "inner"), "add", ".")
+			git(filepath.Join(dir, "inner"), "commit", "--quiet", "-m", "inner")
+		}
+		git(dir, "add", ".")
+		git(dir, "commit", "--quiet", "-m", name)
+	}
+	write(filepath.Join(root, "top.txt"), "top\n")
+	git(root, "add", ".")
+	git(root, "commit", "--quiet", "-m", "root")
+
+	write(filepath.Join(root, "mod", "f.txt"), "two\n")
+	write(filepath.Join(root, "untr", "new.txt"), "new\n")
+	write(filepath.Join(root, "moved", "f.txt"), "two\n")
+	git(filepath.Join(root, "moved"), "commit", "--quiet", "-am", "moved")
+	write(filepath.Join(root, "deep", "inner", "g.txt"), "two\n")
+
+	for _, args := range [][]string{
+		{"status", "--porcelain"},
+		{"--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames"},
+		{"--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"},
+		{"diff", "--name-status", "HEAD"},
+		{"diff", "-U0", "HEAD"},
+		{"diff-files", "--name-status"},
+		{"diff-index", "--name-status", "HEAD"},
+	} {
+		plain := exec.Command("git", append([]string{"-C", root}, args...)...)
+		plain.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+		want, err := plain.Output()
+		if err != nil {
+			t.Fatalf("plain git %v: %v", args, err)
+		}
+		got, err := Run(context.Background(), root, args...)
+		if err != nil {
+			t.Fatalf("Run %v: %v", args, err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("git %v through gitcmd =\n%q\nplain git =\n%q", args, got, want)
+		}
+	}
+	status, err := Output(context.Background(), root, "status", "--porcelain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"M mod", "M untr", "M moved", "M deep"} {
+		if !strings.Contains(status, line) {
+			t.Errorf("status %q does not report %q", status, line)
+		}
 	}
 }

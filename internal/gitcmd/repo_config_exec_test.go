@@ -61,27 +61,32 @@ func TestRunNeverExecutesRepositoryConfiguredPrograms(t *testing.T) {
 }
 
 // TestRunNeverExecutesNestedRepositoryPrograms covers a hostile repository
-// nested inside a tracked root as a gitlink: commands run directly inside it
-// see its config, and status in the root descends into it in a child
-// process. That child inherits every override except per-driver filter
-// names, which only the nested config knows (the documented residual).
+// nested inside a tracked root as a gitlink, directly and two levels down:
+// commands run inside it see its config, and status in the root descends
+// into it in a child git that reads the nested repository's own config.
 func TestRunNeverExecutesNestedRepositoryPrograms(t *testing.T) {
-	root, sub := hostilegit.NewNested(t)
-	for _, tc := range repoCommands {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, dir := range []string{sub.Dir, root} {
-				sub.Reset(t)
-				sub.Dirty(t)
-				if tc.refresh {
-					_, _ = RunIndexRefresh(context.Background(), dir, tc.args...)
-				} else {
-					_, _ = Run(context.Background(), dir, tc.args...)
-				}
-				if dir == root {
-					sub.RequireNotFiredExcept(t, "git "+tc.name+" in the root", hostilegit.SubmoduleFilterResidual)
-				} else {
-					sub.RequireNotFired(t, "git "+tc.name+" in the nested repository")
-				}
+	for _, layout := range []struct {
+		name  string
+		build func(testing.TB) (string, *hostilegit.Repo)
+	}{
+		{"nested", hostilegit.NewNested},
+		{"deep", hostilegit.NewDeepNested},
+	} {
+		t.Run(layout.name, func(t *testing.T) {
+			root, sub := layout.build(t)
+			for _, tc := range repoCommands {
+				t.Run(tc.name, func(t *testing.T) {
+					for _, dir := range []string{sub.Dir, root} {
+						sub.Reset(t)
+						sub.Dirty(t)
+						if tc.refresh {
+							_, _ = RunIndexRefresh(context.Background(), dir, tc.args...)
+						} else {
+							_, _ = Run(context.Background(), dir, tc.args...)
+						}
+						sub.RequireNotFired(t, "git "+tc.name+" in "+dir)
+					}
+				})
 			}
 		})
 	}

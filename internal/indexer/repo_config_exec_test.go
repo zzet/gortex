@@ -37,7 +37,7 @@ func TestIndexerGitProbeRunsNoRepositoryPrograms(t *testing.T) {
 			probe(nested.Dir)
 			nested.RequireNotFired(t, name+" in a nested repository")
 			probe(root)
-			nested.RequireNotFiredExcept(t, name+" in the tracked root", hostilegit.SubmoduleFilterResidual)
+			nested.RequireNotFired(t, name+" in the tracked root")
 		})
 	}
 }

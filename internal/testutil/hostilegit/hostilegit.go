@@ -60,6 +60,27 @@ func NewNested(t testing.TB) (string, *Repo) {
 	return root, sub
 }
 
+// NewDeepNested is NewNested with one more level: the tracked root holds a
+// clean repository at mid/ as a gitlink, which in turn holds the hostile
+// repository at mid/sub/ as a gitlink, so status in the root descends two
+// levels before it reaches the hostile config.
+func NewDeepNested(t testing.TB) (string, *Repo) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "root")
+	gitT(t, "", "init", "--quiet", root)
+	writeFile(t, filepath.Join(root, "main.go"), "package main\n")
+	mid := filepath.Join(root, "mid")
+	gitT(t, "", "init", "--quiet", mid)
+	writeFile(t, filepath.Join(mid, "mid.go"), "package mid\n")
+	sub := buildClean(t, filepath.Join(mid, "sub"))
+	gitT(t, mid, "add", "mid.go", "sub")
+	gitT(t, mid, "commit", "--quiet", "-m", "mid")
+	gitT(t, root, "add", "main.go", "mid")
+	gitT(t, root, "commit", "--quiet", "-m", "root")
+	sub.plant(t)
+	return root, sub
+}
+
 // NewPromisor creates a repository configured as a partial clone whose
 // promisor remote is an ext:: transport running a planted program, and
 // removes one committed blob so reading it would trigger a lazy fetch.
@@ -124,28 +145,6 @@ func (r *Repo) RequireNotFired(t testing.TB, what string) {
 	if fired := r.Fired(t); len(fired) > 0 {
 		slices.Sort(fired)
 		t.Fatalf("%s executed repository-configured programs: %v", what, slices.Compact(fired))
-	}
-}
-
-// SubmoduleFilterResidual names the vectors a superproject command can
-// still reach inside a populated submodule: git status descends into the
-// submodule in a child process that reads the submodule's own config, and
-// filter drivers are keyed by names only that config knows. Every other
-// vector is neutralised there through the overrides the child inherits.
-var SubmoduleFilterResidual = []string{"filter-clean", "filter-process"}
-
-// RequireNotFiredExcept is RequireNotFired tolerating the named vectors.
-func (r *Repo) RequireNotFiredExcept(t testing.TB, what string, allowed []string) {
-	t.Helper()
-	var bad []string
-	for _, v := range r.Fired(t) {
-		if !slices.Contains(allowed, v) {
-			bad = append(bad, v)
-		}
-	}
-	if len(bad) > 0 {
-		slices.Sort(bad)
-		t.Fatalf("%s executed repository-configured programs: %v", what, slices.Compact(bad))
 	}
 }
 
