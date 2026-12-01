@@ -1163,10 +1163,11 @@ func (p *Provider) planWarmup(ctx context.Context, loadDir string) ([]string, in
 // package path, in queue order.
 func (p *Provider) planWarmupTargets(ctx context.Context, loadDir string, dirty map[string]bool) ([]string, map[string]string, error) {
 	cfg := &packages.Config{
-		Context: ctx,
-		Mode:    packages.NeedName | packages.NeedFiles,
-		Dir:     loadDir,
-		Tests:   false,
+		Context:    ctx,
+		Mode:       packages.NeedName | packages.NeedFiles,
+		Dir:        loadDir,
+		Tests:      false,
+		BuildFlags: noVCSStamping(nil),
 	}
 	load := p.packagesLoad
 	if load == nil {

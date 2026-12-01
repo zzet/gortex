@@ -521,7 +521,7 @@ func (p *Provider) runListing(ctx context.Context, loadDir string, patterns, bui
 		// rebuilding unchanged dependencies in every linked checkout. Roots
 		// are parsed from their current absolute GoFiles below; imported
 		// declaration positions are restored only from listed checkout files.
-		BuildFlags: append(append([]string(nil), buildFlags...), "-trimpath"),
+		BuildFlags: noVCSStamping(append(append([]string(nil), buildFlags...), "-trimpath")),
 	}
 	load := p.packagesLoad
 	if load == nil {
