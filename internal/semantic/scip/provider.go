@@ -193,12 +193,19 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 				continue
 			}
 			line := occ.StartLine()
+			container := scipSymbolNamesContainer(occ.Symbol)
 			node := matchSCIPNodeByLine(nodesByFile[relPath], line, true)
+			if node != nil && !container && isContainerNodeKind(node.Kind) {
+				// The symbol is a member and the only node on its line is the
+				// type or namespace around it: the graph has no node for this
+				// member. The container must not stand in for it.
+				node = nil
+			}
 			if node == nil {
 				// Try by name.
 				symName := extractSymbolName(occ.Symbol)
 				if symName != "" {
-					node = matchSCIPNodeByName(nodesByFile[relPath], symName)
+					node = matchSCIPNodeByName(nodesByFile[relPath], symName, container)
 				}
 			}
 			if node != nil {
@@ -529,13 +536,42 @@ func matchSCIPNodeByLine(nodes []*graph.Node, line int, nearest bool) *graph.Nod
 	return best
 }
 
-func matchSCIPNodeByName(nodes []*graph.Node, name string) *graph.Node {
+// matchSCIPNodeByName finds the one node of a file that a symbol can only mean
+// by its name: the same kind of thing (container or member) and the only node
+// of that kind so named. Several classes of one file routinely declare the same
+// method name, and taking the first would hand one class's method the facts the
+// index recorded for another's — or for an interface member the graph has no
+// node for at all. An ambiguous name therefore matches nothing.
+func matchSCIPNodeByName(nodes []*graph.Node, name string, container bool) *graph.Node {
+	var found *graph.Node
 	for _, node := range nodes {
-		if node != nil && node.Name == name {
-			return node
+		if node == nil || node.Name != name || isContainerNodeKind(node.Kind) != container {
+			continue
 		}
+		if found != nil {
+			return nil
+		}
+		found = node
 	}
-	return nil
+	return found
+}
+
+// scipSymbolNamesContainer reports whether a SCIP symbol names a type or a
+// namespace rather than a member of one. The schema's last descriptor suffix
+// says which: "#" closes a type, "/" a namespace; a method ends "().", a term
+// ".", a parameter ")", a type parameter "]".
+func scipSymbolNamesContainer(symbol string) bool {
+	return strings.HasSuffix(symbol, "#") || strings.HasSuffix(symbol, "/")
+}
+
+// isContainerNodeKind reports whether a graph node is the kind of thing a
+// "#" or "/" symbol names.
+func isContainerNodeKind(kind graph.NodeKind) bool {
+	switch kind {
+	case graph.KindType, graph.KindInterface, graph.KindPackage, graph.KindModule:
+		return true
+	}
+	return false
 }
 
 // isDocumentLocalSymbol reports whether a SCIP symbol is scoped to the one
