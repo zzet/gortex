@@ -232,7 +232,7 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 				fmt.Fprintf(&sb, "- (+%d more)\n", len(files)-show)
 				break
 			}
-			fmt.Fprintf(&sb, "- `%s`\n", f)
+			fmt.Fprintf(&sb, "- `%s`\n", hookLabel(f))
 		}
 	}
 	return sb.String(), true
@@ -247,9 +247,9 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 func briefingScope(repo, repoRoot string) string {
 	switch {
 	case strings.TrimSpace(repoRoot) != "":
-		return "`" + strings.TrimSpace(repoRoot) + "`"
+		return "`" + hookLabel(repoRoot) + "`"
 	case strings.TrimSpace(repo) != "":
-		return "repo `" + strings.TrimSpace(repo) + "`"
+		return "repo `" + hookLabel(repo) + "`"
 	default:
 		return "the working tree Gortex resolved for this session"
 	}
@@ -309,7 +309,7 @@ func renderUnattributedFiles(files []string, capped bool) string {
 	}
 	quoted := make([]string, len(shown))
 	for i, f := range shown {
-		quoted[i] = "`" + f + "`"
+		quoted[i] = "`" + hookLabel(f) + "`"
 	}
 	out := "_Also dirty, not attributed to this session:_ " + strings.Join(quoted, ", ") + suffix + "\n"
 	if capped {
@@ -499,7 +499,7 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 	}
 	out.WriteString("Uncommitted symbols in scope:\n")
 	for _, id := range ids {
-		fmt.Fprintf(&out, "- `%s`\n", id)
+		fmt.Fprintf(&out, "- `%s`\n", hookLabel(id))
 	}
 	out.WriteString("\n")
 	if tests := renderTestTargets(port, idsCSV); tests != "" {

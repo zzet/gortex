@@ -229,12 +229,12 @@ func buildSessionStartBriefing(cwd string) string {
 	status, err := sessionStartStatusFn()
 	switch {
 	case errors.Is(err, errDaemonUnreachable):
-		sb.WriteString("⚠️  **Gortex graph transport is unreachable.** Required native MCP tools and code-operation enforcement cannot be assumed healthy. " + daemonUnreachableStance + "\n\n")
+		sb.WriteString("⚠\ufe0f  **Gortex graph transport is unreachable.** Required native MCP tools and code-operation enforcement cannot be assumed healthy. " + daemonUnreachableStance + "\n\n")
 		sb.WriteString(rulePreamble())
 		return sb.String()
 	case err != nil:
 		// Unexpected error — surface it tersely so debugging is possible.
-		fmt.Fprintf(&sb, "⚠️  Gortex daemon status query failed: %v. Continuing with rule-only enforcement.\n\n", err)
+		fmt.Fprintf(&sb, "⚠\ufe0f  Gortex daemon status query failed: %v. Continuing with rule-only enforcement.\n\n", err)
 		sb.WriteString(rulePreamble())
 		return sb.String()
 	}
@@ -445,8 +445,8 @@ func renderCwdCoverage(cwd string, s *daemon.StatusResponse) string {
 			}
 			return fmt.Sprintf("⏳ **Checkout discovery is pending for cwd `%s`.** %s\n", hookLabel(abs), agents.PendingAutomaticCheckoutGuidance)
 		}
-		return fmt.Sprintf("⚠️  **cwd `%s` is not covered by any tracked repo.** Read/Grep/Glob/Bash will fall through to soft guidance only — graph tools won't be available for this directory.\n\nTo enable enforcement: `gortex track %s`\n",
-			hookLabel(abs), hookLabel(abs))
+		return fmt.Sprintf("⚠\ufe0f  **cwd `%s` is not covered by any tracked repo.** Read/Grep/Glob/Bash will fall through to soft guidance only — graph tools won't be available for this directory.\n\nTo enable enforcement: `gortex track %s`\n",
+			hookLabel(abs), textsafe.ShellArg(abs, "<path>"))
 	}
 }
 
@@ -464,7 +464,7 @@ func prefixCollisionCoverage(cwd string, repos []daemon.TrackedRepoStatus) strin
 	}
 	remedy := "Set a unique name in the global config and run `gortex daemon reload`."
 	if collision.OwnerState == "missing" {
-		remedy = fmt.Sprintf("The owner no longer exists; inspect `gortex untrack %s` for that owner before retrying.", hookLabel(collision.OwnerPath))
+		remedy = fmt.Sprintf("The owner no longer exists; inspect `gortex untrack %s` for that owner before retrying.", textsafe.ShellArg(collision.OwnerPath, "<owner path>"))
 	}
 	return fmt.Sprintf("Gortex cannot admit `%s`: prefix_collision for `%s`, owned by `%s`. %s Native file reads and edits remain available.\n", hookLabel(collision.Path), hookLabel(collision.Prefix), hookLabel(collision.OwnerPath), remedy)
 }

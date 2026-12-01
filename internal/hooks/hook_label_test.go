@@ -32,3 +32,21 @@ func TestHookOutputNeutralisesRepoStrings(t *testing.T) {
 		t.Errorf("deny evidence row unbounded: %d", utf8.RuneCountInString(got))
 	}
 }
+
+func TestHookSinksNeutraliseRepoStrings(t *testing.T) {
+	if got := briefingScope("", "/r/"+hostileHookName); strings.ContainsAny(got, "\n\u202e\u2066") || strings.Count(got, "`") != 2 {
+		t.Errorf("briefing scope not inert: %q", got)
+	}
+	if got := renderUnattributedFiles([]string{hostileHookName}, false); strings.Count(got, "\n") != 2 || strings.ContainsAny(got, "\u202e\u2066") {
+		t.Errorf("unattributed files not inert: %q", got)
+	}
+	if got := inertLines("ok\n"+hostileHookName+"\nmore", 5); strings.ContainsAny(got, "`\u202e\u2066") {
+		t.Errorf("compact lines not inert: %q", got)
+	}
+	if got := gortexReadAdvisory("mcp__gortex__read", hostileHookName); strings.Count(got, "\n") != 5 {
+		t.Errorf("read advisory path not one line: %q", got)
+	}
+	if got := walkDeny(hostileHookName); strings.ContainsAny(got, "\u202e\u2066") || strings.Contains(got, "evil`\n") {
+		t.Errorf("walk deny not inert: %q", got)
+	}
+}

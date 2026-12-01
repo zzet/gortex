@@ -1849,8 +1849,12 @@ func (s *Server) liveInstructionFacts(cwd string) string {
 			shown = repos[:maxNames]
 			suffix = fmt.Sprintf(", +%d more", len(repos)-maxNames)
 		}
+		quoted := make([]string, len(shown))
+		for i, name := range shown {
+			quoted[i] = "`" + name + "`"
+		}
 		lines = append(lines, fmt.Sprintf("Tracked repositories (%d): %s%s.",
-			len(repos), strings.Join(shown, ", "), suffix))
+			len(repos), strings.Join(quoted, ", "), suffix))
 	}
 
 	if proj := s.activeProjectName(cwd); proj != "" {

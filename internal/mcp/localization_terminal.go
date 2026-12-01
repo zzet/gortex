@@ -9,8 +9,6 @@ import (
 	"unicode/utf8"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
-
-	"github.com/zzet/gortex/internal/textsafe"
 )
 
 const (
@@ -150,11 +148,14 @@ func newLocalizationRecoveryCompletion() localizationCompletion {
 func newLocalizationPlannedRecoveryCompletion(operation, anchor string) localizationCompletion {
 	operation = strings.TrimSpace(operation)
 	anchor = strings.TrimSpace(anchor)
+	if localizationArgTooLong(anchor) {
+		return newLocalizationAdvisoryCompletion()
+	}
 	return localizationCompletion{
 		State:             localizationStateNeedsRecovery,
 		Scope:             "localization",
-		RequiredAction:    fmt.Sprintf(`%s(%q)`, operation, localizationBoundedArg(anchor)),
-		Instruction:       fmt.Sprintf(`Call Gortex MCP search(operation:"symbols", query:%q); then respond from the accepted result and follow its completion.`, localizationBoundedArg(anchor)),
+		RequiredAction:    fmt.Sprintf(`%s(%q)`, operation, anchor),
+		Instruction:       fmt.Sprintf(`Call Gortex MCP search(operation:"symbols", query:%q); then respond from the accepted result and follow its completion.`, anchor),
 		AllowedToolCalls:  1,
 		ContractVersion:   localizationTerminalContractV2,
 		AllowedOperations: []string{operation},
@@ -215,9 +216,12 @@ func newLocalizationAdvisoryCompletion() localizationCompletion {
 }
 
 func newLocalizationExactReadCompletion(exactSymbol string, correction bool) localizationCompletion {
-	instruction := fmt.Sprintf(`Call Gortex MCP read(operation:"source", target:{symbol:%q}); then respond.`, localizationBoundedArg(exactSymbol))
+	if localizationArgTooLong(exactSymbol) {
+		return newLocalizationAdvisoryCompletion()
+	}
+	instruction := fmt.Sprintf(`Call Gortex MCP read(operation:"source", target:{symbol:%q}); then respond.`, exactSymbol)
 	if correction {
-		instruction = fmt.Sprintf(`Call Gortex MCP read(operation:"source", target:{symbol:%q}); this is the only permitted corrective read; then follow the returned completion.`, localizationBoundedArg(exactSymbol))
+		instruction = fmt.Sprintf(`Call Gortex MCP read(operation:"source", target:{symbol:%q}); this is the only permitted corrective read; then follow the returned completion.`, exactSymbol)
 	}
 	return localizationCompletion{
 		State:            localizationStateNeedsExactRead,
@@ -1657,11 +1661,11 @@ func (s *localizationTerminalState) authorizeWithToken(facade, operation string,
 	message := "localization is complete; return the existing evidence without another Gortex navigation call"
 	switch s.state {
 	case localizationStateNeedsExactRead:
-		message = fmt.Sprintf("localization needs exactly one read(operation:\"source\") for %q; other navigation calls are blocked%s", localizationBoundedArg(s.exactSymbol), localizationDirectedReadRelease)
+		message = fmt.Sprintf("localization needs exactly one read(operation:\"source\") for %q; other navigation calls are blocked%s", s.exactSymbol, localizationDirectedReadRelease)
 	case localizationStateExactReadInFlight:
 		message = "the permitted exact localization read is already in progress"
 	case localizationStateNeedsRefinement:
-		message = fmt.Sprintf("localization permits exactly one read(operation:\"source\") for %q; other navigation calls are blocked%s", localizationBoundedArg(s.refinementSymbol), localizationDirectedReadRelease)
+		message = fmt.Sprintf("localization permits exactly one read(operation:\"source\") for %q; other navigation calls are blocked%s", s.refinementSymbol, localizationDirectedReadRelease)
 	case localizationStateRefineInFlight:
 		message = "the permitted localization refinement read is already in progress"
 	case localizationStateRecoveryInFlight:
@@ -2060,16 +2064,12 @@ func localizationRowIdentifierJoinsLeadTerm(name, term string, leadTerms map[str
 	return false
 }
 
-// localizationBoundedArg caps a repository-chosen symbol id or anchor before it
-// is quoted into completion text. %q already escapes control and bidi
-// characters; this bounds the length. Ordinary ids are returned unchanged, and
-// the machine fields (allowed_symbols, the symbol the gate compares) keep the
-// exact spelling.
-func localizationBoundedArg(s string) string {
-	if utf8.RuneCountInString(s) <= localizationBoundedArgMaxRunes {
-		return s
-	}
-	return textsafe.InlineLabel(s, localizationBoundedArgMaxRunes)
+// localizationArgTooLong reports a symbol id or anchor so long that no caller
+// could be asked to repeat it: the localization is closed advisory-only rather
+// than shown an id it cannot satisfy. Ordinary ids are quoted exactly with %q,
+// which also escapes control and bidi characters.
+func localizationArgTooLong(s string) bool {
+	return utf8.RuneCountInString(s) > localizationArgMaxRunes
 }
 
-const localizationBoundedArgMaxRunes = 400
+const localizationArgMaxRunes = 4096

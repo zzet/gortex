@@ -49,7 +49,7 @@ func localizationRefinementRequiredAction(preferred string, allowed []string) st
 			}
 		}
 	}
-	return fmt.Sprintf(localizationRefinementRequiredActionFormat, localizationBoundedArg(preferred))
+	return fmt.Sprintf(localizationRefinementRequiredActionFormat, preferred)
 }
 
 func localizationRefinementAlternates(preferred string, allowed []string) []string {

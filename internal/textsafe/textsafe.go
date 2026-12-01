@@ -37,7 +37,8 @@ func InlineLabel(s string, max int) string {
 		case unicode.IsSpace(r):
 			space = b.Len() > 0
 			continue
-		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), unicode.Is(unicode.Zl, r), unicode.Is(unicode.Zp, r):
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), unicode.Is(unicode.Zl, r), unicode.Is(unicode.Zp, r),
+			unicode.Is(unicode.Co, r), invisibleRune(r):
 			continue
 		case r == '`':
 			r = 'ʼ'
@@ -66,4 +67,75 @@ func InlineLabel(s string, max int) string {
 		return strings.TrimRight(string(out), " ") + "…"
 	}
 	return b.String()
+}
+
+// ShellQuote returns s as one POSIX shell word, single-quoted with embedded
+// single quotes escaped. ok is false, and no word is produced, when s contains
+// a control or newline character or is empty. A word made only of characters
+// the shell never treats specially is returned bare so ordinary commands read
+// as before: a suggested command is never
+// synthesised around such a path or test name.
+func ShellQuote(s string) (quoted string, ok bool) {
+	if s == "" {
+		return "", false
+	}
+	for _, r := range s {
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return "", false
+		}
+	}
+	if shellSafeWord(s) {
+		return s, true
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'", true
+}
+
+// ShellWords quotes every element and joins them with spaces; ok is false when
+// any element cannot be quoted.
+func ShellWords(parts ...string) (string, bool) {
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		q, ok := ShellQuote(p)
+		if !ok {
+			return "", false
+		}
+		out[i] = q
+	}
+	return strings.Join(out, " "), true
+}
+
+// ShellArg is ShellQuote for a command hint: the real value, quoted, or the
+// placeholder when the value cannot be quoted safely.
+func ShellArg(raw, placeholder string) string {
+	if q, ok := ShellQuote(raw); ok {
+		return q
+	}
+	return placeholder
+}
+
+// invisibleRune reports characters that render as nothing (or as blanks) yet
+// are not whitespace or format characters: variation selectors, Hangul fillers,
+// the braille blank and the combining grapheme joiner.
+func invisibleRune(r rune) bool {
+	switch {
+	case r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF:
+		return true
+	}
+	switch r {
+	case 0x3164, 0x115F, 0x1160, 0xFFA0, 0x2800, 0x034F:
+		return true
+	}
+	return false
+}
+
+func shellSafeWord(s string) bool {
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("_./@%+=:,-", r):
+		default:
+			return false
+		}
+	}
+	return s[0] != '-'
 }

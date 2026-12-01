@@ -259,12 +259,12 @@ func TestURLPasswords(t *testing.T) {
 // TestURLPasswordsStrict: the narrow shape used for non-config files redacts
 // real DSN passwords but leaves prose URLs with an '@' further along alone.
 func TestURLPasswordsStrict(t *testing.T) {
-	for _, src := range []string{"postgres://u:pw1234@db/x", "redis://:pw1234@host", "https://bot:xy@git.example.com/r.git"} {
+	for _, src := range []string{"postgres://u:pw1234@db/x", "redis://:pw1234@host", "https://bot:xy@git.example.com/r.git", "postgres://u:p@ss@word@db/x", "redis://:pw1234@${HOST}:6379", "amqp://u:pw1234@münchen.example/x"} {
 		if out, hits := URLPasswordsStrict(src); hits != 1 || strings.Contains(out, "pw1234") || strings.Contains(out, ":xy@") {
 			t.Errorf("password survived: %q -> %q", src, out)
 		}
 	}
-	for _, src := range []string{"http://host:8080/x@y", "see http://localhost:3000/@user now", "https://example.com:8443/docs", "mail me: a@b.c"} {
+	for _, src := range []string{"http://host:8080/x@y", "see http://localhost:3000/@user now", "https://example.com:8443/docs", "mail me: a@b.c", "https://shop.example/p?email=a@b.c", "http://host:80?x@y.z", "http://host:80#frag@x.y"} {
 		if out, hits := URLPasswordsStrict(src); hits != 0 || out != src {
 			t.Errorf("prose URL changed: %q -> %q", src, out)
 		}

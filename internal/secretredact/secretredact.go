@@ -274,9 +274,11 @@ func URLPasswords(body string) (string, int) {
 }
 
 // urlCredentialStrictPattern is the narrower shape for prose, Markdown and
-// source: the password has no '/' and the authority is followed by a host, so
-// `http://host:8080/x@y` is not mistaken for credentials.
-var urlCredentialStrictPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^@\s/]+)@([A-Za-z0-9.\[_-])`)
+// source: the userinfo comes before the first '/', '?' or '#', the password has
+// no '/', and a host follows the '@' (letters, digits, '.', '[', '_', '$', '%',
+// '<', '{' or '-'), so `http://host:8080/x@y` and `…?email=a@b` are not
+// mistaken for credentials. The password runs to the last '@' before the host.
+var urlCredentialStrictPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@?#]*:)([^\s/?#]+)@([\p{L}\p{N}.\[_$%<{-])`)
 
 // URLPasswordsStrict is URLPasswords for files that are not config files.
 func URLPasswordsStrict(body string) (string, int) {
@@ -284,6 +286,9 @@ func URLPasswordsStrict(body string) (string, int) {
 }
 
 func replaceURLPasswords(body string, re *regexp.Regexp) (string, int) {
+	if !strings.Contains(body, "://") {
+		return body, 0
+	}
 	hits := 0
 	out := re.ReplaceAllStringFunc(body, func(m string) string {
 		sub := re.FindStringSubmatch(m)

@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/rerank"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tokens"
 )
 
@@ -1584,12 +1585,18 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	for _, t := range targets {
 		if strings.HasSuffix(t.File, "_test.go") {
 			dir := filepath.Dir(t.File)
+			pkg, pkgOK := textsafe.ShellQuote("./" + filepath.ToSlash(dir) + "/")
+			if !pkgOK {
+				continue // never build a command around a path with control characters
+			}
 			if len(t.Functions) > 0 {
-				runCommands = append(runCommands,
-					fmt.Sprintf("go test -run %s ./%s/", strings.Join(t.Functions, "|"), dir))
+				names, namesOK := textsafe.ShellQuote(strings.Join(t.Functions, "|"))
+				if !namesOK {
+					continue
+				}
+				runCommands = append(runCommands, fmt.Sprintf("go test -run %s %s", names, pkg))
 			} else {
-				runCommands = append(runCommands,
-					fmt.Sprintf("go test ./%s/", dir))
+				runCommands = append(runCommands, fmt.Sprintf("go test %s", pkg))
 			}
 		}
 	}

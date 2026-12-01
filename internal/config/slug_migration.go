@@ -108,9 +108,17 @@ func PinSharedRepoLocalSlugs(gc *GlobalConfig, markerPath string, logger *zap.Lo
 	for _, c := range claims {
 		pin(c.localWS, byWS[c.ws], heldWS, &c.entry.Workspace, c.label, "workspace")
 		pin(c.localP, byProj[c.proj], heldProj, &c.entry.Project, c.label, "project")
-		if len(c.deps) > 0 && len(c.entry.CrossWorkspaceDeps) == 0 {
-			c.entry.CrossWorkspaceDeps = append([]CrossWorkspaceDep(nil), c.deps...)
-			pinned = append(pinned, fmt.Sprintf("%s cross_workspace_deps=%d", c.label, len(c.deps)))
+		if len(c.entry.CrossWorkspaceDeps) == 0 {
+			var keep []CrossWorkspaceDep
+			for _, d := range c.deps {
+				if d.Workspace != "" && textsafe.InlineLabel(d.Workspace, 200) == d.Workspace {
+					keep = append(keep, d)
+				}
+			}
+			if len(keep) > 0 {
+				c.entry.CrossWorkspaceDeps = keep
+				pinned = append(pinned, fmt.Sprintf("%s cross_workspace_deps=%d", c.label, len(keep)))
+			}
 		}
 	}
 	var saveErr error

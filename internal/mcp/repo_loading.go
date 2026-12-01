@@ -64,11 +64,12 @@ func ServerInstructionsUnavailable(repo, reason string) string {
 	if strings.TrimSpace(repo) == "" {
 		repo = "this repository"
 	}
+	repoArg := textsafe.ShellArg(repo, "<path>")
 	repo, reason = instructionLabel(repo), instructionLabel(reason)
 	return fmt.Sprintf("Gortex is connected but could not load %s after the restart: %s.\n\n"+
 		"Graph tools return repo_unavailable for it. To repair, run `gortex track %s` to index it again, "+
 		"or `gortex doctor` to diagnose. Until then fall back to your own file reads and text search.",
-		repo, reason, repo)
+		repo, reason, repoArg)
 }
 
 // RepoLoadingSuggestion is the remedy text a repo_loading refusal carries. It
@@ -85,19 +86,21 @@ func RepoUnavailableSuggestion(rec indexer.RepoLoad) string {
 	if rec.ErrorCode == string(ErrCodePrefixCollision) {
 		return PrefixCollisionSuggestion(rec)
 	}
+	arg := textsafe.ShellArg(rec.Root, "<path>")
 	rec.Root, rec.OwnerPath = instructionLabel(rec.Root), instructionLabel(rec.OwnerPath)
 	if rec.State == indexer.RepoLoadMissing {
-		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`.", rec.Root, rec.Root)
+		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`.", rec.Root, arg)
 	}
-	return fmt.Sprintf("Gortex could not load %s after the restart. Run `gortex track %s` to index it again, or `gortex doctor` to diagnose.", rec.Root, rec.Root)
+	return fmt.Sprintf("Gortex could not load %s after the restart. Run `gortex track %s` to index it again, or `gortex doctor` to diagnose.", rec.Root, arg)
 }
 
 // PrefixCollisionSuggestion uses only the captured owner evidence. Missing
 // means an observed ENOENT, never a timeout or permission failure.
 func PrefixCollisionSuggestion(rec indexer.RepoLoad) string {
+	ownerArg := textsafe.ShellArg(rec.OwnerPath, "<owner path>")
 	rec.Root, rec.OwnerPath, rec.Prefix = instructionLabel(rec.Root), instructionLabel(rec.OwnerPath), instructionLabel(rec.Prefix)
 	if rec.OwnerState == "missing" {
-		return fmt.Sprintf("The owner %s no longer exists. Inspect `gortex untrack %s` for that owner before retrying %s.", rec.OwnerPath, rec.OwnerPath, rec.Root)
+		return fmt.Sprintf("The owner %s no longer exists. Inspect `gortex untrack %s` for that owner before retrying %s.", rec.OwnerPath, ownerArg, rec.Root)
 	}
 	return fmt.Sprintf("Prefix %q belongs to %s. Use a different name parameter for a new root; for the configured root %s set a unique name in the global config and run `gortex daemon reload`.", rec.Prefix, rec.OwnerPath, rec.Root)
 }

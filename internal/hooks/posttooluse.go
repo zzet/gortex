@@ -242,7 +242,7 @@ func postGlob(input postHookInput) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Gortex] Indexed %d/%d Glob match(es):\n", len(paths)-unindexed, len(paths))
 	for _, f := range indexed {
-		fmt.Fprintf(&b, "  %s — %d symbol(s)\n", f.path, f.symbols)
+		fmt.Fprintf(&b, "  %s — %d symbol(s)\n", hookLabel(f.path), f.symbols)
 	}
 	if len(paths)-unindexed > len(indexed) {
 		fmt.Fprintf(&b, "  ... and %d more indexed file(s)\n", (len(paths)-unindexed)-len(indexed))
@@ -266,7 +266,7 @@ func postRead(input postHookInput) string {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Gortex] Graph footprint for %s:\n", filePath)
+	fmt.Fprintf(&b, "[Gortex] Graph footprint for %s:\n", hookLabel(filePath))
 	fmt.Fprintf(&b, "  %d indexed symbol(s)\n", len(summary.Symbols))
 	if summary.Dependents > 0 {
 		fmt.Fprintf(&b, "  %d file(s) import this one\n", summary.Dependents)

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // PreCompactInput is the JSON structure Claude Code sends to PreCompact hooks.
@@ -156,7 +158,7 @@ func renderSymbolHistory(port int) string {
 	if raw == "" {
 		return ""
 	}
-	return cappedLines(raw, 10)
+	return inertLines(raw, 10)
 }
 
 // renderHotspots returns the top hotspots from the analyze tool.
@@ -169,7 +171,7 @@ func renderHotspots(port int) string {
 	if raw == "" {
 		return ""
 	}
-	return cappedLines(raw, 8)
+	return inertLines(raw, 8)
 }
 
 // renderFeedback returns the most-useful symbols from past sessions.
@@ -183,7 +185,17 @@ func renderFeedback(port int) string {
 	if raw == "" {
 		return ""
 	}
-	return cappedLines(raw, 8)
+	return inertLines(raw, 8)
+}
+
+// inertLines is cappedLines for compact tool text that quotes repo-derived
+// symbol names: each line is rendered as one bounded, inert line.
+func inertLines(s string, max int) string {
+	lines := strings.Split(strings.TrimRight(cappedLines(s, max), "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = textsafe.InlineLabel(l, 300)
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 // cappedLines returns the first `max` lines of s, joined with newlines.

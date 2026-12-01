@@ -53,3 +53,31 @@ func TestRepoConfigSlugValidated(t *testing.T) {
 	assert.Equal(t, "acme-core", cfg.Workspace)
 	assert.Equal(t, "svc.api_v2", cfg.Project)
 }
+
+// TestRepoLocalCrossWorkspaceDepsAreOperatorOnly: a repository's own
+// cross_workspace_deps are ignored; the ones on its global-config entry apply,
+// and the one-time migration carries existing repo-local ones over.
+func TestRepoLocalCrossWorkspaceDepsAreOperatorOnly(t *testing.T) {
+	repo := t.TempDir()
+	yaml := "workspace: mine\ncross_workspace_deps:\n  - workspace: other\n    modules: [example.com/other]\n    mode: read-only\n"
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".gortex.yaml"), []byte(yaml), 0o644))
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(gp, []byte("repos:\n  - path: "+repo+"\n    name: r\n"), 0o644))
+	cm, err := NewConfigManager(gp)
+	require.NoError(t, err)
+	cm.LoadWorkspaceConfig("r", repo)
+	require.Empty(t, cm.GetRepoConfig("r").CrossWorkspaceDeps, "a repo cannot widen its own workspace reach")
+
+	marker := filepath.Join(t.TempDir(), "done")
+	pinned := PinSharedRepoLocalSlugs(cm.Global(), marker, nil)
+	require.Len(t, pinned, 1)
+	cm.LoadWorkspaceConfig("r", repo)
+	deps := cm.GetRepoConfig("r").CrossWorkspaceDeps
+	require.Len(t, deps, 1)
+	assert.Equal(t, "other", deps[0].Workspace)
+	// Nothing needed pinning twice, and a start with nothing to pin never rewrites the config.
+	before, _ := os.ReadFile(gp)
+	assert.Empty(t, PinSharedRepoLocalSlugs(cm.Global(), filepath.Join(t.TempDir(), "other-marker"), nil))
+	after, _ := os.ReadFile(gp)
+	assert.Equal(t, string(before), string(after))
+}

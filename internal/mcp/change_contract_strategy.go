@@ -77,21 +77,21 @@ func (s *Server) buildEditStrategy(ctx context.Context, p *prediction) *editStra
 	case params >= 5:
 		technique = "Introduce Parameter Object"
 		steps = []string{
-			fmt.Sprintf("Group the %d parameters of %s into a single options/request struct.", params, node.Name),
+			fmt.Sprintf("Group the %d parameters of %s into a single options/request struct.", params, instructionLabel(node.Name)),
 			"Add the struct type next to the function and migrate the body to read its fields.",
-			fmt.Sprintf("Use change_contract source=edit with the call-site rewrite to confirm no caller of %s breaks before applying.", node.Name),
+			fmt.Sprintf("Use change_contract source=edit with the call-site rewrite to confirm no caller of %s breaks before applying.", instructionLabel(node.Name)),
 		}
 	case lineCount >= 60 || callees >= 10:
 		technique = "Extract Method"
 		steps = []string{
-			fmt.Sprintf("Identify the %d-line body of %s and pull cohesive blocks into named helpers.", lineCount, node.Name),
+			fmt.Sprintf("Identify the %d-line body of %s and pull cohesive blocks into named helpers.", lineCount, instructionLabel(node.Name)),
 			"Keep the public signature stable so callers are unaffected.",
 			"Re-run change_contract after each extraction to confirm the blast radius stays bounded.",
 		}
 	case callers >= 10 && lineCount >= 30:
 		technique = "Extract Method"
 		steps = []string{
-			fmt.Sprintf("%s is %d lines and called from %d sites — extract the stable core into a helper to localise future edits.", node.Name, lineCount, callers),
+			fmt.Sprintf("%s is %d lines and called from %d sites — extract the stable core into a helper to localise future edits.", instructionLabel(node.Name), lineCount, callers),
 			"Keep the original as a thin wrapper so existing callers are untouched.",
 		}
 	default:
