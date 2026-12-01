@@ -68,7 +68,7 @@ func (w *walReclaimWriterCredit) admissionError(creditCtx, operationCtx, sqlCtx 
 // retain a short writer gap so queued writes cannot starve reset admission;
 // an uninterruptible call outliving its credit releases only our Go gate.
 // The checkpoint reservation and connection remain owned until the call ends.
-func (w *walReclaimWriterCredit) passive(ctx, operationCtx context.Context, db *sql.DB, credit time.Duration, leaseOverride bool) (walCheckpointResult, error) {
+func (w *walReclaimWriterCredit) passive(ctx, operationCtx context.Context, db *sql.DB, credit time.Duration, pinnedWriterAllowed bool) (walCheckpointResult, error) {
 	if !w.held {
 		return walCheckpointResult{}, ErrMaintenanceBusy
 	}
@@ -194,7 +194,7 @@ func (w *walReclaimWriterCredit) passive(ctx, operationCtx context.Context, db *
 		return result, w.admissionError(admissionCtx, operationCtx, opCtx, err)
 	}
 	w.since, w.held = time.Now(), true
-	if w.store.bulkConn != nil && !leaseOverride {
+	if w.store.bulkConn != nil && !pinnedWriterAllowed {
 		return result, errWALCheckpointDeferredBulk
 	}
 	snap, ok := readWALIndexSnapshot(w.store.dbPath)
@@ -204,7 +204,7 @@ func (w *walReclaimWriterCredit) passive(ctx, operationCtx context.Context, db *
 	if ok && snap.MxFrame != snap.NBackfill && w.readmitted && !w.tailCopyTried {
 		w.tailCopyTried = true
 		if limit, bounded := admissionCtx.Deadline(); bounded && time.Until(limit) > 0 {
-			result, err = w.passive(admissionCtx, operationCtx, db, time.Until(limit), leaseOverride)
+			result, err = w.passive(admissionCtx, operationCtx, db, time.Until(limit), pinnedWriterAllowed)
 			if err != nil && !errors.Is(err, errSQLiteCheckpointIncomplete) {
 				return result, err
 			}

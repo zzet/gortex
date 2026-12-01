@@ -262,7 +262,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	content, err := os.ReadFile(absPath)
+	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}
@@ -519,7 +519,7 @@ func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pending
 	var writes []committedSourceMutation
 	for _, abs := range order {
 		bucket := byFile[abs]
-		content, err := os.ReadFile(abs)
+		content, err := s.readFileWithinRepo(ctx, abs)
 		if err != nil {
 			return deleted, writes, fmt.Errorf("could not read %s: %v", abs, err)
 		}

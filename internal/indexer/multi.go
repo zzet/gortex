@@ -2902,6 +2902,16 @@ type preparedTrackRepo struct {
 	checkConfigured func(string, string) error
 }
 
+// configuredAllowsBroadRoot reports whether the global config already holds
+// an allow_broad_root opt-in for absPath.
+func (mi *MultiIndexer) configuredAllowsBroadRoot(absPath string) bool {
+	if mi.configMgr == nil {
+		return false
+	}
+	entry := mi.configMgr.Global().FindRepoByPath(absPath)
+	return entry != nil && entry.AllowBroadRoot
+}
+
 // prepareTrackRepo resolves the existing pre-index inputs and runs the existing
 // hook. It does not itself construct or register an Indexer; config loading and
 // the hook remain side effects, so this is not a pure preflight operation.
@@ -2935,8 +2945,13 @@ func (mi *MultiIndexer) prepareTrackRepoContext(ctx context.Context, entry confi
 		return nil, fmt.Errorf("path is not a directory: %s", absPath)
 	}
 
-	if reason, blocked := unsafeRootBlocked(absPath, entry.Force); blocked {
-		return nil, fmt.Errorf("%s; pass force to track it anyway", reason)
+	if reason, blocked := unsafeRootBlocked(absPath, false); blocked {
+		if !entry.Force && !entry.AllowBroadRoot && !mi.configuredAllowsBroadRoot(absPath) {
+			return nil, fmt.Errorf("%s; %s", reason, broadRootRemedy(absPath))
+		}
+		// Persist the opt-in with the entry: Force is transient, and warmup
+		// re-tracks from the saved config without it.
+		entry.AllowBroadRoot = true
 	}
 	entry, err = mi.resolveConfiguredTrackAnchor(ctx, entry, absPath, before)
 	if err != nil {
@@ -4305,14 +4320,14 @@ func (mi *MultiIndexer) readNodeSource(node *graph.Node) ([]byte, bool) {
 			return nil, false
 		}
 		rel = strings.TrimPrefix(rel, node.RepoPrefix+"/")
-		data, err := os.ReadFile(filepath.Join(meta.RootPath, rel))
+		data, err := readFileWithinRoot(meta.RootPath, filepath.Join(meta.RootPath, rel))
 		if err != nil {
 			return nil, false
 		}
 		return data, true
 	}
 	for _, m := range mi.AllMetadata() {
-		data, err := os.ReadFile(filepath.Join(m.RootPath, rel))
+		data, err := readFileWithinRoot(m.RootPath, filepath.Join(m.RootPath, rel))
 		if err == nil {
 			return data, true
 		}
@@ -4330,14 +4345,17 @@ func (mi *MultiIndexer) wrapperSourceReader() contracts.SourceReader {
 	cache := make(map[string][]byte)
 	miss := make(map[string]struct{})
 
-	readFile := func(absPath string) ([]byte, bool) {
+	// root is the repository the path was joined onto; a path whose real
+	// location has left it is not read. An empty root (the absolute-path
+	// test fallback below) confines nothing.
+	readFile := func(root, absPath string) ([]byte, bool) {
 		if b, ok := cache[absPath]; ok {
 			return b, true
 		}
 		if _, skipped := miss[absPath]; skipped {
 			return nil, false
 		}
-		b, err := os.ReadFile(absPath)
+		b, err := readFileWithinRoot(root, absPath)
 		if err != nil {
 			miss[absPath] = struct{}{}
 			return nil, false
@@ -4358,18 +4376,18 @@ func (mi *MultiIndexer) wrapperSourceReader() contracts.SourceReader {
 				return nil, false
 			}
 			rel := strings.TrimPrefix(n.FilePath, n.RepoPrefix+"/")
-			return readFile(filepath.Join(meta.RootPath, rel))
+			return readFile(meta.RootPath, filepath.Join(meta.RootPath, rel))
 		}
 		// Single-repo fallback: a node without a RepoPrefix carries its
 		// path relative to the sole indexer root. Try each known repo
 		// root since the single-repo path wraps through indexSingleRepo.
 		for _, meta := range mi.AllMetadata() {
-			if b, ok := readFile(filepath.Join(meta.RootPath, n.FilePath)); ok {
+			if b, ok := readFile(meta.RootPath, filepath.Join(meta.RootPath, n.FilePath)); ok {
 				return b, true
 			}
 		}
 		// Last resort: treat FilePath as already absolute (tests).
-		return readFile(n.FilePath)
+		return readFile("", n.FilePath)
 	}
 }
 

@@ -125,7 +125,13 @@ After upgrading, `gortex instructions switch full` (or your selected profile) re
 - `defer` (the default mode for `core`) — non-allowed tools are kept out of the cold `tools/list` but stay reachable through `tools_search`, which returns their schema inline and promotes them (firing `notifications/tools/list_changed`). The lean-but-complete surface: nothing is lost, the rare tool is one discovery call away.
 - `hide` (the default for `facade-v1` and the explicit `edit` / `nav` / `readonly` harness presets) — non-allowed tools are removed from `tools/list` **and** calls to them are hard-blocked. The locked-down surface; works identically on every client.
 
-Select a preset three ways (precedence: **env > flag > config > default**):
+Select a preset three ways (precedence: **env > flag > config > default**).
+A repository's own `.gortex.yaml` (including one in the directory the daemon
+starts in) may set `preset`, `mode` and `allow`, and may add `deny` entries,
+but your operator config (`~/.gortex/.gortex.yaml` or `--config`) keeps its
+`deny` entries, its pin over instruction profiles and client defaults, and —
+when it hard-blocks tools (`hide` mode or the `readonly` / `edit` / `nav` /
+`compact` presets) — its preset, mode and allow list:
 
 ```yaml
 # .gortex.yaml — config file
@@ -278,6 +284,15 @@ structured `error_code: prefix_collision`, `prefix`, `owner_path` and
 `owner_state` fields. Changing the options, configured ownership or live owner
 invalidates reuse, so choosing a different name can repair the request. Native
 file reads and edits remain available while a collision prevents graph access.
+
+From an agent session, `track_repository` and `workspace_admin(operation:"track")`
+accept only the root of a real git work tree, never your home directory or a
+filesystem root, and refuse `force`. Ancestors of home, hidden directories
+under home and system trees are refused too, except for the work tree that
+contains the session's own working directory. An agent-session refusal comes back before
+any indexing starts and names the `gortex track <path>` command an operator
+can run instead; see
+[Roots that cannot be tracked](multi-repo.md#roots-that-cannot-be-tracked).
 
 ## Request lifetime (why a call can never hang)
 
@@ -639,7 +654,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `verify_change` | Check proposed signature changes against all callers and interface implementors |
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
-| `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph |
+| `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 
 ## Code quality
 

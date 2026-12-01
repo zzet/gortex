@@ -40,6 +40,13 @@ type Target struct {
 	AbsPath   string
 	GraphPath string
 	Language  string
+
+	// Confine, when set, is called with AbsPath immediately before the
+	// file is read. A non-nil error skips the target and is reported in
+	// Result.Errors. The MCP layer uses it to refuse a file whose real
+	// location has left its repository (an indexed file later replaced by
+	// a link pointing outside), which the engine cannot judge on its own.
+	Confine func(absPath string) error
 }
 
 // SymbolLookup resolves the enclosing function/method/closure at a
@@ -129,17 +136,17 @@ type Match struct {
 // when Limit cut the response short — useful for the MCP layer to
 // decide whether to surface a "narrow your filter" hint.
 type Result struct {
-	Matches    []Match `json:"matches"`
-	Total      int     `json:"total"`
-	Truncated  bool    `json:"truncated,omitempty"`
-	FilesWalked int    `json:"files_walked"`
-	Errors     []string `json:"errors,omitempty"`
+	Matches     []Match  `json:"matches"`
+	Total       int      `json:"total"`
+	Truncated   bool     `json:"truncated,omitempty"`
+	FilesWalked int      `json:"files_walked"`
+	Errors      []string `json:"errors,omitempty"`
 }
 
 const (
-	defaultLimit         = 50
-	defaultMaxMatchText  = 200
-	defaultMaxFileSize   = 4 * 1024 * 1024
+	defaultLimit        = 50
+	defaultMaxMatchText = 200
+	defaultMaxFileSize  = 4 * 1024 * 1024
 )
 
 var errNoQuery = errors.New("astquery: pattern or detector is required")
@@ -338,6 +345,11 @@ func (p *plan) close() {
 }
 
 func (p *plan) runTarget(ctx context.Context, t Target, opts Options) ([]Match, error) {
+	if t.Confine != nil {
+		if err := t.Confine(t.AbsPath); err != nil {
+			return nil, err
+		}
+	}
 	src, err := readBoundedFile(t.AbsPath, defaultMaxFileSize)
 	if err != nil {
 		return nil, err

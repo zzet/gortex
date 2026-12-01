@@ -2,9 +2,6 @@ package mcp
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -71,19 +68,6 @@ func parseDurationArg(args map[string]any, key string) (time.Duration, error) {
 	return d, nil
 }
 
-// writeWikiFile is a thin wrapper around os.WriteFile that ensures
-// the parent directory exists. Used by the MCP handler when the
-// caller passes an output_path.
-func writeWikiFile(path string, body []byte) error {
-	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	return os.WriteFile(path, body, 0o644)
-}
-
 // docsHistoryProvider adapts the server's watcher into the
 // docs-package shape. Returns nil when no watcher is attached, in
 // which case the recent-changes section will be empty.
@@ -130,12 +114,5 @@ func (a *watcherHistoryAdapter) HistorySince(since time.Time) []docs.HistoryEven
 // against. The guard is skipped for the operator-driven CLI / control channel
 // (confineCallerPaths), which asks for the write in the user's own name.
 func (s *Server) guardGeneratedOutputPath(ctx context.Context, path string) error {
-	if path == "" || !s.confineCallerPaths(ctx) {
-		return nil
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("resolve output path %q: %w", path, err)
-	}
-	return s.guardSymlinkWithinRepo(ctx, abs)
+	return s.guardAgentOutputFile(ctx, path)
 }

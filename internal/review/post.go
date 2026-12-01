@@ -109,7 +109,7 @@ func PostFindings(ctx context.Context, repoDir string, target PostTarget, findin
 
 	comments := make([]forge.ReviewComment, 0, len(findings))
 	for _, f := range findings {
-		clean, hits := RedactSecrets(RenderCommentBody(f))
+		clean, hits := RedactSecretsInCode(RenderCommentBody(f))
 		if hits > 0 {
 			if opts.RefuseOnSecret {
 				// Drop the finding entirely rather than post a redacted body.

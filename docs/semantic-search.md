@@ -25,7 +25,7 @@ Selecting a different embedding model (`variant`, or `GORTEX_EMBEDDINGS_VARIANT`
 The `embedding:` block can sit in more than one place; precedence, highest first:
 
 1. **`--embeddings` / `--embeddings-url` / `--embeddings-model` flags** and the **`GORTEX_EMBEDDINGS*` env vars** — one-shot overrides. A URL forces the `api` provider; `GORTEX_EMBEDDINGS=0/1` toggles the vector channel; `GORTEX_EMBEDDINGS_VARIANT` pins a local model.
-2. **Repo-local `.gortex.yaml`** — the per-project `embedding:` block (loaded by viper, so `GORTEX_EMBEDDING_*` env keys also merge here).
+2. **Repo-local `.gortex.yaml`** — the per-project `embedding:` block (loaded by viper, so `GORTEX_EMBEDDING_*` env keys also merge here). Its `provider`, `api_url` and `api_model` are ignored unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1`, so a cloned repository cannot send your source to an endpoint it picks; `GORTEX_EMBEDDING_*` still apply.
 3. **Global `~/.gortex/config.yaml`** — a user-level `embedding:` block layered *under* the repo-local one: every field the repo leaves unset inherits the global value (the tri-state `enabled:` too), so one block can serve every repo. An unrecognised top-level key in this file is ignored with a startup warning (`contains keys gortex does not recognize`) rather than silently dropped — the usual cause of an `embedding:` block that "does nothing" is placing it under the wrong key here.
 
 | Provider | Quality | Offline | Native deps | Notes |
