@@ -3,7 +3,6 @@ package indexer
 import (
 	"bytes"
 	"context"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -128,7 +127,7 @@ func editDeltaReadSource(req BuildRequest, rel string) ([]byte, bool) {
 		return nil, false
 	}
 	abs := filepath.Join(req.RootPath, filepath.FromSlash(rel))
-	src, err := os.ReadFile(abs)
+	src, err := readFileWithinRoot(req.RootPath, abs)
 	if req.contentProof.active() {
 		sum := ""
 		if err == nil {

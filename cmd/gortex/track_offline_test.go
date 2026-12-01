@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 // TestTrack_OfflineSucceeds asserts the offline-safe guarantee: with
@@ -78,5 +81,33 @@ func TestTrack_OfflineIdempotent(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("a repo must appear exactly once after a double track, got %d", count)
+	}
+}
+
+// A broad root (here an ancestor of HOME) is refused before anything is
+// written to the config, and the error names the --force remedy. Without the
+// local check the entry was persisted and then refused by the daemon on every
+// start.
+func TestTrack_OfflineRefusesBroadRootWithoutForce(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "users")
+	home := filepath.Join(parent, "me")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testenv.SandboxAt(t, home)
+	t.Setenv("GORTEX_AUTOSTART", "off")
+	t.Setenv("GORTEX_DAEMON_SOCKET", filepath.Join(t.TempDir(), "nonexistent.sock"))
+	trackName = ""
+	trackAsWorktree = false
+
+	cmd := &cobra.Command{}
+	cmd.SetErr(&bytes.Buffer{})
+	err := runTrack(cmd, []string{parent})
+	if err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("tracking a home ancestor must be refused with the --force remedy, got %v", err)
+	}
+	gc, _ := config.LoadGlobal()
+	if gc.FindRepoByPath(parent) != nil {
+		t.Fatalf("a refused broad root must not be written to the config; repos=%v", gc.Repos)
 	}
 }

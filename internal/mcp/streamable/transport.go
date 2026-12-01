@@ -106,13 +106,6 @@ type Config struct {
 	// leave it off and keep routing here.
 	DispatcherRoutesTools bool
 
-	// AllowedOrigins, when non-empty, restricts which Origin
-	// header values the transport accepts on POST. Defends against
-	// DNS-rebinding attacks the spec calls out. An empty list
-	// disables the check (the standalone server defaults to
-	// localhost-only binding, which provides equivalent protection).
-	AllowedOrigins []string
-
 	// ProtocolVersion is the version advertised in
 	// `Mcp-Protocol-Version` when the client did not pin one. Empty
 	// falls back to DefaultProtocolVersion.
@@ -159,7 +152,6 @@ type Transport struct {
 	logger                *zap.Logger
 	router                *daemon.Router
 	dispatcherRoutesTools bool
-	allowedOrigins        map[string]struct{}
 	protocolVersion       string
 	maxRequestBytes       int64
 	sessionTTL            time.Duration
@@ -198,21 +190,12 @@ func New(cfg Config) *Transport {
 	if maxBytes <= 0 {
 		maxBytes = 4 << 20
 	}
-	allowed := make(map[string]struct{}, len(cfg.AllowedOrigins))
-	for _, o := range cfg.AllowedOrigins {
-		o = strings.TrimSpace(o)
-		if o == "" {
-			continue
-		}
-		allowed[strings.ToLower(o)] = struct{}{}
-	}
 	return &Transport{
 		dispatcher:            cfg.Dispatcher,
 		store:                 store,
 		logger:                logger,
 		router:                cfg.Router,
 		dispatcherRoutesTools: cfg.DispatcherRoutesTools,
-		allowedOrigins:        allowed,
 		protocolVersion:       version,
 		maxRequestBytes:       maxBytes,
 		sessionTTL:            sessionTTL,
@@ -248,22 +231,6 @@ func (t *Transport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "POST, GET, DELETE, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
-}
-
-// originAllowed enforces the Origin allowlist when one is configured.
-// Same-origin requests typically omit Origin entirely; a missing
-// header is therefore treated as allowed. When AllowedOrigins is
-// empty (the default for localhost binds) the check is skipped.
-func (t *Transport) originAllowed(r *http.Request) bool {
-	if len(t.allowedOrigins) == 0 {
-		return true
-	}
-	origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
-	if origin == "" {
-		return true
-	}
-	_, ok := t.allowedOrigins[origin]
-	return ok
 }
 
 // injectSessionTTLMeta stamps the session idle TTL into an initialize
@@ -323,11 +290,6 @@ func (t *Transport) injectSessionTTLMeta(reply []byte) []byte {
 // serializes the replies back as either a single JSON object or a
 // JSON array, matching the JSON-RPC 2.0 batch convention.
 func (t *Transport) handlePost(w http.ResponseWriter, r *http.Request) {
-	if !t.originAllowed(r) {
-		writeJSONRPCError(w, http.StatusForbidden, nil, -32600,
-			"origin not allowed")
-		return
-	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, t.maxRequestBytes))
 	if err != nil {
 		writeJSONRPCError(w, http.StatusBadRequest, nil, -32700,
@@ -641,10 +603,6 @@ func (t *Transport) tryRouteToolCall(r *http.Request, state SessionState, frame 
 // requests) to the client without waiting for the next POST. The
 // stream is bound to the session ID supplied in the header.
 func (t *Transport) handleGet(w http.ResponseWriter, r *http.Request) {
-	if !t.originAllowed(r) {
-		http.Error(w, "origin not allowed", http.StatusForbidden)
-		return
-	}
 	sid := strings.TrimSpace(r.Header.Get(HeaderSessionID))
 	if sid == "" {
 		http.Error(w, "missing Mcp-Session-Id", http.StatusBadRequest)
@@ -697,10 +655,6 @@ func (t *Transport) handleGet(w http.ResponseWriter, r *http.Request) {
 // one. The transport also tears down any in-flight SSE stream so the
 // client's GET unblocks immediately.
 func (t *Transport) handleDelete(w http.ResponseWriter, r *http.Request) {
-	if !t.originAllowed(r) {
-		http.Error(w, "origin not allowed", http.StatusForbidden)
-		return
-	}
 	sid := strings.TrimSpace(r.Header.Get(HeaderSessionID))
 	if sid != "" {
 		t.store.Delete(sid)

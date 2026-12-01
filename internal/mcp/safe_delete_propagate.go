@@ -242,7 +242,7 @@ func (s *Server) applyRemoveLinePatchesHeld(ctx context.Context, plan []callerPa
 // untouched and they are refused as parse_errors. Nothing is written when
 // every patch is refused.
 func (s *Server) removePlannedLines(ctx context.Context, abs string, patches []callerPatch) (applied, failed []callerPatch, committed *mutationCommitRecord, err error) {
-	content, err := os.ReadFile(abs)
+	content, err := s.readFileWithinRepo(ctx, abs)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("read %s: %w", abs, err)
 	}

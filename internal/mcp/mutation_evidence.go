@@ -69,7 +69,7 @@ func parsePhysicalEvidenceRequest(req mcp.CallToolRequest) (bool, error) {
 //
 // Runs before the write, so a refusal never leaves a mutated file behind.
 func (s *Server) guardMutationEvidenceIntent(language, relPath string, before []byte) error {
-	if _, wouldRedact := s.maybeRedactConfigLeaf(language, relPath, false, string(before)); wouldRedact {
+	if s.configLeafWouldRedact(language, relPath, string(before)) {
 		return errors.New(errEvidenceSecretIntent)
 	}
 	return nil

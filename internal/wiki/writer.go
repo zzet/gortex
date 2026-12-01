@@ -26,6 +26,7 @@ type FileResult struct {
 type Writer struct {
 	root  string
 	files map[string][]byte // relative path → contents
+	guard func(absPath string) error
 }
 
 // NewWriter creates a writer rooted at outputDir. The root directory
@@ -35,6 +36,12 @@ func NewWriter(outputDir string) *Writer {
 		root:  outputDir,
 		files: make(map[string][]byte),
 	}
+}
+
+// SetGuard installs a check run on every absolute path before Flush writes
+// it; an error aborts the flush with that file unwritten.
+func (w *Writer) SetGuard(guard func(absPath string) error) {
+	w.guard = guard
 }
 
 // Write queues a file. Path is interpreted relative to the writer's
@@ -65,6 +72,11 @@ func (w *Writer) Flush() ([]FileResult, error) {
 	for _, rel := range paths {
 		body := w.files[rel]
 		abs := filepath.Join(w.root, filepath.FromSlash(rel))
+		if w.guard != nil {
+			if err := w.guard(abs); err != nil {
+				return nil, err
+			}
+		}
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir %q: %w", filepath.Dir(abs), err)
 		}
@@ -77,7 +89,7 @@ func (w *Writer) Flush() ([]FileResult, error) {
 			})
 			continue
 		}
-		if err := os.WriteFile(abs, body, 0o644); err != nil {
+		if err := replaceFile(abs, body); err != nil {
 			return nil, fmt.Errorf("write %q: %w", abs, err)
 		}
 		out = append(out, FileResult{
@@ -95,6 +107,35 @@ func (w *Writer) Files() map[string][]byte {
 	out := make(map[string][]byte, len(w.files))
 	maps.Copy(out, w.files)
 	return out
+}
+
+// replaceFile writes body to a temporary file beside path and renames it over
+// path, so a symlink at path is replaced rather than written through.
+func replaceFile(path string, body []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".gortex-wiki-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return nil
 }
 
 func hashHex(b []byte) string {
