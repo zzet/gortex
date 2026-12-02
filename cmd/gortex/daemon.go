@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"sort"
@@ -55,6 +56,7 @@ var (
 	daemonStatusWatch           bool
 	daemonStatusInterval        time.Duration
 	daemonHTTPAddr              string
+	daemonWebDir                string
 	daemonHTTPAuthToken         string
 	daemonHTTPAllowedOrigins    []string
 	daemonHTTPAllowedHosts      []string
@@ -160,6 +162,8 @@ func init() {
 		"embedding model for --embeddings-url (default: auto-detect — text-embedding-3-small for OpenAI, nomic-embed-text for Ollama)")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAddr, "http-addr", "",
 		"also expose /mcp and /v1 on this TCP address (e.g. 127.0.0.1:7411); non-empty overrides $GORTEX_DAEMON_HTTP_ADDR and daemon.http_addr config; unset in all three disables HTTP")
+	daemonStartCmd.Flags().StringVar(&daemonWebDir, "web-dir", "",
+		"serve a trusted static web UI export on a tokenless loopback HTTP listener (requires --http-addr, env, or config)")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAuthToken, "http-auth-token", "",
 		"bearer token required on every Streamable HTTP request; prefer $GORTEX_DAEMON_HTTP_TOKEN, since a flag value is visible to other local users in the process list (empty allows unauthenticated localhost binds)")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedOrigins, "http-allowed-origin", nil,
@@ -309,6 +313,19 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	srv.EnableStartupMetadata()
 	httpAddr := resolveDaemonHTTPAddr(daemonHTTPAddr, os.Getenv("GORTEX_DAEMON_HTTP_ADDR"), gc)
 	var httpHandoff *migrationHTTPHandler
+	var web *daemonWebUI
+	if daemonWebDir != "" {
+		token := daemonHTTPAuthToken
+		if token == "" {
+			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
+		}
+		web, err = openDaemonWebUI(daemonWebDir, httpAddr, token)
+		if err != nil {
+			startupReporter.Fail(err)
+			return err
+		}
+		defer web.root.Close()
+	}
 	if httpAddr != "" {
 		token := daemonHTTPAuthToken
 		if token == "" {
@@ -648,7 +665,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		v1.SetConversationDir(conversationlog.DirFromEnv())
 		v1.SetConversationGuard(tokenlessAllowedHosts(daemonExtraHosts()), tokenFn)
 
-		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin))
+		var webHandler http.Handler
+		if web != nil {
+			webHandler = web
+		}
+		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin, webHandler))
 		logger.Info("daemon: HTTP surface configured (/mcp + /v1)",
 			zap.String("addr", httpAddr),
 			zap.Bool("authenticated", token != ""),

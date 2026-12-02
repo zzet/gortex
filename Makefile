@@ -1,3 +1,26 @@
+PROJECT_NAME := gortex
+PROJECT_PATHS := $(shell PROJECT=$(PROJECT_NAME) bash scripts/project-tmp.sh init)
+ifneq ($(.SHELLSTATUS),0)
+$(error Invalid project temporary root)
+endif
+$(foreach pair,$(PROJECT_PATHS),$(eval $(pair)))
+export PROJECT_TMP_ROOT
+export TMPDIR := $(TEST_ROOT)
+export TMP := $(TEST_ROOT)
+export TEMP := $(TEST_ROOT)
+export GOCACHE := $(CACHE_ROOT)/go-build
+export GOMODCACHE := $(CACHE_ROOT)/go-mod
+export GOPATH := $(CACHE_ROOT)/go-path
+LOCAL_GO := /workspace/apps/gortex/toolchains/go1.27.3/bin/go
+GO ?= $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
+ifneq ($(wildcard $(LOCAL_GO)),)
+export GOROOT := /workspace/apps/gortex/toolchains/go1.27.3
+export GOTOOLCHAIN := local
+export PATH := /workspace/apps/gortex/toolchains/go1.27.3/bin:$(PATH)
+else
+export GOTOOLCHAIN := auto
+endif
+
 BINARY    := gortex
 
 # Disable strict aliasing in tree-sitter C/C++ dependencies (see #821).
@@ -308,3 +331,21 @@ eval-compare:
 
 eval-tools:
 	$(EVAL_ANALYZE) tool-usage results/
+
+.PHONY: local-release-build local-profile
+local-release-build:
+	$(GO) build -trimpath -tags netgo,osusergo,static_link -ldflags '-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)' -o $(BUILD_ROOT)/gortex ./cmd/gortex/
+local-profile:
+	$(GO) test -trimpath $(PROFILE_ARGS) $(PROFILE_PACKAGE)
+
+# Fork release binaries have no runtime C/C++ dependencies. Use the matching
+# native or cross compiler and run the same ELF gate as the upstream release.
+LINUX_ARCH ?= amd64
+LINUX_CC ?= $(if $(filter arm64,$(LINUX_ARCH)),aarch64-linux-gnu-gcc,gcc)
+LINUX_CXX ?= $(if $(filter arm64,$(LINUX_ARCH)),aarch64-linux-gnu-g++,g++)
+.PHONY: fork-linux-release
+fork-linux-release:
+	@case '$(LINUX_ARCH)' in amd64|arm64) ;; *) echo 'LINUX_ARCH must be amd64 or arm64' >&2; exit 1 ;; esac
+	mkdir -p "$(BUILD_ROOT)/linux-$(LINUX_ARCH)"
+	CGO_ENABLED=1 GOOS=linux GOARCH=$(LINUX_ARCH) CC=$(LINUX_CC) CXX=$(LINUX_CXX) $(GO) build -trimpath -tags netgo,osusergo,static_link -ldflags '$(LDFLAGS) -linkmode external -extldflags "-static"' -o "$(BUILD_ROOT)/linux-$(LINUX_ARCH)/gortex" ./cmd/gortex/
+	sh scripts/verify-static-elf.sh "$(BUILD_ROOT)/linux-$(LINUX_ARCH)/gortex"
