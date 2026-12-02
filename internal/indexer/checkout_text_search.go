@@ -141,22 +141,22 @@ func (c *CheckoutCoordinator) routeDescribesTheWorkingCopy(ctx context.Context) 
 // patched path by path. Every other key change is a patch.
 const (
 	// textRebuildFirstUse: the coordinator has no searcher yet.
-	textRebuildFirstUse = "first_use"
+	textRebuildFirstUse = viewmetrics.CheckoutRebuildFirstUse
 	// textRebuildNoRoute: the checkout has no route, or its route names no
 	// working-tree layer, so there is no manifest to diff against.
 	textRebuildNoRoute = "no_route"
 	// textRebuildCommitMoved: the route's commit generation changed and the
 	// two committed and dirty layers cannot prove a common patch basis.
-	textRebuildCommitMoved = "commit_moved"
+	textRebuildCommitMoved = viewmetrics.CheckoutRebuildCommitMoved
 	// textRebuildCommitMovedLarge: the proved patch can touch too much of
 	// the checkout to favor reusing the searcher.
-	textRebuildCommitMovedLarge = "commit_moved_large"
+	textRebuildCommitMovedLarge = viewmetrics.CheckoutRebuildCommitMovedLarge
 	// textRebuildCommitMovedAlias: some postings may depend on the target of
 	// an admitted alias, whose bytes can move without changing the alias path.
-	textRebuildCommitMovedAlias = "commit_moved_alias"
+	textRebuildCommitMovedAlias = viewmetrics.CheckoutRebuildCommitMovedAlias
 	// textRebuildNoManifest: the routed working-tree chain, or the one the
 	// searcher was built over, has no resolvable input manifest.
-	textRebuildNoManifest = "no_manifest"
+	textRebuildNoManifest = viewmetrics.CheckoutRebuildNoManifest
 )
 
 // Small moves always qualify when their possible changed-path set is proved.
@@ -403,6 +403,7 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 	if reason != "" {
 		c.textIndex = rebuilt
 		viewmetrics.Count(viewmetrics.CheckoutSearcherBuiltTotal)
+		viewmetrics.Count(viewmetrics.CheckoutSearcherRebuildTotal, reason)
 		state.stats.Rebuilds[reason]++
 		state.stats.Last, state.stats.LastPaths = reason, len(rebuildPaths)
 	} else {
