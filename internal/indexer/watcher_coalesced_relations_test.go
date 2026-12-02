@@ -466,6 +466,103 @@ func TestOverlappingWatcherOwnersHandOffParkedToolPoints(t *testing.T) {
 	}
 }
 
+func TestBusyIndexFileParksToolPointsBeforeCohortAdmission(t *testing.T) {
+	root, idx, watcher := inertMutationSetWatcher(t, "direct.go", "package main\nfunc Target() {}\n")
+	direct := filepath.Join(root, "direct.go")
+	writeTestFile(t, direct, "package main\nfunc Target() {}\nfunc Direct() { Target() }\n")
+	entered, release := make(chan struct{}), make(chan struct{})
+	finishDirect := sync.OnceFunc(func() { close(release) })
+	directDone := make(chan struct{})
+	var directErr error
+	t.Cleanup(func() {
+		finishDirect()
+		<-directDone
+		require.NoError(t, watcher.Stop())
+	})
+	var mu sync.Mutex
+	var frontiers [][]string
+	idx.incrementalCatchupHook = func(kind string, files []string) {
+		if kind != "resolve" {
+			return
+		}
+		mu.Lock()
+		frontiers = append(frontiers, append([]string(nil), files...))
+		first := len(frontiers) == 1
+		mu.Unlock()
+		if first {
+			close(entered)
+			<-release
+		}
+	}
+	go func() {
+		defer close(directDone)
+		directErr = idx.IndexFile(direct)
+	}()
+	select {
+	case <-entered:
+	case <-directDone:
+		t.Fatalf("IndexFile returned before its resolver was held: %v", directErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("IndexFile did not reach its lane-held resolver")
+	}
+	status := idx.repositoryMutations().laneStatus("", time.Now())
+	require.NotNil(t, status.Holder)
+	require.Equal(t, string(OutputEntryIndexFile), status.Holder.Kind)
+
+	tickets := make([]*MutationTicket, 0, 2)
+	for _, name := range []string{"follower1.go", "follower2.go"} {
+		path := filepath.Join(root, name)
+		writeTestFile(t, path, "package main\nfunc Follower() { Target() }\n")
+		ticket, err := watcher.EnqueueToolMutation(t.Context(), path)
+		require.NoError(t, err)
+		require.NotNil(t, ticket)
+		tickets = append(tickets, ticket)
+	}
+	slots := watcher.mutationSlots()
+	require.Eventually(t, func() bool {
+		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
+		if len(slots) != 0 || watcher.readyToolPoints.Len() != len(tickets) {
+			return false
+		}
+		for _, ticket := range tickets {
+			if ready := watcher.readyToolPoints.byPath[ticket.Path]; ready == nil || ready.generation != ticket.Generation {
+				return false
+			}
+		}
+		return true
+	}, time.Second, time.Millisecond, "both tool timers must park before cohort admission behind the real IndexFile holder")
+	for _, ticket := range tickets {
+		select {
+		case result := <-ticket.Done:
+			t.Fatalf("tool ticket finished inside the held direct patch: %+v", result)
+		default:
+		}
+	}
+	finishDirect()
+	select {
+	case <-directDone:
+		require.NoError(t, directErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("IndexFile did not release its lane")
+	}
+	for _, ticket := range tickets {
+		result := awaitMutationSetTicket(t, ticket)
+		require.NoError(t, result.Err)
+		require.True(t, result.Reindexed)
+		require.Equal(t, ticket.Generation, result.RequestedGeneration)
+		require.Equal(t, ticket.Generation, result.AppliedGeneration)
+		id := filepath.Base(ticket.Path) + "::Follower"
+		require.NotNil(t, idx.graph.GetNode(id))
+		edges := idx.graph.GetOutEdges(id)
+		require.Len(t, edges, 1)
+		require.Equal(t, "direct.go::Target", edges[0].To)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, [][]string{{"direct.go"}, {"follower1.go", "follower2.go"}}, frontiers)
+}
+
 func TestToolPointBatchFallbackRepairsRelationsAfterBatchFailure(t *testing.T) {
 	root, idx, watcher := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
 	watcher.config.DebounceMs = int(time.Hour / time.Millisecond)

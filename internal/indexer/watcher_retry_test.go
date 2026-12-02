@@ -78,6 +78,42 @@ func TestMutationRetrySurvivesCallerCancellation(t *testing.T) {
 	}
 }
 
+func TestDirectToolDrainDeadlineRetriesOriginalGeneration(t *testing.T) {
+	w := newMutationRetryTestWatcher(t)
+	w.config.DebounceMs = int(time.Hour / time.Millisecond)
+	retryAttempt := make(chan int, 1)
+	w.mutationRetryDelayFn = func(attempt int) time.Duration {
+		retryAttempt <- attempt
+		return time.Millisecond
+	}
+	w.pointMutationPatch = func(string, ChangeKind, uint64) error { return nil }
+	ticket := w.scheduleFileMutation("retry.go", ChangeModified)
+	w.mu.Lock()
+	if !w.pending[ticket.Path].Stop() {
+		w.mu.Unlock()
+		t.Fatal("original timer expired before the test parked it")
+	}
+	w.asyncWork.Done()
+	delete(w.pending, ticket.Path)
+	w.readyToolPoints.add(pointTimerWork{path: ticket.Path, kind: ChangeModified, generation: ticket.Generation})
+	w.drainingToolPoints = true
+	w.mu.Unlock()
+
+	w.waitForDirectToolPointDrain(make(chan struct{}), 0)
+	select {
+	case attempt := <-retryAttempt:
+		if attempt != 1 {
+			t.Fatalf("retry attempt = %d, want 1", attempt)
+		}
+	default:
+		t.Fatal("a stuck direct owner did not rearm the original generation")
+	}
+	result := awaitMutationRetryResult(t, ticket)
+	if result.Err != nil || result.AppliedGeneration != ticket.Generation || result.RequestedGeneration != ticket.Generation {
+		t.Fatalf("retry result = %+v, want successful original generation %d", result, ticket.Generation)
+	}
+}
+
 func TestMutationRetryPermanentErrorIsTerminal(t *testing.T) {
 	w := newMutationRetryTestWatcher(t)
 	permanent := errors.New("parse failed")

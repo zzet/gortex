@@ -73,21 +73,32 @@ func (q *readyToolPointQueue) remove(path string) {
 	}
 }
 
-// runPointTimer parks ready tool edits behind an active watcher callback. The
-// owner keeps its existing lifetime token through the handoff so parked paths
-// take no mutation slot and Stop can join the eventual drain.
+// runPointTimer parks ready tool edits behind a watcher callback or an occupied
+// repository lane. The callback that drains keeps its existing lifetime token
+// so parked paths take no mutation slot and Stop can join the drain.
 func (w *Watcher) runPointTimer(work pointTimerWork) {
 	w.mu.Lock()
 	tool := !w.stopping && work.retry == 0 && w.pendingGeneration[work.path] == work.generation &&
 		w.mutationWaiters[work.path][work.generation].tool && !dependencyManifestPath(filepath.ToSlash(work.path))
-	if tool && (w.pointDrainOwners > 0 || w.drainingToolPoints) {
+	owned := w.pointDrainOwners > 0 || w.drainingToolPoints
+	var released <-chan struct{}
+	if tool && !owned {
+		released = w.indexer.attachedRepositoryMutationCoordinator().laneReleasedIfBusy()
+	}
+	if tool && (owned || released != nil) {
 		observation := work.observation
 		work.observation = nil // a shared executor cannot inherit a point callback's timing
 		w.readyToolPoints.add(work)
+		if released != nil {
+			w.drainingToolPoints = true
+		}
 		w.mu.Unlock()
 		if observation != nil && observation.background != nil {
 			observation.background.invalidate("coalesced_tool_point")
 			observation.background.publishUnavailable()
+		}
+		if released != nil {
+			w.waitForDirectToolPointDrain(released, mutationLaneTimeout)
 		}
 		return
 	}
@@ -109,10 +120,39 @@ func (w *Watcher) finishPointDrainOwner() {
 	// finishes so overlapping callbacks cannot keep ready edits parked.
 	ready := w.takeReadyToolPointsLocked()
 	w.mu.Unlock()
+	w.drainReadyToolPoints(ready, false)
+}
+
+func (w *Watcher) waitForDirectToolPointDrain(released <-chan struct{}, timeout time.Duration) {
+	deadline := time.NewTimer(timeout)
+	retry := false
+	select {
+	case <-released:
+		// A release is an opportunity to enter normal admission. Another
+		// waiting lane user can already have received the token.
+	case <-deadline.C:
+		retry = true
+	case <-w.done:
+	}
+	deadline.Stop()
+	w.mu.Lock()
+	ready := w.takeReadyToolPointsLocked()
+	w.mu.Unlock()
+	w.drainReadyToolPoints(ready, retry)
+}
+
+func (w *Watcher) drainReadyToolPoints(ready []pointTimerWork, retry bool) {
 	for len(ready) > 0 {
-		if len(ready) == 1 {
+		switch {
+		case retry:
+			// The parked wait timed out before reading source. Retain the
+			// current generations and use the normal per-path backoff.
+			for _, work := range ready {
+				w.schedulePointMutationRetry(work.path, work.kind, work.generation, work.retry+1)
+			}
+		case len(ready) == 1:
 			w.runPointTimerWork(ready[0])
-		} else {
+		default:
 			w.runToolPointBatch(ready)
 		}
 		w.mu.Lock()
