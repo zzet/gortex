@@ -1,6 +1,10 @@
 package gitcmd
 
-import "context"
+import (
+	"context"
+
+	"github.com/zzet/gortex/internal/pathkey"
+)
 
 // Class distinguishes foreground Git calls from background work.
 type Class string
@@ -21,6 +25,9 @@ func WithClass(ctx context.Context, class Class) context.Context {
 
 // ClassFromContext returns the Git admission class, defaulting to Background.
 func ClassFromContext(ctx context.Context) Class {
+	if ctx == nil {
+		return Background
+	}
 	if class, _ := ctx.Value(classKey{}).(Class); class == Interactive {
 		return Interactive
 	}
@@ -37,5 +44,8 @@ func checkoutFromContext(ctx context.Context, dir string) string {
 	if checkout, _ := ctx.Value(checkoutKey{}).(string); checkout != "" {
 		return checkout
 	}
-	return dir
+	if dir == "" {
+		return ""
+	}
+	return pathkey.IdentityKey(dir)
 }

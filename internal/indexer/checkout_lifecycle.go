@@ -22,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/excludes"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -2473,6 +2474,7 @@ func (l *CheckoutLifecycle) finishCheckoutActivation(checkoutID string) {
 // pass through it would only re-derive the same dormant verdict.
 func (l *CheckoutLifecycle) activateCheckout(ctx context.Context, checkoutID string) {
 	defer l.finishCheckoutActivation(checkoutID)
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
 	if l.startCheckoutCoordinator(ctx, checkoutID) {
 		l.prioritizeCheckout(checkoutID)
 	}
@@ -2637,6 +2639,9 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 	}
 	l.stopAwaitingPrimary(primaryGraphID, checkout.CheckoutID)
 	l.clearCoordinatorStartFailure(checkout.CheckoutID)
+	if gitcmd.ClassFromContext(ctx) == gitcmd.Interactive {
+		coordinator.selectionGitDemand.Store(true)
+	}
 	coordinator.Signal("checkout registered")
 }
 

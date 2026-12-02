@@ -5,10 +5,10 @@
 // limiter caps the number of concurrent git subprocesses so
 // the rest of the indexer keeps making progress.
 //
-// The limiter is process-wide on purpose: it bounds the total git
-// concurrency across every caller (churn, blame, releases, the index
-// poller and git watcher), not per-package. Callers acquire a slot
-// before spawning and release it when the subprocess exits.
+// The limiter is process-wide. A finite operation holds a slot from policy
+// preparation through exit. Its hardening lookups use that slot one at a
+// time. An owned, long-lived stream holds a slot only through startup
+// because its pool is responsible for closing it.
 //
 // Every invocation carries the repository-config hardening in harden.go:
 // git run inside a checkout Gortex did not create must not execute a
@@ -30,8 +30,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-
-	"github.com/zzet/gortex/internal/platform"
 )
 
 var gitSlots = gitLimiter{limit: int(defaultConcurrency())}
@@ -79,6 +77,12 @@ func Run(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return run(ctx, dir, nil, nil, args...)
 }
 
+// RunEnv is Run with the given base environment. Git hardening is applied
+// on top of it.
+func RunEnv(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	return run(ctx, dir, env, nil, args...)
+}
+
 // RunIndexRefresh has Run's limiter, environment and output contract. On Unix,
 // cancellation first lets Git remove its own index lock before bounded force
 // termination. Windows retains the existing CommandContext termination policy.
@@ -98,27 +102,28 @@ func run(ctx context.Context, dir string, env []string, configure func(*exec.Cmd
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := gitSlots.acquire(ctx, dir); err != nil {
-		// ctx cancelled while (or before) waiting for a slot — no
-		// subprocess was spawned.
+	if err := acquireProcess(ctx, dir); err != nil {
 		return nil, err
 	}
 	defer gitSlots.release()
 
-	full, err := hardenArgs(ctx, dir, args)
+	cmd, err := preparedCommand(ctx, dir, env, args, true)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = Env(env)
-	platform.ConfigureBackgroundCommand(cmd)
 	if configure != nil {
 		configure(cmd)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runWithSlot(ctx, cmd); err != nil {
+		if ctxErr := ctx.Err(); cmd.Process == nil && ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, ctxErr
+		}
 		name := "git"
 		if len(args) > 0 {
 			name = args[0]

@@ -236,7 +236,7 @@ func mayDescendIntoSubmodules(args []string, sub int) bool {
 
 // hardenArgs returns the argv after "git": -C dir, the overrides, and args
 // with diff-render flags inserted after the subcommand.
-func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error) {
+func hardenArgs(ctx context.Context, dir string, args []string, slotHeld bool) ([]string, error) {
 	sub := subcommandIndex(args)
 	name := ""
 	if sub >= 0 {
@@ -248,6 +248,9 @@ func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error
 	}
 	full = append(full, staticConfig(name)...)
 	if !readsNoWorktreeContent(args, sub) {
+		if slotHeld {
+			ctx = context.WithValue(ctx, hardeningSlotKey{}, make(chan struct{}, 1))
+		}
 		drivers, err := driverOverrides(ctx, dir, mayDescendIntoSubmodules(args, sub))
 		if err != nil {
 			return nil, err
@@ -264,9 +267,9 @@ func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error
 
 // Command returns `git [-C dir] args...` with the repository-config
 // hardening applied, for callers that need the *exec.Cmd itself (a
-// long-lived pipe, a custom stdin). It does not take a slot in the global
-// limiter. A nil ctx means context.Background(); the child is bound to ctx
-// as exec.CommandContext binds it.
+// long-lived pipe, a custom stdin). Its hardening lookups use the usual
+// limiter. Execute a finite command with RunCommand or start a caller-owned
+// stream with StartOwned. A nil ctx means context.Background().
 func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	return CommandEnv(ctx, dir, nil, args...)
 }
@@ -274,10 +277,14 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 // CommandEnv is Command with an explicit base environment (nil means the
 // process environment). The hardening variables are applied on top of it.
 func CommandEnv(ctx context.Context, dir string, env []string, args ...string) (*exec.Cmd, error) {
+	return preparedCommand(ctx, dir, env, args, false)
+}
+
+func preparedCommand(ctx context.Context, dir string, env []string, args []string, slotHeld bool) (*exec.Cmd, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	full, err := hardenArgs(ctx, dir, args)
+	full, err := hardenArgs(ctx, dir, args, slotHeld)
 	if err != nil {
 		return nil, err
 	}
@@ -610,7 +617,7 @@ func gitlinksFor(ctx context.Context, r repoRef) (gitlinkSet, error) {
 			links, ok = readIndexGitlinks(index, hashSize)
 		}
 		if !ok {
-			listed, err := runConfig(ctx, append(append(repoRef{dir: top, submodule: r.submodule}.prefix(), staticConfig("ls-files")...), "ls-files", "--stage", "-z"))
+			listed, err := runConfig(ctx, r.dir, append(append(repoRef{dir: top, submodule: r.submodule}.prefix(), staticConfig("ls-files")...), "ls-files", "--stage", "-z"))
 			if err != nil {
 				return gitlinkSet{}, nil, 0, err
 			}
@@ -647,7 +654,7 @@ func singlePath(out []byte) (string, bool) {
 // same way), for a submodule git would look inside, it is.
 func locateIndex(ctx context.Context, r repoRef) (top, index string, hashSize int, err error) {
 	base := append(r.prefix(), staticConfig("rev-parse")...)
-	out, err := runConfig(ctx, append(base, "rev-parse", "--show-toplevel"))
+	out, err := runConfig(ctx, r.dir, append(base, "rev-parse", "--show-toplevel"))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", "", 0, ctxErr
@@ -663,7 +670,7 @@ func locateIndex(ctx context.Context, r repoRef) (top, index string, hashSize in
 	}
 	// The object format is a fixed token, printed first, so everything
 	// after its line is the index path.
-	if out, err = runConfig(ctx, append(base, "rev-parse", "--show-object-format", "--git-path", "index")); err == nil {
+	if out, err = runConfig(ctx, r.dir, append(base, "rev-parse", "--show-object-format", "--git-path", "index")); err == nil {
 		format, rest, found := strings.Cut(string(out), "\n")
 		switch {
 		case !found:
@@ -676,7 +683,7 @@ func locateIndex(ctx context.Context, r repoRef) (top, index string, hashSize in
 		out = []byte(rest)
 	} else if ctx.Err() == nil {
 		// git without --show-object-format: the index is listed by git.
-		out, err = runConfig(ctx, append(base, "rev-parse", "--git-path", "index"))
+		out, err = runConfig(ctx, r.dir, append(base, "rev-parse", "--git-path", "index"))
 	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -740,13 +747,13 @@ type configEntry struct {
 // configured program.
 func listConfig(ctx context.Context, r repoRef) ([]configEntry, error) {
 	base := append(r.prefix(), staticConfig("config")...)
-	out, err := runConfig(ctx, append(base, "config", "--null", "--show-origin", "--show-scope", "--list"))
+	out, err := runConfig(ctx, r.dir, append(base, "config", "--null", "--show-origin", "--show-scope", "--list"))
 	if err == nil {
 		return parseConfigList(out, true), nil
 	}
 	// git < 2.26 has no --show-scope; every entry is then treated as
 	// repository config.
-	out, err2 := runConfig(ctx, append(base, "config", "--null", "--show-origin", "--list"))
+	out, err2 := runConfig(ctx, r.dir, append(base, "config", "--null", "--show-origin", "--list"))
 	if err2 != nil {
 		return nil, err
 	}
@@ -756,14 +763,14 @@ func listConfig(ctx context.Context, r repoRef) ([]configEntry, error) {
 // runConfig runs one of the lookups above. They never start a configured
 // program, and they go straight to exec rather than through hardenArgs so
 // the lookup cannot recurse into itself.
-func runConfig(ctx context.Context, argv []string) ([]byte, error) {
+func runConfig(ctx context.Context, dir string, argv []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", argv...)
 	cmd.Env = Env(nil)
 	platform.ConfigureBackgroundCommand(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runHardeningProcess(ctx, dir, cmd); err != nil {
 		name := "git"
 		if sub := subcommandIndex(argv); sub >= 0 {
 			name += " " + argv[sub]

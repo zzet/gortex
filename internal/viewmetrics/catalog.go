@@ -17,6 +17,10 @@ import "strings"
 // Series names. The prefix is the subsystem, the suffix is the unit: _total
 // for a counter, _seconds for a duration, and a bare noun for a gauge.
 const (
+	GitSpawnTotal       = "gitcmd_spawn_total"
+	GitWaitSeconds      = "gitcmd_wait_seconds"
+	GitWaitBucketsTotal = "gitcmd_wait_buckets_total"
+
 	// Dispatcher admission series have a fixed three-lane vocabulary. Queue
 	// bucket counters are disjoint upper bounds in milliseconds, not cumulative.
 	MCPDispatchInFlight                = "views_mcp_dispatch_in_flight"
@@ -668,6 +672,7 @@ func FallbackReasonCode(reason string) string {
 // catalog declares every series. It is the allow-list: a name absent from it
 // records nothing.
 var dispatchLaneLabel = labelSpec{name: "lane", values: []string{"mutating", "fast", "slow"}}
+var gitClassLabel = labelSpec{name: "class", values: []string{"interactive", "background"}}
 var dispatchWaitOutcomeLabel = labelSpec{name: "outcome", values: []string{"admitted", "refused", "cancelled"}}
 
 var catalog = map[string]spec{
@@ -679,6 +684,9 @@ var catalog = map[string]spec{
 	MCPDispatchReservedSlotsUsed:       {kind: kindGauge},
 	MCPDispatchReservedAdmissionsTotal: {kind: kindCounter},
 	MCPDispatchQueueWaitSeconds:        {kind: kindDuration, labels: []labelSpec{dispatchLaneLabel, dispatchWaitOutcomeLabel}},
+	GitSpawnTotal:                      {kind: kindCounter, labels: []labelSpec{gitClassLabel}},
+	GitWaitSeconds:                     {kind: kindDuration, labels: []labelSpec{gitClassLabel}},
+	GitWaitBucketsTotal:                {kind: kindCounter, labels: []labelSpec{gitClassLabel, {name: "bucket_ms", values: gitWaitBucketLabels()}}},
 	MCPDispatchQueueWaitBucketsTotal:   {kind: kindCounter, labels: []labelSpec{dispatchLaneLabel, dispatchWaitOutcomeLabel, {name: "bucket_ms", values: []string{"1ms", "5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1000ms", "2500ms", "5000ms", "10000ms", "30000ms", "inf"}}}},
 
 	SearchRerankAnalysisSkippedBusyTotal: {kind: kindCounter},

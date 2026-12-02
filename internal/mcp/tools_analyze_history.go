@@ -37,14 +37,9 @@ func mineFixCommits(ctx context.Context, root string, maxScan int) []fixCommit {
 	}
 	// %x00 starts each commit record with the subject on its own
 	// line; --name-only appends the changed files below it.
-	cmd, err := gitcmd.Command(ctx, root, "log", "--no-merges",
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), root, "log", "--no-merges",
 		"-n", strconv.Itoa(maxScan), "--name-only", "--format=%x00%s")
 	if err != nil {
-		return nil
-	}
-	out, err := cmd.Output()
-	if err != nil {
-		gitcmd.NoteMissingObjects(root, err)
 		return nil
 	}
 	var commits []fixCommit

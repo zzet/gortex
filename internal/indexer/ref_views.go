@@ -15,6 +15,7 @@ import (
 	"uuid"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -428,7 +429,7 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 		return RefViewResult{}, err
 	}
 
-	resolved, err := gitstate.ResolveViewSelector(ctx, req.RepoDir, req.SelectorKind, req.SelectorValue)
+	resolved, err := gitstate.ResolveViewSelector(gitcmd.WithClass(ctx, gitcmd.Interactive), req.RepoDir, req.SelectorKind, req.SelectorValue)
 	if err != nil {
 		return m.failed(ctx, view, err)
 	}
@@ -1020,7 +1021,7 @@ func (m *RefViewManager) runBuild(
 
 	// Revalidation, git side: what does the selector name now? A tree that
 	// moved means the payload describes a state the view has left.
-	published, err := gitstate.ResolveViewSelector(ctx, req.RepoDir, req.SelectorKind, req.SelectorValue)
+	published, err := gitstate.ResolveViewSelector(gitcmd.WithClass(ctx, gitcmd.Background), req.RepoDir, req.SelectorKind, req.SelectorValue)
 	if err != nil {
 		m.supersede(ctx, build, generationID)
 		result, failErr := m.failed(ctx, view, err)

@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // withFakeGit installs a shell script named "git" at the front of PATH
@@ -181,6 +183,7 @@ func TestCancelWhileHoldingOrWaitingForSlot(t *testing.T) {
 	// The fake git runs until it is killed.
 	withFakeGit(t, `
 echo "start $$" >> "$GITCMD_TRACK"
+for a; do case "$a" in --version) exit 0 ;; esac; done
 while :; do
   sleep 0.005
 done
@@ -206,14 +209,30 @@ done
 	waitForStarts(t, trackFile, 1, 5*time.Second)
 
 	// Now a waiter whose ctx we cancel while it blocks on Acquire.
-	ctx, cancel := context.WithCancel(context.Background())
+	const spawn = "gitcmd_spawn_total{class=interactive}"
+	const wait = "gitcmd_wait_seconds{class=interactive}"
+	before := viewmetrics.Read()
+	ctx, cancel := context.WithCancel(WithClass(t.Context(), Interactive))
 	waiterErr := make(chan error, 1)
 	go func() {
-		_, err := Run(ctx, "", "status")
+		_, err := Run(ctx, "", "--version")
 		waiterErr <- err
 	}()
-	// Give the waiter a moment to enter Acquire, then cancel.
-	time.Sleep(50 * time.Millisecond)
+	// Confirm it reached the queue before cancellation.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		gitSlots.mu.Lock()
+		queued := gitSlots.interactive.Len()
+		gitSlots.mu.Unlock()
+		if queued == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("Git call did not queue behind the running holder")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	cancel()
 
 	select {
@@ -228,6 +247,10 @@ done
 	// Only the holder should have spawned git; the waiter must not.
 	if starts, _ := countTrack(t, trackFile); starts != 1 {
 		t.Fatalf("expected exactly 1 spawned git (the holder), saw %d", starts)
+	}
+	after := viewmetrics.Read()
+	if after.Counters[spawn] != before.Counters[spawn] || after.Durations[wait] != before.Durations[wait] {
+		t.Fatal("canceled queue waiter counted as an admitted wait or a spawn")
 	}
 
 	// Cancel the holder while its git runs. exec kills the child and reports
@@ -245,6 +268,96 @@ done
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("holder did not return after ctx cancel")
+	}
+	probe, stop := context.WithTimeout(WithClass(t.Context(), Interactive), 5*time.Second)
+	defer stop()
+	if _, err := Run(probe, "", "--version"); err != nil {
+		t.Fatalf("Git slot was not reusable after both cancellations: %v", err)
+	}
+	after = viewmetrics.Read()
+	if after.Counters[spawn] != before.Counters[spawn]+1 || after.Durations[wait].Count != before.Durations[wait].Count+1 {
+		t.Fatal("successful Git process after cancellation did not emit one admitted wait and one spawn")
+	}
+}
+
+func TestGitcmdWaitAndSpawnMetricsByClass(t *testing.T) {
+	withFakeGit(t, "exit 0\n")
+	for _, class := range []Class{Interactive, Background} {
+		spawn := "gitcmd_spawn_total{class=" + string(class) + "}"
+		wait := "gitcmd_wait_seconds{class=" + string(class) + "}"
+		before := viewmetrics.Read()
+		if _, err := Run(WithClass(t.Context(), class), "", "--version"); err != nil {
+			t.Fatal(err)
+		}
+		after := viewmetrics.Read()
+		if after.Counters[spawn] != before.Counters[spawn]+1 || after.Durations[wait].Count != before.Durations[wait].Count+1 {
+			t.Errorf("%s Git start and admitted wait did not reach the registry", class)
+		}
+	}
+}
+
+func TestGitcmdStartFailureReleasesSlotWithoutCountingSpawn(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	SetConcurrency(1)
+	t.Cleanup(func() { SetConcurrency(int(defaultConcurrency())) })
+	ctx, cancel := context.WithTimeout(WithClass(t.Context(), Interactive), time.Second)
+	defer cancel()
+	const spawn = "gitcmd_spawn_total{class=interactive}"
+	before := viewmetrics.Read().Counters[spawn]
+	for range 2 {
+		if _, err := Run(ctx, "", "--version"); !errors.Is(err, exec.ErrNotFound) {
+			t.Fatalf("want Git lookup failure, got %v", err)
+		}
+	}
+	if delta := viewmetrics.Read().Counters[spawn] - before; delta != 0 {
+		t.Fatalf("counted %d failed starts as spawns", delta)
+	}
+}
+
+func TestGitcmdHardeningLookupsAndCommandShareOneSlot(t *testing.T) {
+	withFakeGit(t, "exit 0\n")
+	SetConcurrency(1)
+	t.Cleanup(func() { SetConcurrency(int(defaultConcurrency())) })
+	ctx, cancel := context.WithTimeout(WithClass(t.Context(), Interactive), 5*time.Second)
+	defer cancel()
+	const spawn = "gitcmd_spawn_total{class=interactive}"
+	const wait = "gitcmd_wait_seconds{class=interactive}"
+	before := viewmetrics.Read()
+	if _, err := Run(ctx, t.TempDir(), "status"); err != nil {
+		t.Fatal(err)
+	}
+	after := viewmetrics.Read()
+	starts := after.Counters[spawn] - before.Counters[spawn]
+	waits := after.Durations[wait].Count - before.Durations[wait].Count
+	if starts < 2 || starts != waits {
+		t.Fatalf("want admitted starts for hardening probes and status, got waits=%d starts=%d", waits, starts)
+	}
+}
+
+func TestGitcmdOwnedStreamLeavesCapacityForFiniteCalls(t *testing.T) {
+	withFakeGit(t, `
+for a; do case "$a" in --version) exit 0 ;; esac; done
+while :; do sleep 0.005; done
+`)
+	SetConcurrency(1)
+	t.Cleanup(func() { SetConcurrency(int(defaultConcurrency())) })
+	owner, stop := context.WithCancel(t.Context())
+	defer stop()
+	cmd, err := Command(owner, "", "cat-file", "--batch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StartOwned(WithClass(t.Context(), Background), "", cmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stop()
+		_ = cmd.Wait()
+	}()
+	probe, cancel := context.WithTimeout(WithClass(t.Context(), Interactive), 5*time.Second)
+	defer cancel()
+	if _, err := Run(probe, "", "--version"); err != nil {
+		t.Fatalf("owned stream retained the finite command slot: %v", err)
 	}
 }
 
