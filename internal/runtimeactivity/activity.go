@@ -42,6 +42,10 @@ type Tracker struct {
 	byKind  map[string]int64
 	// kindEpoch counts each kind's Begin and End calls (KindEpoch).
 	kindEpoch map[string]uint64
+
+	dispatches   int           // live ordinary MCP grants, guarded by kindsMu
+	editReceipts int           // live MCP edit publication receipts, guarded by kindsMu
+	pressure     atomic.Uint64 // low bit is busy, remaining bits are the transition sequence
 }
 
 // NewTracker returns an independent tracker. Most production code uses the
@@ -177,6 +181,43 @@ func normalizeKind(kind string) string {
 }
 
 var process = NewTracker()
+
+func (t *Tracker) changeInteractivePressure(dispatchDelta, receiptDelta int) {
+	t.kindsMu.Lock()
+	defer t.kindsMu.Unlock()
+	t.dispatches += dispatchDelta
+	t.editReceipts += receiptDelta
+	busy := t.dispatches > 2 || t.editReceipts > 0
+	state := t.pressure.Load()
+	if busy == (state&1 != 0) {
+		return
+	}
+	next := (state &^ 1) + 2
+	if busy {
+		next |= 1
+	}
+	t.pressure.Store(next)
+}
+
+// BeginDispatch enters one granted ordinary MCP dispatch. The grant remains
+// live while a retained handler drains after its transport returns.
+func BeginDispatch() { process.changeInteractivePressure(1, 0) }
+
+// EndDispatch retires the exact physical grant.
+func EndDispatch() { process.changeInteractivePressure(-1, 0) }
+
+// BeginEditReceipt tracks an admitted MCP edit until its publication reports.
+func BeginEditReceipt() { process.changeInteractivePressure(0, 1) }
+
+// EndEditReceipt retires the receipt at its single terminal consumer.
+func EndEditReceipt() { process.changeInteractivePressure(0, -1) }
+
+// InteractivePressure returns one coherent decision and transition sequence.
+// The sequence records complete pressure pulses between two reads.
+func InteractivePressure() (busy bool, seq uint64) {
+	state := process.pressure.Load()
+	return state&1 != 0, state >> 1
+}
 
 // Begin marks process-wide work active.
 func Begin(kind string) { process.Begin(kind) }

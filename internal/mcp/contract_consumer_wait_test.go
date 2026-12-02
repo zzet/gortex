@@ -601,46 +601,50 @@ func TestContractConsumerOrdinaryCallersAndTraversalExcludeLegacyDerivedLinks(t 
 
 func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T) {
 	f := newContractConsumerFixture(t)
-	runtimeactivity.Begin("mcp")
-	defer runtimeactivity.End("mcp")
+	runtimeactivity.BeginDispatch()
+	defer runtimeactivity.EndDispatch()
 	fake := &contractRuntimeFake{t: t, waitActor: func(context.Context, indexer.ContractActor, uint64) (indexer.ContractActorStatus, error) {
 		return indexer.ContractActorStatus{}, context.Canceled
 	}}
 	fake.schedule = func(ctx context.Context, req indexer.ContractScheduleRequest) (indexer.ContractScheduleResult, error) {
-		if f.srv.ContractAnalysisShouldYield() {
-			t.Error("contract waiter self-starved")
-		}
-		runtimeactivity.Begin("mcp")
-		if !f.srv.ContractAnalysisShouldYield() {
-			t.Error("ordinary concurrent tool did not retain priority")
-		}
-		runtimeactivity.End("mcp")
+		require.True(t, req.Strict, "a caller waiting on its own producer keeps strict admission")
+		require.False(t, f.srv.ContractAnalysisShouldYield(), "one contract caller stays below the pressure threshold")
+		runtimeactivity.BeginDispatch()
+		defer runtimeactivity.EndDispatch()
+		runtimeactivity.BeginDispatch()
+		defer runtimeactivity.EndDispatch()
+		require.True(t, f.srv.ContractAnalysisShouldYield(), "two unrelated grants cross the pressure threshold")
 		return scheduledAt(1)(ctx, req)
 	}
 	f.srv.SetContractAnalysisRuntime(fake.runtime())
 	_, _, err := f.srv.scheduleAndWaitContractAnalysis(t.Context(), indexer.NewContractActor("", []string{"repo"}), nil, &pendingContractBinding{}, 0)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, f.srv.contractAnalysisWaiters.Load())
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, f.srv.waitContractInputs(ctx, 0), context.Canceled)
-	require.Zero(t, f.srv.contractAnalysisWaiters.Load(), "every producer wait balances the waiter count")
-	require.True(t, f.srv.ContractAnalysisShouldYield())
+	require.False(t, f.srv.ContractAnalysisShouldYield())
 }
 
-// TestContractAnalysisDemandSeesCallsBetweenSamples: a tool call that starts
-// and ends between two samples is in flight at neither, but it moves the
-// demand sequence the contract scheduler's idle window watches.
+// The linked scheduler's idle window must see a complete pressure pulse,
+// while ordinary activity below the threshold must leave it alone.
 func TestContractAnalysisDemandSeesCallsBetweenSamples(t *testing.T) {
 	f := newContractConsumerFixture(t)
 	_, before := f.srv.ContractAnalysisDemand()
-	runtimeactivity.Begin("mcp")
+	runtimeactivity.BeginDispatch()
+	defer runtimeactivity.EndDispatch()
+	runtimeactivity.BeginDispatch()
+	defer runtimeactivity.EndDispatch()
+	busy, below := f.srv.ContractAnalysisDemand()
+	require.False(t, busy)
+	require.Equal(t, before, below, "subthreshold dispatches must not interrupt idle scheduling")
+	runtimeactivity.BeginDispatch()
 	busy, during := f.srv.ContractAnalysisDemand()
-	runtimeactivity.End("mcp")
-	_, after := f.srv.ContractAnalysisDemand()
+	runtimeactivity.EndDispatch()
+	busyAfter, after := f.srv.ContractAnalysisDemand()
 	require.True(t, busy)
-	require.Greater(t, during, before, "a call's start moves the sequence")
-	require.Greater(t, after, during, "so does its end")
+	require.False(t, busyAfter)
+	require.Greater(t, during, before, "crossing the threshold moves the sequence")
+	require.Greater(t, after, during, "so does returning below it")
 }
 
 func (f *contractConsumerFixture) strictList(ctx context.Context, wait time.Duration) (*mcplib.CallToolResult, error) {

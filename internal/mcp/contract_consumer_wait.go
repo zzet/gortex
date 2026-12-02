@@ -56,27 +56,20 @@ func (s *Server) SetContractAnalysisRuntime(runtime *ContractAnalysisRuntime) {
 // generation), so a stale capture is taken again at least once a second.
 const contractConsumerInputsPoll = time.Second
 
-// ContractAnalysisShouldYield excludes RPCs suspended for this producer from
-// foreground demand. Ordinary active tools and the edit lane retain priority.
+// ContractAnalysisShouldYield reads the shared interactive-pressure decision.
+// The contract scheduler bounds yields for jobs with a strict waiting caller.
 func (s *Server) ContractAnalysisShouldYield() bool {
-	if s == nil {
-		return false
-	}
-	if s.analysisYield != nil && s.analysisYield() {
-		return true
-	}
-	if s.editLaneBusy() {
-		return true
-	}
-	return runtimeactivity.Current().ByKind["mcp"] > s.contractAnalysisWaiters.Load()
+	busy, _ := s.ContractAnalysisDemand()
+	return busy
 }
 
-// ContractAnalysisDemand is ContractAnalysisShouldYield with a sequence that
-// moves whenever a tool call starts or ends: a scheduler that samples it now
-// and then still sees the calls that came and went between two samples.
+// ContractAnalysisDemand includes complete pressure pulses between scheduler
+// samples, even if the current decision is quiet at both samples.
 func (s *Server) ContractAnalysisDemand() (busy bool, seq uint64) {
-	seq = runtimeactivity.KindEpoch("mcp")
-	return s.ContractAnalysisShouldYield(), seq
+	if s == nil {
+		return false, 0
+	}
+	return runtimeactivity.InteractivePressure()
 }
 
 type contractConsumerContextKey struct{}
@@ -306,12 +299,10 @@ func (s *Server) prepareContractConsumer(ctx context.Context, req mcp.CallToolRe
 
 // scheduleAndWaitContractAnalysis asks the scheduler for the pending inputs
 // and waits on the actor's promise. A runtime with publication custody returns
-// queue-full immediately for predecessor selection; legacy runtimes wait for capacity. A waiting contract RPC cannot be foreground demand that
-// parks its own producer: the counter balances cancellation, error and
-// callback panics.
+// queue-full immediately for predecessor selection. Legacy runtimes wait for
+// capacity. Strict admission and bounded job yields let the producer progress
+// while the caller waits on its result.
 func (s *Server) scheduleAndWaitContractAnalysis(ctx context.Context, actor indexer.ContractActor, selected *graphview.RepoView, pending *pendingContractBinding, epoch uint64) (indexer.ContractActorStatus, time.Duration, error) {
-	s.contractAnalysisWaiters.Add(1)
-	defer s.contractAnalysisWaiters.Add(-1)
 	runtime := s.contractAnalysisRuntime
 	for {
 		capacity := runtime.CapacityEpoch()
@@ -345,11 +336,9 @@ func (s *Server) scheduleAndWaitContractAnalysis(ctx context.Context, actor inde
 	}
 }
 
-// waitContractInputs waits, as a suspended producer waiter, for the input
-// epoch to pass since, at most contractConsumerInputsPoll.
+// waitContractInputs waits for the input epoch to pass since, at most
+// contractConsumerInputsPoll.
 func (s *Server) waitContractInputs(ctx context.Context, since uint64) error {
-	s.contractAnalysisWaiters.Add(1)
-	defer s.contractAnalysisWaiters.Add(-1)
 	wait, cancel := context.WithTimeout(ctx, contractConsumerInputsPoll)
 	defer cancel()
 	_ = s.contractAnalysisRuntime.WaitInputs(wait, since)

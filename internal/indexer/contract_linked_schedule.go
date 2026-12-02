@@ -237,9 +237,9 @@ func (c *ContractAnalysisCoordinator) linkJob(a *contractActor, job *contractAna
 }
 
 // linkedYield is the yield of a linked job the idle policy governs. With no
-// demand since its last look it returns at once. A tool call that came and
-// went since then marks the job, which stops at its next checkpoint. Work in
-// flight marks it too, and parks it with no progress slice until the work
+// demand since its last look it returns at once. A pressure pulse that came
+// and went marks the job, which stops at its next checkpoint. Current
+// pressure marks it too, and parks it with no progress slice until the work
 // ends, another actor waits for the slot or the context ends. A job that has
 // parked for contractLinkedParkMax in all yields on the shared yield.
 func (c *ContractAnalysisCoordinator) linkedYield(a *contractActor, job *contractAnalysisJob) func(context.Context) error {

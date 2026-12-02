@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -178,6 +179,7 @@ func (s *mcpDispatchScheduler) grantLocked(class MCPDispatchClass, session strin
 	if s.owner.observeOccupancy {
 		s.occupants[occupant]++
 	}
+	runtimeactivity.BeginDispatch()
 	return &mcpScheduledGrant{pool: s, class: class, session: session, occupant: occupant}
 }
 
@@ -523,6 +525,9 @@ func (g *mcpScheduledGrant) completeLocked(now time.Time) {
 		viewmetrics.AddGauge(viewmetrics.MCPDispatchDraining, -1, g.class.String())
 	}
 	g.state = mcpGrantReleased
+	if !g.protocol {
+		runtimeactivity.EndDispatch()
+	}
 	// Remove a completed capacity-charged cancellation before promotion.
 	for i, grant := range c.blocked {
 		if grant == g {

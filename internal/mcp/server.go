@@ -678,7 +678,6 @@ type Server struct {
 	// Installed only with an independently owned contract producer. Ordinary
 	// source operations do not capture inputs or call this runtime.
 	contractAnalysisRuntime *ContractAnalysisRuntime
-	contractAnalysisWaiters atomic.Int64
 	// contractRegistries carries repository registries between bound
 	// requests while their projection inputs stay unchanged.
 	contractRegistries contractRegistryCache
