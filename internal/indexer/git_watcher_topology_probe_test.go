@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/thirdparty/fsnotify"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 )
 
 func TestGitWatcherRefWatchesUseOnlyExactFiles(t *testing.T) {
@@ -401,15 +403,24 @@ func TestGitWatcherTopologyRefreshDoesNotStartControlProbeBeforeStart(t *testing
 
 func TestGitWatcherAtomicRefReplacementDoesNotScheduleTopologyRetry(t *testing.T) {
 	watcher := newGitRefWatcherFixture(t)
+	watcher.logger = zaptest.NewLogger(t)
 	watcher.topologyProbeInterval = time.Hour
 	watcher.debounce = 5 * time.Millisecond
 	watcher.topologyRetryBase = time.Hour
 	watcher.topologyRetryMax = time.Hour
 	activeRefSuffix := filepath.Join("refs", "heads", "main")
 	var activeAdds atomic.Int64
+	var addErrMu sync.Mutex
+	var firstAddErr error
 	watcher.refAdd = func(path string) error {
 		err := watcher.fsw.Add(path)
-		if err == nil && strings.HasSuffix(filepath.Clean(path), activeRefSuffix) {
+		if err != nil {
+			addErrMu.Lock()
+			if firstAddErr == nil {
+				firstAddErr = err
+			}
+			addErrMu.Unlock()
+		} else if strings.HasSuffix(filepath.Clean(path), activeRefSuffix) {
 			activeAdds.Add(1)
 		}
 		return err
@@ -431,19 +442,68 @@ func TestGitWatcherAtomicRefReplacementDoesNotScheduleTopologyRetry(t *testing.T
 	activeRef := filepath.Join(watcher.commonDir, activeRefSuffix)
 	watcher.mu.Unlock()
 
-	replacement := filepath.Join(filepath.Dir(activeRef), ".main-replacement")
-	if err := os.WriteFile(replacement, []byte(strings.Repeat("1", 40)+"\n"), 0o644); err != nil {
-		t.Fatalf("write replacement ref: %v", err)
+	replaceActiveRef := func(oid string, minAdds int64) {
+		t.Helper()
+		replacement := filepath.Join(filepath.Dir(activeRef), ".main-replacement")
+		if err := os.WriteFile(replacement, []byte(oid+"\n"), 0o644); err != nil {
+			t.Fatalf("write replacement ref: %v", err)
+		}
+		if err := os.Rename(replacement, activeRef); err != nil {
+			t.Fatalf("atomically replace active ref: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			watcher.mu.Lock()
+			sig := watcher.refProbeSignature
+			_, tracked := watcher.refPaths[filepath.Clean(activeRef)]
+			watcher.mu.Unlock()
+			if strings.Contains(sig, oid) && tracked &&
+				activeAdds.Load() >= minAdds &&
+				hasWatchPath(watcher.fsw.WatchList(), activeRef) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// Wait for any in-flight refreshRefWatchesLocked to finish updating
+		// watches before inspecting WatchList and topology state.
+		watcher.topologyRefreshMu.Lock()
+		watcher.mu.Lock()
+		sig := watcher.refProbeSignature
+		watcher.mu.Unlock()
+		watcher.topologyRefreshMu.Unlock()
+
+		addErrMu.Lock()
+		addErr := firstAddErr
+		addErrMu.Unlock()
+		if addErr != nil {
+			t.Fatalf("ref watch registration failed during atomic replacement: %v", addErr)
+		}
+		if !strings.Contains(sig, oid) {
+			t.Fatalf("ref-watch refresh did not observe atomic replacement %s (activeAdds=%d)", oid, activeAdds.Load())
+		}
+		if got := assertOnlyExactRefWatches(t, watcher); got != 3 {
+			t.Fatalf("actual fsnotify registrations after atomic replacement = %d, want 3", got)
+		}
 	}
-	if err := os.Rename(replacement, activeRef); err != nil {
-		t.Fatalf("atomically replace active ref: %v", err)
+
+	// Run two consecutive atomic replacements with the 1h probe parked so only
+	// fsnotify can drive detection. On inotify, kqueue, and Windows NTFS, the
+	// first replacement drops the old exact-file watch (Remove/Rename), so the
+	// second replacement is observed only if GitWatcher re-registered activeRef.
+	// On Windows ReFS (Dev Drives), MoveFileExW(MOVEFILE_REPLACE_EXISTING) emits
+	// FILE_ACTION_MODIFIED on the target without dropping the directory-backed
+	// file watch, so both replacements are observed while activeAdds stays 1.
+	firstMinAdds, secondMinAdds := int64(2), int64(3)
+	if runtime.GOOS == "windows" {
+		firstMinAdds, secondMinAdds = 1, 1
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && activeAdds.Load() < 2 {
-		time.Sleep(time.Millisecond)
-	}
-	if got := activeAdds.Load(); got != 2 {
-		t.Fatalf("active-ref registrations after atomic replacement = %d, want 2", got)
+	replaceActiveRef(strings.Repeat("1", 40), firstMinAdds)
+	replaceActiveRef(strings.Repeat("2", 40), secondMinAdds)
+
+	if runtime.GOOS != "windows" {
+		if got := activeAdds.Load(); got != 3 {
+			t.Fatalf("active-ref registrations after two atomic replacements = %d, want 3", got)
+		}
 	}
 	if reason := watcher.topologyDegradedReason(); reason != "" {
 		t.Fatalf("normal atomic ref replacement entered topology degradation: %s", reason)
@@ -454,6 +514,91 @@ func TestGitWatcherAtomicRefReplacementDoesNotScheduleTopologyRetry(t *testing.T
 	if got := inventoryCalls.Load(); got != 0 {
 		t.Fatalf("normal atomic ref replacement inventories = %d, want 0", got)
 	}
+}
+
+func TestGitWatcherRefRemoveEventReRegistersWithoutTopologyRetry(t *testing.T) {
+	for _, op := range []fsnotify.Op{fsnotify.Remove, fsnotify.Rename} {
+		t.Run(strings.ToLower(op.String()), func(t *testing.T) {
+			watcher := newGitRefWatcherFixture(t)
+			watcher.logger = zaptest.NewLogger(t)
+			watcher.topologyProbeInterval = time.Hour
+			watcher.debounce = 5 * time.Millisecond
+			watcher.topologyRetryBase = time.Hour
+			watcher.topologyRetryMax = time.Hour
+			activeRefSuffix := filepath.Join("refs", "heads", "main")
+			var activeAdds atomic.Int64
+			watcher.refAdd = func(path string) error {
+				err := watcher.fsw.Add(path)
+				if err == nil && strings.HasSuffix(filepath.Clean(path), activeRefSuffix) {
+					activeAdds.Add(1)
+				}
+				return err
+			}
+			watcher.refRemove = watcher.fsw.Remove
+			originalInventory := watcher.inventory
+			var inventoryCalls atomic.Int64
+			watcher.inventory = func(ctx context.Context, path string) (*gitstate.FamilyInventory, error) {
+				inventoryCalls.Add(1)
+				return originalInventory(ctx, path)
+			}
+			if err := watcher.Start(); err != nil {
+				t.Fatalf("GitWatcher.Start: %v", err)
+			}
+			if got := activeAdds.Load(); got != 1 {
+				t.Fatalf("initial active-ref registrations = %d, want 1", got)
+			}
+			watcher.mu.Lock()
+			activeRef := filepath.Join(watcher.commonDir, activeRefSuffix)
+			watcher.mu.Unlock()
+
+			// Simulate a backend dropping the exact-file watch during atomic
+			// replacement while the replacement file is already on disk. This
+			// deterministically exercises GitWatcher.loop's Remove/Rename
+			// invalidation path even on filesystems (such as Windows ReFS) where
+			// os.Rename reports Write instead of Remove.
+			if err := watcher.fsw.Remove(activeRef); err != nil {
+				t.Fatalf("drop active-ref watch: %v", err)
+			}
+			select {
+			case watcher.fsw.Events <- fsnotify.Event{Name: activeRef, Op: op}:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("deliver synthetic %s event timed out", op)
+			}
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) && activeAdds.Load() < 2 {
+				time.Sleep(time.Millisecond)
+			}
+			watcher.topologyRefreshMu.Lock()
+			gotAdds := activeAdds.Load()
+			watcher.topologyRefreshMu.Unlock()
+			if gotAdds != 2 {
+				t.Fatalf("active-ref registrations after %s event = %d, want 2", op, gotAdds)
+			}
+			if got := assertOnlyExactRefWatches(t, watcher); got != 3 {
+				t.Fatalf("actual fsnotify registrations after %s event = %d, want 3", op, got)
+			}
+			if reason := watcher.topologyDegradedReason(); reason != "" {
+				t.Fatalf("%s event entered topology degradation: %s", op, reason)
+			}
+			if watcher.topologyRetryPending() {
+				t.Fatalf("%s event scheduled the topology retry path", op)
+			}
+			if got := inventoryCalls.Load(); got != 0 {
+				t.Fatalf("%s event inventories = %d, want 0", op, got)
+			}
+		})
+	}
+}
+
+func hasWatchPath(paths []string, target string) bool {
+	target = filepath.Clean(target)
+	for _, path := range paths {
+		if filepath.Clean(path) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func TestGitWatcherStopSuppressesQueuedTopologyCallback(t *testing.T) {
