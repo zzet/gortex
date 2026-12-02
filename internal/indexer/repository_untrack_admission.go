@@ -1,0 +1,118 @@
+package indexer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+var errRepositoryUntrackInProgress = errors.New("indexer: repository untrack admission is already reserved")
+
+// repositoryUntrackAdmission fences one exact, still-readable registration.
+// Ordinary registry withdrawal and completed cleanup belong to the caller
+// after the storage operation reports a durable commit.
+type repositoryUntrackAdmission struct {
+	owner       *MultiIndexer
+	expected    prefixOwnerWitness
+	indexer     *Indexer
+	coordinator *repositoryMutationCoordinator
+	drained     <-chan struct{}
+	done        chan struct{}
+}
+
+func (mi *MultiIndexer) beginRepositoryUntrackAdmission(expected prefixOwnerWitness) (*repositoryUntrackAdmission, error) {
+	if expected.prefix == "" || expected.meta == nil {
+		return nil, errPrefixIdentityUnknown
+	}
+	mi.mu.RLock()
+	idx := mi.indexers[expected.prefix]
+	mi.mu.RUnlock()
+	c, current := mi.repositoryMutationCoordinatorForTeardownSnapshot(expected.prefix, expected.meta, idx)
+	if !current {
+		return nil, errPrefixOwnerChanged
+	}
+
+	mi.mu.RLock()
+	defer mi.mu.RUnlock()
+	mi.repositoryMutationMu.Lock()
+	defer mi.repositoryMutationMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if mi.lifecycleClosed {
+		return nil, errMultiIndexerClosed
+	}
+	if err := mi.validatePrefixCleanupOwnerLocked(expected.prefix, &expected); err != nil {
+		return nil, err
+	}
+	if mi.repos[expected.prefix] != expected.meta || mi.indexers[expected.prefix] != idx ||
+		mi.repositoryMutations[expected.prefix] != c {
+		return nil, errPrefixOwnerChanged
+	}
+	if c.closed || c.cleanupReservation != nil || c.untrackAdmission != nil || mi.pendingRepositoryUntracks[expected.prefix] != nil {
+		return nil, fmt.Errorf("%w for %s", errRepositoryUntrackInProgress, expected.prefix)
+	}
+	a := &repositoryUntrackAdmission{
+		owner: mi, expected: expected, indexer: idx, coordinator: c,
+		drained: c.workDrainLocked(), done: make(chan struct{}),
+	}
+	c.untrackAdmission = a
+	return a, nil
+}
+
+// wait validates the same owner after every previously admitted mutation has
+// drained. The reservation does not acquire the batch or topology gates, so
+// admitted mutations can finish in their normal batch-before-lane order.
+func (a *repositoryUntrackAdmission) wait(ctx context.Context) error {
+	if err := waitRepositoryMutationDrain(ctx, a.drained); err != nil {
+		return err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return a.verify(false)
+}
+
+// commit is called only after the actual durable transaction commits. It
+// permanently closes admission while keeping the untrack reservation held.
+// The caller must carry the same handle through owned finalization and release.
+func (a *repositoryUntrackAdmission) commit() error {
+	return a.verify(true)
+}
+
+func (a *repositoryUntrackAdmission) verify(commit bool) error {
+	mi, c := a.owner, a.coordinator
+	mi.mu.RLock()
+	defer mi.mu.RUnlock()
+	mi.repositoryMutationMu.Lock()
+	defer mi.repositoryMutationMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if mi.repos[a.expected.prefix] != a.expected.meta || mi.indexers[a.expected.prefix] != a.indexer ||
+		mi.repositoryMutations[a.expected.prefix] != c || c.untrackAdmission != a {
+		return errPrefixOwnerChanged
+	}
+	if c.workCount != 0 {
+		return fmt.Errorf("indexer: repository mutations for %s are still draining", a.expected.prefix)
+	}
+	if commit {
+		c.closeAndDrainLocked()
+	} else if c.closed || mi.lifecycleClosed {
+		return errMultiIndexerClosed
+	}
+	return nil
+}
+
+// release reverses only this handle's provisional reservation. An independent
+// permanent close or this handle's committed close is never reopened.
+func (a *repositoryUntrackAdmission) release() {
+	c := a.coordinator
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.untrackAdmission == a {
+		c.untrackAdmission = nil
+		close(a.done)
+	}
+}

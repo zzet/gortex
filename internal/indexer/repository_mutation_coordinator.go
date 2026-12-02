@@ -96,9 +96,11 @@ type repositoryMutationWaiter struct {
 type repositoryMutationCoordinator struct {
 	mu sync.Mutex
 
-	lane       chan struct{}
-	work       sync.WaitGroup
-	closeDrain chan struct{}
+	lane             chan struct{}
+	workCount        int
+	workDrained      chan struct{}
+	closeDrain       <-chan struct{}
+	untrackAdmission *repositoryUntrackAdmission
 
 	// batchMutationGate is shared by every stable repository lane owned by a
 	// MultiIndexer. Admission takes the read side before a lane: a queued batch
@@ -168,6 +170,10 @@ func (c *repositoryMutationCoordinator) reconcileObserved(
 		c.mu.Unlock()
 		return nil, errRepositoryMutationCoordinatorClosed
 	}
+	if c.untrackAdmission != nil {
+		c.mu.Unlock()
+		return nil, errRepositoryUntrackInProgress
+	}
 	if err := c.pending.merge(paths); err != nil {
 		c.mu.Unlock()
 		return nil, err
@@ -178,7 +184,7 @@ func (c *repositoryMutationCoordinator) reconcileObserved(
 	c.readRepairPending = c.readRepairPending || waiter.readRepair != nil
 	if !c.running {
 		c.running = true
-		c.work.Add(1)
+		c.workCount++
 		go c.drain()
 	}
 	c.mu.Unlock()
@@ -194,7 +200,7 @@ func (c *repositoryMutationCoordinator) reconcileObserved(
 }
 
 func (c *repositoryMutationCoordinator) drain() {
-	defer c.work.Done()
+	defer c.finishWork()
 	for {
 		// Admit through the shared batch generation before taking the stable
 		// repository lane. Requests admitted while a point mutation owns the lane
@@ -420,14 +426,18 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 		c.mu.Unlock()
 		return errRepositoryMutationCoordinatorClosed
 	}
+	if c.untrackAdmission != nil {
+		c.mu.Unlock()
+		return errRepositoryUntrackInProgress
+	}
 	var batchMutationGate *sync.RWMutex
 	if acquireBatchGate {
 		batchMutationGate = c.batchMutationGate
 	}
-	c.work.Add(1)
+	c.workCount++
 	c.laneTelemetry.batchWaiting++
 	c.mu.Unlock()
-	defer c.work.Done()
+	defer c.finishWork()
 
 	// Batch admission precedes the repository lane. Otherwise a queued writer
 	// can acquire the batch gate while this call owns the lane, then wait for
@@ -478,15 +488,38 @@ func (c *repositoryMutationCoordinator) closeAdmission() {
 	c.mu.Unlock()
 }
 
-func (c *repositoryMutationCoordinator) wait(ctx context.Context) error {
+func (c *repositoryMutationCoordinator) finishWork() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.workCount--
+	if c.workCount == 0 && c.workDrained != nil {
+		close(c.workDrained)
+		c.workDrained = nil
+	}
+}
+
+var repositoryMutationsDrained = func() <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}()
+
+// workDrainLocked captures the outstanding mutation interval. No goroutine or
+// permanent close is needed to wait for this interval and release admission.
+func (c *repositoryMutationCoordinator) workDrainLocked() <-chan struct{} {
+	if c.workCount == 0 {
+		return repositoryMutationsDrained
+	}
+	if c.workDrained == nil {
+		c.workDrained = make(chan struct{})
+	}
+	return c.workDrained
+}
+
+func waitRepositoryMutationDrain(ctx context.Context, done <-chan struct{}) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	done := make(chan struct{})
-	go func() {
-		c.work.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 		return nil
@@ -495,17 +528,29 @@ func (c *repositoryMutationCoordinator) wait(ctx context.Context) error {
 	}
 }
 
+func (c *repositoryMutationCoordinator) wait(ctx context.Context) error {
+	c.mu.Lock()
+	drained := c.workDrainLocked()
+	lease := c.untrackAdmission
+	c.mu.Unlock()
+	if err := waitRepositoryMutationDrain(ctx, drained); err != nil {
+		return err
+	}
+	if lease != nil {
+		return waitRepositoryMutationDrain(ctx, lease.done)
+	}
+	return nil
+}
+
 func (c *repositoryMutationCoordinator) closeAndWait(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
+	c.mu.Lock()
+	if c.untrackAdmission != nil {
+		c.mu.Unlock()
+		return errRepositoryUntrackInProgress
 	}
-	done := c.closeAndDrain()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	done := c.closeAndDrainLocked()
+	c.mu.Unlock()
+	return waitRepositoryMutationDrain(ctx, done)
 }
 
 type repositoryMutationCoordinatorStats struct {
@@ -729,15 +774,15 @@ func (mi *MultiIndexer) TryRepositoryMutationLanesFor(holder OutputMutationEntry
 // the lane's tenant until the release.
 func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry) (func(), bool) {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.untrackAdmission != nil {
 		c.mu.Unlock()
 		return nil, false
 	}
 	gate := c.batchMutationGate
-	c.work.Add(1)
+	c.workCount++
 	c.mu.Unlock()
 	if gate != nil && !gate.TryRLock() {
-		c.work.Done()
+		c.finishWork()
 		return nil, false
 	}
 	select {
@@ -746,7 +791,7 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		if gate != nil {
 			gate.RUnlock()
 		}
-		c.work.Done()
+		c.finishWork()
 		return nil, false
 	}
 	c.beginLaneTenure(holder, false)
@@ -756,7 +801,7 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		if gate != nil {
 			gate.RUnlock()
 		}
-		c.work.Done()
+		c.finishWork()
 	}, true
 }
 

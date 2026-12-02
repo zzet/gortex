@@ -6,22 +6,20 @@ import (
 	"sync"
 )
 
-// closeAndDrain creates at most one WaitGroup waiter for a closed mutation
-// lane. All mutation admissions increment work while holding c.mu and refuse
-// closed lanes, so no Add can race the wait begun after this closure.
+// closeAndDrain permanently fences a legacy cleanup lane and remembers the
+// exact captured drain for retries.
 func (c *repositoryMutationCoordinator) closeAndDrain() <-chan struct{} {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closeAndDrainLocked()
+}
+
+func (c *repositoryMutationCoordinator) closeAndDrainLocked() <-chan struct{} {
 	c.closed = true
-	if c.closeDrain != nil {
-		done := c.closeDrain
-		c.mu.Unlock()
-		return done
+	if c.closeDrain == nil {
+		c.closeDrain = c.workDrainLocked()
 	}
-	done := make(chan struct{})
-	c.closeDrain = done
-	c.mu.Unlock()
-	go func() { c.work.Wait(); close(done) }()
-	return done
+	return c.closeDrain
 }
 
 type repositoryCleanupLane struct {
@@ -95,6 +93,12 @@ func (mi *MultiIndexer) beginRepositoryCleanupLane(prefix string) (*repositoryCl
 			mi.repositoryMutationMu.Unlock()
 			mi.mu.RUnlock()
 			return nil, fmt.Errorf("indexer: cleanup lane for %s is already reserved", prefix)
+		}
+		if coordinator.untrackAdmission != nil {
+			coordinator.mu.Unlock()
+			mi.repositoryMutationMu.Unlock()
+			mi.mu.RUnlock()
+			return nil, errRepositoryUntrackInProgress
 		}
 		reservation := new(byte)
 		coordinator.cleanupReservation = reservation
