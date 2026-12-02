@@ -541,6 +541,11 @@ func TestGitWatcherRefRemoveEventReRegistersWithoutTopologyRetry(t *testing.T) {
 				inventoryCalls.Add(1)
 				return originalInventory(ctx, path)
 			}
+			// The test owns this channel and never closes it, so the synthetic
+			// event below cannot be sent on a channel a backend (kqueue) closes
+			// on Stop. The loop still stops through its done channel.
+			injected := make(chan fsnotify.Event)
+			watcher.fsw.Events = injected
 			if err := watcher.Start(); err != nil {
 				t.Fatalf("GitWatcher.Start: %v", err)
 			}
@@ -560,7 +565,7 @@ func TestGitWatcherRefRemoveEventReRegistersWithoutTopologyRetry(t *testing.T) {
 				t.Fatalf("drop active-ref watch: %v", err)
 			}
 			select {
-			case watcher.fsw.Events <- fsnotify.Event{Name: activeRef, Op: op}:
+			case injected <- fsnotify.Event{Name: activeRef, Op: op}:
 			case <-time.After(2 * time.Second):
 				t.Fatalf("deliver synthetic %s event timed out", op)
 			}
