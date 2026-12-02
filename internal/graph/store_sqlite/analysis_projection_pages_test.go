@@ -336,6 +336,121 @@ func TestDurableAnalysisNodePagesUseExplicitReaderPool(t *testing.T) {
 	}
 }
 
+func TestDurableAnalysisEdgePagesUseExplicitReaderPool(t *testing.T) {
+	previous := analysisProjectionPageSize
+	analysisProjectionPageSize = 2
+	t.Cleanup(func() { analysisProjectionPageSize = previous })
+
+	s, _ := openTempStore(t)
+	stopStoreBackgroundReaders(s)
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{
+		{ID: "repo/a", Name: "baseA", Kind: graph.KindFunction},
+		{ID: "repo/base", Name: "baseOnly", Kind: graph.KindFunction},
+	}, []*graph.Edge{{From: "repo/a", To: "repo/base", Kind: graph.EdgeCalls}}))
+	selected := s.AtGeneration(4)
+	require.NoError(t, selected.AddBatchChecked([]*graph.Node{
+		{ID: "repo/a", Name: "selectedA", Kind: graph.KindFunction},
+		{ID: "repo/b", Name: "selectedB", Kind: graph.KindFunction},
+		{ID: "repo/c", Name: "selectedC", Kind: graph.KindFunction},
+		{ID: "repo/d", Name: "selectedD", Kind: graph.KindFunction},
+	}, []*graph.Edge{
+		{From: "repo/a", To: "repo/b", Kind: graph.EdgeCalls},
+		{From: "repo/a", To: "repo/c", Kind: graph.EdgeCalls},
+		{From: "repo/a", To: "repo/d", Kind: graph.EdgeCalls},
+		{From: "repo/b", To: "repo/d", Kind: graph.EdgeReferences},
+	}))
+
+	for _, tc := range []struct {
+		name       string
+		held       *sql.DB
+		background bool
+		paged      bool
+		checked    bool
+		wantQueue  bool
+	}{
+		{name: "bound pages progress with interactive held", held: s.db, background: true, paged: true},
+		{name: "bound checkout cancels with background held", held: s.backgroundDB, background: true, paged: true, wantQueue: true},
+		{name: "ordinary pages progress with background held", held: s.backgroundDB, paged: true},
+		{name: "marked single statement retains interactive checkout", held: s.backgroundDB, background: true},
+		{name: "checked pages retain interactive checkout", held: s.backgroundDB, background: true, paged: true, checked: true},
+		{name: "checked interactive checkout still reports cancellation", held: s.db, background: true, paged: true, checked: true, wantQueue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			before := tc.held.Stats().WaitCount
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			if tc.background {
+				ctx = graph.WithBackgroundReadPool(ctx)
+			}
+			bound := graph.BindReadContext(selected, ctx).(graph.Store)
+			if tc.paged {
+				bound = graph.BindAnalysisPages(bound)
+			}
+			var seq iter.Seq[*graph.Edge]
+			var edgeErr func() error
+			if tc.checked {
+				seq, edgeErr = bound.(graph.CheckedLightEdgeSequencer).EdgesLightSeqErr(ctx, graph.EdgeCalls)
+			} else {
+				// This is the iterator used by the durable Leiden and
+				// call/reference projections on their bound paged handle.
+				seq = graph.EdgesLightSeq(bound, graph.EdgeCalls)
+			}
+
+			type result struct {
+				edges []*graph.Edge
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				got := result{edges: collectAnalysisSeq(seq)}
+				if edgeErr != nil {
+					got.err = edgeErr()
+				}
+				done <- got
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				release()
+				for range done {
+				}
+			}()
+
+			if tc.held == s.backgroundDB {
+				rows, err := selected.GetNodeKindsByIDsContext(ctx, []string{"repo/a", "repo/base"})
+				require.NoError(t, err)
+				require.Equal(t, graph.KindFunction, rows["repo/a"].Kind)
+				require.NotContains(t, rows, "repo/base")
+			}
+			waitForCondition(t, "edge projection result or physical pool queue", func() bool {
+				return len(done) != 0 || tc.held.Stats().WaitCount > before
+			})
+			queued := tc.held.Stats().WaitCount > before
+			require.Equal(t, tc.wantQueue, queued, "edge projection queued at the wrong physical pool")
+			if queued {
+				cancel()
+				got := <-done
+				require.Empty(t, got.edges, "canceled checkout must finish before the first edge")
+				if tc.checked {
+					require.ErrorIs(t, got.err, context.Canceled)
+				}
+			} else {
+				got := <-done
+				require.NoError(t, got.err)
+				var targets []string
+				for _, edge := range got.edges {
+					require.Equal(t, graph.EdgeCalls, edge.Kind)
+					require.Equal(t, "repo/a", edge.From)
+					targets = append(targets, edge.To)
+				}
+				require.ElementsMatch(t, []string{"repo/b", "repo/c", "repo/d"}, targets)
+			}
+			require.Equal(t, tc.held.Stats().MaxOpenConnections, tc.held.Stats().InUse,
+				"outcome must be observed before any held connection is released")
+		})
+	}
+}
+
 func TestDefaultAnalysisProjectionKeepsSingleStatementSnapshot(t *testing.T) {
 	s, _ := openTempStore(t)
 	stopStoreBackgroundReaders(s)

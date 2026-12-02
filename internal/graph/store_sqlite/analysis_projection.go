@@ -179,13 +179,14 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			return
 		}
 		ctx := s.readContext()
-		indexed, err := analysisProjectionIndexPresent(ctx, s.db, edgesByGenerationIndexName)
+		db := s.readPool()
+		indexed, err := analysisProjectionIndexPresent(ctx, db, edgesByGenerationIndexName)
 		if err != nil {
 			analysisProjectionReadError(ctx, err)
 			return
 		}
 		var high int64
-		err = s.db.QueryRowContext(ctx, edgeGenerationHighWaterSQL(indexed), s.viewGen).Scan(&high)
+		err = db.QueryRowContext(ctx, edgeGenerationHighWaterSQL(indexed), s.viewGen).Scan(&high)
 		if err != nil {
 			analysisProjectionReadError(ctx, err)
 			return
@@ -196,7 +197,7 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			args := []any{s.viewGen, after, high}
 			args = append(args, kindsArgs...)
 			args = append(args, analysisProjectionPageSize)
-			page, scanned, last, err := s.edgesLightPage(ctx, query, args...)
+			page, scanned, last, err := s.edgesLightPage(ctx, db, query, args...)
 			if err != nil {
 				analysisProjectionReadError(ctx, err)
 				return
@@ -229,8 +230,8 @@ func (r *analysisEdgePageScanner) Scan(dest ...any) error {
 	return r.rows.Scan(append([]any{&r.id}, dest...)...)
 }
 
-func (s *Store) edgesLightPage(ctx context.Context, query string, args ...any) ([]*graph.Edge, int, int64, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+func (s *Store) edgesLightPage(ctx context.Context, db *sql.DB, query string, args ...any) ([]*graph.Edge, int, int64, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -393,7 +394,7 @@ func (s *Store) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (
 				args = append(args, s.viewGen, after, high)
 				args = append(args, kindsArgs...)
 				args = append(args, analysisProjectionPageSize)
-				page, scanned, last, err := s.edgesLightPage(ctx, query, args...)
+				page, scanned, last, err := s.edgesLightPage(ctx, s.db, query, args...)
 				if err != nil {
 					scanErr = err
 					return
