@@ -258,6 +258,84 @@ func TestAnalysisProjectionPageHandlePreservesGenerationAndContext(t *testing.T)
 	require.Empty(t, collectAnalysisSeq(graph.NodesLightSeq(s.BindAnalysisPages())))
 }
 
+func TestDurableAnalysisNodePagesUseExplicitReaderPool(t *testing.T) {
+	previous := analysisProjectionPageSize
+	analysisProjectionPageSize = 2
+	t.Cleanup(func() { analysisProjectionPageSize = previous })
+
+	s, _ := openTempStore(t)
+	stopStoreBackgroundReaders(s)
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{
+		{ID: "repo/a", Name: "baseA", Kind: graph.KindFunction},
+		{ID: "repo/base", Name: "baseOnly", Kind: graph.KindFunction},
+	}, nil))
+	selected := s.AtGeneration(4)
+	require.NoError(t, selected.AddBatchChecked([]*graph.Node{
+		{ID: "repo/a", Name: "selectedA", Kind: graph.KindFunction},
+		{ID: "repo/b", Name: "selectedB", Kind: graph.KindFunction},
+		{ID: "repo/c", Name: "selectedC", Kind: graph.KindFunction},
+	}, nil))
+
+	for _, tc := range []struct {
+		name       string
+		held       *sql.DB
+		background bool
+		wantQueue  bool
+	}{
+		{name: "bound pages progress with interactive held", held: s.db, background: true},
+		{name: "bound checkout cancels with background held", held: s.backgroundDB, background: true, wantQueue: true},
+		{name: "ordinary pages progress with background held", held: s.backgroundDB},
+		{name: "ordinary checkout cancels with interactive held", held: s.db, wantQueue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			defer release()
+			before := tc.held.Stats().WaitCount
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			if tc.background {
+				ctx = graph.WithBackgroundReadPool(ctx)
+			}
+			bound := graph.BindReadContext(selected, ctx).(graph.Store)
+			paged := graph.BindAnalysisPages(bound)
+			done := make(chan []*graph.Node, 1)
+			go func() {
+				done <- collectAnalysisSeq(graph.NodesLightSeq(paged))
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				for range done {
+				}
+			}()
+
+			if tc.held == s.backgroundDB {
+				rows, err := selected.GetNodeKindsByIDsContext(ctx, []string{"repo/a", "repo/base"})
+				require.NoError(t, err)
+				require.Equal(t, graph.KindFunction, rows["repo/a"].Kind)
+				require.NotContains(t, rows, "repo/base", "foreground must stay on the selected generation")
+			}
+
+			waitForCondition(t, "analysis projection result or physical pool queue", func() bool {
+				return len(done) != 0 || tc.held.Stats().WaitCount > before
+			})
+			queued := tc.held.Stats().WaitCount > before
+			require.Equal(t, tc.wantQueue, queued, "durable analysis projection queued at the wrong physical pool")
+			if queued {
+				cancel()
+				require.Empty(t, <-done, "canceling checkout must end the scan before any page")
+			} else {
+				var names []string
+				for _, node := range <-done {
+					names = append(names, node.Name)
+				}
+				require.Equal(t, []string{"selectedA", "selectedB", "selectedC"}, names)
+			}
+			require.Equal(t, tc.held.Stats().MaxOpenConnections, tc.held.Stats().InUse,
+				"outcome must be observed before any held connection is released")
+		})
+	}
+}
+
 func TestDefaultAnalysisProjectionKeepsSingleStatementSnapshot(t *testing.T) {
 	s, _ := openTempStore(t)
 	stopStoreBackgroundReaders(s)

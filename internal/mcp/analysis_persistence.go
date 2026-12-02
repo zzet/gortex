@@ -223,7 +223,8 @@ func (s *Server) populateAnalysisContext(ctx context.Context, takeLock, backgrou
 		// Pages may observe different revisions; the generation/revision gate
 		// below rejects superseded results before atomic publication.
 		analysisGraph := graph.BindAnalysisPages(s.graph)
-		if bound, ok := graph.BindReadContext(s.graph, ctx).(graph.Store); ok {
+		projectionCtx := graph.WithBackgroundReadPool(ctx)
+		if bound, ok := graph.BindReadContext(s.graph, projectionCtx).(graph.Store); ok {
 			analysisGraph = graph.BindAnalysisPages(bound)
 		}
 		candidate := persistedAnalysis{}

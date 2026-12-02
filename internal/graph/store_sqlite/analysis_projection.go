@@ -60,20 +60,21 @@ func (s *Store) NodesLightSeq() iter.Seq[*graph.Node] {
 func (s *Store) nodesLightSeqPages() iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {
 		ctx := s.readContext()
-		indexed, err := s.analysisProjectionIndexPresent(ctx, nodesByGenerationIndexName)
+		db := s.readPool()
+		indexed, err := analysisProjectionIndexPresent(ctx, db, nodesByGenerationIndexName)
 		if err != nil {
 			analysisProjectionReadError(ctx, err)
 			return
 		}
 		var high string
-		err = s.db.QueryRowContext(ctx, nodesLightHighWaterSQL(indexed), s.viewGen).Scan(&high)
+		err = db.QueryRowContext(ctx, nodesLightHighWaterSQL(indexed), s.viewGen).Scan(&high)
 		if err != nil {
 			analysisProjectionReadError(ctx, err)
 			return
 		}
 		after, first := "", true
 		for ctx.Err() == nil {
-			page, err := s.nodesLightPage(ctx, nodesLightPageSQL(indexed, first), s.viewGen, after, high, analysisProjectionPageSize)
+			page, err := nodesLightPage(ctx, db, nodesLightPageSQL(indexed, first), s.viewGen, after, high, analysisProjectionPageSize)
 			if err != nil {
 				analysisProjectionReadError(ctx, err)
 				return
@@ -104,8 +105,8 @@ func nodesLightPageSQL(indexed, first bool) string {
 		` WHERE view_gen = ? AND id ` + op + ` ? AND id <= ? ORDER BY id LIMIT ?`
 }
 
-func (s *Store) nodesLightPage(ctx context.Context, query string, args ...any) ([]*graph.Node, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+func nodesLightPage(ctx context.Context, db *sql.DB, query string, args ...any) ([]*graph.Node, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +179,7 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			return
 		}
 		ctx := s.readContext()
-		indexed, err := s.analysisProjectionIndexPresent(ctx, edgesByGenerationIndexName)
+		indexed, err := analysisProjectionIndexPresent(ctx, s.db, edgesByGenerationIndexName)
 		if err != nil {
 			analysisProjectionReadError(ctx, err)
 			return
@@ -260,9 +261,9 @@ func analysisProjectionIndexHint(indexed bool, name string) string {
 	return ""
 }
 
-func (s *Store) analysisProjectionIndexPresent(ctx context.Context, name string) (bool, error) {
+func analysisProjectionIndexPresent(ctx context.Context, db *sql.DB, name string) (bool, error) {
 	var present bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)`, name).Scan(&present)
+	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)`, name).Scan(&present)
 	return present, err
 }
 
@@ -370,7 +371,7 @@ func (s *Store) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (
 				scanErr = err
 				return
 			}
-			indexed, err := s.analysisProjectionIndexPresent(ctx, edgesByGenerationIndexName)
+			indexed, err := analysisProjectionIndexPresent(ctx, s.db, edgesByGenerationIndexName)
 			if err != nil {
 				scanErr = err
 				return
