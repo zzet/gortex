@@ -164,7 +164,7 @@ func (c dropMessagesCore) With(fields []zapcore.Field) zapcore.Core {
 }
 
 func (c dropMessagesCore) Check(entry zapcore.Entry, checked *zapcore.CheckedEntry) *zapcore.CheckedEntry {
-	if c.drop[entry.Message] && !c.Core.Enabled(zapcore.DebugLevel) {
+	if c.drop[entry.Message] && !c.Enabled(zapcore.DebugLevel) {
 		return checked
 	}
 	return c.Core.Check(entry, checked)
