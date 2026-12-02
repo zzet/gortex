@@ -49,8 +49,8 @@ var extractorVersions = map[string]int{
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
-	"javascript": 3,                                      // directly named exports and lexically shadowed bare calls carry binding evidence
-	"typescript": 5,                                      // each interface method signature gets its own node (was: same binding evidence as JavaScript)
+	"javascript": 4,                                      // locals bound by a static require() carry their module specifier (3: directly named exports and lexically shadowed bare calls carry binding evidence)
+	"typescript": 6,                                      // same binding evidence as JavaScript (5: each interface method signature gets its own node)
 	// Config files: node metadata (signatures, search signatures) now has
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.

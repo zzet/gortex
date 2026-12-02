@@ -45,11 +45,10 @@ func (s *Server) handleQueryProject(ctx context.Context, req mcp.CallToolRequest
 		prefixes = []string{prefix}
 	}
 	if len(prefixes) == 0 {
-		available := make([]string, 0, len(gc.Projects))
-		for name := range gc.Projects {
-			available = append(available, name)
+		available := gc.ProjectNames()
+		if available == nil {
+			available = []string{}
 		}
-		sort.Strings(available)
 		return NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeProjectUnknown,
 			Message:   fmt.Sprintf("no project or tracked repo named %q", project),

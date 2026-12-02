@@ -54,9 +54,9 @@ func TestWarmupPrefixCollisionPrefersPublishedCatalogOwner(t *testing.T) {
 			cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
 			require.NoError(t, err)
 			// A published owner must win even when a colliding entry precedes it.
-			cm.Global().Repos = []config.RepoEntry{{Path: rejected, Name: "src"}}
+			cm.Global().ReplaceRepos([]config.RepoEntry{{Path: rejected, Name: "src"}})
 			if includeOwner {
-				cm.Global().Repos = append(cm.Global().Repos, config.RepoEntry{Path: owner, Name: "src"})
+				cm.Global().ReplaceRepos(append(cm.Global().ReposSnapshot(), config.RepoEntry{Path: owner, Name: "src"}))
 			}
 			g.AddNode(&graph.Node{ID: "src/old.go::Owner", Name: "Owner", Kind: graph.KindFunction,
 				FilePath: "src/old.go", RepoPrefix: "src", Language: "go"})

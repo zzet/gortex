@@ -46,7 +46,7 @@ func newWarmupWALRetryFixture(t *testing.T, names ...string) *warmupWALRetryFixt
 	t.Cleanup(func() { require.NoError(t, g.Close()) })
 	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
 	require.NoError(t, err)
-	cm.Global().Repos = entries
+	cm.Global().ReplaceRepos(entries)
 	reg := parser.NewRegistry()
 	reg.Register(languages.NewGoExtractor())
 	mi := indexer.NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())

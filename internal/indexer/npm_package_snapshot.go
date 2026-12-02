@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,9 @@ type npmPackageSnapshot struct {
 	roots, workspaces map[string]string
 	files             map[string]npmPackageFileStamp
 	stampedAt         time.Time
+	manifestDigest    [sha256.Size]byte
 	lookup            resolver.NpmPackageLookup
+	repoPackages      map[string]map[string]struct{}
 }
 
 func npmPackageStamp(file string) npmPackageFileStamp {

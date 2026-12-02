@@ -1278,7 +1278,7 @@ func TestCheckoutLifecycleReloadKeepsImplicitLiveRepo(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.lc.RecordImplicit(t.Context(), root))
 	checkout := f.checkoutOf("src")
-	f.cm.Global().Repos = []config.RepoEntry{{Path: skipped, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: skipped, Name: "src"}})
 	require.NoError(t, f.cm.Global().Save())
 	// The CLI fallback removes only the unloaded configured entry, then reloads.
 	require.NoError(t, f.cm.Global().RemoveRepo(skipped))
@@ -1305,7 +1305,7 @@ func TestCheckoutLifecycleReloadKeepsNonGitImplicitLiveRepo(t *testing.T) {
 	require.NoError(t, f.lc.RecordImplicit(t.Context(), root))
 	before := f.store.GetFileNodes("implicit/lib.go")
 	require.NotEmpty(t, before)
-	f.cm.Global().Repos = nil
+	f.cm.Global().ReplaceRepos(nil)
 	require.NoError(t, f.cm.Global().Save())
 	require.NoError(t, f.cm.Reload())
 	out, err := f.lc.ApplyReload(t.Context())
@@ -1327,4 +1327,40 @@ func TestCheckoutLifecycleReloadKeepsNonGitImplicitLiveRepo(t *testing.T) {
 	require.Equal(t, 1, removed.Removed)
 	require.Nil(t, f.mi.GetMetadata("implicit"))
 	require.Empty(t, f.store.GetFileNodes("implicit/lib.go"))
+}
+
+// TestSeedReadsConfiguredReposUnderConfigLock covers Seed reading the tracked
+// repository list while another goroutine edits it. Seed's Resume can hand a
+// committed untrack to the cleanup runtime, whose configuration finalizer
+// removes the entry while Seed goes on to read the list; the read has to take
+// the same lock the writers hold, or the race detector rejects the pair.
+func TestSeedReadsConfiguredReposUnderConfigLock(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	ctx := context.Background()
+
+	gc := f.cm.Global()
+	churn := filepath.Join(f.dir, "churn-repo")
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = gc.AddRepo(config.RepoEntry{Path: churn, Name: "churn-repo"})
+			_, _ = gc.RemoveRepoIfPresent(churn)
+		}
+	}()
+
+	// Seed's outcome depends on which list snapshot it saw; only the reads
+	// themselves are under test here.
+	for range 3 {
+		_ = f.lc.Seed(ctx)
+	}
+	close(stop)
+	<-done
 }

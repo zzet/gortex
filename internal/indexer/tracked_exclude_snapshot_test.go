@@ -24,7 +24,7 @@ func TestTrackedIndexerUsesTheSharedExcludeSnapshot(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 			entry := config.RepoEntry{Path: root, Name: "app"}
 			if path == "index_all" {
-				cm.Global().Repos = []config.RepoEntry{entry}
+				cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 				_, err := mi.IndexAll()
 				require.NoError(t, err)
 			} else {

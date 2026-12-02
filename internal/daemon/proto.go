@@ -176,8 +176,10 @@ const (
 	// Callers that budget in hundreds of milliseconds — the agent hooks —
 	// therefore timed out against a perfectly healthy daemon and rendered
 	// their "daemon unreachable" fallback. Probe touches no store, no
-	// MemStats, no filesystem, and no mutex: it reads atomics and the config
-	// registry, so an in-flight reindex cannot delay it.
+	// MemStats, no filesystem, no controller mutex and no config mutex: it
+	// reads atomics, the config's published repository snapshot and the
+	// indexer registry under its short read lock, so neither an in-flight
+	// reindex nor a durable config write can delay it.
 	ControlShutdown      = "shutdown"
 	ControlProbe         = "probe"
 	ControlSearchSymbols = "search_symbols"

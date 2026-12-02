@@ -300,7 +300,7 @@ func TestSeedPrefixCollisionKeepsPersistedOwner(t *testing.T) {
 	require.NoError(t, err)
 	guardConfiguredOwner(t, f, "src")
 	before := f.familyOf("src")
-	f.cm.Global().Repos = []config.RepoEntry{{Path: second, Name: "src"}, {Path: first, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: second, Name: "src"}, {Path: first, Name: "src"}})
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
 	require.Empty(t, f.mi.AllMetadata())
@@ -310,7 +310,7 @@ func TestSeedPrefixCollisionKeepsPersistedOwner(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, families, 1)
 	// With the owner removed from config, its stale row no longer hides the replacement.
-	f.cm.Global().Repos = []config.RepoEntry{{Path: second, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: second, Name: "src"}})
 	assert.Len(t, f.mi.ResolveConfiguredRepos(t.Context(), f.cm.Global().Repos), 1)
 }
 
