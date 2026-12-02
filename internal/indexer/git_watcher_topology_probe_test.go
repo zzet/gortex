@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/thirdparty/fsnotify"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 )
 
 func TestGitWatcherRefWatchesUseOnlyExactFiles(t *testing.T) {
@@ -401,6 +402,9 @@ func TestGitWatcherTopologyRefreshDoesNotStartControlProbeBeforeStart(t *testing
 
 func TestGitWatcherAtomicRefReplacementDoesNotScheduleTopologyRetry(t *testing.T) {
 	watcher := newGitRefWatcherFixture(t)
+	// Keep the watcher's warnings, such as fsnotify reporting missed events,
+	// in the test output instead of discarding them.
+	watcher.logger = zaptest.NewLogger(t)
 	watcher.topologyProbeInterval = time.Hour
 	watcher.debounce = 5 * time.Millisecond
 	watcher.topologyRetryBase = time.Hour
@@ -435,15 +439,45 @@ func TestGitWatcherAtomicRefReplacementDoesNotScheduleTopologyRetry(t *testing.T
 	if err := os.WriteFile(replacement, []byte(strings.Repeat("1", 40)+"\n"), 0o644); err != nil {
 		t.Fatalf("write replacement ref: %v", err)
 	}
+	// Record when the watcher reacts to the replacement (a ref event reached
+	// its debounced refresh) and when it registers the new file, so a failure
+	// says which step did not happen.
+	var replacedAt, reactedAt, reregisteredAt atomic.Int64
+	watcher.mu.Lock()
+	watcher.reconcileTimerEntered = func() {
+		if replacedAt.Load() != 0 {
+			reactedAt.CompareAndSwap(0, time.Now().UnixNano())
+		}
+	}
+	watcher.mu.Unlock()
+	replacedAt.Store(time.Now().UnixNano())
 	if err := os.Rename(replacement, activeRef); err != nil {
 		t.Fatalf("atomically replace active ref: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && activeAdds.Load() < 2 {
-		time.Sleep(time.Millisecond)
+	waitForRegistration := func(limit time.Duration) {
+		deadline := time.Now().Add(limit)
+		for time.Now().Before(deadline) && activeAdds.Load() < 2 {
+			time.Sleep(time.Millisecond)
+		}
+		if activeAdds.Load() >= 2 {
+			reregisteredAt.CompareAndSwap(0, time.Now().UnixNano())
+		}
 	}
+	waitForRegistration(2 * time.Second)
 	if got := activeAdds.Load(); got != 2 {
-		t.Fatalf("active-ref registrations after atomic replacement = %d, want 2", got)
+		// Keep watching for a while only to tell a late reaction from a
+		// missing one; the test fails either way.
+		waitForRegistration(10 * time.Second)
+		since := func(at int64) string {
+			if at == 0 {
+				return "never, within 12s"
+			}
+			return time.Duration(at - replacedAt.Load()).String()
+		}
+		t.Fatalf("active-ref registrations after atomic replacement = %d, want 2 within 2s "+
+			"(reaction to a ref event: %s; new file registered: %s). A reaction without a "+
+			"registration means no Remove or Rename event was delivered for the replaced file",
+			got, since(reactedAt.Load()), since(reregisteredAt.Load()))
 	}
 	if reason := watcher.topologyDegradedReason(); reason != "" {
 		t.Fatalf("normal atomic ref replacement entered topology degradation: %s", reason)
