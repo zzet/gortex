@@ -2684,8 +2684,14 @@ func keepSharedNodeCopy(prev, n *Node) bool {
 // that take the resolver mutex graph-wide, so no concurrent reader is
 // expected to depend on cross-side atomicity during warmup.
 func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
+	g.AddBatchObserved(nodes, edges, "")
+}
+
+// AddBatchObserved reports whether a node from the exact path was accepted
+// and still owned its identity at the end of the shard's write.
+func (g *Graph) AddBatchObserved(nodes []*Node, edges []*Edge, targetPath string) bool {
 	if len(nodes) == 0 && len(edges) == 0 {
-		return
+		return false
 	}
 	// Structural-shape backstop: the first rejecting boundary owns the event.
 	var rejected []*Edge
@@ -2736,12 +2742,14 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 	var addedEdges []*Edge
 	incompleteReceipt := false
 	replacedEdge := false
+	targetAccepted := false
 	for i := range g.shards {
 		if len(nodesByShard[i]) == 0 && len(outEdgesByShard[i]) == 0 && len(inEdgesByShard[i]) == 0 {
 			continue
 		}
 		s := g.shards[i]
 		s.mu.Lock()
+		var acceptedTargetIDs map[string]struct{}
 		for _, n := range nodesByShard[i] {
 			old := s.nodes[n.ID]
 			// Fallbacks only fill missing/proxy nodes. Check under the shard
@@ -2751,10 +2759,22 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 			}
 			nodeMutation = true
 			g.addNodeLocked(s, n)
+			if targetPath != "" && !targetAccepted && n.FilePath == targetPath && s.nodes[n.ID] == n {
+				if acceptedTargetIDs == nil {
+					acceptedTargetIDs = make(map[string]struct{})
+				}
+				acceptedTargetIDs[n.ID] = struct{}{}
+			}
 			if old == nil {
 				addedNodes = append(addedNodes, n)
 			} else if old.Name != n.Name || old.QualName != n.QualName || old.FilePath != n.FilePath || old.Kind != n.Kind || old.RepoPrefix != n.RepoPrefix {
 				incompleteReceipt = true
+			}
+		}
+		for id := range acceptedTargetIDs {
+			if s.nodes[id].FilePath == targetPath {
+				targetAccepted = true
+				break
 			}
 		}
 		// Out-side writes own the "was this a new insert?" signal that
@@ -2818,6 +2838,7 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 		}
 		g.recordAddedEdgeForReceipts(e, file)
 	}
+	return targetAccepted
 }
 
 // AddEdge inserts or updates a directed edge in the graph. Locks both
