@@ -71,6 +71,9 @@ const (
 	// coordinator a transition is driving a rebuild with is running and not
 	// registered; the administrative surfaces count those, this level does not.
 	Coordinators = "views_coordinators"
+	// CheckoutSearcherParkedBytes estimates the index memory held between
+	// coordinators for a checkout whose route survives a stop.
+	CheckoutSearcherParkedBytes = "views_checkout_searcher_parked_bytes"
 
 	// GenerationPublishedTotal, GenerationSupersededTotal and
 	// GenerationRetiredTotal are the payload generation lifecycle, by who
@@ -195,6 +198,8 @@ const (
 	// tree, and how often a moved working tree made the cached one miss.
 	CheckoutSearcherBuiltTotal       = "views_checkout_searcher_built_total"
 	CheckoutSearcherInvalidatedTotal = "views_checkout_searcher_invalidated_total"
+	// CheckoutSearcherRebuildTotal breaks successful full builds down by reason.
+	CheckoutSearcherRebuildTotal = "views_checkout_searcher_rebuild_total"
 
 	// LSPWorkspaceTotal counts admissions to the per-checkout language-server
 	// workspace cap, by what the admission did.
@@ -529,6 +534,15 @@ const (
 	OwnerRefView  = "ref_view"
 )
 
+// Reasons a checkout text searcher was rebuilt and installed.
+const (
+	CheckoutRebuildFirstUse         = "first_use"
+	CheckoutRebuildCommitMoved      = "commit_moved"
+	CheckoutRebuildCommitMovedAlias = "commit_moved_alias"
+	CheckoutRebuildCommitMovedLarge = "commit_moved_large"
+	CheckoutRebuildNoManifest       = "no_manifest"
+)
+
 // Retire refusal reasons. They name what was still holding the generation,
 // which is exactly the set of things the retire guard checks.
 const (
@@ -729,7 +743,8 @@ var catalog = map[string]spec{
 	ViewBuildWaitSeconds: {kind: kindDuration, labels: []labelSpec{
 		{name: LabelPriority, values: []string{BuildPriorityInteractive, BuildPriorityBackground}},
 	}},
-	Coordinators: {kind: kindGauge},
+	Coordinators:                {kind: kindGauge},
+	CheckoutSearcherParkedBytes: {kind: kindGauge},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},
@@ -828,6 +843,12 @@ var catalog = map[string]spec{
 
 	CheckoutSearcherBuiltTotal:       {kind: kindCounter},
 	CheckoutSearcherInvalidatedTotal: {kind: kindCounter},
+	CheckoutSearcherRebuildTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{
+			CheckoutRebuildFirstUse, CheckoutRebuildCommitMoved, CheckoutRebuildCommitMovedAlias,
+			CheckoutRebuildCommitMovedLarge, CheckoutRebuildNoManifest,
+		}},
+	}},
 
 	LSPWorkspaceTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelEvent, values: []string{
