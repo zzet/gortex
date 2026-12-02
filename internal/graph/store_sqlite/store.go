@@ -66,6 +66,8 @@ type backgroundCheckpointCoordination struct {
 }
 
 type storeCore struct {
+	symbolSearchErrorCounts symbolSearchErrorCounters
+
 	// payloadInputIdentity is an opaque process-unique value, not an owner handle.
 	payloadInputIdentity atomic.Uint64
 
@@ -3957,23 +3959,25 @@ func (s *Store) queryEdgesSQL(q string, args ...any) []*graph.Edge {
 
 // scanEdgeRows is queryEdgesSQL's scan over already-open rows; it closes them.
 func (s *Store) scanEdgeRows(rows *sql.Rows) []*graph.Edge {
+	out, err := s.scanEdgeRowsContext(rows)
+	panicOnFatal(err)
+	return out
+}
+
+func (s *Store) scanEdgeRowsContext(rows *sql.Rows) ([]*graph.Edge, error) {
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
 		e, err := s.scanEdgeCursor(rows)
 		if err != nil {
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 		if e == nil {
 			continue
 		}
 		out = append(out, e)
 	}
-	if err := rows.Err(); err != nil {
-		panicOnFatal(err)
-	}
-	return out
+	return out, rows.Err()
 }
 
 // queryNodesSQL is the node-shaped sibling of queryEdgesSQL, with the same

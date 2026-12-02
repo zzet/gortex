@@ -711,24 +711,38 @@ func (s *Store) queryEdgeCandidatesSQLContext(ctx context.Context, query string,
 // edgesByNodeIDs runs the chunked IN-list edge fetch keyed on the given
 // column (from_id or to_id), grouping results by the supplied key extractor.
 func (s *Store) edgesByNodeIDs(ids []string, col string, key func(*graph.Edge) string) map[string][]*graph.Edge {
+	out, err := s.edgesByNodeIDsContext(context.Background(), ids, col, key)
+	panicOnFatal(err)
+	return out
+}
+
+func (s *Store) edgesByNodeIDsContext(ctx context.Context, ids []string, col string, key func(*graph.Edge) string) (map[string][]*graph.Edge, error) {
 	uniq := dedupeNonEmpty(ids)
 	if len(uniq) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string][]*graph.Edge, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE ` + col + ` IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
-		for _, e := range s.queryEdgesSQL(q, append(toAnyArgs(chunk), s.viewGen)...) {
+		rows, err := s.db.QueryContext(ctx, q, append(toAnyArgs(chunk), s.viewGen)...)
+		if err != nil {
+			return out, err
+		}
+		edges, err := s.scanEdgeRowsContext(rows)
+		for _, e := range edges {
 			if e == nil {
 				continue
 			}
 			k := key(e)
 			out[k] = append(out[k], e)
 		}
+		if err != nil {
+			return out, err
+		}
 	}
-	return out
+	return out, nil
 }
 
 // dedupeNonEmpty drops empties and duplicates, preserving first-seen order.
