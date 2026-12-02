@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -29,71 +30,119 @@ func analysisPlaceholders(count int) string {
 }
 
 func (s *Store) LoadActiveAnalysisHeader(formatVersion uint32) (graph.AnalysisGenerationHeader, bool, error) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	tx, err := s.beginAnalysisWrite()
+	ctx := s.readContext()
+	// Sample before the SQLite snapshot can see the active pointer. A graph
+	// write can invalidate that pointer while this reader still sees its old
+	// snapshot, so never stamp the header with a revision sampled afterward.
+	revision := s.analysisRevision()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.AnalysisGenerationHeader{}, false, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-	var generationID int64
-	if err := tx.QueryRow(
-		`SELECT generation_id FROM analysis_active_generation WHERE view_gen = ? AND slot = 1`,
-		s.viewGen,
-	).Scan(&generationID); err != nil {
-		if err == sql.ErrNoRows {
-			return graph.AnalysisGenerationHeader{}, false, nil
-		}
+	defer func() { _ = tx.Rollback() }()
+	generationID, owned, err := s.activeAnalysisPointer(ctx, tx)
+	if err == sql.ErrNoRows {
+		return graph.AnalysisGenerationHeader{}, false, nil
+	}
+	if err != nil {
 		return graph.AnalysisGenerationHeader{}, false, err
 	}
-	header, state, err := loadAnalysisGenerationHeaderTx(tx, generationID)
-	if err == nil && state == analysisGenerationReady && header.FormatVersion == formatVersion {
-		header, err = validateAnalysisGenerationTx(tx, generationID)
+	header, found, err := readAnalysisHeader(ctx, tx, generationID, owned, formatVersion)
+	var corruption invalidAnalysisGeneration
+	if errors.As(err, &corruption) {
+		// Release the read snapshot before joining the writer lane. The
+		// writer rechecks the exact pointer and defect before clearing it.
+		if err := tx.Rollback(); err != nil {
+			return graph.AnalysisGenerationHeader{}, false, err
+		}
+		return graph.AnalysisGenerationHeader{}, false, s.clearCorruptActiveAnalysis(ctx, generationID, formatVersion)
 	}
-	if err != nil || state != analysisGenerationReady {
-		reason := err
-		if reason == nil {
-			reason = fmt.Errorf("state is %d, want ready", state)
-		}
-		if _, clearErr := tx.Exec(`DELETE FROM analysis_active_generation WHERE view_gen = ? AND slot = 1 AND generation_id = ?`, s.viewGen, generationID); clearErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, clearErr
-		}
-		if _, staleErr := tx.Exec(`UPDATE analysis_generations SET state = ? WHERE generation_id = ?`, analysisGenerationStale, generationID); staleErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, staleErr
-		}
-		// analysisGenerationPresent is the mutation hot path's latch and it
-		// lives on the shared storeCore, so it may only be cleared once NO
-		// view's pointer remains. Dropping it because this view's pointer went
-		// away would let the next graph mutation skip durable invalidation
-		// while another view still has an active analysis — the one way a
-		// restart could resurrect stale analysis.
-		remaining, remainingErr := analysisPointerPresentTx(tx)
-		if remainingErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, remainingErr
-		}
-		if commitErr := tx.Commit(); commitErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, commitErr
-		}
-		committed = true
-		s.analysisGenerationPresent = remaining
-		return graph.AnalysisGenerationHeader{}, false, fmt.Errorf("%w: generation %d: %v", graph.ErrAnalysisGenerationCorrupt, generationID, reason)
-	}
-	if header.FormatVersion != formatVersion {
-		return graph.AnalysisGenerationHeader{}, false, nil
+	if err != nil || !found {
+		return graph.AnalysisGenerationHeader{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return graph.AnalysisGenerationHeader{}, false, err
 	}
-	committed = true
-	// A persisted build revision belongs to the previous process after reopen.
-	// Return the current process revision as the publication receipt instead.
-	header.GraphRevision = s.analysisRevision()
+	if s.analysisRevision() != revision {
+		return graph.AnalysisGenerationHeader{}, false, nil
+	}
+	// The persisted build revision can belong to a prior process. Its durable
+	// pointer and this process revision form the receipt for publication.
+	header.GraphRevision = revision
 	return header, true, nil
+}
+
+func (s *Store) activeAnalysisPointer(ctx context.Context, tx *sql.Tx) (generationID int64, owned bool, err error) {
+	err = tx.QueryRowContext(ctx, `
+		SELECT a.generation_id, COALESCE(g.view_gen = a.view_gen, 0)
+		FROM analysis_active_generation a
+		LEFT JOIN analysis_generations g ON g.generation_id = a.generation_id
+		WHERE a.view_gen = ? AND a.slot = 1`, s.viewGen).Scan(&generationID, &owned)
+	return generationID, owned, err
+}
+
+func readAnalysisHeader(ctx context.Context, tx *sql.Tx, generationID int64, owned bool, formatVersion uint32) (graph.AnalysisGenerationHeader, bool, error) {
+	if !owned {
+		return graph.AnalysisGenerationHeader{}, false, invalidAnalysisGeneration("manifest missing from the active view")
+	}
+	header, state, err := loadAnalysisGenerationHeaderTxContext(ctx, tx, generationID)
+	if err != nil {
+		return graph.AnalysisGenerationHeader{}, false, err
+	}
+	if state != analysisGenerationReady {
+		return graph.AnalysisGenerationHeader{}, false, invalidAnalysisGeneration(fmt.Sprintf("state is %d, want ready", state))
+	}
+	if header.FormatVersion != formatVersion {
+		return graph.AnalysisGenerationHeader{}, false, nil
+	}
+	header, err = validateAnalysisGenerationTxContext(ctx, tx, generationID)
+	return header, err == nil, err
+}
+
+func (s *Store) clearCorruptActiveAnalysis(ctx context.Context, generationID int64, formatVersion uint32) (err error) {
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer s.writeMu.Unlock()
+	owner, err := s.beginOwnedAnalysisWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer owner.finish(&err)
+	tx := owner.tx
+	current, owned, err := s.activeAnalysisPointer(ctx, tx)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current != generationID {
+		return nil
+	}
+	_, _, err = readAnalysisHeader(ctx, tx, generationID, owned, formatVersion)
+	var corruption invalidAnalysisGeneration
+	if !errors.As(err, &corruption) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM analysis_active_generation WHERE view_gen = ? AND slot = 1 AND generation_id = ?`, s.viewGen, generationID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE analysis_generations SET state = ? WHERE view_gen = ? AND generation_id = ?`, analysisGenerationStale, s.viewGen, generationID); err != nil {
+		return err
+	}
+	// Other views' pointers and unfinished builders still need the next
+	// graph write to run durable invalidation.
+	var remaining bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM analysis_active_generation LIMIT 1)
+		OR EXISTS(SELECT 1 FROM analysis_generations WHERE state = ? LIMIT 1)`, analysisGenerationBuilding).Scan(&remaining); err != nil {
+		return err
+	}
+	if err := owner.commit(ctx); err != nil {
+		return err
+	}
+	s.analysisGenerationPresent = remaining
+	return fmt.Errorf("%w: generation %d: %v", graph.ErrAnalysisGenerationCorrupt, generationID, corruption)
 }
 
 // ensureAnalysisGenerationReadableLocked is the single gate every bounded
@@ -121,17 +170,6 @@ func (s *Store) ensureAnalysisGenerationReadable(ctx context.Context, reader ana
 		return graph.ErrAnalysisGenerationInactive
 	}
 	return err
-}
-
-// analysisPointerPresentTx reports whether any view generation still has an
-// active analysis pointer. It is the durable half of the shared
-// analysisGenerationPresent latch.
-func analysisPointerPresentTx(tx *sql.Tx) (bool, error) {
-	var present int
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM analysis_active_generation LIMIT 1)`).Scan(&present); err != nil {
-		return false, err
-	}
-	return present != 0, nil
 }
 
 func scanAnalysisNode(scanner interface{ Scan(...any) error }) (graph.AnalysisNodeMetric, error) {
