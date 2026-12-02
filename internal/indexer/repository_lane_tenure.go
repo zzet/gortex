@@ -60,7 +60,7 @@ func (c *repositoryMutationCoordinator) noteLaneWait(batch, lane int) {
 }
 
 // beginLaneTenureLocked records holder as the lane's tenant from now on, the
-// caller having just taken the lane token. waited says the caller was counted
+// caller having just acquired the lane. waited says the caller was counted
 // as waiting for the lane. c.mu is held.
 func (c *repositoryMutationCoordinator) beginLaneTenureLocked(holder OutputMutationEntry, waited bool) {
 	if waited {
@@ -75,8 +75,8 @@ func (c *repositoryMutationCoordinator) beginLaneTenure(holder OutputMutationEnt
 	c.mu.Unlock()
 }
 
-// endLaneTenureLocked closes the current tenure before the lane token goes
-// back, so it never closes the next tenant's. c.mu is held.
+// endLaneTenureLocked closes the current tenure before handoff, so it never
+// closes the next tenant's. c.mu is held.
 func (c *repositoryMutationCoordinator) endLaneTenureLocked() {
 	lt := &c.laneTelemetry
 	if lt.tenant.since.IsZero() {

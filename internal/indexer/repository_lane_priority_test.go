@@ -11,13 +11,12 @@ import (
 )
 
 // The canonical publication collector witnesses a physical grant in the
-// cancellation test. It carries the edit's origin for fixture construction.
-// Bind the explicit admission class here when introducing the queue.
+// cancellation test. The class uses the same marker as a real edit ticket.
 func repositoryLaneEditContextForTest(t *testing.T, ctx context.Context) context.Context {
 	t.Helper()
 	record := NewPublicationPhaseRecorder(1, 1).Begin("", "queue-edit", PublicationSourceMCPEdit, time.Now())
 	require.True(t, record.bindCanonicalTicket(1, time.Now()))
-	return context.WithValue(ctx, publicationStampsKey{}, record.newCanonicalPatchStamps())
+	return withInteractiveRepositoryLane(context.WithValue(ctx, publicationStampsKey{}, record.newCanonicalPatchStamps()))
 }
 
 func TestLaneAdmitsInteractiveBeforeQueuedBackground(t *testing.T) {

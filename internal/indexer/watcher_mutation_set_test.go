@@ -59,6 +59,29 @@ func TestWatcherMutationSetParsesWholeFrontierBeforeResolution(t *testing.T) {
 	require.Same(t, mi, current.repositoryMutationOwner)
 	w.degradedNoFsnotify = true
 	t.Cleanup(func() { require.NoError(t, w.Stop()) })
+	lane := current.attachedRepositoryMutationCoordinator()
+	require.NotNil(t, lane)
+	release, held := lane.tryExclusive(OutputEntryDeferredPasses)
+	require.True(t, held)
+	release = sync.OnceFunc(release)
+	order := make(chan string, 2)
+	backgroundDone := make(chan error, 1)
+	go func() {
+		backgroundDone <- lane.runExclusiveFor(context.Background(), OutputEntryWatcherPatchGraph, func() error {
+			order <- "filesystem"
+			return nil
+		})
+	}()
+	t.Cleanup(func() {
+		release()
+		select {
+		case err := <-backgroundDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Error("background contender did not join")
+		}
+	})
+	require.Eventually(t, func() bool { return lane.laneStatus("repo", time.Now()).LaneWaiting == 1 }, time.Second, time.Millisecond)
 	writeTestFile(t, caller, "package pair\nfunc Caller(){Renamed()}\n")
 	writeTestFile(t, target, "package pair\nfunc Renamed(){}\n")
 	var mu sync.Mutex
@@ -68,6 +91,9 @@ func TestWatcherMutationSetParsesWholeFrontierBeforeResolution(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		resolveCalls++
+		if resolveCalls == 1 {
+			order <- "edit"
+		}
 		targetPresent = len(g.FindNodesByName("Renamed")) == 1
 	}
 	idx.incrementalCatchupHook = func(kind string, _ []string) {
@@ -83,6 +109,14 @@ func TestWatcherMutationSetParsesWholeFrontierBeforeResolution(t *testing.T) {
 	tickets, err := w.EnqueueFileMutations(context.Background(), []string{caller, target, caller})
 	require.NoError(t, err)
 	require.Len(t, tickets, 2)
+	require.Eventually(t, func() bool { return lane.laneStatus("repo", time.Now()).LaneWaiting == 2 }, time.Second, time.Millisecond)
+	release()
+	select {
+	case first := <-order:
+		require.Equal(t, "edit", first, "real edit tickets must outrank the earlier background patch")
+	case <-time.After(5 * time.Second):
+		t.Fatal("neither queued lane contender entered")
+	}
 	for _, ticket := range tickets {
 		result := awaitMutationSetTicket(t, ticket)
 		require.NoError(t, result.Err)

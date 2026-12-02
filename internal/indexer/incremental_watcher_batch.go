@@ -952,6 +952,17 @@ type pointBatchObservation struct {
 	duplicates map[string]uint64
 }
 
+func (w *Watcher) mutationSetHasCurrentToolTicket(frontier map[string]uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for path, generation := range frontier {
+		if w.pendingGeneration[path] == generation && w.mutationWaiters[path][generation].tool {
+			return true
+		}
+	}
+	return false
+}
+
 // reindexMutationPathsObserved shares the explicit set executor. A coalesced
 // point set also carries the before-images and per-file outcomes used for the
 // normal point notifications. Native and explicit storm callers keep their
@@ -965,6 +976,9 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 	if stamps != nil {
 		stamps.markDirectSharedOwnerEntry()
 		ctx = context.WithValue(ctx, publicationStampsKey{}, stamps)
+	}
+	if force && w.mutationSetHasCurrentToolTicket(frontier) {
+		ctx = withInteractiveRepositoryLane(ctx)
 	}
 	// Like explicit sets, this batch retains the lane's conservative source
 	// witness. Aggregate counts cannot prove an unchanged point-source read.

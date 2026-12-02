@@ -3188,8 +3188,15 @@ func (w *Watcher) patchGraphPointAttempt(
 	publication *pointPublicationAttempt,
 	deadline time.Time,
 ) error {
-	if !w.generationCurrent(path, generation) {
-		return errMutationSuperseded
+	interactive := false
+	if generation != 0 {
+		w.mu.Lock()
+		current := w.pendingGeneration[path] == generation
+		interactive = current && w.mutationWaiters[path][generation].tool
+		w.mu.Unlock()
+		if !current {
+			return errMutationSuperseded
+		}
 	}
 	var pending symbolChangeNotification
 	// w.indexer carries the stable lane installed when this watcher was
@@ -3198,6 +3205,9 @@ func (w *Watcher) patchGraphPointAttempt(
 	// the raw patch.
 	laneCtx, cancelLane := w.mutationLaneContext(deadline)
 	laneCtx = publication.withContext(laneCtx)
+	if interactive {
+		laneCtx = withInteractiveRepositoryLane(laneCtx)
+	}
 	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
 	err := w.indexer.coordinateRepositoryMutationPreparedSource(laneCtx, OutputEntryWatcherPatchGraph, preparation, func(observe func(*OutputSourceContent)) error {
 		idx := w.currentMutationIndexer()

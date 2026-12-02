@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -96,10 +97,12 @@ type repositoryMutationWaiter struct {
 type repositoryMutationCoordinator struct {
 	mu sync.Mutex
 
-	lane        chan struct{}
-	laneRelease chan struct{} // lazily shared by waiters for the next lane return, guarded by mu
-	work        sync.WaitGroup
-	closeDrain  chan struct{}
+	laneBusy      atomic.Bool // includes a reserved handoff, changed only under mu
+	laneWaiters   [2][]*repositoryLaneWaiter
+	laneAgedGrant bool          // the preceding grant was the one aging exception
+	laneRelease   chan struct{} // lazily shared by observers of the next return, guarded by mu
+	work          sync.WaitGroup
+	closeDrain    chan struct{}
 
 	// batchMutationGate is shared by every stable repository lane owned by a
 	// MultiIndexer. Admission takes the read side before a lane: a queued batch
@@ -136,9 +139,7 @@ type repositoryMutationCoordinator struct {
 }
 
 func newRepositoryMutationCoordinator(executor repositoryMutationExecutor) *repositoryMutationCoordinator {
-	lane := make(chan struct{}, 1)
-	lane <- struct{}{}
-	return &repositoryMutationCoordinator{lane: lane, executor: executor}
+	return &repositoryMutationCoordinator{executor: executor}
 }
 
 func (c *repositoryMutationCoordinator) reconcile(
@@ -208,8 +209,10 @@ func (c *repositoryMutationCoordinator) drain() {
 		if batchMutationGate != nil {
 			batchMutationGate.RLock()
 		}
-		c.noteLaneWait(-1, 1)
-		<-c.lane
+		// Reconcile work is durable even if its submitting caller stops waiting.
+		if waiter := c.enqueueLane(repositoryLaneBackground); waiter != nil {
+			<-waiter.ready
+		}
 
 		c.mu.Lock()
 		if len(c.waiters) == 0 {
@@ -452,15 +455,11 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 		return err
 	}
 
-	c.noteLaneWait(-1, 1)
 	laneTiming := beginCanonicalLaneWait(ctx)
-	select {
-	case <-ctx.Done():
-		c.noteLaneWait(0, -1)
-		return ctx.Err()
-	case <-c.lane:
-		laneTiming.canonicalLaneAcquired()
+	if err := c.acquireLane(ctx, repositoryLanePriorityFor(ctx, holder)); err != nil {
+		return err
 	}
+	laneTiming.canonicalLaneAcquired()
 	c.beginLaneTenure(holder, true)
 	defer c.releaseLane()
 	if err := ctx.Err(); err != nil {
@@ -483,12 +482,12 @@ func (c *repositoryMutationCoordinator) closeAdmissionLocked() {
 // laneReleasedIfBusy is a snapshot, not an admission or lane reservation.
 // Sharing the release lock makes the busy recheck and registration atomic.
 func (c *repositoryMutationCoordinator) laneReleasedIfBusy() <-chan struct{} {
-	if c == nil || len(c.lane) != 0 {
+	if c == nil || !c.laneBusy.Load() {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || len(c.lane) != 0 {
+	if c.closed || !c.laneBusy.Load() {
 		return nil
 	}
 	if c.laneRelease == nil {
@@ -505,7 +504,7 @@ func (c *repositoryMutationCoordinator) releaseLane() {
 
 func (c *repositoryMutationCoordinator) releaseLaneLocked() {
 	c.endLaneTenureLocked()
-	c.lane <- struct{}{}
+	c.handoffLaneLocked()
 	c.signalLaneWaitersLocked()
 }
 
@@ -780,16 +779,17 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		c.work.Done()
 		return nil, false
 	}
-	select {
-	case <-c.lane:
-	default:
+	c.mu.Lock()
+	if !c.tryTakeLaneLocked() {
+		c.mu.Unlock()
 		if gate != nil {
 			gate.RUnlock()
 		}
 		c.work.Done()
 		return nil, false
 	}
-	c.beginLaneTenure(holder, false)
+	c.beginLaneTenureLocked(holder, false)
+	c.mu.Unlock()
 	return func() {
 		c.releaseLane()
 		if gate != nil {
