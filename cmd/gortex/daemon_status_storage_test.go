@@ -36,8 +36,10 @@ func TestStatusStorageReportsTheStoreWAL(t *testing.T) {
 		return store.WALReclaimStats().ThresholdBytes > 0
 	}, 5*time.Second, time.Millisecond)
 
+	require.ErrorIs(t, store.ClassifySymbolSearchReadError(t.Context(), context.Canceled), context.Canceled)
 	st := storageStatusFor(store)
 	require.NotNil(t, st, "a SQLite store must produce a storage block")
+	assert.Equal(t, &daemon.SymbolSearchErrorStatus{Cancelled: 1}, st.SymbolSearchErrors)
 	assert.Positive(t, st.DBBytes)
 	assert.GreaterOrEqual(t, st.WALPendingFrames, int64(0), "the wal-index of a live store is readable")
 	wantEstimate, wantPending := store.CloseCheckpointEstimate()
@@ -52,7 +54,7 @@ func TestStatusStorageReportsTheStoreWAL(t *testing.T) {
 	body, err := json.Marshal(daemon.StatusResponse{Storage: st})
 	require.NoError(t, err)
 	for _, key := range []string{`"storage"`, `"wal_bytes"`, `"wal_pending_frames"`,
-		`"close_checkpoint_estimate_ms"`, `"wal_checkpoint"`, `"frames_unobserved"`, `"wal_reclaim"`, `"urgent_attempts"`, `"pause_drain"`, `"pause_truncate"`, `"resets"`, `"deferrals"`, `"pause_max_ms"`} {
+		`"close_checkpoint_estimate_ms"`, `"wal_checkpoint"`, `"frames_unobserved"`, `"wal_reclaim"`, `"symbol_search_errors"`, `"cancelled":1`, `"urgent_attempts"`, `"pause_drain"`, `"pause_truncate"`, `"resets"`, `"deferrals"`, `"pause_max_ms"`} {
 		assert.Contains(t, string(body), key)
 	}
 }
