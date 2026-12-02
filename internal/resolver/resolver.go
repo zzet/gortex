@@ -1052,9 +1052,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	}
 	var processed atomic.Int64
 	progressDone := make(chan struct{})
+	progressExited := make(chan struct{})
 	var progressOnce sync.Once
+	// stopProgress also waits for the ticker goroutine, so no late tick can
+	// report "resolving references" after the caller has moved on.
 	stopProgress := func() {
 		progressOnce.Do(func() { close(progressDone) })
+		<-progressExited
 	}
 	defer stopProgress()
 	// The same tick feeds the caller's progress reporter (a CLI spinner, an
@@ -1062,6 +1066,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// "resolving references" stage.
 	reporter := progress.FromContext(ctx)
 	go func() {
+		defer close(progressExited)
 		t := time.NewTicker(3 * time.Second)
 		defer t.Stop()
 		for {

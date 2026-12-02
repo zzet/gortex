@@ -1,23 +1,36 @@
 package indexer
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestOneShotShadowBudgetFor(t *testing.T) {
 	const gib = int64(1) << 30
+	const noRuntimeLimit = int64(math.MaxInt64)
 	for _, tc := range []struct {
+		name     string
 		physical uint64
+		cgroup   uint64
+		runtime  int64
 		want     int64
 	}{
-		{0, defaultShadowProcessBudgetBytes},       // unknown host: daemon default
-		{2 << 30, defaultShadowProcessBudgetBytes}, // a quarter is below the floor
-		{16 << 30, 4 * gib},                        // a quarter of RAM
-		{128 << 30, 32 * gib},                      // the reporter's 128 GB host
+		{"unknown host", 0, 0, noRuntimeLimit, defaultShadowProcessBudgetBytes},
+		{"small host hits the floor", 2 << 30, 0, noRuntimeLimit, defaultShadowProcessBudgetBytes},
+		{"a quarter of RAM", 16 << 30, 0, noRuntimeLimit, 4 * gib},
+		{"128 GB host", 128 << 30, 0, noRuntimeLimit, 32 * gib},
+		{"cgroup limit below RAM", 128 << 30, 8 << 30, noRuntimeLimit, 2 * gib},
+		{"4 GiB container hits the floor", 128 << 30, 4 << 30, noRuntimeLimit, defaultShadowProcessBudgetBytes},
+		{"implausible cgroup value ignored", 16 << 30, 1 << 62, noRuntimeLimit, 4 * gib},
+		{"GOMEMLIMIT below RAM", 128 << 30, 0, 12 << 30, 3 * gib},
+		{"smallest of the three", 128 << 30, 16 << 30, 8 << 30, 2 * gib},
+		{"runtime limit on an unknown host", 0, 0, 20 << 30, 5 * gib},
 	} {
-		if got := oneShotShadowBudgetFor(tc.physical); got != tc.want {
-			t.Errorf("oneShotShadowBudgetFor(%d) = %d, want %d", tc.physical, got, tc.want)
+		if got := oneShotShadowBudgetFor(tc.physical, tc.cgroup, tc.runtime); got != tc.want {
+			t.Errorf("%s: oneShotShadowBudgetFor = %d, want %d", tc.name, got, tc.want)
 		}
 	}
-	if got := oneShotShadowBudgetFor(^uint64(0)); got <= 0 {
+	if got := oneShotShadowBudgetFor(^uint64(0), 0, noRuntimeLimit); got <= 0 {
 		t.Fatalf("oneShotShadowBudgetFor(max) = %d: the budget wrapped", got)
 	}
 
@@ -27,7 +40,7 @@ func TestOneShotShadowBudgetFor(t *testing.T) {
 	if weight <= defaultShadowProcessBudgetBytes {
 		t.Fatalf("9,000 files weigh %d, not past the daemon budget", weight)
 	}
-	if weight > oneShotShadowBudgetFor(16<<30) {
+	if weight > oneShotShadowBudgetFor(16<<30, 0, noRuntimeLimit) {
 		t.Fatalf("9,000 files weigh %d, past the one-shot budget of a 16 GB host", weight)
 	}
 }

@@ -355,7 +355,11 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 			if sigCtx.Err() != nil {
 				return fmt.Errorf("interrupted; no agent files were written and the temporary index was removed")
 			}
+			// Nothing below reads the graph: free the store's disk now, and
+			// hand Ctrl-C back to its default while agent files are written.
+			cleanup()
 		}
+		stopSignals()
 	}
 
 	prog.Stage(stageAdapters, "")

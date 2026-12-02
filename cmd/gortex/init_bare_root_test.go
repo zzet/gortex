@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -18,10 +19,13 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/progress"
+	"github.com/zzet/gortex/internal/search"
 )
 
 // initTestGit pins git's environment for the fixtures and the code under test.
@@ -346,6 +350,9 @@ func TestSweepStaleInitStores(t *testing.T) {
 	freshOrphan := mk("gortex-init-store-fresh", map[string]string{"init.sqlite": "x"})
 	halfWritten := mk("gortex-init-store-half", map[string]string{initStoreOwnerFile: "", "init.sqlite": "x"})
 	unrelated := mk("not-an-init-store", map[string]string{initStoreOwnerFile: fmt.Sprintf("%d\n", deadPID)})
+	// Another host's dead-looking pid says nothing about this host: kept
+	// while fresh.
+	otherHost := mk("gortex-init-store-otherhost", map[string]string{initStoreOwnerFile: fmt.Sprintf("%d\nsome-other-host.invalid\n", deadPID), "init.sqlite": "x"})
 
 	old := time.Now().Add(-2 * initStoreOrphanAge)
 	for _, p := range []string{filepath.Join(oldOrphan, "init.sqlite"), oldOrphan} {
@@ -367,9 +374,55 @@ func TestSweepStaleInitStores(t *testing.T) {
 			t.Errorf("stale store %s was not removed (err=%v)", gone, err)
 		}
 	}
-	for _, kept := range []string{liveOwner, freshOrphan, halfWritten, unrelated, link, filepath.Join(target, "keep")} {
+	for _, kept := range []string{liveOwner, freshOrphan, halfWritten, unrelated, otherHost, link, filepath.Join(target, "keep")} {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Errorf("%s must survive the sweep: %v", kept, err)
 		}
+	}
+}
+
+// Startup orphan maintenance keeps a configured bare root's prefix when its
+// mapping fails at boot — two worktrees and main/ on a detached HEAD after a
+// bisect — so the corpus it already has is not purged (#1746).
+func TestWarmupKnownPrefixesKeepUnmappedBareRoot(t *testing.T) {
+	git := initTestGit(t)
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := filepath.Join(tmp, "seed")
+	writeInitTree(t, seed, map[string]string{"pkg/a.go": "package pkg\n"})
+	git("", "init", "-q", "-b", "main", "--", seed)
+	git(seed, "add", "-A")
+	git(seed, "commit", "-q", "-m", "seed")
+	git(seed, "branch", "feature")
+	repo := filepath.Join(tmp, "repo")
+	git("", "clone", "-q", "--bare", "--", seed, filepath.Join(repo, ".git"))
+	mainWT := filepath.Join(repo, "main")
+	git(repo, "worktree", "add", "-q", mainWT, "main")
+	git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+	git(mainWT, "checkout", "-q", "--detach")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: repo}}}
+	gc.SetConfigPath(cfgPath)
+	if err := gc.Save(); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mi := indexer.NewMultiIndexer(graph.New(), parser.NewRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+
+	configured := cm.Global().Repos
+	repos := mi.ResolveConfiguredRepos(context.Background(), configured)
+	if len(repos) != 0 {
+		t.Fatalf("an ambiguous bare root was selected: %+v", repos)
+	}
+	known := warmupKnownPrefixes(cm, mi, configured, repos)
+	if !slices.Contains(known, "repo") {
+		t.Fatalf("known prefixes %v drop the unmapped bare root's prefix; its corpus would be purged", known)
 	}
 }

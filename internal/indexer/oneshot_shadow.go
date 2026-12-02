@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"math"
 	"os"
+	"runtime/debug"
 	"strconv"
 
 	"github.com/zzet/gortex/internal/platform"
@@ -23,7 +25,9 @@ const oneShotShadowBudgetFraction = 4 // 25%
 // which writes every row through live indexes and resolves against SQLite —
 // minutes where the shadow takes seconds (#1746).
 //
-// The budget is a quarter of physical memory, never below the daemon default.
+// The budget is a quarter of the memory the process may actually use — the
+// smallest of physical RAM, a cgroup memory limit and the Go runtime's memory
+// limit (GOMEMLIMIT) — and never below the daemon default.
 // GORTEX_SHADOW_BUDGET_BYTES still wins when set to a valid value, including
 // 0, which disables the shadow.
 func OneShotShadowBudgetBytes() int64 {
@@ -32,18 +36,26 @@ func OneShotShadowBudgetBytes() int64 {
 			return value
 		}
 	}
-	return oneShotShadowBudgetFor(platform.HostPhysicalMemoryBytes())
+	return oneShotShadowBudgetFor(platform.HostPhysicalMemoryBytes(), cgroupMemoryLimit(), debug.SetMemoryLimit(-1))
 }
 
-func oneShotShadowBudgetFor(physical uint64) int64 {
+// oneShotShadowBudgetFor takes the host's physical memory, the cgroup memory
+// limit (0 = none) and the runtime memory limit (math.MaxInt64 = none).
+func oneShotShadowBudgetFor(physical, cgroupLimit uint64, runtimeLimit int64) int64 {
+	effective := physical
+	if cgroupLimit > 0 && cgroupLimit <= maxPlausibleMemoryBytes && (effective == 0 || cgroupLimit < effective) {
+		effective = cgroupLimit
+	}
+	if runtimeLimit > 0 && runtimeLimit < math.MaxInt64 && (effective == 0 || uint64(runtimeLimit) < effective) {
+		effective = uint64(runtimeLimit)
+	}
 	budget := defaultShadowProcessBudgetBytes
-	if physical == 0 {
+	if effective == 0 {
 		return budget
 	}
-	const maxInt64 = uint64(^uint64(0) >> 1)
-	share := physical / oneShotShadowBudgetFraction
-	if share > maxInt64 {
-		share = maxInt64
+	share := effective / oneShotShadowBudgetFraction
+	if share > math.MaxInt64 {
+		share = math.MaxInt64
 	}
 	if int64(share) > budget {
 		budget = int64(share)

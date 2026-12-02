@@ -60,10 +60,25 @@ func initInterruptContext(parent context.Context, w io.Writer) (context.Context,
 	}
 }
 
-// writeInitStoreOwner stamps dir with this process's pid so a later sweep can
-// tell a live init's store from one a killed init left behind.
+// writeInitStoreOwner stamps dir with this process's pid and host so a later
+// sweep can tell a live init's store from one a killed init left behind.
 func writeInitStoreOwner(dir string) error {
-	return os.WriteFile(filepath.Join(dir, initStoreOwnerFile), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+	host, _ := os.Hostname()
+	return os.WriteFile(filepath.Join(dir, initStoreOwnerFile), []byte(strconv.Itoa(os.Getpid())+"\n"+host+"\n"), 0o600)
+}
+
+// parseInitStoreOwner reads an owner file: a pid line, then (since the host
+// was recorded) a hostname line.
+func parseInitStoreOwner(raw []byte) (pid int, host string, ok bool) {
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil || pid <= 0 {
+		return 0, "", false
+	}
+	if len(lines) > 1 {
+		host = strings.TrimSpace(lines[1])
+	}
+	return pid, host, true
 }
 
 // sweepStaleInitStores removes init store directories under tmp whose owner is
@@ -96,9 +111,11 @@ func staleInitStoreReason(dir string, now time.Time) string {
 	raw, err := os.ReadFile(filepath.Join(dir, initStoreOwnerFile))
 	switch {
 	case err == nil:
-		// A half-written owner file reads empty: fall through to the age
-		// check rather than reclaiming a store that is being created.
-		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && pid > 0 {
+		// A half-written owner file reads empty, and a pid recorded on
+		// another host (a TMPDIR shared over NFS or between containers)
+		// says nothing about this host's processes: both fall through to
+		// the age check rather than reclaiming a store still in use.
+		if pid, host, ok := parseInitStoreOwner(raw); ok && sameInitHost(host) {
 			if pid == os.Getpid() || platform.ProcessAlive(pid) {
 				return ""
 			}
@@ -112,6 +129,16 @@ func staleInitStoreReason(dir string, now time.Time) string {
 		return ""
 	}
 	return "no owner file and unwritten for " + now.Sub(newest).Round(time.Minute).String()
+}
+
+// sameInitHost reports whether an owner file's host is this one. An owner
+// file without a host line predates the field and was written here.
+func sameInitHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	self, err := os.Hostname()
+	return err == nil && self == host
 }
 
 // newestModTime is the latest modification time of dir and its direct
