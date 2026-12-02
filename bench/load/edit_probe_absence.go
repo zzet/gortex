@@ -17,7 +17,7 @@ type editProbeExpectedAbsence struct{ symbol, message string }
 
 func (e *editProbeExpectedAbsence) Error() string { return e.message }
 
-var editProbeLegacyAbsenceFreshness = regexp.MustCompile(`^(file|text|declarations|relations|derived): (projected \(readback exact\)|(pending|failed|partial|unknown) \([0-9]+ files\))$`)
+var editProbeAbsenceFreshnessLine = regexp.MustCompile(`^(file|text|declarations|relations|derived): (projected \(readback exact\)|(pending|failed|partial|unknown) \([0-9]+ files\))$`)
 
 func editProbeExactNotFound(raw json.RawMessage, scopedID string) (string, bool) {
 	if scopedID == "" || strings.ContainsAny(scopedID, "\r\n\x00") {
@@ -36,9 +36,17 @@ func editProbeExactNotFound(raw json.RawMessage, scopedID string) (string, bool)
 	}
 	text := response.Content[0].Text
 	first, rest, multiline := strings.Cut(text, "\n")
-	if multiline && editProbeLegacyAbsenceFreshness.MatchString(first) {
-		// Older daemons placed one freshness label before a real error.
-		first, _, _ = strings.Cut(rest, "\n")
+	if multiline {
+		// The producer emits a headline with at most one tier line: leading
+		// on older daemons, trailing on current ones. Read the entire reply.
+		if strings.Contains(rest, "\n") {
+			return "", false
+		}
+		if editProbeAbsenceFreshnessLine.MatchString(first) {
+			first = rest
+		} else if !editProbeAbsenceFreshnessLine.MatchString(rest) {
+			return "", false
+		}
 	}
 	exact := "symbol not found: " + scopedID
 	if first != exact {

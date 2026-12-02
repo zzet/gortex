@@ -24,7 +24,7 @@ func TestEditProbeExpectedAbsenceMatchesExactProducerRefusal(t *testing.T) {
 		want bool
 	}{
 		{"exact", absentSourceWire("symbol not found: " + id), true},
-		{"suggestions", absentSourceWire("symbol not found: " + id + "\nDid you mean another symbol?"), true},
+		{"unrecognized_multiline_suggestion", absentSourceWire("symbol not found: " + id + "\nDid you mean another symbol?"), false},
 		{"producer_same_line_suggestions", absentSourceWire("symbol not found: " + id + " — did you mean: owned/new.go::Old, owned/file.go::Other"), true},
 		{"legacy_projected", absentSourceWire("file: projected (readback exact)\nsymbol not found: " + id), true},
 		{"legacy_pending_suggestion", absentSourceWire("file: pending (1 files)\nsymbol not found: " + id + " — did you mean: owned/new.go::Old"), true},
@@ -33,6 +33,17 @@ func TestEditProbeExpectedAbsenceMatchesExactProducerRefusal(t *testing.T) {
 		{"legacy_relations_unknown", absentSourceWire("relations: unknown (0 files)\nsymbol not found: " + id), true},
 		{"legacy_derived_pending", absentSourceWire("derived: pending (12 files)\nsymbol not found: " + id), true},
 		{"current_trailing_label", absentSourceWire("symbol not found: " + id + "\nfile: pending (1 files)"), true},
+		{"current_trailing_projection_with_hint", absentSourceWire("symbol not found: " + id + " — did you mean: owned/new.go::Old\nfile: projected (readback exact)"), true},
+		{"current_trailing_pending_then_refusal", absentSourceWire("symbol not found: " + id + "\nfile: pending (1 files)\nsource file view is pending for this read"), false},
+		{"legacy_prefix_then_refusal", absentSourceWire("file: pending (1 files)\nsymbol not found: " + id + "\nsource file view is pending for this read"), false},
+		{"legacy_suggestion_then_refusal", absentSourceWire("file: pending (1 files)\nsymbol not found: " + id + " — did you mean: owned/new.go::Old\nsource file view is pending for this read"), false},
+		{"unlabelled_headline_then_refusal", absentSourceWire("symbol not found: " + id + "\nsource is pending after the projection budget expired"), false},
+		{"legacy_prefix_then_partial_json", absentSourceWire("file: projected (readback exact)\nsymbol not found: " + id + "\n" + `{"condition":"file_view_pending"`), false},
+		{"current_headline_then_partial_json", absentSourceWire("symbol not found: " + id + "\n" + `{"condition":"file_view_pending"`), false},
+		{"mixed_tier_placement", absentSourceWire("file: pending (1 files)\nsymbol not found: " + id + "\nfile: projected (readback exact)"), false},
+		{"current_duplicate_tiers", absentSourceWire("symbol not found: " + id + "\nfile: pending (1 files)\nfile: pending (1 files)"), false},
+		{"current_contradictory_tiers", absentSourceWire("symbol not found: " + id + "\nfile: failed (1 files)\nfile: projected (readback exact)"), false},
+		{"trailing_empty_line", absentSourceWire("symbol not found: " + id + "\n"), false},
 		{"legacy_two_labels", absentSourceWire("file: pending (1 files)\nfile: projected (readback exact)\nsymbol not found: " + id), false},
 		{"legacy_wrong_scope", absentSourceWire("workspace: pending (1 files)\nsymbol not found: " + id), false},
 		{"legacy_wrong_state", absentSourceWire("file: fresh (1 files)\nsymbol not found: " + id), false},
@@ -67,7 +78,7 @@ func TestEditProbeExpectedAbsenceMatchesExactProducerRefusal(t *testing.T) {
 func TestEditProbeExpectedAbsenceRequiresPriorPresenceAndPostEditWire(t *testing.T) {
 	const logical = "file.go::Old"
 	now := time.Now()
-	for _, name := range []string{"valid", "valid_legacy", "no_presence", "before_edit", "no_edit", "no_wire", "wrong_target", "wrong_role", "foreign_refusal"} {
+	for _, name := range []string{"valid", "valid_legacy", "legacy_mixed_pending", "no_presence", "before_edit", "no_edit", "no_wire", "wrong_target", "wrong_role", "foreign_refusal"} {
 		t.Run(name, func(t *testing.T) {
 			state := &editProbeState{absenceBefore: map[string]bool{logical: true}, editWrite: now}
 			caller := &editProbeCaller{runtime: &editProbeRuntime{p: &privateRun{Repos: []privateRepo{{Prefix: "owned"}}}}, state: state, role: "probe", request: request{Tool: "read", Operation: "source", ExpectedAbsentSymbol: logical, Arguments: map[string]any{"target": map[string]any{"symbol": logical}}}}
@@ -76,6 +87,8 @@ func TestEditProbeExpectedAbsenceRequiresPriorPresenceAndPostEditWire(t *testing
 			switch name {
 			case "valid_legacy":
 				raw = absentSourceWire("file: projected (readback exact)\nsymbol not found: owned/" + logical)
+			case "legacy_mixed_pending":
+				raw = absentSourceWire("file: pending (1 files)\nsymbol not found: owned/" + logical + "\nsource file view is pending for this read")
 			case "no_presence":
 				state.absenceBefore = nil
 			case "before_edit":
