@@ -44,10 +44,15 @@ func (s *Server) attachBulkQueryReadiness() {
 		return
 	}
 	provider.SetBulkQueryReadyCallback(func() {
-		if !s.BulkQueryIndexesUnavailable() {
-			s.readinessBroadcaster.announce(map[string]any{
-				"phase": "bulk_query_ready", "ready": true,
-			})
+		if s.BulkQueryIndexesUnavailable() {
+			return
 		}
+		payload := s.readinessBroadcaster.snapshot()
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		delete(payload, "initial_replay")
+		payload["event"] = "bulk_query_reopened"
+		s.readinessBroadcaster.announce(payload)
 	})
 }

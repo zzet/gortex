@@ -60,12 +60,9 @@ func TestDispatcher_BulkWindowSameSession(t *testing.T) {
 			legacy := &daemon.Session{ID: "bulk-legacy-" + exit, LogicalSessionID: "bulk-legacy-" + exit, CWD: root, ToolSpec: "full"}
 			bulkReady := make(chan map[string]any, 4)
 			d.SessionStarted(legacy, func(frame []byte) error {
-				var event struct {
-					Method string         `json:"method"`
-					Params map[string]any `json:"params"`
-				}
-				if json.Unmarshal(frame, &event) == nil && event.Method == "notifications/workspace_readiness" && event.Params["phase"] == "bulk_query_ready" {
-					bulkReady <- event.Params
+				event := bulkWorkspaceReadiness(frame)
+				if event["phase"] == "bulk_query_ready" || event["event"] == "bulk_query_reopened" {
+					bulkReady <- event
 				}
 				return nil
 			})
@@ -82,10 +79,60 @@ func TestDispatcher_BulkWindowSameSession(t *testing.T) {
 			caller := tracked.RepoPrefix + "/probe.go::BulkCaller"
 			missingID := tracked.RepoPrefix + "/probe.go::BulkTarge"
 			dispatchJSON(t, d, legacy, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subscribe_workspace_readiness","arguments":{}}}`)
-			// Repair must wake this subscriber even after the last warmup event.
-			srv.PublishReadiness("enrichment_complete", true, nil)
+			warmupPhase, warmupReady := "parallel_parse", false
+			if exit == "failed_end_abort" {
+				// Repairs may wake a subscriber after the last warmup event.
+				warmupPhase, warmupReady = "enrichment_complete", true
+			}
+			srv.PublishReadiness(warmupPhase, warmupReady, nil)
 			require.NotNil(t, store.GetNode(id), "fixture must contain the actual target")
 			require.NotNil(t, store.GetNode(caller), "fixture must contain the actual caller")
+
+			if exit == "end" {
+				t.Run("source_scope", func(t *testing.T) {
+					sibling := filepath.Join(dir, "sibling")
+					require.NoError(t, os.MkdirAll(sibling, 0o755))
+					require.NoError(t, os.WriteFile(filepath.Join(sibling, "probe.go"), []byte("package probe\n\nfunc SiblingTarget() {}\n"), 0o644))
+					other, err := mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: sibling})
+					require.NoError(t, err)
+					scopedOutID := other.RepoPrefix + "/probe.go::SiblingTarget"
+					require.NotNil(t, store.GetNode(scopedOutID))
+					for _, surface := range []struct {
+						name string
+						sess *daemon.Session
+						args func(string) map[string]any
+					}{
+						{"get_symbol_source", legacy, func(id string) map[string]any { return map[string]any{"id": id} }},
+						{"read", sess, func(id string) map[string]any {
+							return map[string]any{"operation": "source", "target": map[string]any{"symbol": id}}
+						}},
+					} {
+						t.Run(surface.name, func(t *testing.T) {
+							var results []map[string]any
+							for _, source := range []string{missingID, scopedOutID} {
+								frame, err := json.Marshal(map[string]any{
+									"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+									"params": map[string]any{"name": surface.name, "arguments": surface.args(source)},
+								})
+								require.NoError(t, err)
+								response := dispatchJSON(t, d, surface.sess, string(frame))
+								text := toolResultText(t, response)
+								require.Equal(t, true, response["result"].(map[string]any)["isError"], "%s", text)
+								var payload struct {
+									Code string         `json:"error_code"`
+									Data map[string]any `json:"data"`
+								}
+								require.NoError(t, json.Unmarshal([]byte(text), &payload), "%s", text)
+								require.Equal(t, "repo_loading", payload.Code, "%s", text)
+								require.Equal(t, "bulk_load", payload.Data["phase"])
+								require.Equal(t, true, payload.Data["retryable"])
+								results = append(results, response)
+							}
+							require.Equal(t, results[0], results[1])
+						})
+					}
+				})
+			}
 
 			db, err := sql.Open("sqlite", path)
 			require.NoError(t, err)
@@ -136,16 +183,36 @@ func TestDispatcher_BulkWindowSameSession(t *testing.T) {
 						_, err := db.Exec(`DROP TABLE nodes_by_name`)
 						require.NoError(t, err)
 					}
+					var reopened map[string]any
 					select {
 					case event := <-bulkReady:
-						require.Equal(t, true, event["ready"])
+						reopened = event
 					case <-time.After(45 * time.Second):
 						t.Fatal("index restoration must notify the existing subscriber")
 					}
 					require.False(t, store.BulkQueryIndexesUnavailable())
-					warmupPhase, ready := srv.ReadinessPhase()
-					require.Equal(t, "enrichment_complete", warmupPhase)
-					require.True(t, ready)
+					late := &daemon.Session{ID: "bulk-late-" + exit, CWD: root, ToolSpec: "full"}
+					replayed := make(chan map[string]any, 1)
+					d.SessionStarted(late, func(frame []byte) error {
+						if replay := bulkWorkspaceReadiness(frame); replay["initial_replay"] == true {
+							replayed <- replay
+						}
+						return nil
+					})
+					t.Cleanup(func() { d.SessionEnded(late) })
+					dispatchJSON(t, d, late, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"bulk-test","version":"1.0"}}}`)
+					dispatchJSON(t, d, late, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subscribe_workspace_readiness","arguments":{}}}`)
+					select {
+					case replay := <-replayed:
+						require.Equal(t, warmupPhase, replay["phase"])
+						require.Equal(t, warmupReady, replay["ready"])
+						require.Equal(t, replay["phase"], reopened["phase"])
+						require.Equal(t, replay["ready"], reopened["ready"])
+						require.Equal(t, "bulk_query_reopened", reopened["event"])
+						require.NotContains(t, replay, "event")
+					case <-time.After(time.Second):
+						t.Fatal("late subscriber did not receive warmup state")
+					}
 				}
 				if phase == "closed" {
 					switch exit {
@@ -248,6 +315,17 @@ func TestDispatcher_BulkWindowSameSession(t *testing.T) {
 			}
 		})
 	}
+}
+
+func bulkWorkspaceReadiness(frame []byte) map[string]any {
+	var event struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if json.Unmarshal(frame, &event) != nil || event.Method != "notifications/workspace_readiness" {
+		return nil
+	}
+	return event.Params
 }
 
 // Mirror checkoutCWDSetup's catalog-registered automatic checkout. This tests
