@@ -456,10 +456,10 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	// set_active_project agree on the default scope.
 	activeProject := mcpProject
 	if activeProject == "" && cm != nil {
-		activeProject = cm.Global().ActiveProject
+		activeProject = cm.Global().ActiveProjectName()
 	}
 	if cm != nil {
-		cm.Global().ActiveProject = activeProject
+		cm.Global().SetActiveProject(activeProject)
 	}
 
 	// Register --track repos for the background watch / track loop.

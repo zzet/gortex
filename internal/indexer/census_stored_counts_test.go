@@ -32,7 +32,7 @@ func TestCleanCensusReusesTheStoredCounts(t *testing.T) {
 	writeFile(t, filepath.Join(root, "main.go"), "package sample\nfunc Alpha() {}\nfunc Beta() { Alpha() }\n")
 	entry := config.RepoEntry{Path: root, Name: "repo"}
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{entry}
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
@@ -102,7 +102,7 @@ func TestChangedTreeDoesNotTakeTheStoredCensusCounts(t *testing.T) {
 	writeFile(t, path, "package sample\nfunc Alpha() {}\n")
 	entry := config.RepoEntry{Path: root, Name: "repo"}
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{entry}
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })

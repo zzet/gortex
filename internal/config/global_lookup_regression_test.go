@@ -24,8 +24,10 @@ func TestFindRepoByPathUsesRootNotPrefix(t *testing.T) {
 	assert.Nil(t, gc.FindRepoByPath(loser+"2"), "a non-boundary path suffix must not match a configured root")
 	assert.Nil(t, gc.FindRepoByPath(""))
 	assert.Nil(t, (*GlobalConfig)(nil).FindRepoByPath(owner))
-	gc.Repos = append(gc.Repos, ownerEntry)
-	assert.Same(t, &gc.Repos[1], gc.FindRepoByPath(owner), "top-level entry keeps precedence over project membership")
+	topLevel := ownerEntry
+	topLevel.Name = "top-level"
+	gc.Repos = append(gc.Repos, topLevel)
+	assert.Equal(t, &topLevel, gc.FindRepoByPath(owner), "top-level entry keeps precedence over project membership")
 }
 
 func TestFindRepoByPathKeepsFirstAliasAndOfflineRoot(t *testing.T) {
@@ -33,10 +35,10 @@ func TestFindRepoByPathKeepsFirstAliasAndOfflineRoot(t *testing.T) {
 	alias := filepath.Join(t.TempDir(), "alias")
 	require.NoError(t, os.Symlink(root, alias))
 	gc := &GlobalConfig{Repos: []RepoEntry{{Path: alias, Name: "first"}, {Path: root, Name: "second"}}}
-	assert.Same(t, &gc.Repos[0], gc.FindRepoByPath(root))
+	assert.Equal(t, &gc.Repos[0], gc.FindRepoByPath(root))
 	missing := filepath.Join(root, "missing")
 	gc.Repos = []RepoEntry{{Path: filepath.Join(alias, "missing"), Name: "offline"}}
-	assert.Same(t, &gc.Repos[0], gc.FindRepoByPath(missing))
+	assert.Equal(t, &gc.Repos[0], gc.FindRepoByPath(missing))
 }
 
 func TestSnapshotRepoPathsCanonicalizesConfiguredRootsOnce(t *testing.T) {

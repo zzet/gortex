@@ -419,17 +419,14 @@ func (s *Server) handleSetActiveProject(ctx context.Context, req mcp.CallToolReq
 	repos, resolveErr := gc.ResolveRepos(project)
 	if resolveErr != nil {
 		// Build list of available projects for the error message.
-		available := make([]string, 0, len(gc.Projects))
-		for name := range gc.Projects {
-			available = append(available, name)
-		}
+		available := gc.ProjectNames()
 		return mcp.NewToolResultError(fmt.Sprintf(
 			"project not found: %s (available: %s)", project, strings.Join(available, ", "),
 		)), nil
 	}
 
 	// Update active project in config and on server.
-	gc.ActiveProject = project
+	gc.SetActiveProject(project)
 	s.activeProject = project
 
 	// Persist to disk.
@@ -477,7 +474,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	gc := s.configManager.Global()
 	project := s.activeProject
 	if project == "" {
-		project = gc.ActiveProject
+		project = gc.ActiveProjectName()
 	}
 
 	result := map[string]any{

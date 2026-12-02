@@ -1278,7 +1278,7 @@ func TestCheckoutLifecycleReloadKeepsImplicitLiveRepo(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.lc.RecordImplicit(t.Context(), root))
 	checkout := f.checkoutOf("src")
-	f.cm.Global().Repos = []config.RepoEntry{{Path: skipped, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: skipped, Name: "src"}})
 	require.NoError(t, f.cm.Global().Save())
 	// The CLI fallback removes only the unloaded configured entry, then reloads.
 	require.NoError(t, f.cm.Global().RemoveRepo(skipped))
@@ -1305,7 +1305,7 @@ func TestCheckoutLifecycleReloadKeepsNonGitImplicitLiveRepo(t *testing.T) {
 	require.NoError(t, f.lc.RecordImplicit(t.Context(), root))
 	before := f.store.GetFileNodes("implicit/lib.go")
 	require.NotEmpty(t, before)
-	f.cm.Global().Repos = nil
+	f.cm.Global().ReplaceRepos(nil)
 	require.NoError(t, f.cm.Global().Save())
 	require.NoError(t, f.cm.Reload())
 	out, err := f.lc.ApplyReload(t.Context())

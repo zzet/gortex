@@ -67,8 +67,12 @@ func pinFixtureRepoSlugs(gc *config.GlobalConfig) {
 			}
 		}
 	}
-	pin(gc.Repos)
+	repos := gc.ReposSnapshot()
+	pin(repos)
 	for _, p := range gc.Projects {
 		pin(p.Repos)
 	}
+	// Publish the pinned entries (and the project entries edited in place)
+	// to the config's lock-free readers.
+	gc.ReplaceRepos(repos)
 }

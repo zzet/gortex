@@ -244,7 +244,7 @@ func runTrack(cmd *cobra.Command, args []string) error {
 		}
 		if broadRoot {
 			if entry := gc.FindRepoByPath(absPath); entry != nil && !entry.AllowBroadRoot {
-				entry.AllowBroadRoot = true
+				gc.UpdateRepoByPath(absPath, func(entry *config.RepoEntry) { entry.AllowBroadRoot = true })
 				if err := gc.Save(); err != nil {
 					return fmt.Errorf("saving global config: %w", err)
 				}

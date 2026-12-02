@@ -910,7 +910,8 @@ func resolveSearchBackend(b search.Backend) searchBackendInfo {
 // stat. ready/enriched are already atomics, and the tracked-repo registry is
 // the config — which is the membership source of truth anyway, since a
 // status row for a repo the daemon holds no index for is itself synthesised
-// from it.
+// from it. The config is read from its published snapshot, so Probe never
+// waits on the config mutex a durable config write holds.
 //
 // The loaded-root snapshot takes only the registry's short read lock, not
 // the controller's mutation mutex. Store reads or c.mu would reintroduce
@@ -975,8 +976,8 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 	// Project-nested entries are tracked the same as top-level ones. Omitting
 	// them would report a tracked path as untracked, which downstream reads as
 	// "no repo owns this" — the precise misread this call exists to prevent.
-	// The snapshot is taken under the config lock: repository cleanup edits
-	// the live lists concurrently.
+	// The published snapshot is read without the config lock, so repository
+	// cleanup editing the lists concurrently neither races nor delays this.
 	for _, e := range gc.AllRepoEntries() {
 		add(e)
 	}
