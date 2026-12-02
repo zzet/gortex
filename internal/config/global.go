@@ -106,6 +106,10 @@ type GlobalConfig struct {
 	// across repos instead of being duplicated in every `.gortex.yaml`.
 	Embedding EmbeddingConfig `mapstructure:"embedding" yaml:"embedding,omitempty"`
 
+	// MisplacedSemantic preserves user data when the tracked-repo roster is
+	// saved. Batch enrichment is configured in the daemon's .gortex.yaml.
+	MisplacedSemantic any `mapstructure:"-" yaml:"semantic,omitempty" json:"-"`
+
 	// Daemon carries policy for the long-running daemon process itself —
 	// settings that govern the shared background service rather than any
 	// single workspace. Lives in the user-level config for that reason.
@@ -370,7 +374,7 @@ type GlobalReviewPostConfig struct {
 var knownGlobalTopLevelKeys = map[string]bool{
 	"projects": true, "repos": true, "active_project": true,
 	"exclude": true, "llm": true, "embedding": true, "mcp": true,
-	"daemon": true, "review": true,
+	"daemon": true, "review": true, "semantic": true,
 }
 
 // UnknownGlobalKeys returns the top-level keys present in the global config file
@@ -400,13 +404,21 @@ func UnknownWorkspaceKeys(path string) []string {
 	if err != nil {
 		return nil
 	}
-	return unknownWorkspaceKeys(data)
+	unknown, _ := workspaceConfigKeys(data)
+	return unknown
 }
 
-func unknownWorkspaceKeys(data []byte) []string {
+func workspaceConfigKeys(data []byte) (unknown, semanticBatch []string) {
 	var raw map[string]any
 	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil
+		return nil, nil
+	}
+	if semantic, ok := raw["semantic"].(map[string]any); ok {
+		for _, key := range []string{"eager_lsp", "enabled", "providers"} {
+			if _, present := semantic[key]; present {
+				semanticBatch = append(semanticBatch, "semantic."+key)
+			}
+		}
 	}
 	md := &mapstructure.Metadata{}
 	dec, derr := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
@@ -415,7 +427,7 @@ func unknownWorkspaceKeys(data []byte) []string {
 		TagName:  "mapstructure",
 	})
 	if derr != nil {
-		return nil
+		return nil, semanticBatch
 	}
 	if err := dec.Decode(raw); err != nil && len(md.Unused) == 0 {
 		// The decode failed (e.g. a type error such as
@@ -423,13 +435,13 @@ func unknownWorkspaceKeys(data []byte) []string {
 		// accounting produced anything — yield no keys and let the
 		// malformed-config warning report the file instead of guessing
 		// at a partial key list.
-		return nil
+		return nil, semanticBatch
 	}
 	if len(md.Unused) == 0 {
-		return nil
+		return nil, semanticBatch
 	}
 	sort.Strings(md.Unused)
-	return md.Unused
+	return md.Unused, semanticBatch
 }
 
 // unknownTopLevelKeysIn reads the YAML file at path and returns its
