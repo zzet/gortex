@@ -1,10 +1,15 @@
 package main
 
 import (
+	"math"
 	"runtime"
+	"runtime/debug"
 	"testing"
 
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 const (
@@ -116,6 +121,77 @@ func TestResolveStandingMemoryLimit(t *testing.T) {
 			t.Errorf("%s: warn=%q, wantWarn=%v", tc.name, got.warn, tc.wantWarn)
 		}
 	}
+}
+
+// TestApplyStandingMemoryLimit mutates process-global runtime memory limits,
+// the cold-index raise flag, and environment variables, so it must not run in
+// parallel.
+func TestApplyStandingMemoryLimit(t *testing.T) {
+	origLimit := debug.SetMemoryLimit(-1)
+	origRaise := indexer.ColdIndexMemoryLimitRaiseAllowed()
+	t.Cleanup(func() {
+		debug.SetMemoryLimit(origLimit)
+		indexer.SetColdIndexMemoryLimitRaise(origRaise)
+	})
+
+	t.Run("default policy", func(t *testing.T) {
+		t.Setenv("GOMEMLIMIT", "")
+		t.Setenv("GORTEX_DAEMON_MEMLIMIT", "")
+		debug.SetMemoryLimit(math.MaxInt64)
+		indexer.SetColdIndexMemoryLimitRaise(false)
+
+		applyStandingMemoryLimit(zap.NewNop(), "")
+
+		switch runtime.GOOS {
+		case "linux", "darwin", "windows":
+			ram := platform.HostPhysicalMemoryBytes()
+			if ram == 0 {
+				t.Fatalf("expected non-zero host RAM on %s", runtime.GOOS)
+			}
+			want := defaultStandingMemoryLimit(ram)
+			if got := debug.SetMemoryLimit(-1); got != want {
+				t.Fatalf("debug.SetMemoryLimit(-1) = %d, want %d", got, want)
+			}
+			if !indexer.ColdIndexMemoryLimitRaiseAllowed() {
+				t.Fatal("ColdIndexMemoryLimitRaiseAllowed() = false, want true")
+			}
+		default:
+			if got := debug.SetMemoryLimit(-1); got != math.MaxInt64 {
+				t.Fatalf("debug.SetMemoryLimit(-1) = %d, want %d", got, int64(math.MaxInt64))
+			}
+			if indexer.ColdIndexMemoryLimitRaiseAllowed() {
+				t.Fatal("ColdIndexMemoryLimitRaiseAllowed() = true, want false")
+			}
+		}
+	})
+
+	t.Run("explicit override", func(t *testing.T) {
+		t.Setenv("GOMEMLIMIT", "")
+		t.Setenv("GORTEX_DAEMON_MEMLIMIT", "2G")
+		debug.SetMemoryLimit(math.MaxInt64)
+		indexer.SetColdIndexMemoryLimitRaise(true)
+
+		applyStandingMemoryLimit(zap.NewNop(), "")
+
+		if got := debug.SetMemoryLimit(-1); got != 2*gib {
+			t.Fatalf("debug.SetMemoryLimit(-1) = %d, want %d", got, 2*gib)
+		}
+		if indexer.ColdIndexMemoryLimitRaiseAllowed() {
+			t.Fatal("ColdIndexMemoryLimitRaiseAllowed() = true, want false")
+		}
+	})
+
+	t.Run("disabled off", func(t *testing.T) {
+		t.Setenv("GOMEMLIMIT", "")
+		t.Setenv("GORTEX_DAEMON_MEMLIMIT", "off")
+		debug.SetMemoryLimit(3 * gib)
+
+		applyStandingMemoryLimit(zap.NewNop(), "")
+
+		if got := debug.SetMemoryLimit(-1); got != 3*gib {
+			t.Fatalf("debug.SetMemoryLimit(-1) = %d, want %d", got, 3*gib)
+		}
+	})
 }
 
 func TestMemReleaseEnabled(t *testing.T) {
