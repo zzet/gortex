@@ -1112,7 +1112,7 @@ func (idx *Indexer) guardJSExportChangesInBatch(stages []*incrementalBatchStage,
 	promoted := false
 	for _, stage := range stages {
 		if stage.metadataOnly && closureJSTSPath(stage.graphPath) &&
-			!(stage.priorRawEdgesCompleted && unchangedRawEdgesAndSpans(stage.priorNodes, stage.result.Nodes)) {
+			(!stage.priorRawEdgesCompleted || !unchangedRawEdgesAndSpans(stage.priorNodes, stage.result.Nodes)) {
 			stage.metadataOnly = false
 			promoted = true
 		}
