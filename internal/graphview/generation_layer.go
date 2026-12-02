@@ -523,7 +523,7 @@ func (l *GenerationLayer) RemovedIDsForName(name string) []string {
 // carries none. Misses are memoized too: an ID the composition probes
 // repeatedly costs one query whether or not the generation has it.
 func (l *GenerationLayer) NodeByID(id string) *graph.Node {
-	node, _ := l.nodeByIDRead(nil, id)
+	node, _ := l.nodeByIDRead(context.Background(), id, false)
 	return node
 }
 
@@ -536,10 +536,10 @@ func (l *GenerationLayer) NodeByIDContext(ctx context.Context, id string) (*grap
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return l.nodeByIDRead(ctx, id)
+	return l.nodeByIDRead(ctx, id, true)
 }
 
-func (l *GenerationLayer) nodeByIDRead(ctx context.Context, id string) (*graph.Node, error) {
+func (l *GenerationLayer) nodeByIDRead(ctx context.Context, id string, contextual bool) (*graph.Node, error) {
 	if id == "" {
 		return nil, nil
 	}
@@ -554,7 +554,7 @@ func (l *GenerationLayer) nodeByIDRead(ctx context.Context, id string) (*graph.N
 	}
 	var node *graph.Node
 	if !l.noNodeRows() {
-		if ctx == nil {
+		if !contextual {
 			node = l.handle.GetNode(id)
 		} else {
 			var err error
