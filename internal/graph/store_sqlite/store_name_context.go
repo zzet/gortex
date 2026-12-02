@@ -55,8 +55,10 @@ func (s *Store) FindNodesByNameContainingContext(ctx context.Context, substr str
 	if substr == "" {
 		return nil, nil
 	}
-	if index, ok := s.sealedNameIndex(ctx); ok {
-		return s.findNodesByNameContainingIndexed(ctx, index, substr, limit)
+	if !graph.IsSymbolSearchRead(ctx) {
+		if index, ok := s.sealedNameIndex(ctx); ok {
+			return s.findNodesByNameContainingIndexed(ctx, index, substr, limit)
+		}
 	}
 	return s.FindNodesByNameContainingFilteredContext(ctx, substr, limit, graph.NameSearchFilter{})
 }
@@ -65,6 +67,14 @@ func (s *Store) FindNodesByNameContainingContext(ctx context.Context, substr str
 // VisitNodesByNameContainingFolded. Returning false from yield stops iteration
 // successfully.
 func (s *Store) VisitNodesByNameContainingFoldedContext(ctx context.Context, substr string, yield func(*graph.Node) bool) error {
+	err := s.visitNodesByNameContainingFoldedContext(ctx, substr, yield)
+	if err != nil && graph.IsSymbolSearchRead(ctx) {
+		return s.symbolSearchReadError(ctx, err)
+	}
+	return err
+}
+
+func (s *Store) visitNodesByNameContainingFoldedContext(ctx context.Context, substr string, yield func(*graph.Node) bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -74,7 +84,11 @@ func (s *Store) VisitNodesByNameContainingFoldedContext(ctx context.Context, sub
 	if substr == "" || yield == nil {
 		return nil
 	}
-	if index, ok := s.sealedNameIndex(ctx); ok {
+	index, available, err := s.sealedNameIndexForRead(ctx)
+	if err != nil {
+		return err
+	}
+	if available {
 		return s.visitNodesByNameContainingFoldedIndexed(ctx, index, substr, yield)
 	}
 	return s.visitNodesByNameContainingFoldedSQL(ctx, substr, yield)

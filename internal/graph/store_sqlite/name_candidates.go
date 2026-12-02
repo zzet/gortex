@@ -91,7 +91,10 @@ func (s *Store) findNodesByNameContainingFilteredContext(ctx context.Context, su
 	if s.coreless() || substr == "" {
 		return nil, nil
 	}
-	index, indexed := s.sealedNameIndex(ctx)
+	index, indexed, err := s.sealedNameIndexForRead(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err

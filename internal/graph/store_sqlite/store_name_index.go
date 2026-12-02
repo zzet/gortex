@@ -166,16 +166,23 @@ var generationNameIndexSyncRows = 5000
 // generation still building or being retired, one too large to hold, an index
 // still being built in the background, or a read that failed.
 func (s *Store) sealedNameIndex(ctx context.Context) (*generationNameIndex, bool) {
+	index, available, _ := s.sealedNameIndexForRead(ctx)
+	return index, available
+}
+
+// sealedNameIndexForRead exposes failed request-owned cold reads to checked
+// symbol search. Background builds own their failures independently.
+func (s *Store) sealedNameIndexForRead(ctx context.Context) (*generationNameIndex, bool, error) {
 	seal, ok := s.sealedGeneration(s.viewGen)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	slot := &seal.names
 	slot.mu.Lock()
 	if slot.index != nil || slot.refused || slot.building {
 		index := slot.index
 		slot.mu.Unlock()
-		return index, index != nil
+		return index, index != nil, nil
 	}
 	slot.building = true
 	slot.mu.Unlock()
@@ -183,7 +190,10 @@ func (s *Store) sealedNameIndex(ctx context.Context) (*generationNameIndex, bool
 	small, err := s.generationRowsAtMost(ctx, generationNameIndexSyncRows)
 	if err != nil {
 		slot.finish(nil, false)
-		return nil, false
+		if graph.IsSymbolSearchRead(ctx) {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	if !small {
 		handle := *s
@@ -191,12 +201,15 @@ func (s *Store) sealedNameIndex(ctx context.Context) (*generationNameIndex, bool
 			index, fits, err := handle.loadGenerationNameIndex(context.Background())
 			slot.finish(keptNameIndex(seal, index, fits, err), err == nil && !fits)
 		}()
-		return nil, false
+		return nil, false, nil
 	}
 	index, fits, err := s.loadGenerationNameIndex(ctx)
 	index = keptNameIndex(seal, index, fits, err)
 	slot.finish(index, err == nil && !fits)
-	return index, index != nil
+	if err != nil && graph.IsSymbolSearchRead(ctx) {
+		return nil, false, err
+	}
+	return index, index != nil, nil
 }
 
 // keptNameIndex is the index a finished build may keep. Publication sealed the

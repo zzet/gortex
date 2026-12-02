@@ -2,10 +2,16 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -174,5 +180,85 @@ func TestLargeGenerationIsIndexedInTheBackground(t *testing.T) {
 	got, err = handle.FindNodesByNameContainingContext(ctx, "config", 0)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("indexed lookup = %v, %v; want %v", nodeIDs(got), err, nodeIDs(want))
+	}
+}
+
+type sealedNameFaultConnector struct {
+	driver.Connector
+	statement string
+	reached   int
+	fallbacks int
+}
+
+func (c *sealedNameFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &sealedNameFaultConn{Conn: conn, fixture: c}, nil
+}
+
+type sealedNameFaultConn struct {
+	driver.Conn
+	fixture *sealedNameFaultConnector
+}
+
+func (c *sealedNameFaultConn) QueryContext(ctx context.Context, sqlText string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(sqlText, c.fixture.statement) {
+		c.fixture.reached++
+		return nil, &symbolReadFault{code: sqlite3.SQLITE_BUSY}
+	}
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, sqlText, args)
+}
+
+func (c *sealedNameFaultConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.fixture.fallbacks++
+	return c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
+}
+
+func TestCheckedSealedNameIndexReportsColdReadFault(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		statement string
+	}{
+		{name: "size probe", statement: "SELECT COUNT(*) FROM (SELECT 1 FROM nodes"},
+		{name: "synchronous rows", statement: "SELECT id, name FROM nodes WHERE view_gen"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			real, handle := seedNameIndexGeneration(t, true)
+			connector, err := newSQLiteStoreConnector(sqliteReaderDSN(real.dbPath))
+			require.NoError(t, err)
+			faults := &sealedNameFaultConnector{Connector: connector, statement: tc.statement}
+			db := sql.OpenDB(faults)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			checked := *handle
+			checked.storeCore = &storeCore{db: db}
+			filter := graph.NameSearchFilter{RepoAllow: map[string]bool{"repo": true}}
+
+			// A cold build failure is still optional for the ordinary lookup.
+			legacy, err := checked.FindNodesByNameContainingFilteredContext(t.Context(), "config", 5, filter)
+			require.NoError(t, err)
+			require.NotEmpty(t, legacy)
+			require.Equal(t, 1, faults.reached)
+			require.Equal(t, 1, faults.fallbacks)
+
+			ctx := graph.WithSymbolSearchRead(t.Context())
+			nodes, err := checked.FindNodesByNameContainingFilteredContext(ctx, "config", 5, filter)
+			require.Equal(t, 2, faults.reached)
+			require.ErrorIs(t, err, ErrSymbolSearchBusy)
+			require.Empty(t, nodes)
+			require.Equal(t, 1, faults.fallbacks, "the checked read must not enter the SQL fallback")
+			require.Equal(t, SymbolSearchErrorCounts{Busy: 1}, checked.SymbolSearchErrors())
+
+			visits := 0
+			err = checked.VisitNodesByNameContainingFoldedContext(ctx, "config", func(*graph.Node) bool {
+				visits++
+				return true
+			})
+			require.Equal(t, 3, faults.reached)
+			require.ErrorIs(t, err, ErrSymbolSearchBusy)
+			require.Zero(t, visits, "the checked overlay visitor must not report rows after a cold read fault")
+			require.Equal(t, SymbolSearchErrorCounts{Busy: 2}, checked.SymbolSearchErrors())
+		})
 	}
 }
