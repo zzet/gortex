@@ -81,9 +81,36 @@ func (c *ChainLayerRows) Forget(generation int64) {
 		}
 		kept = append(kept, key)
 	}
+	clear(c.order[len(kept):])
 	c.order = kept
 	for key := range c.tooLarge {
 		if key.generation == generation {
+			delete(c.tooLarge, key)
+		}
+	}
+}
+
+// ForgetBeforeEpoch drops every kept epoch of generation strictly older than
+// minEpoch, including any tooLarge markers for those superseded epochs.
+func (c *ChainLayerRows) ForgetBeforeEpoch(generation int64, minEpoch uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.order[:0]
+	for _, key := range c.order {
+		if key.generation == generation && key.epoch < minEpoch {
+			c.rows -= len(c.entries[key].nodes) + len(c.entries[key].edges)
+			delete(c.entries, key)
+			continue
+		}
+		kept = append(kept, key)
+	}
+	clear(c.order[len(kept):])
+	c.order = kept
+	for key := range c.tooLarge {
+		if key.generation == generation && key.epoch < minEpoch {
 			delete(c.tooLarge, key)
 		}
 	}

@@ -104,15 +104,7 @@ func TestEditDeltaRegistryIsCarriedForwardExactly(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: no registry key for the published stack", edit.name)
 		}
-		var carried []contracts.Contract
-		found := false
-		editDeltaContractCache.Lock()
-		for _, entry := range editDeltaContractCache.entries {
-			if entry.key == key {
-				carried, found = entry.contracts, true
-			}
-		}
-		editDeltaContractCache.Unlock()
+		carried, found := keptEditDeltaContractRegistry(key)
 		if !found {
 			t.Fatalf("%s: nothing was carried to the published stack", edit.name)
 		}

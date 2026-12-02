@@ -35,13 +35,11 @@ import (
 // view below's registry exactly; each delta gets its own copy, which its
 // engine then edits.
 
-// editDeltaContractCacheEntries bounds the registries kept: one per checkout
-// commit a daemon is building over at once is the working set.
-const editDeltaContractCacheEntries = 8
-
 type editDeltaContractCacheEntry struct {
 	key       string
+	meta      editDeltaKeyMeta
 	contracts []contracts.Contract
+	bytes     int64
 }
 
 var editDeltaContractCache struct {
@@ -57,7 +55,7 @@ func editDeltaContractCacheKey(base graph.Reader, store any, repoPrefix, workspa
 		return "", false
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%p\x00%s\x00%s\x00%s", store, repoPrefix, workspaceID, projectID)
+	fmt.Fprintf(&b, "%p\x00%s\x00%s\x00%s", editDeltaStoreIdentity(store), repoPrefix, workspaceID, projectID)
 	// A generation's rows change after publication only through a derived-row
 	// correction, which advances its correction epoch: every per-stack cache
 	// keyed here (the base projection cache, the below rows, the contract
@@ -89,35 +87,36 @@ func editDeltaContractCacheKey(base graph.Reader, store any, repoPrefix, workspa
 // or loads it (from idx's view, before any write) and caches it. It reports
 // whether the registry came from the cache.
 func seedEditDeltaContractRegistry(idx *Indexer, key string) bool {
+	return seedEditDeltaContractRegistryFor(idx, key, editDeltaBaseKeyFromScopeKey(key), true)
+}
+
+func seedEditDeltaContractRegistryFor(idx *Indexer, key, keepBaseKey string, allowEvict bool) bool {
+	if editDeltaBudget.Limit() <= 0 {
+		idx.ensureIncrementalContractRegistry()
+		return false
+	}
 	editDeltaContractCache.Lock()
 	for i := len(editDeltaContractCache.entries) - 1; i >= 0; i-- {
 		entry := editDeltaContractCache.entries[i]
 		if entry.key != key {
 			continue
 		}
-		editDeltaContractCache.entries = append(append(editDeltaContractCache.entries[:i:i], editDeltaContractCache.entries[i+1:]...), entry)
+		copy(editDeltaContractCache.entries[i:], editDeltaContractCache.entries[i+1:])
+		editDeltaContractCache.entries[len(editDeltaContractCache.entries)-1] = entry
 		editDeltaContractCache.Unlock()
 		idx.contractRegistry = registryOf(entry.contracts)
 		return true
 	}
+	countCapped := !allowEvict && len(editDeltaContractCache.entries) >= editDeltaMaxContractEntries
 	editDeltaContractCache.Unlock()
 
 	loaded := idx.ensureIncrementalContractRegistry()
-	snapshot := copyContracts(loaded.ByRepo(idx.repoPrefix))
-	editDeltaContractCache.Lock()
-	editDeltaContractCache.entries = append(editDeltaContractCache.entries, editDeltaContractCacheEntry{key: key, contracts: snapshot})
-	if over := len(editDeltaContractCache.entries) - editDeltaContractCacheEntries; over > 0 {
-		editDeltaContractCache.entries = append([]editDeltaContractCacheEntry(nil), editDeltaContractCache.entries[over:]...)
+	if countCapped || editDeltaBudget.Limit() <= 0 {
+		return false
 	}
-	editDeltaContractCache.Unlock()
+	snapshot := copyContracts(loaded.ByRepo(idx.repoPrefix))
+	storeEditDeltaContractRegistryFor(key, keepBaseKey, snapshot, allowEvict)
 	return false
-}
-
-// resetEditDeltaContractCache empties the cache (tests).
-func resetEditDeltaContractCache() {
-	editDeltaContractCache.Lock()
-	editDeltaContractCache.entries = nil
-	editDeltaContractCache.Unlock()
 }
 
 // registryOf builds a registry holding a private copy of list, in order.
@@ -182,46 +181,10 @@ func copyContractMetaValue(v any) any {
 	}
 }
 
-// The bottom store's projection cache (graph.BaseProjectionCache), one per
-// immutable stack, kept across deltas like the contract registry: the
-// resolver's directory index and import reachability read the same rows from
-// the same stack on every delta over it.
-var editDeltaBaseCaches struct {
-	sync.Mutex
-	keys   []string // most recent last
-	caches map[string]*graph.BaseProjectionCache
-}
-
 // editDeltaBaseCacheKey is editDeltaContractCacheKey without the repository
 // scope: the cache holds the bottom store's answers for every repository.
 func editDeltaBaseCacheKey(base graph.Reader, store any) (string, bool) {
 	return editDeltaContractCacheKey(base, store, "*", "", "")
-}
-
-// editDeltaBaseCache returns the stack's cache, creating it on first use.
-func editDeltaBaseCache(key string) *graph.BaseProjectionCache {
-	editDeltaBaseCaches.Lock()
-	defer editDeltaBaseCaches.Unlock()
-	if editDeltaBaseCaches.caches == nil {
-		editDeltaBaseCaches.caches = make(map[string]*graph.BaseProjectionCache)
-	}
-	if c, ok := editDeltaBaseCaches.caches[key]; ok {
-		for i, k := range editDeltaBaseCaches.keys {
-			if k == key {
-				editDeltaBaseCaches.keys = append(append(editDeltaBaseCaches.keys[:i:i], editDeltaBaseCaches.keys[i+1:]...), key)
-				break
-			}
-		}
-		return c
-	}
-	c := graph.NewBaseProjectionCache()
-	editDeltaBaseCaches.caches[key] = c
-	editDeltaBaseCaches.keys = append(editDeltaBaseCaches.keys, key)
-	for len(editDeltaBaseCaches.keys) > editDeltaContractCacheEntries {
-		delete(editDeltaBaseCaches.caches, editDeltaBaseCaches.keys[0])
-		editDeltaBaseCaches.keys = editDeltaBaseCaches.keys[1:]
-	}
-	return c
 }
 
 // editDeltaRegistryKey is the contract registry's key for a delta over base:
@@ -260,9 +223,14 @@ func installEditDeltaStackCache(dw *graph.DeltaWriter, base graph.Reader, store 
 				}
 			}
 			dw.SetChainGenerations(chain, epochs)
-			dw.SetBaseProjectionCache(editDeltaBaseCache(key))
+			// Probe ChainSplitBase using an unregistered disabled cache so an
+			// unsplit fallback never inserts a shell entry or triggers eviction.
+			dw.SetBaseProjectionCache(graph.NewBaseProjectionCacheWithBudget(0, nil, nil))
 			if below, split := dw.ChainSplitBase(); split {
-				dw.SetChainLayerRows(editDeltaChainLayerRowsFor(store))
+				dw.SetBaseProjectionCache(editDeltaBaseCache(key))
+				if editDeltaBudget.Limit() > 0 {
+					dw.SetChainLayerRows(editDeltaChainLayerRowsFor(store))
+				}
 				return base, below
 			}
 			dw.SetChainGenerations(nil, nil)
@@ -285,25 +253,44 @@ var editDeltaChainLayers struct {
 }
 
 // editDeltaChainLayerRowsFor returns store's keeper, creating it on first use.
+// Returns nil when edit-delta caching is disabled.
 func editDeltaChainLayerRowsFor(store any) *graph.ChainLayerRows {
+	if editDeltaBudget.Limit() <= 0 {
+		return nil
+	}
+	storeKey := editDeltaStoreIdentity(store)
+	editDeltaChainLayers.Lock()
+	defer editDeltaChainLayers.Unlock()
+	if editDeltaBudget.Limit() <= 0 {
+		return nil
+	}
+	if editDeltaChainLayers.byStore == nil {
+		editDeltaChainLayers.byStore = make(map[any]*graph.ChainLayerRows)
+	}
+	keeper := editDeltaChainLayers.byStore[storeKey]
+	if keeper == nil {
+		keeper = graph.NewChainLayerRows(0, 0)
+		editDeltaChainLayers.byStore[storeKey] = keeper
+	}
+	return keeper
+}
+
+func setEditDeltaChainLayerRowsForTest(store any, keeper *graph.ChainLayerRows) {
+	storeKey := editDeltaStoreIdentity(store)
 	editDeltaChainLayers.Lock()
 	defer editDeltaChainLayers.Unlock()
 	if editDeltaChainLayers.byStore == nil {
 		editDeltaChainLayers.byStore = make(map[any]*graph.ChainLayerRows)
 	}
-	keeper := editDeltaChainLayers.byStore[store]
-	if keeper == nil {
-		keeper = graph.NewChainLayerRows(0, 0)
-		editDeltaChainLayers.byStore[store] = keeper
-	}
-	return keeper
+	editDeltaChainLayers.byStore[storeKey] = keeper
 }
 
 // forgetEditDeltaChainLayer drops a generation that stopped being servable
 // from store's keeper.
 func forgetEditDeltaChainLayer(store any, generation int64) {
+	storeKey := editDeltaStoreIdentity(store)
 	editDeltaChainLayers.Lock()
-	keeper := editDeltaChainLayers.byStore[store]
+	keeper := editDeltaChainLayers.byStore[storeKey]
 	editDeltaChainLayers.Unlock()
 	keeper.Forget(generation)
 }
@@ -326,8 +313,12 @@ func resetEditDeltaChainLayers() {
 // correction of the generation moves its epoch, and with it the key.
 
 // editDeltaRegistryCarry returns the function the build calls with the
-// published generation's id, or nil when idx's registry was not keyed.
+// published generation's id, or nil when idx's registry was not keyed or
+// caching is disabled.
 func editDeltaRegistryCarry(idx *Indexer, base graph.Reader, store any, repoPrefix, workspaceID, projectID string) func(int64) {
+	if editDeltaBudget.Limit() <= 0 {
+		return nil
+	}
 	layer, ok := base.(commitLayerBase)
 	if !ok || len(layer.stack) == 0 || idx == nil || idx.contractRegistry == nil {
 		return nil
@@ -335,10 +326,11 @@ func editDeltaRegistryCarry(idx *Indexer, base graph.Reader, store any, repoPref
 	if _, keyed := editDeltaRegistryKey(base, store, repoPrefix, workspaceID, projectID); !keyed {
 		return nil
 	}
+	keepBaseKey, _ := editDeltaBaseCacheKey(base, store)
 	snapshot := copyContracts(idx.contractRegistry.ByRepo(repoPrefix))
 	stack := append([]int64(nil), layer.stack...)
 	return func(generation int64) {
-		if generation <= 0 {
+		if generation <= 0 || editDeltaBudget.Limit() <= 0 {
 			return
 		}
 		next := commitLayerBase{stack: append(append([]int64(nil), stack...), generation)}
@@ -346,24 +338,132 @@ func editDeltaRegistryCarry(idx *Indexer, base graph.Reader, store any, repoPref
 		if !ok {
 			return
 		}
-		storeEditDeltaContractRegistry(key, snapshot)
+		storeEditDeltaContractRegistryFor(key, keepBaseKey, snapshot, true)
 	}
 }
 
 // storeEditDeltaContractRegistry files contracts under key, replacing an
 // entry already there.
 func storeEditDeltaContractRegistry(key string, list []contracts.Contract) {
+	storeEditDeltaContractRegistryFor(key, editDeltaBaseKeyFromScopeKey(key), list, true)
+}
+
+func storeEditDeltaContractRegistryFor(key, keepBaseKey string, list []contracts.Contract, allowEvict bool) {
+	newBytes := estimateContractsBytes(key, list)
+	meta := parseEditDeltaKeyMeta(key)
+	limit := editDeltaBudget.Limit()
+	if limit <= 0 {
+		return
+	}
+	if newBytes > limit {
+		if !allowEvict {
+			return
+		}
+		editDeltaContractCache.Lock()
+		var oldBytes int64
+		for i, entry := range editDeltaContractCache.entries {
+			if entry.key == key {
+				oldBytes = entry.bytes
+				copy(editDeltaContractCache.entries[i:], editDeltaContractCache.entries[i+1:])
+				editDeltaContractCache.entries[len(editDeltaContractCache.entries)-1] = editDeltaContractCacheEntry{}
+				editDeltaContractCache.entries = editDeltaContractCache.entries[:len(editDeltaContractCache.entries)-1]
+				break
+			}
+		}
+		editDeltaContractCache.Unlock()
+		if oldBytes > 0 {
+			editDeltaBudget.Release(oldBytes)
+		}
+		return
+	}
+	if !editDeltaBudget.HasHeadroom(newBytes) {
+		editDeltaContractCache.Lock()
+		if editDeltaBudget.Limit() <= 0 {
+			editDeltaContractCache.Unlock()
+			return
+		}
+		need := newBytes
+		for i, entry := range editDeltaContractCache.entries {
+			if entry.key != key {
+				continue
+			}
+			oldBytes := entry.bytes
+			if newBytes <= oldBytes {
+				updated := editDeltaContractCacheEntry{key: key, meta: meta, contracts: list, bytes: newBytes}
+				copy(editDeltaContractCache.entries[i:], editDeltaContractCache.entries[i+1:])
+				editDeltaContractCache.entries[len(editDeltaContractCache.entries)-1] = updated
+				editDeltaContractCache.Unlock()
+				if diff := oldBytes - newBytes; diff > 0 {
+					editDeltaBudget.Release(diff)
+				}
+				return
+			}
+			need = newBytes - oldBytes
+			break
+		}
+		editDeltaContractCache.Unlock()
+		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) {
+			evictEditDeltaForHeadroom(key, keepBaseKey, need, true)
+		}
+	}
+
 	editDeltaContractCache.Lock()
 	defer editDeltaContractCache.Unlock()
+	if editDeltaBudget.Limit() <= 0 {
+		return
+	}
+	idx := -1
 	for i, entry := range editDeltaContractCache.entries {
 		if entry.key == key {
-			editDeltaContractCache.entries = append(editDeltaContractCache.entries[:i:i], editDeltaContractCache.entries[i+1:]...)
+			idx = i
 			break
 		}
 	}
-	editDeltaContractCache.entries = append(editDeltaContractCache.entries, editDeltaContractCacheEntry{key: key, contracts: list})
-	if over := len(editDeltaContractCache.entries) - editDeltaContractCacheEntries; over > 0 {
-		editDeltaContractCache.entries = append([]editDeltaContractCacheEntry(nil), editDeltaContractCache.entries[over:]...)
+	if idx >= 0 {
+		oldBytes := editDeltaContractCache.entries[idx].bytes
+		if newBytes <= oldBytes {
+			updated := editDeltaContractCacheEntry{key: key, meta: meta, contracts: list, bytes: newBytes}
+			copy(editDeltaContractCache.entries[idx:], editDeltaContractCache.entries[idx+1:])
+			editDeltaContractCache.entries[len(editDeltaContractCache.entries)-1] = updated
+			if diff := oldBytes - newBytes; diff > 0 {
+				editDeltaBudget.Release(diff)
+			}
+			return
+		}
+		if editDeltaBudget.TryReserve(newBytes - oldBytes) {
+			updated := editDeltaContractCacheEntry{key: key, meta: meta, contracts: list, bytes: newBytes}
+			copy(editDeltaContractCache.entries[idx:], editDeltaContractCache.entries[idx+1:])
+			editDeltaContractCache.entries[len(editDeltaContractCache.entries)-1] = updated
+			return
+		}
+		if !allowEvict {
+			return
+		}
+		copy(editDeltaContractCache.entries[idx:], editDeltaContractCache.entries[idx+1:])
+		editDeltaContractCache.entries[len(editDeltaContractCache.entries)-1] = editDeltaContractCacheEntry{}
+		editDeltaContractCache.entries = editDeltaContractCache.entries[:len(editDeltaContractCache.entries)-1]
+		editDeltaBudget.Release(oldBytes)
+		return
+	}
+	if !allowEvict && len(editDeltaContractCache.entries) >= editDeltaMaxContractEntries {
+		return
+	}
+	if !editDeltaBudget.TryReserve(newBytes) {
+		return
+	}
+	editDeltaContractCache.entries = append(editDeltaContractCache.entries, editDeltaContractCacheEntry{
+		key:       key,
+		meta:      meta,
+		contracts: list,
+		bytes:     newBytes,
+	})
+	for len(editDeltaContractCache.entries) > editDeltaMaxContractEntries {
+		oldest := editDeltaContractCache.entries[0]
+		copy(editDeltaContractCache.entries, editDeltaContractCache.entries[1:])
+		editDeltaContractCache.entries[len(editDeltaContractCache.entries)-1] = editDeltaContractCacheEntry{}
+		editDeltaContractCache.entries = editDeltaContractCache.entries[:len(editDeltaContractCache.entries)-1]
+		editDeltaBudget.Release(oldest.bytes)
+		editDeltaCacheEvictions.Add(1)
 	}
 }
 

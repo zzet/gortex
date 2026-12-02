@@ -55,7 +55,7 @@ func TestPrewarmedStackServesTheFirstDelta(t *testing.T) {
 	if _, ok := cachedEditDeltaProvides(key); !ok {
 		t.Error("the provides rows were not pre-warmed")
 	}
-	if _, ok := cachedEditDeltaDeps(key + "\x00" + c.repoPrefix); !ok {
+	if _, ok := cachedEditDeltaDeps(key, c.repoPrefix); !ok {
 		t.Error("the dependency contracts were not pre-warmed")
 	}
 	inventory, ok := cachedEditDeltaGoInventory(invKey)
@@ -488,14 +488,14 @@ func TestPrewarmWarmsALikelyFilesStubKeysAndReferrers(t *testing.T) {
 	if store.names["Foo"] == 0 {
 		t.Fatalf("the referrer's pending name was not read; names read %v", store.names)
 	}
-	if _, ok := stackParamIndex("referrers")["repo/c/c.go::C"]; !ok {
-		t.Fatalf("the referrer's callee was not indexed: %v", stackParamIndex("referrers"))
+	if _, ok := cachedEditDeltaParamIndexSnapshot("referrers")["repo/c/c.go::C"]; !ok {
+		t.Fatalf("the referrer's callee was not indexed: %v", cachedEditDeltaParamIndexSnapshot("referrers"))
 	}
 
 	late := build()
 	warmLikelyReferrers(graph.NewDeltaWriter(late, nil), "repo", "repo/a/a.go", time.Now().Add(-time.Second), newEditDeltaParamIndex("late", nil))
-	if len(late.names) != 0 || len(late.stubs) != 0 || len(stackParamIndex("late")) != 0 {
-		t.Fatalf("a spent deadline still read names %v and params %v", late.names, stackParamIndex("late"))
+	if len(late.names) != 0 || len(late.stubs) != 0 || len(cachedEditDeltaParamIndexSnapshot("late")) != 0 {
+		t.Fatalf("a spent deadline still read names %v and params %v", late.names, cachedEditDeltaParamIndexSnapshot("late"))
 	}
 }
 

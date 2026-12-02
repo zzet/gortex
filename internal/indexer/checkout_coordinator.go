@@ -3850,6 +3850,7 @@ func (c *CheckoutCoordinator) baseViewMaterializer() *graphview.Materializer {
 		store := c.store
 		c.baseViews.OnForgetGeneration(func(generation int64) {
 			forgetEditDeltaChainLayer(store, generation)
+			forgetEditDeltaStacksForGeneration(store, generation)
 		})
 	})
 	return c.baseViews

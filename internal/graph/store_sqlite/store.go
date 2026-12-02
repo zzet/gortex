@@ -1888,6 +1888,15 @@ func (s *Store) stopCheckpointLoop() {
 	})
 }
 
+// CoreIdentity returns a comparable token shared by every handle derived from
+// the same open database (including AtGeneration views), or nil when coreless.
+func (s *Store) CoreIdentity() any {
+	if s.coreless() {
+		return nil
+	}
+	return s.storeCore
+}
+
 // Close closes every prepared statement and the underlying *sql.DB. It
 // first stops the WAL-checkpoint loop and joins the actual store owners.
 // By default committed WAL frames remain for the next open; an explicit full
@@ -1928,6 +1937,10 @@ func (s *Store) Close() (closeErr error) {
 	// on a goroutine no caller holds. stopMaintenanceLane cancels it and waits
 	// for it under its own bound.
 	s.stopMaintenanceLane()
+	emitGenerationInvalidation(GenerationInvalidation{
+		StoreCore: s.CoreIdentity(),
+		Kind:      GenerationInvalidationStoreClosed,
+	})
 	// A caller normally ends an outer cold-load window explicitly, but Close is
 	// also the last durability boundary on cancellation or startup failure.
 	// Flush while the database and pinned connection are still live so a
