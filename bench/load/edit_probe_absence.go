@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -15,6 +16,8 @@ import (
 type editProbeExpectedAbsence struct{ symbol, message string }
 
 func (e *editProbeExpectedAbsence) Error() string { return e.message }
+
+var editProbeLegacyAbsenceFreshness = regexp.MustCompile(`^(file|text|declarations|relations|derived): (projected \(readback exact\)|(pending|failed|partial|unknown) \([0-9]+ files\))$`)
 
 func editProbeExactNotFound(raw json.RawMessage, scopedID string) (string, bool) {
 	if scopedID == "" || strings.ContainsAny(scopedID, "\r\n\x00") {
@@ -32,7 +35,11 @@ func editProbeExactNotFound(raw json.RawMessage, scopedID string) (string, bool)
 		return "", false
 	}
 	text := response.Content[0].Text
-	first, _, _ := strings.Cut(text, "\n")
+	first, rest, multiline := strings.Cut(text, "\n")
+	if multiline && editProbeLegacyAbsenceFreshness.MatchString(first) {
+		// Older daemons placed one freshness label before a real error.
+		first, _, _ = strings.Cut(rest, "\n")
+	}
 	exact := "symbol not found: " + scopedID
 	if first != exact {
 		// handleGetSymbolSource appends this exact same-line delimiter. The
