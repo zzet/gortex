@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 func TestMCPDeferredCollisionOutcome(t *testing.T) {
@@ -106,6 +108,61 @@ func TestTrackOutcomeExpiryNeverEvictsARunningProducer(t *testing.T) {
 	s.expireTrackOutcomes(time.Now())
 	_, found = s.trackInFlight.Load(key)
 	require.False(t, found)
+}
+
+func TestMCPDeferredConfigPersistenceOutcome(t *testing.T) {
+	s, mi, _, dir := newCatalogMCPServer(t)
+	repo := pathkey.CanonicalExistingRoot(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "lib.go"), []byte("package lib\nfunc Foo() {}\n"), 0o644))
+	configPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.Remove(configPath))
+	require.NoError(t, os.Mkdir(configPath, 0o755))
+
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	mi.SetOnRepoTracked(func(string, string) { <-release })
+	key := trackRequestKey(repo, config.RepoEntry{Path: repo})
+	waitForProducer := func() {
+		t.Helper()
+		unblock()
+		if value, found := s.trackInFlight.Load(key); found {
+			select {
+			case <-value.(*repositoryTrackJob).done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("detached track did not finish after release")
+			}
+		}
+	}
+	t.Cleanup(waitForProducer)
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"path": repo}
+	ctx := WithOperatorRole(t.Context())
+	shortCtx, cancel := context.WithTimeout(ctx, trackAcceptedHeadroom)
+	defer cancel()
+	first, err := s.handleTrackRepository(shortCtx, req)
+	require.NoError(t, err)
+	require.False(t, first.IsError)
+	require.Contains(t, extractTextFromContent(t, first.Content), "accepted")
+	_, found := s.trackInFlight.Load(key)
+	require.True(t, found)
+	waitForProducer()
+
+	// Restore the write target before polling to distinguish reading the
+	// terminal failure from silently rerunning a successful track.
+	require.NoError(t, os.Remove(configPath))
+	second, err := s.handleTrackRepository(ctx, req)
+	require.NoError(t, err)
+	require.True(t, second.IsError, "polling must surface the deferred persistence failure")
+	require.Contains(t, extractTextFromContent(t, second.Content), "global config")
+	require.NoFileExists(t, configPath)
+
+	third, err := s.handleTrackRepository(ctx, req)
+	require.NoError(t, err)
+	require.False(t, third.IsError, "retry failed: %+v", third.Content)
+	saved, err := config.LoadGlobal(configPath)
+	require.NoError(t, err)
+	require.NotNil(t, saved.FindRepoByPath(repo))
 }
 
 func TestMCPConfiguredCollisionPrecedesAlreadyConfigured(t *testing.T) {

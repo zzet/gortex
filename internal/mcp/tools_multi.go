@@ -235,6 +235,7 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 
 	select {
 	case <-job.done:
+		job.outcomeReported.Store(true)
 		return s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, false)
 	case <-answerBy:
 		return s.respondJSONOrTOON(ctx, req, map[string]any{

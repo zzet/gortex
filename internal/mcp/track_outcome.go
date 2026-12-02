@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -31,10 +32,11 @@ func snapshotTrackOutcome(result indexer.RegisterResult, err error) repositoryTr
 // Closing done publishes the immutable final outcome and completion time.
 // Running jobs never expire. There is no timer or background cache producer.
 type repositoryTrackJob struct {
-	done      chan struct{}
-	outcome   repositoryTrackOutcome
-	completed time.Time
-	witness   indexer.TrackOutcomeWitness
+	done            chan struct{}
+	outcome         repositoryTrackOutcome
+	completed       time.Time
+	witness         indexer.TrackOutcomeWitness
+	outcomeReported atomic.Bool
 }
 
 type repositoryTrackKey struct {
@@ -57,8 +59,12 @@ func (s *Server) storedTrackOutcome(ctx context.Context, req mcp.CallToolRequest
 	select {
 	case <-job.done:
 		if time.Since(job.completed) < trackOutcomeRetention && s.multiIndexer.TrackOutcomeCurrent(job.witness) {
-			result, err := s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, true)
-			return result, err, true
+			// Report a detached persistence failure once before allowing a
+			// retry to flush the live entry. Sync delivery already marks it.
+			if !errors.Is(job.outcome.err, indexer.ErrTrackConfigPersistence) || job.outcomeReported.CompareAndSwap(false, true) {
+				result, err := s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, true)
+				return result, err, true
+			}
 		}
 		s.trackInFlight.CompareAndDelete(key, job)
 		return nil, nil, false
