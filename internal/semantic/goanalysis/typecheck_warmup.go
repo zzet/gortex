@@ -18,6 +18,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/semantic"
 )
 
@@ -387,10 +388,10 @@ func (p *Provider) SetWarmupIdle(touched, untouched time.Duration) {
 	r.mu.Unlock()
 }
 
-// warmupBuildFlags keeps the warm-up's go command to a small build
-// parallelism — a quarter of the CPUs, at most GOMAXPROCS, at least one —
-// and runs every tool it invokes at the lowest priority (lowPriorityToolexec).
-func warmupBuildFlags() []string {
+// backgroundBuildParallelism caps background go command builds (warm-up,
+// post-edit export relist, and committed-tree passes) to a quarter of host
+// CPUs, clamped to [1, GOMAXPROCS].
+func backgroundBuildParallelism() int {
 	n := runtime.NumCPU() / 4
 	if procs := runtime.GOMAXPROCS(0); n > procs {
 		n = procs
@@ -398,7 +399,14 @@ func warmupBuildFlags() []string {
 	if n < 1 {
 		n = 1
 	}
-	flags := []string{"-p=" + strconv.Itoa(n)}
+	return n
+}
+
+// warmupBuildFlags keeps the warm-up's go command to a small build
+// parallelism — a quarter of the CPUs, at most GOMAXPROCS, at least one —
+// and runs every tool it invokes at the lowest priority (lowPriorityToolexec).
+func warmupBuildFlags() []string {
+	flags := []string{"-p=" + strconv.Itoa(backgroundBuildParallelism())}
 	if wrapper := lowPriorityToolexec(); wrapper != "" {
 		flags = append(flags, "-toolexec="+wrapper)
 	}
@@ -423,13 +431,15 @@ func targetedWarmupBuildFlags() []string {
 // lowPriorityToolexec is the -toolexec wrapper that runs a warm-up's
 // compiler, assembler, cgo and linker invocations at the lowest scheduling
 // priority: background QoS on macOS (taskpolicy -b: the efficiency cores and
-// throttled I/O), nice 19 elsewhere, nothing on Windows or when neither tool
-// exists. The go command derives a tool's ID from `<wrapper> <tool> -V=full`,
-// whose output the wrapper does not change, so the listing shares every
-// build-cache entry with ordinary builds.
-var lowPriorityToolexec = sync.OnceValue(func() string {
+// throttled I/O), IDLE_PRIORITY_CLASS via platform.LowPriorityToolexec on
+// Windows (unless GORTEX_WINDOWS_LOWPRIO_TOOLEXEC disables it), nice 19
+// elsewhere, or "" when no helper is available. The go command derives a
+// tool's ID from `<wrapper> <tool> -V=full`, whose output the wrapper does
+// not change, so the listing shares every build-cache entry with ordinary
+// builds.
+var unixLowPriorityToolexec = sync.OnceValue(func() string {
 	switch runtime.GOOS {
-	case "windows", "plan9", "js", "wasip1":
+	case "plan9", "js", "wasip1":
 		return ""
 	case "darwin", "ios":
 		if isExecutable("/usr/sbin/taskpolicy") {
@@ -442,6 +452,13 @@ var lowPriorityToolexec = sync.OnceValue(func() string {
 	}
 	return nice + " -n 19"
 })
+
+func lowPriorityToolexec() string {
+	if runtime.GOOS == "windows" {
+		return platform.LowPriorityToolexec()
+	}
+	return unixLowPriorityToolexec()
+}
 
 func isExecutable(path string) bool {
 	info, err := os.Stat(path)
@@ -941,12 +958,14 @@ func (p *Provider) runWarmup(e *checkoutWarmup) {
 				zap.Int("remaining", remaining),
 				zap.Duration("since_request", time.Since(status.Started)))
 		}
-		flags := warmupBuildFlags()
 		r.mu.Lock()
 		escalated := e.escalate
 		r.mu.Unlock()
+		var flags []string
 		if targetedBatch || escalated {
 			flags = targetedWarmupBuildFlags()
+		} else {
+			flags = warmupBuildFlags()
 		}
 		if targetedBatch {
 			r.mu.Lock()

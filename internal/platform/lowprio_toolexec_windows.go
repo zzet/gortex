@@ -1,0 +1,581 @@
+//go:build windows
+
+package platform
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	toolexecWrapperVersion      = "v1"
+	staleToolexecMaxAge         = 7 * 24 * time.Hour
+	failedToolexecRetryInterval = 5 * time.Minute
+	toolexecBinaryPrefix        = "gortex-lowprio-toolexec-"
+	toolexecBinarySuffix        = ".exe"
+	windowsLowPrioWrapperGoMod  = "module gortex.internal/lowprio\n\ngo 1.21\n"
+)
+
+type cachedToolexecEntry struct {
+	exePath    string
+	quoted     string
+	retryAfter time.Time
+}
+
+var (
+	windowsLowPrioMu    sync.Mutex
+	windowsLowPrioByDir = map[string]cachedToolexecEntry{}
+)
+
+// LowPriorityToolexec returns a -toolexec wrapper command that runs Go
+// toolchain subprocesses at IDLE_PRIORITY_CLASS on Windows. Setting
+// GORTEX_WINDOWS_LOWPRIO_TOOLEXEC to "0", "off", or "false" disables it.
+func LowPriorityToolexec() string {
+	if lowPriorityToolexecDisabled(os.Getenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC")) {
+		return ""
+	}
+	ucd, err := os.UserCacheDir()
+	if err != nil || ucd == "" {
+		return ""
+	}
+	return cachedWindowsLowPriorityToolexec(filepath.Clean(filepath.Join(ucd, "gortex", "toolexec")))
+}
+
+func cachedWindowsLowPriorityToolexec(cacheDir string) string {
+	windowsLowPrioMu.Lock()
+	defer windowsLowPrioMu.Unlock()
+
+	now := time.Now()
+	if entry, ok := windowsLowPrioByDir[cacheDir]; ok {
+		if entry.quoted == "" && now.Before(entry.retryAfter) {
+			return ""
+		}
+		if entry.exePath != "" {
+			if info, err := os.Stat(entry.exePath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				return entry.quoted
+			}
+		}
+	}
+
+	exePath, quoted := ensureWindowsLowPriorityToolexec(cacheDir)
+	if quoted == "" {
+		windowsLowPrioByDir[cacheDir] = cachedToolexecEntry{
+			retryAfter: time.Now().Add(failedToolexecRetryInterval),
+		}
+		return ""
+	}
+	windowsLowPrioByDir[cacheDir] = cachedToolexecEntry{
+		exePath: exePath,
+		quoted:  quoted,
+	}
+	return quoted
+}
+
+func ensureWindowsLowPriorityToolexec(cacheDir string) (exePath, quoted string) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return "", ""
+	}
+	if cacheDir == "" || strings.ContainsAny(cacheDir, "\"\r\n") {
+		return "", ""
+	}
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return "", ""
+	}
+
+	sum := sha256.Sum256([]byte(
+		toolexecWrapperVersion + "\x00" +
+			runtime.Version() + "\x00" +
+			runtime.GOOS + "/" + runtime.GOARCH + "\x00" +
+			windowsLowPrioWrapperGoMod + "\x00" +
+			windowsLowPrioWrapperMainSrc,
+	))
+	hash := hex.EncodeToString(sum[:8])
+	exePath = filepath.Join(cacheDir, toolexecBinaryPrefix+hash+toolexecBinarySuffix)
+	quoted = QuoteGoToolexecArg(exePath)
+	if quoted == "" {
+		return "", ""
+	}
+
+	if info, err := os.Stat(exePath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if probeLowPriorityToolexec(exePath) {
+			now := time.Now()
+			_ = os.Chtimes(exePath, now, now)
+			pruneStaleToolexecBinaries(cacheDir, filepath.Base(exePath), now)
+			return exePath, quoted
+		}
+		_ = os.Remove(exePath)
+	}
+
+	tmpDir, err := os.MkdirTemp(cacheDir, "build-*")
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(windowsLowPrioWrapperGoMod), 0o600); err != nil {
+		return "", ""
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(windowsLowPrioWrapperMainSrc), 0o600); err != nil {
+		return "", ""
+	}
+
+	stageExe := filepath.Join(tmpDir, "wrapper.exe")
+	buildCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(buildCtx, goBin, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", stageExe, ".")
+	cmd.Dir = tmpDir
+	cmd.Env = sanitizedWrapperBuildEnv(runtime.GOARCH)
+	ConfigureBackgroundCommand(cmd)
+	if err := cmd.Run(); err != nil {
+		return "", ""
+	}
+
+	if !probeLowPriorityToolexec(stageExe) {
+		return "", ""
+	}
+	if !publishStageToolexec(stageExe, exePath) {
+		return "", ""
+	}
+	pruneStaleToolexecBinaries(cacheDir, filepath.Base(exePath), time.Now())
+	return exePath, quoted
+}
+
+func sanitizedWrapperBuildEnv(goarch string) []string {
+	return sanitizeWrapperBuildEnv(os.Environ(), goarch)
+}
+
+func sanitizeWrapperBuildEnv(env []string, goarch string) []string {
+	out := make([]string, 0, len(env)+8)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "=") {
+			out = append(out, entry)
+			continue
+		}
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		if isStrippedWrapperBuildEnvKey(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out,
+		"CGO_ENABLED=0",
+		"GOOS="+runtime.GOOS,
+		"GOARCH="+goarch,
+		"GOFLAGS=-mod=readonly",
+		"GOTOOLCHAIN=local",
+		"GOWORK=off",
+		"GO111MODULE=on",
+		"GOPROXY=off",
+	)
+}
+
+func isStrippedWrapperBuildEnvKey(key string) bool {
+	for _, stripped := range [...]string{
+		"CGO_ENABLED",
+		"GOOS",
+		"GOARCH",
+		"GOFLAGS",
+		"GOTOOLCHAIN",
+		"GOWORK",
+		"GO111MODULE",
+		"GOPROXY",
+	} {
+		if strings.EqualFold(key, stripped) {
+			return true
+		}
+	}
+	return false
+}
+
+func probeLowPriorityToolexec(exePath string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exePath, "--probe")
+	ConfigureBackgroundCommand(cmd)
+	return cmd.Run() == nil
+}
+
+func publishStageToolexec(stageExe, exePath string) bool {
+	for attempt := 0; attempt < 10; attempt++ {
+		if err := os.Rename(stageExe, exePath); err == nil {
+			return true
+		}
+		if info, statErr := os.Stat(exePath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			if probeLowPriorityToolexec(exePath) {
+				return true
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return false
+}
+
+func pruneStaleToolexecBinaries(cacheDir, keepName string, now time.Time) {
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == keepName || !strings.HasPrefix(name, toolexecBinaryPrefix) || !strings.HasSuffix(name, toolexecBinarySuffix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) > staleToolexecMaxAge {
+			_ = os.Remove(filepath.Join(cacheDir, name))
+		}
+	}
+}
+
+const windowsLowPrioWrapperMainSrc = `package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	idlePriorityClass                      = 0x00000040
+	createNoWindow                         = 0x08000000
+	processSetInformation                  = 0x0200
+	processQueryLimitedInformation         = 0x1000
+	synchronizeAccess                      = 0x00100000
+	processNameNative                      = 0x00000001
+	jobObjectLimitKillOnJobClose           = 0x00002000
+	jobObjectExtendedLimitInformationClass = 9
+	waitObject0                            = 0x00000000
+	errInvalidParameter                    = syscall.Errno(87)
+)
+
+type processBasicInformation struct {
+	ExitStatus                   uint32
+	PebBaseAddress               uintptr
+	AffinityMask                 uintptr
+	BasePriority                 int32
+	UniqueProcessId              uintptr
+	InheritedFromUniqueProcessId uintptr
+}
+
+type jobObjectBasicLimitInformation struct {
+	PerProcessUserTimeLimit int64
+	PerJobUserTimeLimit     int64
+	LimitFlags              uint32
+	MinimumWorkingSetSize   uintptr
+	MaximumWorkingSetSize   uintptr
+	ActiveProcessLimit      uint32
+	Affinity                uintptr
+	PriorityClass           uint32
+	SchedulingClass         uint32
+}
+
+type ioCounters struct {
+	ReadOperationCount  uint64
+	WriteOperationCount uint64
+	OtherOperationCount uint64
+	ReadTransferCount   uint64
+	WriteTransferCount  uint64
+	OtherTransferCount  uint64
+}
+
+// On 386, jobObjectBasicLimitInformation is 44 bytes (Go aligns int64 to
+// 4 bytes on 386), whereas Win32 LARGE_INTEGER aligns IO_COUNTERS to 8
+// bytes at offset 48. Placing the conditional [0]/[1]uint32 pad BEFORE
+// IoInfo (non-trailing!) yields IoInfo=64, Sizeof=144 on amd64/arm64 and
+// IoInfo=48, Sizeof=112 on 386, matching x/sys/windows byte-for-byte.
+type jobObjectExtendedLimitInformation struct {
+	BasicLimitInformation jobObjectBasicLimitInformation
+	_                     [(8 - unsafe.Sizeof(uintptr(0))) / 4]uint32
+	IoInfo                ioCounters
+	ProcessMemoryLimit    uintptr
+	JobMemoryLimit        uintptr
+	PeakProcessMemoryUsed uintptr
+	PeakJobMemoryUsed     uintptr
+}
+
+const (
+	expectedPBIParentOffset = 5 * unsafe.Sizeof(uintptr(0))
+	expectedPBISize         = 6 * unsafe.Sizeof(uintptr(0))
+	expectedIoInfoOffset    = 48 + 16*(unsafe.Sizeof(uintptr(0))/8)
+	expectedExtendedSize    = expectedIoInfoOffset + 48 + 4*unsafe.Sizeof(uintptr(0))
+)
+
+var (
+	_ [expectedPBIParentOffset - unsafe.Offsetof(processBasicInformation{}.InheritedFromUniqueProcessId)]byte
+	_ [unsafe.Offsetof(processBasicInformation{}.InheritedFromUniqueProcessId) - expectedPBIParentOffset]byte
+	_ [expectedPBISize - unsafe.Sizeof(processBasicInformation{})]byte
+	_ [unsafe.Sizeof(processBasicInformation{}) - expectedPBISize]byte
+	_ [expectedIoInfoOffset - unsafe.Offsetof(jobObjectExtendedLimitInformation{}.IoInfo)]byte
+	_ [unsafe.Offsetof(jobObjectExtendedLimitInformation{}.IoInfo) - expectedIoInfoOffset]byte
+	_ [expectedExtendedSize - unsafe.Sizeof(jobObjectExtendedLimitInformation{})]byte
+	_ [unsafe.Sizeof(jobObjectExtendedLimitInformation{}) - expectedExtendedSize]byte
+)
+
+var (
+	ntdll    = syscall.NewLazyDLL("ntdll.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+
+	procNtQueryInformationProcess = ntdll.NewProc("NtQueryInformationProcess")
+	procCreateJobObjectW          = kernel32.NewProc("CreateJobObjectW")
+	procSetInformationJobObject   = kernel32.NewProc("SetInformationJobObject")
+	procAssignProcessToJobObject  = kernel32.NewProc("AssignProcessToJobObject")
+	procTerminateJobObject        = kernel32.NewProc("TerminateJobObject")
+	procSetPriorityClass          = kernel32.NewProc("SetPriorityClass")
+	procQueryFullProcessImageName = kernel32.NewProc("QueryFullProcessImageNameW")
+	procCreateEventW              = kernel32.NewProc("CreateEventW")
+	procSetEvent                  = kernel32.NewProc("SetEvent")
+	procWaitForMultipleObjects    = kernel32.NewProc("WaitForMultipleObjects")
+)
+
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--probe" {
+		os.Exit(0)
+	}
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: gortex-lowprio-toolexec <tool> [args...]")
+		os.Exit(2)
+	}
+
+	hParent, parentDead := openVerifiedParentGo()
+	if parentDead {
+		os.Exit(1)
+	}
+
+	hJob := assignKillOnCloseJob()
+
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: idlePriorityClass | createNoWindow,
+	}
+	if err := cmd.Start(); err != nil {
+		if hParent != 0 {
+			_ = syscall.CloseHandle(hParent)
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	var (
+		hStop     syscall.Handle
+		watchDone chan struct{}
+	)
+	if hParent != 0 && procCreateEventW.Find() == nil && procSetEvent.Find() == nil && procWaitForMultipleObjects.Find() == nil {
+		ev, _, _ := procCreateEventW.Call(0, 1, 0, 0)
+		if ev != 0 {
+			hStop = syscall.Handle(ev)
+			watchDone = make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				handles := [2]syscall.Handle{hParent, hStop}
+				r0, _, _ := procWaitForMultipleObjects.Call(2, uintptr(unsafe.Pointer(&handles[0])), 0, syscall.INFINITE)
+				if r0 == waitObject0 {
+					if hJob != 0 && procTerminateJobObject.Find() == nil {
+						_, _, _ = procTerminateJobObject.Call(uintptr(hJob), 1)
+					}
+					_ = cmd.Process.Kill()
+				}
+			}()
+		}
+	}
+
+	err := cmd.Wait()
+	if watchDone != nil {
+		_, _, _ = procSetEvent.Call(uintptr(hStop))
+		<-watchDone
+		_ = syscall.CloseHandle(hStop)
+	}
+	if hParent != 0 {
+		_ = syscall.CloseHandle(hParent)
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code := exitErr.ExitCode()
+			if code < 0 {
+				code = 1
+			}
+			os.Exit(code)
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func parentProcessID(currentProcess syscall.Handle) uint32 {
+	if procNtQueryInformationProcess.Find() == nil {
+		var pbi processBasicInformation
+		var retLen uint32
+		r0, _, _ := procNtQueryInformationProcess.Call(
+			uintptr(currentProcess),
+			0,
+			uintptr(unsafe.Pointer(&pbi)),
+			unsafe.Sizeof(pbi),
+			uintptr(unsafe.Pointer(&retLen)),
+		)
+		if uint32(r0) == 0 && pbi.InheritedFromUniqueProcessId > 0 && uint64(pbi.InheritedFromUniqueProcessId) <= 0xFFFFFFFF {
+			return uint32(pbi.InheritedFromUniqueProcessId)
+		}
+	}
+	if ppid := os.Getppid(); ppid > 0 {
+		return uint32(ppid)
+	}
+	return 0
+}
+
+func assignKillOnCloseJob() syscall.Handle {
+	if procCreateJobObjectW.Find() != nil || procSetInformationJobObject.Find() != nil || procAssignProcessToJobObject.Find() != nil {
+		return 0
+	}
+	h, _, _ := procCreateJobObjectW.Call(0, 0)
+	if h == 0 {
+		return 0
+	}
+	hJob := syscall.Handle(h)
+	var info jobObjectExtendedLimitInformation
+	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
+	r0, _, _ := procSetInformationJobObject.Call(
+		uintptr(hJob),
+		jobObjectExtendedLimitInformationClass,
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+	)
+	if r0 == 0 {
+		_ = syscall.CloseHandle(hJob)
+		return 0
+	}
+	currentProcess, err := syscall.GetCurrentProcess()
+	if err != nil {
+		_ = syscall.CloseHandle(hJob)
+		return 0
+	}
+	r0, _, _ = procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(currentProcess))
+	if r0 == 0 {
+		_ = syscall.CloseHandle(hJob)
+		return 0
+	}
+	return hJob
+}
+
+func openVerifiedParentGo() (hParent syscall.Handle, parentDead bool) {
+	currentProcess, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return 0, false
+	}
+	ppid := parentProcessID(currentProcess)
+	if ppid == 0 {
+		return 0, false
+	}
+
+	canSetPriority := true
+	hParent, err = syscall.OpenProcess(processQueryLimitedInformation|processSetInformation|synchronizeAccess, false, ppid)
+	if err != nil && errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+		canSetPriority = false
+		hParent, err = syscall.OpenProcess(processQueryLimitedInformation|synchronizeAccess, false, ppid)
+	}
+	if err != nil {
+		if errors.Is(err, errInvalidParameter) {
+			return 0, true
+		}
+		return 0, false
+	}
+
+	var parentCreation, parentExit, parentKernel, parentUser syscall.Filetime
+	var selfCreation, selfExit, selfKernel, selfUser syscall.Filetime
+	if syscall.GetProcessTimes(hParent, &parentCreation, &parentExit, &parentKernel, &parentUser) != nil ||
+		syscall.GetProcessTimes(currentProcess, &selfCreation, &selfExit, &selfKernel, &selfUser) != nil {
+		_ = syscall.CloseHandle(hParent)
+		return 0, false
+	}
+	if filetimeUint64(parentCreation) > filetimeUint64(selfCreation) {
+		_ = syscall.CloseHandle(hParent)
+		return 0, true
+	}
+
+	imagePath, ok := queryProcessImageName(hParent)
+	if !ok {
+		if s, waitErr := syscall.WaitForSingleObject(hParent, 0); waitErr == nil && s == waitObject0 {
+			_ = syscall.CloseHandle(hParent)
+			return 0, true
+		}
+		_ = syscall.CloseHandle(hParent)
+		return 0, false
+	}
+	if !strings.EqualFold(filepath.Base(imagePath), "go.exe") {
+		_ = syscall.CloseHandle(hParent)
+		return 0, false
+	}
+
+	if s, waitErr := syscall.WaitForSingleObject(hParent, 0); waitErr == nil && s == waitObject0 {
+		_ = syscall.CloseHandle(hParent)
+		return 0, true
+	}
+
+	if canSetPriority && procSetPriorityClass.Find() == nil {
+		_, _, _ = procSetPriorityClass.Call(uintptr(hParent), idlePriorityClass)
+	}
+	return hParent, false
+}
+
+func queryProcessImageName(h syscall.Handle) (string, bool) {
+	if procQueryFullProcessImageName.Find() != nil {
+		return "", false
+	}
+	query := func(flags uint32) (string, error) {
+		for _, size := range [...]uint32{1024, 4096, 32768} {
+			buf := make([]uint16, size)
+			n := size
+			r0, _, e1 := procQueryFullProcessImageName.Call(
+				uintptr(h),
+				uintptr(flags),
+				uintptr(unsafe.Pointer(&buf[0])),
+				uintptr(unsafe.Pointer(&n)),
+			)
+			if r0 != 0 {
+				return syscall.UTF16ToString(buf[:n]), nil
+			}
+			if errors.Is(e1, syscall.ERROR_INSUFFICIENT_BUFFER) {
+				continue
+			}
+			return "", e1
+		}
+		return "", syscall.ERROR_INSUFFICIENT_BUFFER
+	}
+	if name, err := query(processNameNative); err == nil && name != "" {
+		return name, true
+	}
+	if name, err := query(0); err == nil && name != "" {
+		return name, true
+	}
+	return "", false
+}
+
+func filetimeUint64(ft syscall.Filetime) uint64 {
+	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
+}
+`

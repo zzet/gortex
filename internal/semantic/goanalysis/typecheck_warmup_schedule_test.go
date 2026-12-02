@@ -52,10 +52,10 @@ func (f *fakeForeground) touch(root string) {
 	f.mu.Unlock()
 }
 
-// warmupListingFlags reports whether a packages.Load is a warm-up listing
-// (a pass's listing carries no -p flag).
+// warmupListingFlags reports whether a packages.Load is a warm-up export
+// listing (committed type-check loads also cap -p, without NeedExportFile).
 func warmupListingFlags(cfg *packages.Config) bool {
-	return len(cfg.BuildFlags) >= 1 && strings.HasPrefix(cfg.BuildFlags[0], "-p=")
+	return cfg.Mode&packages.NeedExportFile != 0 && len(cfg.BuildFlags) >= 1 && strings.HasPrefix(cfg.BuildFlags[0], "-p=")
 }
 
 func scheduledProvider(t *testing.T, activity *fakeForeground) *Provider {
@@ -253,12 +253,17 @@ func TestTypecheckCacheWarmupsRunOneAtATime(t *testing.T) {
 // its tools through the host's lowest-priority wrapper, and a real listing
 // with those flags succeeds (the fixture tests above list through them too).
 func TestWarmupBuildFlagsRunToolsAtLowPriority(t *testing.T) {
+	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "")
 	flags := warmupBuildFlags()
 	require.True(t, strings.HasPrefix(flags[0], "-p="), "flags %v", flags)
 	switch runtime.GOOS {
-	case "windows", "plan9", "js", "wasip1":
+	case "plan9", "js", "wasip1":
 		require.Len(t, flags, 1, "flags %v", flags)
 		return
+	case "windows":
+		wrapper := lowPriorityToolexec()
+		require.NotEmpty(t, wrapper, "windows low-priority toolexec wrapper must be available")
+		require.Contains(t, flags, "-toolexec="+wrapper)
 	case "darwin":
 		require.Contains(t, flags, "-toolexec=/usr/sbin/taskpolicy -b")
 	default:
@@ -279,5 +284,14 @@ func TestWarmupBuildFlagsRunToolsAtLowPriority(t *testing.T) {
 	for _, pkg := range pkgs {
 		require.Empty(t, pkg.Errors, "%s", pkg.PkgPath)
 		require.NotEmpty(t, pkg.ExportFile, "%s has no export data", pkg.PkgPath)
+	}
+	if runtime.GOOS == "windows" {
+		t.Run("env_disable", func(t *testing.T) {
+			t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "off")
+			require.Empty(t, lowPriorityToolexec())
+			disabledFlags := warmupBuildFlags()
+			require.Len(t, disabledFlags, 1, "flags %v", disabledFlags)
+			require.True(t, strings.HasPrefix(disabledFlags[0], "-p="), "flags %v", disabledFlags)
+		})
 	}
 }
