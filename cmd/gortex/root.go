@@ -38,8 +38,7 @@ var (
 var rootCmd = &cobra.Command{
 	Use:   "gortex",
 	Short: "Code intelligence engine — indexes repos into a queryable knowledge graph",
-	// Runs before every subcommand (cobra walks to the nearest
-	// PersistentPreRun; no subcommand defines its own). Fold any state
+	// Runs before commands that use Gortex state. Fold any state
 	// left by older versions in the split ~/.config / ~/.cache / flat
 	// ~/.gortex layout into the unified ~/.gortex tree before a command
 	// opens the store or reads config. Best-effort + idempotent, so it's
@@ -50,8 +49,7 @@ var rootCmd = &cobra.Command{
 		})
 		refreshAgentFilesFromCLI(cmd)
 	},
-	// Runs after every subcommand (no subcommand defines its own
-	// PersistentPostRun, so cobra falls through to the root's). Records the
+	// Runs after commands that use Gortex state. Records the
 	// command that just ran for opt-in anonymous usage telemetry. Fail-silent
 	// and consent-gated, so a default run touches no disk and never affects
 	// the command's exit.
@@ -250,7 +248,7 @@ func assignCommandGroups() {
 	)
 	groupOf := map[string]string{
 		"mcp":    "serve",
-		"daemon": "engine", "track": "engine", "untrack": "engine",
+		"daemon": "engine", "track": "engine", "untrack": "engine", "file-grant": "engine",
 		"repos": "engine", "status": "engine", "proxy": "engine", "workspace": "engine",
 		"store": "engine",
 		"query": "query", "context": "query", "audit": "query", "wiki": "query",

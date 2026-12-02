@@ -45,6 +45,11 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	grantMatches, grantFilesScanned, err := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit-len(matches))
+	if err != nil {
+		return mcp.NewToolResultError("search_text: " + err.Error()), nil
+	}
+	matches = append(matches, grantMatches...)
 	if err := s.validateSourceCheckoutIdentity(ctx, view); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -53,7 +58,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	}
 	resp := map[string]any{
 		"query": query, "matches": matches, "count": len(matches), "symbols_enriched": false,
-		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": len(files)},
+		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": len(files) + grantFilesScanned},
 	}
 	if len(matches) >= limit {
 		resp["_truncated_by_limit"] = true

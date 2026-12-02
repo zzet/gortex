@@ -255,6 +255,9 @@ func (s *Server) fallbackSourceSearch(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	if view != nil {
+		view.selectedAutomatically = source.selectedAutomatically
+	}
 	source.sourceFallback = view
 	ctx = withRequestView(ctx, view)
 	noteRetainedRequest(ctx, view, requestRepositoryScopeFromContext(ctx))

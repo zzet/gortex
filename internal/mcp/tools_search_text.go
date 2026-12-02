@@ -331,7 +331,13 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	matches = limitTextMatches(matches, limit)
 
 	enriched, fileIndexes := s.enrichTextMatchesContext(ctx, matches, queryOptionsForResolvedScope(resolved))
-	if len(pendingFiles) > 0 {
+	grantMatches, _, grantErr := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit)
+	if grantErr != nil {
+		return mcp.NewToolResultError("search_text: " + grantErr.Error()), nil
+	}
+	rawMatches += len(grantMatches)
+	if len(grantMatches) > 0 || len(pendingFiles) > 0 {
+		enriched = append(enriched, grantMatches...)
 		// Current-byte rows carry no stale canonical enclosing-symbol label.
 		enriched = append(enriched, pendingMatches...)
 		sort.SliceStable(enriched, func(i, j int) bool {

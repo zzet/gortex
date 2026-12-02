@@ -169,7 +169,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		phase = time.Now()
 	}
 	hits := make([]fileHit, 0, 64)
-	for n := range files {
+	for n := range s.grantFileNodes(ctx, req, resolved, files) {
 		if debug {
 			visited++
 		}

@@ -35,6 +35,9 @@ type requestViewCtxKey struct{}
 // requestView is what one request reads through, plus what the response says
 // about it.
 type requestView struct {
+	// An automatically resolved checkout can carry the same rider as an
+	// explicit worktree selector. Host file grants apply only to the former.
+	selectedAutomatically     bool
 	sourceFallback            *requestView
 	sourceRequestFreshness    requestFreshness
 	sourceCapabilities        capabilityRequest

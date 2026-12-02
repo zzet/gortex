@@ -40,6 +40,10 @@ every exemption in this document:
 - The **agent channel** — MCP tool calls — is confined, because its arguments
   can be steered by content Gortex indexed. Path arguments are checked against
   the tracked roots, and the operations that would widen those roots are refused.
+  An operator can also configure an [individual file grant](docs/cli.md#read-selected-files-outside-a-repository)
+  for a particular repository. Its permitted session can discover the original
+  filename, search its text, and read the file while its resolved target and
+  physical identity match. The grant adds no directory or mutation authority.
 
 ### How a session is classified
 
