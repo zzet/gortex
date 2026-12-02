@@ -50,7 +50,10 @@ import (
 // required module instead of file-wide imports.
 // The method-set implements guess links a type only to interfaces of a
 // language sharing its runtime, and no longer runs for Razor.
-const ResolutionSemanticsVersion = 12
+// JS/TS `.static` builtins use named-import / unshadowed-global receiver
+// evidence (and refuse shadowed or lowercase `buffer` bindings), and known
+// constructor receivers are encoded in unresolved To so same-line sites survive.
+const ResolutionSemanticsVersion = 13
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

@@ -215,8 +215,9 @@ function main() {
 	assert.Equal(t, "UserService", saveCall.Meta["receiver_type"])
 }
 
-// Bare constructor receivers must carry receiver_name so the resolver's
-// builtin classifier can tell Buffer.from from Array.from (#764).
+// Bare constructor receivers must encode into To and carry named-import /
+// unshadowed-global evidence so the resolver can tell Buffer.from from
+// Array.from without collapsing same-line sites (#764 / #1828).
 func TestTSExtractor_ReceiverName_StaticConstructors(t *testing.T) {
 	src := []byte(`
 import { Buffer } from "node:buffer";
@@ -236,8 +237,12 @@ export function items() { return Array.from("hello"); }
 	arr := byCaller["src/app.ts::items"]
 	require.NotNil(t, buf, "expected Buffer.from call edge")
 	require.NotNil(t, arr, "expected Array.from call edge")
+	assert.Equal(t, "unresolved::Buffer.from", buf.To)
+	assert.Equal(t, "unresolved::Array.from", arr.To)
 	assert.Equal(t, "Buffer", buf.Meta["receiver_name"])
+	assert.Equal(t, "buffer", buf.Meta["receiver_builtin"])
 	assert.Equal(t, "Array", arr.Meta["receiver_name"])
+	assert.Equal(t, "array", arr.Meta["receiver_builtin"])
 }
 
 func TestTSExtractor_TypeEnv_NewExpression(t *testing.T) {

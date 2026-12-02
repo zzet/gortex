@@ -170,6 +170,9 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// post-pass can disambiguate generic pub/sub method names (emit / on
 	// / send) and infer the broker transport.
 	var importPaths []string
+	// namedImports maps local named-import bindings to their module path
+	// so bare static receivers (`Buffer.from`) can carry import evidence.
+	namedImports := map[string]string{}
 	// seenIDs: per-file node-ID collision set so two declarations sharing a
 	// base ID (a redefined function, a class method redeclared) both survive
 	// as distinct nodes instead of one overwriting the other.
@@ -203,6 +206,9 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			e.emitImport(m, filePath, fileID, src, result)
 			if p := m.Captures["import.path"]; p != nil {
 				importPaths = append(importPaths, p.Text)
+				if def := m.Captures["import.def"]; def != nil && def.Node != nil {
+					jsCollectNamedImportLocals(def.Node, strings.Trim(p.Text, "\"'`"), src, namedImports)
+				}
 			}
 
 		case m.Captures["reexport.def"] != nil:
@@ -341,6 +347,8 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	for _, c := range calls {
 		if !c.isMember {
 			scopes.noteCall(c.name)
+		} else if jsBareStaticReceiver(c.receiver) {
+			scopes.noteCall(c.receiver)
 		}
 	}
 	for _, c := range calls {
@@ -396,10 +404,9 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 				From: callerID, To: "unresolved::*." + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
-			if c.receiver != "" && !strings.Contains(c.receiver, ".") && !strings.Contains(c.receiver, "(") {
-				// Bare constructor/binding spelling (`Array.from`, `Buffer.from`)
-				// so shared static method names are not classified by name alone.
-				edge.Meta = map[string]any{"receiver_name": c.receiver}
+			if jsBareStaticReceiver(c.receiver) {
+				// Known constructors encode into To; ordinary receivers keep *.
+				stampJSBareStaticReceiver(edge, c.receiver, c.name, &scopes, c.expr, src, namedImports)
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
