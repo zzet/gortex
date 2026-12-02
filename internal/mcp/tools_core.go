@@ -766,12 +766,9 @@ func (s *Server) resolveRepoFilterArgs(repo, project, ref string, useActiveProje
 		}
 		entries = repos
 	} else {
-		// ref without project — collect all repos from all projects.
-		for _, proj := range gc.Projects {
-			entries = append(entries, proj.Repos...)
-		}
-		// Also include top-level repos.
-		entries = append(entries, gc.Repos...)
+		// ref without project — collect the top-level repos and every
+		// project's repos.
+		entries = gc.AllRepoEntries()
 	}
 
 	// Apply ref filter if set.

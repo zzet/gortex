@@ -1284,7 +1284,8 @@ func (s *Server) viewForCWDLookupError(cwd string, err error) (*requestView, err
 	}
 	if errors.Is(err, indexer.ErrCheckoutMutationBusy) {
 		return nil, graphview.WrapViewError(graphview.CodeViewBuilding,
-			"automatic checkout discovery is still pending; retry this request", err)
+			"automatic checkout discovery is still pending. Continue other work natively. "+
+				"If this step still needs the graph, retry after 2s", err)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, graphview.WrapViewError(graphview.CodeCheckoutInaccessible,
@@ -2554,7 +2555,7 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	// the whole read is over and the pin is still held.
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
-	res = mergeResultMeta(res, map[string]any{"freshness": fields})
+	res = mergeFreshnessResultMeta(res, fields)
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res

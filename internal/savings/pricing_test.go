@@ -86,6 +86,7 @@ func TestPricing_EnvUnsetUsesDefaults(t *testing.T) {
 // then reports $0.00 next to millions of tokens saved, which reads as "this
 // model avoided nothing" rather than "we have no rate for it".
 func TestDefaultPricingCoversCurrentGeneration(t *testing.T) {
+	t.Setenv("GORTEX_MODEL_PRICING_JSON", "")
 	// USD per 1M input tokens.
 	want := map[string]float64{
 		"claude-fable-5":    10.00,
@@ -99,6 +100,9 @@ func TestDefaultPricingCoversCurrentGeneration(t *testing.T) {
 		"gpt-5.6-sol":   5.00,
 		"gpt-5.6-terra": 2.50,
 		"gpt-5.6-luna":  1.00,
+		// Gemini's current provider default and the historical model.
+		"gemini-3.8-flash": 1.50,
+		"gemini-2.5-pro":   1.25,
 	}
 	for model, rate := range want {
 		got := ModelRate(model)

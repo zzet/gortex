@@ -16,7 +16,7 @@ func TestIndexerGitProbeRunsNoRepositoryPrograms(t *testing.T) {
 	root, nested := hostilegit.NewNested(t)
 	probes := map[string]func(dir string){
 		"repoHeadAndDirty": func(dir string) { repoHeadAndDirty(dir) },
-		"gitRemoteOrigin":  func(dir string) { _, _ = gitRemoteOrigin(dir) },
+		"gitRemoteOrigin":  func(dir string) { _, _ = gitRemoteOrigin(t.Context(), dir) },
 		"likelyEditedFiles": func(dir string) {
 			likelyEditedFiles(context.Background(), dir)
 		},

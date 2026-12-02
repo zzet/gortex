@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
@@ -146,7 +147,7 @@ func (f *refViewFiles) open(ctx context.Context) (*source.GitTreeSource, error) 
 	}
 	if !f.opened {
 		f.opened = true
-		f.tree, f.openErr = source.NewGitTreeSource(ctx, f.repoDir, f.treeOID)
+		f.tree, f.openErr = source.NewGitTreeSource(gitcmd.WithClass(ctx, gitcmd.Interactive), f.repoDir, f.treeOID)
 		if f.openErr != nil && errors.Is(f.openErr, source.ErrObjectMissing) {
 			f.withdrawLocked()
 			f.openErr = graphview.WrapViewError(graphview.CodeSourceObjectMissing,

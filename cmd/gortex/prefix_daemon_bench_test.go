@@ -40,7 +40,7 @@ func BenchmarkPrefixDaemonWarmup(b *testing.B) {
 					}
 					entries[i] = config.RepoEntry{Path: root}
 				}
-				cm.Global().Repos = entries
+				cm.Global().ReplaceRepos(entries)
 				require.NoError(b, cm.Global().Save())
 				store, err := store_sqlite.Open(filepath.Join(dir, "graph.sqlite"))
 				require.NoError(b, err)
