@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -252,7 +253,7 @@ func configureWriterPool(db *sql.DB) {
 // physical connection is wrapped so the start of each read passes through it
 // (see sqliteReadGate); the WAL reclaim closes that gate for a bounded moment
 // so a TRUNCATE checkpoint can reset a log no pool reader is holding.
-func openSQLiteReadPool(path string, gate *sqliteReadGate) (*sql.DB, error) {
+func openSQLiteReadPool(path string, gate *sqliteReadGate, maxOpen int) (*sql.DB, error) {
 	connector, err := newSQLiteStoreConnector(sqliteReaderDSN(path))
 	if err != nil {
 		return nil, err
@@ -261,24 +262,23 @@ func openSQLiteReadPool(path string, gate *sqliteReadGate) (*sql.DB, error) {
 		connector = gatedConnector{inner: connector, gate: gate}
 	}
 	db := sql.OpenDB(connector)
-	configureConnectionPool(db)
-	// Force one physical connection now. This catches an invalid/per-connection
-	// pragma while Open can still close both handles without leaking one.
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxOpen)
+	db.SetConnMaxIdleTime(sqliteReaderMaxIdleTime)
+	// Force one physical connection now to catch per-connection pragma errors
+	// before the store publishes the pool to any callers.
 	if err := db.Ping(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
 
-func closeSQLitePools(readDB, writerDB *sql.DB) error {
-	switch {
-	case readDB == nil && writerDB == nil:
-		return nil
-	case readDB == nil:
-		return writerDB.Close()
-	case writerDB == nil || readDB == writerDB:
-		return readDB.Close()
-	default:
-		return errors.Join(readDB.Close(), writerDB.Close())
+func closeSQLitePools(pools ...*sql.DB) error {
+	var err error
+	for i, pool := range pools {
+		if pool != nil && !slices.Contains(pools[:i], pool) {
+			err = errors.Join(err, pool.Close())
+		}
 	}
+	return err
 }

@@ -2,6 +2,20 @@ package graph
 
 import "context"
 
+type backgroundReadPoolKey struct{}
+
+// WithBackgroundReadPool marks work that can use a separate pool on readers
+// supporting that policy. The owner passes the marked context to BindReadContext.
+func WithBackgroundReadPool(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundReadPoolKey{}, true)
+}
+
+// BackgroundReadPoolRequested reports the pool choice carried by ctx.
+func BackgroundReadPoolRequested(ctx context.Context) bool {
+	background, _ := ctx.Value(backgroundReadPoolKey{}).(bool)
+	return background
+}
+
 // ReadContextBinder is implemented by readers whose long whole-store reads
 // can honour a caller's context: BindReadContext returns a reader over the
 // same data whose paged reads stop within one page once ctx ends (and so stop

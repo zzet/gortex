@@ -1099,7 +1099,7 @@ func (s *Store) endCoordinatedBulkLoadLocked() (bulkWindowExit, error) {
 	// after the pinned connection is released so neither touches it.
 	if sealErr == nil && hadBulk && statsErr == nil {
 		s.stampPlannerStatsRefresh(context.Background(), "cold_load_finalize")
-		recycleStatsReadPool(s.db, s.writerDB)
+		s.recycleStatsReadPools()
 	}
 	// The writer gate prevents a competing writer, but it cannot retire a
 	// snapshot held by the read-only pool. RESTART/TRUNCATE invokes SQLite's
