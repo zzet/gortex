@@ -61,7 +61,23 @@ type Handshake struct {
 	// "no client preference — use the daemon default / client-name default".
 	Tools     string `json:"tools,omitempty"`
 	ToolsMode string `json:"tools_mode,omitempty"`
+	// Role is RoleOperator for the Gortex CLI's own connections; empty for
+	// every other client. An operator session may name paths outside the
+	// indexed repositories, force-track broad roots and widen past the
+	// operator's tool-policy ceiling. The role stops MCP and HTTP clients
+	// from claiming that posture; it is not a boundary against code already
+	// running as the user, which can open the socket itself.
+	Role string `json:"role,omitempty"`
 }
+
+// RoleOperator is the Handshake.Role the Gortex CLI declares.
+const RoleOperator = "operator"
+
+// RoleHook is the Handshake.Role Gortex's own editor hooks declare. A hook
+// session gets a fixed, read-mostly tool allowlist (feedback recording is the
+// one durable write), exempt from the operator's surface ceiling but still
+// subject to deny entries and to path confinement.
+const RoleHook = "hook"
 
 // HandshakeAck is the daemon's reply to a handshake. On failure ErrorCode
 // is non-empty and the connection is closed after the ack is written.
@@ -160,8 +176,10 @@ const (
 	// Callers that budget in hundreds of milliseconds — the agent hooks —
 	// therefore timed out against a perfectly healthy daemon and rendered
 	// their "daemon unreachable" fallback. Probe touches no store, no
-	// MemStats, no filesystem, and no mutex: it reads atomics and the config
-	// registry, so an in-flight reindex cannot delay it.
+	// MemStats, no filesystem, no controller mutex and no config mutex: it
+	// reads atomics, the config's published repository snapshot and the
+	// indexer registry under its short read lock, so neither an in-flight
+	// reindex nor a durable config write can delay it.
 	ControlShutdown      = "shutdown"
 	ControlProbe         = "probe"
 	ControlSearchSymbols = "search_symbols"
@@ -268,6 +286,11 @@ type TrackParams struct {
 	// to be registered as an independent instance (the `--as-worktree`
 	// flag) rather than coalescing into the canonical checkout.
 	AsWorktree bool `json:"as_worktree,omitempty"`
+	// Force tracks a root the safety guard refuses (the filesystem or a
+	// drive root, the home directory, a non-repository ancestor of it) and
+	// records allow_broad_root on the persisted entry — the `--force` flag.
+	// The control socket is an operator channel; agent sessions never reach it.
+	Force bool `json:"force,omitempty"`
 }
 
 // UntrackParams is the payload for ControlUntrack.
@@ -1388,6 +1411,7 @@ type WorkspaceSummary struct {
 // remote agent identifier when the client supplied one in MCP's
 // `clientInfo`.
 type MCPSessionStatus struct {
+	// ID is StatusSessionID of the session id, never the id itself.
 	ID            string `json:"id"`
 	Cwd           string `json:"cwd,omitempty"`
 	ClientName    string `json:"client_name,omitempty"`

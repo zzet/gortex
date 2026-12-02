@@ -52,10 +52,10 @@ func TestConfiguredOwnerKeepsEntryOverrides(t *testing.T) {
 	_, err := f.lc.Register(t.Context(), ownerEntry, TrackSourceCLI)
 	require.NoError(t, err)
 	guardConfiguredOwner(t, f, "src")
-	f.cm.Global().Repos = []config.RepoEntry{
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{
 		{Path: loser, Name: "src", Workspace: "loser-ws", Project: "loser-project", Exclude: []string{"loser-excluded.go"}},
 		ownerEntry,
-	}
+	})
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
 	selected := f.mi.ResolveConfiguredRepos(t.Context(), f.cm.Global().Repos)
@@ -138,19 +138,15 @@ func TestConfiguredOwnerFirstWorkspaceConsumers(t *testing.T) {
 	f := newLifecycleFixture(t)
 	t.Cleanup(f.close)
 	owner, loser := f.gitRepo("owner"), f.gitRepo("loser")
-	writeFile(t, filepath.Join(owner, ".gortex.yaml"), `workspace: local-owner
-cross_workspace_deps:
-  - workspace: shared
-    modules: [example.com/shared]
-    mode: read-only
-`)
-	ownerEntry := config.RepoEntry{Path: owner, Name: "src", Workspace: "owner-ws", Project: "owner-project"}
+	writeFile(t, filepath.Join(owner, ".gortex.yaml"), "workspace: local-owner\n")
+	ownerEntry := config.RepoEntry{Path: owner, Name: "src", Workspace: "owner-ws", Project: "owner-project",
+		CrossWorkspaceDeps: []config.CrossWorkspaceDep{{Workspace: "shared", Modules: []string{"example.com/shared"}, Mode: "read-only"}}}
 	_, err := f.lc.Register(t.Context(), ownerEntry, TrackSourceCLI)
 	require.NoError(t, err)
-	f.cm.Global().Repos = []config.RepoEntry{
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{
 		ownerEntry,
 		{Path: loser, Name: "src", Workspace: "loser-ws", Project: "loser-project"},
-	}
+	})
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
 	selected := f.mi.ResolveConfiguredRepos(t.Context(), f.cm.Global().Repos)
@@ -174,7 +170,7 @@ func TestConfiguredCollisionWarnsOnceAndLiveRulesDoNotResolveOwners(t *testing.T
 	owner, other := setupRepoDir(t, "src"), setupRepoDir(t, "src")
 	_, mi, cm := newWorktreeTestIndexer(t)
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
-	cm.Global().Repos = []config.RepoEntry{{Path: owner}, {Path: other}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: owner}, {Path: other}})
 	core, logs := observer.New(zap.WarnLevel)
 	mi.logger = zap.New(core)
 	mi.ResolveConfiguredRepos(t.Context(), cm.Global().Repos)
@@ -207,12 +203,12 @@ func TestConfiguredOwnerRejectsTrackBeforeWarmup(t *testing.T) {
 			case "register":
 				_, err = f.lc.Register(t.Context(), entry, TrackSourceCLI)
 			case "coordinated-recheck":
-				f.cm.Global().Repos = nil
+				f.cm.Global().ReplaceRepos(nil)
 				require.NoError(t, f.cm.Global().Save())
 				prepared, prepErr := f.mi.prepareTrackRepo(entry)
 				require.NoError(t, prepErr)
 				require.NotNil(t, prepared)
-				f.cm.Global().Repos = []config.RepoEntry{{Path: owner, Name: "src"}}
+				f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: owner, Name: "src"}})
 				require.NoError(t, f.cm.Global().Save())
 				_, err = f.mi.trackPreparedRepoSourceCtx(t.Context(), prepared, nil)
 			}
@@ -249,7 +245,7 @@ func TestConfiguredLegacyWrongBindingUpgrade(t *testing.T) {
 			binding.OwnerCheckoutID, binding.FamilyID = otherBinding.OwnerCheckoutID, otherBinding.FamilyID
 			binding.ActiveGenerationID = 0
 			require.NoError(t, f.catalog.UpsertDedicatedGraph(t.Context(), binding))
-			f.cm.Global().Repos = []config.RepoEntry{{Path: owner, Name: "src"}, {Path: other, Name: "src"}}
+			f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: owner, Name: "src"}, {Path: other, Name: "src"}})
 			require.NoError(t, f.cm.Global().Save())
 			if guard == "published" {
 				checkout, found, err := f.catalog.GetCheckout(t.Context(), binding.OwnerCheckoutID)
@@ -352,7 +348,7 @@ func TestKnownFamiliesSweepKeepsUnloadedCollisionInstances(t *testing.T) {
 	}
 	// Legacy config has no pinned instance names. Both entries declare
 	// src@team, while the catalog retains the second instance's hash suffix.
-	f.cm.Global().Repos = entries
+	f.cm.Global().ReplaceRepos(entries)
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
 	require.Empty(t, f.mi.AllMetadata(), "neither owner has been loaded yet")
@@ -371,7 +367,7 @@ func TestConfiguredWorktreeReconcileCanonicalizesRootsOnce(t *testing.T) {
 	for _, root := range worktrees {
 		entries = append(entries, config.RepoEntry{Path: root, Name: "proj@" + filepath.Base(root)})
 	}
-	f.cm.Global().Repos = entries
+	f.cm.Global().ReplaceRepos(entries)
 	require.NoError(t, f.cm.Global().Save())
 	for _, entry := range entries {
 		_, err := f.mi.TrackRepoCtx(t.Context(), entry)
@@ -398,7 +394,7 @@ func TestConfiguredPrefixCheckReusesResolutionUntilConfigChanges(t *testing.T) {
 	owner, first, second := f.gitRepo("owner"), f.gitRepo("first"), f.gitRepo("second")
 	_, err := f.mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: owner, Name: "src"})
 	require.NoError(t, err)
-	f.cm.Global().Repos = []config.RepoEntry{{Path: first, Name: "src"}, {Path: second, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: first, Name: "src"}, {Path: second, Name: "src"}})
 	require.NoError(t, f.cm.Global().Save())
 	calls := 0
 	f.mi.prefixStats.stat = func(root string) (os.FileInfo, error) { calls++; return os.Stat(root) }
@@ -420,7 +416,7 @@ func TestConfiguredPrefixCheckKeysArguments(t *testing.T) {
 			f := newLifecycleFixture(t)
 			t.Cleanup(f.close)
 			owner, other := f.gitRepo("owner"), f.gitRepo("other")
-			f.cm.Global().Repos = []config.RepoEntry{{Path: owner, Name: "src"}}
+			f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: owner, Name: "src"}})
 			require.NoError(t, f.cm.Global().Save())
 			check := f.mi.configuredPrefixCheck()
 			if changed == "prefix" {

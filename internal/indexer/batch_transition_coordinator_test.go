@@ -48,7 +48,7 @@ func TestIndexAllWorkersDoNotReenterRegistryLock(t *testing.T) {
 		root := filepath.Join(t.TempDir(), name)
 		require.NoError(t, os.MkdirAll(root, 0o755))
 		writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc "+name[len(name)-1:]+"() {}\n")
-		cm.Global().Repos = append(cm.Global().Repos, config.RepoEntry{Path: root, Name: name})
+		cm.Global().ReplaceRepos(append(cm.Global().ReposSnapshot(), config.RepoEntry{Path: root, Name: name}))
 	}
 
 	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())

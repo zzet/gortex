@@ -2,10 +2,12 @@ package indexer
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,9 +16,76 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+func (mi *MultiIndexer) npmPackageRoots() (roots, workspaces map[string]string) {
+	roots = map[string]string{}
+	workspaces = map[string]string{}
+	for prefix, meta := range mi.AllMetadata() {
+		if meta != nil && meta.RootPath != "" {
+			roots[prefix] = meta.RootPath
+			workspaces[prefix] = prefix
+			if idx := mi.GetIndexer(prefix); idx != nil && idx.WorkspaceID() != "" {
+				workspaces[prefix] = idx.WorkspaceID()
+			}
+		}
+	}
+	return roots, workspaces
+}
+
 // npmPackageLookup gives each resolver an immutable manifest snapshot. Unchanged
 // roots, config and manifest/directory stamps share the previous lookup.
 func (mi *MultiIndexer) npmPackageLookup() resolver.NpmPackageLookup {
+	lookup, _ := mi.npmPackageLookups()
+	return lookup
+}
+
+// npmPackageLookups returns the tracked npm package lookup for one resolver
+// pass and the scope of that pass's require re-check. Both read the same
+// lazily loaded snapshot, so a re-check is only recorded as complete for
+// the package set its stale checks actually used.
+func (mi *MultiIndexer) npmPackageLookups() (resolver.NpmPackageLookup, resolver.NpmRequireRecheck) {
+	roots, workspaces := mi.npmPackageRoots()
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	var once sync.Once
+	var snap *npmPackageSnapshot
+	load := func() *npmPackageSnapshot {
+		once.Do(func() { snap = mi.loadNpmPackageSnapshotFor(roots, workspaces) })
+		return snap
+	}
+	lookup := func(specifier string) map[string]resolver.NpmPackageTarget {
+		if s := load(); s != nil && s.lookup != nil {
+			return s.lookup(specifier)
+		}
+		return nil
+	}
+	recheck := func() ([]string, func()) {
+		s := load()
+		if s == nil {
+			return nil, nil
+		}
+		done := func() { mi.npmRequireChecked.Store(s) }
+		if mi.npmRequireChecked.Load() != s {
+			return nil, done
+		}
+		repos := make([]string, 0, len(s.repoPackages))
+		for repo := range s.repoPackages {
+			repos = append(repos, repo)
+		}
+		return repos, done
+	}
+	return lookup, recheck
+}
+
+func (mi *MultiIndexer) loadNpmPackageSnapshot() *npmPackageSnapshot {
+	roots, workspaces := mi.npmPackageRoots()
+	if len(roots) == 0 {
+		return nil
+	}
+	return mi.loadNpmPackageSnapshotFor(roots, workspaces)
+}
+
+func (mi *MultiIndexer) loadNpmPackageSnapshotFor(roots, workspaces map[string]string) *npmPackageSnapshot {
 	type entry struct {
 		dir          string
 		workspaceID  string
@@ -30,103 +99,95 @@ func (mi *MultiIndexer) npmPackageLookup() resolver.NpmPackageLookup {
 
 		recognizedRoot bool
 	}
-	roots := map[string]string{}
-	workspaces := map[string]string{}
-	for prefix, meta := range mi.AllMetadata() {
-		if meta != nil && meta.RootPath != "" {
-			roots[prefix] = meta.RootPath
-			workspaces[prefix] = prefix
-			if idx := mi.GetIndexer(prefix); idx != nil && idx.WorkspaceID() != "" {
-				workspaces[prefix] = idx.WorkspaceID()
-			}
-		}
+	mi.npmPackageMu.Lock()
+	defer mi.npmPackageMu.Unlock()
+	var revision uint64
+	if mi.configMgr != nil {
+		revision = mi.configMgr.Revision()
 	}
-	if len(roots) == 0 {
-		return nil
+	prior := mi.npmPackageCache
+	if prior != nil && prior.revision == revision && maps.Equal(prior.roots, roots) && maps.Equal(prior.workspaces, workspaces) && prior.unchanged() {
+		return prior
 	}
+	// Taken before the first stat, so a racy stamp is never judged against a later time.
+	stampedAt := time.Now()
+	files := make(map[string]npmPackageFileStamp)
+	watch := func(file string) { files[file] = npmPackageStamp(file) }
 	packages := map[string][]entry{}
-	var once sync.Once
-	var lookup, cached resolver.NpmPackageLookup
-	build := func() {
-		mi.npmPackageMu.Lock()
-		defer mi.npmPackageMu.Unlock()
-		var revision uint64
-		if mi.configMgr != nil {
-			revision = mi.configMgr.Revision()
+	repoPackages := map[string]map[string]struct{}{}
+	h := sha256.New()
+	for _, prefix := range slices.Sorted(maps.Keys(roots)) {
+		root := roots[prefix]
+		watch(filepath.Join(root, "package.json"))
+		watch(filepath.Join(root, "pnpm-workspace.yaml"))
+		rootSrc, rootOK := readDiskFile(joinPath(root, "package.json"))
+		workspace := &modules.WorkspaceManifest{Ecosystem: modules.WorkspaceNPM, Patterns: modules.ParsePackageJSONWorkspaces(rootSrc)}
+		if len(workspace.Patterns) == 0 {
+			src, _ := readDiskFile(joinPath(root, "pnpm-workspace.yaml"))
+			workspace.Ecosystem = modules.WorkspacePnpm
+			workspace.Patterns = modules.ParsePnpmWorkspaceYAML(src)
 		}
-		prior := mi.npmPackageCache
-		if prior != nil && prior.revision == revision && maps.Equal(prior.roots, roots) && maps.Equal(prior.workspaces, workspaces) && prior.unchanged() {
-			cached = prior.lookup
-			return
-		}
-		// Taken before the first stat, so a racy stamp is never judged against a later time.
-		stampedAt := time.Now()
-		files := make(map[string]npmPackageFileStamp)
-		watch := func(file string) { files[file] = npmPackageStamp(file) }
-		for prefix, root := range roots {
+		if len(workspace.Patterns) > 0 {
 			watch(root)
-			watch(filepath.Join(root, "package.json"))
-			watch(filepath.Join(root, "pnpm-workspace.yaml"))
-			rootSrc, _ := readDiskFile(joinPath(root, "package.json"))
-			workspace := &modules.WorkspaceManifest{Ecosystem: modules.WorkspaceNPM, Patterns: modules.ParsePackageJSONWorkspaces(rootSrc)}
-			if len(workspace.Patterns) == 0 {
-				src, _ := readDiskFile(joinPath(root, "pnpm-workspace.yaml"))
-				workspace.Ecosystem = modules.WorkspacePnpm
-				workspace.Patterns = modules.ParsePnpmWorkspaceYAML(src)
-			}
 			watchNpmWorkspacePaths(root, workspace.Patterns, watch)
-			dirs := []string{"."}
-			for _, member := range modules.ResolveWorkspaceMembers(root, workspace) {
-				dirs = append(dirs, member.Dir)
+		}
+		dirs := []string{"."}
+		for _, member := range modules.ResolveWorkspaceMembers(root, workspace) {
+			dirs = append(dirs, member.Dir)
+		}
+		writeFingerprintString(h, prefix)
+		writeFingerprintString(h, workspaces[prefix])
+		for _, dir := range dirs {
+			if path.IsAbs(dir) || hasDotDotSegment(dir) {
+				continue
 			}
-			for _, dir := range dirs {
-				if path.IsAbs(dir) || hasDotDotSegment(dir) {
-					continue
-				}
-				src := rootSrc
-				if dir != "." {
-					src, _ = readDiskFile(joinPath(root, joinRel(dir, "package.json")))
-				}
-				var manifest struct {
-					Name    string          `json:"name"`
-					Exports json.RawMessage `json:"exports"`
-					Types   string          `json:"types"`
-					Main    string          `json:"main"`
-				}
-				if json.Unmarshal(src, &manifest) != nil || manifest.Name == "" {
-					continue
-				}
-				var conditions map[string]json.RawMessage
-				_ = json.Unmarshal(manifest.Exports, &conditions)
-				if root, ok := conditions["."]; ok {
-					conditions = nil
-					_ = json.Unmarshal(root, &conditions)
-				}
-				exports := parsePackageExports(src)
-				declared := declaredNpmExports(manifest.Exports)
-				// Keep unsupported and blocked keys in the target map so an
-				// exact key cannot fall through to a broader wildcard target.
-				if exports != nil {
-					for key := range declared {
-						if _, ok := exports.subpaths[key]; !ok {
-							exports.subpaths[key] = ""
-						}
+			src, ok := rootSrc, rootOK
+			if dir != "." {
+				src, ok = readDiskFile(joinPath(root, joinRel(dir, "package.json")))
+			}
+			writeFingerprintBool(h, true)
+			writeFingerprintString(h, dir)
+			writeFingerprintBool(h, ok)
+			writeFingerprintBytes(h, src)
+			var manifest struct {
+				Name    string          `json:"name"`
+				Exports json.RawMessage `json:"exports"`
+				Types   string          `json:"types"`
+				Main    string          `json:"main"`
+			}
+			if json.Unmarshal(src, &manifest) != nil || manifest.Name == "" {
+				continue
+			}
+			var conditions map[string]json.RawMessage
+			_ = json.Unmarshal(manifest.Exports, &conditions)
+			if root, ok := conditions["."]; ok {
+				conditions = nil
+				_ = json.Unmarshal(root, &conditions)
+			}
+			exports := parsePackageExports(src)
+			declared := declaredNpmExports(manifest.Exports)
+			// Keep unsupported and blocked keys in the target map so an
+			// exact key cannot fall through to a broader wildcard target.
+			if exports != nil {
+				for key := range declared {
+					if _, ok := exports.subpaths[key]; !ok {
+						exports.subpaths[key] = ""
 					}
 				}
-				packages[manifest.Name] = append(packages[manifest.Name], entry{
-					recognizedRoot: hasRecognizedNpmCondition(conditions),
-
-					dir: path.Join(prefix, dir), workspaceID: workspaces[prefix], exports: exports, declared: declared, typesExports: npmTypesExportTargets(manifest.Exports), arrayRoot: npmExportsArrayRoot(manifest.Exports), hasExports: hasPackageExports(manifest.Exports), types: manifest.Types, main: manifest.Main,
-				})
 			}
+			packages[manifest.Name] = append(packages[manifest.Name], entry{
+				recognizedRoot: hasRecognizedNpmCondition(conditions),
+
+				dir: path.Join(prefix, dir), workspaceID: workspaces[prefix], exports: exports, declared: declared, typesExports: npmTypesExportTargets(manifest.Exports), arrayRoot: npmExportsArrayRoot(manifest.Exports), hasExports: hasPackageExports(manifest.Exports), types: manifest.Types, main: manifest.Main,
+			})
+			if repoPackages[prefix] == nil {
+				repoPackages[prefix] = make(map[string]struct{})
+			}
+			repoPackages[prefix][manifest.Name] = struct{}{}
 		}
-		mi.npmPackageCache = &npmPackageSnapshot{revision: revision, roots: roots, workspaces: workspaces, files: files, stampedAt: stampedAt, lookup: lookup}
+		writeFingerprintBool(h, false)
 	}
-	lookup = func(specifier string) map[string]resolver.NpmPackageTarget {
-		once.Do(build)
-		if cached != nil {
-			return cached(specifier)
-		}
+	lookup := func(specifier string) map[string]resolver.NpmPackageTarget {
 		name, sub := splitPackageSpecifier(specifier)
 		if name == "" || hasDotDotSegment(sub) || len(packages[name]) == 0 {
 			return nil
@@ -175,7 +236,26 @@ func (mi *MultiIndexer) npmPackageLookup() resolver.NpmPackageLookup {
 		}
 		return targets
 	}
-	return lookup
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	snap := &npmPackageSnapshot{
+		revision:       revision,
+		roots:          roots,
+		workspaces:     workspaces,
+		files:          files,
+		stampedAt:      stampedAt,
+		manifestDigest: digest,
+		lookup:         lookup,
+		repoPackages:   repoPackages,
+	}
+	mi.npmPackageCache = snap
+	if prior != nil && prior.revision == snap.revision &&
+		maps.Equal(prior.roots, snap.roots) &&
+		maps.Equal(prior.workspaces, snap.workspaces) &&
+		prior.manifestDigest == snap.manifestDigest {
+		mi.npmRequireChecked.CompareAndSwap(prior, snap)
+	}
+	return snap
 }
 
 // declaredNpmExports retains entry keys independently of supported conditions.

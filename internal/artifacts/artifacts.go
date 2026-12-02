@@ -87,7 +87,9 @@ func materializeOne(g graph.Store, root, rel string, entry config.ArtifactEntry,
 	// was expanded: an artifact list can also arrive from a persisted index
 	// built before this guard existed.
 	abs := filepath.Join(root, rel)
-	if pathguard.SymlinkEscapes(abs, root) {
+	// The whole path is resolved: a directory above the file (schemas/ ->
+	// /elsewhere) redirects the read just as a linked file does.
+	if pathguard.RealPathEscapes(abs, root) {
 		return Artifact{}, false
 	}
 	data, err := os.ReadFile(abs)
@@ -290,10 +292,12 @@ func expandGlob(root, pattern string) []string {
 	// repo must not widen it. os.Stat and filepath.Glob both follow links,
 	// which would otherwise let `docs/schema.sql -> /etc/shadow` satisfy an
 	// `artifacts:` entry and be served verbatim by get_artifact.
-	resolvedRoot := pathguard.ResolveRoot(root)
+	// Every link along a path is resolved, a linked directory included;
+	// the root and each directory are resolved once for the whole expansion.
+	confine := pathguard.NewConfiner(root)
 	if !strings.ContainsAny(pattern, "*?[") {
 		abs := filepath.Join(root, pattern)
-		if pathguard.EscapesResolvedRoot(abs, resolvedRoot) {
+		if confine.Escapes(abs) {
 			return nil
 		}
 		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
@@ -308,7 +312,7 @@ func expandGlob(root, pattern string) []string {
 		}
 		var out []string
 		for _, m := range matches {
-			if pathguard.EscapesResolvedRoot(m, resolvedRoot) {
+			if confine.Escapes(m) {
 				continue
 			}
 			if info, err := os.Stat(m); err == nil && !info.IsDir() {
@@ -325,7 +329,7 @@ func expandGlob(root, pattern string) []string {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if pathguard.EscapesResolvedRoot(p, resolvedRoot) {
+		if confine.Escapes(p) {
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)

@@ -21,6 +21,7 @@ gortex repos <sub>           families / explain-view / forget / reconcile / set-
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
 gortex workspace <sub>       list [--json] / set / set-all — manage workspace + project slugs across tracked repos
+gortex workspace deps <sub>  list / add / mode / remove — edit a repo's `cross_workspace_deps` on its entry in `~/.gortex/config.yaml` (operator-only; a block in the repo's own `.gortex.yaml` is ignored). Offline: it edits the file, then `gortex daemon reload`
 gortex config exclude ...    add / list / remove entries in the effective ignore list
 gortex query <sub>           Query the knowledge graph from the CLI
 gortex prs [number]          List open PRs with a one-shot review-state classification, or deep-dive one PR's blast radius (gortex prs bundle <n> writes a reviewer graph bundle)
@@ -74,11 +75,15 @@ gortex daemon uninstall-service
 
 # Track / untrack repos (daemon-first dispatch; falls back to config-only when no daemon):
 gortex track ~/projects/backend
+gortex track --force /srv/all-projects   # a root the safety guard refuses (see multi-repo.md); records allow_broad_root: true
 gortex untrack backend
 
 # Per-repo status + daemon-wide status share the same command — it picks:
 gortex status
 ```
+
+Untracking a linked checkout that is already automatic reports that no index
+rows were removed. It does not restart cleanup of a former dedicated graph.
 
 Offline `untrack` requires a repository path; a bare prefix is resolved by the
 running daemon. To recover from an unwanted warmup, stop first, then run
@@ -171,6 +176,35 @@ gortex mcp --index /path/to/repo --watch
 # Require the shared daemon even when embedded fallback is globally allowed.
 gortex mcp --proxy
 ```
+
+A bare repository's directory is not a working copy. In the common layout
+`git clone --bare <url> repo/.git` with worktrees `repo/main`, `repo/<branch>`,
+running `gortex init`, `gortex track` or `gortex mcp --index` in `repo/` acts on
+the worktree that has the repository's HEAD branch checked out (or on its only
+worktree), exactly as `cd repo/main && gortex init` would: that checkout's
+`.gortex.yaml`, `.gitignore`, files, agent config and global-config entry. The
+command refuses, with a `cd <worktree>` hint, when the repository has no
+worktree at all, or several and none on the HEAD branch. The MCP
+`track_repository` tool maps the same way, after the agent-root checks.
+
+A bare root already in the global config (registered by an older release) is
+mapped by the daemon at every load — warmup, reconcile, `gortex daemon reload`
+and track — without rewriting the config: the HEAD worktree is indexed under
+the entry's own prefix (its `name:`, or the bare directory's name), so symbol
+IDs, notes and scoping keep that prefix. The first load re-indexes the prefix in
+place, replacing what the older release indexed there (every worktree). When no
+single worktree can stand in — for example after a `git checkout <sha>` in
+`main/` with a second worktree present — the daemon logs the worktrees, keeps
+the prefix's existing index and retries on its next pass. A bare entry whose
+HEAD worktree is also configured on its own is skipped in favour of that entry.
+
+Every index walk skips worktrees of the same repository nested under the root
+it indexes; checkouts of other repositories and submodules are walked as before.
+
+`gortex init` builds its index in a temporary store that it removes on exit,
+including on the first Ctrl-C or SIGTERM while the store is in use (send it
+again to exit at once). Stores left behind by a killed run on the same host are
+removed by the next `gortex init`.
 
 ## Worktrees and checkouts
 

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -187,9 +188,10 @@ func (mi *MultiIndexer) bestRepoPrefixForSpellingLocked(path string, canonicalRo
 // closed exactly as before.
 //
 // A root too broad to be anyone's project — `/`, a Windows drive root,
-// the home directory — is refused outright even though it lexically
-// contains every tracked repo. Containment is only a meaningful boundary
-// when the directory was a deliberate choice, and those three are what an
+// the home directory, or an ancestor of it that is not a git work-tree
+// root — is refused outright even though it lexically contains every
+// tracked repo. Containment is only a meaningful boundary when the
+// directory was a deliberate choice, and the first three are what an
 // editor hands us when it has NOT made one: resolveLaunchCWD falls back to
 // them when no workspace hint is available. Binding them would turn "the
 // client forgot to set a cwd" into a session scoped to the entire graph.
@@ -228,19 +230,14 @@ func (mi *MultiIndexer) ContainedReposScope(cwd string) (repos []string, workspa
 	return repos, workspaces, true
 }
 
-// unsafeScopeRootReason applies the broad-root guard to both the spelling a
-// client supplied and the existing filesystem identity behind it. Without the
-// canonical arm, a symlink to $HOME or / could pass the lexical check and bind
-// a session to every repository below that dangerous root.
+// unsafeScopeRootReason applies the broad-root guard to a session cwd before
+// it binds the repositories below it. UnsafeIndexRootReason already checks
+// the spelling a client supplied, its symlink-resolved form and its
+// filesystem identity, so a link to $HOME or / cannot bind a session to every
+// repository below that root. A git workspace that contains $HOME (a
+// devcontainer) binds, consistent with tracking it.
 func unsafeScopeRootReason(root string) string {
-	if reason := UnsafeIndexRootReason(root); reason != "" {
-		return reason
-	}
-	canonical := pathkey.CanonicalExistingRoot(root)
-	if canonical == filepath.Clean(root) {
-		return ""
-	}
-	return UnsafeIndexRootReason(canonical)
+	return UnsafeIndexRootReason(root)
 }
 
 // effectiveWorkspaceLocked returns a tracked repo's effective workspace
@@ -373,20 +370,21 @@ func (mi *MultiIndexer) backfillWorkspaceSlugsWithImpact() (nodesStamped, contra
 	bySlug := make(map[string]slugs, len(repoMeta))
 	// Map each repo prefix to its global-config RepoEntry so we honour
 	// the user-level workspace/project override even on backfill.
-	lookup := mi.configMgr.RepoPathLookup()
 	for prefix, root := range repoMeta {
 		// Make sure the per-repo `.gortex.yaml` is loaded — at warmup
 		// time TrackRepoCtx/ReconcileRepoCtx already calls this, but
 		// run defensively in case BackfillWorkspaceSlugs is invoked
 		// on a path that didn't.
 		mi.configMgr.LoadWorkspaceConfig(prefix, root)
-		cfg := mi.configMgr.GetRepoConfig(prefix)
-		entryPtr := lookup(root)
-		bySlug[prefix] = slugs{
-			ws:   resolveWorkspaceID(entryPtr, cfg, prefix),
-			proj: resolveProjectID(entryPtr, cfg, prefix),
-		}
 	}
+	// Operator overrides (global-config entries) and the one-owner-per-name
+	// rule for repo-local names are applied together, once for all repos.
+	for prefix, sp := range mi.liveRepoSlugs() {
+		bySlug[prefix] = slugs(sp)
+	}
+	// Stored names that no longer match the grant (a restart after a name
+	// changed) are re-stamped in the background.
+	defer mi.scheduleSlugReconcile()
 
 	slugRows := make([]graph.WorkspaceSlug, 0, len(bySlug))
 	for prefix, s := range bySlug {
@@ -497,9 +495,17 @@ func (mi *MultiIndexer) newCrossRepoResolver() *resolver.CrossRepoResolver {
 	cr.SetGoModuleDepRetry(&mi.goModuleRetry, revision)
 	cr.SetNpmAliasResolver(mi.npmAliasResolver())
 	cr.SetNpmDependencyLookup(mi.npmDependencyLookup())
-	cr.SetNpmPackageLookup(mi.npmPackageLookup())
+	lookup, recheck := mi.npmPackageLookups()
+	cr.SetNpmPackageLookup(lookup)
+	cr.SetNpmRequireRecheck(recheck)
 	cr.SetPathAliasResolver(mi.pathAliasResolver())
 	cr.SetWorkspaceMembership(mi.workspaceMembershipResolver())
+	cr.SetRetryStateBridge(
+		mi.takePendingCrossRepoRepoints,
+		mi.savePendingCrossRepoRepoints,
+		mi.hasPendingCrossRepoForRepo,
+		mi.knownRepoPrefixes,
+	)
 	mi.applyRemoteStitch(cr)
 	return cr
 }
@@ -528,8 +534,14 @@ func (mi *MultiIndexer) runCrossRepoResolveContext(ctx context.Context, reconcil
 		}
 		mi.synthesizeDeferredGoModuleCalls(idx, edges)
 	}
-	if _, err := cr.ResolveAllContext(ctx); err != nil {
-		return err
+	_, resolveErr := cr.ResolveAllContext(ctx)
+	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
+		return resolveErr
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if reconcileContracts {
 		mi.ReconcileContractEdges()
@@ -538,7 +550,7 @@ func (mi *MultiIndexer) runCrossRepoResolveContext(ctx context.Context, reconcil
 	// fallback lane runs with no global test-edges pass behind it.
 	mi.finishGoModuleCalls(cr)
 	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
-	return nil
+	return resolveErr
 }
 
 // runCrossRepoResolveFiles binds both outgoing and incoming unresolved edges
@@ -546,29 +558,37 @@ func (mi *MultiIndexer) runCrossRepoResolveContext(ctx context.Context, reconcil
 // and the topology-writer gates of every repository the mutation can affect, so
 // the graph cannot expose a half-resolved batch between same-repo, semantic,
 // and cross-repository phases.
-func (mi *MultiIndexer) runCrossRepoResolveFiles(filePaths []string) {
-	mi.runCrossRepoResolveMutationFiles(filePaths, filePaths)
+func (mi *MultiIndexer) runCrossRepoResolveFiles(filePaths []string) *resolver.CrossRepoStats {
+	return mi.runCrossRepoResolveMutationFiles(filePaths, filePaths)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFiles(resolutionFiles, materializationFiles []string) {
-	mi.runCrossRepoResolveMutationFrontiers(resolutionFiles, materializationFiles, materializationFiles)
+func (mi *MultiIndexer) runCrossRepoResolveMutationFiles(resolutionFiles, materializationFiles []string) *resolver.CrossRepoStats {
+	return mi.runCrossRepoResolveMutationFrontiers(resolutionFiles, materializationFiles, materializationFiles)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiers(resolutionFiles, edgeSourceFiles, definitionFiles []string) {
-	mi.runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, nil)
+func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiers(resolutionFiles, edgeSourceFiles, definitionFiles []string) *resolver.CrossRepoStats {
+	return mi.runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, nil)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time)) {
+func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time)) *resolver.CrossRepoStats {
+	return mi.runCrossRepoResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles, observe, 0)
+}
+
+func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.CrossRepoStats {
 	if len(resolutionFiles) == 0 && len(edgeSourceFiles) == 0 && len(definitionFiles) == 0 {
-		return
+		return nil
 	}
 	cr := mi.newCrossRepoResolver()
 	if cr == nil {
-		return
+		return nil
 	}
-	cr.ResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, observe)
+	stats := cr.ResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles, observe, maxWait)
+	if maxWait > 0 && stats != nil && stats.WriteRefused {
+		return stats
+	}
 	mi.finishGoModuleCalls(cr)
 	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
+	return stats
 }
 
 // crossWorkspaceLookup builds a resolver.CrossWorkspaceDepLookup from
@@ -632,14 +652,13 @@ func (mi *MultiIndexer) collectCrossWorkspaceRules() (map[string][]resolver.Cros
 	sort.Strings(repoPrefixes)
 	// Live prefixes already have an owner. Read overrides by that owner's
 	// root without resolving configured collisions or reading other workspaces.
-	lookup := mi.configMgr.RepoPathLookup()
+	liveSlugs := mi.liveRepoSlugs()
 	for _, prefix := range repoPrefixes {
 		cfg := mi.configMgr.GetRepoConfig(prefix)
 		if cfg == nil {
 			continue
 		}
-		entryPtr := lookup(roots[prefix])
-		repoWS := resolveWorkspaceID(entryPtr, cfg, prefix)
+		repoWS := liveSlugs[prefix].ws
 		for _, dep := range cfg.CrossWorkspaceDeps {
 			if dep.Workspace == "" {
 				continue

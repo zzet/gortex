@@ -27,6 +27,7 @@ import (
 var (
 	trackName        string
 	trackAsWorktree  bool
+	trackForce       bool
 	trackWait        bool
 	trackWaitTimeout time.Duration
 	untrackConfirm   bool
@@ -84,6 +85,8 @@ func init() {
 		"Explicit repo prefix override (default: directory basename)")
 	trackCmd.Flags().BoolVar(&trackAsWorktree, "as-worktree", false,
 		"Track a linked git worktree as an independent instance even when its repo is already tracked elsewhere")
+	trackCmd.Flags().BoolVar(&trackForce, "force", false,
+		"Track a root the safety guard refuses (the filesystem or a drive root, your home directory, or a non-repository ancestor of it); records allow_broad_root: true on the config entry so later daemon starts load it too")
 	trackCmd.Flags().BoolVar(&trackWait, "wait", false,
 		"Block until the daemon has indexed the repo and the graph is queryable (useful for CI / one-shot scripts)")
 	trackCmd.Flags().DurationVar(&trackWaitTimeout, "wait-timeout", 10*time.Minute,
@@ -183,6 +186,18 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("path is not a directory: %s", absPath)
 	}
+	// A bare repository's directory is nobody's working copy: tracking it
+	// would register a root whose walk is every worktree the repository
+	// owns. Track the worktree on its HEAD branch instead, as
+	// `gortex track <worktree>` would (#1746).
+	if mapped, mapErr := mapBareRoot(commandContext(cmd), absPath, w, "gortex track"); mapErr != nil {
+		return mapErr
+	} else if mapped != absPath {
+		absPath = pathkey.CanonicalExistingRoot(pathkey.NormalizeVolume(mapped))
+		if info, err = os.Stat(absPath); err != nil {
+			return fmt.Errorf("path does not exist: %s", absPath)
+		}
+	}
 
 	// Read-only preflight must precede every mutation: a linked worktree of
 	// an existing family is automatically served unless explicitly requested
@@ -190,6 +205,16 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	gc, err := config.LoadGlobal()
 	if err != nil {
 		return fmt.Errorf("loading global config: %w", err)
+	}
+	// Refuse a broad root before anything is written: the daemon would refuse
+	// it on every start, leaving a config entry that never loads.
+	broadRoot := false
+	if reason := indexer.UnsafeIndexRootReason(absPath); reason != "" {
+		configured := gc.FindRepoByPath(absPath)
+		if !trackForce && (configured == nil || !configured.AllowBroadRoot) {
+			return fmt.Errorf("%s; pass --force to track it anyway (recorded as allow_broad_root: true on its config entry)", reason)
+		}
+		broadRoot = true
 	}
 	if refuseAutomaticWorktree(w, absPath, gc) {
 		return nil
@@ -217,6 +242,14 @@ func runTrack(cmd *cobra.Command, args []string) error {
 		if entry := gc.FindRepoByPath(absPath); entry != nil && daemonName == "" {
 			daemonName = entry.Name
 		}
+		if broadRoot {
+			if entry := gc.FindRepoByPath(absPath); entry != nil && !entry.AllowBroadRoot {
+				gc.UpdateRepoByPath(absPath, func(entry *config.RepoEntry) { entry.AllowBroadRoot = true })
+				if err := gc.Save(); err != nil {
+					return fmt.Errorf("saving global config: %w", err)
+				}
+			}
+		}
 		prefix = config.ResolvePrefix(config.RepoEntry{Path: absPath, Name: daemonName})
 	} else {
 		owners := make(map[string]string, len(gc.Repos))
@@ -235,7 +268,7 @@ func runTrack(cmd *cobra.Command, args []string) error {
 				owners[p] = existing.Path
 			}
 		}
-		entry := config.RepoEntry{Path: absPath, Name: trackName}
+		entry := config.RepoEntry{Path: absPath, Name: trackName, AllowBroadRoot: broadRoot}
 		prefix = config.ResolvePrefix(entry)
 		if entry.Name == "" {
 			if name := configuredWorktreePrefix(absPath, gc.Repos, owners); name != "" {
@@ -526,6 +559,7 @@ func notifyDaemonTrack(absPath, name string, deadline time.Time) error {
 		Path:       absPath,
 		Name:       name,
 		AsWorktree: trackAsWorktree,
+		Force:      trackForce,
 	}, controlTimeout)
 	if err != nil {
 		return err
@@ -741,9 +775,13 @@ func untrackViaDaemon(cmd *cobra.Command, w io.Writer, index, target string) err
 		// it came rather than squeezed into a summary card.
 		return emitDaemonJSON(cmd, raw)
 	}
-	if payload.Status == "preview" {
+	switch payload.Status {
+	case "preview":
 		renderCheckoutOutcome(cmd.OutOrStdout(), target, payload,
 			"gortex untrack "+target+" --confirm")
+		return nil
+	case "already_automatic":
+		fmt.Fprintf(w, "[gortex] %s is already automatic; no index rows removed\n", target)
 		return nil
 	}
 	emitUntrackSummary(w, target, untrackResult{viaDaemon: true, demoted: payload.Demoted})

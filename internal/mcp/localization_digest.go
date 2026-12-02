@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // Terminal evidence retention.
@@ -680,8 +681,12 @@ func rebuildLocalizationDigestSkeleton(digest *localizationEvidenceDigest) {
 }
 
 func localizationFinalResponseField(value string) string {
-	return strings.Join(strings.Fields(value), " ")
+	return textsafe.InlineLabel(value, localizationFinalResponseFieldMaxRunes)
 }
+
+// localizationFinalResponseFieldMaxRunes bounds one file path, symbol id or
+// signature rendered into the answer page; a repository chooses these strings.
+const localizationFinalResponseFieldMaxRunes = 300
 
 const (
 	// Five primary slots: sessions convert a primary-seated answer at a far

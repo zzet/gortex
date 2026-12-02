@@ -120,7 +120,7 @@ func TestGoModuleRetrySkipsUnrelatedWorkspaceChanges(t *testing.T) {
 				lang, file = "go", "b/lib.go"
 			}
 			cm := newTestConfigManager(t)
-			cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: dir}}
+			cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: dir}})
 			db, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -166,7 +166,16 @@ func TestGoModuleCrossWorkspaceRuleAdded(t *testing.T) {
 				}
 				mi.RunGlobalResolve()
 				require.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, g).To)
-				writeFile(t, filepath.Join(repos[0].Path, ".gortex.yaml"), "workspace: w1\ncross_workspace_deps:\n  - workspace: w2\n    modules: [example.org/library]\n    mode: read-only\n")
+				ruled := repos[0]
+				ruled.CrossWorkspaceDeps = []config.CrossWorkspaceDep{{Workspace: "w2", Modules: []string{"example.org/library"}, Mode: "read-only"}}
+				require.NoError(t, mi.configMgr.Global().AddRepo(ruled)) // may be a no-op: the track already persisted the entry
+				for i, e := range mi.configMgr.Global().ReposSnapshot() {
+					if e.Path == ruled.Path {
+						mi.configMgr.Global().Repos[i].CrossWorkspaceDeps = ruled.CrossWorkspaceDeps
+					}
+				}
+				require.NoError(t, mi.configMgr.Global().Save())
+				require.NoError(t, mi.configMgr.Reload())
 				mi.RefreshRepoConfigs()
 				if trigger == "global" {
 					mi.RunGlobalResolve()

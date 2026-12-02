@@ -28,7 +28,7 @@ func revisionColdGraph(t *testing.T, backend string, repos []config.RepoEntry) g
 		g = db
 	}
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = repos
+	cm.Global().ReplaceRepos(repos)
 	reg := newTestRegistry()
 	reg.Register(languages.NewTypeScriptExtractor())
 	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
@@ -263,8 +263,10 @@ func TestGoModuleUntrackRuleOnlyRepoColdEquivalent(t *testing.T) {
 			repos[0].Workspace, repos[1].Workspace = "w1", "w2"
 			root := t.TempDir()
 			writeFile(t, filepath.Join(root, "main.js"), "export function X() {}\n")
-			writeFile(t, filepath.Join(root, ".gortex.yaml"), "workspace: w1\ncross_workspace_deps:\n  - workspace: w2\n    modules: [example.org/library]\n    mode: read-only\n")
-			for _, entry := range []config.RepoEntry{{Name: "x", Path: root, Workspace: "w1"}, repos[1], repos[0]} {
+			ruleOnly := config.RepoEntry{Name: "x", Path: root, Workspace: "w1",
+				CrossWorkspaceDeps: []config.CrossWorkspaceDep{{Workspace: "w2", Modules: []string{"example.org/library"}, Mode: "read-only"}}}
+			require.NoError(t, mi.configMgr.Global().AddRepo(ruleOnly))
+			for _, entry := range []config.RepoEntry{ruleOnly, repos[1], repos[0]} {
 				_, err := mi.TrackRepoCtx(t.Context(), entry)
 				require.NoError(t, err)
 			}

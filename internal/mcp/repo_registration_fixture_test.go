@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -21,6 +22,7 @@ func registerMCPFixtureRepos(t *testing.T, mi *indexer.MultiIndexer, cm *config.
 	ctx := context.Background()
 	mi.BeginParallelBatch()
 	defer mi.ResetBatch()
+	pinFixtureRepoSlugs(cm.Global())
 	entries := cm.ActiveRepos()
 	mi.ExpectRepos(entries)
 	var prefixes []string
@@ -41,4 +43,36 @@ func registerMCPFixtureRepos(t *testing.T, mi *indexer.MultiIndexer, cm *config.
 		require.NoError(t, rebuilder.RebuildRefFactsForRepos(prefixes))
 	}
 	mi.EndBatch()
+}
+
+// pinFixtureRepoSlugs moves each fixture repo's .gortex.yaml workspace,
+// project and cross_workspace_deps into its global-config entry. Repositories
+// are co-located by operator config only, so fixtures that pair repos through a
+// shared repo-local name pin it there.
+func pinFixtureRepoSlugs(gc *config.GlobalConfig) {
+	pin := func(entries []config.RepoEntry) {
+		for i := range entries {
+			cfg, err := config.ParseWorkspaceFile(filepath.Join(entries[i].Path, ".gortex.yaml"))
+			if err != nil {
+				continue
+			}
+			if entries[i].Workspace == "" {
+				entries[i].Workspace = cfg.Workspace
+			}
+			if entries[i].Project == "" {
+				entries[i].Project = cfg.Project
+			}
+			if len(entries[i].CrossWorkspaceDeps) == 0 {
+				entries[i].CrossWorkspaceDeps = cfg.CrossWorkspaceDeps
+			}
+		}
+	}
+	repos := gc.ReposSnapshot()
+	pin(repos)
+	for _, p := range gc.Projects {
+		pin(p.Repos)
+	}
+	// Publish the pinned entries (and the project entries edited in place)
+	// to the config's lock-free readers.
+	gc.ReplaceRepos(repos)
 }

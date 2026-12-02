@@ -110,9 +110,6 @@ func Caller() { library.Hello(); child.Nested() }
 					goMod := "module example.org/consumer\n\ngo 1.27.0\n\nrequire " + tc.module + " v1.0.0\nreplace " + tc.module + " => " + filepath.ToSlash(library) + "\n"
 					writeFile(t, filepath.Join(caller, "go.mod"), goMod)
 				}
-				if tc.declaration != "" {
-					writeFile(t, filepath.Join(caller, ".gortex.yaml"), "cross_workspace_deps:\n  - workspace: other\n    modules: ["+tc.declaration+"]\n    mode: read-only\n")
-				}
 				repos := []config.RepoEntry{
 					{Path: caller, Name: "a", Workspace: "shared"},
 					{Path: library, Name: tc.prefix, Workspace: tc.workspace},
@@ -122,10 +119,13 @@ func Caller() { library.Hello(); child.Nested() }
 					writeFile(t, filepath.Join(decoy, "library.go"), "package library\nfunc Hello() {}\n")
 					repos = append(repos, config.RepoEntry{Path: decoy, Name: "library", Workspace: "shared"})
 				}
+				if tc.declaration != "" {
+					repos[0].CrossWorkspaceDeps = []config.CrossWorkspaceDep{{Workspace: "other", Modules: []string{tc.declaration}, Mode: "read-only"}}
+				}
 				cm := newTestConfigManager(t)
-				cm.Global().Repos = repos
+				cm.Global().ReplaceRepos(repos)
 				if mode == "runtime" {
-					cm.Global().Repos = nil
+					cm.Global().ReplaceRepos(nil)
 				}
 				var g graph.Store = graph.New()
 				if backend == "sqlite" {
@@ -290,7 +290,7 @@ func TestTrackedGoModuleCacheRevision(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.org/old\n")
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: root}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: root}})
 	mi := &MultiIndexer{configMgr: cm, repos: map[string]*RepoMetadata{"b": {RootPath: root}}}
 	modules, generation := mi.goModuleSnapshot()
 	require.Equal(t, "example.org/old", modules["b"])
@@ -393,7 +393,7 @@ func TestMultiIndexer_GoModuleSameRepoProvenance(t *testing.T) {
 				mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 				t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 				if mode == "all" {
-					cm.Global().Repos = []config.RepoEntry{entry}
+					cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 					_, err := mi.IndexAll()
 					require.NoError(t, err)
 				} else {
@@ -504,7 +504,7 @@ func TestMultiIndexer_GoModuleDeferredPublicationInterleave(t *testing.T) {
 	cm := newTestConfigManager(t)
 	library := t.TempDir()
 	writeFile(t, filepath.Join(library, "go.mod"), "module example.org/lib\n")
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: library}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: library}})
 	g.AddNode(&graph.Node{ID: "b/lib.go::Fn", Kind: graph.KindFunction, Name: "Fn", FilePath: "b/lib.go", RepoPrefix: "b", WorkspaceID: "shared", Language: "go"})
 	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
@@ -558,7 +558,7 @@ func TestMultiIndexer_GoModuleDeferredDrop(t *testing.T) {
 	library := t.TempDir()
 	writeFile(t, filepath.Join(library, "go.mod"), "module example.org/lib\n")
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: library}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: library}})
 	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	shadow := graph.New()
@@ -631,7 +631,7 @@ func TestMultiIndexer_GoModuleColdShadowPrecise(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, s.Close()) })
 			cm := newTestConfigManager(t)
-			cm.Global().Repos = []config.RepoEntry{{Name: "a", Path: caller, Workspace: "shared"}, {Name: "lib", Path: provider, Workspace: "shared"}}
+			cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "a", Path: caller, Workspace: "shared"}, {Name: "lib", Path: provider, Workspace: "shared"}})
 			mi := NewMultiIndexer(s, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 			t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 			_, err = mi.IndexAll()
@@ -714,7 +714,7 @@ func TestMultiIndexer_GoModuleDeferredPublishDuringPass(t *testing.T) {
 	library := t.TempDir()
 	writeFile(t, filepath.Join(library, "go.mod"), "module example.org/lib\n")
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: library}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: library}})
 	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	g.AddNode(&graph.Node{ID: "b/lib.go::Fn", Kind: graph.KindFunction, Name: "Fn", FilePath: "b/lib.go", RepoPrefix: "b", WorkspaceID: "shared", Language: "go"})
@@ -756,7 +756,7 @@ func TestMultiIndexer_GoModuleDeferredBeforeCancelledGlobalPass(t *testing.T) {
 	library := t.TempDir()
 	writeFile(t, filepath.Join(library, "go.mod"), "module example.org/lib\n")
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: library}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: library}})
 	mi := NewMultiIndexer(db, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	shadow := graph.New()
@@ -815,7 +815,7 @@ func TestMultiIndexer_GoModuleNonModulePublishRetries(t *testing.T) {
 	library := t.TempDir()
 	writeFile(t, filepath.Join(library, "go.mod"), "module example.org/lib\n")
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: library}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: library}})
 	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	g.AddNode(&graph.Node{ID: "a/main.go::Caller", Name: "Caller", Kind: graph.KindFunction, FilePath: "a/main.go", RepoPrefix: "a", WorkspaceID: "shared", Language: "go"})

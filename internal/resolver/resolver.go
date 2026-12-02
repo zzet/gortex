@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/progress"
 )
 
 const unresolvedPrefix = "unresolved::"
@@ -126,11 +128,64 @@ func (s *unresolvedEdgeStream) nextPage() ([]*graph.Edge, bool, error) {
 // so only the first full resolve pass is profiled.
 var resolveProfileStarted atomic.Bool
 
+// ErrReindexWriteRefused reports that the backing store refused or dropped an
+// edge reindex batch (for example because the SQLite writer gate stayed
+// contended past its bounded retry window). Callers that certify durable policy
+// state must leave it uncertified until a subsequent pass applies the rebinds.
+var ErrReindexWriteRefused = errors.New("resolver: edge reindex batch refused")
+
+func reindexEdgesApplied(g graph.Store, batch []graph.EdgeReindex) bool {
+	if len(batch) == 0 {
+		return true
+	}
+	if writer, ok := g.(interface {
+		ReindexEdgesApplied([]graph.EdgeReindex) bool
+	}); ok {
+		return writer.ReindexEdgesApplied(batch)
+	}
+	g.ReindexEdges(batch)
+	return true
+}
+
+func reindexEdgesAppliedWithWindow(g graph.Store, batch []graph.EdgeReindex, maxWait time.Duration) bool {
+	if len(batch) == 0 {
+		return true
+	}
+	if maxWait > 0 {
+		if writer, ok := g.(interface {
+			ReindexEdgesTryApplied([]graph.EdgeReindex, time.Duration) bool
+		}); ok {
+			return writer.ReindexEdgesTryApplied(batch, maxWait)
+		}
+	}
+	return reindexEdgesApplied(g, batch)
+}
+
+func reindexUnresolvedTargetsApplied(
+	targeter graph.UnresolvedEdgeTargetBatchReindexer,
+	batch []graph.UnresolvedEdgeTargetReindex,
+) bool {
+	if len(batch) == 0 {
+		return true
+	}
+	if writer, ok := targeter.(interface {
+		ReindexUnresolvedEdgeTargetsApplied([]graph.UnresolvedEdgeTargetReindex) bool
+	}); ok {
+		return writer.ReindexUnresolvedEdgeTargetsApplied(batch)
+	}
+	targeter.ReindexUnresolvedEdgeTargets(batch)
+	return true
+}
+
 // ResolveStats holds counts from a resolution pass.
 type ResolveStats struct {
 	Resolved   int `json:"resolved"`
 	Unresolved int `json:"unresolved"`
 	External   int `json:"external"`
+	// WriteRefused reports that the backing store refused or dropped at least
+	// one edge reindex batch during this pass. Callers that certify durable
+	// policy state must not certify a pass whose writes were refused.
+	WriteRefused bool `json:"write_refused,omitempty"`
 	// RefusedRebindFiles names sources whose incremental rebind batch the
 	// store could not confirm. Only stores with a checked apply report it.
 	RefusedRebindFiles map[string]struct{} `json:"-"`
@@ -456,6 +511,46 @@ type Resolver struct {
 	// validateLiveness; never set on any single-file path.
 	bulkMode bool
 
+	// passWriteRefused points at the active non-yielding locked pass's
+	// refused-write flag, guarded by r.mu. Any sub-pass write that SQLite drops
+	// under writer-gate contention flips it so the enclosing pass refuses to
+	// report a clean apply. Never held across an r.mu yield.
+	passWriteRefused *bool
+
+	// pendingGuardReverts retains cross-package guard reverts whose write was
+	// refused under writer-gate contention so a subsequent resolve pass finishes
+	// reverting the weak-tier edges even when they are no longer unresolved.
+	pendingGuardReverts []PendingGuardRevert
+
+	// pendingTailRetryAll marks that an unscoped ResolveAllContext pass aborted
+	// on a refused write so a subsequent unscoped retry does not short-circuit
+	// on len(pending) == 0 before completing tail passes and terminal stamping.
+	pendingTailRetryAll bool
+
+	// pendingTailRetryScopes tracks per-repo scopes whose ResolveAllContext
+	// pass aborted on a refused write so a scoped pass for another repo cannot
+	// clear pending tail work belonging to this scope or an unscoped pass.
+	pendingTailRetryScopes map[string]struct{}
+
+	// pendingAttribFiles remembers incremental file frontiers whose attribution
+	// pass was refused so a retry with len(pending) == 0 still runs full
+	// per-file attribution instead of taking the no_pending fast path.
+	pendingAttribFiles map[string]struct{}
+
+	// takeRetryState / saveRetryState hand off MasterRetryState strictly while
+	// r.mu (g.ResolveMutex()) is held so concurrent short-lived resolvers on
+	// separate repo lanes cannot dequeue another lane's pending retry items.
+	// retryBridgeGraph pins the bridge to the store installed alongside it so a
+	// temporary SetGraph(inMemShadow) cold build never touches durable retry state.
+	takeRetryState       func(RetryTakeOpts) (MasterRetryState, uint64)
+	saveRetryState       func(MasterRetryState, RetryBridgeSaveMeta)
+	hasPendingBridgeRepo func(string) bool
+	knownBridgePrefixes  func() []string
+	retryRepoPrefix      string
+	retryBridgeGraph     graph.Store
+	passReindexMaxWait   time.Duration
+	beforeResolveLock    func()
+
 	// lookupCache holds per-pass batched results from GetNodesByIDs /
 	// FindNodesByNames. Populated by ResolveAll/ResolveFile before
 	// the worker fan-out and cleared on return. Workers consult these
@@ -499,6 +594,7 @@ type Resolver struct {
 	// for callers and loaded on demand for barrels outside that frontier.
 	importsByCaller map[string]*callerImportEvidence
 	importOutByFile map[string][]*graph.Edge
+	requireNodeByID map[string]*graph.Node
 	importFilesMu   sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings
@@ -785,9 +881,933 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	}
 	r.lspDeferredCursor = deferredLSPWorkKey{}
 	r.lspDeferredCursorSet = false
+	r.placeholderSrcIdx = placeholderSourceIndex{}
+	r.pendingGuardReverts = nil
+	r.pendingTailRetryAll = false
+	r.pendingTailRetryScopes = nil
+	r.pendingAttribFiles = nil
 	if oldMu != nil {
 		oldMu.Unlock()
 	}
+}
+
+// RetryTakeOpts scopes which per-repository retry buckets a resolver pass
+// dequeues from its retry bridge.
+type RetryTakeOpts struct {
+	Repos       map[string]struct{} // specific repo prefixes when !AllRepos
+	AllRepos    bool                // true only for unscoped ResolveAllContext (and empty-prefix ResolveIncomingForNames)
+	TakeTailAll bool                // true ONLY for unscoped ResolveAllContext (takes & clears mi.pendingMasterTailRetryAll)
+	PeekTailAll bool                // true ONLY for scoped ResolveAllContext (copies mi.pendingMasterTailRetryAll read-only so scoped tail still runs)
+	HasMaxEpoch bool                // false at pass start; true on post-yield re-absorption (avoids MaxEpoch==0 sentinel collision)
+	MaxEpoch    uint64              // passEpoch when HasMaxEpoch == true (skips repos cleared > MaxEpoch)
+}
+
+// RetryBridgeSaveMeta carries pass-level accounting and untrack-epoch metadata
+// back to the bridge owner when saving remaining retry state.
+type RetryBridgeSaveMeta struct {
+	TakenRepos   map[string]int // net pre-existing per-repo item count owned by this pass (0-count keys deleted)
+	TakenTailAll bool           // true when pass took a pre-existing pendingMasterTailRetryAll == true (and did not leave it yielded)
+	TakeEpoch    uint64         // epoch captured ONCE at pass start (never overwritten on post-yield re-absorb)
+	IsYield      bool           // true during ResolveAllContext inter-chunk yields (suppresses Warn spam)
+	Refused      bool           // live refusal status evaluated via refused() closure at defer exit
+}
+
+// MasterRetryState bundles unapplied refused-write state that short-lived
+// Resolvers hand off strictly under g.ResolveMutex().
+type MasterRetryState struct {
+	PlaceholderRepoints []graph.PlaceholderRepoint
+	GuardReverts        []PendingGuardRevert
+	TailRetryAll        bool
+	TailRetryScopes     []string
+	AttributionFiles    []string
+
+	DefaultRepoPrefix string
+	TakenRepos        map[string]int
+	NeedsDedup        bool
+	GuardPruned       bool
+	HasUniformRepo    bool
+	UniformRepo       string
+	HeadDropped       int
+}
+
+// CrossRepoRetryState bundles unapplied cross-repo placeholder repoints and
+// O(1) handoff metadata across short-lived CrossRepoResolver instances.
+type CrossRepoRetryState struct {
+	Repoints          []graph.PlaceholderRepoint
+	DefaultRepoPrefix string
+	TakenRepos        map[string]int
+	NeedsDedup        bool
+	HasUniformRepo    bool
+	UniformRepo       string
+	HeadDropped       int
+}
+
+// PendingRetryStats reports the in-memory refused-write retry backlog retained
+// directly on a standalone Resolver.
+type PendingRetryStats struct {
+	PlaceholderRepoints int
+	GuardReverts        int
+	TailRetryAll        bool
+	TailRetryScopes     int
+	AttributionFiles    int
+}
+
+// RepoForFilePath maps a graph file path to its tracked repository prefix
+// using the known prefix set, falling back to defaultPrefix when unprefixed or
+// unknown (preserving TrackRepoCtx/ReconcileRepoCtx before mi.repos install).
+func RepoForFilePath(fp string, known map[string]struct{}, defaultPrefix string) string {
+	p := graph.RepoPrefixOfID(fp)
+	if p != "" {
+		if _, ok := known[p]; ok || p == defaultPrefix {
+			return p
+		}
+	}
+	return defaultPrefix
+}
+
+// repoForFilePath is the package-internal alias for RepoForFilePath.
+func repoForFilePath(fp string, known map[string]struct{}, defaultPrefix string) string {
+	return RepoForFilePath(fp, known, defaultPrefix)
+}
+
+// PendingRetryStats snapshots the standalone in-memory retry backlog on r.
+func (r *Resolver) PendingRetryStats() PendingRetryStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	guardItems := 0
+	for i := range r.pendingGuardReverts {
+		guardItems += r.pendingGuardReverts[i].ItemCount()
+	}
+	return PendingRetryStats{
+		PlaceholderRepoints: len(r.placeholderSrcIdx.deferred),
+		GuardReverts:        guardItems,
+		TailRetryAll:        r.pendingTailRetryAll,
+		TailRetryScopes:     len(r.pendingTailRetryScopes),
+		AttributionFiles:    len(r.pendingAttribFiles),
+	}
+}
+
+// SetRetryBridgeRepoPrefix tags single-repository passes on r with their known
+// repository prefix so incremental retry bridging avoids RepoPrefixes() SQL.
+func (r *Resolver) SetRetryBridgeRepoPrefix(prefix string) {
+	r.retryRepoPrefix = prefix
+}
+
+// SetBeforeResolveLockForTest installs a deterministic hook invoked
+// immediately before r.mu.Lock() in resolveFilesAndIncoming.
+func (r *Resolver) SetBeforeResolveLockForTest(fn func()) {
+	r.beforeResolveLock = fn
+}
+
+// SetRetryStateBridge installs callbacks invoked strictly while r.mu
+// (g.ResolveMutex()) is held so concurrent short-lived resolvers on separate
+// repository lanes cannot steal another lane's pending retry items. The bridge
+// is pinned to the graph store currently attached to r so temporary cold shadow
+// swaps (SetGraph(inMemShadow)) leave durable retry state untouched.
+func (r *Resolver) SetRetryStateBridge(
+	take func(RetryTakeOpts) (MasterRetryState, uint64),
+	save func(MasterRetryState, RetryBridgeSaveMeta),
+	hasPendingRepo func(string) bool,
+	knownPrefixes func() []string,
+) {
+	r.takeRetryState = take
+	r.saveRetryState = save
+	r.hasPendingBridgeRepo = hasPendingRepo
+	r.knownBridgePrefixes = knownPrefixes
+	if take != nil || save != nil {
+		r.retryBridgeGraph = r.graph
+	} else {
+		r.retryBridgeGraph = nil
+	}
+}
+
+func (r *Resolver) retryBridgeActiveLocked() bool {
+	return r.retryBridgeGraph != nil && r.graph == r.retryBridgeGraph
+}
+
+func (r *Resolver) knownRepoPrefixes() []string {
+	if r.knownBridgePrefixes != nil && r.retryBridgeActiveLocked() {
+		return r.knownBridgePrefixes()
+	}
+	if r.graph == nil {
+		return nil
+	}
+	return r.graph.RepoPrefixes()
+}
+
+func (r *Resolver) knownRepoPrefixesSet() map[string]struct{} {
+	prefixes := r.knownRepoPrefixes()
+	if len(prefixes) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(prefixes))
+	for _, p := range prefixes {
+		if p != "" {
+			out[p] = struct{}{}
+		}
+	}
+	return out
+}
+
+// inMemoryRepoForEdge resolves an edge caller's RepoPrefix strictly from
+// already-hydrated in-memory maps (never firing store point lookups).
+func (r *Resolver) inMemoryRepoForEdge(e *graph.Edge) string {
+	if e != nil && e.From != "" {
+		if r.nodeByID != nil {
+			if n := r.nodeByID[e.From]; n != nil && n.RepoPrefix != "" {
+				return n.RepoPrefix
+			}
+		}
+		if n, ok := r.hotCache.peekNode(e.From); ok && n != nil && n.RepoPrefix != "" {
+			return n.RepoPrefix
+		}
+	}
+	return r.retryRepoPrefix
+}
+
+func (r *Resolver) retryOptsForFilesLocked(filePaths []string) RetryTakeOpts {
+	noLocalPending := len(r.placeholderSrcIdx.deferred) == 0 &&
+		len(r.pendingGuardReverts) == 0 &&
+		!r.pendingTailRetryAll &&
+		len(r.pendingTailRetryScopes) == 0 &&
+		len(r.pendingAttribFiles) == 0
+	if r.retryRepoPrefix != "" {
+		if r.hasPendingBridgeRepo != nil && r.retryBridgeActiveLocked() &&
+			!r.hasPendingBridgeRepo(r.retryRepoPrefix) && noLocalPending {
+			return RetryTakeOpts{}
+		}
+		return RetryTakeOpts{Repos: map[string]struct{}{r.retryRepoPrefix: {}}}
+	}
+	known := r.knownRepoPrefixesSet()
+	repos := make(map[string]struct{}, 1)
+	if len(known) > 0 {
+		for _, fp := range filePaths {
+			p := graph.RepoPrefixOfID(fp)
+			if _, ok := known[p]; ok {
+				repos[p] = struct{}{}
+			} else {
+				repos[""] = struct{}{}
+			}
+		}
+	} else if !r.retryBridgeActiveLocked() {
+		repos[""] = struct{}{}
+	} else {
+		repos[""] = struct{}{}
+		for _, fp := range filePaths {
+			if p := graph.RepoPrefixOfID(fp); p != "" {
+				repos[p] = struct{}{}
+			}
+		}
+	}
+	if r.hasPendingBridgeRepo != nil && r.retryBridgeActiveLocked() && noLocalPending {
+		anyPending := false
+		for repo := range repos {
+			if r.hasPendingBridgeRepo(repo) {
+				anyPending = true
+				break
+			}
+		}
+		if !anyPending {
+			return RetryTakeOpts{}
+		}
+	}
+	return RetryTakeOpts{Repos: repos}
+}
+
+func (r *Resolver) retryOptsForNamesLocked(repoPrefixes []string) RetryTakeOpts {
+	var repos map[string]struct{}
+	for _, p := range repoPrefixes {
+		if p == "" {
+			continue
+		}
+		if repos == nil {
+			repos = make(map[string]struct{}, len(repoPrefixes))
+		}
+		repos[p] = struct{}{}
+	}
+	if len(repos) == 0 {
+		if r.retryRepoPrefix != "" {
+			repos = map[string]struct{}{r.retryRepoPrefix: {}}
+		} else {
+			return RetryTakeOpts{AllRepos: true, TakeTailAll: false}
+		}
+	}
+	if r.hasPendingBridgeRepo != nil && r.retryBridgeActiveLocked() &&
+		len(r.placeholderSrcIdx.deferred) == 0 &&
+		len(r.pendingGuardReverts) == 0 &&
+		!r.pendingTailRetryAll &&
+		len(r.pendingTailRetryScopes) == 0 &&
+		len(r.pendingAttribFiles) == 0 {
+		anyPending := false
+		for repo := range repos {
+			if r.hasPendingBridgeRepo(repo) {
+				anyPending = true
+				break
+			}
+		}
+		if !anyPending {
+			return RetryTakeOpts{}
+		}
+	}
+	return RetryTakeOpts{Repos: repos, AllRepos: false, TakeTailAll: false}
+}
+
+func (r *Resolver) allowedRepoFuncForOptsLocked(opts RetryTakeOpts) func(string) bool {
+	if opts.AllRepos {
+		return nil
+	}
+	if len(opts.Repos) == 0 {
+		prefix := r.retryRepoPrefix
+		return func(repo string) bool { return repo == prefix }
+	}
+	repos := opts.Repos
+	return func(repo string) bool {
+		_, ok := repos[repo]
+		return ok
+	}
+}
+
+func (r *Resolver) allowedRepointFuncForOptsLocked(opts RetryTakeOpts, allowedRepo func(string) bool) func(graph.PlaceholderRepoint) bool {
+	if allowedRepo == nil {
+		return nil
+	}
+	var known map[string]struct{}
+	knownLoaded := false
+	return func(rp graph.PlaceholderRepoint) bool {
+		if rp.RepoPrefix != "" {
+			return allowedRepo(rp.RepoPrefix)
+		}
+		if !knownLoaded {
+			known = r.knownRepoPrefixesSet()
+			knownLoaded = true
+		}
+		if len(known) > 0 {
+			return allowedRepo(RepoForFilePath(rp.FilePath, known, r.retryRepoPrefix))
+		}
+		return allowedRepo("")
+	}
+}
+
+func (r *Resolver) adoptRetryStateLocked(state MasterRetryState) {
+	wasEmpty := len(r.placeholderSrcIdx.deferred) == 0 && len(r.pendingGuardReverts) == 0
+	if len(state.PlaceholderRepoints) > 0 {
+		r.placeholderSrcIdx.adoptOwnedDeferred(
+			state.PlaceholderRepoints,
+			state.NeedsDedup,
+			state.GuardPruned && wasEmpty,
+			state.UniformRepo,
+			state.HasUniformRepo,
+			state.HeadDropped,
+		)
+	} else if wasEmpty {
+		r.placeholderSrcIdx.guardPruned = state.GuardPruned
+	}
+	if len(state.GuardReverts) > 0 {
+		if len(r.pendingGuardReverts) == 0 {
+			r.pendingGuardReverts = state.GuardReverts
+		} else {
+			for _, rev := range state.GuardReverts {
+				r.appendPendingGuardRevertLocked(rev)
+			}
+		}
+	}
+	if state.TailRetryAll {
+		r.pendingTailRetryAll = true
+	}
+	if len(state.TailRetryScopes) > 0 {
+		if r.pendingTailRetryScopes == nil {
+			r.pendingTailRetryScopes = make(map[string]struct{}, len(state.TailRetryScopes))
+		}
+		for _, s := range state.TailRetryScopes {
+			if s != "" {
+				r.pendingTailRetryScopes[s] = struct{}{}
+			}
+		}
+	}
+	if len(state.AttributionFiles) > 0 {
+		r.notePendingAttributionFilesLocked(state.AttributionFiles)
+	}
+}
+
+func (r *Resolver) countMasterStateByRepoLocked(state MasterRetryState) map[string]int {
+	if len(state.PlaceholderRepoints) == 0 && len(state.GuardReverts) == 0 && len(state.TailRetryScopes) == 0 && len(state.AttributionFiles) == 0 {
+		return nil
+	}
+	var known map[string]struct{}
+	knownLoaded := false
+	resolveRepo := func(explicit, fp string) string {
+		if explicit != "" {
+			return explicit
+		}
+		if !knownLoaded {
+			known = r.knownRepoPrefixesSet()
+			knownLoaded = true
+		}
+		return RepoForFilePath(fp, known, r.retryRepoPrefix)
+	}
+	counts := make(map[string]int, 2)
+	for _, rp := range state.PlaceholderRepoints {
+		counts[resolveRepo(rp.RepoPrefix, rp.FilePath)]++
+	}
+	for i := range state.GuardReverts {
+		rev := &state.GuardReverts[i]
+		n := rev.ItemCount()
+		if n == 0 {
+			continue
+		}
+		fp := ""
+		if len(rev.Reindexes) > 0 && rev.Reindexes[0].Edge != nil {
+			fp = rev.Reindexes[0].Edge.FilePath
+		} else if len(rev.SourceReverts) > 0 {
+			fp = rev.SourceReverts[0].FilePath
+		}
+		counts[resolveRepo(rev.RepoPrefix, fp)] += n
+	}
+	for _, s := range state.TailRetryScopes {
+		if s != "" {
+			counts[s]++
+		}
+	}
+	for _, fp := range state.AttributionFiles {
+		if fp != "" {
+			counts[resolveRepo("", fp)]++
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	return counts
+}
+
+type retryBridgeSession struct {
+	r              *Resolver
+	active         bool
+	opts           RetryTakeOpts
+	refused        func() bool
+	passEpoch      uint64
+	takenRepos     map[string]int
+	takenTailAll   bool
+	yielded        map[string]int
+	yieldedTailAll bool
+}
+
+func (r *Resolver) beginRetryBridgeLocked(opts RetryTakeOpts, refused func() bool) retryBridgeSession {
+	s := retryBridgeSession{
+		r:       r,
+		opts:    opts,
+		refused: refused,
+	}
+	if !r.retryBridgeActiveLocked() {
+		return s
+	}
+	s.active = true
+	if r.takeRetryState != nil {
+		initial, ep := r.takeRetryState(opts)
+		s.passEpoch = ep
+		if len(initial.TakenRepos) > 0 {
+			s.takenRepos = initial.TakenRepos
+		} else if len(initial.PlaceholderRepoints) > 0 || len(initial.GuardReverts) > 0 || len(initial.TailRetryScopes) > 0 || len(initial.AttributionFiles) > 0 {
+			s.takenRepos = r.countMasterStateByRepoLocked(initial)
+		}
+		s.takenTailAll = opts.TakeTailAll && initial.TailRetryAll
+		r.adoptRetryStateLocked(initial)
+	}
+	return s
+}
+
+// releaseForYield returns non-in-flight tail/attribution retry demands to
+// saveRetryState before an inter-chunk r.mu.Unlock() yield so a concurrent
+// repository retry can observe and drain its own pending files instead of
+// falsely certifying on an empty bridge.
+func (s *retryBridgeSession) releaseForYield() {
+	if !s.active || s.r.saveRetryState == nil || !s.r.retryBridgeActiveLocked() {
+		return
+	}
+	r := s.r
+	var out MasterRetryState
+	out.DefaultRepoPrefix = r.retryRepoPrefix
+	out.TailRetryAll = s.opts.TakeTailAll && r.pendingTailRetryAll
+	r.pendingTailRetryAll = false
+	if len(r.pendingTailRetryScopes) > 0 {
+		out.TailRetryScopes = make([]string, 0, len(r.pendingTailRetryScopes))
+		for sc := range r.pendingTailRetryScopes {
+			out.TailRetryScopes = append(out.TailRetryScopes, sc)
+		}
+		r.pendingTailRetryScopes = nil
+	}
+	if len(r.pendingAttribFiles) > 0 {
+		out.AttributionFiles = make([]string, 0, len(r.pendingAttribFiles))
+		for p := range r.pendingAttribFiles {
+			out.AttributionFiles = append(out.AttributionFiles, p)
+		}
+		r.pendingAttribFiles = nil
+	}
+	if !out.TailRetryAll && len(out.TailRetryScopes) == 0 && len(out.AttributionFiles) == 0 {
+		return
+	}
+	if out.TailRetryAll {
+		s.yieldedTailAll = true
+	}
+	if counts := r.countMasterStateByRepoLocked(out); len(counts) > 0 {
+		if s.yielded == nil {
+			s.yielded = make(map[string]int, len(counts))
+		}
+		for repo, n := range counts {
+			s.yielded[repo] += n
+		}
+	}
+	r.saveRetryState(out, RetryBridgeSaveMeta{
+		TakeEpoch: s.passEpoch,
+		IsYield:   true,
+	})
+}
+
+func (s *retryBridgeSession) reabsorb(opts RetryTakeOpts) {
+	if !s.active || s.r.takeRetryState == nil || !s.r.retryBridgeActiveLocked() {
+		return
+	}
+	opts.HasMaxEpoch = true
+	opts.MaxEpoch = s.passEpoch
+	reabsorbed, _ := s.r.takeRetryState(opts)
+	reabCounts := reabsorbed.TakenRepos
+	if len(reabCounts) == 0 && (len(reabsorbed.PlaceholderRepoints) > 0 || len(reabsorbed.GuardReverts) > 0 || len(reabsorbed.TailRetryScopes) > 0 || len(reabsorbed.AttributionFiles) > 0) {
+		reabCounts = s.r.countMasterStateByRepoLocked(reabsorbed)
+	}
+	if len(reabCounts) > 0 || len(s.yielded) > 0 {
+		// Update net takenRepos across the union of reabCounts and s.yielded
+		// keys so repos drained to 0 by an interleaver during yield drop cleanly.
+		for repo, add := range reabCounts {
+			net := s.takenRepos[repo] + add - s.yielded[repo]
+			if net <= 0 {
+				delete(s.takenRepos, repo)
+			} else {
+				if s.takenRepos == nil {
+					s.takenRepos = make(map[string]int, len(reabCounts))
+				}
+				s.takenRepos[repo] = net
+			}
+		}
+		for repo, sub := range s.yielded {
+			if _, handled := reabCounts[repo]; handled {
+				continue
+			}
+			net := s.takenRepos[repo] - sub
+			if net <= 0 {
+				delete(s.takenRepos, repo)
+			} else {
+				s.takenRepos[repo] = net
+			}
+		}
+		if len(s.takenRepos) == 0 {
+			s.takenRepos = nil
+		}
+	}
+	s.takenTailAll = (s.takenTailAll && !s.yieldedTailAll) || (s.opts.TakeTailAll && reabsorbed.TailRetryAll)
+	s.yielded = nil
+	s.yieldedTailAll = false
+	s.r.adoptRetryStateLocked(reabsorbed)
+}
+
+func (s *retryBridgeSession) finish() {
+	r := s.r
+	if !s.active || r.saveRetryState == nil || !r.retryBridgeActiveLocked() {
+		if !s.active && s.refused != nil && s.refused() && r.logger != nil {
+			if r.placeholderSrcIdx.hasDeferred() || r.hasPendingGuardReverts() || r.pendingTailRetryAll || len(r.pendingTailRetryScopes) > 0 || len(r.pendingAttribFiles) > 0 {
+				guardItems := 0
+				for i := range r.pendingGuardReverts {
+					guardItems += r.pendingGuardReverts[i].ItemCount()
+				}
+				r.logger.Warn("resolver: standalone retry backlog retained after refused write",
+					zap.Int("placeholder_repoints", len(r.placeholderSrcIdx.deferred)),
+					zap.Int("guard_reverts", guardItems),
+					zap.Bool("tail_retry_all", r.pendingTailRetryAll),
+					zap.Int("tail_retry_scopes", len(r.pendingTailRetryScopes)),
+					zap.Int("attrib_files", len(r.pendingAttribFiles)))
+			}
+		}
+		return
+	}
+	snap := r.placeholderSrcIdx.takeDeferredSnapshot()
+	out := MasterRetryState{
+		PlaceholderRepoints: snap.repoints,
+		DefaultRepoPrefix:   r.retryRepoPrefix,
+		NeedsDedup:          snap.needsDedup,
+		GuardPruned:         snap.guardPruned,
+		HasUniformRepo:      snap.hasUniformRepo,
+		UniformRepo:         snap.uniformRepo,
+		HeadDropped:         snap.headDropped,
+	}
+	if len(r.pendingGuardReverts) > 0 {
+		out.GuardReverts = r.pendingGuardReverts
+		r.pendingGuardReverts = nil
+	}
+	out.TailRetryAll = s.opts.TakeTailAll && r.pendingTailRetryAll
+	r.pendingTailRetryAll = false
+	if len(r.pendingTailRetryScopes) > 0 {
+		out.TailRetryScopes = make([]string, 0, len(r.pendingTailRetryScopes))
+		for sc := range r.pendingTailRetryScopes {
+			out.TailRetryScopes = append(out.TailRetryScopes, sc)
+		}
+		r.pendingTailRetryScopes = nil
+	}
+	if len(r.pendingAttribFiles) > 0 {
+		out.AttributionFiles = make([]string, 0, len(r.pendingAttribFiles))
+		for p := range r.pendingAttribFiles {
+			out.AttributionFiles = append(out.AttributionFiles, p)
+		}
+		r.pendingAttribFiles = nil
+	}
+	for repo, sub := range s.yielded {
+		net := s.takenRepos[repo] - sub
+		if net <= 0 {
+			delete(s.takenRepos, repo)
+		} else {
+			s.takenRepos[repo] = net
+		}
+	}
+	if len(s.takenRepos) == 0 {
+		s.takenRepos = nil
+	}
+	finalTakenTailAll := s.takenTailAll && !s.yieldedTailAll
+	hasOut := len(out.PlaceholderRepoints) > 0 || len(out.GuardReverts) > 0 || out.TailRetryAll || len(out.TailRetryScopes) > 0 || len(out.AttributionFiles) > 0
+	if hasOut || len(s.takenRepos) > 0 || finalTakenTailAll {
+		isRefused := s.refused != nil && s.refused()
+		r.saveRetryState(out, RetryBridgeSaveMeta{
+			TakenRepos:   s.takenRepos,
+			TakenTailAll: finalTakenTailAll,
+			TakeEpoch:    s.passEpoch,
+			IsYield:      false,
+			Refused:      isRefused,
+		})
+	}
+}
+
+func (r *Resolver) notePendingTailRetryLocked() {
+	if len(r.scope) == 0 {
+		r.pendingTailRetryAll = true
+		return
+	}
+	if r.pendingTailRetryScopes == nil {
+		r.pendingTailRetryScopes = make(map[string]struct{}, len(r.scope))
+	}
+	for prefix := range r.scope {
+		if prefix != "" {
+			r.pendingTailRetryScopes[prefix] = struct{}{}
+		}
+	}
+}
+
+func (r *Resolver) hasPendingTailWorkForScopeLocked() bool {
+	if len(r.scope) == 0 {
+		return r.pendingTailRetryAll || len(r.pendingTailRetryScopes) > 0 || len(r.pendingAttribFiles) > 0
+	}
+	if r.pendingTailRetryAll {
+		return true
+	}
+	for prefix := range r.scope {
+		if _, ok := r.pendingTailRetryScopes[prefix]; ok {
+			return true
+		}
+	}
+	for fp := range r.pendingAttribFiles {
+		if _, ok := r.scope[graph.RepoPrefixOfID(fp)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Resolver) clearPendingTailRetryForScopeLocked() {
+	if len(r.scope) == 0 {
+		r.pendingTailRetryAll = false
+		r.pendingTailRetryScopes = nil
+		r.pendingAttribFiles = nil
+		return
+	}
+	for prefix := range r.scope {
+		delete(r.pendingTailRetryScopes, prefix)
+	}
+	if len(r.pendingTailRetryScopes) == 0 {
+		r.pendingTailRetryScopes = nil
+	}
+	if len(r.pendingAttribFiles) > 0 {
+		for fp := range r.pendingAttribFiles {
+			if _, ok := r.scope[graph.RepoPrefixOfID(fp)]; ok {
+				delete(r.pendingAttribFiles, fp)
+			}
+		}
+		if len(r.pendingAttribFiles) == 0 {
+			r.pendingAttribFiles = nil
+		}
+	}
+}
+
+// flushPendingRetryWritesForScopeLocked drains deferred placeholder repoints
+// first (after pruning against pending guard reverts) and queued cross-package
+// guard reverts second for ResolveAllContext's scope. Caller holds r.mu.
+func (r *Resolver) flushPendingRetryWritesForScopeLocked(
+	allowedRepo func(string) bool,
+	allowedRepoint func(graph.PlaceholderRepoint) bool,
+) (int, bool) {
+	r.pruneDeferredAgainstPendingGuardsLocked()
+	if r.placeholderSrcIdx.hasDeferred() {
+		if _, ok := r.placeholderSrcIdx.applyDeferredForScopeApplied(r.graph, allowedRepoint); !ok {
+			r.notePassWriteRefused()
+			return 0, false
+		}
+	}
+	if r.hasPendingGuardReverts() {
+		return r.flushPendingGuardRevertsLocked(allowedRepo)
+	}
+	return 0, true
+}
+
+func (r *Resolver) declaredStubNamesForFilesLocked(filePaths []string) func(string) bool {
+	if !r.hasPendingGuardReverts() || len(filePaths) == 0 || r.graph == nil {
+		return nil
+	}
+	nodesByFile := r.graph.GetFileNodesByPaths(filePaths)
+	var names map[string]struct{}
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if names == nil {
+			names = make(map[string]struct{})
+		}
+		names[name] = struct{}{}
+	}
+	for _, path := range filePaths {
+		for _, node := range nodesByFile[path] {
+			if node == nil || node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
+				continue
+			}
+			add(node.Name)
+			for _, key := range graph.UnresolvedNameCandidateIDs(node) {
+				add(unresolvedBareSymbolName(key))
+			}
+		}
+	}
+	for _, key := range r.vanishedDeclarationKeys(filePaths, nodesByFile) {
+		add(unresolvedBareSymbolName(key))
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return func(sym string) bool {
+		_, ok := names[sym]
+		return ok
+	}
+}
+
+// flushFrontierRetryWritesLocked executes Step 1 of an incremental save:
+// fail-closed direct-probe flushing of deferred repoints and guard reverts
+// belonging strictly to this save's frontier (and declared/vanished symbol
+// names for incoming passes). Unrelated backlog is left untouched for Step 3.
+func (r *Resolver) flushFrontierRetryWritesLocked(
+	filePaths []string,
+	matchStubName func(string) bool,
+	allowedRepo func(string) bool,
+) bool {
+	if !r.placeholderSrcIdx.hasDeferred() && !r.hasPendingGuardReverts() {
+		return true
+	}
+	r.pruneDeferredAgainstPendingGuardsLocked()
+	var matchFile func(string) bool
+	if len(filePaths) == 1 {
+		target := filePaths[0]
+		matchFile = func(fp string) bool { return fp == target }
+	} else if len(filePaths) > 1 {
+		fileSet := make(map[string]struct{}, len(filePaths))
+		for _, fp := range filePaths {
+			if fp != "" {
+				fileSet[fp] = struct{}{}
+			}
+		}
+		matchFile = func(fp string) bool {
+			_, ok := fileSet[fp]
+			return ok
+		}
+	}
+	if r.placeholderSrcIdx.hasDeferred() {
+		var matchRepoint func(graph.PlaceholderRepoint) bool
+		if matchFile != nil {
+			matchRepoint = func(rp graph.PlaceholderRepoint) bool {
+				return matchFile(rp.FilePath)
+			}
+		} else if matchStubName != nil {
+			allowedRepoint := r.allowedRepointFuncForOptsLocked(RetryTakeOpts{}, allowedRepo)
+			if allowedRepo == nil {
+				allowedRepoint = nil
+			}
+			matchRepoint = func(rp graph.PlaceholderRepoint) bool {
+				if allowedRepoint != nil && !allowedRepoint(rp) {
+					return false
+				}
+				return matchStubName(unresolvedBareSymbolName(rp.OldFrom))
+			}
+		}
+		if matchRepoint != nil {
+			if _, ok := r.placeholderSrcIdx.flushMatchingDirectApplied(r.graph, matchRepoint, r.passReindexMaxWait); !ok {
+				r.notePassWriteRefused()
+				return false
+			}
+		}
+	}
+	if r.hasPendingGuardReverts() {
+		if _, ok := r.flushFrontierGuardRevertsLocked(matchFile, matchStubName, allowedRepo, r.passReindexMaxWait); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// drainNonFrontierRetryWritesLocked executes Step 3 of a clean incremental
+// save: opportunistically drains up to 64 same-repo repoints and 64 probed
+// same-repo guard reverts using a 50ms contention budget under an isolated
+// local drainRefused flag so unrelated backlog never fails this save.
+func (r *Resolver) drainNonFrontierRetryWritesLocked(
+	allowedRepo func(string) bool,
+	allowedRepoint func(graph.PlaceholderRepoint) bool,
+	drainRefused *bool,
+) {
+	if !r.placeholderSrcIdx.hasDeferred() && !r.hasPendingGuardReverts() {
+		return
+	}
+	restore := r.trackPassWriteRefused(drainRefused)
+	defer restore()
+	r.pruneDeferredAgainstPendingGuardsLocked()
+	if r.placeholderSrcIdx.hasDeferred() {
+		if _, ok := r.placeholderSrcIdx.flushBoundedDirectApplied(
+			r.graph,
+			incrementalFlushRepointBudget,
+			allowedRepoint,
+			opportunisticDrainWriteTimeout,
+		); !ok {
+			*drainRefused = true
+		}
+	}
+	if !*drainRefused && r.hasPendingGuardReverts() {
+		if _, ok := r.flushPendingGuardRevertsBoundedLocked(
+			incrementalFlushGuardRevertBudget,
+			allowedRepo,
+			opportunisticDrainWriteTimeout,
+		); !ok {
+			*drainRefused = true
+		}
+	}
+	if *drainRefused && r.logger != nil {
+		guardItems := 0
+		for i := range r.pendingGuardReverts {
+			guardItems += r.pendingGuardReverts[i].ItemCount()
+		}
+		if r.retryBridgeActiveLocked() {
+			r.logger.Info("resolver: opportunistic retry drain deferred under contention",
+				zap.Int("remaining_repoints", len(r.placeholderSrcIdx.deferred)),
+				zap.Int("remaining_guard_reverts", guardItems))
+		} else {
+			r.logger.Warn("resolver: opportunistic retry drain refused under contention; keeping tail queued",
+				zap.Int("remaining_repoints", len(r.placeholderSrcIdx.deferred)),
+				zap.Int("remaining_guard_reverts", guardItems))
+		}
+	}
+}
+
+func (r *Resolver) notePendingAttributionFilesLocked(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	if r.pendingAttribFiles == nil {
+		r.pendingAttribFiles = make(map[string]struct{}, len(paths))
+	}
+	for _, p := range paths {
+		if p != "" {
+			r.pendingAttribFiles[p] = struct{}{}
+		}
+	}
+}
+
+func (r *Resolver) hasPendingAttributionFilesLocked(paths []string) bool {
+	if len(r.pendingAttribFiles) == 0 {
+		return false
+	}
+	for _, p := range paths {
+		if _, ok := r.pendingAttribFiles[p]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Resolver) clearPendingAttributionFilesLocked(paths []string) {
+	if len(r.pendingAttribFiles) == 0 {
+		return
+	}
+	for _, p := range paths {
+		delete(r.pendingAttribFiles, p)
+	}
+	if len(r.pendingAttribFiles) == 0 {
+		r.pendingAttribFiles = nil
+	}
+}
+
+// TakePendingPlaceholderRepoints detaches any deferred placeholder dataflow
+// source repoints that a refused write left unapplied so a caller constructing
+// a fresh Resolver can hand them to the retry pass.
+func (r *Resolver) TakePendingPlaceholderRepoints() []graph.PlaceholderRepoint {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.placeholderSrcIdx.takeDeferred()
+}
+
+// InheritPendingPlaceholderRepoints attaches unapplied placeholder repoints
+// from a prior refused pass on the same store.
+func (r *Resolver) InheritPendingPlaceholderRepoints(repoints []graph.PlaceholderRepoint) {
+	if len(repoints) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.placeholderSrcIdx.inheritDeferred(repoints)
+}
+
+func (r *Resolver) trackPassWriteRefused(flag *bool) func() {
+	prev := r.passWriteRefused
+	r.passWriteRefused = flag
+	return func() { r.passWriteRefused = prev }
+}
+
+func (r *Resolver) writeRefused() bool {
+	return r.passWriteRefused != nil && *r.passWriteRefused
+}
+
+func (r *Resolver) notePassWriteRefused() {
+	if r.passWriteRefused != nil {
+		*r.passWriteRefused = true
+	}
+}
+
+func (r *Resolver) applyReindexEdges(batch []graph.EdgeReindex) bool {
+	return r.applyReindexEdgesWithWindow(batch, r.passReindexMaxWait)
+}
+
+func (r *Resolver) applyReindexEdgesWithWindow(batch []graph.EdgeReindex, maxWait time.Duration) bool {
+	applied := reindexEdgesAppliedWithWindow(r.graph, batch, maxWait)
+	if !applied {
+		r.notePassWriteRefused()
+	}
+	return applied
+}
+
+func (r *Resolver) applyUnresolvedTargetReindexes(
+	targeter graph.UnresolvedEdgeTargetBatchReindexer,
+	batch []graph.UnresolvedEdgeTargetReindex,
+) bool {
+	applied := reindexUnresolvedTargetsApplied(targeter, batch)
+	if !applied {
+		r.notePassWriteRefused()
+	}
+	return applied
 }
 
 // ResolveAll resolves all unresolved edges in the graph.
@@ -815,11 +1835,12 @@ func (r *Resolver) ResolveAll() *ResolveStats {
 }
 
 // ResolveAllContext is ResolveAll with cancellation propagated through the
-// native unresolved-edge pager. On error it returns the counts accumulated up
-// to the failure and does not publish compute readiness or run refinement
-// tails. ResolveAll retains the historical best-effort API for callers that do
-// not own a lifecycle context.
-func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error) {
+// native unresolved-edge pager. On error (including ErrReindexWriteRefused) it
+// returns early with the counts accumulated for applied batches up to the
+// failure and does not publish compute readiness, run refinement tails, or
+// stamp terminal edges. ResolveAll retains the historical best-effort API for
+// callers that do not own a lifecycle context.
+func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStats, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -828,6 +1849,18 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	retryOpts := RetryTakeOpts{
+		Repos:       r.scope,
+		AllRepos:    len(r.scope) == 0,
+		TakeTailAll: len(r.scope) == 0,
+		PeekTailAll: len(r.scope) > 0,
+	}
+	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
+	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
+	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool {
+		return (retStats != nil && retStats.WriteRefused) || errors.Is(retErr, ErrReindexWriteRefused)
+	})
+	defer bridge.finish()
 	r.refreshGoModules()
 	if err := ctx.Err(); err != nil {
 		return &ResolveStats{}, err
@@ -841,9 +1874,24 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// from scratch. Scoped resolves maintain it incrementally instead.
 	r.clearCSharpVisibilityCaches()
 
-	// Fresh placeholder-source set per pass: dataflow edges indexed since the
-	// previous pass must be visible, and a moved source must not linger.
-	r.placeholderSrcIdx = placeholderSourceIndex{}
+	// Fresh placeholder-source census per pass while retaining any deferred
+	// repoints a prior refused write left unapplied.
+	r.placeholderSrcIdx.beginPass()
+
+	// Drain any prior refused placeholder repoints (first) and cross-package
+	// guard reverts (second) BEFORE scanning pending edges or running deferred
+	// LSP so reverted weak-tier edges never clobber LSP/AST upgrades and are
+	// visible to attribution/tail passes.
+	var startWriteRefused bool
+	if r.placeholderSrcIdx.hasDeferred() || r.hasPendingGuardReverts() {
+		restoreRefused := r.trackPassWriteRefused(&startWriteRefused)
+		_, ok := r.flushPendingRetryWritesForScopeLocked(allowedRepo, allowedRepoint)
+		restoreRefused()
+		if !ok || startWriteRefused {
+			r.notePendingTailRetryLocked()
+			return &ResolveStats{WriteRefused: true}, fmt.Errorf("%w: pending retry writes", ErrReindexWriteRefused)
+		}
+	}
 
 	// Keep the unresolved corpus disk-resident. SQLite captures a rowid
 	// high-water mark and keyset-pages beneath it; legacy stores are consumed
@@ -924,7 +1972,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	if pendingErr != nil {
 		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, pendingErr
 	}
-	if len(pending) == 0 && streamDone && !r.hasDeferredLSPRetryForScope() {
+	if len(pending) == 0 && streamDone && !r.hasDeferredLSPRetryForScope() && !r.hasPendingTailWorkForScopeLocked() {
 		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, nil
 	}
 
@@ -973,12 +2021,21 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	}
 	var processed atomic.Int64
 	progressDone := make(chan struct{})
+	progressExited := make(chan struct{})
 	var progressOnce sync.Once
+	// stopProgress also waits for the ticker goroutine, so no late tick can
+	// report "resolving references" after the caller has moved on.
 	stopProgress := func() {
 		progressOnce.Do(func() { close(progressDone) })
+		<-progressExited
 	}
 	defer stopProgress()
+	// The same tick feeds the caller's progress reporter (a CLI spinner, an
+	// MCP progress token), so a long pass shows counts instead of a bare
+	// "resolving references" stage.
+	reporter := progress.FromContext(ctx)
 	go func() {
+		defer close(progressExited)
 		t := time.NewTicker(3 * time.Second)
 		defer t.Stop()
 		for {
@@ -986,11 +2043,16 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			case <-progressDone:
 				return
 			case <-t.C:
+				done, total := processed.Load(), pendingTotal.Load()
 				r.logger.Info("resolver: compute progress",
-					zap.Int64("processed", processed.Load()),
+					zap.Int64("processed", done),
 					zap.Int64("pending_loaded", pendingLoaded.Load()),
-					zap.Int64("pending_total", pendingTotal.Load()),
+					zap.Int64("pending_total", total),
 					zap.Duration("elapsed", time.Since(passStart)))
+				if total < done {
+					total = 0 // still counting: report an open-ended stage
+				}
+				reporter.Report("resolving references", int(done), int(total))
 			}
 		}
 	}()
@@ -1046,13 +2108,34 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, guardSpoolErr
 	}
 	defer guardSpool.close()
+	guardDrained := false
 	guardRepos := make(map[string]struct{})
+	var tailWriteRefused bool
+	yielded := false
 	total := &ResolveStats{}
 	resolveError := func(err error) (*ResolveStats, error) {
-		// Moves the pass deferred belong to references it already bound; an
-		// interrupted pass must not strand them (no later pass re-derives a
-		// repoint once its reference is resolved).
-		r.placeholderSrcIdx.applyDeferred(r.graph)
+		if tailWriteRefused {
+			total.WriteRefused = true
+		}
+		if !errors.Is(err, ErrReindexWriteRefused) && !total.WriteRefused {
+			// Moves the pass deferred belong to references it already bound; an
+			// interrupted (non-refusal) pass flushes them immediately.
+			r.pruneDeferredAgainstPendingGuardsLocked()
+			if _, ok := r.placeholderSrcIdx.applyDeferredForScopeApplied(r.graph, allowedRepoint); !ok {
+				total.WriteRefused = true
+			}
+		}
+		if errors.Is(err, ErrReindexWriteRefused) || total.WriteRefused {
+			// Retain tail completion demand so a retry with len(pending) == 0
+			// still runs non-unresolved attribution/tail passes, and evaluate
+			// any already-spooled weak-tier guard jobs read-only so committed
+			// chunks are never left permanently unguarded.
+			r.notePendingTailRetryLocked()
+			if guardSpoolErr == nil && guardSpool.count > 0 && !guardDrained {
+				guardDrained = true
+				r.drainGuardSpoolToPendingLocked(guardSpool, guardRepos)
+			}
+		}
 		total.PendingBefore = pendingBefore
 		total.PendingAfter = pendingAfter
 		return total, err
@@ -1246,51 +2329,75 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				}
 				applyLivenessElapsed += time.Since(livenessStart)
 			}
-			reindexBatch := make([]graph.EdgeReindex, 0, resolveJobCount(perWorkerJobs))
+			jobCount := resolveJobCount(perWorkerJobs)
+			clones := make([]graph.Edge, 0, jobCount)
+			reindexBatch := make([]graph.EdgeReindex, 0, jobCount)
 			for i := range perWorkerJobs {
 				kept := perWorkerJobs[i][:0]
 				for _, j := range perWorkerJobs[i] {
 					if validateLiveJobs && !liveJobs.contains(j) {
 						continue
 					}
-					j.edge.To = j.newTo
-					j.edge.Kind = j.kind
-					j.edge.CrossRepo = j.crossRepo
-					j.edge.Confidence = j.confidence
-					j.edge.Origin = j.origin
-					j.edge.Meta = j.meta
+					c := *j.edge
+					c.To = j.newTo
+					c.Kind = j.kind
+					c.CrossRepo = j.crossRepo
+					c.Confidence = j.confidence
+					c.Origin = j.origin
+					c.Meta = j.meta
 					if j.hasModuleLabel {
-						j.edge.ConfidenceLabel = j.moduleLabel
+						c.ConfidenceLabel = j.moduleLabel
 					}
-					reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: j.edge, OldTo: j.oldTo, OldKind: j.oldKind})
-					if graph.IsUnresolvedTarget(j.oldTo) && !graph.IsUnresolvedTarget(j.newTo) {
-						reindexConversions++
-					} else {
-						reindexChurn++
-						switch churnShape(j.oldTo, j.newTo, j.oldKind, j.kind) {
-						case churnShapeRetarget:
-							churnRetargeted++
-						case churnShapeKind:
-							churnKindPromoted++
-						default:
-							churnAttrsOnly++
-						}
-					}
+					clones = append(clones, c)
+					reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: &clones[len(clones)-1], OldTo: j.oldTo, OldKind: j.oldKind})
 					kept = append(kept, j)
 				}
 				perWorkerJobs[i] = kept
 			}
 			if len(reindexBatch) > 0 {
+				storeStart := time.Now()
+				applied := reindexEdgesApplied(r.graph, reindexBatch)
+				applyStoreElapsed += time.Since(storeStart)
+				if !applied {
+					total.WriteRefused = true
+					for i := range perWorkerStats {
+						total.Unresolved += perWorkerStats[i].Unresolved + perWorkerStats[i].Resolved + perWorkerStats[i].External
+					}
+					return resolveError(fmt.Errorf("%w: %d edge(s)", ErrReindexWriteRefused, len(reindexBatch)))
+				}
+				for i := range perWorkerJobs {
+					for _, j := range perWorkerJobs[i] {
+						j.edge.To = j.newTo
+						j.edge.Kind = j.kind
+						j.edge.CrossRepo = j.crossRepo
+						j.edge.Confidence = j.confidence
+						j.edge.Origin = j.origin
+						j.edge.Meta = j.meta
+						if j.hasModuleLabel {
+							j.edge.ConfidenceLabel = j.moduleLabel
+						}
+						if graph.IsUnresolvedTarget(j.oldTo) && !graph.IsUnresolvedTarget(j.newTo) {
+							reindexConversions++
+						} else {
+							reindexChurn++
+							switch churnShape(j.oldTo, j.newTo, j.oldKind, j.kind) {
+							case churnShapeRetarget:
+								churnRetargeted++
+							case churnShapeKind:
+								churnKindPromoted++
+							default:
+								churnAttrsOnly++
+							}
+						}
+					}
+				}
 				noteStart := time.Now()
 				r.noteImportEdgeReindexes(reindexBatch)
 				applyNoteElapsed += time.Since(noteStart)
-				storeStart := time.Now()
-				r.graph.ReindexEdges(reindexBatch)
-				applyStoreElapsed += time.Since(storeStart)
 				placeholderStart := time.Now()
 				// Moves wait for the last page (placeholderSourceIndex.deferRepoints):
 				// applying them per page made the result depend on the paging.
-				r.placeholderSrcIdx.deferRepoints(r.graph, reindexBatch)
+				r.placeholderSrcIdx.deferRepoints(r.graph, reindexBatch, r.inMemoryRepoForEdge)
 				applyPlaceholderElapsed += time.Since(placeholderStart)
 				for _, ri := range reindexBatch {
 					r.noteRetargetedCall(ri.Edge)
@@ -1336,8 +2443,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			// Hand the resolve mutex to any waiting interactive edit before the
 			// next chunk. Drop bulk mode across the hand-off so an interleaving
 			// single-file ResolveFile on a shared instance resolves LSP-first.
+			// Return non-in-flight tail/attribution retry demands to the bridge
+			// before unlocking so a concurrent repository retry can see and
+			// drain its own pending files instead of falsely certifying.
 			if r.validateLiveness && (hi < len(pending) || !streamDone) {
 				r.bulkMode = false
+				bridge.releaseForYield()
+				yielded = true
 				yieldHook := r.chunkYieldHook
 				r.mu.Unlock()
 				if yieldHook != nil {
@@ -1387,11 +2499,29 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			return resolveError(err)
 		}
 	}
+	defer r.trackPassWriteRefused(&tailWriteRefused)()
+	if yielded {
+		// Re-absorb any remaining bridged retry state now that no further
+		// r.mu yields will occur so pending repoints/reverts are flushed before
+		// the tail runs and only this pass's scope is cleared on completion.
+		bridge.reabsorb(retryOpts)
+	}
 	placeholderFlushStart := time.Now()
-	r.placeholderSrcIdx.applyDeferred(r.graph)
+	r.pruneDeferredAgainstPendingGuardsLocked()
+	_, placeholderOK := r.placeholderSrcIdx.applyDeferredForScopeApplied(r.graph, allowedRepoint)
 	applyPlaceholderElapsed += time.Since(placeholderFlushStart)
 	stopProgress()
 	loopElapsed := time.Since(passStart) - warmElapsed
+	if !placeholderOK {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: deferred placeholder sources", ErrReindexWriteRefused))
+	}
+	if r.hasPendingGuardReverts() {
+		if _, ok := r.flushPendingGuardRevertsLocked(allowedRepo); !ok || tailWriteRefused {
+			total.WriteRefused = true
+			return resolveError(fmt.Errorf("%w: pending guard reverts", ErrReindexWriteRefused))
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1412,6 +2542,21 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// spool for the next compatible pass, so retry state never grows a Go map.
 	lspDeferred := 0
 	lspResult := deferredLSPBatchResult{}
+	lspFolded := false
+	syncLSPStats := func() {
+		total.LSPDeferred = lspDeferred
+		total.LSPAttempted = lspResult.attempted
+		total.LSPResolved = lspResult.resolved
+		total.LSPBudgetSkipped = lspResult.skipped
+		total.LSPBudgetExhausted = lspResult.budgetExhausted
+		if !lspFolded {
+			lspFolded = true
+			if lspResult.newlyResolved > 0 {
+				total.Resolved += lspResult.newlyResolved
+				total.Unresolved = max(0, total.Unresolved-lspResult.newlyResolved)
+			}
+		}
+	}
 	lspStart := time.Now()
 	lspCtx := ctx
 	lspPassBudget := &deferredLSPPassBudget{duration: r.lspResolvePassBudget}
@@ -1612,12 +2757,11 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				}
 				break
 			}
-			pageResult := r.resolveDeferredLSPWithPassBudget(lspCtx, edges, lspPassBudget)
-			if pageResult.budgetExhausted && pageResult.skipped > 0 {
-				// resolveDeferredLSPWithPassBudget pinned the resume cursor
-				// to its first skipped key.
-				attemptCursorSet = true
+			origKeys := make([]deferredLSPWorkKey, len(edges))
+			for i, edge := range edges {
+				origKeys[i] = deferredLSPWorkKeyFor(edge)
 			}
+			pageResult := r.resolveDeferredLSPWithPassBudget(lspCtx, edges, lspPassBudget)
 			lspResult.newlyResolved += pageResult.newlyResolved
 			lspResult.resolved += pageResult.resolved
 			lspResult.attempted += pageResult.attempted
@@ -1625,6 +2769,16 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			lspResult.budgetExhausted = lspResult.budgetExhausted || pageResult.budgetExhausted
 			lspResult.livenessDur += pageResult.livenessDur
 			lspResult.attemptsDur += pageResult.attemptsDur
+			if pageResult.writeRefused {
+				syncLSPStats()
+				total.WriteRefused = true
+				return resolveError(fmt.Errorf("%w: deferred LSP batch", ErrReindexWriteRefused))
+			}
+			if pageResult.budgetExhausted && pageResult.skipped > 0 {
+				// resolveDeferredLSPWithPassBudget pinned the resume cursor
+				// to its first skipped key.
+				attemptCursorSet = true
+			}
 			// Merge the skip exclusions: terminal stamping runs even on a
 			// budget-exhausted pass and must see every edge whose LSP verdict
 			// is still pending, across all spool pages.
@@ -1640,24 +2794,36 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			// higher-quality LSP work queued. Clear any prior full-pass stamp in
 			// one batch; successful heuristic resolutions already cleared it.
 			terminalClears := make([]graph.EdgeReindex, 0, len(pageResult.retry))
-			for _, edge := range edges {
-				key := deferredLSPWorkKeyFor(edge)
+			termClones := make([]graph.Edge, 0, len(edges))
+			origTerm := make([]*graph.Edge, 0, len(pageResult.retry))
+			for i, edge := range edges {
+				key := origKeys[i]
 				if _, retry := pageResult.retry[key]; !retry || edge.edge == nil || !edgeTerminalFlag(edge.edge) {
 					continue
 				}
-				oldTo := edge.edge.To
-				clearEdgeTerminal(edge.edge)
-				terminalClears = append(terminalClears, graph.EdgeReindex{Edge: edge.edge, OldTo: oldTo})
+				c := *edge.edge
+				c.Meta = maps.Clone(edge.edge.Meta)
+				clearEdgeTerminal(&c)
+				termClones = append(termClones, c)
+				origTerm = append(origTerm, edge.edge)
+				terminalClears = append(terminalClears, graph.EdgeReindex{Edge: &termClones[len(termClones)-1], OldTo: edge.edge.To})
 			}
 			if len(terminalClears) > 0 {
+				if !r.applyReindexEdges(terminalClears) {
+					syncLSPStats()
+					total.WriteRefused = true
+					return resolveError(fmt.Errorf("%w: %d terminal clear(s)", ErrReindexWriteRefused, len(terminalClears)))
+				}
+				for i, orig := range origTerm {
+					orig.Meta = termClones[i].Meta
+				}
 				r.noteImportEdgeReindexes(terminalClears)
-				r.graph.ReindexEdges(terminalClears)
 			}
 
 			completed := append([]deferredLSPWorkKey(nil), stale...)
 			carried := make([]deferredLSPWorkKey, 0, len(pageResult.retry))
-			for _, edge := range edges {
-				key := deferredLSPWorkKeyFor(edge)
+			for i, edge := range edges {
+				key := origKeys[i]
 				if _, retry := pageResult.retry[key]; retry {
 					if edge.edge != nil && graph.IsUnresolvedTarget(edge.edge.To) {
 						// The graph's normal pending set is already the durable
@@ -1705,11 +2871,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// guard and tail attribution passes below run identically to the single-
 	// file path. (The deferred defer() is the panic-safety net.)
 	r.bulkMode = false
-	total.LSPDeferred = lspDeferred
-	total.LSPAttempted = lspResult.attempted
-	total.LSPResolved = lspResult.resolved
-	total.LSPBudgetSkipped = lspResult.skipped
-	total.LSPBudgetExhausted = lspResult.budgetExhausted
+	syncLSPStats()
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1803,7 +2965,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			}
 			done = exhausted
 		}
+		guardDrained = true
+		if tailWriteRefused {
+			total.WriteRefused = true
+			return resolveError(fmt.Errorf("%w: cross-package guard", ErrReindexWriteRefused))
+		}
 	}
+	guardDrained = true
 	tAfterGuard := time.Now()
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
@@ -1867,9 +3035,16 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				return resolveError(err)
 			}
 			r.runFileAttributionPassesForFileLocked(fp)
+			if tailWriteRefused {
+				break
+			}
 		}
 	}
 	tAfterAttrib := time.Now()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: go attribution", ErrReindexWriteRefused))
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1881,6 +3056,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	ldStart := time.Now()
 	r.resolveRelativeImports()
 	ld1 := time.Now()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: relative imports", ErrReindexWriteRefused))
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1889,11 +3068,19 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// imports above; resolveRelativeImports never touches Lua, so this lands
 	// the Lua module/instance requires onto their indexed file nodes.
 	r.resolveLuaRequires()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: lua requires", ErrReindexWriteRefused))
+	}
 	// Godot `res://` binding — scene `[ext_resource]` references and
 	// GDScript `preload(...)`. Same settle window and the same path-suffix
 	// net as the Lua requires above.
 	r.resolveGodotResPaths()
 	ld2 := time.Now()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: godot res paths", ErrReindexWriteRefused))
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1902,6 +3089,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// binds simple-type references reachable only via an imported namespace.
 	r.resolveRazorUsings()
 	ld3 := time.Now()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: razor usings", ErrReindexWriteRefused))
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1912,6 +3103,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// dep-module bridge has had its chance.
 	r.attributeNonGoModuleImports()
 	ld4 := time.Now()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: non-go module imports", ErrReindexWriteRefused))
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1925,6 +3120,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	overrideDispatchCandidates := r.collectOverrideDispatchCandidates()
 	r.resolveJavaOverrideDispatchCandidates(overrideDispatchCandidates)
 	ld5 := time.Now()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: java override dispatch", ErrReindexWriteRefused))
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1935,6 +3134,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// every implementation. Same post-guard placement as the Java pass.
 	r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates)
 	ld6 := time.Now()
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: php override dispatch", ErrReindexWriteRefused))
+	}
 	if err := ctx.Err(); err != nil {
 		return resolveError(err)
 	}
@@ -1963,6 +3166,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 	// left the entire unresolved residual unstamped, so every subsequent
 	// full pass re-paged ~300k edges that the first pass had already proven
 	// unbindable.
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: post-resolution tail", ErrReindexWriteRefused))
+	}
 	if r.stampTerminal && len(r.scope) == 0 {
 		if err := ctx.Err(); err != nil {
 			return resolveError(err)
@@ -1975,6 +3182,11 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 				zap.Int("unstamped", unstamped))
 		}
 	}
+	if tailWriteRefused {
+		total.WriteRefused = true
+		return resolveError(fmt.Errorf("%w: terminal stamping", ErrReindexWriteRefused))
+	}
+	r.clearPendingTailRetryForScopeLocked()
 	// Unresolved skipped work is already represented by the graph's pending
 	// set; retain explicit pointers only for skipped edges a heuristic or tail
 	// pass resolved, since those would otherwise vanish from the next pass.
@@ -2024,23 +3236,6 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 		}
 		total.Unresolved += guarded
 	}
-	// Fold the deferred LSP batch into the pass total. Each edge was tallied
-	// Unresolved by the heuristic cascade that left it pending; binding it in
-	// the batch moves it back to Resolved, matching the non-bulk path where
-	// the inline LSP win would have counted a Resolved and no Unresolved.
-	if lspResult.newlyResolved > 0 {
-		total.Resolved += lspResult.newlyResolved
-		if total.Unresolved >= lspResult.newlyResolved {
-			total.Unresolved -= lspResult.newlyResolved
-		} else {
-			total.Unresolved = 0
-		}
-	}
-	total.LSPDeferred = lspDeferred
-	total.LSPAttempted = lspResult.attempted
-	total.LSPResolved = lspResult.resolved
-	total.LSPBudgetSkipped = lspResult.skipped
-	total.LSPBudgetExhausted = lspResult.budgetExhausted
 	total.PendingBefore = pendingBefore
 	total.PendingAfter = pendingAfter
 	return total, nil
@@ -2637,6 +3832,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 
 func (r *Resolver) clearPassIndexes() {
 	r.clearGoPackageOwnership()
+	r.clearImportEvidence()
 	r.scratchGeneration++
 	r.clearDirIndexes()
 	r.clearDepModuleIndex()
@@ -2663,14 +3859,30 @@ func (r *Resolver) buildPassIndexesForPending(pending []*graph.Edge) (clear func
 func (r *Resolver) ResolveFile(filePath string) *ResolveStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	stats := &ResolveStats{}
+	retryOpts := r.retryOptsForFilesLocked([]string{filePath})
+	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
+	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
+	var drainRefused bool
+	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
+	defer bridge.finish()
+	defer r.trackPassWriteRefused(&stats.WriteRefused)()
 	r.refreshGoModules()
 	r.scopedCSharpVisibilityInvalidate([]string{filePath})
+	if !r.flushFrontierRetryWritesLocked([]string{filePath}, nil, allowedRepo) {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 
 	clear := r.buildPassIndexes()
 	defer clear()
 
-	stats := &ResolveStats{}
 	r.resolveFileLocked(filePath, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
+	r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	return stats
 }
 
@@ -2684,10 +3896,23 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	started := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	stats := &ResolveStats{}
+	retryOpts := r.retryOptsForFilesLocked([]string{filePath})
+	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
+	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
+	var drainRefused bool
+	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
+	defer bridge.finish()
+	defer r.trackPassWriteRefused(&stats.WriteRefused)()
 	r.refreshGoModules()
 	// The edited file may have (re)stamped global usings — reconcile the
 	// persistent index instead of paying the workspace rescan per save.
 	r.scopedCSharpVisibilityInvalidate([]string{filePath})
+	matchStub := r.declaredStubNamesForFilesLocked([]string{filePath})
+	if !r.flushFrontierRetryWritesLocked([]string{filePath}, matchStub, allowedRepo) {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 
 	// Establish whether this edit left any work before building the four
 	// graph-wide pass indexes. Generated assets and source saves that carry
@@ -2702,7 +3927,6 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	defer func() { r.incomingCarried = nil }()
 	pending := frontier.pending
 	pendingDuration := time.Since(pendingStarted)
-	stats := &ResolveStats{}
 	// The bound is a fact about THIS save before it is anything else. A refused
 	// incoming leg contributes zero entries to pending, so a changed file with
 	// no outgoing work of its own — the ordinary shape for a widely referenced
@@ -2714,10 +3938,30 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	// survives for them.
 	recordFrontierIncomingAdmission(r.logger, stats, frontier, "preparation")
 	if len(pending) == 0 {
+		if r.hasPendingAttributionFilesLocked([]string{filePath}) {
+			r.buildDirIndexes()
+			defer r.clearDirIndexes()
+			r.runFileAttributionPassesForFileLocked(filePath)
+			if stats.WriteRefused {
+				r.notePendingAttributionFilesLocked([]string{filePath})
+				return stats
+			}
+			r.clearPendingAttributionFilesLocked([]string{filePath})
+			if !stats.IncomingAdmissionRefused {
+				r.restoreIncrementalTerminalStampsLocked([]string{filePath})
+			}
+			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
+			return stats
+		}
 		r.attributeFrontierGoBuiltins(frontier)
+		if stats.WriteRefused {
+			r.notePendingAttributionFilesLocked([]string{filePath})
+			return stats
+		}
 		if !stats.IncomingAdmissionRefused {
 			r.restoreIncrementalTerminalStampsLocked([]string{filePath})
 		}
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 		return stats
 	}
 
@@ -2746,14 +3990,26 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	forwardStarted := time.Now()
 	r.resolveFileEdgesLocked(filePath, stats)
 	forwardDuration := time.Since(forwardStarted)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 	attributionStarted := time.Now()
 	r.runFileAttributionPassesForFileLocked(filePath)
 	attributionDuration := time.Since(attributionStarted)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
+	r.clearPendingAttributionFilesLocked([]string{filePath})
 	incomingStarted := time.Now()
 	r.resolveIncomingLocked(filePath, stats)
 	incomingDuration := time.Since(incomingStarted)
-	if !stats.IncomingAdmissionRefused {
+	if !stats.IncomingAdmissionRefused && !stats.WriteRefused {
 		r.restoreIncrementalTerminalStampsLocked([]string{filePath})
+	}
+	if !stats.WriteRefused {
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	}
 	if elapsed := time.Since(started); elapsed >= time.Second {
 		r.logger.Info("resolver: incremental file phases",
@@ -3077,7 +4333,7 @@ func collectIncrementalFileFrontierKeys(
 // uses this: calling ResolveFileAndIncoming per file would rebuild the
 // four pass indexes and re-run the whole-graph attribution sweeps once
 // per file, turning a bounded fan-out into N whole-graph passes.
-func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(started, acquired time.Time)) *ResolveStats {
+func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(started, acquired time.Time), maxWait time.Duration) *ResolveStats {
 	stats := &ResolveStats{}
 	if len(filePaths) == 0 {
 		return stats
@@ -3125,11 +4381,29 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if observe != nil {
 		mutexStarted = time.Now()
 	}
+	if hook := r.beforeResolveLock; hook != nil {
+		hook()
+	}
 	r.mu.Lock()
 	if observe != nil {
 		mutexAcquired = time.Now()
 	}
 	defer r.mu.Unlock()
+	prevMaxWait := r.passReindexMaxWait
+	r.passReindexMaxWait = maxWait
+	defer func() {
+		r.passReindexMaxWait = prevMaxWait
+		if maxWait > 0 && stats != nil && stats.WriteRefused && r.logger != nil {
+			r.logger.Info("resolver: bounded incremental pass deferred under contention")
+		}
+	}()
+	retryOpts := r.retryOptsForFilesLocked(filePaths)
+	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
+	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
+	var drainRefused bool
+	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
+	defer bridge.finish()
+	defer r.trackPassWriteRefused(&stats.WriteRefused)()
 	if observe != nil {
 		observe(mutexStarted, mutexAcquired)
 	}
@@ -3140,6 +4414,15 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	finish = r.startIncrementalPhase(logger, "visibility")
 	r.scopedCSharpVisibilityInvalidate(filePaths)
 	visibilityDuration = finish()
+	// Step 1: Flush prior refused placeholder repoints and guard reverts
+	// belonging to this save's frontier BEFORE collecting the frontier so
+	// frontier.outByNode and frontier.pending observe reverted rows cleanly.
+	matchStub := r.declaredStubNamesForFilesLocked(filePaths)
+	if !r.flushFrontierRetryWritesLocked(filePaths, matchStub, allowedRepo) {
+		r.notePendingAttributionFilesLocked(filePaths)
+		outcome = "write_refused"
+		return stats
+	}
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
@@ -3172,15 +4455,45 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		defer func() {
 			if batch, jobs := r.takeCarriedReindexes(); len(batch) > 0 {
 				r.applyIncrementalReindexesLocked(batch, jobs, stats)
+				if stats.WriteRefused {
+					r.notePendingAttributionFilesLocked(frontier.paths)
+				}
 			}
 		}()
 	}
 	if len(frontier.pending) == 0 && len(carried) == 0 {
+		if r.hasPendingAttributionFilesLocked(frontier.paths) {
+			r.buildDirIndexes()
+			defer r.clearDirIndexes()
+			finish = r.startIncrementalPhase(logger, "attribution")
+			r.prepareIncrementalAttributionCache(frontier)
+			r.runFileAttributionPassesForFilesLocked(frontier)
+			r.clearIncrementalAttributionCache()
+			attributionDuration = finish()
+			if stats.WriteRefused {
+				r.notePendingAttributionFilesLocked(frontier.paths)
+				outcome = "write_refused"
+				return stats
+			}
+			r.clearPendingAttributionFilesLocked(frontier.paths)
+			if !stats.IncomingAdmissionRefused {
+				r.restoreIncrementalTerminalStampsLocked(frontier.paths)
+			}
+			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
+			outcome = "complete"
+			return stats
+		}
 		outcome = "no_pending"
 		r.attributeFrontierGoBuiltins(frontier)
+		if stats.WriteRefused {
+			r.notePendingAttributionFilesLocked(frontier.paths)
+			outcome = "write_refused"
+			return stats
+		}
 		if !stats.IncomingAdmissionRefused {
 			r.restoreIncrementalTerminalStampsLocked(frontier.paths)
 		}
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 		return stats
 	}
 	// The pass indexes cover the carried edges too (the attribution passes
@@ -3217,6 +4530,11 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	r.resolvePreparedFileEdgesLocked(frontier.paths, frontier.nodesByFile, frontier.outByNode, stats, frontier.detached...)
 	outgoingDuration = finish(
 		zap.Int("resolved", stats.Resolved), zap.Int("unresolved", stats.Unresolved), zap.Int("external", stats.External))
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(frontier.paths)
+		outcome = "write_refused"
+		return stats
+	}
 	beforeIncoming := *stats
 	finish = r.startIncrementalPhase(logger, "resolve_incoming")
 	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), stats)
@@ -3224,14 +4542,26 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		zap.Int("resolved", stats.Resolved-beforeIncoming.Resolved),
 		zap.Int("unresolved", stats.Unresolved-beforeIncoming.Unresolved),
 		zap.Int("external", stats.External-beforeIncoming.External))
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(frontier.paths)
+		outcome = "write_refused"
+		return stats
+	}
 	finish = r.startIncrementalPhase(logger, "attribution")
 	r.prepareIncrementalAttributionCache(frontier)
 	r.runFileAttributionPassesForFilesLocked(frontier)
 	r.clearIncrementalAttributionCache()
+	attributionDuration = finish()
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(frontier.paths)
+		outcome = "write_refused"
+		return stats
+	}
+	r.clearPendingAttributionFilesLocked(frontier.paths)
 	if !stats.IncomingAdmissionRefused {
 		r.restoreIncrementalTerminalStampsLocked(frontier.paths)
 	}
-	attributionDuration = finish()
+	r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	outcome = "complete"
 	return stats
 }
@@ -3337,7 +4667,16 @@ func (r *Resolver) startIncrementalPhase(logger *zap.Logger, phase string) func(
 // has built the per-pass indexes.
 func (r *Resolver) resolveFileLocked(filePath string, stats *ResolveStats) {
 	r.resolveFileEdgesLocked(filePath, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return
+	}
 	r.runFileAttributionPassesForFileLocked(filePath)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return
+	}
+	r.clearPendingAttributionFilesLocked([]string{filePath})
 }
 
 // fileOutEdges returns every outgoing edge of every node defined in
@@ -3469,30 +4808,35 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 ) {
 	legs := r.applyLegs
 	if len(reindexBatch) > 0 {
-		r.noteImportEdgeReindexes(reindexBatch)
-		if checked, ok := r.graph.(interface {
-			ReindexEdgesApplied([]graph.EdgeReindex) bool
-		}); ok {
-			if !checked.ReindexEdgesApplied(reindexBatch) {
-				if stats.RefusedRebindFiles == nil {
-					stats.RefusedRebindFiles = make(map[string]struct{})
+		applied := r.applyReindexEdges(reindexBatch)
+		legs.lap("reindex")
+		recordRefusedRebindFiles := func() {
+			if stats.RefusedRebindFiles == nil {
+				stats.RefusedRebindFiles = make(map[string]struct{})
+			}
+			for _, rebind := range reindexBatch {
+				if rebind.Edge == nil {
+					continue
 				}
-				for _, rebind := range reindexBatch {
-					if rebind.Edge == nil {
-						continue
-					}
-					if file := r.edgeCallerFile(rebind.Edge); file != "" {
-						stats.RefusedRebindFiles[file] = struct{}{}
-					}
+				if file := r.edgeCallerFile(rebind.Edge); file != "" {
+					stats.RefusedRebindFiles[file] = struct{}{}
 				}
 			}
-		} else {
-			r.graph.ReindexEdges(reindexBatch)
 		}
-		legs.lap("reindex")
+		if !applied {
+			stats.WriteRefused = true
+			recordRefusedRebindFiles()
+			return
+		}
+		r.noteImportEdgeReindexes(reindexBatch)
 		// nil index: incremental batches are file-sized, direct probes
 		// stay under the single-save latency budget.
-		reconcilePlaceholderSources(r.graph, nil, reindexBatch)
+		if _, ok := reconcilePlaceholderSourcesWithWindow(r.graph, nil, reindexBatch, r.passReindexMaxWait); !ok {
+			r.placeholderSrcIdx.retainRepoints(repointsFromReindexes(reindexBatch, r.inMemoryRepoForEdge))
+			stats.WriteRefused = true
+			recordRefusedRebindFiles()
+			r.notePassWriteRefused()
+		}
 		for _, ri := range reindexBatch {
 			r.noteRetargetedCall(ri.Edge)
 		}
@@ -3543,9 +4887,15 @@ func (r *Resolver) runFileAttributionPassesLocked() {
 	t0 := time.Now()
 	sub("rebind_go_method_receivers")
 	r.rebindGoMethodReceivers()
+	if r.writeRefused() {
+		return
+	}
 	t1 := time.Now()
 	sub("bind_bare_name_scope_refs")
 	r.bindBareNameScopeRefs()
+	if r.writeRefused() {
+		return
+	}
 	t2 := time.Now()
 	sub("shared_dataflow_generic_census")
 	census, censusStats := r.buildPostBareAttributionCensus(defaultAttributionCensusLimits)
@@ -3573,6 +4923,9 @@ func (r *Resolver) runFileAttributionPassesLocked() {
 	} else {
 		r.bindDataflowCalleeRefs()
 	}
+	if r.writeRefused() {
+		return
+	}
 	t3 := time.Now()
 	sub("bind_generic_param_refs")
 	if census != nil {
@@ -3581,12 +4934,21 @@ func (r *Resolver) runFileAttributionPassesLocked() {
 	} else {
 		r.bindGenericParamRefs()
 	}
+	if r.writeRefused() {
+		return
+	}
 	t4 := time.Now()
 	sub("attribute_go_builtins")
 	r.attributeGoBuiltins()
+	if r.writeRefused() {
+		return
+	}
 	t5 := time.Now()
 	sub("attribute_go_external_calls")
 	r.attributeGoExternalCalls()
+	if r.writeRefused() {
+		return
+	}
 	t6 := time.Now()
 	// Last, so refs the passes above just bound to a partial fragment are
 	// folded onto the canonical node in the same sweep.
@@ -3621,11 +4983,29 @@ func (r *Resolver) runFileAttributionPassesLocked() {
 // builtin attribution so a local named `len` shadows the builtin.
 func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 	r.rebindGoMethodReceiversForFile(filePath)
+	if r.writeRefused() {
+		return
+	}
 	r.bindBareNameScopeRefsForFile(filePath)
+	if r.writeRefused() {
+		return
+	}
 	r.bindDataflowCalleeRefsForFile(filePath)
+	if r.writeRefused() {
+		return
+	}
 	r.bindGenericParamRefsForFile(filePath)
+	if r.writeRefused() {
+		return
+	}
 	r.attributeGoBuiltinsForFile(filePath)
+	if r.writeRefused() {
+		return
+	}
 	r.attributeGoExternalCallsForFile(filePath)
+	if r.writeRefused() {
+		return
+	}
 	r.mergeCSharpPartialTypesForFile(filePath)
 }
 
@@ -3644,14 +5024,28 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	stats := &ResolveStats{}
+	retryOpts := r.retryOptsForFilesLocked([]string{filePath})
+	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
+	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
+	var drainRefused bool
+	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
+	defer bridge.finish()
+	defer r.trackPassWriteRefused(&stats.WriteRefused)()
 	r.refreshGoModules()
 	r.scopedCSharpVisibilityInvalidate([]string{filePath})
+	matchStub := r.declaredStubNamesForFilesLocked([]string{filePath})
+	if !r.flushFrontierRetryWritesLocked([]string{filePath}, matchStub, allowedRepo) {
+		return stats
+	}
 
 	clear := r.buildPassIndexes()
 	defer clear()
 
-	stats := &ResolveStats{}
 	r.resolveIncomingLocked(filePath, stats)
+	if !stats.WriteRefused {
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
+	}
 	return stats
 }
 
@@ -3672,7 +5066,32 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	retryOpts := r.retryOptsForNamesLocked(repoPrefixes)
+	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
+	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
+	var drainRefused bool
+	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
+	defer bridge.finish()
+	defer r.trackPassWriteRefused(&stats.WriteRefused)()
 	r.refreshGoModules()
+	var matchStub func(string) bool
+	if r.placeholderSrcIdx.hasDeferred() || r.hasPendingGuardReverts() {
+		nameSet := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			if n != "" {
+				nameSet[n] = struct{}{}
+			}
+		}
+		if len(nameSet) > 0 {
+			matchStub = func(sym string) bool {
+				_, ok := nameSet[sym]
+				return ok
+			}
+		}
+	}
+	if !r.flushFrontierRetryWritesLocked(nil, matchStub, allowedRepo) {
+		return stats
+	}
 
 	seen := make(map[string]struct{}, len(names))
 	var stubKeys []string
@@ -3697,6 +5116,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 		}
 	}
 	if len(stubKeys) == 0 {
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 		return stats
 	}
 	// Probe the pending buckets before paying for the pass indexes: the
@@ -3715,6 +5135,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	recordIncomingAdmission(stats, stubKeys, fact, err)
 	if err != nil {
 		logIncomingAdmissionRefusal(r.logger, "names_probe", len(stubKeys), fact, err)
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 		return stats
 	}
 	var pending []*graph.Edge
@@ -3726,6 +5147,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 		}
 	}
 	if len(pending) == 0 {
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 		return stats
 	}
 	// The pass indexes for exactly these references (their repositories and
@@ -3735,6 +5157,9 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	clear := r.buildPassIndexesForPending(pending)
 	defer clear()
 	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats)
+	if !stats.WriteRefused {
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
+	}
 	return stats
 }
 
@@ -4031,6 +5456,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	// override this inline branch gives single-file paths, where bulkMode is
 	// false and an interactive edit still resolves LSP-first.
 	if !r.bulkMode && r.tryResolveViaLSP(e, target, stats) {
+		if e.To != oldTo && !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
+			delete(e.Meta, "guard_reverted")
+		}
 		return oldTo, e.To != oldTo
 	}
 
@@ -4158,6 +5586,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		}
 	}
 
+	if e.To != oldTo && !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
+		delete(e.Meta, "guard_reverted")
+	}
 	return oldTo, e.To != oldTo
 }
 
@@ -4384,7 +5815,9 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	// import 'zustand', mapped by tsconfig paths onto ./src) must land on
 	// the in-repo source, not on its own installed dist inside
 	// node_modules.
-	if to := resolveJSTSImportTarget(r.cachedGetNode, r.pathAlias, jsTSImportCallerFile(e), importPath); to != "" && goOwnership.retainTarget(r, to) {
+	callerFile := jsTSImportCallerFile(e)
+	origImportPath := importPath
+	if to := resolveJSTSImportTarget(r.cachedGetNode, r.pathAlias, callerFile, importPath); to != "" && goOwnership.retainTarget(r, to) {
 		e.To = to
 		if callerRepo != "" {
 			if n := r.cachedGetNode(to); n != nil && n.RepoPrefix != "" && n.RepoPrefix != callerRepo {
@@ -4401,12 +5834,12 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	// locally-vendored `@acme/shared-lib` resolves to its real node
 	// instead of falling through to an external stub. A no-op for
 	// non-aliased specifiers and non-JS/TS callers.
-	importPath, npmAliased := rewriteNpmAliasImport(r.npmAlias, e.FilePath, importPath)
+	importPath, npmAliased := rewriteNpmAliasImport(r.npmAlias, callerFile, importPath)
 	goOwnership.query.ImportPath = importPath
 	if npmAliased {
 		// The rewritten specifier may itself be tsconfig-paths/relative
 		// resolvable (an alias onto a workspace member).
-		if to := resolveJSTSImportTarget(r.cachedGetNode, r.pathAlias, jsTSImportCallerFile(e), importPath); to != "" && goOwnership.retainTarget(r, to) {
+		if to := resolveJSTSImportTarget(r.cachedGetNode, r.pathAlias, callerFile, importPath); to != "" && goOwnership.retainTarget(r, to) {
 			e.To = to
 			if callerRepo != "" {
 				if n := r.cachedGetNode(to); n != nil && n.RepoPrefix != "" && n.RepoPrefix != callerRepo {
@@ -4469,14 +5902,18 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	// only an `index.*` candidate is evidence — without this the cascade
 	// binds `import … from 'graphql'` to an arbitrary file under any
 	// same-named local directory (issue #450). See isJSTSDirEntryPoint.
-	bareJSTS := isJSTSBareSpecifier(jsTSImportCallerFile(e), importPath)
+	bareJSTS := isJSTSBareSpecifier(callerFile, importPath)
 	// Stronger evidence when the manifest is readable: a bare specifier the
 	// importer declares as a registry / git / tarball dependency comes from
 	// node_modules by definition, so NO in-repo directory is a candidate —
 	// not even one holding an entry point. This is what closes the residual
 	// case the entry-point rule alone cannot: a repo that both depends on
 	// npm `graphql` and contains `src/feature/graphql/index.ts`.
-	externalNpmDep := bareJSTS && declaresExternalNpmDep(r.npmDep, jsTSImportCallerFile(e), importPath)
+	externalNpmDep := bareJSTS && (declaresExternalNpmDep(r.npmDep, callerFile, origImportPath) || declaresExternalNpmDep(r.npmDep, callerFile, importPath))
+	bareMod, bareSym := importPath, ""
+	if bareJSTS {
+		bareMod, bareSym = splitImportSpecSymbol(importPath)
+	}
 	source := r.nodeByID[e.From]
 	if source == nil && r.nodeByID == nil {
 		source = r.graph.GetNode(e.From)
@@ -4515,7 +5952,7 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 			// The directory index carries each file's language, so a folder
 			// match costs no store read.
 			if callerLanguage != "" && dir != "" && file.Language == callerLanguage &&
-				(dir == importPath || strings.HasSuffix(importPath, "/"+dir)) {
+				(dir == bareMod || strings.HasSuffix(bareMod, "/"+dir)) {
 				quality = folderMatch
 			}
 			if ownership == GoPackageOwnershipExact {
@@ -4542,7 +5979,7 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		// the last path component only, so without this gate an import
 		// of `.../tree-sitter-c/bindings/go` would resolve to whichever
 		// `*/bindings/go` directory sorts first.
-		if !crossRepoFound && dirMatchesImport(filePathDir(file.FilePath), importPath) {
+		if !crossRepoFound && dirMatchesImport(filePathDir(file.FilePath), bareMod) {
 			crossRepoFile, crossRepoFound = file, true
 		}
 	}
@@ -4554,14 +5991,14 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if externalNpmDep {
 		// Declared node_modules package — skip the cascade outright.
 	} else if r.dirIndex != nil {
-		for _, file := range r.dirIndex[importPath] {
+		for _, file := range r.dirIndex[bareMod] {
 			consider(file)
 			if stop() {
 				break
 			}
 		}
 		if !stop() {
-			for _, file := range r.lastDirIndex[lastPathComponent(importPath)] {
+			for _, file := range r.lastDirIndex[lastPathComponent(bareMod)] {
 				consider(file)
 				if stop() {
 					break
@@ -4571,7 +6008,7 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	} else {
 		for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 			dir := filePathDir(file.FilePath)
-			if strings.HasSuffix(dir, lastPathComponent(importPath)) || dir == importPath {
+			if strings.HasSuffix(dir, lastPathComponent(bareMod)) || dir == bareMod {
 				consider(file)
 				if stop() {
 					break
@@ -4584,15 +6021,27 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		// Name-collision tie-break: when several same-repo files match
 		// a bare import name, prefer the one in the importing file's
 		// own package-manager workspace.
-		if workspaceFile, ok := r.preferSameWorkspaceFile(e.FilePath, sameRepoAll); ok {
+		if workspaceFile, ok := r.preferSameWorkspaceFile(callerFile, sameRepoAll); ok {
 			sameRepo = workspaceFile
 		}
-		e.To = sameRepo.ID
+		to := sameRepo.ID
+		if bareJSTS && bareSym != "" {
+			if symID := to + "::" + bareSym; r.cachedGetNode(symID) != nil {
+				to = symID
+			}
+		}
+		e.To = to
 		stats.Resolved++
 		return
 	}
 	if crossRepoFound {
-		e.To = crossRepoFile.ID
+		to := crossRepoFile.ID
+		if bareJSTS && bareSym != "" {
+			if symID := to + "::" + bareSym; r.cachedGetNode(symID) != nil {
+				to = symID
+			}
+		}
+		e.To = to
 		if callerRepo != "" && crossRepoFile.RepoPrefix != "" && crossRepoFile.RepoPrefix != callerRepo {
 			e.CrossRepo = true
 		}
@@ -4641,7 +6090,13 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	}
 
 	// External/unresolvable import — create a stub target ID.
-	e.To = "external::" + importPath
+	fallbackSpec := importPath
+	if npmAliased {
+		if _, origSym := splitImportSpecSymbol(origImportPath); origSym != "" {
+			fallbackSpec = origImportPath
+		}
+	}
+	e.To = "external::" + fallbackSpec
 	stats.External++
 }
 
@@ -4657,6 +6112,16 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
+	if e.Meta != nil {
+		switch e.Meta[graph.JSLexicalBindingMeta] {
+		case graph.JSPendingParameter:
+			stats.Unresolved++
+			return
+		case graph.JSLexicalRequire:
+			r.handleJSLexicalRequire(e, funcName, callerRepo, stats)
+			return
+		}
+	}
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
 	if r.handleJSLexicalBinding(e, funcName, candidates, stats) {
 		return
@@ -5385,6 +6850,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// whole graph but a choice within the caller's import closure.
 	var sameDirMethod, sameDirFunc, anyMethod, anyFunc *graph.Node
 	methodCount := 0
+	// A Python attribute call on an object never lands on a free function
+	// (see pythonObjectReceiverCall); only a module-qualified call may.
+	pyObjectReceiver := pythonObjectReceiverCall(e)
 	for _, c := range candidates {
 		// Extension methods are bound only by the type-directed extension
 		// rule above; a locality guess must never pick one, which would
@@ -5409,6 +6877,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 				anyMethod = c
 			}
 		case graph.KindFunction:
+			if pyObjectReceiver {
+				continue
+			}
 			if r.dirFor(c.FilePath) == callerDir && sameDirFunc == nil {
 				sameDirFunc = c
 			}

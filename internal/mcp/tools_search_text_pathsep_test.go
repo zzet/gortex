@@ -53,6 +53,7 @@ func nestedRepoServer(t *testing.T, entries []config.RepoEntry) (*Server, *graph
 	t.Helper()
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{Repos: entries}
+	pinFixtureRepoSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

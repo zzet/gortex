@@ -490,7 +490,7 @@ func (e *projectionEntry) onDisk() bool {
 	if e.tombstone || !e.suspect.Swap(false) {
 		return true
 	}
-	raw, err := os.ReadFile(e.absPath)
+	raw, err := readRegularFile(e.absPath)
 	return err == nil && blake3.Sum256(raw) == e.rawHash
 }
 

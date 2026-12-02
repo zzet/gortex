@@ -40,6 +40,7 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/telemetry"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tokens"
 	"github.com/zzet/gortex/internal/toolref"
 )
@@ -134,6 +135,12 @@ type Server struct {
 	sharedIdentity   sharedServerIdentity
 	editAckMode      config.EditAckMode
 	editAckConfigErr error
+
+	// operatorRedactConfigSecrets / operatorReviewAllowPublic carry the
+	// operator's mcp.redact_config_secrets and review.post.allow_public.
+	operatorRedactConfigSecrets *bool
+	operatorReviewAllowPublic   bool
+
 	// editOperations covers actual source-edit handler completions across this
 	// Server's sessions/views, including handlers that outlive their caller.
 	// Native filesystem stimuli remain harness-owned, not inferred from events.
@@ -174,6 +181,13 @@ type Server struct {
 	// second call for the same path would start a duplicate full index:
 	// TrackRepoCtx's already-tracked check only sees repos that finished.
 	trackInFlight sync.Map
+	// broadGuardRoots caches, per resolved guard root, whether it is the
+	// filesystem root, a drive root or the home directory (bool); see
+	// isBroadGuardRoot.
+	broadGuardRoots sync.Map
+	// droppedGuardRoots remembers the tracked roots already logged as
+	// dropped by guardRepoRootSet, so each is logged once.
+	droppedGuardRoots sync.Map
 	// scopeWorkspace / scopeProject default-scope every query at this
 	// server instance to a single (workspace, project) tuple. Set by
 	// `gortex server --workspace <slug> [--scope-project <slug>]`.
@@ -420,6 +434,11 @@ type Server struct {
 	// mutationRouteWaitEntered observes a real pending source-mutation route
 	// after selection and before polling. Nil outside deterministic tests.
 	mutationRouteWaitEntered func(context.Context)
+	// viewRouteGatePassed runs after materializeRequestView's readiness gate
+	// passes and before MaterializeCheckout reads the route again, with the
+	// checkout id. A writer that moves the route inside that window is a race
+	// no outside caller can hold open. Nil outside deterministic tests.
+	viewRouteGatePassed func(ctx context.Context, checkoutID string)
 	// releaseDispatchSlot replaces daemon.MoveMCPDispatchToSlowLane in tests.
 	releaseDispatchSlot func(context.Context, <-chan struct{}) bool
 
@@ -439,6 +458,12 @@ type Server struct {
 	// microseconds, so without this seam the gate is untestable and could
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
+
+	// outputPreWriteHook is a fault-injection seam, nil in production. It
+	// fires in writeOutputFile between the output tool's admission check and
+	// the write, the window in which a parent directory can be swapped for a
+	// link.
+	outputPreWriteHook func(path string)
 
 	// batchTransactions holds daemon-lifetime delivery receipts for atomic
 	// batch edits. sync.Map's zero value keeps directly-constructed test and
@@ -675,6 +700,17 @@ type Server struct {
 	// shipped default, or GORTEX_TOOLS) — when true, the active
 	// instruction profile does not adjust session tool surfaces.
 	toolPolicyOperatorPinned bool
+	// toolPolicyOperatorDeny is the operator's deny list (mcp.tools.deny
+	// plus GORTEX_TOOLS -name entries). Every session policy, including one
+	// built from a client-forwarded spec, excludes these tools.
+	toolPolicyOperatorDeny map[string]bool
+	// repoToolLimits caches, per repository prefix, the tool limits that
+	// repository's own config sets for its sessions (repoToolLimitsEntry).
+	repoToolLimits sync.Map
+	// nodeFileRedactions caches, per config-leaf file, how whole-file
+	// redaction changes it (redactNodeFileContext); bounded by count.
+	nodeFileRedactions     sync.Map
+	nodeFileRedactionCount atomic.Int64
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions
@@ -818,6 +854,18 @@ type sessionState struct {
 	scopeRepoAllow   map[string]bool
 	scopeWorkspaces  map[string]bool
 	scopeCWD         string
+
+	// repoLimited caches the session policy with its repository's tool
+	// limits applied (withSessionRepoLimits), valid while the policy it was
+	// derived from and the limits are unchanged. Guarded by mu.
+	repoLimitedFrom *toolPolicy
+	repoLimits      *repoToolLimits
+	repoLimited     *toolPolicy
+
+	// createdMemories are the memory ids this session created. A session
+	// bound to no workspace may update or move only these by id. Guarded
+	// by mu.
+	createdMemories map[string]bool
 
 	// planningMode, when true, removes every editing tool from this
 	// session's tool surface and hard-blocks edit calls — a runtime
@@ -1514,6 +1562,13 @@ type MultiRepoOptions struct {
 	// ScopeIntentDefaults overrides the default-on intent scoping flag
 	// from `.gortex.yaml::scope.intent_defaults`.
 	ScopeIntentDefaults *bool
+	// RedactConfigSecrets is the operator's mcp.redact_config_secrets. Nil
+	// keeps the default (redaction on). A repository's own .gortex.yaml
+	// cannot change it.
+	RedactConfigSecrets *bool
+	// ReviewAllowPublic is the operator's review.post.allow_public. A
+	// repository's own .gortex.yaml cannot change it.
+	ReviewAllowPublic bool
 }
 
 // serverInstructions is the server-level `instructions` field returned
@@ -1814,17 +1869,25 @@ func (s *Server) liveInstructionFacts(cwd string) string {
 
 	if repos := s.trackedRepoNames(cwd); len(repos) > 0 {
 		const maxNames = 8
+		repos = append([]string(nil), repos...)
+		for i := range repos {
+			repos[i] = textsafe.InlineLabel(repos[i], 64)
+		}
 		shown, suffix := repos, ""
 		if len(repos) > maxNames {
 			shown = repos[:maxNames]
 			suffix = fmt.Sprintf(", +%d more", len(repos)-maxNames)
 		}
+		quoted := make([]string, len(shown))
+		for i, name := range shown {
+			quoted[i] = "`" + name + "`"
+		}
 		lines = append(lines, fmt.Sprintf("Tracked repositories (%d): %s%s.",
-			len(repos), strings.Join(shown, ", "), suffix))
+			len(repos), strings.Join(quoted, ", "), suffix))
 	}
 
 	if proj := s.activeProjectName(cwd); proj != "" {
-		lines = append(lines, fmt.Sprintf("Active project: %s.", proj))
+		lines = append(lines, fmt.Sprintf("Active project: %s.", textsafe.InlineLabel(proj, 64)))
 	}
 
 	if s.readinessBroadcaster != nil {
@@ -1982,6 +2045,8 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 		s.activeProject = o.ActiveProject
 		s.scopeWorkspace = o.ScopeWorkspace
 		s.scopeProject = o.ScopeProject
+		s.operatorRedactConfigSecrets = o.RedactConfigSecrets
+		s.operatorReviewAllowPublic = o.ReviewAllowPublic
 		if o.ScopeIntentDefaults != nil {
 			s.scopeIntentDefaults = *o.ScopeIntentDefaults
 		}
@@ -2034,6 +2099,9 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	toolPolicyBase := toolPolicyBaseFromOptions(opts)
 	s.toolPolicyOperatorPinned = operatorPinnedToolPolicy(toolPolicyBase)
 	s.toolPolicy = resolveToolPolicy(toolPolicyBase, logger)
+	if deny := mergeToolPolicyEnv(toolPolicyBase).Deny; len(deny) > 0 {
+		s.toolPolicyOperatorDeny = toToolSet(deny)
+	}
 	s.lazy = newLazyToolRegistry(lazyEnabledFromEnv() || s.toolPolicy.deferMode())
 	if s.toolPolicy.deferMode() {
 		s.lazy.SetEagerPredicate(s.toolPolicy.allows)
@@ -3567,8 +3635,21 @@ func (s *Server) SetEventRules(rules []config.EventRule) {
 
 // ServeStdio starts the MCP server on stdin/stdout.
 func (s *Server) ServeStdio() error {
+	return s.ServeStdioInDir("")
+}
+
+// ServeStdioInDir serves the embedded stdio transport with cwd as the
+// session's working directory (empty keeps none). The embedded server is an
+// agent session like any other MCP client: it never carries the operator
+// marker, so caller-named paths stay confined to the indexed repository.
+func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
-	return server.ServeStdio(s.mcpServer)
+	if cwd == "" {
+		return server.ServeStdio(s.mcpServer)
+	}
+	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
+		return WithSessionCWD(ctx, cwd)
+	}))
 }
 
 // MCPServer returns the underlying MCP server instance.

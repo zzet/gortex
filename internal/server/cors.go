@@ -30,8 +30,8 @@ func WithCORS(h http.Handler, opts CORSOptions) http.Handler {
 				matched = true
 			}
 			if matched {
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Gortex-Cwd, Mcp-Session-Id")
 				w.Header().Set("Access-Control-Max-Age", "86400")
 			}
 		}

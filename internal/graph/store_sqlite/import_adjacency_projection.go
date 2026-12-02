@@ -22,16 +22,26 @@ import (
 // alone — every edge of the generation, once per requested file — which on a
 // ~900k-edge repository cost ~0.2–3 s per caller file and made the
 // incremental resolver's reachability preparation take minutes.
+//
+// The hot branch is pinned the same way, for the same kind of reason: the
+// requested paths drive, each one is an edges_by_file probe, and each import
+// row's source node is a primary-key lookup on (id, view_gen). Unpinned and
+// without sqlite_stat1 rows — which is the state of a store the resolver runs
+// against straight after a cold direct-to-disk load — the planner read
+// `source.view_gen = ?` as a selective equality and drove the branch from
+// nodes_by_generation(view_gen=?), i.e. every node of the generation, with
+// json_each scanned innermost. On a 629k-node store that cost ~4 s per call
+// (3.7 ms pinned) and ~16 s per resolver page (#1746).
 const importAdjacencyProjectionSQL = `
 WITH requested(file_path) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
 SELECT e.file_path, e.to_id, 0 AS malformed
 FROM requested AS r
-JOIN edges AS e INDEXED BY edges_by_file
+CROSS JOIN edges AS e INDEXED BY edges_by_file
   ON e.file_path = r.file_path AND e.kind = ? AND e.view_gen = ?
-JOIN nodes AS source
-  ON source.id = e.from_id AND source.file_path = e.file_path AND source.view_gen = e.view_gen
+CROSS JOIN nodes AS source
+  ON source.id = e.from_id AND source.view_gen = e.view_gen AND source.file_path = e.file_path
 UNION ALL
 SELECT r.file_path, '', 1 AS malformed
 FROM requested AS r

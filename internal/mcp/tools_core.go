@@ -766,12 +766,9 @@ func (s *Server) resolveRepoFilterArgs(repo, project, ref string, useActiveProje
 		}
 		entries = repos
 	} else {
-		// ref without project — collect all repos from all projects.
-		for _, proj := range gc.Projects {
-			entries = append(entries, proj.Repos...)
-		}
-		// Also include top-level repos.
-		entries = append(entries, gc.Repos...)
+		// ref without project — collect the top-level repos and every
+		// project's repos.
+		entries = gc.AllRepoEntries()
 	}
 
 	// Apply ref filter if set.
@@ -993,11 +990,11 @@ func compactNodes(nodes []*graph.Node) string {
 		if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
 			continue
 		}
-		fmt.Fprintf(&b, "%s %s %s:%d", n.Kind, qualifiedName(n), n.FilePath, n.StartLine)
+		fmt.Fprintf(&b, "%s %s %s:%d", n.Kind, compactField(qualifiedName(n)), compactField(n.FilePath), n.StartLine)
 		// Append the enclosing owner when the node is declared inside
 		// one -- a method on a type, a field of a struct, a closure.
 		if _, ename := graph.EnclosingFromID(n.ID, n.Kind); ename != "" {
-			fmt.Fprintf(&b, " (in %s)", ename)
+			fmt.Fprintf(&b, " (in %s)", compactField(ename))
 		}
 		b.WriteByte('\n')
 	}
@@ -1102,7 +1099,7 @@ func compactSubGraph(sg *query.SubGraph) string {
 		if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
 			continue
 		}
-		fmt.Fprintf(&b, "%s %s %s:%d\n", n.Kind, qualifiedName(n), n.FilePath, n.StartLine)
+		fmt.Fprintf(&b, "%s %s %s:%d\n", n.Kind, compactField(qualifiedName(n)), compactField(n.FilePath), n.StartLine)
 	}
 	if sg.Truncated {
 		fmt.Fprintf(&b, "... truncated (%d total)\n", sg.TotalNodes)

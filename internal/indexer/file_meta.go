@@ -111,7 +111,7 @@ func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
 		return false
 	}
 
-	src, err := os.ReadFile(absPath)
+	src, err := readFileWithinRoot(idx.rootPath, absPath)
 	if err != nil {
 		return false
 	}
@@ -206,8 +206,14 @@ type reparsePendingEnrichmentBatch struct {
 	readRepair         *ReadRepairObservation
 	relationsRead      *relationsReadFrontier
 	pointRebindRefused bool
+	requestedScopeRels map[string]bool
+	requestedFullRoot  bool
 	// npmConsumerFiles are unchanged importers parked by this mutation.
-	npmConsumerFiles      []string
+	npmConsumerFiles []string
+	// renamedRequireCallers are unchanged files whose renamed/aliased
+	// JSLexicalRequire call edges were restubbed to their local name and need
+	// outgoing re-resolution plus dataflow/ref-facts refresh.
+	renamedRequireCallers []string
 	byFile                map[string]bool
 	deferResolverCatchup  bool
 	deferredAffectedFiles map[string]struct{}

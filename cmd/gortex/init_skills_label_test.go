@@ -13,6 +13,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/copilotcli"
 	"github.com/zzet/gortex/internal/agents/kimi"
 	"github.com/zzet/gortex/internal/agents/kiro"
+	"github.com/zzet/gortex/internal/agents/muse"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/agents/pi"
 	"github.com/zzet/gortex/internal/agents/vscode"
@@ -103,11 +104,11 @@ func TestDeliveryCapabilitySets(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t, []string{
-		antigravity.Name, claudecode.Name, codex.Name, copilotcli.Name, opencode.Name,
+		antigravity.Name, claudecode.Name, codex.Name, copilotcli.Name, muse.Name, opencode.Name,
 	}, skillFiles, "adapters claiming generated skill files drifted")
 
 	assert.ElementsMatch(t, []string{
-		antigravity.Name, claudecode.Name, codex.Name, copilotcli.Name, opencode.Name,
+		antigravity.Name, claudecode.Name, codex.Name, copilotcli.Name, muse.Name, opencode.Name,
 		"aider", "cline", "continue", "cursor", "gemini", "kilocode",
 		"pi", "vscode", "windsurf", "zed",
 	}, routing, "adapters claiming the communities routing block drifted")

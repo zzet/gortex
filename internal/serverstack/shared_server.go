@@ -854,11 +854,12 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	})
 
 	toolPolicyCfg := gortexmcp.ToolPolicyConfig{
-		Preset:         conf.MCP.Tools.Preset,
-		Mode:           conf.MCP.Tools.Mode,
-		Allow:          conf.MCP.Tools.Allow,
-		Deny:           conf.MCP.Tools.Deny,
-		OperatorPinned: conf.MCP.Tools.Explicit,
+		Preset:          conf.MCP.Tools.Preset,
+		Mode:            conf.MCP.Tools.Mode,
+		Allow:           conf.MCP.Tools.Allow,
+		Deny:            conf.MCP.Tools.Deny,
+		OperatorPinned:  conf.MCP.Tools.Explicit,
+		ProvenanceKnown: true,
 	}
 	scopeIntentDefaults := conf.Scope.IntentDefaults
 	multiOpts := []gortexmcp.MultiRepoOptions{{
@@ -871,6 +872,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 		ScopeProject:        cfg.ScopeProject,
 		ToolPolicy:          &toolPolicyCfg,
 		ScopeIntentDefaults: &scopeIntentDefaults,
+		RedactConfigSecrets: conf.MCP.RedactConfigSecrets,
+		ReviewAllowPublic:   conf.Review.Post.AllowPublic || (embGlobal != nil && embGlobal.Review.Post.AllowPublic),
 	}}
 
 	eng := query.NewEngine(g)

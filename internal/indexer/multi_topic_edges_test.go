@@ -67,6 +67,7 @@ func TestReconcileContractEdges_TopicEdges_KafkaPair(t *testing.T) {
 			{Path: subRoot, Name: "consumer-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -134,6 +135,7 @@ func TestReconcileContractEdges_TopicEdges_CrossBrokerIsolation(t *testing.T) {
 			{Path: subRoot, Name: "consumer-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -181,6 +183,7 @@ func TestReconcileContractEdges_TopicEdges_MultiConsumerFanout(t *testing.T) {
 			{Path: sub3, Name: "consumer-c"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -242,6 +245,7 @@ func TestReconcileContractEdges_TopicEdges_CrossWorkspaceIsolation(t *testing.T)
 			{Path: subRoot, Name: "consumer-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 

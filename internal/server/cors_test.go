@@ -62,6 +62,14 @@ func TestCORS_Preflight(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 	assert.Equal(t, "*", rec.Header().Get("Access-Control-Allow-Origin"))
 	assert.Empty(t, rec.Body.String(), "preflight should not forward to inner handler")
+	// A web front end sends its checkout and MCP session as headers, and the
+	// overlay routes use PUT and DELETE.
+	for _, header := range []string{"Content-Type", "Authorization", "X-Gortex-Cwd", "Mcp-Session-Id"} {
+		assert.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), header)
+	}
+	for _, method := range []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"} {
+		assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), method)
+	}
 }
 
 func TestCORS_DefaultDoesNotGrantAccess(t *testing.T) {

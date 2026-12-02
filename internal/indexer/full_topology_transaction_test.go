@@ -145,7 +145,7 @@ func TestIndexAllHoldsEveryLaneAndTopologyThroughPublication(t *testing.T) {
 		root := filepath.Join(t.TempDir(), name)
 		require.NoError(t, os.MkdirAll(root, 0o755))
 		writeFile(t, filepath.Join(root, "main.go"), "package sample\nfunc Existing() {}\n")
-		cm.Global().Repos = append(cm.Global().Repos, config.RepoEntry{Path: root, Name: name})
+		cm.Global().ReplaceRepos(append(cm.Global().ReposSnapshot(), config.RepoEntry{Path: root, Name: name}))
 	}
 	store := &armableBlockingAddBatchStore{Store: graph.New()}
 	mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
@@ -257,7 +257,7 @@ func TestIndexAllDeduplicatesIdenticalRepositoryEntries(t *testing.T) {
 		reg.Register(languages.NewGoExtractor())
 		cm := newTestConfigManager(t)
 		for i := 0; i < entries; i++ {
-			cm.Global().Repos = append(cm.Global().Repos, config.RepoEntry{Path: root, Name: "repo"})
+			cm.Global().ReplaceRepos(append(cm.Global().ReposSnapshot(), config.RepoEntry{Path: root, Name: "repo"}))
 		}
 		store := &countingIndexAllStore{Store: graph.New()}
 		mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())

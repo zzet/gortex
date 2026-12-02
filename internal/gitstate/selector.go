@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/zzet/gortex/internal/platform"
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // ErrRefNotAvailableLocally reports that a selector is well formed but the
@@ -311,15 +311,15 @@ func localGitExitCode(err error) int {
 
 // runLocalGit runs one plumbing command in dir and returns its stdout.
 //
-// It does not go through internal/gitcmd: that helper owns the global git
-// concurrency limiter but offers no way to set the child's environment, and
-// every child here must carry localGitEnv. Resolution is three commands per
-// selection rather than a per-file fan-out, so it is not what the limiter
-// exists to bound.
+// It does not take a slot in internal/gitcmd's global limiter: resolution is
+// three commands per selection rather than a per-file fan-out, so it is not
+// what the limiter exists to bound. It is still built by gitcmd.CommandEnv,
+// so it carries the repository-config hardening on top of localGitEnv.
 func runLocalGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = localGitEnv()
-	platform.ConfigureBackgroundCommand(cmd)
+	cmd, err := gitcmd.CommandEnv(ctx, dir, localGitEnv(), args...)
+	if err != nil {
+		return nil, err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

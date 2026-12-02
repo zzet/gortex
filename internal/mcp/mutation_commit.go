@@ -897,22 +897,55 @@ func (s *Server) commitFileMutation(
 		ops := s.batchDurability()
 		switch operation.kind {
 		case batchForwardWrite:
+			// Planning confined this path; re-check at the write so a link
+			// swapped in between cannot carry the forward write outside. A
+			// refusal here is a failed write the batch already rolls back.
+			if err := s.guardMutationWithinRepo(ctx, absPath, false); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
+			target, err := agentWriteTarget(ctx, absPath)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			writer := ops.writeFile
 			if s.batchWriteOverride != nil {
 				writer = s.batchWriteOverride
 			}
-			writer = s.observedBatchFileWriter(operation.observation, writer)
+			// The observation ledger keys on the admitted path; only the
+			// I/O itself goes to the re-checked target.
+			writer = s.observedBatchFileWriter(operation.observation, writeFileAt(target, writer))
 			return nil, s.writeAcknowledgedBatchFile(ctx, writer, absPath, data, perm)
 		case batchForwardRemove:
+			target, err := agentWriteTarget(ctx, absPath)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			remover := ops.removeFile
 			if s.batchRemoveOverride != nil {
 				remover = s.batchRemoveOverride
 			}
-			return nil, s.removeAcknowledgedBatchFile(ctx, remover, absPath)
+			return nil, s.removeAcknowledgedBatchFile(ctx, remover, target)
 		case batchRestoreWrite:
-			return nil, ops.writeFile(absPath, data, perm)
+			// Rollback must not write through a directory swapped for an
+			// outward link mid-batch either; a refused restore is reported
+			// and the path left as it is.
+			if err := s.guardMutationWithinRepo(ctx, absPath, false); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
+			target, err := agentWriteTarget(ctx, absPath)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
+			return nil, ops.writeFile(target, data, perm)
 		case batchRestoreRemove:
-			return nil, ops.removeFile(absPath)
+			if err := s.guardMutationWithinRepo(ctx, absPath, true); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
+			target, err := agentWriteTarget(ctx, absPath)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
+			return nil, ops.removeFile(target)
 		default:
 			return nil, fmt.Errorf("%w: invalid batch source operation", errMutationNotApplied)
 		}
@@ -931,6 +964,11 @@ func (s *Server) commitFileMutation(
 	}
 	if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
 		err := fmt.Errorf("%w: source path is not held for mutation", errMutationNotApplied)
+		record.markNotApplied(err)
+		return record, err
+	}
+	if err := s.guardMutationWithinRepo(ctx, absPath, remove); err != nil {
+		err = fmt.Errorf("%w: %w", errMutationNotApplied, err)
 		record.markNotApplied(err)
 		return record, err
 	}
@@ -1010,6 +1048,14 @@ func (s *Server) commitFileMutation(
 		record.markNotApplied(err)
 		return record, err
 	}
+	// Admission refused Git metadata and agent configuration for the path as
+	// it resolved then; check the resolved target again now, and write to it.
+	target, err := agentWriteTarget(ctx, absPath)
+	if err != nil {
+		err = fmt.Errorf("%w: %w", errMutationNotApplied, err)
+		record.markNotApplied(err)
+		return record, err
+	}
 	record.mu.Lock()
 	record.diskWriteStartedAt = time.Now()
 	record.mu.Unlock()
@@ -1017,12 +1063,12 @@ func (s *Server) commitFileMutation(
 	diskLap := s.beginAcknowledgementLap(ctx, editAckDiskWrite)
 	var writeErr error
 	if remove {
-		writeErr = platform.RemoveFile(absPath)
+		writeErr = platform.RemoveFile(target)
 		if errors.Is(writeErr, os.ErrNotExist) {
 			writeErr = nil
 		}
 	} else {
-		writeErr = agents.AtomicWriteFile(absPath, data, perm)
+		writeErr = agents.AtomicWriteFile(target, data, perm)
 	}
 	diskLap.finish() // actual call end, before committed-hash/receipt bookkeeping
 	if err := writeErr; err != nil {
@@ -1058,6 +1104,17 @@ func (s *Server) commitFileMutation(
 		s.publishCommittedFileProjection(ctx, record, prepared)
 	}
 	return record, nil
+}
+
+// writeFileAt returns writer redirected to target, whatever path it is
+// called with; the identity when target is empty.
+func writeFileAt(target string, writer func(string, []byte, os.FileMode) error) func(string, []byte, os.FileMode) error {
+	if target == "" {
+		return writer
+	}
+	return func(_ string, data []byte, perm os.FileMode) error {
+		return writer(target, data, perm)
+	}
 }
 
 // nativeCheckoutPrecommitRefusal is private to the guarded no-bytes branch.

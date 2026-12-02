@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 )
@@ -147,6 +148,9 @@ func newLocalizationRecoveryCompletion() localizationCompletion {
 func newLocalizationPlannedRecoveryCompletion(operation, anchor string) localizationCompletion {
 	operation = strings.TrimSpace(operation)
 	anchor = strings.TrimSpace(anchor)
+	if localizationArgTooLong(anchor) {
+		return newLocalizationAdvisoryCompletion()
+	}
 	return localizationCompletion{
 		State:             localizationStateNeedsRecovery,
 		Scope:             "localization",
@@ -212,6 +216,9 @@ func newLocalizationAdvisoryCompletion() localizationCompletion {
 }
 
 func newLocalizationExactReadCompletion(exactSymbol string, correction bool) localizationCompletion {
+	if localizationArgTooLong(exactSymbol) {
+		return newLocalizationAdvisoryCompletion()
+	}
 	instruction := fmt.Sprintf(`Call Gortex MCP read(operation:"source", target:{symbol:%q}); then respond.`, exactSymbol)
 	if correction {
 		instruction = fmt.Sprintf(`Call Gortex MCP read(operation:"source", target:{symbol:%q}); this is the only permitted corrective read; then follow the returned completion.`, exactSymbol)
@@ -2056,3 +2063,13 @@ func localizationRowIdentifierJoinsLeadTerm(name, term string, leadTerms map[str
 	}
 	return false
 }
+
+// localizationArgTooLong reports a symbol id or anchor so long that no caller
+// could be asked to repeat it: the localization is closed advisory-only rather
+// than shown an id it cannot satisfy. Ordinary ids are quoted exactly with %q,
+// which also escapes control and bidi characters.
+func localizationArgTooLong(s string) bool {
+	return utf8.RuneCountInString(s) > localizationArgMaxRunes
+}
+
+const localizationArgMaxRunes = 4096

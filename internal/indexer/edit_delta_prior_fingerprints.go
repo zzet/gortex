@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 )
@@ -96,7 +96,10 @@ func headPriorFingerprintsExcept(idx *Indexer, rootPath, sha, key string, unkept
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", "-C", rootPath, "cat-file", "blob", sha+":"+rel)
+		cmd, err := gitcmd.Command(ctx, rootPath, "cat-file", "blob", sha+":"+rel)
+		if err != nil {
+			return nil, false
+		}
 		out, err := cmd.Output()
 		return out, err == nil
 	}

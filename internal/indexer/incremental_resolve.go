@@ -419,8 +419,8 @@ func reusableResolvedEdge(e *graph.Edge) bool {
 	if graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
 		return false
 	}
-	// Lexical shadows depend on enclosing-scope declarations that reuseKey
-	// does not encode; always re-resolve them.
+	// Lexical shadows and local require() bindings depend on enclosing-scope
+	// declarations that reuseKey does not encode; always re-resolve them.
 	if e.Meta[graph.JSLexicalBindingMeta] != nil {
 		return false
 	}
@@ -440,6 +440,12 @@ func edgeReceiverType(e *graph.Edge) string {
 	// stale typed bind after an edit changes the local's builtin type.
 	if rb, ok := e.Meta["receiver_builtin"].(string); ok {
 		return rb
+	}
+	// A Python call on an object is kept off module-level functions, so its
+	// key must not share the binding a module-qualified call of the same name
+	// from the same caller resolved to.
+	if v, _ := e.Meta["py_object_receiver"].(bool); v {
+		return "py:object"
 	}
 	return ""
 }

@@ -79,6 +79,7 @@ func hookMCPHandshake(cwd string) daemon.Handshake {
 		CWD:        cwd,
 		Tools:      hookInternalToolSurface,
 		ToolsMode:  hookInternalToolMode,
+		Role:       daemon.RoleHook,
 	}
 }
 
