@@ -173,7 +173,15 @@ func (s *Store) sealedNameIndex(ctx context.Context) (*generationNameIndex, bool
 // sealedNameIndexForRead exposes failed request-owned cold reads to checked
 // symbol search. Background builds own their failures independently.
 func (s *Store) sealedNameIndexForRead(ctx context.Context) (*generationNameIndex, bool, error) {
-	seal, ok := s.sealedGeneration(s.viewGen)
+	checked := graph.IsSymbolSearchRead(ctx)
+	sealCtx := context.Background()
+	if checked {
+		sealCtx = ctx
+	}
+	seal, ok, err := s.sealedGenerationForRead(sealCtx, s.viewGen)
+	if err != nil && checked {
+		return nil, false, err
+	}
 	if !ok {
 		return nil, false, nil
 	}
@@ -190,7 +198,7 @@ func (s *Store) sealedNameIndexForRead(ctx context.Context) (*generationNameInde
 	small, err := s.generationRowsAtMost(ctx, generationNameIndexSyncRows)
 	if err != nil {
 		slot.finish(nil, false)
-		if graph.IsSymbolSearchRead(ctx) {
+		if checked {
 			return nil, false, err
 		}
 		return nil, false, nil
@@ -206,7 +214,7 @@ func (s *Store) sealedNameIndexForRead(ctx context.Context) (*generationNameInde
 	index, fits, err := s.loadGenerationNameIndex(ctx)
 	index = keptNameIndex(seal, index, fits, err)
 	slot.finish(index, err == nil && !fits)
-	if err != nil && graph.IsSymbolSearchRead(ctx) {
+	if err != nil && checked {
 		return nil, false, err
 	}
 	return index, index != nil, nil
@@ -247,8 +255,13 @@ func (s *Store) generationRowsAtMost(ctx context.Context, n int) (bool, error) {
 // sealedGeneration returns the shared seal of generation when it is a
 // published, immutable derived generation.
 func (s *Store) sealedGeneration(generation int64) (*payloadSeal, bool) {
+	seal, found, _ := s.sealedGenerationForRead(context.Background(), generation)
+	return seal, found
+}
+
+func (s *Store) sealedGenerationForRead(ctx context.Context, generation int64) (*payloadSeal, bool, error) {
 	if s.coreless() || generation <= baseViewGeneration {
-		return nil, false
+		return nil, false, nil
 	}
 	seal := s.seal
 	if seal == nil || s.viewGen != generation {
@@ -257,10 +270,10 @@ func (s *Store) sealedGeneration(generation int64) (*payloadSeal, bool) {
 	if seal != nil {
 		switch seal.state.Load() {
 		case payloadSealSealed:
-			return seal, true
+			return seal, true, nil
 		case payloadSealUnknown:
 		default:
-			return nil, false
+			return nil, false, nil
 		}
 	}
 	// Read-only probe: the write gate owns the cached verdict, so this asks
@@ -269,14 +282,14 @@ func (s *Store) sealedGeneration(generation int64) (*payloadSeal, bool) {
 	// lifecycle never grows the seal map.
 	probe := *s
 	probe.viewGen = generation
-	verdict, _, found, err := probe.catalogSealVerdict()
+	verdict, _, found, err := probe.catalogSealVerdictContext(ctx)
 	if err != nil || !found || verdict != payloadSealSealed {
-		return nil, false
+		return nil, false, err
 	}
 	if seal == nil {
 		seal = s.payloadSealFor(generation)
 	}
-	return seal, seal != nil
+	return seal, seal != nil, nil
 }
 
 // loadGenerationNameIndex reads every named row of the generation in id order.
