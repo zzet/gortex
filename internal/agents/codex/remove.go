@@ -26,8 +26,8 @@ package codex
 //
 // Merged config files are edited, never removed: the Gortex MCP stanza,
 // the direct-namespace opt-in and the Gortex lifecycle hooks come out of
-// ~/.codex/config.toml, and every other server, feature and hook in it
-// survives. The rule block comes out of ~/.codex/AGENTS.md through the
+// ~/.codex/config.toml or ~/.codex/hooks.json, and every other server, feature
+// and hook survives. The rule block comes out of ~/.codex/AGENTS.md through the
 // documented empty-body UpsertMarkedBlock path, which leaves the
 // surrounding prose exactly where it was.
 
@@ -70,7 +70,7 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 	// 1. ~/.codex/config.toml — the MCP stanza, the direct-namespace
 	// opt-in and the lifecycle hooks, in one merge so the file is
 	// rewritten once rather than three times.
-	configPath := filepath.Join(env.Home, ".codex", "config.toml")
+	hooksPath, configPath := UserHookFiles(env.Home)
 	configAction, err := agents.MergeTOML(w, configPath, func(root map[string]any, _ bool) (bool, error) {
 		changed := removeCodexMCPServer(root)
 		if removeCodexDirectToolNamespaces(root) {
@@ -82,6 +82,13 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 		return changed, nil
 	}, opts)
 	count(configAction, err, configPath)
+	if src, ok := inspectJSONHookFile(hooksPath); ok && src.Total > 0 {
+		action, err := mergeCodexJSONHooks(hooksPath, opts, removeCodexHooks)
+		if action.Reason == codexHookIndexNotice {
+			err = errors.New(action.Reason)
+		}
+		count(action, err, hooksPath)
+	}
 
 	// 2. ~/.codex/AGENTS.md — an empty body makes UpsertMarkedBlock drop
 	// the marker-fenced block in place, which is the documented removal
@@ -122,13 +129,16 @@ func GlobalArtifacts(home string) []string {
 	// in config.toml nowhere else.
 	configPath := filepath.Join(home, ".codex", "config.toml")
 	state := Inspect(home)
-	// Scoped to this file on purpose. Inspect's merged Hooks count also
-	// carries entries from hooks.json, which RemoveGlobal does not touch and
-	// Gortex never wrote — counting those here would list config.toml for a
-	// deletion that would not happen.
+	// Inspect's merged Hooks count also carries entries from hooks.json.
 	if state.ConfigPresent &&
 		(state.MCPServer || state.HookCountIn(configPath) > 0 || codexFileContains(configPath, codexGortexToolNamespace)) {
 		present = append(present, configPath)
+	}
+	if state.HookCountIn(state.HooksPath) > 0 {
+		action, err := mergeCodexJSONHooks(state.HooksPath, agents.ApplyOpts{DryRun: true}, removeCodexHooks)
+		if err == nil && action.Action == agents.ActionWouldMerge {
+			present = append(present, state.HooksPath)
+		}
 	}
 	if ins := GlobalInstructionsPath(home); codexFileContains(ins, agents.GlobalRulesStartMarker) {
 		present = append(present, ins)

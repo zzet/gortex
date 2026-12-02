@@ -117,15 +117,27 @@ func (a *Adapter) Detect(env agents.Env) (bool, error) {
 func (a *Adapter) Plan(env agents.Env) (*agents.Plan, error) {
 	p := &agents.Plan{}
 	if env.Home != "" {
+		_, configPath := UserHookFiles(env.Home)
 		keys := []string{"mcp_servers", "features.code_mode"}
+		var hookPath string
 		if env.InstallHooks {
-			keys = append(keys, "hooks")
+			var err error
+			hookPath, _, err = codexHookPath(configPath)
+			if err != nil {
+				return nil, err
+			}
+			if hookPath == configPath {
+				keys = append(keys, "hooks")
+			}
 		}
 		p.Files = append(p.Files, agents.FileAction{
-			Path:   filepath.Join(env.Home, ".codex", "config.toml"),
+			Path:   configPath,
 			Action: agents.ActionWouldMerge,
 			Keys:   keys,
 		})
+		if hookPath != "" && hookPath != configPath {
+			p.Files = append(p.Files, agents.FileAction{Path: hookPath, Action: agents.ActionWouldMerge, Keys: []string{"hooks"}})
+		}
 	}
 	if env.Mode == agents.ModeGlobal && env.InstallGlobalInstructions && env.Home != "" {
 		p.Files = append(p.Files, agents.FileAction{
@@ -204,7 +216,19 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	internalutil.Logf(env.Stderr, "[gortex init] setting up OpenAI Codex CLI integration...")
 
-	path := filepath.Join(env.Home, ".codex", "config.toml")
+	_, path := UserHookFiles(env.Home)
+	var hookPath string
+	if env.InstallHooks {
+		var warning string
+		var err error
+		hookPath, warning, err = codexHookPath(path)
+		if err != nil {
+			return res, err
+		}
+		if warning != "" {
+			res.Warnings = append(res.Warnings, warning)
+		}
+	}
 	hooksChanged := false
 	action, err := agents.MergeTOML(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
 		changed := upsertCodexMCPServer(root, opts)
@@ -216,7 +240,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			internalutil.Warnf(env.Stderr, "Codex %s does not support direct MCP namespaces; upgrade to Codex 0.%d+ to keep Gortex tools eager", detectedVersion, codexDirectToolNamespacesMinMinor)
 		}
 
-		if env.InstallHooks {
+		if hookPath == path {
 			if upsertCodexHooks(root, env, opts) {
 				changed = true
 				hooksChanged = true
@@ -228,13 +252,21 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		return res, err
 	}
 	res.Files = append(res.Files, action)
+	if hookPath != "" && hookPath != path {
+		hookAction, err := mergeCodexJSONHooks(hookPath, opts, func(root map[string]any) bool {
+			return upsertCodexHooks(root, env, opts)
+		})
+		if err != nil {
+			return res, err
+		}
+		res.Files = append(res.Files, hookAction)
+		hooksChanged = hookAction.Action != agents.ActionSkip
+		if hookAction.Reason == codexHookIndexNotice {
+			res.Warnings = append(res.Warnings, hookAction.Reason)
+		}
+	}
 	if hooksChanged {
 		res.Warnings = append(res.Warnings, codexHookTrustNotice)
-	}
-	if env.InstallHooks {
-		if notice := codexDuplicateHookFileNotice(path); notice != "" {
-			res.Warnings = append(res.Warnings, notice)
-		}
 	}
 
 	// User-level instructions → ~/.codex/AGENTS.md. This is the surface
@@ -281,32 +313,6 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 
 	res.Configured = true
 	return res, nil
-}
-
-// codexDuplicateHookFileNotice reports that the hooks.json beside configPath
-// already declares Gortex hooks, which Codex merges with the inline [hooks]
-// tables written into configPath — running each event declared in both once
-// per declaration.
-//
-// Keyed off configPath rather than the home directory because Codex merges per
-// layer: the repo-local pair merges with each other, not with the user's.
-//
-// The installer still writes its own representation: that is what it was asked
-// to do, and the hooks.json entries are the user's, not ours to edit. Saying so
-// is the part that was missing, because the only other signal is a startup
-// warning inside Codex that nobody attributes to `gortex install`.
-func codexDuplicateHookFileNotice(configPath string) string {
-	if configPath == "" {
-		return ""
-	}
-	hooksJSON := filepath.Join(filepath.Dir(configPath), "hooks.json")
-	src, ok := inspectJSONHookFile(hooksJSON)
-	if !ok || src.Total == 0 {
-		return ""
-	}
-	return fmt.Sprintf(
-		"%s already declares %d Gortex hook(s); Codex merges it with the [hooks] tables in %s, so any event declared in both runs twice — remove those events from %s",
-		hooksJSON, src.Total, filepath.Base(configPath), hooksJSON)
 }
 
 func codexHasDirectToolNamespaces(root map[string]any) bool {
@@ -779,9 +785,28 @@ func upsertStopHook(root map[string]any, env agents.Env, opts agents.ApplyOpts) 
 	return upsertCodexHookSet(root, "Stop", codexHookEntryIsGortexStop, []map[string]any{codexStopHookEntry(env)}, opts)
 }
 
-// InstallHooksOnly refreshes the Codex lifecycle hooks in configPath without
+// InstallHooksOnly refreshes the Codex lifecycle hooks for configPath without
 // touching MCP server entries, AGENTS.md, or any other Codex adapter surface.
 func InstallHooksOnly(w io.Writer, configPath string, env agents.Env, opts agents.ApplyOpts) (agents.FileAction, error) {
+	hookPath, warning, err := codexHookPath(configPath)
+	if err != nil {
+		return agents.FileAction{}, err
+	}
+	if hookPath == "" {
+		internalutil.Warnf(w, "%s", warning)
+		return agents.FileAction{Path: configPath, Action: agents.ActionSkip, Reason: warning}, nil
+	}
+	if hookPath != configPath {
+		action, err := mergeCodexJSONHooks(hookPath, opts, func(root map[string]any) bool {
+			return upsertCodexHooks(root, env, opts)
+		})
+		if action.Reason == codexHookIndexNotice {
+			internalutil.Warnf(w, "%s", action.Reason)
+		} else if err == nil && action.Action == agents.ActionMerge {
+			internalutil.Warnf(w, "%s", codexHookTrustNotice)
+		}
+		return action, err
+	}
 	action, err := agents.MergeTOML(w, configPath, func(root map[string]any, _ bool) (bool, error) {
 		return upsertCodexHooks(root, env, opts), nil
 	}, opts)
@@ -790,11 +815,6 @@ func InstallHooksOnly(w io.Writer, configPath string, env agents.Env, opts agent
 	}
 	if action.Action != agents.ActionSkip {
 		action.Keys = []string{"hooks"}
-	}
-	// `init --hooks-only` writes the same inline tables Apply does, so it can
-	// create the same silent duplicate and has to say the same thing.
-	if notice := codexDuplicateHookFileNotice(configPath); notice != "" {
-		internalutil.Warnf(w, "%s", notice)
 	}
 	return action, nil
 }
