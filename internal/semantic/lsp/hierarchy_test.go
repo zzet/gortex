@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -649,4 +650,337 @@ func TestCallSiteLines(t *testing.T) {
 			assert.Equal(t, tc.want, callSiteLines(tc.ranges))
 		})
 	}
+}
+
+// Regression (#1684): LSP 3.17 defines optional `data`, `detail`, and `tags`
+// fields on TypeHierarchyItem and CallHierarchyItem. Servers such as clangd
+// key typeHierarchy/{supertypes,subtypes} on the opaque `data` field returned
+// by prepareTypeHierarchy and return null/empty when the client drops it.
+func TestLSP_Provider_PreservesTypeHierarchyItemData(t *testing.T) {
+	t.Setenv("GORTEX_LSP_SWEEP", "full")
+	repoRoot := t.TempDir()
+	srcPath := filepath.Join(repoRoot, "types.hpp")
+	require.NoError(t, os.WriteFile(
+		srcPath,
+		[]byte("class Base {};\nclass Derived : public Base {};\n"),
+		0o644,
+	))
+	uri := pathToURI(srcPath)
+
+	const (
+		baseData    = `{"symbolID":"base-0123","id":9007199254740993}`
+		derivedData = `{"symbolID":"derived-4567","id":9007199254740995}`
+	)
+
+	type wireTypeItem struct {
+		Name           string          `json:"name"`
+		Kind           int             `json:"kind"`
+		Tags           []int           `json:"tags,omitempty"`
+		Detail         string          `json:"detail,omitempty"`
+		URI            string          `json:"uri"`
+		Range          Range           `json:"range"`
+		SelectionRange Range           `json:"selectionRange"`
+		Data           json.RawMessage `json:"data,omitempty"`
+	}
+
+	baseItem := wireTypeItem{
+		Name:           "Base",
+		Kind:           5,
+		Tags:           []int{1},
+		Detail:         "demo",
+		URI:            uri,
+		Range:          Range{Start: Position{Line: 0, Character: 0}, End: Position{Line: 0, Character: 14}},
+		SelectionRange: Range{Start: Position{Line: 0, Character: 6}, End: Position{Line: 0, Character: 10}},
+		Data:           json.RawMessage(baseData),
+	}
+	derivedItem := wireTypeItem{
+		Name:           "Derived",
+		Kind:           5,
+		Detail:         "demo",
+		URI:            uri,
+		Range:          Range{Start: Position{Line: 1, Character: 0}, End: Position{Line: 1, Character: 31}},
+		SelectionRange: Range{Start: Position{Line: 1, Character: 6}, End: Position{Line: 1, Character: 13}},
+		Data:           json.RawMessage(derivedData),
+	}
+
+	var supertypesMatched, subtypesMatched atomic.Bool
+
+	server := newFakeLSPServer()
+	server.handle("textDocument/hover", func(json.RawMessage) (any, *jsonRPCError) {
+		return nil, nil
+	})
+	server.handle("textDocument/implementation", func(json.RawMessage) (any, *jsonRPCError) {
+		return nil, nil
+	})
+	server.handle("textDocument/prepareTypeHierarchy", func(params json.RawMessage) (any, *jsonRPCError) {
+		var req TypeHierarchyPrepareParams
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, nil
+		}
+		if req.Position.Line == 0 {
+			return []wireTypeItem{baseItem}, nil
+		}
+		if req.Position.Line == 1 {
+			return []wireTypeItem{derivedItem}, nil
+		}
+		return nil, nil
+	})
+	server.handle("typeHierarchy/supertypes", func(params json.RawMessage) (any, *jsonRPCError) {
+		var req struct {
+			Item wireTypeItem `json:"item"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, nil
+		}
+		// Like clangd, refuse to resolve without the exact opaque `data`.
+		if string(req.Item.Data) == derivedData && req.Item.Detail == "demo" {
+			supertypesMatched.Store(true)
+			return []wireTypeItem{baseItem}, nil
+		}
+		return nil, nil
+	})
+	server.handle("typeHierarchy/subtypes", func(params json.RawMessage) (any, *jsonRPCError) {
+		var req struct {
+			Item wireTypeItem `json:"item"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, nil
+		}
+		if string(req.Item.Data) == baseData && req.Item.Detail == "demo" && len(req.Item.Tags) == 1 && req.Item.Tags[0] == 1 {
+			subtypesMatched.Store(true)
+			return []wireTypeItem{derivedItem}, nil
+		}
+		return []wireTypeItem{}, nil
+	})
+
+	p, cleanup := providerWithFakeServer(t, server, []string{"cpp"})
+	defer cleanup()
+
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID: "types.hpp::Base", Kind: graph.KindType, Name: "Base",
+		FilePath: "types.hpp", StartLine: 1, EndLine: 1, Language: "cpp",
+	})
+	g.AddNode(&graph.Node{
+		ID: "types.hpp::Derived", Kind: graph.KindType, Name: "Derived",
+		FilePath: "types.hpp", StartLine: 2, EndLine: 2, Language: "cpp",
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Enrich(g, repoRoot)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Enrich timed out")
+	}
+
+	assert.True(t, supertypesMatched.Load(), "typeHierarchy/supertypes must receive preserved item.data and item.detail")
+	assert.True(t, subtypesMatched.Load(), "typeHierarchy/subtypes must receive preserved item.data, item.detail, and item.tags")
+
+	var ext *graph.Edge
+	for _, e := range g.GetOutEdges("types.hpp::Derived") {
+		if e.Kind == graph.EdgeExtends && e.To == "types.hpp::Base" {
+			ext = e
+			break
+		}
+	}
+	require.NotNil(t, ext, "expected EdgeExtends Derived→Base when TypeHierarchyItem preserves data")
+}
+
+// Regression (#1684): CallHierarchyItem must preserve `data`, `detail`, and
+// `tags` across prepareCallHierarchy → outgoingCalls / incomingCalls so
+// servers keying requests on `data` (like clangd) return callers and callees.
+func TestLSP_Provider_PreservesCallHierarchyItemData(t *testing.T) {
+	t.Setenv("GORTEX_LSP_SWEEP", "full")
+	repoRoot := t.TempDir()
+	srcPath := filepath.Join(repoRoot, "calls.cpp")
+	require.NoError(t, os.WriteFile(
+		srcPath,
+		[]byte("void Target() {}\nvoid Caller() { Target(); }\n"),
+		0o644,
+	))
+	uri := pathToURI(srcPath)
+
+	const (
+		targetData = `"clangd-sym-target"`
+		callerData = `{"symbolID":"clangd-sym-caller","id":9007199254740997}`
+	)
+
+	type wireCallItem struct {
+		Name           string          `json:"name"`
+		Kind           int             `json:"kind"`
+		Tags           []int           `json:"tags,omitempty"`
+		Detail         string          `json:"detail,omitempty"`
+		URI            string          `json:"uri"`
+		Range          Range           `json:"range"`
+		SelectionRange Range           `json:"selectionRange"`
+		Data           json.RawMessage `json:"data,omitempty"`
+	}
+
+	targetItem := wireCallItem{
+		Name:           "Target",
+		Kind:           12,
+		Tags:           []int{1},
+		Detail:         "void ()",
+		URI:            uri,
+		Range:          Range{Start: Position{Line: 0, Character: 0}, End: Position{Line: 0, Character: 16}},
+		SelectionRange: Range{Start: Position{Line: 0, Character: 5}, End: Position{Line: 0, Character: 11}},
+		Data:           json.RawMessage(targetData),
+	}
+	callerItem := wireCallItem{
+		Name:           "Caller",
+		Kind:           12,
+		Detail:         "void ()",
+		URI:            uri,
+		Range:          Range{Start: Position{Line: 1, Character: 0}, End: Position{Line: 1, Character: 27}},
+		SelectionRange: Range{Start: Position{Line: 1, Character: 5}, End: Position{Line: 1, Character: 11}},
+		Data:           json.RawMessage(callerData),
+	}
+
+	var outgoingMatched, incomingMatched atomic.Bool
+
+	server := newFakeLSPServer()
+	server.handle("textDocument/hover", func(json.RawMessage) (any, *jsonRPCError) {
+		return nil, nil
+	})
+	server.handle("textDocument/prepareCallHierarchy", func(params json.RawMessage) (any, *jsonRPCError) {
+		var req CallHierarchyPrepareParams
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, nil
+		}
+		if req.Position.Line == 0 {
+			return []wireCallItem{targetItem}, nil
+		}
+		if req.Position.Line == 1 {
+			return []wireCallItem{callerItem}, nil
+		}
+		return nil, nil
+	})
+	server.handle("callHierarchy/outgoingCalls", func(params json.RawMessage) (any, *jsonRPCError) {
+		var req struct {
+			Item wireCallItem `json:"item"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, nil
+		}
+		if string(req.Item.Data) == callerData && req.Item.Detail == "void ()" {
+			outgoingMatched.Store(true)
+			return []struct {
+				To         wireCallItem `json:"to"`
+				FromRanges []Range      `json:"fromRanges"`
+			}{{
+				To:         targetItem,
+				FromRanges: []Range{{Start: Position{Line: 1, Character: 16}, End: Position{Line: 1, Character: 22}}},
+			}}, nil
+		}
+		return []any{}, nil
+	})
+	server.handle("callHierarchy/incomingCalls", func(params json.RawMessage) (any, *jsonRPCError) {
+		var req struct {
+			Item wireCallItem `json:"item"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, nil
+		}
+		if string(req.Item.Data) == targetData && req.Item.Detail == "void ()" && len(req.Item.Tags) == 1 && req.Item.Tags[0] == 1 {
+			incomingMatched.Store(true)
+			return []struct {
+				From       wireCallItem `json:"from"`
+				FromRanges []Range      `json:"fromRanges"`
+			}{{
+				From:       callerItem,
+				FromRanges: []Range{{Start: Position{Line: 1, Character: 16}, End: Position{Line: 1, Character: 22}}},
+			}}, nil
+		}
+		return []any{}, nil
+	})
+
+	p, cleanup := providerWithFakeServer(t, server, []string{"cpp"})
+	defer cleanup()
+
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID: "calls.cpp::Target", Kind: graph.KindFunction, Name: "Target",
+		FilePath: "calls.cpp", StartLine: 1, EndLine: 1, Language: "cpp",
+	})
+	g.AddNode(&graph.Node{
+		ID: "calls.cpp::Caller", Kind: graph.KindFunction, Name: "Caller",
+		FilePath: "calls.cpp", StartLine: 2, EndLine: 2, Language: "cpp",
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Enrich(g, repoRoot)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Enrich timed out")
+	}
+
+	assert.True(t, outgoingMatched.Load(), "callHierarchy/outgoingCalls must receive preserved item.data and item.detail")
+	assert.True(t, incomingMatched.Load(), "callHierarchy/incomingCalls must receive preserved item.data, item.detail, and item.tags")
+
+	var added *graph.Edge
+	for _, e := range g.GetOutEdges("calls.cpp::Caller") {
+		if e.Kind == graph.EdgeCalls && e.To == "calls.cpp::Target" {
+			added = e
+			break
+		}
+	}
+	require.NotNil(t, added, "expected EdgeCalls Caller→Target when CallHierarchyItem preserves data")
+}
+
+func TestHierarchyItem_JSONRoundTrip(t *testing.T) {
+	t.Run("preserves opaque data shapes without precision loss", func(t *testing.T) {
+		payloads := []string{
+			`{"symbolID":"abc123","id":9007199254740993}`,
+			`"opaque-string-id"`,
+			`[1,2,"three"]`,
+			`true`,
+		}
+		for _, rawData := range payloads {
+			input := `{"name":"Foo","kind":5,"tags":[1],"detail":"ns::Foo","uri":"file:///a.cpp","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"data":` + rawData + `}`
+
+			var ti TypeHierarchyItem
+			require.NoError(t, json.Unmarshal([]byte(input), &ti))
+			tiOut, err := json.Marshal(ti)
+			require.NoError(t, err)
+			assert.JSONEq(t, input, string(tiOut))
+			assert.Contains(t, string(tiOut), rawData)
+
+			var ci CallHierarchyItem
+			require.NoError(t, json.Unmarshal([]byte(input), &ci))
+			ciOut, err := json.Marshal(ci)
+			require.NoError(t, err)
+			assert.JSONEq(t, input, string(ciOut))
+			assert.Contains(t, string(ciOut), rawData)
+		}
+	})
+
+	t.Run("omits absent optional fields", func(t *testing.T) {
+		input := `{"name":"Foo","kind":5,"uri":"file:///a.cpp","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}}}`
+
+		var ti TypeHierarchyItem
+		require.NoError(t, json.Unmarshal([]byte(input), &ti))
+		tiOut, err := json.Marshal(ti)
+		require.NoError(t, err)
+		assert.NotContains(t, string(tiOut), `"data"`)
+		assert.NotContains(t, string(tiOut), `"detail"`)
+		assert.NotContains(t, string(tiOut), `"tags"`)
+
+		var ci CallHierarchyItem
+		require.NoError(t, json.Unmarshal([]byte(input), &ci))
+		ciOut, err := json.Marshal(ci)
+		require.NoError(t, err)
+		assert.NotContains(t, string(ciOut), `"data"`)
+		assert.NotContains(t, string(ciOut), `"detail"`)
+		assert.NotContains(t, string(ciOut), `"tags"`)
+	})
 }
