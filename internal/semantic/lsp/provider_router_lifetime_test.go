@@ -341,6 +341,121 @@ func TestRouterCloseJoinsDetachedEvictionAndReaperOwners(t *testing.T) {
 	}
 }
 
+func TestRouterSameKeyAcquireWaitsForIdleChildReap(t *testing.T) {
+	t.Run("replacement", func(t *testing.T) { testRouterIdleReplacement(t, false) })
+	t.Run("router close", func(t *testing.T) { testRouterIdleReplacement(t, true) })
+}
+
+func testRouterIdleReplacement(t *testing.T, closeRouter bool) {
+	t.Helper()
+	retiring, replacementStarting := make(chan struct{}), make(chan struct{})
+	watchReplacement := make(chan struct{})
+	onRetire := sync.OnceFunc(func() { close(retiring) })
+	onReplacement := sync.OnceFunc(func() { close(replacementStarting) })
+	core, _ := observer.New(zap.InfoLevel)
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		switch entry.Message {
+		case "LSP router provider close starting":
+			onRetire()
+		case "LSP router provider startup starting":
+			select {
+			case <-watchReplacement:
+				onReplacement()
+			default:
+			}
+		}
+		return nil
+	}))
+	r := NewRouter(t.TempDir(), logger)
+	t.Cleanup(func() { _ = r.Close() })
+	spec, _ := lifetimeSpec(t, "idle-replacement", helperLSPGraceful)
+	old, err := r.ForSpecWorkspace(spec, r.defaultWorkspace)
+	require.NoError(t, err)
+	oldClient := ownedLifetimeClient(t, old)
+	require.NoError(t, oldClient.Call("test/ping", nil, nil))
+
+	// Hold shutdown before the old helper can receive its shutdown frame.
+	// The retirement callback proves that the router has detached that owner.
+	oldClient.mu.Lock()
+	releaseOld := sync.OnceFunc(oldClient.mu.Unlock)
+	defer releaseOld()
+	r.idleTimeout = time.Minute
+	r.mu.Lock()
+	r.providers[providerKey{specName: spec.Name, workspace: r.defaultWorkspace}].lastUsed = time.Time{}
+	r.mu.Unlock()
+	reaped := make(chan []string, 1)
+	go func() { reaped <- r.Reap() }()
+	receiveWithin(t, retiring)
+
+	type acquisition struct {
+		provider *Provider
+		err      error
+	}
+	starts := uint64(1)
+	if !closeRouter {
+		// Retirement must not hold the admission lock or fence a different key.
+		otherRoot := t.TempDir()
+		other := make(chan acquisition, 1)
+		go func() {
+			provider, err := r.ForSpecWorkspace(spec, otherRoot)
+			other <- acquisition{provider: provider, err: err}
+		}()
+		unrelated := receiveWithin(t, other)
+		require.NoError(t, unrelated.err)
+		require.NotNil(t, unrelated.provider)
+		starts++
+	}
+	close(watchReplacement)
+	acquired := make(chan acquisition, 1)
+	go func() {
+		provider, err := r.ForSpecWorkspace(spec, r.defaultWorkspace)
+		acquired <- acquisition{provider: provider, err: err}
+	}()
+	if closeRouter {
+		require.Eventually(t, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.closeStarted != nil
+		}, 3*time.Second, time.Millisecond)
+		closed := beginLifetimeClose(t, r.BeginClose)
+		next := receiveWithin(t, acquired)
+		require.ErrorIs(t, next.err, errRouterClosed)
+		require.Nil(t, next.provider)
+		select {
+		case <-closed:
+			t.Fatal("router returned before the held child was reaped")
+		default:
+		}
+		require.Equal(t, starts, r.TimingStats().Starts)
+		releaseOld()
+		require.Len(t, receiveWithin(t, reaped), 1)
+		require.NoError(t, r.Close())
+		assertLifetimeReaped(t, oldClient)
+		return
+	}
+	require.Eventually(t, func() bool {
+		return r.TimingStats().Acquires == starts+1
+	}, 3*time.Second, time.Millisecond)
+	startedWhileHeld := false
+	select {
+	case <-replacementStarting:
+		startedWhileHeld = true
+	case <-time.After(250 * time.Millisecond):
+		// A waiting acquire has no completion event until the old child reaps.
+	}
+
+	releaseOld()
+	require.Len(t, receiveWithin(t, reaped), 1)
+	require.NoError(t, awaitOwnedClientClose(t, oldClient))
+	assertLifetimeReaped(t, oldClient)
+	next := receiveWithin(t, acquired)
+	require.NoError(t, next.err)
+	require.NotNil(t, next.provider)
+	require.NotSame(t, old, next.provider)
+	require.Equal(t, starts+1, r.TimingStats().Starts)
+	assert.False(t, startedWhileHeld, "same-key replacement started before idle child reap")
+}
+
 // awaitStartWaiters waits until n callers are parked on the in-flight start of
 // spec's default-workspace key.
 func awaitStartWaiters(t *testing.T, r *Router, spec *ServerSpec, n int) {
