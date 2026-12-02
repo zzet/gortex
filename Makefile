@@ -315,6 +315,9 @@ LINUX_CC ?= $(if $(filter arm64,$(LINUX_ARCH)),aarch64-linux-gnu-gcc,gcc)
 LINUX_CXX ?= $(if $(filter arm64,$(LINUX_ARCH)),aarch64-linux-gnu-g++,g++)
 WEB_DIST ?= ../gortex-web/out
 FORK_BUILD_DIR ?= dist/linux-$(LINUX_ARCH)
+# Keep the local CGO build serial; CI runners can set a higher limit.
+GO_BUILD_JOBS ?= 1
+GO_BUILD_PROCS ?= 2
 FORK_VERSION ?=
 FORK_LDFLAGS = -s -w $(if $(FORK_VERSION),-X main.version=$(FORK_VERSION)) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 .PHONY: fork-linux-release
@@ -329,7 +332,7 @@ fork-linux-release:
 	  trap 'exit 1' HUP INT TERM; \
 	  cp -R "$(WEB_DIST)/." "$$embed/"; \
 	  mkdir -p "$(FORK_BUILD_DIR)"; \
-	  CGO_ENABLED=1 GOOS=linux GOARCH=$(LINUX_ARCH) CC=$(LINUX_CC) CXX=$(LINUX_CXX) go build \
+	  CGO_ENABLED=1 GOOS=linux GOARCH=$(LINUX_ARCH) CC=$(LINUX_CC) CXX=$(LINUX_CXX) GOMAXPROCS=$(GO_BUILD_PROCS) go build -p "$(GO_BUILD_JOBS)" \
 	    -trimpath -tags netgo,osusergo,static_link,gortex_web \
 	    -ldflags '$(FORK_LDFLAGS) -linkmode external -extldflags "-static"' \
 	    -o "$(FORK_BUILD_DIR)/gortex" ./cmd/gortex/; \
