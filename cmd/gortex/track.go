@@ -336,6 +336,12 @@ func runTrack(cmd *cobra.Command, args []string) error {
 			emitTrackSummary(w, absPath, trackResult{viaDaemon: true, prefix: prefix, alreadyTracked: already})
 			return nil
 		}
+		var configErr *trackConfigPersistenceError
+		if errors.As(notifyErr, &configErr) {
+			// The daemon indexed the repository. Keep the entry this CLI
+			// already wrote so the daemon can use it again after restart.
+			return notifyErr
+		}
 		var collision *trackPrefixCollisionError
 		var loading *repoLoadingError
 		if errors.As(notifyErr, &collision) || errors.As(notifyErr, &loading) {
@@ -509,6 +515,10 @@ type trackPrefixCollisionError struct{ message string }
 
 func (e *trackPrefixCollisionError) Error() string { return "track rejected: " + e.message }
 
+type trackConfigPersistenceError struct{ message string }
+
+func (e *trackConfigPersistenceError) Error() string { return e.message }
+
 // removeAddedRepoEntry drops only the top-level entry this command added,
 // matched by its exact path. Other spellings of the same directory and
 // project memberships stay. The config is reloaded first so a track that
@@ -570,6 +580,9 @@ func notifyDaemonTrack(absPath, name string, deadline time.Time) error {
 		}
 		if resp.ErrorCode == daemon.ErrPrefixCollision {
 			return &trackPrefixCollisionError{message: resp.ErrorMsg}
+		}
+		if resp.ErrorCode == daemon.ErrTrackConfigPersistence {
+			return &trackConfigPersistenceError{message: resp.ErrorMsg}
 		}
 		return fmt.Errorf("track rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
