@@ -1284,7 +1284,8 @@ func (s *Server) viewForCWDLookupError(cwd string, err error) (*requestView, err
 	}
 	if errors.Is(err, indexer.ErrCheckoutMutationBusy) {
 		return nil, graphview.WrapViewError(graphview.CodeViewBuilding,
-			"automatic checkout discovery is still pending; retry this request", err)
+			"automatic checkout discovery is still pending. Continue other work natively. "+
+				"If this step still needs the graph, retry after 2s", err)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, graphview.WrapViewError(graphview.CodeCheckoutInaccessible,
