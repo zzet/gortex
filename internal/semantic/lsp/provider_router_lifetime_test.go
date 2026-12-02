@@ -456,6 +456,94 @@ func testRouterIdleReplacement(t *testing.T, closeRouter bool) {
 	assert.False(t, startedWhileHeld, "same-key replacement started before idle child reap")
 }
 
+func TestRouterIdleVictimsReleaseTheirKeysIndependently(t *testing.T) {
+	firstClose := make(chan struct{})
+	onClose := sync.OnceFunc(func() { close(firstClose) })
+	core, logs := observer.New(zap.InfoLevel)
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if entry.Message == "LSP router provider close starting" {
+			onClose()
+		}
+		return nil
+	}))
+	r := NewRouter(t.TempDir(), logger)
+	t.Cleanup(func() { _ = r.Close() })
+	spec, _ := lifetimeSpec(t, "independent-idle-victims", helperLSPGraceful)
+	type victim struct {
+		workspace string
+		provider  *Provider
+		client    *Client
+		release   func()
+	}
+	var victims [2]victim
+	for i := range victims {
+		workspace := absWorkspace(t.TempDir())
+		provider, err := r.ForSpecWorkspace(spec, workspace)
+		require.NoError(t, err)
+		client := ownedLifetimeClient(t, provider)
+		require.NoError(t, client.Call("test/ping", nil, nil))
+		client.mu.Lock()
+		release := sync.OnceFunc(client.mu.Unlock)
+		defer release()
+		victims[i] = victim{workspace: workspace, provider: provider, client: client, release: release}
+	}
+	r.idleTimeout = time.Minute
+	r.mu.Lock()
+	for _, entry := range r.providers {
+		entry.lastUsed = time.Time{}
+	}
+	r.mu.Unlock()
+	reaped := make(chan []string, 1)
+	go func() { reaped <- r.Reap() }()
+	receiveWithin(t, firstClose)
+	entries := logs.FilterMessage("LSP router provider close starting").All()
+	require.NotEmpty(t, entries)
+	// Whichever owner is visited first must remain held, regardless of map order.
+	first, second := victims[0], victims[1]
+	if entries[0].ContextMap()["workspace"] == second.workspace {
+		first, second = second, first
+	}
+	require.Equal(t, first.workspace, entries[0].ContextMap()["workspace"])
+
+	second.release()
+	second.provider.lifetimeMu.Lock()
+	secondClosed := second.provider.closeDone
+	second.provider.lifetimeMu.Unlock()
+	require.NotNil(t, secondClosed, "idle reaper must own both closures")
+	receiveWithin(t, secondClosed)
+	require.NoError(t, awaitOwnedClientClose(t, second.client))
+	assertLifetimeReaped(t, second.client)
+
+	type acquisition struct {
+		provider *Provider
+		err      error
+	}
+	acquired := make(chan acquisition, 1)
+	go func() {
+		provider, err := r.ForSpecWorkspace(spec, second.workspace)
+		acquired <- acquisition{provider: provider, err: err}
+	}()
+	var next acquisition
+	replacedWhileFirstHeld := false
+	select {
+	case next = <-acquired:
+		replacedWhileFirstHeld = true
+	case <-time.After(time.Second):
+		// Release the first child before failing so the reaper stays joined.
+	}
+	first.release()
+	require.Len(t, receiveWithin(t, reaped), 2)
+	require.NoError(t, awaitOwnedClientClose(t, first.client))
+	assertLifetimeReaped(t, first.client)
+	if !replacedWhileFirstHeld {
+		next = receiveWithin(t, acquired)
+	}
+	require.NoError(t, next.err)
+	require.NotNil(t, next.provider)
+	require.NotSame(t, second.provider, next.provider)
+	assert.True(t, replacedWhileFirstHeld, "reaped idle key waited for an unrelated idle child to close")
+}
+
 // awaitStartWaiters waits until n callers are parked on the in-flight start of
 // spec's default-workspace key.
 func awaitStartWaiters(t *testing.T, r *Router, spec *ServerSpec, n int) {

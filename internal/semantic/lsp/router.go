@@ -1010,10 +1010,14 @@ func (r *Router) Reap() []string {
 	for _, v := range victims {
 		v.provider.BeginClose()
 	}
+	// Join each detached owner independently so its key can be reused as
+	// soon as that provider closes, even if another child is still draining.
+	var closing sync.WaitGroup
 	for _, v := range victims {
 		names = append(names, formatProviderKey(v.spec, v.workspace))
-		r.finishClose(v)
+		closing.Go(func() { r.finishClose(v) })
 	}
+	closing.Wait()
 	if len(names) > 0 {
 		r.logger.Info("LSP router reaped idle providers", zap.Strings("names", names))
 	}
