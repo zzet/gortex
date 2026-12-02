@@ -465,3 +465,232 @@ func TestMultiFileBatch_ReparsedForwarderReachesUntouchedConsumer(t *testing.T) 
 		}
 	}
 }
+
+// The scoped JS/TS reuse restores exact binds with their binding evidence,
+// reuses same-file function calls, and never lets a bare call take the
+// target of a same-named member or framework-routed call.
+func TestExactBindingReuse_CaptureAndApplyScopes(t *testing.T) {
+	const file = "src/consumer.ts"
+	caller := &graph.Node{ID: file + "::run", Name: "run", Kind: graph.KindFunction, FilePath: file}
+	nodesByID := map[string]*graph.Node{
+		"src/lib.ts::alpha":       {ID: "src/lib.ts::alpha", Name: "alpha", Kind: graph.KindFunction, FilePath: "src/lib.ts"},
+		"src/lib.ts::orig":        {ID: "src/lib.ts::orig", Name: "orig", Kind: graph.KindFunction, FilePath: "src/lib.ts"},
+		"src/lib.ts::semantic":    {ID: "src/lib.ts::semantic", Name: "semantic", Kind: graph.KindFunction, FilePath: "src/lib.ts"},
+		"src/other.ts::foo":       {ID: "src/other.ts::foo", Name: "foo", Kind: graph.KindMethod, FilePath: "src/other.ts"},
+		"src/store.ts::login":     {ID: "src/store.ts::login", Name: "login", Kind: graph.KindMethod, FilePath: "src/store.ts"},
+		file + "::Example":        {ID: file + "::Example", Name: "Example", Kind: graph.KindFunction, FilePath: file},
+		file + "::dynHelper":      {ID: file + "::dynHelper", Name: "dynHelper", Kind: graph.KindVariable, FilePath: file},
+		"src/auth.ts::loginOther": {ID: "src/auth.ts::loginOther", Name: "login", Kind: graph.KindFunction, FilePath: "src/auth.ts"},
+	}
+	exact := func(local, to, module, res string) *graph.Edge {
+		meta := map[string]any{graph.JSBindingNameMeta: local, graph.JSBindingModuleMeta: module}
+		if res != "" {
+			meta["resolution"] = res
+		}
+		return &graph.Edge{From: caller.ID, To: to, Kind: graph.EdgeCalls, FilePath: file, Origin: graph.OriginASTResolved, Confidence: 0.9, Meta: meta}
+	}
+	prior := []*graph.Edge{
+		exact("alpha", "src/lib.ts::alpha", "src/lib", "import_binding"),
+		exact("aliased", "src/lib.ts::orig", "src/lib", "import_binding"),
+		exact("semantic", "src/lib.ts::semantic", "src/lib", ""),
+		// A pending import call and a resolved member call of the same name.
+		{From: caller.ID, To: "unresolved::foo", Kind: graph.EdgeCalls, FilePath: file,
+			Meta: map[string]any{graph.JSBindingNameMeta: "foo", graph.JSPendingBindingMeta: graph.JSPendingImport}},
+		{From: caller.ID, To: "src/other.ts::foo", Kind: graph.EdgeCalls, FilePath: file, Origin: graph.OriginASTResolved},
+		// A store-factory call keeps its binding name but not its binding.
+		{From: caller.ID, To: "src/store.ts::login", Kind: graph.EdgeCalls, FilePath: file,
+			Meta: map[string]any{graph.JSBindingNameMeta: "login", "via": "store-factory"}},
+		{From: caller.ID, To: file + "::Example", Kind: graph.EdgeCalls, FilePath: file, Origin: graph.OriginASTResolved, Confidence: 0.9,
+			Meta: map[string]any{graph.JSAmbientShadowMeta: graph.JSShadowModule}},
+		{From: caller.ID, To: file + "::dynHelper", Kind: graph.EdgeCalls, FilePath: file,
+			Meta: map[string]any{graph.JSAmbientShadowMeta: graph.JSShadowModule, "resolution": "value_callee"}},
+	}
+	reuse, _ := captureIncrementalStateFromView([]*graph.Node{caller}, map[string][]*graph.Edge{caller.ID: prior}, nodesByID)
+
+	fresh := func(name string, meta map[string]any) *graph.Edge {
+		return &graph.Edge{From: caller.ID, To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: file, Meta: meta}
+	}
+	edges := map[string]*graph.Edge{
+		"alpha":     fresh("alpha", nil),
+		"aliased":   fresh("aliased", nil),
+		"semantic":  fresh("semantic", nil),
+		"foo":       fresh("foo", nil),
+		"x.foo":     fresh("*.foo", nil),
+		"login":     fresh("login", nil),
+		"Example":   fresh("Example", map[string]any{graph.JSAmbientShadowMeta: graph.JSShadowModule}),
+		"dynHelper": fresh("dynHelper", map[string]any{graph.JSAmbientShadowMeta: graph.JSShadowModule}),
+	}
+	list := make([]*graph.Edge, 0, len(edges))
+	for _, e := range edges {
+		list = append(list, e)
+	}
+	existing := make(map[string]struct{}, len(nodesByID))
+	for id := range nodesByID {
+		existing[id] = struct{}{}
+	}
+	applyResolvedOutEdgesFromView(list, reuse, existing)
+
+	for local, to := range map[string]string{"alpha": "src/lib.ts::alpha", "aliased": "src/lib.ts::orig", "semantic": "src/lib.ts::semantic"} {
+		e := edges[local]
+		require.Equal(t, to, e.To, local)
+		require.Equal(t, local, e.Meta[graph.JSBindingNameMeta], local)
+		require.Equal(t, "src/lib", e.Meta[graph.JSBindingModuleMeta], local)
+	}
+	require.Equal(t, "import_binding", edges["alpha"].Meta["resolution"])
+	require.Nil(t, edges["semantic"].Meta["resolution"], "a semantic rebind keeps no resolver tag")
+	require.Equal(t, "unresolved::foo", edges["foo"].To, "a pending import call never takes the member call's target")
+	require.Equal(t, "src/other.ts::foo", edges["x.foo"].To, "the member call keeps its own reuse")
+	require.Equal(t, "unresolved::login", edges["login"].To, "a bare call never takes a store-factory target")
+	require.Equal(t, file+"::Example", edges["Example"].To, "a same-file function call is reused")
+	require.Equal(t, graph.JSShadowModule, edges["Example"].Meta[graph.JSAmbientShadowMeta])
+	require.Equal(t, "unresolved::dynHelper", edges["dynHelper"].To, "a value callee keeps the resolver's value_callee pass")
+
+	// Builtin pruning poisons a scoped key instead of exposing the plain key.
+	scoped := map[reuseKey]*reuseVal{
+		{from: caller.ID, kind: graph.EdgeCalls, name: "len", jsScope: jsScopeExact}: {to: "builtin::len"},
+		{from: caller.ID, kind: graph.EdgeCalls, name: "len"}:                        {to: "builtin::len"},
+	}
+	pruneBuiltinReuse(scoped)
+	v, ok := scoped[reuseKey{from: caller.ID, kind: graph.EdgeCalls, name: "len", jsScope: jsScopeExact}]
+	require.True(t, ok)
+	require.Nil(t, v)
+	_, ok = scoped[reuseKey{from: caller.ID, kind: graph.EdgeCalls, name: "len"}]
+	require.False(t, ok)
+}
+
+// Saves of the calling file reuse exact and same-file binds only while the
+// declarations and imports they depend on are unchanged. Each step must
+// match a cold index, on the batch and the single-file paths.
+func TestExactBindingReuse_ScopeChangesRebind(t *testing.T) {
+	const lib = "export function alpha(){}\nexport function orig(){}\nexport function bar(){}\n"
+	const other = "export class Other { alpha(){} bar(){} }\n"
+	for _, tc := range []struct {
+		name, initial string
+		steps         []string
+	}{
+		{
+			name:    "unrelated edit then local shadow",
+			initial: "import { alpha, orig as aliased } from './lib'\nexport function Example(){}\nexport function run(){ alpha(); aliased(); Example() }\nexport function other(){ return 1 }\n",
+			steps: []string{
+				"import { alpha, orig as aliased } from './lib'\nexport function Example(){}\nexport function run(){ alpha(); aliased(); Example() }\nexport function other(){ return 2 }\n",
+				"import { alpha, orig as aliased } from './lib'\nexport function Example(){}\nexport function run(){ alpha(); aliased(); Example() }\nexport function other(){ return 2 }\nfunction alpha(){}\n",
+			},
+		},
+		{
+			name:    "same-file kind swap",
+			initial: "export function run(){ return Example() }\nexport function Example(){}\n",
+			steps:   []string{"export function run(){ return Example() }\nexport type Example = number\n"},
+		},
+		{
+			name:    "import repointed",
+			initial: "import { alpha } from './lib'\nexport function run(){ return alpha() }\n",
+			steps:   []string{"import { orig as alpha } from './lib'\nexport function run(){ return alpha() }\n"},
+		},
+		{
+			name:    "bare call added beside member call",
+			initial: "import { bar } from './lib'\nimport { Other } from './other'\nexport function run(x: any){ x.bar() }\n",
+			steps:   []string{"import { bar } from './lib'\nimport { Other } from './other'\nexport function run(x: any){ x.bar(); bar() }\n"},
+		},
+	} {
+		for _, path := range []string{"batch", "indexFile"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				root := t.TempDir()
+				writeFileMk(t, filepath.Join(root, "lib.ts"), lib)
+				writeFileMk(t, filepath.Join(root, "other.ts"), other)
+				consumer := filepath.Join(root, "consumer.ts")
+				writeFileMk(t, consumer, tc.initial)
+				idx, _ := newSQLiteIndexer(t)
+				_, err := idx.Index(root)
+				require.NoError(t, err)
+				for i, content := range tc.steps {
+					advanceMtimeWrite(t, consumer, content)
+					if path == "batch" {
+						_, err = idx.incrementalPointWatcherPath(root, consumer)
+					} else {
+						// The single-file replacement path the batch falls back to.
+						err = idx.indexFile(consumer, true, nil)
+					}
+					require.NoError(t, err)
+					cold, _ := newSQLiteIndexer(t)
+					_, err = cold.Index(root)
+					require.NoError(t, err)
+					require.ElementsMatch(t, callTargetsOf(t, cold.Graph(), "consumer.ts", "run"), callTargetsOf(t, idx.Graph(), "consumer.ts", "run"), "step %d", i+1)
+				}
+			})
+		}
+	}
+}
+
+// callTargetsOf lists fn's call targets with their binding evidence.
+func callTargetsOf(t *testing.T, g graph.Store, file, fn string) []string {
+	t.Helper()
+	var out []string
+	for _, e := range g.GetOutEdges(fnNodeID(t, g, file, fn)) {
+		if e.Kind != graph.EdgeCalls {
+			continue
+		}
+		out = append(out, e.To+"|"+stringMeta(e.Meta, graph.JSBindingNameMeta)+"|"+stringMeta(e.Meta, graph.JSBindingModuleMeta)+"|"+stringMeta(e.Meta, "resolution"))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// A consumer edited in the same batch as a provider whose exports change
+// must not reuse an exact bind that export change undid.
+func TestMultiFileBatch_EditedConsumerAndExportChange(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		edits map[string]string
+	}{
+		{
+			name: "unexport behind a reparsed barrel",
+			files: map[string]string{
+				"impl.ts":     "export function foo(){}\n",
+				"mid.ts":      "export * from './impl'\nfunction helper(){ return 1 }\n",
+				"consumer.ts": "import { foo } from './mid'\nexport function run(){ return foo() }\nexport function tail(){ return 1 }\n",
+			},
+			edits: map[string]string{
+				"impl.ts":     "function foo(){}\n",
+				"mid.ts":      "export * from './impl'\nfunction helper(){ return 2 }\n",
+				"consumer.ts": "import { foo } from './mid'\nexport function run(){ return foo() }\nexport function tail(){ return 2 }\n",
+			},
+		},
+		{
+			name: "aliased barrel repoint beside a member call",
+			files: map[string]string{
+				"impl.ts":     "export function alpha(){}\nexport function beta(){}\n",
+				"barrel.ts":   "export { alpha as target } from './impl'\n",
+				"other.ts":    "export class O { alpha(){} }\n",
+				"consumer.ts": "import { target as alpha } from './barrel'\nexport function run(obj: any){ obj.alpha(); alpha(); }\nexport function tail(){ return 1 }\n",
+			},
+			edits: map[string]string{
+				"barrel.ts":   "export { beta as target } from './impl'\n",
+				"consumer.ts": "import { target as alpha } from './barrel'\nexport function run(obj: any){ obj.alpha(); alpha(); }\nexport function tail(){ return 2 }\n",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for name, content := range tc.files {
+				writeFileMk(t, filepath.Join(root, name), content)
+			}
+			idx, _ := newSQLiteIndexer(t)
+			_, err := idx.Index(root)
+			require.NoError(t, err)
+			var paths []string
+			for name, content := range tc.edits {
+				p := filepath.Join(root, name)
+				advanceMtimeWrite(t, p, content)
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			_, err = idx.IncrementalReindexPaths(root, paths)
+			require.NoError(t, err)
+			cold, _ := newSQLiteIndexer(t)
+			_, err = cold.Index(root)
+			require.NoError(t, err)
+			require.ElementsMatch(t, callTargetsOf(t, cold.Graph(), "consumer.ts", "run"), callTargetsOf(t, idx.Graph(), "consumer.ts", "run"))
+		})
+	}
+}

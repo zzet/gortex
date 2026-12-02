@@ -822,6 +822,7 @@ func (idx *Indexer) commitIncrementalStages(
 		idx.finishApplyLaps(len(stages), in, out)
 	}()
 
+	nuxtCheck := idx.nuxtBindingChecker()
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID,
@@ -857,22 +858,27 @@ func (idx *Indexer) commitIncrementalStages(
 		} else {
 			stripReuseSemanticMeta(stage.reuse)
 		}
+		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
 	}
 
 	// A metadata-only edge refresh cannot safely race a sibling structural
 	// replacement whose target it references. Promote that source to the same
 	// structural batch; repeat to close transitive dependencies.
-	for changed := true; changed; {
-		changed = false
-		evicted := structuralPriorIDs(stages)
-		for _, stage := range stages {
-			if !stage.metadataOnly || metadataStageIndependent(stage, view.outByNode, evicted, view.inByNode) {
-				continue
+	closeMetadataDependencies := func() {
+		for changed := true; changed; {
+			changed = false
+			evicted := structuralPriorIDs(stages)
+			for _, stage := range stages {
+				if !stage.metadataOnly || metadataStageIndependent(stage, view.outByNode, evicted, view.inByNode) {
+					continue
+				}
+				stage.metadataOnly = false
+				changed = true
 			}
-			stage.metadataOnly = false
-			changed = true
 		}
 	}
+	closeMetadataDependencies()
+	idx.guardJSExportChangesInBatch(stages, closeMetadataDependencies)
 
 	freshIDs := make(map[string]struct{})
 	structuralPrior := structuralPriorIDs(stages)
@@ -1077,6 +1083,55 @@ func metadataStageIndependent(
 	return true
 }
 
+// guardJSExportChangesInBatch handles the siblings of a JS/TS stage whose
+// exports change in the same batch. Its export delta re-keys dependents'
+// call edges (parkModuleDependents) before the metadata commit runs, so a
+// line-shifted JS/TS metadata-only stage is promoted to the structural path
+// rather than having its shifted edge re-keyed at the old line. And another
+// JS/TS stage's exact-bound reuse may name an implementation that export
+// change just unbound, so it is poisoned (never deleted: the lookup must
+// stop at it instead of falling through to the plain key). Single-file
+// saves are untouched.
+func (idx *Indexer) guardJSExportChangesInBatch(stages []*incrementalBatchStage, closeMetadataDependencies func()) {
+	if len(stages) < 2 {
+		return
+	}
+	var exportChanged map[*incrementalBatchStage]bool
+	for _, stage := range stages {
+		if stage.metadataOnly || !closureJSTSPath(stage.graphPath) || stage.jsModuleExportDelta().empty() {
+			continue
+		}
+		if exportChanged == nil {
+			exportChanged = make(map[*incrementalBatchStage]bool)
+		}
+		exportChanged[stage] = true
+	}
+	if len(exportChanged) == 0 {
+		return
+	}
+	promoted := false
+	for _, stage := range stages {
+		if stage.metadataOnly && closureJSTSPath(stage.graphPath) &&
+			!(stage.priorRawEdgesCompleted && unchangedRawEdgesAndSpans(stage.priorNodes, stage.result.Nodes)) {
+			stage.metadataOnly = false
+			promoted = true
+		}
+	}
+	if promoted {
+		closeMetadataDependencies()
+	}
+	for _, stage := range stages {
+		if !closureJSTSPath(stage.graphPath) || (len(exportChanged) == 1 && exportChanged[stage]) {
+			continue
+		}
+		for k := range stage.reuse {
+			if k.jsScope == jsScopeExact {
+				stage.reuse[k] = nil
+			}
+		}
+	}
+}
+
 func captureIncrementalStateFromView(
 	nodes []*graph.Node,
 	outByNode map[string][]*graph.Edge,
@@ -1095,6 +1150,7 @@ func captureIncrementalStateFromView(
 			if graph.IsUnresolvedTarget(edge.To) {
 				prior := *edge
 				priorPending = append(priorPending, &prior)
+				poisonUnresolvedJSReuseEdge(reuse, edge)
 				continue
 			}
 			if !reuseKeyClaimant(edge) {
@@ -1104,22 +1160,9 @@ func captureIncrementalStateFromView(
 			if target == nil || target.Name == "" {
 				continue
 			}
-			key := reuseKey{from: edge.From, kind: edge.Kind, recv: edgeReceiverType(edge), name: target.Name}
-			if !reusableResolvedEdge(edge) {
-				reuse[key] = nil // a bound call shares the key -> never reuse
-				continue
-			}
-			if current, seen := reuse[key]; seen {
-				if current != nil && current.to != edge.To {
-					reuse[key] = nil
-				}
-				continue
-			}
-			reuse[key] = &reuseVal{
-				to: edge.To, confidence: edge.Confidence,
-				confLabel: edge.ConfidenceLabel, origin: edge.Origin, tier: edge.Tier,
-				resolution: reuseResolutionTag(edge), semanticMeta: reuseSemanticMeta(edge),
-			}
+			// The batch prunes or strips confirmation provenance per stage
+			// (pruneBuiltinReuse / stripReuseSemanticMeta).
+			recordReuseEdge(reuse, edge, target, true)
 		}
 	}
 	return reuse, priorPending
@@ -1136,16 +1179,7 @@ func applyResolvedOutEdgesFromView(
 	reused := 0
 	var retargeted []graph.EdgeReindex
 	for _, edge := range edges {
-		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || edge.Meta[graph.JSLexicalBindingMeta] != nil || edge.Meta[graph.JSAmbientShadowMeta] != nil {
-			continue
-		}
-		name := reuseIdentifier(graph.UnresolvedName(edge.To))
-		if name == "" {
-			continue
-		}
-		value := reuse[reuseKey{
-			from: edge.From, kind: edge.Kind, recv: edgeReceiverType(edge), name: name,
-		}]
+		value := lookupReuseVal(reuse, edge)
 		if value == nil {
 			continue
 		}
@@ -1153,13 +1187,7 @@ func applyResolvedOutEdgesFromView(
 			continue
 		}
 		oldTo := edge.To
-		edge.To = value.to
-		edge.Confidence = value.confidence
-		edge.ConfidenceLabel = value.confLabel
-		edge.Origin = value.origin
-		edge.Tier = value.tier
-		applyReuseResolutionTag(edge, value.resolution)
-		applyReuseSemanticMeta(edge, value.semanticMeta)
+		applyReuseVal(edge, value)
 		retargeted = append(retargeted, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
 		reused++
 	}
@@ -1264,7 +1292,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	if deferResolverCatchup && idx.resolver.EvidenceScoping() {
 		// Read before the eviction below: the prior bindings and their
 		// targets are part of what it deletes.
-		markerBatch.recordDeferredPriorBindings(stagePriorBindings(idx.graph, stages, view))
+		markerBatch.recordDeferredPriorBindings(stagePriorBindings(idx.graph, stages, view, idx.nuxtBindingChecker()))
 	}
 	idx.applyLap("prior_bindings")
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithCallers(idx.graph, stages, view, markerBatch)

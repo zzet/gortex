@@ -238,6 +238,20 @@ func specifierNames(sp *sitter.Node, src []byte) (name, local string) {
 }
 
 // Resolve never applies app imports to Nitro server files or generated files.
+// HasBindings reports whether any generated list in the collection binds a
+// name. A nil or empty collection auto-imports nothing.
+func (c *Collection) HasBindings() bool {
+	if c == nil {
+		return false
+	}
+	for _, scope := range c.scopes {
+		if len(scope.Bindings) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Collection) Resolve(callerFile, name string) Binding {
 	if c == nil {
 		return Binding{}

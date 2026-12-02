@@ -42,7 +42,13 @@ var priorBindingKinds = map[graph.EdgeKind]struct{}{
 
 // stagePriorBindings is the carry for one structural batch, read from the
 // prior view before the batch evicts it.
-func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view incrementalPriorView) map[string]resolver.PriorBinding {
+//
+// An exact JS/TS bind (through an import or a Nuxt auto-import) is never
+// carried: its binding follows the provider module's exports, which another
+// stage of the batch may change. hasNuxtBinding, nil on a repository known
+// to have no Nuxt auto-imports, keeps a fresh bare call the generated list
+// binds from taking a same-line member call's prior target.
+func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view incrementalPriorView, hasNuxtBinding func(caller, name string) bool) map[string]resolver.PriorBinding {
 	if len(stages) == 0 {
 		return nil
 	}
@@ -97,6 +103,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 			}
 		}
 		prior := make(map[refKey][]priorRef)
+		var exactPoisoned map[refKey]bool
 		var targetIDs []string
 		for _, node := range stage.priorNodes {
 			if node == nil || node.ID == "" {
@@ -126,6 +133,15 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				key := refKey{from: node.ID, kind: edge.Kind, rel: edge.Line - node.StartLine}
+				if edge.Meta[graph.JSBindingNameMeta] != nil || edge.Meta[graph.JSBindingModuleMeta] != nil {
+					// Remember the site: a bare call there must not take a
+					// same-line member call's binding instead.
+					if exactPoisoned == nil {
+						exactPoisoned = make(map[refKey]bool)
+					}
+					exactPoisoned[key] = true
+					continue
+				}
 				prior[key] = append(prior[key], priorRef{edge: edge, target: edge.To})
 				targetIDs = append(targetIDs, edge.To)
 			}
@@ -134,6 +150,21 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 			continue
 		}
 		targets := g.GetNodesByIDs(targetIDs)
+		var importedLocals map[string]struct{}
+		jsStage := closureJSTSPath(stage.graphPath)
+		if jsStage {
+			for _, edge := range stage.result.Edges {
+				if edge == nil || edge.Kind != graph.EdgeImports {
+					continue
+				}
+				for local := range graph.JSBindingPairs(stringMeta(edge.Meta, graph.ImportBindingsMeta)) {
+					if importedLocals == nil {
+						importedLocals = make(map[string]struct{})
+					}
+					importedLocals[local] = struct{}{}
+				}
+			}
+		}
 		for _, edge := range stage.result.Edges {
 			if edge == nil || !graph.IsUnresolvedTarget(edge.To) || edge.Meta[graph.JSLexicalBindingMeta] != nil || edge.Meta[graph.JSAmbientShadowMeta] != nil {
 				continue
@@ -151,6 +182,16 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 			}
 			if _, changed := changedNames[name]; changed {
 				continue
+			}
+			rk := refKey{from: edge.From, kind: edge.Kind, rel: edge.Line - from.StartLine}
+			if jsStage && edge.Kind == graph.EdgeCalls && edgeReceiverType(edge) == "" &&
+				(edge.Meta == nil || edge.Meta["via"] == nil) && !strings.Contains(graph.UnresolvedName(edge.To), ".") {
+				// A bare call the resolver binds through an import or the
+				// generated list: never a member call's prior target.
+				if _, imported := importedLocals[name]; imported || exactPoisoned[rk] ||
+					(hasNuxtBinding != nil && hasNuxtBinding(stage.graphPath, name)) {
+					continue
+				}
 			}
 			var chosen *priorRef
 			ambiguous := false
@@ -258,10 +299,17 @@ func resolutionMetaAdded(prior, fresh map[string]any) map[string]any {
 // attribution, which also reconciles the dataflow rows keyed from the call's
 // placeholder; a reused builtin binding skips that and leaves a value_flow a
 // whole index does not hold. Those references are resolved in full.
+//
+// A scoped JS/TS key is poisoned, never deleted: an absent scoped key lets
+// the lookup fall through to the plain key a same-named member call shares.
 func pruneBuiltinReuse(reuse map[reuseKey]*reuseVal) {
 	for key, val := range reuse {
 		if val != nil && graph.IsBuiltinStub(val.to) {
-			delete(reuse, key)
+			if key.jsScope != jsScopeNone {
+				reuse[key] = nil
+			} else {
+				delete(reuse, key)
+			}
 		}
 	}
 }

@@ -683,6 +683,38 @@ func (idx *Indexer) resolveNuxtAutoImport(caller, name string) (string, string) 
 	return resolveNuxtBinding(idx.lookupResolutionInputs().nuxt, idx.repoPrefix, caller, name)
 }
 
+// nuxtBindingChecker returns a predicate for "the caller's spelling is a
+// Nuxt auto-import", or nil when the repository is known to have none. An
+// unknown resolution state (no active or applied inputs) is treated as
+// possibly Nuxt.
+func (idx *Indexer) nuxtBindingChecker() func(caller, name string) bool {
+	if idx == nil {
+		return nil
+	}
+	viaLookup := func(caller, name string) bool {
+		target, _ := idx.resolveNuxtAutoImport(caller, name)
+		return target != ""
+	}
+	if idx.contentSrc.Load() != nil {
+		return viaLookup
+	}
+	in := idx.activeResolution.Load()
+	if in == nil {
+		in = idx.appliedResolution.Load()
+	}
+	if in == nil {
+		return viaLookup
+	}
+	if !in.nuxt.HasBindings() {
+		return nil
+	}
+	coll, prefix := in.nuxt, idx.repoPrefix
+	return func(caller, name string) bool {
+		target, _ := resolveNuxtBinding(coll, prefix, caller, name)
+		return target != ""
+	}
+}
+
 func (mi *MultiIndexer) nuxtAutoImportResolver() resolver.NuxtAutoImportResolver {
 	return func(caller, name string) (string, string) {
 		in, prefix, _ := mi.resolutionInputsForFile(caller)
@@ -702,4 +734,106 @@ func (idx *Indexer) rebindParkedCalls(files []string, batch *reparsePendingEnric
 		return
 	}
 	batch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(files))
+}
+
+// jsNodeSig is what the resolver's same-file pick reads of a declaration.
+type jsNodeSig struct {
+	kind     graph.NodeKind
+	reexport bool
+}
+
+func jsDeclarationsByName(nodes []*graph.Node) map[string]map[string]jsNodeSig {
+	out := make(map[string]map[string]jsNodeSig)
+	for _, n := range nodes {
+		if n == nil || n.Kind == graph.KindFile || n.Name == "" {
+			continue
+		}
+		byID := out[n.Name]
+		if byID == nil {
+			byID = make(map[string]jsNodeSig, 1)
+			out[n.Name] = byID
+		}
+		byID[n.ID] = jsNodeSig{kind: n.Kind, reexport: graph.IsReExportNode(n)}
+	}
+	return out
+}
+
+func sameJSDeclarations(a, b map[string]jsNodeSig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, sig := range a {
+		if other, ok := b[id]; !ok || other != sig {
+			return false
+		}
+	}
+	return true
+}
+
+// pruneJSReuseForStage drops the scoped JS/TS reuse the reparse invalidated.
+// A scoped key is reusable only while every declaration of its name in the
+// file keeps its ID, kind and re-export shape: a new local, a kind swap or a
+// removed declaration changes what the resolver's scope and same-file tiers
+// pick. A plain key of a name the file now imports, or that Nuxt
+// auto-imports, gets a poisoned exact key, so a new bare call of that name
+// never falls through to a same-named member call's target.
+//
+// Repointing an import statement is not detected here (import nodes are
+// named after the specifier); the callers drop the whole reuse first when
+// the import fingerprint changed (resolutionStale, changedImports).
+func pruneJSReuseForStage(graphPath string, reuse map[reuseKey]*reuseVal, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge, hasNuxtBinding func(caller, name string) bool) {
+	if len(reuse) == 0 || !closureJSTSPath(graphPath) {
+		return
+	}
+	priorByName := jsDeclarationsByName(priorNodes)
+	freshByName := jsDeclarationsByName(freshNodes)
+	freshByID := make(map[string]*graph.Node, len(freshNodes))
+	for _, n := range freshNodes {
+		if n != nil && n.ID != "" {
+			freshByID[n.ID] = n
+		}
+	}
+	var importedLocals map[string]struct{}
+	for _, e := range freshEdges {
+		if e == nil || e.Kind != graph.EdgeImports {
+			continue
+		}
+		for local := range graph.JSBindingPairs(stringMeta(e.Meta, graph.ImportBindingsMeta)) {
+			if importedLocals == nil {
+				importedLocals = make(map[string]struct{})
+			}
+			importedLocals[local] = struct{}{}
+		}
+	}
+	var poisonExact []reuseKey
+	for k, v := range reuse {
+		switch k.jsScope {
+		case jsScopeExact:
+			if !sameJSDeclarations(priorByName[k.name], freshByName[k.name]) {
+				reuse[k] = nil
+			}
+		case jsScopeModuleShadow:
+			if v == nil {
+				continue
+			}
+			fresh := freshByID[v.to]
+			if !sameJSDeclarations(priorByName[k.name], freshByName[k.name]) || fresh == nil ||
+				graph.IsReExportNode(fresh) || (fresh.Kind != graph.KindFunction && fresh.Kind != graph.KindMethod) {
+				reuse[k] = nil
+			}
+		case jsScopeNone:
+			if k.kind != graph.EdgeCalls || k.recv != "" {
+				continue
+			}
+			_, imported := importedLocals[k.name]
+			if imported || (hasNuxtBinding != nil && hasNuxtBinding(graphPath, k.name)) {
+				poisonExact = append(poisonExact, reuseKey{from: k.from, kind: graph.EdgeCalls, name: k.name, jsScope: jsScopeExact})
+			}
+		}
+	}
+	for _, ek := range poisonExact {
+		if _, exists := reuse[ek]; !exists {
+			reuse[ek] = nil
+		}
+	}
 }

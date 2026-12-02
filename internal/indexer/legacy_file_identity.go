@@ -155,6 +155,13 @@ func extractionNodes(result *parser.ExtractionResult) []*graph.Node {
 	return result.Nodes
 }
 
+func extractionEdges(result *parser.ExtractionResult) []*graph.Edge {
+	if result == nil {
+		return nil
+	}
+	return result.Edges
+}
+
 // canonicalizeLegacyCarried runs after the existing frontier rules selected
 // safe rows. In particular, a changed parameter first moves back to its owner,
 // and changed declarations' outgoing dataflow first moves to the call stub.
