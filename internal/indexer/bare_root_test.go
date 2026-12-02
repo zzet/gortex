@@ -491,3 +491,74 @@ func TestReloadKeepsConfiguredBareRootMapped(t *testing.T) {
 		t.Fatalf("second reload added=%d removed=%d; the mapped repository must stay as it is", second.Added, second.Removed)
 	}
 }
+
+// A warm restart of a config that holds a bare root and another repository
+// leaves the config exactly as written: neither the full track of the first
+// boot nor the warm reconcile of the second adds the mapped worktree, so the
+// repository-list revision never moves under a parallel prefix preparation,
+// and every repository is registered on both boots (#1746).
+func TestWarmRestartWithConfiguredBareRootLeavesConfigAlone(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	git := familyTestGit(t)
+	repo, mainWT := bareFamily(t, git)
+	other := f.gitRepo("other")
+	gc := f.cm.Global()
+	for _, entry := range []config.RepoEntry{{Path: repo}, {Path: other, Name: "other"}} {
+		if err := gc.AddRepo(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gc.Save(); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(f.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	boot := func(label string, warm bool) {
+		t.Helper()
+		snapshot := f.cm.RepoTrackSnapshot()
+		selected := f.mi.ResolveConfiguredRepos(t.Context(), f.cm.Global().Repos)
+		if len(selected) != 2 {
+			t.Fatalf("%s: selected %+v, want both repositories", label, selected)
+		}
+		for _, entry := range selected {
+			var err error
+			if warm {
+				prior := f.store.LoadFileMtimes(entry.Name)
+				if len(prior) == 0 {
+					t.Fatalf("%s: no persisted mtimes for %s; the second boot would not be warm", label, entry.Name)
+				}
+				_, err = f.mi.ReconcileRepoCtx(t.Context(), entry, prior)
+			} else {
+				_, err = f.mi.TrackRepoCtx(t.Context(), entry)
+			}
+			if err != nil {
+				t.Fatalf("%s: load %s: %v", label, entry.Name, err)
+			}
+		}
+		if meta := f.mi.GetMetadata("repo"); meta == nil || !samePathForTest(meta.RootPath, mainWT) {
+			t.Fatalf("%s: repo registered as %+v, want %s", label, meta, mainWT)
+		}
+		if f.mi.GetMetadata("other") == nil {
+			t.Fatalf("%s: other was not registered", label)
+		}
+		if repos := f.cm.Global().Repos; len(repos) != 2 {
+			t.Fatalf("%s: the config gained entries: %+v", label, repos)
+		}
+		if f.cm.RepoTrackSnapshot() != snapshot {
+			t.Fatalf("%s: loading the repositories changed the repository-list revision", label)
+		}
+		if err := f.cm.Global().Save(); err != nil {
+			t.Fatal(err)
+		}
+		if now, err := os.ReadFile(f.cfgPath); err != nil || string(now) != string(written) {
+			t.Fatalf("%s: the config file was rewritten:\n%s", label, now)
+		}
+	}
+	boot("first boot", false)
+	f.restart()
+	boot("warm restart", true)
+}

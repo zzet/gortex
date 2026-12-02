@@ -138,6 +138,22 @@ func (mi *MultiIndexer) servesConfiguredBareRoot(root string) bool {
 	return mi.configMgr.Global().FindRepoByPath(bare) != nil
 }
 
+// recordTrackedRepo adds a registered repository to the in-memory global
+// configuration — the one place both registration routes (a full track and a
+// warm reconcile) do so. A worktree that a configured bare repository root
+// stands for is skipped: the config keeps the bare entry as written, and
+// adding the worktree would both rewrite the user's file on the next save and
+// bump the repository-list revision, which makes any prefix preparation
+// running in parallel fail with a configuration-changed error.
+func (mi *MultiIndexer) recordTrackedRepo(entry config.RepoEntry) {
+	if mi.configMgr == nil || mi.servesConfiguredBareRoot(entry.Path) {
+		return
+	}
+	if err := mi.configMgr.Global().AddRepo(entry); err != nil {
+		mi.logger.Warn("failed to add repo to config", zap.Error(err))
+	}
+}
+
 // bareRootServedBy returns the configured bare root last mapped to worktree.
 func (mi *MultiIndexer) bareRootServedBy(worktree string) (string, bool) {
 	bare := ""

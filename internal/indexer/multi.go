@@ -3129,15 +3129,9 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		mi.markRepoRegistered(prefix, absPath)
 		mi.runCrossRepoResolveFiles(mi.npmConsumerFilesForRepo(prefix))
 
-		// Add to global config — unless a configured bare repository root
-		// already stands for this worktree (mapBareRootEntry): the config
-		// keeps the bare entry as written.
+		// Add to global config.
 		entry.Path = absPath
-		if !mi.servesConfiguredBareRoot(absPath) {
-			if err := mi.configMgr.Global().AddRepo(entry); err != nil {
-				mi.logger.Warn("failed to add repo to config", zap.Error(err))
-			}
-		}
+		mi.recordTrackedRepo(entry)
 
 		// Skip the per-repo contract reconcile when batching: it walks every
 		// edge in the shared graph to evict stale EdgeMatches and rebuilds
@@ -3465,9 +3459,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		}
 
 		entry.Path = absPath
-		if err := mi.configMgr.Global().AddRepo(entry); err != nil {
-			mi.logger.Warn("failed to add repo to config", zap.Error(err))
-		}
+		mi.recordTrackedRepo(entry)
 
 		// A restored incremental route parsed against an Indexer that was not yet
 		// registered. Once registration makes it visible to the shared resolver,
