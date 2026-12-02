@@ -40,3 +40,22 @@ func WithSymbolSearchRead(ctx context.Context) context.Context {
 func IsSymbolSearchRead(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(symbolSearchReadKey{}) == true
 }
+
+// GetNodesByIDsContext uses the selected reader's cancellable batch when
+// available and retains compatibility with ordinary in-memory Readers.
+func GetNodesByIDsContext(ctx context.Context, reader Reader, ids []string) (map[string]*Node, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if reader == nil || ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if checked, ok := reader.(contextNodesByIDsReader); ok {
+		return checked.GetNodesByIDsContext(ctx, ids)
+	}
+	nodes := reader.GetNodesByIDs(ids)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nodes, nil
+}

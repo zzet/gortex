@@ -1444,11 +1444,7 @@ func (e *Engine) scanSubstringCandidatesScoped(ctx context.Context, query, lower
 
 func (e *Engine) searchNodesByIDs(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
 	if graph.IsSymbolSearchRead(ctx) && len(ids) != 0 {
-		if reader, ok := e.g.(interface {
-			GetNodesByIDsContext(context.Context, []string) (map[string]*graph.Node, error)
-		}); ok {
-			return reader.GetNodesByIDsContext(ctx, ids)
-		}
+		return graph.GetNodesByIDsContext(ctx, e.g, ids)
 	}
 	nodes := e.g.GetNodesByIDs(ids)
 	return nodes, ctx.Err()

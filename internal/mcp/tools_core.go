@@ -2108,7 +2108,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 			// its full predicate stays in the existing post-filter below.
 			candidateScope.SearchNodeFilter = nil
 		}
-		nodes, nameMore, err = nameOnlySymbolCandidates(ctx, s.readerFor(ctx), fq.Name, fetchLimit, candidateScope)
+		nodes, nameMore, err = nameOnlySymbolCandidates(graph.WithSymbolSearchRead(ctx), s.readerFor(ctx), fq.Name, fetchLimit, candidateScope)
 		if err != nil {
 			if errors.Is(err, projectionSuperseded) {
 				return searchRefusalToolResult(annotateSearchRefusal(ctx, searchRefusalNameCandidates, err)), nil
@@ -2141,7 +2141,10 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// merge dedupes by node ID; ranking among the merged set is settled
 	// by the rerank pass downstream.
 	if !nameOnly && corpus.includesDocs() {
-		nodes = s.mergeDocChannel(ctx, candidateQuery, nodes, fetchLimit, scope, timings)
+		nodes, err = mergeDocChannel(ctx, requestEngine, candidateQuery, nodes, fetchLimit, scope, timings)
+		if err != nil {
+			return symbolSearchRetrievalFailure(ctx, err)
+		}
 	}
 	// Content retrieval channel: content (data_class=content) sections live
 	// in the dedicated content index, not the symbol search, so the fetches

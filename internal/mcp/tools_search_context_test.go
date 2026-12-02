@@ -16,6 +16,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/search/rerank"
@@ -359,4 +360,170 @@ func TestSearchSymbolsContextLateAssistNameFaultWithholdsCandidates(t *testing.T
 	require.NoError(t, err)
 	require.True(t, result.IsError)
 	require.Contains(t, result.Content[0].(mcpgo.TextContent).Text, "store_busy")
+}
+
+type readyBaseSearchStore struct {
+	*store_sqlite.Store
+	exactFault       error
+	idFault          error
+	substringFault   error
+	scanFault        error
+	exactChecked     int
+	idsChecked       int
+	substringChecked int
+	scanChecked      int
+}
+
+func (s *readyBaseSearchStore) FindNodesByNameContext(ctx context.Context, name string) ([]*graph.Node, error) {
+	s.exactChecked++
+	if s.exactFault != nil {
+		return nil, s.exactFault
+	}
+	return s.Store.FindNodesByNameContext(ctx, name)
+}
+
+func (s *readyBaseSearchStore) GetNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
+	s.idsChecked++
+	if s.idFault != nil {
+		return nil, s.idFault
+	}
+	return s.Store.GetNodesByIDsContext(ctx, ids)
+}
+
+func (s *readyBaseSearchStore) FindNodesByNameContainingFilteredContext(ctx context.Context, needle string, limit int, filter graph.NameSearchFilter) ([]*graph.Node, error) {
+	s.substringChecked++
+	if s.substringFault != nil {
+		return nil, s.substringFault
+	}
+	return s.Store.FindNodesByNameContainingFilteredContext(ctx, needle, limit, filter)
+}
+
+func (s *readyBaseSearchStore) ScanNodeSearchKeys(ctx context.Context, pageSize int, yield func([]graph.NodeSearchKey) bool) error {
+	s.scanChecked++
+	if s.scanFault != nil {
+		return s.scanFault
+	}
+	return s.Store.ScanNodeSearchKeys(ctx, pageSize, yield)
+}
+
+type readyBaseSearchBackend struct {
+	search.Backend
+	hits []search.SearchResult
+}
+
+func (*readyBaseSearchBackend) Count() int { return 1 }
+
+func (b *readyBaseSearchBackend) Search(string, int) []search.SearchResult { return b.hits }
+
+func TestNamedReadyBaseSearchRetainsCheckedReadsAndScope(t *testing.T) {
+	for _, lane := range []string{"exact", "ids", "substring", "compact_scan"} {
+		t.Run(lane, func(t *testing.T) {
+			stack := newViewStack(t)
+			store := &readyBaseSearchStore{Store: stack.store}
+			stack.srv.graph = store
+			backend := &readyBaseSearchBackend{Backend: search.NewNull()}
+			const sameNameSibling = "other/other.go::Old"
+			stack.store.AddNode(&graph.Node{ID: sameNameSibling, Name: "Old", Kind: graph.KindFunction, FilePath: baseSelectorForeignFile, RepoPrefix: baseSelectorForeignRepo})
+			switch lane {
+			case "exact":
+				store.exactFault = store_sqlite.ErrSymbolSearchBusy
+			case "ids":
+				store.idFault = store_sqlite.ErrSymbolSearchBusy
+				backend.hits = []search.SearchResult{{ID: baseSelectorOwnNode, Score: 5}, {ID: baseSelectorForeignNode, Score: 4}}
+			case "substring":
+				store.substringFault = store_sqlite.ErrSymbolSearchBusy
+			case "compact_scan":
+				store.scanFault = store_sqlite.ErrSymbolSearchBusy
+			}
+			if lane == "compact_scan" {
+				stack.srv.engine.SetSearch(search.NewNull())
+			} else {
+				stack.srv.engine.SetSearch(backend)
+			}
+			stack.srv.engine.SetRerank(nil)
+			searchNamed := func() *mcpgo.CallToolResult {
+				var sawNamed bool
+				result, err := stack.callWithView(t, stack.repoRoot, "search_symbols", baseSelectorArgs(stack.graphID, nil), func(ctx context.Context) (*mcpgo.CallToolResult, error) {
+					view := requestViewFromContext(ctx)
+					sawNamed = view != nil && view.baseNarrowed
+					engine := stack.srv.engineFor(ctx)
+					opts := query.QueryOptions{SkipVectorChannel: true, SkipExactNameSplice: lane != "exact"}
+					ranked, err := engine.SearchSymbolsRankedContextErr(ctx, "Old", 5, opts, nil)
+					if err != nil {
+						return symbolSearchRetrievalFailure(ctx, err)
+					}
+					var ids []string
+					for _, candidate := range ranked {
+						ids = append(ids, candidate.Node.ID)
+					}
+					body, err := json.Marshal(ids)
+					return mcpgo.NewToolResultText(string(body)), err
+				})
+				require.NoError(t, err)
+				require.True(t, sawNamed, "fixture did not serve a narrowed named base view")
+				require.NotNil(t, result)
+				return result
+			}
+			failed := searchNamed()
+			require.True(t, failed.IsError, "named base reader discarded the checked %s fault", lane)
+			require.Contains(t, viewResultText(t, failed), "store_busy")
+			switch lane {
+			case "exact":
+				require.Equal(t, 1, store.exactChecked)
+			case "ids":
+				require.Equal(t, 1, store.idsChecked)
+			case "substring":
+				require.Equal(t, 1, store.substringChecked)
+			case "compact_scan":
+				require.Equal(t, 1, store.scanChecked)
+			}
+			store.exactFault = nil
+			store.idFault = nil
+			store.substringFault = nil
+			store.scanFault = nil
+			healthy := searchNamed()
+			require.False(t, healthy.IsError)
+			require.Contains(t, viewResultText(t, healthy), baseSelectorOwnNode)
+			require.NotContains(t, viewResultText(t, healthy), baseSelectorForeignNode)
+			require.NotContains(t, viewResultText(t, healthy), sameNameSibling)
+		})
+	}
+}
+
+type symbolDocFetchFaultBackend struct {
+	searchSymbolsContextBackend
+	checkedReads int
+}
+
+func (b *symbolDocFetchFaultBackend) SearchSymbolBundlesContextErr(context.Context, string, int) ([]search.SymbolBundle, error) {
+	b.checkedReads++
+	if b.checkedReads == 2 {
+		return nil, store_sqlite.ErrSymbolSearchBusy
+	}
+	return []search.SymbolBundle{{Node: &graph.Node{
+		ID: "repo/notes.md::zurnet", Name: "Zurnet Quivtal", Kind: graph.KindDoc,
+	}}}, nil
+}
+
+func (*symbolDocFetchFaultBackend) SearchSymbolBundlesScopedContextErr(context.Context, string, []string, int) ([]search.SymbolBundle, error) {
+	return nil, nil
+}
+
+func (*symbolDocFetchFaultBackend) SearchSymbolBundlesPathScopedContextErr(context.Context, string, []string, []string, int) ([]search.SymbolBundle, bool, error) {
+	return nil, false, nil
+}
+
+func TestSearchSymbolsDocsRetrievalFaultDiscardsPrimaryPage(t *testing.T) {
+	backend := &symbolDocFetchFaultBackend{}
+	server := newSearchSymbolsContextServer(backend)
+	req := makeReq("search_symbols", map[string]any{
+		"query": "zurnet quivtal", "corpus": "docs", "assist": "off", "expand": "none",
+	})
+	result, err := server.handleSearchSymbols(t.Context(), req)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 2, backend.checkedReads, "fault must come from the second ranked docs read")
+	require.True(t, result.IsError, "a failed docs read published a partial page")
+	require.Contains(t, viewResultText(t, result), "store_busy")
+	require.NotContains(t, viewResultText(t, result), "total")
 }
