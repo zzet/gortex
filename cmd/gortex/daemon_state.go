@@ -636,22 +636,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			orphanSupported = true
 			finishScan := startWarmupStep(logger, "orphan_prefix_scan", zap.Int("repos", len(repos)))
 			// A rejected collision still names a configured prefix, not an orphan.
-			knownRepos := append([]config.RepoEntry(nil), state.configManager.Global().Repos...)
-			knownRepos = append(knownRepos, repos...)
-			known := make([]string, 0, len(knownRepos))
-			for _, entry := range knownRepos {
-				// A configured bare repository root is served by its HEAD
-				// worktree under the worktree's prefix (it is in repos). The
-				// bare entry's own prefix holds only what an older release
-				// indexed there — every worktree at once — so it is an orphan.
-				if indexer.IsBareRepoRoot(entry.Path) {
-					continue
-				}
-				p := strings.TrimPrefix(indexer.EffectiveRepoPrefix(state.configManager, entry), "/")
-				if p != "" {
-					known = append(known, p)
-				}
-			}
+			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().Repos, repos)
 			orphans := orphaner.OrphanRepoPrefixes(known)
 			orphanCount = len(orphans)
 			finishScan(zap.Int("orphans", orphanCount))
@@ -1822,4 +1807,34 @@ func warmupResolveScope(changed map[string]struct{}, totalRepos int, anyChanged,
 	default:
 		return changed
 	}
+}
+
+// warmupKnownPrefixes is the prefix set startup orphan maintenance keeps: every
+// configured entry's prefix (a rejected collision still names a configured
+// prefix, not an orphan) and every entry warmup is about to load.
+//
+// A configured bare repository root keeps its prefix whatever happened to its
+// mapping: when it mapped, the HEAD worktree loads under that same prefix;
+// when it could not be mapped this time (several worktrees and none on HEAD's
+// branch, a failed `git worktree list`), the existing corpus is kept for the
+// next pass. Only a bare entry whose HEAD worktree is configured on its own
+// gives the prefix up (KeepConfiguredPrefix): that corpus is what an older
+// release indexed at the bare root, and the checkout is served elsewhere.
+func warmupKnownPrefixes(cm *config.ConfigManager, mi *indexer.MultiIndexer, configured, repos []config.RepoEntry) []string {
+	known := make([]string, 0, len(configured)+len(repos))
+	add := func(entry config.RepoEntry) {
+		if p := strings.TrimPrefix(indexer.EffectiveRepoPrefix(cm, entry), "/"); p != "" {
+			known = append(known, p)
+		}
+	}
+	for _, entry := range configured {
+		if mi != nil && !mi.KeepConfiguredPrefix(entry) {
+			continue
+		}
+		add(entry)
+	}
+	for _, entry := range repos {
+		add(entry)
+	}
+	return known
 }

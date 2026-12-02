@@ -3129,10 +3129,14 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		mi.markRepoRegistered(prefix, absPath)
 		mi.runCrossRepoResolveFiles(mi.npmConsumerFilesForRepo(prefix))
 
-		// Add to global config.
+		// Add to global config — unless a configured bare repository root
+		// already stands for this worktree (mapBareRootEntry): the config
+		// keeps the bare entry as written.
 		entry.Path = absPath
-		if err := mi.configMgr.Global().AddRepo(entry); err != nil {
-			mi.logger.Warn("failed to add repo to config", zap.Error(err))
+		if !mi.servesConfiguredBareRoot(absPath) {
+			if err := mi.configMgr.Global().AddRepo(entry); err != nil {
+				mi.logger.Warn("failed to add repo to config", zap.Error(err))
+			}
 		}
 
 		// Skip the per-repo contract reconcile when batching: it walks every

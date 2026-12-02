@@ -91,6 +91,12 @@ func (mi *MultiIndexer) configuredTrackEntryWithCanonical(ctx context.Context, r
 // registration. It reads names but never publishes workspace/config/catalog
 // state, attaches a watcher, or admits an indexing producer.
 func (l *CheckoutLifecycle) prepareRegistrationEntry(ctx context.Context, entry config.RepoEntry, before time.Time) (config.RepoEntry, error) {
+	// A bare repository root registers as its HEAD worktree under the bare
+	// entry's prefix, whichever door it came through (#1746).
+	entry, _, err := l.mi.mapBareRootEntry(ctx, entry)
+	if err != nil {
+		return entry, err
+	}
 	prepared, _, err := l.prepareRegistrationNaming(ctx, entry, before)
 	return prepared, err
 }

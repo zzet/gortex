@@ -3,6 +3,9 @@ package indexer
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"sort"
 
 	"go.uber.org/zap"
 
@@ -22,22 +25,47 @@ type bareRootOutcome struct {
 // checkout.
 var errBareRootServedElsewhere = errors.New("bare repository root maps to a worktree that is configured on its own")
 
-// mapConfiguredBareRoots replaces each configured entry whose path is a bare
-// repository root (`repo/` of `git clone --bare <url> repo/.git`) with an
-// entry for the worktree on the repository's HEAD branch.
+// mapBareRootEntry is the one place a repository entry naming a bare
+// repository root (`repo/` of `git clone --bare <url> repo/.git`) becomes an
+// entry for the worktree on the repository's HEAD branch. Warmup and the
+// lifecycle sweeps (ResolveConfiguredRepos), registration (reload, control
+// track, MCP track) and reload's tracked-root matching all go through it.
 //
-// Releases before this mapping let `gortex init` and `gortex track` register
-// such a root. A bare root is nobody's working copy, and the disk walks skip
-// the repository's own worktrees, so indexed as configured it would become an
-// empty graph without a word; before that skip, it indexed every worktree. The
-// config file is left as written: the mapping happens each time the daemon
-// reads it.
+// The mapped entry keeps the bare entry's prefix — its explicit `name:`, or
+// the bare directory's name — so the repository keeps its symbol IDs,
+// sessions and scoping, and two bare-layout repositories whose HEAD worktrees
+// are both `main/` never collide. Registration accepts the worktree under
+// that prefix (configuredPrefixCollisionBefore treats the bare entry as the
+// worktree's configured owner), and the config file is left as written.
 //
-// The mapped entry takes the worktree's own prefix, as tracking the worktree
-// directly would. An entry is dropped, with a warning, when no single worktree can stand in
-// for the root (none on HEAD's branch and several to choose from, or none at
-// all), or when the HEAD worktree is configured as an entry of its own. Each
-// outcome is logged once per root and outcome.
+// mapped is false, with entry unchanged, for anything that is not a bare root.
+// err is non-nil when no single worktree can stand in for the root; the caller
+// keeps whatever the prefix already holds and retries on its next pass.
+func (mi *MultiIndexer) mapBareRootEntry(ctx context.Context, entry config.RepoEntry) (out config.RepoEntry, mapped bool, err error) {
+	if !IsBareRepoRoot(entry.Path) {
+		return entry, false, nil
+	}
+	key := absRepoRoot(entry.Path)
+	res, err := ResolveBareRootWorktree(ctx, entry.Path)
+	if err != nil {
+		mi.noteBareRoot(key, bareRootOutcome{skip: err})
+		return entry, false, err
+	}
+	if res == nil { // no longer bare between the two reads
+		return entry, false, nil
+	}
+	out = entry
+	out.Name = config.ResolvePrefix(entry)
+	out.Path = res.Worktree
+	mi.noteBareRoot(key, bareRootOutcome{worktree: res.Worktree})
+	return out, true, nil
+}
+
+// mapConfiguredBareRoots applies mapBareRootEntry to a configured repository
+// list. An entry that cannot be mapped is left out of this pass (its prefix
+// and corpus are kept; see KeepConfiguredPrefix), and so is a bare entry whose
+// HEAD worktree is configured on its own. Each outcome is logged once per
+// root and outcome.
 func (mi *MultiIndexer) mapConfiguredBareRoots(ctx context.Context, entries []config.RepoEntry) []config.RepoEntry {
 	var out []config.RepoEntry
 	for i, entry := range entries {
@@ -50,28 +78,14 @@ func (mi *MultiIndexer) mapConfiguredBareRoots(ctx context.Context, entries []co
 		if out == nil {
 			out = append(make([]config.RepoEntry, 0, len(entries)), entries[:i]...)
 		}
-		key := absRepoRoot(entry.Path)
-		res, err := ResolveBareRootWorktree(ctx, entry.Path)
+		mapped, ok, err := mi.mapBareRootEntry(ctx, entry)
 		if err != nil {
-			mi.noteBareRoot(key, bareRootOutcome{skip: err})
 			continue
 		}
-		if res == nil { // no longer bare between the two reads
-			out = append(out, entry)
+		if ok && configuredElsewhere(entries, i, mapped.Path) {
+			mi.noteBareRoot(absRepoRoot(entry.Path), bareRootOutcome{worktree: mapped.Path, skip: errBareRootServedElsewhere})
 			continue
 		}
-		if configuredElsewhere(entries, i, res.Worktree) {
-			mi.noteBareRoot(key, bareRootOutcome{worktree: res.Worktree, skip: errBareRootServedElsewhere})
-			continue
-		}
-		// The worktree is indexed under its own prefix, exactly as
-		// `gortex track <worktree>` would: the bare entry still owns its
-		// prefix in the config, so reusing it for another root is a
-		// collision, and an explicit name on it names the bare path.
-		mapped := entry
-		mapped.Name = ""
-		mapped.Path = res.Worktree
-		mi.noteBareRoot(key, bareRootOutcome{worktree: res.Worktree})
 		out = append(out, mapped)
 	}
 	if out == nil {
@@ -87,11 +101,118 @@ func configuredElsewhere(entries []config.RepoEntry, self int, worktree string) 
 		if j == self {
 			continue
 		}
-		if pathkey.SamePathIdentity(absRepoRoot(other.Path), absRepoRoot(worktree)) || sameDirectory(other.Path, worktree) {
+		if samePathOrDirectory(other.Path, worktree) {
 			return true
 		}
 	}
 	return false
+}
+
+func samePathOrDirectory(a, b string) bool {
+	return pathkey.SamePathIdentity(absRepoRoot(a), absRepoRoot(b)) || sameDirectory(a, b)
+}
+
+// KeepConfiguredPrefix reports whether startup orphan maintenance must keep a
+// configured entry's prefix. Only a bare entry whose HEAD worktree is served
+// by an entry of its own gives its prefix up: the corpus there is what an
+// older release indexed at the bare root (every worktree at once), and the
+// checkout it held is served elsewhere. A bare entry whose mapping failed —
+// several worktrees and none on HEAD's branch after a checkout or bisect in
+// main/, or a failed `git worktree list` — keeps its prefix and its corpus
+// until a later pass maps it.
+func (mi *MultiIndexer) KeepConfiguredPrefix(entry config.RepoEntry) bool {
+	outcome, ok := mi.bareRootOutcomeFor(absRepoRoot(entry.Path))
+	return !ok || !errors.Is(outcome.skip, errBareRootServedElsewhere)
+}
+
+// servesConfiguredBareRoot reports whether root is the worktree a bare entry
+// that IS in the configuration was last mapped to. Tracking such a worktree
+// must not add it to the configuration: the bare entry already stands for it.
+// A bare root that reached registration without a config entry (an explicit
+// track) is persisted as usual.
+func (mi *MultiIndexer) servesConfiguredBareRoot(root string) bool {
+	bare, ok := mi.bareRootServedBy(root)
+	if !ok || mi.configMgr == nil {
+		return false
+	}
+	return mi.configMgr.Global().FindRepoByPath(bare) != nil
+}
+
+// bareRootServedBy returns the configured bare root last mapped to worktree.
+func (mi *MultiIndexer) bareRootServedBy(worktree string) (string, bool) {
+	bare := ""
+	mi.bareRoots.Range(func(k, v any) bool {
+		if outcome, ok := v.(bareRootOutcome); ok && outcome.skip == nil && samePathOrDirectory(outcome.worktree, worktree) {
+			bare = k.(string)
+			return false
+		}
+		return true
+	})
+	return bare, bare != ""
+}
+
+// bareRootMapsTo reports whether bare is a bare repository root whose HEAD
+// worktree is root, preferring the last recorded mapping over running git.
+func (mi *MultiIndexer) bareRootMapsTo(ctx context.Context, bare, root string) bool {
+	if !IsBareRepoRoot(bare) {
+		return false
+	}
+	worktree := ""
+	if outcome, ok := mi.bareRootOutcomeFor(absRepoRoot(bare)); ok && outcome.skip == nil {
+		worktree = outcome.worktree
+	} else if res, err := ResolveBareRootWorktree(ctx, bare); err == nil && res != nil {
+		worktree = res.Worktree
+	}
+	return worktree != "" && samePathOrDirectory(worktree, root)
+}
+
+// BareRootCorpusRelocated reports whether entry — a configured bare root
+// mapped to its HEAD worktree — still has a persisted corpus rooted at the bare
+// directory, as an older release indexed it (every worktree, paths such as
+// `main/internal/x.go`). The prefix then needs one full re-index in place,
+// which replaces the stale rows, rather than an incremental reconcile against
+// file keys that no longer name anything under the new root.
+//
+// It samples the persisted file keys and counts how many name a file under
+// the worktree versus under the bare directory.
+func (mi *MultiIndexer) BareRootCorpusRelocated(entry config.RepoEntry, prior map[string]int64) bool {
+	if len(prior) == 0 {
+		return false
+	}
+	bare, ok := mi.bareRootServedBy(entry.Path)
+	if !ok {
+		return false
+	}
+	keys := make([]string, 0, len(prior))
+	for k := range prior {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	const sample = 64
+	if len(keys) > sample {
+		step := len(keys) / sample
+		picked := make([]string, 0, sample)
+		for i := 0; i < len(keys) && len(picked) < sample; i += step {
+			picked = append(picked, keys[i])
+		}
+		keys = picked
+	}
+	underWorktree, underBare := 0, 0
+	for _, k := range keys {
+		rel := filepath.FromSlash(k)
+		if fileExists(filepath.Join(entry.Path, rel)) {
+			underWorktree++
+		}
+		if fileExists(filepath.Join(bare, rel)) {
+			underBare++
+		}
+	}
+	return underBare > underWorktree
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 // noteBareRoot records how a configured bare root was resolved and logs the
@@ -111,10 +232,10 @@ func (mi *MultiIndexer) noteBareRoot(key string, outcome bareRootOutcome) {
 		mi.logger.Warn("configured repository is a bare git repository whose HEAD worktree is configured on its own; skipping the bare entry",
 			zap.String("path", key), zap.String("worktree", outcome.worktree))
 	case outcome.skip != nil:
-		mi.logger.Warn("configured repository is a bare git repository with no single worktree to index; skipping it",
+		mi.logger.Warn("configured repository is a bare git repository with no single worktree to index; keeping its existing index and retrying later",
 			zap.String("path", key), zap.Error(outcome.skip))
 	default:
-		mi.logger.Warn("configured repository is a bare git repository; indexing its HEAD worktree instead",
+		mi.logger.Warn("configured repository is a bare git repository; indexing its HEAD worktree under the same prefix",
 			zap.String("path", key), zap.String("worktree", outcome.worktree))
 	}
 }

@@ -247,7 +247,7 @@ func samePathForTest(a, b string) bool {
 
 // A bare repository root already in the daemon's config — registered by a
 // release whose init and track did not map bare roots — is indexed as its HEAD
-// worktree, under the worktree's own prefix, with one warning naming the
+// worktree, under the bare entry's own prefix, with one warning naming the
 // worktree; its load record turns ready once that worktree registers. Without
 // the mapping the walk, which skips the family's worktrees, would leave it an
 // empty graph without a word (#1746).
@@ -263,8 +263,8 @@ func TestConfiguredBareRootIndexesItsHEADWorktree(t *testing.T) {
 	mi.ExpectRepos([]config.RepoEntry{entry})
 
 	selected := mi.ResolveConfiguredRepos(t.Context(), []config.RepoEntry{entry})
-	if len(selected) != 1 || !samePathForTest(selected[0].Path, mainWT) || selected[0].Name != "main" {
-		t.Fatalf("configured bare root resolved to %+v, want the main worktree under its own prefix main", selected)
+	if len(selected) != 1 || !samePathForTest(selected[0].Path, mainWT) || selected[0].Name != "repo" {
+		t.Fatalf("configured bare root resolved to %+v, want the main worktree under the bare entry's prefix repo", selected)
 	}
 	if _, err := mi.TrackRepoCtx(t.Context(), selected[0]); err != nil {
 		t.Fatalf("track the mapped entry: %v", err)
@@ -275,10 +275,14 @@ func TestConfiguredBareRootIndexesItsHEADWorktree(t *testing.T) {
 			files = append(files, filepath.ToSlash(n.FilePath))
 		}
 	}
-	// One file, under the worktree's prefix: neither the sibling worktree nor
-	// a second copy of main/ through the bare root.
-	if len(files) != 1 || files[0] != "main/pkg/a.go" {
-		t.Fatalf("indexed %v, want only the HEAD worktree's file as main/pkg/a.go", files)
+	// One file, under the bare entry's prefix: neither the sibling worktree
+	// nor a second copy of main/ through the bare root.
+	if len(files) != 1 || files[0] != "repo/pkg/a.go" {
+		t.Fatalf("indexed %v, want only the HEAD worktree's file as repo/pkg/a.go", files)
+	}
+	// The config is left as written: the bare entry stands for the worktree.
+	if repos := mi.configMgr.Global().Repos; len(repos) != 1 || !samePathForTest(repos[0].Path, repo) {
+		t.Fatalf("tracking the mapped worktree rewrote the config: %+v", repos)
 	}
 
 	// The warning names the worktree, and only once across repeated reads.
@@ -343,4 +347,147 @@ func TestConfiguredBareRootSkippedWhenAmbiguousOrDuplicate(t *testing.T) {
 			t.Fatalf("selected %+v, want only the worktree's own entry", selected)
 		}
 	})
+}
+
+// Two bare-layout repositories whose HEAD worktrees are both main/ keep their
+// own prefixes — the bare directories' names, or an explicit name — instead of
+// colliding on the worktree basename.
+func TestConfiguredBareRootsKeepTheirPrefixes(t *testing.T) {
+	git := familyTestGit(t)
+	tmp := realTempDir(t)
+	mk := func(name string) (string, string) {
+		seed := familyTestRepo(t, git, filepath.Join(tmp, name+"-seed"), map[string]string{
+			name + "/" + name + ".go": "package " + name + "\n\nfunc F() {}\n",
+		})
+		repo := filepath.Join(tmp, name)
+		git("", "clone", "-q", "--bare", "--", seed, filepath.Join(repo, ".git"))
+		wt := filepath.Join(repo, "main")
+		git(repo, "worktree", "add", "-q", wt, "main")
+		return repo, wt
+	}
+	foo, fooWT := mk("foo")
+	bar, barWT := mk("bar")
+	entries := []config.RepoEntry{{Path: foo}, {Path: bar, Name: "barlib"}}
+	g, mi, _ := newWorktreeTestIndexer(t, entries...)
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+
+	selected := mi.ResolveConfiguredRepos(t.Context(), entries)
+	if len(selected) != 2 {
+		t.Fatalf("selected %+v, want both repositories", selected)
+	}
+	want := map[string]string{"foo": fooWT, "barlib": barWT}
+	for _, entry := range selected {
+		if root, ok := want[entry.Name]; !ok || !samePathForTest(entry.Path, root) {
+			t.Fatalf("selected %+v, want foo -> %s and barlib -> %s", selected, fooWT, barWT)
+		}
+		if _, err := mi.TrackRepoCtx(t.Context(), entry); err != nil {
+			t.Fatalf("track %s: %v", entry.Name, err)
+		}
+	}
+	var files []string
+	for n := range g.NodesByKind(graph.KindFile) {
+		if strings.HasSuffix(n.FilePath, ".go") {
+			files = append(files, filepath.ToSlash(n.FilePath))
+		}
+	}
+	sort.Strings(files)
+	if strings.Join(files, ",") != "barlib/bar/bar.go,foo/foo/foo.go" {
+		t.Fatalf("indexed %v", files)
+	}
+}
+
+// A mapped bare root whose prefix still holds what an older release indexed at
+// the bare directory (keys such as main/pkg/a.go) needs one re-index in place;
+// one already rooted at the worktree does not.
+func TestBareRootCorpusRelocated(t *testing.T) {
+	git := familyTestGit(t)
+	repo, mainWT := bareFamily(t, git)
+	git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+	entry := config.RepoEntry{Path: repo}
+	_, mi, _ := newWorktreeTestIndexer(t, entry)
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	selected := mi.ResolveConfiguredRepos(t.Context(), []config.RepoEntry{entry})
+	if len(selected) != 1 {
+		t.Fatalf("selected %+v", selected)
+	}
+	legacy := map[string]int64{"main/pkg/a.go": 1, "feature/pkg/a.go": 1}
+	if !mi.BareRootCorpusRelocated(selected[0], legacy) {
+		t.Fatal("a corpus keyed from the bare directory was not seen as relocated")
+	}
+	current := map[string]int64{"pkg/a.go": 1}
+	if mi.BareRootCorpusRelocated(selected[0], current) {
+		t.Fatal("a corpus already rooted at the worktree was seen as relocated")
+	}
+	if mi.BareRootCorpusRelocated(config.RepoEntry{Path: mainWT, Name: "main"}, nil) {
+		t.Fatal("an empty corpus was seen as relocated")
+	}
+}
+
+// A bare root that cannot be mapped at boot — two worktrees and main/ moved
+// to a detached HEAD — keeps its prefix for orphan maintenance, so the corpus
+// it already has survives; only a bare entry whose worktree is configured on
+// its own gives its prefix up.
+func TestConfiguredBareRootPrefixKeptWhenMappingFails(t *testing.T) {
+	git := familyTestGit(t)
+	repo, mainWT := bareFamily(t, git)
+	git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+	git(mainWT, "checkout", "-q", "--detach")
+	entry := config.RepoEntry{Path: repo}
+	_, mi, _ := newWorktreeTestIndexer(t, entry)
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+
+	if selected := mi.ResolveConfiguredRepos(t.Context(), []config.RepoEntry{entry}); len(selected) != 0 {
+		t.Fatalf("an ambiguous bare root was selected: %+v", selected)
+	}
+	if !mi.KeepConfiguredPrefix(entry) {
+		t.Fatal("a bare root whose mapping failed gave up its prefix: its corpus would be purged")
+	}
+
+	dupRepo, dupWT := bareFamily(t, git)
+	dup := []config.RepoEntry{{Path: dupRepo}, {Path: dupWT}}
+	_ = mi.ResolveConfiguredRepos(t.Context(), dup)
+	if mi.KeepConfiguredPrefix(dup[0]) {
+		t.Fatal("a bare entry whose worktree is configured on its own kept its legacy prefix")
+	}
+	if !mi.KeepConfiguredPrefix(dup[1]) {
+		t.Fatal("an ordinary entry lost its prefix")
+	}
+}
+
+// `gortex daemon reload` maps a configured bare root like warmup does: the
+// HEAD worktree registers under the bare entry's prefix, the config is left
+// as written, and a second reload neither re-registers nor retires it.
+func TestReloadKeepsConfiguredBareRootMapped(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	git := familyTestGit(t)
+	repo, mainWT := bareFamily(t, git)
+	ctx := context.Background()
+	gc := f.cm.Global()
+	if err := gc.AddRepo(config.RepoEntry{Path: repo}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gc.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := f.lc.ApplyReload(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := f.mi.GetMetadata("repo")
+	if first.Added != 1 || meta == nil || !samePathForTest(meta.RootPath, mainWT) {
+		t.Fatalf("reload added=%d meta=%+v, want repo registered at %s", first.Added, meta, mainWT)
+	}
+	if repos := gc.Repos; len(repos) != 1 || !samePathForTest(repos[0].Path, repo) {
+		t.Fatalf("reload rewrote the config: %+v", repos)
+	}
+
+	second, err := f.lc.ApplyReload(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Added != 0 || second.Removed != 0 || f.mi.GetMetadata("repo") == nil {
+		t.Fatalf("second reload added=%d removed=%d; the mapped repository must stay as it is", second.Added, second.Removed)
+	}
 }
