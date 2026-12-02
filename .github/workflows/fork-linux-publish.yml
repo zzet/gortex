@@ -1,0 +1,37 @@
+name: Publish fork Linux prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing rcarmo prerelease tag
+        required: true
+        type: string
+      run-id:
+        description: Successful Fork Linux binaries run ID for this tag
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-fork-linux-prerelease
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'rcarmo/gortex' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify the build and publish its archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_RUN: ${{ inputs.run-id }}
+        run: bash scripts/publish-fork-linux.sh "$RELEASE_TAG" "$BUILD_RUN"
