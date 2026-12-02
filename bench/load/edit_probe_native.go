@@ -177,15 +177,11 @@ func (s *editProbeState) signalAck() {
 	s.ackOnce.Do(func() { close(ready) })
 }
 
-func (s *editProbeState) firstCorrectComplete() bool {
+func (s *editProbeState) visibilityProbesFinished() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, value := range s.record.FirstCorrect {
-		if value.Value == nil {
-			return false
-		}
-	}
-	return true
+	_, finished := editProbeVisibility(s.record.FirstCorrect)
+	return finished
 }
 
 // A native write runs at its due time, or once its dependency is met: the
@@ -270,7 +266,7 @@ func (r *editProbeRuntime) doNativeWrite(ctx context.Context, step editProbeStep
 			s.record.Readback = measured(float64(end.Sub(started))/float64(time.Millisecond), "ms")
 			s.mu.Unlock()
 		}
-		for callCtx.Err() == nil && !s.firstCorrectComplete() {
+		for callCtx.Err() == nil && !s.visibilityProbesFinished() {
 			if waitContext(callCtx, editProbePeriod) != nil {
 				break
 			}

@@ -289,6 +289,7 @@ type editProbeState struct {
 	sinkMu                                            sync.Mutex
 	rawBytes                                          int
 	rawAccepted                                       int
+	rawOracleBytes                                    map[string]int // scoped background probe evidence, under sinkMu
 	rawLogicalBytes                                   int64
 	rawLimit                                          int // per-edit cap; zero is the default
 	losslessEvidence                                  bool
@@ -743,6 +744,16 @@ func (s *editProbeState) emit(value any) error {
 	s.rawPending = append(s.rawPending, data...)
 	s.rawPending = append(s.rawPending, '\n')
 	s.rawAccepted += len(data) + 1
+	if s.rawOracleBytes != nil {
+		row, _ := value.(map[string]any)
+		purpose, _ := row["purpose"].(string)
+		if oracle, background := strings.CutPrefix(purpose, "oracle:"); background {
+			s.rawOracleBytes[oracle] += len(data) + 1
+		} else if row["event"] == "probe" {
+			oracle, _ := row["oracle"].(string)
+			s.rawOracleBytes[oracle] += len(data) + 1
+		}
+	}
 	s.rawLogicalBytes += int64(logicalBytes)
 	if s.losslessEvidence {
 		if purpose, payload, ok := evidencePayload(value); ok {
@@ -1104,7 +1115,17 @@ func (r *editProbeRuntime) probe(probeCtx context.Context, cancel context.Cancel
 	}
 	corpus := repo.Corpus
 	corpus.EditOutput = r.stepProbeMode(s.step)
-	for index, oracle := range editProbeOracles(corpus, s.step) {
+	oracles := editProbeOracles(corpus, s.step)
+	oracleBudget := 0
+	if len(oracles) != 0 && !r.plan.GateModes && corpus.EditOutput == "toon" && (s.step.Deleted || corpus.EditKind == "change_signature") {
+		// Share half the edit spool among the background oracles, leaving
+		// headroom for in-flight answers, the ACK, readbacks and receipts.
+		oracleBudget = s.rawCap() / (2 * len(oracles))
+		s.sinkMu.Lock()
+		s.rawOracleBytes = make(map[string]int, len(oracles))
+		s.sinkMu.Unlock()
+	}
+	for index, oracle := range oracles {
 		if r.plan.GateModes && r.stepProbeMode(s.step) != "compact" && !isEditConsumer(oracle.name) {
 			oracle.call.Arguments = copyJSON(oracle.call.Arguments)
 			oracle.call.Arguments["require_fresh"] = true
@@ -1120,6 +1141,15 @@ func (r *editProbeRuntime) probe(probeCtx context.Context, cancel context.Cancel
 					cancel()
 					return
 				}
+				if oracleBudget > 0 && !isEditConsumer(oracle.name) {
+					stop, err := s.stopAtOracleBudget(oracle.name, oracleBudget)
+					if err != nil {
+						cancel()
+					}
+					if stop {
+						return
+					}
+				}
 				select {
 				case <-probeCtx.Done():
 					return
@@ -1128,6 +1158,37 @@ func (r *editProbeRuntime) probe(probeCtx context.Context, cancel context.Cancel
 			}
 		})
 	}
+}
+
+const editProbeOracleBudgetReason = "background oracle evidence budget reached"
+
+// Stop only between polls so every completed observation stays in the spool.
+// A single oversized reply is still subject to the normal hard edit cap.
+func (s *editProbeState) stopAtOracleBudget(oracle string, budget int) (bool, error) {
+	s.sinkMu.Lock()
+	used := s.rawOracleBytes[oracle]
+	s.sinkMu.Unlock()
+	if used < budget {
+		return false, nil
+	}
+	err := s.emit(map[string]any{"event": "oracle_budget_reached", "oracle": oracle, "accepted_bytes": used, "limit_bytes": budget})
+	s.mu.Lock()
+	if s.record.FirstCorrect[oracle].Value == nil {
+		s.record.FirstCorrect[oracle] = unavailable("ms", editProbeOracleBudgetReason)
+	}
+	s.mu.Unlock()
+	return true, err
+}
+
+func editProbeVisibility(firstCorrect map[string]Metric) (allCorrect, finished bool) {
+	allCorrect, finished = true, true
+	for _, observed := range firstCorrect {
+		if observed.Value == nil {
+			allCorrect = false
+			finished = finished && observed.Reason == editProbeOracleBudgetReason
+		}
+	}
+	return allCorrect, finished
 }
 
 func (r *editProbeRuntime) repeatFoldable(s *editProbeState, oracle editProbeOracle) bool {
@@ -1533,12 +1594,7 @@ func (r *editProbeRuntime) finishEditAfterACK(ctx, callCtx context.Context, s *e
 						r.settlePendingLocked(s)
 						s.noteGraphTerminalLocked(statusIdentity.Finished)
 					}
-					all := true
-					for _, value := range s.record.FirstCorrect {
-						if value.Value == nil {
-							all = false
-						}
-					}
+					all, probesFinished := editProbeVisibility(s.record.FirstCorrect)
 					terminal := s.record.GraphTerminal
 					qualifiedCandidate := s.record.coalescedStatus != nil || s.record.functionalUnavailableStatus != nil
 					qualifiedTiers := s.record.MutationTiers
@@ -1558,7 +1614,7 @@ func (r *editProbeRuntime) finishEditAfterACK(ctx, callCtx context.Context, s *e
 					}
 					coverage := consumersDone && r.gateModeComplete(step)
 					*wait = editProbeReceiptWait{entered: true, observed: true, terminal: terminal, allCorrect: all, coverage: coverage, qualified: qualifiedCandidate, freshTiers: coalescedFreshTiers(qualifiedTiers)}
-					if coverage && editProbeFinishedWithQualification(terminal, all, r.requireAccounting, accounting, qualifiedCandidate, qualifiedTiers) {
+					if coverage && editProbeFinishedWithQualification(terminal, probesFinished, r.requireAccounting, accounting, qualifiedCandidate, qualifiedTiers) {
 						break
 					}
 					// A deadline now would be attributed to accounting alone.
