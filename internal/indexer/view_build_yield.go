@@ -3,8 +3,6 @@ package indexer
 import (
 	"context"
 	"sync"
-
-	"github.com/zzet/gortex/internal/runtimeactivity"
 )
 
 // CheckoutCycle.YieldedTo distinguishes a queued view build from pressure
@@ -53,40 +51,31 @@ type buildCommitPointKey struct{}
 // through reachBuildCommitPoint. The caller must call close when its cycle
 // ends.
 func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int) (context.Context, *backgroundLaneYield) {
-	yield, withdraw := gate.NoteYieldable(yields)
+	yield, pressure, withdraw := gate.noteYieldable(yields, true)
 	if yield == nil {
 		withdraw()
 		return ctx, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	y := &backgroundLaneYield{cancel: cancel, withdraw: withdraw, stop: make(chan struct{})}
-	y.watch(ctx, gate, yield)
+	y.watch(ctx, gate, yield, pressure)
 	return context.WithValue(ctx, buildCommitPointKey{}, y), y
 }
 
-func (y *backgroundLaneYield) watch(ctx context.Context, gate *ViewBuildGate, yield <-chan struct{}) {
+func (y *backgroundLaneYield) watch(ctx context.Context, gate *ViewBuildGate, yield, pressure <-chan struct{}) {
 	if ctx.Err() != nil {
 		return
 	}
-	var busy bool
-	var rise <-chan struct{}
-	select {
-	case <-yield: // The gate already has a reason for this arm.
-	default:
-		busy, rise = runtimeactivity.InteractivePressureRise()
-	}
 	go func() {
-		reason := laneYieldedToPressure
-		if !busy {
-			select {
-			case <-yield:
-				reason = "" // Keep the reason recorded under the gate lock.
-			case <-rise:
-			case <-y.stop:
-				return
-			case <-ctx.Done():
-				return
-			}
+		var reason string
+		select {
+		case <-yield: // Keep the reason recorded under the gate lock.
+		case <-pressure:
+			reason = laneYieldedToPressure
+		case <-y.stop:
+			return
+		case <-ctx.Done():
+			return
 		}
 		if ctx.Err() == nil {
 			if accepted := gate.resolveYieldRequest(yield, reason); accepted != "" && ctx.Err() == nil {
@@ -172,7 +161,7 @@ func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous
 	if previous == nil || !previous.commit() {
 		return previous, ctx.Err()
 	}
-	yield, withdraw := gate.NoteYieldable(0)
+	yield, pressure, withdraw := gate.noteYieldable(0, true)
 	if yield == nil {
 		withdraw()
 		return previous, nil
@@ -181,7 +170,7 @@ func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous
 	previous.mu.Lock()
 	previous.next = next
 	previous.mu.Unlock()
-	next.watch(ctx, gate, yield)
+	next.watch(ctx, gate, yield, pressure)
 	return next, nil
 }
 

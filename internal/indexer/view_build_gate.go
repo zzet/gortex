@@ -479,28 +479,45 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 // (which never fires). withdraw disarms it (at the holder's commit point,
 // say, after which giving up would waste more than it saves).
 func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdraw func()) {
+	yield, _, withdraw = g.noteYieldable(yields, false)
+	return yield, withdraw
+}
+
+// noteYieldable captures the next pressure rise during arm registration for
+// callers starting a worker. Even a pulse before the worker runs then closes
+// the signal for this arm.
+func (g *ViewBuildGate) noteYieldable(yields int, watchPressure bool) (yield, pressure <-chan struct{}, withdraw func()) {
 	if g == nil {
-		return nil, func() {}
+		return nil, nil, func() {}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.active || g.activePriority != ViewBuildBackground {
-		return nil, func() {}
+		return nil, nil, func() {}
 	}
 	if yields >= maxViewBuildYields {
 		g.yieldRefusals++
-		return nil, func() {}
+		return nil, nil, func() {}
+	}
+	interactive := len(g.interactive) > 0
+	var busy bool
+	if !interactive {
+		if watchPressure {
+			busy, pressure = runtimeactivity.InteractivePressureRise()
+		} else {
+			busy, _ = runtimeactivity.InteractivePressure()
+		}
 	}
 	if g.yield == nil {
 		g.yield, g.yieldReason = make(chan struct{}), ""
 	}
 	armed := g.yield
-	if len(g.interactive) > 0 {
+	if interactive {
 		g.requestYieldLocked(laneYieldedToInteractive)
-	} else if busy, _ := runtimeactivity.InteractivePressure(); busy {
+	} else if busy {
 		g.requestYieldLocked(laneYieldedToPressure)
 	}
-	return armed, func() {
+	return armed, pressure, func() {
 		g.mu.Lock()
 		if g.yield == armed {
 			g.yield, g.yieldReason = nil, ""
