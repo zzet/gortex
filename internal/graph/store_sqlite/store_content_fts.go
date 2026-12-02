@@ -265,6 +265,21 @@ func (s *Store) replaceContentFiles(
 	files []graph.ContentFTSFileReplacement,
 	repoPrefix string,
 ) (contentFTSReplaceStats, error) {
+	return s.writeContentFileGroups(files, repoPrefix, false)
+}
+
+// ReconcileContentFTSFiles replaces the complete section set for online edits
+// while preserving matching documents. Cold import uses ReplaceContentFiles.
+func (s *Store) ReconcileContentFTSFiles(repoPrefix string, files []graph.ContentFTSFileReplacement) error {
+	_, err := s.writeContentFileGroups(files, repoPrefix, true)
+	return err
+}
+
+func (s *Store) writeContentFileGroups(
+	files []graph.ContentFTSFileReplacement,
+	repoPrefix string,
+	preserveMatching bool,
+) (contentFTSReplaceStats, error) {
 	var stats contentFTSReplaceStats
 	files = normalizeContentReplacements(files)
 	if len(files) == 0 {
@@ -292,7 +307,7 @@ func (s *Store) replaceContentFiles(
 		if end == start {
 			return stats, fmt.Errorf("content replacement made no progress at file %q", files[start].FilePath)
 		}
-		if err := s.replaceContentFileGroupLocked(repoPrefix, files[start:end], &stats); err != nil {
+		if err := s.replaceContentFileGroupLocked(repoPrefix, files[start:end], &stats, preserveMatching); err != nil {
 			return stats, err
 		}
 		start = end
@@ -304,6 +319,7 @@ func (s *Store) replaceContentFileGroupLocked(
 	repoPrefix string,
 	files []graph.ContentFTSFileReplacement,
 	stats *contentFTSReplaceStats,
+	preserveMatching bool,
 ) error {
 	paths := make([]string, len(files))
 	itemCount := 0
@@ -321,26 +337,33 @@ func (s *Store) replaceContentFileGroupLocked(
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
-	predicate := `view_gen = ?
+	items := make([]graph.ContentFTSItem, 0, itemCount)
+	for _, file := range files {
+		items = append(items, file.Items...)
+	}
+	if preserveMatching && len(items) > 0 {
+		items, err = s.reconcileContentFileGroupTx(tx, repoPrefix, pathsJSON, items)
+		if err != nil {
+			return err
+		}
+	} else {
+		predicate := `view_gen = ?
 AND repo_prefix = ?
 AND file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))`
-	if _, err := deleteContentFTSByOwnershipTx(tx, predicate, s.viewGen, repoPrefix, pathsJSON); err != nil {
-		return err
+		if _, err := deleteContentFTSByOwnershipTx(tx, predicate, s.viewGen, repoPrefix, pathsJSON); err != nil {
+			return err
+		}
+		stats.ftsDeleteStatements++
+		stats.ownershipDeleteStatements++
 	}
-	stats.ftsDeleteStatements++
-	stats.ownershipDeleteStatements++
 
-	if itemCount > 0 {
+	if len(items) > 0 {
 		nextRowid, err := nextFTSRowIDTx(tx, "content_fts")
 		if err != nil {
 			return err
 		}
 		stats.allocatorQueries++
 
-		items := make([]graph.ContentFTSItem, 0, itemCount)
-		for _, file := range files {
-			items = append(items, file.Items...)
-		}
 		for start := 0; start < len(items); start += contentInsertChunkRows {
 			end := minInt(start+contentInsertChunkRows, len(items))
 			chunk := items[start:end]

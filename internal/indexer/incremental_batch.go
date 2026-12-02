@@ -2138,8 +2138,8 @@ func (idx *Indexer) replaceIncrementalContentBatch(stages []*incrementalBatchSta
 			Items:    collectContentItems(stage.result.Nodes),
 		})
 	}
-	if replacer, ok := searcher.(graph.ContentFTSBatchReplacer); ok {
-		if err := replacer.ReplaceContentFiles(idx.repoPrefix, replacements); err != nil {
+	if writeFiles := incrementalContentFileWriter(searcher); writeFiles != nil {
+		if err := writeFiles(idx.repoPrefix, replacements); err != nil {
 			idx.logger.Warn("indexer: batched incremental content replacement failed; retaining full text",
 				zap.Int("files", len(replacements)), zap.Error(err))
 			return
