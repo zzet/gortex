@@ -75,6 +75,9 @@ type requestView struct {
 	// routed checkout's root. Empty for a view of a committed tree, which is
 	// the whole difference a filesystem-backed capability turns on.
 	viewRoot string
+	// checkoutRouteBuilding belongs to the selected checkout even when its
+	// core reader falls back to the base corpus.
+	checkoutRouteBuilding bool
 	// suppressBufferOverlay is set only for an unavailable checkout's
 	// primary-base fallback. Grace answers must exclude both persisted dirty
 	// state and session buffers; a normal cold-build fallback may still compose
@@ -2345,6 +2348,7 @@ func viewFallback(strict bool, rider *graphview.ViewRider, err error) (*requestV
 		return nil, err
 	}
 	reason := graphview.CodeOf(err)
+	checkoutRouteBuilding := rider.CheckoutID != "" && reason == graphview.CodeViewBuilding
 	if reason == "" {
 		reason = graphview.CodeViewBuilding
 	}
@@ -2352,9 +2356,10 @@ func viewFallback(strict bool, rider *graphview.ViewRider, err error) (*requestV
 		return nil, markErr
 	}
 	return &requestView{
-		kind:     requestViewKindBase,
-		rider:    rider,
-		declared: baseFallbackCompleteness(),
+		kind:                  requestViewKindBase,
+		rider:                 rider,
+		declared:              baseFallbackCompleteness(),
+		checkoutRouteBuilding: checkoutRouteBuilding,
 	}, nil
 }
 
