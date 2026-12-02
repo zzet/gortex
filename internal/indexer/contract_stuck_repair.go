@@ -864,6 +864,30 @@ func (r *ContractStuckRepair) headerRepairDue(state *contractRepoRepair, now tim
 	return waited && !now.Before(state.headerRetryAt)
 }
 
+// waitContractHeaderRepairLane retries an unexecuted write's admission.
+// tryExclusive returns all partial admission before a contended repair waits.
+func waitContractHeaderRepairLane(ctx context.Context, lane *repositoryMutationCoordinator) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if release, ok := lane.tryExclusive(OutputEntryContractBaseline); ok {
+			return release, nil
+		}
+		lane.mu.Lock()
+		closed := lane.closed
+		lane.mu.Unlock()
+		if closed {
+			return nil, errRepositoryMutationCoordinatorClosed
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(contractRepairLanePoll):
+		}
+	}
+}
+
 // repairHeader reacquires the same batch and repository admission for each
 // baseline write. The source reconstruction between those writes owns neither.
 func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractRepoRepair, header *contractHeaderRepair) {
@@ -876,12 +900,9 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 	options.rebuildBaseline = state.rebuildBaseline
 	firstWrite := true
 	err := reconcilePrimaryContractBaselineWithAdmission(ctx, options, repo, func(write func() error) error {
-		if err := ctx.Err(); err != nil {
+		release, err := waitContractHeaderRepairLane(ctx, header.lane)
+		if err != nil {
 			return err
-		}
-		release, ok := header.lane.tryExclusive(OutputEntryContractBaseline)
-		if !ok {
-			return errors.New("contract header repair: baseline lane busy")
 		}
 		defer release()
 		idx, root, err := r.repoIndexer(repo)
