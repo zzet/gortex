@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
@@ -160,6 +161,37 @@ func TestNewSharedServer_LifecyclesDefaultToSqlite(t *testing.T) {
 	}
 	if !LifecycleDaemon.Writable() {
 		t.Error("the daemon lifecycle owns a durable store")
+	}
+}
+
+func TestNewSharedServer_LogsMisplacedWorkspaceSemanticSettings(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	if err := os.WriteFile(filepath.Join(root, ".gortex.yaml"), []byte("semantic:\n  eager_lsp: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	conf := config.Default()
+	conf.Semantic.Enabled = false
+	stack, err := NewSharedServer(SharedServerConfig{
+		Lifecycle:         LifecycleDaemon,
+		BackendPath:       filepath.Join(root, "store.sqlite"),
+		Config:            conf,
+		Logger:            zap.New(core),
+		Embedder:          EmbedderRequest{FlagChanged: true},
+		SavingsPath:       filepath.Join(root, "savings.sqlite"),
+		SavingsLegacyJSON: filepath.Join(root, "savings.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stack.Close() })
+
+	stack.ConfigMgr.LoadWorkspaceConfig("repo", root)
+	if n := logs.FilterMessage("workspace semantic batch settings do not configure the daemon").Len(); n != 1 {
+		t.Errorf("workspace semantic settings warnings = %d, want 1", n)
 	}
 }
 
