@@ -14,7 +14,7 @@ const analysisHotspotsComponent = "outline_hotspots_v1"
 const MaxAnalysisHotspotsBytes = 1 << 20
 
 // LoadAnalysisHotspots reads an optional ranking for the active analysis of
-// this payload view. Missing and oversized blobs both miss the cache.
+// this payload view. Only BLOB storage gives a byte count from length().
 func (s *Store) LoadAnalysisHotspots(ctx context.Context, generationID int64) ([]byte, error) {
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return nil, err
@@ -27,7 +27,7 @@ func (s *Store) LoadAnalysisHotspots(ctx context.Context, generationID int64) ([
 		JOIN analysis_active_generation a ON a.generation_id = b.generation_id
 		JOIN analysis_generations g ON g.generation_id = a.generation_id AND g.view_gen = a.view_gen
 		WHERE a.view_gen = ? AND a.slot = 1 AND a.generation_id = ? AND g.state = ?
-		  AND b.component = ? AND length(b.payload) <= ?`,
+		  AND b.component = ? AND typeof(b.payload) = 'blob' AND length(b.payload) <= ?`,
 		s.viewGen, generationID, analysisGenerationReady, analysisHotspotsComponent, MaxAnalysisHotspotsBytes,
 	).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
