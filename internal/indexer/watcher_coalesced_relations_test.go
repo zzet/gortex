@@ -221,7 +221,9 @@ func assertQueuedToolEditsCoalesce(t *testing.T, root string, idx *Indexer, watc
 
 func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) {
 	const paths = 4096
-	w := &Watcher{pointDrainOwners: 2, pendingGeneration: make(map[string]uint64)}
+	w := &Watcher{pendingGeneration: make(map[string]uint64)}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.notePointPatchWork(time.Millisecond, 1)
 	for i := paths; i > 0; i-- { // timers become ready out of admission order
 		path := strconv.Itoa(i)
@@ -233,11 +235,9 @@ func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) 
 	require.Nil(t, w.readyToolPoints.byPath["1"], "new admission invalidates the previously ready callback")
 	require.Nil(t, w.readyToolPoints.byPath["2"], "completion removes the ready callback from the ordered queue")
 	w.readyToolPoints.add(pointTimerWork{path: "1", generation: paths + 1})
-	require.Empty(t, w.takeReadyToolPoints(), "a finishing callback leaves queued work with the remaining owner")
-	require.Equal(t, paths-1, w.readyToolPoints.Len())
 	next := uint64(3)
 	for remaining := paths - 1; remaining > 0; {
-		ready := w.takeReadyToolPoints()
+		ready := w.takeReadyToolPointsLocked()
 		require.Len(t, ready, min(toolPointBatchLimit, remaining))
 		require.LessOrEqual(t, cap(ready), toolPointBatchLimit, "the drain allocates only its bounded set")
 		for _, work := range ready {
@@ -248,18 +248,20 @@ func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) 
 		require.Equal(t, remaining, w.readyToolPoints.Len())
 	}
 	require.Equal(t, uint64(paths+2), next)
-	require.Empty(t, w.takeReadyToolPoints())
-	require.Zero(t, w.pointDrainOwners)
+	require.Empty(t, w.takeReadyToolPointsLocked())
+	require.False(t, w.drainingToolPoints)
 }
 
 func TestReadyToolPointBatchUsesInitialWorkBudget(t *testing.T) {
-	w := &Watcher{pointDrainOwners: 1}
+	w := &Watcher{}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	for i := 1; i <= 6; i++ {
 		w.readyToolPoints.add(pointTimerWork{path: strconv.Itoa(i), generation: uint64(i)})
 	}
 	// The tracked baseline took about 600 ms per patch. It allows three
 	// paths under a two-second work estimate until this watcher has samples.
-	require.Len(t, w.takeReadyToolPoints(), 3)
+	require.Len(t, w.takeReadyToolPointsLocked(), 3)
 	require.Equal(t, 3, w.readyToolPoints.Len())
 }
 
@@ -376,6 +378,91 @@ func TestBusyWatcherOwnerParksToolPointsWithinItsRepository(t *testing.T) {
 			require.Len(t, frontiers, 2, "queued edits should share one follow-up resolver")
 			require.ElementsMatch(t, []string{"queued1.go", "queued2.go"}, frontiers[1])
 		})
+	}
+}
+
+func TestOverlappingWatcherOwnersHandOffParkedToolPoints(t *testing.T) {
+	root, idx, watcher := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
+	watcher.config.DebounceMs = 1
+	first, second := filepath.Join(root, "first.go"), filepath.Join(root, "second.go")
+	firstReady, secondReady := make(chan struct{}), make(chan struct{})
+	firstRelease, secondRelease := make(chan struct{}), make(chan struct{})
+	finishFirst := sync.OnceFunc(func() { close(firstRelease) })
+	finishSecond := sync.OnceFunc(func() { close(secondRelease) })
+	batchReady, batchRelease := make(chan struct{}), make(chan struct{})
+	finishBatch := sync.OnceFunc(func() { close(batchRelease) })
+	t.Cleanup(func() {
+		finishFirst()
+		finishSecond()
+		finishBatch()
+		require.NoError(t, watcher.Stop())
+	})
+	watcher.mutationBeforeComplete = func(path string, _ uint64) {
+		switch path {
+		case first:
+			close(firstReady)
+			<-firstRelease
+		case second:
+			close(secondReady)
+			<-secondRelease
+		}
+	}
+	idx.incrementalCatchupHook = func(kind string, files []string) {
+		if kind == "resolve" && len(files) == 2 {
+			close(batchReady)
+			<-batchRelease
+		}
+	}
+	waitFor := func(ready <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal(what)
+		}
+	}
+	for _, owner := range []struct {
+		path  string
+		ready <-chan struct{}
+	}{{first, firstReady}, {second, secondReady}} {
+		writeTestFile(t, owner.path, "package main\nfunc Lead() { Target() }\n")
+		_, err := watcher.EnqueueFileMutation(t.Context(), owner.path)
+		require.NoError(t, err)
+		waitFor(owner.ready, "ordinary owner did not reach its completion boundary")
+	}
+	queueTool := func(name string) *MutationTicket {
+		t.Helper()
+		path := filepath.Join(root, name)
+		writeTestFile(t, path, "package main\nfunc Queued() { Target() }\n")
+		ticket, err := watcher.EnqueueToolMutation(t.Context(), path)
+		require.NoError(t, err)
+		require.NotNil(t, ticket)
+		require.Eventually(t, func() bool {
+			watcher.mu.Lock()
+			defer watcher.mu.Unlock()
+			return watcher.readyToolPoints.byPath[path] != nil
+		}, time.Second, time.Millisecond, "tool point should park")
+		return ticket
+	}
+	queued := []*MutationTicket{queueTool("queued1.go"), queueTool("queued2.go")}
+	finishFirst()
+	waitFor(batchReady, "first finishing owner did not start a batch while the second owner remained active")
+	queued = append(queued, queueTool("queued3.go"))
+	finishSecond()
+	require.Eventually(t, func() bool {
+		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
+		return watcher.pointDrainOwners == 0
+	}, time.Second, time.Millisecond, "ordinary owners should finish independently of the active drain")
+	watcher.mu.Lock()
+	stillQueued := watcher.readyToolPoints.Len()
+	watcher.mu.Unlock()
+	require.Equal(t, 1, stillQueued, "a second finishing owner must not claim work already assigned to a drain")
+	finishBatch()
+	for _, ticket := range queued {
+		result := awaitMutationSetTicket(t, ticket)
+		require.NoError(t, result.Err)
+		require.Equal(t, ticket.Generation, result.AppliedGeneration)
 	}
 }
 

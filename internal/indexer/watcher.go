@@ -213,6 +213,7 @@ type Watcher struct {
 	stopping               bool
 	asyncWork              sync.WaitGroup
 	pointDrainOwners       int                 // watcher callbacks that can hand off the ready points, guarded by mu
+	drainingToolPoints     bool                // one callback owns the ready point drain, guarded by mu
 	readyToolPoints        readyToolPointQueue // newest ready generation per path, guarded by mu
 	pointPatchWorkNS       atomic.Int64        // smoothed in-lane work per path
 	failedToolPointBefore  map[string]pointChangeBefore

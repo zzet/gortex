@@ -80,7 +80,7 @@ func (w *Watcher) runPointTimer(work pointTimerWork) {
 	w.mu.Lock()
 	tool := !w.stopping && work.retry == 0 && w.pendingGeneration[work.path] == work.generation &&
 		w.mutationWaiters[work.path][work.generation].tool && !dependencyManifestPath(filepath.ToSlash(work.path))
-	if tool && w.pointDrainOwners > 0 {
+	if tool && (w.pointDrainOwners > 0 || w.drainingToolPoints) {
 		observation := work.observation
 		work.observation = nil // a shared executor cannot inherit a point callback's timing
 		w.readyToolPoints.add(work)
@@ -99,16 +99,25 @@ func (w *Watcher) runPointTimer(work pointTimerWork) {
 }
 
 func (w *Watcher) finishPointDrainOwner() {
-	for {
-		ready := w.takeReadyToolPoints()
-		switch len(ready) {
-		case 0:
-			return
-		case 1:
+	w.mu.Lock()
+	w.pointDrainOwners--
+	if w.drainingToolPoints {
+		w.mu.Unlock()
+		return
+	}
+	// Other watcher callbacks can still be active. Hand off after any owner
+	// finishes so overlapping callbacks cannot keep ready edits parked.
+	ready := w.takeReadyToolPointsLocked()
+	w.mu.Unlock()
+	for len(ready) > 0 {
+		if len(ready) == 1 {
 			w.runPointTimerWork(ready[0])
-		default:
+		} else {
 			w.runToolPointBatch(ready)
 		}
+		w.mu.Lock()
+		ready = w.takeReadyToolPointsLocked()
+		w.mu.Unlock()
 	}
 }
 
@@ -132,22 +141,19 @@ func (w *Watcher) runPointTimerWork(work pointTimerWork) {
 	}
 }
 
-func (w *Watcher) takeReadyToolPoints() []pointTimerWork {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.pointDrainOwners--
-	if w.pointDrainOwners > 0 {
-		return nil // the last owner will take the next set
-	}
+// takeReadyToolPointsLocked keeps the drain reserved across sets and releases
+// it atomically with observing an empty queue under mu.
+func (w *Watcher) takeReadyToolPointsLocked() []pointTimerWork {
 	if w.stopping || w.readyToolPoints.Len() == 0 {
 		w.readyToolPoints = readyToolPointQueue{}
+		w.drainingToolPoints = false
 		return nil
 	}
+	w.drainingToolPoints = true
 	ready := make([]pointTimerWork, min(w.readyToolPoints.Len(), w.pointBatchLimit()))
 	for i := range ready {
 		ready[i] = heap.Pop(&w.readyToolPoints).(*readyToolPoint).pointTimerWork
 	}
-	w.pointDrainOwners++
 	return ready
 }
 
