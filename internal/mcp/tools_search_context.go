@@ -103,14 +103,24 @@ func fetchAndMergeBM25TimedContextErr(ctx context.Context, eng *query.Engine, or
 		merged = append(merged, node)
 	}
 
-	// The exact-name rescue has no request-aware reader capability in the
-	// captured contract. Bracket it so cancellation never starts it after a
-	// canceled BM25 call and never publishes its partial result.
+	// Keep the exact-name rescue batched. An admitted read failure must
+	// discard the candidates already returned by primary and expanded BM25.
 	if ctx.Err() != nil {
 		return nil, 0, ctx.Err()
 	}
 	if rdr, ok := graphReaderFromEngine(eng); ok {
-		nameMap := rdr.FindNodesByNames(cleanedExpansion)
+		var nameMap map[string][]*graph.Node
+		if checked, ok := rdr.(interface {
+			FindNodesByNamesContext(context.Context, []string) (map[string][]*graph.Node, error)
+		}); ok {
+			var err error
+			nameMap, err = checked.FindNodesByNamesContext(graph.WithSymbolSearchRead(ctx), cleanedExpansion)
+			if err != nil {
+				return nil, 0, err
+			}
+		} else {
+			nameMap = rdr.FindNodesByNames(cleanedExpansion)
+		}
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()
 		}

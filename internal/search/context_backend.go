@@ -726,14 +726,14 @@ func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSym
 	}
 	hits, rest, err := src.SymbolExactHitsViewGenerations(ctx, query, nil, viewGens, limit)
 	if err != nil {
-		return nil, err
+		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
 	}
 	if hits == nil {
 		hits = make(map[int64][]graph.SymbolHit, len(viewGens))
 	}
 	ranked, declined, err := ranker.RankGenerations(ctx, rest, query, nil, limit)
 	if err != nil {
-		return nil, err
+		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
 	}
 	for generation, generationHits := range ranked {
 		ftsRankedGenerations.Add(1)
@@ -754,6 +754,17 @@ func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSym
 		}
 	}
 	return hits, nil
+}
+
+// The optimized ranker's storage reads are raw. The FTS5 fallback above
+// goes through its classified Store entry point and must not be counted again.
+func classifyOptimizedSymbolRead(ctx context.Context, backend contextViewGenerationSymbolSearcher, err error) error {
+	if classifier, ok := backend.(interface {
+		ClassifySymbolSearchReadError(context.Context, error) error
+	}); ok {
+		return classifier.ClassifySymbolSearchReadError(ctx, err)
+	}
+	return err
 }
 
 func (b *SymbolSearcherBackend) SearchSymbolBundlesPathScopedContext(ctx context.Context, query string, repos, paths []string, limit int) ([]SymbolBundle, bool) {

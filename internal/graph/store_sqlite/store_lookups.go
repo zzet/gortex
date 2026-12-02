@@ -269,6 +269,11 @@ func (s *Store) GetNodeContext(ctx context.Context, id string) (*graph.Node, err
 // Partial results are returned with an error so safety-sensitive callers can
 // retain evidence while marking their result incomplete.
 func (s *Store) GetNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
+	result, err := s.getNodesByIDsContext(ctx, ids)
+	return checkedSymbolRead(s, ctx, result, err)
+}
+
+func (s *Store) getNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

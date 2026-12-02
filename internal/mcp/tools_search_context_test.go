@@ -321,3 +321,42 @@ func TestSearchSymbolsContextHealthyScopedMiss(t *testing.T) {
 	require.Contains(t, counter.rows(), "SearchSymbolBundlesRepoScopedContext")
 	require.NotContains(t, counter.rows(), "SearchSymbolBundlesContext")
 }
+
+type symbolNameBatchFaultReader struct {
+	*graph.Graph
+	fault       error
+	legacyReads int
+	checked     [][]string
+}
+
+func (r *symbolNameBatchFaultReader) FindNodesByNames([]string) map[string][]*graph.Node {
+	r.legacyReads++
+	return nil
+}
+
+func (r *symbolNameBatchFaultReader) FindNodesByNamesContext(_ context.Context, names []string) (map[string][]*graph.Node, error) {
+	r.checked = append(r.checked, append([]string(nil), names...))
+	return nil, r.fault
+}
+
+func TestSearchSymbolsContextLateAssistNameFaultWithholdsCandidates(t *testing.T) {
+	fault := injectedSymbolStoreFault{code: sqlite3.SQLITE_BUSY}
+	reader := &symbolNameBatchFaultReader{Graph: graph.New(), fault: fault}
+	engine := query.NewEngine(reader)
+	engine.SetRerank(nil)
+	engine.SetSearch(&searchSymbolsContextBackend{
+		bundles: []search.SymbolBundle{{Node: &graph.Node{
+			ID: "repo/worker.go::SearchWorker", Name: "SearchWorker", Kind: graph.KindFunction,
+		}}},
+	})
+	nodes, _, err := fetchAndMergeBM25TimedContextErr(t.Context(), engine, "search worker", []string{"Worker"}, 5, query.QueryOptions{}, nil)
+	require.ErrorIs(t, err, fault)
+	require.Empty(t, nodes, "a late fault discards the successful primary candidates")
+	require.Equal(t, [][]string{{"Worker"}}, reader.checked)
+	require.Zero(t, reader.legacyReads)
+
+	result, err := symbolSearchRetrievalFailure(t.Context(), err)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Contains(t, result.Content[0].(mcpgo.TextContent).Text, "store_busy")
+}

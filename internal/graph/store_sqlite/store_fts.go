@@ -1120,7 +1120,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 	var err error
 	if len(missIDs) > 0 {
 		legStart := bundleLegStart(stats)
-		nodes, err = s.GetNodesByIDsContext(ctx, missIDs)
+		nodes, err = s.getNodesByIDsContext(ctx, missIDs)
 		if err != nil {
 			return nil, err
 		}

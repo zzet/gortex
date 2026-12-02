@@ -22,3 +22,21 @@ func BindReadContext(r Reader, ctx context.Context) Reader {
 	}
 	return r
 }
+
+type symbolSearchReadKey struct{}
+
+// WithSymbolSearchRead marks supplemental reads that must report search storage errors.
+func WithSymbolSearchRead(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if IsSymbolSearchRead(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, symbolSearchReadKey{}, true)
+}
+
+// IsSymbolSearchRead reports whether the caller is a checked symbol search.
+func IsSymbolSearchRead(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(symbolSearchReadKey{}) == true
+}

@@ -4070,8 +4070,19 @@ func (s *Store) GetNodesByIDs(ids []string) map[string]*graph.Node {
 // caller sees the same map[name][]*Node it would have built by
 // calling FindNodesByName N times.
 func (s *Store) FindNodesByNames(names []string) map[string][]*graph.Node {
+	results, _ := s.findNodesByNames(context.Background(), names, false)
+	return results
+}
+
+// FindNodesByNamesContext keeps the batched exact-name lookup cancellable.
+func (s *Store) FindNodesByNamesContext(ctx context.Context, names []string) (map[string][]*graph.Node, error) {
+	result, err := s.findNodesByNames(ctx, names, true)
+	return checkedSymbolRead(s, ctx, result, err)
+}
+
+func (s *Store) findNodesByNames(ctx context.Context, names []string, checked bool) (map[string][]*graph.Node, error) {
 	if len(names) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(names))
 	uniq := make([]string, 0, len(names))
@@ -4097,14 +4108,24 @@ func (s *Store) FindNodesByNames(names []string) map[string][]*graph.Node {
 			args = append(args, name)
 		}
 		args = append(args, s.viewGen)
-		for _, n := range s.queryNodesSQL(q, args...) {
+		var nodes []*graph.Node
+		if checked {
+			var err error
+			nodes, err = s.queryNodesSQLContext(ctx, q, args...)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			nodes = s.queryNodesSQL(q, args...)
+		}
+		for _, n := range nodes {
 			if n == nil {
 				continue
 			}
 			out[n.Name] = append(out[n.Name], n)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // -- BulkLoader implementation -------------------------------------------

@@ -303,3 +303,50 @@ func TestSymbolSearchContextBusyLockedAndTeardownAreDistinct(t *testing.T) {
 		})
 	}
 }
+
+// NewSymbolSearchFaultStoreForTest lets the external package inject a fault
+// below the production MCP FTS rank adapter without modifying a database.
+func NewSymbolSearchFaultStoreForTest(t *testing.T, code int) (*Store, func() []string) {
+	t.Helper()
+	conn := &symbolReadFaultConn{fault: &symbolReadFault{code: code}}
+	db := sql.OpenDB(symbolReadFaultConnector{conn: conn})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	return &Store{storeCore: &storeCore{db: db}}, func() []string {
+		return append([]string(nil), conn.statements...)
+	}
+}
+
+func TestSymbolSearchSupplementalReadErrorsCountOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		statement string
+		read      func(context.Context, *Store) error
+	}{
+		{
+			name:      "batched names",
+			statement: "WHERE name IN (",
+			read: func(ctx context.Context, store *Store) error {
+				_, err := store.FindNodesByNamesContext(ctx, []string{"Worker", "Sibling"})
+				return err
+			},
+		},
+		{
+			name:      "hydration",
+			statement: "WHERE id IN (",
+			read: func(ctx context.Context, store *Store) error {
+				_, err := store.GetNodesByIDsContext(ctx, []string{"repo/worker.go::Worker"})
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, statements := NewSymbolSearchFaultStoreForTest(t, sqlite3.SQLITE_LOCKED)
+			require.ErrorIs(t, tc.read(graph.WithSymbolSearchRead(t.Context()), store), ErrSymbolSearchBusy)
+			require.Len(t, statements(), 1)
+			require.Contains(t, statements()[0], tc.statement)
+			require.Equal(t, SymbolSearchErrorCounts{Busy: 1}, store.SymbolSearchErrors())
+			require.NotErrorIs(t, tc.read(t.Context(), store), ErrSymbolSearchBusy)
+			require.Equal(t, SymbolSearchErrorCounts{Busy: 1}, store.SymbolSearchErrors())
+		})
+	}
+}

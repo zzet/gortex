@@ -9,6 +9,11 @@ import (
 
 // FindNodesByNameContext is the cancellable form of FindNodesByName.
 func (s *Store) FindNodesByNameContext(ctx context.Context, name string) ([]*graph.Node, error) {
+	result, err := s.findNodesByNameContext(ctx, name)
+	return checkedSymbolRead(s, ctx, result, err)
+}
+
+func (s *Store) findNodesByNameContext(ctx context.Context, name string) ([]*graph.Node, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

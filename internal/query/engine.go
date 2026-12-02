@@ -648,7 +648,7 @@ func (e *Engine) gatherSymbolCandidatesContextErr(ctx context.Context, query str
 		var nodes []*graph.Node
 		if strictReadErrors {
 			var err error
-			nodes, err = e.searchSubstringScopedErr(ctx, query, fetchLimit, opts)
+			nodes, err = e.searchSubstringScopedErr(graph.WithSymbolSearchRead(ctx), query, fetchLimit, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -919,6 +919,10 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 	}
 	backend := e.getSearch()
 	timings := opts.SearchTimings
+	readCtx := ctx
+	if strictReadErrors {
+		readCtx = graph.WithSymbolSearchRead(ctx)
+	}
 
 	// A composed view is answered corpus by corpus: the backend below
 	// covers the indexed corpus, and viewTextCandidates queries each
@@ -1161,17 +1165,9 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 		return nil, ctx.Err()
 	}
 	getNodesStart := time.Now()
-	var nodeByID map[string]*graph.Node
-	if reader, ok := e.g.(interface {
-		GetNodesByIDsContext(context.Context, []string) (map[string]*graph.Node, error)
-	}); strictReadErrors && ok && len(idBatch) != 0 {
-		var err error
-		nodeByID, err = reader.GetNodesByIDsContext(ctx, idBatch)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		nodeByID = e.g.GetNodesByIDs(idBatch)
+	nodeByID, err := e.searchNodesByIDs(readCtx, idBatch)
+	if err != nil {
+		return nil, err
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -1242,7 +1238,7 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 			return nil, ctx.Err()
 		}
 		findNameStart := time.Now()
-		nameMatches, err := graph.FindNodesByNameScopedContext(ctx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow})
+		nameMatches, err := graph.FindNodesByNameScopedContext(readCtx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow})
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -1285,7 +1281,7 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 		if fetch < laneLimit {
 			fetch = laneLimit
 		}
-		subMatches, err := graph.FindNodesByNameContainingFilteredContext(ctx, e.g, query, fetch, graph.NameSearchFilter{
+		subMatches, err := graph.FindNodesByNameContainingFilteredContext(readCtx, e.g, query, fetch, graph.NameSearchFilter{
 			RepoAllow: opts.RepoAllow,
 			Accept: func(n *graph.Node) bool {
 				return n.Kind != graph.KindFile && n.Kind != graph.KindImport && opts.searchAllows(n)
@@ -1446,12 +1442,27 @@ func (e *Engine) scanSubstringCandidatesScoped(ctx context.Context, query, lower
 	return top, nil
 }
 
-func (e *Engine) hydrateSubstringCandidatesScoped(candidates []substringCandidate, query, lower string, limit int, opts QueryOptions) []*graph.Node {
+func (e *Engine) searchNodesByIDs(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
+	if graph.IsSymbolSearchRead(ctx) && len(ids) != 0 {
+		if reader, ok := e.g.(interface {
+			GetNodesByIDsContext(context.Context, []string) (map[string]*graph.Node, error)
+		}); ok {
+			return reader.GetNodesByIDsContext(ctx, ids)
+		}
+	}
+	nodes := e.g.GetNodesByIDs(ids)
+	return nodes, ctx.Err()
+}
+
+func (e *Engine) hydrateSubstringCandidatesScoped(ctx context.Context, candidates []substringCandidate, query, lower string, limit int, opts QueryOptions) ([]*graph.Node, error) {
 	ids := make([]string, len(candidates))
 	for i := range candidates {
 		ids[i] = candidates[i].id
 	}
-	nodeByID := e.g.GetNodesByIDs(ids)
+	nodeByID, err := e.searchNodesByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
 
 	type hydratedCandidate struct {
 		node  *graph.Node
@@ -1485,7 +1496,7 @@ func (e *Engine) hydrateSubstringCandidatesScoped(candidates []substringCandidat
 	for i := range hydrated {
 		out[i] = hydrated[i].node
 	}
-	return out
+	return out, nil
 }
 
 func (e *Engine) searchSubstring(query string, limit int) []*graph.Node {
@@ -1517,7 +1528,10 @@ func (e *Engine) searchSubstringScopedErr(ctx context.Context, query string, lim
 		if attempt == 0 && nodeMutationChanged(e.g, before, revisionKnown) {
 			continue
 		}
-		out := e.hydrateSubstringCandidatesScoped(candidates, query, lower, limit, opts)
+		out, err := e.hydrateSubstringCandidatesScoped(ctx, candidates, query, lower, limit, opts)
+		if err != nil {
+			return nil, err
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

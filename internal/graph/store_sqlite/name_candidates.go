@@ -79,6 +79,11 @@ func likeMatchMinLength(substr string) int {
 // snapshot, so a concurrent rename or deletion cannot mix old keys with new
 // payload. No mutable-generation cache or invalidation policy is required.
 func (s *Store) FindNodesByNameContainingFilteredContext(ctx context.Context, substr string, limit int, filter graph.NameSearchFilter) ([]*graph.Node, error) {
+	result, err := s.findNodesByNameContainingFilteredContext(ctx, substr, limit, filter)
+	return checkedSymbolRead(s, ctx, result, err)
+}
+
+func (s *Store) findNodesByNameContainingFilteredContext(ctx context.Context, substr string, limit int, filter graph.NameSearchFilter) ([]*graph.Node, error) {
 	ctx = liveNameContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err

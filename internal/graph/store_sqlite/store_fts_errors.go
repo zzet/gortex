@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // ErrSymbolSearchBusy identifies a retryable SQLite symbol-search read failure.
@@ -61,4 +63,21 @@ func (s *Store) symbolSearchReadError(ctx context.Context, err error) error {
 		panicOnFatal(err)
 		return nil
 	}
+}
+
+// ClassifySymbolSearchReadError handles an optimized ranker's raw read failure
+// at the same store boundary as the ordinary FTS path. Call only for reads
+// which have not already been classified by a Store search entry point.
+func (s *Store) ClassifySymbolSearchReadError(ctx context.Context, err error) error {
+	return s.symbolSearchReadError(ctx, err)
+}
+
+// checkedSymbolRead keeps ordinary Reader calls compatible. A marked search
+// never receives partial rows after a storage failure or teardown.
+func checkedSymbolRead[T any](s *Store, ctx context.Context, result T, err error) (T, error) {
+	if err == nil || !graph.IsSymbolSearchRead(ctx) {
+		return result, err
+	}
+	var empty T
+	return empty, s.symbolSearchReadError(ctx, err)
 }
