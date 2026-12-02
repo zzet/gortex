@@ -342,8 +342,7 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	if req.importLarge && (len(changes) > importInteractivePaths || req.continueImport) {
 		importBatch = true
 		if req.parent == 0 {
-			// Git status includes staged paths whose working bytes equal HEAD.
-			// Only effective changes can advance an import over the commit.
+			// Git still reports staged paths whose working bytes match HEAD.
 			changes = slices.DeleteFunc(changes, func(change LayerPathChange) bool {
 				_, dirty := next.entry(change.Path)
 				return !dirty

@@ -172,8 +172,7 @@ func admittedManifest(
 // equals HEAD (head_equal, or a path that left the sample) is the committed
 // state, and the committed state is what a path absent from the map means.
 type resolvedManifest struct {
-	// fingerprint is the stored generation's identity, including the dependency
-	// inputs of an unfinished import. A manifest built from a sample has none.
+	// Only manifests loaded from a generation have a fingerprint.
 	fingerprint string
 	// policy is the policy digest every link was admitted under.
 	policy string
@@ -296,9 +295,7 @@ func manifestDeltaEntries(parent, next resolvedManifest) []store_sqlite.InputMan
 	return out
 }
 
-// importDependencyPrefix identifies the dirty dependency inputs visible to
-// every batch, including manifests whose own payload is still pending.
-// HEAD and the build policy are checked separately during parent selection.
+// Every batch must account for dependency manifests still waiting to be imported.
 func (m resolvedManifest) importDependencyPrefix() string {
 	var paths []string
 	for p := range m.entries {
@@ -350,8 +347,7 @@ func planDelta(parent, next resolvedManifest, headHolds func(string) bool) ([]La
 	}
 	partial := strings.HasPrefix(parent.fingerprint, "partial:")
 	if partial && !strings.HasPrefix(parent.fingerprint, next.importDependencyPrefix()) {
-		// A pending manifest may even have returned to HEAD, leaving no path
-		// difference below. Legacy partial fingerprints lack this proof too.
+		// Path deltas miss pending manifests restored to HEAD.
 		return nil, dirtyChainFallbackDependencyManifestChanged
 	}
 	holds := func(p string) bool { return headHolds != nil && headHolds(p) }
