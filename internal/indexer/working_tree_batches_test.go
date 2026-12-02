@@ -81,6 +81,89 @@ func TestLargeWorkingTreeIsImportedFileByFileAndReachesTheWorkingTree(t *testing
 	}
 }
 
+func TestImportWithMultipleDependencyManifests(t *testing.T) {
+	old := importInteractivePaths
+	importInteractivePaths = 2
+	t.Cleanup(func() { importInteractivePaths = old })
+	tree := map[string]string{
+		"go.mod":        "module example.org/fixture\n\ngo 1.22\n",
+		"tsconfig.json": "{}\n",
+		"main.go":       "package fixture\n\nfunc Value() int { return 1 }\n",
+	}
+	for _, revert := range []bool{false, true} {
+		name := "stable"
+		if revert {
+			name = "pending manifest reverted"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newCoordinatorFixtureWithTree(t, tree)
+			c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
+			coordinatorReconcile(t, c)
+			builderWriteFile(t, f.worktree, "go.mod", tree["go.mod"]+"\nrequire example.org/lib v1.0.0\n")
+			builderWriteFile(t, f.worktree, "tsconfig.json", "{\"compilerOptions\":{}}\n")
+			builderWriteFile(t, f.worktree, "main.go", "package fixture\n\nfunc Value() int { return 2 }\n")
+			first := coordinatorReconcile(t, c)
+			if first.DirtyBatchRemaining != 2 {
+				t.Fatalf("first batch left %d paths, want 2", first.DirtyBatchRemaining)
+			}
+			if revert {
+				builderWriteFile(t, f.worktree, "tsconfig.json", tree["tsconfig.json"])
+			}
+			second := coordinatorReconcile(t, c)
+			if revert {
+				if second.DirtyParentGenerationID != 0 || second.DirtyChainReason != dirtyChainFallbackDependencyManifestChanged {
+					t.Fatalf("pending dependency reverted: parent %d, reason %q", second.DirtyParentGenerationID, second.DirtyChainReason)
+				}
+			} else if second.DirtyParentGenerationID != first.DirtyGenerationID {
+				t.Fatalf("stable dependency inputs: parent %d, want %d (fallback %q)", second.DirtyParentGenerationID, first.DirtyGenerationID, second.DirtyChainReason)
+			}
+			if second.DirtyBatchRemaining != 1 {
+				t.Fatalf("second batch left %d paths, want 1", second.DirtyBatchRemaining)
+			}
+			last := coordinatorReconcile(t, c)
+			if last.DirtyBatchRemaining != 0 || last.DirtyParentGenerationID != second.DirtyGenerationID {
+				t.Fatalf("last batch left %d paths, parent %d, want 0 and %d", last.DirtyBatchRemaining, last.DirtyParentGenerationID, second.DirtyGenerationID)
+			}
+			members := c.dirtyChainMembers(t.Context(), last.DirtyGenerationID)
+			slices.Reverse(members)
+			if result := assertCleanIndexParityChain(t, f.store, members, f.worktree, "imported-manifests", true); !result.ok() {
+				t.Fatalf("imported chain differs from a clean index: %v", result.Diffs)
+			}
+		})
+	}
+}
+
+func TestImportSkipsStagedManifestWithCommittedWorkingBytes(t *testing.T) {
+	old := importInteractivePaths
+	importInteractivePaths = 1
+	t.Cleanup(func() { importInteractivePaths = old })
+	tree := map[string]string{
+		"go.mod":  "module example.org/fixture\n\ngo 1.22\n",
+		"main.go": "package fixture\n\nfunc Value() int { return 1 }\n",
+	}
+	f := newCoordinatorFixtureWithTree(t, tree)
+	c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	builderWriteFile(t, f.worktree, "go.mod", tree["go.mod"]+"\nrequire example.org/staged v1.0.0\n")
+	builderGit(t, f.worktree, "add", "go.mod")
+	builderWriteFile(t, f.worktree, "go.mod", tree["go.mod"])
+	builderWriteFile(t, f.worktree, "main.go", "package fixture\n\nfunc Value() int { return 2 }\n")
+	builderWriteFile(t, f.worktree, "tsconfig.json", "{}\n")
+	first := coordinatorReconcile(t, c)
+	if first.DirtyBatchRemaining != 1 {
+		t.Fatalf("first batch left %d paths, want one effective change", first.DirtyBatchRemaining)
+	}
+	last := coordinatorReconcile(t, c)
+	if last.DirtyBatchRemaining != 0 || last.DirtyParentGenerationID != first.DirtyGenerationID {
+		t.Fatalf("last batch left %d paths, parent %d, want 0 and %d", last.DirtyBatchRemaining, last.DirtyParentGenerationID, first.DirtyGenerationID)
+	}
+	members := c.dirtyChainMembers(t.Context(), last.DirtyGenerationID)
+	slices.Reverse(members)
+	if result := assertCleanIndexParityChain(t, f.store, members, f.worktree, "staged-manifest", true); !result.ok() {
+		t.Fatalf("imported chain differs from a clean index: %v", result.Diffs)
+	}
+}
+
 // TestABatchedBuildWatchesOnlyItsOwnPaths pins the narrowed movement abort: a
 // write elsewhere in the dirty set does not abandon the import link in flight,
 // a write to one of its paths does.

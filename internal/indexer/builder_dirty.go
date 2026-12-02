@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"time"
 
@@ -340,6 +341,14 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	importBatch := false
 	if req.importLarge && (len(changes) > importInteractivePaths || req.continueImport) {
 		importBatch = true
+		if req.parent == 0 {
+			// Git status includes staged paths whose working bytes equal HEAD.
+			// Only effective changes can advance an import over the commit.
+			changes = slices.DeleteFunc(changes, func(change LayerPathChange) bool {
+				_, dirty := next.entry(change.Path)
+				return !dirty
+			})
+		}
 		if batch := selectWorkingTreeBatch(changes, importBatchFiles); len(batch) < len(changes) {
 			remaining = len(changes) - len(batch)
 			changes = batch
@@ -958,7 +967,7 @@ func partialWorkingTreeManifest(
 			PolicyDigest:    policy,
 		},
 		entries: entries,
-	}, "partial:" + hex.EncodeToString(h.Sum(nil))
+	}, next.importDependencyPrefix() + hex.EncodeToString(h.Sum(nil))
 }
 
 // withFollowupPaths adds the follow-up's owed paths to a change set as

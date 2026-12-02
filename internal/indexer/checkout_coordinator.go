@@ -3711,7 +3711,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// it carries, so a delta over a parent that covers the dirty set
 			// stays one delta.
 			importLarge:    true,
-			continueImport: c.importInProgress(ctx, parent.Parent),
+			continueImport: parent.continueImport,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),
 		}

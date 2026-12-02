@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -231,6 +232,8 @@ func (c *CheckoutCoordinator) dirtyChainTerminal(ctx context.Context, row store_
 
 // dirtyParentSelection is what selectDirtyParent decided, for the cycle report.
 type dirtyParentSelection struct {
+	// continueImport keeps the per-cycle budget even if this partial parent is refused.
+	continueImport bool
 	// Parent is the generation a chained child would be built over, 0 when the
 	// build must go direct.
 	Parent int64
@@ -275,7 +278,11 @@ func (c *CheckoutCoordinator) selectDirtyParentDetail(
 	sample gitstate.DirtySnapshot,
 	maxDepth int,
 ) dirtyParentSelection {
-	fallback := func(reason string) dirtyParentSelection { return dirtyParentSelection{Reason: reason} }
+	var selection dirtyParentSelection
+	fallback := func(reason string) dirtyParentSelection {
+		selection.Reason = reason
+		return selection
+	}
 	dirtyPaths := 0
 	for _, content := range sample.Contents {
 		if !content.HeadEqual {
@@ -298,6 +305,8 @@ func (c *CheckoutCoordinator) selectDirtyParentDetail(
 	if !ok {
 		return fallback(reason)
 	}
+	top := chain[0]
+	selection.continueImport = strings.HasPrefix(top.LowerViewFingerprint, "partial:")
 	if len(chain) >= maxDepth {
 		// The routed top stands at the depth bound, so a child of it would be
 		// one layer past what a reader composes. The fold the soft depth owed
@@ -305,7 +314,6 @@ func (c *CheckoutCoordinator) selectDirtyParentDetail(
 		// built direct.
 		return fallback(dirtyChainFallbackChainDepthExhausted)
 	}
-	top := chain[0]
 	current := c.dirtyIdentity(commit.GraphID, commit.GenerationID)
 	if top.ConfigHash != current.ConfigHash || top.ExtractorVersions != current.ExtractorVersions ||
 		top.ResolverVersion != current.ResolverVersion || top.DependencyRevision != current.DependencyRevision {
@@ -346,12 +354,11 @@ func (c *CheckoutCoordinator) selectDirtyParentDetail(
 	if reason != "" {
 		return fallback(reason)
 	}
-	return dirtyParentSelection{
-		Parent:         top.GenerationID,
-		Depth:          len(chain),
-		Manifest:       parentManifest,
-		PreviewChanges: len(changes),
-	}
+	selection.Parent = top.GenerationID
+	selection.Depth = len(chain)
+	selection.Manifest = parentManifest
+	selection.PreviewChanges = len(changes)
+	return selection
 }
 
 // reportDirtyParent records on the cycle report which parent a chained build
@@ -419,7 +426,8 @@ func (c *CheckoutCoordinator) buildDirtyLayerForSlot(
 			zap.Int64("dirty_parent", selection.Parent),
 			zap.String("dirty_chain_reason", built.Reason))
 	}
-	built, err := c.buildDirtyLayerAttempts(ctx, graphID, commitGeneration, dirtyParentSelection{}, &sample, fallback)
+	direct := dirtyParentSelection{continueImport: selection.continueImport}
+	built, err := c.buildDirtyLayerAttempts(ctx, graphID, commitGeneration, direct, &sample, fallback)
 	if built.Work != nil {
 		out.DirtyWork = built.Work
 	}
@@ -526,7 +534,16 @@ func loadDirtyChainManifest(ctx context.Context, store *store_sqlite.Store, olde
 		}
 		links = append(links, chainManifestLink{Meta: meta, Entries: entries, OK: found})
 	}
-	return resolveChainLinks(links...)
+	manifest, reason := resolveChainLinks(links...)
+	if reason != "" {
+		return resolvedManifest{}, reason
+	}
+	top, found, err := store.Catalog().GetViewGeneration(ctx, oldestFirst[len(oldestFirst)-1])
+	if err != nil || !found {
+		return resolvedManifest{}, dirtyChainFallbackParentManifestMissing
+	}
+	manifest.fingerprint = top.LowerViewFingerprint
+	return manifest, ""
 }
 
 // truncatedClosureProducers reports whether a generation declared its
