@@ -17,6 +17,9 @@ import (
 // wins only while configured under that prefix; otherwise config order decides.
 // Returned entries pin the resolved name without changing the config list.
 func (mi *MultiIndexer) ResolveConfiguredRepos(ctx context.Context, entries []config.RepoEntry) []config.RepoEntry {
+	// A configured bare repository root is served by its HEAD worktree
+	// (#1746); every later step sees the worktree's path.
+	entries = mi.mapConfiguredBareRoots(ctx, entries)
 	canonicalize := mi.canonicalRoot
 	if canonicalize == nil {
 		canonicalize = pathkey.CanonicalPath
@@ -158,7 +161,13 @@ func (mi *MultiIndexer) configuredPrefixCollisionBefore(ctx context.Context, pre
 		return result
 	}
 	same := func(a, b string) bool {
-		return a == b || sameObservedDirectory(stat(a), stat(b))
+		if a == b || sameObservedDirectory(stat(a), stat(b)) {
+			return true
+		}
+		// A configured bare repository root is served by its HEAD worktree
+		// under the bare entry's prefix (mapBareRootEntry): the bare entry is
+		// that worktree's configured owner, not a rival root.
+		return mi.bareRootMapsTo(budget, a, b) || mi.bareRootMapsTo(budget, b, a)
 	}
 	owner := entries[0].Path
 	// Match startup's priority: a live owner, then a published catalog owner
