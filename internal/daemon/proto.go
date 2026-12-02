@@ -124,6 +124,8 @@ const (
 	// mutex. Distinct from ErrInternal so a caller can retry or degrade
 	// instead of treating a busy daemon as a broken one.
 	ErrTimeout = "timeout"
+	// ErrTrackConfigPersistence means the live track could not be saved to disk.
+	ErrTrackConfigPersistence = "track_config_persistence"
 )
 
 // ControlRequest is the envelope for every message sent in ModeControl.
