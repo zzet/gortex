@@ -68,12 +68,8 @@ func buildMinimalAnalysisGeneration(t *testing.T, store *Store, prefix string, c
 	return generationID
 }
 
-func TestAnalysisGenerationActivationAndBoundedQueries(t *testing.T) {
-	store, err := Open(filepathForAnalysisTest(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+func buildAnalysisQueryFixture(t *testing.T, store *Store) int64 {
+	t.Helper()
 	revision := store.AnalysisMutationRevision()
 	header := graph.AnalysisGenerationHeader{
 		FormatVersion: 91, NodeCount: 3, CommunityCount: 2, ProcessCount: 1, ConceptCount: 3,
@@ -120,6 +116,16 @@ func TestAnalysisGenerationActivationAndBoundedQueries(t *testing.T) {
 		t.Fatalf("sealed component accepted append: accepted=%v err=%v", accepted, err)
 	}
 	requireAnalysisAccepted(t)(store.ActivateAnalysisGeneration(revision, generationID))
+	return generationID
+}
+
+func TestAnalysisGenerationActivationAndBoundedQueries(t *testing.T) {
+	store, err := Open(filepathForAnalysisTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	generationID := buildAnalysisQueryFixture(t, store)
 
 	gotHeader, found, err := store.LoadActiveAnalysisHeader(91)
 	if err != nil || !found {
