@@ -133,6 +133,34 @@ func TestImportWithMultipleDependencyManifests(t *testing.T) {
 	}
 }
 
+func TestSmallDirectBuildFinishesAfterPartialParentRefusal(t *testing.T) {
+	tree := map[string]string{
+		"first.go":  "package fixture\nfunc First() int { return 1 }\n",
+		"second.go": "package fixture\nfunc Second() int { return 2 }\n",
+	}
+	f := newCoordinatorFixtureWithTree(t, tree)
+	c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
+	base := coordinatorReconcile(t, c)
+	builderWriteFile(t, f.worktree, "first.go", "package fixture\nfunc UpdatedFirst() {}\n")
+	builderWriteFile(t, f.worktree, "second.go", "package fixture\nfunc UpdatedSecond() {}\n")
+	sample, err := c.sampler.Sample(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := dirtyParentSelection{continueImport: true, Reason: dirtyChainFallbackSymlinkOrSubmoduleChanged}
+	var out CheckoutCycle
+	id, _, err := c.buildDirtyLayerForSlot(t.Context(), f.graphID, base.CommitGenerationID, selection, sample, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == 0 || out.DirtyBatchRemaining != 0 {
+		t.Fatalf("direct fallback built generation %d with %d paths remaining", id, out.DirtyBatchRemaining)
+	}
+	if result := assertCleanIndexParityChain(t, f.store, []int64{id}, f.worktree, "direct-fallback", true); !result.ok() {
+		t.Fatalf("direct fallback differs from a clean index: %v", result.Diffs)
+	}
+}
+
 func TestImportSkipsStagedManifestWithCommittedWorkingBytes(t *testing.T) {
 	old := importInteractivePaths
 	importInteractivePaths = 1

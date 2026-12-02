@@ -232,7 +232,7 @@ func (c *CheckoutCoordinator) dirtyChainTerminal(ctx context.Context, row store_
 
 // dirtyParentSelection is what selectDirtyParent decided, for the cycle report.
 type dirtyParentSelection struct {
-	// continueImport keeps the per-cycle budget even if this partial parent is refused.
+	// A dependency change can restart a partial import below the normal batch threshold.
 	continueImport bool
 	// Parent is the generation a chained child would be built over, 0 when the
 	// build must go direct.
@@ -426,7 +426,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerForSlot(
 			zap.Int64("dirty_parent", selection.Parent),
 			zap.String("dirty_chain_reason", built.Reason))
 	}
-	direct := dirtyParentSelection{continueImport: selection.continueImport}
+	direct := dirtyParentSelection{continueImport: selection.continueImport && fallback == dirtyChainFallbackDependencyManifestChanged}
 	built, err := c.buildDirtyLayerAttempts(ctx, graphID, commitGeneration, direct, &sample, fallback)
 	if built.Work != nil {
 		out.DirtyWork = built.Work
