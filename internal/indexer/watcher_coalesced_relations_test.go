@@ -222,6 +222,7 @@ func assertQueuedToolEditsCoalesce(t *testing.T, root string, idx *Indexer, watc
 func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) {
 	const paths = 4096
 	w := &Watcher{pointDrainOwners: 2, pendingGeneration: make(map[string]uint64)}
+	w.notePointPatchWork(time.Millisecond, 1)
 	for i := paths; i > 0; i-- { // timers become ready out of admission order
 		path := strconv.Itoa(i)
 		w.setPendingGenerationLocked(path, uint64(i))
@@ -249,6 +250,33 @@ func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) 
 	require.Equal(t, uint64(paths+2), next)
 	require.Empty(t, w.takeReadyToolPoints())
 	require.Zero(t, w.pointDrainOwners)
+}
+
+func TestReadyToolPointBatchUsesInitialWorkBudget(t *testing.T) {
+	w := &Watcher{pointDrainOwners: 1}
+	for i := 1; i <= 6; i++ {
+		w.readyToolPoints.add(pointTimerWork{path: strconv.Itoa(i), generation: uint64(i)})
+	}
+	// The tracked baseline took about 600 ms per patch. It allows three
+	// paths under a two-second work estimate until this watcher has samples.
+	require.Len(t, w.takeReadyToolPoints(), 3)
+	require.Equal(t, 3, w.readyToolPoints.Len())
+}
+
+func TestReadyToolPointBatchAdaptsToPatchWork(t *testing.T) {
+	w := &Watcher{}
+	w.notePointPatchWork(1600*time.Millisecond, 4)
+	require.Equal(t, 400*time.Millisecond, w.pointPatchWork())
+	require.Equal(t, 5, w.pointBatchLimit())
+	w.notePointPatchWork(3200*time.Millisecond, 4)
+	require.Equal(t, 500*time.Millisecond, w.pointPatchWork())
+	require.Equal(t, 4, w.pointBatchLimit())
+	w.notePointPatchWork(10*time.Second, 0)
+	require.Equal(t, 4, w.pointBatchLimit(), "an empty executor should leave the estimate alone")
+
+	expensive := &Watcher{}
+	expensive.notePointPatchWork(3*time.Second, 1)
+	require.Equal(t, 1, expensive.pointBatchLimit())
 }
 
 func TestBusyWatcherOwnerParksToolPointsWithinItsRepository(t *testing.T) {

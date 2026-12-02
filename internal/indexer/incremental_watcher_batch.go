@@ -977,8 +977,10 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		var before map[string]pointChangeBefore
 		var start time.Time
 		var pointBatchComplete bool
-		if pointBatch != nil {
+		if force {
 			start = time.Now()
+		}
+		if pointBatch != nil {
 			// The fixed frontier never credits a later write admitted while the
 			// batch is running. Drop already superseded entries before reading.
 			current := paths[:0]
@@ -1051,6 +1053,10 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		measured := observation.close()
 		if err == nil {
 			fanout = measured
+			if force && result != nil && len(result.FailedFiles) == 0 {
+				applied := min(len(paths), result.StaleFileCount+result.DeletedFileCount)
+				w.notePointPatchWork(time.Since(start), applied)
+			}
 			if pointBatch != nil && result != nil {
 				if len(result.FailedFiles) > 0 {
 					failedKeys := make(map[string]bool, len(result.FailedFiles))

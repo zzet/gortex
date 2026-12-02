@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"weak"
@@ -213,6 +214,7 @@ type Watcher struct {
 	asyncWork              sync.WaitGroup
 	pointDrainOwners       int                 // watcher callbacks that can hand off the ready points, guarded by mu
 	readyToolPoints        readyToolPointQueue // newest ready generation per path, guarded by mu
+	pointPatchWorkNS       atomic.Int64        // smoothed in-lane work per path
 	failedToolPointBefore  map[string]pointChangeBefore
 	// patchMu serialises per-path patchGraph invocations so the
 	// post-patch reach rebuild (which scans every Node.Meta) cannot
@@ -3389,6 +3391,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	}
 
 	ev := w.announcePointChange(idx, path, kind, before, result.DerivedInvalidation, start, pending)
+	w.notePointPatchWork(ev.Timestamp.Sub(start), 1)
 	classification := ev.Classification
 	if w.logger != nil {
 		if laps, observed := PublicationStampsFrom(ctx).snapshotPatchLog(); observed {
@@ -3476,6 +3479,7 @@ func (w *Watcher) announcePointChange(idx *Indexer, path string, kind ChangeKind
 	classification := pointMutationClassification(kind, plan, before.fingerprint, freshFingerprint)
 	freshEdges := w.countFileEdges(freshNodes)
 
+	now := time.Now()
 	ev := GraphChangeEvent{
 		FilePath: path,
 		// The per-repo Indexer's prefix IS the key this watcher is
@@ -3484,8 +3488,8 @@ func (w *Watcher) announcePointChange(idx *Indexer, path string, kind ChangeKind
 		RepoPrefix:     idx.RepoPrefix(),
 		Kind:           kind,
 		Classification: classification,
-		Timestamp:      time.Now(),
-		DurationMs:     time.Since(start).Milliseconds(),
+		Timestamp:      now,
+		DurationMs:     now.Sub(start).Milliseconds(),
 	}
 	switch kind {
 	case ChangeCreated:

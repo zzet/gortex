@@ -9,7 +9,12 @@ import (
 	"go.uber.org/zap"
 )
 
-const toolPointBatchLimit = 16
+const (
+	toolPointBatchLimit      = 64
+	toolPointBatchWorkBudget = 2 * time.Second
+	// The tracked single-file patch baseline for #1041 was about 600 ms.
+	initialPointPatchWork = 600 * time.Millisecond
+)
 
 type pointTimerWork struct {
 	path        string
@@ -138,12 +143,38 @@ func (w *Watcher) takeReadyToolPoints() []pointTimerWork {
 		w.readyToolPoints = readyToolPointQueue{}
 		return nil
 	}
-	ready := make([]pointTimerWork, min(w.readyToolPoints.Len(), toolPointBatchLimit))
+	ready := make([]pointTimerWork, min(w.readyToolPoints.Len(), w.pointBatchLimit()))
 	for i := range ready {
 		ready[i] = heap.Pop(&w.readyToolPoints).(*readyToolPoint).pointTimerWork
 	}
 	w.pointDrainOwners++
 	return ready
+}
+
+func (w *Watcher) pointBatchLimit() int {
+	// A single expensive file still needs to make progress.
+	return max(1, min(toolPointBatchLimit, int(toolPointBatchWorkBudget/w.pointPatchWork())))
+}
+
+func (w *Watcher) pointPatchWork() time.Duration {
+	if work := time.Duration(w.pointPatchWorkNS.Load()); work > 0 {
+		return work
+	}
+	return initialPointPatchWork
+}
+
+// notePointPatchWork uses the existing patch work interval while the watcher
+// holds its repository lane. The lane serializes samples. The moving average
+// responds to subsequent patches without sizing the next batch from one spike.
+func (w *Watcher) notePointPatchWork(elapsed time.Duration, paths int) {
+	if elapsed <= 0 || paths <= 0 {
+		return
+	}
+	perPath := max(time.Nanosecond, elapsed/time.Duration(paths))
+	if previous := time.Duration(w.pointPatchWorkNS.Load()); previous > 0 {
+		perPath = previous + (perPath-previous)/4
+	}
+	w.pointPatchWorkNS.Store(int64(perPath))
 }
 
 func (w *Watcher) runToolPointBatch(ready []pointTimerWork) {
@@ -153,6 +184,7 @@ func (w *Watcher) runToolPointBatch(ready []pointTimerWork) {
 		paths = append(paths, work.path)
 		frontier[work.path] = work.generation
 	}
+	estimatedWork := w.pointPatchWork() * time.Duration(len(ready))
 	start := time.Now()
 	publication := w.beginMutationSetPublication(frontier, start, 0)
 	var stamps *PublicationStamps
@@ -162,7 +194,7 @@ func (w *Watcher) runToolPointBatch(ready []pointTimerWork) {
 	var observation pointBatchObservation
 	result, fanout, err := w.executeToolPointBatch(paths, frontier, stamps, &observation)
 	if w.logger != nil {
-		w.logger.Debug("watcher: coalesced tool point mutations", zap.Int("paths", len(frontier)), zap.Int("duplicates", len(observation.duplicates)), zap.Duration("elapsed", time.Since(start)), zap.Error(err))
+		w.logger.Debug("watcher: coalesced tool point mutations", zap.Int("paths", len(frontier)), zap.Int("selected", len(ready)), zap.Int("duplicates", len(observation.duplicates)), zap.Duration("estimated_work", estimatedWork), zap.Duration("elapsed", time.Since(start)), zap.Error(err))
 	}
 	if err != nil || result == nil {
 		// A failed set does not establish a verdict for every member. Fall
