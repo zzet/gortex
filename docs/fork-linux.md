@@ -26,10 +26,18 @@ tar -xzf gortex_linux_amd64.tar.gz
 Open <http://127.0.0.1:7411/>. Node.js is needed only at build time.
 
 For a GitHub prerelease, tag the tested backend revision as
-`rcarmo-v<version>-pre.<number>`. Take the two archives and checksums from that
-tag's workflow run and attach them to a draft prerelease. This workflow does
-not publish releases. Keep the upstream `v*` tags for upstream's signed
-release workflow, which uses its own credentials.
+`rcarmo-v<version>-pre.<number>`. After the tag's build succeeds, dispatch
+`Publish fork Linux prerelease` from `main` with that tag and the build run ID:
+
+```sh
+gh workflow run fork-linux-publish.yml -R rcarmo/gortex --ref main \
+  -f tag="$TAG" -f run-id="$RUN_ID"
+```
+
+Set `TAG` to the prerelease tag and `RUN_ID` to its successful build run ID. The workflow verifies the
+archives, both source revisions, and the uploaded checksums before publishing.
+It can use an existing draft with custom notes. Keep the upstream `v*` tags for
+upstream's signed release workflow, which uses its own credentials.
 
 ## Updating either fork
 
