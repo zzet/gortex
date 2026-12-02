@@ -588,6 +588,16 @@ type StorageStatus struct {
 	// whether NodeCount/EdgeCount read them, and — on an exact status only —
 	// the drift check against a recount.
 	RowCounters *RowCounterStatus `json:"row_counters,omitempty"`
+
+	// SymbolSearchErrors reports cumulative failures for the shared search store.
+	SymbolSearchErrors *SymbolSearchErrorStatus `json:"symbol_search_errors,omitempty"`
+}
+
+// SymbolSearchErrorStatus separates request cancellation from storage faults.
+type SymbolSearchErrorStatus struct {
+	Busy      uint64 `json:"busy"`
+	Fatal     uint64 `json:"fatal"`
+	Cancelled uint64 `json:"cancelled"`
 }
 
 // RowCounterStatus reports the per-generation row counters. Checked is set
