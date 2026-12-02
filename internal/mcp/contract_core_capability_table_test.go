@@ -65,6 +65,8 @@ var contractCoreDirectProbes = map[string]struct {
 	"view_search.go|local:SearchContent":             {1, "bindSources is handed s.graph alone"},
 	"../analysis/betweenness.go|NodesByKindsScanner": {1, "fallback after NodeIDsByKinds, which the wrapper serves"},
 	"../analysis/deadcode.go|NodesByKindsScanner":    {1, "fallback after NodeIDsByKinds, which the wrapper serves"},
+
+	"tools_search_context.go|local:FindNodesByNamesContext": {1, "graphReaderFromEngine already resolves the selected reader before checking the contextual sibling of FindNodesByNames"},
 }
 
 // contractCoreVectorProbes are the files allowed to probe graph.VectorSearcher:
@@ -95,6 +97,9 @@ type (
 	}
 	capNameContext interface {
 		FindNodesByNameContext(context.Context, string) ([]*graph.Node, error)
+	}
+	capNamesContext interface {
+		FindNodesByNamesContext(context.Context, []string) (map[string][]*graph.Node, error)
 	}
 	capNameContainingContext interface {
 		FindNodesByNameContainingContext(context.Context, string, int) ([]*graph.Node, error)
@@ -169,6 +174,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"BoundedExactNameReader", capOf[graph.BoundedExactNameReader], capSelected, ""},
 		{"RepoNamesNodeFinder", capOf[graph.RepoNamesNodeFinder], capSelected, "bound-session symbol shorthand"},
 		{"local:FindNodesByNames", capOf[namesReader], capSelected, "search assist's exact-name rescue"},
+		{"local:FindNodesByNamesContext", capOf[capNamesContext], capSelected, "checked exact-name rescue on the selected reader, with its batched FindNodesByNames fallback"},
 		{"local:SearchContent", capOf[contentQuerier], capSelected, "composed-view content corpus"},
 		{"local:GetFileNodesByPaths", capOf[fileNodesBatchReader], capSelected, "base-narrowed site prefetch"},
 
