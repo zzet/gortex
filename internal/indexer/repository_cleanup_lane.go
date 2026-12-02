@@ -144,7 +144,7 @@ func (mi *MultiIndexer) finalizeRepositoryCleanupLane(lane *repositoryCleanupLan
 		return fmt.Errorf("indexer: cleanup continuation for %s is not finalizable", lane.prefix)
 	}
 	_, detached := mi.detachRepositoryUntrackContinuation(
-		lane.prefix, state, lane.coordinator, lane.reservation,
+		lane.prefix, state, lane.coordinator, lane.reservation, nil,
 	)
 	if !detached {
 		return fmt.Errorf("indexer: cleanup continuation changed for %s", lane.prefix)

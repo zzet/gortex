@@ -922,6 +922,7 @@ func (mi *MultiIndexer) detachRepositoryUntrackContinuation(
 	state *repositoryUntrackState,
 	coordinator *repositoryMutationCoordinator,
 	reservation *byte,
+	admission *repositoryUntrackAdmission,
 ) (retained, detached bool) {
 	if state == nil || coordinator == nil || state.coordinator != coordinator {
 		return false, false
@@ -943,9 +944,15 @@ func (mi *MultiIndexer) detachRepositoryUntrackContinuation(
 	} else if coordinator.cleanupReservation != reservation {
 		return false, false
 	}
+	if coordinator.untrackAdmission != admission {
+		return false, false
+	}
 	delete(mi.pendingRepositoryUntracks, repoPrefix)
 	delete(mi.repositoryMutations, repoPrefix)
 	coordinator.cleanupReservation = nil
+	if admission != nil {
+		admission.releaseLocked()
+	}
 	return false, true
 }
 

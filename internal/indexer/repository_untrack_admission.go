@@ -18,6 +18,8 @@ type repositoryUntrackAdmission struct {
 	coordinator *repositoryMutationCoordinator
 	drained     <-chan struct{}
 	done        chan struct{}
+	committed   bool // guarded by coordinator.mu
+	finalizing  bool // guarded by coordinator.mu
 }
 
 func (mi *MultiIndexer) beginRepositoryUntrackAdmission(expected prefixOwnerWitness) (*repositoryUntrackAdmission, error) {
@@ -99,10 +101,59 @@ func (a *repositoryUntrackAdmission) verify(commit bool) error {
 	}
 	if commit {
 		c.closeAndDrainLocked()
+		a.committed = true
 	} else if c.closed || mi.lifecycleClosed {
 		return errMultiIndexerClosed
 	}
 	return nil
+}
+
+// claimFinalization gives exactly one caller the postcommit continuation. A
+// provisional, released, foreign or already claimed reservation cannot use it.
+func (a *repositoryUntrackAdmission) claimFinalization(mi *MultiIndexer) error {
+	if a == nil || a.owner != mi {
+		return errPrefixOwnerChanged
+	}
+	c := a.coordinator
+	mi.mu.RLock()
+	defer mi.mu.RUnlock()
+	mi.repositoryMutationMu.Lock()
+	defer mi.repositoryMutationMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.untrackAdmission != a || !a.committed {
+		return errPrefixOwnerChanged
+	}
+	if a.finalizing {
+		return errRepositoryUntrackInProgress
+	}
+	if mi.repos[a.expected.prefix] != a.expected.meta || mi.indexers[a.expected.prefix] != a.indexer ||
+		mi.repositoryMutations[a.expected.prefix] != c {
+		return errPrefixOwnerChanged
+	}
+	a.finalizing = true
+	return nil
+}
+
+// detachCompleted removes the continuation and the exact reservation together,
+// after all owned lifecycle work. A closer either sees the held coordinator
+// and joins it or observes that this cleanup is already complete.
+func (a *repositoryUntrackAdmission) detachCompleted() error {
+	mi, prefix := a.owner, a.expected.prefix
+	mi.mu.RLock()
+	state := mi.pendingRepositoryUntracks[prefix]
+	mi.mu.RUnlock()
+	if state != nil {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.completed {
+			_, detached := mi.detachRepositoryUntrackContinuation(prefix, state, a.coordinator, nil, a)
+			if detached {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w for %s", errRepositoryUntrackContinuationChanged, prefix)
 }
 
 // release reverses only this handle's provisional reservation. An independent
@@ -111,8 +162,21 @@ func (a *repositoryUntrackAdmission) release() {
 	c := a.coordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.untrackAdmission == a {
-		c.untrackAdmission = nil
-		close(a.done)
+	if c.untrackAdmission == a && !a.finalizing {
+		a.releaseLocked()
 	}
+}
+
+func (a *repositoryUntrackAdmission) releaseAfterFinalization() {
+	c := a.coordinator
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.untrackAdmission == a {
+		a.releaseLocked()
+	}
+}
+
+func (a *repositoryUntrackAdmission) releaseLocked() {
+	a.coordinator.untrackAdmission = nil
+	close(a.done)
 }

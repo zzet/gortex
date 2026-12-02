@@ -74,10 +74,10 @@ type repositoryUntrackState struct {
 	finalize        func(*RepoMetadata) error
 
 	goModuleAffected bool
+	parkedGoCalls    []graph.EdgeIdentity
 
 	indexerClosed   bool
 	payloadPurged   bool
-	parkedGoCalls   []graph.EdgeIdentity
 	vectorPublished bool
 	configFinalized bool
 	completed       bool
