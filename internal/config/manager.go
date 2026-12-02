@@ -276,11 +276,18 @@ func (cm *ConfigManager) readWorkspaceConfig(repoPrefix, repoPath string) (*Conf
 	// know — most often a mistyped key such as `index.ignore` (the real
 	// ones are top-level exclude / legacy index.exclude). Surface them so
 	// a one-word typo does not silently change what gets indexed.
-	if unknown := unknownWorkspaceKeys(data); len(unknown) > 0 {
+	unknown, semanticBatch := workspaceConfigKeys(data)
+	if len(unknown) > 0 {
 		cm.logger.Warn("workspace config contains keys gortex does not recognize — they are ignored",
 			zap.String("repo", repoPrefix),
 			zap.String("path", configPath),
 			zap.Strings("keys", unknown))
+	}
+	if len(semanticBatch) > 0 && slugWarned.First(configPath+"\x00semantic_batch") {
+		cm.logger.Warn("workspace semantic batch settings do not configure the daemon",
+			zap.String("path", configPath),
+			zap.Strings("keys", semanticBatch),
+			zap.String("hint", "configure the daemon's .gortex.yaml or start it with --config"))
 	}
 
 	sanitizeRepoSlugs(cfg, configPath, cm.logger)

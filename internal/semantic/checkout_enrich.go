@@ -234,7 +234,7 @@ func (m *Manager) CheckoutWorkspaces() *CheckoutWorkspaces {
 // admission floor. It is the same census EnrichAll runs, lifted ahead of it so
 // the workspace cap decides per language before any provider is asked for.
 func (m *Manager) enrichableLanguages(g graph.Store, roots map[string]string, floor int) []string {
-	present, _, langCounts := m.repoLanguages(g, roots)
+	present, _, langCounts := m.repoLanguages(g, roots, nil)
 	out := make([]string, 0, len(present))
 	for language := range present {
 		if floor > 0 && langCounts[language] < floor {
