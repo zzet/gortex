@@ -20,12 +20,18 @@ import (
 // moved working tree patches the searcher path by path instead of rebuilding
 // it over the whole checkout.
 
+func textChainCoordinator(t *testing.T) (*coordinatorFixture, *CheckoutCoordinator) {
+	t.Helper()
+	f := newCoordinatorFixture(t)
+	return f, f.coordinator(t, CheckoutCoordinatorConfig{})
+}
+
 // TestCheckoutSearcherFindsAFileAddedInALowerChainedGeneration is the chained
 // corpus defect: a file added by the chain's root and left alone by the child
 // on top of it is part of the working copy the view serves, so a text search
 // must find it even though the routed top generation claims nothing about it.
 func TestCheckoutSearcherFindsAFileAddedInALowerChainedGeneration(t *testing.T) {
-	f, c := chainCoordinator(t, CheckoutCoordinatorConfig{})
+	f, c := textChainCoordinator(t)
 
 	worktreeWrite(t, f.worktree, "added.go", "package fixture\n\nfunc Added() {\n\t// lower-generation-marker\n}\n")
 	first := coordinatorReconcile(t, c)
@@ -57,7 +63,7 @@ func TestCheckoutSearcherFindsAFileAddedInALowerChainedGeneration(t *testing.T) 
 // masking half: a file the chain root deleted stays out of the corpus when the
 // child on top says nothing about it.
 func TestCheckoutSearcherHidesAFileDeletedInALowerChainedGeneration(t *testing.T) {
-	f, c := chainCoordinator(t, CheckoutCoordinatorConfig{})
+	f, c := textChainCoordinator(t)
 	if err := os.Remove(filepath.Join(f.worktree, "gone.go")); err != nil {
 		t.Fatalf("remove gone.go: %v", err)
 	}
@@ -239,7 +245,7 @@ func textSteps() []textStep {
 // the one path an edit changed must be caught. The check runs last because it
 // leaves the searcher deliberately stale.
 func TestCheckoutSearcherPatchEqualsRebuild(t *testing.T) {
-	f, c := chainCoordinator(t, CheckoutCoordinatorConfig{})
+	f, c := textChainCoordinator(t)
 	for i, step := range textSteps() {
 		step.edit(t, f)
 		cycle := coordinatorReconcile(t, c)
@@ -295,7 +301,7 @@ func TestCheckoutSearcherPatchEqualsRebuild(t *testing.T) {
 // TestCheckoutSearcherPatchesWhenTheCommitMoves moves a file between the
 // committed and dirty layers while keeping the working-copy bytes identical.
 func TestCheckoutSearcherPatchesWhenTheCommitMoves(t *testing.T) {
-	f, c := chainCoordinator(t, CheckoutCoordinatorConfig{})
+	f, c := textChainCoordinator(t)
 	ctx := t.Context()
 	commitA := builderGit(t, f.worktree, "rev-parse", "HEAD")
 	treeA := f.treeA
@@ -383,7 +389,7 @@ func TestCheckoutSearcherPatchesWhenTheCommitMoves(t *testing.T) {
 // not re-key to a tree the route does not describe yet — the publication that
 // follows changes the route and brings the patch.
 func TestCheckoutSearcherKeepsThePublishedStateUntilTheRouteMoves(t *testing.T) {
-	f, c := chainCoordinator(t, CheckoutCoordinatorConfig{})
+	f, c := textChainCoordinator(t)
 	builderWriteFile(t, f.worktree, "helper.go", chainHelperEdit)
 	coordinatorReconcile(t, c)
 	if _, err := c.textSearcher(context.Background()); err != nil {

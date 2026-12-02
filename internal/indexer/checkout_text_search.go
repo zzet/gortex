@@ -197,6 +197,9 @@ type checkoutTextState struct {
 	claims map[int64][]textClaim
 
 	stats checkoutTextStats
+	// An in-progress full build owns this token. Only that builder closes
+	// it, and waiters observe completion outside textMu.
+	buildDone chan struct{}
 
 	// skipPatch is a test seam: a path it reports is left out of a patch,
 	// which is how a test proves the delta-equals-rebuild check can fail.
@@ -246,15 +249,13 @@ func (c *CheckoutCoordinator) textSearchStats() checkoutTextStats {
 // before it builds: a search in between keeps the published state it has, and
 // the publication that follows changes the key and brings the patch.
 //
-// The lock is held across the update on purpose, the way the per-repository
-// searcher does it: a burst of concurrent searches on one checkout collapses
-// into a single build instead of several racing ones, each paying full corpus
-// memory. A search already running against the searcher when a patch lands
-// sees each file either before or after it; every candidate line is verified
-// against the bytes on disk, as it always was.
+// Patches are serialized under textMu. Full rebuilds reserve one flight per
+// checkout and run outside the lock. A search already running against the
+// searcher when a patch lands sees each file either before or after it, and
+// every candidate line is verified against the bytes on disk.
 func (c *CheckoutCoordinator) textSearcher(ctx context.Context) (*trigram.Searcher, error) {
 	for attempt := range textRouteAttempts {
-		searcher, err := c.textSearcherAttempt(ctx, attempt > 0)
+		searcher, err := c.textSearcherAttempt(ctx, attempt > 0, trigram.Build)
 		if err != errTextRouteChanged {
 			return searcher, err
 		}
@@ -262,7 +263,7 @@ func (c *CheckoutCoordinator) textSearcher(ctx context.Context) (*trigram.Search
 	return nil, fmt.Errorf("indexer: prepare text searcher for checkout %q: %w", c.checkoutID, errTextRouteChanged)
 }
 
-func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry bool) (*trigram.Searcher, error) {
+func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry bool, build func(string, []string) *trigram.Searcher) (*trigram.Searcher, error) {
 	fingerprint := c.dirtyKey()
 	route, routed, lease, err := c.pinTextRoute(ctx)
 	if err != nil {
@@ -278,10 +279,15 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 	}
 
 	c.textMu.Lock()
-	defer c.textMu.Unlock()
 	if c.textIndex != nil && c.textKey == key {
-		return c.textIndex, nil
+		searcher := c.textIndex
+		c.textMu.Unlock()
+		return searcher, nil
 	}
+	if done := c.textState.buildDone; done != nil {
+		return nil, c.waitCheckoutTextBuild(ctx, done)
+	}
+	defer c.textMu.Unlock()
 	chain := c.textChain(ctx, route, routed)
 	corpus, err := c.textCorpus(ctx, route, routed, chain)
 	if err != nil {
@@ -330,7 +336,7 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 				if c.textIndex == nil || !found || current.DirtyGenerationID <= 0 {
 					return nil, errCheckoutTextUnavailable
 				}
-				if current != route || c.dirtyKey() != fingerprint || c.textIndex != oldSearcher || c.textKey != oldKey || state.epoch != oldEpoch {
+				if current != route || c.dirtyKey() != fingerprint || c.textIndex != oldSearcher || c.textKey != oldKey || state.epoch != oldEpoch || state.buildDone != nil {
 					return nil, errTextRouteChanged
 				}
 				if c.store.AtGeneration(0).PayloadInputRevision() != corpus.commit.baseRevision {
@@ -357,6 +363,32 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 			}
 		}
 	}
+	var rebuilt *trigram.Searcher
+	if reason != "" {
+		if !routed || route.DirtyGenerationID <= 0 {
+			return nil, errCheckoutTextUnavailable
+		}
+		if rebuildPaths == nil {
+			rebuildPaths = corpus.paths()
+		}
+		rebuilt, err = c.buildCheckoutText(ctx, route, fingerprint, corpus.commit.baseRevision, rebuildPaths, build)
+		if err != nil {
+			return nil, err
+		}
+		// Serialize the final install with Cancel's coordinator revocation.
+		// The ordinary cache-hit and incremental paths do not take this lock.
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.sourceMutationsClosing || c.lifetimeContext().Err() != nil {
+			return nil, errCheckoutTextUnavailable
+		}
+		if c.dirtyFingerprint != fingerprint {
+			return nil, errTextRouteChanged
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if c.textIndex != nil {
 		viewmetrics.Count(viewmetrics.CheckoutSearcherInvalidatedTotal)
 	}
@@ -364,10 +396,7 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 		state.stats.Rebuilds = map[string]int{}
 	}
 	if reason != "" {
-		if rebuildPaths == nil {
-			rebuildPaths = corpus.paths()
-		}
-		c.textIndex = trigram.Build(c.root, rebuildPaths)
+		c.textIndex = rebuilt
 		viewmetrics.Count(viewmetrics.CheckoutSearcherBuiltTotal)
 		state.stats.Rebuilds[reason]++
 		state.stats.Last, state.stats.LastPaths = reason, len(rebuildPaths)
@@ -384,6 +413,66 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 	state.manifest, state.hasManifest = manifest, hasManifest
 	c.textKey = key
 	return c.textIndex, nil
+}
+
+// waitCheckoutTextBuild releases textMu before waiting on a selected build.
+func (c *CheckoutCoordinator) waitCheckoutTextBuild(ctx context.Context, done <-chan struct{}) error {
+	c.textMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.lifetimeContext().Done():
+		return errCheckoutTextUnavailable
+	case <-done:
+		return errTextRouteChanged
+	}
+}
+
+// buildCheckoutText holds textMu on entry and return. The caller retains its
+// route lease throughout construction and publication.
+func (c *CheckoutCoordinator) buildCheckoutText(ctx context.Context, route store_sqlite.CheckoutRoute, fingerprint string, revision store_sqlite.PayloadInputRevision, paths []string, build func(string, []string) *trigram.Searcher) (*trigram.Searcher, error) {
+	if c.lifetimeContext().Err() != nil {
+		return nil, errCheckoutTextUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	state := &c.textState
+	done := make(chan struct{})
+	state.buildDone = done
+	defer func() {
+		if state.buildDone == done {
+			state.buildDone = nil
+		}
+		close(done)
+	}()
+	previous, key, epoch := c.textIndex, c.textKey, state.epoch
+	built := func() *trigram.Searcher {
+		c.textMu.Unlock()
+		defer c.textMu.Lock()
+		return build(c.root, paths)
+	}()
+	if c.lifetimeContext().Err() != nil || state.buildDone != done {
+		return nil, errCheckoutTextUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	current, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
+	if err != nil {
+		return nil, err
+	}
+	if !found || current.DirtyGenerationID <= 0 {
+		return nil, errCheckoutTextUnavailable
+	}
+	if current != route || c.dirtyKey() != fingerprint || c.textIndex != previous || c.textKey != key || state.epoch != epoch {
+		return nil, errTextRouteChanged
+	}
+	if c.store.AtGeneration(0).PayloadInputRevision() != revision {
+		state.commitSide = textCommitCorpus{}
+		return nil, errTextRouteChanged
+	}
+	return built, nil
 }
 
 // textChangedPaths finds differences in the resolved dirty input and claims.
