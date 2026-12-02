@@ -228,6 +228,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"indexer.generationBulkCloserByID":                     "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"indexer.generationReparseBulkLoader":                  "initial dedicated-base reparse cache window on a qualified claimed-generation loader, never a per-save DeltaWriter; loaders without it retain ordinary generation bulk-load admission",
 	"anonymous{GenerationCorrectionEpoch}":                 "asserted on the daemon's store to key the per-stack caches of a corrected generation, never on a delta",
+	"anonymous{SQLiteStoreIdentity}":                       "keys the persisted TS alias inputs stamp to one durable store; a delta must not claim its base's identity, and without it the indexer conservatively rewrites the inputs record",
 	"anonymous{EndBoundaryCoreWrites}":                     "asserted by the contract core input journal on its receipt backend, never on a store or a delta",
 	"anonymous{OrphanBoundaryCoreWrites}":                  "asserted by the contract core input journal on its receipt backend to mark failed primary core-write windows orphaned, never on a store or a delta",
 	"anonymous{takeWindowGaps}":                            "asserted by the contract core input journal on its receipt backend for receipt-window quiet-gap diagnostics, never on a store or a delta",
