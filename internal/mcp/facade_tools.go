@@ -22,7 +22,7 @@ import (
 )
 
 var facadeDescriptions = map[string]string{
-	"explore":         "Localize indexed code.",
+	"explore":         "Investigate or locate code.",
 	"search":          "Search code and artifacts.",
 	"read":            "Read files, symbols, or context.",
 	"relations":       "Query symbol relationships.",
@@ -117,7 +117,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 	switch name {
 	case "explore":
 		opts = []mcpgo.ToolOption{
-			mcpgo.WithString("operation", mcpgo.Description("Use localize for terminal evidence. Use task only for diagnosis or implementation.")),
+			mcpgo.WithString("operation", mcpgo.Description("Use task for diagnosis or changes, even without a location. Use localize for locations only.")),
 			mcpgo.WithString("task", mcpgo.Description("Task or question.")),
 			mcpgo.WithString("path"),
 			mcpgo.WithObject("options",
@@ -520,6 +520,24 @@ func parseLocalizationNewUserBoundary(facade, operation string, arguments map[st
 	return boundary, nil
 }
 
+func parseLocalizationContinuation(facade, operation string, input map[string]any, newUserTask bool) (bool, *mcpgo.CallToolResult) {
+	options, _ := input["options"].(map[string]any)
+	raw, present := options["continue_task"]
+	if !present {
+		return false, nil
+	}
+	continuation, ok := raw.(bool)
+	requested, _ := input["operation"].(string)
+	if !ok || facade != "explore" || operation != "task" || normalizeFacadeOperation(requested) != "task" || (continuation && newUserTask) {
+		return false, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   "options.continue_task is a boolean for explore.task and cannot be combined with new_user_task=true",
+			Data:      map[string]any{"field": "options.continue_task", "facade": facade, "operation": operation},
+		})
+	}
+	return continuation, nil
+}
+
 // facadeRequestOperation is the side-effect-free operation selection shared
 // by admission classification and the actual facade dispatcher.
 func facadeRequestOperation(facade string, req mcpgo.CallToolRequest) string {
@@ -554,6 +572,11 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, operation, facadeOutcomeInvalidArgument, time.Since(started))
 		return invalidBoundary, nil
 	}
+	continuation, invalidContinuation := parseLocalizationContinuation(facade, operation, input, newUserTask)
+	if invalidContinuation != nil {
+		s.recordFacadeTelemetry(facade, operation, facadeOutcomeInvalidArgument, time.Since(started))
+		return invalidContinuation, nil
+	}
 	newUserExploreFlow := facade == "explore" && newUserTask && (operation == "task" || operation == "localize")
 	newUserReadFlow := facade == "read" && operation == "file" && newUserTask
 	newUserBoundaryFlow := newUserExploreFlow || newUserReadFlow
@@ -562,7 +585,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	// overlay construction, and legacy dispatch. Non-navigation facades never
 	// enter this gate.
 	recoveryGeneration := uint64(0)
-	if !newUserBoundaryFlow {
+	if !newUserBoundaryFlow && !continuation {
 		var blocked *mcpgo.CallToolResult
 		blocked, recoveryGeneration = terminal.interceptAnswerReady(facade, operation, req.GetArguments())
 		if blocked != nil {
@@ -629,7 +652,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	// transactional reservation. Task text and directed-read arguments never
 	// imply a boundary on their own. A diagnosis or read boundary stages inactive
 	// navigation and replaces the prior contract only after the first call succeeds.
-	transactionalBoundaryFlow := freshLocalizeFlow || newUserBoundaryFlow
+	transactionalBoundaryFlow := freshLocalizeFlow || newUserBoundaryFlow || continuation
 	boundaryTask := req.GetString("task", "")
 	if newUserReadFlow {
 		target, _ := input["target"].(map[string]any)
@@ -639,7 +662,11 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	taskBoundaryFinished := false
 	if transactionalBoundaryFlow {
 		var blocked *mcpgo.CallToolResult
-		taskBoundaryReservation, blocked = terminal.beginLocalize(boundaryTask, newUserTask)
+		if continuation {
+			taskBoundaryReservation, blocked = terminal.beginLocalizationBoundary(boundaryTask, false, true)
+		} else {
+			taskBoundaryReservation, blocked = terminal.beginLocalize(boundaryTask, newUserTask)
+		}
 		if blocked != nil {
 			s.recordFacadeTelemetry(facade, operation, facadeOutcomeBlocked, time.Since(started))
 			publishLocalizationAuthReceipt(localizationAuthToken, blocked)
@@ -660,6 +687,24 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 			terminal.finishLocalize(taskBoundaryReservation, false)
 		}
 	}()
+	var finishContinuation func(bool)
+	var continuationAcceptance *localizationContinuationAcceptance
+	if continuation {
+		finishContinuation = func(accepted bool) {
+			if terminal.finishLocalize(taskBoundaryReservation, accepted) {
+				localizationauth.Publish(localizationAuthToken, localizationauth.Receipt{
+					Continued: true, ContractVersion: localizationTerminalContractV2,
+				})
+			}
+		}
+		continuationAcceptance, _ = ctx.Value(localizationContinuationAcceptanceKey{}).(*localizationContinuationAcceptance)
+		if continuationAcceptance != nil {
+			if !continuationAcceptance.stage(finishContinuation) {
+				return nil, context.Canceled
+			}
+			taskBoundaryFinished = true
+		}
+	}
 	if !transactionalBoundaryFlow {
 		blocked, reservation := terminal.authorizeWithToken(facade, operation, req.GetArguments())
 		if blocked != nil {
@@ -701,6 +746,15 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		} else {
 			result, err = decorateExhaustedLocalizationReadFailure(result, err, completion, spec)
 		}
+	}
+	if continuation {
+		if continuationAcceptance == nil {
+			finishContinuation(succeeded)
+		} else {
+			continuationAcceptance.leafSucceeded.Store(succeeded)
+		}
+		taskBoundaryFinished = true
+		return result, err
 	}
 	if transactionalBoundaryFlow {
 		terminal.finishLocalize(taskBoundaryReservation, succeeded)
@@ -2070,6 +2124,9 @@ func normalizeFacadeArguments(spec facadeOperationSpec, input map[string]any) ma
 		}
 		out[key] = value
 	}
+	if spec.Facade == "explore" && spec.Operation == "task" {
+		delete(out, "continue_task")
+	}
 	if target, ok := input["target"].(map[string]any); ok {
 		applyFacadeTarget(spec.Legacy, out, target)
 	}
@@ -2779,9 +2836,9 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 	}
 	if available {
 		if spec.Facade == "explore" && spec.Operation == "localize" {
-			out["summary"] = "Locate files and symbols, then stop navigation and answer from the returned evidence. Set options.new_user_task=true only on the first explore call (task or localize) caused by a new user request; never use it to retry or continue the current request."
+			out["summary"] = "For a location-only answer, locate files and symbols, then stop navigation and answer from the returned evidence. Use task for diagnosis or changes, even when the location is unknown."
 		} else if spec.Facade == "explore" && spec.Operation == "task" {
-			out["summary"] = "Gather a nonterminal neighborhood for diagnosis or implementation that will continue."
+			out["summary"] = "Start diagnosis, fixes, or implementation even when the location is unknown. Set options.continue_task=true to resume this request after localize returned answer_ready."
 		} else if spec.Facade == "analyze" && spec.Operation == "help" {
 			out["summary"] = "List supported analysis kinds."
 		} else if summary := AnalyzeKindDescription(spec.Operation); spec.Legacy == "analyze" && summary != "" {

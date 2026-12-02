@@ -100,7 +100,7 @@ func runPostToolUse(data []byte) {
 }
 
 func emitLocalizationTerminalContext(terminal localizationTerminalHookInput) bool {
-	if !localizationTerminalIdentityCurrent(terminal.TerminalIdentity) {
+	if !localizationTerminalIdentityCurrent(terminal.TerminalIdentity) || localizationContinued(terminal.TerminalIdentity) {
 		return false
 	}
 	emitPostToolContext(localizationTerminalAdditionalContext(terminal.TerminalReceipt), false)
