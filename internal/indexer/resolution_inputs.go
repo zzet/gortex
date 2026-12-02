@@ -726,9 +726,12 @@ func (idx *Indexer) semanticRunsOnWatch() bool {
 
 // defersResolutionFence reports whether a mutation may leave its fence to
 // the first binding write: a deferred watcher catch-up on a concrete SQLite
-// store, with inputs unchanged and no whole-pass retry outstanding.
+// store, with inputs unchanged and no whole-pass retry outstanding. Semantic
+// enrichment can rewrite bindings on any save without a catch-up gate of its
+// own, so a repository that enriches fences up front.
 func (idx *Indexer) defersResolutionFence(batch *reparsePendingEnrichmentBatch, inputs *resolutionInputs) bool {
-	if batch == nil || !batch.deferResolverCatchup || inputs == nil || idx.resolutionInputsChanged || idx.resolutionRetry != nil {
+	if batch == nil || !batch.deferResolverCatchup || inputs == nil || idx.resolutionInputsChanged || idx.resolutionRetry != nil ||
+		idx.semanticRunsOnWatch() {
 		return false
 	}
 	_, concrete := idx.graph.(*store_sqlite.Store)

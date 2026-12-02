@@ -89,7 +89,9 @@ func TestNonNuxtTS_TSAliasWriteBudget(t *testing.T) {
 		_, err := idx.incrementalPointWatcherPath(root, provider)
 		require.NoError(t, err, edit.name)
 		require.Equal(t, before+edit.writes, store_sqlite.AliasStateAutocommitWrites(), "%s: standalone ts_alias writes", edit.name)
-		for _, digest := range digestsAtResolve() {
+		digests := digestsAtResolve()
+		require.NotEmpty(t, digests, "%s: the structural save is resolved", edit.name)
+		for _, digest := range digests {
 			require.Empty(t, digest, "%s: fence is durable before the catch-up resolves", edit.name)
 		}
 		requireAliasDigest(t, store, certified, edit.name+": certified after the catch-up")
@@ -184,7 +186,9 @@ func TestDeferredFence_DeletionFencesBeforeEviction(t *testing.T) {
 	res, err := idx.incrementalPointWatcherPath(root, provider)
 	require.NoError(t, err)
 	require.Equal(t, 1, res.DeletedFileCount)
-	for _, digest := range digestsAtResolve() {
+	digests := digestsAtResolve()
+	require.NotEmpty(t, digests, "the deletion's parked importer is resolved")
+	for _, digest := range digests {
 		require.Empty(t, digest, "fence is durable before the catch-up resolves")
 	}
 	requireAliasDigest(t, store, certified, "certified after the catch-up")

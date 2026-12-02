@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1377,6 +1376,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
 		vanished = vanishedReceiptNames(mi.graph, receipt)
 	}
+	fenceFailed := false
 	if idx != nil {
 		// The cross-repo pass below runs on ownCrossRepoFiles whenever the
 		// master resolve does or the reparse parked npm/require callers.
@@ -1388,8 +1388,9 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		catchupRuns := crossRuns || len(otherRetryFiles) > 0
 		if catchupRuns && catchupNeedsFence(batch, hadCarriedRetry, fallbackWholeRepo, frontier, len(vanished)) {
 			if err := idx.ensureResolutionFenced(batch); err != nil {
-				// No resolver write runs unfenced; the master, names and
-				// cross-repo passes below all skip on the recorded error.
+				// No resolver write runs unfenced; the master, names,
+				// semantic and cross-repo passes below all skip.
+				fenceFailed = true
 				recordErr(err)
 				retryDerived := retryDerivedCopy
 				if result != nil {
@@ -1487,7 +1488,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		}
 	}
 
-	masterFailed := result != nil && result.resolutionErr != nil
+	masterFailed := fenceFailed || (result != nil && result.resolutionErr != nil)
 	var semanticFiles []string
 	if !masterFailed && idx != nil && result != nil {
 		if exactPointSemantic {
@@ -1506,13 +1507,6 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		}
 		if len(semanticFiles) > 0 {
 			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)
-		}
-	}
-	if !masterFailed && idx != nil && slices.ContainsFunc(semanticFiles, closureJSTSPath) && catchupNeedsFence(batch, false, false, semanticFiles, 0) {
-		// Semantic enrichment widened the cross-repo frontier to JS/TS files.
-		if err := idx.ensureResolutionFenced(batch); err != nil {
-			recordErr(err)
-			masterFailed = true
 		}
 	}
 	if !masterFailed && (needed || len(semanticFiles) > 0 || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))) {
