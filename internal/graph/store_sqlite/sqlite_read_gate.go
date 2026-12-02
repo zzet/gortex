@@ -678,6 +678,21 @@ type activeReader struct {
 // oldestOlderThan returns the longest-active connection admitted before
 // epoch, and whether there is one.
 func (g *sqliteReadGate) oldestOlderThan(epoch uint64, now time.Time) (activeReader, bool) {
+	return g.oldestReader(now, func(c *gatedConn, _ int64) bool {
+		return c.epoch < epoch
+	})
+}
+
+// oldestReaderAtCheckpointStart excludes readers admitted during the checkpoint.
+// This observes the gate without changing admission epochs or closing it.
+func (g *sqliteReadGate) oldestReaderAtCheckpointStart(started, now time.Time) (activeReader, bool) {
+	cutoff := started.UnixNano()
+	return g.oldestReader(now, func(_ *gatedConn, since int64) bool {
+		return since <= cutoff
+	})
+}
+
+func (g *sqliteReadGate) oldestReader(now time.Time, eligible func(*gatedConn, int64) bool) (activeReader, bool) {
 	if g == nil {
 		return activeReader{}, false
 	}
@@ -686,10 +701,11 @@ func (g *sqliteReadGate) oldestOlderThan(epoch uint64, now time.Time) (activeRea
 	var best activeReader
 	found := false
 	for c := range g.conns {
-		if c.epoch >= epoch {
+		since := c.since.Load()
+		if !c.entered.Load() || !eligible(c, since) {
 			continue
 		}
-		age := now.Sub(time.Unix(0, c.since.Load()))
+		age := now.Sub(time.Unix(0, since))
 		if !found || age > best.Age {
 			label, _ := c.label.Load().(string)
 			best, found = activeReader{Epoch: c.epoch, Age: age, Label: label}, true
