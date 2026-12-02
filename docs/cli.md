@@ -179,22 +179,32 @@ gortex mcp --proxy
 
 A bare repository's directory is not a working copy. In the common layout
 `git clone --bare <url> repo/.git` with worktrees `repo/main`, `repo/<branch>`,
-running `gortex init` or `gortex track` in `repo/` acts on the worktree that has
-the repository's HEAD branch checked out, exactly as `cd repo/main && gortex init`
-would: that checkout's `.gortex.yaml`, `.gitignore`, files, agent config and
-global-config entry. When no worktree has the HEAD branch and there are several,
-the command refuses and lists them. The MCP `track_repository` tool does the
-same, and the daemon applies the mapping when it loads a configured entry that
-names a bare root (one registered by an older release): it indexes the HEAD
-worktree under the worktree's own prefix and logs a warning, or skips the entry with a
-warning that lists the worktrees. The config file is not rewritten. Every index
-walk skips worktrees of the same
-repository nested under the root it indexes; checkouts of other repositories and
-submodules are walked as before.
+running `gortex init`, `gortex track` or `gortex mcp --index` in `repo/` acts on
+the worktree that has the repository's HEAD branch checked out (or on its only
+worktree), exactly as `cd repo/main && gortex init` would: that checkout's
+`.gortex.yaml`, `.gitignore`, files, agent config and global-config entry. The
+command refuses, with a `cd <worktree>` hint, when the repository has no
+worktree at all, or several and none on the HEAD branch. The MCP
+`track_repository` tool maps the same way, after the agent-root checks.
+
+A bare root already in the global config (registered by an older release) is
+mapped by the daemon at every load — warmup, reconcile, `gortex daemon reload`
+and track — without rewriting the config: the HEAD worktree is indexed under
+the entry's own prefix (its `name:`, or the bare directory's name), so symbol
+IDs, notes and scoping keep that prefix. The first load re-indexes the prefix in
+place, replacing what the older release indexed there (every worktree). When no
+single worktree can stand in — for example after a `git checkout <sha>` in
+`main/` with a second worktree present — the daemon logs the worktrees, keeps
+the prefix's existing index and retries on its next pass. A bare entry whose
+HEAD worktree is also configured on its own is skipped in favour of that entry.
+
+Every index walk skips worktrees of the same repository nested under the root
+it indexes; checkouts of other repositories and submodules are walked as before.
 
 `gortex init` builds its index in a temporary store that it removes on exit,
-including on the first Ctrl-C or SIGTERM (send it again to exit at once). Stores
-left behind by a killed run are removed by the next `gortex init`.
+including on the first Ctrl-C or SIGTERM while the store is in use (send it
+again to exit at once). Stores left behind by a killed run on the same host are
+removed by the next `gortex init`.
 
 ## Worktrees and checkouts
 
