@@ -141,8 +141,19 @@ func NewConfiner(root string) *Confiner {
 
 // Escapes reports whether path's real location lies outside the root.
 func (c *Confiner) Escapes(path string) bool {
+	escapes, _ := c.check(path, false)
+	return escapes
+}
+
+// EscapesWithAlias also reports whether the path used an alias below the root.
+// An unresolved path may use an alias even though it cannot be read safely.
+func (c *Confiner) EscapesWithAlias(path string) (escapes, aliased bool) {
+	return c.check(path, true)
+}
+
+func (c *Confiner) check(path string, observeAlias bool) (escapes, aliased bool) {
 	if c == nil || c.root == "" {
-		return false
+		return false, false
 	}
 	path = filepath.Clean(path)
 	dir := filepath.Dir(path)
@@ -158,20 +169,28 @@ func (c *Confiner) Escapes(path string) bool {
 		c.dirs[dir] = realDir
 	}
 	if realDir == "" {
-		return true
+		return true, observeAlias
+	}
+	if observeAlias && realDir != dir {
+		// The checkout root can itself have a resolved spelling. Only an
+		// extra redirect below it makes the admitted path a dependency.
+		rel, err := filepath.Rel(c.rawRoot, dir)
+		aliased = err != nil || (realDir != filepath.Join(c.root, rel) &&
+			(c.realRoot == "" || realDir != filepath.Join(c.realRoot, rel)))
 	}
 	real := filepath.Join(realDir, filepath.Base(path))
 	if info, err := os.Lstat(path); err == nil && IsLink(path, info) {
+		aliased = observeAlias
 		resolved, err := resolveLinks(path)
 		if err != nil {
-			return true
+			return true, aliased
 		}
 		real = resolved
 	}
 	if WithinRoot(real, c.root) || WithinRoot(real, c.rawRoot) {
-		return false
+		return false, aliased
 	}
-	return c.realRoot == "" || !WithinRoot(real, c.realRoot)
+	return c.realRoot == "" || !WithinRoot(real, c.realRoot), aliased
 }
 
 // IsLink reports whether info, the os.Lstat result for path, is a link the

@@ -292,31 +292,89 @@ func TestCheckoutSearcherPatchEqualsRebuild(t *testing.T) {
 	}
 }
 
-// TestCheckoutSearcherRebuildsWhenTheCommitMoves pins the rebuild arm: a commit
-// in the worktree moves the route's commit generation, which no working-tree
-// manifest describes, so the searcher is rebuilt over the whole corpus.
-func TestCheckoutSearcherRebuildsWhenTheCommitMoves(t *testing.T) {
+// TestCheckoutSearcherPatchesWhenTheCommitMoves moves a file between the
+// committed and dirty layers while keeping the working-copy bytes identical.
+func TestCheckoutSearcherPatchesWhenTheCommitMoves(t *testing.T) {
 	f, c := chainCoordinator(t, CheckoutCoordinatorConfig{})
+	ctx := t.Context()
+	commitA := builderGit(t, f.worktree, "rev-parse", "HEAD")
+	treeA := f.treeA
 	builderWriteFile(t, f.worktree, "helper.go", chainHelperEdit)
+	worktreeWrite(t, f.worktree, "island.go", "package fixture\n\nfunc Island() {\n\t// text-step-marker retained\n}\n")
+	beforeBytes := make(map[string]string)
+	for path := range builderTreeA() {
+		body, err := os.ReadFile(filepath.Join(f.worktree, path))
+		if err != nil {
+			t.Fatalf("read initial %s: %v", path, err)
+		}
+		beforeBytes[path] = string(body)
+	}
+
 	coordinatorReconcile(t, c)
-	if _, err := c.textSearcher(context.Background()); err != nil {
+	route := f.route()
+	if route.CommitGenerationID <= 0 || route.DirtyGenerationID <= 0 {
+		t.Fatalf("initial route needs committed and dirty layers: %+v", route)
+	}
+	firstSearcher, err := c.textSearcher(ctx)
+	if err != nil {
 		t.Fatalf("build the checkout searcher: %v", err)
 	}
-	before := f.route().CommitGenerationID
+	if stats := c.textSearchStats(); stats.Last != textRebuildFirstUse || stats.Rebuilds[textRebuildFirstUse] != 1 || len(stats.Rebuilds) != 1 || stats.Patches != 0 {
+		t.Fatalf("initial search should build once: %+v", stats)
+	}
+	if got := firstSearcher.Grep("text-step-marker retained", 0); len(got) != 1 || got[0].Path != "island.go" {
+		t.Fatalf("initial index is missing the dirty marker: %v", grepPaths(got))
+	}
 
-	builderGit(t, f.worktree, "add", "-A")
+	builderGit(t, f.worktree, "add", "--", "helper.go")
 	builderGit(t, f.worktree, "commit", "-m", "helper edit")
-	worktreeWrite(t, f.worktree, "island.go", "package fixture\n\nfunc Island() {\n\t// text-step-marker after commit\n}\n")
-	coordinatorReconcile(t, c)
-	if after := f.route().CommitGenerationID; after == before {
-		t.Fatalf("the commit generation did not move (%d)", after)
+	commitB := builderGit(t, f.worktree, "rev-parse", "HEAD")
+	treeB := builderGit(t, f.worktree, "rev-parse", "HEAD^{tree}")
+	if changed := builderGit(t, f.worktree, "diff", "--name-only", commitA, commitB); treeA == treeB || changed != "helper.go" {
+		t.Fatalf("committed move must change just helper.go, got distinct trees=%v paths=%q", treeA != treeB, changed)
 	}
-	equal, stats := textAssertPatchEqualsRebuild(t, f, c, "commit-moved")
-	if !equal {
-		t.Error("the searcher differs from a rebuild after the commit moved")
-	}
-	if stats.Last != textRebuildCommitMoved || stats.Rebuilds[textRebuildCommitMoved] != 1 {
-		t.Errorf("stats %+v, want one rebuild for %s", stats, textRebuildCommitMoved)
+
+	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	query := CheckoutTextQuery{CheckoutID: f.checkoutID, Query: "text-step-marker retained"}
+	for i, flip := range []struct{ label, commit, tree string }{
+		{"first-B", commitB, treeB},
+		{"back-to-A", commitA, treeA},
+		{"back-to-B", commitB, treeB},
+	} {
+		if i > 0 {
+			// Only the owned fixture branch and index move. The files on disk
+			// continue to hold B's helper and the stable dirty island marker.
+			builderGit(t, f.worktree, "reset", "--mixed", flip.commit)
+		}
+		coordinatorReconcile(t, c)
+		for path, before := range beforeBytes {
+			body, err := os.ReadFile(filepath.Join(f.worktree, path))
+			if err != nil || string(body) != before {
+				t.Fatalf("%s: working-copy bytes changed for %s: %v", flip.label, path, err)
+			}
+		}
+		next := f.route()
+		if next.CommitGenerationID <= 0 || next.DirtyGenerationID <= 0 || next.CommitGenerationID == route.CommitGenerationID {
+			t.Fatalf("%s: expected a real commit route flip with a dirty layer, previous=%+v next=%+v", flip.label, route, next)
+		}
+		generation, found, err := f.catalog.GetViewGeneration(ctx, next.CommitGenerationID)
+		if err != nil || !found || generation.TreeOID != flip.tree {
+			t.Fatalf("%s: expected routed tree %s, got %s, found=%v err=%v", flip.label, flip.tree, generation.TreeOID, found, err)
+		}
+		route = next
+		if got, served, err := lifecycle.GrepCheckout(ctx, query); err != nil || !served || len(got) != 1 || got[0].Path != "island.go" {
+			t.Fatalf("%s: live route lost its dirty marker: served=%v matches=%v err=%v", flip.label, served, grepPaths(got), err)
+		}
+		equal, stats := textAssertPatchEqualsRebuild(t, f, c, flip.label)
+		if !equal {
+			t.Errorf("%s: the serving searcher differs from a fresh build over the same corpus", flip.label)
+		}
+		c.textMu.Lock()
+		retainedSearcher := c.textIndex == firstSearcher
+		c.textMu.Unlock()
+		if !retainedSearcher || stats.Last != "patch" || stats.Patches != i+1 || stats.Rebuilds[textRebuildFirstUse] != 1 || len(stats.Rebuilds) != 1 {
+			t.Errorf("%s: retained searcher=%v stats=%+v, want %d patches and only the initial build", flip.label, retainedSearcher, stats, i+1)
+		}
 	}
 }
 
