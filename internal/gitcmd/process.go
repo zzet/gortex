@@ -8,14 +8,6 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
-func runProcess(ctx context.Context, dir string, cmd *exec.Cmd) error {
-	if err := acquireProcess(ctx, dir); err != nil {
-		return err
-	}
-	defer gitSlots.release()
-	return runWithSlot(ctx, cmd)
-}
-
 // RunCommand prepares and executes a finite command with caller-configured
 // streams. It preserves exec's error contract and keeps the same permit
 // from policy preparation through Wait.
@@ -32,8 +24,8 @@ func RunCommand(ctx context.Context, dir string, args []string, configure func(*
 	return runWithSlot(ctx, cmd)
 }
 
-// StartOwned starts a command returned by Command or CommandEnv whose caller
-// owns its pipes and Wait. Set up pipes in prepare, which runs only after
+// StartOwned starts a statically hardened command whose caller owns its
+// pipes and Wait. Set up pipes in prepare, which runs only after
 // admission. The permit protects startup only, so a persistent cat-file
 // child can stay idle in a pool while finite commands use the slots.
 func StartOwned(ctx context.Context, dir string, cmd *exec.Cmd, prepare func() error) error {
@@ -79,16 +71,11 @@ func startMeasured(ctx context.Context, cmd *exec.Cmd) error {
 
 type hardeningSlotKey struct{}
 
-// runHardeningProcess borrows the operation's permit when it already holds
-// one. The policy fan-out can do file work concurrently, but only one of its
-// Git subprocesses can occupy that permit. No worker reacquires the global
-// limiter or survives preparation of the command it is protecting.
-func runHardeningProcess(ctx context.Context, dir string, cmd *exec.Cmd) error {
-	slot, _ := ctx.Value(hardeningSlotKey{}).(chan struct{})
-	if slot == nil {
-		return runProcess(ctx, dir, cmd)
-	}
-	since := time.Now()
+// runHardeningProcess borrows the permit held by driverOverrides. Only
+// one Git child can occupy the permit, and borrowed waits never enter the
+// process-wide admission distribution.
+func runHardeningProcess(ctx context.Context, cmd *exec.Cmd) error {
+	slot := ctx.Value(hardeningSlotKey{}).(chan struct{})
 	select {
 	case slot <- struct{}{}:
 		defer func() { <-slot }()
@@ -98,6 +85,5 @@ func runHardeningProcess(ctx context.Context, dir string, cmd *exec.Cmd) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	viewmetrics.ObserveGitWait(time.Since(since), string(ClassFromContext(ctx)))
 	return runWithSlot(ctx, cmd)
 }

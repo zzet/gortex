@@ -156,7 +156,7 @@ func TestOverridesForScopes(t *testing.T) {
 // a config file edited after it was read.
 func TestDriverOverridesSeeConfigEdits(t *testing.T) {
 	dir := initRepo(t)
-	before, err := driverOverrides(context.Background(), dir, true)
+	before, err := driverOverrides(context.Background(), dir, true, false)
 	if err != nil {
 		t.Fatalf("driverOverrides: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestDriverOverridesSeeConfigEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	after, err := driverOverrides(context.Background(), dir, true)
+	after, err := driverOverrides(context.Background(), dir, true, false)
 	if err != nil {
 		t.Fatalf("driverOverrides: %v", err)
 	}
