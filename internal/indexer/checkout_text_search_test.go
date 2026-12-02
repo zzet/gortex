@@ -59,7 +59,7 @@ func TestCheckoutSearcherReadsTheCheckoutRootNotTheCanonicalOne(t *testing.T) {
 		t.Fatalf("remove gone.go from the worktree: %v", err)
 	}
 
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 
 	searcher, err := c.textSearcher(context.Background())
@@ -97,7 +97,7 @@ func TestCheckoutSearcherServesTheRoutedCheckoutThroughTheLifecycle(t *testing.T
 	f := newCoordinatorFixture(t)
 	worktreeWrite(t, f.worktree, "island.go", "package fixture\n\nfunc Island() {\n\t// zephyr-marker\n}\n")
 
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 	l := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
 

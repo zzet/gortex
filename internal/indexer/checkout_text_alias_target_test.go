@@ -23,7 +23,7 @@ func TestCheckoutSearcherRefreshesUnchangedAliasAfterTargetCommit(t *testing.T) 
 			t.Fatalf("link the in-checkout alias: %v", err)
 		}
 	}, builderIndex)
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	ctx := t.Context()
 	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
 	wantPaths := []string{alias, target}
