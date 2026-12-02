@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -101,8 +102,17 @@ func (s *Store) LoadActiveAnalysisHeader(formatVersion uint32) (graph.AnalysisGe
 // for this handle, it describes a different corpus, so it reads as inactive
 // rather than as a hit.
 func (s *Store) ensureAnalysisGenerationReadableLocked(generationID int64) error {
+	return s.ensureAnalysisGenerationReadable(s.readContext(), s.db, generationID)
+}
+
+type analysisReadQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *Store) ensureAnalysisGenerationReadable(ctx context.Context, reader analysisReadQueryer, generationID int64) error {
 	var one int
-	err := s.db.QueryRowContext(s.readContext(), `
+	err := reader.QueryRowContext(ctx, `
 		SELECT 1 FROM analysis_active_generation a
 		JOIN analysis_generations g ON g.generation_id = a.generation_id
 		WHERE a.view_gen = ? AND a.slot = 1 AND a.generation_id = ? AND g.state = ?`,
@@ -139,9 +149,23 @@ func (s *Store) AnalysisNodeMetrics(generationID int64, nodeIDs []string) ([]gra
 	if err != nil || len(ids) == 0 {
 		return nil, err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.analysisNodeMetricsLocked(generationID, ids)
+	ctx := s.readContext()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.ensureAnalysisGenerationReadable(ctx, tx, generationID); err != nil {
+		return nil, err
+	}
+	rows, err := readAnalysisNodeMetrics(ctx, tx, generationID, ids)
+	if err != nil {
+		return rows, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // TryAnalysisNodeMetrics omits this optional ranking signal when a writer is
@@ -155,19 +179,19 @@ func (s *Store) TryAnalysisNodeMetrics(generationID int64, nodeIDs []string) ([]
 		return nil, graph.ErrAnalysisStoreBusy
 	}
 	defer s.writeMu.Unlock()
-	return s.analysisNodeMetricsLocked(generationID, ids)
-}
-
-func (s *Store) analysisNodeMetricsLocked(generationID int64, ids []string) ([]graph.AnalysisNodeMetric, error) {
 	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
 		return nil, err
 	}
+	return readAnalysisNodeMetrics(context.Background(), s.db, generationID, ids)
+}
+
+func readAnalysisNodeMetrics(ctx context.Context, reader analysisReadQueryer, generationID int64, ids []string) ([]graph.AnalysisNodeMetric, error) {
 	args := make([]any, 0, len(ids)+1)
 	args = append(args, generationID)
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := s.db.Query(`
+	rows, err := reader.QueryContext(ctx, `
 		SELECT id, node_id, community_id, pagerank, authority, hub
 		FROM analysis_nodes
 		WHERE generation_id = ? AND node_id IN (`+analysisPlaceholders(len(ids))+`)
