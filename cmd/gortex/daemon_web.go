@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -14,11 +15,26 @@ import (
 // tools. Restrict its built-in host to tokenless loopback; a remote deployment
 // must use its own authenticated web gateway.
 type daemonWebUI struct {
-	root *os.Root
+	files fs.FS
+	root  *os.Root // non-nil only for --web-dir
+}
+
+// Populated only by builds tagged with gortex_web.
+var embeddedDaemonWeb fs.FS
+
+func daemonWebAllowed(addr, token string) bool {
+	return addr != "" && isLocalhostBind(addr) && token == ""
+}
+
+func bundledDaemonWebUI(addr, token string) http.Handler {
+	if embeddedDaemonWeb == nil || !daemonWebAllowed(addr, token) {
+		return nil
+	}
+	return &daemonWebUI{files: embeddedDaemonWeb}
 }
 
 func openDaemonWebUI(dir, addr, token string) (*daemonWebUI, error) {
-	if addr == "" || !isLocalhostBind(addr) || token != "" {
+	if !daemonWebAllowed(addr, token) {
 		return nil, errors.New("--web-dir requires a tokenless loopback HTTP address")
 	}
 	root, err := os.OpenRoot(dir)
@@ -30,7 +46,7 @@ func openDaemonWebUI(dir, addr, token string) (*daemonWebUI, error) {
 		_ = root.Close()
 		return nil, fmt.Errorf("web UI directory %q needs a regular index.html", dir)
 	}
-	return &daemonWebUI{root: root}, nil
+	return &daemonWebUI{files: root.FS(), root: root}, nil
 }
 
 // Keep MCP and health routing on the existing handler. The web host can
@@ -67,12 +83,13 @@ func (web *daemonWebUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Next's static export writes graph.html for /graph. Explicit file
 	// requests include React's navigation payloads and hashed assets.
 	for _, candidate := range [2]string{name, name + ".html"} {
-		f, err := web.root.Open(candidate)
+		f, err := web.files.Open(candidate)
 		if err != nil {
 			continue
 		}
 		info, err := f.Stat()
-		if err != nil || !info.Mode().IsRegular() {
+		rs, seekable := f.(io.ReadSeeker)
+		if err != nil || !info.Mode().IsRegular() || !seekable {
 			_ = f.Close()
 			continue
 		}
@@ -82,7 +99,7 @@ func (web *daemonWebUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
-		http.ServeContent(w, r, candidate, info.ModTime(), f)
+		http.ServeContent(w, r, candidate, info.ModTime(), rs)
 		return
 	}
 	http.NotFound(w, r)

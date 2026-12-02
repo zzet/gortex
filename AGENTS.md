@@ -148,17 +148,3 @@ These are not suggestions — run each step at the trigger.
 9. Verify with the project's real build/test (`go build` / `go test`). Reserve `check_guards` for guard-relevant changes and `get_test_targets` (includes cross-repo tests) to find the tests covering a substantive change — not mechanically after every edit.
 10. Before committing, **call** `detect_changes` for scope and `diff_context` for graph-enriched review.
 11. When the task is done, if you used `smart_context`, optionally **call** `feedback action: "record"` to score which suggestions were useful / not needed / missing — it improves future context quality. If the task surfaced a durable invariant / decision / gotcha worth teaching the team, **call** `store_memory` so the next agent inherits the lesson.
-
-## Build and test scratch
-
-The canonical project name is `gortex`. `scripts/project-tmp.sh` resolves
-`PROJECT_TMP_ROOT` before child tools receive new temp settings. Use an absolute
-`PROJECT_TMP_BASE` or an absolute `PROJECT_TMP_ROOT` ending in `/gortex`; both
-must agree if set. CI tries `RUNNER_TEMP`, inherited `TMPDIR`, then `/tmp`.
-Local builds prefer writable `/workspace/tmp`, then `/tmp`.
-
-The Makefile directs `TMPDIR`, `TMP`, `TEMP`, `GOMODCACHE`, `GOCACHE` and
-`GOPATH` under that root. Put reproducible output in `build/`, scratch in
-`tests/` and `logs/`, and isolated runs in `runs/<purpose>/<id>/`. Use the same
-paths for direct commands. Delete completed disposable output and profiles after
-analysis; preserve active jobs, toolchains, durable data and release assets.

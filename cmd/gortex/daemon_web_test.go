@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -70,4 +71,16 @@ func TestDaemonWebUIKeepsToolGuards(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	require.Equal(t, http.StatusUnauthorized, w.Code, "web route must not bypass API auth")
+}
+
+func TestBundledDaemonWebUIOnlyOnTokenlessLoopback(t *testing.T) {
+	prev := embeddedDaemonWeb
+	t.Cleanup(func() { embeddedDaemonWeb = prev })
+	embeddedDaemonWeb = nil
+	require.Nil(t, bundledDaemonWebUI("127.0.0.1:7411", ""))
+	embeddedDaemonWeb = fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("mock index")}}
+	require.Nil(t, bundledDaemonWebUI("", ""))
+	require.Nil(t, bundledDaemonWebUI("0.0.0.0:7411", ""))
+	require.Nil(t, bundledDaemonWebUI("127.0.0.1:7411", "secret"))
+	require.NotNil(t, bundledDaemonWebUI("[::1]:7411", ""))
 }

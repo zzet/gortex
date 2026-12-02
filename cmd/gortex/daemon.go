@@ -313,18 +313,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	srv.EnableStartupMetadata()
 	httpAddr := resolveDaemonHTTPAddr(daemonHTTPAddr, os.Getenv("GORTEX_DAEMON_HTTP_ADDR"), gc)
 	var httpHandoff *migrationHTTPHandler
-	var web *daemonWebUI
-	if daemonWebDir != "" {
-		token := daemonHTTPAuthToken
-		if token == "" {
-			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
-		web, err = openDaemonWebUI(daemonWebDir, httpAddr, token)
-		if err != nil {
-			startupReporter.Fail(err)
-			return err
-		}
-		defer web.root.Close()
+	var webHandler http.Handler
+	if daemonWebDir != "" && httpAddr == "" {
+		err := fmt.Errorf("--web-dir requires a tokenless loopback HTTP address")
+		startupReporter.Fail(err)
+		return err
 	}
 	if httpAddr != "" {
 		token := daemonHTTPAuthToken
@@ -334,6 +327,17 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		if err := httpTokenRequirementError(httpAddr, token); err != nil {
 			startupReporter.Fail(err)
 			return err
+		}
+		if daemonWebDir != "" {
+			web, webErr := openDaemonWebUI(daemonWebDir, httpAddr, token)
+			if webErr != nil {
+				startupReporter.Fail(webErr)
+				return webErr
+			}
+			defer web.root.Close()
+			webHandler = web
+		} else {
+			webHandler = bundledDaemonWebUI(httpAddr, token)
 		}
 		warnIgnoredBrowserOrigins("--http-allowed-origin", daemonHTTPAllowedOrigins, func(msg string) {
 			logger.Warn("daemon: " + msg)
@@ -665,10 +669,6 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		v1.SetConversationDir(conversationlog.DirFromEnv())
 		v1.SetConversationGuard(tokenlessAllowedHosts(daemonExtraHosts()), tokenFn)
 
-		var webHandler http.Handler
-		if web != nil {
-			webHandler = web
-		}
 		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin, webHandler))
 		logger.Info("daemon: HTTP surface configured (/mcp + /v1)",
 			zap.String("addr", httpAddr),

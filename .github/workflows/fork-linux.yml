@@ -1,0 +1,107 @@
+name: Fork Linux binaries
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['rcarmo-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Read pinned web revision
+        id: pin
+        run: |
+          revision=$(cat gortex-web.ref)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: rcarmo/gortex-web
+          ref: ${{ steps.pin.outputs.revision }}
+          path: web-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web-src/package-lock.json
+      - name: Build the static export once
+        env:
+          WEB_REVISION: ${{ steps.pin.outputs.revision }}
+        run: |
+          test "$(git -C web-src rev-parse HEAD)" = "$WEB_REVISION"
+          make -C web-src install check
+          cp web-src/LICENSE.md web-src/out/WEB-LICENSE.md
+          cp web-src/node_modules/@fontsource-variable/ibm-plex-sans/LICENSE web-src/out/IBM-Plex-Sans-OFL.txt
+          cp web-src/node_modules/@fontsource-variable/jetbrains-mono/LICENSE web-src/out/JetBrains-Mono-OFL.txt
+          tar -C web-src -czf web-export.tar.gz out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: web-export
+          path: web-export.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  linux:
+    needs: web
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      LINUX_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: web-export
+          path: dist/web
+      - name: Build, verify and smoke-test the static executable
+        run: |
+          test "$(go env GOARCH)" = "$LINUX_ARCH"
+          tar -C dist/web -xzf dist/web/web-export.tar.gz
+          if [[ "$GITHUB_REF" =~ ^refs/tags/rcarmo-v([0-9]+\.[0-9]+\.[0-9]+)-pre\.([0-9]+)$ ]]; then
+            export FORK_VERSION="${BASH_REMATCH[1]}-rcarmo.pre.${BASH_REMATCH[2]}"
+          fi
+          make fork-linux-release WEB_DIST=dist/web/out LINUX_CC=gcc LINUX_CXX=g++
+          bash scripts/smoke-fork-linux.sh "dist/linux-$LINUX_ARCH/gortex"
+      - name: Package the executable and licences
+        run: |
+          stage="dist/linux-$LINUX_ARCH"
+          cp LICENSE.md NOTICE THIRD_PARTY_NOTICES.md "$stage/"
+          echo "Built with Gortex by Andrey Kumanyaev (https://github.com/zzet/gortex)" > "$stage/ATTRIBUTION"
+          cp dist/web/out/{WEB-LICENSE.md,IBM-Plex-Sans-OFL.txt,JetBrains-Mono-OFL.txt} "$stage/"
+          printf 'gortex %s\ngortex-web %s\n' "$(git rev-parse HEAD)" "$(cat gortex-web.ref)" > "$stage/BUILD-REVISIONS"
+          archive="gortex_linux_$LINUX_ARCH.tar.gz"
+          tar -C "$stage" -czf "dist/$archive" .
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gortex-linux-${{ matrix.arch }}
+          path: dist/gortex_linux_${{ matrix.arch }}.tar.gz*
+          if-no-files-found: error
+          retention-days: 30

@@ -119,12 +119,14 @@ npm install && npm run dev
 | **Services** | Service-level graph visualization with per-repo stats |
 | **AI Chat** | LLM-powered chat with code context (placeholder) |
 
-## Serving the packaged web UI locally
+## Serving the embedded web UI
 
-Extract the release archive and run from its directory:
+The fork Linux executable includes the web UI. Extract the archive and run:
 
 ```sh
-./gortex daemon start --http-addr 127.0.0.1:7411 --web-dir ./web
+./gortex daemon start --http-addr 127.0.0.1:7411
 ```
 
-Open <http://127.0.0.1:7411/>. The static export uses the daemon on the same origin; Node.js is unnecessary at runtime. The daemon accepts `--web-dir` only on a tokenless loopback address. Point it at a trusted export: its scripts can call the local tool API. Existing cross-origin, Host, and bearer-token checks apply to other clients. For network access, use a separately authenticated web gateway.
+Open <http://127.0.0.1:7411/>. The UI and API share an origin. You can move the executable anywhere; it needs no web directory or Node.js runtime. The daemon serves the built-in UI only on a tokenless loopback listener. On authenticated or non-loopback listeners the API keeps its existing behaviour.
+
+Use `--web-dir ./out` to test a different static export on loopback or to run existing sidecar packages. Only use a trusted export: its scripts can invoke the local tool API. See [fork Linux builds](fork-linux.md) for CI artifacts and how to update the pinned web revision.
