@@ -186,6 +186,18 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("path is not a directory: %s", absPath)
 	}
+	// A bare repository's directory is nobody's working copy: tracking it
+	// would register a root whose walk is every worktree the repository
+	// owns. Track the worktree on its HEAD branch instead, as
+	// `gortex track <worktree>` would (#1746).
+	if mapped, mapErr := mapBareRoot(commandContext(cmd), absPath, w, "gortex track"); mapErr != nil {
+		return mapErr
+	} else if mapped != absPath {
+		absPath = pathkey.CanonicalExistingRoot(pathkey.NormalizeVolume(mapped))
+		if info, err = os.Stat(absPath); err != nil {
+			return fmt.Errorf("path does not exist: %s", absPath)
+		}
+	}
 
 	// Read-only preflight must precede every mutation: a linked worktree of
 	// an existing family is automatically served unless explicitly requested
@@ -763,9 +775,13 @@ func untrackViaDaemon(cmd *cobra.Command, w io.Writer, index, target string) err
 		// it came rather than squeezed into a summary card.
 		return emitDaemonJSON(cmd, raw)
 	}
-	if payload.Status == "preview" {
+	switch payload.Status {
+	case "preview":
 		renderCheckoutOutcome(cmd.OutOrStdout(), target, payload,
 			"gortex untrack "+target+" --confirm")
+		return nil
+	case "already_automatic":
+		fmt.Fprintf(w, "[gortex] %s is already automatic; no index rows removed\n", target)
 		return nil
 	}
 	emitUntrackSummary(w, target, untrackResult{viaDaemon: true, demoted: payload.Demoted})

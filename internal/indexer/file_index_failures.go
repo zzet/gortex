@@ -180,6 +180,16 @@ func (idx *Indexer) fileIndexFailureError(path string) error {
 	return errFileVersionChanged
 }
 
+func (idx *Indexer) hasFileIndexFailure(path string) bool {
+	graphPath := idx.prefixPath(idx.relKey(path))
+	state := &idx.fileIndexFailures
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	idx.loadFileIndexFailuresLocked()
+	_, failed := state.rows[graphPath]
+	return failed
+}
+
 func (idx *Indexer) fileIndexFailurePaths() []string {
 	state := &idx.fileIndexFailures
 	state.mu.Lock()
@@ -225,6 +235,28 @@ func (idx *Indexer) failedFilesSafelyRetryable(failed []string) bool {
 		}
 	}
 	return true
+}
+
+// fullIndexFailuresSafelyRetryable checks that every failed file and walk/read/
+// parse error from a full pass reached the persisted failure ledger. An error
+// without a path or missing from SQLite fails closed so certification is
+// withheld.
+func (idx *Indexer) fullIndexFailuresSafelyRetryable(result *IndexResult) bool {
+	if result == nil {
+		return false
+	}
+	if len(result.FailedFiles) == 0 && len(result.Errors) == 0 {
+		return true
+	}
+	paths := make([]string, 0, len(result.FailedFiles)+len(result.Errors))
+	paths = append(paths, result.FailedFiles...)
+	for _, errEntry := range result.Errors {
+		if errEntry.FilePath == "" {
+			return false
+		}
+		paths = append(paths, errEntry.FilePath)
+	}
+	return idx.failedFilesSafelyRetryable(paths)
 }
 
 func (idx *Indexer) pruneMissingFileIndexFailures() {

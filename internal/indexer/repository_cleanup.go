@@ -307,6 +307,13 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	return nil
 }
 
+// repositoryConfigFinalizeHook is a deterministic test observation point at
+// the durable boundary between a committed untrack purge and the configuration
+// write: everything the saga owns is on disk, the tracked-repository entry is
+// still not removed. A crash test stops the process exactly here and reopens
+// the store to prove restart convergence. Production leaves it nil.
+var repositoryConfigFinalizeHook func()
+
 func (l *CheckoutLifecycle) repositoryConfigFinalizer(rootPath, cause string) func(*RepoMetadata) error {
 	return func(meta *RepoMetadata) error {
 		if l.cfgMgr == nil {
@@ -322,6 +329,9 @@ func (l *CheckoutLifecycle) repositoryConfigFinalizer(rootPath, cause string) fu
 		if !reconcile.ConfigRemovalAllowed(cause) {
 			l.logger.Info("config: kept tracked repo", zap.String("root", path), zap.String("cause", cause), zap.String("caller", "repository_cleanup"))
 			return nil
+		}
+		if hook := repositoryConfigFinalizeHook; hook != nil {
+			hook()
 		}
 		removed, err := l.cfgMgr.Global().RemoveRepoAndSaveIfPresent(path)
 		if err == nil && removed {

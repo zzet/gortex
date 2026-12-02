@@ -170,10 +170,12 @@ func (a *Adapter) pluginOwnedFile(env agents.Env) agents.OwnedFile {
 }
 
 // shippedPluginTemplates are the sha256 digests of every plugin/gortex.js a
-// release embedded: the OpenCode 1.x-only bridge (v0.63.4 to v0.64.5) and the
+// release embedded: the OpenCode 1.x-only bridge (v0.63.4 to v0.64.5), the
+// OpenCode 1.x/2.x bridge without windowsHide (v0.64.6 to v0.64.11), and the
 // current one. A copy whose template is one of these is a Gortex render.
 var shippedPluginTemplates = map[string]bool{
-	"cf40086e0a15aa19c2e8b101448fec7a8af6c14b3c0ab8af17f3f64e92d19275": true,
+	"cf40086e0a15aa19c2e8b101448fec7a8af6c14b3c0ab8af17f3f64e92d19275": true, // v0.63.4–v0.64.5
+	"3199ed67f82f4eb4a68933e6d8a0d00d680084b6cb2324e5279f76049c84a06d": true, // v0.64.6–v0.64.11
 	agents.GeneratedHash([]byte(pluginSource)):                         true,
 }
 

@@ -141,7 +141,7 @@ func incomingUsageKinds(k graph.NodeKind) []graph.EdgeKind {
 			graph.EdgeCalls, graph.EdgeReferences,
 			graph.EdgeMemberOf, graph.EdgeImplements, graph.EdgeInstantiates,
 		}
-	case graph.KindType, graph.KindInterface:
+	case graph.KindType:
 		// Types are exercised by References (generic value-position
 		// use), Instantiates (struct literal), MemberOf (methods/
 		// fields hanging off the type), Implements (a type satisfies
@@ -152,6 +152,21 @@ func incomingUsageKinds(k graph.NodeKind) []graph.EdgeKind {
 		return []graph.EdgeKind{
 			graph.EdgeReferences, graph.EdgeInstantiates,
 			graph.EdgeMemberOf, graph.EdgeImplements,
+			graph.EdgeExtends, graph.EdgeComposes,
+			graph.EdgeTypedAs, graph.EdgeReturns,
+		}
+	case graph.KindInterface:
+		// As for types, except MemberOf: an interface's members are
+		// mostly body-less declarations (C#, TypeScript), part of the
+		// interface rather than a use of it, and counting them hid every
+		// unused interface that declares a method. A member that is code
+		// — a default implementation, or a member without the marker —
+		// still keeps its interface alive; FindDeadCode checks that
+		// itself (interfacesKeptByMembers), because the storage-side
+		// filters see only edge kinds.
+		return []graph.EdgeKind{
+			graph.EdgeReferences, graph.EdgeInstantiates,
+			graph.EdgeImplements,
 			graph.EdgeExtends, graph.EdgeComposes,
 			graph.EdgeTypedAs, graph.EdgeReturns,
 		}
@@ -177,6 +192,66 @@ func incomingUsageKinds(k graph.NodeKind) []graph.EdgeKind {
 		graph.EdgeCalls, graph.EdgeReferences,
 		graph.EdgeMemberOf, graph.EdgeImplements, graph.EdgeInstantiates,
 	}
+}
+
+// isBodylessInterfaceMember reports whether n is an interface member declared
+// without a body: the extractors stamp "iface_member" on every member of an
+// interface and "bodyless" on those that are only a signature.
+func isBodylessInterfaceMember(n *graph.Node) bool {
+	if n == nil || n.Meta == nil {
+		return false
+	}
+	member, _ := n.Meta["iface_member"].(bool)
+	bodyless, _ := n.Meta["bodyless"].(bool)
+	return member && bodyless
+}
+
+// interfacesKeptByMembers returns the interface candidates that one of their
+// own members keeps alive: a member_of edge from anything but a body-less
+// declared member. incomingUsageKinds leaves MemberOf out for interfaces, so
+// the candidate sources return interfaces whose only incoming edges are their
+// members'; this restores the old rule for every member that is code.
+// incomingByID is the fallback path's in-edge map, nil on the indexed paths.
+func interfacesKeptByMembers(g graph.Reader, candidates []*graph.Node, incomingByID map[string][]*graph.Edge) map[string]bool {
+	var ifaceIDs []string
+	for _, n := range candidates {
+		if n != nil && n.Kind == graph.KindInterface {
+			ifaceIDs = append(ifaceIDs, n.ID)
+		}
+	}
+	if len(ifaceIDs) == 0 {
+		return nil
+	}
+	incoming := incomingByID
+	if incoming == nil {
+		incoming = g.GetInEdgesByNodeIDs(ifaceIDs)
+	}
+	var memberIDs []string
+	for _, id := range ifaceIDs {
+		for _, e := range incoming[id] {
+			if e != nil && e.Kind == graph.EdgeMemberOf {
+				memberIDs = append(memberIDs, e.From)
+			}
+		}
+	}
+	if len(memberIDs) == 0 {
+		return nil
+	}
+	members := g.GetNodesByIDs(memberIDs)
+	kept := make(map[string]bool)
+	for _, id := range ifaceIDs {
+		for _, e := range incoming[id] {
+			if e == nil || e.Kind != graph.EdgeMemberOf {
+				continue
+			}
+			// A member that cannot be read keeps the old rule.
+			if m := members[e.From]; m == nil || !isBodylessInterfaceMember(m) {
+				kept[id] = true
+				break
+			}
+		}
+	}
+	return kept
 }
 
 // isEntryPointNode reports whether n was stamped as a framework entry
@@ -265,6 +340,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 	// Expand their actual receiver identities through the selected reader;
 	// enumerating every scoped node/implementer dominates small-repo calls.
 	ifaceRequiredMethods, methodOutEdges := deadCodeMethodEvidence(g, candidates, incomingByID, opt)
+	keptByMembers := interfacesKeptByMembers(g, candidates, incomingByID)
 
 	var result []DeadCodeEntry
 	var resultNodes []*graph.Node
@@ -297,6 +373,19 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		// no hand-written call site by design, so they always look dead — never
 		// report them.
 		if gen, _ := n.Meta["generated"].(bool); gen {
+			continue
+		}
+		// A declared interface member with no body (C#, TypeScript:
+		// isBodylessInterfaceMember) is a contract, not code: nothing can call
+		// a body that is not there, every call lands on an implementation, and
+		// so the member has no usage edge of its own. Whether it is "used" is a
+		// question about the interface, which is reported on its own. A member
+		// with a body (a C# default implementation) is code and is checked
+		// like any other method.
+		if isBodylessInterfaceMember(n) {
+			continue
+		}
+		if n.Kind == graph.KindInterface && keptByMembers[n.ID] {
 			continue
 		}
 

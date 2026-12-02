@@ -39,3 +39,27 @@ func disambiguateID(seen map[string]bool, baseID string, startLine int) (id stri
 	seen[id] = true
 	return id, true
 }
+
+// disambiguateIDAt is disambiguateID for declarations that can share a line:
+// a declaration is identified by its start line and column, so two overloads
+// written on one line (`on(e: "open"): void; on(e: "close"): void`) are two
+// declarations, not one seen twice. The first keeps baseID, the next on that
+// line gains the line suffix, and any further one the column as well
+// (baseID_L<line>C<col>).
+func disambiguateIDAt(seen map[string]bool, baseID string, startLine, startCol int) (id string, ok bool) {
+	line, col := strconv.Itoa(startLine), strconv.Itoa(startCol)
+	decl := baseID + "#L" + line + "C" + col
+	if seen[decl] {
+		return baseID, false
+	}
+	seen[decl] = true
+	id = baseID
+	if seen[id] {
+		id = baseID + "_L" + line
+		if seen[id] {
+			id += "C" + col
+		}
+	}
+	seen[id] = true
+	return id, true
+}

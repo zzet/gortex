@@ -80,6 +80,7 @@ func TestMultiRepo_ResolvesCallEdges(t *testing.T) {
 			{Path: repoB, Name: "app-svc"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -157,6 +158,7 @@ func TestTrackRepoCtx_FirstOfManyStillGetsPrefix(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 

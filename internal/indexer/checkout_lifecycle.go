@@ -1389,6 +1389,26 @@ func (l *CheckoutLifecycle) applyUntrack(
 			store_sqlite.ErrCatalogStaleGuard, preview.Prefix)
 	}
 
+	if preview.Plan == UntrackPlanAlreadyAutomatic || preview.Plan == UntrackPlanDemote && automaticUntrackTarget(checkout) {
+		if !automaticUntrackTarget(checkout) {
+			return out, fmt.Errorf("%w: checkout %s is no longer automatic; preview the untrack again",
+				store_sqlite.ErrCatalogStaleGuard, checkout.CheckoutID)
+		}
+		// Confirm it is not the primary before treating an old demote preview
+		// as an idempotent retry. Do not start cleanup or revoke new intents.
+		owned, found, err := l.catalog.GetDedicatedGraphByOwner(ctx, checkout.CheckoutID)
+		if err != nil {
+			return out, err
+		}
+		if found && owned.IsPrimaryBase {
+			return out, fmt.Errorf("%w: checkout %s now owns the primary; preview the untrack again",
+				ErrUntrackBlocked, checkout.CheckoutID)
+		}
+		out.Plan = UntrackPlanAlreadyAutomatic
+		out.Dependents = nil
+		return out, nil
+	}
+
 	// The demote plan is the one whose precondition is a pair of rows rather
 	// than the checkout's own, so it is re-asked here — before anything is
 	// revoked, so a refusal leaves the tracked set exactly as the preview
@@ -1700,7 +1720,22 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 	}
 
 	wanted := map[string]bool{}
-	for _, entry := range l.cfgMgr.Global().Repos {
+	configured := l.cfgMgr.Global().Repos
+	for i, entry := range configured {
+		// A configured bare repository root is tracked as its HEAD worktree
+		// under the bare entry's prefix — the same mapping warmup and
+		// registration apply. One that cannot be mapped right now keeps the
+		// prefix it already has; one whose worktree is configured on its own
+		// is that entry's business.
+		if mapped, ok, mapErr := l.mi.mapBareRootEntry(ctx, entry); mapErr != nil {
+			wanted[config.ResolvePrefix(entry)] = true
+			continue
+		} else if ok {
+			if configuredElsewhere(configured, i, mapped.Path) {
+				continue
+			}
+			entry = mapped
+		}
 		abs, err := filepath.Abs(entry.Path)
 		if err != nil {
 			abs = entry.Path

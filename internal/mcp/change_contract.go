@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/semantic/lsp"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // change_contract is the one envelope every change source lowers into. Rather
@@ -732,9 +733,17 @@ func buildVerificationCommand(p *prediction) (string, error) {
 		}
 		sort.Strings(ds)
 		if goChange {
-			return "go test -race " + strings.Join(ds, " "), nil
+			words, ok := textsafe.ShellWords(ds...)
+			if !ok {
+				return "", fmt.Errorf("no verification command: a package path contains control characters")
+			}
+			return "go test -race " + words, nil
 		}
-		return "run the covering tests in: " + strings.Join(ds, " "), nil
+		labels := make([]string, len(ds))
+		for i, d := range ds {
+			labels[i] = textsafe.InlineLabel(d, 200)
+		}
+		return "run the covering tests in: " + strings.Join(labels, " "), nil
 	}
 
 	dirs := map[string]bool{}
@@ -749,7 +758,11 @@ func buildVerificationCommand(p *prediction) (string, error) {
 	}
 	sort.Strings(ds)
 	if len(ds) > 0 {
-		return "go build " + strings.Join(ds, " ") + " && go test -race " + strings.Join(ds, " "), nil
+		words, ok := textsafe.ShellWords(ds...)
+		if !ok {
+			return "", fmt.Errorf("no verification command: a package path contains control characters")
+		}
+		return "go build " + words + " && go test -race " + words, nil
 	}
 	return "go build ./... && go test -race ./...", nil
 }

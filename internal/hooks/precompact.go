@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // PreCompactInput is the JSON structure Claude Code sends to PreCompact hooks.
@@ -151,39 +153,130 @@ func renderStatsSummary(raw string) string {
 
 // renderSymbolHistory lists the top modified symbols (compact text).
 func renderSymbolHistory(port int) string {
-	raw := callServerTool(port, "get_symbol_history", map[string]any{"compact": true})
+	raw := callServerTool(port, "get_symbol_history", nil)
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	return cappedLines(raw, 10)
+	return inertRows(raw, 10)
 }
 
 // renderHotspots returns the top hotspots from the analyze tool.
 func renderHotspots(port int) string {
 	raw := callServerTool(port, "analyze", map[string]any{
-		"kind":    "hotspots",
-		"compact": true,
+		"kind": "hotspots",
 	})
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	return cappedLines(raw, 8)
+	return inertRows(raw, 8)
 }
 
 // renderFeedback returns the most-useful symbols from past sessions.
 func renderFeedback(port int) string {
 	raw := callServerTool(port, "feedback", map[string]any{
-		"action":  "query",
-		"top_n":   5,
-		"compact": true,
+		"action": "query",
+		"top_n":  5,
 	})
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	return cappedLines(raw, 8)
+	return inertRows(raw, 8)
+}
+
+// inertRows renders a tool's structured JSON answer as one inert line per
+// item: each repo-derived value is sanitised on its own, before the item is
+// joined into a line, so a newline inside a name cannot start a new line. Text
+// that is not a JSON list of objects falls back to inertLines.
+func inertRows(raw string, max int) string {
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return inertLines(raw, max)
+	}
+	rows := jsonRows(v)
+	if len(rows) == 0 {
+		return inertLines(raw, max)
+	}
+	if len(rows) > max {
+		rows = rows[:max]
+	}
+	var sb strings.Builder
+	for _, row := range rows {
+		keys := make([]string, 0, len(row))
+		for k, val := range row {
+			switch val.(type) {
+			case string, float64, bool:
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for i, k := range keys {
+			if i > 0 {
+				sb.WriteString(" ")
+			}
+			sb.WriteString(textsafe.InlineLabel(k, 40))
+			sb.WriteString("=")
+			sb.WriteString(textsafe.InlineLabel(fmt.Sprint(row[k]), 200))
+		}
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+// jsonRows finds the list of objects in a decoded tool answer: the value
+// itself, or the first (by key order) list of objects inside an object.
+func jsonRows(v any) []map[string]any {
+	collect := func(list []any) []map[string]any {
+		var out []map[string]any
+		for _, e := range list {
+			if m, ok := e.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	switch t := v.(type) {
+	case []any:
+		return collect(t)
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if list, ok := t[k].([]any); ok {
+				if rows := collect(list); len(rows) > 0 {
+					return rows
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// inertText renders multi-line tool text one inert line at a time: each line
+// loses control, bidi and invisible characters and backticks and is bounded to
+// width runes. Lines already split from the tool's text stay lines; a hostile
+// name cannot add formatting to them.
+func inertText(s string, width int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = textsafe.InlineLabel(l, width)
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// inertLines is cappedLines for compact tool text that quotes repo-derived
+// symbol names: each line is rendered as one bounded, inert line.
+func inertLines(s string, max int) string {
+	lines := strings.Split(strings.TrimRight(cappedLines(s, max), "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = textsafe.InlineLabel(l, 300)
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 // cappedLines returns the first `max` lines of s, joined with newlines.

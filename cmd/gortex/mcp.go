@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/llm/conversationlog"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/savings"
 	"github.com/zzet/gortex/internal/server"
@@ -338,6 +339,17 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	}
 	plan := resolveEmbeddedIndex(mcpIndex, launchCWD, global)
 	mcpIndex = plan.Index
+	// A bare repository root holds no source: index the worktree on its HEAD
+	// branch, as init and track do, instead of an empty graph (#1746).
+	if mcpIndex != "" {
+		if abs, absErr := filepath.Abs(mcpIndex); absErr == nil {
+			if mapped, mapErr := mapBareRoot(commandContext(cmd), abs, os.Stderr, "gortex mcp"); mapErr != nil {
+				fmt.Fprintf(os.Stderr, "[gortex] %v\n", mapErr)
+			} else {
+				mcpIndex = mapped
+			}
+		}
+	}
 	switch {
 	case plan.Refusal != "":
 		fmt.Fprintf(os.Stderr, "[gortex] no daemon available; embedded server serving an empty graph: %s\n", plan.Refusal)
@@ -514,8 +526,17 @@ func runMCP(cmd *cobra.Command, args []string) error {
 
 	// Start MCP stdio in a goroutine so we can do background init.
 	errCh := make(chan error, 1)
+	// The launch directory is the embedded session's cwd when it lies in
+	// the indexed tree; a client launched elsewhere keeps no cwd rather than
+	// binding a scope outside the graph it serves.
+	stdioCWD := ""
+	if launchCWD != "" && mcpIndex != "" {
+		if root, err := filepath.Abs(mcpIndex); err == nil && pathkey.HasPathPrefix(filepath.Clean(launchCWD), filepath.Clean(root)) {
+			stdioCWD = launchCWD
+		}
+	}
 	go func() {
-		errCh <- srv.ServeStdio()
+		errCh <- srv.ServeStdioInDir(stdioCWD)
 	}()
 
 	// Background: index, watch, analyze — graph populates while MCP is live.

@@ -403,10 +403,11 @@ func (p *Provider) scopedDepIndex(ctx context.Context, loadDir, digest string, p
 	}
 	if !fromClosure {
 		cfg := &packages.Config{
-			Context: ctx,
-			Mode:    packages.NeedName | packages.NeedImports | packages.NeedDeps | packages.NeedModule,
-			Dir:     loadDir,
-			Tests:   p.includeTest,
+			Context:    ctx,
+			Mode:       packages.NeedName | packages.NeedImports | packages.NeedDeps | packages.NeedModule,
+			Dir:        loadDir,
+			Tests:      p.includeTest,
+			BuildFlags: noVCSStamping(nil),
 		}
 		load := p.packagesLoad
 		if load == nil {

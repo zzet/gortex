@@ -178,7 +178,7 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 			if err := guardWorkspaceEdit(*edit, opts.PathGuard); err != nil {
 				return result, err
 			}
-			files, err := WriteWorkspaceEdit(*edit)
+			files, err := writeWorkspaceEdit(*edit, opts.PathGuard)
 			if err != nil {
 				return result, fmt.Errorf("apply workspace edit: %w", err)
 			}
@@ -237,7 +237,7 @@ func (p *Provider) ApplyCodeActionGuarded(action CodeActionOrCommand, guard func
 	if err := guardWorkspaceEdit(*edit, guard); err != nil {
 		return nil, err
 	}
-	files, err := WriteWorkspaceEdit(*edit)
+	files, err := writeWorkspaceEdit(*edit, guard)
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +289,16 @@ func guardWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) er
 // Edits within a single file are applied in reverse position order so
 // earlier edits don't shift the offsets of later ones.
 func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
+	return writeWorkspaceEdit(edit, nil)
+}
+
+// writeWorkspaceEdit is WriteWorkspaceEdit with guard, when non-nil, run
+// again on each file immediately before it is written — on the file's
+// symlink-resolved parent plus its name — and the bytes written to that
+// resolved path. guardWorkspaceEdit vets every target before the first write;
+// this repeats the check at the write so a parent directory swapped for a
+// link in between cannot carry it elsewhere.
+func writeWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) ([]string, error) {
 	type fileEdit struct {
 		path  string
 		edits []TextEdit
@@ -322,8 +332,15 @@ func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
 		if err != nil {
 			return touched, fmt.Errorf("apply edits to %s: %w", fe.path, err)
 		}
+		target := fe.path
+		if guard != nil {
+			target = filepath.Join(resolvedDir(filepath.Dir(fe.path)), filepath.Base(fe.path))
+			if err := guard(target); err != nil {
+				return touched, fmt.Errorf("workspace edit refused: %w", err)
+			}
+		}
 		// Atomic write: temp + rename.
-		tmp, err := os.CreateTemp(filepath.Dir(fe.path), ".gortex-edit-*")
+		tmp, err := os.CreateTemp(filepath.Dir(target), ".gortex-edit-*")
 		if err != nil {
 			return touched, err
 		}
@@ -335,7 +352,7 @@ func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
 		if err := tmp.Close(); err != nil {
 			return touched, err
 		}
-		if err := os.Rename(tmp.Name(), fe.path); err != nil {
+		if err := os.Rename(tmp.Name(), target); err != nil {
 			_ = os.Remove(tmp.Name())
 			return touched, err
 		}

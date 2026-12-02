@@ -150,7 +150,8 @@ type storeCore struct {
 	// busyRetryTimeout is the whole-transaction contention budget. The zero
 	// value selects defaultSQLiteBusyRetryTimeout; tests shorten it to exercise
 	// persistent-lock exhaustion deterministically.
-	busyRetryTimeout time.Duration
+	busyRetryTimeout         time.Duration
+	busyRetryTimeoutOverride atomic.Int64
 
 	// passiveCheckpointTimeout bounds one periodic PASSIVE checkpoint. The zero
 	// value selects walPassiveCheckpointTimeout; tests shorten it to exercise
@@ -2435,7 +2436,7 @@ func (s *Store) AddNode(n *graph.Node) {
 }
 
 func (s *Store) insertNodeLocked(stmt *sql.Stmt, n *graph.Node) (bool, error) {
-	p, blobMeta := extractPromotedMeta(stripCloneShingles(n.Meta))
+	p, blobMeta := extractPromotedMeta(WithoutCloneTransportMeta(n.Meta))
 	metaBlob, err := encodeMeta(blobMeta)
 	if err != nil {
 		return false, err

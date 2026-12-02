@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -369,20 +370,21 @@ func (mi *MultiIndexer) backfillWorkspaceSlugsWithImpact() (nodesStamped, contra
 	bySlug := make(map[string]slugs, len(repoMeta))
 	// Map each repo prefix to its global-config RepoEntry so we honour
 	// the user-level workspace/project override even on backfill.
-	lookup := mi.configMgr.RepoPathLookup()
 	for prefix, root := range repoMeta {
 		// Make sure the per-repo `.gortex.yaml` is loaded — at warmup
 		// time TrackRepoCtx/ReconcileRepoCtx already calls this, but
 		// run defensively in case BackfillWorkspaceSlugs is invoked
 		// on a path that didn't.
 		mi.configMgr.LoadWorkspaceConfig(prefix, root)
-		cfg := mi.configMgr.GetRepoConfig(prefix)
-		entryPtr := lookup(root)
-		bySlug[prefix] = slugs{
-			ws:   resolveWorkspaceID(entryPtr, cfg, prefix),
-			proj: resolveProjectID(entryPtr, cfg, prefix),
-		}
 	}
+	// Operator overrides (global-config entries) and the one-owner-per-name
+	// rule for repo-local names are applied together, once for all repos.
+	for prefix, sp := range mi.liveRepoSlugs() {
+		bySlug[prefix] = slugs(sp)
+	}
+	// Stored names that no longer match the grant (a restart after a name
+	// changed) are re-stamped in the background.
+	defer mi.scheduleSlugReconcile()
 
 	slugRows := make([]graph.WorkspaceSlug, 0, len(bySlug))
 	for prefix, s := range bySlug {
@@ -524,8 +526,14 @@ func (mi *MultiIndexer) runCrossRepoResolveContext(ctx context.Context, reconcil
 		}
 		mi.synthesizeDeferredGoModuleCalls(idx, edges)
 	}
-	if _, err := cr.ResolveAllContext(ctx); err != nil {
-		return err
+	_, resolveErr := cr.ResolveAllContext(ctx)
+	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
+		return resolveErr
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if reconcileContracts {
 		mi.ReconcileContractEdges()
@@ -534,7 +542,7 @@ func (mi *MultiIndexer) runCrossRepoResolveContext(ctx context.Context, reconcil
 	// fallback lane runs with no global test-edges pass behind it.
 	mi.finishGoModuleCalls(cr)
 	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
-	return nil
+	return resolveErr
 }
 
 // runCrossRepoResolveFiles binds both outgoing and incoming unresolved edges
@@ -554,17 +562,18 @@ func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiers(resolutionFiles, ed
 	mi.runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, nil)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time)) {
+func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time)) *resolver.CrossRepoStats {
 	if len(resolutionFiles) == 0 && len(edgeSourceFiles) == 0 && len(definitionFiles) == 0 {
-		return
+		return nil
 	}
 	cr := mi.newCrossRepoResolver()
 	if cr == nil {
-		return
+		return nil
 	}
-	cr.ResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, observe)
+	stats := cr.ResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, observe)
 	mi.finishGoModuleCalls(cr)
 	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
+	return stats
 }
 
 // crossWorkspaceLookup builds a resolver.CrossWorkspaceDepLookup from
@@ -628,14 +637,13 @@ func (mi *MultiIndexer) collectCrossWorkspaceRules() (map[string][]resolver.Cros
 	sort.Strings(repoPrefixes)
 	// Live prefixes already have an owner. Read overrides by that owner's
 	// root without resolving configured collisions or reading other workspaces.
-	lookup := mi.configMgr.RepoPathLookup()
+	liveSlugs := mi.liveRepoSlugs()
 	for _, prefix := range repoPrefixes {
 		cfg := mi.configMgr.GetRepoConfig(prefix)
 		if cfg == nil {
 			continue
 		}
-		entryPtr := lookup(roots[prefix])
-		repoWS := resolveWorkspaceID(entryPtr, cfg, prefix)
+		repoWS := liveSlugs[prefix].ws
 		for _, dep := range cfg.CrossWorkspaceDeps {
 			if dep.Workspace == "" {
 				continue

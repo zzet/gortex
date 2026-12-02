@@ -117,7 +117,8 @@ func (idx *Indexer) admitScopedWalkFile(root, absPath string) bool {
 }
 
 // walkDisk walks scope, prunes the directories shouldPruneDir rejects
-// (every .git folder among them) and leaves file admission to fn.
+// (every .git folder among them) and the nested checkouts of root's own Git
+// family (see nestedFamilyCheckouts), and leaves file admission to fn.
 func (idx *Indexer) walkDisk(root, scope string, fn fs.WalkDirFunc) error {
 	return filepath.WalkDir(scope, func(path string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
@@ -125,6 +126,15 @@ func (idx *Indexer) walkDisk(root, scope string, fn fs.WalkDirFunc) error {
 			// full; descendants have open parents proved by this walk.
 			rules := pathExclusionRules{flat: idx.excludeMatcher(), perFolder: idx.perFolderIgnores(root), parentsOpen: path != scope}
 			if rules.match(path, root, true) {
+				return filepath.SkipDir
+			}
+			// The same split for family checkouts: the scope itself may sit
+			// inside one; every descendant only needs its own marker checked.
+			if path == scope {
+				if idx.inFamilyCheckout(path, root, true) {
+					return filepath.SkipDir
+				}
+			} else if idx.familyCheckoutDir(path, root) {
 				return filepath.SkipDir
 			}
 		}

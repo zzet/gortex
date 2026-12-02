@@ -459,7 +459,7 @@ func dependencyManifestPath(p string) bool {
 	case "go.mod", "go.sum", "go.work", "go.work.sum",
 		"composer.lock", "compile_commands.json",
 		".gitignore", ".gitattributes", ".gitmodules",
-		".gortex.yaml", ".gortex.yml":
+		".gortex.yaml": // the only name Gortex reads as repository config
 		return true
 	}
 	if strings.HasSuffix(base, ".json") && (strings.HasPrefix(base, "tsconfig") || strings.HasPrefix(base, "jsconfig")) {

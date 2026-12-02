@@ -33,6 +33,7 @@ func TestMultiIndexer_FixtureScope_WorkspaceFromGortexYAML(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -65,6 +66,7 @@ func TestMultiIndexer_FixtureScope_RepoEntryOverride(t *testing.T) {
 			{Path: repoA, Name: "repo-a", Workspace: "local-pin"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -98,6 +100,7 @@ func TestMultiIndexer_FixtureScope_FallsBackToRepoPrefix(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -132,6 +135,7 @@ func TestMultiIndexer_FixtureScope_ProjectNarrowsInsideWorkspace(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -157,6 +161,7 @@ func TestMultiIndexer_FixtureScope_NoMatchErrors(t *testing.T) {
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{{Path: repoA, Name: "repo-a"}},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -188,6 +193,7 @@ func TestMultiIndexer_FixtureScope_EmptyFiltersEqualsIndexAll(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 

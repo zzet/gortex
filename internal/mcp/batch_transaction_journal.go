@@ -237,7 +237,7 @@ func readBatchBackup(receipt batchTransactionReceipt, file batchTransactionFile)
 
 func classifyBatchFiles(files []batchTransactionFile) (before, after, unknown []batchTransactionFile, err error) {
 	for _, file := range files {
-		content, readErr := os.ReadFile(file.Path)
+		content, readErr := readRegularFile(file.Path)
 		if errors.Is(readErr, os.ErrNotExist) {
 			switch {
 			case file.BeforeAbsent:

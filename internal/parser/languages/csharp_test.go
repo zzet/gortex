@@ -134,6 +134,12 @@ func TestCSharpExtractor_InterfaceMembers(t *testing.T) {
 	require.NotNil(t, describe, "default interface method node")
 	assert.Equal(t, graph.KindMethod, describe.Kind)
 	assert.Equal(t, true, describe.Meta["iface_member"])
+	// Only the body-less declarations are "bodyless": the default method is
+	// code, and the dead-code report must be able to tell it apart.
+	assert.Equal(t, true, t1.Meta["bodyless"])
+	assert.Equal(t, true, t2.Meta["bodyless"])
+	assert.Equal(t, true, count.Meta["bodyless"])
+	assert.Nil(t, describe.Meta["bodyless"], "a default implementation has a body")
 	assert.Nil(t, nodeByID(result.Nodes, "ITruncator.cs::Describe"),
 		"default method must not leak as a bare function")
 

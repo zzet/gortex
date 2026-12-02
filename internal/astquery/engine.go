@@ -21,12 +21,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -100,6 +102,11 @@ type Options struct {
 
 	// Limit caps the total returned matches. 0 means use Default.
 	Limit int
+
+	// Filter, when set, sees every match before the limit cut and the
+	// total are applied; returning false drops the match. It may rewrite
+	// the match (e.g. redact Text and Captures).
+	Filter func(*Match) bool
 
 	// MaxMatchText truncates each row's `MatchText` to this many
 	// bytes (utf-8 safe — we cut on rune boundaries). 0 → 200.
@@ -226,6 +233,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	for batch := range results {
 		out.Matches = append(out.Matches, batch...)
 	}
+	out.Matches = applyMatchFilter(out.Matches, opts.Filter)
 	for e := range errCh {
 		out.Errors = append(out.Errors, e)
 	}
@@ -344,7 +352,22 @@ func (p *plan) close() {
 	p.queries = nil
 }
 
+type matchCutoff struct {
+	file string
+	line int
+}
+
+func matchKeyLess(fileA string, lineA int, fileB string, lineB int) bool {
+	if fileA != fileB {
+		return fileA < fileB
+	}
+	return lineA < lineB
+}
+
 func (p *plan) runTarget(ctx context.Context, t Target, opts Options) ([]Match, error) {
+	if p.queries[t.Language] == nil {
+		return nil, nil
+	}
 	if t.Confine != nil {
 		if err := t.Confine(t.AbsPath); err != nil {
 			return nil, err
@@ -373,69 +396,115 @@ func (p *plan) runBytes(_ context.Context, t Target, opts Options, src []byte) (
 	}
 	defer tree.Close()
 
-	hits := parser.RunPrepared(q, tree.RootNode(), src)
-	if len(hits) == 0 {
-		return nil, nil
-	}
+	var out []Match
+	root := tree.RootNode()
+	root.WithScratch(func() {
+		matchPrepared(
+			q,
+			p.detector,
+			root,
+			src,
+			t,
+			opts.MaxMatchText,
+			opts.SymbolLookup,
+			nil,
+			func(m Match) {
+				out = append(out, m)
+			},
+		)
+	})
+	return out, nil
+}
 
-	out := make([]Match, 0, len(hits))
-	for _, h := range hits {
+// matchPrepared streams matches from a precompiled query against an already
+// parsed root node, applying anchor selection, optional detector PostFilter,
+// lock-free monotonic cutoff fast-drop, rune-safe truncation, capture
+// extraction, and optional symbol lookup. Returns the count of matches dropped
+// by cutoff (still counted toward Result.Total).
+func matchPrepared(
+	q *parser.PreparedQuery,
+	detector *Detector,
+	root *sitter.Node,
+	src []byte,
+	t Target,
+	maxMatchText int,
+	symbolLookup SymbolLookup,
+	cutoff *atomic.Pointer[matchCutoff],
+	emit func(Match),
+) (dropped int) {
+	parser.EachMatch(q, root, src, func(h parser.QueryResult) {
 		// Prefer a "@match" capture as the row's anchor; fall back
 		// to the largest captured node when the user didn't tag
 		// one. This matches ast-grep's convention without making
 		// every detector spell @match explicitly.
 		anchor := pickAnchor(h.Captures)
 		if anchor == nil {
-			continue
+			return
 		}
-		text := truncateRune(anchor.Text, opts.MaxMatchText)
-		caps := make(map[string]string, len(h.Captures))
-		for name, cn := range h.Captures {
-			if name == "match" {
-				continue
+		if detector != nil && detector.PostFilter != nil && !detector.PostFilter(h, src) {
+			return
+		}
+		line := anchor.StartLine + 1
+		if cutoff != nil {
+			if c := cutoff.Load(); c != nil && !matchKeyLess(t.GraphPath, line, c.file, c.line) {
+				dropped++
+				return
 			}
-			caps[name] = truncateRune(cn.Text, opts.MaxMatchText)
+		}
+		capCount := len(h.Captures)
+		if _, ok := h.Captures["match"]; ok {
+			capCount--
+		}
+		var caps map[string]string
+		if capCount > 0 {
+			caps = make(map[string]string, capCount)
+			for name, cn := range h.Captures {
+				if name == "match" {
+					continue
+				}
+				caps[name] = truncateRune(cn.Text, maxMatchText)
+			}
 		}
 		m := Match{
 			File:     t.GraphPath,
-			Line:     anchor.StartLine + 1,
+			Line:     line,
 			EndLine:  anchor.EndLine + 1,
 			Column:   anchor.StartCol,
 			EndCol:   anchor.EndCol,
 			Language: t.Language,
-			Text:     text,
+			Text:     truncateRune(anchor.Text, maxMatchText),
 			Captures: caps,
 		}
-		if p.detector != nil {
-			m.Detector = p.detector.Name
-			m.Severity = p.detector.Severity
-			if p.detector.PostFilter != nil && !p.detector.PostFilter(h, src) {
-				continue
-			}
+		if detector != nil {
+			m.Detector = detector.Name
+			m.Severity = detector.Severity
 		}
-		if opts.SymbolLookup != nil {
-			m.SymbolID, m.SymbolName = opts.SymbolLookup(t.GraphPath, m.Line)
+		if symbolLookup != nil {
+			m.SymbolID, m.SymbolName = symbolLookup(t.GraphPath, m.Line)
 		}
-		out = append(out, m)
-	}
-	return out, nil
+		emit(m)
+	})
+	return dropped
 }
 
 // pickAnchor selects the most useful capture as the result's anchor.
-// Priority: explicit `@match` capture > longest captured span. The
-// fallback is important for detectors that only define semantic
-// captures and never an explicit `@match`.
+// Priority: explicit `@match` capture > longest captured span (breaking
+// equal-length ties deterministically by capture name). The fallback is
+// important for detectors that only define semantic captures and never an
+// explicit `@match`.
 func pickAnchor(caps map[string]*parser.CapturedNode) *parser.CapturedNode {
 	if m, ok := caps["match"]; ok {
 		return m
 	}
 	var best *parser.CapturedNode
 	bestLen := -1
-	for _, c := range caps {
+	bestName := ""
+	for name, c := range caps {
 		l := len(c.Text)
-		if l > bestLen {
+		if l > bestLen || (l == bestLen && name < bestName) {
 			best = c
 			bestLen = l
+			bestName = name
 		}
 	}
 	return best
@@ -451,14 +520,36 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if st.IsDir() {
+		return nil, fmt.Errorf("path is a directory")
+	}
 	if st.Size() > maxBytes {
 		return nil, fmt.Errorf("file too large (%d bytes; cap %d)", st.Size(), maxBytes)
 	}
-	buf := make([]byte, st.Size())
-	if _, err := f.Read(buf); err != nil && st.Size() != 0 {
-		return nil, err
+	size := max(st.Size(), 0)
+	limit := int(maxBytes) + 1
+	buf := make([]byte, 0, min(int(size)+1, limit))
+	for {
+		n, rerr := f.Read(buf[len(buf):cap(buf)])
+		if n > 0 {
+			buf = buf[:len(buf)+n]
+			if int64(len(buf)) > maxBytes {
+				return nil, fmt.Errorf("file too large (%d bytes; cap %d)", len(buf), maxBytes)
+			}
+		}
+		if rerr == io.EOF {
+			return buf, nil
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+		if len(buf) == cap(buf) {
+			newCap := min(max(cap(buf)*2, 512), limit)
+			grown := make([]byte, len(buf), newCap)
+			copy(grown, buf)
+			buf = grown
+		}
 	}
-	return buf, nil
 }
 
 // truncateRune cuts s to the first n bytes that fall on a UTF-8
@@ -515,8 +606,8 @@ func RunOnSource(ctx context.Context, opts Options, filePath, language string, s
 	if runErr != nil {
 		out.Errors = []string{fmt.Sprintf("%s: %v", filePath, runErr)}
 	}
-	out.Matches = matches
-	out.Total = len(matches)
+	out.Matches = applyMatchFilter(matches, opts.Filter)
+	out.Total = len(out.Matches)
 	if out.Total > opts.Limit {
 		out.Matches = out.Matches[:opts.Limit]
 		out.Truncated = true
@@ -558,7 +649,21 @@ func IsTestPath(absPath string) bool {
 	return false
 }
 
-// Compile-time checks: the runQuery hot path takes a *parser.PreparedQuery
+// Compile-time checks: the matchPrepared hot path takes a *parser.PreparedQuery
 // pointer; ensure we never lose the reference and force-close it under
 // us. The plan owns every query and closes them in plan.close().
-var _ = parser.RunPrepared
+var _ = parser.EachMatch
+
+// applyMatchFilter keeps the matches filter accepts (all when filter is nil).
+func applyMatchFilter(matches []Match, filter func(*Match) bool) []Match {
+	if filter == nil {
+		return matches
+	}
+	kept := matches[:0]
+	for i := range matches {
+		if filter(&matches[i]) {
+			kept = append(kept, matches[i])
+		}
+	}
+	return kept
+}
