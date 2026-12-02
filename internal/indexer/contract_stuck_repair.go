@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
 	"go.uber.org/zap"
@@ -37,7 +38,8 @@ import (
 // One repair goroutine per repository finds these and heals them under the
 // repository's own mutation lane, independent of the scheduler's dispatchers
 // and job slot, so a job stuck on a window cannot hold up the repair of that
-// window. It never waits for a lane: it takes one only while it is free.
+// window. It takes the lane only while it is free. Reconstructing a pending
+// namespace header prepares source between independently admitted writes.
 
 // ContractRepairPeriod is the repair's period: how long a window may stay
 // open, or a namespace header pending, before it is suspect, and how often
@@ -433,9 +435,9 @@ func (r *ContractStuckRepair) pass(state *contractRepoRepair) {
 	for {
 		release, ok := r.options.MultiIndexer.TryRepositoryMutationLanesFor(OutputEntryContractRepair, []string{state.repo})
 		if ok {
-			defer release()
 			r.noteLaneTaken(state)
-			break
+			r.runAdmittedPass(state, release)
+			return
 		}
 		if !time.Now().Before(deadline) {
 			delay := r.noteLaneBusy(state)
@@ -449,20 +451,27 @@ func (r *ContractStuckRepair) pass(state *contractRepoRepair) {
 		case <-time.After(contractRepairLanePoll):
 		}
 	}
-	r.repairHeld(withHeldRepositoryLanes(r.ctx, []string{state.repo}), state)
 }
 
-// repairHeld repairs a repository under its held lane, in order: the stuck
-// paths re-checked, one forced reindex of every stuck path with attempts
-// left, the paths still stuck re-scanned, a failure envelope for each path
-// whose attempts ran out, and the namespace header last, only once no window
-// is left open.
-func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRepoRepair) {
+func (r *ContractStuckRepair) runAdmittedPass(state *contractRepoRepair, release func()) {
 	defer func() {
 		r.mu.Lock()
 		state.retry = !r.closed && (len(state.attempts) > 0 || state.pendingKey != "" || state.rebuildBaseline)
 		r.mu.Unlock()
 	}()
+	header := func() *contractHeaderRepair {
+		defer release()
+		return r.repairHeld(withHeldRepositoryLanes(r.ctx, []string{state.repo}), state)
+	}()
+	if header != nil {
+		r.repairHeader(r.ctx, state, header)
+	}
+}
+
+// repairHeld rechecks stuck paths, runs the forced reindex and settles any
+// failure envelopes. With no open window it can select a namespace header to
+// reconstruct after returning the repository lane.
+func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRepoRepair) *contractHeaderRepair {
 	repo := state.repo
 	store := r.options.Store.AtGeneration(0)
 	r.mu.Lock()
@@ -584,14 +593,10 @@ func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRep
 			delete(state.attempts, path)
 		}
 	}
-	for _, window := range store.OpenContractCoreWindows(repo) {
-		if window.Checkout == "" {
-			// The header waits until no window is left: the baseline
-			// must never close a window it did not open.
-			return
-		}
+	if hasOpenPrimaryContractWindow(store, repo) {
+		return nil
 	}
-	r.repairHeader(ctx, state)
+	return r.selectHeaderRepair(ctx, state)
 }
 
 func (r *ContractStuckRepair) logRepair(repo, kind string, paths []string, err error) {
@@ -790,28 +795,41 @@ func (r *ContractStuckRepair) realEvict(repo, rel string) error {
 	return err
 }
 
-// repairHeader accepts a namespace header left pending with every window
-// closed and every row complete (an accept refused after its windows
-// closed): once it stayed pending for a period, or an actor waited on it for
-// one, the baseline is rebuilt with its current short-circuit bypassed and
-// the accepted header is announced. A header a live baseline job owns is that
-// job's.
-func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractRepoRepair) {
+type contractHeaderRepair struct {
+	indexer *Indexer
+	root    string
+	lane    *repositoryMutationCoordinator
+	input   graph.ContractInputState
+}
+
+func hasOpenPrimaryContractWindow(store *store_sqlite.Store, repo string) bool {
+	for _, window := range store.OpenContractCoreWindows(repo) {
+		if window.Checkout == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// selectHeaderRepair captures the eligible header and its exact repository
+// under the repair lane. A live baseline retains its own header.
+func (r *ContractStuckRepair) selectHeaderRepair(ctx context.Context, state *contractRepoRepair) *contractHeaderRepair {
 	repo := state.repo
+	mi := r.options.MultiIndexer
 	store := r.options.Store.AtGeneration(0)
 	current, found, err := store.ContractInputStateContext(ctx, repo, "")
 	if err != nil {
-		return
+		return nil
 	}
 	if !found || (current.Accepted && !state.rebuildBaseline) {
 		state.pendingKey = ""
 		state.rebuildBaseline = false
 		state.headerBackoff, state.headerRetryAt = 0, time.Time{}
-		return
+		return nil
 	}
 	work, err := store.PendingContractWorkForScopeContext(ctx, repo, "")
 	if err != nil {
-		return
+		return nil
 	}
 	key := current.InputVersion + "\x00" + current.InputFingerprint
 	now := time.Now()
@@ -819,24 +837,78 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 		state.pendingKey, state.pendingSince = key, now
 	}
 	for _, row := range work {
-		if slices.Contains(row.Scope.Causes, contractBaselineReconcileCause) && r.options.MultiIndexer.contractBaselineActive(repo) {
-			return
+		if slices.Contains(row.Scope.Causes, contractBaselineReconcileCause) && mi.contractBaselineActive(repo) {
+			return nil
 		}
 	}
+	if !r.headerRepairDue(state, now) {
+		return nil
+	}
+	idx, root, err := r.repoIndexer(repo)
+	lane := mi.existingRepositoryMutationCoordinator(repo)
+	if err != nil || lane == nil || idx.attachedRepositoryMutationCoordinator() != lane ||
+		idx.graph != r.options.Store || r.options.Baseline.Store != r.options.Store ||
+		r.options.Baseline.MultiIndexer != mi || r.options.Store.SymbolSearchViewGeneration() != 0 {
+		return nil
+	}
+	return &contractHeaderRepair{indexer: idx, root: root, lane: lane, input: current}
+}
+
+func (r *ContractStuckRepair) headerRepairDue(state *contractRepoRepair, now time.Time) bool {
 	waited := now.Sub(state.pendingSince) >= r.period
 	if c := r.options.Coordinator; c != nil {
-		if since := c.deferredOnInputsSince(repo); !since.IsZero() && now.Sub(since) >= r.period {
+		if since := c.deferredOnInputsSince(state.repo); !since.IsZero() && now.Sub(since) >= r.period {
 			waited = true
 		}
 	}
-	if !waited || now.Before(state.headerRetryAt) {
-		return
-	}
+	return waited && !now.Before(state.headerRetryAt)
+}
+
+// repairHeader reacquires the same batch and repository admission for each
+// baseline write. The source reconstruction between those writes owns neither.
+func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractRepoRepair, header *contractHeaderRepair) {
+	repo := state.repo
+	mi := r.options.MultiIndexer
+	store := r.options.Store.AtGeneration(0)
 	countContractRepair(viewmetrics.ContractRepairPendingHeader)
 	options := r.options.Baseline
 	options.Context = ctx
 	options.rebuildBaseline = state.rebuildBaseline
-	err = reconcilePrimaryContractBaseline(ctx, options, repo)
+	firstWrite := true
+	err := reconcilePrimaryContractBaselineWithAdmission(ctx, options, repo, func(write func() error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		release, ok := header.lane.tryExclusive(OutputEntryContractBaseline)
+		if !ok {
+			return errors.New("contract header repair: baseline lane busy")
+		}
+		defer release()
+		idx, root, err := r.repoIndexer(repo)
+		if err != nil || idx != header.indexer || root != header.root || idx.graph != r.options.Store ||
+			mi.existingRepositoryMutationCoordinator(repo) != header.lane ||
+			idx.attachedRepositoryMutationCoordinator() != header.lane ||
+			hasOpenPrimaryContractWindow(store, repo) || mi.contractBaselineOwnerCount(repo) != 1 {
+			return graph.ErrContractProjectionStale
+		}
+		if firstWrite {
+			current, found, err := store.ContractInputStateContext(ctx, repo, "")
+			if err != nil {
+				return err
+			}
+			if !found || current != header.input || !r.headerRepairDue(state, time.Now()) {
+				return graph.ErrContractProjectionStale
+			}
+			firstWrite = false
+		}
+		return write()
+	}, func() {
+		// The publication epoch follows the accepted write before another owner
+		// may advance the same repository's inputs.
+		if hooks := mi.contractCoreRuntime.Load(); hooks != nil && hooks.Published != nil {
+			hooks.Published(ctx, repo, "")
+		}
+	})
 	r.logRepair(repo, viewmetrics.ContractRepairPendingHeader, nil, err)
 	if err != nil {
 		state.headerBackoff = min(max(r.period, 2*state.headerBackoff), contractRepairBusyBackoffMax*r.period)
@@ -846,7 +918,4 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 	state.pendingKey = ""
 	state.rebuildBaseline = false
 	state.headerBackoff, state.headerRetryAt = 0, time.Time{}
-	if hooks := r.options.MultiIndexer.contractCoreRuntime.Load(); hooks != nil && hooks.Published != nil {
-		hooks.Published(ctx, repo, "")
-	}
 }
