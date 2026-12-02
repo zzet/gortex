@@ -348,6 +348,15 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 	eviction := idx.evictFileIncrementalRaw(path)
 	result := eviction.result
 	files, needed, exact := incrementalResolutionFrontier(result, nil)
+	fallbackWholeRepo := needed && len(files) == 0 && !exact
+	var renamedCallers []string
+	if eviction.batch != nil && len(eviction.batch.renamedRequireCallers) > 0 {
+		renamedCallers = filterSameRepoPaths(idx.repoPrefix, eviction.batch.renamedRequireCallers)
+	}
+	if !fallbackWholeRepo && len(renamedCallers) > 0 {
+		files = appendUniqueSorted(files, renamedCallers...)
+		needed = true
+	}
 	resolutionRefused := false
 	retryFull := false
 	var factFiles []string
@@ -367,14 +376,21 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 		if affectedWriteRefused {
 			resolutionRefused = true
 		}
-	} else if needed && !exact {
+	} else if fallbackWholeRepo {
 		idx.observeIncrementalCatchup("resolve", nil)
-		if resolveErr := idx.resolveAll(); resolveErr != nil {
+		resolveErr := idx.resolveAll()
+		if resolveErr != nil {
 			idx.logger.Error("indexer: full resolution failed", zap.Error(resolveErr))
 			if errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
 				resolutionRefused = true
 				retryFull = true
 			}
+		}
+		if resolveErr == nil && len(renamedCallers) > 0 {
+			idx.observeIncrementalCatchup("dataflow", renamedCallers)
+			idx.materializeDataflowParamsForFiles(renamedCallers)
+			idx.observeIncrementalCatchup("ref_facts", renamedCallers)
+			idx.persistRefFactsForFiles(renamedCallers)
 		}
 	}
 	if resolutionRefused {
@@ -627,6 +643,11 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 		return result, err
 	}
 	files, needed, exact := incrementalResolutionFrontier(result, receipt)
+	fallbackWholeRepo := needed && len(files) == 0 && !exact
+	var renamedCallers []string
+	if batch != nil && len(batch.renamedRequireCallers) > 0 {
+		renamedCallers = filterSameRepoPaths(idx.repoPrefix, batch.renamedRequireCallers)
+	}
 	var carriedRetryFiles []string
 	var ownRetryFiles []string
 	var otherRetryFiles []string
@@ -638,7 +659,7 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 		carriedRetryFull = retryFull
 		carriedRetryFiles = retryFiles
 		retryDerivedCopy = cloneDerivedInvalidationPlan(retryDerived)
-		if retryFull {
+		if retryFull || fallbackWholeRepo {
 			if result != nil {
 				result.retriedResolution = true
 				result.DerivedInvalidation.Merge(retryDerivedCopy)
@@ -682,6 +703,11 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			}
 		}
 	}
+	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
+	if !fallbackWholeRepo && len(renamedCallers) > 0 {
+		files = appendUniqueSorted(files, renamedCallers...)
+		needed = true
+	}
 	if result == nil || result.DeletedFileCount > 0 {
 		batch.dropDeferredPriorBindings()
 	}
@@ -724,7 +750,7 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			}
 			names.end()
 		}
-	} else if needed && !exact {
+	} else if fallbackWholeRepo {
 		idx.observeIncrementalCatchup("resolve", nil)
 		resolve := mode.publication.beginPatchLap(patchResolve)
 		if err := idx.resolveAll(); err != nil {
@@ -734,11 +760,17 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			}
 		}
 		resolve.end()
+		if len(renamedCallers) > 0 {
+			idx.observeIncrementalCatchup("dataflow", renamedCallers)
+			idx.materializeDataflowParamsForFiles(renamedCallers)
+			idx.observeIncrementalCatchup("ref_facts", renamedCallers)
+			idx.persistRefFactsForFiles(renamedCallers)
+		}
 	}
 	var repairedFiles []string
 	repairedAll := false
 	if result == nil || result.resolutionErr == nil {
-		if carriedRetryFull {
+		if carriedRetryFull || (hadCarriedRetry && fallbackWholeRepo) {
 			repairedAll = true
 		} else if len(ownRetryFiles) > 0 {
 			var failedAbs []string
@@ -998,6 +1030,59 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutation(
 	return frontier
 }
 
+func filterSameRepoPaths(repoPrefix string, paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	if repoPrefix == "" {
+		return appendUniqueSorted(nil, paths...)
+	}
+	var out []string
+	for _, p := range paths {
+		if p != "" && graph.RepoPrefixOfID(p) == repoPrefix {
+			out = append(out, p)
+		}
+	}
+	return appendUniqueSorted(nil, out...)
+}
+
+func excludeForeignPaths(repoPrefix string, paths []string, foreignGroups ...[]string) []string {
+	if repoPrefix == "" || len(paths) == 0 {
+		return paths
+	}
+	var foreignSet map[string]struct{}
+	for _, group := range foreignGroups {
+		for _, f := range group {
+			if f != "" && graph.RepoPrefixOfID(f) != repoPrefix {
+				if foreignSet == nil {
+					foreignSet = make(map[string]struct{})
+				}
+				foreignSet[f] = struct{}{}
+			}
+		}
+	}
+	if len(foreignSet) == 0 {
+		return paths
+	}
+	var out []string
+	for i, p := range paths {
+		if _, drop := foreignSet[p]; drop {
+			if out == nil {
+				out = make([]string, 0, len(paths)-1)
+				out = append(out, paths[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, p)
+		}
+	}
+	if out == nil {
+		return paths
+	}
+	return out
+}
+
 func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	repoPrefix string,
 	result *IndexResult,
@@ -1006,6 +1091,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	exactPointSemantic bool,
 ) (crossRepoFrontier []string, repairedFiles []string, repairedAll bool) {
 	files, needed, exact := incrementalResolutionFrontier(result, receipt)
+	fallbackWholeRepo := needed && len(files) == 0 && !exact
 	// wide reports that the pass reached beyond its file frontier (the return
 	// value). retryWide is narrower: only a carried full retry escalates the
 	// cross-repo pass to the whole graph. Vanished receipt names widen the
@@ -1013,11 +1099,40 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	wide, retryWide := false, false
 	namesWriteRefused, wholeGraphRun := false, false
 	ownCrossRepoFiles := appendUniqueSorted(nil, files...)
+	var sameRepoRenamed, foreignRepoRenamed []string
 	if batch != nil {
-		ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, batch.npmConsumerFiles...)
+		if len(batch.npmConsumerFiles) > 0 {
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, batch.npmConsumerFiles...)
+		}
+		if len(batch.renamedRequireCallers) > 0 {
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, batch.renamedRequireCallers...)
+			for _, f := range batch.renamedRequireCallers {
+				if f == "" {
+					continue
+				}
+				if repoPrefix == "" || graph.RepoPrefixOfID(f) == repoPrefix {
+					sameRepoRenamed = append(sameRepoRenamed, f)
+				} else {
+					foreignRepoRenamed = append(foreignRepoRenamed, f)
+				}
+			}
+			if len(sameRepoRenamed) > 0 {
+				sameRepoRenamed = appendUniqueSorted(nil, sameRepoRenamed...)
+			}
+			if len(foreignRepoRenamed) > 0 {
+				foreignRepoRenamed = appendUniqueSorted(nil, foreignRepoRenamed...)
+			}
+		}
 	}
-	if result != nil {
+	if result != nil && len(result.DerivedInvalidation.Files) > 0 {
 		ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, result.DerivedInvalidation.Files...)
+	}
+	var foreignAffected []string
+	if batch != nil && repoPrefix != "" {
+		if len(files) > 0 {
+			files = excludeForeignPaths(repoPrefix, files, batch.npmConsumerFiles, batch.renamedRequireCallers)
+		}
+		foreignAffected = batch.takeForeignDeferredAffected(repoPrefix, batch.npmConsumerFiles, batch.renamedRequireCallers)
 	}
 	var carriedRetryFiles []string
 	var ownRetryFiles []string
@@ -1032,7 +1147,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			carriedRetryFull = retryFull
 			carriedRetryFiles = retryFiles
 			retryDerivedCopy = cloneDerivedInvalidationPlan(retryDerived)
-			if retryFull {
+			if retryFull || fallbackWholeRepo {
 				if result != nil {
 					result.retriedResolution = true
 					result.DerivedInvalidation.Merge(retryDerivedCopy)
@@ -1042,8 +1157,11 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
 				}
 				needed = true
+				exact = false
 				files = nil
-				wide, retryWide = true, true
+				if retryFull {
+					wide, retryWide = true, true
+				}
 			} else if idx.hasUncertifiedAliasPass() {
 				ownRetryFiles = append([]string(nil), retryFiles...)
 				if result != nil {
@@ -1085,6 +1203,11 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			}
 		}
 	}
+	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
+	if !fallbackWholeRepo && len(sameRepoRenamed) > 0 {
+		files = appendUniqueSorted(files, sameRepoRenamed...)
+		needed = true
+	}
 	if result == nil || result.DeletedFileCount > 0 {
 		batch.dropDeferredPriorBindings()
 	}
@@ -1110,26 +1233,8 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		if affectedWriteRefused && result != nil && result.resolutionErr == nil {
 			result.resolutionErr = resolver.ErrReindexWriteRefused
 		}
-		ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, resolvedFiles...)
-		if receipt != nil && receipt.Complete {
-			vanished := vanishedReceiptNames(mi.graph, receipt)
-			if len(vanished) > 0 {
-				wide = true
-			}
-			if result != nil && result.resolutionErr != nil {
-				if len(vanished) > 0 {
-					namesWriteRefused = true
-				}
-			} else if len(vanished) > 0 {
-				names := batch.publicationStamps().beginPatchLap(patchResolve)
-				if stats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished); stats != nil && stats.WriteRefused {
-					namesWriteRefused = true
-					if result != nil && result.resolutionErr == nil {
-						result.resolutionErr = resolver.ErrReindexWriteRefused
-					}
-				}
-				names.end()
-			}
+		if len(resolvedFiles) > 0 {
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, resolvedFiles...)
 		}
 	} else if needed && len(files) > 0 {
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
@@ -1137,27 +1242,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			result.resolutionErr = resolver.ErrReindexWriteRefused
 		}
 		resolve.end()
-		if receipt != nil && receipt.Complete {
-			vanished := vanishedReceiptNames(mi.graph, receipt)
-			if len(vanished) > 0 {
-				wide = true
-			}
-			if result != nil && result.resolutionErr != nil {
-				if len(vanished) > 0 {
-					namesWriteRefused = true
-				}
-			} else if len(vanished) > 0 {
-				names := batch.publicationStamps().beginPatchLap(patchResolve)
-				if stats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished); stats != nil && stats.WriteRefused {
-					namesWriteRefused = true
-					if result != nil && result.resolutionErr == nil {
-						result.resolutionErr = resolver.ErrReindexWriteRefused
-					}
-				}
-				names.end()
-			}
-		}
-	} else if needed {
+	} else if fallbackWholeRepo {
 		wide = true
 		wholeGraphRun = true
 		scope := map[string]struct{}{repoPrefix: {}}
@@ -1171,13 +1256,44 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		resolve.end()
 		// No scoped frontier survived. Refresh any known files without adding a
 		// second graph-wide dataflow or durable-fact scan.
-		if idx != nil && result != nil {
-			known := appendUniqueSorted(appendUniqueSorted(nil, result.DerivedInvalidation.Files...), carriedRetryFiles...)
-			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, known...)
-			idx.observeIncrementalCatchup("dataflow", known)
-			idx.materializeDataflowParamsForFiles(known)
-			idx.observeIncrementalCatchup("ref_facts", known)
-			idx.persistRefFactsForFiles(known)
+		if idx != nil && (result != nil || len(sameRepoRenamed) > 0 || len(carriedRetryFiles) > 0) {
+			var known []string
+			if result != nil && len(result.DerivedInvalidation.Files) > 0 {
+				known = appendUniqueSorted(known, result.DerivedInvalidation.Files...)
+			}
+			if len(carriedRetryFiles) > 0 {
+				known = appendUniqueSorted(known, carriedRetryFiles...)
+			}
+			if len(sameRepoRenamed) > 0 {
+				known = appendUniqueSorted(known, sameRepoRenamed...)
+			}
+			if len(known) > 0 {
+				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, known...)
+				idx.observeIncrementalCatchup("dataflow", known)
+				idx.materializeDataflowParamsForFiles(known)
+				idx.observeIncrementalCatchup("ref_facts", known)
+				idx.persistRefFactsForFiles(known)
+			}
+		}
+	}
+	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
+		vanished := vanishedReceiptNames(mi.graph, receipt)
+		if len(vanished) > 0 {
+			wide = true
+		}
+		if result != nil && result.resolutionErr != nil {
+			if len(vanished) > 0 {
+				namesWriteRefused = true
+			}
+		} else if len(vanished) > 0 {
+			names := batch.publicationStamps().beginPatchLap(patchResolve)
+			if stats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished); stats != nil && stats.WriteRefused {
+				namesWriteRefused = true
+				if result != nil && result.resolutionErr == nil {
+					result.resolutionErr = resolver.ErrReindexWriteRefused
+				}
+			}
+			names.end()
 		}
 	}
 
@@ -1198,9 +1314,11 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			}
 			semanticFiles = idx.runIncrementalWatcherSemantic(result.DerivedInvalidation.Files)
 		}
-		ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)
+		if len(semanticFiles) > 0 {
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)
+		}
 	}
-	if !masterFailed && (needed || len(semanticFiles) > 0 || (batch != nil && len(batch.npmConsumerFiles) > 0)) {
+	if !masterFailed && (needed || len(semanticFiles) > 0 || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))) {
 		if idx != nil {
 			idx.observeIncrementalCatchup("cross_repo", ownCrossRepoFiles)
 		}
@@ -1223,9 +1341,43 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			}
 		}
 		cross.end()
+		var foreignPostCrossRepo []string
+		if len(foreignRepoRenamed) > 0 {
+			foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignRepoRenamed...)
+		}
+		if len(foreignAffected) > 0 {
+			foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignAffected...)
+		}
+		if batch != nil && result != nil && result.DeletedFileCount > 0 && repoPrefix != "" && len(batch.npmConsumerFiles) > 0 {
+			var deletedForeignConsumers []string
+			for _, f := range batch.npmConsumerFiles {
+				if f != "" && graph.RepoPrefixOfID(f) != repoPrefix {
+					deletedForeignConsumers = append(deletedForeignConsumers, f)
+				}
+			}
+			if len(deletedForeignConsumers) > 0 {
+				foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, deletedForeignConsumers...)
+			}
+		}
+		if len(foreignPostCrossRepo) > 0 {
+			materializeDataflowParamsForFilesInGraph(mi.graph, foreignPostCrossRepo)
+			byOwner := make(map[string][]string)
+			var owners []string
+			for _, f := range foreignPostCrossRepo {
+				owner := graph.RepoPrefixOfID(f)
+				if _, exists := byOwner[owner]; !exists {
+					owners = append(owners, owner)
+				}
+				byOwner[owner] = append(byOwner[owner], f)
+			}
+			sort.Strings(owners)
+			for _, owner := range owners {
+				persistRefFactsForFilesInGraph(mi.graph, owner, byOwner[owner], mi.logger)
+			}
+		}
 	}
 	if result == nil || result.resolutionErr == nil {
-		if carriedRetryFull {
+		if carriedRetryFull || (hadCarriedRetry && fallbackWholeRepo) {
 			repairedAll = true
 		} else if len(ownRetryFiles) > 0 && idx != nil {
 			var failedAbs []string
