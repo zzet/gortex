@@ -1859,6 +1859,12 @@ func isImportableCallee(c *graph.Node, funcName string) bool {
 	return c.FilePath != "" && c.ID == c.FilePath+"::"+funcName && importableValueKind(c.Kind)
 }
 
+// IsImportableValueKind reports the declaration kinds an exact import call
+// binds to, for packages that must agree with the resolver.
+func IsImportableValueKind(kind graph.NodeKind) bool {
+	return importableValueKind(kind)
+}
+
 func importableValueKind(kind graph.NodeKind) bool {
 	switch kind {
 	case graph.KindFunction, graph.KindVariable, graph.KindConstant:

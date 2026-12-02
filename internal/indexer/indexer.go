@@ -5785,6 +5785,21 @@ func (idx *Indexer) indexFile(
 		}
 	}
 	idx.retractUnchangedMtimeReceipts(map[string]fileReadVersion{mtimeKey: readVersion})
+	if markerBatch != nil && markerBatch.deferResolverCatchup && closureJSTSPath(graphPath) && !skipped {
+		// The eviction below drops this module's bound forwarding edges until
+		// the catch-up; keep them for later export deltas in this mutation.
+		ids := make([]string, 0, len(priorNodes))
+		for _, n := range priorNodes {
+			if n != nil {
+				ids = append(ids, n.ID)
+			}
+		}
+		if len(ids) > 0 {
+			for _, out := range graph.OutEdgesForNodes(idx.graph, ids) {
+				markerBatch.priorJSForwarders = recordPriorJSForwarders(markerBatch.priorJSForwarders, out)
+			}
+		}
+	}
 	if err := evictExisting(result); err != nil {
 		return err
 	}
@@ -5850,8 +5865,8 @@ func (idx *Indexer) indexFile(
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
 	idx.persistFileMeta(relPath, src, result)
 	idx.persistConstValues(result)
-	if jsModuleSurfaceChanged(graphPath, priorNodes, result.Nodes) {
-		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]string{graphPath}, markerBatch)...)
+	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
+		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both

@@ -262,6 +262,12 @@ type reparsePendingEnrichmentBatch struct {
 	// deferredPriorBindings are the forward leg's carried bindings
 	// (edit_delta_prior_bindings.go); dropped when the batch deletes files.
 	deferredPriorBindings map[string]resolver.PriorBinding
+	// priorJSForwarders are forwarding edges (re-exports, forwarded CommonJS
+	// imports) of JS/TS modules evicted earlier in this deferred mutation,
+	// keyed by the module they forwarded. Their fresh copies are not bound
+	// until the catch-up, so a later export delta in another chunk or a
+	// fallback reaches the dependents through these. Dropped after reparse.
+	priorJSForwarders map[string][]*graph.Edge
 }
 
 func (b *reparsePendingEnrichmentBatch) add(graphPath string, pending bool) bool {

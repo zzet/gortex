@@ -7,31 +7,204 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser/nuxtimports"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-// Body-only edits cannot change which implementation a module exports. The
-// import fingerprint covers forwarded modules; the file anchor covers local
-// export lists (including changes between two already declared defaults).
-func jsModuleSurfaceChanged(file string, prior, fresh []*graph.Node) bool {
-	if !closureJSTSPath(file) || parseSkipped(fresh) {
+// isValueForwardingEdge reports an edge through which a module forwards
+// another module's values: a named or star re-export that is not type-only
+// and not a namespace object, or a CommonJS import the module re-exports.
+// An export added beside such an edge can shadow or conflict with a
+// forwarded binding a caller already resolved through this module.
+func isValueForwardingEdge(e *graph.Edge) bool {
+	if e == nil {
 		return false
 	}
-	a, b := storedDerivedFingerprints(prior), storedDerivedFingerprints(fresh)
-	if importSurfaceChanged(a, b) || a.declarations == "" || a.declarations != b.declarations {
+	if e.Meta != nil && e.Meta[graph.JSForwardsImportMeta] == true {
 		return true
 	}
-	surface := func(nodes []*graph.Node) (string, string) {
-		for _, n := range nodes {
-			if n != nil && n.Kind == graph.KindFile {
-				return stringMeta(n.Meta, graph.DefaultExportMeta), stringMeta(n.Meta, graph.JSLocalExportsMeta)
+	return e.Kind == graph.EdgeReExports && !isNamespaceReExportEdge(e) && (e.Meta == nil || e.Meta["type_only"] != true)
+}
+
+// jsExportEntry is what one exported name of a module binds to.
+type jsExportEntry struct {
+	// localName is the local identifier the export list names; it tells a
+	// forwarded import apart even when no local node backs it.
+	localName string
+	// targetID is the local node the export resolves to, or "" when the
+	// export forwards an import or names nothing declared here.
+	targetID     string
+	importable   bool
+	reexport     bool
+	reexportOrig string
+	cjsReexport  bool
+}
+
+// jsInteropSurface is the CommonJS interop part of a module's exports.
+type jsInteropSurface struct {
+	hasMarker bool
+	defEntry  jsExportEntry
+	hasDef    bool
+}
+
+// jsModuleDelta is how a reparse changed what a JS/TS module exports.
+type jsModuleDelta struct {
+	file string
+	// createdOrDeleted: the module appeared or vanished, so module and
+	// alias fallback choices can change.
+	createdOrDeleted bool
+	// allExportsChanged: forwarding or a non-local export changed, so any
+	// binding through this module may now resolve differently.
+	allExportsChanged bool
+	// addedNames are exported names that appeared, became importable or
+	// were repointed.
+	addedNames map[string]struct{}
+	// changedPriorIDs are the prior local implementations whose export was
+	// removed or repointed.
+	changedPriorIDs map[string]struct{}
+}
+
+func (d jsModuleDelta) empty() bool {
+	return !d.createdOrDeleted && !d.allExportsChanged && len(d.addedNames) == 0 && len(d.changedPriorIDs) == 0
+}
+
+// jsModuleExportSurface reads one parse of a module's export surface, with
+// the first-wins lookup graph.JSBinding gives the resolver.
+func jsModuleExportSurface(nodes []*graph.Node) (*graph.Node, map[string]jsExportEntry, string, jsInteropSurface) {
+	var file *graph.Node
+	byID := make(map[string]*graph.Node, len(nodes))
+	for _, n := range nodes {
+		if n == nil || n.ID == "" {
+			continue
+		}
+		if file == nil && n.Kind == graph.KindFile {
+			file = n
+		}
+		byID[n.ID] = n
+	}
+	var interop jsInteropSurface
+	if file == nil {
+		return nil, nil, "", interop
+	}
+	scope := stringMeta(file.Meta, graph.JSExportScopeMeta)
+	entryForLocal := func(local string) jsExportEntry {
+		n := byID[graph.JSExportID(file, local)]
+		if n == nil {
+			return jsExportEntry{localName: local}
+		}
+		return jsExportEntry{
+			localName:    local,
+			targetID:     n.ID,
+			importable:   !graph.IsReExportNode(n) && resolver.IsImportableValueKind(n.Kind),
+			reexport:     graph.IsReExportNode(n),
+			reexportOrig: stringMeta(n.Meta, "reexport_original"),
+			cjsReexport:  n.Meta["js_cjs_reexport_binding"] == true,
+		}
+	}
+	exports := make(map[string]jsExportEntry)
+	for pub, local := range graph.JSBindingPairs(stringMeta(file.Meta, graph.JSLocalExportsMeta)) {
+		switch pub {
+		case graph.JSInteropMarkerBinding:
+			interop.hasMarker = true
+		case graph.JSInteropDefaultBinding:
+			if !interop.hasDef {
+				interop.hasDef = true
+				interop.defEntry = entryForLocal(local)
+			}
+		default:
+			if _, exists := exports[pub]; !exists {
+				exports[pub] = entryForLocal(local)
 			}
 		}
-		return "", ""
 	}
-	ad, al := surface(prior)
-	bd, bl := surface(fresh)
-	return ad != bd || al != bl
+	if def := stringMeta(file.Meta, graph.DefaultExportMeta); def != "" {
+		if _, exists := exports[graph.JSDefaultBinding]; !exists {
+			exports[graph.JSDefaultBinding] = entryForLocal(def)
+		}
+	}
+	for _, n := range nodes {
+		// The resolver finds a re-export binding by its exported name in the
+		// module's normal script (exportedCalleeWalk).
+		if n == nil || !graph.IsReExportNode(n) || n.ID != graph.JSExportID(file, n.Name) {
+			continue
+		}
+		if _, exists := exports[n.Name]; !exists {
+			exports[n.Name] = jsExportEntry{localName: n.Name, targetID: n.ID, reexport: true, reexportOrig: stringMeta(n.Meta, "reexport_original")}
+		}
+	}
+	return file, exports, scope, interop
+}
+
+// jsModuleExportDelta is the exact change a reparse made to a JS/TS module's
+// exports. Body, private-helper and signature edits change none of them.
+func jsModuleExportDelta(file string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) jsModuleDelta {
+	if !closureJSTSPath(file) || parseSkipped(fresh) {
+		return jsModuleDelta{}
+	}
+	if len(prior) == 0 || len(fresh) == 0 {
+		return jsModuleDelta{file: file, createdOrDeleted: true, allExportsChanged: true}
+	}
+	if importSurfaceChanged(storedDerivedFingerprints(prior), storedDerivedFingerprints(fresh)) {
+		// The forwarded modules may have changed.
+		return jsModuleDelta{file: file, allExportsChanged: true}
+	}
+	priorFile, priorMap, priorScope, priorInterop := jsModuleExportSurface(prior)
+	freshFile, freshMap, freshScope, freshInterop := jsModuleExportSurface(fresh)
+	if priorFile == nil || freshFile == nil || priorScope != freshScope {
+		return jsModuleDelta{file: file, allExportsChanged: true}
+	}
+	delta := jsModuleDelta{file: file}
+	addAddedName := func(pub string) {
+		if delta.addedNames == nil {
+			delta.addedNames = make(map[string]struct{})
+		}
+		delta.addedNames[pub] = struct{}{}
+	}
+	recordRemovedOrChangedPrior := func(p jsExportEntry) {
+		// A forwarded, re-exported or CommonJS re-export binding resolved its
+		// callers past this module, so no local ID names them all.
+		if p.targetID == "" || p.reexport || p.cjsReexport || !p.importable {
+			delta.allExportsChanged = true
+			return
+		}
+		if delta.changedPriorIDs == nil {
+			delta.changedPriorIDs = make(map[string]struct{})
+		}
+		delta.changedPriorIDs[p.targetID] = struct{}{}
+	}
+	if priorInterop != freshInterop {
+		// Dropping __esModule, or aligning exports.default with
+		// module.exports, can settle a previously ambiguous default call.
+		addAddedName(graph.JSDefaultBinding)
+		if priorInterop.hasDef {
+			recordRemovedOrChangedPrior(priorInterop.defEntry)
+		}
+		if pDef, ok := priorMap[graph.JSDefaultBinding]; ok {
+			recordRemovedOrChangedPrior(pDef)
+		}
+	}
+	for pub, pEntry := range priorMap {
+		fEntry, ok := freshMap[pub]
+		if ok && pEntry == fEntry {
+			continue
+		}
+		recordRemovedOrChangedPrior(pEntry)
+		if ok && (fEntry.targetID != "" || fEntry.localName != "") &&
+			((!pEntry.importable && fEntry.importable) || pEntry.targetID == "" || fEntry.targetID != pEntry.targetID) {
+			addAddedName(pub)
+		}
+	}
+	for pub := range freshMap {
+		if _, existed := priorMap[pub]; !existed {
+			addAddedName(pub)
+		}
+	}
+	if len(delta.addedNames) > 0 && !delta.allExportsChanged && slices.ContainsFunc(freshEdges, isValueForwardingEdge) {
+		// A local export added to a barrel can shadow a binding its callers
+		// resolved through the forwarded module.
+		delta.allExportsChanged = true
+	}
+	return delta
 }
 
 // A skipped parse (minified, binary, timeout, size) says nothing about the
@@ -180,78 +353,316 @@ func parkJSImport(e *graph.Edge, spec string) graph.EdgeReindex {
 	return graph.EdgeReindex{Edge: e, OldTo: old}
 }
 
+// stemChange is the export change a module stem propagates to the
+// dependents found under it.
+type stemChange struct {
+	allExports       bool
+	createdOrDeleted bool
+	// wakesUnresolved: a removed export under a forwarding module may settle
+	// a conflict that left callers unresolved.
+	wakesUnresolved bool
+	addedNames      map[string]struct{}
+	changedPriorIDs map[string]struct{}
+}
+
+// mergeStemChange widens dst by src, copying keys into dst's own maps, and
+// reports whether dst widened.
+func mergeStemChange(dst *stemChange, src stemChange) bool {
+	widened := false
+	widen := func(have *bool, want bool) {
+		if want && !*have {
+			*have = true
+			widened = true
+		}
+	}
+	widen(&dst.allExports, src.allExports)
+	widen(&dst.createdOrDeleted, src.createdOrDeleted)
+	widen(&dst.wakesUnresolved, src.wakesUnresolved)
+	copyKeys := func(dst *map[string]struct{}, src map[string]struct{}) {
+		for k := range src {
+			if _, ok := (*dst)[k]; ok {
+				continue
+			}
+			if *dst == nil {
+				*dst = make(map[string]struct{}, len(src))
+			}
+			(*dst)[k] = struct{}{}
+			widened = true
+		}
+	}
+	copyKeys(&dst.addedNames, src.addedNames)
+	copyKeys(&dst.changedPriorIDs, src.changedPriorIDs)
+	return widened
+}
+
+// forwardChange is the change a module forwards through edge e to the
+// module that holds e. The forwarding module itself already exists.
+func forwardChange(ch stemChange, e *graph.Edge) stemChange {
+	next := stemChange{
+		allExports:      ch.allExports,
+		wakesUnresolved: ch.wakesUnresolved,
+		addedNames:      ch.addedNames,
+		changedPriorIDs: ch.changedPriorIDs,
+	}
+	if isValueForwardingEdge(e) {
+		// An added name can shadow or conflict under star re-exports and
+		// CommonJS fallbacks; a removed one can settle such a conflict.
+		if len(ch.addedNames) > 0 {
+			next.allExports = true
+		}
+		if len(ch.changedPriorIDs) > 0 {
+			next.wakesUnresolved = true
+		}
+	}
+	return next
+}
+
 // Walk reverse module dependencies, not a name-only call graph. Two unrelated
 // modules may expose the same export. Only forwarding imports propagate edits.
-func (idx *Indexer) parkModuleDependents(files []string, batch *reparsePendingEnrichmentBatch) []string {
-	if !slices.ContainsFunc(files, closureJSTSPath) {
+// Each module's exact export delta decides which dependents it parks or
+// wakes: an edit that leaves the exports alone touches none of them.
+// priorForwarders are forwarding edges evicted earlier in this mutation,
+// keyed by the module they forwarded, whose fresh copies are not yet bound.
+func (idx *Indexer) parkModuleDependents(deltas []jsModuleDelta, priorForwarders map[string][]*graph.Edge, batch *reparsePendingEnrichmentBatch) []string {
+	changed := deltas[:0:0]
+	needAliases := false
+	for _, d := range deltas {
+		if d.empty() || !closureJSTSPath(d.file) {
+			continue
+		}
+		changed = append(changed, d)
+		needAliases = needAliases || d.createdOrDeleted
+	}
+	if len(changed) == 0 {
 		return nil
 	}
+	var aliases *tsalias.Collection
+	if needAliases {
+		aliases = idx.tsAliasCollection()
+	}
+	stemState := make(map[string]*stemChange)
+	inQueue := make(map[string]bool)
 	var queue []string
-	seen := map[string]bool{}
-	push := func(stem string) {
-		if !seen[stem] {
-			seen[stem] = true
+	enqueue := func(stem string, ch stemChange) {
+		st := stemState[stem]
+		if st == nil {
+			st = &stemChange{}
+			stemState[stem] = st
+			mergeStemChange(st, ch)
+		} else if !mergeStemChange(st, ch) {
+			return
+		}
+		if !inQueue[stem] {
+			inQueue[stem] = true
 			queue = append(queue, stem)
 		}
 	}
-	aliases := idx.tsAliasCollection()
 	var aliasChoices map[string]bool
-	addStem := func(stem string) {
-		push(stem)
-		rel := strings.TrimPrefix(stem, idx.repoPrefix+"/")
+	addStem := func(stem string, ch stemChange) {
+		enqueue(stem, ch)
+		if !ch.createdOrDeleted || !needAliases {
+			return
+		}
+		rel := stem
+		if idx.repoPrefix != "" {
+			rel = strings.TrimPrefix(stem, idx.repoPrefix+"/")
+		}
 		aliases.VisitAlternateStems(rel, func(alt string) {
 			alt = prefixTSAliasTarget(idx.repoPrefix, alt)
 			if aliasChoices == nil {
 				aliasChoices = make(map[string]bool)
 			}
 			aliasChoices[stem], aliasChoices[alt] = true, true
-			push(alt)
+			enqueue(alt, ch)
 		})
 	}
-	addFile := func(file string) {
+	addFile := func(file string, ch stemChange) {
 		if closureJSTSPath(file) {
 			stem := graph.JSModuleStem(file)
-			addStem(stem)
+			addStem(stem, ch)
 			if path.Base(stem) == "index" {
-				addStem(path.Dir(stem))
+				addStem(path.Dir(stem), ch)
 			}
 		}
 	}
-	for _, file := range files {
-		addFile(file)
+	for _, d := range changed {
+		addFile(d.file, stemChange{
+			allExports:       d.allExportsChanged,
+			createdOrDeleted: d.createdOrDeleted,
+			addedNames:       d.addedNames,
+			changedPriorIDs:  d.changedPriorIDs,
+		})
 	}
+	var consumerOutEdges map[string][]*graph.Edge
+	unresolvedCallMatchesAdded := func(e *graph.Edge, added map[string]struct{}) bool {
+		local := stringMeta(e.Meta, graph.JSBindingNameMeta)
+		if local == "" {
+			return true
+		}
+		if stringMeta(e.Meta, graph.JSPendingBindingMeta) == graph.JSPendingGenerated {
+			_, exp := idx.resolveNuxtAutoImport(e.FilePath, local)
+			if exp == "" {
+				return true
+			}
+			_, ok := added[exp]
+			return ok
+		}
+		out, cached := consumerOutEdges[e.FilePath]
+		if !cached {
+			out = idx.graph.GetOutEdges(e.FilePath)
+			if consumerOutEdges == nil {
+				consumerOutEdges = make(map[string][]*graph.Edge)
+			}
+			consumerOutEdges[e.FilePath] = out
+		}
+		foundAny := false
+		for _, imp := range out {
+			if imp == nil || imp.Kind != graph.EdgeImports || imp.Meta == nil {
+				continue
+			}
+			if exp := graph.JSBinding(stringMeta(imp.Meta, graph.ImportBindingsMeta), local); exp != "" {
+				foundAny = true
+				if _, ok := added[exp]; ok {
+					return true
+				}
+			}
+		}
+		return !foundAny
+	}
+	// Keyed by the edge's identity before parking mutates its target, so a
+	// stem re-walked after widening never re-keys the same row twice.
+	parkedSeen := make(map[graph.EdgeIdentity]struct{})
 	var callers []string
 	var moves []graph.EdgeReindex
 	lookup := graph.JSModuleDependencyLookup(idx.graph)
 	for len(queue) > 0 {
 		stem := queue[0]
 		queue = queue[1:]
+		inQueue[stem] = false
+		ch := *stemState[stem]
+		for _, pe := range priorForwarders[stem] {
+			// Already evicted: follow it, never park it.
+			addFile(pe.FilePath, forwardChange(ch, pe))
+		}
 		for _, e := range lookup(stem) {
+			if e == nil {
+				continue
+			}
 			if e.Kind != graph.EdgeCalls {
 				if e.Kind == graph.EdgeReExports || e.Meta[graph.JSForwardsImportMeta] == true {
-					addFile(e.FilePath)
+					addFile(e.FilePath, forwardChange(ch, e))
 				}
 				raw, _ := e.Meta[graph.JSImportSourceMeta].(string)
-				if (aliasChoices[stem] || strings.HasPrefix(e.To, "external::")) &&
+				if ch.createdOrDeleted && (aliasChoices[stem] || strings.HasPrefix(e.To, "external::")) &&
 					raw != "" && !closureRelativeSpecifier(raw) && e.Meta[resolver.NpmImportSpecifierMeta] == nil {
 					callers = append(callers, e.FilePath)
 					if !graph.IsUnresolvedTarget(e.To) {
-						moves = append(moves, parkJSImport(e, raw))
+						id := graph.EdgeIdentityFor(e)
+						if _, done := parkedSeen[id]; !done {
+							parkedSeen[id] = struct{}{}
+							moves = append(moves, parkJSImport(e, raw))
+						}
 					}
 				}
 				continue
 			}
-			callers = append(callers, e.FilePath)
-			if !graph.IsUnresolvedTarget(e.To) {
-				old := e.To
-				if parkExactCall(e) {
-					moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: old})
+			if graph.IsUnresolvedTarget(e.To) {
+				if ch.allExports || ch.createdOrDeleted || ch.wakesUnresolved ||
+					(len(ch.addedNames) > 0 && unresolvedCallMatchesAdded(e, ch.addedNames)) {
+					callers = append(callers, e.FilePath)
 				}
+				continue
+			}
+			shouldPark := ch.allExports || ch.createdOrDeleted
+			if !shouldPark && len(ch.changedPriorIDs) > 0 {
+				_, shouldPark = ch.changedPriorIDs[e.To]
+			}
+			if !shouldPark {
+				continue
+			}
+			id := graph.EdgeIdentityFor(e)
+			if _, done := parkedSeen[id]; done {
+				continue
+			}
+			old := e.To
+			if parkExactCall(e) {
+				parkedSeen[id] = struct{}{}
+				moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: old})
+				callers = append(callers, e.FilePath)
 			}
 		}
 	}
 	batch.recordDropped(graph.ApplyEdgeReindexes(idx.graph, moves))
 	return appendUniqueSorted(nil, callers...)
+}
+
+// isJSForwardingEdge reports an edge through which its module forwards
+// another module, the edges parkModuleDependents follows.
+func isJSForwardingEdge(e *graph.Edge) bool {
+	return e != nil && (e.Kind == graph.EdgeReExports || e.Meta[graph.JSForwardsImportMeta] == true)
+}
+
+// recordPriorJSForwarders adds a module's forwarding edges, keyed by the
+// module each forwards, so a later delta in the same mutation can still
+// reach the module's dependents after its reparse evicted them.
+func recordPriorJSForwarders(dst map[string][]*graph.Edge, edges []*graph.Edge) map[string][]*graph.Edge {
+	for _, e := range edges {
+		if !isJSForwardingEdge(e) {
+			continue
+		}
+		stem := stringMeta(e.Meta, graph.JSBindingModuleMeta)
+		if stem == "" {
+			continue
+		}
+		if dst == nil {
+			dst = make(map[string][]*graph.Edge)
+		}
+		dst[stem] = append(dst[stem], e)
+	}
+	return dst
+}
+
+// collectPriorJSForwardersFromView records the forwarding edges the JS/TS
+// stages held before their eviction.
+func collectPriorJSForwardersFromView(dst map[string][]*graph.Edge, stages []*incrementalBatchStage, view incrementalPriorView) map[string][]*graph.Edge {
+	for _, stage := range stages {
+		if stage == nil || !closureJSTSPath(stage.graphPath) {
+			continue
+		}
+		for _, node := range stage.priorNodes {
+			if node != nil {
+				dst = recordPriorJSForwarders(dst, view.outByNode[node.ID])
+			}
+		}
+	}
+	return dst
+}
+
+// deletionJSModuleDeltas are the deltas of deleted JS/TS modules.
+func deletionJSModuleDeltas(graphPaths []string) []jsModuleDelta {
+	var deltas []jsModuleDelta
+	for _, p := range graphPaths {
+		if closureJSTSPath(p) {
+			deltas = append(deltas, jsModuleDelta{file: p, createdOrDeleted: true, allExportsChanged: true})
+		}
+	}
+	return deltas
+}
+
+// priorJSForwardersOf returns the batch's carried forwarders, nil-safe.
+func (b *reparsePendingEnrichmentBatch) priorJSForwardersOf() map[string][]*graph.Edge {
+	if b == nil {
+		return nil
+	}
+	return b.priorJSForwarders
+}
+
+// dropPriorJSForwarders releases the evicted forwarding edges once the
+// mutation's reparses are done, so no later batch re-parks through them.
+func (b *reparsePendingEnrichmentBatch) dropPriorJSForwarders() {
+	if b != nil {
+		b.priorJSForwarders = nil
+	}
 }
 
 func resolveNuxtBinding(coll *nuxtimports.Collection, prefix, caller, name string) (string, string) {

@@ -354,6 +354,7 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 		strings.HasSuffix(strings.ToLower(graphPath), ".csproj")
 
 	eviction := idx.evictFileIncrementalRaw(path)
+	eviction.batch.dropPriorJSForwarders()
 	result := eviction.result
 	if result.mutationErr != nil {
 		return 0, 0, result.mutationErr
@@ -742,6 +743,9 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			needed = true
 		}
 	}
+	// Every reparse of this mutation has run; the catch-up re-binds the
+	// forwarding edges these stood in for.
+	batch.dropPriorJSForwarders()
 	if result == nil || result.DeletedFileCount > 0 {
 		batch.dropDeferredPriorBindings()
 	}
@@ -1274,6 +1278,9 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			needed = true
 		}
 	}
+	// Every reparse of this mutation has run; the catch-up re-binds the
+	// forwarding edges these stood in for.
+	batch.dropPriorJSForwarders()
 	if result == nil || result.DeletedFileCount > 0 {
 		batch.dropDeferredPriorBindings()
 	}

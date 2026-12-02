@@ -56,6 +56,24 @@ type incrementalBatchStage struct {
 	reuse                  map[reuseKey]*reuseVal
 	priorPending           []*graph.Edge
 	bytes                  int64
+	// jsExportDelta caches jsModuleExportDelta for the stage, computed once
+	// for the batch hazard guard and the structural commit.
+	jsExportDelta         jsModuleDelta
+	jsExportDeltaComputed bool
+}
+
+// jsModuleExportDelta is the stage's exact export delta, computed once.
+func (stage *incrementalBatchStage) jsModuleExportDelta() jsModuleDelta {
+	if stage == nil {
+		return jsModuleDelta{}
+	}
+	if !stage.jsExportDeltaComputed {
+		stage.jsExportDeltaComputed = true
+		if stage.result != nil {
+			stage.jsExportDelta = jsModuleExportDelta(stage.graphPath, stage.priorNodes, stage.result.Nodes, stage.result.Edges)
+		}
+	}
+	return stage.jsExportDelta
 }
 
 func (stage *incrementalBatchStage) releasePrepared() {
@@ -1308,14 +1326,26 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.relinkImportNodesToModules(nodes)
 	idx.applyLap("relink")
 
-	var bindingCallers, changedModules []string
+	var bindingCallers []string
+	var changedDeltas []jsModuleDelta
 	for _, stage := range stages {
 		bindingCallers = append(bindingCallers, stage.bindingCallers...)
-		if jsModuleSurfaceChanged(stage.graphPath, stage.priorNodes, stage.result.Nodes) {
-			changedModules = append(changedModules, stage.graphPath)
+		if delta := stage.jsModuleExportDelta(); !delta.empty() {
+			changedDeltas = append(changedDeltas, delta)
 		}
 	}
-	bindingCallers = append(bindingCallers, idx.parkModuleDependents(changedModules, markerBatch)...)
+	// A forwarding module reparsed in this mutation has lost its bound
+	// forwarding edges until the catch-up re-resolves it. Keep the evicted
+	// ones so an export delta here, in a later chunk or in a fallback still
+	// reaches the module's dependents.
+	var priorForwarders map[string][]*graph.Edge
+	if deferResolverCatchup {
+		markerBatch.priorJSForwarders = collectPriorJSForwardersFromView(markerBatch.priorJSForwarders, stages, view)
+		priorForwarders = markerBatch.priorJSForwarders
+	} else if len(changedDeltas) > 0 && len(stages) > 1 {
+		priorForwarders = collectPriorJSForwardersFromView(nil, stages, view)
+	}
+	bindingCallers = append(bindingCallers, idx.parkModuleDependents(changedDeltas, priorForwarders, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	sameRepoRenamed := filterSameRepoPaths(idx.repoPrefix, renamedCallers)
 	if !deferResolverCatchup {
@@ -3147,7 +3177,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		idx.deleteRefFactsForFiles(idx.repoPrefix, graphPaths)
 		idx.clearIncrementalContent(graphPaths)
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
-		parked = append(parked, idx.parkModuleDependents(graphPaths, markerBatch)...)
+		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {
 			parked = append(parked, stage.bindingCallers...)
 		}
