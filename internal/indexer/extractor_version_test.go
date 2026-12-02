@@ -282,8 +282,11 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@2"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@3"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("include/widget.H"), merkleSaltFor("plain.c")+"|cpp@3"; got != want {
+			t.Errorf("C/C++ header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
 			t.Errorf("unmapped extension salt = %q, want empty", got)

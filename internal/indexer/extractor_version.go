@@ -45,7 +45,7 @@ var extractorVersions = map[string]int{
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
-	"cpp":        2,                                      // templated and namespace-qualified calls emit call edges
+	"cpp":        3,                                      // recover class and member names after export macros
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
@@ -129,12 +129,18 @@ var extractorSaltExtLang = map[string]string{
 	".env":        "dotenv",
 }
 
-// ExtractorLangForFile returns the extractor-staleness language key for a
+// ExtractorLangForFile returns the primary extractor-staleness language key for a
 // repo-relative path (by file extension), or "" when the extension carries no
 // extractor-version tracking. Used to tell whether a touched file belongs to a
 // language whose extractor is stale.
 func ExtractorLangForFile(rel string) string {
 	return extractorSaltExtLang[strings.ToLower(filepath.Ext(rel))]
+}
+
+// A .h file can select C++ or Objective-C from its contents. Path-only
+// reconciliation includes these versions alongside the default C version.
+var additionalExtractorLangs = map[string][]string{
+	".h": {"cpp", "objc"},
 }
 
 // extractorVersionForLang returns the registered extractor version for a
@@ -151,16 +157,22 @@ func extractorVersionForLang(lang string) int {
 // bumped language additionally carries its extractor version. An unmapped
 // extension remains content-only and therefore has no salt.
 func merkleSaltFor(rel string) string {
-	lang := extractorSaltExtLang[strings.ToLower(filepath.Ext(rel))]
+	ext := strings.ToLower(filepath.Ext(rel))
+	lang := extractorSaltExtLang[ext]
 	if lang == "" {
 		return ""
 	}
-	policySalt := postExtractionPolicySnapshotKey + "@" + strconv.Itoa(postExtractionPolicyVersion)
-	v := extractorVersionForLang(lang)
-	if v <= 1 {
-		return policySalt
+	salt := postExtractionPolicySnapshotKey + "@" + strconv.Itoa(postExtractionPolicyVersion)
+	addVersion := func(lang string) {
+		if v := extractorVersionForLang(lang); v > 1 {
+			salt += "|" + lang + "@" + strconv.Itoa(v)
+		}
 	}
-	return policySalt + "|" + lang + "@" + strconv.Itoa(v)
+	addVersion(lang)
+	for _, other := range additionalExtractorLangs[ext] {
+		addVersion(other)
+	}
+	return salt
 }
 
 // ExtractorVersionStaleLangs reports which languages' extractors have been
@@ -278,8 +290,16 @@ func extractorLangStale(set map[string]struct{}, rel string) bool {
 	if len(set) == 0 {
 		return false
 	}
-	_, ok := set[ExtractorLangForFile(rel)]
-	return ok
+	ext := strings.ToLower(filepath.Ext(rel))
+	if _, ok := set[extractorSaltExtLang[ext]]; ok {
+		return true
+	}
+	for _, lang := range additionalExtractorLangs[ext] {
+		if _, ok := set[lang]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // extractorVersionsSnapshot returns the current per-language extractor versions
