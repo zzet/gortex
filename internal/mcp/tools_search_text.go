@@ -42,12 +42,16 @@ type fileRedaction struct {
 
 // computeFileRedaction compares a file's content with its redaction.
 func (s *Server) computeFileRedaction(language, path string, raw []byte) fileRedaction {
+	source := string(raw)
+	return compareFileRedaction(source, s.redactForRead(language, path, source))
+}
+
+func compareFileRedaction(source, red string) fileRedaction {
 	fr := fileRedaction{ok: true}
-	red := s.redactForRead(language, path, string(raw))
-	if red == string(raw) {
+	if red == source {
 		return fr
 	}
-	before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
+	before, after := strings.Split(source, "\n"), strings.Split(red, "\n")
 	if len(before) != len(after) {
 		fr.all = true
 		return fr
@@ -125,17 +129,26 @@ func (s *Server) redactTextMatches(ctx context.Context, matches []trigram.Match,
 				redacted, text = true, line
 			}
 		}
-		if redacted {
-			masked := strings.ReplaceAll(text, secretredact.Placeholder, "\x00")
-			if regexpMode || text == "" || !literal(masked, query) {
-				dropped++
-				continue
-			}
+		if redacted && !redactedLineSupportsQuery(text, query, regexpMode, literal) {
+			dropped++
+			continue
 		}
 		m.Text = text
 		kept = append(kept, m)
 	}
 	return kept, dropped
+}
+
+func redactedLineSupportsQuery(text, query string, regexpMode bool, literal func(string, string) bool) bool {
+	if regexpMode || text == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(text, secretredact.Placeholder) {
+		if literal(part, query) {
+			return true
+		}
+	}
+	return false
 }
 
 // searchRedactedTextMatches runs search with the requested limit, filters the

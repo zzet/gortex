@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -280,4 +282,75 @@ func TestIndividualFileGrantAutomaticWorktree(t *testing.T) {
 			require.Equal(t, float64(1), got["count"], "%s: %v", call.args["operation"], got)
 		}
 	}
+}
+
+func TestIndividualFileGrantRedactionPolicy(t *testing.T) {
+	for _, paths := range []struct{ alias, target string }{
+		{"note.txt", ".pgpass"},
+		{".pgpass", "note.txt"},
+	} {
+		t.Run(paths.alias, func(t *testing.T) {
+			server, repo := setupTestServer(t)
+			dir := t.TempDir()
+			target, alias := filepath.Join(dir, paths.target), filepath.Join(dir, paths.alias)
+			require.NoError(t, os.WriteFile(target, []byte("demo:1234:sample:reader:FixtureValueOnly\n# public entry\n"), 0600))
+			if err := os.Symlink(target, alias); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			grant, err := config.InspectFileGrant(alias)
+			require.NoError(t, err)
+			configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant})
+			read := callTool(t, server, "read_file", map[string]any{"path": alias})
+			require.False(t, read.IsError)
+			require.NotContains(t, decodeFileOpsResult(t, read)["content"], "FixtureValueOnly")
+			require.Equal(t, alias, decodeFileOpsResult(t, read)["path"])
+			require.True(t, callTool(t, server, "read_file", map[string]any{"path": alias, "physical_evidence": true, "offset": 2, "limit": 1}).IsError)
+			for _, c := range []struct {
+				term  string
+				regex bool
+				count float64
+			}{
+				{"FixtureValueOnly", false, 0}, {"reader", false, 1}, {"reader", true, 0}, {"«redacted»", false, 0}, {"reader|public", true, 1},
+			} {
+				result := callTool(t, server, "search_text", map[string]any{"query": c.term, "regexp": c.regex})
+				require.False(t, result.IsError)
+				body := decodeFileOpsResult(t, result)
+				require.Equal(t, c.count, body["count"], "%s regexp=%v: %v", c.term, c.regex, body)
+				require.NotContains(t, fmt.Sprint(body["matches"]), "FixtureValueOnly")
+			}
+		})
+	}
+	t.Run("both names restrict different fields", func(t *testing.T) {
+		server, repo := setupTestServer(t)
+		dir := t.TempDir()
+		target, alias := filepath.Join(dir, ".pgpass"), filepath.Join(dir, ".htpasswd")
+		require.NoError(t, os.WriteFile(target, []byte("sample:FirstFixture:sample:reader:SecondFixture\n# shared label\n"), 0600))
+		if err := os.Symlink(target, alias); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		grant, err := config.InspectFileGrant(alias)
+		require.NoError(t, err)
+		configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant})
+		res := callTool(t, server, "read_file", map[string]any{"path": alias})
+		require.False(t, res.IsError)
+		content := decodeFileOpsResult(t, res)["content"].(string)
+		require.NotContains(t, content, "FirstFixture")
+		require.NotContains(t, content, "SecondFixture")
+		require.Contains(t, content, "shared label")
+	})
+	t.Run("source evidence", func(t *testing.T) {
+		server, repo := setupTestServer(t)
+		path := filepath.Join(t.TempDir(), "fixture.go")
+		fixture := "ghp_" + strings.Repeat("A", 36)
+		content := "package sample\nconst example = \"" + fixture + "\"\n"
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+		grant, err := config.InspectFileGrant(path)
+		require.NoError(t, err)
+		configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant})
+		read := callTool(t, server, "read_file", map[string]any{"path": path, "physical_evidence": true})
+		require.False(t, read.IsError, toolResultText(read))
+		got := decodeFileOpsResult(t, read)
+		require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(content))), got["content_sha256"])
+		require.NotContains(t, got["content"], fixture)
+	})
 }

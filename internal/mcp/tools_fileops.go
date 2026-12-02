@@ -1885,9 +1885,14 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	sourceHead := content[:min(512, len(content))]
 	allowSecrets := req.GetBool("allow_secrets", false)
 	secretsRedacted := false
-	if granted && !looksBinary(content) {
-		lang := s.detectLanguageForContent(absPath, sourceHead)
-		if red, did := s.maybeRedactConfigLeaf(lang, relPath, allowSecrets, string(content)); did {
+	grantConfigRedacted := false
+	if granted {
+		var red string
+		red, grantConfigRedacted = grant.redact(s, content, allowSecrets)
+		if grantConfigRedacted && physicalEvidenceRequested {
+			return mcp.NewToolResultError("physical_evidence for redacted content requires allow_secrets=true"), nil
+		}
+		if red != string(content) {
 			content = []byte(red)
 			secretsRedacted = true
 		}
@@ -2007,8 +2012,8 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// matters. An overlay buffer carrying secrets the file on disk does not is
 	// now allowed through, which is correct: the digest describes disk, and the
 	// overlay bytes are still redacted in the response.
-	if physicalEvidenceRequested && !allowSecrets {
-		if (granted && secretsRedacted) || s.configLeafWouldRedact(language, relPath, string(diskContent)) {
+	if !granted && physicalEvidenceRequested && !allowSecrets {
+		if s.configLeafWouldRedact(language, relPath, string(diskContent)) {
 			return mcp.NewToolResultError("physical_evidence for redacted content requires allow_secrets=true"), nil
 		}
 	}
@@ -2129,7 +2134,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 	if secretsRedacted {
 		detail := "secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"
-		if !isConfigLeafContent(language, relPath, string(diskContent)) {
+		if !grantConfigRedacted && !isConfigLeafContent(language, relPath, string(diskContent)) {
 			detail = "credential-shaped values (private keys, provider tokens) in this file were withheld; pass allow_secrets:true to read them"
 		}
 		omissions = append(omissions, omission("secrets_withheld", detail))

@@ -75,7 +75,6 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 // Shared by the automatic source lane and canonical pending-file merge. Keep
 // the byte decoder, binary guard, redaction and line semantics identical.
 func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer, abs, path string, raw []byte, query string, expression *regexp.Regexp, limit int) ([]enrichedTextMatch, error) {
-	matches := make([]enrichedTextMatch, 0)
 	if len(raw) == 0 || len(raw) > 64<<20 {
 		return nil, nil
 	}
@@ -85,6 +84,14 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 	}
 	lang := s.detectLanguageForContent(abs, source[:min(512, len(source))])
 	content, _ := s.maybeRedactConfigLeaf(lang, path, false, string(source))
+	return scanSourceLines(ctx, path, content, fileRedaction{}, query, expression, limit)
+}
+
+func scanSourceLines(ctx context.Context, path, content string, redaction fileRedaction, query string, expression *regexp.Regexp, limit int) ([]enrichedTextMatch, error) {
+	matches := make([]enrichedTextMatch, 0)
+	if redaction.all {
+		return matches, nil
+	}
 	lines := strings.Split(content, "\n")
 	if strings.HasSuffix(content, "\n") {
 		lines = lines[:len(lines)-1]
@@ -96,9 +103,14 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 			}
 		}
 		text = strings.TrimSuffix(text, "\r")
-		found := strings.Contains(text, query)
-		if expression != nil {
+		var found bool
+		if red, ok := redaction.lines[line+1]; ok {
+			text = red
+			found = redactedLineSupportsQuery(text, query, expression != nil, strings.Contains)
+		} else if expression != nil {
 			found = expression.MatchString(text)
+		} else {
+			found = strings.Contains(text, query)
 		}
 		if found {
 			matches = append(matches, enrichedTextMatch{Path: path, Line: line + 1, Text: text})

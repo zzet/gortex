@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/search/trigram"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 type scopedFileGrant struct {
@@ -138,6 +141,47 @@ func (g scopedFileGrant) read(maxBytes int64) ([]byte, physicalReadEvidence, err
 	return raw, evidence, nil
 }
 
+func (g scopedFileGrant) redact(s *Server, source []byte, allowSecrets bool) (string, bool) {
+	body := string(source)
+	if allowSecrets {
+		return body, false
+	}
+	head := source[:min(512, len(source))]
+	apply := func(path string) (string, bool) {
+		language := s.detectLanguageForContent(path, head)
+		red, changed := s.maybeRedactConfigLeaf(language, path, false, body)
+		return red, changed && isConfigLeafContent(language, path, body)
+	}
+	original, originalConfig := apply(g.Path)
+	if g.Target == g.Path {
+		return original, originalConfig
+	}
+	target, targetConfig := apply(g.Target)
+	gateDigest := originalConfig || targetConfig
+	switch {
+	case original == body:
+		return target, gateDigest
+	case target == body || target == original:
+		return original, gateDigest
+	}
+	// Both names require masking: withhold a whole line when the rules change different parts of it.
+	rawLines := strings.Split(body, "\n")
+	originalLines := strings.Split(original, "\n")
+	targetLines := strings.Split(target, "\n")
+	if len(originalLines) != len(rawLines) || len(targetLines) != len(rawLines) {
+		return secretredact.Placeholder, gateDigest
+	}
+	for i := range rawLines {
+		switch {
+		case originalLines[i] == rawLines[i]:
+			originalLines[i] = targetLines[i]
+		case targetLines[i] != rawLines[i] && originalLines[i] != targetLines[i]:
+			originalLines[i] = secretredact.Placeholder
+		}
+	}
+	return strings.Join(originalLines, "\n"), gateDigest
+}
+
 // Keep grant nodes out of the index so revocation takes effect on reload.
 func (s *Server) grantFileNodes(ctx context.Context, req mcp.CallToolRequest, scope ResolvedScope, indexed iter.Seq[*graph.Node]) iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {
@@ -181,7 +225,13 @@ func (s *Server) grantTextMatches(ctx context.Context, req mcp.CallToolRequest, 
 		}
 		scanned++
 		raw, _ = decodedSourceForRead(raw)
-		rows, err := s.scanSourceSearchText(ctx, grant.idx, grant.Path, grant.node.FilePath, raw, query, expression, limit-len(matches))
+		source := grant.idx.DecodeSourceSearchText(grant.Path, raw)
+		if len(source) == 0 || len(source) > 64<<20 || trigram.IsBinary(source) {
+			continue
+		}
+		red, _ := grant.redact(s, source, false)
+		body := string(source)
+		rows, err := scanSourceLines(ctx, grant.node.FilePath, body, compareFileRedaction(body, red), query, expression, limit-len(matches))
 		if err != nil {
 			return nil, scanned, err
 		}
