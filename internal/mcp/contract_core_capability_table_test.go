@@ -114,6 +114,9 @@ type (
 	capFileNodesContext interface {
 		GetFileNodesContext(context.Context, string) []*graph.Node
 	}
+	capFilePayloadAbsentContext interface {
+		FilePayloadAbsentContext(context.Context, string, string) (bool, error)
+	}
 	capNodesByIDs interface {
 		GetNodesByIDs([]string) map[string]*graph.Node
 	}
@@ -245,6 +248,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"FileMetaReader", capOf[graph.FileMetaReader], capDropped, capReasonBackend},
 		{"FileMetaPathReader", capOf[graph.FileMetaPathReader], capDropped, "projection retirement reads durable content evidence on the backend, never a request reader"},
 		{"local:FileMetasByPaths+GetFileNodes", capOf[projectionStore], capDropped, capReasonBackend},
+		{"local:FilePayloadAbsentContext", capOf[capFilePayloadAbsentContext], capDropped, capReasonBackend + " (canonical deletion proof reads the physical backend's file and node rows)"},
 		{"ConstantValueProjectionReader", capOf[graph.ConstantValueProjectionReader], capDropped, "selected retirement reads checked metadata through the same leased handoff; never forwarded through contract-core request readers"},
 		{"RepoIndexStateReader", capOf[graph.RepoIndexStateReader], capDropped, capReasonBackend},
 		{"StructuralIntegrityAuditor", capOf[graph.StructuralIntegrityAuditor], capDropped, capReasonBackend},
