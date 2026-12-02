@@ -1,6 +1,7 @@
 package gitstate
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -27,6 +28,37 @@ func TestConfigCoreBare(t *testing.T) {
 				t.Fatalf("configCoreBare(%q) = %v, want %v", tc.config, got, tc.want)
 			}
 		})
+	}
+}
+
+// With extensions.worktreeConfig, git keeps core.bare in the main worktree's
+// config.worktree, which for the common directory is the bare repository's
+// own setting; it is read after the common config and wins.
+func TestIsBareGitDirReadsConfigWorktree(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, worktree string
+		want                   bool
+	}{
+		{"moved to config.worktree", "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n", "[core]\n\tbare = true\n", true},
+		{"worktree file overrides common", "[core]\n\tbare = true\n[extensions]\n\tworktreeConfig = true\n", "[core]\n\tbare = false\n", false},
+		{"ignored without the extension", "[core]\n\tbare = false\n", "[core]\n\tbare = true\n", false},
+		{"extension on, worktree file silent", "[core]\n\tbare = true\n[extensions]\n\tworktreeconfig\n", "[user]\n\tname = x\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeGitConfigForTest(t, filepath.Join(dir, "config"), tc.config)
+			writeGitConfigForTest(t, filepath.Join(dir, "config.worktree"), tc.worktree)
+			if got := IsBareGitDir(dir); got != tc.want {
+				t.Fatalf("IsBareGitDir = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func writeGitConfigForTest(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

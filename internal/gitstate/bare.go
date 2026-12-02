@@ -12,44 +12,68 @@ import (
 // few hundred bytes; anything far larger is not one worth parsing here.
 const maxGitConfigBytes = 1 << 20
 
-// IsBareGitDir reports whether gitDir is a bare repository: its own `config`
-// sets core.bare to true. It runs no git subprocess, so it is cheap enough
-// for path classification on hot paths.
+// IsBareGitDir reports whether gitDir is a bare repository: core.bare is true
+// in its own `config`, or — when extensions.worktreeConfig is enabled — in its
+// `config.worktree`. It runs no git subprocess, so it is cheap enough for path
+// classification on hot paths.
 //
 // The layout it exists for is a bare clone named `.git` with its worktrees
 // beside it (`git clone --bare <url> repo/.git`, then `git worktree add
 // repo/main`). There the shared git directory is called `.git` like a normal
 // checkout's, and only core.bare says that `repo/` is nobody's working copy.
 //
-// Only the repository's own config file is read: include directives and the
-// per-worktree config.worktree are not followed. A linked worktree of a bare
-// repository may set core.bare=false in its config.worktree; that describes
-// the worktree, not the repository, so the common config is the right
-// authority. An unreadable or missing config reports false.
+// With extensions.worktreeConfig, git moves core.bare out of the common
+// config into the main worktree's `config.worktree` — which, for the common
+// directory itself, is the bare repository's own setting (`git sparse-checkout`
+// run in a worktree of a bare repository does this). The worktree file is read
+// after the common one, so its value wins, as in git. Include directives and a
+// linked worktree's own `worktrees/<name>/config.worktree` are not followed:
+// those describe a worktree, not the repository. An unreadable or missing
+// config reports false.
 func IsBareGitDir(gitDir string) bool {
 	if gitDir == "" {
 		return false
 	}
-	path := filepath.Join(gitDir, "config")
+	common, ok := readGitConfig(filepath.Join(gitDir, "config"))
+	if !ok {
+		return false
+	}
+	bare, _ := configBool(common, "core", "bare")
+	if worktreeConfig, _ := configBool(common, "extensions", "worktreeconfig"); worktreeConfig {
+		if own, ok := readGitConfig(filepath.Join(gitDir, "config.worktree")); ok {
+			if value, set := configBool(own, "core", "bare"); set {
+				bare = value
+			}
+		}
+	}
+	return bare
+}
+
+func readGitConfig(path string) ([]byte, bool) {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGitConfigBytes {
-		return false
+		return nil, false
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return nil, false
 	}
-	return configCoreBare(data)
+	return data, true
 }
 
-// configCoreBare extracts core.bare from git config text. It understands the
-// subset git writes for this key: `[core]` sections (case-insensitive, any
-// subsection disqualifies), `bare = <bool>` (case-insensitive key, optional
-// spaces, trailing comments), and a bare `bare` line meaning true. The last
-// assignment wins, as in git.
+// configCoreBare extracts core.bare from git config text (false when unset).
 func configCoreBare(data []byte) bool {
-	bare := false
-	inCore := false
+	bare, _ := configBool(data, "core", "bare")
+	return bare
+}
+
+// configBool extracts a boolean key from git config text. It understands the
+// subset git writes for simple keys: `[section]` headers (case-insensitive;
+// any subsection disqualifies), `key = <bool>` (case-insensitive key,
+// optional spaces, trailing comments), and a bare `key` line meaning true.
+// The last assignment wins, as in git; set reports whether any was seen.
+func configBool(data []byte, section, key string) (value, set bool) {
+	inSection := false
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 4096), maxGitConfigBytes)
 	for sc.Scan() {
@@ -60,39 +84,36 @@ func configCoreBare(data []byte) bool {
 		if line[0] == '[' {
 			end := strings.IndexByte(line, ']')
 			if end < 0 {
-				inCore = false
+				inSection = false
 				continue
 			}
-			section := strings.TrimSpace(line[1:end])
-			inCore = strings.EqualFold(section, "core")
+			inSection = strings.EqualFold(strings.TrimSpace(line[1:end]), section)
 			// A key may follow the header on the same line: `[core] bare = true`.
 			line = strings.TrimSpace(line[end+1:])
 			if line == "" {
 				continue
 			}
 		}
-		if !inCore {
+		if !inSection {
 			continue
 		}
-		key, value, hasValue := strings.Cut(line, "=")
-		key = strings.TrimSpace(key)
-		if !strings.EqualFold(key, "bare") {
+		name, raw, hasValue := strings.Cut(line, "=")
+		if !strings.EqualFold(strings.TrimSpace(name), key) {
 			continue
 		}
 		if !hasValue {
-			bare = true
+			value, set = true, true
 			continue
 		}
-		value = strings.TrimSpace(stripConfigComment(value))
-		value = strings.Trim(value, `"`)
-		switch strings.ToLower(value) {
+		raw = strings.Trim(strings.TrimSpace(stripConfigComment(raw)), `"`)
+		switch strings.ToLower(raw) {
 		case "true", "yes", "on", "1":
-			bare = true
+			value, set = true, true
 		case "false", "no", "off", "0", "":
-			bare = false
+			value, set = false, true
 		}
 	}
-	return bare
+	return value, set
 }
 
 // stripConfigComment drops an unquoted trailing `#` or `;` comment.
