@@ -17,11 +17,12 @@ const (
 )
 
 type pointTimerWork struct {
-	path        string
-	kind        ChangeKind
-	generation  uint64
-	retry       int
-	observation *canonicalPointTimer
+	path               string
+	kind               ChangeKind
+	generation         uint64
+	retry              int
+	observation        *canonicalPointTimer
+	observeParkedPoint bool
 }
 
 type readyToolPoint struct {
@@ -87,6 +88,7 @@ func (w *Watcher) runPointTimer(work pointTimerWork) {
 	}
 	if tool && (owned || released != nil) {
 		observation := work.observation
+		work.observeParkedPoint = observation != nil && !observation.successor
 		work.observation = nil // a shared executor cannot inherit a point callback's timing
 		w.readyToolPoints.add(work)
 		if released != nil {
@@ -150,7 +152,13 @@ func (w *Watcher) drainReadyToolPoints(ready []pointTimerWork, deadline time.Tim
 				w.schedulePointMutationRetry(work.path, work.kind, work.generation, work.retry+1)
 			}
 		case len(ready) == 1:
-			w.runPointTimerWork(ready[0], deadline)
+			work := ready[0]
+			if work.observeParkedPoint {
+				// The drain is executing a real point attempt. Only its new
+				// dispatch is observed; the original background timing remains unavailable.
+				work.observation = &canonicalPointTimer{entered: time.Now()}
+			}
+			w.runPointTimerWork(work, deadline)
 		default:
 			w.runToolPointBatch(ready, deadline)
 		}
@@ -167,8 +175,8 @@ func (w *Watcher) runPointTimerWork(work pointTimerWork, deadline time.Time) {
 		return
 	}
 	if publication != nil {
-		// Completion and cohort release already ran. This reports the original
-		// callback without changing the boundary at which its ticket settles.
+		// Completion and cohort release already ran. This reports the physical
+		// attempt without changing the boundary at which its ticket settles.
 		finished := time.Now()
 		publication.finishPhysicalAttempt(observation.entered, finished, work.retry, w.logger)
 		if observation.background != nil {
