@@ -341,13 +341,10 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		HooksDisabled:          in.install.HooksDisabled,
 		HooksDisabledRemedy:    in.hooksDisabledRemedy,
 		DuplicateHookEvents:    duplicateEvents,
-		// ConfigPath is the file the adapter's installer rewrites, so it is
-		// the one a duplicate must NOT be cleaned out of.
-		DuplicateHookSources: duplicateFiles,
-		ManagedHookFile:      in.install.ConfigPath,
-		InstructionsPath:     in.install.InstructionsPath,
-		InstructionsWired:    in.install.InstructionsWired,
-		InstructionsShadowed: in.install.ShadowedBy,
+		DuplicateHookSources:   duplicateFiles,
+		InstructionsPath:       in.install.InstructionsPath,
+		InstructionsWired:      in.install.InstructionsWired,
+		InstructionsShadowed:   in.install.ShadowedBy,
 	}, activity, in.adoption, now)
 	if doctorRedact {
 		out.Adoption = redactAdoption(out.Adoption)

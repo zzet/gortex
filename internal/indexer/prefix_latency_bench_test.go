@@ -31,7 +31,7 @@ func prefixLatencyFixture(b *testing.B, count int) (*store_sqlite.Store, *config
 		require.NoError(b, os.WriteFile(filepath.Join(root, ".gortex.yaml"), []byte("workspace: bench\nexclude:\n  - ignored/**\n"), 0o644))
 		entries[i] = config.RepoEntry{Path: root}
 	}
-	cm.Global().Repos = entries
+	cm.Global().ReplaceRepos(entries)
 	require.NoError(b, cm.Global().Save())
 	store, err := store_sqlite.Open(filepath.Join(dir, "graph.sqlite"))
 	require.NoError(b, err)

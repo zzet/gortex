@@ -52,7 +52,7 @@ func TestWarmupOrphanPurgeRetainsCancellationAtAdmission(t *testing.T) {
 	require.NotNil(t, store.GetNode(id))
 	cm, err := config.NewConfigManager(filepath.Join(root, "config.yaml"))
 	require.NoError(t, err)
-	cm.Global().Repos = nil
+	cm.Global().ReplaceRepos(nil)
 	registry := parser.NewRegistry()
 	mi := indexer.NewMultiIndexer(store, registry, nil, cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })

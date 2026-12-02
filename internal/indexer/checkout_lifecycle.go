@@ -22,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/excludes"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -1720,7 +1721,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 	}
 
 	wanted := map[string]bool{}
-	configured := l.cfgMgr.Global().Repos
+	configured := l.cfgMgr.Global().ReposSnapshot()
 	for i, entry := range configured {
 		// A configured bare repository root is tracked as its HEAD worktree
 		// under the bare entry's prefix — the same mapping warmup and
@@ -2149,7 +2150,7 @@ func (l *CheckoutLifecycle) knownFamilies(ctx context.Context) []familyProbe {
 	if l.cfgMgr == nil {
 		return out
 	}
-	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 		abs, err := filepath.Abs(entry.Path)
 		if err != nil {
 			abs = entry.Path
@@ -2473,6 +2474,7 @@ func (l *CheckoutLifecycle) finishCheckoutActivation(checkoutID string) {
 // pass through it would only re-derive the same dormant verdict.
 func (l *CheckoutLifecycle) activateCheckout(ctx context.Context, checkoutID string) {
 	defer l.finishCheckoutActivation(checkoutID)
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
 	if l.startCheckoutCoordinator(ctx, checkoutID) {
 		l.prioritizeCheckout(checkoutID)
 	}
@@ -2637,6 +2639,9 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 	}
 	l.stopAwaitingPrimary(primaryGraphID, checkout.CheckoutID)
 	l.clearCoordinatorStartFailure(checkout.CheckoutID)
+	if gitcmd.ClassFromContext(ctx) == gitcmd.Interactive {
+		coordinator.selectionGitDemand.Store(true)
+	}
 	coordinator.Signal("checkout registered")
 }
 
@@ -4342,7 +4347,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	}
 	configuredRepos := 0
 	if l.cfgMgr != nil {
-		configuredRepos = len(l.cfgMgr.Global().Repos)
+		configuredRepos = len(l.cfgMgr.Global().ReposSnapshot())
 	}
 	seedStarted := time.Now()
 	logger.Info("checkout lifecycle seed started",
@@ -4437,7 +4442,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	var recordErrs []error
 	seeded := map[string]string{}
 	if l.cfgMgr != nil {
-		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 			abs, err := filepath.Abs(entry.Path)
 			if err != nil {
 				abs = entry.Path

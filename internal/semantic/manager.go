@@ -13,6 +13,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -103,6 +104,8 @@ type Manager struct {
 	// cache). EnrichAll asks it for providers via ProviderForSpec
 	// instead of holding hard references that would defeat reaping.
 	lspRouter LSPRouter
+	// Indexed repositories can revisit EnrichAll after every watch cycle.
+	eagerLSPSkipLogged config.WarnOnce
 
 	// checkouts admits the per-(language, checkout root) language-server
 	// workspaces EnrichCheckout runs through, against one global cap. It is
@@ -393,7 +396,11 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 	// gate — providers fall through to their own per-pass gate as before.
 	// nodeCounts (enrichable nodes per repo) feeds the size-scaled per-repo
 	// deadline — see enrichRepoTimeout.
-	present, nodeCounts, langCounts := m.repoLanguages(g, roots)
+	var repoLanguages map[string]map[string]bool
+	if !m.config.EagerLSP && m.lspRouter != nil && opts.CheckoutScope == nil && !opts.CommittedTreeOnly {
+		repoLanguages = make(map[string]map[string]bool, len(roots))
+	}
+	present, nodeCounts, langCounts := m.repoLanguages(g, roots, repoLanguages)
 	if floor := opts.MinLanguageNodes; floor > 0 {
 		below := make(map[string]int)
 		for lang, count := range langCounts {
@@ -437,6 +444,9 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 		m.logger.Info("semantic enrichment: repo languages present",
 			zap.Strings("languages", langs),
 		)
+	}
+	if len(repoLanguages) > 0 {
+		m.logEagerLSPSkips(roots, repoLanguages, present, langProviders)
 	}
 
 	var results []*EnrichResult
@@ -607,7 +617,7 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 // filters), which sizes the per-repo enrichment deadline — see
 // enrichRepoTimeout. The third counts them per language across all repos — the
 // composition signal EnrichAll orders providers by (primary language first).
-func (m *Manager) repoLanguages(g graph.Store, roots map[string]string) (map[string]bool, map[string]int, map[string]int) {
+func (m *Manager) repoLanguages(g graph.Store, roots map[string]string, perRepo map[string]map[string]bool) (map[string]bool, map[string]int, map[string]int) {
 	present := make(map[string]bool)
 	counts := make(map[string]int, len(roots))
 	// langCounts is the enrichable-node count per language across all repos —
@@ -640,10 +650,49 @@ func (m *Manager) repoLanguages(g graph.Store, roots map[string]string) (map[str
 			continue
 		}
 		present[row.Language] = true
+		if perRepo != nil {
+			if perRepo[row.RepoPrefix] == nil {
+				perRepo[row.RepoPrefix] = make(map[string]bool)
+			}
+			perRepo[row.RepoPrefix][row.Language] = true
+		}
 		counts[row.RepoPrefix] += row.Count
 		langCounts[row.Language] += row.Count
 	}
 	return present, counts, langCounts
+}
+
+// logEagerLSPSkips uses router metadata and the filtered census. A configured
+// binary that is missing or covers no eligible language cannot make this log
+// fire, and checking for a match does not spawn a language server.
+func (m *Manager) logEagerLSPSkips(roots map[string]string, perRepo map[string]map[string]bool, present map[string]bool, langProviders map[string]Provider) {
+	lspLanguages := make(map[string]bool)
+	for _, spec := range m.lspRouter.EnabledSpecNames() {
+		if !m.lspRouter.SpecAvailable(spec) {
+			continue
+		}
+		for _, lang := range m.lspRouter.SpecLanguages(spec) {
+			if present[lang] && langProviders[lang] == nil {
+				lspLanguages[lang] = true
+			}
+		}
+	}
+	for repo, repoLanguages := range perRepo {
+		var languages []string
+		for lang := range repoLanguages {
+			if lspLanguages[lang] {
+				languages = append(languages, lang)
+			}
+		}
+		if len(languages) == 0 || !m.eagerLSPSkipLogged.First(roots[repo]) {
+			continue
+		}
+		sort.Strings(languages)
+		m.logger.Info("semantic enrichment: eager LSP batch disabled",
+			zap.String("repo", repo),
+			zap.Strings("languages", languages),
+			zap.String("hint", "set semantic.eager_lsp: true in the daemon config or start it with GORTEX_LSP_EAGER=1"))
+	}
 }
 
 // anyLangPresent reports whether any of langs is in the present set.

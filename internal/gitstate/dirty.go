@@ -441,7 +441,7 @@ func WithUrgentSample(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, urgentSampleKey{}, true)
+	return context.WithValue(gitcmd.WithClass(ctx, gitcmd.Interactive), urgentSampleKey{}, true)
 }
 
 func urgentSample(ctx context.Context) bool {

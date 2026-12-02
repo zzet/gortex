@@ -30,7 +30,7 @@ func TestConfiguredStaleCatalogOwnerRebindsWhenUnconfigured(t *testing.T) {
 			oldGraph, found, err := f.catalog.GetDedicatedGraph(t.Context(), GraphIDFor("src"))
 			require.NoError(t, err)
 			require.True(t, found)
-			f.cm.Global().Repos = []config.RepoEntry{entry}
+			f.cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 			require.NoError(t, f.cm.Global().Save())
 			f.restart()
 			if scenario == "online-track" {
@@ -73,7 +73,7 @@ func TestSeedLegacyPrefixCollisionKeepsConfiguredOwner(t *testing.T) {
 	_, published, err := f.catalog.DedicatedBasePublication(t.Context(), binding.GraphID)
 	require.NoError(t, err)
 	require.False(t, published)
-	f.cm.Global().Repos = []config.RepoEntry{{Path: owner, Name: "src"}, {Path: loser, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: owner, Name: "src"}, {Path: loser, Name: "src"}})
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
 	require.NoError(t, f.lc.Seed(t.Context()))
@@ -120,7 +120,7 @@ func TestDedicatedBindingKeepsConfiguredOrLiveOwner(t *testing.T) {
 			if scenario == "configured-renamed" {
 				entries = append(entries, config.RepoEntry{Path: old, Name: "src-old"})
 			}
-			f.cm.Global().Repos = entries
+			f.cm.Global().ReplaceRepos(entries)
 			require.NoError(t, f.cm.Global().Save())
 			if scenario == "published" {
 				guardConfiguredOwner(t, f, "src")
@@ -160,7 +160,7 @@ func TestConfiguredRenamedOwnerRebindsAcrossRestarts(t *testing.T) {
 			if order == "replacement-first" {
 				entries[0], entries[1] = entries[1], entries[0]
 			}
-			f.cm.Global().Repos = entries
+			f.cm.Global().ReplaceRepos(entries)
 			require.NoError(t, f.cm.Global().Save())
 			for restart := 0; restart < 2; restart++ {
 				f.restart()
@@ -193,7 +193,7 @@ func TestDedicatedBindingReleasesOwnerLiveUnderAnotherPrefix(t *testing.T) {
 	old, replacement := f.gitRepo("old"), f.gitRepo("replacement")
 	_, err := f.lc.recordCheckout(t.Context(), "src", old, TrackSourceConfig, true)
 	require.NoError(t, err)
-	f.cm.Global().Repos = []config.RepoEntry{{Path: old, Name: "src-old"}, {Path: replacement, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: old, Name: "src-old"}, {Path: replacement, Name: "src"}})
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
 	_, err = f.mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: old, Name: "src-old"})
@@ -213,7 +213,7 @@ func TestDedicatedBindingRenameKeepsPublishedOwner(t *testing.T) {
 	require.NoError(t, err)
 	before := f.familyOf("src")
 	guardConfiguredOwner(t, f, "src")
-	f.cm.Global().Repos = []config.RepoEntry{{Path: old, Name: "src-old"}, {Path: replacement, Name: "src"}}
+	f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: old, Name: "src-old"}, {Path: replacement, Name: "src"}})
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
 	_, err = f.lc.recordCheckout(t.Context(), "src-old", old, TrackSourceConfig, true)

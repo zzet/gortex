@@ -30,7 +30,7 @@ func TestGoModuleWarmSeedKeepsScansOffFirstSave(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.org/library\n")
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: root}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: root}})
 	g.AddNode(&graph.Node{ID: "b/lib.go::Hello", Name: "Hello", Kind: graph.KindFunction, RepoPrefix: "b", FilePath: "b/lib.go", Language: "go"})
 	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })

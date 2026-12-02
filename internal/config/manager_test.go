@@ -18,6 +18,31 @@ import (
 
 // --- Unit Tests ---
 
+func TestLoadWorkspaceConfig_WarnsOnceForDaemonSemanticKeys(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	cm, err := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, err)
+	cm.SetLogger(zap.New(core))
+	root := t.TempDir()
+	path := filepath.Join(root, ".gortex.yaml")
+	data := []byte("semantic:\n  eager_lsp: false\n  providers: []\n")
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	cm.LoadWorkspaceConfig("repo", root)
+	cm.LoadWorkspaceConfig("repo", root)
+	filterRoot := t.TempDir()
+	filters := []byte("semantic:\n  skip_search:\n    - language: cpp\n      kinds: [function]\n")
+	require.NoError(t, os.WriteFile(filepath.Join(filterRoot, ".gortex.yaml"), filters, 0600))
+	cm.LoadWorkspaceConfig("filters", filterRoot)
+
+	warnings := logs.FilterMessage("workspace semantic batch settings do not configure the daemon").All()
+	require.Len(t, warnings, 1)
+	assert.Equal(t, []interface{}{"semantic.eager_lsp", "semantic.providers"}, warnings[0].ContextMap()["keys"])
+	assert.True(t, ShouldSkipSearch(cm.GetRepoConfig("filters").Index.SkipSearch, "cpp", "function"))
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, data, saved)
+}
+
 func TestNewConfigManager_MissingGlobalConfig(t *testing.T) {
 	// A non-existent global config path should not error (returns empty config).
 	cm, err := NewConfigManager("/tmp/nonexistent-gortex-test-cm/config.yaml")
