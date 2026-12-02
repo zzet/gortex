@@ -797,6 +797,9 @@ func (c *CheckoutCoordinator) admitSourceMutation() bool {
 		c.sourceMutationsDrained = make(chan struct{})
 	}
 	c.sourceMutations++
+	if c.queuedMutationYield != nil {
+		c.queuedMutationYield()
+	}
 	return true
 }
 
