@@ -237,6 +237,9 @@ func (r *editProbeRuntime) doNativeWrite(ctx context.Context, step editProbeStep
 	}
 	s.mu.Lock()
 	s.record.NativeWrite = native
+	if written == nil && native.EndNS != nil && s.nativeDeleteWritten != nil {
+		close(s.nativeDeleteWritten)
+	}
 	s.record.Receipt, s.record.MutationID = "", ""
 	s.record.Ack = unavailable("ms", "native write has no MCP acknowledgement")
 	s.record.Accounting = editProbeAccounting{State: "not_applicable_native_write"}

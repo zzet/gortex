@@ -307,8 +307,9 @@ type editProbeState struct {
 	pairedContext                                     context.Context // shared per-edit probes; cleared after joined completion
 	probes                                            sync.WaitGroup
 	started, acknowledged, firstProbeWrite, editWrite time.Time
-	dependencyMet                                     time.Time // a dependency-gated native write may proceed
-	pending                                           bool      // counted in the runtime's pending edits
+	dependencyMet                                     time.Time     // a dependency-gated native write may proceed
+	nativeDeleteWritten                               chan struct{} // closed after a successful scoped native delete
+	pending                                           bool          // counted in the runtime's pending edits
 	absenceBefore                                     map[string]bool
 	ackReady                                          chan struct{} // closed once a dependent may check this edit: its own ACK is known, or it ended
 	ackOnce                                           sync.Once
@@ -1016,6 +1017,8 @@ func (r *editProbeRuntime) observeProbeRow(s *editProbeState, oracle editProbeOr
 	}
 	if correct {
 		switch {
+		case s.nativeDeleteWritten != nil && !s.nativeDeleteProbeCanScore(sent, r.origin):
+			// A budgeted native delete can only score a call sent after its write.
 		case s.step.Deleted && s.step.After != nil && (s.dependencyMet.IsZero() || sent.Before(s.dependencyMet)):
 			// A native delete probes from its own activation but is sent only
 			// once its create completed; until then an absence answer says
@@ -1117,6 +1120,7 @@ func (r *editProbeRuntime) probe(probeCtx context.Context, cancel context.Cancel
 	corpus.EditOutput = r.stepProbeMode(s.step)
 	oracles := editProbeOracles(corpus, s.step)
 	oracleBudget := 0
+	var deleteWritten chan struct{}
 	if len(oracles) != 0 && !r.plan.GateModes && corpus.EditOutput == "toon" && (s.step.Deleted || corpus.EditKind == "change_signature") {
 		// Share half the edit spool among the background oracles, leaving
 		// headroom for in-flight answers, the ACK, readbacks and receipts.
@@ -1124,60 +1128,115 @@ func (r *editProbeRuntime) probe(probeCtx context.Context, cancel context.Cancel
 		s.sinkMu.Lock()
 		s.rawOracleBytes = make(map[string]int, len(oracles))
 		s.sinkMu.Unlock()
+		if s.step.Sender == "delete_file" && s.step.AfterEvent == "first_correct" {
+			deleteWritten = make(chan struct{})
+			s.mu.Lock()
+			s.nativeDeleteWritten = deleteWritten
+			s.mu.Unlock()
+		}
 	}
 	for index, oracle := range oracles {
 		if r.plan.GateModes && r.stepProbeMode(s.step) != "compact" && !isEditConsumer(oracle.name) {
 			oracle.call.Arguments = copyJSON(oracle.call.Arguments)
 			oracle.call.Arguments["require_fresh"] = true
 		}
+		budget := oracleBudget
+		if isEditConsumer(oracle.name) {
+			budget = 0
+		}
 		s.probes.Go(func() {
-			ticker := time.NewTicker(editProbePeriod)
-			defer ticker.Stop()
-			if r.repeatFoldable(s, oracle) {
-				defer func() { _ = s.flushRepeat("oracle:" + oracle.name) }() // A failed write is the spool's own error.
-			}
-			for probeCtx.Err() == nil {
-				if r.probeOnce(probeCtx, s, oracle, 10+index) != nil {
-					cancel()
-					return
-				}
-				if oracleBudget > 0 && !isEditConsumer(oracle.name) {
-					stop, err := s.stopAtOracleBudget(oracle.name, oracleBudget)
-					if err != nil {
-						cancel()
-					}
-					if stop {
-						return
-					}
-				}
-				select {
-				case <-probeCtx.Done():
-					return
-				case <-ticker.C:
-				}
+			if r.pollOracle(probeCtx, s, oracle, 10+index, budget, deleteWritten) != nil {
+				cancel()
 			}
 		})
 	}
+}
+
+func (r *editProbeRuntime) pollOracle(ctx context.Context, s *editProbeState, oracle editProbeOracle, stream, budget int, deleteWritten <-chan struct{}) error {
+	ticker := time.NewTicker(editProbePeriod)
+	defer ticker.Stop()
+	if r.repeatFoldable(s, oracle) {
+		defer func() { _ = s.flushRepeat("oracle:" + oracle.name) }() // A failed write is the spool's own error.
+	}
+
+	phase := ""
+	if deleteWritten != nil {
+		phase = "pre_write"
+	}
+	preLimit, postBaseline := budget/2, 0
+	for ctx.Err() == nil {
+		if phase == "pre_write" {
+			select {
+			case <-deleteWritten:
+				// Charge the entire previous poll to its starting phase.
+				postBaseline = s.oracleEvidenceBytes(oracle.name)
+				budget -= preLimit
+				phase = "post_write"
+			default:
+			}
+		}
+		if err := r.probeOnce(ctx, s, oracle, stream); err != nil {
+			return err
+		}
+		if budget > 0 {
+			used := s.oracleEvidenceBytes(oracle.name) - postBaseline
+			if phase == "pre_write" && used >= preLimit {
+				if err := s.emit(map[string]any{"event": "oracle_budget_paused", "oracle": oracle.name, "phase": phase, "accepted_bytes": used, "limit_bytes": preLimit}); err != nil {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-deleteWritten:
+					ticker.Reset(editProbePeriod)
+					continue
+				}
+			}
+			if phase != "pre_write" && used >= budget {
+				return s.stopAtOracleBudget(oracle.name, phase, used, budget)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
+// The caller holds s.mu and has enabled phased native delete polling.
+func (s *editProbeState) nativeDeleteProbeCanScore(sent, origin time.Time) bool {
+	select {
+	case <-s.nativeDeleteWritten:
+		return sent.Sub(origin).Nanoseconds() >= *s.record.NativeWrite.EndNS
+	default:
+		return false
+	}
+}
+
+func (s *editProbeState) oracleEvidenceBytes(oracle string) int {
+	s.sinkMu.Lock()
+	defer s.sinkMu.Unlock()
+	return s.rawOracleBytes[oracle]
 }
 
 const editProbeOracleBudgetReason = "background oracle evidence budget reached"
 
 // Stop only between polls so every completed observation stays in the spool.
 // A single oversized reply is still subject to the normal hard edit cap.
-func (s *editProbeState) stopAtOracleBudget(oracle string, budget int) (bool, error) {
-	s.sinkMu.Lock()
-	used := s.rawOracleBytes[oracle]
-	s.sinkMu.Unlock()
-	if used < budget {
-		return false, nil
+func (s *editProbeState) stopAtOracleBudget(oracle, phase string, used, budget int) error {
+	row := map[string]any{"event": "oracle_budget_reached", "oracle": oracle, "accepted_bytes": used, "limit_bytes": budget}
+	if phase != "" {
+		row["phase"] = phase
 	}
-	err := s.emit(map[string]any{"event": "oracle_budget_reached", "oracle": oracle, "accepted_bytes": used, "limit_bytes": budget})
+	err := s.emit(row)
 	s.mu.Lock()
 	if s.record.FirstCorrect[oracle].Value == nil {
 		s.record.FirstCorrect[oracle] = unavailable("ms", editProbeOracleBudgetReason)
 	}
 	s.mu.Unlock()
-	return true, err
+	return err
 }
 
 func editProbeVisibility(firstCorrect map[string]Metric) (allCorrect, finished bool) {
