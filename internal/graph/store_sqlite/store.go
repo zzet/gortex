@@ -475,6 +475,8 @@ type storeCore struct {
 	// parallel tests that each own a store do not share them.
 	bulkSealHook   atomic.Pointer[func(index string) error]
 	batchWriteHook atomic.Pointer[func(nodeRows, edgeRows int) error]
+	// initialCopyHook is SetInitialCopyHookForTest's hook.
+	initialCopyHook atomic.Pointer[func(context.Context)]
 	// Live FTS-finalize statement trace for tests; invoked only on those two
 	// maintenance calls, never on ordinary graph/edit writes.
 	ftsMaintenanceObserver func(string, []any)

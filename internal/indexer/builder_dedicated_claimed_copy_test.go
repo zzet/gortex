@@ -990,14 +990,14 @@ func TestClaimedBaseCopyPlanRefusesWithoutACopyPrimitive(t *testing.T) {
 	}
 
 	take, _, reason := builder.claimedBaseCopyPlan(context.Background(), handle, request.RootPath,
-		request.RepoPrefix, claim.Desire.Identity.TreeOID, claim.Desire.Identity.ExtractorVersions, false)
+		request.RepoPrefix, claim.Desire.Identity.TreeOID, claim.Desire.Identity.ExtractorVersions, false, "")
 	if take || reason != "no generation copy primitive on this store" {
 		t.Fatalf("copy plan = (%v, %q), want the short-circuit on the absent primitive", take, reason)
 	}
 	// The control: the same inputs with a primitive present take the route, so
 	// the refusal above is the primitive clause and not some other one.
 	if take, _, reason := builder.claimedBaseCopyPlan(context.Background(), handle, request.RootPath,
-		request.RepoPrefix, claim.Desire.Identity.TreeOID, claim.Desire.Identity.ExtractorVersions, true); !take {
+		request.RepoPrefix, claim.Desire.Identity.TreeOID, claim.Desire.Identity.ExtractorVersions, true, ""); !take {
 		t.Fatalf("copy plan with a primitive = (%v, %q), want the copy route so the clause above is isolated", take, reason)
 	}
 }
