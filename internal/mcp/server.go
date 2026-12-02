@@ -2081,6 +2081,7 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	// AttachHealthSnapshot for the periodic ticker) and by
 	// SetWatcher (stale_refs hooks into the symbol-change callback).
 	s.readinessBroadcaster = newReadinessBroadcaster(s.mcpServer, logger)
+	s.attachBulkQueryReadiness()
 	s.healthBroadcaster = newHealthBroadcaster(s.mcpServer, nil, logger)
 	s.staleRefsBroadcaster = newStaleRefsBroadcaster(s.mcpServer, s.sessions, s.session, logger)
 	s.graphInvalidatedBroadcaster = newGraphInvalidatedBroadcaster(s.mcpServer, logger)

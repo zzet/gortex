@@ -920,6 +920,11 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		if pending := s.pendingSourceMiss(ctx, req, id); pending != nil {
 			return pending, nil
 		}
+		// Suggestions load name candidates and file edges; unlike the by-ID
+		// read above, they need the secondary indexes removed during bulk load.
+		if s.BulkQueryIndexesUnavailable() {
+			return bulkQueryLoadingError(), nil
+		}
 		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
 	}
 	// A by-id fetch must not cross the session's workspace boundary —
