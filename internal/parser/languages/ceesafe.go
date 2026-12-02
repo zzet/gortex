@@ -2,6 +2,7 @@ package languages
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -19,7 +20,7 @@ import (
 //	FunctionDecl = 'unsafe'? 'async'? 'fn' Identifier TypeParams? '(' ... FunctionBody
 //	FunctionBody = Block | '=>' Expr ';'
 //	MethodSig    = 'fn' Identifier TypeParams? '(' ... (';' | FunctionBody)
-//	ImplDecl     = 'impl' TypeParams? Type 'for' Type '{' ... '}'
+//	ImplDecl     = 'impl' TypeParams? (Type 'for')? Type '{' ... '}'
 //	ImportDecl   = 'import' Identifier ('.' Identifier)? ';'
 //
 // Members of an `extern "C" { ... }` block (`fn`, `struct`, `union`, `enum`)
@@ -27,10 +28,14 @@ import (
 //
 // Every pattern anchors on `[ \t]*` rather than `\s*`, so a match never
 // starts on an earlier blank line and the declaration's line is exact.
+//
+// ceeSafeAttrs matches the `Attribute*` that may precede any item.
+const ceeSafeAttrs = `(?:@[A-Za-z_]\w*(?:\([^)\n]*\))?[ \t]+)*`
+
 var (
-	ceeSafeFunctionRe = regexp.MustCompile(`(?m)^[ \t]*(?:@[A-Za-z_]\w*(?:\([^)\n]*\))?[ \t]+)*(?:(?:public|internal|private|unsafe|async)[ \t]+)*fn[ \t]+([A-Za-z_]\w*)`)
-	ceeSafeTypeRe     = regexp.MustCompile(`(?m)^[ \t]*(?:@[A-Za-z_]\w*(?:\([^)\n]*\))?[ \t]+)*(?:(?:public|internal|private)[ \t]+)*(struct|union|enum|interface)[ \t]+([A-Za-z_]\w*)\b`)
-	ceeSafeImplRe     = regexp.MustCompile(`(?m)^[ \t]*impl\b`)
+	ceeSafeFunctionRe = regexp.MustCompile(`(?m)^[ \t]*` + ceeSafeAttrs + `(?:(?:public|internal|private|unsafe|async)[ \t]+)*fn[ \t]+([A-Za-z_]\w*)`)
+	ceeSafeTypeRe     = regexp.MustCompile(`(?m)^[ \t]*` + ceeSafeAttrs + `(?:(?:public|internal|private)[ \t]+)*(struct|union|enum|interface)[ \t]+([A-Za-z_]\w*)\b`)
+	ceeSafeImplRe     = regexp.MustCompile(`(?m)^[ \t]*` + ceeSafeAttrs + `(?:(?:public|internal|private)[ \t]+)?(impl)\b`)
 	ceeSafeImportRe   = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)[ \t]*;`)
 	ceeSafeForRe      = regexp.MustCompile(`\bfor\b`)
 )
@@ -48,6 +53,8 @@ func (e *CeeSafeExtractor) Extensions() []string { return []string{".cee"} }
 
 func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
 	lines := strings.Split(string(src), "\n")
+	starts := lineStartOffsets(src)
+	lineAt := func(off int) int { return lineForOffset(starts, off) }
 	result := &parser.ExtractionResult{}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
@@ -70,8 +77,8 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 	for _, m := range ceeSafeTypeRe.FindAllSubmatchIndex(src, -1) {
 		keyword := string(src[m[2]:m[3]])
 		name := string(src[m[4]:m[5]])
-		line := lineAt(src, m[2])
-		end, hasBody := ceeSafeDeclEnd(src, lines, m[5], line)
+		line := lineAt(m[2])
+		end, hasBody := ceeSafeDeclEnd(src, lines, starts, m[5], line)
 		kind := graph.KindType
 		if keyword == "interface" {
 			kind = graph.KindInterface
@@ -93,17 +100,26 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 		}
 	}
 
-	for _, m := range ceeSafeImplRe.FindAllIndex(src, -1) {
-		owner, ok := ceeSafeImplTarget(src, m[1])
+	for _, m := range ceeSafeImplRe.FindAllSubmatchIndex(src, -1) {
+		// m[2]:m[3] is the `impl` keyword, after any attribute or
+		// visibility prefix.
+		owner, ok := ceeSafeImplTarget(src, m[3])
 		if !ok {
 			continue
 		}
-		line := lineAt(src, m[1]-len("impl"))
-		end, hasBody := ceeSafeDeclEnd(src, lines, m[1], line)
+		line := lineAt(m[2])
+		end, hasBody := ceeSafeDeclEnd(src, lines, starts, m[3], line)
 		if hasBody {
 			scopes = append(scopes, scope{owner: owner, startLine: line, endLine: end})
 		}
 	}
+
+	// Functions arrive in source order, so one sweep over the scopes sorted
+	// by start line, with a stack of the blocks still open, finds each
+	// function's innermost owner without rescanning every scope.
+	sort.SliceStable(scopes, func(i, j int) bool { return scopes[i].startLine < scopes[j].startLine })
+	var open []scope
+	next := 0
 
 	for _, m := range ceeSafeFunctionRe.FindAllSubmatchIndex(src, -1) {
 		// A function name must be followed by optional type parameters,
@@ -116,15 +132,22 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 			continue
 		}
 		name := string(src[m[2]:m[3]])
-		line := lineAt(src, m[2])
-		end, _ := ceeSafeDeclEnd(src, lines, after, line)
+		line := lineAt(m[2])
+		end, _ := ceeSafeDeclEnd(src, lines, starts, after, line)
 
 		// The innermost enclosing type or impl body owns the function.
-		owner, ownerStart := "", 0
-		for _, s := range scopes {
-			if s.startLine < line && line <= s.endLine && s.startLine > ownerStart {
-				owner, ownerStart = s.owner, s.startLine
+		for ; next < len(scopes) && scopes[next].startLine < line; next++ {
+			for len(open) > 0 && open[len(open)-1].endLine < scopes[next].startLine {
+				open = open[:len(open)-1]
 			}
+			open = append(open, scopes[next])
+		}
+		for len(open) > 0 && open[len(open)-1].endLine < line {
+			open = open[:len(open)-1]
+		}
+		owner := ""
+		if len(open) > 0 {
+			owner = open[len(open)-1].owner
 		}
 
 		baseID := filePath + "::" + name
@@ -157,7 +180,7 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 		module := string(src[m[2]:m[3]])
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: filePath, To: "unresolved::import::" + module,
-			Kind: graph.EdgeImports, FilePath: filePath, Line: lineAt(src, m[2]),
+			Kind: graph.EdgeImports, FilePath: filePath, Line: lineAt(m[2]),
 		})
 	}
 	return result, nil
@@ -170,7 +193,7 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 // brace. A `;` means no body (an interface method signature, an extern
 // `fn` / `struct`, or an `=> expr;` body): the declaration ends on the line
 // of that `;`. hasBody reports which case applied.
-func ceeSafeDeclEnd(src []byte, lines []string, from, line int) (end int, hasBody bool) {
+func ceeSafeDeclEnd(src []byte, lines []string, starts []int, from, line int) (end int, hasBody bool) {
 	depth := 0
 	for i := from; i < len(src); i++ {
 		switch src[i] {
@@ -182,11 +205,11 @@ func ceeSafeDeclEnd(src []byte, lines []string, from, line int) (end int, hasBod
 			}
 		case ';':
 			if depth == 0 {
-				return lineAt(src, i), false
+				return lineForOffset(starts, i), false
 			}
 		case '{':
 			if depth == 0 {
-				return findBlockEnd(lines, lineAt(src, i)), true
+				return findBlockEnd(lines, lineForOffset(starts, i)), true
 			}
 		}
 	}
@@ -196,8 +219,9 @@ func ceeSafeDeclEnd(src []byte, lines []string, from, line int) (end int, hasBod
 // ceeSafeImplTarget reads `impl TypeParams? Type for Type {` from src[from:]
 // (just after `impl`) and returns the bare name of the type after `for`,
 // without a package qualifier or type arguments: `impl<T> Into<U> for
-// a.Vector<T>` yields "Vector". The spec requires `for`; a block without it
-// falls back to the single type named.
+// a.Vector<T>` yields "Vector". The grammar also has an inherent form,
+// `impl TypeParams? Type {`, with no `for`: then the single type named is
+// the owner.
 func ceeSafeImplTarget(src []byte, from int) (string, bool) {
 	start, ok := skipCeeSafeAngles(src, skipCeeSafeSpace(src, from))
 	if !ok {

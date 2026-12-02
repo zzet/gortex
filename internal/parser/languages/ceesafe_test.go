@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -194,4 +196,68 @@ func TestCeeSafeExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 	assert.Empty(t, res.Edges)
+}
+
+// The item grammar allows `Attribute* Visibility?` before `impl`, and an
+// inherent `impl Type { ... }` without `for`. Each form must scope its
+// methods to the owner type.
+func TestCeeSafeExtractor_ImplForms(t *testing.T) {
+	src := `struct Point {
+    x: f64;
+}
+
+@derive(Eq) impl Shape for Point {
+    fn area(this) -> f64 {
+        return 0.0;
+    }
+}
+
+public impl Point {
+    fn norm(this) -> f64 {
+        return this.x;
+    }
+}
+
+@inline
+internal impl<T> Into<T> for Point {
+    fn into(this) -> T {
+        return this.x;
+    }
+}
+
+impl Point {
+    fn len(this) -> f64 => this.x;
+}
+`
+	nodes, edges := ceeSafeNodes(t, src)
+	for _, c := range []struct {
+		name       string
+		start, end int
+	}{
+		{"area", 6, 8},
+		{"norm", 12, 14},
+		{"into", 19, 21},
+		{"len", 25, 25},
+	} {
+		id := "geo.cee::Point." + c.name
+		n := assertCeeSafeNode(t, nodes, id, graph.KindMethod, c.name, c.start, c.end)
+		assert.Equal(t, "Point", n.Meta["receiver"], id)
+		assert.True(t, hasCeeSafeEdge(edges, graph.EdgeMemberOf, id, "geo.cee::Point"), id+" member_of")
+		assert.NotContains(t, nodes, "geo.cee::"+c.name, "%s must not also be a free function", c.name)
+	}
+}
+
+func BenchmarkCeeSafeExtractor_LargeFile(b *testing.B) {
+	var sb strings.Builder
+	for i := 0; i < 4000; i++ {
+		fmt.Fprintf(&sb, "struct S%d {\n    x: i32;\n}\n\nimpl S%d {\n    fn get(this) -> i32 {\n        return this.x;\n    }\n}\n\n", i, i)
+	}
+	src := []byte(sb.String())
+	e := NewCeeSafeExtractor()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := e.Extract("big.cee", src); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
