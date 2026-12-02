@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"log"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +43,9 @@ import (
 // only the start of new work is. The cost on the open path is one atomic load
 // per statement start plus one uncontended mutex per connection checkout.
 type sqliteReadGate struct {
+	// longReadWarn is fixed for the lifetime of the read pool.
+	longReadWarn time.Duration
+
 	// closed is set and cleared only under mu; the atomic lets the reclaim's
 	// observers read it without the lock.
 	closed atomic.Bool
@@ -86,7 +92,16 @@ type sqliteReadGate struct {
 }
 
 func newSQLiteReadGate() *sqliteReadGate {
-	return &sqliteReadGate{}
+	return &sqliteReadGate{longReadWarn: sqliteLongReadWarningThreshold()}
+}
+
+func sqliteLongReadWarningThreshold() time.Duration {
+	const defaultThreshold = 10 * time.Second
+	ms, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("GORTEX_SQLITE_LONG_READ_WARN_MS")), 10, 64)
+	if err != nil || ms <= 0 || ms > math.MaxInt64/int64(time.Millisecond) {
+		return defaultThreshold
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // sqliteReadGateEnabled is the kill switch for the read-pool wrapper:
@@ -413,6 +428,9 @@ type gatedConn struct {
 	// epoch is the admission epoch of the current active interval; written
 	// before entered is set and read after it is cleared.
 	epoch uint64
+	// started keeps the monotonic reading for the warning at pool return.
+	// Only the driver connection's owner reads or writes it.
+	started time.Time
 	// since (UnixNano) is when the current active interval began and label
 	// the statement it most recently started: the identity the WAL reclaim
 	// logs for a reader that outlives its attempts.
@@ -475,7 +493,8 @@ func (c *gatedConn) enter(ctx context.Context) error {
 		return err
 	}
 	c.epoch = epoch
-	c.since.Store(time.Now().UnixNano())
+	c.started = time.Now()
+	c.since.Store(c.started.UnixNano())
 	c.hold.Store(newHoldRecord())
 	c.gate.track(c)
 	c.entered.Store(true)
@@ -484,14 +503,19 @@ func (c *gatedConn) enter(ctx context.Context) error {
 
 func (c *gatedConn) release() {
 	if c.entered.CompareAndSwap(true, false) {
+		ended := time.Now()
 		if since := c.since.Load(); since > 0 {
 			c.gate.readTxns.Add(1)
-			c.gate.readNanos.Add(time.Now().UnixNano() - since)
+			c.gate.readNanos.Add(ended.UnixNano() - since)
 		}
 		c.gate.collectCacheCounters(c.inner)
 		endHold(c.hold.Swap(nil), "read transaction")
 		c.gate.untrack(c)
 		c.gate.leaveEpoch(c.epoch)
+		if held := ended.Sub(c.started); c.gate.longReadWarn > 0 && held > c.gate.longReadWarn {
+			label, _ := c.label.Load().(string)
+			log.Printf("store_sqlite: WARN gated read transaction held %s statement=%q", held.Round(time.Millisecond), label)
+		}
 	}
 }
 
