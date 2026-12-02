@@ -892,6 +892,7 @@ func TestContractHeaderRepairWaitsForOpenWindows(t *testing.T) {
 }
 
 func TestContractPendingHeaderRepairWithoutAnActor(t *testing.T) {
+	const repo = "fixture"
 	job := newRouteConstantFixture(t)
 	initial, err := job.job(nil, nil)
 	require.NoError(t, err)
@@ -902,6 +903,26 @@ func TestContractPendingHeaderRepairWithoutAnActor(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, state.Accepted)
+	lane := job.mi.existingRepositoryMutationCoordinator(repo)
+	require.NotNil(t, lane)
+	type publication struct {
+		holder   *RepositoryLaneTenure
+		accepted bool
+		err      error
+	}
+	published := make(chan publication, 1)
+	hooks := *job.mi.contractCoreRuntime.Load()
+	previous := hooks.Published
+	hooks.Published = func(ctx context.Context, prefix, checkout string) {
+		current, found, err := job.store.ContractInputStateContext(ctx, prefix, checkout)
+		got := publication{holder: lane.laneStatus(repo, time.Now()).Holder, accepted: found && current.Accepted, err: err}
+		select {
+		case published <- got:
+		default:
+		}
+		previous(ctx, prefix, checkout)
+	}
+	job.mi.SetContractCoreRuntime(hooks)
 	headers := repairCount("pending_header")
 	r, err := NewContractStuckRepair(ContractStuckRepairOptions{Store: job.store, MultiIndexer: job.mi, Baseline: job.options, Period: contractRepairTestPeriod})
 	require.NoError(t, err)
@@ -910,6 +931,15 @@ func TestContractPendingHeaderRepairWithoutAnActor(t *testing.T) {
 		state, found, err := job.store.ContractInputStateContext(t.Context(), "fixture", "")
 		return err == nil && found && state.Accepted
 	}, 20*time.Second, 10*time.Millisecond)
+	select {
+	case got := <-published:
+		require.NoError(t, got.err)
+		require.True(t, got.accepted)
+		require.NotNil(t, got.holder, "repair announced the header after releasing the repository lane")
+		require.Equal(t, string(OutputEntryContractBaseline), got.holder.Kind)
+	case <-time.After(5 * time.Second):
+		t.Fatal("accepted repair did not announce the header")
+	}
 	require.Equal(t, headers+1, repairCount("pending_header"))
 	require.Eventually(t, func() bool {
 		r.mu.Lock()
@@ -987,7 +1017,7 @@ func TestContractHeaderRepairWaitsForALiveBaseline(t *testing.T) {
 	r := &ContractStuckRepair{options: ContractStuckRepairOptions{Store: job.store, MultiIndexer: job.mi, Baseline: job.options, Logger: zap.NewNop()}, period: contractRepairTestPeriod}
 	headers := repairCount("pending_header")
 	require.NoError(t, job.mi.withRepositoryMutationLanes(t.Context(), []string{"fixture"}, func() error {
-		r.repairHeader(withHeldRepositoryLanes(t.Context(), []string{"fixture"}), state)
+		require.Nil(t, r.selectHeaderRepair(t.Context(), state), "the live baseline owns this header")
 		return nil
 	}))
 	require.Equal(t, headers, repairCount("pending_header"))
