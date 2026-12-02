@@ -7002,14 +7002,16 @@ func (r *Resolver) receiverIsInterface(edge *graph.Edge, receiverType string) bo
 // applyBuiltinIfKnown routes an unresolvable method call to the
 // built-in stub (`builtin::<lang>::<category>::<method>`) when the
 // caller's language and the method name are both in our lookup tables.
-// Returns true when the edge was rewritten; caller should skip its
-// Unresolved increment in that case.
+// Constructor-bound JS/TS statics (`.static` categories) also consult
+// receiver_name / receiver_type so Buffer.from is not labelled as
+// Array.from. Returns true when the edge was rewritten; caller should
+// skip its Unresolved increment in that case.
 func (r *Resolver) applyBuiltinIfKnown(e *graph.Edge, methodName string, stats *ResolveStats) bool {
 	lang := langFromFilePath(e.FilePath)
 	if lang == "" {
 		return false
 	}
-	category, ok := classifyBuiltin(methodName, lang)
+	category, ok := classifyBuiltinWithReceiver(methodName, lang, edgeBuiltinReceiver(e))
 	if !ok {
 		return false
 	}

@@ -396,6 +396,11 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 				From: callerID, To: "unresolved::*." + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
+			if c.receiver != "" && !strings.Contains(c.receiver, ".") && !strings.Contains(c.receiver, "(") {
+				// Bare constructor/binding spelling (`Array.from`, `Buffer.from`)
+				// so shared static method names are not classified by name alone.
+				edge.Meta = map[string]any{"receiver_name": c.receiver}
+			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
 			continue

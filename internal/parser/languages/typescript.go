@@ -564,6 +564,11 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			edge.Meta = map[string]any{"receiver_type": recvType}
 		} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+		} else if c.receiver != "" {
+			// Bare constructor/binding spelling (`Array.from`, `Buffer.from`)
+			// — without this the builtin classifier only sees the method
+			// name and misattributes shared statics like `from`.
+			edge.Meta = map[string]any{"receiver_name": c.receiver}
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		result.Edges = append(result.Edges, edge)

@@ -1,6 +1,11 @@
 package resolver
 
-import "path/filepath"
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // Built-in classifier for unresolved method calls.
 //
@@ -17,6 +22,11 @@ import "path/filepath"
 // the method name is shared across multiple built-in types and we
 // can't disambiguate without receiver-type inference. The UI treats
 // anything with a `/` as "multi — take your pick".
+//
+// Categories ending in `.static` are constructor-bound (Array.from,
+// String.fromCharCode, …). applyBuiltinIfKnown refines those with
+// receiver_name / receiver_type evidence so Buffer.from is not labelled
+// as array.static.
 
 var jsBuiltins = map[string]string{
 	// Array
@@ -128,6 +138,111 @@ func classifyBuiltin(method, lang string) (string, bool) {
 		return c, ok
 	}
 	return "", false
+}
+
+// classifyBuiltinWithReceiver is classifyBuiltin plus receiver-aware
+// refinement for constructor-bound (`.static`) JS/TS methods. A bare
+// `from` name-only hit becomes array.static historically; when the call
+// edge carries Buffer / Uint8Array / … receiver evidence we remap or
+// refuse instead of misattributing to Array.
+func classifyBuiltinWithReceiver(method, lang, receiver string) (string, bool) {
+	category, ok := classifyBuiltin(method, lang)
+	if !ok {
+		return "", false
+	}
+	if lang != "js" && lang != "ts" {
+		return category, true
+	}
+	return refineStaticBuiltin(category, method, receiver)
+}
+
+// refineStaticBuiltin adjusts or rejects a name-only `.static` category
+// using receiver evidence. Missing evidence keeps the historical
+// name-only guess; a known other constructor remaps; any other spelling
+// refuses so we do not label Buffer.from as Array.from.
+func refineStaticBuiltin(category, method, receiver string) (string, bool) {
+	if !strings.HasSuffix(category, ".static") {
+		return category, true
+	}
+	recv := normalizeBuiltinReceiver(receiver)
+	if recv == "" {
+		return category, true
+	}
+	expected := strings.TrimSuffix(category, ".static")
+	if recv == expected {
+		return category, true
+	}
+	if remapped := staticBuiltinForReceiver(method, recv); remapped != "" {
+		return remapped, true
+	}
+	return "", false
+}
+
+// staticBuiltinForReceiver maps (method, normalised receiver) onto a
+// constructor-specific `.static` category when the name-only table would
+// otherwise pick the wrong owner.
+func staticBuiltinForReceiver(method, recv string) string {
+	switch method {
+	case "from":
+		switch recv {
+		case "array":
+			return "array.static"
+		case "buffer":
+			return "buffer.static"
+		case "uint8array", "uint16array", "uint32array",
+			"int8array", "int16array", "int32array",
+			"float32array", "float64array",
+			"bigint64array", "biguint64array":
+			return recv + ".static"
+		}
+	case "of", "isArray":
+		if recv == "array" {
+			return "array.static"
+		}
+	case "fromCharCode", "fromCodePoint":
+		if recv == "string" {
+			return "string.static"
+		}
+	case "parseFloat", "parseInt", "isNaN", "isFinite", "isInteger":
+		if recv == "number" {
+			return "number.static"
+		}
+	case "resolve", "reject", "all", "allSettled", "race", "any":
+		if recv == "promise" {
+			return "promise.static"
+		}
+	}
+	return ""
+}
+
+// normalizeBuiltinReceiver lowercases a receiver_type / receiver_name
+// stamp and strips generics / typeof so `Array<string>` and `typeof Buffer`
+// compare equal to the category owner.
+func normalizeBuiltinReceiver(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "typeof ")
+	if i := strings.IndexAny(s, "<["); i >= 0 {
+		s = s[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// edgeBuiltinReceiver picks the best receiver evidence for builtin
+// classification: typed stamp, then language-builtin stamp, then the
+// bare identifier spelling the extractor recorded.
+func edgeBuiltinReceiver(e *graph.Edge) string {
+	if e == nil || e.Meta == nil {
+		return ""
+	}
+	for _, key := range []string{"receiver_type", "receiver_builtin", "receiver_name"} {
+		if s, _ := e.Meta[key].(string); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // langFromFilePath infers a language family from a file extension.
