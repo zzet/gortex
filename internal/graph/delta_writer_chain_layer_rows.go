@@ -1,6 +1,9 @@
 package graph
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // A dirty chain's layers, kept across deltas.
 //
@@ -17,7 +20,17 @@ import "sync"
 // projection is answered from, rowsFor) per generation and correction epoch,
 // indexed for the composition's reads. A layer past the per-layer bound is not
 // kept: it is read through its projections as before. The caller drops a
-// generation that stops being servable (Forget).
+// generation that stops being servable (Forget, Retire) or whose correction
+// epoch moved (ForgetBeforeEpoch).
+//
+// A miss loads the layer's rows outside the keeper's lock, so an invalidation
+// can land while a load is in flight. Every load is registered while it runs:
+// an invalidation that covers its key marks it, and the load is then not
+// admitted. The keeper also remembers, per generation, the epoch floor
+// ForgetBeforeEpoch set and the generations Retire ended (both bounded), so a
+// delta that snapshotted its epochs before the invalidation cannot put the
+// old rows back after it, and an optional live epoch check (SetEpochCheck)
+// closes the window before the invalidation is delivered at all.
 
 // ChainLayerRowsDefaultEntries and ChainLayerRowsDefaultRows bound a
 // ChainLayerRows: the layers kept, and the node and edge rows they hold
@@ -28,11 +41,24 @@ const (
 	ChainLayerRowsDefaultRows    = 300_000
 	// chainLayerRowsMaxPerLayer is the most rows one kept layer may hold.
 	chainLayerRowsMaxPerLayer = 60_000
+	// chainLayerRowsMaxRetired is the most retired generations remembered;
+	// the oldest is forgotten past it.
+	chainLayerRowsMaxRetired = 4096
+	// chainLayerRowsMaxMinEpochs is the most per-generation epoch floors
+	// remembered; the oldest is forgotten past it.
+	chainLayerRowsMaxMinEpochs = 4096
 )
 
 type chainLayerKey struct {
 	generation int64
 	epoch      uint64
+}
+
+// chainLayerLoad is one miss loading outside the keeper's lock; an
+// invalidation that covers its key marks it invalidated.
+type chainLayerLoad struct {
+	key         chainLayerKey
+	invalidated bool
 }
 
 // ChainLayerRows keeps immutable chain layers' rows across deltas.
@@ -47,6 +73,14 @@ type ChainLayerRows struct {
 	loads      int
 	declined   int
 	tooLarge   map[chainLayerKey]struct{}
+
+	closed        bool
+	minEpoch      map[int64]uint64 // per generation, the lowest admissible epoch
+	minEpochOrder []int64          // generations in minEpoch, oldest first
+	retired       map[int64]struct{}
+	retiredOrder  []int64 // generations in retired, oldest first
+	inflight      map[*chainLayerLoad]struct{}
+	epochCheck    atomic.Pointer[func(int64) uint64]
 }
 
 // NewChainLayerRows returns an empty keeper bounded to maxEntries layers and
@@ -65,39 +99,122 @@ func NewChainLayerRows(maxEntries, maxRows int) *ChainLayerRows {
 	}
 }
 
-// Forget drops every kept epoch of generation.
+// SetEpochCheck installs a live correction-epoch source: a key is admitted
+// (hit or load) only while its epoch is at least fn(generation). fn must not
+// block, take locks ordered against the keeper's invalidation callers, or
+// call back into the keeper; it runs outside the keeper's lock. A nil fn
+// removes the check.
+func (c *ChainLayerRows) SetEpochCheck(fn func(generation int64) uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if fn == nil {
+		c.epochCheck.Store(nil)
+		return
+	}
+	c.epochCheck.Store(&fn)
+}
+
+// Close drops every kept layer and all invalidation state, rejects every
+// load in flight, and makes the keeper admit nothing from then on. The
+// cumulative hits, loads and declined counts are kept.
+func (c *ChainLayerRows) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	c.entries = nil
+	c.order = nil
+	c.tooLarge = nil
+	c.minEpoch = nil
+	c.minEpochOrder = nil
+	c.retired = nil
+	c.retiredOrder = nil
+	c.rows = 0
+	for load := range c.inflight {
+		load.invalidated = true
+	}
+	c.inflight = nil
+	c.epochCheck.Store(nil)
+}
+
+// Forget drops every kept epoch of generation and rejects the loads of it in
+// flight. Later loads are admitted: Forget is for a generation that may be
+// servable again (a failed or canceled open), and keeps the epoch floor
+// ForgetBeforeEpoch recorded. Retire is the terminal form.
 func (c *ChainLayerRows) Forget(generation int64) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	kept := c.order[:0]
-	for _, key := range c.order {
-		if key.generation == generation {
-			c.rows -= len(c.entries[key].nodes) + len(c.entries[key].edges)
-			delete(c.entries, key)
-			continue
-		}
-		kept = append(kept, key)
+	if c.closed {
+		return
 	}
-	clear(c.order[len(kept):])
-	c.order = kept
-	for key := range c.tooLarge {
-		if key.generation == generation {
-			delete(c.tooLarge, key)
-		}
-	}
+	c.forgetLocked(generation)
 }
 
-// ForgetBeforeEpoch drops every kept epoch of generation strictly older than
-// minEpoch, including any tooLarge markers for those superseded epochs.
-func (c *ChainLayerRows) ForgetBeforeEpoch(generation int64, minEpoch uint64) {
+// Retire drops every kept epoch of a generation that will never be servable
+// again, rejects the loads of it in flight, and refuses every later load of
+// it.
+func (c *ChainLayerRows) Retire(generation int64) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.forgetLocked(generation)
+	c.deleteMinEpochLocked(generation)
+	c.recordRetiredLocked(generation)
+}
+
+func (c *ChainLayerRows) forgetLocked(generation int64) {
+	kept := c.order[:0]
+	for _, key := range c.order {
+		if key.generation == generation {
+			c.rows -= len(c.entries[key].nodes) + len(c.entries[key].edges)
+			delete(c.entries, key)
+			continue
+		}
+		kept = append(kept, key)
+	}
+	clear(c.order[len(kept):])
+	c.order = kept
+	for key := range c.tooLarge {
+		if key.generation == generation {
+			delete(c.tooLarge, key)
+		}
+	}
+	for load := range c.inflight {
+		if load.key.generation == generation {
+			load.invalidated = true
+		}
+	}
+}
+
+// ForgetBeforeEpoch drops every kept epoch of generation strictly older than
+// minEpoch, including any tooLarge markers for those superseded epochs, and
+// refuses to admit any epoch older than minEpoch from then on, in flight or
+// not.
+func (c *ChainLayerRows) ForgetBeforeEpoch(generation int64, minEpoch uint64) {
+	if c == nil || minEpoch == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
 	kept := c.order[:0]
 	for _, key := range c.order {
 		if key.generation == generation && key.epoch < minEpoch {
@@ -114,6 +231,96 @@ func (c *ChainLayerRows) ForgetBeforeEpoch(generation int64, minEpoch uint64) {
 			delete(c.tooLarge, key)
 		}
 	}
+	for load := range c.inflight {
+		if load.key.generation == generation && load.key.epoch < minEpoch {
+			load.invalidated = true
+		}
+	}
+	c.recordMinEpochLocked(generation, minEpoch)
+}
+
+// canAdmitLocked reports whether key may be served or admitted under the
+// keeper's own invalidation state.
+func (c *ChainLayerRows) canAdmitLocked(key chainLayerKey) bool {
+	if c.closed {
+		return false
+	}
+	if _, gone := c.retired[key.generation]; gone {
+		return false
+	}
+	if floor, ok := c.minEpoch[key.generation]; ok && key.epoch < floor {
+		return false
+	}
+	return true
+}
+
+// epochStale reports whether the live epoch check puts key's epoch behind
+// its generation's current correction epoch. It runs outside c.mu.
+func (c *ChainLayerRows) epochStale(key chainLayerKey) bool {
+	fn := c.epochCheck.Load()
+	if fn == nil {
+		return false
+	}
+	return key.epoch < (*fn)(key.generation)
+}
+
+func (c *ChainLayerRows) recordRetiredLocked(generation int64) {
+	if _, ok := c.retired[generation]; ok {
+		return
+	}
+	if c.retired == nil {
+		c.retired = make(map[int64]struct{})
+	}
+	c.retired[generation] = struct{}{}
+	c.retiredOrder = append(c.retiredOrder, generation)
+	if len(c.retiredOrder) > chainLayerRowsMaxRetired {
+		delete(c.retired, c.retiredOrder[0])
+		c.retiredOrder = shiftOldest(c.retiredOrder)
+	}
+}
+
+func (c *ChainLayerRows) recordMinEpochLocked(generation int64, minEpoch uint64) {
+	if _, gone := c.retired[generation]; gone {
+		return
+	}
+	if floor, ok := c.minEpoch[generation]; ok {
+		if minEpoch > floor {
+			c.minEpoch[generation] = minEpoch
+		}
+		return
+	}
+	if c.minEpoch == nil {
+		c.minEpoch = make(map[int64]uint64)
+	}
+	c.minEpoch[generation] = minEpoch
+	c.minEpochOrder = append(c.minEpochOrder, generation)
+	if len(c.minEpochOrder) > chainLayerRowsMaxMinEpochs {
+		delete(c.minEpoch, c.minEpochOrder[0])
+		c.minEpochOrder = shiftOldest(c.minEpochOrder)
+	}
+}
+
+func (c *ChainLayerRows) deleteMinEpochLocked(generation int64) {
+	if _, ok := c.minEpoch[generation]; !ok {
+		return
+	}
+	delete(c.minEpoch, generation)
+	for i, g := range c.minEpochOrder {
+		if g == generation {
+			copy(c.minEpochOrder[i:], c.minEpochOrder[i+1:])
+			c.minEpochOrder[len(c.minEpochOrder)-1] = 0
+			c.minEpochOrder = c.minEpochOrder[:len(c.minEpochOrder)-1]
+			return
+		}
+	}
+}
+
+// shiftOldest drops order's first element in place, keeping its backing
+// array so a full bounded list allocates nothing more.
+func shiftOldest(order []int64) []int64 {
+	copy(order, order[1:])
+	order[len(order)-1] = 0
+	return order[:len(order)-1]
 }
 
 // Stats reports the kept layers, their rows, and the reads served from and
@@ -150,9 +357,18 @@ func (c *ChainLayerRows) Holds(generation int64, epoch uint64) bool {
 }
 
 // get returns the kept rows of key, loading them from l on a miss; false when
-// the layer is past the per-layer bound.
+// the layer is past the per-layer bound, when key is invalidated (Forget,
+// Retire, ForgetBeforeEpoch, Close, or the live epoch check) before or while
+// it loads, or on a nil keeper. The caller then reads the layer directly.
 func (c *ChainLayerRows) get(key chainLayerKey, l OverlayLayerReader) (*layerRows, bool) {
+	if c == nil || c.epochStale(key) {
+		return nil, false
+	}
 	c.mu.Lock()
+	if !c.canAdmitLocked(key) {
+		c.mu.Unlock()
+		return nil, false
+	}
 	if rows, ok := c.entries[key]; ok {
 		c.hits++
 		c.touchLocked(key)
@@ -164,7 +380,21 @@ func (c *ChainLayerRows) get(key chainLayerKey, l OverlayLayerReader) (*layerRow
 		c.mu.Unlock()
 		return nil, false
 	}
+	load := &chainLayerLoad{key: key}
+	if c.inflight == nil {
+		c.inflight = make(map[*chainLayerLoad]struct{})
+	}
+	c.inflight[load] = struct{}{}
 	c.mu.Unlock()
+
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			c.mu.Lock()
+			delete(c.inflight, load)
+			c.mu.Unlock()
+		}
+	}()
 	rows := &layerRows{}
 	for n := range l.Nodes() {
 		if n != nil {
@@ -185,8 +415,15 @@ func (c *ChainLayerRows) get(key chainLayerKey, l OverlayLayerReader) (*layerRow
 		}
 	}
 	size := len(rows.nodes) + len(rows.edges)
+	staleEpoch := c.epochStale(key)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.inflight, load)
+	cleaned = true
+	if load.invalidated || staleEpoch || !c.canAdmitLocked(key) {
+		return nil, false
+	}
 	if size > chainLayerRowsMaxPerLayer || size > c.maxRows {
 		c.tooLarge[key] = struct{}{}
 		c.declined++

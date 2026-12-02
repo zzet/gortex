@@ -270,6 +270,12 @@ func editDeltaChainLayerRowsFor(store any) *graph.ChainLayerRows {
 	keeper := editDeltaChainLayers.byStore[storeKey]
 	if keeper == nil {
 		keeper = graph.NewChainLayerRows(0, 0)
+		// A correction that advanced the epoch before its invalidation reached
+		// the keeper (or before the keeper existed) is caught by the store's
+		// lock-free epoch read.
+		if withEpochs, ok := store.(interface{ GenerationCorrectionEpoch(int64) uint64 }); ok {
+			keeper.SetEpochCheck(withEpochs.GenerationCorrectionEpoch)
+		}
 		editDeltaChainLayers.byStore[storeKey] = keeper
 	}
 	return keeper
@@ -295,11 +301,16 @@ func forgetEditDeltaChainLayer(store any, generation int64) {
 	keeper.Forget(generation)
 }
 
-// resetEditDeltaChainLayers empties every keeper (tests).
+// resetEditDeltaChainLayers drops and closes every keeper (tests), so a
+// load still running on a dropped keeper admits nothing.
 func resetEditDeltaChainLayers() {
 	editDeltaChainLayers.Lock()
+	old := editDeltaChainLayers.byStore
 	editDeltaChainLayers.byStore = nil
 	editDeltaChainLayers.Unlock()
+	for _, keeper := range old {
+		keeper.Close()
+	}
 }
 
 // Carrying the registry forward.

@@ -805,17 +805,20 @@ func resetAllEditDeltaStackCaches() {
 }
 
 // forgetEditDeltaStacksForGeneration routes Materializer.ForgetGeneration into
-// the unified invalidation handler using the store's CoreIdentity.
+// the unified invalidation handler using the store's CoreIdentity. The
+// materializer forgets a generation on any failed open, transient ones
+// included, so the chain-layer keeper only forgets it (Forget) and does not
+// retire it.
 func forgetEditDeltaStacksForGeneration(store any, generation int64) {
 	core := editDeltaStoreIdentity(store)
 	if core == nil || generation <= 0 {
 		return
 	}
-	handleEditDeltaGenerationInvalidation(store_sqlite.GenerationInvalidation{
+	handleEditDeltaGenerationInvalidationWith(store_sqlite.GenerationInvalidation{
 		StoreCore:    core,
 		GenerationID: generation,
 		Kind:         store_sqlite.GenerationInvalidationRetired,
-	})
+	}, false)
 }
 
 // handleEditDeltaGenerationInvalidation evicts entries matching an
@@ -823,6 +826,14 @@ func forgetEditDeltaStacksForGeneration(store any, generation int64) {
 // Acquires each cache's leaf lock independently and never calls back into
 // store_sqlite.
 func handleEditDeltaGenerationInvalidation(ev store_sqlite.GenerationInvalidation) {
+	handleEditDeltaGenerationInvalidationWith(ev, true)
+}
+
+// handleEditDeltaGenerationInvalidationWith is the invalidation handler;
+// authoritative says a Retired event is the store's terminal retirement
+// (the chain-layer keeper then refuses the generation for good) rather than
+// a materializer forget.
+func handleEditDeltaGenerationInvalidationWith(ev store_sqlite.GenerationInvalidation, authoritative bool) {
 	if ev.StoreCore == nil {
 		return
 	}
@@ -953,7 +964,11 @@ func handleEditDeltaGenerationInvalidation(ev store_sqlite.GenerationInvalidatio
 		editDeltaChainLayers.Lock()
 		keeper := editDeltaChainLayers.byStore[ev.StoreCore]
 		editDeltaChainLayers.Unlock()
-		keeper.Forget(ev.GenerationID)
+		if authoritative {
+			keeper.Retire(ev.GenerationID)
+		} else {
+			keeper.Forget(ev.GenerationID)
+		}
 	case store_sqlite.GenerationInvalidationEpochAdvanced:
 		editDeltaChainLayers.Lock()
 		keeper := editDeltaChainLayers.byStore[ev.StoreCore]
@@ -961,8 +976,10 @@ func handleEditDeltaGenerationInvalidation(ev store_sqlite.GenerationInvalidatio
 		keeper.ForgetBeforeEpoch(ev.GenerationID, ev.NewEpoch)
 	case store_sqlite.GenerationInvalidationStoreClosed:
 		editDeltaChainLayers.Lock()
+		keeper := editDeltaChainLayers.byStore[ev.StoreCore]
 		delete(editDeltaChainLayers.byStore, ev.StoreCore)
 		editDeltaChainLayers.Unlock()
+		keeper.Close()
 	}
 }
 

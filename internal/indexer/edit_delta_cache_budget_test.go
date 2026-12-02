@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"iter"
 	"math"
 	"os"
 	"path/filepath"
@@ -712,35 +713,7 @@ func TestEditDeltaCacheEvictsOnRetirementEpochBumpAndClose(t *testing.T) {
 	}
 
 	seedPublishedGen := func(s *store_sqlite.Store, graphID string) int64 {
-		genID, h, err := s.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
-			OwnerKind:         "dedicated_graph",
-			GraphID:           graphID,
-			LayerID:           "layer-" + graphID,
-			CheckoutID:        "co-" + graphID,
-			GenerationKind:    "dirty",
-			TreeOID:           "tree-" + graphID,
-			ConfigHash:        "cfg-1",
-			ExtractorVersions: `{"go":"1"}`,
-			ResolverVersion:   "r1",
-			CreatedAt:         1000,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.AddBatch([]*graph.Node{
-			{ID: "r/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "r/a.go", RepoPrefix: "r", Language: "go"},
-			{ID: "r/a.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "r/a.go", RepoPrefix: "r", Language: "go"},
-			{ID: "r/a.go::F", Kind: graph.KindField, Name: "F", FilePath: "r/a.go", RepoPrefix: "r", Language: "go"},
-		}, []*graph.Edge{
-			{From: "r/a.go::A", To: "r/a.go::F", Kind: graph.EdgeAccessesField, FilePath: "r/a.go", Line: 5},
-		})
-		if err := h.WriteDerivationStamps(ctx, map[string]int{"capability": 1}); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.PublishPayloadGeneration(ctx, genID, 5000); err != nil {
-			t.Fatal(err)
-		}
-		return genID
+		return seedEditDeltaPublishedGen(t, s, graphID)
 	}
 
 	s1 := openTempStore("s1")
@@ -783,7 +756,12 @@ func TestEditDeltaCacheEvictsOnRetirementEpochBumpAndClose(t *testing.T) {
 		dwChain.SetBaseProjectionCache(graph.NewBaseProjectionCache())
 		dwChain.SetChainGenerations([]int64{gen}, []uint64{s.GenerationCorrectionEpoch(gen)})
 		dwChain.SetChainLayerRows(keeper)
-		_ = dwChain.GetFileNodesByPaths([]string{"r/a.go"})
+		// A covered path is composed through the chain layer's kept rows;
+		// GetFileNodesByPaths would read it from the view and keep nothing.
+		_ = dwChain.ChainFileNodesAt("r/a.go", nil)
+		if !keeper.Holds(gen, s.GenerationCorrectionEpoch(gen)) {
+			t.Fatalf("populateStack did not populate ChainLayerRows for gen %d", gen)
+		}
 		return
 	}
 
@@ -837,6 +815,9 @@ func TestEditDeltaCacheEvictsOnRetirementEpochBumpAndClose(t *testing.T) {
 	if editDeltaChainLayerRowsFor(s1).Holds(g1, 0) {
 		t.Fatal("g1 ChainLayerRows survived retirement")
 	}
+	if !editDeltaChainLayerRowsFor(s1).Holds(gOther, 0) {
+		t.Fatal("retiring g1 evicted gOther's ChainLayerRows")
+	}
 	// Unrelated entries must survive.
 	if bcOther.Detached() || bc2.Detached() {
 		t.Fatal("unrelated generations were evicted")
@@ -858,6 +839,9 @@ func TestEditDeltaCacheEvictsOnRetirementEpochBumpAndClose(t *testing.T) {
 	forgetEditDeltaStacksForGeneration(s1, gOther)
 	if _, ok := cachedEditDeltaProvides(bOther); ok {
 		t.Fatal("forgetEditDeltaStacksForGeneration did not evict gOther")
+	}
+	if editDeltaChainLayerRowsFor(s1).Holds(gOther, 0) {
+		t.Fatal("forgetting gOther left its ChainLayerRows kept")
 	}
 
 	// 3. Advancing a generation's correction epoch evicts only stacks at < NewEpoch,
@@ -937,6 +921,247 @@ type chainGenLayer struct {
 }
 
 func (l *chainGenLayer) GenerationID() int64 { return l.gen }
+
+// seedEditDeltaPublishedGen publishes a dirty generation holding r/a.go with
+// function A accessing field F, stamped at capability version 1.
+func seedEditDeltaPublishedGen(t *testing.T, s *store_sqlite.Store, graphID string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	genID, h, err := s.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+		OwnerKind:         "dedicated_graph",
+		GraphID:           graphID,
+		LayerID:           "layer-" + graphID,
+		CheckoutID:        "co-" + graphID,
+		GenerationKind:    "dirty",
+		TreeOID:           "tree-" + graphID,
+		ConfigHash:        "cfg-1",
+		ExtractorVersions: `{"go":"1"}`,
+		ResolverVersion:   "r1",
+		CreatedAt:         1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.AddBatch([]*graph.Node{
+		{ID: "r/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "r/a.go", RepoPrefix: "r", Language: "go"},
+		{ID: "r/a.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "r/a.go", RepoPrefix: "r", Language: "go"},
+		{ID: "r/a.go::F", Kind: graph.KindField, Name: "F", FilePath: "r/a.go", RepoPrefix: "r", Language: "go"},
+	}, []*graph.Edge{
+		{From: "r/a.go::A", To: "r/a.go::F", Kind: graph.EdgeAccessesField, FilePath: "r/a.go", Line: 5},
+	})
+	if err := h.WriteDerivationStamps(ctx, map[string]int{"capability": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishPayloadGeneration(ctx, genID, 5000); err != nil {
+		t.Fatal(err)
+	}
+	return genID
+}
+
+// advanceEditDeltaCorrectionEpoch runs a real derived-row correction on gen,
+// moving its correction epoch forward by one.
+func advanceEditDeltaCorrectionEpoch(t *testing.T, s *store_sqlite.Store, gen int64) {
+	t.Helper()
+	ctx := context.Background()
+	corr, err := s.BeginDerivedCorrection(ctx, store_sqlite.DerivedCorrectionRequest{
+		GenerationID: gen, Pass: "capability", FromVersion: 1, ToVersion: 2,
+		EdgeKinds: []graph.EdgeKind{graph.EdgeAccessesField},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := corr.ReplaceSourceEdges(ctx, []string{"r/a.go::A"}, []*graph.Edge{
+		{From: "r/a.go::A", To: "r/a.go::F", Kind: graph.EdgeAccessesField, FilePath: "r/a.go", Line: 9},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := corr.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// blockingChainGenLayer is a chain layer whose row scan parks until release
+// is closed; entered is closed when the scan starts.
+type blockingChainGenLayer struct {
+	chainGenLayer
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (l *blockingChainGenLayer) Nodes() iter.Seq[*graph.Node] {
+	return func(yield func(*graph.Node) bool) {
+		l.once.Do(func() { close(l.entered) })
+		<-l.release
+		for n := range l.OverlayLayer.Nodes() {
+			if !yield(n) {
+				return
+			}
+		}
+	}
+}
+
+// A chain-layer load in flight when the store invalidates its generation
+// (a derived correction, a retirement, a materializer forget, a close) is
+// not kept, the read is answered from the layer itself, and the keeper
+// keeps what is still valid afterwards.
+func TestEditDeltaChainLayerInFlightLoadInvalidatedByStoreEvents(t *testing.T) {
+	resetAllEditDeltaStackCaches()
+	t.Cleanup(resetAllEditDeltaStackCaches)
+	ctx := context.Background()
+
+	openStore := func(t *testing.T, name string) *store_sqlite.Store {
+		s, err := store_sqlite.Open(filepath.Join(t.TempDir(), name+".db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	chainLayer := func(gen int64) chainGenLayer {
+		ov := graph.NewOverlayLayer()
+		ov.AddNode("r/a.go", &graph.Node{ID: "r/a.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "r/a.go", RepoPrefix: "r"})
+		return chainGenLayer{OverlayLayer: ov, gen: gen}
+	}
+	chainDelta := func(layer graph.OverlayLayerReader, keeper *graph.ChainLayerRows, gen int64, epoch uint64) *graph.DeltaWriter {
+		dw := graph.NewDeltaWriter(graph.NewOverlaidViewWithLayer(graph.New(), layer), nil)
+		dw.SetBaseProjectionCache(graph.NewBaseProjectionCache())
+		dw.SetChainGenerations([]int64{gen}, []uint64{epoch})
+		dw.SetChainLayerRows(keeper)
+		return dw
+	}
+	requireA := func(t *testing.T, nodes []*graph.Node) {
+		t.Helper()
+		for _, n := range nodes {
+			if n != nil && n.ID == "r/a.go::A" {
+				return
+			}
+		}
+		t.Fatalf("ChainFileNodesAt = %v, want r/a.go::A", nodes)
+	}
+	// readChain reads r/a.go through the chain layer of gen at epoch.
+	readChain := func(t *testing.T, keeper *graph.ChainLayerRows, gen int64, epoch uint64) {
+		t.Helper()
+		layer := chainLayer(gen)
+		requireA(t, chainDelta(&layer, keeper, gen, epoch).ChainFileNodesAt("r/a.go", nil))
+	}
+	// readParked reads r/a.go through the chain layer of gen at epoch, runs
+	// invalidate while the keeper's load of the layer is parked, then lets
+	// the load finish.
+	readParked := func(t *testing.T, keeper *graph.ChainLayerRows, gen int64, epoch uint64, invalidate func()) {
+		t.Helper()
+		layer := &blockingChainGenLayer{chainGenLayer: chainLayer(gen), entered: make(chan struct{}), release: make(chan struct{})}
+		dw := chainDelta(layer, keeper, gen, epoch)
+		done := make(chan []*graph.Node, 1)
+		go func() { done <- dw.ChainFileNodesAt("r/a.go", nil) }()
+		select {
+		case <-layer.entered:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the chain layer scan never started")
+		}
+		invalidate()
+		close(layer.release)
+		select {
+		case nodes := <-done:
+			requireA(t, nodes)
+		case <-time.After(30 * time.Second):
+			t.Fatal("ChainFileNodesAt never returned")
+		}
+	}
+
+	s := openStore(t, "s")
+	keeper := editDeltaChainLayerRowsFor(s)
+	if keeper == nil {
+		t.Fatal("fixture precondition: edit-delta caching is disabled")
+	}
+
+	t.Run("DerivedCorrectionOverlap", func(t *testing.T) {
+		g1 := seedEditDeltaPublishedGen(t, s, "graph-correction")
+		readParked(t, keeper, g1, 0, func() { advanceEditDeltaCorrectionEpoch(t, s, g1) })
+		if keeper.Holds(g1, 0) {
+			t.Fatal("the load in flight across a derived correction kept the old epoch")
+		}
+		epoch := s.GenerationCorrectionEpoch(g1)
+		if epoch != 1 {
+			t.Fatalf("fixture precondition: correction epoch %d, want 1", epoch)
+		}
+		readChain(t, keeper, g1, epoch)
+		if !keeper.Holds(g1, epoch) {
+			t.Fatal("the corrected epoch was not kept")
+		}
+	})
+
+	t.Run("PreKeeperEpochAdvanceRejectedByEpochCheck", func(t *testing.T) {
+		sPre := openStore(t, "pre")
+		editDeltaChainLayers.Lock()
+		existing := editDeltaChainLayers.byStore[sPre.CoreIdentity()]
+		editDeltaChainLayers.Unlock()
+		if existing != nil {
+			t.Fatal("fixture precondition: a keeper exists for a fresh store")
+		}
+		gPre := seedEditDeltaPublishedGen(t, sPre, "graph-pre")
+		staleEpoch := sPre.GenerationCorrectionEpoch(gPre)
+		advanceEditDeltaCorrectionEpoch(t, sPre, gPre)
+		keeperPre := editDeltaChainLayerRowsFor(sPre)
+		readChain(t, keeperPre, gPre, staleEpoch)
+		if keeperPre.Holds(gPre, staleEpoch) {
+			t.Fatal("a keeper created after the correction kept the stale epoch")
+		}
+		epoch := sPre.GenerationCorrectionEpoch(gPre)
+		readChain(t, keeperPre, gPre, epoch)
+		if !keeperPre.Holds(gPre, epoch) {
+			t.Fatal("the corrected epoch was not kept")
+		}
+	})
+
+	t.Run("RetirementOverlap", func(t *testing.T) {
+		g2 := seedEditDeltaPublishedGen(t, s, "graph-retire")
+		readParked(t, keeper, g2, 0, func() {
+			if err := s.RetirePayloadGeneration(ctx, g2, nil); err != nil {
+				t.Fatalf("RetirePayloadGeneration: %v", err)
+			}
+		})
+		if keeper.Holds(g2, 0) {
+			t.Fatal("the load in flight across retirement was kept")
+		}
+		readChain(t, keeper, g2, 0)
+		if keeper.Holds(g2, 0) {
+			t.Fatal("a retired generation was kept after its retirement")
+		}
+	})
+
+	t.Run("TransientForgetOverlap", func(t *testing.T) {
+		g3 := seedEditDeltaPublishedGen(t, s, "graph-forget")
+		readParked(t, keeper, g3, 0, func() { forgetEditDeltaStacksForGeneration(s, g3) })
+		if keeper.Holds(g3, 0) {
+			t.Fatal("the load in flight across a materializer forget was kept")
+		}
+		readChain(t, keeper, g3, 0)
+		if !keeper.Holds(g3, 0) {
+			t.Fatal("a materializer forget refused a live generation for good")
+		}
+	})
+
+	t.Run("StoreCloseOverlap", func(t *testing.T) {
+		sClose := openStore(t, "close")
+		gClose := seedEditDeltaPublishedGen(t, sClose, "graph-close")
+		keeperClose := editDeltaChainLayerRowsFor(sClose)
+		readParked(t, keeperClose, gClose, 0, func() {
+			if err := sClose.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if keeperClose.Holds(gClose, 0) {
+			t.Fatal("the load in flight across store close was kept")
+		}
+		editDeltaChainLayers.Lock()
+		_, still := editDeltaChainLayers.byStore[sClose.CoreIdentity()]
+		editDeltaChainLayers.Unlock()
+		if still {
+			t.Fatal("store close left its keeper registered")
+		}
+	})
+}
 
 func TestPrewarmStopsAtBudgetWithoutEvictingActiveStack(t *testing.T) {
 	resetAllEditDeltaStackCaches()
