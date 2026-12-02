@@ -50,6 +50,9 @@ const (
 	// reconnect and no change to tracking configuration.
 	ErrCodeRepoLoading ErrorCode = "repo_loading"
 
+	// ErrCodeStoreBusy reports transient SQLite contention on a symbol search.
+	ErrCodeStoreBusy ErrorCode = "store_busy"
+
 	// ErrCodeRepoUnavailable — the cwd belongs to a configured repository
 	// whose load after a start ended without registering it (a failed
 	// index, a taken prefix) or whose path is gone. Not retryable as is;
