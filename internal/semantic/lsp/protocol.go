@@ -339,11 +339,14 @@ type CallHierarchyPrepareParams struct {
 
 // CallHierarchyItem represents an item in the call hierarchy.
 type CallHierarchyItem struct {
-	Name           string `json:"name"`
-	Kind           int    `json:"kind"`
-	URI            string `json:"uri"`
-	Range          Range  `json:"range"`
-	SelectionRange Range  `json:"selectionRange"`
+	Name           string          `json:"name"`
+	Kind           int             `json:"kind"`
+	Tags           []int           `json:"tags,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	URI            string          `json:"uri"`
+	Range          Range           `json:"range"`
+	SelectionRange Range           `json:"selectionRange"`
+	Data           json.RawMessage `json:"data,omitempty"`
 }
 
 // CallHierarchyIncomingCallsParams is the params for callHierarchy/incomingCalls.
@@ -375,11 +378,14 @@ type TypeHierarchyPrepareParams struct {
 
 // TypeHierarchyItem represents an item in the type hierarchy.
 type TypeHierarchyItem struct {
-	Name           string `json:"name"`
-	Kind           int    `json:"kind"`
-	URI            string `json:"uri"`
-	Range          Range  `json:"range"`
-	SelectionRange Range  `json:"selectionRange"`
+	Name           string          `json:"name"`
+	Kind           int             `json:"kind"`
+	Tags           []int           `json:"tags,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	URI            string          `json:"uri"`
+	Range          Range           `json:"range"`
+	SelectionRange Range           `json:"selectionRange"`
+	Data           json.RawMessage `json:"data,omitempty"`
 }
 
 // TypeHierarchySupertypesParams is the params for typeHierarchy/supertypes.
