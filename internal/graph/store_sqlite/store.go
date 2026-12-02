@@ -66,6 +66,8 @@ type backgroundCheckpointCoordination struct {
 }
 
 type storeCore struct {
+	symbolSearchErrorCounts symbolSearchErrorCounters
+
 	// payloadInputIdentity is an opaque process-unique value, not an owner handle.
 	payloadInputIdentity atomic.Uint64
 
@@ -3974,23 +3976,25 @@ func (s *Store) queryEdgesSQL(q string, args ...any) []*graph.Edge {
 
 // scanEdgeRows is queryEdgesSQL's scan over already-open rows; it closes them.
 func (s *Store) scanEdgeRows(rows *sql.Rows) []*graph.Edge {
+	out, err := s.scanEdgeRowsContext(rows)
+	panicOnFatal(err)
+	return out
+}
+
+func (s *Store) scanEdgeRowsContext(rows *sql.Rows) ([]*graph.Edge, error) {
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
 		e, err := s.scanEdgeCursor(rows)
 		if err != nil {
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 		if e == nil {
 			continue
 		}
 		out = append(out, e)
 	}
-	if err := rows.Err(); err != nil {
-		panicOnFatal(err)
-	}
-	return out
+	return out, rows.Err()
 }
 
 // queryNodesSQL is the node-shaped sibling of queryEdgesSQL, with the same
@@ -4083,8 +4087,19 @@ func (s *Store) GetNodesByIDs(ids []string) map[string]*graph.Node {
 // caller sees the same map[name][]*Node it would have built by
 // calling FindNodesByName N times.
 func (s *Store) FindNodesByNames(names []string) map[string][]*graph.Node {
+	results, _ := s.findNodesByNames(context.Background(), names, false)
+	return results
+}
+
+// FindNodesByNamesContext keeps the batched exact-name lookup cancellable.
+func (s *Store) FindNodesByNamesContext(ctx context.Context, names []string) (map[string][]*graph.Node, error) {
+	result, err := s.findNodesByNames(ctx, names, true)
+	return checkedSymbolRead(s, ctx, result, err)
+}
+
+func (s *Store) findNodesByNames(ctx context.Context, names []string, checked bool) (map[string][]*graph.Node, error) {
 	if len(names) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(names))
 	uniq := make([]string, 0, len(names))
@@ -4110,14 +4125,24 @@ func (s *Store) FindNodesByNames(names []string) map[string][]*graph.Node {
 			args = append(args, name)
 		}
 		args = append(args, s.viewGen)
-		for _, n := range s.queryNodesSQL(q, args...) {
+		var nodes []*graph.Node
+		if checked {
+			var err error
+			nodes, err = s.queryNodesSQLContext(ctx, q, args...)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			nodes = s.queryNodesSQL(q, args...)
+		}
+		for _, n := range nodes {
 			if n == nil {
 				continue
 			}
 			out[n.Name] = append(out[n.Name], n)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // -- BulkLoader implementation -------------------------------------------

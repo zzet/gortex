@@ -362,6 +362,19 @@ func TestResolveGortexHookBinaryFrom(t *testing.T) {
 			want:     "/usr/local/bin/gortex",
 		},
 		{
+			name:    "stable suffixed binary keeps its installer path",
+			exe:     "/opt/fixture tools/gortex.dev",
+			lookErr: notFound,
+			same:    sameFalse,
+			want:    "/opt/fixture tools/gortex.dev",
+		},
+		{
+			name:     "relative PATH result stays a bare launch",
+			lookPath: "./tools/gortex",
+			same:     sameFalse,
+			want:     "gortex",
+		},
+		{
 			name:    "nothing resolvable -> bare gortex last resort",
 			exe:     "",
 			exeErr:  errors.New("os.Executable failed"),
@@ -375,6 +388,9 @@ func TestResolveGortexHookBinaryFrom(t *testing.T) {
 			got := resolveGortexHookBinaryFrom(tc.exe, tc.exeErr, tc.lookPath, tc.lookErr, tc.same)
 			if got != tc.want {
 				t.Errorf("resolveGortexHookBinaryFrom() = %q, want %q", got, tc.want)
+			}
+			if !IsGortexHookLaunchBinary(got) {
+				t.Errorf("installer generated an unrecognized hook binary %q", got)
 			}
 			// Map each resolver output to the concrete file it launches:
 			// an absolute path is itself; the bare name resolves via PATH

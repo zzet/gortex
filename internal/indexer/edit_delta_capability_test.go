@@ -65,6 +65,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"anonymous{Counts}":                                    "asserted by the chain fold on the store's stepped fold (its copy counts), never on a store or a delta",
 	"anonymous{InterruptionCounts}":                        "asserted by the chain fold on its stepped fold operation (interrupted transactions and page-budget reductions), never on a store or a delta",
 	"graph.GenerationLayerIdentity":                        "a capability of the published chain layers a delta composes over (their generation id keys the kept rows), asserted on those layers, never on the delta",
+	"anonymous{NodeByIDContext}":                           "checked point read on the selected stored overlay layer; the mutable delta layer uses its in-memory NodeByID and DeltaWriter resolves through its composed GetNode and GetNodesByIDs",
 	"graph.OverlayDetachedSummaryReader":                   "a capability of the immutable overlay layers a delta composes over, asserted on the layers below, never on the delta",
 	"graph.RefFactsChainSplitter":                          "asserted by a delta on the view below it (its base) to split the chain's facts from the kept stack, never on the delta itself",
 	"anonymous{EdgesByKindKindFirst}":                      "asserted by the delta on the store at the bottom of its own stack (the kind-first scan of a whole corpus), never on the delta",

@@ -22,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/excludes"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -50,6 +51,9 @@ const (
 // ErrCheckoutNotTracked reports a lifecycle operation aimed at a path or
 // prefix that names nothing this daemon tracks.
 var ErrCheckoutNotTracked = errors.New("indexer: no tracked repository matches")
+
+// ErrTrackConfigPersistence reports that a live registration could not be saved.
+var ErrTrackConfigPersistence = errors.New("track could not save global config")
 
 // errNoCatalog reports a flow that only means anything against a catalog: the
 // mode changes are moves between catalog rows, so a store without one has no
@@ -803,9 +807,14 @@ func (l *CheckoutLifecycle) Register(
 	}
 
 	l.attachWatcher(out.Prefix)
-	l.saveConfig("track")
+	configErr := l.flushConfig("track")
 	_ = l.reconcileFamilyNow(ctx, out.FamilyID, absPath)
 	l.notifyTrackedSetChanged()
+	// The live registration is complete. A retry can flush the same entry
+	// without re-indexing. Reload already got its intent from configuration.
+	if configErr != nil && source != TrackSourceConfig {
+		return out, fmt.Errorf("%w: %w", ErrTrackConfigPersistence, configErr)
+	}
 	return out, nil
 }
 
@@ -2473,6 +2482,7 @@ func (l *CheckoutLifecycle) finishCheckoutActivation(checkoutID string) {
 // pass through it would only re-derive the same dormant verdict.
 func (l *CheckoutLifecycle) activateCheckout(ctx context.Context, checkoutID string) {
 	defer l.finishCheckoutActivation(checkoutID)
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
 	if l.startCheckoutCoordinator(ctx, checkoutID) {
 		l.prioritizeCheckout(checkoutID)
 	}
@@ -2637,6 +2647,9 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 	}
 	l.stopAwaitingPrimary(primaryGraphID, checkout.CheckoutID)
 	l.clearCoordinatorStartFailure(checkout.CheckoutID)
+	if gitcmd.ClassFromContext(ctx) == gitcmd.Interactive {
+		coordinator.selectionGitDemand.Store(true)
+	}
 	coordinator.Signal("checkout registered")
 }
 
@@ -4740,16 +4753,22 @@ func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix str
 	}
 }
 
-// saveConfig flushes the tracked-repository list. The indexer mutates it in
-// memory; without this the change vanishes on the next restart.
+// saveConfig is the best-effort flush used by background maintenance.
 func (l *CheckoutLifecycle) saveConfig(reason string) {
+	_ = l.flushConfig(reason)
+}
+
+// flushConfig saves the tracked-repository list the indexer updates in memory.
+func (l *CheckoutLifecycle) flushConfig(reason string) error {
 	if l.cfgMgr == nil {
-		return
+		return nil
 	}
-	if err := l.cfgMgr.Global().Save(); err != nil {
+	err := l.cfgMgr.Global().Save()
+	if err != nil {
 		l.logger.Warn("checkout lifecycle: save config failed",
 			zap.String("reason", reason), zap.Error(err))
 	}
+	return err
 }
 
 // notifyTrackedSetChanged tells the query surface that the tracked set moved,
