@@ -85,6 +85,53 @@ func TestInitialCopyYieldsAfterSQLAndRollsBackBeforeWriter(t *testing.T) {
 	}
 }
 
+func TestInitialCopyRetryWithExhaustedReserve(t *testing.T) {
+	s := openCatalogStore(t)
+	// A retry that already needs the whole limit cannot also accommodate
+	// the committed prefix; report budget exhaustion before another copy.
+	if err := s.CheckGenerationCopyRetry(&initialCopyYield{cause: ErrGenerationCopyYielded, written: initialCopyWALLimit}); !errors.Is(err, ErrGenerationCopyWALBudget) {
+		t.Fatalf("exhausted reserve: %v", err)
+	}
+}
+
+func TestInitialCopySpillMayExceedRetryBudget(t *testing.T) {
+	s := openCatalogStore(t)
+	s.stopCheckpointLoop()
+	to := reservedGeneration(t, s, "budget")
+	h, err := s.AtManagedGeneration(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := walFileSize(s.dbPath+"-wal") + 64<<10
+	entered := false
+	err = s.withInitialCopyRetryBudget(t.Context(), h, nil, 1, func(ctx context.Context, tx *sql.Tx) error {
+		// First attempts are never subject to retry headroom, even when the
+		// existing WAL is already over budget. Force spills before COMMIT.
+		if _, err := tx.ExecContext(ctx, "PRAGMA cache_size=8"); err != nil {
+			return err
+		}
+		entered = true
+		_, err := tx.ExecContext(ctx, `INSERT INTO nodes(id,view_gen,kind,name,file_path,repo_prefix) VALUES ('wide',?,'function',hex(zeroblob(?)),'repo/x.go','repo')`, to, limit)
+		return err
+	})
+	if !entered || err != nil {
+		t.Fatalf("entered=%t err=%v", entered, err)
+	}
+	if size := walFileSize(s.dbPath + "-wal"); size <= limit {
+		t.Fatalf("fixture did not exceed budget: WAL size %d <= %d", size, limit)
+	}
+	if h.GetNode("wide") == nil {
+		t.Fatal("first copy lost committed payload")
+	}
+	if err := s.AddBatchChecked([]*graph.Node{{ID: "after-budget", Name: "after-budget", Kind: graph.KindFunction}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	err = s.withInitialCopyRetryBudget(t.Context(), h, &initialCopyYield{cause: ErrGenerationCopyYielded}, 1, func(context.Context, *sql.Tx) error { t.Fatal("started retry with no headroom"); return nil })
+	if !errors.Is(err, ErrGenerationCopyWALBudget) {
+		t.Fatal(err)
+	}
+}
+
 func TestInitialCopyCancellationRollsBackAndLeavesWriterUsable(t *testing.T) {
 	store := openCatalogStore(t)
 	store.stopCheckpointLoop()
