@@ -102,7 +102,7 @@ func TestPrepareWorkspaceConfigNilLookupReusesRootSnapshot(t *testing.T) {
 	root := t.TempDir()
 	cm, err := NewConfigManager(filepath.Join(t.TempDir(), "global.yaml"))
 	require.NoError(t, err)
-	cm.Global().Repos = []RepoEntry{{Path: root, Name: "src", Exclude: []string{"repo-only"}}}
+	cm.Global().ReplaceRepos([]RepoEntry{{Path: root, Name: "src", Exclude: []string{"repo-only"}}})
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".gortex.yaml"), []byte("workspace: team\n"), 0o644))
 	for range 3 {
 		cfg, publish := cm.PrepareWorkspaceConfig("src", root, nil)

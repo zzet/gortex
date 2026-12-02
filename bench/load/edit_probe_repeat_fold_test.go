@@ -162,6 +162,71 @@ func TestEditProbeRepeatFoldKeepsBurstUnderRawCap(t *testing.T) {
 	}
 }
 
+func TestEditProbeTOONOracleBudgetPreservesAnotherWitness(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	corpus := editProbeRenameCorpus(t, "go", 1)
+	corpus.EditKind, corpus.EditOutput = "delete", "toon"
+	plan, err := makeEditProbePlan(corpus, 42, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := plan.Steps[0]
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, corpus.File), []byte(corpus.EditInitialContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var searchCalls atomic.Int64
+	allowText := make(chan struct{})
+	old := step.Marker + "Before"
+	stale := fmt.Sprintf("results[1]{id}:\n  %q\ntotal: 1\ntruncated: false\npadding: %s", "fixture/"+step.BeforeSymbol, strings.Repeat("x", 5<<10))
+	run := newEditProbeStubRun(t, ctx, corpus, plan, root, 1, func(frame stubFrame) (any, *rpcError) {
+		args, _ := frame.Params["arguments"].(map[string]any)
+		switch frame.Params["name"].(string) + "." + fmt.Sprint(args["operation"]) {
+		case "search.symbols":
+			searchCalls.Add(1)
+			return json.RawMessage(outputWire(stale, nil)), nil
+		case "search.text":
+			select {
+			case <-allowText:
+				return json.RawMessage(outputWire(fmt.Sprintf("matches[0]:\ncount: 0\nquery: %s\ntruncated: false", old), nil)), nil
+			default:
+			}
+		}
+		return json.RawMessage(outputWire("truncated: true", nil)), nil
+	})
+	s := run.states[0]
+	s.rawLimit = 256 << 10
+	s.started = time.Now()
+	run.activate(ctx, step)
+	defer s.stopProbes()
+	budgetReached := false
+	for {
+		s.mu.Lock()
+		textCorrect := s.record.FirstCorrect["text"].Value != nil
+		searchReason := s.record.FirstCorrect["search_visible"].Reason
+		s.mu.Unlock()
+		if !budgetReached && searchReason == editProbeOracleBudgetReason {
+			budgetReached = true
+			close(allowText)
+		}
+		if textCorrect {
+			break
+		}
+		if waitContext(ctx, editProbePeriod) != nil {
+			t.Fatal("capped search did not preserve the later text witness", searchReason)
+		}
+	}
+	s.stopProbes()
+	s.finishRaw()
+	if searchCalls.Load() != 4 || s.record.FirstCorrect["search_visible"].Value != nil || s.sinkErr != nil {
+		t.Fatalf("search calls=%d, first correct=%v, spool error=%v", searchCalls.Load(), s.record.FirstCorrect["search_visible"], s.sinkErr)
+	}
+	if spool := s.sink.(*editProbeHeldSink).data.String(); !strings.Contains(spool, `"event":"oracle_budget_reached"`) || !strings.Contains(spool, "padding:") {
+		t.Fatal("missing terminal budget marker or original search evidence")
+	}
+}
+
 func editProbePaddedReply(t *testing.T, reply any, padding string) any {
 	t.Helper()
 	envelope, _ := reply.(map[string]any)

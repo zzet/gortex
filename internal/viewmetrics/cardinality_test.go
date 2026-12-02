@@ -75,7 +75,7 @@ func TestEverySeriesIsDeclaredOnce(t *testing.T) {
 		t.Fatal("the catalog declares no series")
 	}
 	for _, series := range names {
-		if !strings.HasPrefix(series, "views_") {
+		if !strings.HasPrefix(series, "views_") && !strings.HasPrefix(series, "gitcmd_") {
 			t.Errorf("series %q does not carry the subsystem prefix", series)
 		}
 		seen := map[string]bool{}

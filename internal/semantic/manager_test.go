@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -316,6 +317,45 @@ func TestManager_LSPRouter_RoundTrip(t *testing.T) {
 	r := &fakeRouter{}
 	mgr.SetLSPRouter(r)
 	assert.Same(t, r, mgr.LSPRouter())
+}
+
+func TestManager_EnrichAll_LogsEagerLSPSkipForEligibleRepositoryOnce(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	mgr := NewManager(Config{Enabled: true}, zap.New(core))
+	r := &fakeRouter{
+		specs:     []string{"clangd", "rust-analyzer"},
+		available: map[string]bool{"clangd": true},
+		languages: map[string][]string{"clangd": {"c", "cpp"}, "rust-analyzer": {"rust"}},
+	}
+	mgr.SetLSPRouter(r)
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "cpp/main.cpp::main", Kind: graph.KindFunction, FilePath: "cpp/main.cpp", Language: "cpp", RepoPrefix: "cpp"})
+	g.AddNode(&graph.Node{ID: "go/main.go::main", Kind: graph.KindFunction, FilePath: "go/main.go", Language: "go", RepoPrefix: "go"})
+	g.AddNode(&graph.Node{ID: "rust/main.rs::main", Kind: graph.KindFunction, FilePath: "rust/main.rs", Language: "rust", RepoPrefix: "rust"})
+	roots := map[string]string{"cpp": "/cpp", "go": "/go", "rust": "/rust"}
+	skipMessage := "semantic enrichment: eager LSP batch disabled"
+	for _, opts := range []EnrichOptions{
+		{MinLanguageNodes: 2},
+		{CommittedTreeOnly: true},
+		{Languages: []string{"go"}},
+	} {
+		results, _, err := mgr.EnrichAll(g, roots, opts)
+		require.NoError(t, err)
+		assert.Empty(t, results)
+		assert.Empty(t, logs.FilterMessage(skipMessage).All())
+	}
+	for range 2 {
+		results, _, err := mgr.EnrichAll(g, roots, EnrichOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, results)
+	}
+	for _, call := range r.calls {
+		assert.NotContains(t, call, "ProviderForSpec")
+	}
+	entries := logs.FilterMessage(skipMessage).All()
+	require.Len(t, entries, 1)
+	assert.Equal(t, "cpp", entries[0].ContextMap()["repo"])
+	assert.Contains(t, entries[0].ContextMap()["hint"], "GORTEX_LSP_EAGER=1")
 }
 
 // TestManager_EnrichAll_RoutesThroughLSPRouter — when a router is

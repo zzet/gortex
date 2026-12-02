@@ -96,11 +96,7 @@ func headPriorFingerprintsExcept(idx *Indexer, rootPath, sha, key string, unkept
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd, err := gitcmd.Command(ctx, rootPath, "cat-file", "blob", sha+":"+rel)
-		if err != nil {
-			return nil, false
-		}
-		out, err := cmd.Output()
+		out, err := gitcmd.Run(ctx, rootPath, "cat-file", "blob", sha+":"+rel)
 		return out, err == nil
 	}
 	return func(absPath string, priorNodes []*graph.Node) (fileDeltaFingerprints, derivedFingerprints, bool) {

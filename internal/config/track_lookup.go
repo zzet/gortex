@@ -37,25 +37,24 @@ func (cm *ConfigManager) RepoTrackSnapshot() *RepoTrackSnapshot {
 	gc := cm.Global()
 	cm.lookupMu.Lock()
 	defer cm.lookupMu.Unlock()
-	globalConfigMu.Lock()
-	defer globalConfigMu.Unlock()
-	if cm.trackGlobal == gc && cm.trackRevision == gc.repoRevision && cm.trackSnapshot != nil {
+	v := gc.repoView()
+	if cm.trackGlobal == gc && cm.trackRevision == v.revision && cm.trackSnapshot != nil {
 		return cm.trackSnapshot
 	}
 	s := &RepoTrackSnapshot{byPrefix: make(map[string][]RepoEntry), byBase: make(map[string][]RepoEntry)}
 	// Prefix ownership follows the existing top-level admission contract.
 	// Project-only entries still supply overrides through the root lookup.
-	for _, entry := range gc.Repos {
+	for _, entry := range v.repos {
 		entry.Exclude = append([]string(nil), entry.Exclude...)
 		prefix := ResolvePrefix(entry)
 		s.byPrefix[prefix] = append(s.byPrefix[prefix], entry)
 	}
-	for _, entry := range gc.repoEntriesLocked() {
+	for _, entry := range v.allEntries() {
 		entry.Exclude = append([]string(nil), entry.Exclude...)
 		base := pathkey.IdentityKey(filepath.Base(entry.Path))
 		s.byBase[base] = append(s.byBase[base], entry)
 	}
-	cm.trackGlobal, cm.trackRevision, cm.trackSnapshot = gc, gc.repoRevision, s
+	cm.trackGlobal, cm.trackRevision, cm.trackSnapshot = gc, v.revision, s
 	return s
 }
 

@@ -69,24 +69,43 @@ enrichment to reference confirmation — see
 
 ## Enabling a server
 
-Add it to `.gortex.yaml`:
+Installing a supported server on the daemon's `PATH` usually registers it
+automatically. To configure one explicitly, add it to the daemon's
+`.gortex.yaml`. For example, this enables clangd for index-time enrichment:
 
 ```yaml
 semantic:
   enabled: true
-  mode: typecheck     # or "callgraph"
+  eager_lsp: true
   providers:
-    - name: gopls
-      enabled: true
-    - name: rust-analyzer
-      enabled: true
-    - name: pyright
+    - name: clangd
       enabled: true
 ```
 
-Names match the **Spec name** column above. The router pre-registers
-every enabled spec at boot but does not spawn anything yet —
-subprocesses start the first time a tool calls into them.
+Names match the **Spec name** column above. A registered server can start
+on demand. The index-time LSP batch pass is off by default. To enable it,
+set `semantic.eager_lsp: true` or start the daemon with
+`GORTEX_LSP_EAGER=1`. The environment value overrides the config
+(`GORTEX_LSP_EAGER=0` disables the batch pass). This setting applies to
+all tracked repositories. Each pass still requires an available provider
+and eligible indexed symbols. For full clangd enrichment, supply a
+compilation database as described below.
+
+The daemon reads these batch settings at startup. Use
+`gortex daemon start --config /path/to/daemon.yaml` to select the file
+explicitly. Without `--config`, the daemon reads `.gortex.yaml` from its
+config directory (`~/.gortex` by default, or `$XDG_CONFIG_HOME/gortex`
+when set). Any `.gortex.yaml` in the daemon's starting directory is
+layered over it, subject to the repository-local execution policy.
+The operator config or an explicit `--config` path is the usual place
+to declare providers.
+
+`gortex track` writes `config.yaml` in the config directory to keep the
+repository roster. A `semantic:` block is preserved when the roster is
+updated. Reading the roster does not load batch settings. Tracking a
+repository does not read its `.gortex.yaml` for batch settings.
+Its repository-level indexing settings, including `semantic.skip_embed`
+and `semantic.skip_search`, still apply.
 
 ## Installing the underlying servers
 
@@ -255,7 +274,7 @@ Tools the import has been run against:
 | ----------------------- | -------------------------------- | ----- |
 | C#                      | `scip-dotnet` 0.2.16             | Run on a 19,900-file repository with several solutions. `index` with no path uses the solution in the repository root; list the solutions after `index` when there are several or they live in subdirectories. |
 | Rust                    | `rust-analyzer scip` (1.95.0)    | Small sample only. Calls through a trait object and a generic resolve. |
-| TypeScript / JavaScript | `scip-typescript` 0.5.2          | Small sample only. Needs a `tsconfig.json` in the repository root, or add `--infer-tsconfig`. Calls through an interface method are not attributed, because the TypeScript extractor emits no node for an interface's method signatures. |
+| TypeScript / JavaScript | `scip-typescript` 0.5.2          | Small sample only. Needs a `tsconfig.json` in the repository root, or add `--infer-tsconfig`. Calls through an interface method were not attributed in that run, which predates the TypeScript extractor emitting a node for each interface method signature. |
 | Python                  | `scip-python` 0.6.8              | Two repositories of about 300 Python files each, in under 30 seconds. It reads every Python file under the repository root, tracked or not, so a local virtual environment or generated output inside the checkout multiplies its work: one such checkout had not finished after 46 minutes, and its tracked files alone took four. It also needs git, or `--project-version`, to name the project. On Windows this release stops at start-up with an invalid regular expression error (it builds a pattern from the path separator), so it needs a fixed build there. |
 
 ## Lifecycle

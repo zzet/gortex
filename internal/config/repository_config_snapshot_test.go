@@ -61,10 +61,10 @@ func TestPrepareWorkspaceConfigSnapshotOverridesMergedCache(t *testing.T) {
 	cm, err := NewConfigManager(filepath.Join(t.TempDir(), "global.yaml"))
 	require.NoError(t, err)
 	gc := cm.Global()
-	gc.Repos = []RepoEntry{{Path: root, Name: "src", Exclude: []string{"snapshot-only"}}}
+	gc.ReplaceRepos([]RepoEntry{{Path: root, Name: "src", Exclude: []string{"snapshot-only"}}})
 	cm.LoadWorkspaceConfig("src", root)
 	lookup := gc.SnapshotRepoPaths()
-	gc.Repos[0].Exclude = []string{"live-only"}
+	gc.UpdateRepoByPrefix("src", func(entry *RepoEntry) { entry.Exclude = []string{"live-only"} })
 	live := cm.GetRepoConfig("src")
 	require.Contains(t, live.Index.Exclude, "live-only")
 	prepared, _ := cm.PrepareWorkspaceConfig("src", root, lookup)
@@ -82,9 +82,7 @@ func TestSnapshotRepoPathsMissReturnsDetachedEntry(t *testing.T) {
 	require.NoError(t, gc.AddRepo(RepoEntry{Path: root, Name: "late"}))
 	entry := lookup(root)
 	require.NotNil(t, entry)
-	globalConfigMu.Lock()
-	gc.Repos[0] = RepoEntry{Path: root, Name: "replacement"}
-	globalConfigMu.Unlock()
+	gc.ReplaceRepos([]RepoEntry{{Path: root, Name: "replacement"}})
 	assert.Equal(t, "late", entry.Name, "a returned snapshot entry must not alias a mutable live slice")
 	assert.Equal(t, "replacement", lookup(root).Name, "the next miss must see current config")
 }
@@ -93,7 +91,7 @@ func TestEffectiveExcludeForRootKeepsRegisteredRepoOverrides(t *testing.T) {
 	registered, checkout := t.TempDir(), t.TempDir()
 	cm, err := NewConfigManager(filepath.Join(t.TempDir(), "global.yaml"))
 	require.NoError(t, err)
-	cm.Global().Repos = []RepoEntry{{Path: registered, Name: "src", Exclude: []string{"selected/secrets/**"}}}
+	cm.Global().ReplaceRepos([]RepoEntry{{Path: registered, Name: "src", Exclude: []string{"selected/secrets/**"}}})
 	cm.LoadWorkspaceConfig("src", registered)
 	require.NoError(t, os.WriteFile(filepath.Join(checkout, ".gitignore"), []byte("checkout-only\n"), 0o644))
 	patterns := cm.EffectiveExcludeForRoot("src", checkout)

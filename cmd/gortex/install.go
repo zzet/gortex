@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/claudecode"
+	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
@@ -223,10 +224,12 @@ func runInstall(cmd *cobra.Command, _ []string) (err error) {
 	}
 
 	opts = agents.ApplyOpts{DryRun: installDryRun, Force: installForce}
+	agentFilesLocked := false
 	if !installDryRun {
 		// Hold the generated-files lock across the writes and their record,
 		// so a refresh pass that read an older copy cannot overwrite them.
 		if unlock, ok := lockAgentFiles(agentRefreshManifestPath(), true); ok {
+			agentFilesLocked = true
 			defer unlock()
 		}
 	}
@@ -234,7 +237,12 @@ func runInstall(cmd *cobra.Command, _ []string) (err error) {
 	prog.Stage(stageAdapters, fmt.Sprintf("%d adapter(s)", len(selected)))
 	for _, a := range selected {
 		prog.Sub(a.Name())
-		r, applyErr := a.Apply(env, opts)
+		adapterEnv := env
+		if a.Name() == codex.Name && !installDryRun && !agentFilesLocked && env.InstallGlobalInstructions {
+			adapterEnv.InstallGlobalInstructions = false
+			fmt.Fprintln(cmd.ErrOrStderr(), "[gortex install] warning: could not lock agent files; retry to install Codex instructions")
+		}
+		r, applyErr := a.Apply(adapterEnv, opts)
 		if applyErr != nil {
 			// Claude Code is load-bearing — propagate. Other
 			// adapters warn so one broken editor doesn't abort.

@@ -322,6 +322,10 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		phase := time.Now()
 		mi.graph.AddBatch(nil, prior.hierarchy)
 		report.HierarchyRepublished = len(prior.hierarchy)
+		// The prior rows of a store indexed by an earlier version can hold
+		// implements guesses for languages that implement by declaration;
+		// republishing must not keep them alive.
+		resolver.New(mi.graph).DropDeclaredLanguageGuesses(prior.hierarchy)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 && republishHierarchy {
 		// The files' hierarchy is as it was, so the inference would land
@@ -331,6 +335,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		phase := time.Now()
 		if len(prior.hierarchy) > 0 {
 			mi.graph.AddBatch(nil, prior.hierarchy)
+			resolver.New(mi.graph).DropDeclaredLanguageGuesses(prior.hierarchy)
 		}
 		report.HierarchyRepublished = len(prior.hierarchy)
 		report.HierarchyMs += time.Since(phase).Milliseconds()

@@ -73,6 +73,52 @@ func TestCSharpExtractor_ClassWithMethods(t *testing.T) {
 	}
 }
 
+// Regression for #1728: consuming an escaped quote as part of the closing
+// delimiter can leave the entire declaration absent from the parse tree.
+func TestCSharpExtractor_VerbatimInterpolation(t *testing.T) {
+	tests := []struct {
+		name    string
+		literal string
+	}{
+		{"at-dollar", `@$"hello ""{databaseName}"""`},
+		{"dollar-at", `$@"hello ""{databaseName}"""`},
+		{"verbatim-without-hole", `@"hello "" world"`},
+		{"verbatim-without-escape", `@$"hello {databaseName}"`},
+		{"regular-interpolation", `$"hello \"{databaseName}\""`},
+		{"raw-interpolation", `$"""hello "{databaseName}" world"""`},
+	}
+
+	e := NewCSharpExtractor()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := []byte(`namespace Repro;
+
+public class Repro
+{
+    private static void M(string databaseName)
+    {
+        var s = ` + tt.literal + `;
+    }
+}
+`)
+			result, err := e.Extract("Repro.cs", src)
+			require.NoError(t, err)
+
+			types := nodesOfKind(result.Nodes, graph.KindType)
+			if assert.Len(t, types, 1) {
+				assert.Equal(t, "Repro", types[0].Name)
+			}
+			methods := nodesOfKind(result.Nodes, graph.KindMethod)
+			if assert.Len(t, methods, 1) {
+				assert.Equal(t, "M", methods[0].Name)
+			}
+			files := nodesOfKind(result.Nodes, graph.KindFile)
+			require.Len(t, files, 1)
+			assert.NotContains(t, files[0].Meta, "parse_health")
+		})
+	}
+}
+
 func TestCSharpExtractor_Interface(t *testing.T) {
 	src := []byte(`public interface IUserService {
     User FindById(string id);
@@ -134,6 +180,12 @@ func TestCSharpExtractor_InterfaceMembers(t *testing.T) {
 	require.NotNil(t, describe, "default interface method node")
 	assert.Equal(t, graph.KindMethod, describe.Kind)
 	assert.Equal(t, true, describe.Meta["iface_member"])
+	// Only the body-less declarations are "bodyless": the default method is
+	// code, and the dead-code report must be able to tell it apart.
+	assert.Equal(t, true, t1.Meta["bodyless"])
+	assert.Equal(t, true, t2.Meta["bodyless"])
+	assert.Equal(t, true, count.Meta["bodyless"])
+	assert.Nil(t, describe.Meta["bodyless"], "a default implementation has a body")
 	assert.Nil(t, nodeByID(result.Nodes, "ITruncator.cs::Describe"),
 		"default method must not leak as a bare function")
 

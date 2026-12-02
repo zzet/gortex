@@ -22,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/excludes"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -50,6 +51,9 @@ const (
 // ErrCheckoutNotTracked reports a lifecycle operation aimed at a path or
 // prefix that names nothing this daemon tracks.
 var ErrCheckoutNotTracked = errors.New("indexer: no tracked repository matches")
+
+// ErrTrackConfigPersistence reports that a live registration could not be saved.
+var ErrTrackConfigPersistence = errors.New("track could not save global config")
 
 // errNoCatalog reports a flow that only means anything against a catalog: the
 // mode changes are moves between catalog rows, so a store without one has no
@@ -803,9 +807,14 @@ func (l *CheckoutLifecycle) Register(
 	}
 
 	l.attachWatcher(out.Prefix)
-	l.saveConfig("track")
+	configErr := l.flushConfig("track")
 	_ = l.reconcileFamilyNow(ctx, out.FamilyID, absPath)
 	l.notifyTrackedSetChanged()
+	// The live registration is complete. A retry can flush the same entry
+	// without re-indexing. Reload already got its intent from configuration.
+	if configErr != nil && source != TrackSourceConfig {
+		return out, fmt.Errorf("%w: %w", ErrTrackConfigPersistence, configErr)
+	}
 	return out, nil
 }
 
@@ -1720,7 +1729,22 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 	}
 
 	wanted := map[string]bool{}
-	for _, entry := range l.cfgMgr.Global().Repos {
+	configured := l.cfgMgr.Global().ReposSnapshot()
+	for i, entry := range configured {
+		// A configured bare repository root is tracked as its HEAD worktree
+		// under the bare entry's prefix — the same mapping warmup and
+		// registration apply. One that cannot be mapped right now keeps the
+		// prefix it already has; one whose worktree is configured on its own
+		// is that entry's business.
+		if mapped, ok, mapErr := l.mi.mapBareRootEntry(ctx, entry); mapErr != nil {
+			wanted[config.ResolvePrefix(entry)] = true
+			continue
+		} else if ok {
+			if configuredElsewhere(configured, i, mapped.Path) {
+				continue
+			}
+			entry = mapped
+		}
 		abs, err := filepath.Abs(entry.Path)
 		if err != nil {
 			abs = entry.Path
@@ -2134,7 +2158,7 @@ func (l *CheckoutLifecycle) knownFamilies(ctx context.Context) []familyProbe {
 	if l.cfgMgr == nil {
 		return out
 	}
-	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 		abs, err := filepath.Abs(entry.Path)
 		if err != nil {
 			abs = entry.Path
@@ -2458,6 +2482,7 @@ func (l *CheckoutLifecycle) finishCheckoutActivation(checkoutID string) {
 // pass through it would only re-derive the same dormant verdict.
 func (l *CheckoutLifecycle) activateCheckout(ctx context.Context, checkoutID string) {
 	defer l.finishCheckoutActivation(checkoutID)
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
 	if l.startCheckoutCoordinator(ctx, checkoutID) {
 		l.prioritizeCheckout(checkoutID)
 	}
@@ -2622,6 +2647,9 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 	}
 	l.stopAwaitingPrimary(primaryGraphID, checkout.CheckoutID)
 	l.clearCoordinatorStartFailure(checkout.CheckoutID)
+	if gitcmd.ClassFromContext(ctx) == gitcmd.Interactive {
+		coordinator.selectionGitDemand.Store(true)
+	}
 	coordinator.Signal("checkout registered")
 }
 
@@ -4327,7 +4355,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	}
 	configuredRepos := 0
 	if l.cfgMgr != nil {
-		configuredRepos = len(l.cfgMgr.Global().Repos)
+		configuredRepos = len(l.cfgMgr.Global().ReposSnapshot())
 	}
 	seedStarted := time.Now()
 	logger.Info("checkout lifecycle seed started",
@@ -4422,7 +4450,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	var recordErrs []error
 	seeded := map[string]string{}
 	if l.cfgMgr != nil {
-		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 			abs, err := filepath.Abs(entry.Path)
 			if err != nil {
 				abs = entry.Path
@@ -4725,16 +4753,22 @@ func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix str
 	}
 }
 
-// saveConfig flushes the tracked-repository list. The indexer mutates it in
-// memory; without this the change vanishes on the next restart.
+// saveConfig is the best-effort flush used by background maintenance.
 func (l *CheckoutLifecycle) saveConfig(reason string) {
+	_ = l.flushConfig(reason)
+}
+
+// flushConfig saves the tracked-repository list the indexer updates in memory.
+func (l *CheckoutLifecycle) flushConfig(reason string) error {
 	if l.cfgMgr == nil {
-		return
+		return nil
 	}
-	if err := l.cfgMgr.Global().Save(); err != nil {
+	err := l.cfgMgr.Global().Save()
+	if err != nil {
 		l.logger.Warn("checkout lifecycle: save config failed",
 			zap.String("reason", reason), zap.Error(err))
 	}
+	return err
 }
 
 // notifyTrackedSetChanged tells the query surface that the tracked set moved,

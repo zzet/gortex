@@ -1,7 +1,7 @@
 package codex
 
 import (
-	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,9 +50,8 @@ type InstallState struct {
 //
 // Codex takes hooks from a hooks.json *and* from inline [hooks] tables in
 // config.toml, and merges the two when both are in the same layer — so every
-// hook declared twice runs twice. Counting per file is what lets a caller see
-// that, and what keeps "Gortex wrote these" (config.toml, the only
-// representation this package writes) apart from "the user wrote these".
+// hook declared twice runs twice. Counting per file lets a caller locate
+// declarations even when user-layer hooks are spread over both files.
 type HookSource struct {
 	Path string `json:"path"`
 	// Format is "json" for a hooks.json and "toml" for inline [hooks].
@@ -162,13 +161,12 @@ func Inspect(home string) InstallState {
 // whether the file exists — a file that exists but does not parse is returned
 // with no entries, which is also what Codex will run from it.
 func inspectJSONHookFile(path string) (HookSource, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
+	root, err := readCodexJSONHooks(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return HookSource{}, false
 	}
 	src := HookSource{Path: path, Format: "json", Hooks: map[string]int{}}
-	root := map[string]any{}
-	if json.Unmarshal(data, &root) != nil {
+	if err != nil {
 		return src, true
 	}
 	countGortexHooks(root, src.Hooks)
@@ -205,9 +203,8 @@ func totalHooks(hooks map[string]int) int {
 	return total
 }
 
-// countGortexHooks tallies Gortex-authored entries per event, reusing the
-// writer's own recognisers so a hook shape we install is always a hook shape
-// we can find again.
+// countGortexHooks tallies configured Gortex invocations, including manually
+// configured hooks that the installer treats as user-owned.
 func countGortexHooks(root map[string]any, out map[string]int) {
 	hooks, ok := root["hooks"].(map[string]any)
 	if !ok {
