@@ -52,6 +52,9 @@ const (
 // prefix that names nothing this daemon tracks.
 var ErrCheckoutNotTracked = errors.New("indexer: no tracked repository matches")
 
+// ErrTrackConfigPersistence reports that a live registration could not be saved.
+var ErrTrackConfigPersistence = errors.New("track could not save global config")
+
 // errNoCatalog reports a flow that only means anything against a catalog: the
 // mode changes are moves between catalog rows, so a store without one has no
 // automatic lane to move between.
@@ -804,9 +807,14 @@ func (l *CheckoutLifecycle) Register(
 	}
 
 	l.attachWatcher(out.Prefix)
-	l.saveConfig("track")
+	configErr := l.flushConfig("track")
 	_ = l.reconcileFamilyNow(ctx, out.FamilyID, absPath)
 	l.notifyTrackedSetChanged()
+	// The live registration is complete. A retry can flush the same entry
+	// without re-indexing. Reload already got its intent from configuration.
+	if configErr != nil && source != TrackSourceConfig {
+		return out, fmt.Errorf("%w: %w", ErrTrackConfigPersistence, configErr)
+	}
 	return out, nil
 }
 
@@ -4745,16 +4753,22 @@ func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix str
 	}
 }
 
-// saveConfig flushes the tracked-repository list. The indexer mutates it in
-// memory; without this the change vanishes on the next restart.
+// saveConfig is the best-effort flush used by background maintenance.
 func (l *CheckoutLifecycle) saveConfig(reason string) {
+	_ = l.flushConfig(reason)
+}
+
+// flushConfig saves the tracked-repository list the indexer updates in memory.
+func (l *CheckoutLifecycle) flushConfig(reason string) error {
 	if l.cfgMgr == nil {
-		return
+		return nil
 	}
-	if err := l.cfgMgr.Global().Save(); err != nil {
+	err := l.cfgMgr.Global().Save()
+	if err != nil {
 		l.logger.Warn("checkout lifecycle: save config failed",
 			zap.String("reason", reason), zap.Error(err))
 	}
+	return err
 }
 
 // notifyTrackedSetChanged tells the query surface that the tracked set moved,
