@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/zzet/gortex/internal/platform"
 )
@@ -131,4 +132,40 @@ func newestModTime(dir string) (time.Time, bool) {
 		}
 	}
 	return newest, true
+}
+
+// initResolverPerPageMessages are the resolver lines logged once per pending
+// page — two per 16k edges, several hundred on a large repository. Init's
+// output keeps the pass-level lines (start, periodic progress, tail phases,
+// completion) and drops these unless debug logging is on.
+var initResolverPerPageMessages = map[string]bool{
+	"resolver: prepare page indexes": true,
+	"resolver: warm lookup cache":    true,
+}
+
+// initResolverLogger is logger without the resolver's per-page lines.
+func initResolverLogger(logger *zap.Logger) *zap.Logger {
+	if logger == nil {
+		return nil
+	}
+	return logger.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+		return dropMessagesCore{Core: core, drop: initResolverPerPageMessages}
+	}))
+}
+
+// dropMessagesCore discards entries whose message is in drop, below debug.
+type dropMessagesCore struct {
+	zapcore.Core
+	drop map[string]bool
+}
+
+func (c dropMessagesCore) With(fields []zapcore.Field) zapcore.Core {
+	return dropMessagesCore{Core: c.Core.With(fields), drop: c.drop}
+}
+
+func (c dropMessagesCore) Check(entry zapcore.Entry, checked *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if c.drop[entry.Message] && !c.Core.Enabled(zapcore.DebugLevel) {
+		return checked
+	}
+	return c.Core.Check(entry, checked)
 }

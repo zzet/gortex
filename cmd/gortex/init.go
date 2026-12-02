@@ -656,9 +656,9 @@ func indexRepoForInit(ctx context.Context, root string, logger *zap.Logger) (gra
 	// about 8,000 files): past it a repository takes the direct-to-disk
 	// path, which is many times slower (#1746).
 	idx.ConfigureOneShotIndex(indexer.OneShotShadowBudgetBytes())
-	// Make a long resolve visible: pass starts, per-page preparation and
-	// periodic progress. A Nop logger (live progress surface) stays silent.
-	idx.SetResolverLogger(logger)
+	// Make a long resolve visible: pass start, periodic progress, tail
+	// phases, completion. A Nop logger (live progress surface) stays silent.
+	idx.SetResolverLogger(initResolverLogger(logger))
 	if _, ierr := idx.IndexCtx(ctx, root); ierr != nil {
 		cleanup()
 		return nil, nil, ierr

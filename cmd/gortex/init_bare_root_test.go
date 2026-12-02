@@ -209,6 +209,9 @@ func TestInitLargeRepoTakesInMemoryPathAndLogsResolver(t *testing.T) {
 	if resolverLines == 0 {
 		t.Fatal("the resolver logged nothing to init's logger")
 	}
+	if n := logs.FilterMessage("resolver: prepare page indexes").Len(); n != 0 {
+		t.Fatalf("init's output carries %d per-page resolver lines; only pass-level lines belong there", n)
+	}
 }
 
 func TestOneShotShadowBudgetHonoursOverride(t *testing.T) {
