@@ -339,6 +339,17 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	}
 	plan := resolveEmbeddedIndex(mcpIndex, launchCWD, global)
 	mcpIndex = plan.Index
+	// A bare repository root holds no source: index the worktree on its HEAD
+	// branch, as init and track do, instead of an empty graph (#1746).
+	if mcpIndex != "" {
+		if abs, absErr := filepath.Abs(mcpIndex); absErr == nil {
+			if mapped, mapErr := mapBareRoot(commandContext(cmd), abs, os.Stderr, "gortex mcp"); mapErr != nil {
+				fmt.Fprintf(os.Stderr, "[gortex] %v\n", mapErr)
+			} else {
+				mcpIndex = mapped
+			}
+		}
+	}
 	switch {
 	case plan.Refusal != "":
 		fmt.Fprintf(os.Stderr, "[gortex] no daemon available; embedded server serving an empty graph: %s\n", plan.Refusal)

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/gitstate"
 )
 
 // WorktreeInfo describes a directory's relationship to its git
@@ -115,8 +116,12 @@ func resolveWorktreeChecked(path string) (WorktreeInfo, error) {
 
 	info.IsWorktree = true
 	info.GitCommonDir = common
-	// The main checkout is the directory that contains the shared .git.
-	if filepath.Base(common) == ".git" {
+	// The main checkout is the directory that contains the shared .git —
+	// unless that .git is a bare repository (`git clone --bare <url>
+	// repo/.git` with worktrees beside it). A bare family has no main
+	// checkout, so MainRepoPath stays the queried worktree, exactly as for
+	// a bare hub whose git directory is not called `.git`.
+	if filepath.Base(common) == ".git" && !gitstate.IsBareGitDir(common) {
 		info.MainRepoPath = filepath.Dir(common)
 	}
 	return info, nil

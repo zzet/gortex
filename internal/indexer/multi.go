@@ -171,6 +171,11 @@ type MultiIndexer struct {
 	// it on every frame and must never wait behind mu.
 	repoLoads repoLoadTable
 
+	// bareRoots remembers, per configured bare repository root, the worktree
+	// that serves it or why none does (see configured_bare_roots.go). Keyed
+	// by absRepoRoot of the configured path.
+	bareRoots sync.Map
+
 	// shadowAdmission is process-wide, not per MultiIndexer. Every cold repo
 	// competes for the same weighted in-memory budget; repos that do not fit
 	// immediately stream to SQLite instead of waiting or overcommitting RAM.
@@ -3126,9 +3131,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 
 		// Add to global config.
 		entry.Path = absPath
-		if err := mi.configMgr.Global().AddRepo(entry); err != nil {
-			mi.logger.Warn("failed to add repo to config", zap.Error(err))
-		}
+		mi.recordTrackedRepo(entry)
 
 		// Skip the per-repo contract reconcile when batching: it walks every
 		// edge in the shared graph to evict stale EdgeMatches and rebuilds
@@ -3456,9 +3459,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		}
 
 		entry.Path = absPath
-		if err := mi.configMgr.Global().AddRepo(entry); err != nil {
-			mi.logger.Warn("failed to add repo to config", zap.Error(err))
-		}
+		mi.recordTrackedRepo(entry)
 
 		// A restored incremental route parsed against an Indexer that was not yet
 		// registered. Once registration makes it visible to the shared resolver,

@@ -186,6 +186,18 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("path is not a directory: %s", absPath)
 	}
+	// A bare repository's directory is nobody's working copy: tracking it
+	// would register a root whose walk is every worktree the repository
+	// owns. Track the worktree on its HEAD branch instead, as
+	// `gortex track <worktree>` would (#1746).
+	if mapped, mapErr := mapBareRoot(commandContext(cmd), absPath, w, "gortex track"); mapErr != nil {
+		return mapErr
+	} else if mapped != absPath {
+		absPath = pathkey.CanonicalExistingRoot(pathkey.NormalizeVolume(mapped))
+		if info, err = os.Stat(absPath); err != nil {
+			return fmt.Errorf("path does not exist: %s", absPath)
+		}
+	}
 
 	// Read-only preflight must precede every mutation: a linked worktree of
 	// an existing family is automatically served unless explicitly requested
