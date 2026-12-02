@@ -216,12 +216,16 @@ func (s *Store) ListAnalysisNodeMetrics(generationID int64, limit int, cursorNod
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return nil, "", err
 	}
-	rows, err := s.db.Query(`
+	defer func() { _ = tx.Rollback() }()
+	if err := s.ensureAnalysisGenerationReadable(ctx, tx, generationID); err != nil {
+		return nil, "", err
+	}
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, node_id, community_id, pagerank, authority, hub
 		FROM analysis_nodes WHERE generation_id = ? AND node_id > ?
 		ORDER BY node_id LIMIT ?`, generationID, cursorNodeID, limit+1)
@@ -238,6 +242,9 @@ func (s *Store) ListAnalysisNodeMetrics(generationID int64, limit int, cursorNod
 		items = append(items, node)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
 	next := ""
