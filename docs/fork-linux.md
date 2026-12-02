@@ -53,6 +53,11 @@ With the repos side by side, use Node.js 24 and the Go version in `go.mod`.
 Check out the pinned web commit for a release build, or use your working web
 checkout to test changes to both repos. Each `make fork-linux-release` stages
 the web export temporarily; run the two targets sequentially in one checkout.
+On a 4 GiB workspace, stop idle previews and do not overlap Go builds, Next
+builds, browser tests, or race tests. The local Go target uses one compiler
+job and limits Go runtime parallelism to two threads. Increase
+`GO_BUILD_JOBS` only on a runner with memory to spare. Use targeted tests
+locally and CI for the full architecture matrix.
 
 ```sh
 make -C ../gortex-web install check
