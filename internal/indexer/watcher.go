@@ -2243,10 +2243,10 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 }
 
 func (w *Watcher) runPointMutation(path string, kind ChangeKind, generation uint64, retryAttempt int) {
-	w.runPointMutationObserved(path, kind, generation, retryAttempt, nil)
+	w.runPointMutationObserved(path, kind, generation, retryAttempt, nil, time.Time{})
 }
 
-func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generation uint64, retryAttempt int, observation *canonicalPointTimer) (publication *pointPublicationAttempt) {
+func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generation uint64, retryAttempt int, observation *canonicalPointTimer, deadline time.Time) (publication *pointPublicationAttempt) {
 	publication = w.beginPointPublicationObserved(path, generation, retryAttempt, observation)
 	var writer *store_sqlite.WriterAttribution
 	if publication != nil && observation != nil {
@@ -2257,12 +2257,12 @@ func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generat
 	// The observed attempt runs inside its writer attribution: the SQLite
 	// writes its own goroutine makes are this attempt's (writer_write).
 	store_sqlite.AttributeWriterWrites(writer, func() {
-		w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication)
+		w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication, deadline)
 	})
 	return publication
 }
 
-func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt) {
+func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt, deadline time.Time) {
 	if w.pointMutationClaimed != nil {
 		w.pointMutationClaimed(path)
 	}
@@ -2275,7 +2275,7 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 	if publication != nil {
 		cohortAdmission = publication.stamps.beginCanonicalAdmission(canonicalCohortAdmission)
 	}
-	release, admissionErr := w.admitMutationWork(path)
+	release, admissionErr := w.admitMutationWork(path, deadline)
 	cohortAdmission.end()
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errWatcherStopped) {
@@ -2350,7 +2350,7 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		// a prior attempt that failed after persisting file_meta/fileMtimes
 		// (e.g. ErrReindexWriteRefused during resolution) still needs re-resolution.
 		// The receipt itself is unchecked, so point preparation stays available.
-		patchErr = w.patchGraphPointAttempt(path, kind, generation, false, retryAttempt > 0, &fanout, publication)
+		patchErr = w.patchGraphPointAttempt(path, kind, generation, false, retryAttempt > 0, &fanout, publication, deadline)
 	}
 	var storageErr *store_sqlite.StorageError
 	if errors.As(patchErr, &storageErr) {
@@ -2851,7 +2851,7 @@ func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finish
 		if publication != nil {
 			stamps = publication.stamps
 		}
-		result, fanout, err = w.reindexMutationPathsObserved(paths, true, generations, stamps, nil)
+		result, fanout, err = w.reindexMutationPathsObserved(paths, true, generations, stamps, nil, time.Time{})
 	} else {
 		result, fanout, err = w.reindexStormPathsObserved(paths, generations)
 	}
@@ -3171,7 +3171,7 @@ func (w *Watcher) patchGraphWithReceiptStateObserved(
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
 ) error {
-	return w.patchGraphPointAttempt(path, kind, generation, receiptChecked, false, fanout, publication)
+	return w.patchGraphPointAttempt(path, kind, generation, receiptChecked, false, fanout, publication, time.Time{})
 }
 
 // patchGraphPointAttempt runs one point mutation. retry marks a watcher retry
@@ -3186,6 +3186,7 @@ func (w *Watcher) patchGraphPointAttempt(
 	retry bool,
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
+	deadline time.Time,
 ) error {
 	if !w.generationCurrent(path, generation) {
 		return errMutationSuperseded
@@ -3195,7 +3196,7 @@ func (w *Watcher) patchGraphPointAttempt(
 	// created. Select the registered Indexer only after admission, because an
 	// IndexRepo replacement uses the same lane and cannot change underneath
 	// the raw patch.
-	laneCtx, cancelLane := w.mutationLaneContext()
+	laneCtx, cancelLane := w.mutationLaneContext(deadline)
 	laneCtx = publication.withContext(laneCtx)
 	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
 	err := w.indexer.coordinateRepositoryMutationPreparedSource(laneCtx, OutputEntryWatcherPatchGraph, preparation, func(observe func(*OutputSourceContent)) error {

@@ -936,7 +936,7 @@ func (w *Watcher) reindexExplicitMutationPaths(paths []string, admitted ...map[s
 }
 
 func (w *Watcher) reindexMutationPaths(paths []string, force bool, frontier map[string]uint64) (*IndexResult, DerivedFanoutCompleteness, error) {
-	return w.reindexMutationPathsObserved(paths, force, frontier, nil, nil)
+	return w.reindexMutationPathsObserved(paths, force, frontier, nil, nil, time.Time{})
 }
 
 type pointFileDelta uint8
@@ -956,11 +956,11 @@ type pointBatchObservation struct {
 // point set also carries the before-images and per-file outcomes used for the
 // normal point notifications. Native and explicit storm callers keep their
 // existing publication path.
-func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, frontier map[string]uint64, stamps *PublicationStamps, pointBatch *pointBatchObservation) (*IndexResult, DerivedFanoutCompleteness, error) {
+func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, frontier map[string]uint64, stamps *PublicationStamps, pointBatch *pointBatchObservation, deadline time.Time) (*IndexResult, DerivedFanoutCompleteness, error) {
 	var result *IndexResult
 	var fanout DerivedFanoutCompleteness
 	var notifications []symbolChangeNotification
-	ctx, cancel := w.mutationLaneContext()
+	ctx, cancel := w.mutationLaneContext(deadline)
 	defer cancel()
 	if stamps != nil {
 		stamps.markDirectSharedOwnerEntry()

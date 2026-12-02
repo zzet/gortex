@@ -106,7 +106,7 @@ func (w *Watcher) runPointTimer(work pointTimerWork) {
 	w.mu.Unlock()
 
 	defer w.finishPointDrainOwner()
-	w.runPointTimerWork(work)
+	w.runPointTimerWork(work, time.Time{})
 }
 
 func (w *Watcher) finishPointDrainOwner() {
@@ -120,40 +120,39 @@ func (w *Watcher) finishPointDrainOwner() {
 	// finishes so overlapping callbacks cannot keep ready edits parked.
 	ready := w.takeReadyToolPointsLocked()
 	w.mu.Unlock()
-	w.drainReadyToolPoints(ready, false)
+	w.drainReadyToolPoints(ready, time.Time{})
 }
 
 func (w *Watcher) waitForDirectToolPointDrain(released <-chan struct{}, timeout time.Duration) {
-	deadline := time.NewTimer(timeout)
-	retry := false
+	deadline := time.Now().Add(timeout)
+	timer := time.NewTimer(time.Until(deadline))
 	select {
 	case <-released:
 		// A release is an opportunity to enter normal admission. Another
 		// waiting lane user can already have received the token.
-	case <-deadline.C:
-		retry = true
+	case <-timer.C:
 	case <-w.done:
 	}
-	deadline.Stop()
+	timer.Stop()
 	w.mu.Lock()
 	ready := w.takeReadyToolPointsLocked()
 	w.mu.Unlock()
-	w.drainReadyToolPoints(ready, retry)
+	w.drainReadyToolPoints(ready, deadline)
 }
 
-func (w *Watcher) drainReadyToolPoints(ready []pointTimerWork, retry bool) {
+func (w *Watcher) drainReadyToolPoints(ready []pointTimerWork, deadline time.Time) {
 	for len(ready) > 0 {
 		switch {
-		case retry:
+		case !deadline.IsZero() && time.Until(deadline) <= 0:
 			// The parked wait timed out before reading source. Retain the
 			// current generations and use the normal per-path backoff.
 			for _, work := range ready {
 				w.schedulePointMutationRetry(work.path, work.kind, work.generation, work.retry+1)
 			}
 		case len(ready) == 1:
-			w.runPointTimerWork(ready[0])
+			w.runPointTimerWork(ready[0], deadline)
 		default:
-			w.runToolPointBatch(ready)
+			w.runToolPointBatch(ready, deadline)
 		}
 		w.mu.Lock()
 		ready = w.takeReadyToolPointsLocked()
@@ -161,8 +160,8 @@ func (w *Watcher) drainReadyToolPoints(ready []pointTimerWork, retry bool) {
 	}
 }
 
-func (w *Watcher) runPointTimerWork(work pointTimerWork) {
-	publication := w.runPointMutationObserved(work.path, work.kind, work.generation, work.retry, work.observation)
+func (w *Watcher) runPointTimerWork(work pointTimerWork, deadline time.Time) {
+	publication := w.runPointMutationObserved(work.path, work.kind, work.generation, work.retry, work.observation, deadline)
 	observation := work.observation
 	if observation == nil {
 		return
@@ -223,7 +222,7 @@ func (w *Watcher) notePointPatchWork(elapsed time.Duration, paths int) {
 	w.pointPatchWorkNS.Store(int64(perPath))
 }
 
-func (w *Watcher) runToolPointBatch(ready []pointTimerWork) {
+func (w *Watcher) runToolPointBatch(ready []pointTimerWork, deadline time.Time) {
 	paths := make([]string, 0, len(ready))
 	frontier := make(map[string]uint64, len(ready))
 	for _, work := range ready {
@@ -238,7 +237,7 @@ func (w *Watcher) runToolPointBatch(ready []pointTimerWork) {
 		stamps = publication.stamps
 	}
 	var observation pointBatchObservation
-	result, fanout, err := w.executeToolPointBatch(paths, frontier, stamps, &observation)
+	result, fanout, err := w.executeToolPointBatch(paths, frontier, stamps, &observation, deadline)
 	if w.logger != nil {
 		w.logger.Debug("watcher: coalesced tool point mutations", zap.Int("paths", len(frontier)), zap.Int("selected", len(ready)), zap.Int("duplicates", len(observation.duplicates)), zap.Duration("estimated_work", estimatedWork), zap.Duration("elapsed", time.Since(start)), zap.Error(err))
 	}
@@ -253,7 +252,7 @@ func (w *Watcher) runToolPointBatch(ready []pointTimerWork) {
 				continue
 			}
 			work.retry = 1 // bypass a duplicate check after a partially written set
-			w.runPointTimerWork(work)
+			w.runPointTimerWork(work, deadline)
 		}
 		return
 	}
@@ -271,7 +270,7 @@ func (w *Watcher) runToolPointBatch(ready []pointTimerWork) {
 	w.completeStormMutationWaiters(frontier, result, nil, fanout)
 }
 
-func (w *Watcher) executeToolPointBatch(paths []string, frontier map[string]uint64, stamps *PublicationStamps, observation *pointBatchObservation) (result *IndexResult, fanout DerivedFanoutCompleteness, err error) {
+func (w *Watcher) executeToolPointBatch(paths []string, frontier map[string]uint64, stamps *PublicationStamps, observation *pointBatchObservation, deadline time.Time) (result *IndexResult, fanout DerivedFanoutCompleteness, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			panicErr, ok := watcherStoragePanicError("coalesced tool point mutations", recovered)
@@ -287,7 +286,7 @@ func (w *Watcher) executeToolPointBatch(paths []string, frontier map[string]uint
 		writer = stamps.openWriterAttribution()
 	}
 	store_sqlite.AttributeWriterWrites(writer, func() {
-		result, fanout, err = w.reindexMutationPathsObserved(paths, true, frontier, stamps, observation)
+		result, fanout, err = w.reindexMutationPathsObserved(paths, true, frontier, stamps, observation, deadline)
 	})
 	return result, fanout, err
 }

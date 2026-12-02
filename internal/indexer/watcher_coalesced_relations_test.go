@@ -771,6 +771,6 @@ func runToolPointBatchFixture(t *testing.T, watcher *Watcher, paths []string) []
 		tickets = append(tickets, ticket)
 		ready = append(ready, pointTimerWork{path: path, kind: ChangeModified, generation: ticket.Generation})
 	}
-	watcher.runToolPointBatch(ready)
+	watcher.runToolPointBatch(ready, time.Time{})
 	return tickets
 }
