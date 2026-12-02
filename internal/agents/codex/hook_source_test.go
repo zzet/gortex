@@ -147,7 +147,7 @@ func TestCodexHooksOnlyLeavesUnsafeJSONForUser(t *testing.T) {
 
 func TestCodexPreservesManuallyScopedHook(t *testing.T) {
 	for _, format := range []string{"json", "toml"} {
-		for _, customization := range []string{"matcher", "command_windows", "commandWindows", "timeout", "onFailure", "command"} {
+		for _, customization := range []string{"matcher", "command_windows", "commandWindows", "timeout", "onFailure", "command", "relative command", "drive-relative command"} {
 			t.Run(format+"/"+customization, func(t *testing.T) {
 				env := codexGlobalEnv(t)
 				env.HookCommand = "gortex hook"
@@ -169,6 +169,10 @@ func TestCodexPreservesManuallyScopedHook(t *testing.T) {
 					handler["onFailure"] = "block"
 				case "command":
 					handler["command"] = "echo gortex hook --agent=codex"
+				case "relative command":
+					handler["command"] = "./tools/gortex hook --agent=codex --mode=enrich"
+				case "drive-relative command":
+					handler["command"] = "C:tools/gortex.exe hook --agent=codex --mode=enrich"
 				}
 				seed, err := encode(map[string]any{"hooks": map[string]any{"PreToolUse": []any{group}}})
 				if err != nil {
@@ -198,12 +202,42 @@ func TestCodexPreservesManuallyScopedHook(t *testing.T) {
 				if !strings.Contains(strings.Join(result.Warnings, " "), "PreToolUse") {
 					t.Fatalf("install did not report the user-authored Gortex hook: %v", result.Warnings)
 				}
+				if _, err := a.Apply(env, agents.ApplyOpts{Force: true}); err != nil {
+					t.Fatal(err)
+				}
+				assertUserHook()
 				if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
 					t.Fatalf("uninstall: %v", failures)
 				}
 				assertUserHook()
 			})
 		}
+	}
+}
+
+func TestCodexOwnsGeneratedSuffixedBinary(t *testing.T) {
+	for _, command := range []string{
+		"/opt/bin/gortex.dev hook",
+		"'/opt/fixture tools/gortex.dev' hook",
+		"'C:/Program Files/Gortex/gortex.exe' hook",
+		"'//fixture-share/Program Files/Gortex/gortex.dev' hook",
+	} {
+		t.Run(command, func(t *testing.T) {
+			env := codexGlobalEnv(t)
+			env.HookCommand = command
+			a := New()
+			if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			config := codexConfigPath(env)
+			assertCodexHookFixtureSource(t, env.Home, config)
+			if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+				t.Fatalf("uninstall: %v", failures)
+			}
+			if got := Inspect(env.Home).HookCountIn(config); got != 0 {
+				t.Fatalf("%d generated hooks remained after uninstall", got)
+			}
+		})
 	}
 }
 

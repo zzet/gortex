@@ -251,8 +251,11 @@ func codexOwnsHookGroup(event string, entry any) bool {
 		if parts == nil {
 			return false
 		}
-		executable := strings.ToLower(filepath.Base(strings.Trim(parts[1], "'")))
-		if executable != "gortex" && executable != "gortex.exe" {
+		binary := parts[1]
+		if strings.HasPrefix(binary, "'") {
+			binary = strings.ReplaceAll(binary[1:len(binary)-1], `'\''`, "'")
+		}
+		if !agents.IsGortexHookLaunchBinary(binary) {
 			return false
 		}
 	}
