@@ -211,7 +211,7 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
-	toolPointActive        bool                // one claimed tool callback owns the drain
+	pointDrainOwners       int                 // watcher callbacks that can hand off the ready points, guarded by mu
 	readyToolPoints        readyToolPointQueue // newest ready generation per path, guarded by mu
 	failedToolPointBefore  map[string]pointChangeBefore
 	// patchMu serialises per-path patchGraph invocations so the
@@ -2730,6 +2730,10 @@ func (w *Watcher) armStormTimerLocked(delay time.Duration) {
 	w.stormTimerObservation = observation
 	callback := func() {
 		defer w.stormWork.Done()
+		w.mu.Lock()
+		w.pointDrainOwners++
+		w.mu.Unlock()
+		defer w.finishPointDrainOwner()
 		attempt := w.drainStormObserved(observation)
 		returned := time.Now()
 		if w.sharedOwnerBeforeProjection != nil {

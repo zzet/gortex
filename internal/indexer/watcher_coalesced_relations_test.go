@@ -221,7 +221,7 @@ func assertQueuedToolEditsCoalesce(t *testing.T, root string, idx *Indexer, watc
 
 func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) {
 	const paths = 4096
-	w := &Watcher{toolPointActive: true, pendingGeneration: make(map[string]uint64)}
+	w := &Watcher{pointDrainOwners: 2, pendingGeneration: make(map[string]uint64)}
 	for i := paths; i > 0; i-- { // timers become ready out of admission order
 		path := strconv.Itoa(i)
 		w.setPendingGenerationLocked(path, uint64(i))
@@ -232,6 +232,8 @@ func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) 
 	require.Nil(t, w.readyToolPoints.byPath["1"], "new admission invalidates the previously ready callback")
 	require.Nil(t, w.readyToolPoints.byPath["2"], "completion removes the ready callback from the ordered queue")
 	w.readyToolPoints.add(pointTimerWork{path: "1", generation: paths + 1})
+	require.Empty(t, w.takeReadyToolPoints(), "a finishing callback leaves queued work with the remaining owner")
+	require.Equal(t, paths-1, w.readyToolPoints.Len())
 	next := uint64(3)
 	for remaining := paths - 1; remaining > 0; {
 		ready := w.takeReadyToolPoints()
@@ -246,7 +248,107 @@ func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) 
 	}
 	require.Equal(t, uint64(paths+2), next)
 	require.Empty(t, w.takeReadyToolPoints())
-	require.False(t, w.toolPointActive)
+	require.Zero(t, w.pointDrainOwners)
+}
+
+func TestBusyWatcherOwnerParksToolPointsWithinItsRepository(t *testing.T) {
+	for _, owner := range []string{"ordinary_point", "explicit_batch"} {
+		t.Run(owner, func(t *testing.T) {
+			rootA, idxA, watcherA := inertMutationSetWatcher(t, "owner.go", "package main\nfunc Target() {}\n")
+			rootB, idxB, watcherB := inertMutationSetWatcher(t, "other.go", "package main\nfunc Before() {}\n")
+			multi := &MultiWatcher{
+				multi:    &MultiIndexer{repos: map[string]*RepoMetadata{"a": {RootPath: rootA}, "b": {RootPath: rootB}}},
+				watchers: map[string]*Watcher{"a": watcherA, "b": watcherB},
+				started:  map[string]bool{"a": true, "b": true},
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(func() {
+				unblock()
+				require.NoError(t, watcherA.Stop())
+				require.NoError(t, watcherB.Stop())
+			})
+			var frontiers [][]string
+			idxA.incrementalCatchupHook = func(kind string, files []string) {
+				if kind == "resolve" {
+					frontiers = append(frontiers, append([]string(nil), files...))
+					if len(frontiers) == 1 {
+						close(entered)
+						<-release
+					}
+				}
+			}
+			otherLaneEntered := make(chan string, 1)
+			// Use the other watcher's real repository lane without taking the
+			// process-wide topology gate used by standalone Indexers.
+			watcherB.pointMutationPatch = func(path string, _ ChangeKind, _ uint64) error {
+				return idxB.coordinateRepositoryMutation(t.Context(), OutputEntryWatcherPatchGraph, func() error {
+					otherLaneEntered <- path
+					return nil
+				})
+			}
+
+			leadPath := filepath.Join(rootA, "owner.go")
+			writeTestFile(t, leadPath, "package main\nfunc Target() {}\nfunc Lead() { Target() }\n")
+			var owners []*MutationTicket
+			ownerSlots := 1
+			if owner == "ordinary_point" {
+				watcherA.config.DebounceMs = 1
+				ticket, err := multi.EnqueueFileMutation(t.Context(), leadPath)
+				require.NoError(t, err)
+				require.NotNil(t, ticket)
+				owners = append(owners, ticket)
+			} else {
+				ownerSlots = 0
+				other := filepath.Join(rootA, "owner_side.go")
+				writeTestFile(t, other, "package main\nfunc Side() { Target() }\n")
+				tickets, err := multi.EnqueueFileMutations(t.Context(), []string{leadPath, other})
+				require.NoError(t, err)
+				require.Len(t, tickets, 2)
+				for _, ticket := range tickets {
+					owners = append(owners, ticket)
+				}
+			}
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("owner did not reach its lane-held resolver")
+			}
+
+			var followers []*MutationTicket
+			for _, file := range []string{"queued1.go", "queued2.go"} {
+				path := filepath.Join(rootA, file)
+				writeTestFile(t, path, "package main\nfunc Queued() { Target() }\n")
+				ticket, err := multi.EnqueueToolMutation(t.Context(), path)
+				require.NoError(t, err)
+				require.NotNil(t, ticket)
+				followers = append(followers, ticket)
+			}
+			otherPath := filepath.Join(rootB, "other.go")
+			writeTestFile(t, otherPath, "package main\nfunc OtherRepository() {}\n")
+			other, err := multi.EnqueueToolMutation(t.Context(), otherPath)
+			require.NoError(t, err)
+			require.NotNil(t, other)
+			require.NoError(t, awaitMutationSetTicket(t, other).Err)
+			require.Equal(t, otherPath, <-otherLaneEntered)
+			require.Eventually(t, func() bool {
+				watcherA.mu.Lock()
+				defer watcherA.mu.Unlock()
+				return watcherA.readyToolPoints.Len() == len(followers)
+			}, time.Second, time.Millisecond, "point callbacks should park behind either watcher owner")
+			require.Len(t, watcherA.mutationSlots(), ownerSlots, "parked work must hold no cohort slot")
+			unblock()
+
+			for _, ticket := range append(owners, followers...) {
+				result := awaitMutationSetTicket(t, ticket)
+				require.NoError(t, result.Err)
+				require.Equal(t, ticket.Generation, result.RequestedGeneration)
+				require.Equal(t, ticket.Generation, result.AppliedGeneration)
+			}
+			require.Len(t, frontiers, 2, "queued edits should share one follow-up resolver")
+			require.ElementsMatch(t, []string{"queued1.go", "queued2.go"}, frontiers[1])
+		})
+	}
 }
 
 func TestToolPointBatchFallbackRepairsRelationsAfterBatchFailure(t *testing.T) {

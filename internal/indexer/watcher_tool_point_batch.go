@@ -68,19 +68,14 @@ func (q *readyToolPointQueue) remove(path string) {
 	}
 }
 
-// runPointTimer parks ready tool edits behind the active tool callback. That
-// callback keeps its asyncWork token through the drain, so Stop can join it
-// without each queued path occupying a mutation slot or waiting on the lane.
+// runPointTimer parks ready tool edits behind an active watcher callback. The
+// owner keeps its existing lifetime token through the handoff so parked paths
+// take no mutation slot and Stop can join the eventual drain.
 func (w *Watcher) runPointTimer(work pointTimerWork) {
 	w.mu.Lock()
 	tool := !w.stopping && work.retry == 0 && w.pendingGeneration[work.path] == work.generation &&
 		w.mutationWaiters[work.path][work.generation].tool && !dependencyManifestPath(filepath.ToSlash(work.path))
-	if !tool {
-		w.mu.Unlock()
-		w.runPointTimerWork(work)
-		return
-	}
-	if w.toolPointActive {
+	if tool && w.pointDrainOwners > 0 {
 		observation := work.observation
 		work.observation = nil // a shared executor cannot inherit a point callback's timing
 		w.readyToolPoints.add(work)
@@ -91,10 +86,14 @@ func (w *Watcher) runPointTimer(work pointTimerWork) {
 		}
 		return
 	}
-	w.toolPointActive = true
+	w.pointDrainOwners++
 	w.mu.Unlock()
 
+	defer w.finishPointDrainOwner()
 	w.runPointTimerWork(work)
+}
+
+func (w *Watcher) finishPointDrainOwner() {
 	for {
 		ready := w.takeReadyToolPoints()
 		switch len(ready) {
@@ -131,8 +130,11 @@ func (w *Watcher) runPointTimerWork(work pointTimerWork) {
 func (w *Watcher) takeReadyToolPoints() []pointTimerWork {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.pointDrainOwners--
+	if w.pointDrainOwners > 0 {
+		return nil // the last owner will take the next set
+	}
 	if w.stopping || w.readyToolPoints.Len() == 0 {
-		w.toolPointActive = false
 		w.readyToolPoints = readyToolPointQueue{}
 		return nil
 	}
@@ -140,6 +142,7 @@ func (w *Watcher) takeReadyToolPoints() []pointTimerWork {
 	for i := range ready {
 		ready[i] = heap.Pop(&w.readyToolPoints).(*readyToolPoint).pointTimerWork
 	}
+	w.pointDrainOwners++
 	return ready
 }
 
