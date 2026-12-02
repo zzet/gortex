@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/thirdparty/fsnotify"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 )
 
 func TestGitWatcherRefWatchesUseOnlyExactFiles(t *testing.T) {
@@ -402,6 +403,7 @@ func TestGitWatcherTopologyRefreshDoesNotStartControlProbeBeforeStart(t *testing
 
 func TestGitWatcherAtomicRefReplacementDoesNotScheduleTopologyRetry(t *testing.T) {
 	watcher := newGitRefWatcherFixture(t)
+	watcher.logger = zaptest.NewLogger(t)
 	watcher.topologyProbeInterval = time.Hour
 	watcher.debounce = 5 * time.Millisecond
 	watcher.topologyRetryBase = time.Hour
@@ -518,6 +520,7 @@ func TestGitWatcherRefRemoveEventReRegistersWithoutTopologyRetry(t *testing.T) {
 	for _, op := range []fsnotify.Op{fsnotify.Remove, fsnotify.Rename} {
 		t.Run(strings.ToLower(op.String()), func(t *testing.T) {
 			watcher := newGitRefWatcherFixture(t)
+			watcher.logger = zaptest.NewLogger(t)
 			watcher.topologyProbeInterval = time.Hour
 			watcher.debounce = 5 * time.Millisecond
 			watcher.topologyRetryBase = time.Hour
