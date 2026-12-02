@@ -2,9 +2,11 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
@@ -235,15 +237,27 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	// retry does not repeat a completed destructive scan.
 	refresh := func(sw *search.Swappable) error {
 		if !state.payloadPurged {
-			removedNodes, removedEdges, purgeErr := mi.purgeRepositoryPayload(repoPrefix, state.metadata)
+			// Legacy teardown has already withdrawn the repository. Keep its
+			// existing owned lifetime until the reversible admission composes
+			// the request context with this storage cut.
+			result, purgeErr := mi.purgeRepositoryPayloadStorage(context.Background(), repoPrefix, state.metadata)
+			if result.committed {
+				state.nodesRemoved = result.nodesRemoved
+				state.edgesRemoved = result.edgesRemoved
+				state.parkedGoCalls = result.parkedGoCalls
+				state.payloadPurged = true
+				mi.clearPendingRetryForRepo(repoPrefix)
+				topologyChanged = true
+			}
 			if purgeErr != nil {
 				return purgeErr
 			}
-			state.nodesRemoved = removedNodes
-			state.edgesRemoved = removedEdges
-			state.payloadPurged = true
-			mi.clearPendingRetryForRepo(repoPrefix)
-			topologyChanged = true
+		}
+		if len(state.parkedGoCalls) > 0 {
+			if err := mi.finalizeUntrackedGoModuleCalls(state.parkedGoCalls); err != nil {
+				return err
+			}
+			state.parkedGoCalls = nil
 		}
 		if !state.vectorPublished {
 			if publishErr := mi.publishVectorCorpusAfterRepoRemoval(ctx, repoPrefix, sw); publishErr != nil {
@@ -333,28 +347,46 @@ func (mi *MultiIndexer) finalizeCompletedRepositoryUntrackConfig(
 	return nil
 }
 
-func (mi *MultiIndexer) purgeRepositoryPayload(
-	repoPrefix string, meta *RepoMetadata,
-) (nodesRemoved, edgesRemoved int, err error) {
-	restubTrackedNpmRepoIncoming(mi.graph, repoPrefix)
-	parked := restubGoModuleRepoIncoming(mi.graph, repoPrefix)
-	if purger, ok := mi.graph.(interface{ PurgeRepo(string) error }); ok {
-		if err := purger.PurgeRepo(repoPrefix); err != nil {
-			return 0, 0, fmt.Errorf("purge repository payload: %w", err)
+type repositoryPayloadRemoval struct {
+	committed                  bool
+	nodesRemoved, edgesRemoved int
+	parkedGoCalls              []graph.EdgeIdentity
+}
+
+// purgeRepositoryPayloadStorage reports the physical cut independently of the
+// resolver and control-plane continuation. Only native base SQLite makes a
+// failed precommit result reversible. Other handles and backends keep their
+// existing purge and restub extensions.
+func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoPrefix string, meta *RepoMetadata) (result repositoryPayloadRemoval, err error) {
+	if store, ok := mi.graph.(*store_sqlite.Store); ok && store.ViewGeneration() == 0 {
+		result.parkedGoCalls, result.committed, err = purgeSQLiteRepositoryPayload(ctx, store, repoPrefix)
+	} else {
+		restubTrackedNpmRepoIncoming(mi.graph, repoPrefix)
+		result.parkedGoCalls = restubGoModuleRepoIncoming(mi.graph, repoPrefix)
+		if purger, ok := mi.graph.(interface{ PurgeRepo(string) error }); ok {
+			err = purger.PurgeRepo(repoPrefix)
+		} else {
+			result.nodesRemoved, result.edgesRemoved, err = evictRepoAllGenerations(mi.graph, repoPrefix)
+			result.committed = err == nil
+			return result, err
 		}
-		if err := mi.finalizeUntrackedGoModuleCalls(parked); err != nil {
-			return 0, 0, err
-		}
-		if meta != nil {
-			return meta.NodeCount, meta.EdgeCount, nil
-		}
-		return 0, 0, nil
+		result.committed = err == nil
 	}
-	nodesRemoved, edgesRemoved, err = evictRepoAllGenerations(mi.graph, repoPrefix)
-	if err == nil {
-		err = mi.finalizeUntrackedGoModuleCalls(parked)
+	if result.committed && meta != nil {
+		result.nodesRemoved, result.edgesRemoved = meta.NodeCount, meta.EdgeCount
 	}
-	return nodesRemoved, edgesRemoved, err
+	if err != nil {
+		return result, fmt.Errorf("purge repository payload: %w", err)
+	}
+	return result, nil
+}
+
+func (mi *MultiIndexer) purgeRepositoryPayload(repoPrefix string, meta *RepoMetadata) (int, int, error) {
+	result, err := mi.purgeRepositoryPayloadStorage(context.Background(), repoPrefix, meta)
+	if result.committed {
+		err = errors.Join(err, mi.finalizeUntrackedGoModuleCalls(result.parkedGoCalls))
+	}
+	return result.nodesRemoved, result.edgesRemoved, err
 }
 
 func (mi *MultiIndexer) finalizeUntrackedGoModuleCalls(parked []graph.EdgeIdentity) error {

@@ -77,6 +77,7 @@ type repositoryUntrackState struct {
 
 	indexerClosed   bool
 	payloadPurged   bool
+	parkedGoCalls   []graph.EdgeIdentity
 	vectorPublished bool
 	configFinalized bool
 	completed       bool
