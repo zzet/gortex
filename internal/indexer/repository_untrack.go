@@ -348,12 +348,17 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 }
 
 func (mi *MultiIndexer) goModuleAffectedByRepositoryUntrack(repoPrefix string) bool {
+	return mi.hasRepositoryUntrackModuleMetadata(repoPrefix) ||
+		len(graph.ReadRepoFilePaths(mi.graph, repoPrefix, "", []string{"go"}, nil)) > 0
+}
+
+func (mi *MultiIndexer) hasRepositoryUntrackModuleMetadata(repoPrefix string) bool {
 	mi.goModuleMu.Lock()
 	stamp := mi.goModuleFiles[repoPrefix]
 	hadModule := mi.goModuleCache[repoPrefix] != "" || stamp.modified != 0
 	mi.goModuleMu.Unlock()
 	hadRules := mi.configMgr != nil && len(mi.configMgr.GetRepoConfig(repoPrefix).CrossWorkspaceDeps) > 0
-	return hadModule || hadRules || len(graph.ReadRepoFilePaths(mi.graph, repoPrefix, "", []string{"go"}, nil)) > 0
+	return hadModule || hadRules
 }
 
 var errRepositoryUntrackContinuationChanged = fmt.Errorf("indexer: repository teardown continuation changed")
@@ -400,7 +405,7 @@ type repositoryPayloadRemoval struct {
 // existing purge and restub extensions.
 func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoPrefix string, meta *RepoMetadata) (result repositoryPayloadRemoval, err error) {
 	if store, ok := mi.graph.(*store_sqlite.Store); ok && store.ViewGeneration() == 0 {
-		result.parkedGoCalls, result.committed, err = purgeSQLiteRepositoryPayload(ctx, store, repoPrefix)
+		result.parkedGoCalls, result.committed, err = purgeSQLiteRepositoryPayload(ctx, store, repoPrefix, false)
 	} else {
 		restubTrackedNpmRepoIncoming(mi.graph, repoPrefix)
 		result.parkedGoCalls = restubGoModuleRepoIncoming(mi.graph, repoPrefix)

@@ -788,10 +788,16 @@ func (l *CheckoutLifecycle) Register(
 	if result != nil && result.RepoPrefix != "" {
 		requested = result.RepoPrefix
 	}
-	out.Prefix, err = l.mi.registeredPrefixForExactRoot(ctx, requested, absPath)
+	owner, err := l.mi.registeredOwnerForExactRoot(ctx, requested, absPath)
 	if err != nil {
 		return RegisterResult{}, err
 	}
+	releasePublication, err := l.mi.holdRepositoryRegistration(owner)
+	if err != nil {
+		return RegisterResult{}, err
+	}
+	defer releasePublication()
+	out.Prefix = owner.prefix
 
 	l.implicitRoots.Delete(out.Prefix)
 	identity, catalogErr := l.recordCheckout(ctx, out.Prefix, absPath, source, false)
@@ -805,6 +811,7 @@ func (l *CheckoutLifecycle) Register(
 
 	l.attachWatcher(out.Prefix)
 	l.saveConfig("track")
+	releasePublication()
 	_ = l.reconcileFamilyNow(ctx, out.FamilyID, absPath)
 	l.notifyTrackedSetChanged()
 	return out, nil
@@ -841,10 +848,16 @@ func (l *CheckoutLifecycle) RecordImplicit(ctx context.Context, root string) (er
 	if err != nil {
 		return fmt.Errorf("resolve implicit root %s: %w", root, err)
 	}
-	prefix, err := l.mi.registeredPrefixForExactRoot(ctx, config.ResolvePrefix(config.RepoEntry{Path: abs}), abs)
+	owner, err := l.mi.registeredOwnerForExactRoot(ctx, config.ResolvePrefix(config.RepoEntry{Path: abs}), abs)
 	if err != nil {
 		return err
 	}
+	releasePublication, err := l.mi.holdRepositoryRegistration(owner)
+	if err != nil {
+		return err
+	}
+	defer releasePublication()
+	prefix := owner.prefix
 	root = abs
 	defer l.beginBatch()()
 
@@ -855,6 +868,7 @@ func (l *CheckoutLifecycle) RecordImplicit(ctx context.Context, root string) (er
 		}
 	}
 	l.attachWatcherContext(ctx, prefix)
+	releasePublication()
 	_ = l.reconcileFamilyNow(ctx, identity.familyID, root)
 	l.notifyTrackedSetChanged()
 	return err
@@ -4647,6 +4661,9 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 ) (nodesRemoved, edgesRemoved int, err error) {
 	if prefix == "" {
 		return 0, 0, nil
+	}
+	if err := l.mi.fenceLegacyRepositoryUntrack(prefix); err != nil {
+		return 0, 0, err
 	}
 	// Read BEFORE the purge: once the registry stops serving the prefix its
 	// workspace is unreadable, and the siblings that just lost a cohort member

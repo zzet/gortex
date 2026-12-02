@@ -12,6 +12,16 @@ import (
 // removal. The witness comes from before checked inbound-edge planning. A
 // true committed result is definitive even if releasing the connection fails.
 func (s *Store) PurgeRepoWithRestubsContext(ctx context.Context, prefix string, witness PayloadInputRevision, batches [][]graph.EdgeReindex) (committed bool, err error) {
+	return s.purgeRepoWithRestubsContext(ctx, prefix, witness, batches, false)
+}
+
+// PurgeUncatalogedRepoWithRestubsContext requires the prefix to have no
+// dedicated binding at writer admission, in the same commit as the removal.
+func (s *Store) PurgeUncatalogedRepoWithRestubsContext(ctx context.Context, prefix string, witness PayloadInputRevision, batches [][]graph.EdgeReindex) (bool, error) {
+	return s.purgeRepoWithRestubsContext(ctx, prefix, witness, batches, true)
+}
+
+func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, witness PayloadInputRevision, batches [][]graph.EdgeReindex, uncataloged bool) (committed bool, err error) {
 	if prefix == "" || s.viewGen != baseViewGeneration {
 		return false, fmt.Errorf("store_sqlite: repository removal requires a nonempty prefix and the base payload")
 	}
@@ -65,6 +75,16 @@ func (s *Store) PurgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 	}
 	defer owner.finish(&err)
 
+	if uncataloged {
+		var cataloged bool
+		err := owner.tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM dedicated_graphs WHERE repo_prefix=?)", prefix).Scan(&cataloged)
+		if err != nil {
+			return false, err
+		}
+		if cataloged {
+			return false, fmt.Errorf("%w: repository now has a dedicated graph; preview the untrack again", ErrCatalogStaleGuard)
+		}
+	}
 	ids, err := repoNodeIDsTxContext(ctx, owner.tx, prefix)
 	if err != nil {
 		return false, err

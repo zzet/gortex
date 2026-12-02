@@ -11,12 +11,27 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
+// repositoryPayloadSQLite keeps the checked projections and atomic writes on
+// the same SQLite handle, including callers that decorate the native store.
+type repositoryPayloadSQLite interface {
+	ViewGeneration() int64
+	PayloadInputRevisionContext(context.Context) (store_sqlite.PayloadInputRevision, error)
+	PurgeRepoWithRestubsContext(context.Context, string, store_sqlite.PayloadInputRevision, [][]graph.EdgeReindex) (bool, error)
+	PurgeUncatalogedRepoWithRestubsContext(context.Context, string, store_sqlite.PayloadInputRevision, [][]graph.EdgeReindex) (bool, error)
+	RepoFilePathsContext(context.Context, string, string, []string, []string) ([]string, error)
+	RepoNodeIDsByKindsContext(context.Context, []string, []graph.NodeKind) ([]string, error)
+	GetInEdgeIdentitiesByNodeIDsContext(context.Context, []string) (map[string][]graph.EdgeIdentity, error)
+	GetInEdgesByNodeIDsWithMetaContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
+	GetEdgeCandidatesErr(context.Context, []graph.EdgeEndpoint, []graph.EdgeSite) (graph.EdgeCandidateSet, error)
+	GetNodeContext(context.Context, string) (*graph.Node, error)
+}
+
 // repositoryUntrackRestubs uses the existing Go/npm selection over checked
 // SQLite reads. It has no underlying graph.Store writer: only the explicitly
 // implemented operations below are valid during planning.
 type repositoryUntrackRestubs struct {
 	graph.Store
-	sqlite    *store_sqlite.Store
+	sqlite    repositoryPayloadSQLite
 	ctx       context.Context
 	batches   [][]graph.EdgeReindex
 	parkedNpm map[graph.EdgeIdentity]struct{}
@@ -130,7 +145,7 @@ func (r *repositoryUntrackRestubs) RemoveEdgesExact(edges []*graph.Edge) int {
 	return 0
 }
 
-func purgeSQLiteRepositoryPayload(ctx context.Context, store *store_sqlite.Store, prefix string) (parked []graph.EdgeIdentity, committed bool, err error) {
+func purgeSQLiteRepositoryPayload(ctx context.Context, store repositoryPayloadSQLite, prefix string, uncataloged bool) (parked []graph.EdgeIdentity, committed bool, err error) {
 	witness, err := store.PayloadInputRevisionContext(ctx)
 	if err != nil {
 		return nil, false, err
@@ -154,7 +169,11 @@ func purgeSQLiteRepositoryPayload(ctx context.Context, store *store_sqlite.Store
 	if plan.err != nil {
 		return nil, false, fmt.Errorf("plan surviving Go references: %w", plan.err)
 	}
-	committed, err = store.PurgeRepoWithRestubsContext(ctx, prefix, witness, plan.batches)
+	if uncataloged {
+		committed, err = store.PurgeUncatalogedRepoWithRestubsContext(ctx, prefix, witness, plan.batches)
+	} else {
+		committed, err = store.PurgeRepoWithRestubsContext(ctx, prefix, witness, plan.batches)
+	}
 	if !committed {
 		return nil, false, err
 	}
