@@ -495,9 +495,10 @@ func healDuplicateRepos(gc *config.GlobalConfig, logger *zap.Logger) int {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	survivors := gc.ReposSnapshot()
 	for _, r := range removed {
 		kept := r.Path
-		for _, k := range gc.Repos {
+		for _, k := range survivors {
 			if pathkey.SamePathIdentity(k.Path, r.Path) {
 				kept = k.Path
 				break
@@ -605,7 +606,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	removedDuplicates := healDuplicateRepos(state.configManager.Global(), logger)
 	finishHeal(zap.Int("removed", removedDuplicates))
 
-	configuredRepos := state.configManager.Global().Repos
+	configuredRepos := state.configManager.Global().ReposSnapshot()
 	// Every configured entry reads as loading, including one that prefix
 	// resolution below skips; the settle loop after the job loop ends that one
 	// as failed with the prefix's owner. Re-announced after the duplicate heal
@@ -636,7 +637,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			orphanSupported = true
 			finishScan := startWarmupStep(logger, "orphan_prefix_scan", zap.Int("repos", len(repos)))
 			// A rejected collision still names a configured prefix, not an orphan.
-			knownRepos := append([]config.RepoEntry(nil), state.configManager.Global().Repos...)
+			knownRepos := state.configManager.Global().ReposSnapshot()
 			knownRepos = append(knownRepos, repos...)
 			known := make([]string, 0, len(knownRepos))
 			for _, entry := range knownRepos {

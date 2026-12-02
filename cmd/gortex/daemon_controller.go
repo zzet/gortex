@@ -972,16 +972,13 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		}
 		resp.TrackedRepos = append(resp.TrackedRepos, repo)
 	}
-	for _, e := range gc.Repos {
-		add(e)
-	}
 	// Project-nested entries are tracked the same as top-level ones. Omitting
 	// them would report a tracked path as untracked, which downstream reads as
 	// "no repo owns this" — the precise misread this call exists to prevent.
-	for _, pc := range gc.Projects {
-		for _, e := range pc.Repos {
-			add(e)
-		}
+	// The snapshot is taken under the config lock: repository cleanup edits
+	// the live lists concurrently.
+	for _, e := range gc.AllRepoEntries() {
+		add(e)
 	}
 	return resp, nil
 }
@@ -1619,7 +1616,7 @@ func (c *realController) trackedRepoLiveness() ([]config.RepoEntry, map[string]b
 	if gc == nil {
 		return nil, nil
 	}
-	entries := append([]config.RepoEntry(nil), gc.Repos...)
+	entries := gc.ReposSnapshot()
 	missing := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		missing[e.Path] = config.RepoPathMissing(e.Path)

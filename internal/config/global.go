@@ -934,6 +934,8 @@ func (gc *GlobalConfig) RemoveRepoAndSaveIfPresent(path string) (bool, error) {
 // and persist the cleaned list. A surviving entry's stored Path is never
 // rewritten — its spelling is identity-bearing.
 func (gc *GlobalConfig) DedupeRepos() (removed []RepoEntry) {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
 	if len(gc.Repos) < 2 {
 		return nil
 	}
@@ -957,6 +959,7 @@ func (gc *GlobalConfig) DedupeRepos() (removed []RepoEntry) {
 		return nil
 	}
 	gc.Repos = kept
+	gc.repoRevision++
 	return removed
 }
 

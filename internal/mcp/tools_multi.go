@@ -466,7 +466,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	}
 
 	if project == "" {
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		return result
 	}
 
@@ -477,7 +477,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 		// the workspace no longer discovers. Fall back to the
 		// workspace-level repo list and record the drift in `note`.
 		result["project"] = ""
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		result["note"] = fmt.Sprintf("active_project %q not found in current workspace; returning top-level repos", project)
 		return result
 	}
@@ -659,7 +659,7 @@ func (s *Server) resolveRepoPrefixOrReconcile(ctx context.Context, pathOrPrefix 
 	}
 
 	absInput, _ := filepath.Abs(pathOrPrefix)
-	for _, entry := range s.configManager.Global().Repos {
+	for _, entry := range s.configManager.Global().ReposSnapshot() {
 		entryAbs, _ := filepath.Abs(entry.Path)
 		if entry.Path != pathOrPrefix && entryAbs != absInput &&
 			config.ResolvePrefix(entry) != pathOrPrefix {
