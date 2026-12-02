@@ -71,6 +71,9 @@ const (
 	// coordinator a transition is driving a rebuild with is running and not
 	// registered; the administrative surfaces count those, this level does not.
 	Coordinators = "views_coordinators"
+	// CheckoutSearcherParkedBytes estimates the index memory held between
+	// coordinators for a checkout whose route survives a stop.
+	CheckoutSearcherParkedBytes = "views_checkout_searcher_parked_bytes"
 
 	// GenerationPublishedTotal, GenerationSupersededTotal and
 	// GenerationRetiredTotal are the payload generation lifecycle, by who
@@ -729,7 +732,8 @@ var catalog = map[string]spec{
 	ViewBuildWaitSeconds: {kind: kindDuration, labels: []labelSpec{
 		{name: LabelPriority, values: []string{BuildPriorityInteractive, BuildPriorityBackground}},
 	}},
-	Coordinators: {kind: kindGauge},
+	Coordinators:                {kind: kindGauge},
+	CheckoutSearcherParkedBytes: {kind: kindGauge},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},

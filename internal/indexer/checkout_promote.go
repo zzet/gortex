@@ -382,7 +382,7 @@ func (l *CheckoutLifecycle) indexPromotedCorpus(
 // corpus every reader has already been pointed at, and would journal a retry
 // that finds the checkout dedicated and does nothing.
 func (l *CheckoutLifecycle) serveFromOwnCorpus(ctx context.Context, checkout store_sqlite.Checkout) error {
-	l.dropCoordinator(checkout.CheckoutID)
+	l.stopCoordinator(checkout.CheckoutID, checkout.Incarnation, false)
 	err := l.catalog.UpdateCheckoutState(ctx, store_sqlite.UpdateCheckoutStateRequest{
 		CheckoutID:    checkout.CheckoutID,
 		Incarnation:   checkout.Incarnation,

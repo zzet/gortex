@@ -181,6 +181,8 @@ type checkoutTextState struct {
 	commit int64
 	dirty  int64
 	epoch  int64
+	// servingRoute is the exact publication a replacement may adopt.
+	servingRoute store_sqlite.CheckoutRoute
 	// corpus is the repo-relative path set the searcher indexes.
 	corpus textCorpusSet
 	// commitSide caches the last commit-side inventory read. The serving
@@ -288,6 +290,9 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 		return nil, c.waitCheckoutTextBuild(ctx, done)
 	}
 	defer c.textMu.Unlock()
+	if c.textIndex == nil && c.adoptCheckoutText(ctx, route, fingerprint, key) {
+		return c.textIndex, nil
+	}
 	chain := c.textChain(ctx, route, routed)
 	corpus, err := c.textCorpus(ctx, route, routed, chain)
 	if err != nil {
@@ -409,6 +414,7 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 	}
 	state.routed = routed
 	state.commit, state.dirty, state.epoch = route.CommitGenerationID, route.DirtyGenerationID, route.RouteEpoch
+	state.servingRoute = route
 	state.corpus = corpus
 	state.manifest, state.hasManifest = manifest, hasManifest
 	c.textKey = key
@@ -699,6 +705,21 @@ func (c *CheckoutCoordinator) dirtyKey() string {
 // stops, so the searcher lives exactly as long as the checkout it describes.
 func (c *CheckoutCoordinator) releaseTextSearcher() {
 	c.textMu.Lock()
+	c.textIncoming.Store(nil)
+	state := &c.textState
+	if destination := c.textDestination.Swap(nil); destination != nil &&
+		c.textIndex != nil && state.buildDone == nil &&
+		graphview.RouteReady(state.servingRoute) && state.servingRoute.GraphID == destination.owner.primary.GraphID {
+		destination.snapshot.Store(&checkoutTextSnapshot{
+			index:       c.textIndex,
+			key:         c.textKey,
+			route:       state.servingRoute,
+			corpus:      state.corpus,
+			manifest:    state.manifest,
+			hasManifest: state.hasManifest,
+			configHash:  c.configHash,
+		})
+	}
 	c.textIndex = nil
 	c.textKey = ""
 	stats, skip := c.textState.stats, c.textState.skipPatch

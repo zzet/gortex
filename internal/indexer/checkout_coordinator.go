@@ -693,6 +693,11 @@ type CheckoutCoordinator struct {
 	textIndex *trigram.Searcher
 	textKey   string
 	textState checkoutTextState
+	// textOwner is fixed before lifecycle registration. Incoming snapshots
+	// can be attached at registration and cleared by the actor's shutdown.
+	textOwner       checkoutTextOwner
+	textIncoming    atomic.Pointer[checkoutTextSnapshot]
+	textDestination atomic.Pointer[checkoutTextRestart]
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
