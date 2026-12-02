@@ -2807,7 +2807,19 @@ func refreshInstructionProfilesOnStart(dir, binaryVersion string, logger *zap.Lo
 	updated, err := profiles.RegenerateIfNeeded(dir, binaryVersion)
 	if err != nil {
 		logger.Warn("daemon: could not refresh instruction profiles; custom files preserved", zap.String("directory", dir), zap.Error(err))
-	} else if updated {
+		return
+	}
+	if updated {
 		logger.Info("daemon: regenerated instruction profiles", zap.String("directory", dir), zap.String("version", binaryVersion))
+	}
+	gc, err := config.LoadGlobal()
+	if err != nil || !gc.Agents.AutoRefreshEnabled() {
+		return
+	}
+	refreshed, err := refreshLegacyCodexInlineRules()
+	if err != nil {
+		logger.Warn("daemon: could not refresh managed Codex instructions", zap.Error(err))
+	} else if refreshed {
+		logger.Info("daemon: refreshed managed Codex instructions for new sessions")
 	}
 }

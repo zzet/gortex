@@ -216,5 +216,20 @@ func runInstructionsRegen(cmd *cobra.Command, _ []string) error {
 	}
 	cmd.Printf("Regenerated %d profile(s) in %s (active: %s — unchanged).\n",
 		len(profiles.Table()), dir, profiles.ActiveName(dir))
+	updated, err := refreshLegacyCodexInlineRules()
+	if err != nil {
+		return err
+	}
+	if updated {
+		cmd.Println("Refreshed the managed Codex rule block for new sessions.")
+	}
 	return nil
+}
+
+func refreshLegacyCodexInlineRules() (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false, nil
+	}
+	return codex.RefreshLegacyGlobalInstructions(home)
 }
