@@ -1,8 +1,11 @@
 package indexer
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -94,4 +97,366 @@ func TestOverlappingToolReceiptsResolveEarlierNewSameFileCalls(t *testing.T) {
 		require.Len(t, edges, 1)
 		require.Equal(t, "main.go::Target", edges[0].To, "a completed own receipt must retain its real caller binding")
 	}
+}
+
+func TestQueuedToolEditsCoalesceWithTheirOwnReceipts(t *testing.T) {
+	t.Run("standalone", func(t *testing.T) {
+		root, idx, watcher := inertMutationSetWatcher(t, "leader.go", "package main\nfunc Target() {}\n")
+		assertQueuedToolEditsCoalesce(t, root, idx, watcher, watcher.EnqueueToolMutation)
+	})
+	t.Run("daemon-owned", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFile(t, filepath.Join(root, "leader.go"), "package main\nfunc Target() {}\n")
+		store := openTestSqlite(t)
+		idx := newTestIndexer(store)
+		t.Cleanup(idx.Close)
+		idx.SetRepoPrefix("repo")
+		_, err := idx.Index(root)
+		require.NoError(t, err)
+		mi := &MultiIndexer{graph: store, repos: map[string]*RepoMetadata{"repo": {RepoPrefix: "repo", RootPath: root, FileMtimes: idx.FileMtimes()}}, indexers: map[string]*Indexer{"repo": idx}, logger: zap.NewNop()}
+		idx.repositoryMutationOwner = mi
+		multi, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {}}, zap.NewNop())
+		require.NoError(t, err)
+		watcher := multi.watchers["repo"]
+		require.NotNil(t, watcher)
+		watcher.degradedNoFsnotify = true
+		multi.started["repo"] = true
+		assertQueuedToolEditsCoalesce(t, root, idx, watcher, multi.EnqueueToolMutation)
+	})
+}
+
+func assertQueuedToolEditsCoalesce(t *testing.T, root string, idx *Indexer, watcher *Watcher, enqueue func(context.Context, string) (*MutationTicket, error)) {
+	t.Helper()
+	recorder := NewPublicationPhaseRecorder(8, 1)
+	defer runtime.KeepAlive(recorder)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(func() {
+		unblock()
+		require.NoError(t, watcher.Stop())
+	})
+
+	var mu sync.Mutex
+	var frontiers [][]string
+	var changed []string
+	idx.incrementalCatchupHook = func(kind string, files []string) {
+		if kind != "resolve" {
+			return
+		}
+		mu.Lock()
+		first := len(frontiers) == 0
+		frontiers = append(frontiers, append([]string(nil), files...))
+		mu.Unlock()
+		if first {
+			close(entered)
+			<-release
+		}
+	}
+	watcher.OnSymbolChange(func(path string, _, _ []*graph.Node) {
+		mu.Lock()
+		defer mu.Unlock()
+		changed = append(changed, filepath.Base(path))
+	})
+	edit := func(name, content string) *MutationTicket {
+		t.Helper()
+		path := filepath.Join(root, name)
+		writeTestFile(t, path, "package main\n"+content)
+		record := recorder.Begin("", content, PublicationSourceMCPEdit, time.Now())
+		ticket, err := enqueue(WithPublicationRecord(t.Context(), record), path)
+		require.NoError(t, err)
+		require.NotNil(t, ticket)
+		return ticket
+	}
+	leader := edit("leader.go", "func Target() {}\nfunc Leader() { Target() }\n")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first tool edit did not enter the real resolver tail")
+	}
+	a1 := edit("a.go", "func Earlier() { Target() }\n")
+	b := edit("b.go", "func Other() { Target() }\n")
+	a2 := edit("a.go", "func Earlier() { Target() }\nfunc Later() { Target() }\n")
+	require.Eventually(t, func() bool {
+		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
+		aReady, bReady := watcher.readyToolPoints.byPath[a2.Path], watcher.readyToolPoints.byPath[b.Path]
+		return aReady != nil && bReady != nil && aReady.generation == a2.Generation && bReady.generation == b.Generation
+	}, time.Second, time.Millisecond, "ready followers should park while the lead point still owns the resolver")
+	require.Len(t, watcher.mutationSlots(), 1, "parked followers do not hold cohort slots")
+	unblock()
+
+	for _, entry := range []struct{ ticket, applied *MutationTicket }{{leader, leader}, {a1, a2}, {b, b}, {a2, a2}} {
+		result := awaitMutationSetTicket(t, entry.ticket)
+		require.NoError(t, result.Err)
+		require.True(t, result.Reindexed)
+		require.Equal(t, entry.ticket.Generation, result.RequestedGeneration)
+		require.Equal(t, entry.applied.Generation, result.AppliedGeneration)
+		require.False(t, entry.ticket.TierState().RelationsAt.IsZero())
+	}
+	for _, ticket := range []*MutationTicket{b, a2} {
+		shared := ticket.PublicationRecord.Snapshot().SharedSetExecution()
+		require.NotNil(t, shared)
+		require.Equal(t, ticket.Generation, shared.MemberGeneration)
+		require.Equal(t, 2, shared.ExecutorFiles)
+		require.Zero(t, shared.Accounting.AttemptTicket, "one shared execution is not a point attempt")
+	}
+	require.Nil(t, a1.PublicationRecord.Snapshot().SharedSetExecution(), "a superseded caller keeps its own timing identity")
+	for _, symbol := range []string{"a.go::Earlier", "a.go::Later", "b.go::Other"} {
+		var calls []string
+		for _, edge := range idx.graph.GetOutEdges(idx.prefixPath(symbol)) {
+			if edge.Kind == graph.EdgeCalls {
+				calls = append(calls, edge.To)
+			}
+		}
+		require.Equal(t, []string{idx.prefixPath("leader.go::Target")}, calls, "relations published for %s", symbol)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.ElementsMatch(t, []string{"leader.go", "a.go", "b.go"}, changed)
+	require.Len(t, watcher.History(), 3)
+	require.Len(t, frontiers, 2, "queued tool paths should share one resolver pass")
+	require.ElementsMatch(t, []string{idx.prefixPath("a.go"), idx.prefixPath("b.go")}, frontiers[1])
+}
+
+func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) {
+	const paths = 4096
+	w := &Watcher{toolPointActive: true, pendingGeneration: make(map[string]uint64)}
+	for i := paths; i > 0; i-- { // timers become ready out of admission order
+		path := strconv.Itoa(i)
+		w.setPendingGenerationLocked(path, uint64(i))
+		w.readyToolPoints.add(pointTimerWork{path: path, generation: uint64(i)})
+	}
+	w.setPendingGenerationLocked("1", paths+1)
+	w.clearPendingGenerationLocked("2")
+	require.Nil(t, w.readyToolPoints.byPath["1"], "new admission invalidates the previously ready callback")
+	require.Nil(t, w.readyToolPoints.byPath["2"], "completion removes the ready callback from the ordered queue")
+	w.readyToolPoints.add(pointTimerWork{path: "1", generation: paths + 1})
+	next := uint64(3)
+	for remaining := paths - 1; remaining > 0; {
+		ready := w.takeReadyToolPoints()
+		require.Len(t, ready, min(toolPointBatchLimit, remaining))
+		require.LessOrEqual(t, cap(ready), toolPointBatchLimit, "the drain allocates only its bounded set")
+		for _, work := range ready {
+			require.Equal(t, next, work.generation)
+			next++
+		}
+		remaining -= len(ready)
+		require.Equal(t, remaining, w.readyToolPoints.Len())
+	}
+	require.Equal(t, uint64(paths+2), next)
+	require.Empty(t, w.takeReadyToolPoints())
+	require.False(t, w.toolPointActive)
+}
+
+func TestToolPointBatchFallbackRepairsRelationsAfterBatchFailure(t *testing.T) {
+	root, idx, watcher := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
+	watcher.config.DebounceMs = int(time.Hour / time.Millisecond)
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	var injected bool
+	var added []string
+	watcher.OnSymbolChange(func(path string, old, current []*graph.Node) {
+		if len(old) == 0 && len(current) > 0 {
+			added = append(added, filepath.Base(path))
+		}
+	})
+	idx.incrementalCatchupHook = func(kind string, files []string) {
+		if kind == "resolve" && len(files) > 1 && !injected {
+			injected = true
+			panic(&store_sqlite.StorageError{})
+		}
+	}
+	paths := []string{filepath.Join(root, "first.go"), filepath.Join(root, "second.go")}
+	for _, path := range paths {
+		writeTestFile(t, path, "package main\nfunc Caller() { Target() }\n")
+	}
+	tickets := runToolPointBatchFixture(t, watcher, paths)
+	require.True(t, injected, "the failure must occur after the full batch reached its resolver")
+	for _, ticket := range tickets {
+		result := awaitMutationSetTicket(t, ticket)
+		require.NoError(t, result.Err)
+		require.Equal(t, ticket.Generation, result.AppliedGeneration)
+		var calls []string
+		for _, edge := range idx.graph.GetOutEdges(filepath.Base(ticket.Path) + "::Caller") {
+			if edge.Kind == graph.EdgeCalls {
+				calls = append(calls, edge.To)
+			}
+		}
+		require.Equal(t, []string{"target.go::Target"}, calls)
+	}
+	require.ElementsMatch(t, []string{"first.go", "second.go"}, added, "fallback should announce changes from before the partial batch")
+}
+
+func TestToolPointBatchIsolatesFailedFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file-read denial requires a non-root process")
+	}
+	root, idx, watcher := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
+	watcher.config.DebounceMs = int(time.Hour / time.Millisecond)
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	good, bad := filepath.Join(root, "good.go"), filepath.Join(root, "bad.go")
+	writeTestFile(t, good, "package main\nfunc Good() { Target() }\n")
+	writeTestFile(t, bad, "package main\nfunc Bad() { Target() }\n")
+	denyFileRead(t, bad)
+	tickets := runToolPointBatchFixture(t, watcher, []string{good, bad})
+	ok := awaitMutationSetTicket(t, tickets[0])
+	failed := awaitMutationSetTicket(t, tickets[1])
+	require.NoError(t, ok.Err)
+	require.Equal(t, tickets[0].Generation, ok.AppliedGeneration)
+	require.Error(t, failed.Err)
+	require.False(t, failed.DerivedFanout.Observed)
+	require.True(t, tickets[1].TierState().RelationsAt.IsZero())
+	require.Len(t, watcher.History(), 1)
+	require.Equal(t, good, watcher.History()[0].FilePath)
+	require.NotNil(t, idx.graph.GetNode("good.go::Good"))
+}
+
+func TestToolPointBatchKeepsByteIdenticalMemberSilent(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		rebindPending bool
+	}{{name: "settled"}, {name: "pending_rebind", rebindPending: true}} {
+		t.Run(scenario.name, func(t *testing.T) {
+			root, idx, watcher := inertMutationSetWatcher(t, "steady.go", "package main\nfunc Stable() {}\n")
+			watcher.config.DebounceMs = int(time.Hour / time.Millisecond)
+			t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+			steady, changed := filepath.Join(root, "steady.go"), filepath.Join(root, "changed.go")
+			require.True(t, idx.fileMtimeMatches(steady), "control must match the existing content receipt")
+			writeTestFile(t, changed, "package main\nfunc New() { Stable() }\n")
+			var notices, resolved []string
+			watcher.OnSymbolChange(func(path string, _, _ []*graph.Node) { notices = append(notices, filepath.Base(path)) })
+			idx.incrementalCatchupHook = func(kind string, files []string) {
+				if kind == "resolve" {
+					resolved = append(resolved, files...)
+				}
+			}
+			if scenario.rebindPending {
+				idx.recordPendingResolutionRetry([]string{"steady.go"}, false, DerivedInvalidationPlan{})
+			}
+			for _, ticket := range runToolPointBatchFixture(t, watcher, []string{steady, changed}) {
+				result := awaitMutationSetTicket(t, ticket)
+				require.NoError(t, result.Err)
+				require.Equal(t, ticket.Generation, result.AppliedGeneration)
+			}
+			if scenario.rebindPending {
+				require.Contains(t, resolved, "steady.go", "matching bytes cannot skip an existing relation repair")
+				return
+			}
+			require.Equal(t, []string{"changed.go"}, notices)
+			require.Len(t, watcher.History(), 1)
+			require.Equal(t, changed, watcher.History()[0].FilePath)
+		})
+	}
+}
+
+func TestToolPointBatchAnnouncesDeletionWithOriginalPathSpelling(t *testing.T) {
+	const name = "cafe\u0301.go"
+	root, idx, watcher := inertMutationSetWatcher(t, name, "package main\nfunc Removed() {}\n")
+	watcher.config.DebounceMs = int(time.Hour / time.Millisecond)
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	deleted, changed := filepath.Join(root, name), filepath.Join(root, "changed.go")
+	key := idx.relKey(deleted) + "::Removed"
+	require.NotNil(t, idx.graph.GetNode(key))
+	require.NoError(t, os.Remove(deleted))
+	writeTestFile(t, changed, "package main\nfunc Added() {}\n")
+	for _, ticket := range runToolPointBatchFixture(t, watcher, []string{deleted, changed}) {
+		result := awaitMutationSetTicket(t, ticket)
+		require.NoError(t, result.Err)
+		require.Equal(t, ticket.Generation, result.AppliedGeneration)
+	}
+	require.Nil(t, idx.graph.GetNode(key))
+	require.Len(t, watcher.History(), 2)
+	require.Equal(t, deleted, watcher.History()[0].FilePath)
+	require.Equal(t, ChangeDeleted, watcher.History()[0].Kind)
+}
+
+func TestToolPointBatchFailureCoversAllAdmittedFileSpellings(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file-read denial requires a non-root process")
+	}
+	root, _, watcher := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
+	watcher.config.DebounceMs = int(time.Hour / time.Millisecond)
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	bad, alias := filepath.Join(root, "caf\u00e9.go"), filepath.Join(root, "cafe\u0301.go")
+	writeTestFile(t, bad, "package main\nfunc Bad() { Target() }\n")
+	primary, err := os.Stat(bad)
+	require.NoError(t, err)
+	other, err := os.Stat(alias)
+	if err != nil || !os.SameFile(primary, other) {
+		t.Skip("filesystem does not expose both spellings of the same file")
+	}
+	denyFileRead(t, bad)
+	good := filepath.Join(root, "good.go")
+	writeTestFile(t, good, "package main\nfunc Good() { Target() }\n")
+	tickets := runToolPointBatchFixture(t, watcher, []string{good, bad, alias})
+	require.NoError(t, awaitMutationSetTicket(t, tickets[0]).Err)
+	for _, ticket := range tickets[1:] {
+		result := awaitMutationSetTicket(t, ticket)
+		require.Error(t, result.Err, "each spelling must receive the failure for its file")
+		require.True(t, ticket.TierState().Failed)
+	}
+	require.Len(t, watcher.History(), 1)
+	require.Equal(t, good, watcher.History()[0].FilePath)
+}
+
+func TestToolPointBatchStopFailsParkedTickets(t *testing.T) {
+	root, _, watcher := inertMutationSetWatcher(t, "leader.go", "package main\nfunc Lead() {}\n")
+	leaderPath := filepath.Join(root, "leader.go")
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	watcher.pointMutationPatch = func(path string, _ ChangeKind, _ uint64) error {
+		if path == leaderPath {
+			close(entered)
+			<-release
+		}
+		return nil
+	}
+	stopped := make(chan error, 1)
+	stop := sync.OnceFunc(func() { go func() { stopped <- watcher.Stop() }() })
+	t.Cleanup(func() {
+		unblock()
+		stop()
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Error("watcher did not stop after releasing the active point")
+		}
+	})
+	leader, err := watcher.EnqueueToolMutation(t.Context(), leaderPath)
+	require.NoError(t, err)
+	require.NotNil(t, leader)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lead point did not reach its held executor")
+	}
+	follower, err := watcher.EnqueueToolMutation(t.Context(), filepath.Join(root, "follower.go"))
+	require.NoError(t, err)
+	require.NotNil(t, follower)
+	require.Eventually(t, func() bool {
+		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
+		ready := watcher.readyToolPoints.byPath[follower.Path]
+		return ready != nil && ready.generation == follower.Generation
+	}, time.Second, time.Millisecond)
+	stop()
+	for _, ticket := range []*MutationTicket{leader, follower} {
+		require.ErrorIs(t, awaitMutationSetTicket(t, ticket).Err, errWatcherStopped)
+	}
+}
+
+func runToolPointBatchFixture(t *testing.T, watcher *Watcher, paths []string) []*MutationTicket {
+	t.Helper()
+	var tickets []*MutationTicket
+	var ready []pointTimerWork
+	for _, path := range paths {
+		ticket, err := watcher.EnqueueFileMutation(t.Context(), path)
+		require.NoError(t, err)
+		require.NotNil(t, ticket)
+		tickets = append(tickets, ticket)
+		ready = append(ready, pointTimerWork{path: path, kind: ChangeModified, generation: ticket.Generation})
+	}
+	watcher.runToolPointBatch(ready)
+	return tickets
 }
