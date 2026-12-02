@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/resolver"
@@ -76,6 +79,132 @@ func TestMutationRetrySurvivesCallerCancellation(t *testing.T) {
 	if result.AppliedGeneration != ticket.Generation || attempts.Load() != 2 {
 		t.Fatalf("generation/attempts = %d/%d, want %d/2", result.AppliedGeneration, attempts.Load(), ticket.Generation)
 	}
+}
+
+func TestDirectToolDrainDeadlineRetriesOriginalGeneration(t *testing.T) {
+	w := newMutationRetryTestWatcher(t)
+	w.config.DebounceMs = int(time.Hour / time.Millisecond)
+	retryAttempt := make(chan int, 1)
+	w.mutationRetryDelayFn = func(attempt int) time.Duration {
+		retryAttempt <- attempt
+		return time.Millisecond
+	}
+	w.pointMutationPatch = func(string, ChangeKind, uint64) error { return nil }
+	ticket := parkDirectRetryTestTicket(t, w, "retry.go")
+
+	w.waitForDirectToolPointDrain(make(chan struct{}), 0)
+	select {
+	case attempt := <-retryAttempt:
+		if attempt != 1 {
+			t.Fatalf("retry attempt = %d, want 1", attempt)
+		}
+	default:
+		t.Fatal("a stuck direct owner did not rearm the original generation")
+	}
+	result := awaitMutationRetryResult(t, ticket)
+	if result.Err != nil || result.AppliedGeneration != ticket.Generation || result.RequestedGeneration != ticket.Generation {
+		t.Fatalf("retry result = %+v, want successful original generation %d", result, ticket.Generation)
+	}
+}
+
+func TestDirectToolDrainLateReleaseKeepsOriginalDeadline(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		paths  int
+		cohort bool
+	}{{name: "point_lane", paths: 1}, {name: "set_lane", paths: 2}, {name: "point_cohort", paths: 1, cohort: true}} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, idx, w := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
+				w.config.DebounceMs = int(time.Hour / time.Millisecond)
+				c := idx.repositoryMutations()
+				firstRelease, ok := c.tryExclusive(OutputEntryIndexFile)
+				require.True(t, ok)
+				finishFirst := sync.OnceFunc(firstRelease)
+				defer finishFirst()
+				released := c.laneReleasedIfBusy()
+				require.NotNil(t, released)
+
+				secondRelease, secondDone := make(chan struct{}), make(chan error, 1)
+				finishSecond := sync.OnceFunc(func() { close(secondRelease) })
+				go func() {
+					secondDone <- c.runExclusiveFor(context.Background(), OutputEntryIndexCtx, func() error {
+						<-secondRelease
+						return nil
+					})
+				}()
+				defer func() {
+					finishSecond()
+					finishFirst()
+					require.NoError(t, w.Stop())
+					require.NoError(t, <-secondDone)
+				}()
+				synctest.Wait()
+				require.Equal(t, 1, c.laneStatus("", time.Now()).LaneWaiting, "the second owner must be queued before the tool wave")
+
+				retries := make(chan int, test.paths)
+				w.mutationRetryDelayFn = func(attempt int) time.Duration {
+					retries <- attempt
+					return time.Hour
+				}
+				tickets := make([]*MutationTicket, 0, test.paths)
+				for i := range test.paths {
+					path := filepath.Join(root, fmt.Sprintf("follower%d.go", i))
+					writeTestFile(t, path, "package main\nfunc Follower() { Target() }\n")
+					tickets = append(tickets, parkDirectRetryTestTicket(t, w, path))
+				}
+				if test.cohort {
+					slots := w.mutationSlots()
+					for range cap(slots) {
+						slots <- struct{}{}
+					}
+				}
+				w.asyncWork.Add(1)
+				go func() {
+					defer w.asyncWork.Done()
+					w.waitForDirectToolPointDrain(released, 100*time.Millisecond)
+				}()
+				synctest.Wait()
+				time.Sleep(90 * time.Millisecond)
+				finishFirst()
+				synctest.Wait()
+				status := c.laneStatus("", time.Now())
+				require.NotNil(t, status.Holder)
+				require.Equal(t, string(OutputEntryIndexCtx), status.Holder.Kind)
+				if !test.cohort {
+					require.Equal(t, 1, status.LaneWaiting, "the handoff should attempt normal lane admission before expiry")
+				}
+				require.Empty(t, retries, "release itself must not rearm the generation")
+
+				time.Sleep(10 * time.Millisecond)
+				synctest.Wait()
+				require.Len(t, retries, test.paths, "the resumed wave must rearm when its original deadline expires")
+				for _, ticket := range tickets {
+					require.Equal(t, 1, <-retries)
+					w.mu.Lock()
+					generation, timer := w.pendingGeneration[ticket.Path], w.pending[ticket.Path]
+					w.mu.Unlock()
+					require.Equal(t, ticket.Generation, generation)
+					require.NotNil(t, timer, "the original ticket must remain pending with its new retry timer")
+					require.Empty(t, ticket.Done)
+				}
+				require.Equal(t, 0, c.laneStatus("", time.Now()).LaneWaiting)
+			})
+		})
+	}
+}
+
+func parkDirectRetryTestTicket(t *testing.T, w *Watcher, path string) *MutationTicket {
+	t.Helper()
+	ticket := w.scheduleFileMutation(path, ChangeModified)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	require.True(t, w.pending[ticket.Path].Stop(), "original timer expired before the test parked it")
+	w.asyncWork.Done()
+	delete(w.pending, ticket.Path)
+	w.readyToolPoints.add(pointTimerWork{path: ticket.Path, kind: ChangeModified, generation: ticket.Generation})
+	w.drainingToolPoints = true
+	return ticket
 }
 
 func TestMutationRetryPermanentErrorIsTerminal(t *testing.T) {

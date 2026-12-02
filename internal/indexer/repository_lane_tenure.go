@@ -75,11 +75,9 @@ func (c *repositoryMutationCoordinator) beginLaneTenure(holder OutputMutationEnt
 	c.mu.Unlock()
 }
 
-// endLaneTenure closes the current tenure. It runs before the lane token goes
-// back, so it never closes the next tenant's.
-func (c *repositoryMutationCoordinator) endLaneTenure() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// endLaneTenureLocked closes the current tenure before the lane token goes
+// back, so it never closes the next tenant's. c.mu is held.
+func (c *repositoryMutationCoordinator) endLaneTenureLocked() {
 	lt := &c.laneTelemetry
 	if lt.tenant.since.IsZero() {
 		return

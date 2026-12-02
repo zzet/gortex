@@ -11,7 +11,7 @@ import (
 // closed lanes, so no Add can race the wait begun after this closure.
 func (c *repositoryMutationCoordinator) closeAndDrain() <-chan struct{} {
 	c.mu.Lock()
-	c.closed = true
+	c.closeAdmissionLocked()
 	if c.closeDrain != nil {
 		done := c.closeDrain
 		c.mu.Unlock()

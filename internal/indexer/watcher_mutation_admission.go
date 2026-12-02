@@ -59,7 +59,7 @@ var errMutationAdmissionDeferred = errors.New("mutation admission deferred")
 // returned release must be called when the work is done. A timeout is a
 // deferred admission, not a terminal patch failure: the caller retains the
 // same mutation generation and rearms it through the point retry scheduler.
-func (w *Watcher) admitMutationWork(path string) (release func(), err error) {
+func (w *Watcher) admitMutationWork(path string, deadline time.Time) (release func(), err error) {
 	if w == nil {
 		return func() {}, errWatcherStopped
 	}
@@ -68,6 +68,14 @@ func (w *Watcher) admitMutationWork(path string) (release func(), err error) {
 		return func() {}, nil
 	}
 	waited := w.mutationAdmissionWaitDuration()
+	if !deadline.IsZero() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			w.noteDeferredPatch(path, 0)
+			return func() {}, errMutationAdmissionDeferred
+		}
+		waited = min(waited, remaining)
+	}
 	timer := time.NewTimer(waited)
 	defer timer.Stop()
 	select {
@@ -151,16 +159,22 @@ type watcherMutationAdmission struct {
 // mutationLaneContext returns the context a watcher-driven patch uses to
 // wait for the repository mutation lane. It carries a deadline so a stuck
 // lane sheds work rather than accumulating blocked goroutines, and it is
-// cancelled when the watcher stops.
-func (w *Watcher) mutationLaneContext() (context.Context, context.CancelFunc) {
+// cancelled when the watcher stops. A previously parked wave supplies its
+// original absolute deadline, so resuming does not start a fresh wait.
+func (w *Watcher) mutationLaneContext(deadline time.Time) (context.Context, context.CancelFunc) {
 	base := context.Background()
+	var stop context.CancelFunc
 	if w != nil && w.done != nil {
-		var stop context.CancelFunc
 		base, stop = contextWithDoneChannel(base, w.done)
-		ctx, cancel := context.WithTimeout(base, mutationLaneTimeout)
-		return ctx, func() { cancel(); stop() }
 	}
-	return context.WithTimeout(base, mutationLaneTimeout)
+	if deadline.IsZero() {
+		deadline = time.Now().Add(mutationLaneTimeout)
+	}
+	ctx, cancel := context.WithDeadline(base, deadline)
+	if stop == nil {
+		return ctx, cancel
+	}
+	return ctx, func() { cancel(); stop() }
 }
 
 // contextWithDoneChannel bridges a plain done channel into a context so a
