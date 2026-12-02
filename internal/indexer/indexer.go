@@ -135,10 +135,13 @@ type IndexResult struct {
 	// CrossRepoResolveFiles contains parked consumers outside this repository's
 	// derived frontier. Batch callers must include them in cross-repo resolution.
 	CrossRepoResolveFiles []string `json:"cross_repo_resolve_files,omitempty"`
-	// ResolutionWriteRefused reports that whole-graph resolution encountered a
-	// refused store write (e.g. a timed-out SQLite writer gate). The index still
-	// publishes its replacement graph and metadata while withholding alias
-	// policy certification so a subsequent pass retries the unbound edges.
+	// ResolutionWriteRefused reports that whole-graph or incremental post-parse
+	// edge resolution encountered a refused store write (e.g. a timed-out SQLite
+	// writer gate) and queued an internal retry. Callers that treat reindex
+	// errors as hard parse/I/O failures still observe a nil error (except when
+	// an uncertified alias pass withholds certification or a watcher caller
+	// explicitly opts into refusal errors) while remaining able to inspect this
+	// flag.
 	ResolutionWriteRefused bool `json:"resolution_write_refused,omitempty"`
 
 	// mutationErr carries a point-operation compatibility error through the
@@ -153,6 +156,10 @@ type IndexResult struct {
 	// resolutionErr is a failed whole-graph catch-up. It withholds the alias
 	// receipt so the next pass rebinds the callers this one left unresolved.
 	resolutionErr error
+	// retriedResolution is true when this incremental pass drained a previously
+	// refused resolution retry frontier (so topology invalidation must run even
+	// if the re-parsed files classified inert or 0-stale).
+	retriedResolution bool
 }
 
 func isReindexWriteRefused(err error) bool {
@@ -471,6 +478,16 @@ type Indexer struct {
 	// and guards appliedAliases.
 	deferredAliases atomic.Pointer[aliasSnapshot]
 	aliasStateMu    sync.Mutex
+
+	// pendingResolution* remembers incremental resolution frontiers whose
+	// writes were refused under SQLite writer-gate contention so a Watcher
+	// retry (whose reparse sees identical bytes and an empty receipt) still
+	// re-runs resolution instead of short-circuiting as a duplicate no-op.
+	pendingResolutionMu       sync.Mutex
+	pendingResolutionFiles    map[string]struct{}
+	pendingResolutionFull     bool
+	pendingResolutionDerived  DerivedInvalidationPlan
+	pendingResolutionRefusals atomic.Uint64
 
 	// embedChunkOpts tunes the AST sub-chunking applied while preparing a
 	// vector publication plan. The zero value makes the chunker fall back to
@@ -1897,6 +1914,9 @@ func (idx *Indexer) RelKey(absPath string) string { return idx.relKey(absPath) }
 // When non-empty, all node IDs and file paths are prefixed with "<repoPrefix>/".
 func (idx *Indexer) SetRepoPrefix(prefix string) {
 	idx.repoPrefix = prefix
+	if idx.resolver != nil {
+		idx.resolver.SetRetryBridgeRepoPrefix(prefix)
+	}
 	if idx.repositoryMutationOwner != nil && prefix != "" {
 		idx.attachRepositoryMutationCoordinator(idx.repositoryMutationOwner.repositoryMutationCoordinator(prefix))
 	}
@@ -7317,13 +7337,15 @@ type incrementalPathMode struct {
 	forceExplicitFiles        bool
 	surfaceFirstVersionChange bool
 	exactPointSemantic        bool
+	returnResolutionRefusal   bool
 	// publication carries only a canonical point attempt's local collector.
 	// Existing batch/reconcile/direct callers leave it nil. No live receipt or
 	// mutable Indexer tracing state is installed by this per-call observation.
-	publication   *PublicationStamps
-	readRepair    *ReadRepairObservation
-	relationsRead *relationsReadFrontier // optional point-only validated read coverage
-	onRelations   func(bool)             // file publication complete; true means the owned rebind was refused
+	publication     *PublicationStamps
+	readRepair      *ReadRepairObservation
+	relationsRead   *relationsReadFrontier // optional point-only validated read coverage
+	onRelations     func(bool)             // file publication complete; true means the owned rebind was refused
+	onRepairedFiles func(absPaths []string, all bool)
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph
@@ -7391,6 +7413,25 @@ func (idx *Indexer) graphPathRelKey(graphPath string) (relPath string, owned boo
 	// slash contract (or arrives through another spelling) still matches
 	// diskFiles and fileMtimes.
 	return pathkey.Normalize(filepath.ToSlash(rel)), true
+}
+
+func (idx *Indexer) absPathsForGraphPaths(gps []string) []string {
+	if idx == nil || len(gps) == 0 {
+		return nil
+	}
+	root := idx.RootPath()
+	if root == "" {
+		return nil
+	}
+	out := make([]string, 0, len(gps))
+	for _, gp := range gps {
+		rel, owned := idx.graphPathRelKey(gp)
+		if !owned {
+			continue
+		}
+		out = append(out, filepath.Clean(filepath.Join(root, filepath.FromSlash(rel))))
+	}
+	return out
 }
 
 func (idx *Indexer) incrementalPathOwned(absPath string) bool {
@@ -7598,6 +7639,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			(!merkleMode && (idx.IsStale(relPath) || extractorLangStale(extractorStaleLangs, relPath))) {
 			staleFiles = append(staleFiles, absPath)
 		}
+	}
+	if len(markerBatches) > 0 && markerBatches[0] != nil {
+		markerBatches[0].requestedScopeRels = scopeRels
+		markerBatches[0].requestedFullRoot = fullRoot
 	}
 
 	staleFiles = append(staleFiles, idx.legacyFileCandidates(diskFiles)...)
