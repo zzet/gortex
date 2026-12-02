@@ -4,7 +4,22 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"sync/atomic"
 )
+
+// aliasStateAutocommitWrites counts the standalone ts_alias_state and
+// ts_alias_inputs writes (each its own autocommit WAL commit). Writes folded
+// into another transaction are not counted.
+var aliasStateAutocommitWrites atomic.Int64
+
+// AliasStateAutocommitWrites reports the process-wide count of standalone
+// alias-state writes, for write-budget tests.
+func AliasStateAutocommitWrites() int64 { return aliasStateAutocommitWrites.Load() }
+
+// SQLiteStoreIdentity is the concrete store behind s. A wrapper embedding
+// *Store inherits it, so callers can key per-store state on it without
+// reflection; a store with no SQLite behind it does not have the method.
+func (s *Store) SQLiteStoreIdentity() *Store { return s }
 
 // TSAliasDigest is the alias resolution policy applied to this generation's
 // callers. Empty means unrecorded or an interrupted rebind.
@@ -21,6 +36,9 @@ func (s *Store) SetTSAliasDigest(repo, digest string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.execActiveWriteLocked(context.Background(), `INSERT OR REPLACE INTO ts_alias_state (view_gen, repo_prefix, digest) VALUES (?, ?, ?)`, s.viewGen, repo, digest)
+	if err == nil {
+		aliasStateAutocommitWrites.Add(1)
+	}
 	return err
 }
 
@@ -55,6 +73,9 @@ func (s *Store) SetTSAliasInputs(repo string, inputs map[string]string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err = s.execActiveWriteLocked(context.Background(), `INSERT OR REPLACE INTO ts_alias_inputs (view_gen, repo_prefix, inputs) VALUES (?, ?, ?)`, s.viewGen, repo, string(raw))
+	if err == nil {
+		aliasStateAutocommitWrites.Add(1)
+	}
 	return err
 }
 

@@ -1992,7 +1992,10 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 	master.SetNpmAliasResolver(mi.npmAliasResolver())
 	master.SetNpmDependencyLookup(mi.npmDependencyLookup())
 	master.SetPathAliasResolver(mi.pathAliasResolver())
-	master.SetNuxtAutoImportResolver(mi.nuxtAutoImportResolver())
+	if mi.anyRepoMayHaveNuxtAutoImports() {
+		// Left unset on a workspace known to have none: no per-call lookup.
+		master.SetNuxtAutoImportResolver(mi.nuxtAutoImportResolver())
+	}
 	master.SetWorkspaceMembership(mi.workspaceMembershipResolver())
 	master.SetGoPackageOwnershipInventoryFactory(mi.prepareGoPackageOwnership)
 	master.SetGoModules(mi.trackedGoModules())
@@ -5866,4 +5869,15 @@ func (mi *MultiIndexer) applyRemoteStitch(cr *resolver.CrossRepoResolver) {
 // Search returns the shared search backend.
 func (mi *MultiIndexer) Search() search.Backend {
 	return mi.search
+}
+
+// canCertifySingleRepoAtRefFacts reports whether a repository's catch-up may
+// certify its resolution inputs at its ref-facts write, ahead of cross_repo:
+// with one repository and no remote stitching, cross_repo has nothing to bind
+// that the master resolve did not, and no cross-repo retry is outstanding.
+func (mi *MultiIndexer) canCertifySingleRepoAtRefFacts() bool {
+	mi.mu.RLock()
+	single := len(mi.repos) <= 1 && len(mi.indexers) <= 1 && mi.stitchProber == nil
+	mi.mu.RUnlock()
+	return single && !mi.hasPendingMasterRepoRetry.Load() && !mi.hasPendingCrossRepoRetry.Load()
 }

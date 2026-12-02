@@ -196,8 +196,7 @@ func TestNonNuxtTS_SurvivingExportEditHasZeroRestubAndOneFileScope(t *testing.T)
 		files := append([]string(nil), res.DerivedInvalidation.Files...)
 		sort.Strings(files)
 		require.Equal(t, []string{"src/provider.ts"}, files, "%s: derived scope", edit.name)
-		_ = aliasInputs
-		_ = aliasBase
+		require.Equal(t, aliasBase, aliasInputs, "%s: unchanged inputs are not rewritten", edit.name)
 		requireConsumerBound(edit.name)
 		require.Equal(t, "src/provider.ts::Example", callTargetForName(t, g, "src/provider.ts", "Caller"), "%s: intra-file call", edit.name)
 	}

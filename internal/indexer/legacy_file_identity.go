@@ -109,18 +109,37 @@ func mergeLegacyFilePrior(native string, prior, legacyNodes []*graph.Node) ([]*g
 }
 
 func (idx *Indexer) evictFileIdentities(paths, legacyIDs, legacyPaths []string) {
-	if len(legacyIDs) == 0 {
+	_ = idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, nil)
+}
+
+// evictFileIdentitiesWithFence evicts like evictFileIdentities and, when the
+// batch's resolution fence is still deferred on a concrete SQLite store,
+// clears the alias digest in the eviction's own transaction. It returns only
+// that folded write's error, before anything was evicted.
+func (idx *Indexer) evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths []string, markerBatch *reparsePendingEnrichmentBatch) error {
+	if store, fold := idx.foldsResolutionFence(markerBatch); fold {
+		if _, _, err := store.EvictFilesWithNodeIDsAndFence(paths, legacyIDs, idx.repoPrefix); err != nil {
+			return err
+		}
+		idx.noteFoldedResolutionFence(markerBatch)
+	} else if len(legacyIDs) == 0 {
 		evictFilesBatched(idx.graph, paths)
-		return
+		return nil
+	} else {
+		// The optional capability is checked before discovery/staging; never widen
+		// an unsupported store's eviction to a whole native file-path bucket.
+		idx.graph.(graph.FileIdentityBatchEvicter).EvictFilesWithNodeIDs(paths, legacyIDs)
 	}
-	// The optional capability is checked before discovery/staging; never widen
-	// an unsupported store's eviction to a whole native file-path bucket.
-	idx.graph.(graph.FileIdentityBatchEvicter).EvictFilesWithNodeIDs(paths, legacyIDs)
+	if len(legacyIDs) == 0 {
+		evictDetachedRecordedEdges(idx.graph, paths)
+		return nil
+	}
 	evictDetachedRecordedEdges(idx.graph, append(append([]string(nil), paths...), legacyPaths...))
 	idx.deleteIncrementalSidecars(legacyPaths)
 	idx.deleteRefFactsForFiles(idx.repoPrefix, legacyPaths)
 	idx.clearIncrementalContent(legacyPaths)
 	idx.deleteEnrichmentByNodeIDs(legacyIDs)
+	return nil
 }
 
 // legacyReplacements recognizes identity-equivalent declarations only. The

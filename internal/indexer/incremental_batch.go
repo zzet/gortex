@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -130,6 +131,16 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 ) (DerivedInvalidationPlan, []string, []string, []string) {
 	idx.loadFileIndexFailures()
 	defer idx.flushFileIndexFailures()
+	// A deletion's restub and eviction rewrite bindings; a deferred
+	// resolution fence lands before the first of them (and before the
+	// contract journal below opens). Deletions are rare, so this stays a
+	// standalone write rather than folding into the eviction.
+	if slices.ContainsFunc(deletedFiles, closureJSTSPath) {
+		if err := idx.ensureResolutionFenced(markerBatch); err != nil {
+			idx.bindingWriteErr = err
+			return DerivedInvalidationPlan{}, nil, deletedFiles, nil
+		}
+	}
 	// Capture persisted ownership before a deletion or structural reparse
 	// retires its source edges. Later contract refresh uses this registry to
 	// describe removed records and schedule the existing derived frontier.
@@ -221,14 +232,16 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		idx.logger.Debug("incremental reindex: failed to index file",
 			zap.String("file", filePath), zap.Error(idx.fileIndexFailureError(filePath)))
 	}
-	if errors.Is(idx.batchRefusal(), store_sqlite.ErrWarmupWALPressure) {
-		// The reconcile already fails with this error (its caller returns it
-		// before using the result). A retry pass would only meet the same
-		// refusal after a second full wait. The first pass's file-failure
-		// notes are kept rather than cleared by a retry. Only a warm
-		// reconcile's own indexer has the boundary, and a failed reconcile
-		// never installs it, so leaving its reparsedThisRun unraised loses
-		// nothing. Other restatement errors keep the retry pass and the flag.
+	if idx.bindingWriteErr != nil || errors.Is(idx.batchRefusal(), store_sqlite.ErrWarmupWALPressure) {
+		// The reconcile already fails with either error (its caller returns
+		// it before using the result). A retry pass would only meet the same
+		// refusal — after a second full wait for WAL pressure, or with the
+		// binding write error still set, poisoning every file it touched.
+		// The first pass's file-failure notes are kept rather than cleared by
+		// a retry. Only a warm reconcile's own indexer has the boundary, and
+		// a failed reconcile never installs it, so leaving its reparsedThisRun
+		// unraised loses nothing. A contract restatement error keeps the
+		// retry pass and the flag.
 		return invalidation, reparsed, failed, versionChanged
 	}
 	if len(failed) == 0 {
@@ -552,6 +565,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 				idx.noteFileIndexFailure(stage.absPath, refused)
 				readFailed = append(readFailed, stage.absPath)
 			}
+			// The chunk's fallbacks were consumed too; they stay stale for the
+			// next pass. A store refusal is not a content failure, so no
+			// failure envelope is staged for them.
+			readFailed = idx.refuseFallbacks(fallbacks, refused, readFailed)
 			return consumed, plan, nil, readFailed, nil
 		}
 		for _, stage := range stages {
@@ -618,11 +635,18 @@ func (idx *Indexer) reindexIncrementalChunk(
 		defer fallbackTiming.abort()
 	}
 	failedBeforeFallback := len(failed)
-	for _, fallback := range fallbacks {
+	for i, fallback := range fallbacks {
 		if idx.contractCoreInputs == nil {
 			idx.ensureIncrementalContractRegistry()
 		}
-		if err := idx.reindexIncrementalFallback(fallback, markerBatch, &plan); err != nil {
+		err := idx.reindexIncrementalFallback(fallback, markerBatch, &plan)
+		if refused := idx.batchRefusal(); refused != nil && (err != nil || idx.bindingWriteErr != nil) {
+			// A refused binding write (the deferred resolution fence among
+			// them) stops the chunk: every later fallback would meet it.
+			failed = idx.refuseFallbacks(fallbacks[i:], refused, failed)
+			break
+		}
+		if err != nil {
 			idx.noteFileIndexFailure(fallback.filePath, err)
 			idx.stageContractFailureEnvelope(fallback.filePath, err)
 			idx.discardPreparedExtraction(fallback.filePath)
@@ -647,11 +671,28 @@ func (idx *Indexer) reindexIncrementalChunk(
 	return consumed, plan, reparsed, failed, versionChanged
 }
 
+// refuseFallbacks records a store refusal against fallbacks that will not
+// run, without a contract failure envelope: their prior receipts stay.
+func (idx *Indexer) refuseFallbacks(fallbacks []incrementalFallback, refused error, failed []string) []string {
+	for _, fb := range fallbacks {
+		idx.noteFileIndexFailure(fb.filePath, refused)
+		idx.discardPreparedExtraction(fb.filePath)
+		failed = append(failed, fb.filePath)
+	}
+	return failed
+}
+
 func (idx *Indexer) reindexIncrementalFallback(
 	fallback incrementalFallback,
 	markerBatch *reparsePendingEnrichmentBatch,
 	plan *DerivedInvalidationPlan,
 ) error {
+	if closureJSTSPath(fallback.graphPath) {
+		if err := idx.ensureResolutionFenced(markerBatch); err != nil {
+			idx.bindingWriteErr = err
+			return err
+		}
+	}
 	plan.ContractBridgeNodeIDs = appendUniqueSorted(
 		plan.ContractBridgeNodeIDs,
 		contractBridgeNodeIDsForNodes(idx.graph, fallback.priorNodes)...,
@@ -1295,7 +1336,13 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		markerBatch.recordDeferredPriorBindings(stagePriorBindings(idx.graph, stages, view, idx.nuxtBindingChecker()))
 	}
 	idx.applyLap("prior_bindings")
-	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithCallers(idx.graph, stages, view, markerBatch)
+	// A deferred resolution fence lands before this batch's first binding
+	// write: in the restub when it writes, otherwise folded into the eviction.
+	var fenceBeforeWrite func() error
+	if _, fold := idx.foldsResolutionFence(markerBatch); fold && slices.ContainsFunc(stages, func(s *incrementalBatchStage) bool { return closureJSTSPath(s.graphPath) }) {
+		fenceBeforeWrite = func() error { return idx.ensureResolutionFenced(markerBatch) }
+	}
+	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {
 		idx.bindingWriteErr = err
 		return
@@ -1332,7 +1379,14 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	// Retained contracts keep existing rows; actual orphans are deleted there.
 	idx.deleteSymbolFTS(oldFTSNodeIDs)
 	idx.applyLap("fts_delete")
-	idx.evictFileIdentities(paths, legacyIDs, legacyPaths)
+	evictBatch := markerBatch
+	if fenceBeforeWrite == nil {
+		evictBatch = nil
+	}
+	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch); err != nil {
+		idx.bindingWriteErr = err
+		return
+	}
 	idx.applyLap("evict")
 	// The carried in-edges ride the same AddBatch as the fresh payload: the
 	// eviction above deletes every edge incident to a doomed node, including
@@ -1828,14 +1882,49 @@ func restubIncomingRefsFromView(
 	return carried, npmConsumers, err
 }
 
+// hasTrackedNpmIncoming reports whether restubTrackedNpmImportsFromView may
+// write: a surviving importer's edge still carries an npm specifier.
+func hasTrackedNpmIncoming(evicted map[string]struct{}, incoming map[string][]*graph.Edge) bool {
+	for _, edges := range incoming {
+		for _, edge := range edges {
+			if edge == nil || edge.Meta == nil || stringMeta(edge.Meta, resolver.NpmImportSpecifierMeta) == "" {
+				continue
+			}
+			if _, sourceEvicted := evicted[edge.From]; !sourceEvicted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func restubIncomingRefsFromViewWithCallers(
 	g graph.Store,
 	stages []*incrementalBatchStage,
 	view incrementalPriorView,
 	markerBatch *reparsePendingEnrichmentBatch,
 ) ([]*graph.Edge, []string, []string, error) {
+	return restubIncomingRefsFromViewWithFence(g, stages, view, markerBatch, nil)
+}
+
+// restubIncomingRefsFromViewWithFence is restubIncomingRefsFromViewWithCallers
+// that calls fenceBeforeWrite, when set, before its first graph write: the
+// npm import parking and the edge reindex. A save that writes neither leaves
+// the fence to the eviction that follows.
+func restubIncomingRefsFromViewWithFence(
+	g graph.Store,
+	stages []*incrementalBatchStage,
+	view incrementalPriorView,
+	markerBatch *reparsePendingEnrichmentBatch,
+	fenceBeforeWrite func() error,
+) ([]*graph.Edge, []string, []string, error) {
 	evicted := structuralPriorIDs(stages)
 	reparsed := reparsedPaths(stages)
+	if fenceBeforeWrite != nil && hasTrackedNpmIncoming(evicted, view.inByNode) {
+		if err := fenceBeforeWrite(); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	npmConsumers, err := restubTrackedNpmImportsFromView(g, evicted, view.inByNode)
 	if err != nil {
 		return nil, nil, nil, err
@@ -2060,6 +2149,11 @@ func restubIncomingRefsFromViewWithCallers(
 				}
 				reindexes = append(reindexes, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
 			}
+		}
+	}
+	if fenceBeforeWrite != nil && len(reindexes) > 0 {
+		if err := fenceBeforeWrite(); err != nil {
+			return nil, nil, nil, err
 		}
 	}
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, reindexes))

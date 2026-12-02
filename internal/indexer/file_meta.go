@@ -244,6 +244,10 @@ type reparsePendingEnrichmentBatch struct {
 	npmConsumerFiles []string
 	bindingCallers   []string
 	resolution       resolutionCompletion
+	// resolutionFenced records that this mutation already cleared the stored
+	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
+	// binding writers of the same mutation need not fence again.
+	resolutionFenced bool
 	// renamedRequireCallers are unchanged files whose renamed/aliased
 	// JSLexicalRequire call edges were restubbed to their local name and need
 	// outgoing re-resolution plus dataflow/ref-facts refresh.

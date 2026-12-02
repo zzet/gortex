@@ -680,7 +680,44 @@ func resolveNuxtBinding(coll *nuxtimports.Collection, prefix, caller, name strin
 }
 
 func (idx *Indexer) resolveNuxtAutoImport(caller, name string) (string, string) {
+	if idx.contentSrc.Load() == nil {
+		if pinned := idx.activeResolution.Load(); pinned != nil {
+			if !pinned.nuxt.HasBindings() {
+				return "", ""
+			}
+			return resolveNuxtBinding(pinned.nuxt, idx.repoPrefix, caller, name)
+		}
+	}
 	return resolveNuxtBinding(idx.lookupResolutionInputs().nuxt, idx.repoPrefix, caller, name)
+}
+
+// anyRepoMayHaveNuxtAutoImports reports whether any tracked repository may
+// bind a generated Nuxt auto-import. A repository whose resolution state is
+// unknown counts as possibly Nuxt; only a known non-Nuxt or warm inert one
+// is ruled out.
+func (mi *MultiIndexer) anyRepoMayHaveNuxtAutoImports() bool {
+	mi.mu.RLock()
+	defer mi.mu.RUnlock()
+	for prefix := range mi.repos {
+		idx := mi.indexers[prefix]
+		if idx == nil || idx.contentSrc.Load() != nil {
+			return true
+		}
+		in := idx.activeResolution.Load()
+		if in == nil {
+			in = idx.appliedResolution.Load()
+		}
+		if in == nil {
+			if idx.warmInertResolution.Load() {
+				continue
+			}
+			return true
+		}
+		if in.nuxt.HasBindings() {
+			return true
+		}
+	}
+	return false
 }
 
 // nuxtBindingChecker returns a predicate for "the caller's spelling is a

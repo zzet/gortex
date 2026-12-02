@@ -17,6 +17,7 @@ import (
 
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser/nuxtimports"
 	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
@@ -159,11 +160,24 @@ func readResolutionInput(dir *os.Root, root, rel string, proof *buildContentProo
 // proof needs its bytes. A deleted or renamed point needs no walk: it changes
 // resolution only if it was itself a known input, which the recheck catches,
 // and its directory's candidates are checked like any other point's.
+//
+// Without a content proof, a save of a file no resolution input can name
+// (a .go file in a mixed repository) skips the ancestor checks, and a
+// repository with no Nuxt bindings or config skips the nuxt.config.*
+// candidates. A config created beside such a file is noticed on the next
+// JS/TS or config save instead. A newly saved input file always counts as a
+// change, so its creation is recorded.
 func (in *resolutionInputs) unchangedForPoints(root string, points []string, proof *buildContentProof) bool {
 	if in == nil || len(points) == 0 {
 		return false
 	}
-	rels := make([]string, 0, len(points))
+	byContent := proof.active()
+	type pointRel struct {
+		rel       string
+		ancestors bool
+	}
+	rels := make([]pointRel, 0, len(points))
+	anyJSTS, anyRegular := false, false
 	for _, point := range points {
 		if point == "" {
 			return false
@@ -179,15 +193,35 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
 			return false
 		}
-		rels = append(rels, rel)
+		slashRel := filepath.ToSlash(rel)
+		isInput := nuxtimports.WorkingTreeVisits(slashRel)
+		jsOrInput := isInput || closureJSTSPath(slashRel)
+		if err == nil {
+			anyRegular = true
+		}
+		anyJSTS = anyJSTS || jsOrInput
+		if !byContent && err == nil && isInput {
+			if _, known := in.reads[slashRel]; !known {
+				return false // a new config or generated list
+			}
+		}
+		rels = append(rels, pointRel{rel: rel, ancestors: byContent || jsOrInput})
+	}
+	if !byContent && len(in.reads) == 0 && !anyJSTS && anyRegular {
+		// Nothing to recheck and no point any input could name.
+		return true
 	}
 	confined, err := os.OpenRoot(root)
 	if err != nil {
 		return false
 	}
 	defer confined.Close()
-	byContent := proof.active()
+	nuxtAware := byContent || in.nuxt != nil
+	nuxtNames := nuxtimports.ConfigFileNames()
 	for input, prior := range in.reads {
+		if !nuxtAware && slices.Contains(nuxtNames[:], path.Base(input)) {
+			nuxtAware = true
+		}
 		if !byContent && prior != "" && in.statUnchanged(confined, input) {
 			continue
 		}
@@ -197,11 +231,17 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		}
 		in.noteStat(input, stat) // touched, not changed
 	}
-	tsNames, nuxtNames := tsalias.ConfigFileNames(), nuxtimports.ConfigFileNames()
-	names := append(append(tsNames[:], nuxtNames[:]...), nuxtimports.GeneratedList)
+	tsNames := tsalias.ConfigFileNames()
+	names := append(tsNames[:], nuxtimports.GeneratedList)
+	if nuxtAware {
+		names = append(names, nuxtNames[:]...)
+	}
 	checked := map[string]bool{}
-	for _, rel := range rels {
-		for dir := path.Dir(filepath.ToSlash(rel)); !checked[dir]; dir = path.Dir(dir) {
+	for _, pr := range rels {
+		if !pr.ancestors {
+			continue
+		}
+		for dir := path.Dir(filepath.ToSlash(pr.rel)); !checked[dir]; dir = path.Dir(dir) {
 			checked[dir] = true
 			for _, name := range names {
 				candidate := path.Join(dir, name)
@@ -368,6 +408,54 @@ type resolutionRetry struct {
 	scopedOnly bool            // true when created solely by a scoped refusal on already-certified inputs
 }
 
+// persistedInputsStamp identifies an inputs record this indexer wrote or
+// restored: the concrete SQLite store, its view generation and the digest.
+type persistedInputsStamp struct {
+	sqlite  *store_sqlite.Store
+	viewGen int64
+	digest  string
+}
+
+func storeViewGen(s any) int64 {
+	if vg, ok := s.(interface{ ViewGeneration() int64 }); ok {
+		return vg.ViewGeneration()
+	}
+	return 0
+}
+
+// sqliteStoreIdentity is the SQLite store behind s, or nil for a store with
+// none (which is then never trusted to hold an unchanged record).
+func sqliteStoreIdentity(s any) *store_sqlite.Store {
+	if id, ok := s.(interface{ SQLiteStoreIdentity() *store_sqlite.Store }); ok {
+		return id.SQLiteStoreIdentity()
+	}
+	return nil
+}
+
+// hasPersistedInputs reports whether store already holds the inputs record
+// of digest, written or restored by this indexer.
+func (idx *Indexer) hasPersistedInputs(store any, digest string) bool {
+	cur := sqliteStoreIdentity(store)
+	if cur == nil || digest == "" {
+		return false
+	}
+	prev := idx.persistedInputs.Load()
+	return prev != nil && prev.sqlite == cur && prev.viewGen == storeViewGen(store) && prev.digest == digest
+}
+
+func (idx *Indexer) notePersistedInputs(store any, digest string) {
+	if cur := sqliteStoreIdentity(store); cur != nil && digest != "" {
+		idx.persistedInputs.Store(&persistedInputsStamp{sqlite: cur, viewGen: storeViewGen(store), digest: digest})
+	}
+}
+
+// resetResolutionStamps forgets what this indexer knows about the stored
+// inputs record and the warm inert certificate.
+func (idx *Indexer) resetResolutionStamps() {
+	idx.persistedInputs.Store(nil)
+	idx.warmInertResolution.Store(false)
+}
+
 func (idx *Indexer) resolutionStore() aliasStateStore {
 	s, _ := idx.graph.(aliasStateStore)
 	return s
@@ -381,6 +469,7 @@ func (idx *Indexer) censusResolutionCurrent(root string) bool {
 	}
 	if restored := idx.restoreCertifiedResolution(root); restored != nil {
 		idx.appliedResolution.Store(restored)
+		idx.warmInertResolution.Store(false)
 		cacheResolutionInputs(root, restored)
 		return true
 	}
@@ -400,13 +489,17 @@ func (idx *Indexer) censusResolutionCurrent(root string) bool {
 	case inertResolutionDigest:
 		// The last pass consumed no inputs. It still holds unless something
 		// now consumes them; a walk could never reproduce this digest.
+		// appliedResolution stays nil: fileMtimeMatches must not read it.
 		needed, err := idx.resolutionPassNeeded(root, false, nil)
-		return err == nil && !needed
+		current := err == nil && !needed
+		idx.warmInertResolution.Store(current)
+		return current
 	}
 	current, err := discoverResolutionInputs(root, nil)
 	if err != nil || current.digest != certified {
 		return false
 	}
+	idx.warmInertResolution.Store(false)
 	idx.appliedResolution.Store(current)
 	cacheResolutionInputs(root, current)
 	return true
@@ -428,7 +521,11 @@ func (idx *Indexer) restoreCertifiedResolution(root string) *resolutionInputs {
 	if err != nil {
 		return nil
 	}
-	return restoreResolutionInputs(root, stored, recorded)
+	restored := restoreResolutionInputs(root, stored, recorded)
+	if restored != nil {
+		idx.notePersistedInputs(inputStore, restored.digest)
+	}
+	return restored
 }
 
 func (idx *Indexer) refreshResolutionInputs(root string, points ...string) (*resolutionInputs, error) {
@@ -553,6 +650,9 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 	}
 	cacheResolutionInputs(root, current)
 	idx.resolutionInputsUncertified = idx.resolutionInputsChanged || (retry != nil && !retry.scopedOnly && !retry.inputs.inert())
+	if !current.inert() {
+		idx.warmInertResolution.Store(false)
+	}
 	idx.activeResolution.Store(current)
 	return current, nil
 }
@@ -566,7 +666,95 @@ func (idx *Indexer) fenceResolutionWrites(inputs *resolutionInputs, bindingWrite
 	return idx.invalidateResolutionDigest()
 }
 
+// ensureResolutionFenced fences the batch's resolution inputs once, before
+// the first binding write of a mutation whose fence was deferred. Nil-safe; a
+// batch without inputs has nothing to certify.
+func (idx *Indexer) ensureResolutionFenced(batch *reparsePendingEnrichmentBatch) error {
+	if batch == nil || batch.resolutionFenced || batch.resolution.inputs == nil {
+		return nil
+	}
+	if err := idx.fenceResolutionWrites(batch.resolution.inputs, true); err != nil {
+		return err
+	}
+	batch.resolutionFenced = true
+	return nil
+}
+
+// catchupNeedsFence reports whether a deferred resolution fence must land
+// before a watcher's resolver catch-up: whether the catch-up may rebind a
+// JS/TS caller (a carried retry or whole-repo pass, a vanished name, a JS/TS
+// file in its frontier, or callers the reparse parked). A batch that already
+// fenced, or has no inputs to certify, needs none.
+func catchupNeedsFence(batch *reparsePendingEnrichmentBatch, carriedRetry, wholeRepo bool, frontier []string, vanished int) bool {
+	if batch == nil || batch.resolutionFenced || batch.resolution.inputs == nil {
+		return false
+	}
+	return carriedRetry || wholeRepo || vanished > 0 || slices.ContainsFunc(frontier, closureJSTSPath) ||
+		len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0 || len(batch.bindingCallers) > 0
+}
+
+// certifiesAtRefFacts reports whether a catch-up whose last binding write is
+// its ref-facts refresh may certify the batch's inputs in that same
+// transaction (store_sqlite ReplaceRefFactsForFilesAndCertify): the batch
+// fenced, everything it parsed and resolved succeeded, and nothing is left
+// that finishResolutionPass would withhold certification for. Callers add
+// what only they know (no later resolver pass, no semantic providers).
+func (idx *Indexer) certifiesAtRefFacts(batch *reparsePendingEnrichmentBatch) (*store_sqlite.Store, bool) {
+	if batch == nil || !batch.resolutionFenced {
+		return nil, false
+	}
+	work := batch.resolution
+	if work.warm || !work.success || len(work.failed) > 0 || len(work.dropped) > 0 || work.catchupErr != nil ||
+		work.inputs == nil || work.inputs.digest == "" || batch.resolutionWriteRefused() {
+		return nil, false
+	}
+	if idx.resolutionInputsChanged || idx.resolutionRetry != nil || idx.hasPendingResolutionRetry() {
+		return nil, false
+	}
+	store, ok := idx.graph.(*store_sqlite.Store)
+	if !ok || !idx.hasPersistedInputs(store, work.inputs.digest) {
+		return nil, false
+	}
+	return store, true
+}
+
+// semanticRunsOnWatch reports whether a watcher catch-up runs semantic
+// enrichment after its ref facts, which can still rebind.
+func (idx *Indexer) semanticRunsOnWatch() bool {
+	return idx.semanticMgr != nil && idx.semanticMgr.Enabled() && idx.semanticMgr.HasProviders()
+}
+
+// defersResolutionFence reports whether a mutation may leave its fence to
+// the first binding write: a deferred watcher catch-up on a concrete SQLite
+// store, with inputs unchanged and no whole-pass retry outstanding.
+func (idx *Indexer) defersResolutionFence(batch *reparsePendingEnrichmentBatch, inputs *resolutionInputs) bool {
+	if batch == nil || !batch.deferResolverCatchup || inputs == nil || idx.resolutionInputsChanged || idx.resolutionRetry != nil {
+		return false
+	}
+	_, concrete := idx.graph.(*store_sqlite.Store)
+	return concrete
+}
+
+// foldsResolutionFence reports whether the next eviction of this batch
+// should clear the alias digest in its own transaction instead.
+func (idx *Indexer) foldsResolutionFence(batch *reparsePendingEnrichmentBatch) (*store_sqlite.Store, bool) {
+	if batch == nil || batch.resolutionFenced || batch.resolution.inputs == nil {
+		return nil, false
+	}
+	store, ok := idx.graph.(*store_sqlite.Store)
+	return store, ok
+}
+
+// noteFoldedResolutionFence is the in-memory half of a fence folded into
+// an eviction (fenceResolutionWrites' invalidateResolutionDigest).
+func (idx *Indexer) noteFoldedResolutionFence(batch *reparsePendingEnrichmentBatch) {
+	idx.warmInertResolution.Store(false)
+	idx.appliedResolution.Store(nil)
+	batch.resolutionFenced = true
+}
+
 func (idx *Indexer) invalidateResolutionDigest() error {
+	idx.warmInertResolution.Store(false)
 	if store := idx.resolutionStore(); store != nil {
 		if err := store.SetTSAliasDigest(idx.repoPrefix, ""); err != nil {
 			return err
@@ -824,14 +1012,19 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 // trusted on its own.
 func (idx *Indexer) stampResolution(inputs *resolutionInputs) error {
 	if store := idx.resolutionStore(); store != nil {
-		if inputStore, ok := store.(resolutionInputStore); ok {
+		// An unchanged record this indexer already wrote is not rewritten.
+		if inputStore, ok := store.(resolutionInputStore); ok && !idx.hasPersistedInputs(inputStore, inputs.digest) {
 			if err := inputStore.SetTSAliasInputs(idx.repoPrefix, inputs.reads); err != nil {
 				return err
 			}
+			idx.notePersistedInputs(inputStore, inputs.digest)
 		}
 		if err := store.SetTSAliasDigest(idx.repoPrefix, inputs.digest); err != nil {
 			return err
 		}
+	}
+	if !inputs.inert() {
+		idx.warmInertResolution.Store(false)
 	}
 	idx.appliedResolution.Store(inputs)
 	return nil

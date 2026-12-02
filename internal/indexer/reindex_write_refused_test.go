@@ -507,7 +507,7 @@ func TestIncrementalWatcherPaths_VanishedNameRefusalRetriesToFullResolution(t *t
 	require.Equal(t, "b.go::Foo", callTargetForName(t, store, "c.go", "Run"))
 
 	// Force c.go::Run -> a/a.go::Foo so removing Foo from a/a.go parks c.go::Run on
-	// unresolved::Foo and exercises resolveReceiptNamePendings(receipt).
+	// unresolved::Foo and exercises resolveReceiptNames.
 	var runCall *graph.Edge
 	for _, e := range store.GetOutEdges("c.go::Run") {
 		if e.Kind == graph.EdgeCalls {

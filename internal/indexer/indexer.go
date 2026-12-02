@@ -478,8 +478,16 @@ type Indexer struct {
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
-	activeResolution            atomic.Pointer[resolutionInputs]
-	appliedResolution           atomic.Pointer[resolutionInputs]
+	activeResolution  atomic.Pointer[resolutionInputs]
+	appliedResolution atomic.Pointer[resolutionInputs]
+	// persistedInputs records which inputs record (ts_alias_inputs) this
+	// indexer last wrote or restored, per store and view generation, so an
+	// unchanged record is not rewritten on every certification.
+	persistedInputs atomic.Pointer[persistedInputsStamp]
+	// warmInertResolution: a warm restart found the inert certificate still
+	// valid. appliedResolution stays nil (fileMtimeMatches reads that), but
+	// the repository is known to consume no resolution inputs.
+	warmInertResolution         atomic.Bool
 	resolutionInputsChanged     bool
 	resolutionInputsUncertified bool
 	resolutionRetry             *resolutionRetry
@@ -1776,6 +1784,7 @@ func (idx *Indexer) RootPath() string { return idx.rootPath }
 func (idx *Indexer) storeRootPath(absRoot string) {
 	if idx.rootPath != absRoot {
 		idx.rootPath = absRoot
+		idx.resetResolutionStamps()
 	}
 	idx.initializeExtractionOptions(absRoot)
 }
@@ -1914,6 +1923,10 @@ func (idx *Indexer) RelKey(absPath string) string { return idx.relKey(absPath) }
 // SetRepoPrefix sets the repository prefix for multi-repo mode.
 // When non-empty, all node IDs and file paths are prefixed with "<repoPrefix>/".
 func (idx *Indexer) SetRepoPrefix(prefix string) {
+	if idx.repoPrefix != prefix {
+		// The inputs record and certificate are keyed by the prefix.
+		idx.resetResolutionStamps()
+	}
 	idx.repoPrefix = prefix
 	if idx.resolver != nil {
 		idx.resolver.SetRetryBridgeRepoPrefix(prefix)
@@ -3223,6 +3236,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		hadNonInert := idx.warmResolution != nil && !idx.warmResolution.inputs.inert()
 		idx.warmResolution = nil
 		idx.resolutionMu.Unlock()
+		// After warmResolution is gone, so a concurrent warm finish cannot
+		// restamp what this pass is about to fence.
+		idx.resetResolutionStamps()
 		if idx.resolutionRetry != nil && !idx.resolutionRetry.inputs.inert() {
 			hadNonInert = true
 		}
@@ -3251,6 +3267,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// The fence below clears the in-memory certificate, so decide now
 		// whether a failed resolve would leave an uncertified policy behind.
 		inputsCertified = idx.resolutionCertifiedFor(inputs)
+		idx.resetResolutionStamps()
 		if err := idx.fenceResolutionWrites(inputs, true); err != nil {
 			return nil, err
 		}
@@ -8096,8 +8113,17 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	sourceStaleFiles, manifestFiles := splitIncrementalContractManifests(idx, staleFiles)
 	dependencyTiming.complete(nil, zap.Int("dependent_files", len(deletedDependencyFiles)))
 	bindingWrites := slices.ContainsFunc(sourceStaleFiles, closureJSTSPath) || slices.ContainsFunc(deletedFiles, closureJSTSPath)
-	if err := idx.fenceResolutionWrites(inputs, bindingWrites); err != nil {
-		return nil, err
+	// A watcher mutation on a SQLite store whose inputs did not change defers
+	// the fence to its first binding write (ensureResolutionFenced and the
+	// eviction it folds into), so a save that writes none — or certifies in
+	// the same catch-up — never pays a standalone digest write. Anything
+	// else fences here, before the batch writes.
+	markerBatch.resolutionFenced = false
+	if !idx.defersResolutionFence(markerBatch, inputs) {
+		if err := idx.fenceResolutionWrites(inputs, bindingWrites); err != nil {
+			return nil, err
+		}
+		markerBatch.resolutionFenced = inputs != nil && (bindingWrites || idx.resolutionInputsChanged)
 	}
 	invalidation, reparsedFiles, failedFiles, versionChangedFiles := idx.reindexIncrementalFilesBatched(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
