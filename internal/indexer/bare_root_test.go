@@ -1,0 +1,344 @@
+package indexer
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// familyTestGit pins git's environment (no user or system config, a fixed
+// identity) for the fixtures below and the code under test alike.
+func familyTestGit(t *testing.T) func(dir string, args ...string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not on PATH: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "gortex test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "gortex@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "gortex test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "gortex@example.invalid")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	return func(dir string, args ...string) {
+		t.Helper()
+		full := args
+		if dir != "" {
+			full = append([]string{"-C", dir}, args...)
+		}
+		out, err := exec.Command("git", full...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+}
+
+// familyTestRepo creates a repository at dir on branch main whose single
+// commit holds files.
+func familyTestRepo(t *testing.T, git func(string, ...string), dir string, files map[string]string) string {
+	t.Helper()
+	git("", "init", "-q", "-b", "main", "--", dir)
+	for rel, body := range files {
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(dir, "add", "-A")
+	git(dir, "commit", "-q", "-m", "seed")
+	return dir
+}
+
+func indexedFilePaths(t *testing.T, root string) []string {
+	t.Helper()
+	g := graph.New()
+	idx := newTestIndexer(g)
+	if _, err := idx.Index(root); err != nil {
+		t.Fatalf("index %s: %v", root, err)
+	}
+	var paths []string
+	for n := range g.NodesByKind(graph.KindFile) {
+		paths = append(paths, filepath.ToSlash(n.FilePath))
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A worktree of the indexed repository nested under its root is a second copy
+// of the same source: the walk skips it, and an explicit path inside it (a
+// watcher event, a scoped list) is excluded the same way. Checkouts of other
+// repositories and submodule-style separate git dirs are not family members
+// and stay indexed (#1746).
+func TestIndexSkipsNestedCheckoutsOfOwnFamilyOnly(t *testing.T) {
+	git := familyTestGit(t)
+	tmp := realTempDir(t)
+	primary := familyTestRepo(t, git, filepath.Join(tmp, "primary"), map[string]string{
+		"pkg/a.go": "package pkg\n\nfunc A() {}\n",
+	})
+	// Own family, nested and not gitignored.
+	git(primary, "worktree", "add", "-q", "-b", "feature", filepath.Join(primary, "wt", "feature"))
+	// Another repository's clone and a worktree of it, both nested.
+	familyTestRepo(t, git, filepath.Join(primary, "third_party", "other"), map[string]string{
+		"lib.go": "package other\n\nfunc Lib() {}\n",
+	})
+	outside := familyTestRepo(t, git, filepath.Join(tmp, "outside"), map[string]string{
+		"x.go": "package outside\n\nfunc X() {}\n",
+	})
+	git(outside, "worktree", "add", "-q", "-b", "nested", filepath.Join(primary, "ext", "outsidewt"))
+	// A submodule-style checkout: a `.git` file naming a git dir without a
+	// commondir.
+	git("", "init", "-q", "-b", "main", "--separate-git-dir", filepath.Join(tmp, "subgit"), "--", filepath.Join(primary, "sub"))
+	if err := os.WriteFile(filepath.Join(primary, "sub", "s.go"), []byte("package sub\n\nfunc S() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := indexedFilePaths(t, primary)
+	want := []string{"ext/outsidewt/x.go", "pkg/a.go", "sub/s.go", "third_party/other/lib.go"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("indexed files = %v, want %v", got, want)
+	}
+
+	idx := newTestIndexer(graph.New())
+	idx.rootPath = primary
+	inWorktree := filepath.Join(primary, "wt", "feature", "pkg", "a.go")
+	if !idx.shouldExclude(inWorktree, primary, false) {
+		t.Fatalf("explicit path %s inside a nested family worktree was admitted", inWorktree)
+	}
+	if idx.shouldExclude(filepath.Join(primary, "pkg", "a.go"), primary, false) {
+		t.Fatal("the root's own file was excluded")
+	}
+}
+
+// bareFamily lays out the `repo/.git` bare layout from the issue: a bare clone
+// named .git with worktrees beside it, `main/` on the HEAD branch.
+func bareFamily(t *testing.T, git func(string, ...string)) (repo, mainWT string) {
+	t.Helper()
+	tmp := realTempDir(t)
+	seed := familyTestRepo(t, git, filepath.Join(tmp, "seed"), map[string]string{
+		"pkg/a.go": "package pkg\n\nfunc A() {}\n",
+	})
+	git(seed, "branch", "feature")
+	git(seed, "branch", "other")
+	repo = filepath.Join(tmp, "repo")
+	git("", "clone", "-q", "--bare", "--", seed, filepath.Join(repo, ".git"))
+	mainWT = filepath.Join(repo, "main")
+	git(repo, "worktree", "add", "-q", mainWT, "main")
+	return repo, mainWT
+}
+
+func TestResolveBareRootWorktree(t *testing.T) {
+	git := familyTestGit(t)
+	ctx := context.Background()
+
+	t.Run("not a bare root", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		for _, dir := range []string{mainWT, filepath.Dir(repo), t.TempDir()} {
+			res, err := ResolveBareRootWorktree(ctx, dir)
+			if err != nil || res != nil {
+				t.Fatalf("ResolveBareRootWorktree(%s) = %+v, %v; want nil, nil", dir, res, err)
+			}
+		}
+	})
+
+	t.Run("HEAD worktree wins over others", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+		if !IsBareRepoRoot(repo) {
+			t.Fatal("IsBareRepoRoot(repo) = false")
+		}
+		res, err := ResolveBareRootWorktree(ctx, repo)
+		if err != nil || res == nil {
+			t.Fatalf("ResolveBareRootWorktree = %+v, %v", res, err)
+		}
+		if !samePathForTest(res.Worktree, mainWT) || !res.MatchedHEAD || res.Branch != "main" || res.HEADRef != "refs/heads/main" {
+			t.Fatalf("resolved %+v, want worktree %s on main", res, mainWT)
+		}
+	})
+
+	t.Run("only worktree stands in when HEAD has none", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		git(repo, "worktree", "remove", "--force", mainWT)
+		featureWT := filepath.Join(repo, "feature")
+		git(repo, "worktree", "add", "-q", featureWT, "feature")
+		res, err := ResolveBareRootWorktree(ctx, repo)
+		if err != nil || res == nil || !samePathForTest(res.Worktree, featureWT) || res.MatchedHEAD {
+			t.Fatalf("resolved %+v, %v; want the only worktree %s", res, err, featureWT)
+		}
+	})
+
+	t.Run("several worktrees and none on HEAD is refused with the list", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		git(repo, "worktree", "remove", "--force", mainWT)
+		git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+		git(repo, "worktree", "add", "-q", filepath.Join(repo, "other"), "other")
+		res, err := ResolveBareRootWorktree(ctx, repo)
+		if !errors.Is(err, ErrBareRootNoWorktree) || res != nil {
+			t.Fatalf("ResolveBareRootWorktree = %+v, %v; want ErrBareRootNoWorktree", res, err)
+		}
+		for _, want := range []string{"feature", "other", "cd "} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("refusal %q does not mention %q", err, want)
+			}
+		}
+	})
+
+	t.Run("no worktree at all is refused", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		git(repo, "worktree", "remove", "--force", mainWT)
+		if _, err := ResolveBareRootWorktree(ctx, repo); !errors.Is(err, ErrBareRootNoWorktree) {
+			t.Fatalf("err = %v, want ErrBareRootNoWorktree", err)
+		}
+	})
+}
+
+// In the `repo/.git` bare layout the worktree's shared git dir is named .git,
+// yet repo/ is nobody's checkout: ResolveWorktree must not report it as the
+// main checkout. And a walk of repo/ itself — a root registered before init
+// and track mapped bare roots — admits none of the family's worktrees.
+func TestBareDotGitLayoutWorktreesAreNotIndexedFromTheBareRoot(t *testing.T) {
+	git := familyTestGit(t)
+	repo, mainWT := bareFamily(t, git)
+	git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+
+	info := ResolveWorktree(mainWT)
+	if !info.IsWorktree || !samePathForTest(info.MainRepoPath, mainWT) {
+		t.Fatalf("ResolveWorktree(main) = %+v; a bare family has no main checkout", info)
+	}
+	if got := indexedFilePaths(t, repo); len(got) != 0 {
+		t.Fatalf("indexing the bare root admitted %v; its worktrees are other checkouts", got)
+	}
+	if got := indexedFilePaths(t, mainWT); strings.Join(got, ",") != "pkg/a.go" {
+		t.Fatalf("indexing the main worktree admitted %v, want [pkg/a.go]", got)
+	}
+}
+
+func samePathForTest(a, b string) bool {
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return ra == rb
+}
+
+// A bare repository root already in the daemon's config — registered by a
+// release whose init and track did not map bare roots — is indexed as its HEAD
+// worktree, under the entry's own prefix, with one warning naming the
+// worktree; its load record turns ready once that worktree registers. Without
+// the mapping the walk, which skips the family's worktrees, would leave it an
+// empty graph without a word (#1746).
+func TestConfiguredBareRootIndexesItsHEADWorktree(t *testing.T) {
+	git := familyTestGit(t)
+	repo, mainWT := bareFamily(t, git)
+	git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+	entry := config.RepoEntry{Path: repo}
+	g, mi, _ := newWorktreeTestIndexer(t, entry)
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	core, logs := observer.New(zap.WarnLevel)
+	mi.logger = zap.New(core)
+	mi.ExpectRepos([]config.RepoEntry{entry})
+
+	selected := mi.ResolveConfiguredRepos(t.Context(), []config.RepoEntry{entry})
+	if len(selected) != 1 || !samePathForTest(selected[0].Path, mainWT) || selected[0].Name != "repo" {
+		t.Fatalf("configured bare root resolved to %+v, want the main worktree under prefix repo", selected)
+	}
+	if _, err := mi.TrackRepoCtx(t.Context(), selected[0]); err != nil {
+		t.Fatalf("track the mapped entry: %v", err)
+	}
+	var files []string
+	for n := range g.NodesByKind(graph.KindFile) {
+		if strings.HasSuffix(n.FilePath, ".go") {
+			files = append(files, filepath.ToSlash(n.FilePath))
+		}
+	}
+	if len(files) != 1 || !strings.HasSuffix(files[0], "pkg/a.go") || strings.Contains(files[0], "feature/") || strings.Contains(files[0], "main/") {
+		t.Fatalf("indexed %v, want only the HEAD worktree's pkg/a.go", files)
+	}
+
+	// The warning names the worktree, and only once across repeated reads.
+	_ = mi.ResolveConfiguredRepos(t.Context(), []config.RepoEntry{entry})
+	warned := logs.FilterMessageSnippet("indexing its HEAD worktree").All()
+	var named string
+	if len(warned) == 1 {
+		named, _ = warned[0].ContextMap()["worktree"].(string)
+	}
+	if len(warned) != 1 || !samePathForTest(named, mainWT) {
+		t.Fatalf("want one warning naming %s, got %v", mainWT, logs.All())
+	}
+
+	mi.FinishRepoLoad(repo, nil)
+	if rec, ok := mi.RepoLoadFor(repo); !ok || rec.State != RepoLoadReady {
+		t.Fatalf("configured bare root load = %+v (found=%v), want ready", rec, ok)
+	}
+}
+
+// A configured bare root no single worktree can stand in for is skipped with a
+// warning listing the worktrees, and its load record fails with that reason;
+// one whose HEAD worktree is configured on its own is skipped as a duplicate.
+func TestConfiguredBareRootSkippedWhenAmbiguousOrDuplicate(t *testing.T) {
+	git := familyTestGit(t)
+
+	t.Run("ambiguous", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		git(repo, "worktree", "remove", "--force", mainWT)
+		git(repo, "worktree", "add", "-q", filepath.Join(repo, "feature"), "feature")
+		git(repo, "worktree", "add", "-q", filepath.Join(repo, "other"), "other")
+		entry := config.RepoEntry{Path: repo}
+		_, mi, _ := newWorktreeTestIndexer(t, entry)
+		t.Cleanup(func() { _ = mi.Close(context.Background()) })
+		core, logs := observer.New(zap.WarnLevel)
+		mi.logger = zap.New(core)
+		mi.ExpectRepos([]config.RepoEntry{entry})
+
+		if selected := mi.ResolveConfiguredRepos(t.Context(), []config.RepoEntry{entry}); len(selected) != 0 {
+			t.Fatalf("an ambiguous bare root was selected: %+v", selected)
+		}
+		warned := logs.FilterMessageSnippet("no single worktree").All()
+		if len(warned) != 1 {
+			t.Fatalf("want one warning for the skipped bare root, got %v", logs.All())
+		}
+		reason, _ := warned[0].ContextMap()["error"].(string)
+		if !strings.Contains(reason, "feature") || !strings.Contains(reason, "other") {
+			t.Fatalf("warning %q does not list the worktrees", reason)
+		}
+		mi.FinishRepoLoad(repo, nil)
+		if rec, ok := mi.RepoLoadFor(repo); !ok || rec.State != RepoLoadFailed || !strings.Contains(rec.Reason, "worktree") {
+			t.Fatalf("skipped bare root load = %+v (found=%v), want failed with the reason", rec, ok)
+		}
+	})
+
+	t.Run("HEAD worktree configured on its own", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		entries := []config.RepoEntry{{Path: repo}, {Path: mainWT}}
+		_, mi, _ := newWorktreeTestIndexer(t, entries...)
+		t.Cleanup(func() { _ = mi.Close(context.Background()) })
+		selected := mi.ResolveConfiguredRepos(t.Context(), entries)
+		if len(selected) != 1 || !samePathForTest(selected[0].Path, mainWT) || selected[0].Name != "main" {
+			t.Fatalf("selected %+v, want only the worktree's own entry", selected)
+		}
+	})
+}

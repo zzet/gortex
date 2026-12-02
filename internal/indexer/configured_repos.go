@@ -17,6 +17,9 @@ import (
 // wins only while configured under that prefix; otherwise config order decides.
 // Returned entries pin the resolved name without changing the config list.
 func (mi *MultiIndexer) ResolveConfiguredRepos(ctx context.Context, entries []config.RepoEntry) []config.RepoEntry {
+	// A configured bare repository root is served by its HEAD worktree
+	// (#1746); every later step sees the worktree's path.
+	entries = mi.mapConfiguredBareRoots(ctx, entries)
 	canonicalize := mi.canonicalRoot
 	if canonicalize == nil {
 		canonicalize = pathkey.CanonicalPath

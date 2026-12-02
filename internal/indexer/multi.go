@@ -171,6 +171,11 @@ type MultiIndexer struct {
 	// it on every frame and must never wait behind mu.
 	repoLoads repoLoadTable
 
+	// bareRoots remembers, per configured bare repository root, the worktree
+	// that serves it or why none does (see configured_bare_roots.go). Keyed
+	// by absRepoRoot of the configured path.
+	bareRoots sync.Map
+
 	// shadowAdmission is process-wide, not per MultiIndexer. Every cold repo
 	// competes for the same weighted in-memory budget; repos that do not fit
 	// immediately stream to SQLite instead of waiting or overcommitting RAM.

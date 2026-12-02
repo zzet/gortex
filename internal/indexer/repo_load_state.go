@@ -427,6 +427,20 @@ func (mi *MultiIndexer) FinishRepoLoad(path string, jobErr error) {
 		mi.markRepoRegistered(prefix, root)
 		return
 	}
+	// A configured bare repository root is loaded through its HEAD worktree
+	// (mapConfiguredBareRoots): it is ready once that worktree registered,
+	// and a skipped one fails with the reason it was skipped.
+	if outcome, mapped := mi.bareRootOutcomeFor(root); mapped {
+		if outcome.skip == nil && outcome.worktree != "" {
+			if prefix, registered := mi.registeredPrefixForRoot(absRepoRoot(outcome.worktree)); registered {
+				mi.markRepoRegistered(prefix, root)
+				return
+			}
+		}
+		if jobErr == nil && outcome.skip != nil {
+			jobErr = outcome.skip
+		}
+	}
 	state, reason := RepoLoadFailed, repoLoadFailureReason(jobErr, rec.Prefix, mi.rootOfPrefix(rec.Prefix))
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		state, reason = RepoLoadMissing, "the configured path does not exist"

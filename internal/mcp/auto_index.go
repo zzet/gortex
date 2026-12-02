@@ -48,6 +48,13 @@ func (s *Server) autoIndexCWDBackground() {
 		return
 	}
 	root := gitRepoRoot(cwd)
+	if root == "" {
+		// A bare repository's directory has no work tree for git to name.
+		// Its HEAD worktree stands in for it, as for `gortex track` (#1746).
+		if bare, err := indexer.ResolveBareRootWorktree(context.Background(), cwd); err == nil && bare != nil {
+			root = bare.Worktree
+		}
+	}
 	if root == "" || s.multiIndexer.RepoForFile(root) != "" {
 		return
 	}

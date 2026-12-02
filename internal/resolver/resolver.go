@@ -22,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/progress"
 )
 
 const unresolvedPrefix = "unresolved::"
@@ -1056,6 +1057,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 		progressOnce.Do(func() { close(progressDone) })
 	}
 	defer stopProgress()
+	// The same tick feeds the caller's progress reporter (a CLI spinner, an
+	// MCP progress token), so a long pass shows counts instead of a bare
+	// "resolving references" stage.
+	reporter := progress.FromContext(ctx)
 	go func() {
 		t := time.NewTicker(3 * time.Second)
 		defer t.Stop()
@@ -1064,11 +1069,16 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (*ResolveStats, error)
 			case <-progressDone:
 				return
 			case <-t.C:
+				done, total := processed.Load(), pendingTotal.Load()
 				r.logger.Info("resolver: compute progress",
-					zap.Int64("processed", processed.Load()),
+					zap.Int64("processed", done),
 					zap.Int64("pending_loaded", pendingLoaded.Load()),
-					zap.Int64("pending_total", pendingTotal.Load()),
+					zap.Int64("pending_total", total),
 					zap.Duration("elapsed", time.Since(passStart)))
+				if total < done {
+					total = 0 // still counting: report an open-ended stage
+				}
+				reporter.Report("resolving references", int(done), int(total))
 			}
 		}
 	}()

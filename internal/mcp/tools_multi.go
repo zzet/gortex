@@ -130,6 +130,17 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 		return mcp.NewToolResultError(fmt.Sprintf("invalid path: %s", path)), nil
 	}
 	absPath = pathkey.NormalizeVolume(absPath) // lexical only; no serving-path EvalSymlinks
+	// A bare repository's directory is nobody's working copy: track the
+	// worktree on its HEAD branch instead, as `gortex track` does (#1746).
+	// Ordinary directories cost a stat and a small config read; git runs
+	// only for a bare root.
+	if bare, bareErr := indexer.ResolveBareRootWorktree(ctx, absPath); bareErr != nil {
+		return mcp.NewToolResultError(bareErr.Error()), nil
+	} else if bare != nil {
+		path = bare.Worktree
+		absPath = pathkey.NormalizeVolume(bare.Worktree)
+		entry.Path = absPath
+	}
 	if s.confineCallerPaths(ctx) {
 		if refusal := s.agentTrackRootRefusal(ctx, absPath); refusal != "" {
 			return mcp.NewToolResultError(refusal), nil

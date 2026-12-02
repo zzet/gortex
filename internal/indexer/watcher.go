@@ -3829,7 +3829,10 @@ func (w *Watcher) isExcludedByRules(path string, info os.FileInfo, err error) bo
 	// condition.
 	perFolder := w.perFolderIgnores()
 	if err == nil && info.IsDir() {
-		return shouldPruneDir(path, root, m, perFolder)
+		// A worktree of this repository nested under the root is another
+		// checkout's tree: the walks skip it, so the watcher does not
+		// subscribe to it either.
+		return shouldPruneDir(path, root, m, perFolder) || w.indexer.inFamilyCheckout(path, root, true)
 	}
 	return shouldExcludeRules(path, root, false, m, perFolder)
 }
