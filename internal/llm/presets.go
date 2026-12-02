@@ -86,7 +86,7 @@ var gatewayPresets = map[string]CustomProvider{
 		BaseURL:       "https://inference.trymorse.ai/v1",
 		Model:         "deepseek-ai/deepseek-v4.1-flash-uncensored",
 		APIKeyEnv:     "MORSE_API_KEY",
-		SchemaMode:    "json_schema",
+		SchemaMode:    "prompt", // this model doesn't list response_format or structured_outputs in GET /v1/models
 		PromptProfile: "frontier",
 	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible

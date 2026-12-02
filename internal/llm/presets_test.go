@@ -83,7 +83,7 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 
 	morse := Config{Provider: "morse"}
 	cp, ok = morse.ActiveCustom()
-	if !ok || cp.BaseURL != "https://inference.trymorse.ai/v1" || cp.Model != "deepseek-ai/deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "MORSE_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(morse) != ProfileFrontier {
+	if !ok || cp.BaseURL != "https://inference.trymorse.ai/v1" || cp.Model != "deepseek-ai/deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "MORSE_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(morse) != ProfileFrontier {
 		t.Errorf("morse preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(morse))
 	}
 
