@@ -355,16 +355,17 @@ func splitNonEmpty(s string) []string {
 // TestSetConcurrencyClamps verifies SetConcurrency clamps sub-1 values
 // to 1 and that defaultConcurrency stays within [1,8].
 func TestSetConcurrencyClamps(t *testing.T) {
-	SetConcurrency(0)
-	if got := currentSem(); got == nil {
-		t.Fatal("limiter is nil after SetConcurrency(0)")
+	t.Setenv(concurrencyEnv, "")
+	t.Cleanup(func() { SetConcurrency(int(defaultConcurrency())) })
+	for _, invalid := range []int{0, -5} {
+		SetConcurrency(invalid)
+		gitSlots.mu.Lock()
+		got := gitSlots.limit
+		gitSlots.mu.Unlock()
+		if got != 1 {
+			t.Errorf("SetConcurrency(%d) set limit %d, want 1", invalid, got)
+		}
 	}
-	SetConcurrency(-5)
-	if got := currentSem(); got == nil {
-		t.Fatal("limiter is nil after SetConcurrency(-5)")
-	}
-	// Restore default for other tests.
-	SetConcurrency(int(defaultConcurrency()))
 
 	d := defaultConcurrency()
 	if d < 1 || d > 8 {

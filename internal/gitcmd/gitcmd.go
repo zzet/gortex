@@ -2,7 +2,7 @@
 // through. A repository scan can fan out dozens of `git` invocations at
 // once (per-file blame, per-tag ls-tree, per-commit log); left
 // unbounded they thrash the disk and starve CPU. A package-global
-// weighted semaphore caps the number of concurrent git subprocesses so
+// limiter caps the number of concurrent git subprocesses so
 // the rest of the indexer keeps making progress.
 //
 // The limiter is process-wide on purpose: it bounds the total git
@@ -30,19 +30,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/zzet/gortex/internal/platform"
-	"golang.org/x/sync/semaphore"
 )
 
-var (
-	semMu sync.Mutex
-	// sem is the package-global limiter, swapped under semMu by
-	// SetConcurrency. Its default weight is min(NumCPU, 8), or
-	// GORTEX_GIT_CONCURRENCY.
-	sem *semaphore.Weighted = semaphore.NewWeighted(defaultConcurrency())
-)
+var gitSlots = gitLimiter{limit: int(defaultConcurrency())}
 
 // concurrencyEnv overrides the default limiter weight (a positive integer,
 // capped at maxDefaultConcurrency*4).
@@ -67,28 +59,13 @@ func defaultConcurrency() int64 {
 	return int64(max(1, min(runtime.NumCPU(), maxDefaultConcurrency)))
 }
 
-// SetConcurrency resizes the global git limiter, called once at
-// daemon/CLI init. A value < 1 is clamped to 1. The swap is done under
-// semMu; in-flight Run calls that already hold a slot are unaffected.
+// SetConcurrency resizes the global git limiter. A value < 1 is clamped
+// to 1. In-flight Git calls keep their slots when the limit is lowered.
 func SetConcurrency(n int) {
-	if n < 1 {
-		n = 1
-	}
-	semMu.Lock()
-	sem = semaphore.NewWeighted(int64(n))
-	semMu.Unlock()
+	gitSlots.resize(max(n, 1))
 }
 
-// currentSem returns the live limiter under semMu so a concurrent
-// SetConcurrency can swap the package var without racing the read.
-func currentSem() *semaphore.Weighted {
-	semMu.Lock()
-	s := sem
-	semMu.Unlock()
-	return s
-}
-
-// Run acquires the global semaphore (ctx-cancellable), runs
+// Run acquires a global slot (ctx-cancellable), runs
 // `git [-C dir] <hardening> args...`, and on error wraps git's own stderr into the
 // returned error. The acquire aborts before spawning the subprocess
 // when ctx is already cancelled, returning ctx.Err().
@@ -109,7 +86,7 @@ func RunIndexRefresh(ctx context.Context, dir string, args ...string) ([]byte, e
 	return run(ctx, dir, nil, configureIndexRefreshCancellation, args...)
 }
 
-// RunNoLazy has Run's semaphore, context, output, and error contract, but
+// RunNoLazy has Run's limiter, context, output, and error contract, but
 // forces Git's local-only read environment. It is for plumbing that walks
 // immutable object graphs where a promisor lookup must fail locally instead
 // of fetching from a remote.
@@ -121,17 +98,12 @@ func run(ctx context.Context, dir string, env []string, configure func(*exec.Cmd
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// Abort before spawning if ctx is already cancelled.
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s := currentSem()
-	if err := s.Acquire(ctx, 1); err != nil {
+	if err := gitSlots.acquire(ctx, dir); err != nil {
 		// ctx cancelled while (or before) waiting for a slot — no
 		// subprocess was spawned.
 		return nil, err
 	}
-	defer s.Release(1)
+	defer gitSlots.release()
 
 	full, err := hardenArgs(ctx, dir, args)
 	if err != nil {
