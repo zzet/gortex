@@ -677,7 +677,7 @@ func (s *Store) contractSeedNodesContext(ctx context.Context, repo string, after
 	}
 	// A mutable corpus can change between these two reads. Candidate eligibility
 	// and the full returned rows must come from the SAME SQLite snapshot.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.readPool().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
