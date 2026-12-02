@@ -556,7 +556,7 @@ const (
 // build lane, an interactive writer, too little idle since the last
 // foreground work, a chain fold, and the WAL pause.
 var retirementStandDownReasons = []string{
-	"edit_cycle", "interactive_write", "edit_idle", "chain_fold", "wal_pause",
+	"edit_cycle", "interactive_write", "interactive_pressure", "edit_idle", "chain_fold", "wal_pause",
 	"foreground_interactive_build", "foreground_checkout_cycle",
 	"foreground_checkout_mutation", "foreground_checkout_transition",
 	"foreground_refresh_ticket", "foreground_demand",

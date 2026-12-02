@@ -2,12 +2,16 @@ package indexer
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -87,6 +91,53 @@ func TestGatedDeferredRetirementWaitsForTheEditIdle(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, quanta, "after the edit idle the sweep must serve a burst")
 	requireGenerationStateWithPayloadOrRetired(t, l.store, id)
+}
+
+func TestGatedDeferredRetirementUsesSharedInteractivePressure(t *testing.T) {
+	for _, grants := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d ordinary grants after the receipt", grants), func(t *testing.T) {
+			l, id := gatedYoungDebtLifecycle(t)
+			localBusy, last := l.retirementForegroundWork()
+			require.Empty(t, localBusy, "no checkout-local foreground owner should stand the sweep down")
+			require.True(t, last.IsZero(), "the local edit-idle timer must not explain the stand-down")
+			require.False(t, l.interactiveWriteWanted(nil))
+			quanta := 0
+			l.retireQuantum = func(ctx context.Context, generationID int64, inUse func(int64) bool) (store_sqlite.PayloadRetirementProgress, error) {
+				quanta++
+				require.Equal(t, id, generationID)
+				if busy, _ := runtimeactivity.InteractivePressure(); busy {
+					// Observe the erroneous start while keeping the same
+					// owned generation available for the resume control.
+					return store_sqlite.PayloadRetirementProgress{}, store_sqlite.ErrPayloadRetirementWriteWanted
+				}
+				return l.store.RetirePayloadGenerationQuantum(ctx, generationID, inUse)
+			}
+
+			runtimeactivity.BeginEditReceipt()
+			endReceipt := sync.OnceFunc(runtimeactivity.EndEditReceipt)
+			defer endReceipt()
+			scans := deferredRetirementScans.Load()
+			retired, pending, err := l.SweepDeferredRetirements(t.Context())
+			require.NoError(t, err)
+			require.Zero(t, retired)
+			require.True(t, pending)
+			assert.Equal(t, scans, deferredRetirementScans.Load(), "receipt-only pressure must skip the young-debt catalog scan")
+			assert.Zero(t, quanta, "receipt-only pressure must skip the retirement write")
+
+			endReceipt()
+			for range grants {
+				runtimeactivity.BeginDispatch()
+				defer runtimeactivity.EndDispatch()
+			}
+			busy, _ := runtimeactivity.InteractivePressure()
+			require.False(t, busy, "ordinary dispatches below the threshold should be quiet")
+			beforeResume := quanta
+			_, _, err = l.SweepDeferredRetirements(t.Context())
+			require.NoError(t, err)
+			require.Greater(t, quanta, beforeResume, "the same debt must resume under subthreshold grants")
+			requireGenerationStateWithPayloadOrRetired(t, l.store, id)
+		})
+	}
 }
 
 // requireGenerationStateWithPayloadOrRetired accepts any progress: the burst

@@ -11,9 +11,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
 )
@@ -179,6 +182,71 @@ func TestBackgroundCloseJoinsTheSingleCochangeReaderAndRefusesLateMine(t *testin
 	s.PrewarmCoChange()
 	s.mineCoChange()
 	require.Equal(t, int32(1), g.scans.Load())
+}
+
+func TestCoChangePrewarmWaitsForSharedInteractivePressure(t *testing.T) {
+	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+	for _, scenario := range []struct {
+		name       string
+		grants     int
+		cancelWait bool
+	}{
+		{name: "resume with one ordinary grant", grants: 1},
+		{name: "resume with two ordinary grants", grants: 2},
+		{name: "close while deferred", cancelWait: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := graph.New()
+				base.AddBatch([]*graph.Node{
+					{ID: "a", Kind: graph.KindFile, FilePath: "a.go"},
+					{ID: "b", Kind: graph.KindFile, FilePath: "b.go"},
+				}, []*graph.Edge{{From: "a", To: "b", Kind: graph.EdgeCoChange, Confidence: 1}})
+				g := &heldCochangeRead{Store: base, entered: make(chan struct{}), release: make(chan struct{}), exited: make(chan struct{})}
+				s := &Server{graph: g, logger: zap.NewNop(), mutationReceiptAfterFunc: func(time.Duration, func()) {}}
+				published := make(chan indexer.MutationResult)
+				receipt := s.trackMutationTicket(&indexer.MutationTicket{Path: "/fixture/a.go", Generation: 1, Done: published})
+				finish := sync.OnceFunc(func() { close(published) })
+				unlock := sync.OnceFunc(func() { close(g.release) })
+				t.Cleanup(func() {
+					s.BeginBackgroundClose()
+					unlock()
+					finish()
+					<-receipt.done
+					s.DrainBackground()
+				})
+
+				s.PrewarmCoChange()
+				synctest.Wait()
+				assert.Zero(t, g.scans.Load(), "a still-pending edit receipt must defer the first expensive read")
+				require.False(t, s.coChangeReady())
+				if scenario.cancelWait {
+					s.BeginBackgroundClose()
+					unlock()
+					s.DrainBackground()
+					require.False(t, s.coChangeReady(), "cancellation must not publish a completed cache")
+					s.PrewarmCoChange()
+					assert.Zero(t, g.scans.Load(), "closing a deferred owner must leave the store unread")
+					return
+				}
+
+				for range scenario.grants {
+					runtimeactivity.BeginDispatch()
+					defer runtimeactivity.EndDispatch()
+				}
+				finish()
+				<-receipt.done
+				busy, _ := runtimeactivity.InteractivePressure()
+				require.False(t, busy, "only ordinary subthreshold grants now remain")
+				awaitMaintenanceDone(t, g.entered)
+				unlock()
+				synctest.Wait()
+				require.True(t, s.coChangeReady(), "the same admitted worker must publish after pressure clears")
+				s.PrewarmCoChange()
+				require.EqualValues(t, 1, g.scans.Load(), "deferral must not consume or duplicate the one-shot read")
+			})
+		})
+	}
 }
 
 func TestBackgroundCloseCancelsPruneAndFTSQuietLaneWaits(t *testing.T) {

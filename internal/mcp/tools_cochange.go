@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.uber.org/zap"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/cochange"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
@@ -298,6 +300,29 @@ func (s *Server) mineCoChange() {
 	s.mineCoChangeContext(ctx)
 }
 
+// awaitCoChangePressure parks the admitted background owner before a new
+// read or mine. Quiet admission allocates no timer.
+func awaitCoChangePressure(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if busy, _ := runtimeactivity.InteractivePressure(); !busy {
+		return true
+	}
+	poll := time.NewTicker(analysisYieldPoll)
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-poll.C:
+			if busy, _ := runtimeactivity.InteractivePressure(); !busy {
+				return ctx.Err() == nil
+			}
+		}
+	}
+}
+
 func (s *Server) mineCoChangeContext(ctx context.Context) {
 	var mineErr error
 	defer func() {
@@ -309,7 +334,7 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 			s.cochangeMu.Unlock()
 		}
 	}()
-	if ctx.Err() != nil {
+	if !awaitCoChangePressure(ctx) {
 		return
 	}
 	runtimeactivity.Begin("cochange")
@@ -346,11 +371,11 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 	// mutation raised lazily from a read path, which the authority could
 	// neither order against a live index mutation nor supersede with a later
 	// run of the same producer.
-	if ctx.Err() != nil {
+	if !awaitCoChangePressure(ctx) {
 		return
 	}
 	for prefix, root := range s.enrichmentTargets(ctx, "") {
-		if ctx.Err() != nil {
+		if !awaitCoChangePressure(ctx) {
 			return
 		}
 		// Admitted BEFORE the git history is read, for the same reason the

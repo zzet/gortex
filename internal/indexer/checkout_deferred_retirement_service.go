@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -92,6 +93,7 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 	defer release()
 	admittedAt := time.Now()
 	debtSince := l.retirementDebtSince(ordered)
+	youngDebt := !l.retirementClockAged(debtSince, admittedAt)
 	clearHolder := gate.NoteHolder(ViewBuildLaneHolder{Kind: "payload_retirement", Priority: "background"})
 	defer clearHolder()
 	// With the checkout quiet and nobody waiting — no build of either
@@ -104,6 +106,9 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 	// once anybody does.
 	coordinators := l.registeredCoordinators()
 	nobodyWaits := func() bool {
+		if busy, _ := runtimeactivity.InteractivePressure(); busy {
+			return false
+		}
 		stats := gate.Stats()
 		if stats.InteractiveQueued > 0 || stats.BackgroundQueued > 0 || l.retirementSweepWaiting.Load() > 0 {
 			return false
@@ -150,6 +155,10 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 	if wal := l.walSinceReset(); wal > deferredRetirementWALPause {
 		l.noteRetirementWALPause(wal)
 		l.store.RequestWALReclaim()
+		return 0, true, discoveryErr
+	}
+	if busy, _ := runtimeactivity.InteractivePressure(); youngDebt && busy {
+		noteRetirementStandDown("interactive_pressure")
 		return 0, true, discoveryErr
 	}
 	mark := l.store.WALWriteMark()
@@ -200,6 +209,10 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		}
 		if wal := l.walSinceReset(); wal > deferredRetirementWALPause {
 			l.noteRetirementWALPause(wal)
+			break
+		}
+		if busy, _ := runtimeactivity.InteractivePressure(); youngDebt && busy {
+			noteRetirementStandDown("interactive_pressure")
 			break
 		}
 		inUse := l.deferredRetirementInUse

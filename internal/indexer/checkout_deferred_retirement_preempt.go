@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -125,14 +126,17 @@ func (l *CheckoutLifecycle) retirementShouldStandDown(armed bool, coordinators [
 }
 
 // retirementStandDownReason is retirementShouldStandDown's reason ("" to
-// run): edit_cycle, a paced reason (retirementPacedStandDown), or
-// interactive_write.
+// run): a hard edit-cycle guard, a local pacing reason, shared interactive
+// pressure, or actual writer demand.
 func (l *CheckoutLifecycle) retirementStandDownReason(armed bool, coordinators []*CheckoutCoordinator) string {
 	if l.editCycleHoldsBuildLane() {
 		return "edit_cycle"
 	}
 	if reason := l.retirementPacedStandDown(!armed); reason != "" {
 		return reason
+	}
+	if busy, _ := runtimeactivity.InteractivePressure(); armed && busy {
+		return "interactive_pressure"
 	}
 	if armed && l.interactiveWriteWanted(coordinators) {
 		return "interactive_write"
