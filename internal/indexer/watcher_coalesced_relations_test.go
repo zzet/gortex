@@ -665,12 +665,29 @@ func TestToolPointBatchKeepsByteIdenticalMemberSilent(t *testing.T) {
 
 func TestToolPointBatchAnnouncesDeletionWithOriginalPathSpelling(t *testing.T) {
 	const name = "cafe\u0301.go"
-	root, idx, watcher := inertMutationSetWatcher(t, name, "package main\nfunc Removed() {}\n")
-	watcher.config.DebounceMs = int(time.Hour / time.Millisecond)
-	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	root := t.TempDir()
 	deleted, changed := filepath.Join(root, name), filepath.Join(root, "changed.go")
-	key := idx.relKey(deleted) + "::Removed"
+	writeTestFile(t, deleted, "package main\nfunc Removed() {}\n")
+
+	// The cold walk opens the physical spelling and writes a canonical
+	// graph key. IndexFile uses its canonical key as a filename, which
+	// cannot seed an NFD-only file on a normalization-sensitive volume.
+	idx := newTestIndexer(graph.New())
+	t.Cleanup(idx.Close)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	const key = "caf\u00e9.go::Removed"
+	require.Equal(t, key, idx.relKey(deleted)+"::Removed")
 	require.NotNil(t, idx.graph.GetNode(key))
+
+	watcher, err := NewWatcher(idx, config.WatchConfig{DebounceMs: int(time.Hour / time.Millisecond)}, zap.NewNop())
+	require.NoError(t, err)
+	watcher.degradedNoFsnotify = true
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	var announced []string
+	watcher.OnSymbolChange(func(path string, _, _ []*graph.Node) {
+		announced = append(announced, path)
+	})
 	require.NoError(t, os.Remove(deleted))
 	writeTestFile(t, changed, "package main\nfunc Added() {}\n")
 	for _, ticket := range runToolPointBatchFixture(t, watcher, []string{deleted, changed}) {
@@ -682,6 +699,8 @@ func TestToolPointBatchAnnouncesDeletionWithOriginalPathSpelling(t *testing.T) {
 	require.Len(t, watcher.History(), 2)
 	require.Equal(t, deleted, watcher.History()[0].FilePath)
 	require.Equal(t, ChangeDeleted, watcher.History()[0].Kind)
+	require.ElementsMatch(t, []string{"caf\u00e9.go", "changed.go"}, announced)
+	require.NotNil(t, idx.graph.GetNode("changed.go::Added"))
 }
 
 func TestToolPointBatchFailureCoversAllAdmittedFileSpellings(t *testing.T) {
