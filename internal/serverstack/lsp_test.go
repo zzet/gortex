@@ -3,7 +3,10 @@ package serverstack
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
@@ -35,6 +38,54 @@ func TestPreferredSpecName(t *testing.T) {
 	if got := preferredSpecName(availableSet(), ".unknown_ext"); got != "" {
 		t.Errorf("unknown extension: got %q, want empty", got)
 	}
+}
+
+func TestResolverLSPHelperForNestedTypeScriptProject(t *testing.T) {
+	root := t.TempDir()
+	write := func(path string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte("{}"), 0o755))
+	}
+	bin := t.TempDir()
+	name := "tsgo"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	write(filepath.Join(bin, name))
+	t.Setenv("PATH", bin)
+	router := lsp.NewRouter(root, nil)
+	t.Cleanup(func() { require.NoError(t, router.Close()) })
+	router.RegisterSpec(lsp.SpecByName("tsgo"))
+
+	write(filepath.Join(root, "packages", "sample", "tsconfig.json"))
+	write(filepath.Join(root, "packages", "other", "package.json"))
+	write(filepath.Join(root, "node_modules", "dependency", "tsconfig.json"))
+	helper, _ := BuildResolverLSPHelperForRepo(router, root, 1, nil)
+	require.NotNil(t, helper)
+	require.True(t, helper.SupportsPath("packages/sample/src/app.ts"))
+	require.False(t, helper.SupportsPath("packages/sample/src/app.go"))
+	require.False(t, helper.SupportsPath("packages/other/src/app.ts"))
+	require.False(t, helper.SupportsPath("node_modules/dependency/app.ts"))
+	require.False(t, helper.SupportsPath("../outside.ts"))
+	_, _, ok := helper.Definition("packages/other/src/app.ts", 1, "decode")
+	require.False(t, ok)
+	require.Empty(t, router.Stats())
+
+	config := filepath.Join(root, "packages", "other", "jsconfig.json")
+	write(config)
+	require.True(t, helper.SupportsPath("packages/other/src/app.js"))
+	require.NoError(t, os.Remove(config))
+	require.False(t, helper.SupportsPath("packages/other/src/app.js"))
+
+	write(filepath.Join(root, "package.json"))
+	rootHelper, _ := BuildResolverLSPHelperForRepo(router, root, 1, nil)
+	require.NotNil(t, rootHelper)
+	require.True(t, rootHelper.SupportsPath("packages/other/src/app.ts"))
+	disabled := lsp.NewRouter(root, nil)
+	t.Cleanup(func() { require.NoError(t, disabled.Close()) })
+	disabledHelper, _ := BuildResolverLSPHelperForRepo(disabled, root, 1, nil)
+	require.Nil(t, disabledHelper, "an installed but disabled server must not be started")
 }
 
 func TestRepoLikelyHasPythonIntent(t *testing.T) {
