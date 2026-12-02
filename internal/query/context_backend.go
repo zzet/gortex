@@ -13,19 +13,24 @@ func liveRequestContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func requestTextSearch(ctx context.Context, backend search.Backend, query string, limit int) []search.SearchResult {
+func requestTextSearchErr(ctx context.Context, backend search.Backend, query string, limit int) ([]search.SearchResult, error) {
 	ctx = liveRequestContext(ctx)
 	if backend == nil || ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
+	if contextual, ok := backend.(search.ContextSearchErrorBackend); ok {
+		return contextual.SearchContextErr(ctx, query, limit)
+	}
+	var results []search.SearchResult
 	if contextual, ok := backend.(search.ContextBackend); ok {
-		return contextual.SearchContext(ctx, query, limit)
+		results = contextual.SearchContext(ctx, query, limit)
+	} else {
+		results = backend.Search(query, limit)
 	}
-	results := backend.Search(query, limit)
-	if ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return results
+	return results, nil
 }
 
 type requestBundleAnswer struct {
@@ -33,17 +38,32 @@ type requestBundleAnswer struct {
 	supported     bool
 	authoritative bool
 	failed        bool
+	err           error
+}
+
+func failedBundleAnswer(err error) requestBundleAnswer {
+	return requestBundleAnswer{supported: true, authoritative: true, failed: true, err: err}
 }
 
 func requestSymbolBundles(ctx context.Context, backend search.Backend, query string, limit int) requestBundleAnswer {
 	ctx = liveRequestContext(ctx)
 	if backend == nil || ctx.Err() != nil {
-		return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+		return failedBundleAnswer(ctx.Err())
+	}
+	if source, ok := backend.(search.ContextBundleSearchErrorBackend); ok {
+		bundles, err := source.SearchSymbolBundlesContextErr(ctx, query, limit)
+		if ctx.Err() != nil {
+			return failedBundleAnswer(ctx.Err())
+		}
+		if err != nil {
+			return failedBundleAnswer(err)
+		}
+		return requestBundleAnswer{bundles: bundles, supported: true, authoritative: bundles != nil}
 	}
 	if contextual, ok := backend.(search.ContextSymbolBundleSearcherBackend); ok {
 		bundles := contextual.SearchSymbolBundlesContext(ctx, query, limit)
 		if ctx.Err() != nil {
-			return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+			return failedBundleAnswer(ctx.Err())
 		}
 		return requestBundleAnswer{bundles: bundles, supported: true, authoritative: bundles != nil}
 	}
@@ -53,7 +73,7 @@ func requestSymbolBundles(ctx context.Context, backend search.Backend, query str
 	}
 	bundles := legacy.SearchSymbolBundles(query, limit)
 	if ctx.Err() != nil {
-		return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+		return failedBundleAnswer(ctx.Err())
 	}
 	return requestBundleAnswer{bundles: bundles, supported: true, authoritative: bundles != nil}
 }
@@ -61,12 +81,22 @@ func requestSymbolBundles(ctx context.Context, backend search.Backend, query str
 func requestScopedSymbolBundles(ctx context.Context, backend search.Backend, query string, repoAllow []string, limit int) requestBundleAnswer {
 	ctx = liveRequestContext(ctx)
 	if backend == nil || ctx.Err() != nil {
-		return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+		return failedBundleAnswer(ctx.Err())
+	}
+	if source, ok := backend.(search.ContextBundleSearchErrorBackend); ok {
+		bundles, err := source.SearchSymbolBundlesScopedContextErr(ctx, query, repoAllow, limit)
+		if ctx.Err() != nil {
+			return failedBundleAnswer(ctx.Err())
+		}
+		if err != nil {
+			return failedBundleAnswer(err)
+		}
+		return requestBundleAnswer{bundles: bundles, supported: true, authoritative: bundles != nil}
 	}
 	if contextual, ok := backend.(search.ScopedContextSymbolBundleSearcherBackend); ok {
 		bundles := contextual.SearchSymbolBundlesScopedContext(ctx, query, repoAllow, limit)
 		if ctx.Err() != nil {
-			return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+			return failedBundleAnswer(ctx.Err())
 		}
 		return requestBundleAnswer{bundles: bundles, supported: true, authoritative: bundles != nil}
 	}
@@ -76,7 +106,7 @@ func requestScopedSymbolBundles(ctx context.Context, backend search.Backend, que
 	}
 	bundles := legacy.SearchSymbolBundlesScoped(query, repoAllow, limit)
 	if ctx.Err() != nil {
-		return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+		return failedBundleAnswer(ctx.Err())
 	}
 	return requestBundleAnswer{bundles: bundles, supported: true, authoritative: bundles != nil}
 }
@@ -107,54 +137,77 @@ func requestVectorChannel(ctx context.Context, backend search.Backend, query str
 }
 
 func requestSearchChannels(ctx context.Context, backend search.Backend, query string, limit int) ([]search.SearchResult, []string, search.ChannelTimings) {
+	text, vector, timings, _ := requestSearchChannelsErr(ctx, backend, query, limit)
+	return text, vector, timings
+}
+
+func requestSearchChannelsErr(ctx context.Context, backend search.Backend, query string, limit int) ([]search.SearchResult, []string, search.ChannelTimings, error) {
 	ctx = liveRequestContext(ctx)
 	if backend == nil || ctx.Err() != nil {
-		return nil, nil, search.ChannelTimings{}
+		return nil, nil, search.ChannelTimings{}, ctx.Err()
+	}
+	if contextual, ok := backend.(search.ContextTimedChannelSearchErrorBackend); ok {
+		return contextual.SearchChannelsTimedContextErr(ctx, query, limit)
 	}
 	if contextual, ok := backend.(search.ContextTimedChannelSearcher); ok {
 		text, vector, timings := contextual.SearchChannelsTimedContext(ctx, query, limit)
 		if ctx.Err() != nil {
-			return nil, nil, search.ChannelTimings{}
+			return nil, nil, search.ChannelTimings{}, ctx.Err()
 		}
-		return text, vector, timings
+		return text, vector, timings, nil
 	}
 	if contextual, ok := backend.(search.ContextChannelSearcher); ok {
 		text, vector := contextual.SearchChannelsContext(ctx, query, limit)
 		if ctx.Err() != nil {
-			return nil, nil, search.ChannelTimings{}
+			return nil, nil, search.ChannelTimings{}, ctx.Err()
 		}
-		return text, vector, search.ChannelTimings{}
+		return text, vector, search.ChannelTimings{}, nil
+	}
+	if contextual, ok := backend.(search.ContextSearchErrorBackend); ok {
+		text, err := contextual.SearchContextErr(ctx, query, limit)
+		return text, nil, search.ChannelTimings{}, err
 	}
 	if contextual, ok := backend.(search.ContextBackend); ok {
 		text := contextual.SearchContext(ctx, query, limit)
 		if ctx.Err() != nil {
-			return nil, nil, search.ChannelTimings{}
+			return nil, nil, search.ChannelTimings{}, ctx.Err()
 		}
-		return text, nil, search.ChannelTimings{}
+		return text, nil, search.ChannelTimings{}, nil
 	}
 	if timed, ok := backend.(interface {
 		SearchChannelsTimed(string, int) ([]search.SearchResult, []string, search.ChannelTimings)
 	}); ok {
 		text, vector, timings := timed.SearchChannelsTimed(query, limit)
 		if ctx.Err() != nil {
-			return nil, nil, search.ChannelTimings{}
+			return nil, nil, search.ChannelTimings{}, ctx.Err()
 		}
-		return text, vector, timings
+		return text, vector, timings, nil
 	}
 	if channels, ok := backend.(search.ChannelSearcher); ok {
 		text, vector := channels.SearchChannels(query, limit)
 		if ctx.Err() != nil {
-			return nil, nil, search.ChannelTimings{}
+			return nil, nil, search.ChannelTimings{}, ctx.Err()
 		}
-		return text, vector, search.ChannelTimings{}
+		return text, vector, search.ChannelTimings{}, nil
 	}
-	return requestTextSearch(ctx, backend, query, limit), nil, search.ChannelTimings{}
+	text, err := requestTextSearchErr(ctx, backend, query, limit)
+	return text, nil, search.ChannelTimings{}, err
 }
 
 func requestPathScopedSymbolBundles(ctx context.Context, backend search.Backend, query string, repos, paths []string, limit int) requestBundleAnswer {
 	ctx = liveRequestContext(ctx)
 	if ctx.Err() != nil {
-		return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+		return failedBundleAnswer(ctx.Err())
+	}
+	if source, ok := backend.(search.ContextBundleSearchErrorBackend); ok {
+		bundles, handled, err := source.SearchSymbolBundlesPathScopedContextErr(ctx, query, repos, paths, limit)
+		if ctx.Err() != nil {
+			return failedBundleAnswer(ctx.Err())
+		}
+		if err != nil {
+			return failedBundleAnswer(err)
+		}
+		return requestBundleAnswer{bundles: bundles, supported: true, authoritative: handled, failed: handled && bundles == nil}
 	}
 	source, ok := backend.(search.PathScopedContextSymbolBundleSearcherBackend)
 	if !ok {
@@ -162,7 +215,7 @@ func requestPathScopedSymbolBundles(ctx context.Context, backend search.Backend,
 	}
 	bundles, handled := source.SearchSymbolBundlesPathScopedContext(ctx, query, repos, paths, limit)
 	if ctx.Err() != nil {
-		return requestBundleAnswer{supported: true, authoritative: true, failed: true}
+		return failedBundleAnswer(ctx.Err())
 	}
 	return requestBundleAnswer{bundles: bundles, supported: true, authoritative: handled, failed: handled && bundles == nil}
 }

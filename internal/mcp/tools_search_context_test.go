@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"sync"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
@@ -202,4 +205,119 @@ func TestSearchSymbolsScopedContextMatchesLegacyHelper(t *testing.T) {
 	if calls := backend.legacyBundleCalls.Load() + backend.legacySearchCalls.Load(); calls != 0 {
 		t.Fatalf("scoped helpers fell back to contextless backend %d times", calls)
 	}
+}
+
+type injectedSymbolStoreFault struct {
+	code int
+}
+
+func (e injectedSymbolStoreFault) Error() string { return "injected SQLite read failure" }
+func (e injectedSymbolStoreFault) Code() int     { return e.code }
+
+type failingContextSymbolStore struct {
+	graph.SymbolSearcher
+	target string
+	err    error
+	calls  []string
+}
+
+func (*failingContextSymbolStore) SymbolFTSCount() (int, error) { return 1, nil }
+
+func (s *failingContextSymbolStore) SearchSymbols(query string, limit int) ([]graph.SymbolHit, error) {
+	return s.SearchSymbolsContext(context.Background(), query, limit)
+}
+
+func (s *failingContextSymbolStore) SearchSymbolsContext(context.Context, string, int) ([]graph.SymbolHit, error) {
+	s.calls = append(s.calls, "plain")
+	return nil, nil
+}
+
+func (s *failingContextSymbolStore) bundles(lane string) ([]graph.SymbolBundle, error) {
+	s.calls = append(s.calls, lane)
+	if lane == s.target {
+		return nil, s.err
+	}
+	return nil, nil
+}
+
+func (s *failingContextSymbolStore) SearchSymbolBundlesContext(context.Context, string, int) ([]graph.SymbolBundle, error) {
+	return s.bundles("unscoped")
+}
+
+func (s *failingContextSymbolStore) SearchSymbolBundlesRepoScopedContext(context.Context, string, []string, int) ([]graph.SymbolBundle, error) {
+	return s.bundles("repo")
+}
+
+func (s *failingContextSymbolStore) SearchSymbolBundlesPathScopedContext(context.Context, string, []string, []string, int) ([]graph.SymbolBundle, error) {
+	return s.bundles("path")
+}
+
+func TestSearchSymbolsContextBusyAndLockedErrorsStayAuthoritative(t *testing.T) {
+	for _, fault := range []struct {
+		name string
+		code int
+	}{
+		{name: "busy", code: sqlite3.SQLITE_BUSY},
+		{name: "locked", code: sqlite3.SQLITE_LOCKED},
+	} {
+		for _, scope := range []string{"unscoped", "repo", "path"} {
+			t.Run(fault.name+"/"+scope, func(t *testing.T) {
+				store := &failingContextSymbolStore{target: scope, err: injectedSymbolStoreFault{code: fault.code}}
+				backend := search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(store), nil, nil))
+				ctx := t.Context()
+				req := searchSymbolsContextRequest("absent worker")
+				server := newSearchSymbolsContextServer(backend)
+				if scope != "unscoped" {
+					fixture := newSharedWorkspaceServer(t, true)
+					server = fixture.srv
+					server.engine.SetSearch(backend)
+					server.engine.SetRerank(nil)
+					ctx = sessionCtx("symbol-store-fault", fixture.repoA)
+				}
+				if scope == "path" {
+					req = searchSymbolsContextRequest("path:internal absent worker")
+				}
+				var result *mcpgo.CallToolResult
+				var err error
+				if scope == "path" {
+					result, err = server.handleFacade(ctx, "search", makeReq("search", map[string]any{
+						"operation": "symbols", "query": "path:internal absent worker",
+					}))
+				} else {
+					result, err = server.handleSearchSymbols(ctx, req)
+				}
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.True(t, result.IsError, "must surface store error without a successful response, lanes: %v, contents: %v", store.calls, result.Content)
+				require.Equal(t, []string{scope}, store.calls, "must not try a wider search after a failed read")
+				require.Len(t, result.Content, 1)
+				text, ok := result.Content[0].(mcpgo.TextContent)
+				require.True(t, ok)
+				var body map[string]any
+				require.NoError(t, json.Unmarshal([]byte(text.Text), &body))
+				require.Equal(t, "store_busy", body["error_code"])
+				require.Equal(t, true, body["retriable"])
+				require.NotContains(t, body, "total")
+			})
+		}
+	}
+}
+
+func TestSearchSymbolsContextHealthyScopedMiss(t *testing.T) {
+	store := openContractCoreCapStore(t)
+	addSearchRowsRepo(t, store, "a")
+	counter := newScopedReadCounter(store)
+	engine := query.NewEngine(counter)
+	engine.SetSearch(search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(counter), nil, nil)))
+	engine.SetRerank(nil)
+	server := NewServer(engine, counter, nil, nil, zap.NewNop(), nil)
+	installContractCoreKindTestRuntime(t, server)
+	payload := scopedRowCall(t, server, server.handleSearchSymbols, t.Context(), "search_symbols", map[string]any{
+		"query": "MissingWorker", "repo": "a", "limit": 5, "expand": "none", "assist": "never", "format": "json",
+	})
+	var result map[string]any
+	require.NoError(t, json.Unmarshal([]byte(payload), &result))
+	require.Equal(t, float64(0), result["total"])
+	require.Contains(t, counter.rows(), "SearchSymbolBundlesRepoScopedContext")
+	require.NotContains(t, counter.rows(), "SearchSymbolBundlesContext")
 }
