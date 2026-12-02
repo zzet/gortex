@@ -3957,7 +3957,7 @@ func (s *Server) missingTrackedRepoPaths() []string {
 	}
 	if s.configManager != nil {
 		if gc := s.configManager.Global(); gc != nil {
-			for _, entry := range gc.Repos {
+			for _, entry := range gc.ReposSnapshot() {
 				if entry.Path != "" {
 					roots[entry.Path] = struct{}{}
 				}

@@ -497,6 +497,12 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 	if len(rider) == 0 {
 		return res
 	}
+	if res != nil && res.IsError {
+		res = mergeFreshnessResultMeta(res, rider)
+		if len(res.Content) != 1 || res.StructuredContent != nil {
+			return res
+		}
+	}
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res
@@ -504,6 +510,9 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 	var asObj map[string]any
 	if json.Unmarshal([]byte(text), &asObj) != nil {
 		return renderFreshnessLine(res, rider)
+	}
+	if asObj == nil {
+		return res
 	}
 	if existing, ok := asObj["freshness"].(map[string]any); ok {
 		for key, value := range rider {
@@ -517,6 +526,19 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 		return res
 	}
 	return rebuildTextResult(res, string(body))
+}
+
+// Routed requests apply their view identity after the tier rider. Keep both
+// decisions in the same envelope block.
+func mergeFreshnessResultMeta(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
+	if res != nil && res.Meta != nil {
+		if previous, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok && len(previous) != 0 {
+			combined := maps.Clone(previous)
+			maps.Copy(combined, fields)
+			fields = combined
+		}
+	}
+	return mergeResultMeta(res, map[string]any{"freshness": fields})
 }
 
 func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
@@ -557,6 +579,13 @@ func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.Ca
 			return rebuildTextResult(res, body)
 		}
 		body = head + wire.RowSep + wire.CommentPrefix + " " + line + wire.RowSep + rows
+	} else if res.IsError {
+		// CLI clients display the tool error text. Keep its headline and
+		// suggestions together, with the tier also available in _meta.
+		if strings.HasSuffix(body, "\n"+line) || json.Valid([]byte(body)) {
+			return res
+		}
+		body = strings.TrimSuffix(body, "\n") + "\n" + line
 	} else {
 		body = line + "\n" + body
 	}

@@ -30,7 +30,7 @@ func BenchmarkWarmupResolve200(b *testing.B) {
 		}
 		entries[i] = config.RepoEntry{Path: path}
 	}
-	cm.Global().Repos = entries
+	cm.Global().ReplaceRepos(entries)
 	mi := NewMultiIndexer(graph.New(), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	b.Cleanup(func() { _ = mi.Close(context.Background()) })
 	b.ResetTimer()

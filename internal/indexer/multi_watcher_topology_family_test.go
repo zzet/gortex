@@ -440,7 +440,7 @@ func TestGitWatcherRefRecoveryReconcilesMissedHeadAdvance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConfigManager: %v", err)
 	}
-	manager.Global().Repos = []config.RepoEntry{{Path: root, Name: "ref-recovery"}}
+	manager.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "ref-recovery"}})
 	if err := manager.Global().Save(); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
@@ -568,7 +568,7 @@ func TestMultiWatcherUnbornFirstCommitUsesWarmGraphWithoutReindex(t *testing.T) 
 		t.Fatalf("NewConfigManager: %v", err)
 	}
 	const prefix = "unborn-warm"
-	manager.Global().Repos = []config.RepoEntry{{Path: root, Name: prefix}}
+	manager.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: prefix}})
 	if err := manager.Global().Save(); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
@@ -1965,7 +1965,7 @@ func BenchmarkMultiWatcherEnsureMissingFamily(b *testing.B) {
 					Enabled: true, DebounceMs: 50, StormThreshold: -1,
 				}
 			}
-			cm.Global().Repos = entries
+			cm.Global().ReplaceRepos(entries)
 			if err := cm.Global().Save(); err != nil {
 				b.Fatalf("save benchmark config: %v", err)
 			}

@@ -1258,11 +1258,8 @@ func dirtyGoDirs(ctx context.Context, dir string) map[string]bool {
 	out := map[string]bool{}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	topCmd, err := gitcmd.Command(ctx, dir, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return out
-	}
-	top, err := topCmd.Output()
+	ctx = gitcmd.WithClass(ctx, gitcmd.Background)
+	top, err := gitcmd.Run(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return out
 	}
@@ -1270,11 +1267,7 @@ func dirtyGoDirs(ctx context.Context, dir string) map[string]bool {
 	if resolved, err := filepath.EvalSymlinks(toplevel); err == nil {
 		toplevel = resolved
 	}
-	statusCmd, err := gitcmd.Command(ctx, dir, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
-	if err != nil {
-		return out
-	}
-	status, err := statusCmd.Output()
+	status, err := gitcmd.Run(ctx, dir, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
 		return out
 	}

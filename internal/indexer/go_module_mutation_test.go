@@ -120,7 +120,7 @@ func TestGoModuleRetrySkipsUnrelatedWorkspaceChanges(t *testing.T) {
 				lang, file = "go", "b/lib.go"
 			}
 			cm := newTestConfigManager(t)
-			cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: dir}}
+			cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: dir}})
 			db, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })

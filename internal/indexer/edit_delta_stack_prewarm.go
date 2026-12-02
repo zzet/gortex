@@ -323,11 +323,10 @@ func likelyEditedFiles(ctx context.Context, root string) []string {
 	run := func(args ...string) string {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		cmd, err := gitcmd.Command(ctx, root, args...)
+		data, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Background), root, args...)
 		if err != nil {
 			return ""
 		}
-		data, _ := cmd.Output()
 		return string(data)
 	}
 	for _, line := range strings.Split(run("--no-optional-locks", "status", "--porcelain", "--untracked-files=no"), "\n") {
@@ -940,11 +939,7 @@ func gitHeadCommit(ctx context.Context, root string) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd, err := gitcmd.Command(ctx, root, "rev-parse", "HEAD")
-	if err != nil {
-		return ""
-	}
-	out, err := cmd.Output()
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Background), root, "rev-parse", "HEAD")
 	if err != nil {
 		return ""
 	}

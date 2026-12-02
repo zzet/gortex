@@ -251,7 +251,7 @@ func (s *Server) changesetRawDiff(ctx context.Context, repoRoot, scope, baseRef 
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	out, err := gitcmd.Run(ctx, repoRoot, siblingDiffArgs(scope, baseRef)...)
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, siblingDiffArgs(scope, baseRef)...)
 	if err != nil {
 		if len(out) == 0 {
 			return "", nil

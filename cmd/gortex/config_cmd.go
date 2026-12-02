@@ -194,11 +194,9 @@ func newRepoEntryTarget(name string) (*excludeTarget, error) {
 			if err != nil {
 				return err
 			}
-			entry := gc.FindRepoByPrefix(name)
-			if entry == nil {
+			if !gc.UpdateRepoByPrefix(name, func(entry *config.RepoEntry) { entry.Exclude = patterns }) {
 				return fmt.Errorf("no repo entry named %q in global config", name)
 			}
-			entry.Exclude = patterns
 			return gc.Save()
 		},
 	}, nil

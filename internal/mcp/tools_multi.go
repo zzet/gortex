@@ -130,9 +130,28 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 		return mcp.NewToolResultError(fmt.Sprintf("invalid path: %s", path)), nil
 	}
 	absPath = pathkey.NormalizeVolume(absPath) // lexical only; no serving-path EvalSymlinks
-	if s.confineCallerPaths(ctx) {
+	confined := s.confineCallerPaths(ctx)
+	// The agent-root policy judges the path the caller asked for before
+	// anything reads it: a refused path never has its worktrees listed.
+	if confined {
 		if refusal := s.agentTrackRootRefusal(ctx, absPath); refusal != "" {
 			return mcp.NewToolResultError(refusal), nil
+		}
+	}
+	// A bare repository's directory is nobody's working copy: track the
+	// worktree on its HEAD branch instead, as `gortex track` does (#1746).
+	// Ordinary directories cost a stat and a small config read; git runs
+	// only for a bare root. The worktree it maps to is judged again.
+	if bare, bareErr := indexer.ResolveBareRootWorktree(ctx, absPath); bareErr != nil {
+		return mcp.NewToolResultError(bareErr.Error()), nil
+	} else if bare != nil {
+		path = bare.Worktree
+		absPath = pathkey.NormalizeVolume(bare.Worktree)
+		entry.Path = absPath
+		if confined {
+			if refusal := s.agentTrackRootRefusal(ctx, absPath); refusal != "" {
+				return mcp.NewToolResultError(refusal), nil
+			}
 		}
 	}
 	key := trackRequestKey(absPath, entry)
@@ -216,6 +235,7 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 
 	select {
 	case <-job.done:
+		job.outcomeReported.Store(true)
 		return s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, false)
 	case <-answerBy:
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -400,17 +420,14 @@ func (s *Server) handleSetActiveProject(ctx context.Context, req mcp.CallToolReq
 	repos, resolveErr := gc.ResolveRepos(project)
 	if resolveErr != nil {
 		// Build list of available projects for the error message.
-		available := make([]string, 0, len(gc.Projects))
-		for name := range gc.Projects {
-			available = append(available, name)
-		}
+		available := gc.ProjectNames()
 		return mcp.NewToolResultError(fmt.Sprintf(
 			"project not found: %s (available: %s)", project, strings.Join(available, ", "),
 		)), nil
 	}
 
 	// Update active project in config and on server.
-	gc.ActiveProject = project
+	gc.SetActiveProject(project)
 	s.activeProject = project
 
 	// Persist to disk.
@@ -458,7 +475,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	gc := s.configManager.Global()
 	project := s.activeProject
 	if project == "" {
-		project = gc.ActiveProject
+		project = gc.ActiveProjectName()
 	}
 
 	result := map[string]any{
@@ -466,7 +483,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	}
 
 	if project == "" {
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		return result
 	}
 
@@ -477,7 +494,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 		// the workspace no longer discovers. Fall back to the
 		// workspace-level repo list and record the drift in `note`.
 		result["project"] = ""
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		result["note"] = fmt.Sprintf("active_project %q not found in current workspace; returning top-level repos", project)
 		return result
 	}
@@ -659,7 +676,7 @@ func (s *Server) resolveRepoPrefixOrReconcile(ctx context.Context, pathOrPrefix 
 	}
 
 	absInput, _ := filepath.Abs(pathOrPrefix)
-	for _, entry := range s.configManager.Global().Repos {
+	for _, entry := range s.configManager.Global().ReposSnapshot() {
 		entryAbs, _ := filepath.Abs(entry.Path)
 		if entry.Path != pathOrPrefix && entryAbs != absInput &&
 			config.ResolvePrefix(entry) != pathOrPrefix {

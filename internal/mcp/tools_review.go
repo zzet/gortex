@@ -502,7 +502,7 @@ func (s *Server) rawFileDiff(ctx context.Context, repoRoot, scope, baseRef, file
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	out, err := gitcmd.Run(ctx, repoRoot, args...)
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	if err != nil {
 		// An empty diff for a path is not an error (e.g. mode-only change).
 		if len(out) == 0 {

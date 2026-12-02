@@ -21,7 +21,7 @@ func TestContractRuntimeWarmRestoreCandidateAdmission(t *testing.T) {
 			writeFile(t, filepath.Join(root, "main.go"), "package sample\nfunc Alpha() {}\n")
 			entry := config.RepoEntry{Path: root, Name: "repo"}
 			cm := newTestConfigManager(t)
-			cm.Global().Repos = []config.RepoEntry{entry}
+			cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 			path := filepath.Join(t.TempDir(), "restart.sqlite")
 			store, err := store_sqlite.Open(path)
 			require.NoError(t, err)

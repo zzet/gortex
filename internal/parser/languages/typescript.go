@@ -273,7 +273,7 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			}
 
 		case m.Captures["iface.def"] != nil:
-			e.emitInterface(m, filePath, fileID, src, result)
+			e.emitInterface(m, filePath, fileID, src, result, seenIDs)
 
 		case m.Captures["type.def"] != nil:
 			e.emitTypeAlias(m, filePath, fileID, src, result)
@@ -607,6 +607,7 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			FilePath: filePath, Line: v.startLn + 1,
 		})
 	}
+	emitJSCJSReExports(root, fileID, filePath, src, &scopes, result)
 
 	// --- Event pub/sub edges ---
 	var pubsubEvents []pubsubEvent
@@ -972,7 +973,7 @@ func (e *TypeScriptExtractor) emitClass(m parser.QueryResult, filePath, fileID s
 	return id
 }
 
-func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
+func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
 	name := m.Captures["iface.name"].Text
 	def := m.Captures["iface.def"]
 	id := filePath + "::" + name
@@ -1000,7 +1001,123 @@ func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, file
 		emitTSInterfaceMemberTypeRefs(def.Node, src, id, filePath, result)
 		// Generic-constraint type references (`interface Box<T extends Foo>`).
 		emitTSConstraintRefs(def.Node, id, filePath, src, result)
+		if !isTSDeclarationFile(filePath) {
+			emitTSInterfaceMethodNodes(def.Node, src, name, id, filePath, result, seenIDs)
+		}
 	}
+}
+
+// isTSDeclarationFile reports whether a path names a TypeScript declaration
+// file: `.d.ts`, `.d.mts` or `.d.cts`, the suffixes the compiler reserves for
+// files that carry declarations and no code.
+//
+// Such a file describes an API implemented somewhere else, usually outside the
+// repository, and is nothing but signatures — the DOM library's alone holds
+// about 1,500 interfaces and 3,600 method signatures. Interface members get no
+// node there: each would be a member with no body here, no implementation here
+// and almost never a caller here, and together they would outnumber the
+// repository's own symbols.
+func isTSDeclarationFile(filePath string) bool {
+	lower := strings.ToLower(filePath)
+	return strings.HasSuffix(lower, ".d.ts") ||
+		strings.HasSuffix(lower, ".d.mts") ||
+		strings.HasSuffix(lower, ".d.cts")
+}
+
+// emitTSInterfaceMethodNodes emits one method node per method signature of an
+// interface declaration, so the declared member exists in the graph.
+//
+// A call through an interface-typed value — `device.stop()` where `device` is a
+// `Device` — is a call to `Device.stop`. With only the member's name in the
+// interface's "methods" list there is no node for it: the override pass has no
+// parent method to link an implementation to, and a compiler-made index that
+// names the member has nothing to attach its references to. The resolver does
+// not yet bind a receiver-typed call to the member on its own; that is
+// separate work. The node is stamped "iface_member", the marker the C#
+// extractor uses for the same thing, and "bodyless", so the analyzers that
+// tell a declared dispatch member from a concrete method (and must not call a
+// body-less member dead for lacking one) recognise it.
+//
+// A member named by a string or number literal gets the node of that value; a
+// computed name (`[Symbol.iterator]()`) has no static spelling and gets none.
+//
+// Scope is deliberately narrow. Only `method_signature` members get a node:
+// a property signature, function-typed or not, stays a name in the "methods"
+// list as before. And only an interface declaration's members do: an object
+// type in a type alias or an inline annotation declares no named member.
+// Declaration files are left out by the caller (see isTSDeclarationFile).
+func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, ifaceID, filePath string, result *parser.ExtractionResult, seenIDs map[string]bool) {
+	var body *sitter.Node
+	for i, _nc := 0, int(ifaceNode.NamedChildCount()); i < _nc; i++ {
+		c := ifaceNode.NamedChild(i)
+		if c.Type() == "interface_body" || c.Type() == "object_type" {
+			body = c
+			break
+		}
+	}
+	if body == nil {
+		return
+	}
+	for i, _nc := 0, int(body.NamedChildCount()); i < _nc; i++ {
+		member := body.NamedChild(i)
+		if member.Type() != "method_signature" {
+			continue
+		}
+		name := tsPropertyName(member.ChildByFieldName("name"), src)
+		if name == "" {
+			continue
+		}
+		startLine := int(member.StartPoint().Row)
+		methodID, ok := disambiguateIDAt(seenIDs, ifaceID+"."+name, startLine+1, int(member.StartPoint().Column)+1)
+		if !ok {
+			continue
+		}
+		node := &graph.Node{
+			ID: methodID, Kind: graph.KindMethod, Name: name,
+			FilePath: filePath, StartLine: startLine + 1, EndLine: int(member.EndPoint().Row) + 1,
+			Language: "typescript",
+			Meta: map[string]any{
+				"receiver":     ifaceName,
+				"iface_member": true,
+				// A signature only: the dead-code report must not call it
+				// dead for having no caller of its own.
+				"bodyless": true,
+				// Interface members carry no accessibility modifier; they are public.
+				"visibility": VisibilityPublic,
+			},
+		}
+		if rt := extractTSMethodReturnType(member, src); rt != "" {
+			node.Meta["return_type"] = rt
+		}
+		if doc := ExtractDocAbove(src, startLine, DocLangBlockStar); doc != "" {
+			node.Meta["doc"] = doc
+		}
+		result.Nodes = append(result.Nodes, node)
+		result.Edges = append(result.Edges, &graph.Edge{
+			From: methodID, To: ifaceID, Kind: graph.EdgeMemberOf,
+			FilePath: filePath, Line: startLine + 1,
+		})
+	}
+}
+
+// tsPropertyName returns the name a member's name node spells: an identifier
+// as written, and a string or number literal by its value, since
+// `"stop"(): void` declares the same member `device.stop()` calls. A computed
+// name (`[Symbol.iterator]()`) has no static spelling and yields "".
+func tsPropertyName(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Type() {
+	case "property_identifier", "private_property_identifier", "number":
+		return n.Content(src)
+	case "string":
+		raw := n.Content(src)
+		if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[len(raw)-1] == raw[0] {
+			return raw[1 : len(raw)-1]
+		}
+	}
+	return ""
 }
 
 // emitTSInterfaceMemberTypeRefs emits a type-reference edge from an interface to

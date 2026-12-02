@@ -181,23 +181,26 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 			if j.edge.Confidence < phpDispatchConfidence {
 				j.edge.Confidence = phpDispatchConfidence
 			}
+			delete(phpEnsureMeta(j.edge), "guard_reverted")
 			if edgeReceiverType(j.edge) != "" {
 				phpEnsureMeta(j.edge)["dispatch"] = "receiver"
 			} else {
 				phpEnsureMeta(j.edge)["dispatch"] = "scope"
 			}
-			if r.applyReindexEdges([]graph.EdgeReindex{{Edge: j.edge, OldTo: oldTo}}) {
-				n++
+			if !r.applyReindexEdges([]graph.EdgeReindex{{Edge: j.edge, OldTo: oldTo}}) {
+				break
 			}
+			n++
 			continue
 		}
 		oldTo := j.edge.To
 		j.edge.To = j.base.ID
 		j.edge.Origin = graph.OriginASTInferred
 		j.edge.Confidence = phpDispatchConfidence
+		delete(phpEnsureMeta(j.edge), "guard_reverted")
 		phpEnsureMeta(j.edge)["dispatch"] = "override"
 		if !r.applyReindexEdges([]graph.EdgeReindex{{Edge: j.edge, OldTo: oldTo}}) {
-			continue
+			break
 		}
 		n++
 		for _, o := range j.others {

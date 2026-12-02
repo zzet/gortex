@@ -342,7 +342,7 @@ func BuildChangeView(_ graph.Reader, repoRoot, repoPrefix, scope, baseRef string
 	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(gitcmd.WithClass(context.Background(), gitcmd.Interactive), 30*time.Second)
 	defer cancel()
 	out, err := gitcmd.Run(ctx, repoRoot, analysis.GitDiffArgs(scope, baseRef, 3)...)
 	if err != nil {

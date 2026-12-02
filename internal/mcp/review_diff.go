@@ -467,7 +467,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 		gitCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	rawOut, err := gitcmd.Run(gitCtx, opts.repoRoot, analysis.GitDiffArgs(opts.scope, opts.baseRef, 3)...)
+	rawOut, err := gitcmd.Run(gitcmd.WithClass(gitCtx, gitcmd.Interactive), opts.repoRoot, analysis.GitDiffArgs(opts.scope, opts.baseRef, 3)...)
 	if err != nil {
 		return nil, fmt.Errorf("git diff failed: %w", err)
 	}

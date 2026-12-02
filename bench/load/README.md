@@ -448,6 +448,18 @@ becomes `harness_evidence_incomplete` (counted in the summary outcomes), and
 its error names the refused row and `limit_bytes`. A larger cap also means a
 larger worst-case spool: 100 edits at 64 MiB can take 6.4 GB of scratch.
 
+Outside gate mode, TOON deletion and signature-change probes share half the
+per-edit encoded cap equally among their background oracles. An oracle that
+reaches its share finishes the current poll and records
+`oracle_budget_reached`. Its first-correct time stays unavailable if no prior
+poll proved correctness. Other oracles and receipt collection can continue.
+
+A native delete waiting for its paired create splits its oracle allowance
+between calls before and after the delete. A probe that uses its pre-write
+allowance records `oracle_budget_paused` and resumes after the native write
+succeeds. Only calls sent after the delete can establish first-correct time
+in these TOON cells.
+
 In every standalone edit-and-probe run, once an oracle's first-correct time is
 recorded and the receipt has reported the graph terminal, a background probe
 whose one successful attempt returns exactly the bytes of that oracle's

@@ -27,7 +27,7 @@ func TestWarmScopedReconcileRestoresDurableVectorCorpus(t *testing.T) {
 	writeFile(t, filepath.Join(root, "more.go"), "package sample\nfunc Delta() {}\n")
 	entry := config.RepoEntry{Path: root, Name: "repo"}
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{entry}
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 
 	store := builderOpenStoreAt(t, filepath.Join(t.TempDir(), "store.sqlite"))
 	t.Cleanup(func() { require.NoError(t, store.Close()) })

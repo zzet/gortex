@@ -59,7 +59,8 @@ var defaultPricing = []Price{
 	{"gpt-4o-mini", 0.15},
 	{"o3", 2.00},
 	{"o4-mini", 1.10},
-	// Google Gemini — gemini-2.5-pro is gortex's Gemini default.
+	// Google Gemini. The 3.8 Flash entry uses Google's standard input rate.
+	{"gemini-3.8-flash", 1.50},
 	{"gemini-3.1-pro", 2.00},
 	{"gemini-3.5-flash", 1.50},
 	{"gemini-3.1-flash-lite", 0.25},

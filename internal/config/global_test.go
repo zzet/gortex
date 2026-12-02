@@ -778,3 +778,30 @@ func TestLoadGlobal_DaemonLogLimitsInvalidType(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "parsing global config")
 }
+
+func TestLoadGlobal_PreservesMisplacedSemanticOnTrackSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := []byte(`semantic:
+  eager_lsp: true
+  providers:
+    - name: clangd
+      enabled: true
+      extra_setting: [one, two]
+`)
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	cfg, err := LoadGlobal(path)
+	require.NoError(t, err)
+	root := t.TempDir()
+	require.NoError(t, cfg.AddRepo(RepoEntry{Path: root}))
+	require.NoError(t, cfg.Save())
+
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var before, after map[string]any
+	require.NoError(t, yaml.Unmarshal(data, &before))
+	require.NoError(t, yaml.Unmarshal(saved, &after))
+	assert.Equal(t, before["semantic"], after["semantic"])
+	reloaded, err := LoadGlobal(path)
+	require.NoError(t, err)
+	assert.NotNil(t, reloaded.FindRepoByPath(root))
+}

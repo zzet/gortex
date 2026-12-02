@@ -81,7 +81,9 @@ func LinkedCheckoutMain(dir string) string {
 		return ""
 	}
 	common, err := filepath.EvalSymlinks(resolveAgainst(admin, commonMarker))
-	if err != nil || filepath.Base(common) != ".git" ||
+	// A bare repository named `.git` (`git clone --bare <url> repo/.git`) is
+	// still bare: `repo/` beside it is nobody's working copy.
+	if err != nil || filepath.Base(common) != ".git" || IsBareGitDir(common) ||
 		!pathkey.SamePathIdentity(filepath.Dir(admin), filepath.Join(common, "worktrees")) {
 		return ""
 	}
