@@ -138,8 +138,7 @@ func (g scopedFileGrant) read(maxBytes int64) ([]byte, physicalReadEvidence, err
 	return raw, evidence, nil
 }
 
-// Grant nodes live only in the current search. A config reload needs no stale
-// graph rows, text indexes, or cached snippets to be purged before taking effect.
+// Keep grant nodes out of the index so revocation takes effect on reload.
 func (s *Server) grantFileNodes(ctx context.Context, req mcp.CallToolRequest, scope ResolvedScope, indexed iter.Seq[*graph.Node]) iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {
 		for node := range indexed {

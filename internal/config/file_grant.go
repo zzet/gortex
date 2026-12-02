@@ -8,7 +8,6 @@ import (
 	"github.com/zzet/gortex/internal/pathguard"
 )
 
-// InspectFileGrant supplies the fields an operator places in user config.
 func InspectFileGrant(path string) (FileGrant, error) {
 	path = filepath.FromSlash(path)
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || pathguard.IsNetworkOrDevicePath(path) {

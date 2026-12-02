@@ -37,7 +37,7 @@ func pathIdentity(path string, _ fs.FileInfo) (volumeKind, volumeToken, identity
 	return handleIdentity(handle)
 }
 
-// OpenFileIdentity returns the persistent object identity of this descriptor.
+// OpenFileIdentity includes the creation time because Windows can reuse file IDs.
 func OpenFileIdentity(f *os.File) string {
 	h := windows.Handle(f.Fd())
 	_, _, id := handleIdentity(h)
