@@ -33,9 +33,8 @@ var errBareRootServedElsewhere = errors.New("bare repository root maps to a work
 // config file is left as written: the mapping happens each time the daemon
 // reads it.
 //
-// The mapped entry keeps the configured entry's prefix (its name, or the bare
-// root's directory name), so a repository keeps the prefix it has always had.
-// An entry is dropped, with a warning, when no single worktree can stand in
+// The mapped entry takes the worktree's own prefix, as tracking the worktree
+// directly would. An entry is dropped, with a warning, when no single worktree can stand in
 // for the root (none on HEAD's branch and several to choose from, or none at
 // all), or when the HEAD worktree is configured as an entry of its own. Each
 // outcome is logged once per root and outcome.
@@ -65,10 +64,12 @@ func (mi *MultiIndexer) mapConfiguredBareRoots(ctx context.Context, entries []co
 			mi.noteBareRoot(key, bareRootOutcome{worktree: res.Worktree, skip: errBareRootServedElsewhere})
 			continue
 		}
+		// The worktree is indexed under its own prefix, exactly as
+		// `gortex track <worktree>` would: the bare entry still owns its
+		// prefix in the config, so reusing it for another root is a
+		// collision, and an explicit name on it names the bare path.
 		mapped := entry
-		if mapped.Name == "" {
-			mapped.Name = config.ResolvePrefix(entry)
-		}
+		mapped.Name = ""
 		mapped.Path = res.Worktree
 		mi.noteBareRoot(key, bareRootOutcome{worktree: res.Worktree})
 		out = append(out, mapped)

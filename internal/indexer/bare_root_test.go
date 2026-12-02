@@ -247,7 +247,7 @@ func samePathForTest(a, b string) bool {
 
 // A bare repository root already in the daemon's config — registered by a
 // release whose init and track did not map bare roots — is indexed as its HEAD
-// worktree, under the entry's own prefix, with one warning naming the
+// worktree, under the worktree's own prefix, with one warning naming the
 // worktree; its load record turns ready once that worktree registers. Without
 // the mapping the walk, which skips the family's worktrees, would leave it an
 // empty graph without a word (#1746).
@@ -263,8 +263,8 @@ func TestConfiguredBareRootIndexesItsHEADWorktree(t *testing.T) {
 	mi.ExpectRepos([]config.RepoEntry{entry})
 
 	selected := mi.ResolveConfiguredRepos(t.Context(), []config.RepoEntry{entry})
-	if len(selected) != 1 || !samePathForTest(selected[0].Path, mainWT) || selected[0].Name != "repo" {
-		t.Fatalf("configured bare root resolved to %+v, want the main worktree under prefix repo", selected)
+	if len(selected) != 1 || !samePathForTest(selected[0].Path, mainWT) || selected[0].Name != "main" {
+		t.Fatalf("configured bare root resolved to %+v, want the main worktree under its own prefix main", selected)
 	}
 	if _, err := mi.TrackRepoCtx(t.Context(), selected[0]); err != nil {
 		t.Fatalf("track the mapped entry: %v", err)
@@ -275,8 +275,10 @@ func TestConfiguredBareRootIndexesItsHEADWorktree(t *testing.T) {
 			files = append(files, filepath.ToSlash(n.FilePath))
 		}
 	}
-	if len(files) != 1 || !strings.HasSuffix(files[0], "pkg/a.go") || strings.Contains(files[0], "feature/") || strings.Contains(files[0], "main/") {
-		t.Fatalf("indexed %v, want only the HEAD worktree's pkg/a.go", files)
+	// One file, under the worktree's prefix: neither the sibling worktree nor
+	// a second copy of main/ through the bare root.
+	if len(files) != 1 || files[0] != "main/pkg/a.go" {
+		t.Fatalf("indexed %v, want only the HEAD worktree's file as main/pkg/a.go", files)
 	}
 
 	// The warning names the worktree, and only once across repeated reads.

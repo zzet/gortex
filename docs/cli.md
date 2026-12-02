@@ -186,7 +186,7 @@ global-config entry. When no worktree has the HEAD branch and there are several,
 the command refuses and lists them. The MCP `track_repository` tool does the
 same, and the daemon applies the mapping when it loads a configured entry that
 names a bare root (one registered by an older release): it indexes the HEAD
-worktree under the entry's prefix and logs a warning, or skips the entry with a
+worktree under the worktree's own prefix and logs a warning, or skips the entry with a
 warning that lists the worktrees. The config file is not rewritten. Every index
 walk skips worktrees of the same
 repository nested under the root it indexes; checkouts of other repositories and

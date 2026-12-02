@@ -640,6 +640,13 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			knownRepos = append(knownRepos, repos...)
 			known := make([]string, 0, len(knownRepos))
 			for _, entry := range knownRepos {
+				// A configured bare repository root is served by its HEAD
+				// worktree under the worktree's prefix (it is in repos). The
+				// bare entry's own prefix holds only what an older release
+				// indexed there — every worktree at once — so it is an orphan.
+				if indexer.IsBareRepoRoot(entry.Path) {
+					continue
+				}
 				p := strings.TrimPrefix(indexer.EffectiveRepoPrefix(state.configManager, entry), "/")
 				if p != "" {
 					known = append(known, p)
