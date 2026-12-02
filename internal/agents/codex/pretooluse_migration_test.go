@@ -2,6 +2,7 @@ package codex
 
 import (
 	"os"
+	"reflect"
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -12,7 +13,8 @@ func TestCodexPreToolUseMigrationPreservesCoLocatedUserHandlers(t *testing.T) {
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "` + testCodexHookCommand + `"
-statusMessage = "Old Gortex PreToolUse"
+timeout = 5
+statusMessage = "Loading Gortex Bash guidance..."
 `
 	user := `
 [[hooks.PreToolUse.hooks]]
@@ -39,43 +41,34 @@ matcher = "^Bash$"
 				t.Fatalf("seed config: %v", err)
 			}
 
-			if _, err := InstallHooksOnly(env.Stderr, path, env, agents.ApplyOpts{Force: tt.force}); err != nil {
-				t.Fatalf("migrate mixed PreToolUse group: %v", err)
+			before := preToolUseEntries(t, readCodexConfig(t, env))
+			for _, opts := range []agents.ApplyOpts{{Force: tt.force}, {}} {
+				if _, err := InstallHooksOnly(env.Stderr, path, env, opts); err != nil {
+					t.Fatalf("apply mixed PreToolUse group: %v", err)
+				}
+				if got := preToolUseEntries(t, readCodexConfig(t, env)); !reflect.DeepEqual(got, before) {
+					t.Fatalf("co-located user and Gortex handlers changed: %#v", got)
+				}
 			}
-			cfg := readCodexConfig(t, env)
-			if count := hookMatcherCommandCount(t, cfg, "PreToolUse", codexLegacyBashPreToolUseMatcher, "echo colocated-user-pretooluse"); count != 1 {
-				t.Fatalf("co-located user handler count=%d want 1: %#v", count, preToolUseEntries(t, cfg))
-			}
-			if count := hookMatcherCommandCount(t, cfg, "PreToolUse", codexLegacyBashPreToolUseMatcher, testCodexHookCommand); count != 0 {
-				t.Fatalf("legacy Gortex handler survived mixed-group migration: %#v", preToolUseEntries(t, cfg))
-			}
-			assertGortexPreToolUseHooks(t, cfg)
-
-			if _, err := InstallHooksOnly(env.Stderr, path, env, agents.ApplyOpts{}); err != nil {
-				t.Fatalf("reapply hooks: %v", err)
-			}
-			cfg = readCodexConfig(t, env)
-			if count := hookMatcherCommandCount(t, cfg, "PreToolUse", codexLegacyBashPreToolUseMatcher, "echo colocated-user-pretooluse"); count != 1 {
-				t.Fatalf("reapply changed co-located user handler count=%d: %#v", count, preToolUseEntries(t, cfg))
-			}
-			assertGortexPreToolUseHooks(t, cfg)
 		})
 	}
 }
 
 func TestCodexPreToolUseMigrationCollapsesCoLocatedManagedHandlers(t *testing.T) {
-	const staleCommand = "/tmp/stale-gortex hook --agent=codex --mode=enrich"
+	const staleCommand = "/stale/gortex hook --agent=codex --mode=enrich"
 	current := `
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "` + testCodexHookCommand + `"
-statusMessage = "Current Gortex PreToolUse"
+timeout = 5
+statusMessage = "Loading Gortex tool guidance..."
 `
 	stale := `
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "` + staleCommand + `"
-statusMessage = "Stale Gortex PreToolUse"
+timeout = 5
+statusMessage = "Loading Gortex tool guidance..."
 `
 	for _, tt := range []struct {
 		name     string
