@@ -109,8 +109,17 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 }
 
 func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollowupCaptureOptions, repo string) error {
+	return reconcilePrimaryContractBaselineWithAdmission(ctx, options, repo, nil, nil)
+}
+
+func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options ContractFollowupCaptureOptions, repo string, admit func(func() error) error, onAccepted func()) error {
 	end := options.MultiIndexer.beginContractBaseline(repo)
 	defer end()
+	if admit == nil {
+		admit = func(write func() error) error {
+			return options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, write)
+		}
+	}
 	store := options.Store.AtGeneration(0)
 	var pending graph.ContractInputState
 	var snapshot ContractFollowupSnapshot
@@ -121,7 +130,7 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 	}()
 	// The census and the pending marker share one lane interval, so no core
 	// write of this repository lands between the inventory and the marker.
-	err := options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
+	err := admit(func() error {
 		return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
 			var err error
 			snapshot, err = captureAcceptedContractFiles(ctx, options, nil, []string{repo})
@@ -259,7 +268,7 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 			}
 			reconstructed[file.Path] = encoded
 		}
-		err = options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
+		err = admit(func() error {
 			return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
 				// The fence is the pending input state alone: a key-moving save
 				// rewrote it, and only that supersedes the baseline.
@@ -307,8 +316,8 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 			return err
 		}
 	}
-	return options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
-		return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
+	return admit(func() error {
+		err := options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
 			current, found, err := store.ContractInputStateContext(ctx, repo, "")
 			if err != nil {
 				return err
@@ -328,6 +337,10 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 			}
 			return store.AcceptContractInputMutationWithBaselineContext(ctx, next, graph.ContractBoundaryReceiptBaseline{RepoPrefix: repo, Version: contractBoundaryReceiptVersion, Fingerprint: hex.EncodeToString(digest.Sum(nil))})
 		})
+		if err == nil && onAccepted != nil {
+			onAccepted()
+		}
+		return err
 	})
 }
 
@@ -373,9 +386,13 @@ func (mi *MultiIndexer) beginContractBaseline(repo string) func() {
 }
 
 func (mi *MultiIndexer) contractBaselineActive(repo string) bool {
+	return mi.contractBaselineOwnerCount(repo) > 0
+}
+
+func (mi *MultiIndexer) contractBaselineOwnerCount(repo string) int {
 	mi.contractBaselineMu.Lock()
 	defer mi.contractBaselineMu.Unlock()
-	return mi.contractBaselines[repo] > 0
+	return mi.contractBaselines[repo]
 }
 
 // Durable core rows include resolver and enrichment output and may be ordered
