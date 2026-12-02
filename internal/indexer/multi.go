@@ -3708,11 +3708,11 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 		mode.onRelations(batch.pointRebindRefused || result.resolutionErr != nil)
 	}
 	idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
-	derived := mode.publication.beginDerivedPatchLap()
-	mi.runIncrementalDerivedPassesWithPriorTopologyHeld(context.Background(), map[string]DerivedInvalidationPlan{
-		repoPrefix: result.DerivedInvalidation,
-	}, result.capabilityPrior)
-	derived.endDerived()
+	result.derivedWAL = mode.runDerivedPatchLap(mi.graph, func() {
+		mi.runIncrementalDerivedPassesWithPriorTopologyHeld(context.Background(), map[string]DerivedInvalidationPlan{
+			repoPrefix: result.DerivedInvalidation,
+		}, result.capabilityPrior)
+	})
 	if mode.onRepairedFiles != nil && (result == nil || result.resolutionErr == nil) && (repairedAll || len(repairedFiles) > 0) {
 		mode.onRepairedFiles(idx.absPathsForGraphPaths(repairedFiles), repairedAll)
 	}
