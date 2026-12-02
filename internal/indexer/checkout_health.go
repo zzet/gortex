@@ -89,8 +89,8 @@ type ViewsHealth struct {
 	// parked or retiring.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
 	// Counters is the view-lifecycle metric registry, flattened: series key to
-	// value. Zero-valued series are omitted except the registered idle
-	// producer's deferred count, whose presence reports availability.
+	// value. The registered idle producer's deferred count and observed
+	// reader-pool gauges preserve zero, which reports their availability.
 	Counters map[string]int64 `json:"counters,omitempty"`
 }
 
@@ -115,6 +115,12 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	const idleDeferred = viewmetrics.ContractLinkedJobsTotal + "{policy=" + viewmetrics.ContractLinkedIdle + ",event=" + viewmetrics.ContractLinkedDeferred + "}"
 	if count, registered := metrics.Counters[idleDeferred]; registered {
 		out.Counters[idleDeferred] = count
+	}
+	// A sampled idle pool has a known level even in the sparse status map.
+	for _, key := range [...]string{"store_reader_inuse{pool=interactive}", "store_reader_inuse{pool=background}"} {
+		if inUse, observed := metrics.Gauges[key]; observed && inUse == 0 {
+			out.Counters[key] = 0
+		}
 	}
 	if l == nil || l.catalog == nil {
 		return out, errNoCatalog

@@ -137,3 +137,30 @@ func settleReaderPoolMetricWait(t *testing.T, pool *sql.DB, release func()) {
 	require.Equal(t, before.WaitCount+1, after.WaitCount)
 	require.Greater(t, after.WaitDuration, before.WaitDuration)
 }
+
+// HoldReadersForViewsHealthTest keeps both real pools checked out until the
+// status census starts its first interactive query. The metrics snapshot is
+// already taken when that query enters the physical queue.
+func HoldReadersForViewsHealthTest(t *testing.T, store *Store) (interactive, background int, awaitCensus, release func()) {
+	t.Helper()
+	stopStoreBackgroundReaders(store)
+	releaseInteractive := holdReaderPool(t, store.db)
+	interactive = store.db.Stats().InUse
+	releaseBackground := func() {}
+	if store.backgroundDB != store.db {
+		releaseBackground = holdReaderPool(t, store.backgroundDB)
+		background = store.backgroundDB.Stats().InUse
+	}
+	before := store.db.Stats().WaitCount
+	awaitCensus = func() {
+		t.Helper()
+		waitForCondition(t, "status census waiting on the occupied interactive pool", func() bool {
+			return store.db.Stats().WaitCount > before
+		})
+	}
+	release = func() {
+		releaseBackground()
+		releaseInteractive()
+	}
+	return interactive, background, awaitCensus, release
+}
