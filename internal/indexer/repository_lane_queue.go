@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"slices"
 	"time"
 )
 
@@ -32,6 +31,39 @@ type repositoryLaneWaiter struct {
 	ready   chan struct{}
 	queued  time.Time
 	granted bool // reserved by a returning owner, guarded by the coordinator mutex
+	prev    *repositoryLaneWaiter
+	next    *repositoryLaneWaiter
+}
+
+// repositoryLaneFIFO is guarded by the coordinator mutex. Waiters link
+// directly so cancellation can unlink its own entry without scanning.
+type repositoryLaneFIFO struct {
+	first *repositoryLaneWaiter
+	last  *repositoryLaneWaiter
+}
+
+func (q *repositoryLaneFIFO) push(w *repositoryLaneWaiter) {
+	w.prev = q.last
+	if q.last == nil {
+		q.first = w
+	} else {
+		q.last.next = w
+	}
+	q.last = w
+}
+
+func (q *repositoryLaneFIFO) remove(w *repositoryLaneWaiter) {
+	if w.prev == nil {
+		q.first = w.next
+	} else {
+		w.prev.next = w.next
+	}
+	if w.next == nil {
+		q.last = w.prev
+	} else {
+		w.next.prev = w.prev
+	}
+	w.prev, w.next = nil, nil
 }
 
 // enqueueLane moves past batch admission and takes the lane immediately or
@@ -45,7 +77,7 @@ func (c *repositoryMutationCoordinator) enqueueLane(priority repositoryLanePrior
 		return nil
 	}
 	waiter := &repositoryLaneWaiter{ready: make(chan struct{}), queued: time.Now()}
-	c.laneWaiters[priority] = append(c.laneWaiters[priority], waiter)
+	c.laneWaiters[priority].push(waiter)
 	return waiter
 }
 
@@ -65,9 +97,7 @@ func (c *repositoryMutationCoordinator) acquireLane(ctx context.Context, priorit
 			// reservation has no active tenure and still must be returned.
 			c.releaseLaneLocked()
 		} else {
-			queue := c.laneWaiters[priority]
-			pos := slices.Index(queue, waiter)
-			c.laneWaiters[priority] = slices.Delete(queue, pos, pos+1)
+			c.laneWaiters[priority].remove(waiter)
 		}
 		c.mu.Unlock()
 		return ctx.Err()
@@ -85,24 +115,23 @@ func (c *repositoryMutationCoordinator) tryTakeLaneLocked() bool {
 // handoffLaneLocked picks the next physical owner under the release lock.
 // An aged background waiter gets one grant, then queued edits get a turn.
 func (c *repositoryMutationCoordinator) handoffLaneLocked() {
-	background := c.laneWaiters[repositoryLaneBackground]
-	interactive := c.laneWaiters[repositoryLaneInteractive]
-	if len(background) == 0 && len(interactive) == 0 {
+	background := c.laneWaiters[repositoryLaneBackground].first
+	interactive := c.laneWaiters[repositoryLaneInteractive].first
+	if background == nil && interactive == nil {
 		c.laneAgedGrant = false
 		c.laneBusy.Store(false)
 		return
 	}
-	aged := len(interactive) > 0 && len(background) > 0 && !c.laneAgedGrant &&
-		time.Since(background[0].queued) > repositoryLaneAging
+	aged := interactive != nil && background != nil && !c.laneAgedGrant &&
+		time.Since(background.queued) > repositoryLaneAging
 	priority := repositoryLaneBackground
-	if len(interactive) > 0 && !aged {
+	if interactive != nil && !aged {
 		priority = repositoryLaneInteractive
 	}
 	c.laneAgedGrant = aged
-	queue := c.laneWaiters[priority]
-	waiter := queue[0]
-	queue[0] = nil
-	c.laneWaiters[priority] = queue[1:]
+	queue := &c.laneWaiters[priority]
+	waiter := queue.first
+	queue.remove(waiter)
 	waiter.granted = true
 	close(waiter.ready)
 }

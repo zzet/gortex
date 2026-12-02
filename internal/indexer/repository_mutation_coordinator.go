@@ -98,7 +98,7 @@ type repositoryMutationCoordinator struct {
 	mu sync.Mutex
 
 	laneBusy      atomic.Bool // includes a reserved handoff, changed only under mu
-	laneWaiters   [2][]*repositoryLaneWaiter
+	laneWaiters   [2]repositoryLaneFIFO
 	laneAgedGrant bool          // the preceding grant was the one aging exception
 	laneRelease   chan struct{} // lazily shared by observers of the next return, guarded by mu
 	work          sync.WaitGroup

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -241,6 +242,84 @@ func TestRepositoryLaneQueueCancellationReleasesGrant(t *testing.T) {
 				require.True(t, ok, "cancellation lost the repository grant")
 				next()
 				require.True(t, batchGate.TryLock(), "cancellation leaked its batch read lock")
+				batchGate.Unlock()
+			})
+		})
+	}
+}
+
+func TestRepositoryLaneQueueCancellationPreservesOrder(t *testing.T) {
+	for _, scenario := range []struct {
+		name   string
+		cancel []string
+	}{
+		{name: "head", cancel: []string{"edit 1", "background 1"}},
+		{name: "middle", cancel: []string{"edit 2", "background 2"}},
+		{name: "tail", cancel: []string{"edit 3", "background 3"}},
+		{name: "empty and refill one class", cancel: []string{"edit 2", "background 1", "edit 1", "edit 3"}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newRepositoryMutationCoordinator(nil)
+				var batchGate sync.RWMutex
+				c.batchMutationGate = &batchGate
+				release, held := c.tryExclusive(OutputEntryDeferredPasses)
+				require.True(t, held)
+				release = sync.OnceFunc(release)
+				defer release()
+
+				cancel := make(map[string]context.CancelFunc)
+				done := make(map[string]<-chan error)
+				order := make(chan string, 8)
+				queue := func(name string, interactive bool) {
+					ctx, cancelWait := context.WithCancel(t.Context())
+					if interactive {
+						ctx = withInteractiveRepositoryLane(ctx)
+					}
+					settled := make(chan error, 1)
+					cancel[name], done[name] = cancelWait, settled
+					go func() {
+						settled <- c.runExclusiveFor(ctx, OutputEntryWatcherPatchGraph, func() error {
+							order <- name
+							return nil
+						})
+					}()
+					synctest.Wait()
+				}
+				queue("background 1", false)
+				queue("edit 1", true)
+				queue("background 2", false)
+				queue("edit 2", true)
+				queue("background 3", false)
+				queue("edit 3", true)
+				require.Equal(t, 6, c.laneStatus("repo", time.Now()).LaneWaiting)
+
+				for _, name := range scenario.cancel {
+					cancel[name]()
+					require.ErrorIs(t, <-done[name], context.Canceled)
+				}
+				queue("background 4", false)
+				queue("edit 4", true)
+				require.Equal(t, 8-len(scenario.cancel), c.laneStatus("repo", time.Now()).LaneWaiting)
+				require.Empty(t, order)
+
+				release()
+				want := []string{"edit 1", "edit 2", "edit 3", "edit 4", "background 1", "background 2", "background 3", "background 4"}
+				want = slices.DeleteFunc(want, func(name string) bool { return slices.Contains(scenario.cancel, name) })
+				got := make([]string, 0, len(want))
+				for _, name := range want {
+					got = append(got, <-order)
+					require.NoError(t, <-done[name])
+					cancel[name]()
+				}
+				require.Equal(t, want, got)
+				require.Empty(t, order)
+				require.Zero(t, c.laneStatus("repo", time.Now()).LaneWaiting)
+				require.False(t, c.laneBusy.Load())
+				next, ok := c.tryExclusive(OutputEntryContractRepair)
+				require.True(t, ok, "cancellation left the lane unavailable")
+				next()
+				require.True(t, batchGate.TryLock())
 				batchGate.Unlock()
 			})
 		})
