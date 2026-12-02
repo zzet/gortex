@@ -1,11 +1,14 @@
 package codex
 
 import (
+	"encoding/json"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	toml "github.com/pelletier/go-toml/v2"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/agentstest"
@@ -118,12 +121,7 @@ func TestCodexHooksOnlyLeavesUnsafeJSONForUser(t *testing.T) {
 		},
 		{
 			name: "managed group before a user group",
-			seed: `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"gortex hook --agent=codex --mode=enrich"}]},{"hooks":[{"type":"command","command":"fixture user"}]}]}}`,
-			want: "user hook positions",
-		},
-		{
-			name: "user command resembling Gortex",
-			seed: `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo gortex hook --agent=codex"}]}]}}`,
+			seed: `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/old/gortex hook --agent=codex --mode=enrich","timeout":5,"statusMessage":"Loading Gortex graph orientation..."}],"matcher":"startup|resume|clear|compact"},{"hooks":[{"type":"command","command":"fixture user"}]}]}}`,
 			want: "user hook positions",
 		},
 	} {
@@ -144,6 +142,90 @@ func TestCodexHooksOnlyLeavesUnsafeJSONForUser(t *testing.T) {
 				t.Fatalf("hooks-only unexpectedly created config.toml: %v", err)
 			}
 		})
+	}
+}
+
+func TestCodexPreservesManuallyScopedHook(t *testing.T) {
+	for _, format := range []string{"json", "toml"} {
+		for _, customization := range []string{"matcher", "command_windows", "commandWindows", "timeout", "onFailure", "command"} {
+			t.Run(format+"/"+customization, func(t *testing.T) {
+				env := codexGlobalEnv(t)
+				env.HookCommand = "gortex hook"
+				jsonPath, configPath := UserHookFiles(env.Home)
+				path, encode, read := configPath, toml.Marshal, readCodexTOMLHooks
+				if format == "json" {
+					path, encode, read = jsonPath, json.Marshal, readCodexJSONHooks
+				}
+				group := codexPreToolUseHookEntry(env)
+				handler := group["hooks"].([]any)[0].(map[string]any)
+				switch customization {
+				case "matcher":
+					group["matcher"] = "^mcp__tenant__read$"
+				case "command_windows", "commandWindows":
+					handler[customization] = "fixture Windows override"
+				case "timeout":
+					handler["timeout"] = 45
+				case "onFailure":
+					handler["onFailure"] = "block"
+				case "command":
+					handler["command"] = "echo gortex hook --agent=codex"
+				}
+				seed, err := encode(map[string]any{"hooks": map[string]any{"PreToolUse": []any{group}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeCodexHookFixture(t, path, string(seed))
+				before, err := read(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertUserHook := func() {
+					t.Helper()
+					after, err := read(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := preToolUseEntries(t, after); !reflect.DeepEqual(got, preToolUseEntries(t, before)) {
+						t.Fatalf("user PreToolUse group changed: %#v", got)
+					}
+				}
+				a := New()
+				result, err := a.Apply(env, agents.ApplyOpts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertUserHook()
+				if !strings.Contains(strings.Join(result.Warnings, " "), "PreToolUse") {
+					t.Fatalf("install did not report the user-authored Gortex hook: %v", result.Warnings)
+				}
+				if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+					t.Fatalf("uninstall: %v", failures)
+				}
+				assertUserHook()
+			})
+		}
+	}
+}
+
+func TestCodexUninstallReportsHookRetainedForTrust(t *testing.T) {
+	env := codexGlobalEnv(t)
+	env.HookCommand = "gortex hook"
+	jsonPath, _ := UserHookFiles(env.Home)
+	userGroup := map[string]any{"matcher": "startup", "hooks": []any{map[string]any{"type": "command", "command": "fixture user hook"}}}
+	seed, err := json.Marshal(map[string]any{"hooks": map[string]any{"SessionStart": []any{codexSessionStartHookEntry(env), userGroup}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCodexHookFixture(t, jsonPath, string(seed))
+	if got := GlobalArtifacts(env.Home); !slices.Equal(got, []string{jsonPath}) {
+		t.Fatalf("uninstall preview omitted the retained hook source: %v", got)
+	}
+	removed, failures := New().RemoveGlobal(env, agents.ApplyOpts{})
+	if removed != 0 || !strings.Contains(strings.Join(failures, " "), "user hook positions") {
+		t.Fatalf("uninstall removed=%d failures=%v, want the retained hook reason", removed, failures)
+	}
+	if got := readCodexHookFixture(t, jsonPath); got != string(seed) {
+		t.Fatal("uninstall modified the JSON hook source")
 	}
 }
 

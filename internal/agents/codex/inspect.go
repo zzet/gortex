@@ -203,9 +203,8 @@ func totalHooks(hooks map[string]int) int {
 	return total
 }
 
-// countGortexHooks tallies Gortex-authored entries per event, reusing the
-// writer's own recognisers so a hook shape we install is always a hook shape
-// we can find again.
+// countGortexHooks tallies configured Gortex invocations, including manually
+// configured hooks that the installer treats as user-owned.
 func countGortexHooks(root map[string]any, out map[string]int) {
 	hooks, ok := root["hooks"].(map[string]any)
 	if !ok {

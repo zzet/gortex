@@ -229,6 +229,12 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			res.Warnings = append(res.Warnings, warning)
 		}
 	}
+	updateHooks := func(root map[string]any) bool {
+		if warning := codexHookConflictNotice(root); warning != "" {
+			res.Warnings = append(res.Warnings, warning)
+		}
+		return upsertCodexHooks(root, env, opts)
+	}
 	hooksChanged := false
 	action, err := agents.MergeTOML(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
 		changed := upsertCodexMCPServer(root, opts)
@@ -241,9 +247,11 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		}
 
 		if hookPath == path {
-			if upsertCodexHooks(root, env, opts) {
-				changed = true
-				hooksChanged = true
+			var blocked bool
+			hooksChanged, blocked = mutateCodexHookGroups(root, updateHooks)
+			changed = changed || hooksChanged
+			if blocked {
+				res.Warnings = append(res.Warnings, codexHookIndexNotice)
 			}
 		}
 		return changed, nil
@@ -253,9 +261,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	res.Files = append(res.Files, action)
 	if hookPath != "" && hookPath != path {
-		hookAction, err := mergeCodexJSONHooks(hookPath, opts, func(root map[string]any) bool {
-			return upsertCodexHooks(root, env, opts)
-		})
+		hookAction, err := mergeCodexJSONHooks(hookPath, opts, updateHooks)
 		if err != nil {
 			return res, err
 		}
@@ -700,77 +706,7 @@ func upsertSessionStartHook(root map[string]any, env agents.Env, opts agents.App
 }
 
 func upsertPreToolUseHook(root map[string]any, env agents.Env, opts agents.ApplyOpts) bool {
-	// Codex permits several handlers in one matcher group. Normalize at handler
-	// granularity before replacing legacy Gortex matchers: this preserves every
-	// co-located user handler while collapsing duplicate managed invocations.
-	splitChanged := splitMixedCodexPreToolUseGroups(root)
-	desired := []map[string]any{codexPreToolUseHookEntry(env)}
-	upsertChanged := upsertCodexHookSet(root, "PreToolUse", codexHookEntryIsGortexPreToolUse, desired, opts)
-	return splitChanged || upsertChanged
-}
-
-func splitMixedCodexPreToolUseGroups(root map[string]any) bool {
-	hooks, ok := root["hooks"].(map[string]any)
-	if !ok {
-		return false
-	}
-	entries, ok := codexHookList(hooks["PreToolUse"])
-	if !ok {
-		return false
-	}
-
-	normalized := make([]any, 0, len(entries))
-	changed := false
-	for _, entry := range entries {
-		group, ok := entry.(map[string]any)
-		if !ok {
-			normalized = append(normalized, entry)
-			continue
-		}
-		handlers, ok := codexHookList(group["hooks"])
-		if !ok {
-			normalized = append(normalized, entry)
-			continue
-		}
-		managed := 0
-		kept := make([]any, 0, len(handlers))
-		for _, handler := range handlers {
-			fields, ok := handler.(map[string]any)
-			if ok {
-				command, _ := fields["command"].(string)
-				if codexCommandInvokesCodexHook(command) {
-					managed++
-					continue
-				}
-			}
-			kept = append(kept, handler)
-		}
-		switch {
-		case managed == 0:
-			normalized = append(normalized, entry)
-		case managed == 1 && len(handlers) == 1:
-			// Leave a singleton managed group for upsertCodexHookSet to
-			// validate or replace. A current singleton remains idempotent.
-			normalized = append(normalized, entry)
-		default:
-			changed = true
-			if len(kept) == 0 {
-				continue
-			}
-			preserved := make(map[string]any, len(group))
-			for key, value := range group {
-				preserved[key] = value
-			}
-			preserved["hooks"] = kept
-			normalized = append(normalized, preserved)
-		}
-	}
-	if !changed {
-		return false
-	}
-	hooks["PreToolUse"] = normalized
-	root["hooks"] = hooks
-	return true
+	return upsertCodexHookSet(root, "PreToolUse", codexHookEntryIsGortexPreToolUse, []map[string]any{codexPreToolUseHookEntry(env)}, opts)
 }
 
 func upsertPostToolUseHook(root map[string]any, env agents.Env, opts agents.ApplyOpts) bool {
@@ -796,10 +732,14 @@ func InstallHooksOnly(w io.Writer, configPath string, env agents.Env, opts agent
 		internalutil.Warnf(w, "%s", warning)
 		return agents.FileAction{Path: configPath, Action: agents.ActionSkip, Reason: warning}, nil
 	}
+	updateHooks := func(root map[string]any) bool {
+		if warning := codexHookConflictNotice(root); warning != "" {
+			internalutil.Warnf(w, "%s", warning)
+		}
+		return upsertCodexHooks(root, env, opts)
+	}
 	if hookPath != configPath {
-		action, err := mergeCodexJSONHooks(hookPath, opts, func(root map[string]any) bool {
-			return upsertCodexHooks(root, env, opts)
-		})
+		action, err := mergeCodexJSONHooks(hookPath, opts, updateHooks)
 		if action.Reason == codexHookIndexNotice {
 			internalutil.Warnf(w, "%s", action.Reason)
 		} else if err == nil && action.Action == agents.ActionMerge {
@@ -807,9 +747,16 @@ func InstallHooksOnly(w io.Writer, configPath string, env agents.Env, opts agent
 		}
 		return action, err
 	}
+	var blocked bool
 	action, err := agents.MergeTOML(w, configPath, func(root map[string]any, _ bool) (bool, error) {
-		return upsertCodexHooks(root, env, opts), nil
+		var changed bool
+		changed, blocked = mutateCodexHookGroups(root, updateHooks)
+		return changed, nil
 	}, opts)
+	if blocked {
+		action.Reason = codexHookIndexNotice
+		internalutil.Warnf(w, "%s", action.Reason)
+	}
 	if err != nil {
 		return agents.FileAction{}, err
 	}
@@ -842,11 +789,17 @@ func upsertCodexHookSet(root map[string]any, event string, isGortex func(any) bo
 		return false
 	}
 
+	for _, entry := range entries {
+		if isGortex(entry) && !codexOwnsHookGroup(event, entry) {
+			return false
+		}
+	}
+
 	found := make([]bool, len(desired))
 	kept := make([]any, 0, len(entries)+len(desired))
 	changed := false
 	for _, entry := range entries {
-		if isGortex(entry) {
+		if codexOwnsHookGroup(event, entry) {
 			if opts.Force {
 				continue
 			}
@@ -884,6 +837,14 @@ func upsertCodexHookSet(root map[string]any, event string, isGortex func(any) bo
 }
 
 func codexHookEntryMatchesDesired(entry any, desired map[string]any) bool {
+	group, ok := entry.(map[string]any)
+	if !ok {
+		return false
+	}
+	handlers, ok := codexHookList(group["hooks"])
+	if !ok || len(handlers) != 1 {
+		return false
+	}
 	matcher, _ := desired["matcher"].(string)
 	if !codexHookEntryHasMatcher(entry, matcher) {
 		return false
@@ -1019,7 +980,7 @@ func codexSessionStartHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Loading Gortex graph orientation...",
+				"statusMessage": codexSessionStartStatus,
 			},
 		},
 	}
@@ -1033,7 +994,7 @@ func codexPreToolUseHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexPreToolUseCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Loading Gortex tool guidance...",
+				"statusMessage": codexPreToolUseStatus,
 			},
 		},
 	}
@@ -1047,7 +1008,7 @@ func codexPostToolUseHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Loading Gortex post-tool context...",
+				"statusMessage": codexPostToolUseStatus,
 			},
 		},
 	}
@@ -1065,7 +1026,7 @@ func codexUserPromptSubmitHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Surfacing Gortex graph context for your prompt...",
+				"statusMessage": codexUserPromptStatus,
 			},
 		},
 	}
@@ -1081,7 +1042,7 @@ func codexStopHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Checking Gortex evidence authority...",
+				"statusMessage": codexStopStatus,
 			},
 		},
 	}

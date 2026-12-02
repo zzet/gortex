@@ -32,16 +32,20 @@ func (a *Adapter) StaleConfigs(env agents.Env) []agents.StaleConfig {
 	if err != nil {
 		return nil
 	}
-	counts := map[string]int{}
-	countGortexHooks(root, counts)
-	if totalHooks(counts) == 0 {
+	if !hasOwnedCodexHooks(root) {
 		return nil
 	}
 	// The posture comes from GORTEX_CODEX_HOOK_MODE when install ran, which
 	// the process checking now may not have; it is the user's choice, not
 	// drift, so compare the hooks as if they carried this process's mode.
 	pinCodexHookModes(root, codexHookMode())
-	if !upsertCodexHooks(root, env, agents.ApplyOpts{}) {
+	changed, blocked := mutateCodexHookGroups(root, func(root map[string]any) bool {
+		return upsertCodexHooks(root, env, agents.ApplyOpts{})
+	})
+	if blocked {
+		return []agents.StaleConfig{{Path: path, Note: codexHookIndexNotice}}
+	}
+	if !changed {
 		return nil
 	}
 	return []agents.StaleConfig{{Path: path, Note: codexHookTrustNotice}}
@@ -56,12 +60,15 @@ func pinCodexHookModes(root map[string]any, mode string) {
 	if !ok {
 		return
 	}
-	for _, list := range hooks {
+	for event, list := range hooks {
 		entries, ok := codexHookList(list)
 		if !ok {
 			continue
 		}
 		for _, entry := range entries {
+			if !codexOwnsHookGroup(event, entry) {
+				continue
+			}
 			group, ok := entry.(map[string]any)
 			if !ok {
 				continue

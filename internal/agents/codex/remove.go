@@ -71,17 +71,20 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 	// opt-in and the lifecycle hooks, in one merge so the file is
 	// rewritten once rather than three times.
 	hooksPath, configPath := UserHookFiles(env.Home)
+	var blocked bool
 	configAction, err := agents.MergeTOML(w, configPath, func(root map[string]any, _ bool) (bool, error) {
 		changed := removeCodexMCPServer(root)
 		if removeCodexDirectToolNamespaces(root) {
 			changed = true
 		}
-		if removeCodexHooks(root) {
-			changed = true
-		}
-		return changed, nil
+		var hooksChanged bool
+		hooksChanged, blocked = mutateCodexHookGroups(root, removeCodexHooks)
+		return changed || hooksChanged, nil
 	}, opts)
 	count(configAction, err, configPath)
+	if blocked {
+		failures = append(failures, fmt.Sprintf("%s: %s", configPath, codexHookIndexNotice))
+	}
 	if src, ok := inspectJSONHookFile(hooksPath); ok && src.Total > 0 {
 		action, err := mergeCodexJSONHooks(hooksPath, opts, removeCodexHooks)
 		if action.Reason == codexHookIndexNotice {
@@ -112,11 +115,8 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 }
 
 // GlobalArtifacts lists the user-level Codex paths that currently carry a
-// Gortex footprint, sorted. It applies the SAME ownership tests
-// RemoveGlobal does — a customised skill is absent from this list exactly
-// because removal will keep it — so the uninstall wizard's preview can
-// never promise a deletion that will not happen, nor stay silent about one
-// that will.
+// owned Gortex footprint, sorted. Include owned hooks even if the removal
+// would shift a user hook. RemoveGlobal reports those retained hooks.
 func GlobalArtifacts(home string) []string {
 	if home == "" {
 		return nil
@@ -129,16 +129,14 @@ func GlobalArtifacts(home string) []string {
 	// in config.toml nowhere else.
 	configPath := filepath.Join(home, ".codex", "config.toml")
 	state := Inspect(home)
+	configRoot, _ := readCodexTOMLHooks(configPath)
 	// Inspect's merged Hooks count also carries entries from hooks.json.
 	if state.ConfigPresent &&
-		(state.MCPServer || state.HookCountIn(configPath) > 0 || codexFileContains(configPath, codexGortexToolNamespace)) {
+		(state.MCPServer || hasOwnedCodexHooks(configRoot) || codexFileContains(configPath, codexGortexToolNamespace)) {
 		present = append(present, configPath)
 	}
-	if state.HookCountIn(state.HooksPath) > 0 {
-		action, err := mergeCodexJSONHooks(state.HooksPath, agents.ApplyOpts{DryRun: true}, removeCodexHooks)
-		if err == nil && action.Action == agents.ActionWouldMerge {
-			present = append(present, state.HooksPath)
-		}
+	if hooksRoot, err := readCodexJSONHooks(state.HooksPath); err == nil && hasOwnedCodexHooks(hooksRoot) {
+		present = append(present, state.HooksPath)
 	}
 	if ins := GlobalInstructionsPath(home); codexFileContains(ins, agents.GlobalRulesStartMarker) {
 		present = append(present, ins)
@@ -247,22 +245,15 @@ func removeCodexHooks(root map[string]any) bool {
 	if !ok {
 		return false
 	}
-	recognisers := map[string]func(any) bool{
-		"SessionStart":     codexHookEntryIsGortexSessionStart,
-		"UserPromptSubmit": codexHookEntryIsGortexUserPromptSubmit,
-		"PreToolUse":       codexHookEntryIsGortexPreToolUse,
-		"PostToolUse":      codexHookEntryIsGortexPostToolUse,
-		"Stop":             codexHookEntryIsGortexStop,
-	}
 	changed := false
-	for event, isGortex := range recognisers {
+	for _, event := range HookEvents {
 		entries, ok := codexHookList(hooks[event])
 		if !ok {
 			continue
 		}
 		kept := make([]any, 0, len(entries))
 		for _, entry := range entries {
-			if isGortex(entry) {
+			if codexOwnsHookGroup(event, entry) {
 				changed = true
 				continue
 			}
