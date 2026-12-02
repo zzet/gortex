@@ -428,15 +428,8 @@ func targetedWarmupBuildFlags() []string {
 	return []string{"-p=" + strconv.Itoa(n)}
 }
 
-// lowPriorityToolexec is the -toolexec wrapper that runs a warm-up's
-// compiler, assembler, cgo and linker invocations at the lowest scheduling
-// priority: background QoS on macOS (taskpolicy -b: the efficiency cores and
-// throttled I/O), IDLE_PRIORITY_CLASS via platform.LowPriorityToolexec on
-// Windows (unless GORTEX_WINDOWS_LOWPRIO_TOOLEXEC disables it), nice 19
-// elsewhere, or "" when no helper is available. The go command derives a
-// tool's ID from `<wrapper> <tool> -V=full`, whose output the wrapper does
-// not change, so the listing shares every build-cache entry with ordinary
-// builds.
+// unixLowPriorityToolexec resolves the non-Windows -toolexec wrapper once per
+// process (taskpolicy -b on macOS, nice -n 19 elsewhere).
 var unixLowPriorityToolexec = sync.OnceValue(func() string {
 	switch runtime.GOOS {
 	case "plan9", "js", "wasip1":
@@ -453,6 +446,18 @@ var unixLowPriorityToolexec = sync.OnceValue(func() string {
 	return nice + " -n 19"
 })
 
+// lowPriorityToolexec is the -toolexec wrapper that runs a warm-up's
+// compiler, assembler, cgo and linker invocations at the lowest scheduling
+// priority: background QoS on macOS (taskpolicy -b: the efficiency cores and
+// throttled I/O), IDLE_PRIORITY_CLASS via platform.LowPriorityToolexec on
+// Windows (unless GORTEX_WINDOWS_LOWPRIO_TOOLEXEC disables it), nice 19
+// elsewhere, or "" when no helper is available. The go command derives a
+// tool's ID from `<wrapper> <tool> -V=full`, whose output the wrapper does
+// not change, so the listing shares every build-cache entry with ordinary
+// builds. On Windows, the helper's Job-Object parent-exit cleanup is scoped to
+// wrapped tools and their descendants; direct children spawned by go.exe
+// outside -toolexec (such as C compilers in Builder.ccompile) remain outside
+// that job because listings cancel through packages.Load.
 func lowPriorityToolexec() string {
 	if runtime.GOOS == "windows" {
 		return platform.LowPriorityToolexec()

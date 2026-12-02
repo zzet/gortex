@@ -17,7 +17,6 @@ import (
 
 const (
 	toolexecWrapperVersion      = "v1"
-	staleToolexecMaxAge         = 7 * 24 * time.Hour
 	failedToolexecRetryInterval = 5 * time.Minute
 	toolexecBinaryPrefix        = "gortex-lowprio-toolexec-"
 	toolexecBinarySuffix        = ".exe"
@@ -35,9 +34,28 @@ var (
 	windowsLowPrioByDir = map[string]cachedToolexecEntry{}
 )
 
-// LowPriorityToolexec returns a -toolexec wrapper command that runs Go
-// toolchain subprocesses at IDLE_PRIORITY_CLASS on Windows. Setting
-// GORTEX_WINDOWS_LOWPRIO_TOOLEXEC to "0", "off", or "false" disables it.
+// LowPriorityToolexec returns a -toolexec wrapper command that runs wrapped Go
+// toolchain subprocesses (compile, asm, cgo, link, etc.) at
+// IDLE_PRIORITY_CLASS on Windows. Setting GORTEX_WINDOWS_LOWPRIO_TOOLEXEC to
+// "0", "off", or "false" disables it.
+//
+// Lifecycle scope:
+//   - Priority: each invocation launches its wrapped tool at
+//     IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW and best-effort lowers a verified
+//     parent go.exe to IDLE_PRIORITY_CLASS so subsequent direct children of
+//     go.exe (such as C compilers from cmd/go's Builder.ccompile) inherit idle
+//     CPU priority.
+//   - Parent-exit cleanup: each invocation places only itself, its wrapped
+//     tool, and descendants of that wrapped tool into a per-invocation
+//     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE Job Object and terminates that job if
+//     the verified parent go.exe exits. It does not own go.exe itself or
+//     direct children spawned by go.exe outside -toolexec (e.g., direct gcc /
+//     cc1 invocations); cancelling direct go.exe children belongs to the root
+//     process launcher rather than a -toolexec wrapper.
+//   - Cache lifetime: helper binaries are content-addressed under
+//     <UserCacheDir>\gortex\toolexec and are never pruned across sibling
+//     hashes at runtime, so a newer daemon never deletes a cached helper that
+//     a long-running daemon still uses.
 func LowPriorityToolexec() string {
 	if lowPriorityToolexecDisabled(os.Getenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC")) {
 		return ""
@@ -107,12 +125,8 @@ func ensureWindowsLowPriorityToolexec(cacheDir string) (exePath, quoted string) 
 
 	if info, err := os.Stat(exePath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 		if probeLowPriorityToolexec(exePath) {
-			now := time.Now()
-			_ = os.Chtimes(exePath, now, now)
-			pruneStaleToolexecBinaries(cacheDir, filepath.Base(exePath), now)
 			return exePath, quoted
 		}
-		_ = os.Remove(exePath)
 	}
 
 	tmpDir, err := os.MkdirTemp(cacheDir, "build-*")
@@ -145,7 +159,6 @@ func ensureWindowsLowPriorityToolexec(cacheDir string) (exePath, quoted string) 
 	if !publishStageToolexec(stageExe, exePath) {
 		return "", ""
 	}
-	pruneStaleToolexecBinaries(cacheDir, filepath.Base(exePath), time.Now())
 	return exePath, quoted
 }
 
@@ -221,26 +234,6 @@ func publishStageToolexec(stageExe, exePath string) bool {
 		time.Sleep(25 * time.Millisecond)
 	}
 	return false
-}
-
-func pruneStaleToolexecBinaries(cacheDir, keepName string, now time.Time) {
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == keepName || !strings.HasPrefix(name, toolexecBinaryPrefix) || !strings.HasSuffix(name, toolexecBinarySuffix) {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if now.Sub(info.ModTime()) > staleToolexecMaxAge {
-			_ = os.Remove(filepath.Join(cacheDir, name))
-		}
-	}
 }
 
 const windowsLowPrioWrapperMainSrc = `package main
@@ -448,6 +441,14 @@ func parentProcessID(currentProcess syscall.Handle) uint32 {
 	return 0
 }
 
+// assignKillOnCloseJob places this wrapper process into a per-invocation Job
+// Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so the wrapped
+// tool and any descendants it spawns are terminated if the wrapper exits or
+// terminates the job on parent go.exe exit. The job intentionally owns only
+// this wrapper's subtree (not parent go.exe or direct non-toolexec children
+// of go.exe). Once returned non-zero, hJob must not be closed in user space
+// before os.Exit, or closing the last handle would terminate currentProcess
+// with exit code 0 and clobber non-zero wrapped tool exit codes.
 func assignKillOnCloseJob() syscall.Handle {
 	if procCreateJobObjectW.Find() != nil || procSetInformationJobObject.Find() != nil || procAssignProcessToJobObject.Find() != nil {
 		return 0
@@ -482,6 +483,12 @@ func assignKillOnCloseJob() syscall.Handle {
 	return hJob
 }
 
+// openVerifiedParentGo verifies that the parent process is a live go.exe
+// (guarding against PID reuse and terminated-but-unreaped handles), lowers
+// its priority class to IDLE_PRIORITY_CLASS on a best-effort basis so
+// subsequent direct go.exe children inherit idle priority, and returns its
+// handle so the watcher can terminate this wrapper's wrapped-tool job if
+// go.exe exits.
 func openVerifiedParentGo() (hParent syscall.Handle, parentDead bool) {
 	currentProcess, err := syscall.GetCurrentProcess()
 	if err != nil {

@@ -106,7 +106,7 @@ func TestWindowsLowPriorityWrapperSourceVetsAndCrossBuildsAllWindowsArches(t *te
 	}
 }
 
-func TestWindowsLowPriorityToolexecChildPriorityCacheReuseAndAgedPruning(t *testing.T) {
+func TestWindowsLowPriorityToolexecChildPriorityCacheReuseAndCorruptRecovery(t *testing.T) {
 	cacheDir := filepath.Join(t.TempDir(), "dir with 'spaces' and quotes")
 	exePath, quoted := ensureWindowsLowPriorityToolexec(cacheDir)
 	require.NotEmpty(t, exePath)
@@ -215,22 +215,85 @@ func main() {
 	require.Equal(t, [3]uint32{vol1, hi1, lo1}, [3]uint32{vol2, hi2, lo2},
 		"second ensureWindowsLowPriorityToolexec call must reuse existing file without rebuilding")
 
-	oldSibling := filepath.Join(cacheDir, "gortex-lowprio-toolexec-deadbeef.exe")
-	recentSibling := filepath.Join(cacheDir, "gortex-lowprio-toolexec-recent00.exe")
-	require.NoError(t, os.WriteFile(oldSibling, []byte("old"), 0o600))
-	require.NoError(t, os.WriteFile(recentSibling, []byte("recent"), 0o600))
-	now := time.Now()
-	oldTime := now.Add(-8 * 24 * time.Hour)
-	recentTime := now.Add(-1 * time.Hour)
-	require.NoError(t, os.Chtimes(oldSibling, oldTime, oldTime))
-	require.NoError(t, os.Chtimes(recentSibling, recentTime, recentTime))
+	// Overwrite the cached helper with corrupt bytes and verify that
+	// ensureWindowsLowPriorityToolexec replaces it atomically once the staged
+	// rebuild passes --probe (without deleting exePath before rebuild).
+	require.NoError(t, os.WriteFile(exePath, []byte("corrupt-not-a-pe-binary"), 0o600))
+	require.False(t, probeLowPriorityToolexec(exePath))
+	rebuiltPath, rebuiltQuoted := ensureWindowsLowPriorityToolexec(cacheDir)
+	require.Equal(t, exePath, rebuiltPath)
+	require.Equal(t, quoted, rebuiltQuoted)
+	require.True(t, probeLowPriorityToolexec(rebuiltPath))
+}
 
-	exePath3, _ := ensureWindowsLowPriorityToolexec(cacheDir)
-	require.Equal(t, exePath, exePath3)
-	_, err := os.Stat(oldSibling)
-	require.True(t, os.IsNotExist(err), "8-day-old sibling wrapper should be pruned")
-	_, err = os.Stat(recentSibling)
-	require.NoError(t, err, "1-hour-old sibling wrapper must be preserved for concurrent daemons")
+func TestWindowsLowPriorityToolexecPreservesCachedHelperStillInUse(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Cleanup(func() {
+		windowsLowPrioMu.Lock()
+		delete(windowsLowPrioByDir, cacheDir)
+		windowsLowPrioMu.Unlock()
+	})
+
+	exePath, quoted := ensureWindowsLowPriorityToolexec(cacheDir)
+	require.NotEmpty(t, exePath)
+	require.NotEmpty(t, quoted)
+
+	helperBytes, err := os.ReadFile(exePath)
+	require.NoError(t, err)
+	olderSibling := filepath.Join(cacheDir, toolexecBinaryPrefix+"00000000deadbeef"+toolexecBinarySuffix)
+	require.NotEqual(t, filepath.Base(exePath), filepath.Base(olderSibling))
+	require.NoError(t, os.WriteFile(olderSibling, helperBytes, 0o700))
+
+	require.True(t, probeLowPriorityToolexec(olderSibling))
+	oldVol, oldHi, oldLo := fileObjectIdentity(t, olderSibling)
+
+	oldTime := time.Now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(olderSibling, oldTime, oldTime))
+
+	olderQuoted := QuoteGoToolexecArg(olderSibling)
+	require.NotEmpty(t, olderQuoted)
+	windowsLowPrioMu.Lock()
+	windowsLowPrioByDir[cacheDir] = cachedToolexecEntry{
+		exePath: olderSibling,
+		quoted:  olderQuoted,
+	}
+	windowsLowPrioMu.Unlock()
+
+	require.Equal(t, olderQuoted, cachedWindowsLowPriorityToolexec(cacheDir))
+	infoBefore, err := os.Stat(olderSibling)
+	require.NoError(t, err)
+	require.Greater(t, time.Since(infoBefore.ModTime()), 29*24*time.Hour)
+
+	// Newer daemon warm disk-cache hit in the same cacheDir.
+	gotExe1, gotQuoted1 := ensureWindowsLowPriorityToolexec(cacheDir)
+	require.Equal(t, exePath, gotExe1)
+	require.Equal(t, quoted, gotQuoted1)
+
+	// Newer daemon cold build + atomic publish in the same cacheDir.
+	require.NoError(t, os.Remove(exePath))
+	gotExe2, gotQuoted2 := ensureWindowsLowPriorityToolexec(cacheDir)
+	require.Equal(t, exePath, gotExe2)
+	require.Equal(t, quoted, gotQuoted2)
+	require.True(t, probeLowPriorityToolexec(gotExe2))
+
+	// Older daemon's aged cached helper must remain intact and functional.
+	require.Equal(t, olderQuoted, cachedWindowsLowPriorityToolexec(cacheDir))
+	curVol, curHi, curLo := fileObjectIdentity(t, olderSibling)
+	require.Equal(t, [3]uint32{oldVol, oldHi, oldLo}, [3]uint32{curVol, curHi, curLo},
+		"aged cached helper still in use by an older daemon must not be deleted or overwritten")
+	infoAfter, err := os.Stat(olderSibling)
+	require.NoError(t, err)
+	require.Greater(t, time.Since(infoAfter.ModTime()), 29*24*time.Hour)
+	require.True(t, probeLowPriorityToolexec(olderSibling))
+
+	goBin, err := exec.LookPath("go")
+	require.NoError(t, err)
+	cmd := exec.Command(olderSibling, goBin, "version")
+	ConfigureBackgroundCommand(cmd)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "aged cached helper failed to wrap go version:\n%s", string(out))
+	require.True(t, strings.HasPrefix(strings.TrimSpace(string(out)), "go version"),
+		"unexpected wrapped go version output: %q", string(out))
 }
 
 func TestWindowsLowPriorityToolexecFollowsLocalAppDataAndRecoversDeletedBinary(t *testing.T) {
@@ -266,7 +329,14 @@ func TestWindowsLowPriorityToolexecFollowsLocalAppDataAndRecoversDeletedBinary(t
 	require.True(t, probeLowPriorityToolexec(exe3))
 }
 
-func TestWindowsLowPriorityToolexecLowersParentGoAndKillsChildrenOnParentExit(t *testing.T) {
+// TestWindowsLowPriorityToolexecLowersParentGoAndKillsWrappedSubtreeOnParentExit
+// verifies the Windows -toolexec wrapper's parent-go.exe lifecycle contract:
+// lowering a verified parent go.exe to IDLE_PRIORITY_CLASS (so subsequent
+// direct children of go.exe inherit idle priority) and scoping parent-exit
+// Job Object termination strictly to the wrapped tool and its descendants
+// (matching assignKillOnCloseJob's boundary; direct non-toolexec children of
+// go.exe live outside the wrapper's Job Object).
+func TestWindowsLowPriorityToolexecLowersParentGoAndKillsWrappedSubtreeOnParentExit(t *testing.T) {
 	cacheDir := t.TempDir()
 	exePath, _ := ensureWindowsLowPriorityToolexec(cacheDir)
 	require.NotEmpty(t, exePath)
@@ -282,6 +352,11 @@ import (
 	"time"
 )
 
+var (
+	kernel32             = syscall.NewLazyDLL("kernel32.dll")
+	procGetPriorityClass = kernel32.NewProc("GetPriorityClass")
+)
+
 func main() {
 	if len(os.Args) < 2 {
 		os.Exit(2)
@@ -289,6 +364,10 @@ func main() {
 	switch os.Args[1] {
 	case "noop":
 		os.Exit(0)
+	case "print-prio":
+		cur, _ := syscall.GetCurrentProcess()
+		prio, _, _ := procGetPriorityClass.Call(uintptr(cur))
+		fmt.Printf("0x%x\n", prio)
 	case "sleep-grandchild":
 		time.Sleep(60 * time.Second)
 	case "sleep-child":
@@ -336,6 +415,9 @@ func main() {
 	wrapper := os.Args[2]
 	switch mode {
 	case "priority":
+		if len(os.Args) < 4 {
+			os.Exit(2)
+		}
 		cmd := exec.Command(wrapper, os.Args[3:]...)
 		if err := cmd.Run(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -343,7 +425,14 @@ func main() {
 		}
 		cur, _ := syscall.GetCurrentProcess()
 		prio, _, _ := procGetPriorityClass.Call(uintptr(cur))
-		fmt.Printf("0x%x\n", prio)
+		directCmd := exec.Command(os.Args[3], "print-prio")
+		directCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		directOut, err := directCmd.CombinedOutput()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "direct child failed: %v\n%s\n", err, string(directOut))
+			os.Exit(3)
+		}
+		fmt.Printf("PARENT_PRIO=0x%x\nDIRECT_CHILD_PRIO=%s\n", prio, strings.TrimSpace(string(directOut)))
 	case "preempt":
 		r, w, err := os.Pipe()
 		if err != nil {
@@ -412,8 +501,10 @@ func main() {
 		}
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "fake go.exe priority mode failed:\n%s", string(out))
-		require.Equal(t, fmt.Sprintf("0x%x", windows.IDLE_PRIORITY_CLASS), strings.TrimSpace(string(out)),
-			"wrapper must lower verified parent go.exe to IDLE_PRIORITY_CLASS")
+		require.Equal(t,
+			fmt.Sprintf("PARENT_PRIO=0x%x\nDIRECT_CHILD_PRIO=0x%x", windows.IDLE_PRIORITY_CLASS, windows.IDLE_PRIORITY_CLASS),
+			strings.TrimSpace(string(out)),
+			"wrapper must lower verified parent go.exe to IDLE_PRIORITY_CLASS so subsequent direct children inherit idle priority")
 	})
 
 	t.Run("preempt", func(t *testing.T) {
