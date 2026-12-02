@@ -1328,3 +1328,39 @@ func TestCheckoutLifecycleReloadKeepsNonGitImplicitLiveRepo(t *testing.T) {
 	require.Nil(t, f.mi.GetMetadata("implicit"))
 	require.Empty(t, f.store.GetFileNodes("implicit/lib.go"))
 }
+
+// TestSeedReadsConfiguredReposUnderConfigLock covers Seed reading the tracked
+// repository list while another goroutine edits it. Seed's Resume can hand a
+// committed untrack to the cleanup runtime, whose configuration finalizer
+// removes the entry while Seed goes on to read the list; the read has to take
+// the same lock the writers hold, or the race detector rejects the pair.
+func TestSeedReadsConfiguredReposUnderConfigLock(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	ctx := context.Background()
+
+	gc := f.cm.Global()
+	churn := filepath.Join(f.dir, "churn-repo")
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = gc.AddRepo(config.RepoEntry{Path: churn, Name: "churn-repo"})
+			_, _ = gc.RemoveRepoIfPresent(churn)
+		}
+	}()
+
+	// Seed's outcome depends on which list snapshot it saw; only the reads
+	// themselves are under test here.
+	for range 3 {
+		_ = f.lc.Seed(ctx)
+	}
+	close(stop)
+	<-done
+}
