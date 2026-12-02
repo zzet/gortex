@@ -3,16 +3,21 @@ package indexer
 import (
 	"context"
 	"sync"
+
+	"github.com/zzet/gortex/internal/runtimeactivity"
 )
 
-// laneYieldedToInteractive is the CheckoutCycle.YieldedTo value of a
-// background cycle that gave the build lane up to an interactive build.
-const laneYieldedToInteractive = "interactive_build"
+// CheckoutCycle.YieldedTo distinguishes a queued view build from pressure
+// observed while this holder owned the lane.
+const (
+	laneYieldedToInteractive = "interactive_build"
+	laneYieldedToPressure    = "interactive_pressure"
+)
 
 // backgroundLaneYield is one background lane holder's side of cooperative
 // preemption (ViewBuildGate.NoteYieldable): it cancels the holder's work
-// context when an interactive build starts waiting for the lane, unless the
-// work has already reached its commit point.
+// context when an interactive build starts waiting or shared pressure rises,
+// unless the work has already reached its commit point.
 //
 // The commit point is the instant a build is about to publish. Publication is
 // milliseconds, while everything before it is the build, so abandoning there
@@ -28,7 +33,7 @@ type backgroundLaneYield struct {
 	cancel    context.CancelFunc
 	withdraw  func()
 	committed bool
-	yielded   bool
+	reason    string
 	// next is a rearmed yield sharing this cycle's cancellation context. Old
 	// contexts still reach the current commit point through this delegation.
 	next *backgroundLaneYield
@@ -43,8 +48,8 @@ type buildCommitPointKey struct{}
 // holding gate's lane. It returns ctx unchanged and a nil yield (whose methods
 // are no-ops) when the gate arms nothing: the holder is interactive, the work
 // has already yielded maxViewBuildYields times, or the caller does not hold
-// the lane. Otherwise the returned context is canceled when an interactive
-// build starts waiting, and it carries the commit point a build reaches
+// the lane. Otherwise the returned context is canceled for a waiting
+// interactive build or shared pressure, and carries the commit point it reaches
 // through reachBuildCommitPoint. The caller must call close when its cycle
 // ends.
 func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int) (context.Context, *backgroundLaneYield) {
@@ -55,25 +60,52 @@ func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	y := &backgroundLaneYield{cancel: cancel, withdraw: withdraw, stop: make(chan struct{})}
-	go func() {
-		select {
-		case <-yield:
-			y.fire()
-		case <-y.stop:
-		case <-ctx.Done():
-		}
-	}()
+	y.watch(ctx, gate, yield)
 	return context.WithValue(ctx, buildCommitPointKey{}, y), y
 }
 
-// fire cancels the holder's work, unless it has passed its commit point.
-func (y *backgroundLaneYield) fire() {
-	y.mu.Lock()
-	defer y.mu.Unlock()
-	if y.committed || y.yielded {
+func (y *backgroundLaneYield) watch(ctx context.Context, gate *ViewBuildGate, yield <-chan struct{}) {
+	if ctx.Err() != nil {
 		return
 	}
-	y.yielded = true
+	var busy bool
+	var rise <-chan struct{}
+	select {
+	case <-yield: // The gate already has a reason for this arm.
+	default:
+		busy, rise = runtimeactivity.InteractivePressureRise()
+	}
+	go func() {
+		reason := laneYieldedToPressure
+		if !busy {
+			select {
+			case <-yield:
+				reason = "" // Keep the reason recorded under the gate lock.
+			case <-rise:
+			case <-y.stop:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+		if ctx.Err() == nil {
+			if accepted := gate.resolveYieldRequest(yield, reason); accepted != "" && ctx.Err() == nil {
+				y.fireFor(accepted)
+			}
+		}
+	}()
+}
+
+// fire cancels the holder's work, unless it has passed its commit point.
+func (y *backgroundLaneYield) fire() { y.fireFor(treeMovedReason) }
+
+func (y *backgroundLaneYield) fireFor(reason string) {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	if y.committed || y.reason != "" {
+		return
+	}
+	y.reason = reason
 	y.cancel()
 }
 
@@ -89,7 +121,7 @@ func (y *backgroundLaneYield) commit() bool {
 		y.mu.Unlock()
 		return next.commit()
 	}
-	if y.yielded {
+	if y.reason != "" {
 		y.mu.Unlock()
 		return false
 	}
@@ -104,12 +136,16 @@ func (y *backgroundLaneYield) commit() bool {
 
 // Yielded reports whether the work was canceled to give the lane up.
 func (y *backgroundLaneYield) Yielded() bool {
+	return y.yieldReason() != ""
+}
+
+func (y *backgroundLaneYield) yieldReason() string {
 	if y == nil {
-		return false
+		return ""
 	}
 	y.mu.Lock()
 	defer y.mu.Unlock()
-	return y.yielded
+	return y.reason
 }
 
 // close disarms the yield and releases the derived context. Safe on nil and
@@ -145,14 +181,7 @@ func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous
 	previous.mu.Lock()
 	previous.next = next
 	previous.mu.Unlock()
-	go func() {
-		select {
-		case <-yield:
-			next.fire()
-		case <-next.stop:
-		case <-ctx.Done():
-		}
-	}()
+	next.watch(ctx, gate, yield)
 	return next, nil
 }
 

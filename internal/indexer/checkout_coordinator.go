@@ -390,8 +390,8 @@ type CheckoutCycle struct {
 	// row. The route is left exactly as the cycle found it.
 	Rescheduled bool
 	// YieldedTo names what a background cycle gave the build lane up to
-	// ("interactive_build"), or why it abandoned its build
-	// ("working_tree_moved": the checkout's working tree moved under it,
+	// ("interactive_build" or "interactive_pressure"), or why it abandoned
+	// its build ("working_tree_moved": the checkout's working tree moved under it,
 	// checkout_motion.go): it was canceled before its commit point, nothing
 	// it began was published, and it is Rescheduled. Empty otherwise.
 	YieldedTo string
@@ -1469,8 +1469,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 		Kind: "checkout_cycle", CheckoutID: c.checkoutID, Priority: viewBuildPriorityLabel(priority),
 		Root: c.root, Reason: reason,
 	})()
-	// A background cycle gives the lane up to an interactive build that
-	// starts waiting for it (another checkout's edit), up to its commit
+	// A background cycle gives the lane up to an interactive build waiting
+	// for it or to shared interactive pressure, up to its commit
 	// point: the builder withdraws the yield right before it publishes.
 	// A yielded cycle publishes nothing, releases the lane and queues again
 	// at background priority (yieldedCycle).
@@ -1543,11 +1543,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	}
 	if err := ctx.Err(); err != nil {
 		out := CheckoutCycle{Err: err}
+		yieldReason := laneYield.yieldReason()
 		switch {
 		case byteMutationOwnCancellation(ctx, out.Err):
 			out = byteMutationCycleOutcome(ctx, out)
-		case laneYield.Yielded():
-			out = c.yieldedCycle(out, admission)
+		case yieldReason != "":
+			out = c.yieldedCycle(out, admission, yieldReason)
 		case treeMove.Yielded():
 			out = c.treeMovedCycle(out, admission, "watcher")
 		}
@@ -1577,11 +1578,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	// or a sample or prepublish fence refusing a moved tree — is rescheduled
 	// through the quiet window, not failed: it published nothing, and the
 	// state it would have built is already gone.
+	yieldReason := laneYield.yieldReason()
 	switch {
 	case byteMutationOwnCancellation(ctx, out.Err):
 		out = byteMutationCycleOutcome(ctx, out)
-	case laneYield.Yielded() && out.Err != nil:
-		out = c.yieldedCycle(out, admission)
+	case yieldReason != "" && out.Err != nil:
+		out = c.yieldedCycle(out, admission, yieldReason)
 	case treeMove.Yielded() && out.Err != nil:
 		c.resetBackgroundLaneYields()
 		out = c.treeMovedCycle(out, admission, "watcher")
@@ -1703,12 +1705,12 @@ func (c *CheckoutCoordinator) resetBackgroundLaneYields() {
 // give the lane up into a rescheduled one: nothing it began was published
 // (the builder abandons an unpublished generation on cancel), the route is as
 // the cycle found it, and the loop runs the cycle again through the quiet
-// window, queueing at background priority behind the interactive build. The
-// lane itself is released by the caller's deferred release when cycle returns.
+// window, queueing at background priority. The caller releases the lane
+// when cycle returns.
 //
 // A cycle the lifetime canceled is not a yield, whatever the gate asked: it
 // stays an error so shutdown is not rescheduled.
-func (c *CheckoutCoordinator) yieldedCycle(out CheckoutCycle, admission cycleAdmission) CheckoutCycle {
+func (c *CheckoutCoordinator) yieldedCycle(out CheckoutCycle, admission cycleAdmission, reason string) CheckoutCycle {
 	if c.lifetimeContext().Err() != nil {
 		return out
 	}
@@ -1724,17 +1726,17 @@ func (c *CheckoutCoordinator) yieldedCycle(out CheckoutCycle, admission cycleAdm
 	}
 	out.Err = nil
 	out.Rescheduled = true
-	out.YieldedTo = laneYieldedToInteractive
+	out.YieldedTo = reason
 	out.Admission = admission
 	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
-	c.logger.Info("checkout coordinator: background build yielded the lane to an interactive build",
+	c.logger.Info("checkout coordinator: background build yielded the lane",
 		zap.String("checkout", c.checkoutID),
-		zap.String("yielded_to", laneYieldedToInteractive),
+		zap.String("yielded_to", reason),
 		zap.Int("attempt", yields),
 		zap.Int("max_yields", maxViewBuildYields),
 		zap.Bool("dirty_built", out.DirtyBuilt),
 		zap.Bool("commit_built", out.CommitBuilt))
-	c.Signal("background build yielded the lane to an interactive build")
+	c.Signal("background build yielded the lane to " + reason)
 	return out
 }
 

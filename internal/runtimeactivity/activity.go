@@ -46,6 +46,7 @@ type Tracker struct {
 	dispatches   int           // live ordinary MCP grants, guarded by kindsMu
 	editReceipts int           // live MCP edit publication receipts, guarded by kindsMu
 	pressure     atomic.Uint64 // low bit is busy, remaining bits are the transition sequence
+	pressureRise chan struct{} // lazily shared by observers of the next rise, guarded by kindsMu
 }
 
 // NewTracker returns an independent tracker. Most production code uses the
@@ -197,6 +198,10 @@ func (t *Tracker) changeInteractivePressure(dispatchDelta, receiptDelta int) {
 		next |= 1
 	}
 	t.pressure.Store(next)
+	if busy && t.pressureRise != nil {
+		close(t.pressureRise)
+		t.pressureRise = nil
+	}
 }
 
 // BeginDispatch enters one granted ordinary MCP dispatch. The grant remains
@@ -217,6 +222,20 @@ func EndEditReceipt() { process.changeInteractivePressure(0, -1) }
 func InteractivePressure() (busy bool, seq uint64) {
 	state := process.pressure.Load()
 	return state&1 != 0, state >> 1
+}
+
+// InteractivePressureRise reports current pressure or a shared signal for
+// its next rise. A holder can stop waiting through its own lifecycle.
+func InteractivePressureRise() (busy bool, next <-chan struct{}) {
+	process.kindsMu.Lock()
+	defer process.kindsMu.Unlock()
+	if process.pressure.Load()&1 != 0 {
+		return true, nil
+	}
+	if process.pressureRise == nil {
+		process.pressureRise = make(chan struct{})
+	}
+	return false, process.pressureRise
 }
 
 // Begin marks process-wide work active.

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/runtimeactivity"
 )
 
 // startLaneYieldCycle runs one background coordinator cycle through the real
@@ -106,6 +108,39 @@ func TestABackgroundCycleYieldsTheLaneToAnInteractiveBuild(t *testing.T) {
 	}
 }
 
+func TestABackgroundCycleRecordsSharedPressureYield(t *testing.T) {
+	gate := openTestViewBuildGate()
+	building := make(chan struct{})
+	c, outcomes, _ := startLaneYieldCycle(t, gate, 0, func(ctx context.Context) {
+		close(building)
+		<-ctx.Done()
+	})
+	select {
+	case <-building:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background cycle was not admitted")
+	}
+	runtimeactivity.BeginEditReceipt()
+	defer runtimeactivity.EndEditReceipt()
+	out := awaitLaneYieldOutcome(t, outcomes)
+	if out.Err != nil || !out.Rescheduled || out.YieldedTo != "interactive_pressure" {
+		t.Fatalf("shared pressure outcome = %+v, want rescheduled with the pressure reason", out)
+	}
+	select {
+	case <-c.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("yielded cycle did not return its physical lane")
+	}
+	if stats := gate.Stats(); stats.Active || stats.InteractiveQueued != 0 || stats.YieldRequests != 1 {
+		t.Fatalf("shared pressure returned the wrong physical lane state: %+v", stats)
+	}
+	select {
+	case <-c.signal:
+	default:
+		t.Fatal("yielded cycle did not schedule its retry")
+	}
+}
+
 // A background build that has reached its commit point is never abandoned:
 // the interactive build waits for it.
 func TestABackgroundCycleDoesNotYieldPastItsCommitPoint(t *testing.T) {
@@ -168,6 +203,9 @@ func TestABackgroundCycleDoesNotYieldPastItsCommitPoint(t *testing.T) {
 // completes between edits.) Live, a cycle at the old bound held another
 // checkout's edits for 95 s and 313 s.
 func TestBackgroundCyclePastTheYieldBoundStillGivesTheLaneUp(t *testing.T) {
+	// This control does not generate shared pressure. Allocate its process-wide
+	// rise signal outside the fake-clock bubble so later owners can use it.
+	runtimeactivity.InteractivePressureRise()
 	synctest.Test(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		gate.Open()

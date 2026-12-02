@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -175,11 +176,11 @@ type ViewBuildGate struct {
 
 	// activePriority is the priority the active build was granted at.
 	// yield is the cooperative-preemption channel a background holder armed
-	// (NoteYieldable); yieldClosed records that it was closed. Both are
+	// (NoteYieldable); yieldReason records why it was closed. Both are
 	// reset whenever the lane changes hands.
 	activePriority ViewBuildPriority
 	yield          chan struct{}
-	yieldClosed    bool
+	yieldReason    string
 	yieldRequests  uint64
 	yieldRefusals  uint64
 }
@@ -335,7 +336,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		}
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
-		g.activePriority, g.yield, g.yieldClosed = priority, nil, false
+		g.activePriority, g.yield, g.yieldReason = priority, nil, ""
 		g.recordPriorityLocked(priority)
 		g.recordAdmittedLocked(priority)
 		g.mu.Unlock()
@@ -378,7 +379,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		if len(g.interactive) > g.interactiveHighWater {
 			g.interactiveHighWater = len(g.interactive)
 		}
-		g.requestYieldLocked()
+		g.requestYieldLocked(laneYieldedToInteractive)
 	} else {
 		g.background = append(g.background, waiter)
 		if waiter.demand != nil || waiter.promotionRequested {
@@ -436,7 +437,7 @@ func (g *ViewBuildGate) release() {
 	}
 	g.active = false
 	g.activeSince, g.holder = time.Time{}, nil
-	g.yield, g.yieldClosed = nil, false
+	g.yield, g.yieldReason = nil, ""
 	g.grantNextLocked()
 }
 
@@ -465,9 +466,9 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 }
 
 // NoteYieldable arms cooperative preemption for the background build holding
-// the lane: the returned channel is closed as soon as an interactive build
-// starts waiting (immediately, if one already is). The holder is expected to
-// check it at its safe points — phase boundaries, between files — abandon
+// the lane: the returned channel closes when an interactive build waits or
+// when the holder observes shared interactive pressure. The holder checks
+// it at its safe points — phase boundaries, between files — to abandon
 // its unpublished work, release the lane, and queue again; the gate never
 // takes the lane back by itself, so a holder that ignores the channel only
 // keeps the old run-to-completion behaviour.
@@ -491,29 +492,45 @@ func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdr
 		return nil, func() {}
 	}
 	if g.yield == nil {
-		g.yield, g.yieldClosed = make(chan struct{}), false
+		g.yield, g.yieldReason = make(chan struct{}), ""
 	}
 	armed := g.yield
 	if len(g.interactive) > 0 {
-		g.requestYieldLocked()
+		g.requestYieldLocked(laneYieldedToInteractive)
+	} else if busy, _ := runtimeactivity.InteractivePressure(); busy {
+		g.requestYieldLocked(laneYieldedToPressure)
 	}
 	return armed, func() {
 		g.mu.Lock()
 		if g.yield == armed {
-			g.yield, g.yieldClosed = nil, false
+			g.yield, g.yieldReason = nil, ""
 		}
 		g.mu.Unlock()
 	}
 }
 
+// resolveYieldRequest binds an observation to this exact holder's arm. The
+// first accepted trigger keeps its reason if pressure races a queued build.
+func (g *ViewBuildGate) resolveYieldRequest(armed <-chan struct{}, reason string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.yield != armed {
+		return ""
+	}
+	if reason != "" {
+		g.requestYieldLocked(reason)
+	}
+	return g.yieldReason
+}
+
 // requestYieldLocked asks an armed background holder to give the lane up.
 // Caller holds g.mu.
-func (g *ViewBuildGate) requestYieldLocked() {
-	if !g.active || g.activePriority != ViewBuildBackground || g.yield == nil || g.yieldClosed {
+func (g *ViewBuildGate) requestYieldLocked(reason string) {
+	if !g.active || g.activePriority != ViewBuildBackground || g.yield == nil || g.yieldReason != "" {
 		return
 	}
+	g.yieldReason = reason
 	close(g.yield)
-	g.yieldClosed = true
 	g.yieldRequests++
 }
 
@@ -549,7 +566,7 @@ func (g *ViewBuildGate) grantNextLocked() {
 		g.recordPriorityLocked(waiter.priority)
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
-		g.activePriority, g.yield, g.yieldClosed = waiter.priority, nil, false
+		g.activePriority, g.yield, g.yieldReason = waiter.priority, nil, ""
 		waiter.granted = true
 		g.recordAdmittedLocked(waiter.priority)
 		close(waiter.ready)
@@ -609,7 +626,7 @@ func (g *ViewBuildGate) promoteDemandedLocked() {
 			if len(g.interactive) > g.interactiveHighWater {
 				g.interactiveHighWater = len(g.interactive)
 			}
-			g.requestYieldLocked()
+			g.requestYieldLocked(laneYieldedToInteractive)
 			viewmetrics.AddGauge(viewmetrics.ViewBuildQueue, -1, viewBuildPriorityLabel(ViewBuildBackground))
 			viewmetrics.AddGauge(viewmetrics.ViewBuildQueue, 1, viewBuildPriorityLabel(ViewBuildInteractive))
 			continue

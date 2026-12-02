@@ -117,9 +117,9 @@ var freeOSMemory = debug.FreeOSMemory
 // releaseIdleHeapAfterQuiet performs one adaptive release attempt.
 //
 // The decision is taken under the process-wide tracker's exclusive gate: no
-// tracked work is active, the quiet window has passed, the idle heap is worth
-// releasing and the cooldown has run out. The release itself runs after the
-// gate is released. It is best effort: a tool call (or any tracked work) that
+// tracked work or interactive pressure is active, the quiet window has passed,
+// the idle heap is worth releasing and the cooldown has run out. The release
+// runs after the gate is released. It is best effort: a tool call (or any tracked work) that
 // begins while it runs is admitted at once and runs beside it, instead of
 // waiting for a full collection and scavenge of the whole heap to finish —
 // which, when the gate was held across it, stalled the first call after every
@@ -133,6 +133,11 @@ func releaseIdleHeapAfterQuiet(logger *zap.Logger, reason string, quiet time.Dur
 		before       runtime.MemStats
 	)
 	ran, trackerRetry := runtimeactivity.RunIfQuiet(quiet, func() {
+		busy, pressureSeq := runtimeactivity.InteractivePressure()
+		if busy {
+			attemptRetry = defaultIdleReleaseDelay
+			return
+		}
 		runtime.ReadMemStats(&before)
 		candidate = heapIdleUnreleased(&before)
 		if candidate < idleReleaseMinBytes() {
@@ -145,6 +150,10 @@ func releaseIdleHeapAfterQuiet(logger *zap.Logger, reason string, quiet time.Dur
 				attemptRetry = remaining
 				return
 			}
+		}
+		if busy, current := runtimeactivity.InteractivePressure(); busy || current != pressureSeq {
+			attemptRetry = defaultIdleReleaseDelay
+			return
 		}
 		// Claimed under the gate, so the cooldown holds even if a second
 		// attempt decided while this release runs.
@@ -185,17 +194,18 @@ func releaseIdleHeapAfterQuiet(logger *zap.Logger, reason string, quiet time.Dur
 	return attemptDone, 0
 }
 
-// runScheduledMCPMemoryRelease debounces all tracked process activity into a
-// real quiet window, then releases only material idle, unreleased heap. Epoch
-// checks make the scheduler lost-wakeup safe when work starts or ends while it
-// is deciding whether to disarm.
+// runScheduledMCPMemoryRelease waits for the tracked quiet window and shared
+// interactive pressure to clear. The two sequences retain activity that starts
+// or ends while the scheduler decides whether to disarm.
 func runScheduledMCPMemoryRelease(logger *zap.Logger, reason string) {
 	seen := runtimeactivity.Current().Epoch
+	_, seenPressure := runtimeactivity.InteractivePressure()
 	for {
 		time.Sleep(defaultIdleReleaseDelay)
 		snapshot := runtimeactivity.Current()
-		if snapshot.Active != 0 || snapshot.Epoch != seen {
-			seen = snapshot.Epoch
+		busy, pressureSeq := runtimeactivity.InteractivePressure()
+		if snapshot.Active != 0 || snapshot.Epoch != seen || busy || pressureSeq != seenPressure {
+			seen, seenPressure = snapshot.Epoch, pressureSeq
 			continue
 		}
 
@@ -205,12 +215,14 @@ func runScheduledMCPMemoryRelease(logger *zap.Logger, reason string) {
 				time.Sleep(retryAfter - defaultIdleReleaseDelay)
 			}
 			seen = runtimeactivity.Current().Epoch
+			_, seenPressure = runtimeactivity.InteractivePressure()
 			continue
 		}
 
 		osMemoryReleaseScheduled.Store(false)
 		current := runtimeactivity.Current()
-		if current.Active == 0 && current.Epoch != snapshot.Epoch {
+		_, currentPressure := runtimeactivity.InteractivePressure()
+		if current.Active == 0 && (current.Epoch != snapshot.Epoch || currentPressure != pressureSeq) {
 			scheduleOSMemoryReleaseAfterBurst(logger, reason)
 		}
 		return

@@ -3,7 +3,13 @@ package indexer
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/runtimeactivity"
 )
 
 func openTestViewBuildGate() *ViewBuildGate {
@@ -52,6 +58,81 @@ func queueInteractive(t *testing.T, g *ViewBuildGate) func() {
 		case <-time.After(2 * time.Second):
 			t.Fatal("the interactive build was never granted the lane")
 		}
+	}
+}
+
+func TestArmedViewBuildYieldsToSharedInteractivePressure(t *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		priority  ViewBuildPriority
+		yields    int
+		pressured bool
+		rearm     bool
+		committed bool
+		wantYield bool
+	}{
+		{name: "receipt before arm", pressured: true, wantYield: true},
+		{name: "receipt after arm", wantYield: true},
+		{name: "receipt after rearm", rearm: true, wantYield: true},
+		{name: "committed holder", committed: true},
+		{name: "interactive holder", priority: ViewBuildInteractive},
+		{name: "exhausted holder", yields: maxViewBuildYields},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gate := openTestViewBuildGate()
+				release, err := gate.Acquire(t.Context(), scenario.priority)
+				require.NoError(t, err)
+				defer release()
+				for range 2 {
+					runtimeactivity.BeginDispatch()
+					defer runtimeactivity.EndDispatch()
+				}
+				busy, _ := runtimeactivity.InteractivePressure()
+				require.False(t, busy, "two ordinary grants are below the pressure threshold")
+				if scenario.pressured {
+					runtimeactivity.BeginEditReceipt()
+					defer runtimeactivity.EndEditReceipt()
+				}
+				var ctx context.Context
+				var holder *backgroundLaneYield
+				if scenario.rearm {
+					ctx, holder = privateImportLaneContext(t.Context())
+					initial := holder
+					defer initial.close()
+					holder, err = rearmBackgroundLaneYield(ctx, gate, holder)
+					require.NoError(t, err)
+				} else {
+					ctx, holder = armBackgroundLaneYield(t.Context(), gate, scenario.yields)
+					defer holder.close()
+				}
+				synctest.Wait()
+				if !scenario.pressured {
+					require.NoError(t, ctx.Err(), "subthreshold grants must not preempt the holder")
+					require.False(t, holder.Yielded())
+					if scenario.committed {
+						require.NotNil(t, holder)
+						reachBuildCommitPoint(ctx)
+					}
+					runtimeactivity.BeginEditReceipt()
+					defer runtimeactivity.EndEditReceipt()
+					synctest.Wait()
+				}
+				stats := gate.Stats()
+				require.Zero(t, stats.InteractiveQueued, "the trigger must be receipt pressure, not a queued view build")
+				require.True(t, stats.Active, "a yield signal does not physically return the holder's permit")
+				if scenario.wantYield {
+					require.NotNil(t, holder)
+					assert.ErrorIs(t, ctx.Err(), context.Canceled)
+					assert.True(t, holder.Yielded())
+					assert.EqualValues(t, 1, stats.YieldRequests)
+				} else {
+					require.NoError(t, ctx.Err())
+					require.False(t, holder.Yielded())
+					require.Zero(t, stats.YieldRequests)
+				}
+			})
+		})
 	}
 }
 
