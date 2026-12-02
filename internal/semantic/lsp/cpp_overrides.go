@@ -38,6 +38,58 @@ func cppOverrideOwner(n *graph.Node, name string) cppMethodOwner {
 	return cppMethodOwner{namespace: namespace, name: name}
 }
 
+// nominateStoredCppOverrideBases restores request eligibility for stamped
+// types skipped by the live type sweep. An existing compiler-backed type
+// edge only nominates a base; it does not authorize any method edge.
+func (p *Provider) nominateStoredCppOverrideBases(g graph.Store, view *lspGraphView, repoPrefix string, candidates []*graph.Node, bases map[string]struct{}) map[string]struct{} {
+	receivers := make(map[string]struct{})
+	for _, node := range candidates {
+		if !isCppOverrideMethod(node, repoPrefix) {
+			continue
+		}
+		if receiver, _ := node.Meta["receiver"].(string); receiver != "" {
+			receivers[receiver] = struct{}{}
+		}
+	}
+	if len(receivers) == 0 {
+		return bases
+	}
+
+	var ids []string
+	for id, node := range view.nodesByID {
+		if !isCppOverrideType(node, repoPrefix) || !nodeAlreadyStamped(node) {
+			continue
+		}
+		_, live := bases[id]
+		if _, hasMethod := receivers[node.Name]; hasMethod && !live {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return bases
+	}
+
+	provider := p.Name()
+	for id, edges := range graph.InEdgesByNodeIDsOfKinds(g, ids, []graph.EdgeKind{graph.EdgeExtends}) {
+		for _, edge := range edges {
+			if edge.To != id || edge.From == id || edge.Origin != graph.OriginLSPResolved || edge.Confidence != 1 ||
+				edge.Meta["semantic_source"] != provider || !isCppOverrideType(view.nodesByID[edge.From], repoPrefix) {
+				continue
+			}
+			if bases == nil {
+				bases = make(map[string]struct{})
+			}
+			bases[id] = struct{}{}
+			break
+		}
+	}
+	return bases
+}
+
+func isCppOverrideType(n *graph.Node, repoPrefix string) bool {
+	return n != nil && n.Kind == graph.KindType && n.Language == "cpp" && n.RepoPrefix == repoPrefix
+}
+
 // enrichCppOverrides starts after the type sweep has installed its hops.
 // Class ownership selects requests; only clangd's OverriddenBy results can
 // authorize an edge. One document is pinned at a time under the sweep budget.

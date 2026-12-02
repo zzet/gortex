@@ -1950,8 +1950,13 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}(ft)
 	}
 	wg.Wait()
-	if len(cppOverrideBases) > 0 && !aborted.Load() && ctx.Err() == nil {
-		p.enrichCppOverrides(ctx, g, view, repoPrefix, absRoot, langNodes, cppOverrideBases, session, result, &usefulYield)
+	if nativeCppOverrides && !aborted.Load() && ctx.Err() == nil {
+		if skippedAlreadyStamped > 0 {
+			cppOverrideBases = p.nominateStoredCppOverrideBases(g, view, repoPrefix, langNodes, cppOverrideBases)
+		}
+		if len(cppOverrideBases) > 0 {
+			p.enrichCppOverrides(ctx, g, view, repoPrefix, absRoot, langNodes, cppOverrideBases, session, result, &usefulYield)
+		}
 	}
 
 	// Enrichment metrics (acceptance criterion 6): hover outcomes, the
