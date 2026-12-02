@@ -84,7 +84,7 @@ func TestTrackPreflightDoesNotInspectUnrelatedConfiguredRoots(t *testing.T) {
 	for i := range 1000 {
 		entries = append(entries, config.RepoEntry{Path: filepath.Join(offline, fmt.Sprintf("offline-%04d", i))})
 	}
-	f.cm.Global().Repos = entries
+	f.cm.Global().ReplaceRepos(entries)
 	require.NoError(t, f.cm.Global().Save())
 	f.mi.ExpectRepos(entries) // startup resolves the absent roots before admission
 	loser := t.TempDir()

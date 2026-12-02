@@ -1720,7 +1720,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 	}
 
 	wanted := map[string]bool{}
-	configured := l.cfgMgr.Global().Repos
+	configured := l.cfgMgr.Global().ReposSnapshot()
 	for i, entry := range configured {
 		// A configured bare repository root is tracked as its HEAD worktree
 		// under the bare entry's prefix — the same mapping warmup and
@@ -2149,7 +2149,7 @@ func (l *CheckoutLifecycle) knownFamilies(ctx context.Context) []familyProbe {
 	if l.cfgMgr == nil {
 		return out
 	}
-	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 		abs, err := filepath.Abs(entry.Path)
 		if err != nil {
 			abs = entry.Path
@@ -4342,7 +4342,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	}
 	configuredRepos := 0
 	if l.cfgMgr != nil {
-		configuredRepos = len(l.cfgMgr.Global().Repos)
+		configuredRepos = len(l.cfgMgr.Global().ReposSnapshot())
 	}
 	seedStarted := time.Now()
 	logger.Info("checkout lifecycle seed started",
@@ -4437,7 +4437,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	var recordErrs []error
 	seeded := map[string]string{}
 	if l.cfgMgr != nil {
-		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 			abs, err := filepath.Abs(entry.Path)
 			if err != nil {
 				abs = entry.Path

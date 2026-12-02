@@ -743,7 +743,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// any teardown interrupted by the stop is resumed.
 		if state.lifecycle != nil {
 			finishSeed := startWarmupStep(logger, "checkout_catalog_seed",
-				zap.Int("repos", len(state.configManager.Global().Repos)))
+				zap.Int("repos", len(state.configManager.Global().ReposSnapshot())))
 			err := state.lifecycle.Seed(ctx)
 			finishSeed(zap.Error(err))
 			if err != nil {
