@@ -300,6 +300,12 @@ type Indexer struct {
 	dirIgnoreOnce        sync.Once
 	rootPath             string
 	warningRoot          string // Canonical owner for linked-checkout diagnostics.
+	// familyCheckouts identifies nested checkouts of the root's own Git
+	// family, which every disk walk skips (see nested_family_checkout.go).
+	familyCheckouts nestedFamilyCheckouts
+	// oneShot marks an Indexer that owns its store for one index and exits
+	// (ConfigureOneShotIndex).
+	oneShot bool
 	// contentSrc is the optional immutable snapshot every content read
 	// goes through; nil reads the working tree with the os package. Held
 	// in an atomic pointer because reindex paths read it without a lock,
@@ -1317,6 +1323,13 @@ func (idx *Indexer) SetTrackedRepoModules(m map[string]string) { idx.trackedRepo
 // SetDeferResolve toggles whether IndexCtx defers the cross-cutting passes
 // to a later RunDeferredPasses call. See the deferResolve field comment.
 func (idx *Indexer) SetDeferResolve(v bool) { idx.deferResolve.Store(v) }
+
+// SetResolverLogger routes this Indexer's resolver pass logs (pass start,
+// per-page index preparation, periodic compute progress) to l. The resolver
+// otherwise logs nothing: New leaves it on a no-op logger so a daemon's many
+// incremental passes stay quiet. A one-shot full index (gortex init) opts in
+// so a long resolve is visible.
+func (idx *Indexer) SetResolverLogger(l *zap.Logger) { idx.resolver.SetLogger(l) }
 
 // SetSkipResolveInDeferred toggles whether RunDeferredPasses calls
 // idx.resolver.ResolveAll. The MultiIndexer batch driver sets this so
@@ -4905,6 +4918,24 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		reporter.Report("resolving references", 0, 0)
 		// Resolve cross-file references.
 		idx.populateCppIncludeDirs(true)
+		if diskTarget == nil {
+			// The direct-to-disk path resolves against SQLite itself, and a
+			// store that started empty has no planner statistics yet: none
+			// of the bulk-window finalize, the Open-time repair or the
+			// post-drain check has run. Every unpinned resolver join then
+			// plans by the default cost model, which once drove the import
+			// projection from every node of the generation per page (#1746).
+			// The refresh runs here, before the resolver's first page instead
+			// of after its last. A one-shot cold build owns its store and no
+			// edit can be admitted over its rows, so it is a load boundary
+			// and the refresh the store owes runs in full; anywhere else it
+			// stays within the bounded, never-queueing per-call budget.
+			statsCtx := ctx
+			if idx.oneShot && firstIndex {
+				statsCtx = graph.WithPlannerStatsLoadBoundary(ctx)
+			}
+			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
+		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
 		switch {
@@ -6873,7 +6904,14 @@ func (idx *Indexer) shouldExclude(path, root string, isDir bool) bool {
 	if !isDir && pathguard.SymlinkEscapes(path, root) {
 		return true
 	}
-	return idx.shouldExcludeRules(path, root, isDir)
+	if idx.shouldExcludeRules(path, root, isDir) {
+		return true
+	}
+	// A path inside another checkout of this repository's own Git family
+	// (a worktree nested under the root) is never this checkout's source;
+	// the disk walks skip those subtrees, and explicit paths — watcher
+	// events, scoped lists — must agree with them.
+	return idx.inFamilyCheckout(path, root, isDir)
 }
 
 // shouldExcludeRules applies the lexical and per-directory ignore rules.

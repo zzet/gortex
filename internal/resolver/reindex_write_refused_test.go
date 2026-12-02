@@ -2970,3 +2970,92 @@ func BenchmarkFirstSaveAfterRefusedFullPass(b *testing.B) {
 		})
 	}
 }
+
+// passWindowRecordingStore records whether reindex writes go through the
+// pass's bounded busy window (ReindexEdgesTryApplied) or the unwindowed
+// ReindexEdgesApplied, which blocks for the full busy window and panics when
+// its retries run out.
+type passWindowRecordingStore struct {
+	*graph.Graph
+	mu         sync.Mutex
+	unwindowed int
+	maxWaits   []time.Duration
+}
+
+func (s *passWindowRecordingStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool {
+	s.mu.Lock()
+	s.unwindowed++
+	s.mu.Unlock()
+	s.ReindexEdges(batch)
+	return true
+}
+
+func (s *passWindowRecordingStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, maxWait time.Duration) bool {
+	s.mu.Lock()
+	s.maxWaits = append(s.maxWaits, maxWait)
+	s.mu.Unlock()
+	s.ReindexEdges(batch)
+	return true
+}
+
+// seedStaleTrackedNpmRequireCall adds a resolved cross-repo require() call,
+// plus its EdgeCrossRepoCalls parallel, whose npm package no longer resolves,
+// so both require restub passes must restub it.
+func seedStaleTrackedNpmRequireCall(g *graph.Graph) *graph.Edge {
+	call := &graph.Edge{
+		From: "app/main.ts::run", To: "prov/index.ts::work", Kind: graph.EdgeCalls,
+		FilePath: "app/main.ts", Line: 1, CrossRepo: true, Origin: graph.OriginASTResolved,
+		Meta: map[string]any{
+			graph.JSLexicalBindingMeta:     graph.JSLexicalRequire,
+			graph.JSLexicalRequireSpecMeta: "p",
+			NpmImportSpecifierMeta:         "p",
+		},
+	}
+	parallel := *call
+	parallel.Kind = graph.EdgeCrossRepoCalls
+	g.AddBatch([]*graph.Node{
+		{ID: "app/main.ts::run", Kind: graph.KindFunction, Name: "run", FilePath: "app/main.ts", Language: "typescript", RepoPrefix: "app"},
+		{ID: "prov/index.ts::work", Kind: graph.KindFunction, Name: "work", FilePath: "prov/index.ts", Language: "typescript", RepoPrefix: "prov"},
+	}, []*graph.Edge{call, &parallel})
+	return call
+}
+
+func TestTrackedNpmRequireRestubsWriteThroughPassWindow(t *testing.T) {
+	const window = 50 * time.Millisecond
+	setup := func(t *testing.T) (*passWindowRecordingStore, *CrossRepoResolver, *graph.Edge, *npmImportMemo) {
+		g := graph.New()
+		call := seedStaleTrackedNpmRequireCall(g)
+		store := &passWindowRecordingStore{Graph: g}
+		cr := NewCrossRepo(store)
+		cr.SetNpmPackageLookup(func(string) map[string]NpmPackageTarget { return nil })
+		cr.passReindexMaxWait = window
+		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
+		return store, cr, call, memo
+	}
+	assertWindowed := func(t *testing.T, store *passWindowRecordingStore) {
+		t.Helper()
+		assert.Zero(t, store.unwindowed, "require restub bypassed the pass window through ReindexEdgesApplied")
+		require.NotEmpty(t, store.maxWaits, "require restub was not written")
+		for _, w := range store.maxWaits {
+			assert.Equal(t, window, w)
+		}
+		for _, e := range store.GetInEdges("prov/index.ts::work") {
+			assert.NotEqual(t, graph.EdgeCrossRepoCalls, e.Kind, "restubbed call left its EdgeCrossRepoCalls parallel behind")
+		}
+	}
+
+	t.Run("scoped", func(t *testing.T) {
+		store, cr, call, memo := setup(t)
+		restubbed, err := cr.restubStaleTrackedNpmRequireCallsScoped(context.Background(), []*graph.Edge{call}, map[graph.EdgeIdentity]struct{}{}, memo)
+		require.NoError(t, err)
+		require.Len(t, restubbed, 1)
+		assertWindowed(t, store)
+	})
+	t.Run("all", func(t *testing.T) {
+		store, cr, _, memo := setup(t)
+		mutated, err := cr.restubStaleTrackedNpmRequireCallsAll(context.Background(), memo)
+		require.NoError(t, err)
+		require.True(t, mutated)
+		assertWindowed(t, store)
+	})
+}

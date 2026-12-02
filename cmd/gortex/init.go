@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -156,6 +157,17 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	// A bare repository's directory (`repo/` of `git clone --bare <url>
+	// repo/.git` with worktrees beside it) is nobody's working copy. Init
+	// there acts on the worktree that has the repository's HEAD branch
+	// checked out, exactly as `cd <worktree> && gortex init` would: its
+	// .gortex.yaml and .gitignore, its files only, its agent config, and
+	// its global-config entry (#1746).
+	if mapped, mapErr := mapBareRoot(commandContext(cmd), absRoot, cmd.ErrOrStderr(), "gortex init"); mapErr != nil {
+		return mapErr
+	} else if mapped != absRoot {
+		absRoot, root = mapped, mapped
+	}
 	if !initForce {
 		if reason := indexer.UnsafeIndexRootReason(absRoot); reason != "" {
 			return fmt.Errorf("%s; pass --force to init it anyway", reason)
@@ -293,8 +305,15 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	// instructions surface). Index once, feed both.
 	needIndex := initAnalyze || initSkills
 	if needIndex {
+		// The index lives in a multi-gigabyte temporary store on a large
+		// repository. Turn the first SIGINT/SIGTERM into a cancellation so
+		// the indexer stops and the store is removed; a second signal exits
+		// at once (#1746). Installed only around the stages that own the
+		// store, so an interrupted prompt above still exits normally.
+		sigCtx, stopSignals := initInterruptContext(commandContext(cmd), realStderr)
+		defer stopSignals()
 		prog.Stage(stageIndex, absRoot)
-		ctx := progress.WithReporter(context.Background(), prog.Reporter())
+		ctx := progress.WithReporter(sigCtx, prog.Reporter())
 		// Silence zap info logs from the indexer when the surface is live;
 		// the dashboard / spinner already shows the same stage transitions.
 		var idxLogger *zap.Logger
@@ -302,6 +321,9 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 			idxLogger = zap.NewNop()
 		}
 		g, cleanup, idxErr := indexRepoForInit(ctx, absRoot, idxLogger)
+		if idxErr != nil && sigCtx.Err() != nil {
+			return fmt.Errorf("interrupted while indexing %s; the temporary index was removed", absRoot)
+		}
 		if idxErr != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "[gortex init] indexing failed: %v — proceeding without analysis/skills\n", idxErr)
 		} else {
@@ -327,7 +349,17 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 					prog.StageDone(stageSkills, fmt.Sprintf("no communities large enough (min-size: %d)", initSkillsMinSize))
 				}
 			}
+			// Analysis and skill generation do not watch the context; an
+			// interrupt during them still stops init before any agent file is
+			// written, and the deferred cleanup removes the store.
+			if sigCtx.Err() != nil {
+				return fmt.Errorf("interrupted; no agent files were written and the temporary index was removed")
+			}
+			// Nothing below reads the graph: free the store's disk now, and
+			// hand Ctrl-C back to its default while agent files are written.
+			cleanup()
 		}
+		stopSignals()
 	}
 
 	prog.Stage(stageAdapters, "")
@@ -595,8 +627,15 @@ func indexRepoForInit(ctx context.Context, root string, logger *zap.Logger) (gra
 
 	cfg := initRepoConfig("", root, logger)
 
-	tmpDir, err := os.MkdirTemp("", "gortex-init-store-*")
+	// Stores an earlier init left behind (killed, or from a release that did
+	// not clean up on interrupt) are reclaimed before a new one is made.
+	sweepStaleInitStores(os.TempDir(), logger)
+	tmpDir, err := os.MkdirTemp("", initStoreDirPattern)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := writeInitStoreOwner(tmpDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return nil, nil, err
 	}
 	st, err := store_sqlite.Open(filepath.Join(tmpDir, "init.sqlite"))
@@ -604,15 +643,26 @@ func indexRepoForInit(ctx context.Context, root string, logger *zap.Logger) (gra
 		_ = os.RemoveAll(tmpDir)
 		return nil, nil, err
 	}
+	var cleanupOnce sync.Once
 	cleanup := func() {
-		_ = st.Close()
-		_ = os.RemoveAll(tmpDir)
+		cleanupOnce.Do(func() {
+			_ = st.Close()
+			_ = os.RemoveAll(tmpDir)
+		})
 	}
 
 	reg := parser.NewRegistry()
 	languages.RegisterAll(reg)
 
 	idx := indexer.New(st, reg, cfg.Index, logger)
+	// This process indexes one repository into its own store and exits, so
+	// it does not share the daemon's process-wide in-memory budget (1 GiB,
+	// about 8,000 files): past it a repository takes the direct-to-disk
+	// path, which is many times slower (#1746).
+	idx.ConfigureOneShotIndex(indexer.OneShotShadowBudgetBytes())
+	// Make a long resolve visible: pass start, periodic progress, tail
+	// phases, completion. A Nop logger (live progress surface) stays silent.
+	idx.SetResolverLogger(initResolverLogger(logger))
 	if _, ierr := idx.IndexCtx(ctx, root); ierr != nil {
 		cleanup()
 		return nil, nil, ierr

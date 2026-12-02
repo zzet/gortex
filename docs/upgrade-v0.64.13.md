@@ -24,6 +24,26 @@ Visible effects:
   16 levels deep, or whose config names a filter or hook driver that cannot be
   expressed as a `-c` key.
 
+## Bare repository roots and nested worktrees
+
+- **A bare-root entry now indexes its HEAD worktree, under the same prefix.** A
+  `repos` entry naming a bare repository's directory (`repo/` of
+  `git clone --bare <url> repo/.git`, as an older `gortex init` or
+  `gortex track` registered it) is indexed as the worktree on the repository's
+  HEAD branch. The prefix stays the entry's own (its `name:`, or the directory
+  name), so symbol IDs, notes and memories keep working. The first start after
+  the upgrade re-indexes that prefix once, replacing the old index of every
+  worktree. The config file is not changed.
+- **Same-repository worktrees nested under a tracked root drop out of its
+  index.** A worktree of the tracked repository that sits inside its checkout
+  (and is not gitignored) is another checkout of the same source; at the next
+  warm start its files leave the parent's index. Worktrees of other
+  repositories and submodules are unchanged.
+- **`gortex init` sizes its in-memory index budget from available memory.** It
+  takes a quarter of the smallest of physical RAM, the cgroup memory limit and
+  `GOMEMLIMIT` (at least 1 GiB), so larger repositories stay off the slower
+  direct-to-disk path. `GORTEX_SHADOW_BUDGET_BYTES` still overrides it.
+
 ## Agent sessions cannot write more configs that run commands
 
 - **Agents can no longer write Claude Code commands, agents or skills, or

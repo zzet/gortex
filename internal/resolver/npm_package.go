@@ -287,15 +287,15 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			// the import update: if either write is refused, the old import edge
 			// remains in the store so retry re-derives the restub instead of
 			// seeing an already-updated import and stranding stale cross-repo calls.
-			changed, callsMutated, err := cr.restubCallsForChangedNpmImports(batch, alreadyRestubbed)
-			if callsMutated {
-				mutated = true
-			}
+			changed, err := cr.restubCallsForChangedNpmImports(batch, alreadyRestubbed)
 			if err != nil {
 				if stats != nil {
 					stats.WriteRefused = true
 				}
 				return restubbed, err
+			}
+			if len(changed) > 0 {
+				mutated = true
 			}
 			if !cr.applyReindexEdges(batch) {
 				if stats != nil {
@@ -327,17 +327,17 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 	// or ambiguity restub them before the pending call pass. Scoped passes only
 	// inspect in-scope edges so unrelated consumers are never orphaned.
 	if scoped {
-		stale, staleMutated, err := cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)
-		if staleMutated {
-			mutated = true
-		}
+		stale, err := cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)
 		if err != nil {
 			if stats != nil && errors.Is(err, ErrReindexWriteRefused) {
 				stats.WriteRefused = true
 			}
 			return restubbed, err
 		}
-		restubbed = append(restubbed, stale...)
+		if len(stale) > 0 {
+			mutated = true
+			restubbed = append(restubbed, stale...)
+		}
 	} else {
 		m, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
 		if m {
@@ -360,24 +360,6 @@ func resetRestubbedNpmCall(call *graph.Edge, name string) {
 	call.To = graph.UnresolvedMarker + name
 	call.CrossRepo = false
 	call.Origin, call.Tier, call.Confidence, call.ConfidenceLabel = "", "", 0, ""
-}
-
-// applyNpmCallRestubs commits call restub reindexes in chunks strictly below
-// SQLite's 5,000-row reindexChunkSize so each chunk commits atomically as one
-// transaction and its matching parallel EdgeCrossRepoCalls are removed
-// immediately after; a refusal on chunk 2+ then cannot orphan chunk 1's parallels.
-func (cr *CrossRepoResolver) applyNpmCallRestubs(batch []graph.EdgeReindex, obsolete []*graph.Edge) (bool, error) {
-	const npmRestubChunkSize = 2048
-	anyApplied := false
-	for start := 0; start < len(batch); start += npmRestubChunkSize {
-		end := min(start+npmRestubChunkSize, len(batch))
-		if !cr.applyReindexEdges(batch[start:end]) {
-			return anyApplied, fmt.Errorf("%w: %d npm call restub(s)", ErrReindexWriteRefused, len(batch)-start)
-		}
-		anyApplied = true
-		graph.RemoveEdgesExact(cr.graph, obsolete[start:end])
-	}
-	return anyApplied, nil
 }
 
 func requireRestubLocalName(call *graph.Edge, getNode func(string) *graph.Node) string {
@@ -493,9 +475,9 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsScoped(
 	edges []*graph.Edge,
 	alreadyRestubbed map[graph.EdgeIdentity]struct{},
 	memo *npmImportMemo,
-) ([]*graph.Edge, bool, error) {
+) ([]*graph.Edge, error) {
 	if cr.npmPackages == nil || len(edges) == 0 {
-		return nil, false, nil
+		return nil, nil
 	}
 	var batch []graph.EdgeReindex
 	var obsolete []*graph.Edge
@@ -530,17 +512,16 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsScoped(
 		batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
 		restubbed = append(restubbed, &c)
 	}
-	applied, err := cr.applyNpmCallRestubs(batch, obsolete)
-	if err != nil {
-		return nil, applied, err
+	if _, err := cr.applyNpmRestubChunks(batch, obsolete, "npm require call"); err != nil {
+		return nil, err
 	}
-	return restubbed, applied, nil
+	return restubbed, nil
 }
 
 // restubStaleTrackedNpmRequireCallsAll re-evaluates resolved cross-repo local
-// require() calls graph-wide in bounded pages, flushing each page in atomic
-// chunks (ReindexEdgesApplied + RemoveEdgesExact) before checking cancellation
-// for the next page so cancellation never leaves mutated live edges un-reindexed.
+// require() calls graph-wide in bounded pages, flushing each page
+// (applyNpmRestubChunks) before checking cancellation for the
+// next page so cancellation or write refusal never leaves live edges corrupted.
 func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Context, memo *npmImportMemo) (bool, error) {
 	if cr.npmPackages == nil {
 		return false, nil
@@ -679,14 +660,12 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 				batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
 			}
 		}
-		if len(batch) > 0 {
-			applied, err := cr.applyNpmCallRestubs(batch, obsolete)
-			if applied {
-				mutated = true
-			}
-			if err != nil {
-				return mutated, err
-			}
+		applied, err := cr.applyNpmRestubChunks(batch, obsolete, "npm require call")
+		if applied > 0 {
+			mutated = true
+		}
+		if err != nil {
+			return mutated, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -1098,7 +1077,7 @@ func (cr *CrossRepoResolver) warmTrackedNpmRequirePage(page []graph.EdgeSite, fu
 }
 
 // A call resolved through a binding cannot outlive that binding's target.
-func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.EdgeReindex, recorded map[graph.EdgeIdentity]struct{}) ([]*graph.Edge, bool, error) {
+func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.EdgeReindex, recorded map[graph.EdgeIdentity]struct{}) ([]*graph.Edge, error) {
 	callers := make(map[string]map[string]string)
 	changedModuleSpecs := make(map[string]map[string]struct{})
 	var ids []string
@@ -1127,7 +1106,7 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 		callers[change.OldTo][change.Edge.From] = name
 	}
 	if len(ids) == 0 && len(changedModuleSpecs) == 0 {
-		return nil, false, nil
+		return nil, nil
 	}
 	var batch []graph.EdgeReindex
 	var obsolete []*graph.Edge
@@ -1211,11 +1190,34 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 			}
 		}
 	}
-	applied, err := cr.applyNpmCallRestubs(batch, obsolete)
-	if err != nil {
-		return nil, applied, err
+	if _, err := cr.applyNpmRestubChunks(batch, obsolete, "npm call"); err != nil {
+		return nil, err
 	}
-	return restubbedList, applied, nil
+	return restubbedList, nil
+}
+
+// npmRestubChunkSize keeps each restub write below SQLite's 5,000-row
+// reindexChunkSize, so every chunk commits atomically as one transaction.
+const npmRestubChunkSize = 2048
+
+// applyNpmRestubChunks writes restubbed calls through the pass's bounded
+// reindex window in chunks, removing each chunk's matching EdgeCrossRepoCalls
+// parallels (obsolete[i] pairs with batch[i]) right after it commits, so a
+// refusal on chunk 2+ cannot orphan an earlier chunk's parallels. It returns
+// how many restubs were committed; on a refusal it stops and returns an
+// ErrReindexWriteRefused error naming the restubs left unwritten.
+func (cr *CrossRepoResolver) applyNpmRestubChunks(batch []graph.EdgeReindex, obsolete []*graph.Edge, what string) (int, error) {
+	for start := 0; start < len(batch); start += npmRestubChunkSize {
+		end := min(start+npmRestubChunkSize, len(batch))
+		if !cr.applyReindexEdges(batch[start:end]) {
+			if start > 0 {
+				cr.clearRequireCache()
+			}
+			return start, fmt.Errorf("%w: %d %s restub(s)", ErrReindexWriteRefused, len(batch)-start, what)
+		}
+		graph.RemoveEdgesExact(cr.graph, obsolete[start:end])
+	}
+	return len(batch), nil
 }
 
 func trackedNpmRequireCall(e *graph.Edge) bool {
