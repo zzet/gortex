@@ -385,6 +385,12 @@ refreshes the copy in place. Skip it with `--no-claude-md`. If
 `~/.codex/AGENTS.override.md` exists, Codex reads that instead and the
 installer says so.
 
+Updating `config.toml` preserves unrelated top-level sections, including
+project trust, with their original comments and quoting. Gortex also keeps
+neighboring tables inside edited sections when the TOML can address them
+separately. Formatting can change inside a rewritten table, inline table or
+hook event.
+
 > **Trust the hooks or they do nothing.** Codex records trust against each
 > non-managed hook's current hash and **skips new or changed hooks until you
 > review them**. A fresh `gortex install` therefore leaves the Gortex hooks
