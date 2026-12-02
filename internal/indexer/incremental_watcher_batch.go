@@ -1303,7 +1303,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		if exactPointSemantic {
 			semanticFiles = idx.runIncrementalPointSemantic(result.DerivedInvalidation.Files)
 		} else {
-			if carriedRetryFull {
+			if carriedRetryFull || (hadCarriedRetry && fallbackWholeRepo) {
 				if len(result.DerivedInvalidation.Files) > 0 {
 					idx.markPendingEnrichFiles(result.DerivedInvalidation.Files)
 				} else {

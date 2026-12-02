@@ -1836,3 +1836,39 @@ func BenchmarkMultiIndexerFirstSaveAfterRefusedFullPass(b *testing.B) {
 		})
 	}
 }
+
+// A carried non-full retry folded into a whole-repo fallback reports the retry
+// repaired, so the multi-repo path must also queue deferred enrichment for the
+// carried files, as the single-repo path and the carried full-retry path do.
+func TestMultiIndexer_FoldedCarriedRetryQueuesDeferredEnrichment(t *testing.T) {
+	mi, store := newTestMultiIndexerWithRefusingStore(t, nil)
+	idxA := mi.newPerRepoIndexerGuardedWithMode(config.IndexConfig{}, multiIndexerBatchMode{})
+	idxA.SetRepoPrefix("repoA")
+	mi.mu.Lock()
+	mi.indexers["repoA"] = idxA
+	mi.mu.Unlock()
+	store.AddBatch([]*graph.Node{
+		{ID: "repoA/a.ts", Kind: graph.KindFile, Name: "a.ts", FilePath: "repoA/a.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
+		{ID: "repoA/b.ts", Kind: graph.KindFile, Name: "b.ts", FilePath: "repoA/b.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
+	}, nil)
+
+	idxA.recordPendingResolutionRetry([]string{"repoA/a.ts"}, false, DerivedInvalidationPlan{Files: []string{"repoA/a.ts"}})
+	idxA.pendingEnrich.Store(false)
+	idxA.deferredEnrichMu.Lock()
+	idxA.deferredEnrichFiles = nil
+	idxA.deferredEnrichFull = false
+	idxA.deferredEnrichMu.Unlock()
+
+	// A stale file with no changed files and no exact plan takes the
+	// whole-repo fallback, which folds the carried retry in.
+	res := &IndexResult{StaleFileCount: 1}
+	batch := &reparsePendingEnrichmentBatch{deferResolverCatchup: true}
+	_, _, repairedAll := mi.resolveIncrementalRepoMutationMode("repoA", res, nil, batch, false)
+	require.True(t, repairedAll, "the whole-repo fallback reports the carried retry repaired")
+
+	idxA.deferredEnrichMu.Lock()
+	full := idxA.deferredEnrichFull
+	_, hasA := idxA.deferredEnrichFiles["repoA/a.ts"]
+	idxA.deferredEnrichMu.Unlock()
+	require.True(t, full || hasA, "carried retry file folded into the whole-repo fallback was not queued for deferred enrichment")
+}
