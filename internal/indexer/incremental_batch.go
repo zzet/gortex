@@ -1799,9 +1799,14 @@ func restubIncomingRefsFromViewWithCallers(
 			}
 		}
 		_, fileSurvives := frontier.survivingIDs[stage.graphPath]
+		var fresh jsFreshImportIndex
+		if jsModule && fileSurvives {
+			// Deletion stages carry no result; nothing is carried then.
+			fresh = newJSFreshImportIndex(extractionNodes(stage.result), nil)
+		}
 		for _, node := range stage.priorNodes {
 			if jsModule && node != nil && (!fileSurvives || node.Kind != graph.KindFile) {
-				reindexes, stage.bindingCallers = restubJSImports(view.inByNode[node.ID], evicted, reindexes, stage.bindingCallers, fileSurvives)
+				carried, reindexes, stage.bindingCallers = partitionJSImports(view.inByNode[node.ID], evicted, fresh, node, fileSurvives, carriedSeen, carried, reindexes, stage.bindingCallers)
 			}
 			if node != nil && node.Kind == graph.KindFile {
 				// Another file's import or re-export of this file is recorded

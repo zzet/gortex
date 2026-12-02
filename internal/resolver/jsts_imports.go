@@ -309,6 +309,12 @@ func splitImportSpecSymbol(importPath string) (spec, symbol string) {
 	return importPath, ""
 }
 
+// SplitImportSpecSymbol is splitImportSpecSymbol for packages that must
+// read an import edge's payload exactly as the resolver does.
+func SplitImportSpecSymbol(importPath string) (spec, symbol string) {
+	return splitImportSpecSymbol(importPath)
+}
+
 // jsTSExt returns the lowercase file extension of p, or "" when none.
 func jsTSExt(p string) string {
 	dot := strings.LastIndexByte(p, '.')

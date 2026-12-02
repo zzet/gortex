@@ -6447,10 +6447,15 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	carriedSeen := make(map[*graph.Edge]struct{})
 	jsModule := jsBindings && closureJSTSPath(graphPath)
 	_, fileSurvives := survivingIDs[graphPath]
+	var fresh jsFreshImportIndex
+	if jsModule && fileSurvives {
+		// The fresh parse is not yet repository-prefixed; node IDs are.
+		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
+	}
 	for _, n := range nodes {
 		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
-			batch, files = restubJSImports(inEdges[n.ID], evicted, batch, files, fileSurvives)
+			carried, batch, files = partitionJSImports(inEdges[n.ID], evicted, fresh, n, fileSurvives, carriedSeen, carried, batch, files)
 			if bindingCallers != nil {
 				*bindingCallers = append(*bindingCallers, files...)
 			}
