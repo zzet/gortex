@@ -176,7 +176,7 @@ func (p *dedicatedBasePublisher) buildObservedClaim(ctx context.Context, observa
 	if claim.BaseGenerationID == 0 {
 		return observation.Builder.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{
 			Claim: claim, RootPath: observation.RootPath, WorkspaceID: observation.WorkspaceID,
-			ProjectID: observation.ProjectID, PrePublish: observation.PrePublish,
+			ProjectID: observation.ProjectID, PrePublish: observation.PrePublish, firstCopyDone: observation.firstCopyDone,
 		})
 	}
 	if leases == nil {

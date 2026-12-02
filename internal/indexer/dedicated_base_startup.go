@@ -130,7 +130,8 @@ type basePublishRequest struct {
 	demand bool
 	// done, when set, is called with the outcome after the worker records it.
 	// It runs off the publisher's lock.
-	done func(InitialBasePublication)
+	done          func(InitialBasePublication)
+	firstCopyDone func()
 }
 
 // InitialBasePublisher publishes the initial committed base for the dedicated
@@ -202,6 +203,7 @@ type InitialBasePublisher struct {
 	// readiness, and making an advance wait on a flag it can never observe
 	// unset would only strand it.
 	drainReleased bool
+	firstCopyDone func() // idempotent startup-only watcher handoff, installed under mu
 	// queued counts every request accepted into the queue; attempted counts
 	// every one the worker has finished with (published, skipped or failed).
 	// Wait blocks while attempted < queued. PublishRepo touches neither,
@@ -455,12 +457,38 @@ func (p *InitialBasePublisher) popLocked() (basePublishRequest, bool) {
 // scheduler usually wins: no committed-tree index can be in front of
 // markReady, however many repositories warmup brought up and however slow each
 // publication is. It is idempotent, and a call after Close is a no-op.
-func (p *InitialBasePublisher) BeginDraining() {
+func (p *InitialBasePublisher) BeginDraining() { p.beginDraining(nil) }
+
+// BeginDrainingBeforeWatchers waits for the first queued build's initial copy
+// turn, or its decision not to copy. It never delays watchers through retries,
+// a cooperative reparse, or a warm advancement. In a mixed workspace, later
+// queued repositories rely on bounded retries once watchers are attached.
+func (p *InitialBasePublisher) BeginDrainingBeforeWatchers(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	done := make(chan struct{})
+	p.beginDraining(sync.OnceFunc(func() { close(done) }))
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-p.ctx.Done():
+	}
+}
+
+func (p *InitialBasePublisher) beginDraining(firstCopyDone func()) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	stopped := p.closed || p.ctx.Err() != nil
+	if firstCopyDone != nil {
+		if p.drainReleased || stopped || len(p.pendingOrder) == 0 {
+			firstCopyDone()
+		} else {
+			p.firstCopyDone = firstCopyDone
+		}
+	}
 	if !stopped {
 		p.drainReleased = true
 	}
@@ -492,6 +520,13 @@ func (p *InitialBasePublisher) run() {
 	for {
 		p.mu.Lock()
 		req, ok := p.popLocked()
+		if !ok && p.firstCopyDone != nil {
+			p.firstCopyDone()
+			p.firstCopyDone = nil
+		}
+		if ok {
+			req.firstCopyDone = p.firstCopyDone
+		}
 		p.mu.Unlock()
 		if !ok {
 			select {
@@ -839,7 +874,9 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 	}
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
-		return p.observe(ctx, graphID, repoPrefix, target)
+		obs, err := p.observe(ctx, graphID, repoPrefix, target)
+		obs.firstCopyDone = req.firstCopyDone
+		return obs, err
 	}
 	var result dedicatedBaseResult
 	if graph.ActiveGenerationID == 0 {
@@ -850,6 +887,9 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 		result, err = publisher.ensureInitial(ctx, observe)
 	}
 	if graph.ActiveGenerationID != 0 || errors.Is(err, errDedicatedBaseAdvanceRequired) {
+		if req.firstCopyDone != nil {
+			req.firstCopyDone()
+		}
 		// Warm: a base is already published. If the committed tree, the
 		// configuration or the dependency revision moved while this process
 		// was not running, nothing else will notice — the Git watcher only

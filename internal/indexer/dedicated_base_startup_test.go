@@ -215,6 +215,54 @@ func TestInitialBasePublisherColdStartPublishesOneCommittedBasePerRepository(t *
 	}
 }
 
+// The watcher handoff releases only startup's wait, not the publication worker.
+// Later repositories must publish without another schedule or watcher event,
+// including when the first queue entry has no repository to publish.
+func TestInitialBasePublisherWatcherHandoffDrainsAllQueuedRepositories(t *testing.T) {
+	for _, skipFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skip_first=%t", skipFirst), func(t *testing.T) {
+			f := newLifecycleFixture(t)
+			defer f.close()
+			installStartupPublisherRuntime(t, f)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			var prefixes []string
+			for _, name := range []string{"alpha", "beta"} {
+				root := f.gitRepoWithDependent(name)
+				registered, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+				require.NoError(t, err)
+				prefixes = append(prefixes, registered.Prefix)
+			}
+			publisher := startupPublisher(t, f)
+			defer publisher.Close()
+			if skipFirst {
+				publisher.Schedule("missing-repository")
+			}
+			for _, prefix := range prefixes {
+				publisher.Schedule(prefix)
+			}
+
+			publisher.BeginDrainingBeforeWatchers(ctx)
+			require.NoError(t, ctx.Err(), "watcher handoff must finish")
+			outcomes, err := publisher.JoinScheduled(ctx)
+			require.NoError(t, err)
+			for _, prefix := range prefixes {
+				var published bool
+				for _, outcome := range outcomes {
+					if outcome.RepoPrefix == prefix {
+						require.NoError(t, outcome.Err)
+						require.Empty(t, outcome.Skipped)
+						require.Positive(t, outcome.GenerationID)
+						published = true
+					}
+				}
+				require.True(t, published, "queued repository %s was stranded", prefix)
+			}
+		})
+	}
+}
+
 // TestInitialBasePublisherWarmRestartReAdoptsWithoutCatalogWrites is the
 // no-op-safety acceptance case. A restart over an unchanged committed tree and
 // an unchanged dependency revision must re-adopt the base that is already
@@ -972,23 +1020,16 @@ func TestInitialBasePublisherRefusesAMissingLifecycle(t *testing.T) {
 	require.Equal(t, "no publisher", nilPublisher.PublishRepo(context.Background(), "x").Skipped)
 }
 
-// The publication driver builds a committed base inside ONE generation bulk
-// window, on both routes, with nothing handed to it.
+// The production publisher closes each route's window at its safe boundary.
+// Native copies release their checkpoint lease immediately after the atomic
+// transaction, so enrichment and mask writes can use normal checkpoints.
+// Reparses retain their window until the pre-publication boundary. Neither
+// route may return with a window open.
 //
-// This is the wiring assertion for the whole item. Every other test of the
-// route and the bracket supplies a CopySource / BulkLoad of its own, so a green
-// suite said nothing about whether a daemon ever reaches either: both are
-// resolved from the builder's own store, and until *store_sqlite.Store
-// implemented CopyPayloadGeneration the copy route — and with it the bracket —
-// could not execute in production at all.
-//
-// The path here is the production one: dedicatedBasePublisher.ensureInitial →
-// buildObservedClaim → BuildClaimedDedicatedBase, over a real on-disk store and
-// a real git checkout. The observation's own PrePublish hook is the sampling
-// point because it is a PRODUCTION callback that runs on the physical leader
-// after the payload write, the enrichment and the masks — so a window that is
-// open there is a window that spanned the write.
-func TestTheStartupPublisherBuildsInsideOneGenerationBulkWindow(t *testing.T) {
+// Use ensureInitial over a real on-disk store and Git checkout, without an
+// injected copier or bulk loader. Store-level copy boundary tests separately
+// assert that the transaction is atomic and restores checkpoint policy.
+func TestTheStartupPublisherClosesGenerationBulkWindowAtRouteBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		route string
@@ -1047,18 +1088,21 @@ func TestTheStartupPublisherBuildsInsideOneGenerationBulkWindow(t *testing.T) {
 			route, reason := claimedRoute(t, logs)
 			require.Equalf(t, tc.route, route, "route reason = %q", reason)
 			require.Equal(t, 1, hooks, "the production pre-publication hook ran %d times", hooks)
-			require.Truef(t, windowHeld,
-				"no generation bulk window was open at the pre-publication boundary, so the %s route's "+
-					"payload write was not bracketed", tc.name)
-			require.Equal(t, result.Adoption.GenerationID, windowGeneration,
-				"the window was opened on a generation other than the one being built")
-
 			// Closed on the way out, by the build itself and not by anybody
 			// else: nothing in the process will adopt a leaked generation
 			// window, so a build that returns still holding one strands the
 			// store's writer behind an unbounded log.
 			generation, stillHeld := store.InGenerationBulkLoad()
 			require.Falsef(t, stillHeld, "the build returned still holding the window on generation %d", generation)
+
+			if tc.route == "copy_generation_zero" {
+				require.False(t, windowHeld, "copy retained its checkpoint lease past the atomic transaction")
+				require.False(t, shapeHeld, "copy left a pinned bulk writer for post-copy writes")
+				return
+			}
+			require.True(t, windowHeld, "reparse closed its bulk window before the pre-publication boundary")
+			require.Equal(t, result.Adoption.GenerationID, windowGeneration,
+				"the window was opened on a generation other than the one being built")
 
 			// The write audit proper: the shape is read back off the pinned
 			// writer connection, so this is what the payload was actually
