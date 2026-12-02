@@ -160,7 +160,7 @@ type durableAnalysisReadBindingProbe struct {
 
 func (r *durableAnalysisReadBindingProbe) BindReadContext(ctx context.Context) graph.Reader {
 	r.contexts = append(r.contexts, ctx)
-	return r.Store.WithReadContext(ctx)
+	return r.WithReadContext(ctx)
 }
 
 func TestPopulateAnalysisBindsColdSelectedProjectionToBackgroundPool(t *testing.T) {

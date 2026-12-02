@@ -60,7 +60,7 @@ type deadCodeReadBindingProbe struct {
 
 func (r *deadCodeReadBindingProbe) BindReadContext(ctx context.Context) graph.Reader {
 	*r.background = append(*r.background, graph.BackgroundReadPoolRequested(ctx))
-	return r.Store.WithReadContext(ctx)
+	return r.WithReadContext(ctx)
 }
 
 func TestAnalyzeDeadCodeBindsSelectedReaderToBackgroundPool(t *testing.T) {
