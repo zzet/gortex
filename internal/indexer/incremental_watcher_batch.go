@@ -981,6 +981,7 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 			start = time.Now()
 		}
 		if pointBatch != nil {
+			stamps.bindWriterGraph(idx.graph)
 			// The fixed frontier never credits a later write admitted while the
 			// batch is running. Drop already superseded entries before reading.
 			current := paths[:0]

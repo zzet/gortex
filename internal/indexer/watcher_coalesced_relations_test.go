@@ -105,27 +105,92 @@ func TestQueuedToolEditsCoalesceWithTheirOwnReceipts(t *testing.T) {
 		assertQueuedToolEditsCoalesce(t, root, idx, watcher, watcher.EnqueueToolMutation)
 	})
 	t.Run("daemon-owned", func(t *testing.T) {
-		root := t.TempDir()
-		writeTestFile(t, filepath.Join(root, "leader.go"), "package main\nfunc Target() {}\n")
-		store := openTestSqlite(t)
-		idx := newTestIndexer(store)
-		t.Cleanup(idx.Close)
-		idx.SetRepoPrefix("repo")
-		_, err := idx.Index(root)
-		require.NoError(t, err)
-		mi := &MultiIndexer{graph: store, repos: map[string]*RepoMetadata{"repo": {RepoPrefix: "repo", RootPath: root, FileMtimes: idx.FileMtimes()}}, indexers: map[string]*Indexer{"repo": idx}, logger: zap.NewNop()}
-		idx.repositoryMutationOwner = mi
-		multi, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {}}, zap.NewNop())
-		require.NoError(t, err)
-		watcher := multi.watchers["repo"]
-		require.NotNil(t, watcher)
-		watcher.degradedNoFsnotify = true
-		multi.started["repo"] = true
-		assertQueuedToolEditsCoalesce(t, root, idx, watcher, multi.EnqueueToolMutation)
+		root, idx, multi := queuedToolEditsDaemonFixture(t)
+		assertQueuedToolEditsCoalesce(t, root, idx, multi.watchers["repo"], multi.EnqueueToolMutation)
 	})
 }
 
-func assertQueuedToolEditsCoalesce(t *testing.T, root string, idx *Indexer, watcher *Watcher, enqueue func(context.Context, string) (*MutationTicket, error)) {
+func queuedToolEditsDaemonFixture(t *testing.T) (string, *Indexer, *MultiWatcher) {
+	t.Helper()
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "leader.go"), "package main\nfunc Target() {}\n")
+	store := openTestSqlite(t)
+	idx := newTestIndexer(store)
+	t.Cleanup(idx.Close)
+	idx.SetRepoPrefix("repo")
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	mi := &MultiIndexer{graph: store, repos: map[string]*RepoMetadata{"repo": {RepoPrefix: "repo", RootPath: root, FileMtimes: idx.FileMtimes()}}, indexers: map[string]*Indexer{"repo": idx}, logger: zap.NewNop()}
+	idx.repositoryMutationOwner = mi
+	multi, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {}}, zap.NewNop())
+	require.NoError(t, err)
+	watcher := multi.watchers["repo"]
+	require.NotNil(t, watcher)
+	watcher.degradedNoFsnotify = true
+	multi.started["repo"] = true
+	return root, idx, multi
+}
+
+func TestQueuedToolEditsAttributeSharedSQLiteWrites(t *testing.T) {
+	t.Run("standalone", func(t *testing.T) {
+		root, idx, watcher := writerWriteFixture(t, openTestSqlite(t), map[string]string{
+			"leader.go": "package main\nfunc Target() {}\n",
+		})
+		leader, first, second := assertQueuedToolEditsCoalesce(t, root, idx, watcher, watcher.EnqueueToolMutation)
+		assertSharedToolWriterAttribution(t, leader, first, second)
+	})
+	t.Run("daemon-owned", func(t *testing.T) {
+		root, idx, multi := queuedToolEditsDaemonFixture(t)
+		leader, first, second := assertQueuedToolEditsCoalesce(t, root, idx, multi.watchers["repo"], multi.EnqueueToolMutation)
+		assertSharedToolWriterAttribution(t, leader, first, second)
+	})
+}
+
+func assertSharedToolWriterAttribution(t *testing.T, leader, first, second *MutationTicket) {
+	t.Helper()
+	var leaderSnapshot PublicationPhaseSnapshot
+	require.Eventually(t, func() bool {
+		leaderSnapshot = leader.PublicationRecord.Snapshot()
+		return leaderSnapshot.attemptWindow != nil
+	}, 5*time.Second, time.Millisecond, "the leader freezes its physical window after its receipt can finish")
+	require.Nil(t, leaderSnapshot.SharedSetExecution())
+	leaderAccounting := leaderSnapshot.attemptWindow.projectAccounting()
+	require.Equal(t, leader.Generation, leaderAccounting.AttemptTicket)
+	leaderWriter := leaderAccounting.WriterWrite
+	if leaderWriter.State == "unavailable" && leaderWriter.Reason != nil && *leaderWriter.Reason == "vfs_write_hooks_unavailable" {
+		t.Skip("SQLite VFS write hooks are not installed in this process")
+	}
+
+	firstSnapshot := first.PublicationRecord.Snapshot()
+	secondSnapshot := second.PublicationRecord.Snapshot()
+	firstShared, secondShared := firstSnapshot.SharedSetExecution(), secondSnapshot.SharedSetExecution()
+	require.NotNil(t, firstShared)
+	require.NotNil(t, secondShared)
+	require.True(t, firstShared.NonadditiveAcrossMembers)
+	require.True(t, secondShared.NonadditiveAcrossMembers)
+	require.Equal(t, firstShared.Accounting.WriterWrite, secondShared.Accounting.WriterWrite)
+	firstWriter := firstSnapshot.sharedSetExecution.window.accounting.writer.total
+	secondWriter := secondSnapshot.sharedSetExecution.window.accounting.writer.total
+	require.Equal(t, firstWriter, secondWriter, "both members project the same frozen writer evidence")
+	for _, writer := range []struct {
+		name     string
+		evidence EditWriterWrite
+	}{
+		{"leader", leaderWriter},
+		{"shared executor", firstShared.Accounting.WriterWrite},
+	} {
+		require.Equal(t, "measured", writer.evidence.State, "%s writer evidence: %+v", writer.name, writer.evidence)
+		require.Nil(t, writer.evidence.Reason, writer.name)
+		require.NotNil(t, writer.evidence.Holds, writer.name)
+		require.Positive(t, *writer.evidence.Holds, writer.name)
+		require.NotNil(t, writer.evidence.XWriteBytes, writer.name)
+		require.Positive(t, *writer.evidence.XWriteBytes, writer.name)
+	}
+	lastLeaderHold := leaderSnapshot.attemptWindow.accounting.writer.total.LastHoldEnd
+	require.False(t, firstWriter.FirstHoldStart.Before(lastLeaderHold), "the shared writer's holds belong to the subsequent batch")
+}
+
+func assertQueuedToolEditsCoalesce(t *testing.T, root string, idx *Indexer, watcher *Watcher, enqueue func(context.Context, string) (*MutationTicket, error)) (*MutationTicket, *MutationTicket, *MutationTicket) {
 	t.Helper()
 	recorder := NewPublicationPhaseRecorder(8, 1)
 	defer runtime.KeepAlive(recorder)
@@ -217,6 +282,7 @@ func assertQueuedToolEditsCoalesce(t *testing.T, root string, idx *Indexer, watc
 	require.Len(t, watcher.History(), 3)
 	require.Len(t, frontiers, 2, "queued tool paths should share one resolver pass")
 	require.ElementsMatch(t, []string{idx.prefixPath("a.go"), idx.prefixPath("b.go")}, frontiers[1])
+	return leader, b, a2
 }
 
 func TestReadyToolPointBatchesAreBoundedAndDrainInGenerationOrder(t *testing.T) {
