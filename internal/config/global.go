@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -180,17 +181,20 @@ func findRepoByPrefix(entries []RepoEntry, prefix string) *RepoEntry {
 	return nil
 }
 
+// cloneRepoEntries deep-copies entries. Every copied slice is clipped to its
+// length, so an append on a copy can never write into storage another copy
+// (or a published view) still reads.
 func cloneRepoEntries(in []RepoEntry) []RepoEntry {
 	if in == nil {
 		return nil
 	}
 	out := make([]RepoEntry, len(in))
 	for i, entry := range in {
-		entry.Exclude = append([]string(nil), entry.Exclude...)
+		entry.Exclude = slices.Clip(slices.Clone(entry.Exclude))
 		if entry.CrossWorkspaceDeps != nil {
 			deps := make([]CrossWorkspaceDep, len(entry.CrossWorkspaceDeps))
 			for j, dep := range entry.CrossWorkspaceDeps {
-				dep.Modules = append([]string(nil), dep.Modules...)
+				dep.Modules = slices.Clip(slices.Clone(dep.Modules))
 				deps[j] = dep
 			}
 			entry.CrossWorkspaceDeps = deps
@@ -214,6 +218,7 @@ func (gc *GlobalConfig) buildRepoViewLocked() *repoView {
 			v.projectNames = append(v.projectNames, name)
 		}
 		sort.Strings(v.projectNames)
+		v.projectNames = slices.Clip(v.projectNames)
 	}
 	return v
 }
@@ -639,12 +644,13 @@ func (gc *GlobalConfig) ReposSnapshot() []RepoEntry {
 	return append([]RepoEntry(nil), gc.repoView().repos...)
 }
 
-// ReplaceRepos replaces the top-level repository list in memory and publishes
-// it. Persisting it is the caller's Save.
+// ReplaceRepos replaces the top-level repository list in memory with a deep
+// copy of repos and publishes it; the caller keeps ownership of its slice.
+// Persisting it is the caller's Save.
 func (gc *GlobalConfig) ReplaceRepos(repos []RepoEntry) {
 	globalConfigMu.Lock()
 	defer globalConfigMu.Unlock()
-	gc.Repos = repos
+	gc.Repos = cloneRepoEntries(repos)
 	gc.repoRevision++
 	gc.publishRepoViewLocked()
 }
