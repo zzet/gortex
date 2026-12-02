@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -62,7 +64,7 @@ func TestDaemonStartRefreshesManagedProfilesOnceAndPreservesConflicts(t *testing
 	t.Setenv(profiles.ActiveEnv, "full")
 	core, logs := observer.New(zap.DebugLevel)
 	logger := zap.New(core)
-	refreshInstructionProfilesOnStart(dir, canonicalVersion(), logger)
+	refreshInstructionProfilesOnStart(dir, canonicalVersion(), logger, true)
 	if got := readInstructionStampVersion(t, dir); got != canonicalVersion() {
 		t.Fatalf("daemon did not stamp its actual version: %q", got)
 	}
@@ -75,7 +77,7 @@ func TestDaemonStartRefreshesManagedProfilesOnceAndPreservesConflicts(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	refreshInstructionProfilesOnStart(dir, canonicalVersion(), logger)
+	refreshInstructionProfilesOnStart(dir, canonicalVersion(), logger, true)
 	stampAfter, err := os.ReadFile(filepath.Join(dir, profiles.GenerationStampFileName))
 	if err != nil || string(stampBefore) != string(stampAfter) {
 		t.Fatal("second start changed generator metadata")
@@ -91,7 +93,7 @@ func TestDaemonStartRefreshesManagedProfilesOnceAndPreservesConflicts(t *testing
 	if err := os.WriteFile(filepath.Join(dir, "core.md"), []byte(custom), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	refreshInstructionProfilesOnStart(dir, "v-next", logger)
+	refreshInstructionProfilesOnStart(dir, "v-next", logger, true)
 	data, err := os.ReadFile(filepath.Join(dir, "core.md"))
 	if err != nil || string(data) != custom {
 		t.Fatal("startup overwrote user content")
@@ -154,7 +156,7 @@ func TestInstructionsRefreshLegacyCodexInlineRules(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{name: "daemon_start", run: func(t *testing.T) {
-			refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), zap.NewNop())
+			refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), zap.NewNop(), true)
 		}},
 		{name: "instructions_regen", run: func(t *testing.T) {
 			cmd, _, _ := captureCmd()
@@ -250,7 +252,9 @@ func TestCodexInlineRefreshRespectsAutomaticOptOut(t *testing.T) {
 	old := fencedCodexProfile(readLegacyInstructionProfile(t, "core"))
 	require.NoError(t, os.WriteFile(path, []byte(old), 0o600))
 
-	refreshInstructionProfilesOnStart(dir, canonicalVersion(), zap.NewNop())
+	gc, err := config.LoadGlobal()
+	require.NoError(t, err)
+	refreshInstructionProfilesOnStart(dir, canonicalVersion(), zap.NewNop(), gc.Agents.AutoRefreshEnabled())
 	require.Equal(t, canonicalVersion(), readInstructionStampVersion(t, dir))
 	body, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -263,6 +267,87 @@ func TestCodexInlineRefreshRespectsAutomaticOptOut(t *testing.T) {
 	profile, ok := profiles.ByName("core")
 	require.True(t, ok)
 	require.Equal(t, fencedCodexProfile(profile.Body()), string(current))
+}
+
+func TestCodexInlineRefreshSerializesWithAgentFileWriters(t *testing.T) {
+	for _, trigger := range []struct {
+		name string
+		run  func(*cobra.Command) error
+	}{
+		{name: "startup"},
+		{name: "switch", run: func(cmd *cobra.Command) error {
+			return runInstructionsSwitch(cmd, []string{"full"})
+		}},
+		{name: "regen", run: func(cmd *cobra.Command) error {
+			return runInstructionsRegen(cmd, nil)
+		}},
+	} {
+		t.Run(trigger.name, func(t *testing.T) {
+			home, _ := sandboxInstructionsEnv(t)
+			t.Setenv("CODEX_HOME", "")
+			dir := profiles.DefaultDir()
+			_, err := profiles.Switch(dir, "core", "old-install")
+			require.NoError(t, err)
+			statePath := filepath.Join(dir, "active.json")
+			oldState, err := os.ReadFile(statePath)
+			require.NoError(t, err)
+
+			path := codex.GlobalInstructionsPath(home)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			legacy := fencedCodexProfile(readLegacyInstructionProfile(t, "core"))
+			require.NoError(t, os.WriteFile(path, []byte(legacy), 0o600))
+
+			unlock, locked := lockAgentFiles(agentRefreshManifestPath(), false)
+			require.True(t, locked, "the fixture must hold the real agent-files writer lock")
+			var release sync.Once
+			t.Cleanup(func() { release.Do(unlock) })
+
+			cmd, _, _ := captureCmd()
+			if trigger.run == nil {
+				refreshInstructionProfilesOnStart(dir, canonicalVersion(), zap.NewNop(), true)
+				require.Equal(t, canonicalVersion(), readInstructionStampVersion(t, dir))
+			} else {
+				if err := trigger.run(cmd); err == nil || !strings.Contains(err.Error(), "busy") {
+					t.Errorf("explicit command passed the occupied writer lock: %v", err)
+				}
+				if got := readInstructionStampVersion(t, dir); got != "old-install" {
+					t.Errorf("explicit command changed profile files while the writer lock was occupied: %s", got)
+				}
+			}
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+			if string(body) != legacy {
+				t.Error("the occupied writer lock did not protect the inline instructions")
+			}
+			state, err := os.ReadFile(statePath)
+			require.NoError(t, err)
+			if string(state) != string(oldState) {
+				t.Error("the occupied writer lock allowed a partial profile selection change")
+			}
+
+			release.Do(unlock)
+			cmd, _, _ = captureCmd()
+			wantedProfile := "core"
+			if trigger.run != nil {
+				require.NoError(t, trigger.run(cmd))
+				if trigger.name == "switch" {
+					wantedProfile = "full"
+				}
+			} else {
+				refreshInstructionProfilesOnStart(dir, canonicalVersion(), zap.NewNop(), true)
+			}
+			require.Equal(t, wantedProfile, profiles.ActiveName(dir))
+			current, err := os.ReadFile(path)
+			require.NoError(t, err)
+			profile, ok := profiles.ByName(wantedProfile)
+			require.True(t, ok)
+			wantedBody := fencedCodexProfile(profile.Body())
+			if trigger.name == "switch" {
+				wantedBody += "\n" // The existing explicit writer adds the closing newline.
+			}
+			require.Equal(t, wantedBody, string(current))
+		})
+	}
 }
 
 func TestInstructionsRegenPreservesUnprovenCodexRules(t *testing.T) {
