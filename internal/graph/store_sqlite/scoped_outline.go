@@ -162,7 +162,7 @@ func (s *Store) ScopedOutlineCounts(scope graph.NodeScope) (graph.OutlineCounts,
 
 func (s *Store) ScopedOutlineCountsFiltered(scope graph.NodeScope, filter graph.OutlineEdgeFilter) (graph.OutlineCounts, error) {
 	ctx := s.readContext()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.readPool().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.OutlineCounts{}, err
 	}
