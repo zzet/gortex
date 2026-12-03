@@ -326,10 +326,11 @@ func (c *CheckoutCoordinator) selectDirtyParentDetail(
 	for i := len(chain) - 1; i >= 0; i-- {
 		oldestFirst = append(oldestFirst, chain[i].GenerationID)
 	}
-	parentManifest, reason := loadDirtyChainManifest(ctx, c.store, oldestFirst)
+	parentManifest, reason := resolveDirtyChainManifest(ctx, c.store, oldestFirst)
 	if reason != "" {
 		return fallback(reason)
 	}
+	parentManifest.fingerprint = top.LowerViewFingerprint
 	policy := c.builder.dirtyManifestPolicyDigest(StampDirtyLayerIdentity(current, sample))
 	if parentManifest.policy != policy {
 		return fallback(dirtyChainFallbackPolicyChanged)
@@ -519,6 +520,19 @@ func (c *CheckoutCoordinator) dirtyChainMembers(ctx context.Context, top int64) 
 // closure, and with the resolveChainLinks codes (parent_manifest_missing,
 // policy_changed) when the manifests cannot be folded.
 func loadDirtyChainManifest(ctx context.Context, store *store_sqlite.Store, oldestFirst []int64) (resolvedManifest, string) {
+	manifest, reason := resolveDirtyChainManifest(ctx, store, oldestFirst)
+	if reason != "" {
+		return resolvedManifest{}, reason
+	}
+	top, found, err := store.Catalog().GetViewGeneration(ctx, oldestFirst[len(oldestFirst)-1])
+	if err != nil || !found {
+		return resolvedManifest{}, dirtyChainFallbackParentManifestMissing
+	}
+	manifest.fingerprint = top.LowerViewFingerprint
+	return manifest, ""
+}
+
+func resolveDirtyChainManifest(ctx context.Context, store *store_sqlite.Store, oldestFirst []int64) (resolvedManifest, string) {
 	if store == nil || len(oldestFirst) == 0 {
 		return resolvedManifest{}, dirtyChainFallbackParentManifestMissing
 	}
@@ -534,16 +548,7 @@ func loadDirtyChainManifest(ctx context.Context, store *store_sqlite.Store, olde
 		}
 		links = append(links, chainManifestLink{Meta: meta, Entries: entries, OK: found})
 	}
-	manifest, reason := resolveChainLinks(links...)
-	if reason != "" {
-		return resolvedManifest{}, reason
-	}
-	top, found, err := store.Catalog().GetViewGeneration(ctx, oldestFirst[len(oldestFirst)-1])
-	if err != nil || !found {
-		return resolvedManifest{}, dirtyChainFallbackParentManifestMissing
-	}
-	manifest.fingerprint = top.LowerViewFingerprint
-	return manifest, ""
+	return resolveChainLinks(links...)
 }
 
 // truncatedClosureProducers reports whether a generation declared its

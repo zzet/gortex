@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -16,10 +17,8 @@ import (
 // tree built direct never completed: every yield and every write to it
 // restarted a minutes-long build from zero.
 func TestLargeWorkingTreeIsImportedFileByFileAndReachesTheWorkingTree(t *testing.T) {
-	old := importInteractivePaths
-	importInteractivePaths = 8
-	t.Cleanup(func() { importInteractivePaths = old })
-	f := newCoordinatorFixtureWithTree(t, retentionTree())
+	tree := retentionTree()
+	f := newCoordinatorFixtureWithTree(t, tree)
 	c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
 	if out := coordinatorReconcile(t, c); out.DirtyGenerationID == 0 {
 		t.Fatalf("initial reconcile: %+v", out)
@@ -29,9 +28,16 @@ func TestLargeWorkingTreeIsImportedFileByFileAndReachesTheWorkingTree(t *testing
 			accumulatedDirtyWriteUnit(t, f.worktree, layout, i, true, false)
 		}
 	}
-	const dirty = 2 * retentionUnits // 40 paths, one per cycle
+	// Manifests import first. Leave one pending across the first fold.
+	const manifests = maxDirtyChainDepth + 1
+	builderWriteFile(t, f.worktree, "go.mod", tree["go.mod"]+"\nrequire example.org/lib v1.0.0\n")
+	for i := 0; i < manifests-1; i++ {
+		builderWriteFile(t, f.worktree, fmt.Sprintf("tsconfig.%d.json", i), "{}\n")
+	}
+	const dirty = 2*retentionUnits + manifests
 	var last CheckoutCycle
 	folds := 0
+	foldedWithPendingManifest := false
 	for cycle := 0; cycle < 2*dirty; cycle++ {
 		out := coordinatorReconcile(t, c)
 		if !out.DirtyBuilt {
@@ -45,6 +51,9 @@ func TestLargeWorkingTreeIsImportedFileByFileAndReachesTheWorkingTree(t *testing
 		}
 		if out.ImportFolded {
 			folds++
+			if dirty-out.DirtyBatchRemaining < manifests {
+				foldedWithPendingManifest = true
+			}
 		}
 		if out.DirtyBatchRemaining > 0 {
 			row, _, err := f.catalog.GetViewGeneration(context.Background(), out.DirtyGenerationID)
@@ -66,6 +75,9 @@ func TestLargeWorkingTreeIsImportedFileByFileAndReachesTheWorkingTree(t *testing
 	}
 	if last.DirtyBatchRemaining != 0 {
 		t.Fatalf("the import did not reach the working tree: %+v", last)
+	}
+	if !foldedWithPendingManifest {
+		t.Fatal("the import never folded with a dependency manifest pending")
 	}
 	if folds < 2 {
 		t.Fatalf("the import folded its chain %d times, want a fold over a folded chain too", folds)
