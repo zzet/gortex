@@ -15,6 +15,7 @@ func TestContractLinkedInputCaptureReopensCurrentCheckoutAncestry(t *testing.T) 
 	f := newRouteConstantFixture(t)
 	files := map[string]string{"routes.go": jobRoutes, "consts.go": "package fixture\nconst RoutePath = \"/linked\"\n", "helper.go": jobHelper}
 	w := newContractLinkedWorktree(t, f, files, "consts.go")
+	clean := w.publishCleanDirty(t, w.commit)
 	capture := NewContractLinkedInputCapture(f.options.Materializer)
 	actor := NewContractActor(contractLinkedCheckout, []string{"fixture"})
 	before := f.options.Materializer.Leases.Held()
@@ -23,9 +24,10 @@ func TestContractLinkedInputCaptureReopensCurrentCheckoutAncestry(t *testing.T) 
 	require.True(t, contractLinkedInputsMatch(actor, "fixture", first))
 	require.Equal(t, contractLinkedCheckout, first.State.CheckoutID)
 	require.True(t, f.options.Materializer.Leases.InUse(w.commit))
+	require.True(t, f.options.Materializer.Leases.InUse(clean))
 	source.Release()
 	require.Equal(t, before, f.options.Materializer.Leases.Held(), "the original materialized view closed before returning its independent source")
-	view := w.view(t)
+	view := w.generationView(t, w.commit)
 	writeFile(t, filepath.Join(w.root, "consts.go"), "package fixture\nconst RoutePath = \"/moved\"\n")
 	dirty := w.build(t, DirtyLayerGenerationKind, w.commit, view, "consts.go")
 	view.Close()
@@ -152,6 +154,7 @@ func TestContractLinkedInputCaptureKeepsCompanionPositiveAbsence(t *testing.T) {
 	f := newRouteConstantFixture(t)
 	files := map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}
 	w := newContractLinkedWorktree(t, f, files, "helper.go")
+	w.publishCleanDirty(t, w.commit)
 	state := graph.ContractInputState{RepoPrefix: "companion", InputVersion: "v", InputFingerprint: "f", Accepted: true}
 	require.NoError(t, f.store.BeginContractInputMutationContext(t.Context(), nil, state, nil))
 	method := &graph.Node{ID: "companion/Service.java::bean", Name: "bean", Kind: graph.KindMethod, Language: "java", RepoPrefix: "companion", FilePath: "companion/Service.java", StartLine: 7, Meta: map[string]any{"signature": "Bean bean()", "spring_config_keys": []string{"service.url"}}}
@@ -232,13 +235,14 @@ func TestContractLinkedInputCaptureKeepsCompanionPositiveAbsence(t *testing.T) {
 func TestContractLinkedInputCaptureFailureClosesPartialMaterialization(t *testing.T) {
 	f := newRouteConstantFixture(t)
 	files := map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}
-	newContractLinkedWorktree(t, f, files, "helper.go")
+	w := newContractLinkedWorktree(t, f, files, "helper.go")
+	w.publishCleanDirty(t, w.commit)
 	capture := NewContractLinkedInputCapture(f.options.Materializer)
 	before := f.options.Materializer.Leases.Held()
 	// fixture sorts before missing: selected input capture succeeds before the
 	// companion has no certified baseline and refuses the partial capture.
 	_, source, err := capture(t.Context(), NewContractActor(contractLinkedCheckout, []string{"fixture", "missing"}), "fixture")
-	require.Error(t, err)
+	require.ErrorContains(t, err, "selected companion contract baseline is not yet certified")
 	require.Nil(t, source)
 	require.Equal(t, before, f.options.Materializer.Leases.Held())
 	ctx, cancel := context.WithCancel(t.Context())
