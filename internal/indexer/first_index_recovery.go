@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -223,6 +224,11 @@ func (idx *Indexer) publishColdCompletion(ctx context.Context) error {
 		return err
 	}
 	idx.coldCompletionPending.Store(false)
+	// Record this attempt while its publication lane is still held. A later
+	// mutation may change pending again before the batch caller resumes.
+	if outcome, ok := ctx.Value(coldIndexCompletionKey{}).(*ColdIndexCompletion); ok {
+		outcome.Completed = true
+	}
 	return nil
 }
 
@@ -388,6 +394,23 @@ func (mi *MultiIndexer) PendingColdIndexes() []string {
 // resolve, deferred contracts/enrichment, global derivation and backfill.
 // ResetBatch alone cannot satisfy the derived-stage attestation.
 func (mi *MultiIndexer) CompleteColdIndexes(ctx context.Context) error {
+	_, err := mi.CompleteColdIndexesWithResults(ctx)
+	return err
+}
+
+type coldIndexCompletionKey struct{}
+
+// ColdIndexCompletion records one repository's final publication attempt.
+// A nil error alone is not a publication receipt: callers must check Completed.
+type ColdIndexCompletion struct {
+	RepoPrefix string
+	Completed  bool
+	Err        error
+}
+
+// CompleteColdIndexesWithResults preserves committed outcomes across local
+// failures. Cancellation of the caller stops the batch; a local error does not.
+func (mi *MultiIndexer) CompleteColdIndexesWithResults(ctx context.Context) ([]ColdIndexCompletion, error) {
 	mi.mu.RLock()
 	pending := make([]*Indexer, 0)
 	for _, idx := range mi.indexers {
@@ -397,8 +420,15 @@ func (mi *MultiIndexer) CompleteColdIndexes(ctx context.Context) error {
 	}
 	mi.mu.RUnlock()
 	sort.Slice(pending, func(i, j int) bool { return pending[i].repoPrefix < pending[j].repoPrefix })
+	var outcomes []ColdIndexCompletion
+	var failures []error
 	for _, idx := range pending {
-		if err := mi.coordinateRepositoryTopologyMutation(ctx, idx, func() error {
+		if err := ctx.Err(); err != nil {
+			return outcomes, errors.Join(append(failures, err)...)
+		}
+		outcome := ColdIndexCompletion{RepoPrefix: idx.repoPrefix}
+		attemptCtx := context.WithValue(ctx, coldIndexCompletionKey{}, &outcome)
+		err := mi.coordinateRepositoryTopologyMutation(attemptCtx, idx, func() error {
 			if idx.deferResolve.Load() || idx.deferGlobalPasses.Load() || !idx.coldCompletionDerived.Load() {
 				return fmt.Errorf("cold completion: batch derivations incomplete for %s", idx.repoPrefix)
 			}
@@ -418,11 +448,18 @@ func (mi *MultiIndexer) CompleteColdIndexes(ctx context.Context) error {
 			finish := mi.beginRepositoryTopologyMutation(ctx)
 			defer finish(true)
 			return idx.finishColdCompletionGraph(ctx)
-		}); err != nil {
-			return err
+		})
+		if err != nil {
+			err = fmt.Errorf("cold completion for %s: %w", idx.repoPrefix, err)
+			failures = append(failures, err)
 		}
+		outcome.Err = err
+		outcomes = append(outcomes, outcome)
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		failures = append(failures, err)
+	}
+	return outcomes, errors.Join(failures...)
 }
 
 func (idx *Indexer) prepareRecoveredDeferredInputs(ctx context.Context) error {
