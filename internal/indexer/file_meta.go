@@ -240,6 +240,7 @@ type reparsePendingEnrichmentBatch struct {
 	publication        *PublicationStamps // optional local canonical attempt; never a live record
 	readRepair         *ReadRepairObservation
 	relationsRead      *relationsReadFrontier
+	pointChanges       map[string]pointFileDelta
 	pointRebindRefused bool
 	requestedScopeRels map[string]bool
 	requestedFullRoot  bool
