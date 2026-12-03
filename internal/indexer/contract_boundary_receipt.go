@@ -144,15 +144,16 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 	}
 
 	groups := make(map[graph.ContractWorkGroup]struct{})
-	handlers := make(map[string]struct{})
+	handlerIDs := make(map[string]struct{})
+	handlerNames := make(map[string]struct{})
 	for _, record := range records {
 		groups[graph.ContractWorkGroup{WorkspaceID: record.EffectiveWorkspace(), ProjectID: record.EffectiveProject(), ContractID: record.ID}] = struct{}{}
 		for _, key := range contracts.MatchDependencyKeys(record) {
 			local.lookups[key] = struct{}{}
 			receipt.MatcherInputs[key] = fingerprints.Full
 		}
-		if record.Role == contracts.RoleProvider {
-			handlers[record.SymbolID] = struct{}{}
+		if record.Role == contracts.RoleProvider && record.SymbolID != "" {
+			handlerIDs[record.SymbolID] = struct{}{}
 		}
 		for _, key := range []string{"handler_ident", "handler_trail", "handler_class", "request_type", "response_type"} {
 			if name, ok := record.Meta[key].(string); ok && name != "" {
@@ -163,7 +164,7 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 				local.noteLookup(kind, name)
 				if key == "handler_ident" || key == "handler_trail" {
 					for _, alias := range contractBoundaryNameAliases(name) {
-						handlers[alias] = struct{}{}
+						handlerNames[alias] = struct{}{}
 					}
 				}
 			}
@@ -188,13 +189,15 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 		if node == nil {
 			continue
 		}
-		_, byID := handlers[node.ID]
-		_, byName := handlers[node.Name]
+		_, byID := handlerIDs[node.ID]
+		_, byName := handlerNames[node.Name]
 		// Provider SymbolID is the extractor's source attribution, which can
-		// name a route constant. Go body facts belong only to callables; constant
-		// dependencies are captured separately in ProducedInputs below.
-		callable := language != "go" || node.Kind == graph.KindFunction || node.Kind == graph.KindMethod
-		if (byID || byName) && callable {
+		// name a route constant or a non-Go block. Go body facts and by-name
+		// handler lookups belong only to callables; constant dependencies are
+		// captured separately in ProducedInputs below.
+		callable := node.Kind == graph.KindFunction || node.Kind == graph.KindMethod
+		explicitHandler := byID && (language != "go" || callable)
+		if explicitHandler || (byName && callable) {
 			if node.StartLine <= 0 || node.EndLine < node.StartLine || node.EndLine > len(lines) {
 				return contractBoundaryReceipt{}, fmt.Errorf("contract boundary receipt: missing accepted handler span %s", node.ID)
 			}
