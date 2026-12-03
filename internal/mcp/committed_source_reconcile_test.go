@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
 
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -59,6 +62,7 @@ func TestCommittedSourceReconcileReceiptKeepsItsOwnerAndVerdict(t *testing.T) {
 			srv.resolveReindexedPathReceipts(path, map[string]struct{}{receipt.id: {}})
 			require.False(t, receipt.outcome(true).Reindexed)
 			require.Equal(t, tc.reason, srv.mutationStatusPayload(commit)["reason"])
+			require.Empty(t, srv.pendingSourcePaths("", ""), "terminal stale history must not keep an exact source version pending")
 		})
 	}
 }
@@ -68,6 +72,27 @@ func TestCommittedSourceReconcileAdmitsAfterPhysicalCommitCancellation(t *testin
 		analyzeRepoSpec{name: "first", workspace: "ws", body: structuralBody("first")})
 	root := roots["first"]
 	path := filepath.Join(root, "main.go")
+	first := srv.multiIndexer.RepoForFile(path)
+	independent := filepath.Join(root, "independent.go")
+	require.NoError(t, os.WriteFile(independent, []byte(structuralBody("independent")), 0o644))
+	_, err := srv.multiIndexer.IncrementalReindexRepo(first, []string{independent})
+	require.NoError(t, err)
+	watcher, err := indexer.NewMultiWatcher(srv.multiIndexer,
+		map[string]config.WatchConfig{first: {Enabled: true}}, zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	srv.SetWatcher(watcher)
+	live, configured := watcher.WatchedRepos()
+	require.Zero(t, live)
+	require.Equal(t, 1, configured)
+	srv.PublishReadiness("ready", true, nil)
+	const session = "committed-reconcile-read"
+	require.NoError(t, srv.ConnectSession(session, func([]byte) error { return nil }))
+	t.Cleanup(func() { srv.DisconnectSession(session) })
+	readCtx := srv.WithClientSession(WithClientConnection(WithSessionCWD(WithSessionID(t.Context(), session), root)), session)
+	srv.NoteSessionToolPolicy(session, "all", "defer")
+	initializeOn(t, srv, readCtx, session)
+	srv.MCPServer().HandleMessage(readCtx, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
 	ctx, cancel := context.WithCancel(WithSessionCWD(t.Context(), root))
 	defer cancel()
 	ctx, unlock, err := acquireMutationPath(ctx, path)
@@ -84,7 +109,9 @@ func TestCommittedSourceReconcileAdmitsAfterPhysicalCommitCancellation(t *testin
 		}
 	}()
 
-	body := []byte("package main\nfunc AfterCommitCancellation() {}\n")
+	prior, err := os.ReadFile(path)
+	require.NoError(t, err)
+	body := append(prior, []byte("\nfunc AfterCommitCancellation() {}\n")...)
 	commit, err := srv.commitFileMutation(ctx, "edit_file", "", "", "main.go", path, body, 0o644)
 	require.NoError(t, err)
 	raw, err := os.ReadFile(path)
@@ -99,6 +126,19 @@ func TestCommittedSourceReconcileAdmitsAfterPhysicalCommitCancellation(t *testin
 	require.True(t, outcome.Pending)
 	require.Equal(t, admission.receipt.id, outcome.Receipt)
 	require.Equal(t, mutationGraphPending, srv.mutationStatusPayload(commit)["graph_status"])
+	require.Empty(t, watcher.TierPaths(), "the watcher supplies no pending state for this receipt")
+	pending, err := externalVersionRegisteredCall(srv, readCtx, 2, "get_callers", map[string]any{
+		"id": first + "/main.go::firstHub", "require_fresh": true, "freshness_scope": "relations",
+		"wait_deadline": time.Now().Add(150 * time.Millisecond).Format(time.RFC3339Nano), "format": "json", "max_bytes": 0,
+	})
+	require.NoError(t, err)
+	require.True(t, pending.IsError, "a scoped strict read cannot treat a queued canonical reconcile as fresh")
+	require.Contains(t, resultText(pending), "pending")
+	unrelated, err := externalVersionRegisteredCall(srv, readCtx, 3, "get_callers", map[string]any{
+		"id": first + "/independent.go::independentHub", "require_fresh": true, "freshness_scope": "relations", "format": "json", "max_bytes": 0,
+	})
+	require.NoError(t, err)
+	require.False(t, unrelated.IsError, "an unrelated file must not inherit the waiting reconcile: %s", resultText(unrelated))
 	release()
 	held = false
 	wait, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
@@ -113,4 +153,9 @@ func TestCommittedSourceReconcileAdmitsAfterPhysicalCommitCancellation(t *testin
 	require.Equal(t, mutationGraphFresh, payload["graph_status"])
 	require.Equal(t, true, payload["graph_status_terminal"])
 	require.Equal(t, gitBlobSHA(body), payload["new_sha"])
+	published, err := externalVersionRegisteredCall(srv, readCtx, 4, "get_callers", map[string]any{
+		"id": first + "/main.go::AfterCommitCancellation", "require_fresh": true, "freshness_scope": "relations", "format": "json", "max_bytes": 0,
+	})
+	require.NoError(t, err)
+	require.False(t, published.IsError, "the former pending receipt must not gate a new read: %s", resultText(published))
 }
