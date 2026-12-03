@@ -266,6 +266,16 @@ func facadePublicCapabilitySchema(
 	if len(requiredTop) > 0 {
 		schema["required"] = sortedFacadeSetKeys(requiredTop)
 	}
+	if spec.Facade == "edit" && spec.Operation == "batch" {
+		// Executing a batch takes changes. A status lookup takes a transaction
+		// ID, which callers may also provide when executing an idempotent batch.
+		execute := map[string]any{"type": "object", "properties": map[string]any{"status_only": map[string]any{"const": false}}}
+		status := map[string]any{"type": "object", "required": []string{"transaction_id"}}
+		schema["anyOf"] = []map[string]any{
+			{"type": "object", "required": []string{"changes"}, "properties": map[string]any{"options": execute}},
+			{"type": "object", "required": []string{"options"}, "properties": map[string]any{"options": status}},
+		}
+	}
 	return schema
 }
 
