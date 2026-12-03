@@ -219,6 +219,17 @@ registers Gortex twice, which duplicates them. To avoid that, pass
 the per-repo community skills under ` + "`.claude/skills/generated/`" + `, which the
 plugin does not provide.
 
+## Hook posture
+
+The plugin's hooks run in the default ` + "`deny`" + ` posture. To pick another, set
+` + "`GORTEX_HOOK_MODE`" + ` to ` + "`deny`" + `, ` + "`enrich`" + `, ` + "`consult-unlock`" + ` or ` + "`nudge`" + `
+(the same postures as ` + "`gortex install --hook-mode`" + `), for example in the
+` + "`env`" + ` block of Claude Code's ` + "`settings.json`" + `:
+
+` + "```json\n{ \"env\": { \"GORTEX_HOOK_MODE\": \"enrich\" } }\n```" + `
+
+An unrecognised value is ignored with a warning and the default applies.
+
 ## What this plugin adds
 
 | Surface | What you get |
