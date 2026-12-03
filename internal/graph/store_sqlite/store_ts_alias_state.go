@@ -35,11 +35,26 @@ func (s *Store) TSAliasDigest(repo string) (string, error) {
 func (s *Store) SetTSAliasDigest(repo, digest string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if hook := s.aliasDigestHook.Load(); hook != nil && *hook != nil {
+		if err := (*hook)(repo, digest); err != nil {
+			return err
+		}
+	}
 	_, err := s.execActiveWriteLocked(context.Background(), `INSERT OR REPLACE INTO ts_alias_state (view_gen, repo_prefix, digest) VALUES (?, ?, ?)`, s.viewGen, repo, digest)
 	if err == nil {
 		aliasStateAutocommitWrites.Add(1)
 	}
 	return err
+}
+
+// SetAliasDigestWriteHookForTest installs a hook every standalone
+// SetTSAliasDigest on this store calls under the write gate before writing;
+// a returned error refuses the write, which then changes nothing. Digests
+// written inside another transaction (a folded fence or certificate) do not
+// call it. restore puts the previous hook back.
+func (s *Store) SetAliasDigestWriteHookForTest(hook func(repo, digest string) error) (restore func()) {
+	previous := s.aliasDigestHook.Swap(&hook)
+	return func() { s.aliasDigestHook.Store(previous) }
 }
 
 // TSAliasInputs returns the config inputs recorded beside the digest:

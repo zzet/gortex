@@ -134,6 +134,9 @@ func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictSco
 		return 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
+	if err := s.runEvictWriteHook(clearAliasFence); err != nil {
+		return 0, 0, err
+	}
 
 	ctx := context.Background()
 	// The fence goes first, ahead of the no-candidate early commit below, so a
@@ -725,3 +728,23 @@ UNION ALL SELECT id FROM nodes WHERE id IN (SELECT CAST(value AS TEXT) FROM json
 }
 
 var _ graph.FileIdentityBatchEvicter = (*Store)(nil)
+
+// SetEvictWriteHookForTest installs a hook every predicate eviction on this
+// store calls inside its transaction, under the write gate and before any row
+// (or folded TS alias fence) is written; fenced says whether the eviction
+// carries the fence. A returned error fails the eviction exactly as a failed
+// statement would: the transaction rolls back, so neither the fence nor any
+// delete lands. The hook must not call the store's write methods. restore puts
+// the previous hook back.
+func (s *Store) SetEvictWriteHookForTest(hook func(fenced bool) error) (restore func()) {
+	previous := s.evictWriteHook.Swap(&hook)
+	return func() { s.evictWriteHook.Store(previous) }
+}
+
+func (s *Store) runEvictWriteHook(fenced bool) error {
+	hook := s.evictWriteHook.Load()
+	if hook == nil || *hook == nil {
+		return nil
+	}
+	return (*hook)(fenced)
+}
