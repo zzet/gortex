@@ -1769,7 +1769,16 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	}
 	sort.Strings(withheldPaths)
 	sort.Strings(out.retainedPaths)
+	// Applied last on every route: the withdrawal below evicts every edge that
+	// touches a withheld symbol — the retained files' calls into withheld
+	// context included — and restores the pass's own spelling of them.
+	carry := func() error {
+		return carrySemanticIntoRetained(corpus, carried, out.retainedPaths, baseNodes, baseEdges, baseInEdges, changedPaths)
+	}
 	if len(withheldPaths) == 0 {
+		if err := carry(); err != nil {
+			return contextSeparation{}, err
+		}
 		return out, nil
 	}
 
@@ -1833,6 +1842,9 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	if err := purgeIdentitySidecars(corpus, append(carried.nodeIDsAt(withheld), phantomIDs...)); err != nil {
 		return contextSeparation{}, err
 	}
+	if err := carry(); err != nil {
+		return contextSeparation{}, err
+	}
 	out.withheld = withheld
 	out.withheldPaths = withheldPaths
 	out.nodes = nodes
@@ -1845,6 +1857,66 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		zap.Int("withheld_nodes", nodes),
 		zap.Int("restored_edges", len(restore)))
 	return out, nil
+}
+
+// carrySemanticIntoRetained applies semanticCarryOver to every retained
+// context path the comparison read the layer below for, writing the result
+// into the corpus the generation is built from.
+func carrySemanticIntoRetained(
+	corpus contextCorpus, carried *builderPathPayload, retained []string,
+	baseNodes map[string][]*graph.Node, baseOutEdges, baseInEdges map[string][]*graph.Edge,
+	changed map[string]struct{},
+) error {
+	var replaced, added []*graph.Edge
+	var annotated []*graph.Node
+	for _, graphPath := range retained {
+		below, compared := baseNodes[graphPath]
+		if !compared {
+			continue
+		}
+		r, a, n := carried.semanticCarryOver(graphPath, below, baseOutEdges, baseInEdges, changed)
+		replaced = append(replaced, r...)
+		added = append(added, a...)
+		annotated = append(annotated, n...)
+	}
+	if len(replaced) == 0 && len(added) == 0 && len(annotated) == 0 {
+		return nil
+	}
+	if len(replaced) > 0 {
+		remover, ok := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int })
+		if !ok {
+			return fmt.Errorf("indexer: context corpus %T cannot replace an edge", corpus)
+		}
+		remover.RemoveEdgesExact(replaced)
+	}
+	// A provider annotates a node in place; the generation's own row keeps its
+	// reader-dependent fields (its root) and takes the layer below's metadata.
+	nodes := make([]*graph.Node, 0, len(annotated))
+	byID := make(map[string]*graph.Node, len(annotated))
+	for _, below := range annotated {
+		byID[below.ID] = below
+	}
+	for _, graphPath := range retained {
+		for _, node := range carried.nodesByPath[graphPath] {
+			below := byID[node.ID]
+			if below == nil {
+				continue
+			}
+			row := *node
+			row.Meta = make(map[string]any, len(below.Meta))
+			for key, value := range below.Meta {
+				row.Meta[key] = value
+			}
+			nodes = append(nodes, &row)
+		}
+	}
+	edges := make([]*graph.Edge, 0, len(added))
+	for _, below := range added {
+		row := *below
+		edges = append(edges, &row)
+	}
+	corpus.AddBatch(nodes, edges)
+	return nil
 }
 
 // record folds one separation into the build report and the plan the mask
@@ -2017,6 +2089,118 @@ func (p *builderPathPayload) sourceIDs(paths []string, baseNodes map[string][]*g
 	return ids
 }
 
+// baseEdgesAt is the adjacency the layer below records at one candidate path:
+// every edge recorded there that leaves or enters one of the path's symbols,
+// on either side.
+//
+// Both DIRECTIONS are read, because "recorded at this path" is not the same
+// question as "leaves one of this path's symbols". An incoming value-flow edge
+// — a constant, a variable or a function in another file flowing into a
+// function declared here — is recorded at THIS file with a source that lives
+// in the other one, and reading only the outbound half made every such path
+// compare a full carried set against an empty base set. An edge whose two
+// endpoints both live here appears in both reads, so the inbound half skips
+// what the outbound half already counted.
+func (p *builderPathPayload) baseEdgesAt(
+	graphPath string, baseNodes []*graph.Node,
+	baseOutEdges, baseInEdges map[string][]*graph.Edge,
+) []*graph.Edge {
+	carriedNodes := p.nodesByPath[graphPath]
+	local := make(map[string]struct{}, len(carriedNodes)+len(baseNodes))
+	for _, node := range carriedNodes {
+		local[node.ID] = struct{}{}
+	}
+	for _, node := range baseNodes {
+		if node != nil {
+			local[node.ID] = struct{}{}
+		}
+	}
+	var out []*graph.Edge
+	for id := range local {
+		for _, edge := range baseOutEdges[id] {
+			if edge != nil && edge.FilePath == graphPath {
+				out = append(out, edge)
+			}
+		}
+	}
+	for id := range local {
+		for _, edge := range baseInEdges[id] {
+			if edge == nil || edge.FilePath != graphPath {
+				continue
+			}
+			if _, counted := local[edge.From]; counted {
+				continue // already taken by the outbound half
+			}
+			out = append(out, edge)
+		}
+	}
+	return out
+}
+
+// semanticCarryOver is what a RETAINED context path takes over from the layer
+// below: the work of a semantic provider there that does not touch the change.
+//
+// A retained path keeps its claim because its re-derivation disagrees with
+// below — typically because it uses a symbol the change reshaped. Its payload
+// is then the pass's AST-tier re-derivation alone, and before this every
+// provider edge recorded at the path was hidden behind it: the file's calls to
+// everything else lost their compiler-grade answer because one call reached
+// into the change. Its bytes did not change, so what a provider said there
+// about relations wholly outside the change still holds.
+//
+// For each such base edge the carried AST spelling of the same relation (see
+// builderEdgeEquivalentBelow) is replaced by it, and one the pass did not
+// derive at all is added. Neither endpoint lies in a changed or deleted path
+// (builderSemanticEdgeBelow), so both are identities whose files the change
+// left alone. Provider annotations on the path's nodes are copied the same
+// way, onto a node that is otherwise the same row.
+func (p *builderPathPayload) semanticCarryOver(
+	graphPath string, baseNodes []*graph.Node,
+	baseOutEdges, baseInEdges map[string][]*graph.Edge,
+	changed map[string]struct{},
+) (replaced, added []*graph.Edge, annotated []*graph.Node) {
+	carriedEdges := p.edgesByPath[graphPath]
+	taken := make([]bool, len(carriedEdges))
+	for _, below := range p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges) {
+		if !builderSemanticEdgeBelow(below, changed) {
+			continue
+		}
+		found := false
+		for i, edge := range carriedEdges {
+			if taken[i] {
+				continue
+			}
+			if builderEdgeEquivalent(edge, below) {
+				taken[i], found = true, true
+				break
+			}
+			if builderEdgeEquivalentBelow(edge, below, changed) {
+				taken[i], found = true, true
+				replaced = append(replaced, edge)
+				added = append(added, below)
+				break
+			}
+		}
+		if !found {
+			added = append(added, below)
+		}
+	}
+	baseByID := make(map[string]*graph.Node, len(baseNodes))
+	for _, node := range baseNodes {
+		if node != nil {
+			baseByID[node.ID] = node
+		}
+	}
+	for _, node := range p.nodesByPath[graphPath] {
+		below := baseByID[node.ID]
+		if below == nil || builderNodeEquivalent(node, below) || !builderNodeEquivalentBelow(node, below) {
+			continue
+		}
+		annotated = append(annotated, below)
+	}
+	return replaced, added, annotated
+}
+
 // matchesBase reports whether the generation's re-derivation of one candidate
 // path agrees with the layer below completely enough for the path to be served
 // from below instead.
@@ -2043,52 +2227,15 @@ func (p *builderPathPayload) matchesBase(
 		baseByID[node.ID] = node
 	}
 	for _, node := range carriedNodes {
-		if !builderNodeEquivalent(node, baseByID[node.ID]) {
+		if !builderNodeEquivalent(node, baseByID[node.ID]) && !builderNodeEquivalentBelow(node, baseByID[node.ID]) {
 			return false
 		}
 	}
 	// Compare the adjacency the path RECORDS, from both sides, keyed the same
 	// way: every edge the generation wrote at the path against every edge the
-	// base recorded there that touches one of the path's symbols.
-	//
-	// Both DIRECTIONS are read, because "recorded at this path" is not the
-	// same question as "leaves one of this path's symbols". An incoming
-	// value-flow edge — a constant, a variable or a function in another file
-	// flowing into a function declared here — is recorded at THIS file with a
-	// source that lives in the other one, and reading only the outbound half
-	// made every such path compare a full carried set against an empty base
-	// set. An edge whose two endpoints both live here appears in both reads,
-	// so the inbound half skips what the outbound half already counted.
+	// base recorded there that touches one of the path's symbols (baseEdgesAt).
 	carriedEdges := p.edgesByPath[graphPath]
-	local := make(map[string]struct{}, len(carriedNodes))
-	for _, node := range carriedNodes {
-		local[node.ID] = struct{}{}
-	}
-	for _, node := range baseNodes {
-		local[node.ID] = struct{}{}
-	}
-	var baseAtPath []*graph.Edge
-	for id := range local {
-		for _, edge := range baseOutEdges[id] {
-			if edge != nil && edge.FilePath == graphPath {
-				baseAtPath = append(baseAtPath, edge)
-			}
-		}
-	}
-	for id := range local {
-		for _, edge := range baseInEdges[id] {
-			if edge == nil || edge.FilePath != graphPath {
-				continue
-			}
-			if _, counted := local[edge.From]; counted {
-				continue // already taken by the outbound half
-			}
-			baseAtPath = append(baseAtPath, edge)
-		}
-	}
-	if len(carriedEdges) != len(baseAtPath) {
-		return false
-	}
+	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
 	matched := make([]bool, len(baseAtPath))
 	var leftover []*graph.Edge
 	for _, edge := range carriedEdges {
@@ -2104,7 +2251,24 @@ func (p *builderPathPayload) matchesBase(
 			leftover = append(leftover, edge)
 		}
 	}
-	// Second pass over what is left: one import statement, two spellings of
+	// Second pass: an edge a semantic provider confirmed in the layer below.
+	// See builderEdgeEquivalentBelow.
+	remaining := leftover[:0]
+	for _, edge := range leftover {
+		found := false
+		for i, candidate := range baseAtPath {
+			if matched[i] || !builderEdgeEquivalentBelow(edge, candidate, changed) {
+				continue
+			}
+			matched[i], found = true, true
+			break
+		}
+		if !found {
+			remaining = append(remaining, edge)
+		}
+	}
+	leftover = remaining
+	// Third pass over what is left: one import statement, two spellings of
 	// the same fact. See builderSameImportRelation.
 	for _, edge := range leftover {
 		found := false
@@ -2116,6 +2280,14 @@ func (p *builderPathPayload) matchesBase(
 			break
 		}
 		if !found {
+			return false
+		}
+	}
+	// Every carried edge is matched. What is left of the layer below may only
+	// be edges a semantic provider added there, which a re-derivation cannot
+	// produce, and none of them may reach into the change.
+	for i, candidate := range baseAtPath {
+		if !matched[i] && !builderSemanticEdgeBelow(candidate, changed) {
 			return false
 		}
 	}
@@ -2394,6 +2566,30 @@ func builderNodeEquivalent(carried, base *graph.Node) bool {
 	return reflect.DeepEqual(left, right)
 }
 
+// builderNodeEquivalentBelow reports whether a carried node is the same row
+// as a node of the layer below that a semantic provider has since annotated
+// (EnrichNodeMeta: a resolved type, a return type, its provenance). A provider
+// only adds or overwrites metadata, so the carried node's metadata must be a
+// subset of the base's, value for value, and every other field must agree.
+func builderNodeEquivalentBelow(carried, base *graph.Node) bool {
+	if carried == nil || base == nil || base.Meta == nil {
+		return false
+	}
+	if source, _ := base.Meta["semantic_source"].(string); source == "" {
+		return false
+	}
+	for key, value := range carried.Meta {
+		if below, ok := base.Meta[key]; !ok || !reflect.DeepEqual(value, below) {
+			return false
+		}
+	}
+	left, right := *carried, *base
+	left.AbsoluteFilePath, right.AbsoluteFilePath = "", ""
+	left.FetchedAt, right.FetchedAt = time.Time{}, time.Time{}
+	left.Meta, right.Meta = nil, nil
+	return reflect.DeepEqual(left, right)
+}
+
 // builderEdgeEquivalent is builderNodeEquivalent for adjacency. An edge
 // carries no reader-dependent field, so every one of them is compared.
 func builderEdgeEquivalent(carried, base *graph.Edge) bool {
@@ -2401,6 +2597,82 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 		return carried == base
 	}
 	return reflect.DeepEqual(*carried, *base)
+}
+
+// builderSemanticEdgeBelow reports whether an edge of the layer below was
+// written or confirmed by a semantic provider (a compiler, a type checker, a
+// language server, an imported SCIP index), and reaches into nothing the
+// change touches.
+//
+// A generation's pass re-derives a context file with the AST tier only: a
+// whole-repository provider does not run on a bounded file set, and a
+// committed generation runs only providers that read a committed tree. So a
+// file the layer below holds with a provider's edges never compared equal to
+// its re-derivation, stayed claimed, and its AST-only payload shadowed the
+// provider's: a worktree differing from its base in one file answered
+// who-calls for the files around it from guesses. The provider's edges are
+// the more accurate statement of the same unchanged bytes, so a context file
+// whose only disagreement with below is theirs is served from below.
+//
+// An edge whose source or target lies in a changed or deleted path is not
+// excused: what the provider said about it describes the layer below, not
+// this generation's tree.
+func builderSemanticEdgeBelow(base *graph.Edge, changed map[string]struct{}) bool {
+	if base == nil || base.Meta == nil {
+		return false
+	}
+	if source, _ := base.Meta["semantic_source"].(string); source == "" {
+		return false
+	}
+	return !builderIDInChangedPath(base.From, changed) && !builderIDInChangedPath(base.To, changed)
+}
+
+// builderEdgeEquivalentBelow reports whether a carried edge is the AST-tier
+// spelling of an edge a semantic provider confirmed in the layer below: the
+// same relation at the same place, differing only in what confirmation
+// rewrites — origin, confidence, its label, the tier, and the provenance keys
+// confirmation adds to the metadata (semantic_source, confirmed_from_origin).
+func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed map[string]struct{}) bool {
+	if carried == nil || !builderSemanticEdgeBelow(base, changed) {
+		return false
+	}
+	left, right := *carried, *base
+	left.Origin, right.Origin = "", ""
+	left.Confidence, right.Confidence = 0, 0
+	left.ConfidenceLabel, right.ConfidenceLabel = "", ""
+	left.Tier, right.Tier = "", ""
+	left.Meta, right.Meta = builderWithoutSemanticMeta(left.Meta), builderWithoutSemanticMeta(right.Meta)
+	return reflect.DeepEqual(left, right)
+}
+
+// builderWithoutSemanticMeta returns meta without the keys semantic
+// confirmation adds, or nil when nothing else is left.
+func builderWithoutSemanticMeta(meta map[string]any) map[string]any {
+	out := make(map[string]any, len(meta))
+	for key, value := range meta {
+		if key == "semantic_source" || key == "confirmed_from_origin" {
+			continue
+		}
+		out[key] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// builderIDInChangedPath reports whether a node identity lives in a path of
+// the change set. An identity is spelled "<graph path>::<symbol>".
+func builderIDInChangedPath(id string, changed map[string]struct{}) bool {
+	if len(changed) == 0 {
+		return false
+	}
+	filePath, _, found := strings.Cut(id, "::")
+	if !found {
+		return false
+	}
+	_, touched := changed[filePath]
+	return touched
 }
 
 // writeMasks derives the generation's ownership claims from the payload it
