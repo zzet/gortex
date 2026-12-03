@@ -155,6 +155,7 @@ type rustDeferredCall struct {
 // version produced.
 type rustDeferredLet struct {
 	name     string
+	line     int
 	explicit string       // normalized type from explicit annotation, "" if none
 	typeRaw  string       // verbatim explicit-annotation source (pre-canonicalization), "" if none
 	typeLine int          // 1-based line of the explicit annotation (0 if none)
@@ -300,6 +301,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["lvar.def"] != nil:
 			d := rustDeferredLet{
 				name: m.Captures["lvar.name"].Text,
+				line: m.Captures["lvar.def"].StartLine + 1,
 			}
 			if t, ok := m.Captures["lvar.type"]; ok {
 				d.explicit = normalizeRustTypeName(t.Text)
@@ -430,6 +432,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// All function/method nodes have been emitted; map call sites to
 	// their enclosing definition.
 	funcRanges := buildFuncRanges(result)
+	fallibleLocals := rustFallibleLocals(lets, funcDefs, funcRanges, src)
 
 	// Per-function receiver scope: map each function/method's parameters and
 	// self receiver to their types so a selector call on a parameter receiver
@@ -478,7 +481,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				From: callerID, To: "unresolved::*." + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
-			if recvType, ok := lookupRustRecvType(paramsByFunc, tenv, callerID, c.receiver); ok {
+			if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
@@ -1924,15 +1927,18 @@ func rustFuncParamTypes(fn *sitter.Node, ownerType string, src []byte) map[strin
 }
 
 // lookupRustRecvType resolves a selector-call receiver name to a type,
-// checking the caller's own parameter/self scope before the file-wide let
-// environment so a parameter shadows a same-named binding elsewhere.
-func lookupRustRecvType(paramsByFunc map[string]map[string]string, tenv typeEnv, callerID, name string) (string, bool) {
+// checking the caller's parameters and proven fallible locals before the
+// file-wide legacy let environment.
+func lookupRustRecvType(paramsByFunc, fallibleLocals map[string]map[string]string, tenv typeEnv, callerID, name string) (string, bool) {
 	if callerID != "" {
 		if scope, ok := paramsByFunc[callerID]; ok {
 			if t, ok := scope[name]; ok {
 				return t, true
 			}
 		}
+	}
+	if t, ok := fallibleLocals[callerID][name]; ok {
+		return t, true
 	}
 	t, ok := tenv[name]
 	return t, ok
