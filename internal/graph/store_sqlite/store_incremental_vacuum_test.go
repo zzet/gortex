@@ -696,3 +696,122 @@ func TestScheduleWALDrainIfOverRespectsShrinkThresholdAndPending(t *testing.T) {
 		expectWake("over shrink size")
 	})
 }
+
+// occupyPool checks out every connection the pool allows and returns them on
+// cleanup.
+func occupyPool(t *testing.T, pool *sql.DB) {
+	t.Helper()
+	for i := 0; i < pool.Stats().MaxOpenConnections; i++ {
+		conn, err := pool.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+	}
+}
+
+// Reclamation reads on the background pool, so interactive load does not
+// stall it, and every probe ends with its context when that pool is full too:
+// the daemon's shutdown joins the worker running them before closing the store.
+func TestIncrementalReclaimProbesHonorCancellationWithPoolsOccupied(t *testing.T) {
+	s := openReclaimableStore(t)
+
+	occupyPool(t, s.db)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if free, total, err := s.CompactStatsContext(ctx); err != nil || free <= 0 || total <= 0 {
+		t.Fatalf("stats with the interactive pool full: free=%d total=%d err=%v", free, total, err)
+	}
+	if mode, err := s.AutoVacuumModeContext(ctx); err != nil || mode != autoVacuumIncremental {
+		t.Fatalf("mode with the interactive pool full: %d %v", mode, err)
+	}
+
+	occupyPool(t, s.backgroundDB)
+	probes := map[string]func(context.Context) error{
+		"stats": func(ctx context.Context) error { _, _, err := s.CompactStatsContext(ctx); return err },
+		"mode":  func(ctx context.Context) error { _, err := s.AutoVacuumModeContext(ctx); return err },
+		"slice": func(ctx context.Context) error { _, _, err := s.IncrementalVacuumSliceContext(ctx, 0); return err },
+	}
+	for name, probe := range probes {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- probe(ctx) }()
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s: %v, want context.Canceled", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not end with its context while the pool was full", name)
+		}
+	}
+}
+
+// A foreground commit can grow the log after the budget step and before the
+// slice holds the writer. The slice must decide again under the writer and
+// write nothing.
+func TestIncrementalVacuumRechecksWALUnderWriterLock(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	t.Setenv("GORTEX_SQLITE_WAL_AUTOCHECKPOINT_PAGES", "0")
+	previousBudget := incrementalVacuumWALBudgetBytes
+	incrementalVacuumWALBudgetBytes = 512 << 10
+	t.Cleanup(func() {
+		incrementalVacuumWALBudgetBytes = previousBudget
+		incrementalVacuumBeforeSliceLock = nil
+	})
+	ctx := context.Background()
+
+	run := func(t *testing.T, s *Store, commit func()) (reclaimed, totalAtCommit int64, err error) {
+		t.Helper()
+		if err := s.CheckpointWAL(); err != nil {
+			t.Fatal(err)
+		}
+		incrementalVacuumBeforeSliceLock = func() {
+			commit()
+			_, totalAtCommit = s.CompactStats()
+		}
+		defer func() { incrementalVacuumBeforeSliceLock = nil }()
+		reclaimed, _, err = s.IncrementalVacuumSliceContext(ctx, 0)
+		return reclaimed, totalAtCommit, err
+	}
+
+	t.Run("commit crosses the budget", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		reclaimed, totalAtCommit, err := run(t, s, func() { growWALPast(t, s, 2*incrementalVacuumWALBudgetBytes, "c") })
+		if !errors.Is(err, ErrMaintenanceBusy) || reclaimed != 0 {
+			t.Fatalf("slice after a budget-crossing commit: reclaimed=%d err=%v, want 0/ErrMaintenanceBusy", reclaimed, err)
+		}
+		if _, total := s.CompactStats(); total != totalAtCommit {
+			t.Fatalf("slice wrote past the budget: page bytes %d -> %d", totalAtCommit, total)
+		}
+	})
+
+	t.Run("commit hands the log to the reclaim", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		wake := make(chan struct{}, 1)
+		s.walReclaimWake.Store(&wake)
+		t.Cleanup(func() { s.walReclaimWake.Store(nil); s.walShrinkPending.Store(false) })
+		reclaimed, totalAtCommit, err := run(t, s, func() { s.walShrinkPending.Store(true) })
+		if !errors.Is(err, ErrMaintenanceBusy) || reclaimed != 0 {
+			t.Fatalf("slice with a shrink pending: reclaimed=%d err=%v", reclaimed, err)
+		}
+		if _, total := s.CompactStats(); total != totalAtCommit {
+			t.Fatalf("slice wrote while the reclaim owned the log: %d -> %d", totalAtCommit, total)
+		}
+		select {
+		case <-wake:
+		default:
+			t.Fatal("the reclaim was not woken")
+		}
+	})
+
+	t.Run("quiet log still slices", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		reclaimed, _, err := run(t, s, func() {})
+		if err != nil || reclaimed <= 0 {
+			t.Fatalf("slice with no interleaved commit: reclaimed=%d err=%v", reclaimed, err)
+		}
+	})
+}

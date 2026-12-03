@@ -39,10 +39,13 @@ type storeCompactor interface {
 
 // storeIncrementalCompactor is the capability of a store whose freelist can be
 // returned to the filesystem in bounded slices (auto_vacuum=INCREMENTAL),
-// without VACUUM's full temporary copy.
+// without VACUUM's full temporary copy. Its probes take a context: the
+// retirement worker runs them, and shutdown joins that worker before it
+// closes the store, so no probe may wait on a busy pool past cancellation.
 type storeIncrementalCompactor interface {
 	storeCompactor
-	AutoVacuumMode() int
+	AutoVacuumModeContext(ctx context.Context) (int, error)
+	CompactStatsContext(ctx context.Context) (freeBytes, totalBytes int64, err error)
 	IncrementalVacuumSliceContext(ctx context.Context, maxPages int) (reclaimedBytes, remainingFreeBytes int64, err error)
 }
 
@@ -152,9 +155,17 @@ func maybeCompactStoreWithMoreWorkContext(ctx context.Context, g graph.Store, mi
 	if path == "" {
 		return false // no file backing — no filesystem to reason about
 	}
-	if ic, ok := g.(storeIncrementalCompactor); ok && ic.AutoVacuumMode() == autoVacuumIncremental {
-		_, moreWork = runIncrementalReclaimSlicesContext(ctx, ic, logger)
-		return moreWork
+	if ic, ok := g.(storeIncrementalCompactor); ok {
+		mode, err := ic.AutoVacuumModeContext(ctx)
+		if err != nil {
+			// Unknown mode: neither reclaim nor VACUUM on a guess. A
+			// transient failure stays owed for the runtime pass to retry.
+			return incrementalReclaimProbeFailed(ctx, "auto_vacuum mode", err, logger)
+		}
+		if mode == autoVacuumIncremental {
+			_, moreWork = runIncrementalReclaimSlicesContext(ctx, ic, logger)
+			return moreWork
+		}
 	}
 	maybeVacuumLegacyStoreContext(ctx, c, path, logger)
 	return false
@@ -230,6 +241,20 @@ func maybeVacuumLegacyStoreContext(ctx context.Context, c storeCompactor, path s
 		zap.Int64("reclaimed_bytes", total-after))
 }
 
+// incrementalReclaimProbeFailed handles a failed mode or stats probe: nothing
+// is owed once the context ended; otherwise the failure is treated as
+// transient (a busy or briefly unavailable pool) and the work stays owed, so
+// the next idle point retries it.
+func incrementalReclaimProbeFailed(ctx context.Context, probe string, err error, logger *zap.Logger) (moreWork bool) {
+	if ctx.Err() != nil {
+		incrementalReclaimCanceled(logger, err)
+		return false
+	}
+	logger.Info("daemon: incremental store reclamation deferred — store probe failed",
+		zap.String("probe", probe), zap.Error(err))
+	return true
+}
+
 // incrementalReclaimCanceled logs a pass that stopped for its context.
 func incrementalReclaimCanceled(logger *zap.Logger, err error) {
 	logger.Info("daemon: incremental store reclamation canceled", zap.Error(err))
@@ -269,7 +294,14 @@ func maybeIncrementalReclaimStoreContext(ctx context.Context, g graph.Store, log
 		return 0, false
 	}
 	ic, ok := g.(storeIncrementalCompactor)
-	if !ok || ic.Path() == "" || ic.AutoVacuumMode() != autoVacuumIncremental {
+	if !ok || ic.Path() == "" {
+		return 0, false
+	}
+	mode, err := ic.AutoVacuumModeContext(ctx)
+	if err != nil {
+		return 0, incrementalReclaimProbeFailed(ctx, "auto_vacuum mode", err, logger)
+	}
+	if mode != autoVacuumIncremental {
 		return 0, false
 	}
 	return runIncrementalReclaimSlicesContext(ctx, ic, logger)
@@ -281,7 +313,10 @@ func maybeIncrementalReclaimStoreContext(ctx context.Context, g graph.Store, log
 // is reconciled (Windows) and a WAL drain is requested — once per pass, never
 // per slice.
 func runIncrementalReclaimSlicesContext(ctx context.Context, ic storeIncrementalCompactor, logger *zap.Logger) (reclaimedTotal int64, moreWork bool) {
-	free, total := ic.CompactStats()
+	free, total, err := ic.CompactStatsContext(ctx)
+	if err != nil {
+		return 0, incrementalReclaimProbeFailed(ctx, "compact stats", err, logger)
+	}
 	if free <= incrementalVacuumTriggerBytes {
 		// A previous pass may have reclaimed pages whose file truncation was
 		// deferred (Windows): finish it while the file is still oversized.

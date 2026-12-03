@@ -49,21 +49,46 @@ const (
 	autoVacuumIncremental = 2
 )
 
+// incrementalVacuumBeforeSliceLock is a test seam that runs after the WAL
+// budget step and before a slice takes the writer: where a foreground commit
+// can still grow the log. Nil in production.
+var incrementalVacuumBeforeSliceLock func()
+
 // incrementalVacuumWALBudgetBytes is the log size above which a slice first
 // drains the WAL instead of adding frames to it: every moved page is written to
 // the WAL, and a reader pinning an old snapshot would otherwise let a long pass
 // grow the log without bound. A var only so tests can lower it.
 var incrementalVacuumWALBudgetBytes int64 = 64 << 20
 
-// autoVacuumModeContext reports PRAGMA auto_vacuum for the main database:
-// 0 NONE, 1 FULL, 2 INCREMENTAL. A read transaction is opened first so a
-// pooled connection re-reads page 1 after a VACUUM on another connection
-// changed the mode.
+// reclaimReadPool is the pool reclamation reads through: the background
+// readers, so a probe never queues behind interactive requests, and every
+// read is bounded by its caller's context so shutdown never waits on a busy
+// pool.
+func (s *Store) reclaimReadPool() *sql.DB {
+	if s.backgroundDB != nil {
+		return s.backgroundDB
+	}
+	return s.db
+}
+
+// AutoVacuumModeContext reports PRAGMA auto_vacuum for the main database:
+// 0 NONE, 1 FULL, 2 INCREMENTAL. It reads on the background pool and stops
+// when ctx ends.
+func (s *Store) AutoVacuumModeContext(ctx context.Context) (int, error) {
+	if ctx == nil {
+		return 0, errors.New("store_sqlite: auto_vacuum mode: nil context")
+	}
+	return s.autoVacuumModeContext(ctx)
+}
+
+// autoVacuumModeContext is AutoVacuumModeContext. A read transaction is opened
+// first so a pooled connection re-reads page 1 after a VACUUM on another
+// connection changed the mode.
 func (s *Store) autoVacuumModeContext(ctx context.Context) (int, error) {
 	if s == nil || s.coreless() || s.db == nil {
 		return 0, errMaintenanceNoCore
 	}
-	conn, err := s.db.Conn(ctx)
+	conn, err := s.reclaimReadPool().Conn(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -89,6 +114,29 @@ func (s *Store) AutoVacuumMode() int {
 		return 0
 	}
 	return mode
+}
+
+// CompactStatsContext is CompactStats on the background pool, bounded by ctx:
+// freeBytes is the freelist and totalBytes the main file's page count, in
+// bytes. Unlike CompactStats it reports a failed read instead of zeros, so a
+// caller can tell "nothing to reclaim" from "could not tell" and retry.
+func (s *Store) CompactStatsContext(ctx context.Context) (freeBytes, totalBytes int64, err error) {
+	if ctx == nil {
+		return 0, 0, errors.New("store_sqlite: compact stats: nil context")
+	}
+	if s == nil || s.coreless() || s.db == nil {
+		return 0, 0, errMaintenanceNoCore
+	}
+	conn, err := s.reclaimReadPool().Conn(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer conn.Close()
+	pageSize, pageCount, freePages, err := pageCounts(ctx, conn)
+	if err != nil {
+		return 0, 0, err
+	}
+	return freePages * pageSize, pageCount * pageSize, nil
 }
 
 // incrementalVacuumUnsupported reports a store with no separate file-backed
@@ -351,6 +399,9 @@ func (s *Store) boundIncrementalVacuumWAL(ctx, runCtx context.Context) error {
 // incrementalVacuumSlice runs the slice's statement on the writer connection
 // under a briefly acquired writeMu.
 func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int) (reclaimedBytes, remainingFreeBytes int64, err error) {
+	if hook := incrementalVacuumBeforeSliceLock; hook != nil {
+		hook()
+	}
 	if err := s.lockWriterForReclaim(ctx, runCtx); err != nil {
 		return 0, 0, err
 	}
@@ -360,6 +411,17 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 	}
 	if s.writeWanted() || s.buildLaneBusy() {
 		return 0, 0, incrementalVacuumBusy("writer wanted")
+	}
+	// The budget step ran before the writer was held, so an ordinary commit
+	// may have grown the log since. Decide again on the live log, under the
+	// writer, before this slice adds frames to it.
+	walPath := s.dbPath + "-wal"
+	if s.walOwnedByReclaim(walPath) {
+		s.wakeWALReclaimForBound()
+		return 0, 0, incrementalVacuumBusy("wal owned by reclaim")
+	}
+	if max(s.retirementLogBytes(), s.observedWALFileSize(walPath)) > incrementalVacuumWALBudgetBytes {
+		return 0, 0, incrementalVacuumBusy("wal budget exceeded")
 	}
 	conn, err := s.writerDB.Conn(runCtx)
 	if err != nil {
@@ -412,7 +474,7 @@ func pageCounts(ctx context.Context, conn *sql.Conn) (pageSize, pageCount, freeP
 // logicalSizeContext reads page_count × page_size on one reader connection,
 // returned to the pool before it returns.
 func (s *Store) logicalSizeContext(ctx context.Context) (int64, error) {
-	conn, err := s.db.Conn(ctx)
+	conn, err := s.reclaimReadPool().Conn(ctx)
 	if err != nil {
 		return 0, err
 	}

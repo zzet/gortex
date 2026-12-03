@@ -41,6 +41,10 @@ type incrementalStub struct {
 	sliceCalls  int
 	cancel      context.CancelFunc
 
+	modeErr    error
+	statsErr   error
+	statsBlock chan struct{} // closed when stats are read; the read then waits for ctx
+
 	truncateErr    error
 	truncateCancel bool
 	truncateCalls  int
@@ -51,7 +55,23 @@ type incrementalStub struct {
 func (s *incrementalStub) Path() string                         { return s.path }
 func (s *incrementalStub) CompactStats() (int64, int64)         { return s.free, s.total }
 func (s *incrementalStub) CompactContext(context.Context) error { s.compacts++; return nil }
-func (s *incrementalStub) AutoVacuumMode() int                  { return s.mode }
+func (s *incrementalStub) AutoVacuumModeContext(ctx context.Context) (int, error) {
+	if s.modeErr != nil {
+		return 0, s.modeErr
+	}
+	return s.mode, nil
+}
+func (s *incrementalStub) CompactStatsContext(ctx context.Context) (int64, int64, error) {
+	if s.statsBlock != nil {
+		close(s.statsBlock)
+		<-ctx.Done()
+		return 0, 0, ctx.Err()
+	}
+	if s.statsErr != nil {
+		return 0, 0, s.statsErr
+	}
+	return s.free, s.total, nil
+}
 func (s *incrementalStub) IncrementalVacuumSliceContext(context.Context, int) (int64, int64, error) {
 	r := s.slices[min(s.sliceCalls, len(s.slices)-1)]
 	s.sliceCalls++
@@ -328,4 +348,89 @@ func TestDaemonCompactionGateCoordination(t *testing.T) {
 		}
 	})
 
+}
+
+// A probe that fails while the daemon runs is transient (a busy or briefly
+// unavailable pool): the work stays owed for the next idle point. Once the
+// context ended nothing is owed.
+func TestIncrementalReclaimProbeFailuresStayEligibleForRetry(t *testing.T) {
+	shortenSlicePause(t)
+	t.Setenv("GORTEX_SKIP_STORE_COMPACT", "")
+	const mib = int64(1) << 20
+	transient := errors.New("sql: database is locked")
+
+	t.Run("mode probe", func(t *testing.T) {
+		stub := newIncrementalStub(t, 100*mib, sliceResult{reclaimed: 4 * mib, afterFree: 10 * mib})
+		stub.modeErr = transient
+		core, logs := observer.New(zapcore.DebugLevel)
+		if _, more := maybeIncrementalReclaimStoreContext(t.Context(), stub, zap.New(core)); !more || stub.sliceCalls != 0 {
+			t.Fatalf("more=%v slices=%d, want true/0", more, stub.sliceCalls)
+		}
+		if e := logs.FilterMessage("daemon: incremental store reclamation deferred — store probe failed").All(); len(e) != 1 || e[0].Level != zapcore.InfoLevel {
+			t.Fatalf("probe log: %v", logs.All())
+		}
+		if more := maybeCompactStoreWithMoreWorkContext(t.Context(), stub, false, nil); !more || stub.compacts != 0 {
+			t.Fatalf("boot: more=%v compacts=%d, want owed work and no VACUUM on an unknown mode", more, stub.compacts)
+		}
+	})
+
+	t.Run("stats probe", func(t *testing.T) {
+		stub := newIncrementalStub(t, 100*mib, sliceResult{reclaimed: 4 * mib, afterFree: 10 * mib})
+		stub.statsErr = transient
+		if _, more := maybeIncrementalReclaimStoreContext(t.Context(), stub, nil); !more || stub.sliceCalls != 0 {
+			t.Fatalf("more=%v slices=%d, want true/0", more, stub.sliceCalls)
+		}
+		stub.statsErr = nil
+		if _, more := maybeIncrementalReclaimStoreContext(t.Context(), stub, nil); more || stub.sliceCalls != 1 {
+			t.Fatalf("retry: more=%v slices=%d, want the pass to run", more, stub.sliceCalls)
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		stub := newIncrementalStub(t, 100*mib, sliceResult{})
+		stub.modeErr = context.Canceled
+		if _, more := maybeIncrementalReclaimStoreContext(ctx, stub, nil); more {
+			t.Fatal("a canceled pass owes nothing")
+		}
+	})
+}
+
+// Shutdown joins the retirement worker before closing the store, so a reclaim
+// probe stuck on an occupied pool must end with the worker's context.
+func TestDeferredRetirementWorkerStopsWhileReclaimProbeWaitsOnBusyPool(t *testing.T) {
+	t.Setenv("GORTEX_SKIP_STORE_COMPACT", "")
+	stub := newIncrementalStub(t, 100<<20, sliceResult{})
+	stub.statsBlock = make(chan struct{})
+	gate := &daemonCompactionGate{}
+	gate.bootDone.Store(true)
+	retired := false
+	worker := startDeferredRetirementWorkerForTest(t, func(context.Context) (int, bool, error) {
+		if !retired {
+			retired = true
+			return 1, false, nil
+		}
+		return 0, false, nil
+	}, time.Millisecond, 10*time.Millisecond)
+	worker.idlePause = time.Hour
+	worker.SetOnDrain(func(ctx context.Context) bool {
+		return runDaemonPostDrainReclaim(ctx, gate, stub, nil)
+	})
+	worker.MarkReady()
+	select {
+	case <-stub.statsBlock:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the post-drain reclaim never probed the store")
+	}
+	stopped := make(chan struct{})
+	go func() { worker.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker shutdown waited on a busy-pool probe")
+	}
+	if gate.inFlight.Load() {
+		t.Fatal("a canceled pass must release inFlight")
+	}
 }

@@ -914,6 +914,9 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// issues, and even if that loop is not running.
 	installSQLiteSleepGauge()
 	installWALCopyPause()
+	// Best effort: a store that misses the stamp is an ordinary
+	// auto_vacuum=NONE store, and any real open failure is reported below.
+	_ = stampNewStoreAutoVacuum(path)
 	writerDSN := sqliteWriterDSN(path)
 	db, err := openSQLiteStoreDB(writerDSN)
 	if err != nil {
@@ -970,6 +973,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		if err := removeStoreFiles(path); err != nil {
 			return nil, fmt.Errorf("sqlite rebuild: %w", err)
 		}
+		_ = stampNewStoreAutoVacuum(path)
 		db, err = openSQLiteStoreDB(writerDSN)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite reopen for rebuild: %w", err)
