@@ -59,9 +59,11 @@ func (s *Server) storedTrackOutcome(ctx context.Context, req mcp.CallToolRequest
 	select {
 	case <-job.done:
 		if time.Since(job.completed) < trackOutcomeRetention && s.multiIndexer.TrackOutcomeCurrent(job.witness) {
-			// Report a detached persistence failure once before allowing a
-			// retry to flush the live entry. Sync delivery already marks it.
-			if !errors.Is(job.outcome.err, indexer.ErrTrackConfigPersistence) || job.outcomeReported.CompareAndSwap(false, true) {
+			// Deliver a detached storage failure once before allowing a fresh
+			// attempt. A synchronous result was already reported by the caller.
+			retryAfterReport := errors.Is(job.outcome.err, indexer.ErrTrackConfigPersistence) ||
+				errors.Is(job.outcome.err, indexer.ErrTrackStoreSpace)
+			if !retryAfterReport || job.outcomeReported.CompareAndSwap(false, true) {
 				result, err := s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, true)
 				return result, err, true
 			}
@@ -97,6 +99,17 @@ func (s *Server) trackRepositoryAccepted(ctx context.Context, req mcp.CallToolRe
 
 func (s *Server) trackRepositoryOutcome(ctx context.Context, req mcp.CallToolRequest, path string, entry config.RepoEntry, out repositoryTrackOutcome, cached bool) (*mcp.CallToolResult, error) {
 	if out.err != nil {
+		if errors.Is(out.err, indexer.ErrTrackStoreSpace) {
+			payload := map[string]any{
+				"error_code": "track_store_space", "retryable": true, "path": path,
+				"message": "no space available on graph database volume; free disk space and retry",
+			}
+			result, err := s.respondJSONOrTOON(ctx, req, payload)
+			if result != nil {
+				result.IsError, result.StructuredContent = true, payload
+			}
+			return result, err
+		}
 		if errors.Is(out.err, indexer.ErrRepoIdentityPending) {
 			payload := map[string]any{
 				"error_code": string(ErrCodeRepoLoading), "retryable": true,
