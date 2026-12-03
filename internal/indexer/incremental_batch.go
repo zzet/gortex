@@ -1507,6 +1507,32 @@ func restubStubForEdge(edge *graph.Edge, nodeName, defaultStub string) (string, 
 	return defaultStub, false
 }
 
+// carriedJSImport decides a JS/TS importer's per-binding import of node, a
+// definition in a re-parsed module, and returns the row to re-state, or nil.
+//
+// The import is recorded in the importer, which this save does not re-parse,
+// so the eviction of node deletes the row and no pass re-derives it. The
+// resolver binds `import { foo } from './lib'` to `<lib file>::foo` when that
+// node exists and to the file node otherwise (resolveJSTSImportTarget). A
+// signature or body change never matters. So the edge is kept as is while
+// node's ID survives the reparse, and moved to the file while the file
+// survives without it, as a whole index of the edited tree binds it.
+func carriedJSImport(frontier restubFrontier, fileID string, node *graph.Node, edge *graph.Edge) *graph.Edge {
+	if edge.To != node.ID || frontier.survivingIDs == nil || !closureJSTSPath(edge.FilePath) {
+		return nil
+	}
+	if _, survives := frontier.survivingIDs[node.ID]; survives {
+		return edge
+	}
+	if _, fileSurvives := frontier.survivingIDs[fileID]; !fileSurvives {
+		return nil
+	}
+	moved := *edge
+	moved.To = fileID
+	moved.Meta = maps.Clone(edge.Meta)
+	return &moved
+}
+
 func repointReExportToFile(edge *graph.Edge, fileID, origName string) *graph.Edge {
 	moved := *edge
 	moved.To = fileID
@@ -1852,6 +1878,22 @@ func restubIncomingRefsFromViewWithCallers(
 							}
 						} else if _, fileSurvives := frontier.survivingIDs[stage.graphPath]; fileSurvives {
 							carried = append(carried, repointReExportToFile(edge, stage.graphPath, node.Name))
+						}
+					}
+					continue
+				}
+				if edge != nil && edge.Kind == graph.EdgeImports {
+					if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
+						continue
+					}
+					switch kept := carriedJSImport(frontier, stage.graphPath, node, edge); {
+					case kept == nil:
+					case kept != edge:
+						carried = append(carried, kept)
+					default:
+						if _, duplicate := carriedSeen[edge]; !duplicate {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
 						}
 					}
 					continue
