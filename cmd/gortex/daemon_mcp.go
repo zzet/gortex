@@ -210,6 +210,10 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 		}
 	}
 
+	if refused := d.bulkQueryRefusal(ctx, sess, frame); refused != nil {
+		return refused, nil
+	}
+
 	// Promote-on-demand: a tools/call naming a deferred tool (one held out of
 	// the eager tools/list under the defer-mode surface) would otherwise return
 	// "tool not found" — the underlying MCP server only knows live tools until

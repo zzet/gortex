@@ -145,6 +145,7 @@ var bulkDroppableIndexes = []bulkDroppableIndex{
 	// outgoing plan; both participate in the same bulk drop/rebuild lifecycle.
 	{"edges_by_from_line_kind", edgesByFromLineKindIndexDDL},
 	{"edges_by_to", `CREATE INDEX IF NOT EXISTS edges_by_to ON edges(view_gen, to_id, kind)`},
+	{"edges_by_js_module", `CREATE INDEX IF NOT EXISTS edges_by_js_module ON edges(view_gen, ` + jsModuleExpr + `) WHERE ` + jsModuleExpr + ` IS NOT NULL`},
 	{"edges_by_kind", `CREATE INDEX IF NOT EXISTS edges_by_kind ON edges(kind)`},
 	// Exact changed-file frontiers (watcher and partial indexing) must not
 	// scan every edge merely to find source sites owned by one file.
@@ -474,6 +475,10 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 		_ = conn.Close()
 		return
 	}
+
+	s.bulkQueryWindow.Add(1)
+	s.bulkQueryFallback = false
+	s.bulkQueryIndexesUnavailable.Store(true)
 
 	// Drop the droppable secondary indexes; rebuilt in one pass at
 	// FlushBulk. Best-effort: a failed drop just means that index keeps
@@ -951,6 +956,7 @@ type bulkWindowExit struct {
 // NORMAL connection, and it must not wait for a second writer slot while the
 // bulk connection is still pinned, so neither step may move under the gate.
 func (s *Store) finishBulkWindowExit(exit bulkWindowExit) error {
+	s.notifyBulkQueryReady()
 	if exit.residueBoundary != "" {
 		s.scheduleWALDrainAboveLine(exit.residue, exit.residueBoundary)
 	}
@@ -1099,7 +1105,7 @@ func (s *Store) endCoordinatedBulkLoadLocked() (bulkWindowExit, error) {
 	// after the pinned connection is released so neither touches it.
 	if sealErr == nil && hadBulk && statsErr == nil {
 		s.stampPlannerStatsRefresh(context.Background(), "cold_load_finalize")
-		recycleStatsReadPool(s.db, s.writerDB)
+		s.recycleStatsReadPools()
 	}
 	// The writer gate prevents a competing writer, but it cannot retire a
 	// snapshot held by the read-only pool. RESTART/TRUNCATE invokes SQLite's
@@ -1399,9 +1405,36 @@ func (s *Store) noteDenseIndexesMissingLocked(ctx context.Context, conn *sql.Con
 	}
 }
 
+// BulkQueryIndexesUnavailable reports whether cold loading still owes its
+// query indexes and has not fallen back after an unsuccessful repair attempt.
+// It never waits on SQL or the writer gate. Generation loads retain indexes.
+func (s *Store) BulkQueryIndexesUnavailable() bool {
+	return s.bulkQueryIndexesUnavailable.Load()
+}
+
+// SetBulkQueryReadyCallback installs the physical store owner's readiness hook.
+// It runs outside writeMu when query admission reopens, including fallback.
+func (s *Store) SetBulkQueryReadyCallback(callback func()) {
+	s.bulkQueryReadyCallback.Store(&callback)
+}
+
+func (s *Store) notifyBulkQueryReady() {
+	if s.BulkQueryIndexesUnavailable() || !s.bulkQueryReadyPending.Swap(false) {
+		return
+	}
+	if callback := s.bulkQueryReadyCallback.Load(); callback != nil && *callback != nil {
+		(*callback)()
+	}
+}
+
 // setDenseIndexesMissingLocked replaces the missing-index record. The caller
 // holds writeMu; the slice is never modified after it is published.
 func (s *Store) setDenseIndexesMissingLocked(missing []bulkDroppableIndex) {
+	unavailable := len(missing) != 0 && !s.bulkQueryFallback
+	wasUnavailable := s.bulkQueryIndexesUnavailable.Swap(unavailable)
+	if wasUnavailable && !unavailable {
+		s.bulkQueryReadyPending.Store(true)
+	}
 	if len(missing) == 0 {
 		s.denseIndexesMissing.Store(nil)
 		return

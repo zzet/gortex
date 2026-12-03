@@ -25,6 +25,8 @@ type pointPublicationAttempt struct {
 	record      *PublicationPhaseRecord
 	stamps      *PublicationStamps
 	independent bool
+	// Set from the executor's committed outcome for its exact point target.
+	publishedChange bool
 }
 
 func (w *Watcher) beginPointPublication(path string, generation uint64) *pointPublicationAttempt {

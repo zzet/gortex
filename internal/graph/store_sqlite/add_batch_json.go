@@ -352,7 +352,7 @@ func insertNodeChunksJSONBTxWithBuffers(
 	returnChanged bool,
 	buffers *jsonbIngestBuffers,
 ) (rowsChanged, statements int, changedIDs map[string]int, err error) {
-	return insertNodeChunksJSONBTxWithBuffersContext(context.Background(), tx, viewGen, nodes, returnChanged, buffers)
+	return insertNodeChunksJSONBTxWithBuffersContext(context.Background(), tx, viewGen, nodes, returnChanged, buffers, nil)
 }
 
 func insertNodeChunksJSONBTxWithBuffersContext(
@@ -362,10 +362,14 @@ func insertNodeChunksJSONBTxWithBuffersContext(
 	nodes []*graph.Node,
 	returnChanged bool,
 	buffers *jsonbIngestBuffers,
+	observed *sqliteTargetNodeChanges,
 ) (rowsChanged, statements int, changedIDs map[string]int, err error) {
 	query := jsonbNodeIngestSQL
 	if returnChanged {
 		query += " RETURNING id"
+		if observed != nil {
+			query += ", file_path"
+		}
 		changedIDs = make(map[string]int)
 	}
 	stmt, err := tx.PrepareContext(ctx, query)
@@ -391,7 +395,7 @@ func insertNodeChunksJSONBTxWithBuffersContext(
 			}
 			for returned.Next() {
 				var id string
-				if scanErr := returned.Scan(&id); scanErr != nil {
+				if scanErr := observed.scan(returned, &id); scanErr != nil {
 					_ = returned.Close()
 					return rowsChanged, statements, changedIDs, scanErr
 				}

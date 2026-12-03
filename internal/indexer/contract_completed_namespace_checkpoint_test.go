@@ -20,6 +20,7 @@ func TestContractCompletedNamespaceCheckpointKeepsHistoricalWorkDelta(t *testing
 	files := map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}
 	f := newContractJobFixture(t, files)
 	w := newContractLinkedWorktree(t, f, files, "routes.go")
+	w.publishCleanDirty(t, w.commit)
 	factory := NewContractLinkedInputCapture(f.options.Materializer)
 	actor := NewContractActor(contractLinkedCheckout, []string{"fixture"})
 	var cache *contractDeltaCache
@@ -66,7 +67,7 @@ func TestContractCompletedNamespaceCheckpointKeepsHistoricalWorkDelta(t *testing
 	require.Equal(t, viewmetrics.ContractModeFill, first.Mode)
 	parent := w.commit
 	for i, path := range []string{"/after", "/again"} {
-		view := w.view(t)
+		view := w.generationView(t, parent)
 		files["routes.go"] = strings.ReplaceAll(jobRoutes, "RoutePath", `"`+path+`"`)
 		writeFile(t, filepath.Join(w.root, "routes.go"), files["routes.go"])
 		target, err := source.NewFilesystemSource(w.root)
@@ -199,7 +200,7 @@ func TestContractCompletedUnknownDebtPrunedByCopyKeepsDelta(t *testing.T) {
 			require.NoError(t, target.SetContractWork(ctx, []graph.ContractWork{{Token: "completed-pending-dependency", OriginGeneration: id, RepoPrefix: "fixture", CheckoutID: contractLinkedCheckout, FilePath: "fixture/pending.go", InputVersion: state.InputVersion, InputFingerprint: state.InputFingerprint, State: graph.ContractWorkPending, Scope: graph.ContractWorkScope{Unknown: true, Causes: []string{"dependency_membership_unknown"}}}}))
 		}
 		require.NoError(t, f.store.PublishPayloadGeneration(ctx, id, time.Now().Unix()))
-		w.route(t, id, 0)
+		w.publishCleanDirty(t, id)
 		return id
 	}
 	bottom := copyLayer(w.commit, true)
@@ -250,7 +251,7 @@ func TestContractCompletedUnknownDebtPrunedByCopyKeepsDelta(t *testing.T) {
 		require.NotEqual(t, oldUnknown[0].Token, row.Token)
 	}
 	require.FileExists(t, filepath.Join(w.root, "pending.go"))
-	view := w.view(t)
+	view := w.generationView(t, folded)
 	files["routes.go"] = strings.ReplaceAll(jobRoutes, "RoutePath", `"/after-pruned-debt"`)
 	writeFile(t, filepath.Join(w.root, "routes.go"), files["routes.go"])
 	dirty := w.build(t, DirtyLayerGenerationKind, folded, view, "routes.go")

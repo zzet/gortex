@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -192,29 +194,46 @@ func TestEditProbeTOONSignatureUsesActualCompactRelativeWitness(t *testing.T) {
 			if oracles[5].call.Arguments["target"].(map[string]any)["symbol"] != step.TargetSymbol || oracles[6].call.Arguments["target"].(map[string]any)["symbol"] != step.FollowingSymbol || !depthOK || depth != 2 {
 				t.Fatal("lost actual following-caller traversal")
 			}
+			// Captured from the MCP TOON producer on a three-function Go fixture:
+			// Following calls Target, which calls Stable.
 			for _, oracle := range []string{"callers", "call_chain"} {
-				operation := map[string]string{"callers": "relations.callers", "call_chain": "trace.call_chain"}[oracle]
-				for _, variant := range []string{"valid", "stale_gap", "wrong_proof", "truncated", "wrong_callee", "missing_total"} {
+				capture, err := os.ReadFile("testdata/edit_probe_signature_" + oracle + ".toon")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, variant := range []string{"valid", "stale_gap", "wrong_proof", "truncated", "wrong_edge", "missing_total", "clipped_edges"} {
+					operation := map[string]string{"callers": "relations.callers", "call_chain": "trace.call_chain"}[oracle]
 					gap := step.ExpectedLineGap
-					if variant == "stale_gap" {
+					wire := string(capture)
+					switch variant {
+					case "stale_gap":
 						gap--
-					}
-					callee := c.Symbol
-					if variant == "wrong_callee" {
-						callee = c.File + "::Foreign"
-					}
-					producer := map[string]any{"nodes": []any{map[string]any{"id": step.TargetSymbol, "start_line": 10}, map[string]any{"id": step.FollowingSymbol, "start_line": 10 + gap}}, "edges": []any{map[string]any{"from": step.TargetSymbol, "to": callee, "kind": "calls"}}, "total": 2, "truncated": variant == "truncated"}
-					if variant == "missing_total" {
-						delete(producer, "total")
-					}
-					encoded, err := toon.Marshal(producer)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if variant == "wrong_proof" {
+					case "wrong_proof":
 						operation = "read.summary"
+					case "truncated":
+						wire = strings.Replace(wire, "truncated: false", "truncated: true", 1)
+					case "wrong_edge":
+						from, to := "Following", "Target"
+						if oracle == "call_chain" {
+							from, to = "Target", "Stable"
+						}
+						edge := func(from, to string) string {
+							return `"fixture/sample.go::` + from + `","fixture/sample.go::` + to + `",calls`
+						}
+						wire = strings.Replace(wire, edge(from, to), edge(to, from), 1)
+					case "clipped_edges":
+						wire += "\ntotal_edges: 3"
+					case "missing_total":
+						wire = strings.NewReplacer("total: 2\n", "", "total: 3\n", "").Replace(wire)
 					}
-					body, err := decodeEditProbeOutput(outputWire(string(encoded), nil), "toon", operation)
+					wire = strings.NewReplacer(
+						"fixture/sample.go::Target", "fixture/"+step.TargetSymbol,
+						"fixture/sample.go::Following", "fixture/"+step.FollowingSymbol,
+						"fixture/sample.go::Stable", "fixture/"+c.Symbol,
+						"fixture/sample.go,", "fixture/"+c.File+",",
+						"9,false", strconv.Itoa(5+gap)+",false",
+					).Replace(wire)
+					body, err := decodeEditProbeOutput(outputWire(wire, nil), "toon", operation)
 					if err != nil {
 						t.Fatal(err)
 					}

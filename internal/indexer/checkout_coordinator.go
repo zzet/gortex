@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -735,6 +736,9 @@ type CheckoutCoordinator struct {
 	// selectionDemand promotes a queued build independently of the debounce
 	// signal. mu guards initialization; the buffered channel coalesces demand.
 	selectionDemand chan struct{}
+	// Consumed by the next cycle's Git preflight. It is separate from the
+	// build lane's demand token, which its own scheduler consumes.
+	selectionGitDemand atomic.Bool
 
 	// demand wakes the loop for a cycle without a quiet window: a refresh
 	// ticket (an MCP edit's committed content, or a request that needs a
@@ -795,6 +799,7 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	// A selection is a use: a base advance left pending for this checkout's
 	// next use is applied now (checkout_propagation.go).
 	c.wantRebase("selection", true)
+	c.selectionGitDemand.Store(true)
 	select {
 	case c.selectionRequests() <- struct{}{}:
 	default:
@@ -1300,6 +1305,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	}
 	defer finishByteAttempt()
 	through := c.checkoutRefreshHighWater()
+	selection := c.selectionGitDemand.Swap(false)
+	if through != 0 || selection {
+		ctx = context.WithValue(ctx, cycleGitDemandKey{}, true)
+	}
 	// Taken after through: every ticket at or below it was admitted before
 	// this instant, which is what lets the cycle's steps share one sample.
 	cycleStarted := time.Now()
@@ -2174,7 +2183,7 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	// a HEAD the layer beneath knows nothing about, so the cycle stops and the
 	// next one rebuilds for the head the checkout is really at — the same
 	// guard, and the same counter, reconcileDirtySlot makes for itself.
-	sample, err := c.sampler.Sample(ctx)
+	sample, err := c.sampler.Sample(cycleGitSampleContext(ctx))
 	if err != nil {
 		c.abandonBuild(ctx, commitGeneration, !reused)
 		return true, fmt.Errorf("indexer: sample %s: %w", c.root, err)
@@ -2461,7 +2470,7 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (Che
 	if err != nil {
 		return out, err
 	}
-	head, err := gitstate.SampleHEAD(ctx, c.root)
+	head, err := gitstate.SampleHEAD(gitcmd.WithClass(ctx, gitcmd.Interactive), c.root)
 	if err != nil {
 		return out, fmt.Errorf("indexer: sample HEAD of %s: %w", c.root, err)
 	}
@@ -3366,7 +3375,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	// sampled again after it.
 	sample, err := c.cycleSample(ctx)
 	if out.CommitBuilt {
-		sample, err = c.sampler.Sample(ctx)
+		sample, err = c.sampler.Sample(cycleGitSampleContext(ctx))
 	}
 	if err != nil {
 		return fmt.Errorf("indexer: sample %s: %w", c.root, err)
@@ -3710,8 +3719,8 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// (checkout_import.go); the builder judges that by the change set
 			// it carries, so a delta over a parent that covers the dirty set
 			// stays one delta.
-			importLarge:    true,
-			continueImport: c.importInProgress(ctx, parent.Parent),
+			importLarge:             true,
+			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),
 		}

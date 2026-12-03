@@ -25,6 +25,12 @@ var sshURLRe = regexp.MustCompile(`^[\w.-]+@([\w.-]+):(.+)$`)
 // DetectIdentity reads the git remote origin URL for the given repo path,
 // falling back to the filesystem path if no remote is configured.
 func DetectIdentity(repoPath string) (*RepoIdentity, error) {
+	return DetectIdentityContext(context.Background(), repoPath)
+}
+
+// DetectIdentityContext preserves the caller's lifetime and Git class while
+// resolving the same repository identity as DetectIdentity.
+func DetectIdentityContext(ctx context.Context, repoPath string) (*RepoIdentity, error) {
 	absPath, err := filepath.Abs(repoPath)
 	if err != nil {
 		return nil, fmt.Errorf("resolving path %s: %w", repoPath, err)
@@ -35,7 +41,7 @@ func DetectIdentity(repoPath string) (*RepoIdentity, error) {
 	}
 
 	// Try to read git remote origin URL.
-	rawURL, err := gitRemoteOrigin(absPath)
+	rawURL, err := gitRemoteOrigin(ctx, absPath)
 	if err == nil && rawURL != "" {
 		normalized := NormalizeRemoteURL(rawURL)
 		identity.RemoteURL = normalized
@@ -51,16 +57,8 @@ func DetectIdentity(repoPath string) (*RepoIdentity, error) {
 }
 
 // gitRemoteOrigin runs `git -C <path> remote get-url origin` and returns the URL.
-func gitRemoteOrigin(repoPath string) (string, error) {
-	cmd, err := gitcmd.Command(context.Background(), repoPath, "remote", "get-url", "origin")
-	if err != nil {
-		return "", err
-	}
-	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
+func gitRemoteOrigin(ctx context.Context, repoPath string) (string, error) {
+	return gitcmd.Output(ctx, repoPath, "remote", "get-url", "origin")
 }
 
 // NormalizeRemoteURL normalizes a Git remote URL to a canonical form.
@@ -140,7 +138,7 @@ func DeduplicateRepos(entries []config.RepoEntry) ([]config.RepoEntry, []string)
 		}
 
 		// Try to detect identity via git remote.
-		rawURL, err := gitRemoteOrigin(absPath)
+		rawURL, err := gitRemoteOrigin(context.Background(), absPath)
 		if err == nil && rawURL != "" {
 			canonicals[i] = NormalizeRemoteURL(rawURL)
 		} else {

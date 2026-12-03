@@ -709,6 +709,6 @@ func (c *CheckoutCoordinator) buildEnrichmentFollowup(ctx context.Context, route
 		req.followupPaths = paths
 		req.RecomputeDerivedPaths = paths
 		// A follow-up is one link over the top, never an import batch.
-		req.importLarge, req.continueImport = false, false
+		req.importLarge = false
 	})
 }

@@ -214,6 +214,69 @@ func TestProjectedFileFactsUseExistingRendererInEveryMode(t *testing.T) {
 	}
 }
 
+func TestSymbolSourceNotFoundKeepsHeadlineWithFreshness(t *testing.T) {
+	for _, tier := range []string{"projected", "pending"} {
+		t.Run(tier, func(t *testing.T) {
+			srv, dir := setupTestServer(t)
+			const id = "main.go::helper"
+			path := filepath.Join(dir, "main.go")
+			require.NotNil(t, srv.graph.GetNode(id))
+			original, err := os.ReadFile(path)
+			require.NoError(t, err)
+			renamed := strings.ReplaceAll(string(original), "helper", "helperRenamed")
+			require.NoError(t, os.WriteFile(path, []byte(renamed), 0o644))
+			_, err = srv.indexer.IncrementalReindexPaths(dir, []string{path})
+			require.NoError(t, err)
+			require.Nil(t, srv.graph.GetNode(id))
+			require.NotNil(t, srv.graph.GetNode("main.go::helperRenamed"))
+
+			lookup := func(format string) *mcp.CallToolResult {
+				return projectedSourceThroughMiddleware(t, srv, map[string]any{
+					"id": id, "format": format, "context_lines": float64(0),
+				})
+			}
+			originalMiss := lookup("json")
+			require.True(t, originalMiss.IsError)
+			headline, _, _ := strings.Cut(resultText(originalMiss), "\n")
+			require.True(t, strings.HasPrefix(headline, "symbol not found: "+id+" — did you mean: "), "%s", headline)
+			require.Contains(t, headline, "main.go::helperRenamed")
+
+			var line string
+			if tier == "projected" {
+				srv.SetWatcher(mutationTestWatcher{})
+				require.NoError(t, os.WriteFile(path, []byte(renamed+"\nfunc CurrentOnly() {}\n"), 0o644))
+				line = "file: projected (readback exact)"
+			} else {
+				srv.SetWatcher(&watchedTierFixture{paths: map[string]indexer.MutationTierState{
+					path: {Generation: 1, AckAt: time.Now()},
+				}})
+				line = "file: pending (1 files)"
+			}
+			for _, format := range []string{"json", "toon", "text", "gcx"} {
+				t.Run(format, func(t *testing.T) {
+					result := lookup(format)
+					require.True(t, result.IsError, "%s", resultText(result))
+					first, tail, _ := strings.Cut(resultText(result), "\n")
+					beforeHint, _, _ := strings.Cut(first, " — did you mean: ")
+					require.Equal(t, "symbol not found: "+id, beforeHint, "%s", resultText(result))
+					require.Contains(t, first, "main.go::helperRenamed")
+					require.Equal(t, line, tail)
+					facts := metaFreshness(t, result)
+					require.NotNil(t, facts)
+					require.Equal(t, "file", facts["freshness_scope"])
+					if tier == "projected" {
+						require.Equal(t, "projected", facts["file_view"])
+						require.Equal(t, true, facts["readback_exact"])
+					} else {
+						require.Equal(t, "pending", facts["graph_freshness"])
+						require.Equal(t, 1, facts["pending_file_count"])
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestUnchangedFileReadAddsNoProjectionFacts(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	result := projectedSourceThroughMiddleware(t, srv, map[string]any{"id": "main.go::helper", "format": "json", "context_lines": float64(0)})

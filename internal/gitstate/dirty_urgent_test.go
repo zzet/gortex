@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // An urgent sample (an edit's) does not wait for a background sample holding
@@ -44,6 +46,9 @@ func TestUrgentSampleOvertakesABackgroundSampleAtItsNextGitBoundary(t *testing.T
 		}
 		class := "background"
 		if urgentSample(ctx) {
+			if got := gitcmd.ClassFromContext(ctx); got != gitcmd.Interactive {
+				t.Errorf("urgent sample Git class is %q, want interactive", got)
+			}
 			class = "urgent"
 		}
 		mu.Lock()
