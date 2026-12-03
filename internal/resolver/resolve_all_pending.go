@@ -227,10 +227,15 @@ func (p *resolveAllPassIndexes) prepare(pending []*graph.Edge) map[string]*graph
 	prefixElapsed := time.Since(prefixStart)
 	var dirElapsed, depElapsed, providesElapsed time.Duration
 	start := time.Now()
-	// Directory candidates serve more than dependency imports; preserve the
-	// exhaustive pre-change behavior until every consumer has a proven gate.
-	p.ensureDir(prefixes)
-	dirElapsed = time.Since(start)
+	if p.fullPass {
+		// ResolveAll workers share read-only directory buckets.
+		p.ensureDir(prefixes)
+		dirElapsed = time.Since(start)
+	} else {
+		// The interactive pass holds the resolver lock. Reuse its exact
+		// repository scope if an import or attribution needs a bucket.
+		p.resolver.buildPendingDirIndex = func() { p.ensureDir(prefixes) }
+	}
 	if pendingNeedsDepIndex(pending) {
 		start = time.Now()
 		p.ensureDep(prefixes)

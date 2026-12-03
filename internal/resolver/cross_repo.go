@@ -1177,6 +1177,9 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 				if err := ctx.Err(); err != nil {
 					return stats, err
 				}
+				// A scoped call on this resolver may have cleared the buckets
+				// during the yield. Prepare them before starting workers again.
+				cr.buildDirIndexes()
 			}
 		}
 		cr.clearLookupCache()
@@ -1377,7 +1380,6 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 		}
 	}
 
-	cr.buildDirIndexes()
 	cr.buildDepModuleIndex()
 	defer cr.clearDepModuleIndex()
 	cr.warmLookupCache(pending)
@@ -2362,8 +2364,8 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	//    covers the common case where an import path is just a name
 	//    (e.g. "logger") and any file under .../logger/ is a candidate.
 	//
-	// Falls back to a full graph scan if the indexes are unset (defensive
-	// — only happens when resolveImport is called outside a Resolve* pass).
+	// Scoped passes build these on the first directory lookup. Full passes
+	// build them before starting workers.
 	// When a package-manager workspace lookup is installed every
 	// same-repo candidate is collected so a same-named collision
 	// across two workspace members can be resolved to the importer's
@@ -2411,7 +2413,8 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	stop := func() bool { return sameRepoFound && !collectAll }
 	if externalNpmDep {
 		// Declared node_modules package — skip the cascade outright.
-	} else if cr.dirIndex != nil {
+	} else {
+		cr.buildDirIndexes()
 		for _, file := range cr.dirIndex[bareMod] {
 			consider(file)
 			if stop() {
@@ -2420,16 +2423,6 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		}
 		if !sameRepoFound || collectAll {
 			for _, file := range cr.lastDirIndex[lastPathComponent(bareMod)] {
-				consider(file)
-				if stop() {
-					break
-				}
-			}
-		}
-	} else {
-		for file := range graph.FileNodeIdentitiesSeq(cr.graph, nil) {
-			dir := filePathDir(file.FilePath)
-			if strings.HasSuffix(dir, lastPathComponent(bareMod)) || dir == bareMod {
 				consider(file)
 				if stop() {
 					break

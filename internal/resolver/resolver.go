@@ -380,6 +380,7 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
+	buildPendingDirIndex        func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
 	// batch and the serial refinement tail (guard, attribution, dispatch
@@ -3405,7 +3406,18 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
+}
+
+// ensurePendingDirIndex builds the interactive pass's directory buckets at
+// first use. Full passes populate their buckets before concurrent readers.
+func (r *Resolver) ensurePendingDirIndex() bool {
+	if build := r.buildPendingDirIndex; build != nil {
+		r.buildPendingDirIndex = nil
+		build()
+	}
+	return r.dirIndex != nil
 }
 
 // warmLookupCache batches the per-edge GetNode / FindNodesByName
@@ -3866,7 +3878,8 @@ func (r *Resolver) clearPassIndexes() {
 
 // buildPassIndexesForPending bounds the interactive path to the caller files
 // represented by the pending frontier. Directory/dependency scans are paid only
-// when an unresolved import actually needs them; the DI provides index is lazy.
+// when a directory consumer or unresolved import actually needs them; the DI
+// provides index is gated on wildcard member targets.
 func (r *Resolver) buildPassIndexesForPending(pending []*graph.Edge) (clear func()) {
 	indexes := newPendingFrontierPassIndexes(r)
 	indexes.prepare(pending)
@@ -6061,7 +6074,7 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	}
 	if externalNpmDep {
 		// Declared node_modules package — skip the cascade outright.
-	} else if r.dirIndex != nil {
+	} else if r.ensurePendingDirIndex() {
 		for _, file := range r.dirIndex[bareMod] {
 			consider(file)
 			if stop() {
@@ -7483,7 +7496,7 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 			switch {
 			case graph.IsUnresolvedTarget(targetID) && strings.HasPrefix(graph.UnresolvedName(targetID), "import::"):
 				stable = false
-				if r.dirIndex == nil {
+				if !r.ensurePendingDirIndex() {
 					r.buildDirIndexes()
 				}
 				path := strings.TrimPrefix(graph.UnresolvedName(targetID), "import::")

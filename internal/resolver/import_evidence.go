@@ -235,7 +235,7 @@ func (r *Resolver) resolveJSBareDirTarget(e *graph.Edge, callerFile, importPath 
 	stop := func() bool {
 		return !collectAll && sameRepoQuality == exactMatch
 	}
-	if r.dirIndex != nil {
+	if r.ensurePendingDirIndex() {
 		for _, file := range r.dirIndex[importPath] {
 			consider(file)
 			if stop() {
