@@ -111,7 +111,10 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 		// Protocol conformance: `@interface X : Base <P1, P2>` adopts P1, P2;
 		// stamp them for the Swift<->ObjC bridge synthesizer.
-		if protos := objcConformedProtocols(src, m[0]); protos != "" {
+		// Read from the name, not the match start: the regex's leading \s*
+		// can begin on a preceding blank line, whose end then ended the scan
+		// before the `<...>` list (see objcSuperclass).
+		if protos := objcConformedProtocols(src, m[2]); protos != "" {
 			stampObjCNodeMeta(result, filePath+"::"+name, "objc_protocols", protos)
 		}
 	}

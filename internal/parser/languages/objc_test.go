@@ -136,3 +136,22 @@ func TestObjCExtractor_ProtocolConformance(t *testing.T) {
 	require.NotNil(t, cls.Meta, "Widget should carry conformance meta")
 	assert.Equal(t, "Drawable,Tappable", cls.Meta["objc_protocols"])
 }
+
+// TestObjCExtractor_ProtocolConformanceAfterBlankLine: the interface regex's
+// leading \s* starts its match on a preceding blank line, and reading the
+// protocol list from there found only that empty line, so a class declared
+// after a blank line lost its conformance meta.
+func TestObjCExtractor_ProtocolConformanceAfterBlankLine(t *testing.T) {
+	const objc = "#import <Foundation/Foundation.h>\n\n@interface Widget : NSObject <Drawable>\n@end\n"
+	res, err := NewObjCExtractor().Extract("Widget.h", []byte(objc))
+	require.NoError(t, err)
+	var cls *graph.Node
+	for _, n := range res.Nodes {
+		if n.Name == "Widget" && n.Kind == graph.KindType {
+			cls = n
+		}
+	}
+	require.NotNil(t, cls)
+	require.NotNil(t, cls.Meta)
+	assert.Equal(t, "Drawable", cls.Meta["objc_protocols"])
+}
