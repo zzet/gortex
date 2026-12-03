@@ -140,6 +140,10 @@ func (s *Server) refreshPendingSourceRecord(record *mutationCommitRecord) {
 }
 
 func (s *Server) applyPendingSourceReceipt(record *mutationCommitRecord, snap mutationCommitSnapshot, receipt *mutationReceipt) {
+	if receipt.reconcileCommitSeq != 0 && (receipt.id != snap.ReindexReceipt || receipt.reconcileCommitSeq != snap.CommitSeq ||
+		receipt.reconcileBlob != snap.NewSHA || receipt.path != record.absPath || snap.CheckoutID != "") {
+		return
+	}
 	receipt.mu.RLock()
 	recovered := receipt.barrierRecoveredGeneration > 0 && receipt.checkoutID == snap.CheckoutID && receipt.checkoutIncarnation == snap.CheckoutIncarnation
 	receipt.mu.RUnlock()
