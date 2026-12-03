@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -203,10 +204,25 @@ func dumpEdgesExact(t *testing.T, store *Store) []string {
 	return out
 }
 
+// conversionExec runs one conversion chunk: the payload and the generation.
+type conversionExec func(tx *sql.Tx, updateKind bool, payload string, viewGen int64) (sql.Result, error)
+
+// legacyConversionExec runs the legacy single statement.
+func legacyConversionExec(tx *sql.Tx, updateKind bool, payload string, viewGen int64) (sql.Result, error) {
+	return tx.Exec(legacyResolvedConversionUpdateJSONStatement(updateKind), payload, viewGen)
+}
+
+// productionConversionExec stages and applies one chunk as the production
+// transaction does.
+func productionConversionExec(tx *sql.Tx, updateKind bool, payload string, viewGen int64) (sql.Result, error) {
+	return applyEdgeUpdateMatches(tx, sqliteResolvedConversionMatchJSONStatement(updateKind),
+		[]any{payload, viewGen}, sqliteResolvedConversionApplySQL(updateKind))
+}
+
 // runConversionStatement drives one conversion arm exactly as the production
 // transaction does — same candidate filter, same payload chunks, same bound
-// generation — but through the given statement text.
-func runConversionStatement(t *testing.T, store *Store, batch []graph.EdgeReindex, statement func(bool) string) []int64 {
+// generation — but through the given statements.
+func runConversionStatement(t *testing.T, store *Store, batch []graph.EdgeReindex, exec conversionExec) []int64 {
 	t.Helper()
 	mutations, err := sqliteReindexMutations(batch)
 	require.NoError(t, err)
@@ -229,7 +245,7 @@ func runConversionStatement(t *testing.T, store *Store, batch []graph.EdgeReinde
 		for start := 0; start < len(candidates); {
 			payload, rowCount, err := encodeResolvedConversionRows(candidates[start:], updateKind)
 			require.NoError(t, err)
-			result, err := tx.Exec(statement(updateKind), payload, store.viewGen)
+			result, err := exec(tx, updateKind, payload, store.viewGen)
 			require.NoError(t, err)
 			n, err := result.RowsAffected()
 			require.NoError(t, err)
@@ -262,8 +278,8 @@ func TestResolvedConversionUpdateMatchesLegacyStatement(t *testing.T) {
 			pinned, pinnedBatch := open("pinned.sqlite")
 			require.Equal(t, dumpEdgesExact(t, legacy), dumpEdgesExact(t, pinned), "fixtures must seed identically")
 
-			legacyAffected := runConversionStatement(t, legacy, legacyBatch, legacyResolvedConversionUpdateJSONStatement)
-			pinnedAffected := runConversionStatement(t, pinned, pinnedBatch, sqliteResolvedConversionUpdateJSONStatement)
+			legacyAffected := runConversionStatement(t, legacy, legacyBatch, legacyConversionExec)
+			pinnedAffected := runConversionStatement(t, pinned, pinnedBatch, productionConversionExec)
 			require.Equal(t, legacyAffected, pinnedAffected, "affected-row counts drive the repair path")
 			require.Greater(t, len(pinnedAffected), 2, "fixture must span more than one chunk")
 			total := int64(0)
@@ -336,26 +352,32 @@ func TestResolvedConversionUpdatePlanDrivesFromPayload(t *testing.T) {
 	derived := store.AtGeneration(conversionFixtureGeneration)
 
 	check := func(label string) {
-		for _, updateKind := range []bool{false, true} {
-			plan := explainQueryPlanArgs(t, derived, sqliteResolvedConversionUpdateJSONStatement(updateKind), "[]", conversionFixtureGeneration)
-			joined := strings.Join(plan, "\n")
-			jsonAt, probeAt := -1, -1
-			for i, line := range plan {
-				if strings.Contains(line, "json_each") && jsonAt < 0 {
-					jsonAt = i
-				}
-				if strings.HasPrefix(line, "SEARCH e USING") && strings.Contains(line, "from_id=?") &&
-					strings.Contains(line, "view_gen=?") && probeAt < 0 {
-					probeAt = i
-				}
-				require.False(t, strings.HasPrefix(line, "SCAN e") || strings.HasPrefix(line, "SCAN edges"),
-					"%s updateKind=%t: edges must never be scanned:\n%s", label, updateKind, joined)
+		withReceiverPlanLockWriter(t, derived, func(ctx context.Context, conn *sql.Conn) {
+			if _, err := conn.ExecContext(ctx, edgeUpdateMatchTableSQL); err != nil {
+				t.Fatalf("create match table: %v", err)
 			}
-			require.True(t, jsonAt >= 0 && probeAt > jsonAt,
-				"%s updateKind=%t: json_each must drive an identity probe of edges:\n%s", label, updateKind, joined)
-			require.Contains(t, joined, "SEARCH edges USING INTEGER PRIMARY KEY (rowid=?)",
-				"%s updateKind=%t: the update must reach its target by rowid", label, updateKind)
-		}
+			for _, updateKind := range []bool{false, true} {
+				plan := explainOnConn(t, ctx, conn, sqliteResolvedConversionMatchJSONStatement(updateKind), "[]", conversionFixtureGeneration)
+				joined := strings.Join(plan, "\n")
+				jsonAt, probeAt := -1, -1
+				for i, line := range plan {
+					if strings.Contains(line, "json_each") && jsonAt < 0 {
+						jsonAt = i
+					}
+					if strings.HasPrefix(line, "SEARCH e USING") && strings.Contains(line, "from_id=?") &&
+						strings.Contains(line, "view_gen=?") && probeAt < 0 {
+						probeAt = i
+					}
+					require.False(t, strings.HasPrefix(line, "SCAN e") || strings.HasPrefix(line, "SCAN edges"),
+						"%s updateKind=%t: edges must never be scanned:\n%s", label, updateKind, joined)
+				}
+				require.True(t, jsonAt >= 0 && probeAt > jsonAt,
+					"%s updateKind=%t: json_each must drive an identity probe of edges:\n%s", label, updateKind, joined)
+				apply := strings.Join(explainOnConn(t, ctx, conn, sqliteResolvedConversionApplySQL(updateKind)), "\n")
+				require.Contains(t, apply, "SEARCH edges USING INTEGER PRIMARY KEY (rowid=?)",
+					"%s updateKind=%t: the update must reach its target by rowid", label, updateKind)
+			}
+		})
 	}
 	check("no stats")
 	store.writeMu.Lock()

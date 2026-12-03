@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -38,7 +39,7 @@ func TestResolverVersionIsStable(t *testing.T) {
 	if first != second {
 		t.Fatalf("two reads of the resolution contract disagree: %q then %q", first, second)
 	}
-	if !strings.HasPrefix(first, "resolver-13:") {
+	if !strings.HasPrefix(first, "resolver-"+strconv.Itoa(ResolutionSemanticsVersion)+":") {
 		t.Fatalf("the version %q does not name the semantics version it was produced under", first)
 	}
 }

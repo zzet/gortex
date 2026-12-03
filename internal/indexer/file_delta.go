@@ -930,6 +930,12 @@ func pairMetadataEdgeRefreshes(graphPath string, priorByID map[string]*graph.Nod
 }
 
 func metadataEdgeRefreshes(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge) ([]graph.EdgeReindex, bool) {
+	return metadataEdgeRefreshesWithNuxt(g, graphPath, priorNodes, freshNodes, freshEdges, nil)
+}
+
+// metadataEdgeRefreshesWithNuxt is metadataEdgeRefreshes with the indexer's
+// Nuxt auto-import predicate for the scoped JS/TS reuse pruning.
+func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge, hasNuxtBinding func(caller, name string) bool) ([]graph.EdgeReindex, bool) {
 	if len(freshNodes) == 0 {
 		return nil, false
 	}
@@ -960,6 +966,7 @@ func metadataEdgeRefreshes(g graph.Store, graphPath string, priorNodes, freshNod
 		// refuse. Bail to the structural path, which re-resolves.
 		return nil, false
 	}
+	pruneJSReuseForStage(graphPath, reuse, priorNodes, freshNodes, freshEdges, hasNuxtBinding)
 	applyResolvedOutEdges(g, freshEdges, reuse, newIDs)
 
 	for _, edge := range freshEdges {
@@ -1025,7 +1032,7 @@ func (idx *Indexer) applyPreparedMetadataRefresh(filePath string, priorNodes []*
 	var edgeUpdates []graph.EdgeReindex
 	if !preserveRawEdges {
 		var ok bool
-		edgeUpdates, ok = metadataEdgeRefreshes(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges)
+		edgeUpdates, ok = metadataEdgeRefreshesWithNuxt(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 		if !ok {
 			return nil, false, false
 		}

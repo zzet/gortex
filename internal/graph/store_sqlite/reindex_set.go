@@ -514,13 +514,14 @@ func updateSQLiteResolvedConversionsTxLimited(
 		}
 		candidates = append(candidates, mutation)
 	}
-	query := sqliteResolvedConversionUpdateJSONStatement(updateKind)
+	stage := sqliteResolvedConversionMatchJSONStatement(updateKind)
+	apply := sqliteResolvedConversionApplySQL(updateKind)
 	for start := 0; start < len(candidates); {
 		payload, rowCount, encodeErr := encodeResolvedConversionRows(candidates[start:], updateKind)
 		if encodeErr != nil {
 			return updatedRows, statements, repairDeletes, repairInserts, encodeErr
 		}
-		result, execErr := countEdgeWrite(tx.Exec(query, payload, viewGen))
+		result, execErr := countEdgeWrite(applyEdgeUpdateMatches(tx, stage, []any{payload, viewGen}, apply))
 		if execErr != nil {
 			return updatedRows, statements, repairDeletes, repairInserts, execErr
 		}
@@ -652,13 +653,14 @@ func resolvedConversionJSONRow(mutation sqliteReindexMutation, updateKind bool) 
 	return out
 }
 
-// sqliteResolvedConversionUpdateJSONStatement is the resolved-conversion
-// update arm over a json_each relation: the whole chunk rides ONE bound
-// variable, where the per-row VALUES form paid the driver's bind cost for
-// 15-16 parameters per row. meta travels hex-encoded (binary; see
-// encodeResolvedConversionRows) and unhex() restores the exact bytes; JSON
-// numbers and nulls land as INTEGER/REAL/NULL, with column affinity settling
-// confidence to REAL.
+// sqliteResolvedConversionMatchJSONStatement stages the resolved-conversion
+// update arm over a json_each relation (edge_update_matches.go): the whole
+// chunk rides ONE bound variable, where the per-row VALUES form paid the
+// driver's bind cost for 15-16 parameters per row. meta travels hex-encoded
+// (binary; see encodeResolvedConversionRows) and unhex() restores the exact
+// bytes; JSON numbers and nulls land as INTEGER/REAL/NULL, with the edges
+// column affinity settling confidence to REAL when the apply step writes it.
+// It binds (payload, generation).
 //
 // The join order is pinned, not left to the planner. json_each reports a
 // constant cost of 1 per scan, so an UPDATE ... FROM json_each(?) joined on
@@ -667,18 +669,20 @@ func resolvedConversionJSONRow(mutation sqliteReindexMutation, updateKind bool) 
 // entire chunk payload. A chunk of c rows over a generation of G edges cost
 // O(G * c * row bytes), and the whole reindex O(G * N) — a 10k-edge
 // generation took minutes and a 200k-edge sparse build held the writer gate
-// for an hour. The target CTE drives from the patch with CROSS JOIN, so every
-// patch row is one indexed probe of edges on its full logical identity, and
-// the MATERIALIZED id list reaches the UPDATE through the rowid: the only
-// access path for the target is an INTEGER PRIMARY KEY lookup per hit. The
-// JSON payload is parsed exactly once per statement.
-func sqliteResolvedConversionUpdateJSONStatement(updateKind bool) string {
-	newKindColumn, kindSet, shift := "", "", 0
+// for an hour. A later UPDATE ... FROM over a MATERIALIZED target CTE still
+// let the planner reorder the outer join, and under tiny stale sqlite_stat1 it
+// scanned every edge of every generation (edges_by_generation). Here the patch
+// drives with CROSS JOIN, every patch row is one probe of the identity index,
+// and the apply step reaches each matched edge through its rowid. The JSON
+// payload is parsed exactly once per chunk. The plan dedupes old identities,
+// so each edge is staged at most once.
+func sqliteResolvedConversionMatchJSONStatement(updateKind bool) string {
+	newKindColumn, kindTargetCol, kindSourceCol, shift := "", "", "", 0
 	if updateKind {
 		newKindColumn = `
 			value ->> 6 AS new_kind,`
-		kindSet = `
-			kind = t.new_kind,`
+		kindTargetCol = `kind, `
+		kindSourceCol = `p.new_kind, `
 		shift = 1
 	}
 	col := func(i int) string { return fmt.Sprintf("value ->> %d", i+shift) }
@@ -698,30 +702,38 @@ func sqliteResolvedConversionUpdateJSONStatement(updateKind bool) string {
 			` + col(12) + ` AS resolve_terminal,
 			` + col(13) + ` AS resolve_terminal_reason,
 			` + col(14) + ` AS semantic_source
-		FROM json_each(?)),
-	target AS MATERIALIZED (SELECT e.id AS edge_id, p.*
-		FROM patch AS p
-		CROSS JOIN edges AS e
-		WHERE e.from_id = p.old_from_id
-			AND e.to_id = p.old_to_id
-			AND e.kind = p.old_kind
-			AND e.file_path = p.file_path
-			AND e.line = p.line
-			AND e.view_gen = ?)
-	UPDATE OR IGNORE edges
-	SET to_id = t.new_to_id,` + kindSet + `
-		confidence = t.confidence,
-		confidence_label = t.confidence_label,
-		origin = t.origin,
-		tier = t.tier,
-		cross_repo = t.cross_repo,
-		meta = t.meta,
-		resolve_terminal = t.resolve_terminal,
-		resolve_terminal_reason = t.resolve_terminal_reason,
-		semantic_source = t.semantic_source
-	FROM target AS t
-	WHERE edges.id = t.edge_id`
+		FROM json_each(?))
+	INSERT INTO temp.edge_update_matches(edge_id, to_id, ` + kindTargetCol + `confidence, confidence_label, origin, tier,
+		cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source)
+	SELECT e.id, p.new_to_id, ` + kindSourceCol + `p.confidence, p.confidence_label, p.origin, p.tier,
+		p.cross_repo, p.meta, p.resolve_terminal, p.resolve_terminal_reason, p.semantic_source
+	FROM patch AS p
+	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
+	  ON e.from_id = p.old_from_id
+	 AND e.to_id = p.old_to_id
+	 AND e.kind = p.old_kind
+	 AND e.file_path = p.file_path
+	 AND e.line = p.line
+	 AND e.view_gen = ?`
 }
+
+// sqliteResolvedConversionApplySQL writes the staged conversions; a rebind
+// onto an identity that already exists is ignored and repaired by the caller.
+func sqliteResolvedConversionApplySQL(updateKind bool) string {
+	if updateKind {
+		return resolvedConversionApplyWithKindSQL
+	}
+	return resolvedConversionApplySQL
+}
+
+var (
+	resolvedConversionApplySQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
+		"to_id", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
+	resolvedConversionApplyWithKindSQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
+		"to_id", "kind", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
+)
 
 // sqliteReindexRowsTxLimited reads the stored rows the simulator compares
 // against. It binds the generation the deletes and inserts below use, so the
