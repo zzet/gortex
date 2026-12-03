@@ -77,7 +77,12 @@ func uniqueEvictPaths(filePaths []string) []string {
 // EvictFilesWithNodeIDs it returns write errors instead of panicking: a
 // refused write leaves the graph and the digest as they were. A nil error
 // always means the cleared digest is durable.
-func (s *Store) EvictFilesWithNodeIDsAndFence(filePaths, nodeIDs []string, fenceRepo string) (nodesRemoved, edgesRemoved int, err error) {
+//
+// keep names incoming edges the caller re-adds unchanged in its next
+// AddBatch: their rows survive the eviction instead of being deleted and
+// inserted again (AddBatch ignores an edge already present). Each kept edge
+// must target a node the caller re-adds; until then it dangles.
+func (s *Store) EvictFilesWithNodeIDsAndFence(filePaths, nodeIDs []string, fenceRepo string, keep []*graph.Edge) (nodesRemoved, edgesRemoved int, err error) {
 	paths := uniqueEvictPaths(filePaths)
 	if len(paths) == 0 {
 		return 0, 0, s.SetTSAliasDigest(fenceRepo, "")
@@ -86,7 +91,27 @@ func (s *Store) EvictFilesWithNodeIDsAndFence(filePaths, nodeIDs []string, fence
 	if !ok {
 		return 0, 0, s.SetTSAliasDigest(fenceRepo, "")
 	}
-	return s.evictByPredicateFenced(evictFilesPredicate, pathsJSON, evictThisGeneration, true, fenceRepo, nodeIDs...)
+	keepJSON, err := keptEdgeKeysJSON(keep)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.evictByPredicateFenced(evictFilesPredicate, pathsJSON, evictThisGeneration, true, fenceRepo, keepJSON, nodeIDs...)
+}
+
+// keptEdgeKeysJSON encodes the logical keys (the edges UNIQUE columns but
+// view_gen) of the edges an eviction keeps; "" for none.
+func keptEdgeKeysJSON(keep []*graph.Edge) (string, error) {
+	keys := make([][5]any, 0, len(keep))
+	for _, e := range keep {
+		if e != nil {
+			keys = append(keys, [5]any{e.From, e.To, string(e.Kind), e.FilePath, e.Line})
+		}
+	}
+	if len(keys) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(keys)
+	return string(raw), err
 }
 
 // evictByPredicate is the common SQLite-native scope eviction path. The
@@ -114,17 +139,18 @@ func (s *Store) evictByPredicate(predicate string, arg any, scope evictScope) (n
 // the receipt can stay complete instead of forcing the whole-graph fallback
 // resolve.
 func (s *Store) evictByPredicateResult(predicate string, arg any, scope evictScope, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
-	return s.evictByPredicateFenced(predicate, arg, scope, false, "", extraNodeIDs...)
+	return s.evictByPredicateFenced(predicate, arg, scope, false, "", "", extraNodeIDs...)
 }
 
 // evictByPredicateFenced is evictByPredicateResult that, when clearAliasFence
 // is set, also clears fenceRepo's ts_alias_state digest in the same
 // transaction. The flag is explicit because a single-repo fenceRepo is "".
-func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictScope, clearAliasFence bool, fenceRepo string, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
+// keepJSON (keptEdgeKeysJSON) lists incoming edges the delete leaves alone.
+func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictScope, clearAliasFence bool, fenceRepo, keepJSON string, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
 	// An administrative sweep changes every view, regardless of the calling
 	// handle. Base invalidation advances every view's mutation witness too.
 	if scope == evictAllGenerations && s.viewGen != baseViewGeneration {
-		return s.atBase().evictByPredicateFenced(predicate, arg, scope, clearAliasFence, fenceRepo, extraNodeIDs...)
+		return s.atBase().evictByPredicateFenced(predicate, arg, scope, clearAliasFence, fenceRepo, keepJSON, extraNodeIDs...)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -304,7 +330,15 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 
 	scopedNodes := `SELECT id FROM nodes WHERE ` + nodeScoped
 	for _, column := range []string{"from_id", "to_id"} {
-		result, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE `+column+` IN (`+scopedNodes+`)`+edgeScope, edgeArgs...))
+		query, args := `DELETE FROM edges WHERE `+column+` IN (`+scopedNodes+`)`+edgeScope, edgeArgs
+		if column == "to_id" && keepJSON != "" {
+			// A kept edge's source survives, so only the incoming delete
+			// could reach it.
+			query += ` AND (from_id, to_id, kind, file_path, line) NOT IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+  json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]') FROM json_each(?))`
+			args = append(append([]any(nil), edgeArgs...), keepJSON)
+		}
+		result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
 		if err != nil {
 			return 0, 0, err
 		}

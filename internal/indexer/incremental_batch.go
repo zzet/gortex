@@ -1380,10 +1380,13 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.deleteSymbolFTS(oldFTSNodeIDs)
 	idx.applyLap("fts_delete")
 	evictBatch := markerBatch
+	var keep []*graph.Edge
 	if fenceBeforeWrite == nil {
 		evictBatch = nil
+	} else {
+		keep = keptCarriedEdges(carried, view, nodes)
 	}
-	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch); err != nil {
+	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
 		idx.bindingWriteErr = err
 		return
 	}
@@ -1896,6 +1899,33 @@ func hasTrackedNpmIncoming(evicted map[string]struct{}, incoming map[string][]*g
 		}
 	}
 	return false
+}
+
+// keptCarriedEdges is the part of carried an eviction may leave in place: an
+// edge still read as-is from the prior view (so its row is unchanged) into a
+// node the batch re-adds. The AddBatch that re-states carried ignores an edge
+// already present, so a kept edge costs no write. A copy the restub rebuilt
+// (an arg_of moved to its owner) or an edge it retargeted is re-added as before.
+func keptCarriedEdges(carried []*graph.Edge, view incrementalPriorView, nodes []*graph.Node) []*graph.Edge {
+	if len(carried) == 0 {
+		return nil
+	}
+	readded := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if n != nil {
+			readded[n.ID] = struct{}{}
+		}
+	}
+	var keep []*graph.Edge
+	for _, e := range carried {
+		if e == nil {
+			continue
+		}
+		if _, ok := readded[e.To]; ok && slices.Contains(view.inByNode[e.To], e) {
+			keep = append(keep, e)
+		}
+	}
+	return keep
 }
 
 func restubIncomingRefsFromViewWithCallers(

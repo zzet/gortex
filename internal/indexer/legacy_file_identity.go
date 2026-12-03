@@ -109,16 +109,17 @@ func mergeLegacyFilePrior(native string, prior, legacyNodes []*graph.Node) ([]*g
 }
 
 func (idx *Indexer) evictFileIdentities(paths, legacyIDs, legacyPaths []string) {
-	_ = idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, nil)
+	_ = idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, nil, nil)
 }
 
 // evictFileIdentitiesWithFence evicts like evictFileIdentities and, when the
 // batch's resolution fence is still deferred on a concrete SQLite store,
-// clears the alias digest in the eviction's own transaction. It returns only
-// that folded write's error, before anything was evicted.
-func (idx *Indexer) evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths []string, markerBatch *reparsePendingEnrichmentBatch) error {
+// clears the alias digest in the eviction's own transaction and leaves the
+// keep edges (keptCarriedEdges) in place. It returns only that folded write's
+// error, before anything was evicted.
+func (idx *Indexer) evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths []string, markerBatch *reparsePendingEnrichmentBatch, keep []*graph.Edge) error {
 	if store, fold := idx.foldsResolutionFence(markerBatch); fold {
-		if _, _, err := store.EvictFilesWithNodeIDsAndFence(paths, legacyIDs, idx.repoPrefix); err != nil {
+		if _, _, err := store.EvictFilesWithNodeIDsAndFence(paths, legacyIDs, idx.repoPrefix, keep); err != nil {
 			return err
 		}
 		idx.noteFoldedResolutionFence(markerBatch)

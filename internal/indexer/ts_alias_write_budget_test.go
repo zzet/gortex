@@ -162,12 +162,12 @@ func TestFoldedFence_EvictFilesWithNodeIDsAndFence(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	require.NoError(t, store.SetTSAliasDigest("", "d1"))
-	_, _, err = store.EvictFilesWithNodeIDsAndFence([]string{"src/absent.ts"}, nil, "")
+	_, _, err = store.EvictFilesWithNodeIDsAndFence([]string{"src/absent.ts"}, nil, "", nil)
 	require.NoError(t, err)
 	requireAliasDigest(t, store, "", "no candidates still fences")
 
 	require.NoError(t, store.SetTSAliasDigest("", "d2"))
-	_, _, err = store.EvictFilesWithNodeIDsAndFence(nil, nil, "")
+	_, _, err = store.EvictFilesWithNodeIDsAndFence(nil, nil, "", nil)
 	require.NoError(t, err)
 	requireAliasDigest(t, store, "", "no paths still fences")
 
