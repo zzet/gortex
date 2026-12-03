@@ -548,6 +548,16 @@ type storeCore struct {
 	// health probe. Written only under writeMu, by syncBulkWindowLocked.
 	bulkWindowOpen atomic.Bool
 
+	// bulkQueryIndexesUnavailable is published before cold-load index removal
+	// and survives abort until repair finishes or falls back. Admission must not
+	// take writeMu: index rebuilds hold it for seconds or minutes.
+	bulkQueryIndexesUnavailable atomic.Bool
+	// bulkQueryFallback is guarded by writeMu and lasts until the next cold window.
+	bulkQueryFallback      bool
+	bulkQueryWindow        atomic.Uint64
+	bulkQueryReadyPending  atomic.Bool
+	bulkQueryReadyCallback atomic.Pointer[func()]
+
 	// denseIndexesMissing holds the dense indexes a cold bulk window closed
 	// without rebuilding (its seal failed, or it was aborted before sealing),
 	// in bulkDroppableIndexes order and each with the DDL that builds it; nil

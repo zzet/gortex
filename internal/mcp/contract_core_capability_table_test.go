@@ -129,7 +129,9 @@ type (
 	capLastFirstIndexDrains interface {
 		LastFirstIndexDrains() map[string]graph.FirstIndexDrain
 	}
-	capRepoPrefixes interface{ RepoPrefixes() []string }
+	capRepoPrefixes                interface{ RepoPrefixes() []string }
+	capBulkQueryIndexesUnavailable interface{ BulkQueryIndexesUnavailable() bool }
+	capSetBulkQueryReadyCallback   interface{ SetBulkQueryReadyCallback(func()) }
 )
 
 // contractCoreCapabilityTable lists every optional interface the SQLite store
@@ -235,6 +237,8 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"Store", capOf[graph.Store], capDropped, "the whole backend contract; a request reader is never the store"},
 		{"local:WALReclaimStats", capOf[walReclaimSnapshotReader], capDropped, capReasonBackend + " (physical store counters, never selected graph state)"},
 		{"local:LastFirstIndexDrains", capOf[capLastFirstIndexDrains], capDropped, capReasonBackend + " (shared-store drain observations, never selected graph state)"},
+		{"local:BulkQueryIndexesUnavailable", capOf[capBulkQueryIndexesUnavailable], capDropped, capReasonBackend + " (physical query-index admission, independent of the selected view)"},
+		{"local:SetBulkQueryReadyCallback", capOf[capSetBulkQueryReadyCallback], capDropped, capReasonBackend + " (physical index-restoration notification, not a request-reader capability)"},
 		{"local:WALPassiveStats", capOf[walPassiveSnapshotReader], capDropped, capReasonBackend + " (physical checkpoint counters, never selected graph state)"},
 		{"local:AnnounceInteractiveRead", capOf[interactiveReadAnnouncer], capDropped, capReasonBackend + " (call-scoped physical store cooperation, never selected graph authority)"},
 		{"AnalysisGenerationStore", capOf[graph.AnalysisGenerationStore], capDropped, capReasonBackend},

@@ -475,6 +475,10 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 		return
 	}
 
+	s.bulkQueryWindow.Add(1)
+	s.bulkQueryFallback = false
+	s.bulkQueryIndexesUnavailable.Store(true)
+
 	// Drop the droppable secondary indexes; rebuilt in one pass at
 	// FlushBulk. Best-effort: a failed drop just means that index keeps
 	// being maintained per-row (slower, still correct), so it is not fatal.
@@ -951,6 +955,7 @@ type bulkWindowExit struct {
 // NORMAL connection, and it must not wait for a second writer slot while the
 // bulk connection is still pinned, so neither step may move under the gate.
 func (s *Store) finishBulkWindowExit(exit bulkWindowExit) error {
+	s.notifyBulkQueryReady()
 	if exit.residueBoundary != "" {
 		s.scheduleWALDrainAboveLine(exit.residue, exit.residueBoundary)
 	}
@@ -1399,9 +1404,36 @@ func (s *Store) noteDenseIndexesMissingLocked(ctx context.Context, conn *sql.Con
 	}
 }
 
+// BulkQueryIndexesUnavailable reports whether cold loading still owes its
+// query indexes and has not fallen back after an unsuccessful repair attempt.
+// It never waits on SQL or the writer gate. Generation loads retain indexes.
+func (s *Store) BulkQueryIndexesUnavailable() bool {
+	return s.bulkQueryIndexesUnavailable.Load()
+}
+
+// SetBulkQueryReadyCallback installs the physical store owner's readiness hook.
+// It runs outside writeMu when query admission reopens, including fallback.
+func (s *Store) SetBulkQueryReadyCallback(callback func()) {
+	s.bulkQueryReadyCallback.Store(&callback)
+}
+
+func (s *Store) notifyBulkQueryReady() {
+	if s.BulkQueryIndexesUnavailable() || !s.bulkQueryReadyPending.Swap(false) {
+		return
+	}
+	if callback := s.bulkQueryReadyCallback.Load(); callback != nil && *callback != nil {
+		(*callback)()
+	}
+}
+
 // setDenseIndexesMissingLocked replaces the missing-index record. The caller
 // holds writeMu; the slice is never modified after it is published.
 func (s *Store) setDenseIndexesMissingLocked(missing []bulkDroppableIndex) {
+	unavailable := len(missing) != 0 && !s.bulkQueryFallback
+	wasUnavailable := s.bulkQueryIndexesUnavailable.Swap(unavailable)
+	if wasUnavailable && !unavailable {
+		s.bulkQueryReadyPending.Store(true)
+	}
 	if len(missing) == 0 {
 		s.denseIndexesMissing.Store(nil)
 		return
