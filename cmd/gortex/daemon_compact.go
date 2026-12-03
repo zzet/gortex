@@ -325,7 +325,13 @@ func runIncrementalReclaimSlicesContext(ctx context.Context, ic storeIncremental
 			return 0, false
 		}
 		fi, statErr := os.Stat(ic.Path())
-		if statErr != nil || fi.Size() <= total+incrementalVacuumCushionBytes {
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return 0, false
+			}
+			return 0, incrementalReclaimProbeFailed(ctx, "store file size", statErr, logger)
+		}
+		if fi.Size() <= total+incrementalVacuumCushionBytes {
 			return 0, false
 		}
 		retryBusy, _ := handleTruncateReclaimedResult(ctx, wt.TruncateReclaimedFileContext(ctx), logger)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -812,6 +813,180 @@ func TestIncrementalVacuumRechecksWALUnderWriterLock(t *testing.T) {
 		reclaimed, _, err := run(t, s, func() {})
 		if err != nil || reclaimed <= 0 {
 			t.Fatalf("slice with no interleaved commit: reclaimed=%d err=%v", reclaimed, err)
+		}
+	})
+}
+
+// A Windows reconciliation checkpoint can report success while leaving the
+// main file's physical size unchanged (SQLite's winTruncate swallows
+// ERROR_USER_MAPPED_FILE when another handle maps the file). Truncation must
+// verify the physical size before returning nil so callers keep retry
+// eligibility instead of clearing maintenance debt.
+func TestTruncateReclaimedFileDefersWhenCheckpointLeavesFileUnshrunk(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("successful checkpoint with unchanged file size defers and retries", func(t *testing.T) {
+		t.Setenv("GORTEX_SQLITE_MMAP_MB", "0")
+		path := filepath.Join(t.TempDir(), "unshrunk.sqlite")
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedPaddedFiles(t, s, "p", 20, 50)
+		for f := 1; f < 20; f++ {
+			s.EvictFile(fmt.Sprintf("p/f%03d.go", f))
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		// Leave some freelist pages (matching the daemon's cushion) so the
+		// reopened empty-WAL retry exercises the post-WAL-reset truncation path.
+		reclaimed, remaining, err := s.IncrementalVacuumSliceContext(ctx, 128)
+		if err != nil || reclaimed <= 0 || remaining <= 0 {
+			_ = s.Close()
+			t.Fatalf("seed slice: reclaimed=%d remaining=%d err=%v", reclaimed, remaining, err)
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		_, logicalBytes := s.CompactStats()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Extend the closed database file past logicalBytes to model the
+		// Windows post-slice state where the physical file has not shrunk yet.
+		oversized := logicalBytes + 1<<20
+		if err := os.Truncate(path, oversized); err != nil {
+			t.Fatal(err)
+		}
+		s, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		if got := fileSize(t, path); got != oversized {
+			t.Fatalf("fixture physical size = %d, want %d", got, oversized)
+		}
+
+		previousCkpt := incrementalVacuumTruncateCheckpoint
+		t.Cleanup(func() { incrementalVacuumTruncateCheckpoint = previousCkpt })
+		checkpointCalls := 0
+		incrementalVacuumTruncateCheckpoint = func(ctx context.Context, q walCheckpointQueryer, mode string) (walCheckpointResult, error) {
+			checkpointCalls++
+			// Report a complete, successful checkpoint without actually
+			// shrinking the file on disk.
+			return walCheckpointResult{Busy: 0, WALFrames: 1, CheckpointedFrames: 1}, nil
+		}
+
+		err = s.runMaintenance(ctx, maintenanceIncrementalVacuum, true, func(runCtx context.Context) error {
+			return s.truncateReclaimedFile(ctx, runCtx)
+		})
+		if checkpointCalls != 1 {
+			t.Fatalf("checkpoint calls = %d, want 1", checkpointCalls)
+		}
+		if !errors.Is(err, ErrMaintenanceBusy) {
+			t.Fatalf("truncateReclaimedFile with unchanged file size = %v, want ErrMaintenanceBusy", err)
+		}
+		if got := fileSize(t, path); got != oversized {
+			t.Fatalf("physical size changed unexpectedly: %d, want %d", got, oversized)
+		}
+
+		// Once the real checkpoint runs and physically shrinks the file,
+		// retry succeeds and clears the debt.
+		incrementalVacuumTruncateCheckpoint = previousCkpt
+		err = s.runMaintenance(ctx, maintenanceIncrementalVacuum, true, func(runCtx context.Context) error {
+			return s.truncateReclaimedFile(ctx, runCtx)
+		})
+		if err != nil {
+			t.Fatalf("retry truncateReclaimedFile: %v", err)
+		}
+		if got := fileSize(t, path); got > logicalBytes {
+			t.Fatalf("physical size after retry = %d, want <= %d", got, logicalBytes)
+		}
+	})
+
+	t.Run("windows external mapped view keeps debt until released", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("NTFS ERROR_USER_MAPPED_FILE behavior is Windows-specific")
+		}
+		t.Setenv("GORTEX_SQLITE_MMAP_MB", "")
+		path := filepath.Join(t.TempDir(), "mapped.sqlite")
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		seedPaddedFiles(t, s, "p", 30, 50)
+		if err := s.CheckpointWAL(); err != nil {
+			t.Fatal(err)
+		}
+		for f := 1; f < 30; f++ {
+			s.EvictFile(fmt.Sprintf("p/f%03d.go", f))
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			reclaimed, remaining, err := s.IncrementalVacuumSliceContext(ctx, 256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reclaimed == 0 || remaining == 0 {
+				break
+			}
+		}
+		_, logicalBytes := s.CompactStats()
+		physicalBefore := fileSize(t, path)
+		if physicalBefore <= logicalBytes {
+			t.Fatalf("fixture physical size %d <= logical %d", physicalBefore, logicalBytes)
+		}
+
+		// Map the main file via an external connection outside the store's
+		// reader pools and read gate, with no active SQLite transaction.
+		extDB, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extClosed := false
+		t.Cleanup(func() {
+			if !extClosed {
+				_ = extDB.Close()
+			}
+		})
+		extDB.SetMaxOpenConns(1)
+		if _, err := extDB.ExecContext(ctx, `PRAGMA mmap_size = 268435456`); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := extDB.QueryRowContext(ctx, `SELECT count(*) FROM nodes`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+
+		err = s.TruncateReclaimedFileContext(ctx)
+		if !errors.Is(err, ErrMaintenanceBusy) {
+			t.Fatalf("TruncateReclaimedFileContext under external mmap = %v, want ErrMaintenanceBusy", err)
+		}
+		if got := fileSize(t, path); got != physicalBefore {
+			t.Fatalf("physical size under external mmap = %d, want unchanged %d", got, physicalBefore)
+		}
+		if snap, ok := readWALIndexSnapshot(path); !ok || snap.PendingFrames() != 0 {
+			t.Fatalf("expected checkpoint to succeed with 0 pending frames, got ok=%v pending=%d", ok, snap.PendingFrames())
+		}
+
+		if err := extDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		extClosed = true
+
+		if err := s.TruncateReclaimedFileContext(ctx); err != nil {
+			t.Fatalf("retry TruncateReclaimedFileContext after releasing external mmap: %v", err)
+		}
+		if got := fileSize(t, path); got > logicalBytes {
+			t.Fatalf("physical size after retry = %d, want <= %d", got, logicalBytes)
 		}
 	})
 }

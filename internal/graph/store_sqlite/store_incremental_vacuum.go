@@ -54,6 +54,12 @@ const (
 // can still grow the log. Nil in production.
 var incrementalVacuumBeforeSliceLock func()
 
+// incrementalVacuumTruncateCheckpoint runs the final PASSIVE checkpoint in
+// truncateReclaimedFile. Overridden only by tests to simulate SQLite's
+// winTruncate swallowing ERROR_USER_MAPPED_FILE (checkpoint reports success
+// while the physical file size stays unchanged) on every OS.
+var incrementalVacuumTruncateCheckpoint = checkpointWALOnceOn
+
 // incrementalVacuumWALBudgetBytes is the log size above which a slice first
 // drains the WAL instead of adding frames to it: every moved page is written to
 // the WAL, and a reader pinning an old snapshot would otherwise let a long pass
@@ -498,6 +504,23 @@ func (s *Store) readerPools() []*sql.DB {
 	return pools
 }
 
+// statReclaimedFileSize returns the main database file's physical size on disk.
+// A missing file reports exists=false; any other stat error defers (or returns
+// ctx.Err) so truncation never clears debt without confirming the size.
+func statReclaimedFileSize(ctx context.Context, path, step string) (size int64, exists bool, err error) {
+	fi, statErr := os.Stat(path)
+	if statErr == nil {
+		return fi.Size(), true, nil
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
+		return 0, false, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, false, ctxErr
+	}
+	return 0, false, fmt.Errorf("%w: %s: %s: %w", ErrMaintenanceBusy, maintenanceIncrementalVacuum, step, statErr)
+}
+
 // TruncateReclaimedFileContext makes the file's physical size match the page
 // count incremental_vacuum committed. On Unix the slice's checkpoint already
 // did that, so it is a no-op there.
@@ -508,9 +531,12 @@ func (s *Store) readerPools() []*sql.DB {
 // checkpoint reports success and the file keeps its size. So this unmaps the
 // writer connection, closes the readers' idle connections with the read gate
 // briefly closed, commits one no-op page so a checkpoint has a frame carrying
-// the page count to backfill, and backfills it on the writer connection, whose
-// truncation then succeeds. It runs once per reclamation pass and holds
-// readers off for at most walResidueTruncateBudget.
+// the page count to backfill, backfills it on the writer connection, and
+// verifies the physical size on disk before returning nil. If an external
+// mapping still prevented NTFS from shrinking the file, it returns
+// ErrMaintenanceBusy so callers keep retry eligibility instead of clearing
+// maintenance debt. It runs once per reclamation pass and holds readers off
+// for at most walResidueTruncateBudget.
 func (s *Store) TruncateReclaimedFileContext(ctx context.Context) error {
 	if runtime.GOOS != "windows" {
 		return nil
@@ -551,7 +577,14 @@ func (s *Store) truncateReclaimedFile(ctx, runCtx context.Context) (err error) {
 	if statErr != nil {
 		return classifyIncrementalVacuumErr(ctx, runCtx, statYielded, "logical size", statErr)
 	}
-	if fi, err := os.Stat(s.dbPath); err != nil || logicalBytes <= 0 || fi.Size() <= logicalBytes {
+	if logicalBytes <= 0 {
+		return nil
+	}
+	physicalSize, exists, err := statReclaimedFileSize(ctx, s.dbPath, "stat before truncate")
+	if err != nil {
+		return err
+	}
+	if !exists || physicalSize <= logicalBytes {
 		return nil // already at its logical size
 	}
 	// Backfill first, without the writer or the read gate, so the closed-gate
@@ -599,7 +632,14 @@ func (s *Store) truncateReclaimedFile(ctx, runCtx context.Context) (err error) {
 		return classifyIncrementalVacuumErr(ctx, runCtx, false, "page count", err)
 	}
 	logicalBytes = pageSize * pageCount
-	if fi, err := os.Stat(s.dbPath); err != nil || fi.Size() <= logicalBytes {
+	if logicalBytes <= 0 {
+		return nil
+	}
+	physicalBefore, exists, err := statReclaimedFileSize(ctx, s.dbPath, "stat before truncate")
+	if err != nil {
+		return err
+	}
+	if !exists || physicalBefore <= logicalBytes {
 		return nil
 	}
 
@@ -662,10 +702,6 @@ func (s *Store) truncateReclaimedFile(ctx, runCtx context.Context) (err error) {
 
 	// One shared budget for everything done while readers are held off.
 	truncYielded, truncErr := s.boundedStep(runCtx, walResidueTruncateBudget, func(truncCtx context.Context) error {
-		var version int64
-		if err := conn.QueryRowContext(truncCtx, `PRAGMA user_version`).Scan(&version); err != nil {
-			return err
-		}
 		committed := false
 		defer func() {
 			if !committed {
@@ -675,6 +711,23 @@ func (s *Store) truncateReclaimedFile(ctx, runCtx context.Context) (err error) {
 		if _, err := conn.ExecContext(truncCtx, `BEGIN IMMEDIATE`); err != nil {
 			return err
 		}
+		// If a WAL reset or restart emptied the WAL after the last slice,
+		// SQLite's pager initializes dbSize from the oversized physical file
+		// rather than page 1's page_count. One incremental_vacuum step sets
+		// bDoTruncate so COMMIT writes the real page_count into the WAL
+		// header (a no-op when the freelist is already empty).
+		if _, err := conn.ExecContext(truncCtx, `PRAGMA incremental_vacuum(1)`); err != nil {
+			return err
+		}
+		var currentPages int64
+		if err := conn.QueryRowContext(truncCtx, `PRAGMA page_count`).Scan(&currentPages); err != nil {
+			return err
+		}
+		logicalBytes = pageSize * currentPages
+		var version int64
+		if err := conn.QueryRowContext(truncCtx, `PRAGMA user_version`).Scan(&version); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(truncCtx, fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
 			return err
 		}
@@ -682,7 +735,7 @@ func (s *Store) truncateReclaimedFile(ctx, runCtx context.Context) (err error) {
 			return err
 		}
 		committed = true
-		res, err := checkpointWALOnceOn(truncCtx, conn, "PASSIVE")
+		res, err := incrementalVacuumTruncateCheckpoint(truncCtx, conn, "PASSIVE")
 		if err != nil {
 			return err
 		}
@@ -691,5 +744,23 @@ func (s *Store) truncateReclaimedFile(ctx, runCtx context.Context) (err error) {
 		}
 		return nil
 	})
-	return classifyIncrementalVacuumErr(ctx, runCtx, truncYielded, "truncate", truncErr)
+	if truncErr != nil {
+		return classifyIncrementalVacuumErr(ctx, runCtx, truncYielded, "truncate", truncErr)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	// Verify the physical file actually shrank before reporting success: on
+	// Windows, a mapped view held outside our reader pools causes NTFS to
+	// reject SetEndOfFile (ERROR_USER_MAPPED_FILE), which SQLite's winTruncate
+	// swallows as SQLITE_OK. Deferring keeps retry eligibility instead of
+	// clearing maintenance debt.
+	physicalAfter, exists, err := statReclaimedFileSize(ctx, s.dbPath, "stat after truncate")
+	if err != nil {
+		return err
+	}
+	if exists && logicalBytes > 0 && physicalAfter > logicalBytes {
+		return incrementalVacuumBusy(fmt.Sprintf("file did not shrink after checkpoint (before=%d after=%d logical=%d)", physicalBefore, physicalAfter, logicalBytes))
+	}
+	return nil
 }

@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -348,6 +350,143 @@ func TestDaemonCompactionGateCoordination(t *testing.T) {
 		}
 	})
 
+	t.Run("unshrunk windows file keeps pendingReclaim until physical size shrinks", func(t *testing.T) {
+		stub := newIncrementalStub(t, 100*mib, sliceResult{reclaimed: 4 * mib, afterFree: 20 * mib})
+		stub.truncateErr = fmt.Errorf("%w: incremental_vacuum: file did not shrink after checkpoint", store_sqlite.ErrMaintenanceBusy)
+		gate := &daemonCompactionGate{}
+		gate.bootDone.Store(true)
+
+		if !runDaemonPostDrainReclaim(t.Context(), gate, stub, nil) || !gate.pendingReclaim.Load() {
+			t.Fatal("unshrunk file after pass must keep pendingReclaim and retry eligibility")
+		}
+
+		// Follow-up idle tick: freelist is below trigger, file is still oversized,
+		// and truncation still reports unshrunk size.
+		stub.free, stub.total = 20*mib, mib
+		if err := os.WriteFile(stub.path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(stub.path, 40*mib); err != nil {
+			t.Fatal(err)
+		}
+		if !runDaemonPostDrainReclaim(t.Context(), gate, stub, nil) || !gate.pendingReclaim.Load() {
+			t.Fatal("follow-up pass with unchanged file size must keep pendingReclaim")
+		}
+
+		// Once truncation actually shrinks the file and succeeds, debt clears.
+		stub.truncateErr = nil
+		if err := os.Truncate(stub.path, mib); err != nil {
+			t.Fatal(err)
+		}
+		if runDaemonPostDrainReclaim(t.Context(), gate, stub, nil) || gate.pendingReclaim.Load() {
+			t.Fatal("completed truncation must clear pendingReclaim")
+		}
+	})
+
+	t.Run("windows real store keeps pendingReclaim under external mapped view until released", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("NTFS ERROR_USER_MAPPED_FILE behavior is Windows-specific")
+		}
+		t.Setenv("GORTEX_SQLITE_MMAP_MB", "")
+		path := filepath.Join(t.TempDir(), "daemon-reconcile.sqlite")
+		s, err := store_sqlite.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Seed and evict enough rows to leave freelist pages (matching the
+		// daemon's cushion) before simulating a post-WAL-reset oversized file.
+		pad := make([]byte, 2048)
+		for i := range pad {
+			pad[i] = 'x'
+		}
+		nodes := make([]*graph.Node, 0, 100)
+		for i := 0; i < 100; i++ {
+			nodes = append(nodes, &graph.Node{
+				ID:       fmt.Sprintf("p/evict.go::N%d", i),
+				Kind:     graph.KindFunction,
+				Name:     fmt.Sprintf("N%d", i),
+				FilePath: "p/evict.go",
+				Meta:     map[string]any{"pad": string(pad)},
+			})
+		}
+		if err := s.AddBatchChecked(nodes, nil); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		s.AddNode(&graph.Node{ID: "p/keep.go::F", Kind: graph.KindFunction, Name: "F", FilePath: "p/keep.go"})
+		s.EvictFile("p/evict.go")
+		if err := s.CheckpointWAL(); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		freeBytes, logicalBytes := s.CompactStats()
+		if freeBytes <= 0 {
+			_ = s.Close()
+			t.Fatalf("fixture freelist = %d, want > 0", freeBytes)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		oversized := logicalBytes + incrementalVacuumCushionBytes + 4*mib
+		if err := os.Truncate(path, oversized); err != nil {
+			t.Fatal(err)
+		}
+		s, err = store_sqlite.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		extDB, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extClosed := false
+		t.Cleanup(func() {
+			if !extClosed {
+				_ = extDB.Close()
+			}
+		})
+		extDB.SetMaxOpenConns(1)
+		if _, err := extDB.ExecContext(t.Context(), `PRAGMA mmap_size = 268435456`); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := extDB.QueryRowContext(t.Context(), `SELECT count(*) FROM nodes`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+
+		gate := &daemonCompactionGate{}
+		gate.bootDone.Store(true)
+		if !runDaemonPostDrainReclaim(t.Context(), gate, s, nil) || !gate.pendingReclaim.Load() {
+			t.Fatal("real store under external mmap must keep pendingReclaim and retry eligibility")
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() != oversized {
+			t.Fatalf("physical size under external mmap = %d, want unchanged %d", fi.Size(), oversized)
+		}
+
+		if err := extDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		extClosed = true
+
+		core, logs := observer.New(zapcore.DebugLevel)
+		if runDaemonPostDrainReclaim(t.Context(), gate, s, zap.New(core)) || gate.pendingReclaim.Load() {
+			t.Fatalf("retry after releasing external mmap must shrink the file and clear pendingReclaim; logs=%v", logs.All())
+		}
+		fi, err = os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() > logicalBytes {
+			t.Fatalf("physical size after retry = %d, want <= %d", fi.Size(), logicalBytes)
+		}
+	})
 }
 
 // A probe that fails while the daemon runs is transient (a busy or briefly
