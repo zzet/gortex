@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -127,18 +129,31 @@ func TestCommittedSourceReconcileAdmitsAfterPhysicalCommitCancellation(t *testin
 	require.Equal(t, admission.receipt.id, outcome.Receipt)
 	require.Equal(t, mutationGraphPending, srv.mutationStatusPayload(commit)["graph_status"])
 	require.Empty(t, watcher.TierPaths(), "the watcher supplies no pending state for this receipt")
+	heldTarget := first + "/main.go::firstHub"
+	require.NotNil(t, srv.graph.GetNode(heldTarget), "the pending call targets an existing symbol")
 	pending, err := externalVersionRegisteredCall(srv, readCtx, 2, "get_callers", map[string]any{
-		"id": first + "/main.go::firstHub", "require_fresh": true, "freshness_scope": "relations",
+		"id": heldTarget, "require_fresh": true, "freshness_scope": "relations",
 		"wait_deadline": time.Now().Add(150 * time.Millisecond).Format(time.RFC3339Nano), "format": "json", "max_bytes": 0,
 	})
 	require.NoError(t, err)
 	require.True(t, pending.IsError, "a scoped strict read cannot treat a queued canonical reconcile as fresh")
-	require.Contains(t, resultText(pending), "pending")
-	unrelated, err := externalVersionRegisteredCall(srv, readCtx, 3, "get_callers", map[string]any{
-		"id": first + "/independent.go::independentHub", "require_fresh": true, "freshness_scope": "relations", "format": "json", "max_bytes": 0,
+	require.Contains(t, resultText(pending), "require_fresh: relations: pending (1 files)")
+	require.Contains(t, resultText(pending), first+"/main.go")
+	unrelatedTarget := first + "/independent.go::independentHub"
+	unrelated, err := sharedReceiptJSON(srv, readCtx, 3, "get_callers", map[string]any{
+		"id": unrelatedTarget, "require_fresh": true, "freshness_scope": "relations", "format": "json", "max_bytes": 0,
 	})
-	require.NoError(t, err)
-	require.False(t, unrelated.IsError, "an unrelated file must not inherit the waiting reconcile: %s", resultText(unrelated))
+	require.NoError(t, err, "an unrelated file must not inherit the waiting reconcile")
+	var callers []graph.Edge
+	require.NoError(t, json.Unmarshal(unrelated["edges"], &callers))
+	require.Condition(t, func() bool {
+		for _, edge := range callers {
+			if edge.To == unrelatedTarget && edge.From == first+"/independent.go::independentOne" && edge.Kind == graph.EdgeCalls {
+				return true
+			}
+		}
+		return false
+	}, "the unrelated reply must resolve a known caller of its exact target")
 	release()
 	held = false
 	wait, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
@@ -153,9 +168,15 @@ func TestCommittedSourceReconcileAdmitsAfterPhysicalCommitCancellation(t *testin
 	require.Equal(t, mutationGraphFresh, payload["graph_status"])
 	require.Equal(t, true, payload["graph_status_terminal"])
 	require.Equal(t, gitBlobSHA(body), payload["new_sha"])
-	published, err := externalVersionRegisteredCall(srv, readCtx, 4, "get_callers", map[string]any{
-		"id": first + "/main.go::AfterCommitCancellation", "require_fresh": true, "freshness_scope": "relations", "format": "json", "max_bytes": 0,
+	publishedTarget := first + "/main.go::AfterCommitCancellation"
+	require.NotNil(t, srv.graph.GetNode(publishedTarget), "the actual graph must have published the new symbol")
+	published, err := sharedReceiptJSON(srv, readCtx, 4, "get_callers", map[string]any{
+		"id": publishedTarget, "require_fresh": true, "freshness_scope": "relations", "format": "json", "max_bytes": 0,
 	})
-	require.NoError(t, err)
-	require.False(t, published.IsError, "the former pending receipt must not gate a new read: %s", resultText(published))
+	require.NoError(t, err, "the former pending receipt must not gate a new read")
+	var nodes []graph.Node
+	require.NoError(t, json.Unmarshal(published["nodes"], &nodes))
+	require.Len(t, nodes, 1, "an empty caller result must still contain the resolved target")
+	require.Equal(t, publishedTarget, nodes[0].ID)
+	require.JSONEq(t, `0`, string(published["total_edges"]))
 }
