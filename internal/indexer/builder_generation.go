@@ -856,7 +856,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// generation the pass wrote, and withdraws the same set.
 		if !separation.applied {
 			var err error
-			if separation, err = b.separateContextPayload(ctx, req, plan, handle); err != nil {
+			if separation, err = b.separateContextPayload(ctx, req, plan, handle, providerRederivedLanguages(&report)); err != nil {
 				return err
 			}
 		}
@@ -1221,7 +1221,7 @@ func (b *SparseGenerationBuilder) runPass(
 		}
 		var err error
 		if canSeparate {
-			separation, err = b.separateAndPrune(ctx, req, plan, payload)
+			separation, err = b.separateAndPrune(ctx, req, plan, payload, providerRederivedLanguages(report))
 			if err != nil {
 				return err
 			}
@@ -1603,6 +1603,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	req BuildRequest,
 	plan buildPlan,
 	corpus contextCorpus,
+	rederived map[string]struct{},
 ) (contextSeparation, error) {
 	out := contextSeparation{applied: true}
 	if err := requireContextCorpus(corpus); err != nil {
@@ -1643,6 +1644,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	carriedNodes := corpus.AllNodes()
 	carried := newBuilderPathPayload(carriedNodes, corpus.AllEdges(), candidates)
 	carried.survivors = builderChangeSurvivors(carriedNodes, changedPaths)
+	carried.rederived = rederived
 	// File eviction preserves canonical contracts when another owner survives,
 	// including their original FilePath. Context withdrawal requires the whole
 	// path's payload to disappear. Until the corpus offers a separate exact
@@ -1903,8 +1905,14 @@ func carrySemanticIntoRetained(
 			if below == nil {
 				continue
 			}
+			// The carried row's own metadata stays, the clone transport keys
+			// the layer below's store strips included, and the provider's
+			// annotations are laid over it.
 			row := *node
-			row.Meta = make(map[string]any, len(below.Meta))
+			row.Meta = make(map[string]any, len(node.Meta)+len(below.Meta))
+			for key, value := range node.Meta {
+				row.Meta[key] = value
+			}
 			for key, value := range below.Meta {
 				row.Meta[key] = value
 			}
@@ -1947,8 +1955,9 @@ func (b *SparseGenerationBuilder) separateContextPayload(
 	req BuildRequest,
 	plan buildPlan,
 	handle *store_sqlite.Store,
+	rederived map[string]struct{},
 ) (contextSeparation, error) {
-	return b.separateAndPrune(ctx, req, plan, handle)
+	return b.separateAndPrune(ctx, req, plan, handle, rederived)
 }
 
 // separateAndPrune is the one post-pass step both routes take: the in-memory
@@ -1961,8 +1970,9 @@ func (b *SparseGenerationBuilder) separateAndPrune(
 	req BuildRequest,
 	plan buildPlan,
 	corpus contextCorpus,
+	rederived map[string]struct{},
 ) (contextSeparation, error) {
-	separation, err := b.withholdContextPayload(ctx, req, plan, corpus)
+	separation, err := b.withholdContextPayload(ctx, req, plan, corpus, rederived)
 	if err != nil {
 		return contextSeparation{}, err
 	}
@@ -2010,6 +2020,55 @@ type builderPathPayload struct {
 	// path. A provider edge below that reaches one of them is still about a
 	// symbol this tree has; see builderSemanticEdgeBelow.
 	survivors map[string]struct{}
+	// rederived are the languages a semantic provider of this build already
+	// ran over before the separation (providerRederivedLanguages). See
+	// providerBelowApplies.
+	rederived map[string]struct{}
+}
+
+// providerRederivedLanguages lists the languages a semantic provider of this
+// build ran over before the context separation: the working-copy enrichment's
+// languages, and Go when the committed tree's type checker loaded anything,
+// even if it was cut short.
+func providerRederivedLanguages(report *BuildReport) map[string]struct{} {
+	out := make(map[string]struct{}, len(report.Enrichment.Ran)+1)
+	for _, language := range report.Enrichment.Ran {
+		out[language] = struct{}{}
+	}
+	if typecheck := report.CommittedTypecheck; (typecheck.Ran && !typecheck.NothingToCheck) || typecheck.Preempted || typecheck.Compiler != nil {
+		out["go"] = struct{}{}
+	}
+	return out
+}
+
+// providerBelowApplies reports whether what a semantic provider recorded in
+// the layer below may stand in for this generation's re-derivation of one
+// path: only when no provider of this build ran over the path's language.
+//
+// When one did, its answer is the current one, including where it bound a
+// call differently: an unchanged caller of a function whose return type the
+// change edited binds to a method of the new type, and the provider edge
+// below still names the old type's method, which survives the change. The
+// path then compares and carries exactly as it did before provider edges
+// below were considered.
+func (p *builderPathPayload) providerBelowApplies(graphPath string, baseNodes []*graph.Node) bool {
+	if len(p.rederived) == 0 {
+		return true
+	}
+	for _, node := range p.nodesByPath[graphPath] {
+		if _, ran := p.rederived[node.Language]; ran {
+			return false
+		}
+	}
+	for _, node := range baseNodes {
+		if node == nil {
+			continue
+		}
+		if _, ran := p.rederived[node.Language]; ran {
+			return false
+		}
+	}
+	return true
 }
 
 func newBuilderPathPayload(
@@ -2155,15 +2214,19 @@ func (p *builderPathPayload) baseEdgesAt(
 //
 // For each such base edge the carried AST spelling of the same relation (see
 // builderEdgeEquivalentBelow) is replaced by it, and one the pass did not
-// derive at all is added. Neither endpoint lies in a changed or deleted path
-// (builderSemanticEdgeBelow), so both are identities whose files the change
-// left alone. Provider annotations on the path's nodes are copied the same
-// way, onto a node that is otherwise the same row.
+// derive at all is added. Neither endpoint is an identity the change removed
+// (builderSemanticEdgeBelow). Provider annotations on the path's nodes are
+// copied the same way, onto a node that is otherwise the same row. A path
+// whose language a provider of this build already ran over takes nothing
+// (providerBelowApplies).
 func (p *builderPathPayload) semanticCarryOver(
 	graphPath string, baseNodes []*graph.Node,
 	baseOutEdges, baseInEdges map[string][]*graph.Edge,
 	changed map[string]struct{},
 ) (replaced, added []*graph.Edge, annotated []*graph.Node) {
+	if !p.providerBelowApplies(graphPath, baseNodes) {
+		return nil, nil, nil
+	}
 	carriedEdges := p.edgesByPath[graphPath]
 	taken := make([]bool, len(carriedEdges))
 	for _, below := range p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges) {
@@ -2231,8 +2294,12 @@ func (p *builderPathPayload) matchesBase(
 		}
 		baseByID[node.ID] = node
 	}
+	// What a provider recorded below counts only where no provider of this
+	// build ran over the path's language (providerBelowApplies).
+	providerBelow := p.providerBelowApplies(graphPath, baseNodes)
 	for _, node := range carriedNodes {
-		if !builderNodeEquivalent(node, baseByID[node.ID]) && !builderNodeEquivalentBelow(node, baseByID[node.ID]) {
+		below := baseByID[node.ID]
+		if !builderNodeEquivalent(node, below) && (!providerBelow || !builderNodeEquivalentBelow(node, below)) {
 			return false
 		}
 	}
@@ -2262,7 +2329,7 @@ func (p *builderPathPayload) matchesBase(
 	for _, edge := range leftover {
 		found := false
 		for i, candidate := range baseAtPath {
-			if matched[i] || !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
+			if matched[i] || !providerBelow || !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
 				continue
 			}
 			matched[i], found = true, true
@@ -2292,7 +2359,7 @@ func (p *builderPathPayload) matchesBase(
 	// be edges a semantic provider added there, which a re-derivation cannot
 	// produce, and none of them may reach into the change.
 	for i, candidate := range baseAtPath {
-		if !matched[i] && !builderSemanticEdgeBelow(candidate, changed, p.survivors) {
+		if !matched[i] && (!providerBelow || !builderSemanticEdgeBelow(candidate, changed, p.survivors)) {
 			return false
 		}
 	}
@@ -2583,7 +2650,10 @@ func builderNodeEquivalentBelow(carried, base *graph.Node) bool {
 	if source, _ := base.Meta["semantic_source"].(string); source == "" {
 		return false
 	}
-	for key, value := range carried.Meta {
+	// The clone transport keys are compared as builderNodeEquivalent compares
+	// them: not at all, because the store the layer below reads from strips
+	// them from node metadata.
+	for key, value := range store_sqlite.WithoutCloneTransportMeta(carried.Meta) {
 		if below, ok := base.Meta[key]; !ok || !reflect.DeepEqual(value, below) {
 			return false
 		}
@@ -2625,8 +2695,9 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 // identity the change removed or renamed is not excused, because what the
 // provider said about it describes the layer below, not this generation's
 // tree. A changed signature that makes the compiler bind the call elsewhere —
-// a new overload — is not detected; that edge stays the base's until the
-// change is indexed as a base.
+// a new overload, a new return type — is detected only where a provider of
+// this build re-checked the file (providerBelowApplies); in any other language
+// that edge stays the base's until the change is indexed as a base.
 func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]struct{}) bool {
 	if base == nil || base.Meta == nil {
 		return false
