@@ -173,11 +173,7 @@ WHERE view_gen = ? AND repo_prefix = ? AND node_id IN (` + placeholders + `)`
 			nodeArgs = append(nodeArgs, id)
 		}
 		nodeArgs = append(nodeArgs, repoPrefix, viewGen, viewGen)
-		updateNodes := `UPDATE nodes
-SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
-WHERE id IN (` + placeholders + `) AND repo_prefix = ? AND view_gen = ?
-  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
-		if _, err := countNodeWrite(tx.Exec(updateNodes, nodeArgs...)); err != nil {
+		if _, err := countNodeWrite(tx.Exec(cloneSignatureNodeMirrorSQL(placeholders), nodeArgs...)); err != nil {
 			return err
 		}
 	}
@@ -283,15 +279,34 @@ WHERE clone_shingles.repo_prefix IS NOT excluded.repo_prefix
 			updateArgs = append(updateArgs, ids[i])
 		}
 		updateArgs = append(updateArgs, viewGen, viewGen)
-		update := `UPDATE nodes
-SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
-WHERE id IN (` + placeholders + `) AND view_gen = ?
-  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
-		if _, err := countNodeWrite(tx.ExecContext(ctx, update, updateArgs...)); err != nil {
+		if _, err := countNodeWrite(tx.ExecContext(ctx, cloneCorpusNodeMirrorSQL(placeholders), updateArgs...)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// The nodes.clone_sig mirror updates name the (id, view_gen) primary key: left
+// to the planner, empty or stale sqlite_stat1 routed them through
+// nodes_by_repo (repo_prefix=?) or nodes_by_generation (view_gen=?), touching
+// every node of the repository or generation per chunk instead of one seek per
+// id.
+//
+// cloneSignatureNodeMirrorSQL binds (viewGen, ids..., repoPrefix, viewGen,
+// viewGen).
+func cloneSignatureNodeMirrorSQL(placeholders string) string {
+	return `UPDATE ` + nodesByIDSource + `
+SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
+WHERE id IN (` + placeholders + `) AND repo_prefix = ? AND view_gen = ?
+  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
+}
+
+// cloneCorpusNodeMirrorSQL binds (viewGen, ids..., viewGen, viewGen).
+func cloneCorpusNodeMirrorSQL(placeholders string) string {
+	return `UPDATE ` + nodesByIDSource + `
+SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
+WHERE id IN (` + placeholders + `) AND view_gen = ?
+  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
 }
 
 // CloneCorpusInitialized reports whether this repository's clone sidecar has
