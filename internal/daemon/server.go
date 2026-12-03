@@ -823,6 +823,9 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 			if errors.Is(err, indexer.ErrTrackConfigPersistence) {
 				return controlErr(ErrTrackConfigPersistence, err.Error())
 			}
+			if errors.Is(err, indexer.ErrTrackStoreSpace) {
+				return ControlResponse{ErrorCode: ErrTrackStoreSpace, ErrorMsg: err.Error(), Retryable: true}
+			}
 			if errors.Is(err, indexer.ErrRepoIdentityPending) {
 				return ControlResponse{ErrorCode: ErrRepoLoading, ErrorMsg: err.Error(), Retryable: true}
 			}

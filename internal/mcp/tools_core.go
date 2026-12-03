@@ -2863,6 +2863,9 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 			if canonical != nil && validateRequestProjections(ctx) == nil {
 				sg = s.canonicalSummaryDefinitions(ctx, fp, canonical)
 			}
+			if sg == nil && ctx.Err() == nil && s.metadataReadRetryScope(req) {
+				return metadataTransientResult(ErrCodeProjectionSuperseded, "get_file_summary: "+storeErr.Error(), ""), nil
+			}
 		}
 		if sg == nil {
 			return mcp.NewToolResultError("get_file_summary: " + storeErr.Error()), nil

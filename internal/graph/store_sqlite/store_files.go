@@ -172,6 +172,24 @@ func (s *Store) FileMetasByPaths(repoPrefix string, filePaths []string) (map[str
 	return s.FileMetasByPathsContext(context.Background(), repoPrefix, filePaths)
 }
 
+// FilePayloadAbsentContext checks file inventory and nodes in one SQLite
+// snapshot on this generation. An error cannot certify a missing file.
+func (s *Store) FilePayloadAbsentContext(ctx context.Context, repoPrefix, filePath string) (bool, error) {
+	if s.coreless() || s.db == nil {
+		return false, sql.ErrConnDone
+	}
+	var absent bool
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT NOT EXISTS (
+			SELECT 1 FROM files WHERE view_gen = ? AND repo_prefix = ? AND file_path = ?
+		) AND NOT EXISTS (
+			SELECT 1 FROM nodes WHERE view_gen = ? AND file_path = ?
+		)`, s.viewGen, repoPrefix, filePath, s.viewGen, filePath).Scan(&absent); err != nil {
+		return false, err
+	}
+	return absent, nil
+}
+
 // FileMetasByPathsContext carries the caller's existing allowance through pool
 // admission and SQLite reads. Legacy callers retain their unbounded API above.
 func (s *Store) FileMetasByPathsContext(ctx context.Context, repoPrefix string, filePaths []string) (map[string]graph.FileMetaRow, error) {

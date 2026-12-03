@@ -148,6 +148,36 @@ func sqliteWALFallbackPath(path string) string {
 	return candidate
 }
 
+// MainDatabasePath returns the file backing SQLite's main database. A memory
+// database has an empty filename. The driver's filename also resolves URI
+// opens, for which the raw argument returned by Path may be unusable.
+func (s *Store) MainDatabasePath(ctx context.Context) (string, error) {
+	if s.coreless() {
+		return "", sql.ErrConnDone
+	}
+	ctx, cancel := context.WithTimeout(ctx, walPassiveCheckpointTimeout)
+	defer cancel()
+	return sqliteMainDatabasePath(ctx, s.db)
+}
+
+func sqliteMainDatabasePath(ctx context.Context, db *sql.DB) (string, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA database_list`)
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return "", errors.Join(err, rows.Close())
+		}
+		if name == "main" {
+			return file, errors.Join(rows.Err(), rows.Close())
+		}
+	}
+	return "", errors.Join(sql.ErrNoRows, rows.Err(), rows.Close())
+}
+
 // sqliteWALPressureTarget resolves the real main-database filename (including
 // URI opens) and converts a frame count into the exact WAL byte boundary for
 // the database's actual page size. Both PRAGMA probes share one bounded startup
@@ -161,23 +191,8 @@ func sqliteWALPressureTarget(db *sql.DB, fallbackPath string, pages int) (string
 	if db != nil {
 		ctx, cancel = context.WithTimeout(context.Background(), walPassiveCheckpointTimeout)
 		defer cancel()
-		rows, err := db.QueryContext(ctx, `PRAGMA database_list`)
-		if err == nil {
-			mainFile := ""
-			for rows.Next() {
-				var seq int
-				var name, file string
-				if err := rows.Scan(&seq, &name, &file); err == nil && name == "main" && file != "" {
-					mainFile = file
-					break
-				}
-			}
-			// A failed iteration keeps the fallback path rather than trusting a
-			// partially read database list.
-			if rows.Err() == nil && mainFile != "" {
-				path = mainFile
-			}
-			_ = rows.Close()
+		if mainFile, err := sqliteMainDatabasePath(ctx, db); err == nil && mainFile != "" {
+			path = mainFile
 		}
 	}
 	// SQLite's Windows VFS may preserve a drive path's 8.3 spelling in
