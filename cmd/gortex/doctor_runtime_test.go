@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/agents/copilotcli"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/doctor"
 	"github.com/zzet/gortex/internal/hooks"
@@ -130,6 +131,10 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 	home := t.TempDir()
 	testenv.SandboxAt(t, home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_PROFILE", "")
 	claudecode.SetConfigDirOverride("")
 
 	env := agents.Env{
@@ -141,7 +146,7 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 		InstallGlobalInstructions: true,
 		InstructionsDir:           filepath.Join(home, ".gortex", "instructions"),
 	}
-	for _, a := range []agents.Adapter{claudecode.New(), codex.New(), copilotcli.New(), opencode.New(), antigravity.New()} {
+	for _, a := range []agents.Adapter{claudecode.New(), codex.New(), copilotcli.New(), opencode.New(), ohmypi.New(), antigravity.New()} {
 		if _, err := a.Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 			t.Fatalf("%s apply: %v", a.Name(), err)
 		}
@@ -162,6 +167,7 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 		{hooks.AgentClaudeCode, true, ""},
 		{copilotcli.Name, true, filepath.Join(home, ".copilot", "hooks", "gortex.json")},
 		{opencode.Name, true, opencode.PluginPath(home)},
+		{ohmypi.Name, true, ohmypi.ExtensionPath(home)},
 		{antigravity.Name, true, antigravity.HookConfigPath(home)},
 	} {
 		t.Run(tc.agent, func(t *testing.T) {
@@ -199,18 +205,18 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 	// The stop-line: neither new host has a session transcript Gortex can
 	// read, so their adoption slice stays at its zero value rather than
 	// carrying an invented number.
-	for _, agent := range []string{copilotcli.Name, opencode.Name} {
+	for _, agent := range []string{copilotcli.Name, opencode.Name, ohmypi.Name} {
 		if got := byAgent[agent].Adoption; got.FilesFound != 0 || got.GortexCalls != 0 {
 			t.Errorf("%s reports adoption data it cannot have: %+v", agent, got)
 		}
 	}
 
-	// --json has to carry all four; it is what CI consumers read.
+	// --json has to carry all hosts; it is what CI consumers read.
 	blob, err := json.Marshal(map[string]any{"runtime": runtime})
 	if err != nil {
 		t.Fatalf("marshal report: %v", err)
 	}
-	for _, agent := range []string{codex.Name, hooks.AgentClaudeCode, copilotcli.Name, opencode.Name, antigravity.Name} {
+	for _, agent := range []string{codex.Name, hooks.AgentClaudeCode, copilotcli.Name, opencode.Name, ohmypi.Name, antigravity.Name} {
 		if !strings.Contains(string(blob), `"agent":"`+agent+`"`) {
 			t.Errorf("the --json report never names %s", agent)
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/agents/copilotcli"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/doctor"
 	"github.com/zzet/gortex/internal/hooks"
@@ -240,6 +241,18 @@ func doctorAgentProbes(home string) []agentProbe {
 				// Gortex can read, so there is no transcript to count tool
 				// calls from. Passing no adoption data is the honest answer;
 				// inventing one would be a fabricated metric.
+			}, activity, now)
+		}},
+		{agent: ohmypi.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
+			state := ohmypi.Inspect(home)
+			return buildAgentRuntime(agentRuntimeInput{
+				agent:      ohmypi.Name,
+				hookEvents: ohmypi.HookEvents,
+				install: doctorAgentInstall{
+					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
+					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
+				},
 			}, activity, now)
 		}},
 		{agent: antigravity.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {

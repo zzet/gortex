@@ -44,7 +44,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `kimi`          | `.kimi-code/mcp.json` (project) or `~/.kimi-code/mcp.json` + `~/.kimi-code/config.toml` (`UserPromptSubmit` / `PreToolUse` / `Stop` / `SubagentStart` hooks) | both       | https://www.kimi.com/code/docs/en/kimi-code-cli/customization/hooks.html |
 | `kiro`          | `.kiro/settings/mcp.json` + steering/hooks or user-level                                        | both       | https://kiro.dev/docs/mcp/configuration                             |
 | `muse`          | `.mcp.json` (project) or `~/.config/muse/settings.json`, repo `AGENTS.md` block, repo/global `gortex-*` skills | both       | https://meta-models.github.io/muse-code-sdk/next/guides/extend/mcp-servers/ |
-| `oh-my-pi`      | `.omp/mcp.json`                                                                                 | project    | https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md   |
+| `oh-my-pi`      | `.omp/mcp.json` and `~/.omp/agent/mcp.json` (`mcpServers`), `AGENTS.md` communities block, repo `.omp/skills/gortex-*`, `~/.omp/agent/skills/gortex-*`, `~/.omp/agent/commands/gortex-*.md`, `~/.omp/agent/rules/gortex.md`, `~/.omp/agent/agents/gortex-*.md`, `~/.omp/agent/extensions/gortex.ts` | both       | https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md   |
 | `opencode`      | `opencode.json` (or existing `opencode.jsonc`) and `~/.config/opencode/opencode.json` MCP stanzas, `AGENTS.md` communities block, repo `.opencode/skills/gortex-*`, `~/.config/opencode/skills/gortex-*`, `~/.config/opencode/commands/gortex-*.md`, `~/.config/opencode/plugin/gortex.js` | both       | https://opencode.ai/docs/mcp                                        |
 | `openclaw`      | `~/.openclaw/openclaw.json` (`mcp.servers.gortex`)                                              | user       | https://docs.openclaw.ai/cli/mcp                                    |
 | `pi`            | `.pi/settings.json` (`packages`) + `.pi/gortex.json` sidecar, or `~/.pi/agent/settings.json` + `~/.pi/agent/extensions/gortex.json`; `AGENTS.md` communities block only when `--skills` | both | https://github.com/gortexhq/pi#readme |
@@ -64,7 +64,7 @@ third, unrelated thing — see [`llm.md`](llm.md).
 
 ## Skill and hook surfaces per host
 
-Four hosts receive the same 21 skill bodies, each re-wrapped in that
+Five hosts receive the same 21 skill bodies, each re-wrapped in that
 host's own frontmatter from one authoring source. The curated pack is
 always user-level, so `gortex init` never adds Gortex markdown to a
 repo that teammates have to review; only per-community skills, which
@@ -74,6 +74,7 @@ describe that specific codebase, are written into the repo.
 | --- | --- | --- | --- | --- |
 | Claude Code | `~/.claude/skills/` | `~/.claude/commands/` | `~/.claude/agents/` | native, `deny` / `enrich` postures |
 | Codex CLI | `~/.agents/skills/` | **no** — see below | `~/.codex/agents/*.toml` | native, 4 events |
+| Oh My Pi | `~/.omp/agent/skills/` | `~/.omp/agent/commands/` | `~/.omp/agent/agents/` | **no hook system** — Bun/TS extension bridge |
 | OpenCode | `~/.config/opencode/skills/` | `~/.config/opencode/commands/` | not written | **no hook system** — JS plugin bridge |
 | GitHub Copilot CLI | `~/.copilot/skills/` | **no** — see below | `~/.copilot/agents/` | native, 4 of 14 events |
 
@@ -88,17 +89,16 @@ The gaps are the hosts', not ours:
 - **OpenCode has no lifecycle-hook configuration at all.** Its only
   extension point is a JS/TS plugin, so Gortex installs one that speaks
   the same bridge protocol the `pi-gortex` package uses. It goes to the
-  user-level plugin directory rather than the repo: it is the only
-  executable artifact Gortex writes, and the repo-level directory is
-  committed.
+  user-level plugin directory rather than the repo: it is an executable
+  artifact, and the repo-level directory is committed.
 - **Copilot CLI's `agentStop` carries no context channel** (only a
   decision and a reason), so there is no turn-end briefing on that host.
 - **OpenCode sub-agents are not written.** Their `tools` map is keyed by
   tool name and the spelling for an MCP-served tool is unverified; a
   wrong key silently grants nothing.
-- **No sub-agent gets a tool allowlist except Claude Code's.** Codex has
-  no per-agent allowlist at all, and Copilot's `tools` key expects names
-  that Claude's `mcp__gortex__*` spelling does not resolve to. An
+- **Only Claude Code and Oh My Pi sub-agents receive a tool allowlist.**
+  Codex has no per-agent allowlist at all, and Copilot's `tools` key expects
+  names that Claude's `mcp__gortex__*` spelling does not resolve to. An
   unrecognised entry grants nothing rather than falling back to the full
   toolbox, so both inherit the session's tools instead.
 
@@ -577,6 +577,25 @@ both clients accept is a separate cross-adapter call. Lifecycle hooks and a user
 rule block are not installed yet — Muse's hook surface is managed
 outside the config file here — so the first version is MCP +
 routing + skills.
+
+### oh-my-pi
+
+Oh My Pi (`omp`, a Bun/TypeScript Pi fork) reads native MCP configuration
+from `.omp/mcp.json` (project) and `~/.omp/agent/mcp.json` (global) using
+standard `mcpServers`. Agent directory resolution checks
+`$PI_CODING_AGENT_DIR` first (full agent-dir override), and otherwise uses
+`~/<configDir>/agent` (or `~/<configDir>/profiles/<profile>/agent` when
+`$OMP_PROFILE` / `$PI_PROFILE` is set), where `<configDir>` defaults to
+`.omp` and can be overridden with `$PI_CONFIG_DIR`.
+
+`gortex init` writes `.omp/mcp.json`, merges the communities routing block
+into `AGENTS.md`, and writes generated per-community skills under
+`.omp/skills/gortex-*`. `gortex install` writes `~/.omp/agent/mcp.json`,
+the single-file Bun/TS hook extension `~/.omp/agent/extensions/gortex.ts`,
+the curated skill pack under `~/.omp/agent/skills/gortex-*`, slash commands
+under `~/.omp/agent/commands/gortex-*.md`, read-only sub-agents under
+`~/.omp/agent/agents/gortex-*.md`, and a managed rule block in
+`~/.omp/agent/rules/gortex.md`.
 
 ### opencode
 

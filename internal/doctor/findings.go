@@ -374,6 +374,7 @@ var transcriptsExplainSilence = map[string]bool{
 // "continue" when an answer cites symbols outside its localization evidence.
 var correctionOnlyEvents = map[string][]string{
 	"antigravity": {"Stop"},
+	"oh-my-pi":    {"Stop"},
 }
 
 // isCorrectionOnlyEvent reports whether event only ever emits a correction

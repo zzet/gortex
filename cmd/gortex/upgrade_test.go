@@ -330,6 +330,10 @@ func TestUpgradeKeepsHookPosture(t *testing.T) {
 	home := t.TempDir()
 	testenv.SetHome(t, home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_PROFILE", "")
 	settings := filepath.Join(home, ".claude", "settings.json")
 	if _, err := claudecode.InstallHookWithMode(io.Discard, settings, claudecode.HookModeEnrich, agents.ApplyOpts{}); err != nil {
 		t.Fatal(err)

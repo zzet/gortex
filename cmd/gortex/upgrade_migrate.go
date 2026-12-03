@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/zzet/gortex/internal/agents/claudecode"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 )
 
@@ -56,20 +57,30 @@ var upgradeMigrateCommand = func(ctx context.Context, bin string) *exec.Cmd {
 }
 
 // installedHookMode is the one posture the installed hooks agree on. Claude
-// Code's settings and the OpenCode bridge each carry one; when both exist
-// and differ, no single --hook-mode would keep both, so none is passed and
-// install's default applies, as it always did.
+// Code's settings, the OpenCode bridge, and the Oh My Pi extension/sidecar
+// each carry one; when multiple exist and differ, no single --hook-mode would
+// keep all of them, so none is passed and install's default applies.
 func installedHookMode(home string) (string, bool) {
-	claude, haveClaude := claudecode.InstalledHookMode(home)
-	bridge, haveBridge := opencode.InstalledHookMode(home)
-	switch {
-	case haveClaude && haveBridge && claude != bridge:
-		return "", false
-	case haveClaude:
-		return claude, true
-	default:
-		return bridge, haveBridge
+	var candidates []string
+	if m, ok := claudecode.InstalledHookMode(home); ok {
+		candidates = append(candidates, m)
 	}
+	if m, ok := opencode.InstalledHookMode(home); ok {
+		candidates = append(candidates, m)
+	}
+	if m, ok := ohmypi.InstalledHookMode(home); ok {
+		candidates = append(candidates, m)
+	}
+	if len(candidates) == 0 {
+		return "", false
+	}
+	first := candidates[0]
+	for _, m := range candidates[1:] {
+		if m != first {
+			return "", false
+		}
+	}
+	return first, true
 }
 
 // resolveUpgradedBinary finds the gortex that the upgrade just installed.

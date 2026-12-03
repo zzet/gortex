@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
@@ -238,9 +239,15 @@ func runInstall(cmd *cobra.Command, _ []string) (err error) {
 	for _, a := range selected {
 		prog.Sub(a.Name())
 		adapterEnv := env
-		if a.Name() == codex.Name && !installDryRun && !agentFilesLocked && env.InstallGlobalInstructions {
-			adapterEnv.InstallGlobalInstructions = false
-			fmt.Fprintln(cmd.ErrOrStderr(), "[gortex install] warning: could not lock agent files; retry to install Codex instructions")
+		if !installDryRun && !agentFilesLocked && env.InstallGlobalInstructions {
+			switch a.Name() {
+			case codex.Name:
+				adapterEnv.InstallGlobalInstructions = false
+				fmt.Fprintln(cmd.ErrOrStderr(), "[gortex install] warning: could not lock agent files; retry to install Codex instructions")
+			case ohmypi.Name:
+				adapterEnv.InstallGlobalInstructions = false
+				fmt.Fprintln(cmd.ErrOrStderr(), "[gortex install] warning: could not lock agent files; retry to install Oh My Pi instructions")
+			}
 		}
 		r, applyErr := a.Apply(adapterEnv, opts)
 		if applyErr != nil {
