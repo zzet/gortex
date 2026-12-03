@@ -3,6 +3,7 @@ package indexer
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,6 +142,35 @@ func ExtractorLangForFile(rel string) string {
 // reconciliation includes these versions alongside the default C version.
 var additionalExtractorLangs = map[string][]string{
 	".h": {"cpp", "objc"},
+}
+
+// StaleExtractorLangsForFile narrows the repository's stale extractors to
+// those that could have produced the payload stored for rel.
+func (idx *Indexer) StaleExtractorLangsForFile(rel, versions string) []string {
+	primary := ExtractorLangForFile(rel)
+	if primary == "" {
+		return nil
+	}
+	stale := ExtractorVersionStaleLangs(versions)
+	if len(stale) == 0 {
+		return nil
+	}
+	others := additionalExtractorLangs[strings.ToLower(filepath.Ext(rel))]
+	canExtract := func(lang string) bool { return lang == primary || slices.Contains(others, lang) }
+	stale = slices.DeleteFunc(stale, func(lang string) bool { return !canExtract(lang) })
+	if len(stale) == 0 || len(others) == 0 {
+		return stale
+	}
+
+	// The stored payload determines which extractor actually ran. If its file
+	// node is missing or unrecognized, keep all plausible stale languages.
+	if file := idx.graph.GetNode(idx.graphFilePath(rel)); file != nil && file.Kind == graph.KindFile && canExtract(file.Language) {
+		if slices.Contains(stale, file.Language) {
+			return []string{file.Language}
+		}
+		return nil
+	}
+	return stale
 }
 
 // extractorVersionForLang returns the registered extractor version for a
