@@ -936,12 +936,28 @@ type pendingSavings struct {
 	fullFile int64
 }
 
+// savingsToolKey carries the tool name a delegating handler wants its
+// delegate's observations booked under.
+type savingsToolKey struct{}
+
+// withSavingsTool names the ledger tool for observations booked through
+// recordPendingSavings on ctx, so a handler that delegates its retrieval
+// (export_context -> smart_context) is credited under the tool the caller
+// invoked rather than the delegate's.
+func withSavingsTool(ctx context.Context, tool string) context.Context {
+	return context.WithValue(ctx, savingsToolKey{}, tool)
+}
+
 func (s *Server) recordPendingSavings(ctx context.Context, pending []pendingSavings) {
 	if len(pending) == 0 {
 		return
 	}
 	stats := s.tokenStatsFor(ctx)
+	override, _ := ctx.Value(savingsToolKey{}).(string)
 	for _, obs := range pending {
+		if override != "" {
+			obs.tool = override
+		}
 		stats.creditFile(obs.absPath)
 		stats.record(s.savingsAttributionNode(obs.node), obs.tool, obs.returned, obs.fullFile)
 	}
