@@ -163,13 +163,14 @@ func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 				if transition != "unchanged" {
 					require.ErrorIs(t, validateRequestProjections(context.WithoutCancel(first)), projectionSuperseded, "completion must not revive the old selection")
 				}
-				if transition == "peer_same_bytes" {
+				switch transition {
+				case "peer_same_bytes":
 					require.NoError(t, ctx.Err())
 					require.True(t, time.Now().Before(deadline), "the refusal must arrive inside the original projection allowance")
 					require.NotContains(t, resultText(result), `"edges"`, "refusal must not carry a successful graph")
 					require.NotContains(t, resultText(result), "main.go::Caller", "refusal must not leak the refused edge")
 					requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
-				} else if transition == "expired_allowance" || transition == "active_enrichment" {
+				case "expired_allowance", "active_enrichment":
 					require.False(t, metadataTransientRefusal(result), "expired or effectful caller attempt must not grant retry authority")
 				}
 			})
