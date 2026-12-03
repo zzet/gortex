@@ -70,4 +70,20 @@ func TestFacadeEditBatchSchemaAllowsStatusLookup(t *testing.T) {
 	}
 	require.Error(t, validateFacadeSchema(schema, map[string]any{"operation": "batch"}, "$"))
 	require.Error(t, validateFacadeSchema(schema, map[string]any{"operation": "batch", "changes": changes, "options": map[string]any{"status_only": true}}, "$"))
+	t.Run("blank status IDs", func(t *testing.T) {
+		for _, id := range []string{"", " \t\r\n", "\u0085\u00a0\u2003"} {
+			options := map[string]any{"transaction_id": id}
+			statusArgs := map[string]any{"operation": "batch", "options": options}
+			require.Error(t, validateFacadeSchema(schema, statusArgs, "$"), "implicit status for %q", id)
+			require.NoError(t, validateFacadeSchema(schema, map[string]any{"operation": "batch", "changes": changes, "options": options}, "$"), "execute with %q", id)
+			options["status_only"] = true
+			require.Error(t, validateFacadeSchema(schema, statusArgs, "$"), "explicit status for %q", id)
+		}
+	})
+	t.Run("siblings still apply", func(t *testing.T) {
+		statusArgs := map[string]any{"operation": "batch", "options": status, "path": "main.go"}
+		require.ErrorContains(t, validateFacadeSchema(schema, statusArgs, "$"), `undeclared property "path"`)
+		executeArgs := map[string]any{"operation": "batch", "changes": changes, "dry_run": "true"}
+		require.ErrorContains(t, validateFacadeSchema(schema, executeArgs, "$"), "expected boolean")
+	})
 }
