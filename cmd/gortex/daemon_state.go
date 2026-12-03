@@ -1401,12 +1401,13 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	}
 	finishModuleSeed()
 	if coldCompletionOK && resolveOK && ctx.Err() == nil {
-		pending := state.multiIndexer.PendingColdIndexes()
-		if err := state.multiIndexer.CompleteColdIndexes(ctx); err != nil {
+		outcomes, err := state.multiIndexer.CompleteColdIndexesWithResults(ctx)
+		if err != nil {
 			logger.Error("daemon: cold completion remains pending", zap.Error(err))
-		} else {
-			for _, prefix := range pending {
-				state.basePublisher.Schedule(prefix)
+		}
+		for _, outcome := range outcomes {
+			if outcome.Completed {
+				state.basePublisher.Schedule(outcome.RepoPrefix)
 			}
 		}
 	}
