@@ -2087,13 +2087,16 @@ func (idx *Indexer) prefixPath(relPath string) string {
 func (idx *Indexer) graphFilePaths(files []string) []string {
 	out := make([]string, 0, len(files))
 	for _, f := range files {
-		abs := f
-		if !filepath.IsAbs(abs) && idx.rootPath != "" {
-			abs = filepath.Join(idx.rootPath, f)
-		}
-		out = append(out, idx.prefixPath(idx.relKey(abs)))
+		out = append(out, idx.graphFilePath(f))
 	}
 	return out
+}
+
+func (idx *Indexer) graphFilePath(path string) string {
+	if !filepath.IsAbs(path) && idx.rootPath != "" {
+		path = filepath.Join(idx.rootPath, path)
+	}
+	return idx.prefixPath(idx.relKey(path))
 }
 
 // applyRepoPrefix transforms nodes and edges produced by an extractor to include
@@ -7669,14 +7672,11 @@ func (idx *Indexer) incrementalReindexPathsMode(
 
 	merkleMode := idx.merkleEnabled()
 
-	// Non-Merkle upgrade path: Merkle mixes the extractor version into
-	// the leaf salt, so a bump restages stale-language files on its own.
-	// The mtime ledger knows nothing of versions — on a full-tree pass,
-	// files of a version-stale language count stale even when their
-	// mtime is unchanged, and a clean pass re-stamps the stored versions
-	// below so the restage happens exactly once.
+	// The mtime path uses this set to restage files, while Merkle detects
+	// upgrades through leaf salts. Both modes must stamp the policy after
+	// a successful whole-repository pass for per-file freshness reporting.
 	var extractorStaleLangs map[string]struct{}
-	if !merkleMode && fullRoot {
+	if fullRoot {
 		extractorStaleLangs = idx.extractorVersionStaleLangSet()
 	}
 
