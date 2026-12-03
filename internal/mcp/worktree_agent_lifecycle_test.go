@@ -15,6 +15,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
@@ -230,6 +231,188 @@ func testNewWorktreeAgentLifecycle(t *testing.T, handshake bool) {
 	require.Equal(t, true, resultFreshness(t, read)["exact"])
 	_, err := os.Stat(filepath.Join(f.primary, "added.go"))
 	require.True(t, os.IsNotExist(err), "new checkout source must not be copied into the primary")
+}
+
+func TestLinkedPostAckSymbolSourceWhileRouteWithdrawn(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "full")
+	t.Setenv("GORTEX_PROJECTION", "1")
+	t.Setenv("GORTEX_QUERY_LOG_DISABLE", "1")
+	selectedProjectionRegistry(t)
+	f, blocker := newBlockedLifecycleFixture(t)
+	const (
+		path      = "repo/edit.go"
+		id        = path + "::LifecycleBlocked"
+		newSource = "func LifecycleBlocked() {}"
+		oldSource = "func New() {}"
+	)
+	catalog := f.store.Catalog()
+	ready, found, err := catalog.GetCheckoutRoute(t.Context(), f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found && graphview.RouteReady(ready))
+	checkout, found, err := catalog.GetCheckout(t.Context(), f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotEmpty(t, checkout.Incarnation)
+
+	primaryPath := filepath.Join(f.primary, "edit.go")
+	primaryBefore, err := os.ReadFile(primaryPath)
+	require.NoError(t, err)
+	ctx := WithSessionCWD(guardE2ESession(t, f.srv, "linked-post-ack-source"), f.worktree)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// The ordinary routed edit (without byte-only guards) withdraws the
+	// positive dirty slot in CheckoutMutation.Prepare before changing disk.
+	written := guardE2ECall(t, f.srv, ctx, 2, "edit_file", map[string]any{
+		"path": path, "old_string": oldSource, "new_string": newSource, "format": "json",
+	})
+	ack := lifecycleResultPayload(t, written)
+	require.Equal(t, "applied", ack["status"])
+	require.Equal(t, "committed", ack["disk_status"])
+	require.Equal(t, "pending", ack["graph_status"])
+	require.Equal(t, true, ack["reindex_pending"])
+	receipt, ok := ack["mutation_receipt"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, receipt)
+	fileView, ok := ack["file_view"].(map[string]any)
+	require.True(t, ok, "the ACK must carry the actual one-file projection")
+	require.Equal(t, "projected", fileView["state"])
+	require.Equal(t, true, ack["readback_exact"])
+
+	select {
+	case <-blocker.entered:
+	case <-ctx.Done():
+		t.Fatal("the linked refresh did not enter the real post-disk parser")
+	}
+	pending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, store_sqlite.RoutePending, pending.State)
+	require.Equal(t, ready.GraphID, pending.GraphID)
+	require.Equal(t, ready.CommitGenerationID, pending.CommitGenerationID)
+	require.Zero(t, pending.DirtyGenerationID)
+	require.Equal(t, ready.RouteEpoch+1, pending.RouteEpoch)
+
+	owner := liveEntry(pendingFileProjections, filepath.Join(f.worktree, "edit.go"))
+	require.NotNil(t, owner)
+	require.NotNil(t, owner.layer.NodeByID(id), "the linked edit owns the new symbol at the first look")
+	record, found := f.srv.mutationCommits.byReceipt(receipt)
+	require.True(t, found)
+	commit := record.snapshot()
+	require.Equal(t, f.checkoutID, commit.CheckoutID)
+	require.Equal(t, checkout.Incarnation, commit.CheckoutIncarnation)
+	require.True(t, f.srv.mutationCommits.publishedProjection(owner))
+	require.Positive(t, owner.commitSeq)
+	require.Equal(t, commit.CommitSeq, owner.commitSeq)
+	require.Equal(t, float64(owner.commitSeq), ack["commit_seq"])
+	require.NotEmpty(t, owner.contentSHA256)
+	require.Equal(t, owner.contentSHA256, ack["content_sha256"])
+
+	sourceArgs := map[string]any{"id": id, "context_lines": 0, "format": "json"}
+	first := guardE2ECall(t, f.srv, ctx, 3, "get_symbol_source", sourceArgs)
+	if first.IsError {
+		rider := metaFreshness(t, first)
+		require.Contains(t, viewResultText(t, first), "symbol not found: "+id)
+		require.Equal(t, "worktree:"+f.checkoutID, rider["requested_view"])
+		require.Equal(t, string(graphview.SelectorBase), rider["actual_view"])
+		require.Equal(t, false, rider["exact"])
+		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
+		t.Errorf("the first symbol read fell back to base despite the live committed projection for %s", id)
+	} else {
+		body := extractTextResult(t, first)
+		require.Equal(t, id, body["id"])
+		source, ok := body["source"].(string)
+		require.True(t, ok)
+		require.Equal(t, newSource, strings.TrimSpace(source))
+		rider := resultFreshness(t, first)
+		if rider == nil {
+			rider = metaFreshness(t, first)
+		}
+		require.Equal(t, f.checkoutID, rider["checkout_id"])
+		require.Equal(t, "file", rider["freshness_scope"])
+		require.Equal(t, "pending", rider["graph_freshness"])
+	}
+	stillPending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, pending, stillPending, "the route must stay withdrawn across the first lookup")
+	disk := guardE2ECall(t, f.srv, ctx, 4, "read_file", map[string]any{"path": path, "format": "json"})
+	require.False(t, disk.IsError, viewResultText(t, disk))
+	require.Contains(t, viewResultText(t, disk), newSource)
+	primaryAfter, err := os.ReadFile(primaryPath)
+	require.NoError(t, err)
+	require.Equal(t, primaryBefore, primaryAfter)
+
+	blocker.unblock()
+	f.awaitMutation(t, f.worktree, written)
+	published := guardE2ECall(t, f.srv, ctx, 5, "get_symbol_source", sourceArgs)
+	body := extractTextResult(t, published)
+	require.Equal(t, id, body["id"])
+	source, ok := body["source"].(string)
+	require.True(t, ok)
+	require.Equal(t, newSource, strings.TrimSpace(source))
+	rider := resultFreshness(t, published)
+	require.Equal(t, true, rider["exact"])
+	require.Equal(t, "worktree:"+f.checkoutID, rider["actual_view"])
+}
+
+func TestLinkedPendingSymbolSourceRequiresCommittedOwner(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "full")
+	t.Setenv("GORTEX_PROJECTION", "1")
+	t.Setenv("GORTEX_QUERY_LOG_DISABLE", "1")
+	selectedProjectionRegistry(t)
+	f, blocker := newBlockedLifecycleFixture(t)
+	const path = "repo/edit.go"
+	const id = path + "::LifecycleBlocked"
+	ctx := WithSessionCWD(guardE2ESession(t, f.srv, "linked-owner"), f.worktree)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	written := guardE2ECall(t, f.srv, ctx, 2, "edit_file", map[string]any{
+		"path": path, "old_string": "func New() {}", "new_string": "func LifecycleBlocked() {}", "format": "json",
+	})
+	ack := lifecycleResultPayload(t, written)
+	require.Equal(t, "committed", ack["disk_status"])
+	require.Equal(t, true, ack["readback_exact"])
+	select {
+	case <-blocker.entered:
+	case <-ctx.Done():
+		t.Fatal("the linked refresh did not enter the real post-disk parser")
+	}
+	catalog := f.store.Catalog()
+	pending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, store_sqlite.RoutePending, pending.State)
+	require.Zero(t, pending.DirtyGenerationID)
+	owner := liveEntry(pendingFileProjections, filepath.Join(f.worktree, "edit.go"))
+	require.NotNil(t, owner)
+	require.NotNil(t, owner.layer.NodeByID(id))
+
+	args := map[string]any{"id": id, "context_lines": 0, "format": "json"}
+	assertFallback := func(res *mcplib.CallToolResult) {
+		t.Helper()
+		require.True(t, res.IsError, "%+v", res.Content)
+		require.Contains(t, viewResultText(t, res), "symbol not found: "+id)
+		rider := metaFreshness(t, res)
+		require.Equal(t, "worktree:"+f.checkoutID, rider["requested_view"])
+		require.Equal(t, string(graphview.SelectorBase), rider["actual_view"])
+		require.Equal(t, false, rider["exact"])
+		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
+	}
+	other := WithSessionCWD(guardE2ESession(t, f.srv, "linked-other-reader"), f.worktree)
+	other, cancelOther := context.WithTimeout(other, 30*time.Second)
+	defer cancelOther()
+	assertFallback(guardE2ECall(t, f.srv, other, 3, "get_symbol_source", args))
+
+	pendingFileProjections.drop(owner)
+	require.Nil(t, liveEntry(pendingFileProjections, filepath.Join(f.worktree, "edit.go")))
+	assertFallback(guardE2ECall(t, f.srv, ctx, 4, "get_symbol_source", args))
+	stillPending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, pending, stillPending)
+
+	blocker.unblock()
+	f.awaitMutation(t, f.worktree, written)
 }
 
 func TestWorktreeAgentLifecycleSlowRefreshRemainsRecoverable(t *testing.T) {
