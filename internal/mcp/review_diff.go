@@ -28,6 +28,9 @@ import (
 var (
 	reviewBatchCapBytes            = 32 * 1024 * 1024
 	reviewSourcesRetentionCapBytes = 32 * 1024 * 1024
+	// reviewDetectorMatchLimit is the per-detector retained-match cap for one
+	// RunBundle batch. A detector that exceeds it reports Truncated.
+	reviewDetectorMatchLimit = 5000
 )
 
 // errOversized marks a file or reconstructed buffer exceeding
@@ -99,49 +102,109 @@ func normalizeReviewRoot(repoRoot string) (string, error) {
 	return abs, nil
 }
 
-// openReviewDiskConfineWithGuard checks repoRoot (and its resolved spelling)
-// against symlinkGuard, then opens it as an *os.Root and verifies the opened
-// directory is the one that was checked. The caller must Close it.
-func openReviewDiskConfineWithGuard(repoRoot string, symlinkGuard func(absPath string) error) (*reviewDiskConfine, error) {
+// reviewRootAuthority authorizes a review root. Given the caller's absolute
+// spelling it returns the trusted directory the root must be opened beneath
+// (an indexed repository or routed checkout root) and the resolved location
+// it authorized inside that directory. It must refuse a network or device
+// path before resolving it.
+type reviewRootAuthority func(requested string) (trusted, canonical string, err error)
+
+// errReviewRootIdentityMismatch: the directory opened beneath the trusted
+// root is not the directory the caller named.
+var errReviewRootIdentityMismatch = fmt.Errorf("%w: review root identity changed between authorization and open", errPhysicalFileMoved)
+
+// unconfinedReviewRootAuthority binds a root only to itself. It is for
+// callers with no repository boundary to enforce.
+func unconfinedReviewRootAuthority(requested string) (string, string, error) {
+	canonical, err := pathguard.EvalLinks(requested)
+	if err != nil {
+		return "", "", err
+	}
+	return canonical, canonical, nil
+}
+
+// reviewRootAuthorityForRequest authorizes review roots against the indexed
+// repository roots, exactly as the file-read guard does, and names the root
+// that admitted each one as its trust anchor.
+func (s *Server) reviewRootAuthorityForRequest(ctx context.Context) reviewRootAuthority {
+	roots, known := s.guardRepoRootSet(ctx)
+	return func(requested string) (string, string, error) {
+		if err := refuseUnrootedNetworkPath(roots, known, requested); err != nil {
+			return "", "", err
+		}
+		canonical, err := pathguard.EvalLinks(requested)
+		if err != nil {
+			return "", "", err
+		}
+		canonical = filepath.Clean(canonical)
+		if err := s.guardResolvedPathWithinRoots(ctx, roots, known, requested, canonical); err != nil {
+			return "", "", err
+		}
+		trusted := ""
+		for _, root := range roots {
+			if pathContainedIn(canonical, root) && len(root) > len(trusted) {
+				trusted = root
+			}
+		}
+		if trusted != "" {
+			return trusted, canonical, nil
+		}
+		if checkout, routed, err := s.routedCheckoutForPath(ctx, canonical); err == nil && routed {
+			root := filepath.Clean(checkout.RootPath)
+			if real, err := pathguard.EvalLinks(root); err == nil {
+				root = filepath.Clean(real)
+			}
+			if pathContainedIn(canonical, root) {
+				return root, canonical, nil
+			}
+		}
+		if !known {
+			// The guard admitted it with nothing tracked (the operator
+			// channel, or a server with no repository registry): there is
+			// no boundary to bind to.
+			return canonical, canonical, nil
+		}
+		return "", "", fmt.Errorf("%w: %q has no trusted repository root", errPathEscape, requested)
+	}
+}
+
+// openReviewDiskConfine authorizes repoRoot, opens the trusted root that
+// admitted it, and opens the review root through that descriptor, so the
+// directory reads go through is confined to the trusted root by the open
+// itself rather than by an earlier pathname check. The opened directory must
+// be the one repoRoot names, or the open is refused. A nil authority binds
+// the root only to itself. The caller must Close the result.
+func openReviewDiskConfine(repoRoot string, authority reviewRootAuthority) (*reviewDiskConfine, error) {
 	absRoot, err := normalizeReviewRoot(repoRoot)
 	if err != nil {
 		return nil, err
 	}
-	if symlinkGuard != nil {
-		if err := symlinkGuard(absRoot); err != nil {
-			return nil, err
-		}
+	if authority == nil {
+		authority = unconfinedReviewRootAuthority
 	}
-	canonical, err := pathguard.EvalLinks(absRoot)
+	trusted, canonical, err := authority(absRoot)
 	if err != nil {
 		return nil, err
 	}
-	if symlinkGuard != nil && canonical != absRoot {
-		if err := symlinkGuard(canonical); err != nil {
-			return nil, err
-		}
+	rel, err := filepath.Rel(trusted, canonical)
+	if err != nil || (rel != "." && !filepath.IsLocal(rel)) {
+		return nil, fmt.Errorf("%w: %q is outside its trusted root", errPathEscape, absRoot)
 	}
-	info, err := os.Stat(absRoot)
+	anchor, err := openVerifiedRootDir(trusted)
 	if err != nil {
 		return nil, err
 	}
-	// SameFile(info, info) loads the lazy Windows file ID now, before the
-	// open, so the identity compared below is the one that was checked.
-	if !info.IsDir() || !os.SameFile(info, info) {
-		return nil, fmt.Errorf("%w: %s is not a directory", errPathEscape, absRoot)
-	}
-	handle, err := os.OpenRoot(absRoot)
+	defer anchor.Close()
+	handle, err := anchor.OpenRoot(rel)
 	if err != nil {
 		return nil, err
 	}
 	opened, err := handle.Stat(".")
-	if err == nil && !os.SameFile(info, opened) {
-		err = errPhysicalFileMoved
-	}
 	if err == nil {
-		var canonInfo os.FileInfo
-		if canonInfo, err = os.Stat(canonical); err == nil && !os.SameFile(info, canonInfo) {
-			err = errPhysicalFileMoved
+		var requested os.FileInfo
+		requested, err = os.Stat(absRoot)
+		if err == nil && (!requested.IsDir() || !os.SameFile(opened, requested)) {
+			err = errReviewRootIdentityMismatch
 		}
 	}
 	if err != nil {
@@ -149,6 +212,32 @@ func openReviewDiskConfineWithGuard(repoRoot string, symlinkGuard func(absPath s
 		return nil, err
 	}
 	return &reviewDiskConfine{root: handle}, nil
+}
+
+// openVerifiedRootDir opens dir as an *os.Root and checks the descriptor is
+// the directory the path named when it was stat'ed.
+func openVerifiedRootDir(dir string) (*os.Root, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	// SameFile(info, info) loads the lazy Windows file ID now, before the
+	// open, so the identity compared below is the one that was checked.
+	if !info.IsDir() || !os.SameFile(info, info) {
+		return nil, fmt.Errorf("%w: %s is not a directory", errPathEscape, dir)
+	}
+	handle, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if opened, err := handle.Stat("."); err != nil || !os.SameFile(info, opened) {
+		_ = handle.Close()
+		if err == nil {
+			err = errPhysicalFileMoved
+		}
+		return nil, err
+	}
+	return handle, nil
 }
 
 // Close releases the root descriptor. It is safe to call more than once.
@@ -216,8 +305,8 @@ func (c *reviewDiskConfine) readRegularBoundedWithinRoot(rel string) ([]byte, er
 // readRegularBoundedOneShot opens repoRoot, reads rel through it and closes it
 // again. ChangeView.ReadFile callbacks outlive the request's prepare step, so
 // they use this rather than hold a descriptor nobody would close.
-func readRegularBoundedOneShot(repoRoot, rel string, symlinkGuard func(absPath string) error) ([]byte, error) {
-	conf, err := openReviewDiskConfineWithGuard(repoRoot, symlinkGuard)
+func readRegularBoundedOneShot(repoRoot, rel string, authority reviewRootAuthority) ([]byte, error) {
+	conf, err := openReviewDiskConfine(repoRoot, authority)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +382,10 @@ type reviewFileState struct {
 	impactMatched    bool
 	rulepackErrored  bool
 	rulepackParseErr bool
-	editedNewSpans   []analysis.MatchSpan
+	// rulepackTruncated: a detector that scanned this file hit
+	// reviewDetectorMatchLimit, so its retained matches may omit some.
+	rulepackTruncated bool
+	editedNewSpans    []analysis.MatchSpan
 }
 
 type collectedBatchMatch struct {
@@ -352,7 +444,7 @@ func (r *reviewBatchRunner) flush(ctx context.Context) error {
 		Detectors:    r.detectors,
 		Targets:      batchTargets,
 		Resolver:     astquery.DefaultLanguageResolver,
-		Limit:        5000,
+		Limit:        reviewDetectorMatchLimit,
 		ExcludeTests: true,
 	})
 	// Immediately release Target.Source references so GC reclaims memory before
@@ -399,6 +491,18 @@ func (r *reviewBatchRunner) flush(ctx context.Context) error {
 		}
 		for _, pe := range dr.Result.ParseErrors {
 			r.parseErrKeys[pe] = true
+		}
+		if dr.Result.Truncated {
+			// The retention cap dropped matches, and which files lost them is
+			// not reported. Edited-span filtering runs after the cap, so any
+			// file this detector scanned may be missing an in-edit finding.
+			langs := r.detLangs[dr.Detector]
+			for _, k := range batchKeys {
+				meta := r.metas[k]
+				if (len(langs) == 0 || langs[meta.lang]) && meta.fileIdx >= 0 && meta.fileIdx < len(r.fileStates) {
+					r.fileStates[meta.fileIdx].rulepackTruncated = true
+				}
+			}
 		}
 		for _, m := range dr.Result.Matches {
 			if meta, ok := r.metas[m.File]; ok {
@@ -558,12 +662,12 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	}
 
 	graphReader := s.readerFor(ctx)
-	symlinkGuard := s.symlinkGuardForRequest(ctx)
+	rootAuthority := s.reviewRootAuthorityForRequest(ctx)
 	absRoot, err := normalizeReviewRoot(opts.repoRoot)
 	if err != nil {
 		return nil, err
 	}
-	diskConfine, err := openReviewDiskConfineWithGuard(absRoot, symlinkGuard)
+	diskConfine, err := openReviewDiskConfine(absRoot, rootAuthority)
 	if err != nil {
 		return nil, err
 	}
@@ -583,7 +687,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 			if !diskReadAllowed {
 				return nil, false
 			}
-			data, rerr := readRegularBoundedOneShot(absRoot, relPath, symlinkGuard)
+			data, rerr := readRegularBoundedOneShot(absRoot, relPath, rootAuthority)
 			if rerr != nil {
 				return nil, false
 			}
@@ -791,15 +895,15 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		graphReader = s.readerFor(ctx)
 	}
 	var (
-		diskConfine  *reviewDiskConfine
-		absRoot      string
-		symlinkGuard func(absPath string) error
+		diskConfine   *reviewDiskConfine
+		absRoot       string
+		rootAuthority reviewRootAuthority
 	)
 	if diskReadAllowed {
-		symlinkGuard = s.symlinkGuardForRequest(ctx)
+		rootAuthority = s.reviewRootAuthorityForRequest(ctx)
 		var err error
 		if absRoot, err = normalizeReviewRoot(opts.repoRoot); err == nil {
-			diskConfine, err = openReviewDiskConfineWithGuard(absRoot, symlinkGuard)
+			diskConfine, err = openReviewDiskConfine(absRoot, rootAuthority)
 		}
 		if err != nil {
 			// A root the guard refuses (or that cannot be opened) turns off
@@ -1271,7 +1375,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			if touchedPaths[relPath] && !verifiedPostDisk[relPath] {
 				return nil, false
 			}
-			data, rerr := readRegularBoundedOneShot(absRoot, relPath, symlinkGuard)
+			data, rerr := readRegularBoundedOneShot(absRoot, relPath, rootAuthority)
 			if rerr != nil {
 				return nil, false
 			}
@@ -1504,20 +1608,20 @@ func (s *Server) buildReviewChecks(
 			addRPReason("file could not be read or parsed")
 			continue
 		}
-		// A hunk-only scan is partial whether or not it parsed cleanly.
-		if fs.tier == tier3Partial {
+		// A hunk-only scan is partial whether or not it parsed cleanly, and
+		// so is any scan whose detector output was cut by the match limit.
+		if fs.tier == tier3Partial || fs.rulepackParseErr || fs.rulepackTruncated {
 			rpSkipped++
 			hasPartialScan = true
 			if fs.rulepackParseErr {
 				addRPReason("syntax error during AST parse")
 			}
-			addRPReason("scanned from partial diff hunk without full file context")
-			continue
-		}
-		if fs.rulepackParseErr {
-			rpSkipped++
-			hasPartialScan = true
-			addRPReason("syntax error during AST parse")
+			if fs.tier == tier3Partial {
+				addRPReason("scanned from partial diff hunk without full file context")
+			}
+			if fs.rulepackTruncated {
+				addRPReason("detector match limit reached; some matches were not retained")
+			}
 			continue
 		}
 		rpChecked++
@@ -2208,7 +2312,7 @@ func (s *Server) collectReviewRulepackTargets(
 	}
 	sort.Strings(keys)
 
-	symlinkGuard := s.symlinkGuardForRequest(ctx)
+	rootAuthority := s.reviewRootAuthorityForRequest(ctx)
 	// A failed open is cached as nil so a refused root is not retried per file.
 	confines := make(map[string]*reviewDiskConfine)
 	defer func() {
@@ -2220,7 +2324,7 @@ func (s *Server) collectReviewRulepackTargets(
 		conf, seen := confines[root]
 		if !seen {
 			var err error
-			if conf, err = openReviewDiskConfineWithGuard(root, symlinkGuard); err != nil {
+			if conf, err = openReviewDiskConfine(root, rootAuthority); err != nil {
 				conf = nil
 			}
 			confines[root] = conf
@@ -2342,7 +2446,7 @@ func (s *Server) runReviewRulepackChangedFiles(
 			Detectors:    detectorNames,
 			Targets:      batch,
 			Resolver:     astquery.DefaultLanguageResolver,
-			Limit:        5000,
+			Limit:        reviewDetectorMatchLimit,
 			ExcludeTests: true,
 		})
 		for _, dr := range bundleResults {

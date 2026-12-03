@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/llm"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/search"
@@ -1090,7 +1091,7 @@ func TestReviewDiff_SecurityIsolationViewsAndMultiCommit(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(rootA, "dir.go"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(rootA, "big.go"), make([]byte, astquery.DefaultMaxFileSize+1), 0o644))
 
-		confine, err := openReviewDiskConfineWithGuard(rootA, nil)
+		confine, err := openReviewDiskConfine(rootA, nil)
 		require.NoError(t, err)
 		defer confine.Close()
 
@@ -1136,18 +1137,25 @@ func TestReviewDiff_SecurityIsolationViewsAndMultiCommit(t *testing.T) {
 	t.Run("relative_repo_root_and_refused_root_fail_closed", func(t *testing.T) {
 		dir := initReviewDiffGitRepo(t, map[string]string{"pkg/a.go": "package pkg\n"})
 		srv := indexedSiblingServer(t, dir)
-		guard := srv.symlinkGuardForRequest(t.Context())
+		authority := srv.reviewRootAuthorityForRequest(t.Context())
 
 		t.Chdir(dir)
-		conf, err := openReviewDiskConfineWithGuard(".", guard)
+		conf, err := openReviewDiskConfine(".", authority)
 		require.NoError(t, err, "relative repo root must resolve to the indexed absolute root")
 		data, err := conf.readRegularBoundedWithinRoot("pkg/a.go")
 		require.NoError(t, err)
 		require.Equal(t, "package pkg\n", string(data))
 		require.NoError(t, conf.Close())
 
+		canonDir, err := pathguard.EvalLinks(dir)
+		require.NoError(t, err)
+		trusted, canonical, err := authority(filepath.Join(dir, "pkg"))
+		require.NoError(t, err)
+		require.Equal(t, filepath.Clean(canonDir), trusted, "the indexed root that admitted the path is its trust anchor")
+		require.Equal(t, filepath.Join(filepath.Clean(canonDir), "pkg"), canonical)
+
 		outside := t.TempDir()
-		_, err = openReviewDiskConfineWithGuard(outside, guard)
+		_, err = openReviewDiskConfine(outside, authority)
 		require.Error(t, err, "a root outside every indexed repository must be refused")
 
 		prep, err := srv.preparePastedDiffChangeset(t.Context(), reviewChangesetOpts{

@@ -12,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/astquery"
+	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/review"
 )
 
@@ -120,9 +121,10 @@ func gitDiffOf(t *testing.T, rel, pre, post string) string {
 	return string(out)
 }
 
-func TestReviewDiff_Tier2aAndTier2bEditedSpanParity(t *testing.T) {
-	const rel = "pkg/svc.go"
-	base := strings.Join([]string{
+// editedSpanFixture has existing findings in Neighbor and NeighborErr, above
+// Target, where the edits land.
+func editedSpanFixture() string {
+	return strings.Join([]string{
 		"package pkg",
 		"",
 		"func Neighbor(v any) string {",
@@ -147,6 +149,11 @@ func TestReviewDiff_Tier2aAndTier2bEditedSpanParity(t *testing.T) {
 		"}",
 		"",
 	}, "\n")
+}
+
+func TestReviewDiff_Tier2aAndTier2bEditedSpanParity(t *testing.T) {
+	const rel = "pkg/svc.go"
+	base := editedSpanFixture()
 
 	cases := []struct {
 		name     string
@@ -211,6 +218,86 @@ func TestReviewDiff_Tier2aAndTier2bEditedSpanParity(t *testing.T) {
 			require.Equal(t, preOut.Checks.Impact.Status, postOut.Checks.Impact.Status)
 		})
 	}
+}
+
+// TestReviewDiff_DetectorTruncationReportsPartial lowers the per-detector
+// retention limit to one match. The detector keeps Neighbor's existing
+// assertion (line 4, outside the edit) and drops the one the patch adds
+// (line 17); edited-span filtering then discards the retained match. The
+// review must not claim full rulepack coverage with that finding missing.
+func TestReviewDiff_DetectorTruncationReportsPartial(t *testing.T) {
+	const rel = "pkg/svc.go"
+	base := editedSpanFixture()
+	post := strings.Replace(base, "\t_ = y\n", "\ts := v.(string)\n", 1)
+	require.NotEqual(t, base, post)
+	patch := gitDiffOf(t, rel, base, post)
+
+	prev := reviewDetectorMatchLimit
+	reviewDetectorMatchLimit = 1
+	t.Cleanup(func() { reviewDetectorMatchLimit = prev })
+
+	for name, content := range map[string]string{"tier2a_pre_image": base, "tier2b_post_image": post} {
+		t.Run(name, func(t *testing.T) {
+			dir := initReviewDiffGitRepo(t, map[string]string{rel: content})
+			out := decodeReviewDiff(t, callReview(t, indexedSiblingServer(t, dir), map[string]any{"diff": patch}))
+			require.Equal(t, review.CheckPartial, out.Checks.Rulepack.Status, "truncated detector output is not full coverage")
+			require.Contains(t, out.Checks.Rulepack.Reason, "match limit")
+			require.NotEqual(t, "APPROVE", out.Verdict)
+		})
+	}
+}
+
+// TestOpenReviewDiskConfine_BindsToTrustedRoot drives openReviewDiskConfine
+// with authorities that report what a racing caller could make resolution
+// observe, and checks the open refuses anything but the named directory
+// beneath the trusted root.
+func TestOpenReviewDiskConfine_BindsToTrustedRoot(t *testing.T) {
+	trusted, err := pathguard.EvalLinks(t.TempDir())
+	require.NoError(t, err)
+	dirA := filepath.Join(trusted, "a")
+	dirB := filepath.Join(trusted, "b")
+	for dir, body := range map[string]string{dirA: "package a\n", dirB: "package b\n"} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "x.go"), []byte(body), 0o644))
+	}
+	authorize := func(trustedRoot, canonical string) reviewRootAuthority {
+		return func(string) (string, string, error) { return trustedRoot, canonical, nil }
+	}
+
+	t.Run("named_directory_beneath_trusted_root", func(t *testing.T) {
+		conf, err := openReviewDiskConfine(dirA, authorize(trusted, dirA))
+		require.NoError(t, err)
+		defer conf.Close()
+		data, err := conf.readRegularBoundedWithinRoot("x.go")
+		require.NoError(t, err)
+		require.Equal(t, "package a\n", string(data))
+	})
+
+	t.Run("identity_mismatch_refused", func(t *testing.T) {
+		// Resolution authorized b, but the caller named a: the descriptor
+		// opened beneath the trusted root is not the requested directory.
+		_, err := openReviewDiskConfine(dirA, authorize(trusted, dirB))
+		require.ErrorIs(t, err, errReviewRootIdentityMismatch)
+		require.ErrorIs(t, err, errPhysicalFileMoved)
+	})
+
+	t.Run("authorized_location_outside_trusted_root_refused", func(t *testing.T) {
+		_, err := openReviewDiskConfine(dirB, authorize(dirA, dirB))
+		require.ErrorIs(t, err, errPathEscape)
+	})
+
+	t.Run("link_swapped_in_beneath_trusted_root_refused", func(t *testing.T) {
+		outside := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(outside, "x.go"), []byte("package secret\n"), 0o644))
+		link := filepath.Join(trusted, "swapped")
+		if err := os.Symlink(outside, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		// Resolution saw a plain directory at "swapped"; a link to outside
+		// the trusted root now stands there. The descriptor walk refuses it.
+		_, err := openReviewDiskConfine(link, authorize(trusted, link))
+		require.Error(t, err)
+	})
 }
 
 func TestReviewRulepackTargets_RootedSingleReadAndTSXSharing(t *testing.T) {
