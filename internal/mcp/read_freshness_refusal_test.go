@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -260,7 +259,7 @@ func TestRegisteredBusyEmptyReadKeepsPartialPending(t *testing.T) {
 	require.True(t, ok)
 	require.Positive(t, time.Until(deadline))
 	require.LessOrEqual(t, time.Until(deadline), projectedReadBudget)
-	count := min(runtime.NumCPU(), 4)
+	count := sqliteInteractivePoolCapacity()
 	entered := make(chan struct{}, count)
 	holderErrors := make(chan error, count)
 	fixtureRelease := errors.New("fixture reader rollback")
