@@ -126,6 +126,17 @@ func (s *Server) worktreeLayerFiles(ctx context.Context, generations []int64) []
 		if generation <= 0 {
 			continue
 		}
+		// Only the checkout's own layers. The committed base a view composes
+		// over is a generation too, and it claims every file.
+		if s.materializer.Catalog != nil {
+			row, found, err := s.materializer.Catalog.GetViewGeneration(ctx, generation)
+			if err != nil {
+				return nil
+			}
+			if found && row.GenerationKind != worktreeCommitGenerationKind && row.GenerationKind != worktreeDirtyGenerationKind {
+				continue
+			}
+		}
 		masks, err := s.materializer.Store.AtGeneration(generation).FileMasksContext(ctx)
 		if err != nil {
 			return nil
@@ -147,6 +158,10 @@ func (s *Server) worktreeLayerFiles(ctx context.Context, generations []int64) []
 // worktreeDirtyGenerationKind is the catalog's generation kind for a
 // working-tree layer (indexer.DirtyLayerGenerationKind).
 const worktreeDirtyGenerationKind = "dirty"
+
+// worktreeCommitGenerationKind is the catalog's generation kind for a commit
+// layer (the base tree to the checkout's HEAD).
+const worktreeCommitGenerationKind = "commit"
 
 // riderFields renders the identity onto a response rider. A nil identity —
 // every view that is not a materialized worktree — renders nothing, so those
