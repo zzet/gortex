@@ -95,7 +95,19 @@ func sqliteWriterDSN(path string) string {
 	// un-retryable DEFERRED read-to-write promotion/BUSY_SNAPSHOT class.
 	// wal_autocheckpoint stays off on every replacement physical connection;
 	// the bounded checkpoint loop owns WAL copying outside commit latency.
-	params := sqliteBusyPragma + "&_pragma=journal_mode(WAL)&" +
+	//
+	// auto_vacuum(INCREMENTAL) must precede journal_mode(WAL): switching a
+	// brand-new file to WAL writes page 1, and once page 1 exists SQLite
+	// ignores an auto_vacuum change until the next VACUUM. On an existing
+	// auto_vacuum=0 store the pragma is therefore a lock-free no-op, and such
+	// a store upgrades at its next VACUUM (Store.vacuum). INCREMENTAL keeps
+	// DELETE cost unchanged and lets PRAGMA incremental_vacuum return freelist
+	// pages to the filesystem in bounded slices (store_incremental_vacuum.go).
+	autoVacuum := ""
+	if !isMemoryPath(path) {
+		autoVacuum = "&_pragma=auto_vacuum(INCREMENTAL)"
+	}
+	params := sqliteBusyPragma + autoVacuum + "&_pragma=journal_mode(WAL)&" +
 		sqlitePerConnectionPragmas() + "&_pragma=journal_size_limit(67108864)" +
 		"&_pragma=wal_autocheckpoint(0)&_txlock=immediate"
 	return sqliteDSN(path, params)

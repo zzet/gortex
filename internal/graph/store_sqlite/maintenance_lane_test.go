@@ -971,7 +971,7 @@ func TestMaintenanceLane_StartsNoPassWhileAWholeFileJobHoldsTheLane(t *testing.T
 func maintenancePassRegistered(store *Store) bool {
 	store.maintenanceSched.Lock()
 	defer store.maintenanceSched.Unlock()
-	return store.maintenancePass != nil
+	return len(store.maintenancePassesActive) > 0
 }
 
 // requirePreemptibleRegistration blocks until the lane's pass is cancellable,
