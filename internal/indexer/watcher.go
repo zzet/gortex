@@ -3255,7 +3255,7 @@ func (w *Watcher) patchGraphPointAttempt(
 	// mutation. A reversible untrack refusal also retains a parked generation
 	// until its reservation resolves. Terminal outcomes release the generation.
 	_, waitingForUntrack := err.(watcherPointUntrackWait)
-	if !retryableMutationError(err) && !(waitingForUntrack && w.parkedToolPointCurrent(path, generation)) {
+	if !retryableMutationError(err) && (!waitingForUntrack || !w.parkedToolPointCurrent(path, generation)) {
 		w.finishGeneration(path, generation)
 	}
 	return err
