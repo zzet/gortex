@@ -253,3 +253,36 @@ func TestSyncGlobalSkillsPrunesPairedSlashCommands(t *testing.T) {
 		t.Error("command was not restored when its skill came back")
 	}
 }
+
+func TestSyncGlobalSkillsReconcilesCommandsWhenSkillWriteFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	cmdDir := filepath.Join(home, ".claude", "commands")
+	if err := os.MkdirAll(cmdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file where the skills directory belongs makes only the
+	// skill step fail.
+	if err := os.WriteFile(filepath.Join(home, ".claude", "skills"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	actions, err := SyncGlobalSkills(nil, home, nil, agents.ApplyOpts{})
+	if err == nil {
+		t.Fatal("expected the skill write failure to be reported")
+	}
+	if !strings.Contains(err.Error(), "sync skills") {
+		t.Errorf("error does not identify the skill step: %v", err)
+	}
+	if strings.Contains(err.Error(), "sync slash commands") {
+		t.Errorf("command step should not have failed: %v", err)
+	}
+	for name := range SlashCommands {
+		if _, statErr := os.Stat(filepath.Join(cmdDir, name)); statErr != nil {
+			t.Errorf("command %s was not reconciled: %v", name, statErr)
+		}
+	}
+	if len(actions) == 0 {
+		t.Error("command actions were not returned")
+	}
+}

@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -749,12 +750,18 @@ func installPermissions(w io.Writer, settingsPath string, opts agents.ApplyOpts)
 // skill: Claude Code lists commands next to skills, so a pruned skill whose
 // command stayed behind would still show up in the model's skill list.
 func SyncGlobalSkills(w io.Writer, home string, allowed []string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
-	out, err := skillpack.Sync(w, globalSkillSpec(home), allowed, opts)
-	if err != nil {
-		return out, err
+	// The two steps are independent: a failed skill write must not leave
+	// the otherwise writable command files out of date, so run both and
+	// report their errors separately.
+	out, skillErr := skillpack.Sync(w, globalSkillSpec(home), allowed, opts)
+	cmdActions, cmdErr := syncGlobalSlashCommands(w, home, allowed, opts)
+	if skillErr != nil {
+		skillErr = fmt.Errorf("sync skills: %w", skillErr)
 	}
-	cmdActions, err := syncGlobalSlashCommands(w, home, allowed, opts)
-	return append(out, cmdActions...), err
+	if cmdErr != nil {
+		cmdErr = fmt.Errorf("sync slash commands: %w", cmdErr)
+	}
+	return append(out, cmdActions...), errors.Join(skillErr, cmdErr)
 }
 
 // globalSkillSpec is the user-level skill pack, shared by the install, the
