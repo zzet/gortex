@@ -97,6 +97,7 @@ type repositoryMutationCoordinator struct {
 	mu sync.Mutex
 
 	lane             chan struct{}
+	laneRelease      chan struct{} // lazily shared by waiters for the next lane return, guarded by mu
 	workCount        int
 	workDrained      chan struct{}
 	closeDrain       <-chan struct{}
@@ -220,8 +221,8 @@ func (c *repositoryMutationCoordinator) drain() {
 		if len(c.waiters) == 0 {
 			c.laneTelemetry.laneWaiting--
 			c.running = false
+			c.releaseLaneLocked()
 			c.mu.Unlock()
-			c.lane <- struct{}{}
 			if batchMutationGate != nil {
 				batchMutationGate.RUnlock()
 			}
@@ -267,8 +268,7 @@ func (c *repositoryMutationCoordinator) drain() {
 				observation.acceptedBlobSHA = ""
 			}
 		}
-		c.endLaneTenure()
-		c.lane <- struct{}{}
+		c.releaseLane()
 		if batchMutationGate != nil {
 			batchMutationGate.RUnlock()
 		}
@@ -472,10 +472,7 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 		laneTiming.canonicalLaneAcquired()
 	}
 	c.beginLaneTenure(holder, true)
-	defer func() {
-		c.endLaneTenure()
-		c.lane <- struct{}{}
-	}()
+	defer c.releaseLane()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -484,8 +481,51 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 
 func (c *repositoryMutationCoordinator) closeAdmission() {
 	c.mu.Lock()
-	c.closed = true
+	c.closeAdmissionLocked()
 	c.mu.Unlock()
+}
+
+func (c *repositoryMutationCoordinator) closeAdmissionLocked() {
+	c.closed = true
+	c.signalLaneWaitersLocked()
+}
+
+// laneReleasedIfBusy is a snapshot, not an admission or lane reservation.
+// Sharing the release lock makes the busy recheck and registration atomic.
+func (c *repositoryMutationCoordinator) laneReleasedIfBusy() <-chan struct{} {
+	if c == nil || len(c.lane) != 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || len(c.lane) != 0 {
+		return nil
+	}
+	if c.laneRelease == nil {
+		c.laneRelease = make(chan struct{})
+	}
+	return c.laneRelease
+}
+
+func (c *repositoryMutationCoordinator) releaseLane() {
+	c.mu.Lock()
+	c.releaseLaneLocked()
+	c.mu.Unlock()
+}
+
+func (c *repositoryMutationCoordinator) releaseLaneLocked() {
+	c.endLaneTenureLocked()
+	c.lane <- struct{}{}
+	c.signalLaneWaitersLocked()
+}
+
+// Notify without running any watcher code. A release can be nested under the
+// batch gate or another repository lane.
+func (c *repositoryMutationCoordinator) signalLaneWaitersLocked() {
+	if c.laneRelease != nil {
+		close(c.laneRelease)
+		c.laneRelease = nil
+	}
 }
 
 func (c *repositoryMutationCoordinator) finishWork() {
@@ -796,8 +836,7 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 	}
 	c.beginLaneTenure(holder, false)
 	return func() {
-		c.endLaneTenure()
-		c.lane <- struct{}{}
+		c.releaseLane()
 		if gate != nil {
 			gate.RUnlock()
 		}

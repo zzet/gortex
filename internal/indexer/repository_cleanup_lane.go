@@ -15,7 +15,7 @@ func (c *repositoryMutationCoordinator) closeAndDrain() <-chan struct{} {
 }
 
 func (c *repositoryMutationCoordinator) closeAndDrainLocked() <-chan struct{} {
-	c.closed = true
+	c.closeAdmissionLocked()
 	if c.closeDrain == nil {
 		c.closeDrain = c.workDrainLocked()
 	}

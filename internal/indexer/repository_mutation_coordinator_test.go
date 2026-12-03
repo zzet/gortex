@@ -17,6 +17,60 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestRepositoryLaneReleaseWakeSpansAcquisitionAndClosure(t *testing.T) {
+	c := newRepositoryMutationCoordinator(nil)
+	if c.laneReleasedIfBusy() != nil {
+		t.Fatal("idle lane allocated a release notification")
+	}
+	firstRelease, ok := c.tryExclusive(OutputEntryIndexFile)
+	if !ok {
+		t.Fatal("idle lane could not be acquired")
+	}
+	firstWake := c.laneReleasedIfBusy()
+	if firstWake == nil || c.laneReleasedIfBusy() != firstWake {
+		t.Fatal("busy subscribers did not share the release notification")
+	}
+	firstRelease()
+	select {
+	case <-firstWake:
+	default:
+		t.Fatal("try-exclusive release did not wake the subscriber")
+	}
+	if c.laneReleasedIfBusy() != nil {
+		t.Fatal("registration after a release saw the old busy interval")
+	}
+	secondRelease, ok := c.tryExclusive(OutputEntryIndexFile)
+	if !ok {
+		t.Fatal("returned token could not be acquired")
+	}
+	finish := sync.OnceFunc(secondRelease)
+	defer finish()
+	secondWake := c.laneReleasedIfBusy()
+	if secondWake == nil || secondWake == firstWake {
+		t.Fatal("a new busy interval reused its predecessor's notification")
+	}
+	drained := c.closeAndDrain()
+	select {
+	case <-secondWake:
+	default:
+		t.Fatal("closing a held lane did not wake the subscriber")
+	}
+	if c.laneReleasedIfBusy() != nil {
+		t.Fatal("closed lane accepted a new subscriber")
+	}
+	select {
+	case <-drained:
+		t.Fatal("lane drained while the holder was still active")
+	default:
+	}
+	finish()
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lane failed to drain after release")
+	}
+}
+
 func waitForRepositoryMutationStats(
 	t *testing.T,
 	coordinator *repositoryMutationCoordinator,

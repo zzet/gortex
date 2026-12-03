@@ -347,7 +347,7 @@ func TestWatcherPointRetryRefusedResolutionActuallyReresolves(t *testing.T) {
 		require.True(t, dup, "callerPath bytes must match persisted file_meta so the duplicate gate is armed")
 		require.False(t, idx.hasPendingResolutionRetry())
 
-		w.runPointMutationObserved(callerPath, ChangeModified, 0, 1, nil)
+		w.runPointMutationObserved(callerPath, ChangeModified, 0, 1, nil, time.Time{})
 		assert.Equal(t, "new/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
 		digest, err := store.TSAliasDigest(idx.repoPrefix)
 		require.NoError(t, err)
