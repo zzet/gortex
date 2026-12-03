@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -73,7 +74,24 @@ func hasProjectFile(dir string, markers ...string) bool {
 // project. Check ancestors on demand so registering a repository does not walk it.
 type nestedTypeScriptHelper struct {
 	*lsp.ResolverHelper
-	root string
+	root  string
+	paths *typeScriptProjectPaths
+}
+
+type typeScriptProjectPaths struct {
+	mu   sync.Mutex
+	dirs map[string]bool
+}
+
+// Keep the memo bounded even when a bulk pass visits a very large workspace.
+const maxCachedTypeScriptDirs = 4096
+
+func (h *nestedTypeScriptHelper) ForResolvePass() resolver.LSPHelper {
+	return &nestedTypeScriptHelper{
+		ResolverHelper: h.ResolverHelper,
+		root:           h.root,
+		paths:          &typeScriptProjectPaths{dirs: make(map[string]bool)},
+	}
 }
 
 func (h *nestedTypeScriptHelper) SupportsPath(rel string) bool {
@@ -81,18 +99,51 @@ func (h *nestedTypeScriptHelper) SupportsPath(rel string) bool {
 		return false
 	}
 	dir := filepath.Dir(filepath.Clean(rel))
+	var dirs map[string]bool
+	if h.paths != nil {
+		h.paths.mu.Lock()
+		defer h.paths.mu.Unlock()
+		dirs = h.paths.dirs
+		if supported, known := dirs[dir]; known {
+			return supported
+		}
+	}
 	for component := range strings.SplitSeq(filepath.ToSlash(dir), "/") {
 		if tsalias.SkipDirName(component) {
+			if dirs != nil && len(dirs) < maxCachedTypeScriptDirs {
+				dirs[dir] = false
+			}
 			return false
 		}
 	}
-	for dir != "." {
-		if hasProjectFile(filepath.Join(h.root, dir), "tsconfig.json", "jsconfig.json") {
-			return true
+	// Share both hits and misses across files and sibling directories. A
+	// nearer config can change the verdict, so only memoize paths we visit.
+	ancestor := dir
+	var supported bool
+	for {
+		if cached, known := dirs[ancestor]; known {
+			supported = cached
+			break
 		}
-		dir = filepath.Dir(dir)
+		if ancestor == "." {
+			supported = RepoLikelyHasTypeScriptIntent(h.root)
+			break
+		}
+		if hasProjectFile(filepath.Join(h.root, ancestor), "tsconfig.json", "jsconfig.json") {
+			supported = true
+			break
+		}
+		ancestor = filepath.Dir(ancestor)
 	}
-	return RepoLikelyHasTypeScriptIntent(h.root)
+	if dirs != nil {
+		for current := dir; len(dirs) < maxCachedTypeScriptDirs; current = filepath.Dir(current) {
+			dirs[current] = supported
+			if current == ancestor {
+				break
+			}
+		}
+	}
+	return supported
 }
 
 func (h *nestedTypeScriptHelper) Definition(rel string, line int, name string) (string, int, bool) {

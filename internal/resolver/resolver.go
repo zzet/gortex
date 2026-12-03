@@ -687,6 +687,9 @@ type Resolver struct {
 	// tsserver). See lsp_helper.go for the contract. Set via
 	// SetLSPHelper before ResolveAll runs.
 	lspHelper LSPHelper
+	// passLSPHelper is active while a resolve pass owns mu. Interactive
+	// resolves start with their own helper when a bulk pass yields mu.
+	passLSPHelper LSPHelper
 	// lspResolvePassBudget bounds when NEW helper attempts may start in the
 	// deferred LSP batch of a whole-graph ResolveAll — it is not a phase
 	// wall bound. Per-page spool/hydration/liveness overhead is bounded by
@@ -2075,6 +2078,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// can never disable inline LSP on a later single-file ResolveFile.
 	r.bulkMode = true
 	defer func() { r.bulkMode = false }()
+	passLSPHelper := r.newPassLSPHelper()
+	r.passLSPHelper = passLSPHelper
 	if r.lspHelper != nil && r.lspDeferredSpool == nil {
 		var err error
 		r.lspDeferredSpool, err = newDeferredLSPSpool()
@@ -2448,6 +2453,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			// drain its own pending files instead of falsely certifying.
 			if r.validateLiveness && (hi < len(pending) || !streamDone) {
 				r.bulkMode = false
+				r.passLSPHelper = nil
 				bridge.releaseForYield()
 				yielded = true
 				yieldHook := r.chunkYieldHook
@@ -2480,6 +2486,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 				if _, err := passIndexes.refreshAfterInterleave(ctx, pending, forceRefresh); err != nil {
 					return resolveError(err)
 				}
+				r.passLSPHelper = passLSPHelper
 				r.bulkMode = true
 			}
 		}
@@ -3823,6 +3830,7 @@ func (r *Resolver) lookupDepModule(callerRepo, importPath string) string {
 // ResolveIncomingForFile pair — build them once instead of once per
 // pass.
 func (r *Resolver) buildPassIndexes() (clear func()) {
+	r.passLSPHelper = r.newPassLSPHelper()
 	r.buildDirIndexes()
 	r.buildDepModuleIndex()
 	r.buildProvidesForIndex()
@@ -3831,6 +3839,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 }
 
 func (r *Resolver) clearPassIndexes() {
+	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
 	r.scratchGeneration++
@@ -3850,6 +3859,7 @@ func (r *Resolver) clearPassIndexes() {
 // represented by the pending frontier. Directory/dependency scans are paid only
 // when an unresolved import actually needs them; the DI provides index is lazy.
 func (r *Resolver) buildPassIndexesForPending(pending []*graph.Edge) (clear func()) {
+	r.passLSPHelper = r.newPassLSPHelper()
 	indexes := newPendingFrontierPassIndexes(r)
 	indexes.prepare(pending)
 	return indexes.close

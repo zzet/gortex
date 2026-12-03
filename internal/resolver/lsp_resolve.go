@@ -32,10 +32,11 @@ import (
 // timeout. A nil helper or a helper that doesn't claim e.FilePath
 // short-circuits to a fast false.
 func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *ResolveStats) bool {
-	if r.lspHelper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
+	helper := r.activeLSPHelper()
+	if helper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
 		return false
 	}
-	if !r.lspHelper.SupportsPath(e.FilePath) {
+	if !helper.SupportsPath(e.FilePath) {
 		return false
 	}
 
@@ -48,7 +49,7 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 		return false
 	}
 
-	defRelPath, defLine, ok := r.lspHelper.Definition(e.FilePath, e.Line, name)
+	defRelPath, defLine, ok := helper.Definition(e.FilePath, e.Line, name)
 	if !ok || defRelPath == "" || defLine <= 0 {
 		return false
 	}
@@ -277,7 +278,8 @@ func (r *Resolver) compactDeferredLSPRetries() {
 // BEFORE resolveEdge runs on its clone, so e.To is still the `unresolved::`
 // stub here and the derived target is the pre-heuristic one. Read-only.
 func (r *Resolver) lspDeferTarget(e *graph.Edge) (string, bool) {
-	if r.lspHelper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
+	helper := r.activeLSPHelper()
+	if helper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
 		return "", false
 	}
 	// A resolution-exempt edge (derived tests clone) must not enter the
@@ -290,7 +292,7 @@ func (r *Resolver) lspDeferTarget(e *graph.Edge) (string, bool) {
 	if !graph.IsUnresolvedTarget(e.To) {
 		return "", false
 	}
-	if !r.lspHelper.SupportsPath(e.FilePath) {
+	if !helper.SupportsPath(e.FilePath) {
 		return "", false
 	}
 	target := lspTargetFromUnresolvedTo(e.To)

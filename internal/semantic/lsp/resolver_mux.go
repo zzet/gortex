@@ -3,6 +3,7 @@ package lsp
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/zzet/gortex/internal/resolver"
@@ -35,6 +36,26 @@ func NewResolverHelperMux(helpers ...resolver.LSPHelper) resolver.LSPHelper {
 	default:
 		return &ResolverHelperMux{helpers: filtered}
 	}
+}
+
+// ForResolvePass scopes just the children that keep pass-local lookup state.
+func (m *ResolverHelperMux) ForResolvePass() resolver.LSPHelper {
+	if m == nil {
+		return m
+	}
+	var helpers []resolver.LSPHelper
+	for i, helper := range m.helpers {
+		if scoped, ok := helper.(resolver.LSPHelperWithPass); ok {
+			if helpers == nil {
+				helpers = slices.Clone(m.helpers)
+			}
+			helpers[i] = scoped.ForResolvePass()
+		}
+	}
+	if helpers == nil {
+		return m
+	}
+	return &ResolverHelperMux{helpers: helpers}
 }
 
 // SupportsPath implements resolver.LSPHelper.
