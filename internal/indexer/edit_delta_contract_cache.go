@@ -213,6 +213,9 @@ func wholeStack(base graph.Reader) graph.Reader {
 // its caches are loaded from (the view below the chain, or base).
 func installEditDeltaStackCache(dw *graph.DeltaWriter, base graph.Reader, store any) (keyBase, cacheBase graph.Reader) {
 	keyBase, cacheBase = base, base
+	// A live store at an address a closed one held has its token cleared
+	// before any of its keys are admitted (edit_delta_closed_stores.go).
+	editDeltaStoreLive(store)
 	if layer, ok := base.(commitLayerBase); ok && layer.chainDepth > 0 {
 		if key, ok := editDeltaBaseCacheKey(base, store); ok {
 			chain := layer.chainGenerations()
@@ -227,7 +230,7 @@ func installEditDeltaStackCache(dw *graph.DeltaWriter, base graph.Reader, store 
 			// unsplit fallback never inserts a shell entry or triggers eviction.
 			dw.SetBaseProjectionCache(graph.NewBaseProjectionCacheWithBudget(0, nil, nil))
 			if below, split := dw.ChainSplitBase(); split {
-				dw.SetBaseProjectionCache(editDeltaBaseCache(key))
+				dw.SetBaseProjectionCache(editDeltaBaseCacheFor(key, store))
 				if editDeltaBudget.Limit() > 0 {
 					dw.SetChainLayerRows(editDeltaChainLayerRowsFor(store))
 				}
@@ -239,7 +242,7 @@ func installEditDeltaStackCache(dw *graph.DeltaWriter, base graph.Reader, store 
 		keyBase, cacheBase = wholeStack(base), base
 	}
 	if key, ok := editDeltaBaseCacheKey(keyBase, store); ok {
-		dw.SetBaseProjectionCache(editDeltaBaseCache(key))
+		dw.SetBaseProjectionCache(editDeltaBaseCacheFor(key, store))
 	}
 	return keyBase, cacheBase
 }
@@ -435,7 +438,7 @@ func storeEditDeltaContractRegistryFor(key, keepBaseKey string, list []contracts
 
 	editDeltaContractCache.Lock()
 	defer editDeltaContractCache.Unlock()
-	if editDeltaBudget.Limit() <= 0 {
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaStoreClosed(meta) {
 		return
 	}
 	idx := -1

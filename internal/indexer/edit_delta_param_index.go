@@ -156,7 +156,7 @@ func (p *editDeltaParamIndex) index(g graph.Store, callees map[string]struct{}) 
 				editDeltaStackReg.mu.Lock()
 				if editDeltaBudget.Limit() > 0 {
 					curEntry := editDeltaStackReg.byKey[p.key]
-					if p.allowEvict || curEntry != nil {
+					if (p.allowEvict || curEntry != nil) && !editDeltaKeyStoreClosed(p.key) {
 						for i, id := range missingIDs {
 							if curEntry != nil && curEntry.paramIndex != nil {
 								if _, exists := curEntry.paramIndex[id]; exists {

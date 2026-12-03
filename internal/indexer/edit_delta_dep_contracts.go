@@ -97,7 +97,7 @@ func storeEditDeltaDepsWithEvict(stackKey, repo string, rows []graph.RepoNodeIde
 
 	var detached []*graph.BaseProjectionCache
 	editDeltaStackReg.mu.Lock()
-	if editDeltaBudget.Limit() > 0 {
+	if editDeltaBudget.Limit() > 0 && !editDeltaKeyStoreClosed(stackKey) {
 		entry := editDeltaStackReg.byKey[stackKey]
 		var existing depCacheEntry
 		hasExisting := false

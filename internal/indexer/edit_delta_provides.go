@@ -103,7 +103,7 @@ func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict 
 
 	var detached []*graph.BaseProjectionCache
 	editDeltaStackReg.mu.Lock()
-	if editDeltaBudget.Limit() > 0 {
+	if editDeltaBudget.Limit() > 0 && !editDeltaKeyStoreClosed(key) {
 		entry := editDeltaStackReg.byKey[key]
 		if entry != nil && entry.hasProvides {
 			oldBytes := entry.providesBytes

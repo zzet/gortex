@@ -73,7 +73,7 @@ func storePriorFingerprintsWithStack(cacheKey, stackKey string, fp priorFingerpr
 	meta := parseEditDeltaKeyMeta(stackKey)
 	editDeltaPriorFingerprints.Lock()
 	defer editDeltaPriorFingerprints.Unlock()
-	if editDeltaBudget.Limit() <= 0 {
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaStoreClosed(meta) {
 		return
 	}
 	if editDeltaPriorFingerprints.entries == nil {

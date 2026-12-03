@@ -127,7 +127,7 @@ func storeEditDeltaGoInventoryWithEvict(invKey string, files []string, allowEvic
 
 	editDeltaGoInventories.Lock()
 	defer editDeltaGoInventories.Unlock()
-	if editDeltaBudget.Limit() <= 0 {
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaStoreClosed(meta) {
 		return
 	}
 	idx := -1
@@ -262,7 +262,7 @@ func storeEditDeltaGoOwnershipWithMeta(lookupKey string, meta editDeltaKeyMeta, 
 	}
 	editDeltaGoOwnershipLookups.Lock()
 	defer editDeltaGoOwnershipLookups.Unlock()
-	if editDeltaBudget.Limit() <= 0 {
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaStoreClosed(meta) {
 		return
 	}
 	if editDeltaGoOwnershipLookups.entries == nil {

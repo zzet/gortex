@@ -247,7 +247,7 @@ func (c *CheckoutCoordinator) prewarmEditDeltaStackOnce(commitGeneration int64) 
 		// a new stack and is warmed again, and one it did not change keeps
 		// its warm caches.
 		marker := c.checkoutID + "\x00" + strconv.FormatInt(commitGeneration, 10) + "\x00" + stackKey
-		if _, already := editDeltaPrewarmed.LoadOrStore(marker, parseEditDeltaKeyMeta(stackKey)); already {
+		if !admitEditDeltaPrewarmMarker(marker, stackKey, c.builder.Store) {
 			return
 		}
 		head := prewarmHead{root: c.root, sha: gitHeadCommit(ctx, c.root)}
@@ -256,6 +256,26 @@ func (c *CheckoutCoordinator) prewarmEditDeltaStackOnce(commitGeneration int64) 
 			c.prewarmState.forget()
 		}
 	}()
+}
+
+// admitEditDeltaPrewarmMarker records a stack's prewarm marker; false when it
+// is already recorded or store has closed. The markers are a sync.Map with no
+// lock to check under, so the closed check follows the store: a StoreClosed
+// eviction that records the store after the check ranges over the map after
+// the marker is in it, and one that recorded it before is seen by the check.
+func admitEditDeltaPrewarmMarker(marker, stackKey string, store any) bool {
+	if !editDeltaStoreLive(store) {
+		return false
+	}
+	meta := parseEditDeltaKeyMeta(stackKey)
+	if _, already := editDeltaPrewarmed.LoadOrStore(marker, meta); already {
+		return false
+	}
+	if editDeltaMetaStoreClosed(meta) {
+		editDeltaPrewarmed.Delete(marker)
+		return false
+	}
+	return true
 }
 
 // prewarmState is what a coordinator's last pre-warm decision saw: the
@@ -461,7 +481,7 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 			return false
 		}
 		if key == "" {
-			c, admitted := editDeltaBaseCacheForPrewarm(k, prewarmReserveBytes(editDeltaBudget.Limit()))
+			c, admitted := editDeltaBaseCacheForPrewarm(k, b.Store, prewarmReserveBytes(editDeltaBudget.Limit()))
 			if !admitted {
 				budgetCapped = true
 				return false

@@ -97,7 +97,7 @@ func (s editDeltaBelowRowsSource) keptRows(path string) ([]*graph.Node, []*graph
 	editDeltaStackReg.mu.Lock()
 	if editDeltaBudget.Limit() > 0 {
 		entry := editDeltaStackReg.byKey[s.key]
-		if !s.noEvict || entry != nil {
+		if (!s.noEvict || entry != nil) && !editDeltaKeyStoreClosed(s.key) {
 			exists := entry != nil && entry.belowRows != nil
 			if exists {
 				_, exists = entry.belowRows[path]

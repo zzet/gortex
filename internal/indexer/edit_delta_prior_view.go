@@ -178,7 +178,7 @@ func editDeltaPriorEdgesWithEvict(dw *graph.DeltaWriter, key string, allowEvict 
 					curLimit := editDeltaBudget.Limit()
 					curPriorMax := perStackMaxBytes(curLimit) / 4
 					entry := editDeltaStackReg.byKey[key]
-					if curLimit > 0 && curPriorMax > 0 && (allowEvict || entry != nil) {
+					if curLimit > 0 && curPriorMax > 0 && (allowEvict || entry != nil) && !editDeltaKeyStoreClosed(key) {
 						var curGen uint64
 						var batchBytes int64
 						if entry != nil {
