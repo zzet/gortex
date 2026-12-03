@@ -3233,8 +3233,8 @@ func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint
 		return nil, errWatcherIndexerMissing
 	}
 	mode := w.pointRelationsMode(path, generation, stamps)
-	mode.pointPreparation = preparation
 	mode.traceDerivedWAL = os.Getenv("GORTEX_TRACE_PATCH_WAL") == "1"
+	mode.pointPreparation = preparation
 	if owner := idx.repositoryMutationOwner; owner != nil && idx.repoPrefix != "" {
 		return owner.incrementalReindexRepoRawMode(idx.repoPrefix, []string{path}, mode)
 	}
