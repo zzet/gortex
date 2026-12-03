@@ -2438,6 +2438,7 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		patchErr = errMutationSuperseded
 		complete = false
 	}
+	return nil
 }
 
 func (w *Watcher) schedulePointMutationRetry(path string, kind ChangeKind, generation uint64, attempt int) bool {
