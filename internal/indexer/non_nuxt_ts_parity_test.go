@@ -3,6 +3,7 @@ package indexer
 import (
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // reindexCountingSQLiteStore embeds *store_sqlite.Store so every optional
@@ -236,7 +239,15 @@ func TestNonNuxtTS_SurvivingExportEditHasZeroRestubAndOneFileScope(t *testing.T)
 // fn in file, the oracle an incremental save must match.
 func coldCallTarget(t *testing.T, root, file, fn string) string {
 	t.Helper()
+	return coldCallTargetCapped(t, root, file, fn, 0)
+}
+
+// coldCallTargetCapped is coldCallTarget under a MaxFileSize cap, which
+// swaps an over-cap file for a synthetic skip node on both paths.
+func coldCallTargetCapped(t *testing.T, root, file, fn string, maxFileSize int64) string {
+	t.Helper()
 	cold, _ := newSQLiteIndexer(t)
+	cold.config.MaxFileSize = maxFileSize
 	_, err := cold.Index(root)
 	require.NoError(t, err)
 	return callTargetForName(t, cold.Graph(), file, fn)
@@ -395,9 +406,13 @@ func TestMultiFileBatch_ReparsedForwarderReachesUntouchedConsumer(t *testing.T) 
 		name  string
 		files map[string]string
 		edits map[string]string
+		// fallback is the edited module the mixed mode routes through the
+		// per-file fallback while its forwarder stages.
+		fallback string
 	}{
 		{
-			name: "dual star conflict",
+			name:     "dual star conflict",
+			fallback: "b.ts",
 			files: map[string]string{
 				"a.ts":        "export function foo(){}\n",
 				"b.ts":        "export function other(){}\n",
@@ -410,7 +425,8 @@ func TestMultiFileBatch_ReparsedForwarderReachesUntouchedConsumer(t *testing.T) 
 			},
 		},
 		{
-			name: "directory barrel default repoint",
+			name:     "directory barrel default repoint",
+			fallback: "impl.ts",
 			files: map[string]string{
 				"impl.ts":      "function alpha(){}\nfunction beta(){}\nexport default alpha\n",
 				"dir/index.ts": "import d from '../impl'\nexport default d\nfunction helper(){ return 1 }\n",
@@ -423,13 +439,15 @@ func TestMultiFileBatch_ReparsedForwarderReachesUntouchedConsumer(t *testing.T) 
 		},
 	} {
 		for _, mode := range []struct {
-			name    string
-			run     mutation
-			fillers int
+			name     string
+			run      mutation
+			fillers  int
+			fallback bool
 		}{
-			{"one chunk", deferred, 0},
-			{"across chunks", deferred, incrementalBatchFiles + 4},
-			{"non-deferred", nonDeferred, 0},
+			{"one chunk", deferred, 0, false},
+			{"across chunks", deferred, incrementalBatchFiles + 4, false},
+			{"non-deferred", nonDeferred, 0, false},
+			{"fallback mixed", deferred, 0, true},
 		} {
 			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
 				root := t.TempDir()
@@ -452,13 +470,41 @@ func TestMultiFileBatch_ReparsedForwarderReachesUntouchedConsumer(t *testing.T) 
 				for _, f := range fillers {
 					advanceMtimeWrite(t, f, "export const v = 2\n")
 				}
+				const fallbackCap = 256
+				var phases *observer.ObservedLogs
+				if mode.fallback {
+					// Only the padded module exceeds the cap, so the batch routes
+					// it through indexFile while its forwarder stages. The
+					// consumer must then match a capped cold index, which never
+					// sees the module's exports.
+					idx.config.MaxFileSize = fallbackCap
+					var core zapcore.Core
+					core, phases = observer.New(zapcore.InfoLevel)
+					idx.logger = zap.New(core)
+				}
 				for name, content := range tc.edits {
 					p := filepath.Join(root, name)
+					if mode.fallback && name == tc.fallback {
+						content = "// " + strings.Repeat("padding ", fallbackCap/8) + "\n" + content
+					}
 					advanceMtimeWrite(t, p, content)
 					paths = append(paths, p)
 				}
 				sort.Strings(paths)
 				require.NoError(t, mode.run(idx, root, paths))
+				if mode.fallback {
+					var fallbackFiles int64
+					for _, entry := range phases.FilterMessage("indexer: reconcile phase complete").All() {
+						if fields := entry.ContextMap(); fields["phase"] == "chunk_fallback_parse_apply" {
+							fallbackFiles += fields["files"].(int64)
+						}
+					}
+					require.Equal(t, int64(1), fallbackFiles, "the padded module took the fallback")
+					// The fallback swaps the over-cap module for a skip node,
+					// exactly as a capped cold index does.
+					require.Equal(t, coldCallTargetCapped(t, root, "consumer.ts", "run", fallbackCap), callTargetForName(t, idx.Graph(), "consumer.ts", "run"), "after edit")
+					return
+				}
 				require.Equal(t, coldCallTarget(t, root, "consumer.ts", "run"), callTargetForName(t, idx.Graph(), "consumer.ts", "run"), "after edit")
 			})
 		}
