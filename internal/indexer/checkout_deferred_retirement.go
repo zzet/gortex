@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
@@ -408,8 +409,14 @@ func (l *CheckoutLifecycle) discoverDeferredRetirements(
 		return nil, nil
 	}
 	deferredRetirementScans.Add(1)
+	// The catalog inventory is only a candidate hint. Leave route reads
+	// and the later writer fence on their existing handles.
+	inventory := l.catalog
+	if l.store != nil && ctx != nil {
+		inventory = l.store.WithReadContext(graph.WithBackgroundReadPool(ctx)).Catalog()
+	}
 	return l.discoverDeferredRetirementsWith(
-		ctx, served, known, l.catalog.ListViewGenerations, l.dedicatedChainRetirementCandidates,
+		ctx, served, known, inventory.ListViewGenerations, l.dedicatedChainRetirementCandidates,
 	)
 }
 
