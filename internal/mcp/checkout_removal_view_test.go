@@ -240,8 +240,11 @@ func wedgeCheckoutDiscovery(t *testing.T, f *realCheckoutMutationFixture, branch
 func assertReportedRefusal(t *testing.T, res *mcplib.CallToolResult) {
 	t.Helper()
 	assertToolError(t, res, graphview.CodeViewBuilding)
-	require.Contains(t, viewResultText(t, res), "checkout mutation lane is busy",
+	message := viewResultText(t, res)
+	require.Contains(t, message, "checkout mutation lane is busy",
 		"the control read must carry the reported cause, not some other refusal")
+	require.Contains(t, message, "Continue other work natively")
+	require.Contains(t, message, "retry after 2s")
 }
 
 func TestUntrackSurvivesPendingCheckoutDiscovery(t *testing.T) {
@@ -249,10 +252,18 @@ func TestUntrackSurvivesPendingCheckoutDiscovery(t *testing.T) {
 	f := newRealCheckoutMutationFixture(t)
 	root := wedgeCheckoutDiscovery(t, f, "discovery-pending")
 
-	// The binder really is wedged, and it fails the way the report did.
-	assertReportedRefusal(t, f.facade(t, root, "search", map[string]any{
-		"operation": "symbols", "query": "Old",
-	}))
+	// Both compact tools named in the report should carry the same recovery advice.
+	for _, call := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"search", map[string]any{"operation": "symbols", "query": "Old"}},
+		{"explore", map[string]any{"operation": "localize", "task": "Find Old"}},
+	} {
+		t.Run(call.tool, func(t *testing.T) {
+			assertReportedRefusal(t, f.facade(t, root, call.tool, call.args))
+		})
+	}
 
 	// Same session, same wedged cwd: the removal reaches its handler and answers
 	// from the catalog. `gortex untrack` is exactly this call.

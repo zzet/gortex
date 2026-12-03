@@ -4,6 +4,8 @@ import (
 	"math"
 	"runtime/debug"
 	"testing"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestShouldRaiseGCPercent(t *testing.T) {
@@ -50,7 +52,7 @@ func TestForcedHeapReleaseNeeded(t *testing.T) {
 // under a tight ceiling hands collection to the soft limit and the burst
 // degrades into assist storms.
 func TestApplyIndexGCTuningKeepsGCPercentWhenClamped(t *testing.T) {
-	budget := indexMemoryBudget(hostPhysicalMemory(), cgroupMemoryLimit())
+	budget := indexMemoryBudget(platform.HostPhysicalMemoryBytes(), cgroupMemoryLimit())
 	if budget <= 0 {
 		t.Skip("no usable host budget on this machine")
 	}
@@ -85,7 +87,7 @@ func TestApplyIndexGCTuningKeepsGCPercentWhenClamped(t *testing.T) {
 // own budget, the relaxed GC percent is used inside the window and restored
 // exactly on close.
 func TestApplyIndexGCTuningRaisesGCPercentWithOwnBudget(t *testing.T) {
-	budget := indexMemoryBudget(hostPhysicalMemory(), cgroupMemoryLimit())
+	budget := indexMemoryBudget(platform.HostPhysicalMemoryBytes(), cgroupMemoryLimit())
 	if budget <= 0 {
 		t.Skip("no usable host budget on this machine")
 	}

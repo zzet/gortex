@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
@@ -148,7 +149,7 @@ func (f *refViewFiles) open(ctx context.Context) (*source.GitTreeSource, error) 
 		f.opened = true
 		// Mount submodules exactly as the generation's builders did, so every
 		// path the view's graph names can be read back through it.
-		f.tree, f.openErr = source.NewGitTreeSource(ctx, f.repoDir, f.treeOID, source.WithSubmodules(f.repoDir))
+		f.tree, f.openErr = source.NewGitTreeSource(gitcmd.WithClass(ctx, gitcmd.Interactive), f.repoDir, f.treeOID, source.WithSubmodules(f.repoDir))
 		if f.openErr != nil && errors.Is(f.openErr, source.ErrObjectMissing) {
 			f.withdrawLocked()
 			f.openErr = graphview.WrapViewError(graphview.CodeSourceObjectMissing,

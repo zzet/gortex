@@ -1,0 +1,9 @@
+nodes[3]{id,kind,name,file_path,start_line,is_test,test_role}:
+  "fixture/sample.go::Following",function,Following,fixture/sample.go,9,false,""
+  "fixture/sample.go::Target",function,Target,fixture/sample.go,5,false,""
+  "fixture/sample.go::Stable",function,Stable,fixture/sample.go,3,false,""
+edges[2]{from,to,kind,origin,tier,confidence,label}:
+  "fixture/sample.go::Following","fixture/sample.go::Target",calls,ast_resolved,ast,0.9,EXTRACTED
+  "fixture/sample.go::Target","fixture/sample.go::Stable",calls,ast_resolved,ast,0.9,EXTRACTED
+total: 3
+truncated: false

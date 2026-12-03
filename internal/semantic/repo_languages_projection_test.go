@@ -38,7 +38,7 @@ func TestManagerRepoLanguagesUsesOneCompactProjection(t *testing.T) {
 	present, repoCounts, languageCounts := manager.repoLanguages(store, map[string]string{
 		"b": "/repos/b",
 		"a": "/repos/a",
-	})
+	}, nil)
 
 	if store.calls != 1 {
 		t.Fatalf("projection calls = %d, want 1", store.calls)

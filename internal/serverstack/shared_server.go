@@ -631,6 +631,11 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	globalPath := ""
 	if embGlobal != nil {
 		globalPath = embGlobal.ConfigPath()
+		if embGlobal.MisplacedSemantic != nil {
+			logger.Warn("serverstack: semantic settings in the global roster config do not configure the daemon",
+				zap.String("path", globalPath),
+				zap.String("hint", "move semantic settings to the daemon's .gortex.yaml or start it with --config"))
+		}
 	}
 	if unknown := config.UnknownGlobalKeys(globalPath); len(unknown) > 0 {
 		logger.Warn("serverstack: ~/.gortex/config.yaml contains keys gortex does not recognize",
@@ -702,6 +707,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	cm, err := config.NewConfigManager("")
 	if err != nil {
 		logger.Warn("serverstack: could not load global config", zap.Error(err))
+	} else {
+		cm.SetLogger(logger)
 	}
 	s.ConfigMgr = cm
 

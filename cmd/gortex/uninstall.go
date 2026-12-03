@@ -238,6 +238,15 @@ func runUninstall(cmd *cobra.Command, _ []string) error {
 		}
 	}
 
+	var unlockGlobalAgentFiles func()
+	if uninstallGlobal && len(globalItems) > 0 {
+		unlock, ok := lockAgentFiles(agentRefreshManifestPath(), false)
+		if !ok {
+			return fmt.Errorf("agent files are busy; retry uninstall after the current writer finishes")
+		}
+		unlockGlobalAgentFiles = unlock
+	}
+
 	removed, failures := executeUninstall(presentFiles, presentDirs)
 
 	// User-level cleanup. RemoveGlobal strips only the Gortex portion
@@ -245,13 +254,16 @@ func runUninstall(cmd *cobra.Command, _ []string) error {
 	// survive) and deletes the owned skills/commands/agents. A nil
 	// Stderr keeps its per-file chatter out of the styled summary.
 	globalCleaned := false
-	if uninstallGlobal && len(globalItems) > 0 {
-		env := agents.Env{Home: home, Mode: agents.ModeGlobal}
-		for _, host := range globalHosts() {
-			gRemoved, gFailures := host.remove(env, agents.ApplyOpts{})
-			removed += gRemoved
-			failures = append(failures, gFailures...)
-		}
+	if unlockGlobalAgentFiles != nil {
+		func() {
+			defer unlockGlobalAgentFiles()
+			env := agents.Env{Home: home, Mode: agents.ModeGlobal}
+			for _, host := range globalHosts() {
+				gRemoved, gFailures := host.remove(env, agents.ApplyOpts{})
+				removed += gRemoved
+				failures = append(failures, gFailures...)
+			}
+		}()
 		globalCleaned = true
 	}
 

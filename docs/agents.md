@@ -34,7 +34,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `aider`         | `.aiderignore` block, `CONVENTIONS.md` communities block                                        | project    | https://aider.chat/docs/config/aider_conf.html                      |
 | `antigravity`   | `~/.gemini/antigravity/mcp_config.json` + `~/.gemini/config/mcp_config.json`, Knowledge Item, `~/.gemini/config/hooks.json`, `~/.gemini/config/plugins/gortex/rules/AGENTS.md` rule block, `~/.gemini/config/skills/gortex-*`, repo `AGENTS.md` (or `GEMINI.md`) communities block, repo `.agents/skills/gortex-*` | both       | https://antigravity.google/docs/mcp                                 |
 | `cline`         | `cline_mcp_settings.json` (per VS Code / Cursor globalStorage), `.clinerules/gortex-communities.md` | both     | https://docs.cline.bot/mcp/mcp-overview                             |
-| `codex`         | `~/.codex/config.toml` (`[mcp_servers.gortex]` + `SessionStart`, `UserPromptSubmit`, Bash/Gortex-read `PreToolUse`, and Bash/`apply_patch` `PostToolUse` hooks), `~/.codex/AGENTS.md` rule block, `~/.agents/skills/gortex-*`, `~/.codex/agents/gortex-*.toml`, repo `AGENTS.md` communities block, repo `.agents/skills/gortex-*` | both       | https://learn.chatgpt.com/docs/extend/mcp                           |
+| `codex`         | `~/.codex/config.toml` (`[mcp_servers.gortex]`), lifecycle hooks in `~/.codex/config.toml` or the existing `~/.codex/hooks.json`, `~/.codex/AGENTS.md` rule block, `~/.agents/skills/gortex-*`, `~/.codex/agents/gortex-*.toml`, repo `AGENTS.md` communities block, repo `.agents/skills/gortex-*` | both       | https://learn.chatgpt.com/docs/extend/mcp                           |
 | `copilot-cli`   | `~/.copilot/mcp-config.json` (`mcpServers`), `~/.copilot/copilot-instructions.md` rule block, `~/.copilot/skills/gortex-*`, `~/.copilot/agents/gortex-*.agent.md`, `~/.copilot/hooks/gortex.json`, repo `.github/copilot-instructions.md` communities block, repo `.github/skills/gortex-*` | both       | https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers |
 | `continue`      | `.continue/mcpServers/gortex.json`, `.continue/rules/gortex-communities.md`                     | project    | https://docs.continue.dev/customize/deep-dives/mcp                  |
 | `cursor`        | `.cursor/mcp.json` (project) or `~/.cursor/mcp.json`, `.cursor/rules/gortex-communities.mdc`    | both       | https://docs.cursor.com/en/context/mcp                              |
@@ -385,6 +385,12 @@ refreshes the copy in place. Skip it with `--no-claude-md`. If
 `~/.codex/AGENTS.override.md` exists, Codex reads that instead and the
 installer says so.
 
+Updating `config.toml` preserves unrelated top-level sections, including
+project trust, with their original comments and quoting. Gortex also keeps
+neighboring tables inside edited sections when the TOML can address them
+separately. Formatting can change inside a rewritten table, inline table or
+hook event.
+
 > **Trust the hooks or they do nothing.** Codex records trust against each
 > non-managed hook's current hash and **skips new or changed hooks until you
 > review them**. A fresh `gortex install` therefore leaves the Gortex hooks
@@ -410,20 +416,17 @@ hook and an upgrade that changes one definition lapses only its trust.
 an issue, `--json` emits it machine-readably, and the exit status is non-zero
 when a blocker is found.
 
-Codex takes hook declarations from two files per configuration layer —
-`~/.codex/hooks.json` and inline `[hooks]` tables in `~/.codex/config.toml` —
-and **merges** them when both are present, running every hook declared in both
-once per declaration. Gortex only ever writes the inline TOML representation,
-but `gortex doctor` counts both and prints the file each count came from, so a
-hooks.json-only setup is never reported as having no hooks. Splitting different
-events across the two files is fine and reported as such; only an event declared
-in *both* actually runs twice, and that is what doctor warns about — naming the
-event, and pointing the cleanup at `hooks.json`, since `gortex install` rewrites
-config.toml. `gortex install` and `gortex init --hooks-only` say the same thing
-at the moment they would create such a duplicate; the hooks.json entries are
-yours, so neither touches them. `[features] hooks = false` turns hook execution off
-wholesale and is reported as a blocker in its own right, rather than as an
-untrusted-hook signature.
+Codex reads hook declarations from `~/.codex/hooks.json` and inline `[hooks]`
+tables in `~/.codex/config.toml`. Gortex reuses `hooks.json` when it is the only
+file that declares hooks. Without JSON declarations, it uses the inline TOML
+tables. MCP settings and `[hooks.state]` approvals stay in `config.toml`.
+
+When both files declare hooks, `gortex install` and `gortex init --hooks-only`
+ask you to consolidate the layer before changing its hooks. Codex ties trust
+to the source file and the hook's position within its event. Review moved hooks
+in `/hooks` after consolidating. `gortex doctor` shows where hooks are declared
+and warns about Gortex events declared in both files. It also reports when
+`[features] hooks = false` disables all hook execution.
 
 When hooks are enabled
 (the default), Codex receives user-level hooks. The default posture remains

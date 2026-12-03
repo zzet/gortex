@@ -140,6 +140,17 @@ func (l gitLoc) command(ctx context.Context, args ...string) (*exec.Cmd, error) 
 	return gitcmd.CommandEnv(ctx, l.dir, gitEnv(), args...)
 }
 
+// run runs `git args...` against l through internal/gitcmd's RunEnv, so the
+// call takes the same limiter slot and hardening as every other git child. A
+// git directory runs with no -C directory, as command does.
+func (l gitLoc) run(ctx context.Context, args ...string) ([]byte, error) {
+	if l.gitDir {
+		full := append([]string{"--git-dir=" + l.dir, "--work-tree=" + l.dir}, args...)
+		return gitcmd.RunEnv(ctx, "", gitEnv(), full...)
+	}
+	return gitcmd.RunEnv(ctx, l.dir, gitEnv(), args...)
+}
+
 // gitlinkRecord is one submodule pointer of a tree listing.
 type gitlinkRecord struct {
 	path   string // relative to the listed tree

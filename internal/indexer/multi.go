@@ -74,6 +74,7 @@ type repositoryUntrackState struct {
 	finalize        func(*RepoMetadata) error
 
 	goModuleAffected bool
+	parkedGoCalls    []graph.EdgeIdentity
 
 	indexerClosed   bool
 	payloadPurged   bool
@@ -116,6 +117,9 @@ type MultiIndexer struct {
 	// it to New; every per-repository construction flows through this factory.
 	newIndexer func(graph.Store, *parser.Registry, config.IndexConfig, *zap.Logger) *Indexer
 	mu         sync.RWMutex
+
+	// trackDiskAvail allows a test to supply disk availability for this indexer.
+	trackDiskAvail func(dir string) (uint64, error)
 
 	goModuleMu           sync.Mutex
 	goModuleChecked      time.Time
@@ -4125,6 +4129,9 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			return nil
 		}
 		if err := checkConfigured(prefix, absPath); err != nil {
+			return err
+		}
+		if err := mi.checkTrackStoreSpace(ctx); err != nil {
 			return err
 		}
 		topologyChanged = true

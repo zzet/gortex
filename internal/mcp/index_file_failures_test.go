@@ -99,6 +99,55 @@ func TestIndexFileFailures_SearchAndHealthRecover(t *testing.T) {
 	require.Equal(t, 0, health["failed_file_count"])
 }
 
+func TestIndexFileFailures_PartialExtractionInSelectedReader(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		contractCore bool
+	}{
+		{name: "plain"},
+		{name: "contract_core", contractCore: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "Bad.cs"), []byte("\"unterminated\n"), 0o644))
+			g := graph.New()
+			idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+			idx.SetRepoPrefix("affected")
+			idx.SetWorkspaceID("affected")
+			idx.SetProjectID("affected")
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+			require.NotNil(t, g.GetNode("affected/Bad.cs"))
+			failures, err := g.FileIndexFailuresForRepo("affected")
+			require.NoError(t, err)
+			require.Len(t, failures, 1)
+
+			srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+			if tt.contractCore {
+				srv.contractAnalysisRuntime = &ContractAnalysisRuntime{}
+			}
+			require.Nil(t, srv.indexFileFailureWarning(t.Context(), ResolvedScope{
+				WorkspaceID: "unrelated",
+				RepoAllow:   map[string]bool{"unrelated": true},
+			}, nil))
+			warning := srv.indexFileFailureWarning(t.Context(), ResolvedScope{
+				WorkspaceID: "affected",
+				RepoAllow:   map[string]bool{"affected": true},
+			}, nil)
+			require.Equal(t, 1, warning["failed_file_count"])
+
+			health, err := srv.buildIndexHealthPayloadCtx(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, "degraded", health["status"])
+			require.Equal(t, 1, health["failed_file_count"])
+			require.Equal(t, 1, health["total_detected"])
+			require.Equal(t, 0, health["successfully_indexed"])
+			require.Equal(t, 0.0, health["health_score"])
+			require.Equal(t, false, health["index_complete"])
+		})
+	}
+}
+
 func TestScopedIndexFileFailures(t *testing.T) {
 	failures := []indexer.FileIndexFailure{
 		{Path: "alpha/svc/blocked.go", RepoPrefix: "alpha", WorkspaceID: "shared", ProjectID: "backend"},
@@ -175,7 +224,7 @@ func TestIndexFileFailures_SelectedReaderDoesNotInheritBase(t *testing.T) {
 	base, selected := graph.New(), graph.New()
 	require.NoError(t, base.ReplaceFileIndexFailures("", []graph.FileIndexFailure{{Path: "base.go", Error: "permission denied", PermissionDenied: true}}))
 	idx := indexer.New(base, testRegistry(), config.Default().Index, zap.NewNop())
-	srv := &Server{graph: base, indexer: idx}
+	srv := &Server{graph: base, indexer: idx, contractAnalysisRuntime: &ContractAnalysisRuntime{}}
 	require.NotNil(t, srv.indexFileFailureWarning(context.Background(), ResolvedScope{}, nil))
 	ctx := withRequestView(context.Background(), &requestView{reader: selected})
 	require.Nil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{}, nil), "an empty selected ledger is authoritative")
@@ -185,6 +234,11 @@ func TestIndexFileFailures_SelectedReaderDoesNotInheritBase(t *testing.T) {
 	require.Equal(t, 0, warning["unreadable_file_count"])
 	failures := warning["failed_files"].([]indexer.FileIndexFailure)
 	require.Equal(t, "selected.go", failures[0].Path)
+
+	layer := graph.NewOverlayLayer()
+	layer.MarkFile("selected.go", false)
+	overlayCtx := WithOverlayView(ctx, graph.NewOverlaidView(selected, layer))
+	require.Nil(t, srv.indexFileFailureWarning(overlayCtx, ResolvedScope{}, nil), "an editor replacement hides its own selected-view failure")
 }
 
 type unavailableIndexFailureReader struct {
@@ -262,6 +316,7 @@ func TestIndexFileFailures_HealthCacheRefreshesLiveLedger(t *testing.T) {
 	_, err := idx.Index(dir)
 	require.NoError(t, err)
 	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+	srv.contractAnalysisRuntime = &ContractAnalysisRuntime{}
 	baseline, err := srv.buildIndexHealthBasePayloadCtx(context.Background())
 	require.NoError(t, err)
 	srv.indexHealth.mu.Lock()

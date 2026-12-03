@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // git object mode bits, as recorded in a tree entry.
@@ -61,6 +63,9 @@ type treeEntry struct {
 type GitTreeSource struct {
 	repoDir string
 	treeOID string
+	// Open has no context. Keep the owner's class for its lazy child start,
+	// without retaining the context or deadline from construction.
+	gitClass gitcmd.Class
 
 	// order lists every path in the canonical walk order; entries maps
 	// each of them to its blob. Both are fixed after construction.
@@ -123,7 +128,7 @@ func NewGitTreeSource(ctx context.Context, repoDir, treeOID string, opts ...Tree
 		return nil, err
 	}
 	return &GitTreeSource{
-		repoDir: abs, treeOID: resolved, order: inv.order, entries: inv.entries,
+		repoDir: abs, treeOID: resolved, gitClass: gitcmd.ClassFromContext(ctx), order: inv.order, entries: inv.entries,
 		nonContent: inv.nonContent, inventoryComplete: true,
 		submodules: cfg.submodules, mounted: inv.mounted, missing: inv.missing,
 	}, nil
@@ -458,6 +463,7 @@ func (s *GitTreeSource) readBlobLocked(e *treeEntry) ([]byte, error) {
 // child in s.batch. A child started under a context that was cancelled
 // meanwhile is discarded rather than kept. The caller must hold s.mu.
 func (s *GitTreeSource) batchForLocked(ctx context.Context, repo string) (*gitBatch, error) {
+	ctx = gitcmd.WithClass(ctx, s.gitClass)
 	start := func(loc gitLoc) (*gitBatch, error) {
 		b, err := startGitBatchAt(ctx, loc)
 		if err != nil {
