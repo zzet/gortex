@@ -3756,6 +3756,15 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 	if mode.returnResolutionRefusal && result != nil && errors.Is(result.resolutionErr, resolver.ErrReindexWriteRefused) {
 		return result, result.resolutionErr
 	}
+	if edits := mode.sourceEditReads; edits != nil {
+		edits.tailErr = batch.resolution.catchupErr
+		if edits.tailErr == nil && batch.pointRebindRefused {
+			edits.tailErr = resolver.ErrReindexWriteRefused
+		}
+		for _, path := range result.FailedFiles {
+			delete(edits.files, idx.relKey(path))
+		}
+	}
 	return result, nil
 }
 

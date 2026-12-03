@@ -104,8 +104,9 @@ type fileReadReceipt struct {
 // pass. The caller supplies only the paths of its admitted edits and may use
 // these observations only after that execution's output authority accepts.
 type repositorySourceEditReads struct {
-	owner *Indexer
-	files map[string]repositorySourceEditRead
+	owner   *Indexer
+	files   map[string]repositorySourceEditRead
+	tailErr error
 }
 
 type repositorySourceEditRead struct {
