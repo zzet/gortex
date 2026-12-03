@@ -194,6 +194,109 @@ func TestDirectToolDrainLateReleaseKeepsOriginalDeadline(t *testing.T) {
 	}
 }
 
+func TestParkedToolPointUntrackWaitLifecycle(t *testing.T) {
+	for _, outcome := range []string{"commit", "stop", "deadline", "callback"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newMutationRetryTestWatcher(t)
+				w.config.DebounceMs = int(time.Hour / time.Millisecond)
+				defer func() {
+					if !w.mutationAdmissionStopped() {
+						require.NoError(t, w.Stop())
+					}
+				}()
+				root := t.TempDir()
+				meta := &RepoMetadata{RepoPrefix: "repo", RootPath: root}
+				mi := &MultiIndexer{repos: map[string]*RepoMetadata{"repo": meta}}
+				lease, err := mi.beginRepositoryUntrackAdmission(prefixOwnerWitness{prefix: "repo", root: root, meta: meta})
+				require.NoError(t, err)
+				defer lease.release()
+
+				refused := make(chan struct{}, 1)
+				applied := 0
+				w.pointMutationPatch = func(string, ChangeKind, uint64) error {
+					result := lease.coordinator.runExclusiveFor(t.Context(), OutputEntryWatcherPatchGraph, func() error {
+						applied++
+						return nil
+					})
+					if errors.Is(result, errRepositoryUntrackInProgress) {
+						select {
+						case refused <- struct{}{}:
+						default:
+						}
+					}
+					return result
+				}
+				w.mutationRetryDelayFn = func(int) time.Duration { return time.Millisecond }
+				ticket := parkDirectRetryTestTicket(t, w, "follower.go")
+				released := make(chan struct{})
+				close(released)
+				if outcome == "callback" {
+					w.mu.Lock()
+					w.drainingToolPoints = false
+					w.pointDrainOwners = 1
+					w.mu.Unlock()
+				}
+				w.asyncWork.Add(1)
+				go func() {
+					defer w.asyncWork.Done()
+					if outcome == "callback" {
+						w.finishPointDrainOwner()
+					} else {
+						w.waitForDirectToolPointDrain(released, 100*time.Millisecond)
+					}
+				}()
+				select {
+				case <-refused:
+				case <-time.After(100 * time.Millisecond):
+					t.Fatal("parked point did not reach the reversible refusal")
+				}
+				synctest.Wait()
+				require.NoError(t, lease.wait(t.Context()), "the refused point must not hold admitted repository work")
+				require.Empty(t, w.mutationSlots(), "the refused point must release its cohort slot")
+				require.Empty(t, ticket.Done, "the point must stay pending while the untrack can roll back")
+
+				switch outcome {
+				case "commit":
+					require.NoError(t, lease.commit())
+					lease.release()
+					require.ErrorIs(t, awaitMutationRetryResult(t, ticket).Err, errRepositoryMutationCoordinatorClosed)
+					require.Zero(t, applied)
+				case "stop":
+					require.NoError(t, w.Stop())
+					require.ErrorIs(t, awaitMutationRetryResult(t, ticket).Err, errWatcherStopped)
+					require.Zero(t, applied)
+				case "deadline", "callback":
+					if outcome == "deadline" {
+						time.Sleep(100 * time.Millisecond)
+						synctest.Wait()
+					}
+					w.mu.Lock()
+					generation, timer := w.pendingGeneration[ticket.Path], w.pending[ticket.Path]
+					w.mu.Unlock()
+					require.Equal(t, ticket.Generation, generation)
+					require.NotNil(t, timer, "the already parked point must rearm the same ticket")
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+					select {
+					case <-refused:
+					default:
+						t.Fatal("the stock retry timer did not enter the still-held reservation")
+					}
+					require.Empty(t, ticket.Done, "a rearmed point must stay pending across the same reversible refusal")
+					require.Zero(t, applied)
+					lease.release()
+					result := awaitMutationRetryResult(t, ticket)
+					require.NoError(t, result.Err)
+					require.Equal(t, ticket.Generation, result.RequestedGeneration)
+					require.Equal(t, ticket.Generation, result.AppliedGeneration)
+					require.Equal(t, 1, applied)
+				}
+			})
+		})
+	}
+}
+
 func parkDirectRetryTestTicket(t *testing.T, w *Watcher, path string) *MutationTicket {
 	t.Helper()
 	ticket := w.scheduleFileMutation(path, ChangeModified)

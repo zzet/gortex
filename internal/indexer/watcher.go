@@ -79,6 +79,7 @@ type mutationWaiter struct {
 	sharedInvocation   *sharedSetInvocation
 	ticket             *MutationTicket
 	tool               bool
+	parkedToolPoint    bool
 	done               chan MutationResult
 	publication        *PublicationPhaseRecord
 	schedulingEntered  time.Time
@@ -2258,15 +2259,41 @@ func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generat
 		publication.stamps.startAttemptControl(observation.entered)
 		writer = publication.stamps.openWriterAttribution()
 	}
-	// The observed attempt runs inside its writer attribution: the SQLite
-	// writes its own goroutine makes are this attempt's (writer_write).
-	store_sqlite.AttributeWriterWrites(writer, func() {
-		w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication, deadline)
-	})
-	return publication
+	for {
+		var wait watcherPointUntrackWait
+		// The attempt's own goroutine reports its SQLite writes (writer_write).
+		store_sqlite.AttributeWriterWrites(writer, func() {
+			wait = w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication, deadline)
+		})
+		if wait == nil {
+			return publication
+		}
+		if deadline.IsZero() {
+			// A new callback (including a retry after the original deadline)
+			// retains the ticket through the existing per-path backoff.
+			w.schedulePointMutationRetry(path, kind, generation, retryAttempt+1)
+			return publication
+		}
+		// The rejected attempt released its cohort slot. Keep its exact
+		// generation and original admission budget while the reservation resolves.
+		timer := time.NewTimer(time.Until(deadline))
+		select {
+		case <-wait:
+			timer.Stop()
+			if !w.generationCurrent(path, generation) {
+				return publication
+			}
+		case <-w.done:
+			timer.Stop()
+			return publication
+		case <-timer.C:
+			w.schedulePointMutationRetry(path, kind, generation, retryAttempt+1)
+			return publication
+		}
+	}
 }
 
-func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt, deadline time.Time) {
+func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt, deadline time.Time) (untrackWait watcherPointUntrackWait) {
 	if w.pointMutationClaimed != nil {
 		w.pointMutationClaimed(path)
 	}
@@ -2380,6 +2407,10 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		// now needs another patch. Pre-write aborts and errors cover none.
 		complete = patchErr == nil
 		return
+	}
+	if wait, deferred := patchErr.(watcherPointUntrackWait); deferred && w.parkedToolPointCurrent(path, generation) {
+		complete = false
+		return wait
 	}
 	if !retryableMutationError(patchErr) {
 		return
@@ -3220,8 +3251,10 @@ func (w *Watcher) patchGraphPointAttempt(
 	pending.dispatch()
 	// A transient writer-gate deadline keeps the generation live: its existing
 	// receipt and waiters are retried by the watcher without inventing a new
-	// mutation. Every terminal outcome releases the generation normally.
-	if !retryableMutationError(err) {
+	// mutation. A reversible untrack refusal also retains a parked generation
+	// until its reservation resolves. Terminal outcomes release the generation.
+	_, waitingForUntrack := err.(watcherPointUntrackWait)
+	if !retryableMutationError(err) && !(waitingForUntrack && w.parkedToolPointCurrent(path, generation)) {
 		w.finishGeneration(path, generation)
 	}
 	return err

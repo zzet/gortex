@@ -376,6 +376,13 @@ func (c *repositoryMutationCoordinator) runExclusiveFor(ctx context.Context, hol
 	return c.runExclusiveMode(ctx, true, holder, fn)
 }
 
+// watcherPointUntrackWait is returned only before a watcher point acquired
+// any repository work. The exact reservation signals when this refusal ends.
+type watcherPointUntrackWait <-chan struct{}
+
+func (watcherPointUntrackWait) Error() string { return errRepositoryUntrackInProgress.Error() }
+func (watcherPointUntrackWait) Unwrap() error { return errRepositoryUntrackInProgress }
+
 // runExclusiveLaneOnly acquires only the stable repository lane. A multi-repo
 // transition uses it recursively in sorted-prefix order, then acquires the one
 // shared batch gate after every lane is held. Calling runExclusive there would
@@ -426,8 +433,11 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 		c.mu.Unlock()
 		return errRepositoryMutationCoordinatorClosed
 	}
-	if c.untrackAdmission != nil {
+	if admission := c.untrackAdmission; admission != nil {
 		c.mu.Unlock()
+		if holder == OutputEntryWatcherPatchGraph {
+			return watcherPointUntrackWait(admission.done)
+		}
 		return errRepositoryUntrackInProgress
 	}
 	var batchMutationGate *sync.RWMutex

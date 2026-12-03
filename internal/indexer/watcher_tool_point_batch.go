@@ -199,9 +199,20 @@ func (w *Watcher) takeReadyToolPointsLocked() []pointTimerWork {
 	w.drainingToolPoints = true
 	ready := make([]pointTimerWork, min(w.readyToolPoints.Len(), w.pointBatchLimit()))
 	for i := range ready {
-		ready[i] = heap.Pop(&w.readyToolPoints).(*readyToolPoint).pointTimerWork
+		work := heap.Pop(&w.readyToolPoints).(*readyToolPoint).pointTimerWork
+		ready[i] = work
+		if waiter, ok := w.mutationWaiters[work.path][work.generation]; ok {
+			waiter.parkedToolPoint = true
+			w.mutationWaiters[work.path][work.generation] = waiter
+		}
 	}
 	return ready
+}
+
+func (w *Watcher) parkedToolPointCurrent(path string, generation uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.stopping && w.pendingGeneration[path] == generation && w.mutationWaiters[path][generation].parkedToolPoint
 }
 
 func (w *Watcher) pointBatchLimit() int {
