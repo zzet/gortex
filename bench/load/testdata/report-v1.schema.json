@@ -2387,34 +2387,39 @@
                             {
                               "additionalProperties": false,
                               "properties": {
+                                "non_independent_publication": {
+                                  "anyOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "applied_generation": {
+                                          "type": "integer"
+                                        },
+                                        "disk_committed_observed": {
+                                          "type": "boolean"
+                                        },
+                                        "reason": {
+                                          "type": "string"
+                                        },
+                                        "requested_generation": {
+                                          "type": "integer"
+                                        }
+                                      },
+                                      "required": [
+                                        "reason",
+                                        "requested_generation",
+                                        "applied_generation",
+                                        "disk_committed_observed"
+                                      ],
+                                      "type": "object"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "original_accounting_error": {
                                   "type": "string"
-                                },
-                                "non_independent_publication": {
-                                  "additionalProperties": false,
-                                  "properties": {
-                                    "reason": {
-                                      "const": "non_independent_publication"
-                                    },
-                                    "requested_generation": {
-                                      "type": "integer",
-                                      "minimum": 1
-                                    },
-                                    "applied_generation": {
-                                      "type": "integer",
-                                      "minimum": 1
-                                    },
-                                    "disk_committed_observed": {
-                                      "const": true
-                                    }
-                                  },
-                                  "required": [
-                                    "reason",
-                                    "requested_generation",
-                                    "applied_generation",
-                                    "disk_committed_observed"
-                                  ],
-                                  "type": "object"
                                 },
                                 "physical_evidence_absent_observed": {
                                   "type": "boolean"
