@@ -108,6 +108,8 @@ func SamplePathEvidence(root string) PathEvidence {
 	return ev
 }
 
+var ErrNotRegularFile = errors.New("file identity requires a regular file")
+
 // RegularFileIdentity identifies a regular file without following the leaf link.
 func RegularFileIdentity(path string) (string, error) {
 	info, err := os.Lstat(path)
@@ -115,7 +117,7 @@ func RegularFileIdentity(path string) (string, error) {
 		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return "", errors.New("file identity requires a regular file")
+		return "", ErrNotRegularFile
 	}
 	file, err := openIdentityFile(path)
 	if err != nil {

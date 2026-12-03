@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,7 +15,9 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
 )
 
 func configureTestFileGrants(t *testing.T, server *Server, repo, prefix string, grants []config.FileGrant) func([]config.FileGrant) {
@@ -118,6 +121,27 @@ func TestIndividualFileGrantSymlinkAndView(t *testing.T) {
 	checkFileGrantSurfaces(t, server, t.Context(), alias, "second marker phrase", false)
 }
 
+func TestIndividualFileGrantRegisteredWorktree(t *testing.T) {
+	primary := filepath.Join(t.TempDir(), "sample")
+	gitInitWorktreeRepo(t, primary)
+	checkout := filepath.Join(t.TempDir(), "sample")
+	gitInit(t, primary, "worktree", "add", "-q", "-b", "task", checkout)
+	require.NoError(t, os.WriteFile(filepath.Join(checkout, ".gortex.yaml"), []byte("workspace: task-ws\n"), 0600))
+	server, owners := newWorktreeMCPServer(t, config.RepoEntry{Path: primary}, config.RepoEntry{Path: checkout})
+	require.Equal(t, "sample@task-ws", owners.RepoForFile(checkout))
+	path := filepath.Join(t.TempDir(), "task-notes.md")
+	require.NoError(t, os.WriteFile(path, []byte("task note marker"), 0600))
+	grant, err := config.InspectFileGrant(path)
+	require.NoError(t, err)
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	relative, err := filepath.Rel(cwd, checkout)
+	require.NoError(t, err)
+	server.configManager.Global().ReplaceRepos([]config.RepoEntry{{Path: primary}, {Path: relative, FileGrants: []config.FileGrant{grant}}})
+	checkFileGrantSurfaces(t, server, WithSessionCWD(t.Context(), checkout), path, "task note marker", true)
+	checkFileGrantSurfaces(t, server, WithSessionCWD(t.Context(), primary), path, "task note marker", false)
+}
+
 func TestIndividualFileGrantSessionScope(t *testing.T) {
 	server, _ := newExploreSourceLiteralMultiRepoTestServer(t)
 	repo, ok := server.multiIndexer.RepoRoot("target")
@@ -132,8 +156,12 @@ func TestIndividualFileGrantSessionScope(t *testing.T) {
 	checkFileGrantSurfaces(t, server, t.Context(), path, "scoped marker phrase", false)
 	server.scopesOnce.Do(func() { server.scopes = &scopeStore{byName: map[string]SavedScope{}} })
 	require.NoError(t, server.scopes.put(SavedScope{Name: "repo-subtree", Repos: []string{"target"}, Paths: []string{"docs"}}))
+	require.NoError(t, server.scopes.put(SavedScope{Name: "owning-repo", Repos: []string{"target"}}))
 	ctx := WithSessionCWD(t.Context(), repo)
-	for _, filter := range []struct{ key, value string }{{"scope", "repo-subtree"}, {"repo", "other"}} {
+	for _, filter := range []struct {
+		key, value string
+		allowed    bool
+	}{{"scope", "repo-subtree", false}, {"scope", " repo-subtree ", false}, {"repo", "other", false}, {"scope", " owning-repo ", true}} {
 		for _, name := range []string{"find_files", "search_text", "read_file"} {
 			args := map[string]any{filter.key: filter.value}
 			switch name {
@@ -147,9 +175,9 @@ func TestIndividualFileGrantSessionScope(t *testing.T) {
 			res, err := findAndCallHandler(server, name, ctx, makeReq(name, args))
 			require.NoError(t, err)
 			if name == "read_file" {
-				require.True(t, res.IsError)
+				require.Equal(t, filter.allowed, !res.IsError, "%s %s", name, filter.value)
 			} else {
-				require.Zero(t, decodeFileOpsResult(t, res)["count"])
+				require.Equal(t, filter.allowed, decodeFileOpsResult(t, res)["count"].(float64) > 0, "%s %s", name, filter.value)
 			}
 		}
 	}
@@ -284,6 +312,215 @@ func TestIndividualFileGrantAutomaticWorktree(t *testing.T) {
 	}
 }
 
+func TestIndividualFileGrantUnstableSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "note.md")
+	require.NoError(t, os.WriteFile(path, []byte("marker before"), 0600))
+	grant, err := config.InspectFileGrant(path)
+	require.NoError(t, err)
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer f.Close()
+	_, _, _, err = readPhysicalEvidenceDescriptor(f, func() {
+		require.NoError(t, os.WriteFile(path, []byte("marker after"), 0600))
+	}, 100, nil)
+	require.ErrorIs(t, err, errPhysicalFileMoved)
+	file := scopedFileGrant{FileGrant: grant}
+	require.False(t, file.revokedAfterReadError(err), "an in-place edit must return the verification error")
+	raw, _, err := file.read(100)
+	require.NoError(t, err)
+	require.Equal(t, "marker after", string(raw))
+}
+
+func TestIndividualFileGrantRepeatedPaths(t *testing.T) {
+	server, _ := newExploreSourceLiteralMultiRepoTestServer(t)
+	path := filepath.Join(t.TempDir(), "shared-note.md")
+	require.NoError(t, os.WriteFile(path, []byte("shared note marker"), 0600))
+	grant, err := config.InspectFileGrant(path)
+	require.NoError(t, err)
+	var repos []config.RepoEntry
+	for _, prefix := range []string{"target", "other"} {
+		root, ok := server.multiIndexer.RepoRoot(prefix)
+		require.True(t, ok)
+		repos = append(repos, config.RepoEntry{Name: prefix, Path: root, Workspace: "workspace", Project: "project", FileGrants: []config.FileGrant{grant, grant}})
+	}
+	server.configManager.Global().ReplaceRepos(repos)
+	ctx := WithSessionCWD(t.Context(), repos[0].Path)
+	for _, args := range []map[string]any{
+		{"query": "shared note marker", "workspace": "workspace"},
+		{"query": "shared note marker", "repo": "other"},
+	} {
+		result, err := server.handleSearchText(ctx, makeReq("search_text", args))
+		require.NoError(t, err)
+		require.False(t, result.IsError, toolResultText(result))
+		require.Equal(t, []string{filepath.ToSlash(path)}, searchTextMatchPaths(t, result))
+	}
+}
+
+func TestIndividualFileGrantOriginalFilename(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("a literal backslash is only a filename character on Unix")
+	}
+	server, repo := setupTestServer(t)
+	path := filepath.Join(t.TempDir(), `team\notes.md`)
+	require.NoError(t, os.WriteFile(path, []byte("notes marker"), 0600))
+	grant, err := config.InspectFileGrant(path)
+	require.NoError(t, err)
+	configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant})
+	checkFileGrantSurfaces(t, server, t.Context(), path, "notes marker", true)
+}
+
+func TestIndividualFileGrantPreservesRepositoryOverlay(t *testing.T) {
+	server, repo := setupTestServer(t)
+	path := filepath.Join(repo, "main.go")
+	grant, err := config.InspectFileGrant(path)
+	require.NoError(t, err)
+	configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant})
+	view := &requestView{rider: graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}), selectedAutomatically: true, sourceScope: "text", viewRoot: repo}
+	for _, deleted := range []bool{false, true} {
+		editor := "package editor\n// unsaved marker\n"
+		ctx := withOverlayRequestSnapshot(withRequestView(t.Context(), view), &overlayRequestSnapshot{canonical: true, files: []daemon.OverlayFile{{Path: path, Content: editor, Deleted: deleted}}})
+		res, err := server.handleReadFile(ctx, makeReq("read_file", map[string]any{"path": path}))
+		require.NoError(t, err)
+		require.Equal(t, deleted, res.IsError, toolResultText(res))
+		if !deleted {
+			require.Equal(t, editor, decodeFileOpsResult(t, res)["content"])
+		}
+		for _, term := range []string{"package main", "unsaved marker"} {
+			res, err := server.handleSearchText(ctx, newSearchTextRequest(term))
+			require.NoError(t, err)
+			require.False(t, res.IsError, toolResultText(res))
+			paths := searchTextMatchPaths(t, res)
+			if !deleted && term == "unsaved marker" {
+				require.Equal(t, []string{"main.go"}, paths)
+			} else {
+				require.Empty(t, paths)
+			}
+		}
+	}
+}
+
+func TestIndividualFileGrantInspectionFailure(t *testing.T) {
+	server, repo := setupTestServer(t)
+	path := filepath.Join(t.TempDir(), "unreadable.md")
+	require.NoError(t, os.WriteFile(path, []byte("note marker"), 0600))
+	grant, err := config.InspectFileGrant(path)
+	require.NoError(t, err)
+	configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant})
+	require.NoError(t, os.Chmod(path, 0))
+	t.Cleanup(func() { _ = os.Chmod(path, 0600) })
+	if _, err := config.InspectFileGrant(path); !errors.Is(err, os.ErrPermission) {
+		t.Skip("fixture requires an account that enforces Unix mode bits")
+	}
+	view := &requestView{rider: graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}), selectedAutomatically: true, sourceScope: "text", viewRoot: repo}
+	for _, ctx := range []context.Context{t.Context(), withRequestView(t.Context(), view)} {
+		res, err := server.handleSearchText(ctx, newSearchTextRequest("note marker"))
+		require.NoError(t, err)
+		require.True(t, res.IsError, toolResultText(res))
+		res, err = server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "note marker", "path": "main.go"}))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+	}
+}
+
+func TestIndividualFileGrantAliasUsesTargetOverlay(t *testing.T) {
+	server, repo := setupTestServer(t)
+	target := filepath.Join(repo, "main.go")
+	alias := filepath.Join(t.TempDir(), "external-note.md")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	grant, err := config.InspectFileGrant(alias)
+	require.NoError(t, err)
+	parentAlias := filepath.Join(t.TempDir(), "external-repo")
+	if err := os.Symlink(repo, parentAlias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	parentPath := filepath.Join(parentAlias, filepath.Base(target))
+	parentGrant, err := config.InspectFileGrant(parentPath)
+	require.NoError(t, err)
+	configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant, parentGrant})
+	view := &requestView{rider: graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}), selectedAutomatically: true, sourceScope: "text", viewRoot: repo}
+	for _, deleted := range []bool{false, true} {
+		editor := "package editor\n// unsaved marker\n"
+		ctx := withOverlayRequestSnapshot(withRequestView(t.Context(), view), &overlayRequestSnapshot{canonical: true, files: []daemon.OverlayFile{{Path: target, Content: editor, Deleted: deleted}}})
+		for _, path := range []string{alias, parentPath} {
+			found, err := server.handleFindFiles(ctx, makeReq("find_files", map[string]any{"query": filepath.Base(path)}))
+			require.NoError(t, err)
+			require.False(t, found.IsError, toolResultText(found))
+			readPath := path
+			var discovered bool
+			for _, hit := range decodeFindFiles(t, found).Files {
+				if hit.Path == filepath.ToSlash(path) {
+					discovered = true
+					readPath = hit.Path
+				}
+			}
+			require.Equal(t, !deleted, discovered)
+			res, err := server.handleReadFile(ctx, makeReq("read_file", map[string]any{"path": readPath, "physical_evidence": true}))
+			require.NoError(t, err)
+			require.Equal(t, deleted, res.IsError, toolResultText(res))
+			if !deleted {
+				body := decodeFileOpsResult(t, res)
+				require.Equal(t, filepath.ToSlash(path), body["path"])
+				require.Equal(t, editor, body["content"])
+				require.Equal(t, "overlay", body["content_source"])
+				require.Equal(t, "disk", body["hash_source"])
+			}
+		}
+		for _, term := range []string{"package main", "unsaved marker"} {
+			res, err := server.handleSearchText(ctx, newSearchTextRequest(term))
+			require.NoError(t, err)
+			require.False(t, res.IsError, toolResultText(res))
+			if !deleted && term == "unsaved marker" {
+				require.ElementsMatch(t, []string{"main.go", filepath.ToSlash(alias), filepath.ToSlash(parentPath)}, searchTextMatchPaths(t, res))
+			} else {
+				require.Empty(t, searchTextMatchPaths(t, res))
+			}
+		}
+	}
+}
+
+func TestIndividualFileGrantSearchBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sizes  []int64
+		query  string
+		source bool
+	}{
+		{"oversized grant", []int64{64<<20 + 1}, "absent", true},
+		{"oversized grant after a full page", []int64{64<<20 + 1}, "package", true},
+		{"grants and checkout share bytes", []int64{64 << 20, 64 << 20}, "absent", true},
+		{"indexed search includes grants", []int64{64<<20 + 1}, "absent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, repo := setupTestServer(t)
+			dir := t.TempDir()
+			var grants []config.FileGrant
+			for i, size := range tc.sizes {
+				path := filepath.Join(dir, fmt.Sprintf("note-%d.md", i))
+				require.NoError(t, os.WriteFile(path, nil, 0600))
+				require.NoError(t, os.Truncate(path, size))
+				grant, err := config.InspectFileGrant(path)
+				require.NoError(t, err)
+				grants = append(grants, grant)
+			}
+			configureTestFileGrants(t, server, repo, "notes", grants)
+			ctx := t.Context()
+			if tc.source {
+				ctx = withRequestView(ctx, &requestView{
+					rider:                 graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}),
+					selectedAutomatically: true, sourceScope: "text", viewRoot: repo,
+				})
+			}
+			req := makeReq("search_text", map[string]any{"query": tc.query, "limit": 1})
+			result, err := server.handleSearchText(ctx, req)
+			require.NoError(t, err)
+			require.True(t, result.IsError, toolResultText(result))
+			require.Contains(t, toolResultText(result), indexer.ErrSourceSearchBudget.Error())
+		})
+	}
+}
+
 func TestIndividualFileGrantRedactionPolicy(t *testing.T) {
 	for _, paths := range []struct{ alias, target string }{
 		{"note.txt", ".pgpass"},
@@ -303,7 +540,7 @@ func TestIndividualFileGrantRedactionPolicy(t *testing.T) {
 			read := callTool(t, server, "read_file", map[string]any{"path": alias})
 			require.False(t, read.IsError)
 			require.NotContains(t, decodeFileOpsResult(t, read)["content"], "FixtureValueOnly")
-			require.Equal(t, alias, decodeFileOpsResult(t, read)["path"])
+			require.Equal(t, filepath.ToSlash(alias), decodeFileOpsResult(t, read)["path"])
 			require.True(t, callTool(t, server, "read_file", map[string]any{"path": alias, "physical_evidence": true, "offset": 2, "limit": 1}).IsError)
 			for _, c := range []struct {
 				term  string

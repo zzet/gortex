@@ -1775,12 +1775,17 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		// carries the extension, and nothing can open it.
 		absPath = viewURI
 	} else if granted {
-		absPath, relPath = grant.Path, grant.Path
+		absPath, relPath = grant.Path, grant.node.FilePath
 		diskContent, physicalEvidence, err = grant.read(0)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		content, utf16Decoded = decodedSourceForRead(diskContent)
+		content, err = grant.currentContent(diskContent)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		servedFromOverlay = grant.overlay != nil
+		content, utf16Decoded = decodedSourceForRead(content)
 	} else if installedSkillPath(rawPath) {
 		// Gortex installs its own skills outside repository roots. Read those
 		// exact files without widening the resolver shared by mutation tools.
@@ -1889,6 +1894,10 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	if granted {
 		var red string
 		red, grantConfigRedacted = grant.redact(s, content, allowSecrets)
+		if physicalEvidenceRequested && servedFromOverlay && !allowSecrets {
+			disk, _ := decodedSourceForRead(diskContent)
+			_, grantConfigRedacted = grant.redact(s, disk, false)
+		}
 		if grantConfigRedacted && physicalEvidenceRequested {
 			return mcp.NewToolResultError("physical_evidence for redacted content requires allow_secrets=true"), nil
 		}

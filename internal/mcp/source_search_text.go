@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -10,6 +11,21 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/search/trigram"
 )
+
+type sourceTextUsage struct {
+	files int
+	bytes int64
+}
+
+func (u sourceTextUsage) nextReadLimit() (int64, error) {
+	if u.files >= sourceSearchMaxFiles {
+		return 0, fmt.Errorf("%w: admitted file bound", indexer.ErrSourceSearchBudget)
+	}
+	if u.bytes >= sourceSearchMaxBytes {
+		return 0, fmt.Errorf("%w: byte bound", indexer.ErrSourceSearchBudget)
+	}
+	return min(64<<20, sourceSearchMaxBytes-u.bytes), nil
+}
 
 func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, useRegexp bool, limit, requestedLimit int, resolved ResolvedScope, pathFilter []string) (*mcp.CallToolResult, error) {
 	var expression *regexp.Regexp
@@ -29,7 +45,12 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	}
 	matches := make([]enrichedTextMatch, 0)
 	idx := s.sourceSearchIndexer(view)
+	usage := sourceTextUsage{files: len(files)}
 	for _, file := range files {
+		usage.bytes += int64(len(file.content))
+		if len(matches) >= limit {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -38,14 +59,11 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 			return nil, err
 		}
 		matches = append(matches, current...)
-		if len(matches) >= limit {
-			break
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	grantMatches, grantFilesScanned, err := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit-len(matches))
+	grantMatches, err := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit-len(matches), &usage)
 	if err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
 	}
@@ -58,7 +76,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	}
 	resp := map[string]any{
 		"query": query, "matches": matches, "count": len(matches), "symbols_enriched": false,
-		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": len(files) + grantFilesScanned},
+		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": usage.files},
 	}
 	if len(matches) >= limit {
 		resp["_truncated_by_limit"] = true

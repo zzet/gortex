@@ -228,6 +228,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if pendingErr != nil {
 		return mcp.NewToolResultError("search_text: " + pendingErr.Error()), nil
 	}
+	var usage sourceTextUsage
 	var pendingMatches []enrichedTextMatch
 	var excluded map[string]map[string]struct{}
 	if len(pendingFiles) > 0 {
@@ -238,7 +239,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 				return mcp.NewToolResultError("search_text: invalid regexp: " + pendingErr.Error()), nil
 			}
 		}
-		pendingMatches, excluded, pendingErr = s.scanPendingTextFiles(ctx, pendingFiles, query, expression, limit)
+		pendingMatches, excluded, pendingErr = s.scanPendingTextFiles(ctx, pendingFiles, query, expression, limit, &usage)
 		if pendingErr != nil {
 			return mcp.NewToolResultError("search_text: " + pendingErr.Error()), nil
 		}
@@ -344,7 +345,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	matches = limitTextMatches(matches, limit)
 
 	enriched, fileIndexes := s.enrichTextMatchesContext(ctx, matches, queryOptionsForResolvedScope(resolved))
-	grantMatches, _, grantErr := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit)
+	grantMatches, grantErr := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit, &usage)
 	if grantErr != nil {
 		return mcp.NewToolResultError("search_text: " + grantErr.Error()), nil
 	}

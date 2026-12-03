@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/zzet/gortex/internal/gitstate"
@@ -25,4 +27,13 @@ func InspectFileGrant(path string) (FileGrant, error) {
 		return FileGrant{}, err
 	}
 	return FileGrant{Path: path, Target: target, Identity: id}, nil
+}
+
+// Current reports whether the original grant still identifies the selected regular file.
+func (g FileGrant) Current() (bool, error) {
+	current, err := InspectFileGrant(g.Path)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, gitstate.ErrNotRegularFile) {
+		return false, nil
+	}
+	return current == g, err
 }
