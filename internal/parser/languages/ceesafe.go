@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"sort"
 	"strings"
@@ -52,13 +53,12 @@ func (e *CeeSafeExtractor) Language() string     { return "ceesafe" }
 func (e *CeeSafeExtractor) Extensions() []string { return []string{".cee"} }
 
 func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	lines := strings.Split(string(src), "\n")
 	starts := lineStartOffsets(src)
 	lineAt := func(off int) int { return lineForOffset(starts, off) }
 	result := &parser.ExtractionResult{}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
-		FilePath: filePath, StartLine: 1, EndLine: len(lines), Language: e.Language(),
+		FilePath: filePath, StartLine: 1, EndLine: len(starts), Language: e.Language(),
 	})
 
 	// seen is shared by every declaration. Two `impl` blocks that give one
@@ -78,7 +78,7 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 		keyword := string(src[m[2]:m[3]])
 		name := string(src[m[4]:m[5]])
 		line := lineAt(m[2])
-		end, hasBody := ceeSafeDeclEnd(src, lines, starts, m[5], line)
+		end, hasBody := ceeSafeDeclEnd(src, starts, m[5], line)
 		kind := graph.KindType
 		if keyword == "interface" {
 			kind = graph.KindInterface
@@ -108,7 +108,7 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 			continue
 		}
 		line := lineAt(m[2])
-		end, hasBody := ceeSafeDeclEnd(src, lines, starts, m[3], line)
+		end, hasBody := ceeSafeDeclEnd(src, starts, m[3], line)
 		if hasBody {
 			scopes = append(scopes, scope{owner: owner, startLine: line, endLine: end})
 		}
@@ -133,7 +133,7 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 		}
 		name := string(src[m[2]:m[3]])
 		line := lineAt(m[2])
-		end, _ := ceeSafeDeclEnd(src, lines, starts, after, line)
+		end, _ := ceeSafeDeclEnd(src, starts, after, line)
 
 		// The innermost enclosing type or impl body owns the function.
 		for ; next < len(scopes) && scopes[next].startLine < line; next++ {
@@ -188,14 +188,19 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 
 // ceeSafeDeclEnd returns the last line of the declaration that starts on
 // line and whose header continues at src[from:]. It looks for the first `{`
-// or `;` outside parentheses and brackets, so `[u8; 4]` in a parameter list
-// does not count. A `{` means a block: the declaration ends at its closing
-// brace. A `;` means no body (an interface method signature, an extern
-// `fn` / `struct`, or an `=> expr;` body): the declaration ends on the line
-// of that `;`. hasBody reports which case applied.
-func ceeSafeDeclEnd(src []byte, lines []string, starts []int, from, line int) (end int, hasBody bool) {
+// or `;` outside parentheses, brackets, comments and literals, so `[u8; 4]`
+// in a parameter list does not count. A `{` means a block: the declaration
+// ends at its closing brace. A `;` means no body (an interface method
+// signature, an extern `fn` / `struct`, or an `=> expr;` body): the
+// declaration ends on the line of that `;`. hasBody reports which case
+// applied.
+func ceeSafeDeclEnd(src []byte, starts []int, from, line int) (end int, hasBody bool) {
 	depth := 0
 	for i := from; i < len(src); i++ {
+		if next, ok := ceeSafeSkipTrivia(src, i); ok {
+			i = next - 1
+			continue
+		}
 		switch src[i] {
 		case '(', '[':
 			depth++
@@ -209,11 +214,117 @@ func ceeSafeDeclEnd(src []byte, lines []string, starts []int, from, line int) (e
 			}
 		case '{':
 			if depth == 0 {
-				return findBlockEnd(lines, lineForOffset(starts, i)), true
+				return lineForOffset(starts, ceeSafeBlockClose(src, i)), true
 			}
 		}
 	}
 	return line, false
+}
+
+// ceeSafeBlockClose returns the offset of the `}` that closes the block
+// opened by the `{` at src[open], or the last offset of src when the block
+// is unterminated. Braces inside comments and string, raw-string and char
+// literals do not count, so `"}"` in a method body cannot end its `impl`.
+func ceeSafeBlockClose(src []byte, open int) int {
+	depth := 0
+	for i := open; i < len(src); i++ {
+		if next, ok := ceeSafeSkipTrivia(src, i); ok {
+			i = next - 1
+			continue
+		}
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(src) - 1
+}
+
+// ceeSafeSkipTrivia reports whether a comment or a string, raw-string or
+// char literal starts at src[i] and, if so, returns the offset just past it.
+// Following spec/grammar.md §1.2 and §1.6: `//` runs to the end of the line;
+// `/* */` does not nest; `"..."` and `'c'` stay on one line and take
+// backslash escapes; `"""` ends its line and runs to the first line whose
+// only content before a `"""` is spaces or tabs, with no escapes. A
+// `c"..."` prefix needs no handling: the scan reaches its `"` next. An
+// unterminated literal or comment ends at the end of its line (quoted) or
+// of src (block comment, raw string), as the compiler would reject it.
+func ceeSafeSkipTrivia(src []byte, i int) (int, bool) {
+	switch src[i] {
+	case '/':
+		if i+1 >= len(src) {
+			return i, false
+		}
+		switch src[i+1] {
+		case '/':
+			if j := bytes.IndexByte(src[i:], '\n'); j >= 0 {
+				return i + j, true
+			}
+			return len(src), true
+		case '*':
+			if j := bytes.Index(src[i+2:], []byte("*/")); j >= 0 {
+				return i + 2 + j + 2, true
+			}
+			return len(src), true
+		}
+	case '"':
+		if bytes.HasPrefix(src[i:], []byte(`"""`)) {
+			return ceeSafeSkipRaw(src, i+3), true
+		}
+		return ceeSafeSkipQuoted(src, i+1, '"'), true
+	case '\'':
+		return ceeSafeSkipQuoted(src, i+1, '\''), true
+	}
+	return i, false
+}
+
+// ceeSafeSkipQuoted returns the offset just past the quote that closes a
+// one-line literal whose content starts at src[i], or the offset of the
+// newline (or end of src) that cuts it short.
+func ceeSafeSkipQuoted(src []byte, i int, quote byte) int {
+	for ; i < len(src); i++ {
+		switch src[i] {
+		case '\\':
+			if i+1 < len(src) && src[i+1] != '\n' {
+				i++
+			}
+		case quote:
+			return i + 1
+		case '\n':
+			return i
+		}
+	}
+	return len(src)
+}
+
+// ceeSafeSkipRaw returns the offset just past the `"""` that closes a raw
+// literal opened just before src[i]: the first `"""` that is preceded on its
+// line by nothing but spaces and tabs, on a line after the opening one.
+func ceeSafeSkipRaw(src []byte, i int) int {
+	nl := bytes.IndexByte(src[i:], '\n')
+	if nl < 0 {
+		return len(src)
+	}
+	for i += nl + 1; i < len(src); {
+		j := i
+		for j < len(src) && (src[j] == ' ' || src[j] == '\t') {
+			j++
+		}
+		if bytes.HasPrefix(src[j:], []byte(`"""`)) {
+			return j + 3
+		}
+		nl := bytes.IndexByte(src[i:], '\n')
+		if nl < 0 {
+			return len(src)
+		}
+		i += nl + 1
+	}
+	return len(src)
 }
 
 // ceeSafeImplTarget reads `impl TypeParams? Type for Type {` from src[from:]

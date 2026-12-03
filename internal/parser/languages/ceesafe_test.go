@@ -247,6 +247,57 @@ impl Point {
 	}
 }
 
+// Braces inside literals and comments must not end a block: before they
+// were skipped, the `"}"` in render closed the impl, so area became a free
+// function with no receiver.
+func TestCeeSafeExtractor_BracesInLiteralsAndComments(t *testing.T) {
+	src := `struct Point {
+    x: f64;
+}
+
+impl Point {
+    fn render(this) -> string {
+        let close = "}";
+        let open = c"{{";
+        let ch = '}';
+        let esc = "\"}\\";
+        // a } in a line comment
+        /* a } in a
+           block comment { { */
+        let raw = """
+            }
+            not the end: """ here }
+            """;
+        return close;
+    }
+
+    fn area(this) -> f64 {
+        return this.x;
+    }
+}
+
+fn free() {
+}
+`
+	nodes, edges := ceeSafeNodes(t, src)
+	assertCeeSafeNode(t, nodes, "geo.cee::Point", graph.KindType, "Point", 1, 3)
+	for _, c := range []struct {
+		name       string
+		start, end int
+	}{
+		{"render", 6, 19},
+		{"area", 21, 23},
+	} {
+		id := "geo.cee::Point." + c.name
+		n := assertCeeSafeNode(t, nodes, id, graph.KindMethod, c.name, c.start, c.end)
+		assert.Equal(t, "Point", n.Meta["receiver"], id)
+		assert.True(t, hasCeeSafeEdge(edges, graph.EdgeMemberOf, id, "geo.cee::Point"), id+" member_of")
+		assert.NotContains(t, nodes, "geo.cee::"+c.name, "%s must not also be a free function", c.name)
+	}
+	free := assertCeeSafeNode(t, nodes, "geo.cee::free", graph.KindFunction, "free", 26, 27)
+	assert.Nil(t, free.Meta)
+}
+
 func BenchmarkCeeSafeExtractor_LargeFile(b *testing.B) {
 	var sb strings.Builder
 	for i := 0; i < 4000; i++ {
