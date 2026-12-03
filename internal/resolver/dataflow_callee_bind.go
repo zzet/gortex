@@ -92,9 +92,8 @@ func (r *Resolver) bindDataflowCalleeRefsFromCensus(census *postBareAttributionC
 // bindDataflowCalleeRefsForFile is the single-file scope of
 // bindDataflowCalleeRefs, used on the incremental (fsnotify / edit_file)
 // re-index path. It builds the same indexes restricted to the file's own
-// nodes/edges (same-file), the package's functions via r.dirIndex (same-
-// package — buildDirIndexes runs on the incremental resolve too, so the map is
-// populated), and the file's own call sites — producing exactly the binds the
+// nodes/edges (same-file), the package's functions via directory buckets (same-
+// package), and the file's own call sites — producing exactly the binds the
 // whole-graph sweep would for the file, keeping incremental == full-index
 // convergence, without scanning every function in the graph.
 func (r *Resolver) bindDataflowCalleeRefsForFile(filePath string) {
@@ -115,7 +114,7 @@ func (r *Resolver) bindDataflowCalleeRefsForFile(filePath string) {
 	// read of every node of every file in the package (hundreds of files for a
 	// large package, on every save).
 	dir := filePathDir(filePath)
-	if names := dataflowPackageCalleeNames(fileEdges, idx); len(names) > 0 && len(r.dirIndex[dir]) > 0 {
+	if names := dataflowPackageCalleeNames(fileEdges, idx); len(names) > 0 && r.ensurePendingDirIndex() && len(r.dirIndex[dir]) > 0 {
 		packageFiles := make(map[string]struct{}, len(r.dirIndex[dir]))
 		repos := make(map[string]struct{}, 1)
 		for _, fileNode := range r.dirIndex[dir] {
