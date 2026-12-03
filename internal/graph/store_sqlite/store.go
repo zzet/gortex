@@ -914,7 +914,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	installSQLiteSleepGauge()
 	installWALCopyPause()
 	writerDSN := sqliteWriterDSN(path)
-	db, err := openSQLiteStoreDB(writerDSN)
+	db, err := openSQLiteWriterDB(writerDSN)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite open: %w", err)
 	}
@@ -969,7 +969,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		if err := removeStoreFiles(path); err != nil {
 			return nil, fmt.Errorf("sqlite rebuild: %w", err)
 		}
-		db, err = openSQLiteStoreDB(writerDSN)
+		db, err = openSQLiteWriterDB(writerDSN)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite reopen for rebuild: %w", err)
 		}

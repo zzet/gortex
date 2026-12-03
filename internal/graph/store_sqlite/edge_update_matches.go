@@ -27,6 +27,11 @@ import (
 // and the edges columns apply their own affinity, as the former statements did.
 // Every staging statement inserts each edge at most once: its callers dedupe
 // logical identities, and one identity names one edge.
+//
+// Staged rows never outlive their chunk: the apply is followed, in the same
+// transaction, by a clear that also returns the table's pages
+// (writer_temp_scratch.go), so a chunk of large metadata does not stay
+// resident on the writer connection after commit.
 const edgeUpdateMatchTableSQL = `CREATE TEMP TABLE IF NOT EXISTS edge_update_matches (
 	edge_id INTEGER PRIMARY KEY,
 	to_id,
@@ -65,18 +70,23 @@ SET ` + target + ` = (
 WHERE id IN (SELECT edge_id FROM temp.edge_update_matches)`
 }
 
-// applyEdgeUpdateMatches stages one chunk with stage and its arguments, then
-// runs apply. The result is apply's: its RowsAffected is the number of edges
-// the chunk changed.
+// applyEdgeUpdateMatches stages one chunk with stage and its arguments, runs
+// apply, then clears the table. The result is apply's: its RowsAffected is the
+// number of edges the chunk changed. On error the caller rolls tx back, which
+// also discards anything staged.
 func applyEdgeUpdateMatches(tx *sql.Tx, stage string, stageArgs []any, apply string) (sql.Result, error) {
 	if _, err := tx.Exec(edgeUpdateMatchTableSQL); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(edgeUpdateMatchClearSQL); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(stage, stageArgs...); err != nil {
 		return nil, err
 	}
-	return tx.Exec(apply)
+	result, err := tx.Exec(apply)
+	if err != nil {
+		return nil, err
+	}
+	if err := clearTempScratch(tx, edgeUpdateMatchClearSQL); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

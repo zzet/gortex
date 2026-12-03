@@ -93,8 +93,8 @@ func (s *Store) persistSemanticNodeStamps(stamps []graph.SemanticNodeStamp) (sem
 				continue
 			}
 			enriched, changed, err := applySemanticNodeStampChunk(tx, s.viewGen, matchQuery, args)
-			// One coverage read and one update per chunk; clearing and
-			// filling the match table ride with the update.
+			// One coverage read and one update per chunk; filling and
+			// clearing the match table ride with the update.
 			stats.statements += 2
 			if err != nil {
 				_ = tx.Rollback()
@@ -125,12 +125,11 @@ func (s *Store) persistSemanticNodeStamps(stamps []graph.SemanticNodeStamp) (sem
 	return stats, nil
 }
 
-// applySemanticNodeStampChunk replaces the match table's rows with one chunk,
-// counts the chunk's coverage and applies its changes.
+// applySemanticNodeStampChunk fills the match table with one chunk, counts the
+// chunk's coverage, applies its changes and clears the table again, returning
+// its pages (writer_temp_scratch.go). On error the caller rolls tx back, which
+// also discards anything staged.
 func applySemanticNodeStampChunk(tx *sql.Tx, viewGen int64, matchQuery string, args []any) (enriched, changed int, err error) {
-	if _, err := tx.Exec(semanticNodeStampClearSQL); err != nil {
-		return 0, 0, err
-	}
 	if _, err := tx.Exec(matchQuery, args...); err != nil {
 		return 0, 0, err
 	}
@@ -143,6 +142,9 @@ func applySemanticNodeStampChunk(tx *sql.Tx, viewGen int64, matchQuery string, a
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
+		return 0, 0, err
+	}
+	if err := clearTempScratch(tx, semanticNodeStampClearSQL); err != nil {
 		return 0, 0, err
 	}
 	return enriched, int(affected), nil
