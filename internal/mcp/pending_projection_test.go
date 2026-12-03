@@ -111,7 +111,9 @@ func TestPendingProjectionRetirementUsesBackendContentEvidence(t *testing.T) {
 func TestPendingProjectionPublishRetire(t *testing.T) {
 	f := newProjectionFixture(t)
 	p := newPendingProjections()
-	require.Nil(t, pendingProjectionHealth(p))
+	startup := pendingProjectionHealth(p)
+	require.Equal(t, true, startup["enabled"])
+	require.EqualValues(t, 0, startup["projection_divergence"])
 	path := filepath.Join(f.dir, "a.go")
 
 	first := f.edit("a.go", "package p\n\nfunc New() {}\n")
