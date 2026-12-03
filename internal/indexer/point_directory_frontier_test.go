@@ -199,6 +199,15 @@ func TestWatcherPointDirectoryProjectionIgnoresUnrelatedFiles(t *testing.T) {
 			var result sample
 			seenDocs, seenSibling := map[string]bool{}, map[string]bool{}
 			visits := projection.takeVisits()
+			var pointDocs, pointSibling int
+			for _, visit := range visits {
+				switch {
+				case strings.HasPrefix(visit.row.FilePath, "docs/extra-"):
+					pointDocs++
+				case visit.row.RepoPrefix == "sibling":
+					pointSibling++
+				}
+			}
 			for i, entry := range ends {
 				fields := entry.ContextMap()
 				require.EqualValues(t, 1, fields["input_files"])
@@ -222,6 +231,9 @@ func TestWatcherPointDirectoryProjectionIgnoresUnrelatedFiles(t *testing.T) {
 			result.docs, result.sibling = len(seenDocs), len(seenSibling)
 			t.Logf("one-file resolver build pending=%v, unrelated SQLite file identities: same-root=%d sibling=%d",
 				result.pending, result.docs, result.sibling)
+			t.Logf("whole Python point, unrelated SQLite file identities: same-root=%d sibling=%d", pointDocs, pointSibling)
+			require.Zero(t, pointDocs, "the Python point must not enumerate unrelated files in any phase")
+			require.Zero(t, pointSibling, "the Python point must not enumerate sibling identities in any phase")
 			samples = append(samples, result)
 		})
 	}
