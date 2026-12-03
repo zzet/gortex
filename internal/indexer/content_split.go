@@ -321,10 +321,23 @@ func (b *parseContentBatch) flushLocked() {
 	b.bodyBytes = 0
 }
 
-// replaceContentSections is the atomic one-file path used by partial indexing
-// and the compatibility cold fallback. An explicit filePath makes an empty
-// section set authoritative, removing stale content when a document becomes
-// empty or changes classification.
+type incrementalContentFTSReconciler interface {
+	ReconcileContentFTSFiles(repoPrefix string, files []graph.ContentFTSFileReplacement) error
+}
+
+func incrementalContentFileWriter(cs graph.ContentSearcher) func(string, []graph.ContentFTSFileReplacement) error {
+	if reconciler, ok := cs.(incrementalContentFTSReconciler); ok {
+		return reconciler.ReconcileContentFTSFiles
+	}
+	if replacer, ok := cs.(graph.ContentFTSBatchReplacer); ok {
+		return replacer.ReplaceContentFiles
+	}
+	return nil
+}
+
+// replaceContentSections is the atomic one-file path used by partial indexing.
+// An explicit filePath makes an empty section set authoritative when a
+// document becomes empty or changes classification.
 func (idx *Indexer) replaceContentSections(filePath string, nodes []*graph.Node, repoScoped bool) bool {
 	cs := idx.contentSearcher()
 	if cs == nil || filePath == "" {
@@ -332,8 +345,8 @@ func (idx *Indexer) replaceContentSections(filePath string, nodes []*graph.Node,
 	}
 	items := collectContentItems(nodes)
 	var err error
-	if replacer, ok := cs.(graph.ContentFTSBatchReplacer); ok {
-		err = replacer.ReplaceContentFiles(idx.RepoPrefix(), []graph.ContentFTSFileReplacement{{
+	if writeFiles := incrementalContentFileWriter(cs); writeFiles != nil {
+		err = writeFiles(idx.RepoPrefix(), []graph.ContentFTSFileReplacement{{
 			FilePath: filePath,
 			Items:    items,
 		}})
