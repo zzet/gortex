@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer/source"
 )
 
@@ -68,7 +70,9 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 	}
 	// The change set and the target source resolve submodules the same way,
 	// so every path the diff names present is one the source can serve.
-	changes, err := diffTreeChanges(ctx, req.RepoDir, req.BaseTreeOID, req.TargetTreeOID, source.WithSubmodules(req.RootPath))
+	// A submodule the base mounted but no local repository serves anymore is
+	// removed by the base's own inventory (diffTreeChangesOver).
+	changes, err := diffTreeChangesOver(ctx, req.Base, req.RepoPrefix, req.RepoDir, req.BaseTreeOID, req.TargetTreeOID, source.WithSubmodules(req.RootPath))
 	if err != nil {
 		return 0, BuildReport{}, err
 	}
@@ -150,12 +154,26 @@ func validGitOID(s string) bool {
 // resolved exactly as a GitTreeSource built with the same option resolves the
 // target, so the presence check holds for every file the diff names.
 func diffTreeChanges(ctx context.Context, repoDir, baseTree, targetTree string, opts ...source.TreeOption) ([]LayerPathChange, error) {
-	diff, err := source.DiffTrees(ctx, repoDir, baseTree, targetTree, opts...)
+	return diffTreeChangesOver(ctx, nil, "", repoDir, baseTree, targetTree, opts...)
+}
+
+// diffTreeChangesOver is diffTreeChanges for a build that holds base, the
+// generation built from baseTree, whose nodes carry repoPrefix.
+//
+// A base-side submodule whose local repository is gone (deinitialized, or its
+// repository deleted, before the gitlink was removed or replaced) cannot be
+// listed by git, so the tree diff names none of its files. Every file base
+// holds under such a gitlink that the diff does not name again is deleted
+// here, from base's own inventory; otherwise an otherwise complete target
+// would inherit the stale submodule descendants. A nil base (a caller that
+// only weighs change sets) skips the step.
+func diffTreeChangesOver(ctx context.Context, base graph.Reader, repoPrefix, repoDir, baseTree, targetTree string, opts ...source.TreeOption) ([]LayerPathChange, error) {
+	diff, err := source.DiffTreesDetailed(ctx, repoDir, baseTree, targetTree, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("indexer: diff %s..%s in %s: %w", baseTree, targetTree, repoDir, err)
 	}
-	changes := make([]LayerPathChange, 0, len(diff))
-	for _, change := range diff {
+	changes := make([]LayerPathChange, 0, len(diff.Changes))
+	for _, change := range diff.Changes {
 		var kind LayerChangeKind
 		switch {
 		case change.InBase() && change.InTarget():
@@ -169,6 +187,33 @@ func diffTreeChanges(ctx context.Context, repoDir, baseTree, targetTree string, 
 		}
 		changes = append(changes, LayerPathChange{Path: path.Clean(change.Path), Kind: kind})
 	}
+	if base != nil && len(diff.UnresolvedBase) > 0 {
+		changes = appendUnresolvedBaseDeletions(changes, base, repoPrefix, diff.UnresolvedBase)
+	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	return changes, nil
+}
+
+// appendUnresolvedBaseDeletions adds a deletion for every file base holds
+// under one of gitlinks (repo-relative paths) that changes does not already
+// name. Only this repository's files are considered.
+func appendUnresolvedBaseDeletions(changes []LayerPathChange, base graph.Reader, repoPrefix string, gitlinks []string) []LayerPathChange {
+	named := make(map[string]bool, len(changes))
+	for _, change := range changes {
+		named[change.Path] = true
+	}
+	for node := range base.NodesByKind(graph.KindFile) {
+		rel, owned := builderRelPath(repoPrefix, node.FilePath)
+		if !owned || named[rel] {
+			continue
+		}
+		for _, link := range gitlinks {
+			if strings.HasPrefix(rel, link+"/") {
+				named[rel] = true
+				changes = append(changes, LayerPathChange{Path: rel, Kind: LayerPathDeleted})
+				break
+			}
+		}
+	}
+	return changes
 }

@@ -505,7 +505,7 @@ func (s *DirtySampler) SamplesTaken() uint64 {
 // they let the content fingerprint prove its dirty evidence without a second
 // status (contentFingerprint).
 func (s *DirtySampler) sampleHeldUnrecorded(ctx context.Context, started time.Time, head headEvidence) (DirtySnapshot, error) {
-	out, err := s.run(ctx, s.root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames")
+	out, err := s.run(ctx, s.root, dirtyStatusArgs()...)
 	if err != nil {
 		return DirtySnapshot{}, fmt.Errorf("gitstate: read status in %s: %w: %w", s.root, ErrDirtyUnavailable, err)
 	}
@@ -751,7 +751,7 @@ func (s *DirtySampler) fenceDirtyEvidence(ctx context.Context, root *os.Root, pa
 	s.mu.Lock()
 	s.fenced++
 	s.mu.Unlock()
-	after, err := s.run(ctx, s.root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames")
+	after, err := s.run(ctx, s.root, dirtyStatusArgs()...)
 	if err != nil {
 		return err
 	}
@@ -788,6 +788,17 @@ func (s *DirtySampler) fenceDirtyEvidence(ctx context.Context, root *os.Root, pa
 		}
 	}
 	return nil
+}
+
+// dirtyStatusArgs is the superproject status a dirty sample and its fence both
+// run; the fence compares the two byte for byte, so they must not diverge.
+// The submodule ignore policy is explicit rather than inherited: a configured
+// submodule.<name>.ignore (in .git/config or .gitmodules) would otherwise drop
+// the gitlink record expandSubmoduleStatus visits, and with it every edit
+// inside that submodule the mounted view indexes.
+func dirtyStatusArgs() []string {
+	return []string{"--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z",
+		"--untracked-files=all", "--renames", "--ignore-submodules=none"}
 }
 
 func (s *DirtySampler) contentFingerprint(ctx context.Context, tree string, entries []DirtyEntry, status []byte, started time.Time, headAtStart headEvidence) (string, []DirtyContent, error) {

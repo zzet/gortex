@@ -119,7 +119,8 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedDelta(ctx context.Context
 	// This metadata diff precedes the flight because the existing preparation
 	// callback returns a source/plan/report, not a replacement BuildRequest.
 	// Followers may repeat the diff; only the leader opens/plans/parses content.
-	changes, err := diffTreeChanges(ctx, commit.RepoDir, commit.BaseTreeOID, commit.TargetTreeOID, source.WithSubmodules(commit.RootPath))
+	changes, err := diffTreeChangesOver(ctx, commit.Base, claim.Desire.Authority.RepoPrefix,
+		commit.RepoDir, commit.BaseTreeOID, commit.TargetTreeOID, source.WithSubmodules(commit.RootPath))
 	if err != nil {
 		return 0, BuildReport{}, err
 	}

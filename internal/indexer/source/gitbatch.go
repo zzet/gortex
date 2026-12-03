@@ -158,16 +158,12 @@ func probeBatchCommandZ(ctx context.Context, loc gitLoc) bool {
 	return err == nil
 }
 
-// startGitBatch spawns the batch child for repoDir.
+// startGitBatchAt spawns the batch child for the repository at loc: a
+// checkout, or a mounted submodule's git directory.
 //
 // The child is deliberately not tied to a context: it outlives the call
 // that first needed it and belongs to the source, whose Close is what
 // terminates it.
-func startGitBatch(ctx context.Context, repoDir string) (*gitBatch, error) {
-	return startGitBatchAt(ctx, checkoutLoc(repoDir))
-}
-
-// startGitBatchAt is startGitBatch against any repository location.
 func startGitBatchAt(ctx context.Context, loc gitLoc) (*gitBatch, error) {
 	b := &gitBatch{stderr: &syncBuffer{limit: stderrCap}}
 	args := []string{"cat-file"}

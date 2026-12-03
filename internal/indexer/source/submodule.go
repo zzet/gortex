@@ -524,16 +524,39 @@ func (c TreeChange) InTarget() bool { return c.NewOID != "" }
 // pins (resolved exactly as NewGitTreeSource resolves it), so a bump becomes
 // the per-file difference between the two submodule commits and an added or
 // removed submodule becomes the addition or deletion of every file in it. A
-// side that cannot be resolved contributes nothing; the target source reports
-// it as missing.
+// target side that cannot be resolved contributes nothing; the target source
+// reports it as missing. A base side that cannot be resolved contributes
+// nothing either, because git can no longer list it: DiffTreesDetailed names
+// it, so a caller holding the generation built from the base can remove what
+// that generation holds there.
 func DiffTrees(ctx context.Context, repoDir, baseTree, targetTree string, opts ...TreeOption) ([]TreeChange, error) {
+	diff, err := DiffTreesDetailed(ctx, repoDir, baseTree, targetTree, opts...)
+	return diff.Changes, err
+}
+
+// TreeDiff is DiffTreesDetailed's answer.
+type TreeDiff struct {
+	// Changes is what DiffTrees returns.
+	Changes []TreeChange
+	// UnresolvedBase lists, sorted, the base-side gitlinks the diff replaces
+	// or removes but no local repository can serve anymore: the submodule was
+	// deinitialized, or its repository deleted, before the change. Their files
+	// are NOT in Changes. Whatever a generation built from the base holds
+	// under these paths is stale unless Changes names it again, and only a
+	// caller holding that generation can list it.
+	UnresolvedBase []string
+}
+
+// DiffTreesDetailed is DiffTrees that also reports the base-side submodules
+// it could not enumerate (TreeDiff.UnresolvedBase).
+func DiffTreesDetailed(ctx context.Context, repoDir, baseTree, targetTree string, opts ...TreeOption) (TreeDiff, error) {
 	abs, base, err := resolveGitTreeOID(ctx, repoDir, baseTree)
 	if err != nil {
-		return nil, err
+		return TreeDiff{}, err
 	}
 	_, target, err := resolveGitTreeOID(ctx, abs, targetTree)
 	if err != nil {
-		return nil, err
+		return TreeDiff{}, err
 	}
 	d := &treeDiffer{cfg: newTreeConfig(opts), resolver: newSubmoduleResolver()}
 	root := checkoutLoc(abs)
@@ -543,16 +566,20 @@ func DiffTrees(ctx context.Context, repoDir, baseTree, targetTree string, opts .
 	}
 	side := diffSide{loc: root, bases: bases, checkoutRoot: d.cfg.checkoutRoot}
 	if err := d.diff(ctx, side, base, side, target, "", 1); err != nil {
-		return nil, err
+		return TreeDiff{}, err
 	}
 	slices.SortFunc(d.out, func(a, b TreeChange) int { return strings.Compare(a.Path, b.Path) })
-	return d.out, nil
+	slices.Sort(d.unresolvedBase)
+	return TreeDiff{Changes: d.out, UnresolvedBase: slices.Compact(d.unresolvedBase)}, nil
 }
 
 type treeDiffer struct {
 	cfg      treeConfig
 	resolver *submoduleResolver
 	out      []TreeChange
+	// unresolvedBase collects base-side gitlinks no local repository could
+	// serve (TreeDiff.UnresolvedBase).
+	unresolvedBase []string
 }
 
 // diffSide is the repository one side of a comparison is read from, with what
@@ -570,11 +597,11 @@ type sideEntry struct{ mode, oid string }
 // computes it; otherwise the two listings are compared.
 func (d *treeDiffer) diff(ctx context.Context, baseSide diffSide, base string, targetSide diffSide, target, prefix string, depth int) error {
 	if baseSide.loc != targetSide.loc {
-		old, err := d.sideFiles(ctx, baseSide, base, prefix, depth)
+		old, err := d.sideFiles(ctx, baseSide, base, prefix, depth, true)
 		if err != nil {
 			return err
 		}
-		next, err := d.sideFiles(ctx, targetSide, target, prefix, depth)
+		next, err := d.sideFiles(ctx, targetSide, target, prefix, depth, false)
 		if err != nil {
 			return err
 		}
@@ -629,6 +656,9 @@ func (d *treeDiffer) diff(ctx context.Context, baseSide diffSide, base string, t
 			var res resolveOutcome
 			oldChild, res = d.resolver.resolve(ctx, baseSide.loc, base, baseSide.checkoutRoot, baseSide.bases, gitlinkRecord{path: rel, commit: oldOID}, depth)
 			oldOK = res.mounted
+			if !oldOK {
+				d.unresolvedBase = append(d.unresolvedBase, full)
+			}
 		}
 		if newLink {
 			var res resolveOutcome
@@ -645,7 +675,7 @@ func (d *treeDiffer) diff(ctx context.Context, baseSide diffSide, base string, t
 		next := map[string]sideEntry{}
 		switch {
 		case oldOK:
-			if old, err = d.sideFiles(ctx, oldChild.side(), oldChild.tree, full, depth+1); err != nil {
+			if old, err = d.sideFiles(ctx, oldChild.side(), oldChild.tree, full, depth+1, true); err != nil {
 				return err
 			}
 		case !oldLink && oldMode != "000000":
@@ -653,7 +683,7 @@ func (d *treeDiffer) diff(ctx context.Context, baseSide diffSide, base string, t
 		}
 		switch {
 		case newOK:
-			if next, err = d.sideFiles(ctx, newChild.side(), newChild.tree, full, depth+1); err != nil {
+			if next, err = d.sideFiles(ctx, newChild.side(), newChild.tree, full, depth+1, false); err != nil {
 				return err
 			}
 		case !newLink && newMode != "000000":
@@ -669,12 +699,17 @@ func (s resolvedSubmodule) side() diffSide {
 }
 
 // sideFiles lists every file of one tree, submodules mounted, under prefix.
-// A tree that is missing locally contributes nothing.
-func (d *treeDiffer) sideFiles(ctx context.Context, side diffSide, tree, prefix string, depth int) (map[string]sideEntry, error) {
+// A tree that is missing locally contributes nothing; on the base side (base)
+// it, and every nested gitlink that cannot be resolved, is recorded in
+// unresolvedBase.
+func (d *treeDiffer) sideFiles(ctx context.Context, side diffSide, tree, prefix string, depth int, base bool) (map[string]sideEntry, error) {
 	files := map[string]sideEntry{}
 	listing, err := listTree(ctx, side.loc, tree)
 	if err != nil {
 		if errors.Is(err, ErrObjectMissing) {
+			if base && prefix != "" {
+				d.unresolvedBase = append(d.unresolvedBase, prefix)
+			}
 			return files, nil
 		}
 		return nil, err
@@ -698,9 +733,12 @@ func (d *treeDiffer) sideFiles(ctx context.Context, side diffSide, tree, prefix 
 		for _, link := range gitlinks {
 			child, res := d.resolver.resolve(ctx, side.loc, tree, side.checkoutRoot, side.bases, link, depth)
 			if !res.mounted {
+				if base {
+					d.unresolvedBase = append(d.unresolvedBase, joinRel(prefix, link.path))
+				}
 				continue
 			}
-			nested, err := d.sideFiles(ctx, child.side(), child.tree, joinRel(prefix, link.path), depth+1)
+			nested, err := d.sideFiles(ctx, child.side(), child.tree, joinRel(prefix, link.path), depth+1, base)
 			if err != nil {
 				return nil, err
 			}

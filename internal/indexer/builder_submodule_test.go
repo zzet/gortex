@@ -11,6 +11,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 // Submodule content in committed-content generations.
@@ -284,5 +285,74 @@ func TestBaseTreeDeltaExpandsSubmoduleBump(t *testing.T) {
 	got, present, err := workingBlobID(repoDir, "lib/sub/sub.go", delta.Paths[0].NewBlob)
 	if err != nil || !present || got != delta.Paths[0].NewBlob {
 		t.Fatalf("working blob = %q present=%v err=%v, want %q", got, present, err, delta.Paths[0].NewBlob)
+	}
+}
+
+// A previously mounted submodule whose local repository is gone before its
+// gitlink is removed cannot be listed on the base side of the diff. The commit
+// layer still deletes what the base generation holds under it, read from the
+// base's own inventory, so the target does not inherit stale descendants.
+func TestCommitLayerRemovesUnavailableSubmoduleFromBaseInventory(t *testing.T) {
+	builderIsolateGit(t)
+	origin := newSubmoduleTestRepo(t)
+	repoDir := builderTempDir(t, "repo")
+	submoduleTestGit(t, repoDir, "init", "-q")
+	builderWriteTree(t, repoDir, map[string]string{"a.go": "package a\n\nfunc A() {}\n"})
+	submoduleTestGit(t, repoDir, "add", "-A")
+	submoduleTestGit(t, repoDir, "commit", "-qm", "a")
+	submoduleTestGit(t, repoDir, "submodule", "add", "-q", origin, "lib/sub")
+	submoduleTestGit(t, repoDir, "commit", "-qm", "add submodule")
+	treeA := submoduleTestGit(t, repoDir, "rev-parse", "HEAD^{tree}")
+
+	store := builderOpenStore(t, "base")
+	builderIndex(t, store, repoDir)
+	if store.GetNode(builderRepoPrefix+"/lib/sub/sub.go::"+submoduleTestSymbol) == nil {
+		t.Fatal("precondition: generation zero indexes the initialized submodule")
+	}
+
+	// Remove the gitlink, and with it every local repository of the submodule.
+	submoduleTestGit(t, repoDir, "rm", "-q", "lib/sub")
+	submoduleTestGit(t, repoDir, "commit", "-qm", "remove submodule")
+	if err := os.RemoveAll(filepath.Join(repoDir, ".git", "modules", "lib", "sub")); err != nil {
+		t.Fatal(err)
+	}
+	treeB := submoduleTestGit(t, repoDir, "rev-parse", "HEAD^{tree}")
+	commitB := submoduleTestGit(t, repoDir, "rev-parse", "HEAD")
+	ctx := context.Background()
+
+	diff, err := source.DiffTreesDetailed(ctx, repoDir, treeA, treeB, source.WithSubmodules(repoDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(diff.UnresolvedBase, []string{"lib/sub"}) {
+		t.Fatalf("unresolved base gitlinks = %v, want [lib/sub]", diff.UnresolvedBase)
+	}
+	for _, change := range diff.Changes {
+		if strings.HasPrefix(change.Path, "lib/sub/") {
+			t.Fatalf("git listed the unavailable submodule's files after all: %+v", change)
+		}
+	}
+
+	changes, err := diffTreeChangesOver(ctx, store, builderRepoPrefix, repoDir, treeA, treeB, source.WithSubmodules(repoDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(changes, LayerPathChange{Path: "lib/sub/sub.go", Kind: LayerPathDeleted}) {
+		t.Fatalf("change set %+v does not delete the base's lib/sub/sub.go", changes)
+	}
+
+	_, report, err := builderNewBuilder(store).BuildCommitLayer(ctx, CommitLayerRequest{
+		Identity: GenerationIdentity{
+			OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "layer-" + treeB,
+			CheckoutID: "checkout-fixture", ProvenanceCommitOID: commitB,
+		},
+		Base: store, RepoDir: repoDir, BaseTreeOID: treeA, TargetTreeOID: treeB, RootPath: repoDir,
+		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	if err != nil {
+		t.Fatalf("BuildCommitLayer over a removed, unavailable submodule: %v", err)
+	}
+	if report.DeletedFiles < 1 || report.DeleteMasks < 1 {
+		t.Fatalf("the layer deleted %d files with %d masks, want the stale lib/sub/sub.go removed", report.DeletedFiles, report.DeleteMasks)
 	}
 }

@@ -2,6 +2,7 @@ package gitstate
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -66,6 +67,43 @@ func TestSampleDirtyExpandsSubmoduleEdits(t *testing.T) {
 	restored := sampleDirtyOK(t, outer)
 	if hasDirtyEntry(restored, "mod/seed.txt") {
 		t.Errorf("a submodule file restored to its pinned content is still reported: %s", quotedPaths(restored))
+	}
+}
+
+// A configured submodule ignore policy does not hide edits the mounted view
+// indexes. git status inherits submodule.<name>.ignore unless told otherwise,
+// and expansion only visits the gitlinks status reports, so the sample and its
+// fence pass an explicit policy.
+func TestSampleDirtyExpandsSubmoduleDespiteIgnorePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(t *testing.T, outer string)
+	}{
+		{"config ignore=all", func(t *testing.T, outer string) {
+			git(t, outer, "config", "submodule.mod.ignore", "all")
+		}},
+		{"gitmodules ignore=dirty", func(t *testing.T, outer string) {
+			git(t, outer, "config", "-f", ".gitmodules", "submodule.mod.ignore", "dirty")
+			commitAll(t, outer, "ignore a dirty submodule")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outer, mod := submoduleCheckout(t)
+			tc.configure(t, outer)
+			writeIn(t, mod, "seed.txt", "edited under an ignore policy\n")
+			for _, line := range strings.Split(git(t, outer, "status", "--porcelain=v2"), "\n") {
+				if strings.HasSuffix(line, " mod") {
+					t.Fatalf("precondition: the policy does not hide the submodule from a default status: %q", line)
+				}
+			}
+			snap := sampleDirtyOK(t, outer)
+			if e := dirtyEntryFor(t, snap, "mod/seed.txt"); e.Kind != DirtyModified || e.Submodule {
+				t.Errorf("edited submodule file under an ignore policy = %+v, want a plain modification", e)
+			}
+			if c, ok := contentFor(snap, "mod/seed.txt"); !ok || c.HeadEqual {
+				t.Errorf("submodule file content = %+v (found %v), want hashed and different from HEAD", c, ok)
+			}
+		})
 	}
 }
 
