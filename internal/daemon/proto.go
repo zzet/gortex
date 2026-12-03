@@ -126,6 +126,8 @@ const (
 	ErrTimeout = "timeout"
 	// ErrTrackConfigPersistence means the live track could not be saved to disk.
 	ErrTrackConfigPersistence = "track_config_persistence"
+	// ErrTrackStoreSpace means the database volume was exhausted before indexing.
+	ErrTrackStoreSpace = "track_store_space"
 )
 
 // ControlRequest is the envelope for every message sent in ModeControl.

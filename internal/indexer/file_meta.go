@@ -201,6 +201,9 @@ func persistFileMetaRows(target graph.Store, repoPrefix string, rows []graph.Fil
 const reparsePendingEnrichmentBatchSize = 256
 
 type reparsePendingEnrichmentBatch struct {
+	pointPublicationTarget    string
+	pointPublicationCommitted bool
+
 	pointPreparation   *watcherPointPreparation
 	publication        *PublicationStamps // optional local canonical attempt; never a live record
 	readRepair         *ReadRepairObservation
