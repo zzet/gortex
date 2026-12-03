@@ -17,8 +17,9 @@ import (
 // of the connection. With incremental auto-vacuum, the clear that ends each
 // chunk can hand those pages back.
 //
-// auto_vacuum takes effect only on a temp database that holds no table yet,
-// so it is set when the connection opens. It cannot ride the DSN: modernc
+// The temp database has its own auto_vacuum setting: it does not inherit the
+// main database's, whatever that is. It takes effect only on a temp database
+// that holds no table yet, so it is set when the connection opens. It cannot ride the DSN: modernc
 // applies _pragma entries in sorted order, and temp_store(MEMORY), sorting
 // after temp.auto_vacuum, resets the temp database.
 const writerTempAutoVacuumSQL = `PRAGMA temp.auto_vacuum = INCREMENTAL`
