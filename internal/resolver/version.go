@@ -50,7 +50,9 @@ import (
 // required module instead of file-wide imports.
 // The method-set implements guess links a type only to interfaces of a
 // language sharing its runtime, and no longer runs for Razor.
-const ResolutionSemanticsVersion = 12
+// Kotlin, Dart and Objective-C emit declared implements edges, and the
+// method-set guess no longer runs for them.
+const ResolutionSemanticsVersion = 13
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

@@ -135,12 +135,21 @@ func TestObjCExtractor_ProtocolConformance(t *testing.T) {
 	require.NotNil(t, cls, "interface Widget should be extracted")
 	require.NotNil(t, cls.Meta, "Widget should carry conformance meta")
 	assert.Equal(t, "Drawable,Tappable", cls.Meta["objc_protocols"])
+
+	implemented := map[string]bool{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements && e.From == "Widget.h::Widget" {
+			implemented[e.To] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"unresolved::Drawable": true, "unresolved::Tappable": true}, implemented,
+		"each adopted protocol is a declared implements edge; the superclass is not")
 }
 
 // TestObjCExtractor_ProtocolConformanceAfterBlankLine: the interface regex's
 // leading \s* starts its match on a preceding blank line, and reading the
 // protocol list from there found only that empty line, so a class declared
-// after a blank line lost its conformance meta.
+// after a blank line lost both its conformance meta and its implements edges.
 func TestObjCExtractor_ProtocolConformanceAfterBlankLine(t *testing.T) {
 	const objc = "#import <Foundation/Foundation.h>\n\n@interface Widget : NSObject <Drawable>\n@end\n"
 	res, err := NewObjCExtractor().Extract("Widget.h", []byte(objc))
@@ -154,4 +163,11 @@ func TestObjCExtractor_ProtocolConformanceAfterBlankLine(t *testing.T) {
 	require.NotNil(t, cls)
 	require.NotNil(t, cls.Meta)
 	assert.Equal(t, "Drawable", cls.Meta["objc_protocols"])
+	found := false
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements && e.From == "Widget.h::Widget" && e.To == "unresolved::Drawable" {
+			found = true
+		}
+	}
+	assert.True(t, found, "the adopted protocol is a declared implements edge")
 }

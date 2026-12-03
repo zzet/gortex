@@ -110,12 +110,24 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 		}
 		// Protocol conformance: `@interface X : Base <P1, P2>` adopts P1, P2;
-		// stamp them for the Swift<->ObjC bridge synthesizer.
+		// stamp them for the Swift<->ObjC bridge synthesizer, and emit the
+		// declared EdgeImplements to each. Adopting a protocol is the only way
+		// an Objective-C class conforms to it, and the method-set guess does
+		// not run for Objective-C. A class extension or category line
+		// (`@interface X () <P>`) adopts for X too.
 		// Read from the name, not the match start: the regex's leading \s*
 		// can begin on a preceding blank line, whose end then ended the scan
 		// before the `<...>` list (see objcSuperclass).
 		if protos := objcConformedProtocols(src, m[2]); protos != "" {
 			stampObjCNodeMeta(result, filePath+"::"+name, "objc_protocols", protos)
+			for _, proto := range strings.Split(protos, ",") {
+				result.Edges = append(result.Edges, &graph.Edge{
+					From: filePath + "::" + name, To: "unresolved::" + proto,
+					Kind: graph.EdgeImplements, FilePath: filePath, Line: line,
+					Origin: graph.OriginASTResolved,
+					Meta:   map[string]any{"ref_context": graph.RefContextInherit},
+				})
+			}
 		}
 	}
 	for _, m := range objcProtocolRe.FindAllSubmatchIndex(src, -1) {
