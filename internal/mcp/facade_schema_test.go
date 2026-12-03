@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -139,12 +140,16 @@ func validateFacadeSchema(schema map[string]any, value any, path string) error {
 		}
 	}
 	if alternatives, ok := schema["anyOf"].([]any); ok {
+		matched := false
 		for _, raw := range alternatives {
 			if candidate, ok := raw.(map[string]any); ok && validateFacadeSchema(candidate, value, path) == nil {
-				return nil
+				matched = true
+				break
 			}
 		}
-		return fmt.Errorf("%s: no anyOf branch accepts value", path)
+		if !matched {
+			return fmt.Errorf("%s: no anyOf branch accepts value", path)
+		}
 	}
 	if alternatives, ok := schema["oneOf"].([]any); ok {
 		matches := 0
@@ -210,8 +215,18 @@ func validateFacadeSchema(schema map[string]any, value any, path string) error {
 			}
 		}
 	case "string":
-		if _, ok := value.(string); !ok {
+		text, ok := value.(string)
+		if !ok {
 			return fmt.Errorf("%s: expected string, got %T", path, value)
+		}
+		if pattern, ok := schema["pattern"].(string); ok {
+			matched, err := regexp.MatchString(pattern, text)
+			if err != nil {
+				return fmt.Errorf("%s: invalid pattern: %w", path, err)
+			}
+			if !matched {
+				return fmt.Errorf("%s: value %q does not match pattern %q", path, text, pattern)
+			}
 		}
 	case "boolean":
 		if _, ok := value.(bool); !ok {

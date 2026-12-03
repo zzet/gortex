@@ -473,11 +473,15 @@ type storeCore struct {
 	// synchronously under writeMu on cold paths; live FTS finalize emits after
 	// releasing the gate. Cold observers must not call back into Store.
 	bulkFinalizeObserver func(bulkFinalizeEvent)
-	// bulkSealHook and batchWriteHook are SetBulkSealHookForTest's and
-	// SetBatchWriteHookForTest's hooks. Per store rather than package-wide so
-	// parallel tests that each own a store do not share them.
-	bulkSealHook   atomic.Pointer[func(index string) error]
-	batchWriteHook atomic.Pointer[func(nodeRows, edgeRows int) error]
+	// bulkSealHook, batchWriteHook, evictWriteHook and aliasDigestHook are
+	// SetBulkSealHookForTest's, SetBatchWriteHookForTest's,
+	// SetEvictWriteHookForTest's and SetAliasDigestWriteHookForTest's hooks.
+	// Per store rather than package-wide so parallel tests that each own a
+	// store do not share them.
+	bulkSealHook    atomic.Pointer[func(index string) error]
+	batchWriteHook  atomic.Pointer[func(nodeRows, edgeRows int) error]
+	evictWriteHook  atomic.Pointer[func(fenced bool) error]
+	aliasDigestHook atomic.Pointer[func(repo, digest string) error]
 	// Live FTS-finalize statement trace for tests; invoked only on those two
 	// maintenance calls, never on ordinary graph/edit writes.
 	ftsMaintenanceObserver func(string, []any)
@@ -918,7 +922,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// auto_vacuum=NONE store, and any real open failure is reported below.
 	_ = stampNewStoreAutoVacuum(path)
 	writerDSN := sqliteWriterDSN(path)
-	db, err := openSQLiteStoreDB(writerDSN)
+	db, err := openSQLiteWriterDB(writerDSN)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite open: %w", err)
 	}
@@ -974,7 +978,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 			return nil, fmt.Errorf("sqlite rebuild: %w", err)
 		}
 		_ = stampNewStoreAutoVacuum(path)
-		db, err = openSQLiteStoreDB(writerDSN)
+		db, err = openSQLiteWriterDB(writerDSN)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite reopen for rebuild: %w", err)
 		}
@@ -2732,7 +2736,7 @@ func (s *Store) persistEdgeAttributesBatch(edges []*graph.Edge) (statements int,
 		chunkChanged := false
 		for j := i; j < end; j += edgeAttributeUpdateChunkSize {
 			batchEnd := minInt(j+edgeAttributeUpdateChunkSize, end)
-			query, args, err := edgeAttributeUpdateStatement(s.viewGen, edges[j:batchEnd])
+			query, args, err := edgeAttributeMatchStatement(s.viewGen, edges[j:batchEnd])
 			if err != nil {
 				_ = tx.Rollback()
 				return statements, err
@@ -2740,7 +2744,7 @@ func (s *Store) persistEdgeAttributesBatch(edges []*graph.Edge) (statements int,
 			if len(args) == 0 {
 				continue
 			}
-			res, err := countEdgeWrite(tx.Exec(query, args...))
+			res, err := countEdgeWrite(applyEdgeUpdateMatches(tx, query, args, edgeAttributeApplySQL))
 			statements++
 			if err != nil {
 				_ = tx.Rollback()
@@ -2773,11 +2777,18 @@ func (s *Store) persistEdgeAttributesBatch(edges []*graph.Edge) (statements int,
 	return statements, nil
 }
 
-// edgeAttributeUpdateStatement builds one set-oriented UPDATE. Duplicate
-// logical keys within a chunk retain their last value, matching the former
-// ordered per-edge loop; duplicates across chunks are naturally overwritten
-// by the later statement.
-func edgeAttributeUpdateStatement(viewGen int64, edges []*graph.Edge) (string, []any, error) {
+// edgeAttributeApplySQL writes the attributes edgeAttributeMatchStatement
+// staged.
+var edgeAttributeApplySQL = edgeUpdateMatchApplySQL("UPDATE",
+	"confidence", "confidence_label", "origin", "tier", "meta",
+	"resolve_terminal", "resolve_terminal_reason", "semantic_source")
+
+// edgeAttributeMatchStatement builds the staging statement of one set-oriented
+// attribute update (edge_update_matches.go): the edges of one generation whose
+// stored attributes differ from the chunk's. Duplicate logical keys within a
+// chunk retain their last value, matching the former ordered per-edge loop;
+// duplicates across chunks are naturally overwritten by the later statement.
+func edgeAttributeMatchStatement(viewGen int64, edges []*graph.Edge) (string, []any, error) {
 	updates := make([]*graph.Edge, 0, len(edges))
 	positions := make(map[edgeAttributeKey]int, len(edges))
 	for _, edge := range edges {
@@ -2827,30 +2838,28 @@ func edgeAttributeUpdateStatement(viewGen int64, edges []*graph.Edge) (string, [
 		resolve_terminal, resolve_terminal_reason, semantic_source,
 		from_id, to_id, kind, file_path, line
 	) AS (VALUES ` + values.String() + `)
-	UPDATE edges AS e
-	SET confidence = u.confidence,
-		confidence_label = u.confidence_label,
-		origin = u.origin,
-		tier = u.tier,
-		meta = u.meta,
-		resolve_terminal = u.resolve_terminal,
-		resolve_terminal_reason = u.resolve_terminal_reason,
-		semantic_source = u.semantic_source
+	INSERT INTO temp.edge_update_matches(edge_id,
+		confidence, confidence_label, origin, tier, meta,
+		resolve_terminal, resolve_terminal_reason, semantic_source)
+	SELECT e.id,
+		u.confidence, u.confidence_label, u.origin, u.tier, u.meta,
+		u.resolve_terminal, u.resolve_terminal_reason, u.semantic_source
 	FROM updates AS u
-	WHERE e.from_id = u.from_id
-		AND e.to_id = u.to_id
-		AND e.kind = u.kind
-		AND e.file_path = u.file_path
-		AND e.line = u.line
-		AND e.view_gen = ?
-		AND (e.confidence IS NOT u.confidence
-			OR e.confidence_label IS NOT u.confidence_label
-			OR e.origin IS NOT u.origin
-			OR e.tier IS NOT u.tier
-			OR e.meta IS NOT u.meta
-			OR e.resolve_terminal IS NOT u.resolve_terminal
-			OR e.resolve_terminal_reason IS NOT u.resolve_terminal_reason
-			OR e.semantic_source IS NOT u.semantic_source)`
+	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
+	  ON e.from_id = u.from_id
+	 AND e.to_id = u.to_id
+	 AND e.kind = u.kind
+	 AND e.file_path = u.file_path
+	 AND e.line = u.line
+	 AND e.view_gen = ?
+	WHERE e.confidence IS NOT u.confidence
+	   OR e.confidence_label IS NOT u.confidence_label
+	   OR e.origin IS NOT u.origin
+	   OR e.tier IS NOT u.tier
+	   OR e.meta IS NOT u.meta
+	   OR e.resolve_terminal IS NOT u.resolve_terminal
+	   OR e.resolve_terminal_reason IS NOT u.resolve_terminal_reason
+	   OR e.semantic_source IS NOT u.semantic_source`
 	return query, args, nil
 }
 

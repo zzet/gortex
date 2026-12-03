@@ -495,9 +495,32 @@ func TestImportEvidence_LocalRequirePrefersDirectBarrelSymbol(t *testing.T) {
 			}
 
 			// Renamed exports (identifier, JS default keyword, and string aliases)
-			// must NOT mark a private `init` as js_named_export.
+			// must NOT expose a private `init` under the exported name `init`.
+			// When a different local is exported as `init` (`export { other as init }`),
+			// that explicit local export shadows `export * from './impl'` and resolves
+			// to `other` rather than private `init` or the wildcard re-export.
+			for _, bx := range func() []string {
+				if ext == ".ts" {
+					return []string{".ts", ".tsx"}
+				}
+				return []string{ext}
+			}() {
+				t.Run("export other as init/"+bx, func(t *testing.T) {
+					g := buildGraphFromSources(t, map[string]string{
+						"lib/impl" + ext:  "export function init() { return 2 }\n",
+						"lib/barrel" + bx: "function other() { return 3 }\nfunction init() { return 1 }\nexport { other as init }\nexport * from './impl'\n",
+						"app/caller" + bx: "export function run() { const { init } = require('../lib/barrel'); return init() }\n",
+					})
+					New(g).ResolveAll()
+					require.Empty(t, callsInto(g, "lib/barrel"+bx+"::init"))
+					require.Empty(t, callsInto(g, "lib/impl"+ext+"::init"))
+					calls := callsInto(g, "lib/barrel"+bx+"::other")
+					require.Len(t, calls, 1)
+					require.Equal(t, "app/caller"+bx+"::run", calls[0].From)
+				})
+			}
+
 			renamedCases := map[string]string{
-				"export other as init":   "function other() { return 3 }\nfunction init() { return 1 }\nexport { other as init }\nexport * from './impl'\n",
 				"export init as string":  "function init() { return 1 }\nexport { init as \"other\" }\nexport * from './impl'\n",
 				"export init as str def": "function init() { return 1 }\nexport { init as \"default\" }\nexport * from './impl'\n",
 				"export init as default": "function init() { return 1 }\nexport { init as default }\nexport * from './impl'\n",
@@ -1222,8 +1245,9 @@ func TestImportEvidence_CrossRepoRestubRequirePaginationAndCancel(t *testing.T) 
 				cr.SetNpmPackageLookup(func(string) map[string]NpmPackageTarget { return nil })
 
 				memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-				_, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
-				require.NoError(t, err)
+				mutated, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, mutated)
 
 				// Exactly page 1 flushed; remaining 5 stay cleanly indexed at provA/index.ts::work.
 				inProv := callsInto(base, "provA/index.ts::work")
@@ -1294,8 +1318,9 @@ func TestImportEvidence_CrossRepoRestubRequirePaginationAndCancel(t *testing.T) 
 		cr.SetNpmPackageLookup(func(string) map[string]NpmPackageTarget { return nil })
 
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		_, err = cr.restubStaleTrackedNpmRequireCallsAll(context.Background(), memo)
+		mutated, err := cr.restubStaleTrackedNpmRequireCallsAll(context.Background(), memo)
 		require.NoError(t, err)
+		require.True(t, mutated)
 
 		require.Equal(t, 2, wrapped.pages, "expected 2 hydration pages to run")
 		require.Equal(t, resolvePendingPageRows+1, wrapped.sitesHydrated, "siteSeen must deduplicate {shared, 1} before paging")
