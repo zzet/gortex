@@ -791,10 +791,16 @@ func (l *CheckoutLifecycle) Register(
 	if result != nil && result.RepoPrefix != "" {
 		requested = result.RepoPrefix
 	}
-	out.Prefix, err = l.mi.registeredPrefixForExactRoot(ctx, requested, absPath)
+	owner, err := l.mi.registeredOwnerForExactRoot(ctx, requested, absPath)
 	if err != nil {
 		return RegisterResult{}, err
 	}
+	releasePublication, err := l.mi.holdRepositoryRegistration(owner)
+	if err != nil {
+		return RegisterResult{}, err
+	}
+	defer releasePublication()
+	out.Prefix = owner.prefix
 
 	l.implicitRoots.Delete(out.Prefix)
 	identity, catalogErr := l.recordCheckout(ctx, out.Prefix, absPath, source, false)
@@ -808,6 +814,7 @@ func (l *CheckoutLifecycle) Register(
 
 	l.attachWatcher(out.Prefix)
 	configErr := l.flushConfig("track")
+	releasePublication()
 	_ = l.reconcileFamilyNow(ctx, out.FamilyID, absPath)
 	l.notifyTrackedSetChanged()
 	// The live registration is complete. A retry can flush the same entry
@@ -849,10 +856,16 @@ func (l *CheckoutLifecycle) RecordImplicit(ctx context.Context, root string) (er
 	if err != nil {
 		return fmt.Errorf("resolve implicit root %s: %w", root, err)
 	}
-	prefix, err := l.mi.registeredPrefixForExactRoot(ctx, config.ResolvePrefix(config.RepoEntry{Path: abs}), abs)
+	owner, err := l.mi.registeredOwnerForExactRoot(ctx, config.ResolvePrefix(config.RepoEntry{Path: abs}), abs)
 	if err != nil {
 		return err
 	}
+	releasePublication, err := l.mi.holdRepositoryRegistration(owner)
+	if err != nil {
+		return err
+	}
+	defer releasePublication()
+	prefix := owner.prefix
 	root = abs
 	defer l.beginBatch()()
 
@@ -863,6 +876,7 @@ func (l *CheckoutLifecycle) RecordImplicit(ctx context.Context, root string) (er
 		}
 	}
 	l.attachWatcherContext(ctx, prefix)
+	releasePublication()
 	_ = l.reconcileFamilyNow(ctx, identity.familyID, root)
 	l.notifyTrackedSetChanged()
 	return err
@@ -4656,6 +4670,9 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 	if prefix == "" {
 		return 0, 0, nil
 	}
+	if err := l.mi.fenceLegacyRepositoryUntrack(prefix); err != nil {
+		return 0, 0, err
+	}
 	// Read BEFORE the purge: once the registry stops serving the prefix its
 	// workspace is unreadable, and the siblings that just lost a cohort member
 	// would then never be told.
@@ -4663,6 +4680,40 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 	l.detachWatcherContext(ctx, prefix)
 	finalize := l.repositoryConfigFinalizer(rootPath, cause)
 	nodesRemoved, edgesRemoved, err = l.mi.purgeRepoChecked(ctx, prefix, finalize)
+	l.notifyRepositoryEvicted(prefix, workspaceID)
+	return nodesRemoved, edgesRemoved, err
+}
+
+// finishCommittedRepositoryUntrack continues only a payload removal committed
+// by the exact admission. Its caller owns the precommit SQL and must release
+// its batch, topology and vector locks before invoking this continuation.
+func (l *CheckoutLifecycle) finishCommittedRepositoryUntrack(
+	ctx context.Context, payload committedRepositoryUntrack,
+) (int, int, error) {
+	a := payload.admission
+	if err := a.claimFinalization(l.mi); err != nil {
+		return 0, 0, err
+	}
+	defer a.releaseAfterFinalization()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// The durable cut has passed. Shutdown joins the exact reservation and
+	// caller cancellation cannot abandon mandatory publication or config.
+	ctx = context.WithoutCancel(ctx)
+	prefix := a.expected.prefix
+	workspaceID := l.workspaceForPrefix(prefix)
+	stopWatcher := func() { l.detachWatcherContext(ctx, prefix) }
+	finalize := l.repositoryConfigFinalizer(a.expected.root, reconcile.CauseUntrack)
+	nodes, edges, err := l.mi.untrackRepoWithOwner(ctx, prefix, true, finalize, false, &a.expected, stopWatcher, &payload)
+	l.notifyRepositoryEvicted(prefix, workspaceID)
+	if err != nil {
+		return nodes, edges, err
+	}
+	return nodes, edges, a.detachCompleted()
+}
+
+func (l *CheckoutLifecycle) notifyRepositoryEvicted(prefix, workspaceID string) {
 	if l.mi.GetMetadata(prefix) == nil {
 		l.implicitRoots.Delete(prefix)
 		// The registry is hidden even when a later payload/vector/config phase
@@ -4676,7 +4727,6 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 		// removal rather than the roster it had before it.
 		l.invalidateDependencyCohorts(prefix, workspaceID, "repository registry entry torn down")
 	}
-	return nodesRemoved, edgesRemoved, err
 }
 
 // evictRepo runs the repository teardown every caller shares: watcher first,

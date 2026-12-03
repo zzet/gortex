@@ -48,7 +48,9 @@ import (
 // Relative tsconfig extends can change bindings without changing source bytes.
 // A local bound by an unshadowed static JS/TS require() binds against its
 // required module instead of file-wide imports.
-const ResolutionSemanticsVersion = 11
+// The method-set implements guess links a type only to interfaces of a
+// language sharing its runtime, and no longer runs for Razor.
+const ResolutionSemanticsVersion = 12
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

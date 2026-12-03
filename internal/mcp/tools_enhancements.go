@@ -2504,7 +2504,10 @@ func (s *Server) handleFindDeadCode(ctx context.Context, req mcp.CallToolRequest
 			return nil, err
 		}
 	}
-	entries := analysis.FindDeadCode(graph.BindReadContext(reader, ctx), processes, nil, opts)
+	// Give the paged candidate walk its own reader class. The selected view
+	// and request deadline still belong to this request.
+	walkCtx := graph.WithBackgroundReadPool(ctx)
+	entries := analysis.FindDeadCode(graph.BindReadContext(reader, walkCtx), processes, nil, opts)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

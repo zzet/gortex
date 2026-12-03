@@ -114,6 +114,9 @@ type (
 	capFileNodesContext interface {
 		GetFileNodesContext(context.Context, string) []*graph.Node
 	}
+	capFilePayloadAbsentContext interface {
+		FilePayloadAbsentContext(context.Context, string, string) (bool, error)
+	}
 	capNodesByIDs interface {
 		GetNodesByIDs([]string) map[string]*graph.Node
 	}
@@ -126,7 +129,9 @@ type (
 	capLastFirstIndexDrains interface {
 		LastFirstIndexDrains() map[string]graph.FirstIndexDrain
 	}
-	capRepoPrefixes interface{ RepoPrefixes() []string }
+	capRepoPrefixes                interface{ RepoPrefixes() []string }
+	capBulkQueryIndexesUnavailable interface{ BulkQueryIndexesUnavailable() bool }
+	capSetBulkQueryReadyCallback   interface{ SetBulkQueryReadyCallback(func()) }
 )
 
 // contractCoreCapabilityTable lists every optional interface the SQLite store
@@ -232,6 +237,8 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"Store", capOf[graph.Store], capDropped, "the whole backend contract; a request reader is never the store"},
 		{"local:WALReclaimStats", capOf[walReclaimSnapshotReader], capDropped, capReasonBackend + " (physical store counters, never selected graph state)"},
 		{"local:LastFirstIndexDrains", capOf[capLastFirstIndexDrains], capDropped, capReasonBackend + " (shared-store drain observations, never selected graph state)"},
+		{"local:BulkQueryIndexesUnavailable", capOf[capBulkQueryIndexesUnavailable], capDropped, capReasonBackend + " (physical query-index admission, independent of the selected view)"},
+		{"local:SetBulkQueryReadyCallback", capOf[capSetBulkQueryReadyCallback], capDropped, capReasonBackend + " (physical index-restoration notification, not a request-reader capability)"},
 		{"local:WALPassiveStats", capOf[walPassiveSnapshotReader], capDropped, capReasonBackend + " (physical checkpoint counters, never selected graph state)"},
 		{"local:AnnounceInteractiveRead", capOf[interactiveReadAnnouncer], capDropped, capReasonBackend + " (call-scoped physical store cooperation, never selected graph authority)"},
 		{"AnalysisGenerationStore", capOf[graph.AnalysisGenerationStore], capDropped, capReasonBackend},
@@ -245,6 +252,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"FileMetaReader", capOf[graph.FileMetaReader], capDropped, capReasonBackend},
 		{"FileMetaPathReader", capOf[graph.FileMetaPathReader], capDropped, "projection retirement reads durable content evidence on the backend, never a request reader"},
 		{"local:FileMetasByPaths+GetFileNodes", capOf[projectionStore], capDropped, capReasonBackend},
+		{"local:FilePayloadAbsentContext", capOf[capFilePayloadAbsentContext], capDropped, capReasonBackend + " (canonical deletion proof reads the physical backend's file and node rows)"},
 		{"ConstantValueProjectionReader", capOf[graph.ConstantValueProjectionReader], capDropped, "selected retirement reads checked metadata through the same leased handoff; never forwarded through contract-core request readers"},
 		{"RepoIndexStateReader", capOf[graph.RepoIndexStateReader], capDropped, capReasonBackend},
 		{"StructuralIntegrityAuditor", capOf[graph.StructuralIntegrityAuditor], capDropped, capReasonBackend},

@@ -906,7 +906,15 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	node := s.engineFor(ctx).GetSymbol(id)
-	if node == nil {
+	if node == nil || !s.nodeInSessionScope(ctx, node) {
+		// During bulk admission, a miss and a scoped-out node must carry
+		// the same retryable result. Suggestions need the missing indexes.
+		if s.BulkQueryIndexesUnavailable() {
+			return bulkQueryLoadingError(), nil
+		}
+		if node != nil {
+			return mcp.NewToolResultError("symbol not found: " + id), nil
+		}
 		removed, err := s.removedByPendingProjection(ctx, req, id)
 		if errors.Is(err, errProjectedSourceMoved) {
 			return nil, err
@@ -921,12 +929,6 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return pending, nil
 		}
 		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
-	}
-	// A by-id fetch must not cross the session's workspace boundary —
-	// reported the same as a genuine miss so the boundary isn't
-	// probeable.
-	if !s.nodeInSessionScope(ctx, node) {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
 	sess := s.sessionFor(ctx)
 	afterFreshSymbolAcceptance(ctx, func() {

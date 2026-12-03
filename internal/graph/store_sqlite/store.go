@@ -120,14 +120,14 @@ type storeCore struct {
 	// generation-scoped bulk owner before either touches the physical writer.
 	// It lives on the shared core so every AtGeneration handle sees one token.
 	backgroundCheckpoint backgroundCheckpointCoordination
-	// db is the bounded, logically read-dedicated pool for on-disk stores.
-	// writerDB is a separate read-write pool capped at one physical connection. In-memory
-	// stores use the same max-one handle for both because independent
-	// :memory: handles would address different databases.
-	db       *sql.DB
-	writerDB *sql.DB
+	// The interactive and background readers have separate connection limits.
+	// The writer remains capped at one. Memory stores share one max-one
+	// handle because independent :memory: connections see different databases.
+	db           *sql.DB
+	backgroundDB *sql.DB
+	writerDB     *sql.DB
 
-	// readGate is the admission point of the on-disk read pool (nil for
+	// readGate is the common admission point of the on-disk reader pools (nil for
 	// in-memory stores, whose single pool has no WAL). The bounded WAL reclaim
 	// closes it for a moment so a TRUNCATE checkpoint can reset a log no pool
 	// reader holds; see sqliteReadGate and wal_reclaim.go.
@@ -548,6 +548,16 @@ type storeCore struct {
 	// health probe. Written only under writeMu, by syncBulkWindowLocked.
 	bulkWindowOpen atomic.Bool
 
+	// bulkQueryIndexesUnavailable is published before cold-load index removal
+	// and survives abort until repair finishes or falls back. Admission must not
+	// take writeMu: index rebuilds hold it for seconds or minutes.
+	bulkQueryIndexesUnavailable atomic.Bool
+	// bulkQueryFallback is guarded by writeMu and lasts until the next cold window.
+	bulkQueryFallback      bool
+	bulkQueryWindow        atomic.Uint64
+	bulkQueryReadyPending  atomic.Bool
+	bulkQueryReadyCallback atomic.Pointer[func()]
+
 	// denseIndexesMissing holds the dense indexes a cold bulk window closed
 	// without rebuilding (its seal failed, or it was aborted before sealing),
 	// in bulkDroppableIndexes order and each with the DDL that builds it; nil
@@ -653,6 +663,9 @@ type Store struct {
 	// ending, and so releases its WAL snapshot. Nil reads with no deadline.
 	readCtx context.Context
 
+	// Pool selection belongs to this read binding, never to the shared core.
+	backgroundRead bool
+
 	// analysisPaged enables bounded snapshots only for revision-validated analysis.
 	// Resolver and ordinary light sequences retain their single-statement reads.
 	analysisPaged bool
@@ -671,6 +684,7 @@ func (s *Store) WithReadContext(ctx context.Context) *Store {
 	bound := *s
 	bound.ownsCore = false
 	bound.readCtx = ctx
+	bound.backgroundRead = ctx != nil && graph.BackgroundReadPoolRequested(ctx)
 	return &bound
 }
 
@@ -680,6 +694,14 @@ func (s *Store) BindReadContext(ctx context.Context) graph.Reader {
 }
 
 var _ graph.ReadContextBinder = (*Store)(nil)
+
+// readPool serves projections that accept explicit background admission.
+func (s *Store) readPool() *sql.DB {
+	if s.backgroundRead {
+		return s.backgroundDB
+	}
+	return s.db
+}
 
 // readContext is the handle's bound read context, or Background.
 func (s *Store) readContext() context.Context {
@@ -778,6 +800,8 @@ type openOptions struct {
 	// diskAvail reports the free bytes on the volume holding a directory.
 	// nil means platform.DiskAvailBytes; tests inject a fixed figure.
 	diskAvail func(dir string) (uint64, error)
+	// Tests inject a reader-open failure without replacing the writer or gate.
+	openReadPool func(string, *sqliteReadGate, int) (*sql.DB, error)
 }
 
 // WithRebuild permits Open to drop and recreate an on-disk database whose
@@ -832,24 +856,12 @@ var ErrSchemaRebuildRequired = errors.New("store_sqlite: on-disk schema is incom
 // / rebuild arms without mutating package globals. Open passes the package
 // defaults (currentSchemaVersion, schemaMigrations) and the WithRebuild flag.
 const (
-	// Each modernc SQLite connection can map up to sqliteMmapSizeBytes and
-	// grow a separate page cache. Bounding the pool prevents a read burst on
-	// a high-core machine from multiplying clean file mappings into several
-	// GiB of resident address space. Four readers retained full-scan
-	// throughput in the pool benchmark while cutting the 16-reader peak by
-	// roughly 75%.
-	sqliteMaxOpenConns = 4
-	sqliteMaxIdleConns = 1
+	// Each reader can map a SQLite window and grow its own page cache.
+	// Bound both classes and expire connections after a quiet period.
+	sqliteMaxOpenConns           = 8
+	sqliteBackgroundMaxOpenConns = 2
+	sqliteReaderMaxIdleTime      = 5 * time.Minute
 )
-
-func configureConnectionPool(db *sql.DB) {
-	maxOpen := runtime.NumCPU()
-	if maxOpen > sqliteMaxOpenConns {
-		maxOpen = sqliteMaxOpenConns
-	}
-	db.SetMaxOpenConns(maxOpen)
-	db.SetMaxIdleConns(sqliteMaxIdleConns)
-}
 
 func openWith(path string, current int, migrations []schemaMigration, allowRebuild bool) (*Store, error) {
 	return openStore(path, current, migrations, openOptions{allowRebuild: allowRebuild})
@@ -1072,16 +1084,29 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		}
 	}
 
-	readDB := db
+	readDB, backgroundDB := db, db
+	opened := false
+	defer func() {
+		if !opened {
+			_ = closeSQLitePools(readDB, backgroundDB, db)
+		}
+	}()
 	var readGate *sqliteReadGate
 	if !isMemoryPath(path) {
 		if sqliteReadGateEnabled() {
 			readGate = newSQLiteReadGate()
 		}
-		readDB, err = openSQLiteReadPool(path, readGate)
+		openReadPool := o.openReadPool
+		if openReadPool == nil {
+			openReadPool = openSQLiteReadPool
+		}
+		readDB, err = openReadPool(path, readGate, min(sqliteMaxOpenConns, runtime.NumCPU()))
 		if err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("sqlite open read pool: %w", err)
+			return nil, fmt.Errorf("sqlite open interactive read pool: %w", err)
+		}
+		backgroundDB, err = openReadPool(path, readGate, sqliteBackgroundMaxOpenConns)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite open background read pool: %w", err)
 		}
 	}
 
@@ -1089,8 +1114,11 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// close the pools and prepared statements. Handles derived later by
 	// AtGeneration share this core and leave teardown to this one.
 	s := &Store{
-		storeCore: &storeCore{db: readDB, writerDB: db, readGate: readGate, dbPath: path, wiped: didWipe},
-		ownsCore:  true,
+		storeCore: &storeCore{
+			db: readDB, backgroundDB: backgroundDB, writerDB: db,
+			readGate: readGate, dbPath: path, wiped: didWipe,
+		},
+		ownsCore: true,
 	}
 	// Initialise the bundle cache at construction so its pointer is
 	// never written after Open — concurrent SearchSymbolBundles reads
@@ -1099,19 +1127,17 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// inert (every lookup a miss) until the daemon supplies fingerprints.
 	s.bundles = newBundleCache()
 	s.installWriterCacheCounters()
-	watchHolds(s.storeCore)
 	if err := s.initAnalysisGenerationState(); err != nil {
-		_ = closeSQLitePools(readDB, db)
 		return nil, fmt.Errorf("sqlite analysis generation state: %w", err)
 	}
 	if err := s.prepare(); err != nil {
-		_ = closeSQLitePools(readDB, db)
 		return nil, fmt.Errorf("sqlite prepare: %w", err)
 	}
+	watchHolds(s.storeCore)
 	// A populated store opened without planner statistics would plan blind
 	// until its next cold bulk load; backfill sqlite_stat1 once here. The
-	// repair ran on a writer connection, so the read pool has to be recycled
-	// for it to reach readers at all (see recycleStatsReadPool), and the
+	// repair ran on a writer connection, so both reader pools are recycled
+	// to see the new statistics (see recycleStatsReadPools), and the
 	// freshness ledger is stamped so the first runtime check does not pay a
 	// second ANALYZE for statistics that were just rebuilt.
 	if repaired, reason := healPlannerStats(db); repaired {
@@ -1125,7 +1151,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		// cleared. Nothing about the counter read itself depends on the
 		// order — repo_index_state is not one of the critical indexes.
 		s.stampPlannerStatsRefresh(context.Background(), "open_repair:"+reason)
-		recycleStatsReadPool(readDB, db)
+		s.recycleStatsReadPools()
 	}
 	// In-memory databases have no WAL file to drain, so the periodic
 	// checkpoint is pointless there (and would leak a goroutine per
@@ -1142,6 +1168,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// sqlite_stat1 a publish can outgrow. Last, so no failed Open above leaves
 	// a worker behind a closed pool.
 	s.startMaintenanceLane()
+	opened = true
 	return s, nil
 }
 
@@ -2007,7 +2034,7 @@ func (s *Store) Close() (closeErr error) {
 			_ = st.Close()
 		}
 	}
-	return errors.Join(bulkErr, checkpointErr, closeSQLitePools(s.db, s.writerDB))
+	return errors.Join(bulkErr, checkpointErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
 }
 
 const (
@@ -2525,6 +2552,17 @@ func (s *Store) AddBatch(nodes []*graph.Node, edges []*graph.Edge) {
 	}
 }
 
+// AddBatchObserved preserves AddBatch behavior and reports a committed node
+// change for the requested file only.
+func (s *Store) AddBatchObserved(nodes []*graph.Node, edges []*graph.Edge, path string) bool {
+	stats, err := s.addBatchSetOrientedContext(context.Background(), nodes, edges, path)
+	if err != nil {
+		panicOnFatal(err)
+		return false
+	}
+	return stats.targetNodeChanged
+}
+
 // AddBatchChecked is the durable, error-returning sibling of AddBatch. It
 // preserves the historical Store interface while allowing long-running index
 // builds to surface a genuine storage failure (SQLITE_FULL, I/O error, or a
@@ -2538,7 +2576,7 @@ func (s *Store) AddBatchChecked(nodes []*graph.Node, edges []*graph.Edge) error 
 // semantics while making admission and SQL observe ctx. An already committed
 // batch remains durable; deferred index sealing still completes synchronously.
 func (s *Store) AddBatchCheckedContext(ctx context.Context, nodes []*graph.Node, edges []*graph.Edge) error {
-	_, err := s.addBatchSetOrientedContext(ctx, nodes, edges)
+	_, err := s.addBatchSetOrientedContext(ctx, nodes, edges, "")
 	return wrapStorageError(err)
 }
 
