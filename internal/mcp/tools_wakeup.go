@@ -47,8 +47,8 @@ type WakeupOptions struct {
 	// skips a redundant FindHotspots (and its ComputeBetweenness
 	// pass). nil means BuildWakeup computes it fresh — the CLI
 	// `gortex wakeup` path.
-	PrecomputedHotspots []analysis.HotspotEntry
-	analysisNotice      string
+	PrecomputedHotspots  []analysis.HotspotEntry
+	analysisRetrySeconds int
 }
 
 // DefaultWakeupOptions returns the defaults the MCP handler uses.
@@ -87,9 +87,19 @@ func BuildWakeup(g graph.Reader, communities *analysis.CommunityResult, opts Wak
 	// subset via the analyzers / NodesByKindsScanner path, so the
 	// AllNodes() pull the legacy build used to feed the lang summary
 	// just adds a redundant 107k-row trip on a disk backend.
-	stats := g.Stats()
 	var b strings.Builder
 	b.WriteString("# Codebase wakeup\n\n")
+	if seconds := opts.analysisRetrySeconds; seconds > 0 {
+		retry := fmt.Sprintf("Retry in %ds.", seconds)
+		notice := "Communities and hotspots pending. " + retry
+		if b.Len()+len(notice) > opts.MaxTokens*4 {
+			// The retry is still actionable when the budget cannot fit a section.
+			return retry, len(retry) / 4
+		}
+		b.WriteString(notice)
+		b.WriteString("\n\n")
+	}
+	stats := g.Stats()
 
 	langCounts := map[string]int{}
 	for lang, c := range stats.ByLanguage {
@@ -123,10 +133,6 @@ func BuildWakeup(g graph.Reader, communities *analysis.CommunityResult, opts Wak
 	fileCount := stats.ByKind[string(graph.KindFile)]
 	fmt.Fprintf(&b, "**Scale.** %d indexed symbols across %d files. Primary: %s.\n\n",
 		stats.TotalNodes, fileCount, strings.Join(langSummary, ", "))
-
-	if opts.analysisNotice != "" {
-		fmt.Fprintf(&b, "**Communities and load-bearing symbols.** %s\n\n", opts.analysisNotice)
-	}
 
 	// Communities.
 	if communities != nil && len(communities.Communities) > 0 {
@@ -300,7 +306,7 @@ func (s *Server) handleGortexWakeup(ctx context.Context, req mcp.CallToolRequest
 	} else {
 		// A non-nil empty ranking keeps BuildWakeup from recomputing without communities.
 		opts.PrecomputedHotspots = []analysis.HotspotEntry{}
-		opts.analysisNotice = availability.Message()
+		opts.analysisRetrySeconds = availability.retryAfterSeconds()
 	}
 	md, est := BuildWakeup(s.readerFor(ctx), communities, opts)
 

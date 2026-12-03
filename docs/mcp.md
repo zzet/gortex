@@ -948,7 +948,7 @@ The hotspot resources, `get_architecture`, `get_repo_outline`, `gortex_wakeup`, 
 `status: analysis_pending`, a message, and `retry_after_seconds`. Composite
 reports also list the `pending_fields` so the graph size, languages, and other
 available sections can be used immediately. The report uses `null` for counts
-that have not been computed. The Markdown wakeup digest includes the retry hint.
+that have not been computed. The Markdown wakeup digest puts the retry hint first, including for short token budgets.
 
 ## MCP prompts (3)
 

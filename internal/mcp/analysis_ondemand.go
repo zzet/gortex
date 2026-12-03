@@ -52,13 +52,17 @@ type AnalysisAvailability struct {
 	RetryAfter time.Duration
 }
 
+func (a AnalysisAvailability) retryAfterSeconds() int {
+	return int(a.RetryAfter.Round(time.Second) / time.Second)
+}
+
 // Message renders the availability as an agent-facing sentence. Empty when
 // the snapshot is ready.
 func (a AnalysisAvailability) Message() string {
 	if a.Ready {
 		return ""
 	}
-	secs := int(a.RetryAfter.Round(time.Second) / time.Second)
+	secs := a.retryAfterSeconds()
 	if !a.Running {
 		return "graph analysis is unavailable and could not be started; retry later"
 	}
@@ -104,7 +108,7 @@ func analysisPendingPayload(a AnalysisAvailability, collection string) map[strin
 // composite response is already usable. Omit fields for a wholly pending result.
 func (a AnalysisAvailability) markPending(payload map[string]any, fields ...string) {
 	payload["status"] = "analysis_pending"
-	payload["retry_after_seconds"] = int(a.RetryAfter.Round(time.Second) / time.Second)
+	payload["retry_after_seconds"] = a.retryAfterSeconds()
 	payload["message"] = a.Message()
 	if len(fields) > 0 {
 		payload["pending_fields"] = fields

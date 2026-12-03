@@ -136,7 +136,7 @@ func TestHotspotConsumersStartAnalysis(t *testing.T) {
 				require.Equal(t, []any{}, cold["hotspots"])
 			case "gortex_wakeup":
 				require.Contains(t, cold["pending_fields"], "hotspots")
-				require.Contains(t, cold["markdown"], "retry")
+				require.Contains(t, cold["markdown"], "Retry in")
 				require.Contains(t, cold["markdown"], "16 indexed symbols")
 			}
 			require.Eventually(t, srv.analysisSnapshotStillCurrent, 5*time.Second, 10*time.Millisecond)
