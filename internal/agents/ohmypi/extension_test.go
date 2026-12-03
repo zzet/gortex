@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -367,5 +368,112 @@ console.log(JSON.stringify({ trA, trU, trB, trCDown, trCRecovered }));
 	}
 	if res.TrCRecovered == nil || len(res.TrCRecovered.Content) != 2 || !strings.Contains(res.TrCRecovered.Content[1].Text, "Gamma:30") {
 		t.Fatalf("expected repo C to recover after daemon returned, got %+v", res.TrCRecovered)
+	}
+}
+
+func TestExtension_McpPermissionsPreserved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes are not enforced on Windows")
+	}
+	bunPath, err := exec.LookPath("bun")
+	if err != nil {
+		t.Skip("bun not on PATH; skipping gortex.ts MCP permission test")
+	}
+
+	env, _ := agentstest.NewEnv(t)
+	env.Mode = agents.ModeGlobal
+	env.InstallHooks = true
+	if err := os.MkdirAll(filepath.Join(env.Home, ".omp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	mcpPath := GlobalMCPPath(env.Home)
+	if err := os.Remove(mcpPath); err != nil {
+		t.Fatal(err)
+	}
+
+	extPath := ExtensionPath(env.Home)
+	driver := `
+import { chmodSync, statSync, writeFileSync } from "node:fs";
+import mod from ` + jsonLiteral(extPath) + `;
+
+const commands = new Map();
+mod({
+  setLabel() {},
+  logger: { info() {} },
+  on() {},
+  registerCommand(name, opts) { commands.set(name, opts); },
+  async sendUserMessage() {},
+});
+
+const ctx = { cwd: ` + jsonLiteral(env.Root) + `, hasUI: false };
+const mcpPath = ` + jsonLiteral(mcpPath) + `;
+const cmd = commands.get("gortex");
+
+// 1. Fresh sync creates mcp.json with 0o600.
+await cmd.handler("mcp sync", ctx);
+const modeAfterCreate = statSync(mcpPath).mode & 0o777;
+
+// 2. Existing 0o600 file with sibling server preserves 0o600 across sync & remove.
+writeFileSync(mcpPath, JSON.stringify({ mcpServers: { sibling: { command: "x" } } }, null, 2) + "\n", { mode: 0o600 });
+chmodSync(mcpPath, 0o600);
+await cmd.handler("mcp sync", ctx);
+const modeAfterSync600 = statSync(mcpPath).mode & 0o777;
+await cmd.handler("mcp remove", ctx);
+const modeAfterRemove600 = statSync(mcpPath).mode & 0o777;
+
+// 3. Existing 0o640 file preserves 0o640 across sync & remove.
+chmodSync(mcpPath, 0o640);
+await cmd.handler("mcp sync", ctx);
+const modeAfterSync640 = statSync(mcpPath).mode & 0o777;
+await cmd.handler("mcp remove", ctx);
+const modeAfterRemove640 = statSync(mcpPath).mode & 0o777;
+
+console.log(JSON.stringify({
+  modeAfterCreate,
+  modeAfterSync600,
+  modeAfterRemove600,
+  modeAfterSync640,
+  modeAfterRemove640,
+}));
+`
+	cmd := exec.Command(bunPath, "-e", driver)
+	cmd.Env = append(os.Environ(),
+		"HOME="+env.Home,
+		"PI_CODING_AGENT_DIR=~/.omp/agent",
+		"GORTEX_BIN=gortex",
+		"GORTEX_HOOK_MODE=",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bun execution failed: %v\n%s", err, string(out))
+	}
+
+	var res struct {
+		ModeAfterCreate    os.FileMode `json:"modeAfterCreate"`
+		ModeAfterSync600   os.FileMode `json:"modeAfterSync600"`
+		ModeAfterRemove600 os.FileMode `json:"modeAfterRemove600"`
+		ModeAfterSync640   os.FileMode `json:"modeAfterSync640"`
+		ModeAfterRemove640 os.FileMode `json:"modeAfterRemove640"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatalf("parse output: %v\n%s", err, string(out))
+	}
+	if res.ModeAfterCreate != 0o600 {
+		t.Fatalf("modeAfterCreate = %04o, want 0600", res.ModeAfterCreate)
+	}
+	if res.ModeAfterSync600 != 0o600 {
+		t.Fatalf("modeAfterSync600 = %04o, want 0600", res.ModeAfterSync600)
+	}
+	if res.ModeAfterRemove600 != 0o600 {
+		t.Fatalf("modeAfterRemove600 = %04o, want 0600", res.ModeAfterRemove600)
+	}
+	if res.ModeAfterSync640 != 0o640 {
+		t.Fatalf("modeAfterSync640 = %04o, want 0640", res.ModeAfterSync640)
+	}
+	if res.ModeAfterRemove640 != 0o640 {
+		t.Fatalf("modeAfterRemove640 = %04o, want 0640", res.ModeAfterRemove640)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -379,5 +380,97 @@ func TestAtomicWriteFileReapsStaleTempOrphans(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(target); string(got) != "new content" {
 		t.Errorf("target content: got %q want %q", got, "new content")
+	}
+}
+
+func TestMergeJSON_PreservesRestrictivePermsAndPrivateBackups(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes are not enforced on Windows")
+	}
+	dir := t.TempDir()
+	add := func(root map[string]any, _ bool) (bool, error) {
+		root["gortex"] = true
+		return true, nil
+	}
+
+	// 1. MergePrivateJSON creates a brand-new file with 0o600.
+	newPrivate := filepath.Join(dir, "new-mcp.json")
+	if _, err := MergePrivateJSON(io.Discard, newPrivate, add, ApplyOpts{}); err != nil {
+		t.Fatalf("MergePrivateJSON create: %v", err)
+	}
+	if info, err := os.Stat(newPrivate); err != nil {
+		t.Fatalf("stat new private file: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("new private file perm = %04o, want 0600", got)
+	}
+
+	// 2. Existing 0o600 file stays 0o600 through both MergeJSON and MergePrivateJSON.
+	privPath := filepath.Join(dir, "priv-mcp.json")
+	if err := os.WriteFile(privPath, []byte(`{"existing":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(privPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergeJSON(io.Discard, privPath, add, ApplyOpts{}); err != nil {
+		t.Fatalf("MergeJSON on 0600: %v", err)
+	}
+	if info, err := os.Stat(privPath); err != nil {
+		t.Fatalf("stat privPath after MergeJSON: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("MergeJSON widened 0600 file to %04o", got)
+	}
+	addSecond := func(root map[string]any, _ bool) (bool, error) {
+		root["second"] = true
+		return true, nil
+	}
+	if _, err := MergePrivateJSON(io.Discard, privPath, addSecond, ApplyOpts{}); err != nil {
+		t.Fatalf("MergePrivateJSON on 0600: %v", err)
+	}
+	if info, err := os.Stat(privPath); err != nil {
+		t.Fatalf("stat privPath after MergePrivateJSON: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("MergePrivateJSON widened 0600 file to %04o", got)
+	}
+
+	// 3. Existing 0o640 file stays 0o640 through MergePrivateJSON.
+	groupPath := filepath.Join(dir, "group-mcp.json")
+	if err := os.WriteFile(groupPath, []byte(`{"existing":1}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(groupPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergePrivateJSON(io.Discard, groupPath, add, ApplyOpts{}); err != nil {
+		t.Fatalf("MergePrivateJSON on 0640: %v", err)
+	}
+	if info, err := os.Stat(groupPath); err != nil {
+		t.Fatalf("stat groupPath: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o640 {
+		t.Fatalf("MergePrivateJSON altered 0640 file to %04o", got)
+	}
+
+	// 4. Malformed file backup is always private (0o600), even if original was 0o644
+	// or a stale 0o644 backup already existed.
+	badPath := filepath.Join(dir, "bad-mcp.json")
+	if err := os.WriteFile(badPath, []byte("{malformed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badPath+".bak", []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badPath+".bak", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergePrivateJSON(io.Discard, badPath, add, ApplyOpts{}); err != nil {
+		t.Fatalf("MergePrivateJSON malformed: %v", err)
+	}
+	if info, err := os.Stat(badPath + ".bak"); err != nil {
+		t.Fatalf("stat malformed backup: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("malformed backup perm = %04o, want 0600", got)
 	}
 }

@@ -2,8 +2,10 @@ package ohmypi
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -794,4 +796,382 @@ func TestOhMyPi_ProjectSkillsSkipInvalidDirNames(t *testing.T) {
 	if !strings.Contains(stderr.String(), "skipped invalid directory name") {
 		t.Errorf("expected invalid dir warning on stderr, got:\n%s", stderr.String())
 	}
+}
+
+func TestOhMyPi_GlobalMCPPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes are not enforced on Windows")
+	}
+
+	t.Run("fresh install creates private mcp.json", func(t *testing.T) {
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = agents.ModeGlobal
+		if err := os.MkdirAll(filepath.Join(env.Home, ".omp"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+		info, err := os.Stat(GlobalMCPPath(env.Home))
+		if err != nil {
+			t.Fatalf("stat global mcp: %v", err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("fresh global mcp.json mode = %04o, want 0600", got)
+		}
+	})
+
+	for _, wantMode := range []os.FileMode{0o600, 0o640} {
+		t.Run(fmt.Sprintf("preserves %04o across install and removal", wantMode), func(t *testing.T) {
+			env, _ := agentstest.NewEnv(t)
+			env.Mode = agents.ModeGlobal
+			mcpPath := GlobalMCPPath(env.Home)
+			if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const seed = `{"mcpServers":{"secret":{"command":"other","env":{"TOKEN":"abc"}}}}`
+			if err := os.WriteFile(mcpPath, []byte(seed), wantMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(mcpPath, wantMode); err != nil {
+				t.Fatal(err)
+			}
+
+			a := New()
+			if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			info, err := os.Stat(mcpPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != wantMode {
+				t.Fatalf("after Apply mode = %04o, want %04o", got, wantMode)
+			}
+
+			removed, failures := a.RemoveGlobal(env, agents.ApplyOpts{})
+			if len(failures) != 0 || removed == 0 {
+				t.Fatalf("RemoveGlobal: removed=%d failures=%v", removed, failures)
+			}
+			info, err = os.Stat(mcpPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != wantMode {
+				t.Fatalf("after RemoveGlobal mode = %04o, want %04o", got, wantMode)
+			}
+		})
+	}
+
+	t.Run("malformed private mcp.json writes private backup and replacement", func(t *testing.T) {
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = agents.ModeGlobal
+		mcpPath := GlobalMCPPath(env.Home)
+		if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mcpPath, []byte("{broken token=secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(mcpPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+		if info, err := os.Stat(mcpPath); err != nil {
+			t.Fatalf("stat replacement mcp.json: %v", err)
+		} else if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("replacement mcp.json mode = %04o, want 0600", got)
+		}
+		if info, err := os.Stat(mcpPath + ".bak"); err != nil {
+			t.Fatalf("stat backup mcp.json.bak: %v", err)
+		} else if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("backup mcp.json.bak mode = %04o, want 0600", got)
+		}
+	})
+}
+
+func TestOhMyPi_ExtensionOwnershipOnReinstallAndUninstall(t *testing.T) {
+	isolateManifest := func(t *testing.T) string {
+		t.Helper()
+		manifestPath := filepath.Join(t.TempDir(), agents.GeneratedManifestFileName)
+		prev := generatedManifestPath
+		generatedManifestPath = func() string { return manifestPath }
+		t.Cleanup(func() { generatedManifestPath = prev })
+		return manifestPath
+	}
+
+	t.Run("custom extension even with quoted agent flag is preserved on reinstall and uninstall", func(t *testing.T) {
+		isolateManifest(t)
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = agents.ModeGlobal
+		env.InstallHooks = true
+		extPath := ExtensionPath(env.Home)
+		if err := os.MkdirAll(filepath.Dir(extPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Deliberately includes the quoted "--agent=oh-my-pi" flag to verify
+		// ownership is never inferred from a quoted flag alone.
+		const customExt = "// User-written extension\nconst note = \"--agent=oh-my-pi\";\nexport default function myExt() {}\n"
+		if err := os.WriteFile(extPath, []byte(customExt), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var stderr bytes.Buffer
+		env.Stderr = &stderr
+		a := New()
+		res, err := a.Apply(env, agents.ApplyOpts{})
+		if err != nil {
+			t.Fatalf("reinstall apply: %v", err)
+		}
+		var sawSkip bool
+		for _, act := range res.Files {
+			if act.Path == extPath && act.Action == agents.ActionSkip && act.Reason == "customized" {
+				sawSkip = true
+			}
+		}
+		if !sawSkip {
+			t.Fatalf("expected ActionSkip(customized) for custom extension, got %+v", res.Files)
+		}
+		if !strings.Contains(stderr.String(), "modified or not a Gortex-shipped extension") {
+			t.Errorf("expected keep warning on stderr, got:\n%s", stderr.String())
+		}
+		if got, err := os.ReadFile(extPath); err != nil || string(got) != customExt {
+			t.Fatalf("reinstall overwrote custom extension (err=%v):\n%s", err, string(got))
+		}
+		if slices.Contains(GlobalArtifacts(env.Home), extPath) {
+			t.Fatal("GlobalArtifacts must not claim custom extension")
+		}
+		if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+			t.Fatalf("RemoveGlobal failures: %v", failures)
+		}
+		if got, err := os.ReadFile(extPath); err != nil || string(got) != customExt {
+			t.Fatalf("RemoveGlobal deleted or altered custom extension (err=%v):\n%s", err, string(got))
+		}
+	})
+
+	t.Run("edited generated extension is preserved on reinstall and uninstall", func(t *testing.T) {
+		manifestPath := isolateManifest(t)
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = agents.ModeGlobal
+		env.InstallHooks = true
+		env.HookCommand = "/usr/local/bin/gortex hook"
+		env.HookMode = "deny"
+		if err := os.MkdirAll(filepath.Join(env.Home, ".omp"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a := New()
+		if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
+			t.Fatalf("initial apply: %v", err)
+		}
+		extPath := ExtensionPath(env.Home)
+		orig, err := os.ReadFile(extPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Record the original shipped hash in the manifest so we test both
+		// template and manifest checks failing closed after user edits.
+		if err := agents.SaveGeneratedManifest(manifestPath, &agents.GeneratedManifest{
+			Version: "v1.0.0",
+			Files:   map[string]string{extPath: agents.GeneratedHash(orig)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		edited := string(orig) + "\n// user custom edit\n"
+		if err := os.WriteFile(extPath, []byte(edited), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reinstall with a different mode must keep the edited extension.
+		env.HookMode = "enrich"
+		res, err := a.Apply(env, agents.ApplyOpts{})
+		if err != nil {
+			t.Fatalf("reinstall apply: %v", err)
+		}
+		var sawSkip bool
+		for _, act := range res.Files {
+			if act.Path == extPath && act.Action == agents.ActionSkip && act.Reason == "customized" {
+				sawSkip = true
+			}
+		}
+		if !sawSkip {
+			t.Fatalf("expected ActionSkip(customized) for edited extension, got %+v", res.Files)
+		}
+		if got, err := os.ReadFile(extPath); err != nil || string(got) != edited {
+			t.Fatalf("reinstall overwrote edited extension (err=%v)", err)
+		}
+		if slices.Contains(GlobalArtifacts(env.Home), extPath) {
+			t.Fatal("GlobalArtifacts must not claim edited generated extension")
+		}
+		if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+			t.Fatalf("RemoveGlobal failures: %v", failures)
+		}
+		if got, err := os.ReadFile(extPath); err != nil || string(got) != edited {
+			t.Fatalf("RemoveGlobal deleted or altered edited extension (err=%v)", err)
+		}
+	})
+
+	t.Run("unchanged shipped extension is replaced on reinstall and removed on uninstall", func(t *testing.T) {
+		isolateManifest(t)
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = agents.ModeGlobal
+		env.InstallHooks = true
+		env.HookCommand = "/usr/local/bin/gortex hook"
+		env.HookMode = "deny"
+		if err := os.MkdirAll(filepath.Join(env.Home, ".omp"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a := New()
+		if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
+			t.Fatalf("initial apply: %v", err)
+		}
+		extPath := ExtensionPath(env.Home)
+
+		// Reinstall with a new hook mode replaces the unmodified shipped extension.
+		env.HookMode = "enrich"
+		res, err := a.Apply(env, agents.ApplyOpts{})
+		if err != nil {
+			t.Fatalf("reinstall apply: %v", err)
+		}
+		var sawMerge bool
+		for _, act := range res.Files {
+			if act.Path == extPath && act.Action == agents.ActionMerge {
+				sawMerge = true
+			}
+		}
+		if !sawMerge {
+			t.Fatalf("expected ActionMerge for unchanged shipped extension, got %+v", res.Files)
+		}
+		got, err := os.ReadFile(extPath)
+		if err != nil || !strings.Contains(string(got), `"--mode=enrich"`) {
+			t.Fatalf("reinstall did not update unchanged shipped extension (err=%v)", err)
+		}
+		if !slices.Contains(GlobalArtifacts(env.Home), extPath) {
+			t.Fatal("GlobalArtifacts missing unchanged shipped extension")
+		}
+		if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+			t.Fatalf("RemoveGlobal failures: %v", failures)
+		}
+		if _, err := os.Stat(extPath); !os.IsNotExist(err) {
+			t.Fatalf("RemoveGlobal did not delete unchanged shipped extension (stat err=%v)", err)
+		}
+	})
+
+	t.Run("manifest-recorded legacy extension is replaced on reinstall and removed on uninstall", func(t *testing.T) {
+		manifestPath := isolateManifest(t)
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = agents.ModeGlobal
+		env.InstallHooks = true
+		env.HookCommand = "/usr/local/bin/gortex hook"
+		extPath := ExtensionPath(env.Home)
+		if err := os.MkdirAll(filepath.Dir(extPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const legacyShipped = "// previous release shipped extension\nexport default function legacy() {}\n"
+		if err := os.WriteFile(extPath, []byte(legacyShipped), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := agents.SaveGeneratedManifest(manifestPath, &agents.GeneratedManifest{
+			Version: "v0.64.0",
+			Files:   map[string]string{extPath: agents.GeneratedHash([]byte(legacyShipped))},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New()
+		if !slices.Contains(GlobalArtifacts(env.Home), extPath) {
+			t.Fatal("GlobalArtifacts missing manifest-recorded extension")
+		}
+		res, err := a.Apply(env, agents.ApplyOpts{})
+		if err != nil {
+			t.Fatalf("reinstall apply: %v", err)
+		}
+		var sawMerge bool
+		for _, act := range res.Files {
+			if act.Path == extPath && act.Action == agents.ActionMerge {
+				sawMerge = true
+			}
+		}
+		if !sawMerge {
+			t.Fatalf("expected ActionMerge for manifest-recorded extension, got %+v", res.Files)
+		}
+
+		// Re-seed legacy bytes matching manifest and confirm RemoveGlobal deletes it.
+		if err := os.WriteFile(extPath, []byte(legacyShipped), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+			t.Fatalf("RemoveGlobal failures: %v", failures)
+		}
+		if _, err := os.Stat(extPath); !os.IsNotExist(err) {
+			t.Fatalf("RemoveGlobal did not delete manifest-recorded extension (stat err=%v)", err)
+		}
+	})
+
+	t.Run("symlinked extension preserved across force apply and uninstall, while force replaces customized regular file", func(t *testing.T) {
+		isolateManifest(t)
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = agents.ModeGlobal
+		env.InstallHooks = true
+		extPath := ExtensionPath(env.Home)
+		if err := os.MkdirAll(filepath.Dir(extPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Force replaces a customized regular file (and DryRun reports ActionWouldMerge without writing).
+		const customExt = "// custom regular extension\n"
+		if err := os.WriteFile(extPath, []byte(customExt), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		a := New()
+		dryRes, err := a.Apply(env, agents.ApplyOpts{Force: true, DryRun: true})
+		if err != nil {
+			t.Fatalf("dry-run force apply: %v", err)
+		}
+		var sawWouldMerge bool
+		for _, act := range dryRes.Files {
+			if act.Path == extPath && act.Action == agents.ActionWouldMerge {
+				sawWouldMerge = true
+			}
+		}
+		if !sawWouldMerge {
+			t.Fatalf("expected ActionWouldMerge on DryRun+Force, got %+v", dryRes.Files)
+		}
+		if got, _ := os.ReadFile(extPath); string(got) != customExt {
+			t.Fatal("DryRun modified custom extension")
+		}
+		if _, err := a.Apply(env, agents.ApplyOpts{Force: true}); err != nil {
+			t.Fatalf("force apply: %v", err)
+		}
+		if got, err := os.ReadFile(extPath); err != nil || !isOwnedExtension(extPath, got) {
+			t.Fatalf("Force apply did not replace customized regular extension (err=%v)", err)
+		}
+
+		// Symlinked extension (e.g. dotfiles) is never replaced even with Force, and never removed.
+		target := filepath.Join(t.TempDir(), "dotfiles-gortex.ts")
+		if err := os.WriteFile(target, []byte(renderExtension(env)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(extPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, extPath); err == nil {
+			if _, err := a.Apply(env, agents.ApplyOpts{Force: true}); err != nil {
+				t.Fatalf("force apply on symlink: %v", err)
+			}
+			if info, err := os.Lstat(extPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("Force apply replaced symlinked extension (err=%v, info=%v)", err, info)
+			}
+			if slices.Contains(GlobalArtifacts(env.Home), extPath) {
+				t.Fatal("GlobalArtifacts must not claim symlinked extension")
+			}
+			if _, failures := a.RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+				t.Fatalf("RemoveGlobal on symlink: %v", failures)
+			}
+			if info, err := os.Lstat(extPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("RemoveGlobal removed symlinked extension (err=%v, info=%v)", err, info)
+			}
+		}
+	})
 }

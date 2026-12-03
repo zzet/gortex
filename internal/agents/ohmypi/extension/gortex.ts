@@ -14,7 +14,7 @@
 
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -97,12 +97,22 @@ function projectMcpPath(cwd: string): string {
   return path.join(cwd, ".omp", "mcp.json");
 }
 
-function atomicWriteFile(file: string, content: string): void {
+function atomicWriteFile(file: string, content: string, defaultMode = 0o600): void {
   const dir = path.dirname(file);
   mkdirSync(dir, { recursive: true });
+  let targetMode = defaultMode;
+  try {
+    const mode = statSync(file).mode & 0o777;
+    if (mode > 0) targetMode = mode;
+  } catch {
+    // Missing file: use defaultMode (0o600 for private user config).
+  }
   const tmp = path.join(dir, `.${path.basename(file)}.${randomUUID()}.tmp`);
   try {
-    writeFileSync(tmp, content, "utf8");
+    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      chmodSync(tmp, targetMode);
+    }
     renameSync(tmp, file);
   } catch (err) {
     try {

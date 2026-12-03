@@ -2,6 +2,7 @@ package ohmypi
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	_ "embed"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/agents/internalutil"
 	"github.com/zzet/gortex/internal/agents/skillpack"
 )
 
@@ -39,8 +41,10 @@ const ExtensionFileName = "gortex.ts"
 // hookAgentFlag is the `--agent=<flag>` passed to `gortex hook`.
 const hookAgentFlag = Name
 
-// ExtensionMarker identifies a Gortex-authored OMP extension so Inspect,
-// OwnedFiles, and RemoveGlobal never touch a user-written extension.
+// ExtensionMarker identifies a wired Gortex OMP bridge for Inspect (doctor).
+// Replacement (applyExtension) and removal (collectOwnedGlobalFiles /
+// RemoveGlobal) prove ownership via isOwnedExtension (shipped template or
+// generated-files manifest) rather than this marker alone.
 const ExtensionMarker = `"--agent=` + hookAgentFlag + `"`
 
 const legacyExtensionMarker = `"--agent=omp"`
@@ -48,6 +52,29 @@ const legacyExtensionMarker = `"--agent=omp"`
 func hasExtensionMarker(data []byte) bool {
 	s := string(data)
 	return strings.Contains(s, ExtensionMarker) || strings.Contains(s, legacyExtensionMarker)
+}
+
+// generatedManifestPath resolves the agents-applied.json manifest path;
+// overridden in tests for hermeticity.
+var generatedManifestPath = agents.GeneratedManifestPath
+
+// isOwnedExtension reports whether data at path is an unmodified Gortex-shipped
+// extension — either matching a known shipped template (with valid GORTEX_BIN
+// and HOOK_ARGV bindings) or matching the sha256 recorded in the generated-files
+// manifest. Custom user extensions (even those quoting "--agent=oh-my-pi") and
+// user-edited generated extensions return false.
+func isOwnedExtension(path string, data []byte) bool {
+	if p, ok := parseInstalledExtension(data); ok && shippedExtensionTemplates[p.template] {
+		return true
+	}
+	if path != "" {
+		if m, err := agents.LoadGeneratedManifest(generatedManifestPath()); err == nil && m != nil {
+			if want, ok := m.Files[path]; ok && want != "" && want == agents.GeneratedHash(data) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ExtensionPath resolves the install location of Gortex's OMP extension so
@@ -132,11 +159,34 @@ func applyExtension(env agents.Env, opts agents.ApplyOpts) ([]agents.FileAction,
 	if path == "" {
 		return nil, nil
 	}
-	action, err := agents.WriteOwnedFile(env.Stderr, path, renderExtension(env), opts)
+	info, statErr := os.Lstat(path)
+	if errors.Is(statErr, os.ErrNotExist) {
+		action, err := agents.WriteOwnedFile(env.Stderr, path, renderExtension(env), opts)
+		if err != nil {
+			return nil, err
+		}
+		return []agents.FileAction{action}, nil
+	}
+	if statErr != nil {
+		return nil, statErr
+	}
+	if !info.Mode().IsRegular() {
+		internalutil.Warnf(env.Stderr, "keeping %s: symlink or non-regular file", path)
+		return []agents.FileAction{{Path: path, Action: agents.ActionSkip, Reason: "customized"}}, nil
+	}
+	existing, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return []agents.FileAction{action}, nil
+	if isOwnedExtension(path, existing) || opts.Force {
+		action, err := agents.WriteOwnedFile(env.Stderr, path, renderExtension(env), opts)
+		if err != nil {
+			return nil, err
+		}
+		return []agents.FileAction{action}, nil
+	}
+	internalutil.Warnf(env.Stderr, "keeping %s: modified or not a Gortex-shipped extension (pass --force to overwrite)", path)
+	return []agents.FileAction{{Path: path, Action: agents.ActionSkip, Reason: "customized"}}, nil
 }
 
 func planExtension(env agents.Env) []agents.FileAction {
@@ -287,6 +337,7 @@ func (a *Adapter) OwnedFiles(env agents.Env) []agents.OwnedFile {
 				env.HookMode = string(installed.mode)
 				return renderExtension(env), shippedExtensionTemplates[installed.template]
 			},
+			Note: keptArtifactNote,
 		},
 		ruleOwnedFile(env),
 	}

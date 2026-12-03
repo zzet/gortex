@@ -230,7 +230,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	}
 	internalutil.Logf(env.Stderr, "[gortex install] setting up Oh My Pi integration...")
 
-	mcpAction, err := agents.MergeJSON(env.Stderr, GlobalMCPPath(env.Home), upsertMCPServer(opts), opts)
+	mcpAction, err := agents.MergePrivateJSON(env.Stderr, GlobalMCPPath(env.Home), upsertMCPServer(opts), opts)
 	if err != nil {
 		return fmt.Errorf("oh-my-pi global mcp: %w", err)
 	}

@@ -28,8 +28,10 @@ func collectOwnedGlobalFiles(home string) []ownedGlobalFile {
 	var out []ownedGlobalFile
 
 	if p := ExtensionPath(home); p != "" {
-		if data, err := os.ReadFile(p); err == nil && hasExtensionMarker(data) {
-			out = append(out, ownedGlobalFile{path: p, label: "extension"})
+		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() {
+			if data, err := os.ReadFile(p); err == nil && isOwnedExtension(p, data) {
+				out = append(out, ownedGlobalFile{path: p, label: "extension"})
+			}
 		}
 	}
 	if p := SidecarPath(home); p != "" {
@@ -108,7 +110,7 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 
 	if mcpPath := GlobalMCPPath(env.Home); mcpPath != "" {
 		if _, err := os.Stat(mcpPath); err == nil {
-			action, err := agents.MergeJSON(env.Stderr, mcpPath, func(root map[string]any, _ bool) (bool, error) {
+			action, err := agents.MergePrivateJSON(env.Stderr, mcpPath, func(root map[string]any, _ bool) (bool, error) {
 				return agents.RemoveMCPServer(root, "gortex"), nil
 			}, opts)
 			if err != nil {
