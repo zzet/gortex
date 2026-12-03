@@ -1642,6 +1642,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 
 	carriedNodes := corpus.AllNodes()
 	carried := newBuilderPathPayload(carriedNodes, corpus.AllEdges(), candidates)
+	carried.survivors = builderChangeSurvivors(carriedNodes, changedPaths)
 	// File eviction preserves canonical contracts when another owner survives,
 	// including their original FilePath. Context withdrawal requires the whole
 	// path's payload to disappear. Until the corpus offers a separate exact
@@ -2005,6 +2006,10 @@ type builderPathPayload struct {
 	// does not reach, so such a path keeps its claim.
 	contentBody map[string]struct{}
 	edges       []*graph.Edge
+	// survivors are the identities the generation still holds in a changed
+	// path. A provider edge below that reaches one of them is still about a
+	// symbol this tree has; see builderSemanticEdgeBelow.
+	survivors map[string]struct{}
 }
 
 func newBuilderPathPayload(
@@ -2162,7 +2167,7 @@ func (p *builderPathPayload) semanticCarryOver(
 	carriedEdges := p.edgesByPath[graphPath]
 	taken := make([]bool, len(carriedEdges))
 	for _, below := range p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges) {
-		if !builderSemanticEdgeBelow(below, changed) {
+		if !builderSemanticEdgeBelow(below, changed, p.survivors) {
 			continue
 		}
 		found := false
@@ -2174,7 +2179,7 @@ func (p *builderPathPayload) semanticCarryOver(
 				taken[i], found = true, true
 				break
 			}
-			if builderEdgeEquivalentBelow(edge, below, changed) {
+			if builderEdgeEquivalentBelow(edge, below, changed, p.survivors) {
 				taken[i], found = true, true
 				replaced = append(replaced, edge)
 				added = append(added, below)
@@ -2257,7 +2262,7 @@ func (p *builderPathPayload) matchesBase(
 	for _, edge := range leftover {
 		found := false
 		for i, candidate := range baseAtPath {
-			if matched[i] || !builderEdgeEquivalentBelow(edge, candidate, changed) {
+			if matched[i] || !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
 				continue
 			}
 			matched[i], found = true, true
@@ -2287,7 +2292,7 @@ func (p *builderPathPayload) matchesBase(
 	// be edges a semantic provider added there, which a re-derivation cannot
 	// produce, and none of them may reach into the change.
 	for i, candidate := range baseAtPath {
-		if !matched[i] && !builderSemanticEdgeBelow(candidate, changed) {
+		if !matched[i] && !builderSemanticEdgeBelow(candidate, changed, p.survivors) {
 			return false
 		}
 	}
@@ -2614,17 +2619,22 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 // the more accurate statement of the same unchanged bytes, so a context file
 // whose only disagreement with below is theirs is served from below.
 //
-// An edge whose source or target lies in a changed or deleted path is not
-// excused: what the provider said about it describes the layer below, not
-// this generation's tree.
-func builderSemanticEdgeBelow(base *graph.Edge, changed map[string]struct{}) bool {
+// An edge whose source or target lies in a changed or deleted path is excused
+// only while that identity survives the change (survivors): a call from an
+// unchanged file to a method the change edited but kept is the same call. An
+// identity the change removed or renamed is not excused, because what the
+// provider said about it describes the layer below, not this generation's
+// tree. A changed signature that makes the compiler bind the call elsewhere —
+// a new overload — is not detected; that edge stays the base's until the
+// change is indexed as a base.
+func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]struct{}) bool {
 	if base == nil || base.Meta == nil {
 		return false
 	}
 	if source, _ := base.Meta["semantic_source"].(string); source == "" {
 		return false
 	}
-	return !builderIDInChangedPath(base.From, changed) && !builderIDInChangedPath(base.To, changed)
+	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors)
 }
 
 // builderEdgeEquivalentBelow reports whether a carried edge is the AST-tier
@@ -2632,8 +2642,8 @@ func builderSemanticEdgeBelow(base *graph.Edge, changed map[string]struct{}) boo
 // same relation at the same place, differing only in what confirmation
 // rewrites — origin, confidence, its label, the tier, and the provenance keys
 // confirmation adds to the metadata (semantic_source, confirmed_from_origin).
-func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed map[string]struct{}) bool {
-	if carried == nil || !builderSemanticEdgeBelow(base, changed) {
+func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors map[string]struct{}) bool {
+	if carried == nil || !builderSemanticEdgeBelow(base, changed, survivors) {
 		return false
 	}
 	left, right := *carried, *base
@@ -2661,9 +2671,10 @@ func builderWithoutSemanticMeta(meta map[string]any) map[string]any {
 	return out
 }
 
-// builderIDInChangedPath reports whether a node identity lives in a path of
-// the change set. An identity is spelled "<graph path>::<symbol>".
-func builderIDInChangedPath(id string, changed map[string]struct{}) bool {
+// builderIDGoneFromChange reports whether a node identity lives in a path of
+// the change set and the generation no longer holds it. An identity is spelled
+// "<graph path>::<symbol>".
+func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) bool {
 	if len(changed) == 0 {
 		return false
 	}
@@ -2671,8 +2682,26 @@ func builderIDInChangedPath(id string, changed map[string]struct{}) bool {
 	if !found {
 		return false
 	}
-	_, touched := changed[filePath]
-	return touched
+	if _, touched := changed[filePath]; !touched {
+		return false
+	}
+	_, survives := survivors[id]
+	return !survives
+}
+
+// builderChangeSurvivors collects the identities a corpus holds in the
+// changed paths.
+func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]struct{} {
+	survivors := make(map[string]struct{})
+	for _, node := range nodes {
+		if node == nil || node.ID == "" {
+			continue
+		}
+		if _, touched := changed[node.FilePath]; touched {
+			survivors[node.ID] = struct{}{}
+		}
+	}
+	return survivors
 }
 
 // writeMasks derives the generation's ownership claims from the payload it
