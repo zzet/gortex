@@ -97,11 +97,18 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	// 1. Summary — language mix + node/edge counts.
 	summary := architectureSummary(scoped, inScope, totalNodesScoped, reader)
 
-	// 2. Communities — same shape as the outline tool, capped here.
-	communitiesSection := architectureCommunities(s.getCommunities(), inScope, topCommunities)
-
-	// 3. Hotspots — load-bearing symbols, scoped + capped.
-	hotspots := architectureHotspots(s.getHotspots(), inScope, topHotspots)
+	availability := s.ensureAnalysis()
+	var communities *analysis.CommunityResult
+	var ranked []analysis.HotspotEntry
+	var discovered *analysis.ProcessResult
+	if availability.Ready {
+		communities = s.getCommunities()
+		ranked = s.getHotspots()
+		discovered = s.getProcesses()
+	}
+	// 2. Communities and 3. load-bearing symbols, scoped and capped.
+	communitiesSection := architectureCommunities(communities, inScope, topCommunities)
+	hotspots := architectureHotspots(ranked, inScope, topHotspots)
 
 	// 4. Entry points — functions with zero in-edges that have
 	// out-edges (called by no one, calls into the system). Sorted
@@ -109,7 +116,7 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	entries := architectureEntryPoints(inScope, reader, topEntryPoints)
 
 	// 5. Processes — analysis.DiscoverProcesses output, trimmed.
-	processes := architectureProcesses(s.getProcesses(), inScope, topProcesses)
+	processes := architectureProcesses(discovered, inScope, topProcesses)
 
 	// The communities, hotspots and processes sections come from the
 	// server-wide analysis caches, which are computed over the base corpus
@@ -144,7 +151,15 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	// function-leaf nodes. Computed on demand from the base graph, so it is
 	// base-scoped for the same reason the cached sections are and rides on
 	// the same annotation.
-	if hierarchy, errMsg := architectureHierarchy(s.graph, s.getCommunities(), req.GetString("resolution", "")); errMsg != "" {
+	resolution := strings.ToLower(strings.TrimSpace(req.GetString("resolution", "")))
+	if !availability.Ready {
+		fields := []string{"communities", "hotspots", "processes"}
+		if resolution == string(analysis.LevelService) {
+			fields = append(fields, "hierarchy")
+		}
+		availability.markPending(out, fields...)
+	}
+	if hierarchy, errMsg := architectureHierarchy(s.graph, communities, resolution); errMsg != "" {
 		return mcp.NewToolResultError(errMsg), nil
 	} else if hierarchy != nil {
 		out["hierarchy"] = hierarchy

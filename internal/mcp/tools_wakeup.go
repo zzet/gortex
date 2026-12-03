@@ -48,6 +48,7 @@ type WakeupOptions struct {
 	// pass). nil means BuildWakeup computes it fresh — the CLI
 	// `gortex wakeup` path.
 	PrecomputedHotspots []analysis.HotspotEntry
+	analysisNotice      string
 }
 
 // DefaultWakeupOptions returns the defaults the MCP handler uses.
@@ -122,6 +123,10 @@ func BuildWakeup(g graph.Reader, communities *analysis.CommunityResult, opts Wak
 	fileCount := stats.ByKind[string(graph.KindFile)]
 	fmt.Fprintf(&b, "**Scale.** %d indexed symbols across %d files. Primary: %s.\n\n",
 		stats.TotalNodes, fileCount, strings.Join(langSummary, ", "))
+
+	if opts.analysisNotice != "" {
+		fmt.Fprintf(&b, "**Communities and load-bearing symbols.** %s\n\n", opts.analysisNotice)
+	}
 
 	// Communities.
 	if communities != nil && len(communities.Communities) > 0 {
@@ -287,15 +292,25 @@ func (s *Server) handleGortexWakeup(ctx context.Context, req mcp.CallToolRequest
 		opts.TopEntryPoints = v
 	}
 
-	opts.PrecomputedHotspots = s.getHotspots()
-	md, est := BuildWakeup(s.readerFor(ctx), s.getCommunities(), opts)
+	availability := s.ensureAnalysis()
+	var communities *analysis.CommunityResult
+	if availability.Ready {
+		communities = s.getCommunities()
+		opts.PrecomputedHotspots = s.getHotspots()
+	} else {
+		// A non-nil empty ranking keeps BuildWakeup from recomputing without communities.
+		opts.PrecomputedHotspots = []analysis.HotspotEntry{}
+		opts.analysisNotice = availability.Message()
+	}
+	md, est := BuildWakeup(s.readerFor(ctx), communities, opts)
 
 	format := strings.ToLower(strings.TrimSpace(req.GetString("format", "markdown")))
 	if format == "markdown" || format == "" {
 		return mcp.NewToolResultText(md), nil
 	}
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
-		"markdown":   md,
-		"tokens_est": est,
-	})
+	out := map[string]any{"markdown": md, "tokens_est": est}
+	if !availability.Ready {
+		availability.markPending(out, "communities", "hotspots")
+	}
+	return s.respondJSONOrTOON(ctx, req, out)
 }

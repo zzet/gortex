@@ -105,6 +105,7 @@ func TestWakeup_HotspotsHonoredWhenPresent(t *testing.T) {
 		sessions:   newSessionMap(),
 		toolScopes: newScopeRegistry(),
 	}
+	s.RunAnalysis()
 	text, _ := callWakeupHandler(t, s, map[string]any{})
 	assert.Contains(t, text, "**Load-bearing symbols.**")
 	assert.Contains(t, text, "hub")
