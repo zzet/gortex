@@ -133,12 +133,37 @@ var extractorSaltExtLang = map[string]string{
 	".env":        "dotenv",
 }
 
+// extractorSharedExtLangs lists, for an extension more than one extractor may
+// own, the languages beyond its extractorSaltExtLang entry. The parser picks a
+// .h file's extractor from its content (C, C++ or Objective-C), but the Merkle
+// salt and the staleness check see only the path. A header therefore carries
+// every candidate's version, so a bump to any of them re-extracts headers;
+// with only "c" here, a C++ or Objective-C extractor bump never reached an
+// unchanged header.
+var extractorSharedExtLangs = map[string][]string{
+	".h": {"cpp", "objc"},
+}
+
 // ExtractorLangForFile returns the extractor-staleness language key for a
 // repo-relative path (by file extension), or "" when the extension carries no
 // extractor-version tracking. Used to tell whether a touched file belongs to a
-// language whose extractor is stale.
+// language whose extractor is stale. For an extension several extractors may
+// own, see ExtractorLangsForFile.
 func ExtractorLangForFile(rel string) string {
 	return extractorSaltExtLang[strings.ToLower(filepath.Ext(rel))]
+}
+
+// ExtractorLangsForFile returns every extractor-staleness language key whose
+// extractor may own a repo-relative path: its ExtractorLangForFile key, then
+// any language sharing the extension (extractorSharedExtLangs). Nil when the
+// extension carries no extractor-version tracking.
+func ExtractorLangsForFile(rel string) []string {
+	ext := strings.ToLower(filepath.Ext(rel))
+	lang := extractorSaltExtLang[ext]
+	if lang == "" {
+		return nil
+	}
+	return append([]string{lang}, extractorSharedExtLangs[ext]...)
 }
 
 // extractorVersionForLang returns the registered extractor version for a
@@ -152,19 +177,21 @@ func extractorVersionForLang(lang string) int {
 
 // merkleSaltFor returns the Merkle leaf salt for a repo-relative path. Every
 // mapped source language carries the global post-extraction policy epoch; a
-// bumped language additionally carries its extractor version. An unmapped
-// extension remains content-only and therefore has no salt.
+// bumped language additionally carries its extractor version, and a file
+// several extractors may own carries each bumped one's. An unmapped extension
+// remains content-only and therefore has no salt.
 func merkleSaltFor(rel string) string {
-	lang := extractorSaltExtLang[strings.ToLower(filepath.Ext(rel))]
-	if lang == "" {
+	langs := ExtractorLangsForFile(rel)
+	if len(langs) == 0 {
 		return ""
 	}
-	policySalt := postExtractionPolicySnapshotKey + "@" + strconv.Itoa(postExtractionPolicyVersion)
-	v := extractorVersionForLang(lang)
-	if v <= 1 {
-		return policySalt
+	salt := postExtractionPolicySnapshotKey + "@" + strconv.Itoa(postExtractionPolicyVersion)
+	for _, lang := range langs {
+		if v := extractorVersionForLang(lang); v > 1 {
+			salt += "|" + lang + "@" + strconv.Itoa(v)
+		}
 	}
-	return policySalt + "|" + lang + "@" + strconv.Itoa(v)
+	return salt
 }
 
 // ExtractorVersionStaleLangs reports which languages' extractors have been
@@ -277,13 +304,17 @@ func (idx *Indexer) extractorVersionStaleLangSet() map[string]struct{} {
 	return set
 }
 
-// extractorLangStale reports whether rel belongs to a language in set.
+// extractorLangStale reports whether rel may belong to a language in set.
 func extractorLangStale(set map[string]struct{}, rel string) bool {
 	if len(set) == 0 {
 		return false
 	}
-	_, ok := set[ExtractorLangForFile(rel)]
-	return ok
+	for _, lang := range ExtractorLangsForFile(rel) {
+		if _, ok := set[lang]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // extractorVersionsSnapshot returns the current per-language extractor versions
