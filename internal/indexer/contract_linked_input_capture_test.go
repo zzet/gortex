@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 func TestContractLinkedInputCaptureReopensCurrentCheckoutAncestry(t *testing.T) {
@@ -44,6 +45,107 @@ func TestContractLinkedInputCaptureReopensCurrentCheckoutAncestry(t *testing.T) 
 	require.True(t, found, "the fresh source uses the newly routed dirty generation")
 	source.Release()
 	require.Equal(t, before, f.options.Materializer.Leases.Held())
+}
+
+func TestContractLinkedInputCaptureRejectsWithdrawnDirtyRoute(t *testing.T) {
+	ctx := t.Context()
+	f := newRouteConstantFixture(t)
+	files := map[string]string{
+		"routes.go": jobRoutes,
+		"consts.go": "package fixture\nconst RoutePath = \"/linked\"\n",
+		"helper.go": jobHelper,
+	}
+	w := newContractLinkedWorktree(t, f, files, "consts.go")
+	view := w.view(t)
+	writeFile(t, filepath.Join(w.root, "consts.go"), "package fixture\nconst RoutePath = \"/moved\"\n")
+	dirty := w.build(t, DirtyLayerGenerationKind, w.commit, view, "consts.go")
+	view.Close()
+	w.route(t, w.commit, dirty)
+
+	catalog := f.store.Catalog()
+	readRoute := func() store_sqlite.CheckoutRoute {
+		t.Helper()
+		route, found, err := catalog.GetCheckoutRoute(ctx, contractLinkedCheckout)
+		require.NoError(t, err)
+		require.True(t, found)
+		return route
+	}
+	ready := readRoute()
+	require.True(t, graphview.RouteReady(ready))
+	require.Equal(t, w.commit, ready.CommitGenerationID)
+	require.Equal(t, dirty, ready.DirtyGenerationID)
+
+	leases := f.options.Materializer.Leases
+	before := leases.Held()
+	require.False(t, leases.InUse(w.commit))
+	require.False(t, leases.InUse(dirty))
+	actor := NewContractActor(contractLinkedCheckout, []string{"fixture"})
+	capture := NewContractLinkedInputCapture(f.options.Materializer)
+	checkReadyCapture := func() {
+		t.Helper()
+		inputs, source, err := capture(ctx, actor, "fixture")
+		defer source.Release()
+		require.NoError(t, err)
+		require.NotNil(t, source)
+		require.True(t, contractLinkedInputsMatch(actor, "fixture", inputs))
+		dirtyWitness := false
+		for _, witness := range inputs.Witnesses {
+			if witness.GenerationID == dirty && witness.Found && witness.State.CheckoutID == contractLinkedCheckout {
+				dirtyWitness = true
+				break
+			}
+		}
+		require.True(t, dirtyWitness, "a ready capture must use the dirty generation's contract inputs")
+		require.True(t, leases.InUse(w.commit))
+		require.True(t, leases.InUse(dirty))
+		source.Release()
+		require.Equal(t, before, leases.Held())
+	}
+	checkReadyCapture()
+
+	// Reproduce clearDirtySlot's write against the real catalog. The commit
+	// still serves HEAD, while the checkout has unpublished edits on disk.
+	require.NoError(t, catalog.FlipCheckoutRouteSlot(ctx, store_sqlite.FlipCheckoutRouteSlotRequest{
+		CheckoutID:         contractLinkedCheckout,
+		Slot:               store_sqlite.RouteSlotDirty,
+		State:              store_sqlite.RoutePending,
+		ExpectedRouteEpoch: ready.RouteEpoch,
+	}))
+	pending := readRoute()
+	require.Equal(t, ready.RouteEpoch+1, pending.RouteEpoch)
+	require.Equal(t, ready.CommitGenerationID, pending.CommitGenerationID)
+	require.Zero(t, pending.DirtyGenerationID)
+	require.Equal(t, store_sqlite.RoutePending, pending.State)
+	require.False(t, graphview.RouteReady(pending))
+
+	inputs, source, err := capture(ctx, actor, "fixture")
+	source.Release()
+	require.Equal(t, before, leases.Held())
+	if graphview.CodeOf(err) != graphview.CodeViewBuilding || inputs != nil || source != nil {
+		hasCommit, hasDirty := false, false
+		if inputs != nil {
+			for _, witness := range inputs.Witnesses {
+				hasCommit = hasCommit || witness.GenerationID == w.commit
+				hasDirty = hasDirty || witness.GenerationID == dirty
+			}
+		}
+		t.Errorf("withdrawn capture must return view_building without inputs or source: err=%v input=%t source=%t commit_witness=%t dirty_witness=%t",
+			err, inputs != nil, source != nil, hasCommit, hasDirty)
+	}
+
+	require.NoError(t, catalog.FlipCheckoutRouteSlot(ctx, store_sqlite.FlipCheckoutRouteSlotRequest{
+		CheckoutID:         contractLinkedCheckout,
+		Slot:               store_sqlite.RouteSlotDirty,
+		GenerationID:       dirty,
+		State:              store_sqlite.RouteActive,
+		ExpectedRouteEpoch: pending.RouteEpoch,
+	}))
+	republished := readRoute()
+	require.True(t, graphview.RouteReady(republished))
+	require.Equal(t, pending.RouteEpoch+1, republished.RouteEpoch)
+	require.Equal(t, ready.CommitGenerationID, republished.CommitGenerationID)
+	require.Equal(t, dirty, republished.DirtyGenerationID)
+	checkReadyCapture()
 }
 
 func TestContractLinkedInputCaptureKeepsCompanionPositiveAbsence(t *testing.T) {

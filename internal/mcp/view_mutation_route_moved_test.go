@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // The route moves between an edit's view selection and its admission (a
@@ -52,4 +55,89 @@ func TestEditAdmissionToleratesARouteMovedAfterSelection(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(data), "func AdmittedAfterAMove() {}")
 	fixture.awaitMutation(t, cwd, written)
+}
+
+func TestEditFileWaitsAfterReadyRouteWithdrawn(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "full")
+	fixture := newRealCheckoutMutationFixture(t)
+	require.NotNil(t, fixture.srv.MCPServer().GetTool("edit_file"))
+	catalog := fixture.store.Catalog()
+	route := func(ctx context.Context) store_sqlite.CheckoutRoute {
+		row, found, err := catalog.GetCheckoutRoute(ctx, fixture.checkoutID)
+		require.NoError(t, err)
+		require.True(t, found)
+		return row
+	}
+	read := func(path string) []byte {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		return data
+	}
+	primaryFile := filepath.Join(fixture.primary, "edit.go")
+	linkedFile := filepath.Join(fixture.worktree, "edit.go")
+	primaryBefore, linkedBefore := read(primaryFile), read(linkedFile)
+	before := route(t.Context())
+	require.True(t, graphview.RouteReady(before))
+
+	withdrawn := false
+	fixture.srv.viewRouteGatePassed = func(ctx context.Context, checkoutID string) {
+		if withdrawn {
+			return
+		}
+		require.Equal(t, fixture.checkoutID, checkoutID)
+		require.Equal(t, before, route(ctx))
+		require.NoError(t, catalog.FlipCheckoutRouteSlot(ctx, store_sqlite.FlipCheckoutRouteSlotRequest{
+			CheckoutID:         checkoutID,
+			Slot:               store_sqlite.RouteSlotDirty,
+			ExpectedRouteEpoch: before.RouteEpoch,
+			State:              store_sqlite.RoutePending,
+		}))
+		withdrawn = true
+	}
+
+	var republished store_sqlite.CheckoutRoute
+	waits := 0
+	fixture.srv.mutationRouteWaitEntered = func(ctx context.Context) {
+		waits++
+		require.Equal(t, 1, waits)
+		require.True(t, withdrawn)
+		pending := route(ctx)
+		require.Equal(t, before.RouteEpoch+1, pending.RouteEpoch)
+		require.Equal(t, store_sqlite.RoutePending, pending.State)
+		require.Equal(t, before.CommitGenerationID, pending.CommitGenerationID)
+		require.Zero(t, pending.DirtyGenerationID)
+		require.Equal(t, linkedBefore, read(linkedFile), "the edit changed disk before its route was ready")
+		require.Equal(t, primaryBefore, read(primaryFile))
+
+		require.NoError(t, catalog.FlipCheckoutRouteSlot(ctx, store_sqlite.FlipCheckoutRouteSlotRequest{
+			CheckoutID:         fixture.checkoutID,
+			Slot:               store_sqlite.RouteSlotDirty,
+			GenerationID:       before.DirtyGenerationID,
+			ExpectedRouteEpoch: pending.RouteEpoch,
+			State:              store_sqlite.RouteActive,
+		}))
+		republished = route(ctx)
+		require.True(t, graphview.RouteReady(republished))
+		require.Equal(t, pending.RouteEpoch+1, republished.RouteEpoch)
+		require.Equal(t, before.CommitGenerationID, republished.CommitGenerationID)
+		require.Equal(t, before.DirtyGenerationID, republished.DirtyGenerationID)
+	}
+
+	session := guardE2ESession(t, fixture.srv, "edit-file-withdrawn-route")
+	ctx, cancel := context.WithTimeout(WithSessionCWD(session, fixture.worktree), 30*time.Second)
+	defer cancel()
+	written := guardE2ECall(t, fixture.srv, ctx, 2, "edit_file", map[string]any{
+		"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func EditedAfterRepublish() {}",
+	})
+	fixture.srv.viewRouteGatePassed = nil
+	fixture.srv.mutationRouteWaitEntered = nil
+	require.Equal(t, 1, waits, "registered edit did not wait for the withdrawn route")
+	require.False(t, written.IsError, viewResultText(t, written))
+	fixture.awaitMutation(t, fixture.worktree, written)
+	after := route(t.Context())
+	require.True(t, graphview.RouteReady(after))
+	require.Greater(t, after.RouteEpoch, republished.RouteEpoch)
+	require.NotEqual(t, republished.DirtyGenerationID, after.DirtyGenerationID)
+	require.Contains(t, string(read(linkedFile)), "func EditedAfterRepublish() {}")
+	require.Equal(t, primaryBefore, read(primaryFile))
 }
