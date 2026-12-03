@@ -2,7 +2,10 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
 )
 
 func (s *Server) registerAnalysisTools() {
@@ -329,6 +333,50 @@ func detectEmptySymbolSummary(changedFiles int) string {
 	return fmt.Sprintf("%d changed file(s), none mapping to indexed symbols — see changed_files and file_changes", changedFiles)
 }
 
+// detectChangesGitError reports a failed `git diff`. A root outside every git
+// work tree can still be tracked and edited, but Git answers it with usage
+// text (exit 129) or "not a git repository", which reads like a bad argument.
+// Name the missing capability and where an edit's outcome can be read instead.
+// Any other failure — Git exiting inside a work tree, a rejected ref, a
+// cancelled or timed-out request — keeps its own error.
+func detectChangesGitError(ctx context.Context, repoRoot string, err error) *mcp.CallToolResult {
+	var exitErr *exec.ExitError
+	if ctx.Err() != nil || !errors.As(err, &exitErr) {
+		return mcp.NewToolResultError(err.Error())
+	}
+	root, inside := gitWorkTreeOf(repoRoot)
+	if inside {
+		return mcp.NewToolResultError(err.Error())
+	}
+	return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
+		"change detection reads `git diff`, and %s is not inside a git work tree. "+
+			"To confirm an edit landed, look up the mutation_receipt from its response with "+
+			"change(operation:\"receipt\", receipt:\"<mutation_receipt>\")",
+		root)).Error())
+}
+
+// gitWorkTreeOf returns dir as an absolute path and whether it or one of its
+// ancestors is a git work-tree root, linked worktrees and submodules included.
+// A .git marker that is not a valid git dir does not count, matching
+// indexer.IsGitWorkTreeRoot. A path that cannot be made absolute is assumed
+// to be inside a work tree, so its Git error is kept.
+func gitWorkTreeOf(dir string) (string, bool) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir, true
+	}
+	for cur := abs; ; {
+		if indexer.IsGitWorkTreeRoot(cur) {
+			return abs, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, false
+		}
+		cur = parent
+	}
+}
+
 func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
@@ -374,7 +422,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		// delays nor labels this answer.
 		files, err := analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return detectChangesGitError(ctx, repoRoot, err), nil
 		}
 		keys = make([]string, len(files.ChangedFiles))
 		for i, file := range files.ChangedFiles {
@@ -425,6 +473,9 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	var err error
 	if diff == nil {
 		diff, err = analysis.MapGitDiffContext(ctx, reader, repoRoot, repoPrefix, scope, baseRef)
+		if err != nil {
+			return detectChangesGitError(ctx, repoRoot, err), nil
+		}
 	} else {
 		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
 	}
