@@ -227,3 +227,42 @@ func TestGenerationInvalidationStoreClosedAndUnregister(t *testing.T) {
 	require.NoError(t, store2.Close())
 	require.Zero(t, afterUnreg, "unregistered observer still received StoreClosed")
 }
+
+// Closed turns true for the owner and every handle sharing its core once the
+// owner's Close begins, and is already true when an observer receives
+// GenerationInvalidationStoreClosed; closing a borrowed handle changes
+// nothing.
+func TestGenerationInvalidationStoreClosedAfterClosedIsSet(t *testing.T) {
+	store := openCatalogStore(t)
+	core := store.CoreIdentity()
+	require.NotNil(t, core)
+	borrowed := store.AtGeneration(1)
+	require.False(t, store.Closed())
+	require.False(t, borrowed.Closed())
+
+	var mu sync.Mutex
+	var closedAtEvent []bool
+	unreg := RegisterGenerationInvalidationObserver(func(ev GenerationInvalidation) {
+		if ev.StoreCore != core || ev.Kind != GenerationInvalidationStoreClosed {
+			return
+		}
+		mu.Lock()
+		closedAtEvent = append(closedAtEvent, store.Closed(), borrowed.Closed())
+		mu.Unlock()
+	})
+	t.Cleanup(unreg)
+
+	require.NoError(t, borrowed.Close())
+	require.False(t, store.Closed(), "closing a borrowed handle closed the store")
+	require.False(t, borrowed.Closed(), "closing a borrowed handle closed the store")
+
+	require.NoError(t, store.Close())
+	require.True(t, store.Closed())
+	require.True(t, borrowed.Closed())
+	mu.Lock()
+	require.Equal(t, []bool{true, true}, closedAtEvent, "StoreClosed was emitted before Closed turned true")
+	mu.Unlock()
+
+	var coreless *Store
+	require.False(t, coreless.Closed())
+}

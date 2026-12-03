@@ -253,15 +253,25 @@ var editDeltaChainLayers struct {
 }
 
 // editDeltaChainLayerRowsFor returns store's keeper, creating it on first use.
-// Returns nil when edit-delta caching is disabled.
+// Returns nil when edit-delta caching is disabled or store has closed.
+//
+// A store that reports Closed sets it before emitting
+// GenerationInvalidationStoreClosed, whose observer drops and closes the
+// keeper under editDeltaChainLayers. Checking Closed under the same lock means
+// a lookup either publishes before the observer runs (which then closes the
+// keeper) or sees the store closed: none publishes a keeper for a closed store.
 func editDeltaChainLayerRowsFor(store any) *graph.ChainLayerRows {
 	if editDeltaBudget.Limit() <= 0 {
 		return nil
 	}
+	withClosed, _ := store.(interface{ Closed() bool })
 	storeKey := editDeltaStoreIdentity(store)
 	editDeltaChainLayers.Lock()
 	defer editDeltaChainLayers.Unlock()
 	if editDeltaBudget.Limit() <= 0 {
+		return nil
+	}
+	if withClosed != nil && withClosed.Closed() {
 		return nil
 	}
 	if editDeltaChainLayers.byStore == nil {
@@ -275,6 +285,11 @@ func editDeltaChainLayerRowsFor(store any) *graph.ChainLayerRows {
 		// lock-free epoch read.
 		if withEpochs, ok := store.(interface{ GenerationCorrectionEpoch(int64) uint64 }); ok {
 			keeper.SetEpochCheck(withEpochs.GenerationCorrectionEpoch)
+		}
+		// A load admitted after the store began closing, before its
+		// StoreClosed observer closed the keeper, is refused here.
+		if withClosed != nil {
+			keeper.SetLiveCheck(func() bool { return !withClosed.Closed() })
 		}
 		editDeltaChainLayers.byStore[storeKey] = keeper
 	}

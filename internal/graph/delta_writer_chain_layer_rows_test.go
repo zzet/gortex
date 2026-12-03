@@ -587,3 +587,56 @@ func TestChainLayerRowsDeltaWriterFallbackOnInFlightInvalidation(t *testing.T) {
 		t.Fatal("the superseded chain layer was kept")
 	}
 }
+
+// The liveness check refuses a load in flight and a kept hit once the owner
+// stops being live, admits again while it is live, and is removed by
+// SetLiveCheck(nil) and by Close.
+func TestChainLayerRowsLiveCheckRejectsAfterOwnerCloses(t *testing.T) {
+	var live atomic.Bool
+	live.Store(true)
+	keeper := NewChainLayerRows(0, 0)
+	keeper.SetLiveCheck(live.Load)
+
+	if _, ok := keeper.get(chainLayerKey{8, 0}, chainRowsTestLayer(1)); !ok || !keeper.Holds(8, 0) {
+		t.Fatal("fixture precondition: a live keeper did not admit")
+	}
+	blocking := newBlockingChainLayer(7, 2)
+	done := startParkedGet(t, keeper, chainLayerKey{7, 0}, blocking)
+	if got := inflightLoads(keeper); got != 1 {
+		t.Fatalf("fixture precondition: %d loads in flight, want 1", got)
+	}
+	live.Store(false)
+	close(blocking.release)
+	if r := awaitGet(t, done); r.ok || keeper.Holds(7, 0) {
+		t.Fatal("a load in flight when the owner stopped being live was admitted")
+	}
+	if rows, ok := keeper.get(chainLayerKey{8, 0}, chainRowsTestLayer(1)); ok || rows != nil {
+		t.Fatal("a kept layer was served after the owner stopped being live")
+	}
+	if _, ok := keeper.get(chainLayerKey{9, 0}, chainRowsTestLayer(1)); ok || keeper.Holds(9, 0) {
+		t.Fatal("a load started after the owner stopped being live was admitted")
+	}
+	if _, _, _, loads, declined := keeper.Counters(); loads != 1 || declined != 0 {
+		t.Fatalf("loads %d / declined %d after refused loads, want 1 / 0", loads, declined)
+	}
+
+	keeper.SetLiveCheck(nil)
+	if keeper.liveCheck.Load() != nil {
+		t.Fatal("SetLiveCheck(nil) left a check installed")
+	}
+	if _, ok := keeper.get(chainLayerKey{9, 0}, chainRowsTestLayer(1)); !ok {
+		t.Fatal("a keeper with no liveness check refused a load")
+	}
+
+	keeper.SetLiveCheck(live.Load)
+	keeper.Close()
+	if keeper.liveCheck.Load() != nil {
+		t.Fatal("Close kept the liveness check")
+	}
+	keeper.SetLiveCheck(live.Load)
+	if keeper.liveCheck.Load() != nil {
+		t.Fatal("SetLiveCheck after Close installed a check")
+	}
+	var nilKeeper *ChainLayerRows
+	nilKeeper.SetLiveCheck(live.Load)
+}

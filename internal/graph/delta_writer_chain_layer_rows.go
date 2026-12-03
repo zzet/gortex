@@ -29,8 +29,9 @@ import (
 // admitted. The keeper also remembers, per generation, the epoch floor
 // ForgetBeforeEpoch set and the generations Retire ended (both bounded), so a
 // delta that snapshotted its epochs before the invalidation cannot put the
-// old rows back after it, and an optional live epoch check (SetEpochCheck)
-// closes the window before the invalidation is delivered at all.
+// old rows back after it. Optional live checks of the epoch (SetEpochCheck)
+// and of the owner's liveness (SetLiveCheck) close the window before the
+// invalidation is delivered at all.
 
 // ChainLayerRowsDefaultEntries and ChainLayerRowsDefaultRows bound a
 // ChainLayerRows: the layers kept, and the node and edge rows they hold
@@ -81,6 +82,7 @@ type ChainLayerRows struct {
 	retiredOrder  []int64 // generations in retired, oldest first
 	inflight      map[*chainLayerLoad]struct{}
 	epochCheck    atomic.Pointer[func(int64) uint64]
+	liveCheck     atomic.Pointer[func() bool]
 }
 
 // NewChainLayerRows returns an empty keeper bounded to maxEntries layers and
@@ -120,6 +122,27 @@ func (c *ChainLayerRows) SetEpochCheck(fn func(generation int64) uint64) {
 	c.epochCheck.Store(&fn)
 }
 
+// SetLiveCheck installs the liveness of what the keeper's rows come from (its
+// store): nothing is admitted, hit or load, while fn reports false. Like the
+// epoch check, fn must not block, take locks ordered against the keeper's
+// invalidation callers, or call back into the keeper; it runs outside the
+// keeper's lock. A nil fn removes the check.
+func (c *ChainLayerRows) SetLiveCheck(fn func() bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if fn == nil {
+		c.liveCheck.Store(nil)
+		return
+	}
+	c.liveCheck.Store(&fn)
+}
+
 // Close drops every kept layer and all invalidation state, rejects every
 // load in flight, and makes the keeper admit nothing from then on. The
 // cumulative hits, loads and declined counts are kept.
@@ -143,6 +166,7 @@ func (c *ChainLayerRows) Close() {
 	}
 	c.inflight = nil
 	c.epochCheck.Store(nil)
+	c.liveCheck.Store(nil)
 }
 
 // Forget drops every kept epoch of generation and rejects the loads of it in
@@ -254,9 +278,13 @@ func (c *ChainLayerRows) canAdmitLocked(key chainLayerKey) bool {
 	return true
 }
 
-// epochStale reports whether the live epoch check puts key's epoch behind
-// its generation's current correction epoch. It runs outside c.mu.
-func (c *ChainLayerRows) epochStale(key chainLayerKey) bool {
+// stale reports whether the live checks refuse key: the owner is no longer
+// live (SetLiveCheck), or key's epoch is behind its generation's current
+// correction epoch (SetEpochCheck). It runs outside c.mu.
+func (c *ChainLayerRows) stale(key chainLayerKey) bool {
+	if live := c.liveCheck.Load(); live != nil && !(*live)() {
+		return true
+	}
 	fn := c.epochCheck.Load()
 	if fn == nil {
 		return false
@@ -358,10 +386,11 @@ func (c *ChainLayerRows) Holds(generation int64, epoch uint64) bool {
 
 // get returns the kept rows of key, loading them from l on a miss; false when
 // the layer is past the per-layer bound, when key is invalidated (Forget,
-// Retire, ForgetBeforeEpoch, Close, or the live epoch check) before or while
-// it loads, or on a nil keeper. The caller then reads the layer directly.
+// Retire, ForgetBeforeEpoch, Close, or the live epoch and liveness checks)
+// before or while it loads, or on a nil keeper. The caller then reads the
+// layer directly.
 func (c *ChainLayerRows) get(key chainLayerKey, l OverlayLayerReader) (*layerRows, bool) {
-	if c == nil || c.epochStale(key) {
+	if c == nil || c.stale(key) {
 		return nil, false
 	}
 	c.mu.Lock()
@@ -415,13 +444,13 @@ func (c *ChainLayerRows) get(key chainLayerKey, l OverlayLayerReader) (*layerRow
 		}
 	}
 	size := len(rows.nodes) + len(rows.edges)
-	staleEpoch := c.epochStale(key)
+	staleNow := c.stale(key)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.inflight, load)
 	cleaned = true
-	if load.invalidated || staleEpoch || !c.canAdmitLocked(key) {
+	if load.invalidated || staleNow || !c.canAdmitLocked(key) {
 		return nil, false
 	}
 	if size > chainLayerRowsMaxPerLayer || size > c.maxRows {

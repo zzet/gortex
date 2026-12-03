@@ -980,6 +980,72 @@ func advanceEditDeltaCorrectionEpoch(t *testing.T, s *store_sqlite.Store, gen in
 	}
 }
 
+// A store whose Close completed before its first keeper lookup gets no
+// keeper, through the owning handle or one sharing its core, and a delta over
+// its chain answers from the layer itself; a live store still gets one.
+func TestEditDeltaChainLayerRowsForClosedStore(t *testing.T) {
+	resetAllEditDeltaStackCaches()
+	t.Cleanup(resetAllEditDeltaStackCaches)
+
+	open := func(name string) *store_sqlite.Store {
+		s, err := store_sqlite.Open(filepath.Join(t.TempDir(), name+".db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	keeperRegistered := func(s *store_sqlite.Store) bool {
+		editDeltaChainLayers.Lock()
+		defer editDeltaChainLayers.Unlock()
+		_, ok := editDeltaChainLayers.byStore[s.CoreIdentity()]
+		return ok
+	}
+
+	live := open("live")
+	if editDeltaChainLayerRowsFor(live) == nil || !keeperRegistered(live) {
+		t.Fatal("fixture precondition: a live store got no keeper")
+	}
+
+	closed := open("closed")
+	gen := seedEditDeltaPublishedGen(t, closed, "graph-closed")
+	borrowed := closed.AtGeneration(gen)
+	if borrowed == nil {
+		t.Fatal("fixture precondition: no handle at the published generation")
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if keeper := editDeltaChainLayerRowsFor(closed); keeper != nil {
+		t.Fatal("the first lookup after close created a keeper for the closed store")
+	}
+	if keeper := editDeltaChainLayerRowsFor(borrowed); keeper != nil {
+		t.Fatal("a handle sharing the closed store's core got a keeper")
+	}
+	if keeperRegistered(closed) {
+		t.Fatal("a keeper was registered for the closed store")
+	}
+
+	ov := graph.NewOverlayLayer()
+	ov.AddNode("r/a.go", &graph.Node{ID: "r/a.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "r/a.go", RepoPrefix: "r"})
+	dw := graph.NewDeltaWriter(graph.NewOverlaidViewWithLayer(graph.New(), &chainGenLayer{OverlayLayer: ov, gen: gen}), nil)
+	dw.SetBaseProjectionCache(graph.NewBaseProjectionCache())
+	dw.SetChainGenerations([]int64{gen}, []uint64{0})
+	dw.SetChainLayerRows(editDeltaChainLayerRowsFor(closed))
+	found := false
+	for _, n := range dw.ChainFileNodesAt("r/a.go", nil) {
+		if n != nil && n.ID == "r/a.go::A" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("a delta over a closed store's chain did not answer from the layer")
+	}
+	if keeperRegistered(closed) {
+		t.Fatal("reading a closed store's chain registered a keeper")
+	}
+}
+
 // blockingChainGenLayer is a chain layer whose row scan parks until release
 // is closed; entered is closed when the scan starts.
 type blockingChainGenLayer struct {

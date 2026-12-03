@@ -86,6 +86,9 @@ type storeCore struct {
 	// derivedCorrectionEpochs counts finished derived-row corrections per
 	// generation (generation id → *atomic.Uint64); see derivation_stamps.go.
 	derivedCorrectionEpochs sync.Map
+	// closed is set when the owning handle's Close begins, before it emits
+	// GenerationInvalidationStoreClosed (Closed).
+	closed atomic.Bool
 	// walShrinkPending: the WAL reclaim reset a big log in place and its
 	// file still has to be shrunk in slices (wal_shrink.go).
 	walShrinkPending atomic.Bool
@@ -1897,6 +1900,18 @@ func (s *Store) CoreIdentity() any {
 	return s.storeCore
 }
 
+// Closed reports whether the owning handle's Close has begun, for this handle
+// and every handle sharing its core (AtGeneration). It turns true before Close
+// emits GenerationInvalidationStoreClosed, so a cache that checks it under the
+// lock its StoreClosed observer takes never publishes state for a closed
+// store after the observer ran. A coreless store is never closed.
+func (s *Store) Closed() bool {
+	if s.coreless() {
+		return false
+	}
+	return s.closed.Load()
+}
+
 // Close closes every prepared statement and the underlying *sql.DB. It
 // first stops the WAL-checkpoint loop and joins the actual store owners.
 // By default committed WAL frames remain for the next open; an explicit full
@@ -1909,6 +1924,11 @@ func (s *Store) CoreIdentity() any {
 func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
+	}
+	// Before GenerationInvalidationStoreClosed below: caches keyed by this
+	// core stop publishing for it (Closed).
+	if !s.coreless() {
+		s.closed.Store(true)
 	}
 	// Detached input values cannot survive this owner's teardown. Invalidate
 	// after the pools close, including values sampled while Close was joining
