@@ -85,6 +85,7 @@ type mutationReceipt struct {
 	ticket                     *indexer.MutationTicket
 	reconcileCommitSeq         uint64 // canonical fallback, never a watcher generation
 	reconcileBlob              string
+	reconcilePathKey           string
 	graphReason                string
 	checkoutScoped             bool
 	checkoutID                 string
@@ -807,7 +808,7 @@ func (s *Server) mutationReceiptsForRepos(ctx context.Context, repos ...string) 
 		// the authority for the current view.
 		receipt.mu.RLock()
 		historical := receipt.completed && ((receipt.checkoutScoped && (errors.Is(receipt.result.Err, indexer.ErrCheckoutRefreshSuperseded) || receipt.barrierRecoveredGeneration > 0)) ||
-			(receipt.reconcileCommitSeq != 0 && (receipt.graphReason == committedReconcileSuperseded || receipt.graphReason == committedReconcileOwnerChanged)))
+			(receipt.reconcileCommitSeq != 0 && settledCommittedReconcileWithoutPublication(receipt.graphReason)))
 		receipt.mu.RUnlock()
 		if historical {
 			return true

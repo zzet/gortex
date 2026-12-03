@@ -16,6 +16,35 @@ const (
 	committedReconcileOwnerChanged = "publication_owner_changed"
 )
 
+func settledCommittedReconcileWithoutPublication(reason string) bool {
+	switch reason {
+	case committedReconcileUnproved, committedReconcileSuperseded, committedReconcileOwnerChanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Only the latest active fallback for each physical path is carried into
+// canonical freshness. Terminal history lives in mutationReceipts instead.
+func (s *Server) activeCommittedReconciles(ctx context.Context) []*mutationReceipt {
+	if requestViewFromContext(ctx).readsOwnCheckout() {
+		return nil
+	}
+	if checkoutID, _ := mutationCheckoutScope(ctx); checkoutID != "" {
+		return nil
+	}
+	var active []*mutationReceipt
+	s.pendingSourceFiles.canonicalReconciles.Range(func(_, value any) bool {
+		receipt := value.(*mutationReceipt)
+		if receipt.outcome(true).Pending {
+			active = append(active, receipt)
+		}
+		return true
+	})
+	return active
+}
+
 type committedSourceReconcile struct {
 	owner  *indexer.Indexer
 	repo   string
@@ -36,8 +65,9 @@ func (s *Server) captureCommittedSourceReconcile(ctx context.Context, path strin
 // order and bind this exact receipt; all waiting happens after lease release.
 func (s *Server) admitCommittedSourceReconcile(ctx context.Context, path string, fallback committedSourceReconcile) (*mutationReceipt, error) {
 	record := fallback.commit
+	key := pathkey.MutationKey(path)
 	if !record.isPhysicalCommit() || record.owner != s || record.absPath != path ||
-		!mutationPathAdmitted(ctx, pathkey.MutationKey(path)) {
+		!mutationPathAdmitted(ctx, key) {
 		return nil, errors.New("committed reconcile requires the active source commit lease")
 	}
 	snapshot := record.snapshot()
@@ -51,7 +81,9 @@ func (s *Server) admitCommittedSourceReconcile(ctx context.Context, path string,
 	receipt := &mutationReceipt{
 		id: fmt.Sprintf("mutation-%d", mutationReceiptSequence.Add(1)), repo: fallback.repo, path: path,
 		done: make(chan struct{}), reconcileCommitSeq: snapshot.CommitSeq, reconcileBlob: snapshot.NewSHA,
+		reconcilePathKey: key,
 	}
+	s.pendingSourceFiles.canonicalReconciles.Store(key, receipt)
 	receipt.pinView(handoffRequestView(ctx, viewmetrics.HandoffFileMutation))
 	s.mutationReceipts.Store(receipt.id, receipt)
 	record.recordGraph(receipt.outcome(true))
@@ -86,6 +118,9 @@ func (s *Server) completeCommittedSourceReconcile(owner *indexer.Indexer, commit
 	receipt.graphReason = reason
 	receipt.completed = true
 	receipt.mu.Unlock()
+	if receipt.reconcilePathKey != "" {
+		s.pendingSourceFiles.canonicalReconciles.CompareAndDelete(receipt.reconcilePathKey, receipt)
+	}
 
 	s.applyPendingSourceReceipt(commit, commit.snapshot(), receipt)
 	receipt.releaseViewPin()
