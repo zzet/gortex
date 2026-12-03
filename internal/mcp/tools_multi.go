@@ -388,7 +388,7 @@ func (s *Server) handleUntrackRepository(ctx context.Context, req mcp.CallToolRe
 	// The lifecycle revokes the tracking intents, runs the plan's saga and
 	// drives every side effect from it: watcher detach, graph eviction,
 	// config persist, session invalidation, analysis rerun.
-	result, err := s.lifecycle.ApplyUntrack(ctx, preview)
+	result, err := s.lifecycle.ApplyConfirmedUntrack(ctx, preview)
 	if err != nil {
 		return untrackFailure(path, err), nil
 	}
