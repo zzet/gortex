@@ -59,9 +59,9 @@ func (s *ownedBudgetCarryStore) GetOutEdgesByNodeIDsWithMetadataContext(ctx cont
 	var rows map[string][]*graph.Edge
 	var truncated bool
 	evidence := ownedBudgetCarryResult{deadline: deadline}
-	evidence.holder = s.Store.WithFileEditingContextReader(leaseCtx, func(_ context.Context, _ graph.FileEditingContextRows) error {
+	evidence.holder = s.WithFileEditingContextReader(leaseCtx, func(_ context.Context, _ graph.FileEditingContextRows) error {
 		// Use the original build context, which does not own this lease.
-		before := s.Store.ReaderWaitMark()
+		before := s.ReaderWaitMark()
 		rows, truncated, evidence.query = s.Store.GetOutEdgesByNodeIDsWithMetadataContext(ctx, ids, limit)
 		evidence.waits = s.Store.ReaderWaitMark().PoolWaits - before.PoolWaits
 		return errOwnedBudgetRelease
