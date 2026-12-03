@@ -2535,6 +2535,17 @@ func (s *Store) AddBatch(nodes []*graph.Node, edges []*graph.Edge) {
 	}
 }
 
+// AddBatchObserved preserves AddBatch behavior and reports a committed node
+// change for the requested file only.
+func (s *Store) AddBatchObserved(nodes []*graph.Node, edges []*graph.Edge, path string) bool {
+	stats, err := s.addBatchSetOrientedContext(context.Background(), nodes, edges, path)
+	if err != nil {
+		panicOnFatal(err)
+		return false
+	}
+	return stats.targetNodeChanged
+}
+
 // AddBatchChecked is the durable, error-returning sibling of AddBatch. It
 // preserves the historical Store interface while allowing long-running index
 // builds to surface a genuine storage failure (SQLITE_FULL, I/O error, or a
@@ -2548,7 +2559,7 @@ func (s *Store) AddBatchChecked(nodes []*graph.Node, edges []*graph.Edge) error 
 // semantics while making admission and SQL observe ctx. An already committed
 // batch remains durable; deferred index sealing still completes synchronously.
 func (s *Store) AddBatchCheckedContext(ctx context.Context, nodes []*graph.Node, edges []*graph.Edge) error {
-	_, err := s.addBatchSetOrientedContext(ctx, nodes, edges)
+	_, err := s.addBatchSetOrientedContext(ctx, nodes, edges, "")
 	return wrapStorageError(err)
 }
 
