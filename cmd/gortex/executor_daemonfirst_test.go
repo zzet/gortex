@@ -35,6 +35,7 @@ type stubDaemonServer struct {
 	lastArgs         map[string]any
 	lastMCPHandshake daemon.Handshake
 	mcpResult        json.RawMessage // raw result payload echoed in the content block
+	mcpToolError     bool            // sets isError on a normal tools/call result
 	mcpError         *stubRPCError   // when set, the MCP reply is a JSON-RPC error
 	// checkoutRoots are the roots file_coverage answers for with a checkout
 	// in its view block — the registered working copies of a tracked family.
@@ -225,6 +226,7 @@ func (s *stubDaemonServer) serveMCP(conn net.Conn, reader *bufio.Reader) {
 		s.lastArgs = frame.Params.Arguments
 		mcpErr := s.mcpError
 		result := s.mcpResult
+		toolError := s.mcpToolError
 		s.mu.Unlock()
 
 		if mcpErr != nil {
@@ -251,6 +253,7 @@ func (s *stubDaemonServer) serveMCP(conn net.Conn, reader *bufio.Reader) {
 			"id":      json.RawMessage(frame.ID),
 			"result": map[string]any{
 				"content": []map[string]any{{"type": "text", "text": string(result)}},
+				"isError": toolError,
 			},
 		}
 		b, _ := json.Marshal(resp)

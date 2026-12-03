@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -269,7 +270,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	if configErr != nil {
 		logger.Warn("daemon: could not read log policy — using defaults", zap.Error(configErr))
 	}
-	refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), logger)
+	refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), logger, gc != nil && gc.Agents.AutoRefreshEnabled())
 	refreshAgentFilesOnStart(logger)
 	startupReporter := newDaemonStartupReporter(logger)
 	defer startupReporter.Stop()
@@ -2824,11 +2825,35 @@ func refreshAgentFilesOnStart(logger *zap.Logger) {
 }
 
 // A profile conflict must not prevent the daemon serving the user's task.
-func refreshInstructionProfilesOnStart(dir, binaryVersion string, logger *zap.Logger) {
+func refreshInstructionProfilesOnStart(dir, binaryVersion string, logger *zap.Logger, autoRefreshInline bool) {
 	updated, err := profiles.RegenerateIfNeeded(dir, binaryVersion)
 	if err != nil {
 		logger.Warn("daemon: could not refresh instruction profiles; custom files preserved", zap.String("directory", dir), zap.Error(err))
-	} else if updated {
+		return
+	}
+	if updated {
 		logger.Info("daemon: regenerated instruction profiles", zap.String("directory", dir), zap.String("version", binaryVersion))
+	}
+	if !autoRefreshInline {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	// Avoid creating the writer lock for a machine with no Codex surface.
+	if _, err := os.Lstat(codex.GlobalInstructionsPath(home)); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	unlock, ok := lockAgentFiles(agentRefreshManifestPath(), false)
+	if !ok {
+		return
+	}
+	defer unlock()
+	refreshed, err := codex.RefreshLegacyGlobalInstructions(home)
+	if err != nil {
+		logger.Warn("daemon: could not refresh managed Codex instructions", zap.Error(err))
+	} else if refreshed {
+		logger.Info("daemon: refreshed managed Codex instructions for new sessions")
 	}
 }

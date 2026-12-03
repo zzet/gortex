@@ -2,11 +2,23 @@ package viewmetrics_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
+
+func TestGitWaitBucketsPreserveThe50MillisecondBoundary(t *testing.T) {
+	const at = "gitcmd_wait_buckets_total{class=interactive,bucket_ms=50ms}"
+	const over = "gitcmd_wait_buckets_total{class=interactive,bucket_ms=100ms}"
+	before := viewmetrics.Read()
+	viewmetrics.ObserveGitWait(50*time.Millisecond, "interactive")
+	viewmetrics.ObserveGitWait(50*time.Millisecond+time.Nanosecond, "interactive")
+	after := viewmetrics.Read()
+	require.Equal(t, int64(1), after.Counters[at]-before.Counters[at])
+	require.Equal(t, int64(1), after.Counters[over]-before.Counters[over])
+}
 
 // The catalog is the allow-list: a series absent from it records NOTHING, and
 // a label value absent from its vocabulary collapses to "other". Both failures

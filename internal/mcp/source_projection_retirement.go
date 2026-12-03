@@ -2,11 +2,39 @@ package mcp
 
 import (
 	"context"
+	"os"
+	"weak"
 
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
 )
+
+// canonicalReadDelete records which indexer tracked a file when a read
+// observed its deletion. A stale tombstone must not keep an old indexer alive.
+type canonicalReadDelete struct {
+	owner weak.Pointer[indexer.Indexer]
+	root  os.FileInfo
+}
+
+func rememberCanonicalReadDelete(ctx context.Context, root string, idx *indexer.Indexer, tracked bool, entry, previous *projectionEntry) *canonicalReadDelete {
+	view := requestViewFromContext(ctx)
+	if view.routed() || view.readsOwnCheckout() || pathguard.ResolveRoot(root) != pathguard.ResolveRoot(idx.RootPath()) {
+		return nil
+	}
+	if previous != nil && previous.graphPath == entry.graphPath && previous.repoPrefix == entry.repoPrefix &&
+		previous.readDelete != nil && previous.readDelete.owner.Value() == idx {
+		return previous.readDelete
+	}
+	if !tracked {
+		return nil
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil
+	}
+	return &canonicalReadDelete{owner: weak.Make(idx), root: info}
+}
 
 // This work belongs only to the daemon's canonical backend, whose lifetime is
 // independent of a request/view pin. Checkout tickets never use this fallback:
@@ -47,12 +75,11 @@ func (work *sourceProjectionRetirement) run() {
 // Without this every later read of the file serves it and reports pending
 // relations until the file changes again. The read retires the projection
 // before retaining it, so this read is never refused for it; while any
-// generation for the file is admitted, reads keep serving the projection, and
-// a read-built projection stays until the catch-up its read admitted has
-// completed. Like read-built admission, it applies only to a file read through
-// the owning indexer's own root: equal bytes in another checkout are not
-// evidence about the canonical backend.
-func (s *Server) retireCaughtUpProjection(ctx context.Context, root string, idx *indexer.Indexer, entry *projectionEntry) bool {
+// generation for the file is admitted, reads keep serving the projection. A
+// read-built projection waits for its own catch-up unless the canonical index
+// independently published the deletion. Like read-built admission, this only
+// applies to reads through the owning indexer's root.
+func (s *Server) retireCaughtUpProjection(proofCtx, ctx context.Context, root string, idx *indexer.Indexer, entry *projectionEntry) bool {
 	if view := requestViewFromContext(ctx); view.routed() || view.readsOwnCheckout() {
 		return false // a selected checkout retires through its own reader
 	}
@@ -66,5 +93,50 @@ func (s *Server) retireCaughtUpProjection(ctx context.Context, root string, idx 
 		return false
 	}
 	backend, ok := s.graph.(projectionStore)
-	return ok && pendingFileProjections.retireCaughtUp(backend, entry)
+	if !ok {
+		return false
+	}
+	var proveReadDelete func() bool
+	if entry.tombstone && entry.readDelete != nil && entry.readDelete.owner.Value() == idx {
+		proveReadDelete = func() bool {
+			owner, rel := s.indexerForRel(entry.graphPath)
+			if owner != idx || idx.IsTracked(rel) || !s.readDeleteWatcherIdle(entry) {
+				return false
+			}
+			store, ok := backend.(interface {
+				FilePayloadAbsentContext(context.Context, string, string) (bool, error)
+			})
+			if !ok {
+				return false
+			}
+			absent, err := store.FilePayloadAbsentContext(proofCtx, entry.repoPrefix, entry.graphPath)
+			if err != nil || !absent {
+				return false
+			}
+			owner, rel = s.indexerForRel(entry.graphPath)
+			info, err := os.Stat(root)
+			return err == nil && os.SameFile(entry.readDelete.root, info) && owner == idx && !idx.IsTracked(rel) &&
+				s.readDeleteWatcherIdle(entry) && liveProjectionForAcknowledgement(entry) && proofCtx.Err() == nil
+		}
+	}
+	return pendingFileProjections.retireCaughtUp(backend, entry, proveReadDelete)
+}
+
+// A delegated watcher can return a zero tier for a repository it does not
+// watch. Require its affirmative authority across the tier sample.
+func (s *Server) readDeleteWatcherIdle(entry *projectionEntry) bool {
+	watcher := s.currentWatcher()
+	tiers, ok := watcher.(interface {
+		TierState(string) indexer.MutationTierState
+	})
+	if !ok {
+		return false
+	}
+	if authority, ok := watcher.(interface{ TierAuthority(string) bool }); ok {
+		return authority.TierAuthority(entry.repoPrefix) &&
+			tiers.TierState(entry.absPath).Generation == 0 &&
+			authority.TierAuthority(entry.repoPrefix)
+	}
+	// The direct watcher has no prefix delegation.
+	return s.multiIndexer == nil && tiers.TierState(entry.absPath).Generation == 0
 }

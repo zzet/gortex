@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,9 +36,16 @@ func TestPRSmokeUploadContainsEvidenceWithoutOwnedState(t *testing.T) {
 			t.Fatal("failed attempts must retain evidence")
 		}
 		paths := strings.Split(strings.TrimSpace(step.With["path"]), "\n")
-		for _, path := range paths {
-			if strings.TrimSuffix(strings.TrimSpace(path), "/") == "${{ runner.temp }}/perf-smoke-evidence" {
+		for i, path := range paths {
+			paths[i] = strings.TrimSpace(path)
+			if strings.TrimSuffix(paths[i], "/") == "${{ runner.temp }}/perf-smoke-evidence" {
 				t.Error("recursive evidence-root upload includes failed owned HOME/module caches, clones and stores")
+			}
+		}
+		for _, phase := range []string{"start", "finish"} {
+			path := "${{ runner.temp }}/perf-smoke-evidence/microbench/internal-query-*/query-setup." + phase + ".json"
+			if !slices.Contains(paths, path) {
+				t.Errorf("artifact evidence allowlist omits exact query setup path %s", path)
 			}
 		}
 		for _, required := range []string{

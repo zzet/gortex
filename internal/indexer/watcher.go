@@ -101,6 +101,10 @@ type MutationResult struct {
 	// pre-edit shape, and before this field nothing outside the daemon's own
 	// logs could tell that apart from a complete pass.
 	DerivedFanout DerivedFanoutCompleteness
+
+	// CoalescedByOwnedPublication means a later same-path point publication
+	// completed under its own ticket, covering this earlier waiter.
+	CoalescedByOwnedPublication bool
 }
 
 // DerivedFanoutCompleteness carries one mutation's bounded-derived-pass
@@ -2538,6 +2542,9 @@ func (w *Watcher) completeMutationWaitersObserved(
 	default:
 		diagnostic.kind = "no_completions"
 	}
+	// A clean ticket may also cover an identity no-op. Require a completed
+	// point change by the exact selected attempt.
+	ownedPublication := accepted != nil && !publication.independent && publication.publishedChange && cleanGen == appliedGeneration
 	w.mu.Unlock()
 	if accepted != nil {
 		accepted.Absorb(publication.stamps)
@@ -2551,11 +2558,12 @@ func (w *Watcher) completeMutationWaitersObserved(
 
 	for _, completion := range completions {
 		completion.done <- MutationResult{
-			RequestedGeneration: completion.requested,
-			AppliedGeneration:   appliedGeneration,
-			Reindexed:           err == nil,
-			Err:                 err,
-			DerivedFanout:       fanout,
+			RequestedGeneration:         completion.requested,
+			AppliedGeneration:           appliedGeneration,
+			Reindexed:                   err == nil,
+			Err:                         err,
+			DerivedFanout:               fanout,
+			CoalescedByOwnedPublication: ownedPublication && completion.requested < appliedGeneration,
 		}
 		close(completion.done)
 	}
@@ -3188,7 +3196,7 @@ func (w *Watcher) patchGraphPointAttempt(
 		if idx == nil {
 			return errWatcherIndexerMissing
 		}
-		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation)
+		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation, publication)
 	})
 	cancelLane()
 	// User callbacks are deliberately outside the repository lane. Their
@@ -3226,7 +3234,7 @@ func pointMutationClassification(
 // reindexPointPathRaw runs after the caller has acquired the repository lane.
 // MultiWatcher supplies the cross-repository resolver and derived tail; a
 // standalone Watcher falls back to the equivalent single-repository tail.
-func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation) (*IndexResult, error) {
+func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation, observePublication bool) (*IndexResult, error) {
 	if w.pointReindexRaw != nil {
 		return w.pointReindexRaw(path, stamps)
 	}
@@ -3234,7 +3242,11 @@ func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint
 		return nil, errWatcherIndexerMissing
 	}
 	mode := w.pointRelationsMode(path, generation, stamps)
+	mode.traceDerivedWAL = os.Getenv("GORTEX_TRACE_PATCH_WAL") == "1"
 	mode.pointPreparation = preparation
+	if observePublication {
+		mode.pointPublicationTarget = idx.prefixPath(idx.relKey(path))
+	}
 	if owner := idx.repositoryMutationOwner; owner != nil && idx.repoPrefix != "" {
 		return owner.incrementalReindexRepoRawMode(idx.repoPrefix, []string{path}, mode)
 	}
@@ -3254,7 +3266,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawModern(
 	pending *symbolChangeNotification,
 	fanout *DerivedFanoutCompleteness,
 ) error {
-	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil)
+	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil, nil)
 }
 
 func (w *Watcher) patchGraphWithReceiptStateRawSource(
@@ -3268,6 +3280,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	fanout *DerivedFanoutCompleteness,
 	observe func(*OutputSourceContent),
 	preparation *watcherPointPreparation,
+	publication *pointPublicationAttempt,
 ) error {
 	stamps := PublicationStampsFrom(ctx)
 	if stamps.switchAttemptControl(patchInspection) {
@@ -3347,7 +3360,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	observation := beginDerivedFanoutObservation(idx)
 	defer observation.close()
 	stamps.switchAttemptControlAt(patchExecutorControl, markPointPublication(ctx, PublicationPatchExecutionStarted))
-	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation)
+	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation, publication != nil && !publication.independent)
 	stamps.switchAttemptControlAt(patchAttemptFinalize, markPointPublication(ctx, PublicationPatchExecutionFinished))
 	observed := observation.close()
 	if result != nil && len(result.FailedFiles) > 0 && (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) {
@@ -3457,7 +3470,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
 				zap.Int("incident_edges", priorEdges),
-				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes)}),
+				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}),
 				zap.Inline(laps))
 		} else {
 			// Keep the ordinary native log path free of new timing snapshots,
@@ -3468,7 +3481,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
 				zap.Int("incident_edges", priorEdges),
-				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes)}))
+				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}))
 		}
 	}
 	if superseded {
@@ -3480,6 +3493,9 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 			journal.written()
 		}
 		return errPatchLandedSuperseded
+	}
+	if publication != nil {
+		publication.publishedChange = result.pointPublicationCommitted
 	}
 	return nil
 }

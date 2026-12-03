@@ -2081,6 +2081,7 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	// AttachHealthSnapshot for the periodic ticker) and by
 	// SetWatcher (stale_refs hooks into the symbol-change callback).
 	s.readinessBroadcaster = newReadinessBroadcaster(s.mcpServer, logger)
+	s.attachBulkQueryReadiness()
 	s.healthBroadcaster = newHealthBroadcaster(s.mcpServer, nil, logger)
 	s.staleRefsBroadcaster = newStaleRefsBroadcaster(s.mcpServer, s.sessions, s.session, logger)
 	s.graphInvalidatedBroadcaster = newGraphInvalidatedBroadcaster(s.mcpServer, logger)
@@ -3215,7 +3216,7 @@ func (s *Server) runAnalysisOwned(ctx context.Context, background bool) {
 	if ctx.Err() != nil {
 		return // An interrupted attempt is not a settled bootstrap receipt.
 	}
-	hotspotsWarmup := s.warmOutlineHotspotsContext(ctx)
+	hotspotsWarmup, hotspotsCacheHit := s.warmOutlineHotspotsContext(ctx, analysisMetrics.cacheHit)
 	if ctx.Err() != nil {
 		return
 	}
@@ -3268,6 +3269,7 @@ func (s *Server) runAnalysisOwned(ctx context.Context, background bool) {
 			zap.Duration("auto_concepts", analysisMetrics.autoConcepts),
 			zap.Duration("hits", analysisMetrics.hits),
 			zap.Duration("hotspots_warmup", hotspotsWarmup),
+			zap.Bool("hotspots_warmup_cache_hit", hotspotsCacheHit),
 			zap.Duration("outline_summary_warmup", outlineWarmup.elapsed),
 			zap.Int("outline_summary_scopes", outlineWarmup.scopes),
 			zap.Int("outline_summary_ready", outlineWarmup.ready),

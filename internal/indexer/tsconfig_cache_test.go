@@ -19,6 +19,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -95,6 +96,12 @@ func TestTSConfigPathAlias_ConfigChangeOnFullReindex(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, idx.Graph(), "pages/index.ts", "run"))
 	writeFileMk(t, configPath, `{"compilerOptions":{"paths":{"~/*":["new/*"]}}}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = idx.IndexCtx(progress.WithReporter(ctx, firstIndexCancelReporter{cancel: cancel}), root)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotNil(t, idx.Graph().GetNode("old/auth.ts::useRedirect"))
+	require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, idx.Graph(), "pages/index.ts", "run"))
 	_, err = idx.Index(root)
 	require.NoError(t, err)
 	require.Equal(t, "new/auth.ts::useRedirect", callTargetForName(t, idx.Graph(), "pages/index.ts", "run"), "same-root reindex must not keep the old config")
@@ -107,7 +114,7 @@ func TestTSConfigPathAlias_NewConfigAfterNegativeFullScan(t *testing.T) {
 	idx, _ := newSQLiteIndexer(t)
 	_, err := idx.Index(root)
 	require.NoError(t, err)
-	require.Nil(t, loadTSAliasCollection(root), "absence of configs is cached too")
+	require.Nil(t, workingResolutionInputs(root, nil).aliases, "absence of configs is cached too")
 	writeFileMk(t, filepath.Join(root, "tsconfig.json"), `{"compilerOptions":{"paths":{"~/*":["lib/*"]}}}`)
 	idx, _ = newSQLiteIndexer(t)
 	_, err = idx.Index(root)
@@ -193,7 +200,7 @@ func TestTSConfigPathAlias_FailedFullResolveIsNotCertified(t *testing.T) {
 	digest, err := store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
 	require.Empty(t, digest, "a failed resolve must not certify either policy")
-	require.Empty(t, idx.appliedAliases)
+	require.Nil(t, idx.appliedResolution.Load())
 
 	_, err = idx.Index(root)
 	require.NoError(t, err)
@@ -215,7 +222,7 @@ func TestTSConfigPathAlias_DeferredIndexCertifiesAfterSharedResolve(t *testing.T
 	cm, err := config.NewConfigManager(configFile)
 	require.NoError(t, err)
 	seed, store := newSQLiteIndexer(t)
-	invalidateTSAliasCollection(root)
+	invalidateResolutionInputs(root)
 	mi := NewMultiIndexer(store, seed.registry, search.NewNull(), cm, zap.NewNop())
 	_, err = mi.TrackRepoCtx(t.Context(), entry)
 	require.NoError(t, err)
@@ -243,18 +250,25 @@ func TestTSConfigPathAlias_DeferredIndexCertifiesAfterSharedResolve(t *testing.T
 	digest, err = store.TSAliasDigest("repo")
 	require.NoError(t, err)
 	require.NotEmpty(t, digest)
-	require.Nil(t, idx.deferredAliases.Load())
+	idx.resolutionMu.Lock()
+	defer idx.resolutionMu.Unlock()
+	require.Nil(t, idx.warmResolution)
 }
 
 func TestTSConfigPathAlias_FailedCatchupResolveIsNotCertified(t *testing.T) {
 	idx, store := newSQLiteIndexer(t)
-	idx.passAliases.Store(&aliasSnapshot{digest: "new"})
 	errResolve := errors.New("injected catch-up failure")
-	require.ErrorIs(t, idx.finishAliasPass(&IndexResult{resolutionErr: errResolve}), errResolve)
+	work := resolutionCompletion{
+		inputs:     &resolutionInputs{digest: "new"},
+		success:    true,
+		catchupErr: errResolve,
+	}
+	require.ErrorIs(t, idx.finishResolutionPass(work), errResolve)
 	digest, err := store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
 	require.Empty(t, digest)
-	require.Empty(t, idx.appliedAliases)
+	require.Nil(t, idx.appliedResolution.Load())
+	require.NotNil(t, idx.resolutionRetry, "the next pass must rebind the callers")
 }
 
 func TestTSConfigPathAlias_RebindPreservesExplicitScope(t *testing.T) {
@@ -358,7 +372,7 @@ func TestTSConfigPathAlias_RefusedFullResolveWriteIsNotCertified(t *testing.T) {
 	digest, err := store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
 	require.Empty(t, digest, "a refused resolver write must not certify the new alias digest")
-	require.Empty(t, idx.appliedAliases)
+	require.Nil(t, idx.appliedResolution.Load())
 
 	res, err = idx.Index(root)
 	require.NoError(t, err)
@@ -394,7 +408,7 @@ func TestTSConfigPathAlias_RefusedIncrementalResolveWriteIsNotCertified(t *testi
 	digest, err := store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
 	require.Empty(t, digest, "a refused incremental rebind write must not certify the new alias digest")
-	require.Empty(t, idx.appliedAliases)
+	require.Nil(t, idx.appliedResolution.Load())
 
 	_, err = idx.IncrementalReindexPaths(root, []string{configPath})
 	require.NoError(t, err)
@@ -416,7 +430,7 @@ func TestTSConfigPathAlias_RefusedDeferredSharedResolveWriteIsNotCertified(t *te
 	cm, err := config.NewConfigManager(configFile)
 	require.NoError(t, err)
 	seed, store := newSQLiteIndexer(t)
-	invalidateTSAliasCollection(root)
+	invalidateResolutionInputs(root)
 	mi := NewMultiIndexer(store, seed.registry, search.NewNull(), cm, zap.NewNop())
 	_, err = mi.TrackRepoCtx(t.Context(), entry)
 	require.NoError(t, err)
@@ -440,14 +454,18 @@ func TestTSConfigPathAlias_RefusedDeferredSharedResolveWriteIsNotCertified(t *te
 	digest, err := store.TSAliasDigest("repo")
 	require.NoError(t, err)
 	require.Empty(t, digest, "a refused shared resolve write must not certify the deferred alias policy")
-	require.NotNil(t, idx.deferredAliases.Load())
+	idx.resolutionMu.Lock()
+	require.NotNil(t, idx.warmResolution)
+	idx.resolutionMu.Unlock()
 
 	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
 	require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/index.ts", "run"))
 	digest, err = store.TSAliasDigest("repo")
 	require.NoError(t, err)
 	require.NotEmpty(t, digest)
-	require.Nil(t, idx.deferredAliases.Load())
+	idx.resolutionMu.Lock()
+	defer idx.resolutionMu.Unlock()
+	require.Nil(t, idx.warmResolution)
 }
 
 func TestTSConfigPathAlias_TrackRepoPublishesMetadataOnRefusedFullResolveWrite(t *testing.T) {
@@ -465,7 +483,7 @@ func TestTSConfigPathAlias_TrackRepoPublishesMetadataOnRefusedFullResolveWrite(t
 	restoreTimeout := store.SetBusyRetryTimeoutForTest(40 * time.Millisecond)
 	defer restoreTimeout()
 	contended := &gateHoldingReindexStore{Store: store}
-	invalidateTSAliasCollection(root)
+	invalidateResolutionInputs(root)
 	mi := NewMultiIndexer(contended, seed.registry, search.NewNull(), cm, zap.NewNop())
 
 	res, err := mi.TrackRepoCtx(t.Context(), entry)
@@ -614,15 +632,25 @@ func TestTSConfigPathAlias_UnledgeredFullIndexErrorDoesNotCertify(t *testing.T) 
 	idx.loadFileIndexFailures()
 
 	unledgered := filepath.Join(root, "pages/missing-from-ledger.ts")
-	require.NoError(t, idx.beginAliasPass(context.Background(), root, []string{root}, true))
-	defer idx.clearAliasPass()
+	inputs, err := idx.refreshResolutionInputsFor(root, true, root)
+	require.NoError(t, err)
+	require.False(t, inputs.inert())
+	defer idx.activeResolution.Store(nil)
+
+	finishFull := func(res *IndexResult) error {
+		return idx.finishResolutionPass(resolutionCompletion{
+			inputs:                inputs,
+			success:               (len(res.Errors) == 0 && len(res.FailedFiles) == 0) || res.failuresRetryable,
+			alwaysSuppressRefusal: true,
+		})
+	}
 
 	emptyPathRes := &IndexResult{
 		Errors: []IndexError{{Error: "walk failed without path"}},
 	}
 	require.False(t, idx.fullIndexFailuresSafelyRetryable(emptyPathRes))
 	emptyPathRes.failuresRetryable = idx.fullIndexFailuresSafelyRetryable(emptyPathRes)
-	require.NoError(t, idx.finishAliasPass(emptyPathRes))
+	require.NoError(t, finishFull(emptyPathRes))
 	digest, err := store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
 	require.Empty(t, digest, "an unattributed full-index error must not certify the alias digest")
@@ -632,7 +660,7 @@ func TestTSConfigPathAlias_UnledgeredFullIndexErrorDoesNotCertify(t *testing.T) 
 	}
 	require.False(t, idx.fullIndexFailuresSafelyRetryable(unledgeredRes))
 	unledgeredRes.failuresRetryable = idx.fullIndexFailuresSafelyRetryable(unledgeredRes)
-	require.NoError(t, idx.finishAliasPass(unledgeredRes))
+	require.NoError(t, finishFull(unledgeredRes))
 	digest, err = store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
 	require.Empty(t, digest, "a full-index error absent from the persisted failure ledger must not certify")
@@ -645,7 +673,7 @@ func TestTSConfigPathAlias_UnledgeredFullIndexErrorDoesNotCertify(t *testing.T) 
 	}
 	require.True(t, idx.fullIndexFailuresSafelyRetryable(ledgeredRes))
 	ledgeredRes.failuresRetryable = idx.fullIndexFailuresSafelyRetryable(ledgeredRes)
-	require.NoError(t, idx.finishAliasPass(ledgeredRes))
+	require.NoError(t, finishFull(ledgeredRes))
 	digest, err = store.TSAliasDigest(idx.repoPrefix)
 	require.NoError(t, err)
 	require.NotEmpty(t, digest)
@@ -703,8 +731,8 @@ func TestMultiIndexerRunPreEnrichResolveAbortsOnMasterRefusalAndWithholdsCertifi
 	require.NoError(t, err)
 
 	seed, store := newSQLiteIndexer(t)
-	invalidateTSAliasCollection(appRoot)
-	invalidateTSAliasCollection(libRoot)
+	invalidateResolutionInputs(appRoot)
+	invalidateResolutionInputs(libRoot)
 	mi := NewMultiIndexer(store, seed.registry, search.NewNull(), cm, zap.NewNop())
 	_, err = mi.TrackRepoCtx(t.Context(), libEntry)
 	require.NoError(t, err)
@@ -750,7 +778,9 @@ func TestMultiIndexerRunPreEnrichResolveAbortsOnMasterRefusalAndWithholdsCertifi
 	digest, err := store.TSAliasDigest("app")
 	require.NoError(t, err)
 	require.Empty(t, digest, "deferred alias certification must be withheld on master refusal")
-	require.NotNil(t, idx.deferredAliases.Load())
+	idx.resolutionMu.Lock()
+	require.NotNil(t, idx.warmResolution)
+	idx.resolutionMu.Unlock()
 
 	// Retry without contention completes master, backfill, cross-repo, and certification.
 	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
@@ -768,5 +798,7 @@ func TestMultiIndexerRunPreEnrichResolveAbortsOnMasterRefusalAndWithholdsCertifi
 	digest, err = store.TSAliasDigest("app")
 	require.NoError(t, err)
 	require.NotEmpty(t, digest)
-	require.Nil(t, idx.deferredAliases.Load())
+	idx.resolutionMu.Lock()
+	require.Nil(t, idx.warmResolution)
+	idx.resolutionMu.Unlock()
 }
