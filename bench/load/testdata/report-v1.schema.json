@@ -2387,6 +2387,37 @@
                             {
                               "additionalProperties": false,
                               "properties": {
+                                "non_independent_publication": {
+                                  "anyOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "applied_generation": {
+                                          "type": "integer"
+                                        },
+                                        "disk_committed_observed": {
+                                          "type": "boolean"
+                                        },
+                                        "reason": {
+                                          "type": "string"
+                                        },
+                                        "requested_generation": {
+                                          "type": "integer"
+                                        }
+                                      },
+                                      "required": [
+                                        "reason",
+                                        "requested_generation",
+                                        "applied_generation",
+                                        "disk_committed_observed"
+                                      ],
+                                      "type": "object"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "original_accounting_error": {
                                   "type": "string"
                                 },

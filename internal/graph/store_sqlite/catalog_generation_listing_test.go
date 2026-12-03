@@ -2,11 +2,16 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // payloadLifecycleRaceStore opens a fresh store and returns a seed
@@ -123,6 +128,109 @@ func TestListViewGenerationsBeforeCursorIsExclusiveWithMissingGraph(t *testing.T
 	}
 	if _, err := catalog.ListViewGenerations(ctx, ViewGenerationFilter{BeforeGenerationID: -1}); !errors.Is(err, ErrCatalogInvalidValue) {
 		t.Fatalf("negative cursor error = %v, want ErrCatalogInvalidValue", err)
+	}
+}
+
+func TestRetirementDiscoveryListingUsesExplicitReaderPool(t *testing.T) {
+	store, request := payloadLifecycleRaceStore(t, "retirement-pool")
+	stopStoreBackgroundReaders(store)
+	catalog := store.Catalog()
+	const healthyGraph = "graph-retirement-pool-healthy"
+	const missingGraph = "graph-retirement-pool-missing"
+	const foregroundID = "repo/foreground.go::Sentinel"
+	require.NoError(t, store.AddBatchChecked([]*graph.Node{{
+		ID: foregroundID, Kind: graph.KindFunction, RepoPrefix: "repo", FilePath: "repo/foreground.go",
+	}}, nil))
+	require.NoError(t, catalog.UpsertRepositoryFamily(t.Context(), RepositoryFamily{
+		FamilyID: "retirement-pool-family", CommonDirIdentity: "common-retirement-pool", State: "ready",
+	}))
+	require.NoError(t, catalog.UpsertDedicatedGraph(t.Context(), DedicatedGraph{
+		GraphID: healthyGraph, FamilyID: "retirement-pool-family", RepoPrefix: "retirement-pool", State: "ready",
+	}))
+	oldMissing := seedListedGeneration(t, store, request, missingGraph, "missing-old")
+	healthy := seedListedGeneration(t, store, request, healthyGraph, "healthy-middle")
+	newMissing := seedListedGeneration(t, store, request, missingGraph, "missing-new")
+	selected := store.AtGeneration(healthy)
+
+	for _, tc := range []struct {
+		name       string
+		held       *sql.DB
+		background bool
+		wantQueue  bool
+	}{
+		{name: "bound discovery progresses with interactive held", held: store.db, background: true},
+		{name: "bound discovery cancels with background held", held: store.backgroundDB, background: true, wantQueue: true},
+		{name: "ordinary discovery progresses with background held", held: store.backgroundDB},
+		{name: "ordinary discovery cancels with interactive held", held: store.db, wantQueue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			before := tc.held.Stats().WaitCount
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			if tc.background {
+				ctx = graph.WithBackgroundReadPool(ctx)
+			}
+			bound := graph.BindReadContext(selected, ctx).(*Store).Catalog()
+			type result struct {
+				ids   []int64
+				pages int
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				got := result{}
+				filter := ViewGenerationFilter{
+					States: []ViewGenerationState{ViewGenerationReady}, MissingGraph: true, Limit: 1,
+				}
+				for range 3 {
+					rows, err := bound.ListViewGenerations(ctx, filter)
+					got.pages++
+					if err != nil {
+						got.err = err
+						break
+					}
+					if len(rows) == 0 {
+						break
+					}
+					for _, row := range rows {
+						got.ids = append(got.ids, row.GenerationID)
+					}
+					filter.BeforeGenerationID = rows[len(rows)-1].GenerationID
+				}
+				done <- got
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				release()
+				for range done {
+				}
+			}()
+
+			if tc.held == store.backgroundDB {
+				rows, err := store.GetNodeKindsByIDsContext(ctx, []string{foregroundID})
+				require.NoError(t, err)
+				require.Equal(t, graph.KindFunction, rows[foregroundID].Kind)
+			}
+			waitForCondition(t, "retirement catalog page or physical pool queue", func() bool {
+				return len(done) != 0 || tc.held.Stats().WaitCount > before
+			})
+			queued := tc.held.Stats().WaitCount > before
+			require.Equal(t, tc.wantQueue, queued, "retirement discovery queued at the wrong physical pool")
+			if queued {
+				cancel()
+				got := <-done
+				require.ErrorIs(t, got.err, context.Canceled)
+				require.Empty(t, got.ids)
+			} else {
+				got := <-done
+				require.NoError(t, got.err)
+				require.Equal(t, []int64{newMissing, oldMissing}, got.ids)
+				require.Equal(t, 3, got.pages, "two pages and an empty terminal page")
+			}
+			require.Equal(t, tc.held.Stats().MaxOpenConnections, tc.held.Stats().InUse,
+				"outcome must be observed before any held connection is released")
+		})
 	}
 }
 

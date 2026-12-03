@@ -54,6 +54,8 @@ import (
 type IndexResult struct {
 	NodeCount int `json:"node_count"`
 	EdgeCount int `json:"edge_count"`
+	// Exact observed point target only. The batch sets this at an owned write.
+	pointPublicationCommitted bool
 	// FileCount is the total number of language files the indexer
 	// observed for this repo — i.e. how big the repo is on disk, not
 	// how much work this pass did. Stamped onto RepoMetadata so
@@ -7598,11 +7600,12 @@ type incrementalPathMode struct {
 	// publication carries only a canonical point attempt's local collector.
 	// Existing batch/reconcile/direct callers leave it nil. No live receipt or
 	// mutable Indexer tracing state is installed by this per-call observation.
-	publication     *PublicationStamps
-	readRepair      *ReadRepairObservation
-	relationsRead   *relationsReadFrontier // optional point-only validated read coverage
-	onRelations     func(bool)             // file publication complete; true means the owned rebind was refused
-	onRepairedFiles func(absPaths []string, all bool)
+	publication            *PublicationStamps
+	pointPublicationTarget string // optional exact graph path for observed ownership
+	readRepair             *ReadRepairObservation
+	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
+	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
+	onRepairedFiles        func(absPaths []string, all bool)
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph
@@ -8229,6 +8232,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		CountsCached:        countsCached,
 		capabilityPrior:     idx.takeCapabilityPrior(),
 	}
+	result.pointPublicationCommitted = markerBatch.pointPublicationCommitted
 	result.CrossRepoResolveFiles = appendUniqueSorted(nil, markerBatch.npmConsumerFiles...)
 	for _, path := range failedFiles {
 		result.Errors = append(result.Errors, IndexError{FilePath: path, Error: idx.fileIndexFailureError(path).Error()})

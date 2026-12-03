@@ -1031,7 +1031,7 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 	}
 	if len(metadata) > 0 {
-		idx.commitMetadataIncrementalBatch(metadata)
+		idx.commitMetadataIncrementalBatch(metadata, markerBatch)
 	}
 	idx.applyLap("metadata")
 	idx.persistIncrementalSidecars(stages)
@@ -1405,7 +1405,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			stampReparseLedger(stage.result.Nodes)
 		}
 	}
-	idx.graph.AddBatch(nodes, append(edges, carried...))
+	idx.addIncrementalNodes(nodes, append(edges, carried...), markerBatch)
 	idx.restateUnchangedContracts(stages)
 	idx.applyLap("add_batch")
 	idx.relinkImportNodesToModules(nodes)
@@ -1504,15 +1504,31 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.applyLap("enrich_mark")
 }
 
-func (idx *Indexer) commitMetadataIncrementalBatch(stages []*incrementalBatchStage) {
+func (idx *Indexer) commitMetadataIncrementalBatch(stages []*incrementalBatchStage, markerBatch *reparsePendingEnrichmentBatch) {
 	var nodes []*graph.Node
 	var updates []graph.EdgeReindex
 	for _, stage := range stages {
 		nodes = append(nodes, stage.result.Nodes...)
 		updates = append(updates, stage.edgeRefreshes...)
 	}
-	idx.graph.AddBatch(nodes, nil)
+	idx.addIncrementalNodes(nodes, nil, markerBatch)
 	idx.graph.ReindexEdges(updates)
+}
+
+// addIncrementalNodes observes the existing graph commit only when the exact
+// point target is among its node writes. Unsupported stores leave proof absent.
+func (idx *Indexer) addIncrementalNodes(nodes []*graph.Node, edges []*graph.Edge, batch *reparsePendingEnrichmentBatch) {
+	if batch != nil && batch.pointPublicationTarget != "" && !batch.pointPublicationCommitted {
+		switch store := idx.graph.(type) {
+		case *graph.Graph:
+			batch.pointPublicationCommitted = store.AddBatchObserved(nodes, edges, batch.pointPublicationTarget)
+			return
+		case *store_sqlite.Store:
+			batch.pointPublicationCommitted = store.AddBatchObserved(nodes, edges, batch.pointPublicationTarget)
+			return
+		}
+	}
+	idx.graph.AddBatch(nodes, edges)
 }
 
 func (idx *Indexer) updateIncrementalSearch(stages []*incrementalBatchStage) {

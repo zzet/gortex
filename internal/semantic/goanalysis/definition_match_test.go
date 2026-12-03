@@ -2,7 +2,6 @@ package goanalysis
 
 import (
 	"go/ast"
-	"go/importer"
 	goparser "go/parser"
 	"go/token"
 	"go/types"
@@ -29,7 +28,7 @@ func checkedGoDefinitions(t *testing.T, source string) []checkedGoDefinition {
 	file, err := goparser.ParseFile(fset, "sample.go", source, 0)
 	require.NoError(t, err)
 	info := &types.Info{Defs: make(map[*ast.Ident]types.Object)}
-	_, err = (&types.Config{Importer: importer.Default()}).Check("example.com/sample", fset, []*ast.File{file}, info)
+	_, err = (&types.Config{Importer: stdImporter()}).Check("example.com/sample", fset, []*ast.File{file}, info)
 	require.NoError(t, err)
 	contexts := buildGoDefinitionContexts([]*ast.File{file})
 	definitions := make([]checkedGoDefinition, 0, len(info.Defs))

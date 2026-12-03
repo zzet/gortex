@@ -75,6 +75,9 @@ type requestView struct {
 	// routed checkout's root. Empty for a view of a committed tree, which is
 	// the whole difference a filesystem-backed capability turns on.
 	viewRoot string
+	// checkoutRouteBuilding belongs to the selected checkout even when its
+	// core reader falls back to the base corpus.
+	checkoutRouteBuilding bool
 	// suppressBufferOverlay is set only for an unavailable checkout's
 	// primary-base fallback. Grace answers must exclude both persisted dirty
 	// state and session buffers; a normal cold-build fallback may still compose
@@ -1496,8 +1499,8 @@ func (s *Server) viewForBaseSelector(ctx context.Context, selector graphview.Sel
 //   - content search takes the repository to search as an argument, so the
 //     view pins that argument rather than filtering the answer — see
 //     baseGraphContentReader;
-//   - node kinds by id pass the corpus's rows through the same predicate as
-//     every node lane (GetNodeKindsByIDsContext);
+//   - checked symbol search preserves the repository predicate on names, IDs,
+//     and compact node keys; node kinds by ID use the same predicate;
 //   - file importers, in-edge counts by kind and the BFS hop-set are
 //     recomputed over this reader's own lanes, which is how they apply the
 //     predicate adjacency applies — see view_base_capabilities.go.
@@ -1551,16 +1554,11 @@ func newBaseGraphReader(reader graph.Reader, repoPrefix string) graph.Reader {
 // path is. A node stamped with another repository is never in scope, whatever
 // its path says.
 func (r *baseGraphReader) inScope(node *graph.Node) bool {
-	switch {
-	case node == nil:
-		return false
-	case node.RepoPrefix == r.repoPrefix:
-		return true
-	case node.RepoPrefix == "":
-		return r.pathInScope(node.FilePath)
-	default:
-		return false
-	}
+	return node != nil && r.ownsSearchRepo(node.RepoPrefix, node.FilePath)
+}
+
+func (r *baseGraphReader) ownsSearchRepo(repo, path string) bool {
+	return repo == r.repoPrefix || repo == "" && r.pathInScope(path)
 }
 
 // pathInScope reports whether a repo-prefixed path names a file of this
@@ -1901,7 +1899,10 @@ func (r *baseGraphReader) FindNodesByNameContaining(substr string, limit int) []
 }
 
 func (r *baseGraphReader) GetNodesByIDs(ids []string) map[string]*graph.Node {
-	found := r.base.GetNodesByIDs(ids)
+	return r.keepIDs(r.base.GetNodesByIDs(ids))
+}
+
+func (r *baseGraphReader) keepIDs(found map[string]*graph.Node) map[string]*graph.Node {
 	out := make(map[string]*graph.Node, len(found))
 	for id, node := range found {
 		if r.inScope(node) {
@@ -2345,6 +2346,7 @@ func viewFallback(strict bool, rider *graphview.ViewRider, err error) (*requestV
 		return nil, err
 	}
 	reason := graphview.CodeOf(err)
+	checkoutRouteBuilding := rider.CheckoutID != "" && reason == graphview.CodeViewBuilding
 	if reason == "" {
 		reason = graphview.CodeViewBuilding
 	}
@@ -2352,9 +2354,10 @@ func viewFallback(strict bool, rider *graphview.ViewRider, err error) (*requestV
 		return nil, markErr
 	}
 	return &requestView{
-		kind:     requestViewKindBase,
-		rider:    rider,
-		declared: baseFallbackCompleteness(),
+		kind:                  requestViewKindBase,
+		rider:                 rider,
+		declared:              baseFallbackCompleteness(),
+		checkoutRouteBuilding: checkoutRouteBuilding,
 	}, nil
 }
 

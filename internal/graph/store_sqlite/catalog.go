@@ -37,7 +37,11 @@ type Catalog struct {
 // the base handle: none of it is payload, so a catalog write must go through
 // even when the caller holds a handle on a generation that no longer accepts
 // payload writes.
-func (s *Store) Catalog() *Catalog { return &Catalog{store: s.atBase()} }
+func (s *Store) Catalog() *Catalog {
+	store := s.atBase()
+	store.backgroundRead = s.backgroundRead
+	return &Catalog{store: store}
+}
 
 // exec runs one control-plane statement under the mutation gate. The gate is
 // taken under the caller's context for the reason withTx gives: a deadline
@@ -1971,7 +1975,7 @@ func (c *Catalog) ListViewGenerations(ctx context.Context, filter ViewGeneration
 	query += ` ORDER BY generation_id DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := c.store.db.QueryContext(ctx, query, args...)
+	rows, err := c.store.readPool().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
