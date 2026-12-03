@@ -47,33 +47,35 @@ func TestNpmRequireRecheckScopesHydration(t *testing.T) {
 		g.AddBatch(nodes, edges)
 		return g
 	}
-	run := func(ctx context.Context, recheck NpmRequireRecheck) *cancelAfterPagesStore {
+	run := func(ctx context.Context, recheck NpmRequireRecheck) (*cancelAfterPagesStore, error) {
 		wrapped := &cancelAfterPagesStore{Store: build()}
 		cr := NewCrossRepo(wrapped)
 		cr.SetNpmPackageLookup(func(string) map[string]NpmPackageTarget { return nil })
 		cr.SetNpmRequireRecheck(recheck)
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
 		_, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
-		require.NoError(t, err)
-		return wrapped
+		return wrapped, err
 	}
 
 	completed := 0
-	scoped := run(context.Background(), func() ([]string, func()) {
+	scoped, err := run(context.Background(), func() ([]string, func()) {
 		return []string{"prov"}, func() { completed++ }
 	})
+	require.NoError(t, err)
 	require.Equal(t, 1, scoped.sitesHydrated, "only the call into the package provider is hydrated")
 	require.Equal(t, 1, completed)
 
-	full := run(context.Background(), func() ([]string, func()) {
+	full, err := run(context.Background(), func() ([]string, func()) {
 		return nil, func() { completed++ }
 	})
+	require.NoError(t, err)
 	require.Equal(t, 1, full.sitesHydrated, "an unscoped re-check skips unstamped ES-import cross-repo calls and hydrates only ast/lsp-resolved candidates")
 	require.Equal(t, 2, completed)
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	run(cancelled, func() ([]string, func()) { return nil, func() { completed++ } })
+	_, err = run(cancelled, func() ([]string, func()) { return nil, func() { completed++ } })
+	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 2, completed, "a cancelled re-check is not complete")
 }
 
@@ -129,8 +131,9 @@ func TestNpmRequireRecheckSkipsPlainESCrossRepoCalls(t *testing.T) {
 	doneCalls := 0
 	cr.SetNpmRequireRecheck(func() ([]string, func()) { return nil, func() { doneCalls++ } })
 	memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-	_, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+	mutated, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
 	require.NoError(t, err)
+	require.False(t, mutated)
 	require.Zero(t, wrapped.sitesHydrated, "unstamped ES-import cross-repo calls must not be hydrated")
 	require.Equal(t, 1, doneCalls)
 
@@ -139,8 +142,9 @@ func TestNpmRequireRecheckSkipsPlainESCrossRepoCalls(t *testing.T) {
 	cr2 := NewCrossRepo(counted)
 	cr2.SetNpmPackageLookup(func(string) map[string]NpmPackageTarget { return nil })
 	cr2.SetNpmRequireRecheck(func() ([]string, func()) { return []string{}, func() { doneCalls++ } })
-	_, err = cr2.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+	mutated, err = cr2.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
 	require.NoError(t, err)
+	require.False(t, mutated)
 	require.Zero(t, counted.seqCalls, "empty targetRepos must short-circuit before scanning EdgeCrossRepoCalls")
 	require.Equal(t, 2, doneCalls)
 }
@@ -175,8 +179,9 @@ func TestNpmRequireRecheckReadErrorDoesNotMarkDone(t *testing.T) {
 		doneCalls := 0
 		cr.SetNpmRequireRecheck(func() ([]string, func()) { return nil, func() { doneCalls++ } })
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		_, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+		mutated, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
 		require.NoError(t, err)
+		require.False(t, mutated)
 		require.Zero(t, doneCalls)
 		require.NotEmpty(t, logs.All())
 	})
@@ -191,8 +196,9 @@ func TestNpmRequireRecheckReadErrorDoesNotMarkDone(t *testing.T) {
 		doneCalls := 0
 		cr.SetNpmRequireRecheck(func() ([]string, func()) { return nil, func() { doneCalls++ } })
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		_, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
+		mutated, err := cr.restubStaleTrackedNpmRequireCallsAll(t.Context(), memo)
 		require.NoError(t, err)
+		require.False(t, mutated)
 		require.Zero(t, doneCalls)
 	})
 
@@ -209,8 +215,9 @@ func TestNpmRequireRecheckReadErrorDoesNotMarkDone(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		memo := &npmImportMemo{probes: map[npmProbeKey]*graph.Node{}, nodes: map[string]*graph.Node{}}
-		_, err = cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
-		require.NoError(t, err)
+		mutated, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, mutated)
 		require.Zero(t, doneCalls)
 	})
 }

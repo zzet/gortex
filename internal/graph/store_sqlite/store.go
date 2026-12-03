@@ -472,11 +472,15 @@ type storeCore struct {
 	// synchronously under writeMu on cold paths; live FTS finalize emits after
 	// releasing the gate. Cold observers must not call back into Store.
 	bulkFinalizeObserver func(bulkFinalizeEvent)
-	// bulkSealHook and batchWriteHook are SetBulkSealHookForTest's and
-	// SetBatchWriteHookForTest's hooks. Per store rather than package-wide so
-	// parallel tests that each own a store do not share them.
-	bulkSealHook   atomic.Pointer[func(index string) error]
-	batchWriteHook atomic.Pointer[func(nodeRows, edgeRows int) error]
+	// bulkSealHook, batchWriteHook, evictWriteHook and aliasDigestHook are
+	// SetBulkSealHookForTest's, SetBatchWriteHookForTest's,
+	// SetEvictWriteHookForTest's and SetAliasDigestWriteHookForTest's hooks.
+	// Per store rather than package-wide so parallel tests that each own a
+	// store do not share them.
+	bulkSealHook    atomic.Pointer[func(index string) error]
+	batchWriteHook  atomic.Pointer[func(nodeRows, edgeRows int) error]
+	evictWriteHook  atomic.Pointer[func(fenced bool) error]
+	aliasDigestHook atomic.Pointer[func(repo, digest string) error]
 	// Live FTS-finalize statement trace for tests; invoked only on those two
 	// maintenance calls, never on ordinary graph/edit writes.
 	ftsMaintenanceObserver func(string, []any)

@@ -186,6 +186,7 @@ func deferredLSPWorkKeyForEdge(e *graph.Edge) deferredLSPWorkKey {
 }
 
 type deferredLSPBatchResult struct {
+	dropped             []string
 	newlyResolved       int
 	resolved            int
 	attempted           int
@@ -494,10 +495,11 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		}
 	}
 	if len(reindexBatch) > 0 {
-		if !r.applyReindexEdges(reindexBatch) {
-			result.resolved = 0
-			result.newlyResolved = 0
+		if !stats.applyReindexesWithWindow(r.graph, reindexBatch, r.passReindexMaxWait) {
+			result.dropped = stats.DroppedFiles
 			result.writeRefused = true
+			result.resolved, result.newlyResolved = 0, 0
+			r.notePassWriteRefused()
 			return result
 		}
 		for i, de := range origDeferred {
