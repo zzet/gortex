@@ -337,6 +337,14 @@ func langFromFilePath(p string) string {
 	return ""
 }
 
+// jsOrTSLang reports whether langFromFilePath classified the caller as
+// JavaScript or TypeScript. Used to keep JS-only constructor rewrites
+// (Buffer.from) off Julia / other languages that share the same dotted
+// spelling for module-qualified calls.
+func jsOrTSLang(lang string) bool {
+	return lang == "js" || lang == "ts"
+}
+
 // jsStaticReceiverTarget reports whether an unresolved name is a bare
 // constructor.member encoding (`Buffer.from`) produced so same-line
 // static calls keep distinct edge identities. Restricted to a single

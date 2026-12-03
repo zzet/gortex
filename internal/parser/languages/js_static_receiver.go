@@ -81,13 +81,21 @@ func stampJSBareStaticReceiver(
 	if edge == nil || !jsBareStaticReceiver(receiver) || method == "" {
 		return
 	}
-	if _, ok := jsStaticConstructorCategory[receiver]; ok {
-		edge.To = "unresolved::" + receiver + "." + method
-	}
 	if edge.Meta == nil {
 		edge.Meta = map[string]any{}
 	}
 	edge.Meta["receiver_name"] = receiver
+
+	// Ordinary bare receivers (items.map, x.helper) only need receiver_name.
+	// Lexical stamps belong on known constructors: putting js_lexical_binding
+	// on a parameter receiver would exclude the edge from incremental reuse
+	// poisoning and prior-binding carry (reusableResolvedEdge /
+	// stagePriorBindings both refuse lexical edges).
+	cat, knownCtor := jsStaticConstructorCategory[receiver]
+	if !knownCtor {
+		return
+	}
+	edge.To = "unresolved::" + receiver + "." + method
 
 	if scopes != nil && expr != nil {
 		scopes.stamp(edge, expr, receiver, src)
@@ -97,22 +105,20 @@ func stampJSBareStaticReceiver(
 		// Shadowed: spelling alone is not Node-Buffer / Array evidence.
 		return
 	case graph.JSLexicalRequire:
-		if cat := jsStaticCategoryFromModule(receiver, jsMetaString(edge.Meta, graph.JSLexicalRequireSpecMeta)); cat != "" {
-			edge.Meta["receiver_builtin"] = cat
+		if modCat := jsStaticCategoryFromModule(receiver, jsMetaString(edge.Meta, graph.JSLexicalRequireSpecMeta)); modCat != "" {
+			edge.Meta["receiver_builtin"] = modCat
 		}
 		return
 	}
 
 	if path, ok := namedImports[receiver]; ok {
-		if cat := jsStaticCategoryFromModule(receiver, path); cat != "" {
-			edge.Meta["receiver_builtin"] = cat
+		if modCat := jsStaticCategoryFromModule(receiver, path); modCat != "" {
+			edge.Meta["receiver_builtin"] = modCat
 		}
 		return
 	}
 
-	if cat, ok := jsStaticConstructorCategory[receiver]; ok {
-		edge.Meta["receiver_builtin"] = cat
-	}
+	edge.Meta["receiver_builtin"] = cat
 }
 
 func jsMetaString(meta map[string]any, key string) string {
