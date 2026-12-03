@@ -68,6 +68,7 @@ type IndexResult struct {
 	// capabilityPrior is the capability state this incremental pass read
 	// before evicting its files; only this pass's own derived catch-up uses it.
 	capabilityPrior *capabilityPrior
+	derivedWAL      *derivedPatchWAL
 	// StaleFileCount is the number of files that were actually
 	// re-indexed in this pass (only populated by IncrementalReindexPaths
 	// — full-index passes treat every file as stale and would
@@ -7469,6 +7470,7 @@ func (idx *Indexer) IncrementalReindexPaths(root string, paths []string) (*Index
 // owns an explicit filesystem receipt. Reconcile, storm, and discovery callers
 // retain their historical mtime/Merkle filtering.
 type incrementalPathMode struct {
+	traceDerivedWAL           bool
 	pointPreparation          *watcherPointPreparation // single-use checked built-in parse, never a mutation authority
 	detectDeletions           bool
 	forceExplicitFiles        bool

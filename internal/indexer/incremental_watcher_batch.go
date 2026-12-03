@@ -851,9 +851,9 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			mode.onRelations(batch.pointRebindRefused || result.resolutionErr != nil)
 		}
 		idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
-		derived := mode.publication.beginDerivedPatchLap()
-		idx.runStandaloneIncrementalDerivedPassesWithPrior(result.DerivedInvalidation, result.capabilityPrior)
-		derived.endDerived()
+		result.derivedWAL = mode.runDerivedPatchLap(idx.graph, func() {
+			idx.runStandaloneIncrementalDerivedPassesWithPrior(result.DerivedInvalidation, result.capabilityPrior)
+		})
 		if mode.onRepairedFiles != nil && (result == nil || result.resolutionErr == nil) && (repairedAll || len(repairedFiles) > 0) {
 			mode.onRepairedFiles(idx.absPathsForGraphPaths(repairedFiles), repairedAll)
 		}
