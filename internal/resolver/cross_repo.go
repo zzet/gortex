@@ -1171,9 +1171,6 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 				}
 				runtime.Gosched()
 				cr.mu.Lock()
-				// A scoped call on this resolver may have cleared the buckets
-				// during the yield. Prepare them before starting workers again.
-				cr.buildDirIndexes()
 				mutated := !revKnown
 				if revKnown {
 					if revAfter, _ := loadMutationRevision(cr.graph); revAfter != revBefore {
@@ -1190,6 +1187,9 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 				if err := ctx.Err(); err != nil {
 					return stats, err
 				}
+				// A scoped call on this resolver may have cleared the buckets
+				// during the yield. Prepare them before starting workers again.
+				cr.buildDirIndexes()
 			}
 		}
 		cr.clearLookupCache()
