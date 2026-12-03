@@ -118,6 +118,40 @@ func TestWorktreeRiderNamesTheGenerationsThatAnswered(t *testing.T) {
 	require.Equal(t, route.RouteEpoch, epoch, "the answer and the route disagree on the epoch the view pinned")
 }
 
+// A worktree answer says which files its own layers serve. "exact" means the
+// requested view answered, not that every link came from the same source: a
+// worktree is its base plus layers Gortex re-derives for the checkout, where a
+// whole-repository semantic provider (a compiler-made index) does not run. On
+// a C# repository a who-calls answer from a worktree came back as one guessed
+// caller, labelled exact, where the base gave 27 compiler-confirmed ones, and
+// nothing in the answer said so.
+func TestWorktreeRiderNamesTheFilesItsLayersServe(t *testing.T) {
+	stack := newViewStack(t)
+	routeViewChain(t, stack)
+
+	res, err := stack.callWithView(t, stack.worktreeRoot, "get_symbol", nil, captureReader(stack.srv, new(graph.Reader)))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	rider := resultFreshness(t, res)
+
+	files, _ := rider["layer_files"].([]any)
+	got := make([]string, 0, len(files))
+	for _, file := range files {
+		got = append(got, file.(string))
+	}
+	require.Subset(t, got, []string{"repo/keep.go", "repo/top.go"},
+		"the rider does not name the files the worktree's own layers serve: %v", rider)
+	require.Equal(t, int64(len(got)), riderInt(t, rider, "layer_file_count"))
+	require.Equal(t, worktreeLayerNote, rider["layer_note"])
+
+	base, err := stack.callWithView(t, stack.repoRoot, "get_symbol", nil, captureReader(stack.srv, new(graph.Reader)))
+	require.NoError(t, err)
+	baseRider := resultFreshness(t, base)
+	for _, field := range []string{"layer_files", "layer_file_count", "layer_note"} {
+		require.NotContains(t, baseRider, field, "a base answer names worktree layer files: %v", baseRider)
+	}
+}
+
 // A view whose route moved after it was materialized still names its own
 // stack: the commit generation is recovered by walking the dirty chain, not
 // read from the route that has since moved.

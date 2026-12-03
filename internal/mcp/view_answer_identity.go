@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"sort"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -27,7 +28,19 @@ type worktreeAnswerIdentity struct {
 	incarnation        string
 	viewFingerprint    string
 	sourceFingerprint  string
+	// layerFiles are the files the worktree's own generations claim. See
+	// worktreeLayerFiles.
+	layerFiles []string
 }
+
+// worktreeLayerNote tells a client what layer_files means for the answer.
+const worktreeLayerNote = "These files differ from the base, or depend on files that do. Their links were " +
+	"re-derived for this checkout by Gortex's own passes; a semantic provider's links (a compiler-made " +
+	"index, a language server) for them come only from the base, and only where they do not touch a " +
+	"changed file. Links in every other file are the base's."
+
+// worktreeLayerFilesShown bounds the file list a rider carries.
+const worktreeLayerFilesShown = 16
 
 // worktreeAnswerIdentity derives the identity of a materialized checkout view.
 //
@@ -57,6 +70,7 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 	if s == nil || s.materializer == nil || s.materializer.Catalog == nil {
 		return identity
 	}
+	defer func() { identity.layerFiles = s.worktreeLayerFiles(ctx, view.Generations()) }()
 	catalog := s.materializer.Catalog
 	if route, found, err := catalog.GetCheckoutRoute(ctx, checkout.CheckoutID); err == nil && found &&
 		route.RouteEpoch == view.CheckoutRouteEpoch && route.DirtyGenerationID == identity.dirtyGenerationID {
@@ -92,6 +106,44 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 	return identity
 }
 
+// worktreeLayerFiles lists the files a worktree answer's own generations
+// claim: the replace masks of every generation the view composed over its
+// base — the commit layer and the working-tree layers.
+//
+// "exact" on a worktree answer means the view that answered is the one that
+// was asked for; it says nothing about how its links were derived. A worktree
+// is its base plus these layers, and a layer is re-derived by Gortex's own
+// passes over the checkout — a whole-repository semantic provider does not run
+// there. Without this a client could not tell that a who-calls answer touching
+// a changed file was a guess while the same question one file over came from
+// the compiler. A store or catalog read that fails leaves the list out.
+func (s *Server) worktreeLayerFiles(ctx context.Context, generations []int64) []string {
+	if s == nil || s.materializer == nil || s.materializer.Store == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	for _, generation := range generations {
+		if generation <= 0 {
+			continue
+		}
+		masks, err := s.materializer.Store.AtGeneration(generation).FileMasksContext(ctx)
+		if err != nil {
+			return nil
+		}
+		for _, mask := range masks {
+			if mask.Mode == store_sqlite.OwnershipReplace && mask.FilePath != "" {
+				seen[mask.FilePath] = struct{}{}
+			}
+		}
+	}
+	files := make([]string, 0, len(seen))
+	for file := range seen {
+		files = append(files, file)
+	}
+	sort.Strings(files)
+	return files
+}
+
 // worktreeDirtyGenerationKind is the catalog's generation kind for a
 // working-tree layer (indexer.DirtyLayerGenerationKind).
 const worktreeDirtyGenerationKind = "dirty"
@@ -118,5 +170,10 @@ func (i *worktreeAnswerIdentity) riderFields(fields map[string]any) {
 	}
 	if i.sourceFingerprint != "" {
 		fields["source_fingerprint"] = i.sourceFingerprint
+	}
+	if len(i.layerFiles) > 0 {
+		fields["layer_file_count"] = len(i.layerFiles)
+		fields["layer_files"] = i.layerFiles[:min(worktreeLayerFilesShown, len(i.layerFiles))]
+		fields["layer_note"] = worktreeLayerNote
 	}
 }
