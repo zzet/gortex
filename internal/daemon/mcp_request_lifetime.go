@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,10 +171,11 @@ type mcpDispatchResult struct {
 }
 
 const (
-	defaultMaxConcurrentMCPDispatches = 8
-	maxConfiguredMCPDispatches        = 64
-	mcpDispatchLimitEnv               = "GORTEX_MCP_MAX_CONCURRENT_DISPATCHES"
+	maxConfiguredMCPDispatches = 64
+	mcpDispatchLimitEnv        = "GORTEX_MCP_MAX_CONCURRENT_DISPATCHES"
 )
+
+var defaultMaxConcurrentMCPDispatches = min(16, 2*runtime.NumCPU())
 
 func mcpDispatchLimit(raw string) int {
 	if strings.TrimSpace(raw) == "" {
