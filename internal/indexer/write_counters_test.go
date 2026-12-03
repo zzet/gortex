@@ -15,11 +15,15 @@ import (
 func TestPatchWriteLogKeepsCapturedEnd(t *testing.T) {
 	_, store := newSQLiteIndexer(t)
 	before := store.WriteMark()
-	store.AddBatch([]*graph.Node{{ID: "patch", Name: "Patch", Kind: graph.KindFunction}}, nil)
+	mode := incrementalPathMode{traceDerivedWAL: true}
+	derived := mode.runDerivedPatchLap(store, func() {
+		store.AddBatch([]*graph.Node{{ID: "patch", Name: "Patch", Kind: graph.KindFunction}}, nil)
+	})
+	captured := *derived
 	d := store.WriteMark().Since(before)
 	require.Equal(t, int64(1), d.Rows.Nodes)
 	core, logs := observer.New(zap.InfoLevel)
-	zap.New(core).Info("graph patch complete", zap.Inline(patchWriteLog{split: d}))
+	zap.New(core).Info("graph patch complete", zap.Inline(patchWriteLog{split: d, derived: derived}))
 	// observer evaluates Inline lazily through ContextMap. Both repeated
 	// formatting and unrelated writes must leave the captured interval intact.
 	for _, id := range []string{"later-one", "later-two"} {
@@ -29,6 +33,12 @@ func TestPatchWriteLogKeepsCapturedEnd(t *testing.T) {
 		require.Equal(t, d.WALBytes(), fields["wal_bytes"])
 		require.Equal(t, d.WriterMainWriteBytes+d.OtherMainWriteBytes, fields["main_bytes"])
 		require.Equal(t, d.Transactions, fields["txns"])
+		if captured.unavailable == "" {
+			require.Equal(t, captured.owned, fields["derived_writer_wal_bytes"])
+			require.Equal(t, captured.interval, fields["derived_interval_wal_bytes"])
+		} else {
+			require.Equal(t, captured.unavailable, fields["derived_writer_wal_unavailable"])
+		}
 	}
 }
 
@@ -81,6 +91,8 @@ func TestPointPatchLogsDerivedWAL(t *testing.T) {
 		fields := entries[len(entries)-1].ContextMap()
 		if trace == "0" {
 			require.NotContains(t, fields, "derived_writer_wal_bytes")
+			require.NotContains(t, fields, "derived_interval_wal_bytes")
+			require.NotContains(t, fields, "derived_writer_wal_unavailable")
 		} else if store.WriteMark().Available {
 			require.Contains(t, fields, "derived_writer_wal_bytes")
 			require.GreaterOrEqual(t, fields["derived_interval_wal_bytes"].(int64), fields["derived_writer_wal_bytes"].(int64))
@@ -138,10 +150,10 @@ func TestDerivedPatchWALExcludesConcurrentWriter(t *testing.T) {
 }
 
 func TestDerivedPatchWALReportsUnsupportedStore(t *testing.T) {
-	ran := false
+	calls := 0
 	mode := incrementalPathMode{traceDerivedWAL: true}
-	derived := mode.runDerivedPatchLap(graph.New(), func() { ran = true })
-	require.True(t, ran)
+	derived := mode.runDerivedPatchLap(graph.New(), func() { calls++ })
+	require.Equal(t, 1, calls)
 	core, entries := observer.New(zap.InfoLevel)
 	zap.New(core).Info("patch", zap.Inline(patchWriteLog{derived: derived}))
 	fields := entries.All()[0].ContextMap()
