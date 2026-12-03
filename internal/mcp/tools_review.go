@@ -631,35 +631,12 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 // reviewRulepackMatches runs the graph-grounded review detector bundle over just
 // the changed files and returns the surviving matches. It resolves targets in
 // O(len(changedFiles)) via 1-row PK GetNode lookup (falling back to GetFileNodes
-// on PK miss) and runs all review detectors in a single-parse RunBundle pass.
+// on PK miss), reads each file once through a repository-rooted descriptor,
+// and runs all review detectors in single-parse RunBundle passes.
 func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) []astquery.Match {
-	bundle := astquery.DetectorsByCategory("review")
-	if len(bundle) == 0 {
+	collected := s.runReviewRulepackChangedFiles(ctx, changedFiles, domain, repoPrefix, allowedRepos)
+	if len(collected) == 0 {
 		return nil
-	}
-
-	targets := s.reviewTargetsForChangedFiles(ctx, changedFiles, domain, repoPrefix, allowedRepos)
-	if len(targets) == 0 {
-		return nil
-	}
-
-	detectorNames := make([]string, len(bundle))
-	for i, d := range bundle {
-		detectorNames[i] = d.Name
-	}
-	bundleResults, _ := astquery.RunBundle(ctx, astquery.BundleOptions{
-		Detectors:    detectorNames,
-		Targets:      targets,
-		Resolver:     astquery.DefaultLanguageResolver,
-		Limit:        5000,
-		ExcludeTests: true,
-	})
-	var collected []astquery.Match
-	for _, dr := range bundleResults {
-		if dr.Err != nil {
-			continue
-		}
-		collected = append(collected, dr.Result.Matches...)
 	}
 
 	// Graph-grounding post-pass: drop the N+1 / check-then-act rows the resolved

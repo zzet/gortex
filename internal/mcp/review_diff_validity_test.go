@@ -1,0 +1,273 @@
+package mcp
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/astquery"
+	"github.com/zzet/gortex/internal/review"
+)
+
+func TestReviewDiff_MalformedPatchValidity(t *testing.T) {
+	srv := critiqueTestServer(t)
+
+	rejected := map[string]string{
+		"invalid_hunk_header": "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n" +
+			"@@ -bad +1,2 @@\n func F(v any) {\n+\ts := v.(string)\n",
+		"zero_hunk_modified_with_file_headers": "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n",
+		"zero_hunk_modified_bare":              "diff --git a/a.go b/a.go\n",
+		"short_added_file": "diff --git a/pkg/n.go b/pkg/n.go\nnew file mode 100644\n--- /dev/null\n+++ b/pkg/n.go\n" +
+			"@@ -0,0 +1,6 @@\n+package pkg\n+\n+func F() {}\n+var X = 1\n",
+		"over_count_added_file": "diff --git a/pkg/n.go b/pkg/n.go\nnew file mode 100644\n--- /dev/null\n+++ b/pkg/n.go\n" +
+			"@@ -0,0 +1,2 @@\n+package pkg\n+func F(v any) {\n+}\n+var s = func(v any) string { s := v.(string); return s }\n",
+		"headerless_body_after_blank": "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n" +
+			"@@ -1 +1 @@\n-package a\n+package pkg\n\n+\ts := v.(string)\n",
+		"combined_merge_diff": "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n" +
+			"@@@ -1,1 -1,1 +1,2 @@@\n  package pkg\n++\ts := v.(string)\n",
+	}
+	for name, diff := range rejected {
+		t.Run(name, func(t *testing.T) {
+			res := callReview(t, srv, map[string]any{"diff": diff})
+			require.True(t, res.IsError, "malformed patch must be rejected, got: %s", toolText(res))
+			require.Contains(t, toolText(res), "invalid unified diff")
+
+			pack := callReviewPack(t, srv, map[string]any{"diff": diff})
+			require.True(t, pack.IsError, "review_pack must reject it too: %s", toolText(pack))
+		})
+	}
+
+	t.Run("valid_mode_only_approves", func(t *testing.T) {
+		out := decodeReviewDiff(t, callReview(t, srv, map[string]any{
+			"diff": "diff --git a/pkg/a.go b/pkg/a.go\nold mode 100644\nnew mode 100755\n",
+		}))
+		require.Equal(t, "APPROVE", out.Verdict)
+		require.Equal(t, review.CheckNotApplicable, out.Checks.Rulepack.Status)
+		require.Equal(t, review.CheckNotApplicable, out.Checks.Impact.Status)
+	})
+
+	t.Run("valid_quoted_non_ascii_binary_accepted", func(t *testing.T) {
+		out := decodeReviewDiff(t, callReview(t, srv, map[string]any{
+			"diff": "diff --git \"a/caf\\303\\251.png\" \"b/caf\\303\\251.png\"\nindex 1111111..2222222 100644\n" +
+				"Binary files \"a/caf\\303\\251.png\" and \"b/caf\\303\\251.png\" differ\n",
+		}))
+		require.Equal(t, "APPROVE", out.Verdict)
+	})
+
+	t.Run("valid_format_patch_with_signature", func(t *testing.T) {
+		diff := "From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001\n" +
+			"From: Dev <dev@example.com>\nSubject: [PATCH] widen\n\n---\n pkg/w.go | 6 ++++++\n\n" +
+			"diff --git a/pkg/w.go b/pkg/w.go\nnew file mode 100644\n--- /dev/null\n+++ b/pkg/w.go\n" +
+			"@@ -0,0 +1,6 @@\n+package pkg\n+\n+func Widen(v any) string {\n+\ts := v.(string)\n+\treturn s\n+}\n" +
+			"-- \n2.43.0\n"
+		out := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": diff}))
+		require.Len(t, out.Comments, 1)
+		require.Equal(t, "go-unchecked-type-assertion", out.Comments[0].Rule)
+	})
+
+	t.Run("copies_are_never_scanned_as_complete_files", func(t *testing.T) {
+		full := decodeReviewDiff(t, callReview(t, srv, map[string]any{
+			"diff": "diff --git a/pkg/src.go b/pkg/dst.go\nsimilarity index 100%\ncopy from pkg/src.go\ncopy to pkg/dst.go\n",
+		}))
+		require.Equal(t, "REVIEW", full.Verdict, "a 100%% copy has no contents to scan and must not approve as an empty clean file")
+		require.Equal(t, review.CheckSkipped, full.Checks.Rulepack.Status)
+
+		partial := decodeReviewDiff(t, callReview(t, srv, map[string]any{
+			"diff": "diff --git a/pkg/src.go b/pkg/dst.go\nsimilarity index 80%\ncopy from pkg/src.go\ncopy to pkg/dst.go\n" +
+				"--- a/pkg/src.go\n+++ b/pkg/dst.go\n@@ -1,4 +1,4 @@\n package pkg\n func F(v any) string {\n-\treturn \"\"\n+\ts := v.(string); return s\n }\n",
+		}))
+		require.Equal(t, review.CheckPartial, partial.Checks.Rulepack.Status, "a partial copy is hunk-only, never Tier 1")
+		require.NotEmpty(t, partial.Comments)
+	})
+}
+
+func TestReviewDiff_HunkOnlyModifiedStart1StaysPartial(t *testing.T) {
+	srv := critiqueTestServer(t)
+
+	clean := "diff --git a/pkg/c.go b/pkg/c.go\n--- a/pkg/c.go\n+++ b/pkg/c.go\n" +
+		"@@ -1,2 +1,3 @@\n package pkg\n+var Ok = 1\n func F() {}\n"
+	outClean := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": clean}))
+	require.Equal(t, review.CheckPartial, outClean.Checks.Rulepack.Status, "a cleanly parsed hunk is still only part of the file")
+	require.Equal(t, "REVIEW", outClean.Verdict)
+	human := review.RenderSummary(&review.ReviewReport{Verdict: review.Verdict(outClean.Verdict), Summary: outClean.Summary, Checks: outClean.Checks}, review.AudienceHuman)
+	require.NotContains(t, human, "the deterministic rulepack passed")
+
+	finding := "diff --git a/pkg/f.go b/pkg/f.go\n--- a/pkg/f.go\n+++ b/pkg/f.go\n" +
+		"@@ -1,4 +1,5 @@\n package pkg\n func F(v any) string {\n+\ts := v.(string)\n \treturn s\n }\n"
+	outFinding := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": finding}))
+	require.Equal(t, review.CheckPartial, outFinding.Checks.Rulepack.Status)
+	require.Len(t, outFinding.Comments, 1, "findings from the clean Pass-1 parse must be kept")
+	require.Equal(t, "go-unchecked-type-assertion", outFinding.Comments[0].Rule)
+	require.Equal(t, 3, outFinding.Comments[0].Line)
+}
+
+// gitDiffOf returns the `git diff` between two versions of one file.
+func gitDiffOf(t *testing.T, rel, pre, post string) string {
+	t.Helper()
+	dir := initReviewDiffGitRepo(t, map[string]string{rel: pre})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(post), 0o644))
+	cmd := exec.Command("git", "-c", "core.autocrlf=false", "diff", "--unified=3")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	require.NotEmpty(t, out)
+	return string(out)
+}
+
+func TestReviewDiff_Tier2aAndTier2bEditedSpanParity(t *testing.T) {
+	const rel = "pkg/svc.go"
+	base := strings.Join([]string{
+		"package pkg",
+		"",
+		"func Neighbor(v any) string {",
+		"\ts := v.(string)",
+		"\treturn s",
+		"}",
+		"",
+		"func NeighborErr(err error) error {",
+		"\tif err == nil {",
+		"\t\treturn err",
+		"\t}",
+		"\treturn nil",
+		"}",
+		"",
+		"func Target(x int, v any, err error) error {",
+		"\ty := x + 1",
+		"\t_ = y",
+		"\tif err == nil {",
+		"\t\treturn err",
+		"\t}",
+		"\treturn nil",
+		"}",
+		"",
+	}, "\n")
+
+	cases := []struct {
+		name     string
+		post     string
+		verdict  string   // checked when findings decide it; clean edits only need parity
+		comments []string // "rule@line"
+	}{
+		{
+			name: "clean_edit_in_target",
+			post: strings.Replace(base, "\ty := x + 1\n", "\ty := x + 2\n", 1),
+		},
+		{
+			name:     "single_line_finding_in_target",
+			post:     strings.Replace(base, "\t_ = y\n", "\ts := v.(string)\n", 1),
+			verdict:  "REVIEW",
+			comments: []string{"go-unchecked-type-assertion@17"},
+		},
+		{
+			name:     "interior_edit_of_multi_line_finding",
+			post:     strings.TrimSuffix(base, "\t\treturn err\n\t}\n\treturn nil\n}\n") + "\t\treturn err // still inverted\n\t}\n\treturn nil\n}\n",
+			verdict:  "BLOCK",
+			comments: []string{"go-inverted-err-check@18"},
+		},
+		{
+			name: "pure_deletion_below_neighbor",
+			post: strings.Replace(base, "\treturn s\n}\n\nfunc NeighborErr", "\treturn s\n}\nfunc NeighborErr", 1),
+		},
+	}
+
+	summarize := func(out reviewDiffOut) []string {
+		got := []string{}
+		for _, c := range out.Comments {
+			require.Equal(t, rel, c.File)
+			got = append(got, c.Rule+"@"+itoa(c.Line))
+		}
+		return got
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NotEqual(t, base, tc.post, "fixture edit must apply")
+			patch := gitDiffOf(t, rel, base, tc.post)
+
+			preDir := initReviewDiffGitRepo(t, map[string]string{rel: base})
+			preOut := decodeReviewDiff(t, callReview(t, indexedSiblingServer(t, preDir), map[string]any{"diff": patch}))
+
+			postDir := initReviewDiffGitRepo(t, map[string]string{rel: tc.post})
+			postOut := decodeReviewDiff(t, callReview(t, indexedSiblingServer(t, postDir), map[string]any{"diff": patch}))
+
+			want := tc.comments
+			if want == nil {
+				want = []string{}
+			}
+			require.Equal(t, want, summarize(preOut), "Tier 2a (pre-image on disk)")
+			require.Equal(t, want, summarize(postOut), "Tier 2b (post-image on disk)")
+			require.Equal(t, preOut.Verdict, postOut.Verdict, "same patch, same verdict")
+			if tc.verdict != "" {
+				require.Equal(t, tc.verdict, preOut.Verdict)
+			}
+			require.Equal(t, review.CheckRan, preOut.Checks.Rulepack.Status)
+			require.Equal(t, review.CheckRan, postOut.Checks.Rulepack.Status)
+			require.Equal(t, preOut.Checks.Impact.Status, postOut.Checks.Impact.Status)
+		})
+	}
+}
+
+func TestReviewRulepackTargets_RootedSingleReadAndTSXSharing(t *testing.T) {
+	// Full language registry: the prefixed review helper only registers Go.
+	dir := initReviewDiffGitRepo(t, map[string]string{
+		"web/app.tsx":   "export function App(props: any) {\n  return <div>{props.x}</div>;\n}\n",
+		"pkg/widget.go": reviewRulepackFixture,
+	})
+	srv := indexedSiblingServer(t, dir)
+
+	var groups [][]astquery.Target
+	err := srv.collectReviewRulepackTargets(context.Background(),
+		[]string{"web/app.tsx", "pkg/widget.go"}, analysis.RepoRelativePath, "", nil,
+		map[string]bool{"typescript": true, "tsx": true},
+		func(group []astquery.Target, dataBytes int) error {
+			require.Equal(t, len(group[0].Source), dataBytes, "a file's bytes are counted once")
+			groups = append(groups, group)
+			return nil
+		})
+	require.NoError(t, err)
+	require.Len(t, groups, 1, "the Go file is not a requested language and must be skipped before any read")
+	g := groups[0]
+	require.Len(t, g, 2)
+	require.Equal(t, "typescript", g[0].Language)
+	require.Equal(t, "tsx", g[1].Language)
+	for _, tg := range g {
+		require.Nil(t, tg.Confine, "targets carry their bytes; nothing reopens the path")
+		require.NotEmpty(t, tg.Source)
+	}
+	require.Same(t, &g[0].Source[0], &g[1].Source[0], "both grammars share one read")
+}
+
+func TestReviewRulepackMatches_RefusesFileSwappedForOutsideSymlink(t *testing.T) {
+	srv, prefix := setupPrefixedReviewServer(t, map[string]string{
+		"pkg/widget.go": reviewRulepackFixture,
+		"pkg/swap.go":   "package pkg\n",
+	})
+	require.NotEmpty(t, srv.reviewRulepackMatches(context.Background(), []string{"pkg/widget.go"}, analysis.RepoRelativePath, prefix, nil),
+		"regular changed Go files must still be scanned")
+
+	outside := filepath.Join(t.TempDir(), "secret.go")
+	require.NoError(t, os.WriteFile(outside, []byte(reviewRulepackFixture), 0o644))
+
+	var swapAbs string
+	for _, n := range srv.graph.AllNodes() {
+		if n != nil && strings.HasSuffix(filepath.ToSlash(n.FilePath), "pkg/swap.go") {
+			abs, err := srv.resolveNodePath(context.Background(), n)
+			require.NoError(t, err)
+			swapAbs = abs
+			break
+		}
+	}
+	require.NotEmpty(t, swapAbs)
+	require.NoError(t, os.Remove(swapAbs))
+	if err := os.Symlink(outside, swapAbs); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	require.Empty(t, srv.reviewRulepackMatches(context.Background(), []string{"pkg/swap.go"}, analysis.RepoRelativePath, prefix, nil),
+		"a changed file replaced by a link out of the repository must not be read")
+}

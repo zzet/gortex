@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -70,97 +71,158 @@ func (s *Server) reviewAccessPolicy(ctx context.Context, req mcp.CallToolRequest
 	return allowedRepos, repoAllowed, diskReadAllowed, nil
 }
 
-// reviewDiskConfine holds request-scoped confinement guards (symlinkGuard +
-// mutex-guarded pathguard.Confiner) shared safely across concurrent RunBundle
-// workers and ChangeView.ReadFile callbacks.
+// reviewDiskConfine is one repository root held open as an *os.Root. Every
+// read resolves through that descriptor, so no path component or link can
+// leave the root between a confinement check and the open: there is no
+// separate pathname check to race.
 type reviewDiskConfine struct {
-	repoRoot     string
-	symlinkGuard func(absPath string) error
-	confinerMu   sync.Mutex
-	confiner     *pathguard.Confiner
+	root      *os.Root
+	closeOnce sync.Once
+	closeErr  error
 }
 
-func (s *Server) newReviewDiskConfine(ctx context.Context, repoRoot string) *reviewDiskConfine {
-	return newReviewDiskConfineWithGuard(repoRoot, s.symlinkGuardForRequest(ctx))
+// normalizeReviewRoot makes a local repository root absolute so the symlink
+// guard compares it against the indexed roots and later CWD changes cannot
+// move it. Network and device paths are left as they are for the guard to
+// refuse before anything touches the filesystem.
+func normalizeReviewRoot(repoRoot string) (string, error) {
+	if repoRoot == "" {
+		return "", fmt.Errorf("%w: no repository root", errPathEscape)
+	}
+	if pathguard.IsNetworkOrDevicePath(repoRoot) || filepath.IsAbs(repoRoot) {
+		return filepath.Clean(repoRoot), nil
+	}
+	abs, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", err
+	}
+	return abs, nil
 }
 
-func newReviewDiskConfineWithGuard(repoRoot string, symlinkGuard func(absPath string) error) *reviewDiskConfine {
-	c := &reviewDiskConfine{
-		repoRoot:     repoRoot,
-		symlinkGuard: symlinkGuard,
+// openReviewDiskConfineWithGuard checks repoRoot (and its resolved spelling)
+// against symlinkGuard, then opens it as an *os.Root and verifies the opened
+// directory is the one that was checked. The caller must Close it.
+func openReviewDiskConfineWithGuard(repoRoot string, symlinkGuard func(absPath string) error) (*reviewDiskConfine, error) {
+	absRoot, err := normalizeReviewRoot(repoRoot)
+	if err != nil {
+		return nil, err
 	}
-	if repoRoot != "" {
-		c.confiner = pathguard.NewConfiner(repoRoot)
-	}
-	return c
-}
-
-func (c *reviewDiskConfine) checkAbs(abs string) error {
-	if c == nil {
-		return fmt.Errorf("%w: no repository root", errPathEscape)
-	}
-	if c.symlinkGuard != nil {
-		if err := c.symlinkGuard(abs); err != nil {
-			return err
+	if symlinkGuard != nil {
+		if err := symlinkGuard(absRoot); err != nil {
+			return nil, err
 		}
 	}
-	c.confinerMu.Lock()
-	escapes := c.confiner != nil && c.confiner.Escapes(abs)
-	c.confinerMu.Unlock()
-	if escapes {
-		return fmt.Errorf("%w: %q escapes repository root", errPathEscape, abs)
-	}
-	return nil
-}
-
-// targetConfine is a FIFO-safe, concurrency-safe Target.Confine closure for any
-// disk-backed astquery.Target.
-func (c *reviewDiskConfine) targetConfine(abs string) error {
-	if err := c.checkAbs(abs); err != nil {
-		return err
-	}
-	f, err := openRegularFile(abs)
+	canonical, err := pathguard.EvalLinks(absRoot)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return f.Close()
+	if symlinkGuard != nil && canonical != absRoot {
+		if err := symlinkGuard(canonical); err != nil {
+			return nil, err
+		}
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	// SameFile(info, info) loads the lazy Windows file ID now, before the
+	// open, so the identity compared below is the one that was checked.
+	if !info.IsDir() || !os.SameFile(info, info) {
+		return nil, fmt.Errorf("%w: %s is not a directory", errPathEscape, absRoot)
+	}
+	handle, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := handle.Stat(".")
+	if err == nil && !os.SameFile(info, opened) {
+		err = errPhysicalFileMoved
+	}
+	if err == nil {
+		var canonInfo os.FileInfo
+		if canonInfo, err = os.Stat(canonical); err == nil && !os.SameFile(info, canonInfo) {
+			err = errPhysicalFileMoved
+		}
+	}
+	if err != nil {
+		_ = handle.Close()
+		return nil, err
+	}
+	return &reviewDiskConfine{root: handle}, nil
 }
 
-// readRegularBoundedWithinRoot confines rel within repoRoot, refuses non-regular
-// files (FIFOs, sockets, devices, directories) without blocking, enforces
-// astquery.DefaultMaxFileSize (returning errOversized when exceeded), and always
-// returns a non-nil []byte{} on a 0-byte regular file.
+// Close releases the root descriptor. It is safe to call more than once.
+func (c *reviewDiskConfine) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		if c.root != nil {
+			c.closeErr = c.root.Close()
+		}
+	})
+	return c.closeErr
+}
+
+// readRegularBoundedWithinRoot opens rel through the root descriptor, refuses
+// non-regular files (FIFOs, sockets, devices, directories) without blocking,
+// enforces astquery.DefaultMaxFileSize (returning errOversized when exceeded),
+// and reads from that same descriptor. A 0-byte regular file yields a non-nil
+// []byte{}.
 func (c *reviewDiskConfine) readRegularBoundedWithinRoot(rel string) ([]byte, error) {
-	if c == nil || c.repoRoot == "" {
+	if c == nil || c.root == nil {
 		return nil, fmt.Errorf("%w: no repository root", errPathEscape)
 	}
 	rel = cleanRepoRelPath(rel)
 	if rel == "" || rel == "." {
 		return nil, fmt.Errorf("invalid relative path")
 	}
-	abs := filepath.Join(c.repoRoot, filepath.FromSlash(rel))
-	if err := c.checkAbs(abs); err != nil {
-		return nil, err
+	relOS := filepath.FromSlash(rel)
+	if !filepath.IsLocal(relOS) {
+		return nil, fmt.Errorf("%w: %q", errPathEscape, rel)
 	}
-	f, err := openRegularFile(abs)
+	f, err := openRootPhysicalEvidenceFile(c.root, relOS)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if st, serr := f.Stat(); serr == nil && st.Size() > astquery.DefaultMaxFileSize {
-		return nil, errOversized
-	}
-	data, err := io.ReadAll(io.LimitReader(f, astquery.DefaultMaxFileSize+1))
+	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > astquery.DefaultMaxFileSize {
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s (%s)", errNotRegularFile, rel, st.Mode().Type())
+	}
+	if st.Size() > astquery.DefaultMaxFileSize {
 		return nil, errOversized
 	}
+	var buf bytes.Buffer
+	if sz := st.Size(); sz > 0 {
+		buf.Grow(int(sz) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(f, astquery.DefaultMaxFileSize+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > astquery.DefaultMaxFileSize {
+		return nil, errOversized
+	}
+	data := buf.Bytes()
 	if data == nil {
 		data = []byte{}
 	}
 	return data, nil
+}
+
+// readRegularBoundedOneShot opens repoRoot, reads rel through it and closes it
+// again. ChangeView.ReadFile callbacks outlive the request's prepare step, so
+// they use this rather than hold a descriptor nobody would close.
+func readRegularBoundedOneShot(repoRoot, rel string, symlinkGuard func(absPath string) error) ([]byte, error) {
+	conf, err := openReviewDiskConfineWithGuard(repoRoot, symlinkGuard)
+	if err != nil {
+		return nil, err
+	}
+	defer conf.Close()
+	return conf.readRegularBoundedWithinRoot(rel)
 }
 
 type reviewChangesetOpts struct {
@@ -194,7 +256,6 @@ const (
 	tier1NewFile
 	tier2aPatchedDisk
 	tier2bDiskPostImg
-	tier3Start1
 	tier3Partial
 	tierOnDisk
 )
@@ -497,7 +558,16 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	}
 
 	graphReader := s.readerFor(ctx)
-	diskConfine := s.newReviewDiskConfine(ctx, opts.repoRoot)
+	symlinkGuard := s.symlinkGuardForRequest(ctx)
+	absRoot, err := normalizeReviewRoot(opts.repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	diskConfine, err := openReviewDiskConfineWithGuard(absRoot, symlinkGuard)
+	if err != nil {
+		return nil, err
+	}
+	defer diskConfine.Close()
 
 	reportHunks, fileChanges := analysis.ReportHunksAndChanges(parsed)
 	matchSpans := analysis.MatchSpansFromParsed(parsed)
@@ -513,7 +583,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 			if !diskReadAllowed {
 				return nil, false
 			}
-			data, rerr := diskConfine.readRegularBoundedWithinRoot(relPath)
+			data, rerr := readRegularBoundedOneShot(absRoot, relPath, symlinkGuard)
 			if rerr != nil {
 				return nil, false
 			}
@@ -547,6 +617,11 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	for i, f := range parsed {
 		fs := &fileStates[i]
 		fs.fd = f
+		if f.Malformed {
+			// git produced something the parser could not verify; it is
+			// reported as skipped by buildReviewChecks, never as clean.
+			continue
+		}
 		if f.Kind == analysis.FileDeleted {
 			fs.impactMatched = !f.UnsafeOldPath
 			continue
@@ -655,6 +730,25 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	}, nil
 }
 
+// rejectMalformedDiff returns an "invalid unified diff" error for the first
+// parsed entry the parser flagged as malformed.
+func rejectMalformedDiff(parsed []analysis.UnifiedFileDiff) error {
+	for _, f := range parsed {
+		if !f.Malformed {
+			continue
+		}
+		reason := f.MalformedReason
+		if reason == "" {
+			reason = "malformed patch entry"
+		}
+		if name := f.Path(); name != "" {
+			return fmt.Errorf("invalid unified diff for %q: %s", name, reason)
+		}
+		return fmt.Errorf("invalid unified diff: %s", reason)
+	}
+	return nil
+}
+
 func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChangesetOpts, repoAllowed, diskReadAllowed bool) (*preparedChangeset, error) {
 	if strings.TrimSpace(opts.diffText) == "" {
 		var cv *review.ChangeView
@@ -672,9 +766,11 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				Rulepack: review.CheckStatus{Status: review.CheckNotApplicable, Reason: "empty diff"},
 				Impact:   review.CheckStatus{Status: review.CheckNotApplicable, Reason: "empty diff"},
 			},
-			rawDiff:         "",
-			repoAllowed:     repoAllowed,
-			diskReadAllowed: diskReadAllowed,
+			rawDiff:     "",
+			repoAllowed: repoAllowed,
+			// No changed files need repo-local rules, previews or disk
+			// reads, and this keeps a rejected root failing closed here too.
+			diskReadAllowed: false,
 		}, nil
 	}
 
@@ -682,14 +778,38 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	if len(parsed) == 0 {
 		return nil, fmt.Errorf("invalid unified diff: no file headers or hunks found")
 	}
+	// A pasted patch is the only evidence for an off-disk change, so an entry
+	// that is not a complete patch (bad hunk header, body disagreeing with its
+	// counts, zero-hunk modification without mode metadata, ...) must not reach
+	// a verdict at all.
+	if err := rejectMalformedDiff(parsed); err != nil {
+		return nil, err
+	}
 
 	var graphReader graph.Reader
 	if repoAllowed {
 		graphReader = s.readerFor(ctx)
 	}
-	var diskConfine *reviewDiskConfine
+	var (
+		diskConfine  *reviewDiskConfine
+		absRoot      string
+		symlinkGuard func(absPath string) error
+	)
 	if diskReadAllowed {
-		diskConfine = s.newReviewDiskConfine(ctx, opts.repoRoot)
+		symlinkGuard = s.symlinkGuardForRequest(ctx)
+		var err error
+		if absRoot, err = normalizeReviewRoot(opts.repoRoot); err == nil {
+			diskConfine, err = openReviewDiskConfineWithGuard(absRoot, symlinkGuard)
+		}
+		if err != nil {
+			// A root the guard refuses (or that cannot be opened) turns off
+			// every disk-backed step for this request: Step A, ReadFile,
+			// repo-local review rules and previews downstream.
+			diskConfine = nil
+			diskReadAllowed = false
+		} else {
+			defer diskConfine.Close()
+		}
 	}
 
 	touchedPaths := make(map[string]bool, len(parsed)*2)
@@ -883,8 +1003,20 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				invalidatePath(f.NewPath, true)
 				fs.impactMatched = repoAllowed && !f.UnsafeOldPath && !f.UnsafeNewPath
 			case analysis.FileModified:
+				// Only a mode change (old mode + new mode) survives
+				// rejectMalformedDiff here; it carries no content.
 				invalidatePath(f.NewPath, true)
 			case analysis.FileAdded:
+				if f.Copied {
+					// A 100% copy: its contents are not in the diff, so
+					// there is nothing to scan and an empty buffer would
+					// pass as a clean file.
+					invalidatePath(f.NewPath, true)
+					if fs.rulepackEligible {
+						fs.rulepackErrored = true
+					}
+					continue
+				}
 				delete(verifiedPostDisk, cleanRepoRelPath(f.NewPath))
 				clearLineMap(f.NewPath)
 				emptyBuf := []byte{}
@@ -912,7 +1044,10 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		if f.Kind == analysis.FileAdded {
 			delete(verifiedPostDisk, cleanRepoRelPath(f.NewPath))
 			clearLineMap(f.NewPath)
-			if len(f.Hunks) == 1 && f.Hunks[0].NewStart == 1 {
+			// The single hunk must be the whole file: no old side (a partial
+			// copy diffs against its source and is not), starting at line 1,
+			// with every declared new-side line present.
+			if isCompleteAddedFile(f) {
 				buf, aerr := assembleAddedFileBounded(f.Hunks[0], astquery.DefaultMaxFileSize)
 				if errors.Is(aerr, errOversized) {
 					clearSource(f.NewPath)
@@ -942,7 +1077,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			}
 			// Non-standard FileAdded falls through to Tier 3 (partial).
 			clearSource(f.NewPath)
-			if err := enqueueTier3File(ctx, opts, i, fs, pass1, true); err != nil {
+			if err := enqueueTier3File(ctx, opts, i, fs, pass1); err != nil {
 				return nil, err
 			}
 			continue
@@ -1057,6 +1192,9 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 					fs.impactMatched = f.Kind != analysis.FileRenamed || (!f.UnsafeOldPath && !f.UnsafeNewPath)
 					for _, h := range f.Hunks {
 						matchSpans = append(matchSpans, h.EditedNewSpans...)
+						// Same edited-span scope as Tier 2a, so the verdict does
+						// not depend on whether the patch is already on disk.
+						fs.editedNewSpans = append(fs.editedNewSpans, h.EditedNewSpans...)
 					}
 					clearSource(f.NewPath)
 					clearLineMap(f.NewPath)
@@ -1115,7 +1253,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 
 		// Tier 3: Off-disk or diverged file.
 		invalidatePath(f.NewPath, true)
-		if err := enqueueTier3File(ctx, opts, i, fs, pass1, false); err != nil {
+		if err := enqueueTier3File(ctx, opts, i, fs, pass1); err != nil {
 			return nil, err
 		}
 	}
@@ -1127,20 +1265,13 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			if relPath == "" || relPath == "." {
 				return nil, false
 			}
-			if touchedPaths[relPath] {
-				if !verifiedPostDisk[relPath] || !diskReadAllowed || diskConfine == nil {
-					return nil, false
-				}
-				data, rerr := diskConfine.readRegularBoundedWithinRoot(relPath)
-				if rerr != nil {
-					return nil, false
-				}
-				return data, true
-			}
-			if !diskReadAllowed || diskConfine == nil {
+			if !diskReadAllowed {
 				return nil, false
 			}
-			data, rerr := diskConfine.readRegularBoundedWithinRoot(relPath)
+			if touchedPaths[relPath] && !verifiedPostDisk[relPath] {
+				return nil, false
+			}
+			data, rerr := readRegularBoundedOneShot(absRoot, relPath, symlinkGuard)
 			if rerr != nil {
 				return nil, false
 			}
@@ -1170,13 +1301,6 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		switch meta.tier {
 		case tier1NewFile, tier2aPatchedDisk, tier2bDiskPostImg:
 			fs.rulepackParseErr = true
-		case tier3Start1:
-			// Downgrade to partial and optionally queue Pass 2 per language.
-			fs.tier = tier3Partial
-			fs.rulepackParseErr = true
-			if err := queueTier3Pass2(ctx, meta, fs, pass2); err != nil {
-				return nil, err
-			}
 		case tier3Partial:
 			fs.rulepackParseErr = true
 			if err := queueTier3Pass2(ctx, meta, fs, pass2); err != nil {
@@ -1213,17 +1337,17 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				m.File = meta.relPath
 				finalMatches = append(finalMatches, m)
 			case tier2aPatchedDisk:
-				endLine := m.EndLine
-				if endLine < m.Line {
-					endLine = m.Line
-				}
-				if overlapsAnySpan(fileStates[meta.fileIdx].editedNewSpans, m.Line, endLine) {
+				if matchOverlapsEditedSpans(fileStates[meta.fileIdx].editedNewSpans, m) {
 					m.File = meta.relPath
 					finalMatches = append(finalMatches, m)
 				}
 			case tier2bDiskPostImg:
-				tier2bMatches = append(tier2bMatches, cm)
-			case tier3Start1, tier3Partial:
+				// Filtered before grounding so out-of-edit matches skip
+				// enrichment and graph grounding entirely.
+				if matchOverlapsEditedSpans(fileStates[meta.fileIdx].editedNewSpans, m) {
+					tier2bMatches = append(tier2bMatches, cm)
+				}
+			case tier3Partial:
 				offset := meta.newStart - 1 - meta.headerLines
 				m.Line += offset
 				m.EndLine += offset
@@ -1315,6 +1439,27 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	}, nil
 }
 
+// matchOverlapsEditedSpans reports whether a rulepack match touches any edited
+// new-side span. Tier 2a and Tier 2b both use it, so the same patch yields the
+// same findings whether disk holds its pre-image or its post-image.
+func matchOverlapsEditedSpans(spans []analysis.MatchSpan, m astquery.Match) bool {
+	endLine := m.EndLine
+	if endLine < m.Line {
+		endLine = m.Line
+	}
+	return overlapsAnySpan(spans, m.Line, endLine)
+}
+
+// isCompleteAddedFile reports whether an added-file entry carries the entire
+// new file in one well-formed hunk, so its reconstruction is the full file.
+func isCompleteAddedFile(f analysis.UnifiedFileDiff) bool {
+	if f.Kind != analysis.FileAdded || f.Malformed || f.Copied || len(f.Hunks) != 1 {
+		return false
+	}
+	h := f.Hunks[0]
+	return !h.Malformed && h.OldCount == 0 && h.NewStart == 1 && h.NewLinesSeen == h.NewCount
+}
+
 func (s *Server) buildReviewChecks(
 	opts reviewChangesetOpts,
 	graphReader graph.Reader,
@@ -1339,6 +1484,13 @@ func (s *Server) buildReviewChecks(
 		}
 	)
 	for _, fs := range fileStates {
+		// Checked before eligibility so a malformed entry can never be
+		// skipped silently as "not a review-language file".
+		if fs.fd.Malformed {
+			rpSkipped++
+			addRPReason("malformed or incomplete diff")
+			continue
+		}
 		if !fs.rulepackEligible {
 			continue
 		}
@@ -1352,16 +1504,20 @@ func (s *Server) buildReviewChecks(
 			addRPReason("file could not be read or parsed")
 			continue
 		}
+		// A hunk-only scan is partial whether or not it parsed cleanly.
+		if fs.tier == tier3Partial {
+			rpSkipped++
+			hasPartialScan = true
+			if fs.rulepackParseErr {
+				addRPReason("syntax error during AST parse")
+			}
+			addRPReason("scanned from partial diff hunk without full file context")
+			continue
+		}
 		if fs.rulepackParseErr {
 			rpSkipped++
 			hasPartialScan = true
 			addRPReason("syntax error during AST parse")
-			continue
-		}
-		if fs.tier == tier3Partial {
-			rpSkipped++
-			hasPartialScan = true
-			addRPReason("scanned from partial diff hunk without full file context")
 			continue
 		}
 		rpChecked++
@@ -1430,10 +1586,13 @@ func (s *Server) buildReviewChecks(
 	for _, fs := range fileStates {
 		f := fs.fd
 		switch {
+		case f.Malformed:
+			impSkipped++
+			continue
 		case f.Kind == analysis.FileAdded:
 			// New files have no indexed callers in the graph yet.
 			continue
-		case f.Kind == analysis.FileModified && !f.Binary && len(f.Hunks) == 0:
+		case f.Kind == analysis.FileModified && !f.Binary && len(f.Hunks) == 0 && f.ModeChange:
 			// Mode-only change (chmod).
 			continue
 		case f.Binary:
@@ -1746,15 +1905,21 @@ func extractHunkNewSideBounded(h analysis.UnifiedHunk, maxBytes int) (text strin
 	return b.String(), newCount, nil
 }
 
-func enqueueTier3File(ctx context.Context, _ reviewChangesetOpts, fileIdx int, fs *reviewFileState, pass1 *reviewBatchRunner, forcePartial bool) error {
+func enqueueTier3File(ctx context.Context, _ reviewChangesetOpts, fileIdx int, fs *reviewFileState, pass1 *reviewBatchRunner) error {
 	f := fs.fd
 	if !fs.rulepackEligible {
 		return nil
 	}
 
-	// Single contiguous hunk starting at line 1 (unless forced partial, e.g.,
-	// non-standard FileAdded).
-	if !forcePartial && len(f.Hunks) == 1 && f.Hunks[0].NewStart == 1 {
+	// Every Tier 3 scan is partial: a hunk shows only part of the file, so even
+	// a fragment that parses cleanly may omit later declarations, and its
+	// Rulepack check must never read as a full pass.
+	fs.tier = tier3Partial
+
+	// Single contiguous hunk starting at line 1: try the raw fragment first,
+	// keeping any findings it yields, and queue a wrapped/dedented Pass 2 only
+	// if it fails to parse.
+	if len(f.Hunks) == 1 && f.Hunks[0].NewStart == 1 {
 		rawHunk, newCount, err := extractHunkNewSideBounded(f.Hunks[0], astquery.DefaultMaxFileSize)
 		if errors.Is(err, errOversized) {
 			fs.oversized = true
@@ -1764,10 +1929,8 @@ func enqueueTier3File(ctx context.Context, _ reviewChangesetOpts, fileIdx int, f
 		if newCount == 0 {
 			// Guard newCount == 0 (pure deletion): never underflow EndLine or
 			// invoke astquery on an empty hunk.
-			fs.tier = tier3Partial
 			return nil
 		}
-		fs.tier = tier3Start1
 		p2Kind := pass2None
 		switch fs.lang {
 		case "go":
@@ -1790,7 +1953,7 @@ func enqueueTier3File(ctx context.Context, _ reviewChangesetOpts, fileIdx int, f
 			Source:   []byte(rawHunk),
 		}, batchTargetMeta{
 			fileIdx:     fileIdx,
-			tier:        tier3Start1,
+			tier:        tier3Partial,
 			relPath:     f.NewPath,
 			hunkIdx:     0,
 			headerLines: 0,
@@ -1802,9 +1965,7 @@ func enqueueTier3File(ctx context.Context, _ reviewChangesetOpts, fileIdx int, f
 		})
 	}
 
-	// Mid-file (NewStart > 1), multi-hunk, or non-standard FileAdded: always
-	// mark tier3Partial so 0 findings never return APPROVE.
-	fs.tier = tier3Partial
+	// Mid-file (NewStart > 1) or multi-hunk.
 	for hi, h := range f.Hunks {
 		rawHunk, newCount, err := extractHunkNewSideBounded(h, astquery.DefaultMaxFileSize)
 		if errors.Is(err, errOversized) {
@@ -2018,18 +2179,23 @@ func dedentPython(s string) (string, int) {
 	return b.String(), len(prefix)
 }
 
-// reviewTargetsForChangedFiles resolves O(len(changedFiles)) astquery.Targets
-// via 1-row PK GetNode lookup (falling back to GetFileNodes on PK miss),
-// preserving .tsx dual-grammar targets, allowedRepos, prefix-shadow safety, and
-// FIFO-safe confinement.
-func (s *Server) reviewTargetsForChangedFiles(
+// collectReviewRulepackTargets resolves each changed file to its file node
+// (1-row PK GetNode, falling back to GetFileNodes), skips files no review
+// detector covers before any disk I/O, and reads each remaining file once
+// through an *os.Root opened on the checkout that owns it. emit receives one
+// or two targets per file (a .tsx file is scanned by both the typescript and
+// tsx grammars, sharing one read-only Source slice) and the file's byte size.
+func (s *Server) collectReviewRulepackTargets(
 	ctx context.Context,
 	changedFiles []string,
 	domain analysis.PathDomain,
 	repoPrefix string,
 	allowedRepos map[string]bool,
-) []astquery.Target {
-	if s.graph == nil {
+	allowedLangs map[string]bool,
+	emit func(group []astquery.Target, dataBytes int) error,
+) error {
+	reader := s.readerFor(ctx)
+	if reader == nil {
 		return nil
 	}
 	changed := reviewChangedGraphPaths(changedFiles, domain, repoPrefix)
@@ -2043,23 +2209,34 @@ func (s *Server) reviewTargetsForChangedFiles(
 	sort.Strings(keys)
 
 	symlinkGuard := s.symlinkGuardForRequest(ctx)
+	// A failed open is cached as nil so a refused root is not retried per file.
 	confines := make(map[string]*reviewDiskConfine)
-	confineForRoot := func(root string) func(string) error {
-		conf := confines[root]
-		if conf == nil {
-			conf = newReviewDiskConfineWithGuard(root, symlinkGuard)
+	defer func() {
+		for _, c := range confines {
+			_ = c.Close()
+		}
+	}()
+	confineFor := func(root string) *reviewDiskConfine {
+		conf, seen := confines[root]
+		if !seen {
+			var err error
+			if conf, err = openReviewDiskConfineWithGuard(root, symlinkGuard); err != nil {
+				conf = nil
+			}
 			confines[root] = conf
 		}
-		return conf.targetConfine
+		return conf
 	}
 
-	out := make([]astquery.Target, 0, len(keys))
 	for _, gk := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var fileNode *graph.Node
-		if n := s.graph.GetNode(gk); n != nil && n.Kind == graph.KindFile {
+		if n := reader.GetNode(gk); n != nil && n.Kind == graph.KindFile {
 			fileNode = n
 		} else {
-			for _, cn := range s.graph.GetFileNodes(gk) {
+			for _, cn := range reader.GetFileNodes(gk) {
 				if cn != nil && cn.Kind == graph.KindFile {
 					fileNode = cn
 					break
@@ -2072,37 +2249,123 @@ func (s *Server) reviewTargetsForChangedFiles(
 		if allowedRepos != nil && fileNode.RepoPrefix != "" && !allowedRepos[fileNode.RepoPrefix] {
 			continue
 		}
-		abs, err := s.resolveNodePath(ctx, fileNode)
-		if err != nil {
+		lang := strings.ToLower(fileNode.Language)
+		isTSX := lang == "typescript" && strings.HasSuffix(strings.ToLower(fileNode.FilePath), ".tsx")
+		wantBase := allowedLangs[lang]
+		wantTSX := isTSX && allowedLangs["tsx"]
+		if !wantBase && !wantTSX {
 			continue
 		}
-		root := ""
-		if fileNode.RepoPrefix != "" && s.multiIndexer != nil {
-			if r, ok := s.multiIndexer.RepoRoot(fileNode.RepoPrefix); ok {
-				root = r
-			}
-		} else if s.indexer != nil {
-			root = s.indexer.RootPath()
+		abs, err := s.resolveNodePath(ctx, fileNode)
+		if err != nil || astquery.IsTestPath(abs) {
+			continue
 		}
-		if vr := requestViewPathRoot(ctx); vr.serves(fileNode.RepoPrefix) && !requestReadsCommittedTree(ctx) {
-			root = vr.root
+		root, rel, ok := s.reviewCheckoutRelPath(ctx, fileNode, abs)
+		if !ok {
+			continue
 		}
-		confine := confineForRoot(root)
-		lang := strings.ToLower(fileNode.Language)
-		out = append(out, astquery.Target{
-			AbsPath:   abs,
-			GraphPath: fileNode.FilePath,
-			Language:  lang,
-			Confine:   confine,
-		})
-		if lang == "typescript" && strings.HasSuffix(strings.ToLower(fileNode.FilePath), ".tsx") {
-			out = append(out, astquery.Target{
-				AbsPath:   abs,
-				GraphPath: fileNode.FilePath,
-				Language:  "tsx",
-				Confine:   confine,
-			})
+		conf := confineFor(root)
+		if conf == nil {
+			continue
+		}
+		data, rerr := conf.readRegularBoundedWithinRoot(filepath.ToSlash(rel))
+		if rerr != nil {
+			continue
+		}
+		group := make([]astquery.Target, 0, 2)
+		if wantBase {
+			group = append(group, astquery.Target{AbsPath: abs, GraphPath: fileNode.FilePath, Language: lang, Source: data})
+		}
+		if wantTSX {
+			group = append(group, astquery.Target{AbsPath: abs, GraphPath: fileNode.FilePath, Language: "tsx", Source: data})
+		}
+		if err := emit(group, len(data)); err != nil {
+			return err
 		}
 	}
-	return out
+	return nil
+}
+
+// reviewCheckoutRelPath finds the checkout root that owns abs, the same way
+// resolveNodePath chose it: a routed view answers outright; otherwise a linked
+// worktree of the node's repository, then the repository's main root.
+func (s *Server) reviewCheckoutRelPath(ctx context.Context, fileNode *graph.Node, abs string) (root, rel string, ok bool) {
+	var candidates []string
+	if vr := requestViewPathRoot(ctx); vr.serves(fileNode.RepoPrefix) && !requestReadsCommittedTree(ctx) {
+		candidates = []string{vr.root}
+	} else {
+		var mainRoot string
+		if s.multiIndexer != nil {
+			mainRoot, _ = s.multiIndexer.RepoRoot(fileNode.RepoPrefix)
+		} else if s.indexer != nil {
+			mainRoot = s.indexer.RootPath()
+		}
+		if s.multiIndexer != nil && mainRoot != "" {
+			candidates = append(candidates, s.multiIndexer.LinkedWorktreeRoots(mainRoot)...)
+		}
+		if mainRoot != "" {
+			candidates = append(candidates, mainRoot)
+		}
+	}
+	for _, cand := range candidates {
+		if r, within := relativeWithinRoot(cand, abs); within && filepath.IsLocal(r) {
+			return cand, r, true
+		}
+	}
+	return "", "", false
+}
+
+// runReviewRulepackChangedFiles runs the review detector bundle over the
+// changed files, flushing a batch before it would exceed reviewBatchCapBytes
+// so peak Source memory stays bounded.
+func (s *Server) runReviewRulepackChangedFiles(
+	ctx context.Context,
+	changedFiles []string,
+	domain analysis.PathDomain,
+	repoPrefix string,
+	allowedRepos map[string]bool,
+) []astquery.Match {
+	detectorNames, reviewLangs, _ := reviewDetectorCatalog()
+	if len(detectorNames) == 0 {
+		return nil
+	}
+	var (
+		batch      []astquery.Target
+		batchBytes int
+		collected  []astquery.Match
+	)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		bundleResults, _ := astquery.RunBundle(ctx, astquery.BundleOptions{
+			Detectors:    detectorNames,
+			Targets:      batch,
+			Resolver:     astquery.DefaultLanguageResolver,
+			Limit:        5000,
+			ExcludeTests: true,
+		})
+		for _, dr := range bundleResults {
+			if dr.Err != nil {
+				continue
+			}
+			collected = append(collected, dr.Result.Matches...)
+		}
+		for i := range batch {
+			batch[i].Source = nil
+		}
+		batch = batch[:0]
+		batchBytes = 0
+	}
+	_ = s.collectReviewRulepackTargets(ctx, changedFiles, domain, repoPrefix, allowedRepos, reviewLangs,
+		func(group []astquery.Target, dataBytes int) error {
+			if len(batch) > 0 && batchBytes+dataBytes > reviewBatchCapBytes {
+				flush()
+			}
+			batch = append(batch, group...)
+			batchBytes += dataBytes
+			return nil
+		})
+	flush()
+	return collected
 }

@@ -543,9 +543,10 @@ func TestReview_PastedDiff(t *testing.T) {
 	dir, _ := reviewGitRepo(t)
 	srv := indexedSiblingServer(t, dir)
 
+	// A complete brand-new file: a hunk-only modification stays partial.
 	diff := "diff --git a/x.go b/x.go\n" +
-		"--- a/x.go\n+++ b/x.go\n" +
-		"@@ -1,1 +1,2 @@\n package x\n+var Added = 1\n"
+		"new file mode 100644\n--- /dev/null\n+++ b/x.go\n" +
+		"@@ -0,0 +1,2 @@\n+package x\n+var Added = 1\n"
 	out := decodeReview(t, callReview(t, srv, map[string]any{
 		"diff": diff,
 	}))
@@ -954,9 +955,10 @@ func TestReviewPack_PastedDiffApproves(t *testing.T) {
 	dir, _ := reviewGitRepo(t)
 	srv := indexedSiblingServer(t, dir)
 
+	// A complete brand-new file: a hunk-only modification stays partial.
 	diff := "diff --git a/x.go b/x.go\n" +
-		"--- a/x.go\n+++ b/x.go\n" +
-		"@@ -1,1 +1,2 @@\n package x\n+var Added = 1\n"
+		"new file mode 100644\n--- /dev/null\n+++ b/x.go\n" +
+		"@@ -0,0 +1,2 @@\n+package x\n+var Added = 1\n"
 	out := decodeReviewPack(t, callReviewPack(t, srv, map[string]any{
 		"diff": diff,
 	}))

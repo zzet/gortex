@@ -317,7 +317,7 @@ func TestReviewDiff_ReproFixtureTiersAndSingleParse(t *testing.T) {
 		// Trailing-blank-line diff & plain diff -u with tab timestamp and spaces.
 		plainDiffU := "--- my dir/file name.go\t2026-01-01 00:00:00 +0000\n" +
 			"+++ my dir/file name.go\t2026-01-02 00:00:00 +0000\n" +
-			"@@ -1,4 +1,5 @@\n" +
+			"@@ -1,5 +1,6 @@\n" +
 			" package p\n" +
 			" func F(v any) string {\n" +
 			"+\ts := v.(string)\n" +
@@ -397,15 +397,16 @@ func TestReviewDiff_SyntaxBrokenParseErrorsAndTier3Fragments(t *testing.T) {
 		require.Equal(t, "REVIEW", outDel.Verdict)
 		require.Equal(t, review.CheckPartial, outDel.Checks.Rulepack.Status)
 
-		// Comment-before-package header at NewStart == 1 -> clean parse, CheckRan!
+		// Comment-before-package header at NewStart == 1 parses cleanly, but a
+		// hunk is still only part of the file: partial, never APPROVE.
 		commentPkg := "diff --git a/pkg/c.go b/pkg/c.go\n--- a/pkg/c.go\n+++ b/pkg/c.go\n@@ -1,3 +1,4 @@\n // license header\n package c\n+var Added = 1\n func OK() {}\n"
 		outComment := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": commentPkg}))
-		require.Equal(t, "APPROVE", outComment.Verdict)
-		require.Equal(t, review.CheckRan, outComment.Checks.Rulepack.Status)
+		require.Equal(t, "REVIEW", outComment.Verdict)
+		require.Equal(t, review.CheckPartial, outComment.Checks.Rulepack.Status)
 		require.Equal(t, review.CheckSkipped, outComment.Checks.Impact.Status)
 
 		// Truncated package-prefixed NewStart == 1 hunk skips futile Pass-2 wrap (1 parse only!).
-		truncPkg := "diff --git a/pkg/tp.go b/pkg/tp.go\n--- a/pkg/tp.go\n+++ b/pkg/tp.go\n@@ -1,3 +1,3 @@\n package tp\n func Broken( {\n+var X = 1\n"
+		truncPkg := "diff --git a/pkg/tp.go b/pkg/tp.go\n--- a/pkg/tp.go\n+++ b/pkg/tp.go\n@@ -1,2 +1,3 @@\n package tp\n func Broken( {\n+var X = 1\n"
 		before = parser.ParseCount()
 		outTrunc := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": truncPkg}))
 		after = parser.ParseCount()
@@ -437,7 +438,7 @@ func TestReviewDiff_SyntaxBrokenParseErrorsAndTier3Fragments(t *testing.T) {
 		require.Equal(t, 2, outStmt.Comments[0].Line)
 
 		// Truncated multi-line inverted-err-check at end of hunk exercises EndLine clamping <= newStart+newCount-1.
-		clampFrag := "diff --git a/pkg/clamp.go b/pkg/clamp.go\n--- a/pkg/clamp.go\n+++ b/pkg/clamp.go\n@@ -20,1 +20,2 @@\n+\tif err == nil {\n+\t\treturn err\n"
+		clampFrag := "diff --git a/pkg/clamp.go b/pkg/clamp.go\n--- a/pkg/clamp.go\n+++ b/pkg/clamp.go\n@@ -20,0 +20,2 @@\n+\tif err == nil {\n+\t\treturn err\n"
 		outClamp := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": clampFrag}))
 		require.Equal(t, review.CheckPartial, outClamp.Checks.Rulepack.Status)
 		for _, c := range outClamp.Comments {
@@ -477,7 +478,7 @@ func TestReviewDiff_SyntaxBrokenParseErrorsAndTier3Fragments(t *testing.T) {
 		require.NotContains(t, humanGo, "the deterministic rulepack passed")
 
 		// Clean off-disk MODIFIED .ts file without use_llm -> REVIEW (impact skipped, rulepack not_applicable).
-		modTS := "diff --git a/web/app.ts b/web/app.ts\n--- a/web/app.ts\n+++ b/web/app.ts\n@@ -1,2 +1,3 @@\n export const a = 1;\n+export const b = 2;\n"
+		modTS := "diff --git a/web/app.ts b/web/app.ts\n--- a/web/app.ts\n+++ b/web/app.ts\n@@ -1,1 +1,2 @@\n export const a = 1;\n+export const b = 2;\n"
 		outTS := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": modTS}))
 		require.Equal(t, "REVIEW", outTS.Verdict)
 		require.Equal(t, review.CheckNotApplicable, outTS.Checks.Rulepack.Status)
@@ -559,7 +560,7 @@ func TestReviewDiff_OversizedBinaryAndChunkedBatching(t *testing.T) {
 		require.Equal(t, 1, outT1.Checks.Rulepack.FilesSkipped)
 
 		// >4 MiB Tier 2a: 3.95 MiB disk file growing past 4 MiB with NewStart==1 hunk
-		// must short-circuit into FilesSkipped (NOT fall through to Tier 3 Start1 -> CheckRan!)
+		// must short-circuit into FilesSkipped (NOT fall through to a Tier 3 partial scan)
 		// AND preserve EditedOldSpans impact!
 		pad := "// " + strings.Repeat("a", 1024) + "\n"
 		near4MiB := "package pkg\n\nfunc Touch() {}\n" + strings.Repeat(pad, 3980) // ~4.08M? Wait: 3980*1028 = 4,091,440 < 4,194,304 (4 MiB)!
@@ -569,7 +570,7 @@ func TestReviewDiff_OversizedBinaryAndChunkedBatching(t *testing.T) {
 		growPatch := "diff --git a/pkg/near.go b/pkg/near.go\n--- a/pkg/near.go\n+++ b/pkg/near.go\n@@ -1,3 +1,4 @@\n package pkg\n \n func Touch() {}\n+// " + strings.Repeat("z", 200*1024) + "\n"
 		outNear := decodeReviewDiff(t, callReview(t, srvDisk, map[string]any{"diff": growPatch}))
 		require.Equal(t, "REVIEW", outNear.Verdict)
-		require.Equal(t, review.CheckSkipped, outNear.Checks.Rulepack.Status, "errOversized must NOT fall through to Tier 3 NewStart==1")
+		require.Equal(t, review.CheckSkipped, outNear.Checks.Rulepack.Status, "errOversized must short-circuit, not fall through to a Tier 3 partial scan")
 		require.Equal(t, 1, outNear.Checks.Rulepack.FilesSkipped)
 		require.Equal(t, review.CheckRan, outNear.Checks.Impact.Status, "EditedOldSpans impact must be preserved when Tier 2a anchors matched")
 
@@ -659,7 +660,7 @@ func TestReviewDiff_Tier2aStaleGroundingSymbolOnlyGraphAndStandalone(t *testing.
 			"diff --git a/pkg/q.go b/pkg/q.go",
 			"--- a/pkg/q.go",
 			"+++ b/pkg/q.go",
-			"@@ -5,4 +5,6 @@ type DB interface{ Query(string) }",
+			"@@ -5,4 +5,5 @@ type DB interface{ Query(string) }",
 			" func Fetch(db DB, ids []string) {",
 			"-\t_ = db",
 			"-\t_ = ids",
@@ -1085,12 +1086,29 @@ func TestReviewDiff_SecurityIsolationViewsAndMultiCommit(t *testing.T) {
 		require.NoError(t, os.WriteFile(secretPath, []byte("package b\n\nfunc Secret(v any) { s := v.(string); _ = s }\n"), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(rootA, "ok.go"), []byte("package a\n"), 0o644))
 
-		srv := critiqueTestServer(t)
-		confine := srv.newReviewDiskConfine(t.Context(), rootA)
-		// Outside-root path must be refused even without symlinks.
-		require.Error(t, confine.targetConfine(secretPath), "targetConfine must refuse path outside repo root")
+		require.NoError(t, os.WriteFile(filepath.Join(rootA, "empty.go"), nil, 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(rootA, "dir.go"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(rootA, "big.go"), make([]byte, astquery.DefaultMaxFileSize+1), 0o644))
 
-		// Concurrent Confiner reads under -race (always runs on all platforms).
+		confine, err := openReviewDiskConfineWithGuard(rootA, nil)
+		require.NoError(t, err)
+		defer confine.Close()
+
+		// Escapes are refused by the root descriptor itself.
+		_, err = confine.readRegularBoundedWithinRoot("../repo-b/secret.go")
+		require.Error(t, err, "relative escape must be refused")
+		_, err = confine.readRegularBoundedWithinRoot(secretPath)
+		require.Error(t, err, "absolute path must be refused")
+		_, err = confine.readRegularBoundedWithinRoot("dir.go")
+		require.ErrorIs(t, err, errNotRegularFile, "directory must be refused as non-regular")
+		_, err = confine.readRegularBoundedWithinRoot("big.go")
+		require.ErrorIs(t, err, errOversized)
+		empty, err := confine.readRegularBoundedWithinRoot("empty.go")
+		require.NoError(t, err)
+		require.NotNil(t, empty, "0-byte regular file must read as non-nil []byte{}")
+		require.Empty(t, empty)
+
+		// Concurrent reads through one root under -race.
 		done := make(chan error, 8)
 		for i := 0; i < 8; i++ {
 			go func() {
@@ -1106,9 +1124,42 @@ func TestReviewDiff_SecurityIsolationViewsAndMultiCommit(t *testing.T) {
 		linkPath := filepath.Join(rootA, "link.go")
 		if err := os.Symlink(secretPath, linkPath); err == nil {
 			_, err = confine.readRegularBoundedWithinRoot("link.go")
-			require.Error(t, err, "cross-repo symlink must be refused by Confiner")
-			require.Error(t, confine.targetConfine(linkPath), "targetConfine must refuse cross-repo symlink")
+			require.Error(t, err, "cross-repo symlink must be refused by the root descriptor")
+			_, err = readRegularBoundedOneShot(rootA, "link.go", nil)
+			require.Error(t, err, "one-shot reads must refuse the cross-repo symlink too")
 		}
+
+		require.NoError(t, confine.Close())
+		require.NoError(t, confine.Close(), "Close must be idempotent")
+	})
+
+	t.Run("relative_repo_root_and_refused_root_fail_closed", func(t *testing.T) {
+		dir := initReviewDiffGitRepo(t, map[string]string{"pkg/a.go": "package pkg\n"})
+		srv := indexedSiblingServer(t, dir)
+		guard := srv.symlinkGuardForRequest(t.Context())
+
+		t.Chdir(dir)
+		conf, err := openReviewDiskConfineWithGuard(".", guard)
+		require.NoError(t, err, "relative repo root must resolve to the indexed absolute root")
+		data, err := conf.readRegularBoundedWithinRoot("pkg/a.go")
+		require.NoError(t, err)
+		require.Equal(t, "package pkg\n", string(data))
+		require.NoError(t, conf.Close())
+
+		outside := t.TempDir()
+		_, err = openReviewDiskConfineWithGuard(outside, guard)
+		require.Error(t, err, "a root outside every indexed repository must be refused")
+
+		prep, err := srv.preparePastedDiffChangeset(t.Context(), reviewChangesetOpts{
+			repoRoot:       outside,
+			diffText:       "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n@@ -1 +1 @@\n-package pkg\n+package pkg // x\n",
+			diffProvided:   true,
+			needChangeView: true,
+		}, true, true)
+		require.NoError(t, err)
+		require.False(t, prep.diskReadAllowed, "a refused root must turn disk reads off for downstream handlers")
+		_, ok := prep.changeView.ReadFile("pkg/a.go")
+		require.False(t, ok)
 	})
 
 	t.Run("unapplied_delete_and_rename_never_render_undeleted_disk_as_additions", func(t *testing.T) {
