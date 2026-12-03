@@ -1,6 +1,8 @@
 package indexer
 
-import "github.com/zzet/gortex/internal/resolver"
+import (
+	"github.com/zzet/gortex/internal/resolver"
+)
 
 // relationsReadFrontier belongs to one point executor and one absolute path.
 // It records a conservative admission bound immediately before an OS source
@@ -69,7 +71,7 @@ func (w *Watcher) pointRelationsMode(path string, generation uint64, stamps *Pub
 		return admitted
 	}}
 	return incrementalPathMode{
-		detectDeletions: true, forceExplicitFiles: true, publication: stamps,
+		detectDeletions: true, forceExplicitFiles: true, returnResolutionRefusal: true, publication: stamps,
 		relationsRead: read,
 		onRelations: func(refused bool) {
 			if refused {
@@ -78,5 +80,6 @@ func (w *Watcher) pointRelationsMode(path string, generation uint64, stamps *Pub
 			}
 			w.markRelations(path, max(generation, read.covered), generation)
 		},
+		onRepairedFiles: w.markRepairedFailedPaths,
 	}
 }

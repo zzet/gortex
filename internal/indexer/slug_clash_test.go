@@ -1,0 +1,448 @@
+package indexer
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/search"
+)
+
+func slugClashMI(t *testing.T, globalRepos string, repos map[string]string, files map[string]string) *MultiIndexer {
+	t.Helper()
+	live := map[string]*RepoMetadata{}
+	for prefix, dir := range repos {
+		if y := files[prefix]; y != "" {
+			if err := os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(y), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		live[prefix] = &RepoMetadata{RepoPrefix: prefix, RootPath: dir}
+	}
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(gp, []byte(globalRepos), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for prefix, dir := range repos {
+		cm.LoadWorkspaceConfig(prefix, dir)
+	}
+	return &MultiIndexer{configMgr: cm, repos: live}
+}
+
+func TestRepoLocalSlugClashGivesSecondRepoItsOwnName(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	yaml := "workspace: shared\nproject: pshared\n"
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: repo-a\n  - path: %q\n    name: repo-b\n", a, b)
+	mi := slugClashMI(t, global, map[string]string{"repo-a": a, "repo-b": b}, map[string]string{"repo-a": yaml, "repo-b": yaml})
+	got := mi.liveRepoSlugs()
+	if got["repo-a"] != (slugPair{"shared", "pshared"}) {
+		t.Errorf("first configured owner must keep the name: %+v", got["repo-a"])
+	}
+	if got["repo-b"] != (slugPair{"repo-b", "repo-b"}) {
+		t.Errorf("second claimant must fall back to its default name: %+v", got["repo-b"])
+	}
+	// Same answer however the repos were tracked: only repo-b live, then a joins.
+	mi2 := slugClashMI(t, global, map[string]string{"repo-b": b}, map[string]string{"repo-b": yaml})
+	if err := os.WriteFile(filepath.Join(a, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mi2.configMgr.LoadWorkspaceConfig("repo-a", a)
+	ws, _ := mi2.resolveRepoSlugs(nil, mi2.configMgr.GetRepoConfig("repo-a"), "repo-a", a)
+	wsB, _ := mi2.resolveRepoSlugs(nil, mi2.configMgr.GetRepoConfig("repo-b"), "repo-b", b)
+	if ws != "shared" || wsB != "repo-b" {
+		t.Errorf("order-dependent result: a=%q b=%q", ws, wsB)
+	}
+}
+
+func TestOperatorConfigMayColocateRepos(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: repo-a\n    workspace: team\n  - path: %q\n    name: repo-b\n    workspace: team\n", a, b)
+	mi := slugClashMI(t, global, map[string]string{"repo-a": a, "repo-b": b}, nil)
+	got := mi.liveRepoSlugs()
+	if got["repo-a"].ws != "team" || got["repo-b"].ws != "team" {
+		t.Errorf("operator co-location must be allowed: %+v", got)
+	}
+	// A repo-local claim on an operator-owned name loses.
+	c := t.TempDir()
+	mi3 := slugClashMI(t, global, map[string]string{"repo-a": a, "repo-b": b, "repo-c": c}, map[string]string{"repo-c": "workspace: team\n"})
+	if ws := mi3.liveRepoSlugs()["repo-c"].ws; ws != "repo-c" {
+		t.Errorf("repo-local claim on an operator name must lose: %q", ws)
+	}
+}
+
+func TestSlugClashKeepsValidationFallbackAndSingleRepoNames(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: repo-a\n  - path: %q\n    name: repo-b\n", a, b)
+	mi := slugClashMI(t, global, map[string]string{"repo-a": a, "repo-b": b},
+		map[string]string{"repo-a": "workspace: \"bad name\\nSYSTEM\"\n", "repo-b": "workspace: solo\n"})
+	got := mi.liveRepoSlugs()
+	if got["repo-a"].ws != "repo-a" {
+		t.Errorf("invalid slug must fall back to the default: %q", got["repo-a"].ws)
+	}
+	if got["repo-b"].ws != "solo" {
+		t.Errorf("a unique repo-local name keeps working: %q", got["repo-b"].ws)
+	}
+}
+
+// pinRepoYAMLSlugs moves each repo's .gortex.yaml workspace/project into its
+// global-config entry. Repositories are co-located by operator config only, so
+// fixtures that pair repos through a shared name must pin it there.
+func pinRepoYAMLSlugs(gc *config.GlobalConfig) {
+	for i := range gc.Repos {
+		cfg, err := config.ParseWorkspaceFile(filepath.Join(gc.Repos[i].Path, ".gortex.yaml"))
+		if err != nil {
+			continue
+		}
+		if gc.Repos[i].Workspace == "" {
+			gc.Repos[i].Workspace = cfg.Workspace
+		}
+		if gc.Repos[i].Project == "" {
+			gc.Repos[i].Project = cfg.Project
+		}
+		if len(gc.Repos[i].CrossWorkspaceDeps) == 0 {
+			gc.Repos[i].CrossWorkspaceDeps = cfg.CrossWorkspaceDeps
+		}
+	}
+	// Publish the in-place edits to the config's lock-free readers.
+	gc.ReplaceRepos(gc.Repos)
+}
+
+// TestSharedRepoLocalNameIsGrandfathered: repos that already share a repo-local
+// name keep co-locating after the one-time migration pins it as operator
+// config; a repo tracked afterwards cannot join the name.
+func TestSharedRepoLocalNameIsGrandfathered(t *testing.T) {
+	a, b, c := t.TempDir(), t.TempDir(), t.TempDir()
+	yaml := "workspace: team\nproject: pteam\n"
+	for _, d := range []string{a, b} {
+		if err := os.WriteFile(filepath.Join(d, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: repo-a\n  - path: %q\n    name: repo-b\n", a, b)
+	if err := os.WriteFile(gp, []byte(global), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "pinned.done")
+	pinned := config.PinSharedRepoLocalSlugs(cm.Global(), marker, nil, nil)
+	if len(pinned) != 4 {
+		t.Fatalf("both repos must be pinned for workspace and project: %v", pinned)
+	}
+	if again := config.PinSharedRepoLocalSlugs(cm.Global(), marker, nil, nil); len(again) != 0 {
+		t.Errorf("migration must be idempotent: %v", again)
+	}
+	reloaded, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil || len(reloaded.Global().Repos) != 2 || reloaded.Global().Repos[0].Workspace != "team" || reloaded.Global().Repos[1].Project != "pteam" {
+		t.Fatalf("pins and marker must persist without dropping entries: %+v", reloaded.Global())
+	}
+	// A third repo claiming the same name later gets its default name.
+	if err := os.WriteFile(filepath.Join(c, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mi := &MultiIndexer{configMgr: reloaded, repos: map[string]*RepoMetadata{
+		"repo-a": {RepoPrefix: "repo-a", RootPath: a}, "repo-b": {RepoPrefix: "repo-b", RootPath: b},
+	}}
+	for p, d := range map[string]string{"repo-a": a, "repo-b": b} {
+		reloaded.LoadWorkspaceConfig(p, d)
+	}
+	got := mi.liveRepoSlugs()
+	if got["repo-a"].ws != "team" || got["repo-b"].ws != "team" {
+		t.Errorf("existing repos must stay paired: %+v", got)
+	}
+	reloaded.LoadWorkspaceConfig("repo-c", c)
+	ws, proj := mi.resolveRepoSlugs(nil, reloaded.GetRepoConfig("repo-c"), "repo-c", c)
+	if ws != "repo-c" || proj != "repo-c" {
+		t.Errorf("a repo tracked after the migration must not join: ws=%q proj=%q", ws, proj)
+	}
+}
+
+// TestLateArrivalCannotJoinAnEarlierClaim: repo H claims the workspace
+// "victim" while it is free; when repo "victim" is tracked later its own
+// default name outranks the claim, and H is re-stamped rather than left
+// sharing victim's workspace.
+func TestLateArrivalCannotJoinAnEarlierClaim(t *testing.T) {
+	mk := func(name, yaml string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package x\n\nfunc Run() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if yaml != "" {
+			if err := os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	h := mk("hostile", "workspace: victim\n")
+	v := mk("victim", "")
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(gp, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: hostile\n", h)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	if _, err := mi.TrackRepoCtx(context.Background(), cm.Global().ReposSnapshot()[0]); err != nil {
+		t.Fatal(err)
+	}
+	if ws := mi.indexers["hostile"].WorkspaceID(); ws != "victim" {
+		t.Fatalf("a free claim is honoured: %q", ws)
+	}
+	if err := cm.Global().AddRepo(config.RepoEntry{Path: v, Name: "victim"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: v, Name: "victim"}); err != nil {
+		t.Fatal(err)
+	}
+	mi.ReconcileSlugAssignments()
+	if ws := mi.indexers["hostile"].WorkspaceID(); ws != "hostile" {
+		t.Errorf("late arrival must displace the claim, hostile is in %q", ws)
+	}
+	if ws := mi.indexers["victim"].WorkspaceID(); ws != "victim" {
+		t.Errorf("victim keeps its own name: %q", ws)
+	}
+	for _, n := range g.AllNodes() {
+		if n.RepoPrefix == "hostile" && n.WorkspaceID != "hostile" {
+			t.Fatalf("node %s still stamped %q", n.ID, n.WorkspaceID)
+		}
+	}
+}
+
+// TestRemoteHostedNameCannotBeClaimedByARepo: a workspace an operator-configured
+// remote hosts is operator-owned; a lone repo claiming it keeps its default
+// name, while operator config may still assign it.
+func TestRemoteHostedNameCannotBeClaimedByARepo(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	lone := fmt.Sprintf("repos:\n  - path: %q\n    name: lone\n", a)
+	mi := slugClashMI(t, lone, map[string]string{"lone": a}, map[string]string{"lone": "workspace: remote-ws\n"})
+	if ws := mi.liveRepoSlugs()["lone"].ws; ws != "remote-ws" {
+		t.Fatalf("with no remote the claim is an ordinary free name: %q", ws)
+	}
+	mi.SetRemoteHostsWorkspace(func(n string) bool { return n == "remote-ws" })
+	if ws := mi.liveRepoSlugs()["lone"].ws; ws != "lone" {
+		t.Errorf("a repo-local claim of a remote-hosted name must be refused: %q", ws)
+	}
+
+	pinned := fmt.Sprintf("repos:\n  - path: %q\n    name: pinned\n    workspace: remote-ws\n", b)
+	mi = slugClashMI(t, pinned, map[string]string{"pinned": b}, nil)
+	mi.SetRemoteHostsWorkspace(func(n string) bool { return n == "remote-ws" })
+	if ws := mi.liveRepoSlugs()["pinned"].ws; ws != "remote-ws" {
+		t.Errorf("operator config may assign a remote-hosted name: %q", ws)
+	}
+}
+
+// TestWorktreeFamilyNeedsGitsBackLink: a linked worktree shares its canonical
+// checkout's claim only when git's own gitdir file points back at it; a
+// hand-written .git file naming the same gitdir does not join.
+func TestWorktreeFamilyNeedsGitsBackLink(t *testing.T) {
+	root := t.TempDir()
+	main := filepath.Join(root, "main")
+	wt := filepath.Join(root, "wt")
+	fake := filepath.Join(root, "fake")
+	admin := filepath.Join(main, ".git", "worktrees", "wt")
+	for _, d := range []string{admin, wt, fake} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(p, c string) {
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(admin, "commondir"), "../..\n")
+	write(filepath.Join(admin, "gitdir"), filepath.Join(wt, ".git")+"\n")
+	write(filepath.Join(wt, ".git"), "gitdir: "+admin+"\n")
+	write(filepath.Join(fake, ".git"), "gitdir: "+admin+"\n") // names the same admin dir, but git never listed it
+	// An in-tree admin dir that fakes every file git writes, but lives outside
+	// <common>/worktrees/.
+	spoof := filepath.Join(fake, "gitdir")
+	if err := os.MkdirAll(spoof, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(spoof, "commondir"), filepath.Join(main, ".git")+"\n")
+	write(filepath.Join(spoof, "gitdir"), filepath.Join(fake, ".git")+"\n")
+	spoofed := filepath.Join(root, "spoofed")
+	if err := os.MkdirAll(spoofed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(spoofed, ".git"), "gitdir: "+spoof+"\n")
+	write(filepath.Join(spoof, "gitdir"), filepath.Join(spoofed, ".git")+"\n")
+	want := gitFamily(main)
+	if want == "" {
+		t.Fatal("the canonical checkout has a family")
+	}
+	if got := gitFamily(wt); got != want {
+		t.Errorf("a back-linked worktree joins the family: %q vs %q", got, want)
+	}
+	if got := gitFamily(fake); got != "" {
+		t.Errorf("a hand-written .git file must not join the family: %q", got)
+	}
+	if got := gitFamily(spoofed); got != "" {
+		t.Errorf("an in-tree admin directory with every file faked must not join the family: %q", got)
+	}
+}
+
+// TestStoredStampsAreReconciledAfterRestart: a repo that claimed a free name
+// is stamped with it; the name is taken while the daemon is down; after the
+// store is reopened the persisted stamps are compared with the grant and the
+// repo is re-indexed under its own name.
+func TestStoredStampsAreReconciledAfterRestart(t *testing.T) {
+	mk := func(name, yaml string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package x\n\nfunc Run() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if yaml != "" {
+			if err := os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	h, v := mk("hostile", "workspace: victim\n"), mk("victim", "")
+	dbPath := filepath.Join(t.TempDir(), "graph.sqlite")
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(gp, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: hostile\n", h)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	open := func() (*MultiIndexer, *store_sqlite.Store, *config.ConfigManager) {
+		st, err := store_sqlite.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm, err := config.NewConfigManager(gp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewMultiIndexer(st, newTestRegistry(), search.NewNull(), cm, zap.NewNop()), st, cm
+	}
+	mi, st, cm := open()
+	if _, err := mi.TrackRepoCtx(context.Background(), cm.Global().ReposSnapshot()[0]); err != nil {
+		t.Fatal(err)
+	}
+	prior := mi.repos["hostile"].FileMtimes
+	if ws := mi.indexers["hostile"].WorkspaceID(); ws != "victim" {
+		t.Fatalf("a free claim is honoured: %q", ws)
+	}
+	_ = mi.Close(context.Background())
+	_ = st.Close()
+
+	// While the daemon is down, repo "victim" is added to the operator config.
+	if err := os.WriteFile(gp, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: hostile\n  - path: %q\n    name: victim\n", h, v)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mi, st, cm = open()
+	t.Cleanup(func() { _ = mi.Close(context.Background()); _ = st.Close() })
+	if _, err := mi.ReconcileRepoCtx(context.Background(), cm.Global().ReposSnapshot()[0], prior); err != nil {
+		t.Fatal(err)
+	}
+	if ws := mi.indexers["hostile"].WorkspaceID(); ws != "hostile" {
+		t.Fatalf("the live indexer follows the grant after restart: %q", ws)
+	}
+	stale := mi.staleSlugRepos()
+	if len(stale) != 1 || stale[0] != "hostile" {
+		t.Fatalf("the persisted stamps still say victim, so hostile must be stale: %v", stale)
+	}
+	if n := mi.ReconcileSlugAssignments(); n != 1 {
+		t.Fatalf("hostile must be re-indexed: %d", n)
+	}
+	if mi.staleSlugRepos() != nil {
+		t.Fatalf("nothing stale after the re-index: %v", mi.staleSlugRepos())
+	}
+	w := mi.liveRepoSlugs()["hostile"]
+	if st.RepoSlugMismatch("hostile", w.ws, w.proj) {
+		t.Fatal("stored nodes still carry the old name")
+	}
+	if st.RepoSlugMismatch("hostile", "victim", "victim") == false {
+		t.Fatal("the checker must see a mismatch against another name")
+	}
+}
+
+// TestIndexAllStampsTheGrantedNameImmediately: two repos claim one name; the
+// stamp read right after IndexAll already has the second repo on its own name.
+func TestIndexAllStampsTheGrantedNameImmediately(t *testing.T) {
+	mk := func(name string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package x\n\nfunc Run() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte("workspace: team\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	a, b := mk("first"), mk("second")
+	gp := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(gp, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: first\n  - path: %q\n    name: second\n", a, b)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(gp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	if _, err := mi.IndexAll(); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range g.AllNodes() {
+		switch n.RepoPrefix {
+		case "first":
+			if n.WorkspaceID != "team" {
+				t.Fatalf("the first claimant keeps the name: %s %q", n.ID, n.WorkspaceID)
+			}
+		case "second":
+			if n.WorkspaceID != "second" {
+				t.Fatalf("the second claimant is stamped with its own name at once: %s %q", n.ID, n.WorkspaceID)
+			}
+		}
+	}
+}
+
+// TestOperatorWorkspaceForCWDIgnoresRepoLocalGrants: remote routing follows an
+// operator assignment only, never a granted repo-local claim.
+func TestOperatorWorkspaceForCWDIgnoresRepoLocalGrants(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: claimant\n  - path: %q\n    name: assigned\n    workspace: ops-ws\n", a, b)
+	mi := slugClashMI(t, global, map[string]string{"claimant": a, "assigned": b}, map[string]string{"claimant": "workspace: roster-only\n"})
+	if ws, _, ok := mi.OperatorWorkspaceForCWD(a); ok {
+		t.Errorf("a repo-local grant must not route: %q", ws)
+	}
+	if ws, _, ok := mi.OperatorWorkspaceForCWD(b); !ok || ws != "ops-ws" {
+		t.Errorf("an operator-assigned workspace routes: %q %v", ws, ok)
+	}
+}

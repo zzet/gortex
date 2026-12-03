@@ -9,6 +9,55 @@ import (
 	"strings"
 )
 
+// IsNetworkOrDevicePath reports whether path names a UNC share
+// (\\server\share, also spelled //server/share) or the device and
+// extended-length namespaces (\\.\, \\?\). Resolving such a path can open
+// an outbound network connection, so a confinement check refuses one it has
+// no root for before touching the filesystem. A local drive path in
+// extended-length form (\\?\C:\...) is an ordinary local path, not one of
+// these.
+func IsNetworkOrDevicePath(path string) bool {
+	path = normalizeExtendedPath(path)
+	return strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//")
+}
+
+// NetworkPathOutsideRoots reports whether path is a UNC share or device path
+// that is not inside any of roots. Windows paths compare case-insensitively,
+// and extended-length spellings are normalised first, so a repository on a
+// share addressed with different casing, or as \\?\UNC\..., still matches.
+func NetworkPathOutsideRoots(path string, roots []string) bool {
+	if !IsNetworkOrDevicePath(path) {
+		return false
+	}
+	p := strings.ToLower(filepath.Clean(normalizeExtendedPath(path)))
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if WithinRoot(p, strings.ToLower(filepath.Clean(normalizeExtendedPath(root)))) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeExtendedPath rewrites the extended-length forms to their ordinary
+// spelling: \\?\C:\x to C:\x and \\?\UNC\server\share to
+// \\server\share. Every other path, device paths included, is unchanged.
+func normalizeExtendedPath(path string) string {
+	if !strings.HasPrefix(path, `\\?\`) && !strings.HasPrefix(path, `//?/`) {
+		return path
+	}
+	rest := path[4:]
+	if len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`) {
+		return `\\` + rest[4:]
+	}
+	if len(rest) >= 2 && rest[1] == ':' {
+		return rest
+	}
+	return path
+}
+
 // maxLinkHops bounds link expansion. mklink accepts a junction cycle, so
 // resolving one would otherwise never end.
 const maxLinkHops = 255

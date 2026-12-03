@@ -316,7 +316,7 @@ func (s *Server) registerEnhancementTools() {
 	// audit_agent_config
 	s.addTool(
 		mcp.NewTool("audit_agent_config",
-			mcp.WithDescription("Scans agent config files (CLAUDE.md, AGENTS.md, .cursor/rules, .github/copilot-instructions.md, etc.) for stale symbol references, dead file paths, and bloat — validated against the Gortex graph."),
+			mcp.WithDescription("Scans agent config files (CLAUDE.md, AGENTS.md, .cursor/rules, .github/copilot-instructions.md, etc.) for stale symbol references, dead file paths, and bloat — validated against the Gortex graph. Files and roots outside the indexed repositories are not read, and cited paths outside them are listed under unchecked_paths rather than checked for existence."),
 			mcp.WithString("files", mcp.Description("Optional comma-separated file paths to audit (relative to repo root). If omitted, auto-discovers known agent config files.")),
 			mcp.WithString("root", mcp.Description("Optional repo root override. Defaults to the indexer's root.")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-finding text output")),
@@ -404,7 +404,7 @@ func (s *Server) handleCheckGuards(ctx context.Context, req mcp.CallToolRequest)
 	if isCompact(req) {
 		var b strings.Builder
 		for _, v := range violations {
-			fmt.Fprintf(&b, "%s %s %s\n", v.Kind, v.RuleName, v.Description)
+			fmt.Fprintf(&b, "%s %s %s\n", compactField(string(v.Kind)), compactField(v.RuleName), compactField(v.Description))
 		}
 		if len(violations) == 0 {
 			b.WriteString("no guard rule violations\n")
@@ -653,8 +653,8 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 			n := candidates[i].Node
 			if n.StartLine > 0 && n.EndLine > 0 {
 				if absPath, err := s.resolveNodePath(ctx, n); err == nil {
-					if source, _, _, err := readLines(absPath, n.StartLine, n.EndLine, 0); err == nil {
-						candidates[i].Source = source
+					if source, _, _, err := s.readLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0); err == nil {
+						candidates[i].Source = s.redactNodeForRead(n, source)
 					}
 				}
 			}
@@ -2504,7 +2504,10 @@ func (s *Server) handleFindDeadCode(ctx context.Context, req mcp.CallToolRequest
 			return nil, err
 		}
 	}
-	entries := analysis.FindDeadCode(graph.BindReadContext(reader, ctx), processes, nil, opts)
+	// Give the paged candidate walk its own reader class. The selected view
+	// and request deadline still belong to this request.
+	walkCtx := graph.WithBackgroundReadPool(ctx)
+	entries := analysis.FindDeadCode(graph.BindReadContext(reader, walkCtx), processes, nil, opts)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2806,7 +2809,7 @@ func (r scaffoldReader) ScaffoldNodeSource(node *graph.Node) (string, int, int, 
 	if path == "" {
 		return "", 0, 0, fmt.Errorf("could not resolve %s", node.FilePath)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := r.s.readFileWithinRepo(r.ctx, path)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -2887,7 +2890,7 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 		ordered := slices.Sorted(maps.Keys(grouped))
 		for _, path := range ordered {
 			edits := grouped[path]
-			content, readErr := os.ReadFile(path)
+			content, readErr := s.readFileWithinRepo(ctx, path)
 			if readErr != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("could not read %s: %v", edits[0].FilePath, readErr)), nil
 			}
@@ -3141,8 +3144,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		// Source
 		if node.StartLine > 0 && node.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-				if source, _, _, readErr := readLines(absPath, node.StartLine, node.EndLine, 0); readErr == nil {
-					info.Source = source
+				if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
+					info.Source = s.redactNodeForRead(node, source)
 				}
 			}
 		}
@@ -3957,7 +3960,7 @@ func (s *Server) missingTrackedRepoPaths() []string {
 	}
 	if s.configManager != nil {
 		if gc := s.configManager.Global(); gc != nil {
-			for _, entry := range gc.Repos {
+			for _, entry := range gc.ReposSnapshot() {
 				if entry.Path != "" {
 					roots[entry.Path] = struct{}{}
 				}
@@ -5210,6 +5213,9 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	if root == "" {
 		return mcp.NewToolResultError("could not determine repo root — pass 'root' argument"), nil
 	}
+	if err := s.guardSymlinkWithinRepo(ctx, root); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	var files []string
 	if filesArg := req.GetString("files", ""); filesArg != "" {
@@ -5222,6 +5228,7 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	} else {
 		files = audit.DiscoverConfigFiles(root)
 	}
+	files = s.auditFilesWithinRepo(ctx, root, files)
 
 	if len(files) == 0 {
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -5233,7 +5240,7 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	// The audit scans config files on disk against the indexed corpus, so its
 	// stale-ref verdicts are computed over the base corpus even when the
 	// request carries an overlay or a routed view, and say so under one.
-	report := audit.Audit(s.graph, root, files)
+	report := audit.AuditConfined(s.graph, root, files, s.auditMayStat(ctx))
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph)
 
 	if isCompact(req) {
@@ -5256,6 +5263,35 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	}
 
 	return s.respondJSONOrTOON(ctx, req, report)
+}
+
+// auditFilesWithinRepo resolves the agent-config files an audit will read
+// (relative to root, or absolute) and keeps only those whose real location is
+// inside an indexed repository root. The audit echoes tokens and lines from
+// each file, so a caller-named path outside the roots, or a config file that is
+// a link pointing out of the repository, is left out rather than read.
+func (s *Server) auditFilesWithinRepo(ctx context.Context, root string, files []string) []string {
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		abs := f
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(root, f)
+		}
+		abs = filepath.Clean(abs)
+		if s.guardSymlinkWithinRepo(ctx, abs) != nil {
+			continue
+		}
+		out = append(out, abs)
+	}
+	return out
+}
+
+// auditMayStat limits the audit's dead-path check to cited paths inside the
+// indexed roots, so a config file cannot be used to probe whether arbitrary
+// paths exist; the rest are reported as unchecked.
+func (s *Server) auditMayStat(ctx context.Context) func(abs string) bool {
+	guard := s.symlinkGuardForRequest(ctx)
+	return func(abs string) bool { return guard(abs) == nil }
 }
 
 // coverageByID batch-loads the coverage sidecar off the base store.

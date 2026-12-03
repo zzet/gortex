@@ -6,13 +6,19 @@ Gortex can index multiple repositories into a single shared graph, enabling cros
 
 Every node and contract is keyed on a **workspace slug**, which is the hard graph boundary for cross-repo work.
 
-> **Scope of this boundary.** It bounds *graph queries* — what symbols, callers and analysis a session can observe. It does **not** bound filesystem access: `read_file`, `edit_file` and the other path-argument tools are confined to the union of every tracked repository root, not to the session's workspace. See [SECURITY.md](../SECURITY.md#file-system-access). Two repos that should pair their contracts (an HTTP server and the client that calls it, a Kafka producer and its consumer, etc.) must declare the same `workspace:` in their `.gortex.yaml` — otherwise contract matching stops at the boundary and they look like orphans.
+> **Scope of this boundary.** It bounds *graph queries* — what symbols, callers and analysis a session can observe. It does **not** bound filesystem access: `read_file`, `edit_file` and the other path-argument tools are confined to the union of every tracked repository root, not to the session's workspace. See [SECURITY.md](../SECURITY.md#file-system-access). Two repos that should pair their contracts (an HTTP server and the client that calls it, a Kafka producer and its consumer, etc.) must be placed in the same workspace by operator config (`workspace:` on each `repos` entry in `~/.gortex/config.yaml`, or a workspace definition) — otherwise contract matching stops at the boundary and they look like orphans.
 
 Slug resolution precedence (first match wins):
 
 1. `RepoEntry.workspace` in `~/.gortex/config.yaml` — overrides everything, ideal for OSS / read-only repos where you don't want to leave an artifact in the tree
-2. `workspace:` in the repo's own `.gortex.yaml` — the default for first-party repos
+2. `workspace:` in the repo's own `.gortex.yaml` — honoured only while no other tracked repository already uses that name (see below)
 3. The repo prefix — fallback when neither is set, so each unconfigured repo gets its own isolated workspace
+
+A name from a repo's own `.gortex.yaml` may use Unicode letters and digits, spaces, `.`, `_` and `-`, up to 64 characters, with no leading or trailing space; anything else (control, format or bidi characters, newlines, backticks, `/`, `:`) is ignored with one warning and the default name applies.
+
+A repository can claim a name for itself but cannot join a workspace or project another repository already uses. For one name the order is: operator config (a global-config `repos` entry) first, then every repository's own default name (its prefix), then repo-local claims granted in owner order (position in the global `repos` list, then repos already tracked, then prefix). A claim another repository already holds is not honoured: the repository gets its default name and one warning is logged. Linked worktrees of one git repository share their canonical checkout's claim, so new worktrees stay in their workspace; a worktree only counts when git's own back-link (`<common>/worktrees/<name>/gitdir`) points at it, so a hand-written `.git` file cannot join another repository's family. Workspace names that an operator-configured remote server hosts (`workspaces` in `servers.toml`, or its cached roster) are operator-owned: a repo-local claim of such a name is refused with one warning, and the migration pins existing claims of those names so current routing keeps working. The result does not depend on track order: when a repository tracked later outranks an earlier claim, the earlier repository is re-stamped (fully re-indexed) so its nodes and contracts follow. Nothing is written back to your config, and only operator config can place two repositories in one workspace. A repository's `cross_workspace_deps` also come only from its entry in `~/.gortex/config.yaml`; a `cross_workspace_deps` block in its own `.gortex.yaml` is ignored with one warning. Remote routing follows only the workspace an operator assigned the working directory's repository (its entry in `~/.gortex/config.yaml`, e.g. `gortex workspace set <repo> <workspace> --global`), never the raw text of its `.gortex.yaml` or a granted repo-local claim.
+
+**Upgrade note.** On the first daemon start with this version, repositories that already share a repo-local `workspace:` or `project:` name, and repositories that declare `cross_workspace_deps` in their own `.gortex.yaml`, are grandfathered: the daemon writes those names and dependencies into the repos' entries in `~/.gortex/config.yaml` (as operator assignments) and logs one info line listing what it pinned. They keep working exactly as before. The config is rewritten only when something was pinned; completion is recorded in a separate marker file next to your config (`.repo-slug-pinning.done`), not in the config itself. The step is idempotent, and if the config cannot be written it logs a warning and carries on without dropping any entry. Repositories tracked after the migration cannot join a name unless the operator config assigns it. A worktree's instance prefix (`repo@tag`) is only a node-id namespace derived from the declared name; it never selects a workspace. The migration runs when the daemon starts; a one-shot (daemon-less) run before the first daemon start can still see second claimants until then. See [the v0.64.13 upgrade notes](upgrade-v0.64.13.md).
 
 The same chain applies to the optional `project:` slug (a sub-bucket inside a workspace). The daemon loads every tracked repo into one shared graph; you scope a query to a single workspace or project at request time rather than at startup.
 
@@ -23,6 +29,52 @@ A session's boundary comes from its working directory. Inside a tracked repo it 
 Such a session has no single workspace slug, so `_meta.scope_applied` reports `repos:N` rather than `workspace`. `repo:`, `project:`, `workspace:` and `scope:` narrow *within* the contained set; naming a repo or workspace outside it is refused with an error rather than answered empty. `repo:"*"` widens only back to the session's own repos.
 
 A directory that neither lies inside nor contains a tracked repo still fails closed with the structured `repo_not_tracked` error — tracking the parent of your repos is not required, and doing so would index every child a second time. The error preserves the attempted path and points to `gortex repos` to list tracked repositories. Reconnect MCP with its working directory inside the intended repository, or track the current directory if it is a new repository. Tool-level `path` or `repo` arguments do not change this session admission check. A configured repo that warmup has not registered yet after a daemon start is not "untracked": its sessions get `repo_loading` (retryable) until it is ready, then work in place without reconnecting — see [Startup states](mcp.md#startup-states). Over the HTTP surface (`gortex daemon start --http-addr ...`) the `/v1/graph` route accepts `?project=` and `?repo=` to narrow the dump, so a typo'd value returns an empty result for that request instead of bringing the whole index up empty.
+
+## Roots that cannot be tracked
+
+A tracked root is also the file-access boundary for every path-taking tool (see
+[SECURITY.md](../SECURITY.md#file-system-access)), so some roots are refused.
+
+> **Changed in this release:** tracking an ancestor of your home directory
+> (`/home`, `/Users`, `C:\Users`) is now refused unless it is a git
+> repository root, like `$HOME` itself already was. If a daemon start or a
+> `gortex track` reports this, run `gortex track --force <path>`, or add
+> `allow_broad_root: true` to that entry under `repos:` in the global config
+> and run `gortex daemon reload`.
+
+- **Operator channels** (`gortex track`, the control socket): the filesystem
+  root, a Windows drive root, your home directory, and an ancestor of it that
+  is not a git repository root. Each spans every project and dotfile under
+  home. A workspace that is a git repository and has `HOME` inside it (a
+  devcontainer or CI checkout) is allowed. Spellings are compared by
+  filesystem identity too, so a symlink, macOS firmlink or bind mount of one
+  of these roots is refused the same way. `gortex track --force <path>`
+  tracks it anyway and records `allow_broad_root: true` on the entry, which
+  later daemon starts honour. No other directory is refused here. The same
+  rule stops `gortex init` (override: `--force`, which records the same
+  `allow_broad_root` opt-in) and the embedded
+  `gortex mcp` index from starting in such a directory, and keeps a session
+  opened there from binding to the repositories below it.
+- **Agent sessions** (`track_repository` /
+  `workspace_admin(operation:"track")` over MCP): only the root of a real git
+  work tree, and never the filesystem or a drive root or your home directory.
+  Also refused: any ancestor of home (repository or not), a hidden directory
+  under home such as `~/.config` or `~/.ssh` (or anything inside one, except a
+  registered linked worktree of an ordinary repository, which is where agent
+  tools such as Cursor and Codex keep theirs), and a system or tool tree such
+  as `/etc`, `/usr/bin`, `/var/lib`, `/opt/homebrew` or
+  `/home/linuxbrew/.linuxbrew`. A path in a non-hidden
+  part of home — `/root/project` in a container, a Silverblue
+  `/var/home/<user>` — or under the OS temp directory is not a system tree,
+  and neither are `/usr/src`, `/usr/local/src`, `/var/www` or `/opt/<app>`.
+  The git work tree containing the session's own working directory is exempt
+  from the ancestor, hidden and system rules, so an agent started inside
+  `~/.config/nvim` or in a devcontainer workspace that contains `HOME` can
+  track it. That directory is the one the client reports for the session —
+  the stdio proxy stamps its host process's current directory on each call —
+  so it follows where the agent was launched, not a tool argument. Re-tracking a root that is already tracked or configured is
+  exempt the same way. `force` is refused. The refusal names the
+  `gortex track <path>` command to run from a terminal.
 
 ## Tracking and temporary outages
 
@@ -115,6 +167,9 @@ active_project: my-saas
 
 mcp:
   allow_embedded: false               # Require the shared daemon (default)
+  # tools:                            # Operator tool policy (~/.gortex/.gortex.yaml wins per field)
+  #   preset: core
+  #   deny: [write_file]
 
 # daemon:
 #   http_addr: 127.0.0.1:7411         # Opt in to /mcp + /v1 over HTTP (unset: socket only)
@@ -145,7 +200,7 @@ projects:
         ref: opensource
 ```
 
-The embedded MCP fallback is a machine-level, default-off policy. Enable `mcp.allow_embedded` only in the user-level config; see [Daemon availability and embedded fallback](mcp.md#daemon-availability-and-embedded-fallback).
+The embedded MCP fallback is a machine-level, default-off policy. Enable `mcp.allow_embedded` only in the user-level config; see [Daemon availability and embedded fallback](mcp.md#daemon-availability-and-embedded-fallback). The embedded server is an agent session: its paths stay confined to the indexed repository, and out-of-repository writes or force-tracking need the `gortex` CLI against a daemon.
 
 `synthesize_external_calls: true` (opt-in, default off — set in `.gortex.yaml` or the global config) makes the resolver synthesize placeholder nodes for calls into un-indexed external packages or sibling services, so call-chains keep the external hop instead of terminating at the indexed boundary.
 

@@ -48,6 +48,13 @@ func (s *Server) autoIndexCWDBackground() {
 		return
 	}
 	root := gitRepoRoot(cwd)
+	if root == "" {
+		// A bare repository's directory has no work tree for git to name.
+		// Its HEAD worktree stands in for it, as for `gortex track` (#1746).
+		if bare, err := indexer.ResolveBareRootWorktree(context.Background(), cwd); err == nil && bare != nil {
+			root = bare.Worktree
+		}
+	}
 	if root == "" || s.multiIndexer.RepoForFile(root) != "" {
 		return
 	}
@@ -94,7 +101,7 @@ func (s *Server) autoIndexCWDBackground() {
 func gitRepoRoot(dir string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := gitcmd.Output(ctx, dir, "rev-parse", "--show-toplevel")
+	out, err := gitcmd.Output(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return ""
 	}
@@ -107,7 +114,7 @@ func gitRepoRoot(dir string) string {
 func repoFileCountOverLimit(root string, limit int) (int, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := gitcmd.Output(ctx, root, "ls-files")
+	out, err := gitcmd.Output(gitcmd.WithClass(ctx, gitcmd.Interactive), root, "ls-files")
 	if err != nil {
 		return 0, false
 	}

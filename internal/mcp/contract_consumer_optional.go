@@ -37,7 +37,8 @@ func (s *Server) bindOptionalContractConsumer(ctx context.Context, req mcp.CallT
 		}
 		return graphview.NewViewError(graphview.CodeRequiredCapabilityIncomplete, message)
 	}
-	if s.materializer == nil {
+	view := requestViewFromContext(ctx)
+	if s.materializer == nil || (view != nil && view.checkoutRouteBuilding) {
 		return missing(nil)
 	}
 	// Repo is a response selector, not a narrower dependency authority.
@@ -53,7 +54,6 @@ func (s *Server) bindOptionalContractConsumer(ctx context.Context, req mcp.CallT
 	if err != nil {
 		return missing(err)
 	}
-	view := requestViewFromContext(ctx)
 	var selected *graphview.RepoView
 	checkout := ""
 	if view != nil {

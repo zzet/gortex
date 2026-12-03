@@ -66,3 +66,35 @@ func (l *GenerationLayer) VisitNodesByNameContainingFoldedContext(ctx context.Co
 	}
 	return ctx.Err()
 }
+
+// FindFoldedNameCandidatesContext selects and hydrates a checked head on the
+// pinned generation. Context-only files must be excluded before the limit.
+func (l *GenerationLayer) FindFoldedNameCandidatesContext(ctx context.Context, needle string, limit int, filter graph.NameSearchFilter) ([]*graph.Node, bool, error) {
+	if len(l.contextPaths) > 0 {
+		accept := filter.Accept
+		filter.Accept = func(node *graph.Node) bool {
+			return l.servesNode(node) && (accept == nil || accept(node))
+		}
+	}
+	return l.handle.FindFoldedNameCandidatesContext(ctx, needle, limit, filter)
+}
+
+// ScanNodeSearchKeys streams the pinned generation's visible compact keys.
+func (l *GenerationLayer) ScanNodeSearchKeys(ctx context.Context, pageSize int, yield func([]graph.NodeSearchKey) bool) error {
+	if yield == nil || len(l.contextPaths) == 0 {
+		return l.handle.ScanNodeSearchKeys(ctx, pageSize, yield)
+	}
+	return l.handle.ScanNodeSearchKeys(ctx, pageSize, func(keys []graph.NodeSearchKey) bool {
+		// Forward runs of the borrowed page without allocating or moving keys.
+		for i := 0; i < len(keys); i++ {
+			start := i
+			for i < len(keys) && !l.isContextPath(keys[i].FilePath) {
+				i++
+			}
+			if i > start && !yield(keys[start:i]) {
+				return false
+			}
+		}
+		return true
+	})
+}

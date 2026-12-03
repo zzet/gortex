@@ -134,6 +134,15 @@ func warmupPriorMtimes(state *daemonState, entry config.RepoEntry, logger *zap.L
 		}
 		priorMtimes = nil
 	}
+	// A configured bare repository root now loads as its HEAD worktree under
+	// the same prefix. When the prefix still holds what an older release
+	// indexed at the bare directory (every worktree, keys like main/x.go),
+	// the root changed: one full re-index replaces that corpus in place.
+	if state.multiIndexer != nil && state.multiIndexer.BareRootCorpusRelocated(entry, priorMtimes) {
+		logger.Info("daemon: configured bare repository root now indexes its HEAD worktree; re-indexing its prefix in place",
+			zap.String("worktree", entry.Path), zap.String("repo", entry.Name), zap.Int("stale_files", len(priorMtimes)))
+		priorMtimes = nil
+	}
 	return priorMtimes
 }
 

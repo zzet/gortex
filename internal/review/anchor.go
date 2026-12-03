@@ -13,6 +13,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/pathguard"
 )
 
 // Anchor-method labels record which resolver tier located a snippet. They ride
@@ -528,15 +529,22 @@ func parseHunkStart(line, sidePrefix string) (int, bool) {
 // old-side lines can be recovered. Routed through gitcmd (no ad-hoc exec).
 // analysis.GitDiffArgs pins the a/ b/ header prefixes the parsers anchor on.
 func rawDiff(repoRoot, scope, baseRef string) (string, error) {
-	return gitcmd.Output(context.Background(), repoRoot, analysis.GitDiffArgs(scope, baseRef, 3)...)
+	ctx := gitcmd.WithClass(context.Background(), gitcmd.Interactive)
+	return gitcmd.Output(ctx, repoRoot, analysis.GitDiffArgs(scope, baseRef, 3)...)
 }
 
-// readFile returns the post-change file content from disk under RepoRoot.
+// readFile returns the post-change file content from disk under RepoRoot. A
+// file whose real location has left RepoRoot (a tracked file replaced by a
+// link pointing outside, or a path under such a directory) is not read.
 func (v *ChangeView) readFile(file string) ([]byte, bool) {
 	if v.RepoRoot == "" {
 		return nil, false
 	}
-	b, err := os.ReadFile(filepath.Join(v.RepoRoot, file))
+	abs := filepath.Join(v.RepoRoot, file)
+	if pathguard.RealPathEscapes(abs, v.RepoRoot) {
+		return nil, false
+	}
+	b, err := os.ReadFile(abs)
 	if err != nil {
 		return nil, false
 	}

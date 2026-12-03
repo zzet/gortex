@@ -2,14 +2,19 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"github.com/zzet/gortex/internal/excludes"
 )
 
 // These tests pin the SECURITY.md "confined to indexed repository roots"
@@ -300,7 +305,9 @@ func generateSkillTool(t *testing.T, srv *Server, args map[string]any) *mcplib.C
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = "generate_skill"
 	req.Params.Arguments = args
-	res, err := srv.handleGenerateSkill(context.Background(), req)
+	// The operator channel installs into .claude/skills; agent sessions
+	// (TestGenerateSkill_AgentSessionDefaultOutputStaged) stage instead.
+	res, err := srv.handleGenerateSkill(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	return res
 }
@@ -395,6 +402,156 @@ func TestGenerateSkill_DefaultOutputInRootStillAllowed(t *testing.T) {
 
 	require.FileExists(t, filepath.Join(repoRoot, ".claude", "skills", "demo-skill", "SKILL.md"))
 	require.FileExists(t, filepath.Join(repoRoot, ".claude", "skills", "demo-skill", "references", "main.go"))
+}
+
+// An agent session cannot write .claude/skills (a skill instructs every later
+// agent in the repository, so it is agent configuration), so its default
+// destination is a staging folder under .gortex/ that is not indexed, and the
+// result tells the user how to review and install it. An explicit output_dir
+// under .claude/skills is still refused; one elsewhere still works.
+func TestGenerateSkill_AgentSessionDefaultOutputStaged(t *testing.T) {
+	srv, repoRoot, srcDir := setupSkillRepo(t)
+	realRoot, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	ctx := WithSessionCWD(context.Background(), realRoot)
+	call := func(args map[string]any) *mcplib.CallToolResult {
+		req := mcplib.CallToolRequest{}
+		req.Params.Name, req.Params.Arguments = "generate_skill", args
+		res, err := srv.handleGenerateSkill(ctx, req)
+		require.NoError(t, err)
+		return res
+	}
+
+	staged := filepath.Join(realRoot, ".gortex", "generated-skills", "demo-skill")
+	res := call(map[string]any{"directory": srcDir, "skill_name": "demo-skill", "dry_run": true})
+	require.False(t, res.IsError, "an agent's dry run reports the staging path: %s", readText(t, res))
+	require.Contains(t, readText(t, res), `"staged":true`)
+	require.Contains(t, readText(t, res), "would be staged")
+	require.NoDirExists(t, staged, "a dry run writes nothing")
+
+	res = call(map[string]any{"directory": srcDir, "skill_name": "demo-skill"})
+	require.False(t, res.IsError, "an agent's default destination is staged, not refused: %s", readText(t, res))
+	active := filepath.Join(realRoot, ".claude", "skills", "demo-skill")
+	require.FileExists(t, filepath.Join(staged, "SKILL.md"))
+	require.FileExists(t, filepath.Join(staged, "references", "main.go"))
+	require.NoDirExists(t, active, "an agent session must not activate a skill")
+	gitignore, err := os.ReadFile(filepath.Join(realRoot, ".gortex", ".gitignore"))
+	require.NoError(t, err, "the staging folder's state dir must be git-ignored")
+	require.Contains(t, string(gitignore), "*")
+
+	var out struct {
+		Staged      bool   `json:"staged"`
+		OutputDir   string `json:"output_dir"`
+		ActivateDir string `json:"activate_dir"`
+		MoveCommand string `json:"move_command"`
+		NextStep    string `json:"next_step"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(readText(t, res)), &out))
+	require.True(t, out.Staged)
+	require.Equal(t, staged, out.OutputDir)
+	require.Equal(t, active, out.ActivateDir)
+	require.Contains(t, out.NextStep, "NOT active")
+	require.Contains(t, out.NextStep, active)
+	require.Contains(t, out.NextStep, out.MoveCommand)
+
+	// The staging folder is generated content: never indexed, and not agent
+	// configuration.
+	require.True(t, excludes.New(excludes.Builtin).MatchRel(".gortex/generated-skills/demo-skill/SKILL.md"))
+	_, isConfig := agentConfigTarget(filepath.Join(staged, "SKILL.md"), realRoot)
+	require.False(t, isConfig)
+
+	// The move command the user is given installs the skill.
+	if runtime.GOOS != "windows" {
+		cmd := exec.Command("sh", "-c", out.MoveCommand)
+		outBytes, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(outBytes))
+		require.FileExists(t, filepath.Join(active, "SKILL.md"))
+		require.NoDirExists(t, staged)
+	}
+
+	// An explicit .claude/skills destination stays refused for an agent.
+	res = call(map[string]any{"directory": srcDir, "skill_name": "other", "output_dir": filepath.Join(realRoot, ".claude", "skills", "other")})
+	require.True(t, res.IsError, "an agent must not write .claude/skills: %s", readText(t, res))
+	require.Contains(t, readText(t, res), "does not write agent or editor configuration")
+	require.NoDirExists(t, filepath.Join(realRoot, ".claude", "skills", "other"))
+
+	// An explicit destination elsewhere works and is not reported as staged.
+	res = call(map[string]any{"directory": srcDir, "skill_name": "demo-skill", "output_dir": filepath.Join(realRoot, "skills", "demo-skill")})
+	require.False(t, res.IsError, "an output_dir outside .claude/skills must still work: %s", readText(t, res))
+	require.FileExists(t, filepath.Join(realRoot, "skills", "demo-skill", "SKILL.md"))
+	require.NotContains(t, readText(t, res), `"staged"`)
+}
+
+// agentSkillCall runs generate_skill as an agent session rooted at repoRoot.
+func agentSkillCall(t *testing.T, srv *Server, root string, args map[string]any) *mcplib.CallToolResult {
+	t.Helper()
+	req := mcplib.CallToolRequest{}
+	req.Params.Name, req.Params.Arguments = "generate_skill", args
+	res, err := srv.handleGenerateSkill(WithSessionCWD(context.Background(), root), req)
+	require.NoError(t, err)
+	return res
+}
+
+// Staging writes only through real directories: a .gortex (or staging dir)
+// that is a link is refused rather than written through, and a dangling
+// .gortex/.gitignore link is not followed — the git-ignore file must not land
+// in some other directory and hide it from git.
+func TestGenerateSkill_StagingRefusesLinkedStateDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory symlinks need elevated rights on Windows")
+	}
+	t.Run(".gortex links to another in-repo directory", func(t *testing.T) {
+		srv, repoRoot, srcDir := setupSkillRepo(t)
+		root, err := filepath.EvalSymlinks(repoRoot)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "other"), 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(root, "other"), filepath.Join(root, ".gortex")))
+		res := agentSkillCall(t, srv, root, map[string]any{"directory": srcDir, "skill_name": "demo"})
+		require.True(t, res.IsError, "staging through a linked .gortex must be refused: %s", readText(t, res))
+		require.NoFileExists(t, filepath.Join(root, "other", ".gitignore"))
+		require.NoDirExists(t, filepath.Join(root, "other", "generated-skills"))
+	})
+	t.Run("dangling .gortex/.gitignore link", func(t *testing.T) {
+		srv, repoRoot, srcDir := setupSkillRepo(t)
+		root, err := filepath.EvalSymlinks(repoRoot)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, ".gortex"), 0o755))
+		victim := filepath.Join(root, "src", ".gitignore")
+		require.NoError(t, os.Symlink(victim, filepath.Join(root, ".gortex", ".gitignore")))
+		res := agentSkillCall(t, srv, root, map[string]any{"directory": srcDir, "skill_name": "demo"})
+		require.True(t, res.IsError, "a linked .gortex/.gitignore must be refused: %s", readText(t, res))
+		require.NoFileExists(t, victim)
+	})
+}
+
+// Re-staging a skill replaces it: references left by an earlier run are gone.
+func TestGenerateSkill_RestagingClearsStaleReferences(t *testing.T) {
+	srv, repoRoot, srcDir := setupSkillRepo(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	res := agentSkillCall(t, srv, root, map[string]any{"directory": srcDir, "skill_name": "demo"})
+	require.False(t, res.IsError, readText(t, res))
+	stale := filepath.Join(root, ".gortex", "generated-skills", "demo", "references", "gone.go")
+	require.NoError(t, os.WriteFile(stale, []byte("package main\n"), 0o644))
+
+	res = agentSkillCall(t, srv, root, map[string]any{"directory": srcDir, "skill_name": "demo"})
+	require.False(t, res.IsError, readText(t, res))
+	require.NoFileExists(t, stale, "a re-staged skill must not keep an earlier run's references")
+	require.FileExists(t, filepath.Join(root, ".gortex", "generated-skills", "demo", "references", "main.go"))
+}
+
+// Names Windows reserves for devices, or that it silently strips, are refused
+// on every platform: the skill directory is meant to move between machines.
+func TestGenerateSkill_WindowsReservedNamesRefused(t *testing.T) {
+	srv, _, srcDir := setupSkillRepo(t)
+	for _, name := range []string{"CON", "prn", "Aux", "nul", "NUL.txt", "com1", "COM9.md", "lpt1", "LPT9.skill", "demo."} {
+		res := generateSkillTool(t, srv, map[string]any{"directory": srcDir, "skill_name": name, "dry_run": true})
+		require.True(t, res.IsError, "skill_name %q must be refused", name)
+	}
+	for _, name := range []string{"console", "com10", "lpt", "nul-checker", "auxiliary"} {
+		res := generateSkillTool(t, srv, map[string]any{"directory": srcDir, "skill_name": name, "dry_run": true})
+		require.False(t, res.IsError, "skill_name %q must be accepted: %s", name, readText(t, res))
+	}
 }
 
 // --- generate_skill: what lands INSIDE the generated SKILL.md ---------------

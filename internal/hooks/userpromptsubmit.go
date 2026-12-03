@@ -266,9 +266,9 @@ func buildPromptInjection(hits []grepSymbolHit) string {
 			kind = "symbol"
 		}
 		if h.Line > 0 {
-			fmt.Fprintf(&sb, "- `%s` (%s) — %s:%d\n", h.Name, kind, h.FilePath, h.Line)
+			fmt.Fprintf(&sb, "- `%s` (%s) — %s:%d\n", hookLabel(h.Name), hookLabel(kind), hookLabel(h.FilePath), h.Line)
 		} else {
-			fmt.Fprintf(&sb, "- `%s` (%s) — %s\n", h.Name, kind, h.FilePath)
+			fmt.Fprintf(&sb, "- `%s` (%s) — %s\n", hookLabel(h.Name), hookLabel(kind), hookLabel(h.FilePath))
 		}
 	}
 	if lean {

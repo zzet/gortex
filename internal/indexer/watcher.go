@@ -24,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // ChangeKind describes the type of filesystem change.
@@ -100,6 +101,10 @@ type MutationResult struct {
 	// pre-edit shape, and before this field nothing outside the daemon's own
 	// logs could tell that apart from a complete pass.
 	DerivedFanout DerivedFanoutCompleteness
+
+	// CoalescedByOwnedPublication means a later same-path point publication
+	// completed under its own ticket, covering this earlier waiter.
+	CoalescedByOwnedPublication bool
 }
 
 // DerivedFanoutCompleteness carries one mutation's bounded-derived-pass
@@ -329,6 +334,7 @@ const (
 	maxHistory             = 1000
 	mutationRetryBaseDelay = 100 * time.Millisecond
 	mutationRetryMaxDelay  = 5 * time.Second
+	maxPointRebindRetries  = 2
 )
 
 func retryableMutationError(err error) bool {
@@ -336,7 +342,7 @@ func retryableMutationError(err error) bool {
 	if errors.As(err, &committed) && committed.Committed() {
 		return false
 	}
-	return errors.Is(err, context.DeadlineExceeded)
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, resolver.ErrReindexWriteRefused)
 }
 
 func mutationRetryBackoff(attempt int) time.Duration {
@@ -1773,8 +1779,21 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	}
 
 	// Skip events from excluded paths. A single matcher call covers
-	// what the old code split across inExcludedDir + isExcluded.
-	if w.isExcluded(path) {
+	// what the old code split across inExcludedDir + isExcluded. The rules
+	// run first: they are cheap, and an excluded path was never indexed, so
+	// it has no rows the confinement check below could need to purge.
+	if info, err := os.Lstat(path); w.isExcludedByRules(path, info, err) {
+		return
+	}
+
+	// A path now reached through a link out of the repository — the file,
+	// or a directory above it, replaced after indexing — is never read
+	// through. When it was indexed it is scheduled as a deletion so its rows
+	// are purged; a link that was never indexed is simply ignored.
+	if pathEscapesRoot(path, w.indexer.rootPath) {
+		if w.indexer.IsTracked(w.indexer.relKey(path)) {
+			w.scheduleNativeEvent(path, ChangeDeleted)
+		}
 		return
 	}
 
@@ -2335,7 +2354,11 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 	if w.pointMutationPatch != nil {
 		patchErr = w.pointMutationPatch(path, kind, generation)
 	} else {
-		patchErr = w.patchGraphWithReceiptStateObserved(path, kind, generation, false, &fanout, publication)
+		// Retry attempts must bypass the pointDuplicateSourceContent fast path:
+		// a prior attempt that failed after persisting file_meta/fileMtimes
+		// (e.g. ErrReindexWriteRefused during resolution) still needs re-resolution.
+		// The receipt itself is unchecked, so point preparation stays available.
+		patchErr = w.patchGraphPointAttempt(path, kind, generation, false, retryAttempt > 0, &fanout, publication)
 	}
 	var storageErr *store_sqlite.StorageError
 	if errors.As(patchErr, &storageErr) {
@@ -2363,6 +2386,14 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		return
 	}
 	if !retryableMutationError(patchErr) {
+		return
+	}
+	if errors.Is(patchErr, resolver.ErrReindexWriteRefused) && retryAttempt >= maxPointRebindRetries {
+		if w.pointMutationPatch == nil {
+			w.markRefusedRelationTiers(path, generation, false)
+			patchErr = nil
+		}
+		w.finishGeneration(path, generation)
 		return
 	}
 	if w.schedulePointMutationRetry(path, kind, generation, retryAttempt+1) {
@@ -2468,9 +2499,12 @@ func (w *Watcher) completeMutationWaitersObserved(
 	}
 	var completions []completion
 	var accepted *PublicationPhaseRecord
+	var cleanGen uint64
 	for generation, waiter := range w.mutationWaiters[path] {
 		if generation <= appliedGeneration {
-			w.finishMutationTierLocked(path, waiter.ticket, err, fanout)
+			if w.finishMutationTierLocked(path, waiter.ticket, err, fanout) && generation > cleanGen {
+				cleanGen = generation
+			}
 			if err == nil && generation < appliedGeneration {
 				w.mutationWaitersLater++
 			}
@@ -2483,6 +2517,11 @@ func (w *Watcher) completeMutationWaitersObserved(
 			}
 			completions = append(completions, completion{requested: generation, done: waiter.done, publication: waiter.publication})
 			delete(w.mutationWaiters[path], generation)
+		}
+	}
+	if cleanGen > 0 {
+		if prior := w.failedPaths[path]; !prior.rebindRefused && prior.Generation <= cleanGen {
+			delete(w.failedPaths, path)
 		}
 	}
 	if len(w.mutationWaiters[path]) == 0 {
@@ -2502,6 +2541,9 @@ func (w *Watcher) completeMutationWaitersObserved(
 	default:
 		diagnostic.kind = "no_completions"
 	}
+	// A clean ticket may also cover an identity no-op. Require a completed
+	// point change by the exact selected attempt.
+	ownedPublication := accepted != nil && !publication.independent && publication.publishedChange && cleanGen == appliedGeneration
 	w.mu.Unlock()
 	if accepted != nil {
 		accepted.Absorb(publication.stamps)
@@ -2515,11 +2557,12 @@ func (w *Watcher) completeMutationWaitersObserved(
 
 	for _, completion := range completions {
 		completion.done <- MutationResult{
-			RequestedGeneration: completion.requested,
-			AppliedGeneration:   appliedGeneration,
-			Reindexed:           err == nil,
-			Err:                 err,
-			DerivedFanout:       fanout,
+			RequestedGeneration:         completion.requested,
+			AppliedGeneration:           appliedGeneration,
+			Reindexed:                   err == nil,
+			Err:                         err,
+			DerivedFanout:               fanout,
+			CoalescedByOwnedPublication: ownedPublication && completion.requested < appliedGeneration,
 		}
 		close(completion.done)
 	}
@@ -2841,10 +2884,29 @@ func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finish
 		drained(len(batch))
 	}
 	if retryableMutationError(err) {
-		if w.scheduleStormMutationRetry(batch, generations, retryAttempt+1, explicit) {
-			return
+		if errors.Is(err, resolver.ErrReindexWriteRefused) && retryAttempt >= maxPointRebindRetries {
+			if result != nil {
+				var failedSet map[string]struct{}
+				if len(result.FailedFiles) > 0 {
+					failedSet = make(map[string]struct{}, len(result.FailedFiles))
+					for _, f := range result.FailedFiles {
+						failedSet[filepath.Clean(f)] = struct{}{}
+					}
+				}
+				for p, gen := range generations {
+					if _, failed := failedSet[filepath.Clean(p)]; failed {
+						continue
+					}
+					w.markRefusedRelationTiers(p, gen, false)
+				}
+				err = nil
+			}
+		} else {
+			if w.scheduleStormMutationRetry(batch, generations, retryAttempt+1, explicit) {
+				return
+			}
+			err = errWatcherStopped
 		}
-		err = errWatcherStopped
 	}
 	w.completeStormMutationWaiters(generations, result, err, fanout)
 	completed = err == nil && result != nil
@@ -2944,11 +3006,14 @@ func (w *Watcher) completeStormMutationWaiters(
 		if pathErr != nil {
 			pathFanout = DerivedFanoutCompleteness{}
 		}
+		var cleanGen uint64
 		for requestedGeneration, waiter := range w.mutationWaiters[path] {
 			if requestedGeneration > appliedGeneration {
 				continue
 			}
-			w.finishMutationTierLocked(path, waiter.ticket, pathErr, pathFanout)
+			if w.finishMutationTierLocked(path, waiter.ticket, pathErr, pathFanout) && requestedGeneration > cleanGen {
+				cleanGen = requestedGeneration
+			}
 			if pathErr == nil && requestedGeneration < appliedGeneration {
 				w.mutationWaitersLater++
 			}
@@ -2963,6 +3028,11 @@ func (w *Watcher) completeStormMutationWaiters(
 				},
 			})
 			delete(w.mutationWaiters[path], requestedGeneration)
+		}
+		if cleanGen > 0 {
+			if prior := w.failedPaths[path]; !prior.rebindRefused && prior.Generation <= cleanGen {
+				delete(w.failedPaths, path)
+			}
 		}
 		if len(w.mutationWaiters[path]) == 0 {
 			delete(w.mutationWaiters, path)
@@ -3009,7 +3079,9 @@ func (w *Watcher) patchGraphNoResolve(path string, kind ChangeKind) {
 // in-place write (same inode) is already a bare Modify, so it is unaffected.
 func (w *Watcher) reconcileKindWithDisk(path string, kind ChangeKind) ChangeKind {
 	info, err := os.Stat(path)
-	exists := err == nil && info.Mode().IsRegular()
+	// A path now reached through a link out of the repository is not the
+	// repository's file any more: it reconciles as a deletion.
+	exists := err == nil && info.Mode().IsRegular() && !pathEscapesRoot(path, w.indexer.rootPath)
 	switch kind {
 	case ChangeDeleted, ChangeRenamed:
 		if exists {
@@ -3091,6 +3163,22 @@ func (w *Watcher) patchGraphWithReceiptStateObserved(
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
 ) error {
+	return w.patchGraphPointAttempt(path, kind, generation, receiptChecked, false, fanout, publication)
+}
+
+// patchGraphPointAttempt runs one point mutation. retry marks a watcher retry
+// of a failed attempt: it skips the duplicate-content gate, because the failed
+// attempt may have persisted the file's metadata before its resolution was
+// refused, but unlike receiptChecked it keeps point preparation.
+func (w *Watcher) patchGraphPointAttempt(
+	path string,
+	kind ChangeKind,
+	generation uint64,
+	receiptChecked bool,
+	retry bool,
+	fanout *DerivedFanoutCompleteness,
+	publication *pointPublicationAttempt,
+) error {
 	if !w.generationCurrent(path, generation) {
 		return errMutationSuperseded
 	}
@@ -3101,13 +3189,13 @@ func (w *Watcher) patchGraphWithReceiptStateObserved(
 	// the raw patch.
 	laneCtx, cancelLane := w.mutationLaneContext()
 	laneCtx = publication.withContext(laneCtx)
-	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked}
+	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
 	err := w.indexer.coordinateRepositoryMutationPreparedSource(laneCtx, OutputEntryWatcherPatchGraph, preparation, func(observe func(*OutputSourceContent)) error {
 		idx := w.currentMutationIndexer()
 		if idx == nil {
 			return errWatcherIndexerMissing
 		}
-		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation)
+		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation, publication)
 	})
 	cancelLane()
 	// User callbacks are deliberately outside the repository lane. Their
@@ -3145,7 +3233,7 @@ func pointMutationClassification(
 // reindexPointPathRaw runs after the caller has acquired the repository lane.
 // MultiWatcher supplies the cross-repository resolver and derived tail; a
 // standalone Watcher falls back to the equivalent single-repository tail.
-func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation) (*IndexResult, error) {
+func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation, observePublication bool) (*IndexResult, error) {
 	if w.pointReindexRaw != nil {
 		return w.pointReindexRaw(path, stamps)
 	}
@@ -3153,7 +3241,11 @@ func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint
 		return nil, errWatcherIndexerMissing
 	}
 	mode := w.pointRelationsMode(path, generation, stamps)
+	mode.traceDerivedWAL = os.Getenv("GORTEX_TRACE_PATCH_WAL") == "1"
 	mode.pointPreparation = preparation
+	if observePublication {
+		mode.pointPublicationTarget = idx.prefixPath(idx.relKey(path))
+	}
 	if owner := idx.repositoryMutationOwner; owner != nil && idx.repoPrefix != "" {
 		return owner.incrementalReindexRepoRawMode(idx.repoPrefix, []string{path}, mode)
 	}
@@ -3173,7 +3265,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawModern(
 	pending *symbolChangeNotification,
 	fanout *DerivedFanoutCompleteness,
 ) error {
-	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil)
+	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil, nil)
 }
 
 func (w *Watcher) patchGraphWithReceiptStateRawSource(
@@ -3187,6 +3279,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	fanout *DerivedFanoutCompleteness,
 	observe func(*OutputSourceContent),
 	preparation *watcherPointPreparation,
+	publication *pointPublicationAttempt,
 ) error {
 	stamps := PublicationStampsFrom(ctx)
 	if stamps.switchAttemptControl(patchInspection) {
@@ -3208,9 +3301,10 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	writes := idx.writeCounterMark()
 	kind = w.reconcileKindWithDisk(path, kind)
 	// A startup replay that already checked a receipt still forces its original
-	// exact path. Otherwise the persisted hash/size/version gate identifies a
-	// duplicate; only its checked source proof may restore the prior witness.
-	if kind == ChangeModified && !receiptChecked {
+	// exact path, and a watcher retry re-runs a failed attempt in full.
+	// Otherwise the persisted hash/size/version gate identifies a duplicate;
+	// only its checked source proof may restore the prior witness.
+	if kind == ChangeModified && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
 		duplicate, content := idx.pointDuplicateSourceContent(ctx, path)
 		if duplicate {
 			if observe != nil && content != nil {
@@ -3265,9 +3359,12 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	observation := beginDerivedFanoutObservation(idx)
 	defer observation.close()
 	stamps.switchAttemptControlAt(patchExecutorControl, markPointPublication(ctx, PublicationPatchExecutionStarted))
-	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation)
+	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation, publication != nil && !publication.independent)
 	stamps.switchAttemptControlAt(patchAttemptFinalize, markPointPublication(ctx, PublicationPatchExecutionFinished))
 	observed := observation.close()
+	if result != nil && len(result.FailedFiles) > 0 && (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) {
+		return fmt.Errorf("watcher: exact-path reindex failed for %s", strings.Join(result.FailedFiles, ", "))
+	}
 	if err != nil {
 		// A failed patch publishes no fan-out verdict. Whatever the bounded
 		// pass did before the failure, the mutation the caller asked for did
@@ -3372,7 +3469,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
 				zap.Int("incident_edges", priorEdges),
-				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes)}),
+				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}),
 				zap.Inline(laps))
 		} else {
 			// Keep the ordinary native log path free of new timing snapshots,
@@ -3383,7 +3480,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
 				zap.Int("incident_edges", priorEdges),
-				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes)}))
+				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}))
 		}
 	}
 	if superseded {
@@ -3395,6 +3492,9 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 			journal.written()
 		}
 		return errPatchLandedSuperseded
+	}
+	if publication != nil {
+		publication.publishedChange = result.pointPublicationCommitted
 	}
 	return nil
 }
@@ -3788,12 +3888,23 @@ func pickKind(types []fswatcher.EventType) ChangeKind {
 // mutations) funnels through here, so one check covers them all.
 func (w *Watcher) isExcluded(path string) bool {
 	root := w.indexer.rootPath
-	// One Lstat serves both the link check and the folder check; only a
-	// link pays for resolving its target.
+	// One Lstat serves both the folder check and the link check. The cheap
+	// rules run first; only a path they admit pays for confinement, which
+	// resolves the whole path, not only a linked final component: a
+	// directory above it may have been replaced by a link out of the
+	// repository after the walk that admitted it.
 	info, err := os.Lstat(path)
-	if err == nil && pathguard.IsLink(path, info) && pathguard.SymlinkEscapes(path, root) {
+	if w.isExcludedByRules(path, info, err) {
 		return true
 	}
+	return err == nil && root != "" && pathguard.RealPathEscapes(path, root)
+}
+
+// isExcludedByRules is isExcluded without the confinement check, for a
+// caller that has already established the path does not escape. info and
+// err are path's Lstat result.
+func (w *Watcher) isExcludedByRules(path string, info os.FileInfo, err error) bool {
+	root := w.indexer.rootPath
 	m := w.currentExcludeMatcher()
 	if root == "" {
 		return m.MatchRel(filepath.Base(path))
@@ -3803,7 +3914,10 @@ func (w *Watcher) isExcluded(path string) bool {
 	// condition.
 	perFolder := w.perFolderIgnores()
 	if err == nil && info.IsDir() {
-		return shouldPruneDir(path, root, m, perFolder)
+		// A worktree of this repository nested under the root is another
+		// checkout's tree: the walks skip it, so the watcher does not
+		// subscribe to it either.
+		return shouldPruneDir(path, root, m, perFolder) || w.indexer.inFamilyCheckout(path, root, true)
 	}
 	return shouldExcludeRules(path, root, false, m, perFolder)
 }

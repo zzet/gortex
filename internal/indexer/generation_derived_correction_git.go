@@ -5,9 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // gitBatchContent opens one `git cat-file --batch` process for a commit's
@@ -15,16 +16,25 @@ import (
 // git process (2,068 processes and 2m10s for one base on the clone).
 func gitBatchContent(root, commit string) func(ctx context.Context) (func(ctx context.Context, rel string) ([]byte, bool), func(), error) {
 	return func(ctx context.Context) (func(ctx context.Context, rel string) ([]byte, bool), func(), error) {
-		cmd := exec.CommandContext(ctx, "git", "-C", root, "cat-file", "--batch")
-		stdin, err := cmd.StdinPipe()
+		ctx = gitcmd.WithClass(ctx, gitcmd.Background)
+		cmd, err := gitcmd.Command(ctx, root, "cat-file", "--batch")
 		if err != nil {
 			return nil, nil, err
 		}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := cmd.Start(); err != nil {
+		var stdin io.WriteCloser
+		var stdout io.ReadCloser
+		if err := gitcmd.StartOwned(ctx, root, cmd, func() error {
+			var err error
+			stdin, err = cmd.StdinPipe()
+			if err != nil {
+				return err
+			}
+			stdout, err = cmd.StdoutPipe()
+			if err != nil {
+				_ = stdin.Close()
+			}
+			return err
+		}); err != nil {
 			return nil, nil, err
 		}
 		reader := bufio.NewReaderSize(stdout, 1<<16)

@@ -66,6 +66,13 @@ func TestBrowserOriginGuard(t *testing.T) {
 		guard := browserOriginGuard(inner, []string{"", "   "})
 		assert.Equal(t, http.StatusForbidden, call(guard, "https://evil.example"))
 	})
+
+	t.Run("wildcard and null entries admit nothing", func(t *testing.T) {
+		guard := browserOriginGuard(inner, []string{"*", "null", "NULL"})
+		assert.Equal(t, http.StatusForbidden, call(guard, "null"))
+		assert.Equal(t, http.StatusForbidden, call(guard, "https://evil.example"))
+		assert.False(t, reached)
+	})
 }
 
 // TestIsLocalhostBind_RejectsWildcards pins the predicate the eval-server and

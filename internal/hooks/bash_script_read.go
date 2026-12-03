@@ -720,7 +720,7 @@ var holdsSourceFn = func(cwd, dir string) bool {
 // walkDeny is the deny for a script that walks root and reads what it finds.
 func walkDeny(root string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Gortex] BLOCKED: Bash Python script walks indexed source under %s and reads the files it finds. Use the indexed search surface instead:\n", root)
+	fmt.Fprintf(&b, "[Gortex] BLOCKED: Bash Python script walks indexed source under %s and reads the files it finds. Use the indexed search surface instead:\n", hookLabel(root))
 	b.WriteString("  - `search(operation:\"text\", query:\"<literal>\")` — literal or regex-related source lookup\n")
 	b.WriteString("  - `search(operation:\"symbols\", query:\"<name>\")` — symbol lookup\n")
 	b.WriteString("  - `read(operation:\"summary\", target:{file:\"<path>\"})` — one file's overview\n")

@@ -489,6 +489,14 @@ func TestProbeOfDedicatedCheckoutInRemovalGraceIsLabeledFallback(t *testing.T) {
 	checkout.State = store_sqlite.CheckoutStateRemovalGrace
 	require.NoError(t, f.catalog.UpsertCheckout(ctx, checkout))
 
+	// Deferred marker discovery must not hide why this checkout is read-only.
+	unblock := make(chan struct{})
+	f.controller.probeGitRoot = func(string) (string, bool) {
+		<-unblock
+		return f.primaryRoot, true
+	}
+	defer finishProbeMetadataWorkers(t, f.controller, unblock)
+
 	result, err := f.controller.SearchSymbols(ctx, daemon.SearchSymbolsParams{
 		Query: "BaseOnly", Path: filepath.Join(f.primaryRoot, probeFile),
 	})

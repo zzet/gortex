@@ -99,6 +99,7 @@ func TestScopeForCWD_CaseMismatchedWorkspaceRoot(t *testing.T) {
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{{Path: dir, Name: "myrepo"}},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

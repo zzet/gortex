@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zzet/gortex/internal/platform"
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // oidPattern is the only shape of object id this package will hand to
@@ -81,25 +81,14 @@ func isFixedGitEnvKey(key string) bool {
 // runGit runs one plumbing command in dir and returns its stdout. On
 // failure the error wraps git's own stderr and the underlying
 // *exec.ExitError, so callers can read the exit status.
-//
-// This does not go through internal/gitcmd: that helper owns the global
-// git concurrency limiter but offers no way to set the child's
-// environment, and every git child here must carry gitEnv.
 func runGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	full := append([]string{"-C", dir}, args...)
-	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = gitEnv()
-	platform.ConfigureBackgroundCommand(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	out, err := gitcmd.RunEnv(ctx, dir, gitEnv(), args...)
+	if err != nil && ctx != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return stdout.Bytes(), fmt.Errorf("git %s: %w", args[0], ctxErr)
+			return out, fmt.Errorf("git %s: %w", args[0], ctxErr)
 		}
-		return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", args[0], err, bytes.TrimSpace(stderr.Bytes()))
 	}
-	return stdout.Bytes(), nil
+	return out, err
 }
 
 // gitExitCode returns the exit status of a failed runGit call, or -1
@@ -158,13 +147,8 @@ type gitBatch struct {
 // costs one short-lived process per source, paid once, so that every
 // blob read afterwards can share a single child.
 func probeBatchCommandZ(ctx context.Context, repoDir string) bool {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "cat-file", "--batch-command", "-Z")
-	cmd.Env = gitEnv()
-	platform.ConfigureBackgroundCommand(cmd)
-	cmd.Stdin = strings.NewReader("")
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	return cmd.Run() == nil
+	_, err := gitcmd.RunEnv(ctx, repoDir, gitEnv(), "cat-file", "--batch-command", "-Z")
+	return err == nil
 }
 
 // startGitBatch spawns the batch child for repoDir.
@@ -174,7 +158,7 @@ func probeBatchCommandZ(ctx context.Context, repoDir string) bool {
 // terminates it.
 func startGitBatch(ctx context.Context, repoDir string) (*gitBatch, error) {
 	b := &gitBatch{stderr: &syncBuffer{limit: stderrCap}}
-	args := []string{"-C", repoDir, "cat-file"}
+	args := []string{"cat-file"}
 	if probeBatchCommandZ(ctx, repoDir) {
 		b.command = true
 		b.delim = 0
@@ -184,20 +168,27 @@ func startGitBatch(ctx context.Context, repoDir string) (*gitBatch, error) {
 		args = append(args, "--batch")
 	}
 
-	cmd := exec.Command("git", args...)
-	cmd.Env = gitEnv()
-	platform.ConfigureBackgroundCommand(cmd)
+	cmd, err := gitcmd.CommandEnv(context.Background(), repoDir, gitEnv(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("git cat-file: %w", err)
+	}
 	cmd.Stderr = b.stderr
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("git cat-file: stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("git cat-file: stdout pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("git cat-file: start: %w", err)
+	var stdin io.WriteCloser
+	var stdout io.ReadCloser
+	if err := gitcmd.StartOwned(ctx, repoDir, cmd, func() error {
+		var err error
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			return fmt.Errorf("stdin pipe: %w", err)
+		}
+		stdout, err = cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			return fmt.Errorf("stdout pipe: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("git cat-file: %w", err)
 	}
 	b.cmd = cmd
 	b.stdin = stdin

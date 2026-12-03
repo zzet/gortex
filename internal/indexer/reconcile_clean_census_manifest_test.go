@@ -23,7 +23,7 @@ func TestReconcileRepoCtxRoutesManifestOnlyChurnScopedAndConverges(t *testing.T)
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/sample\n")
 	entry := config.RepoEntry{Path: root, Name: "repo"}
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{entry}
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
 
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
 	require.NoError(t, err)

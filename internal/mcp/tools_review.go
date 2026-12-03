@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -503,7 +502,7 @@ func (s *Server) rawFileDiff(ctx context.Context, repoRoot, scope, baseRef, file
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	out, err := gitcmd.Run(ctx, repoRoot, args...)
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	if err != nil {
 		// An empty diff for a path is not an error (e.g. mode-only change).
 		if len(out) == 0 {
@@ -670,19 +669,23 @@ func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []strin
 		return nil
 	}
 
+	detectorNames := make([]string, len(bundle))
+	for i, d := range bundle {
+		detectorNames[i] = d.Name
+	}
+	bundleResults, _ := astquery.RunBundle(ctx, astquery.BundleOptions{
+		Detectors:    detectorNames,
+		Targets:      targets,
+		Resolver:     astquery.DefaultLanguageResolver,
+		Limit:        5000,
+		ExcludeTests: true,
+	})
 	var collected []astquery.Match
-	for _, d := range bundle {
-		res, runErr := astquery.Run(ctx, astquery.Options{
-			Detector:     d.Name,
-			Targets:      targets,
-			Resolver:     astquery.DefaultLanguageResolver,
-			Limit:        5000,
-			ExcludeTests: true,
-		})
-		if runErr != nil {
+	for _, dr := range bundleResults {
+		if dr.Err != nil {
 			continue
 		}
-		collected = append(collected, res.Matches...)
+		collected = append(collected, dr.Result.Matches...)
 	}
 
 	// Graph-grounding post-pass: drop the N+1 / check-then-act rows the resolved
@@ -1372,7 +1375,7 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 		if ir == nil || len(ir.ByDepth[1]) < highRiskD1Threshold {
 			continue
 		}
-		edit, ok := s.identityEditForSymbol(cs.ID)
+		edit, ok := s.identityEditForSymbol(ctx, cs.ID)
 		if !ok {
 			continue
 		}
@@ -1402,7 +1405,7 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 // [StartLine,EndLine] range with its current source. Fed to buildSimulation it
 // yields the symbol's broken-callers / impact preview without changing disk. Only
 // nodes with a known range under the indexed root are eligible.
-func (s *Server) identityEditForSymbol(id string) (lsp.WorkspaceEdit, bool) {
+func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.WorkspaceEdit, bool) {
 	// Base read on purpose: this range is the "before" side the simulation
 	// is compared against.
 	n := s.graph.GetNode(id)
@@ -1413,7 +1416,7 @@ func (s *Server) identityEditForSymbol(id string) (lsp.WorkspaceEdit, bool) {
 	if err != nil || abs == "" {
 		return lsp.WorkspaceEdit{}, false
 	}
-	data, rerr := os.ReadFile(abs)
+	data, rerr := s.readFileWithinRepo(ctx, abs)
 	if rerr != nil {
 		return lsp.WorkspaceEdit{}, false
 	}

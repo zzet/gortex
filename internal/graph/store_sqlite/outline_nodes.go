@@ -34,6 +34,11 @@ CROSS JOIN nodes n ON n.id = wanted.value AND n.view_gen = ? WHERE ` + predicate
 	return out, rows.Err()
 }
 func (s *Store) OutlineNodesByName(scope graph.NodeScope, name string) ([]*graph.Node, error) {
+	result, err := s.outlineNodesByName(scope, name)
+	return checkedSymbolRead(s, s.readContext(), result, err)
+}
+
+func (s *Store) outlineNodesByName(scope graph.NodeScope, name string) ([]*graph.Node, error) {
 	predicate, args := outlineScopePredicate(scope, "n")
 	// Match the old exact-name lookup's row order while applying visibility
 	// before full payload rows leave SQLite. The name index bounds candidates.

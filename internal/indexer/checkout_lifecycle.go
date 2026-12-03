@@ -22,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/excludes"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -50,6 +51,9 @@ const (
 // ErrCheckoutNotTracked reports a lifecycle operation aimed at a path or
 // prefix that names nothing this daemon tracks.
 var ErrCheckoutNotTracked = errors.New("indexer: no tracked repository matches")
+
+// ErrTrackConfigPersistence reports that a live registration could not be saved.
+var ErrTrackConfigPersistence = errors.New("track could not save global config")
 
 // errNoCatalog reports a flow that only means anything against a catalog: the
 // mode changes are moves between catalog rows, so a store without one has no
@@ -787,10 +791,16 @@ func (l *CheckoutLifecycle) Register(
 	if result != nil && result.RepoPrefix != "" {
 		requested = result.RepoPrefix
 	}
-	out.Prefix, err = l.mi.registeredPrefixForExactRoot(ctx, requested, absPath)
+	owner, err := l.mi.registeredOwnerForExactRoot(ctx, requested, absPath)
 	if err != nil {
 		return RegisterResult{}, err
 	}
+	releasePublication, err := l.mi.holdRepositoryRegistration(owner)
+	if err != nil {
+		return RegisterResult{}, err
+	}
+	defer releasePublication()
+	out.Prefix = owner.prefix
 
 	l.implicitRoots.Delete(out.Prefix)
 	identity, catalogErr := l.recordCheckout(ctx, out.Prefix, absPath, source, false)
@@ -803,9 +813,15 @@ func (l *CheckoutLifecycle) Register(
 	}
 
 	l.attachWatcher(out.Prefix)
-	l.saveConfig("track")
+	configErr := l.flushConfig("track")
+	releasePublication()
 	_ = l.reconcileFamilyNow(ctx, out.FamilyID, absPath)
 	l.notifyTrackedSetChanged()
+	// The live registration is complete. A retry can flush the same entry
+	// without re-indexing. Reload already got its intent from configuration.
+	if configErr != nil && source != TrackSourceConfig {
+		return out, fmt.Errorf("%w: %w", ErrTrackConfigPersistence, configErr)
+	}
 	return out, nil
 }
 
@@ -840,10 +856,16 @@ func (l *CheckoutLifecycle) RecordImplicit(ctx context.Context, root string) (er
 	if err != nil {
 		return fmt.Errorf("resolve implicit root %s: %w", root, err)
 	}
-	prefix, err := l.mi.registeredPrefixForExactRoot(ctx, config.ResolvePrefix(config.RepoEntry{Path: abs}), abs)
+	owner, err := l.mi.registeredOwnerForExactRoot(ctx, config.ResolvePrefix(config.RepoEntry{Path: abs}), abs)
 	if err != nil {
 		return err
 	}
+	releasePublication, err := l.mi.holdRepositoryRegistration(owner)
+	if err != nil {
+		return err
+	}
+	defer releasePublication()
+	prefix := owner.prefix
 	root = abs
 	defer l.beginBatch()()
 
@@ -854,6 +876,7 @@ func (l *CheckoutLifecycle) RecordImplicit(ctx context.Context, root string) (er
 		}
 	}
 	l.attachWatcherContext(ctx, prefix)
+	releasePublication()
 	_ = l.reconcileFamilyNow(ctx, identity.familyID, root)
 	l.notifyTrackedSetChanged()
 	return err
@@ -1389,6 +1412,26 @@ func (l *CheckoutLifecycle) applyUntrack(
 			store_sqlite.ErrCatalogStaleGuard, preview.Prefix)
 	}
 
+	if preview.Plan == UntrackPlanAlreadyAutomatic || preview.Plan == UntrackPlanDemote && automaticUntrackTarget(checkout) {
+		if !automaticUntrackTarget(checkout) {
+			return out, fmt.Errorf("%w: checkout %s is no longer automatic; preview the untrack again",
+				store_sqlite.ErrCatalogStaleGuard, checkout.CheckoutID)
+		}
+		// Confirm it is not the primary before treating an old demote preview
+		// as an idempotent retry. Do not start cleanup or revoke new intents.
+		owned, found, err := l.catalog.GetDedicatedGraphByOwner(ctx, checkout.CheckoutID)
+		if err != nil {
+			return out, err
+		}
+		if found && owned.IsPrimaryBase {
+			return out, fmt.Errorf("%w: checkout %s now owns the primary; preview the untrack again",
+				ErrUntrackBlocked, checkout.CheckoutID)
+		}
+		out.Plan = UntrackPlanAlreadyAutomatic
+		out.Dependents = nil
+		return out, nil
+	}
+
 	// The demote plan is the one whose precondition is a pair of rows rather
 	// than the checkout's own, so it is re-asked here — before anything is
 	// revoked, so a refusal leaves the tracked set exactly as the preview
@@ -1700,7 +1743,22 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 	}
 
 	wanted := map[string]bool{}
-	for _, entry := range l.cfgMgr.Global().Repos {
+	configured := l.cfgMgr.Global().ReposSnapshot()
+	for i, entry := range configured {
+		// A configured bare repository root is tracked as its HEAD worktree
+		// under the bare entry's prefix — the same mapping warmup and
+		// registration apply. One that cannot be mapped right now keeps the
+		// prefix it already has; one whose worktree is configured on its own
+		// is that entry's business.
+		if mapped, ok, mapErr := l.mi.mapBareRootEntry(ctx, entry); mapErr != nil {
+			wanted[config.ResolvePrefix(entry)] = true
+			continue
+		} else if ok {
+			if configuredElsewhere(configured, i, mapped.Path) {
+				continue
+			}
+			entry = mapped
+		}
 		abs, err := filepath.Abs(entry.Path)
 		if err != nil {
 			abs = entry.Path
@@ -2114,7 +2172,7 @@ func (l *CheckoutLifecycle) knownFamilies(ctx context.Context) []familyProbe {
 	if l.cfgMgr == nil {
 		return out
 	}
-	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+	for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 		abs, err := filepath.Abs(entry.Path)
 		if err != nil {
 			abs = entry.Path
@@ -2438,6 +2496,7 @@ func (l *CheckoutLifecycle) finishCheckoutActivation(checkoutID string) {
 // pass through it would only re-derive the same dormant verdict.
 func (l *CheckoutLifecycle) activateCheckout(ctx context.Context, checkoutID string) {
 	defer l.finishCheckoutActivation(checkoutID)
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
 	if l.startCheckoutCoordinator(ctx, checkoutID) {
 		l.prioritizeCheckout(checkoutID)
 	}
@@ -2602,6 +2661,9 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 	}
 	l.stopAwaitingPrimary(primaryGraphID, checkout.CheckoutID)
 	l.clearCoordinatorStartFailure(checkout.CheckoutID)
+	if gitcmd.ClassFromContext(ctx) == gitcmd.Interactive {
+		coordinator.selectionGitDemand.Store(true)
+	}
 	coordinator.Signal("checkout registered")
 }
 
@@ -4307,7 +4369,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	}
 	configuredRepos := 0
 	if l.cfgMgr != nil {
-		configuredRepos = len(l.cfgMgr.Global().Repos)
+		configuredRepos = len(l.cfgMgr.Global().ReposSnapshot())
 	}
 	seedStarted := time.Now()
 	logger.Info("checkout lifecycle seed started",
@@ -4402,7 +4464,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	var recordErrs []error
 	seeded := map[string]string{}
 	if l.cfgMgr != nil {
-		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().Repos) {
+		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
 			abs, err := filepath.Abs(entry.Path)
 			if err != nil {
 				abs = entry.Path
@@ -4608,6 +4670,9 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 	if prefix == "" {
 		return 0, 0, nil
 	}
+	if err := l.mi.fenceLegacyRepositoryUntrack(prefix); err != nil {
+		return 0, 0, err
+	}
 	// Read BEFORE the purge: once the registry stops serving the prefix its
 	// workspace is unreadable, and the siblings that just lost a cohort member
 	// would then never be told.
@@ -4615,6 +4680,40 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 	l.detachWatcherContext(ctx, prefix)
 	finalize := l.repositoryConfigFinalizer(rootPath, cause)
 	nodesRemoved, edgesRemoved, err = l.mi.purgeRepoChecked(ctx, prefix, finalize)
+	l.notifyRepositoryEvicted(prefix, workspaceID)
+	return nodesRemoved, edgesRemoved, err
+}
+
+// finishCommittedRepositoryUntrack continues only a payload removal committed
+// by the exact admission. Its caller owns the precommit SQL and must release
+// its batch, topology and vector locks before invoking this continuation.
+func (l *CheckoutLifecycle) finishCommittedRepositoryUntrack(
+	ctx context.Context, payload committedRepositoryUntrack,
+) (int, int, error) {
+	a := payload.admission
+	if err := a.claimFinalization(l.mi); err != nil {
+		return 0, 0, err
+	}
+	defer a.releaseAfterFinalization()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// The durable cut has passed. Shutdown joins the exact reservation and
+	// caller cancellation cannot abandon mandatory publication or config.
+	ctx = context.WithoutCancel(ctx)
+	prefix := a.expected.prefix
+	workspaceID := l.workspaceForPrefix(prefix)
+	stopWatcher := func() { l.detachWatcherContext(ctx, prefix) }
+	finalize := l.repositoryConfigFinalizer(a.expected.root, reconcile.CauseUntrack)
+	nodes, edges, err := l.mi.untrackRepoWithOwner(ctx, prefix, true, finalize, false, &a.expected, stopWatcher, &payload)
+	l.notifyRepositoryEvicted(prefix, workspaceID)
+	if err != nil {
+		return nodes, edges, err
+	}
+	return nodes, edges, a.detachCompleted()
+}
+
+func (l *CheckoutLifecycle) notifyRepositoryEvicted(prefix, workspaceID string) {
 	if l.mi.GetMetadata(prefix) == nil {
 		l.implicitRoots.Delete(prefix)
 		// The registry is hidden even when a later payload/vector/config phase
@@ -4628,7 +4727,6 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 		// removal rather than the roster it had before it.
 		l.invalidateDependencyCohorts(prefix, workspaceID, "repository registry entry torn down")
 	}
-	return nodesRemoved, edgesRemoved, err
 }
 
 // evictRepo runs the repository teardown every caller shares: watcher first,
@@ -4705,16 +4803,22 @@ func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix str
 	}
 }
 
-// saveConfig flushes the tracked-repository list. The indexer mutates it in
-// memory; without this the change vanishes on the next restart.
+// saveConfig is the best-effort flush used by background maintenance.
 func (l *CheckoutLifecycle) saveConfig(reason string) {
+	_ = l.flushConfig(reason)
+}
+
+// flushConfig saves the tracked-repository list the indexer updates in memory.
+func (l *CheckoutLifecycle) flushConfig(reason string) error {
 	if l.cfgMgr == nil {
-		return
+		return nil
 	}
-	if err := l.cfgMgr.Global().Save(); err != nil {
+	err := l.cfgMgr.Global().Save()
+	if err != nil {
 		l.logger.Warn("checkout lifecycle: save config failed",
 			zap.String("reason", reason), zap.Error(err))
 	}
+	return err
 }
 
 // notifyTrackedSetChanged tells the query surface that the tracked set moved,

@@ -47,7 +47,9 @@ func callGenerateSkill(t *testing.T, s *Server, args map[string]any) map[string]
 	t.Helper()
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = args
-	res, err := s.handleGenerateSkill(context.Background(), req)
+	// The operator channel installs into .claude/skills; agent sessions
+	// (TestGenerateSkill_AgentSessionDefaultOutputStaged) stage instead.
+	res, err := s.handleGenerateSkill(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	if res.IsError {
@@ -266,7 +268,7 @@ func TestMatchPathPattern(t *testing.T) {
 }
 
 func TestValidateSkillNameComponent(t *testing.T) {
-	valid := []string{"gortex-explore", "a", "skill_1", "...", "-leading-dash"}
+	valid := []string{"gortex-explore", "a", "skill_1", ".hidden", "-leading-dash"}
 	for _, name := range valid {
 		require.NoError(t, validateSkillNameComponent(name), "%q should be a valid component", name)
 	}
@@ -281,8 +283,40 @@ func TestValidateSkillNameComponent(t *testing.T) {
 		"trailing/",
 		`back\slash`,
 		"/absolute",
+		// Windows strips a trailing dot, so these name a different directory there.
+		"...",
+		"skill.",
 	}
 	for _, name := range invalid {
 		require.Error(t, validateSkillNameComponent(name), "%q must be refused", name)
 	}
+}
+
+// TestGenerateSkill_SkipsLinksOutOfRepo: a link in the source tree whose
+// target leaves the indexed repository is not copied into the bundle, while
+// a link that stays inside still is.
+func TestGenerateSkill_SkipsLinksOutOfRepo(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("GENERATE-SKILL-OUTSIDE-CANARY\n"), 0o600))
+	repo := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n"), 0o644))
+	if err := os.Symlink(outside, filepath.Join(repo, "pwn.go")); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Join(repo, "main.go"), filepath.Join(repo, "alias.go")))
+	s := newReadGuardServer(t, repo)
+
+	out := callGenerateSkill(t, s, map[string]any{
+		"directory":  repo,
+		"output_dir": filepath.Join(repo, ".skills", "demo"),
+		"dry_run":    true,
+	})
+	require.NotEqual(t, true, out["is_error"], "%v", out)
+	var rels []string
+	for _, r := range out["references"].([]any) {
+		rels = append(rels, r.(map[string]any)["rel_path"].(string))
+	}
+	assert.Contains(t, rels, "main.go")
+	assert.Contains(t, rels, "alias.go", "an in-repo link is still bundled")
+	assert.NotContains(t, rels, "pwn.go", "a link out of the repository is not bundled")
 }

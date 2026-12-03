@@ -218,7 +218,7 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 }
 
 // codexHomeWithHooksJSON writes a Codex home whose only Gortex hooks live in
-// hooks.json — the representation Codex supports and Gortex does not write.
+// hooks.json.
 func codexHomeWithHooksJSON(t *testing.T, home, configTOML string) string {
 	t.Helper()
 	dir := filepath.Join(home, ".codex")
@@ -319,8 +319,8 @@ func TestDoctorWarnsAboutDuplicateCodexHookDeclarations(t *testing.T) {
 			t.Errorf("%s is declared once, so it is not a duplicate: %q", untouched, found.Summary)
 		}
 	}
-	if !strings.Contains(found.Remedy, hooksJSON) {
-		t.Errorf("remedy must point at the file `gortex install` does not rewrite, got %q", found.Remedy)
+	if !strings.Contains(found.Remedy, "one Gortex declaration of SessionStart") {
+		t.Errorf("remedy must identify the duplicate while leaving the source choice to the user, got %q", found.Remedy)
 	}
 }
 

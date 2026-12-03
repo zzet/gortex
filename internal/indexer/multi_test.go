@@ -252,6 +252,7 @@ func TestMultiIndexer_IndexAll_SingleRepo(t *testing.T) {
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{{Path: dir, Name: "myrepo"}},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -298,6 +299,7 @@ func TestMultiIndexer_IndexAll_MultiRepo(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -336,6 +338,7 @@ func TestMultiIndexer_IndexAll_SingleRepoLoadsWorkspaceExclude(t *testing.T) {
 
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "myrepo"}}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -372,6 +375,7 @@ func TestMultiIndexer_IndexAll_MultiRepoLoadsWorkspaceExclude(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -406,6 +410,7 @@ func TestMultiIndexer_IndexRepo(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -498,6 +503,7 @@ func TestMultiIndexer_TrackRepo_SearchSpansAllRepos(t *testing.T) {
 		{Path: dirB, Name: "repo-bbb"},
 		{Path: dirC, Name: "repo-ccc"},
 	}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)
@@ -622,6 +628,7 @@ func TestMultiIndexer_UntrackRepo(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -671,6 +678,7 @@ func TestMultiIndexer_RepoForFile(t *testing.T) {
 			{Path: repoB, Name: "repo-b"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -698,6 +706,7 @@ func TestMultiIndexer_GetIndexer(t *testing.T) {
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{{Path: dir, Name: "myrepo"}},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -1073,6 +1082,7 @@ func TestGrowWorkspaceFromOneRepoToTwo(t *testing.T) {
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{{Path: repoA, Name: "repo-a"}},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 
@@ -1152,6 +1162,7 @@ func TestScopedReindexPreservesRepoMetadataFileCount(t *testing.T) {
 
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "myrepo"}}}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

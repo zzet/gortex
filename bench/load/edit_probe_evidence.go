@@ -532,8 +532,10 @@ func checkEditProbeAcknowledgement(status map[string]any, receipt, requestedFiel
 }
 
 // Callers stay strict unless the original committed ACK and receipt establish
-// no-wait eligibility (editProbeCountedNoWait). The producer must still attest
-// the skipped phase.
+// no-wait eligibility: editProbeCountedNoWait for a single-file receipt, and
+// for batch members the batch rule in edit_probe_batch.go (a local ACK whose
+// request did not require fresh, matched by batchAcknowledgementMatches). The
+// producer must still attest the skipped phase.
 func checkEditProbeAcknowledgementWithWaitDisposition(status map[string]any, receipt, requestedField string, sharedAcknowledgement map[string]any, parseMayBeInapplicable, countedNoWait bool) editProbeAccounting {
 	out := editProbeAccounting{State: "unavailable"}
 	fail := func(reason string) { out.Reasons = append(out.Reasons, reason) }
@@ -608,7 +610,9 @@ func checkEditProbeAccountingWithWaitDisposition(status map[string]any, receipt,
 	// Shared execution has a distinct owner/domain proof. Even malformed or
 	// unknown versions cannot fall through to valid-looking per-file numbers.
 	// Preserve the independently validated A window without borrowing P/B.
-	for name := range status {
+	// In name order: a frozen proof carries several such fields, and the
+	// reason must name the same one for identical status replies.
+	for _, name := range slices.Sorted(maps.Keys(status)) {
 		if strings.HasPrefix(name, "shared_owner_accounting_v") {
 			fail("shared-owner claim requires explicit bound owner validation: " + name)
 			return out

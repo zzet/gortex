@@ -208,7 +208,7 @@ func TestSourceSearchWorktreeKeepsRepoEntryExclude(t *testing.T) {
 	stack := newViewStack(t)
 	cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "global.yaml"))
 	require.NoError(t, err)
-	cm.Global().Repos = []config.RepoEntry{{Path: stack.repoRoot, Name: "repo", Exclude: []string{"selected/secrets/**"}}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: stack.repoRoot, Name: "repo", Exclude: []string{"selected/secrets/**"}}})
 	cm.LoadWorkspaceConfig("repo", stack.repoRoot)
 	stack.srv.configManager = cm
 	require.NoError(t, os.MkdirAll(filepath.Join(stack.worktreeRoot, "selected", "secrets"), 0o755))

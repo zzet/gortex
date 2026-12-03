@@ -53,6 +53,7 @@ type Handler struct {
 	mcpServer     *mcpserver.MCPServer
 	graph         graph.Store
 	repoSnapshot  repoSnapshotCache
+	graphPreview  graphPreviewCache
 	version       string
 	logger        *zap.Logger
 	mux           *http.ServeMux
@@ -149,6 +150,8 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("POST /v1/tools/", h.handleToolCall)
 	h.mux.HandleFunc("GET /v1/stats", h.handleStats)
 	h.mux.HandleFunc("GET /v1/graph", h.handleGetGraph)
+	h.mux.HandleFunc("GET /v1/graph/constellation", h.handleConstellation)
+	h.mux.HandleFunc("GET /v1/graph/3d", h.handleGraph3D)
 	h.mux.HandleFunc("GET /v1/subgraph", h.handleSubGraph)
 	h.mux.HandleFunc("GET /v1/events", h.handleEvents)
 	h.mux.HandleFunc("GET /v1/activity", h.handleActivity)
@@ -277,6 +280,12 @@ func requestViewCWD(r *http.Request) string {
 	}
 	if cwd := strings.TrimSpace(r.Header.Get("X-Gortex-Cwd")); cwd != "" {
 		return cwd
+	}
+	// A browser loading the URL from another site (an <img>, a link) can set
+	// the query but not the header; it must not name a path to discover.
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "cross-site", "same-site":
+		return ""
 	}
 	return strings.TrimSpace(r.URL.Query().Get("cwd"))
 }

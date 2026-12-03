@@ -44,7 +44,10 @@ func (s *Server) handleSuggestQueries(ctx context.Context, req mcp.CallToolReque
 		}
 	}
 
-	suggestions := s.buildSuggestedQueries(ctx, scoped, inScope, limit)
+	suggestions, err := s.buildSuggestedQueries(ctx, scoped, inScope, limit)
+	if err != nil {
+		return nil, err
+	}
 	return s.respondJSONOrTOON(ctx, req, map[string]any{
 		"suggestions": suggestions,
 		"count":       len(suggestions),
@@ -64,7 +67,7 @@ type symbolStat struct {
 // reader starts), then bridges and hubs (the load-bearing seams), then
 // subsystems and shared modules. The whole list is deterministic:
 // every ranking sort carries an ID tie-break.
-func (s *Server) buildSuggestedQueries(ctx context.Context, scoped []*graph.Node, inScope map[string]bool, limit int) []suggestedQuery {
+func (s *Server) buildSuggestedQueries(ctx context.Context, scoped []*graph.Node, inScope map[string]bool, limit int) ([]suggestedQuery, error) {
 	g := s.readerFor(ctx)
 	var out []suggestedQuery
 	seen := make(map[string]bool)
@@ -190,7 +193,11 @@ func (s *Server) buildSuggestedQueries(ctx context.Context, scoped []*graph.Node
 	}
 
 	// 5. Shared modules — the files almost everything imports.
-	for i, f := range mostImportedFiles(g, inScope, 5) {
+	imported, err := mostImportedFiles(ctx, g, inScope, 5)
+	if err != nil {
+		return nil, err
+	}
+	for i, f := range imported {
 		if i >= 2 {
 			break
 		}
@@ -202,7 +209,7 @@ func (s *Server) buildSuggestedQueries(ctx context.Context, scoped []*graph.Node
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, nil
 }
 
 // entryPointQuery turns an entry-point file path into a search query —

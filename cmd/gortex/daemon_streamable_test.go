@@ -64,7 +64,7 @@ func TestStreamableMountAttachesTheCallersProxyIdentity(t *testing.T) {
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": "search_symbols", "arguments": map[string]any{"query": "Foo"}},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Gortex-Cwd", "  /work/checkout  ")
 	rec := httptest.NewRecorder()
@@ -99,7 +99,7 @@ func TestStreamableMountForwardsTheSessionIdentityToo(t *testing.T) {
 			"clientInfo":      map[string]any{"name": "test", "version": "0.0.0"},
 		},
 	})
-	initReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(initFrame))
+	initReq := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(initFrame))
 	initReq.Header.Set("Content-Type", "application/json")
 	initRec := httptest.NewRecorder()
 	h.ServeHTTP(initRec, initReq)
@@ -117,7 +117,7 @@ func TestStreamableMountForwardsTheSessionIdentityToo(t *testing.T) {
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{"name": "search_symbols", "arguments": map[string]any{}},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(streamable.HeaderSessionID, sid)
 	req.Header.Set("X-Gortex-Cwd", "/work/checkout")
@@ -145,7 +145,7 @@ func TestProxyIdentityMiddlewareLeavesAnAnonymousRequestAlone(t *testing.T) {
 	h := proxyIdentityMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		got = daemon.ProxyIdentityFromContext(r.Context())
 	}), nil)
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	h.ServeHTTP(httptest.NewRecorder(), newLoopbackRequest(http.MethodPost, "/mcp", nil))
 	if !got.Empty() {
 		t.Fatalf("an anonymous request gained an identity: %+v", got)
 	}
@@ -173,7 +173,7 @@ func initializeStreamableSession(t *testing.T, h http.Handler, cwd string) strin
 	if err != nil {
 		t.Fatalf("marshal initialize: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -222,7 +222,7 @@ func TestHeaderlessStreamableClientStillProxiesItsView(t *testing.T) {
 	default:
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(toolsCallFrame(t, 2, nil)))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(toolsCallFrame(t, 2, nil)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(streamable.HeaderSessionID, sid)
 	// Deliberately NO X-Gortex-Cwd: that is the whole point of the shape.
@@ -254,7 +254,7 @@ func TestTheToolsCallCwdArgumentBecomesTheProxiedIdentity(t *testing.T) {
 	h := buildDaemonStreamableHandler(disp, daemon.NewSessionRegistry(), nil, zap.NewNop(), nil)
 
 	frame := toolsCallFrame(t, 1, map[string]any{"query": "Foo", "cwd": " /work/arg-checkout "})
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -288,7 +288,7 @@ func TestTheCwdArgumentOutranksTheSessionAndHeaderOnTheProxiedIdentity(t *testin
 	}
 
 	frame := toolsCallFrame(t, 2, map[string]any{"cwd": "/work/arg-checkout"})
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(streamable.HeaderSessionID, sid)
 	req.Header.Set("X-Gortex-Cwd", "/work/header-checkout")
@@ -322,7 +322,7 @@ func TestTheSessionCwdOutranksTheHeaderOnTheProxiedIdentity(t *testing.T) {
 	default:
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(toolsCallFrame(t, 2, nil)))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(toolsCallFrame(t, 2, nil)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(streamable.HeaderSessionID, sid)
 	req.Header.Set("X-Gortex-Cwd", "/work/header-checkout")
@@ -354,7 +354,7 @@ func TestTheIdentityPeekLeavesTheFrameIntact(t *testing.T) {
 
 	t.Run("small frame", func(t *testing.T) {
 		frame := toolsCallFrame(t, 1, map[string]any{"query": "Foo", "cwd": "/work/x"})
-		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
+		req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
 		mw.ServeHTTP(httptest.NewRecorder(), req)
 		if !bytes.Equal(seen, frame) {
 			t.Fatalf("frame reached the transport as %q, want %q", seen, frame)
@@ -363,7 +363,7 @@ func TestTheIdentityPeekLeavesTheFrameIntact(t *testing.T) {
 
 	t.Run("body past the peek bound", func(t *testing.T) {
 		big := bytes.Repeat([]byte("x"), maxProxyIdentityPeek+4096)
-		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(big))
+		req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(big))
 		mw.ServeHTTP(httptest.NewRecorder(), req)
 		if !bytes.Equal(seen, big) {
 			t.Fatalf("oversized body reached the transport truncated: %d of %d bytes",
@@ -384,7 +384,7 @@ func TestANonToolFrameNamesNoCwd(t *testing.T) {
 		"jsonrpc": "2.0", "id": 1, "method": "resources/read",
 		"params": map[string]any{"arguments": map[string]any{"cwd": "/work/x"}},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
+	req := newLoopbackRequest(http.MethodPost, "/mcp", bytes.NewReader(frame))
 	mw.ServeHTTP(httptest.NewRecorder(), req)
 	if !got.Empty() {
 		t.Fatalf("a non-tools/call frame produced an identity: %+v", got)
@@ -432,7 +432,7 @@ func TestComposeWiresTheLeaseManagerIntoTheRESTSurface(t *testing.T) {
 
 	composed := composeDaemonHTTPHandler(streamH, v1, func() string { return "" }, "")
 
-	req := httptest.NewRequest(http.MethodGet, "/v1/stats", nil)
+	req := newLoopbackRequest(http.MethodGet, "/v1/stats", nil)
 	req.Header.Set("X-Gortex-Cwd", "/work/checkout")
 	rec := httptest.NewRecorder()
 	composed.ServeHTTP(rec, req)
@@ -465,7 +465,7 @@ func TestComposeWithoutALeaseManagerStillServes(t *testing.T) {
 		graph.New(), "0.0.0", zap.NewNop())
 	composed := composeDaemonHTTPHandler(http.NewServeMux(), v1, func() string { return "" }, "")
 
-	req := httptest.NewRequest(http.MethodGet, "/v1/stats", nil)
+	req := newLoopbackRequest(http.MethodGet, "/v1/stats", nil)
 	req.Header.Set("X-Gortex-Cwd", "/work/checkout")
 	rec := httptest.NewRecorder()
 	composed.ServeHTTP(rec, req)

@@ -27,6 +27,9 @@ const (
 	// UntrackPlanDemote hands a checkout to the family's automatic lane. Its
 	// corpus goes; its identity, and the view a session gets for it, stay.
 	UntrackPlanDemote UntrackPlan = "demote"
+	// UntrackPlanAlreadyAutomatic leaves the checkout and its rows alone.
+	// A previous demotion may still own the retirement of its former graph.
+	UntrackPlanAlreadyAutomatic UntrackPlan = "already_automatic"
 	// UntrackPlanForget removes the checkout and everything referencing it.
 	// It is what an inaccessible checkout takes: there is no working tree to
 	// build automatic layers from, so there is nothing to demote it to.
@@ -49,6 +52,8 @@ var ErrUntrackBlocked = errors.New("indexer: this checkout cannot be untracked o
 // same value the confirm runs off, so what a user is shown and what happens
 // cannot drift apart.
 type UntrackPreview struct {
+	uncatalogedOwner prefixOwnerWitness
+
 	Prefix      string
 	CheckoutID  string
 	Incarnation string
@@ -138,8 +143,34 @@ func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOr
 // thing that can come between them is another actor moving the rows, which is
 // what the incarnation and epoch guards on the confirm are for.
 func (l *CheckoutLifecycle) PreviewUntrack(ctx context.Context, pathOrPrefix string) (UntrackPreview, error) {
+	return l.previewUntrack(ctx, pathOrPrefix, false)
+}
+
+func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix string, forget bool) (UntrackPreview, error) {
 	if l == nil || l.mi == nil {
 		return UntrackPreview{}, errors.New("indexer: checkout lifecycle is not wired")
+	}
+	// After retirement there is no dedicated prefix to resolve. Recognize an
+	// exact automatic checkout root before resolving a containing repo; this
+	// read-only result must never turn into eviction of the parent corpus.
+	if !forget && l.catalog != nil && filepath.IsAbs(pathOrPrefix) {
+		checkouts, err := l.catalog.CheckoutsByRootPaths(ctx, pathSpellings(pathOrPrefix))
+		if err != nil {
+			return UntrackPreview{}, err
+		}
+		if len(checkouts) == 1 && automaticUntrackTarget(checkouts[0]) {
+			checkout := checkouts[0]
+			owned, found, err := l.catalog.GetDedicatedGraphByOwner(ctx, checkout.CheckoutID)
+			if err != nil {
+				return UntrackPreview{}, err
+			}
+			if !found || !owned.IsPrimaryBase {
+				return UntrackPreview{Prefix: owned.RepoPrefix, CheckoutID: checkout.CheckoutID,
+					Incarnation: checkout.Incarnation, FamilyID: checkout.FamilyID,
+					GraphID: owned.GraphID, Plan: UntrackPlanAlreadyAutomatic,
+					Accessible: checkout.State == store_sqlite.CheckoutStateReady}, nil
+			}
+		}
 	}
 	prefix, err := l.resolveDestructivePrefix(ctx, pathOrPrefix)
 	if err != nil {
@@ -151,8 +182,14 @@ func (l *CheckoutLifecycle) PreviewUntrack(ctx context.Context, pathOrPrefix str
 	out := UntrackPreview{Prefix: prefix, Plan: UntrackPlanEvict}
 
 	checkout, err := l.checkoutForPrefix(ctx, prefix)
-	if err != nil || checkout == nil {
+	if err != nil {
 		return out, err
+	}
+	if checkout == nil {
+		if meta := l.mi.GetMetadata(prefix); meta != nil && l.ResolvePrefix(pathOrPrefix) == prefix {
+			out.uncatalogedOwner = prefixOwnerWitness{prefix: prefix, root: meta.RootPath, meta: meta}
+		}
+		return out, nil
 	}
 	out.CheckoutID, out.Incarnation = checkout.CheckoutID, checkout.Incarnation
 	out.FamilyID = checkout.FamilyID
@@ -185,6 +222,11 @@ func (l *CheckoutLifecycle) PreviewUntrack(ctx context.Context, pathOrPrefix str
 		out.PrimaryEpoch = closure.PrimaryEpoch
 		out.Closure, out.Preserved = closure.Dependents, closure.Preserved
 		out.SolePrimary = closure.SoleGraph
+		return out, nil
+	}
+
+	if !forget && automaticUntrackTarget(*checkout) {
+		out.Plan = UntrackPlanAlreadyAutomatic
 		return out, nil
 	}
 
@@ -254,7 +296,7 @@ func (l *CheckoutLifecycle) PreviewUntrack(ctx context.Context, pathOrPrefix str
 // are to go. The primary branch is unchanged, because retiring a primary is
 // already the removal it looks like.
 func (l *CheckoutLifecycle) PreviewForget(ctx context.Context, pathOrPrefix string) (UntrackPreview, error) {
-	preview, err := l.PreviewUntrack(ctx, pathOrPrefix)
+	preview, err := l.previewUntrack(ctx, pathOrPrefix, true)
 	if err != nil {
 		return preview, err
 	}
@@ -284,6 +326,13 @@ func (l *CheckoutLifecycle) PreviewForget(ctx context.Context, pathOrPrefix stri
 		Detail: "the checkout identity is removed rather than demoted to the automatic lane",
 	})
 	return preview, nil
+}
+
+func automaticUntrackTarget(checkout store_sqlite.Checkout) bool {
+	return checkout.DesiredMode == store_sqlite.CheckoutModeAutomatic &&
+		checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic &&
+		checkout.State != store_sqlite.CheckoutStateForgetting &&
+		checkout.State != store_sqlite.CheckoutStatePrimaryClosureRetiring
 }
 
 // demote hands one dedicated checkout to the family's automatic lane.

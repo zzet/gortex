@@ -1,0 +1,443 @@
+package mcp
+
+import (
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/spf13/viper"
+
+	"github.com/zzet/gortex/internal/pathkey"
+)
+
+// gitConfigReadLimit bounds how much of one git config file is parsed.
+const gitConfigReadLimit = 256 << 10
+
+// gitConfigMaxFiles bounds how many config files one include chain may visit.
+const gitConfigMaxFiles = 32
+
+// gitConfigReferencedPaths returns the paths a repository's git config makes
+// part of its Git metadata although they live outside the Git directory:
+// core.hooksPath (git runs hooks from it; a relative value is taken from the
+// worktree root) and every include.path / includeIf.<cond>.path file (git
+// reads it as config; a relative value is taken from the directory of the
+// config file that names it). Includes are followed recursively, and every
+// includeIf is honoured whatever its condition. configs are the repository's
+// config files — the common config and the worktree's config.worktree.
+func gitConfigReferencedPaths(worktree string, configs ...string) []string {
+	var out []string
+	seen := map[string]bool{}
+	queue := append([]string(nil), configs...)
+	for len(queue) > 0 && len(seen) < gitConfigMaxFiles {
+		file := filepath.Clean(queue[0])
+		queue = queue[1:]
+		if seen[file] {
+			continue
+		}
+		seen[file] = true
+		hooks, includes := gitConfigRefs(file)
+		for _, h := range hooks {
+			out = append(out, resolveGitConfigPath(worktree, h))
+		}
+		for _, inc := range includes {
+			p := resolveGitConfigPath(filepath.Dir(file), inc)
+			out = append(out, p)
+			queue = append(queue, p)
+		}
+	}
+	return out
+}
+
+// resolveGitConfigPath expands ~/ and anchors a relative path at base, then
+// resolves links leniently so the result compares against resolved targets.
+func resolveGitConfigPath(base, p string) string {
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(base, p)
+	}
+	return resolveLinksLenient(resolveNearestExistingAncestor(filepath.Clean(p)))
+}
+
+type gitConfigCacheEntry struct {
+	mod      time.Time
+	size     int64
+	hooks    []string
+	includes []string
+}
+
+var gitConfigCache sync.Map // path -> gitConfigCacheEntry
+
+// gitConfigRefs returns the core.hooksPath values and include paths one
+// config file declares, cached by modification time and size.
+func gitConfigRefs(file string) (hooks, includes []string) {
+	info, err := os.Stat(file)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	if v, ok := gitConfigCache.Load(file); ok {
+		e := v.(gitConfigCacheEntry)
+		if e.mod.Equal(info.ModTime()) && e.size == info.Size() {
+			return e.hooks, e.includes
+		}
+	}
+	f, err := openRegularFile(file)
+	if err != nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, gitConfigReadLimit))
+	_ = f.Close()
+	if err != nil {
+		return nil, nil
+	}
+	for _, e := range parseGitConfig(string(data)) {
+		switch {
+		case e.section == "core" && e.key == "hookspath" && e.value != "":
+			hooks = append(hooks, e.value)
+		case (e.section == "include" || e.section == "includeif") && e.key == "path" && e.value != "":
+			includes = append(includes, e.value)
+		}
+	}
+	gitConfigCache.Store(file, gitConfigCacheEntry{mod: info.ModTime(), size: info.Size(), hooks: hooks, includes: includes})
+	return hooks, includes
+}
+
+type gitConfigEntry struct {
+	section string // lower-cased section name, without subsection
+	key     string // lower-cased variable name
+	value   string
+}
+
+// parseGitConfig is a small git-config reader: [section], [section "sub"]
+// and [section.sub] headers, `key = value` and bare `key` lines, quoted
+// values with \" \\ \n \t escapes, # and ; comments outside quotes, and
+// backslash line continuation. It only has to find the variables
+// gitConfigRefs needs, so malformed lines are skipped rather than reported.
+func parseGitConfig(text string) []gitConfigEntry {
+	var out []gitConfigEntry
+	section := ""
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if line[0] == '[' {
+			end := strings.IndexByte(line, ']')
+			if end < 0 {
+				continue
+			}
+			header := strings.TrimSpace(line[1:end])
+			name := header
+			if j := strings.IndexAny(header, " \t\"."); j >= 0 {
+				name = header[:j]
+			}
+			section = strings.ToLower(name)
+			line = strings.TrimSpace(line[end+1:])
+			if line == "" || line[0] == '#' || line[0] == ';' {
+				continue
+			}
+		}
+		key, rest, hasValue := strings.Cut(line, "=")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" || strings.ContainsAny(key, " \t") {
+			continue
+		}
+		if !hasValue {
+			out = append(out, gitConfigEntry{section: section, key: key})
+			continue
+		}
+		// Gather continuation lines: an unquoted trailing backslash joins
+		// the next line.
+		for strings.HasSuffix(rest, `\`) && !strings.HasSuffix(rest, `\\`) && i+1 < len(lines) {
+			i++
+			rest = rest[:len(rest)-1] + lines[i]
+		}
+		out = append(out, gitConfigEntry{section: section, key: key, value: parseGitConfigValue(rest)})
+	}
+	return out
+}
+
+func parseGitConfigValue(raw string) string {
+	var b strings.Builder
+	quoted := false
+	pendingSpace := ""
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '"':
+			quoted = !quoted
+			continue
+		case c == '\\' && i+1 < len(raw):
+			i++
+			b.WriteString(pendingSpace)
+			pendingSpace = ""
+			switch raw[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			default:
+				b.WriteByte(raw[i])
+			}
+			continue
+		case !quoted && (c == '#' || c == ';'):
+			return strings.TrimSpace(b.String())
+		case !quoted && (c == ' ' || c == '\t'):
+			if b.Len() > 0 {
+				pendingSpace += string(c)
+			}
+			continue
+		}
+		b.WriteString(pendingSpace)
+		pendingSpace = ""
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// agentConfigFiles are the agent and editor configuration files that run
+// commands, register tools or instruct agents, as trailing path components,
+// refused at a project root. A pattern ending in "**" covers everything
+// beneath that directory; a component with glob characters ("*",
+// "*.code-workspace") is matched with path.Match.
+var agentConfigFiles = [][]string{
+	{".claude", "settings.json"},
+	{".claude", "settings.local.json"},
+	{".claude", "hooks", "**"},
+	{".mcp.json"},
+	{".cursor", "mcp.json"},
+	{".cursor", "hooks.json"},
+	{".cursor", "environment.json"}, // install / start / terminal commands
+	{".cursor", "cli.json"},         // Cursor CLI permissions, incl. shell commands
+	{".vscode", "tasks.json"},
+	{".vscode", "mcp.json"},
+	{".vscode", "settings.json"}, // MCP servers, tool and interpreter paths
+	{".vscode", "launch.json"},   // debug configurations run programs and pre-launch tasks
+	{"*.code-workspace"},         // settings, tasks, launch and MCP in one file
+	{".devcontainer.json"},       // initializeCommand runs on the host
+	{".devcontainer", "devcontainer.json"},
+	{".devcontainer", "*", "devcontainer.json"},
+	{".zed", "tasks.json"},
+	{".zed", "settings.json"}, // context servers, language server binaries
+	{".kiro", "settings", "mcp.json"},
+	{".kiro", "hooks", "**"},
+	{".vibe", "config.toml"}, // MCP servers, tool permissions
+	{".vibe", "hooks.toml"},
+	{"opencode.json"}, // MCP servers, commands, permissions
+	{"opencode.jsonc"},
+	{".opencode", "**"}, // agents, commands, plugins (code opencode runs)
+	{".roo", "mcp.json"},
+	{".amazonq", "mcp.json"},
+	{".windsurf", "hooks.json"},
+	{".aider.conf.yml"}, // lint / test commands aider runs
+	{".github", "hooks", "*.json"},
+	{".idea", "runConfigurations", "**"},
+	{".codex", "config.toml"},
+	{".gemini", "settings.json"},
+	{".gortex", "providers.json"},
+	// sourcekit-lsp's own config can change the server's initialization
+	// options. (Build server configs are refused at any depth, below.)
+	{".sourcekit-lsp", "config.json"},
+}
+
+// anyDepthAgentConfig are agent configuration paths refused at any depth
+// outside a fixture, example or template tree, not only at a project root:
+// Claude Code discovers nested .claude/commands, agents and skills, and
+// sourcekit-lsp nested build server configs.
+var anyDepthAgentConfig = [][]string{
+	{".claude", "commands", "**"}, // slash commands, which may pre-approve tools
+	{".claude", "agents", "**"},   // subagent definitions: prompts and tool grants
+	{".claude", "skills", "**"},   // model-invoked skills, which may pre-approve tools
+	// A build server config names a command sourcekit-lsp runs, and the
+	// server discovers one in any directory above an opened Swift file. Also
+	// gated where the server starts and opens files (internal/semantic/lsp).
+	{"buildServer.json"},
+	{".bsp", "**"},
+}
+
+// isGortexConfigName reports a leaf Gortex reads as its own config, refused
+// at any depth: .gortex.yaml (a tracked repository's root copy, and the
+// nearest one above a client's working directory, which picks the workspace
+// and with it the remote daemon a query is routed to), plus every other name
+// the ".gortex" config lookup has accepted (a bare .gortex or .gortex.<ext>
+// for any extension viper parses).
+func isGortexConfigName(leaf string) bool {
+	lower := strings.ToLower(leaf)
+	if lower == ".gortex" {
+		return true
+	}
+	ext, ok := strings.CutPrefix(lower, ".gortex.")
+	return ok && slices.Contains(viper.SupportedExts, ext)
+}
+
+// agentConfigTarget reports whether path — as spelled or symlink-resolved —
+// is agent or editor configuration that runs commands or adds tools: a file in
+// agentConfigFiles (or under one of its directory patterns) sitting at a
+// project root, anything under an anyDepthAgentConfig directory outside a
+// fixture tree, or a Gortex config name anywhere. A project root is a
+// repository or worktree root (it holds a .git entry), the session's checkout
+// (anchors), or a workspace / package root (it holds a manifest such as go.mod
+// or package.json) that is not inside a test-fixture, example or template
+// tree. Names compare case-insensitively, and on Windows a trailing dot or
+// space and an NTFS stream suffix are ignored, as the filesystem does. Copies
+// of such files in fixtures (testdata/.vscode/tasks.json) stay writable: no
+// tool loads them from there.
+func agentConfigTarget(path string, anchors ...string) (string, bool) {
+	clean := filepath.Clean(path)
+	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
+		vol := filepath.VolumeName(c)
+		raw := strings.FieldsFunc(c[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator })
+		parts := make([]string, len(raw))
+		for i, part := range raw {
+			parts[i] = normalizeConfigComponent(part)
+		}
+		if len(parts) > 0 && isGortexConfigName(parts[len(parts)-1]) {
+			return c, true
+		}
+		dirOf := func(start int) string {
+			if !filepath.IsAbs(c) {
+				return filepath.Join(raw[:start]...)
+			}
+			return vol + string(filepath.Separator) + filepath.Join(raw[:start]...)
+		}
+		for _, pattern := range anyDepthAgentConfig {
+			if start, ok := matchAgentConfig(parts, pattern); ok && !inFixtureTree(dirOf(start), anchors) {
+				return c, true
+			}
+		}
+		for _, pattern := range agentConfigFiles {
+			if start, ok := matchAgentConfig(parts, pattern); ok && isAgentConfigRoot(dirOf(start), anchors) {
+				return c, true
+			}
+		}
+	}
+	return "", false
+}
+
+// normalizeConfigComponent folds the spellings Windows resolves to the same
+// directory entry — a trailing dot or space, an NTFS stream suffix such as
+// "::$DATA" — onto the plain name. Elsewhere those are distinct names.
+func normalizeConfigComponent(name string) string {
+	if runtime.GOOS != "windows" {
+		return name
+	}
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		name = name[:i]
+	}
+	return strings.TrimRight(name, ". ")
+}
+
+// matchAgentConfig returns where pattern starts in parts: as the trailing
+// components for a file, or anywhere with something beneath it for a
+// directory pattern ending in "**".
+func matchAgentConfig(parts, pattern []string) (int, bool) {
+	if pattern[len(pattern)-1] == "**" {
+		dir := pattern[:len(pattern)-1]
+		for i := 0; i+len(dir) < len(parts); i++ {
+			if componentsEqualFold(parts[i:i+len(dir)], dir) {
+				return i, true
+			}
+		}
+		return 0, false
+	}
+	if len(parts) < len(pattern) {
+		return 0, false
+	}
+	start := len(parts) - len(pattern)
+	return start, componentsEqualFold(parts[start:], pattern)
+}
+
+// inFixtureTree reports whether dir lies in a fixture, example or template
+// tree below its enclosing repository or checkout.
+func inFixtureTree(dir string, anchors []string) bool {
+	for d := dir; ; d = filepath.Dir(d) {
+		if isRepoOrAnchor(d, anchors) {
+			return false
+		}
+		if fixtureDirs[strings.ToLower(filepath.Base(d))] {
+			return true
+		}
+		if parent := filepath.Dir(d); parent == d {
+			return false
+		}
+	}
+}
+
+// projectManifests mark a workspace or package root.
+var projectManifests = []string{
+	"go.mod", "go.work", "package.json", "pyproject.toml", "setup.py", "Cargo.toml", "pom.xml",
+	"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "Gemfile",
+	"composer.json", "mix.exs", "deno.json", "Package.swift", "pubspec.yaml", "project.json",
+}
+
+// fixtureDirs are trees whose files are data, not configuration a tool loads.
+var fixtureDirs = map[string]bool{
+	"testdata": true, "fixtures": true, "__fixtures__": true, "examples": true, "templates": true,
+}
+
+func isAgentConfigRoot(dir string, anchors []string) bool {
+	if isRepoOrAnchor(dir, anchors) {
+		return true
+	}
+	manifest := false
+	for _, name := range projectManifests {
+		if isRegularFile(filepath.Join(dir, name)) {
+			manifest = true
+			break
+		}
+	}
+	if !manifest {
+		return false
+	}
+	// A manifest inside a fixture tree (below the enclosing repository or
+	// checkout) is test data.
+	for d := dir; ; d = filepath.Dir(d) {
+		if isRepoOrAnchor(d, anchors) {
+			return true
+		}
+		if fixtureDirs[strings.ToLower(filepath.Base(d))] {
+			return false
+		}
+		if parent := filepath.Dir(d); parent == d {
+			return true
+		}
+	}
+}
+
+func isRepoOrAnchor(dir string, anchors []string) bool {
+	for _, a := range anchors {
+		if a != "" && pathkey.EqualPaths(resolveNearestExistingAncestor(a), resolveNearestExistingAncestor(dir)) {
+			return true
+		}
+	}
+	_, err := os.Lstat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+// componentsEqualFold compares path components a against pattern b, case
+// insensitively; a component of b with glob characters is matched with
+// path.Match ("*" matches any one component).
+func componentsEqualFold(a, b []string) bool {
+	for i := range a {
+		if strings.ContainsAny(b[i], "*?[") {
+			if ok, _ := path.Match(strings.ToLower(b[i]), strings.ToLower(a[i])); !ok {
+				return false
+			}
+			continue
+		}
+		if !strings.EqualFold(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}

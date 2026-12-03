@@ -212,11 +212,26 @@ WHERE ref_facts.ref_name IS NOT excluded.ref_name
 // Deletion remains repo-scoped so removed/empty files lose stale facts without
 // disturbing a same-named file in another repository or generation.
 func (s *Store) ReplaceRefFactsForFiles(repoPrefix string, files []string) error {
-	_, err := s.replaceRefFactsForFiles(repoPrefix, files)
+	_, err := s.replaceRefFactsForFiles(repoPrefix, files, "")
 	return err
 }
 
-func (s *Store) replaceRefFactsForFiles(repoPrefix string, files []string) (statements int, err error) {
+// ReplaceRefFactsForFilesAndCertify is ReplaceRefFactsForFiles that also
+// records certifyDigest as repoPrefix's TS alias digest in the same
+// transaction, so the last write of a resolver catch-up certifies it without
+// a separate WAL commit. With no files it still certifies, standalone.
+func (s *Store) ReplaceRefFactsForFilesAndCertify(repoPrefix string, files []string, certifyDigest string) error {
+	if len(dedupeNonEmpty(files)) == 0 {
+		if certifyDigest == "" {
+			return nil
+		}
+		return s.SetTSAliasDigest(repoPrefix, certifyDigest)
+	}
+	_, err := s.replaceRefFactsForFiles(repoPrefix, files, certifyDigest)
+	return err
+}
+
+func (s *Store) replaceRefFactsForFiles(repoPrefix string, files []string, certifyDigest string) (statements int, err error) {
 	files = dedupeNonEmpty(files)
 	if len(files) == 0 {
 		return 0, nil
@@ -249,6 +264,12 @@ func (s *Store) replaceRefFactsForFiles(repoPrefix string, files []string) (stat
 		return statements, fmt.Errorf("ref-facts refill: %w", err)
 	}
 	statements++
+	if certifyDigest != "" {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO ts_alias_state (view_gen, repo_prefix, digest) VALUES (?, ?, ?)`,
+			s.viewGen, repoPrefix, certifyDigest); err != nil {
+			return statements, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return statements, err
 	}

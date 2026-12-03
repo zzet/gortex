@@ -2,9 +2,38 @@ package reach
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 )
+
+func TestTopologyCancelledWriterLeavesNoAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		finish := beginTopologyWrite(nil, "")
+		defer finish(false, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		returned := make(chan error, 1)
+		go func() {
+			release, err := beginTopologyWriteContext(ctx, nil, "")
+			if release != nil {
+				release(false, nil)
+			}
+			returned <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-returned; !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued writer should return cancellation: %v", err)
+		}
+		finish(false, nil)
+		release, admitted := beginTopologyRead(t.Context(), nil)
+		if !admitted {
+			t.Fatal("canceled writer retained topology admission")
+		}
+		release()
+	})
+}
 
 // A real admission/release inside a fake-clock bubble must not leave a
 // bubble-owned notification channel for the next ordinary graph operation.

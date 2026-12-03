@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -30,10 +31,10 @@ func (s *Server) registerMultiRepoTools() {
 	s.addTool(
 		mcp.NewTool("track_repository",
 			mcp.WithDescription("Add a repository to the tracked workspace at runtime. Indexes immediately and persists to config."),
-			mcp.WithString("path", mcp.Required(), mcp.Description("Absolute path to repository")),
+			mcp.WithString("path", mcp.Required(), mcp.Description("Absolute path to repository. From an agent session it must be a git repository root outside home's hidden directories and system trees.")),
 			mcp.WithString("name", mcp.Description("Optional repo prefix override")),
 			mcp.WithBoolean("as_worktree", mcp.Description("Track a linked git worktree as an independent instance (derived `<base>@<workspace>` prefix) even when its repo is already tracked elsewhere. Auto-detected when the worktree's .gortex.yaml declares a different workspace; set this to force it.")),
-			mcp.WithBoolean("force", mcp.Description("Track even when the path is the home directory or filesystem root (refused by default to avoid an unbounded crawl). Operator/CLI channel only — refused for agent sessions, since the tracked-root set is the file-access boundary.")),
+			mcp.WithBoolean("force", mcp.Description("Track even when the path is the home directory, a non-repository ancestor of it, or a filesystem root (refused by default to avoid an unbounded crawl); records allow_broad_root on the entry. Operator channel only — refused for agent sessions, since the tracked-root set is the file-access boundary.")),
 		),
 		s.handleTrackRepository,
 	)
@@ -103,16 +104,16 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 	}
 	if force, ok := req.GetArguments()["force"].(bool); ok && force {
 		// force skips unsafeRootBlocked, the guard that refuses `/`, a
-		// Windows drive root and $HOME. That guard is not only a crawl
-		// bound: the tracked-root set IS the confinement boundary for
+		// Windows drive root, $HOME and its ancestors. That guard is not
+		// only a crawl bound: the tracked-root set IS the confinement boundary for
 		// every file-path tool (guardRepoRoots), so tracking `/` would
 		// widen read and write access to the whole filesystem — and the
 		// change persists to the global config. An agent session must not
 		// be able to do that to itself; the operator CLI still can.
 		if s.confineCallerPaths(ctx) {
 			return mcp.NewToolResultError(
-				"force is not available to an agent session: it would track a root such as / or " +
-					"your home directory, widening file access for every tool and persisting that to " +
+				"force is not available to an agent session: it would track a root such as /, " +
+					"your home directory or one of its ancestors, widening file access for every tool and persisting that to " +
 					"your global config. Track the specific repository you need instead."), nil
 		}
 		entry.Force = true
@@ -129,6 +130,30 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 		return mcp.NewToolResultError(fmt.Sprintf("invalid path: %s", path)), nil
 	}
 	absPath = pathkey.NormalizeVolume(absPath) // lexical only; no serving-path EvalSymlinks
+	confined := s.confineCallerPaths(ctx)
+	// The agent-root policy judges the path the caller asked for before
+	// anything reads it: a refused path never has its worktrees listed.
+	if confined {
+		if refusal := s.agentTrackRootRefusal(ctx, absPath); refusal != "" {
+			return mcp.NewToolResultError(refusal), nil
+		}
+	}
+	// A bare repository's directory is nobody's working copy: track the
+	// worktree on its HEAD branch instead, as `gortex track` does (#1746).
+	// Ordinary directories cost a stat and a small config read; git runs
+	// only for a bare root. The worktree it maps to is judged again.
+	if bare, bareErr := indexer.ResolveBareRootWorktree(ctx, absPath); bareErr != nil {
+		return mcp.NewToolResultError(bareErr.Error()), nil
+	} else if bare != nil {
+		path = bare.Worktree
+		absPath = pathkey.NormalizeVolume(bare.Worktree)
+		entry.Path = absPath
+		if confined {
+			if refusal := s.agentTrackRootRefusal(ctx, absPath); refusal != "" {
+				return mcp.NewToolResultError(refusal), nil
+			}
+		}
+	}
 	key := trackRequestKey(absPath, entry)
 	if result, err, found := s.storedTrackOutcome(ctx, req, path, entry, key); found {
 		return result, err
@@ -210,6 +235,7 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 
 	select {
 	case <-job.done:
+		job.outcomeReported.Store(true)
 		return s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, false)
 	case <-answerBy:
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -218,6 +244,114 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 			"detail": "initial index is still running server-side and is no longer bound to this request; call track again to read the tracked result",
 		})
 	}
+}
+
+// agentTrackRootRefusal is the extra root policy for an agent session's track
+// call, or "" when absPath may be tracked. Tracking widens the file-path
+// confinement boundary of every tool and persists to the global config, so an
+// agent session may add only a real git work-tree root
+// (indexer.IsGitWorkTreeRoot — a stray .git marker does not count) that is:
+//
+//   - never the filesystem or a drive root or the home directory itself,
+//     whatever the spelling (no exemption, no force);
+//   - not an ancestor of home, even one that is itself a repository;
+//   - not inside a hidden directory under home (~/.config, ~/.ssh, ...) or a
+//     system or tool tree (/etc, /usr/bin, Homebrew, %ProgramFiles%, ...) —
+//     see indexer.AgentProtectedTreeReason for the ordering that keeps
+//     /root/<project>, /var/home/<u>/..., /var/www and /opt/<app> trackable.
+//
+// Two exemptions lift the last two rules. The work tree containing the
+// session's own working directory is allowed: the harness chose that
+// directory, not the model, so an agent started inside ~/.config/nvim or in a
+// devcontainer workspace that contains $HOME can track it. And re-tracking a
+// root that is already registered or configured is allowed, since it adds
+// nothing to the boundary; it is how a session repairs a configured
+// repository whose load failed.
+//
+// An agent session can still track any other git repository the daemon's
+// user can read; cross-repository work is a supported flow. A path that does
+// not name an existing directory is left to the ordinary track flow, which
+// reports it precisely.
+func (s *Server) agentTrackRootRefusal(ctx context.Context, absPath string) string {
+	if info, err := os.Stat(absPath); err != nil || !info.IsDir() {
+		return ""
+	}
+	const agentCannot = ". An agent session cannot track it; track the specific repository you need instead."
+	if reason := indexer.HomeOrFilesystemRootReason(absPath); reason != "" {
+		return reason + agentCannot
+	}
+	if isOwnWorkTreeRoot(ctx, absPath) {
+		return ""
+	}
+	if reason := indexer.AgentUnsafeRootReason(absPath); reason != "" {
+		return reason + agentCannot
+	}
+	if s.isKnownTrackRoot(absPath) {
+		return ""
+	}
+	operatorHint := fmt.Sprintf("Ask the operator to run `gortex track %s` from a terminal if this directory should be indexed.", absPath)
+	if reason := indexer.AgentProtectedTreeReason(absPath); reason != "" {
+		return reason + ". " + operatorHint
+	}
+	if !indexer.IsGitWorkTreeRoot(absPath) {
+		return fmt.Sprintf("refusing to track %s from an agent session: it is not a git repository root "+
+			"(no .git directory or worktree file pointing at a git dir). Tracking widens file access for "+
+			"every tool, so an agent session may track only a repository's root directory. Track that "+
+			"root instead. %s", absPath, operatorHint)
+	}
+	return ""
+}
+
+// isOwnWorkTreeRoot reports whether absPath is the git work-tree root that
+// contains the session's own working directory: the nearest ancestor of the
+// session cwd (inclusive) that is a real work-tree root, compared by
+// filesystem identity.
+func isOwnWorkTreeRoot(ctx context.Context, absPath string) bool {
+	cwd := SessionCWDFromContext(ctx)
+	if cwd == "" {
+		return false
+	}
+	target, err := os.Stat(absPath)
+	if err != nil {
+		return false
+	}
+	for cur := filepath.Clean(cwd); ; {
+		if indexer.IsGitWorkTreeRoot(cur) {
+			info, err := os.Stat(cur)
+			return err == nil && os.SameFile(info, target)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+// isKnownTrackRoot reports whether absPath is exactly — not merely inside —
+// a root that is already registered or configured. It stats the filesystem,
+// so it belongs on the track path only.
+func (s *Server) isKnownTrackRoot(absPath string) bool {
+	if s.multiIndexer == nil {
+		return false
+	}
+	if _, ok := s.multiIndexer.RepoLoadFor(absPath); ok {
+		return true
+	}
+	roots := s.multiIndexer.ConfiguredRepoRoots()
+	for _, meta := range s.multiIndexer.AllMetadata() {
+		if meta != nil && meta.RootPath != "" {
+			roots = append(roots, meta.RootPath)
+		}
+	}
+	canonical := pathkey.CanonicalExistingRoot(absPath)
+	for _, root := range roots {
+		if pathkey.SamePathIdentity(root, absPath) ||
+			pathkey.SamePathIdentity(pathkey.CanonicalExistingRoot(root), canonical) {
+			return true
+		}
+	}
+	return false
 }
 
 // handleUntrackRepository removes a repo from the workspace and persists to GlobalConfig.
@@ -254,12 +388,15 @@ func (s *Server) handleUntrackRepository(ctx context.Context, req mcp.CallToolRe
 	// The lifecycle revokes the tracking intents, runs the plan's saga and
 	// drives every side effect from it: watcher detach, graph eviction,
 	// config persist, session invalidation, analysis rerun.
-	result, err := s.lifecycle.ApplyUntrack(ctx, preview)
+	result, err := s.lifecycle.ApplyConfirmedUntrack(ctx, preview)
 	if err != nil {
 		return untrackFailure(path, err), nil
 	}
 	status := "untracked"
-	if result.Demoted {
+	switch {
+	case result.Plan == indexer.UntrackPlanAlreadyAutomatic:
+		status = "already_automatic"
+	case result.Demoted:
 		status = "demoted"
 	}
 	return s.respondJSONOrTOON(ctx, req, untrackResultPayload(status, result))
@@ -283,17 +420,14 @@ func (s *Server) handleSetActiveProject(ctx context.Context, req mcp.CallToolReq
 	repos, resolveErr := gc.ResolveRepos(project)
 	if resolveErr != nil {
 		// Build list of available projects for the error message.
-		available := make([]string, 0, len(gc.Projects))
-		for name := range gc.Projects {
-			available = append(available, name)
-		}
+		available := gc.ProjectNames()
 		return mcp.NewToolResultError(fmt.Sprintf(
 			"project not found: %s (available: %s)", project, strings.Join(available, ", "),
 		)), nil
 	}
 
 	// Update active project in config and on server.
-	gc.ActiveProject = project
+	gc.SetActiveProject(project)
 	s.activeProject = project
 
 	// Persist to disk.
@@ -341,7 +475,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	gc := s.configManager.Global()
 	project := s.activeProject
 	if project == "" {
-		project = gc.ActiveProject
+		project = gc.ActiveProjectName()
 	}
 
 	result := map[string]any{
@@ -349,7 +483,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	}
 
 	if project == "" {
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		return result
 	}
 
@@ -360,7 +494,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 		// the workspace no longer discovers. Fall back to the
 		// workspace-level repo list and record the drift in `note`.
 		result["project"] = ""
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		result["note"] = fmt.Sprintf("active_project %q not found in current workspace; returning top-level repos", project)
 		return result
 	}
@@ -542,7 +676,7 @@ func (s *Server) resolveRepoPrefixOrReconcile(ctx context.Context, pathOrPrefix 
 	}
 
 	absInput, _ := filepath.Abs(pathOrPrefix)
-	for _, entry := range s.configManager.Global().Repos {
+	for _, entry := range s.configManager.Global().ReposSnapshot() {
 		entryAbs, _ := filepath.Abs(entry.Path)
 		if entry.Path != pathOrPrefix && entryAbs != absInput &&
 			config.ResolvePrefix(entry) != pathOrPrefix {

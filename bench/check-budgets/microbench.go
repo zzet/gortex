@@ -282,6 +282,10 @@ func collectMicrobench(ctx context.Context, c microConfig, out string, workflow 
 						binary = pair.Candidate
 					}
 					env := append(os.Environ(), "TMPDIR="+root, "TMP="+root, "TEMP="+root)
+					if pkg == "internal/query" && os.Getenv("GORTEX_MICROBENCH_QUERY_SETUP_TRACE") == "1" {
+						// The query test binary already writes one pair around shared setup.
+						env = append(env, "GORTEX_BENCH_QUERY_SETUP_TRACE="+filepath.Join(root, "query-setup"))
+					}
 					stdout, stderr, err = process(runCtx, binary, []string{"-test.run=^$", "-test.bench=.", "-test.benchmem", "-test.count=1", "-test.benchtime=" + c.Benchtime, "-test.timeout=" + c.Timeout}, filepath.Join(c.Fixture, pkg), env)
 					run.AbnormalTermination = err != nil
 					run.DeadlineExceeded = errors.Is(err, context.DeadlineExceeded)

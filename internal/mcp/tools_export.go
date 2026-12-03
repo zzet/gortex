@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -37,17 +36,19 @@ func (s *Server) registerExportTools() {
 // confineCallerPaths reports whether caller-supplied filesystem paths in the
 // current request must be confined to an indexed repository root.
 //
-// It is true for an MCP agent session — the prompt-injection surface, where a
-// tool's path argument can be attacker-influenced — and false for the local
-// control / CLI channel, which is operator-driven and may write anywhere it
-// likes (e.g. `gortex export --out /any/path`).
+// It is true for every agent session — the prompt-injection surface, where a
+// tool's path argument can be attacker-influenced — and false only for the
+// operator channel, which may write anywhere it likes (e.g. `gortex export
+// --out /any/path`).
 //
-// The discriminator is the session cwd: the MCP proxy stamps every agent
-// session with the connecting client's working directory (daemon.Handshake.CWD)
-// before any tool call, and an agent cannot clear it from a tool-call frame.
-// The control / CLI channel and the embedded stdio server carry none.
+// The discriminator is the explicit operator marker (WithOperatorRole), set
+// only for a daemon session whose handshake declared the operator role — the
+// Gortex CLI. MCP proxy sessions, Streamable HTTP and /v1 sessions (with or
+// without a cwd header), the embedded stdio server and raw socket clients
+// that declare no role are agent sessions. A missing cwd no longer implies
+// the operator.
 func (s *Server) confineCallerPaths(ctx context.Context) bool {
-	return SessionCWDFromContext(ctx) != ""
+	return !IsOperatorRole(ctx)
 }
 
 func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -91,18 +92,9 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 	// outside any indexed repo. The local CLI / control channel is
 	// operator-driven and exempt: `gortex export --out/--out-dir` asks for the
 	// write in the user's own name and may target any path.
-	if s.confineCallerPaths(ctx) {
-		for _, p := range []string{outputPath, outputDir} {
-			if p == "" {
-				continue
-			}
-			abs, err := filepath.Abs(p)
-			if err != nil {
-				return mcp.NewToolResultError(fmt.Sprintf("export: resolve output path %q: %v", p, err)), nil
-			}
-			if err := s.guardSymlinkWithinRepo(ctx, abs); err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
-			}
+	for _, p := range []string{outputPath, outputDir} {
+		if err := s.guardAgentOutputFile(ctx, p); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
 
@@ -112,22 +104,21 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 		if mermaidOpts.Scope != "all" {
 			scopes = []string{mermaidOpts.Scope}
 		}
-		if err := os.MkdirAll(outputDir, 0o755); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("mkdir out-dir: %v", err)), nil
-		}
 		var total exporter.Stats
 		for _, sc := range scopes {
 			scopeOpts := mermaidOpts
 			scopeOpts.Scope = sc
 			p := filepath.Join(outputDir, sc+".mermaid")
-			f, err := os.Create(p)
-			if err != nil {
-				return mcp.NewToolResultError(fmt.Sprintf("create %q: %v", p, err)), nil
+			if err := s.guardAgentOutputFile(ctx, p); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
 			}
-			st, werr := exporter.WriteMermaid(f, g, scopeOpts)
-			_ = f.Close()
+			var scopeBuf bytes.Buffer
+			st, werr := exporter.WriteMermaid(&scopeBuf, g, scopeOpts)
 			if werr != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("write mermaid %s: %v", sc, werr)), nil
+			}
+			if err := s.writeOutputFile(ctx, p, scopeBuf.Bytes()); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("write %q: %v", p, err)), nil
 			}
 			total.NodesWritten += st.NodesWritten
 			total.EdgesWritten += st.EdgesWritten
@@ -148,7 +139,7 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	if outputPath != "" {
-		if err := os.WriteFile(outputPath, buf.Bytes(), 0o644); err != nil {
+		if err := s.writeOutputFile(ctx, outputPath, buf.Bytes()); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("write %q: %v", outputPath, err)), nil
 		}
 		return s.respondJSONOrTOON(ctx, req, map[string]any{

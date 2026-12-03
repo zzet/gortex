@@ -74,6 +74,12 @@ type realController struct {
 	// build-lane block out.
 	buildGate *indexer.ViewBuildGate
 
+	// Probe-only filesystem discovery is coalesced and bounded separately from
+	// the controller lock. A stalled mount must not pin a probe or grow workers.
+	probeDiscoveryMu sync.Mutex
+	probeDiscoveries map[string]*probeCheckoutDiscovery
+	probeGitRoot     func(string) (string, bool)
+
 	// probeNudgeMu guards probeNudgedAt alone. It is deliberately not mu: the
 	// whole point of the nudge is to be raised from the probe path, which
 	// must never queue behind a track / reload / enrichment.
@@ -191,7 +197,7 @@ func (c *realController) Track(ctx context.Context, p daemon.TrackParams) (json.
 	if c.lifecycle == nil {
 		return nil, fmt.Errorf("checkout lifecycle not initialized")
 	}
-	entry := config.RepoEntry{Path: absPath, Name: p.Name, Ref: p.Ref, AsWorktree: p.AsWorktree}
+	entry := config.RepoEntry{Path: absPath, Name: p.Name, Ref: p.Ref, AsWorktree: p.AsWorktree, Force: p.Force}
 	if err := c.lifecycle.PreflightTrack(ctx, entry); err != nil {
 		return nil, err
 	}
@@ -713,6 +719,7 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// Last remote removed — tear the router down so local dispatch
 		// returns to the direct in-process path.
 		c.liveRouter = nil
+		daemon.ClearRemoteWorkspaces()
 		if c.publishRouter != nil {
 			c.publishRouter(nil)
 		}
@@ -727,17 +734,23 @@ func (c *realController) ReloadServers(_ context.Context) (json.RawMessage, erro
 		// First remote added after a router-less startup — build and
 		// publish a fresh router into the dispatch path.
 		c.liveRouter = daemon.NewRouter(daemon.RouterConfig{
-			Servers:      scfg,
-			Rosters:      daemon.NewWorkspaceRosterCache(60 * time.Second),
-			LocalSlug:    daemon.LocalServerSentinel,
-			LocalExecute: c.localExecute,
-			Logger:       c.logger,
-			Federation:   resolveFederationConfig(),
+			Servers:         scfg,
+			Rosters:         daemon.NewWorkspaceRosterCache(60 * time.Second),
+			CwdResolver:     daemon.GrantedWorkspaceResolver(c.multiIndexer),
+			OnRosterLearned: c.multiIndexer.RefreshSlugAssignments,
+			LocalSlug:       daemon.LocalServerSentinel,
+			LocalExecute:    c.localExecute,
+			Logger:          c.logger,
+			Federation:      resolveFederationConfig(),
 		})
 		if c.publishRouter != nil {
 			c.publishRouter(c.liveRouter)
 		}
 		wired = true
+	}
+	if c.multiIndexer != nil {
+		// The set of remote-hosted names changed with the servers config.
+		c.multiIndexer.RefreshSlugAssignments()
 	}
 	return json.Marshal(map[string]any{"servers": count, "router_wired": wired})
 }
@@ -897,7 +910,8 @@ func resolveSearchBackend(b search.Backend) searchBackendInfo {
 // stat. ready/enriched are already atomics, and the tracked-repo registry is
 // the config — which is the membership source of truth anyway, since a
 // status row for a repo the daemon holds no index for is itself synthesised
-// from it.
+// from it. The config is read from its published snapshot, so Probe never
+// waits on the config mutex a durable config write holds.
 //
 // The loaded-root snapshot takes only the registry's short read lock, not
 // the controller's mutation mutex. Store reads or c.mu would reintroduce
@@ -959,16 +973,13 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		}
 		resp.TrackedRepos = append(resp.TrackedRepos, repo)
 	}
-	for _, e := range gc.Repos {
-		add(e)
-	}
 	// Project-nested entries are tracked the same as top-level ones. Omitting
 	// them would report a tracked path as untracked, which downstream reads as
 	// "no repo owns this" — the precise misread this call exists to prevent.
-	for _, pc := range gc.Projects {
-		for _, e := range pc.Repos {
-			add(e)
-		}
+	// The published snapshot is read without the config lock, so repository
+	// cleanup editing the lists concurrently neither races nor delays this.
+	for _, e := range gc.AllRepoEntries() {
+		add(e)
 	}
 	return resp, nil
 }
@@ -1606,7 +1617,7 @@ func (c *realController) trackedRepoLiveness() ([]config.RepoEntry, map[string]b
 	if gc == nil {
 		return nil, nil
 	}
-	entries := append([]config.RepoEntry(nil), gc.Repos...)
+	entries := gc.ReposSnapshot()
 	missing := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		missing[e.Path] = config.RepoPathMissing(e.Path)
@@ -1801,6 +1812,14 @@ func storageStatusFor(g graph.Store) *daemon.StorageStatus {
 		WALPendingFrames:          pending,
 		CloseCheckpointEstimateMS: estimate.Milliseconds(),
 		WALReclaim:                walReclaimStatus(reporter.WALReclaimStats()),
+	}
+	if reporter, ok := g.(interface {
+		SymbolSearchErrors() store_sqlite.SymbolSearchErrorCounts
+	}); ok {
+		counts := reporter.SymbolSearchErrors()
+		out.SymbolSearchErrors = &daemon.SymbolSearchErrorStatus{
+			Busy: counts.Busy, Fatal: counts.Fatal, Cancelled: counts.Cancelled,
+		}
 	}
 	if reporter, ok := g.(interface{ DenseIndexesMissing() []string }); ok {
 		out.DenseIndexesMissing = reporter.DenseIndexesMissing()

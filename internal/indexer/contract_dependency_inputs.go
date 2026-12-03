@@ -6,12 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/zzet/gortex/internal/contracts"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 )
@@ -197,7 +197,7 @@ func (idx *Indexer) verifiedHeadContractInputs(root, sha string) func(*increment
 		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		src, err := exec.CommandContext(ctx, "git", "-C", root, "cat-file", "blob", sha+":"+stage.prepared.relPath).Output()
+		src, err := gitcmd.Run(ctx, root, "cat-file", "blob", sha+":"+stage.prepared.relPath)
 		if err != nil {
 			if ctx.Err() != nil {
 				idx.rememberContractInputError(ctx.Err())

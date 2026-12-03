@@ -82,18 +82,29 @@ func TestSymlinkEscapes(t *testing.T) {
 	mustSymlink(t, realFile, internal)
 	broken := filepath.Join(root, "broken.go")
 	mustSymlink(t, filepath.Join(outside, "does-not-exist"), broken)
+	mustSymlink(t, outside, filepath.Join(root, "outdir"))
+	underOutDir := filepath.Join(root, "outdir", "secret.txt")
 
+	// wantReal is RealPathEscapes, which also resolves intermediate
+	// directories and refuses what it cannot resolve; wantConfiner is
+	// Confiner.Escapes, which agrees except that a missing final component
+	// is judged by its directory.
 	cases := []struct {
-		name string
-		path string
-		want bool
+		name         string
+		path         string
+		want         bool
+		wantReal     bool
+		wantConfiner bool
 	}{
-		{"a regular file never escapes", realFile, false},
-		{"a link out of the root escapes", escaping, true},
-		{"a link within the root does not escape", internal, false},
-		{"a broken link is refused", broken, true},
-		{"a missing path is left to the caller", filepath.Join(root, "absent.go"), false},
+		{"a regular file never escapes", realFile, false, false, false},
+		{"a link out of the root escapes", escaping, true, true, true},
+		{"a link within the root does not escape", internal, false, false, false},
+		{"a broken link is refused", broken, true, true, true},
+		{"a missing path is left to the caller", filepath.Join(root, "absent.go"), false, true, false},
+		{"a file under a directory link out of the root", underOutDir, false, true, true},
+		{"a missing file under a directory link out of the root", filepath.Join(root, "outdir", "absent.go"), false, true, true},
 	}
+	confiner := NewConfiner(root)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := SymlinkEscapes(tc.path, root); got != tc.want {
@@ -102,6 +113,12 @@ func TestSymlinkEscapes(t *testing.T) {
 			// The pre-resolved variant must agree with the convenience one.
 			if got := EscapesResolvedRoot(tc.path, ResolveRoot(root)); got != tc.want {
 				t.Fatalf("EscapesResolvedRoot(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+			if got := RealPathEscapes(tc.path, root); got != tc.wantReal {
+				t.Fatalf("RealPathEscapes(%q) = %v, want %v", tc.path, got, tc.wantReal)
+			}
+			if got := confiner.Escapes(tc.path); got != tc.wantConfiner {
+				t.Fatalf("Confiner.Escapes(%q) = %v, want %v", tc.path, got, tc.wantConfiner)
 			}
 		})
 	}
@@ -130,5 +147,52 @@ func TestSymlinkEscapesUnderSymlinkedRoot(t *testing.T) {
 
 	if SymlinkEscapes(filepath.Join(linkedRoot, "link.go"), linkedRoot) {
 		t.Fatal("an in-repo link under a symlinked root must not be treated as an escape")
+	}
+}
+
+// TestResolutionFailureFallsBackForPlainPaths covers volumes on which link
+// resolution fails for ordinary existing paths. A path with no link below the
+// root is then judged by its spelling, so the repository keeps working, while
+// an actual link that cannot be resolved still fails closed.
+func TestResolutionFailureFallsBackForPlainPaths(t *testing.T) {
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(root, "pkg", "plain.go")
+	if err := os.WriteFile(plain, []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escaping := filepath.Join(root, "escaping.go")
+	mustSymlink(t, filepath.Join(outside, "secret.txt"), escaping)
+	mustSymlink(t, outside, filepath.Join(root, "outdir"))
+	underOutDir := filepath.Join(root, "outdir", "secret.txt")
+
+	prev := resolveLinks
+	resolveLinks = func(string) (string, error) { return "", os.ErrInvalid }
+	t.Cleanup(func() { resolveLinks = prev })
+
+	cases := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{"a plain file is judged by its spelling", plain, false},
+		{"a link that cannot be resolved fails closed", escaping, true},
+		{"a file under a link that cannot be resolved fails closed", underOutDir, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RealPathEscapes(tc.path, root); got != tc.want {
+				t.Fatalf("RealPathEscapes(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+			if got := NewConfiner(root).Escapes(tc.path); got != tc.want {
+				t.Fatalf("Confiner.Escapes(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
 	}
 }

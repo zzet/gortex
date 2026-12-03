@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -58,9 +59,48 @@ func TestLSPWrite_ConfinesAgentPaths(t *testing.T) {
 		inTxt, _ := singleTextContent(res)
 		require.NotContains(t, inTxt, confined, "%s: in-repo path must pass confinement", tool)
 
-		// CLI / control channel (no session cwd) + out-of-repo path → exempt.
-		res = lspWriteTool(t, srv, context.Background(), tool, map[string]any{"path": outside, "index": 0})
+		// The operator channel (the gortex CLI) + out-of-repo path → exempt.
+		res = lspWriteTool(t, srv, WithOperatorRole(context.Background()), tool, map[string]any{"path": outside, "index": 0})
 		cliTxt, _ := singleTextContent(res)
 		require.NotContains(t, cliTxt, confined, "%s: CLI path must be exempt from confinement", tool)
+	}
+}
+
+// TestLSPRead_ConfinesAgentPaths: get_diagnostics / get_code_actions open the
+// document on the language server, which sends it its full text, so an agent
+// path outside every indexed root is refused before any server is consulted —
+// including an in-repo file swapped for a link out of the repository.
+func TestLSPRead_ConfinesAgentPaths(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	realRoot, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	outside := filepath.Join(t.TempDir(), "victim.go")
+	require.NoError(t, os.WriteFile(outside, []byte("package victim\n"), 0o600))
+	linked := filepath.Join(realRoot, "linked.go")
+	if err := os.Symlink(outside, linked); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+	agentCtx := WithSessionCWD(context.Background(), realRoot)
+	const confined = "outside every indexed repository"
+	handlers := map[string]func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error){
+		"get_diagnostics":  srv.handleGetDiagnostics,
+		"get_code_actions": srv.handleGetCodeActions,
+	}
+	for name, h := range handlers {
+		for _, path := range []string{outside, linked} {
+			req := mcplib.CallToolRequest{}
+			req.Params.Arguments = map[string]any{"path": path}
+			res, err := h(agentCtx, req)
+			require.NoError(t, err)
+			txt, _ := singleTextContent(res)
+			require.True(t, res.IsError, "%s %s: must be refused", name, path)
+			require.Contains(t, txt, confined, "%s %s: expected the confinement refusal", name, path)
+		}
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"path": filepath.Join(realRoot, "main.go")}
+		res, err := h(agentCtx, req)
+		require.NoError(t, err)
+		txt, _ := singleTextContent(res)
+		require.NotContains(t, txt, confined, "%s: an in-repo path must pass confinement", name)
 	}
 }

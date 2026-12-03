@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // Recoverable-condition UX.
@@ -50,7 +51,7 @@ func newRecoverableResult(g RecoverableGuidance) *mcp.CallToolResult {
 func repoNotTrackedGuidance(path string) *mcp.CallToolResult {
 	track := "gortex track ."
 	if path != "" {
-		track = "gortex track " + path
+		track = "gortex track " + textsafe.ShellArg(path, "<path>")
 	}
 	return newRecoverableResult(RecoverableGuidance{
 		Condition:      ErrCodeRepoNotTracked,

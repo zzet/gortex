@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -82,6 +83,7 @@ func (s *Server) acquireBatchRecovery(ctx context.Context, receipt batchTransact
 	if batchRecoveryBeforeAdmission != nil {
 		batchRecoveryBeforeAdmission(ctx)
 	}
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
 	mutation, err := s.lifecycle.BeginCheckoutRecovery(context.WithoutCancel(ctx), receipt.CheckoutID, receipt.Incarnation, receipt.CheckoutRoot, receipt.RootIdentity, receipt.CheckoutGeneration, receipt.HeadRef, receipt.HeadCommit, receipt.HeadTree)
 	if err != nil {
 		return ctx, func() {}, err
@@ -114,7 +116,7 @@ func verifyBatchAfterImages(ctx context.Context, receipt batchTransactionReceipt
 				return fmt.Errorf("batch committed absence changed: %s", file.RelativePath)
 			}
 		} else {
-			bytes, err := os.ReadFile(file.Path)
+			bytes, err := readRegularFile(file.Path)
 			if err != nil || digestBatchBytes(bytes) != file.AfterSHA256 {
 				return fmt.Errorf("batch committed content changed: %s", file.RelativePath)
 			}

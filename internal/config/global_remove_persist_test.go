@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRemoveRepoAndSaveIfPresentRetainsIntentUntilAtomicWriteSucceeds(t *testing.T) {
@@ -89,5 +90,85 @@ func TestRemoveRepoAndSaveIfPresentRetainsIntentUntilAtomicWriteSucceeds(t *test
 	}
 	if got := reloaded.Projects["target-only"].Repos; len(got) != 0 {
 		t.Fatalf("on-disk project target remains after successful retry: %+v", got)
+	}
+}
+
+// TestRepoReadersDoNotWaitOnDurableWrite parks a durable removal inside its
+// config write, with globalConfigMu held, and requires the hot-path readers to
+// answer from the published view: the pre-removal list until the write lands,
+// the new one after.
+func TestRepoReadersDoNotWaitOnDurableWrite(t *testing.T) {
+	keep, drop := t.TempDir(), t.TempDir()
+	cfg := &GlobalConfig{
+		Repos:         []RepoEntry{{Path: keep, Name: "keep"}, {Path: drop, Name: "drop"}},
+		Projects:      map[string]ProjectConfig{"p": {Repos: []RepoEntry{{Path: drop, Name: "p-drop"}}}},
+		ActiveProject: "p",
+	}
+	cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("save initial config: %v", err)
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	originalWriter := globalConfigWriteFile
+	globalConfigWriteFile = func(path string, data []byte, perm os.FileMode) error {
+		close(entered)
+		<-release
+		return originalWriter(path, data, perm)
+	}
+	t.Cleanup(func() { globalConfigWriteFile = originalWriter })
+	released := false
+	releaseWrite := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(releaseWrite)
+
+	removeDone := make(chan error, 1)
+	go func() {
+		_, err := cfg.RemoveRepoAndSaveIfPresent(drop)
+		removeDone <- err
+	}()
+	<-entered
+
+	type observed struct {
+		repos, all int
+		project    string
+		found      bool
+	}
+	read := make(chan observed, 1)
+	go func() {
+		_ = cfg.ProjectNames()
+		_, _ = cfg.ResolveRepos("p")
+		read <- observed{
+			repos:   len(cfg.ReposSnapshot()),
+			all:     len(cfg.AllRepoEntries()),
+			project: cfg.ActiveProjectName(),
+			found:   cfg.FindRepoByPath(drop) != nil,
+		}
+	}()
+	select {
+	case got := <-read:
+		if got.repos != 2 || got.all != 3 || got.project != "p" || !got.found {
+			t.Fatalf("readers during the write saw %+v, want the published pre-removal view", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("repo readers blocked behind the durable config write")
+	}
+
+	releaseWrite()
+	if err := <-removeDone; err != nil {
+		t.Fatalf("durable removal: %v", err)
+	}
+	if got := len(cfg.ReposSnapshot()); got != 1 {
+		t.Fatalf("top-level repos after the write = %d, want 1", got)
+	}
+	if got := len(cfg.AllRepoEntries()); got != 1 {
+		t.Fatalf("all repo entries after the write = %d, want 1", got)
+	}
+	if cfg.FindRepoByPath(drop) != nil {
+		t.Fatal("removed repository still resolves after the write")
 	}
 }

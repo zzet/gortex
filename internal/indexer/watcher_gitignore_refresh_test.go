@@ -28,7 +28,7 @@ func newGitignoreRefreshWatcher(t *testing.T, tracked, initialIgnoreDir, initial
 		require.NoError(t, os.WriteFile(filepath.Join(initialIgnoreDir, ".gitignore"), []byte(initialPatterns), 0o644))
 	}
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Path: tracked, Name: "app"}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: tracked, Name: "app"}})
 	mi := NewMultiIndexer(graph.New(), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	_, err := mi.IndexAll()

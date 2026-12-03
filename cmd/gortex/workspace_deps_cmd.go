@@ -8,14 +8,13 @@ import (
 
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
 	"github.com/zzet/gortex/internal/config"
 )
 
 var workspaceDepsCmd = &cobra.Command{
 	Use:   "deps",
-	Short: "Manage cross-workspace dependency declarations in a repo's .gortex.yaml",
+	Short: "Manage cross-workspace dependency declarations in the global config",
 	Long: `Inspect and edit the 'cross_workspace_deps' block of a tracked repo.
 
 The workspace boundary is a hard rail: a repo's resolver never sees
@@ -25,9 +24,10 @@ import stub into another workspace's graph for symbol resolution.
 Contract matching never crosses the boundary; only symbol references do.
 
 These subcommands are the declaration tooling: list/add/mode/remove edit
-the block atomically without disturbing other keys, so you never hand-edit
-the YAML. Changes land in the repo's .gortex.yaml (the file the indexer
-reads); a running daemon needs 'gortex daemon reload' to pick them up.`,
+the block on the repo's entry in the global config (~/.gortex/config.yaml),
+so you never hand-edit the YAML. Dependencies are operator-only: a
+'cross_workspace_deps' block inside a repo's own .gortex.yaml is ignored.
+A running daemon needs 'gortex daemon reload' to pick the change up.`,
 }
 
 var workspaceDepsListCmd = &cobra.Command{
@@ -38,7 +38,8 @@ var workspaceDepsListCmd = &cobra.Command{
 Pass a repo (name, absolute path, or path suffix) to scope the listing
 to one repo. The 'from workspace' column is the source workspace the
 declaration is keyed to, resolved with the indexer's precedence:
-global-config override > .gortex.yaml 'workspace:' > repo name.`,
+global-config override > .gortex.yaml 'workspace:' > repo name.
+Dependencies are read from the global config only.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: runWorkspaceDepsList,
 }
@@ -48,7 +49,7 @@ var workspaceDepsAddMode string
 var workspaceDepsAddCmd = &cobra.Command{
 	Use:   "add <repo> <target-workspace> <module>...",
 	Short: "Declare (or extend) a cross-workspace dependency",
-	Long: `Adds a cross_workspace_deps entry to a repo's .gortex.yaml.
+	Long: `Adds a cross_workspace_deps entry to the repo's entry in the global config.
 
 <repo> is matched against the global config (name, absolute path, or
 path suffix). <target-workspace> is the workspace this repo may follow
@@ -78,7 +79,7 @@ rather than written into a config the daemon would later refuse to load.`,
 var workspaceDepsRemoveCmd = &cobra.Command{
 	Use:   "remove <repo> <target-workspace> [module]...",
 	Short: "Remove a cross-workspace dependency, or specific modules from it",
-	Long: `Removes a cross_workspace_deps entry from a repo's .gortex.yaml.
+	Long: `Removes a cross_workspace_deps entry from the repo's entry in the global config.
 
 With no <module> arguments the whole entry for <target-workspace> is
 dropped. With one or more <module> arguments only those module paths
@@ -120,40 +121,31 @@ func normalizeDepMode(mode string) (string, error) {
 	}
 }
 
-// readCrossWorkspaceDeps extracts the typed cross_workspace_deps list
-// from a parsed .gortex.yaml map. The generic map carries the value as
-// []any of map[string]any; a yaml round-trip is the cleanest way to
-// coerce it into the typed slice without hand-walking the shape.
-func readCrossWorkspaceDeps(payload map[string]any) ([]config.CrossWorkspaceDep, error) {
-	raw, ok := payload["cross_workspace_deps"]
-	if !ok || raw == nil {
-		return nil, nil
+// loadGlobalForDeps loads the global config the deps subcommands edit.
+func loadGlobalForDeps() (*config.GlobalConfig, error) {
+	path := config.DefaultGlobalConfigPath()
+	if cfgFile != "" {
+		path = cfgFile
 	}
-	data, err := yaml.Marshal(raw)
+	gc, err := config.LoadGlobal(path)
 	if err != nil {
-		return nil, fmt.Errorf("re-encode cross_workspace_deps: %w", err)
+		return nil, fmt.Errorf("load global config: %w", err)
 	}
-	var deps []config.CrossWorkspaceDep
-	if err := yaml.Unmarshal(data, &deps); err != nil {
-		return nil, fmt.Errorf("malformed cross_workspace_deps: %w", err)
-	}
-	return deps, nil
+	return gc, nil
 }
 
-// writeCrossWorkspaceDeps stamps the typed list back into a repo's
-// .gortex.yaml without disturbing other keys. An empty list deletes the
-// key entirely rather than leaving a dangling `cross_workspace_deps: []`.
-func writeCrossWorkspaceDeps(repoPath string, deps []config.CrossWorkspaceDep) error {
-	payload, err := readRepoYAML(repoPath)
-	if err != nil {
-		return err
-	}
+// depsEntry resolves a repo argument to its index in gc.Repos.
+func depsEntry(gc *config.GlobalConfig, target string) (int, error) {
+	return matchRepo(gc.Repos, target)
+}
+
+// saveDeps stores deps on gc.Repos[idx] and writes the global config.
+func saveDeps(gc *config.GlobalConfig, idx int, deps []config.CrossWorkspaceDep) error {
 	if len(deps) == 0 {
-		delete(payload, "cross_workspace_deps")
-	} else {
-		payload["cross_workspace_deps"] = deps
+		deps = nil
 	}
-	return writeRepoYAML(repoPath, payload)
+	gc.Repos[idx].CrossWorkspaceDeps = deps
+	return gc.Save()
 }
 
 // effectiveWorkspace resolves the workspace slug a repo's
@@ -272,28 +264,15 @@ func removeCrossWorkspaceDep(deps []config.CrossWorkspaceDep, targetWS string, m
 	return deps, nil
 }
 
-// matchRepoEntry resolves a repo argument against the global config and
-// returns the matched RepoEntry. Shared by every deps subcommand.
-func matchRepoEntry(target string) (config.RepoEntry, error) {
-	repos, err := loadGlobalRepos()
-	if err != nil {
-		return config.RepoEntry{}, err
-	}
-	idx, err := matchRepo(repos, target)
-	if err != nil {
-		return config.RepoEntry{}, err
-	}
-	return repos[idx], nil
-}
-
 func runWorkspaceDepsList(cmd *cobra.Command, args []string) error {
-	repos, err := loadGlobalRepos()
+	gc, err := loadGlobalForDeps()
 	if err != nil {
 		return err
 	}
+	repos := gc.Repos
 	scoped := len(args) == 1
 	if scoped {
-		idx, err := matchRepo(repos, args[0])
+		idx, err := depsEntry(gc, args[0])
 		if err != nil {
 			return err
 		}
@@ -310,24 +289,17 @@ func runWorkspaceDepsList(cmd *cobra.Command, args []string) error {
 	t.AppendHeader(table.Row{"repo", "from workspace", "→ workspace", "modules", "mode"})
 
 	rows := 0
+	var ignored []string
 	for _, r := range repos {
-		payload, err := readRepoYAML(r.Path)
-		if err != nil {
-			t.AppendRow(table.Row{repoLabel(r), "(error)", err.Error(), "", ""})
-			rows++
-			continue
+		payload, _ := readRepoYAML(r.Path)
+		if _, local := payload["cross_workspace_deps"]; local {
+			ignored = append(ignored, repoLabel(r))
 		}
-		deps, err := readCrossWorkspaceDeps(payload)
-		if err != nil {
-			t.AppendRow(table.Row{repoLabel(r), "(error)", err.Error(), "", ""})
-			rows++
-			continue
-		}
-		if len(deps) == 0 {
+		if len(r.CrossWorkspaceDeps) == 0 {
 			continue
 		}
 		from := effectiveWorkspace(r, payload)
-		for _, d := range deps {
+		for _, d := range r.CrossWorkspaceDeps {
 			mode := d.Mode
 			if mode == "" {
 				mode = "read-only (default)"
@@ -342,17 +314,27 @@ func runWorkspaceDepsList(cmd *cobra.Command, args []string) error {
 		} else {
 			fmt.Fprintln(cmd.OutOrStdout(), "(no tracked repo declares cross-workspace dependencies)")
 		}
-		return nil
+	} else {
+		t.Render()
 	}
-	t.Render()
+	if len(ignored) > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(),
+			"\nNote: %s declare cross_workspace_deps in their own .gortex.yaml, which is ignored; re-add them with `gortex workspace deps add`.\n",
+			strings.Join(ignored, ", "))
+	}
 	return nil
 }
 
 func runWorkspaceDepsAdd(cmd *cobra.Command, args []string) error {
-	r, err := matchRepoEntry(args[0])
+	gc, err := loadGlobalForDeps()
 	if err != nil {
 		return err
 	}
+	idx, err := depsEntry(gc, args[0])
+	if err != nil {
+		return err
+	}
+	r := gc.Repos[idx]
 	targetWS := args[1]
 	modules := mergeModules(nil, args[2:])
 	if len(modules) == 0 {
@@ -363,22 +345,16 @@ func runWorkspaceDepsAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	payload, err := readRepoYAML(r.Path)
-	if err != nil {
-		return err
-	}
+	payload, _ := readRepoYAML(r.Path)
 	from := effectiveWorkspace(r, payload)
 	if from == targetWS {
 		return fmt.Errorf(
 			"repo %s already belongs to workspace %q — a cross-workspace dependency into the same workspace is a no-op",
 			repoLabel(r), targetWS)
 	}
-	deps, err := readCrossWorkspaceDeps(payload)
-	if err != nil {
-		return err
-	}
+	deps := append([]config.CrossWorkspaceDep(nil), r.CrossWorkspaceDeps...)
 	deps, extended := upsertCrossWorkspaceDep(deps, targetWS, modules, mode, cmd.Flags().Changed("mode"))
-	if err := writeCrossWorkspaceDeps(r.Path, deps); err != nil {
+	if err := saveDeps(gc, idx, deps); err != nil {
 		return err
 	}
 
@@ -394,14 +370,18 @@ func runWorkspaceDepsAdd(cmd *cobra.Command, args []string) error {
 		verb = "extended"
 	}
 	fmt.Fprintf(cmd.OutOrStdout(),
-		"%s cross-workspace dependency in %s/.gortex.yaml: %s → %s [%s]\n  modules: %s\n",
-		verb, r.Path, from, targetWS, result.Mode, strings.Join(result.Modules, ", "))
+		"%s cross-workspace dependency for %s in %s: %s → %s [%s]\n  modules: %s\n",
+		verb, repoLabel(r), gc.ConfigPath(), from, targetWS, result.Mode, strings.Join(result.Modules, ", "))
 	printDaemonReloadNote(cmd)
 	return nil
 }
 
 func runWorkspaceDepsMode(cmd *cobra.Command, args []string) error {
-	r, err := matchRepoEntry(args[0])
+	gc, err := loadGlobalForDeps()
+	if err != nil {
+		return err
+	}
+	idx, err := depsEntry(gc, args[0])
 	if err != nil {
 		return err
 	}
@@ -410,59 +390,46 @@ func runWorkspaceDepsMode(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-
-	payload, err := readRepoYAML(r.Path)
-	if err != nil {
-		return err
-	}
-	deps, err := readCrossWorkspaceDeps(payload)
-	if err != nil {
-		return err
-	}
+	deps := append([]config.CrossWorkspaceDep(nil), gc.Repos[idx].CrossWorkspaceDeps...)
 	deps, err = setCrossWorkspaceDepMode(deps, targetWS, mode)
 	if err != nil {
 		return err
 	}
-	if err := writeCrossWorkspaceDeps(r.Path, deps); err != nil {
+	if err := saveDeps(gc, idx, deps); err != nil {
 		return err
 	}
 	fmt.Fprintf(cmd.OutOrStdout(),
-		"updated %s/.gortex.yaml: cross-workspace dependency → %s mode=%s\n",
-		r.Path, targetWS, mode)
+		"updated %s: cross-workspace dependency → %s mode=%s\n", gc.ConfigPath(), targetWS, mode)
 	printDaemonReloadNote(cmd)
 	return nil
 }
 
 func runWorkspaceDepsRemove(cmd *cobra.Command, args []string) error {
-	r, err := matchRepoEntry(args[0])
+	gc, err := loadGlobalForDeps()
+	if err != nil {
+		return err
+	}
+	idx, err := depsEntry(gc, args[0])
 	if err != nil {
 		return err
 	}
 	targetWS := args[1]
 	modules := args[2:]
-
-	payload, err := readRepoYAML(r.Path)
-	if err != nil {
-		return err
-	}
-	deps, err := readCrossWorkspaceDeps(payload)
-	if err != nil {
-		return err
-	}
+	deps := append([]config.CrossWorkspaceDep(nil), gc.Repos[idx].CrossWorkspaceDeps...)
 	deps, err = removeCrossWorkspaceDep(deps, targetWS, modules)
 	if err != nil {
 		return err
 	}
-	if err := writeCrossWorkspaceDeps(r.Path, deps); err != nil {
+	if err := saveDeps(gc, idx, deps); err != nil {
 		return err
 	}
 	if len(modules) == 0 {
 		fmt.Fprintf(cmd.OutOrStdout(),
-			"removed cross-workspace dependency from %s/.gortex.yaml: → %s\n", r.Path, targetWS)
+			"removed cross-workspace dependency from %s: → %s\n", gc.ConfigPath(), targetWS)
 	} else {
 		fmt.Fprintf(cmd.OutOrStdout(),
-			"removed module(s) from %s/.gortex.yaml cross-workspace dependency → %s: %s\n",
-			r.Path, targetWS, strings.Join(modules, ", "))
+			"removed module(s) from the cross-workspace dependency → %s in %s: %s\n",
+			targetWS, gc.ConfigPath(), strings.Join(modules, ", "))
 	}
 	printDaemonReloadNote(cmd)
 	return nil

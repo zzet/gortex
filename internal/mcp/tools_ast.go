@@ -104,6 +104,7 @@ func (s *Server) handleSearchAST(ctx context.Context, req mcp.CallToolRequest) (
 		Targets:  targets,
 		Resolver: astquery.DefaultLanguageResolver,
 		Limit:    limit,
+		Filter:   s.astRedactionFilter(ctx, targets),
 	}
 	// Honor explicit override; otherwise let the engine apply
 	// its per-mode default (true for detectors, false for raw
@@ -146,6 +147,10 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 		return nil, fmt.Errorf("search_ast: no graph available")
 	}
 	out := make([]astquery.Target, 0, 256)
+	// The engine re-reads every target from disk; confine each read to the
+	// indexed roots so a file swapped for a link out of the repository after
+	// indexing is skipped rather than parsed and echoed back in matches.
+	confine := s.symlinkGuardForRequest(ctx)
 	// File nodes are a fraction of the node table; iterating the
 	// KindFile bucket via NodesByKind lets the backend stream only
 	// those rows instead of materialising the full table over cgo.
@@ -179,6 +184,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 			AbsPath:   abs,
 			GraphPath: n.FilePath,
 			Language:  lang,
+			Confine:   confine,
 		})
 		// .tsx files use the tsx grammar (a strict superset of the
 		// typescript grammar that adds JSX nodes). Emit a parallel
@@ -190,6 +196,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 				AbsPath:   abs,
 				GraphPath: n.FilePath,
 				Language:  "tsx",
+				Confine:   confine,
 			})
 		}
 	}
@@ -255,4 +262,37 @@ func intArg(args map[string]any, key string, def int) int {
 		return int(v)
 	}
 	return def
+}
+
+// astRedactionFilter returns the search_ast match filter that withholds a
+// structural match overlapping a line whose secret-shaped values are redacted.
+// Query predicates (#match?, #eq?) run over the raw source, so serving such a
+// match — even with its values replaced by the placeholder — would confirm the
+// withheld value. The filter runs before the limit and the total, so neither
+// depends on it either. Each file's redacted lines are computed once.
+func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Target) func(*astquery.Match) bool {
+	abs := make(map[string]string, len(targets))
+	for _, t := range targets {
+		abs[t.GraphPath] = t.AbsPath
+	}
+	lookup := s.fileRedactionLookup(ctx, func(path string) (string, bool) {
+		p, ok := abs[path]
+		return p, ok
+	})
+	return func(m *astquery.Match) bool {
+		fr := lookup(m.File, m.Language)
+		if !fr.ok || fr.all {
+			return false
+		}
+		end := m.EndLine
+		if end < m.Line {
+			end = m.Line
+		}
+		for line := m.Line; line <= end; line++ {
+			if _, redacted := fr.lines[line]; redacted {
+				return false
+			}
+		}
+		return true
+	}
 }

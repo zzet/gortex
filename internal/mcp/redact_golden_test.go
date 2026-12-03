@@ -33,7 +33,7 @@ func TestReadSinkRedactionGolden(t *testing.T) {
 		return c, m
 	}
 
-	const secret = "AKIAIOSFODNN7EXAMPLE" // value-shape AWS access-key id
+	const secret = "AKIA2E0A8F3B244C9986" // value-shape AWS access-key id (not a documentation EXAMPLE id)
 
 	// 1. config-leaf secret withheld by default; benign keys/values survive.
 	secretYAML := write("secrets.yaml", "service:\n  name: billing\n  api_key: "+secret+"\n  timeout: 30\n")
@@ -60,10 +60,16 @@ func TestReadSinkRedactionGolden(t *testing.T) {
 		t.Errorf("benign config should be byte-identical and unflagged: content=%q flag=%v", c3, m3["secrets_redacted"])
 	}
 
-	// 4. a code file with a secret literal is NOT redacted (config-leaf only).
-	goFile := write("main.go", "package main\n\nconst k = \""+secret+"\"\n")
-	if c4, _ := read(map[string]any{"path": goFile}); !strings.Contains(c4, secret) {
-		t.Errorf("code files must not be redacted (config-leaf only): %q", c4)
+	// 4. a code file keeps credential-named literals readable (config
+	// redaction is for config files) but has high-precision credential
+	// shapes, such as an AWS access-key id, withheld.
+	goFile := write("main.go", "package main\n\nconst k = \""+secret+"\"\nconst password = \"hunter2hunter2\"\n")
+	c4, _ := read(map[string]any{"path": goFile})
+	if strings.Contains(c4, secret) {
+		t.Errorf("a value-shaped credential in a code file must be withheld: %q", c4)
+	}
+	if !strings.Contains(c4, `const password = "hunter2hunter2"`) {
+		t.Errorf("code without a credential shape must stay readable: %q", c4)
 	}
 
 	// 5. shared chokepoint contract — the policy every read sink applies.
@@ -76,7 +82,8 @@ func TestReadSinkRedactionGolden(t *testing.T) {
 		{"properties secret", "properties", "a.properties", "k=" + secret + "\n", false, true},
 		{"toml secret", "toml", "a.toml", "k = \"" + secret + "\"\n", false, true},
 		{"yaml allow_secrets", "yaml", "a.yaml", "k: " + secret + "\n", true, false},
-		{"go literal", "go", "a.go", "k := \"" + secret + "\"\n", false, false},
+		{"go value-shaped literal", "go", "a.go", "k := \"" + secret + "\"\n", false, true},
+		{"go credential-named literal", "go", "a.go", "password := \"hunter2hunter2\"\n", false, false},
 		{"yaml benign", "yaml", "a.yaml", "port: 8080\n", false, false},
 	}
 	for _, tc := range cases {

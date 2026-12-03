@@ -69,6 +69,12 @@ func TestSymlinkEscapesJunction(t *testing.T) {
 			if got := EscapesResolvedRoot(path, ResolveRoot(root)); got != tc.want {
 				t.Fatalf("EscapesResolvedRoot(%q) = %v, want %v", path, got, tc.want)
 			}
+			if got := RealPathEscapes(path, root); got != tc.want {
+				t.Fatalf("RealPathEscapes(%q) = %v, want %v", path, got, tc.want)
+			}
+			if got := NewConfiner(root).Escapes(path); got != tc.want {
+				t.Fatalf("Confiner.Escapes(%q) = %v, want %v", path, got, tc.want)
+			}
 		})
 	}
 }
@@ -271,5 +277,38 @@ func TestLinkDestination(t *testing.T) {
 				t.Fatalf("linkDestination(%q, %q) = %q, want %q", tc.link, tc.target, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsNetworkOrDevicePath(t *testing.T) {
+	for path, want := range map[string]bool{
+		`\\server\share\x.go`:       true,
+		`//server/share/x.go`:       true,
+		`\\?\UNC\server\share\x.go`: true,
+		`\\.\pipe\name`:             true,
+		`\\?\C:\repo\x.go`:          false,
+		`C:\repo\x.go`:              false,
+		`repo\x.go`:                 false,
+	} {
+		if got := IsNetworkOrDevicePath(path); got != want {
+			t.Errorf("IsNetworkOrDevicePath(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestNetworkPathOutsideRoots(t *testing.T) {
+	roots := []string{`\\Server\Share\repo`, `C:\work\repo`}
+	for path, want := range map[string]bool{
+		`\\server\share\repo\x.go`:       false, // same share, other casing
+		`\\?\UNC\SERVER\share\repo\x.go`: false, // extended-length spelling
+		`\\?\C:\work\repo\x.go`:          false, // local extended-length path
+		`C:\elsewhere\x.go`:              false, // local: left to resolution
+		`\\server\share\other\x.go`:      true,
+		`\\attacker\share\x.go`:          true,
+		`\\.\pipe\name`:                  true,
+	} {
+		if got := NetworkPathOutsideRoots(path, roots); got != want {
+			t.Errorf("NetworkPathOutsideRoots(%q) = %v, want %v", path, got, want)
+		}
 	}
 }

@@ -219,6 +219,7 @@ func resolveExecutorWithToolSurface(repoPath, tools, toolsMode string, diagnosti
 		CWD:        abs,
 		Tools:      tools,
 		ToolsMode:  toolsMode,
+		Role:       daemon.RoleOperator,
 	})
 	if err != nil {
 		if verdict.reach == reachStartupScoped {
@@ -370,7 +371,7 @@ func startupConfiguresCWD(instance, cwd string) bool {
 func startupConfiguredRoot(deadline time.Time, instance, cwd string) string {
 	client, err := daemon.DialToWithDeadline(daemon.SocketPath(), daemon.Handshake{
 		Mode: daemon.ModeMCP, CWD: cwd, ClientName: "cli",
-		Tools: cliLegacyToolSurface, ToolsMode: cliLegacyToolMode,
+		Tools: cliLegacyToolSurface, ToolsMode: cliLegacyToolMode, Role: daemon.RoleOperator,
 	}, deadline)
 	if err != nil {
 		return ""
