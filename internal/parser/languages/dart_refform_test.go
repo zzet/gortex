@@ -158,6 +158,8 @@ enum Mode implements Starter {
 mixin Engine on Object implements Starter {
   void start() {}
 }
+
+abstract interface class Runner implements Starter {}
 `)
 	res, err := NewDartExtractor().Extract("x.dart", src)
 	require.NoError(t, err)
@@ -167,7 +169,8 @@ mixin Engine on Object implements Starter {
 			implemented[e.From] = true
 		}
 	}
-	assert.Equal(t, map[string]bool{"x.dart::Mode": true, "x.dart::Engine": true}, implemented)
+	assert.Equal(t, map[string]bool{"x.dart::Mode": true, "x.dart::Engine": true, "x.dart::Runner": true}, implemented,
+		"an enum, a mixin and an abstract interface class declare what they implement the same way")
 }
 
 // TestDartRefForm_CastAndTypeTest covers `x as Foo`, `x is Foo`, `x is! Foo`.

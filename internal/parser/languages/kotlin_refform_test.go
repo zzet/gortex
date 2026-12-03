@@ -159,6 +159,9 @@ object Single : Starter
 class NoPrimary : MaybeBase {
     constructor(x: Int) : super(x)
 }
+class DelegatedNoPrimary : Runner by sharedRunner {
+    constructor()
+}
 interface Sub : Starter
 class Outer {
     companion object : Factory
@@ -193,6 +196,8 @@ class Outer {
 		// No primary constructor, a secondary one: the bare name may be the
 		// superclass, called through super(x).
 		{"NoPrimary", "MaybeBase", graph.EdgeReferences},
+		// Only an interface can be delegated, whatever the constructors.
+		{"DelegatedNoPrimary", "Runner", graph.EdgeImplements},
 		// An interface's list names interfaces it extends, not implements.
 		{"Sub", "Starter", graph.EdgeReferences},
 		// A companion object's and an object expression's lists are

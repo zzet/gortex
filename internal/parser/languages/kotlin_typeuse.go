@@ -147,15 +147,18 @@ func emitKotlinReferenceForms(root *sitter.Node, src []byte, filePath, fileID st
 			// A bare supertype of a class or object declaration is an
 			// implemented interface and becomes EdgeImplements, as does
 			// `Iface by delegate` (explicit_delegation), which only an
-			// interface allows — see kotlinSupertypeIsInterface for when a
-			// bare supertype stays a reference.
+			// interface allows — see kotlinSupertypeRoles for when either
+			// stays a reference.
 			line := int(n.StartPoint().Row) + 1
 			ownerID := kotlinEnclosingClassID(n, src, filePath)
-			interfaceKind := graph.EdgeReferences
+			bareKind, delegatedKind := graph.EdgeReferences, graph.EdgeReferences
 			if ownerID == "" {
 				ownerID = fileID
-			} else if kotlinSupertypeIsInterface(n) {
-				interfaceKind = graph.EdgeImplements
+			} else if implementing, bareIsInterface := kotlinSupertypeRoles(n); implementing {
+				delegatedKind = graph.EdgeImplements
+				if bareIsInterface {
+					bareKind = graph.EdgeImplements
+				}
 			}
 			for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
 				c := n.NamedChild(i)
@@ -165,10 +168,10 @@ func emitKotlinReferenceForms(root *sitter.Node, src []byte, filePath, fileID st
 						emit(ownerID, ut.Content(src), "inherit", graph.EdgeExtends, line)
 					}
 				case "user_type":
-					emit(ownerID, c.Content(src), "inherit", interfaceKind, line)
+					emit(ownerID, c.Content(src), "inherit", bareKind, line)
 				case "explicit_delegation":
 					if ut := kotlinFirstUserType(c); ut != nil {
-						emit(ownerID, ut.Content(src), "inherit", interfaceKind, line)
+						emit(ownerID, ut.Content(src), "inherit", delegatedKind, line)
 					}
 				}
 			}
@@ -299,32 +302,38 @@ func kotlinEnclosingClassID(n *sitter.Node, src []byte, filePath string) string 
 	return ""
 }
 
-// kotlinSupertypeIsInterface reports whether a bare supertype in this
-// delegation list (one written without a constructor call) names an interface
-// the declaration implements.
+// kotlinSupertypeRoles reports, for the delegation list holding n, whether
+// its declaration implements what the list names (implementing), and whether
+// a bare supertype there, one written without a constructor call, names an
+// interface (bareIsInterface).
 //
-// A class with a primary constructor, written or implied, must call its
-// superclass's constructor in the list (`: Base()`), so a bare name there is
-// an interface. A class with no primary constructor and secondary ones calls
-// the superclass through `super(...)` instead and lists it bare, so its bare
-// names stay references. An object declaration has no constructors, so its
-// bare names are interfaces. An interface's own list names the interfaces it
-// extends, not ones it implements. Companion objects and object expressions
-// (`object : Runnable {}`) are skipped: kotlinEnclosingClassID attributes
-// their list to the enclosing class, which implements none of it.
-func kotlinSupertypeIsInterface(n *sitter.Node) bool {
+// A class or object declaration implements its interfaces. An interface's own
+// list names the interfaces it extends, not ones it implements. Companion
+// objects and object expressions (`object : Runnable {}`) are skipped:
+// kotlinEnclosingClassID attributes their list to the enclosing class, which
+// implements none of it.
+//
+// `Iface by delegate` names an interface whatever the constructors, since only
+// an interface can be delegated. A bare name is decided by them: a class with
+// a primary constructor, written or implied, must call its superclass's
+// constructor in the list (`: Base()`), so a bare name there is an interface.
+// A class with no primary constructor and secondary ones calls the superclass
+// through `super(...)` instead and lists it bare, so its bare names stay
+// references. An object declaration has no constructors, so its bare names
+// are interfaces.
+func kotlinSupertypeRoles(n *sitter.Node) (implementing, bareIsInterface bool) {
 	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
 		switch cur.Type() {
 		case "companion_object", "object_literal":
-			return false
+			return false, false
 		case "object_declaration":
-			return true
+			return true, true
 		case "class_declaration":
 			hasPrimary, hasSecondary := false, false
 			for i, _nc := 0, int(cur.ChildCount()); i < _nc; i++ {
 				switch child := cur.Child(i); child.Type() {
 				case "interface":
-					return false
+					return false, false
 				case "primary_constructor":
 					hasPrimary = true
 				case "class_body":
@@ -335,10 +344,10 @@ func kotlinSupertypeIsInterface(n *sitter.Node) bool {
 					}
 				}
 			}
-			return hasPrimary || !hasSecondary
+			return true, hasPrimary || !hasSecondary
 		}
 	}
-	return false
+	return false, false
 }
 
 // intKey renders an int as a short dedup-key string without importing strconv

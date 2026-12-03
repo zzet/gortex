@@ -660,27 +660,106 @@ var _ parser.Extractor = (*ObjCExtractor)(nil)
 
 // objcConformedProtocols returns the comma-joined protocol names adopted on
 // an @interface declaration line (`@interface X : Base <P1, P2>` -> "P1,P2"),
-// or "" when none are adopted. The `<...>` clause on the declaration line is
-// the adopted-protocol list.
+// or "" when none are adopted. from is the offset of the class name.
+//
+// A declaration line can hold other angle-bracket groups, so the protocol list
+// is not simply the first one:
+//
+//   - the class's own type parameters, right after its name and followed by
+//     `:` or a category's `(`: `@interface Box<ObjectType> : NSObject`;
+//   - the superclass's generic arguments: `: NSArray<NSString *> <Starter>`.
+//
+// The adopted-protocol list is the last top-level group after those, and only
+// when every entry is a bare identifier that is not `id` or one of the class's
+// type parameters: generic arguments name object pointer types (`NSString *`),
+// `id`, nested generics or the class's own parameters.
 func objcConformedProtocols(src []byte, from int) string {
 	end := from
 	for end < len(src) && src[end] != '\n' {
 		end++
 	}
-	line := string(src[from:end])
-	open := strings.IndexByte(line, '<')
-	if open < 0 {
+	line := src[from:end]
+	i := 0
+	for i < len(line) && (line[i] == '_' || isASCIIAlnum(line[i])) {
+		i++
+	}
+	skipSpace := func(j int) int {
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j++
+		}
+		return j
+	}
+	var groups [][]string
+	typeParams := map[string]bool{}
+	i = skipSpace(i)
+	if i < len(line) && line[i] == '<' {
+		if body, next, ok := objcAngleGroup(line, i); ok {
+			if after := skipSpace(next); after < len(line) && (line[after] == ':' || line[after] == '(') {
+				for _, p := range body {
+					typeParams[p] = true
+				}
+				i = next
+			}
+		}
+	}
+	for i < len(line) {
+		if line[i] != '<' {
+			i++
+			continue
+		}
+		body, next, ok := objcAngleGroup(line, i)
+		if !ok {
+			break
+		}
+		groups = append(groups, body)
+		i = next
+	}
+	if len(groups) == 0 {
 		return ""
 	}
-	closeIdx := strings.IndexByte(line[open:], '>')
-	if closeIdx < 0 {
-		return ""
-	}
-	var protos []string
-	for _, pr := range strings.Split(line[open+1:open+closeIdx], ",") {
-		if pr = strings.TrimSpace(pr); pr != "" {
-			protos = append(protos, pr)
+	protos := groups[len(groups)-1]
+	for _, p := range protos {
+		if p == "" || p == "id" || typeParams[p] || !objcIsIdentifier(p) {
+			return ""
 		}
 	}
 	return strings.Join(protos, ",")
+}
+
+// objcAngleGroup reads the balanced `<...>` group starting at line[open] and
+// returns its top-level comma-separated entries, trimmed, and the offset after
+// its closing `>`. ok is false for an unclosed group.
+func objcAngleGroup(line []byte, open int) (entries []string, next int, ok bool) {
+	depth, start := 0, open+1
+	for j := open; j < len(line); j++ {
+		switch line[j] {
+		case '<':
+			depth++
+		case '>':
+			depth--
+			if depth == 0 {
+				entries = append(entries, strings.TrimSpace(string(line[start:j])))
+				return entries, j + 1, true
+			}
+		case ',':
+			if depth == 1 {
+				entries = append(entries, strings.TrimSpace(string(line[start:j])))
+				start = j + 1
+			}
+		}
+	}
+	return nil, len(line), false
+}
+
+func objcIsIdentifier(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c != '_' && !isASCIIAlnum(c) || (i == 0 && c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }

@@ -172,9 +172,9 @@ func (e *DartExtractor) extractTypes(
 		if node.Type() == "class_definition" {
 			e.emitDartMixinEdges(node, src, id, filePath, result)
 		}
-		if kind == graph.KindType {
-			emitDartInterfaceEdges(node, src, id, filePath, result)
-		}
+		// Every owner, an `abstract interface class` (KindInterface) included:
+		// its `implements` clause is declared the same way.
+		emitDartInterfaceEdges(node, src, id, filePath, result)
 		if node.Type() == "enum_declaration" {
 			e.emitDartEnumConstants(node, src, id, name, filePath, result, seen)
 		}

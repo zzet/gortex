@@ -146,6 +146,29 @@ func TestObjCExtractor_ProtocolConformance(t *testing.T) {
 		"each adopted protocol is a declared implements edge; the superclass is not")
 }
 
+// TestObjCExtractor_ProtocolListBesideGenerics: a declaration line can carry
+// the class's type parameters and the superclass's generic arguments in angle
+// brackets too; only the adopted-protocol list names protocols.
+func TestObjCExtractor_ProtocolListBesideGenerics(t *testing.T) {
+	for _, c := range []struct{ decl, want string }{
+		{"@interface Items : NSArray<NSString *> <Starter>", "Starter"},
+		{"@interface Items : NSArray<NSString *>", ""},
+		{"@interface Pairs : NSDictionary<NSString *, id> <Starter, Stopper>", "Starter,Stopper"},
+		{"@interface Box<ObjectType> : NSObject <Starter>", "Starter"},
+		{"@interface Box<ObjectType> : Base<ObjectType>", ""},
+		{"@interface Ids : NSArray<id>", ""},
+		{"@interface Nested : NSArray<NSArray<NSString *> *> <Starter>", "Starter"},
+		{"@interface Widget : NSObject<Drawable>", "Drawable"},
+		{"@interface Widget () <Tappable>", "Tappable"},
+		{"@interface Widget (Cat) <Tappable>", "Tappable"},
+	} {
+		src := []byte(c.decl + "\n@end\n")
+		name := objcInterfaceRe.FindSubmatchIndex(src)
+		require.NotNil(t, name, c.decl)
+		assert.Equal(t, c.want, objcConformedProtocols(src, name[2]), c.decl)
+	}
+}
+
 // TestObjCExtractor_ProtocolConformanceAfterBlankLine: the interface regex's
 // leading \s* starts its match on a preceding blank line, and reading the
 // protocol list from there found only that empty line, so a class declared
