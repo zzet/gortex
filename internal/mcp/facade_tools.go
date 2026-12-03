@@ -2838,7 +2838,7 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 		if spec.Facade == "explore" && spec.Operation == "localize" {
 			out["summary"] = "For a location-only answer, locate files and symbols, then stop navigation and answer from the returned evidence. Use task for diagnosis or changes, even when the location is unknown."
 		} else if spec.Facade == "explore" && spec.Operation == "task" {
-			out["summary"] = "Start diagnosis, fixes, or implementation even when the location is unknown. Set options.continue_task=true to resume this request after localize returned answer_ready."
+			out["summary"] = "Start a nonterminal task for diagnosis, fixes, or implementation even when the location is unknown. Set options.continue_task=true to resume this request after localize returned answer_ready."
 		} else if spec.Facade == "analyze" && spec.Operation == "help" {
 			out["summary"] = "List supported analysis kinds."
 		} else if summary := AnalyzeKindDescription(spec.Operation); spec.Legacy == "analyze" && summary != "" {

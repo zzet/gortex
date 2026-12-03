@@ -1508,8 +1508,8 @@ const localizationAnswerReadyDirective = "Localization for this task is complete
 // how many candidates, what each row must carry, and the one thing a caller
 // must not leave out when nothing corroborated the match. Two lines is the
 // budget — every byte here is a byte the evidence rows do not get.
-const localizationAnswerShapeDirective = "For a location-only request, ANSWER WITH: the 2-3 strongest candidates below, each as its file plus a bare qualified identifier (Class.method), nothing trailing it.\n" +
-	"If the match is unconfirmed, say so in the answer. " + localizationContinuationDirective
+const localizationAnswerShapeDirective = "Location-only answer: the 2-3 strongest candidates as file + bare qualified ID (Class.method).\n" +
+	"Say if the match is unconfirmed."
 
 // localizationUnconfirmedAnswerDirective closes a page that terminates without
 // corroboration. It must not read as the proven directive: the caller has to
