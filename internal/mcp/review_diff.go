@@ -35,6 +35,14 @@ var (
 	reviewDetectorMatchLimit = 5000
 )
 
+// Test observers, nil in production. reviewDiskReadHook sees each file a
+// review reads from disk; reviewBatchFlushedHook runs after a rulepack batch
+// has dropped its references to the sources it scanned.
+var (
+	reviewDiskReadHook     func(rel string, data []byte)
+	reviewBatchFlushedHook func()
+)
+
 // errOversized marks a file or reconstructed buffer exceeding
 // astquery.DefaultMaxFileSize (4 MiB). When hit on a rulepack-eligible file,
 // Step A short-circuits directly into FilesSkipped and never falls through to
@@ -301,6 +309,9 @@ func (c *reviewDiskConfine) readRegularBoundedWithinRoot(rel string) ([]byte, er
 	if data == nil {
 		data = []byte{}
 	}
+	if reviewDiskReadHook != nil {
+		reviewDiskReadHook(rel, data)
+	}
 	return data, nil
 }
 
@@ -496,6 +507,24 @@ func mapReviewVersionedSpans(
 	return diffResult, lookedUpIndexed, nil
 }
 
+// reviewOnDiskImpactVersion returns a changed file's post-image spans with
+// the identity of data, if data is the diff's post-image. Only the hash, size
+// and spans are kept, so data can be released.
+func reviewOnDiskImpactVersion(fileIdx int, repoPrefix string, f analysis.UnifiedFileDiff, data []byte) (reviewVersionedSpans, bool) {
+	if lines, _ := splitDiskLines(data); !matchTier2b(lines, f.Hunks) {
+		return reviewVersionedSpans{}, false
+	}
+	var spans []analysis.MatchSpan
+	for _, h := range f.Hunks {
+		spans = append(spans, h.EditedNewSpans...)
+	}
+	return newReviewVersionedSpans(fileIdx, repoPrefix, f.NewPath, data, spans), true
+}
+
+// errReviewSourceChanged marks a reread of a path whose bytes differ from an
+// earlier read in the same review.
+var errReviewSourceChanged = errors.New("review source changed between reads")
+
 type collectedBatchMatch struct {
 	meta  batchTargetMeta
 	match astquery.Match
@@ -564,6 +593,9 @@ func (r *reviewBatchRunner) flush(ctx context.Context) error {
 	}
 	r.targets = r.targets[:0]
 	r.batchBytes = 0
+	if reviewBatchFlushedHook != nil {
+		reviewBatchFlushedHook()
+	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
@@ -783,26 +815,25 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 
 	reportHunks, fileChanges := analysis.ReportHunksAndChanges(parsed)
 
-	// Each changed path is read from disk once; the rulepack scan, the
-	// impact version check and the ChangeView reread all refer to those
-	// bytes. readDigests holds the BLAKE3 of every successful read.
-	type diskRead struct {
-		data []byte
-		err  error
-	}
-	diskReads := make(map[string]diskRead)
+	// Each changed file is read once and assessed while its bytes are in
+	// hand. Only its version proof outlives that step: readDigests for the
+	// ChangeView reread, and a hash and size for the impact join. The bytes
+	// themselves are dropped, or held by the rulepack batch until its next
+	// flush, so preparation holds at most one batch plus one file.
 	readDigests := make(map[string][32]byte)
 	readDisk := func(rel string) ([]byte, error) {
 		rel = cleanRepoRelPath(rel)
-		if r, ok := diskReads[rel]; ok {
-			return r.data, r.err
-		}
 		data, rerr := diskConfine.readRegularBoundedWithinRoot(rel)
-		diskReads[rel] = diskRead{data: data, err: rerr}
-		if rerr == nil {
-			readDigests[rel] = blake3.Sum256(data)
+		if rerr != nil {
+			return nil, rerr
 		}
-		return data, rerr
+		sum := blake3.Sum256(data)
+		if want, seen := readDigests[rel]; seen && sum != want {
+			// A second entry for the same path read different bytes.
+			return nil, errReviewSourceChanged
+		}
+		readDigests[rel] = sum
+		return data, nil
 	}
 
 	var changeView *review.ChangeView
@@ -847,7 +878,13 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	// Deduplicate on-disk rulepack candidates by clean NewPath (first entry wins
 	// for identical path, while rename a.go -> b.go + added a.go keep distinct
 	// NewPaths "b.go" and "a.go").
+	//
+	// Impact: git produced the diff before these reads, and the graph may lag
+	// either. A changed file's post-image spans are joined only if disk still
+	// holds the diff's post-image and the graph indexed those bytes.
 	seenRulepackPath := make(map[string]bool)
+	var matchSpans []analysis.MatchSpan
+	var versionedSpans []reviewVersionedSpans
 	for i, f := range parsed {
 		fs := &fileStates[i]
 		fs.fd = f
@@ -858,6 +895,11 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 		}
 		if f.Kind == analysis.FileDeleted {
 			fs.impactMatched = !f.UnsafeOldPath
+			if !f.UnsafeOldPath {
+				for _, h := range f.Hunks {
+					matchSpans = append(matchSpans, h.EditedOldSpans...)
+				}
+			}
 			continue
 		}
 		if f.Binary {
@@ -876,19 +918,39 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 			!astquery.IsTestPath(fs.absPath) &&
 			reviewLangs[fs.lang] &&
 			!seenRulepackPath[f.NewPath]
-		if !eligible {
+		if eligible {
+			seenRulepackPath[f.NewPath] = true
+			fs.rulepackEligible = true
+			fs.tier = tierOnDisk
+		}
+		versionImpact := graphReader != nil && !f.UnsafeNewPath && len(f.Hunks) > 0
+		if !eligible && !versionImpact {
 			continue
 		}
-		seenRulepackPath[f.NewPath] = true
-		fs.rulepackEligible = true
-		fs.tier = tierOnDisk
 
 		data, rerr := readDisk(f.NewPath)
 		if rerr != nil {
-			if errors.Is(rerr, errOversized) {
-				fs.oversized = true
+			if eligible {
+				if errors.Is(rerr, errOversized) {
+					fs.oversized = true
+				}
+				fs.rulepackErrored = true
 			}
-			fs.rulepackErrored = true
+			if versionImpact {
+				fs.impactMatched = false
+				fs.impactVersionUnknown = true
+			}
+			continue
+		}
+		if versionImpact {
+			if v, ok := reviewOnDiskImpactVersion(i, opts.repoPrefix, f, data); ok {
+				versionedSpans = append(versionedSpans, v)
+			} else {
+				fs.impactMatched = false
+				fs.impactVersionUnknown = true
+			}
+		}
+		if !eligible {
 			continue
 		}
 		gk := analysis.GraphKey(opts.repoPrefix, f.NewPath, analysis.RepoRelativePath)
@@ -916,46 +978,6 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 		}
 	}
 
-	// Impact: git produced the diff before these reads, and the graph may
-	// lag either. A changed file's post-image spans are joined only if disk
-	// still holds the diff's post-image and the graph indexed those bytes.
-	var matchSpans []analysis.MatchSpan
-	var versionedSpans []reviewVersionedSpans
-	for i, f := range parsed {
-		if f.Malformed {
-			continue
-		}
-		if f.Kind == analysis.FileDeleted {
-			if !f.UnsafeOldPath {
-				for _, h := range f.Hunks {
-					matchSpans = append(matchSpans, h.EditedOldSpans...)
-				}
-			}
-			continue
-		}
-		if f.UnsafeNewPath || len(f.Hunks) == 0 {
-			continue
-		}
-		var newSpans []analysis.MatchSpan
-		for _, h := range f.Hunks {
-			newSpans = append(newSpans, h.EditedNewSpans...)
-		}
-		if graphReader == nil {
-			continue
-		}
-		data, rerr := readDisk(f.NewPath)
-		if rerr != nil {
-			fileStates[i].impactMatched = false
-			fileStates[i].impactVersionUnknown = true
-			continue
-		}
-		if lines, _ := splitDiskLines(data); !matchTier2b(lines, f.Hunks) {
-			fileStates[i].impactMatched = false
-			fileStates[i].impactVersionUnknown = true
-			continue
-		}
-		versionedSpans = append(versionedSpans, newReviewVersionedSpans(i, opts.repoPrefix, f.NewPath, data, newSpans))
-	}
 	diffResult, lookedUpIndexed, err := mapReviewVersionedSpans(ctx, graphReader, opts.repoPrefix, matchSpans, versionedSpans, fileStates, reportHunks, fileChanges)
 	if err != nil {
 		return nil, err

@@ -2,11 +2,14 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
@@ -349,6 +352,116 @@ func TestReviewWorkingTree_ReadFileRefusesRewrittenSource(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(post+"\nfunc Later() {}\n"), 0o644))
 	_, ok = prep.changeView.ReadFile(rel)
 	require.False(t, ok, "a rewrite after the review read it is not the source the findings describe")
+}
+
+// TestReview_ReleasesSourcesBetweenBatches reviews more changed files than
+// one rulepack batch holds, on the working-tree and the pasted-diff path.
+// Each file must be read once, and no file's bytes may outlive its batch:
+// when a batch flushes, at most the file that triggered the flush is still
+// reachable. Version proofs must survive the release, so impact still runs
+// and the reread check still works.
+func TestReview_ReleasesSourcesBetweenBatches(t *testing.T) {
+	const n = 7
+	base := make(map[string]string, n)
+	post := make(map[string]string, n)
+	var pasted strings.Builder
+	for i := range n {
+		rel := fmt.Sprintf("pkg/f%d.go", i)
+		body := fmt.Sprintf("package pkg\n\nfunc F%d(x int) int {\n\ty := x\n\treturn y\n}\n%s", i, strings.Repeat("// padding line\n", 40))
+		base[rel] = body
+		post[rel] = strings.Replace(body, "\ty := x\n", "\ty := x + 1\n", 1)
+		pasted.WriteString(gitDiffOf(t, rel, body, post[rel]))
+	}
+	total := 0
+	for _, body := range post {
+		total += len(body)
+	}
+	origCap := reviewBatchCapBytes
+	reviewBatchCapBytes = 2*len(post["pkg/f0.go"]) + 1 // two files per batch
+	t.Cleanup(func() { reviewBatchCapBytes = origCap })
+	require.Greater(t, total, 3*reviewBatchCapBytes, "the diff must span several batches")
+
+	prepare := map[string]func(t *testing.T) (string, func() (*preparedChangeset, error)){
+		"working_tree": func(t *testing.T) (string, func() (*preparedChangeset, error)) {
+			dir := initReviewDiffGitRepo(t, base)
+			for rel, body := range post {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(body), 0o644))
+			}
+			srv := indexedSiblingServer(t, dir)
+			return dir, func() (*preparedChangeset, error) {
+				return srv.prepareOnDiskChangeset(t.Context(), reviewChangesetOpts{
+					repoRoot: dir, scope: "unstaged", needImpact: true, needChangeView: true,
+				}, true, true)
+			}
+		},
+		"pasted_diff": func(t *testing.T) (string, func() (*preparedChangeset, error)) {
+			dir := initReviewDiffGitRepo(t, post)
+			srv := indexedSiblingServer(t, dir)
+			return dir, func() (*preparedChangeset, error) {
+				return srv.preparePastedDiffChangeset(t.Context(), reviewChangesetOpts{
+					repoRoot: dir, diffText: pasted.String(), diffProvided: true, needImpact: true, needChangeView: true,
+				}, true, true)
+			}
+		},
+	}
+	for name, setup := range prepare {
+		t.Run(name, func(t *testing.T) {
+			dir, run := setup(t)
+
+			reads := make(map[string]int)
+			var held []weak.Pointer[byte]
+			reachable := func() int {
+				runtime.GC()
+				c := 0
+				for _, w := range held {
+					if w.Value() != nil {
+						c++
+					}
+				}
+				return c
+			}
+			flushes, maxReachable := 0, 0
+			reviewDiskReadHook = func(rel string, data []byte) {
+				reads[rel]++
+				if len(data) > 0 {
+					held = append(held, weak.Make(&data[0]))
+				}
+			}
+			reviewBatchFlushedHook = func() {
+				flushes++
+				maxReachable = max(maxReachable, reachable())
+			}
+			t.Cleanup(func() { reviewDiskReadHook, reviewBatchFlushedHook = nil, nil })
+
+			prep, err := run()
+			reviewDiskReadHook, reviewBatchFlushedHook = nil, nil
+			require.NoError(t, err)
+
+			require.GreaterOrEqual(t, flushes, 4)
+			for rel := range post {
+				require.Equal(t, 1, reads[rel], "%s is read once", rel)
+			}
+			require.LessOrEqual(t, maxReachable, 1, "a flushed batch keeps no earlier file's bytes reachable")
+			require.Zero(t, reachable(), "the prepared changeset keeps no file's bytes")
+
+			require.Equal(t, review.CheckRan, prep.checks.Rulepack.Status, prep.checks.Rulepack.Reason)
+			require.Equal(t, review.CheckRan, prep.checks.Impact.Status, prep.checks.Impact.Reason)
+			names := make(map[string]bool)
+			for _, cs := range prep.diff.ChangedSymbols {
+				names[cs.Name] = true
+			}
+			for i := range n {
+				require.True(t, names[fmt.Sprintf("F%d", i)], "F%d is a changed symbol", i)
+			}
+
+			data, ok := prep.changeView.ReadFile("pkg/f0.go")
+			require.True(t, ok)
+			require.Equal(t, post["pkg/f0.go"], string(data))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "pkg", "f0.go"), []byte(post["pkg/f0.go"]+"\nfunc Later() {}\n"), 0o644))
+			_, ok = prep.changeView.ReadFile("pkg/f0.go")
+			require.False(t, ok, "the digest outlives the released bytes")
+		})
+	}
 }
 
 // TestReviewDiff_ReadFileRefusesRewrittenPostImage checks that a reread of a
