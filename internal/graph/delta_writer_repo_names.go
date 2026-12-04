@@ -193,7 +193,7 @@ func (dw *DeltaWriter) cachedRepoNames(s deltaStack, base RepoLanguageNameFinder
 	k, _ := dw.cacheSplit(s)
 	below := deltaStack{base: s.base, layers: s.layers[:k]}
 	scopeKey := repoPrefix + "\x00" + strings.Join(append([]string(nil), languages...), ",")
-	kept := dw.baseCache.stackNames(scopeKey, names, func(missing []string) map[string][]*Node {
+	kept := dw.baseCache.stackNames(scopeKey, names, !dw.speculativeCacheFill, func(missing []string) map[string][]*Node {
 		return dw.composeRepoNamesRaw(below, base.FindNodesByNamesInRepoLanguages(missing, repoPrefix, languages), missing, repoPrefix, languages)
 	})
 	inScope := repoNameScope(repoPrefix, languages)
@@ -340,7 +340,7 @@ func (dw *DeltaWriter) cachedAllRepoNames(s deltaStack, base batchedNamesReader,
 	below := deltaStack{base: s.base, layers: s.layers[:k]}
 	inScope := languageNameScope(languages)
 	scopeKey := "*\x00" + strings.Join(append([]string(nil), languages...), ",")
-	kept := dw.baseCache.stackNames(scopeKey, names, func(missing []string) map[string][]*Node {
+	kept := dw.baseCache.stackNames(scopeKey, names, !dw.speculativeCacheFill, func(missing []string) map[string][]*Node {
 		out := make(map[string][]*Node, len(missing))
 		for name, nodes := range base.FindNodesByNames(missing) {
 			for _, n := range nodes {
