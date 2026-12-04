@@ -7450,8 +7450,11 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 	if len(projectFiles) > 0 {
 		var projected map[string][]string
 		complete := false
-		if projector, ok := r.graph.(graph.ImportAdjacencyProjector); ok {
-			projected, complete = projector.ProjectImportAdjacency(projectFiles)
+		switch store := r.graph.(type) {
+		case *graph.Graph:
+			projected, complete = store.ImportTargetsBySourceFile(projectFiles), true
+		case graph.ImportAdjacencyProjector:
+			projected, complete = store.ProjectImportAdjacency(projectFiles)
 		}
 		if !complete {
 			// complete=false is a canonicality signal, not a cacheable
@@ -7527,10 +7530,8 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 	return true, stats
 }
 
-// legacyImportTargetsByFile preserves the ordinary Store path for in-memory
-// stores and for SQLite projections that report malformed provenance. Reads
-// remain batched, but this intentionally retains the old materialisation cost
-// only on that compatibility path.
+// legacyImportTargetsByFile preserves ordinary Store semantics for readers
+// without a projection and projections that cannot prove a complete answer.
 func (r *Resolver) legacyImportTargetsByFile(filePaths []string) map[string][]string {
 	nodesByFile := r.graph.GetFileNodesByPaths(filePaths)
 	idsByFile := make(map[string][]string, len(filePaths))

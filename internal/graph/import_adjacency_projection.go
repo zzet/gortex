@@ -13,3 +13,37 @@ package graph
 type ImportAdjacencyProjector interface {
 	ProjectImportAdjacency(filePaths []string) (targetsByFile map[string][]string, complete bool)
 }
+
+// ImportTargetsBySourceFile walks the file and outgoing indexes under the same
+// shard lock. It includes all imports owned by a source node, even when the
+// edge lacks matching recording provenance. The resolver uses this for the
+// in-memory shadow without advertising ImportAdjacencyProjector to overlays.
+func (g *Graph) ImportTargetsBySourceFile(filePaths []string) map[string][]string {
+	paths := make(map[string]struct{}, len(filePaths))
+	for _, path := range filePaths {
+		if path != "" {
+			paths[path] = struct{}{}
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make(map[string][]string)
+	for _, s := range g.shards {
+		s.mu.RLock()
+		for path := range paths {
+			for _, node := range s.byFile[path] {
+				if node == nil || node.ID == "" {
+					continue
+				}
+				for _, edge := range s.outEdges[node.ID] {
+					if edge != nil && edge.Kind == EdgeImports {
+						out[path] = append(out[path], edge.To)
+					}
+				}
+			}
+		}
+		s.mu.RUnlock()
+	}
+	return out
+}
