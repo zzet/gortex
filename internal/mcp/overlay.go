@@ -270,9 +270,11 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// tools that must not be hostage to the binding they exist to fix.
 		viewless := plainFacadeCatalog || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
 		if !plainFacadeCatalog && controlOperation != "mutation_status" && legacyName != "explain_view" {
-			if err := s.checkBareOwnerSelection(ctx, selector, req, bareFences); err != nil {
+			excluded, err := s.checkBareOwnerSelection(ctx, selector, req, bareFences)
+			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
+			ctx = withBareOwnerExclusions(ctx, excluded)
 		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
@@ -553,6 +555,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exists for: a drifted file mid-edit carrying both riders.
 		if hErr == nil {
 			res = s.attachPendingArgGuardRider(ctx, res)
+			res = attachBareOwnerExclusionNote(ctx, res)
 		}
 		// Capture large successful responses into the session ring so
 		// the post-filter tools can re-cut them without re-querying.

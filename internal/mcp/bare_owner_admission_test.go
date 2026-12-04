@@ -3,6 +3,7 @@ package mcp
 import (
 	"testing"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -28,17 +29,40 @@ func TestBareOwnerSelectionRefusesOnlyAffectedViews(t *testing.T) {
 		{"ref", f.repoRoot, graphview.Selector{Kind: graphview.SelectorGitRef, GraphID: f.graphID, Value: "refs/heads/main"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := f.srv.checkBareOwnerSelection(WithSessionCWD(t.Context(), tc.cwd), tc.view, makeReq("find_files", map[string]any{}), fences)
+			_, err := f.srv.checkBareOwnerSelection(WithSessionCWD(t.Context(), tc.cwd), tc.view, makeReq("find_files", map[string]any{}), fences)
 			require.ErrorContains(t, err, string(graphview.CodeViewBuilding))
 		})
 	}
 	other := graphview.Selector{Kind: graphview.SelectorBase, GraphID: "other-graph"}
-	require.NoError(t, f.srv.checkBareOwnerSelection(t.Context(), other, makeReq("find_files", nil), fences))
+	excluded, err := f.srv.checkBareOwnerSelection(t.Context(), other, makeReq("find_files", nil), fences)
+	require.NoError(t, err)
+	require.Empty(t, excluded)
+	siblingCtx := WithSessionCWD(t.Context(), f.siblingRoot)
+	auto := graphview.Selector{Kind: graphview.SelectorAuto}
 	sibling := makeReq("search_text", map[string]any{"repo": "sibling", "query": "work"})
-	require.NoError(t, f.srv.checkBareOwnerSelection(WithSessionCWD(t.Context(), f.siblingRoot), graphview.Selector{Kind: graphview.SelectorAuto}, sibling, fences))
+	excluded, err = f.srv.checkBareOwnerSelection(siblingCtx, auto, sibling, fences)
+	require.NoError(t, err)
+	require.Empty(t, excluded)
+
+	unscoped := makeReq("find_usages", map[string]any{"id": "sibling/sibling.go::Sibling"})
+	excluded, err = f.srv.checkBareOwnerSelection(siblingCtx, auto, unscoped, fences)
+	require.NoError(t, err, "an unscoped request from another repository was refused for the pending graph")
+	require.Equal(t, fences, excluded)
+	scope, err := f.srv.resolveScopeForRequest(withBareOwnerExclusions(siblingCtx, excluded), unscoped, IntentReach)
+	require.NoError(t, err)
+	require.False(t, scope.RepoAllow["repo"], "the pending graph stayed in the request's repositories")
+	require.True(t, scope.RepoAllow["sibling"])
+	res := attachBareOwnerExclusionNote(withBareOwnerExclusions(siblingCtx, excluded), &mcp.CallToolResult{StructuredContent: map[string]any{}})
+	require.Equal(t, []string{"repo"}, res.StructuredContent.(map[string]any)["_excluded_repositories"])
+	require.Contains(t, res.Content[len(res.Content)-1].(mcp.TextContent).Text, "leaves out repo")
+
+	named := makeReq("find_usages", map[string]any{"id": "sibling/sibling.go::Sibling", "repo": "repo"})
+	_, err = f.srv.checkBareOwnerSelection(siblingCtx, auto, named, fences)
+	require.ErrorContains(t, err, string(graphview.CodeViewBuilding), "a request naming only the pending graph was answered")
+
 	fences[0].OperatorRequired = true
 	fences[0].Reason = "the recorded HEAD worktree was removed"
-	err := f.srv.checkBareOwnerSelection(t.Context(), graphview.Selector{Kind: graphview.SelectorBase, GraphID: f.graphID}, makeReq("find_files", nil), fences)
+	_, err = f.srv.checkBareOwnerSelection(t.Context(), graphview.Selector{Kind: graphview.SelectorBase, GraphID: f.graphID}, makeReq("find_files", nil), fences)
 	require.ErrorContains(t, err, string(graphview.CodeCheckoutInaccessible))
 	require.ErrorContains(t, err, fences[0].Reason)
 }
