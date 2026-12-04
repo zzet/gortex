@@ -553,13 +553,14 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	if opts.Partition == darwinRacePartition && (runtime.GOOS != "darwin" || opts.Windows) {
 		return report, fmt.Errorf("indexer-race requires native macOS")
 	}
-	split := opts.SelectionFile != "" && policy.ownsUbuntuSplit(opts.Target)
-	if split && (opts.Partition == "rest" || opts.Partition == ubuntuSplitPartition) &&
-		(runtime.GOOS != "linux" || opts.Windows) {
-		return report, fmt.Errorf("selected Ubuntu rest job requires native Linux")
+	splitGOOS := policy.restCLIBenchGOOS(opts.Target)
+	split := opts.SelectionFile != "" && splitGOOS != ""
+	if split && (opts.Partition == "rest" || opts.Partition == restCLIBenchPartition) &&
+		(runtime.GOOS != splitGOOS || opts.Windows) {
+		return report, fmt.Errorf("selected %s rest job requires native %s", opts.Target, splitGOOS)
 	}
-	if opts.Partition == ubuntuSplitPartition && !split {
-		return report, fmt.Errorf("%s requires a native Ubuntu selection", ubuntuSplitPartition)
+	if opts.Partition == restCLIBenchPartition && !split {
+		return report, fmt.Errorf("%s requires a native Linux or macOS selection", restCLIBenchPartition)
 	}
 	planner := NewPlanner(opts.Root)
 	planner.Env = baseEnv(opts.Env)
@@ -634,7 +635,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		if part.Group == "rest" {
 			rest := []string{}
 			for _, pkg := range packages {
-				if split && ubuntuSplitOwns(module, pkg) {
+				if split && restCLIBenchOwns(module, pkg) {
 					continue
 				}
 				if !slices.ContainsFunc([]string{"indexer", "mcp", "store"}, func(group string) bool { return large[group] == pkg }) && (selected == nil || selected.has(pkg)) {
@@ -646,15 +647,15 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 					return report, err
 				}
 			}
-		} else if part.Group == ubuntuSplitPartition {
+		} else if part.Group == restCLIBenchPartition {
 			owned := []string{}
 			for _, pkg := range packages {
-				if ubuntuSplitOwns(module, pkg) && (selected == nil || selected.has(pkg)) {
+				if restCLIBenchOwns(module, pkg) && (selected == nil || selected.has(pkg)) {
 					owned = append(owned, pkg)
 				}
 			}
 			if len(owned) == 0 {
-				return report, fmt.Errorf("selected job has none of its Ubuntu CLI or bench packages")
+				return report, fmt.Errorf("selected job has none of its CLI or bench packages")
 			}
 			// runRest runs the bench packages first, then the CLI in its own
 			// guarded namespace, both against this job's own budget.

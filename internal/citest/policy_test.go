@@ -184,7 +184,7 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := p.FullMatrix().Include
-	if len(full) != 17 {
+	if len(full) != 18 {
 		t.Fatal(full)
 	}
 	if err := CheckLayout(full, p); err != nil {
