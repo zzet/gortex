@@ -21,7 +21,10 @@ var raceFlags = []string{"-race", "-gcflags=modernc.org/sqlite/lib=-race=false",
 var coverFlags = []string{"-cover", "-covermode=atomic"}
 var darwinRaceTests = regexp.MustCompile(`Watch|Storm|Realtime|Poller`)
 
-const testBudget = 35 * time.Minute
+const (
+	testBudget              = 35 * time.Minute
+	darwinIndexerTestBudget = 55 * time.Minute
+)
 
 var ErrTestsFailed = errors.New("CI tests failed")
 
@@ -484,6 +487,17 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 	j.printf("%s: done in %.0fs\n", tag, time.Since(started).Seconds())
 	return nil
 }
+func partitionBudget(opts RunOptions, parts []Partition, goos string) time.Duration {
+	if opts.Budget != 0 {
+		return opts.Budget
+	}
+	if opts.SelectionFile != "" && opts.Target == "macos-latest" && goos == "darwin" && !opts.Race && !opts.Windows &&
+		len(parts) == 1 && parts[0].Group == "indexer" && parts[0].Count > 1 {
+		return darwinIndexerTestBudget
+	}
+	return testBudget
+}
+
 func newJob(ctx context.Context, opts RunOptions, planner *Planner) (*job, error) {
 	base := envValue(opts.Env, "RUNNER_TEMP")
 	if base == "" {
@@ -518,15 +532,11 @@ func newJob(ctx context.Context, opts RunOptions, planner *Planner) (*job, error
 	if opts.Windows {
 		env = withEnv(env, map[string]string{"GOTMPDIR": root})
 	}
-	budget := opts.Budget
-	if budget == 0 {
-		budget = testBudget
-	}
 	output := opts.Output
 	if output == nil {
 		output = os.Stdout
 	}
-	return &job{ctx: ctx, root: planner.Root, scratch: scratch, env: env, race: opts.Race, windows: opts.Windows, workers: opts.Workers, deadline: time.Now().Add(budget), stdout: output, durations: map[string]float64{}}, nil
+	return &job{ctx: ctx, root: planner.Root, scratch: scratch, env: env, race: opts.Race, windows: opts.Windows, workers: opts.Workers, deadline: time.Now().Add(opts.Budget), stdout: output, durations: map[string]float64{}}, nil
 }
 func RunPartition(ctx context.Context, opts RunOptions) (report Report, err error) {
 	policy, err := LoadPolicy()
@@ -600,6 +610,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	} else if opts.Target != "" {
 		return report, fmt.Errorf("a selection target requires --selection")
 	}
+	opts.Budget = partitionBudget(opts, parts, runtime.GOOS)
 	j, err := newJob(ctx, opts, planner)
 	if err != nil {
 		return report, err
