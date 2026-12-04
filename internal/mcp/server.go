@@ -2522,6 +2522,15 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 	}
 
 	ss.scopeBound = true
+	// A worktree folder can sit inside another tracked repository's root, such as
+	// a .worktrees folder under a separately tracked checkout. Its family decides
+	// its scope, so the catalog answers before the enclosing repository does.
+	if ws, proj, prefix, resolved := s.scopeForAutomaticCheckout(ctx, cwd); resolved {
+		ss.scopeWorkspaceID = ws
+		ss.scopeProjectID = proj
+		ss.scopeRepoPrefix = prefix
+		return ss.scopeWorkspaceID, ss.scopeProjectID, true
+	}
 	ws, proj, repoPrefix, ok := s.multiIndexer.ScopeForCWD(cwd)
 	if ok {
 		ss.scopeWorkspaceID = ws
@@ -2546,19 +2555,6 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 			ss.scopeWorkspaceID = workspaces[0]
 			ss.scopeRepoPrefix = repos[0]
 		}
-		return ss.scopeWorkspaceID, ss.scopeProjectID, true
-	}
-
-	// cwd lies inside no tracked repo and contains none — but the view
-	// catalog may still know it as an automatic checkout of a tracked
-	// family. That is a directory the repository registry never covers, so
-	// without this arm a session sitting in a worktree binds the unresolved
-	// form below and every scope-narrowed read comes back empty, including
-	// the reads its own routed view was built to serve.
-	if ws, proj, prefix, resolved := s.scopeForAutomaticCheckout(ctx, cwd); resolved {
-		ss.scopeWorkspaceID = ws
-		ss.scopeProjectID = proj
-		ss.scopeRepoPrefix = prefix
 		return ss.scopeWorkspaceID, ss.scopeProjectID, true
 	}
 
@@ -2681,6 +2677,17 @@ func (s *Server) InvalidateSessionScopes() {
 	}
 	s.outlineResponses.clear()
 	s.retireDeadPendingSourceIncarnations()
+}
+
+// cwdRepoPrefix prefers the session's bound repository over the enclosing
+// tracked root, so a worktree nested inside another repository resolves paths
+// against its own family.
+func (s *Server) cwdRepoPrefix(ctx context.Context, cwd string) string {
+	if prefix, _ := s.sessionLocality(ctx); prefix != "" {
+		return prefix
+	}
+	_, _, prefix, _ := s.multiIndexer.ScopeForCWD(cwd)
+	return prefix
 }
 
 // sessionLocality returns the session's home repo prefix and project

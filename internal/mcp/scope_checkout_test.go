@@ -61,6 +61,27 @@ func TestAutomaticCheckoutScope_MatchesThePrimaryRootBinding(t *testing.T) {
 	}
 }
 
+// TestAutomaticCheckoutScope_NestedWorktreeBindsItsFamily covers a worktree
+// folder inside another tracked repository's root. The catalog knows the
+// folder as an automatic checkout, so it must bind the checkout family's
+// primary scope, not the enclosing repository's workspace.
+func TestAutomaticCheckoutScope_NestedWorktreeBindsItsFamily(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	inWorktree := sessionCtx("s-nested", v.worktreeRoot)
+	atPrimary := sessionCtx("s-primary", v.repoRoot)
+
+	wsWT, _, boundWT := v.srv.sessionScope(inWorktree)
+	require.True(t, boundWT)
+	assert.Equal(t, "main-ws", wsWT, "the nested checkout must carry its family's workspace")
+	optsWT, _ := v.srv.sessionScopeOptions(inWorktree)
+	optsRoot, _ := v.srv.sessionScopeOptions(atPrimary)
+	assert.Equal(t, optsRoot, optsWT)
+
+	atOther := sessionCtx("s-other", v.otherRoot)
+	wsOther, _, _ := v.srv.sessionScope(atOther)
+	assert.Equal(t, "other-ws", wsOther, "the enclosing repository's own root keeps its workspace")
+}
+
 // TestAutomaticCheckoutScope_AdmitsTheRepoAndNothingElse proves the binding is
 // a real boundary rather than an unfiltered one: the sibling repository in
 // another workspace stays invisible from inside the worktree, exactly as it is
