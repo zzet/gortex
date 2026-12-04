@@ -1,8 +1,10 @@
 package indexer
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
@@ -252,6 +254,76 @@ func TestBareOwnerPermanentChangeAfterStagingWaitsForTheOperator(t *testing.T) {
 			g, _, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
 			require.NoError(t, err)
 			require.Equal(t, m.Source.CheckoutID, g.OwnerCheckoutID)
+			roster, err := f.lc.ViewLeases().AcquireRepositoryRoster()
+			require.NoError(t, err)
+			defer roster.Release()
+			require.Equal(t, []string{"src"}, roster.TransferringPrefixes())
 		})
 	}
+}
+
+func TestBareOwnerTargetEditedDuringRebuildCompletesWithoutReload(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edits int
+	}{{"retried in place", 1}, {"retried in the background", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyBareFixture(t, false)
+			ctx := t.Context()
+			f.lc.bareOwnerRetryDelays = []time.Duration{time.Millisecond}
+			edits := 0
+			f.lc.bareOwnerRebuilt = func() {
+				if edits < tc.edits {
+					edits++
+					writeFile(t, filepath.Join(f.target, "dirty.go"), fmt.Sprintf("package core\nfunc Dirty%d() { Native() }\n", edits))
+				}
+			}
+			_, err := f.lc.RecoverPublishedBareOwners(ctx)
+			if tc.edits == 1 {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "target changed during the bare repository rebuild")
+			}
+			require.Eventually(t, func() bool {
+				m, found, err := f.catalog.BareOwnerTransition(ctx, f.graphID)
+				return err == nil && found && m.Phase == store_sqlite.BareOwnerComplete
+			}, time.Minute, 10*time.Millisecond)
+			require.NotEmpty(t, f.store.FindNodesByName(fmt.Sprintf("Dirty%d", tc.edits)))
+			require.Empty(t, f.lc.PendingBareOwnerTransitions())
+		})
+	}
+}
+
+func TestBareOwnerBackgroundRetryWaitsForTheOperatorAndStopsAtShutdown(t *testing.T) {
+	armed := func(l *CheckoutLifecycle) bool {
+		l.retryMu.Lock()
+		defer l.retryMu.Unlock()
+		return l.bareOwnerRetry != nil
+	}
+	f := newLegacyBareFixture(t, false)
+	ctx := t.Context()
+	f.lc.bareOwnerRetryDelays = []time.Duration{time.Hour}
+	edits := 0
+	f.lc.bareOwnerRebuilt = func() {
+		edits++
+		writeFile(t, filepath.Join(f.target, "dirty.go"), fmt.Sprintf("package core\nfunc Dirty%d() { Native() }\n", edits))
+	}
+	_, err := f.lc.RecoverPublishedBareOwners(ctx)
+	require.ErrorContains(t, err, "target changed during the bare repository rebuild")
+	require.True(t, armed(f.lc))
+	f.lc.Cancel()
+	require.False(t, armed(f.lc))
+
+	g := newLegacyBareFixture(t, false)
+	g.lc.bareOwnerRetryDelays = []time.Duration{time.Millisecond}
+	m, ok, err := g.lc.stageBareOwner(ctx, 0, g.cm.Global().ReposSnapshot()[0])
+	require.NoError(t, err)
+	require.True(t, ok)
+	familyTestGit(t)(g.target, "checkout", "-q", "--detach")
+	_, err = g.lc.RecoverPublishedBareOwners(ctx)
+	require.ErrorContains(t, err, "restore the recorded bare repository configuration")
+	require.False(t, armed(g.lc))
+	now, _, err := g.catalog.BareOwnerTransition(ctx, m.Graph.GraphID)
+	require.NoError(t, err)
+	require.True(t, now.OperatorRequired)
 }

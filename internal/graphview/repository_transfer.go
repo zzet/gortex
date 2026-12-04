@@ -38,6 +38,7 @@ func (m *LeaseManager) ReplaceDrainedOwner(drain *RepositoryDrain, owner Reposit
 	if private {
 		r.closeLocked(m, next)
 		next.drain.private = true
+		next.drain.transfer = true
 		r.drainLocked(next, nil)
 	}
 	return next.drain, nil

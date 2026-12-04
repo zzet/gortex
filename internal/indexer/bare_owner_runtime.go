@@ -78,7 +78,7 @@ func (l *CheckoutLifecycle) fenceBareOwnerLocked(record store_sqlite.BareOwnerTr
 		if err != nil {
 			return nil, err
 		}
-		f.readers, err = l.leases.CloseRepositoryRegistration(handle)
+		f.readers, err = l.leases.CloseRepositoryRegistrationForTransfer(handle)
 		if err != nil {
 			return nil, err
 		}

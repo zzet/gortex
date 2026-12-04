@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/pathkey"
+	"go.uber.org/zap"
 )
 
 // Restores fences before reading configuration; an error means maintenance must not start.
@@ -28,6 +29,7 @@ func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map
 	}
 	l.bareOwnerRecoveryMu.Lock()
 	defer l.bareOwnerRecoveryMu.Unlock()
+	defer l.scheduleBareOwnerRetry()
 	markers, err := l.catalog.ListPendingBareOwnerTransitions(ctx)
 	if err != nil {
 		return nil, err
@@ -70,7 +72,14 @@ func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map
 	run := func(m store_sqlite.BareOwnerTransition) {
 		prefix := m.Graph.RepoPrefix
 		attempted[prefix] = true
-		if err := l.resumeBareOwner(ctx, m); err != nil {
+		err := l.resumeBareOwner(ctx, m)
+		if err != nil && retryableBareOwnerFailure(ctx, err) {
+			// A target edited during the rebuild usually settles; the retry starts from the recorded phase.
+			if latest, found, readErr := l.catalog.BareOwnerTransition(ctx, m.Graph.GraphID); readErr == nil && found && latest.Phase != store_sqlite.BareOwnerComplete {
+				err = l.resumeBareOwner(ctx, latest)
+			}
+		}
+		if err != nil {
 			failures = append(failures, fmt.Errorf("recover configured bare repository %s: %w", prefix, err))
 			pending[prefix] = true
 		} else {
@@ -103,6 +112,62 @@ func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map
 		pending[m.Graph.RepoPrefix] = true
 	}
 	return pending, errors.Join(failures...)
+}
+
+var defaultBareOwnerRetryDelays = []time.Duration{30 * time.Second, 2 * time.Minute, 8 * time.Minute, 30 * time.Minute}
+
+func retryableBareOwnerFailure(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && !errors.Is(err, errBareOwnerMapping) && !errors.Is(err, graphview.ErrRepositoryAdmissionsStopped)
+}
+
+// scheduleBareOwnerRetry arms one backoff timer while a transfer is pending without needing the operator.
+func (l *CheckoutLifecycle) scheduleBareOwnerRetry() {
+	retry := false
+	for _, m := range l.PendingBareOwnerTransitions() {
+		retry = retry || !m.OperatorRequired
+	}
+	l.retryMu.Lock()
+	defer l.retryMu.Unlock()
+	if !retry {
+		l.stopBareOwnerRetryLocked()
+		l.bareOwnerRetryStep = 0
+		return
+	}
+	if l.retryClosing || l.bareOwnerRetry != nil {
+		return
+	}
+	delays := l.bareOwnerRetryDelays
+	if len(delays) == 0 {
+		delays = defaultBareOwnerRetryDelays
+	}
+	delay := delays[min(l.bareOwnerRetryStep, len(delays)-1)]
+	l.bareOwnerRetryStep++
+	l.bareOwnerRetryArm++
+	arm := l.bareOwnerRetryArm
+	l.bareOwnerRetry = time.AfterFunc(delay, func() { l.runBareOwnerRetry(arm) })
+}
+
+func (l *CheckoutLifecycle) stopBareOwnerRetryLocked() {
+	if l.bareOwnerRetry != nil {
+		l.bareOwnerRetry.Stop()
+		l.bareOwnerRetry = nil
+	}
+}
+
+func (l *CheckoutLifecycle) runBareOwnerRetry(arm uint64) {
+	l.retryMu.Lock()
+	if l.retryClosing || l.bareOwnerRetry == nil || l.bareOwnerRetryArm != arm {
+		l.retryMu.Unlock()
+		return
+	}
+	l.bareOwnerRetry = nil
+	l.retryWG.Add(1)
+	l.retryMu.Unlock()
+	defer l.retryWG.Done()
+	// The transition context ends at shutdown, which stops a rebuild in progress.
+	if _, err := l.RecoverPublishedBareOwners(l.transitionCtx); err != nil {
+		l.logger.Warn("checkout lifecycle: scheduled bare repository owner recovery failed", zap.Error(err))
+	}
 }
 
 type bareOwnerMapping struct {
@@ -390,6 +455,9 @@ func (l *CheckoutLifecycle) resumeBareOwner(ctx context.Context, m store_sqlite.
 	}
 	if err := l.rebuildBareOwnerMutable(recovery, &m, mapping.entry); err != nil {
 		return err
+	}
+	if l.bareOwnerRebuilt != nil {
+		l.bareOwnerRebuilt()
 	}
 	recheck := func() error {
 		if _, err := l.verifyBareOwner(recovery, m); err != nil {

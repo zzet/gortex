@@ -226,6 +226,12 @@ type CheckoutLifecycle struct {
 	// familyRetryBarrier runs after a fired retry is admitted and counted.
 	// It is a deterministic shutdown test seam; nil in production.
 	familyRetryBarrier func()
+	// bareOwnerRetry re-runs owner transfer recovery after a failure an operator need not fix.
+	bareOwnerRetry       *time.Timer
+	bareOwnerRetryStep   int
+	bareOwnerRetryArm    uint64
+	bareOwnerRetryDelays []time.Duration // test seam; nil means defaultBareOwnerRetryDelays
+	bareOwnerRebuilt     func()          // test seam between the rebuild and its recheck; nil in production
 
 	// prewarmDeferral holds back first pre-warms while the startup
 	// correction is pending (edit_delta_stack_prewarm.go).
@@ -3535,6 +3541,7 @@ func (l *CheckoutLifecycle) Cancel() {
 			retry.timer.Stop()
 			delete(l.familyRetries, familyID)
 		}
+		l.stopBareOwnerRetryLocked()
 		l.retryMu.Unlock()
 		l.coordMu.Lock()
 		l.coordinatorClosing = true
@@ -3589,6 +3596,7 @@ func (l *CheckoutLifecycle) Close() error {
 		retry.timer.Stop()
 		delete(l.familyRetries, familyID)
 	}
+	l.stopBareOwnerRetryLocked()
 	l.retryMu.Unlock()
 	l.retryWG.Wait()
 
