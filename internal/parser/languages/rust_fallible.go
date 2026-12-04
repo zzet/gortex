@@ -1,0 +1,224 @@
+package languages
+
+import (
+	"bytes"
+	"strings"
+	"unicode"
+
+	sitter "github.com/zzet/gortex/internal/parser/tsitter"
+)
+
+// rustFallibleLocals records proven unwrapped constructor types only for the
+// enclosing function. A second binding of the same name makes this inference
+// ambiguous; the native extractor does not track statement-order shadowing.
+func rustFallibleLocals(lets []rustDeferredLet, defs []rustFuncDef, ranges []funcRange, src []byte) map[string]map[string]string {
+	var locals map[string]map[string]string
+	for _, binding := range lets {
+		if binding.value == nil || binding.typeRaw != "" {
+			continue
+		}
+		owner := rustUnwrappedConstructor(binding.value, defs, src)
+		if owner == "" {
+			continue
+		}
+		caller := findEnclosingFunc(ranges, binding.line)
+		if caller == "" {
+			continue
+		}
+		bindings := 0
+		for _, other := range lets {
+			if other.name == binding.name && findEnclosingFunc(ranges, other.line) == caller {
+				bindings++
+			}
+		}
+		if bindings != 1 {
+			continue
+		}
+		if locals == nil {
+			locals = make(map[string]map[string]string)
+		}
+		if locals[caller] == nil {
+			locals[caller] = make(map[string]string)
+		}
+		locals[caller][binding.name] = owner
+	}
+	return locals
+}
+
+// rustUnwrappedConstructor recognizes Type::method(...).expect(...) (or
+// .unwrap()) when there is one same-file inherent signature returning the
+// standard Result<Self, E>. Type and Result name resolution is deliberately
+// limited to local declarations, the prelude, and simple parent imports.
+func rustUnwrappedConstructor(expr *sitter.Node, defs []rustFuncDef, src []byte) string {
+	if expr.Type() != "call_expression" {
+		return ""
+	}
+	selector := expr.ChildByFieldName("function")
+	if selector == nil || selector.Type() != "field_expression" {
+		return ""
+	}
+	field := selector.ChildByFieldName("field")
+	if field == nil || field.Content(src) != "expect" && field.Content(src) != "unwrap" {
+		return ""
+	}
+	inner := selector.ChildByFieldName("value")
+	if inner == nil || inner.Type() != "call_expression" {
+		return ""
+	}
+	callee := inner.ChildByFieldName("function")
+	if callee == nil || callee.Type() != "scoped_identifier" {
+		return ""
+	}
+	owner, method, ok := strings.Cut(callee.Content(src), "::")
+	if !ok || strings.Contains(method, "::") || !rustConcreteTypeName(owner) {
+		return ""
+	}
+	fn := findEnclosingRustContainer(expr, "function_item")
+	if fn == nil || fn.ChildByFieldName("type_parameters") != nil {
+		return ""
+	}
+	body := fn.ChildByFieldName("body")
+	binding := expr.Parent()
+	if body == nil || binding == nil || binding.Parent() == nil || binding.Parent().StartByte() != body.StartByte() {
+		return ""
+	}
+	module := rustModuleBody(fn)
+	if module == nil || rustScopeMayBind(body, owner, src) {
+		return ""
+	}
+	if rustInheritsType(module, owner, src) {
+		if rustOwnsNominalType(module, owner, src) {
+			return ""
+		}
+		module = rustModuleBody(module.Parent())
+	}
+	if module == nil || !rustOwnsNominalType(module, owner, src) {
+		return ""
+	}
+
+	var match *sitter.Node
+	for _, def := range defs {
+		if def.owner != owner {
+			continue
+		}
+		name := def.node.ChildByFieldName("name")
+		scope := rustModuleBody(def.node)
+		if name == nil || name.Content(src) != method || scope == nil || scope.StartByte() != module.StartByte() {
+			continue
+		}
+		impl := def.node.Parent().Parent()
+		if impl == nil || impl.Type() != "impl_item" || impl.ChildByFieldName("trait") != nil {
+			continue
+		}
+		if parent := impl.Parent(); parent == nil || parent.StartByte() != module.StartByte() {
+			continue
+		}
+		if ty := impl.ChildByFieldName("type"); ty == nil || ty.Content(src) != owner {
+			continue
+		}
+		if match != nil || impl.ChildByFieldName("type_parameters") != nil || def.node.ChildByFieldName("type_parameters") != nil {
+			return ""
+		}
+		params := def.node.ChildByFieldName("parameters")
+		if params == nil || params.NamedChildCount() > 0 && params.NamedChild(0).Type() == "self_parameter" {
+			return ""
+		}
+		match = def.node
+	}
+	if match != nil && rustFnQualifiers(match, src)["is_async"] != true && rustReturnsStandardSelfResult(match, module, src) {
+		return owner
+	}
+	return ""
+}
+
+func rustModuleBody(node *sitter.Node) *sitter.Node {
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		if p.Type() == "source_file" || p.Type() == "declaration_list" && p.Parent() != nil && p.Parent().Type() == "mod_item" {
+			return p
+		}
+	}
+	return nil
+}
+
+func rustInheritsType(module *sitter.Node, name string, src []byte) bool {
+	if module.Type() == "source_file" {
+		return false
+	}
+	for i := 0; i < int(module.NamedChildCount()); i++ {
+		item := module.NamedChild(i)
+		if item.Type() == "use_declaration" {
+			if arg := item.ChildByFieldName("argument"); arg != nil && arg.Content(src) == "super::"+name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func rustOwnsNominalType(module *sitter.Node, name string, src []byte) bool {
+	for i := 0; i < int(module.NamedChildCount()); i++ {
+		item := module.NamedChild(i)
+		switch item.Type() {
+		case "struct_item", "enum_item", "union_item":
+			if id := item.ChildByFieldName("name"); id != nil && id.Content(src) == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Treat glob imports and plausible local aliases as ambiguous rather than
+// guessing whether they refer to the prelude or the intended local type.
+func rustScopeMayBind(scope *sitter.Node, name string, src []byte) bool {
+	for i := 0; i < int(scope.NamedChildCount()); i++ {
+		item := scope.NamedChild(i)
+		for _, field := range []string{"name", "alias"} {
+			if id := item.ChildByFieldName(field); id != nil && id.Content(src) == name {
+				return true
+			}
+		}
+		if item.Type() == "use_declaration" {
+			if arg := item.ChildByFieldName("argument"); arg != nil {
+				text := arg.Content(src)
+				if strings.Contains(text, "*") || containsRustIdentifier(text, name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func containsRustIdentifier(text, name string) bool {
+	for _, word := range strings.FieldsFunc(text, func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		if word == name {
+			return true
+		}
+	}
+	return false
+}
+
+func rustReturnsStandardSelfResult(fn, module *sitter.Node, src []byte) bool {
+	ret := fn.ChildByFieldName("return_type")
+	if ret == nil || ret.Type() != "generic_type" || ret.NamedChildCount() != 2 {
+		return false
+	}
+	head, args := ret.NamedChild(0), ret.NamedChild(1)
+	if args.Type() != "type_arguments" || args.NamedChildCount() != 2 || args.NamedChild(0).Content(src) != "Self" {
+		return false
+	}
+	switch head.Content(src) {
+	case "Result":
+		return !bytes.Contains(src, []byte("no_implicit_prelude")) && !rustScopeMayBind(module, "Result", src)
+	case "::std::result::Result", "::core::result::Result":
+		return true
+	case "std::result::Result":
+		return !rustScopeMayBind(module, "std", src)
+	case "core::result::Result":
+		return !rustScopeMayBind(module, "core", src)
+	}
+	return false
+}
