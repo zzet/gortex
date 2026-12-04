@@ -2782,7 +2782,12 @@ func (g *Graph) AddBatchObserved(nodes []*Node, edges []*Edge, targetPath string
 		// signal that drives the identity-revision counter — the in-side
 		// write is bookkeeping only and charges neither (mirrors
 		// AddEdge's behaviour).
-		for _, e := range outEdgesByShard[i] {
+		outgoing := outEdgesByShard[i]
+		runEnd := 0
+		for j, e := range outgoing {
+			if j == runEnd {
+				runEnd += s.reserveNewOutgoingRun(outgoing[j:])
+			}
 			var old *Edge
 			h := hashEdgeKey(keyOf(e))
 			if positions := s.outEdgeIdx[e.From]; positions != nil {
