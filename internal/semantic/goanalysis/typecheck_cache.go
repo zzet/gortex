@@ -1468,15 +1468,13 @@ func (st *checkoutTypecheckState) typecheckRoots(ctx context.Context, roots []*p
 			return tpkg, err
 		})
 		pkg.Types = types.NewPackage(meta.PkgPath, meta.Name)
+		// The semantic projections read expression types, definitions and
+		// uses. Leave the other optional maps nil so the checker does not
+		// record data this load would immediately discard.
 		pkg.TypesInfo = &types.Info{
-			Types:        make(map[ast.Expr]types.TypeAndValue),
-			Defs:         make(map[*ast.Ident]types.Object),
-			Uses:         make(map[*ast.Ident]types.Object),
-			Implicits:    make(map[ast.Node]types.Object),
-			Instances:    make(map[*ast.Ident]types.Instance),
-			Scopes:       make(map[ast.Node]*types.Scope),
-			Selections:   make(map[*ast.SelectorExpr]*types.Selection),
-			FileVersions: make(map[*ast.File]string),
+			Types: make(map[ast.Expr]types.TypeAndValue),
+			Defs:  make(map[*ast.Ident]types.Object),
+			Uses:  make(map[*ast.Ident]types.Object),
 		}
 		tc := &types.Config{Importer: importer, Error: appendError, Sizes: st.sizes}
 		if meta.Module != nil && meta.Module.GoVersion != "" {
