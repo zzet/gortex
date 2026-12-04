@@ -2539,7 +2539,7 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 		// nothing about the checkout, so it must not widen to the enclosing
 		// repository's scope, and the next call resolves again.
 		var unowned unownedNestedPathError
-		if !errors.As(err, &unowned) && !s.cwdOwnedByEnclosingRepo(cwd) {
+		if !errors.As(err, &unowned) && s.cwdNestedInEnclosingRepo(cwd) {
 			ss.scopeResolved = false
 			ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
 			return ss.scopeWorkspaceID, ss.scopeProjectID, true
@@ -2693,22 +2693,24 @@ func (s *Server) InvalidateSessionScopes() {
 	s.retireDeadPendingSourceIncarnations()
 }
 
-// cwdRepoPrefix prefers the session's bound repository over the enclosing
-// tracked root, so a worktree nested inside another repository resolves paths
-// against its own family.
-// cwdOwnedByEnclosingRepo reports whether the tracked repository that contains
-// cwd also owns it: no nested .git lies between that repository's root and
-// cwd. Such a folder cannot be a nested checkout, so a failed catalog read says
-// nothing new about it and the containment lookup may answer.
-func (s *Server) cwdOwnedByEnclosingRepo(cwd string) bool {
+// cwdNestedInEnclosingRepo reports whether cwd lies inside a tracked
+// repository that may not own it: a nested .git can lie between that
+// repository's root and cwd. Only such a folder can be a nested checkout the
+// containment lookup would misattribute. A folder outside every tracked
+// repository, or one its enclosing repository owns, keeps the containment
+// lookups when the catalog read fails.
+func (s *Server) cwdNestedInEnclosingRepo(cwd string) bool {
 	_, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd)
 	if !ok || prefix == "" {
 		return false
 	}
 	root, known := s.multiIndexer.RepoRoot(prefix)
-	return known && checkoutControlRootOwnsPath(root, cwd) == nil
+	return !known || checkoutControlRootOwnsPath(root, cwd) != nil
 }
 
+// cwdRepoPrefix prefers the session's bound repository over the enclosing
+// tracked root, so a worktree nested inside another repository resolves paths
+// against its own family.
 func (s *Server) cwdRepoPrefix(ctx context.Context, cwd string) string {
 	if s.sessionFor(ctx) != nil {
 		// A session's own binding decides, including no repository at all

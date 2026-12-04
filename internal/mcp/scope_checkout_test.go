@@ -291,3 +291,22 @@ func TestAutomaticCheckoutScope_TrackedRepoBindsDespiteCatalogFailure(t *testing
 	require.True(t, bound)
 	assert.Equal(t, "other-ws", ws)
 }
+
+// TestAutomaticCheckoutScope_ParentFolderKeepsContainedReposDespiteCatalogFailure
+// covers a folder above the tracked repositories, such as a workspace root. It
+// lies inside no tracked repository, so it cannot be a nested checkout, and a
+// failed catalog read must not cost it the contained repository set it bound to
+// before.
+func TestAutomaticCheckoutScope_ParentFolderKeepsContainedReposDespiteCatalogFailure(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	require.NoError(t, v.store.Close())
+
+	ctx := sessionCtx("s-parent-closed", filepath.Dir(v.repoRoot))
+	ws, _, bound := v.srv.sessionScope(ctx)
+	require.True(t, bound)
+	assert.NotContains(t, ws, unresolvedWorkspacePrefix)
+	ss := v.srv.sessionFor(ctx)
+	require.NotNil(t, ss)
+	assert.True(t, ss.scopeRepoAllow["repo"], "the contained repository stays in scope")
+	assert.True(t, ss.scopeRepoAllow["other"], "the contained repository stays in scope")
+}
