@@ -52,7 +52,12 @@ func NewCeeSafeExtractor() *CeeSafeExtractor { return &CeeSafeExtractor{} }
 func (e *CeeSafeExtractor) Language() string     { return "ceesafe" }
 func (e *CeeSafeExtractor) Extensions() []string { return []string{".cee"} }
 
-func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
+func (e *CeeSafeExtractor) Extract(filePath string, raw []byte) (*parser.ExtractionResult, error) {
+	// Every scan below runs on src, a copy of the file with comments and
+	// literals blanked out, so a `fn retired() {}` in a block comment or a
+	// raw-string example is not a declaration and a `}` in a string does
+	// not end a block. Offsets and line breaks are unchanged.
+	src := ceeSafeMaskTrivia(raw)
 	starts := lineStartOffsets(src)
 	lineAt := func(off int) int { return lineForOffset(starts, off) }
 	result := &parser.ExtractionResult{}
@@ -187,8 +192,9 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 }
 
 // ceeSafeDeclEnd returns the last line of the declaration that starts on
-// line and whose header continues at src[from:]. It looks for the first `{`
-// or `;` outside parentheses, brackets, comments and literals, so `[u8; 4]`
+// line and whose header continues at src[from:], in source already passed
+// through ceeSafeMaskTrivia. It looks for the first `{` or `;` outside
+// parentheses and brackets, so `[u8; 4]`
 // in a parameter list does not count. A `{` means a block: the declaration
 // ends at its closing brace. A `;` means no body (an interface method
 // signature, an extern `fn` / `struct`, or an `=> expr;` body): the
@@ -197,10 +203,6 @@ func (e *CeeSafeExtractor) Extract(filePath string, src []byte) (*parser.Extract
 func ceeSafeDeclEnd(src []byte, starts []int, from, line int) (end int, hasBody bool) {
 	depth := 0
 	for i := from; i < len(src); i++ {
-		if next, ok := ceeSafeSkipTrivia(src, i); ok {
-			i = next - 1
-			continue
-		}
 		switch src[i] {
 		case '(', '[':
 			depth++
@@ -223,15 +225,11 @@ func ceeSafeDeclEnd(src []byte, starts []int, from, line int) (end int, hasBody 
 
 // ceeSafeBlockClose returns the offset of the `}` that closes the block
 // opened by the `{` at src[open], or the last offset of src when the block
-// is unterminated. Braces inside comments and string, raw-string and char
-// literals do not count, so `"}"` in a method body cannot end its `impl`.
+// is unterminated. src is masked, so `"}"` in a method body cannot end its
+// `impl`.
 func ceeSafeBlockClose(src []byte, open int) int {
 	depth := 0
 	for i := open; i < len(src); i++ {
-		if next, ok := ceeSafeSkipTrivia(src, i); ok {
-			i = next - 1
-			continue
-		}
 		switch src[i] {
 		case '{':
 			depth++
@@ -243,6 +241,28 @@ func ceeSafeBlockClose(src []byte, open int) int {
 		}
 	}
 	return len(src) - 1
+}
+
+// ceeSafeMaskTrivia returns a copy of src in which every comment and
+// string, raw-string and char literal, delimiters included, is replaced by
+// spaces. Newlines and carriage returns are kept, so every offset and line
+// number in the copy matches src.
+func ceeSafeMaskTrivia(src []byte) []byte {
+	out := make([]byte, len(src))
+	copy(out, src)
+	for i := 0; i < len(src); i++ {
+		next, ok := ceeSafeSkipTrivia(src, i)
+		if !ok {
+			continue
+		}
+		for j := i; j < next; j++ {
+			if out[j] != '\n' && out[j] != '\r' {
+				out[j] = ' '
+			}
+		}
+		i = next - 1
+	}
+	return out
 }
 
 // ceeSafeSkipTrivia reports whether a comment or a string, raw-string or

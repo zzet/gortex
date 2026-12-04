@@ -298,6 +298,52 @@ fn free() {
 	assert.Nil(t, free.Meta)
 }
 
+// Declarations inside comments and literals are not symbols: a retired
+// function left in a block comment, or a code sample in a raw string, used
+// to come out as real nodes and edges.
+func TestCeeSafeExtractor_DeclarationsInTrivia(t *testing.T) {
+	src := `/*
+fn retired() {}
+struct Ghost {}
+impl Ghost for Point { fn haunt(this) {} }
+import old.module;
+*/
+// fn commented() {}
+struct Point {
+    x: f64;
+}
+
+const SAMPLE: string = """
+    import sample.lib;
+    struct Fake {}
+    impl Point {
+        fn fake(this) {}
+    }
+    fn example() {}
+    """;
+
+fn real() {
+    let s = "fn quoted() {}";
+}
+`
+	nodes, edges := ceeSafeNodes(t, src)
+	for _, id := range []string{
+		"geo.cee::retired", "geo.cee::Ghost", "geo.cee::Point.haunt", "geo.cee::haunt",
+		"geo.cee::commented", "geo.cee::Fake", "geo.cee::Point.fake", "geo.cee::fake",
+		"geo.cee::example", "geo.cee::quoted",
+	} {
+		assert.NotContains(t, nodes, id)
+	}
+	for _, e := range edges {
+		assert.NotEqual(t, graph.EdgeImports, e.Kind, "import edge to %s", e.To)
+		assert.NotEqual(t, graph.EdgeMemberOf, e.Kind, "member_of edge from %s", e.From)
+	}
+	assertCeeSafeNode(t, nodes, "geo.cee::Point", graph.KindType, "Point", 8, 10)
+	real := assertCeeSafeNode(t, nodes, "geo.cee::real", graph.KindFunction, "real", 21, 23)
+	assert.Nil(t, real.Meta)
+	assert.Len(t, nodes, 3, "file, Point and real only")
+}
+
 func BenchmarkCeeSafeExtractor_LargeFile(b *testing.B) {
 	var sb strings.Builder
 	for i := 0; i < 4000; i++ {
