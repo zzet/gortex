@@ -1,9 +1,9 @@
 package indexer
 
 import (
+	"maps"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -18,28 +18,25 @@ import (
 // change set they are the stack's, the same on every delta over it: they are
 // kept per stack, and only the change set's callees are read per delta.
 
-const editDeltaParamIndexEntries = 8
-
-var editDeltaParamIndexes struct {
-	sync.Mutex
-	keys  []string // most recent last
-	byKey map[string]map[string]map[int]string
-}
-
 // editDeltaParamIndex is one delta's reader of the stack's parameter index.
 type editDeltaParamIndex struct {
-	key     string
-	changed map[string]struct{} // graph paths of the change set
-	hits    int
-	misses  int
+	key        string
+	changed    map[string]struct{} // graph paths of the change set
+	allowEvict bool
+	hits       int
+	misses     int
 }
 
 func newEditDeltaParamIndex(key string, changedGraphPaths []string) *editDeltaParamIndex {
+	return newEditDeltaParamIndexWithEvict(key, changedGraphPaths, true)
+}
+
+func newEditDeltaParamIndexWithEvict(key string, changedGraphPaths []string, allowEvict bool) *editDeltaParamIndex {
 	changed := make(map[string]struct{}, len(changedGraphPaths))
 	for _, p := range changedGraphPaths {
 		changed[p] = struct{}{}
 	}
-	return &editDeltaParamIndex{key: key, changed: changed}
+	return &editDeltaParamIndex{key: key, changed: changed, allowEvict: allowEvict}
 }
 
 // newEditDeltaParamIndexOver is newEditDeltaParamIndex for a delta over dw:
@@ -54,30 +51,24 @@ func newEditDeltaParamIndexOver(dw *graph.DeltaWriter, key string, changedGraphP
 	return newEditDeltaParamIndex(key, changed)
 }
 
-// resetEditDeltaParamIndexes empties the cache (tests).
-func resetEditDeltaParamIndexes() {
-	editDeltaParamIndexes.Lock()
-	editDeltaParamIndexes.keys, editDeltaParamIndexes.byKey = nil, nil
-	editDeltaParamIndexes.Unlock()
-}
-
-func stackParamIndex(key string) map[string]map[int]string {
-	editDeltaParamIndexes.Lock()
-	defer editDeltaParamIndexes.Unlock()
-	if editDeltaParamIndexes.byKey == nil {
-		editDeltaParamIndexes.byKey = make(map[string]map[string]map[int]string)
+// cachedEditDeltaParamIndexSnapshot returns a race-free snapshot of the
+// parameter index cached under stackKey (tests).
+func cachedEditDeltaParamIndexSnapshot(stackKey string) map[string]map[int]string {
+	editDeltaStackReg.mu.Lock()
+	defer editDeltaStackReg.mu.Unlock()
+	entry := editDeltaStackReg.byKey[stackKey]
+	if entry == nil || len(entry.paramIndex) == 0 {
+		return nil
 	}
-	idx, ok := editDeltaParamIndexes.byKey[key]
-	if !ok {
-		idx = make(map[string]map[int]string)
-		editDeltaParamIndexes.byKey[key] = idx
-		editDeltaParamIndexes.keys = append(editDeltaParamIndexes.keys, key)
-		for len(editDeltaParamIndexes.keys) > editDeltaParamIndexEntries {
-			delete(editDeltaParamIndexes.byKey, editDeltaParamIndexes.keys[0])
-			editDeltaParamIndexes.keys = editDeltaParamIndexes.keys[1:]
+	snap := make(map[string]map[int]string, len(entry.paramIndex))
+	for id, pe := range entry.paramIndex {
+		if pe.table != nil {
+			snap[id] = maps.Clone(pe.table)
+		} else {
+			snap[id] = nil
 		}
 	}
-	return idx
+	return snap
 }
 
 // ownerPath is the graph path a node identity is declared at (its prefix
@@ -93,37 +84,108 @@ func ownerPath(id string) string {
 // callees declared outside the change set (read once per stack), and a read
 // through g for the rest.
 func (p *editDeltaParamIndex) index(g graph.Store, callees map[string]struct{}) map[string]map[int]string {
-	stack := stackParamIndex(p.key)
 	out := make(map[string]map[int]string, len(callees))
 	own := make(map[string]struct{})
 	missing := make(map[string]struct{})
-	editDeltaParamIndexes.Lock()
+
+	// Phase 1: read hits without capturing an internal map pointer or creating
+	// a shell entry.
+	var existedInPhase1 bool
+	editDeltaStackReg.mu.Lock()
+	limitEnabled := editDeltaBudget.Limit() > 0
+	var entry *editDeltaStackEntry
+	if limitEnabled {
+		entry = editDeltaStackReg.byKey[p.key]
+		if entry != nil {
+			existedInPhase1 = true
+			touchStackLRULocked(p.key)
+		}
+	}
 	for id := range callees {
 		if _, changed := p.changed[ownerPath(id)]; changed || ownerPath(id) == "" {
 			own[id] = struct{}{}
 			continue
 		}
-		if table, ok := stack[id]; ok {
-			p.hits++
-			if len(table) > 0 {
-				out[id] = table
+		if entry != nil && entry.paramIndex != nil {
+			if pe, ok := entry.paramIndex[id]; ok {
+				p.hits++
+				if len(pe.table) > 0 {
+					out[id] = pe.table
+				}
+				continue
 			}
-			continue
 		}
 		missing[id] = struct{}{}
 	}
-	editDeltaParamIndexes.Unlock()
+	editDeltaStackReg.mu.Unlock()
+
 	p.misses += len(missing)
 	if len(missing) > 0 {
+		// Phase 2: load unlocked and populate out directly.
 		loaded := paramPositionIndexByFile(g, missing)
-		editDeltaParamIndexes.Lock()
 		for id := range missing {
-			stack[id] = loaded[id]
 			if len(loaded[id]) > 0 {
 				out[id] = loaded[id]
 			}
 		}
-		editDeltaParamIndexes.Unlock()
+		limit := editDeltaBudget.Limit()
+		if limit > 0 && (p.allowEvict || existedInPhase1) {
+			missingIDs := make([]string, 0, len(missing))
+			for id := range missing {
+				missingIDs = append(missingIDs, id)
+			}
+			sort.Strings(missingIDs)
+			costs := make([]int64, len(missingIDs))
+			var admittableCost int64
+			for i, id := range missingIDs {
+				cost := estimateParamTableBytes(id, loaded[id])
+				costs[i] = cost
+				if cost <= limit {
+					admittableCost += cost
+				}
+			}
+			if admittableCost > 0 {
+				if p.allowEvict {
+					req := min(admittableCost, limit)
+					if req > 0 && !editDeltaBudget.HasHeadroom(req) && !editDeltaKeyInvalidated(p.key) {
+						evictEditDeltaForHeadroom(p.key, p.key, req, false)
+					}
+				}
+				// Phase 3: reserve strictly before lazy entry creation.
+				var detached []*graph.BaseProjectionCache
+				editDeltaStackReg.mu.Lock()
+				if editDeltaBudget.Limit() > 0 {
+					curEntry := editDeltaStackReg.byKey[p.key]
+					if (p.allowEvict || curEntry != nil) && !editDeltaKeyInvalidated(p.key) {
+						for i, id := range missingIDs {
+							if curEntry != nil && curEntry.paramIndex != nil {
+								if _, exists := curEntry.paramIndex[id]; exists {
+									continue
+								}
+							}
+							if !editDeltaBudget.TryReserve(costs[i]) {
+								continue
+							}
+							if curEntry == nil {
+								curEntry, detached = getOrCreateStackEntryLocked(p.key)
+							}
+							if curEntry.paramIndex == nil {
+								curEntry.paramIndex = make(map[string]paramIndexEntry)
+							}
+							curEntry.paramIndex[id] = paramIndexEntry{table: loaded[id], bytes: costs[i]}
+							curEntry.paramBytes += costs[i]
+						}
+						if curEntry != nil {
+							touchStackLRULocked(p.key)
+						}
+					}
+				}
+				editDeltaStackReg.mu.Unlock()
+				for _, b := range detached {
+					b.Detach()
+				}
+			}
+		}
 	}
 	for id, table := range paramPositionIndexByFile(g, own) {
 		out[id] = table

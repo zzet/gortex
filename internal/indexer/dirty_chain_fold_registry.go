@@ -52,6 +52,9 @@ func (c *CheckoutCoordinator) handOverFoldRegistry(ctx context.Context, commitGe
 // handOverFoldRegistryStack files the registry kept for the stack
 // commitStack·below·folded·above under commitStack·below·fold·above.
 func handOverFoldRegistryStack(store any, repoPrefix, workspaceID, projectID string, commitStack, below, folded []int64, fold int64, above []int64) bool {
+	if editDeltaBudget.Limit() <= 0 {
+		return false
+	}
 	stack := func(middle ...int64) commitLayerBase {
 		s := slices.Clone(commitStack)
 		s = append(s, below...)
@@ -71,12 +74,16 @@ func handOverFoldRegistryStack(store any, repoPrefix, workspaceID, projectID str
 	if !ok {
 		return false
 	}
-	storeEditDeltaContractRegistry(to, copyContracts(list))
+	keepBaseKey, _ := editDeltaBaseCacheKey(commitLayerBase{stack: commitStack}, store)
+	storeEditDeltaContractRegistryFor(to, keepBaseKey, copyContracts(list), true)
 	return true
 }
 
 // keptEditDeltaContractRegistry is the registry kept under key, if any.
 func keptEditDeltaContractRegistry(key string) ([]contracts.Contract, bool) {
+	if editDeltaBudget.Limit() <= 0 {
+		return nil, false
+	}
 	editDeltaContractCache.Lock()
 	defer editDeltaContractCache.Unlock()
 	for i := len(editDeltaContractCache.entries) - 1; i >= 0; i-- {
