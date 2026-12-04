@@ -132,7 +132,9 @@ smoke checks. It cannot substitute for a failed plan.
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
-Each job has a 35-minute internal test budget inside its 45-minute job limit.
+The default is a 35-minute internal test budget inside a 45-minute job limit.
+The two native macOS indexer shards get 55 minutes internally and 65 minutes
+overall to account for cold compiler setup.
 On Ubuntu and macOS, `rest-cli-bench` gives `cmd/gortex` and every package
 under `bench/` a budget separate from `rest`. Windows runs them in `rest`.
 macOS `indexer-race` has its own budget for watcher race tests. The full
