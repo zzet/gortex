@@ -562,6 +562,14 @@ func (r *walReclaimResult) pinnedWriterAllowed() bool {
 	return r.leaseOverride || r.bound
 }
 
+// A bound attempt keeps its ordinary reader waits even above the last-resort mark.
+func (r *walReclaimResult) lastResortPromotionMark(cfg walReclaimConfig) int64 {
+	if r.bound {
+		return 0
+	}
+	return walReclaimLastResortBytes(cfg)
+}
+
 // stampSuffix renders the attempt's stamp for the log line.
 func (r walReclaimResult) stampSuffix() string {
 	if r.started.IsZero() {
@@ -870,26 +878,24 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			// that outlasts that is the episode's miss.
 			deadline = started.Add(min(cfg.readerWait, walBoundMaxPark))
 		}
-		// The rounds end when the log reaches the last resort's mark: the
-		// attempt goes on to it at once (reclaimWALInLane).
-		wctx, stopWatch := s.watchWALMark(attempt.ctx, walPath, walReclaimLastResortBytes(cfg))
+		// The mark ends the rounds early only for an attempt that can promote.
+		// The writer step still classifies the current size after copying.
+		wctx, stopWatch := s.watchWALMark(attempt.ctx, walPath, res.lastResortPromotionMark(cfg))
 		defer stopWatch()
 		rounds := 0
 		for {
 			rounds++
-			// A paced pass runs on the attempt's own context: the urgency
-			// watch and the round deadline end the rounds between passes,
-			// never a pass in the middle (that would discard its copy).
-			passCtx := wctx
+			// A pausable pass keeps the attempt's context: the mark and round
+			// deadline end the rounds between passes, not a copy in progress.
+			var result walCheckpointResult
+			var perr error
 			if attempt.copy != nil && attempt.copy.pausable.Load() {
-				passCtx = attempt.ctx
+				result, perr = s.pacedPassive(attempt.ctx, ckptDB, attempt)
+			} else {
+				pctx, pcancel := context.WithDeadline(wctx, deadline)
+				result, perr = s.pacedPassive(pctx, ckptDB, attempt)
+				pcancel()
 			}
-			pctx, pcancel := context.WithDeadline(passCtx, deadline)
-			if passCtx == attempt.ctx {
-				pctx, pcancel = context.WithCancel(passCtx)
-			}
-			result, perr := s.pacedPassive(pctx, ckptDB, attempt)
-			pcancel()
 			if s.walAttemptHandsOverToPressure(attempt.ctx, cfg, walPath, &res, result, perr) {
 				res.outcome, res.reason = walReclaimSkipped, "pressure_mark"
 				res.bytesAfter = s.observedWALFileSize(walPath)
@@ -900,9 +906,6 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 				// the busy lane: hand over to the loop (below).
 				res.openGateWaited = time.Since(started)
 				break
-			}
-			if wctx.Err() != nil && attempt.ctx.Err() == nil && !errors.Is(perr, errWALCheckpointYieldedToCycle) {
-				res.lastResort = true // the log reached the last resort's mark
 			}
 			if wctx.Err() != nil || errors.Is(perr, errWALCheckpointYieldedToCycle) {
 				// Cancelled (an edit, shutdown, an urgent log) or an edit began:
@@ -945,7 +948,6 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 					reason = "cancelled"
 				case wctx.Err() != nil:
 					reason = "last_resort_mark"
-					res.lastResort = true
 				}
 				res.openGateReport = fmt.Sprintf("reason=%s older_readers=%d waited=%s rounds=%d backfilled=%d/%d",
 					reason, older, res.openGateWaited.Round(time.Millisecond), rounds, result.CheckpointedFrames, result.WALFrames)
@@ -2090,8 +2092,12 @@ var (
 
 func (s *Store) reclaimWALInLaneOpenGate(ctx context.Context, cfg walReclaimConfig, ckptDB *sql.DB, res *walReclaimResult) error {
 	deadline := time.Now().Add(walReclaimLaneReaderWait)
-	entry, entryOK := readWALReclaimFrontier(s.dbPath)
-	mark := walReclaimLastResortBytes(cfg)
+	mark := res.lastResortPromotionMark(cfg)
+	var entry walReclaimFrontier
+	var entryOK bool
+	if mark > 0 {
+		entry, entryOK = readWALReclaimFrontier(s.dbPath)
+	}
 	waitCtx, stopMarkWatch := s.watchWALMark(ctx, s.dbPath+"-wal", mark)
 	defer stopMarkWatch()
 	for round := 1; ; round++ {
@@ -2435,14 +2441,13 @@ func (s *Store) reclaimWALResetHoldOnce(ctx context.Context, cfg walReclaimConfi
 	return false, nil
 }
 
-// watchWALMark returns a context cancelled once the -wal file reaches
-// markBytes (polled every 50 ms), so the writer-free rounds hand over to the
-// last resort (walReclaimLastResortBytes) as soon as the log reaches it.
+// watchWALMark cancels the wait when the reclaim policy size reaches markBytes
+// (polled every 50 ms). A disabled mark leaves the parent's wait unchanged.
 func (s *Store) watchWALMark(parent context.Context, walPath string, markBytes int64) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(parent)
 	if markBytes <= 0 {
-		return ctx, cancel
+		return parent, func() {}
 	}
+	ctx, cancel := context.WithCancel(parent)
 	joined := make(chan struct{})
 	go func() {
 		defer close(joined)

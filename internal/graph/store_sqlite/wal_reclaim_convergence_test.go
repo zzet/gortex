@@ -689,6 +689,21 @@ func TestWALReclaimUnshrunkDeadTailUsesLiveBytesForPolicyMarks(t *testing.T) {
 	require.Less(t, live, walPressureMark(cfg))
 	require.Greater(t, int64(physical), mark)
 	path := s.dbPath + "-wal"
+	t.Run("torn_index", func(t *testing.T) {
+		// Copy the real header so the test never modifies SQLite's live -shm.
+		var index [96]byte
+		require.NoError(t, readWALIndexHeader(s.dbPath, index[:]))
+		probe := &Store{storeCore: &storeCore{dbPath: filepath.Join(t.TempDir(), "sample.sqlite")}}
+		probe.walShrinkPending.Store(true)
+		shm := probe.dbPath + "-shm"
+		require.NoError(t, os.WriteFile(shm, index[:], 0o600))
+		require.Equal(t, live, probe.walReclaimPolicyBytes(path))
+
+		index[48+8] ^= 1 // change counter differs in the second header
+		require.NoError(t, os.WriteFile(shm, index[:], 0o600))
+		require.Less(t, probe.walReclaimPolicyBytes(path), mark, "a torn live-size sample cannot qualify the dead tail")
+	})
+
 	res := s.reclaimWALOnce(cfg, ckpt, path)
 	require.Equal(t, walReclaimReset, res.outcome, res.reason)
 	require.False(t, res.pressure || res.hardCap || res.lastResort || res.pauseClosed)
