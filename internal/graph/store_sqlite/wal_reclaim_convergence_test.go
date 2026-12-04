@@ -482,13 +482,24 @@ func TestLastResortClosedGateDrainFallbackBreaksOverlappingReaderStarvation(t *t
 				return
 			}
 
+			var probeConn *sql.Conn
 			if mode == "drains_then_resets" {
+				// The pin and both churners can fill a three-slot interactive
+				// pool. Reserve the probe from the separate pool sharing the
+				// read gate so its deadline measures admission at that gate.
+				s.db.SetMaxOpenConns(3)
+				var err error
+				probeConn, err = s.backgroundDB.Conn(ctx)
+				require.NoError(t, err)
+				defer func() { _ = probeConn.Close() }()
 				readerCtx, stopReaders := context.WithCancel(ctx)
 				defer stopReaders()
 				for range 2 {
 					churn := f2Async(t, func() error { return f2ChurnReaders(readerCtx, s) })
 					t.Cleanup(func() { require.NoError(t, churn()) })
 				}
+				require.Eventually(t, func() bool { return s.readGate.activeCount() > 1 },
+					time.Second, time.Millisecond, "a churning reader must overlap the pin")
 			}
 			resetEntered := make(chan struct{})
 			resetRelease := make(chan struct{})
@@ -524,7 +535,7 @@ func TestLastResortClosedGateDrainFallbackBreaksOverlappingReaderStarvation(t *t
 				probeCtx, cancelProbe := context.WithTimeout(ctx, 25*time.Millisecond)
 				before := s.readGate.waits.Load()
 				var payload string
-				err := s.db.QueryRowContext(probeCtx, query).Scan(&payload)
+				err := probeConn.QueryRowContext(probeCtx, query).Scan(&payload)
 				cancelProbe()
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.Greater(t, s.readGate.waits.Load(), before)
