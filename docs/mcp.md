@@ -943,6 +943,13 @@ Read-only, URI-addressable, no args. Clients that speak resources can `resources
 | `gortex://audit` | `audit_agent_config` with discovery defaults |
 | `gortex://questions` | TODO / FIXME / XXX / HACK / QUESTION rollup grouped by tag and assignee |
 
+The hotspot resources, `get_architecture`, `get_repo_outline`, `gortex_wakeup`, and
+`analyze kind=hotspots` start graph analysis on demand. A cold response includes
+`status: analysis_pending`, a message, and `retry_after_seconds`. Composite
+reports also list the `pending_fields` so the graph size, languages, and other
+available sections can be used immediately. The report uses `null` for counts
+that have not been computed. The Markdown wakeup digest puts the retry hint first, including for short token budgets.
+
 ## MCP prompts (3)
 
 | Prompt | Description |
