@@ -123,6 +123,9 @@ func RegisterAll(reg *parser.Registry) {
 	reg.Register(NewVimExtractor())
 	reg.Register(NewEmacsLispExtractor())
 	reg.Register(NewRacketExtractor())
+	// CeeSafe (.cee) currently uses a lightweight declaration extractor; the
+	// language has no bundled tree-sitter grammar yet.
+	reg.Register(NewCeeSafeExtractor())
 
 	// Template engines
 	reg.Register(NewBladeExtractor())
