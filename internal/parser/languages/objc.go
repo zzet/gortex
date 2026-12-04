@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -673,12 +674,15 @@ var _ parser.Extractor = (*ObjCExtractor)(nil)
 // when every entry is a bare identifier that is not `id` or one of the class's
 // type parameters: generic arguments name object pointer types (`NSString *`),
 // `id`, nested generics or the class's own parameters.
+//
+// Comments are not part of the declaration: `@interface Client <Actual> //
+// <Other>` adopts Actual alone (objcBlankComments).
 func objcConformedProtocols(src []byte, from int) string {
 	end := from
 	for end < len(src) && src[end] != '\n' {
 		end++
 	}
-	line := src[from:end]
+	line := objcBlankComments(src[from:end])
 	i := 0
 	for i < len(line) && (line[i] == '_' || isASCIIAlnum(line[i])) {
 		i++
@@ -724,6 +728,34 @@ func objcConformedProtocols(src []byte, from int) string {
 		}
 	}
 	return strings.Join(protos, ",")
+}
+
+// objcBlankComments returns a copy of one declaration line with its comments
+// turned into spaces, so a `<...>` inside one is not read as a protocol list.
+// A line comment ends the line. A block comment is blanked up to its `*/`; one
+// left open continues past the line, so the rest of the line is dropped.
+func objcBlankComments(line []byte) []byte {
+	out := make([]byte, 0, len(line))
+	for i := 0; i < len(line); i++ {
+		if line[i] != '/' || i+1 >= len(line) {
+			out = append(out, line[i])
+			continue
+		}
+		switch line[i+1] {
+		case '/':
+			return out
+		case '*':
+			closeAt := bytes.Index(line[i+2:], []byte("*/"))
+			if closeAt < 0 {
+				return out
+			}
+			i += 2 + closeAt + 1
+			out = append(out, ' ')
+		default:
+			out = append(out, line[i])
+		}
+	}
+	return out
 }
 
 // objcAngleGroup reads the balanced `<...>` group starting at line[open] and

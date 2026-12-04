@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -161,12 +162,41 @@ func TestObjCExtractor_ProtocolListBesideGenerics(t *testing.T) {
 		{"@interface Widget : NSObject<Drawable>", "Drawable"},
 		{"@interface Widget () <Tappable>", "Tappable"},
 		{"@interface Widget (Cat) <Tappable>", "Tappable"},
+		{"@interface Client <Actual> // <Other>", "Actual"},
+		{"@interface Client : NSObject <Actual> /* <Other> */", "Actual"},
+		{"@interface Client : NSObject /* <Other> */ <Actual>", "Actual"},
+		{"@interface Client : NSObject <Actual> /* <Other> continues", "Actual"},
+		{"@interface Client : NSObject // <Other>", ""},
 	} {
 		src := []byte(c.decl + "\n@end\n")
 		name := objcInterfaceRe.FindSubmatchIndex(src)
 		require.NotNil(t, name, c.decl)
 		assert.Equal(t, c.want, objcConformedProtocols(src, name[2]), c.decl)
 	}
+}
+
+// TestObjCExtractor_ProtocolListIgnoresComments: a comment after the adopted
+// protocols is not part of the declaration. Reading the last angle-bracket
+// group on the line took the comment's `<Other>` for the protocol list, so the
+// class implemented Other and lost Actual, though both protocols exist.
+func TestObjCExtractor_ProtocolListIgnoresComments(t *testing.T) {
+	const objc = `@protocol Actual
+@end
+@protocol Other
+@end
+@interface Client <Actual> // <Other>
+@end
+`
+	res, err := NewObjCExtractor().Extract("Client.h", []byte(objc))
+	require.NoError(t, err)
+	var implemented []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements && e.From == "Client.h::Client" {
+			implemented = append(implemented, e.To)
+		}
+	}
+	require.Len(t, implemented, 1, "Client implements exactly one protocol: %v", implemented)
+	assert.True(t, strings.HasSuffix(implemented[0], "Actual"), "Client implements %s, not Actual", implemented[0])
 }
 
 // TestObjCExtractor_ProtocolConformanceAfterBlankLine: the interface regex's
