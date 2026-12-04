@@ -97,17 +97,17 @@ func (s *Server) CheckoutServesCWDChecked(ctx context.Context, cwd string) (bool
 	return ok, err
 }
 
-// automaticCheckoutNotReady reports whether the catalog registers cwd as an
-// automatic checkout that is not ready yet. The folder belongs to that family,
-// so the enclosing repository must not answer for it in the meantime.
-func (s *Server) automaticCheckoutNotReady(ctx context.Context, cwd string) bool {
+// automaticCheckoutRegistered reports whether the catalog registers cwd as an
+// automatic checkout. Callers ask only after the checkout failed to resolve:
+// it is not ready, or its family's primary is not registered yet. The folder
+// belongs to that family, so the enclosing repository must not answer for it
+// in the meantime.
+func (s *Server) automaticCheckoutRegistered(ctx context.Context, cwd string) bool {
 	if s == nil || s.multiIndexer == nil || s.materializer == nil || s.materializer.Catalog == nil {
 		return false
 	}
 	checkout, found, err := s.checkoutForRequestPath(ctx, cwd)
-	return err == nil && found &&
-		checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic &&
-		checkout.State != store_sqlite.CheckoutStateReady
+	return err == nil && found && checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic
 }
 
 // CheckoutAdmissionFailure preserves the dispatcher's existing error

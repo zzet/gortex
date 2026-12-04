@@ -12,6 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/reconcile"
 )
 
 // The scope half of the routed-view fixture. newViewStack registers a worktree
@@ -391,4 +392,40 @@ func TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureRecordsNoWorkspace(t
 	require.NoError(t, v.store.Close())
 
 	assert.Empty(t, v.srv.workspaceIDForCWD(v.worktreeRoot))
+}
+
+// TestAutomaticCheckoutScope_NestedWorktreeWaitsForItsPrimary covers a ready
+// nested checkout whose family primary is not registered yet, as while
+// repositories load after a restart. The session stays unresolved, its
+// instructions and records do not name the enclosing repository, tool calls are
+// refused as retryable, and the session binds the family once the primary is
+// registered.
+func TestAutomaticCheckoutScope_NestedWorktreeWaitsForItsPrimary(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	setPrimaryPrefix := func(prefix string) {
+		t.Helper()
+		require.NoError(t, v.store.Catalog().UpsertDedicatedGraph(context.Background(), store_sqlite.DedicatedGraph{
+			GraphID:         v.graphID,
+			OwnerCheckoutID: viewTestPrimary,
+			RepoPrefix:      prefix,
+			FamilyID:        viewTestFamily,
+			IsPrimaryBase:   true,
+			State:           reconcile.GraphStateReady,
+		}))
+	}
+	ctx := sessionCtx("s-nested-primary", v.worktreeRoot)
+
+	setPrimaryPrefix("not-registered-yet")
+	ws, _, bound := v.srv.sessionScope(ctx)
+	require.True(t, bound)
+	assert.Contains(t, ws, unresolvedWorkspacePrefix)
+	assert.Empty(t, v.srv.workspaceIDForCWD(v.worktreeRoot))
+	assert.NotContains(t, v.srv.stateAwareInstructions(v.worktreeRoot), "`other`")
+	res, err := v.callWithView(t, v.worktreeRoot, "get_symbol", nil, captureReader(v.srv, new(graph.Reader)))
+	require.NoError(t, err)
+	assertToolError(t, res, graphview.CodeViewBuilding)
+
+	setPrimaryPrefix("repo")
+	ws, _, _ = v.srv.sessionScope(ctx)
+	assert.Equal(t, "main-ws", ws)
 }

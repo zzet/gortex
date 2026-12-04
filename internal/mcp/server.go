@@ -1771,7 +1771,7 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 			if err != nil && !errors.As(err, &unowned) {
 				return CheckoutAdmissionInstructions(cwd, err, base)
 			}
-			if err == nil && !serves && s.automaticCheckoutNotReady(ctx, cwd) {
+			if err == nil && !serves && s.automaticCheckoutRegistered(ctx, cwd) {
 				return ServerInstructionsPendingAutomaticCheckout(cwd,
 					agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())...)
 			}
@@ -1960,7 +1960,7 @@ func (s *Server) boundScopeForCWD(cwd string) (workspaceID, projectID string, ok
 			return ws, proj, true
 		}
 		var unowned unownedNestedPathError
-		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutNotReady(ctx, cwd)) {
+		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutRegistered(ctx, cwd)) {
 			return "", "", false
 		}
 	}
@@ -2569,10 +2569,10 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 	if s.cwdNestedInEnclosingRepo(cwd) {
 		// Only a definite answer, a nested folder no known family owns, falls
 		// through like any other unregistered folder. A failed lookup or a
-		// registered checkout that is not ready yet must not widen to the
+		// registered checkout that cannot resolve yet must not widen to the
 		// enclosing repository's scope, and the next call resolves again.
 		var unowned unownedNestedPathError
-		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutNotReady(ctx, cwd)) {
+		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutRegistered(ctx, cwd)) {
 			ss.scopeResolved = false
 			ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
 			return ss.scopeWorkspaceID, ss.scopeProjectID, true
