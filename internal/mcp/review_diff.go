@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zeebo/blake3"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/astquery"
@@ -385,7 +387,60 @@ type reviewFileState struct {
 	// rulepackTruncated: a detector that scanned this file hit
 	// reviewDetectorMatchLimit, so its retained matches may omit some.
 	rulepackTruncated bool
-	editedNewSpans    []analysis.MatchSpan
+	// impactVersionUnknown: the graph's recorded content for this file is
+	// not the disk version the hunks were matched against (or could not be
+	// read), so its symbol coordinates were not used.
+	impactVersionUnknown bool
+	editedNewSpans       []analysis.MatchSpan
+}
+
+// reviewVersionedSpans is one Tier 2 file's edited spans plus the identity of
+// the disk bytes the hunks were matched against. The spans are joined to
+// graph symbols only when the graph records that same content.
+type reviewVersionedSpans struct {
+	fileIdx   int
+	graphPath string
+	hash      string // hex BLAKE3, the indexer's FileMetaRow.ContentHash form
+	size      int
+	spans     []analysis.MatchSpan
+}
+
+func newReviewVersionedSpans(fileIdx int, repoPrefix, relPath string, content []byte, spans []analysis.MatchSpan) reviewVersionedSpans {
+	sum := blake3.Sum256(content)
+	return reviewVersionedSpans{
+		fileIdx:   fileIdx,
+		graphPath: analysis.GraphKey(repoPrefix, relPath, analysis.RepoRelativePath),
+		hash:      hex.EncodeToString(sum[:]),
+		size:      len(content),
+		spans:     spans,
+	}
+}
+
+// readReviewIndexedVersions reads the graph's recorded content identity for
+// each file. Any failure, including a reader that cannot report file
+// metadata, returns ok=false so every file is treated as unverified.
+func readReviewIndexedVersions(ctx context.Context, reader graph.Reader, repoPrefix string, files []reviewVersionedSpans) (map[graph.ConstantFileKey]graph.FileMetaRow, bool) {
+	if len(files) == 0 {
+		return nil, true
+	}
+	checked, ok := reader.(graph.ConstantValueProjectionReader)
+	if !ok {
+		return nil, false
+	}
+	keys := make([]graph.ConstantFileKey, 0, len(files))
+	for _, v := range files {
+		keys = append(keys, graph.ConstantFileKey{RepoPrefix: repoPrefix, FilePath: v.graphPath})
+	}
+	proof, err := checked.ReadConstantValueProjectionContext(ctx, nil, keys)
+	if err != nil {
+		return nil, false
+	}
+	return proof.Files, true
+}
+
+func reviewIndexedVersionMatches(rows map[graph.ConstantFileKey]graph.FileMetaRow, repoPrefix string, v reviewVersionedSpans) bool {
+	row, ok := rows[graph.ConstantFileKey{RepoPrefix: repoPrefix, FilePath: v.graphPath}]
+	return ok && row.ContentHash != "" && row.ContentHash == v.hash && row.Size == v.size
 }
 
 type collectedBatchMatch struct {
@@ -925,7 +980,10 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			touchedPaths[cleanRepoRelPath(f.NewPath)] = true
 		}
 	}
-	verifiedPostDisk := make(map[string]bool)
+	// verifiedPostDisk maps a path whose disk bytes matched the post-image
+	// to the BLAKE3 of those bytes, so a later reread can prove it still
+	// sees the version the findings and line map were built from.
+	verifiedPostDisk := make(map[string][32]byte)
 
 	var changeView *review.ChangeView
 	sourcesBytes := 0
@@ -993,6 +1051,9 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	pass1 := newReviewBatchRunner(detectorNames, detLangs, "\x00t:", fileStates)
 
 	var matchSpans []analysis.MatchSpan
+	// Tier 2 spans wait for Step C, which joins them to graph symbols only
+	// if the graph records the disk version they were matched against.
+	var versionedSpans []reviewVersionedSpans
 	reportHunks, fileChanges := analysis.ReportHunksAndChanges(parsed)
 
 	// probeSide resolves language via 1-row PK lookup (falling back to ext) and
@@ -1251,13 +1312,17 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				applyTier2a := func() error {
 					fs.tier = tier2aPatchedDisk
 					fs.impactMatched = f.Kind != analysis.FileRenamed || (!f.UnsafeOldPath && !f.UnsafeNewPath)
+					var oldSpans []analysis.MatchSpan
 					for _, h := range f.Hunks {
 						for _, sp := range h.EditedOldSpans {
 							sp.FilePath = path2a
-							matchSpans = append(matchSpans, sp)
+							oldSpans = append(oldSpans, sp)
 						}
 						fs.editedNewSpans = append(fs.editedNewSpans, h.EditedNewSpans...)
 					}
+					// Pre-image coordinates: valid only against a graph
+					// that indexed this same pre-image.
+					versionedSpans = append(versionedSpans, newReviewVersionedSpans(i, opts.repoPrefix, path2a, disk2aBytes, oldSpans))
 					delete(verifiedPostDisk, cleanRepoRelPath(f.NewPath))
 					if opts.needChangeView {
 						setLineMap(f.NewPath, review.NewLineMap(f.Hunks))
@@ -1294,15 +1359,19 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				applyTier2b := func() error {
 					fs.tier = tier2bDiskPostImg
 					fs.impactMatched = f.Kind != analysis.FileRenamed || (!f.UnsafeOldPath && !f.UnsafeNewPath)
+					var newSpans []analysis.MatchSpan
 					for _, h := range f.Hunks {
-						matchSpans = append(matchSpans, h.EditedNewSpans...)
+						newSpans = append(newSpans, h.EditedNewSpans...)
 						// Same edited-span scope as Tier 2a, so the verdict does
 						// not depend on whether the patch is already on disk.
 						fs.editedNewSpans = append(fs.editedNewSpans, h.EditedNewSpans...)
 					}
+					// Post-image coordinates: valid only against a graph
+					// that indexed this same post-image.
+					versionedSpans = append(versionedSpans, newReviewVersionedSpans(i, opts.repoPrefix, path2b, disk2bBytes, newSpans))
 					clearSource(f.NewPath)
 					clearLineMap(f.NewPath)
-					verifiedPostDisk[cleanRepoRelPath(f.NewPath)] = true
+					verifiedPostDisk[cleanRepoRelPath(f.NewPath)] = blake3.Sum256(disk2bBytes)
 					if fs.rulepackEligible {
 						gk := analysis.GraphKey(opts.repoPrefix, f.NewPath, analysis.RepoRelativePath)
 						return pass1.add(ctx, astquery.Target{
@@ -1372,11 +1441,17 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			if !diskReadAllowed {
 				return nil, false
 			}
-			if touchedPaths[relPath] && !verifiedPostDisk[relPath] {
+			want, verified := verifiedPostDisk[relPath]
+			if touchedPaths[relPath] && !verified {
 				return nil, false
 			}
 			data, rerr := readRegularBoundedOneShot(absRoot, relPath, rootAuthority)
 			if rerr != nil {
+				return nil, false
+			}
+			if verified && blake3.Sum256(data) != want {
+				// Rewritten since Step A matched it: this is not the
+				// source the findings and line map describe.
 				return nil, false
 			}
 			return data, true
@@ -1508,11 +1583,51 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		err             error
 	)
 	if opts.needImpact {
+		// The graph is read for each Tier 2 file's recorded content before
+		// and after the symbol join. A file whose graph version is not the
+		// disk version its hunks matched, or that changes in between, gives
+		// no symbols and leaves impact partial.
+		versionUnknown := func(v reviewVersionedSpans) {
+			fileStates[v.fileIdx].impactMatched = false
+			fileStates[v.fileIdx].impactVersionUnknown = true
+		}
+		before, readOK := readReviewIndexedVersions(ctx, graphReader, opts.repoPrefix, versionedSpans)
+		var joined []reviewVersionedSpans
+		for _, v := range versionedSpans {
+			if readOK && reviewIndexedVersionMatches(before, opts.repoPrefix, v) {
+				matchSpans = append(matchSpans, v.spans...)
+				joined = append(joined, v)
+			} else {
+				versionUnknown(v)
+			}
+		}
 		diffResult, lookedUpIndexed, err = analysis.MapDiffSpansContext(ctx, graphReader, opts.repoPrefix, matchSpans, reportHunks, fileChanges)
 		if err != nil {
 			return nil, err
 		}
+		if len(joined) > 0 {
+			after, afterOK := readReviewIndexedVersions(ctx, graphReader, opts.repoPrefix, joined)
+			drop := make(map[string]bool)
+			for _, v := range joined {
+				if !afterOK || !reviewIndexedVersionMatches(after, opts.repoPrefix, v) {
+					versionUnknown(v)
+					drop[v.graphPath] = true
+				}
+			}
+			if len(drop) > 0 {
+				kept := diffResult.ChangedSymbols[:0]
+				for _, cs := range diffResult.ChangedSymbols {
+					if !drop[cs.FilePath] {
+						kept = append(kept, cs)
+					}
+				}
+				diffResult.ChangedSymbols = kept
+			}
+		}
 	} else {
+		for _, v := range versionedSpans {
+			matchSpans = append(matchSpans, v.spans...)
+		}
 		diffResult, _, err = analysis.MapDiffSpansContext(ctx, nil, opts.repoPrefix, matchSpans, reportHunks, fileChanges)
 		if err != nil {
 			return nil, err
@@ -1686,6 +1801,9 @@ func (s *Server) buildReviewChecks(
 	var (
 		impChecked int
 		impSkipped int
+		// impVersion counts skipped indexed files whose graph content is
+		// not the disk version the diff was matched against.
+		impVersion int
 	)
 	for _, fs := range fileStates {
 		f := fs.fd
@@ -1725,6 +1843,9 @@ func (s *Server) buildReviewChecks(
 				impChecked++
 			} else if indexed || isCodeExt(f.OldPath) || isCodeExt(f.NewPath) {
 				impSkipped++
+				if indexed && fs.impactVersionUnknown {
+					impVersion++
+				}
 			}
 		default: // FileModified with len(f.Hunks) > 0
 			indexed := isIndexed(f.NewPath, f.UnsafeNewPath)
@@ -1732,10 +1853,17 @@ func (s *Server) buildReviewChecks(
 				impChecked++
 			} else if indexed || isCodeExt(f.NewPath) {
 				impSkipped++
+				if indexed && fs.impactVersionUnknown {
+					impVersion++
+				}
 			}
 		}
 	}
 
+	versionNote := ""
+	if impVersion > 0 {
+		versionNote = fmt.Sprintf("; %d indexed at a different or unverified file version than the diff was matched against", impVersion)
+	}
 	var impStatus review.CheckStatus
 	switch {
 	case impChecked == 0 && impSkipped == 0:
@@ -1753,10 +1881,10 @@ func (s *Server) buildReviewChecks(
 			Status:       review.CheckPartial,
 			FilesChecked: impChecked,
 			FilesSkipped: impSkipped,
-			Reason:       fmt.Sprintf("%d of %d changed code file(s) not matched to indexed graph", impSkipped, impChecked+impSkipped),
+			Reason:       fmt.Sprintf("%d of %d changed code file(s) not matched to indexed graph", impSkipped, impChecked+impSkipped) + versionNote,
 		}
 	default:
-		reason := "changed code files not matched to indexed graph"
+		reason := "changed code files not matched to indexed graph" + versionNote
 		if !repoAllowed {
 			reason = "repository outside active workspace scope"
 		}

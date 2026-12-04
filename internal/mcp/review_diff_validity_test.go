@@ -247,6 +247,73 @@ func TestReviewDiff_DetectorTruncationReportsPartial(t *testing.T) {
 	}
 }
 
+// TestReviewDiff_ImpactRequiresIndexedFileVersion pins Tier 2 symbol
+// coordinates to the graph version they belong to: the hunks are matched
+// against disk, and the graph's symbols are used only when it indexed those
+// same bytes. A graph one version ahead or behind would shift Edited onto
+// other lines.
+func TestReviewDiff_ImpactRequiresIndexedFileVersion(t *testing.T) {
+	const rel = "pkg/svc.go"
+	base := "package pkg\n\nfunc Top() int {\n\treturn 1\n}\n\nfunc Edited() int {\n\treturn 2\n}\n"
+	post := "package pkg\n\nfunc Top() int {\n\treturn 1\n}\n\nfunc Inserted() int {\n\treturn 3\n}\n\nfunc Edited() int {\n\treturn 4\n}\n"
+	patch := gitDiffOf(t, rel, base, post)
+
+	cases := []struct {
+		name, indexed, onDisk string
+		matched               bool
+	}{
+		{"tier2a_graph_at_pre_image", base, base, true},
+		{"tier2b_graph_at_post_image", post, post, true},
+		{"tier2a_graph_ahead_of_disk", post, base, false},
+		{"tier2b_graph_behind_disk", base, post, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initReviewDiffGitRepo(t, map[string]string{rel: tc.indexed})
+			srv := indexedSiblingServer(t, dir)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(tc.onDisk), 0o644))
+
+			out := decodeReviewPackDiff(t, callReviewPack(t, srv, map[string]any{"diff": patch}))
+			require.NotNil(t, out.Checks)
+			if tc.matched {
+				require.Equal(t, review.CheckRan, out.Checks.Impact.Status)
+				require.NotEmpty(t, out.ChangedSymbols)
+				return
+			}
+			require.Equal(t, review.CheckSkipped, out.Checks.Impact.Status, "symbols from another file version are not this diff's impact")
+			require.Contains(t, out.Checks.Impact.Reason, "file version")
+			require.Empty(t, out.ChangedSymbols, "no symbol may be attributed through another version's coordinates")
+			require.Contains(t, out.Summary, "impact analysis skipped", "the summary must not present impact as complete")
+		})
+	}
+}
+
+// TestReviewDiff_ReadFileRefusesRewrittenPostImage checks that a reread of a
+// Tier 2b file returns only the bytes Step A verified against the hunks.
+func TestReviewDiff_ReadFileRefusesRewrittenPostImage(t *testing.T) {
+	const rel = "pkg/svc.go"
+	base := editedSpanFixture()
+	post := strings.Replace(base, "\t_ = y\n", "\t_ = y + 1\n", 1)
+	require.NotEqual(t, base, post)
+	dir := initReviewDiffGitRepo(t, map[string]string{rel: post})
+	srv := indexedSiblingServer(t, dir)
+
+	prep, err := srv.preparePastedDiffChangeset(t.Context(), reviewChangesetOpts{
+		repoRoot:       dir,
+		diffText:       gitDiffOf(t, rel, base, post),
+		diffProvided:   true,
+		needChangeView: true,
+	}, true, true)
+	require.NoError(t, err)
+	data, ok := prep.changeView.ReadFile(rel)
+	require.True(t, ok, "the verified post-image is readable")
+	require.Equal(t, post, string(data))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(post+"\nfunc Later() {}\n"), 0o644))
+	_, ok = prep.changeView.ReadFile(rel)
+	require.False(t, ok, "a rewrite after verification is not the source the findings describe")
+}
+
 // TestOpenReviewDiskConfine_BindsToTrustedRoot drives openReviewDiskConfine
 // with authorities that report what a racing caller could make resolution
 // observe, and checks the open refuses anything but the named directory

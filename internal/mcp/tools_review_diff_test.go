@@ -700,6 +700,12 @@ func TestReviewDiff_Tier2aStaleGroundingSymbolOnlyGraphAndStandalone(t *testing.
 				gSymOnly.AddNode(n)
 			}
 		}
+		// Keep the indexer's per-file content records: only the file nodes
+		// are missing, not the version Tier 2 coordinates are checked against.
+		metas, err := gTrack.FileMetasForRepo("symonly")
+		require.NoError(t, err)
+		require.NotEmpty(t, metas)
+		require.NoError(t, gSymOnly.SetFileMetas("symonly", metas))
 		require.Nil(t, gSymOnly.GetNode("symonly/pkg/a.go"), "symbol-only graph must lack KindFile nodes")
 		require.NotEmpty(t, gSymOnly.GetFileNodes("symonly/pkg/a.go"))
 		srvSym := NewServer(query.NewEngine(gSymOnly), gSymOnly, nil, nil, zap.NewNop(), nil, MultiRepoOptions{ConfigManager: cm, MultiIndexer: mi})
@@ -1394,6 +1400,15 @@ func (s *spyGraphReader) GetNode(id string) *graph.Node {
 func (s *spyGraphReader) GetFileNodes(filePath string) []*graph.Node {
 	s.record(filePath)
 	return s.Reader.GetFileNodes(filePath)
+}
+
+// ReadConstantValueProjectionContext forwards the file-version read review
+// uses to gate Tier 2 symbol coordinates, recording each file it asks about.
+func (s *spyGraphReader) ReadConstantValueProjectionContext(ctx context.Context, ids []string, files []graph.ConstantFileKey) (graph.ConstantValueProjection, error) {
+	for _, f := range files {
+		s.record(f.FilePath)
+	}
+	return s.Reader.(graph.ConstantValueProjectionReader).ReadConstantValueProjectionContext(ctx, ids, files)
 }
 
 func TestReviewDiff_ReviewPackPostReviewCritiqueAndGCX(t *testing.T) {
