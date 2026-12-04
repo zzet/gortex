@@ -92,10 +92,7 @@ func (d PrefixDiagnostics) Summary() string {
 	return b.String()
 }
 
-// PrefixDiagnosticsReader is the optional store capability that answers the
-// audit natively. The SQLite store implements it with two aggregate queries;
-// callers that probe and miss fall back to AuditNodePrefixes over a node
-// slice.
+// PrefixDiagnosticsReader lets a store audit ownership without loading every node into memory.
 type PrefixDiagnosticsReader interface {
 	PrefixDiagnostics(sampleLimit int) PrefixDiagnostics
 }
@@ -220,16 +217,14 @@ func (g *Graph) PrefixDiagnostics(sampleLimit int) PrefixDiagnostics {
 	return d
 }
 
-// ReadPrefixDiagnostics runs the audit against any store, preferring the
-// native capability and falling back to a full node pull only when the
-// backend cannot answer it directly. Returns ok=false when neither path is
-// available, so a caller can stay silent rather than report a false clean.
+// ReadPrefixDiagnostics returns ok when the native audit or its AllNodes fallback examined the full graph.
 func ReadPrefixDiagnostics(store any, sampleLimit int) (PrefixDiagnostics, bool) {
 	if store == nil {
 		return PrefixDiagnostics{}, false
 	}
 	if r, capable := store.(PrefixDiagnosticsReader); capable {
-		return r.PrefixDiagnostics(sampleLimit), true
+		d := r.PrefixDiagnostics(sampleLimit)
+		return d, !d.Truncated
 	}
 	if all, capable := store.(interface{ AllNodes() []*Node }); capable {
 		return AuditNodePrefixes(all.AllNodes(), sampleLimit), true

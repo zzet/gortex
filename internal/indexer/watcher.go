@@ -3241,6 +3241,7 @@ func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint
 		return nil, errWatcherIndexerMissing
 	}
 	mode := w.pointRelationsMode(path, generation, stamps)
+	mode.traceDerivedWAL = os.Getenv("GORTEX_TRACE_PATCH_WAL") == "1"
 	mode.pointPreparation = preparation
 	if observePublication {
 		mode.pointPublicationTarget = idx.prefixPath(idx.relKey(path))
@@ -3468,7 +3469,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
 				zap.Int("incident_edges", priorEdges),
-				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes)}),
+				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}),
 				zap.Inline(laps))
 		} else {
 			// Keep the ordinary native log path free of new timing snapshots,
@@ -3479,7 +3480,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
 				zap.Int("incident_edges", priorEdges),
-				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes)}))
+				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}))
 		}
 	}
 	if superseded {

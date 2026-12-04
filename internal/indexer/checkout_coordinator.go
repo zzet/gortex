@@ -3723,8 +3723,8 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// (checkout_import.go); the builder judges that by the change set
 			// it carries, so a delta over a parent that covers the dirty set
 			// stays one delta.
-			importLarge:    true,
-			continueImport: c.importInProgress(ctx, parent.Parent),
+			importLarge:             true,
+			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),
 		}

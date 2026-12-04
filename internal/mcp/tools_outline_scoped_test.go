@@ -370,6 +370,8 @@ func TestOutlineContractRuntimeNeverScansAndPreservesFilters(t *testing.T) {
 		{From: "a-main", To: "a-lib", Kind: graph.EdgeMatches},
 		{From: "a-main", To: "table", Kind: graph.EdgeProvides},
 	})
+	// Compare the two readers at the same analysis snapshot after the graph write.
+	s.RunAnalysis()
 	installContractCoreKindTestRuntime(t, s)
 	ctx := outlineBoundContext(s, "runtime", "ws", map[string]bool{"a": true})
 	reader := &outlineCountingReader{Store: store}

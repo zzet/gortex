@@ -1,7 +1,9 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -54,48 +56,53 @@ const (
 )
 
 func (s *Store) PrefixDiagnostics(sampleLimit int) graph.PrefixDiagnostics {
+	ctx, done := s.readGate.ownershipAuditContext(s.readContext())
+	defer done()
 	var d graph.PrefixDiagnostics
-	if err := s.db.QueryRow(prefixDiagnosticsCountQuery, s.viewGen).Scan(
+	err := s.db.QueryRowContext(ctx, prefixDiagnosticsCountQuery, s.viewGen).Scan(
 		&d.Scanned,
 		&d.OwnedCodeNodes,
 		&d.UnownedCodeNodes,
 		&d.MisprefixedNodes,
-	); err != nil {
+	)
+	if err != nil {
+		d = graph.PrefixDiagnostics{}
+	} else if sampleLimit > 0 && d.UnownedCodeNodes > 0 {
+		d.UnownedSamples, err = s.sampleNodeIDs(ctx, unownedCodeNodePredicate, sampleLimit)
+	}
+	if err == nil && sampleLimit > 0 && d.MisprefixedNodes > 0 {
+		d.MisprefixedSamples, err = s.sampleNodeIDs(ctx, misprefixedNodePredicate, sampleLimit)
+	}
+	if err != nil {
+		err = contextInterrupt(ctx, err)
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return graph.PrefixDiagnostics{Truncated: true}
+		}
 		panicOnFatal(err)
-		return graph.PrefixDiagnostics{}
-	}
-	if sampleLimit > 0 && d.UnownedCodeNodes > 0 {
-		d.UnownedSamples = s.sampleNodeIDs(unownedCodeNodePredicate, sampleLimit)
-	}
-	if sampleLimit > 0 && d.MisprefixedNodes > 0 {
-		d.MisprefixedSamples = s.sampleNodeIDs(misprefixedNodePredicate, sampleLimit)
 	}
 	return d
 }
 
-// sampleNodeIDs returns up to sampleLimit IDs matching predicate. A query
-// failure reports no samples rather than panicking on a non-fatal error: this
-// is a diagnostic, and a health probe that takes the daemon down would be
-// worse than one that stays quiet.
-func (s *Store) sampleNodeIDs(predicate string, sampleLimit int) []string {
-	rows, err := s.db.Query(`SELECT id FROM nodes WHERE `+predicate+` AND view_gen = ? LIMIT ?`, s.viewGen, sampleLimit)
+func (s *Store) sampleNodeIDs(ctx context.Context, predicate string, sampleLimit int) ([]string, error) {
+	// Materialize the bounded samples while the driver's QueryContext interrupt is armed.
+	rows, err := s.db.QueryContext(ctx, `WITH samples AS MATERIALIZED (
+		SELECT id FROM nodes WHERE `+predicate+` AND view_gen = ? LIMIT ?
+	) SELECT id FROM samples`, s.viewGen, sampleLimit)
 	if err != nil {
-		panicOnFatal(err)
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	return collectStringColumn(rows, sampleLimit)
 }
 
-func collectStringColumn(rows *sql.Rows, capHint int) []string {
+func collectStringColumn(rows *sql.Rows, capHint int) ([]string, error) {
 	out := make([]string, 0, capHint)
 	for rows.Next() {
 		var v string
 		if err := rows.Scan(&v); err != nil {
-			panicOnFatal(err)
-			return out
+			return nil, err
 		}
 		out = append(out, v)
 	}
-	return out
+	return out, rows.Err()
 }

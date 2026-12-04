@@ -357,11 +357,20 @@ func resolvePhpInclude(importingFile, rel string, fileIDs map[string]struct{}, f
 // (which we never want to silently silently fall through to an
 // arbitrary file).
 func joinRelativePath(dir, rel string) string {
-	var parts []string
+	var stack [16]string
+	parts := stack[:0]
 	if dir != "" {
-		parts = strings.Split(dir, "/")
+		for {
+			seg, rest, found := strings.Cut(dir, "/")
+			parts = append(parts, seg)
+			if !found {
+				break
+			}
+			dir = rest
+		}
 	}
-	for _, seg := range strings.Split(rel, "/") {
+	for {
+		seg, rest, found := strings.Cut(rel, "/")
 		switch seg {
 		case "", ".":
 			// noop
@@ -373,6 +382,10 @@ func joinRelativePath(dir, rel string) string {
 		default:
 			parts = append(parts, seg)
 		}
+		if !found {
+			break
+		}
+		rel = rest
 	}
 	return strings.Join(parts, "/")
 }

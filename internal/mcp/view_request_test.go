@@ -200,18 +200,38 @@ func buildViewStack(t *testing.T, includeOther, includeSibling bool) *viewStack 
 	})
 	srv.SetMaterializer(&graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: stack.leases})
 	stack.srv = srv
-	// A request whose cwd is not already a registered checkout shells out to
-	// git on a background observation goroutine with a five-second budget of
-	// its own. Registered last so LIFO cleanup drains it FIRST: the store below
-	// closes next and t.TempDir unlinks the tree it is reading last, and doing
-	// either under a live observation is the teardown order that turns a
-	// background git read into a cleanup failure.
+	// Cancel MCP workers and checkout observers before joining either group.
+	// LIFO cleanup joins both before closing SQLite and removing the temp tree.
 	t.Cleanup(func() {
-		if srv.lifecycle != nil {
-			_ = srv.lifecycle.Close()
-		}
+		srv.BeginBackgroundClose()
+		srv.lifecycle.Cancel()
+		srv.DrainBackground()
+		_ = srv.lifecycle.Close()
 	})
 	return stack
+}
+
+func TestViewStackCleanupJoinsBackgroundWork(t *testing.T) {
+	joined := make(chan struct{})
+	t.Run("view stack", func(child *testing.T) {
+		stack := newViewStack(child)
+		// Also clean up on failure if the fixture forgets to drain the owner.
+		t.Cleanup(stack.srv.DrainBackground)
+		ctx, done, admitted := stack.srv.admitBackground()
+		if !admitted {
+			child.Fatal("background work refused by live fixture")
+		}
+		go func() {
+			defer done()
+			<-ctx.Done()
+			close(joined)
+		}()
+	})
+	select {
+	case <-joined:
+	default:
+		t.Fatal("fixture teardown returned with background work still running")
+	}
 }
 
 // writeViewCommitGeneration renames edit.go's symbol and adds a file that

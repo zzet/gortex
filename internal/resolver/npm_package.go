@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -153,8 +154,7 @@ func (cr *CrossRepoResolver) trackedNpmImportWith(callerRepo, callerWS, importPa
 	}
 	if !seen {
 		for _, stem := range packages[dir].Entries {
-			if file := probeJSTSFile(getNode, stem); file != "" {
-				node = getNode(file)
+			if node = probeJSTSFile(getNode, stem); node != nil {
 				break
 			}
 		}
@@ -307,6 +307,9 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			for _, u := range projections {
 				u.projected.To, u.projected.CrossRepo = u.to, u.crossRepo
 			}
+			if scoped {
+				restubbed = append(restubbed, changed...)
+			}
 			if stats != nil {
 				stats.Resolved += pageStats.Resolved
 				stats.CrossRepoEdges += pageStats.CrossRepoEdges
@@ -317,9 +320,6 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 					stats.ByRepo[repo] += n
 				}
 			}
-			if scoped {
-				restubbed = append(restubbed, changed...)
-			}
 		}
 	}
 	// Re-check cross-repo local require() calls (in both JS and TS, where TS
@@ -329,7 +329,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 	if scoped {
 		stale, err := cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)
 		if err != nil {
-			if stats != nil {
+			if stats != nil && errors.Is(err, ErrReindexWriteRefused) {
 				stats.WriteRefused = true
 			}
 			return restubbed, err
@@ -339,12 +339,12 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			restubbed = append(restubbed, stale...)
 		}
 	} else {
-		changed, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
-		if changed {
+		m, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
+		if m {
 			mutated = true
 		}
 		if err != nil {
-			if stats != nil {
+			if stats != nil && errors.Is(err, ErrReindexWriteRefused) {
 				stats.WriteRefused = true
 			}
 			return restubbed, err
@@ -532,7 +532,10 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 		targetRepos, done = cr.npmRequireRecheck()
 	}
 	if targetRepos != nil && len(targetRepos) == 0 {
-		if done != nil && ctx.Err() == nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if done != nil {
 			done()
 		}
 		return false, nil
@@ -563,8 +566,8 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 	var sites []graph.EdgeSite
 	siteSeen := make(map[graph.EdgeSite]struct{})
 	for e := range lightSeq {
-		if ctx.Err() != nil {
-			return false, nil
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		if e == nil || (e.Origin != graph.OriginASTResolved && e.Origin != graph.OriginLSPResolved) {
 			continue
@@ -588,6 +591,12 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 	}
 	if lightErr != nil {
 		if err := lightErr(); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return false, ctxErr
+				}
+				return false, err
+			}
 			if cr.logger != nil {
 				cr.logger.Debug("cross-repo resolve: require re-check aborted", zap.Error(err))
 			}
@@ -598,8 +607,8 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 	seen := make(map[graph.EdgeIdentity]struct{})
 	mutated := false
 	for start := 0; start < len(sites); start += resolvePendingPageRows {
-		if ctx.Err() != nil {
-			return mutated, nil
+		if err := ctx.Err(); err != nil {
+			return mutated, err
 		}
 		page := sites[start:min(start+resolvePendingPageRows, len(sites))]
 		var full graph.EdgeCandidateSet
@@ -607,6 +616,12 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 			var err error
 			full, err = checkedCandidates.GetEdgeCandidatesErr(ctx, nil, page)
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return mutated, ctxErr
+					}
+					return mutated, err
+				}
 				if cr.logger != nil {
 					cr.logger.Debug("cross-repo resolve: require re-check aborted", zap.Error(err))
 				}
@@ -653,7 +668,10 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsAll(ctx context.Co
 			return mutated, err
 		}
 	}
-	if done != nil && ctx.Err() == nil {
+	if err := ctx.Err(); err != nil {
+		return mutated, err
+	}
+	if done != nil {
 		done()
 	}
 	return mutated, nil
@@ -760,8 +778,8 @@ func (cr *CrossRepoResolver) warmTrackedNpmImportPage(page []*graph.Edge, full g
 	for _, ms := range stubModSyms {
 		for _, pkg := range modPackages[ms.mod] {
 			for _, stem := range pkg.Entries {
-				if f := probeJSTSFile(memoLookupOnly, stem); f != "" {
-					addWarm2(f + "::" + ms.sym)
+				if f := probeJSTSFile(memoLookupOnly, stem); f != nil {
+					addWarm2(f.ID + "::" + ms.sym)
 					break
 				}
 			}
@@ -938,18 +956,18 @@ func (cr *CrossRepoResolver) warmTrackedNpmRequirePage(page []graph.EdgeSite, fu
 
 		pair := expandedIndirect[fileSpecKey{file: call.FilePath, spec: reqSpec}]
 		var pickedFiles []string
-		if f := probeJSTSFile(memoLookupOnly, pair.stem); f != "" {
-			pickedFiles = append(pickedFiles, f)
-		} else if f := probeJSTSFile(memoLookupOnly, pair.rewrittenStem); f != "" {
-			pickedFiles = append(pickedFiles, f)
+		if f := probeJSTSFile(memoLookupOnly, pair.stem); f != nil {
+			pickedFiles = append(pickedFiles, f.ID)
+		} else if f := probeJSTSFile(memoLookupOnly, pair.rewrittenStem); f != nil {
+			pickedFiles = append(pickedFiles, f.ID)
 		} else {
 			isBareReq := isJSTSBareSpecifier(call.FilePath, reqSpec)
 			if isBareReq {
 				reqMod, _ := splitImportSpecSymbol(reqSpec)
 				for _, pkg := range modPackages[reqMod] {
 					for _, entryStem := range pkg.Entries {
-						if f := probeJSTSFile(memoLookupOnly, entryStem); f != "" {
-							pickedFiles = append(pickedFiles, f)
+						if f := probeJSTSFile(memoLookupOnly, entryStem); f != nil {
+							pickedFiles = append(pickedFiles, f.ID)
 							break
 						}
 					}
@@ -971,10 +989,10 @@ func (cr *CrossRepoResolver) warmTrackedNpmRequirePage(page []graph.EdgeSite, fu
 			markedMod, _ := splitImportSpecSymbol(marked)
 			for _, pkg := range modPackages[markedMod] {
 				for _, entryStem := range pkg.Entries {
-					if mf := probeJSTSFile(memoLookupOnly, entryStem); mf != "" {
-						addOutEdgeID(mf)
-						if lookupName != "" && (mf != targetFile || mf+"::"+lookupName != call.To) {
-							addSymID(mf + "::" + lookupName)
+					if mf := probeJSTSFile(memoLookupOnly, entryStem); mf != nil {
+						addOutEdgeID(mf.ID)
+						if lookupName != "" && (mf.ID != targetFile || mf.ID+"::"+lookupName != call.To) {
+							addSymID(mf.ID + "::" + lookupName)
 						}
 						break
 					}
@@ -999,17 +1017,17 @@ func (cr *CrossRepoResolver) warmTrackedNpmRequirePage(page []graph.EdgeSite, fu
 		for _, pkg := range modPackages[specMod] {
 			for _, entryStem := range pkg.Entries {
 				pf := probeJSTSFile(memoLookupOnly, entryStem)
-				if pf == "" {
+				if pf == nil {
 					continue
 				}
-				symID := pf + "::" + lookupName
-				if pf != targetFile || symID != call.To {
+				symID := pf.ID + "::" + lookupName
+				if pf.ID != targetFile || symID != call.To {
 					addSymID(symID)
-					addOutEdgeID(pf)
+					addOutEdgeID(pf.ID)
 					addOutEdgeID(targetFile)
 				} else {
 					n := memo.nodes[call.To]
-					if n == nil || n.Meta["js_named_export"] != true || n.Meta["js_cjs_reexport_binding"] == true || graph.IsReExportNode(n) {
+					if n == nil || !isJSNamedExportNode(memoLookupOnly, targetFile, lookupName, n) || n.Meta["js_cjs_reexport_binding"] == true || graph.IsReExportNode(n) {
 						addOutEdgeID(targetFile)
 					}
 					if graph.IsReExportNode(n) {
@@ -1082,7 +1100,7 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 			ids = append(ids, change.OldTo)
 		}
 		_, name, _ := strings.Cut(change.OldTo, "::")
-		if alias, _ := change.Edge.Meta["import_alias"].(string); alias != "" {
+		if alias := importBindingAlias(change.Edge); alias != "" {
 			name = alias
 		}
 		callers[change.OldTo][change.Edge.From] = name
@@ -1192,6 +1210,9 @@ func (cr *CrossRepoResolver) applyNpmRestubChunks(batch []graph.EdgeReindex, obs
 	for start := 0; start < len(batch); start += npmRestubChunkSize {
 		end := min(start+npmRestubChunkSize, len(batch))
 		if !cr.applyReindexEdges(batch[start:end]) {
+			if start > 0 {
+				cr.clearRequireCache()
+			}
 			return start, fmt.Errorf("%w: %d %s restub(s)", ErrReindexWriteRefused, len(batch)-start, what)
 		}
 		graph.RemoveEdgesExact(cr.graph, obsolete[start:end])
