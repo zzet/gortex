@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -275,6 +276,148 @@ func TestProviderRecheckedContextFileTakesNoBindingFromBelow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// builderBarrelRun indexes tree as the base, optionally has a provider confirm
+// use's call to a.ts::run there, then builds a commit layer in which index.ts
+// reads newIndex, and returns the composed view and the report.
+func builderBarrelRun(t *testing.T, tree map[string]string, newIndex string, confirm bool) (graph.Reader, BuildReport) {
+	t.Helper()
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "barrel")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, tree)
+	builderGit(t, repo, "add", "-A")
+	builderGit(t, repo, "commit", "-m", "base")
+	baseTree := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
+	store := builderOpenStore(t, "barrel")
+	builderIndex(t, store, repo)
+
+	use := builderRepoPrefix + "/caller.ts::use"
+	if confirm {
+		persister, ok := graph.Store(store).(graph.EdgeMetaBatchPersister)
+		if !ok {
+			t.Fatal("the store cannot persist a confirmed edge")
+		}
+		var confirmed []*graph.Edge
+		for _, e := range store.GetOutEdges(use) {
+			if e.Kind == graph.EdgeCalls && e.To == builderRepoPrefix+"/a.ts::run" {
+				c := *e
+				semantic.ConfirmEdge(&c, "scip-test")
+				confirmed = append(confirmed, &c)
+			}
+		}
+		if len(confirmed) != 1 {
+			t.Fatalf("the base has no call from use to a.ts::run (%v); the fixture proves nothing", builderCallTargets(store, use))
+		}
+		persister.PersistEdgeAttributesBatch(confirmed)
+	} else if _, ok := builderCallTargets(store, use)[builderRepoPrefix+"/a.ts::run"]; !ok {
+		t.Fatalf("the base has no call from use to a.ts::run (%v); the fixture proves nothing", builderCallTargets(store, use))
+	}
+
+	changed := make(map[string]string, len(tree))
+	for path, body := range tree {
+		changed[path] = body
+	}
+	changed["index.ts"] = newIndex
+	builderWriteTree(t, repo, changed)
+	builderGit(t, repo, "add", "-A")
+	builderGit(t, repo, "commit", "-m", "target")
+	target := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
+	id, report, err := builderNewBuilder(store).BuildCommitLayer(context.Background(), CommitLayerRequest{
+		Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "barrel", CheckoutID: "barrel-checkout"},
+		Base:     store, RepoDir: repo, RootPath: repo, BaseTreeOID: baseTree, TargetTreeOID: target,
+		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	if err != nil {
+		t.Fatalf("BuildCommitLayer: %v", err)
+	}
+	if _, rechecked := providerRederivedLanguages(&report)["typescript"]; rechecked {
+		t.Fatal("a provider re-checked TypeScript; the fixture proves nothing")
+	}
+	return builderComposed(t, store, id), report
+}
+
+// builderBarrelTree is a barrel index.ts re-exporting run from a.ts, beside
+// b.ts declaring another run, and caller.ts calling run through the barrel.
+func builderBarrelTree(index string) map[string]string {
+	return map[string]string{
+		"a.ts":      "export function run(): number {\n  return 1;\n}\n",
+		"b.ts":      "export function run(): number {\n  return 2;\n}\n",
+		"index.ts":  index,
+		"caller.ts": "import { run } from './index';\n\nexport function use(): number {\n  return run();\n}\n",
+	}
+}
+
+// TestBarrelRetargetRederivesItsImporters: a barrel that re-exports run from
+// another module keeps the name when it moves the re-export, so nothing it
+// declares changed shape and its importers were not re-derived. caller.ts
+// kept its binding to a.ts::run from the layer below, with no provider
+// involved. Where a name comes from is now part of its shape, and an edit to
+// a file with a wildcard re-export re-derives its importers.
+func TestBarrelRetargetRederivesItsImporters(t *testing.T) {
+	for _, tc := range []struct{ name, before, after string }{
+		{"named", "export { run } from './a';\n", "export { run } from './b';\n"},
+		{"aliased", "export { run as run } from './a';\n", "export { run as run } from './b';\n"},
+		{"wildcard", "export * from './a';\n", "export * from './b';\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			composed, report := builderBarrelRun(t, builderBarrelTree(tc.before), tc.after, false)
+			if !slices.Contains(report.ClosureDependentPaths, "caller.ts") {
+				t.Errorf("caller.ts is not re-derived after the barrel moved run (dependents %v, closure %v)",
+					report.ClosureDependentPaths, report.ClosurePaths)
+			}
+			got := builderCallTargets(composed, builderRepoPrefix+"/caller.ts::use")
+			if _, ok := got[builderRepoPrefix+"/a.ts::run"]; ok {
+				t.Errorf("use still calls a.ts::run after the barrel moved run to b.ts: %v", got)
+			}
+			if _, ok := got[builderRepoPrefix+"/b.ts::run"]; !ok {
+				t.Errorf("use does not call b.ts::run after the barrel moved run to b.ts: %v", got)
+			}
+		})
+	}
+}
+
+// TestReExportSourceIsPartOfTheShape: the shape of a re-exported name records
+// where it comes from, resolved or not, so moving the re-export is a shape
+// change for the sparse closure and for the incremental affected-by pass
+// alike.
+func TestReExportSourceIsPartOfTheShape(t *testing.T) {
+	shape := func(source, to string) string {
+		node := &graph.Node{ID: "repo/index.ts::run", Kind: graph.KindVariable, Name: "run",
+			Meta: map[string]any{"reexport": true, "reexport_source": source}}
+		edge := &graph.Edge{From: node.ID, To: to, Kind: graph.EdgeReExports, Meta: map[string]any{"reexport_original": "run"}}
+		return symbolShapeFromAdjacency(node, symbolShapeAdjacency{outEdges: map[string][]*graph.Edge{node.ID: {edge}}})
+	}
+	if shape("./a", "unresolved::import::./a::run") != shape("./a", "repo/a.ts::run") {
+		t.Error("resolving the re-export changed its shape")
+	}
+	if shape("./a", "repo/a.ts::run") == shape("./b", "repo/b.ts::run") {
+		t.Error("moving the re-export to another module left its shape unchanged")
+	}
+}
+
+// TestBarrelEditThatMovesNoBindingLeavesItsImportersAlone: an edit to a
+// barrel of named re-exports that moves none of them does not re-derive its
+// importers. (A barrel with a wildcard re-export always does; see
+// builderWildcardReExportsMoved.)
+func TestBarrelEditThatMovesNoBindingLeavesItsImportersAlone(t *testing.T) {
+	exports := "export { run } from './a';\n"
+	local := "\nfunction local(): number {\n  return %s;\n}\n"
+	_, report := builderBarrelRun(t, builderBarrelTree(exports+fmt.Sprintf(local, "1")), exports+fmt.Sprintf(local, "2"), false)
+	if slices.Contains(report.ClosureDependentPaths, "caller.ts") {
+		t.Errorf("caller.ts is re-derived although the barrel moved no binding (dependents %v)", report.ClosureDependentPaths)
+	}
+}
+// builderCallTargets maps each target from's calls reach to the call's origin.
+func builderCallTargets(reader graph.Reader, from string) map[string]string {
+	out := map[string]string{}
+	for _, e := range reader.GetOutEdges(from) {
+		if e.Kind == graph.EdgeCalls {
+			out[e.To] = e.Origin
+		}
+	}
+	return out
 }
 
 // builderUseRunCalls maps the receiver type of each Run method Use calls to
