@@ -265,3 +265,17 @@ func TestAutomaticCheckoutScope_NestedWorktreeResolvesRelativeIDs(t *testing.T) 
 	assert.Equal(t, "repo", prefix)
 	assert.Equal(t, v.repoRoot, root)
 }
+
+// TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureStaysUnresolved covers
+// a catalog failure that is not retryable, here a closed store. It is not a
+// definite answer about the checkout, so the session must not take the
+// enclosing repository's workspace.
+func TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureStaysUnresolved(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	require.NoError(t, v.store.Close())
+
+	ws, _, bound := v.srv.sessionScope(sessionCtx("s-nested-closed", v.worktreeRoot))
+	require.True(t, bound)
+	assert.NotEqual(t, "other-ws", ws, "a catalog failure must not widen to the enclosing repository")
+	assert.NotEqual(t, "main-ws", ws, "a catalog failure cannot have bound the family")
+}

@@ -2534,11 +2534,12 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 		return ss.scopeWorkspaceID, ss.scopeProjectID, true
 	}
 	if err != nil {
-		// A busy or interrupted catalog read says nothing about the checkout, so
-		// it must not fall through to the enclosing repository's wider scope; the
-		// next call resolves again. A definite answer, such as a nested clone no
-		// family registers, falls through like any other unregistered folder.
-		if _, retryable := CheckoutAdmissionFailure(err); retryable || errors.Is(err, context.Canceled) {
+		// Only a definite answer, a nested folder no known family owns, falls
+		// through like any other unregistered folder. Every other failure says
+		// nothing about the checkout, so it must not widen to the enclosing
+		// repository's scope, and the next call resolves again.
+		var unowned unownedNestedPathError
+		if !errors.As(err, &unowned) {
 			ss.scopeResolved = false
 			ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
 			return ss.scopeWorkspaceID, ss.scopeProjectID, true
