@@ -202,9 +202,15 @@ type RepositoryRosterLease struct {
 	mu       sync.Mutex
 	lease    *RepositoryReadLease
 	released bool
+	recovery *RepositoryDrain
 }
 
 func (m *LeaseManager) AcquireRepositoryRoster() (*RepositoryRosterLease, error) {
+	return m.AcquireRepositoryRosterForOwner(nil)
+}
+
+// AcquireRepositoryRosterForOwner includes the exact private rebuild owner in the cohort.
+func (m *LeaseManager) AcquireRepositoryRosterForOwner(recovery *RepositoryDrain) (*RepositoryRosterLease, error) {
 	if m == nil {
 		return nil, ErrRepositoryOwnerInvalid
 	}
@@ -214,9 +220,12 @@ func (m *LeaseManager) AcquireRepositoryRoster() (*RepositoryRosterLease, error)
 	if r.stopped {
 		return nil, ErrRepositoryAdmissionsStopped
 	}
+	if recovery != nil && !recovery.privateFor(m) {
+		return nil, ErrRepositoryAdmissionClosed
+	}
 	states := make([]*repositoryOwnerState, 0, len(r.byPrefix))
 	for _, state := range r.byPrefix {
-		if state.closing {
+		if state.closing && (recovery == nil || state.drain != recovery) {
 			return nil, ErrRepositoryAdmissionClosed
 		}
 		if state.rawProvisional {
@@ -233,7 +242,7 @@ func (m *LeaseManager) AcquireRepositoryRoster() (*RepositoryRosterLease, error)
 		}
 		return 0
 	})
-	return &RepositoryRosterLease{lease: r.acquireLocked(m, states, false)}, nil
+	return &RepositoryRosterLease{lease: r.acquireLocked(m, states, false), recovery: recovery}, nil
 }
 
 func (l *RepositoryRosterLease) DedicatedOwners() []RepositoryOwner {
@@ -278,7 +287,7 @@ func (l *RepositoryRosterLease) ValidateCurrent() error {
 		if r.byPrefix[state.prefix()] != state || state.finalized {
 			return ErrRepositoryOwnerConflict
 		}
-		if state.closing {
+		if state.closing && (l.recovery == nil || state.drain != l.recovery) {
 			return ErrRepositoryAdmissionClosed
 		}
 		if state.rawProvisional {

@@ -942,7 +942,7 @@ func (s dependencyCohortSource) describe(ctx context.Context) (DependencyRevisio
 	if s.Counters != nil {
 		s.Counters.RosterAcquisitions.Add(1)
 	}
-	lease, err := s.Leases.AcquireRepositoryRoster()
+	lease, err := s.Leases.AcquireRepositoryRosterForOwner(bareOwnerRecoveryDrain(ctx, s.Target.RepoPrefix))
 	if err != nil {
 		return DependencyRevisionInputs{}, fmt.Errorf("%w: acquire the repository roster: %w",
 			ErrDependencyRevisionIncomplete, err)

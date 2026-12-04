@@ -813,7 +813,7 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 		out.Err = err
 		return out
 	}
-	if !consumers {
+	if !consumers && !bareOwnerRecovery(ctx, repoPrefix) {
 		out.Skipped = "no dependent checkout"
 		return out
 	}

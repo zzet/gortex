@@ -1,0 +1,190 @@
+package indexer
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/testutil/bareowner"
+)
+
+type legacyBareFixture struct {
+	*lifecycleFixture
+	bare, common, target, graphID string
+	oldGeneration                 int64
+}
+
+func newLegacyBareFixture(t *testing.T, nested bool) legacyBareFixture {
+	t.Helper()
+	f := newLifecycleFixture(t)
+	t.Cleanup(f.close)
+	git := familyTestGit(t)
+	root := familyTestRepo(t, git, filepath.Join(f.dir, "source"), map[string]string{"main.go": "package core\nfunc Native() {}\nfunc Caller() { Native() }\n", "excluded.go": "package core\nfunc Excluded() {}\n"})
+	bare := filepath.Join(f.dir, "hub")
+	common := bare
+	if nested {
+		common = filepath.Join(bare, ".git")
+	}
+	git("", "clone", "-q", "--bare", root, common)
+	target := filepath.Join(f.dir, "target")
+	git(common, "worktree", "add", "-q", target, "main")
+	bare, common, target = pathkey.CanonicalExistingRoot(bare), pathkey.CanonicalExistingRoot(common), pathkey.CanonicalExistingRoot(target)
+	writeFile(t, filepath.Join(target, "dirty.go"), "package core\nfunc Dirty() { Native() }\n")
+	require.NoError(t, f.cm.Global().AddRepo(config.RepoEntry{Path: bare, Name: "src", Exclude: []string{"excluded.go"}}))
+	require.NoError(t, f.cm.Global().Save())
+	family := FamilyIDFor(common)
+	id := GraphIDFor("src")
+	generation := bareowner.SeedPublished(t, f.store, bare, common, family, id, "src")
+	f.store.AddNode(&graph.Node{ID: "src:legacy", RepoPrefix: "src", Kind: graph.KindFile, FilePath: "src/legacy.go"})
+	installStartupPublisherRuntime(t, f)
+	return legacyBareFixture{f, bare, common, target, id, generation}
+}
+
+func TestBareOwnerSeedAndLoadedReloadRebuildBothViews(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		nested, loaded bool
+	}{{"seed", true, false}, {"reload already loaded target", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyBareFixture(t, tc.nested)
+			ctx := t.Context()
+			if tc.loaded {
+				mapped, ok, err := f.mi.mapBareRootEntry(ctx, config.RepoEntry{Path: f.bare, Name: "src"})
+				require.NoError(t, err)
+				require.True(t, ok)
+				_, err = f.mi.TrackRepoCtx(ctx, mapped)
+				require.NoError(t, err)
+				// A loaded target left behind by the failed seed is still serving the former corpus.
+				f.store.AddNode(&graph.Node{ID: "src:legacy", RepoPrefix: "src", Kind: graph.KindFile, FilePath: "src/legacy.go"})
+				_, err = f.lc.ApplyReload(ctx)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, f.lc.Seed(ctx))
+			}
+			m, found, err := f.catalog.BareOwnerTransition(ctx, f.graphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, store_sqlite.BareOwnerComplete, m.Phase)
+			require.NotEmpty(t, m.MutableReceipt)
+			require.Greater(t, m.NewGenerationID, f.oldGeneration)
+			g, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.True(t, g.IsPrimaryBase)
+			require.Equal(t, m.Target.CheckoutID, g.OwnerCheckoutID)
+			require.Equal(t, m.NewGenerationID, g.ActiveGenerationID)
+			require.Nil(t, f.store.GetNode("src:legacy"))
+			require.NotEmpty(t, f.store.GetFileNodes("src/dirty.go"))
+			require.NotEmpty(t, f.store.GetFileNodes("src/main.go"))
+			require.Empty(t, f.store.GetFileNodes("src/excluded.go"))
+			gen, found, err := f.catalog.GetViewGeneration(ctx, m.NewGenerationID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Zero(t, gen.BaseGenerationID)
+			snap, err := gitstate.SampleDirty(ctx, f.target)
+			require.NoError(t, err)
+			require.Equal(t, snap.HeadTree, gen.TreeOID)
+			checkCall := func(reader graph.Reader, caller string) {
+				t.Helper()
+				from, to := reader.FindNodesByName(caller), reader.FindNodesByName("Native")
+				require.Len(t, from, 1)
+				require.Len(t, to, 1)
+				for _, e := range reader.GetOutEdges(from[0].ID) {
+					if e.Kind == graph.EdgeCalls && e.To == to[0].ID {
+						return
+					}
+				}
+				t.Fatalf("missing call from %s to Native", caller)
+			}
+			checkCall(f.store, "Caller")
+			checkCall(f.store, "Dirty")
+			mat := graphview.Materializer{Store: f.store, Catalog: f.catalog, Leases: f.lc.ViewLeases(), Logger: f.lc.logger}
+			base, err := mat.MaterializeRefView(ctx, f.graphID, gen.GenerationID)
+			require.NoError(t, err)
+			defer base.Close()
+			require.Empty(t, base.Reader.GetFileNodes("src/dirty.go"))
+			require.Empty(t, base.Reader.GetFileNodes("src/excluded.go"))
+			require.True(t, f.watcher.isAttached("src"))
+			checkCall(base.Reader, "Caller")
+			require.NoError(t, f.lc.Seed(ctx))
+			g, _, err = f.catalog.GetDedicatedGraph(ctx, f.graphID)
+			require.NoError(t, err)
+			require.Equal(t, m.NewGenerationID, g.ActiveGenerationID)
+		})
+	}
+}
+
+func TestBareOwnerDrainRestoresWhenRecordedMappingReturns(t *testing.T) {
+	f := newLegacyBareFixture(t, false)
+	ctx := t.Context()
+	entry := f.cm.Global().ReposSnapshot()[0]
+	m, ok, err := f.lc.stageBareOwner(ctx, 0, entry)
+	require.NoError(t, err)
+	require.True(t, ok)
+	f.cm.Global().ReplaceRepos(nil)
+	require.NoError(t, f.cm.Global().Save())
+	f.restart()
+	installStartupPublisherRuntime(t, f.lifecycleFixture)
+	pending, err := f.lc.RecoverPublishedBareOwners(ctx)
+	require.ErrorContains(t, err, "restore the recorded bare repository configuration")
+	require.True(t, pending["src"])
+	now, found, err := f.catalog.BareOwnerTransition(ctx, m.Graph.GraphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, now.OperatorRequired)
+	require.Equal(t, store_sqlite.BareOwnerDraining, now.Phase)
+	require.NoError(t, f.cm.Global().AddRepo(entry))
+	pending, err = f.lc.RecoverPublishedBareOwners(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+}
+
+func TestBareOwnerTransferredConflictNeverSwitchesToAnotherCheckout(t *testing.T) {
+	f := newLegacyBareFixture(t, true)
+	ctx := t.Context()
+	entry := f.cm.Global().ReposSnapshot()[0]
+	m, ok, err := f.lc.stageBareOwner(ctx, 0, entry)
+	require.NoError(t, err)
+	require.True(t, ok)
+	m, err = f.catalog.TransferBareOwner(ctx, m, initialDedicatedBaseAuthorityToken(m.Graph.GraphID, m.Target), 1)
+	require.NoError(t, err)
+	git := familyTestGit(t)
+	other := filepath.Join(f.dir, "other")
+	git(f.common, "worktree", "add", "-q", "-b", "feature", other)
+	git(f.common, "symbolic-ref", "HEAD", "refs/heads/feature")
+	f.restart()
+	installStartupPublisherRuntime(t, f.lifecycleFixture)
+	pending, err := f.lc.RecoverPublishedBareOwners(ctx)
+	require.ErrorContains(t, err, "restore the recorded bare repository configuration")
+	require.True(t, pending["src"])
+	r, _, err := f.catalog.BareOwnerTransition(ctx, m.Graph.GraphID)
+	require.NoError(t, err)
+	require.True(t, r.OperatorRequired)
+	require.Equal(t, store_sqlite.BareOwnerRebuilding, r.Phase)
+	g, _, err := f.catalog.GetDedicatedGraph(ctx, m.Graph.GraphID)
+	require.NoError(t, err)
+	require.Equal(t, m.Target.CheckoutID, g.OwnerCheckoutID)
+	require.Zero(t, g.ActiveGenerationID)
+	git(f.common, "symbolic-ref", "HEAD", "refs/heads/main")
+	pending, err = f.lc.RecoverPublishedBareOwners(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+}
+
+func TestBareOwnerRejectsOnlyRemainingWorktreeFallback(t *testing.T) {
+	f := newLegacyBareFixture(t, false)
+	git := familyTestGit(t)
+	git(f.common, "symbolic-ref", "HEAD", "refs/heads/elsewhere")
+	pending, err := f.lc.RecoverPublishedBareOwners(t.Context())
+	require.ErrorContains(t, err, "bare HEAD branch")
+	require.True(t, pending["src"])
+	_, ok, err := f.catalog.BareOwnerTransition(t.Context(), f.graphID)
+	require.NoError(t, err)
+	require.False(t, ok)
+}

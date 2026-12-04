@@ -102,6 +102,10 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 	if err != nil {
 		return fmt.Errorf("store_sqlite: PurgeRepo writer preflight connection: %w", err)
 	}
+	if err := rejectBareOwnerPrefixRemoval(ctx, conn, prefix); err != nil {
+		release()
+		return err
+	}
 	var hasGraphRows int
 	err = conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE repo_prefix = ? LIMIT 1)`, prefix).Scan(&hasGraphRows)
 	release()
@@ -143,6 +147,9 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 // purgeRepositoryRowsTx removes nodes, incident edges and sidecars from all
 // payload generations. The caller owns the transaction and its commit.
 func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids []string) (bool, error) {
+	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
+		return false, err
+	}
 	if err := deleteByIDColumnsTxContext(ctx, tx, "edges", []string{"from_id", "to_id"}, ids); err != nil {
 		return false, fmt.Errorf("store_sqlite: PurgeRepo edges: %w", err)
 	}
@@ -340,6 +347,12 @@ func (s *Store) RekeyRepoPrefix(oldPrefix, newPrefix string) error {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
+
+	for _, prefix := range []string{oldPrefix, newPrefix} {
+		if err := rejectBareOwnerPrefixRemoval(context.Background(), tx, prefix); err != nil {
+			return err
+		}
+	}
 
 	changed := false
 	for _, table := range rekeyMoveTables {

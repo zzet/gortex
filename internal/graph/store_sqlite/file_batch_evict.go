@@ -105,6 +105,11 @@ func (s *Store) evictByPredicateResult(predicate string, arg any, scope evictSco
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
 
 	ctx := context.Background()
+	if scope == evictAllGenerations {
+		if err := rejectBareOwnerPrefixRemoval(ctx, tx, arg); err != nil {
+			return 0, 0, err
+		}
+	}
 	// A generation-scoped eviction appends the residual conjunct to every
 	// predicate and binds the handle's generation once per placeholder. A
 	// repo-administration eviction leaves all three statements byte-identical

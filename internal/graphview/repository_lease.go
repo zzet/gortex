@@ -112,9 +112,10 @@ type RepositoryReadHandoff struct {
 // RepositoryDrain is the cleanup capability for one closed registration. Its
 // identity is the registration object, not merely a reusable repository prefix.
 type RepositoryDrain struct {
-	mgr   *LeaseManager
-	state *repositoryOwnerState
-	done  chan struct{}
+	private bool
+	mgr     *LeaseManager
+	state   *repositoryOwnerState
+	done    chan struct{}
 }
 
 // RepositoryRegistration is the identity of ONE dedicated registration object,

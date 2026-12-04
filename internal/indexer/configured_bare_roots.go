@@ -235,6 +235,14 @@ func fileExists(path string) bool {
 // outcome the first time it is seen (or when it changes).
 func (mi *MultiIndexer) noteBareRoot(key string, outcome bareRootOutcome) {
 	prev, loaded := mi.bareRoots.Swap(key, outcome)
+	if mi.configMgr != nil {
+		old, _ := prev.(bareRootOutcome)
+		current := outcome.worktree
+		if outcome.skip != nil {
+			current = ""
+		}
+		mi.configMgr.SetMappedWorktree(key, old.worktree, current)
+	}
 	if loaded {
 		if p, ok := prev.(bareRootOutcome); ok && p.worktree == outcome.worktree && errorText(p.skip) == errorText(outcome.skip) {
 			return
