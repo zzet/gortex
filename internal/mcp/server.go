@@ -2539,7 +2539,7 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 		// nothing about the checkout, so it must not widen to the enclosing
 		// repository's scope, and the next call resolves again.
 		var unowned unownedNestedPathError
-		if !errors.As(err, &unowned) {
+		if !errors.As(err, &unowned) && !s.cwdOwnedByEnclosingRepo(cwd) {
 			ss.scopeResolved = false
 			ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
 			return ss.scopeWorkspaceID, ss.scopeProjectID, true
@@ -2696,6 +2696,19 @@ func (s *Server) InvalidateSessionScopes() {
 // cwdRepoPrefix prefers the session's bound repository over the enclosing
 // tracked root, so a worktree nested inside another repository resolves paths
 // against its own family.
+// cwdOwnedByEnclosingRepo reports whether the tracked repository that contains
+// cwd also owns it: no nested .git lies between that repository's root and
+// cwd. Such a folder cannot be a nested checkout, so a failed catalog read says
+// nothing new about it and the containment lookup may answer.
+func (s *Server) cwdOwnedByEnclosingRepo(cwd string) bool {
+	_, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd)
+	if !ok || prefix == "" {
+		return false
+	}
+	root, known := s.multiIndexer.RepoRoot(prefix)
+	return known && checkoutControlRootOwnsPath(root, cwd) == nil
+}
+
 func (s *Server) cwdRepoPrefix(ctx context.Context, cwd string) string {
 	if s.sessionFor(ctx) != nil {
 		// A session's own binding decides, including no repository at all

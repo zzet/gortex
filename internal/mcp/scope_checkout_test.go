@@ -279,3 +279,15 @@ func TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureStaysUnresolved(t *t
 	assert.NotEqual(t, "other-ws", ws, "a catalog failure must not widen to the enclosing repository")
 	assert.NotEqual(t, "main-ws", ws, "a catalog failure cannot have bound the family")
 }
+
+// TestAutomaticCheckoutScope_TrackedRepoBindsDespiteCatalogFailure covers a
+// plain tracked repository folder with no nested checkout. A failed catalog
+// read says nothing new about it, so the session binds as it always did.
+func TestAutomaticCheckoutScope_TrackedRepoBindsDespiteCatalogFailure(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	require.NoError(t, v.store.Close())
+
+	ws, _, bound := v.srv.sessionScope(sessionCtx("s-tracked-closed", v.otherRoot))
+	require.True(t, bound)
+	assert.Equal(t, "other-ws", ws)
+}

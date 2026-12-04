@@ -162,6 +162,14 @@ func buildViewStack(t *testing.T, includeOther, includeSibling, nestInOther bool
 	if err := os.MkdirAll(worktreeRoot, 0o755); err != nil {
 		t.Fatalf("mkdir worktree: %v", err)
 	}
+	if nestInOther {
+		// A linked worktree carries a .git file, which is what tells a folder
+		// inside the enclosing repository apart from that repository's own files.
+		gitFile := "gitdir: " + filepath.Join(repoRoot, ".git", "worktrees", "wt") + "\n"
+		if err := os.WriteFile(filepath.Join(worktreeRoot, ".git"), []byte(gitFile), 0o644); err != nil {
+			t.Fatalf("write worktree .git file: %v", err)
+		}
+	}
 
 	dbPath := filepath.Join(base, "store.sqlite")
 	store, err := store_sqlite.Open(dbPath)
