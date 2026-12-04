@@ -496,7 +496,7 @@ type walReclaimResult struct {
 	// lastResort: the log is at walReclaimLastResortBytes; this attempt may
 	// hold the writer up to walReclaimMaxWriterHold (logged).
 	lastResort          bool
-	interactiveOverride bool // one last-resort attempt after repeated read deferrals
+	interactiveOverride bool  // one last-resort attempt after repeated read deferrals
 	completionAt        int64 // writer admission time for the completion hold; 0 if refused
 	brakedEdits         bool
 	// A round promoted after growth must recheck its same-WAL frontier at writer admission.
@@ -1019,6 +1019,14 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		size = s.walReclaimPolicyBytes(walPath)
 		res.lastResort = size >= lastResortMark
 	}
+	if res.hardCap && !res.lastResort {
+		// The copy ignored edit cycles. If the log no longer qualifies, let a
+		// new attempt choose its policy instead of carrying that override into
+		// writer admission.
+		res.outcome, res.reason = walReclaimSkipped, "hard_cap_not_met"
+		res.bytesAfter = s.observedWALFileSize(walPath)
+		return res
+	}
 	if laneBusy && res.lastResort && s.hardCapDue(time.Now()) {
 		// A pressure copy can start idle, or cross the mark during backfill.
 		// It already ignores cycle cancellation; give its reset the same
@@ -1113,7 +1121,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 }
 
 func (s *Store) clearLastResortDeferralsBelow(size, mark int64) {
-	if mark > 0 && size < mark {
+	if mark > 0 && size != walReclaimBytesUnknown && size < mark {
 		s.walReclaim.interactive.lastResortDef.Store(0)
 	}
 }
@@ -1900,16 +1908,8 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 		return err
 	}
 	sample := func() (policyBytes int64, shrink, overThreshold bool) {
-		fileBytes := s.observedWALFileSize(walPath)
-		if needed, live, known := s.walShrinkState(fileBytes); needed {
-			if known {
-				return live, true, live > cfg.thresholdBytes
-			}
-			// While shrink owns a tail, an unreadable index is not proof
-			// that there are enough live frames for another reset.
-			return fileBytes, true, false
-		}
-		return fileBytes, false, fileBytes > cfg.thresholdBytes
+		shrink, policyBytes = s.walShrinkState(s.observedWALFileSize(walPath))
+		return policyBytes, shrink, policyBytes > cfg.thresholdBytes
 	}
 	runShrink := func(postReset, overThreshold bool) bool {
 		if overThreshold {

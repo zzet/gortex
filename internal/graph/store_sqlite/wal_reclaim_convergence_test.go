@@ -3,8 +3,11 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,7 +119,10 @@ func TestWALReclaimEmergencyBrakeConvergesBusyBulkWindowOverCeiling(t *testing.T
 		var commits atomic.Int64
 		producer := f2Async(t, func() error {
 			for k := 0; ctx.Err() == nil; k++ {
-				if err := f2WritePayload(ctx, s, fmt.Sprintf("bulk commit %d", k)); err != nil && ctx.Err() == nil {
+				if err := f2WritePayload(ctx, s, fmt.Sprintf("bulk commit %d", k)); err != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
 					return err
 				}
 				commits.Add(1)
@@ -124,15 +130,32 @@ func TestWALReclaimEmergencyBrakeConvergesBusyBulkWindowOverCeiling(t *testing.T
 			return nil
 		})
 		require.Eventually(t, func() bool { return commits.Load() >= 2 }, time.Second, time.Millisecond)
+		// Stop reclaim before it can take the writer. Writers can only wait
+		// at the brake while the write gate itself is available.
+		require.NoError(t, s.maintenanceGate.LockContext(t.Context()))
+		var unlockOnce sync.Once
+		releaseLane := func() { unlockOnce.Do(s.maintenanceGate.Unlock) }
+		defer releaseLane()
 		attempt := f2Async(t, func() walReclaimResult {
 			return s.reclaimWALOnce(cfg, ckpt, s.dbPath+"-wal")
 		})
 		require.Eventually(t, func() bool { return s.walBound.brake.parks.Load() > 0 }, 2*time.Second, time.Millisecond)
+		parkedAt := commits.Load()
+		probeCtx, cancelProbe := context.WithTimeout(ctx, 50*time.Millisecond)
+		err := s.writeMu.LockContext(probeCtx)
+		cancelProbe()
+		if err == nil {
+			s.writeMu.Unlock()
+		}
+		require.ErrorIs(t, err, context.DeadlineExceeded, "a second producer must wait before taking a free writer gate")
+		require.True(t, s.writeMu.TryLock(), "reclaim must not own the writer")
+		s.writeMu.Unlock()
+		require.Equal(t, parkedAt, commits.Load(), "the bulk producer committed before the brake released it")
 		// The parked writer must not keep an overlapping read from getting in.
 		other, _ := f2Reader(t, s, query)
 		require.NoError(t, other.Rollback())
-		parkedAt := commits.Load()
 		require.NoError(t, pin.Rollback())
+		releaseLane()
 		res := attempt()
 		require.Equal(t, walReclaimReset, res.outcome, res.reason)
 		require.True(t, res.bulkCompletion)
@@ -310,6 +333,48 @@ func TestLastResortIncompleteBackfillUnsticksWhenPinRetiresWithSlot0ReaderAlive(
 	var after string
 	require.NoError(t, slot0.QueryRowContext(t.Context(), query).Scan(&after))
 	require.Equal(t, before, after, "reset did not disturb the slot-0 snapshot")
+}
+
+func TestWALReclaimHardCapStopsAfterManualCheckpoint(t *testing.T) {
+	s, ckpt := f2CheckpointFixture(t)
+	growWAL(t, s, 5)
+	path := s.dbPath + "-wal"
+	size := walFileSize(path)
+	cfg := walReclaimConfig{
+		thresholdBytes: size / 8, ceilingBytes: size / 2, hardCapBytes: size,
+		readerWait: time.Second, truncateBudget: walReclaimTruncateBudget,
+	}
+	lane := &fakeBuildLane{}
+	lane.install(s)
+	lane.held.Store(true)
+	defer lane.held.Store(false)
+
+	backfilled := make(chan struct{})
+	resume := make(chan struct{})
+	var firstCopy, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(resume) }) }
+	defer release()
+	walCheckpointResultObserver = func(mode string, _ time.Time, _ time.Duration, _ walCheckpointResult, err error) {
+		if mode == "PASSIVE" && err == nil {
+			firstCopy.Do(func() {
+				close(backfilled)
+				<-resume
+			})
+		}
+	}
+	t.Cleanup(func() { walCheckpointResultObserver = nil })
+	attempt := f2Async(t, func() walReclaimResult { return s.reclaimWALOnce(cfg, ckpt, path) })
+	f2Wait(t, backfilled, "writer-free hard-cap copy")
+	require.NoError(t, s.CheckpointWAL())
+	require.Zero(t, walFileSize(path), "the manual checkpoint must remove the hard-cap condition")
+	release()
+
+	res := attempt()
+	require.True(t, res.hardCap, "the attempt must initially run through the busy lane")
+	require.False(t, res.brakedEdits, "reclaim must not park edits after the log falls below the cap")
+	require.Equal(t, walReclaimSkipped, res.outcome, res.reason)
+	require.Zero(t, res.writerHold)
+	require.True(t, s.hardCapDue(time.Now()), "no writer admission means no override delay")
 }
 
 func TestLastResortIdleStartPromotesToHardCapWhenEditArrivesMidCopy(t *testing.T) {
@@ -656,6 +721,47 @@ func TestWALReclaimUnshrunkDeadTailUsesLiveBytesForPolicyMarks(t *testing.T) {
 	require.False(t, after.overran)
 	require.Equal(t, before.PauseCapOverruns, s.WALCopyStats().PauseCapOverruns)
 	require.Equal(t, before.WrittenWhileBusyBytes, s.WALCopyStats().WrittenWhileBusyBytes)
+}
+
+func TestWALReclaimTornIndexDoesNotEscalate(t *testing.T) {
+	for _, owner := range []string{"pending_shrink", "kept_limit", "large_file"} {
+		t.Run(owner, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sample.sqlite")
+			s := &Store{storeCore: &storeCore{dbPath: path}}
+			fileBytes := walShrinkInPlaceBytes
+			switch owner {
+			case "pending_shrink":
+				s.walShrinkPending.Store(true)
+				fileBytes = walShrinkInPlaceBytes / 2
+			case "kept_limit":
+				s.walLimitKept.Store(&walReclaimFrontier{})
+				fileBytes = walShrinkInPlaceBytes / 2
+				// A nonempty WAL with the receipt's salt keeps the receipt
+				// active. A missing file would schedule shrink instead.
+				var walHeader [32]byte
+				require.NoError(t, os.WriteFile(path+"-wal", walHeader[:], 0o600))
+			}
+			mark := fileBytes / 2
+			var index [136]byte
+			index[12] = 1 // isInit
+			binary.NativeEndian.PutUint16(index[14:16], 4096)
+			binary.NativeEndian.PutUint32(index[16:20], uint32(fileBytes/(4096+walFrameHeaderBytes)))
+			copy(index[48:96], index[:48])
+			index[48+8] = 1 // the second copy has a different change counter
+			require.NoError(t, os.WriteFile(path+"-shm", index[:], 0o600))
+			s.walReclaim.interactive.lastResortDef.Store(2)
+			size := s.walReclaimPolicyBytesFor(fileBytes)
+			require.Less(t, size, mark, "physical bytes alone must not grant an override")
+			s.clearLastResortDeferralsBelow(size, mark)
+			require.EqualValues(t, 2, s.walReclaim.interactive.lastResortDef.Load(),
+				"a torn read must not count as an observed drop below the mark")
+
+			// A later consistent sample may qualify the log again.
+			index[48+8] = 0
+			require.NoError(t, os.WriteFile(path+"-shm", index[:], 0o600))
+			require.GreaterOrEqual(t, s.walReclaimPolicyBytesFor(fileBytes), mark)
+		})
+	}
 }
 
 func TestWALReclaimConvergenceConcurrentRace(t *testing.T) {

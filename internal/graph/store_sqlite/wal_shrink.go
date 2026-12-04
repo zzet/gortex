@@ -389,25 +389,32 @@ func (s *Store) walShrinkNeeded() bool {
 	if s.walShrinkPending.Load() {
 		return true
 	}
-	needed, _, _ := s.walShrinkState(walFileSize(s.dbPath + "-wal"))
+	needed, _ := s.walShrinkState(walFileSize(s.dbPath + "-wal"))
 	return needed
 }
 
-// walShrinkState distinguishes a physical tail owned by shrink from the live
-// log. A torn index is not evidence that a known tail has become live.
-func (s *Store) walShrinkState(fileBytes int64) (needed bool, live int64, known bool) {
-	pending := s.walShrinkPending.Load()
-	if !pending {
+const walReclaimBytesUnknown int64 = -1
+
+// walShrinkState reports whether shrink needs work and which size can drive
+// reclaim policy. If the file can contain a dead tail, an unreadable index
+// proves neither that the log reached a mark nor that it dropped below one.
+func (s *Store) walShrinkState(fileBytes int64) (needed bool, policyBytes int64) {
+	needed = s.walShrinkPending.Load()
+	if !needed {
 		if kept := s.walLimitKept.Load(); kept != nil {
-			pending = s.walKeptLogRestarted(kept)
-		}
-		if !pending && fileBytes < walShrinkInPlaceBytes {
-			return false, 0, false
+			needed = s.walKeptLogRestarted(kept)
+		} else if fileBytes < walShrinkInPlaceBytes {
+			return false, fileBytes
 		}
 	}
-	live, known = s.liveWALBytes()
-	needed = pending || (known && fileBytes > max(32+live, walShrinkKeepBytes)+walShrinkMinSlice)
-	return needed, live, known
+	live, known := s.liveWALBytes()
+	if !known {
+		return needed, walReclaimBytesUnknown
+	}
+	if needed || (fileBytes >= walShrinkInPlaceBytes && fileBytes > max(32+live, walShrinkKeepBytes)+walShrinkMinSlice) {
+		return true, live
+	}
+	return false, fileBytes
 }
 
 // liveWALBytes reads just the wal-index. Reject uninitialized and torn headers
@@ -430,17 +437,15 @@ func (s *Store) liveWALBytes() (int64, bool) {
 	return int64(mxFrame) * (pageSize + walFrameHeaderBytes), true
 }
 
-// Keep physical peaks in telemetry, but use live bytes for policy while shrink
-// owns the tail. Below the in-place threshold this adds no wal-index reads.
+// Keep physical peaks in telemetry. Below the in-place threshold, skip
+// wal-index reads only if there is no pending shrink or kept journal-limit record.
 func (s *Store) walReclaimPolicyBytes(walPath string) int64 {
 	return s.walReclaimPolicyBytesFor(s.observedWALFileSize(walPath))
 }
 
 func (s *Store) walReclaimPolicyBytesFor(fileBytes int64) int64 {
-	if needed, live, known := s.walShrinkState(fileBytes); needed && known {
-		return live
-	}
-	return fileBytes
+	_, size := s.walShrinkState(fileBytes)
+	return size
 }
 
 // walKeptLogRestarted reports whether a kept log has restarted (its salt
