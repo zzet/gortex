@@ -191,7 +191,14 @@ func (s *unresolvedLegacySpool) rehydrate(records []unresolvedEdgeRecord) []*gra
 	for _, record := range records {
 		sites = append(sites, graph.EdgeSite{From: record.From, Line: record.Line, Kind: record.Kind})
 	}
-	candidates := s.store.GetEdgeCandidates(nil, sites)
+	var candidates graph.EdgeCandidateSet
+	if memory, ok := s.store.(*graph.Graph); ok {
+		// Rehydration probes exactly the site keys requested above, so
+		// the shadow need not build their companion buckets.
+		candidates = memory.GetRequestedEdgeSites(sites)
+	} else {
+		candidates = s.store.GetEdgeCandidates(nil, sites)
+	}
 	edges := make([]*graph.Edge, 0, len(records))
 	for _, record := range records {
 		for _, edge := range candidates.Site(record.From, record.Line, record.Kind) {
