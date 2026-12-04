@@ -478,7 +478,6 @@ func (l *CheckoutLifecycle) rebuildBareOwnerMutable(ctx context.Context, m *stor
 	l.mi.mu.Unlock()
 	if meta != nil {
 		l.mi.forgetRepoLoad(meta.RootPath)
-		invalidateTSAliasCollection(meta.RootPath)
 	}
 	if idx != nil {
 		idx.Close()
