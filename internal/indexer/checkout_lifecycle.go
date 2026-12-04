@@ -4629,7 +4629,7 @@ func (h cleanupHooks) PurgeCheckoutLayers(ctx context.Context, checkoutID, _ str
 	if prefix == "" {
 		return nil
 	}
-	h.l.detachWatcherContext(ctx, prefix)
+	_ = h.l.detachWatcherContext(ctx, prefix)
 	return nil
 }
 
@@ -4728,7 +4728,7 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 	// workspace is unreadable, and the siblings that just lost a cohort member
 	// would then never be told.
 	workspaceID := l.workspaceForPrefix(prefix)
-	l.detachWatcherContext(ctx, prefix)
+	_ = l.detachWatcherContext(ctx, prefix)
 	finalize := l.repositoryConfigFinalizer(rootPath, cause)
 	nodesRemoved, edgesRemoved, err = l.mi.purgeRepoChecked(ctx, prefix, finalize)
 	l.notifyRepositoryEvicted(prefix, workspaceID)
@@ -4754,7 +4754,7 @@ func (l *CheckoutLifecycle) finishCommittedRepositoryUntrack(
 	ctx = context.WithoutCancel(ctx)
 	prefix := a.expected.prefix
 	workspaceID := l.workspaceForPrefix(prefix)
-	stopWatcher := func() { l.detachWatcherContext(ctx, prefix) }
+	stopWatcher := func() { _ = l.detachWatcherContext(ctx, prefix) }
 	finalize := l.repositoryConfigFinalizer(a.expected.root, reconcile.CauseUntrack)
 	nodes, edges, err := l.mi.untrackRepoWithOwner(ctx, prefix, true, finalize, false, &a.expected, stopWatcher, &payload)
 	l.notifyRepositoryEvicted(prefix, workspaceID)
@@ -4831,7 +4831,7 @@ func (l *CheckoutLifecycle) attachWatcherContext(ctx context.Context, prefix str
 // is not an error worth reporting: every teardown path calls it, and the
 // second call is the idempotent one.
 func (l *CheckoutLifecycle) detachWatcher(prefix string) {
-	l.detachWatcherContext(context.Background(), prefix)
+	_ = l.detachWatcherContext(context.Background(), prefix)
 }
 
 func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix string) error {

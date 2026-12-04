@@ -504,7 +504,7 @@ func (m *LeaseManager) AcquireBaseCorpusMutationForOwner(ctx context.Context, pr
 		return nil, ErrRepositoryAdmissionClosed
 	}
 	state, err := r.baseCorpusOwnerLocked(prefix, canonicalRoot)
-	if err != nil && !(err == ErrRepositoryAdmissionClosed && recovery != nil && recovery.mgr == m && state != nil && state.drain == recovery) {
+	if err != nil && (err != ErrRepositoryAdmissionClosed || recovery == nil || recovery.mgr != m || state == nil || state.drain != recovery) {
 		r.mu.Unlock()
 		return nil, err
 	}
