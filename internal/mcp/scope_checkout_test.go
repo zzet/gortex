@@ -344,3 +344,22 @@ func TestAutomaticCheckoutScope_NestedWorktreeRecordsItsFamilyWorkspace(t *testi
 	assert.Equal(t, "main-ws", v.srv.workspaceIDForCWD(v.worktreeRoot))
 	assert.Equal(t, "other-ws", v.srv.workspaceIDForCWD(v.otherRoot))
 }
+
+// TestAutomaticCheckoutScope_NestedWorktreeRebindsAfterRegistration covers a
+// session that starts in a nested worktree before its checkout is ready. It
+// binds the enclosing repository as before, and the invalidation that follows
+// registration moves it to the family.
+func TestAutomaticCheckoutScope_NestedWorktreeRebindsAfterRegistration(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	ctx := sessionCtx("s-nested-late", v.worktreeRoot)
+
+	v.setWorktreeState(t, store_sqlite.CheckoutStateUnavailable)
+	ws, _, bound := v.srv.sessionScope(ctx)
+	require.True(t, bound)
+	require.Equal(t, "other-ws", ws, "precondition: an unready checkout leaves the enclosing repository")
+
+	v.setWorktreeState(t, store_sqlite.CheckoutStateReady)
+	v.srv.InvalidateSessionScopes()
+	ws, _, _ = v.srv.sessionScope(ctx)
+	assert.Equal(t, "main-ws", ws)
+}
