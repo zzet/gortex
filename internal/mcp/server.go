@@ -1767,8 +1767,13 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 			// sessionScope leaves a nested folder unresolved on this error, so
 			// the instructions must not describe the enclosing repository.
 			var unowned unownedNestedPathError
-			if _, err := lookup(ctx, cwd); err != nil && !errors.As(err, &unowned) {
+			serves, err := lookup(ctx, cwd)
+			if err != nil && !errors.As(err, &unowned) {
 				return CheckoutAdmissionInstructions(cwd, err, base)
+			}
+			if err == nil && !serves && s.automaticCheckoutNotReady(ctx, cwd) {
+				return ServerInstructionsPendingAutomaticCheckout(cwd,
+					agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())...)
 			}
 		}
 		if !inside && !contains {
@@ -1949,8 +1954,12 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 // sessionScope does.
 func (s *Server) boundScopeForCWD(cwd string) (workspaceID, projectID string, ok bool) {
 	if s.cwdNestedInEnclosingRepo(cwd) {
-		if ws, proj, _, resolved, _ := s.scopeForAutomaticCheckoutChecked(context.Background(), cwd); resolved {
+		ctx := context.Background()
+		if ws, proj, _, resolved, _ := s.scopeForAutomaticCheckoutChecked(ctx, cwd); resolved {
 			return ws, proj, true
+		}
+		if s.automaticCheckoutNotReady(ctx, cwd) {
+			return "", "", false
 		}
 	}
 	ws, proj, _, ok := s.multiIndexer.ScopeForCWD(cwd)
@@ -2555,13 +2564,13 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 		ss.scopeRepoPrefix = prefix
 		return ss.scopeWorkspaceID, ss.scopeProjectID, true
 	}
-	if err != nil {
+	if s.cwdNestedInEnclosingRepo(cwd) {
 		// Only a definite answer, a nested folder no known family owns, falls
-		// through like any other unregistered folder. Every other failure says
-		// nothing about the checkout, so it must not widen to the enclosing
-		// repository's scope, and the next call resolves again.
+		// through like any other unregistered folder. A failed lookup or a
+		// registered checkout that is not ready yet must not widen to the
+		// enclosing repository's scope, and the next call resolves again.
 		var unowned unownedNestedPathError
-		if !errors.As(err, &unowned) && s.cwdNestedInEnclosingRepo(cwd) {
+		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutNotReady(ctx, cwd)) {
 			ss.scopeResolved = false
 			ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
 			return ss.scopeWorkspaceID, ss.scopeProjectID, true

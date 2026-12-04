@@ -345,21 +345,25 @@ func TestAutomaticCheckoutScope_NestedWorktreeRecordsItsFamilyWorkspace(t *testi
 	assert.Equal(t, "other-ws", v.srv.workspaceIDForCWD(v.otherRoot))
 }
 
-// TestAutomaticCheckoutScope_NestedWorktreeRebindsAfterRegistration covers a
-// session that starts in a nested worktree before its checkout is ready. It
-// binds the enclosing repository as before, and the invalidation that follows
-// registration moves it to the family.
-func TestAutomaticCheckoutScope_NestedWorktreeRebindsAfterRegistration(t *testing.T) {
+// TestAutomaticCheckoutScope_NestedWorktreeWaitsUntilReady covers a session
+// that starts in a nested worktree whose checkout is registered but not ready.
+// The folder belongs to the family, so the session stays unresolved rather than
+// borrowing the enclosing repository, its instructions say discovery is
+// pending, and the next call after the checkout is ready binds the family.
+func TestAutomaticCheckoutScope_NestedWorktreeWaitsUntilReady(t *testing.T) {
 	v := newViewStackWithNestedWorktree(t)
 	ctx := sessionCtx("s-nested-late", v.worktreeRoot)
 
 	v.setWorktreeState(t, store_sqlite.CheckoutStateUnavailable)
 	ws, _, bound := v.srv.sessionScope(ctx)
 	require.True(t, bound)
-	require.Equal(t, "other-ws", ws, "precondition: an unready checkout leaves the enclosing repository")
+	assert.Contains(t, ws, unresolvedWorkspacePrefix)
+	assert.Empty(t, v.srv.workspaceIDForCWD(v.worktreeRoot))
+	got := v.srv.stateAwareInstructions(v.worktreeRoot)
+	assert.Contains(t, got, "checkout discovery is pending")
+	assert.NotContains(t, got, "`other`")
 
 	v.setWorktreeState(t, store_sqlite.CheckoutStateReady)
-	v.srv.InvalidateSessionScopes()
 	ws, _, _ = v.srv.sessionScope(ctx)
-	assert.Equal(t, "main-ws", ws)
+	assert.Equal(t, "main-ws", ws, "the unresolved scope is not cached")
 }

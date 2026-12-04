@@ -97,6 +97,19 @@ func (s *Server) CheckoutServesCWDChecked(ctx context.Context, cwd string) (bool
 	return ok, err
 }
 
+// automaticCheckoutNotReady reports whether the catalog registers cwd as an
+// automatic checkout that is not ready yet. The folder belongs to that family,
+// so the enclosing repository must not answer for it in the meantime.
+func (s *Server) automaticCheckoutNotReady(ctx context.Context, cwd string) bool {
+	if s == nil || s.multiIndexer == nil || s.materializer == nil || s.materializer.Catalog == nil {
+		return false
+	}
+	checkout, found, err := s.checkoutForRequestPath(ctx, cwd)
+	return err == nil && found &&
+		checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic &&
+		checkout.State != store_sqlite.CheckoutStateReady
+}
+
 // CheckoutAdmissionFailure preserves the dispatcher's existing error
 // classification for both initialize guidance and graph-call refusals.
 func CheckoutAdmissionFailure(err error) (code string, retryable bool) {
