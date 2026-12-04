@@ -20,8 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
-// RecoverPublishedBareOwners restores outstanding fences before examining configuration.
-// A nil map and error means discovery failed; the caller cannot safely start maintenance.
+// Restores fences before reading configuration; an error means maintenance must not start.
 func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map[string]bool, error) {
 	pending := map[string]bool{}
 	if l == nil || l.catalog == nil || l.cfgMgr == nil {
@@ -294,8 +293,7 @@ func (l *CheckoutLifecycle) verifyBareOwner(ctx context.Context, m store_sqlite.
 	return mapping, nil
 }
 
-// Read the effective index policy from disk at both ends of the build. A change to a
-// global exclude or an ignored workspace configuration need not move Git's dirty fingerprint.
+// Read twice because an exclude or ignored workspace config change does not move Git's dirty fingerprint.
 func (l *CheckoutLifecycle) bareOwnerSelection(entry config.RepoEntry) (string, error) {
 	cfg, _ := l.cfgMgr.PrepareWorkspaceConfig(entry.Name, entry.Path, func(string) *config.RepoEntry { return &entry })
 	_, hash, err := snapshotDedicatedBaseConfig(cfg.Index, entry.Name, cfg.Workspace, cfg.Project)
@@ -464,8 +462,7 @@ func (l *CheckoutLifecycle) rebuildBareOwnerMutable(ctx context.Context, m *stor
 		return graphview.ErrRepositoryAdmissionClosed
 	}
 	l.mi.noteBareRoot(absRepoRoot(m.BareRoot), bareRootOutcome{worktree: m.TargetRoot})
-	// The drain already shut out writers. Withdraw only the displaced registration;
-	// repository removal would also purge immutable generations and configuration.
+	// Repository removal would also purge immutable generations and configuration.
 	l.mi.mu.Lock()
 	meta := l.mi.repos[prefix]
 	if meta != nil && !samePathOrDirectory(meta.RootPath, m.BareRoot) && !samePathOrDirectory(meta.RootPath, m.TargetRoot) {

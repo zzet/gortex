@@ -112,8 +112,7 @@ func (c *Catalog) ListPendingBareOwnerTransitions(ctx context.Context) ([]BareOw
 	return out, rows.Err()
 }
 
-// PredatesBareOwnerTransfer reports whether a completed owner transfer replaced the base under row.
-// Generation IDs are AUTOINCREMENT, so every older row in the graph stands on the former owner's corpus.
+// AUTOINCREMENT IDs make every row older than the transfer's new full base the former owner's corpus.
 func (c *Catalog) PredatesBareOwnerTransfer(ctx context.Context, row ViewGeneration) (bool, error) {
 	if row.GraphID == "" || row.GenerationID <= 0 {
 		return false, nil
