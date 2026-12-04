@@ -45,7 +45,11 @@ func newShadowDrainPressure(est graph.RepoMemoryEstimate, repo string, logger *z
 }
 
 func largeShadowDrainNeedsRelief(est graph.RepoMemoryEstimate) bool {
-	return est.Total() >= largeShadowDrainBytes || est.NodeCount+est.EdgeCount >= largeShadowDrainRows
+	// An edge-dense shadow can reach the mid-drain relief checkpoint even
+	// when its graph estimate and combined row count are below the limits.
+	return est.Total() >= largeShadowDrainBytes ||
+		est.NodeCount+est.EdgeCount >= largeShadowDrainRows ||
+		est.EdgeCount >= largeShadowEdgeReliefRows
 }
 
 // begin serializes only large shadow drains and releases parse/high-water heap
