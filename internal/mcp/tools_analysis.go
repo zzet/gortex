@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,7 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/indexer"
 )
 
 func (s *Server) registerAnalysisTools() {
@@ -337,15 +338,20 @@ func detectEmptySymbolSummary(changedFiles int) string {
 // work tree can still be tracked and edited, but Git answers it with usage
 // text (exit 129) or "not a git repository", which reads like a bad argument.
 // Name the missing capability and where an edit's outcome can be read instead.
-// Any other failure — Git exiting inside a work tree, a rejected ref, a
-// cancelled or timed-out request — keeps its own error.
+// Any other failure keeps its own error: a cancelled or timed-out request,
+// including Git killed by its own timeout while ctx is still live (gitcmd.Run
+// wraps that context error next to the exit status); a rejected ref; Git
+// exiting inside a work tree, including one a symlinked root resolves into;
+// and a root that is missing, cannot be entered, or holds Git metadata Gortex
+// cannot read, where absent Git metadata proves nothing.
 func detectChangesGitError(ctx context.Context, repoRoot string, err error) *mcp.CallToolResult {
 	var exitErr *exec.ExitError
-	if ctx.Err() != nil || !errors.As(err, &exitErr) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		!errors.As(err, &exitErr) {
 		return mcp.NewToolResultError(err.Error())
 	}
-	root, inside := gitWorkTreeOf(repoRoot)
-	if inside {
+	root, nonGit := provenNonGitRoot(repoRoot)
+	if !nonGit {
 		return mcp.NewToolResultError(err.Error())
 	}
 	return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
@@ -355,23 +361,35 @@ func detectChangesGitError(ctx context.Context, repoRoot string, err error) *mcp
 		root)).Error())
 }
 
-// gitWorkTreeOf returns dir as an absolute path and whether it or one of its
-// ancestors is a git work-tree root, linked worktrees and submodules included.
-// A .git marker that is not a valid git dir does not count, matching
-// indexer.IsGitWorkTreeRoot. A path that cannot be made absolute is assumed
-// to be inside a work tree, so its Git error is kept.
-func gitWorkTreeOf(dir string) (string, bool) {
+// provenNonGitRoot returns dir as an absolute path and whether it is an
+// existing directory with no .git entry in it or any ancestor. The walk
+// follows the resolved path, so a root that is a symlink into a repository
+// is seen inside that repository. Any .git entry ends the walk with false,
+// even one Gortex cannot read or one that is not a valid git dir: Git's own
+// error explains those better than a claim that the root has no metadata.
+// Anything else that leaves the answer open — a path that cannot be made
+// absolute or resolved, a root that is not a directory, or a .git lookup that
+// fails for any reason other than absence — also reports false, so the
+// caller keeps Git's own error.
+func provenNonGitRoot(dir string) (string, bool) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return dir, true
+		return dir, false
 	}
-	for cur := abs; ; {
-		if indexer.IsGitWorkTreeRoot(cur) {
-			return abs, true
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return abs, false
+	}
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		return abs, false
+	}
+	for cur := resolved; ; {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); !errors.Is(err, fs.ErrNotExist) {
+			return abs, false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return abs, false
+			return abs, true
 		}
 		cur = parent
 	}
