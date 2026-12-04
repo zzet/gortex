@@ -104,6 +104,148 @@ func TestContractRestartCurrentExactAndSingleMovedCohortNeedNoFreshAnalysis(t *t
 	}
 }
 
+// persistConsumerCohort writes the cohort row a publishing daemon's endJob
+// hook would have written, so a reopened store can be served without any
+// in-memory coordinator proof.
+func persistConsumerCohort(t *testing.T, f *contractConsumerFixture) *indexer.ContractPublishedCohort {
+	t.Helper()
+	return persistConsumerCohortFor(t, f, nil, "")
+}
+
+func persistConsumerCohortFor(t *testing.T, f *contractConsumerFixture, selected *graphview.RepoView, checkout string) *indexer.ContractPublishedCohort {
+	t.Helper()
+	repos := []string{"b", "repo"}
+	var captures []*graphview.SelectedContractInputs
+	for _, repo := range repos {
+		var input *graphview.SelectedContractInputs
+		var err error
+		if selected != nil && selected.ID.RepoPrefix != repo {
+			input, err = f.srv.materializer.CaptureContractCompanionInputs(t.Context(), selected, repo, checkout)
+		} else {
+			input, err = f.srv.materializer.CaptureContractInputs(t.Context(), selected, repo, checkout)
+		}
+		require.NoError(t, err)
+		captures = append(captures, input)
+	}
+	proof := &indexer.ContractPublishedCohort{Seq: 1}
+	for _, input := range captures {
+		proof.Witnesses = append(proof.Witnesses, input.Witnesses...)
+	}
+	targets := make([]store_sqlite.StoredContractCohortTarget, 0, len(repos))
+	for _, repo := range repos {
+		input, err := graphview.ComposeSelectedContractInputs(repo, checkout, captures...)
+		require.NoError(t, err)
+		key := graph.ContractAttachmentKey{RepoPrefix: repo, CheckoutID: checkout, InputVersion: input.State.InputVersion, InputFingerprint: input.State.InputFingerprint}
+		header, err := f.store.GetContractAttachmentContext(t.Context(), key)
+		require.NoError(t, err)
+		require.NotNil(t, header)
+		targets = append(targets, store_sqlite.StoredContractCohortTarget{Key: key, PayloadGeneration: header.PayloadGeneration})
+		proof.Targets = append(proof.Targets, indexer.ContractPublishedTarget{Key: key, PayloadGeneration: header.PayloadGeneration})
+	}
+	require.NoError(t, f.store.SaveContractPublishedCohortContext(t.Context(), store_sqlite.StoredContractCohort{
+		CohortKey:   graph.ContractCohortPersistKey(checkout, repos),
+		PublishedAt: 1,
+		Witnesses:   proof.Witnesses,
+		Targets:     targets,
+	}))
+	return proof
+}
+
+// A restarted daemon serves a persisted cohort when nothing moved (the
+// restart case) and when several slots each moved once (the case the legacy
+// one-moved recovery always refused). A slot whose last-published identity
+// postdates the persisted cohort row breaks the ancestry link and the
+// persisted layer refuses.
+func TestContractPersistedCohortServesRestartAndMultiMove(t *testing.T) {
+	for _, kind := range []string{"exact", "two_moved", "unlinked_refuses", "superseded_refuses"} {
+		t.Run(kind, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.sqlite")
+			original, closeOriginal := persistentConsumerFixture(t, path)
+			original.publish(t, nil, "", "/published")
+			proof := persistConsumerCohort(t, original)
+			switch kind {
+			case "unlinked_refuses":
+				// A newer publication the persisted cohort row predates: move
+				// repo, republish it alone, and the later move names the newer
+				// publication — not the cohort — as its previous publication.
+				moveConsumerInput(t, original, "repo-mid")
+				original.publishRowsForTargets(t, nil, "", "/republished", nil, nil, []string{"repo"})
+			case "superseded_refuses":
+				// The cohort's repo slot moved and its current identity won its
+				// own newer (partial) publication: serve the newer key, never
+				// the older cohort.
+				moveConsumerInput(t, original, "repo-mid")
+				original.publishRowsForTargets(t, nil, "", "/republished", nil, nil, []string{"repo"})
+			}
+			closeOriginal()
+			f, _ := persistentConsumerFixture(t, path)
+			absentRecoveryRuntime(t, f)
+			switch kind {
+			case "two_moved":
+				moveConsumerInput(t, f, "repo-new")
+				moveCompanionInput(t, f, "b-new")
+			case "unlinked_refuses":
+				moveConsumerInput(t, f, "repo-new")
+			case "superseded_refuses":
+				moveCompanionInput(t, f, "b-new")
+			}
+			views, openErr := f.srv.materializer.OpenPersistedContractCohort(t.Context(), nil, "", []string{"b", "repo"})
+			if kind == "unlinked_refuses" || kind == "superseded_refuses" {
+				require.ErrorIs(t, openErr, graph.ErrContractProjectionStale)
+				require.Nil(t, views)
+				return
+			}
+			require.NoError(t, openErr)
+			for _, view := range views {
+				view.Close()
+			}
+			binding, recoveredProof, err := f.srv.openContractPredecessorBinding(t.Context(), nil, "", []string{"b", "repo"}, indexer.NewContractActor("", []string{"b", "repo"}))
+			require.NoError(t, err)
+			require.NotNil(t, binding)
+			defer binding.close()
+			require.True(t, binding.served)
+			require.True(t, binding.recovered)
+			require.Nil(t, recoveredProof, "recovered bindings carry no fresh publication proof")
+			for _, target := range proof.Targets {
+				require.Equal(t, target.PayloadGeneration, binding.views[target.Key.RepoPrefix].Attachment.PayloadGeneration)
+			}
+		})
+	}
+}
+
+// An overlay-selected cohort carries a not-found witness for the companion's
+// overlay layer (Found=false, Accepted=false). While that absence is unchanged
+// the slot is provenance, not a move: the persisted cohort must still serve.
+// Regression for the check order — unchanged canonical equality first.
+func TestContractPersistedCohortServesUnchangedAbsentOverlayCompanion(t *testing.T) {
+	f := newContractConsumerFixture(t)
+	selected := recoveryLinkedView(t, f)
+	f.publish(t, selected, viewTestWorktree, "/linked-old")
+	proof := persistConsumerCohortFor(t, f, selected, viewTestWorktree)
+	hasAbsent := false
+	for _, w := range proof.Witnesses {
+		if !w.Found {
+			hasAbsent = true
+		}
+	}
+	require.True(t, hasAbsent, "the linked fixture must carry a not-found companion witness")
+	absentRecoveryRuntime(t, f)
+	views, err := f.srv.materializer.OpenPersistedContractCohort(t.Context(), selected, viewTestWorktree, []string{"b", "repo"})
+	require.NoError(t, err)
+	require.Len(t, views, 2)
+	for _, view := range views {
+		view.Close()
+	}
+	// And the full binding path recovers it as served, never fresh.
+	binding, recoveredProof, err := f.srv.openContractPredecessorBinding(t.Context(), selected, viewTestWorktree, []string{"b", "repo"}, indexer.NewContractActor(viewTestWorktree, []string{"b", "repo"}))
+	require.NoError(t, err)
+	require.NotNil(t, binding)
+	defer binding.close()
+	require.True(t, binding.recovered)
+	require.Nil(t, recoveredProof)
+	require.Equal(t, proof.Targets[0].PayloadGeneration, binding.views["b"].Attachment.PayloadGeneration)
+}
+
 func moveCompanionInput(t *testing.T, f *contractConsumerFixture, fingerprint string) {
 	t.Helper()
 	old := f.states["b"]

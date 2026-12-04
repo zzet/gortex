@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/viewmetrics"
 	"go.uber.org/zap"
@@ -1920,6 +1921,32 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 	if outcome == viewmetrics.ContractJobPublished && len(publication) > 0 && contractPublishedCohortComplete(publication[0]) {
 		owned = cloneContractPublishedCohort(publication[0])
 		owned.Seq = want.seq
+	}
+	if owned != nil && c.options.Store != nil {
+		// Persist the cohort so a restarted daemon can serve it without this
+		// in-memory proof. The row is discovery metadata only — serving
+		// re-validates every target key, payload generation and custody — so a
+		// failed write degrades to pre-persistence behaviour, never to a
+		// mis-serve. Stamps/Census stay in-memory: no consumer reads them.
+		targets := make([]store_sqlite.StoredContractCohortTarget, 0, len(owned.Targets))
+		for _, target := range owned.Targets {
+			targets = append(targets, store_sqlite.StoredContractCohortTarget{Key: target.Key, PayloadGeneration: target.PayloadGeneration})
+		}
+		cohort := store_sqlite.StoredContractCohort{
+			CohortKey:   graph.ContractCohortPersistKey(a.id.Checkout, a.id.Repos()),
+			PublishedAt: c.now().Unix(),
+			Witnesses:   owned.Witnesses,
+			Targets:     targets,
+		}
+		// Detached from the job's context (a canceled job must not lose the
+		// row) but bounded: the write gate can be held by another writer, and
+		// an unbounded wait would stall the actor's job slot and shutdown.
+		persistCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := c.options.Store.SaveContractPublishedCohortContext(persistCtx, cohort)
+		cancel()
+		if err != nil && c.options.Logger != nil {
+			c.options.Logger.Warn("contract cohort persist failed", zap.String("actor", a.id.String()), zap.Error(err))
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
