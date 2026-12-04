@@ -60,6 +60,39 @@ func TestExtractionFingerprintEncoding(t *testing.T) {
 	}
 }
 
+func TestExtractionFingerprintCoreExcludesArtifacts(t *testing.T) {
+	result := fingerprintFixture(2)
+	before, _, ok := extractionFingerprints(result)
+	if !ok || before.core != before.semantic {
+		t.Fatalf("artifact-free fingerprints = %+v, valid %t", before, ok)
+	}
+
+	file := result.Nodes[0].ID
+	artifact := file + "::documentation"
+	result.Nodes = append(result.Nodes, &graph.Node{ID: artifact, Kind: graph.KindDoc, FilePath: file})
+	result.Edges = append(result.Edges, &graph.Edge{From: file, To: artifact, Kind: graph.EdgeDefines, FilePath: file})
+	after, _, ok := extractionFingerprints(result)
+	if !ok || after.core != before.core || after.semantic == before.semantic {
+		t.Fatalf("artifact must change only the semantic digest of this pair; before = %+v, after = %+v, valid %t", before, after, ok)
+	}
+}
+
+func TestExtractionFingerprintPathlessEdgeOwnership(t *testing.T) {
+	result := fingerprintFixture(2)
+	edge := result.Edges[0]
+	edge.FilePath = ""
+	owned, _, ok := extractionFingerprints(result)
+	if !ok || owned.rawEdges == "" {
+		t.Fatalf("pathless edge with an owned source must retain its proof; got %+v, valid %t", owned, ok)
+	}
+
+	edge.From = "unresolved::external"
+	unowned, _, ok := extractionFingerprints(result)
+	if !ok || unowned.rawEdges != "" {
+		t.Fatalf("pathless edge with an unknown source must not get a proof; got %+v, valid %t", unowned, ok)
+	}
+}
+
 func BenchmarkExtractionFingerprints(b *testing.B) {
 	result := fingerprintFixture(128)
 	b.ReportAllocs()

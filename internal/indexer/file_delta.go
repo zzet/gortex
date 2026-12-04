@@ -563,33 +563,33 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 	if result == nil {
 		return fileDeltaFingerprints{}, derivedFingerprints{}, false
 	}
-	rawNodeIDs := make(map[string]struct{}, len(result.Nodes))
+	var rawNodeIDs, artifactIDs map[string]struct{}
 	rawFilePath := ""
 	fileAnchors := 0
 	for _, node := range result.Nodes {
-		if node != nil {
-			rawNodeIDs[node.ID] = struct{}{}
-			if node.Kind == graph.KindFile {
-				rawFilePath = node.FilePath
-				fileAnchors++
-			}
-		}
-	}
-	var artifactIDs map[string]struct{}
-	for _, node := range result.Nodes {
-		if node == nil || !isArtifactNodeKind(node.Kind) {
+		if node == nil {
 			continue
 		}
-		if artifactIDs == nil {
-			artifactIDs = make(map[string]struct{})
+		if node.Kind == graph.KindFile {
+			rawFilePath = node.FilePath
+			fileAnchors++
 		}
-		artifactIDs[node.ID] = struct{}{}
+		if isArtifactNodeKind(node.Kind) {
+			if artifactIDs == nil {
+				artifactIDs = make(map[string]struct{})
+			}
+			artifactIDs[node.ID] = struct{}{}
+		}
 	}
 
 	capacity := len(result.Nodes) + len(result.Edges)
 	metadataRows := make([]fingerprintDigest, 0, capacity)
 	semanticRows := make([]fingerprintDigest, 0, capacity)
-	coreRows := make([]fingerprintDigest, 0, capacity)
+	// Core and semantic rows differ only if some rows belong to artifacts.
+	var coreRows []fingerprintDigest
+	if artifactIDs != nil {
+		coreRows = make([]fingerprintDigest, 0, capacity)
+	}
 	var declarations, imports, runtimeRows, artifacts, hierarchy []fingerprintDigest
 	h := newFingerprintHasher()
 	rawEdgesSupported := fileAnchors == 1 && rawFilePath != ""
@@ -608,8 +608,8 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		if !ok {
 			return fileDeltaFingerprints{}, derivedFingerprints{}, false
 		}
-		artifact := false
-		if _, artifact = artifactIDs[node.ID]; !artifact {
+		_, artifact := artifactIDs[node.ID]
+		if artifactIDs != nil && !artifact {
 			coreRows = append(coreRows, semantic)
 		}
 		derived := semantic
@@ -645,7 +645,16 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		if edge.FilePath != "" && edge.FilePath != rawFilePath {
 			rawEdgesSupported = false
 		}
-		if edge.FilePath == "" {
+		if rawEdgesSupported && edge.FilePath == "" {
+			// Only pathless edges need the source-node ownership index.
+			if rawNodeIDs == nil {
+				rawNodeIDs = make(map[string]struct{}, len(result.Nodes))
+				for _, node := range result.Nodes {
+					if node != nil {
+						rawNodeIDs[node.ID] = struct{}{}
+					}
+				}
+			}
 			if _, owned := rawNodeIDs[edge.From]; !owned {
 				rawEdgesSupported = false
 			}
@@ -665,7 +674,8 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		// Preserve raw extraction order and every Edge field, including the
 		// response-only fields omitted by the established metadata digest.
 		// Conflicting duplicate storage keys can have order-dependent winners.
-		_, _ = rawEdges.Write(metadata[:])
+		copy(rawEdges.scratch[:], metadata[:])
+		_, _ = rawEdges.Write(rawEdges.scratch[:len(metadata)])
 		writeFingerprintString(rawEdges, edge.Context)
 		writeFingerprintString(rawEdges, edge.ReturnUsage)
 		writeFingerprintString(rawEdges, edge.Via)
@@ -676,7 +686,7 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		}
 		_, fromArtifact := artifactIDs[edge.From]
 		_, toArtifact := artifactIDs[edge.To]
-		if !fromArtifact && !toArtifact {
+		if artifactIDs != nil && !fromArtifact && !toArtifact {
 			coreRows = append(coreRows, semantic)
 		}
 		derived := semantic
@@ -706,11 +716,16 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 	if rawEdgesSupported {
 		rawProof = "v1:" + hex.EncodeToString(rawEdges.Sum(nil))
 	}
+	semantic := stableFingerprintDigests(semanticRows)
+	core := semantic
+	if artifactIDs != nil {
+		core = stableFingerprintDigests(coreRows)
+	}
 	return fileDeltaFingerprints{
 		rawEdges: rawProof,
 		metadata: stableFingerprintDigests(metadataRows),
-		semantic: stableFingerprintDigests(semanticRows),
-		core:     stableFingerprintDigests(coreRows),
+		semantic: semantic,
+		core:     core,
 	}, derivedFingerprints{
 		declarations: stableFingerprintDigests(declarations),
 		imports:      stableFingerprintDigests(imports),
