@@ -283,7 +283,7 @@ func waitExportRelistsBounded(t *testing.T, p *Provider, timeout time.Duration) 
 // interactive preemptions, restoring cached export hits for subsequent passes.
 func TestExportRelistRetriesAStalledBackgroundListingAtNormalPriority(t *testing.T) {
 	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "")
-	background, normal := warmupBuildFlags(), targetedWarmupBuildFlags()
+	background, normal := warmupBuildFlags(t.Context()), targetedWarmupBuildFlags()
 	if slices.Equal(background, normal) {
 		t.Skip("background and normal priority listings are indistinguishable on this host")
 	}

@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"runtime"
 	"strings"
 	"testing"
@@ -95,9 +96,13 @@ func TestQuoteGoToolexecArg(t *testing.T) {
 }
 
 func TestLowPriorityToolexecEnvDisable(t *testing.T) {
+	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "")
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Empty(t, LowPriorityToolexec(canceledCtx))
 	if runtime.GOOS != "windows" {
-		require.Empty(t, LowPriorityToolexec())
+		require.Empty(t, LowPriorityToolexec(t.Context()))
 	}
 	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "off")
-	require.Empty(t, LowPriorityToolexec())
+	require.Empty(t, LowPriorityToolexec(t.Context()))
 }

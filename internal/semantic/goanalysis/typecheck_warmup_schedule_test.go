@@ -1,6 +1,7 @@
 package goanalysis
 
 import (
+	"context"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -254,20 +255,31 @@ func TestTypecheckCacheWarmupsRunOneAtATime(t *testing.T) {
 // with those flags succeeds (the fixture tests above list through them too).
 func TestWarmupBuildFlagsRunToolsAtLowPriority(t *testing.T) {
 	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "")
-	flags := warmupBuildFlags()
+	t.Run("canceled_context", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.Empty(t, lowPriorityToolexec(canceledCtx))
+		canceledFlags := warmupBuildFlags(canceledCtx)
+		require.Len(t, canceledFlags, 1, "flags %v", canceledFlags)
+		require.True(t, strings.HasPrefix(canceledFlags[0], "-p="), "flags %v", canceledFlags)
+		for _, f := range canceledFlags {
+			require.False(t, strings.HasPrefix(f, "-toolexec="), "canceled flags must omit -toolexec=: %v", canceledFlags)
+		}
+	})
+	flags := warmupBuildFlags(t.Context())
 	require.True(t, strings.HasPrefix(flags[0], "-p="), "flags %v", flags)
 	switch runtime.GOOS {
 	case "plan9", "js", "wasip1":
 		require.Len(t, flags, 1, "flags %v", flags)
 		return
 	case "windows":
-		wrapper := lowPriorityToolexec()
+		wrapper := lowPriorityToolexec(t.Context())
 		require.NotEmpty(t, wrapper, "windows low-priority toolexec wrapper must be available")
 		require.Contains(t, flags, "-toolexec="+wrapper)
 	case "darwin":
 		require.Contains(t, flags, "-toolexec=/usr/sbin/taskpolicy -b")
 	default:
-		if wrapper := lowPriorityToolexec(); wrapper != "" {
+		if wrapper := lowPriorityToolexec(t.Context()); wrapper != "" {
 			require.Contains(t, flags, "-toolexec="+wrapper)
 			require.True(t, strings.HasSuffix(wrapper, "nice -n 19"), "wrapper %q", wrapper)
 		}
@@ -288,8 +300,8 @@ func TestWarmupBuildFlagsRunToolsAtLowPriority(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Run("env_disable", func(t *testing.T) {
 			t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "off")
-			require.Empty(t, lowPriorityToolexec())
-			disabledFlags := warmupBuildFlags()
+			require.Empty(t, lowPriorityToolexec(t.Context()))
+			disabledFlags := warmupBuildFlags(t.Context())
 			require.Len(t, disabledFlags, 1, "flags %v", disabledFlags)
 			require.True(t, strings.HasPrefix(disabledFlags[0], "-p="), "flags %v", disabledFlags)
 		})

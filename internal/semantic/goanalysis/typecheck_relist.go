@@ -156,14 +156,22 @@ func (p *Provider) runExportRelist(parent context.Context, st *checkoutTypecheck
 				}
 			}
 		}
+		listCtx, stalled := p.backgroundListingDeadline(ctx, !escalated)
 		var flags []string
 		if escalated {
 			flags = targetedWarmupBuildFlags()
 		} else {
-			flags = warmupBuildFlags()
+			flags = warmupBuildFlags(listCtx)
 		}
-		listCtx, stalled := p.backgroundListingDeadline(ctx, !escalated)
-		listing, err := p.runListing(listCtx, dir, patterns, flags)
+		var (
+			listing *tcListing
+			err     error
+		)
+		if listCtx.Err() != nil {
+			err = listCtx.Err()
+		} else {
+			listing, err = p.runListing(listCtx, dir, patterns, flags)
+		}
 		preempted := ctx.Err() != nil
 		stall := stalled() && !preempted
 		cancel()

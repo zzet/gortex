@@ -405,9 +405,9 @@ func backgroundBuildParallelism() int {
 // warmupBuildFlags keeps the warm-up's go command to a small build
 // parallelism — a quarter of the CPUs, at most GOMAXPROCS, at least one —
 // and runs every tool it invokes at the lowest priority (lowPriorityToolexec).
-func warmupBuildFlags() []string {
+func warmupBuildFlags(ctx context.Context) []string {
 	flags := []string{"-p=" + strconv.Itoa(backgroundBuildParallelism())}
-	if wrapper := lowPriorityToolexec(); wrapper != "" {
+	if wrapper := lowPriorityToolexec(ctx); wrapper != "" {
 		flags = append(flags, "-toolexec="+wrapper)
 	}
 	return flags
@@ -458,9 +458,12 @@ var unixLowPriorityToolexec = sync.OnceValue(func() string {
 // wrapped tools and their descendants; direct children spawned by go.exe
 // outside -toolexec (such as C compilers in Builder.ccompile) remain outside
 // that job because listings cancel through packages.Load.
-func lowPriorityToolexec() string {
+func lowPriorityToolexec(ctx context.Context) string {
+	if ctx != nil && ctx.Err() != nil {
+		return ""
+	}
 	if runtime.GOOS == "windows" {
-		return platform.LowPriorityToolexec()
+		return platform.LowPriorityToolexec(ctx)
 	}
 	return unixLowPriorityToolexec()
 }
@@ -966,12 +969,6 @@ func (p *Provider) runWarmup(e *checkoutWarmup) {
 		r.mu.Lock()
 		escalated := e.escalate
 		r.mu.Unlock()
-		var flags []string
-		if targetedBatch || escalated {
-			flags = targetedWarmupBuildFlags()
-		} else {
-			flags = warmupBuildFlags()
-		}
 		if targetedBatch {
 			r.mu.Lock()
 			e.inflight = map[string]bool{}
@@ -982,7 +979,21 @@ func (p *Provider) runWarmup(e *checkoutWarmup) {
 			r.mu.Unlock()
 		}
 		listCtx, stalled := p.backgroundListingDeadline(ctx, !targetedBatch && !escalated)
-		listing, err := p.runListing(listCtx, e.loadDir, batch, flags)
+		var flags []string
+		if targetedBatch || escalated {
+			flags = targetedWarmupBuildFlags()
+		} else {
+			flags = warmupBuildFlags(listCtx)
+		}
+		var (
+			listing *tcListing
+			err     error
+		)
+		if listCtx.Err() != nil {
+			err = listCtx.Err()
+		} else {
+			listing, err = p.runListing(listCtx, e.loadDir, batch, flags)
+		}
 		preempted := ctx.Err() != nil
 		stall := stalled() && !preempted
 		cancel()

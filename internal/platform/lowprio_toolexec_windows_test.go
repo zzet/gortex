@@ -5,6 +5,7 @@ package platform
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -108,7 +110,7 @@ func TestWindowsLowPriorityWrapperSourceVetsAndCrossBuildsAllWindowsArches(t *te
 
 func TestWindowsLowPriorityToolexecChildPriorityCacheReuseAndCorruptRecovery(t *testing.T) {
 	cacheDir := filepath.Join(t.TempDir(), "dir with 'spaces' and quotes")
-	exePath, quoted := ensureWindowsLowPriorityToolexec(cacheDir)
+	exePath, quoted := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.NotEmpty(t, exePath)
 	require.NotEmpty(t, quoted)
 	require.Equal(t, exePath, unquoteGoToolexecArg(quoted))
@@ -208,7 +210,7 @@ func main() {
 	}
 
 	vol1, hi1, lo1 := fileObjectIdentity(t, exePath)
-	exePath2, quoted2 := ensureWindowsLowPriorityToolexec(cacheDir)
+	exePath2, quoted2 := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.Equal(t, exePath, exePath2)
 	require.Equal(t, quoted, quoted2)
 	vol2, hi2, lo2 := fileObjectIdentity(t, exePath2)
@@ -219,11 +221,11 @@ func main() {
 	// ensureWindowsLowPriorityToolexec replaces it atomically once the staged
 	// rebuild passes --probe (without deleting exePath before rebuild).
 	require.NoError(t, os.WriteFile(exePath, []byte("corrupt-not-a-pe-binary"), 0o600))
-	require.False(t, probeLowPriorityToolexec(exePath))
-	rebuiltPath, rebuiltQuoted := ensureWindowsLowPriorityToolexec(cacheDir)
+	require.False(t, probeLowPriorityToolexec(t.Context(), exePath))
+	rebuiltPath, rebuiltQuoted := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.Equal(t, exePath, rebuiltPath)
 	require.Equal(t, quoted, rebuiltQuoted)
-	require.True(t, probeLowPriorityToolexec(rebuiltPath))
+	require.True(t, probeLowPriorityToolexec(t.Context(), rebuiltPath))
 }
 
 func TestWindowsLowPriorityToolexecPreservesCachedHelperStillInUse(t *testing.T) {
@@ -234,7 +236,7 @@ func TestWindowsLowPriorityToolexecPreservesCachedHelperStillInUse(t *testing.T)
 		windowsLowPrioMu.Unlock()
 	})
 
-	exePath, quoted := ensureWindowsLowPriorityToolexec(cacheDir)
+	exePath, quoted := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.NotEmpty(t, exePath)
 	require.NotEmpty(t, quoted)
 
@@ -244,7 +246,7 @@ func TestWindowsLowPriorityToolexecPreservesCachedHelperStillInUse(t *testing.T)
 	require.NotEqual(t, filepath.Base(exePath), filepath.Base(olderSibling))
 	require.NoError(t, os.WriteFile(olderSibling, helperBytes, 0o700))
 
-	require.True(t, probeLowPriorityToolexec(olderSibling))
+	require.True(t, probeLowPriorityToolexec(t.Context(), olderSibling))
 	oldVol, oldHi, oldLo := fileObjectIdentity(t, olderSibling)
 
 	oldTime := time.Now().Add(-30 * 24 * time.Hour)
@@ -259,32 +261,32 @@ func TestWindowsLowPriorityToolexecPreservesCachedHelperStillInUse(t *testing.T)
 	}
 	windowsLowPrioMu.Unlock()
 
-	require.Equal(t, olderQuoted, cachedWindowsLowPriorityToolexec(cacheDir))
+	require.Equal(t, olderQuoted, cachedWindowsLowPriorityToolexec(t.Context(), cacheDir))
 	infoBefore, err := os.Stat(olderSibling)
 	require.NoError(t, err)
 	require.Greater(t, time.Since(infoBefore.ModTime()), 29*24*time.Hour)
 
 	// Newer daemon warm disk-cache hit in the same cacheDir.
-	gotExe1, gotQuoted1 := ensureWindowsLowPriorityToolexec(cacheDir)
+	gotExe1, gotQuoted1 := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.Equal(t, exePath, gotExe1)
 	require.Equal(t, quoted, gotQuoted1)
 
 	// Newer daemon cold build + atomic publish in the same cacheDir.
 	require.NoError(t, os.Remove(exePath))
-	gotExe2, gotQuoted2 := ensureWindowsLowPriorityToolexec(cacheDir)
+	gotExe2, gotQuoted2 := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.Equal(t, exePath, gotExe2)
 	require.Equal(t, quoted, gotQuoted2)
-	require.True(t, probeLowPriorityToolexec(gotExe2))
+	require.True(t, probeLowPriorityToolexec(t.Context(), gotExe2))
 
 	// Older daemon's aged cached helper must remain intact and functional.
-	require.Equal(t, olderQuoted, cachedWindowsLowPriorityToolexec(cacheDir))
+	require.Equal(t, olderQuoted, cachedWindowsLowPriorityToolexec(t.Context(), cacheDir))
 	curVol, curHi, curLo := fileObjectIdentity(t, olderSibling)
 	require.Equal(t, [3]uint32{oldVol, oldHi, oldLo}, [3]uint32{curVol, curHi, curLo},
 		"aged cached helper still in use by an older daemon must not be deleted or overwritten")
 	infoAfter, err := os.Stat(olderSibling)
 	require.NoError(t, err)
 	require.Greater(t, time.Since(infoAfter.ModTime()), 29*24*time.Hour)
-	require.True(t, probeLowPriorityToolexec(olderSibling))
+	require.True(t, probeLowPriorityToolexec(t.Context(), olderSibling))
 
 	goBin, err := exec.LookPath("go")
 	require.NoError(t, err)
@@ -301,32 +303,32 @@ func TestWindowsLowPriorityToolexecFollowsLocalAppDataAndRecoversDeletedBinary(t
 
 	dir1 := t.TempDir()
 	t.Setenv("LocalAppData", dir1)
-	quoted1 := LowPriorityToolexec()
+	quoted1 := LowPriorityToolexec(t.Context())
 	require.NotEmpty(t, quoted1)
 	exe1 := unquoteGoToolexecArg(quoted1)
 	require.True(t, strings.HasPrefix(strings.ToLower(filepath.Clean(exe1)), strings.ToLower(filepath.Clean(dir1))),
 		"expected %q inside %q", exe1, dir1)
-	require.True(t, probeLowPriorityToolexec(exe1))
+	require.True(t, probeLowPriorityToolexec(t.Context(), exe1))
 
 	require.NoError(t, os.RemoveAll(dir1))
 
 	dir2 := t.TempDir()
 	t.Setenv("LocalAppData", dir2)
-	quoted2 := LowPriorityToolexec()
+	quoted2 := LowPriorityToolexec(t.Context())
 	require.NotEmpty(t, quoted2)
 	exe2 := unquoteGoToolexecArg(quoted2)
 	require.True(t, strings.HasPrefix(strings.ToLower(filepath.Clean(exe2)), strings.ToLower(filepath.Clean(dir2))),
 		"expected %q inside %q", exe2, dir2)
-	require.True(t, probeLowPriorityToolexec(exe2))
+	require.True(t, probeLowPriorityToolexec(t.Context(), exe2))
 
 	require.NoError(t, os.Remove(exe2))
 	_, err := os.Stat(exe2)
 	require.True(t, os.IsNotExist(err))
 
-	quoted3 := LowPriorityToolexec()
+	quoted3 := LowPriorityToolexec(t.Context())
 	require.Equal(t, quoted2, quoted3)
 	exe3 := unquoteGoToolexecArg(quoted3)
-	require.True(t, probeLowPriorityToolexec(exe3))
+	require.True(t, probeLowPriorityToolexec(t.Context(), exe3))
 }
 
 // TestWindowsLowPriorityToolexecLowersParentGoAndKillsWrappedSubtreeOnParentExit
@@ -338,7 +340,7 @@ func TestWindowsLowPriorityToolexecFollowsLocalAppDataAndRecoversDeletedBinary(t
 // go.exe live outside the wrapper's Job Object).
 func TestWindowsLowPriorityToolexecLowersParentGoAndKillsWrappedSubtreeOnParentExit(t *testing.T) {
 	cacheDir := t.TempDir()
-	exePath, _ := ensureWindowsLowPriorityToolexec(cacheDir)
+	exePath, _ := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.NotEmpty(t, exePath)
 
 	binDir := t.TempDir()
@@ -608,7 +610,7 @@ func main() {
 
 func TestWindowsLowPriorityToolexecWorksWithSpacedPathInGoList(t *testing.T) {
 	cacheDir := filepath.Join(t.TempDir(), "cache dir with spaces")
-	exePath, quoted := ensureWindowsLowPriorityToolexec(cacheDir)
+	exePath, quoted := ensureWindowsLowPriorityToolexec(t.Context(), cacheDir)
 	require.NotEmpty(t, exePath)
 	require.NotEmpty(t, quoted)
 	require.True(t, strings.HasPrefix(quoted, `"`))
@@ -639,4 +641,499 @@ func TestWindowsLowPriorityToolexecWorksWithSpacedPathInGoList(t *testing.T) {
 	plainPath, plainBytes := runList()
 	require.Equal(t, plainPath, wrappedPath, "toolexec wrapper must produce identical GOCACHE ExportFile path")
 	require.Equal(t, plainBytes, wrappedBytes, "toolexec wrapper must produce byte-for-byte identical ExportFile")
+}
+
+func openTestProcessHandle(pid int) windows.Handle {
+	if pid <= 0 {
+		return 0
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		// Process already exited and was reaped.
+		return 0
+	}
+	return h
+}
+
+func waitTestProcessExit(t *testing.T, h windows.Handle, timeout time.Duration, label string) {
+	t.Helper()
+	if h == 0 {
+		return
+	}
+	status, err := windows.WaitForSingleObject(h, uint32(timeout.Milliseconds()))
+	require.NoError(t, err, "WaitForSingleObject(%s)", label)
+	require.Equal(t, uint32(windows.WAIT_OBJECT_0), status, "%s did not exit within %v", label, timeout)
+}
+
+func cleanupTestProcessHandles(handles []windows.Handle) {
+	for _, h := range handles {
+		if h == 0 {
+			continue
+		}
+		if status, err := windows.WaitForSingleObject(h, 0); err == nil && status != windows.WAIT_OBJECT_0 {
+			_ = windows.TerminateProcess(h, 1)
+			_, _ = windows.WaitForSingleObject(h, 5000)
+		}
+		_ = windows.CloseHandle(h)
+	}
+}
+
+func waitAndParseReadyFile(t *testing.T, path string) map[string]string {
+	t.Helper()
+	var raw []byte
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false
+		}
+		raw = data
+		return true
+	}, 15*time.Second, 10*time.Millisecond, "timed out waiting for ready file %s", path)
+	out := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if k, v, ok := strings.Cut(line, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func TestWindowsLowPriorityToolexecColdPrepareCancellationAndBuildFlags(t *testing.T) {
+	realGoBin, err := exec.LookPath("go")
+	require.NoError(t, err)
+
+	fakeBinDir := t.TempDir()
+	fakeGoExe := buildTestHelperBinary(t, fakeBinDir, "go.exe", `package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var (
+	kernel32             = syscall.NewLazyDLL("kernel32.dll")
+	procGetPriorityClass = kernel32.NewProc("GetPriorityClass")
+)
+
+func writeAtomic(path, content string) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "__sleep_child__" {
+		time.Sleep(60 * time.Second)
+		return
+	}
+	blockFile := os.Getenv("GORTEX_TEST_BLOCK_FILE")
+	if len(os.Args) >= 2 && os.Args[1] == "build" && blockFile != "" {
+		if _, err := os.Stat(blockFile); err == nil {
+			cur, _ := syscall.GetCurrentProcess()
+			prio, _, _ := procGetPriorityClass.Call(uintptr(cur))
+			child := exec.Command(os.Args[0], "__sleep_child__")
+			child.SysProcAttr = &syscall.SysProcAttr{
+				HideWindow:    true,
+				CreationFlags: 0x08000000,
+			}
+			if err := child.Start(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(3)
+			}
+			readyFile := os.Getenv("GORTEX_TEST_READY_FILE")
+			if readyFile != "" {
+				payload := fmt.Sprintf(
+					"PRIO=0x%x\nARGS=%s\nGO_PID=%d\nCHILD_PID=%d\n",
+					prio,
+					strings.Join(os.Args[1:], "\x1f"),
+					os.Getpid(),
+					child.Process.Pid,
+				)
+				if err := writeAtomic(readyFile, payload); err != nil {
+					_ = child.Process.Kill()
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(4)
+				}
+			}
+			time.Sleep(60 * time.Second)
+			_ = child.Process.Kill()
+			return
+		}
+	}
+
+	realGo := os.Getenv("GORTEX_TEST_REAL_GO")
+	if realGo == "" {
+		fmt.Fprintln(os.Stderr, "missing GORTEX_TEST_REAL_GO")
+		os.Exit(2)
+	}
+	cmd := exec.Command(realGo, os.Args[1:]...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code := exitErr.ExitCode()
+			if code < 0 {
+				code = 1
+			}
+			os.Exit(code)
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+`)
+
+	probeDir := t.TempDir()
+	probeSleeperExe := buildTestHelperBinary(t, probeDir, "probe-sleeper.exe", `package main
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+	"time"
+)
+
+var (
+	kernel32             = syscall.NewLazyDLL("kernel32.dll")
+	procGetPriorityClass = kernel32.NewProc("GetPriorityClass")
+)
+
+func writeAtomic(path, content string) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func main() {
+	if len(os.Args) != 2 || os.Args[1] != "--probe" {
+		os.Exit(2)
+	}
+	cur, _ := syscall.GetCurrentProcess()
+	prio, _, _ := procGetPriorityClass.Call(uintptr(cur))
+	readyFile := os.Getenv("GORTEX_TEST_PROBE_READY_FILE")
+	if readyFile != "" {
+		payload := fmt.Sprintf("PROBE_PID=%d\nPROBE_PRIO=0x%x\n", os.Getpid(), prio)
+		if err := writeAtomic(readyFile, payload); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(3)
+		}
+	}
+	time.Sleep(60 * time.Second)
+}
+`)
+
+	// Warm up Windows Defender scan on fakeGo.exe and probeSleeper.exe once up
+	// front before PATH redirection and timed assertions start.
+	warmCmd := exec.Command(fakeGoExe, "version")
+	warmCmd.Env = append(os.Environ(), "GORTEX_TEST_REAL_GO="+realGoBin)
+	ConfigureBackgroundCommand(warmCmd)
+	warmOut, err := warmCmd.CombinedOutput()
+	require.NoError(t, err, "fakeGo version warm-up failed:\n%s", string(warmOut))
+
+	probeWarmCmd := exec.Command(probeSleeperExe)
+	ConfigureBackgroundCommand(probeWarmCmd)
+	_ = probeWarmCmd.Run()
+
+	origPATH := os.Getenv("PATH")
+	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "")
+	t.Setenv("GORTEX_TEST_REAL_GO", realGoBin)
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+origPATH)
+
+	t.Run("cancel_during_cold_build_and_recover", func(t *testing.T) {
+		localAppData := t.TempDir()
+		cacheDir := filepath.Clean(filepath.Join(localAppData, "gortex", "toolexec"))
+		ctrlDir := t.TempDir()
+		blockFlagFile := filepath.Join(ctrlDir, "block")
+		readyFile := filepath.Join(ctrlDir, "ready")
+
+		t.Setenv("LocalAppData", localAppData)
+		t.Setenv("GORTEX_TEST_BLOCK_FILE", blockFlagFile)
+		t.Setenv("GORTEX_TEST_READY_FILE", readyFile)
+		require.NoError(t, os.WriteFile(blockFlagFile, []byte("1"), 0o600))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		resCh := make(chan string, 1)
+		var (
+			wg        sync.WaitGroup
+			handlesMu sync.Mutex
+			handles   []windows.Handle
+		)
+		t.Cleanup(func() {
+			cancel()
+			wg.Wait()
+			handlesMu.Lock()
+			toClose := append([]windows.Handle(nil), handles...)
+			handles = nil
+			handlesMu.Unlock()
+			cleanupTestProcessHandles(toClose)
+			windowsLowPrioMu.Lock()
+			_, stillInFlight := windowsLowPrioInFlight[cacheDir]
+			delete(windowsLowPrioByDir, cacheDir)
+			windowsLowPrioMu.Unlock()
+			require.False(t, stillInFlight, "windowsLowPrioInFlight must be empty for %s", cacheDir)
+		})
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resCh <- LowPriorityToolexec(ctx)
+		}()
+
+		kv := waitAndParseReadyFile(t, readyFile)
+		goPID, err := strconv.Atoi(kv["GO_PID"])
+		require.NoError(t, err, "GO_PID=%q", kv["GO_PID"])
+		childPID, err := strconv.Atoi(kv["CHILD_PID"])
+		require.NoError(t, err, "CHILD_PID=%q", kv["CHILD_PID"])
+
+		hGo := openTestProcessHandle(goPID)
+		hChild := openTestProcessHandle(childPID)
+		handlesMu.Lock()
+		handles = append(handles, hGo, hChild)
+		handlesMu.Unlock()
+
+		require.Equal(t, fmt.Sprintf("0x%x", windows.IDLE_PRIORITY_CLASS), kv["PRIO"],
+			"cold helper go build must run at IDLE_PRIORITY_CLASS")
+		args := strings.Split(kv["ARGS"], "\x1f")
+		require.Contains(t, args, "-p="+strconv.Itoa(helperBuildParallelism()),
+			"cold helper go build must cap parallelism: %v", args)
+
+		cancel()
+
+		select {
+		case got := <-resCh:
+			require.Empty(t, got, "canceled cold helper build must return empty string")
+		case <-time.After(5 * time.Second):
+			t.Fatal("LowPriorityToolexec did not return promptly after context cancel")
+		}
+
+		waitTestProcessExit(t, hGo, 5*time.Second, "go.exe")
+		waitTestProcessExit(t, hChild, 5*time.Second, "child sleeper")
+
+		entries, err := os.ReadDir(cacheDir)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			require.False(t, strings.HasPrefix(entry.Name(), "build-"),
+				"leftover build temp dir after cancel: %q", entry.Name())
+		}
+
+		require.NoError(t, os.Remove(blockFlagFile))
+		got := LowPriorityToolexec(t.Context())
+		require.NotEmpty(t, got, "caller cancellation must not poison retryAfter cooldown")
+		require.True(t, probeLowPriorityToolexec(t.Context(), unquoteGoToolexecArg(got)))
+	})
+
+	t.Run("concurrent_waiter_cancels_while_cold_build_runs", func(t *testing.T) {
+		localAppData := t.TempDir()
+		cacheDir := filepath.Clean(filepath.Join(localAppData, "gortex", "toolexec"))
+		ctrlDir := t.TempDir()
+		blockFlagFile := filepath.Join(ctrlDir, "block")
+		readyFile := filepath.Join(ctrlDir, "ready")
+
+		t.Setenv("LocalAppData", localAppData)
+		t.Setenv("GORTEX_TEST_BLOCK_FILE", blockFlagFile)
+		t.Setenv("GORTEX_TEST_READY_FILE", readyFile)
+		require.NoError(t, os.WriteFile(blockFlagFile, []byte("1"), 0o600))
+
+		ctxA, cancelA := context.WithCancel(t.Context())
+		ctxB, cancelB := context.WithCancel(t.Context())
+		resChA := make(chan string, 1)
+		resChB := make(chan string, 1)
+		var (
+			wg        sync.WaitGroup
+			handlesMu sync.Mutex
+			handles   []windows.Handle
+		)
+		t.Cleanup(func() {
+			cancelB()
+			cancelA()
+			wg.Wait()
+			handlesMu.Lock()
+			toClose := append([]windows.Handle(nil), handles...)
+			handles = nil
+			handlesMu.Unlock()
+			cleanupTestProcessHandles(toClose)
+			windowsLowPrioMu.Lock()
+			_, stillInFlight := windowsLowPrioInFlight[cacheDir]
+			delete(windowsLowPrioByDir, cacheDir)
+			windowsLowPrioMu.Unlock()
+			require.False(t, stillInFlight, "windowsLowPrioInFlight must be empty for %s", cacheDir)
+		})
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resChA <- LowPriorityToolexec(ctxA)
+		}()
+
+		kv := waitAndParseReadyFile(t, readyFile)
+		goPID, err := strconv.Atoi(kv["GO_PID"])
+		require.NoError(t, err, "GO_PID=%q", kv["GO_PID"])
+		childPID, err := strconv.Atoi(kv["CHILD_PID"])
+		require.NoError(t, err, "CHILD_PID=%q", kv["CHILD_PID"])
+
+		hGo := openTestProcessHandle(goPID)
+		hChild := openTestProcessHandle(childPID)
+		handlesMu.Lock()
+		handles = append(handles, hGo, hChild)
+		handlesMu.Unlock()
+		require.NotEqual(t, windows.Handle(0), hGo, "go.exe should still be running")
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resChB <- LowPriorityToolexec(ctxB)
+		}()
+
+		time.Sleep(50 * time.Millisecond)
+		cancelB()
+
+		select {
+		case gotB := <-resChB:
+			require.Empty(t, gotB, "canceled waiter must return empty string")
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter B did not unblock promptly on ctxB cancel")
+		}
+
+		select {
+		case gotA := <-resChA:
+			t.Fatalf("caller A returned unexpectedly when waiter B canceled: %q", gotA)
+		default:
+		}
+
+		status, waitErr := windows.WaitForSingleObject(hGo, 0)
+		require.NoError(t, waitErr)
+		require.Equal(t, uint32(windows.WAIT_TIMEOUT), status,
+			"go.exe must remain running when only waiter B cancels")
+
+		cancelA()
+
+		select {
+		case gotA := <-resChA:
+			require.Empty(t, gotA, "canceled caller A must return empty string")
+		case <-time.After(5 * time.Second):
+			t.Fatal("caller A did not return promptly after ctxA cancel")
+		}
+
+		waitTestProcessExit(t, hGo, 5*time.Second, "go.exe")
+		waitTestProcessExit(t, hChild, 5*time.Second, "child sleeper")
+	})
+
+	t.Run("pre_canceled_context_does_not_invoke_go_build", func(t *testing.T) {
+		localAppData := t.TempDir()
+		cacheDir := filepath.Clean(filepath.Join(localAppData, "gortex", "toolexec"))
+		ctrlDir := t.TempDir()
+		blockFlagFile := filepath.Join(ctrlDir, "block")
+		readyFile := filepath.Join(ctrlDir, "ready")
+
+		t.Setenv("LocalAppData", localAppData)
+		t.Setenv("GORTEX_TEST_BLOCK_FILE", blockFlagFile)
+		t.Setenv("GORTEX_TEST_READY_FILE", readyFile)
+		require.NoError(t, os.WriteFile(blockFlagFile, []byte("1"), 0o600))
+
+		t.Cleanup(func() {
+			windowsLowPrioMu.Lock()
+			_, stillInFlight := windowsLowPrioInFlight[cacheDir]
+			delete(windowsLowPrioByDir, cacheDir)
+			windowsLowPrioMu.Unlock()
+			require.False(t, stillInFlight, "windowsLowPrioInFlight must be empty for %s", cacheDir)
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		require.Empty(t, LowPriorityToolexec(ctx))
+		_, statErr := os.Stat(readyFile)
+		require.True(t, os.IsNotExist(statErr), "pre-canceled context must not invoke go build")
+	})
+
+	t.Run("cancel_during_cold_probe", func(t *testing.T) {
+		cacheDir := filepath.Clean(t.TempDir())
+		ctrlDir := t.TempDir()
+		blockFlagFile := filepath.Join(ctrlDir, "block")
+		buildReadyFile := filepath.Join(ctrlDir, "build-ready")
+		probeReadyFile := filepath.Join(ctrlDir, "probe-ready")
+
+		t.Setenv("GORTEX_TEST_BLOCK_FILE", blockFlagFile)
+		t.Setenv("GORTEX_TEST_READY_FILE", buildReadyFile)
+		t.Setenv("GORTEX_TEST_PROBE_READY_FILE", probeReadyFile)
+
+		probeBytes, err := os.ReadFile(probeSleeperExe)
+		require.NoError(t, err)
+		targetExe := windowsLowPriorityToolexecPath(cacheDir)
+		require.NoError(t, os.WriteFile(targetExe, probeBytes, 0o700))
+		require.NoError(t, os.WriteFile(blockFlagFile, []byte("1"), 0o600))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		type ensureRes struct {
+			exePath string
+			quoted  string
+		}
+		resCh := make(chan ensureRes, 1)
+		var (
+			wg        sync.WaitGroup
+			handlesMu sync.Mutex
+			handles   []windows.Handle
+		)
+		t.Cleanup(func() {
+			cancel()
+			wg.Wait()
+			handlesMu.Lock()
+			toClose := append([]windows.Handle(nil), handles...)
+			handles = nil
+			handlesMu.Unlock()
+			cleanupTestProcessHandles(toClose)
+			windowsLowPrioMu.Lock()
+			_, stillInFlight := windowsLowPrioInFlight[cacheDir]
+			delete(windowsLowPrioByDir, cacheDir)
+			windowsLowPrioMu.Unlock()
+			require.False(t, stillInFlight, "windowsLowPrioInFlight must be empty for %s", cacheDir)
+		})
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			exePath, quoted := ensureWindowsLowPriorityToolexec(ctx, cacheDir)
+			resCh <- ensureRes{exePath: exePath, quoted: quoted}
+		}()
+
+		kv := waitAndParseReadyFile(t, probeReadyFile)
+		probePID, err := strconv.Atoi(kv["PROBE_PID"])
+		require.NoError(t, err, "PROBE_PID=%q", kv["PROBE_PID"])
+
+		hProbe := openTestProcessHandle(probePID)
+		handlesMu.Lock()
+		handles = append(handles, hProbe)
+		handlesMu.Unlock()
+
+		require.Equal(t, fmt.Sprintf("0x%x", windows.IDLE_PRIORITY_CLASS), kv["PROBE_PRIO"],
+			"helper --probe must run at IDLE_PRIORITY_CLASS")
+
+		cancel()
+
+		select {
+		case res := <-resCh:
+			require.Empty(t, res.exePath)
+			require.Empty(t, res.quoted)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ensureWindowsLowPriorityToolexec did not return promptly after probe cancel")
+		}
+
+		waitTestProcessExit(t, hProbe, 5*time.Second, "probe-sleeper.exe")
+
+		_, statErr := os.Stat(buildReadyFile)
+		require.True(t, os.IsNotExist(statErr),
+			"probe cancellation must not fall through to a cold go build")
+	})
 }

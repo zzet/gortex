@@ -10,18 +10,35 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
 	toolexecWrapperVersion      = "v1"
 	failedToolexecRetryInterval = 5 * time.Minute
+	helperBuildTimeout          = 30 * time.Second
+	helperProbeTimeout          = 5 * time.Second
+	helperCmdWaitDelay          = time.Second
 	toolexecBinaryPrefix        = "gortex-lowprio-toolexec-"
 	toolexecBinarySuffix        = ".exe"
 	windowsLowPrioWrapperGoMod  = "module gortex.internal/lowprio\n\ngo 1.21\n"
 )
+
+func helperBuildParallelism() int {
+	n := runtime.NumCPU() / 4
+	if procs := runtime.GOMAXPROCS(0); n > procs {
+		n = procs
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
 
 type cachedToolexecEntry struct {
 	exePath    string
@@ -30,8 +47,9 @@ type cachedToolexecEntry struct {
 }
 
 var (
-	windowsLowPrioMu    sync.Mutex
-	windowsLowPrioByDir = map[string]cachedToolexecEntry{}
+	windowsLowPrioMu       sync.Mutex
+	windowsLowPrioByDir    = map[string]cachedToolexecEntry{}
+	windowsLowPrioInFlight = map[string]chan struct{}{}
 )
 
 // LowPriorityToolexec returns a -toolexec wrapper command that runs wrapped Go
@@ -45,6 +63,11 @@ var (
 //     parent go.exe to IDLE_PRIORITY_CLASS so subsequent direct children of
 //     go.exe (such as C compilers from cmd/go's Builder.ccompile) inherit idle
 //     CPU priority.
+//   - Cold preparation: cold helper builds and --probe checks honor ctx, cap
+//     build parallelism to helperBuildParallelism(), and run at
+//     IDLE_PRIORITY_CLASS inside a ProcessTree so cancellation terminates go.exe
+//     and all child tool processes immediately. Caller cancellation never
+//     populates the negative-cache retry cooldown.
 //   - Parent-exit cleanup: each invocation places only itself, its wrapped
 //     tool, and descendants of that wrapped tool into a per-invocation
 //     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE Job Object and terminates that job if
@@ -56,7 +79,13 @@ var (
 //     <UserCacheDir>\gortex\toolexec and are never pruned across sibling
 //     hashes at runtime, so a newer daemon never deletes a cached helper that
 //     a long-running daemon still uses.
-func LowPriorityToolexec() string {
+func LowPriorityToolexec(ctx context.Context) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
 	if lowPriorityToolexecDisabled(os.Getenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC")) {
 		return ""
 	}
@@ -64,40 +93,126 @@ func LowPriorityToolexec() string {
 	if err != nil || ucd == "" {
 		return ""
 	}
-	return cachedWindowsLowPriorityToolexec(filepath.Clean(filepath.Join(ucd, "gortex", "toolexec")))
+	return cachedWindowsLowPriorityToolexec(ctx, filepath.Clean(filepath.Join(ucd, "gortex", "toolexec")))
 }
 
-func cachedWindowsLowPriorityToolexec(cacheDir string) string {
-	windowsLowPrioMu.Lock()
-	defer windowsLowPrioMu.Unlock()
-
-	now := time.Now()
-	if entry, ok := windowsLowPrioByDir[cacheDir]; ok {
-		if entry.quoted == "" && now.Before(entry.retryAfter) {
+func cachedWindowsLowPriorityToolexec(ctx context.Context, cacheDir string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if ctx.Err() != nil {
 			return ""
 		}
-		if entry.exePath != "" {
-			if info, err := os.Stat(entry.exePath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-				return entry.quoted
+		windowsLowPrioMu.Lock()
+		now := time.Now()
+		if entry, ok := windowsLowPrioByDir[cacheDir]; ok {
+			if entry.quoted == "" && now.Before(entry.retryAfter) {
+				windowsLowPrioMu.Unlock()
+				return ""
+			}
+			if entry.exePath != "" {
+				if info, err := os.Stat(entry.exePath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+					quoted := entry.quoted
+					windowsLowPrioMu.Unlock()
+					return quoted
+				}
 			}
 		}
-	}
-
-	exePath, quoted := ensureWindowsLowPriorityToolexec(cacheDir)
-	if quoted == "" {
-		windowsLowPrioByDir[cacheDir] = cachedToolexecEntry{
-			retryAfter: time.Now().Add(failedToolexecRetryInterval),
+		if waitCh, busy := windowsLowPrioInFlight[cacheDir]; busy {
+			windowsLowPrioMu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return ""
+			}
 		}
-		return ""
+		done := make(chan struct{})
+		windowsLowPrioInFlight[cacheDir] = done
+		windowsLowPrioMu.Unlock()
+
+		return prepareWindowsLowPriorityToolexec(ctx, cacheDir, done)
 	}
-	windowsLowPrioByDir[cacheDir] = cachedToolexecEntry{
-		exePath: exePath,
-		quoted:  quoted,
-	}
+}
+
+func prepareWindowsLowPriorityToolexec(ctx context.Context, cacheDir string, done chan struct{}) string {
+	var (
+		exePath string
+		quoted  string
+	)
+	defer func() {
+		windowsLowPrioMu.Lock()
+		delete(windowsLowPrioInFlight, cacheDir)
+		if quoted != "" {
+			windowsLowPrioByDir[cacheDir] = cachedToolexecEntry{
+				exePath: exePath,
+				quoted:  quoted,
+			}
+		} else if ctx.Err() == nil {
+			// Only cache genuine build/probe failures for the cooldown window;
+			// caller cancellation must let the next attempt prepare immediately.
+			windowsLowPrioByDir[cacheDir] = cachedToolexecEntry{
+				retryAfter: time.Now().Add(failedToolexecRetryInterval),
+			}
+		}
+		close(done)
+		windowsLowPrioMu.Unlock()
+	}()
+
+	exePath, quoted = ensureWindowsLowPriorityToolexec(ctx, cacheDir)
 	return quoted
 }
 
-func ensureWindowsLowPriorityToolexec(cacheDir string) (exePath, quoted string) {
+func windowsLowPriorityToolexecPath(cacheDir string) string {
+	sum := sha256.Sum256([]byte(
+		toolexecWrapperVersion + "\x00" +
+			runtime.Version() + "\x00" +
+			runtime.GOOS + "/" + runtime.GOARCH + "\x00" +
+			windowsLowPrioWrapperGoMod + "\x00" +
+			windowsLowPrioWrapperMainSrc,
+	))
+	hash := hex.EncodeToString(sum[:8])
+	return filepath.Join(cacheDir, toolexecBinaryPrefix+hash+toolexecBinarySuffix)
+}
+
+func runLowPriorityProcessTreeCommand(cmd *exec.Cmd) error {
+	ConfigureBackgroundCommand(cmd)
+	cmd.SysProcAttr.CreationFlags |= windows.IDLE_PRIORITY_CLASS
+	cmd.WaitDelay = helperCmdWaitDelay
+	tree := NewProcessTree(cmd)
+	if err := tree.Start(); err != nil {
+		return err
+	}
+	err := cmd.Wait()
+	tree.Close()
+	return err
+}
+
+// removeBuildTempDir retries os.RemoveAll briefly because Windows
+// TerminateJobObject teardown is asynchronous: descendant processes (such as
+// compile.exe / link.exe) can still hold open CWD handles on tmpDir for a
+// short window after go.exe exits.
+func removeBuildTempDir(tmpDir string) {
+	for attempt := 0; attempt < 40; attempt++ {
+		err := os.RemoveAll(tmpDir)
+		if err == nil || os.IsNotExist(err) {
+			return
+		}
+		if attempt == 39 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func ensureWindowsLowPriorityToolexec(ctx context.Context, cacheDir string) (exePath, quoted string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return "", ""
+	}
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		return "", ""
@@ -109,23 +224,18 @@ func ensureWindowsLowPriorityToolexec(cacheDir string) (exePath, quoted string) 
 		return "", ""
 	}
 
-	sum := sha256.Sum256([]byte(
-		toolexecWrapperVersion + "\x00" +
-			runtime.Version() + "\x00" +
-			runtime.GOOS + "/" + runtime.GOARCH + "\x00" +
-			windowsLowPrioWrapperGoMod + "\x00" +
-			windowsLowPrioWrapperMainSrc,
-	))
-	hash := hex.EncodeToString(sum[:8])
-	exePath = filepath.Join(cacheDir, toolexecBinaryPrefix+hash+toolexecBinarySuffix)
+	exePath = windowsLowPriorityToolexecPath(cacheDir)
 	quoted = QuoteGoToolexecArg(exePath)
 	if quoted == "" {
 		return "", ""
 	}
 
 	if info, err := os.Stat(exePath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-		if probeLowPriorityToolexec(exePath) {
+		if probeLowPriorityToolexec(ctx, exePath) {
 			return exePath, quoted
+		}
+		if ctx.Err() != nil {
+			return "", ""
 		}
 	}
 
@@ -133,7 +243,7 @@ func ensureWindowsLowPriorityToolexec(cacheDir string) (exePath, quoted string) 
 	if err != nil {
 		return "", ""
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	defer removeBuildTempDir(tmpDir)
 
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(windowsLowPrioWrapperGoMod), 0o600); err != nil {
 		return "", ""
@@ -143,20 +253,30 @@ func ensureWindowsLowPriorityToolexec(cacheDir string) (exePath, quoted string) 
 	}
 
 	stageExe := filepath.Join(tmpDir, "wrapper.exe")
-	buildCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	buildCtx, cancel := context.WithTimeout(ctx, helperBuildTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(buildCtx, goBin, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", stageExe, ".")
+	cmd := exec.CommandContext(
+		buildCtx,
+		goBin,
+		"build",
+		"-p="+strconv.Itoa(helperBuildParallelism()),
+		"-mod=readonly",
+		"-trimpath",
+		"-buildvcs=false",
+		"-ldflags=-s -w",
+		"-o", stageExe,
+		".",
+	)
 	cmd.Dir = tmpDir
 	cmd.Env = sanitizedWrapperBuildEnv(runtime.GOARCH)
-	ConfigureBackgroundCommand(cmd)
-	if err := cmd.Run(); err != nil {
+	if err := runLowPriorityProcessTreeCommand(cmd); err != nil {
 		return "", ""
 	}
 
-	if !probeLowPriorityToolexec(stageExe) {
+	if !probeLowPriorityToolexec(ctx, stageExe) {
 		return "", ""
 	}
-	if !publishStageToolexec(stageExe, exePath) {
+	if !publishStageToolexec(ctx, stageExe, exePath) {
 		return "", ""
 	}
 	return exePath, quoted
@@ -213,25 +333,48 @@ func isStrippedWrapperBuildEnvKey(key string) bool {
 	return false
 }
 
-func probeLowPriorityToolexec(exePath string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func probeLowPriorityToolexec(ctx context.Context, exePath string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, helperProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exePath, "--probe")
-	ConfigureBackgroundCommand(cmd)
-	return cmd.Run() == nil
+	cmd := exec.CommandContext(probeCtx, exePath, "--probe")
+	return runLowPriorityProcessTreeCommand(cmd) == nil
 }
 
-func publishStageToolexec(stageExe, exePath string) bool {
+func publishStageToolexec(ctx context.Context, stageExe, exePath string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for attempt := 0; attempt < 10; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
 		if err := os.Rename(stageExe, exePath); err == nil {
 			return true
 		}
 		if info, statErr := os.Stat(exePath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
-			if probeLowPriorityToolexec(exePath) {
+			if probeLowPriorityToolexec(ctx, exePath) {
 				return true
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		if ctx.Err() != nil {
+			return false
+		}
+		if attempt == 9 {
+			return false
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
 	return false
 }
