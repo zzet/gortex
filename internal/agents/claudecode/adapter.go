@@ -295,7 +295,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 			agents.GlobalRulesStartMarker, agents.GlobalRulesEndMarker, opts)
 		if err != nil {
 			logWarn(w, "could not install global CLAUDE.md: %v", err)
-		} else {
+		} else if !opts.DryRun && mdAction.Action != agents.ActionSkip {
 			logf(w, "[gortex install] wrote rule block to %s", claudeMdPath)
 		}
 		// UpsertMarkedBlock is shared with the per-repo communities
