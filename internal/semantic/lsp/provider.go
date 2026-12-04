@@ -4158,17 +4158,19 @@ func memberColumnAfterReceiver(line, receiver, member string) (col, count int) {
 		}
 		rIdx += from
 		i := rIdx + len(receiver)
-		for i < len(line) && (line[i] == ' ' || line[i] == '	') {
-			i++
-		}
+
+		// Allow JS/TS access forms between receiver and member:
+		//   Buffer.from(...)
+		//   Buffer?.from(...)
+		//   Buffer /*comment*/ .from(...)
+		i = skipJSDotAccessGap(line, i)
 		if i >= len(line) || line[i] != '.' {
 			from = rIdx + 1
 			continue
 		}
 		i++
-		for i < len(line) && (line[i] == ' ' || line[i] == '	') {
-			i++
-		}
+		i = skipJSDotAccessGap(line, i)
+
 		if i+len(member) > len(line) || line[i:i+len(member)] != member {
 			from = rIdx + 1
 			continue
@@ -4186,6 +4188,41 @@ func memberColumnAfterReceiver(line, receiver, member string) (col, count int) {
 		from = i + len(member)
 	}
 	return first, count
+}
+
+// skipJSDotAccessGap skips whitespace, line comments, block comments,
+// and optional-chaining tokens (`?`) around a member-access dot.
+func skipJSDotAccessGap(line string, i int) int {
+	for i < len(line) {
+		switch line[i] {
+		case ' ', '	':
+			i++
+		case '?':
+			i++
+		case '/':
+			if i+1 >= len(line) {
+				return i
+			}
+			if line[i+1] == '/' {
+				return len(line)
+			}
+			if line[i+1] == '*' {
+				i += 2
+				for i+1 < len(line) && !(line[i] == '*' && line[i+1] == '/') {
+					i++
+				}
+				if i+1 >= len(line) {
+					return len(line)
+				}
+				i += 2
+				continue
+			}
+			return i
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 // identifierIndex returns the column of the first occurrence of name in

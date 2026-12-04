@@ -71,3 +71,21 @@ func TestIdentifierColumn_StaticReceiverDisambiguatesSameLineMember(t *testing.T
 		t.Fatalf("duplicate Buffer.from must refuse unique locate, got col=%d", col)
 	}
 }
+
+func TestIdentifierColumn_StaticReceiverOptionalChainAndCommentForms(t *testing.T) {
+	opt := []byte("Buffer?.from(\"a\");\n")
+	if col := IdentifierColumn(opt, 1, "Buffer.from"); col <= 0 {
+		t.Fatalf("Buffer?.from should resolve member column, got %d", col)
+	}
+
+	withComment := []byte("Buffer /* comment */ .from(\"a\");\n")
+	if col := IdentifierColumn(withComment, 1, "Buffer.from"); col <= 0 {
+		t.Fatalf("Buffer /*comment*/ .from should resolve member column, got %d", col)
+	}
+
+	// Keep refusal on non-unique same-receiver same-member sites.
+	dupOpt := []byte("Buffer?.from(1); Buffer?.from(2);\n")
+	if col := IdentifierColumn(dupOpt, 1, "Buffer.from"); col != 0 {
+		t.Fatalf("duplicate Buffer?.from must refuse unique locate, got col=%d", col)
+	}
+}
