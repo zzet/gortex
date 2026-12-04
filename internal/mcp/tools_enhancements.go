@@ -4979,7 +4979,8 @@ func (s *Server) handleExportContext(ctx context.Context, req mcp.CallToolReques
 	innerArgs["format"] = "json"
 	smartReq.Params.Arguments = innerArgs
 
-	smartResult, err := s.handleSmartContext(ctx, smartReq)
+	// Book the delegate's savings under export_context, the tool the caller invoked.
+	smartResult, err := s.handleSmartContext(withSavingsTool(ctx, "export_context"), smartReq)
 	if err != nil {
 		return nil, err
 	}
