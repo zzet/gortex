@@ -153,22 +153,31 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	if req.importBatch {
 		req.contentProof.disable()
 	}
-	mayUseAliases, err := deltaMayUseAliases(ctx, &req)
-	if err != nil {
-		return 0, BuildReport{}, err
+	// A partial import may have pinned resolution using the entire dirty
+	// sample. Its one-file batch can omit the JS/TS paths that needed it.
+	mayUseAliases := req.deltaResolution != nil
+	var err error
+	if !mayUseAliases {
+		mayUseAliases, err = deltaMayUseAliases(ctx, &req)
+		if err != nil {
+			return 0, BuildReport{}, err
+		}
 	}
 	for _, change := range req.Changes {
 		manifest := dependencyManifestPath(change.Path)
 		if !manifest && mayUseAliases {
-			if req.deltaAliases == nil {
+			if req.deltaResolution == nil {
 				paths := make([]string, len(req.Changes))
 				for i, c := range req.Changes {
 					paths[i] = c.Path
 				}
-				req.deltaAliases = workingAliases(req.RootPath, req.contentProof, paths)
+				req.deltaResolution, err = checkoutResolutionInputs(req.RootPath, req.contentProof, paths)
+				if err != nil {
+					return 0, BuildReport{}, err
+				}
 			}
 			// An inherited config can have any name or extension.
-			_, manifest = req.deltaAliases.inputs[filepath.Join(req.RootPath, filepath.FromSlash(change.Path))]
+			_, manifest = req.deltaResolution.reads[filepath.ToSlash(change.Path)]
 		}
 		if manifest {
 			req.contentProof.disable()
@@ -865,16 +874,17 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	}
 	chainTouched := dw.ChainTouchedPaths()
 	idx := New(dw, b.Registry, b.Config, b.Logger)
-	idx.deltaAliases = req.deltaAliases
-	if base, ok := req.Base.(aliasStateStore); ok && idx.deltaAliases != nil {
+	idx.deltaResolution = req.deltaResolution
+	if base, ok := req.Base.(aliasStateStore); ok && idx.deltaResolution != nil {
 		prior, err := base.TSAliasDigest(req.RepoPrefix)
 		if err != nil {
 			idx.Close()
 			return nil, err
 		}
-		idx.aliasStateMu.Lock()
-		idx.appliedAliases = prior
-		idx.aliasStateMu.Unlock()
+		if prior != "" && prior != idx.deltaResolution.digest {
+			idx.Close()
+			return nil, &editDeltaRefusedError{reason: "resolution inputs changed"}
+		}
 	}
 	idx.contractGenerationID = handle.ViewGeneration()
 	idx.contractProjectionContext = ctx
@@ -1005,13 +1015,14 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// content hash among them), which an inert save leaves unwritten.
 	// The resolver catch-up is the engine's largest phase with no log of its
 	// own; the delta times it and counts the pages it brings in.
-	idx.incrementalResolveFilesHook = func(frontier []string) {
+	idx.incrementalResolveFilesHook = func(frontier []string) []string {
 		started, io := time.Now(), editDeltaProcessIO()
-		idx.resolver.ResolveFilesAndIncoming(frontier)
+		stats := idx.resolver.ResolveFilesAndIncoming(frontier)
 		used := editDeltaProcessIO().since(io)
 		out.ResolveFrontier += len(frontier)
 		out.ResolveDuration += time.Since(started)
 		out.ResolveFaults += used.majorFaults
+		return stats.DroppedFiles
 	}
 	// Each engine pass is split into the stages the engine announces
 	// (observeIncrementalCatchup): the reconcile before the resolver, then

@@ -211,7 +211,41 @@ func (s *Store) reindexEdgesSetTransactionLocked(ctx context.Context, batch []gr
 	}()
 	receipt = s.prepareSQLiteReindexReceiptTx(tx, batch)
 
-	conversionPlan, resolvedConversionFastPath := sqliteResolvedConversionUpdatePlan(mutations)
+	stats, err = s.applySQLiteReindexSetTx(ctx, tx, mutations, &variableLimit, receipt, true)
+	if err != nil {
+		return stats, false, false, nil, err
+	}
+	// Every in-place candidate is unique across both its old and new logical
+	// key. UPDATE OR IGNORE completes the common case in one write; a short
+	// RowsAffected count repairs the whole bounded chunk through the existing
+	// ordered delete/insert path. Converging and duplicate-old mutations always
+	// take that fallback directly, preserving first-candidate-wins semantics.
+	changed = stats.updatedRows > 0 || stats.deletedRows > 0 || stats.insertedRows > 0
+	if changed && s.analysisGenerationPresent {
+		if err := s.invalidateAnalysisViewTx(tx); err != nil {
+			return stats, false, false, nil, err
+		}
+		invalidatedAnalysis = true
+	}
+	if err := tx.Commit(); err != nil {
+		return stats, false, false, nil, err
+	}
+	committed = true
+	return stats, changed, invalidatedAnalysis, receipt, nil
+}
+
+// applySQLiteReindexSetTx applies the existing reindex set semantics in a
+// caller-owned transaction. Ordinary writes keep the conversion fast path.
+// Repository removal uses the contextual simulator and commits with its purge.
+func (s *Store) applySQLiteReindexSetTx(ctx context.Context, tx *sql.Tx, mutations []sqliteReindexMutation, variableLimit *int, receipt *sqliteReindexReceipt, allowFastPath bool) (stats sqliteReindexSetStats, err error) {
+	var sqlTx sqliteReindexTx = tx
+	var conversionPlan sqliteResolvedConversionPlan
+	var resolvedConversionFastPath bool
+	if allowFastPath {
+		conversionPlan, resolvedConversionFastPath = sqliteResolvedConversionUpdatePlan(mutations)
+	} else {
+		sqlTx = contextualSQLiteReindexTx{tx: tx, ctx: ctx}
+	}
 	// A reverse conversion creates a new unresolved edge. While a mutation
 	// receipt is active, retain the generic simulator's exact insert accounting:
 	// UPDATE OR IGNORE reports only an aggregate row count and cannot distinguish
@@ -232,7 +266,7 @@ func (s *Store) reindexEdgesSetTransactionLocked(ctx context.Context, batch []gr
 		updated, statements, repairDeletes, repairInserts, updateErr :=
 			updateSQLiteResolvedConversionsTxLimited(tx, s.viewGen, mutations, conversionPlan, false)
 		if updateErr != nil {
-			return stats, false, false, nil, updateErr
+			return stats, updateErr
 		}
 		stats.updatedRows += updated
 		stats.updateStatements += statements
@@ -242,7 +276,7 @@ func (s *Store) reindexEdgesSetTransactionLocked(ctx context.Context, batch []gr
 		updated, statements, repairDeletes, repairInserts, updateErr =
 			updateSQLiteResolvedConversionsTxLimited(tx, s.viewGen, mutations, conversionPlan, true)
 		if updateErr != nil {
-			return stats, false, false, nil, updateErr
+			return stats, updateErr
 		}
 		stats.updatedRows += updated
 		stats.updateStatements += statements
@@ -253,48 +287,52 @@ func (s *Store) reindexEdgesSetTransactionLocked(ctx context.Context, batch []gr
 			stats.genericFallback = 1
 		}
 		keys := sqliteReindexKeys(mutations)
-		initial, selectStatements, selectErr := sqliteReindexRowsTxLimited(tx, s.viewGen, keys, &variableLimit)
+		initial, selectStatements, selectErr := sqliteReindexRowsTxLimited(sqlTx, s.viewGen, keys, variableLimit)
 		if selectErr != nil {
-			return stats, false, false, nil, selectErr
+			return stats, selectErr
 		}
 		stats.selectStatements = selectStatements
 		deletes, inserts = simulateSQLiteReindexSet(initial, keys, mutations)
 	}
 
-	stats.deletedRows, stats.deleteStatements, err = deleteSQLiteReindexRowsTxLimited(tx, s.viewGen, deletes, &variableLimit)
+	stats.deletedRows, stats.deleteStatements, err = deleteSQLiteReindexRowsTxLimited(sqlTx, s.viewGen, deletes, variableLimit)
 	if err != nil {
-		return stats, false, false, nil, err
+		return stats, err
 	}
-	stats.insertedRows, stats.insertStatements, err = insertSQLiteReindexRowsTxLimited(tx, s.viewGen, inserts, &variableLimit)
+	stats.insertedRows, stats.insertStatements, err = insertSQLiteReindexRowsTxLimited(sqlTx, s.viewGen, inserts, variableLimit)
 	if err != nil {
-		return stats, false, false, nil, err
+		return stats, err
 	}
 	if !resolvedConversionFastPath && stats.insertedRows != len(inserts) {
-		return stats, false, false, nil, fmt.Errorf(
+		return stats, fmt.Errorf(
 			"store_sqlite: set reindex inserted %d of %d simulated rows",
 			stats.insertedRows, len(inserts),
 		)
 	}
-	// Every in-place candidate is unique across both its old and new logical
-	// key. UPDATE OR IGNORE completes the common case in one write; a short
-	// RowsAffected count repairs the whole bounded chunk through the existing
-	// ordered delete/insert path. Converging and duplicate-old mutations always
-	// take that fallback directly, preserving first-candidate-wins semantics.
-	changed = stats.updatedRows > 0 || stats.deletedRows > 0 || stats.insertedRows > 0
-	if changed && s.analysisGenerationPresent {
-		if err := s.invalidateAnalysisViewTx(tx); err != nil {
-			return stats, false, false, nil, err
-		}
-		invalidatedAnalysis = true
-	}
 	for _, row := range inserts {
 		receipt.recordInserted(row.receiptEdge, true)
 	}
-	if err := tx.Commit(); err != nil {
-		return stats, false, false, nil, err
-	}
-	committed = true
-	return stats, changed, invalidatedAnalysis, receipt, nil
+	return stats, nil
+}
+
+// The bounded statements accept both an ordinary SQL transaction and a
+// request-bound view of a transaction with an independently owned lifetime.
+type sqliteReindexTx interface {
+	Query(string, ...any) (*sql.Rows, error)
+	Exec(string, ...any) (sql.Result, error)
+}
+
+type contextualSQLiteReindexTx struct {
+	tx  *sql.Tx
+	ctx context.Context
+}
+
+func (t contextualSQLiteReindexTx) Query(query string, args ...any) (*sql.Rows, error) {
+	return t.tx.QueryContext(t.ctx, query, args...)
+}
+
+func (t contextualSQLiteReindexTx) Exec(query string, args ...any) (sql.Result, error) {
+	return t.tx.ExecContext(t.ctx, query, args...)
 }
 
 func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation, error) {
@@ -476,13 +514,14 @@ func updateSQLiteResolvedConversionsTxLimited(
 		}
 		candidates = append(candidates, mutation)
 	}
-	query := sqliteResolvedConversionUpdateJSONStatement(updateKind)
+	stage := sqliteResolvedConversionMatchJSONStatement(updateKind)
+	apply := sqliteResolvedConversionApplySQL(updateKind)
 	for start := 0; start < len(candidates); {
 		payload, rowCount, encodeErr := encodeResolvedConversionRows(candidates[start:], updateKind)
 		if encodeErr != nil {
 			return updatedRows, statements, repairDeletes, repairInserts, encodeErr
 		}
-		result, execErr := countEdgeWrite(tx.Exec(query, payload, viewGen))
+		result, execErr := countEdgeWrite(applyEdgeUpdateMatches(tx, stage, []any{payload, viewGen}, apply))
 		if execErr != nil {
 			return updatedRows, statements, repairDeletes, repairInserts, execErr
 		}
@@ -614,13 +653,14 @@ func resolvedConversionJSONRow(mutation sqliteReindexMutation, updateKind bool) 
 	return out
 }
 
-// sqliteResolvedConversionUpdateJSONStatement is the resolved-conversion
-// update arm over a json_each relation: the whole chunk rides ONE bound
-// variable, where the per-row VALUES form paid the driver's bind cost for
-// 15-16 parameters per row. meta travels hex-encoded (binary; see
-// encodeResolvedConversionRows) and unhex() restores the exact bytes; JSON
-// numbers and nulls land as INTEGER/REAL/NULL, with column affinity settling
-// confidence to REAL.
+// sqliteResolvedConversionMatchJSONStatement stages the resolved-conversion
+// update arm over a json_each relation (edge_update_matches.go): the whole
+// chunk rides ONE bound variable, where the per-row VALUES form paid the
+// driver's bind cost for 15-16 parameters per row. meta travels hex-encoded
+// (binary; see encodeResolvedConversionRows) and unhex() restores the exact
+// bytes; JSON numbers and nulls land as INTEGER/REAL/NULL, with the edges
+// column affinity settling confidence to REAL when the apply step writes it.
+// It binds (payload, generation).
 //
 // The join order is pinned, not left to the planner. json_each reports a
 // constant cost of 1 per scan, so an UPDATE ... FROM json_each(?) joined on
@@ -629,18 +669,20 @@ func resolvedConversionJSONRow(mutation sqliteReindexMutation, updateKind bool) 
 // entire chunk payload. A chunk of c rows over a generation of G edges cost
 // O(G * c * row bytes), and the whole reindex O(G * N) — a 10k-edge
 // generation took minutes and a 200k-edge sparse build held the writer gate
-// for an hour. The target CTE drives from the patch with CROSS JOIN, so every
-// patch row is one indexed probe of edges on its full logical identity, and
-// the MATERIALIZED id list reaches the UPDATE through the rowid: the only
-// access path for the target is an INTEGER PRIMARY KEY lookup per hit. The
-// JSON payload is parsed exactly once per statement.
-func sqliteResolvedConversionUpdateJSONStatement(updateKind bool) string {
-	newKindColumn, kindSet, shift := "", "", 0
+// for an hour. A later UPDATE ... FROM over a MATERIALIZED target CTE still
+// let the planner reorder the outer join, and under tiny stale sqlite_stat1 it
+// scanned every edge of every generation (edges_by_generation). Here the patch
+// drives with CROSS JOIN, every patch row is one probe of the identity index,
+// and the apply step reaches each matched edge through its rowid. The JSON
+// payload is parsed exactly once per chunk. The plan dedupes old identities,
+// so each edge is staged at most once.
+func sqliteResolvedConversionMatchJSONStatement(updateKind bool) string {
+	newKindColumn, kindTargetCol, kindSourceCol, shift := "", "", "", 0
 	if updateKind {
 		newKindColumn = `
 			value ->> 6 AS new_kind,`
-		kindSet = `
-			kind = t.new_kind,`
+		kindTargetCol = `kind, `
+		kindSourceCol = `p.new_kind, `
 		shift = 1
 	}
 	col := func(i int) string { return fmt.Sprintf("value ->> %d", i+shift) }
@@ -660,35 +702,43 @@ func sqliteResolvedConversionUpdateJSONStatement(updateKind bool) string {
 			` + col(12) + ` AS resolve_terminal,
 			` + col(13) + ` AS resolve_terminal_reason,
 			` + col(14) + ` AS semantic_source
-		FROM json_each(?)),
-	target AS MATERIALIZED (SELECT e.id AS edge_id, p.*
-		FROM patch AS p
-		CROSS JOIN edges AS e
-		WHERE e.from_id = p.old_from_id
-			AND e.to_id = p.old_to_id
-			AND e.kind = p.old_kind
-			AND e.file_path = p.file_path
-			AND e.line = p.line
-			AND e.view_gen = ?)
-	UPDATE OR IGNORE edges
-	SET to_id = t.new_to_id,` + kindSet + `
-		confidence = t.confidence,
-		confidence_label = t.confidence_label,
-		origin = t.origin,
-		tier = t.tier,
-		cross_repo = t.cross_repo,
-		meta = t.meta,
-		resolve_terminal = t.resolve_terminal,
-		resolve_terminal_reason = t.resolve_terminal_reason,
-		semantic_source = t.semantic_source
-	FROM target AS t
-	WHERE edges.id = t.edge_id`
+		FROM json_each(?))
+	INSERT INTO temp.edge_update_matches(edge_id, to_id, ` + kindTargetCol + `confidence, confidence_label, origin, tier,
+		cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source)
+	SELECT e.id, p.new_to_id, ` + kindSourceCol + `p.confidence, p.confidence_label, p.origin, p.tier,
+		p.cross_repo, p.meta, p.resolve_terminal, p.resolve_terminal_reason, p.semantic_source
+	FROM patch AS p
+	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
+	  ON e.from_id = p.old_from_id
+	 AND e.to_id = p.old_to_id
+	 AND e.kind = p.old_kind
+	 AND e.file_path = p.file_path
+	 AND e.line = p.line
+	 AND e.view_gen = ?`
 }
+
+// sqliteResolvedConversionApplySQL writes the staged conversions; a rebind
+// onto an identity that already exists is ignored and repaired by the caller.
+func sqliteResolvedConversionApplySQL(updateKind bool) string {
+	if updateKind {
+		return resolvedConversionApplyWithKindSQL
+	}
+	return resolvedConversionApplySQL
+}
+
+var (
+	resolvedConversionApplySQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
+		"to_id", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
+	resolvedConversionApplyWithKindSQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
+		"to_id", "kind", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
+)
 
 // sqliteReindexRowsTxLimited reads the stored rows the simulator compares
 // against. It binds the generation the deletes and inserts below use, so the
 // simulated before-state and the writes that act on it describe one corpus.
-func sqliteReindexRowsTxLimited(tx *sql.Tx, viewGen int64, keys []sqliteReindexKey, variableLimit *int) (map[sqliteReindexKey]sqliteReindexRow, int, error) {
+func sqliteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, keys []sqliteReindexKey, variableLimit *int) (map[sqliteReindexKey]sqliteReindexRow, int, error) {
 	out := make(map[sqliteReindexKey]sqliteReindexRow, len(keys))
 	if len(keys) == 0 {
 		return out, 0, nil
@@ -819,7 +869,7 @@ func equalSQLiteReindexRows(left, right sqliteReindexRow) bool {
 		left.semanticSource == right.semanticSource
 }
 
-func deleteSQLiteReindexRowsTxLimited(tx *sql.Tx, viewGen int64, keys []sqliteReindexKey, variableLimit *int) (int, int, error) {
+func deleteSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, keys []sqliteReindexKey, variableLimit *int) (int, int, error) {
 	if len(keys) == 0 {
 		return 0, 0, nil
 	}
@@ -871,7 +921,7 @@ func deleteSQLiteReindexRowsTxLimited(tx *sql.Tx, viewGen int64, keys []sqliteRe
 	return changed, statements, nil
 }
 
-func insertSQLiteReindexRowsTxLimited(tx *sql.Tx, viewGen int64, rows []sqliteReindexRow, variableLimit *int) (int, int, error) {
+func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []sqliteReindexRow, variableLimit *int) (int, int, error) {
 	if len(rows) == 0 {
 		return 0, 0, nil
 	}

@@ -119,7 +119,7 @@ func storedContractDependencyInputs(nodes []*graph.Node) (contractDependencyInpu
 // input is separate from function-body/runtime fingerprints.
 func contractSharedDeclarationInputs(result *parser.ExtractionResult) (string, bool) {
 	rows := make([]fingerprintDigest, 0)
-	h := sha256.New()
+	h := newFingerprintHasher()
 	for _, node := range result.Nodes {
 		if node == nil {
 			continue
@@ -197,11 +197,7 @@ func (idx *Indexer) verifiedHeadContractInputs(root, sha string) func(*increment
 		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		cmd, err := gitcmd.Command(ctx, root, "cat-file", "blob", sha+":"+stage.prepared.relPath)
-		var src []byte
-		if err == nil {
-			src, err = cmd.Output()
-		}
+		src, err := gitcmd.Run(ctx, root, "cat-file", "blob", sha+":"+stage.prepared.relPath)
 		if err != nil {
 			if ctx.Err() != nil {
 				idx.rememberContractInputError(ctx.Err())

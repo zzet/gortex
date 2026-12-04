@@ -529,7 +529,8 @@ func parseHunkStart(line, sidePrefix string) (int, bool) {
 // old-side lines can be recovered. Routed through gitcmd (no ad-hoc exec).
 // analysis.GitDiffArgs pins the a/ b/ header prefixes the parsers anchor on.
 func rawDiff(repoRoot, scope, baseRef string) (string, error) {
-	return gitcmd.Output(context.Background(), repoRoot, analysis.GitDiffArgs(scope, baseRef, 3)...)
+	ctx := gitcmd.WithClass(context.Background(), gitcmd.Interactive)
+	return gitcmd.Output(ctx, repoRoot, analysis.GitDiffArgs(scope, baseRef, 3)...)
 }
 
 // readFile returns the post-change file content from disk under RepoRoot. A

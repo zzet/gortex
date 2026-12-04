@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"container/heap"
+	"context"
 	"database/sql"
 	"iter"
 	"strings"
@@ -441,6 +442,15 @@ func (s *Store) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[graph.File
 // GetInEdgeIdentitiesByNodeIDs resolves an explicit incoming-adjacency batch
 // without transferring or decoding edge payload, provenance, or metadata.
 func (s *Store) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]graph.EdgeIdentity {
+	out, err := s.GetInEdgeIdentitiesByNodeIDsContext(context.Background(), ids)
+	if err != nil {
+		panicOnFatal(err)
+	}
+	return out
+}
+
+// GetInEdgeIdentitiesByNodeIDsContext makes the compact projection checked and cancellable.
+func (s *Store) GetInEdgeIdentitiesByNodeIDsContext(ctx context.Context, ids []string) (map[string][]graph.EdgeIdentity, error) {
 	uniq := dedupeNonEmpty(ids)
 	out := make(map[string][]graph.EdgeIdentity, len(uniq))
 	for start := 0; start < len(uniq); start += lookupChunkSize {
@@ -448,10 +458,9 @@ func (s *Store) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]graph.Ed
 		chunk := uniq[start:end]
 		query := `SELECT from_id, to_id, kind, file_path, line FROM edges WHERE to_id IN (` +
 			inPlaceholders(len(chunk)) + `) AND view_gen = ?`
-		rows, err := s.db.Query(query, append(toAnyArgs(chunk), s.viewGen)...)
+		rows, err := s.db.QueryContext(ctx, query, append(toAnyArgs(chunk), s.viewGen)...)
 		if err != nil {
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 		for rows.Next() {
 			var identity graph.EdgeIdentity
@@ -463,22 +472,19 @@ func (s *Store) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]graph.Ed
 				&identity.Line,
 			); err != nil {
 				_ = rows.Close()
-				panicOnFatal(err)
-				return out
+				return out, err
 			}
 			out[identity.To] = append(out[identity.To], identity)
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 		if err := rows.Close(); err != nil {
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 	}
-	return out
+	return out, nil
 }
 
 // NodePlacementsByIDs resolves an explicit endpoint batch without decoding

@@ -76,6 +76,21 @@ func functionalUnavailableStatus(status map[string]any, raw json.RawMessage, wir
 	}
 	handoffs := number(bg, "observed_native_handoffs")
 	p := &receiptproof.FunctionalUnavailable{Status: receiptproof.Status{Receipt: text(status, "receipt"), MutationID: text(status, "mutation_id"), RPCID: text(ack, "rpc_id"), Requested: number(status, "reindex_generation"), Applied: number(status, "applied_generation"), Key: text(pub, "key"), Ticket: number(pub, "ticket"), Source: text(pub, "source"), Clock: text(pub, "clock"), Terminal: pub["terminal"] == true, PUnavailable: true, BUnavailable: true, CoalescedAbsent: true, Refusal: text(bg, "reason"), BindingPredicate: text(bg, "binding_predicate"), BackgroundStage: text(bg, "background_stage"), AcceptedStage: text(bg, "accepted_attempt_stage"), BackgroundRequest: number(bg, "requested_generation"), BackgroundLast: number(bg, "last_observed_generation"), NativeHandoffs: &handoffs, WireID: wireID, SHA256: fmt.Sprintf("%x", sha256.Sum256(raw))}, PhysicalEvidenceAbsent: true, ReadAssistedAbsent: true, AccountingError: "A/P/B accounting unavailable: " + strings.Join(a.Reasons, "; ")}
+	if rawProof, present := status["coalesced_publication_unavailable"]; present {
+		proof, ok := rawProof.(map[string]any)
+		if !ok || len(proof) != 3 {
+			return nil
+		}
+		requested, requestedErr := strconvEditProbeUint(proof["requested_generation"])
+		applied, appliedErr := strconvEditProbeUint(proof["applied_generation"])
+		if requestedErr != nil || appliedErr != nil {
+			return nil
+		}
+		p.NonIndependent = &receiptproof.NonIndependentPublication{
+			Reason: text(proof, "reason"), Requested: requested,
+			Applied: applied, DiskCommitted: status["disk_status"] == "committed",
+		}
+	}
 	if !p.Matches(p.Status.Receipt, p.Status.MutationID, a.RPCID, a.Requested, a.Applied) {
 		return nil
 	}

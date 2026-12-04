@@ -39,6 +39,7 @@ const (
 	codexGortexNonPrefixedToolNamespace = "gortex"
 	codexMCPStartupTimeoutSeconds       = 90
 	codexDirectToolNamespacesMinMinor   = 142
+	codexRuntimeDirEnv                  = "XDG_RUNTIME_DIR"
 )
 
 const codexSessionStartMatcher = "startup|resume|clear|compact"
@@ -117,15 +118,27 @@ func (a *Adapter) Detect(env agents.Env) (bool, error) {
 func (a *Adapter) Plan(env agents.Env) (*agents.Plan, error) {
 	p := &agents.Plan{}
 	if env.Home != "" {
+		_, configPath := UserHookFiles(env.Home)
 		keys := []string{"mcp_servers", "features.code_mode"}
+		var hookPath string
 		if env.InstallHooks {
-			keys = append(keys, "hooks")
+			var err error
+			hookPath, _, err = codexHookPath(configPath)
+			if err != nil {
+				return nil, err
+			}
+			if hookPath == configPath {
+				keys = append(keys, "hooks")
+			}
 		}
 		p.Files = append(p.Files, agents.FileAction{
-			Path:   filepath.Join(env.Home, ".codex", "config.toml"),
+			Path:   configPath,
 			Action: agents.ActionWouldMerge,
 			Keys:   keys,
 		})
+		if hookPath != "" && hookPath != configPath {
+			p.Files = append(p.Files, agents.FileAction{Path: hookPath, Action: agents.ActionWouldMerge, Keys: []string{"hooks"}})
+		}
 	}
 	if env.Mode == agents.ModeGlobal && env.InstallGlobalInstructions && env.Home != "" {
 		p.Files = append(p.Files, agents.FileAction{
@@ -204,7 +217,25 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	internalutil.Logf(env.Stderr, "[gortex init] setting up OpenAI Codex CLI integration...")
 
-	path := filepath.Join(env.Home, ".codex", "config.toml")
+	_, path := UserHookFiles(env.Home)
+	var hookPath string
+	if env.InstallHooks {
+		var warning string
+		var err error
+		hookPath, warning, err = codexHookPath(path)
+		if err != nil {
+			return res, err
+		}
+		if warning != "" {
+			res.Warnings = append(res.Warnings, warning)
+		}
+	}
+	updateHooks := func(root map[string]any) bool {
+		if warning := codexHookConflictNotice(root); warning != "" {
+			res.Warnings = append(res.Warnings, warning)
+		}
+		return upsertCodexHooks(root, env, opts)
+	}
 	hooksChanged := false
 	action, err := agents.MergeTOML(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
 		changed := upsertCodexMCPServer(root, opts)
@@ -216,10 +247,12 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			internalutil.Warnf(env.Stderr, "Codex %s does not support direct MCP namespaces; upgrade to Codex 0.%d+ to keep Gortex tools eager", detectedVersion, codexDirectToolNamespacesMinMinor)
 		}
 
-		if env.InstallHooks {
-			if upsertCodexHooks(root, env, opts) {
-				changed = true
-				hooksChanged = true
+		if hookPath == path {
+			var blocked bool
+			hooksChanged, blocked = mutateCodexHookGroups(root, updateHooks)
+			changed = changed || hooksChanged
+			if blocked {
+				res.Warnings = append(res.Warnings, codexHookIndexNotice)
 			}
 		}
 		return changed, nil
@@ -228,13 +261,19 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		return res, err
 	}
 	res.Files = append(res.Files, action)
+	if hookPath != "" && hookPath != path {
+		hookAction, err := mergeCodexJSONHooks(hookPath, opts, updateHooks)
+		if err != nil {
+			return res, err
+		}
+		res.Files = append(res.Files, hookAction)
+		hooksChanged = hookAction.Action != agents.ActionSkip
+		if hookAction.Reason == codexHookIndexNotice {
+			res.Warnings = append(res.Warnings, hookAction.Reason)
+		}
+	}
 	if hooksChanged {
 		res.Warnings = append(res.Warnings, codexHookTrustNotice)
-	}
-	if env.InstallHooks {
-		if notice := codexDuplicateHookFileNotice(path); notice != "" {
-			res.Warnings = append(res.Warnings, notice)
-		}
 	}
 
 	// User-level instructions → ~/.codex/AGENTS.md. This is the surface
@@ -283,32 +322,6 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	return res, nil
 }
 
-// codexDuplicateHookFileNotice reports that the hooks.json beside configPath
-// already declares Gortex hooks, which Codex merges with the inline [hooks]
-// tables written into configPath — running each event declared in both once
-// per declaration.
-//
-// Keyed off configPath rather than the home directory because Codex merges per
-// layer: the repo-local pair merges with each other, not with the user's.
-//
-// The installer still writes its own representation: that is what it was asked
-// to do, and the hooks.json entries are the user's, not ours to edit. Saying so
-// is the part that was missing, because the only other signal is a startup
-// warning inside Codex that nobody attributes to `gortex install`.
-func codexDuplicateHookFileNotice(configPath string) string {
-	if configPath == "" {
-		return ""
-	}
-	hooksJSON := filepath.Join(filepath.Dir(configPath), "hooks.json")
-	src, ok := inspectJSONHookFile(hooksJSON)
-	if !ok || src.Total == 0 {
-		return ""
-	}
-	return fmt.Sprintf(
-		"%s already declares %d Gortex hook(s); Codex merges it with the [hooks] tables in %s, so any event declared in both runs twice — remove those events from %s",
-		hooksJSON, src.Total, filepath.Base(configPath), hooksJSON)
-}
-
 func codexHasDirectToolNamespaces(root map[string]any) bool {
 	features, ok := root["features"].(map[string]any)
 	if !ok {
@@ -324,10 +337,9 @@ func codexHasDirectToolNamespaces(root map[string]any) bool {
 
 // upsertCodexMCPServer registers Gortex and gives its first-start daemon path
 // enough time to publish the initial snapshot: Codex's default MCP startup
-// timeout can expire before that path's 60-second wait. Existing
-// Gortex-authored launch, environment, approval, and tool-timeout settings are
-// preserved; only the startup timeout is managed, plus the one-time removal of
-// the `required` flag earlier releases wrote (see pruneManagedCodexRequired).
+// timeout can expire before that path's 60-second wait. Its env_vars allowlist
+// forwards XDG_RUNTIME_DIR so the Linux proxy can find the daemon socket in
+// the same runtime directory as the daemon.
 //
 // The command is pinned to an absolute path rather than the bare name, because
 // Codex launches this process itself and its PATH is not the PATH `gortex init`
@@ -340,6 +352,7 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 	desired := map[string]any{
 		"command":             agents.ResolveGortexLaunchBinary(),
 		"args":                []string{"mcp"},
+		"env_vars":            []string{codexRuntimeDirEnv},
 		"startup_timeout_sec": codexMCPStartupTimeoutSeconds,
 	}
 	existing, exists := servers["gortex"]
@@ -365,6 +378,9 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 	if pinCodexBareGortexCommand(entry) {
 		changed = true
 	}
+	if ensureCodexRuntimeDirForwarding(entry) {
+		changed = true
+	}
 	if !codexStartupTimeoutAtLeast(entry["startup_timeout_sec"], codexMCPStartupTimeoutSeconds) {
 		entry["startup_timeout_sec"] = codexMCPStartupTimeoutSeconds
 		changed = true
@@ -374,6 +390,29 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 		root["mcp_servers"] = servers
 	}
 	return changed
+}
+
+func ensureCodexRuntimeDirForwarding(entry map[string]any) bool {
+	configured := entry["env_vars"]
+	names, ok := configured.([]any)
+	if configured != nil && !ok {
+		return false
+	}
+	// Codex also accepts inline tables with explicit environment sources.
+	for _, value := range names {
+		switch item := value.(type) {
+		case string:
+			if item == codexRuntimeDirEnv {
+				return false
+			}
+		case map[string]any:
+			if item["name"] == codexRuntimeDirEnv {
+				return false
+			}
+		}
+	}
+	entry["env_vars"] = append(names, codexRuntimeDirEnv)
+	return true
 }
 
 // pruneManagedCodexRequired removes the `required = true` flag that gortex
@@ -694,77 +733,7 @@ func upsertSessionStartHook(root map[string]any, env agents.Env, opts agents.App
 }
 
 func upsertPreToolUseHook(root map[string]any, env agents.Env, opts agents.ApplyOpts) bool {
-	// Codex permits several handlers in one matcher group. Normalize at handler
-	// granularity before replacing legacy Gortex matchers: this preserves every
-	// co-located user handler while collapsing duplicate managed invocations.
-	splitChanged := splitMixedCodexPreToolUseGroups(root)
-	desired := []map[string]any{codexPreToolUseHookEntry(env)}
-	upsertChanged := upsertCodexHookSet(root, "PreToolUse", codexHookEntryIsGortexPreToolUse, desired, opts)
-	return splitChanged || upsertChanged
-}
-
-func splitMixedCodexPreToolUseGroups(root map[string]any) bool {
-	hooks, ok := root["hooks"].(map[string]any)
-	if !ok {
-		return false
-	}
-	entries, ok := codexHookList(hooks["PreToolUse"])
-	if !ok {
-		return false
-	}
-
-	normalized := make([]any, 0, len(entries))
-	changed := false
-	for _, entry := range entries {
-		group, ok := entry.(map[string]any)
-		if !ok {
-			normalized = append(normalized, entry)
-			continue
-		}
-		handlers, ok := codexHookList(group["hooks"])
-		if !ok {
-			normalized = append(normalized, entry)
-			continue
-		}
-		managed := 0
-		kept := make([]any, 0, len(handlers))
-		for _, handler := range handlers {
-			fields, ok := handler.(map[string]any)
-			if ok {
-				command, _ := fields["command"].(string)
-				if codexCommandInvokesCodexHook(command) {
-					managed++
-					continue
-				}
-			}
-			kept = append(kept, handler)
-		}
-		switch {
-		case managed == 0:
-			normalized = append(normalized, entry)
-		case managed == 1 && len(handlers) == 1:
-			// Leave a singleton managed group for upsertCodexHookSet to
-			// validate or replace. A current singleton remains idempotent.
-			normalized = append(normalized, entry)
-		default:
-			changed = true
-			if len(kept) == 0 {
-				continue
-			}
-			preserved := make(map[string]any, len(group))
-			for key, value := range group {
-				preserved[key] = value
-			}
-			preserved["hooks"] = kept
-			normalized = append(normalized, preserved)
-		}
-	}
-	if !changed {
-		return false
-	}
-	hooks["PreToolUse"] = normalized
-	root["hooks"] = hooks
-	return true
+	return upsertCodexHookSet(root, "PreToolUse", codexHookEntryIsGortexPreToolUse, []map[string]any{codexPreToolUseHookEntry(env)}, opts)
 }
 
 func upsertPostToolUseHook(root map[string]any, env agents.Env, opts agents.ApplyOpts) bool {
@@ -779,22 +748,47 @@ func upsertStopHook(root map[string]any, env agents.Env, opts agents.ApplyOpts) 
 	return upsertCodexHookSet(root, "Stop", codexHookEntryIsGortexStop, []map[string]any{codexStopHookEntry(env)}, opts)
 }
 
-// InstallHooksOnly refreshes the Codex lifecycle hooks in configPath without
+// InstallHooksOnly refreshes the Codex lifecycle hooks for configPath without
 // touching MCP server entries, AGENTS.md, or any other Codex adapter surface.
 func InstallHooksOnly(w io.Writer, configPath string, env agents.Env, opts agents.ApplyOpts) (agents.FileAction, error) {
+	hookPath, warning, err := codexHookPath(configPath)
+	if err != nil {
+		return agents.FileAction{}, err
+	}
+	if hookPath == "" {
+		internalutil.Warnf(w, "%s", warning)
+		return agents.FileAction{Path: configPath, Action: agents.ActionSkip, Reason: warning}, nil
+	}
+	updateHooks := func(root map[string]any) bool {
+		if warning := codexHookConflictNotice(root); warning != "" {
+			internalutil.Warnf(w, "%s", warning)
+		}
+		return upsertCodexHooks(root, env, opts)
+	}
+	if hookPath != configPath {
+		action, err := mergeCodexJSONHooks(hookPath, opts, updateHooks)
+		if action.Reason == codexHookIndexNotice {
+			internalutil.Warnf(w, "%s", action.Reason)
+		} else if err == nil && action.Action == agents.ActionMerge {
+			internalutil.Warnf(w, "%s", codexHookTrustNotice)
+		}
+		return action, err
+	}
+	var blocked bool
 	action, err := agents.MergeTOML(w, configPath, func(root map[string]any, _ bool) (bool, error) {
-		return upsertCodexHooks(root, env, opts), nil
+		var changed bool
+		changed, blocked = mutateCodexHookGroups(root, updateHooks)
+		return changed, nil
 	}, opts)
+	if blocked {
+		action.Reason = codexHookIndexNotice
+		internalutil.Warnf(w, "%s", action.Reason)
+	}
 	if err != nil {
 		return agents.FileAction{}, err
 	}
 	if action.Action != agents.ActionSkip {
 		action.Keys = []string{"hooks"}
-	}
-	// `init --hooks-only` writes the same inline tables Apply does, so it can
-	// create the same silent duplicate and has to say the same thing.
-	if notice := codexDuplicateHookFileNotice(configPath); notice != "" {
-		internalutil.Warnf(w, "%s", notice)
 	}
 	return action, nil
 }
@@ -822,11 +816,17 @@ func upsertCodexHookSet(root map[string]any, event string, isGortex func(any) bo
 		return false
 	}
 
+	for _, entry := range entries {
+		if isGortex(entry) && !codexOwnsHookGroup(event, entry) {
+			return false
+		}
+	}
+
 	found := make([]bool, len(desired))
 	kept := make([]any, 0, len(entries)+len(desired))
 	changed := false
 	for _, entry := range entries {
-		if isGortex(entry) {
+		if codexOwnsHookGroup(event, entry) {
 			if opts.Force {
 				continue
 			}
@@ -864,6 +864,14 @@ func upsertCodexHookSet(root map[string]any, event string, isGortex func(any) bo
 }
 
 func codexHookEntryMatchesDesired(entry any, desired map[string]any) bool {
+	group, ok := entry.(map[string]any)
+	if !ok {
+		return false
+	}
+	handlers, ok := codexHookList(group["hooks"])
+	if !ok || len(handlers) != 1 {
+		return false
+	}
 	matcher, _ := desired["matcher"].(string)
 	if !codexHookEntryHasMatcher(entry, matcher) {
 		return false
@@ -999,7 +1007,7 @@ func codexSessionStartHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Loading Gortex graph orientation...",
+				"statusMessage": codexSessionStartStatus,
 			},
 		},
 	}
@@ -1013,7 +1021,7 @@ func codexPreToolUseHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexPreToolUseCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Loading Gortex tool guidance...",
+				"statusMessage": codexPreToolUseStatus,
 			},
 		},
 	}
@@ -1027,7 +1035,7 @@ func codexPostToolUseHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Loading Gortex post-tool context...",
+				"statusMessage": codexPostToolUseStatus,
 			},
 		},
 	}
@@ -1045,7 +1053,7 @@ func codexUserPromptSubmitHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Surfacing Gortex graph context for your prompt...",
+				"statusMessage": codexUserPromptStatus,
 			},
 		},
 	}
@@ -1061,7 +1069,7 @@ func codexStopHookEntry(env agents.Env) map[string]any {
 				"type":          "command",
 				"command":       codexHookCommand(env),
 				"timeout":       codexHookTimeoutSeconds,
-				"statusMessage": "Checking Gortex evidence authority...",
+				"statusMessage": codexStopStatus,
 			},
 		},
 	}

@@ -143,12 +143,14 @@ func TestIncremental_DeletedLocalRequireDoesNotCarryPriorBindingOrMeta(t *testin
 	for _, ext := range []string{".js", ".ts"} {
 		t.Run(ext, func(t *testing.T) {
 			root := t.TempDir()
-			// Poison stage.reuse[run, calls, "", "helper"] by having two unstamped
-			// helper calls in run() with distinct targets (imported helper() ->
-			// libA::helper and untyped method call x.helper() -> box::Box.helper).
-			// That forces applyResolvedOutEdgesFromView to leave all helper calls
-			// unresolved so stagePriorBindings / carry_prior_bindings genuinely
-			// runs (carried > 0) and must refuse the deleted local require's prior
+			// Poison stage.reuse[run, calls, "", "helper"] with two helper calls
+			// in run() that have distinct targets (imported helper() ->
+			// libA::helper, bound exactly, and untyped method call x.helper() ->
+			// box::Box.helper). The exact binding is not reusable but still claims
+			// the key, so applyResolvedOutEdgesFromView leaves all helper calls
+			// unresolved instead of pinning Box.helper onto them, and
+			// stagePriorBindings / carry_prior_bindings genuinely runs (carried >
+			// 0 for .ts) and must refuse the deleted local require's prior
 			// binding and metadata.
 			beforeSrc := "import { helper } from './libA'\nexport function run(x) {\n  const a = helper()\n  const b = x.helper()\n  {\n    const { helper } = require('./libB')\n    return a + b + helper()\n  }\n}\n"
 			afterSrc := "import { helper } from './libA'\nexport function run(x) {\n  const a = helper()\n  const b = x.helper()\n  {\n    // deleted local require\n    return a + b + helper()\n  }\n}\n"
@@ -196,7 +198,14 @@ func TestIncremental_DeletedLocalRequireDoesNotCarryPriorBindingOrMeta(t *testin
 					carried += int(entry.ContextMap()["carried"].(int64))
 				}
 			}
-			require.Positive(t, carried, "expected stagePriorBindings / carry_prior_bindings to run on this reparse")
+			if ext == ".ts" {
+				require.Positive(t, carried, "expected stagePriorBindings / carry_prior_bindings to run on this reparse")
+			} else {
+				// A JS require is part of the file's import fingerprint, so
+				// deleting it drops the stage's reuse and carry: every call
+				// re-resolves, and the binding checks below still apply.
+				require.Zero(t, carried)
+			}
 
 			require.NotContains(t, jsCallTargets(g, runID), libBHelper)
 			require.Contains(t, jsCallTargets(g, runID), libAHelper)
@@ -249,7 +258,8 @@ func TestApplyResolvedOutEdges_SkipsJSLexicalBindingEdges(t *testing.T) {
 	})
 
 	reuse, _, _ := captureIncrementalState(g, "app.ts")
-	require.NotContains(t, reuse, reuseKey{from: "app.ts::run", kind: graph.EdgeCalls, name: "helper"})
+	// Absent or poisoned (nil): either way the key never donates a target.
+	require.Nil(t, reuse[reuseKey{from: "app.ts::run", kind: graph.EdgeCalls, name: "helper"}])
 	require.Contains(t, reuse, reuseKey{from: "app.ts::run", kind: graph.EdgeCalls, name: "keep"})
 
 	freshUnstamped := &graph.Edge{From: "app.ts::run", To: graph.UnresolvedMarker + "keep", Kind: graph.EdgeCalls, FilePath: "app.ts", Line: 3}
@@ -309,15 +319,19 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 				switch mode {
 				case "file":
 					idx := New(g, newTestRegistry(), config.IndexConfig{}, zap.NewNop())
-					assert.Equal(t, []string{"app/a.ts"}, idx.restubIncomingRefs("lib/index.ts"))
+					consumers, err := idx.restubIncomingRefs("lib/index.ts")
+					require.NoError(t, err)
+					assert.Equal(t, []string{"app/a.ts"}, consumers)
 					g.EvictFile("lib/index.ts")
 				case "batch":
 					stages := []*incrementalBatchStage{{graphPath: "lib/index.ts", priorNodes: nodes}}
-					_, consumers := restubIncomingRefsFromView(g, stages, loadIncrementalPriorView(g, stages))
+					_, consumers, err := restubIncomingRefsFromView(g, stages, loadIncrementalPriorView(g, stages), nil)
+					require.NoError(t, err)
 					assert.Equal(t, []string{"app/a.ts"}, consumers)
 					g.EvictFile("lib/index.ts")
 				case "replace":
-					evictRepoCurrentGeneration(g, "lib")
+					_, _, err := evictRepoCurrentGeneration(g, "lib")
+					require.NoError(t, err)
 				case "untrack":
 					mi := &MultiIndexer{graph: g}
 					_, _, err := mi.purgeRepositoryPayload("lib", nil)
@@ -382,7 +396,8 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 						},
 					},
 				})
-				consumers := restubTrackedNpmImportsFromView(g, nil, g.GetInEdgesByNodeIDs([]string{"lib/index.ts", "lib/index.ts::f"}))
+				consumers, err := restubTrackedNpmImportsFromView(g, nil, g.GetInEdgesByNodeIDs([]string{"lib/index.ts", "lib/index.ts::f"}))
+				require.NoError(t, err)
 				assert.Equal(t, []string{"app/a.ts"}, consumers)
 
 				esCalls := g.GetOutEdges("app/a.ts::viaES")
@@ -869,7 +884,7 @@ func TestRestubTrackedNpmRepoIncomingSkipsCallsForMarkedTargets(t *testing.T) {
 			{From: "goapp/main.go::Run", To: "prov/util.go::GoFn", Kind: graph.EdgeCalls, FilePath: "goapp/main.go", Line: 4, CrossRepo: true},
 		})
 		counting := &siteKindCountingStore{Store: g}
-		restubTrackedNpmRepoIncoming(counting, "prov")
+		require.NoError(t, restubTrackedNpmRepoIncoming(counting, "prov"))
 		repoNodeScans, _, callSites, _ := counting.snapshot()
 		assert.Equal(t, 1, repoNodeScans, "must perform exactly one RepoNodeIdentitiesSeq pass")
 		assert.Zero(t, callSites, "Stage 2 must issue 0 EdgeCalls hydrations when target is marked by Stage 1 or non-JSTS")
@@ -898,7 +913,7 @@ func TestRestubTrackedNpmRepoIncomingSkipsCallsForMarkedTargets(t *testing.T) {
 				},
 			},
 		})
-		restubTrackedNpmRepoIncoming(g, "prov")
+		require.NoError(t, restubTrackedNpmRepoIncoming(g, "prov"))
 		out := g.GetOutEdges("app/App.vue#script:5::run")
 		require.Len(t, out, 1)
 		require.Equal(t, graph.UnresolvedMarker+"myFoo", out[0].To)

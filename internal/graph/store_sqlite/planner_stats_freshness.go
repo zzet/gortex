@@ -504,7 +504,16 @@ func (s *storeCore) syncBulkWindowLocked() {
 	s.bulkWindowOpen.Store(s.bulkConn != nil || s.coordinatedBulkLoad)
 }
 
-// recycleStatsReadPool drops the read pool's idle connections after
+// recycleStatsReadPools refreshes each distinct reader after a writer
+// rewrites the planner statistics.
+func (s *Store) recycleStatsReadPools() {
+	recycleStatsReadPool(s.db, s.writerDB)
+	if s.backgroundDB != s.db {
+		recycleStatsReadPool(s.backgroundDB, s.writerDB)
+	}
+}
+
+// recycleStatsReadPool drops a reader's idle connections after
 // sqlite_stat1 has been rewritten.
 //
 // SQLite bumps the schema cookie only when sqlite_stat1 is first CREATED —
@@ -520,8 +529,9 @@ func recycleStatsReadPool(readDB, writerDB *sql.DB) {
 	if readDB == nil || readDB == writerDB {
 		return
 	}
+	idleLimit := readDB.Stats().MaxOpenConnections
 	readDB.SetMaxIdleConns(0)
-	readDB.SetMaxIdleConns(sqliteMaxIdleConns)
+	readDB.SetMaxIdleConns(idleLimit)
 }
 
 // PlannerStatsHealth reports what the query planner believes about this store
@@ -1041,7 +1051,7 @@ func (s *Store) EnsurePlannerStatsFresh(ctx context.Context) (graph.PlannerStats
 	// The failure arm never reaches here at all: the settled guard then holds
 	// the verdict until the store doubles again, so a partially analyzed family
 	// can stay invisible to open readers for that long.
-	recycleStatsReadPool(s.db, s.writerDB)
+	s.recycleStatsReadPools()
 	// indexes=<analyzed this pass>/<the verdict's whole list>. The two differ
 	// whenever a pass RESUMED: an earlier boundary already finished the rest,
 	// and logging only the list length would make every resumed pass look like

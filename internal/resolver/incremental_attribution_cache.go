@@ -9,9 +9,8 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// prepareIncrementalAttributionCache expands the preloaded changed-file
-// frontier with same-package nodes in one multi-path read. The six scoped
-// attribution passes reuse this cache instead of repeating file-node queries.
+// prepareIncrementalAttributionCache installs the preloaded changed-file
+// frontier, leaving same-package paths for the first uncached file-node read.
 func (r *Resolver) prepareIncrementalAttributionCache(frontier incrementalFileFrontier) {
 	r.incrementalNodesByFile = make(map[string][]*graph.Node, len(frontier.nodesByFile))
 	for _, path := range frontier.paths {
@@ -20,9 +19,13 @@ func (r *Resolver) prepareIncrementalAttributionCache(frontier incrementalFileFr
 		r.incrementalNodesByFile[path] = frontier.nodesByFile[path]
 	}
 	r.incrementalOutByNode = frontier.outByNode
+	r.incrementalSiblingPaths = nil
+}
 
+func (r *Resolver) prepareIncrementalSiblingPaths() {
+	r.ensurePendingDirIndex()
 	missingSet := make(map[string]struct{})
-	for _, path := range frontier.paths {
+	for path := range r.incrementalNodesByFile {
 		for _, fileNode := range r.dirIndex[filePathDir(path)] {
 			if fileNode.FilePath == "" {
 				continue
@@ -32,10 +35,6 @@ func (r *Resolver) prepareIncrementalAttributionCache(frontier incrementalFileFr
 			}
 		}
 	}
-	// The same-package files are read only if a pass asks for one of them
-	// (the dataflow callee pass, and only when an edge needs a same-package
-	// candidate); the first such read loads them all in one batch. A large
-	// package's nodes are otherwise read on every save for nothing.
 	r.incrementalSiblingPaths = missingSet
 }
 
@@ -50,7 +49,7 @@ func (r *Resolver) loadIncrementalSiblings() {
 		missing = append(missing, path)
 	}
 	sort.Strings(missing)
-	r.incrementalSiblingPaths = nil
+	clear(r.incrementalSiblingPaths)
 	fetched := r.graph.GetFileNodesByPaths(missing)
 	for _, path := range missing {
 		r.incrementalNodesByFile[path] = fetched[path]
@@ -224,11 +223,15 @@ func (r *Resolver) persistAttributionReindexes(batch []graph.EdgeReindex) {
 
 func (r *Resolver) incrementalFileNodes(filePath string) []*graph.Node {
 	if r.incrementalNodesByFile != nil {
-		if _, pending := r.incrementalSiblingPaths[filePath]; pending {
-			r.loadIncrementalSiblings()
-		}
 		if nodes, cached := r.incrementalNodesByFile[filePath]; cached {
 			return nodes
+		}
+		if r.incrementalSiblingPaths == nil {
+			r.prepareIncrementalSiblingPaths()
+		}
+		if _, pending := r.incrementalSiblingPaths[filePath]; pending {
+			r.loadIncrementalSiblings()
+			return r.incrementalNodesByFile[filePath]
 		}
 	}
 	return r.graph.GetFileNodes(filePath)

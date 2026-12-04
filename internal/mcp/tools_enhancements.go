@@ -2504,7 +2504,10 @@ func (s *Server) handleFindDeadCode(ctx context.Context, req mcp.CallToolRequest
 			return nil, err
 		}
 	}
-	entries := analysis.FindDeadCode(graph.BindReadContext(reader, ctx), processes, nil, opts)
+	// Give the paged candidate walk its own reader class. The selected view
+	// and request deadline still belong to this request.
+	walkCtx := graph.WithBackgroundReadPool(ctx)
+	entries := analysis.FindDeadCode(graph.BindReadContext(reader, walkCtx), processes, nil, opts)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2664,18 +2667,12 @@ func (s *Server) handleFindHotspots(ctx context.Context, req mcp.CallToolRequest
 	// which rows are VISIBLE to the session; it does not change which corpus
 	// they were computed over.
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
+	// Explicit thresholds also need the community partition to score crossings.
+	if pending := s.ensureAnalysis(); !pending.Ready {
+		return s.respondJSONOrTOON(ctx, req, analysisPendingPayload(pending, "hotspots"))
+	}
 	var entries []analysis.HotspotEntry
 	if threshold == 0 {
-		// getHotspots serves the cached ranking, which does not exist
-		// until the first RunAnalysis pass lands (analysisEpoch == 0
-		// until then, and ensureHotspots fails closed with nil). Gating
-		// on the on-demand pass keeps this handler aligned with the
-		// sibling communities/processes handlers: before the pass the
-		// caller gets analysis_pending with a retry hint instead of an
-		// empty ranking indistinguishable from "no hotspots".
-		if pending := s.ensureAnalysis(); !pending.Ready {
-			return s.respondJSONOrTOON(ctx, req, analysisPendingPayload(pending, "hotspots"))
-		}
 		entries = s.getHotspots()
 	} else {
 		entries = analysis.FindHotspots(graph.BindReadContext(s.graph, ctx), s.getCommunities(), threshold)
@@ -4976,7 +4973,8 @@ func (s *Server) handleExportContext(ctx context.Context, req mcp.CallToolReques
 	innerArgs["format"] = "json"
 	smartReq.Params.Arguments = innerArgs
 
-	smartResult, err := s.handleSmartContext(ctx, smartReq)
+	// Book the delegate's savings under export_context, the tool the caller invoked.
+	smartResult, err := s.handleSmartContext(withSavingsTool(ctx, "export_context"), smartReq)
 	if err != nil {
 		return nil, err
 	}

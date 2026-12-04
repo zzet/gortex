@@ -236,7 +236,7 @@ func mayDescendIntoSubmodules(args []string, sub int) bool {
 
 // hardenArgs returns the argv after "git": -C dir, the overrides, and args
 // with diff-render flags inserted after the subcommand.
-func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error) {
+func hardenArgs(ctx context.Context, dir string, args []string, slotHeld bool) ([]string, error) {
 	sub := subcommandIndex(args)
 	name := ""
 	if sub >= 0 {
@@ -248,7 +248,7 @@ func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error
 	}
 	full = append(full, staticConfig(name)...)
 	if !readsNoWorktreeContent(args, sub) {
-		drivers, err := driverOverrides(ctx, dir, mayDescendIntoSubmodules(args, sub))
+		drivers, err := driverOverrides(ctx, dir, mayDescendIntoSubmodules(args, sub), slotHeld)
 		if err != nil {
 			return nil, err
 		}
@@ -264,9 +264,11 @@ func hardenArgs(ctx context.Context, dir string, args []string) ([]string, error
 
 // Command returns `git [-C dir] args...` with the repository-config
 // hardening applied, for callers that need the *exec.Cmd itself (a
-// long-lived pipe, a custom stdin). It does not take a slot in the global
-// limiter. A nil ctx means context.Background(); the child is bound to ctx
-// as exec.CommandContext binds it.
+// long-lived pipe, a custom stdin). Dynamic policy preparation takes a
+// permit and releases it before returning. Execute a finite command with
+// RunCommand to hold the permit through execution, or start a statically
+// hardened caller-owned stream with StartOwned. A nil ctx means
+// context.Background().
 func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	return CommandEnv(ctx, dir, nil, args...)
 }
@@ -274,10 +276,14 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 // CommandEnv is Command with an explicit base environment (nil means the
 // process environment). The hardening variables are applied on top of it.
 func CommandEnv(ctx context.Context, dir string, env []string, args ...string) (*exec.Cmd, error) {
+	return preparedCommand(ctx, dir, env, args, false)
+}
+
+func preparedCommand(ctx context.Context, dir string, env []string, args []string, slotHeld bool) (*exec.Cmd, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	full, err := hardenArgs(ctx, dir, args)
+	full, err := hardenArgs(ctx, dir, args, slotHeld)
 	if err != nil {
 		return nil, err
 	}
@@ -493,8 +499,17 @@ func runsGitLFS(command string) bool {
 }
 
 // driverOverrides returns the -c overrides for dir's repository and, when
-// withSubmodules is set, for every populated submodule below it.
-func driverOverrides(ctx context.Context, dir string, withSubmodules bool) ([]string, error) {
+// withSubmodules is set, for every populated submodule below it. Admission
+// must precede the cache's singleflight: a caller already holding a slot
+// can join its flight, so the flight's owner must never queue for a slot.
+func driverOverrides(ctx context.Context, dir string, withSubmodules, slotHeld bool) ([]string, error) {
+	if !slotHeld {
+		if err := acquireProcess(ctx, dir); err != nil {
+			return nil, err
+		}
+		defer gitSlots.release()
+	}
+	ctx = context.WithValue(ctx, hardeningSlotKey{}, make(chan struct{}, 1))
 	root, err := policyFor(ctx, repoRef{dir: dir})
 	if err != nil {
 		return nil, err
@@ -763,7 +778,7 @@ func runConfig(ctx context.Context, argv []string) ([]byte, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runHardeningProcess(ctx, cmd); err != nil {
 		name := "git"
 		if sub := subcommandIndex(argv); sub >= 0 {
 			name += " " + argv[sub]

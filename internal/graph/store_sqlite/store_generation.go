@@ -12,6 +12,7 @@ const baseViewGeneration int64 = 0
 // statements, caches, write gate — with the receiver, so it sees every write
 // any other handle makes. Same-generation derivations preserve an existing
 // managed-write restriction; another generation requires explicit qualification.
+// The read context and its pool choice follow the selected payload.
 //
 // The derived handle never owns the core: closing it is a no-op, and the
 // handle Open returned stays responsible for teardown.
@@ -23,11 +24,15 @@ func (s *Store) AtGeneration(g int64) *Store {
 		return nil
 	}
 	if g == baseViewGeneration {
-		return s.atBase()
+		base := s.atBase()
+		base.readCtx, base.backgroundRead = s.readCtx, s.backgroundRead
+		return base
 	}
 	return &Store{
 		storeCore:                s.storeCore,
 		viewGen:                  g,
+		readCtx:                  s.readCtx,
+		backgroundRead:           s.backgroundRead,
 		seal:                     s.payloadSealFor(g),
 		resolveLane:              s.resolveLaneFor(g),
 		managedPayloadGeneration: s.managedPayloadGeneration && s.viewGen == g,
