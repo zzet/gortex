@@ -799,8 +799,15 @@ func TestReviewPack_WorktreeViewRendersTheWorktreeHunk(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, filepath.FromSlash(fileB)),
 		[]byte("package alpha\n\nfunc Beta() int {\n\treturn 4\n}\n"), 0o644))
 
+	// The view reads a graph of the worktree's own working copy, as a routed
+	// checkout does: review joins symbols only from a graph that indexed the
+	// bytes the diff's post-image matched.
+	wtGraph := graph.New()
+	_, err := indexer.New(wtGraph, testRegistry(), config.Default().Index, zap.NewNop()).Index(worktree)
+	require.NoError(t, err)
+
 	// When review_pack renders the default unstaged changeset through that view.
-	ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: worktree, reader: srv.graph})
+	ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: worktree, reader: wtGraph})
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = "review_pack"
 	req.Params.Arguments = map[string]any{"include_pack": true}

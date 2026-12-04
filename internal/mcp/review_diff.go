@@ -443,6 +443,59 @@ func reviewIndexedVersionMatches(rows map[graph.ConstantFileKey]graph.FileMetaRo
 	return ok && row.ContentHash != "" && row.ContentHash == v.hash && row.Size == v.size
 }
 
+// mapReviewVersionedSpans joins diff spans to graph symbols. spans are joined
+// as given; each versioned file's spans are joined only if the graph records
+// the disk bytes its hunks matched, read both before and after the join. A
+// file that fails either read gives no symbols and is marked
+// impactVersionUnknown, which leaves impact partial.
+func mapReviewVersionedSpans(
+	ctx context.Context,
+	reader graph.Reader,
+	repoPrefix string,
+	spans []analysis.MatchSpan,
+	versioned []reviewVersionedSpans,
+	fileStates []reviewFileState,
+	reportHunks []analysis.DiffHunk,
+	fileChanges []analysis.FileChange,
+) (*analysis.DiffResult, map[string]bool, error) {
+	versionUnknown := func(v reviewVersionedSpans) {
+		fileStates[v.fileIdx].impactMatched = false
+		fileStates[v.fileIdx].impactVersionUnknown = true
+	}
+	before, readOK := readReviewIndexedVersions(ctx, reader, repoPrefix, versioned)
+	var joined []reviewVersionedSpans
+	for _, v := range versioned {
+		if readOK && reviewIndexedVersionMatches(before, repoPrefix, v) {
+			spans = append(spans, v.spans...)
+			joined = append(joined, v)
+		} else {
+			versionUnknown(v)
+		}
+	}
+	diffResult, lookedUpIndexed, err := analysis.MapDiffSpansContext(ctx, reader, repoPrefix, spans, reportHunks, fileChanges)
+	if err != nil || len(joined) == 0 {
+		return diffResult, lookedUpIndexed, err
+	}
+	after, afterOK := readReviewIndexedVersions(ctx, reader, repoPrefix, joined)
+	drop := make(map[string]bool)
+	for _, v := range joined {
+		if !afterOK || !reviewIndexedVersionMatches(after, repoPrefix, v) {
+			versionUnknown(v)
+			drop[v.graphPath] = true
+		}
+	}
+	if len(drop) > 0 {
+		kept := diffResult.ChangedSymbols[:0]
+		for _, cs := range diffResult.ChangedSymbols {
+			if !drop[cs.FilePath] {
+				kept = append(kept, cs)
+			}
+		}
+		diffResult.ChangedSymbols = kept
+	}
+	return diffResult, lookedUpIndexed, nil
+}
+
 type collectedBatchMatch struct {
 	meta  batchTargetMeta
 	match astquery.Match
@@ -729,10 +782,27 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	defer diskConfine.Close()
 
 	reportHunks, fileChanges := analysis.ReportHunksAndChanges(parsed)
-	matchSpans := analysis.MatchSpansFromParsed(parsed)
-	diffResult, lookedUpIndexed, err := analysis.MapDiffSpansContext(ctx, graphReader, opts.repoPrefix, matchSpans, reportHunks, fileChanges)
-	if err != nil {
-		return nil, err
+
+	// Each changed path is read from disk once; the rulepack scan, the
+	// impact version check and the ChangeView reread all refer to those
+	// bytes. readDigests holds the BLAKE3 of every successful read.
+	type diskRead struct {
+		data []byte
+		err  error
+	}
+	diskReads := make(map[string]diskRead)
+	readDigests := make(map[string][32]byte)
+	readDisk := func(rel string) ([]byte, error) {
+		rel = cleanRepoRelPath(rel)
+		if r, ok := diskReads[rel]; ok {
+			return r.data, r.err
+		}
+		data, rerr := diskConfine.readRegularBoundedWithinRoot(rel)
+		diskReads[rel] = diskRead{data: data, err: rerr}
+		if rerr == nil {
+			readDigests[rel] = blake3.Sum256(data)
+		}
+		return data, rerr
 	}
 
 	var changeView *review.ChangeView
@@ -744,6 +814,11 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 			}
 			data, rerr := readRegularBoundedOneShot(absRoot, relPath, rootAuthority)
 			if rerr != nil {
+				return nil, false
+			}
+			if want, read := readDigests[cleanRepoRelPath(relPath)]; read && blake3.Sum256(data) != want {
+				// Rewritten since this review read it: not the source the
+				// findings describe.
 				return nil, false
 			}
 			return data, true
@@ -808,7 +883,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 		fs.rulepackEligible = true
 		fs.tier = tierOnDisk
 
-		data, rerr := diskConfine.readRegularBoundedWithinRoot(f.NewPath)
+		data, rerr := readDisk(f.NewPath)
 		if rerr != nil {
 			if errors.Is(rerr, errOversized) {
 				fs.oversized = true
@@ -839,6 +914,51 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 		if meta, ok := runner.metas[pk]; ok {
 			fileStates[meta.fileIdx].rulepackParseErr = true
 		}
+	}
+
+	// Impact: git produced the diff before these reads, and the graph may
+	// lag either. A changed file's post-image spans are joined only if disk
+	// still holds the diff's post-image and the graph indexed those bytes.
+	var matchSpans []analysis.MatchSpan
+	var versionedSpans []reviewVersionedSpans
+	for i, f := range parsed {
+		if f.Malformed {
+			continue
+		}
+		if f.Kind == analysis.FileDeleted {
+			if !f.UnsafeOldPath {
+				for _, h := range f.Hunks {
+					matchSpans = append(matchSpans, h.EditedOldSpans...)
+				}
+			}
+			continue
+		}
+		if f.UnsafeNewPath || len(f.Hunks) == 0 {
+			continue
+		}
+		var newSpans []analysis.MatchSpan
+		for _, h := range f.Hunks {
+			newSpans = append(newSpans, h.EditedNewSpans...)
+		}
+		if graphReader == nil {
+			continue
+		}
+		data, rerr := readDisk(f.NewPath)
+		if rerr != nil {
+			fileStates[i].impactMatched = false
+			fileStates[i].impactVersionUnknown = true
+			continue
+		}
+		if lines, _ := splitDiskLines(data); !matchTier2b(lines, f.Hunks) {
+			fileStates[i].impactMatched = false
+			fileStates[i].impactVersionUnknown = true
+			continue
+		}
+		versionedSpans = append(versionedSpans, newReviewVersionedSpans(i, opts.repoPrefix, f.NewPath, data, newSpans))
+	}
+	diffResult, lookedUpIndexed, err := mapReviewVersionedSpans(ctx, graphReader, opts.repoPrefix, matchSpans, versionedSpans, fileStates, reportHunks, fileChanges)
+	if err != nil {
+		return nil, err
 	}
 
 	// Ground surviving on-disk matches with graph metadata, setting m.File to
@@ -1583,46 +1703,9 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		err             error
 	)
 	if opts.needImpact {
-		// The graph is read for each Tier 2 file's recorded content before
-		// and after the symbol join. A file whose graph version is not the
-		// disk version its hunks matched, or that changes in between, gives
-		// no symbols and leaves impact partial.
-		versionUnknown := func(v reviewVersionedSpans) {
-			fileStates[v.fileIdx].impactMatched = false
-			fileStates[v.fileIdx].impactVersionUnknown = true
-		}
-		before, readOK := readReviewIndexedVersions(ctx, graphReader, opts.repoPrefix, versionedSpans)
-		var joined []reviewVersionedSpans
-		for _, v := range versionedSpans {
-			if readOK && reviewIndexedVersionMatches(before, opts.repoPrefix, v) {
-				matchSpans = append(matchSpans, v.spans...)
-				joined = append(joined, v)
-			} else {
-				versionUnknown(v)
-			}
-		}
-		diffResult, lookedUpIndexed, err = analysis.MapDiffSpansContext(ctx, graphReader, opts.repoPrefix, matchSpans, reportHunks, fileChanges)
+		diffResult, lookedUpIndexed, err = mapReviewVersionedSpans(ctx, graphReader, opts.repoPrefix, matchSpans, versionedSpans, fileStates, reportHunks, fileChanges)
 		if err != nil {
 			return nil, err
-		}
-		if len(joined) > 0 {
-			after, afterOK := readReviewIndexedVersions(ctx, graphReader, opts.repoPrefix, joined)
-			drop := make(map[string]bool)
-			for _, v := range joined {
-				if !afterOK || !reviewIndexedVersionMatches(after, opts.repoPrefix, v) {
-					versionUnknown(v)
-					drop[v.graphPath] = true
-				}
-			}
-			if len(drop) > 0 {
-				kept := diffResult.ChangedSymbols[:0]
-				for _, cs := range diffResult.ChangedSymbols {
-					if !drop[cs.FilePath] {
-						kept = append(kept, cs)
-					}
-				}
-				diffResult.ChangedSymbols = kept
-			}
 		}
 	} else {
 		for _, v := range versionedSpans {

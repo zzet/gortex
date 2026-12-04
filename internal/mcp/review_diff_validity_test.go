@@ -288,6 +288,69 @@ func TestReviewDiff_ImpactRequiresIndexedFileVersion(t *testing.T) {
 	}
 }
 
+// TestReviewWorkingTree_ImpactRequiresIndexedFileVersion is the working-tree
+// (git diff) counterpart: post-image coordinates are joined only when disk
+// still holds the diff's post-image and the graph indexed those bytes.
+func TestReviewWorkingTree_ImpactRequiresIndexedFileVersion(t *testing.T) {
+	const rel = "pkg/svc.go"
+	base := "package pkg\n\nfunc Top() int {\n\treturn 1\n}\n\nfunc Edited() int {\n\treturn 2\n}\n"
+	post := "package pkg\n\nfunc Top() int {\n\treturn 1\n}\n\nfunc Inserted() int {\n\treturn 3\n}\n\nfunc Edited() int {\n\treturn 4\n}\n"
+
+	for name, indexAfterEdit := range map[string]bool{"graph_at_working_copy": true, "graph_behind_working_copy": false} {
+		t.Run(name, func(t *testing.T) {
+			dir := initReviewDiffGitRepo(t, map[string]string{rel: base})
+			write := func() {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(post), 0o644))
+			}
+			var srv *Server
+			if indexAfterEdit {
+				write()
+				srv = indexedSiblingServer(t, dir)
+			} else {
+				srv = indexedSiblingServer(t, dir)
+				write()
+			}
+
+			out := decodeReviewPackDiff(t, callReviewPack(t, srv, map[string]any{}))
+			require.NotNil(t, out.Checks)
+			if indexAfterEdit {
+				require.Equal(t, review.CheckRan, out.Checks.Impact.Status)
+				require.NotEmpty(t, out.ChangedSymbols)
+				return
+			}
+			require.Equal(t, review.CheckSkipped, out.Checks.Impact.Status, "a graph behind the working copy has other coordinates")
+			require.Contains(t, out.Checks.Impact.Reason, "file version")
+			require.Empty(t, out.ChangedSymbols)
+		})
+	}
+}
+
+// TestReviewWorkingTree_ReadFileRefusesRewrittenSource checks the working-tree
+// reread returns only the bytes the review itself read.
+func TestReviewWorkingTree_ReadFileRefusesRewrittenSource(t *testing.T) {
+	const rel = "pkg/svc.go"
+	base := editedSpanFixture()
+	post := strings.Replace(base, "\t_ = y\n", "\t_ = y + 1\n", 1)
+	dir := initReviewDiffGitRepo(t, map[string]string{rel: base})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(post), 0o644))
+	srv := indexedSiblingServer(t, dir)
+
+	prep, err := srv.prepareOnDiskChangeset(t.Context(), reviewChangesetOpts{
+		repoRoot:       dir,
+		scope:          "unstaged",
+		needImpact:     true,
+		needChangeView: true,
+	}, true, true)
+	require.NoError(t, err)
+	data, ok := prep.changeView.ReadFile(rel)
+	require.True(t, ok)
+	require.Equal(t, post, string(data))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(post+"\nfunc Later() {}\n"), 0o644))
+	_, ok = prep.changeView.ReadFile(rel)
+	require.False(t, ok, "a rewrite after the review read it is not the source the findings describe")
+}
+
 // TestReviewDiff_ReadFileRefusesRewrittenPostImage checks that a reread of a
 // Tier 2b file returns only the bytes Step A verified against the hunks.
 func TestReviewDiff_ReadFileRefusesRewrittenPostImage(t *testing.T) {
