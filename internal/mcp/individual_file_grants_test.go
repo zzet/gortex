@@ -521,6 +521,38 @@ func TestIndividualFileGrantSearchBudget(t *testing.T) {
 	}
 }
 
+func TestIndividualFileGrantSourceEvidenceExcludesGrants(t *testing.T) {
+	server, repo := setupTestServer(t)
+	path := filepath.Join(t.TempDir(), "note.md")
+	require.NoError(t, os.WriteFile(path, []byte("granted evidence marker\n"), 0600))
+	grant, err := config.InspectFileGrant(path)
+	require.NoError(t, err)
+	configureTestFileGrants(t, server, repo, "notes", []config.FileGrant{grant})
+	ctx := withRequestView(t.Context(), &requestView{
+		rider:                 graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}),
+		selectedAutomatically: true, sourceScope: "text", viewRoot: repo,
+	})
+	result, err := server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "granted evidence marker"}))
+	require.NoError(t, err)
+	require.False(t, result.IsError, toolResultText(result))
+	got := decodeFileOpsResult(t, result)
+	require.Equal(t, float64(1), got["count"], "%v", got)
+	checkout, ok := got["source_evidence"].(map[string]any)
+	require.True(t, ok, "%v", got)
+	require.NotContains(t, checkout, "grant_evidence")
+	scanned, ok := checkout["files_scanned"].(float64)
+	require.True(t, ok, "%v", checkout)
+	require.Equal(t, map[string]any{"verified_per_file": true, "snapshot": false, "files_scanned": float64(1)}, got["grant_evidence"])
+
+	configureTestFileGrants(t, server, repo, "notes", nil)
+	result, err = server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "granted evidence marker"}))
+	require.NoError(t, err)
+	require.False(t, result.IsError, toolResultText(result))
+	got = decodeFileOpsResult(t, result)
+	require.NotContains(t, got, "grant_evidence")
+	require.Equal(t, scanned, got["source_evidence"].(map[string]any)["files_scanned"], "the checkout claim counts only checkout files")
+}
+
 func TestIndividualFileGrantRedactionPolicy(t *testing.T) {
 	for _, paths := range []struct{ alias, target string }{
 		{"note.txt", ".pgpass"},

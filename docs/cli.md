@@ -226,6 +226,9 @@ error. Repeated grants for one path produce one result per matching line.
 Files already in the selected repository use their usual editor overlays.
 An external alias to one of those files also shows unsaved edits in the
 current session. Search reports an error if it cannot verify an in-scope grant.
+A search that verifies the checkout from disk reports that evidence in
+`source_evidence` and reports grants separately in `grant_evidence`, because each
+grant is verified on its own rather than in the checkout snapshot.
 `read.file` accepts the exact original absolute path. These
 entries are assembled at query time. Symbols, embeddings, and historical Git
 views do not include them. An explicit worktree or base view also keeps its

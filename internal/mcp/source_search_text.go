@@ -63,6 +63,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	checkoutFiles := usage.files
 	grantMatches, err := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit-len(matches), &usage)
 	if err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
@@ -76,7 +77,11 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	}
 	resp := map[string]any{
 		"query": query, "matches": matches, "count": len(matches), "symbols_enriched": false,
-		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": usage.files},
+		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": checkoutFiles},
+	}
+	// Each grant is verified on its own, so the checkout snapshot claim does not cover grant matches.
+	if grantFiles := usage.files - checkoutFiles; grantFiles > 0 {
+		resp["grant_evidence"] = map[string]any{"verified_per_file": true, "snapshot": false, "files_scanned": grantFiles}
 	}
 	if len(matches) >= limit {
 		resp["_truncated_by_limit"] = true
