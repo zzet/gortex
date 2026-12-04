@@ -206,3 +206,38 @@ func TestAutomaticCheckoutScope_UnboundSessionStaysUnbound(t *testing.T) {
 	_, _, _, ok := v.srv.scopeForAutomaticCheckout(context.Background(), "")
 	assert.False(t, ok, "an empty path names no checkout")
 }
+
+// TestAutomaticCheckoutScope_NestedWorktreeCatalogErrorIsNotCached covers a
+// catalog read that fails for a nested worktree. The session must not fall
+// back to the enclosing repository's scope, and must not keep any answer from
+// the failed read: the next call binds the checkout's family.
+func TestAutomaticCheckoutScope_NestedWorktreeCatalogErrorIsNotCached(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	inWorktree := sessionCtx("s-nested-error", v.worktreeRoot)
+	failed, cancel := context.WithCancel(inWorktree)
+	cancel()
+
+	wsFailed, _, boundFailed := v.srv.sessionScope(failed)
+	require.True(t, boundFailed)
+	assert.NotEqual(t, "other-ws", wsFailed, "a failed catalog read must not widen to the enclosing repository")
+	assert.NotEqual(t, "main-ws", wsFailed, "a failed catalog read cannot have bound the family")
+
+	wsLive, _, boundLive := v.srv.sessionScope(inWorktree)
+	require.True(t, boundLive)
+	assert.Equal(t, "main-ws", wsLive, "the failed read must not be cached")
+}
+
+// TestAutomaticCheckoutScope_NestedWorktreeResolvesRelativeIDs covers the two
+// path lookups that add a repository prefix for a session: a bare symbol id
+// and the diff root. Both must use the checkout family's repository, not the
+// enclosing one.
+func TestAutomaticCheckoutScope_NestedWorktreeResolvesRelativeIDs(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	inWorktree := sessionCtx("s-nested-ids", v.worktreeRoot)
+
+	assert.Equal(t, "repo/keep.go::Keeper", v.srv.resolveSymbolID(inWorktree, "keep.go::Keeper"))
+
+	root, prefix := v.srv.trackedDiffRepoScope(inWorktree, "")
+	assert.Equal(t, "repo", prefix)
+	assert.Equal(t, v.repoRoot, root)
+}

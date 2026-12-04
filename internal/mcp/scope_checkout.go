@@ -12,9 +12,12 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 )
 
-// scopeForAutomaticCheckout resolves a working directory that lies inside no
-// tracked repository but inside a registered automatic checkout — a worktree
-// added after the family was indexed, whose files no repository entry covers.
+// scopeForAutomaticCheckout resolves a working directory inside a registered
+// automatic checkout — a worktree added after the family was indexed, whose
+// files no repository entry of its own covers. The folder may also sit inside
+// another tracked repository (for example repo/.worktrees/feature); the
+// checkout still belongs to its own family, so sessionScope asks this lookup
+// before the folder-containment lookup.
 //
 // Such a checkout is not a repository of its own: it is served from its
 // family's primary base graph, which is exactly what its routed view composes

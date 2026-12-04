@@ -2525,10 +2525,18 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 	// A worktree folder can sit inside another tracked repository's root, such as
 	// a .worktrees folder under a separately tracked checkout. Its family decides
 	// its scope, so the catalog answers before the enclosing repository does.
-	if ws, proj, prefix, resolved := s.scopeForAutomaticCheckout(ctx, cwd); resolved {
+	ws, proj, prefix, resolved, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
+	if resolved {
 		ss.scopeWorkspaceID = ws
 		ss.scopeProjectID = proj
 		ss.scopeRepoPrefix = prefix
+		return ss.scopeWorkspaceID, ss.scopeProjectID, true
+	}
+	if err != nil {
+		// An unreadable catalog must not fall through to the enclosing
+		// repository's wider scope, and the next call resolves again.
+		ss.scopeResolved = false
+		ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
 		return ss.scopeWorkspaceID, ss.scopeProjectID, true
 	}
 	ws, proj, repoPrefix, ok := s.multiIndexer.ScopeForCWD(cwd)
