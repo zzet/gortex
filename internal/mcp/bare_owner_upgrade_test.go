@@ -53,7 +53,8 @@ func TestPublishedBareOwnerFeatureDependencies(t *testing.T) {
 	ctx := t.Context()
 	rememberCheckout := func(id, root string, mode store_sqlite.CheckoutMode) {
 		t.Helper()
-		gitDir := checkoutMutationGit(t, root, "rev-parse", "--absolute-git-dir")
+		// Git prints forward slashes on Windows; discovery stores the cleaned path.
+		gitDir := filepath.Clean(checkoutMutationGit(t, root, "rev-parse", "--absolute-git-dir"))
 		require.NoError(t, store.Catalog().UpsertCheckout(ctx, store_sqlite.Checkout{
 			CheckoutID: id, Incarnation: "inc-" + id, FamilyID: family, RootPath: root,
 			GitDir: gitDir, AdminName: filepath.Base(gitDir), State: store_sqlite.CheckoutStateReady,
