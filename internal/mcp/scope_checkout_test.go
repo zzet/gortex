@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -222,9 +223,32 @@ func TestAutomaticCheckoutScope_NestedWorktreeCatalogErrorIsNotCached(t *testing
 	assert.NotEqual(t, "other-ws", wsFailed, "a failed catalog read must not widen to the enclosing repository")
 	assert.NotEqual(t, "main-ws", wsFailed, "a failed catalog read cannot have bound the family")
 
+	assert.Equal(t, "keep.go::Keeper", v.srv.resolveSymbolID(failed, "keep.go::Keeper"), "an unresolved session must not borrow the enclosing repository's prefix")
+	root, prefix := v.srv.trackedDiffRepoScope(failed, "")
+	assert.Empty(t, prefix)
+	assert.Empty(t, root, "an unresolved session must not diff the enclosing repository")
+
 	wsLive, _, boundLive := v.srv.sessionScope(inWorktree)
 	require.True(t, boundLive)
 	assert.Equal(t, "main-ws", wsLive, "the failed read must not be cached")
+}
+
+// TestAutomaticCheckoutScope_PlainNestedCloneKeepsTheEnclosingRepository covers
+// a folder with its own .git inside a tracked repository that no family
+// registers, such as a vendored clone. The catalog's answer is definite, so
+// the session binds to the enclosing repository as it did before the catalog
+// was asked first.
+func TestAutomaticCheckoutScope_PlainNestedCloneKeepsTheEnclosingRepository(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	clone := filepath.Join(v.repoRoot, "vendor", "clone")
+	require.NoError(t, os.MkdirAll(filepath.Join(clone, ".git"), 0o755))
+
+	_, _, err := v.srv.checkoutForRequestPath(sessionCtx("s-plain-nested-probe", clone), clone)
+	require.Error(t, err, "the fixture must reach the catalog's definite refusal")
+
+	ws, _, bound := v.srv.sessionScope(sessionCtx("s-plain-nested", clone))
+	require.True(t, bound)
+	assert.Equal(t, "main-ws", ws)
 }
 
 // TestAutomaticCheckoutScope_NestedWorktreeResolvesRelativeIDs covers the two

@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -2533,11 +2534,15 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 		return ss.scopeWorkspaceID, ss.scopeProjectID, true
 	}
 	if err != nil {
-		// An unreadable catalog must not fall through to the enclosing
-		// repository's wider scope, and the next call resolves again.
-		ss.scopeResolved = false
-		ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
-		return ss.scopeWorkspaceID, ss.scopeProjectID, true
+		// A busy or interrupted catalog read says nothing about the checkout, so
+		// it must not fall through to the enclosing repository's wider scope; the
+		// next call resolves again. A definite answer, such as a nested clone no
+		// family registers, falls through like any other unregistered folder.
+		if _, retryable := CheckoutAdmissionFailure(err); retryable || errors.Is(err, context.Canceled) {
+			ss.scopeResolved = false
+			ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
+			return ss.scopeWorkspaceID, ss.scopeProjectID, true
+		}
 	}
 	ws, proj, repoPrefix, ok := s.multiIndexer.ScopeForCWD(cwd)
 	if ok {
@@ -2691,7 +2696,10 @@ func (s *Server) InvalidateSessionScopes() {
 // tracked root, so a worktree nested inside another repository resolves paths
 // against its own family.
 func (s *Server) cwdRepoPrefix(ctx context.Context, cwd string) string {
-	if prefix, _ := s.sessionLocality(ctx); prefix != "" {
+	if s.sessionFor(ctx) != nil {
+		// A session's own binding decides, including no repository at all
+		// while its scope is unresolved.
+		prefix, _ := s.sessionLocality(ctx)
 		return prefix
 	}
 	_, _, prefix, _ := s.multiIndexer.ScopeForCWD(cwd)
