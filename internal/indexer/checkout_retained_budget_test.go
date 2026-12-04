@@ -1520,6 +1520,153 @@ func TestRetainedEvictionProtectsActiveDirtyChainAncestorsAndEvictsUnroutedChain
 			require.True(t, coB.holdsRetainedOrRouted(c2b), "touched C2b must survive Phase 6")
 			require.True(t, coA.holdsRetainedOrRouted(c1), "parent C1 must be skipped when child C2b resurrects in Phase 6")
 		})
+
+		// (c) Active child commit C3 borrows through an uncached intermediate C2
+		// to an older retained commit C1 in Checkout A: C1 stays protected while
+		// uncached C2 is not marked as cached/alive.
+		t.Run("active_child_commit_protects_borrowed_parent_through_uncached_intermediate", func(t *testing.T) {
+			t.Run("sweep_no_eviction_or_refused_based", func(t *testing.T) {
+				isolateRetainedBudgetEnv(t, "10m", "1", "0")
+				clock := time.Date(2026, 6, 1, 19, 0, 0, 0, time.UTC)
+				nowFn := func() time.Time { return clock }
+				f := newRetainedBudgetFixture(t, clock)
+				l, gate := f.newGatedLifecycle(nowFn)
+				coA := f.newCoordinator("A", gate, nowFn)
+				coB := f.newCoordinator("B", gate, nowFn)
+				l.coordinators["A"] = coA
+				l.coordinators["B"] = coB
+
+				cAActive, cAActiveKey := f.publishLayer("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "mid-a-active", 0)
+				c1, c1Key := f.publishLayer("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "mid-c1", 0)
+				// C2 sits on C1 and is absent from every registered coordinator's reuse cache;
+				// an inactive/unregistered checkout route on "M" keeps C2 itself out of unrouted discovery.
+				c2, _ := f.publishLayer("M", CommitLayerGenerationKind, commitLayerID("M"), c1, "mid-c2-uncached", 0)
+				c3, c3Key := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c2, "mid-c3-active", 0)
+				f.setRoute("A", cAActive, 0, store_sqlite.RouteActive)
+				f.setRoute("M", c2, 0, store_sqlite.RouteActive)
+				f.setRoute("B", c3, 0, store_sqlite.RouteActive)
+
+				coA.retainCommit(ctx, c1Key, c1)
+				coA.retainCommit(ctx, cAActiveKey, cAActive)
+				coA.rememberRoutedCommit(cAActive)
+				coB.retainCommit(ctx, c3Key, c3)
+				coB.rememberRoutedCommit(c3)
+
+				beforeMetrics := viewmetrics.Read()
+				clock = clock.Add(30 * time.Minute)
+				retired, pending, err := l.SweepDeferredRetirements(ctx)
+				require.NoError(t, err)
+				require.Zero(t, retired)
+				require.False(t, pending)
+				require.True(t, coA.holdsRetainedOrRouted(c1), "borrowed ancestor C1 must stay protected through uncached intermediate C2")
+				require.False(t, coA.holdsRetainedOrRouted(c2), "uncached intermediate C2 must remain absent from A reuse cache")
+				require.False(t, coB.holdsRetainedOrRouted(c2), "uncached intermediate C2 must remain absent from B reuse cache")
+				l.coordMu.Lock()
+				require.NotContains(t, l.owed, c1, "borrowed ancestor C1 must not be submitted for retirement")
+				l.coordMu.Unlock()
+				require.Zero(t, l.retirementParkedCount())
+				require.Zero(t, counterDeltaKey(beforeMetrics, viewmetrics.Read(), viewmetrics.GenerationRetireRefusedTotal+"{reason="+viewmetrics.RefusedBased+"}"))
+				requireCatalogGenerationPresent(t, f.store, c1)
+				requireCatalogGenerationPresent(t, f.store, c2)
+				requireCatalogGenerationPresent(t, f.store, c3)
+			})
+
+			t.Run("uncached_intermediate_walked_without_marking_it_alive", func(t *testing.T) {
+				isolateRetainedBudgetEnv(t, "10m", "1", "0")
+				clock := time.Date(2026, 6, 1, 19, 30, 0, 0, time.UTC)
+				nowFn := func() time.Time { return clock }
+				f := newRetainedBudgetFixture(t, clock)
+				l, gate := f.newGatedLifecycle(nowFn)
+				coA := f.newCoordinator("A", gate, nowFn)
+				coB := f.newCoordinator("B", gate, nowFn)
+				l.coordinators["A"] = coA
+				l.coordinators["B"] = coB
+
+				cAActive, cAActiveKey := f.publishLayer("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "unmk-a-active", 0)
+				c1, c1Key := f.publishLayer("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "unmk-c1", 0)
+				// Uncached AND unrouted intermediate C2 -> C1, with active C3 -> C2 on B.
+				c2, _ := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c1, "unmk-c2-uncached", 0)
+				c3, c3Key := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c2, "unmk-c3-active", 0)
+				// Fresh unrouted dirty layer on A rooted on uncached C2: must still be treated
+				// as orphaned on A because uncached C2 is traversed without marking it alive.
+				dOnMid, dOnMidKey := f.publishLayer("A", DirtyLayerGenerationKind, dirtyLayerID("A"), c2, "unmk-d-on-c2", 0)
+				f.setRoute("A", cAActive, 0, store_sqlite.RouteActive)
+				f.setRoute("B", c3, 0, store_sqlite.RouteActive)
+
+				coA.retainCommit(ctx, c1Key, c1)
+				coA.retainCommit(ctx, cAActiveKey, cAActive)
+				coA.rememberRoutedCommit(cAActive)
+				coB.retainCommit(ctx, c3Key, c3)
+				coB.rememberRoutedCommit(c3)
+
+				clock = clock.Add(25 * time.Minute)
+				coA.retainDirty(ctx, dOnMidKey, dOnMid)
+				clock = clock.Add(5 * time.Minute) // T+30m: C1 expired; dOnMid fresh (5m old) but rooted on uncached C2.
+
+				require.True(t, l.evictRetainedCoordinatorLayers(ctx, l.registeredCoordinators()))
+				require.True(t, coA.holdsRetainedOrRouted(c1), "cached ancestor C1 must stay protected through uncached unrouted C2")
+				require.False(t, coA.holdsRetainedOrRouted(dOnMid), "dirty entry rooted on uncached C2 must evict as orphaned because C2 is not marked alive")
+				l.coordMu.Lock()
+				require.NotContains(t, l.owed, c1, "protected ancestor C1 must not be owed for retirement")
+				require.Contains(t, l.owed, dOnMid, "orphaned dirty entry over uncached C2 must be owed")
+				l.coordMu.Unlock()
+			})
+		})
+
+		// (d) Unrouted C3 -> C2 (uncached) -> C1: gap-collapsing preserves TTL protection,
+		// leaf-first budget eviction, and Phase 6 resurrection across the uncached intermediate.
+		t.Run("unrouted_child_commit_through_uncached_intermediate_orders_and_resurrects", func(t *testing.T) {
+			isolateRetainedBudgetEnv(t, "10m", "0", "0")
+			clock := time.Date(2026, 6, 1, 20, 0, 0, 0, time.UTC)
+			nowFn := func() time.Time { return clock }
+			f := newRetainedBudgetFixture(t, clock)
+			l, gate := f.newGatedLifecycle(nowFn)
+			coA := f.newCoordinator("A", gate, nowFn)
+			coB := f.newCoordinator("B", gate, nowFn)
+			l.coordinators["A"] = coA
+			l.coordinators["B"] = coB
+
+			c1, c1Key := f.publishLayer("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "ugap-c1", 500)
+			c2, _ := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c1, "ugap-c2-uncached", 500)
+			c3, c3Key := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c2, "ugap-c3", 500)
+
+			coA.retainCommit(ctx, c1Key, c1)
+			clock = clock.Add(8 * time.Minute)
+			coB.retainCommit(ctx, c3Key, c3)
+
+			// At T+12m: C1 is past 10m TTL, C3 is fresh (4m old). Gap-collapsing links
+			// C1 -> C3 across uncached C2 so neither is evicted.
+			clock = clock.Add(4 * time.Minute)
+			require.True(t, l.evictRetainedCoordinatorLayers(ctx, l.registeredCoordinators()))
+			require.True(t, coA.holdsRetainedOrRouted(c1), "expired C1 must stay protected under fresh descendant C3 across uncached C2")
+			require.True(t, coB.holdsRetainedOrRouted(c3))
+
+			// Under tight count/byte budget (MAX=1, 600B, TTL=0): leaf C3 evicts before older parent C1.
+			isolateRetainedBudgetEnv(t, "0", "1", "600")
+			require.True(t, l.evictRetainedCoordinatorLayers(ctx, l.registeredCoordinators()))
+			require.False(t, coB.holdsRetainedOrRouted(c3), "leaf C3 must evict before ancestor C1 across uncached C2")
+			require.True(t, coA.holdsRetainedOrRouted(c1), "ancestor C1 must remain after leaf C3 satisfies budget")
+			l.coordMu.Lock()
+			require.NotContains(t, l.owed, c1)
+			require.Contains(t, l.owed, c3)
+			l.coordMu.Unlock()
+
+			// Re-retain C3 and verify TTL + beforeApply resurrection of C3 skips C1 across uncached C2.
+			isolateRetainedBudgetEnv(t, "10m", "0", "0")
+			coB.retainCommit(ctx, c3Key, c3)
+			clock = clock.Add(20 * time.Minute)
+			l.retainedSweep.mu.Lock()
+			l.retainedSweep.beforeApply = func() {
+				coB.retainCommit(ctx, c3Key, c3)
+			}
+			l.retainedSweep.mu.Unlock()
+			require.True(t, l.evictRetainedCoordinatorLayers(ctx, l.registeredCoordinators()))
+			l.retainedSweep.mu.Lock()
+			l.retainedSweep.beforeApply = nil
+			l.retainedSweep.mu.Unlock()
+			require.True(t, coB.holdsRetainedOrRouted(c3), "touched C3 must survive Phase 6")
+			require.True(t, coA.holdsRetainedOrRouted(c1), "ancestor C1 must be skipped when descendant C3 resurrects across uncached C2")
+		})
 	})
 }
 

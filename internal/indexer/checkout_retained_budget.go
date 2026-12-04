@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 const (
@@ -779,6 +780,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 	}
 
 	// Active dirty-chain & preferred-chain protection.
+	walkedRoutedDirty := make([]bool, len(snaps))
 	for idx := range snaps {
 		snap := &snaps[idx]
 		needActiveWalk := snap.preferred > 0
@@ -794,6 +796,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			continue
 		}
 		if snap.routedDirty > 0 {
+			walkedRoutedDirty[idx] = true
 			members, rootCommit, err := dirtyChainMembersWith(sweepCtx, cat, snap.routedDirty)
 			if err != nil {
 				return true
@@ -849,7 +852,34 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 	commitBase := make(map[int64]int64)
 	globalCommitChildren := make(map[int64]map[int64]struct{})
 	remainingCommitHolders := make(map[int64]int)
+	var resolveCommitBase func(id int64) (int64, error)
 	if hasAnyUnprotectedCommitWithChildren {
+		for idx := range snaps {
+			snap := &snaps[idx]
+			if snap.routedDirty <= 0 || walkedRoutedDirty[idx] {
+				continue
+			}
+			walkedRoutedDirty[idx] = true
+			_, rootCommit, err := dirtyChainMembersWith(sweepCtx, cat, snap.routedDirty)
+			if err != nil {
+				return true
+			}
+			if rootCommit > 0 {
+				routedCommits[rootCommit] = true
+				if survivingCommits[rootCommit] {
+					routedGlobal[rootCommit] = true
+					for j := range snaps {
+						for _, cm := range snaps[j].retained {
+							if cm.generationID == rootCommit {
+								protected[j][rootCommit] = true
+								aliveCommits[j][rootCommit] = true
+								break
+							}
+						}
+					}
+				}
+			}
+		}
 		knownCommitBase := make(map[int64]int64)
 		for idx := range snaps {
 			for _, cm := range snaps[idx].retained {
@@ -858,7 +888,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				}
 			}
 		}
-		resolveCommitBase := func(id int64) (int64, error) {
+		resolveCommitBase = func(id int64) (int64, error) {
 			if b, ok := knownCommitBase[id]; ok {
 				return b, nil
 			}
@@ -874,24 +904,29 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			return b, nil
 		}
 		// Transitive active borrowed-parent protection via BFS from routedCommits.
+		// Continue walking through uncached intermediate parents so older retained
+		// ancestors remain protected, while marking only cached entries.
 		queue := make([]int64, 0, len(routedCommits))
+		depth := make(map[int64]int, len(routedCommits))
 		for id := range routedCommits {
 			queue = append(queue, id)
+			depth[id] = 0
 		}
-		visited := make(map[int64]bool, len(queue))
 		for len(queue) > 0 {
 			id := queue[0]
 			queue = queue[1:]
-			if visited[id] {
-				continue
+			d := depth[id]
+			if d >= graphview.MaxGenerationAncestryDepth {
+				return true
 			}
-			visited[id] = true
 			base, err := resolveCommitBase(id)
 			if err != nil {
 				return true
 			}
-			if base > 0 && survivingCommits[base] {
-				commitBase[id] = base
+			if base <= 0 {
+				continue
+			}
+			if survivingCommits[base] {
 				routedGlobal[base] = true
 				for idx := range snaps {
 					for _, cm := range snaps[idx].retained {
@@ -902,29 +937,10 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 						}
 					}
 				}
-				if !visited[base] {
-					queue = append(queue, base)
-				}
 			}
-		}
-		// Unrouted commit-to-commit DAG edges.
-		for idx := range snaps {
-			for _, cm := range snaps[idx].retained {
-				if protected[idx][cm.generationID] || routedGlobal[cm.generationID] {
-					continue
-				}
-				remainingCommitHolders[cm.generationID]++
-				base, err := resolveCommitBase(cm.generationID)
-				if err != nil {
-					return true
-				}
-				if base > 0 && survivingUnprotectedCommits[base] && !routedGlobal[base] && base != cm.generationID {
-					commitBase[cm.generationID] = base
-					if globalCommitChildren[base] == nil {
-						globalCommitChildren[base] = make(map[int64]struct{})
-					}
-					globalCommitChildren[base][cm.generationID] = struct{}{}
-				}
+			if _, seen := depth[base]; !seen {
+				depth[base] = d + 1
+				queue = append(queue, base)
 			}
 		}
 	}
@@ -936,6 +952,62 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		for _, cm := range snaps[idx].retained {
 			if !protected[idx][cm.generationID] && !routedGlobal[cm.generationID] {
 				allUnprotectedCommits[cm.generationID] = true
+			}
+		}
+	}
+
+	var nearestUnprotectedCommitAncestor func(start int64) (int64, bool)
+	if hasAnyUnprotectedCommitWithChildren {
+		nearestUnprotectedCommitAncestor = func(start int64) (int64, bool) {
+			walkSeen := map[int64]bool{start: true}
+			cur := start
+			for steps := 0; steps < graphview.MaxGenerationAncestryDepth; steps++ {
+				base, err := resolveCommitBase(cur)
+				if err != nil {
+					return 0, false
+				}
+				if base <= 0 {
+					return 0, true
+				}
+				if walkSeen[base] {
+					return 0, false
+				}
+				walkSeen[base] = true
+				if routedGlobal[base] {
+					return 0, true
+				}
+				if allUnprotectedCommits[base] {
+					return base, true
+				}
+				cur = base
+			}
+			return 0, false
+		}
+		// Unrouted commit-to-commit DAG edges, collapsing across uncached
+		// intermediate parents so leaf-first eviction and Phase 6 resurrection
+		// preserve transitive commit ancestry.
+		resolvedUnrouted := make(map[int64]bool)
+		for idx := range snaps {
+			for _, cm := range snaps[idx].retained {
+				if !allUnprotectedCommits[cm.generationID] {
+					continue
+				}
+				remainingCommitHolders[cm.generationID]++
+				if resolvedUnrouted[cm.generationID] {
+					continue
+				}
+				resolvedUnrouted[cm.generationID] = true
+				base, ok := nearestUnprotectedCommitAncestor(cm.generationID)
+				if !ok {
+					return true
+				}
+				if base > 0 {
+					commitBase[cm.generationID] = base
+					if globalCommitChildren[base] == nil {
+						globalCommitChildren[base] = make(map[int64]struct{})
+					}
+					globalCommitChildren[base][cm.generationID] = struct{}{}
+				}
 			}
 		}
 	}
@@ -992,6 +1064,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 
 	// Global commit-to-dirty edges across all coordinators.
 	globalCommitDirtyChildren := make(map[int64]map[coordGenKey]struct{})
+	dirtyCommitAncestor := make(map[coordGenKey]int64)
 	totalSurvivingEntries := 0
 	for idx := range snaps {
 		totalSurvivingEntries += len(snaps[idx].retained) + len(snaps[idx].retainedDirty)
@@ -999,12 +1072,29 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			if protected[idx][e.generationID] || routedGlobal[e.generationID] {
 				continue
 			}
-			if e.commitID > 0 && allUnprotectedCommits[e.commitID] {
-				if globalCommitDirtyChildren[e.commitID] == nil {
-					globalCommitDirtyChildren[e.commitID] = make(map[coordGenKey]struct{})
-				}
-				globalCommitDirtyChildren[e.commitID][coordGenKey{coordIdx: idx, genID: e.generationID}] = struct{}{}
+			if e.commitID <= 0 {
+				continue
 			}
+			anc := e.commitID
+			if !allUnprotectedCommits[anc] {
+				if nearestUnprotectedCommitAncestor == nil || routedGlobal[anc] {
+					continue
+				}
+				var ok bool
+				anc, ok = nearestUnprotectedCommitAncestor(anc)
+				if !ok {
+					return true
+				}
+				if anc <= 0 {
+					continue
+				}
+			}
+			key := coordGenKey{coordIdx: idx, genID: e.generationID}
+			dirtyCommitAncestor[key] = anc
+			if globalCommitDirtyChildren[anc] == nil {
+				globalCommitDirtyChildren[anc] = make(map[coordGenKey]struct{})
+			}
+			globalCommitDirtyChildren[anc][key] = struct{}{}
 		}
 	}
 
@@ -1032,19 +1122,24 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				if !orphaned && !expired {
 					continue
 				}
+				key := coordGenKey{coordIdx: idx, genID: e.generationID}
+				ancCommit := dirtyCommitAncestor[key]
+				if ancCommit == 0 {
+					ancCommit = e.commitID
+				}
 				markedDirty[idx][e.generationID] = true
 				evictOrder = append(evictOrder, retainedEvictItem{
 					coordIdx: idx,
 					id:       e.generationID,
 					isDirty:  true,
 					snapSeq:  e.seq,
-					commitID: e.commitID,
+					commitID: ancCommit,
 				})
 				if parent := retainedParent[idx][e.generationID]; parent > 0 {
 					delete(retainedChildren[idx][parent], e.generationID)
 				}
-				if e.commitID > 0 {
-					delete(globalCommitDirtyChildren[e.commitID], coordGenKey{coordIdx: idx, genID: e.generationID})
+				if anc := dirtyCommitAncestor[key]; anc > 0 {
+					delete(globalCommitDirtyChildren[anc], key)
 				}
 				progressed = true
 			}
@@ -1121,6 +1216,10 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			if protected[idx][d.generationID] || routedGlobal[d.generationID] || markedDirty[idx][d.generationID] {
 				continue
 			}
+			ancCommit := dirtyCommitAncestor[coordGenKey{coordIdx: idx, genID: d.generationID}]
+			if ancCommit == 0 {
+				ancCommit = d.commitID
+			}
 			cand, ok := globalCandidates[d.generationID]
 			if !ok {
 				bytes := shapes[d.generationID].StorageBytes
@@ -1132,7 +1231,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 					lastUsedAt:   d.lastUsedAt,
 					bytes:        bytes,
 					isDirty:      true,
-					commitID:     d.commitID,
+					commitID:     ancCommit,
 				}
 				globalCandidates[d.generationID] = cand
 			} else {
@@ -1140,8 +1239,8 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 					cand.lastUsedAt = d.lastUsedAt
 				}
 				cand.isDirty = true
-				if cand.commitID == 0 && d.commitID > 0 {
-					cand.commitID = d.commitID
+				if cand.commitID == 0 && ancCommit > 0 {
+					cand.commitID = ancCommit
 				}
 			}
 			cand.holders = append(cand.holders, retainedHolder{coordIdx: idx, entry: d})
