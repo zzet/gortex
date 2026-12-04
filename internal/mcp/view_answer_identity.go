@@ -34,10 +34,11 @@ type worktreeAnswerIdentity struct {
 }
 
 // worktreeLayerNote tells a client what layer_files means for the answer.
-const worktreeLayerNote = "These files differ from the base, or depend on files that do. Their links were " +
-	"re-derived for this checkout by Gortex's own passes; a semantic provider's links (a compiler-made " +
-	"index, a language server) for them come only from the base, and only where they do not touch a " +
-	"changed file. Links in every other file are the base's."
+const worktreeLayerNote = "These files differ from the base, or depend on files that do, and this checkout's " +
+	"own layers serve them. Their links were re-derived here by Gortex's own passes, and by the Go type " +
+	"checker for Go files. Links from other semantic providers (a language server, a SCIP index) are not " +
+	"re-derived here, so for these files they may be missing or the base's. Links in every other file " +
+	"are the base's."
 
 // worktreeLayerFilesShown bounds the file list a rider carries.
 const worktreeLayerFilesShown = 16
@@ -113,10 +114,12 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 // "exact" on a worktree answer means the view that answered is the one that
 // was asked for; it says nothing about how its links were derived. A worktree
 // is its base plus these layers, and a layer is re-derived by Gortex's own
-// passes over the checkout — a whole-repository semantic provider does not run
-// there. Without this a client could not tell that a who-calls answer touching
-// a changed file was a guess while the same question one file over came from
-// the compiler. A store or catalog read that fails leaves the list out.
+// passes over the checkout, plus the Go type checker for Go files. A
+// whole-repository semantic provider (a language server, a SCIP index) does
+// not run there. Without this a client could not tell that a who-calls answer
+// touching a changed C# file was a guess while the same question one file over
+// came from the compiler. A store or catalog read that fails leaves the list
+// out.
 func (s *Server) worktreeLayerFiles(ctx context.Context, generations []int64) []string {
 	if s == nil || s.materializer == nil || s.materializer.Store == nil {
 		return nil
