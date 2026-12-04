@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"sort"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -28,17 +27,30 @@ type worktreeAnswerIdentity struct {
 	incarnation        string
 	viewFingerprint    string
 	sourceFingerprint  string
-	// layerFiles are the files the worktree's own generations claim. See
-	// worktreeLayerFiles.
-	layerFiles []string
+	// layerFiles are the first worktreeLayerFilesShown files the worktree's
+	// own generations serve, in path order, and layerFileCount is how many
+	// there are in all. See worktreeLayerFiles.
+	layerFiles     []string
+	layerFileCount int
 }
 
 // worktreeLayerNote tells a client what layer_files means for the answer.
+//
+// Whether a semantic provider ran over a layer depends on the build: a commit
+// layer runs the Go type checker, a working-tree build runs its enrichment
+// unless it deferred it to a follow-up, and a whole-repository provider (a
+// SCIP index) runs on none of them. The note therefore says only that one may
+// not have run, which holds for every layer.
 const worktreeLayerNote = "These files differ from the base, or depend on files that do, and this checkout's " +
-	"own layers serve them. Their links were re-derived here by Gortex's own passes, and by the Go type " +
-	"checker for Go files. Links from other semantic providers (a language server, a SCIP index) are not " +
-	"re-derived here, so for these files they may be missing or the base's. Links in every other file " +
-	"are the base's."
+	"own layers serve them. Gortex's own passes re-derived their links here. A semantic provider (the Go " +
+	"type checker, a language server, a SCIP index) may not have run over them in these layers, so its " +
+	"links for these files may be missing or the base's. Links in files no layer serves are the base's."
+
+// worktreeLayerNoteTruncated is added to the note when layer_files lists only
+// some of the layers' files, so a client does not take an unlisted file for
+// one the base serves.
+const worktreeLayerNoteTruncated = " layer_files lists only the first of them in path order (layer_file_count " +
+	"has the total), so a file it does not list may still be one of them."
 
 // worktreeLayerFilesShown bounds the file list a rider carries.
 const worktreeLayerFilesShown = 16
@@ -68,10 +80,10 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 			identity.dirtyGenerationID = layer.Generation
 		}
 	}
+	identity.layerFiles, identity.layerFileCount = worktreeLayerFiles(view.GenerationSources())
 	if s == nil || s.materializer == nil || s.materializer.Catalog == nil {
 		return identity
 	}
-	defer func() { identity.layerFiles = s.worktreeLayerFiles(ctx, view.Generations()) }()
 	catalog := s.materializer.Catalog
 	if route, found, err := catalog.GetCheckoutRoute(ctx, checkout.CheckoutID); err == nil && found &&
 		route.RouteEpoch == view.CheckoutRouteEpoch && route.DirtyGenerationID == identity.dirtyGenerationID {
@@ -108,54 +120,77 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 }
 
 // worktreeLayerFiles lists the files a worktree answer's own generations
-// claim: the replace masks of every generation the view composed over its
-// base — the commit layer and the working-tree layers.
+// serve: the paths the commit layer and the working-tree layers claim with
+// content. The committed base the view composes over is a generation too, and
+// it claims every file, so it is left out. It returns the first
+// worktreeLayerFilesShown paths in path order and how many there are in all.
 //
 // "exact" on a worktree answer means the view that answered is the one that
 // was asked for; it says nothing about how its links were derived. A worktree
-// is its base plus these layers, and a layer is re-derived by Gortex's own
-// passes over the checkout, plus the Go type checker for Go files. A
-// whole-repository semantic provider (a language server, a SCIP index) does
-// not run there. Without this a client could not tell that a who-calls answer
-// touching a changed C# file was a guess while the same question one file over
-// came from the compiler. A store or catalog read that fails leaves the list
-// out.
-func (s *Server) worktreeLayerFiles(ctx context.Context, generations []int64) []string {
-	if s == nil || s.materializer == nil || s.materializer.Store == nil {
-		return nil
-	}
-	seen := map[string]struct{}{}
-	for _, generation := range generations {
-		if generation <= 0 {
+// is its base plus these layers, which Gortex's own passes re-derive and over
+// which a semantic provider may not have run (worktreeLayerNote). Without this
+// a client could not tell that a who-calls answer touching a changed C# file
+// was a guess while the same question one file over came from the compiler.
+//
+// It reads only the layers the view already holds. Their masks come from the
+// materializer's layer cache, so an answer costs no store or catalog read for
+// this.
+func worktreeLayerFiles(sources []graphview.GenerationSource) ([]string, int) {
+	layers := make([]worktreeLayerPaths, 0, len(sources))
+	for _, source := range sources {
+		if source.Layer == nil {
 			continue
 		}
-		// Only the checkout's own layers. The committed base a view composes
-		// over is a generation too, and it claims every file.
-		if s.materializer.Catalog != nil {
-			row, found, err := s.materializer.Catalog.GetViewGeneration(ctx, generation)
-			if err != nil {
-				return nil
-			}
-			if found && row.GenerationKind != worktreeCommitGenerationKind && row.GenerationKind != worktreeDirtyGenerationKind {
-				continue
+		if source.Kind != worktreeCommitGenerationKind && source.Kind != worktreeDirtyGenerationKind {
+			continue
+		}
+		layers = append(layers, source.Layer)
+	}
+	return mergeLayerFiles(layers, worktreeLayerFilesShown)
+}
+
+// worktreeLayerPaths is the part of a generation's ownership contract the
+// file list reads (graph.OverlayLayerReader).
+type worktreeLayerPaths interface {
+	FilePaths() []string
+	IsTombstone(graphPath string) bool
+}
+
+// mergeLayerFiles walks the layers' sorted path lists together, so the union
+// is counted without a set and only the first limit paths are kept. A path a
+// layer only tombstones is not served by it; a path counts once if any layer
+// serves it.
+func mergeLayerFiles(layers []worktreeLayerPaths, limit int) (shown []string, count int) {
+	lists := make([][]string, len(layers))
+	for i, layer := range layers {
+		lists[i] = layer.FilePaths()
+	}
+	next := make([]int, len(lists))
+	for {
+		path, found := "", false
+		for i, list := range lists {
+			if next[i] < len(list) && (!found || list[next[i]] < path) {
+				path, found = list[next[i]], true
 			}
 		}
-		masks, err := s.materializer.Store.AtGeneration(generation).FileMasksContext(ctx)
-		if err != nil {
-			return nil
+		if !found {
+			return shown, count
 		}
-		for _, mask := range masks {
-			if mask.Mode == store_sqlite.OwnershipReplace && mask.FilePath != "" {
-				seen[mask.FilePath] = struct{}{}
+		served := false
+		for i, list := range lists {
+			if next[i] < len(list) && list[next[i]] == path {
+				served = served || !layers[i].IsTombstone(path)
+				next[i]++
 			}
+		}
+		if !served || path == "" {
+			continue
+		}
+		count++
+		if len(shown) < limit {
+			shown = append(shown, path)
 		}
 	}
-	files := make([]string, 0, len(seen))
-	for file := range seen {
-		files = append(files, file)
-	}
-	sort.Strings(files)
-	return files
 }
 
 // worktreeDirtyGenerationKind is the catalog's generation kind for a
@@ -189,9 +224,14 @@ func (i *worktreeAnswerIdentity) riderFields(fields map[string]any) {
 	if i.sourceFingerprint != "" {
 		fields["source_fingerprint"] = i.sourceFingerprint
 	}
-	if len(i.layerFiles) > 0 {
-		fields["layer_file_count"] = len(i.layerFiles)
-		fields["layer_files"] = i.layerFiles[:min(worktreeLayerFilesShown, len(i.layerFiles))]
-		fields["layer_note"] = worktreeLayerNote
+	if i.layerFileCount > 0 {
+		fields["layer_file_count"] = i.layerFileCount
+		fields["layer_files"] = i.layerFiles
+		note := worktreeLayerNote
+		if i.layerFileCount > len(i.layerFiles) {
+			fields["layer_files_truncated"] = true
+			note += worktreeLayerNoteTruncated
+		}
+		fields["layer_note"] = note
 	}
 }
