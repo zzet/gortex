@@ -180,17 +180,49 @@ func fakeLayerSource(kind string, paths []string, tombstones ...string) graphvie
 // claims every file of the repository. It is not one of the checkout's own
 // layers, so its files are not listed: on a 346-file repository whose worktree
 // changed two, the list named all 346. A file a layer only deletes is not one
-// it serves; one a layer deletes and another serves still counts.
+// it serves; a base file a working-tree layer replaces is.
 func TestWorktreeLayerFilesLeaveTheCommittedBaseOut(t *testing.T) {
 	shown, count := worktreeLayerFiles([]graphview.GenerationSource{
 		fakeLayerSource("dedicated", []string{"repo/base-only.go", "repo/keep.go"}),
-		fakeLayerSource("commit", []string{"repo/added.go", "repo/edit.go", "repo/gone.go"}, "repo/gone.go"),
-		fakeLayerSource("dirty", []string{"repo/edit.go", "repo/keep.go"}, "repo/edit.go"),
+		fakeLayerSource("commit", []string{"repo/added.go", "repo/gone.go"}, "repo/gone.go"),
+		fakeLayerSource("dirty", []string{"repo/keep.go"}),
 		fakeLayerSource("dirty", []string{"repo/top.go"}),
 	})
-	require.Equal(t, []string{"repo/added.go", "repo/edit.go", "repo/keep.go", "repo/top.go"}, shown,
+	require.Equal(t, []string{"repo/added.go", "repo/keep.go", "repo/top.go"}, shown,
 		"the list is not exactly the files the checkout's own layers serve")
-	require.Equal(t, 4, count)
+	require.Equal(t, 3, count)
+}
+
+// The highest layer that claims a path decides it, as the composed reader
+// does. A working-tree layer that deletes a file the commit layer replaced
+// hides it, so the answer has no such file and the list must not name it; a
+// working-tree layer that restores a file the commit layer deleted serves it.
+func TestWorktreeLayerFilesFollowTheHighestLayer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		layers []graphview.GenerationSource
+		want   []string
+	}{
+		{"upper layer deletes a lower replacement", []graphview.GenerationSource{
+			fakeLayerSource("commit", []string{"repo/edit.go", "repo/kept.go"}),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}, "repo/edit.go"),
+		}, []string{"repo/kept.go"}},
+		{"upper layer restores a lower deletion", []graphview.GenerationSource{
+			fakeLayerSource("commit", []string{"repo/edit.go", "repo/kept.go"}, "repo/edit.go"),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}),
+		}, []string{"repo/edit.go", "repo/kept.go"}},
+		{"later working-tree layer deletes an earlier one's file", []graphview.GenerationSource{
+			fakeLayerSource("commit", []string{"repo/kept.go"}),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}, "repo/edit.go"),
+		}, []string{"repo/kept.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shown, count := worktreeLayerFiles(tc.layers)
+			require.Equal(t, tc.want, shown)
+			require.Equal(t, len(tc.want), count)
+		})
+	}
 }
 
 // When the layers serve more files than the rider lists, the rider says so,

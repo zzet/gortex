@@ -41,10 +41,15 @@ type worktreeAnswerIdentity struct {
 // unless it deferred it to a follow-up, and a whole-repository provider (a
 // SCIP index) runs on none of them. The note therefore says only that one may
 // not have run, which holds for every layer.
-const worktreeLayerNote = "These files differ from the base, or depend on files that do, and this checkout's " +
-	"own layers serve them. Gortex's own passes re-derived their links here. A semantic provider (the Go " +
-	"type checker, a language server, a SCIP index) may not have run over them in these layers, so its " +
-	"links for these files may be missing or the base's. Links in files no layer serves are the base's."
+//
+// The list is file coverage only. A sparse generation can replace the
+// outgoing links of files it does not claim, so the note promises nothing
+// about where links in other files come from.
+const worktreeLayerNote = "layer_files is file coverage: the files this checkout's own layers serve, which " +
+	"differ from the base or depend on files that do. Gortex's own passes re-derived them here. A semantic " +
+	"provider (the Go type checker, a language server, a SCIP index) may not have run over them in these " +
+	"layers, so its links for these files may be missing or the base's. The list says nothing about links " +
+	"in other files."
 
 // worktreeLayerNoteTruncated is added to the note when layer_files lists only
 // some of the layers' files, so a client does not take an unlisted file for
@@ -120,10 +125,12 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 }
 
 // worktreeLayerFiles lists the files a worktree answer's own generations
-// serve: the paths the commit layer and the working-tree layers claim with
-// content. The committed base the view composes over is a generation too, and
-// it claims every file, so it is left out. It returns the first
-// worktreeLayerFilesShown paths in path order and how many there are in all.
+// serve: the paths whose highest claiming layer is the commit layer or a
+// working-tree layer, and which that layer serves rather than deletes. The
+// committed base the view composes over is a generation too, and it claims
+// every file, so its paths count only where one of the checkout's own layers
+// serves them on top. It returns the first worktreeLayerFilesShown paths in
+// path order and how many there are in all.
 //
 // "exact" on a worktree answer means the view that answered is the one that
 // was asked for; it says nothing about how its links were derived. A worktree
@@ -136,15 +143,13 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 // materializer's layer cache, so an answer costs no store or catalog read for
 // this.
 func worktreeLayerFiles(sources []graphview.GenerationSource) ([]string, int) {
-	layers := make([]worktreeLayerPaths, 0, len(sources))
+	layers := make([]worktreeLayer, 0, len(sources))
 	for _, source := range sources {
 		if source.Layer == nil {
 			continue
 		}
-		if source.Kind != worktreeCommitGenerationKind && source.Kind != worktreeDirtyGenerationKind {
-			continue
-		}
-		layers = append(layers, source.Layer)
+		own := source.Kind == worktreeCommitGenerationKind || source.Kind == worktreeDirtyGenerationKind
+		layers = append(layers, worktreeLayer{paths: source.Layer, own: own})
 	}
 	return mergeLayerFiles(layers, worktreeLayerFilesShown)
 }
@@ -156,14 +161,25 @@ type worktreeLayerPaths interface {
 	IsTombstone(graphPath string) bool
 }
 
+// worktreeLayer is one generation of the stack, and whether it is one of the
+// checkout's own layers rather than the committed base.
+type worktreeLayer struct {
+	paths worktreeLayerPaths
+	own   bool
+}
+
 // mergeLayerFiles walks the layers' sorted path lists together, so the union
-// is counted without a set and only the first limit paths are kept. A path a
-// layer only tombstones is not served by it; a path counts once if any layer
+// is counted without a set and only the first limit paths are kept. The
+// layers are bottom first, as GenerationSources lists them, and the highest
+// layer that claims a path decides it, as the composed reader does: the path
+// counts when that layer is one of the checkout's own and serves the path
+// rather than deleting it. A working-tree layer that deletes a file the commit
+// layer replaced hides it; one that restores a file a lower layer deleted
 // serves it.
-func mergeLayerFiles(layers []worktreeLayerPaths, limit int) (shown []string, count int) {
+func mergeLayerFiles(layers []worktreeLayer, limit int) (shown []string, count int) {
 	lists := make([][]string, len(layers))
 	for i, layer := range layers {
-		lists[i] = layer.FilePaths()
+		lists[i] = layer.paths.FilePaths()
 	}
 	next := make([]int, len(lists))
 	for {
@@ -179,7 +195,7 @@ func mergeLayerFiles(layers []worktreeLayerPaths, limit int) (shown []string, co
 		served := false
 		for i, list := range lists {
 			if next[i] < len(list) && list[next[i]] == path {
-				served = served || !layers[i].IsTombstone(path)
+				served = layers[i].own && !layers[i].paths.IsTombstone(path)
 				next[i]++
 			}
 		}
