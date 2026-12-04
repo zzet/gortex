@@ -40,16 +40,24 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 	}
 
 	// Strip the resolver's structural prefixes so the helper sees a
-	// bare identifier. Each branch normalises to the canonical name
-	// the source-file would actually contain at e.Line — i.e. what
-	// the LSP server can locate via textDocument/definition.
+	// bare identifier. Encoded JS/TS static receivers keep the
+	// `Receiver.member` spelling so IdentifierColumn can land on the
+	// member AFTER that receiver (same-line Buffer.from / Array.from
+	// must not share the first "from"). Graph lookup still uses the
+	// bare member name as the declaration hint.
 	name := identifierFromTarget(target)
 	if name == "" {
 		return false
 	}
+	lookupHint := name
+	if jsStaticReceiverTarget(target) {
+		lookupHint = target[strings.LastIndex(target, ".")+1:]
+	}
 
 	defRelPath, defLine, ok := r.lspHelper.Definition(e.FilePath, e.Line, name)
 	if !ok || defRelPath == "" || defLine <= 0 {
+		// Ambiguous / unlocatable same-line statics: keep the existing
+		// unresolved edge for the heuristic cascade.
 		return false
 	}
 
@@ -59,7 +67,7 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 	// drift (`./` prefix, "" path).
 	defRelPath = strings.TrimPrefix(defRelPath, "./")
 
-	node := r.lookupNodeByLocation(defRelPath, defLine, name)
+	node := r.lookupNodeByLocation(defRelPath, defLine, lookupHint)
 	if node == nil {
 		return false
 	}
@@ -530,13 +538,13 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 	return result
 }
 
-// identifierFromTarget extracts the bare identifier from a resolver
-// target string. Mirrors the branches in resolveEdge: strips the
-// `*.` selector prefix and the `extern::<path>::` package qualifier.
-// Encoded JS/TS static receivers (`Buffer.from`) normalize to the
-// member name so the source locator positions on `from`, not `Buffer`.
-// Returns "" for shapes the LSP-hot-path can't handle (import::,
-// pyrel::, grpc:: — those are routed through dedicated passes).
+// identifierFromTarget extracts the identifier the LSP helper should
+// locate on the call line. Mirrors resolveEdge: strips `*.` and
+// `extern::<path>::`. Encoded JS/TS static receivers (`Buffer.from`)
+// KEEP the receiver so the source locator can position on the member
+// column after that receiver — stripping to bare `from` would bind
+// same-line Buffer.from / Array.from to the first match. Returns ""
+// for shapes the LSP-hot-path can't handle (import::, pyrel::, grpc::).
 func identifierFromTarget(target string) string {
 	switch {
 	case strings.HasPrefix(target, "*."):
@@ -556,9 +564,8 @@ func identifierFromTarget(target string) string {
 		// dedicated passes own these.
 		return ""
 	}
-	if jsStaticReceiverTarget(target) {
-		return target[strings.LastIndex(target, ".")+1:]
-	}
+	// Keep Receiver.member for jsStaticReceiverTarget — column locator
+	// disambiguates; lookupNodeByLocation uses the bare member separately.
 	return target
 }
 

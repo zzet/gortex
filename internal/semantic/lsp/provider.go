@@ -4125,11 +4125,67 @@ func identifierColumnStrict(src []byte, oneBasedLine int, name string) (int, boo
 	if !ok {
 		return 0, false
 	}
+	// Encoded constructor.member (Buffer.from) must land on the member
+	// after THAT receiver — bare "from" would hit the first same-line
+	// static call and collapse Buffer.from / Array.from together.
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 && !strings.Contains(name, "::") {
+		receiver, member := name[:dot], name[dot+1:]
+		if receiver != "" && member != "" && !strings.ContainsAny(receiver, ". ") && !strings.ContainsAny(member, ". ") {
+			col, n := memberColumnAfterReceiver(line, receiver, member)
+			if n == 1 {
+				return col, true
+			}
+			// Zero or multiple matches: refuse rather than guess.
+			return 0, false
+		}
+	}
 	idx := identifierIndex(line, name)
 	if idx < 0 {
 		return 0, false
 	}
 	return idx, true
+}
+
+// memberColumnAfterReceiver finds whole-identifier occurrences of
+// `receiver.member` (optional whitespace around the dot) and returns
+// the member column plus how many such sites exist on the line.
+func memberColumnAfterReceiver(line, receiver, member string) (col, count int) {
+	first := -1
+	for from := 0; from < len(line); {
+		rIdx := identifierIndex(line[from:], receiver)
+		if rIdx < 0 {
+			break
+		}
+		rIdx += from
+		i := rIdx + len(receiver)
+		for i < len(line) && (line[i] == ' ' || line[i] == '	') {
+			i++
+		}
+		if i >= len(line) || line[i] != '.' {
+			from = rIdx + 1
+			continue
+		}
+		i++
+		for i < len(line) && (line[i] == ' ' || line[i] == '	') {
+			i++
+		}
+		if i+len(member) > len(line) || line[i:i+len(member)] != member {
+			from = rIdx + 1
+			continue
+		}
+		beforeOK := i == 0 || !isIdentByte(line[i-1])
+		afterOK := i+len(member) == len(line) || !isIdentByte(line[i+len(member)])
+		if !beforeOK || !afterOK {
+			from = rIdx + 1
+			continue
+		}
+		count++
+		if first < 0 {
+			first = i
+		}
+		from = i + len(member)
+	}
+	return first, count
 }
 
 // identifierIndex returns the column of the first occurrence of name in

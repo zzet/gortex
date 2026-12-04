@@ -53,10 +53,12 @@ export function bytes() {
 	assert.NotEqual(t, "unresolved::Buffer.from", call.To)
 }
 
-// TestIdentifierFromTargetNormalizesEncodedStaticReceiver covers the
-// LSP side of #1828: Buffer.from must locate the member name `from`.
-func TestIdentifierFromTargetNormalizesEncodedStaticReceiver(t *testing.T) {
-	assert.Equal(t, "from", identifierFromTarget("Buffer.from"))
+// TestIdentifierFromTargetKeepsEncodedStaticReceiver covers the LSP
+// side of #1828: Buffer.from keeps the receiver so the column locator
+// can disambiguate same-line Array.from / Buffer.from.
+func TestIdentifierFromTargetKeepsEncodedStaticReceiver(t *testing.T) {
+	assert.Equal(t, "Buffer.from", identifierFromTarget("Buffer.from"))
+	assert.Equal(t, "Array.from", identifierFromTarget("Array.from"))
 	assert.Equal(t, "map", identifierFromTarget("*.map"))
 	assert.Equal(t, "bytes", identifierFromTarget("bytes"))
 }
