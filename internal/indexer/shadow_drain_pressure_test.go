@@ -16,7 +16,9 @@ func TestLargeShadowDrainNeedsRelief(t *testing.T) {
 	}{
 		{name: "ordinary", est: graph.RepoMemoryEstimate{NodeBytes: 64 << 20, EdgeBytes: 64 << 20, NodeCount: 20_000, EdgeCount: 100_000}},
 		{name: "bytes", est: graph.RepoMemoryEstimate{NodeBytes: largeShadowDrainBytes}, want: true},
-		{name: "rows", est: graph.RepoMemoryEstimate{NodeCount: 100_000, EdgeCount: largeShadowDrainRows - 100_000}, want: true},
+		{name: "rows", est: graph.RepoMemoryEstimate{NodeCount: 250_000, EdgeCount: largeShadowDrainRows - 250_000}, want: true},
+		{name: "just below edge checkpoint", est: graph.RepoMemoryEstimate{NodeCount: 58_000, EdgeCount: largeShadowEdgeReliefRows - 1}},
+		{name: "edge checkpoint", est: graph.RepoMemoryEstimate{NodeCount: 58_000, EdgeCount: largeShadowEdgeReliefRows}, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
