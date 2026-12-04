@@ -349,6 +349,27 @@ func builderBarrelTree(index string) map[string]string {
 	}
 }
 
+// TestBarrelRetargetDropsTheProviderBindingBelow: a TypeScript barrel changes
+// its export of run from a.ts to b.ts, and both functions still exist. No
+// provider of this build re-checks TypeScript, so what a provider said below
+// may be carried into caller.ts, which the change re-derives as an importer of
+// the barrel. The AST pass resolves use's call through the barrel to
+// b.ts::run; the provider's edge below, use calls a.ts::run, has both ends in
+// the tree, and before this it was carried in beside the AST's, so who-calls
+// a.ts::run named a caller that no longer calls it.
+func TestBarrelRetargetDropsTheProviderBindingBelow(t *testing.T) {
+	composed, report := builderBarrelRun(t, builderBarrelTree("export { run } from './a';\n"), "export { run } from './b';\n", true)
+	use := builderRepoPrefix + "/caller.ts::use"
+	got := builderCallTargets(composed, use)
+	if _, ok := got[builderRepoPrefix+"/b.ts::run"]; !ok {
+		t.Fatalf("use does not call b.ts::run after the barrel moved (%v, retained %v); the fixture proves nothing",
+			got, report.ContextRetainedPaths)
+	}
+	if origin, ok := got[builderRepoPrefix+"/a.ts::run"]; ok {
+		t.Errorf("use still calls a.ts::run (origin %q): the provider's binding below was carried past the barrel's retarget", origin)
+	}
+}
+
 // TestBarrelRetargetRederivesItsImporters: a barrel that re-exports run from
 // another module keeps the name when it moves the re-export, so nothing it
 // declares changed shape and its importers were not re-derived. caller.ts
@@ -409,6 +430,46 @@ func TestBarrelEditThatMovesNoBindingLeavesItsImportersAlone(t *testing.T) {
 		t.Errorf("caller.ts is re-derived although the barrel moved no binding (dependents %v)", report.ClosureDependentPaths)
 	}
 }
+// TestProviderEdgeYieldsOnlyToARebindingOfTheSameCall pins what counts as the
+// current source contradicting a provider's edge below: the pass binds the
+// same call (same caller, kind, line and called name) to another target that
+// the layer below did not hold. Anything else leaves the provider's edge to be
+// carried.
+func TestProviderEdgeYieldsOnlyToARebindingOfTheSameCall(t *testing.T) {
+	path := builderRepoPrefix + "/caller.ts"
+	use := &graph.Node{ID: path + "::use", Kind: graph.KindFunction, Name: "use", FilePath: path, Language: "typescript"}
+	runA, runB := builderRepoPrefix+"/a.ts::run", builderRepoPrefix+"/b.ts::run"
+	below := semantic.NewSemanticEdge(use.ID, runA, graph.EdgeCalls, path, 4, "scip-test")
+	call := func(to string, line int, origin string) *graph.Edge {
+		return &graph.Edge{From: use.ID, To: to, Kind: graph.EdgeCalls, FilePath: path, Line: line, Origin: origin}
+	}
+	for _, tc := range []struct {
+		name    string
+		carried []*graph.Edge
+		base    []*graph.Edge
+		kept    bool
+	}{
+		{"the pass rebinds the call", []*graph.Edge{call(runB, 4, graph.OriginASTResolved)}, nil, false},
+		{"the pass rebinds it with an untagged edge", []*graph.Edge{call(runB, 4, "")}, nil, false},
+		{"the pass derives nothing there", nil, nil, true},
+		{"the pass leaves the call unresolved", []*graph.Edge{call("unresolved::run", 4, graph.OriginASTResolved)}, nil, true},
+		{"the pass only matches the name", []*graph.Edge{call(runB, 4, graph.OriginTextMatched)}, nil, true},
+		{"another call on the same line", []*graph.Edge{call(builderRepoPrefix+"/b.ts::stop", 4, graph.OriginASTResolved)}, nil, true},
+		{"the same name on another line", []*graph.Edge{call(runB, 5, graph.OriginASTResolved)}, nil, true},
+		{"below already held the pass's binding beside it",
+			[]*graph.Edge{call(runB, 4, graph.OriginASTInferred)}, []*graph.Edge{call(runB, 4, graph.OriginASTInferred)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := newBuilderPathPayload([]*graph.Node{use}, tc.carried, map[string]struct{}{path: {}})
+			baseOut := map[string][]*graph.Edge{use.ID: append([]*graph.Edge{below}, tc.base...)}
+			_, added, _ := payload.semanticCarryOver(path, []*graph.Node{use}, baseOut, nil, map[string]struct{}{})
+			if got := slices.Contains(added, below); got != tc.kept {
+				t.Errorf("carried the provider's call to a.ts::run = %t, want %t (added %v)", got, tc.kept, added)
+			}
+		})
+	}
+}
+
 // builderCallTargets maps each target from's calls reach to the call's origin.
 func builderCallTargets(reader graph.Reader, from string) map[string]string {
 	out := map[string]string{}

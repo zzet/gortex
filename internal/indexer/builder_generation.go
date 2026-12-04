@@ -2214,7 +2214,8 @@ func (p *builderPathPayload) baseEdgesAt(
 //
 // For each such base edge the carried AST spelling of the same relation (see
 // builderEdgeEquivalentBelow) is replaced by it, and one the pass did not
-// derive at all is added. Neither endpoint is an identity the change removed
+// derive at all is added unless the current source binds the same site to
+// another target (builderEdgeContradicted). Neither endpoint is an identity the change removed
 // (builderSemanticEdgeBelow). Provider annotations on the path's nodes are
 // copied the same way, onto a node that is otherwise the same row. A path
 // whose language a provider of this build already ran over takes nothing
@@ -2229,7 +2230,9 @@ func (p *builderPathPayload) semanticCarryOver(
 	}
 	carriedEdges := p.edgesByPath[graphPath]
 	taken := make([]bool, len(carriedEdges))
-	for _, below := range p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges) {
+	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
+	rebound := builderReboundEdges(carriedEdges, baseAtPath)
+	for _, below := range baseAtPath {
 		if !builderSemanticEdgeBelow(below, changed, p.survivors) {
 			continue
 		}
@@ -2249,7 +2252,7 @@ func (p *builderPathPayload) semanticCarryOver(
 				break
 			}
 		}
-		if !found {
+		if !found && !builderEdgeContradicted(below, rebound) {
 			added = append(added, below)
 		}
 	}
@@ -2267,6 +2270,68 @@ func (p *builderPathPayload) semanticCarryOver(
 		annotated = append(annotated, below)
 	}
 	return replaced, added, annotated
+}
+
+// builderReboundEdges returns the carried edges that bind a site differently
+// from the layer below: edges the pass derived from the current source, to a
+// resolved target, with no edge below for the same relation (same source,
+// kind, line and target). Name-only matches are left out; they are not
+// evidence against what a provider said.
+//
+// A binding the layer below already held beside a provider's edge is not
+// rebound: the two co-existed there, and the provider's edge still holds.
+func builderReboundEdges(carried, below []*graph.Edge) []*graph.Edge {
+	var out []*graph.Edge
+	for _, edge := range carried {
+		if edge == nil || graph.IsUnresolvedTarget(edge.To) ||
+			edge.Origin == graph.OriginTextMatched || edge.Origin == graph.OriginSpeculative {
+			continue
+		}
+		held := false
+		for _, base := range below {
+			if base != nil && base.From == edge.From && base.To == edge.To && base.Kind == edge.Kind && base.Line == edge.Line {
+				held = true
+				break
+			}
+		}
+		if !held {
+			out = append(out, edge)
+		}
+	}
+	return out
+}
+
+// builderEdgeContradicted reports whether the current source binds the site of
+// a provider's edge below to a different target: a rebound edge (see
+// builderReboundEdges) from the same source, of the same kind, at the same line,
+// to a symbol of the same name elsewhere.
+//
+// A provider edge the pass did not derive is otherwise carried, because a
+// provider resolves what the AST cannot. But when the change moves a binding
+// the AST can see — a barrel re-exporting run from b.ts instead of a.ts, both
+// still declared — the pass binds the call to b.ts::run, and the provider's
+// edge to a.ts::run describes the layer below. Carrying it would make the call
+// reach both. The name check keeps two calls on one line apart.
+func builderEdgeContradicted(below *graph.Edge, rebound []*graph.Edge) bool {
+	for _, edge := range rebound {
+		if edge.From == below.From && edge.Kind == below.Kind && edge.FilePath == below.FilePath &&
+			edge.Line == below.Line && edge.To != below.To && builderSymbolName(edge.To) == builderSymbolName(below.To) {
+			return true
+		}
+	}
+	return false
+}
+
+// builderSymbolName is the bare name an identity ends in: run for
+// "repo/a.ts::run", Run for "repo/types.go::First.Run".
+func builderSymbolName(id string) string {
+	if _, symbol, found := strings.Cut(id, "::"); found {
+		id = symbol
+	}
+	if dot := strings.LastIndexByte(id, '.'); dot >= 0 {
+		id = id[dot+1:]
+	}
+	return id
 }
 
 // matchesBase reports whether the generation's re-derivation of one candidate
