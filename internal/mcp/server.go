@@ -1927,7 +1927,7 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 	}
 	var set map[string]bool
 	if strings.TrimSpace(cwd) != "" {
-		if ws, _, ok := s.instructionScopeForCWD(cwd); ok {
+		if ws, _, ok := s.boundScopeForCWD(cwd); ok {
 			set = s.multiIndexer.ReposInWorkspace(ws)
 		}
 	}
@@ -1943,11 +1943,11 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 	return names
 }
 
-// instructionScopeForCWD returns the workspace and project the session for cwd
-// binds, so its instructions name the repositories it can read. A worktree
+// boundScopeForCWD returns the workspace and project the session for cwd
+// binds, so instructions and per-workspace records match the session's scope. A worktree
 // nested inside another tracked repository takes its family's scope, as
 // sessionScope does.
-func (s *Server) instructionScopeForCWD(cwd string) (workspaceID, projectID string, ok bool) {
+func (s *Server) boundScopeForCWD(cwd string) (workspaceID, projectID string, ok bool) {
 	if s.cwdNestedInEnclosingRepo(cwd) {
 		if ws, proj, _, resolved, _ := s.scopeForAutomaticCheckoutChecked(context.Background(), cwd); resolved {
 			return ws, proj, true
@@ -1965,7 +1965,7 @@ func (s *Server) activeProjectName(cwd string) string {
 		return ""
 	}
 	if strings.TrimSpace(cwd) != "" {
-		if _, proj, ok := s.instructionScopeForCWD(cwd); ok {
+		if _, proj, ok := s.boundScopeForCWD(cwd); ok {
 			// A resolved cwd owns the answer either way: a multi-repo
 			// workspace-root binding resolves with an empty project, and
 			// falling through to the server-wide default would advertise
@@ -2401,7 +2401,7 @@ func (s *Server) workspaceIDForCWD(cwd string) string {
 	if s == nil || s.multiIndexer == nil || cwd == "" {
 		return ""
 	}
-	if ws, _, _, ok := s.multiIndexer.ScopeForCWD(cwd); ok {
+	if ws, _, ok := s.boundScopeForCWD(cwd); ok {
 		return ws
 	}
 	return ""

@@ -335,3 +335,12 @@ func TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureInstructions(t *test
 	assert.NotContains(t, got, "`other`")
 	assert.NotContains(t, got, "Tracked repositories")
 }
+
+// TestAutomaticCheckoutScope_NestedWorktreeRecordsItsFamilyWorkspace keeps the
+// per-workspace learned tool record in the session's own workspace.
+func TestAutomaticCheckoutScope_NestedWorktreeRecordsItsFamilyWorkspace(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+
+	assert.Equal(t, "main-ws", v.srv.workspaceIDForCWD(v.worktreeRoot))
+	assert.Equal(t, "other-ws", v.srv.workspaceIDForCWD(v.otherRoot))
+}
