@@ -119,7 +119,7 @@ func storedContractDependencyInputs(nodes []*graph.Node) (contractDependencyInpu
 // input is separate from function-body/runtime fingerprints.
 func contractSharedDeclarationInputs(result *parser.ExtractionResult) (string, bool) {
 	rows := make([]fingerprintDigest, 0)
-	h := sha256.New()
+	h := newFingerprintHasher()
 	for _, node := range result.Nodes {
 		if node == nil {
 			continue
