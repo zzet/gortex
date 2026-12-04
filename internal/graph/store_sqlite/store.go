@@ -1879,6 +1879,11 @@ func checkpointWALOnceOn(ctx context.Context, q walCheckpointQueryer, mode strin
 	return result, nil
 }
 
+// Closed reports whether the owning handle's Close has begun. It lets an
+// observer that holds GenerationInvalidation.StoreCore tell an event delivered
+// late for a closed core from one for a live core at the same address.
+func (c *storeCore) Closed() bool { return c != nil && c.closed.Load() }
+
 // stopCheckpointLoop signals the background loop to exit and waits for it,
 // so callers can be sure no checkpoint is in flight before closing s.db.
 // Idempotent: safe to call from Close more than once.

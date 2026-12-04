@@ -32,13 +32,19 @@ import (
 // generation it forgot can be served again. A real retirement arrives from the
 // store as its own, authoritative event.
 //
-// A token is an address, which the allocator can hand to a later store. The
-// entry points that hold the store itself (installEditDeltaStackCache and the
-// prewarm) clear a live store's closed token (editDeltaStoreLive) before any
-// of its keys are admitted, so a reused address is not refused. A store's
-// generation records are dropped when it closes, so a later store at its
-// address does not inherit them. Each record set is bounded; past its bound
-// the oldest record is dropped.
+// A token is an address, which the allocator can hand to a later store. Store
+// closure is terminal for the token's records: closing drops the store's
+// generation records, and a generation event delivered after the close (a
+// correction or retirement that committed before Close and was emitted after
+// it) records nothing. The event holds the core, so its address cannot be
+// reused while it is in flight, and the core's own Closed flag, set before
+// Close emits StoreClosed and read under the records' lock, identifies it as
+// late even after the bounded closed set dropped the token. Once the address
+// is reused, the first sign of the live store (an entry point that holds the
+// store itself, editDeltaStoreLive, or a generation event from the live core)
+// clears the closed token and every generation record under it before any of
+// the new store's records or keys are admitted. Each record set is bounded;
+// past its bound the oldest record is dropped.
 
 const (
 	// editDeltaMaxClosedStores bounds the closed-store tokens remembered.
@@ -139,11 +145,12 @@ func recordEditDeltaInvalidation(ev store_sqlite.GenerationInvalidation, authori
 		// The closed token covers every generation of the store.
 		dropEditDeltaGenRecordsLocked(token)
 	case store_sqlite.GenerationInvalidationRetired:
-		if authoritative && ev.GenerationID > 0 {
-			editDeltaInvalidated.retired.put(editDeltaStoreGen{token, ev.GenerationID}, struct{}{}, editDeltaMaxRetiredGenerations)
+		if !authoritative || ev.GenerationID <= 0 || !editDeltaGenEventForLiveStoreLocked(ev.StoreCore, token) {
+			return
 		}
+		editDeltaInvalidated.retired.put(editDeltaStoreGen{token, ev.GenerationID}, struct{}{}, editDeltaMaxRetiredGenerations)
 	case store_sqlite.GenerationInvalidationEpochAdvanced:
-		if ev.GenerationID <= 0 || ev.NewEpoch == 0 {
+		if ev.GenerationID <= 0 || ev.NewEpoch == 0 || !editDeltaGenEventForLiveStoreLocked(ev.StoreCore, token) {
 			return
 		}
 		k := editDeltaStoreGen{token, ev.GenerationID}
@@ -168,9 +175,47 @@ func dropEditDeltaGenRecordsLocked(token string) {
 	editDeltaInvalidated.epochFloor.deleteWhere(ofToken)
 }
 
+// editDeltaCoreClosed reports whether core says its store closed; known is
+// false for a core that cannot say (a bare token in tests).
+func editDeltaCoreClosed(core any) (closed, known bool) {
+	c, ok := core.(interface{ Closed() bool })
+	if !ok {
+		return false, false
+	}
+	return c.Closed(), true
+}
+
+// editDeltaGenEventForLiveStoreLocked reports whether a generation event from
+// core may be recorded under token. An event for a closed store is late and
+// records nothing: core reports Closed, or token is recorded closed and core
+// cannot say otherwise. An event from a live core whose token is recorded
+// closed stands at a reused address, and the old store's token and records are
+// cleared first.
+func editDeltaGenEventForLiveStoreLocked(core any, token string) bool {
+	closed, known := editDeltaCoreClosed(core)
+	if closed {
+		return false
+	}
+	if _, recorded := editDeltaInvalidated.closed.get(token); recorded {
+		if !known {
+			return false
+		}
+		clearEditDeltaReusedTokenLocked(token)
+	}
+	return true
+}
+
+// clearEditDeltaReusedTokenLocked forgets a closed store's token and every
+// generation record under it, once a live store holds its address.
+func clearEditDeltaReusedTokenLocked(token string) {
+	editDeltaInvalidated.closed.deleteWhere(func(t string) bool { return t == token })
+	dropEditDeltaGenRecordsLocked(token)
+}
+
 // editDeltaStoreLive reports whether edit-delta state may be admitted for
 // store: false once it reports Closed. A live store whose token is recorded
-// closed stands at a reused address, and its token is cleared. Closed is read
+// closed stands at a reused address, and the old store's token and generation
+// records are cleared. Closed is read
 // under the records' lock, so a clear never undoes the record of a store that
 // is closing: Close sets the flag before its observer records the token.
 func editDeltaStoreLive(store any) bool {
@@ -186,7 +231,7 @@ func editDeltaStoreLive(store any) bool {
 	}
 	token := editDeltaStoreToken(core)
 	if _, ok := editDeltaInvalidated.closed.get(token); ok {
-		editDeltaInvalidated.closed.deleteWhere(func(t string) bool { return t == token })
+		clearEditDeltaReusedTokenLocked(token)
 	}
 	return true
 }

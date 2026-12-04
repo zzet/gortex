@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,6 +252,145 @@ func TestEditDeltaClosedStoreTokenClearedForLiveStore(t *testing.T) {
 	if !editDeltaKeyInvalidated(closedKey) {
 		t.Fatal("checking a closed store cleared its token")
 	}
+}
+
+// reusableTestCore is a store core whose address a later store reuses: the
+// same pointer, so the same token, reports Closed for the old store and live
+// for the new one.
+type reusableTestCore struct{ closed atomic.Bool }
+
+func (c *reusableTestCore) Closed() bool { return c.closed.Load() }
+
+type reusableTestStore struct{ core *reusableTestCore }
+
+func (s reusableTestStore) CoreIdentity() any { return s.core }
+func (s reusableTestStore) Closed() bool      { return s.core.Closed() }
+
+func editDeltaGenRecordCount() int {
+	editDeltaInvalidated.Lock()
+	defer editDeltaInvalidated.Unlock()
+	return editDeltaInvalidated.retired.len() + editDeltaInvalidated.epochFloor.len()
+}
+
+func injectEditDeltaGenRecord(token string, gen int64) {
+	editDeltaInvalidated.Lock()
+	defer editDeltaInvalidated.Unlock()
+	editDeltaInvalidated.retired.put(editDeltaStoreGen{token, gen}, struct{}{}, editDeltaMaxRetiredGenerations)
+}
+
+// Store closure is terminal for its generation records. A retirement or
+// correction delivered after the close records nothing, even once the bounded
+// closed set dropped the token, and a later store at the reused address
+// inherits no generation record: neither through its first installer nor
+// through its own first generation event.
+func TestEditDeltaStoreClosureTerminalForGenerationRecords(t *testing.T) {
+	resetEditDeltaInvalidated()
+	t.Cleanup(resetEditDeltaInvalidated)
+	lateEvents := func(core any) {
+		handleEditDeltaGenerationInvalidation(store_sqlite.GenerationInvalidation{StoreCore: core, GenerationID: 1, Kind: store_sqlite.GenerationInvalidationRetired})
+		handleEditDeltaGenerationInvalidation(store_sqlite.GenerationInvalidation{StoreCore: core, GenerationID: 2, NewEpoch: 3, Kind: store_sqlite.GenerationInvalidationEpochAdvanced})
+	}
+
+	t.Run("RealStoreLateEvent", func(t *testing.T) {
+		resetEditDeltaInvalidated()
+		s := openInvalidatedKeysTestStore(t, "late")
+		core := s.CoreIdentity()
+		invalidatedKeysTestClose(t, s)
+		lateEvents(core)
+		if n := editDeltaGenRecordCount(); n != 0 {
+			t.Fatalf("generation events after the store closed left %d records", n)
+		}
+		// The core itself says it closed once the bounded set drops its token.
+		for range editDeltaMaxClosedStores {
+			markEditDeltaStoreClosed(new(int))
+		}
+		lateEvents(core)
+		if n := editDeltaGenRecordCount(); n != 0 {
+			t.Fatalf("generation events for a closed store whose token was dropped left %d records", n)
+		}
+	})
+
+	core := &reusableTestCore{}
+	store := reusableTestStore{core}
+	token := editDeltaStoreToken(core)
+	key := func(gens string) string { return token + "\x00*\x00\x00\x00" + gens }
+	closeOld := func() {
+		core.closed.Store(true)
+		markEditDeltaStoreClosed(core)
+	}
+
+	t.Run("LateEventThenReuse", func(t *testing.T) {
+		resetEditDeltaInvalidated()
+		closeOld()
+		lateEvents(core)
+		if n := editDeltaGenRecordCount(); n != 0 {
+			t.Fatalf("generation events after the store closed left %d records", n)
+		}
+		core.closed.Store(false)
+		if !editDeltaStoreLive(store) {
+			t.Fatal("a live store at a reused address was refused")
+		}
+		for _, gens := range []string{"1", "2", "2.0"} {
+			if editDeltaKeyInvalidated(key(gens)) {
+				t.Errorf("the reused address inherited the closed store's records: key %q invalidated", gens)
+			}
+		}
+	})
+
+	t.Run("LateEventAfterClosedTokenDropped", func(t *testing.T) {
+		resetEditDeltaInvalidated()
+		closeOld()
+		for range editDeltaMaxClosedStores {
+			markEditDeltaStoreClosed(new(int))
+		}
+		if editDeltaKeyInvalidated(key("9")) {
+			t.Fatal("fixture precondition: the closed token was not dropped")
+		}
+		lateEvents(core)
+		if n := editDeltaGenRecordCount(); n != 0 {
+			t.Fatalf("generation events for a closed core whose token was dropped left %d records", n)
+		}
+	})
+
+	t.Run("UnknownCoreLateEvent", func(t *testing.T) {
+		resetEditDeltaInvalidated()
+		bare := new(int)
+		markEditDeltaStoreClosed(bare)
+		lateEvents(bare)
+		if n := editDeltaGenRecordCount(); n != 0 {
+			t.Fatalf("generation events for a closed token left %d records", n)
+		}
+	})
+
+	t.Run("ReuseClearsObsoleteRecords", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			reuse func()
+			gen1  bool
+		}{
+			{"Installer", func() {
+				if !editDeltaStoreLive(store) {
+					t.Fatal("a live store at a reused address was refused")
+				}
+			}, false},
+			{"GenerationEvent", func() {
+				handleEditDeltaGenerationInvalidation(store_sqlite.GenerationInvalidation{StoreCore: core, GenerationID: 1, Kind: store_sqlite.GenerationInvalidationRetired})
+			}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetEditDeltaInvalidated()
+				closeOld()
+				injectEditDeltaGenRecord(token, 7)
+				core.closed.Store(false)
+				tc.reuse()
+				for gens, want := range map[string]bool{"7": false, "2": false, "1": tc.gen1} {
+					if got := editDeltaKeyInvalidated(key(gens)); got != want {
+						t.Errorf("key %q invalidated = %v, want %v", gens, got, want)
+					}
+				}
+			})
+		}
+	})
 }
 
 // Each invalidation record set stays bounded, dropping its oldest record.
