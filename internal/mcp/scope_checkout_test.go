@@ -310,3 +310,28 @@ func TestAutomaticCheckoutScope_ParentFolderKeepsContainedReposDespiteCatalogFai
 	assert.True(t, ss.scopeRepoAllow["repo"], "the contained repository stays in scope")
 	assert.True(t, ss.scopeRepoAllow["other"], "the contained repository stays in scope")
 }
+
+// TestAutomaticCheckoutScope_NestedWorktreeInstructionsNameItsFamily keeps the
+// session instructions in step with the scope: a worktree nested inside another
+// tracked repository is told about its family's repositories, not the enclosing
+// repository's workspace.
+func TestAutomaticCheckoutScope_NestedWorktreeInstructionsNameItsFamily(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+
+	got := v.srv.stateAwareInstructions(v.worktreeRoot)
+	assert.Contains(t, got, "`repo`")
+	assert.NotContains(t, got, "`other`")
+}
+
+// TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureInstructions covers the
+// catalog failure that leaves a nested worktree's scope unresolved: the
+// instructions report the admission failure instead of describing the enclosing
+// repository as live.
+func TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureInstructions(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	require.NoError(t, v.store.Close())
+
+	got := v.srv.stateAwareInstructions(v.worktreeRoot)
+	assert.NotContains(t, got, "`other`")
+	assert.NotContains(t, got, "Tracked repositories")
+}

@@ -1763,6 +1763,14 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 	if s.multiIndexer != nil && strings.TrimSpace(cwd) != "" {
 		_, _, _, inside := s.multiIndexer.ScopeForCWD(cwd)
 		_, _, contains := s.multiIndexer.ContainedReposScope(cwd)
+		if inside && s.cwdNestedInEnclosingRepo(cwd) {
+			// sessionScope leaves a nested folder unresolved on this error, so
+			// the instructions must not describe the enclosing repository.
+			var unowned unownedNestedPathError
+			if _, err := lookup(ctx, cwd); err != nil && !errors.As(err, &unowned) {
+				return CheckoutAdmissionInstructions(cwd, err, base)
+			}
+		}
 		if !inside && !contains {
 			// A configured repository the registry does not hold yet is not
 			// untracked: telling it to track itself and reconnect is the
@@ -1919,7 +1927,7 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 	}
 	var set map[string]bool
 	if strings.TrimSpace(cwd) != "" {
-		if ws, _, _, ok := s.multiIndexer.ScopeForCWD(cwd); ok {
+		if ws, _, ok := s.instructionScopeForCWD(cwd); ok {
 			set = s.multiIndexer.ReposInWorkspace(ws)
 		}
 	}
@@ -1935,6 +1943,20 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 	return names
 }
 
+// instructionScopeForCWD returns the workspace and project the session for cwd
+// binds, so its instructions name the repositories it can read. A worktree
+// nested inside another tracked repository takes its family's scope, as
+// sessionScope does.
+func (s *Server) instructionScopeForCWD(cwd string) (workspaceID, projectID string, ok bool) {
+	if s.cwdNestedInEnclosingRepo(cwd) {
+		if ws, proj, _, resolved, _ := s.scopeForAutomaticCheckoutChecked(context.Background(), cwd); resolved {
+			return ws, proj, true
+		}
+	}
+	ws, proj, _, ok := s.multiIndexer.ScopeForCWD(cwd)
+	return ws, proj, ok
+}
+
 // activeProjectName resolves the project slug for a cwd in multi-repo mode: the
 // cwd's own project when it resolves, else the server's configured active
 // project. Empty in single-repo mode.
@@ -1943,7 +1965,7 @@ func (s *Server) activeProjectName(cwd string) string {
 		return ""
 	}
 	if strings.TrimSpace(cwd) != "" {
-		if _, proj, _, ok := s.multiIndexer.ScopeForCWD(cwd); ok {
+		if _, proj, ok := s.instructionScopeForCWD(cwd); ok {
 			// A resolved cwd owns the answer either way: a multi-repo
 			// workspace-root binding resolves with an empty project, and
 			// falling through to the server-wide default would advertise
