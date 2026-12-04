@@ -81,9 +81,10 @@ jobs:
     if: needs.plan.outputs.has_tests == 'true'
     runs-on: ${{ matrix.os }}
     # Whole selected packages retain the existing census, batching, failure
-    # evidence and platform behavior. Full mode includes independent Ubuntu
-    # CLI-and-bench and macOS watcher race rows.
-    timeout-minutes: 45
+    # evidence and platform behavior. Full mode gives Ubuntu and macOS
+    # independent CLI-and-bench rows and macOS its own watcher race row.
+    # Cold native macOS indexer builds can take over 26 minutes before tests start.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && startsWith(matrix.partition, 'indexer:') && 65 || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}

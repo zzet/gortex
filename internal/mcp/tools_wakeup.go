@@ -47,7 +47,8 @@ type WakeupOptions struct {
 	// skips a redundant FindHotspots (and its ComputeBetweenness
 	// pass). nil means BuildWakeup computes it fresh — the CLI
 	// `gortex wakeup` path.
-	PrecomputedHotspots []analysis.HotspotEntry
+	PrecomputedHotspots  []analysis.HotspotEntry
+	analysisRetrySeconds int
 }
 
 // DefaultWakeupOptions returns the defaults the MCP handler uses.
@@ -86,9 +87,19 @@ func BuildWakeup(g graph.Reader, communities *analysis.CommunityResult, opts Wak
 	// subset via the analyzers / NodesByKindsScanner path, so the
 	// AllNodes() pull the legacy build used to feed the lang summary
 	// just adds a redundant 107k-row trip on a disk backend.
-	stats := g.Stats()
 	var b strings.Builder
 	b.WriteString("# Codebase wakeup\n\n")
+	if seconds := opts.analysisRetrySeconds; seconds > 0 {
+		retry := fmt.Sprintf("Retry in %ds.", seconds)
+		notice := "Communities and hotspots pending. " + retry
+		if b.Len()+len(notice) > opts.MaxTokens*4 {
+			// The retry is still actionable when the budget cannot fit a section.
+			return retry, len(retry) / 4
+		}
+		b.WriteString(notice)
+		b.WriteString("\n\n")
+	}
+	stats := g.Stats()
 
 	langCounts := map[string]int{}
 	for lang, c := range stats.ByLanguage {
@@ -287,15 +298,25 @@ func (s *Server) handleGortexWakeup(ctx context.Context, req mcp.CallToolRequest
 		opts.TopEntryPoints = v
 	}
 
-	opts.PrecomputedHotspots = s.getHotspots()
-	md, est := BuildWakeup(s.readerFor(ctx), s.getCommunities(), opts)
+	availability := s.ensureAnalysis()
+	var communities *analysis.CommunityResult
+	if availability.Ready {
+		communities = s.getCommunities()
+		opts.PrecomputedHotspots = s.getHotspots()
+	} else {
+		// A non-nil empty ranking keeps BuildWakeup from recomputing without communities.
+		opts.PrecomputedHotspots = []analysis.HotspotEntry{}
+		opts.analysisRetrySeconds = availability.retryAfterSeconds()
+	}
+	md, est := BuildWakeup(s.readerFor(ctx), communities, opts)
 
 	format := strings.ToLower(strings.TrimSpace(req.GetString("format", "markdown")))
 	if format == "markdown" || format == "" {
 		return mcp.NewToolResultText(md), nil
 	}
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
-		"markdown":   md,
-		"tokens_est": est,
-	})
+	out := map[string]any{"markdown": md, "tokens_est": est}
+	if !availability.Ready {
+		availability.markPending(out, "communities", "hotspots")
+	}
+	return s.respondJSONOrTOON(ctx, req, out)
 }

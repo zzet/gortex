@@ -508,7 +508,12 @@ type tcListing struct {
 }
 
 // runListing runs the metadata+export listing of patterns in loadDir and
-// records the manifest of every mutable package it lists.
+// records the manifest of every mutable package it lists. Cancellation flows
+// through packages.Load (x/tools/internal/gocommand): on Unix gocommand kills
+// the go process group; on Windows gocommand terminates go.exe directly
+// without a root Job Object, so the optional Windows -toolexec wrapper scopes
+// its Job-Object cleanup to wrapped tools and their descendants (not direct
+// non-toolexec children of go.exe such as C compilers).
 func (p *Provider) runListing(ctx context.Context, loadDir string, patterns, buildFlags []string) (*tcListing, error) {
 	cfg := &packages.Config{
 		Context: ctx,
