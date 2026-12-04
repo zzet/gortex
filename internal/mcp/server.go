@@ -1955,10 +1955,12 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 func (s *Server) boundScopeForCWD(cwd string) (workspaceID, projectID string, ok bool) {
 	if s.cwdNestedInEnclosingRepo(cwd) {
 		ctx := context.Background()
-		if ws, proj, _, resolved, _ := s.scopeForAutomaticCheckoutChecked(ctx, cwd); resolved {
+		ws, proj, _, resolved, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
+		if resolved {
 			return ws, proj, true
 		}
-		if s.automaticCheckoutNotReady(ctx, cwd) {
+		var unowned unownedNestedPathError
+		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutNotReady(ctx, cwd)) {
 			return "", "", false
 		}
 	}

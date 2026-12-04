@@ -1240,6 +1240,12 @@ func (s *Server) viewForSessionCWD(ctx context.Context) (*requestView, error) {
 		return nil, nil
 	}
 	if !graphview.ServesAutomaticView(checkout) {
+		if checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && s.cwdNestedInEnclosingRepo(cwd) {
+			// The session stays unresolved until this checkout is ready, so a
+			// query would read nothing. The caller retries instead.
+			return nil, graphview.NewViewError(graphview.CodeViewBuilding,
+				fmt.Sprintf("checkout %q is not ready yet; retry after discovery finishes", checkout.CheckoutID))
+		}
 		return nil, nil
 	}
 	if err := s.checkoutInSessionScope(ctx, checkout); err != nil {

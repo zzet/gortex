@@ -9,7 +9,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // The scope half of the routed-view fixture. newViewStack registers a worktree
@@ -366,4 +368,27 @@ func TestAutomaticCheckoutScope_NestedWorktreeWaitsUntilReady(t *testing.T) {
 	v.setWorktreeState(t, store_sqlite.CheckoutStateReady)
 	ws, _, _ = v.srv.sessionScope(ctx)
 	assert.Equal(t, "main-ws", ws, "the unresolved scope is not cached")
+}
+
+// TestAutomaticCheckoutScope_NestedWorktreeNotReadyRefusesToolCalls covers a
+// tool call from a nested worktree whose checkout is not ready. The session
+// scope is unresolved, so the call is refused as retryable instead of returning
+// an empty result that looks real.
+func TestAutomaticCheckoutScope_NestedWorktreeNotReadyRefusesToolCalls(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	v.setWorktreeState(t, store_sqlite.CheckoutStateUnavailable)
+
+	res, err := v.callWithView(t, v.worktreeRoot, "get_symbol", nil, captureReader(v.srv, new(graph.Reader)))
+	require.NoError(t, err)
+	assertToolError(t, res, graphview.CodeViewBuilding)
+}
+
+// TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureRecordsNoWorkspace
+// keeps a learned tool record out of the enclosing workspace while the catalog
+// cannot say which family owns the folder.
+func TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureRecordsNoWorkspace(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	require.NoError(t, v.store.Close())
+
+	assert.Empty(t, v.srv.workspaceIDForCWD(v.worktreeRoot))
 }
