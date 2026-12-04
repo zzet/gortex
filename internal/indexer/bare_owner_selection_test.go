@@ -62,7 +62,7 @@ func TestBareOwnerRecoveryAfterPublicationRebuildsAFullBaseWhenHeadMoves(t *test
 	git(f.target, "add", "later.go")
 	git(f.target, "commit", "-qm", "advance HEAD after publication")
 
-	installStartupPublisherRuntime(t, f.lifecycleFixture)
+	installBareOwnerPublisher(t, f.lifecycleFixture)
 	pending, err := f.lc.RecoverPublishedBareOwners(ctx)
 	require.NoError(t, err)
 	require.Empty(t, pending)

@@ -20,6 +20,13 @@ type legacyBareFixture struct {
 	oldGeneration                 int64
 }
 
+// installBareOwnerPublisher gives the fixture the shared publisher that a daemon always runs.
+func installBareOwnerPublisher(t *testing.T, f *lifecycleFixture) {
+	t.Helper()
+	installStartupPublisherRuntime(t, f)
+	startupPublisher(t, f)
+}
+
 func newLegacyBareFixture(t *testing.T, nested bool) legacyBareFixture {
 	t.Helper()
 	f := newLifecycleFixture(t)
@@ -42,7 +49,7 @@ func newLegacyBareFixture(t *testing.T, nested bool) legacyBareFixture {
 	id := GraphIDFor("src")
 	generation := bareowner.SeedPublished(t, f.store, bare, common, family, id, "src")
 	f.store.AddNode(&graph.Node{ID: "src:legacy", RepoPrefix: "src", Kind: graph.KindFile, FilePath: "src/legacy.go"})
-	installStartupPublisherRuntime(t, f)
+	installBareOwnerPublisher(t, f)
 	return legacyBareFixture{f, bare, common, target, id, generation}
 }
 
@@ -130,7 +137,7 @@ func TestBareOwnerDrainRestoresWhenRecordedMappingReturns(t *testing.T) {
 	f.cm.Global().ReplaceRepos(nil)
 	require.NoError(t, f.cm.Global().Save())
 	f.restart()
-	installStartupPublisherRuntime(t, f.lifecycleFixture)
+	installBareOwnerPublisher(t, f.lifecycleFixture)
 	pending, err := f.lc.RecoverPublishedBareOwners(ctx)
 	require.ErrorContains(t, err, "restore the recorded bare repository configuration")
 	require.True(t, pending["src"])
@@ -159,7 +166,7 @@ func TestBareOwnerTransferredConflictNeverSwitchesToAnotherCheckout(t *testing.T
 	git(f.common, "worktree", "add", "-q", "-b", "feature", other)
 	git(f.common, "symbolic-ref", "HEAD", "refs/heads/feature")
 	f.restart()
-	installStartupPublisherRuntime(t, f.lifecycleFixture)
+	installBareOwnerPublisher(t, f.lifecycleFixture)
 	pending, err := f.lc.RecoverPublishedBareOwners(ctx)
 	require.ErrorContains(t, err, "restore the recorded bare repository configuration")
 	require.True(t, pending["src"])
@@ -233,7 +240,7 @@ func TestBareOwnerPermanentChangeAfterStagingWaitsForTheOperator(t *testing.T) {
 			tc.change(familyTestGit(t), f)
 			require.NoError(t, f.cm.Global().Save())
 			f.restart()
-			installStartupPublisherRuntime(t, f.lifecycleFixture)
+			installBareOwnerPublisher(t, f.lifecycleFixture)
 			pending, err := f.lc.RecoverPublishedBareOwners(ctx)
 			require.ErrorContains(t, err, "restore the recorded bare repository configuration")
 			require.True(t, pending["src"])

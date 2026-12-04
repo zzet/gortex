@@ -432,12 +432,12 @@ func (l *CheckoutLifecycle) resumeBareOwner(ctx context.Context, m store_sqlite.
 	if err := l.recordPathEvidence(recovery, m.Target.CheckoutID, m.TargetRoot, l.clock(), false); err != nil {
 		return err
 	}
-	runtime, ok := l.DedicatedBasePublisherRuntime().(*DedicatedBaseRuntime)
-	if !ok || runtime == nil {
+	publisher := dedicatedBaseAdvanceTriggerFor(l.mi).owner()
+	fence, _ := recovery.Value(bareOwnerRecoveryKey{}).(*bareOwnerFence)
+	if publisher == nil || fence == nil {
 		return errors.New("bare repository rebuild requires the shared dedicated base publisher")
 	}
-	publisher := InitialBasePublisher{lifecycle: l, runtime: runtime, logger: l.logger}
-	out := publisher.publish(recovery, basePublishRequest{prefix: m.Graph.RepoPrefix, live: true, root: m.TargetRoot, target: dedicatedBaseTarget{CommitOID: before.HeadCommit, TreeOID: before.HeadTree}})
+	out := publisher.publishBareOwner(recovery, basePublishRequest{prefix: m.Graph.RepoPrefix, root: m.TargetRoot, target: dedicatedBaseTarget{CommitOID: before.HeadCommit, TreeOID: before.HeadTree}, recovery: fence})
 	if out.Err != nil {
 		return out.Err
 	}

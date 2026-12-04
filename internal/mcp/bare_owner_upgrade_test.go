@@ -87,6 +87,10 @@ func TestPublishedBareOwnerFeatureDependencies(t *testing.T) {
 	publisher, err := indexer.NewDedicatedBaseRuntime(store, leases)
 	require.NoError(t, err)
 	require.NoError(t, lc.SetDedicatedBaseCleanupRuntime(publisher))
+	// The daemon always runs the shared committed-base publisher, and the owner transfer queues its rebuild there.
+	basePublisher, err := indexer.NewInitialBasePublisher(lc)
+	require.NoError(t, err)
+	t.Cleanup(basePublisher.Close)
 	require.NoError(t, lc.Seed(ctx))
 	owner, found, err := store.Catalog().GetDedicatedGraph(ctx, graphID)
 	require.NoError(t, err)
