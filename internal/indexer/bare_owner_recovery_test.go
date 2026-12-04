@@ -178,22 +178,73 @@ func TestBareOwnerTransferredConflictNeverSwitchesToAnotherCheckout(t *testing.T
 }
 
 func TestBareOwnerRejectsOnlyRemainingWorktreeFallback(t *testing.T) {
-	f := newLegacyBareFixture(t, false)
-	git := familyTestGit(t)
-	git(f.common, "symbolic-ref", "HEAD", "refs/heads/elsewhere")
-	pending, err := f.lc.RecoverPublishedBareOwners(t.Context())
-	require.ErrorContains(t, err, "bare HEAD branch")
-	require.Empty(t, pending)
-	_, ok, err := f.catalog.BareOwnerTransition(t.Context(), f.graphID)
-	require.NoError(t, err)
-	require.False(t, ok)
-	// Without a transfer record the entry keeps its pre-existing registration and reload reports the refusal.
-	out, err := f.lc.ApplyReload(t.Context())
-	require.NoError(t, err)
-	require.NotEmpty(t, out.Errors)
-	require.Zero(t, out.Added)
-	require.NotNil(t, f.mi.GetMetadata("src"))
-	_, ok, err = f.catalog.BareOwnerTransition(t.Context(), f.graphID)
-	require.NoError(t, err)
-	require.False(t, ok)
+	for _, tc := range []struct {
+		name   string
+		refuse func(git func(string, ...string), f legacyBareFixture)
+	}{
+		{"HEAD branch has no worktree", func(git func(string, ...string), f legacyBareFixture) {
+			git(f.common, "symbolic-ref", "HEAD", "refs/heads/elsewhere")
+		}},
+		{"sole checkout is detached", func(git func(string, ...string), f legacyBareFixture) { git(f.target, "checkout", "-q", "--detach") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyBareFixture(t, false)
+			tc.refuse(familyTestGit(t), f)
+			pending, err := f.lc.RecoverPublishedBareOwners(t.Context())
+			require.ErrorContains(t, err, "bare HEAD branch")
+			require.Empty(t, pending)
+			_, ok, err := f.catalog.BareOwnerTransition(t.Context(), f.graphID)
+			require.NoError(t, err)
+			require.False(t, ok)
+			// Without a transfer record the entry keeps its pre-existing registration and reload reports the refusal.
+			out, err := f.lc.ApplyReload(t.Context())
+			require.NoError(t, err)
+			require.NotEmpty(t, out.Errors)
+			require.Zero(t, out.Added)
+			require.NotNil(t, f.mi.GetMetadata("src"))
+			_, ok, err = f.catalog.BareOwnerTransition(t.Context(), f.graphID)
+			require.NoError(t, err)
+			require.False(t, ok)
+		})
+	}
+}
+
+func TestBareOwnerPermanentChangeAfterStagingWaitsForTheOperator(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(git func(string, ...string), f legacyBareFixture)
+	}{
+		{"configuration revision changed", func(_ func(string, ...string), f legacyBareFixture) {
+			e := f.cm.Global().ReposSnapshot()[0]
+			e.Exclude = append(e.Exclude, "other.go")
+			f.cm.Global().ReplaceRepos([]config.RepoEntry{e})
+		}},
+		{"target checkout removed", func(git func(string, ...string), f legacyBareFixture) {
+			git(f.common, "worktree", "remove", "--force", f.target)
+		}},
+		{"target checkout detached", func(git func(string, ...string), f legacyBareFixture) { git(f.target, "checkout", "-q", "--detach") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyBareFixture(t, false)
+			ctx := t.Context()
+			m, ok, err := f.lc.stageBareOwner(ctx, 0, f.cm.Global().ReposSnapshot()[0])
+			require.NoError(t, err)
+			require.True(t, ok)
+			tc.change(familyTestGit(t), f)
+			require.NoError(t, f.cm.Global().Save())
+			f.restart()
+			installStartupPublisherRuntime(t, f.lifecycleFixture)
+			pending, err := f.lc.RecoverPublishedBareOwners(ctx)
+			require.ErrorContains(t, err, "restore the recorded bare repository configuration")
+			require.True(t, pending["src"])
+			now, found, err := f.catalog.BareOwnerTransition(ctx, m.Graph.GraphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.True(t, now.OperatorRequired)
+			require.Equal(t, store_sqlite.BareOwnerDraining, now.Phase)
+			g, _, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+			require.NoError(t, err)
+			require.Equal(t, m.Source.CheckoutID, g.OwnerCheckoutID)
+		})
+	}
 }
