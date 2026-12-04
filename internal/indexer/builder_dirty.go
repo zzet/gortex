@@ -347,19 +347,19 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		})
 	}
 	proof := newBuildContentProof(req.CheckoutRoot, before)
-	var aliases *aliasSnapshot
+	var resolution *resolutionInputs
 	var importPrefix string
 	partialParent := req.parent > 0 && strings.HasPrefix(req.parentManifest.fingerprint, "partial:")
 	if partialParent || (importBatch && len(changes) > importBatchFiles) {
-		aliases, err = importWorkingAliases(ctx, req, changes, before, proof)
+		resolution, err = importResolutionInputs(ctx, req, changes, before, proof)
 		if err != nil {
 			return 0, BuildReport{}, err
 		}
-		aliasDigest := "none"
-		if aliases != nil {
-			aliasDigest = aliases.digest
+		resolutionDigest := "none"
+		if resolution != nil {
+			resolutionDigest = resolution.digest
 		}
-		importPrefix = next.importDependencyPrefix() + aliasDigest + ":"
+		importPrefix = next.importDependencyPrefix() + resolutionDigest + ":"
 		if partialParent && !strings.HasPrefix(req.parentManifest.fingerprint, importPrefix) {
 			return 0, BuildReport{}, &DirtyChainFallbackError{Parent: req.parent, Reason: dirtyChainFallbackDependencyManifestChanged}
 		}
@@ -425,11 +425,11 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	}
 	outpaced := false
 	generationID, report, err := b.buildWorkingTreeLayer(ctx, BuildRequest{
-		Identity:     identity,
-		importBatch:  importBatch,
-		deltaAliases: aliases,
-		samplePinned: true,
-		contentProof: proof,
+		Identity:        identity,
+		importBatch:     importBatch,
+		deltaResolution: resolution,
+		samplePinned:    true,
+		contentProof:    proof,
 		semanticMotion: func() func(error) {
 			if req.semanticMotion != nil {
 				return req.semanticMotion(before)
@@ -936,7 +936,7 @@ func selectWorkingTreeBatch(changes []LayerPathChange, size int) []LayerPathChan
 }
 
 // A pending inherited TypeScript config can change how an already imported caller resolves.
-func importWorkingAliases(ctx context.Context, req DirtyLayerRequest, changes []LayerPathChange, sample gitstate.DirtySnapshot, proof *buildContentProof) (*aliasSnapshot, error) {
+func importResolutionInputs(ctx context.Context, req DirtyLayerRequest, changes []LayerPathChange, sample gitstate.DirtySnapshot, proof *buildContentProof) (*resolutionInputs, error) {
 	// Eligibility belongs to the checkout; importing a JS path cannot remove it from this sample.
 	effective := make([]LayerPathChange, 0, len(sample.Contents))
 	for _, content := range sample.Contents {
@@ -955,7 +955,7 @@ func importWorkingAliases(ctx context.Context, req DirtyLayerRequest, changes []
 	for i, change := range changes {
 		paths[i] = change.Path
 	}
-	return workingAliases(req.CheckoutRoot, proof, paths), nil
+	return checkoutResolutionInputs(req.CheckoutRoot, proof, paths)
 }
 
 // partialWorkingTreeManifest is the manifest and identity fingerprint of an
