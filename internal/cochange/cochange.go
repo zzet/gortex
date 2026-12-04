@@ -18,13 +18,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/platform"
 )
 
 // Tuning defaults for a history scan.
@@ -106,10 +105,10 @@ func MineContext(ctx context.Context, root string, opts Options) (Result, error)
 	// %x00 emits a NUL before each commit record; --name-only appends
 	// the changed file list. The format body is empty — we only need
 	// the file lists, grouped per commit by the NUL separator.
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "log", "--no-merges", //nolint:gosec // root is daemon-internal
-		"-n", strconv.Itoa(opts.MaxCommits), "--name-only", "--format=%x00")
-	platform.ConfigureBackgroundCommand(cmd)
-	out, err := mineCommandOutput(ctx, cmd)
+	out, err := mineCommandOutput(ctx, func() ([]byte, error) {
+		return gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Background), root, "log", "--no-merges",
+			"-n", strconv.Itoa(opts.MaxCommits), "--name-only", "--format=%x00")
+	})
 	if err != nil {
 		return empty, fmt.Errorf("cochange git log: %w", err)
 	}
@@ -196,11 +195,11 @@ func MineContext(ctx context.Context, root string, opts Options) (Result, error)
 // mineCommandOutput waits for the exact exec-owned direct child, including cancellation
 // and pipe-copy completion. Keep both context and exit/wait errors; a kill is
 // not successful mining. This does not claim arbitrary descendant containment.
-func mineCommandOutput(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+func mineCommandOutput(ctx context.Context, output func() ([]byte, error)) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out, err := cmd.Output()
+	out, err := output()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, errors.Join(ctxErr, err)
 	}

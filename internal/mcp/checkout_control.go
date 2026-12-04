@@ -112,6 +112,11 @@ func viewlessCatalogTool(name string) bool {
 // Catalog lookup must not depend on a ready corpus listing its repository:
 // that is precisely the missing state a recovery request is meant to repair.
 func (s *Server) registeredCheckoutForPath(ctx context.Context, path string) (store_sqlite.Checkout, bool, error) {
+	// SetMaterializer is optional: a backend without a catalog leaves the
+	// server none, and every request stays on the base corpus.
+	if s.materializer == nil {
+		return store_sqlite.Checkout{}, false, nil
+	}
 	return graphview.RegisteredCheckoutForPath(ctx, s.materializer.Catalog, path)
 }
 

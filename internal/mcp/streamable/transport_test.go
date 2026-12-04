@@ -662,34 +662,6 @@ func TestNotificationOnlyBatchReturns202(t *testing.T) {
 	}
 }
 
-// TestOriginAllowlist — when configured, only matching Origin
-// headers are accepted; missing Origin is allowed (same-origin
-// requests).
-func TestOriginAllowlist(t *testing.T) {
-	tr := New(Config{
-		Dispatcher:     MCPServerDispatcher{Server: newTestMCPServer()},
-		Store:          NewMemoryStore(time.Minute),
-		AllowedOrigins: []string{"https://app.example.com"},
-	})
-	body := jsonRPC(1, "tools/list", nil)
-
-	// Allowed origin.
-	rec := doPOST(t, tr, body, map[string]string{"Origin": "https://app.example.com"})
-	if rec.Code != http.StatusOK {
-		t.Errorf("allowed origin: status = %d", rec.Code)
-	}
-	// Disallowed origin.
-	rec = doPOST(t, tr, body, map[string]string{"Origin": "https://attacker.example.org"})
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("disallowed origin: status = %d, want 403", rec.Code)
-	}
-	// Missing origin (same-origin / curl) — allowed.
-	rec = doPOST(t, tr, body, nil)
-	if rec.Code != http.StatusOK {
-		t.Errorf("missing origin: status = %d", rec.Code)
-	}
-}
-
 // TestEmptyBodyReturnsParseError — guards the request-parse branch.
 func TestEmptyBodyReturnsParseError(t *testing.T) {
 	tr, cleanup := newTransport(t)

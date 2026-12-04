@@ -52,6 +52,9 @@ type mutationReindexOutcome struct {
 	Generation         uint64
 	AppliedGeneration  uint64
 	Err                error
+
+	coalescedByOwnedPublication bool
+
 	// tiers is the immutable snapshot from the existing ticket owner. Never
 	// expose a mutable receipt (and its mutex/history) through an outcome.
 	tiers indexer.MutationTierState
@@ -210,6 +213,12 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 	for _, path := range paths {
 		// Admission applies to every spelling, even when two names resolve
 		// to the same lock. A denied alias must never disappear in dedupe.
+		// Every source mutation is admitted here (commitFileMutation refuses
+		// an unadmitted path), which makes this the choke point for the Git
+		// metadata refusal as well.
+		if err := guardGitMetadataMutation(ctx, path); err != nil {
+			return ctx, nil, err
+		}
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
 			return ctx, nil, err
 		}
@@ -557,6 +566,9 @@ func (r *mutationReceipt) outcome(pending bool) mutationReindexOutcome {
 		// certifying derived work over bytes the graph never accepted.
 		if r.result.Err == nil && r.result.Reindexed {
 			outcome.DerivedFanout = r.result.DerivedFanout
+			outcome.coalescedByOwnedPublication = r.result.CoalescedByOwnedPublication &&
+				!r.checkoutScoped && r.result.RequestedGeneration == r.generation &&
+				r.result.AppliedGeneration > r.generation
 		}
 		outcome.Pending = false
 	}
@@ -973,7 +985,7 @@ func lockPlannedSources(ctx context.Context, plans []plannedSource) (context.Con
 		return ctx, nil, err
 	}
 	for _, plan := range plans {
-		current, readErr := os.ReadFile(plan.path)
+		current, readErr := readRegularFile(plan.path)
 		if !plan.existed && errors.Is(readErr, os.ErrNotExist) {
 			continue
 		}

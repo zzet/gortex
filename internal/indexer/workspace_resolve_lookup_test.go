@@ -13,10 +13,12 @@ import (
 
 func TestCrossWorkspaceLookupRefreshesRulesWithGlobalWorkspacePrecedence(t *testing.T) {
 	repoDir := t.TempDir()
+	// A repository's own dependencies are ignored; only its global-config
+	// entry's count.
 	writeWorkspaceLookupTestFile(t, filepath.Join(repoDir, ".gortex.yaml"), `workspace: repo-local
 cross_workspace_deps:
-  - workspace: shared
-    modules: [example.com/shared]
+  - workspace: ignored
+    modules: [example.com/ignored]
     mode: read-only
 `)
 
@@ -25,6 +27,10 @@ cross_workspace_deps:
   - path: %q
     name: repo-a
     workspace: global-source
+    cross_workspace_deps:
+      - workspace: shared
+        modules: [example.com/shared]
+        mode: read-only
 `, repoDir))
 	configMgr, err := config.NewConfigManager(globalPath)
 	if err != nil {
@@ -48,12 +54,18 @@ cross_workspace_deps:
 
 	// The long-lived watcher lookup refreshes after a workspace-config
 	// revision, while a pass lookup retains its construction-time snapshot.
-	writeWorkspaceLookupTestFile(t, filepath.Join(repoDir, ".gortex.yaml"), `workspace: repo-local
-cross_workspace_deps:
-  - workspace: changed
-    modules: [example.com/changed]
-    mode: read-only
-`)
+	writeWorkspaceLookupTestFile(t, globalPath, fmt.Sprintf(`repos:
+  - path: %q
+    name: repo-a
+    workspace: global-source
+    cross_workspace_deps:
+      - workspace: changed
+        modules: [example.com/changed]
+        mode: read-only
+`, repoDir))
+	if err := configMgr.Reload(); err != nil {
+		t.Fatalf("reload global config: %v", err)
+	}
 	configMgr.LoadWorkspaceConfig("repo-a", repoDir)
 	assertWorkspaceLookupRule(t, lookup("global-source"), "changed", "example.com/changed")
 	assertWorkspaceLookupRule(t, passLookup("global-source"), "shared", "example.com/shared")
@@ -65,6 +77,10 @@ cross_workspace_deps:
   - path: %q
     name: repo-a
     workspace: reloaded-source
+    cross_workspace_deps:
+      - workspace: changed
+        modules: [example.com/changed]
+        mode: read-only
 `, repoDir))
 	if err := configMgr.Reload(); err != nil {
 		t.Fatalf("reload global config: %v", err)
@@ -78,15 +94,16 @@ cross_workspace_deps:
 
 func TestCrossWorkspaceLookupDoesNotAllocateAfterConstruction(t *testing.T) {
 	repoDir := t.TempDir()
-	writeWorkspaceLookupTestFile(t, filepath.Join(repoDir, ".gortex.yaml"), `workspace: source
-cross_workspace_deps:
-  - workspace: target
-    modules: [example.com/one, example.com/two]
-    mode: read-only
-`)
-
 	globalPath := filepath.Join(t.TempDir(), "config.yaml")
-	writeWorkspaceLookupTestFile(t, globalPath, "repos: []\n")
+	writeWorkspaceLookupTestFile(t, globalPath, fmt.Sprintf(`repos:
+  - path: %q
+    name: repo-a
+    workspace: source
+    cross_workspace_deps:
+      - workspace: target
+        modules: [example.com/one, example.com/two]
+        mode: read-only
+`, repoDir))
 	configMgr, err := config.NewConfigManager(globalPath)
 	if err != nil {
 		t.Fatalf("new config manager: %v", err)
@@ -114,10 +131,8 @@ cross_workspace_deps:
 
 func TestCrossWorkspaceLookupConcurrentRefresh(t *testing.T) {
 	repoDir := t.TempDir()
-	configPath := filepath.Join(repoDir, ".gortex.yaml")
-	writeWorkspaceLookupTestFile(t, configPath, workspaceLookupConfig("target-a", "example.com/a"))
 	globalPath := filepath.Join(t.TempDir(), "config.yaml")
-	writeWorkspaceLookupTestFile(t, globalPath, "repos: []\n")
+	writeWorkspaceLookupTestFile(t, globalPath, workspaceLookupConfig(repoDir, "target-a", "example.com/a"))
 	configMgr, err := config.NewConfigManager(globalPath)
 	if err != nil {
 		t.Fatalf("new config manager: %v", err)
@@ -158,9 +173,12 @@ func TestCrossWorkspaceLookupConcurrentRefresh(t *testing.T) {
 	}
 	for i := range 20 {
 		if i%2 == 0 {
-			writeWorkspaceLookupTestFile(t, configPath, workspaceLookupConfig("target-b", "example.com/b"))
+			writeWorkspaceLookupTestFile(t, globalPath, workspaceLookupConfig(repoDir, "target-b", "example.com/b"))
 		} else {
-			writeWorkspaceLookupTestFile(t, configPath, workspaceLookupConfig("target-a", "example.com/a"))
+			writeWorkspaceLookupTestFile(t, globalPath, workspaceLookupConfig(repoDir, "target-a", "example.com/a"))
+		}
+		if err := configMgr.Reload(); err != nil {
+			t.Fatalf("reload: %v", err)
 		}
 		configMgr.LoadWorkspaceConfig("repo-a", repoDir)
 	}
@@ -172,13 +190,16 @@ func TestCrossWorkspaceLookupConcurrentRefresh(t *testing.T) {
 	}
 }
 
-func workspaceLookupConfig(target, module string) string {
-	return fmt.Sprintf(`workspace: source
-cross_workspace_deps:
-  - workspace: %s
-    modules: [%s]
-    mode: read-only
-`, target, module)
+func workspaceLookupConfig(repoDir, target, module string) string {
+	return fmt.Sprintf(`repos:
+  - path: %q
+    name: repo-a
+    workspace: source
+    cross_workspace_deps:
+      - workspace: %s
+        modules: [%s]
+        mode: read-only
+`, repoDir, target, module)
 }
 
 func assertWorkspaceLookupRule(t *testing.T, rules []resolver.CrossWorkspaceDepRule, workspace, module string) {

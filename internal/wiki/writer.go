@@ -24,8 +24,10 @@ type FileResult struct {
 // differs from what's already on disk so re-running the wiki keeps
 // mtimes stable for unchanged pages.
 type Writer struct {
-	root  string
-	files map[string][]byte // relative path → contents
+	root    string
+	files   map[string][]byte // relative path → contents
+	guard   func(absPath string) error
+	resolve func(absPath string) (string, error)
 }
 
 // NewWriter creates a writer rooted at outputDir. The root directory
@@ -35,6 +37,19 @@ func NewWriter(outputDir string) *Writer {
 		root:  outputDir,
 		files: make(map[string][]byte),
 	}
+}
+
+// SetGuard installs a check run on every absolute path before Flush writes
+// it; an error aborts the flush with that file unwritten.
+func (w *Writer) SetGuard(guard func(absPath string) error) {
+	w.guard = guard
+}
+
+// SetResolver installs a hook run right before each file is written; it
+// returns the path to write to, or an error that aborts the flush with that
+// file unwritten.
+func (w *Writer) SetResolver(resolve func(absPath string) (string, error)) {
+	w.resolve = resolve
 }
 
 // Write queues a file. Path is interpreted relative to the writer's
@@ -65,11 +80,24 @@ func (w *Writer) Flush() ([]FileResult, error) {
 	for _, rel := range paths {
 		body := w.files[rel]
 		abs := filepath.Join(w.root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return nil, fmt.Errorf("mkdir %q: %w", filepath.Dir(abs), err)
+		if w.guard != nil {
+			if err := w.guard(abs); err != nil {
+				return nil, err
+			}
+		}
+		target := abs
+		if w.resolve != nil {
+			resolved, err := w.resolve(abs)
+			if err != nil {
+				return nil, err
+			}
+			target = resolved
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return nil, fmt.Errorf("mkdir %q: %w", filepath.Dir(target), err)
 		}
 		// Idempotency: skip the write when on-disk bytes match.
-		if existing, err := os.ReadFile(abs); err == nil && bytesEqual(existing, body) {
+		if existing, err := os.ReadFile(target); err == nil && bytesEqual(existing, body) {
 			out = append(out, FileResult{
 				Path:   abs,
 				Bytes:  len(body),
@@ -77,7 +105,7 @@ func (w *Writer) Flush() ([]FileResult, error) {
 			})
 			continue
 		}
-		if err := os.WriteFile(abs, body, 0o644); err != nil {
+		if err := replaceFile(target, body); err != nil {
 			return nil, fmt.Errorf("write %q: %w", abs, err)
 		}
 		out = append(out, FileResult{
@@ -95,6 +123,35 @@ func (w *Writer) Files() map[string][]byte {
 	out := make(map[string][]byte, len(w.files))
 	maps.Copy(out, w.files)
 	return out
+}
+
+// replaceFile writes body to a temporary file beside path and renames it over
+// path, so a symlink at path is replaced rather than written through.
+func replaceFile(path string, body []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".gortex-wiki-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return nil
 }
 
 func hashHex(b []byte) string {

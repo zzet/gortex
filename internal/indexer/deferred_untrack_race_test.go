@@ -33,6 +33,7 @@ func TestRunDeferredPassesRacesUntrackRepo(t *testing.T) {
 			{Path: repoC, Name: "repo-c"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)
@@ -84,6 +85,7 @@ func TestBackfillWorkspaceSlugsRacesUntrackRepo(t *testing.T) {
 			{Path: repoC, Name: "repo-c"},
 		},
 	}
+	pinRepoYAMLSlugs(gc)
 	gc.SetConfigPath(tmpCfg)
 	require.NoError(t, gc.Save())
 	cm, err := config.NewConfigManager(tmpCfg)

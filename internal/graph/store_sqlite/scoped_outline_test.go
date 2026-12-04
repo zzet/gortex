@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/storetest"
@@ -193,6 +196,107 @@ func TestScopedOutlineMetadataEncodings(t *testing.T) {
 	}
 	if got.TotalEdges != 4 || len(got.FileImports) != 1 || got.FileImports[0].Count != 2 {
 		t.Fatalf("mixed metadata counts = %+v, want 4 edges and 2 imports", got)
+	}
+}
+
+func TestWarmOutlineAggregateUsesExplicitReaderPool(t *testing.T) {
+	s, _ := openTempStore(t)
+	stopStoreBackgroundReaders(s)
+	const shared = "repo/a.go::A"
+	const baseOnly = "repo/base.py::Base"
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{
+		{ID: shared, Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws", Language: "python", FilePath: "repo/base.py"},
+		{ID: baseOnly, Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws", Language: "python", FilePath: "repo/base.py"},
+	}, nil))
+	selected := s.AtGeneration(3)
+	const target = "repo/b.go::B"
+	require.NoError(t, selected.AddBatchChecked([]*graph.Node{
+		{ID: shared, Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws", Language: "go", FilePath: "repo/a.go"},
+		{ID: target, Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws", Language: "go", FilePath: "repo/b.go"},
+		{ID: "sibling/a.rs::A", Kind: graph.KindFunction, RepoPrefix: "sibling", WorkspaceID: "ws", Language: "rust", FilePath: "sibling/a.rs"},
+		{ID: "repo/else.py::Outside", Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "outside", Language: "python", FilePath: "repo/else.py"},
+	}, []*graph.Edge{
+		{From: shared, To: target, Kind: graph.EdgeImports},
+		{From: shared, To: target, Kind: graph.EdgeMatches},
+		{From: shared, To: target, Kind: graph.EdgeCalls, Meta: map[string]any{"via": "spring.Bean"}},
+	}))
+	workspace := graph.NodeScope{WorkspaceID: "ws"}
+	narrow := graph.NodeScope{WorkspaceID: "ws", RepoAllow: map[string]bool{"repo": true}}
+	filter := graph.OutlineEdgeFilter{ExcludeKinds: []graph.EdgeKind{graph.EdgeMatches}, ExcludeVia: "spring.Bean"}
+	imports := []graph.FileImportCountRow{{FilePath: "repo/b.go", Count: 1}}
+
+	for _, tc := range []struct {
+		name         string
+		held         *sql.DB
+		background   bool
+		rawWorkspace bool
+		wantQueue    bool
+	}{
+		{name: "bound filtered aggregate progresses with interactive held", held: s.db, background: true},
+		{name: "bound aggregate cancels with background held", held: s.backgroundDB, background: true, wantQueue: true},
+		{name: "ordinary filtered aggregate progresses with background held", held: s.backgroundDB},
+		{name: "ordinary workspace aggregate progresses with background held", held: s.backgroundDB, rawWorkspace: true},
+		{name: "ordinary aggregate cancels with interactive held", held: s.db, wantQueue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			before := tc.held.Stats().WaitCount
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			if tc.background {
+				ctx = graph.WithBackgroundReadPool(ctx)
+			}
+			bound := graph.BindReadContext(selected, ctx).(*Store)
+			type result struct {
+				counts graph.OutlineCounts
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				var got result
+				if tc.rawWorkspace {
+					got.counts, got.err = bound.ScopedOutlineCounts(workspace)
+				} else {
+					got.counts, got.err = bound.ScopedOutlineCountsFiltered(narrow, filter)
+				}
+				done <- got
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				release()
+				for range done {
+				}
+			}()
+
+			if tc.held == s.backgroundDB {
+				rows, err := selected.GetNodeKindsByIDsContext(ctx, []string{shared, baseOnly})
+				require.NoError(t, err)
+				require.Equal(t, graph.KindFunction, rows[shared].Kind)
+				require.NotContains(t, rows, baseOnly)
+			}
+			waitForCondition(t, "warm outline aggregate result or physical pool queue", func() bool {
+				return len(done) != 0 || tc.held.Stats().WaitCount > before
+			})
+			queued := tc.held.Stats().WaitCount > before
+			require.Equal(t, tc.wantQueue, queued, "scope aggregate queued at the wrong physical pool")
+			if queued {
+				cancel()
+				got := <-done
+				require.ErrorIs(t, got.err, context.Canceled)
+				require.Zero(t, got.counts)
+			} else {
+				got := <-done
+				require.NoError(t, got.err)
+				want := graph.OutlineCounts{TotalNodes: 2, TotalEdges: 1, ByLanguage: map[string]int{"go": 2}, FileImports: imports}
+				if tc.rawWorkspace {
+					want.TotalNodes, want.TotalEdges = 3, 3
+					want.ByLanguage["rust"] = 1
+				}
+				require.Equal(t, want, got.counts)
+			}
+			require.Equal(t, tc.held.Stats().MaxOpenConnections, tc.held.Stats().InUse,
+				"outcome must be observed before any held connection is released")
+		})
 	}
 }
 

@@ -154,13 +154,24 @@ func TestCrossRepoTrackedNpmPackageBoundaries(t *testing.T) {
 type npmProbeCountingStore struct {
 	graph.Store
 	providerReads int
+	pointReads    int
 }
 
 func (g *npmProbeCountingStore) GetNode(id string) *graph.Node {
+	g.pointReads++
 	if len(id) >= 4 && id[:4] == "lib/" {
 		g.providerReads++
 	}
 	return g.Store.GetNode(id)
+}
+
+func (g *npmProbeCountingStore) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	for _, id := range ids {
+		if len(id) >= 4 && id[:4] == "lib/" {
+			g.providerReads++
+		}
+	}
+	return g.Store.GetNodesByIDs(ids)
 }
 
 func TestCrossRepoTrackedNpmPackageProbeMemo(t *testing.T) {
@@ -178,7 +189,9 @@ func TestCrossRepoTrackedNpmPackageProbeMemo(t *testing.T) {
 			})
 			for pass := 0; pass < 2; pass++ {
 				g.providerReads = 0
+				g.pointReads = 0
 				cr.ResolveAll()
+				assert.Zero(t, g.pointReads, "tracked npm import pass must warm via GetNodesByIDs with 0 point GetNode calls")
 				if declared {
 					assert.Equal(t, 2*len(jsTSImportExts), g.providerReads)
 				} else {
@@ -193,6 +206,7 @@ type npmHydrationCountingStore struct {
 	graph.Store
 	sites, maxSites int
 	reads           map[string]int
+	pointReads      int
 }
 
 func (g *npmHydrationCountingStore) GetEdgeCandidates(endpoints []graph.EdgeEndpoint, sites []graph.EdgeSite) graph.EdgeCandidateSet {
@@ -202,8 +216,16 @@ func (g *npmHydrationCountingStore) GetEdgeCandidates(endpoints []graph.EdgeEndp
 }
 
 func (g *npmHydrationCountingStore) GetNode(id string) *graph.Node {
+	g.pointReads++
 	g.reads[id]++
 	return g.Store.GetNode(id)
+}
+
+func (g *npmHydrationCountingStore) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	for _, id := range ids {
+		g.reads[id]++
+	}
+	return g.Store.GetNodesByIDs(ids)
 }
 
 func TestCrossRepoTrackedNpmPackageHydration(t *testing.T) {
@@ -239,6 +261,7 @@ func TestCrossRepoTrackedNpmPackageHydration(t *testing.T) {
 				})
 				stats := &CrossRepoStats{ByRepo: map[string]int{}}
 				require.NoError(t, cr.resolveTrackedNpmImports(context.Background(), graph.EdgesLightSeq(store, graph.EdgeImports), stats))
+				assert.Zero(t, g.pointReads, "tracked npm import pass must warm via GetNodesByIDs with 0 point GetNode calls")
 				if mode != "declared" {
 					assert.Zero(t, g.sites)
 					assert.Zero(t, lookups, "rejected imports must not trigger manifest lookup")

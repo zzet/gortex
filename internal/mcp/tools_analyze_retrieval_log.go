@@ -5,11 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/daemon"
 )
 
 // handleAnalyzeRetrievalLog mines the append-only retrieval query log
@@ -50,14 +51,24 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 	}
 
 	records, scanned, readErr := readQueryLogTail(path, limit)
+	records = s.retrievalLogVisible(ctx, records)
+	// The log is machine-wide: its location and line count are the
+	// operator's; an agent session sees only its own records' figures.
+	operator := IsOperatorRole(ctx)
+	if !operator {
+		scanned = len(records)
+	}
 	if readErr != nil && len(records) == 0 {
 		// No log yet is the common cold-start case, not an error.
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
-			"enabled":  true,
-			"log_path": path,
-			"total":    0,
-			"message":  "no query log records yet",
-		})
+		resp := map[string]any{
+			"enabled": true,
+			"total":   0,
+			"message": "no query log records yet",
+		}
+		if operator {
+			resp["log_path"] = path
+		}
+		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
 	// Per-tool aggregation.
@@ -189,6 +200,9 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 		"by_tool":                toolRows,
 		"zero_result_questions":  zeroRows,
 	}
+	if !operator {
+		delete(out, "log_path")
+	}
 	if includeRecent {
 		n := len(filtered)
 		start := n - 50
@@ -198,6 +212,35 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 		out["recent"] = filtered[start:]
 	}
 	return s.respondJSONOrTOON(ctx, req, out)
+}
+
+// retrievalLogVisible keeps the query-log records this caller may read. The
+// log is machine-wide, so an agent session sees only the records from its own
+// workspace (or, when it is bound to no single workspace, its own session's);
+// the operator channel sees every record.
+func (s *Server) retrievalLogVisible(ctx context.Context, records []queryLogRecord) []queryLogRecord {
+	if IsOperatorRole(ctx) {
+		return records
+	}
+	ws, in, bound := s.sessionSideStoreScope(ctx)
+	session := daemon.StatusSessionID(SessionIDFromContext(ctx))
+	keep := func(r queryLogRecord) bool {
+		switch {
+		case bound && ws != "":
+			return r.Workspace == ws
+		case bound && len(in) > 0:
+			return r.Workspace != "" && in[r.Workspace]
+		default:
+			return session != "" && r.Session == session
+		}
+	}
+	out := records[:0:0]
+	for _, r := range records {
+		if keep(r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // zeroQ tallies a distinct zero-result (tool, question) pair.
@@ -212,7 +255,7 @@ type zeroQ struct {
 // `limit` parsed records (in chronological order) plus the total number
 // of lines scanned. Malformed lines are skipped.
 func readQueryLogTail(path string, limit int) ([]queryLogRecord, int, error) {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return nil, 0, err
 	}

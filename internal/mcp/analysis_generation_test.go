@@ -152,3 +152,52 @@ func TestRunAnalysisPersistsUnderTheSelectedViewGeneration(t *testing.T) {
 	_, err = store.AnalysisNodeMetrics(header.GenerationID, []string{"pkg/overlay.go::OverlayAlpha"})
 	require.ErrorIs(t, err, graph.ErrAnalysisGenerationInactive)
 }
+
+type durableAnalysisReadBindingProbe struct {
+	*store_sqlite.Store
+	contexts []context.Context
+}
+
+func (r *durableAnalysisReadBindingProbe) BindReadContext(ctx context.Context) graph.Reader {
+	r.contexts = append(r.contexts, ctx)
+	return r.WithReadContext(ctx)
+}
+
+func TestPopulateAnalysisBindsColdSelectedProjectionToBackgroundPool(t *testing.T) {
+	store := seedAnalysisWiringStore(t)
+	server, selected := newAnalysisWiringServer(t, store)
+	probe := &durableAnalysisReadBindingProbe{Store: selected}
+	server.graph = probe
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cold := server.populateAnalysisContext(ctx, true, true)
+	require.False(t, cold.cacheHit)
+	require.Equal(t, 1, cold.attempts)
+	require.NoError(t, cold.cacheSaveErr)
+	header, found, err := selected.LoadActiveAnalysisHeader(analysisGenerationFormatVersion)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotZero(t, header.GenerationID)
+	_, baseFound, err := store.LoadActiveAnalysisHeader(analysisGenerationFormatVersion)
+	require.NoError(t, err)
+	require.False(t, baseFound, "the pass may only publish against its selected view")
+	metrics, err := selected.AnalysisNodeMetrics(header.GenerationID, []string{
+		"pkg/overlay.go::OverlayAlpha", "pkg/base.go::BaseAlpha",
+	})
+	require.NoError(t, err)
+	require.Len(t, metrics, 1)
+	require.Equal(t, "pkg/overlay.go::OverlayAlpha", metrics[0].NodeID)
+	require.Len(t, probe.contexts, 1)
+	coldContext := probe.contexts[0]
+	probe.contexts = nil
+
+	warm := server.populateAnalysisContext(ctx, true, true)
+	require.True(t, warm.cacheHit)
+	require.Empty(t, probe.contexts, "the header hit does not bind or scan a cold projection")
+
+	cancel()
+	require.ErrorIs(t, coldContext.Err(), context.Canceled)
+	require.True(t, graph.BackgroundReadPoolRequested(coldContext),
+		"the cold durable analysis must explicitly bind its selected projection to the background pool")
+}

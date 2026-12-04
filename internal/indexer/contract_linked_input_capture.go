@@ -31,6 +31,10 @@ func NewContractLinkedInputCapture(materializer *graphview.Materializer) Contrac
 			return nil, nil, err
 		}
 		defer view.Close()
+		if !view.ServesReadyRoute() {
+			return nil, nil, graphview.NewViewError(graphview.CodeViewBuilding,
+				fmt.Sprintf("checkout %q is not fully routed yet", actor.Checkout))
+		}
 		captures := make([]*graphview.SelectedContractInputs, 0, len(repos))
 		for _, name := range repos {
 			var input *graphview.SelectedContractInputs

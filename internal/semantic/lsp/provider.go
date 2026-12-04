@@ -829,6 +829,16 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 
+	// Build-server preflight: sourcekit-lsp would run the argv of a Build
+	// Server Protocol config in this workspace, so the pass is skipped (not
+	// failed) unless the operator opted in — reported the same way as the
+	// project-readiness skip above.
+	if reason, refused := p.localBuildServerRefusal(absRoot); refused {
+		result.DegradedReason = reason
+		result.DurationMs = time.Since(start).Milliseconds()
+		return result, nil
+	}
+
 	// Compile-database preflight: a server that needs a compilation database
 	// (clangd) but has none rebuilds a full fallback AST on every didOpen, so
 	// the hover / hierarchy sweep churns for little signal and a directly
@@ -871,6 +881,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// instead of being reopened, and every open is paired with a didClose
 	// (evicted under cap, or by closeAll here at pass end).
 	session := newDocSession(p)
+	session.root = absRoot
 	defer session.closeAll()
 
 	// Total symbols scoped to repo + language. langNodes now holds only the
@@ -1636,6 +1647,8 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// languages) that do not implement it.
 	callHierOK := p.Supports("textDocument/prepareCallHierarchy")
 	typeHierOK := p.Supports("textDocument/prepareTypeHierarchy")
+	nativeCppOverrides := sweepMode != sweepModeOff && typeHierOK && p.cppOverridesEnabled()
+	var cppOverrideBases map[string]struct{}
 
 	// flushFile lands one completed file's work into the graph: hover
 	// stamps plus call/type-hierarchy hops. EnrichNodeMeta mutates
@@ -1660,7 +1673,13 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			p.recordHierarchyCall(view, mutations, repoPrefix, absRoot, h.n, h.other, h.asOutgoing, h.fromRanges, result)
 		}
 		for _, h := range tHops {
-			p.linkTypeHierarchy(view, mutations, repoPrefix, absRoot, h.n, h.other, h.asSupertype, result)
+			base := p.linkTypeHierarchy(view, mutations, repoPrefix, absRoot, h.n, h.other, h.asSupertype, nativeCppOverrides, result)
+			if base != nil {
+				if cppOverrideBases == nil {
+					cppOverrideBases = make(map[string]struct{})
+				}
+				cppOverrideBases[base.ID] = struct{}{}
+			}
 		}
 		mutations.apply(g, stamped)
 	}
@@ -1931,6 +1950,14 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}(ft)
 	}
 	wg.Wait()
+	if nativeCppOverrides && !aborted.Load() && ctx.Err() == nil {
+		if skippedAlreadyStamped > 0 {
+			cppOverrideBases = p.nominateStoredCppOverrideBases(g, view, repoPrefix, langNodes, cppOverrideBases)
+		}
+		if len(cppOverrideBases) > 0 {
+			p.enrichCppOverrides(ctx, g, view, repoPrefix, absRoot, langNodes, cppOverrideBases, session, result, &usefulYield)
+		}
+	}
 
 	// Enrichment metrics (acceptance criterion 6): hover outcomes, the
 	// shared document session's open/reopen/eviction accounting, and the
@@ -2118,6 +2145,13 @@ func (p *Provider) dialOrSpawn(workspaceRoot string) (*Client, error) {
 	}
 	if p.command == "" {
 		return nil, fmt.Errorf("lsp: no command configured and no passive attach available")
+	}
+	// sourcekit-lsp runs the argv a Build Server Protocol config in the
+	// workspace names as soon as it initializes; refuse to start it beside
+	// one unless the operator opted in. Checked on every spawn, restarts
+	// included, so a config written after the daemon started is still caught.
+	if reason, refused := p.localBuildServerRefusal(workspaceRoot); refused {
+		return nil, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
 	}
 	args := p.args
 	// jdtls with no -data lets the launcher default its Eclipse workspace to
@@ -2829,6 +2863,9 @@ func uriToAbsPath(uri string) string {
 // starts clean.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
+	if reason, refused := p.documentBuildServerRefusal(repoRoot, absPath, nil); refused {
+		return fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	}
 	p.docMu.Lock()
 	if p.openDocs[absPath] {
 		p.docMu.Unlock()
@@ -3365,20 +3402,20 @@ func (p *Provider) reconnectWithBackoff(absRoot string) (*Client, error) {
 
 // findImplementations queries textDocument/implementation.
 func (p *Provider) findImplementations(repoRoot, relPath string, line, col int) ([]Location, error) {
-	absPath := filepath.Join(repoRoot, relPath)
-	params := ImplementationParams{
-		TextDocumentPositionParams: TextDocumentPositionParams{
-			TextDocument: TextDocumentIdentifier{URI: pathToURI(absPath)},
-			Position:     Position{Line: line, Character: col},
-		},
-	}
-
+	params := implementationParams(filepath.Join(repoRoot, relPath), Position{Line: line, Character: col})
 	p.reqStats.implementations.Add(1)
 	var locations []Location
 	if err := p.callCurrentClient("textDocument/implementation", params, &locations); err != nil {
 		return nil, err
 	}
 	return locations, nil
+}
+
+func implementationParams(absPath string, pos Position) ImplementationParams {
+	return ImplementationParams{TextDocumentPositionParams: TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: pathToURI(absPath)},
+		Position:     pos,
+	}}
 }
 
 // CodeActionsRequest carries the params for a single
@@ -3666,20 +3703,18 @@ func callSiteLines(ranges []Range) []int {
 // hop. When asSupertype=true, the hop is `cur → other` (cur extends
 // or implements other). When false, the hop is `other → cur`.
 //
-// Beyond the type-level edge, it also walks the methods of the child
-// type (the `from` side) and emits EdgeOverrides for every method
-// whose name matches a method on the parent — closing the
-// method-level half of the type hierarchy (Joern calls these
-// CONTAINS + OVERRIDES).
-func (p *Provider) linkTypeHierarchy(view *lspGraphView, mutations *lspMutationBatch, repoPrefix, absRoot string, cur *graph.Node, other TypeHierarchyItem, asSupertype bool, result *semantic.EnrichResult) {
+// For clangd C++ hops it returns an exact base class for the separate
+// compiler-backed method pass. When that pass is unavailable, existing
+// member ownership can still support an AST-inferred pair.
+func (p *Provider) linkTypeHierarchy(view *lspGraphView, mutations *lspMutationBatch, repoPrefix, absRoot string, cur *graph.Node, other TypeHierarchyItem, asSupertype, nativeCppOverrides bool, result *semantic.EnrichResult) *graph.Node {
 	otherPath := uriToPath(other.URI, absRoot)
 	if otherPath == "" {
-		return
+		return nil
 	}
 	otherNode := view.matchNodeAt(scopedPath(repoPrefix, otherPath),
 		p.hierarchyItemSite(absRoot, otherPath, other.Name, other.SelectionRange))
 	if otherNode == nil {
-		return
+		return nil
 	}
 	from, to := cur, otherNode
 	if !asSupertype {
@@ -3692,7 +3727,7 @@ func (p *Provider) linkTypeHierarchy(view *lspGraphView, mutations *lspMutationB
 		origin = graph.OriginLSPDispatch
 	}
 	if from.ID == to.ID {
-		return
+		return nil
 	}
 	existing := view.findMatchingEdge(from.ID, to.ID, kind)
 	if existing != nil {
@@ -3709,7 +3744,18 @@ func (p *Provider) linkTypeHierarchy(view *lspGraphView, mutations *lspMutationB
 		}
 	}
 
+	if p.spec != nil && p.spec.Name == "clangd" && from.Language == "cpp" && to.Language == "cpp" {
+		if from.Kind == graph.KindType && to.Kind == graph.KindType && from.RepoPrefix == repoPrefix && to.RepoPrefix == repoPrefix &&
+			otherNode.StartLine == other.SelectionRange.Start.Line+1 && otherNode.Name == hierarchyItemIdent(other.Name) {
+			if nativeCppOverrides {
+				return to
+			}
+			addOverrideEdgesBatch(view, mutations, from, to, "", graph.OriginASTInferred, result)
+		}
+		return nil
+	}
 	addOverrideEdgesBatch(view, mutations, from, to, p.Name(), graph.OriginLSPDispatch, result)
+	return nil
 }
 
 // addOverrideEdges emits EdgeOverrides from each method of child to
@@ -3764,6 +3810,7 @@ func addOverrideEdgesBatch(view *lspGraphView, mutations *lspMutationBatch, chil
 	if child == nil || parent == nil || child.ID == parent.ID {
 		return
 	}
+	inferred := provider == "" && origin == graph.OriginASTInferred
 	parentMethods := map[string]*graph.Node{}
 	for _, e := range view.inByID[parent.ID] {
 		if e.Kind != graph.EdgeMemberOf {
@@ -3773,10 +3820,29 @@ func addOverrideEdgesBatch(view *lspGraphView, mutations *lspMutationBatch, chil
 		if m == nil || m.Kind != graph.KindMethod {
 			continue
 		}
+		if inferred {
+			if !isCppOverrideMethod(m, parent.RepoPrefix) {
+				continue
+			}
+			if _, duplicate := parentMethods[m.Name]; duplicate {
+				parentMethods[m.Name] = nil
+				continue
+			}
+		}
 		parentMethods[m.Name] = m
 	}
 	if len(parentMethods) == 0 {
 		return
+	}
+	var childNames map[string]int
+	if inferred {
+		childNames = make(map[string]int)
+		for _, e := range view.inByID[child.ID] {
+			m := view.nodesByID[e.From]
+			if e.Kind == graph.EdgeMemberOf && isCppOverrideMethod(m, child.RepoPrefix) {
+				childNames[m.Name]++
+			}
+		}
 	}
 	for _, e := range view.inByID[child.ID] {
 		if e.Kind != graph.EdgeMemberOf {
@@ -3786,14 +3852,16 @@ func addOverrideEdgesBatch(view *lspGraphView, mutations *lspMutationBatch, chil
 		if m == nil || m.Kind != graph.KindMethod {
 			continue
 		}
-		pm, ok := parentMethods[m.Name]
-		if !ok || pm.ID == m.ID {
+		pm := parentMethods[m.Name]
+		if pm == nil || pm.ID == m.ID || inferred && (!isCppOverrideMethod(m, child.RepoPrefix) || childNames[m.Name] != 1) {
 			continue
 		}
 		existing := view.findMatchingEdge(m.ID, pm.ID, graph.EdgeOverrides)
 		if existing != nil {
 			if graph.OriginRank(existing.Origin) < graph.OriginRank(origin) {
-				semantic.ConfirmEdge(existing, provider)
+				if !inferred {
+					semantic.ConfirmEdge(existing, provider)
+				}
 				existing.Origin = origin
 				mutations.stagePersist(existing)
 				if result != nil {
@@ -3802,7 +3870,15 @@ func addOverrideEdgesBatch(view *lspGraphView, mutations *lspMutationBatch, chil
 			}
 			continue
 		}
-		edge := newLSPResolvedEdge(m.ID, pm.ID, graph.EdgeOverrides, m.FilePath, m.StartLine, provider, origin)
+		var edge *graph.Edge
+		if inferred {
+			edge = &graph.Edge{
+				From: m.ID, To: pm.ID, Kind: graph.EdgeOverrides, FilePath: m.FilePath, Line: m.StartLine,
+				Confidence: 1, ConfidenceLabel: "EXTRACTED", Origin: origin,
+			}
+		} else {
+			edge = newLSPResolvedEdge(m.ID, pm.ID, graph.EdgeOverrides, m.FilePath, m.StartLine, provider, origin)
+		}
 		if mutations.stageAdd(view, edge) && result != nil {
 			result.EdgesAdded++
 		}

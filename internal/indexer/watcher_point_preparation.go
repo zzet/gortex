@@ -21,11 +21,14 @@ import (
 // opaque callbacks, snapshots, deletes, manifests, custom transforms and unknown
 // admission stay immediately protected by the original raw Begin.
 type watcherPointPreparation struct {
-	watcher             *Watcher
-	path                string
-	kind                ChangeKind
-	generation          uint64
-	receiptChecked      bool
+	watcher        *Watcher
+	path           string
+	kind           ChangeKind
+	generation     uint64
+	receiptChecked bool
+	// retry marks a watcher retry of a failed point attempt; see
+	// patchGraphPointAttempt.
+	retry               bool
 	ctx                 context.Context
 	idx                 *Indexer
 	before              *pointDuplicateState
@@ -91,6 +94,10 @@ func (p *watcherPointPreparation) allowsExtraction(idx *Indexer, language string
 	return known && policy == p.policy && fmt.Sprintf("%T/%p", extractor, extractor) == p.policy.extractor
 }
 
+func (p *watcherPointPreparation) isRetry() bool {
+	return p != nil && p.retry
+}
+
 func (p *watcherPointPreparation) prepare(ctx context.Context) {
 	if p == nil || p.watcher == nil || p.kind != ChangeModified || p.receiptChecked || p.generation == 0 ||
 		PublicationStampsFrom(ctx) != nil || p.watcher.pointReindexRaw != nil || p.watcher.pointMutationPatch != nil ||
@@ -98,7 +105,8 @@ func (p *watcherPointPreparation) prepare(ctx context.Context) {
 		return
 	}
 	idx := p.watcher.currentMutationIndexer()
-	if idx == nil || dependencyManifestPath(filepath.ToSlash(p.path)) || idx.shouldExclude(p.path, idx.rootPath, false) {
+	if idx == nil || dependencyManifestPath(filepath.ToSlash(p.path)) || idx.shouldExclude(p.path, idx.rootPath, false) ||
+		pathEscapesRoot(p.path, idx.rootPath) {
 		return
 	}
 	before := idx.capturePointDuplicateState(ctx, p.path)

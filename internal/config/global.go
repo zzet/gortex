@@ -5,9 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/google/renameio"
@@ -21,6 +23,8 @@ import (
 var (
 	// globalConfigMu serialises in-memory repository-list mutations with Save,
 	// so concurrent tracker workers cannot race each other or YAML snapshots.
+	// Writers hold it across the durable write; readers never take it once a
+	// repository view is published (see repoView).
 	globalConfigMu sync.Mutex
 	// globalConfigWriteFile is a test seam around atomic replacement. Production
 	// always points at renameio.WriteFile.
@@ -48,6 +52,11 @@ type RepoEntry struct {
 	// Project is the matching override for the project slug. Same
 	// precedence rules as Workspace.
 	Project string `mapstructure:"project" yaml:"project,omitempty"`
+	// CrossWorkspaceDeps is the operator-owned list of opt-in dependencies from
+	// this repo's workspace into others. A repository's own .gortex.yaml cannot
+	// declare them: they widen what the repo's workspace may resolve against,
+	// so only this config may.
+	CrossWorkspaceDeps []CrossWorkspaceDep `mapstructure:"cross_workspace_deps" yaml:"cross_workspace_deps,omitempty"`
 	// AsWorktree is a transient track-time directive (the `--as-worktree`
 	// flag), never persisted: when set, a linked git worktree of an
 	// already-tracked repo is registered as an INDEPENDENT instance under
@@ -59,6 +68,13 @@ type RepoEntry struct {
 	// overrides the home / filesystem-root safety guard so a deliberately
 	// chosen root location is tracked anyway.
 	Force bool `mapstructure:"-" yaml:"-"`
+	// AllowBroadRoot is the persisted operator opt-in that lets this entry be
+	// a root the safety guard otherwise refuses — the filesystem root, a
+	// drive root, the home directory, or a non-repository ancestor of home.
+	// `gortex track --force` writes it, and warmup honours it, since Force
+	// itself is never persisted. Agent sessions can neither set it nor rely
+	// on it.
+	AllowBroadRoot bool `mapstructure:"allow_broad_root" yaml:"allow_broad_root,omitempty"`
 }
 
 // ProjectConfig defines a named project grouping repos.
@@ -90,6 +106,10 @@ type GlobalConfig struct {
 	// across repos instead of being duplicated in every `.gortex.yaml`.
 	Embedding EmbeddingConfig `mapstructure:"embedding" yaml:"embedding,omitempty"`
 
+	// MisplacedSemantic preserves user data when the tracked-repo roster is
+	// saved. Batch enrichment is configured in the daemon's .gortex.yaml.
+	MisplacedSemantic any `mapstructure:"-" yaml:"semantic,omitempty" json:"-"`
+
 	// Daemon carries policy for the long-running daemon process itself —
 	// settings that govern the shared background service rather than any
 	// single workspace. Lives in the user-level config for that reason.
@@ -99,6 +119,9 @@ type GlobalConfig struct {
 	// in the user config rather than a repo's .gortex.yaml: checked-in content
 	// must not be able to authorize extra in-process servers on the machine.
 	MCP GlobalMCPConfig `mapstructure:"mcp" yaml:"mcp,omitempty"`
+	// Review holds the user-level review settings that a repository's own
+	// config may not set: today only review.post.allow_public.
+	Review GlobalReviewConfig `mapstructure:"review" yaml:"review,omitempty"`
 
 	// Agents carries policy for the agent files Gortex generates.
 	Agents AgentsConfig `mapstructure:"agents" yaml:"agents,omitempty"`
@@ -107,6 +130,121 @@ type GlobalConfig struct {
 	configPath string `yaml:"-"`
 	// repoRevision invalidates ConfigManager's root lookup after list edits.
 	repoRevision uint64
+	// view is the published, immutable copy of Repos, Projects and
+	// ActiveProject. Every mutator republishes it under globalConfigMu, so
+	// readers on hot paths load it without waiting behind a durable write.
+	view atomic.Pointer[repoView]
+}
+
+// repoView is an immutable copy of the repository lists and the active
+// project. Nothing may modify a published view or the slices it holds;
+// accessors hand out fresh top-level slices and entry copies.
+type repoView struct {
+	revision      uint64
+	repos         []RepoEntry
+	projects      map[string]ProjectConfig
+	projectNames  []string // sorted
+	activeProject string
+}
+
+// allEntries lists top-level repos first, then each project's repos in
+// project-name order.
+func (v *repoView) allEntries() []RepoEntry {
+	n := len(v.repos)
+	for _, name := range v.projectNames {
+		n += len(v.projects[name].Repos)
+	}
+	entries := make([]RepoEntry, 0, n)
+	entries = append(entries, v.repos...)
+	for _, name := range v.projectNames {
+		entries = append(entries, v.projects[name].Repos...)
+	}
+	return entries
+}
+
+// find runs find over the top-level list, then each project's list in name
+// order, and returns a copy of the first match.
+func (v *repoView) find(find func([]RepoEntry) *RepoEntry) *RepoEntry {
+	entry := find(v.repos)
+	for i := 0; entry == nil && i < len(v.projectNames); i++ {
+		entry = find(v.projects[v.projectNames[i]].Repos)
+	}
+	if entry == nil {
+		return nil
+	}
+	found := *entry
+	return &found
+}
+
+func findRepoByPrefix(entries []RepoEntry, prefix string) *RepoEntry {
+	for i := range entries {
+		if ResolvePrefix(entries[i]) == prefix {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+// cloneRepoEntries deep-copies entries. Every copied slice is clipped to its
+// length, so an append on a copy can never write into storage another copy
+// (or a published view) still reads.
+func cloneRepoEntries(in []RepoEntry) []RepoEntry {
+	if in == nil {
+		return nil
+	}
+	out := make([]RepoEntry, len(in))
+	for i, entry := range in {
+		entry.Exclude = slices.Clip(slices.Clone(entry.Exclude))
+		if entry.CrossWorkspaceDeps != nil {
+			deps := make([]CrossWorkspaceDep, len(entry.CrossWorkspaceDeps))
+			for j, dep := range entry.CrossWorkspaceDeps {
+				dep.Modules = slices.Clip(slices.Clone(dep.Modules))
+				deps[j] = dep
+			}
+			entry.CrossWorkspaceDeps = deps
+		}
+		out[i] = entry
+	}
+	return out
+}
+
+// buildRepoViewLocked deep-copies the live lists. Callers hold globalConfigMu.
+func (gc *GlobalConfig) buildRepoViewLocked() *repoView {
+	v := &repoView{
+		revision:      gc.repoRevision,
+		repos:         cloneRepoEntries(gc.Repos),
+		activeProject: gc.ActiveProject,
+	}
+	if gc.Projects != nil {
+		v.projects = make(map[string]ProjectConfig, len(gc.Projects))
+		for name, project := range gc.Projects {
+			v.projects[name] = ProjectConfig{Repos: cloneRepoEntries(project.Repos)}
+			v.projectNames = append(v.projectNames, name)
+		}
+		sort.Strings(v.projectNames)
+		v.projectNames = slices.Clip(v.projectNames)
+	}
+	return v
+}
+
+// publishRepoViewLocked makes the live lists visible to lock-free readers.
+// Callers hold globalConfigMu and call it after every in-memory edit.
+func (gc *GlobalConfig) publishRepoViewLocked() {
+	gc.view.Store(gc.buildRepoViewLocked())
+}
+
+// repoView returns the published view without taking globalConfigMu. A config
+// assembled in memory that no mutator has published yet falls back to a
+// locked copy of its fields. Code that assigns Repos, Projects or
+// ActiveProject directly must call Save (or use a mutator) before lock-free
+// readers observe the change.
+func (gc *GlobalConfig) repoView() *repoView {
+	if v := gc.view.Load(); v != nil {
+		return v
+	}
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	return gc.buildRepoViewLocked()
 }
 
 // AgentsConfig is the `agents:` block in ~/.gortex/config.yaml.
@@ -155,6 +293,11 @@ type GlobalMCPConfig struct {
 	// when the shared daemon is unavailable. It is off by default so multiple
 	// MCP clients cannot silently build duplicate indexes.
 	AllowEmbedded bool `mapstructure:"allow_embedded" yaml:"allow_embedded,omitempty"`
+	// Tools is the operator's MCP tool policy (preset / mode / allow /
+	// deny). Load layers it under the platform .gortex.yaml: that file's
+	// fields win, deny entries from both are kept, and setting it pins the
+	// policy the same way an operator .gortex.yaml does.
+	Tools MCPToolsConfig `mapstructure:"tools" yaml:"tools,omitempty"`
 }
 
 // MergeLLMInto layers a repo-local llm.Config over the global user
@@ -214,13 +357,24 @@ func (gc *GlobalConfig) MergeEmbeddingInto(local EmbeddingConfig) EmbeddingConfi
 	return local
 }
 
+// GlobalReviewConfig is the review block of ~/.gortex/config.yaml.
+type GlobalReviewConfig struct {
+	Post GlobalReviewPostConfig `mapstructure:"post" yaml:"post,omitempty"`
+}
+
+// GlobalReviewPostConfig carries review.post.allow_public: posting review
+// comments to public / fork pull requests.
+type GlobalReviewPostConfig struct {
+	AllowPublic bool `mapstructure:"allow_public" yaml:"allow_public,omitempty"`
+}
+
 // knownGlobalTopLevelKeys is the set of top-level keys LoadGlobal understands.
 // Anything else in ~/.gortex/config.yaml is silently dropped by yaml.Unmarshal,
 // so UnknownGlobalKeys surfaces it for a startup warning.
 var knownGlobalTopLevelKeys = map[string]bool{
 	"projects": true, "repos": true, "active_project": true,
 	"exclude": true, "llm": true, "embedding": true, "mcp": true,
-	"daemon": true,
+	"daemon": true, "review": true, "semantic": true,
 }
 
 // UnknownGlobalKeys returns the top-level keys present in the global config file
@@ -250,13 +404,21 @@ func UnknownWorkspaceKeys(path string) []string {
 	if err != nil {
 		return nil
 	}
-	return unknownWorkspaceKeys(data)
+	unknown, _ := workspaceConfigKeys(data)
+	return unknown
 }
 
-func unknownWorkspaceKeys(data []byte) []string {
+func workspaceConfigKeys(data []byte) (unknown, semanticBatch []string) {
 	var raw map[string]any
 	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil
+		return nil, nil
+	}
+	if semantic, ok := raw["semantic"].(map[string]any); ok {
+		for _, key := range []string{"eager_lsp", "enabled", "providers"} {
+			if _, present := semantic[key]; present {
+				semanticBatch = append(semanticBatch, "semantic."+key)
+			}
+		}
 	}
 	md := &mapstructure.Metadata{}
 	dec, derr := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
@@ -265,7 +427,7 @@ func unknownWorkspaceKeys(data []byte) []string {
 		TagName:  "mapstructure",
 	})
 	if derr != nil {
-		return nil
+		return nil, semanticBatch
 	}
 	if err := dec.Decode(raw); err != nil && len(md.Unused) == 0 {
 		// The decode failed (e.g. a type error such as
@@ -273,13 +435,13 @@ func unknownWorkspaceKeys(data []byte) []string {
 		// accounting produced anything — yield no keys and let the
 		// malformed-config warning report the file instead of guessing
 		// at a partial key list.
-		return nil
+		return nil, semanticBatch
 	}
 	if len(md.Unused) == 0 {
-		return nil
+		return nil, semanticBatch
 	}
 	sort.Strings(md.Unused)
-	return md.Unused
+	return md.Unused, semanticBatch
 }
 
 // unknownTopLevelKeysIn reads the YAML file at path and returns its
@@ -355,6 +517,9 @@ func LoadGlobal(configPath ...string) (*GlobalConfig, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			// Absent GlobalConfig is not an error — return empty struct.
+			globalConfigMu.Lock()
+			gc.publishRepoViewLocked()
+			globalConfigMu.Unlock()
 			return gc, nil
 		}
 		return nil, fmt.Errorf("reading global config: %w", err)
@@ -368,6 +533,9 @@ func LoadGlobal(configPath ...string) (*GlobalConfig, error) {
 		return nil, err
 	}
 	gc.configPath = path
+	globalConfigMu.Lock()
+	gc.publishRepoViewLocked()
+	globalConfigMu.Unlock()
 	return gc, nil
 }
 
@@ -390,6 +558,9 @@ func (gc *GlobalConfig) Save() error {
 	globalConfigMu.Lock()
 	defer globalConfigMu.Unlock()
 	gc.repoRevision++
+	// Fields may have been assigned directly; the in-memory state is what
+	// readers see whether or not the write below succeeds.
+	gc.publishRepoViewLocked()
 	return saveGlobalConfigLocked(gc)
 }
 
@@ -459,17 +630,66 @@ func ResolvePrefix(entry RepoEntry) string {
 	return filepath.Base(entry.Path)
 }
 
-// ReposSnapshot returns a copy of the top-level tracked-repo list taken
-// under the same mutex that serialises AddRepo / RemoveRepo / Save, for
-// readers that may run concurrently with repository removal (UntrackRepo
-// edits the live slice in place).
+// AllRepoEntries snapshots every configured entry: top-level repos first, then
+// each project's repos in project-name order. It is the same set the root
+// lookup resolves operator overrides from.
+//
+// It reads the published view without locking, so it never waits behind a
+// durable config write. Entries share their Exclude and CrossWorkspaceDeps
+// slices with the view; callers must not modify those in place.
+func (gc *GlobalConfig) AllRepoEntries() []RepoEntry {
+	if gc == nil {
+		return nil
+	}
+	return gc.repoView().allEntries()
+}
+
+// ReposSnapshot returns a copy of the top-level tracked-repo list for readers
+// that may run concurrently with repository removal. It reads the published
+// view without locking, so it never waits behind a durable config write.
+// Entries share their Exclude and CrossWorkspaceDeps slices with the view;
+// callers must not modify those in place.
 func (gc *GlobalConfig) ReposSnapshot() []RepoEntry {
 	if gc == nil {
 		return nil
 	}
+	return append([]RepoEntry(nil), gc.repoView().repos...)
+}
+
+// ReplaceRepos replaces the top-level repository list in memory with a deep
+// copy of repos and publishes it; the caller keeps ownership of its slice.
+// Persisting it is the caller's Save.
+func (gc *GlobalConfig) ReplaceRepos(repos []RepoEntry) {
 	globalConfigMu.Lock()
 	defer globalConfigMu.Unlock()
-	return append([]RepoEntry(nil), gc.Repos...)
+	gc.Repos = cloneRepoEntries(repos)
+	gc.repoRevision++
+	gc.publishRepoViewLocked()
+}
+
+// ProjectNames returns the configured project names in sorted order.
+func (gc *GlobalConfig) ProjectNames() []string {
+	if gc == nil {
+		return nil
+	}
+	return append([]string(nil), gc.repoView().projectNames...)
+}
+
+// ActiveProjectName returns the persisted active project without locking.
+func (gc *GlobalConfig) ActiveProjectName() string {
+	if gc == nil {
+		return ""
+	}
+	return gc.repoView().activeProject
+}
+
+// SetActiveProject records the active project in memory and publishes it.
+// Persisting it is the caller's Save.
+func (gc *GlobalConfig) SetActiveProject(name string) {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	gc.ActiveProject = name
+	gc.publishRepoViewLocked()
 }
 
 // ConfiguredRepoRoots snapshots every configured repository root, including
@@ -479,9 +699,7 @@ func (gc *GlobalConfig) ConfiguredRepoRoots() []string {
 	if gc == nil {
 		return nil
 	}
-	globalConfigMu.Lock()
-	entries := gc.repoEntriesLocked()
-	globalConfigMu.Unlock()
+	entries := gc.repoView().allEntries()
 	seen := make(map[string]bool, len(entries))
 	var roots []string
 	for _, entry := range entries {
@@ -496,32 +714,33 @@ func (gc *GlobalConfig) ConfiguredRepoRoots() []string {
 }
 
 // FindRepoByPrefix searches top-level Repos and all Projects for an entry
-// whose ResolvePrefix matches. Returns nil when no entry matches.
+// whose ResolvePrefix matches. Returns nil when no entry matches. The result
+// is a copy read from the published view; edit an entry with
+// UpdateRepoByPrefix.
 func (gc *GlobalConfig) FindRepoByPrefix(prefix string) *RepoEntry {
 	if gc == nil {
 		return nil
 	}
-	for i := range gc.Repos {
-		if ResolvePrefix(gc.Repos[i]) == prefix {
-			return &gc.Repos[i]
-		}
-	}
-	for _, proj := range gc.Projects {
-		for i := range proj.Repos {
-			if ResolvePrefix(proj.Repos[i]) == prefix {
-				return &proj.Repos[i]
-			}
-		}
-	}
-	return nil
+	return gc.repoView().find(func(entries []RepoEntry) *RepoEntry {
+		return findRepoByPrefix(entries, prefix)
+	})
 }
 
 // FindRepoByPath searches top-level Repos and all Projects for the given root.
 // Callers that know the loaded root must not take settings from a prefix collision.
+// The result is a copy read from the published view; edit an entry with
+// UpdateRepoByPath.
 func (gc *GlobalConfig) FindRepoByPath(root string) *RepoEntry {
 	if gc == nil || root == "" {
 		return nil
 	}
+	return gc.repoView().find(func(entries []RepoEntry) *RepoEntry {
+		return findRepoByPath(entries, root)
+	})
+}
+
+// findRepoByPath returns a pointer into entries for the entry naming root.
+func findRepoByPath(entries []RepoEntry, root string) *RepoEntry {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil
@@ -537,19 +756,58 @@ func (gc *GlobalConfig) FindRepoByPath(root string) *RepoEntry {
 		}
 		return pathkey.SamePathIdentity(pathkey.CanonicalPath(path), canonical)
 	}
-	for i := range gc.Repos {
-		if matches(gc.Repos[i].Path) {
-			return &gc.Repos[i]
-		}
-	}
-	for _, proj := range gc.Projects {
-		for i := range proj.Repos {
-			if matches(proj.Repos[i].Path) {
-				return &proj.Repos[i]
-			}
+	for i := range entries {
+		if matches(entries[i].Path) {
+			return &entries[i]
 		}
 	}
 	return nil
+}
+
+// UpdateRepoByPath applies edit to the configured entry naming root, whether
+// top-level or in a project, and publishes the change. It reports whether an
+// entry matched. Persisting it is the caller's Save.
+func (gc *GlobalConfig) UpdateRepoByPath(root string, edit func(*RepoEntry)) bool {
+	if gc == nil || root == "" {
+		return false
+	}
+	return gc.updateRepo(func(entries []RepoEntry) *RepoEntry {
+		return findRepoByPath(entries, root)
+	}, edit)
+}
+
+// UpdateRepoByPrefix applies edit to the first configured entry whose
+// ResolvePrefix matches, and publishes the change. It reports whether an
+// entry matched. Persisting it is the caller's Save.
+func (gc *GlobalConfig) UpdateRepoByPrefix(prefix string, edit func(*RepoEntry)) bool {
+	if gc == nil {
+		return false
+	}
+	return gc.updateRepo(func(entries []RepoEntry) *RepoEntry {
+		return findRepoByPrefix(entries, prefix)
+	}, edit)
+}
+
+// updateRepo searches the live top-level list, then each project in name
+// order, and edits the first match in place under globalConfigMu.
+func (gc *GlobalConfig) updateRepo(find func([]RepoEntry) *RepoEntry, edit func(*RepoEntry)) bool {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	entry := find(gc.Repos)
+	if entry == nil {
+		for _, name := range sortedProjectNames(gc) {
+			if entry = find(gc.Projects[name].Repos); entry != nil {
+				break
+			}
+		}
+	}
+	if entry == nil {
+		return false
+	}
+	edit(entry)
+	gc.repoRevision++
+	gc.publishRepoViewLocked()
+	return true
 }
 
 // RepoPathLookup reads repository overrides from a fixed configuration snapshot.
@@ -561,21 +819,11 @@ func (gc *GlobalConfig) SnapshotRepoPaths() RepoPathLookup {
 }
 
 func (gc *GlobalConfig) snapshotRepoPaths(canonicalize func(string) string) RepoPathLookup {
-	globalConfigMu.Lock()
-	entries := gc.repoEntriesLocked()
-	globalConfigMu.Unlock()
+	var entries []RepoEntry
+	if gc != nil {
+		entries = gc.repoView().allEntries()
+	}
 	return gc.repoPathLookup(entries, canonicalize)
-}
-
-func (gc *GlobalConfig) repoEntriesLocked() []RepoEntry {
-	if gc == nil {
-		return nil
-	}
-	entries := append([]RepoEntry(nil), gc.Repos...)
-	for _, project := range gc.Projects {
-		entries = append(entries, project.Repos...)
-	}
-	return entries
 }
 
 // RepoPathSnapshot shares canonical roots and entry lookups for one config revision.
@@ -648,13 +896,8 @@ func (gc *GlobalConfig) repoPathSnapshot(entries []RepoEntry, canonicalize func(
 				return &candidates[i].entry
 			}
 		}
-		globalConfigMu.Lock()
-		defer globalConfigMu.Unlock()
-		if entry := gc.FindRepoByPath(root); entry != nil {
-			copy := *entry
-			return &copy
-		}
-		return nil
+		// FindRepoByPath reads the current published view and returns a copy.
+		return gc.FindRepoByPath(root)
 	}
 	return snapshot
 }
@@ -740,15 +983,23 @@ func (gc *GlobalConfig) AddRepo(entry RepoEntry) error {
 	// directory on a case-insensitive filesystem is recognised as the
 	// same repo. The existing entry's stored Path spelling is preserved
 	// as the identity anchor — we never append a second entry for it.
-	for _, existing := range gc.Repos {
+	for i, existing := range gc.Repos {
 		existingAbs := normalizePath(existing.Path)
 		if pathkey.SamePathIdentity(existingAbs, absPath) {
-			return nil // already tracked, skip
+			// Already tracked. A forced re-track still records its broad-root
+			// opt-in on the existing entry, or the next warmup refuses it.
+			if entry.AllowBroadRoot && !existing.AllowBroadRoot {
+				gc.Repos[i].AllowBroadRoot = true
+				gc.repoRevision++
+				gc.publishRepoViewLocked()
+			}
+			return nil
 		}
 	}
 
 	gc.Repos = append(gc.Repos, entry)
 	gc.repoRevision++
+	gc.publishRepoViewLocked()
 	return nil
 }
 
@@ -789,6 +1040,7 @@ func (gc *GlobalConfig) RemoveRepoIfPresent(path string) (bool, error) {
 		if matched {
 			gc.Repos = append(gc.Repos[:i], gc.Repos[i+1:]...)
 			gc.repoRevision++
+			gc.publishRepoViewLocked()
 			return true, nil
 		}
 	}
@@ -835,21 +1087,21 @@ func (gc *GlobalConfig) RemoveRepoAndSaveIfPresent(path string) (bool, error) {
 		return kept, removed
 	}
 
-	// Build a fully detached candidate: project values contain slices, and a
-	// shallow map copy would let a failed write mutate the live intent anyway.
-	candidate := *gc
-	candidate.Repos, _ = removeMatches(gc.Repos)
+	// Build fully detached candidate lists: project values contain slices, and
+	// a shallow map copy would let a failed write mutate the live intent anyway.
+	candidateRepos, _ := removeMatches(gc.Repos)
+	var candidateProjects map[string]ProjectConfig
 	if gc.Projects != nil {
-		candidate.Projects = make(map[string]ProjectConfig, len(gc.Projects))
+		candidateProjects = make(map[string]ProjectConfig, len(gc.Projects))
 		for name, project := range gc.Projects {
 			project.Repos, _ = removeMatches(project.Repos)
-			candidate.Projects[name] = project
+			candidateProjects[name] = project
 		}
 	}
-	removed := len(candidate.Repos) != len(gc.Repos)
+	removed := len(candidateRepos) != len(gc.Repos)
 	if !removed {
 		for name, project := range gc.Projects {
-			if len(candidate.Projects[name].Repos) != len(project.Repos) {
+			if len(candidateProjects[name].Repos) != len(project.Repos) {
 				removed = true
 				break
 			}
@@ -858,12 +1110,16 @@ func (gc *GlobalConfig) RemoveRepoAndSaveIfPresent(path string) (bool, error) {
 	if !removed {
 		return false, nil
 	}
-	if err := saveGlobalConfigLocked(&candidate); err != nil {
+	// The live fields are read only under globalConfigMu, which is held here;
+	// lock-free readers keep the published view until the write succeeds.
+	liveRepos, liveProjects := gc.Repos, gc.Projects
+	gc.Repos, gc.Projects = candidateRepos, candidateProjects
+	if err := saveGlobalConfigLocked(gc); err != nil {
+		gc.Repos, gc.Projects = liveRepos, liveProjects
 		return false, err
 	}
-	gc.Repos = candidate.Repos
-	gc.Projects = candidate.Projects
 	gc.repoRevision++
+	gc.publishRepoViewLocked()
 	return true, nil
 }
 
@@ -881,6 +1137,8 @@ func (gc *GlobalConfig) RemoveRepoAndSaveIfPresent(path string) (bool, error) {
 // and persist the cleaned list. A surviving entry's stored Path is never
 // rewritten — its spelling is identity-bearing.
 func (gc *GlobalConfig) DedupeRepos() (removed []RepoEntry) {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
 	if len(gc.Repos) < 2 {
 		return nil
 	}
@@ -904,6 +1162,8 @@ func (gc *GlobalConfig) DedupeRepos() (removed []RepoEntry) {
 		return nil
 	}
 	gc.Repos = kept
+	gc.repoRevision++
+	gc.publishRepoViewLocked()
 	return removed
 }
 
@@ -924,17 +1184,18 @@ func (gc *GlobalConfig) DedupeRepos() (removed []RepoEntry) {
 // Returns the "project not found" error only when both strategies yield
 // zero entries.
 func (gc *GlobalConfig) ResolveRepos(projectName string) ([]RepoEntry, error) {
+	v := gc.repoView()
 	if projectName == "" {
-		return gc.Repos, nil
+		return append([]RepoEntry(nil), v.repos...), nil
 	}
 
-	if proj, ok := gc.Projects[projectName]; ok {
-		return proj.Repos, nil
+	if proj, ok := v.projects[projectName]; ok {
+		return append([]RepoEntry(nil), proj.Repos...), nil
 	}
 
 	// Fall back to per-repo Project annotations on the flat repos list.
 	var tagged []RepoEntry
-	for _, entry := range gc.Repos {
+	for _, entry := range v.repos {
 		if entry.Project == projectName {
 			tagged = append(tagged, entry)
 		}
@@ -943,10 +1204,7 @@ func (gc *GlobalConfig) ResolveRepos(projectName string) ([]RepoEntry, error) {
 		return tagged, nil
 	}
 
-	available := make([]string, 0, len(gc.Projects))
-	for name := range gc.Projects {
-		available = append(available, name)
-	}
+	available := v.projectNames
 	return nil, fmt.Errorf("project not found: %q (available: %s)",
 		projectName, strings.Join(available, ", "))
 }

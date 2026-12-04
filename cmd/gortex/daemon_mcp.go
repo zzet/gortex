@@ -130,6 +130,12 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 	// so the default tool surface must not hinge on whether its initialize
 	// carried a clientInfo.name.
 	ctx = gortexmcp.WithClientConnection(ctx)
+	switch sess.Role {
+	case daemon.RoleOperator:
+		ctx = gortexmcp.WithOperatorRole(ctx)
+	case daemon.RoleHook:
+		ctx = gortexmcp.WithHookRole(ctx)
+	}
 	reachable, admissionErr := d.cwdReachableChecked(ctx, cwd)
 	// A configured repository the registry does not hold yet is neither
 	// tracked nor untracked: it is loading, or its load ended without
@@ -202,6 +208,10 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 		if proxied, ok := d.tryProxyToolCall(ctx, sess, frame); ok {
 			return proxied, nil
 		}
+	}
+
+	if refused := d.bulkQueryRefusal(ctx, sess, frame); refused != nil {
+		return refused, nil
 	}
 
 	// Promote-on-demand: a tools/call naming a deferred tool (one held out of

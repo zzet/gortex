@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 
@@ -123,7 +122,7 @@ func (s *Server) dynamicBoundariesForSymbol(ctx context.Context, r graph.Reader,
 	}
 	text, ok := s.overlayContentFor(ctx, absPath)
 	if !ok {
-		raw, err := os.ReadFile(absPath) //nolint:gosec // path resolved from the indexed graph
+		raw, err := s.readFileWithinRepo(ctx, absPath)
 		if err != nil {
 			return nil
 		}

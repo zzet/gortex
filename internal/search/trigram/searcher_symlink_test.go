@@ -1,9 +1,11 @@
 package trigram
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -79,3 +81,62 @@ func TestSearcherFollowsInRepoSymlink(t *testing.T) {
 		t.Fatalf("an in-root symlink must stay searchable; got %+v", got)
 	}
 }
+
+// TestSearcherRefusesDirectorySwappedOutOfRootAfterBuild covers a corpus that
+// outlives its walk: the index was built from a regular directory, which was
+// later replaced by a link to a directory outside the root holding a
+// same-named file. Neither the warm scans nor the cold bounded scans may read
+// through it.
+func TestSearcherRefusesDirectorySwappedOutOfRootAfterBuild(t *testing.T) {
+	const marker = "TRIGRAM_SWAPPED_DIR_CANARY"
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "x.go"), []byte("needle "+marker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	pkg := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "x.go"), []byte("needle inside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := Build(root, []string{"pkg/x.go"})
+	if err := os.RemoveAll(pkg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, pkg); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+
+	ctx := context.Background()
+	paths := []string{"pkg/x.go"}
+	for name, got := range map[string][]Match{
+		"Grep":                    s.Grep("needle", 0),
+		"GrepRegexp":              s.GrepRegexp(regexp.MustCompile("needle"), nil, "", 0),
+		"GrepRegexp_full_scan":    s.GrepRegexp(regexp.MustCompile("."), nil, "", 0),
+		"GrepPathsBounded":        boundedMatches(GrepPathsBounded(ctx, root, paths, "needle", 0, 0)),
+		"GrepLiteralPathsBounded": boundedMatches(GrepLiteralPathsBounded(ctx, root, paths, "needle", 0, 0, nil)),
+		"GrepRegexpPathsBounded":  boundedMatches(GrepRegexpPathsBounded(ctx, root, paths, regexp.MustCompile("needle"), "", 0, 0)),
+	} {
+		for _, m := range got {
+			if strings.Contains(m.Text, marker) {
+				t.Fatalf("%s read through a directory swapped out of the root: %+v", name, m)
+			}
+		}
+	}
+	// A refused file is skipped, not an unreadable one: the bounded scans
+	// must not report every search incomplete because of one swapped link.
+	if _, stats := GrepPathsBounded(ctx, root, paths, "needle", 0, 0); stats.Incomplete {
+		t.Fatalf("GrepPathsBounded reported a refused file as an incomplete search: %+v", stats)
+	}
+	if _, stats := GrepLiteralPathsBounded(ctx, root, paths, "needle", 0, 0, nil); stats.Incomplete {
+		t.Fatalf("GrepLiteralPathsBounded reported a refused file as an incomplete search: %+v", stats)
+	}
+	s.Update("pkg/x.go")
+	if got := s.Grep("needle", 0); len(got) != 0 {
+		t.Fatalf("Update re-indexed a file reached through an outward directory link: %+v", got)
+	}
+}
+
+func boundedMatches(m []Match, _ BoundedSearchStats) []Match { return m }

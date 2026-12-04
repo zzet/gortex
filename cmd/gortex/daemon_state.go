@@ -495,9 +495,10 @@ func healDuplicateRepos(gc *config.GlobalConfig, logger *zap.Logger) int {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	survivors := gc.ReposSnapshot()
 	for _, r := range removed {
 		kept := r.Path
-		for _, k := range gc.Repos {
+		for _, k := range survivors {
 			if pathkey.SamePathIdentity(k.Path, r.Path) {
 				kept = k.Path
 				break
@@ -591,6 +592,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		return nil, timings
 	}
 
+	// One-time: keep repos that already share a repo-local workspace/project
+	// name, or declare cross_workspace_deps in their own config, working by
+	// pinning those as operator assignments. Runs before anything is tracked.
+	config.PinSharedRepoLocalSlugs(state.configManager.Global(), config.SlugPinningMarkerPath(state.configManager.Global()), daemon.HostsRemoteWorkspace, logger)
+
 	// Heal any duplicate tracked-repo entries that name the same directory
 	// under a different path spelling (case, or Unicode normalisation)
 	// BEFORE the warmup loop registers them. Two spellings of one directory
@@ -600,7 +606,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	removedDuplicates := healDuplicateRepos(state.configManager.Global(), logger)
 	finishHeal(zap.Int("removed", removedDuplicates))
 
-	configuredRepos := state.configManager.Global().Repos
+	configuredRepos := state.configManager.Global().ReposSnapshot()
 	// Every configured entry reads as loading, including one that prefix
 	// resolution below skips; the settle loop after the job loop ends that one
 	// as failed with the prefix's owner. Re-announced after the duplicate heal
@@ -631,15 +637,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			orphanSupported = true
 			finishScan := startWarmupStep(logger, "orphan_prefix_scan", zap.Int("repos", len(repos)))
 			// A rejected collision still names a configured prefix, not an orphan.
-			knownRepos := append([]config.RepoEntry(nil), state.configManager.Global().Repos...)
-			knownRepos = append(knownRepos, repos...)
-			known := make([]string, 0, len(knownRepos))
-			for _, entry := range knownRepos {
-				p := strings.TrimPrefix(indexer.EffectiveRepoPrefix(state.configManager, entry), "/")
-				if p != "" {
-					known = append(known, p)
-				}
-			}
+			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().ReposSnapshot(), repos)
 			orphans := orphaner.OrphanRepoPrefixes(known)
 			orphanCount = len(orphans)
 			finishScan(zap.Int("orphans", orphanCount))
@@ -1810,4 +1808,34 @@ func warmupResolveScope(changed map[string]struct{}, totalRepos int, anyChanged,
 	default:
 		return changed
 	}
+}
+
+// warmupKnownPrefixes is the prefix set startup orphan maintenance keeps: every
+// configured entry's prefix (a rejected collision still names a configured
+// prefix, not an orphan) and every entry warmup is about to load.
+//
+// A configured bare repository root keeps its prefix whatever happened to its
+// mapping: when it mapped, the HEAD worktree loads under that same prefix;
+// when it could not be mapped this time (several worktrees and none on HEAD's
+// branch, a failed `git worktree list`), the existing corpus is kept for the
+// next pass. Only a bare entry whose HEAD worktree is configured on its own
+// gives the prefix up (KeepConfiguredPrefix): that corpus is what an older
+// release indexed at the bare root, and the checkout is served elsewhere.
+func warmupKnownPrefixes(cm *config.ConfigManager, mi *indexer.MultiIndexer, configured, repos []config.RepoEntry) []string {
+	known := make([]string, 0, len(configured)+len(repos))
+	add := func(entry config.RepoEntry) {
+		if p := strings.TrimPrefix(indexer.EffectiveRepoPrefix(cm, entry), "/"); p != "" {
+			known = append(known, p)
+		}
+	}
+	for _, entry := range configured {
+		if mi != nil && !mi.KeepConfiguredPrefix(entry) {
+			continue
+		}
+		add(entry)
+	}
+	for _, entry := range repos {
+		add(entry)
+	}
+	return known
 }

@@ -138,6 +138,14 @@ func editProbeBodyCorrect(oracle string, body map[string]any, c Corpus, step edi
 		if !ok {
 			return false
 		}
+		fromName, toName := name, callee
+		toonSignature := c.EditKind == "change_signature" && c.EditOutput == "toon"
+		if toonSignature && oracle == "callers" {
+			// The TOON callers request targets the edited declaration, so the
+			// following caller supplies the incoming edge and line-gap witness.
+			fromName = step.FollowingSymbol[strings.LastIndex(step.FollowingSymbol, "::")+2:]
+			toName = name
+		}
 		found := false
 		for _, raw := range edges {
 			row, ok := raw.(map[string]any)
@@ -146,23 +154,23 @@ func editProbeBodyCorrect(oracle string, body map[string]any, c Corpus, step edi
 			}
 			from, _ := row["from"].(string)
 			to, _ := row["to"].(string)
-			if row["kind"] == "calls" && editProbeSourceID(from, c.File, name) {
+			if row["kind"] == "calls" && editProbeSourceID(from, c.File, fromName) {
 				if c.EditKind == "modify_caller_body" && editProbeSourceID(to, c.File, "Alternate") {
 					return false
 				}
-				if editProbeSourceID(to, c.File, callee) {
+				if editProbeSourceID(to, c.File, toName) {
 					found = true
 				}
 			}
 		}
 		if c.EditKind == "change_signature" {
-			if c.EditOutput == "toon" {
+			if toonSignature {
 				operation := map[string]string{"callers": "relations.callers", "call_chain": "trace.call_chain"}[oracle]
 				proof, ok := body[editProbeTOONWireKey].(editProbeTOONWire)
 				rows, rowsOK := body["nodes"].([]any)
 				_, nodesComplete := editProbeCompleteCount(body, "nodes", "total_nodes")
 				_, edgesComplete := editProbeCompleteCount(body, "edges", "total_edges")
-				return found && ok && proof.operation == operation && rowsOK && nodesComplete && edgesComplete && editProbeBodyGap(rows, c, step)
+				return found && ok && proof.operation == operation && body["truncated"] == false && rowsOK && nodesComplete && edgesComplete && editProbeBodyGap(rows, c, step)
 			}
 			return found && editProbeBodySpan(body, c, step)
 		}

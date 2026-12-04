@@ -1,7 +1,6 @@
 package gitstate
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +8,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/zzet/gortex/internal/platform"
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // ErrRefNotAvailableLocally reports that a selector is well formed but the
@@ -310,24 +309,12 @@ func localGitExitCode(err error) int {
 }
 
 // runLocalGit runs one plumbing command in dir and returns its stdout.
-//
-// It does not go through internal/gitcmd: that helper owns the global git
-// concurrency limiter but offers no way to set the child's environment, and
-// every child here must carry localGitEnv. Resolution is three commands per
-// selection rather than a per-file fan-out, so it is not what the limiter
-// exists to bound.
 func runLocalGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = localGitEnv()
-	platform.ConfigureBackgroundCommand(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	out, err := gitcmd.RunEnv(ctx, dir, localGitEnv(), args...)
+	if err != nil && ctx != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return stdout.Bytes(), fmt.Errorf("git %s: %w", args[0], ctxErr)
+			return out, fmt.Errorf("git %s: %w", args[0], ctxErr)
 		}
-		return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", args[0], err, bytes.TrimSpace(stderr.Bytes()))
 	}
-	return stdout.Bytes(), nil
+	return out, err
 }

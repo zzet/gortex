@@ -94,3 +94,32 @@ func (g *Graph) BackfillWorkspaceSlugsWithImpact(slugs []WorkspaceSlug) Workspac
 
 var _ WorkspaceSlugBackfiller = (*Graph)(nil)
 var _ WorkspaceSlugImpactBackfiller = (*Graph)(nil)
+
+// RepoSlugMismatchChecker reports whether a repository carries stored nodes
+// stamped with a workspace or project name other than the one it is granted.
+// Empty stamps are legacy and left to the backfill; builtin stubs are ignored.
+type RepoSlugMismatchChecker interface {
+	RepoSlugMismatch(repoPrefix, workspace, project string) bool
+}
+
+// RepoSlugMismatch reports whether any resident node of repoPrefix has a
+// non-empty workspace or project stamp that differs from the given names.
+func (g *Graph) RepoSlugMismatch(repoPrefix, workspace, project string) bool {
+	for _, shard := range g.shards {
+		shard.mu.RLock()
+		for _, node := range shard.byRepo[repoPrefix] {
+			if node == nil || node.Kind == KindBuiltin {
+				continue
+			}
+			if (node.WorkspaceID != "" && node.WorkspaceID != workspace) ||
+				(node.ProjectID != "" && node.ProjectID != project) {
+				shard.mu.RUnlock()
+				return true
+			}
+		}
+		shard.mu.RUnlock()
+	}
+	return false
+}
+
+var _ RepoSlugMismatchChecker = (*Graph)(nil)

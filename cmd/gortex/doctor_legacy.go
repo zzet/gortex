@@ -232,6 +232,7 @@ func dialUnboundCensus(tool string, args map[string]any) (json.RawMessage, error
 		ClientName: "doctor-legacy-census",
 		Tools:      cliLegacyToolSurface,
 		ToolsMode:  cliLegacyToolMode,
+		Role:       daemon.RoleOperator,
 		// CWD deliberately empty: an unbound administrative session.
 	})
 	if err != nil {

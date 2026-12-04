@@ -666,7 +666,7 @@ func (s *Store) NodesByKindsContext(ctx context.Context, kinds []graph.NodeKind)
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		page, scanned, lastID, err := s.scanNodePage(ctx, q, append(append([]any{s.viewGen, after}, args...), nodesByKindsPageSize)...)
+		page, scanned, lastID, err := scanNodePage(ctx, s.db, q, append(append([]any{s.viewGen, after}, args...), nodesByKindsPageSize)...)
 		out = append(out, page...)
 		if err != nil {
 			return out, err
@@ -682,8 +682,8 @@ func (s *Store) NodesByKindsContext(ctx context.Context, kinds []graph.NodeKind)
 // scanned (including rows the scanner filters out) and the last row's id. A
 // cancelled ctx is returned as an error, never a panic; other failures go
 // through panicOnFatal like every node reader.
-func (s *Store) scanNodePage(ctx context.Context, q string, args ...any) ([]*graph.Node, int, string, error) {
-	rows, err := outlineRows(ctx, s.db, outlineQuery{sql: q, args: args})
+func scanNodePage(ctx context.Context, db *sql.DB, q string, args ...any) ([]*graph.Node, int, string, error) {
+	rows, err := outlineRows(ctx, db, outlineQuery{sql: q, args: args})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 0, "", ctx.Err()

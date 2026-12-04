@@ -57,7 +57,7 @@ func TestIndexMultiRepoPublishesCombinedDurableVectorCorpus(t *testing.T) {
 func TestUntrackRepoRemovesVectorsAndRepublishesAggregateStats(t *testing.T) {
 	repos := coldOrchestrationRepos(t, 2)
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = append([]config.RepoEntry(nil), repos...)
+	cm.Global().ReplaceRepos(append([]config.RepoEntry(nil), repos...))
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "untrack-vectors.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })

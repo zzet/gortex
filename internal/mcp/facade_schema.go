@@ -266,6 +266,25 @@ func facadePublicCapabilitySchema(
 	if len(requiredTop) > 0 {
 		schema["required"] = sortedFacadeSetKeys(requiredTop)
 	}
+	if spec.Facade == "edit" && spec.Operation == "batch" {
+		// Executing a batch takes changes. A status lookup takes a transaction
+		// ID, which callers may also provide when executing an idempotent batch.
+		execute := map[string]any{"type": "object", "properties": map[string]any{"status_only": map[string]any{"const": false}}}
+		// Spell out the whitespace set used by strings.TrimSpace. The meaning of
+		// \S varies among the regular expression engines that validate schemas.
+		const nonblankID = "[^ \t\n\v\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"
+		status := map[string]any{
+			"type":     "object",
+			"required": []string{"transaction_id"},
+			"properties": map[string]any{
+				"transaction_id": map[string]any{"type": "string", "pattern": nonblankID},
+			},
+		}
+		schema["anyOf"] = []map[string]any{
+			{"type": "object", "required": []string{"changes"}, "properties": map[string]any{"options": execute}},
+			{"type": "object", "required": []string{"options"}, "properties": map[string]any{"options": status}},
+		}
+	}
 	return schema
 }
 

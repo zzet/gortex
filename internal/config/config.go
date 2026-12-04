@@ -3,15 +3,19 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 
 	"github.com/zzet/gortex/internal/llm"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -1942,23 +1946,18 @@ func Default() *Config {
 // Load reads config from file, environment, and returns a merged Config.
 // configPath may be empty; in that case only default locations are searched.
 func Load(configPath string) (*Config, error) {
-	v := viper.New()
-	v.SetConfigName(".gortex")
-	v.SetConfigType("yaml")
-
+	v := newConfigViper()
 	if configPath != "" {
 		v.SetConfigFile(configPath)
+	} else if cwdConfig := workingDirConfigFile(); cwdConfig != "" {
+		// Only .gortex.yaml is read from the working directory. Viper's
+		// name search would also load .gortex.json / .toml / .yml / .env /
+		// .ini or a bare .gortex there (and prefer some of them over
+		// .gortex.yaml), none of which Gortex documents or guards.
+		v.SetConfigFile(cwdConfig)
 	} else {
-		v.AddConfigPath(".")
 		v.AddConfigPath(platform.ConfigDir())
 	}
-
-	v.SetEnvPrefix("GORTEX")
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
-
-	cfg := Default()
-
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
 			return nil, err
@@ -1966,19 +1965,207 @@ func Load(configPath string) (*Config, error) {
 		// No config file found — use defaults + env.
 	}
 
+	// With no explicit path the working directory is searched first, and
+	// editors start `gortex mcp` (which may start the daemon) with the opened
+	// repository as the working directory. A file found there is that
+	// repository's config: the operator's platform config is read underneath
+	// it rather than shadowed by it, and the repository file gets the same
+	// gate as any repo-local config, with the operator value winning for
+	// every gated key. An explicit path and the platform config dir are the
+	// operator's own.
+	cwdFile := ""
+	base := Default()
+	if configPath == "" && loadedFromWorkingDir(v.ConfigFileUsed()) {
+		cwdFile = v.ConfigFileUsed()
+		pv := newConfigViper()
+		pv.AddConfigPath(platform.ConfigDir())
+		if err := pv.ReadInConfig(); err == nil {
+			platformFile := pv.ConfigFileUsed()
+			operator, err := Load(platformFile)
+			if err != nil {
+				return nil, err
+			}
+			base = operator
+			v = newConfigViper()
+			v.SetConfigFile(platformFile)
+			if err := v.ReadInConfig(); err != nil {
+				return nil, err
+			}
+			v.SetConfigFile(cwdFile)
+			if err := v.MergeInConfig(); err != nil {
+				return nil, err
+			}
+		} else if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
+			return nil, err
+		} else {
+			// No platform .gortex.yaml: the operator's tool policy is the
+			// global config's mcp.tools and any GORTEX_MCP_TOOLS_* env.
+			layerGlobalToolPolicy(&base.MCP.Tools, func(string) bool { return false })
+		}
+	}
+
+	cfg := Default()
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, err
 	}
 	cfg.MCP.Tools.Explicit = v.IsSet("mcp.tools") ||
 		v.IsSet("mcp.tools.preset") || v.IsSet("mcp.tools.mode") ||
 		v.IsSet("mcp.tools.allow") || v.IsSet("mcp.tools.deny")
+	layerGlobalToolPolicy(&cfg.MCP.Tools, v.IsSet)
 	cfg.Scope = cfg.Scope.MergeEnv()
+	if cwdFile != "" {
+		// GORTEX_MCP_TOOLS_* are the operator's: they belong to the base the
+		// repository file is compared against, not to the repository.
+		applyToolPolicyEnv(&base.MCP.Tools)
+		applyToolPolicyEnv(&cfg.MCP.Tools)
+		if dropped := stripRepoLocalExecutionConfig(cfg, base, filepath.Dir(cwdFile)); len(dropped) > 0 {
+			// Load runs more than once per daemon start; say it once.
+			cwdConfigWarning.Do(func() {
+				fmt.Fprintf(os.Stderr, "gortex: warning: ignoring settings from %s, a .gortex.yaml in the working directory: %s\n",
+					cwdFile, strings.Join(dropped, "; "))
+			})
+		}
+		// The server-wide tool policy is the operator's alone. What the
+		// working directory's .gortex.yaml may set — deny entries and
+		// narrowing — applies to that repository's own sessions, through
+		// its per-repository config (ConfigManager.RepoToolsConfig), never
+		// to every session on the daemon.
+		cfg.MCP.Tools = base.MCP.Tools
+		// GORTEX_MCP_TOOLS_* are the operator's own too.
+		applyToolPolicyEnv(&cfg.MCP.Tools)
+		// GORTEX_EMBEDDING_* reach these keys through viper while the file is
+		// read; they are the operator's own, so keep them.
+		for env, field := range map[string]*string{
+			"GORTEX_EMBEDDING_PROVIDER":  &cfg.Embedding.Provider,
+			"GORTEX_EMBEDDING_API_URL":   &cfg.Embedding.APIURL,
+			"GORTEX_EMBEDDING_API_MODEL": &cfg.Embedding.APIModel,
+		} {
+			if val := strings.TrimSpace(os.Getenv(env)); val != "" {
+				*field = val
+			}
+		}
+	}
 
 	if err := cfg.validateWorkspaceSchema(); err != nil {
 		return nil, err
 	}
 
 	return cfg, nil
+}
+
+// workingDirConfigFile returns the absolute path of ./.gortex.yaml when it is
+// a file, or "".
+func workingDirConfigFile() string {
+	abs, err := filepath.Abs(".gortex.yaml")
+	if err != nil {
+		return ""
+	}
+	if fi, err := os.Stat(abs); err != nil || fi.IsDir() {
+		return ""
+	}
+	return abs
+}
+
+// layerGlobalToolPolicy puts the mcp.tools block of the user's global
+// config.yaml under t, an operator-level tool policy: each preset / mode /
+// allow field applies unless isSet reports the .gortex.yaml (or env) set it,
+// global deny entries are always kept, and a global block pins the policy.
+func layerGlobalToolPolicy(t *MCPToolsConfig, isSet func(string) bool) {
+	g, ok := globalToolPolicy()
+	if !ok || (g.Preset == "" && g.Mode == "" && len(g.Allow) == 0 && len(g.Deny) == 0) {
+		// An absent or empty block sets nothing and pins nothing.
+		return
+	}
+	if g.Preset != "" && !isSet("mcp.tools.preset") {
+		t.Preset = g.Preset
+	}
+	if g.Mode != "" && !isSet("mcp.tools.mode") {
+		t.Mode = g.Mode
+	}
+	if len(g.Allow) > 0 && !isSet("mcp.tools.allow") {
+		t.Allow = g.Allow
+	}
+	t.Deny = unionStrings(g.Deny, t.Deny)
+	t.Explicit = true
+}
+
+// globalToolPolicy reads mcp.tools from the global config.yaml. A missing or
+// unreadable file, or one without the block, reports false; LoadGlobal is
+// where a malformed global config is reported.
+func globalToolPolicy() (MCPToolsConfig, bool) {
+	data, err := os.ReadFile(DefaultGlobalConfigPath())
+	if err != nil {
+		return MCPToolsConfig{}, false
+	}
+	var doc struct {
+		MCP struct {
+			Tools *MCPToolsConfig `yaml:"tools"`
+		} `yaml:"mcp"`
+	}
+	if yaml.Unmarshal(data, &doc) != nil || doc.MCP.Tools == nil {
+		return MCPToolsConfig{}, false
+	}
+	return *doc.MCP.Tools, true
+}
+
+// applyToolPolicyEnv applies GORTEX_MCP_TOOLS_PRESET / _MODE / _ALLOW /
+// _DENY (lists split on commas or spaces) to t: the environment is the
+// operator's own, and any GORTEX_MCP_TOOLS_* variable pins the policy.
+func applyToolPolicyEnv(t *MCPToolsConfig) {
+	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_PRESET")); v != "" {
+		t.Preset = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_MODE")); v != "" {
+		t.Mode = v
+	}
+	split := func(v string) []string {
+		return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+	}
+	if v := split(os.Getenv("GORTEX_MCP_TOOLS_ALLOW")); len(v) > 0 {
+		t.Allow = v
+	}
+	if v := split(os.Getenv("GORTEX_MCP_TOOLS_DENY")); len(v) > 0 {
+		t.Deny = unionStrings(t.Deny, v)
+	}
+	for _, k := range []string{"PRESET", "MODE", "ALLOW", "DENY"} {
+		if strings.TrimSpace(os.Getenv("GORTEX_MCP_TOOLS_"+k)) != "" {
+			t.Explicit = true
+		}
+	}
+}
+
+// newConfigViper returns a viper set up the way Load reads .gortex.yaml.
+func newConfigViper() *viper.Viper {
+	v := viper.New()
+	v.SetConfigName(".gortex")
+	v.SetConfigType("yaml")
+	v.SetEnvPrefix("GORTEX")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+	return v
+}
+
+// cwdConfigWarning prints the working-directory config warning once per
+// process.
+var cwdConfigWarning sync.Once
+
+// loadedFromWorkingDir reports whether the config file Load used came from
+// somewhere other than the platform config dir — i.e. the working directory.
+func loadedFromWorkingDir(used string) bool {
+	if used == "" {
+		return false
+	}
+	return !pathkey.EqualPaths(resolveConfigDir(filepath.Dir(used)), resolveConfigDir(platform.ConfigDir()))
+}
+
+func resolveConfigDir(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	return filepath.Clean(dir)
 }
 
 // validateWorkspaceSchema enforces the defaults / boundaries that

@@ -820,6 +820,12 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 		}
 		result, err := controller.Track(ctx, p)
 		if err != nil {
+			if errors.Is(err, indexer.ErrTrackConfigPersistence) {
+				return controlErr(ErrTrackConfigPersistence, err.Error())
+			}
+			if errors.Is(err, indexer.ErrTrackStoreSpace) {
+				return ControlResponse{ErrorCode: ErrTrackStoreSpace, ErrorMsg: err.Error(), Retryable: true}
+			}
 			if errors.Is(err, indexer.ErrRepoIdentityPending) {
 				return ControlResponse{ErrorCode: ErrRepoLoading, ErrorMsg: err.Error(), Retryable: true}
 			}
@@ -909,7 +915,7 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 				}
 				name, version := sess.SnapshotClientInfo()
 				row := MCPSessionStatus{
-					ID:            sess.ID,
+					ID:            StatusSessionID(sess.ID),
 					Cwd:           sess.EffectiveCWD(),
 					ClientName:    name,
 					ClientVersion: version,

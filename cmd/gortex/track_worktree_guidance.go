@@ -53,7 +53,12 @@ func refuseAutomaticWorktree(w io.Writer, target string, gc *config.GlobalConfig
 	}
 	if family == "" {
 		if !knownTarget {
-			fmt.Fprintf(w, "%s will become this Git family's tracked primary checkout. Prefer tracking the default-branch checkout instead (main checkout: %s).\n", target, info.MainRepoPath)
+			if pathkey.SamePathIdentity(info.MainRepoPath, target) {
+				// A bare repository's family has no main checkout to point at.
+				fmt.Fprintf(w, "%s will become this Git family's tracked primary checkout (its repository is bare, so there is no main checkout). Prefer the worktree on the default branch.\n", target)
+			} else {
+				fmt.Fprintf(w, "%s will become this Git family's tracked primary checkout. Prefer tracking the default-branch checkout instead (main checkout: %s).\n", target, info.MainRepoPath)
+			}
 		}
 		return false
 	}
@@ -106,7 +111,7 @@ func probeTrackFamilyRoots() ([]string, error) {
 func explainTrackWorktree(path string) (json.RawMessage, error) {
 	// An unbound CWD is deliberate for this metadata-only diagnostic, just as
 	// checkoutsRelayPath avoids binding to the checkout being explained.
-	client, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeMCP, ClientName: "cli-track-guidance", Tools: cliLegacyToolSurface, ToolsMode: cliLegacyToolMode})
+	client, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeMCP, ClientName: "cli-track-guidance", Tools: cliLegacyToolSurface, ToolsMode: cliLegacyToolMode, Role: daemon.RoleOperator})
 	if err != nil {
 		return nil, err
 	}

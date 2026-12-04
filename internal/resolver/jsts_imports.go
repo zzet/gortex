@@ -97,24 +97,45 @@ func EmittedJSSourceExts(ext string) []string { return jsTSEmittedSourceExts[ext
 // stops reverting its callers to `unresolved::*` (issue #136). Shared by
 // Resolver.resolveImport and CrossRepoResolver.resolveImport.
 func resolveJSTSImportTarget(getNode func(string) *graph.Node, pathAlias PathAliasResolver, callerFile, importPath string) string {
+	target, _ := jstsImportTargetAndAliasStem(getNode, pathAlias, callerFile, importPath)
+	return target
+}
+
+func jstsImportTargetAndAliasStem(getNode func(string) *graph.Node, pathAlias PathAliasResolver, callerFile, importPath string) (target, alias string) {
 	if !isJSTSPath(callerFile) {
-		return ""
+		return "", ""
 	}
 	spec, symbol := splitImportSpecSymbol(importPath)
 	stem := expandJSTSSpecifier(pathAlias, callerFile, spec)
 	if stem == "" {
-		return ""
+		return "", ""
+	}
+	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
+		alias = graph.JSModuleStem(stem)
 	}
 	file := probeJSTSFile(getNode, stem)
-	if file == "" {
-		return ""
+	if file == nil {
+		return "", alias
 	}
 	if symbol != "" {
-		if symID := file + "::" + symbol; getNode(symID) != nil {
-			return symID
+		local := symbol
+		scope, _ := file.Meta[graph.JSExportScopeMeta].(string)
+		explicit := false
+		if scope != "" {
+			locals, _ := file.Meta[graph.JSLocalExportsMeta].(string)
+			if exported := graph.JSBinding(locals, symbol); exported != "" {
+				local = exported
+				explicit = true
+			}
+		}
+		// Value exports are listed in JSLocalExportsMeta; TypeScript marks
+		// exported types (interfaces, aliases) public instead.
+		if n := getNode(graph.JSExportID(file, local)); n != nil &&
+			(scope == "" || explicit || n.Meta["visibility"] == "public" || graph.IsReExportNode(n)) {
+			return n.ID, alias
 		}
 	}
-	return file
+	return file.ID, alias
 }
 
 // jsTSImportCallerFile returns the importing file's graph path for an
@@ -125,6 +146,16 @@ func jsTSImportCallerFile(e *graph.Edge) string {
 		return e.FilePath
 	}
 	return e.From
+}
+
+// ExpandJSTSRelativePath joins a relative JS/TS specifier (`./...` or `../...`)
+// against callerFile's directory, returning "" when spec is non-relative or
+// walks above the root.
+func ExpandJSTSRelativePath(callerFile, spec string) string {
+	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
+		return ""
+	}
+	return expandJSTSSpecifier(nil, callerFile, spec)
 }
 
 // expandJSTSSpecifier turns a JS/TS module specifier into a repo-prefixed,
@@ -149,17 +180,28 @@ func expandJSTSSpecifier(pathAlias PathAliasResolver, callerFile, spec string) s
 	return ""
 }
 
-// probeJSTSFile returns the indexed KindFile node ID an extension-stripped
-// stem resolves to — trying an explicit author-written extension first,
+// probeJSTSFile returns the indexed KindFile node a specifier stem resolves
+// to — trying an explicit author-written extension first,
 // then each source extension, then a directory `index.<ext>` barrel — or
-// "" when no indexed file matches.
-func probeJSTSFile(getNode func(string) *graph.Node, stem string) string {
+// nil when no indexed file matches.
+func probeJSTSFile(getNode func(string) *graph.Node, stem string) *graph.Node {
+	if stem == "" {
+		return nil
+	}
+	var matched *graph.Node
+	probeJSTSFileBy(func(id string) bool {
+		if n := getNode(id); n != nil && n.Kind == graph.KindFile {
+			matched = n
+			return true
+		}
+		return false
+	}, stem)
+	return matched
+}
+
+func probeJSTSFileBy(isFile func(string) bool, stem string) string {
 	if stem == "" {
 		return ""
-	}
-	isFile := func(id string) bool {
-		n := getNode(id)
-		return n != nil && n.Kind == graph.KindFile
 	}
 	// An explicit source extension the author wrote (`./auth.js`) is tried
 	// verbatim first, then — when it names an emitted JavaScript file —
@@ -178,22 +220,77 @@ func probeJSTSFile(getNode func(string) *graph.Node, stem string) string {
 		}
 		base := strings.TrimSuffix(stem, ext)
 		for _, srcExt := range jsTSEmittedSourceExts[ext] {
-			if id := base + srcExt; isFile(id) {
-				return id
+			if cand := base + srcExt; isFile(cand) {
+				return cand
 			}
 		}
 	}
 	for _, ext := range jsTSImportExts {
-		if id := stem + ext; isFile(id) {
-			return id
+		if cand := stem + ext; isFile(cand) {
+			return cand
 		}
 	}
 	for _, ext := range jsTSImportExts {
-		if id := stem + "/index" + ext; isFile(id) {
-			return id
+		if cand := stem + "/index" + ext; isFile(cand) {
+			return cand
 		}
 	}
 	return ""
+}
+
+// ProbeJSTSFileInSet probes stem against an in-memory file-path set with zero
+// store reads, matching probeJSTSFile's extension and index-file precedence.
+func ProbeJSTSFileInSet(files map[string]struct{}, stem string) string {
+	if len(files) == 0 || stem == "" {
+		return ""
+	}
+	return probeJSTSFileBy(func(id string) bool {
+		_, ok := files[id]
+		return ok
+	}, stem)
+}
+
+// MatchesJSTSFileSet reports whether callerFile's JS/TS import specifier
+// resolves (via relative join, tsconfig path alias, npm alias, or bare
+// directory entry point) to any file in files, using zero store reads.
+func MatchesJSTSFileSet(files map[string]struct{}, pathAlias PathAliasResolver, npmAlias NpmAliasResolver, callerFile, spec string) bool {
+	if len(files) == 0 || !isJSTSPath(callerFile) || spec == "" {
+		return false
+	}
+	spec, _ = splitImportSpecSymbol(spec)
+	if spec == "" {
+		return false
+	}
+	if stem := expandJSTSSpecifier(pathAlias, callerFile, spec); stem != "" {
+		if ProbeJSTSFileInSet(files, stem) != "" {
+			return true
+		}
+	}
+	rewritten, aliased := rewriteNpmAliasImport(npmAlias, callerFile, spec)
+	if aliased {
+		if stem := expandJSTSSpecifier(pathAlias, callerFile, rewritten); stem != "" {
+			if ProbeJSTSFileInSet(files, stem) != "" {
+				return true
+			}
+		}
+	}
+	if isJSTSBareSpecifier(callerFile, rewritten) && !isNodeCoreModule(rewritten) {
+		callerRepo := graph.RepoPrefixOfID(callerFile)
+		for f := range files {
+			if !isJSTSDirEntryPoint(f) {
+				continue
+			}
+			fileRepo := graph.RepoPrefixOfID(f)
+			if fileRepo == callerRepo {
+				if jsBareDirMatches(graph.FileNodeIdentity{FilePath: f, RepoPrefix: fileRepo}, rewritten) {
+					return true
+				}
+			} else if dirMatchesImport(filePathDir(f), rewritten) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // splitImportSpecSymbol splits an `import::` edge payload into the module
@@ -210,6 +307,12 @@ func splitImportSpecSymbol(importPath string) (spec, symbol string) {
 		return importPath[:i], importPath[i+2:]
 	}
 	return importPath, ""
+}
+
+// SplitImportSpecSymbol is splitImportSpecSymbol for packages that must
+// read an import edge's payload exactly as the resolver does.
+func SplitImportSpecSymbol(importPath string) (spec, symbol string) {
+	return splitImportSpecSymbol(importPath)
 }
 
 // jsTSExt returns the lowercase file extension of p, or "" when none.
@@ -232,6 +335,11 @@ func jsTSExt(p string) string {
 // it emits carry the host .vue path as FilePath. Rejecting them here left
 // every relative import from a .vue script as an external stub, and calls
 // into the imported .ts symbol lost reachability and got reverted.
+//
+// Keep this extension list in sync with indexer.closureJSTSPath
+// (internal/indexer/builder_closure.go) and
+// store_sqlite.(*Store).MayHaveTSAliasCallers
+// (internal/graph/store_sqlite/store_ts_alias_state.go).
 func isJSTSPath(p string) bool {
 	switch jsTSExt(p) {
 	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",

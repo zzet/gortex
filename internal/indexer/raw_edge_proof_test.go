@@ -265,7 +265,7 @@ func TestRawEdgeProofKeepsResolvedAndDerivedRowsUntouched(t *testing.T) {
 	require.True(t, prepareMetadataRefreshFromView(stage, g.GetOutEdgesByNodeIDs([]string{prior[1].ID}), nil), "proof handles real pseudo-source extraction without rebuilding resolution")
 	require.Empty(t, stage.edgeRefreshes)
 	idx := &Indexer{graph: g}
-	idx.commitMetadataIncrementalBatch([]*incrementalBatchStage{stage})
+	idx.commitMetadataIncrementalBatch([]*incrementalBatchStage{stage}, nil)
 	require.Equal(t, before, g.AllEdges(), "existing resolved/derived rows and all metadata remain byte-equivalent")
 	require.Equal(t, fresh[0].EndLine, g.GetNode("sample.go").EndLine)
 	// Without accepted prior proof this pseudo-source cannot silently use the

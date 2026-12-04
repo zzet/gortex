@@ -91,6 +91,89 @@ func EscapesResolvedRoot(path, resolvedRoot string) bool {
 	return linkTargetEscapes(path, resolvedRoot)
 }
 
+// RealPathEscapes reports whether path's real location lies outside root, with
+// every link along the path resolved — an intermediate directory as well as
+// the final component. SymlinkEscapes inspects only the final component, which
+// is enough for a walk that never descends through a link but not for a reader
+// handed a stored path long after the tree was walked.
+//
+// A link that cannot be resolved (broken, a resolution loop) is reported as an
+// escape, and so is a missing path. Some volumes fail link resolution for
+// plain existing paths (certain ramdisks, container and network mounts); a
+// path that exists and has no link at or below the root is then judged by its
+// spelling instead of being refused, so such a repository keeps working.
+func RealPathEscapes(path, root string) bool {
+	resolved := ResolveRoot(root)
+	real, err := resolveLinks(path)
+	if err != nil {
+		return !plainWithin(path, filepath.Clean(root)) && !plainWithin(path, resolved)
+	}
+	return realOutside(real, resolved)
+}
+
+// Confiner answers RealPathEscapes for many paths under one root without
+// re-resolving shared prefixes: the root is resolved once, each directory at
+// most once, and a regular file then costs a single Lstat. A scan over every
+// file of a large repository stays close to the leaf-only SymlinkEscapes cost
+// while still catching a directory that was replaced by a link after the
+// tree was walked. A missing final component is judged by its directory —
+// there is nothing behind it to read. A Confiner caches directory resolution,
+// so make one per scan rather than keeping it, and do not share it between
+// goroutines.
+type Confiner struct {
+	rawRoot  string            // the caller's spelling, cleaned
+	root     string            // ResolveRoot spelling
+	realRoot string            // root through any junction; "" if unresolvable
+	dirs     map[string]string // directory -> real location; "" = unresolvable
+}
+
+// NewConfiner returns a Confiner for root. An empty root confines nothing.
+func NewConfiner(root string) *Confiner {
+	c := &Confiner{root: ResolveRoot(root), dirs: make(map[string]string)}
+	if c.root != "" {
+		c.rawRoot = filepath.Clean(root)
+		if real, err := resolveLinks(c.root); err == nil {
+			c.realRoot = real
+		}
+	}
+	return c
+}
+
+// Escapes reports whether path's real location lies outside the root.
+func (c *Confiner) Escapes(path string) bool {
+	if c == nil || c.root == "" {
+		return false
+	}
+	path = filepath.Clean(path)
+	dir := filepath.Dir(path)
+	realDir, ok := c.dirs[dir]
+	if !ok {
+		if resolved, err := resolveLinks(dir); err == nil {
+			realDir = resolved
+		} else if plainWithin(dir, c.rawRoot) || plainWithin(dir, c.root) {
+			// Resolution failed for a directory with no link in it (see
+			// RealPathEscapes): its spelling is its location.
+			realDir = dir
+		}
+		c.dirs[dir] = realDir
+	}
+	if realDir == "" {
+		return true
+	}
+	real := filepath.Join(realDir, filepath.Base(path))
+	if info, err := os.Lstat(path); err == nil && IsLink(path, info) {
+		resolved, err := resolveLinks(path)
+		if err != nil {
+			return true
+		}
+		real = resolved
+	}
+	if WithinRoot(real, c.root) || WithinRoot(real, c.rawRoot) {
+		return false
+	}
+	return c.realRoot == "" || !WithinRoot(real, c.realRoot)
+}
+
 // IsLink reports whether info, the os.Lstat result for path, is a link the
 // operating system follows: a symbolic link or a Windows directory junction.
 // Go reports a junction as ModeIrregular rather than ModeSymlink, so checking
@@ -113,10 +196,19 @@ func isLinkPath(path string) bool {
 }
 
 func linkTargetEscapes(path, resolvedRoot string) bool {
-	real, err := EvalLinks(path)
+	real, err := resolveLinks(path)
 	if err != nil {
 		return true
 	}
+	return realOutside(real, resolvedRoot)
+}
+
+// resolveLinks is EvalLinks; tests replace it to simulate a volume on which
+// link resolution fails.
+var resolveLinks = EvalLinks
+
+// realOutside reports whether a fully resolved path lies outside resolvedRoot.
+func realOutside(real, resolvedRoot string) bool {
 	if WithinRoot(real, resolvedRoot) {
 		return false
 	}
@@ -124,6 +216,33 @@ func linkTargetEscapes(path, resolvedRoot string) bool {
 	// callers compare it with paths spelled by filepath.EvalSymlinks. real has
 	// been through any such junction, so compare again with the root's real
 	// location before calling this an escape.
-	root, err := EvalLinks(resolvedRoot)
+	root, err := resolveLinks(resolvedRoot)
 	return err != nil || !WithinRoot(real, root)
+}
+
+// plainWithin reports whether path is spelled inside root and every component
+// from path up to (not including) root exists and is not a link. It is the
+// fallback for a volume on which link resolution fails: with no link below the
+// root, the spelling is the location. A missing component, or any link, is
+// not plain — those stay judged by resolution, and fail closed.
+func plainWithin(path, root string) bool {
+	if root == "" {
+		return false
+	}
+	path, root = filepath.Clean(path), filepath.Clean(root)
+	if !WithinRoot(path, root) {
+		return false
+	}
+	for cur := path; cur != root; {
+		info, err := os.Lstat(cur)
+		if err != nil || IsLink(cur, info) {
+			return false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+	return true
 }

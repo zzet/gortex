@@ -1850,9 +1850,14 @@ func (e *CSharpExtractor) emitMethod(m parser.QueryResult, filePath, fileID stri
 	// Distinguish a bodyless interface declaration from a concrete method so
 	// dispatch synthesis and analyzers can tell them apart; a bodyless
 	// member must never be treated as a dead-code candidate just for lacking
-	// a body.
+	// a body. "iface_member" marks every member of an interface; a C# 8
+	// default implementation has a body and is code like any other method,
+	// so the body-less declaration carries "bodyless" as well.
 	if isIface {
 		meta["iface_member"] = true
+		if !csharpPropertyHasExecutableBody(def.Node) {
+			meta["bodyless"] = true
+		}
 	}
 	if rt, shape := extractCSharpMethodReturnType(def.Node, src, name); rt != "" {
 		meta["return_type"] = rt
@@ -2113,10 +2118,12 @@ type csharpValueProp struct {
 // implementing part. The walk is coarse: an auto-property with a
 // block-lambda INITIALIZER (`public Func<int> F { get; } = () => { … };`)
 // would read as body-bearing because the lambda's block matches. That
-// misread is unreachable today - this predicate runs only on the
-// duplicate-declaration path, and valid C# does not permit two
-// same-name property declarations where one is such an auto-property -
-// so it is documented rather than special-cased.
+// misread is unreachable on the duplicate-declaration path - valid C# does
+// not permit two same-name property declarations where one is such an
+// auto-property - so it is documented rather than special-cased. The
+// interface-member "bodyless" marker uses it too; there the same misread
+// would need an interface auto-property with an initializer, which C#
+// rejects (interfaces cannot have instance field initializers).
 func csharpPropertyHasExecutableBody(def *sitter.Node) bool {
 	found := false
 	walkNodes(def, func(n *sitter.Node) {
@@ -2220,6 +2227,9 @@ func (e *CSharpExtractor) emitProperty(m parser.QueryResult, filePath, fileID st
 	}
 	if isIface {
 		meta["iface_member"] = true
+		if !csharpPropertyHasExecutableBody(def.Node) {
+			meta["bodyless"] = true
+		}
 	}
 	var propTypeRaw string
 	if t := def.Node.ChildByFieldName("type"); t != nil {
@@ -2341,6 +2351,9 @@ func (e *CSharpExtractor) emitAccessorMember(def *parser.CapturedNode, name, mem
 	}
 	if isIface {
 		meta["iface_member"] = true
+		if !csharpPropertyHasExecutableBody(def.Node) {
+			meta["bodyless"] = true
+		}
 	}
 	var typeRaw string
 	if t := def.Node.ChildByFieldName("type"); t != nil {

@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -267,4 +268,33 @@ func TestWholeFileEnd_NonexistentFallsBackBounded(t *testing.T) {
 	line, char := wholeFileEnd(filepath.Join(t.TempDir(), "does-not-exist.go"))
 	require.Equal(t, 1_000_000, line, "should fall back to a million-line bound, not 1<<30")
 	require.Equal(t, 0, char)
+}
+
+// TestApplyCodeActionGuardedRefusesWholeEdit checks that a guard refusing any
+// one target of a workspace edit leaves every target unwritten.
+func TestApplyCodeActionGuardedRefusesWholeEdit(t *testing.T) {
+	dir := t.TempDir()
+	allowed := filepath.Join(dir, "a.go")
+	refused := filepath.Join(dir, "b.go")
+	require.NoError(t, os.WriteFile(allowed, []byte("package a\n"), 0o644))
+	require.NoError(t, os.WriteFile(refused, []byte("package b\n"), 0o644))
+	edit := WorkspaceEdit{Changes: map[string][]TextEdit{
+		pathToURI(allowed): {{Range: Range{Start: Position{Line: 0, Character: 8}, End: Position{Line: 0, Character: 9}}, NewText: "x"}},
+		pathToURI(refused): {{Range: Range{Start: Position{Line: 0, Character: 8}, End: Position{Line: 0, Character: 9}}, NewText: "y"}},
+	}}
+	require.ElementsMatch(t, []string{allowed, refused}, WorkspaceEditPaths(edit))
+	guard := func(p string) error {
+		if p == refused {
+			return errors.New("refused target")
+		}
+		return nil
+	}
+	p := &Provider{}
+	_, err := p.ApplyCodeActionGuarded(CodeActionOrCommand{Title: "t", Edit: &edit}, guard)
+	require.ErrorContains(t, err, "refused target")
+	for path, want := range map[string]string{allowed: "package a\n", refused: "package b\n"} {
+		got, rerr := os.ReadFile(path)
+		require.NoError(t, rerr)
+		require.Equal(t, want, string(got))
+	}
 }

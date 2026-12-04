@@ -5,7 +5,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -90,12 +89,16 @@ func (s *Server) wrapControlToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.T
 func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay bool) mcpserver.ToolHandlerFunc {
 	// Prompt-injection screening sits closest to the handler so it
 	// sees the real arguments and the real result (see sanitize.go).
-	h = s.sanitizeToolHandler(h)
+	h = s.sanitizeToolHandler(s.compactControlHandler(h))
 	// The hang firewall is the OUTERMOST layer (applied last, at the bottom
 	// of this function) so it bounds the whole middleware chain, not just the
 	// leaf handler — the overlay build, the freshness sweep, and the response
 	// capture below all touch the graph and can block on the same locks.
 	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
+		ctx = s.withGuardRepoRoots(ctx)
+		if refusal := hookAnalyzeRefusal(ctx, req); refusal != nil {
+			return refusal, nil
+		}
 		s.noteAcknowledgementMiddleware(ctx)
 		callerOwnsProjectionFacts := ctx.Value(requestProjectionFactsKey{}) != nil
 		acceptedBefore := 0
@@ -202,6 +205,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Enforce the session's runtime mode / workflow phase — a hard
 		// gate even if the client never re-read tools/list.
 		if blocked := s.checkToolGate(ctx, req.Params.Name); blocked != nil {
+			return blocked, nil
+		}
+		if blocked := s.bulkQueryError(req); blocked != nil {
 			return blocked, nil
 		}
 		// Opt-in zero-config: background-index an untracked cwd on the first
@@ -700,7 +706,7 @@ func overlaySHAMatches(absPath, expected string) bool {
 	if expected == "" {
 		return true
 	}
-	data, err := os.ReadFile(absPath)
+	data, err := readRegularFile(absPath)
 	if err != nil {
 		return false
 	}

@@ -21,8 +21,9 @@ func exportGraphTool(t *testing.T, srv *Server, ctx context.Context, args map[st
 
 // TestExportGraph_ConfinesAgentOutputPaths proves the export write sink
 // confines caller-named output_path / output_dir to indexed repository roots
-// for an MCP agent session (the prompt-injection surface) while leaving the
-// local CLI / control channel — which carries no session cwd — free to write
+// for every agent session (the prompt-injection surface) — with or without a
+// session cwd — while leaving the operator channel (a session whose daemon
+// handshake declared the operator role: the Gortex CLI) free to write
 // anywhere the operator names.
 func TestExportGraph_ConfinesAgentOutputPaths(t *testing.T) {
 	srv, _, repoRoot := newSingleRepoServer(t)
@@ -58,9 +59,28 @@ func TestExportGraph_ConfinesAgentOutputPaths(t *testing.T) {
 	require.False(t, res.IsError, "in-repo agent export must be allowed: %s", okTxt)
 	require.FileExists(t, inFile)
 
-	// 4. Local CLI / control channel (no session cwd) → may write outside the repo.
-	cliRes := exportGraphTool(t, srv, context.Background(), map[string]any{"format": "cypher", "output_path": escapeFile})
+	// 4. An agent session with no cwd — an HTTP client that sent no cwd
+	// header, the embedded stdio server launched outside the repo, a raw
+	// socket client that declared no role — is still confined.
+	res = exportGraphTool(t, srv, context.Background(), map[string]any{"format": "cypher", "output_path": escapeFile})
+	require.True(t, res.IsError, "a session without a cwd is not the operator")
+	require.NoFileExists(t, escapeFile)
+
+	// 5. The operator channel → may write outside the repo, cwd or not.
+	cliRes := exportGraphTool(t, srv, WithOperatorRole(agentCtx), map[string]any{"format": "cypher", "output_path": escapeFile})
 	cliTxt, _ := singleTextContent(cliRes)
 	require.False(t, cliRes.IsError, "CLI export must be unrestricted: %s", cliTxt)
 	require.FileExists(t, escapeFile)
+}
+
+// TestConfinementFailsClosedWithoutRoots: with no repository tracked yet (a
+// fresh install, the startup window) an agent session's paths are refused
+// rather than unconfined; the operator channel proceeds.
+func TestConfinementFailsClosedWithoutRoots(t *testing.T) {
+	srv, mi := newWorktreeMCPServer(t)
+	require.Empty(t, mi.AllMetadata(), "the fixture tracks no repository")
+	path := filepath.Join(t.TempDir(), "file.go")
+	require.ErrorIs(t, srv.guardSymlinkWithinRepo(context.Background(), path), errPathEscape)
+	require.ErrorIs(t, srv.guardSymlinkWithinRepo(WithSessionCWD(context.Background(), t.TempDir()), path), errPathEscape)
+	require.NoError(t, srv.guardSymlinkWithinRepo(WithOperatorRole(context.Background()), path))
 }

@@ -59,6 +59,10 @@ type FixAllOptions struct {
 	// DiagnosticTimeout is how long to wait for the server to publish
 	// updated diagnostics after each apply. Zero defaults to 5s.
 	DiagnosticTimeout time.Duration
+	// PathGuard, when set, vets every file a workspace edit would write; an
+	// edit naming any refused file is not applied and the run stops with
+	// that error.
+	PathGuard func(absPath string) error
 }
 
 // FixAllResult summarises a fix-all run.
@@ -171,7 +175,10 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 				}
 				continue
 			}
-			files, err := WriteWorkspaceEdit(*edit)
+			if err := guardWorkspaceEdit(*edit, opts.PathGuard); err != nil {
+				return result, err
+			}
+			files, err := writeWorkspaceEdit(*edit, opts.PathGuard)
 			if err != nil {
 				return result, fmt.Errorf("apply workspace edit: %w", err)
 			}
@@ -205,6 +212,13 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 // Resolves the action if its Edit is nil, then applies the resulting
 // WorkspaceEdit. Returns the list of touched files.
 func (p *Provider) ApplyCodeAction(action CodeActionOrCommand) ([]string, error) {
+	return p.ApplyCodeActionGuarded(action, nil)
+}
+
+// ApplyCodeActionGuarded is ApplyCodeAction with a check on every file the
+// action's workspace edit would write: if guard refuses any of them, nothing
+// is written.
+func (p *Provider) ApplyCodeActionGuarded(action CodeActionOrCommand, guard func(absPath string) error) ([]string, error) {
 	edit := action.Edit
 	if edit == nil && (action.Data != nil || action.Title != "") {
 		// Try to resolve.
@@ -220,7 +234,10 @@ func (p *Provider) ApplyCodeAction(action CodeActionOrCommand) ([]string, error)
 	if edit == nil {
 		return nil, errors.New("code action has no applicable edit or command")
 	}
-	files, err := WriteWorkspaceEdit(*edit)
+	if err := guardWorkspaceEdit(*edit, guard); err != nil {
+		return nil, err
+	}
+	files, err := writeWorkspaceEdit(*edit, guard)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +245,40 @@ func (p *Provider) ApplyCodeAction(action CodeActionOrCommand) ([]string, error)
 		_ = p.changeDocument(f, mustReadFile(f))
 	}
 	return files, nil
+}
+
+// WorkspaceEditPaths returns the absolute path of every file a WorkspaceEdit
+// would write, in the order WriteWorkspaceEdit visits them.
+func WorkspaceEditPaths(edit WorkspaceEdit) []string {
+	var out []string
+	if len(edit.DocumentChanges) > 0 {
+		for _, dc := range edit.DocumentChanges {
+			if path := uriToAbsPath(dc.TextDocument.URI); path != "" {
+				out = append(out, path)
+			}
+		}
+		return out
+	}
+	for uri := range edit.Changes {
+		if path := uriToAbsPath(uri); path != "" {
+			out = append(out, path)
+		}
+	}
+	return out
+}
+
+// guardWorkspaceEdit runs guard over every file edit would write and returns
+// the first refusal, before any of them is written.
+func guardWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) error {
+	if guard == nil {
+		return nil
+	}
+	for _, path := range WorkspaceEditPaths(edit) {
+		if err := guard(path); err != nil {
+			return fmt.Errorf("workspace edit refused: %w", err)
+		}
+	}
+	return nil
 }
 
 // WriteWorkspaceEdit applies a WorkspaceEdit to disk. Both the legacy
@@ -238,6 +289,16 @@ func (p *Provider) ApplyCodeAction(action CodeActionOrCommand) ([]string, error)
 // Edits within a single file are applied in reverse position order so
 // earlier edits don't shift the offsets of later ones.
 func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
+	return writeWorkspaceEdit(edit, nil)
+}
+
+// writeWorkspaceEdit is WriteWorkspaceEdit with guard, when non-nil, run
+// again on each file immediately before it is written — on the file's
+// symlink-resolved parent plus its name — and the bytes written to that
+// resolved path. guardWorkspaceEdit vets every target before the first write;
+// this repeats the check at the write so a parent directory swapped for a
+// link in between cannot carry it elsewhere.
+func writeWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) ([]string, error) {
 	type fileEdit struct {
 		path  string
 		edits []TextEdit
@@ -271,8 +332,15 @@ func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
 		if err != nil {
 			return touched, fmt.Errorf("apply edits to %s: %w", fe.path, err)
 		}
+		target := fe.path
+		if guard != nil {
+			target = filepath.Join(resolvedDir(filepath.Dir(fe.path)), filepath.Base(fe.path))
+			if err := guard(target); err != nil {
+				return touched, fmt.Errorf("workspace edit refused: %w", err)
+			}
+		}
 		// Atomic write: temp + rename.
-		tmp, err := os.CreateTemp(filepath.Dir(fe.path), ".gortex-edit-*")
+		tmp, err := os.CreateTemp(filepath.Dir(target), ".gortex-edit-*")
 		if err != nil {
 			return touched, err
 		}
@@ -284,7 +352,7 @@ func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
 		if err := tmp.Close(); err != nil {
 			return touched, err
 		}
-		if err := os.Rename(tmp.Name(), fe.path); err != nil {
+		if err := os.Rename(tmp.Name(), target); err != nil {
 			_ = os.Remove(tmp.Name())
 			return touched, err
 		}

@@ -18,7 +18,7 @@ func TestExportGraph_InlineFormats(t *testing.T) {
 	for _, format := range []string{"cypher", "graphml", "mermaid"} {
 		req := mcp.CallToolRequest{}
 		req.Params.Arguments = map[string]any{"format": format}
-		res, err := srv.handleExportGraph(context.Background(), req)
+		res, err := srv.handleExportGraph(WithOperatorRole(context.Background()), req)
 		require.NoError(t, err)
 		require.False(t, res.IsError, "format %s should not error: %v", format, res.Content)
 		tc, ok := res.Content[0].(mcp.TextContent)
@@ -34,7 +34,7 @@ func TestExportGraph_WritesFile(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "graph.cypher")
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"format": "cypher", "output_path": out}
-	res, err := srv.handleExportGraph(context.Background(), req)
+	res, err := srv.handleExportGraph(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.False(t, res.IsError)
 	if _, statErr := os.Stat(out); statErr != nil {
@@ -50,7 +50,7 @@ func TestExportGraph_UnknownFormat(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"format": "neo4j-binary"}
-	res, err := srv.handleExportGraph(context.Background(), req)
+	res, err := srv.handleExportGraph(WithOperatorRole(context.Background()), req)
 	require.NoError(t, err)
 	require.True(t, res.IsError, "unknown format must be a tool error")
 }

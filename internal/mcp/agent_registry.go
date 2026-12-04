@@ -10,6 +10,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -291,9 +292,9 @@ func (s *Server) handleAgentRegistry(ctx context.Context, req mcp.CallToolReques
 	case "register":
 		name := strings.TrimSpace(req.GetString("name", ""))
 		if id == "" {
-			id = SessionIDFromContext(ctx)
+			id = daemon.StatusSessionID(SessionIDFromContext(ctx))
 		}
-		a := s.agentReg.register(id, name, req.GetString("cursor", ""), req.GetString("status", ""), SessionIDFromContext(ctx), paths)
+		a := s.agentReg.register(id, name, req.GetString("cursor", ""), req.GetString("status", ""), daemon.StatusSessionID(SessionIDFromContext(ctx)), paths)
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
 			"status": "registered",
 			"agent":  s.agentReg.view(a, now),
@@ -301,7 +302,7 @@ func (s *Server) handleAgentRegistry(ctx context.Context, req mcp.CallToolReques
 
 	case "heartbeat":
 		if id == "" {
-			id = SessionIDFromContext(ctx)
+			id = daemon.StatusSessionID(SessionIDFromContext(ctx))
 		}
 		a, ok := s.agentReg.heartbeat(id, req.GetString("cursor", ""), req.GetString("status", ""))
 		if !ok {
@@ -314,7 +315,7 @@ func (s *Server) handleAgentRegistry(ctx context.Context, req mcp.CallToolReques
 
 	case "lock":
 		if id == "" {
-			id = SessionIDFromContext(ctx)
+			id = daemon.StatusSessionID(SessionIDFromContext(ctx))
 		}
 		if len(paths) == 0 {
 			return mcp.NewToolResultError("lock requires paths"), nil
@@ -334,7 +335,7 @@ func (s *Server) handleAgentRegistry(ctx context.Context, req mcp.CallToolReques
 
 	case "unlock":
 		if id == "" {
-			id = SessionIDFromContext(ctx)
+			id = daemon.StatusSessionID(SessionIDFromContext(ctx))
 		}
 		a, ok := s.agentReg.unlock(id, paths)
 		if !ok {
@@ -347,7 +348,7 @@ func (s *Server) handleAgentRegistry(ctx context.Context, req mcp.CallToolReques
 
 	case "unregister":
 		if id == "" {
-			id = SessionIDFromContext(ctx)
+			id = daemon.StatusSessionID(SessionIDFromContext(ctx))
 		}
 		if !s.agentReg.unregister(id) {
 			return mcp.NewToolResultError("unknown agent: " + id), nil

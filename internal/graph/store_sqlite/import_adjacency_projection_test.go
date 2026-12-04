@@ -54,6 +54,64 @@ func TestImportAdjacencyProjectionUsesCoveringFileIndexes(t *testing.T) {
 	}
 }
 
+// The hot branch must be driven by the requested paths: json_each first, each
+// path an edges_by_file probe, each import row's source node a point lookup
+// keyed on id. A fresh store carries no sqlite_stat1 rows — the state the
+// resolver meets right after a cold direct-to-disk load — and there the
+// unpinned join read `source.view_gen = ?` as selective and drove the branch
+// from nodes_by_generation(view_gen=?): every node of the generation per call
+// (#1746). That is a SEARCH, so the "no SCAN" check above never caught it.
+func TestImportAdjacencyProjectionHotBranchDrivenByRequestedFiles(t *testing.T) {
+	store := openImportProjectionTestStore(t)
+	plan := explainQueryPlanArgs(t, store, importAdjacencyProjectionSQL,
+		`["pkg/caller.go"]`, string(graph.EdgeImports), baseViewGeneration,
+		string(graph.EdgeImports), baseViewGeneration)
+	joined := strings.Join(plan, "\n")
+
+	// The hot branch is the compound's left-most arm: every plan row before
+	// the UNION ALL marker.
+	var hot []string
+	for _, line := range plan {
+		if strings.Contains(line, "UNION ALL") {
+			break
+		}
+		if strings.Contains(line, "COMPOUND") || strings.Contains(line, "LEFT-MOST") {
+			continue
+		}
+		hot = append(hot, line)
+	}
+	step := func(match func(string) bool) int {
+		for i, line := range hot {
+			if match(line) {
+				return i
+			}
+		}
+		return -1
+	}
+	requested := step(func(l string) bool {
+		return strings.Contains(l, "json_each") || l == "SCAN r" || strings.HasPrefix(l, "SCAN r ")
+	})
+	edgeProbe := step(func(l string) bool { return strings.HasPrefix(l, "SEARCH e ") })
+	sourceLookup := step(func(l string) bool {
+		return strings.HasPrefix(l, "SEARCH source ") || strings.HasPrefix(l, "SCAN source")
+	})
+	if requested < 0 || edgeProbe < 0 || sourceLookup < 0 {
+		t.Fatalf("hot branch is missing a step (requested=%d edges=%d source=%d):\n%s", requested, edgeProbe, sourceLookup, joined)
+	}
+	if requested >= edgeProbe || edgeProbe >= sourceLookup {
+		t.Fatalf("hot branch join order is not requested -> edges -> source:\n%s", joined)
+	}
+	if edge := hot[edgeProbe]; !strings.Contains(edge, "edges_by_file") || !strings.Contains(edge, "file_path=?") {
+		t.Fatalf("edges are not probed through edges_by_file on file_path:\n%s", joined)
+	}
+	// Any index that seeks on id is a point lookup (the primary key, or a
+	// covering nodes_by_file / nodes_by_generation probe that carries id);
+	// what must never appear is a seek on the generation prefix alone.
+	if source := hot[sourceLookup]; !strings.Contains(source, "id=?") {
+		t.Fatalf("source node is not a point lookup on id (a generation-wide range):\n%s", joined)
+	}
+}
+
 // The malformed-provenance sentinel must probe edges_by_from per node of the
 // requested file, never range over the generation prefix of edges_by_from.
 // The latter reads every edge of the generation once per requested file.

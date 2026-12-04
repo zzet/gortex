@@ -238,6 +238,8 @@ func (gen *Generator) Generate(ctx context.Context) (*Result, *Writer, error) {
 	repoDir := repoSlug
 
 	writer := NewWriter(gen.opts.OutputDir)
+	writer.SetGuard(gen.opts.GuardWrite)
+	writer.SetResolver(gen.opts.ResolveWrite)
 
 	// Per-repo index.
 	repoIndex, err := gen.renderRepoIndex(ctx)

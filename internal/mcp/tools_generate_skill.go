@@ -44,7 +44,7 @@ func (s *Server) registerGenerateSkillTool() {
 			mcp.WithString("directory", mcp.Description("Directory to bundle (repo-relative or absolute).")),
 			mcp.WithString("skill_name", mcp.Description("Skill name (kebab-case). Defaults to the directory's basename.")),
 			mcp.WithString("description", mcp.Description("Description for the skill picker. Defaults to a templated 'Use when working with <name>'.")),
-			mcp.WithString("output_dir", mcp.Description("Where to write SKILL.md (repo-relative or absolute). Defaults to .claude/skills/<skill_name>/ relative to the resolved input directory's repo root.")),
+			mcp.WithString("output_dir", mcp.Description("Where to write SKILL.md (repo-relative or absolute). Defaults to .claude/skills/<skill_name>/ under the resolved input directory's repo root. Agent sessions cannot write under .claude/skills: their default is the staging folder .gortex/generated-skills/<skill_name>/, and the result's next_step / move_command tell the user how to review and install it.")),
 			mcp.WithString("include_patterns", mcp.Description("Comma-separated glob patterns (filepath.Match syntax) for files to KEEP. Matched against the file path RELATIVE to `directory`. Empty = keep all.")),
 			mcp.WithString("ignore_patterns", mcp.Description("Comma-separated glob patterns for files to SKIP. Applied after include_patterns. Empty = no extra exclusion. The common noise (.git/, node_modules/, .gortex/, .claude/) is always skipped.")),
 			mcp.WithBoolean("compress", mcp.Description("When true, reference files written for Go / TS / JS / Python source get function bodies elided via the same compress_bodies surface as read_file. Default false.")),
@@ -106,17 +106,21 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 	maxRefs := max(req.GetInt("max_references", 50), 1)
 	dryRun := req.GetBool("dry_run", false)
 
-	// output_dir defaults to .claude/skills/<skill_name>/ next to the
-	// resolved input directory. The caller can override with a
+	// output_dir defaults to a directory under the resolved input
+	// directory's repo root that the request's skill delivery picks:
+	// .claude/skills/<skill_name>/ for the operator, a staging folder for an
+	// agent session (see skillDeliveryFor). The caller can override with a
 	// repo-relative or absolute path.
 	outputDir := strings.TrimSpace(req.GetString("output_dir", ""))
-	var absOutputDir string
+	var absOutputDir, repoRoot string
+	var delivery skillDelivery
 	if outputDir == "" {
-		repoRoot := repoRootContaining(absDir)
+		repoRoot = repoRootContaining(absDir)
 		if repoRoot == "" {
 			repoRoot = absDir
 		}
-		absOutputDir = filepath.Join(repoRoot, ".claude", "skills", skillName)
+		delivery = s.skillDeliveryFor(ctx)
+		absOutputDir = delivery.defaultOutputDir(repoRoot, skillName)
 		// Confine the default destination on the same terms as an explicit
 		// output_dir. validateSkillNameComponent already keeps the name from
 		// walking up; this is the structural backstop that does not depend on
@@ -135,6 +139,22 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 			return mcp.NewToolResultError(fmt.Sprintf("resolve output_dir: %v", rerr)), nil
 		}
 		absOutputDir = resolved
+	}
+	if gerr := guardGitMetadataMutation(ctx, absOutputDir); gerr != nil {
+		return mcp.NewToolResultError(gerr.Error()), nil
+	}
+	if delivery != nil && !dryRun {
+		if err := delivery.prepare(ctx, s, repoRoot, absOutputDir); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+	}
+	// The references/ tree and SKILL.md are written below the checked
+	// directory; a symlinked references/ (or a deeper link) would carry those
+	// writes elsewhere, so each target is checked again before it is written.
+	if !dryRun {
+		if gerr := s.guardAgentOutputFile(ctx, filepath.Join(absOutputDir, "references")); gerr != nil {
+			return mcp.NewToolResultError(gerr.Error()), nil
+		}
 	}
 
 	// Walk the directory once, collecting candidates that pass
@@ -175,8 +195,14 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 			skipped++
 			return nil
 		}
+		// A link whose target leaves the indexed repositories is not copied
+		// into the bundle; links that stay inside are followed as before.
+		if d.Type()&os.ModeSymlink != 0 && s.guardSymlinkWithinRepo(ctx, path) != nil {
+			skipped++
+			return nil
+		}
 
-		body, readErr := os.ReadFile(path)
+		body, readErr := readRegularFile(path)
 		if readErr != nil {
 			skipped++
 			return nil
@@ -203,10 +229,10 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 			return nil
 		}
 		destPath := filepath.Join(absOutputDir, "references", rel)
-		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-			return fmt.Errorf("mkdir %s: %w", filepath.Dir(destPath), err)
+		if err := s.guardAgentOutputFile(ctx, destPath); err != nil {
+			return err
 		}
-		if err := os.WriteFile(destPath, body, 0o644); err != nil {
+		if err := s.writeOutputFile(ctx, destPath, body); err != nil {
 			return fmt.Errorf("write %s: %w", destPath, err)
 		}
 		return nil
@@ -228,17 +254,17 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 	skillPath := filepath.Join(absOutputDir, "SKILL.md")
 
 	if !dryRun {
-		if err := os.MkdirAll(absOutputDir, 0o755); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("mkdir %s: %v", absOutputDir, err)), nil
+		if err := s.guardAgentOutputFile(ctx, skillPath); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
 		}
-		if err := os.WriteFile(skillPath, []byte(skillBody), 0o644); err != nil {
+		if err := s.writeOutputFile(ctx, skillPath, []byte(skillBody)); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("write SKILL.md: %v", err)), nil
 		}
 	}
 
 	sort.Slice(refs, func(i, j int) bool { return refs[i].RelPath < refs[j].RelPath })
 
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
+	result := map[string]any{
 		"skill_name":      skillName,
 		"description":     description,
 		"skill_path":      skillPath,
@@ -250,7 +276,11 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 		"skipped":         skipped,
 		"dry_run":         dryRun,
 		"compressed":      compress,
-	})
+	}
+	if delivery != nil {
+		delivery.annotate(result, repoRoot, skillName, absOutputDir, dryRun)
+	}
+	return s.respondJSONOrTOON(ctx, req, result)
 }
 
 // buildSkillMarkdown produces the SKILL.md body with YAML
@@ -487,7 +517,30 @@ func validateSkillNameComponent(name string) error {
 			return fmt.Errorf("skill_name %q may only contain letters, digits, '-', '_' and '.' (got %q)", name, r)
 		}
 	}
+	// The skill directory is meant to move between machines, so names
+	// Windows cannot create (device names, with or without an extension) or
+	// silently alters (a trailing dot) are refused everywhere.
+	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return fmt.Errorf("skill_name %q may not end in '.' or a space", name)
+	}
+	if isWindowsReservedName(name) {
+		return fmt.Errorf("skill_name %q is a name Windows reserves for a device", name)
+	}
 	return nil
+}
+
+// isWindowsReservedName reports CON, PRN, AUX, NUL, COM1-9 and LPT1-9, in any
+// case, with or without an extension.
+func isWindowsReservedName(name string) bool {
+	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) {
+		return stem[3] >= '1' && stem[3] <= '9'
+	}
+	return false
 }
 
 // isAlwaysSkipped lists the directory bases that are noise in every

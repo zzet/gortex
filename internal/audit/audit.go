@@ -50,26 +50,39 @@ type BloatMetrics struct {
 
 // FileReport is the per-file rollup.
 type FileReport struct {
-	File      string       `json:"file"`
-	StaleRefs []StaleRef   `json:"stale_refs,omitempty"`
-	DeadPaths []DeadPath   `json:"dead_paths,omitempty"`
-	Bloat     BloatMetrics `json:"bloat"`
+	File      string     `json:"file"`
+	StaleRefs []StaleRef `json:"stale_refs,omitempty"`
+	DeadPaths []DeadPath `json:"dead_paths,omitempty"`
+	// UncheckedPaths are cited paths the caller's confinement kept the
+	// audit from stating; whether they exist is not reported.
+	UncheckedPaths []DeadPath   `json:"unchecked_paths,omitempty"`
+	Bloat          BloatMetrics `json:"bloat"`
 }
 
 // Report is the full audit output.
 type Report struct {
-	Root         string       `json:"root,omitempty"`
-	FilesScanned int          `json:"files_scanned"`
-	StaleRefs    []StaleRef   `json:"stale_refs,omitempty"`
-	DeadPaths    []DeadPath   `json:"dead_paths,omitempty"`
-	BloatScore   int          `json:"bloat_score"`
-	Files        []FileReport `json:"files,omitempty"`
-	Suggestions  []string     `json:"suggestions,omitempty"`
+	Root         string     `json:"root,omitempty"`
+	FilesScanned int        `json:"files_scanned"`
+	StaleRefs    []StaleRef `json:"stale_refs,omitempty"`
+	DeadPaths    []DeadPath `json:"dead_paths,omitempty"`
+	// UncheckedPaths: see FileReport.UncheckedPaths.
+	UncheckedPaths []DeadPath   `json:"unchecked_paths,omitempty"`
+	BloatScore     int          `json:"bloat_score"`
+	Files          []FileReport `json:"files,omitempty"`
+	Suggestions    []string     `json:"suggestions,omitempty"`
 }
 
 // Audit runs all checks against the given config files (paths relative to root
 // or absolute). Non-existent files are silently skipped.
 func Audit(g GraphLookup, root string, files []string) *Report {
+	return AuditConfined(g, root, files, nil)
+}
+
+// AuditConfined is Audit for a caller that must not reveal whether arbitrary
+// paths exist: a cited path is stat'ed only when mayStat accepts its absolute
+// form, and is otherwise reported under UncheckedPaths. A nil mayStat checks
+// every cited path, as Audit does.
+func AuditConfined(g GraphLookup, root string, files []string, mayStat func(abs string) bool) *Report {
 	rep := &Report{Root: root}
 
 	for _, f := range files {
@@ -86,10 +99,11 @@ func Audit(g GraphLookup, root string, files []string) *Report {
 			rel = f
 		}
 
-		fr := scanFile(g, root, rel, string(data))
+		fr := scanFile(g, root, rel, string(data), mayStat)
 		rep.Files = append(rep.Files, fr)
 		rep.StaleRefs = append(rep.StaleRefs, fr.StaleRefs...)
 		rep.DeadPaths = append(rep.DeadPaths, fr.DeadPaths...)
+		rep.UncheckedPaths = append(rep.UncheckedPaths, fr.UncheckedPaths...)
 		rep.FilesScanned++
 	}
 
@@ -122,7 +136,7 @@ func Audit(g GraphLookup, root string, files []string) *Report {
 }
 
 // scanFile runs all three scans on a single file's contents.
-func scanFile(g GraphLookup, root, rel, content string) FileReport {
+func scanFile(g GraphLookup, root, rel, content string, mayStat func(abs string) bool) FileReport {
 	fr := FileReport{File: rel}
 	lines := strings.Split(content, "\n")
 
@@ -130,7 +144,14 @@ func scanFile(g GraphLookup, root, rel, content string) FileReport {
 		for _, tok := range extractBackticked(line) {
 			switch classifyToken(tok) {
 			case tokenPath:
-				if !pathExists(root, tok) {
+				abs := citedPath(root, tok)
+				if mayStat != nil && !mayStat(abs) {
+					fr.UncheckedPaths = append(fr.UncheckedPaths, DeadPath{
+						File: rel, Line: i + 1, Path: tok,
+					})
+					continue
+				}
+				if _, err := os.Stat(abs); err != nil {
 					fr.DeadPaths = append(fr.DeadPaths, DeadPath{
 						File: rel, Line: i + 1, Path: tok,
 					})
@@ -170,11 +191,11 @@ func symbolExists(g GraphLookup, tok string) bool {
 	return false
 }
 
-// pathExists checks whether the token resolves to an existing filesystem path
-// under root. Leading `./` is stripped; a leading `~` expands to the user's
+// citedPath resolves a path-shaped token to the absolute path it names under
+// root. Leading `./` is stripped; a leading `~` expands to the user's
 // home directory so config docs that cite `~/.claude/CLAUDE.md` aren't
 // reported as dead.
-func pathExists(root, p string) bool {
+func citedPath(root, p string) string {
 	p = strings.TrimPrefix(p, "./")
 	if strings.HasPrefix(p, "~") {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -182,11 +203,9 @@ func pathExists(root, p string) bool {
 		}
 	}
 	if filepath.IsAbs(p) {
-		_, err := os.Stat(p)
-		return err == nil
+		return p
 	}
-	_, err := os.Stat(filepath.Join(root, p))
-	return err == nil
+	return filepath.Join(root, p)
 }
 
 // buildSuggestions returns high-level remediation hints based on the report.

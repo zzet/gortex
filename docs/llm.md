@@ -29,10 +29,14 @@ The backend is chosen by the `llm.provider` key. Every provider except `local` i
 
 ## Configuration
 
-The `llm:` block goes in `~/.gortex/config.yaml` or a per-repo `.gortex.yaml` (repo-local wins per field, global fills the rest). Configure only the provider you use:
+The `llm:` block goes in `~/.gortex/config.yaml`. A repository's own `.gortex.yaml` — including one in the directory the daemon or `gortex mcp` starts in — is ignored for `llm:` (and for `embedding.provider` / `api_url` / `api_model`) unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1` is set in the daemon's environment, so a cloned repository cannot choose which program runs or where your prompts and keys go. When that variable is set, repo-local values win per field and the global file fills the rest.
+
+> If you kept an `llm:` block in a repository's `.gortex.yaml`, move it to `~/.gortex/config.yaml`, or set `GORTEX_ALLOW_LOCAL_PROVIDERS=1` in the daemon's environment. The daemon logs a warning naming the settings it ignored.
+
+Configure only the provider you use:
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# ~/.gortex/config.yaml
 llm:
   provider: local            # local | anthropic | openai | azure | ollama | claudecli | codex | copilot | cursor | opencode | gemini | bedrock | deepseek | requesty | <custom>
   max_steps: 16              # agent tool-loop cap (provider-agnostic)
@@ -93,7 +97,7 @@ llm:
     # timeout_seconds: 180
 
   gemini:                    # provider: gemini — Google Gemini generateContent REST
-    model: gemini-2.5-pro
+    model: gemini-3.8-flash  # default when omitted
     api_key_env: GEMINI_API_KEY
     # base_url: https://generativelanguage.googleapis.com
 
@@ -121,6 +125,14 @@ llm:
     simple_model: claude-haiku-4-5    # low-complexity runs (empty = configured model)
     complex_model: claude-opus-4-7    # multi-hop / refactor-scale runs
 ```
+
+Set `llm.gemini.model` to choose a model. `GORTEX_LLM_MODEL` overrides that
+setting. Google's API routes the old `gemini-2.5-pro` endpoint to
+`gemini-3.8-flash`. Gortex estimates for `gemini-3.8-flash` use the standard
+input list rate of $1.50 per million tokens. Google lists an introductory
+input rate of $0.75 per million through December 31, 2026.
+[Google deprecations](https://aistudio.google.com/docs/deprecations#gemini-2.5-pro-models) ·
+[Google pricing](https://aistudio.google.com/docs/whats-new-gemini-3.8#pricing)
 
 **`claudecli` headless defaults.** A `claude -p` spawn otherwise loads the user's whole interactive configuration, none of which a one-shot completion wants. The provider therefore passes, by default:
 
@@ -175,6 +187,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |
 | `llm-buzz` | `https://api.llm.buzz/api/v1` | `openai/gpt-5.4-mini` | `LLM_BUZZ_API_KEY` | `frontier` |
 | `llmtr` | `https://llmtr.com/v1` | `qwen/qwen3.8-flash` | `LLMTR_API_KEY` | `frontier` |
+| `morse` | `https://inference.trymorse.ai/v1` | `deepseek-ai/deepseek-v4.1-flash-uncensored` | `MORSE_API_KEY` | `frontier` |
 | `opper` | `https://api.opper.ai/v3/compat` | `gpt-6.1-terra` | `OPPER_API_KEY` | `frontier` |
 | `requesty` | `https://router.requesty.ai/v1` (EU: `https://router.eu.requesty.ai/v1`) | `openai/gpt-4o-mini` | `REQUESTY_API_KEY` | `frontier` |
 | `runcrate` | `https://api.runcrate.ai/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` | `frontier` |

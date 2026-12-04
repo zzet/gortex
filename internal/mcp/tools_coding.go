@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/rerank"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tokens"
 )
 
@@ -538,7 +539,7 @@ func (s *Server) handleGetEditingContext(ctx context.Context, req mcp.CallToolRe
 				if absPath, rerr := s.resolveNodePath(ctx, anchor); rerr == nil {
 					if content, ok := s.overlayContentFor(ctx, absPath); ok {
 						fileBytes = []byte(content)
-					} else if b, ferr := os.ReadFile(absPath); ferr == nil {
+					} else if b, ferr := s.readFileWithinRepo(ctx, absPath); ferr == nil {
 						fileBytes = b
 					}
 				}
@@ -905,7 +906,15 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	node := s.engineFor(ctx).GetSymbol(id)
-	if node == nil {
+	if node == nil || !s.nodeInSessionScope(ctx, node) {
+		// During bulk admission, a miss and a scoped-out node must carry
+		// the same retryable result. Suggestions need the missing indexes.
+		if s.BulkQueryIndexesUnavailable() {
+			return bulkQueryLoadingError(), nil
+		}
+		if node != nil {
+			return mcp.NewToolResultError("symbol not found: " + id), nil
+		}
 		removed, err := s.removedByPendingProjection(ctx, req, id)
 		if errors.Is(err, errProjectedSourceMoved) {
 			return nil, err
@@ -920,12 +929,6 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return pending, nil
 		}
 		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
-	}
-	// A by-id fetch must not cross the session's workspace boundary —
-	// reported the same as a genuine miss so the boundary isn't
-	// probeable.
-	if !s.nodeInSessionScope(ctx, node) {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
 	sess := s.sessionFor(ctx)
 	afterFreshSymbolAcceptance(ctx, func() {
@@ -960,7 +963,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	// Multi-repo mode is the source of truth — node.RepoPrefix names
 	// the owning repo and MultiIndexer holds its RootPath. Single-repo
 	// mode falls back to the lone indexer's RootPath. Bare-relative
-	// paths must never reach readLines: os.Open would resolve them
+	// paths must never reach a disk read: os.Open would resolve them
 	// against the daemon process cwd, which is unrelated to any repo
 	// and silently produces wrong results.
 	var (
@@ -1033,7 +1036,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	// Withhold secret-shaped values when serving a config / data-leaf symbol
 	// (e.g. a populated .env / yaml key) unless the caller opts out.
 	secretsRedacted := false
-	if red, did := s.maybeRedactConfigLeaf(node.Language, node.FilePath, req.GetBool("allow_secrets", false), source); did {
+	if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
 		source = red
 		secretsRedacted = true
 	}
@@ -1093,7 +1096,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		omissions = append(omissions, omission("secrets_withheld",
 			"secret-shaped values in this config symbol were withheld; pass allow_secrets:true to read them"))
 	}
-	// The disk path decodes inside readLines; this bounded probe only
+	// The disk path decodes inside linesFromDisk; this bounded probe only
 	// decides whether to say so.
 	if utf16Served || (absPath != "" && fileLooksUTF16(absPath)) {
 		omissions = append(omissions, utf16DecodedOmission())
@@ -1126,18 +1129,15 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	return s.respondJSONOrTOON(ctx, req, result)
 }
 
-// readLines reads lines from a file, with optional context lines above/below.
-// Returns the source text, the first line number, the total file size in characters
-// (for token savings estimation), and any error.
+// linesFromDisk slices file bytes read from disk to a line range, with
+// optional context lines above/below. Returns the source text, the first line
+// number, the total file size in characters (for token savings estimation),
+// and any error.
 //
-// Disk path only — used by helpers that have no MCP request context.
-// Production handlers should call (*Server).readLinesForCtx so the
-// editor-buffer overlay is honoured when active.
-func readLines(path string, startLine, endLine, contextLines int) (string, int, int, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", 0, 0, err
-	}
+// It takes bytes rather than a path so the only way to reach it from a
+// graph-resolved path is (*Server).readLinesForCtx, which confines the read to
+// the indexed repository roots.
+func linesFromDisk(raw []byte, startLine, endLine, contextLines int) (string, int, int, error) {
 	// Decode a UTF-16 source before line-scanning (#846): the graph holds
 	// symbols extracted from decoded text, so this path must serve the
 	// same text or discovery and reads disagree. Identity for every other
@@ -1169,23 +1169,28 @@ func readLines(path string, startLine, endLine, contextLines int) (string, int, 
 	return strings.Join(lines, "\n"), from, totalChars, nil
 }
 
-// readLinesForCtx is the overlay-aware counterpart to readLines.
-// When ctx carries an editor-overlay view AND the path is covered by
-// the overlay, the buffer content is used instead of reading from
-// disk — so get_symbol_source / get_editing_context / smart_context
-// return the editor's unsaved view of the file. Falls back to
-// readLines transparently when no overlay applies.
+// readLinesForCtx reads a line range of a graph-resolved file for a handler
+// that serves it. When ctx carries an editor-overlay view AND the path is
+// covered by the overlay, the buffer content is used instead of reading from
+// disk — so get_symbol_source / get_editing_context / smart_context return the
+// editor's unsaved view of the file. Otherwise the disk read is confined to the
+// indexed repository roots (readFileWithinRepo): a file swapped for a link out
+// of the repository after indexing is refused, not followed.
 func (s *Server) readLinesForCtx(ctx context.Context, absPath string, startLine, endLine, contextLines int) (string, int, int, error) {
 	content, ok := s.overlayContentFor(ctx, absPath)
 	if !ok {
-		return readLines(absPath, startLine, endLine, contextLines)
+		raw, err := s.readFileWithinRepo(ctx, absPath)
+		if err != nil {
+			return "", 0, 0, err
+		}
+		return linesFromDisk(raw, startLine, endLine, contextLines)
 	}
 	return extractLinesFromContent(content, startLine, endLine, contextLines)
 }
 
-// extractLinesFromContent applies the same line-slicing logic readLines
-// uses to an in-memory buffer. Kept separate from readLines so the
-// disk path stays a single os.Open / Scanner loop.
+// extractLinesFromContent applies the same line-slicing logic linesFromDisk
+// uses to an in-memory buffer. Kept separate from linesFromDisk so the
+// disk path stays a single Scanner loop.
 func extractLinesFromContent(content string, startLine, endLine, contextLines int) (string, int, int, error) {
 	from := startLine - contextLines
 	if from < 1 {
@@ -1201,7 +1206,7 @@ func extractLinesFromContent(content string, startLine, endLine, contextLines in
 	if totalChars > 0 {
 		// strings.Split adds a phantom trailing entry when the
 		// content ends with a newline; account for the over-count by
-		// trimming one byte (matches readLines which counts the
+		// trimming one byte (matches linesFromDisk which counts the
 		// trailing \n only when Scanner produced a line for it).
 		totalChars--
 	}
@@ -1337,6 +1342,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
+					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
+						source = red
+					}
 					entry["source"] = source
 					entry["from_line"] = fromLine
 					pending = append(pending, pendingSavings{
@@ -1579,12 +1587,18 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	for _, t := range targets {
 		if strings.HasSuffix(t.File, "_test.go") {
 			dir := filepath.Dir(t.File)
+			pkg, pkgOK := textsafe.ShellQuote("./" + filepath.ToSlash(dir) + "/")
+			if !pkgOK {
+				continue // never build a command around a path with control characters
+			}
 			if len(t.Functions) > 0 {
-				runCommands = append(runCommands,
-					fmt.Sprintf("go test -run %s ./%s/", strings.Join(t.Functions, "|"), dir))
+				names, namesOK := textsafe.ShellQuote(strings.Join(t.Functions, "|"))
+				if !namesOK {
+					continue
+				}
+				runCommands = append(runCommands, fmt.Sprintf("go test -run %s %s", names, pkg))
 			} else {
-				runCommands = append(runCommands,
-					fmt.Sprintf("go test ./%s/", dir))
+				runCommands = append(runCommands, fmt.Sprintf("go test %s", pkg))
 			}
 		}
 	}
@@ -1609,16 +1623,16 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		}
 		for _, t := range targets {
 			if len(t.Functions) > 0 {
-				fmt.Fprintf(&b, "%s %s\n", t.File, strings.Join(t.Functions, " "))
+				fmt.Fprintf(&b, "%s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
 			} else {
-				fmt.Fprintf(&b, "%s\n", t.File)
+				fmt.Fprintf(&b, "%s\n", compactField(t.File))
 			}
 		}
 		for _, c := range runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
 		if len(uncovered) > 0 {
-			fmt.Fprintf(&b, "uncovered: %s\n", strings.Join(uncovered, " "))
+			fmt.Fprintf(&b, "uncovered: %s\n", compactField(strings.Join(uncovered, " ")))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
@@ -1704,7 +1718,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 		if absPath, err := s.resolveNodePath(ctx, node); err == nil {
 			if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
 				source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
-				result["example_source"] = elideSourceForPattern(source, maxSourceLines)
+				result["example_source"] = elideSourceForPattern(s.redactNodeForRead(node, source), maxSourceLines)
 			}
 		}
 	}
@@ -1754,7 +1768,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 				if ns, err := s.readNodeSource(ctx, cn, absPath); err == nil {
 					source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
 					entry["start_line"] = ns.startLine
-					entry["source"] = elideSourceForPattern(source, maxSourceLines)
+					entry["source"] = elideSourceForPattern(s.redactNodeForRead(cn, source), maxSourceLines)
 				}
 			}
 		}
@@ -1786,7 +1800,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 					if ns, err := s.readNodeSource(ctx, tn, absPath); err == nil {
 						source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
 						entry["start_line"] = ns.startLine
-						entry["source"] = elideSourceForPattern(source, maxSourceLines)
+						entry["source"] = elideSourceForPattern(s.redactNodeForRead(tn, source), maxSourceLines)
 					}
 				}
 			}
@@ -2300,7 +2314,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 				if ns, err := s.readNodeSource(ctx, sym, absPath); err == nil {
 					source, _, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
 					entry["start_line"] = ns.startLine
-					if red, did := s.maybeRedactConfigLeaf(sym.Language, sym.FilePath, false, source); did {
+					if red, did := s.maybeRedactNodeSource(sym, false, source); did {
 						source = red
 					}
 					entry["source"] = source
@@ -2795,7 +2809,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	// 1. The definition itself.
 	// A successful rewrite implies a non-empty line, so an unreadable line
 	// (readSingleLineAt returns "") is skipped by the same check.
-	defLine := readSingleLineAt(resolvePath(node.FilePath), node.StartLine)
+	defLine := s.readSingleLineAt(ctx, resolvePath(node.FilePath), node.StartLine)
 	if newText, ok := rewrite(defLine); ok {
 		key := fmt.Sprintf("%s:%d", node.FilePath, node.StartLine)
 		if !editSeen[key] {
@@ -2818,7 +2832,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 			continue
 		}
 		// Read the source line at the reference.
-		srcLine := readSingleLineAt(resolvePath(edge.FilePath), edge.Line)
+		srcLine := s.readSingleLineAt(ctx, resolvePath(edge.FilePath), edge.Line)
 		newText, ok := rewrite(srcLine)
 		if !ok {
 			continue
@@ -2852,7 +2866,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 			// Check if the member's ID contains the old type name (e.g. "file.go::TypeName.MethodName").
 			if strings.Contains(memberNode.ID, oldName+".") {
 				// The receiver line may mention the type name.
-				srcLine := readSingleLineAt(resolvePath(memberNode.FilePath), memberNode.StartLine)
+				srcLine := s.readSingleLineAt(ctx, resolvePath(memberNode.FilePath), memberNode.StartLine)
 				if newText, ok := rewrite(srcLine); ok {
 					key := fmt.Sprintf("%s:%d", memberNode.FilePath, memberNode.StartLine)
 					if !editSeen[key] {
@@ -2880,7 +2894,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		// like "TestValidateToken" that contain the old name.
 		for _, n := range usages.Nodes {
 			if n.FilePath == edge.FilePath && strings.Contains(n.Name, oldName) {
-				srcLine := readSingleLineAt(resolvePath(n.FilePath), n.StartLine)
+				srcLine := s.readSingleLineAt(ctx, resolvePath(n.FilePath), n.StartLine)
 				if srcLine == "" {
 					continue
 				}
@@ -3004,7 +3018,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	}
 	ctx, releaseMutation, lockErr := acquireMutationPaths(ctx, absPaths)
 	if lockErr != nil {
-		return mcp.NewToolResultError("rename cancelled while waiting for exclusive file access: " + lockErr.Error()), nil
+		return mcp.NewToolResultError(mutationLockError("rename", lockErr)), nil
 	}
 	defer releaseMutation()
 
@@ -3095,7 +3109,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError("edit cancelled while waiting for exclusive file access: " + lockErr.Error()), nil
+		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
 	}
 	defer releaseMutation()
 
@@ -3114,7 +3128,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// patch operate on the same byte snapshot so a concurrent
 	// writer cannot wedge a diff between the SHA we accept and the
 	// content we splice into.
-	content, err := os.ReadFile(absPath)
+	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}
@@ -3245,15 +3259,16 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 }
 
 // readSingleLineAt reads a single line from an absolute filesystem path.
-// Returns "" on error. Caller is responsible for resolving relative graph
+// Returns "" on error, and for a path whose real location is outside the
+// indexed repository roots. Caller is responsible for resolving relative graph
 // paths to abs first (via Server.resolveGraphPath / resolveNodePath) so a
 // missing repo root surfaces as an error instead of silently opening the
 // wrong file relative to the daemon process CWD.
-func readSingleLineAt(absPath string, lineNum int) string {
-	if absPath == "" {
+func (s *Server) readSingleLineAt(ctx context.Context, absPath string, lineNum int) string {
+	if absPath == "" || s.guardSymlinkWithinRepo(ctx, absPath) != nil {
 		return ""
 	}
-	f, err := os.Open(absPath)
+	f, err := openRegularFile(absPath)
 	if err != nil {
 		return ""
 	}
