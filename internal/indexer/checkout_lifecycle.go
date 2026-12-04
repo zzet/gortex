@@ -1717,6 +1717,8 @@ type ReloadResult struct {
 	// Refreshed is the number of tracked repositories whose per-repo config
 	// was re-read.
 	Refreshed int
+	// Errors lists registration and owner-transfer failures that did not abort the reload.
+	Errors []string
 }
 
 // ApplyReload brings the tracked set in line with the configuration file.
@@ -1797,6 +1799,9 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		}
 		wanted[config.ResolvePrefix(entry)] = true
 		res, err := l.Register(ctx, entry, TrackSourceConfig)
+		if res.Prefix != "" {
+			wanted[res.Prefix] = true
+		}
 		if err = errors.Join(err, res.CatalogErr); err != nil {
 			reloadErrs = append(reloadErrs, err)
 			l.logger.Warn("reload: track failed",
@@ -1804,9 +1809,6 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			continue
 		}
 		out.Added++
-		if res.Prefix != "" {
-			wanted[res.Prefix] = true
-		}
 	}
 
 	for prefix, meta := range l.mi.AllMetadata() {
@@ -1866,7 +1868,10 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			out.Removed++
 		}
 	}
-	return out, errors.Join(reloadErrs...)
+	for _, err := range reloadErrs {
+		out.Errors = append(out.Errors, err.Error())
+	}
+	return out, nil
 }
 
 // retireOnReload applies the reconciler's retirement rule to one prefix that

@@ -88,12 +88,19 @@ func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map
 		m, ok, err := l.stageBareOwner(ctx, i, entry)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("stage configured bare repository %s: %w", prefix, err))
-			pending[prefix] = true
 			continue
 		}
 		if ok {
 			run(m)
 		}
+	}
+	// A refused stage leaves no record, so its entry registers as before; a stage that committed one stays protected.
+	markers, err = l.catalog.ListPendingBareOwnerTransitions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range markers {
+		pending[m.Graph.RepoPrefix] = true
 	}
 	return pending, errors.Join(failures...)
 }

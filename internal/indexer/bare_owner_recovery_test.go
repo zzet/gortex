@@ -183,8 +183,17 @@ func TestBareOwnerRejectsOnlyRemainingWorktreeFallback(t *testing.T) {
 	git(f.common, "symbolic-ref", "HEAD", "refs/heads/elsewhere")
 	pending, err := f.lc.RecoverPublishedBareOwners(t.Context())
 	require.ErrorContains(t, err, "bare HEAD branch")
-	require.True(t, pending["src"])
+	require.Empty(t, pending)
 	_, ok, err := f.catalog.BareOwnerTransition(t.Context(), f.graphID)
+	require.NoError(t, err)
+	require.False(t, ok)
+	// Without a transfer record the entry keeps its pre-existing registration and reload reports the refusal.
+	out, err := f.lc.ApplyReload(t.Context())
+	require.NoError(t, err)
+	require.NotEmpty(t, out.Errors)
+	require.Zero(t, out.Added)
+	require.NotNil(t, f.mi.GetMetadata("src"))
+	_, ok, err = f.catalog.BareOwnerTransition(t.Context(), f.graphID)
 	require.NoError(t, err)
 	require.False(t, ok)
 }
