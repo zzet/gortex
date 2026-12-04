@@ -153,9 +153,15 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	if req.importBatch {
 		req.contentProof.disable()
 	}
-	mayUseAliases, err := deltaMayUseAliases(ctx, &req)
-	if err != nil {
-		return 0, BuildReport{}, err
+	// A partial import may have pinned resolution using the entire dirty
+	// sample. Its one-file batch can omit the JS/TS paths that needed it.
+	mayUseAliases := req.deltaResolution != nil
+	var err error
+	if !mayUseAliases {
+		mayUseAliases, err = deltaMayUseAliases(ctx, &req)
+		if err != nil {
+			return 0, BuildReport{}, err
+		}
 	}
 	for _, change := range req.Changes {
 		manifest := dependencyManifestPath(change.Path)
