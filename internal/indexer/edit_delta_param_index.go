@@ -147,7 +147,7 @@ func (p *editDeltaParamIndex) index(g graph.Store, callees map[string]struct{}) 
 			if admittableCost > 0 {
 				if p.allowEvict {
 					req := min(admittableCost, limit)
-					if req > 0 && !editDeltaBudget.HasHeadroom(req) {
+					if req > 0 && !editDeltaBudget.HasHeadroom(req) && !editDeltaKeyInvalidated(p.key) {
 						evictEditDeltaForHeadroom(p.key, p.key, req, false)
 					}
 				}
@@ -156,7 +156,7 @@ func (p *editDeltaParamIndex) index(g graph.Store, callees map[string]struct{}) 
 				editDeltaStackReg.mu.Lock()
 				if editDeltaBudget.Limit() > 0 {
 					curEntry := editDeltaStackReg.byKey[p.key]
-					if (p.allowEvict || curEntry != nil) && !editDeltaKeyStoreClosed(p.key) {
+					if (p.allowEvict || curEntry != nil) && !editDeltaKeyInvalidated(p.key) {
 						for i, id := range missingIDs {
 							if curEntry != nil && curEntry.paramIndex != nil {
 								if _, exists := curEntry.paramIndex[id]; exists {

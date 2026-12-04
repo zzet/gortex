@@ -447,22 +447,24 @@ func getOrCreateStackEntryLocked(key string) (entry *editDeltaStackEntry, detach
 
 // editDeltaBaseCache returns the stack's BaseProjectionCache, creating it on
 // first use. Returns an unregistered disabled cache when caching is disabled
-// or key's store has closed.
+// or key is invalidated (its store closed, or a generation of it retired or
+// corrected).
 func editDeltaBaseCache(key string) *graph.BaseProjectionCache {
 	return editDeltaBaseCacheFor(key, nil)
 }
 
 // editDeltaBaseCacheFor is editDeltaBaseCache for a key of store: an
 // unregistered disabled cache, and no registry entry, once store reports
-// Closed. The check runs under editDeltaStackReg.mu, which the StoreClosed
-// eviction takes after the store's Closed flag is set.
+// Closed or key is recorded invalidated. The check runs under
+// editDeltaStackReg.mu, which the invalidation's eviction takes after the
+// store's Closed flag is set and the invalidation is recorded.
 func editDeltaBaseCacheFor(key string, store any) *graph.BaseProjectionCache {
 	if editDeltaBudget.Limit() <= 0 {
 		return graph.NewBaseProjectionCacheWithBudget(0, editDeltaBudget, nil)
 	}
 	editDeltaStackReg.mu.Lock()
 	limit := editDeltaBudget.Limit()
-	if limit <= 0 || editDeltaStoreClosedFor(key, store) {
+	if limit <= 0 || editDeltaInvalidatedFor(key, store) {
 		editDeltaStackReg.mu.Unlock()
 		return graph.NewBaseProjectionCacheWithBudget(0, editDeltaBudget, nil)
 	}
@@ -480,11 +482,11 @@ func editDeltaBaseCacheFor(key string, store any) *graph.BaseProjectionCache {
 
 // editDeltaBaseCacheForPrewarm admits a stack for speculative prewarm without
 // evicting any active stack or creating shell entries when headroom is below
-// reserve, the stack count cap is full, or store has closed.
+// reserve, the stack count cap is full, or key is invalidated.
 func editDeltaBaseCacheForPrewarm(key string, store any, reserve int64) (*graph.BaseProjectionCache, bool) {
 	editDeltaStackReg.mu.Lock()
 	limit := editDeltaBudget.Limit()
-	if limit <= 0 || editDeltaStoreClosedFor(key, store) {
+	if limit <= 0 || editDeltaInvalidatedFor(key, store) {
 		editDeltaStackReg.mu.Unlock()
 		return nil, false
 	}
@@ -811,7 +813,7 @@ func resetAllEditDeltaStackCaches() {
 	resetEditDeltaPriorFingerprints()
 	editDeltaPrewarmed.Clear()
 	resetEditDeltaChainLayers()
-	resetEditDeltaClosedStores()
+	resetEditDeltaInvalidated()
 }
 
 // forgetEditDeltaStacksForGeneration routes Materializer.ForgetGeneration into
@@ -849,11 +851,9 @@ func handleEditDeltaGenerationInvalidationWith(ev store_sqlite.GenerationInvalid
 	}
 	editDeltaCacheInvalidations.Add(1)
 	// Before any cache is evicted: an admission checking under a cache's lock
-	// then either lands before that cache's eviction below or sees the store
-	// closed (edit_delta_closed_stores.go).
-	if ev.Kind == store_sqlite.GenerationInvalidationStoreClosed {
-		markEditDeltaStoreClosed(ev.StoreCore)
-	}
+	// then either lands before that cache's eviction below or sees its key
+	// invalidated (edit_delta_invalidated_keys.go).
+	recordEditDeltaInvalidation(ev, authoritative)
 
 	// 1. Unified stack registry.
 	var detached []*graph.BaseProjectionCache

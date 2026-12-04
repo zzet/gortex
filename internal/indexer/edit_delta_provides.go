@@ -96,14 +96,14 @@ func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict 
 			need = newBytes - oldBytes
 		}
 		editDeltaStackReg.mu.Unlock()
-		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) {
+		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) && !editDeltaKeyInvalidated(key) {
 			evictEditDeltaForHeadroom(key, key, need, false)
 		}
 	}
 
 	var detached []*graph.BaseProjectionCache
 	editDeltaStackReg.mu.Lock()
-	if editDeltaBudget.Limit() > 0 && !editDeltaKeyStoreClosed(key) {
+	if editDeltaBudget.Limit() > 0 && !editDeltaKeyInvalidated(key) {
 		entry := editDeltaStackReg.byKey[key]
 		if entry != nil && entry.hasProvides {
 			oldBytes := entry.providesBytes

@@ -88,7 +88,7 @@ func (s editDeltaBelowRowsSource) keptRows(path string) ([]*graph.Node, []*graph
 		recorded: recEdges,
 		bytes:    cost,
 	}
-	if !s.noEvict && cost <= limit && !editDeltaBudget.HasHeadroom(cost) {
+	if !s.noEvict && cost <= limit && !editDeltaBudget.HasHeadroom(cost) && !editDeltaKeyInvalidated(s.key) {
 		evictEditDeltaForHeadroom(s.key, s.key, cost, false)
 	}
 
@@ -97,7 +97,7 @@ func (s editDeltaBelowRowsSource) keptRows(path string) ([]*graph.Node, []*graph
 	editDeltaStackReg.mu.Lock()
 	if editDeltaBudget.Limit() > 0 {
 		entry := editDeltaStackReg.byKey[s.key]
-		if (!s.noEvict || entry != nil) && !editDeltaKeyStoreClosed(s.key) {
+		if (!s.noEvict || entry != nil) && !editDeltaKeyInvalidated(s.key) {
 			exists := entry != nil && entry.belowRows != nil
 			if exists {
 				_, exists = entry.belowRows[path]

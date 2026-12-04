@@ -166,7 +166,7 @@ func editDeltaPriorEdgesWithEvict(dw *graph.DeltaWriter, key string, allowEvict 
 				}
 				if admittableCost > 0 && allowEvict {
 					req := min(admittableCost, limit)
-					if req > 0 && !editDeltaBudget.HasHeadroom(req) {
+					if req > 0 && !editDeltaBudget.HasHeadroom(req) && !editDeltaKeyInvalidated(key) {
 						evictEditDeltaForHeadroom(key, key, req, false)
 					}
 				}
@@ -178,7 +178,7 @@ func editDeltaPriorEdgesWithEvict(dw *graph.DeltaWriter, key string, allowEvict 
 					curLimit := editDeltaBudget.Limit()
 					curPriorMax := perStackMaxBytes(curLimit) / 4
 					entry := editDeltaStackReg.byKey[key]
-					if curLimit > 0 && curPriorMax > 0 && (allowEvict || entry != nil) && !editDeltaKeyStoreClosed(key) {
+					if curLimit > 0 && curPriorMax > 0 && (allowEvict || entry != nil) && !editDeltaKeyInvalidated(key) {
 						var curGen uint64
 						var batchBytes int64
 						if entry != nil {

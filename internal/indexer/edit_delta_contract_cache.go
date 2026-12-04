@@ -214,7 +214,7 @@ func wholeStack(base graph.Reader) graph.Reader {
 func installEditDeltaStackCache(dw *graph.DeltaWriter, base graph.Reader, store any) (keyBase, cacheBase graph.Reader) {
 	keyBase, cacheBase = base, base
 	// A live store at an address a closed one held has its token cleared
-	// before any of its keys are admitted (edit_delta_closed_stores.go).
+	// before any of its keys are admitted (edit_delta_invalidated_keys.go).
 	editDeltaStoreLive(store)
 	if layer, ok := base.(commitLayerBase); ok && layer.chainDepth > 0 {
 		if key, ok := editDeltaBaseCacheKey(base, store); ok {
@@ -431,14 +431,14 @@ func storeEditDeltaContractRegistryFor(key, keepBaseKey string, list []contracts
 			break
 		}
 		editDeltaContractCache.Unlock()
-		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) {
+		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) && !editDeltaMetaInvalidated(meta) {
 			evictEditDeltaForHeadroom(key, keepBaseKey, need, true)
 		}
 	}
 
 	editDeltaContractCache.Lock()
 	defer editDeltaContractCache.Unlock()
-	if editDeltaBudget.Limit() <= 0 || editDeltaMetaStoreClosed(meta) {
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaInvalidated(meta) {
 		return
 	}
 	idx := -1

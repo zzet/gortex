@@ -259,10 +259,10 @@ func (c *CheckoutCoordinator) prewarmEditDeltaStackOnce(commitGeneration int64) 
 }
 
 // admitEditDeltaPrewarmMarker records a stack's prewarm marker; false when it
-// is already recorded or store has closed. The markers are a sync.Map with no
-// lock to check under, so the closed check follows the store: a StoreClosed
-// eviction that records the store after the check ranges over the map after
-// the marker is in it, and one that recorded it before is seen by the check.
+// is already recorded, store has closed or the stack is invalidated. The
+// markers are a sync.Map with no lock to check under, so the check follows
+// the store: an invalidation recorded after the check ranges over the map
+// after the marker is in it, and one recorded before is seen by the check.
 func admitEditDeltaPrewarmMarker(marker, stackKey string, store any) bool {
 	if !editDeltaStoreLive(store) {
 		return false
@@ -271,7 +271,7 @@ func admitEditDeltaPrewarmMarker(marker, stackKey string, store any) bool {
 	if _, already := editDeltaPrewarmed.LoadOrStore(marker, meta); already {
 		return false
 	}
-	if editDeltaMetaStoreClosed(meta) {
+	if editDeltaMetaInvalidated(meta) {
 		editDeltaPrewarmed.Delete(marker)
 		return false
 	}

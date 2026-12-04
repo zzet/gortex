@@ -90,14 +90,14 @@ func storeEditDeltaDepsWithEvict(stackKey, repo string, rows []graph.RepoNodeIde
 			}
 		}
 		editDeltaStackReg.mu.Unlock()
-		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) {
+		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) && !editDeltaKeyInvalidated(stackKey) {
 			evictEditDeltaForHeadroom(stackKey, stackKey, need, false)
 		}
 	}
 
 	var detached []*graph.BaseProjectionCache
 	editDeltaStackReg.mu.Lock()
-	if editDeltaBudget.Limit() > 0 && !editDeltaKeyStoreClosed(stackKey) {
+	if editDeltaBudget.Limit() > 0 && !editDeltaKeyInvalidated(stackKey) {
 		entry := editDeltaStackReg.byKey[stackKey]
 		var existing depCacheEntry
 		hasExisting := false
