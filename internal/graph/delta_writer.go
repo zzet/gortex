@@ -402,7 +402,7 @@ func (g *Graph) materializeRows(nodes []*Node, edges []*Edge) {
 					continue
 				}
 			}
-			inserted, _ := addEdgeToBucket(s.outEdges, s.outEdgeKeys, s.outEdgeIdx, e.From, e)
+			inserted, _ := addEdgeToBucket(s.outEdges, s.outEdgeKeys, s.outEdgeIdx, e.From, e, 0)
 			if inserted {
 				var srcRepo string
 				if src, ok := s.nodes[e.From]; ok && src != nil {
@@ -421,7 +421,7 @@ func (g *Graph) materializeRows(nodes []*Node, edges []*Edge) {
 		s := g.shards[i]
 		s.mu.Lock()
 		for _, e := range inByShard[i] {
-			addEdgeToBucket(s.inEdges, s.inEdgeKeys, s.inEdgeIdx, e.To, e)
+			addEdgeToBucket(s.inEdges, s.inEdgeKeys, s.inEdgeIdx, e.To, e, smallIncomingEdgeBucket)
 		}
 		s.mu.Unlock()
 	}
