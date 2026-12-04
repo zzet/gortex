@@ -533,6 +533,8 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 // identifierFromTarget extracts the bare identifier from a resolver
 // target string. Mirrors the branches in resolveEdge: strips the
 // `*.` selector prefix and the `extern::<path>::` package qualifier.
+// Encoded JS/TS static receivers (`Buffer.from`) normalize to the
+// member name so the source locator positions on `from`, not `Buffer`.
 // Returns "" for shapes the LSP-hot-path can't handle (import::,
 // pyrel::, grpc:: — those are routed through dedicated passes).
 func identifierFromTarget(target string) string {
@@ -553,6 +555,9 @@ func identifierFromTarget(target string) string {
 		// LSP doesn't improve module-path resolution; let the
 		// dedicated passes own these.
 		return ""
+	}
+	if jsStaticReceiverTarget(target) {
+		return target[strings.LastIndex(target, ".")+1:]
 	}
 	return target
 }

@@ -5609,13 +5609,14 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
 		r.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
-	case e.Kind == graph.EdgeCalls && jsStaticReceiverTarget(target) && jsOrTSLang(langFromFilePath(e.FilePath)):
+	case e.Kind == graph.EdgeCalls && jsStaticReceiverTarget(target) && r.jsStaticReceiverRewriteOK(e):
 		// Bare constructor receivers are encoded in To (`Buffer.from`)
 		// so same-line sites keep distinct edge identities; resolve the
 		// terminal method with that receiver evidence still on Meta.
-		// Restricted to JS/TS: Julia module-qualified calls can share the
-		// same dotted spelling, and stripping the qualifier would bind a
-		// same-named local decoy.
+		// Restricted to JS/TS (and Vue/Svelte/Astro inline scripts whose
+		// FilePath keeps the host extension): Julia module-qualified
+		// calls can share the same dotted spelling, and stripping the
+		// qualifier would bind a same-named local decoy.
 		r.resolveMethodCall(e, target[strings.LastIndex(target, ".")+1:], stats)
 	case e.Kind == graph.EdgeProvides || e.Kind == graph.EdgeConsumes:
 		// DI-token reference — the target is a named value (injection

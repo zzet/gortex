@@ -361,3 +361,42 @@ func jsStaticReceiverTarget(target string) bool {
 	_, ok := jsStaticConstructorCategory[target[:dot]]
 	return ok
 }
+
+// jsStaticReceiverRewriteOK reports whether an encoded constructor.member
+// call (`Buffer.from`) should strip to the member for resolveMethodCall.
+// Plain .js/.ts paths qualify via extension. Vue/Svelte/Astro host files
+// keep the host extension on FilePath even when the edge came from an
+// inline <script> block — those still rewrite when the caller node carries
+// extractor provenance Meta["inline_script"]. Non-JS hosts (Julia, …)
+// keep the previous module-qualified spelling.
+func (r *Resolver) jsStaticReceiverRewriteOK(e *graph.Edge) bool {
+	if e == nil {
+		return false
+	}
+	if jsOrTSLang(langFromFilePath(e.FilePath)) {
+		return true
+	}
+	return r.inlineJSHostScriptEdge(e)
+}
+
+// inlineJSHostScriptEdge reports whether e was extracted from a JS/TS
+// inline script whose recorded FilePath is the host document.
+func (r *Resolver) inlineJSHostScriptEdge(e *graph.Edge) bool {
+	if e == nil {
+		return false
+	}
+	switch filepath.Ext(e.FilePath) {
+	case ".vue", ".svelte", ".astro":
+	default:
+		return false
+	}
+	source := r.nodeByID[e.From]
+	if source == nil {
+		source = r.graph.GetNode(e.From)
+	}
+	if source == nil || source.Meta == nil {
+		return false
+	}
+	v, _ := source.Meta["inline_script"].(bool)
+	return v
+}
