@@ -51,6 +51,10 @@ type sqliteWriteGate struct {
 	// there, holding nothing, while the WAL reclaim resets the log. The
 	// reclaim's own acquisitions (foreground=false) and TryLock never call it.
 	admit atomic.Pointer[func(context.Context) error]
+	// emergencyAdmit takes precedence over the background bound while an
+	// over-ceiling reclaim needs a writer gap. It is independent of the bound's
+	// kill switch and never runs for reclaim's own acquisitions.
+	emergencyAdmit atomic.Pointer[func(context.Context) error]
 }
 
 // gateEpoch anchors gateClock to the monotonic clock, so a wall-clock step
@@ -94,7 +98,11 @@ func (g *sqliteWriteGate) lockContext(ctx context.Context, foreground bool) erro
 		return err
 	}
 	if foreground {
-		if admit := g.admit.Load(); admit != nil {
+		if admit := g.emergencyAdmit.Load(); admit != nil {
+			if err := (*admit)(ctx); err != nil {
+				return err
+			}
+		} else if admit := g.admit.Load(); admit != nil {
 			if err := (*admit)(ctx); err != nil {
 				return err
 			}
@@ -105,6 +113,10 @@ func (g *sqliteWriteGate) lockContext(ctx context.Context, foreground bool) erro
 	owner := g.acquiringOwner()
 	select {
 	case <-g.token:
+		if err := ctx.Err(); err != nil {
+			g.token <- struct{}{}
+			return err
+		}
 		g.holder.Store(newHoldRecord())
 		g.attributeHold(owner)
 		return nil
