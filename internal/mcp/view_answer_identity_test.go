@@ -139,8 +139,10 @@ func TestWorktreeRiderNamesTheFilesItsLayersServe(t *testing.T) {
 	for _, file := range files {
 		got = append(got, file.(string))
 	}
-	require.Subset(t, got, []string{"repo/keep.go", "repo/top.go"},
-		"the rider does not name the files the worktree's own layers serve: %v", rider)
+	// The commit layer claims added.go and edit.go, the two working-tree
+	// layers keep.go and top.go.
+	require.ElementsMatch(t, []string{"repo/added.go", "repo/edit.go", "repo/keep.go", "repo/top.go"}, got,
+		"the rider does not name exactly the files the worktree's own layers serve: %v", rider)
 	require.Equal(t, int64(len(got)), riderInt(t, rider, "layer_file_count"))
 	require.Equal(t, worktreeLayerNote, rider["layer_note"])
 
@@ -150,6 +152,34 @@ func TestWorktreeRiderNamesTheFilesItsLayersServe(t *testing.T) {
 	for _, field := range []string{"layer_files", "layer_file_count", "layer_note"} {
 		require.NotContains(t, baseRider, field, "a base answer names worktree layer files: %v", baseRider)
 	}
+}
+
+// The committed base a worktree view composes over is a generation too, and it
+// claims every file of the repository. It is not one of the checkout's own
+// layers, so its files are not listed: on a 346-file repository whose worktree
+// changed two, the list named all 346.
+func TestWorktreeLayerFilesLeaveTheCommittedBaseOut(t *testing.T) {
+	stack := newViewStack(t)
+	d1, d2 := routeViewChain(t, stack)
+	base, handle, err := stack.store.BeginPayloadGeneration(context.Background(), store_sqlite.PayloadGenerationRequest{
+		OwnerKind:      "dedicated_graph",
+		GraphID:        stack.graphID,
+		LayerID:        "layer-dedicated-base",
+		GenerationKind: "dedicated",
+		TreeOID:        "tree-dedicated-base",
+		CreatedAt:      8000,
+	})
+	require.NoError(t, err)
+	handle.AddBatch([]*graph.Node{viewFileNode("repo/base-only.go", 3), viewFileNode("repo/keep.go", 9)}, nil)
+	require.NoError(t, handle.SetFileMasks([]store_sqlite.FileMask{
+		{RepoPrefix: "repo", FilePath: "repo/base-only.go", Mode: store_sqlite.OwnershipReplace},
+		{RepoPrefix: "repo", FilePath: "repo/keep.go", Mode: store_sqlite.OwnershipReplace},
+	}))
+	require.NoError(t, stack.store.PublishPayloadGeneration(context.Background(), base, 8500))
+
+	got := stack.srv.worktreeLayerFiles(context.Background(), []int64{base, stack.commit, d1, d2})
+	require.ElementsMatch(t, []string{"repo/added.go", "repo/edit.go", "repo/keep.go", "repo/top.go"}, got,
+		"the committed base's files were listed as the worktree's own")
 }
 
 // A view whose route moved after it was materialized still names its own
