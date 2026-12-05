@@ -37,12 +37,14 @@ func TestGraphImportTargetsBySourceFile(t *testing.T) {
 	require.ElementsMatch(t, []string{"import-a", "import-a", "pathless"}, want["a.go"])
 	require.Equal(t, []string{"other-recording-path"}, want["b.go"])
 
-	got := g.ImportTargetsBySourceFile(append(paths, "a.go"))
+	got, uncacheable := g.ImportTargetsBySourceFile(append(paths, "a.go"))
 	require.Equal(t, want, got)
+	require.Equal(t, map[string]struct{}{"a.go": {}, "b.go": {}}, uncacheable)
 
 	require.True(t, g.RemoveEdge("b", "pathless", EdgeImports))
 	g.AddEdge(&Edge{From: "b", To: "new-target", Kind: EdgeImports})
-	updated := g.ImportTargetsBySourceFile([]string{"a.go"})
+	updated, uncacheable := g.ImportTargetsBySourceFile([]string{"a.go"})
+	require.Equal(t, map[string]struct{}{"a.go": {}}, uncacheable)
 	require.ElementsMatch(t, []string{"import-a", "import-a", "new-target"}, updated["a.go"])
 	require.Equal(t, want, got)
 }

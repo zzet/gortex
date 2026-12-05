@@ -7447,12 +7447,14 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 		}
 	}
 	projectStart := time.Now()
+	var uncacheable map[string]struct{}
 	if len(projectFiles) > 0 {
 		var projected map[string][]string
 		complete := false
 		switch store := r.graph.(type) {
 		case *graph.Graph:
-			projected, complete = store.ImportTargetsBySourceFile(projectFiles), true
+			projected, uncacheable = store.ImportTargetsBySourceFile(projectFiles)
+			complete = true
 		case graph.ImportAdjacencyProjector:
 			projected, complete = store.ProjectImportAdjacency(projectFiles)
 		}
@@ -7466,7 +7468,9 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 			// ones absent from the result map — known-empty is knowledge
 			// too, else importless files re-project forever.
 			for _, filePath := range projectFiles {
-				adjacency[filePath] = projected[filePath]
+				if _, mismatched := uncacheable[filePath]; !mismatched {
+					adjacency[filePath] = projected[filePath]
+				}
 			}
 		}
 		for filePath, targets := range projected {
@@ -7493,7 +7497,8 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 
 	matchStart := time.Now()
 	for _, filePath := range missingFiles {
-		stable := true
+		_, mismatched := uncacheable[filePath]
+		stable := !mismatched
 		for _, targetID := range importsByFile[filePath] {
 			var importedDir string
 			switch {
