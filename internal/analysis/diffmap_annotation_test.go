@@ -34,6 +34,7 @@ func TestDiffAnnotationMapsToUseSiteOwner(t *testing.T) {
 	}{
 		{name: "first use only", hunks: []DiffHunk{{FilePath: "src/model.rs", StartLine: 3, EndLine: 3}}, want: []string{"first"}},
 		{name: "repeated use", hunks: []DiffHunk{{FilePath: "src/model.rs", StartLine: 8, EndLine: 8}}, want: []string{"second"}},
+		{name: "use outside index node's file", hunks: []DiffHunk{{FilePath: "src/other.rs", StartLine: 3, EndLine: 3}}, want: []string{"foreign"}},
 		{name: "owner and use deduped", hunks: []DiffHunk{{FilePath: "src/model.rs", StartLine: 3, EndLine: 5}}, want: []string{"first"}},
 		{name: "actual declaration", hunks: []DiffHunk{{FilePath: "src/model.rs", StartLine: 12, EndLine: 12}}, want: []string{"actual-declaration"}},
 		{name: "deleted file", files: []FileChange{{Path: "src/model.rs", Kind: FileDeleted}}, want: []string{"first", "second", "actual-declaration"}},
@@ -43,10 +44,16 @@ func TestDiffAnnotationMapsToUseSiteOwner(t *testing.T) {
 			var ids []string
 			for _, n := range diff.ChangedSymbols {
 				ids = append(ids, n.ID)
-				require.Equal(t, file, n.FilePath)
 			}
 			require.ElementsMatch(t, tc.want, ids)
-			require.Equal(t, []string{"src/model.rs"}, diff.ChangedFiles)
+			wantFile := "src/model.rs"
+			if len(tc.hunks) > 0 {
+				wantFile = tc.hunks[0].FilePath
+			}
+			require.Equal(t, []string{wantFile}, diff.ChangedFiles)
+			for _, n := range diff.ChangedSymbols {
+				require.Equal(t, "repo/"+wantFile, n.FilePath)
+			}
 		})
 	}
 	require.Len(t, g.GetInEdges(annotationID), 3, "shared annotation remains available for usage queries")
