@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -116,6 +118,185 @@ func TestWorktreeRiderNamesTheGenerationsThatAnswered(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, route.RouteEpoch, epoch, "the answer and the route disagree on the epoch the view pinned")
+}
+
+// A worktree answer says which files its own layers serve. "exact" means the
+// requested view answered, not that every link came from the same source: a
+// worktree is its base plus layers Gortex re-derives for the checkout, where a
+// whole-repository semantic provider (a compiler-made index) does not run. On
+// a C# repository a who-calls answer from a worktree came back as one guessed
+// caller, labelled exact, where the base gave 27 compiler-confirmed ones, and
+// nothing in the answer said so.
+func TestWorktreeRiderNamesTheFilesItsLayersServe(t *testing.T) {
+	stack := newViewStack(t)
+	routeViewChain(t, stack)
+
+	res, err := stack.callWithView(t, stack.worktreeRoot, "get_symbol", nil, captureReader(stack.srv, new(graph.Reader)))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	rider := resultFreshness(t, res)
+
+	files, _ := rider["layer_files"].([]any)
+	got := make([]string, 0, len(files))
+	for _, file := range files {
+		got = append(got, file.(string))
+	}
+	// The commit layer claims added.go and edit.go, the two working-tree
+	// layers keep.go and top.go.
+	require.ElementsMatch(t, []string{"repo/added.go", "repo/edit.go", "repo/keep.go", "repo/top.go"}, got,
+		"the rider does not name exactly the files the worktree's own layers serve: %v", rider)
+	require.Equal(t, int64(len(got)), riderInt(t, rider, "layer_file_count"))
+	require.Equal(t, worktreeLayerNote, rider["layer_note"])
+	require.NotContains(t, rider, "layer_files_truncated")
+
+	base, err := stack.callWithView(t, stack.repoRoot, "get_symbol", nil, captureReader(stack.srv, new(graph.Reader)))
+	require.NoError(t, err)
+	baseRider := resultFreshness(t, base)
+	for _, field := range []string{"layer_files", "layer_file_count", "layer_note"} {
+		require.NotContains(t, baseRider, field, "a base answer names worktree layer files: %v", baseRider)
+	}
+}
+
+// fakeLayerPaths is a generation layer reduced to the two questions the file
+// list asks. The embedded reader is nil: nothing else is called.
+type fakeLayerPaths struct {
+	graph.OverlayLayerReader
+	paths      []string
+	tombstones map[string]bool
+}
+
+func (f fakeLayerPaths) FilePaths() []string               { return f.paths }
+func (f fakeLayerPaths) IsTombstone(graphPath string) bool { return f.tombstones[graphPath] }
+
+func fakeLayerSource(kind string, paths []string, tombstones ...string) graphview.GenerationSource {
+	dead := map[string]bool{}
+	for _, path := range tombstones {
+		dead[path] = true
+	}
+	return graphview.GenerationSource{Kind: kind, Layer: fakeLayerPaths{paths: paths, tombstones: dead}}
+}
+
+// The committed base a worktree view composes over is a generation too, and it
+// claims every file of the repository. It is not one of the checkout's own
+// layers, so its files are not listed: on a 346-file repository whose worktree
+// changed two, the list named all 346. A file a layer only deletes is not one
+// it serves; a base file a working-tree layer replaces is.
+func TestWorktreeLayerFilesLeaveTheCommittedBaseOut(t *testing.T) {
+	shown, count := worktreeLayerFiles([]graphview.GenerationSource{
+		fakeLayerSource("dedicated", []string{"repo/base-only.go", "repo/keep.go"}),
+		fakeLayerSource("commit", []string{"repo/added.go", "repo/gone.go"}, "repo/gone.go"),
+		fakeLayerSource("dirty", []string{"repo/keep.go"}),
+		fakeLayerSource("dirty", []string{"repo/top.go"}),
+	})
+	require.Equal(t, []string{"repo/added.go", "repo/keep.go", "repo/top.go"}, shown,
+		"the list is not exactly the files the checkout's own layers serve")
+	require.Equal(t, 3, count)
+}
+
+// countedLayerPaths counts every question asked of a layer.
+type countedLayerPaths struct {
+	fakeLayerPaths
+	reads *int
+}
+
+func (c countedLayerPaths) FilePaths() []string {
+	*c.reads++
+	return c.fakeLayerPaths.FilePaths()
+}
+
+func (c countedLayerPaths) IsTombstone(graphPath string) bool {
+	*c.reads++
+	return c.fakeLayerPaths.IsTombstone(graphPath)
+}
+
+// The committed base sits below every one of the checkout's own layers, so it
+// can never be the highest claim on a path they claim, and a path only it
+// claims is not listed. Walking it cloned and compared every file of the
+// repository on each scoped worktree answer, only to discard them.
+func TestWorktreeLayerFilesNeverReadTheBase(t *testing.T) {
+	large := make([]string, 10_000)
+	for i := range large {
+		large[i] = fmt.Sprintf("repo/pkg%04d/file.go", i)
+	}
+	baseReads := 0
+	base := graphview.GenerationSource{Kind: "dedicated", Layer: countedLayerPaths{
+		fakeLayerPaths: fakeLayerPaths{paths: large}, reads: &baseReads,
+	}}
+	shown, count := worktreeLayerFiles([]graphview.GenerationSource{
+		base,
+		fakeLayerSource("commit", []string{"repo/pkg0001/file.go", "repo/pkg0002/file.go"}, "repo/pkg0002/file.go"),
+		fakeLayerSource("dirty", []string{"repo/pkg0003/file.go"}),
+	})
+	require.Equal(t, []string{"repo/pkg0001/file.go", "repo/pkg0003/file.go"}, shown)
+	require.Equal(t, 2, count)
+	require.Zero(t, baseReads, "the committed base's file list was read")
+}
+
+// The highest layer that claims a path decides it, as the composed reader
+// does. A working-tree layer that deletes a file the commit layer replaced
+// hides it, so the answer has no such file and the list must not name it; a
+// working-tree layer that restores a file the commit layer deleted serves it.
+func TestWorktreeLayerFilesFollowTheHighestLayer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		layers []graphview.GenerationSource
+		want   []string
+	}{
+		{"upper layer deletes a lower replacement", []graphview.GenerationSource{
+			fakeLayerSource("commit", []string{"repo/edit.go", "repo/kept.go"}),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}, "repo/edit.go"),
+		}, []string{"repo/kept.go"}},
+		{"upper layer restores a lower deletion", []graphview.GenerationSource{
+			fakeLayerSource("commit", []string{"repo/edit.go", "repo/kept.go"}, "repo/edit.go"),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}),
+		}, []string{"repo/edit.go", "repo/kept.go"}},
+		{"later working-tree layer deletes an earlier one's file", []graphview.GenerationSource{
+			fakeLayerSource("commit", []string{"repo/kept.go"}),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}),
+			fakeLayerSource("dirty", []string{"repo/edit.go"}, "repo/edit.go"),
+		}, []string{"repo/kept.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shown, count := worktreeLayerFiles(tc.layers)
+			require.Equal(t, tc.want, shown)
+			require.Equal(t, len(tc.want), count)
+		})
+	}
+}
+
+// When the layers serve more files than the rider lists, the rider says so,
+// and its note does not call the unlisted files the base's: a client reading
+// "links in every other file are the base's" beside a 16-file list would trust
+// a 17th layer file's links as the base's.
+func TestWorktreeRiderSaysWhenTheFileListIsCutOff(t *testing.T) {
+	paths := make([]string, 0, worktreeLayerFilesShown+1)
+	for i := 0; i <= worktreeLayerFilesShown; i++ {
+		paths = append(paths, fmt.Sprintf("repo/f%02d.go", i))
+	}
+	for _, tc := range []struct {
+		name  string
+		paths []string
+		cut   bool
+	}{
+		{"all listed", paths[:worktreeLayerFilesShown], false},
+		{"one more than listed", paths, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			identity := &worktreeAnswerIdentity{}
+			identity.layerFiles, identity.layerFileCount = worktreeLayerFiles([]graphview.GenerationSource{fakeLayerSource("dirty", tc.paths)})
+			fields := map[string]any{}
+			identity.riderFields(fields)
+			require.Equal(t, len(tc.paths), fields["layer_file_count"])
+			require.Equal(t, paths[:min(len(tc.paths), worktreeLayerFilesShown)], fields["layer_files"])
+			if tc.cut {
+				require.Equal(t, true, fields["layer_files_truncated"])
+				require.Equal(t, worktreeLayerNote+worktreeLayerNoteTruncated, fields["layer_note"])
+			} else {
+				require.NotContains(t, fields, "layer_files_truncated")
+				require.Equal(t, worktreeLayerNote, fields["layer_note"])
+			}
+		})
+	}
 }
 
 // A view whose route moved after it was materialized still names its own
