@@ -25,13 +25,7 @@ func rustFallibleLocals(lets []rustDeferredLet, defs []rustFuncDef, ranges []fun
 		if caller == "" {
 			continue
 		}
-		bindings := 0
-		for _, other := range lets {
-			if other.name == binding.name && findEnclosingFunc(ranges, other.line) == caller {
-				bindings++
-			}
-		}
-		if bindings != 1 {
+		if rustFallibleBindingMayBeShadowed(binding.value, binding.name, src) {
 			continue
 		}
 		if locals == nil {
@@ -43,6 +37,35 @@ func rustFallibleLocals(lets []rustDeferredLet, defs []rustFuncDef, ranges []fun
 		locals[caller][binding.name] = owner
 	}
 	return locals
+}
+
+// The let query only recognises simple identifiers. A tuple, match arm,
+// for binding, or closure parameter can still shadow that identifier. Refuse
+// the hint for the whole function rather than guessing which use is in scope.
+func rustFallibleBindingMayBeShadowed(value *sitter.Node, name string, src []byte) bool {
+	fn := findEnclosingRustContainer(value, "function_item")
+	if fn == nil || value.Parent() == nil {
+		return true
+	}
+	original := value.Parent()
+	shadowed := false
+	walkRustNodes(fn, func(n *sitter.Node) bool {
+		if shadowed || (n.Type() == "function_item" && !n.Equal(fn)) {
+			return false
+		}
+		var pattern *sitter.Node
+		switch n.Type() {
+		case "parameter", "let_declaration", "let_condition", "for_expression", "match_arm":
+			if !n.Equal(original) {
+				pattern = n.ChildByFieldName("pattern")
+			}
+		case "closure_parameters":
+			pattern = n
+		}
+		shadowed = pattern != nil && containsRustIdentifier(pattern.Content(src), name)
+		return !shadowed
+	})
+	return shadowed
 }
 
 // rustUnwrappedConstructor recognizes Type::method(...).expect(...) (or
