@@ -1,0 +1,154 @@
+package indexer
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
+)
+
+func TestDirtyLayerRetargetsTypedRustReceiver(t *testing.T) {
+	builderIsolateGit(t)
+	root := builderTempDir(t, "rust-receiver")
+	builderGit(t, root, "init", "--initial-branch=main")
+	const callFile = "src/checks.rs"
+	source := func(typ string) string {
+		return fmt.Sprintf(`use crate::{First, Second};
+#[test]
+fn exercises_touch() {
+    let input: %[1]s = %[1]s;
+    input.touch();
+    %[1]s::touch(&input);
+}
+`, typ)
+	}
+	builderWriteTree(t, root, map[string]string{
+		"Cargo.toml": "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+		"src/lib.rs": `pub struct First;
+impl First { pub fn touch(&self) {} }
+pub struct Second;
+impl Second { pub fn touch(&self) {} }
+#[cfg(test)]
+mod checks;
+`,
+		callFile: source("First"),
+	})
+	builderGit(t, root, "add", "-A")
+	builderGit(t, root, "commit", "-m", "fixture")
+	base := builderOpenStore(t, "base")
+	builderIndex(t, base, root)
+
+	caller := builderRepoPrefix + "/" + callFile + "::exercises_touch"
+	methodCalls := func(reader graph.Reader) map[int]map[string]string {
+		out := map[int]map[string]string{5: {}, 6: {}}
+		for _, e := range reader.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeCalls && out[e.Line] != nil {
+				out[e.Line][e.To] = edgeReceiverType(e) + stringMeta(e.Meta, "rust_path")
+			}
+		}
+		return out
+	}
+	wantCalls := func(typ string) map[int]map[string]string {
+		method := builderRepoPrefix + "/src/lib.rs::" + typ + ".touch"
+		return map[int]map[string]string{5: {method: typ}, 6: {method: typ + "::touch"}}
+	}
+	require.Equal(t, wantCalls("First"), methodCalls(base.AtGeneration(0)))
+
+	// Keep the method spelling, enclosing declaration, call line, and imports
+	// fixed. Change the receiver type on one call and the Rust path on the other.
+	builderWriteFile(t, root, callFile, source("Second"))
+	generation, _, err := builderNewBuilder(base).BuildDirtyLayer(context.Background(), DirtyLayerRequest{
+		Identity: builderDirtyIdentity(), Base: base, CheckoutRoot: root,
+		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	require.NoError(t, err)
+	dirty := builderComposed(t, base, generation)
+	fresh := builderOpenStore(t, "fresh")
+	builderIndex(t, fresh, root)
+	want := wantCalls("Second")
+	require.Equal(t, want, methodCalls(fresh.AtGeneration(0)), "a full index binds the new type")
+	require.Equal(t, want, methodCalls(dirty), "the dirty view must not carry the old target")
+	require.Equal(t, wantCalls("First"), methodCalls(base.AtGeneration(0)), "the base must stay unchanged")
+}
+
+func TestReuseRejectsChangedRustReceiverSyntax(t *testing.T) {
+	for _, tc := range []struct{ field, old, updated, pending string }{
+		{"receiver_expr", "First::default().get()", "Second::default().get()", "*.touch"},
+		{"rust_recv", "self", "Self", "*.touch"},
+		{"rust_recv_expr", "First::default", "Second::default", "*.touch"},
+		{"rust_path", "First::touch", "Second::touch", "touch"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			old := &graph.Edge{From: "repo/src/lib.rs::check", To: "repo/src/lib.rs::First.touch", Kind: graph.EdgeCalls,
+				Meta: map[string]any{tc.field: tc.old}}
+			target := &graph.Node{ID: old.To, Name: "touch"}
+			reuse := map[reuseKey]*reuseVal{}
+			recordReuseEdge(reuse, old, target, false)
+			fresh := &graph.Edge{From: old.From, To: "unresolved::" + tc.pending, Kind: old.Kind,
+				Meta: map[string]any{tc.field: tc.old}}
+			require.NotNil(t, lookupReuseVal(reuse, fresh), "the same evidence may reuse the prior resolution")
+			fresh.Meta[tc.field] = tc.updated
+			require.Nil(t, lookupReuseVal(reuse, fresh), "changed evidence must invalidate reuse")
+			delete(fresh.Meta, tc.field)
+			require.Nil(t, lookupReuseVal(reuse, fresh), "removed evidence must invalidate reuse")
+		})
+	}
+}
+
+func TestReuseQualifierPreservesFieldBoundaries(t *testing.T) {
+	old := &graph.Edge{From: "repo/src/lib.rs::check", To: "repo/src/lib.rs::First.touch", Kind: graph.EdgeCalls,
+		Meta: map[string]any{"receiver_expr": "ab\x00", "rust_recv_expr": "c"}}
+	target := &graph.Node{ID: old.To, Name: "touch"}
+	reuse := make(map[reuseKey]*reuseVal)
+	recordReuseEdge(reuse, old, target, false)
+	fresh := &graph.Edge{From: old.From, To: "unresolved::*.touch", Kind: old.Kind, Meta: old.Meta}
+	require.NotNil(t, lookupReuseVal(reuse, fresh))
+	fresh.Meta = map[string]any{"receiver_expr": "ab", "rust_recv_expr": "\x00c"}
+	require.Nil(t, lookupReuseVal(reuse, fresh), "moving the same bytes across fields changes the evidence")
+}
+
+func TestUnqualifiedReuseKeysDoNotAllocatePerEntry(t *testing.T) {
+	names := [...]string{"one", "two", "three", "four"}
+	reuse := make(map[reuseKey]*reuseVal, len(names))
+	// Refill a preallocated map with only the key work. The values used by
+	// recordReuseEdge are pointers and can allocate independently of the key.
+	allocations := testing.AllocsPerRun(25, func() {
+		clear(reuse)
+		for _, name := range names {
+			reuse[reuseKey{from: "caller", kind: graph.EdgeCalls, name: name}] = nil
+		}
+	})
+	require.Len(t, reuse, len(names))
+	require.Zero(t, allocations, "ordinary reuse keys should be stored inline by the pinned Go toolchain")
+}
+
+func TestPriorBindingsRefuseSameLineReceiverCollision(t *testing.T) {
+	store := builderOpenStore(t, "same-line")
+	const path = "repo/src/checks.rs"
+	caller := &graph.Node{ID: path + "::check", Name: "check", Kind: graph.KindFunction, FilePath: path, StartLine: 3}
+	method := &graph.Node{ID: "repo/src/lib.rs::First.touch", Name: "touch", Kind: graph.KindMethod, FilePath: "repo/src/lib.rs"}
+	store.AddNode(method)
+	old := &graph.Edge{From: caller.ID, To: method.ID, Kind: graph.EdgeCalls, FilePath: path, Line: 5,
+		Meta: map[string]any{"receiver_type": "First"}}
+	now := *caller
+	now.StartLine += 4
+	first := &graph.Edge{From: caller.ID, To: "unresolved::*.touch", Kind: graph.EdgeCalls, FilePath: path, Line: 9,
+		Meta: map[string]any{"receiver_type": "First"}}
+	second := *first
+	second.Meta = map[string]any{"receiver_type": "Second"}
+	stage := &incrementalBatchStage{
+		graphPath: path, priorNodes: []*graph.Node{caller}, reuse: make(map[reuseKey]*reuseVal),
+		result: &parser.ExtractionResult{Nodes: []*graph.Node{&now}, Edges: []*graph.Edge{first}},
+	}
+	view := incrementalPriorView{outByNode: map[string][]*graph.Edge{caller.ID: {old}}}
+	stages := []*incrementalBatchStage{stage}
+	require.Len(t, stagePriorBindings(store, stages, view, nil), 1, "shifting an unchanged call with its declaration is safe")
+	stage.result.Edges = []*graph.Edge{first, &second}
+	require.Empty(t, stagePriorBindings(store, stages, view, nil), "a shared carry key must not credit both calls to First.touch")
+	stage.result.Edges = []*graph.Edge{&second, first}
+	require.Empty(t, stagePriorBindings(store, stages, view, nil), "carry must not depend on extraction order")
+}
