@@ -129,11 +129,13 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 // --- Deferred match buffers ----------------------------------------
 
 type rustDeferredCall struct {
-	name       string
-	receiver   string // selector receiver text (empty for plain/path calls)
-	path       string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
-	line       int
-	isSelector bool
+	name         string
+	receiver     string // selector receiver text (empty for plain/path calls)
+	path         string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
+	line         int
+	isSelector   bool
+	localBinding bool // bare call on a lexically bound value
+	isBareCall   bool // parsed identifier rather than a selector, path, or macro
 	// returnUsage is how the call site consumes the return value
 	// (graph.ReturnUsage* label), classified at capture time and
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
@@ -349,10 +351,13 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
+			name := m.Captures["call.name"].Text
 			calls = append(calls, rustDeferredCall{
-				name:        m.Captures["call.name"].Text,
-				line:        expr.StartLine + 1,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				name:         name,
+				localBinding: rustCallHasLocalBinding(expr.Node, name, src),
+				isBareCall:   true,
+				line:         expr.StartLine + 1,
+				returnUsage:  classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
 			})
 
 		case m.Captures["callgm.expr"] != nil:
@@ -509,8 +514,15 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			result.Edges = append(result.Edges, edge)
 			continue
 		}
+		target := graph.UnresolvedMarker + c.name
+		if c.localBinding {
+			// Do not award the name-only function (or method) lookup credit.
+			// A separate target also prevents reuse of an old global binding
+			// when an edit leaves the same call spelling in a new scope.
+			target = graph.UnresolvedMarker + "rust_local_callable::" + c.name
+		}
 		edge := &graph.Edge{
-			From: callerID, To: "unresolved::" + c.name,
+			From: callerID, To: target,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 		}
 		// Preserve the full scoped path (e.g. "Foo::new",
@@ -518,6 +530,8 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		// extractor's call target keeps only the trailing segment.
 		if c.path != "" && strings.Contains(c.path, "::") {
 			edge.Meta = map[string]any{"rust_path": c.path}
+		} else if c.isBareCall {
+			edge.Meta = map[string]any{"rust_bare_call": true}
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		stampRustMacroOrigin(edge, c)
