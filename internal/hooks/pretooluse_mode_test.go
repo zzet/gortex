@@ -467,13 +467,14 @@ func TestRunPreToolUse_AutoApprove_RecordsConsultMarker(t *testing.T) {
 
 // TestIsPermissivePermissionMode exercises the allowlist directly:
 // only "acceptEdits", "auto", and "bypassPermissions" are permissive;
-// everything else, including unknown future modes, is not.
+// everything else, including "dontAsk" and unknown future modes, is not.
 func TestIsPermissivePermissionMode(t *testing.T) {
 	cases := map[string]bool{
 		"acceptEdits":       true,
 		"auto":              true,
 		"  acceptEdits  ":   true, // trimmed
 		"bypassPermissions": true,
+		"dontAsk":           false,
 		"default":           false,
 		"plan":              false,
 		"":                  false,
@@ -486,5 +487,52 @@ func TestIsPermissivePermissionMode(t *testing.T) {
 				t.Errorf("isPermissivePermissionMode(%q) = %v, want %v", input, got, want)
 			}
 		})
+	}
+}
+
+// TestRunPreToolUse_DontAsk_DoesNotAutoApproveNonRewriteTools verifies that
+// permission_mode "dontAsk" never causes PreToolUse to synthesize "allow" for
+// Gortex write/mutating tools, non-rewrite Gortex calls, or native Edit/Write.
+func TestRunPreToolUse_DontAsk_DoesNotAutoApproveNonRewriteTools(t *testing.T) {
+	tools := []struct {
+		name  string
+		tool  string
+		input string
+	}{
+		{name: "gortex edit", tool: "mcp__gortex__edit", input: `{"target":{"file":"internal/b.go"}}`},
+		{name: "gortex write_file", tool: "mcp__gortex__write_file", input: `{"path":"internal/b.go"}`},
+		{name: "gortex refactor", tool: "mcp__gortex__refactor", input: `{"operation":"rename"}`},
+		{name: "gortex publish_review", tool: "mcp__gortex__publish_review", input: `{}`},
+		{name: "gortex search_symbols", tool: "mcp__gortex__search_symbols", input: `{"query":"Foo"}`},
+		{name: "native Edit", tool: "Edit", input: `{"file_path":"/repo/unindexed.go"}`},
+		{name: "native Write", tool: "Write", input: `{"file_path":"/repo/unindexed.go"}`},
+	}
+
+	for _, mode := range []Mode{ModeDeny, ModeEnrich} {
+		for _, tc := range tools {
+			t.Run(mode.String()+"/"+tc.name, func(t *testing.T) {
+				withSessionDir(t)
+				previousReachable := daemonReachableFn
+				daemonReachableFn = func() bool { return true }
+				t.Cleanup(func() { daemonReachableFn = previousReachable })
+				port := fakeIndexedBridge(t, map[string]bool{})
+
+				sessionID := "dontask-" + mode.String() + "-" + tc.name
+				payload := []byte(`{"hook_event_name":"PreToolUse","session_id":` + `"` + sessionID + `"` + `,"permission_mode":"dontAsk","tool_name":` + `"` + tc.tool + `"` + `,"tool_input":` + tc.input + `}`)
+				out := captureStdout(t, func() { runPreToolUse(payload, port, mode) })
+				if out != "" {
+					dec := decodeHookOutput(t, out)
+					if dec.HookSpecificOutput != nil && dec.HookSpecificOutput.PermissionDecision == "allow" {
+						t.Fatalf("%s under dontAsk (%s) must not auto-approve, got: %+v", tc.tool, mode, dec.HookSpecificOutput)
+					}
+				}
+				if tc.tool == "mcp__gortex__edit" {
+					got := loadSessionState(sessionID).WrittenPaths
+					if len(got) != 1 || got[0] != "internal/b.go" {
+						t.Fatalf("WrittenPaths = %v, want [internal/b.go]", got)
+					}
+				}
+			})
+		}
 	}
 }
