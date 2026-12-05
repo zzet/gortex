@@ -91,6 +91,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Trait-impl override edges bind independently of unresolved call edges,
 	// so resolve them before the call-edge early-out below.
 	resolved := resolveRustTraitOverrides(g, idx)
+	resolved += resolveRustVariantReferences(g, cands)
 	var reindexBatch []graph.EdgeReindex
 
 	// Collect candidate edges (still-unresolved Rust EdgeCalls) plus the
