@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"encoding/binary"
 	"sort"
 	"strings"
 
@@ -48,7 +49,7 @@ type reuseKey struct {
 	from      string
 	kind      graph.EdgeKind
 	recv      string // receiver type for method calls; "" otherwise
-	qualifier bindingQualifier
+	qualifier string
 	name      string // referenced identifier (the caller's spelling for jsScopeExact)
 	jsScope   jsReuseScope
 }
@@ -173,7 +174,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
 	}
-	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e), name: target.Name}
+	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: target.Name}
 	if !reusableResolvedEdge(e) {
 		poisonReuse(reuse, k) // a bound call shares the key -> never reuse
 	} else if cur, seen := reuse[k]; seen {
@@ -276,7 +277,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if name == "" {
 		return nil
 	}
-	return reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e), name: name}]
+	return reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
 }
 
 // applyReuseVal points a pending edge at a captured resolution.
@@ -673,6 +674,22 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 	}
+}
+
+// reuseKey keeps the ordinary map key small enough to store inline. Most
+// edges have no qualifier. For the others, each field's length preserves
+// both its boundary and any separator bytes in the original evidence.
+func (q bindingQualifier) reuseKey() string {
+	if q == (bindingQualifier{}) {
+		return ""
+	}
+	var scratch [96]byte
+	key := scratch[:0]
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr} {
+		key = binary.AppendUvarint(key, uint64(len(field)))
+		key = append(key, field...)
+	}
+	return string(key)
 }
 
 // reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:

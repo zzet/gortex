@@ -77,6 +77,8 @@ mod checks;
 
 func TestReuseRejectsChangedRustReceiverSyntax(t *testing.T) {
 	for _, tc := range []struct{ field, old, updated, pending string }{
+		{"receiver_expr", "First::default().get()", "Second::default().get()", "*.touch"},
+		{"rust_recv", "self", "Self", "*.touch"},
 		{"rust_recv_expr", "First::default", "Second::default", "*.touch"},
 		{"rust_path", "First::touch", "Second::touch", "touch"},
 	} {
@@ -95,6 +97,33 @@ func TestReuseRejectsChangedRustReceiverSyntax(t *testing.T) {
 			require.Nil(t, lookupReuseVal(reuse, fresh), "removed evidence must invalidate reuse")
 		})
 	}
+}
+
+func TestReuseQualifierPreservesFieldBoundaries(t *testing.T) {
+	old := &graph.Edge{From: "repo/src/lib.rs::check", To: "repo/src/lib.rs::First.touch", Kind: graph.EdgeCalls,
+		Meta: map[string]any{"receiver_expr": "ab\x00", "rust_recv_expr": "c"}}
+	target := &graph.Node{ID: old.To, Name: "touch"}
+	reuse := make(map[reuseKey]*reuseVal)
+	recordReuseEdge(reuse, old, target, false)
+	fresh := &graph.Edge{From: old.From, To: "unresolved::*.touch", Kind: old.Kind, Meta: old.Meta}
+	require.NotNil(t, lookupReuseVal(reuse, fresh))
+	fresh.Meta = map[string]any{"receiver_expr": "ab", "rust_recv_expr": "\x00c"}
+	require.Nil(t, lookupReuseVal(reuse, fresh), "moving the same bytes across fields changes the evidence")
+}
+
+func TestUnqualifiedReuseKeysDoNotAllocatePerEntry(t *testing.T) {
+	names := [...]string{"one", "two", "three", "four"}
+	reuse := make(map[reuseKey]*reuseVal, len(names))
+	// Refill a preallocated map with only the key work. The values used by
+	// recordReuseEdge are pointers and can allocate independently of the key.
+	allocations := testing.AllocsPerRun(25, func() {
+		clear(reuse)
+		for _, name := range names {
+			reuse[reuseKey{from: "caller", kind: graph.EdgeCalls, name: name}] = nil
+		}
+	})
+	require.Len(t, reuse, len(names))
+	require.Zero(t, allocations, "ordinary reuse keys should be stored inline by the pinned Go toolchain")
 }
 
 func TestPriorBindingsRefuseSameLineReceiverCollision(t *testing.T) {
