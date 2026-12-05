@@ -32,7 +32,9 @@ const defaultStreamingChunkSize = 5000
 // only the tail on the next boot, instead of re-tracking the whole repo
 // from scratch every time it dies under memory pressure. A var, not a
 // const, so a test can lower it to observe the incremental flush without
-// staging thousands of fixture files.
+// staging thousands of fixture files. Restart reconciles this progress before
+// applying the completed-repository high-churn heuristic. This covers process
+// kills with the same source/extractors, not power loss under synchronous=OFF.
 var mtimeStreamPersistEvery = 500
 
 // shadowMaxFileCount returns the active file-count ceiling for the

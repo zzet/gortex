@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -141,6 +142,10 @@ func (s *Store) FindNodesByResolverNameScopes(scopes []graph.ResolverNameScope) 
 		return nil, fmt.Errorf("sqlite resolver name scopes encode: %w", err)
 	}
 	rows, err := s.db.Query(resolverNameScopeQuery, resolverNameScopeArgs(payload, s.viewGen)...)
+	if isNoSuchIndexErr(err) {
+		query := strings.NewReplacer(" INDEXED BY nodes_by_repo_language_name", "", " INDEXED BY nodes_by_name", "").Replace(resolverNameScopeQuery)
+		rows, err = s.db.Query(query, resolverNameScopeArgs(payload, s.viewGen)...)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sqlite resolver name scopes query: %w", err)
 	}

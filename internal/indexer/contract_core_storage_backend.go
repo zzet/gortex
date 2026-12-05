@@ -37,17 +37,19 @@ type contractCoreStorageBackend struct {
 	headerPending   bool
 	// A single later edit cannot certify an interrupted namespace's census.
 	// It may publish core changes while contract reconciliation remains owed.
-	recovering     bool
-	stateInstalled bool
-	staged         map[string]graph.ContractBoundaryReceipt
-	sources        map[string]graph.ContractBoundaryReceiptSource
-	fullNamespace  bool
-	resumeFullRoot bool
-	coldSemantic   map[string]string
-	cold           bool
-	coldRows       []graph.ContractBoundaryReceipt
-	coldSources    []graph.ContractBoundaryReceiptSource
-	coldBytes      int
+	recovering       bool
+	recoveryBaseline map[string]string
+	recoveryProven   bool
+	stateInstalled   bool
+	staged           map[string]graph.ContractBoundaryReceipt
+	sources          map[string]graph.ContractBoundaryReceiptSource
+	fullNamespace    bool
+	resumeFullRoot   bool
+	coldSemantic     map[string]string
+	cold             bool
+	coldRows         []graph.ContractBoundaryReceipt
+	coldSources      []graph.ContractBoundaryReceiptSource
+	coldBytes        int
 
 	// stagedSeqs holds the write seq of each primary receipt this mutation
 	// staged and has not accepted.
@@ -440,6 +442,22 @@ func (b *contractCoreStorageBackend) AcceptBoundaryMutation(ctx context.Context)
 		b.state, b.expected = &next, &next
 		b.fullNamespace = false
 	}
+	if b.recoveryProven {
+		identity, err := json.Marshal(b.recoveryBaseline)
+		if err != nil {
+			return err
+		}
+		if b.expected == nil {
+			return fmt.Errorf("cold recovery: missing pending contract namespace")
+		}
+		if !b.expected.Accepted {
+			if err := b.store.AcceptContractInputMutationWithBaselineContext(ctx, *b.expected, graph.ContractBoundaryReceiptBaseline{RepoPrefix: b.repo, CheckoutID: b.checkout, Version: contractBoundaryReceiptVersion, Fingerprint: contractInputHash(identity)}); err != nil {
+				return err
+			}
+			b.expected.Accepted = true
+		}
+		b.headerPending = false
+	}
 	if b.headerPending && !b.recovering {
 		if err := b.store.AcceptContractInputMutationWithReceiptsContext(ctx, *b.expected, nil); err != nil {
 			return err
@@ -491,6 +509,15 @@ func (b *contractCoreStorageBackend) beginFullCoreNamespace(ctx context.Context)
 	b.cold = true
 	return nil
 }
+
+// flushProgressInputs makes already-begun cold receipts durable without
+// accepting the source mutation or closing its pending namespace.
+func (b *contractCoreStorageBackend) flushProgressInputs(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.flushColdRows(ctx)
+}
+
 func (b *contractCoreStorageBackend) flushColdRows(ctx context.Context) error {
 	if len(b.coldRows) == 0 {
 		return nil

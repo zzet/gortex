@@ -28,10 +28,12 @@ type parseSidecarBatch struct {
 	idx    *Indexer
 	target graph.Store
 
-	mu         sync.Mutex
-	fileRows   []graph.FileMetaRow
-	constRows  []graph.ConstantValueRow
-	constFiles []string
+	mu           sync.Mutex
+	failure      error
+	panicFailure any
+	fileRows     []graph.FileMetaRow
+	constRows    []graph.ConstantValueRow
+	constFiles   []string
 }
 
 func newParseSidecarBatch(idx *Indexer) *parseSidecarBatch {
@@ -41,6 +43,9 @@ func newParseSidecarBatch(idx *Indexer) *parseSidecarBatch {
 func (b *parseSidecarBatch) add(relPath string, src []byte, result *parser.ExtractionResult) {
 	row, hasFileRow := b.idx.prepareFileMeta(relPath, src, result)
 	constRows, constFiles := b.idx.prepareConstValues(result)
+	if hasFileRow && len(constFiles) == 0 {
+		constFiles = []string{row.FilePath}
+	}
 	b.addPrepared(row, hasFileRow, constRows, constFiles)
 }
 
@@ -58,25 +63,44 @@ func (b *parseSidecarBatch) addPrepared(
 	if !hasFileRow && len(constRows) == 0 {
 		return
 	}
-	var flush compactSidecarPayload
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.panicFailure != nil {
+		panic(b.panicFailure)
+	}
+	if b.failure != nil {
+		panic(b.failure)
+	}
 	if hasFileRow {
 		b.fileRows = append(b.fileRows, fileRow)
 	}
 	b.constRows = append(b.constRows, constRows...)
 	b.constFiles = append(b.constFiles, constFiles...)
 	if len(b.fileRows) >= parseSidecarBatchFiles || len(b.constRows) >= parseSidecarBatchConstRows {
-		flush = b.takeLocked()
+		if err := b.persistLocked(b.takeLocked()); err != nil {
+			panic(err)
+		}
 	}
-	b.mu.Unlock()
-	b.persist(flush)
 }
 
 func (b *parseSidecarBatch) flush() {
+	if err := b.flushChecked(); err != nil {
+		panic(err)
+	}
+}
+
+// Serialize persistence as well as dequeueing: an acknowledgement must not
+// overtake another worker that removed a payload but has not written it yet.
+func (b *parseSidecarBatch) flushChecked() error {
 	b.mu.Lock()
-	flush := b.takeLocked()
-	b.mu.Unlock()
-	b.persist(flush)
+	defer b.mu.Unlock()
+	if b.panicFailure != nil {
+		panic(b.panicFailure)
+	}
+	if b.failure != nil {
+		return b.failure
+	}
+	return b.persistLocked(b.takeLocked())
 }
 
 func (b *parseSidecarBatch) takeLocked() compactSidecarPayload {
@@ -91,9 +115,21 @@ func (b *parseSidecarBatch) takeLocked() compactSidecarPayload {
 	return payload
 }
 
-func (b *parseSidecarBatch) persist(payload compactSidecarPayload) {
-	persistFileMetaRows(b.target, b.idx.repoPrefix, payload.fileRows)
-	persistConstantValueRows(b.target, b.idx.repoPrefix, payload.constFiles, payload.constRows)
+func (b *parseSidecarBatch) persistLocked(payload compactSidecarPayload) error {
+	defer func() {
+		if failure := recover(); failure != nil {
+			b.panicFailure = failure
+			panic(failure)
+		}
+	}()
+	if err := persistFileMetaRowsChecked(b.target, b.idx.repoPrefix, payload.fileRows); err != nil {
+		b.failure = fmt.Errorf("persist parse metadata: %w", err)
+		return b.failure
+	}
+	if err := persistConstantValueRowsChecked(b.target, b.idx.repoPrefix, payload.constFiles, payload.constRows); err != nil {
+		b.failure = fmt.Errorf("persist parse constants: %w", err)
+	}
+	return b.failure
 }
 
 // resetShadowCloneCorpus runs before the first node-drain write. SQLite's
