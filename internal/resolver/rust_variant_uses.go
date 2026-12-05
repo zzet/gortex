@@ -1,0 +1,165 @@
+package resolver
+
+import (
+	"path"
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+const rustVariantPrefix = "rust_variant::"
+
+func rustVariantReferenceCandidate(e graph.FrameworkCensusEdge) bool {
+	return strings.HasPrefix(graph.UnresolvedName(e.To), rustVariantPrefix)
+}
+
+func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates) int {
+	stream := g.EdgesByKind(graph.EdgeReferences)
+	if cands != nil {
+		stream = frameworkEdgeSeq(cands.refs)
+	}
+	var batch []graph.EdgeReindex
+	var aliases *rustTypeAliasIndex
+	aliasesBuilt := false
+	for e := range stream {
+		if e == nil {
+			continue
+		}
+		path, ok := strings.CutPrefix(graph.UnresolvedName(e.To), rustVariantPrefix)
+		if !ok {
+			continue
+		}
+		i := strings.LastIndex(path, "::")
+		if i < 0 {
+			continue
+		}
+		caller := g.GetNode(e.From)
+		if caller == nil || caller.Language != "rust" {
+			continue
+		}
+		if !aliasesBuilt {
+			// These references need the original import spelling even when
+			// the generic import resolver has already rewritten the edge.
+			// Keep the evidence local to this pass: it does not change how
+			// existing Rust call edges choose their receivers.
+			aliases = newRustTypeAliasIndexWithPath(g, func(edge *graph.Edge) string {
+				if raw, _ := edge.Meta["rust_source_use_path"].(string); raw != "" {
+					return normalizeRustUsePath(raw)
+				}
+				return rustUsePathFromEdge(edge)
+			})
+			aliasesBuilt = true
+		}
+		owner := rustVariantOwner(g, aliases, caller, path[:i])
+		if owner == nil {
+			continue
+		}
+		variant, field, _ := strings.Cut(path[i+2:], ".")
+		variantNode := g.GetNode(owner.ID + "." + variant)
+		if variantNode == nil || variantNode.Kind != graph.KindVariable || variantNode.Meta["kind"] != "enum_variant" {
+			continue
+		}
+		target := variantNode
+		if field != "" {
+			target = g.GetNode(variantNode.ID + "." + field)
+			if target == nil || target.Kind != graph.KindField {
+				continue
+			}
+		}
+		oldTo := e.To
+		e.To = target.ID
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+	}
+	if len(batch) > 0 {
+		g.ReindexEdges(batch)
+	}
+	return len(batch)
+}
+
+func rustVariantOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, raw string) *graph.Node {
+	crate, module := rustTraitCrateAndModule(caller.FilePath)
+	testRoot, integration := rustIntegrationTestRoot(caller.FilePath)
+	if integration {
+		crate, module = testRoot, ""
+	}
+	if aliases != nil {
+		head, tail, qualified := strings.Cut(raw, "::")
+		if binding, ok := aliases.local[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: head}]; ok {
+			if binding.ambiguous {
+				return nil
+			}
+			raw = binding.source
+			if qualified {
+				raw += "::" + tail
+			}
+			// Relative use paths are crate paths in normal Rust modules.
+			module = ""
+		}
+	}
+	if integration {
+		manifest := g.GetNode(path.Join(crate, "Cargo.toml"))
+		if manifest == nil || manifest.RepoPrefix != caller.RepoPrefix {
+			return nil
+		}
+		library, _ := manifest.Meta["cargo_library_name"].(string)
+		remainder, found := strings.CutPrefix(raw, library+"::")
+		if library == "" || !found {
+			return nil
+		}
+		raw = remainder
+		if aliases != nil && !strings.Contains(raw, "::") {
+			if exported, ok := aliases.exported[rustExportAliasKey{repo: caller.RepoPrefix, crate: crate, name: raw}]; ok {
+				if exported.ambiguous || exported.file != path.Join(crate, "src/lib.rs") {
+					return nil
+				}
+				raw = exported.source
+			}
+		}
+	}
+	if strings.HasPrefix(raw, "crate::") {
+		raw = strings.TrimPrefix(raw, "crate::")
+		module = ""
+	}
+	if strings.HasPrefix(raw, "self::") {
+		raw = strings.TrimPrefix(raw, "self::")
+	}
+	if module != "" {
+		raw = module + "::" + raw
+	}
+	name := rustUseBindingName(raw)
+	var owner *graph.Node
+	for _, n := range g.FindNodesByNameInRepo(name, caller.RepoPrefix) {
+		if n == nil || n.Kind != graph.KindType || n.Language != "rust" {
+			continue
+		}
+		nodeCrate, nodeModule := rustTraitCrateAndModule(n.FilePath)
+		if nodeCrate != crate {
+			continue
+		}
+		exact := name
+		if nodeModule != "" {
+			exact = nodeModule + "::" + name
+		}
+		if raw != exact {
+			continue
+		}
+		if owner != nil && owner.ID != n.ID {
+			return nil
+		}
+		owner = n
+	}
+	return owner
+}
+
+func rustIntegrationTestRoot(file string) (string, bool) {
+	if strings.Contains(file, "/src/") || strings.HasPrefix(file, "src/") {
+		return "", false
+	}
+	if i := strings.LastIndex(file, "/tests/"); i >= 0 {
+		return file[:i], true
+	}
+	return "", strings.HasPrefix(file, "tests/")
+}
