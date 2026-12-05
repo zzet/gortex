@@ -130,7 +130,17 @@ func (s *Store) stopDenseIndexRepairTimerLocked() {
 // is an error to anyone: the record stays, the attempt is logged, and the
 // backoff decides when the next one comes.
 func (s *Store) runDenseIndexRepair(ctx context.Context) {
+	// Snapshot the window and its debt together: an old request must not
+	// acquire a new window's identity while its writer is still pinned.
+	// An attempt observed while a writer is pinned may retry, but cannot
+	// release admission for that window even if it closes during the attempt.
+	s.writeMu.Lock()
+	window := s.bulkQueryWindow.Load()
+	if s.bulkConn != nil {
+		window = 0 // Engaged cold windows start at 1.
+	}
 	missing := s.denseIndexesMissingNames()
+	s.writeMu.Unlock()
 	if len(missing) == 0 {
 		// A later seal already rebuilt them.
 		s.maintenanceSched.Lock()
@@ -141,6 +151,7 @@ func (s *Store) runDenseIndexRepair(ctx context.Context) {
 	}
 	avail, need, ok := s.denseIndexRepairSpace()
 	if !ok {
+		s.allowBulkQueryFallback(window)
 		s.denseIndexRepairSkips.Add(1)
 		delay := s.retryDenseIndexRepairLater()
 		log.Printf("store_sqlite: dense index repair skipped: low free space avail_bytes=%d need_bytes=%d indexes=%s retry_in=%s", avail, need, strings.Join(missing, ","), delay)
@@ -151,7 +162,9 @@ func (s *Store) runDenseIndexRepair(ctx context.Context) {
 		s.denseIndexRepairAttempts.Add(1)
 		return s.repairDenseIndexes(ctx)
 	})
+	s.notifyBulkQueryReady()
 	if err != nil {
+		s.allowBulkQueryFallback(window)
 		if ctx.Err() != nil {
 			return
 		}
@@ -168,6 +181,20 @@ func (s *Store) runDenseIndexRepair(ctx context.Context) {
 	// The rebuilt indexes carry no statistics yet; the lane's next pass
 	// notices that and analyzes them.
 	s.schedulePublishMaintenance()
+}
+
+// allowBulkQueryFallback bounds retryable refusals to the first unsuccessful
+// background repair attempt (N=1). Slow correct reads are preferable to an
+// indefinite retry loop. Keep the repair debt and backoff intact, and do not
+// reclose admission as later attempts repair individual indexes.
+func (s *Store) allowBulkQueryFallback(window uint64) {
+	s.writeMu.Lock()
+	if s.bulkConn == nil && s.bulkQueryWindow.Load() == window {
+		s.bulkQueryFallback = true
+		s.setDenseIndexesMissingLocked(s.denseIndexesMissingRecord())
+	}
+	s.writeMu.Unlock()
+	s.notifyBulkQueryReady()
 }
 
 // denseIndexRepairSpace reports the free space on the store's volume, the

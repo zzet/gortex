@@ -692,6 +692,8 @@ Gortex captures every large tool response into a bounded per-session ring; these
 The `analyze` dispatcher also accepts a set of **facade-aliased kinds** that route to the captured legacy handler instead of the dispatcher switch: `processes` → `get_processes`, `communities` → `get_communities`, `contracts` → `contracts`, `architecture` → `get_architecture`, `clones` → `find_clones`, `health` → `audit_health`, `inspections` → `run_inspections`, `recent_changes` → `get_recent_changes`, and the other entries of the facade analyze migration table (see `mcp-facade-v1.md`). These aliases are **surface-independent**: they work for client (facade-v1), explicitly legacy-preset, and session-less HTTP callers alike, with no `tools_search` promotion — the HTTP dashboard endpoints depend on this under the `core`/`defer` default.
 
 
+When a WAL checkpoint needs readers to finish, Gortex interrupts the ownership audit and omits `repo_ownership` from that `index_health` response. A later health request can run the audit again.
+
 The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` language coverage) have an offline, whole-corpus counterpart for regression testing: the `gortex eval parity` CLI benchmarks per-language *resolved cross-file-dependent* coverage against a frozen baseline and is CI-fenced three ways — a per-language coverage floor, a frozen at-or-beyond-parity language count, and per-feature extraction goldens. See [features.md](features.md#coverage-churn-ownership).
 
 ## Code generation
@@ -727,6 +729,24 @@ A graph-grounded pull-request review surface. The forge-data tools self-serve PR
 | `suppress_finding` | Durably silence a review finding as a false positive (or `list` / `remove`) for the current repo — keyed over rule / category / symbol / file / source text so it survives the finding shifting lines. A permanent per-repo never-flag-again list (sidecar-backed) |
 
 `analyze` also takes `kind: "review"` — the idiomatic/correctness rulepack (NPE / thread-safety check-then-act / N+1 / logic-error, Go + Python) with the same graph-grounded false-positive-reduction post-pass that backs the `review` tool.
+
+When graph impact sets a HIGH or CRITICAL file tier, `risk_driver` in
+`file_risk` identifies the changed symbol that accounts for the tier and shows
+its direct and second-hop reach. The row's `affected` value is the widest total
+reach in the file and can come from a different symbol. A `lower_bound` or
+`truncated` driver describes incomplete reach. For these tiers,
+`uncovered_by_kind` partitions the existing `uncovered` count, including
+non-callable graph nodes. It is omitted if there is no uncovered evidence.
+
+GCX appends optional `<tool>.risk_driver` and `<tool>.uncovered_by_kind` sections
+keyed by file. The kind section has one row per kind. A response budget can omit
+these sections to keep room for the review tables.
+
+```bash
+gortex review --base main --format json |
+  jq '.file_risk[] | select(.risk_driver != null) |
+      {file, risk, affected, risk_driver, uncovered_by_kind}'
+```
 
 ## Multi-repo management
 
@@ -942,6 +962,13 @@ Read-only, URI-addressable, no args. Clients that speak resources can `resources
 | `gortex://surprises` | Cycles + dead code + cross-community call hubs |
 | `gortex://audit` | `audit_agent_config` with discovery defaults |
 | `gortex://questions` | TODO / FIXME / XXX / HACK / QUESTION rollup grouped by tag and assignee |
+
+The hotspot resources, `get_architecture`, `get_repo_outline`, `gortex_wakeup`, and
+`analyze kind=hotspots` start graph analysis on demand. A cold response includes
+`status: analysis_pending`, a message, and `retry_after_seconds`. Composite
+reports also list the `pending_fields` so the graph size, languages, and other
+available sections can be used immediately. The report uses `null` for counts
+that have not been computed. The Markdown wakeup digest puts the retry hint first, including for short token budgets.
 
 ## MCP prompts (3)
 

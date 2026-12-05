@@ -824,7 +824,7 @@ func TestResolveFileAndIncomingSkipsPassIndexesWithoutPendingEdges(t *testing.T)
 		"a file with no pending forward or incoming edges must not build graph-wide pass indexes")
 }
 
-func TestResolveFileAndIncomingBuildsPassIndexesForPendingEdge(t *testing.T) {
+func TestResolveFileAndIncomingResolvesPlainCallWithoutGraphWideScan(t *testing.T) {
 	g := graph.New()
 	g.AddNode(&graph.Node{ID: "a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "a.go", Language: "go"})
 	g.AddNode(&graph.Node{ID: "a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "a.go", Language: "go"})
@@ -837,8 +837,8 @@ func TestResolveFileAndIncomingBuildsPassIndexesForPendingEdge(t *testing.T) {
 
 	assert.Equal(t, 1, stats.Resolved)
 	assert.Equal(t, "b.go::Bar", callEdge.To)
-	assert.NotZero(t, store.nodesByKindCalls,
-		"pending work must retain the normal pass-indexed resolver path")
+	assert.Zero(t, store.nodesByKindCalls,
+		"a plain call must resolve without graph-wide directory enumeration")
 }
 
 // TestResolveMethodCall_ImportReachabilityFilter exercises Pass 0:

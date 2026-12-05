@@ -114,8 +114,80 @@ func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
 		t.Fatal("test workflow job missing")
 	}
 	testJob, _, _ = strings.Cut(testJob, "\n  build-native:")
-	if !strings.Contains(testJob, "    timeout-minutes: 45\n") {
-		t.Fatal("outer test job no longer has its existing 45-minute budget")
+	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}\n") {
+		t.Fatal("only the native macOS indexer and MCP test rows should have a 65-minute outer budget")
+	}
+}
+
+func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
+	p, err := LoadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range p.FullMatrix().Include {
+		parts, err := ParsePartition(row.Partition, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range p.Targets {
+			if row.OS != target.Runner {
+				continue
+			}
+			opts := RunOptions{
+				SelectionFile: "test-selection.json",
+				Partition:     row.Partition,
+				Target:        target.Runner,
+				Race:          target.GOOS == "linux",
+				Windows:       target.GOOS == "windows",
+			}
+			want := 35 * time.Minute
+			if row.OS == "macos-latest" && slices.Contains([]string{"indexer:1/2", "indexer:2/2", darwinRacePartition, "mcp"}, row.Partition) {
+				want = 55 * time.Minute
+			}
+			if got := partitionBudget(opts, parts, target.GOOS); got != want {
+				t.Errorf("%s %s budget = %s, want %s", row.OS, row.Partition, got, want)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		goos string
+		edit func(*RunOptions)
+		want time.Duration
+	}{
+		{"wrong platform", "linux", func(*RunOptions) {}, 35 * time.Minute},
+		{"standalone run", "darwin", func(opts *RunOptions) { opts.Target, opts.SelectionFile = "", "" }, 35 * time.Minute},
+		{"race override", "darwin", func(opts *RunOptions) { opts.Race = true }, 35 * time.Minute},
+		{"Windows override", "darwin", func(opts *RunOptions) { opts.Windows = true }, 35 * time.Minute},
+		{"combined alias", "darwin", func(opts *RunOptions) { opts.Partition += "+rest" }, 35 * time.Minute},
+		{"unsharded", "darwin", func(opts *RunOptions) { opts.Partition = "indexer" }, 35 * time.Minute},
+		{"explicit budget", "darwin", func(opts *RunOptions) { opts.Budget = time.Minute }, time.Minute},
+		{"watcher explicit budget", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Budget = darwinRacePartition, time.Minute
+		}, time.Minute},
+		{"MCP explicit budget", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Budget = "mcp", time.Minute
+		}, time.Minute},
+		{"MCP alone outside selection", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Target, opts.SelectionFile = "mcp", "", ""
+		}, 35 * time.Minute},
+		{"MCP race override", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Race = "mcp", true
+		}, 35 * time.Minute},
+		{"MCP shard", "darwin", func(opts *RunOptions) { opts.Partition = "mcp:1/2" }, 35 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := RunOptions{SelectionFile: "test-selection.json", Partition: "indexer:1/2", Target: "macos-latest"}
+			tc.edit(&opts)
+			parts, err := ParsePartition(opts.Partition, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := partitionBudget(opts, parts, tc.goos); got != tc.want {
+				t.Errorf("budget = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -125,7 +197,7 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := p.FullMatrix().Include
-	if len(full) != 17 {
+	if len(full) != 18 {
 		t.Fatal(full)
 	}
 	if err := CheckLayout(full, p); err != nil {

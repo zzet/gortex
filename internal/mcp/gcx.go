@@ -47,23 +47,10 @@ func (s *Server) isGCX(ctx context.Context, req mcp.CallToolRequest) bool {
 
 // gcxResponseWithBudget binds a request to the gcx-response builder.
 // Returns a 2-arg function so it can be called inline with the
-// encoder's `(payload []byte, err error)` return tuple — the same
-// invocation shape as the legacy gcxResponse. Byte-level row-tail
-// trimming kicks in when the caller opted into a budget (`max_bytes`
-// or `paginate: true`); without opt-in the payload is forwarded
-// untouched, so non-budgeted callers retain pre-budgeting behaviour
-// (full result inline, transport-spilled if the harness cap fires).
+// encoder's `(payload []byte, err error)` return tuple. Row-tail trimming
+// respects the request's effective budget and explicit opt-out.
 func (s *Server) gcxResponseWithBudget(req mcp.CallToolRequest) func([]byte, error) (*mcp.CallToolResult, error) {
-	budget := effectiveBudget(req)
-	// The token-budget comment lands after the row trim; reserve its
-	// bytes so the decorated payload stays in cap. A budget the reserve
-	// itself cannot fit inside drops the comment instead of letting it
-	// become the bytes that break the contract.
-	reserve := tokenBudgetDecorationReserve(req)
-	decorate := reserve == 0 || reserve < budget
-	if reserve > 0 && decorate {
-		budget -= reserve
-	}
+	budget, decorate := gcxPayloadBudget(req)
 	return func(payload []byte, err error) (*mcp.CallToolResult, error) {
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("wire encode failed: %v", err)), nil
@@ -78,6 +65,19 @@ func (s *Server) gcxResponseWithBudget(req mcp.CallToolRequest) func([]byte, err
 		}
 		return mcp.NewToolResultText(string(payload)), nil
 	}
+}
+
+// gcxPayloadBudget reserves space for the optional token-budget comment.
+func gcxPayloadBudget(req mcp.CallToolRequest) (budget int, decorate bool) {
+	budget = effectiveBudget(req)
+	// Trim first and decorate afterward. A cap smaller than the reserve
+	// drops the comment so it does not exceed the cap on its own.
+	reserve := tokenBudgetDecorationReserve(req)
+	decorate = reserve == 0 || reserve < budget
+	if reserve > 0 && decorate {
+		budget -= reserve
+	}
+	return budget, decorate
 }
 
 // newGCX creates an encoder writing to w with the given tool + fields.
@@ -2683,7 +2683,7 @@ func writeReviewChecksSection(buf *bytes.Buffer, toolName string, checks *review
 // inline comments + per-file risk into GCX1: a one-row summary section, an
 // optional checks section when incomplete, a comments row-section, and a
 // file-risk row-section.
-func encodeReview(result map[string]any) ([]byte, error) {
+func encodeReview(result map[string]any, budget int) ([]byte, error) {
 	var buf bytes.Buffer
 
 	verdict, _ := result["verdict"].(string)
@@ -2740,8 +2740,91 @@ func encodeReview(result map[string]any) ([]byte, error) {
 	if err := riskEnc.Close(); err != nil {
 		return nil, err
 	}
+	if err := writeReviewRiskEvidence(&buf, "review", result, budget); err != nil {
+		return nil, err
+	}
 
 	return buf.Bytes(), nil
+}
+
+// writeReviewRiskEvidence appends optional sections when they fit. A section
+// beyond the budget would prevent the response trimmer from dropping earlier rows.
+func writeReviewRiskEvidence(buf *bytes.Buffer, tool string, result map[string]any, budget int) error {
+	if budget > 0 && buf.Len() >= budget {
+		return nil
+	}
+	risks, _ := result["file_risk"].([]map[string]any)
+	sectionStart := buf.Len()
+	omitted := false
+	var drivers *wire.Encoder
+	for _, risk := range risks {
+		driver, _ := risk["risk_driver"].(*review.FileRiskDriver)
+		if driver == nil {
+			continue
+		}
+		if drivers == nil {
+			drivers = newGCX(buf, tool+".risk_driver", []string{
+				"file", "id", "kind", "line", "direct", "second_hop", "affected", "test_file_count", "lower_bound", "truncated",
+			})
+		}
+		file, _ := risk["file"].(string)
+		if err := drivers.WriteRow(file, driver.ID, driver.Kind, driver.Line, driver.Direct, driver.SecondHop,
+			driver.Affected, driver.TestFileCount, driver.LowerBound, driver.Truncated); err != nil {
+			return err
+		}
+		if budget > 0 && buf.Len() > budget {
+			break
+		}
+	}
+	if drivers != nil {
+		if err := drivers.Close(); err != nil {
+			return err
+		}
+		if budget > 0 && buf.Len() > budget {
+			buf.Truncate(sectionStart)
+			omitted = true
+		}
+	}
+
+	sectionStart = buf.Len()
+	var uncovered *wire.Encoder
+	for _, risk := range risks {
+		counts, _ := risk["uncovered_by_kind"].(map[string]int)
+		if len(counts) == 0 {
+			continue
+		}
+		if uncovered == nil {
+			uncovered = newGCX(buf, tool+".uncovered_by_kind", []string{"file", "kind", "count"})
+		}
+		kinds := make([]string, 0, len(counts))
+		for kind := range counts {
+			kinds = append(kinds, kind)
+		}
+		sort.Strings(kinds)
+		file, _ := risk["file"].(string)
+		for _, kind := range kinds {
+			if err := uncovered.WriteRow(file, kind, counts[kind]); err != nil {
+				return err
+			}
+		}
+		if budget > 0 && buf.Len() > budget {
+			break
+		}
+	}
+	if uncovered != nil {
+		if err := uncovered.Close(); err != nil {
+			return err
+		}
+		if budget > 0 && buf.Len() > budget {
+			buf.Truncate(sectionStart)
+			omitted = true
+		}
+	}
+	const note = "# risk_evidence_omitted_by_budget=true\n"
+	if omitted && buf.Len()+len(note) <= budget {
+		buf.WriteString(note)
+	}
+	return nil
 }
 
 // encodePRReviewContext renders the deterministic PR-review rollup into GCX1:
@@ -2852,7 +2935,7 @@ func encodeCritiqueReview(out critiqueReviewResult) ([]byte, error) {
 // row-section, a per-file risk row-section, a findings row-section, and a guards
 // row-section. The append-only section layout keeps the encoder forward
 // compatible — a new gate adds a section, never reorders an existing one.
-func encodeReviewPack(result map[string]any) ([]byte, error) {
+func encodeReviewPack(result map[string]any, budget int) ([]byte, error) {
 	var buf bytes.Buffer
 
 	verdict, _ := result["verdict"].(string)
@@ -2946,6 +3029,9 @@ func encodeReviewPack(result map[string]any) ([]byte, error) {
 		}
 	}
 	if err := guardEnc.Close(); err != nil {
+		return nil, err
+	}
+	if err := writeReviewRiskEvidence(&buf, "review_pack", result, budget); err != nil {
 		return nil, err
 	}
 

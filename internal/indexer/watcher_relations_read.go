@@ -1,6 +1,8 @@
 package indexer
 
-import "github.com/zzet/gortex/internal/resolver"
+import (
+	"github.com/zzet/gortex/internal/resolver"
+)
 
 // relationsReadFrontier belongs to one point executor and one absolute path.
 // It records a conservative admission bound immediately before an OS source

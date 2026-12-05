@@ -1813,6 +1813,14 @@ func storageStatusFor(g graph.Store) *daemon.StorageStatus {
 		CloseCheckpointEstimateMS: estimate.Milliseconds(),
 		WALReclaim:                walReclaimStatus(reporter.WALReclaimStats()),
 	}
+	if reporter, ok := g.(interface {
+		SymbolSearchErrors() store_sqlite.SymbolSearchErrorCounts
+	}); ok {
+		counts := reporter.SymbolSearchErrors()
+		out.SymbolSearchErrors = &daemon.SymbolSearchErrorStatus{
+			Busy: counts.Busy, Fatal: counts.Fatal, Cancelled: counts.Cancelled,
+		}
+	}
 	if reporter, ok := g.(interface{ DenseIndexesMissing() []string }); ok {
 		out.DenseIndexesMissing = reporter.DenseIndexesMissing()
 	}
