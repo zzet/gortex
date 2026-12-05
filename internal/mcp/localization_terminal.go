@@ -1541,6 +1541,17 @@ func (s *localizationTerminalState) finishLocalize(token uint64, success bool) b
 	return true
 }
 
+// localizeInFlight reports whether a localize or task boundary holds this
+// session's reservation.
+func (s *localizationTerminalState) localizeInFlight() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reservation != nil
+}
+
 func localizationInProgressResult() *mcpgo.CallToolResult {
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeLocalizationComplete,

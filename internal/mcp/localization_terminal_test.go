@@ -1328,3 +1328,45 @@ func TestLocalizationEnvelopeOmitsOversizedSource(t *testing.T) {
 		t.Fatalf("compact envelope exceeded size guard: %d bytes", len(text))
 	}
 }
+
+// Subagents share their parent's MCP session. While one holds a localize
+// reservation, another agent's file read, including its first read with
+// new_user_task, reaches the handler and leaves the reservation untouched.
+func TestHandleFacadeReadFileRunsDuringAnotherLocalize(t *testing.T) {
+	registry := newFacadeRegistry()
+	calls := 0
+	registry.capture(mcpgo.NewTool("read_file"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		calls++
+		return mcpgo.NewToolResultText("file body"), nil
+	})
+	server := &Server{facades: registry, localization: newLocalizationTerminalState(), sessions: newSessionMap()}
+	ctx := WithSessionID(context.Background(), "shared-session-subagents")
+	terminal := server.localizationFor(ctx)
+	token, refused := terminal.beginLocalize("find the storage loader", true)
+	if token == 0 || refused != nil {
+		t.Fatalf("reservation = (%d, %#v)", token, refused)
+	}
+
+	for _, options := range []map[string]any{nil, {"new_user_task": true}} {
+		args := map[string]any{"operation": "file", "target": map[string]any{"file": "internal/store.go"}}
+		if options != nil {
+			args["options"] = options
+		}
+		req := mcpgo.CallToolRequest{}
+		req.Params.Name = "read"
+		req.Params.Arguments = args
+		result, err := server.handleFacade(ctx, "read", req)
+		if err != nil || result == nil || result.IsError {
+			t.Fatalf("read.file options=%v during localize = (%#v, %v), want handler result", options, result, err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("read_file handler calls = %d, want 2", calls)
+	}
+	terminal.mu.Lock()
+	held := terminal.reservation != nil && terminal.reservation.token == token
+	terminal.mu.Unlock()
+	if !held {
+		t.Fatal("a concurrent read disturbed the localize reservation")
+	}
+}

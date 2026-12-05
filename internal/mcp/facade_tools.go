@@ -555,7 +555,9 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		return invalidBoundary, nil
 	}
 	newUserExploreFlow := facade == "explore" && newUserTask && (operation == "task" || operation == "localize")
-	newUserReadFlow := facade == "read" && operation == "file" && newUserTask
+	// Another agent on this session may hold a localize reservation; its first
+	// file read then runs as a plain directed read instead of a task boundary.
+	newUserReadFlow := facade == "read" && operation == "file" && newUserTask && !terminal.localizeInFlight()
 	newUserBoundaryFlow := newUserExploreFlow || newUserReadFlow
 	// Parse enough of an explicit new-task boundary to validate it, then apply
 	// the cheap terminal gate before operation lookup, shorthand resolution,
