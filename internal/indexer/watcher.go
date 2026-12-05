@@ -666,13 +666,21 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	w.fsCancel = cancel
 	watchErr := make(chan error, 1)
+	// Watch may return while Start is deciding how to finish startup.
+	// Only an accepted native backend can report a runtime failure.
+	startupAccepted := make(chan bool, 1)
+	nativeAccepted := false
+	defer func() { startupAccepted <- nativeAccepted }()
 	go func() {
 		err := fsw.Watch(ctx)
 		watchErr <- err
 		if err == nil || errors.Is(err, context.Canceled) {
 			return
 		}
-		// The backend died after Start had already succeeded. We own the
+		if accepted := <-startupAccepted; !accepted {
+			return
+		}
+		// The accepted native backend is no longer running. We own the
 		// event channels precisely so the library never closes them, which
 		// means loop() cannot notice — it just parks in its select and the
 		// watcher stays alive and deaf. Nothing else observes this, so
@@ -712,8 +720,7 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		// rely on — typically a network or virtualised mount slowWatchMount
 		// does not recognise. Failing Start here would leave the repo with
 		// no fsnotify and no poller; degrade to the poller like the
-		// exhaustion arm instead. Record the reason before cancelling so the
-		// backend goroutine's generic "stopped" notice cannot claim it.
+		// exhaustion arm instead.
 		w.markDegraded(
 			"the native file watcher did not become ready within "+readyTimeout.String()+" — live edits reach the graph only through the adaptive poller",
 			"watcher: backend did not become ready in time — falling back to the adaptive poller",
@@ -787,6 +794,7 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		w.poller = newPoller(w, w.indexer, w.logger)
 		w.poller.Start()
 	}
+	nativeAccepted = true
 	return nil
 }
 
