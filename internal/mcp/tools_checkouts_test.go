@@ -917,3 +917,106 @@ func primaryGraphOf(graphs []store_sqlite.DedicatedGraph) string {
 	}
 	return ""
 }
+
+func TestListCheckoutsFiltersByCheckoutIDAndPathWithLatestViewBuild(t *testing.T) {
+	f := newCheckoutAdminFixture(t)
+	f.quiesce(t)
+	ctx := context.Background()
+
+	initial := f.families(t, map[string]any{}).Families[0]
+	linked := checkoutNamed(t, initial, "wt")
+
+	commitGen := seedGeneration(t, f.catalog, initial.PrimaryGraphID, linked.CheckoutID, "commit")
+	dirtyGen, err := f.catalog.CreateViewGeneration(ctx, store_sqlite.ViewGeneration{
+		OwnerKind:      "checkout",
+		GraphID:        initial.PrimaryGraphID,
+		CheckoutID:     linked.CheckoutID,
+		GenerationKind: "dirty",
+		State:          store_sqlite.ViewGenerationFailed,
+		Error:          "parse failure",
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.catalog.UpsertCheckoutRoute(ctx, store_sqlite.CheckoutRoute{
+		CheckoutID:         linked.CheckoutID,
+		GraphID:            initial.PrimaryGraphID,
+		CommitGenerationID: commitGen,
+		DirtyGenerationID:  0,
+		RouteEpoch:         2,
+		State:              store_sqlite.RoutePending,
+	}))
+
+	// Unfiltered listing returns all checkouts and keeps LatestViewBuild nil.
+	require.Len(t, initial.Checkouts, 2)
+	for _, co := range initial.Checkouts {
+		require.Nil(t, co.LatestViewBuild)
+	}
+
+	assertSelected := func(overview indexer.FamiliesOverview) {
+		t.Helper()
+		require.Len(t, overview.Families, 1)
+		family := overview.Families[0]
+		require.Len(t, family.Checkouts, 1)
+		got := family.Checkouts[0]
+		require.Equal(t, linked.CheckoutID, got.CheckoutID)
+		require.NotNil(t, got.Route)
+		require.Equal(t, commitGen, got.Route.CommitGenerationID)
+		require.Equal(t, int64(2), got.Route.RouteEpoch)
+		require.False(t, got.Route.Ready)
+		require.NotNil(t, got.LatestViewBuild)
+		require.Equal(t, dirtyGen, got.LatestViewBuild.GenerationID)
+		require.Equal(t, "dirty", got.LatestViewBuild.GenerationKind)
+		require.Equal(t, string(store_sqlite.ViewGenerationFailed), got.LatestViewBuild.State)
+		require.Equal(t, "parse failure", got.LatestViewBuild.Error)
+	}
+
+	assertSelected(f.families(t, map[string]any{"checkout_id": linked.CheckoutID}))
+	assertSelected(f.families(t, map[string]any{"path": f.worktree}))
+	assertSelected(f.families(t, map[string]any{"path": filepath.Join(f.worktree, "sub", "file.go")}))
+	assertSelected(f.families(t, map[string]any{"family": f.main, "checkout_id": linked.CheckoutID}))
+
+	missingID := f.families(t, map[string]any{"checkout_id": "nonexistent-checkout"})
+	require.Empty(t, missingID.Families)
+
+	missingPath := f.families(t, map[string]any{"path": t.TempDir()})
+	require.Empty(t, missingPath.Families)
+}
+
+func TestListCheckoutsRejectsUnknownAndConflictingArguments(t *testing.T) {
+	f := newCheckoutAdminFixture(t)
+
+	callRaw := func(args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = args
+		res, err := f.srv.handleListCheckouts(context.Background(), req)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		return res
+	}
+
+	for _, args := range []map[string]any{
+		{"checkout": "c1"},
+		{"bogus": true},
+		{"checkout_id": "c1", "path": f.worktree},
+		{"checkout_id": 123},
+		{"path": true},
+		{"family": []string{"a"}},
+	} {
+		res := callRaw(args)
+		require.True(t, res.IsError, "expected error for args %#v", args)
+		var se StructuredError
+		require.NoError(t, json.Unmarshal([]byte(extractTextFromContent(t, res.Content)), &se))
+		require.Equal(t, ErrCodeInvalidArgument, se.ErrorCode)
+	}
+
+	// Universal shaping and freshness arguments remain accepted.
+	okRes := callRaw(map[string]any{
+		"fields":        "family_id,checkouts",
+		"format":        "json",
+		"max_bytes":     0,
+		"max_tokens":    4096,
+		"require_exact": true,
+		"wait_deadline": "2099-01-01T00:00:00Z",
+	})
+	require.False(t, okRes.IsError, "universal args must remain accepted: %+v", okRes.Content)
+}
