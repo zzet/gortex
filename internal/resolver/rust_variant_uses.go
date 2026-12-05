@@ -2,12 +2,16 @@ package resolver
 
 import (
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
 
 const rustVariantPrefix = "rust_variant::"
+const rustAbsoluteImport = "!absolute"
+
+var rustAbsoluteUseGroupItem = regexp.MustCompile(`([,{]\s*)::`)
 
 func rustVariantReferenceCandidate(e graph.FrameworkCensusEdge) bool {
 	return strings.HasPrefix(graph.UnresolvedName(e.To), rustVariantPrefix)
@@ -42,12 +46,7 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 			// the generic import resolver has already rewritten the edge.
 			// Keep the evidence local to this pass: it does not change how
 			// existing Rust call edges choose their receivers.
-			aliases = newRustTypeAliasIndexWithPath(g, func(edge *graph.Edge) string {
-				if raw, _ := edge.Meta["rust_source_use_path"].(string); raw != "" {
-					return normalizeRustUsePath(raw)
-				}
-				return rustUsePathFromEdge(edge)
-			})
+			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
 			aliasesBuilt = true
 		}
 		owner := rustVariantOwner(g, aliases, caller, path[:i])
@@ -77,6 +76,20 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		g.ReindexEdges(batch)
 	}
 	return len(batch)
+}
+
+func rustVariantImportEvidence(edge *graph.Edge) string {
+	if edge.Meta["rust_use_non_root"] == true {
+		return ""
+	}
+	raw, _ := edge.Meta["rust_source_use_path"].(string)
+	raw = strings.TrimSpace(raw)
+	// Keep absolute imports as shadowing evidence, without turning an
+	// extern-prelude path into a same-named local module when normalised.
+	if strings.HasPrefix(raw, "::") {
+		raw = rustAbsoluteImport + raw
+	}
+	return rustAbsoluteUseGroupItem.ReplaceAllString(raw, "${1}"+rustAbsoluteImport+"::")
 }
 
 func rustVariantOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, raw string) *graph.Node {
@@ -119,13 +132,11 @@ func rustVariantOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.
 			}
 		}
 	}
-	if strings.HasPrefix(raw, "crate::") {
-		raw = strings.TrimPrefix(raw, "crate::")
+	if unqualified, ok := strings.CutPrefix(raw, "crate::"); ok {
+		raw = unqualified
 		module = ""
 	}
-	if strings.HasPrefix(raw, "self::") {
-		raw = strings.TrimPrefix(raw, "self::")
-	}
+	raw = strings.TrimPrefix(raw, "self::")
 	if module != "" {
 		raw = module + "::" + raw
 	}

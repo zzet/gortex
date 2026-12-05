@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strconv"
 	"strings"
 
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -166,7 +167,7 @@ func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue,
 			// Read::take preserves the bound of its input; Take<R> also
 			// implements BufRead when R does.
 			args := n.ChildByFieldName("arguments")
-			if args == nil || args.NamedChildCount() != 1 || m.text(args.NamedChild(0)) == "0" {
+			if args == nil || args.NamedChildCount() != 1 || !rustPositiveTakeLimit(args.NamedChild(0), m.src) {
 				return rustReadValue{}
 			}
 			value := m.readerValue(fn.ChildByFieldName("value"), env, shadow)
@@ -177,6 +178,31 @@ func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue,
 		}
 	}
 	return rustReadValue{}
+}
+
+// A dynamic limit can be zero. Only accept the supported positive literals,
+// including their parenthesised, underscored, and u64 spellings.
+func rustPositiveTakeLimit(n *sitter.Node, src []byte) bool {
+	for n != nil && n.Type() == "parenthesized_expression" && n.NamedChildCount() == 1 {
+		n = n.NamedChild(0)
+	}
+	if n == nil || n.Type() != "integer_literal" {
+		return false
+	}
+	text := strings.ReplaceAll(strings.TrimSuffix(n.Content(src), "u64"), "_", "")
+	base := 10
+	if len(text) > 2 && text[0] == '0' {
+		switch text[1] {
+		case 'x':
+			base, text = 16, text[2:]
+		case 'o':
+			base, text = 8, text[2:]
+		case 'b':
+			base, text = 2, text[2:]
+		}
+	}
+	value, err := strconv.ParseUint(text, base, 64)
+	return err == nil && value > 0
 }
 
 func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[int]bool, effect func(*sitter.Node, rustReadValue)) {

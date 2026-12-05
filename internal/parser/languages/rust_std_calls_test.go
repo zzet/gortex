@@ -55,7 +55,7 @@ fn send() {
 }
 fn exchange(stream: &mut (impl Read + Write)) { read_response(stream); }
 fn read_response(reader: &mut impl Read) {
-    let mut reader = BufReader::new(reader).take(100);
+    let mut reader = BufReader::new(reader).take((0x64u64));
     response_line(&mut reader);
 }
 fn response_line(reader: &mut impl BufRead) {
@@ -82,10 +82,25 @@ fn no_read_at_zero_limit(reader: &mut impl Read) {
     let mut wrapped = BufReader::new(reader).take(0);
     response_line(&mut wrapped);
 }
+fn no_read_at_typed_zero(reader: &mut impl Read) {
+    let mut wrapped = BufReader::new(reader).take(0u64);
+    response_line(&mut wrapped);
+}
+fn no_read_at_parenthesized_zero(reader: &mut impl Read) {
+    let mut wrapped = BufReader::new(reader).take((0));
+    response_line(&mut wrapped);
+}
+fn unknown_limit(reader: &mut impl Read, limit: u64) {
+    let mut wrapped = BufReader::new(reader).take(limit);
+    response_line(&mut wrapped);
+}
 fn unused_socket() {
     let mut socket = Socket {};
     never_reads(&mut socket);
     no_read_at_zero_limit(&mut socket);
+    no_read_at_typed_zero(&mut socket);
+    no_read_at_parenthesized_zero(&mut socket);
+    unknown_limit(&mut socket, 0);
 }`))
 	require.NoError(t, err)
 	requireRustStdCallers(t, result.Edges, "lib.rs::Socket.read", "lib.rs::send")

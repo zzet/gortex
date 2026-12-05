@@ -26,7 +26,13 @@ func emitRustVariantUses(root *sitter.Node, ranges []funcRange, fileID, filePath
 	emit := func(path, field string, n *sitter.Node) {
 		path = strings.Join(strings.Fields(path), "")
 		typePath, variant, ok := splitRustLastPath(path)
-		if !ok || !isRustCapitalized(rustLastPathSegment(typePath)) || !isRustCapitalized(variant) || strings.ContainsAny(path, "<>[]()") {
+		if !ok || strings.HasPrefix(typePath, "::") || !isRustCapitalized(rustLastPathSegment(typePath)) || !isRustCapitalized(variant) || strings.ContainsAny(path, "<>[]()") {
+			return
+		}
+		head, _, _ := strings.Cut(typePath, "::")
+		// The resolver's import index is file-wide. A local use can shadow
+		// a name here, but it does not apply to a sibling function.
+		if rustVariantScopeMayShadow(n, head, src) {
 			return
 		}
 		line := int(n.StartPoint().Row) + 1
@@ -94,6 +100,30 @@ func emitRustVariantUses(root *sitter.Node, ranges []funcRange, fileID, filePath
 		}
 		return true
 	})
+}
+
+func rustVariantScopeMayShadow(n *sitter.Node, head string, src []byte) bool {
+	for p := n.Parent(); p != nil && p.Type() != "source_file"; p = p.Parent() {
+		if p.Type() != "block" && p.Type() != "declaration_list" {
+			continue
+		}
+		bindings := rustStdModule{src: src, imports: map[string]string{}}
+		for item := range p.NamedChildren() {
+			if item.Type() == "use_declaration" {
+				bindings.addUse(item.ChildByFieldName("argument"), "")
+			}
+			if name := item.ChildByFieldName("name"); name != nil && name.Content(src) == head {
+				return true
+			}
+		}
+		if _, named := bindings.imports[head]; named {
+			return true
+		}
+		if _, glob := bindings.imports[""]; glob {
+			return true
+		}
+	}
+	return false
 }
 
 func splitRustLastPath(value string) (string, string, bool) {

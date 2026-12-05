@@ -53,3 +53,40 @@ fn not_a_reference() {
 		require.NotEqual(t, "demo/src/error.rs::Failure.TooOld.required", e.To)
 	}
 }
+
+func TestRustVariantReferencesDoNotUseSiblingOrAbsoluteImport(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `pub mod other;
+pub mod foreign;
+use ::foreign::Payload as External;
+pub enum Payload { Present { x: u8 } }
+fn binds_root() {
+    let _value = Payload::Present { x: 1 };
+}
+fn has_local_shadow() {
+    use crate::other::Payload;
+    let _value = Payload::Present { x: 1 };
+}
+fn external_alias() {
+    let _value = External::Present { x: 1 };
+}`,
+		"demo/src/other.rs":   `pub enum Payload { Present { x: u8 } }`,
+		"demo/src/foreign.rs": `pub enum Payload { Present { x: u8 } }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	fn := requireRustNode(t, g, "binds_root", lib, graph.KindFunction)
+	requireEdge(t, g, fn.ID, lib+"::Payload.Present.x", graph.EdgeReferences, "a sibling's scoped import does not affect the root binding")
+	for _, n := range []string{"binds_root", "has_local_shadow", "external_alias"} {
+		fn := requireRustNode(t, g, n, lib, graph.KindFunction)
+		for _, e := range g.GetOutEdges(fn.ID) {
+			require.NotEqual(t, "demo/src/foreign.rs::Payload.Present.x", e.To)
+			if n == "binds_root" {
+				require.NotEqual(t, "demo/src/other.rs::Payload.Present.x", e.To)
+			} else {
+				require.NotEqual(t, lib+"::Payload.Present.x", e.To)
+			}
+		}
+	}
+}
