@@ -340,6 +340,9 @@ type localizationTerminalState struct {
 	generation               uint64
 	nextReservation          uint64
 	reservation              *localizationReservation
+	// deferredBoundaryFingerprint is a new-user read task that ran while another
+	// caller held the reservation. finishLocalize applies it as that read's retry would.
+	deferredBoundaryFingerprint string
 	// digest is the evidence retained for the live contract; nil when the
 	// contract is inactive or predates digest capture. Promotions through
 	// finishReservedRead keep it — the evidence was stashed when the
@@ -1534,11 +1537,15 @@ func (s *localizationTerminalState) finishLocalize(token uint64, success bool) b
 		return false
 	}
 	s.reservation = nil
-	if !success || !reservation.staged || reservation.generation != s.generation {
-		return false
+	committed := success && reservation.staged && reservation.generation == s.generation
+	if committed {
+		s.commitLocalizationLocked(reservation.pendingCompletion, reservation.pendingTaskFingerprint)
 	}
-	s.commitLocalizationLocked(reservation.pendingCompletion, reservation.pendingTaskFingerprint)
-	return true
+	if s.deferredBoundaryFingerprint != "" {
+		s.commitLocalizationLocked(newLocalizationOpenCompletion(), s.deferredBoundaryFingerprint)
+		s.deferredBoundaryFingerprint = ""
+	}
+	return committed
 }
 
 // localizeInFlight reports whether a localize or task boundary holds this
@@ -1550,6 +1557,26 @@ func (s *localizationTerminalState) localizeInFlight() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.reservation != nil
+}
+
+// deferNewUserBoundary opens navigation for a new-user read that succeeded
+// while another caller's reservation was held. It applies when that
+// reservation finishes, or now if it already has, as the read's retry would.
+func (s *localizationTerminalState) deferNewUserBoundary(task string) {
+	if s == nil {
+		return
+	}
+	fingerprint := localizationTaskFingerprint(task)
+	if fingerprint == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reservation != nil {
+		s.deferredBoundaryFingerprint = fingerprint
+		return
+	}
+	s.commitLocalizationLocked(newLocalizationOpenCompletion(), fingerprint)
 }
 
 func localizationInProgressResult() *mcpgo.CallToolResult {

@@ -635,7 +635,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	// navigation and replaces the prior contract only after the first call succeeds.
 	transactionalBoundaryFlow := freshLocalizeFlow || newUserBoundaryFlow
 	boundaryTask := req.GetString("task", "")
-	if newUserReadFlow {
+	if newUserReadFlow || concurrentNewUserRead {
 		target, _ := input["target"].(map[string]any)
 		boundaryTask = "read.file " + strings.TrimSpace(fmt.Sprint(target["file"]))
 	}
@@ -709,6 +709,9 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	if transactionalBoundaryFlow {
 		terminal.finishLocalize(taskBoundaryReservation, succeeded)
 		taskBoundaryFinished = true
+	}
+	if concurrentNewUserRead && succeeded {
+		terminal.deferNewUserBoundary(boundaryTask)
 	}
 	publishLocalizationAuthReceipt(localizationAuthToken, result)
 	return result, err

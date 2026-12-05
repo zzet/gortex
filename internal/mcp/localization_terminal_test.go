@@ -1370,3 +1370,45 @@ func TestHandleFacadeReadFileRunsDuringAnotherLocalize(t *testing.T) {
 		t.Fatal("a concurrent read disturbed the localize reservation")
 	}
 }
+
+func TestConcurrentFirstReadKeepsReadingAfterTheOtherLocalizeFinishes(t *testing.T) {
+	registry := newFacadeRegistry()
+	calls := 0
+	registry.capture(mcpgo.NewTool("read_file"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		calls++
+		return mcpgo.NewToolResultText("file body"), nil
+	})
+	server := &Server{facades: registry, localization: newLocalizationTerminalState(), sessions: newSessionMap()}
+	ctx := WithSessionID(context.Background(), "shared-session-subagents")
+	terminal := server.localizationFor(ctx)
+	read := func(options map[string]any) *mcpgo.CallToolResult {
+		t.Helper()
+		args := map[string]any{"operation": "file", "target": map[string]any{"file": "internal/store.go"}}
+		if options != nil {
+			args["options"] = options
+		}
+		req := mcpgo.CallToolRequest{}
+		req.Params.Name = "read"
+		req.Params.Arguments = args
+		result, err := server.handleFacade(ctx, "read", req)
+		if err != nil || result == nil {
+			t.Fatalf("read.file options=%v = (%#v, %v)", options, result, err)
+		}
+		return result
+	}
+
+	token, refused := terminal.beginLocalize("find the storage loader", true)
+	if token == 0 || refused != nil {
+		t.Fatalf("reservation = (%d, %#v)", token, refused)
+	}
+	read(map[string]any{"new_user_task": true})
+	terminal.armForTask(newLocalizationCompletion(true, ""), "find the storage loader")
+	if !terminal.finishLocalize(token, true) {
+		t.Fatal("the other caller's localize did not commit")
+	}
+
+	result := read(nil)
+	if calls != 2 || result.IsError {
+		t.Fatalf("plain read after the other localize finished: handler calls = %d, result = %#v; want the real read", calls, result)
+	}
+}
