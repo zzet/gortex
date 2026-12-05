@@ -175,7 +175,7 @@ func projectMCPPath(root string) string {
 	return filepath.Join(root, ".omp", "mcp.json")
 }
 
-func ownsProjectMCPEntry(entry any) bool {
+func ownsDefaultMCPEntry(entry any) bool {
 	expected := agents.DefaultGortexMCPEntry()
 	if agents.MCPEntriesEqual(entry, expected) {
 		return true
@@ -187,19 +187,28 @@ func ownsProjectMCPEntry(entry any) bool {
 
 func upsertMCPServer(env agents.Env, opts agents.ApplyOpts) func(map[string]any, bool) (bool, error) {
 	entry := agents.DefaultGortexMCPEntry()
-	if env.Mode == agents.ModeGlobal {
-		if bin := sidecarBin(env); bin != "" {
-			entry["command"] = bin
-		}
+	bin := sidecarBin(env)
+	sidecar := sidecarPathFor(env)
+	if bin != "" {
+		entry["command"] = bin
 	}
 	return func(root map[string]any, _ bool) (bool, error) {
-		if env.Mode != agents.ModeGlobal && !opts.Force {
-			servers, _ := root["mcpServers"].(map[string]any)
-			if existing, ok := servers["gortex"]; ok && !ownsProjectMCPEntry(existing) {
+		servers, _ := root["mcpServers"].(map[string]any)
+		if existing, ok := servers["gortex"]; ok {
+			if agents.MCPEntriesEqual(existing, entry) {
+				return false, nil
+			}
+			if !opts.Force && !ownsMCPServer(root, sidecar, env.Mode) {
 				return false, nil
 			}
 		}
-		return agents.UpsertMCPServerWithMigration(root, "gortex", entry, opts), nil
+		if bin != "" && !isAbsoluteGortexCommand(bin) {
+			// A wrapper needs an installer-managed sidecar to record the pin.
+			if _, err := os.Lstat(sidecar); !errors.Is(err, os.ErrNotExist) && !isOwnedSidecarFile(sidecar, env.Mode) {
+				return false, fmt.Errorf("cannot pin Oh My Pi executable %q with an unmanaged sidecar at %s", bin, sidecar)
+			}
+		}
+		return agents.UpsertMCPServer(root, "gortex", entry, agents.ApplyOpts{Force: true}), nil
 	}
 }
 

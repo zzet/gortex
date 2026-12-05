@@ -174,7 +174,7 @@ func Sync(w io.Writer, spec SyncSpec, allowed []string, opts agents.ApplyOpts) (
 		if allowedSet != nil && !allowedSet[id] {
 			action, err = spec.pruneSkill(w, id, path, opts)
 		} else {
-			action, err = installSkill(w, path, content, spec.KnownHashes[id], opts)
+			action, err = installSkill(w, spec.Dir, path, content, spec.KnownHashes[id], opts)
 		}
 		if err != nil {
 			return out, fmt.Errorf("skillpack: skill %s: %w", id, err)
@@ -186,11 +186,26 @@ func Sync(w io.Writer, spec SyncSpec, allowed []string, opts agents.ApplyOpts) (
 
 // installSkill writes content at path unless something is already there
 // that Gortex did not write.
-func installSkill(w io.Writer, path, content string, knownHashes []string, opts agents.ApplyOpts) (agents.FileAction, error) {
-	existing, err := os.ReadFile(path)
+func installSkill(w io.Writer, root, path, content string, knownHashes []string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	if err := checkSkillDirectory(root, filepath.Dir(path)); errors.Is(err, errUnsafeSkillDirectory) {
+		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "unsafe-skill-directory"}, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return agents.FileAction{}, err
+	}
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return agents.WriteIfNotExists(w, path, content, opts)
 	}
+	if err != nil {
+		return agents.FileAction{}, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
+	}
+	if !info.Mode().IsRegular() {
+		return agents.FileAction{}, fmt.Errorf("skill path %s is not a regular file", path)
+	}
+	existing, err := os.ReadFile(path)
 	if err != nil {
 		return agents.FileAction{}, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -206,35 +221,47 @@ func installSkill(w io.Writer, path, content string, knownHashes []string, opts 
 	return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
 }
 
-// realSkillDirectory checks each directory from the configured skills root
+var errUnsafeSkillDirectory = errors.New("linked or out-of-tree skill directory")
+
+// checkSkillDirectory checks each directory from the configured skills root
 // down before inspecting its children. Lstat on the leaf alone follows links
-// higher in the tree, where another install may own the files.
-func realSkillDirectory(root, dir string) bool {
+// higher in the tree. A missing component is reported separately so install
+// can create it.
+func checkSkillDirectory(root, dir string) error {
 	rel, err := filepath.Rel(root, dir)
 	if root == "" || err != nil || !filepath.IsLocal(rel) {
-		return false
+		return errUnsafeSkillDirectory
 	}
 	root = filepath.Clean(root)
-	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	if rel == "." {
-		return true
+	if err := checkSkillDirectoryComponent(root); err != nil || rel == "." {
+		return err
 	}
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
 		root = filepath.Join(root, part)
-		info, err = os.Lstat(root)
-		if err != nil || !info.IsDir() {
-			return false
+		if err := checkSkillDirectoryComponent(root); err != nil {
+			return err
 		}
 	}
-	return true
+	return nil
+}
+
+func checkSkillDirectoryComponent(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errUnsafeSkillDirectory
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("skill directory %s is not a directory", path)
+	}
+	return nil
 }
 
 func (s SyncSpec) removalSkipReason(id, path string) string {
 	content, shipped := s.Rendered[id]
-	if !shipped || !realSkillDirectory(s.Dir, filepath.Dir(path)) {
+	if !shipped || checkSkillDirectory(s.Dir, filepath.Dir(path)) != nil {
 		return "outside-profile"
 	}
 	info, err := os.Lstat(path)

@@ -986,7 +986,95 @@ func TestProjectMCPOwnership(t *testing.T) {
 	}
 }
 
-func TestLinkedSkillsSurvivePruningAndGlobalUninstall(t *testing.T) {
+func TestGlobalMCPOwnership(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry string
+		owned bool
+	}{
+		{"current", `{"command":"gortex","args":["mcp"]}`, true},
+		{"legacy worker default", `{"command":"gortex","args":["mcp"],"env":{"GORTEX_INDEX_WORKERS":"8"}}`, true},
+		{"pinned executable", `{"command":"old-wrapper","args":["mcp"]}`, true},
+		{"custom environment", `{"command":"gortex","args":["mcp"],"env":{"GORTEX_INDEX_WORKERS":"4"}}`, false},
+		{"custom arguments", `{"command":"old-wrapper","args":["mcp","--custom"]}`, false},
+		{"custom options", `{"command":"old-wrapper","args":["mcp"],"timeout":60}`, false},
+		{"unpinned executable", `{"command":"another-wrapper","args":["mcp"]}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			env := agents.Env{Home: home, Mode: agents.ModeGlobal, InstallHooks: true, HookCommand: "new-wrapper hook"}
+			path, sidecar := GlobalMCPPath(home), SidecarPath(home)
+			original := `{"mcpServers":{"gortex":` + tt.entry + `}}`
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			seed := func() {
+				t.Helper()
+				require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
+				require.NoError(t, os.WriteFile(sidecar, []byte(`{"bin":"old-wrapper"}`), 0o600))
+			}
+			seed()
+			adapter := New()
+			_, err := adapter.Apply(env, agents.ApplyOpts{ForceDetect: true})
+			require.NoError(t, err)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			if tt.owned {
+				require.JSONEq(t, `{"mcpServers":{"gortex":{"command":"new-wrapper","args":["mcp"]}}}`, string(data))
+			} else {
+				require.Equal(t, original, string(data))
+			}
+
+			seed()
+			if tt.owned {
+				require.Contains(t, GlobalArtifacts(home), path)
+			} else {
+				require.NotContains(t, GlobalArtifacts(home), path)
+			}
+			_, failures := adapter.RemoveGlobal(env, agents.ApplyOpts{})
+			require.Empty(t, failures)
+			data, err = os.ReadFile(path)
+			require.NoError(t, err)
+			if tt.owned {
+				require.JSONEq(t, `{}`, string(data))
+			} else {
+				require.Equal(t, original, string(data))
+			}
+		})
+	}
+}
+
+func TestGlobalInstallWithCustomizedSidecar(t *testing.T) {
+	for _, command := range []string{"gortex", "wrapper"} {
+		t.Run(command, func(t *testing.T) {
+			home := t.TempDir()
+			bin := filepath.Join(home, "bin", command)
+			env := agents.Env{Home: home, Mode: agents.ModeGlobal, InstallHooks: true, HookCommand: `"` + bin + `" hook`}
+			path, sidecar := GlobalMCPPath(home), SidecarPath(home)
+			const customized = `{"enforce":false,"user_option":true}`
+			require.NoError(t, os.MkdirAll(filepath.Dir(sidecar), 0o755))
+			require.NoError(t, os.WriteFile(sidecar, []byte(customized), 0o600))
+			adapter := New()
+			_, err := adapter.Apply(env, agents.ApplyOpts{ForceDetect: true})
+			if command == "gortex" {
+				require.NoError(t, err)
+				require.Contains(t, GlobalArtifacts(home), path)
+				_, failures := adapter.RemoveGlobal(env, agents.ApplyOpts{})
+				require.Empty(t, failures)
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.JSONEq(t, `{}`, string(data))
+			} else {
+				require.ErrorContains(t, err, "unmanaged sidecar")
+				require.NoFileExists(t, path)
+			}
+			data, err := os.ReadFile(sidecar)
+			require.NoError(t, err)
+			require.Equal(t, customized, string(data))
+		})
+	}
+}
+
+func TestLinkedSkillsSurviveInstallRefreshPruningAndGlobalUninstall(t *testing.T) {
 	const id = "gortex-guide"
 	shipped := CuratedSkills()[id]
 	require.NotEmpty(t, shipped)
@@ -1003,12 +1091,29 @@ func TestLinkedSkillsSurvivePruningAndGlobalUninstall(t *testing.T) {
 			target, linked := curatedSkillPath(otherHome, id), curatedSkillPath(home, id)
 			link := tt.linkDir(home)
 			require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
-			require.NoError(t, os.WriteFile(target, []byte(shipped), 0o644))
 			require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
 			if err := os.Symlink(tt.linkDir(otherHome), link); err != nil {
 				t.Skipf("directory symlinks unavailable: %v", err)
 			}
 
+			env := agents.Env{Home: home, Mode: agents.ModeGlobal}
+			installCuratedSkills(env, agents.ApplyOpts{})
+			require.NoFileExists(t, target)
+
+			const previous = "previous skill body recorded in the manifest"
+			require.NoError(t, os.WriteFile(target, []byte(previous), 0o644))
+			listers := []agents.NamedLister{{Name: Name, Lister: New()}}
+			manifest := &agents.GeneratedManifest{Files: map[string]string{linked: agents.GeneratedHash([]byte(previous))}}
+			entries, _, err := agents.RefreshOwnedFiles(listers, env, manifest, true)
+			require.NoError(t, err)
+			for _, entry := range entries {
+				require.NotEqual(t, linked, entry.Path)
+			}
+			data, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, previous, string(data))
+
+			require.NoError(t, os.WriteFile(target, []byte(shipped), 0o644))
 			assertSharedSkill := func() {
 				t.Helper()
 				data, err := os.ReadFile(linked)
@@ -1018,13 +1123,13 @@ func TestLinkedSkillsSurvivePruningAndGlobalUninstall(t *testing.T) {
 				require.NoError(t, err)
 				require.NotZero(t, info.Mode()&os.ModeSymlink)
 			}
-			_, err := SyncSkills(nil, home, []string{}, agents.ApplyOpts{})
+			_, err = SyncSkills(nil, home, []string{}, agents.ApplyOpts{})
 			require.NoError(t, err)
 			assertSharedSkill()
 
 			require.NotContains(t, GlobalArtifacts(home), linked)
 			require.Contains(t, GlobalArtifacts(otherHome), target)
-			count, failures := New().RemoveGlobal(agents.Env{Home: home, Mode: agents.ModeGlobal}, agents.ApplyOpts{})
+			count, failures := New().RemoveGlobal(env, agents.ApplyOpts{})
 			require.Empty(t, failures)
 			require.Zero(t, count)
 			assertSharedSkill()

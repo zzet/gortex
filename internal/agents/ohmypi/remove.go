@@ -85,19 +85,28 @@ func configArtifacts(mcpPath, sidecarPath string, mode agents.Mode) []string {
 func ownsMCPServer(root map[string]any, sidecarPath string, mode agents.Mode) bool {
 	servers, _ := root["mcpServers"].(map[string]any)
 	entry := servers["gortex"]
-	if mode != agents.ModeGlobal {
-		return ownsProjectMCPEntry(entry)
+	if ownsDefaultMCPEntry(entry) {
+		return true
 	}
-	if agents.IsGortexAuthoredMCPEntry(entry) {
+	if entry == nil || mode != agents.ModeGlobal {
+		return false
+	}
+	// A stock executable can also be emitted by absolute path when it
+	// isn't on PATH. Only the exact generated stanza is owned.
+	mcpEntry, _ := entry.(map[string]any)
+	command, _ := mcpEntry["command"].(string)
+	expected := agents.DefaultGortexMCPEntry()
+	expected["command"] = command
+	if isAbsoluteGortexCommand(command) && agents.MCPEntriesEqual(entry, expected) {
 		return true
 	}
 	// A global install can pin an executable with a nonstandard basename.
 	// Match that exact generated stanza against the binary in its sidecar.
-	if entry == nil || !isOwnedSidecarFile(sidecarPath, mode) {
+	if !isRegularFile(sidecarPath) {
 		return false
 	}
 	data, err := os.ReadFile(sidecarPath)
-	if err != nil {
+	if err != nil || !isOwnedSidecar(data, mode) {
 		return false
 	}
 	var sidecar struct {
@@ -106,9 +115,13 @@ func ownsMCPServer(root map[string]any, sidecarPath string, mode agents.Mode) bo
 	if json.Unmarshal(data, &sidecar) != nil || sidecar.Bin == "" {
 		return false
 	}
-	expected := agents.DefaultGortexMCPEntry()
 	expected["command"] = sidecar.Bin
 	return agents.MCPEntriesEqual(entry, expected)
+}
+
+func isAbsoluteGortexCommand(command string) bool {
+	base := filepath.Base(command)
+	return filepath.IsAbs(command) && (base == defaultBin || base == defaultBin+".exe")
 }
 
 func hasOwnedMCPServer(mcpPath, sidecarPath string, mode agents.Mode) bool {
