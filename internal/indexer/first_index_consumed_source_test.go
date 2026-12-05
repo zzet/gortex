@@ -65,6 +65,7 @@ func TestFirstIndexConsumedSourceIdentity(t *testing.T) {
 				require.NoError(t, err)
 				fs, err := source.NewFilesystemSource(root)
 				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, fs.Close()) })
 				// Raw bytes differ even in the matching case: metadata is post-transform.
 				consumed := &coldConsumedSource{ContentSource: fs, bytes: "\xef\xbb\xbf" + accepted}
 				if mismatch {

@@ -63,6 +63,7 @@ func TestFirstIndexPublicationFailureDoesNotOwnLaterEdits(t *testing.T) {
 				writeFile(t, path, "def edited():\n    return 99\n")
 				fs, err := source.NewFilesystemSource(root)
 				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, fs.Close()) })
 				reads := &coldReadCounter{ContentSource: fs, reads: make(map[string]int)}
 				idx.SetContentSource(reads)
 				if watch {
