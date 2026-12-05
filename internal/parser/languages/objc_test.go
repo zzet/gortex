@@ -167,6 +167,16 @@ func TestObjCExtractor_ProtocolListBesideGenerics(t *testing.T) {
 		{"@interface Client : NSObject /* <Other> */ <Actual>", "Actual"},
 		{"@interface Client : NSObject <Actual> /* <Other> continues", "Actual"},
 		{"@interface Client : NSObject // <Other>", ""},
+		// A header may run over several lines: the list read through its `>`.
+		{"@interface Client : NSObject <\n    First,\n    Second\n>", "First,Second"},
+		{"@interface Client : NSObject <\r\n    First,\r\n    Second\r\n>", "First,Second"},
+		{"@interface Client : NSObject\n    <First, Second>", "First,Second"},
+		{"@interface Client : NSObject <First, // the first\n    Second /* the second */>", "First,Second"},
+		{"@interface Box<\n    ObjectType\n> : NSObject <Starter>", "Starter"},
+		// The header ends where the declaration's body begins.
+		{"@interface Client : NSObject\n- (void)run; // <Other>", ""},
+		{"@interface Client : NSObject\n@property id<Other> other;", ""},
+		{"@interface Client : NSObject {\n    id<Other> other;\n}", ""},
 	} {
 		src := []byte(c.decl + "\n@end\n")
 		name := objcInterfaceRe.FindSubmatchIndex(src)
@@ -197,6 +207,38 @@ func TestObjCExtractor_ProtocolListIgnoresComments(t *testing.T) {
 	}
 	require.Len(t, implemented, 1, "Client implements exactly one protocol: %v", implemented)
 	assert.True(t, strings.HasSuffix(implemented[0], "Actual"), "Client implements %s, not Actual", implemented[0])
+}
+
+// TestObjCExtractor_MultilineProtocolList: Clang accepts an adopted-protocol
+// list whose `<`, names and `>` sit on separate lines. Reading the declaration
+// line alone found no closing `>`, so the class lost every conformance edge.
+func TestObjCExtractor_MultilineProtocolList(t *testing.T) {
+	const objc = `@protocol First
+@end
+@protocol Second
+@end
+@interface Client : NSObject <
+    First,
+    Second
+>
+- (void)run;
+@end
+`
+	res, err := NewObjCExtractor().Extract("Client.h", []byte(objc))
+	require.NoError(t, err)
+	var implemented []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements && e.From == "Client.h::Client" {
+			implemented = append(implemented, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"unresolved::First", "unresolved::Second"}, implemented)
+	for _, n := range res.Nodes {
+		if n.ID == "Client.h::Client" {
+			require.NotNil(t, n.Meta)
+			assert.Equal(t, "First,Second", n.Meta["objc_protocols"])
+		}
+	}
 }
 
 // TestObjCExtractor_ProtocolConformanceAfterBlankLine: the interface regex's

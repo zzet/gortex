@@ -675,14 +675,11 @@ var _ parser.Extractor = (*ObjCExtractor)(nil)
 // type parameters: generic arguments name object pointer types (`NSString *`),
 // `id`, nested generics or the class's own parameters.
 //
-// Comments are not part of the declaration: `@interface Client <Actual> //
-// <Other>` adopts Actual alone (objcBlankComments).
+// The declaration may run over several lines, and comments are not part of it
+// (objcInterfaceHeader): `@interface Client <Actual> // <Other>` adopts Actual
+// alone.
 func objcConformedProtocols(src []byte, from int) string {
-	end := from
-	for end < len(src) && src[end] != '\n' {
-		end++
-	}
-	line := objcBlankComments(src[from:end])
+	line := objcInterfaceHeader(src, from)
 	i := 0
 	for i < len(line) && (line[i] == '_' || isASCIIAlnum(line[i])) {
 		i++
@@ -730,32 +727,74 @@ func objcConformedProtocols(src []byte, from int) string {
 	return strings.Join(protos, ",")
 }
 
-// objcBlankComments returns a copy of one declaration line with its comments
-// turned into spaces, so a `<...>` inside one is not read as a protocol list.
-// A line comment ends the line. A block comment is blanked up to its `*/`; one
-// left open continues past the line, so the rest of the line is dropped.
-func objcBlankComments(line []byte) []byte {
-	out := make([]byte, 0, len(line))
-	for i := 0; i < len(line); i++ {
-		if line[i] != '/' || i+1 >= len(line) {
-			out = append(out, line[i])
-			continue
-		}
-		switch line[i+1] {
-		case '/':
-			return out
-		case '*':
-			closeAt := bytes.Index(line[i+2:], []byte("*/"))
+// objcHeaderLimit bounds how far objcInterfaceHeader reads past the class
+// name, so an unclosed `<` cannot pull the rest of a file into the header.
+const objcHeaderLimit = 4096
+
+// objcInterfaceHeader returns the @interface declaration that starts at the
+// class name src[from], on one line: comments become spaces, so a `<...>`
+// inside one is not read as a protocol list, and line breaks become spaces.
+//
+// Clang accepts a header that runs over several lines, such as an adopted-
+// protocol list whose `<`, names and `>` sit on separate lines. The header
+// therefore continues past a line break while an angle-bracket group is open,
+// or when the next line starts with `<`. It ends at a line break otherwise,
+// at an instance-variable block's `{`, at an unclosed block comment, or after
+// objcHeaderLimit bytes.
+func objcInterfaceHeader(src []byte, from int) []byte {
+	limit := min(len(src), from+objcHeaderLimit)
+	out := make([]byte, 0, 128)
+	depth := 0
+	for i := from; i < limit; i++ {
+		c := src[i]
+		switch {
+		case c == '/' && i+1 < limit && src[i+1] == '/':
+			for i+1 < limit && src[i+1] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < limit && src[i+1] == '*':
+			closeAt := bytes.Index(src[i+2:limit], []byte("*/"))
 			if closeAt < 0 {
 				return out
 			}
 			i += 2 + closeAt + 1
 			out = append(out, ' ')
+		case c == '\n' || c == '\r':
+			if depth == 0 && !objcNextLineOpensAngle(src[i+1:limit]) {
+				return out
+			}
+			out = append(out, ' ')
+		case c == '{' && depth == 0:
+			return out
 		default:
-			out = append(out, line[i])
+			switch c {
+			case '<':
+				depth++
+			case '>':
+				if depth > 0 {
+					depth--
+				}
+			}
+			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// objcNextLineOpensAngle reports whether rest, the text after a line break,
+// starts with `<` once blank space and empty lines are skipped.
+func objcNextLineOpensAngle(rest []byte) bool {
+	for _, c := range rest {
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '<':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // objcAngleGroup reads the balanced `<...>` group starting at line[open] and
