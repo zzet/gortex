@@ -2033,7 +2033,7 @@ func classifyFacadeOutcome(result *mcpgo.CallToolResult, err error) string {
 		return facadeOutcomeInvalidArgument
 	case ErrCodeToolBlockedByMode, ErrCodeToolOutOfPhase:
 		return facadeOutcomeBlocked
-	case ErrCodeWorkspaceUnknown, ErrCodeProjectUnknown, ErrCodeRepoNotTracked, ErrCodeRouteUnresolved:
+	case ErrCodeWorkspaceUnknown, ErrCodeProjectUnknown, ErrCodeRepoNotTracked, ErrCodeRouteUnresolved, ErrCodeNotGitRepository:
 		return facadeOutcomeUnavailable
 	default:
 		return facadeOutcomeToolError
