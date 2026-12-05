@@ -26,12 +26,66 @@ func metadataTransientResult(code ErrorCode, message, reason string) *mcplib.Cal
 func (s *Server) metadataReadError(ctx context.Context, req mcplib.CallToolRequest, err error) *mcplib.CallToolResult {
 	retainPredicateError(ctx, err)
 	original := searchRefusalToolResult(err)
-	if ctx.Err() != nil || !s.metadataReadRetryScope(req) || !errors.Is(err, projectionSuperseded) {
+	if ctx.Err() != nil || !errors.Is(err, projectionSuperseded) {
+		return original
+	}
+	if !s.metadataReadRetryScope(req) && !s.callerPeerRefusalRetryScope(ctx, req) {
 		return original
 	}
 	result := metadataTransientResult(ErrCodeProjectionSuperseded, err.Error(), "")
 	result.Meta = original.Meta
 	return result
+}
+
+// A caller can retry from a new request only after a live physical commit
+// replaced the one file this completed read selected, with identical bytes.
+// This proof never changes the selection or grants internal replay authority.
+func (s *Server) callerPeerRefusalRetryScope(ctx context.Context, req mcplib.CallToolRequest) bool {
+	legacy, known := s.legacyToolName(&req)
+	if !known || legacy != "get_callers" || requestReadsCommittedTree(ctx) {
+		return false
+	}
+	freshness := takeRequestFreshness(&req)
+	if freshness.err != nil || freshness.requireExact || freshness.requireFresh || freshness.hasDeadline || freshness.scope != "" {
+		return false
+	}
+	state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt)
+	if state == nil || state.replayUnsafe || state.withdrawn {
+		return false
+	}
+	_, available, ok := fileReadRetryWindow(ctx, legacy)
+	if !ok {
+		return false
+	}
+	facts, _ := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
+	if facts == nil {
+		return false
+	}
+	facts.mu.RLock()
+	var selected *projectionEntry
+	if len(facts.entries) == 1 {
+		for _, entry := range facts.entries {
+			selected = entry
+		}
+	}
+	facts.mu.RUnlock()
+	if selected == nil || selected.tombstone || selected.layer == nil ||
+		selected.sourceCommitSeq == 0 || selected.contentSHA256 == "" {
+		return false
+	}
+	pendingFileProjections.mu.Lock()
+	current := pendingFileProjections.snap.Load().entries[selected.key]
+	replaced := committedVersionOwner(current) && current.commitSeq != 0 && current.sourceCommitSeq > selected.sourceCommitSeq &&
+		current.key == selected.key && current.absPath == selected.absPath &&
+		current.graphPath == selected.graphPath && current.repoPrefix == selected.repoPrefix &&
+		current.rawHash == selected.rawHash && current.contentSHA256 == selected.contentSHA256
+	pendingFileProjections.mu.Unlock()
+	if !replaced {
+		return false
+	}
+	// The ledger attests to the physical publisher; liveness rechecks the
+	// same pointer and its disk stamp before and after the stat.
+	return s.mutationCommits.publishedProjection(current) && liveProjectionForAcknowledgement(current) && available()
 }
 
 // Only an actual request-local unavailable-file observation qualifies. Empty
