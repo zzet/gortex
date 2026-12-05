@@ -54,6 +54,9 @@ import (
 // including CommonJS assignments and the normal script of a Vue component.
 // Vue forwarding exports bind through the normal script's symbol scope.
 // Scoped imports require export evidence; compiled CommonJS defaults can bind.
+// JS/TS `.static` builtins use named-import / unshadowed-global receiver
+// evidence (and refuse shadowed or lowercase `buffer` bindings), and known
+// constructor receivers are encoded in unresolved To so same-line sites survive.
 const ResolutionSemanticsVersion = 13
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

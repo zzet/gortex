@@ -689,3 +689,60 @@ func TestLSPHotPath_BulkDeferRespectsKindGate(t *testing.T) {
 	assert.Equal(t, 1, helper.calls, "deferred batch attempted the bind")
 	assert.True(t, graph.IsUnresolvedTarget(callEdge.To), "kind-gated LSP answer must leave the edge unresolved")
 }
+
+// TestLSPHotPath_SameLineStaticReceiversKeepDistinctBindings is the
+// #1828 follow-up: locally resolved Buffer.from and Array.from on one
+// line must not both Definition(..., "from") onto Buffer.from. The
+// helper is keyed by the full Receiver.member spelling.
+func TestLSPHotPath_SameLineStaticReceiversKeepDistinctBindings(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "src/app.ts", Kind: graph.KindFile, Name: "app.ts", FilePath: "src/app.ts", Language: "typescript"})
+	g.AddNode(&graph.Node{
+		ID: "src/app.ts::run", Kind: graph.KindFunction, Name: "run",
+		FilePath: "src/app.ts", StartLine: 1, EndLine: 3, Language: "typescript",
+	})
+	g.AddNode(&graph.Node{
+		ID: "src/lib.ts::Buffer.from", Kind: graph.KindMethod, Name: "from",
+		FilePath: "src/lib.ts", StartLine: 10, EndLine: 12, Language: "typescript",
+		Meta: map[string]any{"receiver_type": "Buffer"},
+	})
+	g.AddNode(&graph.Node{
+		ID: "src/lib.ts::Array.from", Kind: graph.KindMethod, Name: "from",
+		FilePath: "src/lib.ts", StartLine: 20, EndLine: 22, Language: "typescript",
+		Meta: map[string]any{"receiver_type": "Array"},
+	})
+
+	bufferCall := &graph.Edge{
+		From: "src/app.ts::run", To: "unresolved::Buffer.from",
+		Kind: graph.EdgeCalls, FilePath: "src/app.ts", Line: 2,
+	}
+	arrayCall := &graph.Edge{
+		From: "src/app.ts::run", To: "unresolved::Array.from",
+		Kind: graph.EdgeCalls, FilePath: "src/app.ts", Line: 2,
+	}
+	g.AddEdge(bufferCall)
+	g.AddEdge(arrayCall)
+
+	helper := &fakeLSPHelper{
+		exts: []string{".ts"},
+		defs: map[lspKey]lspAnswer{
+			{path: "src/app.ts", line: 2, name: "Buffer.from"}: {defPath: "src/lib.ts", defLine: 10},
+			{path: "src/app.ts", line: 2, name: "Array.from"}:  {defPath: "src/lib.ts", defLine: 20},
+			// Ambiguous bare "from" would wrongly pin both — ensure we
+			// never ask for it when the target keeps the receiver.
+			{path: "src/app.ts", line: 2, name: "from"}: {defPath: "src/lib.ts", defLine: 10},
+		},
+	}
+	r := New(g)
+	r.SetLSPHelper(helper)
+	stats := r.ResolveFile("src/app.ts")
+	require.Equal(t, 2, stats.Resolved)
+
+	assert.Equal(t, "src/lib.ts::Buffer.from", bufferCall.To,
+		"Buffer.from must bind its own static method, not collapse onto Array")
+	assert.Equal(t, "src/lib.ts::Array.from", arrayCall.To,
+		"Array.from must bind its own static method, not collapse onto Buffer")
+	assert.Equal(t, graph.OriginLSPResolved, bufferCall.Origin)
+	assert.Equal(t, graph.OriginLSPResolved, arrayCall.Origin)
+	assert.GreaterOrEqual(t, helper.calls, 2)
+}

@@ -48,3 +48,44 @@ func TestIdentifierColumn_FirstOccurrenceWins(t *testing.T) {
 		t.Errorf("expected col 5 (declaration site), got %d", got)
 	}
 }
+
+func TestIdentifierColumn_StaticReceiverDisambiguatesSameLineMember(t *testing.T) {
+	src := []byte("function run() { Buffer.from(\"a\"); Array.from(\"b\"); }\n")
+	bufCol := IdentifierColumn(src, 1, "Buffer.from")
+	arrCol := IdentifierColumn(src, 1, "Array.from")
+	bareCol := IdentifierColumn(src, 1, "from")
+
+	if bufCol <= 0 || arrCol <= 0 {
+		t.Fatalf("expected both Receiver.member columns, got Buffer=%d Array=%d", bufCol, arrCol)
+	}
+	if bufCol >= arrCol {
+		t.Fatalf("Buffer.from member column %d should precede Array.from column %d", bufCol, arrCol)
+	}
+	if bareCol != bufCol {
+		t.Fatalf("bare from should still hit the first member (%d), got %d", bufCol, bareCol)
+	}
+
+	// Ambiguous duplicate Receiver.member → refuse (column 0).
+	dup := []byte("Buffer.from(1); Buffer.from(2);\n")
+	if col := IdentifierColumn(dup, 1, "Buffer.from"); col != 0 {
+		t.Fatalf("duplicate Buffer.from must refuse unique locate, got col=%d", col)
+	}
+}
+
+func TestIdentifierColumn_StaticReceiverOptionalChainAndCommentForms(t *testing.T) {
+	opt := []byte("Buffer?.from(\"a\");\n")
+	if col := IdentifierColumn(opt, 1, "Buffer.from"); col <= 0 {
+		t.Fatalf("Buffer?.from should resolve member column, got %d", col)
+	}
+
+	withComment := []byte("Buffer /* comment */ .from(\"a\");\n")
+	if col := IdentifierColumn(withComment, 1, "Buffer.from"); col <= 0 {
+		t.Fatalf("Buffer /*comment*/ .from should resolve member column, got %d", col)
+	}
+
+	// Keep refusal on non-unique same-receiver same-member sites.
+	dupOpt := []byte("Buffer?.from(1); Buffer?.from(2);\n")
+	if col := IdentifierColumn(dupOpt, 1, "Buffer.from"); col != 0 {
+		t.Fatalf("duplicate Buffer?.from must refuse unique locate, got col=%d", col)
+	}
+}

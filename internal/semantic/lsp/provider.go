@@ -4125,11 +4125,104 @@ func identifierColumnStrict(src []byte, oneBasedLine int, name string) (int, boo
 	if !ok {
 		return 0, false
 	}
+	// Encoded constructor.member (Buffer.from) must land on the member
+	// after THAT receiver — bare "from" would hit the first same-line
+	// static call and collapse Buffer.from / Array.from together.
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 && !strings.Contains(name, "::") {
+		receiver, member := name[:dot], name[dot+1:]
+		if receiver != "" && member != "" && !strings.ContainsAny(receiver, ". ") && !strings.ContainsAny(member, ". ") {
+			col, n := memberColumnAfterReceiver(line, receiver, member)
+			if n == 1 {
+				return col, true
+			}
+			// Zero or multiple matches: refuse rather than guess.
+			return 0, false
+		}
+	}
 	idx := identifierIndex(line, name)
 	if idx < 0 {
 		return 0, false
 	}
 	return idx, true
+}
+
+// memberColumnAfterReceiver finds whole-identifier occurrences of
+// `receiver.member` (optional whitespace around the dot) and returns
+// the member column plus how many such sites exist on the line.
+func memberColumnAfterReceiver(line, receiver, member string) (col, count int) {
+	first := -1
+	for from := 0; from < len(line); {
+		rIdx := identifierIndex(line[from:], receiver)
+		if rIdx < 0 {
+			break
+		}
+		rIdx += from
+		i := rIdx + len(receiver)
+
+		// Allow JS/TS access forms between receiver and member:
+		//   Buffer.from(...)
+		//   Buffer?.from(...)
+		//   Buffer /*comment*/ .from(...)
+		i = skipJSDotAccessGap(line, i)
+		if i >= len(line) || line[i] != '.' {
+			from = rIdx + 1
+			continue
+		}
+		i++
+		i = skipJSDotAccessGap(line, i)
+
+		if i+len(member) > len(line) || line[i:i+len(member)] != member {
+			from = rIdx + 1
+			continue
+		}
+		beforeOK := i == 0 || !isIdentByte(line[i-1])
+		afterOK := i+len(member) == len(line) || !isIdentByte(line[i+len(member)])
+		if !beforeOK || !afterOK {
+			from = rIdx + 1
+			continue
+		}
+		count++
+		if first < 0 {
+			first = i
+		}
+		from = i + len(member)
+	}
+	return first, count
+}
+
+// skipJSDotAccessGap skips whitespace, line comments, block comments,
+// and optional-chaining tokens (`?`) around a member-access dot.
+func skipJSDotAccessGap(line string, i int) int {
+	for i < len(line) {
+		switch line[i] {
+		case ' ', '	':
+			i++
+		case '?':
+			i++
+		case '/':
+			if i+1 >= len(line) {
+				return i
+			}
+			if line[i+1] == '/' {
+				return len(line)
+			}
+			if line[i+1] == '*' {
+				i += 2
+				for i+1 < len(line) && (line[i] != '*' || line[i+1] != '/') {
+					i++
+				}
+				if i+1 >= len(line) {
+					return len(line)
+				}
+				i += 2
+				continue
+			}
+			return i
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 // identifierIndex returns the column of the first occurrence of name in
