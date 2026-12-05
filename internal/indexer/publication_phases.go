@@ -559,6 +559,8 @@ func (p *PublicationPhaseRecord) FinishBackgroundWork(completed bool) {
 // (view selection, admission, the parse gate, the write's own checks) is
 // exactly where a slow commit's time goes. The record absorbs them when it opens.
 type PublicationStamps struct {
+	wait       *PublicationWaitSnapshot
+	checkoutID string
 	mu         sync.Mutex
 	marks      []publicationMark
 	patchLaps  *canonicalPatchLaps
