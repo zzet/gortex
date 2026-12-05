@@ -26,7 +26,8 @@ import (
 //     EdgeReferences to the head Type.
 //   - inherit        `class X : Bar(), Iface` (delegation_specifier) — the
 //     supertype / interface. EdgeExtends for a constructor_invocation superclass,
-//     EdgeReferences for a bare user_type supertype.
+//     EdgeImplements for a bare user_type (or `by`-delegated) interface of a
+//     class or object, and EdgeReferences where a bare name may be a superclass.
 //   - generic_arg    `List<OkHttpClient>` / `Map<String, Interceptor>` — each
 //     type named inside a type_arguments block, in any type position. The
 //     type-annotation / function-shape passes strip the `<…>` arguments, so the
@@ -142,10 +143,22 @@ func emitKotlinReferenceForms(root *sitter.Node, src []byte, filePath, fileID st
 			// be wrong (it is not a function), so attribute inheritance to the
 			// enclosing class def node — looked up by walking to the
 			// class_declaration's type_identifier.
+			//
+			// A bare supertype of a class or object declaration is an
+			// implemented interface and becomes EdgeImplements, as does
+			// `Iface by delegate` (explicit_delegation), which only an
+			// interface allows — see kotlinSupertypeRoles for when either
+			// stays a reference.
 			line := int(n.StartPoint().Row) + 1
 			ownerID := kotlinEnclosingClassID(n, src, filePath)
+			bareKind, delegatedKind := graph.EdgeReferences, graph.EdgeReferences
 			if ownerID == "" {
 				ownerID = fileID
+			} else if implementing, bareIsInterface := kotlinSupertypeRoles(n); implementing {
+				delegatedKind = graph.EdgeImplements
+				if bareIsInterface {
+					bareKind = graph.EdgeImplements
+				}
 			}
 			for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
 				c := n.NamedChild(i)
@@ -155,7 +168,11 @@ func emitKotlinReferenceForms(root *sitter.Node, src []byte, filePath, fileID st
 						emit(ownerID, ut.Content(src), "inherit", graph.EdgeExtends, line)
 					}
 				case "user_type":
-					emit(ownerID, c.Content(src), "inherit", graph.EdgeReferences, line)
+					emit(ownerID, c.Content(src), "inherit", bareKind, line)
+				case "explicit_delegation":
+					if ut := kotlinFirstUserType(c); ut != nil {
+						emit(ownerID, ut.Content(src), "inherit", delegatedKind, line)
+					}
 				}
 			}
 
@@ -283,6 +300,54 @@ func kotlinEnclosingClassID(n *sitter.Node, src []byte, filePath string) string 
 		cur = cur.Parent()
 	}
 	return ""
+}
+
+// kotlinSupertypeRoles reports, for the delegation list holding n, whether
+// its declaration implements what the list names (implementing), and whether
+// a bare supertype there, one written without a constructor call, names an
+// interface (bareIsInterface).
+//
+// A class or object declaration implements its interfaces. An interface's own
+// list names the interfaces it extends, not ones it implements. Companion
+// objects and object expressions (`object : Runnable {}`) are skipped:
+// kotlinEnclosingClassID attributes their list to the enclosing class, which
+// implements none of it.
+//
+// `Iface by delegate` names an interface whatever the constructors, since only
+// an interface can be delegated. A bare name is decided by them: a class with
+// a primary constructor, written or implied, must call its superclass's
+// constructor in the list (`: Base()`), so a bare name there is an interface.
+// A class with no primary constructor and secondary ones calls the superclass
+// through `super(...)` instead and lists it bare, so its bare names stay
+// references. An object declaration has no constructors, so its bare names
+// are interfaces.
+func kotlinSupertypeRoles(n *sitter.Node) (implementing, bareIsInterface bool) {
+	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
+		switch cur.Type() {
+		case "companion_object", "object_literal":
+			return false, false
+		case "object_declaration":
+			return true, true
+		case "class_declaration":
+			hasPrimary, hasSecondary := false, false
+			for i, _nc := 0, int(cur.ChildCount()); i < _nc; i++ {
+				switch child := cur.Child(i); child.Type() {
+				case "interface":
+					return false, false
+				case "primary_constructor":
+					hasPrimary = true
+				case "class_body":
+					for j, _nb := 0, int(child.NamedChildCount()); j < _nb; j++ {
+						if child.NamedChild(j).Type() == "secondary_constructor" {
+							hasSecondary = true
+						}
+					}
+				}
+			}
+			return true, hasPrimary || !hasSecondary
+		}
+	}
+	return false, false
 }
 
 // intKey renders an int as a short dedup-key string without importing strconv

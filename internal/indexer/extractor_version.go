@@ -48,6 +48,10 @@ var extractorVersions = map[string]int{
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
 	"cpp":        3,                                      // recover class and member names after export macros
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
+	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges
+	"dart":       2,                                      // a type's `implements` clause emits declared implements edges
+	"objc":       2,                                      // an @interface's adopted protocols emit declared implements edges
+	"objcpp":     2,                                      // .mm files run the Objective-C extractor: adopted protocols emit declared implements edges
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"javascript": 5,                                      // module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding
@@ -193,8 +197,9 @@ func extractorVersionForLang(lang string) int {
 
 // merkleSaltFor returns the Merkle leaf salt for a repo-relative path. Every
 // mapped source language carries the global post-extraction policy epoch; a
-// bumped language additionally carries its extractor version. An unmapped
-// extension remains content-only and therefore has no salt.
+// bumped language additionally carries its extractor version, and a file
+// several extractors may own carries each bumped one's. An unmapped extension
+// remains content-only and therefore has no salt.
 func merkleSaltFor(rel string) string {
 	ext := strings.ToLower(filepath.Ext(rel))
 	lang := extractorSaltExtLang[ext]
@@ -324,7 +329,7 @@ func (idx *Indexer) extractorVersionStaleLangSet() map[string]struct{} {
 	return set
 }
 
-// extractorLangStale reports whether rel belongs to a language in set.
+// extractorLangStale reports whether rel may belong to a language in set.
 func extractorLangStale(set map[string]struct{}, rel string) bool {
 	if len(set) == 0 {
 		return false

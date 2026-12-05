@@ -532,6 +532,44 @@ func persistedORMFacts(nodes []*graph.Node, edges []*graph.Edge) (hasTable, hasM
 	return hasTable, hasModelEdge
 }
 
+// TestIncrementalReindex_NonMerkleObjCHeaderRestages: a .h file's extractor
+// is chosen from its content, so an Objective-C header is extracted by the
+// Objective-C extractor while its extension maps to "c". An Objective-C
+// extractor bump must still re-extract the unchanged header; keyed only by
+// "c", it never did, and the header kept its old extraction.
+func TestIncrementalReindex_NonMerkleObjCHeaderRestages(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "Engine.h"),
+		"#import <Foundation/Foundation.h>\n\n@protocol Starter\n- (void)start;\n@end\n\n"+
+			"@interface Engine : NSObject <Starter>\n@end\n")
+
+	store := &indexStateStore{Store: graph.New()}
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewCExtractor())
+	reg.Register(languages.NewObjCExtractor())
+	idx := New(store, reg, config.IndexConfig{Workers: 1}, zap.NewNop())
+	idx.search = search.NewNull()
+	idx.SetRootPath(dir)
+	_, err := idx.IndexCtx(testCtx(), dir)
+	require.NoError(t, err)
+
+	// Indexed before the Objective-C extractor's current version.
+	previous := extractorVersionsSnapshot()
+	previous["objc"] = extractorVersionForLang("objc") - 1
+	encoded, err := json.Marshal(previous)
+	require.NoError(t, err)
+	store.st = graph.RepoIndexState{ExtractorVersions: string(encoded)}
+	store.found = true
+
+	res, err := idx.incrementalReindexPathsMode(dir, nil, incrementalPathMode{detectDeletions: true})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.StaleFileCount, "an Objective-C extractor bump must restage an unchanged .h file")
+
+	res, err = idx.incrementalReindexPathsMode(dir, nil, incrementalPathMode{detectDeletions: true})
+	require.NoError(t, err)
+	assert.Zero(t, res.StaleFileCount, "after the re-stamp an unchanged tree must be a no-op again")
+}
+
 // TestIncrementalReindex_NonMerkleNewlyTrackedLanguageRestages is the Julia
 // shape: `.jl` entered extractorSaltExtLang in the same change that set
 // julia@2, so a repository indexed by the PREVIOUS release carries a snapshot

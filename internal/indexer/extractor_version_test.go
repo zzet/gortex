@@ -285,8 +285,11 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@3"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.H"), merkleSaltFor("plain.c")+"|cpp@3"; got != want {
-			t.Errorf("C/C++ header extractor salt = %q, want %q", got, want)
+		// A .h file's extractor is chosen from its content, so its salt
+		// carries every header language's bumped version: a C++ or
+		// Objective-C extractor bump must reach an unchanged header too.
+		if got, want := merkleSaltFor("include/widget.H"), merkleSaltFor("plain.c")+"|cpp@3|objc@2"; got != want {
+			t.Errorf("C/C++/Objective-C header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
 			t.Errorf("unmapped extension salt = %q, want empty", got)
