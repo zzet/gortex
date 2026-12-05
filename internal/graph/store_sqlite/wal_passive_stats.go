@@ -127,7 +127,7 @@ func (s *walPassiveState) observed(out passiveCheckpointResult) {
 	if out.complete || errors.Is(out.err, errSQLiteCheckpointIncomplete) {
 		if out.framesKnown {
 			s.stats.FramesBackfilledTotal += out.frames
-			if out.result.WALFrames > 0 && out.frames == 0 {
+			if out.zeroProgress() {
 				s.stats.ZeroProgress++
 				outcome = "zero_progress"
 			}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log"
+	"time"
 )
 
 // passiveCheckpointer owns the background loop's lazily opened private pool.
@@ -29,6 +30,7 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 	p.store.walPassive.update(func(st *WALPassiveStats) { st.Attempts++ })
 	ctx := attempt.ctx
 	var out passiveCheckpointResult
+	var started time.Time
 	if ctx.Err() != nil {
 		out.stopped, out.retry = true, true
 	} else {
@@ -45,6 +47,7 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 			}
 		}
 		if p.db != nil {
+			started = time.Now()
 			out = p.store.passiveCheckpointResultContext(ctx, p.db)
 		}
 	}
@@ -55,6 +58,12 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 		return false, true
 	}
 	p.store.walPassive.observed(out)
+	if !out.stopped && ctx.Err() == nil && out.zeroProgress() && out.result.Busy == 0 && errors.Is(out.err, errSQLiteCheckpointIncomplete) {
+		if reader, ok := p.store.readGate.oldestReaderAtCheckpointStart(started, time.Now()); ok {
+			log.Printf("store_sqlite: wal checkpoint mode=PASSIVE outcome=zero_progress oldest_gated_reader_age=%s admitted_epoch=%d statement=%q",
+				reader.Age.Round(time.Millisecond), reader.Epoch, reader.Label)
+		}
+	}
 	return out.complete, out.retry
 }
 
@@ -64,6 +73,10 @@ type passiveCheckpointResult struct {
 	err                      error
 	frames                   int64
 	framesKnown              bool
+}
+
+func (out passiveCheckpointResult) zeroProgress() bool {
+	return out.framesKnown && out.result.WALFrames > 0 && out.frames == 0
 }
 
 func (s *Store) passiveCheckpointResultContext(ctx context.Context, db *sql.DB) passiveCheckpointResult {
