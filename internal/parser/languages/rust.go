@@ -129,11 +129,12 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 // --- Deferred match buffers ----------------------------------------
 
 type rustDeferredCall struct {
-	name       string
-	receiver   string // selector receiver text (empty for plain/path calls)
-	path       string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
-	line       int
-	isSelector bool
+	name          string
+	receiver      string // selector receiver text (empty for plain/path calls)
+	receiverChain string // qualified factory followed by method names, from the AST
+	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
+	line          int
+	isSelector    bool
 	// returnUsage is how the call site consumes the return value
 	// (graph.ReturnUsage* label), classified at capture time and
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
@@ -322,11 +323,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
 			calls = append(calls, rustDeferredCall{
-				name:        m.Captures["callm.method"].Text,
-				receiver:    m.Captures["callm.receiver"].Text,
-				line:        expr.StartLine + 1,
-				isSelector:  true,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				name:          m.Captures["callm.method"].Text,
+				receiver:      m.Captures["callm.receiver"].Text,
+				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
+				line:          expr.StartLine + 1,
+				isSelector:    true,
+				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
 			})
 
 		case m.Captures["callp.expr"] != nil:
@@ -360,11 +362,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callgm.expr"] != nil:
 			expr := m.Captures["callgm.expr"]
 			calls = append(calls, rustDeferredCall{
-				name:        m.Captures["callgm.method"].Text,
-				receiver:    m.Captures["callgm.receiver"].Text,
-				line:        expr.StartLine + 1,
-				isSelector:  true,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				name:          m.Captures["callgm.method"].Text,
+				receiver:      m.Captures["callgm.receiver"].Text,
+				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
+				line:          expr.StartLine + 1,
+				isSelector:    true,
+				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
 			})
 
 		case m.Captures["callgp.expr"] != nil:
@@ -484,7 +487,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
-				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+				chainType := resolveChainType(c.receiver, tenv, result)
+				if chainType == "" && c.receiverChain != "" {
+					edge.Meta = map[string]any{"rust_recv_expr": c.receiverChain}
+				} else {
+					stampFactoryChainReceiver(edge, c.receiver, chainType)
+				}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can
 			// bind a `self.method()` selector to the enclosing impl type
@@ -602,6 +610,9 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		}
 		if rt := extractRustReturnType(def.Node, src); rt != "" {
 			meta["return_type"] = rt
+		}
+		if rt := rustRawReturnType(def.Node, src); rt == "Self" || rt == implType {
+			meta["rust_returns_self"] = true
 		}
 		if len(typeParams) > 0 {
 			meta["type_params"] = typeParams

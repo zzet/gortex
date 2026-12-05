@@ -6701,6 +6701,12 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if _, ok := rustStaticReceiverChain(e); ok {
+		// Rust scope resolution walks the typed chain. A name match here
+		// would preempt that pass and could credit the wrong method to a test.
+		stats.Unresolved++
+		return
+	}
 	if phpEdgeMetaString(e, "php_property_path") != "" && phpTypedReceiverCaller(r.cachedGetNode(e.From)) {
 		target, known := r.phpPropertyCallTarget(e, methodName)
 		if target != nil {
