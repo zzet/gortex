@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -257,5 +258,127 @@ func TestImportPreambleDeclinesWhenTheRoutedCommitCannotBeOpened(t *testing.T) {
 	}
 	if c.leases.Held() != heldBefore {
 		t.Fatalf("a declined preamble leaked leases: before=%d after=%d", heldBefore, c.leases.Held())
+	}
+}
+
+func TestReconcileRebuildsRoutedCommitAfterDedicatedOwnerSwitch(t *testing.T) {
+	requireTrustedChangeStampsUpFront(t)
+	oldPaths := importInteractivePaths
+	importInteractivePaths = 2
+	t.Cleanup(func() { importInteractivePaths = oldPaths })
+	f := newCommittedBaseFixture(t)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	ctx := t.Context()
+	if out := c.reconcile(ctx); out.Err != nil {
+		t.Fatal(out.Err)
+	}
+	requireImportReadSetProof(t, c)
+	route := f.route()
+	commit, found := f.generation(route.CommitGenerationID)
+	if !found || commit.BaseGenerationID <= 0 {
+		t.Fatal("fixture routed no commit layer over a committed base")
+	}
+	oldRoot, found := f.generation(commit.BaseGenerationID)
+	if !found || oldRoot.BaseGenerationID != 0 {
+		t.Fatal("fixture has no dedicated full root")
+	}
+
+	builderGit(t, f.primary, "worktree", "add", "-b", "replacement", filepath.Join(filepath.Dir(f.worktree), "replacement"))
+	replacementOwner := f.siblingCheckout("replacement")
+	replacement, _, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+		OwnerKind: oldRoot.OwnerKind, GraphID: oldRoot.GraphID, CheckoutID: replacementOwner,
+		GenerationKind: oldRoot.GenerationKind, TreeOID: oldRoot.TreeOID, ProvenanceCommitOID: oldRoot.ProvenanceCommitOID,
+		ConfigHash: oldRoot.ConfigHash, ExtractorVersions: oldRoot.ExtractorVersions,
+		ResolverVersion: oldRoot.ResolverVersion, DependencyRevision: oldRoot.DependencyRevision,
+		CreatedAt: oldRoot.CreatedAt + 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.CopyPayloadGeneration(ctx, oldRoot.GenerationID, replacement, builderRepoPrefix); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.PublishPayloadGeneration(ctx, replacement, oldRoot.PublishedAt+1); err != nil {
+		t.Fatal(err)
+	}
+	// Install the exact post-switch catalog state with the old route retained.
+	// The guarded upsert cannot change a publisher-owned graph's owner.
+	db, err := sql.Open("sqlite", f.storePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE dedicated_graphs SET owner_checkout_id=?, active_generation_id=? WHERE graph_id=?`,
+		replacementOwner, replacement, f.graphID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE view_generations SET state=? WHERE generation_id=?`,
+		store_sqlite.ViewGenerationSuperseded, oldRoot.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	heldBefore := c.leases.Held()
+	if _, closeOld, err := c.generationLayerReader(ctx, route.CommitGenerationID); err == nil {
+		closeOld()
+		t.Fatal("the routed commit still opens over the former owner's root")
+	}
+	for i := 0; i < 4; i++ {
+		builderWriteFile(t, f.worktree, fmt.Sprintf("owner_switch_%d.go", i), fmt.Sprintf("package fixture\nfunc OwnerSwitch%d() {}\n", i))
+	}
+	gate := NewViewBuildGate()
+	gate.Open()
+	release, err := gate.Acquire(ctx, ViewBuildBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { release() }()
+	detached := false
+	lane := &importBuildLane{
+		gate: gate,
+		detach: func() bool {
+			detached = true
+			release()
+			release = func() {}
+			return true
+		},
+		resume: func(ctx context.Context, _ bool) (context.Context, error) {
+			next, err := gate.Acquire(ctx, ViewBuildBackground)
+			if err == nil {
+				release = next
+			}
+			return ctx, err
+		},
+	}
+	preambleDeclined := false
+	c.importPreambleBarrier = func(context.Context) {
+		preambleDeclined = detached && !lane.detached && lane.preparationRelease == nil && gate.Stats().Active
+	}
+	out := c.reconcile(context.WithValue(ctx, importBuildLaneKey{}, lane))
+	if !preambleDeclined {
+		t.Fatal("the read-only import preamble did not decline and restore ordinary admission")
+	}
+	if out.Err != nil || out.BasePinned {
+		t.Fatalf("reconcile failed to leave the former owner's base: pin=%v err=%v", out.BasePinned, out.Err)
+	}
+	after := f.route()
+	rebuilt, found := f.generation(after.CommitGenerationID)
+	if after.State != store_sqlite.RouteActive || !found || rebuilt.GenerationID == commit.GenerationID || rebuilt.BaseGenerationID != replacement {
+		t.Fatalf("reconcile left route on commit %d, base %d, state %s; want a new active commit over %d",
+			after.CommitGenerationID, rebuilt.BaseGenerationID, after.State, replacement)
+	}
+	_, closeRebuilt, err := c.generationLayerReader(ctx, rebuilt.GenerationID)
+	if err != nil {
+		t.Fatalf("open rebuilt routed commit: %v", err)
+	}
+	closeRebuilt()
+	if c.leases.Held() != heldBefore {
+		t.Fatalf("reconcile leaked leases: before=%d after=%d", heldBefore, c.leases.Held())
 	}
 }
