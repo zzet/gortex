@@ -492,7 +492,7 @@ func partitionBudget(opts RunOptions, parts []Partition, goos string) time.Durat
 		return opts.Budget
 	}
 	if opts.SelectionFile != "" && opts.Target == "macos-latest" && goos == "darwin" && !opts.Race && !opts.Windows &&
-		len(parts) == 1 && parts[0].Group == "indexer" && parts[0].Count > 1 {
+		len(parts) == 1 && (parts[0].Group == darwinRacePartition || parts[0].Group == "indexer" && parts[0].Count > 1) {
 		return darwinIndexerTestBudget
 	}
 	return testBudget
