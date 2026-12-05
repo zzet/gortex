@@ -15,8 +15,10 @@ import (
 )
 
 // v2 adds the Java parameter-candidate inputs used by Spring bean linkage.
+// v3 restricts non-Go by-name handler inputs to callable functions/methods and
+// separates explicit provider SymbolID attribution from trail name aliases.
 // Old accepted baselines must be reconstructed before they can be reused.
-const contractBoundaryReceiptVersion = "contract-boundary-v2"
+const contractBoundaryReceiptVersion = "contract-boundary-v3"
 
 // Both receipt producers and consumers use the same accepted policy identity.
 // Omitting default projection and parser options preserves the ordinary identity.
