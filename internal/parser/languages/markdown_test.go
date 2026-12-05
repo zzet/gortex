@@ -211,3 +211,21 @@ Wiki [[guide.md]] then [guide](guide.md) and [index](../index.md).
 		assert.Equal(t, true, ed.Meta[graph.MarkdownPathLinkMeta], ed.To)
 	}
 }
+
+// A footnote definition parses as a reference definition but names no file.
+func TestMarkdownExtractor_FootnoteIsNotALink(t *testing.T) {
+	src := []byte("# Doc\n\nClaim.[^n]\n\n[^n]: Ibid.\n")
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
+}
+
+// One file written two ways is one link edge.
+func TestMarkdownExtractor_PathLinkSpellingsShareOneEdge(t *testing.T) {
+	src := []byte("# Doc\n\n[a](./b.md)\n\n[b](b.md) and [c](x/../b.md)\n")
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	require.Len(t, imports, 1)
+	assert.Equal(t, "unresolved::import::b.md", imports[0].To)
+}

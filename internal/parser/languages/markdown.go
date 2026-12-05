@@ -3,6 +3,7 @@ package languages
 import (
 	"bytes"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 
@@ -75,6 +76,10 @@ func (e *MarkdownExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 			// Table cells carry their inline text directly, with no inline child.
 			e.extractLinks(node.Content(src), filePath, fileNode.ID, seenLinks, result, int(node.StartPoint().Row)+1)
 		case "link_reference_definition":
+			// The grammar parses a footnote definition ([^n]: text) the same way.
+			if strings.HasPrefix(node.Content(src), "[^") {
+				break
+			}
 			for i, _nc := 0, int(node.NamedChildCount()); i < _nc; i++ {
 				if child := node.NamedChild(i); child.Type() == "link_destination" {
 					emitMarkdownPathLink(fileNode.ID, filePath, child.Content(src), int(node.StartPoint().Row)+1, seenLinks, result)
@@ -193,7 +198,7 @@ func emitMarkdownPathLink(fileID, filePath, dest string, line int, seen map[stri
 		target = decoded
 	}
 	if target != "" {
-		emitMarkdownLink(fileID, filePath, target, line, true, seen, result)
+		emitMarkdownLink(fileID, filePath, path.Clean(target), line, true, seen, result)
 	}
 }
 
