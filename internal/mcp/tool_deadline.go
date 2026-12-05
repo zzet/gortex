@@ -568,13 +568,21 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 
 func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
 	name := req.Params.Name
-	ctx = indexer.WithPublicationStamps(ctx)
-	requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
+	// Only bounded mutations need wait diagnostics. Reuse an existing edit
+	// collector; successful reads and disabled deadlines allocate nothing here.
+	mutationDiagnostics := s.toolCallTimeout() > 0 && (measuredSourceEdit(req) || (s != nil && s.facades != nil && s.facades.mutatesSource(name)))
+	if mutationDiagnostics {
+		ctx = indexer.WithPublicationStamps(ctx)
+	}
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(busyMessage("tool calls", stuck, timeout)), nil
 		},
 		func(timeout time.Duration, note *mutationCommitNote, retained *requestViewPin) (*mcp.CallToolResult, error) {
+			if !mutationDiagnostics {
+				return mcp.NewToolResultError(abandonedToolMessage(name, timeout, note.verdict(), retained)), nil
+			}
+			requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
 			wait := indexer.PublicationWaitFrom(ctx)
 			diagnostic, _ := json.Marshal(struct {
 				RequestID string `json:"request_id"`

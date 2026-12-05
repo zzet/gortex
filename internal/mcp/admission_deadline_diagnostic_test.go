@@ -29,8 +29,10 @@ func TestAdmissionDeadlineIdentifiesRequestCheckoutAndPhase(t *testing.T) {
 					return mcplib.NewToolResultText("late"), nil
 				}
 				req := mcplib.CallToolRequest{}
-				req.Params.Name = "admission_diagnostic_probe"
+				req.Params.Name = "edit_file"
+				before := deadlineRequestSequence.Load()
 				response, err := s.runBoundToolHandler(t.Context(), req, handler)
+				require.Equal(t, before+1, deadlineRequestSequence.Load(), "one ID per mutation timeout")
 				require.NoError(t, err)
 				require.True(t, response.IsError)
 				line, _, _ := strings.Cut(resultText(response), "\n")
