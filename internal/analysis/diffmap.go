@@ -218,7 +218,7 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 
 	fileSet := make(map[string]bool)
 	symbolSeen := make(map[string]bool)
-	annotationSites := make(map[string]map[string][]*graph.Edge)
+	annotationSites := make(map[string]map[string][]int)
 
 	addSymbol := func(n *graph.Node) {
 		if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
@@ -246,39 +246,46 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 		}
 		// Find symbols whose line range overlaps the hunk.
 		fileKey := GraphKey(repoPrefix, hunk.FilePath, RepoRelativePath)
-		for _, n := range joinFileNodesContext(ctx, g, repoPrefix, hunk.FilePath) {
+		nodes := joinFileNodesContext(ctx, g, repoPrefix, hunk.FilePath)
+		for _, n := range nodes {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if isSharedAnnotation(n) {
-				// Shared annotation nodes index queries by name across the repo.
-				// Only the use site's owner changed, even when the attribute
-				// stands outside the declaration's source range.
-				byFile, ok := annotationSites[n.ID]
-				if !ok {
-					byFile = make(map[string][]*graph.Edge)
-					for _, site := range g.GetInEdges(n.ID) {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-						if site != nil && site.Kind == graph.EdgeAnnotated {
-							byFile[site.FilePath] = append(byFile[site.FilePath], site)
-						}
-					}
-					annotationSites[n.ID] = byFile
-				}
-				for _, site := range byFile[fileKey] {
-					if site.Line < hunk.StartLine || site.Line > hunk.EndLine {
-						continue
-					}
-					if owner := g.GetNode(site.From); owner != nil && owner.FilePath == fileKey {
-						addSymbol(owner)
-					}
-				}
+			if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
 				continue
 			}
 			if n.StartLine <= hunk.EndLine && n.EndLine >= hunk.StartLine {
 				addSymbol(n)
+				continue
+			}
+			// An attribute may precede the declaration range. Walk from the
+			// owner: a shared annotation index node can live in another file.
+			byOwner, ok := annotationSites[fileKey]
+			if !ok {
+				byOwner = make(map[string][]int)
+				ids := make([]string, 0, len(nodes))
+				for _, owner := range nodes {
+					if owner.Kind != graph.KindFile && !isSharedAnnotation(owner) && !symbolSeen[owner.ID] {
+						ids = append(ids, owner.ID)
+					}
+				}
+				for id, edges := range g.GetOutEdgesByNodeIDs(ids) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					for _, e := range edges {
+						if e != nil && e.Kind == graph.EdgeAnnotated && e.FilePath == fileKey {
+							byOwner[id] = append(byOwner[id], e.Line)
+						}
+					}
+				}
+				annotationSites[fileKey] = byOwner
+			}
+			for _, line := range byOwner[n.ID] {
+				if line >= hunk.StartLine && line <= hunk.EndLine {
+					addSymbol(n)
+					break
+				}
 			}
 		}
 	}
