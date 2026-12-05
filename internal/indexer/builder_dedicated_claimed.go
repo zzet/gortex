@@ -204,6 +204,9 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	if ctx == nil || b == nil || b.Store == nil || b.Registry == nil || b.Logger == nil {
 		return 0, BuildReport{}, fmt.Errorf("indexer: claimed base requires context, store, registry and logger")
 	}
+	// A startup publication's watcher start waits for this; see
+	// InitialBasePublisher.JoinFirstCopyAttempts.
+	settleFirstCopy := firstCopySettled(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, BuildReport{}, err
 	}
@@ -329,6 +332,11 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		zap.String("graph", claim.Desire.Authority.GraphID),
 		zap.String("route", routeName),
 		zap.String("reason", why))
+	if !takeCopy {
+		// Neither a re-parse nor a resumed payload copies generation 0, and
+		// holding the watchers through either would only delay live edits.
+		settleFirstCopy()
+	}
 	// A shutdown inside this build keeps the reservation for the next start
 	// (builder_dedicated_claimed_resume.go).
 	// Cancel only this attempt after an internally yielded copy, preserving its
@@ -389,6 +397,10 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 			return nil, buildPlan{}, BuildReport{}, err
 		}
 		target, plan, report, err := route(ctx)
+		if takeCopy {
+			// The copy has committed, yielded or failed.
+			settleFirstCopy()
+		}
 		if errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
 			cancelAttempt(err)
 			// Close before the build flight wakes followers: every retry must
