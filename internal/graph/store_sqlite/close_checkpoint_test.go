@@ -77,15 +77,15 @@ func newCloseCheckpointFixture(t *testing.T, checkpointErr error, busy int64) (*
 	if err != nil {
 		t.Fatal(err)
 	}
-	// This source-verified idempotent join leaves no background checkpoint
-	// using the original pools while the fixture replaces them.
-	s.stopCheckpointLoop()
-	if err := closeSQLitePools(s.db, s.writerDB); err != nil {
+	// Join workers before replacing the original owned pools.
+	stopStoreBackgroundReaders(s)
+	if err := closeSQLitePools(s.db, s.backgroundDB, s.writerDB); err != nil {
 		t.Fatal(err)
 	}
 	reader := &closeCheckpointProbe{}
 	writer := &closeCheckpointProbe{queryErr: checkpointErr, busy: busy}
 	s.db = sql.OpenDB(closeCheckpointConnector{probe: reader})
+	s.backgroundDB = s.db
 	s.writerDB = sql.OpenDB(closeCheckpointConnector{probe: writer})
 	t.Cleanup(func() { _ = closeSQLitePools(s.db, s.writerDB) })
 	for _, db := range []*sql.DB{s.db, s.writerDB} {

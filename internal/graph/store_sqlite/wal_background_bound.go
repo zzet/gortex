@@ -63,6 +63,8 @@ var (
 	// walBoundMaxPark bounds one episode of waiting writers (the reclaim's
 	// lane budget).
 	walBoundMaxPark = walReclaimLaneBudget
+	// The emergency brake shares the lane budget, independently of the bound.
+	walReclaimBrakeMaxPark = walReclaimLaneBudget
 	// walBoundMissCooldown: after a miss nobody waits for this long.
 	walBoundMissCooldown = 30 * time.Second
 	// walBoundPoll is how often a waiting writer rechecks the log and the
@@ -125,6 +127,7 @@ type walBoundState struct {
 	// logReads counts the wal-index reads admission made (test witness that
 	// an edit's acquisition reads nothing).
 	logReads atomic.Int64
+	brake    walReclaimBrake
 
 	mu      sync.Mutex
 	count   int32
@@ -165,6 +168,109 @@ func (s *Store) uninstallWALBound() {
 	b.mu.Unlock()
 	if ep != nil {
 		b.end(ep)
+	}
+	s.releaseWALReclaimBrake(nil)
+}
+
+// A brake episode is immutable once published. Only the current episode can
+// close its release channel; replacing it or shutting down releases its waiters.
+type walReclaimBrakeEpisode struct {
+	deadline            time.Time
+	allowEdits          bool
+	lastResort          bool
+	interactiveOverride bool
+	released            chan struct{}
+}
+
+type walReclaimBrake struct {
+	mu      sync.Mutex // leaf: never held across gate acquisition, I/O, or channel waits
+	episode *walReclaimBrakeEpisode
+	parks   atomic.Int64
+}
+
+func (s *Store) walReclaimBrakeAllowEdits(res *walReclaimResult) bool {
+	if res.hardCap {
+		return false
+	}
+	return !res.lastResort || (!res.pressure && s.cycleYieldEnabled()) || !s.hardCapDue(time.Now())
+}
+
+// engageWALReclaimBrake parks subsequent foreground acquisitions, not the
+// writer already holding the gate. The caller must defer the release.
+func (s *Store) engageWALReclaimBrake(allowEdits, lastResort, interactiveOverride bool) func() {
+	ep := &walReclaimBrakeEpisode{
+		deadline:            time.Now().Add(walReclaimBrakeMaxPark),
+		allowEdits:          allowEdits,
+		lastResort:          lastResort,
+		interactiveOverride: interactiveOverride,
+		released:            make(chan struct{}),
+	}
+	b := &s.walBound.brake
+	b.mu.Lock()
+	if b.episode != nil {
+		close(b.episode.released)
+	}
+	b.episode = ep
+	admit := s.admitWALReclaimBrake
+	s.writeMu.emergencyAdmit.Store(&admit)
+	b.mu.Unlock()
+	return func() { s.releaseWALReclaimBrake(ep) }
+}
+
+// A nil episode releases whichever brake is installed, during shutdown.
+func (s *Store) releaseWALReclaimBrake(ep *walReclaimBrakeEpisode) {
+	b := &s.walBound.brake
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.episode != nil && (ep == nil || b.episode == ep) {
+		close(b.episode.released)
+		b.episode = nil
+		s.writeMu.emergencyAdmit.Store(nil)
+	}
+}
+
+func (s *Store) walReclaimBrakeBypass(ep *walReclaimBrakeEpisode) bool {
+	// A maintenance job holding the lane may need the writer. Check again
+	// while parked in case it got the lane after this writer parked.
+	if s.maintenanceOtherJobs.Load() > 0 || s.interactiveReadYieldActiveFor(ep.lastResort, ep.interactiveOverride) {
+		return true
+	}
+	// Don't let a leaked edit announcement disable the brake indefinitely.
+	return ep.allowEdits && ((s.foldWriteIntents.Load() > 0 && s.editIntentActive()) || s.buildLaneBusy())
+}
+
+func (s *Store) admitWALReclaimBrake(ctx context.Context) error {
+	b := &s.walBound.brake
+	b.mu.Lock()
+	ep := b.episode
+	b.mu.Unlock()
+	if ep == nil || ctx.Err() != nil || s.walReclaimBrakeBypass(ep) {
+		return ctx.Err()
+	}
+	remaining := time.Until(ep.deadline)
+	if remaining <= 0 {
+		return ctx.Err()
+	}
+	b.parks.Add(1)
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	poll := time.NewTicker(walBoundPoll)
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ep.released:
+			return ctx.Err()
+		case <-s.stopCheckpoint:
+			return ctx.Err()
+		case <-timer.C:
+			return ctx.Err()
+		case <-poll.C:
+			if s.walReclaimBrakeBypass(ep) {
+				return ctx.Err()
+			}
+		}
 	}
 }
 

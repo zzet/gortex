@@ -56,8 +56,11 @@ func TestBaseProjectionCacheServesLaterDeltasAndComposesTheDelta(t *testing.T) {
 		t.Fatalf("the first cached delta differs from an uncached one:\n cached:\n%s\n uncached:\n%s", got, want)
 	}
 	fileHits, fileMisses, importHits, importMisses := cache.Stats()
-	if fileMisses == 0 || importMisses == 0 || fileHits != 0 || importHits != 0 {
-		t.Fatalf("first delta: file %d hits / %d misses, imports %d hits / %d misses; want misses only", fileHits, fileMisses, importHits, importMisses)
+	stackFileHits, stackFileMisses := cache.StackFileStats()
+	stackImportHits, stackImportMisses := cache.StackStats()
+	if fileMisses+stackFileMisses == 0 || importMisses+stackImportMisses == 0 || fileHits+stackFileHits != 0 || importHits+stackImportHits != 0 {
+		t.Fatalf("first delta: file %d/%d + stack %d/%d, imports %d/%d + stack %d/%d; want misses only",
+			fileHits, fileMisses, stackFileHits, stackFileMisses, importHits, importMisses, stackImportHits, stackImportMisses)
 	}
 
 	second := graph.NewDeltaWriter(view.Reader, nil)
@@ -66,11 +69,16 @@ func TestBaseProjectionCacheServesLaterDeltasAndComposesTheDelta(t *testing.T) {
 		t.Fatalf("the second cached delta differs from an uncached one:\n cached:\n%s\n uncached:\n%s", got, want)
 	}
 	fileHits2, fileMisses2, importHits2, importMisses2 := cache.Stats()
-	// The second delta's imports are answered by the stack-level entry
-	// (the layers composed over the store) or the store-level one.
-	stackHits, _ := cache.StackStats()
-	if fileMisses2 != fileMisses || importMisses2 != importMisses || fileHits2 == 0 || importHits2+stackHits == 0 {
-		t.Fatalf("second delta read the store again: file %d/%d, imports %d/%d (hits/misses), stack hits %d", fileHits2, fileMisses2, importHits2, importMisses2, stackHits)
+	stackFileHits2, stackFileMisses2 := cache.StackFileStats()
+	stackImportHits2, stackImportMisses2 := cache.StackStats()
+	// The second delta's file index and imports are answered by the stack-level
+	// entry (the layers composed over the store) or the store-level one.
+	if fileMisses2+stackFileMisses2 != fileMisses+stackFileMisses ||
+		importMisses2+stackImportMisses2 != importMisses+stackImportMisses ||
+		fileHits2+stackFileHits2 == 0 ||
+		importHits2+stackImportHits2 == 0 {
+		t.Fatalf("second delta read the store again: file %d/%d + stack %d/%d, imports %d/%d + stack %d/%d",
+			fileHits2, fileMisses2, stackFileHits2, stackFileMisses2, importHits2, importMisses2, stackImportHits2, stackImportMisses2)
 	}
 
 	// A delta that adds a file and an import composes them over the cache.

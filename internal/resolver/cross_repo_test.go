@@ -523,9 +523,38 @@ func TestCrossRepoResolveFilesAndIncoming_BatchesBothDirectionsWithOneIndexBuild
 	assert.True(t, outgoing.CrossRepo)
 	assert.Equal(t, "repoD/lib/added.go::Added", incoming.To)
 	assert.True(t, incoming.CrossRepo)
-	require.Equal(t, 1, g.directoryIndexBuilds)
+	require.Zero(t, g.directoryIndexBuilds, "name-only calls do not need directory candidates")
 	require.Equal(t, 1, g.dependencyIndexBuilds)
 	require.Equal(t, 1, g.reachabilityIndexBuilds)
+}
+
+func TestCrossRepoResolveFilesAndIncoming_BuildsDirectoryIndexForImportFallback(t *testing.T) {
+	g := &crossRepoPassCountingStore{Store: graph.New()}
+	const caller = "repoA/app/main.go"
+	const target = "repoB/lib/utils/utils.go"
+	const dependency = "dep::example.org/vendor"
+	g.AddBatch([]*graph.Node{
+		{ID: caller, Kind: graph.KindFile, FilePath: caller, Language: "go", RepoPrefix: "repoA"},
+		{ID: target, Kind: graph.KindFile, FilePath: target, Language: "go", RepoPrefix: "repoB"},
+		{ID: dependency, Kind: graph.KindContract, RepoPrefix: "repoA"},
+	}, nil)
+	edges := []*graph.Edge{
+		{From: caller, To: "unresolved::import::repoB/lib/utils", Kind: graph.EdgeImports, FilePath: caller, Line: 2},
+		{From: caller, To: "unresolved::import::example.com/repoB/lib/utils", Kind: graph.EdgeImports, FilePath: caller, Line: 3},
+		{From: caller, To: "unresolved::import::example.org/vendor/sub", Kind: graph.EdgeImports, FilePath: caller, Line: 4},
+	}
+	g.AddBatch(nil, edges)
+	stats := NewCrossRepo(g).ResolveFilesAndIncoming([]string{caller})
+
+	require.Equal(t, 3, stats.Resolved)
+	require.Equal(t, 2, stats.CrossRepoEdges)
+	for _, edge := range edges[:2] {
+		require.Equal(t, target, edge.To)
+		require.True(t, edge.CrossRepo)
+	}
+	require.Equal(t, dependency, edges[2].To)
+	require.False(t, edges[2].CrossRepo)
+	require.Equal(t, 1, g.directoryIndexBuilds, "imports share the directory fallback")
 }
 
 // The cross-repo name-only fallback never lands a Python attribute call on an

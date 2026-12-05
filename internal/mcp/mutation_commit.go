@@ -155,6 +155,8 @@ type mutationCommitRecord struct {
 	errText             string
 	graphReason         string
 
+	coalescedByOwnedPublication bool
+
 	startedAt   time.Time
 	committedAt time.Time
 	// Each physical file commit owns its disk boundary and timing record.
@@ -217,6 +219,8 @@ type mutationCommitSnapshot struct {
 	CheckoutIncarnation string `json:"checkout_incarnation,omitempty"`
 	publicationReceipt  string
 	readRepair          *mutationReadRepairObservation
+
+	coalescedByOwnedPublication bool
 }
 
 func (r *mutationCommitRecord) snapshot() mutationCommitSnapshot {
@@ -247,6 +251,8 @@ func (r *mutationCommitRecord) snapshot() mutationCommitSnapshot {
 		DirtyGenerationID:   r.dirtyGeneration,
 		CheckoutID:          r.checkoutID,
 		CheckoutIncarnation: r.checkoutIncarnation,
+
+		coalescedByOwnedPublication: r.coalescedByOwnedPublication,
 	}
 	if r.readRepair != nil {
 		observation := *r.readRepair
@@ -408,6 +414,7 @@ func (r *mutationCommitRecord) recordGraphForReceipt(expectedReceipt string, out
 	r.reindexReceipt = outcome.Receipt
 	r.reindexGeneration = outcome.Generation
 	r.appliedGeneration, r.dirtyGeneration = outcome.AppliedGeneration, 0
+	r.coalescedByOwnedPublication = r.publicationReceipt != "" && outcome.coalescedByOwnedPublication
 	if outcome.checkoutScoped {
 		// A checkout's result names the dirty generation it routed, while
 		// reindex_generation is its ticket's admission sequence. The

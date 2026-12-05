@@ -1,6 +1,6 @@
 # Supported Languages
 
-Gortex currently indexes **257 languages**. Each language has an extractor that
+Gortex currently indexes **258 languages**. Each language has an extractor that
 walks the source, emits symbols (functions, methods, types, interfaces,
 variables) into the graph, and records `imports` / `calls` edges.
 
@@ -41,7 +41,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 | JVM, .NET, systems | 10 | Scala, Swift, PHP, Ruby, Groovy, F#, D, Zig, Vala, Objective-C |
 | Scripting & shell | 10 | Bash, PowerShell, Batch, Perl, Raku, Lua, Tcl, VimScript, AutoHotkey, CoffeeScript |
 | Functional | 8 | Haskell, OCaml, Elixir, Clojure, Erlang, Racket, Gleam, Emacs Lisp |
-| Systems / emerging | 8 | Nim, Crystal, Mojo, Odin, V, Hare, Carbon, ReScript |
+| Systems / emerging | 9 | Nim, Crystal, Mojo, Odin, V, Hare, Carbon, ReScript, CeeSafe |
 | Scientific & enterprise | 12 | Julia, R, MATLAB, Mathematica, SAS, Stata, Fortran, COBOL, Ada, Pascal, ABAP, Apex |
 | Mobile & game | 4 | Dart, GDScript, Verse, ActionScript |
 | Blockchain / smart contracts | 6 | Solidity, Move, Cairo, Noir, Tact, Ballerina |
@@ -57,7 +57,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 | Forest — DB / query | 8 | SPARQL, SurrealQL, PromQL, Kusto, SOQL, SOSL, PRQL, Turtle |
 | Forest — data / lockfiles / shells / configs | ~28 | TSV, PSV, textproto, .po, PGN, todo.txt, go.mod / go.sum / go.work, Fish, Nushell, jq, Awk, Elvish, gitconfig / gitattributes / gitcommit / gitignore, Hyprlang, nftables, passwd, PEM, PoE filter, Puppet, ssh_config, sxhkdrc, tmux |
 | Forest — misc | ~14 | DOT, gnuplot, GPG, Strace, VRL, Zeek, Ziggy + Schema, Starlark, SourcePawn, SCSS, RBS, OCamllex, DataWeave, USD, WIT |
-| **Total** | **257** | |
+| **Total** | **258** | |
 
 ## Core programming — deep extraction
 
@@ -110,24 +110,6 @@ language, so a missing definition is not a missing implementation.
 
 Recent extraction refinements (each covered by a per-feature CI golden): Java `@interface` annotation types index as interfaces and participate in implementation matching; Java `new T(){…}` and C# `new { … }` anonymous classes/types become synthetic type nodes with an `extends` edge (to the instantiated type, or to `object` for C#); JS/TS arrow-valued class fields (`x = () => {…}`) are emitted as callable methods; JS/TS named imports emit one `imports` edge per binding (alias-aware via `Edge.Alias`) and barrel re-exports emit `re_exports` edges; JS/TS cross-file imports resolve onto the target file/symbol for relative specifiers (`./x`, `../x`) and for `tsconfig.json` / `jsconfig.json` `compilerOptions.paths` / `baseUrl` path aliases (`@/lib/x`), so callers / usages / blast-radius span aliased imports the same as relative ones; chained / factory-call receivers (`New().Build()`) carry an inferred `receiver_type`. See [features.md](features.md) and [architecture.md](architecture.md) for the edge semantics.
 
-### JS/TS import evidence
-
-Bare JS/TS calls can resolve at `ast_resolved` even when the repository has
-only one candidate. An unrenamed named import that matches a directly exported
-declaration takes precedence (`import_binding`). Otherwise, a unique candidate
-in a directly imported file or its barrel re-exports can supply file-level
-evidence (`import_closure`). A same-file declaration blocks import promotion;
-when imports don't settle the call, the usual resolution rules still apply.
-A call whose name is bound by an enclosing parameter, catch clause, block or
-hoisted `var` is not an import call. It binds to a same-file declaration when
-one exists and otherwise stays unresolved. A function- or block-scoped local
-initialized from an unshadowed static `require("...")` binding resolves only
-against that required module and its ES or CommonJS barrel re-exports
-(including renamed destructuring and property reads) instead of file-wide
-imports, and stays unresolved when the required module does not define or
-re-export the name. Module-scope `require("...")` bindings keep the ordinary
-resolution tiers.
-
 ### TypeScript path aliases
 
 `tsconfig.json` and `jsconfig.json` accept JSONC comments and trailing commas.
@@ -139,6 +121,62 @@ is not scanned as an independent scope. Package-specifier `extends` and project
 `references` are not traversed. Cycles and chains deeper than 32 configs stop.
 When an effective alias changes, reindexing rebinds existing JS/TS callers
 even if their source files have not changed.
+Relative parents are tried as written before the `.json` fallback.
+
+### JS/TS call resolution
+
+Bare JS/TS calls with import evidence resolve at `ast_resolved`, including when
+the repository has only one definition. A named import of the defining symbol
+outranks file-level closure evidence; otherwise a unique directly imported or
+barrel-re-exported defining file supplies the binding. Same-file declarations
+still win, and ambiguous import evidence does not promote a guessed target.
+A call whose name is bound by an enclosing parameter, catch clause, block or
+hoisted `var` is not an import call. It binds to a same-file declaration when
+one exists and otherwise stays unresolved. A local initialized from an
+unshadowed static `require("...")` binding resolves only against that required
+module and its ES or CommonJS barrel re-exports (including renamed destructuring
+and property reads) instead of file-wide imports, and stays unresolved when the
+required module does not define or re-export the name.
+Import statement evidence is batch-loaded per resolver page and cleared after
+interleaved mutations, so promotion does not add per-call adjacency queries.
+For CommonJS, a default import binds `module.exports`. When the final export
+object is marked `__esModule`, as TypeScript and Babel emit, its top-level
+`.default` is the compiled-interop target. `.mjs` and `.mts` consumers are
+native ESM and always take `module.exports`; `.cjs` and `.cts` consumers take
+`.default`. Other extensions depend on package `type`, compiler module settings
+or a bundler, so when `__esModule` is set they bind only when both modes name
+the same value — an absent callable in either mode is disagreement and stays
+unresolved instead of guessing.
+Named imports follow top-level property assignments and deletes on
+`module.exports` or its attached `exports` alias; `delete module.exports`
+clears them all. Conditional and function-body
+writes are not treated as guaranteed exports.
+Normal Vue `<script>` blocks can export or re-export names; `<script setup>`
+locals are not module exports. A watcher rechecks fallback bindings when a
+preferred tsconfig target appears. If that target is a declaration file,
+an exported `declare function` signature can be the call target.
+
+### Nuxt app auto-imports
+
+Prepared Nuxt projects supply their own binding evidence in `.nuxt/imports.d.ts`.
+Relative named exports into the repository, including `original as local`
+renames, resolve bare JS/TS and SFC calls at `ast_resolved` with
+`resolution: nuxt_auto_import`. A generated binding beats an unrelated import
+from a file with a same-named export, but never an explicit local value binding
+or a visible local value, including a captured parameter. Named and star barrel
+exports resolve to the implementation; private helpers are not exports.
+Explicit module extensions are tried verbatim. A known binding without an
+indexed implementation stays unresolved. Adding the implementation or changing
+a forwarded or default export rebinds both explicit and generated callers.
+
+Package imports, `#app` specifiers, conflicting generated names, and paths
+outside the repository are ignored. An unprepared nested application does not
+inherit outer globals; a config in `layers/<name>/` belongs to the parent app.
+The app list excludes config and generated files and the project's or a layer's
+Nitro `server/`, not ordinary app paths such as `app/pages/server/`. SQLite records
+the applied input digest after resolver catch-up. A dropped binding write leaves
+the digest invalid and queues the affected callers for re-extraction. A restart
+can therefore detect incomplete bindings even when source mtimes have not changed.
 
 ### Julia specifics
 
@@ -357,6 +395,7 @@ What is **not** covered:
 
 | Language | Extensions | What it extracts |
 |----------|------------|------------------|
+| CeeSafe | `.cee` | `struct` / `union` / `enum` / `interface`, `fn` (free functions; methods in struct / interface bodies and `impl … for …` blocks as `method` nodes with a `member_of` edge), `import` |
 | Mojo | `.mojo`, `.🔥` | `fn` / `def`, `struct` / `trait`, `from … import` / `import` |
 | Odin | `.odin` | `name :: proc`, `name :: struct` / `enum` / `union`, `import "X"` / `foreign import` |
 | V | `.v`, `.vsh` | `fn`, `struct` / `interface` / `enum` / `type`, `import`, `module` |

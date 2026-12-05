@@ -61,8 +61,7 @@ func main() {}
 // a permissive overlay-cohort override had its policy silently bypassed.
 //
 // Setup: session "restricted" is facade-v1/hide (blocks find_clones,
-// pre-promoted here since handler.go's direct-dispatch path doesn't
-// promote deferred tools — a documented, separate, pre-existing gap).
+// pre-promoted here because realServerTestHandler wires no tool promoter).
 // Session "overlay-open" has no policy noted at all (unrestricted). The
 // request carries Mcp-Session-Id: restricted and
 // X-Gortex-Overlay-Session: overlay-open. If the overlay header were

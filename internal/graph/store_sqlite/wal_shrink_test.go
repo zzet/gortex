@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -339,4 +340,159 @@ func TestWALInPlaceResetOnAnEndedContextLeavesTheLimit(t *testing.T) {
 	s.writeMu.Unlock()
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, int64(walShrinkKeepBytes), writerJournalLimit(t, s), "a reset on an ended context changes no limit")
+}
+
+// A sparse tail lets the policy tests exercise a large physical log without
+// writing that many live frames.
+func makeF2WALDeadTail(t *testing.T, s *Store, size int64) {
+	t.Helper()
+	path := s.dbPath + "-wal"
+	s.writeMu.Lock()
+	err := os.Truncate(path, size)
+	if err == nil {
+		_, err = s.resetWALForReclaim(t.Context())
+	}
+	s.writeMu.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, size, walFileSize(path))
+	require.True(t, s.walShrinkPending.Load())
+	live, ok := s.liveWALBytes()
+	require.True(t, ok)
+	require.Less(t, live, int64(128<<10), "the file should contain only the restart marker")
+}
+
+func TestShrinkWALPassBudgetAndRegrowthAbortUnblockReclaimLoop(t *testing.T) {
+	t.Run("pass_budget_exits_under_continuous_write_demand", func(t *testing.T) {
+		previous := walShrinkPassBudget
+		walShrinkPassBudget = 80 * time.Millisecond
+		t.Cleanup(func() { walShrinkPassBudget = previous })
+		s, ckpt := f2CheckpointFixture(t)
+		s.walShrinkPending.Store(true)
+		defer s.AnnounceWrite()()
+		start := time.Now()
+		result := f2Async(t, func() error {
+			_, err := s.shrinkWALUntilStopped(walReclaimConfig{}, ckpt)
+			return err
+		})
+		require.ErrorIs(t, result(), context.DeadlineExceeded)
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+		require.True(t, s.walShrinkPending.Load())
+	})
+
+	t.Run("shutdown_cancels_wait_without_a_pass_deadline", func(t *testing.T) {
+		previous := walShrinkPassBudget
+		walShrinkPassBudget = 0
+		t.Cleanup(func() { walShrinkPassBudget = previous })
+		s, ckpt := f2CheckpointFixture(t)
+		defer s.AnnounceWrite()()
+		result := f2Async(t, func() error {
+			_, err := s.shrinkWALUntilStopped(walReclaimConfig{}, ckpt)
+			return err
+		})
+		require.Eventually(t, s.walShrinkPending.Load, time.Second, time.Millisecond)
+		s.stopCheckpointLoop()
+		require.ErrorIs(t, result(), context.Canceled)
+	})
+
+	t.Run("regrowth_aborts_shrink_immediately", func(t *testing.T) {
+		s, ckpt := f2CheckpointFixture(t)
+		const threshold = 128 << 10
+		live, ok := s.liveWALBytes()
+		require.True(t, ok)
+		require.Less(t, live, int64(threshold))
+		defer s.AnnounceWrite()()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		result := f2Async(t, func() error {
+			_, _, err := s.shrinkWALBounded(ctx, ckpt, threshold)
+			return err
+		})
+		require.Eventually(t, s.walShrinkPending.Load, time.Second, time.Millisecond, "shrink never started yielding")
+		require.NoError(t, churnWriteOnce(s, 0))
+		start := time.Now()
+		require.ErrorIs(t, result(), errWALShrinkWALRegrown)
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+		require.True(t, s.walShrinkPending.Load())
+	})
+
+	t.Run("loop_skips_bogus_reclaim_on_dead_tail_and_reclaims_on_regrowth", func(t *testing.T) {
+		previousBudget, previousMark := walShrinkPassBudget, walShrinkInPlaceBytes
+		walShrinkPassBudget, walShrinkInPlaceBytes = 50*time.Millisecond, 80<<20
+		t.Cleanup(func() { walShrinkPassBudget, walShrinkInPlaceBytes = previousBudget, previousMark })
+		setWALReclaimCadence(t, 20*time.Millisecond, 20*time.Millisecond, 100*time.Millisecond)
+		s, _ := f2CheckpointFixture(t)
+		path := s.dbPath + "-wal"
+		makeF2WALDeadTail(t, s, 96<<20)
+
+		cfg := walReclaimConfig{thresholdBytes: 128 << 10, readerWait: time.Second, truncateBudget: walReclaimTruncateBudget}
+		release := s.AnnounceWrite()
+		defer release()
+		before := s.WALReclaimStats()
+		done := make(chan struct{})
+		go s.runWALReclaimLoop(cfg, path, walReclaimPollInterval, done)
+		t.Cleanup(func() {
+			s.stopCheckpointLoop()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("reclaim loop did not stop")
+			}
+		})
+		// Give the loop several budget expiries. A physical-size admission
+		// would record skips even though edit demand would refuse its reset.
+		time.Sleep(3 * (walShrinkPassBudget + walReclaimPollInterval))
+		after := s.WALReclaimStats()
+		require.Equal(t, before.Attempts, after.Attempts)
+		require.Equal(t, before.Skips, after.Skips)
+		require.Equal(t, before.Deferrals, after.Deferrals)
+		require.Equal(t, before.Resets, after.Resets)
+		require.NoError(t, churnWriteOnce(s, 0))
+		live, ok := s.liveWALBytes()
+		require.True(t, ok)
+		require.Greater(t, live, cfg.thresholdBytes)
+		require.True(t, s.walShrinkPending.Load())
+
+		release()
+		require.Eventually(t, func() bool {
+			return s.WALReclaimStats().Resets > before.Resets
+		}, 2*time.Second, 5*time.Millisecond, "regrown live frames did not get a reclaim pass")
+	})
+}
+
+func TestRestoreWriterJournalLimitKeepsLimitLiftedOnRegrownLargeWAL(t *testing.T) {
+	previous := walShrinkInPlaceBytes
+	walShrinkInPlaceBytes = walShrinkKeepBytes + (4 << 20)
+	t.Cleanup(func() { walShrinkInPlaceBytes = previous })
+	s, ckpt := f2CheckpointFixture(t)
+	s.writeMu.Lock()
+	err := s.setWriterJournalLimitLocked(t.Context(), -1)
+	if err == nil {
+		_, err = s.writerDB.Exec(`INSERT INTO wal_churn VALUES (5000, zeroblob(?))`, walShrinkInPlaceBytes)
+	}
+	s.writeMu.Unlock()
+	require.NoError(t, err)
+	s.walShrinkPending.Store(true)
+	path := s.dbPath + "-wal"
+	before := walFileSize(path)
+	live, ok := s.liveWALBytes()
+	require.True(t, ok)
+	require.GreaterOrEqual(t, before, walShrinkInPlaceBytes)
+	require.Equal(t, before, live+32, "live frames must fill the file")
+
+	require.NoError(t, s.restoreWriterJournalLimit(t.Context()))
+	require.EqualValues(t, -1, writerJournalLimit(t, s))
+	require.NotNil(t, s.walLimitKept.Load())
+	require.False(t, s.walShrinkPending.Load())
+	require.False(t, s.walShrinkNeeded())
+
+	_, err = checkpointWALOnceOn(t.Context(), ckpt, "PASSIVE")
+	require.NoError(t, err)
+	require.NoError(t, f2WritePayload(t.Context(), s, "after natural restart"))
+	require.Equal(t, before, walFileSize(path), "the foreground restart must not truncate the file")
+	require.True(t, s.walShrinkNeeded())
+	_, _, err = s.shrinkWAL(t.Context(), ckpt)
+	require.NoError(t, err)
+	require.EqualValues(t, walShrinkKeepBytes, writerJournalLimit(t, s))
+	require.Nil(t, s.walLimitKept.Load())
+	require.False(t, s.walShrinkNeeded())
 }

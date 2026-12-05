@@ -5,6 +5,7 @@ import (
 	"iter"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Batched reads through the layer stack.
@@ -404,6 +405,59 @@ func (dw *DeltaWriter) composeEdgesByKindOver(s deltaStack, kind EdgeKind) ([]*E
 	return out, true
 }
 
+// jsModuleScanFallbacks counts lookups that enumerate a reader's whole call
+// graph. Production readers (the SQLite store, and a DeltaWriter over it) seek
+// the partial index instead; tests assert this stays zero.
+var jsModuleScanFallbacks atomic.Int64
+
+// JSModuleScanFallbacks reports how many lookups took the enumerating fallback.
+func JSModuleScanFallbacks() int64 { return jsModuleScanFallbacks.Load() }
+
+// JSModuleDependencyLookup returns a reverse lookup for one mutation. The
+// production store seeks its partial index. On a sparse view, project only the
+// small overlay layers; never enumerate the bottom store's entire call graph.
+func JSModuleDependencyLookup(r Reader) func(string) []*Edge {
+	if indexed, ok := r.(interface{ JSModuleDependents(string) []*Edge }); ok {
+		return indexed.JSModuleDependents
+	}
+	kinds := []EdgeKind{EdgeCalls, EdgeImports, EdgeReExports}
+	byKey := map[string][]*Edge{}
+	add := func(e *Edge) {
+		if key, _ := e.Meta[JSBindingModuleMeta].(string); key != "" {
+			byKey[key] = append(byKey[key], e)
+		}
+	}
+	if dw, ok := r.(*DeltaWriter); ok {
+		s := dw.stack()
+		if s.base != nil {
+			base := JSModuleDependencyLookup(s.base)
+			for i, l := range s.layers {
+				for _, e := range dw.layerEdgesOfKinds(l, kinds) {
+					if e != nil && s.edgeVisibleFrom(e, i+1) {
+						add(e)
+					}
+				}
+			}
+			return func(key string) []*Edge {
+				out := cloneDeltaEdges(byKey[key])
+				for _, e := range base(key) {
+					if s.edgeVisibleFrom(e, 0) {
+						out = append(out, cloneDeltaEdge(e))
+					}
+				}
+				return out
+			}
+		}
+	}
+	jsModuleScanFallbacks.Add(1)
+	for _, kind := range kinds {
+		for e := range r.EdgesByKind(kind) {
+			add(e)
+		}
+	}
+	return func(key string) []*Edge { return byKey[key] }
+}
+
 // composedNodesByKind answers NodesByKind through the stack, like
 // composedEdgesByKind.
 func (dw *DeltaWriter) composedNodesByKind(kind NodeKind) ([]*Node, bool) {
@@ -560,7 +614,7 @@ func (dw *DeltaWriter) stackComposedFileNodes(s deltaStack, k int, view Reader, 
 	}
 	out := make(map[string][]*Node, len(paths))
 	if len(clean) > 0 {
-		kept := dw.baseCache.stackFileNodesByPath(clean, func(missing []string) map[string][]*Node {
+		kept := dw.baseCache.stackFileNodesByPath(clean, !dw.speculativeCacheFill, func(missing []string) map[string][]*Node {
 			return dw.composeFileNodesOver(below, base, view, missing)
 		})
 		for _, p := range clean {

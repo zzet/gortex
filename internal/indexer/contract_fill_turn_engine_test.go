@@ -32,6 +32,7 @@ func TestContractFillTurnEngineReleasesOnSecondChunkDemandOrCancel(t *testing.T)
 			}
 			linked["consts.go"] = "package fixture\nconst RoutePath = \"/linked-turn\"\n"
 			w := newContractLinkedWorktree(t, f, linked, "consts.go")
+			w.publishCleanDirty(t, w.commit)
 			actor := NewContractActor(contractLinkedCheckout, []string{"fixture"})
 			factory := NewContractLinkedInputCapture(f.options.Materializer)
 			capture := NewContractFollowupSourceCapture(f.options)

@@ -304,7 +304,7 @@ func (s *Store) NodesByKindInScope(kind graph.NodeKind, prefixes []string, scope
 					args = append(args, bucket)
 				}
 				args = append(args, after, string(kind), deadCodePageSize)
-				page, scanned, lastID, err := s.scanNodePage(s.readContext(), q, args...)
+				page, scanned, lastID, err := scanNodePage(s.readContext(), s.db, q, args...)
 				if err != nil {
 					return
 				}
@@ -331,7 +331,7 @@ func (s *Store) NodesByKindInRepos(kind graph.NodeKind, prefixes []string) iter.
 		for _, prefix := range sortedDeadCodeRepos(prefixes) {
 			after := ""
 			for {
-				page, scanned, lastID, err := s.scanNodePage(ctx, deadCodeScopedFilesPageSQL, s.viewGen, prefix, after, string(kind), deadCodePageSize)
+				page, scanned, lastID, err := scanNodePage(ctx, s.db, deadCodeScopedFilesPageSQL, s.viewGen, prefix, after, string(kind), deadCodePageSize)
 				if err != nil {
 					return
 				}

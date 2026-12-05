@@ -1022,6 +1022,16 @@ func (s *Store) retirePayloadGeneration(
 	if err := seal.sweep.retirementGate.LockContext(ctx); err != nil {
 		return err
 	}
+	notifyRetired := false
+	defer func() {
+		if notifyRetired {
+			emitGenerationInvalidation(GenerationInvalidation{
+				StoreCore:    s.CoreIdentity(),
+				GenerationID: generationID,
+				Kind:         GenerationInvalidationRetired,
+			})
+		}
+	}()
 	defer seal.sweep.retirementGate.Unlock()
 	// Another retiree may have removed the catalog row while this call waited.
 	if _, found, err := catalog.GetViewGeneration(ctx, generationID); err != nil {
@@ -1071,8 +1081,14 @@ func (s *Store) retirePayloadGeneration(
 	s.retirementPreambles.Add(1)
 	seal.sweep.noteFenced(row)
 	if budget.fenceOnly {
+		notifyRetired = true
 		return nil
 	}
+	emitGenerationInvalidation(GenerationInvalidation{
+		StoreCore:    s.CoreIdentity(),
+		GenerationID: generationID,
+		Kind:         GenerationInvalidationRetired,
+	})
 	// Failed preparation often leaves only a catalog reservation. Prove its
 	// emptiness after sealing instead of waiting behind payload reclamation
 	// before every empty step. Nonempty and quantum retirement keep their policy.

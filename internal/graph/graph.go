@@ -210,7 +210,7 @@ type shard struct {
 	byNameIdx  map[string]map[string]int   // name       → id   → position
 	byRepoIdx  map[string]map[string]int   // repoPrefix → id   → position
 	outEdgeIdx map[string]map[edgeHash]int // fromID     → hash → position
-	inEdgeIdx  map[string]map[edgeHash]int // toID       → hash → position
+	inEdgeIdx  map[string]map[edgeHash]int // toID       → hash → position (only larger buckets)
 
 	// Reverse-index slices that remember each entry's insertion-time
 	// edgeHash, parallel to outEdges / inEdges. Required because keyOf
@@ -379,6 +379,20 @@ func removeNodeFromBucket(bucket map[string][]*Node, idx map[string]map[string]i
 	}
 }
 
+// Save one position map per low-fan-in destination. Incoming mutations can
+// scan a handful of stored identities; the larger buckets still use O(1)
+// probes. Outgoing indexes remain eager for direct resolver lookups.
+const smallIncomingEdgeBucket = 4
+
+func edgeBucketPosition(keys []edgeHash, idx map[edgeHash]int, hash edgeHash) (int, bool) {
+	if idx != nil {
+		pos, ok := idx[hash]
+		return pos, ok
+	}
+	pos := slices.Index(keys, hash)
+	return pos, pos >= 0
+}
+
 // addEdgeToBucket appends e to bucket[key] unless an entry with the
 // same logical identity (edgeKey) is already there, in which case the
 // existing slot is overwritten. Reports whether this was a new insert
@@ -395,42 +409,40 @@ func removeNodeFromBucket(bucket map[string][]*Node, idx map[string]map[string]i
 // edge's identity has changed. AddEdge funnels this into the
 // graph-level identity-revision counter so that re-add path is as
 // observable as an explicit SetEdgeProvenance call.
-func addEdgeToBucket(bucket map[string][]*Edge, keys map[string][]edgeHash, idx map[string]map[edgeHash]int, key string, e *Edge) (inserted, originChanged bool) {
+func addEdgeToBucket(bucket map[string][]*Edge, keys map[string][]edgeHash, idx map[string]map[edgeHash]int, key string, e *Edge, smallLimit int) (inserted, originChanged bool) {
 	h := hashEdgeKey(keyOf(e))
-	if inner, ok := idx[key]; ok {
-		if pos, exists := inner[h]; exists {
-			old := bucket[key][pos]
-			originChanged = old != nil && old != e && old.Origin != e.Origin
-			bucket[key][pos] = e
-			// keys[key][pos] already equals h — same logical identity.
-			return false, originChanged
-		}
+	inner, keySlice := idx[key], keys[key]
+	if pos, exists := edgeBucketPosition(keySlice, inner, h); exists {
+		old := bucket[key][pos]
+		originChanged = old != nil && old != e && old.Origin != e.Origin
+		bucket[key][pos] = e
+		return false, originChanged
 	}
-	pos := len(bucket[key])
+	pos := len(keySlice)
 	bucket[key] = append(bucket[key], e)
-	keys[key] = append(keys[key], h)
-	inner, ok := idx[key]
-	if !ok {
-		inner = make(map[edgeHash]int)
+	keySlice = append(keySlice, h)
+	keys[key] = keySlice
+	if inner != nil {
+		inner[h] = pos
+	} else if len(keySlice) > smallLimit {
+		inner = make(map[edgeHash]int, len(keySlice))
+		for i, stored := range keySlice {
+			inner[stored] = i
+		}
 		idx[key] = inner
 	}
-	inner[h] = pos
 	return true, false
 }
 
 // removeEdgeFromBucket removes the entry with key k from bucket[key]
 // using swap-with-last, maintaining the sidecar. No-op when absent.
 func removeEdgeFromBucket(bucket map[string][]*Edge, keys map[string][]edgeHash, idx map[string]map[edgeHash]int, key string, k edgeHash) bool {
-	inner, ok := idx[key]
-	if !ok {
-		return false
-	}
-	pos, exists := inner[k]
+	inner, keySlice := idx[key], keys[key]
+	pos, exists := edgeBucketPosition(keySlice, inner, k)
 	if !exists {
 		return false
 	}
 	slice := bucket[key]
-	keySlice := keys[key]
 	last := len(slice) - 1
 	if pos != last {
 		slice[pos] = slice[last]
@@ -442,12 +454,14 @@ func removeEdgeFromBucket(bucket map[string][]*Edge, keys map[string][]edgeHash,
 		// "last" position that later panics in addEdgeToBucket.
 		swappedKey := keySlice[last]
 		keySlice[pos] = swappedKey
-		inner[swappedKey] = pos
+		if inner != nil {
+			inner[swappedKey] = pos
+		}
 	}
 	slice = slice[:last]
 	keySlice = keySlice[:last]
 	delete(inner, k)
-	if len(inner) == 0 {
+	if len(slice) == 0 {
 		delete(idx, key)
 		delete(bucket, key)
 		delete(keys, key)
@@ -901,12 +915,12 @@ func (g *Graph) reindexEdges(batch []EdgeReindex) []*Edge {
 				sFrom.outEdgeIdx[e.From][newKey] = p.pos
 				sFrom.outEdgeKeys[e.From][p.pos] = newKey
 			} else {
-				addEdgeToBucket(sFrom.outEdges, sFrom.outEdgeKeys, sFrom.outEdgeIdx, e.From, e)
+				addEdgeToBucket(sFrom.outEdges, sFrom.outEdgeKeys, sFrom.outEdgeIdx, e.From, e, 0)
 			}
 			sFrom.repoEdgeAdd(repoOf(sFrom, e.From), e)
 		}
 		sTo := g.shardFor(e.To)
-		addEdgeToBucket(sTo.inEdges, sTo.inEdgeKeys, sTo.inEdgeIdx, e.To, e)
+		addEdgeToBucket(sTo.inEdges, sTo.inEdgeKeys, sTo.inEdgeIdx, e.To, e, smallIncomingEdgeBucket)
 		if receiptRows != nil {
 			receiptRows[newKey] = e
 		}
@@ -2684,8 +2698,14 @@ func keepSharedNodeCopy(prev, n *Node) bool {
 // that take the resolver mutex graph-wide, so no concurrent reader is
 // expected to depend on cross-side atomicity during warmup.
 func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
+	g.AddBatchObserved(nodes, edges, "")
+}
+
+// AddBatchObserved reports whether a node from the exact path was accepted
+// and still owned its identity at the end of the shard's write.
+func (g *Graph) AddBatchObserved(nodes []*Node, edges []*Edge, targetPath string) bool {
 	if len(nodes) == 0 && len(edges) == 0 {
-		return
+		return false
 	}
 	// Structural-shape backstop: the first rejecting boundary owns the event.
 	var rejected []*Edge
@@ -2736,12 +2756,14 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 	var addedEdges []*Edge
 	incompleteReceipt := false
 	replacedEdge := false
+	targetAccepted := false
 	for i := range g.shards {
 		if len(nodesByShard[i]) == 0 && len(outEdgesByShard[i]) == 0 && len(inEdgesByShard[i]) == 0 {
 			continue
 		}
 		s := g.shards[i]
 		s.mu.Lock()
+		var acceptedTargetIDs map[string]struct{}
 		for _, n := range nodesByShard[i] {
 			old := s.nodes[n.ID]
 			// Fallbacks only fill missing/proxy nodes. Check under the shard
@@ -2751,10 +2773,22 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 			}
 			nodeMutation = true
 			g.addNodeLocked(s, n)
+			if targetPath != "" && !targetAccepted && n.FilePath == targetPath && s.nodes[n.ID] == n {
+				if acceptedTargetIDs == nil {
+					acceptedTargetIDs = make(map[string]struct{})
+				}
+				acceptedTargetIDs[n.ID] = struct{}{}
+			}
 			if old == nil {
 				addedNodes = append(addedNodes, n)
 			} else if old.Name != n.Name || old.QualName != n.QualName || old.FilePath != n.FilePath || old.Kind != n.Kind || old.RepoPrefix != n.RepoPrefix {
 				incompleteReceipt = true
+			}
+		}
+		for id := range acceptedTargetIDs {
+			if s.nodes[id].FilePath == targetPath {
+				targetAccepted = true
+				break
 			}
 		}
 		// Out-side writes own the "was this a new insert?" signal that
@@ -2762,7 +2796,12 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 		// signal that drives the identity-revision counter — the in-side
 		// write is bookkeeping only and charges neither (mirrors
 		// AddEdge's behaviour).
-		for _, e := range outEdgesByShard[i] {
+		outgoing := outEdgesByShard[i]
+		runEnd := 0
+		for j, e := range outgoing {
+			if j == runEnd {
+				runEnd += s.reserveNewOutgoingRun(outgoing[j:])
+			}
 			var old *Edge
 			h := hashEdgeKey(keyOf(e))
 			if positions := s.outEdgeIdx[e.From]; positions != nil {
@@ -2770,7 +2809,7 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 					old = s.outEdges[e.From][pos]
 				}
 			}
-			inserted, originChanged := addEdgeToBucket(s.outEdges, s.outEdgeKeys, s.outEdgeIdx, e.From, e)
+			inserted, originChanged := addEdgeToBucket(s.outEdges, s.outEdgeKeys, s.outEdgeIdx, e.From, e, 0)
 			if originChanged {
 				g.edgeIdentityRevisions.Add(1)
 			}
@@ -2792,7 +2831,7 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 			}
 		}
 		for _, e := range inEdgesByShard[i] {
-			addEdgeToBucket(s.inEdges, s.inEdgeKeys, s.inEdgeIdx, e.To, e)
+			addEdgeToBucket(s.inEdges, s.inEdgeKeys, s.inEdgeIdx, e.To, e, smallIncomingEdgeBucket)
 		}
 		s.mu.Unlock()
 	}
@@ -2818,6 +2857,7 @@ func (g *Graph) AddBatch(nodes []*Node, edges []*Edge) {
 		}
 		g.recordAddedEdgeForReceipts(e, file)
 	}
+	return targetAccepted
 }
 
 // AddEdge inserts or updates a directed edge in the graph. Locks both
@@ -2857,8 +2897,8 @@ func (g *Graph) AddEdge(e *Edge) {
 	// signals: the new-insert flag (per-repo counter) and the origin-
 	// changed flag (identity-revision counter). The in-side write is
 	// bookkeeping only — charging either counter there would double it.
-	inserted, originChanged := addEdgeToBucket(sFrom.outEdges, sFrom.outEdgeKeys, sFrom.outEdgeIdx, e.From, e)
-	addEdgeToBucket(sTo.inEdges, sTo.inEdgeKeys, sTo.inEdgeIdx, e.To, e)
+	inserted, originChanged := addEdgeToBucket(sFrom.outEdges, sFrom.outEdgeKeys, sFrom.outEdgeIdx, e.From, e, 0)
+	addEdgeToBucket(sTo.inEdges, sTo.inEdgeKeys, sTo.inEdgeIdx, e.To, e, smallIncomingEdgeBucket)
 	if originChanged {
 		// A re-add with the same logical key but an upgraded Origin:
 		// the old identity is retired, a new one created.
