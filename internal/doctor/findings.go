@@ -89,6 +89,9 @@ type AgentHooks struct {
 	HooksDisabled bool
 	// HooksDisabledRemedy is how to switch execution back on.
 	HooksDisabledRemedy string
+	// HooksMissingRemedy overrides the default "gortex install" remedy when
+	// hooks live in an external plugin (e.g. `omp plugin install github:gortexhq/ohmypi`).
+	HooksMissingRemedy string
 	// DuplicateHookEvents names the lifecycle events declared in more than one
 	// hook file of the same configuration layer, and DuplicateHookSources the
 	// files involved.
@@ -147,7 +150,11 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 
 	switch {
 	case configured == 0:
-		add(SeverityWarn, "gortex install",
+		remedy := agent.HooksMissingRemedy
+		if remedy == "" {
+			remedy = "gortex install"
+		}
+		add(SeverityWarn, remedy,
 			"%s has no Gortex lifecycle hooks configured.", agent.Agent)
 	case agent.HooksDisabled:
 		// Every rule below asks why configured hooks did not run. The finding
@@ -374,6 +381,7 @@ var transcriptsExplainSilence = map[string]bool{
 // "continue" when an answer cites symbols outside its localization evidence.
 var correctionOnlyEvents = map[string][]string{
 	"antigravity": {"Stop"},
+	"oh-my-pi":    {"Stop"},
 }
 
 // isCorrectionOnlyEvent reports whether event only ever emits a correction
