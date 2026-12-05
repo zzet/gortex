@@ -22,6 +22,13 @@ impl OtherSettings { fn with_timeout(self, _: u64) {} }
 struct Factory;
 impl Factory { fn new() -> OtherSettings { OtherSettings } }
 fn cross_type() { Factory::new().with_timeout(50); }`,
+		"src/owned.rs": `pub struct Factory;
+impl Factory {
+    pub fn new() -> Self { Self }
+    pub fn ready(self) -> bool { true }
+}
+fn local() { crate::owned::Factory::new().ready(); }
+fn external() { foreign::Factory::new().ready(); }`,
 		"src/decoy.rs": `pub struct RawRequest;
 impl RawRequest { pub fn with_timeout(self, _: u64) -> Self { self } }`,
 		"tests/options.rs": `use demo::Settings;
@@ -57,6 +64,18 @@ impl NoDefault { pub fn with_timeout(self, _: u64) -> Self { self } }`,
 	})
 	New(g).ResolveAll()
 	ResolveRustScopeCalls(g)
+	for _, tc := range []struct{ caller, target string }{
+		{"local", "src/owned.rs::Factory.ready"},
+		{"external", "unresolved::*.ready"},
+	} {
+		fn := requireRustNode(t, g, tc.caller, "src/owned.rs", graph.KindFunction)
+		requireEdge(t, g, fn.ID, tc.target, graph.EdgeCalls, "qualified factories need exact owner evidence")
+		if tc.caller == "external" {
+			for _, e := range g.GetOutEdges(fn.ID) {
+				require.NotEqual(t, "src/owned.rs::Factory.ready", e.To)
+			}
+		}
+	}
 	settings := g.GetNode("src/lib.rs::Settings.with_timeout")
 	other := g.GetNode("src/lib.rs::OtherSettings.with_timeout")
 	require.NotNil(t, settings)

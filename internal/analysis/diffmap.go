@@ -218,7 +218,8 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 
 	fileSet := make(map[string]bool)
 	symbolSeen := make(map[string]bool)
-	annotationSites := make(map[string]map[string][]int)
+	type annotationSite struct{ start, end int }
+	annotationSites := make(map[string]map[string][]annotationSite)
 
 	addSymbol := func(n *graph.Node) {
 		if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
@@ -262,7 +263,7 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 			// owner: a shared annotation index node can live in another file.
 			byOwner, ok := annotationSites[fileKey]
 			if !ok {
-				byOwner = make(map[string][]int)
+				byOwner = make(map[string][]annotationSite)
 				ids := make([]string, 0, len(nodes))
 				for _, owner := range nodes {
 					if owner.Kind != graph.KindFile && !isSharedAnnotation(owner) && !symbolSeen[owner.ID] {
@@ -275,14 +276,23 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 					}
 					for _, e := range edges {
 						if e != nil && e.Kind == graph.EdgeAnnotated && e.FilePath == fileKey {
-							byOwner[id] = append(byOwner[id], e.Line)
+							end := e.Line
+							switch n := e.Meta["annotation_end_line"].(type) {
+							case int:
+								end = max(end, n)
+							case int64:
+								end = max(end, int(n))
+							case float64:
+								end = max(end, int(n))
+							}
+							byOwner[id] = append(byOwner[id], annotationSite{e.Line, end})
 						}
 					}
 				}
 				annotationSites[fileKey] = byOwner
 			}
-			for _, line := range byOwner[n.ID] {
-				if line >= hunk.StartLine && line <= hunk.EndLine {
+			for _, site := range byOwner[n.ID] {
+				if site.start <= hunk.EndLine && site.end >= hunk.StartLine {
 					addSymbol(n)
 					break
 				}

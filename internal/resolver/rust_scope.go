@@ -426,6 +426,10 @@ func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.E
 		return ""
 	}
 	resolvePath := func(name string) *graph.Node {
+		owner := factory[:i]
+		if strings.Contains(owner, "::") {
+			return idx.qualifiedFactoryMethod(caller, owner, name)
+		}
 		id := idx.resolve(&graph.Edge{
 			From: e.From, To: "unresolved::" + name,
 			Meta: map[string]any{"rust_path": factory[:i+2] + name},
@@ -470,6 +474,49 @@ func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.E
 	}
 	idx.set(graph.OriginASTResolved, 0.88, "self_returning_factory_chain")
 	return method.ID
+}
+
+// The self-returning fallback needs the complete owner path, not a match
+// on its final type name. Only anchored in-crate paths can be proven here.
+func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath, method string) *graph.Node {
+	file := caller.FilePath
+	if !strings.HasPrefix(file, "src/") && !strings.Contains(file, "/src/") {
+		return nil // a separate binary or integration-test crate
+	}
+	crate, scope := rustFactoryModule(caller)
+	prefix, remainder, ok := strings.Cut(ownerPath, "::")
+	if !ok || (prefix != "crate" && prefix != "self") {
+		return nil
+	}
+	segments := strings.Split(remainder, "::")
+	owner := segments[len(segments)-1]
+	module := strings.Join(segments[:len(segments)-1], "::")
+	if prefix == "self" && scope != "" {
+		module = strings.TrimSuffix(scope+"::"+module, "::")
+	}
+	var match *graph.Node
+	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
+		if n.Name != method {
+			continue
+		}
+		targetCrate, targetModule := rustFactoryModule(n)
+		if targetCrate != crate || targetModule != module {
+			continue
+		}
+		if match != nil && match.ID != n.ID {
+			return nil
+		}
+		match = n
+	}
+	return match
+}
+
+func rustFactoryModule(n *graph.Node) (crate, module string) {
+	crate, module = rustTraitCrateAndModule(n.FilePath)
+	if inline, _ := n.Meta["scope_mod"].(string); inline != "" {
+		module = strings.TrimPrefix(module+"::"+inline, "::")
+	}
+	return crate, module
 }
 
 func rustMethodOwnerDerivesDefault(g graph.Reader, method *graph.Node) bool {

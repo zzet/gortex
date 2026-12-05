@@ -1195,13 +1195,25 @@ func emitRustAnnotationEdges(attrs []*sitter.Node, fromID, filePath string, src 
 			continue
 		}
 		line := int(attr.StartPoint().Row) + 1
+		endLine := int(attr.EndPoint().Row) + 1
+		emit := func(name, args string) {
+			before := len(result.Edges)
+			EmitAnnotationEdge(fromID, "rust", name, args, filePath, line, result, seen)
+			if endLine > line && len(result.Edges) > before {
+				edge := result.Edges[before]
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				edge.Meta["annotation_end_line"] = endLine
+			}
+		}
 		if name == "derive" && args != "" {
 			for _, t := range rustSplitTopLevel(args, ',') {
 				traitName := strings.TrimSpace(t)
 				if traitName == "" {
 					continue
 				}
-				EmitAnnotationEdge(fromID, "rust", traitName, "", filePath, line, result, seen)
+				emit(traitName, "")
 				// A derive really does implement the trait — it is how
 				// most Rust types acquire Debug, Clone, Serialize. The
 				// annotation edge alone left find_implementations and
@@ -1219,7 +1231,7 @@ func emitRustAnnotationEdges(attrs []*sitter.Node, fromID, filePath string, src 
 			}
 			continue
 		}
-		EmitAnnotationEdge(fromID, "rust", name, args, filePath, line, result, seen)
+		emit(name, args)
 	}
 }
 
