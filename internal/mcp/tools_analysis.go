@@ -14,15 +14,13 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 )
 
-// detectDiffError turns a diff failure into the answer an agent can act on. A
-// root outside a work tree gets no diff from git at all, while `ranges` reads
-// the graph and still answers there, so that case carries its own code and hint
-// instead of the raw `git diff` usage text.
+// detectDiffError gives failed repository discovery its own code and points
+// the caller to `ranges`, which reads the graph.
 func detectDiffError(err error, repoRoot string) *mcp.CallToolResult {
 	if errors.Is(err, analysis.ErrNotInWorkTree) {
 		return NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeNotGitRepository,
-			Message:   fmt.Sprintf("detect compares against git, and %s is not inside a git work tree", repoRoot),
+			Message:   fmt.Sprintf("detect compares against git, and Git could not discover a repository from %s", repoRoot),
 			Data: map[string]any{
 				"repo_root": repoRoot,
 				"hint":      `call change(operation:"ranges") on the paths you edited instead; it reads the graph and answers on a non-git root`,

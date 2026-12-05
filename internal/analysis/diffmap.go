@@ -2,9 +2,12 @@ package analysis
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
@@ -16,30 +19,80 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// ErrNotInWorkTree reports a diff root that is not inside a git work tree.
+// ErrNotInWorkTree reports a diff root from which Git found no repository.
 //
 // Git cannot answer a diff for such a root, but Gortex indexes one normally, so
 // callers separate this from a diff that ran and found nothing: the caller can
 // point the agent at `ranges`, which reads the graph instead of git.
 var ErrNotInWorkTree = errors.New("not inside a git work tree")
 
-// refuseOutsideWorkTree reports whether a failed diff failed because dir is not
-// inside a work tree.
-//
-// Git decides, and only after the diff has already failed: it honours
-// GIT_DIR/GIT_WORK_TREE and GIT_CEILING_DIRECTORIES, resolves a relative dir
-// against its own parents, and tells a bare or externally-rooted repository
-// apart from a plain folder — none of which a `.git` walk reproduces, and a
-// walk that runs first also refuses diffs git would have answered. A probe that
-// cannot run at all (missing root, no permission, no git binary) proves nothing
-// about the repository, so it leaves the diff's own error to surface.
-func refuseOutsideWorkTree(ctx context.Context, dir string) bool {
-	out, err := gitcmd.Run(ctx, dir, "rev-parse", "--is-inside-work-tree")
-	if err == nil {
-		// A repository that has no work tree to diff: bare, or dir inside .git.
-		return strings.TrimSpace(string(out)) == "false"
+// gitDiffFailure classifies a failed diff only when Git positively reports
+// that discovery found no repository under the same directory and environment.
+func gitDiffFailure(ctx context.Context, dir string, diffErr error) error {
+	var exitErr *exec.ExitError
+	if ctx.Err() == nil && !errors.Is(diffErr, context.Canceled) && !errors.Is(diffErr, context.DeadlineExceeded) &&
+		errors.As(diffErr, &exitErr) && (exitErr.ExitCode() == 128 || exitErr.ExitCode() == 129) {
+		if gitRepositoryMissing(ctx, dir) && ctx.Err() == nil {
+			return fmt.Errorf("%w: %s", ErrNotInWorkTree, dir)
+		}
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "not a git repository")
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(diffErr, ctxErr) {
+		return fmt.Errorf("git diff failed: %w (%w)", diffErr, ctxErr)
+	}
+	return fmt.Errorf("git diff failed: %w", diffErr)
+}
+
+func gitRepositoryMissing(ctx context.Context, dir string) bool {
+	var stderr bytes.Buffer
+	err := gitcmd.RunCommand(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, []string{"rev-parse", "--git-dir"}, func(cmd *exec.Cmd) {
+		cmd.Stderr = &stderr
+		// Stabilize the private probe's diagnostic. The original diff keeps
+		// the user's locale, and any unrecognized probe leaves that error intact.
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
+	})
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
+		return false
+	}
+	first, tail, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n")
+	first = strings.TrimSuffix(first, "\r")
+	missing := first == "fatal: not a git repository (or any of the parent directories): .git" ||
+		(strings.HasPrefix(first, "fatal: not a git repository (or any parent up to mount point ") &&
+			strings.TrimSpace(tail) == "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")
+	return missing && noGitMarker(ctx, dir)
+}
+
+// Git can report no repository when it cannot read an existing .git entry.
+// Check for those markers only after Git's negative discovery result.
+func noGitMarker(ctx context.Context, dir string) bool {
+	if dir == "" {
+		dir = "."
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(root) {
+		root, err = filepath.Abs(root)
+		if err != nil {
+			return false
+		}
+		root, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			return false
+		}
+	}
+	for ctx.Err() == nil {
+		if _, err := os.Lstat(filepath.Join(root, ".git")); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
+			return true
+		}
+		root = parent
+	}
+	return false
 }
 
 // DiffHunk represents a changed range in a file.
@@ -133,10 +186,7 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 		// whenever stdout happened to be empty is how an unknown base ref, a
 		// repo root that is not a work tree, or a git that never ran at all
 		// became a confident "no changes" answer.
-		if refuseOutsideWorkTree(ctx, repoRoot) {
-			return nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
-		}
-		return nil, fmt.Errorf("git diff failed: %w", err)
+		return nil, gitDiffFailure(ctx, repoRoot, err)
 	}
 
 	hunks, files := parseDiffFiles(string(output))
@@ -502,10 +552,7 @@ func MapGitDiffWithLines(g graph.Reader, repoRoot, repoPrefix, scope, baseRef st
 	if err != nil {
 		// See MapGitDiff: an error here means the diff was never observed,
 		// which is not the same answer as "the diff was empty".
-		if refuseOutsideWorkTree(ctx, repoRoot) {
-			return nil, nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
-		}
-		return nil, nil, fmt.Errorf("git diff failed: %w", err)
+		return nil, nil, gitDiffFailure(ctx, repoRoot, err)
 	}
 
 	text := string(output)
