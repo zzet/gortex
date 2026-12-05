@@ -474,8 +474,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			callerID = fileID
 		}
 		if c.isSelector {
+			target := "*." + c.name
+			if c.viaMacro != "" && c.receiver == "" {
+				target = graph.RustOpaqueMacroSelectorPrefix + c.name
+			}
 			edge := &graph.Edge{
-				From: callerID, To: "unresolved::*." + c.name,
+				From: callerID, To: graph.UnresolvedMarker + target,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
 			if recvType, ok := lookupRustRecvType(paramsByFunc, tenv, callerID, c.receiver); ok {

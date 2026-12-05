@@ -537,6 +537,9 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 // pyrel::, grpc:: — those are routed through dedicated passes).
 func identifierFromTarget(target string) string {
 	switch {
+	case strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix):
+		// A line-and-name lookup cannot distinguish these token-only receivers.
+		return ""
 	case strings.HasPrefix(target, "*."):
 		return strings.TrimPrefix(target, "*.")
 	case strings.HasPrefix(target, "extern::"):
