@@ -509,6 +509,10 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 					edge.Meta = map[string]any{}
 				}
 				edge.Meta["rust_recv_expr"] = c.receiver
+				// A field is not the enclosing impl receiver. Keep this identity
+				// separate from name-only selector matching, even if the scope
+				// pass cannot walk the field's type (e.g. Arc<dyn Trait>).
+				edge.To = "unresolved::rust_self_field/" + c.receiver + "." + c.name
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			stampRustMacroOrigin(edge, c)

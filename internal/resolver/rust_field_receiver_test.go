@@ -32,3 +32,26 @@ impl Searcher {
 	targets := callTargetsFromRust(g, "lib.rs::Searcher.run")
 	require.Contains(t, targets, "lib.rs::LineTerminator.as_byte")
 }
+
+func TestRustScope_SelfFieldDoesNotGuessCallerOwner(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"demo/src/lib.rs": `
+use std::sync::Arc;
+trait Lifecycle { fn recover(&self); }
+struct Engine { lifecycle: Arc<dyn Lifecycle>, helper: Helper }
+struct Helper;
+impl Helper { fn recover(&self) {} }
+impl Engine {
+    fn recover(&self) { self.lifecycle.recover(); }
+    fn recover_via_helper(&self) { self.helper.recover(); }
+    fn recover_directly(&self) { self.recover(); }
+}
+`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	const lib = "demo/src/lib.rs::"
+	require.Equal(t, []string{"unresolved::rust_self_field/self.lifecycle.recover"}, callTargetsFromRust(g, lib+"Engine.recover"))
+	require.Contains(t, callTargetsFromRust(g, lib+"Engine.recover_via_helper"), lib+"Helper.recover")
+	require.Contains(t, callTargetsFromRust(g, lib+"Engine.recover_directly"), lib+"Engine.recover")
+}

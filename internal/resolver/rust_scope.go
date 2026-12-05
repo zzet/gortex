@@ -836,8 +836,8 @@ func (idx *rustScopeIndex) callerShadows(callerID, name string) bool {
 }
 
 // selectorCallName extracts the method name from a selector-call
-// placeholder target of the form `unresolved::*.<name>` (or the
-// per-repo `<repo>::unresolved::*.<name>` form).
+// placeholder, either `*.<name>` or `rust_self_field/self.<field>.<name>`.
+// graph.UnresolvedName also handles repo-prefixed placeholders.
 func selectorCallName(to string) string {
 	name := graph.UnresolvedName(to)
 	if name == "" {
