@@ -860,6 +860,10 @@ type primaryBase struct {
 	// graphID is the primary dedicated graph. It is what the route names and
 	// what the materializer resolves the repo prefix from.
 	graphID string
+	// The catalog binding for a published base. A historical pin can keep
+	// using this graph only while its full root belongs to this owner.
+	ownerCheckoutID string
+	repoPrefix      string
 	// generationID is the primary's published generation, 0 when the corpus
 	// itself is the base — which is what a plainly indexed primary checkout
 	// looks like today.
@@ -2716,6 +2720,8 @@ func graphBase(
 				"indexer: primary graph %s active generation %d is not a servable committed tree (state %s)",
 				dedicated.GraphID, dedicated.ActiveGenerationID, row.State)
 		}
+		out.ownerCheckoutID = dedicated.OwnerCheckoutID
+		out.repoPrefix = dedicated.RepoPrefix
 		out.generationID = row.GenerationID
 		out.treeOID = row.TreeOID
 		return out, nil
@@ -2894,12 +2900,18 @@ func (c *CheckoutCoordinator) validatedPinnedCommitBaseFor(
 		// claims, so the cycle goes to the base the family is on.
 		return out, false, nil
 	}
-	return primaryBase{
-		graphID:      base.graphID,
-		generationID: baseRow.GenerationID,
-		treeOID:      baseRow.TreeOID,
-		pinned:       true,
-	}, true, nil
+	// The routed commit's old base may still be superseded and name the
+	// right tree even though a graph-owner switch invalidated its full root.
+	binding := store_sqlite.DedicatedGraph{
+		GraphID: base.graphID, OwnerCheckoutID: base.ownerCheckoutID, RepoPrefix: base.repoPrefix,
+	}
+	servable, err := graphview.DedicatedBaseCanAnchorCommit(ctx, c.catalog, binding, c.repoPrefix, baseRow)
+	if err != nil || !servable {
+		return out, false, err
+	}
+	base.generationID, base.treeOID = baseRow.GenerationID, baseRow.TreeOID
+	base.pinned = true
+	return base, true, nil
 }
 
 // notePinnedBase records what this checkout's route is composed over, for the
@@ -3140,12 +3152,11 @@ func (c *CheckoutCoordinator) reconcileCommitSlot(
 // the question. The cycle chose that base deliberately (pinRoutedBase), the
 // family having moved past it is the premise rather than a hazard, and what
 // has to still hold is what makes composing over it correct: the generation is
-// still servable and still names the tree the delta was diffed from. Anything
-// else — it is retiring, it is gone, it is not that tree — and the layer this
-// cycle built composes over nothing the route can claim, so it is refused
-// exactly as a moved base is. Only a value pinRoutedBase minted takes this
-// arm; graphBase never sets the flag, so every other caller keeps the exact
-// comparison it always had.
+// still servable, names the tree the delta was diffed from, and descends from
+// a full root the current graph owner still owns. If any of those checks
+// fail, the cycle refuses to route the layer exactly as it would for a moved
+// base. Only a value pinRoutedBase minted takes this arm; graphBase never
+// sets the flag, so every other caller still compares against the active base.
 func (c *CheckoutCoordinator) baseMovedUnderCycle(ctx context.Context, base primaryBase) (bool, error) {
 	if base.pinned {
 		if base.generationID <= 0 || base.treeOID == "" {
@@ -3166,7 +3177,15 @@ func (c *CheckoutCoordinator) baseMovedUnderCycle(ctx context.Context, base prim
 			}
 			return !found || !ok || parent != base, nil
 		}
-		return !found || !servableGeneration(row.State) || row.TreeOID != base.treeOID, nil
+		if !found || !servableGeneration(row.State) || row.TreeOID != base.treeOID {
+			return true, nil
+		}
+		binding, found, err := c.catalog.GetDedicatedGraph(ctx, base.graphID)
+		if err != nil || !found {
+			return !found, err
+		}
+		servable, err := graphview.DedicatedBaseCanAnchorCommit(ctx, c.catalog, binding, c.repoPrefix, row)
+		return !servable, err
 	}
 	current, err := c.primaryBase(ctx)
 	if err != nil {
