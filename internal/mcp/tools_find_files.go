@@ -169,7 +169,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		phase = time.Now()
 	}
 	hits := make([]fileHit, 0, 64)
-	for n := range files {
+	for n, granted := range s.grantFileNodes(ctx, req, resolved, files) {
 		if debug {
 			visited++
 		}
@@ -185,7 +185,10 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		if debug {
 			scoped++
 		}
-		rel := repoRelativePath(n)
+		rel := n.FilePath
+		if !granted {
+			rel = repoRelativePath(n)
+		}
 		if len(pathFilter) > 0 && !pathMatchesAnyPrefix(rel, pathFilter) {
 			continue
 		}

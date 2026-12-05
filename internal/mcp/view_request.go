@@ -35,6 +35,8 @@ type requestViewCtxKey struct{}
 // requestView is what one request reads through, plus what the response says
 // about it.
 type requestView struct {
+	// The resolved view alone cannot distinguish automatic and explicit worktree selection.
+	selectedAutomatically     bool
 	sourceFallback            *requestView
 	sourceRequestFreshness    requestFreshness
 	sourceCapabilities        capabilityRequest
