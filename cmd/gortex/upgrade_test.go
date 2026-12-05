@@ -292,10 +292,14 @@ func TestUpgradeFollowUpsListConfigOnlyWhenNotDone(t *testing.T) {
 			t.Fatalf("printed command %q failed arg validation: %v", cmdText, err)
 		}
 		if found == callCmd {
-			if _, err := lowerCallArgs(found, "", "", callArgs); err != nil {
+			argObj, err := lowerCallArgs(found, "", "", callArgs)
+			callArgs = nil
+			if err != nil {
 				t.Fatalf("printed command %q failed call arg lowering: %v", cmdText, err)
 			}
-			callArgs = nil
+			require.Equal(t, []string{"workspace_admin"}, found.Flags().Args())
+			require.Equal(t, map[string]any{"operation": "reindex"}, argObj,
+				"the daemon must select the repository from the caller's session")
 		}
 	}
 }
