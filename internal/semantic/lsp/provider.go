@@ -4208,7 +4208,7 @@ func skipJSDotAccessGap(line string, i int) int {
 			}
 			if line[i+1] == '*' {
 				i += 2
-				for i+1 < len(line) && !(line[i] == '*' && line[i+1] == '/') {
+				for i+1 < len(line) && (line[i] != '*' || line[i+1] != '/') {
 					i++
 				}
 				if i+1 >= len(line) {
