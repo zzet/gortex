@@ -157,3 +157,57 @@ Body text with a [[Sibling]] link.
 	assert.Contains(t, refs, "unresolved::tag::parsing")
 	assert.Contains(t, refs, "unresolved::tag::graph")
 }
+
+// Only path links are marked for the resolver; wiki links and frontmatter values are not.
+func TestMarkdownExtractor_MarksOnlyPathLinks(t *testing.T) {
+	src := []byte(`---
+up: ../index.md
+---
+
+# Doc
+
+Path [p](../a.md "Title"), image ![](img/b.png), wiki [[Wiki Page]] and [r][ref].
+
+[ref]: <c d.md>
+
+| Cell |
+| ---- |
+| [cell](e%20f.md?x=1#top) |
+`)
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+
+	marked := map[string]bool{}
+	for _, ed := range edgesOfKind(result.Edges, graph.EdgeImports) {
+		v, _ := ed.Meta[graph.MarkdownPathLinkMeta].(bool)
+		marked[ed.To] = v
+	}
+	assert.Equal(t, map[string]bool{
+		"unresolved::import::../index.md": false,
+		"unresolved::import::../a.md":     true,
+		"unresolved::import::img/b.png":   true,
+		"unresolved::import::Wiki Page":   false,
+		"unresolved::import::c d.md":      true,
+		"unresolved::import::e f.md":      true,
+	}, marked)
+}
+
+// One target linked both ways keeps one edge, and the path link marks it.
+func TestMarkdownExtractor_PathLinkMarksEarlierWikiOrFrontmatterEdge(t *testing.T) {
+	src := []byte(`---
+up: ../index.md
+---
+
+# Doc
+
+Wiki [[guide.md]] then [guide](guide.md) and [index](../index.md).
+`)
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	require.Len(t, imports, 2)
+	for _, ed := range imports {
+		assert.Equal(t, true, ed.Meta[graph.MarkdownPathLinkMeta], ed.To)
+	}
+}

@@ -2,6 +2,7 @@ package languages
 
 import (
 	"bytes"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -13,8 +14,8 @@ import (
 	tree_sitter_markdown "github.com/zzet/gortex/internal/parser/tsitter/markdown"
 )
 
-// linkPattern matches inline markdown links: [text](target)
-var linkPattern = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+// linkPattern matches inline links and images, even with an empty label: [text](target), ![](target)
+var linkPattern = regexp.MustCompile(`\[([^\]]*)\]\(([^)]+)\)`)
 
 // wikiLinkPattern matches wiki-style links: [[target]], [[target|label]],
 // [[target#heading]].
@@ -70,6 +71,15 @@ func (e *MarkdownExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 			line := int(node.StartPoint().Row) + 1
 			e.extractLinks(text, filePath, fileNode.ID, seenLinks, result, line)
 			e.extractWikiLinks(text, filePath, fileNode.ID, seenLinks, result, line)
+		case "pipe_table_cell":
+			// Table cells carry their inline text directly, with no inline child.
+			e.extractLinks(node.Content(src), filePath, fileNode.ID, seenLinks, result, int(node.StartPoint().Row)+1)
+		case "link_reference_definition":
+			for i, _nc := 0, int(node.NamedChildCount()); i < _nc; i++ {
+				if child := node.NamedChild(i); child.Type() == "link_destination" {
+					emitMarkdownPathLink(fileNode.ID, filePath, child.Content(src), int(node.StartPoint().Row)+1, seenLinks, result)
+				}
+			}
 		}
 
 		for i, _nc := 0, int(node.NamedChildCount()); i < _nc; i++ {
@@ -158,21 +168,32 @@ func (e *MarkdownExtractor) extractCodeBlock(node *sitter.Node, src []byte, file
 }
 
 func (e *MarkdownExtractor) extractLinks(text, filePath, fileID string, seen map[string]bool, result *parser.ExtractionResult, line int) {
-	matches := linkPattern.FindAllStringSubmatch(text, -1)
-	for _, m := range matches {
-		target := m[2]
-		// Skip external URLs and anchors.
-		if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "#") {
-			continue
+	for _, m := range linkPattern.FindAllStringSubmatch(text, -1) {
+		emitMarkdownPathLink(fileID, filePath, m[2], line, seen, result)
+	}
+}
+
+// emitMarkdownPathLink emits a link destination without its title, angle brackets, query or anchor.
+func emitMarkdownPathLink(fileID, filePath, dest string, line int, seen map[string]bool, result *parser.ExtractionResult) {
+	target := strings.TrimSpace(dest)
+	if strings.HasPrefix(target, "<") {
+		if end := strings.IndexByte(target, '>'); end > 0 {
+			target = target[1:end]
 		}
-		// Strip anchor from local links: "file.md#section" → "file.md"
-		if idx := strings.Index(target, "#"); idx > 0 {
-			target = target[:idx]
-		}
-		if target == "" {
-			continue
-		}
-		emitMarkdownLink(fileID, filePath, target, line, seen, result)
+	} else if i := strings.IndexAny(target, " \t\n"); i >= 0 {
+		target = target[:i]
+	}
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		return
+	}
+	if i := strings.IndexAny(target, "?#"); i >= 0 {
+		target = target[:i]
+	}
+	if decoded, err := url.PathUnescape(target); err == nil {
+		target = decoded
+	}
+	if target != "" {
+		emitMarkdownLink(fileID, filePath, target, line, true, seen, result)
 	}
 }
 
@@ -182,7 +203,7 @@ func (e *MarkdownExtractor) extractLinks(text, filePath, fileID string, seen map
 func (e *MarkdownExtractor) extractWikiLinks(text, filePath, fileID string, seen map[string]bool, result *parser.ExtractionResult, line int) {
 	for _, m := range wikiLinkPattern.FindAllStringSubmatch(text, -1) {
 		if target := normalizeWikiTarget(m[1]); target != "" {
-			emitMarkdownLink(fileID, filePath, target, line, seen, result)
+			emitMarkdownLink(fileID, filePath, target, line, false, seen, result)
 		}
 	}
 }
@@ -203,15 +224,34 @@ func normalizeWikiTarget(inner string) string {
 
 // emitMarkdownLink appends a document-to-document link edge, deduped
 // by target so the same relation is recorded once per file.
-func emitMarkdownLink(fileID, filePath, target string, line int, seen map[string]bool, result *parser.ExtractionResult) {
+func emitMarkdownLink(fileID, filePath, target string, line int, pathLink bool, seen map[string]bool, result *parser.ExtractionResult) {
 	to := "unresolved::import::" + target
 	if seen[to] {
+		if pathLink {
+			// The same target already came from a wiki link or frontmatter.
+			for _, e := range result.Edges {
+				if e.To == to && e.Kind == graph.EdgeImports {
+					markMarkdownPathLink(e)
+				}
+			}
+		}
 		return
 	}
 	seen[to] = true
-	result.Edges = append(result.Edges, &graph.Edge{
+	edge := &graph.Edge{
 		From: fileID, To: to, Kind: graph.EdgeImports, FilePath: filePath, Line: line,
-	})
+	}
+	if pathLink {
+		markMarkdownPathLink(edge)
+	}
+	result.Edges = append(result.Edges, edge)
+}
+
+func markMarkdownPathLink(e *graph.Edge) {
+	if e.Meta == nil {
+		e.Meta = map[string]any{}
+	}
+	e.Meta[graph.MarkdownPathLinkMeta] = true
 }
 
 // extractFrontmatterRelations parses a leading YAML frontmatter block
@@ -292,14 +332,14 @@ func (e *MarkdownExtractor) emitFrontmatterString(key, val, filePath, fileID str
 	if matches := wikiLinkPattern.FindAllStringSubmatch(val, -1); matches != nil {
 		for _, m := range matches {
 			if t := normalizeWikiTarget(m[1]); t != "" {
-				emitMarkdownLink(fileID, filePath, t, 1, seen, result)
+				emitMarkdownLink(fileID, filePath, t, 1, false, seen, result)
 			}
 		}
 		return
 	}
 	// A bare markdown-document path (parent: ../index.md).
 	if isMarkdownDocPath(val) {
-		emitMarkdownLink(fileID, filePath, val, 1, seen, result)
+		emitMarkdownLink(fileID, filePath, val, 1, false, seen, result)
 	}
 }
 

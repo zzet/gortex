@@ -5911,6 +5911,11 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
+	if to := markdownLinkTarget(r.cachedGetNode, e, callerFile, callerRepo, importPath); to != "" {
+		e.To = to
+		stats.Resolved++
+		return
+	}
 
 	// npm-alias rewrite: a JS/TS import of a package.json alias key
 	// (`"shared": "npm:@acme/shared-lib@1.4.0"`) actually targets the

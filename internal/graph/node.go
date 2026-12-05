@@ -309,6 +309,9 @@ var validNodeKinds = map[NodeKind]bool{
 	KindMacro:     true, KindAgent: true, KindContractBridge: true,
 }
 
+// MarkdownPathLinkMeta marks a Markdown link edge whose target is relative to the linking file.
+const MarkdownPathLinkMeta = "markdown_path_link"
+
 // Persisted JS/TS binding evidence shared by extraction, resolution and restubbing.
 const (
 	DefaultExportMeta          = "default_export"
