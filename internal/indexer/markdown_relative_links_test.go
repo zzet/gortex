@@ -173,3 +173,28 @@ func TestMarkdownFolderLinksStayExternal(t *testing.T) {
 		})
 	}
 }
+
+// Deleting the linked file leaves the external stub a whole index gives a missing target.
+func TestMarkdownLinkToDeletedFileBecomesExternal(t *testing.T) {
+	for name, remove := range map[string]func(idx *Indexer, dir, path string) error{
+		"evict": func(idx *Indexer, _, path string) error {
+			idx.EvictFile(path)
+			return nil
+		},
+		"batch": func(idx *Indexer, dir, path string) error {
+			_, err := idx.IncrementalReindexPaths(dir, []string{path})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, idx, dir := indexMarkdownLinkRepo(t, "repo")
+			path := filepath.Join(dir, "docs", "ref", "b.md")
+			require.True(t, markdownImportTargets(g, "repo/docs/guide/a.md")["repo/docs/ref/b.md"])
+			require.NoError(t, os.Remove(path))
+			require.NoError(t, remove(idx, dir, path))
+			targets := markdownImportTargets(g, "repo/docs/guide/a.md")
+			assert.True(t, targets["external::../ref/b.md"], "got %v", targets)
+			assert.False(t, targets["repo/docs/ref/b.md"], "got %v", targets)
+		})
+	}
+}

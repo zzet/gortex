@@ -15,8 +15,8 @@ import (
 	tree_sitter_markdown "github.com/zzet/gortex/internal/parser/tsitter/markdown"
 )
 
-// linkPattern matches inline links and images, even with an empty label: [text](target), ![](target)
-var linkPattern = regexp.MustCompile(`\[([^\]]*)\]\(([^)]+)\)`)
+// linkPattern matches inline links and images; only an image may have an empty label: [text](target), ![](target)
+var linkPattern = regexp.MustCompile(`(?:!\[[^\]]*\]|\[[^\]]+\])\(([^)]+)\)`)
 
 // wikiLinkPattern matches wiki-style links: [[target]], [[target|label]],
 // [[target#heading]].
@@ -174,7 +174,7 @@ func (e *MarkdownExtractor) extractCodeBlock(node *sitter.Node, src []byte, file
 
 func (e *MarkdownExtractor) extractLinks(text, filePath, fileID string, seen map[string]bool, result *parser.ExtractionResult, line int) {
 	for _, m := range linkPattern.FindAllStringSubmatch(text, -1) {
-		emitMarkdownPathLink(fileID, filePath, m[2], line, seen, result)
+		emitMarkdownPathLink(fileID, filePath, m[1], line, seen, result)
 	}
 }
 
@@ -236,7 +236,7 @@ func emitMarkdownLink(fileID, filePath, target string, line int, pathLink bool, 
 			// The same target already came from a wiki link or frontmatter.
 			for _, e := range result.Edges {
 				if e.To == to && e.Kind == graph.EdgeImports {
-					markMarkdownPathLink(e)
+					markMarkdownPathLink(e, target)
 				}
 			}
 		}
@@ -247,16 +247,16 @@ func emitMarkdownLink(fileID, filePath, target string, line int, pathLink bool, 
 		From: fileID, To: to, Kind: graph.EdgeImports, FilePath: filePath, Line: line,
 	}
 	if pathLink {
-		markMarkdownPathLink(edge)
+		markMarkdownPathLink(edge, target)
 	}
 	result.Edges = append(result.Edges, edge)
 }
 
-func markMarkdownPathLink(e *graph.Edge) {
+func markMarkdownPathLink(e *graph.Edge, target string) {
 	if e.Meta == nil {
 		e.Meta = map[string]any{}
 	}
-	e.Meta[graph.MarkdownPathLinkMeta] = true
+	e.Meta[graph.MarkdownPathLinkMeta] = target
 }
 
 // extractFrontmatterRelations parses a leading YAML frontmatter block

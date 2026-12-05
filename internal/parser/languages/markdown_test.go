@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -177,18 +178,18 @@ Path [p](../a.md "Title"), image ![](img/b.png), wiki [[Wiki Page]] and [r][ref]
 	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
 	require.NoError(t, err)
 
-	marked := map[string]bool{}
+	marked := map[string]string{}
 	for _, ed := range edgesOfKind(result.Edges, graph.EdgeImports) {
-		v, _ := ed.Meta[graph.MarkdownPathLinkMeta].(bool)
+		v, _ := ed.Meta[graph.MarkdownPathLinkMeta].(string)
 		marked[ed.To] = v
 	}
-	assert.Equal(t, map[string]bool{
-		"unresolved::import::../index.md": false,
-		"unresolved::import::../a.md":     true,
-		"unresolved::import::img/b.png":   true,
-		"unresolved::import::Wiki Page":   false,
-		"unresolved::import::c d.md":      true,
-		"unresolved::import::e f.md":      true,
+	assert.Equal(t, map[string]string{
+		"unresolved::import::../index.md": "",
+		"unresolved::import::../a.md":     "../a.md",
+		"unresolved::import::img/b.png":   "img/b.png",
+		"unresolved::import::Wiki Page":   "",
+		"unresolved::import::c d.md":      "c d.md",
+		"unresolved::import::e f.md":      "e f.md",
 	}, marked)
 }
 
@@ -208,7 +209,7 @@ Wiki [[guide.md]] then [guide](guide.md) and [index](../index.md).
 	imports := edgesOfKind(result.Edges, graph.EdgeImports)
 	require.Len(t, imports, 2)
 	for _, ed := range imports {
-		assert.Equal(t, true, ed.Meta[graph.MarkdownPathLinkMeta], ed.To)
+		assert.Equal(t, strings.TrimPrefix(ed.To, "unresolved::import::"), ed.Meta[graph.MarkdownPathLinkMeta])
 	}
 }
 
@@ -243,6 +244,14 @@ Mail [m](mailto:a@example.com), image ![](data:image/png;base64,iVBORw0KGgo=), h
 | ---- |
 | [t](tel:+15551234) |
 `)
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
+}
+
+// An empty label is an image only after "!"; a C++ lambda in prose is not a link.
+func TestMarkdownExtractor_EmptyLabelNeedsImageMarker(t *testing.T) {
+	src := []byte("# Doc\n\nUse `std::sort(v.begin(), v.end(), [](int x, int y) { return x < y; })`.\n")
 	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
 	require.NoError(t, err)
 	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))

@@ -5911,14 +5911,14 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
-	if marked, _ := e.Meta[graph.MarkdownPathLinkMeta].(bool); marked {
+	if target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string); target != "" {
 		// A Markdown path names a file, never a package, so the name cascade below must not bind it.
-		if to := markdownLinkTarget(r.cachedGetNode, callerFile, callerRepo, importPath); to != "" {
+		if to := markdownLinkTarget(r.cachedGetNode, callerFile, callerRepo, target); to != "" {
 			e.To = to
 			stats.Resolved++
 			return
 		}
-		e.To = "external::" + importPath
+		e.To = "external::" + target
 		stats.External++
 		return
 	}
