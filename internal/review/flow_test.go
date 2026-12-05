@@ -286,6 +286,52 @@ func TestRankFileRiskCoverageEvidence(t *testing.T) {
 	require.Equal(t, 1, rows[0].Uncovered, "B has no covering test")
 }
 
+// The widest symbol can have a lower tier than a narrower, near-hop change.
+func TestRankFileRiskExplainsPromotionWithoutChangingTheVerdict(t *testing.T) {
+	const file = "app/volume.rs"
+	symbol := func(id, kind string, line int) analysis.ChangedSymbol {
+		return analysis.ChangedSymbol{ID: id, Kind: kind, FilePath: "repo/" + file, Line: line}
+	}
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{
+		symbol("widest", "function", 1),
+		symbol("driver", "variable", 12),
+		symbol("orphan", "method", 30),
+		symbol("unknown", "", 42),
+	}, ChangedFiles: []string{file}}
+	impact := map[string]*analysis.ImpactResult{
+		"widest": {Risk: analysis.RiskHigh, TotalAffected: 42, ByDepth: map[int][]analysis.ImpactEntry{1: make([]analysis.ImpactEntry, 4), 2: make([]analysis.ImpactEntry, 21)}, TestFiles: []string{"tests/test_volume.rs"}},
+		"driver": {Risk: analysis.RiskCritical, TotalAffected: 28, ByDepth: map[int][]analysis.ImpactEntry{1: make([]analysis.ImpactEntry, 10), 2: make([]analysis.ImpactEntry, 13)}, LowerBound: true},
+	}
+	rows := rankFileRisk(diff, impact, nil, "repo", true)
+	require.Len(t, rows, 1)
+	row := rows[0]
+	require.Equal(t, file, row.File)
+	require.Equal(t, string(analysis.RiskCritical), row.Risk)
+	require.Equal(t, 42, row.Affected)
+	require.Equal(t, &FileRiskDriver{ID: "driver", Kind: "variable", Line: 12, Direct: 10, SecondHop: 13, Affected: 28, LowerBound: true}, row.RiskDriver)
+	require.Equal(t, map[string]int{"variable": 1, "method": 1, "unknown": 1}, row.UncoveredByKind)
+	require.Equal(t, 3, row.Uncovered)
+	require.Equal(t, VerdictBlock, computeVerdict(nil, rows))
+
+	unknown := rankFileRisk(diff, impact, nil, "repo", false)
+	require.Equal(t, row.RiskDriver, unknown[0].RiskDriver, "risk evidence doesn't imply coverage knowledge")
+	require.Zero(t, unknown[0].Uncovered)
+	require.Nil(t, unknown[0].UncoveredByKind)
+	require.Equal(t, VerdictBlock, computeVerdict(nil, unknown))
+}
+
+func TestRankFileRiskDriverBreaksTiesDeterministically(t *testing.T) {
+	const file = "app/svc.go"
+	z := analysis.ChangedSymbol{ID: "z", FilePath: file}
+	a := analysis.ChangedSymbol{ID: "a", FilePath: file}
+	metrics := &analysis.ImpactResult{Risk: analysis.RiskHigh, TotalAffected: 13}
+	impact := map[string]*analysis.ImpactResult{"z": metrics, "a": metrics}
+	for _, ordered := range [][]analysis.ChangedSymbol{{z, a}, {a, z}} {
+		rows := rankFileRisk(&analysis.DiffResult{ChangedSymbols: ordered}, impact, nil, "", false)
+		require.Equal(t, "a", rows[0].RiskDriver.ID)
+	}
+}
+
 // TestRankFileRiskCoverageUnknown pins the epistemic guard: when the graph
 // indexes no test symbols (coverageKnown false), no row may claim untested
 // symbols — blindness is not a finding. The risk tier itself stays.

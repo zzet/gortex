@@ -2,7 +2,6 @@ package config
 
 import (
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -28,24 +27,28 @@ func (s gitignoreStat) equal(o gitignoreStat) bool {
 	return s.exists == o.exists && s.size == o.size && s.modTime.Equal(o.modTime)
 }
 
-// statGitignore returns the current staleness key for the `.gitignore` in
-// dir. A missing or unstattable file yields the zero (exists=false) key,
-// matching loadRepoGitignore's "absent → nil" contract.
-func statGitignore(dir string) gitignoreStat {
-	if dir == "" {
+// statIgnoreFile returns the current staleness key for the ignore file at
+// path. A missing or unstattable file yields the zero (exists=false) key,
+// matching loadIgnoreFile's "absent → nil" contract — which is also why the
+// extra exclude sources can stay in a layer's shape while the file they name
+// does not exist yet: creating it later is seen on the next call, with no
+// chain rediscovery.
+func statIgnoreFile(path string) gitignoreStat {
+	if path == "" {
 		return gitignoreStat{}
 	}
-	info, err := os.Stat(filepath.Join(dir, ".gitignore"))
+	info, err := os.Stat(path)
 	if err != nil {
 		return gitignoreStat{}
 	}
 	return gitignoreStat{exists: true, modTime: info.ModTime(), size: info.Size()}
 }
 
-// gitignoreEntry caches the parsed patterns of one `.gitignore` alongside
-// the stat key they were parsed from. Entries are keyed by the directory
-// holding the file, so two tracked roots under one git root share the
-// parse of their common ancestors.
+// gitignoreEntry caches the parsed patterns of one gitignore-syntax file
+// alongside the stat key they were parsed from. Entries are keyed by the
+// file's path, so two tracked roots under one git root share the parse of
+// their common ancestors — and of a shared `.git/info/exclude` or
+// `core.excludesFile`.
 type gitignoreEntry struct {
 	stat     gitignoreStat
 	patterns []string // shared, immutable — callers must not mutate
@@ -68,24 +71,22 @@ type mergedEntry struct {
 // excludeCache memoizes the two per-call allocations ConfigManager.
 // EffectiveExclude previously repeated on every invocation:
 //
-//   - each parsed `.gitignore`, keyed by the directory holding it (the
-//     dominant cost: a fresh 64 KiB scanner buffer plus a string per line,
-//     read on every call);
+//   - each parsed ignore file, keyed by its path (the dominant cost: a fresh
+//     64 KiB scanner buffer plus a string per line, read on every call);
 //   - the fully layered exclude list, keyed by repoPrefix (a fresh merge
 //     slice per call).
 //
-// A steady-state call does one os.Stat per `.gitignore` in the repo's
-// chain and returns shared, immutable slices; the underlying file reads,
-// pattern re-anchoring, and slice merge happen only when a config pointer
-// or one of the chain's stats actually changes.
+// A steady-state call does one os.Stat per ignore file in the repo's chain
+// and returns shared, immutable slices; the underlying file reads, pattern
+// re-anchoring, and slice merge happen only when a config pointer or one of
+// the chain's stats actually changes.
 type excludeCache struct {
 	mu        sync.RWMutex
-	gitignore map[string]*gitignoreEntry  // .gitignore's directory → parsed patterns
+	gitignore map[string]*gitignoreEntry  // ignore file's path → parsed patterns
 	merged    map[string]*mergedEntry     // repoPrefix → layered excludes
 	chains    map[string][]gitignoreLayer // tracked root → chain shape (dirs, no stats)
-	// readFn reads the `.gitignore` in a directory. nil selects
-	// loadRepoGitignore; tests substitute a counting reader to assert cache
-	// hits never re-read.
+	// readFn reads the ignore file at a path. nil selects loadIgnoreFile;
+	// tests substitute a counting reader to assert cache hits never re-read.
 	readFn func(string) []string
 }
 
@@ -150,29 +151,28 @@ func (c *excludeCache) read(dir string) []string {
 	if c.readFn != nil {
 		return c.readFn(dir)
 	}
-	return loadRepoGitignore(dir)
+	return loadIgnoreFile(dir)
 }
 
-// patterns returns the shared, immutable parsed patterns of the
-// `.gitignore` in dir for the given (already-computed) stat key,
-// re-reading only when the file changed. An absent file returns nil
-// without opening anything.
-func (c *excludeCache) patterns(dir string, st gitignoreStat) []string {
+// patterns returns the shared, immutable parsed patterns of the ignore file
+// at path for the given (already-computed) stat key, re-reading only when the
+// file changed. An absent file returns nil without opening anything.
+func (c *excludeCache) patterns(path string, st gitignoreStat) []string {
 	if !st.exists {
 		return nil
 	}
 	c.mu.RLock()
-	e := c.gitignore[dir]
+	e := c.gitignore[path]
 	c.mu.RUnlock()
 	if e != nil && e.stat.equal(st) {
 		return e.patterns
 	}
-	patterns := c.read(dir)
+	patterns := c.read(path)
 	c.mu.Lock()
 	if len(c.gitignore) >= excludeCacheCap {
 		c.gitignore = make(map[string]*gitignoreEntry)
 	}
-	c.gitignore[dir] = &gitignoreEntry{stat: st, patterns: patterns}
+	c.gitignore[path] = &gitignoreEntry{stat: st, patterns: patterns}
 	c.mu.Unlock()
 	return patterns
 }

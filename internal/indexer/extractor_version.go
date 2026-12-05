@@ -46,7 +46,7 @@ var extractorVersions = map[string]int{
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
-	"cpp":        3,                                      // recover class and member names after export macros
+	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
@@ -68,7 +68,7 @@ var extractorVersions = map[string]int{
 	"dotenv":     2,
 }
 
-// extractorSaltExtLang maps a lower-case file extension to the language
+// extractorSaltExtLang maps a freshness extension key to the language
 // key used in extractorVersions. It need not be exhaustive: an unmapped
 // extension simply carries no extractor-version salt (content-only
 // staleness, the pre-existing behaviour). Extensions are grouped to the
@@ -95,6 +95,8 @@ var extractorSaltExtLang = map[string]string{
 	".rs":     "rust",
 	".c":      "c",
 	".h":      "c",
+	".C":      "cpp",
+	".H":      "cpp",
 	".cc":     "cpp",
 	".cpp":    "cpp",
 	".cxx":    "cpp",
@@ -144,7 +146,17 @@ var extractorSaltExtLang = map[string]string{
 // extractor-version tracking. Used to tell whether a touched file belongs to a
 // language whose extractor is stale.
 func ExtractorLangForFile(rel string) string {
-	return extractorSaltExtLang[strings.ToLower(filepath.Ext(rel))]
+	return extractorSaltExtLang[extractorVersionExtension(rel)]
+}
+
+func extractorVersionExtension(rel string) string {
+	ext := filepath.Ext(rel)
+	switch ext {
+	case ".C", ".H":
+		return ext
+	default:
+		return strings.ToLower(ext)
+	}
 }
 
 // A .h file can select C++ or Objective-C from its contents. Path-only
@@ -156,7 +168,8 @@ var additionalExtractorLangs = map[string][]string{
 // StaleExtractorLangsForFile narrows the repository's stale extractors to
 // those that could have produced the payload stored for rel.
 func (idx *Indexer) StaleExtractorLangsForFile(rel, versions string) []string {
-	primary := ExtractorLangForFile(rel)
+	ext := extractorVersionExtension(rel)
+	primary := extractorSaltExtLang[ext]
 	if primary == "" {
 		return nil
 	}
@@ -164,7 +177,7 @@ func (idx *Indexer) StaleExtractorLangsForFile(rel, versions string) []string {
 	if len(stale) == 0 {
 		return nil
 	}
-	others := additionalExtractorLangs[strings.ToLower(filepath.Ext(rel))]
+	others := additionalExtractorLangs[ext]
 	canExtract := func(lang string) bool { return lang == primary || slices.Contains(others, lang) }
 	stale = slices.DeleteFunc(stale, func(lang string) bool { return !canExtract(lang) })
 	if len(stale) == 0 || len(others) == 0 {
@@ -196,7 +209,7 @@ func extractorVersionForLang(lang string) int {
 // bumped language additionally carries its extractor version. An unmapped
 // extension remains content-only and therefore has no salt.
 func merkleSaltFor(rel string) string {
-	ext := strings.ToLower(filepath.Ext(rel))
+	ext := extractorVersionExtension(rel)
 	lang := extractorSaltExtLang[ext]
 	if lang == "" {
 		return ""
@@ -329,7 +342,7 @@ func extractorLangStale(set map[string]struct{}, rel string) bool {
 	if len(set) == 0 {
 		return false
 	}
-	ext := strings.ToLower(filepath.Ext(rel))
+	ext := extractorVersionExtension(rel)
 	if _, ok := set[extractorSaltExtLang[ext]]; ok {
 		return true
 	}

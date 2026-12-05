@@ -31,8 +31,8 @@ func (e preExportMacroCpp) Extract(path string, _ []byte) (*parser.ExtractionRes
 func TestReconcileRestoresExportedCppHeaderOwnership(t *testing.T) {
 	t.Setenv("GORTEX_MERKLE", "0")
 	root := t.TempDir()
-	headers := []string{"Exported.h", "Exported.hpp"}
-	for _, header := range headers {
+	cppPaths := []string{"Exported.h", "Exported.hpp", "Source.C", "Header.H"}
+	for _, header := range cppPaths {
 		writeFile(t, filepath.Join(root, header), "class MYGAME_API Widget : public Base { public: int value() { return 1; } };\n")
 	}
 	writeFile(t, filepath.Join(root, "plain.c"), "int plain(void) { return 1; }\n")
@@ -51,7 +51,7 @@ func TestReconcileRestoresExportedCppHeaderOwnership(t *testing.T) {
 	_, err = seed.IndexAll()
 	require.NoError(t, err)
 	prior := seed.GetIndexer(entry.Name).FileMtimes()
-	for _, header := range headers {
+	for _, header := range cppPaths {
 		require.NotNil(t, store.GetNode("fixture/"+header+"::MYGAME_API"))
 		require.Nil(t, store.GetNode("fixture/"+header+"::Widget"))
 		require.Nil(t, store.GetNode("fixture/"+header+"::Widget.value"))
@@ -66,8 +66,8 @@ func TestReconcileRestoresExportedCppHeaderOwnership(t *testing.T) {
 	restarted := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
 	result, err := restarted.ReconcileRepoCtx(t.Context(), entry, prior)
 	require.NoError(t, err)
-	require.Equal(t, len(headers), result.StaleFileCount)
-	for _, header := range headers {
+	require.Equal(t, len(cppPaths), result.StaleFileCount)
+	for _, header := range cppPaths {
 		id := "fixture/" + header + "::Widget"
 		require.Nil(t, store.GetNode("fixture/"+header+"::MYGAME_API"))
 		require.NotNil(t, store.GetNode(id))
