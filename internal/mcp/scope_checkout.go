@@ -53,15 +53,6 @@ func (s *Server) isTrackedRepoRoot(cwd, prefix string) bool {
 		pathkey.EqualPaths(pathkey.CanonicalExistingRoot(cwd), pathkey.CanonicalExistingRoot(root)))
 }
 
-func (s *Server) cwdNestedInEnclosingRepo(cwd string) bool {
-	tracked := s.trackedScopeForCWD(cwd)
-	if tracked.repoPrefix == "" {
-		return false
-	}
-	root, known := s.multiIndexer.RepoRoot(tracked.repoPrefix)
-	return !known || (!pathkey.CanonicalHasPathPrefix(root, cwd) && checkoutControlRootOwnsPath(root, cwd) != nil)
-}
-
 // scopeForAutomaticCheckoutChecked resolves an automatic checkout to the
 // workspace, project, and repo of its family primary. A registration that
 // cannot yet serve a scope still owns the directory, even when it is nested
@@ -75,9 +66,8 @@ func (s *Server) scopeForAutomaticCheckoutWithPrefix(ctx context.Context, cwd st
 		return automaticCheckoutScope{}, nil
 	}
 	if s.materializer == nil || s.materializer.Catalog == nil {
-		if s.cwdNestedInEnclosingRepo(cwd) {
-			return automaticCheckoutScope{}, graphview.NewViewError(graphview.CodeCheckoutInaccessible, "checkout catalog is unavailable")
-		}
+		// A backend without a checkout catalog gets its scope from the tracked
+		// repository registry. Read failures on configured catalogs surface below.
 		return automaticCheckoutScope{}, nil
 	}
 	checkout, found, err := s.checkoutForRequestPath(ctx, cwd)
