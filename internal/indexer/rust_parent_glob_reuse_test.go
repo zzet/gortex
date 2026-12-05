@@ -1,0 +1,21 @@
+package indexer
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+func TestReuseRejectsRemovedRustParentGlob(t *testing.T) {
+	old := &graph.Edge{From: "repo/src/tests/mod.rs::exercise", To: "repo/src/lib.rs::recover", Kind: graph.EdgeCalls,
+		Meta: map[string]any{"rust_bare_call": true, "rust_parent_glob": true}}
+	target := &graph.Node{ID: old.To, Name: "recover", Kind: graph.KindFunction}
+	reuse := map[reuseKey]*reuseVal{}
+	recordReuseEdge(reuse, old, target, false)
+	fresh := &graph.Edge{From: old.From, To: "unresolved::recover", Kind: graph.EdgeCalls, Meta: old.Meta}
+	require.NotNil(t, lookupReuseVal(reuse, fresh))
+	fresh.Meta = map[string]any{"rust_bare_call": true}
+	require.Nil(t, lookupReuseVal(reuse, fresh), "removing the parent glob invalidates the previous target")
+}

@@ -65,6 +65,9 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 	// from an inline module because the resolver has to go find it.
 	if def.ChildByFieldName("body") == nil {
 		meta["declaration_only"] = true
+		if rustUsesDefaultModuleFile(def, src) {
+			meta["rust_default_module_file"] = true
+		}
 	}
 	if path := rustEnclosingModulePath(def, src); path != "" {
 		meta["scope_mod"] = path
