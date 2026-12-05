@@ -137,6 +137,7 @@ func TestPluginReadme_DescribesPublicAgentSurface(t *testing.T) {
 		"`capabilities`",
 		"`gortex call`",
 		"`/gortex:explore`",
+		"`GORTEX_HOOK_MODE`",
 	} {
 		if !strings.Contains(pluginReadmeBody, want) {
 			t.Errorf("plugin README must contain %q", want)
