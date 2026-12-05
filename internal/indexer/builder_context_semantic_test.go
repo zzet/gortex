@@ -470,6 +470,65 @@ func TestProviderEdgeYieldsOnlyToARebindingOfTheSameCall(t *testing.T) {
 	}
 }
 
+// TestSameNameCallsOnOneLineKeepAnAmbiguousProviderBinding: edges carry no
+// column, so `factory().run(); current.run()` gives two calls the same caller,
+// kind, line and name. When the pass rebinds current.run from a.ts to b.ts, the
+// provider's binding of factory().run, which the AST cannot resolve, is not the
+// call that moved. A provider edge yields only when every binding below that
+// the pass no longer derives at the site is accounted for by a rebinding;
+// otherwise the site is ambiguous and the provider's edges are kept.
+func TestSameNameCallsOnOneLineKeepAnAmbiguousProviderBinding(t *testing.T) {
+	path := builderRepoPrefix + "/caller.ts"
+	use := &graph.Node{ID: path + "::use", Kind: graph.KindFunction, Name: "use", FilePath: path, Language: "typescript"}
+	runA, runB := builderRepoPrefix+"/a.ts::run", builderRepoPrefix+"/b.ts::run"
+	runC, runD := builderRepoPrefix+"/c.ts::run", builderRepoPrefix+"/d.ts::run"
+	factoryRun := builderRepoPrefix + "/factory.ts::Factory.run"
+	provider := func(to string) *graph.Edge {
+		return semantic.NewSemanticEdge(use.ID, to, graph.EdgeCalls, path, 4, "scip-test")
+	}
+	ast := func(to string) *graph.Edge {
+		return &graph.Edge{From: use.ID, To: to, Kind: graph.EdgeCalls, FilePath: path, Line: 4, Origin: graph.OriginASTResolved}
+	}
+	factoryBelow, currentBelow := provider(factoryRun), provider(runA)
+	providerC := provider(runC)
+	for _, tc := range []struct {
+		name    string
+		base    []*graph.Edge
+		carried []*graph.Edge
+		kept    []*graph.Edge
+		dropped []*graph.Edge
+	}{
+		{"the provider-only call beside an AST rebinding",
+			[]*graph.Edge{factoryBelow, ast(runA)},
+			[]*graph.Edge{ast(runB), ast("unresolved::run")},
+			[]*graph.Edge{factoryBelow}, nil},
+		{"both bindings below came from the provider",
+			[]*graph.Edge{factoryBelow, currentBelow},
+			[]*graph.Edge{ast(runB)},
+			[]*graph.Edge{factoryBelow, currentBelow}, nil},
+		{"both calls are rebound",
+			[]*graph.Edge{currentBelow, providerC},
+			[]*graph.Edge{ast(runB), ast(runD)},
+			nil, []*graph.Edge{currentBelow, providerC}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := newBuilderPathPayload([]*graph.Node{use}, tc.carried, map[string]struct{}{path: {}})
+			baseOut := map[string][]*graph.Edge{use.ID: tc.base}
+			_, added, _ := payload.semanticCarryOver(path, []*graph.Node{use}, baseOut, nil, map[string]struct{}{})
+			for _, edge := range tc.kept {
+				if !slices.Contains(added, edge) {
+					t.Errorf("dropped the provider's call to %s (added %v)", edge.To, added)
+				}
+			}
+			for _, edge := range tc.dropped {
+				if slices.Contains(added, edge) {
+					t.Errorf("carried the provider's call to %s past its rebinding (added %v)", edge.To, added)
+				}
+			}
+		})
+	}
+}
+
 // builderCallTargets maps each target from's calls reach to the call's origin.
 func builderCallTargets(reader graph.Reader, from string) map[string]string {
 	out := map[string]string{}

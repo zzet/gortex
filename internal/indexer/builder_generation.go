@@ -2215,7 +2215,7 @@ func (p *builderPathPayload) baseEdgesAt(
 // For each such base edge the carried AST spelling of the same relation (see
 // builderEdgeEquivalentBelow) is replaced by it, and one the pass did not
 // derive at all is added unless the current source binds the same site to
-// another target (builderEdgeContradicted). Neither endpoint is an identity the change removed
+// another target (builderReboundSites). Neither endpoint is an identity the change removed
 // (builderSemanticEdgeBelow). Provider annotations on the path's nodes are
 // copied the same way, onto a node that is otherwise the same row. A path
 // whose language a provider of this build already ran over takes nothing
@@ -2231,7 +2231,7 @@ func (p *builderPathPayload) semanticCarryOver(
 	carriedEdges := p.edgesByPath[graphPath]
 	taken := make([]bool, len(carriedEdges))
 	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
-	rebound := builderReboundEdges(carriedEdges, baseAtPath)
+	var rebound *builderReboundSites // built on the first provider edge the pass did not derive
 	for _, below := range baseAtPath {
 		if !builderSemanticEdgeBelow(below, changed, p.survivors) {
 			continue
@@ -2252,7 +2252,13 @@ func (p *builderPathPayload) semanticCarryOver(
 				break
 			}
 		}
-		if !found && !builderEdgeContradicted(below, rebound) {
+		if found {
+			continue
+		}
+		if rebound == nil {
+			rebound = newBuilderReboundSites(carriedEdges, baseAtPath)
+		}
+		if !rebound.contradicts(below) {
 			added = append(added, below)
 		}
 	}
@@ -2272,54 +2278,101 @@ func (p *builderPathPayload) semanticCarryOver(
 	return replaced, added, annotated
 }
 
-// builderReboundEdges returns the carried edges that bind a site differently
-// from the layer below: edges the pass derived from the current source, to a
-// resolved target, with no edge below for the same relation (same source,
-// kind, line and target). Name-only matches are left out; they are not
-// evidence against what a provider said.
-//
-// A binding the layer below already held beside a provider's edge is not
-// rebound: the two co-existed there, and the provider's edge still holds.
-func builderReboundEdges(carried, below []*graph.Edge) []*graph.Edge {
-	var out []*graph.Edge
-	for _, edge := range carried {
-		if edge == nil || graph.IsUnresolvedTarget(edge.To) ||
-			edge.Origin == graph.OriginTextMatched || edge.Origin == graph.OriginSpeculative {
-			continue
-		}
-		held := false
-		for _, base := range below {
-			if base != nil && base.From == edge.From && base.To == edge.To && base.Kind == edge.Kind && base.Line == edge.Line {
-				held = true
-				break
-			}
-		}
-		if !held {
-			out = append(out, edge)
-		}
-	}
-	return out
+// builderCallSite is what an edge says about the call it records: its source,
+// kind, file, line and the bare name it calls. Edges carry no column, so two
+// calls of one name on one line share a site.
+type builderCallSite struct {
+	from, filePath, name string
+	kind                 graph.EdgeKind
+	line                 int
 }
 
-// builderEdgeContradicted reports whether the current source binds the site of
-// a provider's edge below to a different target: a rebound edge (see
-// builderReboundEdges) from the same source, of the same kind, at the same line,
-// to a symbol of the same name elsewhere.
+func builderCallSiteOf(edge *graph.Edge) builderCallSite {
+	return builderCallSite{from: edge.From, filePath: edge.FilePath, name: builderSymbolName(edge.To), kind: edge.Kind, line: edge.Line}
+}
+
+// builderRelation is one edge's relation: its site and the target it binds.
+type builderRelation struct {
+	site builderCallSite
+	to   string
+}
+
+// builderReboundSites indexes, per call site, the bindings the pass moved: the
+// targets it binds there that the layer below did not (rebound), and the
+// targets the layer below bound there that the pass no longer derives
+// (displaced).
 //
 // A provider edge the pass did not derive is otherwise carried, because a
 // provider resolves what the AST cannot. But when the change moves a binding
 // the AST can see — a barrel re-exporting run from b.ts instead of a.ts, both
 // still declared — the pass binds the call to b.ts::run, and the provider's
 // edge to a.ts::run describes the layer below. Carrying it would make the call
-// reach both. The name check keeps two calls on one line apart.
-func builderEdgeContradicted(below *graph.Edge, rebound []*graph.Edge) bool {
-	for _, edge := range rebound {
-		if edge.From == below.From && edge.Kind == below.Kind && edge.FilePath == below.FilePath &&
-			edge.Line == below.Line && edge.To != below.To && builderSymbolName(edge.To) == builderSymbolName(below.To) {
-			return true
+// reach both.
+type builderReboundSites struct {
+	rebound   map[builderCallSite]map[string]struct{}
+	displaced map[builderCallSite]map[string]struct{}
+}
+
+// newBuilderReboundSites indexes carried (the pass's edges at the path) against
+// below (the layer below's). A rebinding is a carried edge to a resolved target
+// whose relation below does not hold. Name-only matches and unresolved targets
+// are left out; they are not evidence against what a provider said. A binding
+// the layer below already held beside a provider's edge is not rebound: the
+// two co-existed there, and the provider's edge still holds.
+func newBuilderReboundSites(carried, below []*graph.Edge) *builderReboundSites {
+	sites := &builderReboundSites{
+		rebound:   map[builderCallSite]map[string]struct{}{},
+		displaced: map[builderCallSite]map[string]struct{}{},
+	}
+	held := make(map[builderRelation]struct{}, len(below))
+	for _, edge := range below {
+		if edge != nil {
+			held[builderRelation{builderCallSiteOf(edge), edge.To}] = struct{}{}
 		}
 	}
-	return false
+	derived := make(map[builderRelation]struct{}, len(carried))
+	for _, edge := range carried {
+		if edge == nil {
+			continue
+		}
+		relation := builderRelation{builderCallSiteOf(edge), edge.To}
+		derived[relation] = struct{}{}
+		if graph.IsUnresolvedTarget(edge.To) || edge.Origin == graph.OriginTextMatched || edge.Origin == graph.OriginSpeculative {
+			continue
+		}
+		if _, ok := held[relation]; !ok {
+			builderAddSiteTarget(sites.rebound, relation)
+		}
+	}
+	for relation := range held {
+		if _, ok := derived[relation]; !ok {
+			builderAddSiteTarget(sites.displaced, relation)
+		}
+	}
+	return sites
+}
+
+func builderAddSiteTarget(index map[builderCallSite]map[string]struct{}, relation builderRelation) {
+	targets := index[relation.site]
+	if targets == nil {
+		targets = map[string]struct{}{}
+		index[relation.site] = targets
+	}
+	targets[relation.to] = struct{}{}
+}
+
+// contradicts reports whether the pass rebound the call a provider's edge
+// below records. It does when the pass binds the edge's site to another
+// target and every binding below that the pass no longer derives there is
+// accounted for by a rebinding. When more bindings were displaced than
+// rebound, a same-name call on the line kept its binding, and nothing tells
+// which one moved: `factory().run(); current.run()`, with current.run rebound,
+// would otherwise drop the provider's binding of factory().run. Such an
+// ambiguous edge is kept.
+func (s *builderReboundSites) contradicts(below *graph.Edge) bool {
+	site := builderCallSiteOf(below)
+	rebound := s.rebound[site]
+	return len(rebound) > 0 && len(s.displaced[site]) <= len(rebound)
 }
 
 // builderSymbolName is the bare name an identity ends in: run for
