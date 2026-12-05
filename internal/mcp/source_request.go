@@ -38,6 +38,8 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 	scope := ""
 	fq := fieldQuery{}
 	switch name {
+	case "get_symbol_source":
+		return s.resolvePendingLinkedSymbolSource(ctx, selector, req, freshness, capabilities), nil
 	case "read_file":
 		if req.GetString("keep", "") != "" || installedSkillPath(req.GetString("path", "")) {
 			return nil, nil
