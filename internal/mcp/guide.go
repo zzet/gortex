@@ -147,6 +147,15 @@ For an inactive ref, use ` + "`view:{kind:\"git_ref\",value:\"refs/heads/release
 
 Checkout administration previews destructive effects by default. Before primary closure, family forget, or set-primary, inspect the preview and obtain explicit user confirmation before sending confirm.`
 
+// guideWorktreesSetup is the operational worktree pattern (model, setup,
+// verify, recover), served as part of the worktrees topic. The full page
+// lives at docs/worktrees.md.
+const guideWorktreesSetup = `
+
+### Setting up worktrees (operational pattern)
+
+A family is every checkout sharing one Git common dir; its primary corpus should be the trunk (default-branch) checkout. Every other linked worktree is an automatic checkout composed over the primary — never ` + "`track`" + ` one (` + "`gortex track --as-worktree`" + ` builds a dedicated duplicate corpus on explicit request). Recommended new-worktree script: ` + "`git worktree add -b \"$branch\" \"$dest\"`" + `, then ` + "`gortex repos reconcile \"$dest\" --index <trunk>`" + ` and ` + "`gortex repos explain-view \"$dest\" --index <trunk>`" + ` — expect ` + "`automatic/checkout_ready`" + `, the trunk corpus under ` + "`answers from`" + `, ` + "`route ... active ready=true`" + `, and ` + "`composed: true`" + `. ` + "`--index`" + ` must name a tracked checkout (the trunk), not the new worktree. Recovery: wrong primary → ` + "`gortex repos set-primary <trunk>`" + ` (preview, then ` + "`--confirm`" + `); duplicate dedicated graphs → ` + "`gortex untrack <worktree>`" + ` (demotes into the automatic lane when the family still serves the checkout); a session refused after a mode change → start a new session, sessions bind to a checkout at start. Full pattern: docs/worktrees.md.`
+
 // guideSection maps a topic keyword to its rendered section. Section bodies
 // that need a live catalog (analyze / search_ast) are rendered from the same
 // source functions that back kind:"help" / detector:"help", so the catalog
@@ -164,7 +173,7 @@ func guideSection(topic string) (string, bool) {
 	case "workflow", "session", "checklist", "session-start":
 		return guideWorkflow, true
 	case "views", "view", "worktrees", "branches":
-		return guideViews, true
+		return guideViews + guideWorktreesSetup, true
 	case "analyze", "analyzers", "kinds":
 		// Point at the single-source catalog rather than re-inlining it: the
 		// full per-kind reference lives in `analyze kind:"help"` and the
