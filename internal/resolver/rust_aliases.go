@@ -38,6 +38,10 @@ type rustUseBinding struct {
 }
 
 func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
+	return newRustTypeAliasIndexWithPath(g, rustUsePathFromEdge)
+}
+
+func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) string) *rustTypeAliasIndex {
 	if g == nil {
 		return nil
 	}
@@ -49,7 +53,7 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 		if edge == nil || !strings.HasSuffix(edge.From, ".rs") {
 			continue
 		}
-		raw := rustUsePathFromEdge(edge)
+		raw := usePath(edge)
 		if raw == "" {
 			continue
 		}

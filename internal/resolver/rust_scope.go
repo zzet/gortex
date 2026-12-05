@@ -76,7 +76,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Module-path `use crate::…`/`self::…`/`super::…` → module-file binding.
 	// Independent of the call-edge resolution below, so it runs even when the
 	// graph has no unresolved Rust call edges.
-	bound := resolveRustModuleImports(g)
+	bound := resolveRustModuleImports(g) + resolveRustAssertedFields(g, cands)
 
 	var snap *frameworkNodeSnapshot
 	if cands != nil {
