@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 
@@ -53,7 +54,9 @@ func TestOutlineWarmRankingRejectsSupersededGraph(t *testing.T) {
 	ready := s.hotspotsReady
 	s.analysisMu.RUnlock()
 	require.False(t, ready)
-	require.Zero(t, s.warmOutlineHotspots(), "never warm an already stale snapshot")
+	elapsed, restored := s.warmOutlineHotspotsContext(context.Background(), true)
+	require.Zero(t, elapsed, "never warm an already stale snapshot")
+	require.False(t, restored)
 	require.EqualValues(t, 1, builds.Load())
 }
 
@@ -66,6 +69,7 @@ func TestOutlineRankingReusesRevisionProofWithoutCorpusCounts(t *testing.T) {
 	s.graph = counter
 	// The backend still supplies the same complete revision clock, so the
 	// retained rank needs neither NodeCount nor EdgeCount to establish liveness.
+	require.True(t, s.ensureAnalysis().Ready)
 	_ = s.outlineHotspots()
 	require.Zero(t, counter.counts.Load())
 }

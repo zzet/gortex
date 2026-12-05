@@ -24,6 +24,7 @@ func TestContractLinkedFillReacquiresMovedAncestryAndResumesPartialCache(t *test
 	}
 	linked["consts.go"] = "package fixture\nconst RoutePath = \"/linked\"\n"
 	w := newContractLinkedWorktree(t, f, linked, "consts.go")
+	w.publishCleanDirty(t, w.commit)
 	factory := NewContractLinkedInputCapture(f.options.Materializer)
 	actor := NewContractActor(contractLinkedCheckout, []string{"fixture"})
 	var cache *contractDeltaCache
@@ -57,7 +58,7 @@ func TestContractLinkedFillReacquiresMovedAncestryAndResumesPartialCache(t *test
 	require.False(t, cache.complete)
 	firstKey = lastKey
 	require.Equal(t, before, f.options.Materializer.Leases.Held(), "no consumed linked lease survives a segment")
-	view := w.view(t)
+	view := w.generationView(t, w.commit)
 	linked["consts.go"] = "package fixture\nconst RoutePath = \"/linked-moved\"\n"
 	writeFile(t, filepath.Join(w.root, "consts.go"), linked["consts.go"])
 	dirty := w.build(t, DirtyLayerGenerationKind, w.commit, view, "consts.go")

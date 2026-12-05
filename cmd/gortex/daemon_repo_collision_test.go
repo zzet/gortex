@@ -23,7 +23,7 @@ func TestConfiguredCollisionProbeAndDispatcherPrecedence(t *testing.T) {
 	mi.ExpectRepos(entries)
 	cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
 	require.NoError(t, err)
-	cm.Global().Repos = entries // reproduce a legacy conflicting configuration
+	cm.Global().ReplaceRepos(entries) // reproduce a legacy conflicting configuration
 	c := &realController{multiIndexer: mi, configManager: cm}
 	probe, err := c.Probe(t.Context())
 	require.NoError(t, err)

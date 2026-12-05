@@ -2,12 +2,18 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func openPrefixDiagnosticsFixture(t *testing.T) *Store {
@@ -45,7 +51,9 @@ func legacyPrefixDiagnostics(t *testing.T, store *Store, sampleLimit int) graph.
 			t.Fatalf("legacy samples: %v", err)
 		}
 		defer rows.Close()
-		return count, collectStringColumn(rows, sampleLimit)
+		samples, err := collectStringColumn(rows, sampleLimit)
+		require.NoError(t, err)
+		return count, samples
 	}
 	d.OwnedCodeNodes, _ = countAndSample(ownedCodeNodePredicate, false)
 	d.UnownedCodeNodes, d.UnownedSamples = countAndSample(unownedCodeNodePredicate, true)
@@ -139,5 +147,95 @@ func TestPrefixDiagnosticsOnePassClosedStoreStaysQuiet(t *testing.T) {
 	}
 	if got := store.PrefixDiagnostics(5); !reflect.DeepEqual(got, graph.PrefixDiagnostics{}) {
 		t.Fatalf("closed-store diagnostics = %#v, want zero value", got)
+	}
+}
+
+type auditQueryProbe struct {
+	fixtureSQLiteConnector
+	onQuery func(context.Context, string, driver.Conn) func()
+}
+
+func (p auditQueryProbe) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := p.fixtureSQLiteConnector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return auditQueryConn{Conn: conn, probe: p}, nil
+}
+
+type auditQueryConn struct {
+	driver.Conn
+	probe auditQueryProbe
+}
+
+func (c auditQueryConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	defer c.probe.onQuery(ctx, query, c.Conn)()
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+func TestPrefixDiagnosticsYieldsExecutingCensusToWALReclaim(t *testing.T) {
+	for _, action := range []string{"count/advance", "count/quiesce", "sample/advance"} {
+		t.Run(action, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.sqlite")
+			writer, err := sql.Open("sqlite", path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, writer.Close()) })
+			gate := newSQLiteReadGate()
+			fixtureDriver := &sqlite.Driver{}
+			var sqliteInterrupted func() bool
+			var driverCanceled bool
+			var sampling bool
+			interrupt := true
+			require.NoError(t, fixtureDriver.RegisterScalarFunction("audit_path", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+				if args[0] != "b" {
+					return "a.go", nil
+				}
+				if interrupt && sampling == strings.HasPrefix(action, "sample/") {
+					interrupt = false
+					if _, err := writer.Exec(`INSERT INTO fixture VALUES ('c')`); err != nil {
+						return nil, err
+					}
+					if strings.HasSuffix(action, "/advance") {
+						gate.advance()
+					} else {
+						_, _, _ = gate.quiesce(t.Context(), time.Now())
+					}
+					if sqliteInterrupted != nil {
+						deadline := time.Now().Add(time.Second)
+						for !sqliteInterrupted() && time.Now().Before(deadline) {
+							time.Sleep(time.Millisecond)
+						}
+						driverCanceled = sqliteInterrupted()
+					}
+				}
+				return "", nil
+			}))
+			connector := auditQueryProbe{fixtureSQLiteConnector{driver: fixtureDriver, path: path}, func(ctx context.Context, query string, conn driver.Conn) func() {
+				handle, tls, ok := driverConnHandles(conn)
+				require.True(t, ok)
+				sqliteInterrupted = func() bool { return ctx.Err() != nil && sqlite3.Xsqlite3_is_interrupted(tls, handle) != 0 }
+				sampling = query != prefixDiagnosticsCountQuery
+				return func() { sqliteInterrupted = nil }
+			}}
+			db := sql.OpenDB(gatedConnector{inner: connector, gate: gate})
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			_, err = writer.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE fixture(id TEXT); INSERT INTO fixture VALUES ('a'), ('b');
+CREATE VIEW nodes AS SELECT id, 0 AS view_gen, '' AS repo_prefix, 'function' AS kind, audit_path(id) AS file_path FROM fixture`)
+			require.NoError(t, err)
+			store := &Store{storeCore: &storeCore{db: db, readGate: gate}}
+			_, ok := graph.ReadPrefixDiagnostics(store, 3)
+			require.False(t, interrupt, "the census must enter SQLite")
+			require.True(t, driverCanceled, "reclaim must cancel the query while SQLite is evaluating a row")
+			require.False(t, ok, "an interrupted census cannot report a clean graph")
+			require.Zero(t, gate.activeCount())
+			var busy, frames, copied int
+			require.NoError(t, writer.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &copied))
+			require.Zero(t, busy)
+			require.Zero(t, frames)
+			require.Zero(t, copied)
+			audit, ok := graph.ReadPrefixDiagnostics(store, 0)
+			require.True(t, ok)
+			require.Equal(t, 2, audit.UnownedCodeNodes)
+		})
 	}
 }

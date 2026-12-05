@@ -93,14 +93,18 @@ func (cm *ConfigManager) RepoPathSnapshot() *RepoPathSnapshot {
 func (cm *ConfigManager) repoPathSnapshot(gc *GlobalConfig) *RepoPathSnapshot {
 	cm.lookupMu.Lock()
 	defer cm.lookupMu.Unlock()
-	globalConfigMu.Lock()
-	revision := gc.repoRevision
-	if cm.lookupGlobal == gc && cm.lookupRevision == revision && cm.pathSnapshot != nil {
-		globalConfigMu.Unlock()
-		return cm.pathSnapshot
+	var (
+		revision uint64
+		entries  []RepoEntry
+	)
+	if gc != nil {
+		v := gc.repoView()
+		revision = v.revision
+		if cm.lookupGlobal == gc && cm.lookupRevision == revision && cm.pathSnapshot != nil {
+			return cm.pathSnapshot
+		}
+		entries = v.allEntries()
 	}
-	entries := gc.repoEntriesLocked()
-	globalConfigMu.Unlock()
 	cm.pathSnapshot = gc.repoPathSnapshot(entries, pathkey.CanonicalPath)
 	cm.lookupGlobal, cm.lookupRevision = gc, revision
 	return cm.pathSnapshot
@@ -272,11 +276,18 @@ func (cm *ConfigManager) readWorkspaceConfig(repoPrefix, repoPath string) (*Conf
 	// know — most often a mistyped key such as `index.ignore` (the real
 	// ones are top-level exclude / legacy index.exclude). Surface them so
 	// a one-word typo does not silently change what gets indexed.
-	if unknown := unknownWorkspaceKeys(data); len(unknown) > 0 {
+	unknown, semanticBatch := workspaceConfigKeys(data)
+	if len(unknown) > 0 {
 		cm.logger.Warn("workspace config contains keys gortex does not recognize — they are ignored",
 			zap.String("repo", repoPrefix),
 			zap.String("path", configPath),
 			zap.Strings("keys", unknown))
+	}
+	if len(semanticBatch) > 0 && slugWarned.First(configPath+"\x00semantic_batch") {
+		cm.logger.Warn("workspace semantic batch settings do not configure the daemon",
+			zap.String("path", configPath),
+			zap.Strings("keys", semanticBatch),
+			zap.String("hint", "configure the daemon's .gortex.yaml or start it with --config"))
 	}
 
 	sanitizeRepoSlugs(cfg, configPath, cm.logger)
@@ -857,7 +868,7 @@ func (cm *ConfigManager) effectiveExclude(repoPrefix string, gc *GlobalConfig, w
 		if root != "" {
 			patterns = loadRepoGitignore(layer.dir)
 		} else {
-			patterns = cm.excludeCache.patterns(layer.dir, layer.stat)
+			patterns = cm.excludeCache.patterns(layer.file, layer.stat)
 		}
 		out = append(out, reanchorGitignore(patterns, layer.sub)...)
 	}
@@ -921,15 +932,16 @@ func (cm *ConfigManager) EffectiveGuardRules(repoPrefix string) []GuardRule {
 // ActiveRepos returns the repos for the active project, or the top-level
 // repos if no active project is set.
 func (cm *ConfigManager) ActiveRepos() []RepoEntry {
-	if cm.global.ActiveProject != "" {
-		repos, err := cm.global.ResolveRepos(cm.global.ActiveProject)
+	gc := cm.Global()
+	if project := gc.ActiveProjectName(); project != "" {
+		repos, err := gc.ResolveRepos(project)
 		if err == nil {
 			return repos
 		}
 		// If the active project is invalid, fall through to top-level repos.
 		cm.logger.Warn("active project not found, falling back to top-level repos",
-			zap.String("project", cm.global.ActiveProject),
+			zap.String("project", project),
 			zap.Error(err))
 	}
-	return cm.global.Repos
+	return gc.ReposSnapshot()
 }

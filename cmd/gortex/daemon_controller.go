@@ -910,7 +910,8 @@ func resolveSearchBackend(b search.Backend) searchBackendInfo {
 // stat. ready/enriched are already atomics, and the tracked-repo registry is
 // the config — which is the membership source of truth anyway, since a
 // status row for a repo the daemon holds no index for is itself synthesised
-// from it.
+// from it. The config is read from its published snapshot, so Probe never
+// waits on the config mutex a durable config write holds.
 //
 // The loaded-root snapshot takes only the registry's short read lock, not
 // the controller's mutation mutex. Store reads or c.mu would reintroduce
@@ -972,16 +973,13 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		}
 		resp.TrackedRepos = append(resp.TrackedRepos, repo)
 	}
-	for _, e := range gc.Repos {
-		add(e)
-	}
 	// Project-nested entries are tracked the same as top-level ones. Omitting
 	// them would report a tracked path as untracked, which downstream reads as
 	// "no repo owns this" — the precise misread this call exists to prevent.
-	for _, pc := range gc.Projects {
-		for _, e := range pc.Repos {
-			add(e)
-		}
+	// The published snapshot is read without the config lock, so repository
+	// cleanup editing the lists concurrently neither races nor delays this.
+	for _, e := range gc.AllRepoEntries() {
+		add(e)
 	}
 	return resp, nil
 }
@@ -1619,7 +1617,7 @@ func (c *realController) trackedRepoLiveness() ([]config.RepoEntry, map[string]b
 	if gc == nil {
 		return nil, nil
 	}
-	entries := append([]config.RepoEntry(nil), gc.Repos...)
+	entries := gc.ReposSnapshot()
 	missing := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		missing[e.Path] = config.RepoPathMissing(e.Path)
@@ -1814,6 +1812,14 @@ func storageStatusFor(g graph.Store) *daemon.StorageStatus {
 		WALPendingFrames:          pending,
 		CloseCheckpointEstimateMS: estimate.Milliseconds(),
 		WALReclaim:                walReclaimStatus(reporter.WALReclaimStats()),
+	}
+	if reporter, ok := g.(interface {
+		SymbolSearchErrors() store_sqlite.SymbolSearchErrorCounts
+	}); ok {
+		counts := reporter.SymbolSearchErrors()
+		out.SymbolSearchErrors = &daemon.SymbolSearchErrorStatus{
+			Busy: counts.Busy, Fatal: counts.Fatal, Cancelled: counts.Cancelled,
+		}
 	}
 	if reporter, ok := g.(interface{ DenseIndexesMissing() []string }); ok {
 		out.DenseIndexesMissing = reporter.DenseIndexesMissing()

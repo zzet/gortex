@@ -115,17 +115,25 @@ func newViewStack(t *testing.T) *viewStack {
 // bare path gets no shortcut past it.
 func newViewStackWithRepos(t *testing.T, includeOther bool) *viewStack {
 	t.Helper()
-	return buildViewStack(t, includeOther, false)
+	return buildViewStack(t, includeOther, false, false)
 }
 
 // newViewStackWithSibling adds a "sibling" repo in the worktree family's own
 // workspace, so a worktree session has a second repository it may read.
 func newViewStackWithSibling(t *testing.T) *viewStack {
 	t.Helper()
-	return buildViewStack(t, true, true)
+	return buildViewStack(t, true, true, false)
 }
 
-func buildViewStack(t *testing.T, includeOther, includeSibling bool) *viewStack {
+// newViewStackWithNestedWorktree places the automatic worktree inside the
+// "other" repository's root, the layout of a .worktrees folder under a
+// separately tracked checkout of a different workspace.
+func newViewStackWithNestedWorktree(t *testing.T) *viewStack {
+	t.Helper()
+	return buildViewStack(t, true, false, true)
+}
+
+func buildViewStack(t *testing.T, includeOther, includeSibling, nestInOther bool) *viewStack {
 	t.Helper()
 	base := t.TempDir()
 	repoRoot := writeViewRepo(t, filepath.Join(base, "repo"), "main-ws", map[string]string{
@@ -148,8 +156,19 @@ func buildViewStack(t *testing.T, includeOther, includeSibling bool) *viewStack 
 		repos = append(repos, config.RepoEntry{Path: siblingRoot, Name: "sibling"})
 	}
 	worktreeRoot := filepath.Join(base, "wt")
+	if nestInOther {
+		worktreeRoot = filepath.Join(otherRoot, ".worktrees", "wt")
+	}
 	if err := os.MkdirAll(worktreeRoot, 0o755); err != nil {
 		t.Fatalf("mkdir worktree: %v", err)
+	}
+	if nestInOther {
+		// A linked worktree carries a .git file, which is what tells a folder
+		// inside the enclosing repository apart from that repository's own files.
+		gitFile := "gitdir: " + filepath.Join(repoRoot, ".git", "worktrees", "wt") + "\n"
+		if err := os.WriteFile(filepath.Join(worktreeRoot, ".git"), []byte(gitFile), 0o644); err != nil {
+			t.Fatalf("write worktree .git file: %v", err)
+		}
 	}
 
 	dbPath := filepath.Join(base, "store.sqlite")
@@ -200,18 +219,38 @@ func buildViewStack(t *testing.T, includeOther, includeSibling bool) *viewStack 
 	})
 	srv.SetMaterializer(&graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: stack.leases})
 	stack.srv = srv
-	// A request whose cwd is not already a registered checkout shells out to
-	// git on a background observation goroutine with a five-second budget of
-	// its own. Registered last so LIFO cleanup drains it FIRST: the store below
-	// closes next and t.TempDir unlinks the tree it is reading last, and doing
-	// either under a live observation is the teardown order that turns a
-	// background git read into a cleanup failure.
+	// Cancel MCP workers and checkout observers before joining either group.
+	// LIFO cleanup joins both before closing SQLite and removing the temp tree.
 	t.Cleanup(func() {
-		if srv.lifecycle != nil {
-			_ = srv.lifecycle.Close()
-		}
+		srv.BeginBackgroundClose()
+		srv.lifecycle.Cancel()
+		srv.DrainBackground()
+		_ = srv.lifecycle.Close()
 	})
 	return stack
+}
+
+func TestViewStackCleanupJoinsBackgroundWork(t *testing.T) {
+	joined := make(chan struct{})
+	t.Run("view stack", func(child *testing.T) {
+		stack := newViewStack(child)
+		// Also clean up on failure if the fixture forgets to drain the owner.
+		t.Cleanup(stack.srv.DrainBackground)
+		ctx, done, admitted := stack.srv.admitBackground()
+		if !admitted {
+			child.Fatal("background work refused by live fixture")
+		}
+		go func() {
+			defer done()
+			<-ctx.Done()
+			close(joined)
+		}()
+	})
+	select {
+	case <-joined:
+	default:
+		t.Fatal("fixture teardown returned with background work still running")
+	}
 }
 
 // writeViewCommitGeneration renames edit.go's symbol and adds a file that

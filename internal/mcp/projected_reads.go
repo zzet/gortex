@@ -273,7 +273,7 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 	}
 	if before.info == nil {
 		if expected != nil && expected.tombstone && liveProjectionForAcknowledgement(expected) {
-			if sameVersion == nil && s.retireCaughtUpProjection(requestCtx, root, idx, expected) {
+			if sameVersion == nil && s.retireCaughtUpProjection(buildCtx, requestCtx, root, idx, expected) {
 				return nil, nil // the graph has published this deletion
 			}
 			return expected, nil
@@ -289,6 +289,7 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 		if err != nil || latest.info != nil || pathkey.MutationKey(abs) != key {
 			return nil, errors.Join(err, errProjectionExternalWrite)
 		}
+		entry.readDelete = rememberCanonicalReadDelete(requestCtx, root, idx, tracked, entry, expected)
 		if err := pendingFileProjections.publishReadExpected(entry, observed); err != nil {
 			return nil, err
 		}
@@ -358,7 +359,7 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 				return nil, err
 			}
 			if !expected.suspect.Load() {
-				if sameVersion == nil && s.retireCaughtUpProjection(requestCtx, root, idx, expected) {
+				if sameVersion == nil && s.retireCaughtUpProjection(buildCtx, requestCtx, root, idx, expected) {
 					// The graph holds exactly these bytes now: answer as for a
 					// file without a projection whose bytes match the index.
 					if summary != nil && tracked {

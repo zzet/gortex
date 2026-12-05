@@ -124,6 +124,10 @@ const (
 	// mutex. Distinct from ErrInternal so a caller can retry or degrade
 	// instead of treating a busy daemon as a broken one.
 	ErrTimeout = "timeout"
+	// ErrTrackConfigPersistence means the live track could not be saved to disk.
+	ErrTrackConfigPersistence = "track_config_persistence"
+	// ErrTrackStoreSpace means the database volume was exhausted before indexing.
+	ErrTrackStoreSpace = "track_store_space"
 )
 
 // ControlRequest is the envelope for every message sent in ModeControl.
@@ -176,8 +180,10 @@ const (
 	// Callers that budget in hundreds of milliseconds — the agent hooks —
 	// therefore timed out against a perfectly healthy daemon and rendered
 	// their "daemon unreachable" fallback. Probe touches no store, no
-	// MemStats, no filesystem, and no mutex: it reads atomics and the config
-	// registry, so an in-flight reindex cannot delay it.
+	// MemStats, no filesystem, no controller mutex and no config mutex: it
+	// reads atomics, the config's published repository snapshot and the
+	// indexer registry under its short read lock, so neither an in-flight
+	// reindex nor a durable config write can delay it.
 	ControlShutdown      = "shutdown"
 	ControlProbe         = "probe"
 	ControlSearchSymbols = "search_symbols"
@@ -584,6 +590,16 @@ type StorageStatus struct {
 	// whether NodeCount/EdgeCount read them, and — on an exact status only —
 	// the drift check against a recount.
 	RowCounters *RowCounterStatus `json:"row_counters,omitempty"`
+
+	// SymbolSearchErrors reports cumulative failures for the shared search store.
+	SymbolSearchErrors *SymbolSearchErrorStatus `json:"symbol_search_errors,omitempty"`
+}
+
+// SymbolSearchErrorStatus separates request cancellation from storage faults.
+type SymbolSearchErrorStatus struct {
+	Busy      uint64 `json:"busy"`
+	Fatal     uint64 `json:"fatal"`
+	Cancelled uint64 `json:"cancelled"`
 }
 
 // RowCounterStatus reports the per-generation row counters. Checked is set

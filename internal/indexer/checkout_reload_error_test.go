@@ -22,7 +22,7 @@ func TestCheckoutLifecycleReloadContinuesAfterCatalogReadError(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, result.CatalogErr)
 			}
-			f.cm.Global().Repos = nil
+			f.cm.Global().ReplaceRepos(nil)
 			require.NoError(t, f.cm.Global().Save())
 			// Keep the real catalog and fail just the selected read boundary.
 			db, err := sql.Open("sqlite", f.dbPath)

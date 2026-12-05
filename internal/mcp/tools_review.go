@@ -502,7 +502,7 @@ func (s *Server) rawFileDiff(ctx context.Context, repoRoot, scope, baseRef, file
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	out, err := gitcmd.Run(ctx, repoRoot, args...)
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	if err != nil {
 		// An empty diff for a path is not an error (e.g. mode-only change).
 		if len(out) == 0 {
@@ -617,7 +617,8 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 	payload := reviewPayload(report)
 
 	if s.isGCX(ctx, req) {
-		return s.gcxResponseWithBudget(req)(encodeReview(payload))
+		budget, _ := gcxPayloadBudget(req)
+		return s.gcxResponseWithBudget(req)(encodeReview(payload, budget))
 	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(payload)
@@ -999,16 +1000,7 @@ func reviewPayload(report *review.ReviewReport) map[string]any {
 			}
 			commentRows = append(commentRows, row)
 		}
-		for _, fr := range report.FileRisk {
-			fileRisk = append(fileRisk, map[string]any{
-				"file":      fr.File,
-				"risk":      fr.Risk,
-				"findings":  fr.Findings,
-				"affected":  fr.Affected,
-				"symbols":   fr.Symbols,
-				"uncovered": fr.Uncovered,
-			})
-		}
+		fileRisk = reviewFileRiskPayload(report.FileRisk)
 	}
 
 	payload := map[string]any{
@@ -1267,7 +1259,8 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	payload := reviewPackPayload(env)
 
 	if s.isGCX(ctx, req) {
-		return s.gcxResponseWithBudget(req)(encodeReviewPack(payload))
+		budget, _ := gcxPayloadBudget(req)
+		return s.gcxResponseWithBudget(req)(encodeReviewPack(payload, budget))
 	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(payload)
@@ -1539,6 +1532,30 @@ func cleanPathMCP(p string) string {
 	return filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
 }
 
+// reviewFileRiskPayload keeps legacy and compact review rows in sync. The
+// existing counters stay present even when zero.
+func reviewFileRiskPayload(risks []review.FileRisk) []map[string]any {
+	rows := make([]map[string]any, 0, len(risks))
+	for _, fr := range risks {
+		row := map[string]any{
+			"file":      fr.File,
+			"risk":      fr.Risk,
+			"findings":  fr.Findings,
+			"affected":  fr.Affected,
+			"symbols":   fr.Symbols,
+			"uncovered": fr.Uncovered,
+		}
+		if fr.RiskDriver != nil {
+			row["risk_driver"] = fr.RiskDriver
+		}
+		if len(fr.UncoveredByKind) != 0 {
+			row["uncovered_by_kind"] = fr.UncoveredByKind
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 // reviewPackPayload projects the envelope onto the wire map shape. The map form
 // keeps the GCX / TOON encoders and the byte/token budget machinery on the same
 // path as the rest of the review surface.
@@ -1552,17 +1569,7 @@ func reviewPackPayload(env reviewEnvelope) map[string]any {
 			"risk":  c.Risk,
 		})
 	}
-	fileRisk := make([]map[string]any, 0, len(env.FileRisk))
-	for _, fr := range env.FileRisk {
-		fileRisk = append(fileRisk, map[string]any{
-			"file":      fr.File,
-			"risk":      fr.Risk,
-			"findings":  fr.Findings,
-			"affected":  fr.Affected,
-			"symbols":   fr.Symbols,
-			"uncovered": fr.Uncovered,
-		})
-	}
+	fileRisk := reviewFileRiskPayload(env.FileRisk)
 	findings := make([]map[string]any, 0, len(env.Findings))
 	for _, f := range env.Findings {
 		findings = append(findings, map[string]any{

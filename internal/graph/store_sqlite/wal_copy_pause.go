@@ -238,13 +238,24 @@ func (p *walCopyPacer) resumeForRequest() {
 	log.Printf("store_sqlite: wal reclaim copy resumed despite the lane at a reclaim request wal_bytes=%d", walFileSize(p.walPath))
 }
 
+// Avoid wal-index reads on the per-page path until the physical file reaches
+// the mark. An unshrunk tail alone does not justify resuming inside an edit.
+func (p *walCopyPacer) pauseMarkBytes() int64 {
+	size := walFileSize(p.walPath)
+	if size < p.hardCapBytes {
+		return 0
+	}
+	p.store.noteObservedWALBytes(size)
+	return p.store.walReclaimPolicyBytesFor(size)
+}
+
 // beforeWrite runs before each page write of the pass. The lane is checked
 // once per page, so an edit that begins between the check and the write lets
 // that one page through; every later page waits.
 func (p *walCopyPacer) beforeWrite(n int64) {
 	st := p.store
 	busy := st.buildLaneBusy()
-	if busy && p.hardCapBytes > 0 && !p.overran && walFileSize(p.walPath) >= p.hardCapBytes {
+	if busy && !p.overran && p.hardCapBytes > 0 && p.pauseMarkBytes() >= p.hardCapBytes {
 		// Already over the mark: the pass does not pause at all.
 		p.overran = true
 	}
@@ -262,11 +273,13 @@ func (p *walCopyPacer) beforeWrite(n int64) {
 				log.Printf("store_sqlite: wal reclaim copy resumed despite the lane after pausing %s (pause cap)", walCopyPauseMax)
 				break
 			}
-			if p.hardCapBytes > 0 && polls%25 == 0 && walFileSize(p.walPath) >= p.hardCapBytes {
-				p.overran = true
-				st.walCopy.overruns.Add(1)
-				log.Printf("store_sqlite: wal reclaim copy resumed despite the lane at the pressure mark wal_bytes=%d mark=%d", walFileSize(p.walPath), p.hardCapBytes)
-				break
+			if p.hardCapBytes > 0 && polls%25 == 0 {
+				if size := p.pauseMarkBytes(); size >= p.hardCapBytes {
+					p.overran = true
+					st.walCopy.overruns.Add(1)
+					log.Printf("store_sqlite: wal reclaim copy resumed despite the lane at the pressure mark wal_bytes=%d mark=%d", size, p.hardCapBytes)
+					break
+				}
 			}
 			if st.walReclaimRequestPending(time.Now()) {
 				p.resumeForRequest()

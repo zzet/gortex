@@ -45,10 +45,10 @@ func HelloB() {}
 `)
 
 	// Add repos to config manager so ActiveRepos returns them.
-	cm.Global().Repos = []config.RepoEntry{
+	cm.Global().ReplaceRepos([]config.RepoEntry{
 		{Path: repoADir, Name: "repo-a"},
 		{Path: repoBDir, Name: "repo-b"},
-	}
+	})
 
 	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
 	_, err := mi.IndexAll()
@@ -107,9 +107,9 @@ func TestNewMultiWatcher_InaccessibleRepo(t *testing.T) {
 func Hello() {}
 `)
 
-	cm.Global().Repos = []config.RepoEntry{
+	cm.Global().ReplaceRepos([]config.RepoEntry{
 		{Path: repoDir, Name: "valid"},
-	}
+	})
 
 	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
 	_, err := mi.IndexAll()

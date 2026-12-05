@@ -28,7 +28,7 @@ func revisionColdGraph(t *testing.T, backend string, repos []config.RepoEntry) g
 		g = db
 	}
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = repos
+	cm.Global().ReplaceRepos(repos)
 	reg := newTestRegistry()
 	reg.Register(languages.NewTypeScriptExtractor())
 	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"iter"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -9,7 +10,13 @@ import (
 // siblingReadStore records every file path a batch file-node read asks for.
 type siblingReadStore struct {
 	graph.Store
-	requested map[string]int
+	requested      map[string]int
+	directoryReads [][]string
+}
+
+func (s *siblingReadStore) FileNodeIdentitiesSeq(prefixes []string) iter.Seq[graph.FileNodeIdentity] {
+	s.directoryReads = append(s.directoryReads, append([]string(nil), prefixes...))
+	return graph.FileNodeIdentitiesSeq(s.Store, prefixes)
 }
 
 func (s *siblingReadStore) GetFileNodesByPaths(paths []string) map[string][]*graph.Node {
@@ -55,6 +62,9 @@ func TestIncrementalAttributionReadsSiblingsOnlyWhenADataflowEdgeNeedsThem(t *te
 	g, _ := build(false)
 	store := &siblingReadStore{Store: g, requested: map[string]int{}}
 	New(store).ResolveFilesAndIncoming([]string{"pkg/a.go"})
+	if len(store.directoryReads) != 0 {
+		t.Fatalf("bare-call edit read directory identities during resolution or attribution: %v", store.directoryReads)
+	}
 	if store.requested["pkg/b.go"] != 0 {
 		t.Fatalf("a file without a dataflow edge read its sibling %d time(s)", store.requested["pkg/b.go"])
 	}
@@ -66,6 +76,9 @@ func TestIncrementalAttributionReadsSiblingsOnlyWhenADataflowEdgeNeedsThem(t *te
 	r := New(store)
 	r.SetIncrementalSkip([]*graph.Edge{flow})
 	r.ResolveFilesAndIncoming([]string{"pkg/a.go"})
+	if got := store.directoryReads; len(got) != 1 || len(got[0]) != 1 || got[0][0] != "repo" {
+		t.Fatalf("same-package lookup used directory scopes %v, want one read of repo", got)
+	}
 	if store.requested["pkg/b.go"] != 0 {
 		t.Fatalf("the sibling file was read %d time(s); the same-package callee is found by name", store.requested["pkg/b.go"])
 	}

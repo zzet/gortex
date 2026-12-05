@@ -122,10 +122,10 @@ func TestDetectLanguageContent_AmbiguousHeader(t *testing.T) {
 // on this to know its answer is provisional: for a contested extension the
 // name yields the default mapping, not a content-backed language.
 func TestExtensionNeedsContentProbe(t *testing.T) {
-	for _, p := range []string{"inc/list.h", "src/View.H", "vendor/table.inc", "a/b.m", "conf/beans.xml", "templates/product.json"} {
+	for _, p := range []string{"inc/list.h", "vendor/table.inc", "a/b.m", "conf/beans.xml", "templates/product.json"} {
 		assert.Truef(t, ExtensionNeedsContentProbe(p), "%s is decided by content", p)
 	}
-	for _, p := range []string{"main.go", "app.cpp", "lib.c", "index.ts", "Makefile"} {
+	for _, p := range []string{"main.go", "app.cpp", "lib.c", "src/View.H", "src/View.C", "index.ts", "Makefile"} {
 		assert.Falsef(t, ExtensionNeedsContentProbe(p), "%s is decided by its extension", p)
 	}
 }

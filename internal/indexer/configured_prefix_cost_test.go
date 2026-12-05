@@ -19,7 +19,7 @@ func TestConfiguredPrefixCheckDoesNotCopyAllRepos(t *testing.T) {
 	for i := range entries {
 		entries[i] = config.RepoEntry{Path: filepath.Join(root, fmt.Sprintf("repo-%04d", i))}
 	}
-	cm.Global().Repos = entries
+	cm.Global().ReplaceRepos(entries)
 	require.NoError(t, cm.Global().Save())
 	cm.RepoPathSnapshot()
 	entry := entries[0]

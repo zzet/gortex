@@ -186,6 +186,7 @@ func deferredLSPWorkKeyForEdge(e *graph.Edge) deferredLSPWorkKey {
 }
 
 type deferredLSPBatchResult struct {
+	dropped             []string
 	newlyResolved       int
 	resolved            int
 	attempted           int
@@ -481,6 +482,9 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		resolvedViaLSP := r.tryResolveViaLSP(&clone, de.target, &stats)
 		result.attemptsDur += time.Since(attemptStart)
 		if resolvedViaLSP {
+			if !graph.IsUnresolvedTarget(clone.To) && clone.Meta != nil {
+				delete(clone.Meta, "guard_reverted")
+			}
 			result.resolved++
 			clones = append(clones, clone)
 			origDeferred = append(origDeferred, de)
@@ -491,10 +495,11 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		}
 	}
 	if len(reindexBatch) > 0 {
-		if !r.applyReindexEdges(reindexBatch) {
-			result.resolved = 0
-			result.newlyResolved = 0
+		if !stats.applyReindexesWithWindow(r.graph, reindexBatch, r.passReindexMaxWait) {
+			result.dropped = stats.DroppedFiles
 			result.writeRefused = true
+			result.resolved, result.newlyResolved = 0, 0
+			r.notePassWriteRefused()
 			return result
 		}
 		for i, de := range origDeferred {
@@ -506,7 +511,8 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 			de.edge.Meta = clones[i].Meta
 		}
 		r.noteImportEdgeReindexes(reindexBatch)
-		if _, ok := reconcilePlaceholderSourcesApplied(r.graph, &r.placeholderSrcIdx, reindexBatch); !ok {
+		if _, ok := reconcilePlaceholderSourcesWithWindow(r.graph, &r.placeholderSrcIdx, reindexBatch, r.passReindexMaxWait); !ok {
+			r.placeholderSrcIdx.retainRepoints(repointsFromReindexes(reindexBatch, r.inMemoryRepoForEdge))
 			r.notePassWriteRefused()
 			result.writeRefused = true
 		}

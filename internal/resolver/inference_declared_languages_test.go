@@ -64,7 +64,7 @@ func hasOverrides(g *graph.Graph, from string) bool {
 // "implements" edge. Java, Kotlin, Swift and the others record it as a
 // reference, so for them the guess is still the only source and stays on.
 func TestInferImplementsOnlyWhereTheLanguageMatchesByShape(t *testing.T) {
-	for _, language := range []string{"csharp", "vbnet", "php", "rust"} {
+	for _, language := range []string{"csharp", "vbnet", "php", "rust", "razor"} {
 		g, typ, iface := declaredImplementsGraph(language)
 		r := New(g)
 		assert.Zero(t, r.InferImplements(), language)

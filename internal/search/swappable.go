@@ -1,7 +1,9 @@
 package search
 
 import (
+	"context"
 	"sync"
+	"time"
 
 	"github.com/zzet/gortex/internal/embedding"
 )
@@ -91,6 +93,23 @@ func (s *Swappable) SerializeVectorUpdate(fn func() error) error {
 	}
 	s.vectorUpdateMu.Lock()
 	defer s.vectorUpdateMu.Unlock()
+	return fn()
+}
+
+// SerializeVectorUpdateContext is the precommit form of SerializeVectorUpdate.
+// No worker can take the publication lane after the caller stops waiting.
+func (s *Swappable) SerializeVectorUpdateContext(ctx context.Context, fn func() error) error {
+	for !s.vectorUpdateMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	defer s.vectorUpdateMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return fn()
 }
 

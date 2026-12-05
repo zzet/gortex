@@ -1189,6 +1189,16 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		outcome = facadeOutcomeInvalidArgument
 		return invalid, nil
 	}
+	if spec.Facade == "edit" {
+		if field := missingFacadeEditField(spec.Operation, normalized, legacy.tool.InputSchema.Required); field != "" {
+			outcome = facadeOutcomeInvalidArgument
+			return NewStructuredErrorResult(StructuredError{
+				ErrorCode: ErrCodeInvalidArgument,
+				Message:   fmt.Sprintf("%s is required for edit.%s", field, spec.Operation),
+				Data:      map[string]any{"field": field},
+			}), nil
+		}
+	}
 	if !facadeLegacyManagesOwnOverlay(spec.Legacy) {
 		var viewErr error
 		ctx, _, viewErr = s.prepareOverlayRequest(ctx)
@@ -1482,7 +1492,7 @@ func (s *Server) rejectInertFacadeSelector(spec facadeOperationSpec, input map[s
 		// dispatcher declares id once for every kind behind it, so a field it
 		// declares says nothing about whether this kind reads it.
 		field := facadeTargetField(spec.Legacy, selector)
-		message := fmt.Sprintf("%s has no %s.%s to act on — it would be ignored, so the call is refused rather than answered as if it had not been sent",
+		message := fmt.Sprintf("%s does not accept %s.%s. The supplied selector would be ignored.",
 			subject, container, selector)
 		if spec.Legacy != "analyze" && s.legacyDeclaresField(spec.Legacy, field) {
 			data["entity_mismatch"] = field
@@ -1793,6 +1803,42 @@ func facadeUnknownFieldResult(
 // pins this to the facade definitions so the two cannot drift.
 func facadeTranslatesEditAliases(facade string) bool {
 	return facade == "edit"
+}
+
+// Check the lowered arguments so older spellings and valid empty strings
+// reach the same handlers. Report the field that capabilities publishes.
+func missingFacadeEditField(operation string, args map[string]any, required []string) string {
+	switch operation {
+	case "file", "symbol", "write":
+		for _, field := range required {
+			if _, ok := args[field].(string); ok {
+				continue
+			}
+			switch field {
+			case "path":
+				return "target.file"
+			case "id":
+				return "target.symbol"
+			case "old_string", "old_source":
+				return "match"
+			case "new_string", "new_source":
+				return "replacement"
+			case "content":
+				return "content"
+			}
+		}
+	case "batch":
+		id, _ := args["transaction_id"].(string)
+		if strings.TrimSpace(id) == "" {
+			if statusOnly, _ := args["status_only"].(bool); statusOnly {
+				return "options.transaction_id"
+			}
+			if args["edits"] == nil {
+				return "changes"
+			}
+		}
+	}
+	return ""
 }
 
 // isFacadeEnvelopeKey reports whether a top-level key belongs to the request

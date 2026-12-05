@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -114,5 +115,50 @@ func TestEditProbeCompleteCountAllowsOnlyExplicitProducerNullWithExactZero(t *te
 				t.Fatalf("complete=%v", got)
 			}
 		})
+	}
+}
+
+func TestEditProbeTOONDeleteSearchUsesProducerCensus(t *testing.T) {
+	golden, err := os.ReadFile("../../internal/mcp/testdata/search_golden/symbols_toon.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, native := range []bool{false, true} {
+		c := Corpus{File: "server/server.go", EditOutput: "toon", EditKind: "delete"}
+		step := editProbeStep{BeforeSymbol: c.File + "::Deleted", Deleted: true}
+		if native {
+			step.File, step.BeforeSymbol = "native.go", "native.go::Deleted"
+		}
+		for _, tc := range []struct {
+			name, format, operation, payload string
+			want                             bool
+		}{
+			{"complete", "toon", "search.symbols", string(golden), true},
+			{"zero_rows", "toon", "search.symbols", "results[0]:\ntotal: 0\ntruncated: false", true},
+			{"wrong_operation", "toon", "read.summary", string(golden), false},
+			{"wrong_total", "toon", "search.symbols", strings.Replace(string(golden), "total: 2", "total: 3", 1), false},
+			{"truncated", "toon", "search.symbols", strings.Replace(string(golden), "truncated: false", "truncated: true", 1), false},
+			{"missing_results", "toon", "search.symbols", "total: 0\ntruncated: false", false},
+			{"null_results", "toon", "search.symbols", "results: null\ntotal: 0\ntruncated: false", false},
+			{"wrong_query_class", "toon", "search.symbols", string(golden) + "\nquery_class: concept", false},
+			{"budget_clipped", "toon", "search.symbols", string(golden) + "\n_truncated_by_budget: true", false},
+			{"cursor", "toon", "search.symbols", string(golden) + "\nnext_cursor: another-page", false},
+			{"stale", "toon", "search.symbols", strings.Replace(string(golden), "server/server.go::Server.HandleRequest", step.BeforeSymbol, 1), false},
+			{"json_missing_query_class", "json", "search.symbols", `{"results":[],"total":0,"truncated":false}`, false},
+		} {
+			mode := "tool"
+			if native {
+				mode = "native"
+			}
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				body, err := decodeEditProbeOutput(outputWire(tc.payload, nil), tc.format, tc.operation)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := editProbeCorrect("search_visible", body, c, step, "Stable"); got != tc.want {
+					t.Fatalf("correct = %v, want %v", got, tc.want)
+				}
+			})
+		}
 	}
 }

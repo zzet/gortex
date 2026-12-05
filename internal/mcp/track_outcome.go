@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -31,10 +32,11 @@ func snapshotTrackOutcome(result indexer.RegisterResult, err error) repositoryTr
 // Closing done publishes the immutable final outcome and completion time.
 // Running jobs never expire. There is no timer or background cache producer.
 type repositoryTrackJob struct {
-	done      chan struct{}
-	outcome   repositoryTrackOutcome
-	completed time.Time
-	witness   indexer.TrackOutcomeWitness
+	done            chan struct{}
+	outcome         repositoryTrackOutcome
+	completed       time.Time
+	witness         indexer.TrackOutcomeWitness
+	outcomeReported atomic.Bool
 }
 
 type repositoryTrackKey struct {
@@ -57,8 +59,14 @@ func (s *Server) storedTrackOutcome(ctx context.Context, req mcp.CallToolRequest
 	select {
 	case <-job.done:
 		if time.Since(job.completed) < trackOutcomeRetention && s.multiIndexer.TrackOutcomeCurrent(job.witness) {
-			result, err := s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, true)
-			return result, err, true
+			// Deliver a detached storage failure once before allowing a fresh
+			// attempt. A synchronous result was already reported by the caller.
+			retryAfterReport := errors.Is(job.outcome.err, indexer.ErrTrackConfigPersistence) ||
+				errors.Is(job.outcome.err, indexer.ErrTrackStoreSpace)
+			if !retryAfterReport || job.outcomeReported.CompareAndSwap(false, true) {
+				result, err := s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, true)
+				return result, err, true
+			}
 		}
 		s.trackInFlight.CompareAndDelete(key, job)
 		return nil, nil, false
@@ -91,6 +99,17 @@ func (s *Server) trackRepositoryAccepted(ctx context.Context, req mcp.CallToolRe
 
 func (s *Server) trackRepositoryOutcome(ctx context.Context, req mcp.CallToolRequest, path string, entry config.RepoEntry, out repositoryTrackOutcome, cached bool) (*mcp.CallToolResult, error) {
 	if out.err != nil {
+		if errors.Is(out.err, indexer.ErrTrackStoreSpace) {
+			payload := map[string]any{
+				"error_code": "track_store_space", "retryable": true, "path": path,
+				"message": "no space available on graph database volume; free disk space and retry",
+			}
+			result, err := s.respondJSONOrTOON(ctx, req, payload)
+			if result != nil {
+				result.IsError, result.StructuredContent = true, payload
+			}
+			return result, err
+		}
 		if errors.Is(out.err, indexer.ErrRepoIdentityPending) {
 			payload := map[string]any{
 				"error_code": string(ErrCodeRepoLoading), "retryable": true,

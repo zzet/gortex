@@ -83,7 +83,8 @@ var retrievalCitationColumns = map[string]bool{
 //     record inside their handler with a baseline they measure exactly; adding
 //     them here would double-count.
 //   - export_context is ABSENT: it delegates its whole retrieval to
-//     handleSmartContext, which books the observation.
+//     handleSmartContext, which books the observation under export_context
+//     via withSavingsTool.
 //   - The response.* re-cut tools (ctx_peek / ctx_slice / ctx_grep /
 //     ctx_stats) are ABSENT: they re-cut a page the originating tool already
 //     shipped, so the file was displaced once, not twice.

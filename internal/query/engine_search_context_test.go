@@ -124,3 +124,37 @@ func TestGatherBackendCandidatesDiscardsPartialOnContextError(t *testing.T) {
 		})
 	}
 }
+
+type substringHydrationFaultReader struct {
+	*graph.Graph
+	fault      error
+	legacyIDs  [][]string
+	checkedIDs [][]string
+}
+
+func (r *substringHydrationFaultReader) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	r.legacyIDs = append(r.legacyIDs, append([]string(nil), ids...))
+	return nil
+}
+
+func (r *substringHydrationFaultReader) GetNodesByIDsContext(_ context.Context, ids []string) (map[string]*graph.Node, error) {
+	r.checkedIDs = append(r.checkedIDs, append([]string(nil), ids...))
+	return nil, r.fault
+}
+
+func TestSearchSymbolsRankedContextLateSubstringHydrationFault(t *testing.T) {
+	fault := errors.New("injected ranked-search hydration failure")
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "repo/sample.go::SearchWorker", Name: "SearchWorker", Kind: graph.KindFunction})
+	reader := &substringHydrationFaultReader{Graph: g, fault: fault}
+	engine := NewEngine(reader)
+	engine.SetSearch(search.NewNull())
+	engine.SetRerank(nil)
+	candidates, err := engine.SearchSymbolsRankedContextErr(t.Context(), "SearchWorker", 5, QueryOptions{}, nil)
+	if !errors.Is(err, fault) || len(candidates) != 0 {
+		t.Fatalf("got candidates=%v error=%v, want the hydration failure", candidates, err)
+	}
+	if len(reader.legacyIDs) != 0 || len(reader.checkedIDs) != 1 || len(reader.checkedIDs[0]) != 1 || reader.checkedIDs[0][0] != "repo/sample.go::SearchWorker" {
+		t.Fatalf("hydration calls legacy=%v checked=%v", reader.legacyIDs, reader.checkedIDs)
+	}
+}

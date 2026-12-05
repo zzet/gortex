@@ -15,11 +15,11 @@ func (cr *CrossRepoResolver) SetGoModules(modules map[string]string) {
 	cr.goModulePaths = indexGoModulePaths(modules)
 }
 
-func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *CrossRepoStats) {
+func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *CrossRepoStats) (demotedGoFile string) {
 	sep := strings.LastIndex(spec, "::")
 	if sep < 0 || !strings.HasSuffix(e.FilePath, ".go") {
 		stats.Unresolved++
-		return
+		return ""
 	}
 	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), cr.callerRepoPrefix(e), cr.callerWorkspaceID(e))
 	if match == nil {
@@ -27,13 +27,21 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 			e.To = graph.StubID(cr.callerRepoPrefix(e), graph.StubKindStdlib, spec[:sep], spec[sep+2:])
 		} else {
 			e.To = "dep::" + spec
-			cr.noteDemotedGoModuleCall(e)
+			if e.Meta != nil && e.Meta["go_import"] != nil && e.FilePath != "" {
+				demotedGoFile = e.FilePath
+			}
+		}
+		if e.Meta != nil {
+			e.Meta = maps.Clone(e.Meta)
 		}
 		graph.RestoreRestubProvenance(e)
 		delete(e.Meta, "go_import")
 		delete(e.Meta, "npm_import")
 		stats.Unresolved++
-		return
+		return demotedGoFile
+	}
+	if e.Meta != nil {
+		e.Meta = maps.Clone(e.Meta)
 	}
 	bindGoModuleEdge(e, match, cr.callerRepoPrefix(e), cr.goModules[cr.callerRepoPrefix(e)], cr.goModuleReplacements)
 	stats.Resolved++
@@ -41,6 +49,7 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 		stats.CrossRepoEdges++
 		stats.ByRepo[match.RepoPrefix]++
 	}
+	return ""
 }
 
 // GoModuleDepRetry remembers the last completed legacy-terminal sweep for a
@@ -76,7 +85,7 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 	seedBindings := !state.complete
 	if seedBindings && len(cr.goModules) == 0 {
 		seedBindings = false
-		for _, repo := range cr.graph.RepoPrefixes() {
+		for _, repo := range cr.knownRepoPrefixes() {
 			if len(graph.ReadRepoFilePaths(cr.graph, repo, "", []string{"go"}, nil)) > 0 {
 				seedBindings = true // persisted bindings survive removal of every go.mod
 				break
@@ -124,8 +133,11 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 	repos := make(map[string]goModuleRepoFacts)
 	flush := func() {
 		if len(batch) > 0 {
-			if !cr.applyGoModuleReindexes(batch) {
+			if !cr.applyGoModuleReindexes(batch, stats) {
 				cr.logger.Warn("Go module terminal batch dropped; queued for a later module pass")
+				if cr.passReindexMaxWait > 0 && stats != nil {
+					stats.WriteRefused = true
+				}
 				if state.pending == nil {
 					state.pending = make(map[graph.EdgeIdentity]*graph.Edge)
 				}
@@ -308,11 +320,11 @@ func (cr *CrossRepoResolver) goModuleIncomingEdgesBounded(nodesByFile map[string
 }
 
 // applyGoModuleReindexes never publishes derived work for a dropped batch.
-func (cr *CrossRepoResolver) applyGoModuleReindexes(batch []graph.EdgeReindex) bool {
+func (cr *CrossRepoResolver) applyGoModuleReindexes(batch []graph.EdgeReindex, stats *CrossRepoStats) bool {
 	if len(batch) == 0 {
 		return true
 	}
-	if !reindexEdgesApplied(cr.graph, batch) {
+	if !cr.applyReindexEdges(batch) {
 		return false
 	}
 	cr.removeRetargetedGoModuleParallels(batch)
@@ -331,7 +343,12 @@ func (cr *CrossRepoResolver) applyGoModuleReindexes(batch []graph.EdgeReindex) b
 			})
 		}
 	}
-	reconcilePlaceholderSources(cr.graph, nil, sourceReindexes)
+	if _, ok := reconcilePlaceholderSourcesWithWindow(cr.graph, nil, sourceReindexes, cr.passReindexMaxWait); !ok {
+		cr.placeholderSrcIdx.retainRepoints(repointsFromReindexes(sourceReindexes, cr.inMemoryRepoForEdge))
+		if stats != nil {
+			stats.WriteRefused = true
+		}
+	}
 	for _, row := range batch {
 		cr.noteRetargetedCall(row.Edge)
 		cr.noteDemotedGoModuleCall(row.Edge)
@@ -451,8 +468,11 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 		batch = append(batch, graph.EdgeReindex{Edge: &copy, OldTo: e.To, RefreshIdentity: true, OldFilePath: e.FilePath, OldLine: e.Line})
 	}
 	batch = cr.filterLiveReindex(batch)
-	if !cr.applyGoModuleReindexes(batch) {
+	if !cr.applyGoModuleReindexes(batch, stats) {
 		cr.logger.Warn("Go module rebind batch dropped; queued for a later module pass")
+		if cr.passReindexMaxWait > 0 && stats != nil {
+			stats.WriteRefused = true
+		}
 		if cr.goModuleRetry == nil {
 			cr.goModuleRetry = &GoModuleDepRetry{}
 		}
@@ -544,7 +564,7 @@ func (cr *CrossRepoResolver) recheckGoModuleBindings(ctx context.Context, previo
 	}
 	var repos []string
 	if previous == nil {
-		repos = cr.graph.RepoPrefixes()
+		repos = cr.knownRepoPrefixes()
 	}
 	for repo, module := range previous {
 		for path := range changed {
@@ -644,12 +664,19 @@ func (cr *CrossRepoResolver) noteDemotedGoModuleCall(e *graph.Edge) {
 	if !strings.HasPrefix(e.To, "dep::") || e.Meta["go_import"] == nil || e.FilePath == "" {
 		return
 	}
+	cr.noteDemotedGoModuleFile(e.FilePath)
+}
+
+func (cr *CrossRepoResolver) noteDemotedGoModuleFile(file string) {
+	if file == "" {
+		return
+	}
 	cr.goModuleDemotedMu.Lock()
 	defer cr.goModuleDemotedMu.Unlock()
 	if cr.goModuleDemotedFiles == nil {
 		cr.goModuleDemotedFiles = make(map[string]struct{})
 	}
-	cr.goModuleDemotedFiles[e.FilePath] = struct{}{}
+	cr.goModuleDemotedFiles[file] = struct{}{}
 }
 
 // TakeDemotedGoModuleCallFiles drains caller files after the resolve lock is

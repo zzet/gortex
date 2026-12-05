@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // A racily clean index is one whose entries git cannot trust by their stat
@@ -235,7 +237,7 @@ func (s *DirtySampler) RefreshRacyIndex(ctx context.Context) (before, after Racy
 	if run == nil {
 		run = s.run
 	}
-	out, runErr := run(ctx, s.root, "update-index", "-q", "--refresh")
+	out, runErr := run(gitcmd.WithClass(ctx, gitcmd.Background), s.root, "update-index", "-q", "--refresh")
 	after = s.RacyIndex()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return before, after, true, fmt.Errorf("gitstate: refresh index in %s: %w", s.root, ctxErr)

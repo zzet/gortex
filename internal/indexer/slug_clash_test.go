@@ -114,6 +114,8 @@ func pinRepoYAMLSlugs(gc *config.GlobalConfig) {
 			gc.Repos[i].CrossWorkspaceDeps = cfg.CrossWorkspaceDeps
 		}
 	}
+	// Publish the in-place edits to the config's lock-free readers.
+	gc.ReplaceRepos(gc.Repos)
 }
 
 // TestSharedRepoLocalNameIsGrandfathered: repos that already share a repo-local

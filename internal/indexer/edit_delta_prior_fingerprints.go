@@ -36,34 +36,59 @@ type priorFingerprints struct {
 	derived derivedFingerprints
 }
 
+type editDeltaPriorFingerprintEntry struct {
+	fp   priorFingerprints
+	meta editDeltaKeyMeta
+}
+
 var editDeltaPriorFingerprints struct {
 	sync.Mutex
-	entries map[string]priorFingerprints
+	entries map[string]editDeltaPriorFingerprintEntry
 	order   []string
 }
 
 const editDeltaPriorFingerprintEntries = 512
 
 func cachedPriorFingerprints(key string) (priorFingerprints, bool) {
+	if editDeltaBudget.Limit() <= 0 {
+		return priorFingerprints{}, false
+	}
 	editDeltaPriorFingerprints.Lock()
 	defer editDeltaPriorFingerprints.Unlock()
-	fp, ok := editDeltaPriorFingerprints.entries[key]
-	return fp, ok
+	entry, ok := editDeltaPriorFingerprints.entries[key]
+	if !ok {
+		return priorFingerprints{}, false
+	}
+	return entry.fp, true
 }
 
 func storePriorFingerprints(key string, fp priorFingerprints) {
+	storePriorFingerprintsWithStack(key, "", fp)
+}
+
+func storePriorFingerprintsWithStack(cacheKey, stackKey string, fp priorFingerprints) {
+	if editDeltaBudget.Limit() <= 0 {
+		return
+	}
+	meta := parseEditDeltaKeyMeta(stackKey)
 	editDeltaPriorFingerprints.Lock()
 	defer editDeltaPriorFingerprints.Unlock()
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaInvalidated(meta) {
+		return
+	}
 	if editDeltaPriorFingerprints.entries == nil {
-		editDeltaPriorFingerprints.entries = make(map[string]priorFingerprints)
+		editDeltaPriorFingerprints.entries = make(map[string]editDeltaPriorFingerprintEntry)
 	}
-	if _, ok := editDeltaPriorFingerprints.entries[key]; !ok {
-		editDeltaPriorFingerprints.order = append(editDeltaPriorFingerprints.order, key)
+	if _, ok := editDeltaPriorFingerprints.entries[cacheKey]; !ok {
+		editDeltaPriorFingerprints.order = append(editDeltaPriorFingerprints.order, cacheKey)
 	}
-	editDeltaPriorFingerprints.entries[key] = fp
+	editDeltaPriorFingerprints.entries[cacheKey] = editDeltaPriorFingerprintEntry{fp: fp, meta: meta}
 	for len(editDeltaPriorFingerprints.order) > editDeltaPriorFingerprintEntries {
-		delete(editDeltaPriorFingerprints.entries, editDeltaPriorFingerprints.order[0])
-		editDeltaPriorFingerprints.order = editDeltaPriorFingerprints.order[1:]
+		oldest := editDeltaPriorFingerprints.order[0]
+		delete(editDeltaPriorFingerprints.entries, oldest)
+		copy(editDeltaPriorFingerprints.order, editDeltaPriorFingerprints.order[1:])
+		editDeltaPriorFingerprints.order[len(editDeltaPriorFingerprints.order)-1] = ""
+		editDeltaPriorFingerprints.order = editDeltaPriorFingerprints.order[:len(editDeltaPriorFingerprints.order)-1]
 	}
 }
 
@@ -96,11 +121,7 @@ func headPriorFingerprintsExcept(idx *Indexer, rootPath, sha, key string, unkept
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd, err := gitcmd.Command(ctx, rootPath, "cat-file", "blob", sha+":"+rel)
-		if err != nil {
-			return nil, false
-		}
-		out, err := cmd.Output()
+		out, err := gitcmd.Run(ctx, rootPath, "cat-file", "blob", sha+":"+rel)
 		return out, err == nil
 	}
 	return func(absPath string, priorNodes []*graph.Node) (fileDeltaFingerprints, derivedFingerprints, bool) {
@@ -116,7 +137,7 @@ func headPriorFingerprintsExcept(idx *Indexer, rootPath, sha, key string, unkept
 		keep := unkept == nil || !unkept(rel)
 		store := func(fp priorFingerprints) {
 			if keep {
-				storePriorFingerprints(cacheKey, fp)
+				storePriorFingerprintsWithStack(cacheKey, key, fp)
 			}
 		}
 		if fp, ok := cachedPriorFingerprints(cacheKey); ok && keep {

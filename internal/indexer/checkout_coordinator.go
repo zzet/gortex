@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -78,7 +79,11 @@ const (
 	// coordinator keeps for re-routing. Each retained generation costs the
 	// storage of one branch's difference from the base; four covers the
 	// branches an agent switches between in a session without turning the
-	// cache into an unbounded ledger of every branch ever visited.
+	// cache into an unbounded ledger of every branch ever visited. Unrouted
+	// retained commit and working-tree layers are further bounded across
+	// coordinators by idle TTL, global count/byte budgets, commit-eviction
+	// cascade into retainedDirty, and non-servable pruning
+	// (checkout_retained_budget.go).
 	defaultRetainedCommitLayers = 4
 
 	// maxStoredCommitLayerCandidates bounds the catalog's equal-identity lookup
@@ -301,6 +306,10 @@ type CheckoutCoordinatorConfig struct {
 	// Retain bounds the commit generations kept for re-routing; <= 0 takes
 	// defaultRetainedCommitLayers.
 	Retain int
+
+	// now replaces time.Now when non-nil (wired from CheckoutLifecycle.clock so
+	// coordinator retention timestamps track the lifecycle's live clock seam).
+	now func() time.Time
 
 	// cycleDone is a test seam: it runs at the end of every reconcile cycle
 	// with what that cycle did. nil in production.
@@ -639,14 +648,33 @@ type CheckoutCoordinator struct {
 	refreshReserved  int
 	refreshClosed    bool
 	// retained is the commit-layer reuse cache, most recently routed first.
+	// Unrouted entries are additionally bounded by idle TTL, global count/byte
+	// budgets, and non-servable pruning (checkout_retained_budget.go); evicting
+	// a commit cascades its unrouted working-tree children out of retainedDirty.
 	retained []retainedCommitLayer
 	// retainedDirty is the working-tree-layer reuse cache, most recently
 	// routed first. It is what makes undo/redo cost nothing: the layer the
 	// route leaves is kept instead of retired, and a working tree that comes
 	// back to a state this coordinator has already indexed — over the same
 	// commit layer, under the same configuration and cohort — is re-routed
-	// rather than re-indexed.
+	// rather than re-indexed. Unrouted entries are bounded by idle TTL, global
+	// count/byte budgets, commit-eviction cascade, and non-servable pruning.
 	retainedDirty []retainedDirtyLayer
+	// now is a test/lifecycle clock seam; nil reads time.Now.
+	now func() time.Time
+	// retainedMeta tracks retention recency, monotonic touch sequence, and
+	// commit-root linkage for entries held in c.retained and c.retainedDirty.
+	// Kept out of the slice structs so value-equality assertions on
+	// retainedCommitLayer / retainedDirtyLayer stay exact. Guarded by mu.
+	retainedMeta     map[int64]retainedLayerMeta
+	retainedTouchSeq uint64
+	// routedCommit is the commit generation the route last named (0 unknown or
+	// cleared), updated alongside routedDirty as a fast-path hint for retention
+	// eviction. routedHintSeq increments monotonically on every route-hint
+	// update so Phase 3 DB-route reconciliation never clobbers a concurrent
+	// route flip. Guarded by mu.
+	routedCommit  int64
+	routedHintSeq uint64
 	// backlog holds generations a retire refused. The janitor retries them.
 	backlog map[int64]struct{}
 	// publication is the run of cycles that published nothing
@@ -735,6 +763,9 @@ type CheckoutCoordinator struct {
 	// selectionDemand promotes a queued build independently of the debounce
 	// signal. mu guards initialization; the buffered channel coalesces demand.
 	selectionDemand chan struct{}
+	// Consumed by the next cycle's Git preflight. It is separate from the
+	// build lane's demand token, which its own scheduler consumes.
+	selectionGitDemand atomic.Bool
 
 	// demand wakes the loop for a cycle without a quiet window: a refresh
 	// ticket (an MCP edit's committed content, or a request that needs a
@@ -795,6 +826,7 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	// A selection is a use: a base advance left pending for this checkout's
 	// next use is applied now (checkout_propagation.go).
 	c.wantRebase("selection", true)
+	c.selectionGitDemand.Store(true)
 	select {
 	case c.selectionRequests() <- struct{}{}:
 	default:
@@ -924,6 +956,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		quiet:           cfg.Debounce,
 		poll:            cfg.PollInterval,
 		retain:          cfg.Retain,
+		now:             cfg.now,
 		config:          frozen,
 		configSections:  slices.Clone(cfg.ConfigSections),
 		configHash:      checkoutConfigHash(configFingerprint, cfg.ConfigSections),
@@ -1300,6 +1333,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	}
 	defer finishByteAttempt()
 	through := c.checkoutRefreshHighWater()
+	selection := c.selectionGitDemand.Swap(false)
+	if through != 0 || selection {
+		ctx = context.WithValue(ctx, cycleGitDemandKey{}, true)
+	}
 	// Taken after through: every ticket at or below it was admitted before
 	// this instant, which is what lets the cycle's steps share one sample.
 	cycleStarted := time.Now()
@@ -1804,8 +1841,9 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	}
 
 	c.noteDirtyFingerprint(sample.Fingerprint)
-	c.retainCommit(ctx, generationIdentityKey(c.commitIdentity(base, sample.HeadTree)), commit.GenerationID)
+	c.rememberRoutedCommit(commit.GenerationID)
 	c.rememberRoutedDirty(dirty.GenerationID)
+	c.retainCommit(ctx, generationIdentityKey(c.commitIdentity(base, sample.HeadTree)), commit.GenerationID)
 	out.CommitGenerationID = commit.GenerationID
 	out.DirtyGenerationID = dirty.GenerationID
 	return out, true
@@ -2174,7 +2212,7 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	// a HEAD the layer beneath knows nothing about, so the cycle stops and the
 	// next one rebuilds for the head the checkout is really at — the same
 	// guard, and the same counter, reconcileDirtySlot makes for itself.
-	sample, err := c.sampler.Sample(ctx)
+	sample, err := c.sampler.Sample(cycleGitSampleContext(ctx))
 	if err != nil {
 		c.abandonBuild(ctx, commitGeneration, !reused)
 		return true, fmt.Errorf("indexer: sample %s: %w", c.root, err)
@@ -2267,6 +2305,7 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	route.State = store_sqlite.RouteActive
 	route.CommitGenerationID = commitGeneration
 	route.DirtyGenerationID = dirtyGeneration
+	c.rememberRoutedCommit(commitGeneration)
 	c.rememberRoutedDirty(dirtyGeneration)
 
 	out.Recomposed = true
@@ -2461,7 +2500,7 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (Che
 	if err != nil {
 		return out, err
 	}
-	head, err := gitstate.SampleHEAD(ctx, c.root)
+	head, err := gitstate.SampleHEAD(gitcmd.WithClass(ctx, gitcmd.Interactive), c.root)
 	if err != nil {
 		return out, fmt.Errorf("indexer: sample HEAD of %s: %w", c.root, err)
 	}
@@ -2502,6 +2541,8 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (Che
 		return out, err
 	}
 
+	c.rememberRoutedCommit(commitGeneration)
+	c.rememberRoutedDirty(dirtyGeneration)
 	// Everything the cache held was built over the graph the checkout has just
 	// left, so none of it can ever be routed here again — except the layer
 	// this transition routed, which the cache may have supplied.
@@ -2512,7 +2553,6 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (Che
 	// cycle after the transition retains it from the route.
 	c.dropRetainedDirty(ctx, dirtyGeneration)
 	c.retainCommit(ctx, generationIdentityKey(c.commitIdentity(base, head.TreeOID)), commitGeneration)
-	c.rememberRoutedDirty(dirtyGeneration)
 	if routed {
 		c.offerRetire(ctx, route.DirtyGenerationID)
 		c.offerRetire(ctx, route.CommitGenerationID)
@@ -2947,9 +2987,13 @@ func (c *CheckoutCoordinator) ensureRoute(ctx context.Context, base primaryBase)
 		if err := c.catalog.UpsertCheckoutRoute(ctx, route); err != nil {
 			return route, err
 		}
+		c.rememberRoutedCommit(0)
+		c.rememberRoutedDirty(0)
 		return route, nil
 	}
 	if route.GraphID == base.graphID {
+		c.rememberRoutedCommit(route.CommitGenerationID)
+		c.rememberRoutedDirty(route.DirtyGenerationID)
 		return route, nil
 	}
 	ctx, err = resumeImportBuildLane(ctx, true)
@@ -2973,6 +3017,8 @@ func (c *CheckoutCoordinator) ensureRoute(ctx context.Context, base primaryBase)
 	route.CommitGenerationID, route.DirtyGenerationID = 0, 0
 	route.RouteEpoch++
 	route.State = store_sqlite.RoutePending
+	c.rememberRoutedCommit(0)
+	c.rememberRoutedDirty(0)
 	c.dropRetained(ctx, 0)
 	// The working-tree cache goes with it. Every layer it holds was built over
 	// a commit generation composed on the graph this checkout has just left, so
@@ -3024,6 +3070,7 @@ func (c *CheckoutCoordinator) reconcileCommitSlot(
 					return 0, err
 				}
 			}
+			c.rememberRoutedCommit(row.GenerationID)
 			c.retainCommit(ctx, rowKey, row.GenerationID)
 			if rowKey == key {
 				return row.GenerationID, nil
@@ -3270,6 +3317,7 @@ func (c *CheckoutCoordinator) moveCommitSlot(
 	route.State = store_sqlite.RoutePending
 	route.CommitGenerationID = generationID
 	route.DirtyGenerationID = 0
+	c.rememberRoutedCommit(generationID)
 	c.rememberRoutedDirty(0)
 	// Released rather than retired: the layer describes a working tree over
 	// the commit generation it names, and that pair is exactly what a switch
@@ -3366,7 +3414,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	// sampled again after it.
 	sample, err := c.cycleSample(ctx)
 	if out.CommitBuilt {
-		sample, err = c.sampler.Sample(ctx)
+		sample, err = c.sampler.Sample(cycleGitSampleContext(ctx))
 	}
 	if err != nil {
 		return fmt.Errorf("indexer: sample %s: %w", c.root, err)
@@ -3710,8 +3758,8 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// (checkout_import.go); the builder judges that by the change set
 			// it carries, so a delta over a parent that covers the dirty set
 			// stays one delta.
-			importLarge:    true,
-			continueImport: c.importInProgress(ctx, parent.Parent),
+			importLarge:             true,
+			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),
 		}
@@ -3850,6 +3898,7 @@ func (c *CheckoutCoordinator) baseViewMaterializer() *graphview.Materializer {
 		store := c.store
 		c.baseViews.OnForgetGeneration(func(generation int64) {
 			forgetEditDeltaChainLayer(store, generation)
+			forgetEditDeltaStacksForGeneration(store, generation)
 		})
 	})
 	return c.baseViews
@@ -3930,6 +3979,7 @@ func (c *CheckoutCoordinator) flip(
 	case store_sqlite.RouteSlotCommit:
 		noteRetirementReferencesReleased(route.CommitGenerationID)
 		route.CommitGenerationID = generationID
+		c.rememberRoutedCommit(generationID)
 	case store_sqlite.RouteSlotDirty:
 		noteRetirementReferencesReleased(route.DirtyGenerationID)
 		route.DirtyGenerationID = generationID
@@ -3940,10 +3990,40 @@ func (c *CheckoutCoordinator) flip(
 	return nil
 }
 
-// rememberRoutedDirty records which working-tree generation the route names.
+// rememberRoutedCommit records which commit generation the route names and
+// refreshes its retention metadata if held in the commit reuse cache.
+func (c *CheckoutCoordinator) rememberRoutedCommit(generationID int64) {
+	now := c.clock()
+	c.mu.Lock()
+	c.routedCommit = generationID
+	c.routedHintSeq++
+	if generationID > 0 {
+		for _, entry := range c.retained {
+			if entry.generationID == generationID {
+				baseID, baseKnown := commitKeyBaseID(entry.key)
+				c.touchRetainedMetaLocked(generationID, 0, baseID, baseKnown, now)
+				break
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+// rememberRoutedDirty records which working-tree generation the route names
+// and refreshes its retention metadata if held in the working-tree reuse cache.
 func (c *CheckoutCoordinator) rememberRoutedDirty(generationID int64) {
+	now := c.clock()
 	c.mu.Lock()
 	c.routedDirty = generationID
+	c.routedHintSeq++
+	if generationID > 0 {
+		for _, entry := range c.retainedDirty {
+			if entry.generationID == generationID {
+				c.touchRetainedMetaLocked(generationID, dirtyKeyRootCommitID(entry.key), 0, false, now)
+				break
+			}
+		}
+	}
 	c.mu.Unlock()
 }
 
@@ -3968,11 +4048,16 @@ func (c *CheckoutCoordinator) supersede(ctx context.Context, generationID int64)
 // the catalog still holds it in a state that can be served. A generation that
 // has gone is dropped from the cache rather than re-routed.
 func (c *CheckoutCoordinator) cachedCommit(ctx context.Context, key string) (int64, bool) {
+	now := c.clock()
 	c.mu.Lock()
 	var generationID int64
+	var baseID int64
+	var baseKnown bool
 	for _, entry := range c.retained {
 		if entry.key == key {
 			generationID = entry.generationID
+			baseID, baseKnown = commitKeyBaseID(entry.key)
+			c.touchRetainedMetaLocked(generationID, 0, baseID, baseKnown, now)
 			break
 		}
 	}
@@ -3980,9 +4065,29 @@ func (c *CheckoutCoordinator) cachedCommit(ctx context.Context, key string) (int
 	if generationID == 0 {
 		return 0, false
 	}
-	row, found, err := c.catalog.GetViewGeneration(ctx, generationID)
+	cat := c.catalogHandle()
+	if cat == nil {
+		return 0, false
+	}
+	row, found, err := cat.GetViewGeneration(ctx, generationID)
 	if err != nil || !found || !servableGeneration(row.State) || generationRowKey(row) != key && !c.adoptedCommitRowFor(row, key) {
 		c.forgetRetained(generationID)
+		return 0, false
+	}
+	now = c.clock()
+	c.mu.Lock()
+	stillRetained := false
+	for _, entry := range c.retained {
+		if entry.generationID == generationID {
+			stillRetained = true
+			break
+		}
+	}
+	if stillRetained {
+		c.touchRetainedMetaLocked(generationID, 0, baseID, baseKnown, now)
+	}
+	c.mu.Unlock()
+	if !stillRetained {
 		return 0, false
 	}
 	return generationID, true
@@ -4139,33 +4244,86 @@ func selectReusableCommitGeneration(rows []store_sqlite.ViewGeneration, key stri
 	return 0, false
 }
 
-// retainCommit records a commit generation as re-routable and retires whatever
-// the cache had to give up to hold it.
+// retainCommit records a commit generation as re-routable, updates its
+// retention metadata (used by TTL and global budget sweeps in
+// checkout_retained_budget.go), cascades unrouted working-tree children out of
+// retainedDirty when older commits leave the cache, and retires or defers
+// whatever the cache gave up.
 func (c *CheckoutCoordinator) retainCommit(ctx context.Context, key string, generationID int64) {
+	if generationID <= 0 {
+		return
+	}
+	preferred := c.preferredDirtyParent()
+	now := c.clock()
+
 	c.mu.Lock()
+	wasPresent := false
 	retained := c.retained[:0:0]
 	retained = append(retained, retainedCommitLayer{key: key, generationID: generationID})
+	var displaced []int64
 	for _, entry := range c.retained {
-		if entry.key == key || entry.generationID == generationID {
+		if entry.generationID == generationID {
+			if entry.key == key {
+				wasPresent = true
+			}
+			continue
+		}
+		if entry.key == key {
+			delete(c.retainedMeta, entry.generationID)
+			if entry.generationID != c.routedCommit {
+				displaced = append(displaced, entry.generationID)
+			}
 			continue
 		}
 		retained = append(retained, entry)
 	}
 	var evicted []int64
-	if len(retained) > c.retain {
+	tailTrimmed := len(retained) > c.retain
+	if tailTrimmed {
 		for _, entry := range retained[c.retain:] {
-			evicted = append(evicted, entry.generationID)
+			delete(c.retainedMeta, entry.generationID)
+			if entry.generationID != c.routedCommit {
+				evicted = append(evicted, entry.generationID)
+			}
 		}
 		retained = retained[:c.retain]
 	}
 	c.retained = retained
+	if len(retained) > 0 {
+		baseID, baseKnown := commitKeyBaseID(key)
+		c.touchRetainedMetaLocked(generationID, 0, baseID, baseKnown, now)
+		delete(c.backlog, generationID)
+	}
+	droppedCommits := make(map[int64]struct{}, len(evicted)+len(displaced))
+	for _, id := range evicted {
+		if id > 0 && id != c.routedCommit && id != generationID {
+			droppedCommits[id] = struct{}{}
+		}
+	}
+	for _, id := range displaced {
+		if id > 0 && id != c.routedCommit && id != generationID {
+			droppedCommits[id] = struct{}{}
+		}
+	}
+	evictedDirty, hasDirtyForCommit := c.cascadeDirtyForCommitsLocked(droppedCommits, preferred)
+	membershipChanged := !wasPresent || tailTrimmed || len(displaced) > 0 || len(evicted) > 0 || len(evictedDirty) > 0
 	c.mu.Unlock()
 
-	for _, generation := range evicted {
-		if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil && lane.detached {
-			c.deferRetire(generation, "evicted during import planning")
+	if membershipChanged {
+		retainedLayerMutationSeq.Add(1)
+	}
+	for _, dirtyID := range evictedDirty {
+		c.deferRetire(dirtyID, "commit layer evicted from the reuse cache")
+	}
+	for _, commitID := range displaced {
+		c.deferRetire(commitID, "displaced in the commit reuse cache")
+	}
+	lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
+	for _, commitID := range evicted {
+		if hasDirtyForCommit[commitID] || (lane != nil && lane.detached) {
+			c.deferRetire(commitID, "evicted from the commit reuse cache")
 		} else {
-			c.offerRetire(ctx, generation)
+			c.offerRetire(ctx, commitID)
 		}
 	}
 }
@@ -4181,31 +4339,68 @@ func (c *CheckoutCoordinator) releaseCommit(ctx context.Context, generationID in
 	if generationID <= 0 {
 		return
 	}
+	preferred := c.preferredDirtyParent()
+	now := c.clock()
+
 	c.mu.Lock()
+	_, alreadyBacklogged := c.backlog[generationID]
 	held := false
+	var heldKey string
 	for _, entry := range c.retained {
 		if entry.generationID == generationID {
 			held = true
+			heldKey = entry.key
 			break
 		}
 	}
+	var evictedDirty []int64
+	hasDirty := false
+	if held {
+		baseID, baseKnown := commitKeyBaseID(heldKey)
+		c.touchRetainedMetaLocked(generationID, 0, baseID, baseKnown, now)
+	} else {
+		var hasDirtyMap map[int64]bool
+		evictedDirty, hasDirtyMap = c.cascadeDirtyForCommitsLocked(map[int64]struct{}{generationID: {}}, preferred)
+		hasDirty = hasDirtyMap[generationID]
+	}
 	c.mu.Unlock()
+
+	if held || len(evictedDirty) > 0 {
+		retainedLayerMutationSeq.Add(1)
+	}
 	if !held {
-		c.offerRetire(ctx, generationID)
+		for _, dirtyID := range evictedDirty {
+			c.deferRetire(dirtyID, "commit layer evicted from the reuse cache")
+		}
+		if alreadyBacklogged {
+			return
+		}
+		if hasDirty {
+			c.deferRetire(generationID, "commit layer released from route")
+		} else {
+			c.offerRetire(ctx, generationID)
+		}
 	}
 }
 
 // forgetRetained drops one generation from the reuse cache.
 func (c *CheckoutCoordinator) forgetRetained(generationID int64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	removed := false
 	kept := c.retained[:0]
 	for _, entry := range c.retained {
 		if entry.generationID != generationID {
 			kept = append(kept, entry)
+		} else {
+			removed = true
 		}
 	}
 	c.retained = kept
+	delete(c.retainedMeta, generationID)
+	c.mu.Unlock()
+	if removed {
+		retainedLayerMutationSeq.Add(1)
+	}
 }
 
 // dropRetained empties the reuse cache and offers everything it held for
@@ -4219,7 +4414,13 @@ func (c *CheckoutCoordinator) dropRetained(ctx context.Context, keep int64) {
 	c.mu.Lock()
 	retained := c.retained
 	c.retained = nil
+	for _, entry := range retained {
+		delete(c.retainedMeta, entry.generationID)
+	}
 	c.mu.Unlock()
+	if len(retained) > 0 {
+		retainedLayerMutationSeq.Add(1)
+	}
 	for _, entry := range retained {
 		if entry.generationID == keep {
 			continue
@@ -4265,11 +4466,13 @@ func (c *CheckoutCoordinator) cachedDirty(ctx context.Context, key string) (int6
 	if key == "" {
 		return 0, false
 	}
+	now := c.clock()
 	c.mu.Lock()
 	var generationID int64
 	for _, entry := range c.retainedDirty {
 		if entry.key == key {
 			generationID = entry.generationID
+			c.touchRetainedMetaLocked(generationID, dirtyKeyRootCommitID(entry.key), 0, false, now)
 			break
 		}
 	}
@@ -4277,7 +4480,11 @@ func (c *CheckoutCoordinator) cachedDirty(ctx context.Context, key string) (int6
 	if generationID == 0 {
 		return 0, false
 	}
-	row, found, err := c.catalog.GetViewGeneration(ctx, generationID)
+	cat := c.catalogHandle()
+	if cat == nil {
+		return 0, false
+	}
+	row, found, err := cat.GetViewGeneration(ctx, generationID)
 	if err != nil || !found || !servableGeneration(row.State) ||
 		row.GenerationKind != DirtyLayerGenerationKind || !c.dirtyRowRendersKey(ctx, row, key) {
 		c.forgetRetainedDirty(generationID)
@@ -4288,11 +4495,29 @@ func (c *CheckoutCoordinator) cachedDirty(ctx context.Context, key string) (int6
 		}
 		return 0, false
 	}
+	now = c.clock()
+	c.mu.Lock()
+	stillRetained := false
+	for _, entry := range c.retainedDirty {
+		if entry.generationID == generationID {
+			stillRetained = true
+			break
+		}
+	}
+	if stillRetained {
+		c.touchRetainedMetaLocked(generationID, dirtyKeyRootCommitID(key), 0, false, now)
+	}
+	c.mu.Unlock()
+	if !stillRetained {
+		return 0, false
+	}
 	return generationID, true
 }
 
-// retainDirty records a working-tree generation as re-routable and retires
-// whatever the cache had to give up to hold it.
+// retainDirty records a working-tree generation as re-routable, updates its
+// retention metadata (used by TTL, global budget, and commit-cascade sweeps in
+// checkout_retained_budget.go), and defers whatever the cache gave up to hold
+// it.
 func (c *CheckoutCoordinator) retainDirty(ctx context.Context, key string, generationID int64) {
 	// As in cachedDirty, the empty key is refused for readability rather than
 	// for safety: an entry filed under it could never be hit, because no row
@@ -4300,7 +4525,10 @@ func (c *CheckoutCoordinator) retainDirty(ctx context.Context, key string, gener
 	if key == "" || generationID <= 0 {
 		return
 	}
+	now := c.clock()
 	c.mu.Lock()
+	wasPresent := false
+	sameKeyRemoved := false
 	retained := c.retainedDirty[:0:0]
 	retained = append(retained, retainedDirtyLayer{key: key, generationID: generationID})
 	// A different generation filed under the same key — the chain top a fold
@@ -4311,9 +4539,14 @@ func (c *CheckoutCoordinator) retainDirty(ctx context.Context, key string, gener
 	var displaced []int64
 	for _, entry := range c.retainedDirty {
 		if entry.generationID == generationID {
+			if entry.key == key {
+				wasPresent = true
+			}
 			continue
 		}
 		if entry.key == key {
+			sameKeyRemoved = true
+			delete(c.retainedMeta, entry.generationID)
 			if entry.generationID != c.routedDirty {
 				displaced = append(displaced, entry.generationID)
 			}
@@ -4324,13 +4557,22 @@ func (c *CheckoutCoordinator) retainDirty(ctx context.Context, key string, gener
 	var evicted []int64
 	if len(retained) > c.retain {
 		for _, entry := range retained[c.retain:] {
+			delete(c.retainedMeta, entry.generationID)
 			evicted = append(evicted, entry.generationID)
 		}
 		retained = retained[:c.retain]
 	}
 	c.retainedDirty = retained
+	if len(retained) > 0 {
+		c.touchRetainedMetaLocked(generationID, dirtyKeyRootCommitID(key), 0, false, now)
+		delete(c.backlog, generationID)
+	}
+	membershipChanged := !wasPresent || sameKeyRemoved || len(displaced) > 0 || len(evicted) > 0
 	c.mu.Unlock()
 
+	if membershipChanged {
+		retainedLayerMutationSeq.Add(1)
+	}
 	// An evicted layer is owed a retirement, not given one here: the payload
 	// delete is a background sweep's work, never a foreground cycle's.
 	for _, generation := range evicted {
@@ -4348,18 +4590,26 @@ func (c *CheckoutCoordinator) releaseDirty(ctx context.Context, generationID int
 	if generationID <= 0 {
 		return
 	}
+	now := c.clock()
 	c.mu.Lock()
 	held := false
+	var heldKey string
 	for _, entry := range c.retainedDirty {
 		if entry.generationID == generationID {
 			held = true
+			heldKey = entry.key
 			break
 		}
 	}
-	c.mu.Unlock()
-	if !held {
-		c.deferRetire(generationID, "released by the working-tree route")
+	if held {
+		c.touchRetainedMetaLocked(generationID, dirtyKeyRootCommitID(heldKey), 0, false, now)
 	}
+	c.mu.Unlock()
+	if held {
+		retainedLayerMutationSeq.Add(1)
+		return
+	}
+	c.deferRetire(generationID, "released by the working-tree route")
 }
 
 // oweUnroutedDirty owes a working-tree generation the cache let go of a
@@ -4376,14 +4626,21 @@ func (c *CheckoutCoordinator) oweUnroutedDirty(generationID int64, why string) {
 // forgetRetainedDirty drops one generation from the working-tree reuse cache.
 func (c *CheckoutCoordinator) forgetRetainedDirty(generationID int64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	removed := false
 	kept := c.retainedDirty[:0]
 	for _, entry := range c.retainedDirty {
 		if entry.generationID != generationID {
 			kept = append(kept, entry)
+		} else {
+			removed = true
 		}
 	}
 	c.retainedDirty = kept
+	delete(c.retainedMeta, generationID)
+	c.mu.Unlock()
+	if removed {
+		retainedLayerMutationSeq.Add(1)
+	}
 }
 
 // dropRetainedDirty empties the working-tree reuse cache and offers everything
@@ -4393,7 +4650,13 @@ func (c *CheckoutCoordinator) dropRetainedDirty(ctx context.Context, keep int64)
 	c.mu.Lock()
 	retained := c.retainedDirty
 	c.retainedDirty = nil
+	for _, entry := range retained {
+		delete(c.retainedMeta, entry.generationID)
+	}
 	c.mu.Unlock()
+	if len(retained) > 0 {
+		retainedLayerMutationSeq.Add(1)
+	}
 	for _, entry := range retained {
 		if entry.generationID == keep {
 			continue
@@ -4527,7 +4790,10 @@ func (c *CheckoutCoordinator) DrainRetirements() []int64 {
 	c.backlog = map[int64]struct{}{}
 	c.retained = nil
 	c.retainedDirty = nil
+	c.retainedMeta = nil
+	c.routedCommit = 0
 	c.routedDirty = 0
+	c.routedHintSeq++
 	return out
 }
 

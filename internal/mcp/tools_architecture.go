@@ -64,6 +64,11 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	topProcesses := max(req.GetInt("top_processes", 5), 1)
 	topEntryPoints := max(req.GetInt("top_entry_points", 10), 1)
 	pathPrefix := strings.TrimSpace(req.GetString("path_prefix", ""))
+	resolution := analysis.ResolutionLevel(strings.ToLower(strings.TrimSpace(req.GetString("resolution", ""))))
+	if resolution != "" && !analysis.ValidResolutionLevel(resolution) {
+		return mcp.NewToolResultError("get_architecture: unknown resolution " + string(resolution) +
+			" (expected: symbol, file, package, service, system)"), nil
+	}
 
 	// scoped + inScope are only needed when the session is bound or
 	// the caller supplied a path-prefix narrowing. Otherwise every
@@ -97,11 +102,18 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	// 1. Summary — language mix + node/edge counts.
 	summary := architectureSummary(scoped, inScope, totalNodesScoped, reader)
 
-	// 2. Communities — same shape as the outline tool, capped here.
-	communitiesSection := architectureCommunities(s.getCommunities(), inScope, topCommunities)
-
-	// 3. Hotspots — load-bearing symbols, scoped + capped.
-	hotspots := architectureHotspots(s.getHotspots(), inScope, topHotspots)
+	availability := s.ensureAnalysis()
+	var communities *analysis.CommunityResult
+	var ranked []analysis.HotspotEntry
+	var discovered *analysis.ProcessResult
+	if availability.Ready {
+		communities = s.getCommunities()
+		ranked = s.getHotspots()
+		discovered = s.getProcesses()
+	}
+	// 2. Communities and 3. load-bearing symbols, scoped and capped.
+	communitiesSection := architectureCommunities(communities, inScope, topCommunities)
+	hotspots := architectureHotspots(ranked, inScope, topHotspots)
 
 	// 4. Entry points — functions with zero in-edges that have
 	// out-edges (called by no one, calls into the system). Sorted
@@ -109,7 +121,7 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	entries := architectureEntryPoints(inScope, reader, topEntryPoints)
 
 	// 5. Processes — analysis.DiscoverProcesses output, trimmed.
-	processes := architectureProcesses(s.getProcesses(), inScope, topProcesses)
+	processes := architectureProcesses(discovered, inScope, topProcesses)
 
 	// The communities, hotspots and processes sections come from the
 	// server-wide analysis caches, which are computed over the base corpus
@@ -144,32 +156,22 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	// function-leaf nodes. Computed on demand from the base graph, so it is
 	// base-scoped for the same reason the cached sections are and rides on
 	// the same annotation.
-	if hierarchy, errMsg := architectureHierarchy(s.graph, s.getCommunities(), req.GetString("resolution", "")); errMsg != "" {
-		return mcp.NewToolResultError(errMsg), nil
-	} else if hierarchy != nil {
-		out["hierarchy"] = hierarchy
+	if !availability.Ready {
+		fields := []string{"communities", "hotspots", "processes"}
+		if resolution == analysis.LevelService {
+			fields = append(fields, "hierarchy")
+		}
+		availability.markPending(out, fields...)
+	}
+	if resolution != "" {
+		out["hierarchy"] = architectureHierarchy(s.graph, communities, resolution)
 	}
 
 	return s.respondJSONOrTOON(ctx, req, out)
 }
 
-// architectureHierarchy builds the optional multi-resolution rollup
-// block for get_architecture. An empty resolution argument means the
-// caller did not ask for a rollup — it returns (nil, ""). An
-// unrecognised tier returns ("", message) so the handler can surface a
-// clean error. Otherwise it rolls the base graph up to the requested
-// tier via analysis.BuildHierarchy and returns the wire shape.
-func architectureHierarchy(g graph.Store, cr *analysis.CommunityResult, resolution string) (map[string]any, string) {
-	resolution = strings.ToLower(strings.TrimSpace(resolution))
-	if resolution == "" {
-		return nil, ""
-	}
-	level := analysis.ResolutionLevel(resolution)
-	if !analysis.ValidResolutionLevel(level) {
-		return nil, "get_architecture: unknown resolution " + resolution +
-			" (expected: symbol, file, package, service, system)"
-	}
-
+// architectureHierarchy shapes the graph at the caller's requested resolution.
+func architectureHierarchy(g graph.Store, cr *analysis.CommunityResult, level analysis.ResolutionLevel) map[string]any {
 	view := analysis.BuildHierarchy(g, level, cr)
 
 	nodes := make([]map[string]any, 0, len(view.Nodes))
@@ -196,7 +198,7 @@ func architectureHierarchy(g graph.Store, cr *analysis.CommunityResult, resoluti
 		"nodes":      nodes,
 		"edges":      edges,
 		"self_loops": view.SelfLoops,
-	}, ""
+	}
 }
 
 // architectureSummary builds the language mix + node/edge count

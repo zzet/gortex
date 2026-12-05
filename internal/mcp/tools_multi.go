@@ -235,6 +235,7 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 
 	select {
 	case <-job.done:
+		job.outcomeReported.Store(true)
 		return s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, false)
 	case <-answerBy:
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -387,7 +388,7 @@ func (s *Server) handleUntrackRepository(ctx context.Context, req mcp.CallToolRe
 	// The lifecycle revokes the tracking intents, runs the plan's saga and
 	// drives every side effect from it: watcher detach, graph eviction,
 	// config persist, session invalidation, analysis rerun.
-	result, err := s.lifecycle.ApplyUntrack(ctx, preview)
+	result, err := s.lifecycle.ApplyConfirmedUntrack(ctx, preview)
 	if err != nil {
 		return untrackFailure(path, err), nil
 	}
@@ -419,17 +420,14 @@ func (s *Server) handleSetActiveProject(ctx context.Context, req mcp.CallToolReq
 	repos, resolveErr := gc.ResolveRepos(project)
 	if resolveErr != nil {
 		// Build list of available projects for the error message.
-		available := make([]string, 0, len(gc.Projects))
-		for name := range gc.Projects {
-			available = append(available, name)
-		}
+		available := gc.ProjectNames()
 		return mcp.NewToolResultError(fmt.Sprintf(
 			"project not found: %s (available: %s)", project, strings.Join(available, ", "),
 		)), nil
 	}
 
 	// Update active project in config and on server.
-	gc.ActiveProject = project
+	gc.SetActiveProject(project)
 	s.activeProject = project
 
 	// Persist to disk.
@@ -477,7 +475,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	gc := s.configManager.Global()
 	project := s.activeProject
 	if project == "" {
-		project = gc.ActiveProject
+		project = gc.ActiveProjectName()
 	}
 
 	result := map[string]any{
@@ -485,7 +483,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 	}
 
 	if project == "" {
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		return result
 	}
 
@@ -496,7 +494,7 @@ func (s *Server) buildActiveProjectPayload(ctx context.Context) map[string]any {
 		// the workspace no longer discovers. Fall back to the
 		// workspace-level repo list and record the drift in `note`.
 		result["project"] = ""
-		result["repos"] = buildRepoList(gc.Repos)
+		result["repos"] = buildRepoList(gc.ReposSnapshot())
 		result["note"] = fmt.Sprintf("active_project %q not found in current workspace; returning top-level repos", project)
 		return result
 	}
@@ -593,7 +591,7 @@ func (s *Server) trackedDiffRepoScope(ctx context.Context, repo string) (repoRoo
 		return root, s.diffJoinPrefix(root)
 	}
 	if cwd := SessionCWDFromContext(ctx); cwd != "" && s.multiIndexer != nil {
-		if _, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd); ok && prefix != "" {
+		if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
 			if root, ok := s.multiIndexer.RepoRoot(prefix); ok && root != "" {
 				return root, prefix
 			}
@@ -678,7 +676,7 @@ func (s *Server) resolveRepoPrefixOrReconcile(ctx context.Context, pathOrPrefix 
 	}
 
 	absInput, _ := filepath.Abs(pathOrPrefix)
-	for _, entry := range s.configManager.Global().Repos {
+	for _, entry := range s.configManager.Global().ReposSnapshot() {
 		entryAbs, _ := filepath.Abs(entry.Path)
 		if entry.Path != pathOrPrefix && entryAbs != absInput &&
 			config.ResolvePrefix(entry) != pathOrPrefix {

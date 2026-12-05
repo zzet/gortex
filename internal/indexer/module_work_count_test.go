@@ -30,7 +30,7 @@ func TestGoModuleWarmSeedKeepsScansOffFirstSave(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.org/library\n")
 	cm := newTestConfigManager(t)
-	cm.Global().Repos = []config.RepoEntry{{Name: "b", Path: root}}
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "b", Path: root}})
 	g.AddNode(&graph.Node{ID: "b/lib.go::Hello", Name: "Hello", Kind: graph.KindFunction, RepoPrefix: "b", FilePath: "b/lib.go", Language: "go"})
 	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
@@ -66,7 +66,7 @@ func TestNonJSTSRepoEvictionSkipsNpmRestub(t *testing.T) {
 			file := "repo/main." + ext
 			g.AddNode(&graph.Node{ID: file, FilePath: file, RepoPrefix: "repo", Language: lang, Kind: graph.KindFile})
 			g.AddNode(&graph.Node{ID: file + "::Hello", FilePath: file, RepoPrefix: "repo", Language: lang, Kind: graph.KindFunction, Name: "Hello"})
-			restubTrackedNpmRepoIncoming(g, "repo")
+			require.NoError(t, restubTrackedNpmRepoIncoming(g, "repo"))
 			if lang == "go" {
 				assert.Zero(t, g.scans)
 			} else {

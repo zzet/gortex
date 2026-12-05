@@ -100,7 +100,7 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 	defer cancel()
 	// gitcmd runs `git -C repoRoot args...`; use Run (raw stdout, no trailing
 	// trim) so the parsed diff stays byte-identical to the pre-gitcmd output.
-	output, err := gitcmd.Run(ctx, repoRoot, args...)
+	output, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	if err != nil {
 		// A failed `git diff` is not an empty diff. Swallowing the error
 		// whenever stdout happened to be empty is how an unknown base ref, a
@@ -468,7 +468,7 @@ func MapGitDiffWithLines(g graph.Reader, repoRoot, repoPrefix, scope, baseRef st
 	defer cancel()
 	// Run (raw stdout) keeps the trailing newline so the final hunk line is
 	// never dropped; gitcmd injects `-C repoRoot` for us.
-	output, err := gitcmd.Run(ctx, repoRoot, args...)
+	output, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	if err != nil {
 		// See MapGitDiff: an error here means the diff was never observed,
 		// which is not the same answer as "the diff was empty".
