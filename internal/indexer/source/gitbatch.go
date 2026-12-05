@@ -82,7 +82,14 @@ func isFixedGitEnvKey(key string) bool {
 // failure the error wraps git's own stderr and the underlying
 // *exec.ExitError, so callers can read the exit status.
 func runGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	out, err := gitcmd.RunEnv(ctx, dir, gitEnv(), args...)
+	return runGitAt(ctx, checkoutLoc(dir), args...)
+}
+
+// runGitAt is runGit against any repository location, including a
+// submodule's git directory (see gitLoc). It is admitted by internal/gitcmd's
+// limiter and carries the same hardening as every other git child.
+func runGitAt(ctx context.Context, loc gitLoc, args ...string) ([]byte, error) {
+	out, err := loc.run(ctx, args...)
 	if err != nil && ctx != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return out, fmt.Errorf("git %s: %w", args[0], ctxErr)
@@ -146,20 +153,21 @@ type gitBatch struct {
 // EOF and exits 0, and one that does not fails its option parsing. It
 // costs one short-lived process per source, paid once, so that every
 // blob read afterwards can share a single child.
-func probeBatchCommandZ(ctx context.Context, repoDir string) bool {
-	_, err := gitcmd.RunEnv(ctx, repoDir, gitEnv(), "cat-file", "--batch-command", "-Z")
+func probeBatchCommandZ(ctx context.Context, loc gitLoc) bool {
+	_, err := loc.run(ctx, "cat-file", "--batch-command", "-Z")
 	return err == nil
 }
 
-// startGitBatch spawns the batch child for repoDir.
+// startGitBatchAt spawns the batch child for the repository at loc: a
+// checkout, or a mounted submodule's git directory.
 //
 // The child is deliberately not tied to a context: it outlives the call
 // that first needed it and belongs to the source, whose Close is what
 // terminates it.
-func startGitBatch(ctx context.Context, repoDir string) (*gitBatch, error) {
+func startGitBatchAt(ctx context.Context, loc gitLoc) (*gitBatch, error) {
 	b := &gitBatch{stderr: &syncBuffer{limit: stderrCap}}
 	args := []string{"cat-file"}
-	if probeBatchCommandZ(ctx, repoDir) {
+	if probeBatchCommandZ(ctx, loc) {
 		b.command = true
 		b.delim = 0
 		args = append(args, "--batch-command", "-Z")
@@ -168,14 +176,14 @@ func startGitBatch(ctx context.Context, repoDir string) (*gitBatch, error) {
 		args = append(args, "--batch")
 	}
 
-	cmd, err := gitcmd.CommandEnv(context.Background(), repoDir, gitEnv(), args...)
+	cmd, err := loc.command(context.Background(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("git cat-file: %w", err)
 	}
 	cmd.Stderr = b.stderr
 	var stdin io.WriteCloser
 	var stdout io.ReadCloser
-	if err := gitcmd.StartOwned(ctx, repoDir, cmd, func() error {
+	if err := gitcmd.StartOwned(ctx, loc.dir, cmd, func() error {
 		var err error
 		stdin, err = cmd.StdinPipe()
 		if err != nil {

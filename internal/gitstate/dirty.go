@@ -505,9 +505,14 @@ func (s *DirtySampler) SamplesTaken() uint64 {
 // they let the content fingerprint prove its dirty evidence without a second
 // status (contentFingerprint).
 func (s *DirtySampler) sampleHeldUnrecorded(ctx context.Context, started time.Time, head headEvidence) (DirtySnapshot, error) {
-	out, err := s.run(ctx, s.root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames")
+	out, err := s.run(ctx, s.root, dirtyStatusArgs()...)
 	if err != nil {
 		return DirtySnapshot{}, fmt.Errorf("gitstate: read status in %s: %w: %w", s.root, ErrDirtyUnavailable, err)
+	}
+	// Initialized submodules contribute their own differing files
+	// (submodule_status.go); everything below reads them as ordinary records.
+	if out, err = s.expandSubmoduleStatus(ctx, out); err != nil {
+		return DirtySnapshot{}, fmt.Errorf("gitstate: read submodule status in %s: %w: %w", s.root, ErrDirtyUnavailable, err)
 	}
 	ref, commit, err := parseBranchStatusZ(out)
 	if err == nil && ref == "(detached)" && commit != "" {
@@ -636,8 +641,11 @@ func parseBranchStatusZ(out []byte) (ref, commit string, err error) {
 // mode and existence. Staging, timestamp and commit-only changes do not change
 // regular-file or symlink identity. Only raw HEAD-blob equality removes staged
 // residue; clean filters are never applied. Git-hidden changes and filter/CRLF
-// equivalence are outside this guarantee. Opaque gitlinks/directories retain
-// the existing diagnostic/stat contract, without recursive traversal.
+// equivalence are outside this guarantee. An initialized submodule the status
+// reports also contributes its own differing files, relative to the commit
+// HEAD pins (submodule_status.go); the gitlink itself, an uninitialized
+// submodule and any other nested directory retain the opaque diagnostic/stat
+// contract, without filesystem traversal.
 // A clean filter can hide unchanged raw bytes after staging, removing a path
 // from status; identity across that admission boundary is not guaranteed.
 //
@@ -743,8 +751,11 @@ func (s *DirtySampler) fenceDirtyEvidence(ctx context.Context, root *os.Root, pa
 	s.mu.Lock()
 	s.fenced++
 	s.mu.Unlock()
-	after, err := s.run(ctx, s.root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames")
+	after, err := s.run(ctx, s.root, dirtyStatusArgs()...)
 	if err != nil {
+		return err
+	}
+	if after, err = s.expandSubmoduleStatus(ctx, after); err != nil {
 		return err
 	}
 	if !bytes.Equal(status, after) {
@@ -777,6 +788,17 @@ func (s *DirtySampler) fenceDirtyEvidence(ctx context.Context, root *os.Root, pa
 		}
 	}
 	return nil
+}
+
+// dirtyStatusArgs is the superproject status a dirty sample and its fence both
+// run; the fence compares the two byte for byte, so they must not diverge.
+// The submodule ignore policy is explicit rather than inherited: a configured
+// submodule.<name>.ignore (in .git/config or .gitmodules) would otherwise drop
+// the gitlink record expandSubmoduleStatus visits, and with it every edit
+// inside that submodule the mounted view indexes.
+func dirtyStatusArgs() []string {
+	return []string{"--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z",
+		"--untracked-files=all", "--renames", "--ignore-submodules=none"}
 }
 
 func (s *DirtySampler) contentFingerprint(ctx context.Context, tree string, entries []DirtyEntry, status []byte, started time.Time, headAtStart headEvidence) (string, []DirtyContent, error) {
@@ -841,8 +863,9 @@ func (s *DirtySampler) contentFingerprint(ctx context.Context, tree string, entr
 			return "", nil, fmt.Errorf("stat dirty path %q: %w", path, err)
 		}
 		if info.IsDir() {
-			// Preserve the existing opaque gitlink/nested-repository contract.
-			// Do not introduce recursive traversal or require initialized submodules.
+			// The gitlink / nested-repository entry itself stays opaque. An
+			// initialized submodule's files arrive as their own records
+			// (expandSubmoduleStatus); nothing here traverses the directory.
 			evidence[path] = dirtyContentEvidence{info: info, opaque: true}
 			opaque := fingerprintDirty(s.root, "", byPath[path])
 			contents = append(contents, DirtyContent{Path: path, State: DirtyContentOpaque, SHA256: opaque})
@@ -879,7 +902,10 @@ func (s *DirtySampler) contentFingerprint(ctx context.Context, tree string, entr
 	// it was hashed, what it held then. The change stamps prove it without
 	// running git (stampsProveDirtyEvidence); anything they cannot prove is
 	// fenced by a second status and a re-validation, as before.
-	if s.stampsProveDirtyEvidence(ctx, root, paths, evidence, started, headAtStart) {
+	// Change stamps prove the superproject's HEAD, not a submodule's: a
+	// sample that expanded a submodule always takes the git fence, which
+	// re-reads the expanded status.
+	if !statusHasExpandedSubmodules(status) && s.stampsProveDirtyEvidence(ctx, root, paths, evidence, started, headAtStart) {
 		s.mu.Lock()
 		s.stampProven++
 		s.mu.Unlock()

@@ -5,6 +5,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 // A new checkout may reuse one complete committed delta above its dedicated
@@ -37,11 +38,11 @@ func (c *CheckoutCoordinator) preferPrimaryAfterCommitMove(
 	if primary.treeOID == targetTree {
 		return true
 	}
-	direct, err := diffTreeChanges(ctx, c.root, primary.treeOID, targetTree)
+	direct, err := diffTreeChanges(ctx, c.root, primary.treeOID, targetTree, source.WithSubmodules(c.root))
 	if err != nil {
 		return false
 	}
-	borrowed, err := diffTreeChanges(ctx, c.root, parent.treeOID, targetTree)
+	borrowed, err := diffTreeChanges(ctx, c.root, parent.treeOID, targetTree, source.WithSubmodules(c.root))
 	return err == nil && len(direct) <= len(borrowed)
 }
 
@@ -93,7 +94,9 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 	if len(candidates) == 0 {
 		return base, nil, false
 	}
-	primaryChanges, err := diffTreeChanges(ctx, c.root, base.treeOID, targetTree)
+	// The sizes compared here are the change sets a commit layer would
+	// re-derive, so they count submodule files exactly as the build does.
+	primaryChanges, err := diffTreeChanges(ctx, c.root, base.treeOID, targetTree, source.WithSubmodules(c.root))
 	if err != nil || len(primaryChanges) < 16 {
 		return base, nil, false
 	}
@@ -103,7 +106,7 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 	selected := base
 	var release func()
 	for _, row := range candidates {
-		changes, err := diffTreeChanges(ctx, c.root, row.TreeOID, targetTree)
+		changes, err := diffTreeChanges(ctx, c.root, row.TreeOID, targetTree, source.WithSubmodules(c.root))
 		if err != nil || len(changes) >= bestChanges {
 			continue
 		}
