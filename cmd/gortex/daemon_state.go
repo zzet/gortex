@@ -1423,7 +1423,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	if resolveOK {
 		state.multiIndexer.CompleteStartupRelations()
 	}
-	state.basePublisher.BeginDraining()
+	state.basePublisher.BeginDrainingBeforeWatchers(ctx)
+	if ctx.Err() != nil {
+		return nil, timings
+	}
 
 	finishWatchers := startWarmupStep(logger, "watcher_start")
 	watchCfgs := make(map[string]config.WatchConfig)

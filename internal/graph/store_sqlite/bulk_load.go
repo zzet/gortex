@@ -757,31 +757,38 @@ func (s *Store) endGenerationBulkLoad(expectedGeneration int64) error {
 		return nil
 	}
 	s.writeMu.Lock()
+	finish, err := s.endGenerationBulkLoadLocked(expectedGeneration)
+	s.writeMu.Unlock()
+	finish()
+	return err
+}
+
+// endGenerationBulkLoadLocked closes the physical owner before another writer
+// can enter. The returned completion must run after releasing writeMu.
+func (s *Store) endGenerationBulkLoadLocked(expectedGeneration int64) (func(), error) {
 	if s.generationBulkLoad == 0 || s.bulkConn == nil {
-		s.writeMu.Unlock()
-		return nil
+		return func() {}, nil
 	}
 	generationID := s.generationBulkLoad
 	if expectedGeneration > baseViewGeneration && expectedGeneration != generationID {
-		s.writeMu.Unlock()
-		return nil
+		return func() {}, nil
 	}
 	s.noteGenerationWriteWindowClose(context.Background(), s.bulkConn, generationID)
 	result := s.generationWindowCheckpointLocked("generation_bulk_end")
 	closeErr := s.closeBulkConnectionLocked()
 	s.jsonbIngestBuffers.release()
-	// Clear the matching bound generation while writeMu still protects the
-	// physical owner; release the exact token only after unlocking.
+	// Restore checkpoint admission before another writer can append frames.
+	// The physical bulk connection is already closed at this point.
 	lease := s.takeGenerationBulkCheckpointLease(generationID)
-	s.writeMu.Unlock()
 	s.releaseGenerationBulkCheckpointLease(lease)
-	s.emitBulkFinalizeEvent(bulkFinalizeEvent{Stage: "generation_bulk_end", Name: strconv.FormatInt(generationID, 10), WALFrames: result.WALFrames, CheckpointedFrames: result.CheckpointedFrames})
-	if generationCheckpointInlinePolicy() {
-		s.scheduleWALDrainAboveLine(result, "generation_bulk_load")
-	} else {
-		s.oweWALDrainAfterPublication(result, "generation_bulk_load")
-	}
-	return closeErr
+	return func() {
+		s.emitBulkFinalizeEvent(bulkFinalizeEvent{Stage: "generation_bulk_end", Name: strconv.FormatInt(generationID, 10), WALFrames: result.WALFrames, CheckpointedFrames: result.CheckpointedFrames})
+		if generationCheckpointInlinePolicy() {
+			s.scheduleWALDrainAboveLine(result, "generation_bulk_load")
+		} else {
+			s.oweWALDrainAfterPublication(result, "generation_bulk_load")
+		}
+	}, closeErr
 }
 
 // generationDrainWakeDelay bounds how long a drain owed by a generation window

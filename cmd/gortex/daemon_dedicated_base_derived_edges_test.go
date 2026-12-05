@@ -79,6 +79,7 @@ func TestDaemonWarmupCommittedBaseCarriesTheDerivedEdges(t *testing.T) {
 	// The order itself, which the edge counts below observe only when the
 	// copy outruns the batch: the queue is released after end_batch.
 	endBatch, released, moduleSeed := -1, -1, -1
+	copyStart, firstTurnDone, watchers := -1, -1, -1
 	for i, entry := range observed.All() {
 		switch {
 		case entry.Message == "daemon: warmup phase done" && entry.ContextMap()["phase"] == "end_batch":
@@ -87,10 +88,19 @@ func TestDaemonWarmupCommittedBaseCarriesTheDerivedEdges(t *testing.T) {
 			moduleSeed = i
 		case entry.Message == "daemon: committed-base publication released" && released < 0:
 			released = i
+		case entry.Message == "initial committed base copy starting" && copyStart < 0:
+			copyStart = i
+		case entry.Message == "initial committed base copy committed" && firstTurnDone < 0:
+			firstTurnDone = i
+		case entry.Message == "daemon: warmup step start" && entry.ContextMap()["step"] == "watcher_start":
+			watchers = i
 		}
 	}
 	if endBatch < 0 || released < 0 {
 		t.Fatalf("warmup logged no end_batch (%d) or no publication release (%d)", endBatch, released)
+	}
+	if copyStart <= released || firstTurnDone <= copyStart || watchers <= firstTurnDone {
+		t.Errorf("expected release → copy start → commit → watcher_start, got %d → %d → %d → %d", released, copyStart, firstTurnDone, watchers)
 	}
 	if released < endBatch {
 		t.Errorf("committed-base publication was released (log entry %d) before end_batch finished (log entry %d): a copy can be taken before the derived passes", released, endBatch)

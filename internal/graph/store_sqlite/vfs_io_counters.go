@@ -269,6 +269,9 @@ var vfsWALWriteWrapper = func(tls *libc.TLS, pFile, pBuf uintptr, iAmt int32, iO
 	fp := vfsWALWriteOrig.Load()
 	start := time.Now()
 	rc := (*(*func(*libc.TLS, uintptr, uintptr, int32, int64) int32)(unsafe.Pointer(&struct{ uintptr }{fp})))(tls, pFile, pBuf, iAmt, iOfst)
+	if rc == sqlite3.SQLITE_OK {
+		noteInitialCopyWrite(pFile, iAmt)
+	}
 	noteVFSWrite(tls, pFile, iAmt, time.Since(start))
 	return rc
 }

@@ -355,12 +355,14 @@ var walCopyWriteWrapper = func(tls *libc.TLS, pFile, pBuf uintptr, iAmt int32, i
 	}
 	// Only files of the wrapped table call here, so its original is the one.
 	fp := walCopyWriteOrig.Load()
-	if !vfsIOInstalled.Load() {
-		return (*(*func(*libc.TLS, uintptr, uintptr, int32, int64) int32)(unsafe.Pointer(&struct{ uintptr }{fp})))(tls, pFile, pBuf, iAmt, iOfst)
-	}
 	start := time.Now()
 	rc := (*(*func(*libc.TLS, uintptr, uintptr, int32, int64) int32)(unsafe.Pointer(&struct{ uintptr }{fp})))(tls, pFile, pBuf, iAmt, iOfst)
-	noteVFSWrite(tls, pFile, iAmt, time.Since(start))
+	if rc == sqlite3.SQLITE_OK {
+		noteInitialCopyWrite(pFile, iAmt)
+	}
+	if vfsIOInstalled.Load() {
+		noteVFSWrite(tls, pFile, iAmt, time.Since(start))
+	}
 	return rc
 }
 
@@ -395,6 +397,14 @@ func mainFileMethods(db uintptr, tls *libc.TLS) (uintptr, error) {
 // points at: FILE_POINTER (the main database) or JOURNAL_POINTER (the log in
 // WAL mode).
 func fileMethodsOf(db uintptr, tls *libc.TLS, op int32) (uintptr, error) {
+	pFile, err := controlledFile(db, tls, op)
+	if err != nil {
+		return 0, err
+	}
+	return fileAt(pFile).FpMethods, nil
+}
+
+func controlledFile(db uintptr, tls *libc.TLS, op int32) (uintptr, error) {
 	name, err := libc.CString("main")
 	if err != nil {
 		return 0, err
@@ -410,7 +420,7 @@ func fileMethodsOf(db uintptr, tls *libc.TLS, op int32) (uintptr, error) {
 	if pFile == 0 {
 		return 0, fmt.Errorf("no file")
 	}
-	return fileAt(pFile).FpMethods, nil
+	return pFile, nil
 }
 
 // installWALCopyPause wraps xWrite of the io_methods table a database file in
@@ -419,9 +429,10 @@ func fileMethodsOf(db uintptr, tls *libc.TLS, op int32) (uintptr, error) {
 // the table).
 func installWALCopyPause() {
 	walCopyInstallOnce.Do(func() {
+		// The write wrappers also count initial-copy WAL writes. Install
+		// them independently of whether checkpoint copies should pause.
 		if !walCopyPauseEnabled() {
-			log.Printf("store_sqlite: wal copy pause off (GORTEX_SQLITE_WAL_COPY_PAUSE)")
-			return
+			log.Printf("store_sqlite: wal copy pause off; WAL accounting hooks remain enabled")
 		}
 		dir, err := os.MkdirTemp("", "gortex-wal-copy-probe-")
 		if err != nil {
@@ -493,7 +504,7 @@ func installWALCopyPause() {
 // the checkpoint copies).
 func pausableConn(conn *sql.Conn) (uintptr, bool) {
 	wrapped := walCopyMethods.Load()
-	if wrapped == 0 {
+	if !walCopyPauseEnabled() || wrapped == 0 {
 		return 0, false
 	}
 	var key uintptr

@@ -224,6 +224,7 @@ type dedicatedBasePublisher struct {
 // immutable snapshot for this call's build; copying its struct is not a freeze.
 // Identity must include all output-affecting workspace/project configuration.
 type dedicatedBaseObservation struct {
+	firstCopyDone              func()
 	Identity                   store_sqlite.DedicatedBaseIdentity
 	ExpectedActiveGenerationID int64
 	RootPath                   string

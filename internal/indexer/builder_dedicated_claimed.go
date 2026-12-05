@@ -38,6 +38,10 @@ type ClaimedDedicatedBaseRequest struct {
 	// request nor the store offers one, every build re-parses the committed
 	// tree exactly as it did before this route existed.
 	CopySource GenerationPayloadCopier
+
+	firstCopyDone func()
+	previousCopy  error                                      // retry accounting rechecked by the native copier under writeMu
+	retryWait     func(context.Context, time.Duration) error // substitutes the clock in tests
 }
 
 // generationZero names the mutable working-copy view every store carries.
@@ -119,21 +123,77 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // than allocating a second one. It is an initial-full-snapshot primitive, not
 // the later incremental committed-base advancement path.
 func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest) (int64, BuildReport, error) {
-	generation, report, err := b.buildClaimedDedicatedBase(ctx, request, true)
-	if !errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
-		return generation, report, err
+	// Each attempt re-enters the reservation and source guards. A yielded
+	// attempt has rolled back and closed its bulk window before we wait.
+	wait := request.retryWait
+	if wait == nil {
+		wait = waitForCopyRetry
 	}
-	if err := ctx.Err(); err != nil {
-		return generation, report, err
+	var fallback string
+	for attempt := 1; ; attempt++ {
+		generation, report, err := b.buildClaimedDedicatedBase(ctx, request, attempt, fallback)
+		if request.firstCopyDone != nil {
+			request.firstCopyDone()
+		}
+		if !copyInterrupted(err) || fallback != "" {
+			return generation, report, err
+		}
+		if err := ctx.Err(); err != nil {
+			return generation, report, err
+		}
+		request.previousCopy = err
+		var delay time.Duration
+		switch {
+		case copyGuardRefused(err):
+			fallback = err.Error()
+		case attempt == 6:
+			fallback = fmt.Sprintf("copy yielded to queued writers after %d attempts", attempt)
+		default:
+			if budgetErr := b.Store.CheckGenerationCopyRetry(err); budgetErr != nil {
+				if !copyGuardRefused(budgetErr) {
+					return generation, report, budgetErr
+				}
+				fallback = fmt.Sprintf("copy yielded after %d attempts: %v", attempt, budgetErr)
+			} else {
+				delay = time.Second << (attempt - 1)
+			}
+		}
+		b.Logger.Info("initial committed base copy interrupted", zap.Int64("generation", request.Claim.GenerationID), zap.Int("attempt", attempt), zap.Duration("backoff", delay), zap.Error(err))
+		if delay != 0 {
+			if waitErr := wait(ctx, delay); waitErr != nil {
+				return generation, report, waitErr
+			}
+			// Other writers had the store throughout the backoff.
+			if budgetErr := b.Store.CheckGenerationCopyRetry(err); budgetErr != nil {
+				if !copyGuardRefused(budgetErr) {
+					return generation, report, budgetErr
+				}
+				fallback = fmt.Sprintf("copy yielded after %d attempts: %v", attempt, budgetErr)
+			}
+		}
 	}
-	b.Logger.Info("initial committed base copy yielded; reparse in cooperative batches", zap.Int64("generation", request.Claim.GenerationID))
-	// The first attempt has synchronously rolled back and closed its bulk
-	// window. Re-enter all claim/source guards, retaining the same reservation.
-	// Exactly one reparse avoids starvation from repeatedly restarting a copy.
-	return b.buildClaimedDedicatedBase(ctx, request, false)
 }
 
-func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest, allowCopy bool) (builtGeneration int64, builtReport BuildReport, buildErr error) {
+func waitForCopyRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
+
+func copyInterrupted(err error) bool {
+	return errors.Is(err, store_sqlite.ErrGenerationCopyYielded) || copyGuardRefused(err)
+}
+
+func copyGuardRefused(err error) bool {
+	return errors.Is(err, store_sqlite.ErrGenerationCopyWALBudget) || errors.Is(err, store_sqlite.ErrGenerationCopyGuardUnavailable)
+}
+
+func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest, attempt int, fallback string) (builtGeneration int64, builtReport BuildReport, buildErr error) {
 	started := time.Now()
 	claim := request.Claim
 	if ctx == nil || b == nil || b.Store == nil || b.Registry == nil || b.Logger == nil {
@@ -232,10 +292,13 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		adopted = false
 	} else {
 		takeCopy, zeroState, why = b.claimedBaseCopyPlan(ctx, handle, request.RootPath, req.RepoPrefix,
-			identity.TreeOID, identity.ExtractorVersions, hasCopier && allowCopy)
+			identity.TreeOID, identity.ExtractorVersions, hasCopier, fallback)
+	}
+	if !takeCopy && request.firstCopyDone != nil {
+		request.firstCopyDone()
 	}
 	if takeCopy {
-		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState)
+		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState, attempt, request.firstCopyDone, request.previousCopy)
 		// The copy route re-derives the whole generation from generation zero
 		// and has just proved the reservation carries no rows of its own, which
 		// is exactly the property the runner's recovery gate protects: an
@@ -262,7 +325,7 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	b.Logger.Info("claimed dedicated base source plan",
 		zap.Int64("generation", claim.GenerationID),
 		zap.String("graph", claim.Desire.Authority.GraphID),
-		zap.String("route", routeName),
+		zap.String("route", routeName), zap.Int("attempt", attempt),
 		zap.String("reason", why))
 	// A shutdown inside this build keeps the reservation for the next start
 	// (builder_dedicated_claimed_resume.go).
@@ -288,7 +351,10 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	// Bind the production capability to its already-qualified managed handle;
 	// injected loaders keep observing the same open/close bracket.
 	var reparseLoader generationReparseBulkLoader
-	if !resume && !takeCopy {
+	if fallback != "" {
+		// Let ordinary checkpoints run during the cooperative fallback.
+		loader = nil
+	} else if !resume && !takeCopy {
 		if request.BulkLoad == nil {
 			loader = handle
 		}
@@ -304,7 +370,7 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		if closeErr == nil {
 			return
 		}
-		if errors.Is(buildErr, store_sqlite.ErrGenerationCopyYielded) {
+		if copyInterrupted(buildErr) {
 			// A failed close must not be hidden by the retry sentinel: the next
 			// attempt must never run beside an unreleased bulk owner.
 			buildErr = fmt.Errorf("copy yielded (%v), but bulk close failed: %w", buildErr, closeErr)
@@ -324,8 +390,8 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 			return nil, buildPlan{}, BuildReport{}, err
 		}
 		target, plan, report, err := route(ctx)
-		if errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
-			cancelAttempt(store_sqlite.ErrGenerationCopyYielded)
+		if copyInterrupted(err) {
+			cancelAttempt(err)
 			// Close before the build flight wakes followers: every retry must
 			// observe the released bulk owner, not merely the rolled-back tx.
 			if closeErr := window.close(); closeErr != nil {
@@ -469,7 +535,12 @@ type generationReparseBulkLoader interface {
 // the flight runs for the leader and for nobody else, so that is where open()
 // is called from.
 //
-// # Where it closes: a deferred close on the build, plus the pre-publication one
+// # Where it closes: after a native copy, otherwise before publication
+//
+// The native cooperative copier closes its matching window while still holding
+// writeMu, after commit or rollback. Later enrichment and publication must
+// not inherit the copy transaction's checkpoint lease.
+// The builder's closes below remain idempotent and cover substituted copiers.
 //
 // The close is DEFERRED on BuildClaimedDedicatedBase, so it runs on every exit
 // the build has: the ordinary return, an error return, a panic, and a
@@ -728,12 +799,14 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	ctx context.Context,
 	handle *store_sqlite.Store,
 	rootPath, repoPrefix, treeOID, extractorVersions string,
-	copierPresent bool,
+	copierPresent bool, fallback ...string,
 ) (bool, graph.RepoIndexState, string) {
 	var none graph.RepoIndexState
 	switch {
 	case !copierPresent:
 		return false, none, "no generation copy primitive on this store"
+	case len(fallback) > 0 && fallback[0] != "":
+		return false, none, fallback[0]
 	case rootPath == "" || treeOID == "":
 		return false, none, "the reservation names no root or no tree"
 	}
@@ -893,22 +966,22 @@ func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(
 // to be true of is argued on generationBulkWindow; what matters here is only
 // that a copy is one write and it is inside it.
 //
-// Everything after the copy — enrichment, context separation, masks and
-// producer states — runs inside the same window, and the publication runs
-// outside it, on the shared lifecycle the re-parse route uses too, so the two
-// routes finish identically.
+// The native cooperative copy closes its window before returning. Enrichment,
+// context separation, masks and producer states then use ordinary writes with
+// checkpoints enabled; publication still uses the shared lifecycle.
 func (b *SparseGenerationBuilder) prepareCopiedDedicatedBase(
 	copier GenerationPayloadCopier,
 	repoPrefix string,
 	generationID int64,
 	handle *store_sqlite.Store,
-	zeroState graph.RepoIndexState,
+	zeroState graph.RepoIndexState, attempt int, firstCopyDone func(), previous error,
 ) generationPayloadPreparation {
 	return func(ctx context.Context) (source.ContentSource, buildPlan, BuildReport, error) {
 		var counts GenerationCopyCounts
 		var err error
+		b.Logger.Info("initial committed base copy starting", zap.String("repo", repoPrefix), zap.Int64("generation", generationID), zap.Int("attempt", attempt))
 		if native, ok := copier.(*store_sqlite.Store); ok {
-			counts, err = native.CopyPayloadGenerationCooperatively(ctx, generationZero, generationID, repoPrefix)
+			counts, err = native.RetryPayloadGenerationCooperatively(ctx, generationZero, generationID, repoPrefix, previous)
 		} else {
 			counts, err = copier.CopyPayloadGeneration(ctx, generationZero, generationID, repoPrefix)
 		}
@@ -918,6 +991,12 @@ func (b *SparseGenerationBuilder) prepareCopiedDedicatedBase(
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, buildPlan{}, BuildReport{}, err
+		}
+		// The transaction committed and released writeMu. Startup need not
+		// delay watchers for the post-copy work that seals this reservation.
+		b.Logger.Info("initial committed base copy committed", zap.String("repo", repoPrefix), zap.Int64("generation", generationID), zap.Int("attempt", attempt))
+		if firstCopyDone != nil {
+			firstCopyDone()
 		}
 		// The copied transaction, not the earlier source-plan observation,
 		// must carry the accepted census used to bridge the producer marker.
