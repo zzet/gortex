@@ -2,12 +2,34 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/review"
 )
+
+func TestReviewFileRiskEvidenceSurvivesBothWireProjections(t *testing.T) {
+	risks := []review.FileRisk{
+		{File: "app/volume.rs", Risk: "CRITICAL", Affected: 42, Symbols: 3, Uncovered: 2,
+			RiskDriver:      &review.FileRiskDriver{ID: "volume::source", Kind: "variable", Direct: 10, SecondHop: 12, Affected: 28},
+			UncoveredByKind: map[string]int{"variable": 1, "method": 1}},
+		{File: "README.md", Risk: "LOW"},
+	}
+	legacy := reviewPayload(&review.ReviewReport{FileRisk: risks})["file_risk"]
+	pack := reviewPackPayload(reviewEnvelope{FileRisk: risks})["file_risk"]
+	require.Equal(t, legacy, pack)
+	plain := legacy.([]map[string]any)[1]
+	require.Equal(t, 0, plain["findings"], "legacy zero-valued counters stay present")
+	require.NotContains(t, plain, "risk_driver")
+	wire, err := json.Marshal(legacy)
+	require.NoError(t, err)
+	var decoded []review.FileRisk
+	require.NoError(t, json.Unmarshal(wire, &decoded))
+	require.Equal(t, risks, decoded)
+}
 
 // coverageProbeServer builds a bare Server around g — enough for the
 // coverage-attestation probe, which reads nothing but the graph.

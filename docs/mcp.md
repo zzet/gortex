@@ -730,6 +730,14 @@ A graph-grounded pull-request review surface. The forge-data tools self-serve PR
 
 `analyze` also takes `kind: "review"` — the idiomatic/correctness rulepack (NPE / thread-safety check-then-act / N+1 / logic-error, Go + Python) with the same graph-grounded false-positive-reduction post-pass that backs the `review` tool.
 
+For HIGH and CRITICAL `file_risk` rows, `risk_driver` identifies the changed symbol that accounts for the tier and reports its direct and second-hop reach. The row's `affected` value is the widest total reach in the file; that can come from a different symbol. A `lower_bound` or `truncated` driver describes incomplete reach. `uncovered_by_kind` partitions the existing `uncovered` count, including non-callable graph nodes. It is omitted if there is no uncovered evidence. These fields do not change the risk or verdict.
+
+```bash
+gortex review --base main --format json |
+  jq '.file_risk[] | select(.risk_driver != null) |
+      {file, risk, affected, risk_driver, uncovered_by_kind}'
+```
+
 ## Multi-repo management
 
 | Tool | Description |
