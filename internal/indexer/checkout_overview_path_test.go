@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -31,4 +33,13 @@ func TestCheckoutPathContainmentRetainsAliasAndMissingTail(t *testing.T) {
 	require.False(t, containsAnySpelling(spellings, root+"-sibling", canonical))
 	require.True(t, containsAnySpelling(spellings, root, canonical))
 	require.Equal(t, 1, resolved, "all fallback comparisons share the same resolved request")
+}
+
+func TestFamiliesOverviewFilteredRejectsConflictingSelectors(t *testing.T) {
+	l := &CheckoutLifecycle{catalog: &store_sqlite.Catalog{}}
+	_, err := l.FamiliesOverviewFiltered(context.Background(), FamiliesOverviewFilter{
+		CheckoutID: "c1",
+		Path:       "/tmp/repo",
+	})
+	require.ErrorIs(t, err, store_sqlite.ErrCatalogInvalidValue)
 }
