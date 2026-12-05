@@ -999,16 +999,7 @@ func reviewPayload(report *review.ReviewReport) map[string]any {
 			}
 			commentRows = append(commentRows, row)
 		}
-		for _, fr := range report.FileRisk {
-			fileRisk = append(fileRisk, map[string]any{
-				"file":      fr.File,
-				"risk":      fr.Risk,
-				"findings":  fr.Findings,
-				"affected":  fr.Affected,
-				"symbols":   fr.Symbols,
-				"uncovered": fr.Uncovered,
-			})
-		}
+		fileRisk = reviewFileRiskPayload(report.FileRisk)
 	}
 
 	payload := map[string]any{
@@ -1539,6 +1530,30 @@ func cleanPathMCP(p string) string {
 	return filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
 }
 
+// reviewFileRiskPayload keeps legacy and compact review rows in sync. The
+// existing counters stay present even when zero.
+func reviewFileRiskPayload(risks []review.FileRisk) []map[string]any {
+	rows := make([]map[string]any, 0, len(risks))
+	for _, fr := range risks {
+		row := map[string]any{
+			"file":      fr.File,
+			"risk":      fr.Risk,
+			"findings":  fr.Findings,
+			"affected":  fr.Affected,
+			"symbols":   fr.Symbols,
+			"uncovered": fr.Uncovered,
+		}
+		if fr.RiskDriver != nil {
+			row["risk_driver"] = fr.RiskDriver
+		}
+		if len(fr.UncoveredByKind) != 0 {
+			row["uncovered_by_kind"] = fr.UncoveredByKind
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 // reviewPackPayload projects the envelope onto the wire map shape. The map form
 // keeps the GCX / TOON encoders and the byte/token budget machinery on the same
 // path as the rest of the review surface.
@@ -1552,17 +1567,7 @@ func reviewPackPayload(env reviewEnvelope) map[string]any {
 			"risk":  c.Risk,
 		})
 	}
-	fileRisk := make([]map[string]any, 0, len(env.FileRisk))
-	for _, fr := range env.FileRisk {
-		fileRisk = append(fileRisk, map[string]any{
-			"file":      fr.File,
-			"risk":      fr.Risk,
-			"findings":  fr.Findings,
-			"affected":  fr.Affected,
-			"symbols":   fr.Symbols,
-			"uncovered": fr.Uncovered,
-		})
-	}
+	fileRisk := reviewFileRiskPayload(env.FileRisk)
 	findings := make([]map[string]any, 0, len(env.Findings))
 	for _, f := range env.Findings {
 		findings = append(findings, map[string]any{
