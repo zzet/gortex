@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/review"
 )
 
 // isGCX reports whether the caller requested the GCX1 compact wire
@@ -2685,6 +2686,10 @@ func encodeReview(result map[string]any) ([]byte, error) {
 		return nil, err
 	}
 
+	if err := writeReviewRiskEvidence(&buf, "review", result["file_risk"]); err != nil {
+		return nil, err
+	}
+
 	return buf.Bytes(), nil
 }
 
@@ -2888,7 +2893,64 @@ func encodeReviewPack(result map[string]any) ([]byte, error) {
 		return nil, err
 	}
 
+	if err := writeReviewRiskEvidence(&buf, "review_pack", result["file_risk"]); err != nil {
+		return nil, err
+	}
+
 	return buf.Bytes(), nil
+}
+
+// Keep the six existing file_risk columns unchanged. Put the optional
+// evidence in separate sections after the original rows, keyed by file.
+func writeReviewRiskEvidence(buf *bytes.Buffer, tool string, fileRisk any) error {
+	risks, _ := fileRisk.([]map[string]any)
+	var driver *wire.Encoder
+	for _, row := range risks {
+		d, _ := row["risk_driver"].(*review.FileRiskDriver)
+		if d == nil {
+			continue
+		}
+		if driver == nil {
+			driver = newGCX(buf, tool+".risk_driver", []string{
+				"file", "id", "kind", "line", "direct", "second_hop", "affected", "test_file_count", "lower_bound", "truncated",
+			})
+		}
+		file, _ := row["file"].(string)
+		if err := driver.WriteRow(file, d.ID, d.Kind, d.Line, d.Direct, d.SecondHop, d.Affected, d.TestFileCount, d.LowerBound, d.Truncated); err != nil {
+			return err
+		}
+	}
+	if driver != nil {
+		if err := driver.Close(); err != nil {
+			return err
+		}
+	}
+
+	var uncovered *wire.Encoder
+	for _, row := range risks {
+		counts, _ := row["uncovered_by_kind"].(map[string]int)
+		if len(counts) == 0 {
+			continue
+		}
+		if uncovered == nil {
+			uncovered = newGCX(buf, tool+".uncovered_by_kind", []string{"file", "kind", "count"})
+		}
+		file, _ := row["file"].(string)
+		kinds := make([]string, 0, len(counts))
+		for kind := range counts {
+			kinds = append(kinds, kind)
+		}
+		sort.Strings(kinds)
+		for _, kind := range kinds {
+			if err := uncovered.WriteRow(file, kind, counts[kind]); err != nil {
+				return err
+			}
+		}
+	}
+	if uncovered != nil {
+		return uncovered.Close()
+	}
+	return nil
 }
 
 // joinInts renders a slice of ints as a comma-joined string for GCX1
