@@ -10,12 +10,12 @@ the operational side.
 - A **family** is every checkout that shares one Git common dir.
 - The family has one **primary corpus**. It should be the trunk
   (default-branch) checkout.
-- Every other linked worktree is an **automatic checkout** composed over the
-  primary. It needs no `track`: `gortex track <linked-worktree>` warns and
-  returns without a config change or track request. To intentionally build a
-  separate graph, `gortex track --as-worktree <path>` creates a **dedicated
-  corpus** — a full duplicate index, named `<family-base>@<admin-name>` from
-  the Git worktree metadata.
+- After a family is registered, its other linked worktrees are **automatic
+  checkouts** by default. They compose over the primary and need no `track`.
+  Plain `gortex track <linked-worktree>` warns and returns without changing
+  tracking. To build a **dedicated corpus** for a linked checkout, use
+  `gortex track --as-worktree <path>`. The default name for that corpus is
+  derived from `<family-base>@<admin-name>` using Git worktree metadata.
 - Agent sessions bind to a checkout at start (the session CWD). An existing
   session keeps its binding when another worktree is created; to use the new
   worktree, start a new session in it or select its view explicitly with
@@ -24,25 +24,36 @@ the operational side.
 
 ## Recommended setup for a new worktree
 
+Set `trunk` to the absolute path of the tracked trunk checkout and `dest` to the
+absolute path where you want the new worktree. Set `branch` to the new branch
+name.
+
 ```sh
-git worktree add -b "$branch" "$dest"
-# ...project setup (copy env files, install deps)...
+git -C "$trunk" worktree add -b "$branch" "$dest"
+```
+
+After the worktree is created, reconcile its family and inspect the new checkout.
+
+```sh
 if command -v gortex >/dev/null; then
-  gortex repos reconcile "$dest" --index "$trunk" >/dev/null || true
-  gortex repos explain-view "$dest" --index "$trunk" | sed -n '2p;4p;5p' || true
-  echo "Gortex: start a new agent session in $dest; sessions bind to a checkout at start."
+  gortex repos reconcile "$trunk" --index "$trunk" &&
+    gortex repos explain-view "$dest" --index "$trunk"
 fi
 ```
 
-- `--index` must name a tracked checkout, for example the trunk worktree.
-  `--index "$dest"` fails with "has not bound the worktree ... to a view",
-  because the new worktree is not tracked.
+- The first `reconcile` argument identifies the registered family. Use the
+  tracked trunk because the new checkout may still be absent from the catalog.
+  The first `explain-view` argument identifies the path to inspect.
+- `--index "$trunk"` explicitly relays both commands through a tracked checkout.
+  Checkout commands can also relay from an unbound linked worktree through a
+  tracked member of the same family.
 - The script never runs `track`, `untrack`, `set-primary`, `forget`, or a
   daemon restart.
 
 ## Verify
 
-`gortex repos explain-view <worktree> --index <trunk>` shows:
+When the automatic checkout is ready,
+`gortex repos explain-view <worktree> --index <trunk>` shows these fields.
 
 - `checkout: <admin-name> (<checkout-id>)  automatic/checkout_ready`;
 - `answers from:` the trunk corpus (its repo prefix and graph id);
@@ -50,14 +61,21 @@ fi
 - `composed: true`.
 
 `gortex repos families --index <trunk>` lists the trunk corpus as the family's
-primary.
+primary. While discovery or publication is pending, check `reason:` in the
+explanation and run `explain-view` again once the checkout is ready.
 
 ## Recover
 
-- **Wrong primary:** `gortex repos set-primary <trunk>` previews the move (the
-  incumbent, the family's epoch, whether the move would be accepted, and every
-  automatic checkout that has to rebuild its layers); rerun with `--confirm`
-  to apply it.
+- **Wrong primary:** Set `trunk` to the default-branch checkout's absolute path
+  and `relay` to the absolute path of a tracked member of the family.
+  Run `gortex repos families --family "$relay" --index "$relay"` and match the
+  trunk checkout's `graph=` ID to a dedicated graph with `served=true`. If trunk
+  is automatic and has no corpus of its own, run
+  `gortex track --as-worktree --wait "$trunk"` and check `families` again after
+  indexing. Once trunk's dedicated corpus is served, run
+  `gortex repos set-primary "$trunk" --index "$relay"` to preview the current
+  primary, the epoch, and the affected checkouts. Review the preview and check
+  that it reports `ready: true` before rerunning the command with `--confirm`.
 - **Dedicated duplicate graphs:** `gortex untrack <worktree>` for each one.
   When the family can still serve the checkout, `untrack` demotes it into the
   family's automatic lane outright. A plan that would remove rows — a primary
@@ -68,17 +86,19 @@ primary.
 - **Agent session refused after any mode change** (`repository not tracked`,
   or a stale mutation view): start a new session. Sessions bind to a checkout
   at start.
-- **A read reporting the route still rebuilding right after a write:** the
-  route rebuilds after every write. Check the write's receipt with the
-  `mutation_status` tool (pass its `mutation_id`) and retry the read.
+- **A read reporting the route still rebuilding after a write:** disk changes
+  can finish before graph publication. If the write returned a receipt ID,
+  query `change` with `operation:"receipt"` and `options.receipt` (or legacy
+  `mutation_status` with `receipt`). Retry the graph-dependent read when the
+  route is ready.
 
 ## Bare repositories
 
 In the common layout `git clone --bare <url> repo/.git` with worktrees
 `repo/main`, `repo/<branch>`, running `gortex init`, `gortex track` or
 `gortex mcp --index` in `repo/` acts on the worktree that has the
-repository's HEAD branch checked out. See [cli.md](cli.md) for the full
-mapping rules.
+repository's HEAD branch checked out, or on its only worktree. See
+[cli.md](cli.md) for the full mapping rules.
 
 ## See also
 
