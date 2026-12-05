@@ -617,7 +617,8 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 	payload := reviewPayload(report)
 
 	if s.isGCX(ctx, req) {
-		return s.gcxResponseWithBudget(req)(encodeReview(payload))
+		budget, _ := gcxPayloadBudget(req)
+		return s.gcxResponseWithBudget(req)(encodeReview(payload, budget))
 	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(payload)
@@ -1258,7 +1259,8 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	payload := reviewPackPayload(env)
 
 	if s.isGCX(ctx, req) {
-		return s.gcxResponseWithBudget(req)(encodeReviewPack(payload))
+		budget, _ := gcxPayloadBudget(req)
+		return s.gcxResponseWithBudget(req)(encodeReviewPack(payload, budget))
 	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(payload)
