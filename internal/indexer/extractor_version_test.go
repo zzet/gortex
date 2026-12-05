@@ -282,11 +282,16 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@3"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@4"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.H"), merkleSaltFor("plain.c")+"|cpp@3"; got != want {
-			t.Errorf("C/C++ header extractor salt = %q, want %q", got, want)
+		for _, path := range []string{"include/widget.H", "src/widget.C"} {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@4"; got != want {
+				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
+			}
+		}
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@4"; got != want {
+			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
 			t.Errorf("unmapped extension salt = %q, want empty", got)
@@ -305,6 +310,11 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 		if got := ExtractorLangForFile("include/widget.hxx"); got != "cpp" {
 			t.Errorf("ExtractorLangForFile(.hxx) = %q, want cpp", got)
+		}
+		for path, want := range map[string]string{"src/widget.C": "cpp", "include/widget.H": "cpp", "src/widget.c": "c", "include/widget.h": "c"} {
+			if got := ExtractorLangForFile(path); got != want {
+				t.Errorf("ExtractorLangForFile(%s) = %q, want %q", path, got, want)
+			}
 		}
 		if got := ExtractorLangForFile("README.zzz"); got != "" {
 			t.Errorf("ExtractorLangForFile(unknown) = %q, want \"\"", got)
