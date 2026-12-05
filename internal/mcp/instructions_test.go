@@ -140,7 +140,9 @@ func TestStateAwareInstructionsChecksAdmissionErrors(t *testing.T) {
 
 	// A retryable failure is a checkout still being admitted: the session
 	// keeps the ordinary instructions behind a loading preamble.
-	busy := func(context.Context, string) (bool, error) { return false, indexer.ErrCheckoutMutationBusy }
+	busy := func(context.Context, string) (automaticCheckoutScope, error) {
+		return automaticCheckoutScope{}, indexer.ErrCheckoutMutationBusy
+	}
 	for _, base := range []string{serverInstructions, codingAgentInstructions} {
 		got = v.srv.stateAwareInstructionsWithCheckout(t.Context(), v.worktreeRoot, base, busy)
 		require.True(t, strings.HasPrefix(got, ServerInstructionsCheckoutLoading(v.worktreeRoot, "view_building")), got)

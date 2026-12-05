@@ -115,17 +115,25 @@ func newViewStack(t *testing.T) *viewStack {
 // bare path gets no shortcut past it.
 func newViewStackWithRepos(t *testing.T, includeOther bool) *viewStack {
 	t.Helper()
-	return buildViewStack(t, includeOther, false)
+	return buildViewStack(t, includeOther, false, false)
 }
 
 // newViewStackWithSibling adds a "sibling" repo in the worktree family's own
 // workspace, so a worktree session has a second repository it may read.
 func newViewStackWithSibling(t *testing.T) *viewStack {
 	t.Helper()
-	return buildViewStack(t, true, true)
+	return buildViewStack(t, true, true, false)
 }
 
-func buildViewStack(t *testing.T, includeOther, includeSibling bool) *viewStack {
+// newViewStackWithNestedWorktree places the automatic worktree inside the
+// "other" repository's root, the layout of a .worktrees folder under a
+// separately tracked checkout of a different workspace.
+func newViewStackWithNestedWorktree(t *testing.T) *viewStack {
+	t.Helper()
+	return buildViewStack(t, true, false, true)
+}
+
+func buildViewStack(t *testing.T, includeOther, includeSibling, nestInOther bool) *viewStack {
 	t.Helper()
 	base := t.TempDir()
 	repoRoot := writeViewRepo(t, filepath.Join(base, "repo"), "main-ws", map[string]string{
@@ -148,8 +156,19 @@ func buildViewStack(t *testing.T, includeOther, includeSibling bool) *viewStack 
 		repos = append(repos, config.RepoEntry{Path: siblingRoot, Name: "sibling"})
 	}
 	worktreeRoot := filepath.Join(base, "wt")
+	if nestInOther {
+		worktreeRoot = filepath.Join(otherRoot, ".worktrees", "wt")
+	}
 	if err := os.MkdirAll(worktreeRoot, 0o755); err != nil {
 		t.Fatalf("mkdir worktree: %v", err)
+	}
+	if nestInOther {
+		// A linked worktree carries a .git file, which is what tells a folder
+		// inside the enclosing repository apart from that repository's own files.
+		gitFile := "gitdir: " + filepath.Join(repoRoot, ".git", "worktrees", "wt") + "\n"
+		if err := os.WriteFile(filepath.Join(worktreeRoot, ".git"), []byte(gitFile), 0o644); err != nil {
+			t.Fatalf("write worktree .git file: %v", err)
+		}
 	}
 
 	dbPath := filepath.Join(base, "store.sqlite")
