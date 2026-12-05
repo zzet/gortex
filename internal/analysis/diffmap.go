@@ -3,7 +3,9 @@ package analysis
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -14,6 +16,28 @@ import (
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
 )
+
+// ErrNotInWorkTree reports a diff root that is not inside a git work tree.
+//
+// Git cannot answer a diff for such a root, but Gortex indexes one normally, so
+// callers separate this from a diff that ran and found nothing: the caller can
+// point the agent at `ranges`, which reads the graph instead of git.
+var ErrNotInWorkTree = errors.New("not inside a git work tree")
+
+// insideWorkTree reports whether dir is inside a git work tree. Git resolves
+// `.git` upwards, so a nested root counts and a plain folder does not.
+func insideWorkTree(dir string) bool {
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
 
 // DiffHunk represents a changed range in a file.
 //
@@ -94,6 +118,9 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 	}
 	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, err
+	}
+	if !insideWorkTree(repoRoot) {
+		return nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
 	}
 	args := buildDiffArgs(scope, baseRef)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -462,6 +489,9 @@ func parseNewStart(line string) (int, bool) {
 func MapGitDiffWithLines(g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*DiffResult, map[string][]HunkLine, error) {
 	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, nil, err
+	}
+	if !insideWorkTree(repoRoot) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
 	}
 	args := buildDiffArgsWithContext(scope, baseRef)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
