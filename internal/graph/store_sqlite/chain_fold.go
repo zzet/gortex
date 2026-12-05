@@ -442,12 +442,8 @@ func foldCause(ctx context.Context, err error) error {
 
 // walOverFoldMark reports whether a step must not start now.
 func (s *Store) walOverFoldMark(now time.Time) bool {
-	mark := s.WALWriteMark()
-	if !mark.Valid {
-		return false
-	}
 	_ = now
-	return int64(mark.MxFrame)*(int64(mark.PageSize)+walFrameHeaderBytes) > chainFoldWALMark
+	return s.WALWriteMark().LogBytes() > chainFoldWALMark
 }
 
 func (f *ChainFold) targetDuration() time.Duration {

@@ -118,27 +118,95 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // BuildClaimedDedicatedBase consumes the positive reserved generation rather
 // than allocating a second one. It is an initial-full-snapshot primitive, not
 // the later incremental committed-base advancement path.
+//
+// A copy that yields to queued writers is retried after each delay in
+// claimedBaseCopyRetryBackoff, and the build falls back to one cooperative
+// re-parse only when the last retry yields too, or when the write-ahead log is
+// already past claimedBaseCopyRetryLogCeiling. The fixed number of retries is
+// what keeps a busy store from starving the build by restarting the copy
+// forever; the re-parse writes in bounded batches and cannot be starved.
 func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest) (int64, BuildReport, error) {
-	generation, report, err := b.buildClaimedDedicatedBase(ctx, request, true)
-	if !errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
-		return generation, report, err
+	generationID := request.Claim.GenerationID
+	retryBackoff := claimedBaseCopyRetryBackoff
+	if b != nil && b.copyRetryBackoff != nil {
+		retryBackoff = b.copyRetryBackoff
 	}
-	if err := ctx.Err(); err != nil {
-		return generation, report, err
+	attempts := 0
+	var refused string
+	for {
+		attempts++
+		generation, report, err := b.buildClaimedDedicatedBase(ctx, request, "")
+		if !errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
+			return generation, report, err
+		}
+		if err := ctx.Err(); err != nil {
+			return generation, report, err
+		}
+		// The attempt has synchronously rolled back and closed its bulk window.
+		// Every retry re-enters all claim and source guards on the same
+		// reservation.
+		fields := []zap.Field{zap.Int64("generation", generationID), zap.Int("attempt", attempts),
+			zap.String("yield", claimedBaseYieldReason(err))}
+		if attempts > len(retryBackoff) {
+			refused = fmt.Sprintf("the copy yielded to queued writers on all %d attempts", attempts)
+			b.Logger.Info("initial committed base copy yielded on its last attempt; reparse in cooperative batches", fields...)
+			break
+		}
+		if logBytes := b.Store.WALWriteMark().LogBytes(); logBytes > claimedBaseCopyRetryLogCeiling {
+			refused = fmt.Sprintf("the copy yielded to queued writers after %d attempts, and the write-ahead log holds %d bytes, over the %d-byte retry ceiling",
+				attempts, logBytes, claimedBaseCopyRetryLogCeiling)
+			b.Logger.Info("initial committed base copy yielded and the write-ahead log is over the retry ceiling; reparse in cooperative batches",
+				append(fields, zap.Int64("wal_bytes", logBytes))...)
+			break
+		}
+		backoff := retryBackoff[attempts-1]
+		b.Logger.Info("initial committed base copy yielded; retrying the copy", append(fields, zap.Duration("backoff", backoff))...)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return generation, report, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	b.Logger.Info("initial committed base copy yielded; reparse in cooperative batches", zap.Int64("generation", request.Claim.GenerationID))
-	// The first attempt has synchronously rolled back and closed its bulk
-	// window. Re-enter all claim/source guards, retaining the same reservation.
-	// Exactly one reparse avoids starvation from repeatedly restarting a copy.
-	return b.buildClaimedDedicatedBase(ctx, request, false)
+	return b.buildClaimedDedicatedBase(ctx, request, refused)
 }
 
-func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest, allowCopy bool) (builtGeneration int64, builtReport BuildReport, buildErr error) {
+// claimedBaseCopyRetryBackoff is the wait before each retry of a claimed base
+// copy that yielded to queued writers: five retries, so six copy attempts in
+// all, about 31 s of waiting, before the re-parse.
+var claimedBaseCopyRetryBackoff = []time.Duration{
+	time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second,
+}
+
+// claimedBaseCopyRetryLogCeiling: no copy is retried when the committed
+// write-ahead log since its last reset is already past this. A yielded copy
+// rolls back and adds nothing to it (the next writer reuses the space its
+// frames took), so the figure grows with other writers' commits, not with
+// the number of attempts.
+const claimedBaseCopyRetryLogCeiling int64 = 2 << 30
+
+// claimedBaseYieldReason names why a copy yielded, for the attempt's log line.
+func claimedBaseYieldReason(err error) string {
+	var yield *store_sqlite.GenerationCopyYield
+	if errors.As(err, &yield) {
+		return fmt.Sprintf("%d writer(s) queued", yield.QueuedWriters)
+	}
+	return "queued writer"
+}
+
+// buildClaimedDedicatedBase runs one attempt. copyRefused, when not empty, is
+// why the copy route may not be taken (the copy yielded on every attempt); the
+// attempt then re-parses and logs that reason.
+func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest, copyRefused string) (builtGeneration int64, builtReport BuildReport, buildErr error) {
 	started := time.Now()
 	claim := request.Claim
 	if ctx == nil || b == nil || b.Store == nil || b.Registry == nil || b.Logger == nil {
 		return 0, BuildReport{}, fmt.Errorf("indexer: claimed base requires context, store, registry and logger")
 	}
+	// A startup publication's watcher start waits for this; see
+	// InitialBasePublisher.JoinFirstCopyAttempts.
+	settleFirstCopy := firstCopySettled(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, BuildReport{}, err
 	}
@@ -232,7 +300,7 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		adopted = false
 	} else {
 		takeCopy, zeroState, why = b.claimedBaseCopyPlan(ctx, handle, request.RootPath, req.RepoPrefix,
-			identity.TreeOID, identity.ExtractorVersions, hasCopier && allowCopy)
+			identity.TreeOID, identity.ExtractorVersions, hasCopier, copyRefused)
 	}
 	if takeCopy {
 		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState)
@@ -264,6 +332,11 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		zap.String("graph", claim.Desire.Authority.GraphID),
 		zap.String("route", routeName),
 		zap.String("reason", why))
+	if !takeCopy {
+		// Neither a re-parse nor a resumed payload copies generation 0, and
+		// holding the watchers through either would only delay live edits.
+		settleFirstCopy()
+	}
 	// A shutdown inside this build keeps the reservation for the next start
 	// (builder_dedicated_claimed_resume.go).
 	// Cancel only this attempt after an internally yielded copy, preserving its
@@ -324,8 +397,12 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 			return nil, buildPlan{}, BuildReport{}, err
 		}
 		target, plan, report, err := route(ctx)
+		if takeCopy {
+			// The copy has committed, yielded or failed.
+			settleFirstCopy()
+		}
 		if errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
-			cancelAttempt(store_sqlite.ErrGenerationCopyYielded)
+			cancelAttempt(err)
 			// Close before the build flight wakes followers: every retry must
 			// observe the released bulk owner, not merely the rolled-back tx.
 			if closeErr := window.close(); closeErr != nil {
@@ -729,9 +806,12 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	handle *store_sqlite.Store,
 	rootPath, repoPrefix, treeOID, extractorVersions string,
 	copierPresent bool,
+	copyRefused string,
 ) (bool, graph.RepoIndexState, string) {
 	var none graph.RepoIndexState
 	switch {
+	case copyRefused != "":
+		return false, none, copyRefused
 	case !copierPresent:
 		return false, none, "no generation copy primitive on this store"
 	case rootPath == "" || treeOID == "":
