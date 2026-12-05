@@ -192,3 +192,70 @@ func TestImportPreambleRetainsAncestryAndRefusesMovedInputs(t *testing.T) {
 		})
 	}
 }
+
+// TestImportPreambleDeclinesWhenTheRoutedCommitCannotBeOpened covers a routed
+// commit layer whose ancestry no longer materializes, for example one built
+// over a base the family's graph owner has since replaced. The preamble is a
+// read-only hint, so it must hand the cycle back to ordinary admission rather
+// than fail the reconcile that would rebuild that layer.
+func TestImportPreambleDeclinesWhenTheRoutedCommitCannotBeOpened(t *testing.T) {
+	requireTrustedChangeStampsUpFront(t)
+	oldPaths := importInteractivePaths
+	importInteractivePaths = 2
+	t.Cleanup(func() { importInteractivePaths = oldPaths })
+	f := newCommittedBaseFixture(t)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	if out := c.reconcile(t.Context()); out.Err != nil {
+		t.Fatal(out.Err)
+	}
+	requireImportReadSetProof(t, c)
+	for i := 0; i < 4; i++ {
+		builderWriteFile(t, f.worktree, fmt.Sprintf("unopenable_%d.go", i), fmt.Sprintf("package fixture\nfunc Unopenable%d() {}\n", i))
+	}
+	sample, err := c.sampler.Sample(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := f.route()
+	commit, found := f.generation(route.CommitGenerationID)
+	if !found || commit.BaseGenerationID <= 0 {
+		t.Fatal("fixture routed no commit layer over a committed base")
+	}
+	if err := f.catalog.SetViewGenerationState(t.Context(), commit.BaseGenerationID, store_sqlite.ViewGenerationFailed); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.generationLayerReader(t.Context(), route.CommitGenerationID); err == nil {
+		t.Fatal("fixture commit layer still opens; the test would not reach the failure")
+	}
+	heldBefore := c.leases.Held()
+	gate := NewViewBuildGate()
+	gate.Open()
+	release, err := gate.Acquire(t.Context(), ViewBuildBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { release() }()
+	lane := &importBuildLane{
+		gate:   gate,
+		detach: func() bool { release(); release = func() {}; return true },
+		resume: func(ctx context.Context, _ bool) (context.Context, error) {
+			next, err := gate.Acquire(ctx, ViewBuildBackground)
+			if err == nil {
+				release = next
+			}
+			return ctx, err
+		},
+	}
+	ctx := context.WithValue(t.Context(), importBuildLaneKey{}, lane)
+	finish, err := c.prepareImportPreamble(ctx, sample, route)
+	if err != nil {
+		t.Fatalf("an unopenable routed commit failed the preamble: %v", err)
+	}
+	finish()
+	if lane.detached || !gate.Stats().Active || lane.preparationRelease != nil {
+		t.Fatal("a declined preamble did not return the cycle to ordinary admission")
+	}
+	if c.leases.Held() != heldBefore {
+		t.Fatalf("a declined preamble leaked leases: before=%d after=%d", heldBefore, c.leases.Held())
+	}
+}
