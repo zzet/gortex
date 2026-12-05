@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -95,14 +96,22 @@ const (
 	// maintenanceDenseIndexRepair rebuilds the dense indexes an unsealed cold
 	// window left missing (dense_index_repair.go).
 	maintenanceDenseIndexRepair maintenanceJob = "dense_index_repair"
+	// maintenanceIncrementalVacuum is one bounded incremental_vacuum slice or
+	// the Windows file truncation that follows a reclamation pass
+	// (store_incremental_vacuum.go).
+	maintenanceIncrementalVacuum maintenanceJob = "incremental_vacuum"
 )
 
 // preemptible reports whether a job in flight may be asked to yield the lane.
-// Only the statistics pass may: it is resumable by construction (a cancelled
-// cooperative refresh keeps its cursor and continues at the next boundary) and
-// nothing waits on its result. The two whole-file rewrites are neither — a
-// half-done VACUUM or TRUNCATE is not a thing the lane can ask for.
-func (j maintenanceJob) preemptible() bool { return j == maintenancePlannerStats }
+// The statistics pass and an incremental-vacuum slice may: both are resumable
+// by construction (a cancelled cooperative refresh keeps its cursor, and each
+// committed slice is durable on its own, so the next one simply continues from
+// the freelist that is left) and nothing waits on their result. The whole-file
+// rewrites are neither — a half-done VACUUM or TRUNCATE is not a thing the lane
+// can ask for.
+func (j maintenanceJob) preemptible() bool {
+	return j == maintenancePlannerStats || j == maintenanceIncrementalVacuum
+}
 
 // priority reports whether a job pre-empts the pre-emptible one. The two
 // whole-file jobs do, because each arrives on a latency budget shorter than a
@@ -167,6 +176,16 @@ const (
 // the post-token quiescence wait, or inside its SQL — and not only for the
 // last of those three.
 func (s *Store) runMaintenance(ctx context.Context, job maintenanceJob, quiesce bool, fn func(context.Context) error) error {
+	return s.runMaintenanceTracked(ctx, job, quiesce, nil, fn)
+}
+
+// runMaintenanceTracked is runMaintenance that also reports, through
+// preempted (when non-nil), whether a priority job asked THIS pass to yield.
+// The answer is recorded on every exit path, including the quiescence and
+// lane-token deferrals, so a caller can re-owe exactly the work its own pass
+// abandoned rather than inferring it from a store-wide counter another
+// pre-emptible pass may have moved.
+func (s *Store) runMaintenanceTracked(ctx context.Context, job maintenanceJob, quiesce bool, preempted *bool, fn func(context.Context) error) error {
 	if s.coreless() {
 		return errMaintenanceNoCore
 	}
@@ -188,8 +207,16 @@ func (s *Store) runMaintenance(ctx context.Context, job maintenanceJob, quiesce 
 	// starvation this lane's priority rule exists to prevent, so the
 	// registration has to cover the waits and not just the SQL.
 	runCtx, stopPass := ctx, func() {}
+	var handle *maintenancePassHandle
 	if job.preemptible() {
-		runCtx, stopPass = s.beginPreemptiblePass(ctx)
+		runCtx, handle, stopPass = s.beginPreemptiblePass(ctx)
+		// Registered before the stopPass defer so LIFO teardown unregisters
+		// the handle first and the answer is final when it is read.
+		defer func() {
+			if preempted != nil {
+				*preempted = handle.preempted.Load()
+			}
+		}()
 		defer stopPass()
 	}
 	deadline := time.Now().Add(maintenanceQuiesceTimeout)
@@ -214,6 +241,8 @@ func (s *Store) runMaintenance(ctx context.Context, job maintenanceJob, quiesce 
 	if quiesce {
 		if err := s.awaitMaintenanceQuiescence(runCtx, job, deadline); err != nil {
 			s.maintenanceDeferrals.Add(1)
+			// Unregister while the token is still held, as below.
+			stopPass()
 			return err
 		}
 	}
@@ -229,13 +258,22 @@ func (s *Store) runMaintenance(ctx context.Context, job maintenanceJob, quiesce 
 	// pass's handle at a moment when the token it names is already free —
 	// which would cost a pre-emption count and re-owe a pass that finished.
 	stopPass()
+	// A pass that failed because it was asked to yield is a deferral, never a
+	// fault: classify it so callers treat it as skip-and-retry.
+	if handle != nil && runErr != nil && handle.preempted.Load() && ctx.Err() == nil &&
+		!errors.Is(runErr, ErrMaintenanceBusy) {
+		runErr = fmt.Errorf("%w: %s: preempted: %w", ErrMaintenanceBusy, job, runErr)
+	}
 	return runErr
 }
 
 // maintenancePassHandle is one pre-emptible pass's cancel, held by identity so
-// the pass that unregisters is always the pass that registered.
+// the pass that unregisters is always the pass that registered. preempted
+// records that a priority job asked this pass, and not merely some pass, to
+// yield.
 type maintenancePassHandle struct {
-	cancel context.CancelFunc
+	cancel    context.CancelFunc
+	preempted atomic.Bool
 }
 
 // beginPreemptiblePass registers the job about to enter the lane as the pass a
@@ -248,47 +286,59 @@ type maintenancePassHandle struct {
 // here — but a pass CLAIMED a moment before that job arrived is already on its
 // way and finds no mark to read at claim time. Between the claim returning
 // true and this lock there is therefore a window in which a priority job can
-// take maintenanceSched, find maintenancePass still nil, and have nothing to
+// take maintenanceSched, find no registered pass, and have nothing to
 // cancel. A pass landing in that window must yield on its own rather than run
 // the checkpoint's whole budget out from under it.
-func (s *Store) beginPreemptiblePass(ctx context.Context) (context.Context, func()) {
+//
+// More than one pre-emptible pass can be registered at once (the statistics
+// pass and an incremental-vacuum slice), so the registry is a set keyed by
+// handle identity: no registration clobbers another.
+func (s *Store) beginPreemptiblePass(ctx context.Context) (context.Context, *maintenancePassHandle, func()) {
 	passCtx, cancel := context.WithCancel(ctx)
 	handle := &maintenancePassHandle{cancel: cancel}
 	s.maintenanceSched.Lock()
 	yield := s.maintenancePriority > 0
-	if !yield {
-		s.maintenancePass = handle
+	if yield {
+		handle.preempted.Store(true)
+		s.maintenancePreemptions.Add(1)
+	} else {
+		if s.maintenancePassesActive == nil {
+			s.maintenancePassesActive = make(map[*maintenancePassHandle]struct{})
+		}
+		s.maintenancePassesActive[handle] = struct{}{}
 	}
 	s.maintenanceSched.Unlock()
 	if yield {
-		s.maintenancePreemptions.Add(1)
 		cancel()
 	}
-	return passCtx, func() {
+	return passCtx, handle, func() {
 		s.maintenanceSched.Lock()
-		if s.maintenancePass == handle {
-			s.maintenancePass = nil
-		}
+		delete(s.maintenancePassesActive, handle)
 		s.maintenanceSched.Unlock()
 		cancel()
 	}
 }
 
 // beginPriorityMaintenance marks a whole-file job as waiting for or holding
-// the lane and asks the statistics pass in flight, if any, to yield. The
-// returned call retracts the mark; it is idempotent, and the last mark to be
-// retracted re-posts the signal for a pass the worker declined to start.
+// the lane and asks every pre-emptible pass in flight to yield. The returned
+// call retracts the mark; it is idempotent, and the last mark to be retracted
+// re-posts the signal for a pass the worker declined to start.
 //
-// The pass is cleared from the handle as it is cancelled, so a second priority
-// job arriving behind the first neither cancels twice nor double-counts.
+// The passes are taken out of the registry as they are cancelled, so a second
+// priority job arriving behind the first neither cancels twice nor
+// double-counts. Each handle is marked pre-empted under maintenanceSched, so a
+// pass unregistering concurrently reads a settled answer.
 func (s *Store) beginPriorityMaintenance() func() {
 	s.maintenanceSched.Lock()
 	s.maintenancePriority++
-	handle := s.maintenancePass
-	s.maintenancePass = nil
-	s.maintenanceSched.Unlock()
-	if handle != nil {
+	handles := s.maintenancePassesActive
+	s.maintenancePassesActive = nil
+	for handle := range handles {
+		handle.preempted.Store(true)
 		s.maintenancePreemptions.Add(1)
+	}
+	s.maintenanceSched.Unlock()
+	for handle := range handles {
 		handle.cancel()
 	}
 	var once sync.Once
@@ -667,21 +717,21 @@ func (s *Store) runMaintenanceLane(ctx context.Context, signal <-chan struct{}, 
 		}
 
 		s.maintenancePasses.Add(1)
-		// Sampled around the pass rather than plumbed out of it: the pass's
-		// own context is cancelled by whoever pre-empts it, and this worker
-		// only needs to know that it happened, so that the refresh the pass
-		// abandoned is owed again.
-		preemptions := s.maintenancePreemptions.Load()
+		// Reported by this pass's own handle rather than sampled from the
+		// store-wide pre-emption counter: an incremental-vacuum slice yielding
+		// at the same moment moves that counter too, and must not make this
+		// worker re-owe a refresh that finished.
+		wasPreempted := false
 		// The error is deliberately dropped, for the same reason every other
 		// planner-statistics call site drops it: a store that could not
 		// refresh its statistics plans through the cost model it already had,
 		// and a deferral is already counted.
-		_ = s.runMaintenance(ctx, maintenancePlannerStats, true, func(ctx context.Context) error {
+		_ = s.runMaintenanceTracked(ctx, maintenancePlannerStats, true, &wasPreempted, func(ctx context.Context) error {
 			_, err := s.EnsurePlannerStatsFresh(ctx)
 			return err
 		})
 
-		s.releaseMaintenancePass(s.maintenancePreemptions.Load() != preemptions)
+		s.releaseMaintenancePass(wasPreempted)
 	}
 }
 
@@ -863,10 +913,30 @@ func (s *Store) vacuum(ctx context.Context) error {
 		_, err := s.writerDB.ExecContext(ctx, `VACUUM`)
 		return err
 	}
-	return s.withVacuumConnection(ctx, func(conn *sql.Conn) error {
+	err := s.withVacuumConnection(ctx, func(conn *sql.Conn) error {
+		// A VACUUM rewrites page 1, which is the only moment SQLite accepts an
+		// auto_vacuum change on an existing file: a legacy auto_vacuum=0 store
+		// upgrades to INCREMENTAL here, once, and from then on reclaims its
+		// freelist in bounded slices without another full rewrite.
+		if _, err := conn.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+			return err
+		}
 		_, err := conn.ExecContext(ctx, `VACUUM`)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	// The VACUUM ran on a dedicated connection. Make the writer re-read page
+	// 1 now, while writeMu is still held, so its cached header (auto_vacuum
+	// included) matches the rewritten file before the next incremental
+	// slice. Best effort, on its own short budget: a caller cancelling just
+	// after a successful VACUUM must not turn it into a failure.
+	refreshCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var one int
+	_ = s.writerDB.QueryRowContext(refreshCtx, `SELECT 1 FROM sqlite_schema LIMIT 1`).Scan(&one)
+	return nil
 }
 
 // errWALResidueHandedOff reports that a residue drain found the log held by a

@@ -101,6 +101,38 @@ func sqliteWriterDSN(path string) string {
 	return sqliteDSN(path, params)
 }
 
+// stampNewStoreAutoVacuum gives a brand-new file-backed store
+// auto_vacuum=INCREMENTAL, so PRAGMA incremental_vacuum can later return its
+// freelist to the filesystem in bounded slices (store_incremental_vacuum.go).
+//
+// It runs once, before the writer pool opens, and only when the file does not
+// exist yet or is empty: page 1 fixes the mode, and switching to WAL writes
+// page 1, so the pragma has to come first on a connection of its own. It is
+// deliberately not a writer DSN pragma: PRAGMA auto_vacuum=INCREMENTAL opens a
+// write transaction on every connection that runs it and rewrites page 1 on a
+// store already in that mode, so every writer connection would append a WAL
+// frame. An existing auto_vacuum=NONE store is left alone and upgrades at its
+// next VACUUM (Store.vacuum). URI and in-memory opens keep SQLite's default.
+func stampNewStoreAutoVacuum(path string) error {
+	if isMemoryPath(path) || strings.HasPrefix(path, "file:") {
+		return nil
+	}
+	if info, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return nil // let the ordinary open report it
+		}
+	} else if info.Size() > 0 {
+		return nil
+	}
+	db, err := openSQLiteStoreDB(sqliteDSN(path, sqliteBusyPragma+"&_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)"))
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	// The connector applies both pragmas as the connection opens.
+	return errors.Join(db.Ping(), db.Close())
+}
+
 type sqliteWALFileState struct {
 	size         int64
 	modTimeNanos int64
