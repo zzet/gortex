@@ -253,14 +253,18 @@ func TestUpgradeMigrationFailureDoesNotFailTheUpgrade(t *testing.T) {
 }
 
 // TestUpgradeFollowUpsListConfigOnlyWhenNotDone keeps the closing advice
-// honest: it must not tell the user to run the step just performed.
+// honest: it must not tell the user to run the step just performed, and every
+// printed follow-up command must resolve through the root Cobra command.
 func TestUpgradeFollowUpsListConfigOnlyWhenNotDone(t *testing.T) {
 	var done bytes.Buffer
 	upgradeFollowUps(&done, true, true)
 	if strings.Contains(done.String(), "gortex install") {
 		t.Errorf("config was refreshed; do not ask for it again:\n%s", done.String())
 	}
-	if !strings.Contains(done.String(), "gortex index .") {
+	if strings.Contains(done.String(), "gortex index .") {
+		t.Errorf("unknown legacy command must not be recommended:\n%s", done.String())
+	}
+	if !strings.Contains(done.String(), upgradeFollowUpReindex) {
 		t.Errorf("reindex advice is unconditional:\n%s", done.String())
 	}
 
@@ -269,6 +273,59 @@ func TestUpgradeFollowUpsListConfigOnlyWhenNotDone(t *testing.T) {
 	if !strings.Contains(skipped.String(), "gortex install") {
 		t.Errorf("a dry run still owes the config step:\n%s", skipped.String())
 	}
+
+	// Verify that every printed follow-up line resolves cleanly as a CLI command.
+	for _, line := range strings.Split(skipped.String(), "\n") {
+		cmdText := strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
+		if !strings.HasPrefix(cmdText, "gortex ") {
+			continue
+		}
+		tokens := splitSimpleShellTokens(t, strings.TrimPrefix(cmdText, "gortex "))
+		found, rem, err := rootCmd.Find(tokens)
+		if err != nil {
+			t.Fatalf("printed command %q did not resolve: %v", cmdText, err)
+		}
+		if err := found.ParseFlags(rem); err != nil {
+			t.Fatalf("printed command %q failed flag parsing: %v", cmdText, err)
+		}
+		if err := found.Args(found, found.Flags().Args()); err != nil {
+			t.Fatalf("printed command %q failed arg validation: %v", cmdText, err)
+		}
+		if found == callCmd {
+			if _, err := lowerCallArgs(found, "", "", callArgs); err != nil {
+				t.Fatalf("printed command %q failed call arg lowering: %v", cmdText, err)
+			}
+			callArgs = nil
+		}
+	}
+}
+
+func splitSimpleShellTokens(t *testing.T, s string) []string {
+	t.Helper()
+	var tokens []string
+	var cur strings.Builder
+	inSingle := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'':
+			inSingle = !inSingle
+		case !inSingle && (c == ' ' || c == '\t'):
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if inSingle {
+		t.Fatalf("unterminated quote in %q", s)
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
 }
 
 // TestUpgradeAcceptsUpdate: "update" is what people type, and the command's
