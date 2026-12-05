@@ -568,14 +568,14 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 
 func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
 	name := req.Params.Name
-	ctx = indexer.WithPublicationStamps(ctx)
-	requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
+	ctx = s.withMutationPublicationStamps(ctx, name)
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(busyMessage("tool calls", stuck, timeout)), nil
 		},
 		func(timeout time.Duration, note *mutationCommitNote, retained *requestViewPin) (*mcp.CallToolResult, error) {
 			wait := indexer.PublicationWaitFrom(ctx)
+			requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
 			diagnostic, _ := json.Marshal(struct {
 				RequestID string `json:"request_id"`
 				indexer.PublicationWaitSnapshot

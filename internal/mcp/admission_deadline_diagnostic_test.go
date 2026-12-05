@@ -18,6 +18,7 @@ func TestAdmissionDeadlineIdentifiesRequestCheckoutAndPhase(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := newMutationServer()
+				s.facades = newFacadeRegistry()
 				s.ToolCallTimeout = time.Second
 				release, finished := make(chan struct{}), make(chan struct{})
 				defer func() { close(release); <-finished }()
@@ -28,9 +29,7 @@ func TestAdmissionDeadlineIdentifiesRequestCheckoutAndPhase(t *testing.T) {
 					<-release
 					return mcplib.NewToolResultText("late"), nil
 				}
-				req := mcplib.CallToolRequest{}
-				req.Params.Name = "admission_diagnostic_probe"
-				response, err := s.runBoundToolHandler(t.Context(), req, handler)
+				response, err := s.boundToolHandler(handler)(t.Context(), writeFileRequest(nil))
 				require.NoError(t, err)
 				require.True(t, response.IsError)
 				line, _, _ := strings.Cut(resultText(response), "\n")
