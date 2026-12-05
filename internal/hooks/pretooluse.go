@@ -33,8 +33,9 @@ type HookInput struct {
 	// the parent agent sharing the same Claude session.
 	AgentID string `json:"agent_id"`
 	// PermissionMode is the host's active permission posture
-	// ("default" / "acceptEdits" / "plan" / "bypassPermissions" / "auto").
-	// Drives the auto-approve branch for Gortex's own MCP tools.
+	// ("default" / "acceptEdits" / "plan" / "bypassPermissions" / "auto" / "dontAsk").
+	// Drives the auto-approve branch for Gortex's own MCP tools and
+	// updatedInput rewrite normalization.
 	PermissionMode string `json:"permission_mode"`
 }
 
@@ -385,7 +386,7 @@ func normalizePreToolUseOutput(host preToolUseHost, permissionMode string, outpu
 
 	switch normalized.PermissionDecision {
 	case "":
-		if host == preToolUseCodex || isPermissivePermissionMode(permissionMode) {
+		if host == preToolUseCodex || isNonInteractiveRewriteMode(permissionMode) {
 			normalized.PermissionDecision = "allow"
 		} else {
 			normalized.PermissionDecision = "ask"
@@ -449,10 +450,12 @@ func consultUnlockReason(reason string) string {
 //
 // Implemented as an allowlist — only "acceptEdits", "auto", and
 // "bypassPermissions" return true. Everything else (including "default",
-// "plan", and the empty string) returns false, so an unknown future
-// permission mode is never auto-approved by default. bypassPermissions
-// must be on the list: a rewrite carrying updatedInput (the terminal-auth
-// token) otherwise falls back to "ask", which print-mode runs reject (#841).
+// "plan", "dontAsk", and the empty string) returns false, so an unknown
+// future permission mode — or a deny-by-default mode whose allow list the
+// user manages explicitly — is never auto-approved by default.
+// bypassPermissions must be on the list: a rewrite carrying updatedInput
+// (the terminal-auth token) otherwise falls back to "ask", which print-mode
+// runs reject (#841).
 func isPermissivePermissionMode(mode string) bool {
 	switch strings.TrimSpace(mode) {
 	case "acceptEdits", "auto", "bypassPermissions":
@@ -460,6 +463,17 @@ func isPermissivePermissionMode(mode string) bool {
 	default:
 		return false
 	}
+}
+
+// isNonInteractiveRewriteMode reports whether a Claude Code PreToolUse
+// output carrying updatedInput should resolve an empty permissionDecision
+// to "allow" rather than "ask". In addition to the permissive modes,
+// "dontAsk" runs unattended without interactive prompts — emitting "ask"
+// overrides the user's allow list and blocks the call (#1915). Keeping
+// "dontAsk" out of isPermissivePermissionMode ensures non-rewrite calls
+// (including Gortex edit/write MCP tools) still follow the user's rules.
+func isNonInteractiveRewriteMode(mode string) bool {
+	return isPermissivePermissionMode(mode) || strings.TrimSpace(mode) == "dontAsk"
 }
 
 // nudgeThreshold is the number of consecutive non-symbolic fallback
