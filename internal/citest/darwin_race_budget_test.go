@@ -114,40 +114,47 @@ func TestRunnerDarwinRaceRejectsWrongPlatformBeforeMetadata(t *testing.T) {
 	}
 }
 
-func TestRunnerDarwinRaceUsesExtendedBudget(t *testing.T) {
+func TestRunnerDarwinUsesExtendedBudget(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("native macOS budget")
 	}
-	f := newFixture(t)
-	f.write("internal/indexer/watch_budget_test.go", `package indexer
+	for _, tc := range []struct{ partition, pkg, name string }{
+		{darwinRacePartition, "indexer", "TestWatchBudget"},
+		{"mcp", "mcp", "TestMCPBudget"},
+	} {
+		t.Run(tc.partition, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("internal/"+tc.pkg+"/budget_test.go", fmt.Sprintf(`package %s
 
 import (
     "testing"
     "time"
 )
 
-func TestWatchBudget(t *testing.T) {
+func %s(t *testing.T) {
     deadline, ok := t.Deadline()
     remaining := time.Until(deadline)
     if !ok || remaining < 45*time.Minute || remaining > 55*time.Minute {
-        t.Fatalf("watcher test deadline remaining = %s, want the extended 55-minute job budget", remaining)
+        t.Fatalf("test deadline remaining = %%s, want the extended 55-minute job budget", remaining)
     }
 }
-`)
-	m, err := f.planner.Plan(t.Context(), Event{Name: "workflow_dispatch", Head: f.commit()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	report, err := RunPartition(t.Context(), RunOptions{
-		Root: f.root, Partition: darwinRacePartition, SelectionFile: writeManifest(t, f, m),
-		Target: "macos-latest", Workers: 1, Env: fixtureEnv(), Output: &out,
-	})
-	if err != nil {
-		t.Fatalf("%v\n%s", err, &out)
-	}
-	if _, ran := report.Durations["indexer-race:1/1 TestWatchBudget"]; !ran {
-		t.Fatalf("watcher budget fixture did not run: %s", &out)
+`, tc.pkg, tc.name))
+			m, err := f.planner.Plan(t.Context(), Event{Name: "workflow_dispatch", Head: f.commit()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			report, err := RunPartition(t.Context(), RunOptions{
+				Root: f.root, Partition: tc.partition, SelectionFile: writeManifest(t, f, m),
+				Target: "macos-latest", Workers: 1, Env: fixtureEnv(), Output: &out,
+			})
+			if err != nil {
+				t.Fatalf("%v\n%s", err, &out)
+			}
+			if _, ran := report.Durations[tc.partition+":1/1 "+tc.name]; !ran {
+				t.Fatalf("budget fixture did not run: %s", &out)
+			}
+		})
 	}
 }
 
