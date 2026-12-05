@@ -640,6 +640,9 @@ type CheckoutCoordinator struct {
 	sourceMutationsClosing bool
 	sourceMutations        int
 	sourceMutationsDrained chan struct{}
+	// queuedMutationYield is protected by mu and exists only while a background
+	// cycle owns cycleMu but is still waiting for the shared build lane.
+	queuedMutationYield context.CancelFunc
 	// Refresh tickets observe this coordinator's existing loop; they never
 	// create a competing builder or retain request contexts.
 	refreshMu        sync.Mutex
@@ -1443,8 +1446,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	}
 	// Lock, then lane: the order every builder uses (RehomeTo, a lease's
 	// Refresh), so a lease that holds this lock while it queues for the lane is
-	// never waited on by a lane owner. The lock is held through the queue. A
-	// settled poll never gets here, and an edit on a checkout that needs a
+	// never waited on by a lane owner. A source mutation cancels a queued
+	// background wait so it can validate under the released cycle lock; it
+	// cannot interrupt an admitted build. A settled poll never gets here,
+	// and an edit on a checkout that needs a
 	// build is refused before it waits on this lock: view_building on a
 	// withdrawn route, stale on a moved HEAD or changed tree
 	// (refuseStaleAdmission). What remains behind the lock is this checkout's
@@ -1473,7 +1478,16 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
-	release, err := c.gate.AcquireRanked(ctx, priority, c.selectionRequests(), c.ticketDemand.Load)
+	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
+	release, err := c.gate.AcquireRanked(laneCtx, priority, c.selectionRequests(), c.ticketDemand.Load)
+	if finishQueue() && ctx.Err() == nil {
+		if release != nil {
+			release()
+		}
+		c.Signal("queued background cycle yielded to source mutation")
+		c.reportCheckoutCycle(ctx, through, CheckoutCycle{Rescheduled: true, YieldedTo: "source_mutation"})
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrViewBuildQueueFull) {
 			c.logger.Debug("checkout coordinator: build deferred by admission capacity",

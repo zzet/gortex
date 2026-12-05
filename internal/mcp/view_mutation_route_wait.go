@@ -47,6 +47,8 @@ func (s *Server) awaitMutationRoute(
 		err == nil || graphview.CodeOf(err) != graphview.CodeViewBuilding {
 		return view, err
 	}
+	finishWait := indexer.BeginPublicationWait(ctx, selector.CheckoutID, "checkout_route")
+	defer finishWait()
 	deadline := time.Now().Add(mutationRouteWaitCap)
 	if ctxDeadline, ok := ctx.Deadline(); ok {
 		deadline = ctxDeadline.Add(-mutationRouteWaitMargin)
