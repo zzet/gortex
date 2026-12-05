@@ -159,6 +159,7 @@ Data flow, graph schema (node and edge kinds, multi-repo fields, test taxonomy),
 | CLI reference | [cli.md](docs/cli.md) |
 | MCP tools, resources, prompts | [mcp.md](docs/mcp.md) |
 | Multi-repo workspaces | [multi-repo.md](docs/multi-repo.md) |
+| Git worktrees (setup, verification, recovery) | [worktrees.md](docs/worktrees.md) |
 | HTTP server + Web UI + MCP 2026 transport | [server.md](docs/server.md) |
 | Cross-repo API contracts | [contracts.md](docs/contracts.md) |
 | Semantic search | [semantic-search.md](docs/semantic-search.md) |
