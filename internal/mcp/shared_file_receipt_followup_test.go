@@ -292,7 +292,7 @@ func (f *sharedReceiptFixture) verifyOwnCaller(agent, ordinal int, end time.Time
 	// generation admitted during it; the next reply after that generation
 	// publishes is scored again. The shared deadline bounds every wait.
 	var verdict error
-	for {
+	for attempt := 1; ; attempt++ {
 		if err := sharedReceiptAwaitNoGeneration(ctx, watcher.Watcher, path); err != nil {
 			return errors.Join(verdict, err)
 		}
@@ -310,10 +310,12 @@ func (f *sharedReceiptFixture) verifyOwnCaller(agent, ordinal int, end time.Time
 			break
 		}
 		caught := watcher.relations.generation()
-		if caught <= admitted {
-			return fmt.Errorf("%w, and no generation admitted during its read explains it", verdict)
+		if caught > admitted {
+			evidence.CaughtUp = append(evidence.CaughtUp, caught)
 		}
-		evidence.CaughtUp = append(evidence.CaughtUp, caught)
+		if err := sharedReceiptRereadLimit(attempt, verdict, admitted, caught); err != nil {
+			return err
+		}
 	}
 	after, final, err := sharedReceiptFollowupFile(path)
 	if err != nil {
@@ -328,6 +330,25 @@ func (f *sharedReceiptFixture) verifyOwnCaller(agent, ordinal int, end time.Time
 		return verdict
 	}
 	return ctx.Err()
+}
+
+// sharedReceiptFollowupReads bounds the reads of one follow-up, like the
+// recovered helpers of the watched matrix and read-built retirement tests, so
+// a catch-up storm fails with a message that names it instead of spinning
+// until the shared deadline.
+const sharedReceiptFollowupReads = 3
+
+// sharedReceiptRereadLimit decides what follows a pending reply on read number
+// attempt. Pending is read again only when a generation admitted during the
+// read explains it, and only while reads remain.
+func sharedReceiptRereadLimit(attempt int, verdict error, admitted, caught uint64) error {
+	if caught <= admitted {
+		return fmt.Errorf("%w, and no generation admitted during its read explains it", verdict)
+	}
+	if attempt >= sharedReceiptFollowupReads {
+		return fmt.Errorf("%w, and replies after publication kept admitting catch-up generations", verdict)
+	}
+	return nil
 }
 
 func sharedReceiptAwaitNoGeneration(ctx context.Context, watcher *indexer.Watcher, path string) error {
@@ -599,6 +620,31 @@ func TestSharedReceiptFollowupVerifiesOriginalReceipt(t *testing.T) {
 	evidence.Original.Commit = peerIdentity.Commit
 	require.ErrorContains(t, f.verifyOwnCaller(original.agent, original.ordinal, time.Now().Add(freshnessDefaultWait), evidence), "differs from the original receipt")
 	t.Logf("real follow-up status and caller verified original commit %d with latest physical commit %d at line %d; caught-up generations %v", identity.Commit, peerIdentity.Commit, evidence.ExpectedLine, evidence.CaughtUp)
+}
+
+// A catch-up storm, where every read witnesses another generation, fails
+// within the read bound and names the storm. An unexplained pending label still
+// fails on its first read, and a single explained retry is still allowed.
+func TestSharedReceiptRereadLimit(t *testing.T) {
+	pending := fmt.Errorf("%w: main.go is pending", errSharedReceiptFollowupPending)
+
+	reads := 0
+	var stop error
+	for attempt := 1; stop == nil; attempt++ {
+		reads++
+		admitted := uint64(attempt * 10)
+		stop = sharedReceiptRereadLimit(attempt, pending, admitted, admitted+1)
+	}
+	require.Equal(t, sharedReceiptFollowupReads, reads)
+	require.ErrorContains(t, stop, "kept admitting catch-up generations")
+	require.ErrorIs(t, stop, errSharedReceiptFollowupPending)
+
+	stuck := sharedReceiptRereadLimit(1, pending, 7, 7)
+	require.ErrorContains(t, stuck, "no generation admitted during its read explains it")
+	require.NotContains(t, stuck.Error(), "kept admitting")
+
+	require.NoError(t, sharedReceiptRereadLimit(1, pending, 7, 8))
+	require.NoError(t, sharedReceiptRereadLimit(sharedReceiptFollowupReads-1, pending, 7, 8))
 }
 
 // Hold only this fixture file's projection invalidation notifications. The
