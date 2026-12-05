@@ -3,8 +3,13 @@ package serverstack
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
 
@@ -35,6 +40,105 @@ func TestPreferredSpecName(t *testing.T) {
 	if got := preferredSpecName(availableSet(), ".unknown_ext"); got != "" {
 		t.Errorf("unknown extension: got %q, want empty", got)
 	}
+}
+
+type pythonOnlyLSPHelper struct{}
+
+func (pythonOnlyLSPHelper) SupportsPath(path string) bool { return filepath.Ext(path) == ".py" }
+
+func (pythonOnlyLSPHelper) Definition(string, int, string) (string, int, bool) {
+	return "", 0, false
+}
+
+func TestResolverLSPHelperForNestedTypeScriptProject(t *testing.T) {
+	root := t.TempDir()
+	write := func(path string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte("{}"), 0o755))
+	}
+	bin := t.TempDir()
+	name := "tsgo"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	write(filepath.Join(bin, name))
+	t.Setenv("PATH", bin)
+	router := lsp.NewRouter(root, nil)
+	t.Cleanup(func() { require.NoError(t, router.Close()) })
+	router.RegisterSpec(lsp.SpecByName("tsgo"))
+
+	write(filepath.Join(root, "packages", "sample", "tsconfig.json"))
+	write(filepath.Join(root, "packages", "other", "package.json"))
+	write(filepath.Join(root, "node_modules", "dependency", "tsconfig.json"))
+	helper, _ := BuildResolverLSPHelperForRepo(router, root, 1, nil)
+	require.NotNil(t, helper)
+	require.True(t, helper.SupportsPath("packages/sample/src/app.ts"))
+	require.False(t, helper.SupportsPath("packages/sample/src/app.go"))
+	require.False(t, helper.SupportsPath("packages/other/src/app.ts"))
+	require.False(t, helper.SupportsPath("node_modules/dependency/app.ts"))
+	require.False(t, helper.SupportsPath("../outside.ts"))
+	_, _, ok := helper.Definition("packages/other/src/app.ts", 1, "decode")
+	require.False(t, ok)
+	require.Empty(t, router.Stats())
+
+	config := filepath.Join(root, "packages", "other", "jsconfig.json")
+	write(config)
+	require.True(t, helper.SupportsPath("packages/other/src/app.js"))
+	require.NoError(t, os.Remove(config))
+	require.False(t, helper.SupportsPath("packages/other/src/app.js"))
+
+	newPass := func() resolver.LSPHelper {
+		if scoped, ok := helper.(interface{ ForResolvePass() resolver.LSPHelper }); ok {
+			return scoped.ForResolvePass()
+		}
+		return helper
+	}
+	pass := newPass()
+	require.True(t, pass.SupportsPath("packages/sample/src/app.ts"))
+	require.False(t, pass.SupportsPath("packages/other/src/app.js"))
+	require.NoError(t, os.Remove(filepath.Join(root, "packages", "sample", "tsconfig.json")))
+	write(config)
+	require.True(t, pass.SupportsPath("packages/sample/src/sibling.ts"))
+	require.False(t, pass.SupportsPath("packages/other/src/sibling.js"))
+	_, _, ok = pass.Definition("packages/other/src/sibling.js", 1, "decode")
+	require.False(t, ok)
+	require.Empty(t, router.Stats())
+	pass = newPass()
+	require.False(t, pass.SupportsPath("packages/sample/src/app.ts"))
+	require.True(t, pass.SupportsPath("packages/other/src/app.js"))
+	require.NoError(t, os.Remove(config))
+
+	for i := range maxCachedTypeScriptDirs + 1 {
+		require.False(t, pass.SupportsPath(filepath.Join("tools", strconv.Itoa(i), "app.ts")))
+	}
+	bounded := pass.(*nestedTypeScriptHelper)
+	require.Len(t, bounded.paths.dirs, maxCachedTypeScriptDirs)
+	write(filepath.Join(root, "apps", "extra", "tsconfig.json"))
+	require.True(t, pass.SupportsPath("apps/extra/src/app.ts"))
+	require.False(t, pass.SupportsPath("apps/outside/src/app.ts"))
+	require.Len(t, bounded.paths.dirs, maxCachedTypeScriptDirs)
+
+	mixed := lsp.NewResolverHelperMux(helper, pythonOnlyLSPHelper{})
+	mux := mixed.(resolver.LSPHelperWithPass)
+	pass = mux.ForResolvePass()
+	require.True(t, pass.SupportsPath("tools/app.py"))
+	require.False(t, pass.SupportsPath("packages/other/src/app.ts"))
+	write(config)
+	require.False(t, pass.SupportsPath("packages/other/src/app.ts"))
+	require.True(t, mux.ForResolvePass().SupportsPath("packages/other/src/app.ts"))
+	require.NoError(t, os.Remove(config))
+
+	write(filepath.Join(root, "package.json"))
+	rootHelper, _ := BuildResolverLSPHelperForRepo(router, root, 1, nil)
+	require.NotNil(t, rootHelper)
+	require.True(t, rootHelper.SupportsPath("packages/other/src/app.ts"))
+	_, scoped := rootHelper.(resolver.LSPHelperWithPass)
+	require.False(t, scoped)
+	disabled := lsp.NewRouter(root, nil)
+	t.Cleanup(func() { require.NoError(t, disabled.Close()) })
+	disabledHelper, _ := BuildResolverLSPHelperForRepo(disabled, root, 1, nil)
+	require.Nil(t, disabledHelper, "an installed but disabled server must not be started")
 }
 
 func TestRepoLikelyHasPythonIntent(t *testing.T) {
