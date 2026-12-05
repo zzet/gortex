@@ -8,6 +8,32 @@ import (
 	"github.com/zzet/gortex/internal/graphpath"
 )
 
+// CheckState reports whether a deterministic review check executed completely,
+// partially, was skipped, or did not apply to the changeset.
+type CheckState string
+
+const (
+	CheckRan           CheckState = "ran"
+	CheckPartial       CheckState = "partial"
+	CheckSkipped       CheckState = "skipped"
+	CheckNotApplicable CheckState = "not_applicable"
+)
+
+// CheckStatus captures the execution state, file counts, and reason for one
+// deterministic check lane.
+type CheckStatus struct {
+	Status       CheckState `json:"status"`
+	FilesChecked int        `json:"files_checked,omitempty"`
+	FilesSkipped int        `json:"files_skipped,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+}
+
+// ReviewChecks records deterministic check execution outcomes for a review.
+type ReviewChecks struct {
+	Rulepack CheckStatus `json:"rulepack"`
+	Impact   CheckStatus `json:"impact"`
+}
+
 // ReviewReport is the output of the hybrid review flow: a worst-of verdict over
 // the merged deterministic + LLM findings, the per-file risk ranking, a one-line
 // summary, and the run statistics. The findings are already line-anchored (the
@@ -25,6 +51,12 @@ type ReviewReport struct {
 	// review ran through a usage-aware LLM seam (RunWithUsage); nil for
 	// the deterministic-only or legacy Run path.
 	Cost *CostBreakdown `json:"cost,omitempty"`
+	// Checks records whether deterministic rulepack and graph-impact checks
+	// ran completely, partially, were skipped, or were not applicable.
+	Checks *ReviewChecks `json:"checks,omitempty"`
+	// Pack carries the tiered review pack when planReview built it (either for
+	// an active LLM phase or because Options.IncludePack was requested).
+	Pack *ReviewPack `json:"-"`
 }
 
 // FileRisk ranks one changed file by its impact-derived risk tier and the number
