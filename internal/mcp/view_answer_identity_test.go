@@ -193,6 +193,45 @@ func TestWorktreeLayerFilesLeaveTheCommittedBaseOut(t *testing.T) {
 	require.Equal(t, 3, count)
 }
 
+// countedLayerPaths counts every question asked of a layer.
+type countedLayerPaths struct {
+	fakeLayerPaths
+	reads *int
+}
+
+func (c countedLayerPaths) FilePaths() []string {
+	*c.reads++
+	return c.fakeLayerPaths.FilePaths()
+}
+
+func (c countedLayerPaths) IsTombstone(graphPath string) bool {
+	*c.reads++
+	return c.fakeLayerPaths.IsTombstone(graphPath)
+}
+
+// The committed base sits below every one of the checkout's own layers, so it
+// can never be the highest claim on a path they claim, and a path only it
+// claims is not listed. Walking it cloned and compared every file of the
+// repository on each scoped worktree answer, only to discard them.
+func TestWorktreeLayerFilesNeverReadTheBase(t *testing.T) {
+	large := make([]string, 10_000)
+	for i := range large {
+		large[i] = fmt.Sprintf("repo/pkg%04d/file.go", i)
+	}
+	baseReads := 0
+	base := graphview.GenerationSource{Kind: "dedicated", Layer: countedLayerPaths{
+		fakeLayerPaths: fakeLayerPaths{paths: large}, reads: &baseReads,
+	}}
+	shown, count := worktreeLayerFiles([]graphview.GenerationSource{
+		base,
+		fakeLayerSource("commit", []string{"repo/pkg0001/file.go", "repo/pkg0002/file.go"}, "repo/pkg0002/file.go"),
+		fakeLayerSource("dirty", []string{"repo/pkg0003/file.go"}),
+	})
+	require.Equal(t, []string{"repo/pkg0001/file.go", "repo/pkg0003/file.go"}, shown)
+	require.Equal(t, 2, count)
+	require.Zero(t, baseReads, "the committed base's file list was read")
+}
+
 // The highest layer that claims a path decides it, as the composed reader
 // does. A working-tree layer that deletes a file the commit layer replaced
 // hides it, so the answer has no such file and the list must not name it; a

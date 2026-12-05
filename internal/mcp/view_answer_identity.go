@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -126,11 +127,17 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 
 // worktreeLayerFiles lists the files a worktree answer's own generations
 // serve: the paths whose highest claiming layer is the commit layer or a
-// working-tree layer, and which that layer serves rather than deletes. The
-// committed base the view composes over is a generation too, and it claims
-// every file, so its paths count only where one of the checkout's own layers
-// serves them on top. It returns the first worktreeLayerFilesShown paths in
-// path order and how many there are in all.
+// working-tree layer, and which that layer serves rather than deletes. It
+// returns the first worktreeLayerFilesShown paths in path order and how many
+// there are in all.
+//
+// The committed base the view composes over is a generation too, and it claims
+// every file of the repository. It sits below every one of the checkout's own
+// layers, so it can never be the highest claim on a path one of them claims,
+// and a path only it claims is not listed. Everything below the lowest own
+// layer is therefore skipped before any path is read: walking the base cloned
+// and compared every file of the repository on each answer, only to discard
+// them.
 //
 // "exact" on a worktree answer means the view that answered is the one that
 // was asked for; it says nothing about how its links were derived. A worktree
@@ -143,15 +150,27 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 // materializer's layer cache, so an answer costs no store or catalog read for
 // this.
 func worktreeLayerFiles(sources []graphview.GenerationSource) ([]string, int) {
-	layers := make([]worktreeLayer, 0, len(sources))
-	for _, source := range sources {
+	lowestOwn := slices.IndexFunc(sources, func(source graphview.GenerationSource) bool {
+		return source.Layer != nil && worktreeOwnGenerationKind(source.Kind)
+	})
+	if lowestOwn < 0 {
+		return nil, 0
+	}
+	layers := make([]worktreeLayer, 0, len(sources)-lowestOwn)
+	for _, source := range sources[lowestOwn:] {
 		if source.Layer == nil {
 			continue
 		}
-		own := source.Kind == worktreeCommitGenerationKind || source.Kind == worktreeDirtyGenerationKind
-		layers = append(layers, worktreeLayer{paths: source.Layer, own: own})
+		layers = append(layers, worktreeLayer{paths: source.Layer, own: worktreeOwnGenerationKind(source.Kind)})
 	}
 	return mergeLayerFiles(layers, worktreeLayerFilesShown)
+}
+
+// worktreeOwnGenerationKind reports whether a generation kind is one of the
+// checkout's own layers (its commit layer or a working-tree layer) rather than
+// the committed base.
+func worktreeOwnGenerationKind(kind string) bool {
+	return kind == worktreeCommitGenerationKind || kind == worktreeDirtyGenerationKind
 }
 
 // worktreeLayerPaths is the part of a generation's ownership contract the
