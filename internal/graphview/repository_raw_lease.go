@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -193,18 +194,22 @@ func (l *RepositoryReadLease) RawOwners() []RawRepositoryOwner {
 	return owners
 }
 
-// RepositoryRosterLease owns a fixed COMPLETE registered local roster. Unlike
-// broad legacy readers it never reads later registrations. ValidateCurrent is
-// a comparison, not an atomic publication primitive: the MI/lifecycle owner
-// MUST serialize register/close with its final validation+catalog transaction.
-// Dedicated catalog membership is separately captured/validated by Catalog.
+// RepositoryRosterLease pins the registered roster, less the transfer fences it names; callers serialize registration with ValidateCurrent.
 type RepositoryRosterLease struct {
 	mu       sync.Mutex
 	lease    *RepositoryReadLease
 	released bool
+	recovery *RepositoryDrain
+	// transferring holds unpinned owner-transfer fences, so their drains stay reachable.
+	transferring []*repositoryOwnerState
 }
 
 func (m *LeaseManager) AcquireRepositoryRoster() (*RepositoryRosterLease, error) {
+	return m.AcquireRepositoryRosterForOwner(nil)
+}
+
+// AcquireRepositoryRosterForOwner includes the exact private rebuild owner in the cohort.
+func (m *LeaseManager) AcquireRepositoryRosterForOwner(recovery *RepositoryDrain) (*RepositoryRosterLease, error) {
 	if m == nil {
 		return nil, ErrRepositoryOwnerInvalid
 	}
@@ -214,9 +219,17 @@ func (m *LeaseManager) AcquireRepositoryRoster() (*RepositoryRosterLease, error)
 	if r.stopped {
 		return nil, ErrRepositoryAdmissionsStopped
 	}
+	if recovery != nil && !recovery.privateFor(m) {
+		return nil, ErrRepositoryAdmissionClosed
+	}
 	states := make([]*repositoryOwnerState, 0, len(r.byPrefix))
+	var transferring []*repositoryOwnerState
 	for _, state := range r.byPrefix {
-		if state.closing {
+		if state.closing && (recovery == nil || state.drain != recovery) {
+			if state.drain.transfer {
+				transferring = append(transferring, state)
+				continue
+			}
 			return nil, ErrRepositoryAdmissionClosed
 		}
 		if state.rawProvisional {
@@ -224,16 +237,22 @@ func (m *LeaseManager) AcquireRepositoryRoster() (*RepositoryRosterLease, error)
 		}
 		states = append(states, state)
 	}
-	slices.SortFunc(states, func(a, b *repositoryOwnerState) int {
-		if a.prefix() < b.prefix() {
-			return -1
-		}
-		if a.prefix() > b.prefix() {
-			return 1
-		}
-		return 0
-	})
-	return &RepositoryRosterLease{lease: r.acquireLocked(m, states, false)}, nil
+	byPrefix := func(a, b *repositoryOwnerState) int { return strings.Compare(a.prefix(), b.prefix()) }
+	slices.SortFunc(states, byPrefix)
+	slices.SortFunc(transferring, byPrefix)
+	return &RepositoryRosterLease{lease: r.acquireLocked(m, states, false), recovery: recovery, transferring: transferring}, nil
+}
+
+// TransferringPrefixes names the registered repositories the roster left out because an owner transfer fences them.
+func (l *RepositoryRosterLease) TransferringPrefixes() []string {
+	if l == nil {
+		return nil
+	}
+	out := make([]string, 0, len(l.transferring))
+	for _, state := range l.transferring {
+		out = append(out, state.prefix())
+	}
+	return out
 }
 
 func (l *RepositoryRosterLease) DedicatedOwners() []RepositoryOwner {
@@ -271,14 +290,19 @@ func (l *RepositoryRosterLease) ValidateCurrent() error {
 	if r.stopped {
 		return ErrRepositoryAdmissionsStopped
 	}
-	if len(r.byPrefix) != len(l.lease.states) {
+	if len(r.byPrefix) != len(l.lease.states)+len(l.transferring) {
 		return ErrRepositoryOwnerConflict
+	}
+	for _, state := range l.transferring {
+		if r.byPrefix[state.prefix()] != state || !state.closing {
+			return ErrRepositoryOwnerConflict
+		}
 	}
 	for _, state := range l.lease.states {
 		if r.byPrefix[state.prefix()] != state || state.finalized {
 			return ErrRepositoryOwnerConflict
 		}
-		if state.closing {
+		if state.closing && (l.recovery == nil || state.drain != l.recovery) {
 			return ErrRepositoryAdmissionClosed
 		}
 		if state.rawProvisional {

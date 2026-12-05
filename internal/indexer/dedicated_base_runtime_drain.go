@@ -16,6 +16,7 @@ var errDedicatedBaseRuntimeClosed = errors.New("dedicated base publisher admissi
 // that old slot. Held publishers therefore cannot resurrect a forgotten owner.
 type dedicatedBaseOwnerAdmission struct {
 	owner         store_sqlite.DedicatedBaseOwner
+	recovery      *bareOwnerFence
 	active        int
 	closing       bool
 	drained       chan struct{}
@@ -51,7 +52,8 @@ func (r *dedicatedBaseRuntime) admitOwnerState(ctx context.Context, graphID stri
 		r.mu.Unlock()
 		return nil, nil, err
 	}
-	if state.closing {
+	recovery, _ := ctx.Value(bareOwnerRecoveryKey{}).(*bareOwnerFence)
+	if state.closing || recovery != state.recovery {
 		r.mu.Unlock()
 		return nil, nil, errDedicatedBaseRuntimeClosed
 	}
@@ -102,6 +104,9 @@ func (r *dedicatedBaseRuntime) RegisterDedicatedBaseOwner(graphID string, owner 
 		r.ownerAdmissions = make(map[string]*dedicatedBaseOwnerAdmission)
 	}
 	old := r.ownerAdmissions[graphID]
+	if old != nil && old.recovery != nil {
+		return errDedicatedBaseRuntimeClosed
+	}
 	if old != nil && !old.closing {
 		if old.owner.CheckoutID != "" && old.owner != owner {
 			return fmt.Errorf("%w: cannot replace a live publisher owner", store_sqlite.ErrCatalogStaleGuard)
@@ -168,6 +173,9 @@ func (r *dedicatedBaseRuntime) CloseDedicatedBaseOwner(graphID string, owner sto
 	state, err := r.ownerAdmissionLocked(graphID, owner)
 	if err != nil {
 		return nil, err
+	}
+	if state.recovery != nil {
+		return nil, errDedicatedBaseRuntimeClosed
 	}
 	state.owner = owner // caller carries durable closing authorization
 	state.closing = true

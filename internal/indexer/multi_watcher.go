@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/pathkey"
 )
+
+var errWatcherAbsent = errors.New("no watcher for repo")
 
 type topologyDispatchEpoch struct {
 	number        uint64
@@ -1274,6 +1277,10 @@ func (mw *MultiWatcher) AddRepoContext(ctx context.Context, repoPrefix string, c
 	waitedForRetirement := false
 	for {
 		mw.mu.Lock()
+		if mw.multi.bareOwnerWriterFenced(repoPrefix) {
+			mw.mu.Unlock()
+			return fmt.Errorf("watcher for %s is waiting for bare owner transfer", repoPrefix)
+		}
 		if mw.stopped {
 			mw.mu.Unlock()
 			return fmt.Errorf("multi-watcher is stopped")
@@ -1414,7 +1421,7 @@ func (mw *MultiWatcher) RemoveRepoContext(ctx context.Context, repoPrefix string
 		if canceledPendingAdd {
 			return nil
 		}
-		return fmt.Errorf("no watcher for repo: %s", repoPrefix)
+		return fmt.Errorf("%w: %s", errWatcherAbsent, repoPrefix)
 	}
 
 	if mw.stopped {

@@ -147,6 +147,15 @@ func (r *repositoryUntrackRestubs) RemoveEdgesExact(edges []*graph.Edge) int {
 }
 
 func purgeSQLiteRepositoryPayload(ctx context.Context, store repositoryPayloadSQLite, prefix string, uncataloged bool) (parked []graph.EdgeIdentity, committed bool, err error) {
+	commit := store.PurgeRepoWithRestubsContext
+	if uncataloged {
+		commit = store.PurgeUncatalogedRepoWithRestubsContext
+	}
+	return replaceSQLiteRepositoryPayload(ctx, store, prefix, commit)
+}
+
+// Park surviving consumers in the same transaction that replaces their provider's payload.
+func replaceSQLiteRepositoryPayload(ctx context.Context, store repositoryPayloadSQLite, prefix string, commit func(context.Context, string, store_sqlite.PayloadInputRevision, [][]graph.EdgeReindex) (bool, error)) (parked []graph.EdgeIdentity, committed bool, err error) {
 	witness, err := store.PayloadInputRevisionContext(ctx)
 	if err != nil {
 		return nil, false, err
@@ -169,11 +178,7 @@ func purgeSQLiteRepositoryPayload(ctx context.Context, store repositoryPayloadSQ
 	if plan.err != nil {
 		return nil, false, fmt.Errorf("plan surviving Go references: %w", plan.err)
 	}
-	if uncataloged {
-		committed, err = store.PurgeUncatalogedRepoWithRestubsContext(ctx, prefix, witness, plan.batches)
-	} else {
-		committed, err = store.PurgeRepoWithRestubsContext(ctx, prefix, witness, plan.batches)
-	}
+	committed, err = commit(ctx, prefix, witness, plan.batches)
 	if !committed {
 		return nil, false, err
 	}

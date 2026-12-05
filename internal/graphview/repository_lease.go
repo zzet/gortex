@@ -112,9 +112,12 @@ type RepositoryReadHandoff struct {
 // RepositoryDrain is the cleanup capability for one closed registration. Its
 // identity is the registration object, not merely a reusable repository prefix.
 type RepositoryDrain struct {
-	mgr   *LeaseManager
-	state *repositoryOwnerState
-	done  chan struct{}
+	private bool
+	// transfer marks an owner transfer fence, which a roster leaves out instead of refusing.
+	transfer bool
+	mgr      *LeaseManager
+	state    *repositoryOwnerState
+	done     chan struct{}
 }
 
 // RepositoryRegistration is the identity of ONE dedicated registration object,
@@ -204,6 +207,15 @@ func (m *LeaseManager) RegisterRepositoryOwnerHandle(owner RepositoryOwner, prep
 // tombstone survives draining until explicit finalization, and re-closing the
 // same registration returns the same drain.
 func (m *LeaseManager) CloseRepositoryRegistration(registration *RepositoryRegistration) (*RepositoryDrain, error) {
+	return m.closeRepositoryRegistration(registration, false)
+}
+
+// CloseRepositoryRegistrationForTransfer closes a registration whose prefix stays fenced until an owner transfer finishes.
+func (m *LeaseManager) CloseRepositoryRegistrationForTransfer(registration *RepositoryRegistration) (*RepositoryDrain, error) {
+	return m.closeRepositoryRegistration(registration, true)
+}
+
+func (m *LeaseManager) closeRepositoryRegistration(registration *RepositoryRegistration, transfer bool) (*RepositoryDrain, error) {
 	if m == nil {
 		return nil, ErrRepositoryOwnerInvalid
 	}
@@ -214,7 +226,10 @@ func (m *LeaseManager) CloseRepositoryRegistration(registration *RepositoryRegis
 		r.mu.Unlock()
 		return nil, err
 	}
-	r.closeLocked(m, state)
+	if !state.closing {
+		r.closeLocked(m, state)
+		state.drain.transfer = transfer
+	}
 	notifications := r.drainLocked(state, nil)
 	drain := state.drain
 	r.mu.Unlock()
