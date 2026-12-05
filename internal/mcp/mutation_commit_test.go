@@ -168,8 +168,10 @@ func TestAbandonedCallReportsCommittedDiskWrite(t *testing.T) {
 
 	committed := make(chan struct{})
 	release := make(chan struct{})
-	defer close(release)
+	finished := make(chan struct{})
+	defer func() { close(release); <-finished }()
 	handler := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		defer close(finished)
 		record, err := s.commitHeldFileMutationForTest(t, ctx, "write_file", "", "fp", "landed.go", target,
 			[]byte("package p\n"), 0o644)
 		require.NoError(t, err)
@@ -180,6 +182,8 @@ func TestAbandonedCallReportsCommittedDiskWrite(t *testing.T) {
 		// IncrementalReindexRepo, which is where the reporter's 59s went.
 		// Holding until the test has its answer keeps the handler running
 		// past the deadline however fast or slow the runner is.
+		finishWait := indexer.BeginPublicationWait(ctx, "commit-race-fixture", "graph_refresh")
+		defer finishWait()
 		<-release
 		return mcp.NewToolResultText("applied"), nil
 	}
@@ -210,6 +214,10 @@ func TestAbandonedCallReportsCommittedDiskWrite(t *testing.T) {
 	record, ok := s.mutationCommits.byReceipt(verdict.Snapshots[0].Receipt)
 	require.True(t, ok)
 	require.Equal(t, mutationDiskCommitted, record.diskStatus())
+	actual, readErr := os.ReadFile(target)
+	require.NoError(t, readErr)
+	require.Equal(t, "package p\n", string(actual))
+	t.Logf("timeout_commit_race: snapshots=%d persisted_writes=1 receipt=%s", len(verdict.Snapshots), verdict.Snapshots[0].Receipt)
 }
 
 // An abandoned handler that refused before its write must be reported as such,
