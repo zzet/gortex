@@ -145,7 +145,7 @@ func (dw *DeltaWriter) LoadRefFactsByTargets(repoPrefix string, targetIDs []stri
 			}
 			if kept != nil {
 				load = func(repo string, ids []string) (map[string][]RefFact, error) {
-					facts, err := dw.baseCache.stackRefFactsByTargets(repo, ids, kept)
+					facts, err := dw.baseCache.stackRefFactsByTargets(repo, ids, !dw.speculativeCacheFill, kept)
 					if err != nil || overlay == nil {
 						return facts, err
 					}

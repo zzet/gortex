@@ -38,23 +38,13 @@ var (
 var rootCmd = &cobra.Command{
 	Use:   "gortex",
 	Short: "Code intelligence engine — indexes repos into a queryable knowledge graph",
-	// Runs before every subcommand (cobra walks to the nearest
-	// PersistentPreRun; no subcommand defines its own). Fold any state
-	// left by older versions in the split ~/.config / ~/.cache / flat
-	// ~/.gortex layout into the unified ~/.gortex tree before a command
-	// opens the store or reads config. Best-effort + idempotent, so it's
-	// cheap on every run and silent after the first.
+	// Migrate legacy state before a command opens the store or reads its configuration.
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		platform.MigrateToUnifiedHome(func(format string, a ...any) {
 			fmt.Fprintf(os.Stderr, format+"\n", a...)
 		})
 		refreshAgentFilesFromCLI(cmd)
 	},
-	// Runs after every subcommand (no subcommand defines its own
-	// PersistentPostRun, so cobra falls through to the root's). Records the
-	// command that just ran for opt-in anonymous usage telemetry. Fail-silent
-	// and consent-gated, so a default run touches no disk and never affects
-	// the command's exit.
 	PersistentPostRun: func(cmd *cobra.Command, args []string) {
 		recordCLIInvocationAfterRun(cmd)
 	},
@@ -250,7 +240,7 @@ func assignCommandGroups() {
 	)
 	groupOf := map[string]string{
 		"mcp":    "serve",
-		"daemon": "engine", "track": "engine", "untrack": "engine",
+		"daemon": "engine", "track": "engine", "untrack": "engine", "file-grant": "engine",
 		"repos": "engine", "status": "engine", "proxy": "engine", "workspace": "engine",
 		"store": "engine",
 		"query": "query", "context": "query", "audit": "query", "wiki": "query",
