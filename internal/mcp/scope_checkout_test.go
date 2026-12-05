@@ -207,7 +207,8 @@ func TestAutomaticCheckoutScope_UnboundSessionStaysUnbound(t *testing.T) {
 	_, _, bound := v.srv.sessionScope(WithSessionID(context.Background(), "s-no-cwd"))
 	assert.False(t, bound)
 
-	_, _, _, ok := v.srv.scopeForAutomaticCheckout(context.Background(), "")
+	ok, err := v.srv.CheckoutServesCWDChecked(context.Background(), "")
+	require.NoError(t, err)
 	assert.False(t, ok, "an empty path names no checkout")
 }
 
@@ -293,6 +294,8 @@ func TestAutomaticCheckoutScope_TrackedRepoBindsDespiteCatalogFailure(t *testing
 	ws, _, bound := v.srv.sessionScope(sessionCtx("s-tracked-closed", v.otherRoot))
 	require.True(t, bound)
 	assert.Equal(t, "other-ws", ws)
+	assert.Equal(t, ws, v.srv.workspaceIDForCWD(v.otherRoot))
+	assert.Contains(t, v.srv.stateAwareInstructions(v.otherRoot), "`other`")
 }
 
 // TestAutomaticCheckoutScope_ParentFolderKeepsContainedReposDespiteCatalogFailure
@@ -314,6 +317,18 @@ func TestAutomaticCheckoutScope_ParentFolderKeepsContainedReposDespiteCatalogFai
 	assert.True(t, ss.scopeRepoAllow["other"], "the contained repository stays in scope")
 }
 
+func TestAutomaticCheckoutScope_ParentFolderKeepsSingleContainedRepoDespiteCatalogFailure(t *testing.T) {
+	v := newViewStackWithRepos(t, false)
+	require.NoError(t, v.store.Close())
+
+	cwd := filepath.Dir(v.repoRoot)
+	ws, _, bound := v.srv.sessionScope(sessionCtx("s-parent-with-one-repo", cwd))
+	require.True(t, bound)
+	require.Equal(t, "main-ws", ws)
+	require.Equal(t, ws, v.srv.workspaceIDForCWD(cwd))
+	require.Contains(t, v.srv.stateAwareInstructions(cwd), "`repo`")
+}
+
 // TestAutomaticCheckoutScope_NestedWorktreeInstructionsNameItsFamily keeps the
 // session instructions in step with the scope: a worktree nested inside another
 // tracked repository is told about its family's repositories, not the enclosing
@@ -324,6 +339,33 @@ func TestAutomaticCheckoutScope_NestedWorktreeInstructionsNameItsFamily(t *testi
 	got := v.srv.stateAwareInstructions(v.worktreeRoot)
 	assert.Contains(t, got, "`repo`")
 	assert.NotContains(t, got, "`other`")
+}
+
+func TestAutomaticCheckoutScope_InstructionsUseObservedNestedCheckout(t *testing.T) {
+	for _, state := range []store_sqlite.CheckoutState{store_sqlite.CheckoutStateUnavailable, store_sqlite.CheckoutStateReady} {
+		t.Run(string(state), func(t *testing.T) {
+			v := newViewStackWithNestedWorktree(t)
+			v.setWorktreeState(t, state)
+			calls := 0
+			lookup := func(ctx context.Context, cwd string) (automaticCheckoutScope, error) {
+				calls++
+				scope, err := v.srv.scopeForAutomaticCheckoutChecked(ctx, cwd)
+				require.NoError(t, err)
+				// Setup was readable at admission. A later catalog read is unavailable.
+				require.NoError(t, v.store.Close())
+				return scope, nil
+			}
+			got := v.srv.stateAwareInstructionsWithCheckout(t.Context(), v.worktreeRoot, serverInstructions, lookup)
+			require.Equal(t, 1, calls)
+			require.NotContains(t, got, "`other`")
+			if state == store_sqlite.CheckoutStateReady {
+				require.Contains(t, got, "`repo`")
+			} else {
+				require.Contains(t, got, "checkout discovery is pending")
+				require.NotContains(t, got, "Tracked repositories")
+			}
+		})
+	}
 }
 
 // TestAutomaticCheckoutScope_NestedWorktreeCatalogFailureInstructions covers the
@@ -369,6 +411,44 @@ func TestAutomaticCheckoutScope_NestedWorktreeWaitsUntilReady(t *testing.T) {
 	v.setWorktreeState(t, store_sqlite.CheckoutStateReady)
 	ws, _, _ = v.srv.sessionScope(ctx)
 	assert.Equal(t, "main-ws", ws, "the unresolved scope is not cached")
+}
+
+func TestAutomaticCheckoutScope_RegisteredPendingCheckoutOutsideTrackedRoots(t *testing.T) {
+	v := newViewStack(t)
+	v.setWorktreeState(t, store_sqlite.CheckoutStateUnavailable)
+
+	instructions := v.srv.stateAwareInstructions(v.worktreeRoot)
+	require.Contains(t, instructions, "checkout discovery is pending")
+	require.NotContains(t, instructions, "INACTIVE")
+}
+
+func TestAutomaticCheckoutScope_RegisteredPendingCheckoutKeepsItsScopeWithoutMarker(t *testing.T) {
+	v := newViewStackWithNestedWorktree(t)
+	v.setWorktreeState(t, store_sqlite.CheckoutStateUnavailable)
+	require.NoError(t, os.Remove(filepath.Join(v.worktreeRoot, ".git")))
+
+	ctx := sessionCtx("s-registered-pending", v.worktreeRoot)
+	ws, _, bound := v.srv.sessionScope(ctx)
+	require.True(t, bound)
+	require.Contains(t, ws, unresolvedWorkspacePrefix)
+	require.Empty(t, v.srv.workspaceIDForCWD(v.worktreeRoot))
+	instructions := v.srv.stateAwareInstructions(v.worktreeRoot)
+	require.Contains(t, instructions, "checkout discovery is pending")
+	require.NotContains(t, instructions, "`other`")
+
+	require.NoError(t, v.store.Close())
+	for _, readCtx := range []context.Context{ctx, sessionCtx("s-cold-catalog", v.worktreeRoot)} {
+		ws, _, bound := v.srv.sessionScope(readCtx)
+		require.True(t, bound)
+		require.Contains(t, ws, unresolvedWorkspacePrefix)
+	}
+	require.Empty(t, v.srv.workspaceIDForCWD(v.worktreeRoot))
+	instructions = v.srv.stateAwareInstructions(v.worktreeRoot)
+	require.Contains(t, instructions, "checkout_inaccessible")
+	require.NotContains(t, instructions, "`other`")
+	view, err := v.srv.viewForSessionCWD(ctx)
+	require.Nil(t, view, "an ambiguous descendant cannot use the enclosing base view")
+	require.Equal(t, graphview.CodeCheckoutInaccessible, graphview.CodeOf(err))
 }
 
 // TestAutomaticCheckoutScope_NestedWorktreeNotReadyRefusesToolCalls covers a
