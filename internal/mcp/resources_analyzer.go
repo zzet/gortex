@@ -106,6 +106,23 @@ func (s *Server) handleResourceReport(ctx context.Context, req mcp.ReadResourceR
 	topLangs := topNFromCountMap(byLang, 5)
 	topKinds := topNFromCountMap(byKind, 5)
 
+	report := map[string]any{
+		"total_nodes":   len(scoped),
+		"total_edges":   totalEdges,
+		"top_languages": topLangs,
+		"top_kinds":     topKinds,
+		"open_todos":    todoCount,
+	}
+	if pending := s.ensureAnalysis(); !pending.Ready {
+		// A missing count and a measured zero have different meanings.
+		fields := []string{"communities", "processes", "hotspots", "dead_code"}
+		for _, field := range fields {
+			report[field] = nil
+		}
+		pending.markPending(report, fields...)
+		return jsonResource(req.Params.URI, report)
+	}
+
 	var hotspotCount int
 	if len(scoped) >= 10 {
 		for _, h := range s.getHotspots() {
@@ -147,17 +164,11 @@ func (s *Server) handleResourceReport(ctx context.Context, req mcp.ReadResourceR
 		}
 	}
 
-	return jsonResource(req.Params.URI, map[string]any{
-		"total_nodes":   len(scoped),
-		"total_edges":   totalEdges,
-		"top_languages": topLangs,
-		"top_kinds":     topKinds,
-		"communities":   commCount,
-		"processes":     procCount,
-		"hotspots":      hotspotCount,
-		"dead_code":     deadCount,
-		"open_todos":    todoCount,
-	})
+	report["communities"] = commCount
+	report["processes"] = procCount
+	report["hotspots"] = hotspotCount
+	report["dead_code"] = deadCount
+	return jsonResource(req.Params.URI, report)
 }
 
 func (s *Server) handleResourceGodNodes(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
@@ -168,6 +179,9 @@ func (s *Server) handleResourceGodNodes(ctx context.Context, req mcp.ReadResourc
 		})
 	}
 
+	if pending := s.ensureAnalysis(); !pending.Ready {
+		return jsonResource(req.Params.URI, analysisPendingPayload(pending, "god_nodes"))
+	}
 	entries := s.getHotspots()
 	totalCount := len(entries)
 	truncated := false
@@ -184,6 +198,14 @@ func (s *Server) handleResourceGodNodes(ctx context.Context, req mcp.ReadResourc
 }
 
 func (s *Server) handleResourceSurprises(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	if pending := s.ensureAnalysis(); !pending.Ready {
+		// Cycle classification and dead-code reachability also use the snapshot.
+		out := analysisPendingPayload(pending, "cross_community_hubs")
+		out["cycles"] = []any{}
+		out["dead_code"] = []any{}
+		out["dead_code_truncated"] = false
+		return jsonResource(req.Params.URI, out)
+	}
 	communities := s.getCommunities()
 	g := s.readerFor(ctx)
 

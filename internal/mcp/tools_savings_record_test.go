@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
@@ -103,4 +104,26 @@ func textOfResult(t *testing.T, res *mcplib.CallToolResult) string {
 	}
 	t.Fatal("tool result has no text content")
 	return ""
+}
+
+// TestExportContextSavingsBookedUnderExportContext pins the per-tool
+// attribution of a delegating handler: export_context retrieves through
+// smart_context, but the ledger row must carry the tool the caller invoked.
+func TestExportContextSavingsBookedUnderExportContext(t *testing.T) {
+	srv, _, _ := newSingleRepoServer(t)
+	ctx := context.Background()
+
+	store, err := savings.Open("")
+	require.NoError(t, err)
+	srv.InitSavings(store, "")
+
+	res := callToolByName(t, srv, ctx, "export_context", map[string]any{"task": "Hello"})
+	require.False(t, res.IsError, "export_context must succeed: %s", textOfResult(t, res))
+
+	events, err := store.EventsSince(time.Time{})
+	require.NoError(t, err)
+	require.NotEmpty(t, events, "export_context must record a savings observation")
+	for _, ev := range events {
+		require.Equal(t, "export_context", ev.Tool)
+	}
 }

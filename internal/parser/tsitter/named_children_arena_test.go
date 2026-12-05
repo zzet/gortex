@@ -48,7 +48,7 @@ func TestNamedChildrenWrapsLazilyAndReusesScratch(t *testing.T) {
 		root.WithScratch(func() {
 			count := 0
 			for child := range seq {
-				if child == nil || !child.valid {
+				if child.Inner() == nil {
 					t.Fatal("iterator yielded an invalid child")
 				}
 				count++
@@ -60,7 +60,7 @@ func TestNamedChildrenWrapsLazilyAndReusesScratch(t *testing.T) {
 				t.Fatalf("stop %d: yielded %d, allocated %d wrappers", stop, count, allocated()-before)
 			}
 		})
-		if a.mark() != entry || !root.valid {
+		if a.mark() != entry || root.Inner() == nil {
 			t.Fatal("scratch traversal did not rewind or invalidated its root")
 		}
 	}

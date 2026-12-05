@@ -181,10 +181,10 @@ func TestImportKeepsAliasEvidenceAfterAnExcludedJSDeletion(t *testing.T) {
 			t.Fatalf("expected one batch with %d paths left, got %+v", remaining, last)
 		}
 		if remaining == 2 {
-			walks = aliasDiscoveryWalkCount(f.worktree)
+			walks = resolutionDiscoveryWalkCount(f.worktree)
 		}
 	}
-	if got := aliasDiscoveryWalkCount(f.worktree); got != walks {
+	if got := resolutionDiscoveryWalkCount(f.worktree); got != walks {
 		t.Fatalf("stable aliases triggered %d additional discovery walks", got-walks)
 	}
 	chain := c.dirtyChainMembers(t.Context(), last.DirtyGenerationID)

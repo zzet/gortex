@@ -88,6 +88,9 @@ type storeCore struct {
 	// derivedCorrectionEpochs counts finished derived-row corrections per
 	// generation (generation id → *atomic.Uint64); see derivation_stamps.go.
 	derivedCorrectionEpochs sync.Map
+	// closed is set when the owning handle's Close begins, before it emits
+	// GenerationInvalidationStoreClosed (Closed).
+	closed atomic.Bool
 	// walShrinkPending: the WAL reclaim reset a big log in place and its
 	// file still has to be shrunk in slices (wal_shrink.go).
 	walShrinkPending atomic.Bool
@@ -1909,6 +1912,11 @@ func checkpointWALOnceOn(ctx context.Context, q walCheckpointQueryer, mode strin
 	return result, nil
 }
 
+// Closed reports whether the owning handle's Close has begun. It lets an
+// observer that holds GenerationInvalidation.StoreCore tell an event delivered
+// late for a closed core from one for a live core at the same address.
+func (c *storeCore) Closed() bool { return c != nil && c.closed.Load() }
+
 // stopCheckpointLoop signals the background loop to exit and waits for it,
 // so callers can be sure no checkpoint is in flight before closing s.db.
 // Idempotent: safe to call from Close more than once.
@@ -1919,6 +1927,27 @@ func (s *Store) stopCheckpointLoop() {
 			<-s.checkpointDone
 		}
 	})
+}
+
+// CoreIdentity returns a comparable token shared by every handle derived from
+// the same open database (including AtGeneration views), or nil when coreless.
+func (s *Store) CoreIdentity() any {
+	if s.coreless() {
+		return nil
+	}
+	return s.storeCore
+}
+
+// Closed reports whether the owning handle's Close has begun, for this handle
+// and every handle sharing its core (AtGeneration). It turns true before Close
+// emits GenerationInvalidationStoreClosed, so a cache that checks it under the
+// lock its StoreClosed observer takes never publishes state for a closed
+// store after the observer ran. A coreless store is never closed.
+func (s *Store) Closed() bool {
+	if s.coreless() {
+		return false
+	}
+	return s.closed.Load()
 }
 
 // Close closes every prepared statement and the underlying *sql.DB. It
@@ -1933,6 +1962,11 @@ func (s *Store) stopCheckpointLoop() {
 func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
+	}
+	// Before GenerationInvalidationStoreClosed below: caches keyed by this
+	// core stop publishing for it (Closed).
+	if !s.coreless() {
+		s.closed.Store(true)
 	}
 	// Detached input values cannot survive this owner's teardown. Invalidate
 	// after the pools close, including values sampled while Close was joining
@@ -1961,6 +1995,10 @@ func (s *Store) Close() (closeErr error) {
 	// on a goroutine no caller holds. stopMaintenanceLane cancels it and waits
 	// for it under its own bound.
 	s.stopMaintenanceLane()
+	emitGenerationInvalidation(GenerationInvalidation{
+		StoreCore: s.CoreIdentity(),
+		Kind:      GenerationInvalidationStoreClosed,
+	})
 	// A caller normally ends an outer cold-load window explicitly, but Close is
 	// also the last durability boundary on cancellation or startup failure.
 	// Flush while the database and pinned connection are still live so a
