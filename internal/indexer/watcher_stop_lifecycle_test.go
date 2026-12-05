@@ -3,10 +3,52 @@ package indexer
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestWatcherStopCancelsToolDrainWaitingForDirectOwner(t *testing.T) {
+	root, idx, watcher := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
+	coordinator := idx.repositoryMutations()
+	release, ok := coordinator.tryExclusive(OutputEntryIndexFile)
+	require.True(t, ok)
+	stopDone := make(chan struct{})
+	var stopErr error
+	stop := sync.OnceFunc(func() {
+		go func() {
+			defer close(stopDone)
+			stopErr = watcher.Stop()
+		}()
+	})
+	t.Cleanup(func() {
+		release()
+		stop()
+		<-stopDone
+		require.NoError(t, stopErr)
+	})
+	path := filepath.Join(root, "follower.go")
+	writeTestFile(t, path, "package main\nfunc Follower() { Target() }\n")
+	ticket, err := watcher.EnqueueToolMutation(t.Context(), path)
+	require.NoError(t, err)
+	require.NotNil(t, ticket)
+	require.Eventually(t, func() bool {
+		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
+		return watcher.drainingToolPoints && watcher.readyToolPoints.byPath[path] != nil
+	}, time.Second, time.Millisecond, "timer should park behind the direct owner")
+	stop()
+	select {
+	case <-stopDone:
+		require.NoError(t, stopErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher stop did not cancel its direct-owner wait")
+	}
+	require.NotNil(t, coordinator.laneStatus("", time.Now()).Holder, "the direct owner remains held")
+	require.ErrorIs(t, awaitMutationSetTicket(t, ticket).Err, errWatcherStopped)
+}
 
 func TestWatcherStopReturnsAfterPreLoopStartFailure(t *testing.T) {
 	_, _, watcher := inertTestWatcher(t, "main.go", "package main\n\nfunc Value() int { return 0 }\n")
