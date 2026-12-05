@@ -2,7 +2,12 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -329,6 +334,67 @@ func detectEmptySymbolSummary(changedFiles int) string {
 	return fmt.Sprintf("%d changed file(s), none mapping to indexed symbols — see changed_files and file_changes", changedFiles)
 }
 
+// detectChangesGitError reports a failed `git diff`. A root outside every git
+// work tree can still be tracked and edited, but Git answers it with usage
+// text (exit 129) or "not a git repository", which reads like a bad argument.
+// Name the missing capability and where an edit's outcome can be read instead.
+// Any other failure keeps its own error: a cancelled or timed-out request,
+// including Git killed by its own timeout while ctx is still live (gitcmd.Run
+// wraps that context error next to the exit status); a rejected ref; Git
+// exiting inside a work tree, including one a symlinked root resolves into;
+// and a root that is missing, cannot be entered, or holds Git metadata Gortex
+// cannot read, where absent Git metadata proves nothing.
+func detectChangesGitError(ctx context.Context, repoRoot string, err error) *mcp.CallToolResult {
+	var exitErr *exec.ExitError
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		!errors.As(err, &exitErr) {
+		return mcp.NewToolResultError(err.Error())
+	}
+	root, nonGit := provenNonGitRoot(repoRoot)
+	if !nonGit {
+		return mcp.NewToolResultError(err.Error())
+	}
+	return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
+		"change detection reads `git diff`, and %s is not inside a git work tree. "+
+			"To confirm an edit landed, look up the mutation_receipt from its response with "+
+			"change(operation:\"receipt\", receipt:\"<mutation_receipt>\")",
+		root)).Error())
+}
+
+// provenNonGitRoot returns dir as an absolute path and whether it is an
+// existing directory with no .git entry in it or any ancestor. The walk
+// follows the resolved path, so a root that is a symlink into a repository
+// is seen inside that repository. Any .git entry ends the walk with false,
+// even one Gortex cannot read or one that is not a valid git dir: Git's own
+// error explains those better than a claim that the root has no metadata.
+// Anything else that leaves the answer open — a path that cannot be made
+// absolute or resolved, a root that is not a directory, or a .git lookup that
+// fails for any reason other than absence — also reports false, so the
+// caller keeps Git's own error.
+func provenNonGitRoot(dir string) (string, bool) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir, false
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return abs, false
+	}
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		return abs, false
+	}
+	for cur := resolved; ; {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); !errors.Is(err, fs.ErrNotExist) {
+			return abs, false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, true
+		}
+		cur = parent
+	}
+}
+
 func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
@@ -374,7 +440,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		// delays nor labels this answer.
 		files, err := analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return detectChangesGitError(ctx, repoRoot, err), nil
 		}
 		keys = make([]string, len(files.ChangedFiles))
 		for i, file := range files.ChangedFiles {
@@ -425,6 +491,9 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	var err error
 	if diff == nil {
 		diff, err = analysis.MapGitDiffContext(ctx, reader, repoRoot, repoPrefix, scope, baseRef)
+		if err != nil {
+			return detectChangesGitError(ctx, repoRoot, err), nil
+		}
 	} else {
 		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
 	}
