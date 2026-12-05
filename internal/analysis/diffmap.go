@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -24,19 +23,23 @@ import (
 // point the agent at `ranges`, which reads the graph instead of git.
 var ErrNotInWorkTree = errors.New("not inside a git work tree")
 
-// insideWorkTree reports whether dir is inside a git work tree. Git resolves
-// `.git` upwards, so a nested root counts and a plain folder does not.
-func insideWorkTree(dir string) bool {
-	for {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return false
-		}
-		dir = parent
+// refuseOutsideWorkTree reports whether a failed diff failed because dir is not
+// inside a work tree.
+//
+// Git decides, and only after the diff has already failed: it honours
+// GIT_DIR/GIT_WORK_TREE and GIT_CEILING_DIRECTORIES, resolves a relative dir
+// against its own parents, and tells a bare or externally-rooted repository
+// apart from a plain folder — none of which a `.git` walk reproduces, and a
+// walk that runs first also refuses diffs git would have answered. A probe that
+// cannot run at all (missing root, no permission, no git binary) proves nothing
+// about the repository, so it leaves the diff's own error to surface.
+func refuseOutsideWorkTree(ctx context.Context, dir string) bool {
+	out, err := gitcmd.Run(ctx, dir, "rev-parse", "--is-inside-work-tree")
+	if err == nil {
+		// A repository that has no work tree to diff: bare, or dir inside .git.
+		return strings.TrimSpace(string(out)) == "false"
 	}
+	return strings.Contains(strings.ToLower(err.Error()), "not a git repository")
 }
 
 // DiffHunk represents a changed range in a file.
@@ -119,9 +122,6 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, err
 	}
-	if !insideWorkTree(repoRoot) {
-		return nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
-	}
 	args := buildDiffArgs(scope, baseRef)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -133,6 +133,9 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 		// whenever stdout happened to be empty is how an unknown base ref, a
 		// repo root that is not a work tree, or a git that never ran at all
 		// became a confident "no changes" answer.
+		if refuseOutsideWorkTree(ctx, repoRoot) {
+			return nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
+		}
 		return nil, fmt.Errorf("git diff failed: %w", err)
 	}
 
@@ -490,9 +493,6 @@ func MapGitDiffWithLines(g graph.Reader, repoRoot, repoPrefix, scope, baseRef st
 	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, nil, err
 	}
-	if !insideWorkTree(repoRoot) {
-		return nil, nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
-	}
 	args := buildDiffArgsWithContext(scope, baseRef)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -502,6 +502,9 @@ func MapGitDiffWithLines(g graph.Reader, repoRoot, repoPrefix, scope, baseRef st
 	if err != nil {
 		// See MapGitDiff: an error here means the diff was never observed,
 		// which is not the same answer as "the diff was empty".
+		if refuseOutsideWorkTree(ctx, repoRoot) {
+			return nil, nil, fmt.Errorf("%w: %s", ErrNotInWorkTree, repoRoot)
+		}
 		return nil, nil, fmt.Errorf("git diff failed: %w", err)
 	}
 
