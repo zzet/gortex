@@ -136,7 +136,12 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		if caller == nil || caller.Language != "rust" {
 			continue
 		}
-		targetID := idx.resolve(e, caller)
+		targetID := idx.borrowedFieldTraitMethod(g, e, caller)
+		if targetID != "" {
+			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
+		} else {
+			targetID = idx.resolve(e, caller)
+		}
 		if targetID == "" || targetID == e.To {
 			continue
 		}
