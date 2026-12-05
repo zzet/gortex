@@ -133,8 +133,8 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 			operation := tool.InputSchema.Properties["operation"].(map[string]any)
 			require.Contains(t, operation["enum"], "localize")
 			require.Contains(t, operation["enum"], "task")
-			require.Contains(t, operation["description"], "Use localize")
-			require.Contains(t, operation["description"], "Use task only")
+			require.Contains(t, operation["description"], "Use localize for locations only")
+			require.Contains(t, operation["description"], "Use task for diagnosis or changes, even without a location")
 		case "read":
 			foundRead = true
 			options := tool.InputSchema.Properties["options"].(map[string]any)
@@ -555,7 +555,7 @@ func TestCodingAgentInstructionsStayTerseAndDirective(t *testing.T) {
 	for _, implementationTerm := range []string{"codex", "facade", "version", "preset", "tools/list", "tools_search"} {
 		require.NotContains(t, strings.ToLower(got), implementationTerm)
 	}
-	for _, directive := range []string{"MUST use Gortex MCP", "First explicit-file read per new user request", `read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})`, "do not localize", "Unknown file/symbol/evidence", `explore(operation:"localize")`, "completion.required_action", "stop at answer_ready", "Diagnosis/change", `explore(operation:"task")`, `change(operation:"impact")`, "Mutate only via edit/refactor", `change(operation:"detect")`, "capabilities only if fields unknown"} {
+	for _, directive := range []string{"MUST use Gortex MCP", "First explicit-file read per new user request", `read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})`, "do not localize", "location-only", `explore(operation:"localize")`, "completion.required_action", "stop at answer_ready", "explicit continuation", "Diagnosis/change", `explore(operation:"task")`, `change(operation:"impact")`, "Mutate only via edit/refactor", `change(operation:"detect")`, "capabilities only if fields unknown"} {
 		require.Contains(t, got, directive)
 	}
 }
@@ -1078,6 +1078,22 @@ func TestFacadeCapabilitiesReturnsOperationSchema(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "file", requestShape["operation"])
 	require.Equal(t, map[string]any{"file": "<file>"}, requestShape["target"])
+
+	srv.facades.capture(mcpgo.NewTool("explore", mcpgo.WithString("task", mcpgo.Required())), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	req.Params.Arguments = map[string]any{"domain": "explore", "operation": "task", "detail": "schema"}
+	result, err = srv.handleCapabilities(context.Background(), req)
+	require.NoError(t, err)
+	out = unmarshalResult(t, result)
+	require.Equal(t, true, out["available"])
+	require.Contains(t, out["summary"], "options.continue_task=true")
+	properties := out["input_schema"].(map[string]any)["properties"].(map[string]any)
+	options = properties["options"].(map[string]any)
+	optionProperties = options["properties"].(map[string]any)
+	continuation := optionProperties["continue_task"].(map[string]any)
+	require.Equal(t, "boolean", continuation["type"])
+	require.Contains(t, continuation["description"], "after localize returned answer_ready")
 }
 
 func TestFacadeCapabilitiesChangeImpactUsesPublicTargetSchema(t *testing.T) {

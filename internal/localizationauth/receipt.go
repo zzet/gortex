@@ -31,15 +31,15 @@ const (
 	hookSessionDirEnvVar = "GORTEX_HOOK_SESSION_DIR"
 )
 
-// Receipt is written only by the MCP response path after it has constructed an
-// answer_ready contract. PostToolUse treats this server-owned record, rather
-// than its visible tool_response, as the terminal authority.
+// Receipt carries a terminal contract or a committed continuation. PostToolUse
+// uses the server-owned record as authority for the corresponding tool call.
 type Receipt struct {
 	FinalResponse   string   `json:"final_response"`
 	PrimaryIDs      []string `json:"primary_ids,omitempty"`
 	EvidenceIDs     []string `json:"evidence_ids,omitempty"`
 	ContractVersion int      `json:"contract_version"`
 	Enforceable     bool     `json:"enforceable"`
+	Continued       bool     `json:"continued,omitempty"`
 }
 
 type receiptEnvelope struct {
@@ -77,8 +77,8 @@ func TakeArgument(arguments map[string]any) string {
 	return strings.TrimSpace(token)
 }
 
-// Publish atomically records an answer_ready result immediately before the MCP
-// handler returns it. Invalid or oversized records fail open and are not stored.
+// Publish atomically records the localization outcome before the MCP handler
+// returns. Invalid or oversized records are not stored.
 func Publish(token string, receipt Receipt) bool {
 	path, digest, ok := receiptPath(token)
 	if !ok || !validReceipt(receipt) {
@@ -157,6 +157,10 @@ func Consume(token string) (Receipt, bool) {
 }
 
 func validReceipt(receipt Receipt) bool {
+	if receipt.Continued {
+		return receipt.ContractVersion == contractVersionV2 && receipt.FinalResponse == "" &&
+			len(receipt.PrimaryIDs) == 0 && len(receipt.EvidenceIDs) == 0 && !receipt.Enforceable
+	}
 	return receipt.FinalResponse != "" && len(receipt.FinalResponse) <= maxFinalResponseSize &&
 		receipt.ContractVersion >= contractVersionV2
 }
