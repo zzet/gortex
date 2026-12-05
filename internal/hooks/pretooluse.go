@@ -386,9 +386,12 @@ func normalizePreToolUseOutput(host preToolUseHost, permissionMode string, outpu
 
 	switch normalized.PermissionDecision {
 	case "":
-		if host == preToolUseCodex || isNonInteractiveRewriteMode(permissionMode) {
+		switch {
+		case host == preToolUseCodex || isPermissivePermissionMode(permissionMode):
 			normalized.PermissionDecision = "allow"
-		} else {
+		case host == preToolUseClaude && strings.TrimSpace(permissionMode) == "dontAsk":
+			// Claude evaluates its configured permissions on the rewritten input.
+		default:
 			normalized.PermissionDecision = "ask"
 		}
 	case "allow":
@@ -463,17 +466,6 @@ func isPermissivePermissionMode(mode string) bool {
 	default:
 		return false
 	}
-}
-
-// isNonInteractiveRewriteMode reports whether a Claude Code PreToolUse
-// output carrying updatedInput should resolve an empty permissionDecision
-// to "allow" rather than "ask". In addition to the permissive modes,
-// "dontAsk" runs unattended without interactive prompts — emitting "ask"
-// overrides the user's allow list and blocks the call (#1915). Keeping
-// "dontAsk" out of isPermissivePermissionMode ensures non-rewrite calls
-// (including Gortex edit/write MCP tools) still follow the user's rules.
-func isNonInteractiveRewriteMode(mode string) bool {
-	return isPermissivePermissionMode(mode) || strings.TrimSpace(mode) == "dontAsk"
 }
 
 // nudgeThreshold is the number of consecutive non-symbolic fallback

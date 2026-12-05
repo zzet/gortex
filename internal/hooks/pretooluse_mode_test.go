@@ -490,28 +490,6 @@ func TestIsPermissivePermissionMode(t *testing.T) {
 	}
 }
 
-func TestIsNonInteractiveRewriteMode(t *testing.T) {
-	cases := map[string]bool{
-		"acceptEdits":       true,
-		"auto":              true,
-		"bypassPermissions": true,
-		"dontAsk":           true,
-		"  dontAsk  ":       true,
-		"DontAsk":           false,
-		"default":           false,
-		"plan":              false,
-		"":                  false,
-		"someFutureMode":    false,
-	}
-	for input, want := range cases {
-		t.Run(input, func(t *testing.T) {
-			if got := isNonInteractiveRewriteMode(input); got != want {
-				t.Errorf("isNonInteractiveRewriteMode(%q) = %v, want %v", input, got, want)
-			}
-		})
-	}
-}
-
 // TestRunPreToolUse_DontAsk_DoesNotAutoApproveNonRewriteTools verifies that
 // permission_mode "dontAsk" never causes PreToolUse to synthesize "allow" for
 // Gortex write/mutating tools, non-rewrite Gortex calls, or native Edit/Write.

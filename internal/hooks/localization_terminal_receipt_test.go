@@ -304,10 +304,10 @@ func TestLocalizationAuthPreservesPreToolUsePolicyBranches(t *testing.T) {
 		{name: "permissive auto approve", mode: ModeDeny, permissionMode: "auto", wantDecision: "allow"},
 		{name: "accept edits auto approve", mode: ModeDeny, permissionMode: "acceptEdits", wantDecision: "allow"},
 		{name: "bypass permissions auto approve", mode: ModeDeny, permissionMode: "bypassPermissions", wantDecision: "allow"},
-		{name: "dontAsk rewrite allows", mode: ModeDeny, permissionMode: "dontAsk", wantDecision: "allow"},
-		{name: "dontAsk enrich rewrite allows", mode: ModeEnrich, permissionMode: "dontAsk", wantDecision: "allow"},
-		{name: "dontAsk consult unlock rewrite allows", mode: ModeConsultUnlock, permissionMode: "dontAsk", wantDecision: "allow", wantConsulted: true},
-		{name: "dontAsk adaptive nudge rewrite allows", mode: ModeAdaptiveNudge, permissionMode: "dontAsk", wantDecision: "allow"},
+		{name: "dontAsk leaves rewrite decision to host", mode: ModeDeny, permissionMode: "dontAsk"},
+		{name: "dontAsk enrich leaves rewrite decision to host", mode: ModeEnrich, permissionMode: "dontAsk"},
+		{name: "dontAsk consult unlock leaves rewrite decision to host", mode: ModeConsultUnlock, permissionMode: "dontAsk", wantConsulted: true},
+		{name: "dontAsk adaptive nudge leaves rewrite decision to host", mode: ModeAdaptiveNudge, permissionMode: "dontAsk"},
 		{name: "default preserves prompt", mode: ModeDeny, permissionMode: "default", wantDecision: "ask"},
 		{name: "plan preserves prompt", mode: ModeDeny, permissionMode: "plan", wantDecision: "ask"},
 		{name: "consult unlock marker", mode: ModeConsultUnlock, wantDecision: "ask", wantConsulted: true},
@@ -362,7 +362,7 @@ func TestLocalizationAuthPreservesPreToolUsePolicyBranches(t *testing.T) {
 	}
 }
 
-func TestLocalizationAuthDontAskAllowsWhenDaemonUp(t *testing.T) {
+func TestLocalizationAuthDontAskLeavesRewriteDecisionToHostWhenDaemonUp(t *testing.T) {
 	previousReachable := daemonReachableFn
 	daemonReachableFn = func() bool { return true }
 	t.Cleanup(func() { daemonReachableFn = previousReachable })
@@ -414,14 +414,14 @@ func TestLocalizationAuthDontAskAllowsWhenDaemonUp(t *testing.T) {
 				t.Fatalf("invalid PreToolUse output: %v\n%s", err, output)
 			}
 			hso := decoded.HookSpecificOutput
-			if hso.PermissionDecision != "allow" {
-				t.Fatalf("permission decision = %q, want allow", hso.PermissionDecision)
+			if hso.PermissionDecision != "" {
+				t.Fatalf("permission decision = %q, want the host to decide", hso.PermissionDecision)
 			}
 			if token, ok := hso.UpdatedInput[localizationauth.ArgumentKey].(string); !ok || token == "" {
 				t.Fatalf("rewrite lost terminal auth token: %#v", hso)
 			}
 			if tt.wantContext && hso.AdditionalContext == "" {
-				t.Fatalf("expected advisory context alongside rewrite allow, got %#v", hso)
+				t.Fatalf("expected advisory context alongside rewrite, got %#v", hso)
 			}
 		})
 	}
