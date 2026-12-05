@@ -61,6 +61,11 @@ const (
 	// ErrCodePrefixCollision names an already-owned repository namespace.
 	ErrCodePrefixCollision ErrorCode = "prefix_collision"
 
+	// ErrCodeNotGitRepository — a diff root is not inside a git work tree, so
+	// `change detect` has nothing to diff against. Not retriable with the same
+	// call: `change ranges` reads the graph and answers where git cannot.
+	ErrCodeNotGitRepository ErrorCode = "not_a_git_repository"
+
 	// ErrCodeSymbolNotFound — the requested symbol id is not in the
 	// index. Recoverable: the agent can search for it instead.
 	ErrCodeSymbolNotFound ErrorCode = "symbol_not_found"
