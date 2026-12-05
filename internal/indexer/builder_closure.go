@@ -578,10 +578,11 @@ func (w *closureWalk) collectIntroduced(
 	accounted := w.baseAccountedNames(graphPaths)
 
 	refs := closureRefs{
-		names:    map[string]struct{}{},
-		imports:  map[string]map[string]struct{}{},
-		defines:  map[string]struct{}{},
-		semantic: &semantic,
+		names:         map[string]struct{}{},
+		imports:       map[string]map[string]struct{}{},
+		defines:       map[string]struct{}{},
+		semantic:      &semantic,
+		markdownLinks: map[string]struct{}{},
 	}
 	if w.err != nil {
 		return semantic
@@ -650,6 +651,16 @@ func (w *closureWalk) collectIntroduced(
 	for _, importPath := range imports {
 		for _, graphPath := range w.importedFiles(importPath, refs.importCallers(importPath)) {
 			out[graphPath] = struct{}{}
+		}
+	}
+	if len(refs.markdownLinks) > 0 {
+		// resolveImport binds a Markdown path link by joining it with its file's folder, not by the cascade.
+		w.buildDirIndexes()
+		for rel := range refs.markdownLinks {
+			graphPath := builderGraphPath(w.req.RepoPrefix, rel)
+			if _, ok := w.fileIndex[graphPath]; ok {
+				out[graphPath] = struct{}{}
+			}
 		}
 	}
 	return semantic
@@ -1247,6 +1258,8 @@ type closureRefs struct {
 	// what attributes each import path to its importer.
 	current  string
 	semantic *builderSemanticTarget
+	// markdownLinks holds the repo-relative files that Markdown path links name.
+	markdownLinks map[string]struct{}
 }
 
 // addImport records one import specifier against the file currently being
@@ -1305,6 +1318,11 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 		}
 		r.addEndpoint(edge.From)
 		r.addEndpoint(edge.To)
+		if target, _ := edge.Meta[graph.MarkdownPathLinkMeta].(string); target != "" && !strings.HasPrefix(target, "/") && r.markdownLinks != nil {
+			if rel := closureJoinRelative(path.Dir(r.current), target); rel != "" {
+				r.markdownLinks[rel] = struct{}{}
+			}
+		}
 	}
 }
 

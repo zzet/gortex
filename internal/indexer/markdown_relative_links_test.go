@@ -198,3 +198,28 @@ func TestMarkdownLinkToDeletedFileBecomesExternal(t *testing.T) {
 		})
 	}
 }
+
+// A layer that adds Markdown links must carry each linked file, so the
+// composed view binds them as a whole index does.
+func TestClosureCarriesMarkdownLinkTargets(t *testing.T) {
+	treeA := map[string]string{
+		"docs/guide/a.md":            "# A\n",
+		"docs/guide/refs/target.md":  "# Target\n",
+		"docs/guide/refs/dot.md":     "# Dot\n",
+		"docs/guide/refs/pic.svg":    "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+		"docs/ref/target.md":         "# Up\n",
+		"docs/guide/refs/new-doc.md": "# New doc target\n",
+	}
+	treeB := map[string]string{}
+	for path, body := range treeA {
+		treeB[path] = body
+	}
+	treeB["docs/guide/a.md"] = "# A\n\n[t](refs/target.md) [d](./refs/dot.md) [u](../ref/target.md) ![](refs/pic.svg)\n"
+	treeB["docs/guide/new.md"] = "# New\n\n[n](refs/new-doc.md)\n"
+
+	c := buildClosureCase(t, treeA, treeB)
+	for _, file := range []string{"docs/guide/refs/target.md", "docs/guide/refs/dot.md", "docs/guide/refs/pic.svg", "docs/ref/target.md", "docs/guide/refs/new-doc.md"} {
+		assertClosureCarries(t, c.report, file)
+	}
+	builderAssertReadersAgree(t, c.composed, c.flat)
+}
