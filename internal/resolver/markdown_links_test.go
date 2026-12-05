@@ -17,24 +17,20 @@ func TestMarkdownLinkTargetStaysInCallerRepo(t *testing.T) {
 		"repo/nested/c.md": {ID: "repo/nested/c.md", Kind: graph.KindFile, RepoPrefix: "repo/nested"},
 	}
 	getNode := func(id string) *graph.Node { return nodes[id] }
-	marked := &graph.Edge{Meta: map[string]any{graph.MarkdownPathLinkMeta: true}}
-
 	for _, tc := range []struct {
 		name, caller, repo, target, want string
-		edge                             *graph.Edge
 	}{
-		{"same folder", "repo/docs/a.md", "repo", "b.md", "repo/docs/b.md", marked},
-		{"dot segments", "repo/docs/x/a.md", "repo", "./../b.md", "repo/docs/b.md", marked},
-		{"no prefix", "docs/a.md", "", "b.md", "docs/b.md", marked},
-		{"wiki or frontmatter edge", "repo/docs/a.md", "repo", "b.md", "", &graph.Edge{}},
-		{"absolute path", "repo/a.md", "repo", "/docs/b.md", "", marked},
-		{"not a file node", "repo/a.md", "repo", "docs", "", marked},
-		{"escapes into another repo", "repo/docs/a.md", "repo", "../../other/README.md", "", marked},
-		{"escapes above the root", "docs/a.md", "", "../../docs/b.md", "", marked},
-		{"file of a nested repo", "repo/a.md", "repo", "nested/c.md", "", marked},
+		{"same folder", "repo/docs/a.md", "repo", "b.md", "repo/docs/b.md"},
+		{"dot segments", "repo/docs/x/a.md", "repo", "./../b.md", "repo/docs/b.md"},
+		{"no prefix", "docs/a.md", "", "b.md", "docs/b.md"},
+		{"absolute path", "repo/a.md", "repo", "/docs/b.md", ""},
+		{"not a file node", "repo/a.md", "repo", "docs", ""},
+		{"escapes into another repo", "repo/docs/a.md", "repo", "../../other/README.md", ""},
+		{"escapes above the root", "docs/a.md", "", "../../docs/b.md", ""},
+		{"file of a nested repo", "repo/a.md", "repo", "nested/c.md", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, markdownLinkTarget(getNode, tc.edge, tc.caller, tc.repo, tc.target))
+			assert.Equal(t, tc.want, markdownLinkTarget(getNode, tc.caller, tc.repo, tc.target))
 		})
 	}
 }

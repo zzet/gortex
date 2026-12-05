@@ -7,8 +7,8 @@ import (
 )
 
 // markdownLinkTarget returns the same-repository file a relative Markdown path link names, or "".
-func markdownLinkTarget(getNode func(string) *graph.Node, e *graph.Edge, callerFile, callerRepo, target string) string {
-	if marked, _ := e.Meta[graph.MarkdownPathLinkMeta].(bool); !marked || strings.HasPrefix(target, "/") {
+func markdownLinkTarget(getNode func(string) *graph.Node, callerFile, callerRepo, target string) string {
+	if strings.HasPrefix(target, "/") {
 		return ""
 	}
 	rel := callerFile

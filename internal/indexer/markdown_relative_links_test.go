@@ -38,8 +38,7 @@ Reference [r][def].
 // indexMarkdownLinkRepo indexes a repository whose docs/guide/a.md links into its own and a sibling folder.
 func indexMarkdownLinkRepo(t *testing.T, repoPrefix string) (graph.Store, *Indexer, string) {
 	t.Helper()
-	dir := t.TempDir()
-	files := map[string]string{
+	return indexMarkdownFiles(t, repoPrefix, map[string]string{
 		"docs/guide/a.md":          markdownLinkSource,
 		"docs/guide/sibling.md":    "# Sibling\n",
 		"docs/guide/wiki.md":       "# Wiki\n",
@@ -54,7 +53,12 @@ func indexMarkdownLinkRepo(t *testing.T, repoPrefix string) (graph.Store, *Index
 		"docs/ref/cell.md":         "# Cell\n",
 		"docs/img/diagram.svg":     "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
 		"docs/img/empty.svg":       "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
-	}
+	})
+}
+
+func indexMarkdownFiles(t *testing.T, repoPrefix string, files map[string]string) (graph.Store, *Indexer, string) {
+	t.Helper()
+	dir := t.TempDir()
 	for name, body := range files {
 		path := filepath.Join(dir, filepath.FromSlash(name))
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
@@ -148,5 +152,24 @@ func TestMarkdownRelativeLinkSurvivesReindex(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, append(body, "\nEdited.\n"...), 0o644))
 		require.NoError(t, idx.IndexFile(path))
 		assert.True(t, markdownImportTargets(g, "repo/docs/guide/a.md")["repo/docs/ref/b.md"], "binding lost after re-indexing %s", name)
+	}
+}
+
+// A link to a folder names no file, so it must not bind to a file by folder name.
+func TestMarkdownFolderLinksStayExternal(t *testing.T) {
+	for _, repoPrefix := range []string{"", "repo"} {
+		t.Run("prefix="+repoPrefix, func(t *testing.T) {
+			g, idx, _ := indexMarkdownFiles(t, repoPrefix, map[string]string{
+				"README.md":        "# Readme\n\n[here](./) [docs](docs/) [d](./docs) [ex](examples/)\n",
+				"docs/a.md":        "# A\n",
+				"docs/z.md":        "# Z\n",
+				"examples/main.go": "package main\n\nfunc main() {}\n",
+			})
+			targets := markdownImportTargets(g, idx.prefixPath("README.md"))
+			for _, file := range []string{"README.md", "docs/a.md", "docs/z.md", "examples/main.go"} {
+				assert.False(t, targets[idx.prefixPath(file)], "a folder link must not bind to %s, got %v", file, targets)
+			}
+			assert.True(t, targets["external::docs"], "got %v", targets)
+		})
 	}
 }

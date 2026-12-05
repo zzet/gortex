@@ -178,7 +178,7 @@ func (e *MarkdownExtractor) extractLinks(text, filePath, fileID string, seen map
 	}
 }
 
-// emitMarkdownPathLink emits a link destination without its title, angle brackets, query or anchor.
+// emitMarkdownPathLink emits a link destination without its title, angle brackets, query or anchor, and skips URLs.
 func emitMarkdownPathLink(fileID, filePath, dest string, line int, seen map[string]bool, result *parser.ExtractionResult) {
 	target := strings.TrimSpace(dest)
 	if strings.HasPrefix(target, "<") {
@@ -188,7 +188,7 @@ func emitMarkdownPathLink(fileID, filePath, dest string, line int, seen map[stri
 	} else if i := strings.IndexAny(target, " \t\n"); i >= 0 {
 		target = target[:i]
 	}
-	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+	if u, err := url.Parse(target); (err == nil && u.Scheme != "") || strings.HasPrefix(target, "//") {
 		return
 	}
 	if i := strings.IndexAny(target, "?#"); i >= 0 {

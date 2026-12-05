@@ -229,3 +229,21 @@ func TestMarkdownExtractor_PathLinkSpellingsShareOneEdge(t *testing.T) {
 	require.Len(t, imports, 1)
 	assert.Equal(t, "unresolved::import::b.md", imports[0].To)
 }
+
+// A destination with a URL scheme or a protocol-relative host names no file.
+func TestMarkdownExtractor_URLSchemesAreNotLinks(t *testing.T) {
+	src := []byte(`# Doc
+
+Mail [m](mailto:a@example.com), image ![](data:image/png;base64,iVBORw0KGgo=), host [h](//cdn.example.com/x.md).
+
+[r]: ftp://host/file.md
+[s]: mailto:b@example.com
+
+| Call |
+| ---- |
+| [t](tel:+15551234) |
+`)
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
+}
