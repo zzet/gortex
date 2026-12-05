@@ -1412,3 +1412,91 @@ func TestConcurrentFirstReadKeepsReadingAfterTheOtherLocalizeFinishes(t *testing
 		t.Fatalf("plain read after the other localize finished: handler calls = %d, result = %#v; want the real read", calls, result)
 	}
 }
+
+const deferredReaderTask = "read.file internal/store.go"
+
+func requireDeferredReaderTaskOpen(t *testing.T, state *localizationTerminalState) {
+	t.Helper()
+	state.mu.Lock()
+	current, fingerprint, leftover := state.state, state.taskFingerprint, state.deferredBoundaryFingerprint
+	state.mu.Unlock()
+	if current != localizationStateInactive || fingerprint != deferredReaderTask || leftover != "" {
+		t.Fatalf("state = %q fingerprint = %q deferred = %q, want the reader's open task applied once", current, fingerprint, leftover)
+	}
+	plain := map[string]any{"target": map[string]any{"file": "internal/store.go"}}
+	if blocked, _ := state.interceptAnswerReady("read", "file", plain); blocked != nil {
+		t.Fatalf("plain read refused after the reader's task opened: %#v", blocked)
+	}
+}
+
+func TestDeferredReaderTaskAppliesAtOnceWhenTheLocalizeFinishedFirst(t *testing.T) {
+	state := newLocalizationTerminalState()
+	state.armForTask(newLocalizationCompletion(true, ""), "find the storage loader")
+	state.deferNewUserBoundary(deferredReaderTask)
+	requireDeferredReaderTaskOpen(t, state)
+}
+
+func TestDeferredReaderTaskAppliesWhenTheLocalizeFails(t *testing.T) {
+	state := newLocalizationTerminalState()
+	token, _ := state.beginLocalize("find the storage loader", true)
+	state.deferNewUserBoundary(deferredReaderTask)
+	if state.finishLocalize(token, false) {
+		t.Fatal("a failed localize committed its completion")
+	}
+	requireDeferredReaderTaskOpen(t, state)
+}
+
+func TestDeferredReaderTaskAppliesAfterAResetDuringTheLocalize(t *testing.T) {
+	state := newLocalizationTerminalState()
+	token, _ := state.beginLocalize("find the storage loader", true)
+	state.deferNewUserBoundary(deferredReaderTask)
+	state.reset()
+	state.armForTask(newLocalizationCompletion(true, ""), "find the storage loader")
+	if state.finishLocalize(token, true) {
+		t.Fatal("a localize from before the reset committed its completion")
+	}
+	requireDeferredReaderTaskOpen(t, state)
+}
+
+func TestTwoConcurrentFirstReadsLeaveNavigationOpen(t *testing.T) {
+	state := newLocalizationTerminalState()
+	token, _ := state.beginLocalize("find the storage loader", true)
+	state.deferNewUserBoundary("read.file internal/other.go")
+	state.deferNewUserBoundary(deferredReaderTask)
+	state.armForTask(newLocalizationCompletion(true, ""), "find the storage loader")
+	if !state.finishLocalize(token, true) {
+		t.Fatal("the localize did not commit")
+	}
+	requireDeferredReaderTaskOpen(t, state)
+}
+
+func TestFailedConcurrentFirstReadKeepsTheOtherLocalizeAnswer(t *testing.T) {
+	registry := newFacadeRegistry()
+	registry.capture(mcpgo.NewTool("read_file"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultError("file is unreadable"), nil
+	})
+	server := &Server{facades: registry, localization: newLocalizationTerminalState(), sessions: newSessionMap()}
+	ctx := WithSessionID(context.Background(), "shared-session-subagents")
+	terminal := server.localizationFor(ctx)
+	token, _ := terminal.beginLocalize("find the storage loader", true)
+	req := mcpgo.CallToolRequest{}
+	req.Params.Name = "read"
+	req.Params.Arguments = map[string]any{
+		"operation": "file",
+		"target":    map[string]any{"file": "internal/store.go"},
+		"options":   map[string]any{"new_user_task": true},
+	}
+	if result, err := server.handleFacade(ctx, "read", req); err != nil || result == nil || !result.IsError {
+		t.Fatalf("failing concurrent read = (%#v, %v), want the handler's error", result, err)
+	}
+	terminal.armForTask(newLocalizationCompletion(true, ""), "find the storage loader")
+	if !terminal.finishLocalize(token, true) {
+		t.Fatal("the localize did not commit")
+	}
+	terminal.mu.Lock()
+	current := terminal.state
+	terminal.mu.Unlock()
+	if current != localizationStateAnswerReady {
+		t.Fatalf("state after a failed concurrent read = %q, want the localize's answer_ready", current)
+	}
+}
