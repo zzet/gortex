@@ -1,11 +1,14 @@
 package ohmypi
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
+	"sort"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/internalutil"
@@ -14,201 +17,144 @@ import (
 )
 
 const (
-	skillFileName  = "SKILL.md"
-	commandFileExt = ".md"
+	skillsDirName = "skills"
+	skillFileName = "SKILL.md"
 )
 
-func globalSkillsDir(home string) string {
-	dir := AgentDir(home)
-	if dir == "" {
-		return ""
+// CuratedSkillNames returns the curated pack's skill IDs sorted for
+// deterministic planning and rendering.
+func CuratedSkillNames() []string {
+	names := make([]string, 0, len(agents.GlobalSkills))
+	for name := range agents.GlobalSkills {
+		names = append(names, name)
 	}
-	return filepath.Join(dir, "skills")
+	sort.Strings(names)
+	return names
 }
 
-func globalCommandsDir(home string) string {
-	dir := AgentDir(home)
-	if dir == "" {
-		return ""
-	}
-	return filepath.Join(dir, "commands")
-}
-
-func projectSkillsDir(root string) string {
-	return filepath.Join(root, ".omp", "skills")
-}
-
-func renderSkill(s skillpack.Skill) string {
-	return skillpack.RenderFrontmatter([][2]string{
-		{"name", s.ID},
-		{"description", s.Description},
-	}) + s.Body
-}
-
-func renderCommand(c skillpack.Skill) string {
-	if c.Description == "" {
-		return c.Body
-	}
-	return skillpack.RenderFrontmatter([][2]string{
-		{"description", c.Description},
-	}) + "\n" + c.Body
-}
-
-// Commands parses agents.SlashCommands into host-neutral skills, borrowing
-// descriptions from agents.GlobalSkills wherever both share an ID (mirroring
-// internal/agents/opencode/skills.go).
-func Commands() ([]skillpack.Skill, error) {
-	raw := make(map[string]string, len(agents.SlashCommands))
-	for file, body := range agents.SlashCommands {
-		id := strings.TrimSuffix(file, commandFileExt)
-		if described, ok := agents.GlobalSkills[id]; ok {
-			body = described
+// CuratedSkills renders agents.GlobalSkills into OMP's SKILL.md envelope
+// (`name` + `description` frontmatter, matching OMP 19+'s
+// `requireDescription: true` native skill loader), keyed by skill ID.
+func CuratedSkills() map[string]string {
+	out := make(map[string]string, len(agents.GlobalSkills))
+	for id, sharedBody := range agents.GlobalSkills {
+		skill, err := skillpack.Parse(id, sharedBody)
+		if err != nil {
+			continue
 		}
-		raw[id] = body
-	}
-	return skillpack.ParseAll(raw)
-}
-
-func curatedSkillSpec(skillsDir string) (skillpack.SyncSpec, error) {
-	skills, err := skillpack.ParseAll(agents.GlobalSkills)
-	if err != nil {
-		return skillpack.SyncSpec{}, fmt.Errorf("oh-my-pi curated skills: %w", err)
-	}
-	rendered := make(map[string]string, len(skills))
-	for _, s := range skills {
-		rendered[s.ID] = renderSkill(s)
-	}
-	return skillpack.SyncSpec{
-		Dir:         skillsDir,
-		FileName:    skillFileName,
-		Rendered:    rendered,
-		KnownHashes: skillpack.AddWorktreeV1Hashes(rendered, profiles.WorktreeBranchRoutingPolicy, nil),
-	}, nil
-}
-
-func curatedSkillIDs() []string {
-	skills, err := skillpack.ParseAll(agents.GlobalSkills)
-	if err != nil {
-		return nil
-	}
-	out := make([]string, 0, len(skills))
-	for _, s := range skills {
-		out = append(out, s.ID)
+		out[id] = skillpack.RenderFrontmatter([][2]string{
+			{"name", skill.ID},
+			{"description", skill.Description},
+		}) + skill.Body
 	}
 	return out
 }
 
-func planSkills(env agents.Env) ([]agents.FileAction, error) {
-	if env.Mode == agents.ModeGlobal {
-		skillsDir := globalSkillsDir(env.Home)
-		commandsDir := globalCommandsDir(env.Home)
-		if skillsDir == "" {
-			return nil, nil
-		}
-		skills, err := skillpack.ParseAll(agents.GlobalSkills)
-		if err != nil {
-			return nil, err
-		}
-		commands, err := Commands()
-		if err != nil {
-			return nil, err
-		}
-		actions := make([]agents.FileAction, 0, len(skills)+len(commands))
-		for _, s := range skills {
-			actions = append(actions, agents.FileAction{
-				Path:   filepath.Join(skillsDir, s.ID, skillFileName),
-				Action: agents.ActionWouldCreate,
-			})
-		}
-		for _, c := range commands {
-			actions = append(actions, agents.FileAction{
-				Path:   filepath.Join(commandsDir, c.ID+commandFileExt),
-				Action: agents.ActionWouldCreate,
-			})
-		}
-		return actions, nil
-	}
-	if env.Root == "" {
-		return nil, nil
-	}
-	actions := make([]agents.FileAction, 0, len(env.GeneratedSkills))
-	dir := projectSkillsDir(env.Root)
-	for _, g := range env.GeneratedSkills {
-		if !skillpack.ValidID(g.DirName) {
-			continue
-		}
-		actions = append(actions, agents.FileAction{
-			Path:   filepath.Join(dir, g.DirName, skillFileName),
-			Action: agents.ActionWouldCreate,
-		})
-	}
-	return actions, nil
-}
-
-func applySkills(env agents.Env, opts agents.ApplyOpts) ([]agents.FileAction, error) {
-	if env.Mode == agents.ModeGlobal {
-		skillsDir := globalSkillsDir(env.Home)
-		if skillsDir == "" {
-			return nil, nil
-		}
-		spec, err := curatedSkillSpec(skillsDir)
-		if err != nil {
-			return nil, err
-		}
-		out, err := skillpack.Sync(env.Stderr, spec, nil, opts)
-		if err != nil {
-			return out, err
-		}
-		commands, err := Commands()
-		if err != nil {
-			return out, err
-		}
-		commandsDir := globalCommandsDir(env.Home)
-		for _, c := range commands {
-			p := filepath.Join(commandsDir, c.ID+commandFileExt)
-			action, err := agents.WriteIfNotExists(env.Stderr, p, renderCommand(c), opts)
-			if err != nil {
-				return out, fmt.Errorf("oh-my-pi command %s: %w", c.ID, err)
-			}
-			out = append(out, action)
-		}
-		return out, nil
-	}
-	if env.Root == "" {
-		return nil, nil
-	}
-	root := projectSkillsDir(env.Root)
-	out := make([]agents.FileAction, 0, len(env.GeneratedSkills))
-	for _, g := range env.GeneratedSkills {
-		if !skillpack.ValidID(g.DirName) {
-			internalutil.Warnf(env.Stderr, "oh-my-pi skill %q: skipped invalid directory name", g.DirName)
-			continue
-		}
-		p := filepath.Join(root, g.DirName, skillFileName)
-		action, err := agents.WriteOwnedFile(env.Stderr, p, g.Content, opts)
-		if err != nil {
-			internalutil.Warnf(env.Stderr, "oh-my-pi skill %s: %v", g.DirName, err)
-			continue
-		}
-		out = append(out, action)
-	}
-	return out, nil
-}
-
-// SyncSkills updates the curated OMP skill pack to match the active
-// instruction profile (`gortex instructions switch`). No-ops when the user
-// has never installed OMP skills.
-func SyncSkills(w io.Writer, home string, allowed []string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
-	dir := globalSkillsDir(home)
+// CuratedSkillsRoot resolves `<agentDir>/skills`, where OMP 19+'s native
+// skill loader discovers user-level skills (`SKILL.md`).
+func CuratedSkillsRoot(home string) string {
+	dir := AgentDir(home)
 	if dir == "" {
-		return nil, nil
+		return ""
 	}
-	if _, err := os.Stat(dir); err != nil {
-		return nil, nil
+	return filepath.Join(dir, skillsDirName)
+}
+
+func curatedSkillPath(home, id string) string {
+	root := CuratedSkillsRoot(home)
+	if root == "" {
+		return ""
 	}
-	spec, err := curatedSkillSpec(dir)
+	return filepath.Join(root, id, skillFileName)
+}
+
+func curatedSkillSpec(root string) skillpack.SyncSpec {
+	if root == "" {
+		return skillpack.SyncSpec{}
+	}
+	rendered := CuratedSkills()
+	return skillpack.SyncSpec{
+		Dir:         root,
+		FileName:    skillFileName,
+		Rendered:    rendered,
+		KnownHashes: skillpack.AddWorktreeV1Hashes(rendered, profiles.WorktreeBranchRoutingPolicy, skillpack.PreWorktreeClaudeSkillHashes()),
+	}
+}
+
+func installCuratedSkills(env agents.Env, opts agents.ApplyOpts) []agents.FileAction {
+	out, err := skillpack.Sync(env.Stderr, curatedSkillSpec(CuratedSkillsRoot(env.Home)), nil, opts)
 	if err != nil {
-		return nil, err
+		internalutil.Warnf(env.Stderr, "oh-my-pi skills: %v", err)
 	}
-	return skillpack.Sync(w, spec, allowed, opts)
+	return out
+}
+
+// SyncSkills reshapes an already-installed `<agentDir>/skills` tree to the
+// allowed subset (nil = every shipped skill). Driven by `gortex instructions switch`.
+// No-ops when the skills directory has not been installed on this machine.
+func SyncSkills(w io.Writer, home string, allowed []string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
+	root := CuratedSkillsRoot(home)
+	if root == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(root); err != nil {
+		return nil, nil
+	}
+	return skillpack.Sync(w, curatedSkillSpec(root), allowed, opts)
+}
+
+// OwnedFiles makes the user-level curated skills part of the post-upgrade refresh.
+func (a *Adapter) OwnedFiles(env agents.Env) []agents.OwnedFile {
+	if env.Home == "" {
+		return nil
+	}
+	return skillpack.OwnedFiles(curatedSkillSpec(CuratedSkillsRoot(env.Home)))
+}
+
+func isShippedSkill(path, id string, spec skillpack.SyncSpec) bool {
+	if !isRegularFile(path) {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	shipped, ok := spec.Rendered[id]
+	if ok && string(data) == shipped {
+		return true
+	}
+	if hashes := spec.KnownHashes[id]; len(hashes) > 0 {
+		sum := sha256.Sum256(data)
+		return slices.Contains(hashes, hex.EncodeToString(sum[:]))
+	}
+	return false
+}
+
+func removeOwnedSkills(env agents.Env, opts agents.ApplyOpts) (int, []string) {
+	spec := curatedSkillSpec(CuratedSkillsRoot(env.Home))
+	removed := 0
+	var failures []string
+
+	for _, id := range CuratedSkillNames() {
+		path := curatedSkillPath(env.Home, id)
+		if !isShippedSkill(path, id, spec) {
+			continue
+		}
+		if opts.DryRun {
+			removed++
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			failures = append(failures, fmt.Sprintf("oh-my-pi skill %s: %v", path, err))
+			continue
+		}
+		removed++
+		internalutil.Logf(env.Stderr, "[gortex uninstall] removed %s", path)
+		_ = os.Remove(filepath.Dir(path)) // prune if empty
+	}
+
+	if removed > 0 && !opts.DryRun {
+		_ = os.Remove(CuratedSkillsRoot(env.Home)) // prune if empty
+	}
+	return removed, failures
 }

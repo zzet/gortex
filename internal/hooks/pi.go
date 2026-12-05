@@ -89,6 +89,7 @@ type BridgeDecision struct {
 	Reason            string `json:"reason,omitempty"`
 	AdditionalContext string `json:"additional_context,omitempty"`
 	Orientation       string `json:"orientation,omitempty"`
+	DaemonState       string `json:"daemon_state,omitempty"`
 }
 
 // PiEvent and PiDecision are the names the protocol shipped under before a

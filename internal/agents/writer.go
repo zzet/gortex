@@ -236,6 +236,12 @@ func MergePrivateJSON(w io.Writer, path string, mutate func(root map[string]any,
 	return mergeJSON(w, path, mutate, opts, isJSONCPath(path), 0o600)
 }
 
+// MergePrivateJSONC is MergePrivateJSON for `.json` files whose host accepts
+// JSONC (comments and trailing commas).
+func MergePrivateJSONC(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts) (FileAction, error) {
+	return mergeJSON(w, path, mutate, opts, true, 0o600)
+}
+
 func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts, jsonc bool, defaultPerm os.FileMode) (FileAction, error) {
 	existed := false
 	root := make(map[string]any)

@@ -54,11 +54,11 @@ var hostSkillSyncs = []struct {
 	{"claude code", claudecode.SyncGlobalSkills},
 	{"codex", codex.SyncSkills},
 	{"opencode", opencode.SyncSkills},
-	{"oh my pi", ohmypi.SyncSkills},
 	{"copilot cli", copilotcli.SyncSkills},
 	{"hermes", hermes.SyncSkills},
 	{"antigravity", antigravity.SyncSkills},
 	{"muse", muse.SyncSkills},
+	{"oh my pi", ohmypi.SyncSkills},
 }
 
 // instructions.go is the `gortex instructions` command tree — the CLI
@@ -211,61 +211,10 @@ func runInstructionsSwitch(cmd *cobra.Command, args []string) error {
 				}
 			}
 		}
-
-		// Oh My Pi also inlines the active profile body into rules/gortex.md,
-		// but preserves user edits inside the managed block and malformed
-		// markers, and keeps the generated-files manifest in sync for
-		// unmodified installs.
-		if ompRulePath, updated, skippedCustom, err := syncOhMyPiInlineRule(home, dir); err != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not refresh %s: %v\n", ompRulePath, err)
-		} else if skippedCustom {
-			fmt.Fprintf(cmd.ErrOrStderr(), "warning: preserved customized OMP rule file %s\n", ompRulePath)
-		} else if updated {
-			cmd.Printf("Refreshed the Gortex rule block in %s.\n", ompRulePath)
-		}
 	}
 
 	cmd.Printf("\nTakes effect for NEW sessions only: the instructions @-include, the MCP tools/list, and skills are all loaded at session start — running sessions keep their current surface.\n")
 	return nil
-}
-
-// syncOhMyPiInlineRule refreshes an installed Oh My Pi rule block to match the
-// active profile in dir and updates the generated-files manifest hash when the
-// file was unmodified before the refresh.
-func syncOhMyPiInlineRule(home, dir string) (path string, updated, skippedCustom bool, err error) {
-	path = ohmypi.RulePath(home)
-	if path == "" {
-		return "", false, false, nil
-	}
-	var preHash string
-	if data, readErr := os.ReadFile(path); readErr == nil {
-		preHash = agents.GeneratedHash(data)
-	}
-	updated, skippedCustom, err = ohmypi.SyncRuleForProfileSwitch(home, dir)
-	if err == nil && !skippedCustom && updated && preHash != "" {
-		syncManifestHashIfUnmodified(path, preHash)
-	}
-	return path, updated, skippedCustom, err
-}
-
-// syncManifestHashIfUnmodified updates path's recorded hash in the generated-files
-// manifest after an authorized profile switch, but only when the file matched its
-// recorded hash before the switch so user-modified copies remain flagged.
-func syncManifestHashIfUnmodified(path, preHash string) {
-	manifestPath := agentRefreshManifestPath()
-	m, err := loadAgentManifest(manifestPath)
-	if err != nil || m == nil || m.Files == nil {
-		return
-	}
-	if m.Files[path] != preHash {
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	m.Files[path] = agents.GeneratedHash(data)
-	_ = agents.SaveGeneratedManifest(manifestPath, m)
 }
 
 func runInstructionsRegen(cmd *cobra.Command, _ []string) error {
@@ -287,15 +236,6 @@ func runInstructionsRegen(cmd *cobra.Command, _ []string) error {
 	}
 	if updated {
 		cmd.Println("Refreshed the managed Codex rule block for new sessions.")
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if ompRulePath, ompUpdated, skippedCustom, ompErr := syncOhMyPiInlineRule(home, dir); ompErr != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not refresh %s: %v\n", ompRulePath, ompErr)
-		} else if skippedCustom {
-			fmt.Fprintf(cmd.ErrOrStderr(), "warning: preserved customized OMP rule file %s\n", ompRulePath)
-		} else if ompUpdated {
-			cmd.Println("Refreshed the managed Oh My Pi rule block for new sessions.")
-		}
 	}
 	return nil
 }

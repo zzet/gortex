@@ -473,4 +473,25 @@ func TestMergeJSON_PreservesRestrictivePermsAndPrivateBackups(t *testing.T) {
 	} else if got := info.Mode().Perm(); got != 0o600 {
 		t.Fatalf("malformed backup perm = %04o, want 0600", got)
 	}
+
+	// 5. MergePrivateJSONC parses commented JSONC without clobbering siblings
+	// and preserves 0o600 permissions.
+	jsoncPath := filepath.Join(dir, "jsonc-mcp.json")
+	if err := os.WriteFile(jsoncPath, []byte("{\n  // comment\n  \"sibling\": 1,\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(jsoncPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergePrivateJSONC(io.Discard, jsoncPath, add, ApplyOpts{}); err != nil {
+		t.Fatalf("MergePrivateJSONC: %v", err)
+	}
+	if info, err := os.Stat(jsoncPath); err != nil {
+		t.Fatalf("stat jsoncPath: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("MergePrivateJSONC perm = %04o, want 0600", got)
+	}
+	if raw, err := os.ReadFile(jsoncPath); err != nil || !bytes.Contains(raw, []byte(`"sibling"`)) || !bytes.Contains(raw, []byte(`"gortex"`)) {
+		t.Fatalf("MergePrivateJSONC lost sibling or gortex key: %s (err=%v)", raw, err)
+	}
 }

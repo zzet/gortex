@@ -1,186 +1,32 @@
 package ohmypi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/agents/internalutil"
 )
 
-type ownedGlobalFile struct {
-	path          string
-	label         string
-	pruneEmptyDir bool
-}
-
-// collectOwnedGlobalFiles returns every whole Gortex-owned user-level file under
-// home (excluding mcp.json and rules/gortex.md, which are merged in place so
-// user content survives). Both GlobalArtifacts and RemoveGlobal share this
-// collector so preview and deletion cannot drift.
-func collectOwnedGlobalFiles(home string) []ownedGlobalFile {
-	if home == "" {
-		return nil
-	}
-	var out []ownedGlobalFile
-
-	if p := ExtensionPath(home); p != "" {
-		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() {
-			if data, err := os.ReadFile(p); err == nil && isOwnedExtension(p, data) {
-				out = append(out, ownedGlobalFile{path: p, label: "extension"})
-			}
-		}
-	}
-	if p := SidecarPath(home); p != "" {
-		if data, err := os.ReadFile(p); err == nil && isOwnedSidecar(data) {
-			out = append(out, ownedGlobalFile{path: p, label: "sidecar"})
-		}
-	}
-	if dir := globalSkillsDir(home); dir != "" {
-		if spec, err := curatedSkillSpec(dir); err == nil {
-			ids := make([]string, 0, len(spec.Rendered))
-			for id := range spec.Rendered {
-				ids = append(ids, id)
-			}
-			sort.Strings(ids)
-			for _, id := range ids {
-				p := filepath.Join(dir, id, skillFileName)
-				expected := spec.Rendered[id]
-				known := spec.KnownHashes[id]
-				if data, err := os.ReadFile(p); err == nil && (string(data) == expected || slices.Contains(known, agents.GeneratedHash(data))) {
-					out = append(out, ownedGlobalFile{path: p, label: "skill " + id, pruneEmptyDir: true})
-				}
-			}
-		}
-	}
-	if dir := globalCommandsDir(home); dir != "" {
-		if commands, err := Commands(); err == nil {
-			for _, c := range commands {
-				p := filepath.Join(dir, c.ID+commandFileExt)
-				expected := renderCommand(c)
-				if data, err := os.ReadFile(p); err == nil && string(data) == expected {
-					out = append(out, ownedGlobalFile{path: p, label: "command " + c.ID})
-				}
-			}
-		}
-	}
-	defs := SubAgents()
-	for _, id := range SubAgentNames() {
-		p := subAgentPath(home, id)
-		if expected, ok := defs[id]; ok && p != "" {
-			if data, err := os.ReadFile(p); err == nil && string(data) == expected {
-				out = append(out, ownedGlobalFile{path: p, label: "subagent " + id})
-			}
-		}
-	}
-	return out
-}
-
-// RemoveGlobal strips the user-level OMP footprint `gortex install` wrote,
-// preserving any user-modified files and sibling MCP servers.
+// RemoveGlobal strips the user-level OMP footprint `gortex install` wrote
+// (`<agentDir>/gortex.json` and `mcpServers.gortex` in `<agentDir>/mcp.json`),
+// preserving customized or symlinked sidecars and sibling MCP servers.
 func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed int, failures []string) {
 	if env.Home == "" {
 		return 0, []string{"oh-my-pi: global cleanup requires a resolved home directory"}
 	}
 
-	for _, f := range collectOwnedGlobalFiles(env.Home) {
-		if opts.DryRun {
-			removed++
-			continue
-		}
-		if err := os.Remove(f.path); err != nil {
-			failures = append(failures, fmt.Sprintf("oh-my-pi %s %s: %v", f.label, f.path, err))
-			continue
-		}
-		removed++
-		if f.pruneEmptyDir {
-			_ = os.Remove(filepath.Dir(f.path))
-		}
-	}
+	removed, failures = removeConfig(env, GlobalMCPPath(env.Home), SidecarPath(env.Home), opts)
 
-	ruleAction, err := removeGlobalRule(env, opts)
-	if err != nil {
-		failures = append(failures, fmt.Sprintf("oh-my-pi rule %s: %v", RulePath(env.Home), err))
-	} else if ruleAction.Action != agents.ActionSkip {
-		removed++
-	}
-
-	if mcpPath := GlobalMCPPath(env.Home); mcpPath != "" {
-		if _, err := os.Stat(mcpPath); err == nil {
-			action, err := agents.MergePrivateJSON(env.Stderr, mcpPath, func(root map[string]any, _ bool) (bool, error) {
-				return agents.RemoveMCPServer(root, "gortex"), nil
-			}, opts)
-			if err != nil {
-				failures = append(failures, fmt.Sprintf("oh-my-pi: %s: %v", mcpPath, err))
-			} else if action.Action != agents.ActionSkip {
-				removed++
-			}
-		}
-	}
+	skillsRemoved, skillsFailures := removeOwnedSkills(env, opts)
+	removed += skillsRemoved
+	failures = append(failures, skillsFailures...)
 
 	return removed, failures
-}
-
-func removeGlobalRule(env agents.Env, opts agents.ApplyOpts) (agents.FileAction, error) {
-	path := RulePath(env.Home)
-	if path == "" {
-		return agents.FileAction{Action: agents.ActionSkip}, nil
-	}
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "missing"}, nil
-	}
-	if err != nil {
-		return agents.FileAction{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customized"}, nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return agents.FileAction{}, err
-	}
-	next, deleteFile, changed := stripShippedRuleBlock(string(data))
-	if !changed {
-		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customized"}, nil
-	}
-	if opts.DryRun {
-		if deleteFile {
-			return agents.FileAction{Path: path, Action: agents.ActionWouldDelete}, nil
-		}
-		return agents.FileAction{Path: path, Action: agents.ActionWouldMerge}, nil
-	}
-	if deleteFile {
-		if err := os.Remove(path); err != nil {
-			return agents.FileAction{}, err
-		}
-		_ = os.Remove(filepath.Dir(path))
-		return agents.FileAction{Path: path, Action: agents.ActionDelete}, nil
-	}
-	if err := agents.AtomicWriteFile(path, []byte(next), info.Mode().Perm()); err != nil {
-		return agents.FileAction{}, err
-	}
-	return agents.FileAction{Path: path, Action: agents.ActionMerge}, nil
-}
-
-func hasRemovableGlobalRule(home string) bool {
-	p := RulePath(home)
-	if p == "" {
-		return false
-	}
-	info, err := os.Lstat(p)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return false
-	}
-	_, _, changed := stripShippedRuleBlock(string(data))
-	return changed
 }
 
 // GlobalArtifacts returns the sorted user-level OMP paths that carry a
@@ -189,17 +35,121 @@ func GlobalArtifacts(home string) []string {
 	if home == "" {
 		return nil
 	}
-	owned := collectOwnedGlobalFiles(home)
-	out := make([]string, 0, len(owned)+2)
-	for _, f := range owned {
-		out = append(out, f.path)
-	}
-	if hasRemovableGlobalRule(home) {
-		out = append(out, RulePath(home))
-	}
-	if p := GlobalMCPPath(home); p != "" && hasGlobalMCPServer(home) {
-		out = append(out, p)
+	out := configArtifacts(GlobalMCPPath(home), SidecarPath(home), agents.ModeGlobal)
+	spec := curatedSkillSpec(CuratedSkillsRoot(home))
+	for _, id := range CuratedSkillNames() {
+		if p := curatedSkillPath(home, id); isShippedSkill(p, id, spec) {
+			out = append(out, p)
+		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ProjectArtifacts lists the OMP project config that uninstall can clean.
+func ProjectArtifacts(root string) []string {
+	if !hasProjectConfigDir(root) {
+		return nil
+	}
+	return configArtifacts(projectMCPPath(root), ProjectSidecarPath(root), agents.ModeProject)
+}
+
+// RemoveProject cleans the Gortex-managed part of the OMP project config.
+func RemoveProject(env agents.Env, opts agents.ApplyOpts) (int, []string) {
+	if !hasProjectConfigDir(env.Root) {
+		return 0, nil
+	}
+	return removeConfig(env, projectMCPPath(env.Root), ProjectSidecarPath(env.Root), opts)
+}
+
+// A project-local uninstall must never follow .omp into another directory.
+func hasProjectConfigDir(root string) bool {
+	if root == "" {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(root, ".omp"))
+	return err == nil && info.IsDir()
+}
+
+func configArtifacts(mcpPath, sidecarPath string, mode agents.Mode) []string {
+	var paths []string
+	if hasOwnedMCPServer(mcpPath, sidecarPath, mode) {
+		paths = append(paths, mcpPath)
+	}
+	if isOwnedSidecarFile(sidecarPath, mode) {
+		paths = append(paths, sidecarPath)
+	}
+	return paths
+}
+
+func ownsMCPServer(root map[string]any, sidecarPath string, mode agents.Mode) bool {
+	servers, _ := root["mcpServers"].(map[string]any)
+	entry := servers["gortex"]
+	if entry == nil {
+		return false
+	}
+	if agents.IsGortexAuthoredMCPEntry(entry) {
+		return true
+	}
+	// A global install can pin an executable with a nonstandard basename.
+	// Match that exact generated stanza against the binary in its sidecar.
+	if mode != agents.ModeGlobal || !isOwnedSidecarFile(sidecarPath, mode) {
+		return false
+	}
+	data, err := os.ReadFile(sidecarPath)
+	if err != nil {
+		return false
+	}
+	var sidecar struct {
+		Bin string `json:"bin"`
+	}
+	if json.Unmarshal(data, &sidecar) != nil || sidecar.Bin == "" {
+		return false
+	}
+	expected := agents.DefaultGortexMCPEntry()
+	expected["command"] = sidecar.Bin
+	return agents.MCPEntriesEqual(entry, expected)
+}
+
+func hasOwnedMCPServer(mcpPath, sidecarPath string, mode agents.Mode) bool {
+	if !isRegularFile(mcpPath) {
+		return false
+	}
+	data, err := os.ReadFile(mcpPath)
+	if err != nil {
+		return false
+	}
+	var root map[string]any
+	return json.Unmarshal(agents.StripJSONComments(data), &root) == nil && ownsMCPServer(root, sidecarPath, mode)
+}
+
+func removeConfig(env agents.Env, mcpPath, sidecarPath string, opts agents.ApplyOpts) (removed int, failures []string) {
+	// Keep the sidecar until after the MCP merge, since it can establish
+	// ownership of a stanza that pins a nonstandard executable name.
+	if hasOwnedMCPServer(mcpPath, sidecarPath, env.Mode) {
+		merge := agents.MergeJSONC
+		if env.Mode == agents.ModeGlobal {
+			merge = agents.MergePrivateJSONC
+		}
+		action, err := merge(env.Stderr, mcpPath, func(root map[string]any, _ bool) (bool, error) {
+			return ownsMCPServer(root, sidecarPath, env.Mode) && agents.RemoveMCPServer(root, "gortex"), nil
+		}, opts)
+		if err != nil {
+			return 0, []string{fmt.Sprintf("oh-my-pi: %s: %v", mcpPath, err)}
+		}
+		if action.Action != agents.ActionSkip {
+			removed++
+		}
+	}
+	if isOwnedSidecarFile(sidecarPath, env.Mode) {
+		if !opts.DryRun {
+			if err := os.Remove(sidecarPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return removed, []string{fmt.Sprintf("oh-my-pi sidecar %s: %v", sidecarPath, err)}
+			}
+		}
+		removed++
+	} else if _, err := os.Lstat(sidecarPath); err == nil {
+		internalutil.Warnf(env.Stderr, "keeping customised %s", sidecarPath)
+	}
+	return removed, nil
 }

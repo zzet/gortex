@@ -105,7 +105,7 @@ func TestDeliveryCapabilitySets(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t, []string{
-		antigravity.Name, claudecode.Name, codex.Name, copilotcli.Name, muse.Name, ohmypi.Name, opencode.Name,
+		antigravity.Name, claudecode.Name, codex.Name, copilotcli.Name, muse.Name, opencode.Name,
 	}, skillFiles, "adapters claiming generated skill files drifted")
 
 	assert.ElementsMatch(t, []string{

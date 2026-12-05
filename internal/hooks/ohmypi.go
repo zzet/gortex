@@ -6,80 +6,33 @@ import (
 	"maps"
 	"os"
 	"strings"
+
+	"github.com/zzet/gortex/internal/daemon"
 )
 
 // ohmypi.go is the Go side of the Oh My Pi (OMP) integration.
 //
-// OMP's native extension (`<agentDir>/extensions/gortex.ts`) bridges
-// session_start, before_agent_start, tool_call, and agent_end events to
-// `gortex hook --agent=oh-my-pi` (legacy `omp` also accepted), sharing the
-// BridgeEvent/BridgeDecision core in pi.go. This file is the single source
-// of truth for OMP tool/input normalization and Gortex tool detection.
+// The external `ohmypi-gortex` plugin bridges OMP lifecycle events
+// (session_start, input/before_agent_start, tool_call, session_stop) to
+// `gortex hook --agent=oh-my-pi`, sharing the BridgeEvent/BridgeDecision core
+// in pi.go. Like opencode.go, the plugin normalizes names before sending, and
+// the belt-and-braces normalization below ensures raw OMP tool names, input
+// keys, event names, or `mcp__gortex_` prefixes still classify safely if any
+// plugin build forwards them directly.
 
 var ompToolNames = map[string]string{
-	"read":     "Read",
-	"write":    "Write",
-	"edit":     "Edit",
-	"bash":     "Bash",
-	"shell":    "Bash",
-	"grep":     "Grep",
-	"glob":     "Glob",
-	"find":     "Glob",
-	"task":     "Task",
-	"subagent": "Task",
-}
-
-// plainGortexTools lists unambiguous Gortex facade and legacy tool names
-// that never collide with OMP built-in tools (read, write, edit, grep,
-// glob, find, bash, shell, task, subagent, ask, recall).
-var plainGortexTools = map[string]bool{
-	// Compact facade domains (excluding "read"/"ask"/"recall" which collide with OMP built-ins)
-	"analyze":         true,
-	"capabilities":    true,
-	"change":          true,
-	"explore":         true,
-	"overlay":         true,
-	"pr":              true,
-	"publish_review":  true,
-	"refactor":        true,
-	"relations":       true,
-	"remember":        true,
-	"response":        true,
-	"review":          true,
-	"search":          true,
-	"session":         true,
-	"trace":           true,
-	"workspace":       true,
-	"workspace_admin": true,
-	// Legacy Gortex tool names
-	"batch_edit":          true,
-	"change_contract":     true,
-	"check_guards":        true,
-	"detect_changes":      true,
-	"diff_context":        true,
-	"distill_session":     true,
-	"edit_symbol":         true,
-	"find_usages":         true,
-	"get_architecture":    true,
-	"get_edit_plan":       true,
-	"get_editing_context": true,
-	"get_symbol_source":   true,
-	"get_test_targets":    true,
-	"graph_stats":         true,
-	"index_health":        true,
-	"index_repository":    true,
-	"preview_edit":        true,
-	"query_memories":      true,
-	"query_notes":         true,
-	"rename_symbol":       true,
-	"save_note":           true,
-	"search_ast":          true,
-	"search_symbols":      true,
-	"search_text":         true,
-	"smart_context":       true,
-	"store_memory":        true,
-	"surface_memories":    true,
-	"verify_change":       true,
+	"read":       "Read",
+	"write":      "Write",
+	"edit":       "Edit",
+	"bash":       "Bash",
+	"shell":      "Bash",
+	"powershell": "Bash",
+	"grep":       "Grep",
+	"glob":       "Glob",
+	"find":       "Glob",
+	"ls":         "Glob",
+	"task":       "Task",
+	"subagent":   "Task",
 }
 
 // RunOhMyPi reads a single bridge envelope from stdin, dispatches on the
@@ -94,52 +47,93 @@ func RunOhMyPi(port int, mode Mode) {
 	emitBridgeDecision(handleOhMyPi(data, port, mode))
 }
 
-// handleOhMyPi decodes a BridgeEvent, normalizes OMP tool names and input
-// keys, detects Gortex MCP/facade/legacy tools, and delegates to handleBridgeEvent.
+// handleOhMyPi decodes a BridgeEvent, applies belt-and-braces OMP event/tool
+// normalization (preserving IsGortexTool calls untouched), and delegates to
+// the shared bridge router.
 func handleOhMyPi(data []byte, port int, mode Mode) BridgeDecision {
-	var ev BridgeEvent
-	if err := json.Unmarshal(data, &ev); err != nil {
+	var input struct {
+		BridgeEvent
+		GortexTool *bool `json:"is_gortex_tool"`
+	}
+	if err := json.Unmarshal(data, &input); err != nil {
 		return BridgeDecision{}
 	}
-	normalizeOMPEvent(&ev)
+	ev := input.BridgeEvent
+	if normalizeBridgeEvent(ev.Event) == "status" {
+		return ompStatusDecision(fetchDaemonProbeAsStatus())
+	}
+	if input.GortexTool != nil {
+		ev.IsGortexTool = *input.GortexTool
+	}
+	normalizeOMPEvent(&ev, input.GortexTool == nil)
 	return handleBridgeEvent(ev, port, mode)
 }
 
-func normalizeOMPEvent(ev *BridgeEvent) {
-	if strings.HasPrefix(ev.ToolName, "mcp__gortex__") {
-		ev.ToolName = strings.TrimPrefix(ev.ToolName, "mcp__gortex__")
-		ev.IsGortexTool = true
-		return
-	}
-	if strings.HasPrefix(ev.ToolName, "mcp_gortex_") {
-		ev.ToolName = strings.TrimPrefix(ev.ToolName, "mcp_gortex_")
-		ev.IsGortexTool = true
-		return
-	}
-	lower := strings.ToLower(strings.TrimSpace(ev.ToolName))
-	if plainGortexTools[lower] {
-		ev.ToolName = lower
-		ev.IsGortexTool = true
-		return
-	}
-	if mapped, ok := ompToolNames[lower]; ok {
-		ev.ToolName = mapped
-	}
-	switch ev.ToolName {
-	case "Read", "Write", "Edit":
-		ev.ToolInput = copyFirstAlias(ev.ToolInput, "file_path", "path", "filePath")
-	case "Grep", "Glob":
-		ev.ToolInput = copyFirstAlias(ev.ToolInput, "pattern", "query", "glob")
-	case "Bash":
-		ev.ToolInput = copyFirstAlias(ev.ToolInput, "command", "cmd", "script")
+// ompStatusDecision turns the cheap daemon probe into footer state.
+func ompStatusDecision(status *daemon.StatusResponse, err error) BridgeDecision {
+	switch {
+	case err != nil:
+		return BridgeDecision{DaemonState: "unreachable"}
+	case !status.Ready:
+		return BridgeDecision{DaemonState: "indexing"}
+	default:
+		return BridgeDecision{DaemonState: "ready"}
 	}
 }
 
-func copyFirstAlias(input map[string]any, dst string, srcs ...string) map[string]any {
-	if input == nil {
-		return nil
+func stripGortexMCPPrefix(name string) (string, bool) {
+	for _, prefix := range []string{"mcp__gortex__", "mcp_gortex_", "mcp__gortex_"} {
+		if bare, ok := strings.CutPrefix(name, prefix); ok {
+			if bare == "" {
+				return name, false
+			}
+			return bare, true
+		}
 	}
-	if _, exists := input[dst]; exists {
+	return name, false
+}
+
+func normalizeOMPEvent(ev *BridgeEvent, inferGortex bool) {
+	switch normalizeBridgeEvent(ev.Event) {
+	case "input":
+		ev.Event = "prompt"
+	case "session_stop":
+		ev.Event = "stop"
+	}
+
+	ev.ToolName = strings.TrimSpace(ev.ToolName)
+	if bare, ok := stripGortexMCPPrefix(ev.ToolName); ok && (inferGortex || ev.IsGortexTool) {
+		ev.ToolName = bare
+		ev.IsGortexTool = true
+		return
+	}
+	if ev.IsGortexTool {
+		return
+	}
+	if mapped, ok := ompToolNames[strings.ToLower(ev.ToolName)]; ok {
+		ev.ToolName = mapped
+	}
+	if len(ev.ToolInput) == 0 {
+		return
+	}
+	switch ev.ToolName {
+	case "Read", "Write", "Edit":
+		ev.ToolInput = copyFirstOMPAlias(ev.ToolInput, "file_path", "path", "filePath", "file", "filepath", "absolute_path")
+	case "Grep", "Glob":
+		ev.ToolInput = copyFirstOMPAlias(ev.ToolInput, "pattern", "glob", "query", "regex", "search", "name")
+		ev.ToolInput = copyFirstOMPAlias(ev.ToolInput, "path", "file_path", "filePath", "file", "filepath", "absolute_path", "dir", "directory")
+		if ev.ToolName == "Glob" && mapString(ev.ToolInput, "pattern") == "" {
+			if p := mapString(ev.ToolInput, "path"); p != "" {
+				ev.ToolInput = copyFirstOMPAlias(ev.ToolInput, "pattern", "path")
+			}
+		}
+	case "Bash":
+		ev.ToolInput = copyFirstOMPAlias(ev.ToolInput, "command", "cmd", "script")
+	}
+}
+
+func copyFirstOMPAlias(input map[string]any, dst string, srcs ...string) map[string]any {
+	if mapString(input, dst) != "" {
 		return input
 	}
 	for _, src := range srcs {

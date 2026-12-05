@@ -1,147 +1,152 @@
 package hooks
 
 import (
-	"strings"
+	"errors"
 	"testing"
 
 	"github.com/zzet/gortex/internal/daemon"
 )
 
-func TestHandleOhMyPi_EnvelopeAndToolNormalization(t *testing.T) {
-	withDaemonReachable(t, true)
-	stubIndexedFile(t, true, 7)
-	stubTrackedScope(t, true)
-	stubPromptProbe(t, []grepSymbolHit{
-		{Name: "ValidateToken", Kind: "function", FilePath: "internal/auth/token.go", Line: 42},
-	})
-	withFakeStatus(t, func() (*daemon.StatusResponse, error) {
-		return &daemon.StatusResponse{
-			Version: "1.0.0", Ready: true,
-			TrackedRepos: []daemon.TrackedRepoStatus{{Name: "repo", Path: "/tmp/repo", Workspace: "repo", Nodes: 10}},
-			Workspaces:   []daemon.WorkspaceSummary{{Slug: "repo"}},
-		}, nil
-	})
+func TestNormalizeOMPEvent(t *testing.T) {
+	cases := []struct {
+		name       string
+		in         BridgeEvent
+		wantEvent  string
+		wantTool   string
+		wantGortex bool
+		wantKey    string
+		wantVal    string
+	}{
+		{
+			name:     "maps raw OMP built-in read and path alias",
+			in:       BridgeEvent{Event: "tool_call", ToolName: "read", ToolInput: map[string]any{"path": "a.go"}},
+			wantTool: "Read", wantKey: "file_path", wantVal: "a.go",
+		},
+		{
+			name:     "maps OMP shell and powershell to Bash with cmd alias",
+			in:       BridgeEvent{ToolName: "shell", ToolInput: map[string]any{"cmd": "go test ./..."}},
+			wantTool: "Bash", wantKey: "command", wantVal: "go test ./...",
+		},
+		{
+			name:     "maps powershell to Bash with script alias",
+			in:       BridgeEvent{ToolName: "powershell", ToolInput: map[string]any{"script": "ls"}},
+			wantTool: "Bash", wantKey: "command", wantVal: "ls",
+		},
+		{
+			name:     "maps find and ls to Glob with glob alias",
+			in:       BridgeEvent{ToolName: "find", ToolInput: map[string]any{"glob": "**/*.go"}},
+			wantTool: "Glob", wantKey: "pattern", wantVal: "**/*.go",
+		},
+		{
+			name:     "maps ls to Glob with query alias",
+			in:       BridgeEvent{ToolName: "ls", ToolInput: map[string]any{"query": "internal"}},
+			wantTool: "Glob", wantKey: "pattern", wantVal: "internal",
+		},
+		{
+			name:     "maps grep filePath alias into path for scope_gate",
+			in:       BridgeEvent{ToolName: "grep", ToolInput: map[string]any{"filePath": "/tmp/outside.go", "name": "foo"}},
+			wantTool: "Grep", wantKey: "path", wantVal: "/tmp/outside.go",
+		},
+		{
+			name:     "maps find file_path alias into path and falls back pattern to path",
+			in:       BridgeEvent{ToolName: "find", ToolInput: map[string]any{"file_path": "internal/hooks"}},
+			wantTool: "Glob", wantKey: "pattern", wantVal: "internal/hooks",
+		},
+		{
+			name:     "maps OMP subagent to Task",
+			in:       BridgeEvent{ToolName: "subagent"},
+			wantTool: "Task",
+		},
+		{
+			name:     "already-normalized name is a no-op",
+			in:       BridgeEvent{ToolName: "Read", ToolInput: map[string]any{"file_path": "keep.go", "path": "ignored.go"}},
+			wantTool: "Read", wantKey: "file_path", wantVal: "keep.go",
+		},
+		{
+			name:       "strips OMP single-underscore mcp__gortex_ prefix with surrounding whitespace",
+			in:         BridgeEvent{ToolName: "  mcp__gortex_edit  "},
+			wantTool:   "edit",
+			wantGortex: true,
+		},
+		{
+			name:       "strips mcp_gortex_ prefix",
+			in:         BridgeEvent{ToolName: "mcp_gortex_explore"},
+			wantTool:   "explore",
+			wantGortex: true,
+		},
+		{
+			name:       "strips double-underscore mcp__gortex__ prefix",
+			in:         BridgeEvent{ToolName: "mcp__gortex__search"},
+			wantTool:   "search",
+			wantGortex: true,
+		},
+		{
+			name:       "rejects empty bare name after mcp__gortex__ prefix",
+			in:         BridgeEvent{ToolName: "mcp__gortex__"},
+			wantTool:   "mcp__gortex__",
+			wantGortex: false,
+		},
+		{
+			name:       "preserves bare Gortex tool when IsGortexTool is already true",
+			in:         BridgeEvent{ToolName: "edit", IsGortexTool: true, ToolInput: map[string]any{"path": "a.go"}},
+			wantTool:   "edit",
+			wantGortex: true,
+		},
+		{
+			name:      "maps raw OMP event names input and session_stop",
+			in:        BridgeEvent{Event: "session_stop"},
+			wantEvent: "stop",
+		},
+		{
+			name:      "maps raw OMP input event to prompt",
+			in:        BridgeEvent{Event: "input"},
+			wantEvent: "prompt",
+		},
+	}
 
-	t.Run("normalizes lowercase read with path key and blocks indexed source", func(t *testing.T) {
-		payload := `{"event":"tool_call","tool_name":"read","tool_input":{"path":"internal/auth/token.go"},"cwd":"/tmp/repo"}`
-		d := handleOhMyPi([]byte(payload), 0, ModeDeny)
-		if !d.Block {
-			t.Fatalf("indexed read was not blocked: %+v", d)
-		}
-		if !strings.Contains(d.Reason, `read(target:{symbol:`) {
-			t.Fatalf("block reason must name graph replacement: %q", d.Reason)
-		}
-	})
-
-	t.Run("normalizes find to Glob and blocks", func(t *testing.T) {
-		payload := `{"event":"tool_call","tool_name":"find","tool_input":{"pattern":"*.go"},"cwd":"/tmp/repo"}`
-		d := handleOhMyPi([]byte(payload), 0, ModeDeny)
-		if !d.Block {
-			t.Fatalf("find was not blocked: %+v", d)
-		}
-	})
-
-	t.Run("detects prefixed and plain Gortex facade/legacy tools for consult-unlock", func(t *testing.T) {
-		for _, tool := range []string{"mcp__gortex__search", "mcp_gortex_explore", "explore", "response", "search_symbols", "smart_context"} {
-			sid := "omp-cu-" + tool
-			call := `{"event":"tool_call","tool_name":"` + tool + `","tool_input":{"query":"X"},"cwd":"/tmp/repo","session_id":"` + sid + `"}`
-			d := handleOhMyPi([]byte(call), 0, ModeConsultUnlock)
-			if d.Block {
-				t.Fatalf("gortex tool %s must never be blocked: %+v", tool, d)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := tc.in
+			normalizeOMPEvent(&ev, true)
+			if tc.wantEvent != "" && ev.Event != tc.wantEvent {
+				t.Fatalf("Event=%q, want %q", ev.Event, tc.wantEvent)
 			}
-			// Subsequent read should now be downgraded to soft AdditionalContext, not blocked.
-			read := `{"event":"tool_call","tool_name":"read","tool_input":{"path":"internal/auth/token.go"},"cwd":"/tmp/repo","session_id":"` + sid + `"}`
-			d2 := handleOhMyPi([]byte(read), 0, ModeConsultUnlock)
-			if d2.Block {
-				t.Fatalf("consult-unlock did not unlock after %s: %+v", tool, d2)
+			if ev.ToolName != tc.wantTool || ev.IsGortexTool != tc.wantGortex {
+				t.Fatalf("got (%q, isGortex=%v), want (%q, isGortex=%v)",
+					ev.ToolName, ev.IsGortexTool, tc.wantTool, tc.wantGortex)
 			}
-		}
-	})
-
-	t.Run("normalizes OMP tool names and argument aliases", func(t *testing.T) {
-		cases := []struct {
-			name     string
-			in       BridgeEvent
-			wantTool string
-			wantKey  string
-			wantVal  string
-		}{
-			{
-				name:     "edit path -> file_path",
-				in:       BridgeEvent{ToolName: "edit", ToolInput: map[string]any{"path": "a.go"}},
-				wantTool: "Edit", wantKey: "file_path", wantVal: "a.go",
-			},
-			{
-				name:     "read filePath -> file_path",
-				in:       BridgeEvent{ToolName: "read", ToolInput: map[string]any{"filePath": "b.go"}},
-				wantTool: "Read", wantKey: "file_path", wantVal: "b.go",
-			},
-			{
-				name:     "grep query -> pattern",
-				in:       BridgeEvent{ToolName: "grep", ToolInput: map[string]any{"query": "ValidateToken"}},
-				wantTool: "Grep", wantKey: "pattern", wantVal: "ValidateToken",
-			},
-			{
-				name:     "find glob -> pattern",
-				in:       BridgeEvent{ToolName: "find", ToolInput: map[string]any{"glob": "**/*.go"}},
-				wantTool: "Glob", wantKey: "pattern", wantVal: "**/*.go",
-			},
-			{
-				name:     "shell cmd -> command",
-				in:       BridgeEvent{ToolName: "shell", ToolInput: map[string]any{"cmd": "cat foo.go"}},
-				wantTool: "Bash", wantKey: "command", wantVal: "cat foo.go",
-			},
-			{
-				name:     "bash script -> command",
-				in:       BridgeEvent{ToolName: "bash", ToolInput: map[string]any{"script": "rg Foo"}},
-				wantTool: "Bash", wantKey: "command", wantVal: "rg Foo",
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				ev := tc.in
-				normalizeOMPEvent(&ev)
-				if ev.ToolName != tc.wantTool || ev.IsGortexTool {
-					t.Fatalf("ToolName=%q IsGortexTool=%v, want %q/false", ev.ToolName, ev.IsGortexTool, tc.wantTool)
-				}
+			if tc.wantKey != "" {
 				if got := ev.ToolInput[tc.wantKey]; got != tc.wantVal {
 					t.Fatalf("ToolInput[%q]=%v, want %q", tc.wantKey, got, tc.wantVal)
 				}
-			})
-		}
-
-		// Canonical key takes precedence and unrelated tools are not modified.
-		evCanon := BridgeEvent{ToolName: "read", ToolInput: map[string]any{"file_path": "canon.go", "path": "other.go"}}
-		normalizeOMPEvent(&evCanon)
-		if evCanon.ToolInput["file_path"] != "canon.go" {
-			t.Fatalf("canonical file_path overwritten: %+v", evCanon.ToolInput)
-		}
-		evOther := BridgeEvent{ToolName: "subagent", ToolInput: map[string]any{"query": "keep"}}
-		normalizeOMPEvent(&evOther)
-		if evOther.ToolName != "Task" {
-			t.Fatalf("subagent -> %q, want Task", evOther.ToolName)
-		}
-		if _, exists := evOther.ToolInput["pattern"]; exists {
-			t.Fatalf("unrelated tool Task must not normalize query -> pattern: %+v", evOther.ToolInput)
-		}
-	})
-
-	t.Run("session_start returns orientation and prompt returns symbol context", func(t *testing.T) {
-		d1 := handleOhMyPi([]byte(`{"event":"session_start","cwd":"/tmp/repo"}`), 0, ModeDeny)
-		if d1.Orientation == "" {
-			t.Fatalf("expected non-empty orientation on session_start")
-		}
-		d2 := handleOhMyPi([]byte(`{"event":"prompt","prompt":"check ValidateToken","cwd":"/tmp/repo"}`), 0, ModeDeny)
-		if !strings.Contains(d2.AdditionalContext, "ValidateToken") {
-			t.Fatalf("expected prompt context to mention ValidateToken, got %q", d2.AdditionalContext)
-		}
-	})
+			}
+		})
+	}
 }
 
-func TestHandleOhMyPi_FailsOpenOnInvalidJSON(t *testing.T) {
-	d := handleOhMyPi([]byte("{bad"), 0, ModeDeny)
-	if d != (BridgeDecision{}) {
-		t.Fatalf("expected empty decision on invalid JSON, got %+v", d)
+func TestHandleOhMyPi_FailsOpenAndRoutesValidEvent(t *testing.T) {
+	if got := handleOhMyPi([]byte("{bad"), 0, ModeDeny); got != (BridgeDecision{}) {
+		t.Fatalf("expected empty decision on invalid JSON, got %+v", got)
+	}
+	// Unknown/empty event routes cleanly through handleBridgeEvent without panicking.
+	if got := handleOhMyPi([]byte(`{"event":"unknown_phase","tool_name":"read","tool_input":{"path":"a.go"}}`), 0, ModeDeny); got != (BridgeDecision{}) {
+		t.Fatalf("expected empty decision on unknown event, got %+v", got)
+	}
+}
+
+func TestNormalizeOMPEvent_GrepGlobScopeTargetPath(t *testing.T) {
+	ev := BridgeEvent{
+		Event:     "tool_call",
+		ToolName:  "grep",
+		ToolInput: map[string]any{"filePath": "/outside/dir", "search": "needle"},
+		CWD:       "/tracked/repo",
+	}
+	normalizeOMPEvent(&ev, true)
+	if got, _ := hookScopeTargetPath(ev.ToolName, ev.ToolInput); got != "/outside/dir" {
+		t.Fatalf("hookScopeTargetPath(Grep) = %q, want /outside/dir", got)
+	}
+	if got := ev.ToolInput["pattern"]; got != "needle" {
+		t.Fatalf("ToolInput[pattern] = %v, want needle", got)
 	}
 }
 
@@ -152,6 +157,30 @@ func TestSetAgent_OhMyPiCanonicalIdentity(t *testing.T) {
 		SetAgent(alias)
 		if got := ActiveAgent(); got != AgentOhMyPi {
 			t.Fatalf("SetAgent(%q) -> %q, want %q", alias, got, AgentOhMyPi)
+		}
+	}
+}
+
+func TestNormalizeOMPEventRespectsExplicitForeignTool(t *testing.T) {
+	ev := BridgeEvent{ToolName: "mcp__gortex_shadow_read"}
+	normalizeOMPEvent(&ev, false)
+	if ev.IsGortexTool || ev.ToolName != "mcp__gortex_shadow_read" {
+		t.Fatalf("foreign tool was treated as Gortex: %+v", ev)
+	}
+}
+
+func TestOMPStatusDecision(t *testing.T) {
+	for _, tc := range []struct {
+		status *daemon.StatusResponse
+		err    error
+		want   string
+	}{
+		{status: &daemon.StatusResponse{Ready: true}, want: "ready"},
+		{status: &daemon.StatusResponse{}, want: "indexing"},
+		{err: errors.New("probe failed"), want: "unreachable"},
+	} {
+		if got := ompStatusDecision(tc.status, tc.err); got.DaemonState != tc.want {
+			t.Errorf("daemon_state = %q, want %q", got.DaemonState, tc.want)
 		}
 	}
 }

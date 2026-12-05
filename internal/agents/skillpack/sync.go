@@ -53,9 +53,9 @@ const defaultSkillFileName = "SKILL.md"
 // what this host would write into it, and which bodies count as ours.
 type SyncSpec struct {
 	// Dir is the host's skills root. Each skill occupies
-	// <Dir>/<id>/<FileName>, and pruning removes <Dir>/<id> whole —
-	// a skill directory may carry auxiliary files (scripts, reference
-	// docs) that are meaningless once the SKILL.md is gone.
+	// <Dir>/<id>/<FileName>, and pruning removes only the shipped
+	// <FileName> regular file and deletes <Dir>/<id> only when empty so
+	// user-authored sibling files are never lost.
 	//
 	// An empty Dir makes Sync a no-op rather than an error: a host with
 	// no resolvable home is simply not installed on this machine.
@@ -86,9 +86,8 @@ type SyncSpec struct {
 	// directly under it — Hermes files each skill under a category
 	// (skills/<category>/<id>/). Optional; nil means <Dir>/<id>.
 	//
-	// It returns the directory, not the file, because pruning removes
-	// the directory whole and the reconciler must not have to guess how
-	// far up the tree the skill's own scope ends.
+	// It returns the skill directory so pruning removes only the shipped
+	// <FileName> inside it and cleans up that directory if it becomes empty.
 	DirFor func(id string) string
 }
 
@@ -195,15 +194,25 @@ func installSkill(w io.Writer, path, content string, knownHashes []string, opts 
 }
 
 // pruneSkill removes a skill the active profile excludes, but only when
-// the installed bytes are still one Gortex shipped.
+// the installed bytes are still one Gortex shipped. Only the recognized
+// generated file is removed; the parent skill directory is pruned only when
+// empty so user-authored sibling files (references, scripts, notes) survive.
 func pruneSkill(w io.Writer, dir, path, content string, knownHashes []string, opts agents.ApplyOpts) (agents.FileAction, error) {
-	existing, err := os.ReadFile(path)
-	if err != nil {
+	info, lstatErr := os.Lstat(path)
+	if lstatErr != nil {
 		// Not installed, or unreadable — either way there is nothing to
 		// prune. Deliberately not an error even for a permission
 		// failure: a profile switch must not fail because one host's
 		// tree is inaccessible, and refusing to delete is the safe
 		// direction for a file we cannot even read.
+		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "outside-profile"}, nil
+	}
+	if !info.Mode().IsRegular() {
+		internalutil.Warnf(w, "keeping customised skill %s (outside the active profile)", path)
+		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
+	}
+	existing, err := os.ReadFile(path)
+	if err != nil {
 		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "outside-profile"}, nil
 	}
 	if !isShippedBody(existing, content, knownHashes) {
@@ -213,9 +222,12 @@ func pruneSkill(w io.Writer, dir, path, content string, knownHashes []string, op
 	if opts.DryRun {
 		return agents.FileAction{Path: path, Action: agents.ActionWouldDelete, Keys: []string{"skill"}}, nil
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return agents.FileAction{}, err
 	}
+	// Prune the parent directory only when empty so user-authored sibling
+	// files in the same skill directory are never lost on a profile switch.
+	_ = os.Remove(dir)
 	internalutil.Logf(w, "[gortex] removed skill %s (outside the active profile)", path)
 	return agents.FileAction{Path: path, Action: agents.ActionDelete, Keys: []string{"skill"}}, nil
 }
