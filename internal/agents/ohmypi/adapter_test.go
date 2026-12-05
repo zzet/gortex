@@ -907,23 +907,129 @@ func TestRemoveOnlyOwnedOMPConfig(t *testing.T) {
 	}
 }
 
-func TestRemoveProjectDoesNotFollowOMPDirectorySymlink(t *testing.T) {
+func TestProjectConfigDoesNotFollowOMPDirectorySymlink(t *testing.T) {
 	root, global := t.TempDir(), t.TempDir()
 	if err := os.Symlink(global, filepath.Join(root, ".omp")); err != nil {
 		t.Skipf("directory symlinks unavailable: %v", err)
 	}
 	mcp := filepath.Join(global, "mcp.json")
 	sidecar := filepath.Join(global, "gortex.json")
-	require.NoError(t, os.WriteFile(mcp, []byte(`{"mcpServers":{"gortex":{"command":"gortex","args":["mcp"]}}}`), 0o600))
-	require.NoError(t, os.WriteFile(sidecar, []byte(`{"enforce":false}`), 0o600))
+	const originalMCP = `{"mcpServers":{"gortex":{"command":"gortex","args":["mcp"],"env":{"GORTEX_INDEX_WORKERS":"8"}}}}`
+	const originalSidecar = `{"enforce":false}`
+	require.NoError(t, os.WriteFile(mcp, []byte(originalMCP), 0o600))
+	require.NoError(t, os.WriteFile(sidecar, []byte(originalSidecar), 0o600))
+	env := agents.Env{Root: root, Mode: agents.ModeProject, InstallHooks: true}
+	_, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true, Force: true})
+	require.ErrorContains(t, err, "project config directory")
 	require.Empty(t, ProjectArtifacts(root))
-	count, failures := RemoveProject(agents.Env{Root: root, Mode: agents.ModeProject}, agents.ApplyOpts{})
+	count, failures := RemoveProject(env, agents.ApplyOpts{})
 	require.Zero(t, count)
 	require.Empty(t, failures)
 	data, err := os.ReadFile(mcp)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"gortex"`)
-	require.FileExists(t, sidecar)
+	require.Equal(t, originalMCP, string(data))
+	data, err = os.ReadFile(sidecar)
+	require.NoError(t, err)
+	require.Equal(t, originalSidecar, string(data))
+}
+
+func TestProjectMCPOwnership(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry string
+		owned bool
+	}{
+		{"current", `{"command":"gortex","args":["mcp"]}`, true},
+		{"legacy worker default", `{"command":"gortex","args":["mcp"],"env":{"GORTEX_INDEX_WORKERS":"8"}}`, true},
+		{"user environment", `{"command":"gortex","args":["mcp"],"env":{"GORTEX_INDEX_WORKERS":"4"}}`, false},
+		{"user arguments", `{"command":"gortex","args":["mcp","--custom"]}`, false},
+		{"user options", `{"command":"gortex","args":["mcp"],"timeout":60}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			env := agents.Env{Root: root, Mode: agents.ModeProject, InstallHooks: true}
+			path := projectMCPPath(root)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			original := `{"mcpServers":{"gortex":` + tt.entry + `}}`
+			require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
+			if tt.owned {
+				require.Contains(t, ProjectArtifacts(root), path)
+			} else {
+				require.Empty(t, ProjectArtifacts(root))
+			}
+
+			_, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true})
+			require.NoError(t, err)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			if tt.owned {
+				require.JSONEq(t, `{"mcpServers":{"gortex":{"command":"gortex","args":["mcp"]}}}`, string(data))
+			} else {
+				require.Equal(t, original, string(data))
+			}
+
+			// Exercise uninstall against the original shape, including the legacy entry.
+			require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
+			count, failures := RemoveProject(env, agents.ApplyOpts{})
+			require.Empty(t, failures)
+			data, err = os.ReadFile(path)
+			require.NoError(t, err)
+			if tt.owned {
+				require.Equal(t, 1, count)
+				require.JSONEq(t, `{}`, string(data))
+			} else {
+				require.Zero(t, count)
+				require.Equal(t, original, string(data))
+			}
+		})
+	}
+}
+
+func TestLinkedSkillsSurvivePruningAndGlobalUninstall(t *testing.T) {
+	const id = "gortex-guide"
+	shipped := CuratedSkills()[id]
+	require.NotEmpty(t, shipped)
+	tests := []struct {
+		name    string
+		linkDir func(home string) string
+	}{
+		{"individual skill directory", func(home string) string { return filepath.Dir(curatedSkillPath(home, id)) }},
+		{"skills root", CuratedSkillsRoot},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home, otherHome := t.TempDir(), t.TempDir()
+			target, linked := curatedSkillPath(otherHome, id), curatedSkillPath(home, id)
+			link := tt.linkDir(home)
+			require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
+			require.NoError(t, os.WriteFile(target, []byte(shipped), 0o644))
+			require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
+			if err := os.Symlink(tt.linkDir(otherHome), link); err != nil {
+				t.Skipf("directory symlinks unavailable: %v", err)
+			}
+
+			assertSharedSkill := func() {
+				t.Helper()
+				data, err := os.ReadFile(linked)
+				require.NoError(t, err)
+				require.Equal(t, shipped, string(data))
+				info, err := os.Lstat(link)
+				require.NoError(t, err)
+				require.NotZero(t, info.Mode()&os.ModeSymlink)
+			}
+			_, err := SyncSkills(nil, home, []string{}, agents.ApplyOpts{})
+			require.NoError(t, err)
+			assertSharedSkill()
+
+			require.NotContains(t, GlobalArtifacts(home), linked)
+			require.Contains(t, GlobalArtifacts(otherHome), target)
+			count, failures := New().RemoveGlobal(agents.Env{Home: home, Mode: agents.ModeGlobal}, agents.ApplyOpts{})
+			require.Empty(t, failures)
+			require.Zero(t, count)
+			assertSharedSkill()
+		})
+	}
 }
 
 func TestRemoveProjectPreservesManualBinSidecar(t *testing.T) {

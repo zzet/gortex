@@ -38,7 +38,7 @@ func GlobalArtifacts(home string) []string {
 	out := configArtifacts(GlobalMCPPath(home), SidecarPath(home), agents.ModeGlobal)
 	spec := curatedSkillSpec(CuratedSkillsRoot(home))
 	for _, id := range CuratedSkillNames() {
-		if p := curatedSkillPath(home, id); isShippedSkill(p, id, spec) {
+		if p := spec.RemovableSkillPath(id); p != "" {
 			out = append(out, p)
 		}
 	}
@@ -85,15 +85,15 @@ func configArtifacts(mcpPath, sidecarPath string, mode agents.Mode) []string {
 func ownsMCPServer(root map[string]any, sidecarPath string, mode agents.Mode) bool {
 	servers, _ := root["mcpServers"].(map[string]any)
 	entry := servers["gortex"]
-	if entry == nil {
-		return false
+	if mode != agents.ModeGlobal {
+		return ownsProjectMCPEntry(entry)
 	}
 	if agents.IsGortexAuthoredMCPEntry(entry) {
 		return true
 	}
 	// A global install can pin an executable with a nonstandard basename.
 	// Match that exact generated stanza against the binary in its sidecar.
-	if mode != agents.ModeGlobal || !isOwnedSidecarFile(sidecarPath, mode) {
+	if entry == nil || !isOwnedSidecarFile(sidecarPath, mode) {
 		return false
 	}
 	data, err := os.ReadFile(sidecarPath)

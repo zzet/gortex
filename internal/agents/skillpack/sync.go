@@ -40,6 +40,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/internalutil"
@@ -99,6 +100,24 @@ func (s SyncSpec) skillDir(id string) string {
 	return filepath.Join(s.Dir, id)
 }
 
+func (s SyncSpec) skillPath(id string) string {
+	fileName := s.FileName
+	if fileName == "" {
+		fileName = defaultSkillFileName
+	}
+	return filepath.Join(s.skillDir(id), fileName)
+}
+
+// RemovableSkillPath returns the path of an unchanged shipped skill in a
+// real directory tree rooted at Dir, or an empty string if it cannot be claimed.
+func (s SyncSpec) RemovableSkillPath(id string) string {
+	path := s.skillPath(id)
+	if s.removalSkipReason(id, path) != "" {
+		return ""
+	}
+	return path
+}
+
 // Sync reconciles a host's installed skill tree with the allowed
 // subset. A nil allowed means "every shipped skill" — the install path
 // — and is not the same as an empty slice, which means "keep none".
@@ -132,11 +151,6 @@ func Sync(w io.Writer, spec SyncSpec, allowed []string, opts agents.ApplyOpts) (
 	if spec.Dir == "" || len(spec.Rendered) == 0 {
 		return nil, nil
 	}
-	fileName := spec.FileName
-	if fileName == "" {
-		fileName = defaultSkillFileName
-	}
-
 	// A nil set means "no filtering at all"; an empty non-nil set means
 	// "nothing is allowed". Keeping those distinct is what lets the
 	// install path share this function with the profile switch.
@@ -151,15 +165,14 @@ func Sync(w io.Writer, spec SyncSpec, allowed []string, opts agents.ApplyOpts) (
 	out := make([]agents.FileAction, 0, len(spec.Rendered))
 	for _, id := range sortedIDs(spec.Rendered) {
 		content := spec.Rendered[id]
-		dir := spec.skillDir(id)
-		path := filepath.Join(dir, fileName)
+		path := spec.skillPath(id)
 
 		var (
 			action agents.FileAction
 			err    error
 		)
 		if allowedSet != nil && !allowedSet[id] {
-			action, err = pruneSkill(w, dir, path, content, spec.KnownHashes[id], opts)
+			action, err = spec.pruneSkill(w, id, path, opts)
 		} else {
 			action, err = installSkill(w, path, content, spec.KnownHashes[id], opts)
 		}
@@ -193,31 +206,62 @@ func installSkill(w io.Writer, path, content string, knownHashes []string, opts 
 	return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
 }
 
-// pruneSkill removes a skill the active profile excludes, but only when
-// the installed bytes are still one Gortex shipped. Only the recognized
-// generated file is removed; the parent skill directory is pruned only when
-// empty so user-authored sibling files (references, scripts, notes) survive.
-func pruneSkill(w io.Writer, dir, path, content string, knownHashes []string, opts agents.ApplyOpts) (agents.FileAction, error) {
-	info, lstatErr := os.Lstat(path)
-	if lstatErr != nil {
-		// Not installed, or unreadable — either way there is nothing to
-		// prune. Deliberately not an error even for a permission
-		// failure: a profile switch must not fail because one host's
-		// tree is inaccessible, and refusing to delete is the safe
-		// direction for a file we cannot even read.
-		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "outside-profile"}, nil
+// realSkillDirectory checks each directory from the configured skills root
+// down before inspecting its children. Lstat on the leaf alone follows links
+// higher in the tree, where another install may own the files.
+func realSkillDirectory(root, dir string) bool {
+	rel, err := filepath.Rel(root, dir)
+	if root == "" || err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	root = filepath.Clean(root)
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		root = filepath.Join(root, part)
+		info, err = os.Lstat(root)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+func (s SyncSpec) removalSkipReason(id, path string) string {
+	content, shipped := s.Rendered[id]
+	if !shipped || !realSkillDirectory(s.Dir, filepath.Dir(path)) {
+		return "outside-profile"
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "outside-profile"
 	}
 	if !info.Mode().IsRegular() {
-		internalutil.Warnf(w, "keeping customised skill %s (outside the active profile)", path)
-		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
+		return "customised"
 	}
 	existing, err := os.ReadFile(path)
 	if err != nil {
-		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "outside-profile"}, nil
+		return "outside-profile"
 	}
-	if !isShippedBody(existing, content, knownHashes) {
-		internalutil.Warnf(w, "keeping customised skill %s (outside the active profile)", path)
-		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
+	if !isShippedBody(existing, content, s.KnownHashes[id]) {
+		return "customised"
+	}
+	return ""
+}
+
+// pruneSkill removes only a shipped file and prunes its directory when empty,
+// preserving user-authored siblings.
+func (s SyncSpec) pruneSkill(w io.Writer, id, path string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	if reason := s.removalSkipReason(id, path); reason != "" {
+		if reason == "customised" {
+			internalutil.Warnf(w, "keeping customised skill %s (outside the active profile)", path)
+		}
+		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: reason}, nil
 	}
 	if opts.DryRun {
 		return agents.FileAction{Path: path, Action: agents.ActionWouldDelete, Keys: []string{"skill"}}, nil
@@ -227,7 +271,7 @@ func pruneSkill(w io.Writer, dir, path, content string, knownHashes []string, op
 	}
 	// Prune the parent directory only when empty so user-authored sibling
 	// files in the same skill directory are never lost on a profile switch.
-	_ = os.Remove(dir)
+	_ = os.Remove(filepath.Dir(path))
 	internalutil.Logf(w, "[gortex] removed skill %s (outside the active profile)", path)
 	return agents.FileAction{Path: path, Action: agents.ActionDelete, Keys: []string{"skill"}}, nil
 }

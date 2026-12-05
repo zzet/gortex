@@ -1,13 +1,10 @@
 package ohmypi
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -111,33 +108,14 @@ func (a *Adapter) OwnedFiles(env agents.Env) []agents.OwnedFile {
 	return skillpack.OwnedFiles(curatedSkillSpec(CuratedSkillsRoot(env.Home)))
 }
 
-func isShippedSkill(path, id string, spec skillpack.SyncSpec) bool {
-	if !isRegularFile(path) {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	shipped, ok := spec.Rendered[id]
-	if ok && string(data) == shipped {
-		return true
-	}
-	if hashes := spec.KnownHashes[id]; len(hashes) > 0 {
-		sum := sha256.Sum256(data)
-		return slices.Contains(hashes, hex.EncodeToString(sum[:]))
-	}
-	return false
-}
-
 func removeOwnedSkills(env agents.Env, opts agents.ApplyOpts) (int, []string) {
 	spec := curatedSkillSpec(CuratedSkillsRoot(env.Home))
 	removed := 0
 	var failures []string
 
 	for _, id := range CuratedSkillNames() {
-		path := curatedSkillPath(env.Home, id)
-		if !isShippedSkill(path, id, spec) {
+		path := spec.RemovableSkillPath(id)
+		if path == "" {
 			continue
 		}
 		if opts.DryRun {
@@ -154,7 +132,7 @@ func removeOwnedSkills(env agents.Env, opts agents.ApplyOpts) (int, []string) {
 	}
 
 	if removed > 0 && !opts.DryRun {
-		_ = os.Remove(CuratedSkillsRoot(env.Home)) // prune if empty
+		_ = os.Remove(spec.Dir) // prune if empty
 	}
 	return removed, failures
 }

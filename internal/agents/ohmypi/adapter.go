@@ -18,6 +18,7 @@
 package ohmypi
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -174,6 +175,16 @@ func projectMCPPath(root string) string {
 	return filepath.Join(root, ".omp", "mcp.json")
 }
 
+func ownsProjectMCPEntry(entry any) bool {
+	expected := agents.DefaultGortexMCPEntry()
+	if agents.MCPEntriesEqual(entry, expected) {
+		return true
+	}
+	// Older OMP installs shipped this exact worker limit.
+	expected["env"] = map[string]string{"GORTEX_INDEX_WORKERS": "8"}
+	return agents.MCPEntriesEqual(entry, expected)
+}
+
 func upsertMCPServer(env agents.Env, opts agents.ApplyOpts) func(map[string]any, bool) (bool, error) {
 	entry := agents.DefaultGortexMCPEntry()
 	if env.Mode == agents.ModeGlobal {
@@ -182,6 +193,12 @@ func upsertMCPServer(env agents.Env, opts agents.ApplyOpts) func(map[string]any,
 		}
 	}
 	return func(root map[string]any, _ bool) (bool, error) {
+		if env.Mode != agents.ModeGlobal && !opts.Force {
+			servers, _ := root["mcpServers"].(map[string]any)
+			if existing, ok := servers["gortex"]; ok && !ownsProjectMCPEntry(existing) {
+				return false, nil
+			}
+		}
 		return agents.UpsertMCPServerWithMigration(root, "gortex", entry, opts), nil
 	}
 }
@@ -256,6 +273,15 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	if env.Mode == agents.ModeGlobal {
 		return res, a.applyGlobal(env, opts, res)
+	}
+
+	configDir := filepath.Dir(projectMCPPath(env.Root))
+	info, err := os.Lstat(configDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return res, fmt.Errorf("oh-my-pi project config directory: %w", err)
+	}
+	if err == nil && !info.IsDir() {
+		return res, fmt.Errorf("oh-my-pi project config directory %s is not a real directory", configDir)
 	}
 
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Oh My Pi integration...")
