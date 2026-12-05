@@ -42,7 +42,7 @@ var extractorVersions = map[string]int{
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
 	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
-	"rust":       2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared impls are kept
+	"rust":       4,                                      // retain evidence for standard Arc receivers in assertions
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
@@ -60,7 +60,7 @@ var extractorVersions = map[string]int{
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
 	"yaml":       2,
-	"toml":       2,
+	"toml":       3, // Cargo library names for exact Rust integration-test ownership
 	"json":       2,
 	"hcl":        2,
 	"properties": 2,

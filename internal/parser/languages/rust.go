@@ -463,6 +463,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result)
 	}
 
+	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -478,7 +479,10 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				From: callerID, To: "unresolved::*." + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
-			if recvType, ok := lookupRustRecvType(paramsByFunc, tenv, callerID, c.receiver); ok {
+			if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
+				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
+				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
+			} else if recvType, ok := lookupRustRecvType(paramsByFunc, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
@@ -596,6 +600,14 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		applyRustScopeMod(meta, def.Node, src)
 		if doc != "" {
 			meta["doc"] = doc
+		}
+		if rt := rustRawReturnType(def.Node, src); rt == "Self" || rt == implType {
+			meta["rust_returns_self"] = true
+		}
+		if len(typeParams) == 0 && len(rustTypeParams(def.Node.Parent().Parent(), src)) == 0 {
+			if typ := rustAssertionType(rustRawReturnType(def.Node, src), nil); typ != "" && typ != "Self" {
+				meta["rust_field_return"] = typ
+			}
 		}
 		if rt := extractRustReturnType(def.Node, src); rt != "" {
 			meta["return_type"] = rt
@@ -1590,6 +1602,7 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	edge := &graph.Edge{
 		From: fileID, To: "unresolved::import::" + usePath,
 		Kind: graph.EdgeImports, FilePath: filePath, Line: path.StartLine + 1,
+		Meta: map[string]any{"rust_source_use_path": path.Text},
 	}
 	// A `pub use` (or `pub(crate) use`) declaration is a re-export: the
 	// names it brings into scope become part of this module's public
@@ -1597,8 +1610,11 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// tell a transparent forward from a private `use`. A plain `use`
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
+		if parent := def.Node.Parent(); parent != nil && parent.Type() != "source_file" {
+			edge.Meta["rust_use_non_root"] = true
+		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
-			edge.Meta = map[string]any{"reexport": true}
+			edge.Meta["reexport"] = true
 		}
 	}
 	result.Edges = append(result.Edges, edge)

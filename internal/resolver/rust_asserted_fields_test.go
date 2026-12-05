@@ -1,0 +1,111 @@
+package resolver
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
+)
+
+func TestRustAssertedFieldsResolveThroughAwaitAndOption(t *testing.T) {
+	const protocol = "demo/tests/protocol.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"demo/src/lib.rs": `mod lifecycle;
+pub use lifecycle::Lifecycle;`,
+		"demo/src/lifecycle.rs": `pub struct Lifecycle<'a> { state: &'a str }
+pub struct Outcome { pub rollback: Option<Rollback>, pub complete: bool }
+pub struct Rollback { pub attempted: bool, pub restored: bool, pub survivor: u32 }
+pub struct Replacement { pub attempted: bool, pub restored: bool, pub survivor: u32 }
+impl<'a> Lifecycle<'a> {
+    pub async fn run(&self) -> Outcome { todo!() }
+}`,
+		"demo/src/other.rs": `pub struct Outcome { pub rollback: Option<Rollback>, pub complete: bool }
+pub struct Rollback { pub attempted: bool, pub restored: bool, pub survivor: u32 }`,
+		protocol: `use demo::Lifecycle as Session;
+fn lifecycle<'a>(input: &'a str) -> Session<'a> { todo!() }
+#[tokio::test]
+async fn verifies_rollback() {
+    let outcome = lifecycle("state").run().await;
+    assert!(outcome.complete);
+    let rollback = outcome.rollback.expect("rollback");
+    assert!(rollback.attempted && rollback.restored);
+    assert_eq!(rollback.survivor, 123);
+}
+async fn ignores_tokens() {
+    let mut rollback = lifecycle("state").run().await.rollback.expect("rollback");
+    unknown!(rollback.attempted);
+    assert_eq!("rollback.attempted", "literal");
+    assert!(rollback.attempted);
+}
+async fn refuses_unproven_values() {
+    let unknown = external().run().await;
+    assert!(unknown.complete);
+    let outcome = lifecycle("state").run().await;
+    let outcome = external();
+    assert!(outcome.complete);
+}
+async fn ignores_assertion_message() {
+    let r = lifecycle("state").run().await.rollback.unwrap();
+    assert!(false, "{}", r.attempted);
+    assert_eq!(stringify!(r.restored), "literal");
+}
+async fn ignores_shadow_macro() {
+    macro_rules! assert { ($($t:tt)*) => { } }
+    let r = lifecycle("state").run().await.rollback.unwrap();
+    assert!(r.attempted);
+}`,
+	})
+	manifest, err := languages.NewTOMLExtractor().Extract("demo/Cargo.toml", []byte("[package]\nname = \"demo\"\n"))
+	require.NoError(t, err)
+	addRustExtraction(g, manifest)
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	fn := requireRustNode(t, g, "verifies_rollback", protocol, graph.KindFunction)
+	for _, field := range []string{"Outcome.complete", "Rollback.attempted", "Rollback.restored", "Rollback.survivor"} {
+		requireEdge(t, g, fn.ID, "demo/src/lifecycle.rs::"+field, graph.EdgeReferences, "assertion proves the field use")
+		for _, e := range g.GetOutEdges(fn.ID) {
+			require.NotEqual(t, "demo/src/other.rs::"+field, e.To)
+		}
+	}
+	for _, name := range []string{"ignores_tokens", "refuses_unproven_values", "ignores_assertion_message", "ignores_shadow_macro"} {
+		fn := requireRustNode(t, g, name, protocol, graph.KindFunction)
+		for _, e := range g.GetOutEdges(fn.ID) {
+			if node := g.GetNode(e.To); node != nil {
+				require.NotEqual(t, graph.KindField, node.Kind)
+			}
+		}
+	}
+	// The assertion is unchanged, but the provider's optional field now
+	// carries a different type. Previously bound references must move too.
+	intermediate := *g.GetNode("demo/src/lifecycle.rs::Outcome.rollback")
+	intermediate.Meta = map[string]any{"field_type": "Option<Replacement>"}
+	g.AddNode(&intermediate)
+	ResolveRustScopeCalls(g)
+	for _, field := range []string{"attempted", "restored", "survivor"} {
+		requireEdge(t, g, fn.ID, "demo/src/lifecycle.rs::Replacement."+field, graph.EdgeReferences, "recheck the intermediate type")
+		for _, e := range g.GetOutEdges(fn.ID) {
+			require.NotEqual(t, "demo/src/lifecycle.rs::Rollback."+field, e.To)
+		}
+	}
+}
+
+func TestRustAssertedFieldsDoNotAssumeCustomOption(t *testing.T) {
+	const file = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{file: `struct Option<T>(T);
+struct Rollback { survivor: bool }
+struct Outcome { rollback: Option<Rollback> }
+impl<T> Option<T> { fn unwrap(self) -> T { self.0 } }
+fn check() {
+    let outcome: Outcome = todo!();
+    let rollback = outcome.rollback.unwrap();
+    assert!(rollback.survivor);
+}`})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	fn := requireRustNode(t, g, "check", file, graph.KindFunction)
+	for _, edge := range g.GetOutEdges(fn.ID) {
+		require.NotEqual(t, file+"::Rollback.survivor", edge.To)
+	}
+}
