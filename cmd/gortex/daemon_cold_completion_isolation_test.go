@@ -35,7 +35,7 @@ func TestDaemonColdCompletionIsolatesRepositoryFailure(t *testing.T) {
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	state.configManager.Global().Repos = repos
+	state.configManager.Global().ReplaceRepos(repos)
 	require.NoError(t, state.lifecycle.Seed(ctx))
 	mw, _ := warmupDaemonStateContext(ctx, state, logger, func() {}, func(context.Context, *indexer.MultiWatcher) error { return nil })
 	if mw != nil {

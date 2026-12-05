@@ -107,7 +107,7 @@ func TestDaemonColdRequiredGlobalResolveFailure(t *testing.T) {
 			require.NoError(t, db.QueryRow("SELECT sql FROM sqlite_master WHERE type='index' AND name='edges_by_unresolved'").Scan(&indexSQL))
 			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 			defer cancel()
-			state.configManager.Global().Repos = []config.RepoEntry{{Name: "tracked", Path: root}}
+			state.configManager.Global().ReplaceRepos([]config.RepoEntry{{Name: "tracked", Path: root}})
 			require.NoError(t, state.lifecycle.Seed(ctx))
 			store := state.graph.(*store_sqlite.Store)
 			require.Empty(t, store.LoadFileMtimes("tracked"), "Seed must not pre-index the cold fixture")
@@ -118,10 +118,11 @@ func TestDaemonColdRequiredGlobalResolveFailure(t *testing.T) {
 			require.NoError(t, state.basePublisher.Wait(ctx))
 			require.NoError(t, ctx.Err())
 			mu.Lock()
-			require.NoError(t, injectionErr)
-			require.Equal(t, 1, mutations)
-			require.Equal(t, 1, fullPasses)
+			observedErr, observedMutations, observedPasses := injectionErr, mutations, fullPasses
 			mu.Unlock()
+			require.NoError(t, observedErr)
+			require.Equal(t, 1, observedMutations)
+			require.Equal(t, 1, observedPasses)
 			require.Zero(t, logs.FilterMessage("daemon: warmup resolve failed").Len())
 			require.Zero(t, logs.FilterMessage("daemon: post-batch workspace eligibility change forced full cross-repo catch-up").Len())
 			require.Zero(t, logs.FilterMessage("daemon: cold completion remains pending").Len(), "no unrelated acceptance refusal")
