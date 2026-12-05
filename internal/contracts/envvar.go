@@ -43,7 +43,7 @@ var (
 )
 
 func (e *EnvVarExtractor) SupportedLanguages() []string {
-	return []string{"go", "typescript", "javascript", "python", "java", "env", "yaml"}
+	return []string{"go", "typescript", "javascript", "python", "java", "env", "dotenv", "yaml"}
 }
 
 // envCodePrefilterMarkers covers every code-path regex (consumer
