@@ -258,7 +258,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
-		for path, want := range map[string]string{"model.js": policySalt + "|javascript@4", "model.ts": policySalt + "|typescript@6"} {
+		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@7", "index.htm": policySalt + "|html@2"} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
@@ -282,14 +282,14 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@2"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@3"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
 		// A .h file's extractor is chosen from its content, so its salt
 		// carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), policySalt+"|c@3|cpp@2|objc@2"; got != want {
-			t.Errorf("header extractor salt = %q, want %q", got, want)
+		if got, want := merkleSaltFor("include/widget.H"), merkleSaltFor("plain.c")+"|cpp@3|objc@2"; got != want {
+			t.Errorf("C/C++/Objective-C header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
 			t.Errorf("unmapped extension salt = %q, want empty", got)

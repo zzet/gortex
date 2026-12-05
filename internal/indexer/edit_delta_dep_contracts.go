@@ -18,41 +18,133 @@ import (
 // They are kept per stack and repository, unless the delta's change set holds
 // a manifest (go.mod, go.work), when the delta's own view is read.
 
-type editDeltaDepEntry struct {
-	key  string
-	rows []graph.RepoNodeIdentity
-}
-
-var editDeltaDepCache struct {
-	sync.Mutex
-	entries []editDeltaDepEntry // most recent last
-}
-
-func cachedEditDeltaDeps(key string) ([]graph.RepoNodeIdentity, bool) {
-	editDeltaDepCache.Lock()
-	defer editDeltaDepCache.Unlock()
-	for i := len(editDeltaDepCache.entries) - 1; i >= 0; i-- {
-		if editDeltaDepCache.entries[i].key == key {
-			return editDeltaDepCache.entries[i].rows, true
+func cachedEditDeltaDeps(stackKey, repo string) ([]graph.RepoNodeIdentity, bool) {
+	if editDeltaBudget.Limit() <= 0 {
+		return nil, false
+	}
+	editDeltaStackReg.mu.Lock()
+	defer editDeltaStackReg.mu.Unlock()
+	if entry := editDeltaStackReg.byKey[stackKey]; entry != nil && entry.deps != nil {
+		if de, ok := entry.deps[repo]; ok {
+			touchStackLRULocked(stackKey)
+			return de.rows, true
 		}
 	}
 	return nil, false
 }
 
-func storeEditDeltaDeps(key string, rows []graph.RepoNodeIdentity) {
-	editDeltaDepCache.Lock()
-	defer editDeltaDepCache.Unlock()
-	editDeltaDepCache.entries = append(editDeltaDepCache.entries, editDeltaDepEntry{key: key, rows: rows})
-	if over := len(editDeltaDepCache.entries) - 4*editDeltaContractCacheEntries; over > 0 {
-		editDeltaDepCache.entries = append([]editDeltaDepEntry(nil), editDeltaDepCache.entries[over:]...)
-	}
+func storeEditDeltaDeps(stackKey, repo string, rows []graph.RepoNodeIdentity) {
+	storeEditDeltaDepsWithEvict(stackKey, repo, rows, true)
 }
 
-// resetEditDeltaDeps empties the cache (tests).
-func resetEditDeltaDeps() {
-	editDeltaDepCache.Lock()
-	editDeltaDepCache.entries = nil
-	editDeltaDepCache.Unlock()
+func storeEditDeltaDepsWithEvict(stackKey, repo string, rows []graph.RepoNodeIdentity, allowEvict bool) {
+	newBytes := estimateDepRowsBytes(repo, rows)
+	limit := editDeltaBudget.Limit()
+	if limit <= 0 {
+		return
+	}
+	if newBytes > limit {
+		if !allowEvict {
+			return
+		}
+		editDeltaStackReg.mu.Lock()
+		var oldBytes int64
+		if entry := editDeltaStackReg.byKey[stackKey]; entry != nil && entry.deps != nil {
+			if existing, ok := entry.deps[repo]; ok {
+				oldBytes = existing.bytes
+				delete(entry.deps, repo)
+				entry.depsBytes -= oldBytes
+				if entry.isEmpty() {
+					delete(editDeltaStackReg.byKey, stackKey)
+					removeStackKeyFromLRULocked(stackKey)
+				}
+			}
+		}
+		editDeltaStackReg.mu.Unlock()
+		if oldBytes > 0 {
+			editDeltaBudget.Release(oldBytes)
+		}
+		return
+	}
+	if !editDeltaBudget.HasHeadroom(newBytes) {
+		editDeltaStackReg.mu.Lock()
+		if editDeltaBudget.Limit() <= 0 {
+			editDeltaStackReg.mu.Unlock()
+			return
+		}
+		need := newBytes
+		if entry := editDeltaStackReg.byKey[stackKey]; entry != nil && entry.deps != nil {
+			if existing, ok := entry.deps[repo]; ok {
+				oldBytes := existing.bytes
+				if newBytes <= oldBytes {
+					entry.deps[repo] = depCacheEntry{rows: rows, bytes: newBytes}
+					entry.depsBytes += newBytes - oldBytes
+					touchStackLRULocked(stackKey)
+					editDeltaStackReg.mu.Unlock()
+					if diff := oldBytes - newBytes; diff > 0 {
+						editDeltaBudget.Release(diff)
+					}
+					return
+				}
+				need = newBytes - oldBytes
+			}
+		}
+		editDeltaStackReg.mu.Unlock()
+		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) && !editDeltaKeyInvalidated(stackKey) {
+			evictEditDeltaForHeadroom(stackKey, stackKey, need, false)
+		}
+	}
+
+	var detached []*graph.BaseProjectionCache
+	editDeltaStackReg.mu.Lock()
+	if editDeltaBudget.Limit() > 0 && !editDeltaKeyInvalidated(stackKey) {
+		entry := editDeltaStackReg.byKey[stackKey]
+		var existing depCacheEntry
+		hasExisting := false
+		if entry != nil && entry.deps != nil {
+			existing, hasExisting = entry.deps[repo]
+		}
+		if hasExisting {
+			oldBytes := existing.bytes
+			if newBytes <= oldBytes {
+				entry.deps[repo] = depCacheEntry{rows: rows, bytes: newBytes}
+				entry.depsBytes += newBytes - oldBytes
+				touchStackLRULocked(stackKey)
+				if diff := oldBytes - newBytes; diff > 0 {
+					editDeltaBudget.Release(diff)
+				}
+			} else if editDeltaBudget.TryReserve(newBytes - oldBytes) {
+				entry.deps[repo] = depCacheEntry{rows: rows, bytes: newBytes}
+				entry.depsBytes += newBytes - oldBytes
+				touchStackLRULocked(stackKey)
+			} else if allowEvict {
+				delete(entry.deps, repo)
+				entry.depsBytes -= oldBytes
+				editDeltaBudget.Release(oldBytes)
+				if entry.isEmpty() {
+					delete(editDeltaStackReg.byKey, stackKey)
+					removeStackKeyFromLRULocked(stackKey)
+				}
+			}
+		} else if allowEvict || entry != nil {
+			if editDeltaBudget.TryReserve(newBytes) {
+				if entry == nil {
+					entry, detached = getOrCreateStackEntryLocked(stackKey)
+				} else {
+					touchStackLRULocked(stackKey)
+				}
+				if entry.deps == nil {
+					entry.deps = make(map[string]depCacheEntry)
+				}
+				entry.deps[repo] = depCacheEntry{rows: rows, bytes: newBytes}
+				entry.depsBytes += newBytes
+			}
+		}
+	}
+	editDeltaStackReg.mu.Unlock()
+	for _, b := range detached {
+		b.Detach()
+	}
 }
 
 // depContractRows reads the dep:: contract identities of one repository.
@@ -99,10 +191,14 @@ func installEditDeltaDeps(idx *Indexer, key string, changedRel []string, chainTo
 		return func(yield func(graph.RepoNodeIdentity) bool) {
 			for _, repo := range repos {
 				repoKey := key + "\x00" + repo
-				singleFlight("deps\x00"+repoKey, func() bool { _, ok := cachedEditDeltaDeps(repoKey); return ok }, func() {
-					storeEditDeltaDeps(repoKey, depContractRows(view, repo))
-				})
-				rows, _ := cachedEditDeltaDeps(repoKey)
+				rows := singleFlightValue("deps\x00"+repoKey,
+					func() ([]graph.RepoNodeIdentity, bool) { return cachedEditDeltaDeps(key, repo) },
+					func() []graph.RepoNodeIdentity {
+						loaded := depContractRows(view, repo)
+						storeEditDeltaDeps(key, repo, loaded)
+						return loaded
+					},
+				)
 				for _, row := range rows {
 					if !yield(row) {
 						return

@@ -31,13 +31,17 @@ import (
 // relist of its roots (with their dependencies): at the warm-up's lowest
 // priority, after the module directory's compiler loads have been quiet
 // for the quiet period, preempted (and retried, at most
-// maxRelistAttempts times) by a new load over the same directory. It is
+// maxRelistAttempts times) by a new load over the same directory. A
+// background attempt that outlives the stall deadline (defaultWarmupStall /
+// r.stallPeriod()) is retried once at normal scheduling priority
+// (targetedWarmupBuildFlags()), matching warm-up's stall recovery. It is
 // bounded: one relist per checkout at a time, and never twice for the same
 // export-less packages with the same files (relistSignature), so a package
 // that still does not compile is not listed again until its files change.
 
-// maxRelistAttempts bounds the listings one scheduled relist starts
-// (preempted ones included).
+// maxRelistAttempts bounds the scheduled relist attempts (preempted ones
+// included; a stalled background attempt gets one normal-priority retry
+// without losing recovery on the final attempt).
 const maxRelistAttempts = 3
 
 // exportlessWorkingSet returns, sorted, the mutable packages of the working
@@ -121,7 +125,8 @@ func (p *Provider) runExportRelist(parent context.Context, st *checkoutTypecheck
 	// is on the edit's critical path.
 	st.mu.Lock()
 	st.mu.Unlock() //nolint:staticcheck // a barrier, not a critical section
-	for attempt := 1; attempt <= maxRelistAttempts; attempt++ {
+	escalated := false
+	for attempt, limit := 1, maxRelistAttempts; attempt <= limit; attempt++ {
 		var (
 			ctx    context.Context
 			cancel context.CancelFunc
@@ -151,14 +156,50 @@ func (p *Provider) runExportRelist(parent context.Context, st *checkoutTypecheck
 				}
 			}
 		}
-		listing, err := p.runListing(ctx, dir, patterns, warmupBuildFlags())
+		listCtx, stalled := p.backgroundListingDeadline(ctx, !escalated)
+		var flags []string
+		if escalated {
+			flags = targetedWarmupBuildFlags()
+		} else {
+			flags = warmupBuildFlags(listCtx)
+		}
+		var (
+			listing *tcListing
+			err     error
+		)
+		if listCtx.Err() != nil {
+			err = listCtx.Err()
+		} else {
+			listing, err = p.runListing(listCtx, dir, patterns, flags)
+		}
 		preempted := ctx.Err() != nil
+		stall := stalled() && !preempted
 		cancel()
 		r.mu.Lock()
 		delete(r.relistCancel, dir)
 		r.mu.Unlock()
 		if parent.Err() != nil {
 			return
+		}
+		if stall {
+			// A background relist that outlives the stall deadline is retried
+			// at normal priority so a starved attempt cannot hold relistRunning
+			// and leave subsequent passes checking dependencies from source.
+			p.tcMu.Lock()
+			current := p.tcStates[st.loadDir] == st
+			p.tcMu.Unlock()
+			if !current {
+				return
+			}
+			escalated = true
+			limit++
+			if p.logger != nil {
+				p.logger.Info("go-types: export relist stalled at background priority; retrying at normal priority",
+					zap.String("module_dir", dir),
+					zap.Strings("roots", firstPaths(patterns, 4)),
+					zap.Duration("deadline", r.stallPeriod()))
+			}
+			continue
 		}
 		if preempted {
 			continue
@@ -192,6 +233,7 @@ func (p *Provider) runExportRelist(parent context.Context, st *checkoutTypecheck
 				zap.Int("still_exportless", still),
 				zap.Int("taken", taken),
 				zap.Int("attempt", attempt),
+				zap.Bool("escalated", escalated),
 				zap.Duration("listing", listing.elapsed),
 				zap.Duration("since_scheduled", time.Since(scheduled)))
 		}

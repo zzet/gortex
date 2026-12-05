@@ -132,14 +132,14 @@ smoke checks. It cannot substitute for a failed plan.
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
-Each job has a 35-minute internal test budget inside its 45-minute job limit.
-Two more rows have their own budgets: macOS `indexer-race` runs the watcher
-race tests, and Ubuntu `rest-cli-bench` runs `cmd/gortex` and every package
-under `bench/`. With race detection, Ubuntu's other rest packages fill most of
-one budget on their own, so the Ubuntu `rest` job omits the CLI and bench
-packages and a rerun of a failed bench package still has time to finish.
-macOS and Windows keep them in `rest`. The full layout is 17 test jobs, or 11
-on a pull request that leaves macOS out.
+The default is a 35-minute internal test budget inside a 45-minute job limit.
+The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
+internally and 65 minutes overall. Cold compilation can exhaust the default
+budget before watcher test discovery or leave too little time for MCP retries.
+On Ubuntu and macOS, `rest-cli-bench` gives `cmd/gortex` and every package
+under `bench/` a budget separate from `rest`. Windows runs them in `rest`.
+macOS `indexer-race` has its own budget for watcher race tests. The full
+layout is 18 test jobs, or 11 on a pull request that leaves macOS out.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
@@ -149,8 +149,8 @@ The dynamic matrix omits test partitions with no selected packages. Selected
 packages retain all their tests, examples and fuzz seeds, the existing census,
 batching, race/panic/crash handling, rerun rules and failure logs. Linux retains
 race detection and coverage. macOS/Windows retain native execution; whenever the
-indexer is selected, the macOS rest job still runs its watcher tests under race
-detection even when there are no other rest packages.
+indexer is selected, the independent macOS `indexer-race` job runs the
+watcher tests under race detection.
 
 A small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and

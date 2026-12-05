@@ -70,14 +70,7 @@ func (s *Server) freshnessRiderFor(toolName string, req mcp.CallToolRequest) map
 	if r, ok := graph.Store(s.graph).(graph.RepoIndexStateReader); ok {
 		if st, found, _ := r.GetRepoIndexState(owner.RepoPrefix()); found {
 			indexState, haveState = st, true
-			if fileLangs := indexer.ExtractorLangsForFile(repoRel); len(fileLangs) > 0 {
-				stale := indexer.ExtractorVersionStaleLangs(st.ExtractorVersions)
-				for _, fileLang := range fileLangs {
-					if slices.Contains(stale, fileLang) {
-						staleLangs = append(staleLangs, fileLang)
-					}
-				}
-			}
+			staleLangs = owner.StaleExtractorLangsForFile(repoRel, st.ExtractorVersions)
 		}
 	}
 

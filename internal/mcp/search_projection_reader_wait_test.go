@@ -155,7 +155,7 @@ func runPendingSearchMetadataCancellation(t *testing.T, cancelCaller bool) {
 
 	// Reserve the actual read-pool connections only after every earlier
 	// registered/view/selection stage has reached the real metadata seam.
-	count := min(runtime.NumCPU(), 4) // Existing configureConnectionPool bound.
+	count := sqliteInteractivePoolCapacity()
 	poolRelease := make(chan struct{})
 	releasePool := sync.OnceFunc(func() { close(poolRelease) })
 	t.Cleanup(releasePool)

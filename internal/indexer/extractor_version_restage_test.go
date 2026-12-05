@@ -21,6 +21,70 @@ import (
 	"github.com/zzet/gortex/internal/search"
 )
 
+// Seed the type-only payload produced by v2 for an exported C++ class.
+type preExportMacroCpp struct{ parser.Extractor }
+
+func (e preExportMacroCpp) Extract(path string, _ []byte) (*parser.ExtractionResult, error) {
+	return e.Extractor.Extract(path, []byte("class MYGAME_API;"))
+}
+
+func TestReconcileRestoresExportedCppHeaderOwnership(t *testing.T) {
+	t.Setenv("GORTEX_MERKLE", "0")
+	root := t.TempDir()
+	headers := []string{"Exported.h", "Exported.hpp"}
+	for _, header := range headers {
+		writeFile(t, filepath.Join(root, header), "class MYGAME_API Widget : public Base { public: int value() { return 1; } };\n")
+	}
+	writeFile(t, filepath.Join(root, "plain.c"), "int plain(void) { return 1; }\n")
+	entry := config.RepoEntry{Path: root, Name: "fixture"}
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewCExtractor())
+	cpp := languages.NewCppExtractor()
+	reg.Register(preExportMacroCpp{cpp})
+	seed := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = seed.IndexAll()
+	require.NoError(t, err)
+	prior := seed.GetIndexer(entry.Name).FileMtimes()
+	for _, header := range headers {
+		require.NotNil(t, store.GetNode("fixture/"+header+"::MYGAME_API"))
+		require.Nil(t, store.GetNode("fixture/"+header+"::Widget"))
+		require.Nil(t, store.GetNode("fixture/"+header+"::Widget.value"))
+	}
+	state, found, err := store.GetRepoIndexState(entry.Name)
+	require.NoError(t, err)
+	require.True(t, found)
+	state.ExtractorVersions = snapshotJSON(t, map[string]int{"cpp": 2})
+	require.NoError(t, store.SetRepoIndexState(state))
+
+	reg.Register(cpp)
+	restarted := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	result, err := restarted.ReconcileRepoCtx(t.Context(), entry, prior)
+	require.NoError(t, err)
+	require.Equal(t, len(headers), result.StaleFileCount)
+	for _, header := range headers {
+		id := "fixture/" + header + "::Widget"
+		require.Nil(t, store.GetNode("fixture/"+header+"::MYGAME_API"))
+		require.NotNil(t, store.GetNode(id))
+		require.NotNil(t, store.GetNode(id+".value"))
+		var owners []string
+		for _, edge := range store.GetOutEdges(id + ".value") {
+			if edge.Kind == graph.EdgeMemberOf {
+				owners = append(owners, edge.To)
+			}
+		}
+		require.Equal(t, []string{id}, owners)
+	}
+	again, err := restarted.ReconcileRepoCtx(t.Context(), entry, prior)
+	require.NoError(t, err)
+	require.Nil(t, again)
+}
+
 type restageFixtureExtractor struct {
 	parser.Extractor
 	fail bool
