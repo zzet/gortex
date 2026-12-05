@@ -340,6 +340,9 @@ type localizationTerminalState struct {
 	generation               uint64
 	nextReservation          uint64
 	reservation              *localizationReservation
+	// deferredBoundaryFingerprint is a new-user read task that ran while another
+	// caller held the reservation. finishLocalize applies it as that read's retry would.
+	deferredBoundaryFingerprint string
 	// digest is the evidence retained for the live contract; nil when the
 	// contract is inactive or predates digest capture. Promotions through
 	// finishReservedRead keep it — the evidence was stashed when the
@@ -635,6 +638,11 @@ func (s *localizationTerminalState) interceptAnswerReady(facade, operation strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
+		// One MCP session can carry several agents; a directed read changes no
+		// localization state, so another agent's localize must not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) {
+			return nil, 0
+		}
 		return localizationInProgressResult(), 0
 	}
 	switch s.state {
@@ -1529,11 +1537,46 @@ func (s *localizationTerminalState) finishLocalize(token uint64, success bool) b
 		return false
 	}
 	s.reservation = nil
-	if !success || !reservation.staged || reservation.generation != s.generation {
+	committed := success && reservation.staged && reservation.generation == s.generation
+	if committed {
+		s.commitLocalizationLocked(reservation.pendingCompletion, reservation.pendingTaskFingerprint)
+	}
+	if s.deferredBoundaryFingerprint != "" {
+		s.commitLocalizationLocked(newLocalizationOpenCompletion(), s.deferredBoundaryFingerprint)
+		s.deferredBoundaryFingerprint = ""
+	}
+	return committed
+}
+
+// localizeInFlight reports whether a localize or task boundary holds this
+// session's reservation.
+func (s *localizationTerminalState) localizeInFlight() bool {
+	if s == nil {
 		return false
 	}
-	s.commitLocalizationLocked(reservation.pendingCompletion, reservation.pendingTaskFingerprint)
-	return true
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reservation != nil
+}
+
+// deferNewUserBoundary opens navigation for a new-user read that succeeded
+// while another caller's reservation was held. It applies when that
+// reservation finishes, or now if it already has, as the read's retry would.
+func (s *localizationTerminalState) deferNewUserBoundary(task string) {
+	if s == nil {
+		return
+	}
+	fingerprint := localizationTaskFingerprint(task)
+	if fingerprint == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reservation != nil {
+		s.deferredBoundaryFingerprint = fingerprint
+		return
+	}
+	s.commitLocalizationLocked(newLocalizationOpenCompletion(), fingerprint)
 }
 
 func localizationInProgressResult() *mcpgo.CallToolResult {
@@ -1599,6 +1642,11 @@ func (s *localizationTerminalState) authorizeWithToken(facade, operation string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
+		// One MCP session can carry several agents; a directed read changes no
+		// localization state, so another agent's localize must not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) {
+			return nil, 0
+		}
 		return localizationInProgressResult(), 0
 	}
 	if s.state == localizationStateInactive {
