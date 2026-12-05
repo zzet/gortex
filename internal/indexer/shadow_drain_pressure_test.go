@@ -1,6 +1,8 @@
 package indexer
 
 import (
+	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,7 +37,7 @@ func TestShadowDrainPressureReclaimsOncePerPhase(t *testing.T) {
 		enabled: true,
 		release: func() { releases.Add(1) },
 	}
-	unlock := p.begin()
+	unlock := beginShadowPressure(t, p)
 	defer unlock()
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("pre-drain releases = %d, want 1", got)
@@ -64,12 +66,16 @@ func TestShadowDrainPressureReclaimsOncePerPhase(t *testing.T) {
 
 func TestLargeShadowDrainsSerialize(t *testing.T) {
 	first := &shadowDrainPressure{enabled: true, release: func() {}}
-	unlockFirst := first.begin()
+	unlockFirst := beginShadowPressure(t, first)
 
 	acquired := make(chan func(), 1)
 	go func() {
 		second := &shadowDrainPressure{enabled: true, release: func() {}}
-		acquired <- second.begin()
+		release, err := second.begin(context.Background())
+		if err != nil {
+			panic(err)
+		}
+		acquired <- release
 	}()
 	select {
 	case unlockSecond := <-acquired:
@@ -91,11 +97,69 @@ func TestLargeShadowDrainsSerialize(t *testing.T) {
 func TestOrdinaryShadowDrainBypassesPressure(t *testing.T) {
 	var releases atomic.Int64
 	p := &shadowDrainPressure{release: func() { releases.Add(1) }}
-	unlock := p.begin()
+	unlock := beginShadowPressure(t, p)
 	p.afterNodeBatch(largeShadowNodeReliefRows)
 	p.afterEdgeBatch(largeShadowEdgeReliefRows)
 	unlock()
 	if got := releases.Load(); got != 0 {
 		t.Fatalf("ordinary shadow triggered %d releases, want 0", got)
+	}
+}
+
+func beginShadowPressure(t *testing.T, p *shadowDrainPressure) func() {
+	t.Helper()
+	finish, err := p.begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return finish
+}
+
+func TestShadowDrainUsesFinalEdgeCountForRelief(t *testing.T) {
+	est := graph.RepoMemoryEstimate{NodeCount: 1, EdgeCount: largeShadowEdgeReliefRows - 1}
+	if largeShadowDrainNeedsRelief(est) {
+		t.Fatal("parse-time estimate already qualifies for relief")
+	}
+	if !newShadowDrainPressure(est, est.NodeCount, est.EdgeCount+1, "repo", nil).enabled {
+		t.Fatal("resolution added enough edges to require relief")
+	}
+}
+
+func TestEdgeOnlyShadowDrainWaitCanBeCanceled(t *testing.T) {
+	first := &shadowDrainPressure{enabled: true}
+	finishFirst := beginShadowPressure(t, first)
+	defer finishFirst()
+	second := newShadowDrainPressure(graph.RepoMemoryEstimate{}, 1, largeShadowEdgeReliefRows, "edge-only", nil)
+	var releases atomic.Int64
+	second.release = func() { releases.Add(1) }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		finish, err := second.begin(ctx)
+		if finish != nil {
+			finish()
+		}
+		done <- err
+	}()
+	<-started
+	select {
+	case err := <-done:
+		t.Fatalf("edge-only waiter acquired a held permit: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter did not return while permit remained held")
+	}
+	if releases.Load() != 0 {
+		t.Fatal("canceled waiter started heap relief")
 	}
 }

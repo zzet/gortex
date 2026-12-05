@@ -3639,7 +3639,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				shadowEstimate = inMemShadow.RepoMemoryEstimate(idx.RepoPrefix())
 				shadowEstimateReady = true
 			}
-			drainPressure := newShadowDrainPressure(shadowEstimate, idx.RepoPrefix(), idx.logger)
+			drainPressure := newShadowDrainPressure(shadowEstimate, shadowNodeCount, shadowEdgeCount, idx.RepoPrefix(), idx.logger)
 			drainViewGeneration := int64(-1)
 			if sqlite, ok := diskTarget.(*store_sqlite.Store); ok {
 				drainViewGeneration = sqlite.ViewGeneration()
@@ -3652,8 +3652,18 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.Uint64("shadow_estimated_bytes", shadowEstimate.Total()),
 				zap.Bool("pressure_guard", drainPressure.enabled),
 			)
-			finishDrainPressure := drainPressure.begin()
+			finishDrainPressure, err := drainPressure.begin(ctx)
+			if err != nil {
+				retErr = err
+				return
+			}
 			defer finishDrainPressure()
+			// Waiting or releasing heap can outlive the caller. Do not start
+			// replacement writes after cancellation.
+			if err := ctx.Err(); err != nil {
+				retErr = err
+				return
+			}
 			// BulkLoad is INSERT-only. A fresh per-repository Indexer also has
 			// firstIndex=true on warm restart, so remove persisted rows only from
 			// this handle's generation after the replacement parse succeeds and

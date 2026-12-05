@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -18,10 +19,10 @@ const (
 	largeShadowEdgeReliefRows        = 262_144
 )
 
-// largeShadowDrainMu prevents two underestimated, edge-dense shadows from
+// largeShadowDrainPermit prevents two underestimated, edge-dense shadows from
 // overlapping their live graph, SQLite drain buffers, and forced heap release.
 // Ordinary shadows never acquire it.
-var largeShadowDrainMu sync.Mutex
+var largeShadowDrainPermit = make(chan struct{}, 1)
 
 type shadowDrainPressure struct {
 	enabled bool
@@ -35,7 +36,9 @@ type shadowDrainPressure struct {
 	edgeReleased bool
 }
 
-func newShadowDrainPressure(est graph.RepoMemoryEstimate, repo string, logger *zap.Logger) *shadowDrainPressure {
+func newShadowDrainPressure(est graph.RepoMemoryEstimate, finalNodes, finalEdges int, repo string, logger *zap.Logger) *shadowDrainPressure {
+	// The estimate may have been collected before resolution added edges.
+	est.NodeCount, est.EdgeCount = finalNodes, finalEdges
 	return &shadowDrainPressure{
 		enabled: memReleaseEnabled() && largeShadowDrainNeedsRelief(est),
 		repo:    repo,
@@ -54,16 +57,26 @@ func largeShadowDrainNeedsRelief(est graph.RepoMemoryEstimate) bool {
 
 // begin serializes only large shadow drains and releases parse/high-water heap
 // before SQLite starts materializing its own drain working set.
-func (p *shadowDrainPressure) begin() func() {
+func (p *shadowDrainPressure) begin(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if p == nil || !p.enabled {
-		return func() {}
+		return func() {}, nil
 	}
-	largeShadowDrainMu.Lock()
-	p.releaseHeap("before_drain")
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case largeShadowDrainPermit <- struct{}{}:
+	}
 	var once sync.Once
-	return func() {
-		once.Do(largeShadowDrainMu.Unlock)
+	finish := func() { once.Do(func() { <-largeShadowDrainPermit }) }
+	if err := ctx.Err(); err != nil {
+		finish()
+		return nil, err
 	}
+	p.releaseHeap("before_drain")
+	return finish, nil
 }
 
 func (p *shadowDrainPressure) afterNodeBatch(rows int) {
