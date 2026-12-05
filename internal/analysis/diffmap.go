@@ -203,6 +203,13 @@ func joinFileNodesContext(ctx context.Context, g graph.Reader, repoPrefix, file 
 	return JoinFileNodes(g, repoPrefix, file, RepoRelativePath)
 }
 
+// isSharedAnnotation distinguishes a synthetic name index from a real
+// annotation declaration. The index's line is a use site, not a definition.
+func isSharedAnnotation(n *graph.Node) bool {
+	synthetic, _ := n.Meta["synthetic"].(bool)
+	return synthetic && n.Meta["kind"] == "annotation"
+}
+
 func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix string, hunks []DiffHunk, files []FileChange) (*DiffResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -211,9 +218,10 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 
 	fileSet := make(map[string]bool)
 	symbolSeen := make(map[string]bool)
+	annotationSites := make(map[string]map[string][]*graph.Edge)
 
 	addSymbol := func(n *graph.Node) {
-		if n.Kind == graph.KindFile || symbolSeen[n.ID] {
+		if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
 			return
 		}
 		symbolSeen[n.ID] = true
@@ -236,12 +244,39 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 		if g == nil {
 			continue
 		}
-		// Find symbols whose line range overlaps the hunk
+		// Find symbols whose line range overlaps the hunk.
+		fileKey := GraphKey(repoPrefix, hunk.FilePath, RepoRelativePath)
 		for _, n := range joinFileNodesContext(ctx, g, repoPrefix, hunk.FilePath) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			// Check if symbol's line range overlaps with the hunk
+			if isSharedAnnotation(n) {
+				// Shared annotation nodes index queries by name across the repo.
+				// Only the use site's owner changed, even when the attribute
+				// stands outside the declaration's source range.
+				byFile, ok := annotationSites[n.ID]
+				if !ok {
+					byFile = make(map[string][]*graph.Edge)
+					for _, site := range g.GetInEdges(n.ID) {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+						if site != nil && site.Kind == graph.EdgeAnnotated {
+							byFile[site.FilePath] = append(byFile[site.FilePath], site)
+						}
+					}
+					annotationSites[n.ID] = byFile
+				}
+				for _, site := range byFile[fileKey] {
+					if site.Line < hunk.StartLine || site.Line > hunk.EndLine {
+						continue
+					}
+					if owner := g.GetNode(site.From); owner != nil && owner.FilePath == fileKey {
+						addSymbol(owner)
+					}
+				}
+				continue
+			}
 			if n.StartLine <= hunk.EndLine && n.EndLine >= hunk.StartLine {
 				addSymbol(n)
 			}
