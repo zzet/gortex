@@ -155,27 +155,28 @@ func validateBareOwnerBinding(ctx context.Context, tx *sql.Tx, o BareOwnerObserv
 	g := o.Graph
 	if g.GraphID == "" || g.FamilyID == "" || g.RepoPrefix == "" || g.State != DedicatedGraphReady || g.OwnerCheckoutID != o.Source.CheckoutID ||
 		o.Source.CheckoutID == "" || o.Source.Incarnation == "" || o.Target.CheckoutID == "" || o.Target.Incarnation == "" || o.Source.CheckoutID == o.Target.CheckoutID ||
-		(!filepath.IsAbs(o.BareRoot) || (o.CommonDir != o.BareRoot && o.CommonDir != filepath.Join(o.BareRoot, ".git"))) || !filepath.IsAbs(o.TargetRoot) || o.BareRoot == o.TargetRoot || o.ConfigRevision == "" ||
+		(!filepath.IsAbs(o.BareRoot) || (!pathkey.EqualPaths(o.CommonDir, o.BareRoot) && !pathkey.EqualPaths(o.CommonDir, filepath.Join(o.BareRoot, ".git")))) || !filepath.IsAbs(o.TargetRoot) || pathkey.EqualPaths(o.BareRoot, o.TargetRoot) || o.ConfigRevision == "" ||
 		!strings.HasPrefix(o.HeadRef, "refs/heads/") || o.HeadRef == "refs/heads/" || o.TargetAdminName == "" || o.TargetAdminName == "@main" ||
-		filepath.Base(o.TargetAdminName) != o.TargetAdminName || o.TargetGitDir != filepath.Join(o.CommonDir, "worktrees", o.TargetAdminName) {
+		filepath.Base(o.TargetAdminName) != o.TargetAdminName || !pathkey.EqualPaths(o.TargetGitDir, filepath.Join(o.CommonDir, "worktrees", o.TargetAdminName)) {
 		return bareOwnerStale("incomplete or conflicting observed mapping")
 	}
 	owner := o.Source
 	if transferred {
 		owner = o.Target
 	}
-	var matches bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM dedicated_graphs g JOIN repository_families f USING(family_id)
+	var commonDir string
+	err := tx.QueryRowContext(ctx, `SELECT f.common_dir_identity FROM dedicated_graphs g JOIN repository_families f USING(family_id)
 	 WHERE g.graph_id=? AND g.owner_checkout_id=? AND g.family_id=? AND g.repo_prefix=? AND g.is_primary_base=? AND g.state=?
-	 AND f.common_dir_identity=? AND f.state='family_ready' AND f.primary_epoch=?
-	 AND NOT EXISTS(SELECT 1 FROM dedicated_graphs WHERE owner_checkout_id=? AND graph_id!=?))`,
-		g.GraphID, owner.CheckoutID, g.FamilyID, g.RepoPrefix, g.IsPrimaryBase, DedicatedGraphReady, o.CommonDir, o.PrimaryEpoch, o.Target.CheckoutID, g.GraphID).Scan(&matches)
-	if err != nil {
+	 AND f.state='family_ready' AND f.primary_epoch=?
+	 AND NOT EXISTS(SELECT 1 FROM dedicated_graphs WHERE owner_checkout_id=? AND graph_id!=?)`,
+		g.GraphID, owner.CheckoutID, g.FamilyID, g.RepoPrefix, g.IsPrimaryBase, DedicatedGraphReady, o.PrimaryEpoch, o.Target.CheckoutID, g.GraphID).Scan(&commonDir)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if !matches {
+	if err != nil || !pathkey.EqualPaths(commonDir, o.CommonDir) {
 		return bareOwnerStale("dedicated graph or family changed")
 	}
+	var matches bool
 	for _, target := range []bool{false, true} {
 		id, root, dir, admin := o.Source, o.BareRoot, o.CommonDir, "@main"
 		if target {
@@ -193,8 +194,7 @@ func validateBareOwnerBinding(ctx context.Context, tx *sql.Tx, o BareOwnerObserv
 			(target && co.HeadRef != o.HeadRef) {
 			return bareOwnerStale("checkout unavailable, replaced or changing")
 		}
-		var total, configured int
-		err = tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE source_kind=? AND source_locator=?) FROM tracking_intents WHERE checkout_id=? AND active=1`, IntentSourceManualConfig, root, id.CheckoutID).Scan(&total, &configured)
+		total, configured, err := activeConfigIntents(ctx, tx, id.CheckoutID, root)
 		if err != nil {
 			return err
 		}
@@ -202,7 +202,7 @@ func validateBareOwnerBinding(ctx context.Context, tx *sql.Tx, o BareOwnerObserv
 		if transferred && !target {
 			want = 0
 		}
-		if total != want || configured != want {
+		if total != want || len(configured) != want {
 			return bareOwnerStale("expected configuration intent changed")
 		}
 	}
@@ -225,6 +225,26 @@ func validateBareOwnerBinding(ctx context.Context, tx *sql.Tx, o BareOwnerObserv
 		return bareOwnerStale("cleanup or mode change pending")
 	}
 	return nil
+}
+
+// Intent locators carry whichever spelling their writer had, such as git's forward slashes on Windows.
+func activeConfigIntents(ctx context.Context, tx *sql.Tx, checkoutID, root string) (total int, configured []string, err error) {
+	rows, err := tx.QueryContext(ctx, `SELECT intent_id,source_kind,source_locator FROM tracking_intents WHERE checkout_id=? AND active=1`, checkoutID)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, kind, locator string
+		if err := rows.Scan(&id, &kind, &locator); err != nil {
+			return 0, nil, err
+		}
+		total++
+		if kind == string(IntentSourceManualConfig) && pathkey.EqualPaths(locator, root) {
+			configured = append(configured, id)
+		}
+	}
+	return total, configured, rows.Err()
 }
 
 func validateBareOwnerSource(ctx context.Context, tx *sql.Tx, o BareOwnerObservation) error {
@@ -320,7 +340,14 @@ func (c *Catalog) TransferBareOwner(ctx context.Context, expected BareOwnerTrans
 		if !changed {
 			return bareOwnerStale("could not supersede the old active generation")
 		}
-		if err := execGuardedTx(ctx, tx, "bare owner configuration", `UPDATE tracking_intents SET active=0,revoked_at=? WHERE checkout_id=? AND source_kind=? AND source_locator=? AND active=1`, now, expected.Source.CheckoutID, IntentSourceManualConfig, expected.BareRoot); err != nil {
+		_, configured, err := activeConfigIntents(ctx, tx, expected.Source.CheckoutID, expected.BareRoot)
+		if err != nil {
+			return err
+		}
+		if len(configured) != 1 {
+			return bareOwnerStale("expected configuration intent changed")
+		}
+		if err := execGuardedTx(ctx, tx, "bare owner configuration", `UPDATE tracking_intents SET active=0,revoked_at=? WHERE intent_id=? AND active=1`, now, configured[0]); err != nil {
 			return err
 		}
 		if err := execGuardedTx(ctx, tx, "bare owner binding", `UPDATE dedicated_graphs SET owner_checkout_id=?,active_generation_id=NULL WHERE graph_id=?`, expected.Target.CheckoutID, a.GraphID); err != nil {

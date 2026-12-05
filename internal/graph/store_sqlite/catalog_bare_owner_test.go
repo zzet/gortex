@@ -101,19 +101,78 @@ func TestBareOwnerGuardAcceptsTheReconcilersSpellingOfTheSamePaths(t *testing.T)
 	f, o := legacyBareOwner(t)
 	m, err := f.c.StageBareOwnerTransition(ctx, o)
 	require.NoError(t, err)
-	// Reconciliation stores git's worktree list spelling, which uses forward slashes on Windows.
-	respell := func(p string) string { return filepath.ToSlash(p) + "/" }
 	for _, id := range []string{"owner", "target"} {
 		co, found, err := f.c.GetCheckout(ctx, id)
 		require.NoError(t, err)
 		require.True(t, found)
-		f.exec(t, "UPDATE checkouts SET root_path=?,git_dir=? WHERE checkout_id=?", respell(co.RootPath), respell(co.GitDir), id)
+		f.exec(t, "UPDATE checkouts SET root_path=?,git_dir=? WHERE checkout_id=?", gitSpelling(co.RootPath), gitSpelling(co.GitDir), id)
 	}
 	m, err = f.c.TransferBareOwner(ctx, m, "next", 12)
 	require.NoError(t, err)
 	require.Equal(t, BareOwnerRebuilding, m.Phase)
 	f.exec(t, "UPDATE checkouts SET root_path=? WHERE checkout_id='target'", filepath.Join(o.TargetRoot, "moved"))
 	_, err = f.c.RecordBareOwnerMutableReceipt(ctx, m, "receipt")
+	require.ErrorIs(t, err, ErrCatalogStaleGuard)
+}
+
+// gitSpelling is how git prints a path in worktree list on Windows, with a trailing slash so it differs on every platform.
+func gitSpelling(p string) string { return filepath.ToSlash(p) + "/" }
+
+func TestBareOwnerTransferAcceptsIntentsInGitsSpelling(t *testing.T) {
+	ctx := t.Context()
+	f, o := legacyBareOwner(t)
+	// Promotion records the checkout row's root, which reconciliation stores in git's spelling.
+	for _, id := range []string{"owner", "target"} {
+		co, found, err := f.c.GetCheckout(ctx, id)
+		require.NoError(t, err)
+		require.True(t, found)
+		f.exec(t, "UPDATE tracking_intents SET source_locator=? WHERE checkout_id=?", gitSpelling(co.RootPath), id)
+	}
+	m, err := f.c.StageBareOwnerTransition(ctx, o)
+	require.NoError(t, err)
+	_, err = f.c.TransferBareOwner(ctx, m, "next", 12)
+	require.NoError(t, err)
+	intents, err := f.c.ListTrackingIntents(ctx, "owner")
+	require.NoError(t, err)
+	require.Len(t, intents, 1)
+	require.False(t, intents[0].Active)
+}
+
+func TestBareOwnerRefusesAnIntentAtADifferentPath(t *testing.T) {
+	for _, id := range []string{"owner", "target"} {
+		t.Run(id, func(t *testing.T) {
+			ctx := t.Context()
+			f, o := legacyBareOwner(t)
+			co, found, err := f.c.GetCheckout(ctx, id)
+			require.NoError(t, err)
+			require.True(t, found)
+			f.exec(t, "UPDATE tracking_intents SET source_locator=? WHERE checkout_id=?", filepath.Join(co.RootPath, "elsewhere"), id)
+			_, err = f.c.StageBareOwnerTransition(ctx, o)
+			require.ErrorIs(t, err, ErrCatalogStaleGuard)
+		})
+	}
+}
+
+func TestBareOwnerAcceptsAnObservationSpelledUnlikeTheCatalog(t *testing.T) {
+	ctx := t.Context()
+	f, o := legacyBareOwner(t)
+	o.CommonDir, o.TargetGitDir = gitSpelling(o.CommonDir), gitSpelling(o.TargetGitDir)
+	m, err := f.c.StageBareOwnerTransition(ctx, o)
+	require.NoError(t, err)
+	_, err = f.c.TransferBareOwner(ctx, m, "next", 12)
+	require.NoError(t, err)
+
+	f, o = legacyBareOwner(t)
+	f.exec(t, "UPDATE repository_families SET common_dir_identity=?", filepath.Join(o.CommonDir, "elsewhere"))
+	_, err = f.c.StageBareOwnerTransition(ctx, o)
+	require.ErrorIs(t, err, ErrCatalogStaleGuard)
+
+	// The bare root in another spelling is still the bare root, never a separate target.
+	f, o = legacyBareOwner(t)
+	o.TargetRoot = gitSpelling(o.BareRoot)
+	f.exec(t, "UPDATE checkouts SET root_path=? WHERE checkout_id='target'", o.TargetRoot)
+	f.exec(t, "UPDATE tracking_intents SET source_locator=? WHERE checkout_id='target'", o.TargetRoot)
+	_, err = f.c.StageBareOwnerTransition(ctx, o)
 	require.ErrorIs(t, err, ErrCatalogStaleGuard)
 }
 
