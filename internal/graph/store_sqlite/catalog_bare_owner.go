@@ -9,6 +9,8 @@ import (
 	"math"
 	"path/filepath"
 	"strings"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 const (
@@ -184,7 +186,8 @@ func validateBareOwnerBinding(ctx context.Context, tx *sql.Tx, o BareOwnerObserv
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if co.Incarnation != id.Incarnation || co.FamilyID != g.FamilyID || co.RootPath != root || co.GitDir != dir || co.AdminName != admin ||
+		// Reconciliation stores git's spelling of these paths, which differs from the observed one on Windows.
+		if co.Incarnation != id.Incarnation || co.FamilyID != g.FamilyID || !pathkey.EqualPaths(co.RootPath, root) || !pathkey.EqualPaths(co.GitDir, dir) || co.AdminName != admin ||
 			co.State != CheckoutStateReady || co.DesiredMode != CheckoutModeDedicated || co.EffectiveMode != CheckoutModeDedicated ||
 			co.ActiveIntentTransitionID != "" || co.Prunable || co.RemovalDeadline != 0 || co.RemovalDetectedAt != 0 || co.AvailabilityDeadline != 0 ||
 			(target && co.HeadRef != o.HeadRef) {

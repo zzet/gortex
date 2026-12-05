@@ -3,7 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"errors"
-
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -94,6 +94,27 @@ func TestBareOwnerGuardsLeaveOriginalPublication(t *testing.T) {
 			require.Equal(t, m, record)
 		})
 	}
+}
+
+func TestBareOwnerGuardAcceptsTheReconcilersSpellingOfTheSamePaths(t *testing.T) {
+	ctx := t.Context()
+	f, o := legacyBareOwner(t)
+	m, err := f.c.StageBareOwnerTransition(ctx, o)
+	require.NoError(t, err)
+	// Reconciliation stores git's worktree list spelling, which uses forward slashes on Windows.
+	respell := func(p string) string { return filepath.ToSlash(p) + "/" }
+	for _, id := range []string{"owner", "target"} {
+		co, found, err := f.c.GetCheckout(ctx, id)
+		require.NoError(t, err)
+		require.True(t, found)
+		f.exec(t, "UPDATE checkouts SET root_path=?,git_dir=? WHERE checkout_id=?", respell(co.RootPath), respell(co.GitDir), id)
+	}
+	m, err = f.c.TransferBareOwner(ctx, m, "next", 12)
+	require.NoError(t, err)
+	require.Equal(t, BareOwnerRebuilding, m.Phase)
+	f.exec(t, "UPDATE checkouts SET root_path=? WHERE checkout_id='target'", filepath.Join(o.TargetRoot, "moved"))
+	_, err = f.c.RecordBareOwnerMutableReceipt(ctx, m, "receipt")
+	require.ErrorIs(t, err, ErrCatalogStaleGuard)
 }
 
 func TestBareOwnerConcurrentTransferAndRecoveryReceipts(t *testing.T) {
