@@ -663,7 +663,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `get_communities` | Functional clusters (Louvain). Without `id`: list all. With `id`: members and cohesion for one community. Members and files are clamped to the session workspace; the partition is global, so a `repo`/`project`/`scope` narrowing is widened to the workspace and the response discloses it |
 | `get_processes` | Discovered execution flows. Without `id`: list all. With `id`: step-by-step trace. Clamped to the session workspace and narrowed further by `repo`/`project`/`scope` — out-of-scope steps are excised by subtree so the surviving chain keeps its real call shape |
-| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Untracked and ignored files are not observed — every scope reads `git diff`. |
+| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Untracked and ignored files are not observed — every scope reads `git diff`. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
 | `index_repository` | Index or re-index a repository path |
 | `reindex_repository` | Incrementally re-index a tracked repository — whole-root, or scoped to an optional `paths` subset. Multi-repo aware |
 | `contracts` | API contracts. `action: "list"` (default): detected HTTP/gRPC/GraphQL/topics/WebSocket/env/OpenAPI. `action: "check"`: orphan providers/consumers |
@@ -729,6 +729,24 @@ A graph-grounded pull-request review surface. The forge-data tools self-serve PR
 | `suppress_finding` | Durably silence a review finding as a false positive (or `list` / `remove`) for the current repo — keyed over rule / category / symbol / file / source text so it survives the finding shifting lines. A permanent per-repo never-flag-again list (sidecar-backed) |
 
 `analyze` also takes `kind: "review"` — the idiomatic/correctness rulepack (NPE / thread-safety check-then-act / N+1 / logic-error, Go + Python) with the same graph-grounded false-positive-reduction post-pass that backs the `review` tool.
+
+When graph impact sets a HIGH or CRITICAL file tier, `risk_driver` in
+`file_risk` identifies the changed symbol that accounts for the tier and shows
+its direct and second-hop reach. The row's `affected` value is the widest total
+reach in the file and can come from a different symbol. A `lower_bound` or
+`truncated` driver describes incomplete reach. For these tiers,
+`uncovered_by_kind` partitions the existing `uncovered` count, including
+non-callable graph nodes. It is omitted if there is no uncovered evidence.
+
+GCX appends optional `<tool>.risk_driver` and `<tool>.uncovered_by_kind` sections
+keyed by file. The kind section has one row per kind. A response budget can omit
+these sections to keep room for the review tables.
+
+```bash
+gortex review --base main --format json |
+  jq '.file_risk[] | select(.risk_driver != null) |
+      {file, risk, affected, risk_driver, uncovered_by_kind}'
+```
 
 ## Multi-repo management
 

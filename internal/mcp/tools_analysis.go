@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,22 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 )
+
+// detectDiffError gives failed repository discovery its own code and points
+// the caller to `ranges`, which reads the graph.
+func detectDiffError(err error, repoRoot string) *mcp.CallToolResult {
+	if errors.Is(err, analysis.ErrNotInWorkTree) {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeNotGitRepository,
+			Message:   fmt.Sprintf("detect compares against git, and Git could not discover a repository from %s", repoRoot),
+			Data: map[string]any{
+				"repo_root": repoRoot,
+				"hint":      `call change(operation:"ranges") on the paths you edited instead; it reads the graph and answers on a non-git root`,
+			},
+		})
+	}
+	return mcp.NewToolResultError(err.Error())
+}
 
 func (s *Server) registerAnalysisTools() {
 	s.addTool(
@@ -374,7 +391,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		// delays nor labels this answer.
 		files, err := analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return detectDiffError(err, repoRoot), nil
 		}
 		keys = make([]string, len(files.ChangedFiles))
 		for i, file := range files.ChangedFiles {
@@ -429,7 +446,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
 	}
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return detectDiffError(err, repoRoot), nil
 	}
 
 	changedFiles := diff.ChangedFiles

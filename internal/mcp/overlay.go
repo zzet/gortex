@@ -294,6 +294,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 		}
 		if view != nil {
+			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}
