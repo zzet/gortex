@@ -12,9 +12,12 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 )
 
-// scopeForAutomaticCheckout resolves a working directory that lies inside no
-// tracked repository but inside a registered automatic checkout — a worktree
-// added after the family was indexed, whose files no repository entry covers.
+// scopeForAutomaticCheckout resolves a working directory inside a registered
+// automatic checkout — a worktree added after the family was indexed, whose
+// files no repository entry of its own covers. The folder may also sit inside
+// another tracked repository (for example repo/.worktrees/feature); the
+// checkout still belongs to its own family, so sessionScope asks this lookup
+// before the folder-containment lookup.
 //
 // Such a checkout is not a repository of its own: it is served from its
 // family's primary base graph, which is exactly what its routed view composes
@@ -92,6 +95,19 @@ func (s *Server) CheckoutServesCWD(ctx context.Context, cwd string) bool {
 func (s *Server) CheckoutServesCWDChecked(ctx context.Context, cwd string) (bool, error) {
 	_, _, _, ok, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
 	return ok, err
+}
+
+// automaticCheckoutRegistered reports whether the catalog registers cwd as an
+// automatic checkout. Callers ask only after the checkout failed to resolve:
+// it is not ready, or its family's primary is not registered yet. The folder
+// belongs to that family, so the enclosing repository must not answer for it
+// in the meantime.
+func (s *Server) automaticCheckoutRegistered(ctx context.Context, cwd string) bool {
+	if s == nil || s.multiIndexer == nil || s.materializer == nil || s.materializer.Catalog == nil {
+		return false
+	}
+	checkout, found, err := s.checkoutForRequestPath(ctx, cwd)
+	return err == nil && found && checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic
 }
 
 // CheckoutAdmissionFailure preserves the dispatcher's existing error

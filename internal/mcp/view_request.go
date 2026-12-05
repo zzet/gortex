@@ -1241,6 +1241,18 @@ func (s *Server) viewForSessionCWD(ctx context.Context) (*requestView, error) {
 	if !found {
 		return nil, nil
 	}
+	if checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && s.cwdNestedInEnclosingRepo(cwd) {
+		// The session stays unresolved until this checkout resolves to its
+		// family, so a query would read nothing. The caller retries instead.
+		_, _, _, resolved, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
+		if err != nil {
+			return s.viewForCWDLookupError(cwd, err)
+		}
+		if !resolved {
+			return nil, graphview.NewViewError(graphview.CodeViewBuilding,
+				fmt.Sprintf("checkout %q is not ready yet; retry after discovery finishes", checkout.CheckoutID))
+		}
+	}
 	if !graphview.ServesAutomaticView(checkout) {
 		return nil, nil
 	}

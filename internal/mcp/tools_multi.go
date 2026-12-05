@@ -591,7 +591,7 @@ func (s *Server) trackedDiffRepoScope(ctx context.Context, repo string) (repoRoo
 		return root, s.diffJoinPrefix(root)
 	}
 	if cwd := SessionCWDFromContext(ctx); cwd != "" && s.multiIndexer != nil {
-		if _, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd); ok && prefix != "" {
+		if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
 			if root, ok := s.multiIndexer.RepoRoot(prefix); ok && root != "" {
 				return root, prefix
 			}

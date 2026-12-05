@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -1762,6 +1763,19 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 	if s.multiIndexer != nil && strings.TrimSpace(cwd) != "" {
 		_, _, _, inside := s.multiIndexer.ScopeForCWD(cwd)
 		_, _, contains := s.multiIndexer.ContainedReposScope(cwd)
+		if inside && s.cwdNestedInEnclosingRepo(cwd) {
+			// sessionScope leaves a nested folder unresolved on this error, so
+			// the instructions must not describe the enclosing repository.
+			var unowned unownedNestedPathError
+			serves, err := lookup(ctx, cwd)
+			if err != nil && !errors.As(err, &unowned) {
+				return CheckoutAdmissionInstructions(cwd, err, base)
+			}
+			if err == nil && !serves && s.automaticCheckoutRegistered(ctx, cwd) {
+				return ServerInstructionsPendingAutomaticCheckout(cwd,
+					agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())...)
+			}
+		}
 		if !inside && !contains {
 			// A configured repository the registry does not hold yet is not
 			// untracked: telling it to track itself and reconnect is the
@@ -1918,7 +1932,7 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 	}
 	var set map[string]bool
 	if strings.TrimSpace(cwd) != "" {
-		if ws, _, _, ok := s.multiIndexer.ScopeForCWD(cwd); ok {
+		if ws, _, ok := s.boundScopeForCWD(cwd); ok {
 			set = s.multiIndexer.ReposInWorkspace(ws)
 		}
 	}
@@ -1934,6 +1948,26 @@ func (s *Server) trackedRepoNames(cwd string) []string {
 	return names
 }
 
+// boundScopeForCWD returns the workspace and project the session for cwd
+// binds, so instructions and per-workspace records match the session's scope. A worktree
+// nested inside another tracked repository takes its family's scope, as
+// sessionScope does.
+func (s *Server) boundScopeForCWD(cwd string) (workspaceID, projectID string, ok bool) {
+	if s.cwdNestedInEnclosingRepo(cwd) {
+		ctx := context.Background()
+		ws, proj, _, resolved, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
+		if resolved {
+			return ws, proj, true
+		}
+		var unowned unownedNestedPathError
+		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutRegistered(ctx, cwd)) {
+			return "", "", false
+		}
+	}
+	ws, proj, _, ok := s.multiIndexer.ScopeForCWD(cwd)
+	return ws, proj, ok
+}
+
 // activeProjectName resolves the project slug for a cwd in multi-repo mode: the
 // cwd's own project when it resolves, else the server's configured active
 // project. Empty in single-repo mode.
@@ -1942,7 +1976,7 @@ func (s *Server) activeProjectName(cwd string) string {
 		return ""
 	}
 	if strings.TrimSpace(cwd) != "" {
-		if _, proj, _, ok := s.multiIndexer.ScopeForCWD(cwd); ok {
+		if _, proj, ok := s.boundScopeForCWD(cwd); ok {
 			// A resolved cwd owns the answer either way: a multi-repo
 			// workspace-root binding resolves with an empty project, and
 			// falling through to the server-wide default would advertise
@@ -2378,7 +2412,7 @@ func (s *Server) workspaceIDForCWD(cwd string) string {
 	if s == nil || s.multiIndexer == nil || cwd == "" {
 		return ""
 	}
-	if ws, _, _, ok := s.multiIndexer.ScopeForCWD(cwd); ok {
+	if ws, _, ok := s.boundScopeForCWD(cwd); ok {
 		return ws
 	}
 	return ""
@@ -2522,6 +2556,28 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 	}
 
 	ss.scopeBound = true
+	// A worktree folder can sit inside another tracked repository's root, such as
+	// a .worktrees folder under a separately tracked checkout. Its family decides
+	// its scope, so the catalog answers before the enclosing repository does.
+	ws, proj, prefix, resolved, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
+	if resolved {
+		ss.scopeWorkspaceID = ws
+		ss.scopeProjectID = proj
+		ss.scopeRepoPrefix = prefix
+		return ss.scopeWorkspaceID, ss.scopeProjectID, true
+	}
+	if s.cwdNestedInEnclosingRepo(cwd) {
+		// Only a definite answer, a nested folder no known family owns, falls
+		// through like any other unregistered folder. A failed lookup or a
+		// registered checkout that cannot resolve yet must not widen to the
+		// enclosing repository's scope, and the next call resolves again.
+		var unowned unownedNestedPathError
+		if (err != nil && !errors.As(err, &unowned)) || (err == nil && s.automaticCheckoutRegistered(ctx, cwd)) {
+			ss.scopeResolved = false
+			ss.scopeWorkspaceID = unresolvedWorkspacePrefix + cwd
+			return ss.scopeWorkspaceID, ss.scopeProjectID, true
+		}
+	}
 	ws, proj, repoPrefix, ok := s.multiIndexer.ScopeForCWD(cwd)
 	if ok {
 		ss.scopeWorkspaceID = ws
@@ -2546,19 +2602,6 @@ func (s *Server) sessionScope(ctx context.Context) (workspaceID, projectID strin
 			ss.scopeWorkspaceID = workspaces[0]
 			ss.scopeRepoPrefix = repos[0]
 		}
-		return ss.scopeWorkspaceID, ss.scopeProjectID, true
-	}
-
-	// cwd lies inside no tracked repo and contains none — but the view
-	// catalog may still know it as an automatic checkout of a tracked
-	// family. That is a directory the repository registry never covers, so
-	// without this arm a session sitting in a worktree binds the unresolved
-	// form below and every scope-narrowed read comes back empty, including
-	// the reads its own routed view was built to serve.
-	if ws, proj, prefix, resolved := s.scopeForAutomaticCheckout(ctx, cwd); resolved {
-		ss.scopeWorkspaceID = ws
-		ss.scopeProjectID = proj
-		ss.scopeRepoPrefix = prefix
 		return ss.scopeWorkspaceID, ss.scopeProjectID, true
 	}
 
@@ -2681,6 +2724,35 @@ func (s *Server) InvalidateSessionScopes() {
 	}
 	s.outlineResponses.clear()
 	s.retireDeadPendingSourceIncarnations()
+}
+
+// cwdNestedInEnclosingRepo reports whether cwd lies inside a tracked
+// repository that may not own it: a nested .git can lie between that
+// repository's root and cwd. Only such a folder can be a nested checkout the
+// containment lookup would misattribute. A folder outside every tracked
+// repository, or one its enclosing repository owns, keeps the containment
+// lookups when the catalog read fails.
+func (s *Server) cwdNestedInEnclosingRepo(cwd string) bool {
+	_, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd)
+	if !ok || prefix == "" {
+		return false
+	}
+	root, known := s.multiIndexer.RepoRoot(prefix)
+	return !known || checkoutControlRootOwnsPath(root, cwd) != nil
+}
+
+// cwdRepoPrefix prefers the session's bound repository over the enclosing
+// tracked root, so a worktree nested inside another repository resolves paths
+// against its own family.
+func (s *Server) cwdRepoPrefix(ctx context.Context, cwd string) string {
+	if s.sessionFor(ctx) != nil {
+		// A session's own binding decides, including no repository at all
+		// while its scope is unresolved.
+		prefix, _ := s.sessionLocality(ctx)
+		return prefix
+	}
+	_, _, prefix, _ := s.multiIndexer.ScopeForCWD(cwd)
+	return prefix
 }
 
 // sessionLocality returns the session's home repo prefix and project
