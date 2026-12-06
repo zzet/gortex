@@ -183,35 +183,41 @@ func BenchmarkWriterCacheCounters(b *testing.B) {
 	require.Zero(b, s.writerCache.skipped.Load())
 }
 
-func TestWriterCacheSampleCadenceStillObservesSkipAndReset(t *testing.T) {
+// The release hook samples every write on its own: a split around one write
+// carries that write's page reads, and a release while a holder still has the
+// writer connection is counted as skipped without queueing on the pool.
+func TestWriterCacheReleaseSamplesEachWriteAndSkipsBusyWriter(t *testing.T) {
 	s, _ := openWALReclaimStore(t)
 	defer func() { _ = s.Close() }()
 	s.stopCheckpointLoop()
 	s.stopMaintenanceLane()
 	seedWALChurnTable(t, s)
-	ctx := t.Context()
-	runtimeSampler := s.writeMu.onRelease.Load()
-	s.writeMu.onRelease.Store(runtimeSampler)
-	defer s.writeMu.onRelease.Store(runtimeSampler)
-	// Force all 16 cadence positions once. Under an idle writer, one sample
-	// must be performed and all 16 releases have been observed. Explicit
-	// sampling is intentionally unaffected by the cadence counter.
-	before := s.writerCache.releases.Load()
-	for range writerCacheSampleEvery {
+
+	// The runtime hook's short acquisition deadline may expire under a slow
+	// race run; such a step is counted as skipped and proves nothing either
+	// way. Every step that was sampled must carry its own write's reads.
+	sampled := 0
+	for i := range 8 {
+		before := s.ReaderWaitMark()
 		s.writeMu.Lock()
+		_, err := s.writerDB.Exec(`UPDATE wal_churn SET payload = randomblob(1024) WHERE id = ?`, 1+i*400)
 		s.writeMu.Unlock()
+		require.NoError(t, err)
+		d := s.ReaderWaitMark().Split(before)
+		if d.WriterCacheSkipped != 0 {
+			continue
+		}
+		sampled++
+		require.Positive(t, d.WriterCacheHits+d.WriterCacheMisses, "write %d: its page reads were not attributed to its own split", i)
 	}
-	require.Equal(t, int64(writerCacheSampleEvery), int64(s.writerCache.releases.Load()-before))
-	s.writerCache.releases.Store(0)
-	conn, err := s.writerDB.Conn(ctx)
+	require.Positive(t, sampled, "no write was sampled")
+
+	conn, err := s.writerDB.Conn(t.Context())
 	require.NoError(t, err)
-	beforeSkip := s.ReaderWaitMark().WriterCacheSkipped
-	for range writerCacheSampleEvery - 1 {
-		s.writeMu.Lock()
-		s.writeMu.Unlock()
-	}
-	s.writeMu.Lock()
-	s.writeMu.Unlock()
-	require.Equal(t, beforeSkip+writerCacheSampleEvery, s.ReaderWaitMark().WriterCacheSkipped)
-	require.NoError(t, conn.Close())
+	defer func() { _ = conn.Close() }()
+	waitsBefore := s.writerDB.Stats().WaitCount
+	before := s.ReaderWaitMark()
+	s.collectWriterCacheCounters()
+	require.Equal(t, int64(1), s.ReaderWaitMark().Split(before).WriterCacheSkipped)
+	require.Equal(t, waitsBefore, s.writerDB.Stats().WaitCount, "a busy writer connection must be skipped without waiting on the pool")
 }
