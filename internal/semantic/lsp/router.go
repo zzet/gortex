@@ -145,6 +145,7 @@ type Router struct {
 	closeWorkers sync.WaitGroup
 	reapers      sync.WaitGroup
 	closeOnce    sync.Once
+	closeStarted chan struct{} // lazily allocated by retirement waiters under mu
 	closeDone    chan struct{}
 	closeErr     error
 	closeErrors  map[*Provider]error
@@ -676,6 +677,21 @@ func (r *Router) forSpecWorkspace(spec *ServerSpec, workspace string, pin bool) 
 			validated = true
 			continue
 		}
+		if retired := r.idleCloseDoneLocked(key); retired != nil {
+			if r.closeStarted == nil {
+				r.closeStarted = make(chan struct{})
+			}
+			closing := r.closeStarted
+			r.mu.Unlock()
+			select {
+			case <-retired:
+				// The root may have changed while the old child closed.
+				validated = false
+				continue
+			case <-closing:
+				return nil, errRouterClosed
+			}
+		}
 		if pending, ok := r.inflight[key]; ok {
 			// Another caller is starting this server. Wait for its outcome
 			// and look again: its provider is normally published by then.
@@ -994,10 +1010,14 @@ func (r *Router) Reap() []string {
 	for _, v := range victims {
 		v.provider.BeginClose()
 	}
+	// Join each detached owner independently so its key can be reused as
+	// soon as that provider closes, even if another child is still draining.
+	var closing sync.WaitGroup
 	for _, v := range victims {
 		names = append(names, formatProviderKey(v.spec, v.workspace))
-		r.finishClose(v)
+		closing.Go(func() { r.finishClose(v) })
 	}
+	closing.Wait()
 	if len(names) > 0 {
 		r.logger.Info("LSP router reaped idle providers", zap.Strings("names", names))
 	}
