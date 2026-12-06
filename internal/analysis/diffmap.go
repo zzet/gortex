@@ -580,7 +580,10 @@ func MapGitDiffWithLines(g graph.Reader, repoRoot, repoPrefix, scope, baseRef st
 	hunks, files := ReportHunksAndChanges(parsed)
 	spans := MatchSpansFromParsed(parsed)
 	lines := NewSideLinesFromParsed(parsed)
-	res, _, _ := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
+	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
+	if err != nil {
+		return nil, nil, err
+	}
 	return res, lines, nil
 }
 
