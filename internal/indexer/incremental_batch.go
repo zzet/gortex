@@ -489,6 +489,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 				readRepairBlobSHA: probe.readRepairBlobSHA,
 			})
 			plan.InertFiles++
+			if markerBatch != nil && markerBatch.pointChanges != nil {
+				markerBatch.pointChanges[idx.relKey(filePath)] = pointDeltaInert
+			}
 			continue
 		}
 
@@ -664,8 +667,12 @@ func (idx *Indexer) reindexIncrementalChunk(
 		fallbackTiming.complete(nil, zap.Int("failed_files", len(failed)-failedBeforeFallback))
 	}
 	for _, stage := range stages {
-		if _, fresh := freshSet[stage.absPath]; fresh && !stage.metadataOnly {
-			reparsed = append(reparsed, stage.absPath)
+		if _, fresh := freshSet[stage.absPath]; fresh {
+			if !stage.metadataOnly {
+				reparsed = append(reparsed, stage.absPath)
+			} else if markerBatch != nil && markerBatch.pointChanges != nil {
+				markerBatch.pointChanges[stage.relPath] = pointDeltaMetadata
+			}
 		}
 	}
 	return consumed, plan, reparsed, failed, versionChanged
