@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -83,8 +84,20 @@ func TestCheckoutCommitClosurePreservesOperatorBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.ClosureCap != 200 || report.ClosureCapSource != ClosureCapFromOperator || !report.ClosureTruncated {
-		t.Fatalf("checkout exceeded or misreported the explicit operator bound: %+v", report)
+	if report.ClosureCap != 200 || report.ClosureCapSource != ClosureCapFromOperator {
+		t.Fatalf("checkout dependent cap = (%d, %q), want (200, %q): %+v",
+			report.ClosureCap, report.ClosureCapSource, ClosureCapFromOperator, report)
+	}
+	if report.ClosureDeclaredCap != 200 || report.ClosureDeclaredCapSource != declaredCapSourceOperatorInherited {
+		t.Fatalf("checkout declared cap = (%d, %q), want (200, %q): %+v",
+			report.ClosureDeclaredCap, report.ClosureDeclaredCapSource, declaredCapSourceOperatorInherited, report)
+	}
+	if !report.ClosureTruncated || !report.ClosureDeclaredTruncated || report.ClosureDependentsTruncated {
+		t.Fatalf("checkout truncation flags = (truncated=%v dep=%v decl=%v), want (true, false, true): %+v",
+			report.ClosureTruncated, report.ClosureDependentsTruncated, report.ClosureDeclaredTruncated, report)
+	}
+	if len(report.ClosureDependentPaths) != 0 {
+		t.Fatalf("checkout dependents = %d, want 0", len(report.ClosureDependentPaths))
 	}
 	states, err := f.builder.Store.AtGeneration(id).ProducerStates()
 	if err != nil {
@@ -97,6 +110,9 @@ func TestCheckoutCommitClosurePreservesOperatorBound(t *testing.T) {
 				found = true
 				if state.State != store_sqlite.ProducerStateIncomplete {
 					t.Fatalf("%s = %s, want incomplete", capability, state.State)
+				}
+				if !strings.Contains(state.Reason, "declared context") || !strings.Contains(state.Reason, "index.affected_by_reresolve_max") {
+					t.Fatalf("%s reason %q does not name the operator-inherited declared cut", capability, state.Reason)
 				}
 			}
 		}

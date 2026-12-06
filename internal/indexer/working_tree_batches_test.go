@@ -265,8 +265,21 @@ func TestLargeImportRefusesARepeatedBatch(t *testing.T) {
 				"go.mod":       "module example.org/fixture\n\ngo 1.22\n",
 				"package.json": "{}\n",
 			}
-			if tc.batches == 1 {
-				tree["package-lock.json"] = "{}\n"
+			batchSize := 1
+			total := importInteractivePaths + 1
+			if tc.reason == dirtyChainFallbackSymlinkOrSubmoduleChanged {
+				if tc.batches == 1 {
+					tree["package-lock.json"] = "{}\n"
+				}
+			} else {
+				batchSize = 2
+				total = 34 // > importInteractivePaths (32), divisible by batchSize (2)
+				oldBatch := importBatchFiles
+				importBatchFiles = batchSize
+				t.Cleanup(func() { importBatchFiles = oldBatch })
+				tree["helper1.go"] = "package fixture\n\nfunc Helper1() int { return 1 }\n"
+				tree["helper2.go"] = "package fixture\n\nfunc Helper2() int { return 2 }\n"
+				tree["helper3.go"] = "package fixture\n\nfunc Helper3() int { return 3 }\n"
 			}
 			f := newCoordinatorFixtureWithTree(t, tree)
 			cfg := CheckoutCoordinatorConfig{}
@@ -285,17 +298,27 @@ func TestLargeImportRefusesARepeatedBatch(t *testing.T) {
 				if err := os.Symlink("package.json", link); err != nil {
 					t.Fatal(err)
 				}
+				for i := 0; i < importInteractivePaths-1; i++ {
+					builderWriteFile(t, f.worktree, fmt.Sprintf("value%d.go", i), fmt.Sprintf("package fixture\nfunc Value%d() int { return 1 }\n", i))
+				}
 			} else {
-				builderWriteFile(t, f.worktree, "tsconfig.json", "{}\n")
-			}
-			for i := 0; i < importInteractivePaths-1; i++ {
-				builderWriteFile(t, f.worktree, fmt.Sprintf("value%d.go", i), fmt.Sprintf("package fixture\nfunc Value%d() int { return 1 }\n", i))
+				builderWriteFile(t, f.worktree, "a_caller.go", "package fixture\n\nfunc ACaller() int { return Helper1() + Helper2() + Helper3() }\n")
+				valueFiles := total - 2 // go.mod + a_caller.go
+				if tc.batches == 2 {
+					builderWriteFile(t, f.worktree, "package.json", "{\"name\":\"fixture\"}\n")
+					builderWriteFile(t, f.worktree, "tsconfig.json", "{}\n")
+					valueFiles = total - 4 // go.mod + package.json + tsconfig.json + a_caller.go
+				}
+				for i := 0; i < valueFiles; i++ {
+					builderWriteFile(t, f.worktree, fmt.Sprintf("value%d.go", i), fmt.Sprintf("package fixture\nfunc Value%d() int { return 1 }\n", i))
+				}
 			}
 
 			for i := 0; i < tc.batches; i++ {
 				out := coordinatorReconcile(t, c)
-				if !out.DirtyBuilt || out.DirtyBatchRemaining != importInteractivePaths-i {
-					t.Fatalf("batch %d left %d paths, want %d", i+1, out.DirtyBatchRemaining, importInteractivePaths-i)
+				wantRemaining := total - (i+1)*batchSize
+				if !out.DirtyBuilt || out.DirtyBatchRemaining != wantRemaining {
+					t.Fatalf("batch %d left %d paths, want %d", i+1, out.DirtyBatchRemaining, wantRemaining)
 				}
 			}
 			route := f.route()
@@ -312,8 +335,9 @@ func TestLargeImportRefusesARepeatedBatch(t *testing.T) {
 			if tc.batches > 1 {
 				builderWriteFile(t, f.worktree, "value0.go", "package fixture\nfunc Value0() int { return 3 }\n")
 				retry := coordinatorReconcile(t, c)
-				if !retry.DirtyBuilt || retry.DirtyBatchRemaining != importInteractivePaths {
-					t.Fatalf("changed source did not allow a new import: %+v", retry)
+				wantRetryRemaining := total - batchSize
+				if !retry.DirtyBuilt || retry.DirtyBatchRemaining != wantRetryRemaining {
+					t.Fatalf("changed source did not allow a new import: %+v (want remaining %d)", retry, wantRetryRemaining)
 				}
 			}
 
@@ -326,7 +350,7 @@ func TestLargeImportRefusesARepeatedBatch(t *testing.T) {
 				c = chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
 			}
 			var last CheckoutCycle
-			for remaining := importInteractivePaths; remaining >= 0; remaining-- {
+			for remaining := total - batchSize; remaining >= 0; remaining -= batchSize {
 				last = coordinatorReconcile(t, c)
 				if !last.DirtyBuilt || last.DirtyBatchRemaining != remaining {
 					t.Fatalf("repaired checkout: built %v with %d paths pending, want %d", last.DirtyBuilt, last.DirtyBatchRemaining, remaining)
