@@ -509,3 +509,16 @@ func TestAutomaticCheckoutScope_NestedWorktreeWaitsForItsPrimary(t *testing.T) {
 	ws, _, _ = v.srv.sessionScope(ctx)
 	assert.Equal(t, "main-ws", ws)
 }
+
+func TestCheckoutAdmissionFailureUnsafeCWD(t *testing.T) {
+	err := &UnsafeCWDAdmissionError{
+		Path:   "/home/test",
+		Reason: "path is the user's home directory",
+	}
+
+	code, retryable := CheckoutAdmissionFailure(err)
+
+	require.Equal(t, "cwd_too_broad", code)
+	require.False(t, retryable)
+	require.ErrorContains(t, err, "too broad")
+}

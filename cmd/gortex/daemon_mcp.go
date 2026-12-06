@@ -479,6 +479,10 @@ func checkoutAdmissionError(cwd string, inbound []byte, err error) []byte {
 			data["path"] = pending.Root
 		}
 	}
+	var unsafeCWD *gortexmcp.UnsafeCWDAdmissionError
+	if errors.As(err, &unsafeCWD) {
+		data["reason"] = unsafeCWD.Reason
+	}
 	out, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      req.ID,
@@ -580,6 +584,12 @@ func (d *mcpDispatcher) cwdReachableChecked(ctx context.Context, cwd string) (bo
 					reachable, err := probe(ctx, cwd)
 					if err != nil || reachable {
 						return err == nil && reachable, err
+					}
+				}
+				if reason := indexer.UnsafeIndexRootReason(cwd); reason != "" {
+					return false, &gortexmcp.UnsafeCWDAdmissionError{
+						Path:   cwd,
+						Reason: reason,
 					}
 				}
 				if instructions, known := gortexmcp.PendingAutomaticCheckoutInstructions(cwd, d.familyRoots()...); known {
