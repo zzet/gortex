@@ -503,3 +503,35 @@ func TestAdjacencyRetentionInvalidatedByRazorMarkerRemoval(t *testing.T) {
 		t.Fatalf("projection calls = %d, want 2: marker removal must invalidate the retained adjacency", store.projectionCalls)
 	}
 }
+
+func TestReachabilityGraphProjectionDoesNotCacheMismatchedRecordingPath(t *testing.T) {
+	g, _, _, _, pending := newReachabilityProjectionFixture(t)
+	r := New(g)
+	indexes := newPendingFrontierPassIndexes(r)
+	defer indexes.close()
+	const caller = "repo/caller.go"
+	malformed := &graph.Edge{From: caller + "::Caller", To: "dep/one.go", Kind: graph.EdgeImports, FilePath: "repo/different.go", Line: 2}
+	g.AddEdge(malformed)
+	warm := func() {
+		t.Helper()
+		if err := r.warmLookupCacheWithSources(t.Context(), pending, indexes.prepare(pending)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	warm()
+	if _, ok := r.reachableDirsByFile[caller]["dep"]; !ok {
+		t.Fatal("mismatched import must still be visible on its source's page")
+	}
+	next := *malformed
+	next.To = "dep2/two.go"
+	changes := []graph.EdgeReindex{{Edge: &next, OldTo: malformed.To}}
+	g.ReindexEdges(changes)
+	r.noteImportEdgeReindexes(changes)
+	warm()
+	if _, ok := r.reachableDirsByFile[caller]["dep2"]; !ok {
+		t.Fatal("second page did not observe the retargeted import")
+	}
+	if _, stale := r.reachableDirsByFile[caller]["dep"]; stale {
+		t.Fatal("second page retained the old import directory")
+	}
+}
