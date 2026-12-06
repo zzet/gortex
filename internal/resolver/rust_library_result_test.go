@@ -45,6 +45,9 @@ fn exercise() {
 		{"nonstandard Result", manifest, lib, "type Result<T, E> = Vendor<T, E>;\n" + source, test, false},
 		{"different Result payload", manifest, lib, strings.Replace(source, "Result<Self,", "Result<Other,", 1), test, false},
 		{"trait by value", manifest, lib, strings.ReplaceAll(source, "fn prune(&self)", "fn prune(self)"), test, false},
+		{"test-local trait by value", manifest, lib, source, test + "\ntrait Consume { fn prune(self); } impl Consume for Service { fn prune(self) {} }", false},
+		{"test-local default by value", manifest, lib, source, test + "\ntrait Consume { fn prune(self) where Self: Sized {} } impl Consume for Service {}", false},
+		{"test-local trait by reference", manifest, lib, source, test + "\ntrait Consume { fn prune(&self); } impl Consume for Service { fn prune(&self) {} }", true},
 		{"block import shadows owner", manifest, lib, source, strings.Replace(test, "let service =", "use external::Service;\n        let service =", 1), false},
 		{"mutable local", manifest, lib, source, strings.Replace(test, "let service =", "let mut service =", 1), false},
 	}
@@ -87,5 +90,67 @@ fn exercise() {
 				require.Contains(t, callTargetsFromRust(g, testFile+"::exercise"), "unresolved::rust_library_result/Service/from_transport/prune")
 			}
 		})
+	}
+}
+
+func TestRustLibraryResultReceiverPreservesExistingTypeEvidence(t *testing.T) {
+	const caller = "demo/tests/exercise.rs::exercise"
+	const owner = "demo/src/lib.rs::Service.prune"
+	for _, tc := range []struct{ name, lib, binding string }{
+		{"typed imported binding", `pub struct Service;
+impl Service {
+    pub fn from_transport() -> Result<Self, ()> { Ok(Self) }
+    pub fn prune(&self) {}
+}`, "let service: Service = Service::from_transport().unwrap();"},
+		{"typed mutable imported binding", `pub struct Service;
+impl Service {
+    pub fn from_transport() -> Result<Self, ()> { Ok(Self) }
+    pub fn prune(&self) {}
+}`, "let mut service: Service = Service::from_transport().unwrap();"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{
+				"demo/src/lib.rs": tc.lib, "demo/tests/exercise.rs": "use demo::Service; fn exercise() { " + tc.binding + " service.prune(); }",
+			})
+			New(g).ResolveAll()
+			ResolveRustScopeCalls(g)
+			require.Contains(t, callTargetsFromRust(g, caller), owner)
+			for _, e := range g.GetOutEdges(caller) {
+				require.NotEqual(t, "rust_library_result", e.Meta["via"])
+			}
+		})
+	}
+}
+
+func TestRustLibraryResultReceiverPreservesLocalFallibleInference(t *testing.T) {
+	const file = "demo/tests/it.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		file: `mod other { pub struct Store; }
+use other::Store as OtherStore;
+struct Store;
+impl Store {
+    fn open() -> Result<Self, ()> { Ok(Self) }
+    fn prune(&self) {}
+}
+fn exercise() { let mut store = Store::open().unwrap(); store.prune(); }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	require.Contains(t, callTargetsFromRust(g, file+"::exercise"), file+"::Store.prune")
+	for _, e := range g.GetOutEdges(file + "::exercise") {
+		require.NotEqual(t, "rust_library_result", e.Meta["via"])
+	}
+}
+
+func TestRustLibraryResultReceiverIgnoresTestsBelowSrc(t *testing.T) {
+	const file = "demo/src/tests/helpers.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		file: `use demo::Service;
+fn exercise() { let service = Service::open().unwrap(); service.prune(); }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for _, e := range g.GetOutEdges(file + "::exercise") {
+		require.NotEqual(t, "rust_library_result", e.Meta["via"])
 	}
 }

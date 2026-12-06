@@ -10,76 +10,107 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
-// scopeForAutomaticCheckout resolves a working directory that lies inside no
-// tracked repository but inside a registered automatic checkout — a worktree
-// added after the family was indexed, whose files no repository entry covers.
-//
-// Such a checkout is not a repository of its own: it is served from its
-// family's primary base graph, which is exactly what its routed view composes
-// over. In scope terms it therefore occupies the primary's repository, and the
-// binding it gets here is the binding that repository's own root produces —
-// same workspace slug, same project, same home repo. The ceiling gains no
-// revision dimension: a checkout narrows what a request READS, never what it
-// is permitted to reach.
-//
-// The catalog lookup is the one view selection itself uses
-// (graphview.CheckoutForPath over the same families), so a session cannot bind
-// its scope to one checkout and read through another.
-//
-// ok is false when no view catalog is wired, when the path lies in no
-// registered checkout, when the checkout is not one the shared lane answers
-// for, or when its family's primary is not a tracked repository. Every one of
-// those leaves the caller on the fail-closed path it took before.
-func (s *Server) scopeForAutomaticCheckout(ctx context.Context, cwd string) (workspaceID, projectID, repoPrefix string, ok bool) {
-	workspaceID, projectID, repoPrefix, ok, _ = s.scopeForAutomaticCheckoutChecked(ctx, cwd)
-	return workspaceID, projectID, repoPrefix, ok
+type cwdScope struct {
+	workspaceID string
+	projectID   string
+	repoPrefix  string
+	resolved    bool
 }
 
-func (s *Server) scopeForAutomaticCheckoutChecked(ctx context.Context, cwd string) (workspaceID, projectID, repoPrefix string, ok bool, err error) {
+type automaticCheckoutScope struct {
+	cwdScope
+	registered bool
+}
+
+type UnsafeCWDAdmissionError struct {
+	Path   string
+	Reason string
+}
+
+func (e *UnsafeCWDAdmissionError) Error() string {
+	return fmt.Sprintf("session cwd %s is too broad: %s", e.Path, e.Reason)
+}
+
+// blocksEnclosingScope keeps a registered checkout separate from its enclosing
+// repository. A catalog error cannot prove a descendant belongs to the tracked
+// root, since the descendant could be a checkout whose marker is gone. An exact
+// root or a folder containing a tracked root has independent scope evidence.
+func (s *Server) blocksEnclosingScope(cwd string, tracked cwdScope, checkout automaticCheckoutScope, err error) bool {
+	if tracked.repoPrefix == "" {
+		return false
+	}
+	if checkout.registered {
+		return true
+	}
+	var unowned unownedNestedPathError
+	if err == nil || errors.As(err, &unowned) {
+		return false
+	}
+	root, found := s.multiIndexer.RepoRoot(tracked.repoPrefix)
+	return !found || !pathkey.CanonicalHasPathPrefix(root, cwd)
+}
+
+func (s *Server) isTrackedRepoRoot(cwd, prefix string) bool {
+	if cwd == "" || prefix == "" || s.multiIndexer == nil {
+		return false
+	}
+	root, found := s.multiIndexer.RepoRoot(prefix)
+	return found && (pathkey.EqualPaths(cwd, root) ||
+		pathkey.EqualPaths(pathkey.CanonicalExistingRoot(cwd), pathkey.CanonicalExistingRoot(root)))
+}
+
+// scopeForAutomaticCheckoutChecked resolves an automatic checkout to the
+// workspace, project, and repo of its family primary. A registration that
+// cannot yet serve a scope still owns the directory, even when it is nested
+// under another tracked repository.
+func (s *Server) scopeForAutomaticCheckoutChecked(ctx context.Context, cwd string) (automaticCheckoutScope, error) {
 	return s.scopeForAutomaticCheckoutWithPrefix(ctx, cwd, s.repoPrefixForCheckoutChecked)
 }
 
-func (s *Server) scopeForAutomaticCheckoutWithPrefix(ctx context.Context, cwd string, lookup func(context.Context, store_sqlite.Checkout) (string, error)) (workspaceID, projectID, repoPrefix string, ok bool, err error) {
-	if s == nil || s.multiIndexer == nil || s.materializer == nil || s.materializer.Catalog == nil {
-		return "", "", "", false, nil
+func (s *Server) scopeForAutomaticCheckoutWithPrefix(ctx context.Context, cwd string, lookup func(context.Context, store_sqlite.Checkout) (string, error)) (automaticCheckoutScope, error) {
+	if s == nil || s.multiIndexer == nil {
+		return automaticCheckoutScope{}, nil
+	}
+	if s.materializer == nil || s.materializer.Catalog == nil {
+		// A backend without a checkout catalog gets its scope from the tracked
+		// repository registry. Read failures on configured catalogs surface below.
+		return automaticCheckoutScope{}, nil
 	}
 	checkout, found, err := s.checkoutForRequestPath(ctx, cwd)
 	if err != nil {
-		// A catalog that cannot be read leaves the cwd unresolved, which is
-		// the fail-closed answer — never a wider one.
 		if s.logger != nil {
 			s.logger.Debug("session scope: could not bind the cwd to a checkout", zap.Error(err))
 		}
-		return "", "", "", false, err
+		return automaticCheckoutScope{}, err
 	}
-	if !found || !graphview.ServesAutomaticView(checkout) {
-		return "", "", "", false, nil
+	if !found {
+		return automaticCheckoutScope{}, nil
+	}
+	return s.scopeForRegisteredCheckout(ctx, checkout, lookup)
+}
+
+// scopeForRegisteredCheckout uses the same checkout record for readiness and
+// ownership. Resolving the family prefix may still need a separate lookup.
+func (s *Server) scopeForRegisteredCheckout(ctx context.Context, checkout store_sqlite.Checkout, lookup func(context.Context, store_sqlite.Checkout) (string, error)) (automaticCheckoutScope, error) {
+	scope := automaticCheckoutScope{registered: checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic}
+	if !graphview.ServesAutomaticView(checkout) {
+		return scope, nil
 	}
 	prefix, err := lookup(ctx, checkout)
-	if err != nil {
-		return "", "", "", false, err
+	if err != nil || prefix == "" {
+		return scope, err
 	}
-	if prefix == "" {
-		return "", "", "", false, nil
+	if root, known := s.multiIndexer.RepoRoot(prefix); known {
+		scope.cwdScope = s.trackedScopeForCWD(root)
 	}
-	root, known := s.multiIndexer.RepoRoot(prefix)
-	if !known {
-		return "", "", "", false, nil
-	}
-	workspaceID, projectID, repoPrefix, ok = s.multiIndexer.ScopeForCWD(root)
-	return workspaceID, projectID, repoPrefix, ok, nil
+	return scope, nil
 }
 
 // CheckoutServesCWD reports whether a working directory binds to a registered
-// checkout this server can scope a session to.
-//
-// It is the admission question the daemon's dispatcher asks before handing a
-// frame over, and it answers from scopeForAutomaticCheckout so the gate and
-// the scope behind it cannot disagree: a cwd admitted here is one sessionScope
-// binds to the family's primary, and a cwd refused here is one it would have
-// left unresolved.
+// automatic checkout and can be admitted to its family's scope.
 func (s *Server) CheckoutServesCWD(ctx context.Context, cwd string) bool {
 	ok, _ := s.CheckoutServesCWDChecked(ctx, cwd)
 	return ok
@@ -88,15 +119,18 @@ func (s *Server) CheckoutServesCWD(ctx context.Context, cwd string) bool {
 // CheckoutServesCWDChecked distinguishes an unknown checkout from transient
 // catalog/discovery contention. Both remain unadmitted, but a daemon must tell
 // the caller to retry the latter rather than incorrectly suggest tracking it.
-// No pending observation is treated as a scoped or ready checkout.
 func (s *Server) CheckoutServesCWDChecked(ctx context.Context, cwd string) (bool, error) {
-	_, _, _, ok, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
-	return ok, err
+	scope, err := s.scopeForAutomaticCheckoutChecked(ctx, cwd)
+	return scope.resolved, err
 }
 
 // CheckoutAdmissionFailure preserves the dispatcher's existing error
 // classification for both initialize guidance and graph-call refusals.
 func CheckoutAdmissionFailure(err error) (code string, retryable bool) {
+	var unsafeCWD *UnsafeCWDAdmissionError
+	if errors.As(err, &unsafeCWD) {
+		return "cwd_too_broad", false
+	}
 	var committed interface{ Committed() bool }
 	if errors.As(err, &committed) && committed.Committed() {
 		return "checkout_inaccessible", false
@@ -123,6 +157,11 @@ func CheckoutAdmissionInstructions(cwd string, err error, base string) string {
 	code, retryable := CheckoutAdmissionFailure(err)
 	if retryable {
 		return ServerInstructionsCheckoutLoading(cwd, code) + "\n\n" + base
+	}
+	var unsafeCWD *UnsafeCWDAdmissionError
+	if errors.As(err, &unsafeCWD) {
+		return fmt.Sprintf("Gortex cannot serve %s (%s, retryable=false): %s. No graph access has been granted and a retry "+
+			"will not change this. Start the session in a repository or a workspace folder instead.", cwd, code, unsafeCWD.Reason)
 	}
 	return fmt.Sprintf("Gortex checkout discovery is unavailable for %s (%s, retryable=%t): %v. "+
 		"No graph access has been granted. Retry after discovery can complete; do not change tracking configuration to resolve this admission error.", cwd, code, retryable, err)

@@ -883,6 +883,9 @@ func (b *SparseGenerationBuilder) logWorkingTreeBuild(req DirtyLayerRequest, gen
 		zap.Int64("wal_bytes", report.WAL.Bytes),
 		zap.Bool("wal_reset", report.WAL.Reset),
 	}
+	if report.ClosureCap > 0 {
+		fields = append(fields, closureCapLogFields(report)...)
+	}
 	fields = append(fields, phaseFields("plan_", report.PlanSteps)...)
 	fields = append(fields, phaseFields("pass_", report.PassSteps)...)
 	if w := report.Work; w != nil {

@@ -1,9 +1,7 @@
 package languages
 
 import (
-	"bytes"
 	"strings"
-	"unicode"
 
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
@@ -73,7 +71,7 @@ func rustLibraryResultReceiver(recv *sitter.Node, src []byte) rustLibraryResultS
 		return site
 	}
 	for scope := block; scope != nil && scope.Type() != "source_file"; scope = scope.Parent() {
-		if scope.Type() == "block" && rustLibraryScopeBinds(scope, site.owner, false, src) {
+		if scope.Type() == "block" && rustScopeMayBind(scope, site.owner, src) {
 			return site
 		}
 	}
@@ -81,7 +79,7 @@ func rustLibraryResultReceiver(recv *sitter.Node, src []byte) rustLibraryResultS
 	var imported bool
 	for item := range root.NamedChildren() {
 		if item.Type() == "use_declaration" {
-			if arg := item.ChildByFieldName("argument"); arg != nil && rustLibraryHasWord(arg.Content(src), site.owner) {
+			if arg := item.ChildByFieldName("argument"); arg != nil && containsRustIdentifier(arg.Content(src), site.owner) {
 				imported = true
 			}
 		}
@@ -89,43 +87,15 @@ func rustLibraryResultReceiver(recv *sitter.Node, src []byte) rustLibraryResultS
 	if !imported {
 		return rustLibraryResultSite{} // leave same-file construction to local inference
 	}
-	site.lexical = !rustLibraryScopeBinds(root, site.owner, true, src)
+	site.lexical = !rustScopeMayBindWithNamedUses(root, site.owner, src, false)
 	return site
-}
-
-// At file scope the resolver will check the explicit import. Globs can
-// introduce a competing name, as can local items and named block imports.
-func rustLibraryScopeBinds(scope *sitter.Node, name string, allowNamedUse bool, src []byte) bool {
-	for item := range scope.NamedChildren() {
-		if item.Type() == "use_declaration" {
-			arg := item.ChildByFieldName("argument")
-			if arg == nil || strings.Contains(arg.Content(src), "*") || (!allowNamedUse && rustLibraryHasWord(arg.Content(src), name)) {
-				return true
-			}
-			continue
-		}
-		for _, key := range []string{"name", "alias"} {
-			if id := item.ChildByFieldName(key); id != nil && id.Content(src) == name {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func rustLibraryHasWord(source, name string) bool {
-	for _, word := range strings.FieldsFunc(source, func(r rune) bool {
-		return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	}) {
-		if word == name {
-			return true
-		}
-	}
-	return false
 }
 
 func rustLibraryResultStamp(meta map[string]any, fn *sitter.Node, owner string, src []byte) {
 	impl := fn.Parent().Parent()
+	if impl.ChildByFieldName("trait") != nil {
+		rustLibraryStampValueSelf(meta, fn, src)
+	}
 	root := impl.Parent()
 	if root == nil || root.Type() != "source_file" || !rustLibraryImplAttributes(impl, src) || len(rustCollectAttributes(fn)) != 0 ||
 		impl.ChildByFieldName("type_parameters") != nil || fn.ChildByFieldName("type_parameters") != nil {
@@ -155,28 +125,32 @@ func rustLibraryResultStamp(meta map[string]any, fn *sitter.Node, owner string, 
 	if !inherent || rustVisibility(fn, src) != VisibilityPublic || meta["is_async"] == true {
 		return
 	}
-	ret := fn.ChildByFieldName("return_type")
-	if ret == nil || ret.Type() != "generic_type" || ret.NamedChildCount() != 2 {
+	if rustReturnsStandardSelfResult(fn, root, src) {
+		meta["rust_library_result_self"] = true
+	}
+}
+
+// A by-value trait receiver can match before an inherent shared receiver.
+// Retain the evidence even for nested impls and trait-provided defaults.
+func rustLibraryStampValueSelf(meta map[string]any, fn *sitter.Node, src []byte) {
+	params := fn.ChildByFieldName("parameters")
+	if params == nil {
 		return
 	}
-	head, args := ret.NamedChild(0), ret.NamedChild(1)
-	if args.Type() != "type_arguments" || args.NamedChildCount() != 2 || args.NamedChild(0).Content(src) != "Self" {
-		return
-	}
-	switch head.Content(src) {
-	case "Result":
-		if bytes.Contains(src, []byte("no_implicit_prelude")) || rustLibraryScopeBinds(root, "Result", false, src) {
+	for param := range params.NamedChildren() {
+		switch param.Type() {
+		case "self_parameter":
+			if !strings.HasPrefix(strings.TrimSpace(param.Content(src)), "&") {
+				meta["rust_library_by_value_self"] = true
+			}
 			return
+		case "parameter":
+			pat, typ := param.ChildByFieldName("pattern"), param.ChildByFieldName("type")
+			if pat != nil && pat.Content(src) == "self" && typ != nil && typ.Type() != "reference_type" {
+				meta["rust_library_by_value_self"] = true
+			}
 		}
-	case "::std::result::Result", "::core::result::Result":
-	case "std::result::Result", "core::result::Result":
-		if rustLibraryScopeBinds(root, strings.Split(head.Content(src), "::")[0], false, src) {
-			return
-		}
-	default:
-		return
 	}
-	meta["rust_library_result_self"] = true
 }
 
 func rustLibraryDefaultModules(root *sitter.Node, src []byte) string {
@@ -204,7 +178,11 @@ func rustLibraryDefaultModules(root *sitter.Node, src []byte) string {
 }
 
 func rustLibraryResultTestFile(file string) bool {
-	_, tail, ok := strings.Cut("/"+file, "/tests/")
+	file = "/" + file
+	if strings.Contains(file, "/src/") {
+		return false
+	}
+	_, tail, ok := strings.Cut(file, "/tests/")
 	return ok && !strings.Contains(tail, "/")
 }
 

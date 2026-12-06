@@ -41,8 +41,9 @@ func resolveRustLibraryResultReceivers(g graph.Store, cands *frameworkPassCandid
 				aliases = newRustTypeAliasIndexWithPath(g, rustLibraryUseEvidence)
 				aliasesBuilt = true
 			}
-			if typ := rustLibraryResultOwner(g, aliases, g.GetNode(e.From), owner); typ != nil {
-				if target := rustLibraryResultMethod(g, typ, factory, method); target != "" {
+			caller := g.GetNode(e.From)
+			if typ := rustLibraryResultOwner(g, aliases, caller, owner); typ != nil {
+				if target := rustLibraryResultMethod(g, caller, typ, factory, method); target != "" {
 					to, origin, resolution, conf = target, graph.OriginASTInferred, "rust_library_result_receiver", 0.88
 				}
 			}
@@ -140,7 +141,15 @@ func rustLibraryResultOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *
 	return typ
 }
 
-func rustLibraryResultMethod(g graph.Store, owner *graph.Node, factory, selector string) string {
+func rustLibraryResultMethod(g graph.Store, caller, owner *graph.Node, factory, selector string) string {
+	// The test can implement a local trait on an imported type. Such a
+	// method need not have a member_of edge to the library type. Refuse a
+	// test-local by-value candidate before using the shared receiver proof.
+	for _, n := range g.FindNodesByNameInRepo(selector, caller.RepoPrefix) {
+		if n.FilePath == caller.FilePath && n.Language == "rust" && n.Kind == graph.KindMethod && n.Meta["rust_library_by_value_self"] == true {
+			return ""
+		}
+	}
 	var ctor, method *graph.Node
 	for _, edge := range graph.InEdgesByNodeIDsOfKinds(g, []string{owner.ID}, []graph.EdgeKind{graph.EdgeMemberOf})[owner.ID] {
 		member := g.GetNode(edge.From)
