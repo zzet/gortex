@@ -69,6 +69,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("api-route preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(route))
 	}
 
+	inf := Config{Provider: "infer"}
+	cp, ok = inf.ActiveCustom()
+	if !ok || cp.BaseURL != "https://infer.flow7.org/v1" || cp.Model != "infer/gpt-6.1-terra:low-cost" || cp.APIKeyEnv != "INFER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(inf) != ProfileFrontier {
+		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
+	}
+
 	buzz := Config{Provider: "llm-buzz"}
 	cp, ok = buzz.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.llm.buzz/api/v1" || cp.Model != "openai/gpt-5.4-mini" || cp.APIKeyEnv != "LLM_BUZZ_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(buzz) != ProfileFrontier {
