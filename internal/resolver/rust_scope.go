@@ -480,7 +480,7 @@ func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.E
 // on its final type name. Only anchored in-crate paths can be proven here.
 func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath, method string) *graph.Node {
 	file := caller.FilePath
-	if !strings.HasPrefix(file, "src/") && !strings.Contains(file, "/src/") {
+	if !strings.HasPrefix(file, "src/") && !strings.Contains(file, "/src/") || rustBinTargetFile(file) {
 		return nil // a separate binary or integration-test crate
 	}
 	crate, scope := rustFactoryModule(caller)
@@ -499,6 +499,9 @@ func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath,
 		if n.Name != method {
 			continue
 		}
+		if rustBinTargetFile(n.FilePath) {
+			continue
+		}
 		targetCrate, targetModule := rustFactoryModule(n)
 		if targetCrate != crate || targetModule != module {
 			continue
@@ -509,6 +512,12 @@ func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath,
 		match = n
 	}
 	return match
+}
+
+// Files under src/bin/ belong to binary crates, not to the library crate
+// that the crate:: path of a src/ file names.
+func rustBinTargetFile(file string) bool {
+	return strings.HasPrefix(file, "src/bin/") || strings.Contains(file, "/src/bin/")
 }
 
 func rustFactoryModule(n *graph.Node) (crate, module string) {
