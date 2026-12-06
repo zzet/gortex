@@ -74,6 +74,10 @@ const (
 	// carries no indexed symbols, so semantic rename cannot see it.
 	ErrCodeSymbolNotIndexed ErrorCode = "symbol_not_indexed"
 
+	// ErrCodeSymbolEditPending reports that a prior edit's publication prevents
+	// resolving the current edit's target. The current edit has not written.
+	ErrCodeSymbolEditPending ErrorCode = "symbol_edit_pending"
+
 	// ErrCodeFileNotIndexed — no symbols are indexed for the requested
 	// file (new / ignored / unsupported language). Recoverable.
 	ErrCodeFileNotIndexed ErrorCode = "file_not_indexed"

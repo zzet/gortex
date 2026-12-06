@@ -3154,6 +3154,22 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	start, end, locateErr := s.symbolLinesUnderLock(ctx, node, absPath, content)
 	if locateErr != nil {
+		var ambiguity *symbolProjectionAmbiguity
+		if errors.As(locateErr, &ambiguity) {
+			if receipt := s.pendingSymbolEditReceipt(ctx, node, ambiguity.entry); receipt != "" {
+				return NewStructuredErrorResult(StructuredError{
+					ErrorCode: ErrCodeSymbolEditPending,
+					Message:   "Wait for the earlier edit of this file to publish, then retry resolving the symbol.",
+					Retriable: true,
+					Data: map[string]any{
+						"symbol":           id,
+						"reindex_receipt":  receipt,
+						"disk_status":      mutationDiskNotApplied,
+						"delivery_unknown": false,
+					},
+				}), nil
+			}
+		}
 		return mcp.NewToolResultError(locateErr.Error()), nil
 	}
 	resolved := *node

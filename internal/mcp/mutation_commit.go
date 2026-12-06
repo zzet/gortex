@@ -676,8 +676,12 @@ func (l *mutationCommitLedger) recentForPath(relPath string) (*mutationCommitRec
 // publishedProjection reports whether entry is exactly the projection that a
 // recorded physical tool commit published at its own disk-commit sequence.
 func (l *mutationCommitLedger) publishedProjection(entry *projectionEntry) bool {
+	return l.physicalProjectionRecord(entry) != nil
+}
+
+func (l *mutationCommitLedger) physicalProjectionRecord(entry *projectionEntry) *mutationCommitRecord {
 	if entry == nil || entry.commitSeq == 0 {
-		return false
+		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -691,10 +695,10 @@ func (l *mutationCommitLedger) publishedProjection(entry *projectionEntry) bool 
 			record.fileProjection.Value() == entry
 		record.mu.RUnlock()
 		if match {
-			return true
+			return record
 		}
 	}
-	return false
+	return nil
 }
 
 // publishedVersion reports whether entry is the projection a recorded physical
