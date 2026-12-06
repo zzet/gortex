@@ -164,3 +164,84 @@ impl Engine { fn recover(&self) { self.lifecycle.recover(); } }`})
 		require.NotContains(t, targets, traitLink)
 	})
 }
+
+func TestRustScope_ArcTraitFieldRefusesBlanketDispatch(t *testing.T) {
+	for _, tc := range []struct{ name, imports, extension string }{
+		{"blanket method", "", "trait Ext { fn recover(&self); } impl<T: ?Sized> Ext for T { fn recover(&self) {} }"},
+		{"default blanket method", "", "trait Ext { fn recover(&self) {} } impl<T: ?Sized> Ext for T {}"},
+		{"external extension", "use other::Ext;", ""},
+		{"anonymous import", "use other::Methods as _;", ""},
+		{"glob import", "use other::{Something, nested::*};", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{"demo/src/lib.rs": "use std::sync::Arc;\n" + tc.imports + "\n" + tc.extension + `
+trait Lifecycle { fn recover(&self); }
+struct Engine { lifecycle: Arc<dyn Lifecycle> }
+impl Engine { fn run(&self) { self.lifecycle.recover(); } }`})
+			New(g).ResolveAll()
+			ResolveRustScopeCalls(g)
+			require.Equal(t, []string{"unresolved::rust_self_field/self.lifecycle.recover"}, callTargetsFromRust(g, "demo/src/lib.rs::Engine.run"))
+		})
+	}
+}
+
+func TestRustScope_BorrowedTraitFieldRefusesMutableObjects(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{"demo/src/lib.rs": `
+trait Lifecycle { fn recover(&self); }
+struct Engine<'a> { elided: &'static mut dyn Lifecycle, explicit: &'a mut dyn Lifecycle }
+struct Elided { field: &mut dyn Lifecycle }
+impl Elided { fn run(&mut self) { self.field.recover(); } }
+impl Engine<'_> {
+    fn elided(&mut self) { self.elided.recover(); }
+    fn explicit(&mut self) { self.explicit.recover(); }
+}`})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	const lib = "demo/src/lib.rs::"
+	require.Equal(t, []string{"unresolved::rust_self_field/self.field.recover"}, callTargetsFromRust(g, lib+"Elided.run"))
+	require.Equal(t, []string{"unresolved::rust_self_field/self.elided.recover"}, callTargetsFromRust(g, lib+"Engine<'_>.elided"))
+	require.Equal(t, []string{"unresolved::rust_self_field/self.explicit.recover"}, callTargetsFromRust(g, lib+"Engine<'_>.explicit"))
+}
+
+func TestRustScope_ArcTraitFieldRefusesStandardMethods(t *testing.T) {
+	for _, name := range []string{"as_ref", "borrow", "source", "description", "cause", "max", "min", "clamp"} {
+		t.Run(name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{"demo/src/lib.rs": `
+use std::sync::Arc;
+trait Lifecycle { fn ` + name + `(&self); }
+struct Engine { lifecycle: Arc<dyn Lifecycle> }
+impl Engine { fn run(&self) { self.lifecycle.` + name + `(); } }`})
+			New(g).ResolveAll()
+			ResolveRustScopeCalls(g)
+			require.Equal(t, []string{"unresolved::rust_self_field/self.lifecycle." + name}, callTargetsFromRust(g, "demo/src/lib.rs::Engine.run"))
+		})
+	}
+}
+
+func TestRustScope_ArcTraitFieldWrapperAndBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name, imports, field string
+		linked               bool
+	}{
+		{"standard auto traits", "use std::sync::Arc;", "Arc<dyn Lifecycle + Send + Sync>", true},
+		{"qualified standard auto traits", "", "std::sync::Arc<dyn Lifecycle+std::marker::Send+::core::marker::Sync>", true},
+		{"explicit Arc alias", "use std::sync::Arc as Shared;", "Shared<dyn Lifecycle>", true},
+		{"Rc called Arc", "use std::rc::Rc as Arc;", "Arc<dyn Lifecycle>", false},
+		{"shadowable auto trait name", "use std::sync::Arc; trait Send {}", "Arc<dyn Lifecycle + Send>", false},
+		{"unknown wrapper", "", "Arc<dyn Lifecycle>", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{"demo/src/lib.rs": tc.imports + `
+trait Lifecycle { fn recover(&self); }
+struct Engine { lifecycle: ` + tc.field + ` }
+impl Engine { fn run(&self) { self.lifecycle.recover(); } }`})
+			New(g).ResolveAll()
+			ResolveRustScopeCalls(g)
+			want := "unresolved::rust_self_field/self.lifecycle.recover"
+			if tc.linked {
+				want = "demo/src/lib.rs::Lifecycle.recover"
+			}
+			require.Equal(t, []string{want}, callTargetsFromRust(g, "demo/src/lib.rs::Engine.run"))
+		})
+	}
+}

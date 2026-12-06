@@ -20,38 +20,74 @@ const (
 	rustTraitObjectArc
 )
 
-// rustTraitObjectField extracts a single named trait object from a declared
-// field type. It returns the trait name and the wrapper kind. It leaves
-// multi-bound and generic trait objects unresolved.
-func rustTraitObjectField(raw string) (string, rustTraitObjectKind) {
+// rustTraitObjectField extracts a shared reference or a single principal trait
+// in a standard Arc. Extra Arc bounds may only name unshadowed auto traits.
+func (idx *rustScopeIndex) rustTraitObjectField(g graph.Reader, field *graph.Node, raw string) (string, rustTraitObjectKind) {
 	raw = strings.TrimSpace(raw)
-	switch {
-	case strings.HasPrefix(raw, "&"):
-		rest := strings.TrimSpace(strings.TrimPrefix(raw, "&"))
-		rest = strings.TrimPrefix(rest, "mut ")
-		rest = strings.TrimSpace(rest)
-		if strings.HasPrefix(rest, "'") {
-			if i := strings.IndexByte(rest, ' '); i >= 0 {
-				rest = strings.TrimSpace(rest[i+1:])
-			} else {
-				return "", rustTraitObjectNone
-			}
+	if rest, ref := strings.CutPrefix(raw, "&"); ref {
+		parts := strings.Fields(rest)
+		if len(parts) != 0 && strings.HasPrefix(parts[0], "'") {
+			parts = parts[1:]
 		}
-		if strings.HasPrefix(rest, "dyn ") {
-			return strings.TrimSpace(strings.TrimPrefix(rest, "dyn ")), rustTraitObjectReference
+		if len(parts) == 2 && parts[0] == "dyn" {
+			return parts[1], rustTraitObjectReference
 		}
 		return "", rustTraitObjectNone
-	case strings.HasPrefix(raw, "Arc<") && strings.HasSuffix(raw, ">"):
-		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(raw, "Arc<"), ">"))
-		if !strings.HasPrefix(inner, "dyn ") || strings.Contains(inner, " + ") {
+	}
+	wrapper, inner, ok := strings.Cut(raw, "<")
+	if !ok || !strings.HasSuffix(inner, ">") {
+		return "", rustTraitObjectNone
+	}
+	wrapper = strings.TrimSpace(wrapper)
+	if !rustStandardArcPath(wrapper) {
+		if idx.typeAliases == nil || normalizeRustTraitIdentifier(wrapper) != wrapper {
 			return "", rustTraitObjectNone
 		}
-		return strings.TrimSpace(strings.TrimPrefix(inner, "dyn ")), rustTraitObjectArc
+		// Prove the spelling with an explicit use in this file. A local
+		// homonym, arbitrary re-export, or type alias is not proof.
+		entry := idx.typeAliases.rootUses[rustAliasKey{repo: field.RepoPrefix, file: field.FilePath, name: wrapper}]
+		if entry.ambiguous || !rustStandardArcPath(entry.source) {
+			return "", rustTraitObjectNone
+		}
+		if g.GetNode(field.FilePath+"::"+wrapper) != nil {
+			return "", rustTraitObjectNone
+		}
 	}
-	return "", rustTraitObjectNone
+	bounds := strings.Split(strings.TrimSuffix(inner, ">"), "+")
+	principal := strings.Fields(bounds[0])
+	if len(principal) != 2 || principal[0] != "dyn" {
+		return "", rustTraitObjectNone
+	}
+	for _, bound := range bounds[1:] {
+		bound = strings.TrimSpace(bound)
+		switch strings.TrimPrefix(bound, "::") {
+		case "std::marker::Send", "std::marker::Sync", "core::marker::Send", "core::marker::Sync":
+		case "Send", "Sync":
+			if g.GetNode(field.FilePath+"::"+bound) != nil {
+				return "", rustTraitObjectNone
+			}
+			if idx.typeAliases != nil {
+				if _, imported := idx.typeAliases.rootUses[rustAliasKey{repo: field.RepoPrefix, file: field.FilePath, name: bound}]; imported {
+					return "", rustTraitObjectNone
+				}
+			}
+		default:
+			return "", rustTraitObjectNone
+		}
+	}
+	return principal[1], rustTraitObjectArc
 }
 
-func (idx *rustScopeIndex) borrowedFieldTraitMethod(g graph.Reader, e *graph.Edge, caller *graph.Node) string {
+func rustStandardArcPath(path string) bool {
+	switch strings.TrimPrefix(path, "::") {
+	case "std::sync::Arc", "alloc::sync::Arc":
+		return true
+	default:
+		return false
+	}
+}
+
+func (idx *rustScopeIndex) borrowedFieldTraitMethod(g graph.Store, e *graph.Edge, caller *graph.Node) string {
 	if idx.traitTargets == nil || caller.Meta["rust_file_root"] != true {
 		return ""
 	}
@@ -69,26 +105,13 @@ func (idx *rustScopeIndex) borrowedFieldTraitMethod(g graph.Reader, e *graph.Edg
 		return ""
 	}
 	raw, _ := field.Meta["field_type"].(string)
-	traitName, kind := rustTraitObjectField(raw)
+	traitName, kind := idx.rustTraitObjectField(g, field, raw)
 	if traitName == "" || normalizeRustTraitIdentifier(traitName) != traitName {
 		return ""
 	}
 	name := selectorCallName(e.To)
 	if kind == rustTraitObjectArc && rustIsArcInherentOrStdMethod(name) {
 		return ""
-	}
-	// A method implemented on the wrapper itself (for example on
-	// `Arc<dyn Trait>`) is resolved before autoderef to the trait object,
-	// so it competes with the trait declaration. Indexed under the verbatim
-	// receiver and its base name.
-	if kind == rustTraitObjectArc {
-		for _, key := range rustOwnerLookupKeys(strings.TrimSpace(raw)) {
-			for _, method := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: key}] {
-				if method.Name == name && method.Meta["trait_decl"] != "true" {
-					return ""
-				}
-			}
-		}
 	}
 	traitID := idx.traitTargets.resolve(caller, "self::"+traitName)
 	trait := g.GetNode(traitID)
@@ -112,7 +135,60 @@ func (idx *rustScopeIndex) borrowedFieldTraitMethod(g graph.Reader, e *graph.Edg
 		}
 		target = method.ID
 	}
+	if kind == rustTraitObjectArc && target != "" && idx.rustArcHasCompetitor(g, caller, target, name, raw) {
+		return ""
+	}
 	return target
+}
+
+func (idx *rustScopeIndex) rustArcHasCompetitor(g graph.Store, caller *graph.Node, target, name, raw string) bool {
+	key := rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath}
+	var imports []rustUseBinding
+	if idx.typeAliases != nil {
+		if idx.typeAliases.globs[key] {
+			return true
+		}
+		imports = idx.typeAliases.uses[key]
+	}
+	for _, use := range imports {
+		// Anonymous traits and opaque imports named as extension traits
+		// can participate in lookup even without an indexed declaration.
+		source := rustUseBindingName(use.source)
+		if use.local == "_" || strings.HasSuffix(source, "Ext") || strings.HasSuffix(source, "Extension") {
+			return true
+		}
+	}
+	wrapper, _, _ := strings.Cut(raw, "<")
+	wrapper = strings.TrimSpace(wrapper)
+	for _, method := range g.FindNodesByNameInRepo(name, caller.RepoPrefix) {
+		if method.Language != "rust" || method.Kind != graph.KindMethod || method.ID == target {
+			continue
+		}
+		owner := rustBaseTypeName(nodeReceiverType(method))
+		if method.Meta["trait_decl"] == "true" {
+			// A trait default can be inherited by a blanket impl without
+			// emitting a method node for that impl.
+			if method.FilePath == caller.FilePath {
+				return true
+			}
+			for _, use := range imports {
+				if rustUseBindingName(use.source) == owner {
+					return true
+				}
+			}
+			continue
+		}
+		if owner == wrapper || rustUseBindingName(owner) == "Arc" || rustTypeParamPresent(method.Meta["type_params"], owner) {
+			return true
+		}
+		if idx.typeAliases != nil {
+			path, _, ok := idx.typeAliases.resolve(method, owner)
+			if ok && rustStandardArcPath(path) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rustIsArcInherentOrStdMethod reports methods that would resolve on the Arc
@@ -120,11 +196,12 @@ func (idx *rustScopeIndex) borrowedFieldTraitMethod(g graph.Reader, e *graph.Edg
 // part in) rather than through autoderef to the trait object.
 func rustIsArcInherentOrStdMethod(name string) bool {
 	switch name {
-	case "as_ptr", "as_ptr_range", "as_ssize", "assume_init", "clone", "clone_from", "cmp", "decrement_strong_count",
+	case "as_ptr", "as_ptr_range", "as_ref", "as_ssize", "assume_init", "borrow", "cause", "clamp", "clone", "clone_from", "cmp",
+		"decrement_strong_count", "description",
 		"deref", "downgrade", "eq", "fmt", "from_raw", "from_raw_parts", "from_raw_parts_uninit", "ge",
 		"get_mut", "get_mut_unchecked", "gt", "hash", "increment_strong_count", "into", "into_inner", "into_raw",
-		"into_raw_parts", "le", "leak", "lt", "make_mut", "ne", "new", "new_cyclic", "new_uninit", "new_zeroed",
-		"partial_cmp", "pin", "poll", "poll_next", "ptr_eq", "strong_count", "to_owned", "to_string", "try_into",
+		"into_raw_parts", "le", "leak", "lt", "make_mut", "max", "min", "ne", "new", "new_cyclic", "new_uninit", "new_zeroed",
+		"partial_cmp", "pin", "poll", "poll_next", "ptr_eq", "source", "strong_count", "to_owned", "to_string", "try_into",
 		"try_new", "try_new_uninit", "try_new_zeroed", "try_pin", "try_unwrap", "type_id", "weak_count":
 		return true
 	}

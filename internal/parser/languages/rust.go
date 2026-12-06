@@ -1618,6 +1618,7 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	edge := &graph.Edge{
 		From: fileID, To: "unresolved::import::" + usePath,
 		Kind: graph.EdgeImports, FilePath: filePath, Line: path.StartLine + 1,
+		Meta: map[string]any{"rust_source_use_path": path.Text},
 	}
 	// A `pub use` (or `pub(crate) use`) declaration is a re-export: the
 	// names it brings into scope become part of this module's public
@@ -1625,8 +1626,11 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// tell a transparent forward from a private `use`. A plain `use`
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
+		if !rustAtFileRoot(def.Node) {
+			edge.Meta["rust_use_non_root"] = true
+		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
-			edge.Meta = map[string]any{"reexport": true}
+			edge.Meta["reexport"] = true
 		}
 	}
 	result.Edges = append(result.Edges, edge)
