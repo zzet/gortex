@@ -57,6 +57,11 @@ fn exercise() {
 			cargo, err := languages.NewTOMLExtractor().Extract("demo/Cargo.toml", []byte(tc.manifest))
 			require.NoError(t, err)
 			for _, n := range cargo.Nodes {
+				// The manifest indexer may replace this file node with a stub;
+				// its extracted [lib] declaration must still prove the library.
+				if n.Kind == graph.KindFile {
+					n.Meta = nil
+				}
 				g.AddNode(n)
 			}
 			New(g).ResolveAll()

@@ -37,18 +37,27 @@ func (e *TOMLExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		FilePath: filePath, StartLine: 1, EndLine: int(root.EndPoint().Row) + 1,
 		Language: "toml",
 	}
+	var libraryName string
 	if filepath.Base(filePath) == "Cargo.toml" {
-		if name := e.cargoLibraryName(root, src); name != "" {
-			fileNode.Meta = map[string]any{"cargo_library_name": name}
-			if e.cargoDefaultLibraryPath(root, src) {
-				fileNode.Meta["cargo_default_library_path"] = true
-			}
+		libraryName = e.cargoLibraryName(root, src)
+		if libraryName != "" {
+			fileNode.Meta = map[string]any{"cargo_library_name": libraryName}
 		}
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 
 	seen := make(map[string]bool)
 	e.walk(root, src, filePath, fileNode.ID, result, seen)
+	if libraryName != "" && e.cargoDefaultLibraryPath(root, src) {
+		// The dependency-manifest pass can replace the file node. The [lib]
+		// declaration carries the explicit layout proof across index routes.
+		for _, n := range result.Nodes {
+			if n.ID == filePath+"::[lib]" {
+				n.Meta = map[string]any{"cargo_default_library_name": libraryName}
+				break
+			}
+		}
+	}
 
 	return result, nil
 }

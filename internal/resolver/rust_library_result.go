@@ -86,11 +86,11 @@ func rustLibraryResultOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *
 	if !integration {
 		return nil
 	}
-	manifest := g.GetNode(path.Join(crate, "Cargo.toml"))
-	if manifest == nil || manifest.RepoPrefix != caller.RepoPrefix || manifest.Meta["cargo_default_library_path"] != true {
+	libDecl := g.GetNode(path.Join(crate, "Cargo.toml") + "::[lib]")
+	if libDecl == nil || libDecl.RepoPrefix != caller.RepoPrefix {
 		return nil
 	}
-	library, _ := manifest.Meta["cargo_library_name"].(string)
+	library, _ := libDecl.Meta["cargo_default_library_name"].(string)
 	use, ok := aliases.local[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: name}]
 	if library == "" || !ok || use.ambiguous {
 		return nil
