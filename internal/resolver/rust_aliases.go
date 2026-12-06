@@ -28,6 +28,9 @@ type rustAliasEntry struct {
 }
 
 type rustTypeAliasIndex struct {
+	uses     map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
+	globs    map[rustAliasKey]bool
+	rootUses map[rustAliasKey]rustAliasEntry
 	local    map[rustAliasKey]rustAliasEntry
 	exported map[rustExportAliasKey]rustAliasEntry
 }
@@ -42,6 +45,9 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 		return nil
 	}
 	idx := &rustTypeAliasIndex{
+		uses:     make(map[rustAliasKey][]rustUseBinding),
+		globs:    make(map[rustAliasKey]bool),
+		rootUses: make(map[rustAliasKey]rustAliasEntry),
 		local:    make(map[rustAliasKey]rustAliasEntry),
 		exported: make(map[rustExportAliasKey]rustAliasEntry),
 	}
@@ -50,7 +56,8 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 			continue
 		}
 		raw := rustUsePathFromEdge(edge)
-		if raw == "" {
+		source, _ := edge.Meta["rust_source_use_path"].(string)
+		if raw == "" && source == "" {
 			continue
 		}
 		from := g.GetNode(edge.From)
@@ -58,8 +65,20 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 		if from != nil {
 			repo = from.RepoPrefix
 		}
-		bindings := parseRustUseBindings(raw)
-		for _, binding := range bindings {
+		key := rustAliasKey{repo: repo, file: edge.From}
+		if strings.Contains(source, "*") {
+			idx.globs[key] = true
+		}
+		if source != "" {
+			uses := parseRustUseBindings(source)
+			idx.uses[key] = append(idx.uses[key], uses...)
+			if edge.Meta["rust_use_non_root"] != true {
+				for _, binding := range uses {
+					addRustAlias(idx.rootUses, rustAliasKey{repo: repo, file: edge.From, name: binding.local}, rustAliasEntry{source: binding.source, file: edge.From})
+				}
+			}
+		}
+		for _, binding := range parseRustUseBindings(raw) {
 			if binding.local == "" || binding.source == "" || binding.local == "_" {
 				continue
 			}
@@ -76,7 +95,7 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 			}
 		}
 	}
-	if len(idx.local) == 0 && len(idx.exported) == 0 {
+	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.globs) == 0 {
 		return nil
 	}
 	return idx
