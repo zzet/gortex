@@ -438,13 +438,24 @@ func readReviewIndexedVersions(ctx context.Context, reader graph.Reader, repoPre
 	if len(files) == 0 {
 		return nil, true
 	}
-	checked, ok := reader.(graph.ConstantValueProjectionReader)
-	if !ok {
-		return nil, false
-	}
 	keys := make([]graph.ConstantFileKey, 0, len(files))
 	for _, v := range files {
 		keys = append(keys, graph.ConstantFileKey{RepoPrefix: repoPrefix, FilePath: v.graphPath})
+	}
+	return readSelectedReviewFileVersions(ctx, reader, keys)
+}
+
+// Only file metadata is needed here. A contract adjacency filter must not
+// hide the selected view's file proof, or fall back to another generation.
+func readSelectedReviewFileVersions(ctx context.Context, reader graph.Reader, keys []graph.ConstantFileKey) (map[graph.ConstantFileKey]graph.FileMetaRow, bool) {
+	if wrapped, ok := reader.(interface {
+		readReviewFileVersions(context.Context, []graph.ConstantFileKey) (map[graph.ConstantFileKey]graph.FileMetaRow, bool)
+	}); ok {
+		return wrapped.readReviewFileVersions(ctx, keys)
+	}
+	checked, ok := reader.(graph.ConstantValueProjectionReader)
+	if !ok {
+		return nil, false
 	}
 	proof, err := checked.ReadConstantValueProjectionContext(ctx, nil, keys)
 	if err != nil {
@@ -1275,6 +1286,12 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		// Resolve language & indexed membership.
 		if f.Kind == analysis.FileAdded {
 			fs.lang = langForFileExt(f.NewPath)
+			if opts.needImpact && isCodeExt(f.NewPath) {
+				_, indexed := probeSide(f.NewPath, f.UnsafeNewPath)
+				if !indexed {
+					_, _ = ensureNonRulepackIndexed(f.NewPath, f.UnsafeNewPath)
+				}
+			}
 		} else {
 			langNew, pkNew := probeSide(f.NewPath, f.UnsafeNewPath)
 			fs.lang = langNew
@@ -1370,6 +1387,12 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				}
 				setSource(f.NewPath, buf)
 				fs.tier = tier1NewFile
+				// An addition relative to the diff base may already exist in
+				// the selected graph. Only join an entire, verified post-image.
+				if opts.needImpact && !f.UnsafeNewPath && indexedCache[f.NewPath] {
+					versionedSpans = append(versionedSpans, newReviewVersionedSpans(i, opts.repoPrefix, f.NewPath, buf, f.Hunks[0].EditedNewSpans))
+					fs.impactMatched = true
+				}
 				if fs.rulepackEligible {
 					if err := pass1.add(ctx, astquery.Target{
 						AbsPath:  fs.absPath,
@@ -1921,7 +1944,18 @@ func (s *Server) buildReviewChecks(
 			impSkipped++
 			continue
 		case f.Kind == analysis.FileAdded:
-			// New files have no indexed callers in the graph yet.
+			// Additions absent from this graph have no indexed impact to
+			// check. Indexed additions need the same proof as modified files.
+			if isIndexed(f.NewPath, f.UnsafeNewPath) {
+				if fs.impactMatched {
+					impChecked++
+				} else {
+					impSkipped++
+					if fs.impactVersionUnknown {
+						impVersion++
+					}
+				}
+			}
 			continue
 		case f.Kind == analysis.FileModified && !f.Binary && len(f.Hunks) == 0 && f.ModeChange:
 			// Mode-only change (chmod).
