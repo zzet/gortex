@@ -204,7 +204,13 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	filter := srv.astRedactionFilter(ctx, []astquery.Target{{AbsPath: filepath.Join(dir, ".env"), GraphPath: ".env"}})
 	require.False(t, filter(&astquery.Match{File: ".env", Line: 1, EndLine: 1}), "a match on the redacted line is withheld")
 	require.True(t, filter(&astquery.Match{File: ".env", Line: 2, EndLine: 2}), "a match on a clean line is kept")
-	require.NotContains(t, call("search_symbols", map[string]any{"query": "EnvSecretValue123", "assist": "off"}), ".env",
+	// .env now holds env-var contract nodes, so the file can appear in fuzzy
+	// results; a right and a wrong guess at the value must return the same rows.
+	symbolRows := func(q string) string {
+		out := stripQuery(call("search_symbols", map[string]any{"query": q, "assist": "off"}))
+		return regexp.MustCompile(`"next_cursor":"[^"]*",?`).ReplaceAllString(out, "")
+	}
+	require.Equal(t, symbolRows("EnvSecretValue999"), symbolRows("EnvSecretValue123"),
 		"the search_symbols content fallback must not confirm a withheld value")
 	check("batch_symbols", "batch_symbols", map[string]any{"ids": strings.Join(ids, ","), "include_source": true})
 	check("diff_context", "diff_context", map[string]any{"include_source": true})
