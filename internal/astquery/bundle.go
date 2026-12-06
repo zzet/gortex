@@ -349,21 +349,15 @@ func runBundleTask(
 	reportErr := func(err error) {
 		msg := fmt.Sprintf("%s: %v", t.GraphPath, err)
 		for _, run := range task.runs {
-			accs[run.detIdx].addError(msg)
+			accs[run.detIdx].addError(t.GraphPath, msg)
 		}
 	}
 
-	if t.Confine != nil {
-		if err := t.Confine(t.AbsPath); err != nil {
-			reportErr(err)
+	src, err := readTargetSource(ctx, t)
+	if err != nil {
+		if ctx.Err() != nil {
 			return
 		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	src, err := readBoundedFile(t.AbsPath, defaultMaxFileSize)
-	if err != nil {
 		reportErr(err)
 		return
 	}
@@ -372,12 +366,20 @@ func runBundleTask(
 	}
 	tree, err := parser.ParseFile(src, task.tsLang)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		reportErr(err)
 		return
 	}
 	defer tree.Close()
 
 	root := tree.RootNode()
+	if root.HasError() {
+		for _, run := range task.runs {
+			accs[run.detIdx].addParseError(t.GraphPath)
+		}
+	}
 	for _, run := range task.runs {
 		if ctx.Err() != nil {
 			return
@@ -421,15 +423,17 @@ func runBundleTask(
 // using a lazy append fast path that transitions to a max-heap on overflow
 // and publishes a lock-free monotonic cutoff for fast-dropping worse hits.
 type detectorAccumulator struct {
-	mu        sync.Mutex
-	limit     int
-	total     int
-	matches   []Match
-	heapified bool
-	cutoff    atomic.Pointer[matchCutoff]
-	errors    []string
-	errCap    int
-	_         [64]byte // prevent false sharing between adjacent accumulators
+	mu          sync.Mutex
+	limit       int
+	total       int
+	matches     []Match
+	heapified   bool
+	cutoff      atomic.Pointer[matchCutoff]
+	errors      []string
+	errCap      int
+	errorPaths  []string
+	parseErrors []string
+	_           [64]byte // prevent false sharing between adjacent accumulators
 }
 
 func matchLess(a, b Match) bool {
@@ -507,11 +511,18 @@ func (a *detectorAccumulator) addDropped(dropped int) {
 	a.mu.Unlock()
 }
 
-func (a *detectorAccumulator) addError(msg string) {
+func (a *detectorAccumulator) addError(path, msg string) {
 	a.mu.Lock()
 	if len(a.errors) < a.errCap {
 		a.errors = append(a.errors, msg)
 	}
+	a.errorPaths = append(a.errorPaths, path)
+	a.mu.Unlock()
+}
+
+func (a *detectorAccumulator) addParseError(path string) {
+	a.mu.Lock()
+	a.parseErrors = append(a.parseErrors, path)
 	a.mu.Unlock()
 }
 
@@ -527,5 +538,7 @@ func (a *detectorAccumulator) finish(filesWalked int) Result {
 		Truncated:   a.total > a.limit,
 		FilesWalked: filesWalked,
 		Errors:      a.errors,
+		ErrorPaths:  sortDedupStrings(a.errorPaths),
+		ParseErrors: sortDedupStrings(a.parseErrors),
 	}
 }

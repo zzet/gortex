@@ -543,9 +543,10 @@ func TestReview_PastedDiff(t *testing.T) {
 	dir, _ := reviewGitRepo(t)
 	srv := indexedSiblingServer(t, dir)
 
+	// A complete brand-new file: a hunk-only modification stays partial.
 	diff := "diff --git a/x.go b/x.go\n" +
-		"--- a/x.go\n+++ b/x.go\n" +
-		"@@ -1,1 +1,2 @@\n package x\n+var Added = 1\n"
+		"new file mode 100644\n--- /dev/null\n+++ b/x.go\n" +
+		"@@ -0,0 +1,2 @@\n+package x\n+var Added = 1\n"
 	out := decodeReview(t, callReview(t, srv, map[string]any{
 		"diff": diff,
 	}))
@@ -798,8 +799,15 @@ func TestReviewPack_WorktreeViewRendersTheWorktreeHunk(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, filepath.FromSlash(fileB)),
 		[]byte("package alpha\n\nfunc Beta() int {\n\treturn 4\n}\n"), 0o644))
 
+	// The view reads a graph of the worktree's own working copy, as a routed
+	// checkout does: review joins symbols only from a graph that indexed the
+	// bytes the diff's post-image matched.
+	wtGraph := graph.New()
+	_, err := indexer.New(wtGraph, testRegistry(), config.Default().Index, zap.NewNop()).Index(worktree)
+	require.NoError(t, err)
+
 	// When review_pack renders the default unstaged changeset through that view.
-	ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: worktree, reader: srv.graph})
+	ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: worktree, reader: wtGraph})
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = "review_pack"
 	req.Params.Arguments = map[string]any{"include_pack": true}
@@ -954,9 +962,10 @@ func TestReviewPack_PastedDiffApproves(t *testing.T) {
 	dir, _ := reviewGitRepo(t)
 	srv := indexedSiblingServer(t, dir)
 
+	// A complete brand-new file: a hunk-only modification stays partial.
 	diff := "diff --git a/x.go b/x.go\n" +
-		"--- a/x.go\n+++ b/x.go\n" +
-		"@@ -1,1 +1,2 @@\n package x\n+var Added = 1\n"
+		"new file mode 100644\n--- /dev/null\n+++ b/x.go\n" +
+		"@@ -0,0 +1,2 @@\n+package x\n+var Added = 1\n"
 	out := decodeReviewPack(t, callReviewPack(t, srv, map[string]any{
 		"diff": diff,
 	}))

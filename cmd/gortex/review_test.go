@@ -228,3 +228,137 @@ func TestReviewCLI_PostRequiresPRNumber(t *testing.T) {
 	require.Contains(t, err.Error(), "--pr")
 	require.False(t, called, "must not relay to the daemon without a PR number")
 }
+
+func TestReviewCLI_ChecksRenderingHumanAndAgent(t *testing.T) {
+	cases := []struct {
+		name        string
+		payload     string
+		wantHuman   []string
+		forbidHuman []string
+		wantAgent   []string
+		forbidAgent []string
+	}{
+		{
+			name: "ran_approve",
+			payload: `{
+				"verdict":"APPROVE",
+				"summary":"APPROVE: no findings across 1 changed file(s)",
+				"total":0,"comments":[],"file_risk":[{"file":"a.go","risk":"low","findings":0}],
+				"checks":{"rulepack":{"status":"ran","files_checked":1},"impact":{"status":"ran","files_checked":1}}
+			}`,
+			wantHuman:   []string{"Verdict: APPROVE", "✓ No inline findings — the deterministic rulepack passed."},
+			forbidHuman: []string{"Note:"},
+			wantAgent:   []string{"VERDICT: approve"},
+			forbidAgent: []string{"checks:"},
+		},
+		{
+			name: "not_applicable",
+			payload: `{
+				"verdict":"APPROVE",
+				"summary":"APPROVE: no findings across 1 changed file(s)",
+				"total":0,"comments":[],"file_risk":[{"file":"README.md","risk":"low","findings":0}],
+				"checks":{"rulepack":{"status":"not_applicable","reason":"no review-language files changed"},"impact":{"status":"not_applicable","reason":"no indexed code files modified"}}
+			}`,
+			wantHuman:   []string{"no deterministic review rules applied (no review-language files changed)"},
+			forbidHuman: []string{"the deterministic rulepack passed"},
+			wantAgent:   []string{"VERDICT: approve"},
+			forbidAgent: []string{"checks:"},
+		},
+		{
+			name: "partial",
+			payload: `{
+				"verdict":"REVIEW",
+				"summary":"REVIEW: no findings across 1 changed file(s), but deterministic checks were incomplete (scanned from partial diff hunk)",
+				"total":0,"comments":[],"file_risk":[{"file":"a.go","risk":"low","findings":0}],
+				"checks":{"rulepack":{"status":"partial","files_skipped":1,"reason":"scanned from partial diff hunk"},"impact":{"status":"partial","files_checked":1,"files_skipped":1,"reason":"1 of 2 files not matched"}}
+			}`,
+			wantHuman:   []string{"Verdict: REVIEW", "! No inline findings — deterministic rulepack was incomplete (scanned from partial diff hunk); review manually.", "Note: impact analysis partial (1 of 2 files not matched)."},
+			forbidHuman: []string{"the deterministic rulepack passed", "Note: deterministic rulepack"},
+			wantAgent:   []string{"VERDICT: review", "checks: rulepack=partial impact=partial"},
+		},
+		{
+			name: "skipped",
+			payload: `{
+				"verdict":"REVIEW",
+				"summary":"REVIEW: no findings across 1 changed file(s), but deterministic checks were incomplete (file exceeds 4 MiB scan limit)",
+				"total":0,"comments":[],"file_risk":[{"file":"big.go","risk":"low","findings":0}],
+				"checks":{"rulepack":{"status":"skipped","files_skipped":1,"reason":"file exceeds 4 MiB scan limit"},"impact":{"status":"skipped","files_skipped":1,"reason":"off-disk diff"}}
+			}`,
+			wantHuman:   []string{"! No inline findings — deterministic rulepack did not run (file exceeds 4 MiB scan limit); review manually.", "Note: impact analysis skipped (off-disk diff)."},
+			forbidHuman: []string{"the deterministic rulepack passed"},
+			wantAgent:   []string{"VERDICT: review", "checks: rulepack=skipped impact=skipped"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := reviewDaemonTool
+			t.Cleanup(func() { reviewDaemonTool = orig })
+			reviewDaemonTool = func(string, string, map[string]any) (json.RawMessage, error) {
+				return json.RawMessage(tc.payload), nil
+			}
+
+			cmd, buf := newReviewTestCmd(t)
+			reviewAudience = "human"
+			require.NoError(t, runReview(cmd, nil))
+			human := buf.String()
+			for _, w := range tc.wantHuman {
+				require.Contains(t, human, w)
+			}
+			for _, f := range tc.forbidHuman {
+				require.NotContains(t, human, f)
+			}
+
+			cmdA, bufA := newReviewTestCmd(t)
+			reviewAudience = "agent"
+			require.NoError(t, runReview(cmdA, nil))
+			agent := bufA.String()
+			for _, w := range tc.wantAgent {
+				require.Contains(t, agent, w)
+			}
+			for _, f := range tc.forbidAgent {
+				require.NotContains(t, agent, f)
+			}
+		})
+	}
+}
+
+func TestReviewCLI_EmptyDiffFileAlwaysPassesDiffKey(t *testing.T) {
+	emptyFile := t.TempDir() + "/empty.patch"
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o644))
+
+	t.Run("review", func(t *testing.T) {
+		orig := reviewDaemonTool
+		t.Cleanup(func() { reviewDaemonTool = orig })
+		var gotArgs map[string]any
+		reviewDaemonTool = func(_, _ string, args map[string]any) (json.RawMessage, error) {
+			gotArgs = args
+			return json.RawMessage(`{"verdict":"APPROVE","summary":"APPROVE: no findings across 0 changed file(s)","total":0,"comments":[],"file_risk":[]}`), nil
+		}
+		cmd, _ := newReviewTestCmd(t)
+		reviewDiff = emptyFile
+		require.NoError(t, runReview(cmd, nil))
+		val, present := gotArgs["diff"]
+		require.True(t, present, "--diff empty.patch must always set diff key so daemon does not fall back to --scope unstaged")
+		require.Equal(t, "", val)
+	})
+
+	t.Run("post_review", func(t *testing.T) {
+		orig := reviewDaemonTool
+		t.Cleanup(func() { reviewDaemonTool = orig })
+		var gotArgs map[string]any
+		reviewDaemonTool = func(_, _ string, args map[string]any) (json.RawMessage, error) {
+			gotArgs = args
+			return json.RawMessage(`{"posted":0,"skipped":0,"redacted":0,"dry_run":true}`), nil
+		}
+		cmd, _ := newReviewTestCmd(t)
+		reviewPost = true
+		reviewPR = 7
+		reviewDryRun = true
+		reviewDiff = emptyFile
+		require.NoError(t, runReview(cmd, nil))
+		val, present := gotArgs["diff"]
+		require.True(t, present, "--post --diff empty.patch must always set diff key")
+		require.Equal(t, "", val)
+	})
+}
