@@ -139,6 +139,8 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		var targetID string
 		if expr, ok := rustStaticReceiverChain(e); ok {
 			targetID = idx.resolveStaticReceiverChain(g, e, caller, expr)
+		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
+			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
 		} else {
 			targetID = idx.resolve(e, caller)
 		}
@@ -981,8 +983,8 @@ func (idx *rustScopeIndex) callerShadows(callerID, name string) bool {
 }
 
 // selectorCallName extracts the method name from a selector-call
-// placeholder target of the form `unresolved::*.<name>` (or the
-// per-repo `<repo>::unresolved::*.<name>` form).
+// placeholder, either `*.<name>` or `rust_self_field/self.<field>.<name>`.
+// graph.UnresolvedName also handles repo-prefixed placeholders.
 func selectorCallName(to string) string {
 	name := graph.UnresolvedName(to)
 	if name == "" {

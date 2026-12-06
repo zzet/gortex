@@ -132,6 +132,7 @@ type rustDeferredCall struct {
 	name          string
 	receiver      string // selector receiver text (empty for plain/path calls)
 	receiverChain string // qualified factory followed by method names, from the AST
+	selfField     string // parsed, whitespace-independent self-rooted field chain
 	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
 	line          int
 	isSelector    bool
@@ -328,6 +329,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				name:          m.Captures["callm.method"].Text,
 				receiver:      m.Captures["callm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
+				selfField:     rustSelfFieldReceiver(m.Captures["callm.receiver"].Node, src),
 				line:          expr.StartLine + 1,
 				isSelector:    true,
 				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -370,6 +372,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				name:          m.Captures["callgm.method"].Text,
 				receiver:      m.Captures["callgm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
+				selfField:     rustSelfFieldReceiver(m.Captures["callgm.receiver"].Node, src),
 				line:          expr.StartLine + 1,
 				isSelector:    true,
 				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -494,7 +497,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				From: callerID, To: graph.UnresolvedMarker + target,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
-			if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
+			if c.selfField != "" {
+				// The Rust scope pass walks the field types. An unknown field
+				// receiver cannot borrow the enclosing impl's method owner.
+				edge.Meta = map[string]any{"rust_recv_expr": c.selfField}
+				edge.To = "unresolved::rust_self_field/" + c.selfField + "." + c.name
+			} else if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 				chainType := resolveChainType(c.receiver, tenv, result)
@@ -514,16 +522,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 					edge.Meta = map[string]any{}
 				}
 				edge.Meta["rust_recv"] = c.receiver
-			} else if _, hasType := edge.Meta["receiver_type"]; !hasType &&
-				strings.HasPrefix(c.receiver, "self.") && !strings.ContainsAny(c.receiver, "()[]") {
-				// A field-access receiver rooted at self (self.config.line_term
-				// .method()). Its type can't be read from a single param/local,
-				// but the scope resolver can walk the struct field types from the
-				// enclosing impl type. Record the chain so it can.
-				if edge.Meta == nil {
-					edge.Meta = map[string]any{}
-				}
-				edge.Meta["rust_recv_expr"] = c.receiver
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			stampRustMacroOrigin(edge, c)
@@ -627,6 +625,9 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		}
 		applyRustFnQualifiers(meta, def.Node, src)
 		applyRustScopeMod(meta, def.Node, src)
+		if impl := def.Node.Parent().Parent(); rustAtFileRoot(impl) {
+			meta["rust_file_root"] = true
+		}
 		if doc != "" {
 			meta["doc"] = doc
 		}
@@ -1470,6 +1471,9 @@ func (e *RustExtractor) emitTrait(m parser.QueryResult, filePath, fileID string,
 		meta["doc"] = doc
 	}
 	meta["type_flavor"] = "trait"
+	if rustAtFileRoot(def.Node) {
+		meta["rust_file_root"] = true
+	}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindInterface, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
@@ -1546,6 +1550,9 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 	meta := map[string]any{
 		"receiver":   ownerName,
 		"visibility": rustVisibility(def.Node, src),
+	}
+	if ownerNode.Type() == "struct_item" && rustAtFileRoot(ownerNode) {
+		meta["rust_file_root"] = true
 	}
 	if t := def.Node.ChildByFieldName("type"); t != nil {
 		meta["field_type"] = strings.TrimSpace(t.Content(src))
