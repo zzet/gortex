@@ -284,6 +284,10 @@ func (s *Store) streamScopedFileEdges(query string, args []any, maxID int64, yie
 	idQuery := strings.Replace(query, "SELECT e.id, "+lookupQualifiedEdgeCols, "SELECT e.id", 1)
 	idQuery = strings.TrimSuffix(idQuery, " LIMIT ?")
 	rows, err := s.db.Query(idQuery, append(append([]any(nil), args...), int64(0), maxID)...)
+	if isNoSuchIndexErr(err) {
+		unhinted := strings.NewReplacer(" INDEXED BY edges_by_file", "", " INDEXED BY nodes_by_file", "", " INDEXED BY edges_by_from", "").Replace(idQuery)
+		rows, err = s.db.Query(unhinted, append(append([]any(nil), args...), int64(0), maxID)...)
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return false
@@ -824,7 +828,12 @@ func (s *Store) scopedEdgeFileProvenanceCanonical(
 		` AND n.view_gen = ? AND e.view_gen = n.view_gen` +
 		` AND e.id <= ? AND e.file_path <> n.file_path LIMIT 1)`
 	var canonical bool
-	if err := s.db.QueryRow(query, args...).Scan(&canonical); err != nil {
+	err := s.db.QueryRow(query, args...).Scan(&canonical)
+	if isNoSuchIndexErr(err) {
+		unhinted := strings.NewReplacer(" INDEXED BY nodes_by_file", "", " INDEXED BY edges_by_from", "").Replace(query)
+		err = s.db.QueryRow(unhinted, args...).Scan(&canonical)
+	}
+	if err != nil {
 		panicOnFatal(err)
 		return false
 	}

@@ -626,10 +626,19 @@ func (mi *MultiIndexer) withRepositoryOutputGenerationSource(
 	repoPrefix string,
 	entry OutputMutationEntry,
 	fn func(observe func(*OutputSourceContent)) error,
-) error {
+) (retErr error) {
 	if fn == nil {
 		return nil
 	}
+	defer func() {
+		if ownsColdCompletion(entry) && retErr != nil {
+			mi.mu.RLock()
+			if idx := mi.indexers[repoPrefix]; idx != nil {
+				idx.coldCompletionReady.Store(false)
+			}
+			mi.mu.RUnlock()
+		}
+	}()
 	target := legacyOutputTargetFor(
 		outputStoreIdentity(mi.graph), repoPrefix, mi.repoRootPath(repoPrefix), "prefix:"+repoPrefix)
 	receipt, err := mi.outputGenerationAuthority().Begin(ctx, entry, target)
@@ -680,7 +689,7 @@ func (mi *MultiIndexer) withRepositoryOutputGenerationSource(
 	// As on the Indexer's own lane, the accept closes the windows of the rows
 	// it accepts as it commits; whatever a failed accept leaves open closes
 	// after it.
-	acceptErr := mi.acceptInstalledContractCoreInputs(ctx, repoPrefix)
+	acceptErr := mi.acceptInstalledContractCoreInputs(ctx, repoPrefix, ownsColdCompletion(entry))
 	mi.endInstalledContractCoreWrites(repoPrefix)
 	return acceptErr
 }
@@ -2149,7 +2158,7 @@ func (idx *Indexer) withOutputGenerationSource(
 	ctx context.Context,
 	entry OutputMutationEntry,
 	fn func(observe func(*OutputSourceContent)) error,
-) error {
+) (retErr error) {
 	if fn == nil {
 		return nil
 	}
@@ -2159,6 +2168,12 @@ func (idx *Indexer) withOutputGenerationSource(
 		return err
 	}
 	current := idx
+	completeCold := ownsColdCompletion(entry)
+	defer func() {
+		if completeCold && retErr != nil && current != nil {
+			current.coldCompletionReady.Store(false)
+		}
+	}()
 	if idx.contractCoreRuntime.Load() != nil && entry != OutputEntryRepositoryTopology {
 		// Point/watch doors use the live executor after acquiring their lane.
 		// Topology admission owns its explicit candidate before registration:
@@ -2223,12 +2238,19 @@ func (idx *Indexer) withOutputGenerationSource(
 	}
 	// Complete has validated the existing source/output authority. Contract
 	// eligibility cannot be acknowledged by the inner mutation body earlier.
-	if journal := current.contractCoreInputs; journal != nil {
-		if contractCoreAcceptHeld(current.repoPrefix) {
+	if contractCoreAcceptHeld(current.repoPrefix) {
+		if journal := current.contractCoreInputs; journal != nil {
 			journal.settle()
 			journal.written()
-			return nil
 		}
+		return nil
+	}
+	if completeCold {
+		if err := current.prepareColdCompletionAcceptance(ctx); err != nil {
+			return err
+		}
+	}
+	if journal := current.contractCoreInputs; journal != nil {
 		// The accept closes the core-write windows of the rows it accepts as
 		// it commits, so a contract job woken by that close reads each row's
 		// final stamp. Closed before the accept, they would wake the job while
@@ -2242,6 +2264,9 @@ func (idx *Indexer) withOutputGenerationSource(
 		if hooks := current.contractCoreRuntime.Load(); hooks != nil && hooks.Published != nil {
 			hooks.Published(ctx, current.repoPrefix, "")
 		}
+	}
+	if completeCold {
+		return current.publishColdCompletion(ctx)
 	}
 	return nil
 }

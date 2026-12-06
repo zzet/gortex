@@ -37,10 +37,22 @@ func (idx *Indexer) indexStateTarget(diskTarget graph.Store) graph.Store {
 // RepoIndexStateWriter, so the write is skipped — exactly like the file-mtime
 // ledger.
 func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) {
+	if idx.coldCompletionPending.Load() {
+		if workspaceFP != "" {
+			idx.coldCompletionWorkspaceFP = workspaceFP
+		}
+		return
+	}
+	if err := idx.persistRepoIndexStateChecked(diskTarget, rootAbs, workspaceFP, nodes, edges); err != nil {
+		idx.logger.Warn("persist repo index state failed", zap.String("repo", idx.repoPrefix), zap.Error(err))
+	}
+}
+
+func (idx *Indexer) persistRepoIndexStateChecked(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) error {
 	target := idx.indexStateTarget(diskTarget)
 	w, ok := target.(graph.RepoIndexStateWriter)
 	if !ok {
-		return
+		return nil
 	}
 	sha, dirty := idx.headAndDirty(rootAbs)
 	vers, _ := json.Marshal(extractorVersionsSnapshot())
@@ -54,16 +66,16 @@ func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, works
 		EdgeCount:         edges,
 		ExtractorVersions: string(vers),
 	}
-	if err := w.SetRepoIndexState(st); err != nil {
-		idx.logger.Warn("persist repo index state failed",
-			zap.String("repo", idx.repoPrefix), zap.Error(err))
-	}
+	return w.SetRepoIndexState(st)
 }
 
 // persistExtractorVersion advances one extraction-policy key without
 // restamping unrelated repository provenance. It is used after a scoped warm
 // refresh has proved every stored generated-parser projection current.
 func (idx *Indexer) persistExtractorVersion(lang string) {
+	if idx.coldCompletionPending.Load() {
+		return
+	}
 	r, readOK := idx.graph.(graph.RepoIndexStateReader)
 	w, writeOK := idx.graph.(graph.RepoIndexStateWriter)
 	if !readOK || !writeOK {
