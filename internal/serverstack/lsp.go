@@ -4,10 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
@@ -53,16 +55,102 @@ func LspDisabledSet(providers []config.SemanticProviderConfig, envVar string) ma
 	return out
 }
 
-// RepoLikelyHasTypeScriptIntent reports whether a repo root carries one
-// of the canonical TS/JS project markers, used to decide whether to wire
-// the resolve-time tsserver helper for a tracked repo.
+// RepoLikelyHasTypeScriptIntent reports whether a root marker applies to the
+// whole checkout. Repositories without one can still have nested TS projects.
 func RepoLikelyHasTypeScriptIntent(absRoot string) bool {
-	for _, marker := range []string{"tsconfig.json", "jsconfig.json", "package.json"} {
-		if _, err := os.Stat(filepath.Join(absRoot, marker)); err == nil {
+	return hasProjectFile(absRoot, "tsconfig.json", "jsconfig.json", "package.json")
+}
+
+func hasProjectFile(dir string, markers ...string) bool {
+	for _, marker := range markers {
+		if info, err := os.Stat(filepath.Join(dir, marker)); err == nil && info.Mode().IsRegular() {
 			return true
 		}
 	}
 	return false
+}
+
+// A mixed repository needs a TS resolver only for files inside a declared
+// project. Check ancestors on demand so registering a repository does not walk it.
+type nestedTypeScriptHelper struct {
+	*lsp.ResolverHelper
+	root  string
+	paths *typeScriptProjectPaths
+}
+
+type typeScriptProjectPaths struct {
+	mu   sync.Mutex
+	dirs map[string]bool
+}
+
+// Keep the memo bounded even when a bulk pass visits a very large workspace.
+const maxCachedTypeScriptDirs = 4096
+
+func (h *nestedTypeScriptHelper) ForResolvePass() resolver.LSPHelper {
+	return &nestedTypeScriptHelper{
+		ResolverHelper: h.ResolverHelper,
+		root:           h.root,
+		paths:          &typeScriptProjectPaths{dirs: make(map[string]bool)},
+	}
+}
+
+func (h *nestedTypeScriptHelper) SupportsPath(rel string) bool {
+	if !h.ResolverHelper.SupportsPath(rel) || !filepath.IsLocal(rel) {
+		return false
+	}
+	dir := filepath.Dir(filepath.Clean(rel))
+	var dirs map[string]bool
+	if h.paths != nil {
+		h.paths.mu.Lock()
+		defer h.paths.mu.Unlock()
+		dirs = h.paths.dirs
+		if supported, known := dirs[dir]; known {
+			return supported
+		}
+	}
+	for component := range strings.SplitSeq(filepath.ToSlash(dir), "/") {
+		if tsalias.SkipDirName(component) {
+			if dirs != nil && len(dirs) < maxCachedTypeScriptDirs {
+				dirs[dir] = false
+			}
+			return false
+		}
+	}
+	// Share both hits and misses across files and sibling directories. A
+	// nearer config can change the verdict, so only memoize paths we visit.
+	ancestor := dir
+	var supported bool
+	for {
+		if cached, known := dirs[ancestor]; known {
+			supported = cached
+			break
+		}
+		if ancestor == "." {
+			supported = RepoLikelyHasTypeScriptIntent(h.root)
+			break
+		}
+		if hasProjectFile(filepath.Join(h.root, ancestor), "tsconfig.json", "jsconfig.json") {
+			supported = true
+			break
+		}
+		ancestor = filepath.Dir(ancestor)
+	}
+	if dirs != nil {
+		for current := dir; len(dirs) < maxCachedTypeScriptDirs; current = filepath.Dir(current) {
+			dirs[current] = supported
+			if current == ancestor {
+				break
+			}
+		}
+	}
+	return supported
+}
+
+func (h *nestedTypeScriptHelper) Definition(rel string, line int, name string) (string, int, bool) {
+	if !h.SupportsPath(rel) {
+		return "", 0, false
+	}
+	return h.ResolverHelper.Definition(rel, line, name)
 }
 
 // RepoLikelyHasPythonIntent reports whether a repo root carries one of the
@@ -157,6 +245,9 @@ func BuildResolverLSPHelperForRepo(router *lsp.Router, absRoot string, poolSize 
 
 	var helpers []resolver.LSPHelper
 	var specs []string
+	tsSpec := preferredSpecName(func(spec *lsp.ServerSpec) bool {
+		return router.SpecAvailable(spec.Name)
+	}, ".ts")
 	add := func(name string, enabled bool) {
 		if !enabled {
 			return
@@ -165,11 +256,16 @@ func BuildResolverLSPHelperForRepo(router *lsp.Router, absRoot string, poolSize 
 		if spec == nil || !router.Available(spec) {
 			return
 		}
-		helpers = append(helpers, BuildResolverLSPHelper(router, spec, absRoot, poolSize, logger))
+		base := BuildResolverLSPHelper(router, spec, absRoot, poolSize, logger)
+		var helper resolver.LSPHelper = base
+		if name == tsSpec && !RepoLikelyHasTypeScriptIntent(absRoot) {
+			helper = &nestedTypeScriptHelper{ResolverHelper: base, root: absRoot}
+		}
+		helpers = append(helpers, helper)
 		specs = append(specs, name)
 	}
 
-	add(preferredSpecName(router.Available, ".ts"), RepoLikelyHasTypeScriptIntent(absRoot))
+	add(tsSpec, router.SpecAvailable(tsSpec))
 	add(preferredSpecName(router.Available, ".py"), RepoLikelyHasPythonIntent(absRoot))
 	// C# is opt-in (CSharpResolverEnv): the Roslyn workspace load behind the
 	// helper is far heavier than the TS/Python servers'.

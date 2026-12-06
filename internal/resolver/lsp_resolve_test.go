@@ -70,6 +70,64 @@ func hasSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
 
+type passTrackingLSPHelper struct {
+	*fakeLSPHelper
+	passes []*fakeLSPHelper
+}
+
+func (h *passTrackingLSPHelper) ForResolvePass() LSPHelper {
+	pass := &fakeLSPHelper{exts: h.exts, defs: h.defs}
+	h.passes = append(h.passes, pass)
+	return pass
+}
+
+func TestResolveAllAndInterleavedEditUseSeparateLSPPasses(t *testing.T) {
+	t.Setenv("GORTEX_RESOLVE_CHUNK", "1")
+	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "1")
+	g := graph.New()
+	const defPath = "pkg/definition.ts"
+	const defID = defPath + "::decode"
+	g.AddNode(&graph.Node{ID: defID, Kind: graph.KindFunction, Name: "decode", Language: "typescript",
+		FilePath: defPath, StartLine: 20, EndLine: 22, RepoPrefix: "repo"})
+	helper := &passTrackingLSPHelper{fakeLSPHelper: &fakeLSPHelper{defs: make(map[lspKey]lspAnswer)}}
+	addCaller := func(path string) string {
+		g.AddNode(&graph.Node{ID: path, Kind: graph.KindFile, Name: path, Language: "typescript",
+			FilePath: path, RepoPrefix: "repo"})
+		id := path + "::invoke"
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: "invoke", Language: "typescript",
+			FilePath: path, StartLine: 3, EndLine: 7, RepoPrefix: "repo"})
+		g.AddEdge(&graph.Edge{From: id, To: graph.UnresolvedMarker + "decode", Kind: graph.EdgeCalls,
+			FilePath: path, Line: 5})
+		helper.defs[lspKey{path: path, line: 5, name: "decode"}] = lspAnswer{defPath: defPath, defLine: 20}
+		return id
+	}
+	first, second := addCaller("pkg/cold_a.ts"), addCaller("pkg/cold_b.ts")
+	r := New(g)
+	r.SetLSPHelper(helper)
+	var edited string
+	r.chunkYieldHook = func() {
+		if edited == "" {
+			const path = "pkg/edit.ts"
+			edited = addCaller(path)
+			r.ResolveFileAndIncoming(path)
+		}
+	}
+	r.ResolveAll()
+
+	require.NotEmpty(t, edited)
+	require.Len(t, helper.passes, 2)
+	require.Equal(t, 2, helper.passes[0].calls)
+	require.Equal(t, 1, helper.passes[1].calls)
+	require.Zero(t, helper.calls)
+	require.Same(t, helper, r.LSPHelper())
+	for _, id := range []string{first, second, edited} {
+		edges := g.GetOutEdges(id)
+		require.Len(t, edges, 1)
+		require.Equal(t, defID, edges[0].To)
+		require.Equal(t, graph.OriginLSPResolved, edges[0].Origin)
+	}
+}
+
 // TestLSPHotPath_BarrelReExport — the canonical case the heuristic
 // loses: a method called by selector through a barrel re-export. The
 // AST resolver can find a same-named target anywhere in the repo
