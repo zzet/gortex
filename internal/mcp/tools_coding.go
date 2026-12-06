@@ -889,23 +889,35 @@ func (s *Server) suggestSymbolIDs(ctx context.Context, id string) string {
 }
 
 func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
-	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
-	}
-	ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, id)
-
-	if parts := strings.SplitN(id, "::", 2); len(parts) == 2 {
-		ctx, err = s.ensureProjected(ctx, []string{parts[0]})
-		if err != nil {
-			if errors.Is(err, errProjectedSourceMoved) {
-				return nil, err
-			}
-			return mcp.NewToolResultError(err.Error()), nil
+	var node *graph.Node
+	var id string
+	view := requestViewFromContext(ctx)
+	linked := view != nil && view.linkedSymbolSource != nil
+	if linked {
+		node = view.linkedSymbolSource.node
+		id = node.ID
+		snapshot, _ := overlayRequestSnapshotFromContext(ctx)
+		if req.GetString("id", "") != id || OverlayViewFromContext(ctx) != nil || (snapshot != nil && len(snapshot.files) != 0) {
+			return linkedSymbolSourcePending(), nil
 		}
+	} else {
+		var err error
+		id, err = s.symbolIDArg(ctx, req)
+		if err != nil {
+			return mcp.NewToolResultError("id is required"), nil
+		}
+		ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, id)
+		if file, _, ok := strings.Cut(id, "::"); ok {
+			ctx, err = s.ensureProjected(ctx, []string{file})
+			if err != nil {
+				if errors.Is(err, errProjectedSourceMoved) {
+					return nil, err
+				}
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
+		node = s.engineFor(ctx).GetSymbol(id)
 	}
-
-	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil || !s.nodeInSessionScope(ctx, node) {
 		// During bulk admission, a miss and a scoped-out node must carry
 		// the same retryable result. Suggestions need the missing indexes.
@@ -999,6 +1011,9 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		}
 		ns, err := s.readNodeSource(ctx, node, absPath)
 		if err != nil {
+			if linked {
+				return linkedSymbolSourcePending(), nil
+			}
 			if errors.Is(err, errProjectedSourceMoved) {
 				return nil, err
 			}

@@ -525,6 +525,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// These nonpaginated reads commit their existing bookkeeping buffer
 		// only after the last ownership check, including decorator-time I/O.
 		if auditedProjectionRead && hErr == nil && res != nil && !res.IsError {
+			if view != nil && view.linkedSymbolSource != nil && !s.validateLinkedSymbolSource(ctx, view) {
+				return linkedSymbolSourcePending(), nil
+			}
 			if err := validateRequestProjections(ctx); err != nil {
 				if !requireExactView {
 					if pending, pendingErr := terminalPending(ctx, req, err); pending != nil || pendingErr != nil {
