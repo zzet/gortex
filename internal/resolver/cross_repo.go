@@ -2517,6 +2517,10 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 }
 
 func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string, stats *CrossRepoStats) {
+	if _, ok := rustStaticReceiverChain(e); ok {
+		stats.Unresolved++
+		return
+	}
 	candidates := cr.scopedCandidates(e, methodName)
 	if len(candidates) == 0 {
 		stats.Unresolved++

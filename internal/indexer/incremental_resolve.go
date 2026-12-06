@@ -665,6 +665,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
+	rustParentGlob                                    bool
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
@@ -673,6 +674,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustPath:         stringMeta(e.Meta, "rust_path"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
+		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 	}
 }
 
@@ -707,7 +709,8 @@ func reuseIdentifier(target string) string {
 		return ""
 	case strings.HasPrefix(target, "import::"),
 		strings.HasPrefix(target, "pyrel::"),
-		strings.HasPrefix(target, "grpc::"):
+		strings.HasPrefix(target, "grpc::"),
+		strings.HasPrefix(target, "rust_self_field/"):
 		return ""
 	}
 	return target

@@ -1,7 +1,6 @@
 package analysis
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -125,9 +123,10 @@ const (
 // Path is the file's post-change path, or its pre-change path when the change
 // removed it; PreviousPath is set only for a rename.
 type FileChange struct {
-	Path         string         `json:"path"`
-	PreviousPath string         `json:"previous_path,omitempty"`
-	Kind         FileChangeKind `json:"change_kind"`
+	Path          string         `json:"path"`
+	PreviousPath  string         `json:"previous_path,omitempty"`
+	Kind          FileChangeKind `json:"change_kind"`
+	SkipGraphJoin bool           `json:"-"`
 }
 
 // ChangedSymbol is a symbol affected by a git diff hunk.
@@ -189,8 +188,11 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 		return nil, gitDiffFailure(ctx, repoRoot, err)
 	}
 
-	hunks, files := parseDiffFiles(string(output))
-	return joinHunksToSymbolsContext(ctx, g, repoPrefix, hunks, files)
+	parsed := ParseUnifiedDiff(string(output))
+	hunks, files := ReportHunksAndChanges(parsed)
+	spans := MatchSpansFromParsed(parsed)
+	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
+	return res, err
 }
 
 // JoinDiffSymbolsContext maps a file-only diff (MapGitDiffContext with a nil
@@ -283,17 +285,59 @@ func joinFileNodesContext(ctx context.Context, g graph.Reader, repoPrefix, file 
 	return JoinFileNodes(g, repoPrefix, file, RepoRelativePath)
 }
 
-func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix string, hunks []DiffHunk, files []FileChange) (*DiffResult, error) {
+// isSharedAnnotation distinguishes a synthetic name index from a real
+// annotation declaration. The index's line is a use site, not a definition.
+func isSharedAnnotation(n *graph.Node) bool {
+	synthetic, _ := n.Meta["synthetic"].(bool)
+	return synthetic && n.Meta["kind"] == "annotation"
+}
+
+// MapDiffSpansContext maps diff MatchSpans and FileChanges to symbols in g
+// while keeping clean reportHunks on the returned DiffResult.
+//
+// File node lookups are memoized per unique file path so multi-hunk diffs and
+// vanished entries query g at most once per file. lookedUpIndexed records every
+// file path queried against g (value true iff g returned at least one node), so
+// callers can distinguish "queried and absent" from "not queried".
+func MapDiffSpansContext(
+	ctx context.Context,
+	g graph.Reader,
+	repoPrefix string,
+	matchSpans []MatchSpan,
+	reportHunks []DiffHunk,
+	files []FileChange,
+) (*DiffResult, map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	result := &DiffResult{Hunks: hunks, FileChanges: files}
+	result := &DiffResult{Hunks: reportHunks, FileChanges: files}
 
 	fileSet := make(map[string]bool)
 	symbolSeen := make(map[string]bool)
+	nodesByFile := make(map[string][]*graph.Node)
+	lookedUpIndexed := make(map[string]bool)
+
+	lookupFile := func(file string) ([]*graph.Node, error) {
+		if nodes, ok := nodesByFile[file]; ok {
+			return nodes, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		nodes := joinFileNodesContext(ctx, g, repoPrefix, file)
+		nodesByFile[file] = nodes
+		lookedUpIndexed[file] = len(nodes) > 0
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nodes, nil
+	}
+
+	type annotationSite struct{ start, end int }
+	annotationSites := make(map[string]map[string][]annotationSite)
 
 	addSymbol := func(n *graph.Node) {
-		if n.Kind == graph.KindFile || symbolSeen[n.ID] {
+		if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
 			return
 		}
 		symbolSeen[n.ID] = true
@@ -306,24 +350,77 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 		})
 	}
 
-	for _, hunk := range hunks {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	for _, h := range reportHunks {
+		if h.FilePath != "" {
+			fileSet[h.FilePath] = true
 		}
-		fileSet[hunk.FilePath] = true
+	}
 
+	for _, span := range matchSpans {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if span.FilePath != "" {
+			fileSet[span.FilePath] = true
+		}
 		// A nil reader requests file-only metadata, not a substitute graph.
-		if g == nil {
+		if g == nil || span.FilePath == "" {
 			continue
 		}
-		// Find symbols whose line range overlaps the hunk
-		for _, n := range joinFileNodesContext(ctx, g, repoPrefix, hunk.FilePath) {
+		// Find symbols whose line range overlaps the span.
+		fileKey := GraphKey(repoPrefix, span.FilePath, RepoRelativePath)
+		nodes, err := lookupFile(span.FilePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, n := range nodes {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			// Check if symbol's line range overlaps with the hunk
-			if n.StartLine <= hunk.EndLine && n.EndLine >= hunk.StartLine {
+			if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
+				continue
+			}
+			if span.Overlaps(n.StartLine, n.EndLine) {
 				addSymbol(n)
+				continue
+			}
+			// An attribute may precede the declaration range. Walk from the
+			// owner: a shared annotation index node can live in another file.
+			byOwner, ok := annotationSites[fileKey]
+			if !ok {
+				byOwner = make(map[string][]annotationSite)
+				ids := make([]string, 0, len(nodes))
+				for _, owner := range nodes {
+					if owner.Kind != graph.KindFile && !isSharedAnnotation(owner) && !symbolSeen[owner.ID] {
+						ids = append(ids, owner.ID)
+					}
+				}
+				for id, edges := range g.GetOutEdgesByNodeIDs(ids) {
+					if err := ctx.Err(); err != nil {
+						return nil, nil, err
+					}
+					for _, e := range edges {
+						if e != nil && e.Kind == graph.EdgeAnnotated && e.FilePath == fileKey {
+							end := e.Line
+							switch n := e.Meta["annotation_end_line"].(type) {
+							case int:
+								end = max(end, n)
+							case int64:
+								end = max(end, int(n))
+							case float64:
+								end = max(end, int(n))
+							}
+							byOwner[id] = append(byOwner[id], annotationSite{e.Line, end})
+						}
+					}
+				}
+				annotationSites[fileKey] = byOwner
+			}
+			for _, site := range byOwner[n.ID] {
+				if span.Overlaps(site.start, site.end) {
+					addSymbol(n)
+					break
+				}
 			}
 		}
 	}
@@ -335,7 +432,7 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 	// those symbols are taken whole rather than by overlap.
 	for _, fc := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if fc.Path != "" {
 			fileSet[fc.Path] = true
@@ -348,12 +445,16 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 			continue
 		}
 		fileSet[vanished] = true
-		if g == nil {
+		if g == nil || fc.SkipGraphJoin {
 			continue
 		}
-		for _, n := range joinFileNodesContext(ctx, g, repoPrefix, vanished) {
+		nodes, err := lookupFile(vanished)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, n := range nodes {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			addSymbol(n)
 		}
@@ -365,9 +466,23 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 	sort.Strings(result.ChangedFiles)
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return result, nil
+	return result, lookedUpIndexed, nil
+}
+
+func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix string, hunks []DiffHunk, files []FileChange) (*DiffResult, error) {
+	spans := make([]MatchSpan, len(hunks))
+	for i, h := range hunks {
+		spans[i] = MatchSpan{
+			FilePath:  h.FilePath,
+			StartLine: h.StartLine,
+			EndLine:   h.EndLine,
+			Deleted:   h.Deleted,
+		}
+	}
+	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
+	return res, err
 }
 
 // GitDiffArgs builds the `git diff` argv for a scope ("unstaged", "staged",
@@ -436,101 +551,7 @@ func ParseDiffHunks(output string) []DiffHunk {
 // lines are skipped; the new-side line counter only advances on added/context.
 // Keys match DiffHunk.FilePath (cleaned, relative) so a hunk and its lines join.
 func parseDiffLines(output string) map[string][]HunkLine {
-	lines := make(map[string][]HunkLine)
-	var currentFile string
-	var newLine int
-
-	scanner := bufio.NewScanner(strings.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		if strings.HasPrefix(line, "+++ b/") {
-			currentFile = cleanDiffPath(strings.TrimPrefix(line, "+++ b/"))
-			newLine = 0
-			continue
-		}
-		if strings.HasPrefix(line, "+++ /dev/null") {
-			currentFile = ""
-			newLine = 0
-			continue
-		}
-		// Skip the remaining diff-header lines so their leading +/-/space never
-		// leaks into the hunk body.
-		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "diff ") ||
-			strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "new file") ||
-			strings.HasPrefix(line, "deleted file") || strings.HasPrefix(line, "rename ") ||
-			strings.HasPrefix(line, "similarity ") || strings.HasPrefix(line, "old mode") ||
-			strings.HasPrefix(line, "new mode") || strings.HasPrefix(line, "copy ") {
-			continue
-		}
-
-		if strings.HasPrefix(line, "@@") {
-			if currentFile == "" {
-				continue
-			}
-			start, ok := parseNewStart(line)
-			if !ok {
-				continue
-			}
-			newLine = start
-			continue
-		}
-
-		if currentFile == "" || newLine == 0 {
-			continue
-		}
-
-		switch {
-		case strings.HasPrefix(line, "+"):
-			lines[currentFile] = append(lines[currentFile], HunkLine{
-				NewLine: newLine,
-				Side:    "+",
-				Text:    line[1:],
-			})
-			newLine++
-		case strings.HasPrefix(line, "-"):
-			// Removed line — no new-side position, do not advance.
-		case strings.HasPrefix(line, "\\"):
-			// "\ No newline at end of file" marker — not a content line.
-		default:
-			// Context line (leading space), or a bare blank context line.
-			text := line
-			if strings.HasPrefix(line, " ") {
-				text = line[1:]
-			}
-			lines[currentFile] = append(lines[currentFile], HunkLine{
-				NewLine: newLine,
-				Side:    " ",
-				Text:    text,
-			})
-			newLine++
-		}
-	}
-
-	return lines
-}
-
-// parseNewStart extracts the new-side starting line from a "@@ -a,b +c,d @@"
-// hunk header.
-func parseNewStart(line string) (int, bool) {
-	parts := strings.SplitN(line, "@@", 3)
-	if len(parts) < 2 {
-		return 0, false
-	}
-	for _, f := range strings.Fields(strings.TrimSpace(parts[1])) {
-		if !strings.HasPrefix(f, "+") {
-			continue
-		}
-		f = strings.TrimPrefix(f, "+")
-		rangeP := strings.SplitN(f, ",", 2)
-		start, err := strconv.Atoi(rangeP[0])
-		if err != nil {
-			return 0, false
-		}
-		return start, true
-	}
-	return 0, false
+	return NewSideLinesFromParsed(ParseUnifiedDiff(output))
 }
 
 // MapGitDiffWithLines mirrors MapGitDiff but uses a context-bearing diff so it
@@ -555,11 +576,15 @@ func MapGitDiffWithLines(g graph.Reader, repoRoot, repoPrefix, scope, baseRef st
 		return nil, nil, gitDiffFailure(ctx, repoRoot, err)
 	}
 
-	text := string(output)
-	hunks, files := parseDiffFiles(text)
-	lines := parseDiffLines(text)
-
-	return joinHunksToSymbols(g, repoPrefix, hunks, files), lines, nil
+	parsed := ParseUnifiedDiff(string(output))
+	hunks, files := ReportHunksAndChanges(parsed)
+	spans := MatchSpansFromParsed(parsed)
+	lines := NewSideLinesFromParsed(parsed)
+	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
+	if err != nil {
+		return nil, nil, err
+	}
+	return res, lines, nil
 }
 
 // parseDiffHunks returns only the changed line ranges. Callers that need to
@@ -570,128 +595,11 @@ func parseDiffHunks(output string) []DiffHunk {
 	return hunks
 }
 
-// fileDiffState accumulates the header facts parseDiffFiles has seen for the
-// diff entry it is currently inside.
-type fileDiffState struct {
-	oldPath string
-	newPath string
-	added   bool
-	deleted bool
-	renamed bool
-}
-
-// change projects the accumulated header facts onto a FileChange. Rename is
-// checked first: a rename carries both an old and a new path, and describing
-// it as a delete of one plus an add of the other loses the link between them.
-func (s fileDiffState) change() FileChange {
-	switch {
-	case s.renamed:
-		return FileChange{Path: s.newPath, PreviousPath: s.oldPath, Kind: FileRenamed}
-	case s.deleted:
-		return FileChange{Path: s.oldPath, Kind: FileDeleted}
-	case s.added:
-		return FileChange{Path: s.newPath, Kind: FileAdded}
-	default:
-		return FileChange{Path: s.newPath, Kind: FileModified}
-	}
-}
-
 // parseDiffFiles walks unified diff output and returns the changed line ranges
 // together with a file-level record for every entry in the diff — including
 // the entries that carry no hunk at all.
-//
-// Anchoring only on "+++ b/" and "@@" — the pre-fix parser — silently drops
-// two change kinds that are squarely inside every scope this package serves:
-//
-//   - a deleted file, whose new side is "+++ /dev/null", so clearing the
-//     current path there also skips the "@@" that follows it;
-//   - a 100%-similar rename, which git reports with "rename from"/"rename to"
-//     headers and no "@@" header whatsoever.
-//
-// Both produced zero hunks, so the file never reached ChangedFiles and its
-// symbols never reached ChangedSymbols: a delete-only or rename-only change
-// read as an empty diff. Deletes are therefore parsed off the old side and
-// renames off their rename headers.
 func parseDiffFiles(output string) ([]DiffHunk, []FileChange) {
-	var (
-		hunks   []DiffHunk
-		changes []FileChange
-		cur     fileDiffState
-		inEntry bool
-	)
-
-	flush := func() {
-		if !inEntry {
-			return
-		}
-		if change := cur.change(); change.Path != "" {
-			changes = append(changes, change)
-		}
-	}
-
-	scanner := bufio.NewScanner(strings.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		switch {
-		case strings.HasPrefix(line, "diff --git "):
-			flush()
-			cur = fileDiffState{}
-			inEntry = true
-			// Only a same-path header parses unambiguously (see
-			// parseDiffGitPaths). Every other entry shape carries an
-			// explicit ---/+++ or rename header below, which overrides this.
-			cur.oldPath = parseDiffGitPaths(line)
-			cur.newPath = cur.oldPath
-			continue
-		case strings.HasPrefix(line, "deleted file mode "):
-			cur.deleted = true
-			continue
-		case strings.HasPrefix(line, "new file mode "):
-			cur.added = true
-			continue
-		case strings.HasPrefix(line, "rename from "):
-			cur.renamed = true
-			cur.oldPath = cleanDiffPath(strings.TrimPrefix(line, "rename from "))
-			continue
-		case strings.HasPrefix(line, "rename to "):
-			cur.renamed = true
-			cur.newPath = cleanDiffPath(strings.TrimPrefix(line, "rename to "))
-			continue
-		case strings.HasPrefix(line, "--- a/"):
-			cur.oldPath = cleanDiffPath(strings.TrimPrefix(line, "--- a/"))
-			continue
-		case strings.HasPrefix(line, "--- /dev/null"):
-			cur.added = true
-			continue
-		case strings.HasPrefix(line, "+++ b/"):
-			cur.newPath = cleanDiffPath(strings.TrimPrefix(line, "+++ b/"))
-			continue
-		case strings.HasPrefix(line, "+++ /dev/null"):
-			cur.deleted = true
-			continue
-		case !strings.HasPrefix(line, "@@"):
-			continue
-		}
-
-		// A deleted file has no new side, so its only line numbers are
-		// old-side — and they span exactly the lines the file used to hold,
-		// which is what joins the symbols the graph still indexes for it.
-		if cur.deleted && !cur.renamed {
-			if hunk := parseHunkHeader(line, cur.oldPath, "-"); hunk != nil {
-				hunk.Deleted = true
-				hunks = append(hunks, *hunk)
-			}
-			continue
-		}
-		if hunk := parseHunkHeader(line, cur.newPath, "+"); hunk != nil {
-			hunks = append(hunks, *hunk)
-		}
-	}
-	flush()
-
-	return hunks, changes
+	return ReportHunksAndChanges(ParseUnifiedDiff(output))
 }
 
 // cleanDiffPath normalizes a path lifted out of a diff header. It is the one
@@ -713,16 +621,9 @@ func cleanDiffPath(p string) string {
 	return path.Clean(filepath.ToSlash(p))
 }
 
-// parseDiffGitPaths recovers the path from a "diff --git a/P b/P" header. It is
-// the only path source for an entry that carries no ---/+++ and no rename
-// header — a mode-only change (chmod) is the common case.
-//
-// The header is ambiguous in general: git separates the two paths with a bare
-// space, which a path may itself contain. When both sides name the same file
-// the line is exactly "a/P b/P", so P is recoverable by length regardless of
-// its spaces. When they differ, the entry is a rename or a copy and carries
-// explicit rename headers, so this returns "" and lets those win.
-func parseDiffGitPaths(line string) string {
+// parseDiffGitRawPath recovers the raw (uncleaned) path from a same-path
+// "diff --git a/P b/P" header so path-safety checks can run before cleanDiffPath.
+func parseDiffGitRawPath(line string) string {
 	rest := strings.TrimPrefix(line, "diff --git ")
 	// Git quotes paths containing control or non-ASCII bytes; decoding that
 	// quoting here would be guesswork, and every quoted entry that matters
@@ -739,49 +640,10 @@ func parseDiffGitPaths(line string) string {
 	if !strings.HasPrefix(next, " b/") || next[3:] != old {
 		return ""
 	}
-	return cleanDiffPath(old)
+	return old
 }
 
-// parseHunkHeader reads one "@@ -old,count +new,count @@" header and returns
-// the range on the requested side ("+" for the new side, "-" for the old side
-// of a deleted file), attributed to filePath.
-func parseHunkHeader(line, filePath, side string) *DiffHunk {
-	if filePath == "" {
-		return nil
-	}
-	// Format: @@ -old,count +new,count @@
-	parts := strings.SplitN(line, "@@", 3)
-	if len(parts) < 2 {
-		return nil
-	}
-	ranges := strings.TrimSpace(parts[1])
-	fields := strings.Fields(ranges)
-
-	for _, f := range fields {
-		if strings.HasPrefix(f, side) {
-			f = strings.TrimPrefix(f, side)
-			rangeP := strings.SplitN(f, ",", 2)
-			start, err := strconv.Atoi(rangeP[0])
-			if err != nil {
-				continue
-			}
-			count := 1
-			if len(rangeP) > 1 {
-				count, _ = strconv.Atoi(rangeP[1])
-			}
-			if count == 0 {
-				count = 1
-			}
-
-			// Normalize file path to be relative
-			relPath := cleanDiffPath(filePath)
-
-			return &DiffHunk{
-				FilePath:  relPath,
-				StartLine: start,
-				EndLine:   start + count - 1,
-			}
-		}
-	}
-	return nil
+// parseDiffGitPaths recovers the cleaned path from a "diff --git a/P b/P" header.
+func parseDiffGitPaths(line string) string {
+	return cleanDiffPath(parseDiffGitRawPath(line))
 }

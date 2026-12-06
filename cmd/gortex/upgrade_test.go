@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -16,7 +16,9 @@ import (
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/claudecode"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
+	"github.com/zzet/gortex/internal/agents/pi"
 	"github.com/zzet/gortex/internal/testenv"
 )
 
@@ -384,31 +386,47 @@ func TestPostUpgradeStepsDecision(t *testing.T) {
 	})
 }
 
-// TestUpgradeKeepsHookPosture: `gortex upgrade --run` re-runs install from
-// the new binary, whose default posture is deny. A machine installed with
-// --hook-mode=enrich must still be on enrich afterwards.
-func TestUpgradeKeepsHookPosture(t *testing.T) {
+func TestUpgradePreservesEachHostHookSettings(t *testing.T) {
 	home := t.TempDir()
 	testenv.SetHome(t, home)
-	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	for _, key := range []string{"CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "XDG_DATA_HOME"} {
+		t.Setenv(key, "")
+	}
+	env := agents.Env{Home: home, Mode: agents.ModeGlobal, InstallHooks: true, HookMode: "deny", HookCommand: "/g/gortex hook"}
+	opts := agents.ApplyOpts{ForceDetect: true}
 	settings := filepath.Join(home, ".claude", "settings.json")
-	if _, err := claudecode.InstallHookWithMode(io.Discard, settings, claudecode.HookModeEnrich, agents.ApplyOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	args := upgradeMigrateCommand(context.Background(), "/new/gortex").Args
-	if !slices.Contains(args, "--hook-mode=enrich") {
-		t.Fatalf("upgrade re-exec %v drops the installed enrich posture", args)
-	}
+	_, err := claudecode.InstallHookWithMode(io.Discard, settings, claudecode.HookModeEnrich, opts)
+	require.NoError(t, err)
+	openCode := env
+	openCode.HookMode = "nudge"
+	_, err = opencode.New().Apply(openCode, opts)
+	require.NoError(t, err)
+	omp := env
+	omp.HookMode = "consult-unlock"
+	omp.InstallHooks = false
+	_, err = ohmypi.New().Apply(omp, opts)
+	require.NoError(t, err)
 
-	// OpenCode deliberately on deny: one --hook-mode cannot keep both, so
-	// none is passed rather than moving OpenCode to enrich.
-	env := agents.Env{Home: home, Mode: agents.ModeGlobal, InstallHooks: true, HookCommand: "/g/gortex hook"}
-	if _, err := opencode.New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
-		t.Fatal(err)
-	}
-	for _, a := range upgradeMigrateCommand(context.Background(), "/new/gortex").Args {
-		if strings.HasPrefix(a, "--hook-mode") {
-			t.Fatalf("upgrade passed %s although Claude Code and OpenCode disagree", a)
-		}
-	}
+	piSidecar := pi.GlobalSidecarPath(home)
+	require.NoError(t, os.MkdirAll(filepath.Dir(piSidecar), 0o755))
+	require.NoError(t, os.WriteFile(piSidecar, []byte(`{"hook_mode":"enrich","enforce":false}`), 0o600))
+
+	args := upgradeMigrateCommand(context.Background(), "/new/gortex").Args
+	require.Equal(t, []string{"/new/gortex", "install", "--yes", "--upgrade-migration"}, args)
+	require.Equal(t, "enrich", upgradeInstallEnv(claudecode.Name, env).HookMode)
+	require.Equal(t, "nudge", upgradeInstallEnv(opencode.Name, env).HookMode)
+	migratedPi := upgradeInstallEnv(pi.Name, env)
+	require.False(t, migratedPi.InstallHooks)
+	require.Equal(t, "enrich", migratedPi.HookMode)
+	require.NoError(t, os.WriteFile(piSidecar, []byte(`{"enforce":false}`), 0o600))
+	require.Equal(t, "deny", upgradeInstallEnv(pi.Name, env).HookMode)
+	migratedOMP := upgradeInstallEnv(ohmypi.Name, env)
+	require.False(t, migratedOMP.InstallHooks)
+	require.Equal(t, "consult-unlock", migratedOMP.HookMode)
+	_, err = ohmypi.New().Apply(migratedOMP, opts)
+	require.NoError(t, err)
+	require.True(t, ohmypi.Inspect(home).HooksDisabled)
+	mode, ok := ohmypi.InstalledHookMode(home)
+	require.True(t, ok)
+	require.Equal(t, "consult-unlock", mode)
 }

@@ -332,7 +332,8 @@ type storeCore struct {
 	//
 	// maintenancePriority counts the whole-file jobs (VACUUM, TRUNCATE
 	// checkpoint) that are waiting for or holding the lane right now, and
-	// maintenancePass is the planner-statistics pass they pre-empt: those jobs
+	// maintenancePassesActive is the set of pre-emptible passes (the
+	// planner-statistics pass, an incremental-vacuum slice) they pre-empt: those jobs
 	// sit on latency budgets of their own — CheckpointWAL's is 10 s — while a
 	// pass can legitimately hold the token for longer, so a pass yields to
 	// them rather than making them defer. maintenancePriorityResume records
@@ -348,7 +349,7 @@ type storeCore struct {
 	maintenanceClosed         bool
 	maintenancePriority       int
 	maintenancePriorityResume bool
-	maintenancePass           *maintenancePassHandle
+	maintenancePassesActive   map[*maintenancePassHandle]struct{}
 
 	// maintenanceDrainOwed is the one-slot request for a bounded follow-up
 	// TRUNCATE checkpoint, posted by a finalize that measured a WAL above the
@@ -484,6 +485,8 @@ type storeCore struct {
 	batchWriteHook  atomic.Pointer[func(nodeRows, edgeRows int) error]
 	evictWriteHook  atomic.Pointer[func(fenced bool) error]
 	aliasDigestHook atomic.Pointer[func(repo, digest string) error]
+	// initialCopyHook is SetInitialCopyHookForTest's hook.
+	initialCopyHook atomic.Pointer[func(context.Context)]
 	// Live FTS-finalize statement trace for tests; invoked only on those two
 	// maintenance calls, never on ordinary graph/edit writes.
 	ftsMaintenanceObserver func(string, []any)
@@ -920,6 +923,9 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// issues, and even if that loop is not running.
 	installSQLiteSleepGauge()
 	installWALCopyPause()
+	// Best effort: a store that misses the stamp is an ordinary
+	// auto_vacuum=NONE store, and any real open failure is reported below.
+	_ = stampNewStoreAutoVacuum(path)
 	writerDSN := sqliteWriterDSN(path)
 	db, err := openSQLiteWriterDB(writerDSN)
 	if err != nil {
@@ -976,6 +982,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		if err := removeStoreFiles(path); err != nil {
 			return nil, fmt.Errorf("sqlite rebuild: %w", err)
 		}
+		_ = stampNewStoreAutoVacuum(path)
 		db, err = openSQLiteWriterDB(writerDSN)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite reopen for rebuild: %w", err)
@@ -1220,8 +1227,14 @@ func (r walCheckpointResult) incomplete() bool {
 const sqliteCheckpointBusyTimeoutMillis = 100
 
 func sqliteCheckpointDSN(path string) string {
+	// mmap_size(0): checkpoint connections only copy WAL frames back to the
+	// main file and gain nothing from a read mapping, while an idle one held
+	// until Close (passiveCheckpointer, the reclaim's ckptDB) would keep a
+	// Windows MapViewOfFile view alive, and a mapped view makes NTFS refuse
+	// (silently, through SQLite's winTruncate) to shrink the file after
+	// incremental_vacuum.
 	params := fmt.Sprintf("_pragma=busy_timeout(%d)&", sqliteCheckpointBusyTimeoutMillis) +
-		sqlitePerConnectionPragmas() +
+		sqlitePerConnectionPragmasBase + "&_pragma=mmap_size(0)" +
 		"&_pragma=journal_size_limit(67108864)&_pragma=wal_autocheckpoint(0)"
 	return sqliteDSN(path, params)
 }

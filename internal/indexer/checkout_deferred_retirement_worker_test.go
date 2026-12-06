@@ -97,3 +97,90 @@ func TestDeferredRetirementWorkerWakesOnNewDebtAndReleases(t *testing.T) {
 	noteRetirementReferencesReleased(41)
 	require.Less(t, await("a released reference").Sub(releasedAt), testTimingSlack(100*time.Millisecond))
 }
+
+// OnDrain runs once a retirement burst drains after work was committed (a
+// retired generation, slice progress, or externally owed drain work), never
+// while work is pending or when nothing happened, on one-shot workers too, and
+// again at each idle point while it reports more work.
+func TestDeferredRetirementLoopOnDrainFiresOnRetireProgressOneShotAndContinuation(t *testing.T) {
+	type pass struct {
+		retired  int
+		pending  bool
+		progress bool
+	}
+	runOneShot := func(t *testing.T, passes []pass, hasPending func() bool) (drains int, pendingAtDrain []bool) {
+		t.Helper()
+		var committed atomic.Int64
+		i := 0
+		inFlight := false
+		DeferredRetirementLoop{
+			Sweep: func(context.Context) (int, bool, error) {
+				p := passes[min(i, len(passes)-1)]
+				i++
+				if p.progress {
+					committed.Add(1)
+				}
+				inFlight = p.pending
+				return p.retired, p.pending, nil
+			},
+			Logger:          zap.NewNop(),
+			BasePause:       time.Millisecond,
+			Progress:        committed.Load,
+			HasPendingDrain: hasPending,
+			OnDrain: func(context.Context) bool {
+				drains++
+				pendingAtDrain = append(pendingAtDrain, inFlight)
+				return false
+			},
+		}.Run(t.Context())
+		return drains, pendingAtDrain
+	}
+
+	t.Run("after a multi-sweep burst", func(t *testing.T) {
+		drains, pending := runOneShot(t, []pass{{retired: 1, pending: true, progress: true}, {retired: 2, pending: true, progress: true}, {}}, nil)
+		require.Equal(t, 1, drains, "one drain per burst")
+		require.Equal(t, []bool{false}, pending, "OnDrain must not run while work is pending")
+	})
+	t.Run("progress without a retired generation", func(t *testing.T) {
+		drains, _ := runOneShot(t, []pass{{pending: true, progress: true}, {}}, nil)
+		require.Equal(t, 1, drains)
+	})
+	t.Run("no work", func(t *testing.T) {
+		drains, _ := runOneShot(t, []pass{{}}, nil)
+		require.Zero(t, drains)
+	})
+	t.Run("externally owed drain", func(t *testing.T) {
+		drains, _ := runOneShot(t, []pass{{}}, func() bool { return true })
+		require.Equal(t, 1, drains)
+	})
+
+	t.Run("continues across idle ticks while more work remains", func(t *testing.T) {
+		var drains atomic.Int32
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		sweeps := 0
+		go func() {
+			defer close(done)
+			DeferredRetirementLoop{
+				Sweep: func(context.Context) (int, bool, error) {
+					sweeps++
+					if sweeps == 1 {
+						return 1, false, nil
+					}
+					return 0, false, nil
+				},
+				Logger:    zap.NewNop(),
+				BasePause: time.Millisecond,
+				IdlePause: time.Millisecond,
+				OnDrain: func(context.Context) bool {
+					return drains.Add(1) < 3
+				},
+			}.Run(ctx)
+		}()
+		require.Eventually(t, func() bool { return drains.Load() >= 3 }, 5*time.Second, time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+		<-done
+		require.Equal(t, int32(3), drains.Load(), "OnDrain must stop once it reports no more work")
+	})
+}

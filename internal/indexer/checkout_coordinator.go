@@ -3257,9 +3257,11 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 		return 0, false, err
 	}
 	if report.ClosureTruncated {
-		c.logger.Warn("checkout coordinator: commit layer closure truncated",
-			zap.String("checkout", c.checkoutID), zap.Int64("generation", generationID),
-			zap.Int("cap", report.ClosureCap))
+		fields := append([]zap.Field{
+			zap.String("checkout", c.checkoutID),
+			zap.Int64("generation", generationID),
+		}, closureTruncationLogFields(report)...)
+		c.logger.Warn("checkout coordinator: commit layer closure truncated", fields...)
 	}
 	return generationID, false, nil
 }
