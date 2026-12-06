@@ -133,8 +133,8 @@ fun read() {
 }
 
 // TestKotlinReferenceForm_Inheritance: `class X : Bar(), Iface` emits an
-// EdgeExtends to the superclass (constructor_invocation) and an EdgeReferences
-// to the bare-user_type supertype/interface, both attributed to the class.
+// EdgeExtends to the superclass (constructor_invocation) and an
+// EdgeImplements to the bare-user_type interface, both attributed to the class.
 func TestKotlinReferenceForm_Inheritance(t *testing.T) {
 	edges := extractKotlinRefEdges(t, `package p
 class X : Bar(), Iface {
@@ -143,8 +143,71 @@ class X : Bar(), Iface {
 	if !hasRefEdge(edges, graph.EdgeExtends, "unresolved::Bar", "inherit") {
 		t.Fatalf("expected EdgeExtends -> unresolved::Bar (inherit); got %+v", edges)
 	}
-	if !hasRefEdge(edges, graph.EdgeReferences, "unresolved::Iface", "inherit") {
-		t.Fatalf("expected EdgeReferences -> unresolved::Iface (inherit); got %+v", edges)
+	if !hasRefEdge(edges, graph.EdgeImplements, "unresolved::Iface", "inherit") {
+		t.Fatalf("expected EdgeImplements -> unresolved::Iface (inherit); got %+v", edges)
+	}
+}
+
+// TestKotlinDeclaredImplementsOnlyWhereTheNameIsAnInterface pins which bare
+// supertypes become EdgeImplements and which stay references, by owner.
+func TestKotlinDeclaredImplementsOnlyWhereTheNameIsAnInterface(t *testing.T) {
+	res, err := NewKotlinExtractor().Extract("app/Sample.kt", []byte(`package p
+class Plain : Starter
+class WithCtor(val x: Int) : Base(x), Starter, Stopper
+class Delegated(s: Starter) : Starter by s
+object Single : Starter
+class NoPrimary : MaybeBase {
+    constructor(x: Int) : super(x)
+}
+class DelegatedNoPrimary : Runner by sharedRunner {
+    constructor()
+}
+interface Sub : Starter
+class Outer {
+    companion object : Factory
+    val r = object : Runnable { override fun run() {} }
+}
+`))
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	kindOf := func(from, to string) graph.EdgeKind {
+		t.Helper()
+		var found graph.EdgeKind
+		for _, e := range res.Edges {
+			if e.From == "app/Sample.kt::"+from && e.To == "unresolved::"+to {
+				if e.Kind == graph.EdgeImplements || found == "" {
+					found = e.Kind
+				}
+			}
+		}
+		return found
+	}
+	for _, c := range []struct {
+		from, to string
+		want     graph.EdgeKind
+	}{
+		{"Plain", "Starter", graph.EdgeImplements},
+		{"WithCtor", "Base", graph.EdgeExtends},
+		{"WithCtor", "Starter", graph.EdgeImplements},
+		{"WithCtor", "Stopper", graph.EdgeImplements},
+		{"Delegated", "Starter", graph.EdgeImplements},
+		{"Single", "Starter", graph.EdgeImplements},
+		// No primary constructor, a secondary one: the bare name may be the
+		// superclass, called through super(x).
+		{"NoPrimary", "MaybeBase", graph.EdgeReferences},
+		// Only an interface can be delegated, whatever the constructors.
+		{"DelegatedNoPrimary", "Runner", graph.EdgeImplements},
+		// An interface's list names interfaces it extends, not implements.
+		{"Sub", "Starter", graph.EdgeReferences},
+		// A companion object's and an object expression's lists are
+		// attributed to the enclosing class, which implements neither.
+		{"Outer", "Factory", graph.EdgeReferences},
+		{"Outer", "Runnable", graph.EdgeReferences},
+	} {
+		if got := kindOf(c.from, c.to); got != c.want {
+			t.Errorf("%s -> %s: got %q, want %q", c.from, c.to, got, c.want)
+		}
 	}
 }
 

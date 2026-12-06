@@ -64,15 +64,16 @@ func runtimeFamilyImplements(g *graph.Graph) map[string][]string {
 }
 
 // wantRuntimeFamilyImplements: a type matches the interfaces of languages that
-// share its runtime, and every Protocol Buffers service.
+// share its runtime, and every Protocol Buffers service. Kotlin and Objective-C
+// types get no guess at all: their extractors emit the declared edge, which is
+// how a Kotlin class implements a Java interface or an Objective-C class
+// adopts a Swift protocol.
 var wantRuntimeFamilyImplements = map[string][]string{
 	"typescript": {"protobuf", "typescript"},
 	"javascript": {"protobuf", "typescript"},
 	"vue":        {"protobuf", "typescript"},
 	"java":       {"java", "protobuf"},
-	"kotlin":     {"java", "protobuf"},
 	"swift":      {"protobuf", "swift"},
-	"objc":       {"protobuf", "swift"},
 	"python":     {"protobuf"},
 	"go":         {"protobuf"},
 }
@@ -110,7 +111,9 @@ func TestInferImplementsOnlyWithinARuntime(t *testing.T) {
 // TestUpgradedStoreLosesCrossRuntimeGuesses: a store indexed before the guess
 // was limited to one runtime still holds the cross-language guesses, and the
 // overrides derived from them. Each pass that rebuilds the hierarchy removes
-// them and keeps the guesses the rule still allows.
+// them and keeps the guesses the rule still allows. A stored guess from a
+// Kotlin type goes too: Kotlin now declares its implementations, so the guess
+// no longer runs for it.
 func TestUpgradedStoreLosesCrossRuntimeGuesses(t *testing.T) {
 	stale := func() []*graph.Edge {
 		guess := func(typeLanguage, ifaceLanguage string) *graph.Edge {
@@ -123,6 +126,7 @@ func TestUpgradedStoreLosesCrossRuntimeGuesses(t *testing.T) {
 			guess("swift", "java"),
 			guess("go", "protobuf"),
 			guess("kotlin", "java"),
+			guess("javascript", "typescript"),
 		}
 	}
 	assertCleaned := func(t *testing.T, g *graph.Graph) {
@@ -131,7 +135,8 @@ func TestUpgradedStoreLosesCrossRuntimeGuesses(t *testing.T) {
 		assert.NotContains(t, got["python"], "typescript", "a Python class cannot implement a TypeScript interface")
 		assert.NotContains(t, got["swift"], "java", "a Swift class cannot implement a Java interface")
 		assert.Contains(t, got["go"], "protobuf", "a server implementing a service is kept")
-		assert.Contains(t, got["kotlin"], "java", "a Kotlin class can implement a Java interface")
+		assert.Contains(t, got["javascript"], "typescript", "a JavaScript class can implement a TypeScript interface")
+		assert.NotContains(t, got["kotlin"], "java", "a Kotlin class implements a Java interface by declaring it, not by guess")
 	}
 	t.Run("whole pass", func(t *testing.T) {
 		g := runtimeFamilyGraph(stale()...)
@@ -144,13 +149,14 @@ func TestUpgradedStoreLosesCrossRuntimeGuesses(t *testing.T) {
 		New(g).InferImplementsForFrontier(map[string]bool{
 			runtimeFamilyType("python"): true, runtimeFamilyType("swift"): true,
 			runtimeFamilyType("go"): true, runtimeFamilyType("kotlin"): true,
+			runtimeFamilyType("javascript"): true,
 		})
 		assertCleaned(t, g)
 	})
 	t.Run("republished rows", func(t *testing.T) {
 		prior := stale()
 		g := runtimeFamilyGraph(prior...)
-		require.Len(t, prior, 4)
+		require.Len(t, prior, 5)
 		New(g).DropDeclaredLanguageGuesses(prior)
 		assertCleaned(t, g)
 	})

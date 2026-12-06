@@ -55,6 +55,8 @@ import (
 // Vue forwarding exports bind through the normal script's symbol scope.
 // Scoped imports require export evidence; compiled CommonJS defaults can bind.
 // Relative Markdown path links bind to the linked file in the same repository.
+// Kotlin, Dart and Objective-C emit declared implements edges, and the
+// method-set guess no longer runs for them.
 const ResolutionSemanticsVersion = 14
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
