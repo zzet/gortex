@@ -202,6 +202,12 @@ func rustOwnsNominalType(module *sitter.Node, name string, src []byte) bool {
 // Treat glob imports and plausible local aliases as ambiguous rather than
 // guessing whether they refer to the prelude or the intended local type.
 func rustScopeMayBind(scope *sitter.Node, name string, src []byte) bool {
+	return rustScopeMayBindWithNamedUses(scope, name, src, true)
+}
+
+// A resolver that verifies explicit named imports can still reject local
+// items or globs without treating that named import itself as a shadow.
+func rustScopeMayBindWithNamedUses(scope *sitter.Node, name string, src []byte, countNamedUses bool) bool {
 	for i := 0; i < int(scope.NamedChildCount()); i++ {
 		item := scope.NamedChild(i)
 		for _, field := range []string{"name", "alias"} {
@@ -212,7 +218,7 @@ func rustScopeMayBind(scope *sitter.Node, name string, src []byte) bool {
 		if item.Type() == "use_declaration" {
 			if arg := item.ChildByFieldName("argument"); arg != nil {
 				text := arg.Content(src)
-				if strings.Contains(text, "*") || containsRustIdentifier(text, name) {
+				if strings.Contains(text, "*") || (countNamedUses && containsRustIdentifier(text, name)) {
 					return true
 				}
 			}

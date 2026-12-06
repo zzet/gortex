@@ -287,7 +287,10 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@3"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@3"; got != want {
+		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@4"; got != want {
+			t.Errorf("Cargo manifest extractor salt = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@6"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {

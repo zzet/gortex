@@ -554,6 +554,8 @@ func identifierFromTarget(target string) string {
 		return ""
 	case strings.HasPrefix(target, "rust_self_field/"):
 		return "" // Rust scope resolution owns this qualified receiver.
+	case strings.HasPrefix(target, "rust_library_result/"):
+		return "" // The Rust receiver proof owns this call.
 	case strings.HasPrefix(target, "*."):
 		return strings.TrimPrefix(target, "*.")
 	case strings.HasPrefix(target, "extern::"):
