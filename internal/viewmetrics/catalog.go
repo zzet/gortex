@@ -131,9 +131,9 @@ const (
 	// commit takes).
 	DedicatedBaseClaimTotal = "views_dedicated_base_claim_total"
 	// DedicatedBaseClosureTruncatedTotal counts published committed-base
-	// generations whose affected-by closure hit its cap and was cut. Such a
-	// generation is knowingly incomplete, so this is a correctness level
-	// rather than a cost one: it must stay at zero.
+	// generations whose affected closure hit its dependent or declared cap and
+	// was cut. Such a generation is knowingly incomplete, so this is a
+	// correctness level rather than a cost one: it must stay at zero.
 	DedicatedBaseClosureTruncatedTotal = "views_dedicated_base_closure_truncated_total"
 	// DedicatedBasePublicationTotal counts queued publication outcomes — both
 	// the ones a daemon start scheduled and the ones a live HEAD movement
