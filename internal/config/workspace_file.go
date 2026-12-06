@@ -47,6 +47,9 @@ func parseWorkspaceInto(data []byte, cfg *Config) error {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return &workspaceParseError{err: err}
 	}
+	if cfg != nil && cfg.Index.DeclaredContextMax < 0 {
+		return &workspaceParseError{err: fmt.Errorf("index.declared_context_max must be non-negative (got %d)", cfg.Index.DeclaredContextMax)}
+	}
 	return nil
 }
 

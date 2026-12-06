@@ -368,8 +368,9 @@ type EnrichmentOutcome struct {
 // BuildReport is what one build did — and, as importantly, what it could not
 // do. Every field a caller has to act on is a completeness fact, not a metric:
 // ClosureTruncated says the generation may be missing a dependent it should
-// have re-derived, and UnmaskedPayloadNodes says the payload carries a node at
-// a path no mask claims.
+// have re-derived or a read-only declared file it needed for resolution, and
+// UnmaskedPayloadNodes says the payload carries a node at a path no mask
+// claims.
 type BuildReport struct {
 	// The committed compiler pass ran against the complete in-memory corpus
 	// before context withdrawal. Do not repeat it against the drained subset.
@@ -412,17 +413,29 @@ type BuildReport struct {
 	ClosureDeclaredPaths  []string
 	ClosureDependentPaths []string
 
-	// ClosureTruncated reports that the closure hit ClosureCap and was cut. The
-	// generation is then knowingly incomplete: a dependent that fell past the
-	// cap still reads the base layer's stale payload.
+	// ClosureTruncated reports that the closure hit one of its budgets and was
+	// cut. The generation is then knowingly incomplete: a dependent that fell
+	// past the cap still reads the base layer's stale payload, and a declared
+	// file past its cap was never read, so references into it may not resolve.
 	ClosureTruncated bool
-	ClosureCap       int
-	// ClosureCapSource names WHICH bound produced ClosureCap — the operator's
-	// index.affected_by_reresolve_max, a committed base's change-sized cap, or
-	// the built-in default (ClosureCapFrom* in builder_closure.go). A
-	// truncation is only actionable with it: it says whether an operator has a
-	// lever on this cut, and it is the check that the configured knob was
-	// neither dropped nor exceeded on the committed-base path.
+	// ClosureCap bounds the payload-moving dependent class.
+	ClosureCap int
+	// ClosureDeclaredCap bounds the read-only declared class. It is positive
+	// whenever the affected-closure walk ran (affectedClosureContext); zero on
+	// builds that do not walk an affected closure (buildEditDelta,
+	// planDedicatedSnapshot) and hand-built legacy reports.
+	ClosureDeclaredCap int
+	// ClosureDeclaredCapSource names where ClosureDeclaredCap came from:
+	// "default", "configured", "operator_inherited", "dependent_floor", or
+	// "manifest_floor".
+	ClosureDeclaredCapSource string
+	// ClosureDependentsTruncated and ClosureDeclaredTruncated name which class
+	// was cut.
+	ClosureDependentsTruncated bool
+	ClosureDeclaredTruncated   bool
+	// ClosureCapSource names where ClosureCap came from. It is the dependent
+	// cap's source; on a declared-only cut the bound that cut the closure is
+	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
 	// IndexedPaths is the repo-relative file set the pass actually walked, and
@@ -3249,6 +3262,55 @@ func builderMaskKey(id string) string {
 const sourceConfigNarrowingReason = "per-directory ignore files and the untracked-asset gate " +
 	"are not applied under a content source"
 
+// declaredCapSourceLabel spells where the declared class cap came from, so a
+// cut is attributable to the knob the operator can actually move.
+func declaredCapSourceLabel(source string) string {
+	switch source {
+	case declaredCapSourceDefault:
+		return "the built-in declared-context default"
+	case declaredCapSourceConfigured:
+		return "index.declared_context_max"
+	case declaredCapSourceOperatorInherited:
+		return "index.affected_by_reresolve_max (inherited as the declared ceiling)"
+	case declaredCapSourceDependentFloor:
+		return "the dependent class the build used to share"
+	case declaredCapSourceManifestFloor:
+		return "the root-manifest floor"
+	default:
+		return "an unrecorded declared bound"
+	}
+}
+
+func closureTruncationReason(report BuildReport) string {
+	historical := fmt.Sprintf(
+		"the affected closure was truncated at %d files (cap from %s); "+
+			"files past the cap were not re-resolved",
+		report.ClosureCap, builderClosureCapSourceLabel(report.ClosureCapSource))
+	if report.ClosureDeclaredCap <= 0 {
+		return historical
+	}
+	var parts []string
+	if report.ClosureDependentsTruncated {
+		parts = append(parts, fmt.Sprintf(
+			"its dependent set was truncated at %d files (cap from %s); "+
+				"files past the cap were not re-resolved",
+			report.ClosureCap, builderClosureCapSourceLabel(report.ClosureCapSource)))
+	}
+	if report.ClosureDeclaredTruncated {
+		parts = append(parts, fmt.Sprintf(
+			"its read-only declared context was truncated at %d files (cap from %s); "+
+				"files past the cap were not read, so references into them may not resolve",
+			report.ClosureDeclaredCap, declaredCapSourceLabel(report.ClosureDeclaredCapSource)))
+	}
+	if len(parts) == 0 {
+		// A hand-built or future report can set ClosureTruncated without either
+		// flag. Never publish a dangling prefix; fall back to the historical
+		// sentence.
+		return historical
+	}
+	return "the affected closure was cut: " + strings.Join(parts, "; ")
+}
+
 // declareProducers records how complete each capability is for this
 // generation. A capability nothing is said about is inherited from the layer
 // below, so silence is a claim too — every capability this build narrows is
@@ -3342,18 +3404,14 @@ func (b *SparseGenerationBuilder) declareProducers(
 		rows = append(rows, lsp)
 	}
 	if report.ClosureTruncated {
-		// The syntax and resolution the generation carries are whole for the
-		// files it re-derived; what is not whole is the set of files it should
-		// have re-derived. A file past the cap keeps reading a stale resolution
-		// from the layer below — and it is also a file whose references into
-		// this generation's symbols were never re-derived, so the reverse index
-		// is missing exactly the edges that file would have contributed. Both
-		// producers are narrowed; the generation is published either way, and
-		// what a knowingly incomplete capability is worth is the reader's call.
-		truncated := fmt.Sprintf(
-			"the affected closure was truncated at %d files (cap from %s); "+
-				"files past the cap were not re-resolved",
-			report.ClosureCap, builderClosureCapSourceLabel(report.ClosureCapSource))
+		// The syntax and resolution the generation carries are whole only when
+		// the build saw its complete affected closure. A dependent past its cap
+		// keeps reading a stale resolution from the layer below and misses its
+		// updated incoming edges; a read-only declared file past its cap was
+		// never read, so references into it may not resolve. Both producers are
+		// narrowed; the generation is published either way, and what a
+		// knowingly incomplete capability is worth is the reader's call.
+		truncated := closureTruncationReason(*report)
 		for i := range rows {
 			switch rows[i].Producer {
 			case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):

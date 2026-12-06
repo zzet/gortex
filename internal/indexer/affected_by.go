@@ -63,9 +63,13 @@ const defaultAffectedByMax = 200
 // pass — for a batch that is the whole batch, not each changed file in it: a
 // per-file cap over N changed files is a bound of N*cap, which is not a bound
 // at all on the batches this path actually sees (a branch switch reindexes
-// hundreds of paths at once). The sparse builder reads the same config key for
-// the same reason and applies it to the whole closure walk, not per seed
-// (builder_closure.go builderClosureCap).
+// hundreds of paths at once). On sparse builds, the same config key bounds the
+// dependent class (builder_closure.go builderClosureCap); when it is the only
+// explicit knob, values <= 1024 are inherited as the declared ceiling while
+// raised values > 1024 stay at max(1024, dependentCap) (precedence: explicit
+// index.declared_context_max > explicit old knob <= 1024 > default 1024,
+// floored at the dependent cap and non-seed root manifests) — it no longer
+// promises a single shared total ceiling across both classes.
 func (idx *Indexer) affectedByMaxFiles() int {
 	if n := idx.config.AffectedByReresolveMax; n > 0 {
 		return n
