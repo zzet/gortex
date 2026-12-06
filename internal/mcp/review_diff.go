@@ -49,9 +49,10 @@ var (
 // Tier 3 single-hunk reconstruction.
 var errOversized = errors.New("file exceeds maximum AST scan size")
 
-// parseDiffArg extracts the optional `diff` tool argument while distinguishing
-// absent/null from an explicit empty string (`diff: ""`) and preserving raw
-// trailing whitespace/blank lines. Non-string values return a tool error.
+// parseDiffArg extracts the optional `diff` tool argument, preserving raw
+// trailing whitespace/blank lines. An absent, null or blank diff is not a
+// supplied diff: the caller reviews the on-disk changeset, as before the
+// argument was parsed strictly. Non-string values return a tool error.
 func parseDiffArg(req mcp.CallToolRequest) (diffText string, diffProvided bool, err error) {
 	args := req.GetArguments()
 	if args == nil {
@@ -64,6 +65,9 @@ func parseDiffArg(req mcp.CallToolRequest) (diffText string, diffProvided bool, 
 	s, isStr := raw.(string)
 	if !isStr {
 		return "", false, fmt.Errorf("diff must be a string")
+	}
+	if strings.TrimSpace(s) == "" {
+		return "", false, nil
 	}
 	return s, true, nil
 }

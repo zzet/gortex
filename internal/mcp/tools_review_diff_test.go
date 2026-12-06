@@ -792,20 +792,21 @@ func TestReviewDiff_MalformedEmptyAndOnDiskParity(t *testing.T) {
 		require.True(t, resCrit.IsError)
 		require.Contains(t, toolText(resCrit), "diff must be a string")
 
-		// Explicit empty diff: "" on a repo with unstaged bugs must NEVER fall back to git!
+		// A blank diff is not a supplied diff: the working tree is reviewed,
+		// so an unstaged bug is still found instead of an empty APPROVE.
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "internal/svc/dirty.go"), []byte(reviewRulepackFixture), 0o644))
 		runGitT(t, dir, "add", "-N", "internal/svc/dirty.go")
 
-		outEmpty := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": ""}))
-		require.Equal(t, "APPROVE", outEmpty.Verdict)
-		require.Empty(t, outEmpty.Comments)
-		require.Equal(t, review.CheckNotApplicable, outEmpty.Checks.Rulepack.Status)
-		require.Equal(t, review.CheckNotApplicable, outEmpty.Checks.Impact.Status)
+		for _, blank := range []string{"", " \n"} {
+			outEmpty := decodeReviewDiff(t, callReview(t, srv, map[string]any{"diff": blank}))
+			require.Equal(t, "REVIEW", outEmpty.Verdict, "diff %q", blank)
+			require.NotEmpty(t, outEmpty.Comments, "diff %q", blank)
+			require.Equal(t, review.CheckRan, outEmpty.Checks.Rulepack.Status, "diff %q", blank)
+		}
 
-		// Explicit empty diff with empty repoRoot also succeeds cleanly.
+		// Without a working tree a blank diff has nothing to review.
 		bare := critiqueTestServer(t)
-		outBare := decodeReviewDiff(t, callReview(t, bare, map[string]any{"diff": ""}))
-		require.Equal(t, "APPROVE", outBare.Verdict)
+		require.True(t, callReview(t, bare, map[string]any{"diff": ""}).IsError)
 	})
 
 	t.Run("on_disk_unindexed_git_add_N_binary_and_delete_rename_parity", func(t *testing.T) {
@@ -1533,9 +1534,10 @@ func TestReviewDiff_ReviewPackPostReviewCritiqueAndGCX(t *testing.T) {
 		require.Equal(t, 1, critOut.Total)
 		require.True(t, sawDiffInPrompt)
 
-		// critique_review with explicit empty diff: "" on dirty git repo skips changesetRawDiff.
-		dirtyDir, _ := reviewGitRepo(t)
+		// critique_review with a blank diff on a dirty git repo reads the working tree.
+		dirtyDir, dirtyFile := reviewGitRepo(t)
 		dirtySrv := indexedSiblingServer(t, dirtyDir)
+		require.NoError(t, os.WriteFile(filepath.Join(dirtyDir, dirtyFile), []byte("package svc\n\nfunc Load() error { return nil }\n"), 0o644))
 		var emptyPrompt string
 		dirtySrv.critiqueLLMGenOverride = func() review.LLMGen {
 			return func(_ context.Context, prompt string, _ int) (string, error) {
@@ -1549,6 +1551,6 @@ func TestReviewDiff_ReviewPackPostReviewCritiqueAndGCX(t *testing.T) {
 		emptyCritRes, err := dirtySrv.handleCritiqueReview(t.Context(), emptyCritReq)
 		require.NoError(t, err)
 		require.False(t, emptyCritRes.IsError)
-		require.NotContains(t, emptyPrompt, "diff --git", "explicit empty diff must skip changesetRawDiff")
+		require.Contains(t, emptyPrompt, "diff --git", "a blank diff must fall back to the working-tree changeset")
 	})
 }
