@@ -1663,6 +1663,22 @@ func restubFrontierForStage(
 	return restubFrontier{survivingIDs: survivingIDs, changedNames: changedNames}
 }
 
+// parkMarkdownPathLinks moves Markdown path links into a removed file to the external stub a whole index gives a missing target.
+func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[string]struct{}, moves []graph.EdgeReindex) []graph.EdgeReindex {
+	for _, e := range edges {
+		if e == nil || e.To != fileID {
+			continue
+		}
+		target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string)
+		if _, gone := evicted[e.From]; gone || target == "" {
+			continue
+		}
+		moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: e.To})
+		e.To = "external::" + target
+	}
+	return moves
+}
+
 func restubStubForEdge(edge *graph.Edge, nodeName, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
@@ -2047,6 +2063,8 @@ func restubIncomingRefsFromViewWithFence(
 							carried = append(carried, edge)
 						}
 					}
+				} else {
+					reindexes = parkMarkdownPathLinks(view.inByNode[node.ID], node.ID, evicted, reindexes)
 				}
 				continue
 			}

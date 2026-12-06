@@ -5916,6 +5916,17 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
+	if target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string); target != "" {
+		// A Markdown path names a file, never a package, so the name cascade below must not bind it.
+		if to := markdownLinkTarget(r.cachedGetNode, callerFile, callerRepo, target); to != "" {
+			e.To = to
+			stats.Resolved++
+			return
+		}
+		e.To = "external::" + target
+		stats.External++
+		return
+	}
 
 	// npm-alias rewrite: a JS/TS import of a package.json alias key
 	// (`"shared": "npm:@acme/shared-lib@1.4.0"`) actually targets the
