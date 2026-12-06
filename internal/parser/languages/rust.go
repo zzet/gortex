@@ -264,6 +264,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			emitRustExternCrate(m.Captures["xcrate.def"].Node, filePath, fileID, src, result)
 
 		case m.Captures["impl.def"] != nil:
+			rustRecordTraitImplReceiver(fileNode, m.Captures["impl.def"].Node, src)
 			before := len(result.Edges)
 			emitRustImplBlock(m.Captures["impl.def"].Node, filePath, src, result, annotationSeen)
 			implBlockEdges = append(implBlockEdges, result.Edges[before:]...)

@@ -160,32 +160,59 @@ func (idx *rustScopeIndex) rustArcHasCompetitor(g graph.Store, caller *graph.Nod
 	}
 	wrapper, _, _ := strings.Cut(raw, "<")
 	wrapper = strings.TrimSpace(wrapper)
+	if idx.arcImplTraits == nil {
+		idx.arcImplTraits = rustArcImplTraits(g, idx.typeAliases)
+	}
 	for _, method := range g.FindNodesByNameInRepo(name, caller.RepoPrefix) {
 		if method.Language != "rust" || method.Kind != graph.KindMethod || method.ID == target {
 			continue
 		}
 		owner := rustBaseTypeName(nodeReceiverType(method))
 		if method.Meta["trait_decl"] == "true" {
-			// A trait default can be inherited by a blanket impl without
-			// emitting a method node for that impl.
-			if method.FilePath == caller.FilePath {
+			// A visible trait declaration with concrete impls alone cannot
+			// compete at the wrapper. An impl that inherits its default can.
+			if method.FilePath == caller.FilePath || idx.arcImplTraits[rustNameKey{repo: caller.RepoPrefix, name: owner}] {
 				return true
-			}
-			for _, use := range imports {
-				if rustUseBindingName(use.source) == owner {
-					return true
-				}
 			}
 			continue
 		}
 		if owner == wrapper || rustUseBindingName(owner) == "Arc" || rustTypeParamPresent(method.Meta["type_params"], owner) {
 			return true
 		}
-		if idx.typeAliases != nil {
-			path, _, ok := idx.typeAliases.resolve(method, owner)
-			if ok && rustStandardArcPath(path) {
-				return true
+		if rustArcImportAlias(idx.typeAliases, method, owner) {
+			return true
+		}
+	}
+	return false
+}
+
+func rustArcImplTraits(g graph.Store, aliases *rustTypeAliasIndex) map[rustNameKey]bool {
+	out := map[rustNameKey]bool{}
+	for _, file := range frameworkKindNodes(g, nil, graph.KindFile) {
+		if file.Language != "rust" {
+			continue
+		}
+		raw, _ := file.Meta["rust_trait_impl_receivers"].(string)
+		for line := range strings.SplitSeq(raw, "\n") {
+			trait, receiver, ok := strings.Cut(line, " ")
+			if !ok {
+				continue
 			}
+			if receiver == "*" || rustUseBindingName(receiver) == "Arc" || rustArcImportAlias(aliases, file, receiver) {
+				out[rustNameKey{repo: file.RepoPrefix, name: trait}] = true
+			}
+		}
+	}
+	return out
+}
+
+func rustArcImportAlias(aliases *rustTypeAliasIndex, node *graph.Node, name string) bool {
+	if aliases == nil {
+		return false
+	}
+	for _, use := range aliases.uses[rustAliasKey{repo: node.RepoPrefix, file: node.FilePath}] {
+		if use.local == name && rustStandardArcPath(use.source) {
+			return true
 		}
 	}
 	return false

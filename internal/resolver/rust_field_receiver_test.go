@@ -245,3 +245,27 @@ impl Engine { fn run(&self) { self.lifecycle.recover(); } }`})
 		})
 	}
 }
+
+func TestRustScope_ArcTraitFieldDistinguishesImportedDefaultImpl(t *testing.T) {
+	for _, tc := range []struct{ name, impl, want string }{
+		{"concrete", "struct Other; impl ExtensionLike for Other {}", "demo/src/lib.rs::Lifecycle.recover"},
+		{"blanket", "impl<T: ?Sized> ExtensionLike for T {}", "unresolved::rust_self_field/self.lifecycle.recover"},
+		{"on Arc", "use std::sync::Arc as Shared; impl ExtensionLike for Shared<dyn crate::Lifecycle> {}", "unresolved::rust_self_field/self.lifecycle.recover"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{
+				"demo/src/extension.rs": "pub trait ExtensionLike { fn recover(&self) {} }\n" + tc.impl,
+				"demo/src/lib.rs": `
+mod extension;
+use crate::extension::ExtensionLike;
+use std::sync::Arc;
+trait Lifecycle { fn recover(&self); }
+struct Engine { lifecycle: Arc<dyn Lifecycle> }
+impl Engine { fn run(&self) { self.lifecycle.recover(); } }`,
+			})
+			New(g).ResolveAll()
+			ResolveRustScopeCalls(g)
+			require.Equal(t, []string{tc.want}, callTargetsFromRust(g, "demo/src/lib.rs::Engine.run"))
+		})
+	}
+}
