@@ -2086,6 +2086,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	defer func() { r.bulkMode = false }()
 	passLSPHelper := r.newPassLSPHelper()
 	r.passLSPHelper = passLSPHelper
+	defer func() { r.passLSPHelper = nil }()
 	if r.lspHelper != nil && r.lspDeferredSpool == nil {
 		var err error
 		r.lspDeferredSpool, err = newDeferredLSPSpool()
