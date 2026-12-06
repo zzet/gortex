@@ -612,6 +612,10 @@ type SparseGenerationBuilder struct {
 	// handle-rooted scope — the reference the handle-rooted load's facts are
 	// checked against. Production never sets it.
 	wholeModuleCompilerLoad bool
+	// copyRetryBackoff is a test seam: the waits before each retry of a
+	// claimed base copy that yielded, in place of claimedBaseCopyRetryBackoff.
+	// Production never sets it.
+	copyRetryBackoff []time.Duration
 
 	// EditCycleActive, when set, reports that an edit cycle holds the build
 	// lane: the stack pre-warm stands down while it does

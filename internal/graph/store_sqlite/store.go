@@ -484,6 +484,8 @@ type storeCore struct {
 	batchWriteHook  atomic.Pointer[func(nodeRows, edgeRows int) error]
 	evictWriteHook  atomic.Pointer[func(fenced bool) error]
 	aliasDigestHook atomic.Pointer[func(repo, digest string) error]
+	// initialCopyHook is SetInitialCopyHookForTest's hook.
+	initialCopyHook atomic.Pointer[func(context.Context)]
 	// Live FTS-finalize statement trace for tests; invoked only on those two
 	// maintenance calls, never on ordinary graph/edit writes.
 	ftsMaintenanceObserver func(string, []any)

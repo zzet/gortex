@@ -159,7 +159,7 @@ func TestClaimedAsyncBaseRefusesUncertifiedOrForeignPrimaryPolicy(t *testing.T) 
 			}
 			empty, err := b.Store.AtManagedGeneration(1)
 			require.NoError(t, err)
-			copy, _, _ := b.claimedBaseCopyPlan(ctx, empty, req.RootPath, req.RepoPrefix, req.Identity.TreeOID, req.Identity.ExtractorVersions, true)
+			copy, _, _ := b.claimedBaseCopyPlan(ctx, empty, req.RootPath, req.RepoPrefix, req.Identity.TreeOID, req.Identity.ExtractorVersions, true, "")
 			require.False(t, copy, "policy proof must not bless a legacy, pending, missing-baseline or mismatched source")
 		})
 	}

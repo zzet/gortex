@@ -112,3 +112,87 @@ func TestInitialCopyCancellationRollsBackAndLeavesWriterUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestYieldedInitialCopyAddsNothingToTheCommittedLog: the builder decides
+// whether to retry a yielded copy from the committed log size
+// (WALWriteMark.LogBytes). A yielded copy rolls back, so it must leave that
+// figure where the queued writer's own commit puts it; only a copy that
+// commits adds its payload. The yield also reports the queued writer.
+func TestYieldedInitialCopyAddsNothingToTheCommittedLog(t *testing.T) {
+	store := openCatalogStore(t)
+	store.stopCheckpointLoop()
+	seedGenerationZero(t, store, copyFixtureRepo, 500, 1000)
+	to := reservedGeneration(t, store, "log-after-yield")
+	handle, err := store.AtManagedGeneration(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := handle.BeginGenerationBulkLoad(to)
+	if err != nil || !opened {
+		t.Fatalf("bulk open=%v err=%v", opened, err)
+	}
+	defer func() {
+		if err := handle.EndGenerationBulkLoad(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Hold the first copy open, after its payload is written, until a writer
+	// queues behind it and the yield poll has seen it.
+	entered := make(chan struct{})
+	restore := store.SetInitialCopyHookForTest(func(ctx context.Context) {
+		close(entered)
+		deadline := time.Now().Add(3 * time.Second)
+		for store.writeMu.waiting() == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	})
+	before := store.WALWriteMark()
+	copied, writer := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := store.CopyPayloadGenerationCooperatively(t.Context(), 0, to, copyFixtureRepo)
+		copied <- err
+	}()
+	<-entered
+	go func() {
+		writer <- store.AddBatchChecked([]*graph.Node{{ID: "queued", Name: "queued", Kind: graph.KindFunction}}, nil)
+	}()
+	var yield *GenerationCopyYield
+	if err := <-copied; !errors.Is(err, ErrGenerationCopyYielded) || !errors.As(err, &yield) || yield.QueuedWriters < 1 {
+		t.Fatalf("copy did not yield to the queued writer: %v", err)
+	}
+	if err := <-writer; err != nil {
+		t.Fatal(err)
+	}
+	restore()
+	afterYield := store.WALWriteMark()
+
+	// The same writer's commit on its own, for scale.
+	if err := store.AddBatchChecked([]*graph.Node{{ID: "alone", Name: "alone", Kind: graph.KindFunction}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	afterWriter := store.WALWriteMark()
+	if _, err := store.CopyPayloadGenerationCooperatively(t.Context(), 0, to, copyFixtureRepo); err != nil {
+		t.Fatalf("retry after the yield: %v", err)
+	}
+	afterCopy := store.WALWriteMark()
+	for _, mark := range []WALWriteMark{before, afterYield, afterWriter, afterCopy} {
+		if !mark.Valid || mark.Salt != before.Salt {
+			t.Fatalf("the log was unreadable or reset during the test: %+v then %+v", before, mark)
+		}
+	}
+	yielded := afterYield.LogBytes() - before.LogBytes()
+	writerAlone := afterWriter.LogBytes() - afterYield.LogBytes()
+	copiedBytes := afterCopy.LogBytes() - afterWriter.LogBytes()
+	if copiedBytes <= 2*writerAlone {
+		t.Fatalf("fixture too small to tell a copy from a writer: copy added %d bytes, a writer %d", copiedBytes, writerAlone)
+	}
+	if yielded > 2*writerAlone {
+		t.Fatalf("the yielded copy added to the committed log: %d bytes across the yield, a writer alone adds %d, the committed copy %d",
+			yielded, writerAlone, copiedBytes)
+	}
+}
