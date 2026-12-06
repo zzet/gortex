@@ -238,12 +238,10 @@ func merkleSaltFor(rel string) string {
 	return salt
 }
 
-// ExtractorVersionStaleLangs reports which languages' extractors have been
-// bumped SINCE the graph was last indexed — comparing the per-language
-// versions persisted on RepoIndexState (a JSON object lang->version) against
-// the running binary's current versions. A language is stale when its stored
-// version is behind the current one: its already-indexed files would
-// re-extract on the next reconcile. Returns the stale languages, sorted.
+// ExtractorVersionStaleLangs reports which indexed languages were extracted
+// under different versions from the running binary. Epochs identify compatible
+// extraction, not just age: switching back from a newer fork can require
+// restaging just as an upgrade does. Returns the stale languages, sorted.
 //
 // This is the per-LANGUAGE precision that turns "your index is from an older
 // binary" into "reindex only Go + Python" — a scoped reindex instead of a full
@@ -260,14 +258,14 @@ func ExtractorVersionStaleLangs(storedJSON string) []string {
 	return staleLangsBetween(stored, extractorVersionsSnapshot())
 }
 
-// staleLangsBetween returns the languages whose stored version is behind the
-// current version. Iteration is over CURRENT, not stored: a language the
+// staleLangsBetween returns the languages whose recorded version differs
+// from the current version. Iteration is over CURRENT, not stored: a language the
 // stored snapshot never recorded is compared against the implicit baseline
 // version 1 that every untracked language carries, and flagged only when the
 // running binary has raised it above that baseline.
 //
 // The reserved post-extraction policy epoch is global: when current tracks it
-// and stored is missing or behind, every real current language is stale. A
+// and stored is missing or different, every real current language is stale. A
 // language present in stored but absent from current is dropped because its
 // extension is no longer version-tracked.
 func staleLangsBetween(stored, current map[string]int) []string {
@@ -280,7 +278,7 @@ func staleLangsBetween(stored, current map[string]int) []string {
 	staleSet := make(map[string]struct{})
 	if currentPolicy, tracked := current[postExtractionPolicySnapshotKey]; tracked {
 		storedPolicy, found := stored[postExtractionPolicySnapshotKey]
-		if !found || storedPolicy < currentPolicy {
+		if !found || storedPolicy != currentPolicy {
 			for lang := range current {
 				if lang != postExtractionPolicySnapshotKey {
 					staleSet[lang] = struct{}{}
@@ -302,7 +300,7 @@ func staleLangsBetween(stored, current map[string]int) []string {
 			}
 			continue
 		}
-		if storedV < cur {
+		if storedV != cur {
 			staleSet[lang] = struct{}{}
 		}
 	}

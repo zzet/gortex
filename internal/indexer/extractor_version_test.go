@@ -335,3 +335,15 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractorVersionStaleLangsWhenSwitchingFromNewerExtractor(t *testing.T) {
+	stored := extractorVersionsSnapshot()
+	stored["rust"] += 7 // e.g. switch from a fork to a lower upstream epoch
+	data, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ExtractorVersionStaleLangs(string(data)); !reflect.DeepEqual(got, []string{"rust"}) {
+		t.Fatalf("higher Rust epoch must invalidate Rust files only: got %v", got)
+	}
+}
