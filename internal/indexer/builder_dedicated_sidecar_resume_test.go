@@ -32,7 +32,7 @@ func TestClaimedAsyncBaseReparsesSidecarOnlyInterruptedTarget(t *testing.T) {
 	indexAsyncCopyPrimary(t, b, req, true)
 	target := b.Store.AtGeneration(claim.GenerationID)
 	copy, _, _ := b.claimedBaseCopyPlan(ctx, target, req.RootPath, req.RepoPrefix,
-		req.Identity.TreeOID, req.Identity.ExtractorVersions, true)
+		req.Identity.TreeOID, req.Identity.ExtractorVersions, true, "")
 	require.True(t, copy, "a current certified primary and clean tree must otherwise qualify for copy")
 	retained := graph.ContractInputState{RepoPrefix: req.RepoPrefix, CheckoutID: req.Identity.CheckoutID,
 		InputVersion: contractCoreInputVersion, InputFingerprint: "interrupted-owner-census", Accepted: true}

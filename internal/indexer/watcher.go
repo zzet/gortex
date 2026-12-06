@@ -261,6 +261,11 @@ type Watcher struct {
 	pointMutationClaimed     func(string)
 	stopAdmissionClosed      func()
 	startFailureBeforeSignal func()
+	// newBackend and backendReadyTimeout let tests drive Start's readiness
+	// wait with a backend that never signals ready. nil / zero in
+	// production, meaning fswatcher.New and startupBarrierTimeout().
+	newBackend          func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
+	backendReadyTimeout time.Duration
 
 	// Storm-mode state. Guarded by stormMu so the hot per-file
 	// debounce path (mu) doesn't contend with rate-tracking.
@@ -643,22 +648,38 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		opts = append(opts, fswatcher.WithPath(backendWatchPath(absPath),
 			fswatcher.WithPathFilter(&watcherExcludeFilter{w: w})))
 	}
-	fsw, err := fswatcher.New(opts...)
+	newBackend := fswatcher.New
+	if w.newBackend != nil {
+		newBackend = w.newBackend
+	}
+	fsw, err := newBackend(opts...)
 	if err != nil {
 		return err
 	}
 	w.fsw = fsw
+	readyTimeout := startupBarrierTimeout()
+	if w.backendReadyTimeout > 0 {
+		readyTimeout = w.backendReadyTimeout
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	w.fsCancel = cancel
 	watchErr := make(chan error, 1)
+	// Watch may return while Start is deciding how to finish startup.
+	// Only an accepted native backend can report a runtime failure.
+	startupAccepted := make(chan bool, 1)
+	nativeAccepted := false
+	defer func() { startupAccepted <- nativeAccepted }()
 	go func() {
 		err := fsw.Watch(ctx)
 		watchErr <- err
 		if err == nil || errors.Is(err, context.Canceled) {
 			return
 		}
-		// The backend died after Start had already succeeded. We own the
+		if accepted := <-startupAccepted; !accepted {
+			return
+		}
+		// The accepted native backend is no longer running. We own the
 		// event channels precisely so the library never closes them, which
 		// means loop() cannot notice — it just parks in its select and the
 		// watcher stays alive and deaf. Nothing else observes this, so
@@ -680,7 +701,6 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	// Wait for the backend to become ready or fail fast on early
 	// initialisation errors (e.g. an inotify add returning ENOSPC).
 	// Linux registers the initial directory tree before signalling ready.
-	startupTimeout := startupBarrierTimeout()
 	select {
 	case <-ready:
 	case err := <-watchErr:
@@ -691,19 +711,23 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		// here would leave a busy machine with no daemon at all.
 		if isInotifyExhausted(err) || isFDExhausted(err) {
 			w.noteWatchDegraded(err)
-			w.degradedNoFsnotify = true
-			if w.fsw != nil {
-				w.fsw.Close()
-				w.fsw = nil
-			}
-			w.poller = newPoller(w, w.indexer, w.logger)
-			w.poller.Start()
+			w.startPollerWithoutFsnotify()
 			return nil
 		}
 		return err
-	case <-time.After(startupTimeout):
+	case <-time.After(readyTimeout):
+		// A backend that cannot become ready is one whose events we cannot
+		// rely on — typically a network or virtualised mount slowWatchMount
+		// does not recognise. Failing Start here would leave the repo with
+		// no fsnotify and no poller; degrade to the poller like the
+		// exhaustion arm instead.
+		w.markDegraded(
+			"the native file watcher did not become ready within "+readyTimeout.String()+" — live edits reach the graph only through the adaptive poller",
+			"watcher: backend did not become ready in time — falling back to the adaptive poller",
+		)
 		cancel()
-		return fmt.Errorf("watcher: backend did not become ready within %s", startupTimeout)
+		w.startPollerWithoutFsnotify()
+		return nil
 	}
 	// FSEvents reports its stream as "started" before its startup replay has
 	// drained. Synthetic exists events and genuine writes are indistinguishable,
@@ -770,7 +794,21 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		w.poller = newPoller(w, w.indexer, w.logger)
 		w.poller.Start()
 	}
+	nativeAccepted = true
 	return nil
+}
+
+// startPollerWithoutFsnotify tears down a backend that failed to come up and
+// leaves the adaptive poller as the repo's only update mechanism. Callers
+// record the degraded reason first so the mode stays visible to operators.
+func (w *Watcher) startPollerWithoutFsnotify() {
+	w.degradedNoFsnotify = true
+	if w.fsw != nil {
+		w.fsw.Close()
+		w.fsw = nil
+	}
+	w.poller = newPoller(w, w.indexer, w.logger)
+	w.poller.Start()
 }
 
 // confirmWatchActive writes sentinel files under root in a polling loop

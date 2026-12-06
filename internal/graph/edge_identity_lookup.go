@@ -4,6 +4,13 @@ package graph
 // Payload fields such as confidence, provenance, and Meta deliberately do not
 // participate: callers fetch the current row by this key and compare its full
 // persisted payload separately.
+//
+// Call-site discriminators that only live in Meta (for example a JS/TS
+// receiver_name on unresolved::*.from) are invisible here, so same-line
+// calls that share From/To/Kind/FilePath/Line collapse before resolution.
+// Extractors that need those calls to survive staging must encode the
+// discriminator in a key field — typically To (`unresolved::Buffer.from`
+// vs `unresolved::Array.from`).
 type EdgeIdentity struct {
 	From     string
 	To       string

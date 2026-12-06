@@ -114,12 +114,12 @@ func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
 		t.Fatal("test workflow job missing")
 	}
 	testJob, _, _ = strings.Cut(testJob, "\n  build-native:")
-	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && startsWith(matrix.partition, 'indexer:') && 65 || 45 }}\n") {
-		t.Fatal("only native macOS indexer shards should have a 65-minute outer budget")
+	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}\n") {
+		t.Fatal("only the native macOS indexer and MCP test rows should have a 65-minute outer budget")
 	}
 }
 
-func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerShards(t *testing.T) {
+func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 	p, err := LoadPolicy()
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerShards(t *testing.T) {
 				Windows:       target.GOOS == "windows",
 			}
 			want := 35 * time.Minute
-			if row == (MatrixRow{"macos-latest", "indexer:1/2"}) || row == (MatrixRow{"macos-latest", "indexer:2/2"}) {
+			if row.OS == "macos-latest" && slices.Contains([]string{"indexer:1/2", "indexer:2/2", darwinRacePartition, "mcp"}, row.Partition) {
 				want = 55 * time.Minute
 			}
 			if got := partitionBudget(opts, parts, target.GOOS); got != want {
@@ -163,6 +163,19 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerShards(t *testing.T) {
 		{"combined alias", "darwin", func(opts *RunOptions) { opts.Partition += "+rest" }, 35 * time.Minute},
 		{"unsharded", "darwin", func(opts *RunOptions) { opts.Partition = "indexer" }, 35 * time.Minute},
 		{"explicit budget", "darwin", func(opts *RunOptions) { opts.Budget = time.Minute }, time.Minute},
+		{"watcher explicit budget", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Budget = darwinRacePartition, time.Minute
+		}, time.Minute},
+		{"MCP explicit budget", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Budget = "mcp", time.Minute
+		}, time.Minute},
+		{"MCP alone outside selection", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Target, opts.SelectionFile = "mcp", "", ""
+		}, 35 * time.Minute},
+		{"MCP race override", "darwin", func(opts *RunOptions) {
+			opts.Partition, opts.Race = "mcp", true
+		}, 35 * time.Minute},
+		{"MCP shard", "darwin", func(opts *RunOptions) { opts.Partition = "mcp:1/2" }, 35 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := RunOptions{SelectionFile: "test-selection.json", Partition: "indexer:1/2", Target: "macos-latest"}

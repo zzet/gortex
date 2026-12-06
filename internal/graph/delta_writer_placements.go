@@ -31,7 +31,7 @@ func (dw *DeltaWriter) NodePlacementsByIDs(ids []string) map[string]NodePlacemen
 		if view == nil {
 			view = dw.view
 		}
-		for id, placement := range dw.baseCache.stackPlacements(stable, func(missing []string) map[string]NodePlacement {
+		for id, placement := range dw.baseCache.stackPlacements(stable, !dw.speculativeCacheFill, func(missing []string) map[string]NodePlacement {
 			return placementsOf(view.GetNodesByIDs(missing))
 		}) {
 			out[id] = placement

@@ -83,8 +83,8 @@ jobs:
     # Whole selected packages retain the existing census, batching, failure
     # evidence and platform behavior. Full mode gives Ubuntu and macOS
     # independent CLI-and-bench rows and macOS its own watcher race row.
-    # Cold native macOS indexer builds can take over 26 minutes before tests start.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && startsWith(matrix.partition, 'indexer:') && 65 || 45 }}
+    # Cold builds and retries can exhaust the default budget on native macOS indexer and MCP jobs.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}

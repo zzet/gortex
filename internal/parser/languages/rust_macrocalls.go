@@ -139,7 +139,11 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 				if r := tt.Child(i - 2); r != nil {
 					t := r.Type()
 					if t == "identifier" || t == "self" {
-						recv = r.Content(src)
+						// x.field.method() is a call on the field, not on a
+						// local that happens to be named field.
+						if i < 3 || (tt.Child(i-3).Type() != "." && tt.Child(i-3).Type() != "::") {
+							recv = r.Content(src)
+						}
 					}
 				}
 			}

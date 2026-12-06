@@ -640,6 +640,9 @@ type CheckoutCoordinator struct {
 	sourceMutationsClosing bool
 	sourceMutations        int
 	sourceMutationsDrained chan struct{}
+	// queuedMutationYield is protected by mu and exists only while a background
+	// cycle owns cycleMu but is still waiting for the shared build lane.
+	queuedMutationYield context.CancelFunc
 	// Refresh tickets observe this coordinator's existing loop; they never
 	// create a competing builder or retain request contexts.
 	refreshMu        sync.Mutex
@@ -860,6 +863,10 @@ type primaryBase struct {
 	// graphID is the primary dedicated graph. It is what the route names and
 	// what the materializer resolves the repo prefix from.
 	graphID string
+	// The catalog binding for a published base. A historical pin can keep
+	// using this graph only while its full root belongs to this owner.
+	ownerCheckoutID string
+	repoPrefix      string
 	// generationID is the primary's published generation, 0 when the corpus
 	// itself is the base — which is what a plainly indexed primary checkout
 	// looks like today.
@@ -1443,8 +1450,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	}
 	// Lock, then lane: the order every builder uses (RehomeTo, a lease's
 	// Refresh), so a lease that holds this lock while it queues for the lane is
-	// never waited on by a lane owner. The lock is held through the queue. A
-	// settled poll never gets here, and an edit on a checkout that needs a
+	// never waited on by a lane owner. A source mutation cancels a queued
+	// background wait so it can validate under the released cycle lock; it
+	// cannot interrupt an admitted build. A settled poll never gets here,
+	// and an edit on a checkout that needs a
 	// build is refused before it waits on this lock: view_building on a
 	// withdrawn route, stale on a moved HEAD or changed tree
 	// (refuseStaleAdmission). What remains behind the lock is this checkout's
@@ -1473,7 +1482,16 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
-	release, err := c.gate.AcquireRanked(ctx, priority, c.selectionRequests(), c.ticketDemand.Load)
+	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
+	release, err := c.gate.AcquireRanked(laneCtx, priority, c.selectionRequests(), c.ticketDemand.Load)
+	if finishQueue() && ctx.Err() == nil {
+		if release != nil {
+			release()
+		}
+		c.Signal("queued background cycle yielded to source mutation")
+		c.reportCheckoutCycle(ctx, through, CheckoutCycle{Rescheduled: true, YieldedTo: "source_mutation"})
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrViewBuildQueueFull) {
 			c.logger.Debug("checkout coordinator: build deferred by admission capacity",
@@ -2716,6 +2734,8 @@ func graphBase(
 				"indexer: primary graph %s active generation %d is not a servable committed tree (state %s)",
 				dedicated.GraphID, dedicated.ActiveGenerationID, row.State)
 		}
+		out.ownerCheckoutID = dedicated.OwnerCheckoutID
+		out.repoPrefix = dedicated.RepoPrefix
 		out.generationID = row.GenerationID
 		out.treeOID = row.TreeOID
 		return out, nil
@@ -2894,12 +2914,18 @@ func (c *CheckoutCoordinator) validatedPinnedCommitBaseFor(
 		// claims, so the cycle goes to the base the family is on.
 		return out, false, nil
 	}
-	return primaryBase{
-		graphID:      base.graphID,
-		generationID: baseRow.GenerationID,
-		treeOID:      baseRow.TreeOID,
-		pinned:       true,
-	}, true, nil
+	// The routed commit's old base may still be superseded and name the
+	// right tree even though a graph-owner switch invalidated its full root.
+	binding := store_sqlite.DedicatedGraph{
+		GraphID: base.graphID, OwnerCheckoutID: base.ownerCheckoutID, RepoPrefix: base.repoPrefix,
+	}
+	servable, err := graphview.DedicatedBaseCanAnchorCommit(ctx, c.catalog, binding, c.repoPrefix, baseRow)
+	if err != nil || !servable {
+		return out, false, err
+	}
+	base.generationID, base.treeOID = baseRow.GenerationID, baseRow.TreeOID
+	base.pinned = true
+	return base, true, nil
 }
 
 // notePinnedBase records what this checkout's route is composed over, for the
@@ -3140,12 +3166,11 @@ func (c *CheckoutCoordinator) reconcileCommitSlot(
 // the question. The cycle chose that base deliberately (pinRoutedBase), the
 // family having moved past it is the premise rather than a hazard, and what
 // has to still hold is what makes composing over it correct: the generation is
-// still servable and still names the tree the delta was diffed from. Anything
-// else — it is retiring, it is gone, it is not that tree — and the layer this
-// cycle built composes over nothing the route can claim, so it is refused
-// exactly as a moved base is. Only a value pinRoutedBase minted takes this
-// arm; graphBase never sets the flag, so every other caller keeps the exact
-// comparison it always had.
+// still servable, names the tree the delta was diffed from, and descends from
+// a full root the current graph owner still owns. If any of those checks
+// fail, the cycle refuses to route the layer exactly as it would for a moved
+// base. Only a value pinRoutedBase minted takes this arm; graphBase never
+// sets the flag, so every other caller still compares against the active base.
 func (c *CheckoutCoordinator) baseMovedUnderCycle(ctx context.Context, base primaryBase) (bool, error) {
 	if base.pinned {
 		if base.generationID <= 0 || base.treeOID == "" {
@@ -3166,7 +3191,15 @@ func (c *CheckoutCoordinator) baseMovedUnderCycle(ctx context.Context, base prim
 			}
 			return !found || !ok || parent != base, nil
 		}
-		return !found || !servableGeneration(row.State) || row.TreeOID != base.treeOID, nil
+		if !found || !servableGeneration(row.State) || row.TreeOID != base.treeOID {
+			return true, nil
+		}
+		binding, found, err := c.catalog.GetDedicatedGraph(ctx, base.graphID)
+		if err != nil || !found {
+			return !found, err
+		}
+		servable, err := graphview.DedicatedBaseCanAnchorCommit(ctx, c.catalog, binding, c.repoPrefix, row)
+		return !servable, err
 	}
 	current, err := c.primaryBase(ctx)
 	if err != nil {
@@ -3224,9 +3257,11 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 		return 0, false, err
 	}
 	if report.ClosureTruncated {
-		c.logger.Warn("checkout coordinator: commit layer closure truncated",
-			zap.String("checkout", c.checkoutID), zap.Int64("generation", generationID),
-			zap.Int("cap", report.ClosureCap))
+		fields := append([]zap.Field{
+			zap.String("checkout", c.checkoutID),
+			zap.Int64("generation", generationID),
+		}, closureTruncationLogFields(report)...)
+		c.logger.Warn("checkout coordinator: commit layer closure truncated", fields...)
 	}
 	return generationID, false, nil
 }
@@ -3898,6 +3933,7 @@ func (c *CheckoutCoordinator) baseViewMaterializer() *graphview.Materializer {
 		store := c.store
 		c.baseViews.OnForgetGeneration(func(generation int64) {
 			forgetEditDeltaChainLayer(store, generation)
+			forgetEditDeltaStacksForGeneration(store, generation)
 		})
 	})
 	return c.baseViews

@@ -139,6 +139,8 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		var targetID string
 		if expr, ok := rustStaticReceiverChain(e); ok {
 			targetID = idx.resolveStaticReceiverChain(g, e, caller, expr)
+		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
+			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
 		} else {
 			targetID = idx.resolve(e, caller)
 		}
@@ -426,6 +428,10 @@ func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.E
 		return ""
 	}
 	resolvePath := func(name string) *graph.Node {
+		owner := factory[:i]
+		if strings.Contains(owner, "::") {
+			return idx.qualifiedFactoryMethod(caller, owner, name)
+		}
 		id := idx.resolve(&graph.Edge{
 			From: e.From, To: "unresolved::" + name,
 			Meta: map[string]any{"rust_path": factory[:i+2] + name},
@@ -470,6 +476,58 @@ func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.E
 	}
 	idx.set(graph.OriginASTResolved, 0.88, "self_returning_factory_chain")
 	return method.ID
+}
+
+// The self-returning fallback needs the complete owner path, not a match
+// on its final type name. Only anchored in-crate paths can be proven here.
+func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath, method string) *graph.Node {
+	file := caller.FilePath
+	if !strings.HasPrefix(file, "src/") && !strings.Contains(file, "/src/") || rustBinTargetFile(file) {
+		return nil // a separate binary or integration-test crate
+	}
+	crate, scope := rustFactoryModule(caller)
+	prefix, remainder, ok := strings.Cut(ownerPath, "::")
+	if !ok || (prefix != "crate" && prefix != "self") {
+		return nil
+	}
+	segments := strings.Split(remainder, "::")
+	owner := segments[len(segments)-1]
+	module := strings.Join(segments[:len(segments)-1], "::")
+	if prefix == "self" && scope != "" {
+		module = strings.TrimSuffix(scope+"::"+module, "::")
+	}
+	var match *graph.Node
+	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
+		if n.Name != method {
+			continue
+		}
+		if rustBinTargetFile(n.FilePath) {
+			continue
+		}
+		targetCrate, targetModule := rustFactoryModule(n)
+		if targetCrate != crate || targetModule != module {
+			continue
+		}
+		if match != nil && match.ID != n.ID {
+			return nil
+		}
+		match = n
+	}
+	return match
+}
+
+// Files under src/bin/ belong to binary crates, not to the library crate
+// that the crate:: path of a src/ file names.
+func rustBinTargetFile(file string) bool {
+	return strings.HasPrefix(file, "src/bin/") || strings.Contains(file, "/src/bin/")
+}
+
+func rustFactoryModule(n *graph.Node) (crate, module string) {
+	crate, module = rustTraitCrateAndModule(n.FilePath)
+	if inline, _ := n.Meta["scope_mod"].(string); inline != "" {
+		module = strings.TrimPrefix(module+"::"+inline, "::")
+	}
+	return crate, module
 }
 
 func rustMethodOwnerDerivesDefault(g graph.Reader, method *graph.Node) bool {
@@ -925,8 +983,8 @@ func (idx *rustScopeIndex) callerShadows(callerID, name string) bool {
 }
 
 // selectorCallName extracts the method name from a selector-call
-// placeholder target of the form `unresolved::*.<name>` (or the
-// per-repo `<repo>::unresolved::*.<name>` form).
+// placeholder, either `*.<name>` or `rust_self_field/self.<field>.<name>`.
+// graph.UnresolvedName also handles repo-prefixed placeholders.
 func selectorCallName(to string) string {
 	name := graph.UnresolvedName(to)
 	if name == "" {

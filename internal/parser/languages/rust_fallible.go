@@ -25,13 +25,7 @@ func rustFallibleLocals(lets []rustDeferredLet, defs []rustFuncDef, ranges []fun
 		if caller == "" {
 			continue
 		}
-		bindings := 0
-		for _, other := range lets {
-			if other.name == binding.name && findEnclosingFunc(ranges, other.line) == caller {
-				bindings++
-			}
-		}
-		if bindings != 1 {
+		if rustFallibleBindingMayBeShadowed(binding.value, binding.name, src) {
 			continue
 		}
 		if locals == nil {
@@ -43,6 +37,43 @@ func rustFallibleLocals(lets []rustDeferredLet, defs []rustFuncDef, ranges []fun
 		locals[caller][binding.name] = owner
 	}
 	return locals
+}
+
+// The let query only recognises simple identifiers. A tuple, match arm,
+// for binding, or closure parameter can still shadow that identifier. Refuse
+// the hint for the whole function rather than guessing which use is in scope.
+func rustFallibleBindingMayBeShadowed(value *sitter.Node, name string, src []byte) bool {
+	fn := findEnclosingRustContainer(value, "function_item")
+	if fn == nil || value.Parent() == nil {
+		return true
+	}
+	original := value.Parent()
+	shadowed := false
+	walkRustNodes(fn, func(n *sitter.Node) bool {
+		if shadowed || (n.Type() == "function_item" && !n.Equal(fn)) {
+			return false
+		}
+		var pattern *sitter.Node
+		switch n.Type() {
+		case "parameter", "let_declaration", "let_condition", "for_expression", "match_arm":
+			if !n.Equal(original) {
+				pattern = n.ChildByFieldName("pattern")
+			}
+		case "closure_parameters":
+			pattern = n
+		case "static_item", "const_item":
+			// A block item is visible throughout its block.
+			pattern = n.ChildByFieldName("name")
+		case "macro_invocation":
+			// A macro can bind an identifier passed to it.
+			if !rustNonBindingMacro(n, src) {
+				pattern = n
+			}
+		}
+		shadowed = pattern != nil && containsRustIdentifier(pattern.Content(src), name)
+		return !shadowed
+	})
+	return shadowed
 }
 
 // rustUnwrappedConstructor recognizes Type::method(...).expect(...) (or
@@ -83,7 +114,7 @@ func rustUnwrappedConstructor(expr *sitter.Node, defs []rustFuncDef, src []byte)
 		return ""
 	}
 	module := rustModuleBody(fn)
-	if module == nil || rustScopeMayBind(body, owner, src) {
+	if module == nil || rustScopeMayBind(body, owner, src) || rustNestedInBlock(fn, module) {
 		return ""
 	}
 	if rustInheritsType(module, owner, src) {
@@ -219,6 +250,32 @@ func rustReturnsStandardSelfResult(fn, module *sitter.Node, src []byte) bool {
 		return !rustScopeMayBind(module, "std", src)
 	case "core::result::Result":
 		return !rustScopeMayBind(module, "core", src)
+	}
+	return false
+}
+
+// A type declared in an enclosing block shadows the module's type of the
+// same name for nested functions; module-level proof does not apply there.
+func rustNestedInBlock(fn, module *sitter.Node) bool {
+	for p := fn.Parent(); p != nil && !p.Equal(module); p = p.Parent() {
+		if p.Type() == "block" {
+			return true
+		}
+	}
+	return false
+}
+
+// rustNonBindingMacro reports the standard formatting and assertion macros,
+// which evaluate their operands but never introduce a binding at the call site.
+func rustNonBindingMacro(n *sitter.Node, src []byte) bool {
+	m := n.ChildByFieldName("macro")
+	if m == nil {
+		return false
+	}
+	switch m.Content(src) {
+	case "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
+		"println", "print", "eprintln", "eprint", "format", "write", "writeln", "panic", "dbg", "vec":
+		return true
 	}
 	return false
 }

@@ -61,6 +61,17 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Infer (https://infer.flow7.org/docs) is an OpenAI-compatible API;
+	// model ids are "infer/<model>:<route>", where the route (low-cost,
+	// balanced, stable, official) picks the price tier (list: the public
+	// catalog at https://infer.flow7.org/api/public/catalog).
+	"infer": {
+		BaseURL:       "https://infer.flow7.org/v1",
+		Model:         "infer/gpt-6.1-terra:low-cost",
+		APIKeyEnv:     "INFER_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// llm.buzz (https://llm.buzz) is an OpenAI-compatible gateway; model
 	// ids carry a vendor prefix (list: GET /api/v1/models).
 	"llm-buzz": {

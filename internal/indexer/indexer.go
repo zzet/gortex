@@ -3639,7 +3639,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				shadowEstimate = inMemShadow.RepoMemoryEstimate(idx.RepoPrefix())
 				shadowEstimateReady = true
 			}
-			drainPressure := newShadowDrainPressure(shadowEstimate, idx.RepoPrefix(), idx.logger)
+			drainPressure := newShadowDrainPressure(shadowEstimate, shadowNodeCount, shadowEdgeCount, idx.RepoPrefix(), idx.logger)
 			drainViewGeneration := int64(-1)
 			if sqlite, ok := diskTarget.(*store_sqlite.Store); ok {
 				drainViewGeneration = sqlite.ViewGeneration()
@@ -3652,8 +3652,18 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.Uint64("shadow_estimated_bytes", shadowEstimate.Total()),
 				zap.Bool("pressure_guard", drainPressure.enabled),
 			)
-			finishDrainPressure := drainPressure.begin()
+			finishDrainPressure, err := drainPressure.begin(ctx)
+			if err != nil {
+				retErr = err
+				return
+			}
 			defer finishDrainPressure()
+			// Waiting or releasing heap can outlive the caller. Do not start
+			// replacement writes after cancellation.
+			if err := ctx.Err(); err != nil {
+				retErr = err
+				return
+			}
 			// BulkLoad is INSERT-only. A fresh per-repository Indexer also has
 			// firstIndex=true on warm restart, so remove persisted rows only from
 			// this handle's generation after the replacement parse succeeds and
@@ -3728,10 +3738,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				}
 			}()
 			// Transfer the shadow in explicit row/byte-capped batches. The
-			// process-wide shadow admission caps all live shadows at 1 GiB; these
-			// much smaller buffers prevent persistence from double-buffering an
-			// admitted repository while SQLite consumes it. Each destructive
-			// batch is locally key-ordered and released before the next batch.
+			// process-wide shadow admission bounds live daemon shadows (to
+			// [1 GiB, 2 GiB] by default); these much smaller buffers prevent
+			// persistence from double-buffering an admitted repository while
+			// SQLite consumes it. Each destructive batch is locally key-ordered
+			// and released before the next batch.
 			const (
 				persistChunkRows     = 8192
 				persistChunkBytes    = 16 << 20

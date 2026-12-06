@@ -4,12 +4,43 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
 // ErrGenerationCopyYielded means the entire copy transaction has rolled back
 // and released its writer. It is not cancellation of the caller's build.
 var ErrGenerationCopyYielded = errors.New("store_sqlite: generation copy yielded to queued writer")
+
+// GenerationCopyYield is the error a yielded initial copy returns. It matches
+// ErrGenerationCopyYielded under errors.Is and records how many writers were
+// queued on the write gate when the copy gave way, for the caller's log.
+type GenerationCopyYield struct {
+	QueuedWriters int
+}
+
+func (y *GenerationCopyYield) Error() string {
+	return fmt.Sprintf("%s (%d queued)", ErrGenerationCopyYielded, y.QueuedWriters)
+}
+
+// Is makes a GenerationCopyYield match ErrGenerationCopyYielded.
+func (y *GenerationCopyYield) Is(target error) bool { return target == ErrGenerationCopyYielded }
+
+// SetInitialCopyHookForTest installs a hook every initial-base copy on this
+// store runs inside its transaction, after the payload is written and before
+// the commit, with the copy's own context: the copy still yields to a writer
+// that queues while the hook runs. The hook runs under the write gate, so it
+// must not call the store's write methods. restore puts the previous hook back.
+func (s *Store) SetInitialCopyHookForTest(hook func(ctx context.Context)) (restore func()) {
+	previous := s.initialCopyHook.Swap(&hook)
+	return func() { s.initialCopyHook.Store(previous) }
+}
+
+func (s *Store) runInitialCopyHook(ctx context.Context) {
+	if hook := s.initialCopyHook.Load(); hook != nil && *hook != nil {
+		(*hook)(ctx)
+	}
+}
 
 func (s *Store) withInitialCopyTx(ctx context.Context, destination *Store, fn func(context.Context, *sql.Tx) error) error {
 	if err := s.writeMu.LockContext(ctx); err != nil {
@@ -32,8 +63,8 @@ func (s *Store) withInitialCopyTx(ctx context.Context, destination *Store, fn fu
 			case <-ticker.C:
 				// Checkout demand may be waiting for this very base. Only a real writer
 				// queued behind the held gate proves competing work can use this turn.
-				if s.writeMu.waiting() > 0 {
-					cancel(ErrGenerationCopyYielded)
+				if queued := s.writeMu.waiting(); queued > 0 {
+					cancel(&GenerationCopyYield{QueuedWriters: int(queued)})
 					return
 				}
 			}
@@ -41,8 +72,8 @@ func (s *Store) withInitialCopyTx(ctx context.Context, destination *Store, fn fu
 	}()
 	defer func() { close(stop); <-joined }()
 	cause := func(err error) error {
-		if errors.Is(context.Cause(step), ErrGenerationCopyYielded) {
-			return ErrGenerationCopyYielded
+		if yielded := context.Cause(step); errors.Is(yielded, ErrGenerationCopyYielded) {
+			return yielded
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -64,6 +95,7 @@ func (s *Store) withInitialCopyTx(ctx context.Context, destination *Store, fn fu
 	if err := fn(step, tx); err != nil {
 		return cause(err)
 	}
+	s.runInitialCopyHook(step)
 	if err := step.Err(); err != nil {
 		return cause(err)
 	}

@@ -186,7 +186,9 @@ if ! command -v gortex >/dev/null 2>&1; then
   exit 0
 fi
 
-exec gortex hook "$@"
+# GORTEX_HOOK_PLUGIN lets gortex read the posture from GORTEX_HOOK_MODE;
+# hooks installed by ` + "`gortex install`" + ` ignore that variable.
+GORTEX_HOOK_PLUGIN=1 exec gortex hook "$@"
 `
 
 const pluginReadmeBody = `# Gortex — Claude Code Plugin
@@ -218,6 +220,17 @@ registers Gortex twice, which duplicates them. To avoid that, pass
 ` + "`--agents-skip claude-code`" + ` to both. This also skips the CLAUDE.md blocks and
 the per-repo community skills under ` + "`.claude/skills/generated/`" + `, which the
 plugin does not provide.
+
+## Hook posture
+
+The plugin's hooks run in the default ` + "`deny`" + ` posture. To pick another, set
+` + "`GORTEX_HOOK_MODE`" + ` to ` + "`deny`" + `, ` + "`enrich`" + `, ` + "`consult-unlock`" + ` or ` + "`nudge`" + `
+(the same postures as ` + "`gortex install --hook-mode`" + `), for example in the
+` + "`env`" + ` block of Claude Code's ` + "`settings.json`" + `:
+
+` + "```json\n{ \"env\": { \"GORTEX_HOOK_MODE\": \"enrich\" } }\n```" + `
+
+An unrecognised value is ignored with a warning and the default applies.
 
 ## What this plugin adds
 

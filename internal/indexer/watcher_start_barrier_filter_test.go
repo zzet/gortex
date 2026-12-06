@@ -109,6 +109,7 @@ func TestWatcherStartDegradesWhenBarrierIncomplete(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "main.go"), "package sample\n\nfunc Value() {}\n")
 
 	w := newBarrierTestWatcher(t, dir, config.WatchConfig{Enabled: true, DebounceMs: 1})
+	w.backendReadyTimeout = defaultStartupBarrierTimeout // Exercise only the marker timeout.
 	var degraded string
 	w.OnDegraded(func(reason string) { degraded = reason })
 

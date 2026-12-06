@@ -614,7 +614,7 @@ func (dw *DeltaWriter) stackComposedFileNodes(s deltaStack, k int, view Reader, 
 	}
 	out := make(map[string][]*Node, len(paths))
 	if len(clean) > 0 {
-		kept := dw.baseCache.stackFileNodesByPath(clean, func(missing []string) map[string][]*Node {
+		kept := dw.baseCache.stackFileNodesByPath(clean, !dw.speculativeCacheFill, func(missing []string) map[string][]*Node {
 			return dw.composeFileNodesOver(below, base, view, missing)
 		})
 		for _, p := range clean {

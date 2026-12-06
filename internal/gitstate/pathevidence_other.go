@@ -2,7 +2,10 @@
 
 package gitstate
 
-import "io/fs"
+import (
+	"io/fs"
+	"os"
+)
 
 // pathIdentity has no volume or object identity to report on platforms
 // whose stat this package does not read. Callers see the unsupported
@@ -13,3 +16,5 @@ import "io/fs"
 func pathIdentity(string, fs.FileInfo) (volumeKind, volumeToken, identity string) {
 	return VolumeKindUnsupported, "", ""
 }
+
+func openIdentityFile(path string) (*os.File, error) { return os.Open(path) }

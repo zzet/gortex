@@ -377,6 +377,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		daemonMemLimit = gc.Daemon.MemoryLimit
 	}
 	applyStandingMemoryLimit(logger, daemonMemLimit)
+	applyDaemonShadowBudget(logger)
 
 	// View builds wait for warmup. A restart finds the graph, the routes and
 	// every ref view already stored, and building them again would run through
@@ -425,6 +426,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer warmupTask.cancel()
 	compactionTask := newDaemonWarmup(cmd.Context())
 	defer compactionTask.cancel()
+	// compactionGate orders the boot compaction before the incremental
+	// reclamation the retirement worker runs after each retirement burst.
+	compactionGate := &daemonCompactionGate{}
 	// Teardown is wired into every exit path, not just the control-socket
 	// one. A SIGINT/SIGTERM is handled inside the daemon server: it calls
 	// Server.Shutdown directly, Serve returns, and the controller's hook is
@@ -448,6 +452,12 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			// A corrected generation moved the cache key of every stack over
 			// it: warm those stacks again before an edit finds them cold.
 			lifecycle.RewarmEditDeltaStacks()
+		})
+		// Retirement deletes rows; return their pages to the filesystem once
+		// a burst drains, and continue a boot reclamation that hit its cap.
+		retirementWorker.SetHasPendingDrain(compactionGate.pendingReclaim.Load)
+		retirementWorker.SetOnDrain(func(ctx context.Context) bool {
+			return runDaemonPostDrainReclaim(ctx, compactionGate, state.graph, logger)
 		})
 	}
 	defer retirementWorker.Stop()
@@ -746,6 +756,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// progress) for graph calls, and its tools start working in place when
 	// the repository registers — see installRepoLoadTracking.
 	warmupTask.start(func(ctx context.Context) {
+		// A warmup that ends before scheduling the boot compaction (or whose
+		// scheduling is refused) must still release runtime reclamation.
+		compactionScheduled := false
+		defer func() {
+			if !compactionScheduled {
+				compactionGate.bootDone.Store(true)
+			}
+		}()
 		runtimeactivity.Begin("warmup")
 		defer func() {
 			runtimeactivity.End("warmup")
@@ -902,7 +920,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			state.mcpServer.MigrateSymbolAnchors(logger)
 			migrationStep()
 		}
-		scheduleDaemonCompaction(compactionTask, warmupTask, state, logger)
+		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
 	})
 
 	// Serve returns directly on the signal path. Register this last so startup

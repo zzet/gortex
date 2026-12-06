@@ -141,6 +141,10 @@ func StubRest(id string) string {
 // data-flow tracker) don't have to know the encoding.
 const UnresolvedMarker = "unresolved::"
 
+// RustOpaqueMacroSelectorPrefix marks a Rust selector recovered from tokens
+// whose receiver expression is not known. Name-only resolution must not bind it.
+const RustOpaqueMacroSelectorPrefix = "rust_opaque_macro_selector/"
+
 // FnValuePlaceholderMarker is the sub-namespace the function-as-value capture
 // gate (parser/languages/fn_value_capture.go) owns inside the unresolved
 // space: a captured function value parks at `unresolved::fnvalue::<name>` until

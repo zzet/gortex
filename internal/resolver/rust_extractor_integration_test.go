@@ -298,6 +298,12 @@ mod tests {
         assert_eq!(result, 42);
     }
     #[test]
+    fn tuple_shadow() {
+        let store = Store::from_primary("fixture").unwrap();
+        let (store,) = (UnrelatedStore,);
+        assert_eq!(store.load(), 9);
+    }
+    #[test]
     fn explicit_receiver() {
         let explicit: Store = Store::from_primary("fixture").expect("store");
         let result = explicit.load();
@@ -318,6 +324,7 @@ mod tests {
 		g.AddEdge(e)
 	}
 	resolver.New(g).ResolveAll()
+	assertRustNoEdgeTarget(t, g.GetOutEdges(path+"::tuple_shadow"), graph.EdgeCalls, path+"::Store.load")
 	for _, name := range []string{"inferred_receiver", "explicit_receiver"} {
 		id := path + "::" + name
 		t.Run(name, func(t *testing.T) {

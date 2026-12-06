@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -29,6 +30,83 @@ func TestReviewFileRiskEvidenceSurvivesBothWireProjections(t *testing.T) {
 	var decoded []review.FileRisk
 	require.NoError(t, json.Unmarshal(wire, &decoded))
 	require.Equal(t, risks, decoded)
+}
+
+func TestReviewGCXFileRiskEvidence(t *testing.T) {
+	const file = "app/volume control.rs"
+	risks := []review.FileRisk{
+		{File: file, Risk: "CRITICAL", Affected: 42, Symbols: 3, Uncovered: 2,
+			RiskDriver: &review.FileRiskDriver{
+				ID: file + "::source", Kind: "variable", Line: 12, Direct: 10, SecondHop: 13,
+				Affected: 28, TestFileCount: 1, LowerBound: true, Truncated: true,
+			},
+			UncoveredByKind: map[string]int{"variable": 1, "method": 1}},
+		{File: "app/high.rs", Risk: "HIGH",
+			RiskDriver: &review.FileRiskDriver{ID: "app/high.rs::target", Direct: 5, Affected: 5}},
+		{File: "app/findings.rs", Risk: "HIGH", Findings: 5},
+		{File: "README.md", Risk: "LOW", Symbols: 1, Uncovered: 1},
+	}
+	for _, tc := range []struct {
+		tool     string
+		sections []string
+		encode   func([]review.FileRisk, int) ([]byte, error)
+	}{
+		{"review", []string{"review.summary", "review.comments", "review.file_risk"}, func(risks []review.FileRisk, budget int) ([]byte, error) {
+			return encodeReview(reviewPayload(&review.ReviewReport{FileRisk: risks}), budget)
+		}},
+		{"review_pack", []string{"review_pack.summary", "review_pack.changed_symbols", "review_pack.file_risk", "review_pack.findings", "review_pack.guards"}, func(risks []review.FileRisk, budget int) ([]byte, error) {
+			return encodeReviewPack(reviewPackPayload(reviewEnvelope{FileRisk: risks}), budget)
+		}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			payload, err := tc.encode(risks, 0)
+			require.NoError(t, err)
+			sections := gcxSections(t, string(payload))
+			require.Len(t, sections, len(tc.sections)+2)
+			for i, tool := range tc.sections {
+				require.Equal(t, tool, sections[i].Header.Tool)
+				if tool == tc.tool+".file_risk" {
+					require.Equal(t, []string{"file", "risk", "findings", "affected", "symbols", "uncovered"}, sections[i].Header.Fields)
+					require.Len(t, sections[i].Rows, len(risks))
+					require.Equal(t, "42", sections[i].Rows[0]["affected"], "file reach can come from another symbol")
+					require.Equal(t, "1", sections[i].Rows[3]["uncovered"], "low-tier legacy counts remain visible")
+				}
+			}
+			drivers := sections[len(tc.sections)]
+			require.Equal(t, tc.tool+".risk_driver", drivers.Header.Tool)
+			require.Equal(t, []map[string]string{
+				{"file": file, "id": file + "::source", "kind": "variable", "line": "12", "direct": "10", "second_hop": "13", "affected": "28", "test_file_count": "1", "lower_bound": "true", "truncated": "true"},
+				{"file": "app/high.rs", "id": "app/high.rs::target", "kind": "", "line": "0", "direct": "5", "second_hop": "0", "affected": "5", "test_file_count": "0", "lower_bound": "false", "truncated": "false"},
+			}, drivers.Rows)
+			uncovered := sections[len(tc.sections)+1]
+			require.Equal(t, tc.tool+".uncovered_by_kind", uncovered.Header.Tool)
+			require.Equal(t, []map[string]string{
+				{"file": file, "kind": "method", "count": "1"},
+				{"file": file, "kind": "variable", "count": "1"},
+			}, uncovered.Rows)
+
+			kindSection := bytes.Index(payload, []byte("GCX1 tool="+tc.tool+".uncovered_by_kind "))
+			require.Positive(t, kindSection)
+			driverOnly, err := tc.encode(risks, kindSection)
+			require.NoError(t, err)
+			require.Equal(t, payload[:kindSection], driverOnly, "keep evidence sections that fit the budget")
+
+			withoutEvidence := append([]review.FileRisk(nil), risks...)
+			for i := range withoutEvidence {
+				withoutEvidence[i].RiskDriver = nil
+				withoutEvidence[i].UncoveredByKind = nil
+			}
+			baseline, err := tc.encode(withoutEvidence, 0)
+			require.NoError(t, err)
+			tight, err := tc.encode(risks, len(baseline))
+			require.NoError(t, err)
+			require.Equal(t, baseline, tight, "optional evidence must yield before the existing tables")
+
+			payload, err = tc.encode(risks[2:], 0)
+			require.NoError(t, err)
+			require.Len(t, gcxSections(t, string(payload)), len(tc.sections), "no empty evidence sections")
+		})
+	}
 }
 
 // coverageProbeServer builds a bare Server around g — enough for the

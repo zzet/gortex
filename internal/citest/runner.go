@@ -22,8 +22,8 @@ var coverFlags = []string{"-cover", "-covermode=atomic"}
 var darwinRaceTests = regexp.MustCompile(`Watch|Storm|Realtime|Poller`)
 
 const (
-	testBudget              = 35 * time.Minute
-	darwinIndexerTestBudget = 55 * time.Minute
+	testBudget               = 35 * time.Minute
+	darwinExtendedTestBudget = 55 * time.Minute
 )
 
 var ErrTestsFailed = errors.New("CI tests failed")
@@ -492,8 +492,9 @@ func partitionBudget(opts RunOptions, parts []Partition, goos string) time.Durat
 		return opts.Budget
 	}
 	if opts.SelectionFile != "" && opts.Target == "macos-latest" && goos == "darwin" && !opts.Race && !opts.Windows &&
-		len(parts) == 1 && parts[0].Group == "indexer" && parts[0].Count > 1 {
-		return darwinIndexerTestBudget
+		len(parts) == 1 &&
+		(opts.Partition == "mcp" || parts[0].Group == darwinRacePartition || parts[0].Group == "indexer" && parts[0].Count > 1) {
+		return darwinExtendedTestBudget
 	}
 	return testBudget
 }

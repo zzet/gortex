@@ -25,11 +25,24 @@ func (c *contractCapturedCore) repoForID(id string) (string, error) {
 	repo := ""
 	found := false
 	for candidate := range c.readers {
-		// Resolver stubs have repository identity but no source-file path:
-		// repo::stdlib::net/http::HandlerFunc. Route only recognised stub
-		// namespaces of an admitted repository, never arbitrary repo:: IDs.
-		owned := strings.HasPrefix(id, candidate+"/") || (graph.IsStub(id) && strings.HasPrefix(id, candidate+"::"))
-		if candidate != "" && owned && (!found || len(candidate) > len(repo)) {
+		if candidate == "" {
+			continue
+		}
+		// Match the kind after the repository prefix. IsStub(id) also accepts
+		// legacy IDs and cannot distinguish a repository named "stdlib".
+		scopedStub := false
+		for _, kind := range []string{graph.StubKindStdlib, graph.StubKindBuiltin, graph.StubKindExternalCall, graph.StubKindModule} {
+			if strings.HasPrefix(id, candidate+"::"+kind+"::") {
+				scopedStub = true
+				break
+			}
+		}
+		if _, legacy := c.readers[""]; legacy && scopedStub && graph.StubKind(id) == candidate {
+			// Both legacy stdlib::builtin::go::len and a "stdlib" repository's
+			// builtin stub have this spelling. Do not guess their owner.
+			return "", fmt.Errorf("contract capture: ambiguous legacy and repository stub %q", id)
+		}
+		if (strings.HasPrefix(id, candidate+"/") || scopedStub) && (!found || len(candidate) > len(repo)) {
 			repo = candidate
 			found = true
 		}

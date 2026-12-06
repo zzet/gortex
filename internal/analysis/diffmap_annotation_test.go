@@ -1,11 +1,15 @@
 package analysis
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 func TestDiffAnnotationMapsToUseSiteOwner(t *testing.T) {
@@ -57,4 +61,36 @@ func TestDiffAnnotationMapsToUseSiteOwner(t *testing.T) {
 		})
 	}
 	require.Len(t, g.GetInEdges(annotationID), 3, "shared annotation remains available for usage queries")
+}
+
+func TestDiffMultilineRustAnnotationMapsArgumentOnlyHunkToOwner(t *testing.T) {
+	const file = "model.rs"
+	before := `#[cfg_attr(
+    feature = "old",
+    derive(Debug),
+)]
+struct First;
+
+#[derive(Debug)]
+struct Second;
+`
+	after := strings.Replace(before, "\"old\"", "\"new\"", 1)
+	dir := t.TempDir()
+	gitIn(t, dir, "init")
+	path := filepath.Join(dir, file)
+	require.NoError(t, os.WriteFile(path, []byte(before), 0o644))
+	gitIn(t, dir, "add", file)
+	require.NoError(t, os.WriteFile(path, []byte(after), 0o644))
+
+	extracted, err := languages.NewRustExtractor().Extract(file, []byte(after))
+	require.NoError(t, err)
+	g := graph.New()
+	g.AddBatch(extracted.Nodes, extracted.Edges)
+	diff, err := MapGitDiff(g, dir, "", "unstaged", "")
+	require.NoError(t, err)
+	require.Len(t, diff.Hunks, 1)
+	require.Equal(t, 2, diff.Hunks[0].StartLine)
+	require.Equal(t, 2, diff.Hunks[0].EndLine)
+	require.Len(t, diff.ChangedSymbols, 1)
+	require.Equal(t, "model.rs::First", diff.ChangedSymbols[0].ID)
 }

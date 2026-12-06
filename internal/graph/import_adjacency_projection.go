@@ -16,9 +16,11 @@ type ImportAdjacencyProjector interface {
 
 // ImportTargetsBySourceFile walks the file and outgoing indexes under the same
 // shard lock. It includes all imports owned by a source node, even when the
-// edge lacks matching recording provenance. The resolver uses this for the
-// in-memory shadow without advertising ImportAdjacencyProjector to overlays.
-func (g *Graph) ImportTargetsBySourceFile(filePaths []string) map[string][]string {
+// edge lacks matching recording provenance. Those source files are returned
+// separately so resolver caches, which are invalidated by recording path,
+// can use the current answer without retaining it. This in-memory shadow
+// helper does not advertise ImportAdjacencyProjector to overlays.
+func (g *Graph) ImportTargetsBySourceFile(filePaths []string) (map[string][]string, map[string]struct{}) {
 	paths := make(map[string]struct{}, len(filePaths))
 	for _, path := range filePaths {
 		if path != "" {
@@ -26,9 +28,10 @@ func (g *Graph) ImportTargetsBySourceFile(filePaths []string) map[string][]strin
 		}
 	}
 	if len(paths) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string][]string)
+	var uncacheable map[string]struct{}
 	for _, s := range g.shards {
 		s.mu.RLock()
 		for path := range paths {
@@ -39,11 +42,17 @@ func (g *Graph) ImportTargetsBySourceFile(filePaths []string) map[string][]strin
 				for _, edge := range s.outEdges[node.ID] {
 					if edge != nil && edge.Kind == EdgeImports {
 						out[path] = append(out[path], edge.To)
+						if edge.FilePath != path {
+							if uncacheable == nil {
+								uncacheable = make(map[string]struct{})
+							}
+							uncacheable[path] = struct{}{}
+						}
 					}
 				}
 			}
 		}
 		s.mu.RUnlock()
 	}
-	return out
+	return out, uncacheable
 }
