@@ -1286,7 +1286,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		// Resolve language & indexed membership.
 		if f.Kind == analysis.FileAdded {
 			fs.lang = langForFileExt(f.NewPath)
-			if opts.needImpact && isCodeExt(f.NewPath) {
+			if opts.needImpact {
 				_, indexed := probeSide(f.NewPath, f.UnsafeNewPath)
 				if !indexed {
 					_, _ = ensureNonRulepackIndexed(f.NewPath, f.UnsafeNewPath)

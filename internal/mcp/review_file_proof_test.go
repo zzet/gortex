@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,26 +29,30 @@ func TestReviewFileProofThroughContractReader(t *testing.T) {
 }
 
 func TestReviewPastedAddedFileUsesOnlyProvenIndexedBytes(t *testing.T) {
-	const file = "repo/src/new.rs"
-	const text = "fn new_fn() {}\n"
-	const diff = "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+fn new_fn() {}\n"
-	proof := newReviewVersionedSpans(0, "repo", "src/new.rs", []byte(text), nil)
 	for _, tc := range []struct {
-		name, hash string
-		indexed    bool
-		want       review.CheckState
-		mapped     int
+		name, path, line, lang string
+		kind                   graph.NodeKind
+		indexed, stale         bool
+		want                   review.CheckState
+		mapped                 int
 	}{
-		{"matching", proof.hash, true, review.CheckRan, 1},
-		{"different version", "not the post-image", true, review.CheckSkipped, 0},
-		{"new to index", "", false, review.CheckNotApplicable, 0},
+		{"matching", "src/new.rs", "fn new_fn() {}", "rust", graph.KindFunction, true, false, review.CheckRan, 1},
+		{"different version", "src/new.rs", "fn new_fn() {}", "rust", graph.KindFunction, true, true, review.CheckSkipped, 0},
+		{"new to index", "src/new.rs", "fn new_fn() {}", "rust", graph.KindFunction, false, false, review.CheckNotApplicable, 0},
+		{"matching indexed manifest", "Cargo.toml", "version = '1.2.3'", "toml", graph.KindVariable, true, false, review.CheckRan, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			file := "repo/" + tc.path
+			diff := fmt.Sprintf("diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n", tc.path, tc.path, tc.path, tc.line)
 			g := graph.New()
 			if tc.indexed {
-				g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: "repo", Language: "rust", StartLine: 1, EndLine: 1})
-				g.AddNode(&graph.Node{ID: file + "::new_fn", Name: "new_fn", Kind: graph.KindFunction, FilePath: file, RepoPrefix: "repo", Language: "rust", StartLine: 1, EndLine: 1})
-				require.NoError(t, g.SetFileMetas("repo", []graph.FileMetaRow{{FilePath: file, ContentHash: tc.hash, Size: proof.size}}))
+				proof := newReviewVersionedSpans(0, "repo", tc.path, []byte(tc.line+"\n"), nil)
+				if tc.stale {
+					proof.hash = "not the post-image"
+				}
+				g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: "repo", Language: tc.lang, StartLine: 1, EndLine: 1})
+				g.AddNode(&graph.Node{ID: file + "::item", Name: "item", Kind: tc.kind, FilePath: file, RepoPrefix: "repo", Language: tc.lang, StartLine: 1, EndLine: 1})
+				require.NoError(t, g.SetFileMetas("repo", []graph.FileMetaRow{{FilePath: file, ContentHash: proof.hash, Size: proof.size}}))
 			}
 			s := &Server{graph: g, contractAnalysisRuntime: &ContractAnalysisRuntime{}}
 			prep, err := s.preparePastedDiffChangeset(t.Context(), reviewChangesetOpts{repoPrefix: "repo", diffText: diff, needImpact: true}, true, false)
