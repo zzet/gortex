@@ -158,6 +158,11 @@ func CheckoutAdmissionInstructions(cwd string, err error, base string) string {
 	if retryable {
 		return ServerInstructionsCheckoutLoading(cwd, code) + "\n\n" + base
 	}
+	var unsafeCWD *UnsafeCWDAdmissionError
+	if errors.As(err, &unsafeCWD) {
+		return fmt.Sprintf("Gortex cannot serve %s (%s, retryable=false): %s. No graph access has been granted and a retry "+
+			"will not change this. Start the session in a repository or a workspace folder instead.", cwd, code, unsafeCWD.Reason)
+	}
 	return fmt.Sprintf("Gortex checkout discovery is unavailable for %s (%s, retryable=%t): %v. "+
 		"No graph access has been granted. Retry after discovery can complete; do not change tracking configuration to resolve this admission error.", cwd, code, retryable, err)
 }

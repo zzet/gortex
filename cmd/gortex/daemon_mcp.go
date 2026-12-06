@@ -482,6 +482,7 @@ func checkoutAdmissionError(cwd string, inbound []byte, err error) []byte {
 	var unsafeCWD *gortexmcp.UnsafeCWDAdmissionError
 	if errors.As(err, &unsafeCWD) {
 		data["reason"] = unsafeCWD.Reason
+		data["remedy"] = "start the session in a repository or a workspace folder"
 	}
 	out, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",

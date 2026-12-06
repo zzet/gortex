@@ -177,14 +177,10 @@ func TestDispatcher_ColdDarwinTmpAliasUsesIdentityPending(t *testing.T) {
 }
 
 func TestDispatcher_ReadyRepoUnderHomeRejectsBroadCWD(t *testing.T) {
-	home, err := os.UserHomeDir()
-	require.NoError(t, err)
-
-	repo, err := os.MkdirTemp(home, ".gortex-admission-test-")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, os.RemoveAll(repo))
-	})
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := filepath.Join(home, "work", "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
 
 	d, mi := trackedPathMCPSetup(t, repo)
 
@@ -205,4 +201,5 @@ func TestDispatcher_ReadyRepoUnderHomeRejectsBroadCWD(t *testing.T) {
 	require.Equal(t, "cwd_too_broad", data["error_code"])
 	require.Equal(t, false, data["retryable"])
 	require.Contains(t, data["reason"], "home")
+	require.Contains(t, data["remedy"], "repository")
 }

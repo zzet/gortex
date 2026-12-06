@@ -521,4 +521,7 @@ func TestCheckoutAdmissionFailureUnsafeCWD(t *testing.T) {
 	require.Equal(t, "cwd_too_broad", code)
 	require.False(t, retryable)
 	require.ErrorContains(t, err, "too broad")
+	instructions := CheckoutAdmissionInstructions("/home/test", err, "base")
+	require.Contains(t, instructions, "Start the session in a repository")
+	require.NotContains(t, instructions, "Retry after discovery")
 }
