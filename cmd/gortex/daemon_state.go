@@ -548,11 +548,11 @@ func rotateColdInternGeneration(logger *zap.Logger, phase string) int {
 }
 
 // initialBaseFirstCopyHold bounds how long watcher start waits for the
-// startup bases' first copy attempts. An unloaded copy of this repository took
-// about 72 s in the #1754 measurements, so one large base fits with margin;
-// past the limit the watchers start and the remaining bases rely on the copy's
-// retries.
-const initialBaseFirstCopyHold = 2 * time.Minute
+// startup bases' first copy attempts. Until the watchers start, an external
+// save reaches the graph only through the poller, so the cap keeps that
+// post-start window short; past it the watchers start and a base still
+// copying relies on the copy's retries.
+const initialBaseFirstCopyHold = 15 * time.Second
 
 func warmupDaemonState(state *daemonState, logger *zap.Logger, markReady func()) (*indexer.MultiWatcher, *warmupTimings) {
 	return warmupDaemonStateContext(context.Background(), state, logger, markReady, nil)
