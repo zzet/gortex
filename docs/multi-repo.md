@@ -263,6 +263,27 @@ watch:
   storm_quiet_period_ms: 500
 ```
 
+An edit re-resolves the files that depend on what changed, and a sparse
+generation build also reads files whose declarations the change relies on.
+The two sets are capped separately:
+
+```yaml
+# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+index:
+  affected_by_reresolve_max: 0   # cap on dependent files re-resolved per change
+                                 # (0 = built-in default, 200)
+  declared_context_max: 0        # cap on read-only declared-context files of a
+                                 # sparse build (0 = default 1024; at most 4096)
+```
+
+`affected_by_reresolve_max` caps only the dependents; it no longer bounds the
+declared context too. When `declared_context_max` is unset and
+`affected_by_reresolve_max` is set to 1024 or less, the declared-context cap
+follows it. A positive `declared_context_max` overrides that and is clamped to
+4096; a negative value is rejected when the config loads. The declared-context
+cap is never lower than the build's dependent cap, and a truncated set is
+logged with the number of files dropped.
+
 Environment variables:
 
 - `GORTEX_RECONCILE_INTERVAL` — janitor tick that walks every tracked repo and runs the full-tree `IncrementalReindexPaths` pipeline against disk. Insurance against fsnotify gaps on NFS/SMB mounts, inotify watch-limit exhaustion, or daemon downtime where edits happened offline. Default `1h`; `"0"` or `"off"` disables; otherwise any Go duration string (e.g., `15m`).
