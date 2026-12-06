@@ -54,6 +54,14 @@ import (
 // including CommonJS assignments and the normal script of a Vue component.
 // Vue forwarding exports bind through the normal script's symbol scope.
 // Scoped imports require export evidence; compiled CommonJS defaults can bind.
+// Relative Markdown path links bind to the linked file in the same repository.
+// Kotlin, Dart and Objective-C emit declared implements edges, and the
+// method-set guess no longer runs for them.
+// JS/TS `.static` builtins use named-import / unshadowed-global receiver
+// evidence (and refuse shadowed or lowercase `buffer` bindings), and known
+// constructor receivers are encoded in unresolved To so same-line sites survive.
+// Rust factory chains bind only to a qualified, in-crate owner.
+// Rust Arc trait-object calls require evidence that wrapper methods cannot win.
 const ResolutionSemanticsVersion = 15
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

@@ -1018,9 +1018,11 @@ func (m *RefViewManager) runBuild(
 		return result, err
 	}
 	if report.ClosureTruncated {
-		m.logger.Warn("ref view manager: build closure truncated",
-			zap.String("ref_view", view.RefViewID), zap.Int64("generation", generationID),
-			zap.Int("cap", report.ClosureCap))
+		fields := append([]zap.Field{
+			zap.String("ref_view", view.RefViewID),
+			zap.Int64("generation", generationID),
+		}, closureTruncationLogFields(report)...)
+		m.logger.Warn("ref view manager: build closure truncated", fields...)
 	}
 
 	// Revalidation, git side: what does the selector name now? A tree that

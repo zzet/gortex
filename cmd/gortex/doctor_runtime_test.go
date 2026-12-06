@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/agents/copilotcli"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/doctor"
 	"github.com/zzet/gortex/internal/hooks"
@@ -130,6 +131,10 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 	home := t.TempDir()
 	testenv.SandboxAt(t, home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_PROFILE", "")
 	claudecode.SetConfigDirOverride("")
 
 	env := agents.Env{
@@ -141,10 +146,18 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 		InstallGlobalInstructions: true,
 		InstructionsDir:           filepath.Join(home, ".gortex", "instructions"),
 	}
-	for _, a := range []agents.Adapter{claudecode.New(), codex.New(), copilotcli.New(), opencode.New(), antigravity.New()} {
+	for _, a := range []agents.Adapter{claudecode.New(), codex.New(), copilotcli.New(), opencode.New(), ohmypi.New(), antigravity.New()} {
 		if _, err := a.Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 			t.Fatalf("%s apply: %v", a.Name(), err)
 		}
+	}
+	// Simulate `omp plugin install ohmypi-gortex` for the external OMP hook plugin.
+	ompLock := ohmypi.PluginLockPath(home)
+	if err := os.MkdirAll(filepath.Dir(ompLock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ompLock, []byte(`{"plugins":{"ohmypi-gortex":{"version":"0.1.0","enabled":true}}}`), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
 	runtime := collectRuntime(home, 7)
@@ -162,6 +175,7 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 		{hooks.AgentClaudeCode, true, ""},
 		{copilotcli.Name, true, filepath.Join(home, ".copilot", "hooks", "gortex.json")},
 		{opencode.Name, true, opencode.PluginPath(home)},
+		{ohmypi.Name, true, ""},
 		{antigravity.Name, true, antigravity.HookConfigPath(home)},
 	} {
 		t.Run(tc.agent, func(t *testing.T) {
@@ -199,18 +213,18 @@ func TestDoctorRuntimeReportsInstallStateForEveryHost(t *testing.T) {
 	// The stop-line: neither new host has a session transcript Gortex can
 	// read, so their adoption slice stays at its zero value rather than
 	// carrying an invented number.
-	for _, agent := range []string{copilotcli.Name, opencode.Name} {
+	for _, agent := range []string{copilotcli.Name, opencode.Name, ohmypi.Name} {
 		if got := byAgent[agent].Adoption; got.FilesFound != 0 || got.GortexCalls != 0 {
 			t.Errorf("%s reports adoption data it cannot have: %+v", agent, got)
 		}
 	}
 
-	// --json has to carry all four; it is what CI consumers read.
+	// --json has to carry all hosts; it is what CI consumers read.
 	blob, err := json.Marshal(map[string]any{"runtime": runtime})
 	if err != nil {
 		t.Fatalf("marshal report: %v", err)
 	}
-	for _, agent := range []string{codex.Name, hooks.AgentClaudeCode, copilotcli.Name, opencode.Name, antigravity.Name} {
+	for _, agent := range []string{codex.Name, hooks.AgentClaudeCode, copilotcli.Name, opencode.Name, ohmypi.Name, antigravity.Name} {
 		if !strings.Contains(string(blob), `"agent":"`+agent+`"`) {
 			t.Errorf("the --json report never names %s", agent)
 		}
@@ -411,4 +425,124 @@ func assertNoDoctorRemedy(t *testing.T, agent doctorAgentRuntime, remedy string)
 			t.Fatalf("doctor recommended %q for %q", remedy, f.Summary)
 		}
 	}
+}
+
+func TestDoctorRuntimeOhMyPiMissingPluginRemedy(t *testing.T) {
+	home := t.TempDir()
+	testenv.SandboxAt(t, home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_PROFILE", "")
+
+	env := agents.Env{
+		Root:         t.TempDir(),
+		Home:         home,
+		HookCommand:  "gortex hook",
+		Mode:         agents.ModeGlobal,
+		InstallHooks: true,
+	}
+	if _, err := ohmypi.New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+		t.Fatalf("ohmypi apply: %v", err)
+	}
+
+	rt := collectRuntime(home, 7)
+	var found bool
+	for _, a := range rt.Agents {
+		if a.Agent != ohmypi.Name {
+			continue
+		}
+		found = true
+		if !a.Install.MCPServer {
+			t.Fatal("expected Oh My Pi MCPServer=true")
+		}
+		var sawRemedy bool
+		for _, f := range a.Findings {
+			if strings.Contains(f.Summary, "no Gortex lifecycle hooks configured") && f.Remedy == ohmypi.PluginInstallCommand {
+				sawRemedy = true
+			}
+		}
+		if !sawRemedy {
+			t.Fatalf("expected missing-hooks finding with remedy %q, got %+v", ohmypi.PluginInstallCommand, a.Findings)
+		}
+	}
+	if !found {
+		t.Fatal("oh-my-pi not reported by collectRuntime")
+	}
+}
+
+func TestDoctorRuntimeOhMyPiHooksDisabledRemedies(t *testing.T) {
+	t.Run("lockfile enforce:false points remedy at omp plugin config", func(t *testing.T) {
+		home := t.TempDir()
+		testenv.SandboxAt(t, home)
+		t.Setenv("CLAUDE_CONFIG_DIR", "")
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PI_CONFIG_DIR", "")
+		t.Setenv("OMP_PROFILE", "")
+		t.Setenv("PI_PROFILE", "")
+		t.Setenv("XDG_DATA_HOME", "")
+
+		env := agents.Env{Root: t.TempDir(), Home: home, HookCommand: "gortex hook", Mode: agents.ModeGlobal, InstallHooks: true}
+		if _, err := ohmypi.New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+			t.Fatalf("ohmypi apply: %v", err)
+		}
+		lockPath := ohmypi.PluginLockPath(home)
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lockBody := `{"plugins":{"ohmypi-gortex":{"enabled":true}},"settings":{"ohmypi-gortex":{"enforce":false}}}`
+		if err := os.WriteFile(lockPath, []byte(lockBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rt := collectRuntime(home, 7)
+		for _, a := range rt.Agents {
+			if a.Agent != ohmypi.Name {
+				continue
+			}
+			f := doctorFinding(t, a, "hook execution is turned off")
+			if f.Remedy == "gortex install" || !strings.Contains(f.Remedy, "omp plugin config") {
+				t.Fatalf("expected omp plugin config remedy for lockfile enforce:false, got %q", f.Remedy)
+			}
+			return
+		}
+		t.Fatal("oh-my-pi not reported")
+	})
+
+	t.Run("sidecar enforce:false keeps gortex install remedy", func(t *testing.T) {
+		home := t.TempDir()
+		testenv.SandboxAt(t, home)
+		t.Setenv("CLAUDE_CONFIG_DIR", "")
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PI_CONFIG_DIR", "")
+		t.Setenv("OMP_PROFILE", "")
+		t.Setenv("PI_PROFILE", "")
+		t.Setenv("XDG_DATA_HOME", "")
+
+		env := agents.Env{Root: t.TempDir(), Home: home, HookCommand: "gortex hook", Mode: agents.ModeGlobal, InstallHooks: false}
+		if _, err := ohmypi.New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+			t.Fatalf("ohmypi apply: %v", err)
+		}
+		lockPath := ohmypi.PluginLockPath(home)
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockPath, []byte(`{"plugins":{"ohmypi-gortex":{"enabled":true}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rt := collectRuntime(home, 7)
+		for _, a := range rt.Agents {
+			if a.Agent != ohmypi.Name {
+				continue
+			}
+			f := doctorFinding(t, a, "hook execution is turned off")
+			if f.Remedy != "gortex install" {
+				t.Fatalf("expected gortex install remedy for sidecar enforce:false, got %q", f.Remedy)
+			}
+			return
+		}
+		t.Fatal("oh-my-pi not reported")
+	})
 }

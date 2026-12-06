@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/agents/copilotcli"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/doctor"
 	"github.com/zzet/gortex/internal/hooks"
@@ -69,6 +70,7 @@ type doctorAgentInstall struct {
 	HookSources []doctorHookSource `json:"hook_sources,omitempty"`
 	// HooksDisabled marks a config that switches hook execution off.
 	HooksDisabled     bool   `json:"hooks_disabled,omitempty"`
+	HooksDisabledPath string `json:"hooks_disabled_path,omitempty"`
 	InstructionsPath  string `json:"instructions_path,omitempty"`
 	InstructionsWired bool   `json:"instructions_wired"`
 	ShadowedBy        string `json:"shadowed_by,omitempty"`
@@ -242,6 +244,25 @@ func doctorAgentProbes(home string) []agentProbe {
 				// inventing one would be a fabricated metric.
 			}, activity, now)
 		}},
+		{agent: ohmypi.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
+			state := ohmypi.Inspect(home)
+			remedy := "gortex install"
+			if state.HooksDisabledPath != "" && state.HooksDisabledPath == state.ExtensionPath {
+				remedy = `omp plugin config ohmypi-gortex (set "enforce": true or remove "enforce": false in omp-plugins.lock.json)`
+			}
+			return buildAgentRuntime(agentRuntimeInput{
+				agent:               ohmypi.Name,
+				hookEvents:          ohmypi.HookEvents,
+				hooksDisabledRemedy: remedy,
+				hooksMissingRemedy:  ohmypi.PluginInstallCommand,
+				install: doctorAgentInstall{
+					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
+					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					HooksDisabled:     state.HooksDisabled,
+					HooksDisabledPath: state.HooksDisabledPath,
+				},
+			}, activity, now)
+		}},
 		{agent: antigravity.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := antigravity.Inspect(home)
 			return buildAgentRuntime(agentRuntimeInput{
@@ -312,12 +333,14 @@ type agentRuntimeInput struct {
 	requiresTrust       bool
 	trustRemedy         string
 	hooksDisabledRemedy string
+	hooksMissingRemedy  string
 	adoption            doctor.Adoption
 }
 
 func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 	if doctorRedact {
 		in.install.ConfigPath = doctorPath(in.install.ConfigPath)
+		in.install.HooksDisabledPath = doctorPath(in.install.HooksDisabledPath)
 		in.install.InstructionsPath = doctorPath(in.install.InstructionsPath)
 		in.install.ShadowedBy = doctorPath(in.install.ShadowedBy)
 		for i := range in.install.HookSources {
@@ -340,6 +363,7 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		TrustRemedy:            in.trustRemedy,
 		HooksDisabled:          in.install.HooksDisabled,
 		HooksDisabledRemedy:    in.hooksDisabledRemedy,
+		HooksMissingRemedy:     in.hooksMissingRemedy,
 		DuplicateHookEvents:    duplicateEvents,
 		DuplicateHookSources:   duplicateFiles,
 		InstructionsPath:       in.install.InstructionsPath,
@@ -479,7 +503,11 @@ func printAgentRuntime(w io.Writer, a doctorAgentRuntime, summary hooks.Effectiv
 		fmt.Fprintf(w, "      counted in %s\n", joinComma(parts))
 	}
 	if a.Install.HooksDisabled {
-		fmt.Fprintf(w, "    %s hook execution is turned off in %s\n", glyphWarn, a.Install.ConfigPath)
+		disabledPath := a.Install.HooksDisabledPath
+		if disabledPath == "" {
+			disabledPath = a.Install.ConfigPath
+		}
+		fmt.Fprintf(w, "    %s hook execution is turned off in %s\n", glyphWarn, disabledPath)
 	}
 	if a.Install.InstructionsPath != "" {
 		fmt.Fprintf(w, "    %s rule block in %s\n", mark(a.Install.InstructionsWired), a.Install.InstructionsPath)

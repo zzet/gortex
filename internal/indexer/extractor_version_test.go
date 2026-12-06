@@ -83,6 +83,17 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("markdown_relative_link_upgrade", func(t *testing.T) {
+		for _, rel := range []string{"docs/a.md", "docs/b.mdx"} {
+			if got := ExtractorLangForFile(rel); got != "markdown" {
+				t.Fatalf("ExtractorLangForFile(%q) = %q, want markdown", rel, got)
+			}
+		}
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"markdown": 1})); !reflect.DeepEqual(got, []string{"markdown"}) {
+			t.Fatalf("Markdown extracted before path-link marking must restage only Markdown: %v", got)
+		}
+	})
+
 	t.Run("newly_tracked_language_is_stale", func(t *testing.T) {
 		// A language whose extension mapping ships in the SAME change that
 		// raises its version cannot appear in the previous release's
@@ -290,7 +301,10 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@4"; got != want {
+		// A lowercase .h file's extractor is chosen from its content, so its
+		// salt carries every header language's bumped version: a C++ or
+		// Objective-C extractor bump must reach an unchanged header too.
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@4|objc@2"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {

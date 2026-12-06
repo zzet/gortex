@@ -711,3 +711,19 @@ func TestPostToolUseSilenceStillWarnsUnderEnrich(t *testing.T) {
 		t.Errorf("severity=%s want WARN — enrich-mode silence is real breakage", got.Severity)
 	}
 }
+
+func TestDiagnose_HooksMissingRemedyOverride(t *testing.T) {
+	findings := Diagnose(AgentHooks{
+		Agent:              "oh-my-pi",
+		Configured:         map[string]int{"SessionStart": 0, "PreToolUse": 0},
+		HooksMissingRemedy: "omp plugin install github:gortexhq/ohmypi",
+	}, hooks.EffectivenessSummary{}, Adoption{}, time.Now())
+
+	got := findingWith(t, findings, "no Gortex lifecycle hooks configured")
+	if got.Severity != SeverityWarn {
+		t.Fatalf("severity=%s want WARN", got.Severity)
+	}
+	if got.Remedy != "omp plugin install github:gortexhq/ohmypi" {
+		t.Fatalf("remedy=%q want %q", got.Remedy, "omp plugin install github:gortexhq/ohmypi")
+	}
+}

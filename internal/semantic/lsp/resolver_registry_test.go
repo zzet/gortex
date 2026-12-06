@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 func TestResolverHelperRegistry_RegisterAndDispatch(t *testing.T) {
@@ -106,6 +110,79 @@ func TestResolverHelperRegistry_SupportsPath_RoutesByExtension(t *testing.T) {
 	assert.True(t, reg.SupportsPath("src/foo.jsx"))
 	assert.False(t, reg.SupportsPath("src/foo.go"))
 	assert.False(t, reg.SupportsPath("src/foo.py"))
+}
+
+// The slice makes this helper a non-comparable value. A resolve pass must
+// identify its registration without comparing LSPHelper interface values.
+type registryPassFactory struct {
+	helpers []resolver.LSPHelper
+	calls   *atomic.Int64
+}
+
+func (h registryPassFactory) ForResolvePass() resolver.LSPHelper {
+	h.calls.Add(1)
+	return h.helpers[0]
+}
+
+func (h registryPassFactory) SupportsPath(relPath string) bool {
+	return h.helpers[0].SupportsPath(relPath)
+}
+
+func (h registryPassFactory) Definition(relPath string, oneBasedLine int, name string) (string, int, bool) {
+	return h.helpers[0].Definition(relPath, oneBasedLine, name)
+}
+
+func TestResolverHelperRegistryScopesLiveRegistrations(t *testing.T) {
+	registry := NewResolverHelperRegistry()
+	newFactory := func(defPath string, calls *atomic.Int64) registryPassFactory {
+		return registryPassFactory{calls: calls, helpers: []resolver.LSPHelper{
+			newScriptedHelper(t, t.TempDir(), map[string]scriptedAnswer{
+				"a.ts:1:f": {defPath: defPath, defLine: 4},
+			}),
+		}}
+	}
+	newPass := func() resolver.LSPHelper {
+		if scoped, ok := any(registry).(interface{ ForResolvePass() resolver.LSPHelper }); ok {
+			return scoped.ForResolvePass()
+		}
+		return registry
+	}
+	var leftCalls, rightCalls, replacementCalls atomic.Int64
+	registry.Register("left", newFactory("left-target.ts", &leftCalls))
+	pass := newPass()
+	registry.Register("right", newFactory("right-target.ts", &rightCalls))
+
+	var workers sync.WaitGroup
+	for range 12 {
+		workers.Go(func() {
+			assert.True(t, pass.SupportsPath("left/a.ts"))
+			assert.False(t, pass.SupportsPath("right/a.go"))
+		})
+	}
+	workers.Wait()
+	assertDefinition := func(p resolver.LSPHelper, caller, target string) {
+		t.Helper()
+		path, line, ok := p.Definition(caller, 1, "f")
+		require.True(t, ok)
+		require.Equal(t, target, path)
+		require.Equal(t, 4, line)
+	}
+	assertDefinition(pass, "left/a.ts", "left/left-target.ts")
+	assertDefinition(pass, "right/a.ts", "right/right-target.ts")
+	require.EqualValues(t, 1, leftCalls.Load())
+	require.EqualValues(t, 1, rightCalls.Load())
+
+	registry.Register("left", newFactory("replacement.ts", &replacementCalls))
+	assertDefinition(pass, "left/a.ts", "left/replacement.ts")
+	require.EqualValues(t, 1, replacementCalls.Load())
+	registry.Unregister("left")
+	require.False(t, pass.SupportsPath("left/a.ts"))
+	_, _, ok := pass.Definition("left/a.ts", 1, "f")
+	require.False(t, ok)
+	assertDefinition(newPass(), "right/a.ts", "right/right-target.ts")
+	require.EqualValues(t, 2, rightCalls.Load())
+	_, ownsProviders := pass.(interface{ Close() error })
+	require.False(t, ownsProviders)
 }
 
 func TestResolverHelperMux_RoutesByExtension(t *testing.T) {

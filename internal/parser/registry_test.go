@@ -100,9 +100,9 @@ func TestRegistry_BasenameStemYieldsToKnownExtension(t *testing.T) {
 	assert.Equal(t, "dockerfile", lang)
 }
 
-// TestRegistry_BasenameStemDoesNotMatchDotfile guards the `idx > 0`
-// bound: a leading-dot basename has an empty stem and must not bind to
-// a registered stem entry.
+// TestRegistry_BasenameStemDoesNotMatchDotfile guards the stem bound: a
+// leading dot belongs to the stem, so a dotfile never yields an empty
+// stem that could bind to a registered stem entry.
 func TestRegistry_BasenameStemDoesNotMatchDotfile(t *testing.T) {
 	r := NewRegistry()
 	r.Register(&mockExtractor{lang: "dockerfile", exts: []string{"Dockerfile.*"}})
@@ -113,6 +113,31 @@ func TestRegistry_BasenameStemDoesNotMatchDotfile(t *testing.T) {
 
 	_, ok = r.DetectLanguage("Dockerfilex.perf")
 	assert.False(t, ok, "the stem must match the whole segment, not a prefix")
+}
+
+// TestRegistry_DotfileBasenameStem covers a stem entry that is itself a
+// dotfile name: ".env.*" matches .env.example / .env.local, while a
+// registered suffix still wins and other dotfiles stay unmatched.
+func TestRegistry_DotfileBasenameStem(t *testing.T) {
+	r := NewRegistry()
+	r.Register(&mockExtractor{lang: "dotenv", exts: []string{".env", ".env.*"}})
+	r.Register(&mockExtractor{lang: "json", exts: []string{".json"}})
+
+	for path, want := range map[string]string{
+		".env":                   "dotenv",
+		".env.example":           "dotenv",
+		".env.local":             "dotenv",
+		"deploy/.env.production": "dotenv",
+		".env.json":              "json",
+	} {
+		lang, ok := r.DetectLanguage(path)
+		assert.True(t, ok, "%s must be detected", path)
+		assert.Equal(t, want, lang, "path %s", path)
+	}
+	for _, path := range []string{".envrc", ".environment.example", "app.env.example"} {
+		_, ok := r.DetectLanguage(path)
+		assert.False(t, ok, "%s must not match the .env stem", path)
+	}
 }
 
 func TestRegistry_SupportedLanguages(t *testing.T) {
