@@ -61,6 +61,18 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Impact Relay (https://impact-relay.com/docs) is an OpenAI-compatible
+	// gateway; model ids are bare (list: GET /v1/models). The default
+	// model is zero-priced and reasons by default, which can spend the
+	// whole 192-token expand budget before any JSON; "none" turns that off.
+	"impact-relay": {
+		BaseURL:         "https://api.impact-relay.com/v1",
+		Model:           "deepseek-v4.1-flash-free",
+		APIKeyEnv:       "IMPACT_RELAY_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// llm.buzz (https://llm.buzz) is an OpenAI-compatible gateway; model
 	// ids carry a vendor prefix (list: GET /api/v1/models).
 	"llm-buzz": {
