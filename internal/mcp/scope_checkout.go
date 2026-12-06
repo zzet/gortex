@@ -25,6 +25,15 @@ type automaticCheckoutScope struct {
 	registered bool
 }
 
+type UnsafeCWDAdmissionError struct {
+	Path   string
+	Reason string
+}
+
+func (e *UnsafeCWDAdmissionError) Error() string {
+	return fmt.Sprintf("session cwd %s is too broad: %s", e.Path, e.Reason)
+}
+
 // blocksEnclosingScope keeps a registered checkout separate from its enclosing
 // repository. A catalog error cannot prove a descendant belongs to the tracked
 // root, since the descendant could be a checkout whose marker is gone. An exact
@@ -118,6 +127,10 @@ func (s *Server) CheckoutServesCWDChecked(ctx context.Context, cwd string) (bool
 // CheckoutAdmissionFailure preserves the dispatcher's existing error
 // classification for both initialize guidance and graph-call refusals.
 func CheckoutAdmissionFailure(err error) (code string, retryable bool) {
+	var unsafeCWD *UnsafeCWDAdmissionError
+	if errors.As(err, &unsafeCWD) {
+		return "cwd_too_broad", false
+	}
 	var committed interface{ Committed() bool }
 	if errors.As(err, &committed) && committed.Committed() {
 		return "checkout_inaccessible", false
