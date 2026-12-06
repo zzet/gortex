@@ -154,7 +154,7 @@ func TestContextWithdrawalComparesCompleteBindingProjection(t *testing.T) {
 			if tc.name == "incomplete" {
 				base = incompleteBindingContextBase{LayerBase: store}
 			}
-			out, err := b.withholdContextPayload(context.Background(), BuildRequest{RepoPrefix: builderRepoPrefix, Base: base, committedTypecheck: &committedTypecheckStage{}}, buildPlan{indexed: []string{"changed.go", "caller.go"}, context: []string{"caller.go"}}, corpus)
+			out, err := b.withholdContextPayload(context.Background(), BuildRequest{RepoPrefix: builderRepoPrefix, Base: base, committedTypecheck: &committedTypecheckStage{}}, buildPlan{indexed: []string{"changed.go", "caller.go"}, context: []string{"caller.go"}}, corpus, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.withhold, len(out.withheldPaths) > 0, "node equality alone cannot prove compiler bindings equal")
 		})
@@ -270,7 +270,7 @@ func TestDeclaredContextPublicationKeepsAuthoritativeInheritedEdge(t *testing.T)
 		Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "declared-publication", CheckoutID: "declared-checkout", GenerationKind: CommitLayerGenerationKind},
 		Base:     store, RepoPrefix: builderRepoPrefix, committedTypecheck: &committedTypecheckStage{},
 	}
-	separation, err := b.withholdContextPayload(t.Context(), req, plan, corpus)
+	separation, err := b.withholdContextPayload(t.Context(), req, plan, corpus, nil)
 	require.NoError(t, err)
 	id, handle, _, err := store.BeginPayloadGenerationWithStatus(t.Context(), store_sqlite.PayloadGenerationRequest{
 		OwnerKind: req.Identity.OwnerKind, GraphID: req.Identity.GraphID, LayerID: req.Identity.LayerID, CheckoutID: req.Identity.CheckoutID, GenerationKind: req.Identity.GenerationKind,

@@ -34,7 +34,7 @@ func TestContextCorpusCapabilitiesAreRequired(t *testing.T) {
 		t.Errorf("a bare corpus is missing %v, want every capability %v", got, want)
 	}
 	b := builderNewBuilder(store)
-	_, err := b.withholdContextPayload(context.Background(), BuildRequest{RepoPrefix: builderRepoPrefix, Base: store}, buildPlan{}, bare)
+	_, err := b.withholdContextPayload(context.Background(), BuildRequest{RepoPrefix: builderRepoPrefix, Base: store}, buildPlan{}, bare, nil)
 	if err == nil || !strings.Contains(err.Error(), "lacks") {
 		t.Errorf("withholding from a bare corpus returned %v, want a refusal naming what it lacks", err)
 	}

@@ -446,7 +446,7 @@ func deltaWriteSetSeparate(
 	separation, err := builderNewBuilder(store).separateContextPayload(
 		context.Background(),
 		BuildRequest{RepoPrefix: builderRepoPrefix, Base: store},
-		plan, handle)
+		plan, handle, nil)
 	if err != nil {
 		t.Fatalf("separateContextPayload: %v", err)
 	}
