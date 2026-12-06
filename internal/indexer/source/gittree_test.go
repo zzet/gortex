@@ -402,7 +402,7 @@ fi
 exec "$real" "$@"
 `, real))
 
-	if probeBatchCommandZ(t.Context(), dir) {
+	if probeBatchCommandZ(t.Context(), checkoutLoc(dir)) {
 		t.Fatal("the probe reported -Z support under a shim that rejects it")
 	}
 

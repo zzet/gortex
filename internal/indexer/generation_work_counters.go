@@ -352,6 +352,11 @@ var (
 func (s *workCountingSource) Identity() string { return s.inner.Identity() }
 func (s *workCountingSource) Close() error     { return s.inner.Close() }
 
+// MissingSubtrees forwards the wrapped source's unavailable submodules.
+func (s *workCountingSource) MissingSubtrees() []source.MissingSubtree {
+	return source.MissingSubtreesOf(s.inner)
+}
+
 func (s *workCountingSource) Stat(p string) (source.FileMeta, error) {
 	if !s.extraction {
 		s.work.noteAdmissionStat()
