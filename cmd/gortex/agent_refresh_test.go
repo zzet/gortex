@@ -22,6 +22,10 @@ import (
 // and a second start with the same binary touches nothing.
 func TestAgentRefreshOnVersionChange(t *testing.T) {
 	dirs := testenv.Sandbox(t) // HOME alone is a no-op on Windows
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_PROFILE", "")
 	home := dirs.Home
 	plugin := opencode.PluginPath(home)
 	manifest := agentRefreshManifestPath()

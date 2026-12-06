@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/copilotcli"
 	"github.com/zzet/gortex/internal/agents/hermes"
 	"github.com/zzet/gortex/internal/agents/muse"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/profiles"
 )
@@ -57,6 +58,7 @@ var hostSkillSyncs = []struct {
 	{"hermes", hermes.SyncSkills},
 	{"antigravity", antigravity.SyncSkills},
 	{"muse", muse.SyncSkills},
+	{"oh my pi", ohmypi.SyncSkills},
 }
 
 // instructions.go is the `gortex instructions` command tree — the CLI

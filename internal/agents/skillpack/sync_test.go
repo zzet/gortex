@@ -507,13 +507,15 @@ func TestSyncEmptyAllowedRemovesEverything(t *testing.T) {
 	}
 }
 
-// TestSyncPruneRemovesTheWholeSkillDirectory: a skill directory may hold
-// reference files beside its SKILL.md, and leaving those behind would
-// keep the host advertising a half-deleted skill.
-func TestSyncPruneRemovesTheWholeSkillDirectory(t *testing.T) {
+// TestSyncPruneRemovesOnlyShippedFileAndPrunesWhenEmpty verifies that pruning
+// a skill outside the active profile deletes only the shipped SKILL.md, keeps
+// any user-authored sibling files (references, scripts, notes), and removes the
+// parent directory only when empty.
+func TestSyncPruneRemovesOnlyShippedFileAndPrunesWhenEmpty(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "skills")
 	rendered := threeSkills()
 	seedSkill(t, dir, "gortex-guide", rendered["gortex-guide"])
+	seedSkill(t, dir, "gortex-debug", rendered["gortex-debug"])
 	extra := filepath.Join(dir, "gortex-guide", "reference.md")
 	if err := os.WriteFile(extra, []byte("aux\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -522,8 +524,18 @@ func TestSyncPruneRemovesTheWholeSkillDirectory(t *testing.T) {
 	if _, err := skillpack.Sync(nil, specFor(dir, rendered), []string{"gortex-explore"}, agents.ApplyOpts{}); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "gortex-guide")); !os.IsNotExist(err) {
-		t.Fatalf("skill directory survived the prune (stat err = %v)", err)
+	if _, err := os.Stat(filepath.Join(dir, "gortex-guide", skillFile)); !os.IsNotExist(err) {
+		t.Fatalf("shipped gortex-guide/%s not removed (stat err = %v)", skillFile, err)
+	}
+	got, err := os.ReadFile(extra)
+	if err != nil {
+		t.Fatalf("user-authored sibling %s was deleted on profile switch: %v", extra, err)
+	}
+	if string(got) != "aux\n" {
+		t.Fatalf("sibling content = %q, want %q", got, "aux\n")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "gortex-debug")); !os.IsNotExist(err) {
+		t.Fatalf("empty skill directory gortex-debug survived the prune (stat err = %v)", err)
 	}
 }
 
