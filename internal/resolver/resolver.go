@@ -6258,6 +6258,17 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
+	if e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true {
+		// Rust associated items need a receiver or a qualified path.
+		// A parsed bare name never proves a same-named impl method.
+		var functions []*graph.Node
+		for _, n := range candidates {
+			if n.Kind == graph.KindFunction && n.Language == "rust" && nodeReceiverType(n) == "" {
+				functions = append(functions, n)
+			}
+		}
+		candidates = functions
+	}
 	if isJSTSCall {
 		switch jsLexical {
 		case graph.JSLexicalLocal:
