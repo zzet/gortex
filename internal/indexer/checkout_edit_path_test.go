@@ -363,6 +363,8 @@ func TestOwedEditCycleWindowOnACoarseClock(t *testing.T) {
 			want: "P does not span cycle_started..ticket_completed"},
 		{name: "ticket carried from a cycle a tick earlier", enqueued: 17 * ms, started: 18 * ms, served: 40 * ms, completed: 70 * ms,
 			want: "P does not name the checkout refresh cycle"},
+		{name: "cycle starts after the ticket completed", enqueued: 17 * ms, started: 80 * ms, served: 80 * ms, completed: 70 * ms,
+			want: "P does not name the checkout refresh cycle"},
 		{name: "cycle start unmarked", enqueued: 3 * ms, served: 4 * ms, completed: 70 * ms, unmarkedCycle: true,
 			want: "the timeline lacks ticket_enqueued, cycle_started or ticket_completed"},
 		{name: "ticket rode a cycle in flight", enqueued: 17 * ms, started: 18 * ms, completed: 70 * ms, rider: true,
