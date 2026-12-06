@@ -179,6 +179,7 @@ func TestDispatcher_ColdDarwinTmpAliasUsesIdentityPending(t *testing.T) {
 func TestDispatcher_ReadyRepoUnderHomeRejectsBroadCWD(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	repo := filepath.Join(home, "work", "repo")
 	require.NoError(t, os.MkdirAll(repo, 0o755))
 
