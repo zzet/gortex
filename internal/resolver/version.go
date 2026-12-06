@@ -60,6 +60,7 @@ import (
 // JS/TS `.static` builtins use named-import / unshadowed-global receiver
 // evidence (and refuse shadowed or lowercase `buffer` bindings), and known
 // constructor receivers are encoded in unresolved To so same-line sites survive.
+// Rust factory chains bind only to a qualified, in-crate owner.
 const ResolutionSemanticsVersion = 14
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
