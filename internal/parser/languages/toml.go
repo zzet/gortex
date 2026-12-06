@@ -40,6 +40,9 @@ func (e *TOMLExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	if filepath.Base(filePath) == "Cargo.toml" {
 		if name := e.cargoLibraryName(root, src); name != "" {
 			fileNode.Meta = map[string]any{"cargo_library_name": name}
+			if e.cargoDefaultLibraryPath(root, src) {
+				fileNode.Meta["cargo_default_library_path"] = true
+			}
 		}
 	}
 	result.Nodes = append(result.Nodes, fileNode)
@@ -181,4 +184,24 @@ func (e *TOMLExtractor) cargoLibraryName(root *sitter.Node, src []byte) string {
 		}
 	}
 	return lib
+}
+
+// Only the default Rust file layout is supported by repository-based type proof.
+func (e *TOMLExtractor) cargoDefaultLibraryPath(root *sitter.Node, src []byte) bool {
+	seen := false
+	for table := range root.NamedChildren() {
+		if table.Type() != "table" || e.extractTableName(table, src) != "lib" {
+			continue
+		}
+		for pair := range table.NamedChildren() {
+			if pair.Type() != "pair" || pair.NamedChildCount() != 2 || strings.Trim(pair.NamedChild(0).Content(src), `"'`) != "path" {
+				continue
+			}
+			if seen || strings.Trim(pair.NamedChild(1).Content(src), `"'`) != "src/lib.rs" {
+				return false
+			}
+			seen = true
+		}
+	}
+	return seen
 }

@@ -192,6 +192,7 @@ func newFrameworkStreamCandidates(g graph.Store, present, markers map[string]int
 	if armed(SynthRustScope) {
 		addRefs(SynthRustScope, rustAssertedFieldCandidate)
 		addCalls(SynthRustScope, rustAssertedArcCandidate)
+		addCalls(SynthRustScope, rustLibraryResultCandidate)
 	}
 	if armed(SynthFactoryChain) {
 		addCalls(SynthFactoryChain, factoryChainCandidateEdge)

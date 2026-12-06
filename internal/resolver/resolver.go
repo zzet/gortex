@@ -5606,6 +5606,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 				e.Kind = graph.EdgeReferences
 			}
 		}
+	case strings.HasPrefix(target, "rust_library_result/"):
+		stats.Unresolved++ // The Rust receiver proof owns this call.
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
 		r.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
