@@ -243,7 +243,7 @@ var forestLanguages = []forestLang{
 	{"xml", []string{".xml", ".xsd", ".xsl", ".xslt"}, xml.GetLanguage, xml.GetQuery},
 	{"dtd", []string{".dtd"}, dtd.GetLanguage, dtd.GetQuery},
 	{"editorconfig", []string{".editorconfig"}, editorconfig.GetLanguage, editorconfig.GetQuery},
-	{"dotenv", []string{".env"}, dotenv.GetLanguage, dotenv.GetQuery},
+	{"dotenv", []string{".env", ".env.*"}, dotenv.GetLanguage, dotenv.GetQuery},
 	{"desktop", []string{".desktop"}, desktop.GetLanguage, desktop.GetQuery},
 	{"devicetree", []string{".dts", ".dtsi"}, devicetree.GetLanguage, devicetree.GetQuery},
 	{"kconfig", []string{".kconfig"}, kconfig.GetLanguage, kconfig.GetQuery},

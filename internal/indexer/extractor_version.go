@@ -65,7 +65,10 @@ var extractorVersions = map[string]int{
 	"hcl":        2,
 	"properties": 2,
 	"ini":        2,
-	"dotenv":     2,
+	// 3: env-var provider contracts are now extracted from dotenv files,
+	// so stores re-extract their .env files once (.env.* files were not
+	// admitted before and index fresh).
+	"dotenv": 3,
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language

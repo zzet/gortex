@@ -52,3 +52,23 @@ func TestForestRegistrations_Smoke(t *testing.T) {
 		})
 	}
 }
+
+// TestDotenvVariantFilesDetectAsDotenv pins the ".env.*" stem against the
+// full registry: the common .env variants reach the dotenv extractor (and
+// so its env-var provider contracts) unless their suffix is a registered
+// extension of another language.
+func TestDotenvVariantFilesDetectAsDotenv(t *testing.T) {
+	reg := parser.NewRegistry()
+	RegisterAll(reg)
+
+	for _, path := range []string{
+		".env", ".env.example", ".env.sample", ".env.local", ".env.development",
+		".env.production", ".env.staging", ".env.test", "services/api/.env.example",
+	} {
+		lang, ok := reg.DetectLanguage(path)
+		assert.True(t, ok, "%s must be detected", path)
+		assert.Equal(t, "dotenv", lang, "path %s", path)
+	}
+	lang, _ := reg.DetectLanguage(".env.json")
+	assert.Equal(t, "json", lang, "a registered suffix keeps its language")
+}
