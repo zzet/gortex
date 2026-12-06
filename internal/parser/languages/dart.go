@@ -305,6 +305,10 @@ func emitDartInterfaceEdges(typeNode *sitter.Node, src []byte, typeID, filePath 
 			if c == nil || c.Type() != "type_identifier" {
 				continue
 			}
+			if next := c.NextSibling(); next != nil && next.Type() == "." {
+				// `implements p.Foo`: p is an import prefix, not a type.
+				continue
+			}
 			result.Edges = append(result.Edges, &graph.Edge{
 				From: typeID, To: "unresolved::" + c.Content(src),
 				Kind: graph.EdgeImplements, FilePath: filePath, Line: int(c.StartPoint().Row) + 1,

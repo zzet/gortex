@@ -173,6 +173,21 @@ abstract interface class Runner implements Starter {}
 		"an enum, a mixin and an abstract interface class declare what they implement the same way")
 }
 
+// TestDartDeclaredImplementsSkipsImportPrefix: in `implements p.Foo` the
+// prefix p names an import, not a type, so only Foo gets the edge.
+func TestDartDeclaredImplementsSkipsImportPrefix(t *testing.T) {
+	src := []byte("import 'package:core/core.dart' as p;\n\nclass A implements p.Foo, Bar<int> {}\n")
+	res, err := NewDartExtractor().Extract("x.dart", src)
+	require.NoError(t, err)
+	var got []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements {
+			got = append(got, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"unresolved::Foo", "unresolved::Bar"}, got)
+}
+
 // TestDartRefForm_CastAndTypeTest covers `x as Foo`, `x is Foo`, `x is! Foo`.
 func TestDartRefForm_CastAndTypeTest(t *testing.T) {
 	src := []byte(`void run(Object o) {
