@@ -256,3 +256,20 @@ func TestMarkdownExtractor_EmptyLabelNeedsImageMarker(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
 }
+
+func TestMarkdownExtractor_CodeSpansDoNotEmitLinks(t *testing.T) {
+	src := []byte("# Docs\n\nWrite `[label](fake/path.md)` and `[[Fake Page]]`.\n\nReal [path](real/path.md) and [[Real Page]] stay.\n\nA link next to `[ignored](ignored/path.md)` is [adjacent](adjacent/path.md).\n")
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	targets := make([]string, 0, len(imports))
+	for _, edge := range imports {
+		targets = append(targets, edge.To)
+	}
+	assert.ElementsMatch(t, []string{
+		"unresolved::import::real/path.md",
+		"unresolved::import::Real Page",
+		"unresolved::import::adjacent/path.md",
+	}, targets)
+}

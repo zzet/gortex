@@ -67,14 +67,15 @@ func (e *MarkdownExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 		case "fenced_code_block":
 			e.extractCodeBlock(node, src, filePath, fileNode.ID, seen, result)
 		case "paragraph", "inline":
-			// Extract inline and wiki links from inline text.
-			text := node.Content(src)
+			// Extract inline and wiki links from inline text. Code spans are literal.
+			text := maskMarkdownCodeSpans(node.Content(src))
 			line := int(node.StartPoint().Row) + 1
 			e.extractLinks(text, filePath, fileNode.ID, seenLinks, result, line)
 			e.extractWikiLinks(text, filePath, fileNode.ID, seenLinks, result, line)
 		case "pipe_table_cell":
 			// Table cells carry their inline text directly, with no inline child.
-			e.extractLinks(node.Content(src), filePath, fileNode.ID, seenLinks, result, int(node.StartPoint().Row)+1)
+			text := maskMarkdownCodeSpans(node.Content(src))
+			e.extractLinks(text, filePath, fileNode.ID, seenLinks, result, int(node.StartPoint().Row)+1)
 		case "link_reference_definition":
 			// The grammar parses a footnote definition ([^n]: text) the same way.
 			if strings.HasPrefix(node.Content(src), "[^") {
