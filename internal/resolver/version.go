@@ -57,6 +57,9 @@ import (
 // Relative Markdown path links bind to the linked file in the same repository.
 // Kotlin, Dart and Objective-C emit declared implements edges, and the
 // method-set guess no longer runs for them.
+// JS/TS `.static` builtins use named-import / unshadowed-global receiver
+// evidence (and refuse shadowed or lowercase `buffer` bindings), and known
+// constructor receivers are encoded in unresolved To so same-line sites survive.
 const ResolutionSemanticsVersion = 14
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

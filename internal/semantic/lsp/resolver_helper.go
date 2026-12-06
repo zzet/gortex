@@ -459,7 +459,12 @@ func (h *ResolverHelper) Definition(relPath string, oneBasedLine int, name strin
 	}
 
 	src := provider.Source(h.workspaceRoot, relPath)
-	col := IdentifierColumn(src, oneBasedLine, name)
+	col, found := identifierColumnStrict(src, oneBasedLine, name)
+	if !found {
+		// Ambiguous Receiver.member (or missing ident): do not guess at
+		// column 0 — leave the edge for the heuristic cascade.
+		return "", 0, false
+	}
 
 	locs, err := provider.FindDefinition(h.workspaceRoot, relPath, oneBasedLine-1, col, h.timeout)
 	if err != nil {
