@@ -474,6 +474,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result)
 	}
 
+	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -547,6 +548,9 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			edge.Meta = map[string]any{"rust_path": c.path}
 		} else if c.isBareCall {
 			edge.Meta = map[string]any{"rust_bare_call": true}
+			if parentGlob && !c.localBinding && !parentGlobNames[c.name] {
+				edge.Meta["rust_parent_glob"] = true
+			}
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		stampRustMacroOrigin(edge, c)
@@ -689,6 +693,9 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 	applyRustScopeMod(meta, def.Node, src)
 	if doc != "" {
 		meta["doc"] = doc
+	}
+	if p := def.Node.Parent(); p != nil && p.Type() == "source_file" {
+		meta["rust_root_function"] = true
 	}
 	// Parity with the impl-method and trait-method paths, which have
 	// always stamped return_type — a free function is just as worth
