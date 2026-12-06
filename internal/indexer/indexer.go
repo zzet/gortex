@@ -3738,10 +3738,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				}
 			}()
 			// Transfer the shadow in explicit row/byte-capped batches. The
-			// process-wide shadow admission caps all live shadows at 1 GiB; these
-			// much smaller buffers prevent persistence from double-buffering an
-			// admitted repository while SQLite consumes it. Each destructive
-			// batch is locally key-ordered and released before the next batch.
+			// process-wide shadow admission bounds live daemon shadows (to
+			// [1 GiB, 2 GiB] by default); these much smaller buffers prevent
+			// persistence from double-buffering an admitted repository while
+			// SQLite consumes it. Each destructive batch is locally key-ordered
+			// and released before the next batch.
 			const (
 				persistChunkRows     = 8192
 				persistChunkBytes    = 16 << 20

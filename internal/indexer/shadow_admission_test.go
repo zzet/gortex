@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -207,6 +208,206 @@ func TestShadowAdmissionWeightRejectsPriorLargeRepoShape(t *testing.T) {
 	if weight <= defaultShadowProcessBudgetBytes {
 		t.Fatalf("35k-file shadow charge = %d, must exceed default 1 GiB budget", weight)
 	}
+}
+
+func TestShadowAdmissionSetCapacityInPlacePropagation(t *testing.T) {
+	orig := ProcessShadowBudgetBytes()
+	t.Cleanup(func() {
+		SetProcessShadowBudgetBytes(orig)
+	})
+
+	g := graph.New()
+	reg := parser.NewRegistry()
+	logger := zap.NewNop()
+	mi := NewMultiIndexer(g, reg, search.NewNull(), nil, logger)
+	standalone := New(g, reg, config.IndexConfig{}, logger)
+
+	newCap := daemonShadowBudgetCeil
+	if orig == newCap {
+		newCap = defaultShadowProcessBudgetBytes + (256 << 20)
+	}
+	prev := SetProcessShadowBudgetBytes(newCap)
+	if prev != orig {
+		t.Fatalf("SetProcessShadowBudgetBytes(%d) prev = %d, want %d", newCap, prev, orig)
+	}
+	if mi.shadowAdmission != standalone.shadowAdmission || mi.shadowAdmission != processShadowAdmission {
+		t.Fatal("existing indexers no longer share the identical processShadowAdmission pointer")
+	}
+	if got := ProcessShadowBudgetBytes(); got != newCap {
+		t.Fatalf("ProcessShadowBudgetBytes() = %d, want %d", got, newCap)
+	}
+	if got := mi.shadowAdmission.snapshot().capacity; got != newCap {
+		t.Fatalf("MultiIndexer shadowAdmission capacity = %d, want %d", got, newCap)
+	}
+	if got := standalone.shadowAdmission.snapshot().capacity; got != newCap {
+		t.Fatalf("standalone Indexer shadowAdmission capacity = %d, want %d", got, newCap)
+	}
+}
+
+func TestShadowAdmissionSetCapacityWakesAndRejectsWaiters(t *testing.T) {
+	type outcome struct {
+		lease *shadowAdmissionLease
+		err   error
+	}
+
+	t.Run("raising capacity wakes fitting waiter", func(t *testing.T) {
+		budget := newShadowAdmissionBudget(1000, 2)
+		first, err := budget.acquire(context.Background(), 700)
+		if err != nil || first == nil {
+			t.Fatalf("first acquire = (%v, %v), want lease, nil", first, err)
+		}
+
+		res := make(chan outcome, 1)
+		go func() {
+			lease, acquireErr := budget.acquire(context.Background(), 500)
+			res <- outcome{lease: lease, err: acquireErr}
+		}()
+		waitForShadowWaiters(t, budget, 1)
+
+		if prev := budget.setCapacity(1200); prev != 1000 {
+			t.Fatalf("setCapacity(1200) prev = %d, want 1000", prev)
+		}
+		select {
+		case got := <-res:
+			if got.err != nil || got.lease == nil {
+				t.Fatalf("raised acquire = (%v, %v), want lease, nil", got.lease, got.err)
+			}
+			got.lease.Release()
+		case <-time.After(time.Second):
+			t.Fatal("queued waiter did not wake after raising capacity")
+		}
+		first.Release()
+		assertShadowAdmissionIdle(t, budget)
+	})
+
+	t.Run("lowering capacity rejects oversized head and grants smaller waiter behind", func(t *testing.T) {
+		budget := newShadowAdmissionBudget(1000, 2)
+		first, err := budget.acquire(context.Background(), 400)
+		if err != nil || first == nil {
+			t.Fatalf("first acquire = (%v, %v), want lease, nil", first, err)
+		}
+
+		oversizedRes := make(chan outcome, 1)
+		go func() {
+			lease, acquireErr := budget.acquire(context.Background(), 800)
+			oversizedRes <- outcome{lease: lease, err: acquireErr}
+		}()
+		waitForShadowWaiters(t, budget, 1)
+
+		smallerRes := make(chan outcome, 1)
+		go func() {
+			lease, acquireErr := budget.acquire(context.Background(), 250)
+			smallerRes <- outcome{lease: lease, err: acquireErr}
+		}()
+		waitForShadowWaiters(t, budget, 2)
+
+		if prev := budget.setCapacity(700); prev != 1000 {
+			t.Fatalf("setCapacity(700) prev = %d, want 1000", prev)
+		}
+
+		select {
+		case got := <-oversizedRes:
+			if got.err != nil || got.lease != nil {
+				t.Fatalf("oversized waiter = (%v, %v), want nil, nil", got.lease, got.err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("oversized waiter deadlocked after lowering capacity")
+		}
+
+		select {
+		case got := <-smallerRes:
+			if got.err != nil || got.lease == nil {
+				t.Fatalf("smaller waiter = (%v, %v), want lease, nil", got.lease, got.err)
+			}
+			got.lease.Release()
+		case <-time.After(time.Second):
+			t.Fatal("smaller waiter behind rejected head was not granted")
+		}
+		first.Release()
+		assertShadowAdmissionIdle(t, budget)
+	})
+
+	t.Run("setting capacity to zero rejects queued waiter without deadlock", func(t *testing.T) {
+		budget := newShadowAdmissionBudget(1000, 1)
+		first, err := budget.acquire(context.Background(), 500)
+		if err != nil || first == nil {
+			t.Fatalf("first acquire = (%v, %v), want lease, nil", first, err)
+		}
+
+		res := make(chan outcome, 1)
+		go func() {
+			lease, acquireErr := budget.acquire(context.Background(), 400)
+			res <- outcome{lease: lease, err: acquireErr}
+		}()
+		waitForShadowWaiters(t, budget, 1)
+
+		if prev := budget.setCapacity(0); prev != 1000 {
+			t.Fatalf("setCapacity(0) prev = %d, want 1000", prev)
+		}
+		select {
+		case got := <-res:
+			if got.err != nil || got.lease != nil {
+				t.Fatalf("disabled waiter = (%v, %v), want nil, nil", got.lease, got.err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("queued waiter deadlocked after disabling capacity")
+		}
+		first.Release()
+		assertShadowAdmissionIdle(t, budget)
+	})
+}
+
+func TestShadowAdmissionSetCapacityAcquireRace(t *testing.T) {
+	budget := newShadowAdmissionBudget(1024, 2)
+	capacities := []int64{0, 256, 512, 1024, 2048, -1}
+	weights := []int64{128, 384, 768, 1536}
+
+	const iterations = 200
+	var wg sync.WaitGroup
+	errCh := make(chan error, iterations*4)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			budget.setCapacity(capacities[i%len(capacities)])
+			runtime.Gosched()
+		}
+		budget.setCapacity(1024)
+	}()
+
+	for worker := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iterations {
+				ctx := context.Background()
+				var cancel context.CancelFunc
+				if (i+id)%3 == 0 {
+					ctx, cancel = context.WithTimeout(ctx, time.Millisecond)
+				}
+				lease, err := budget.acquire(ctx, weights[(i+id)%len(weights)])
+				if cancel != nil {
+					cancel()
+				}
+				if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					errCh <- err
+					return
+				}
+				if lease != nil {
+					runtime.Gosched()
+					lease.Release()
+				}
+			}
+		}(worker)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("unexpected acquire error under concurrent setCapacity: %v", err)
+	}
+	assertShadowAdmissionIdle(t, budget)
 }
 
 func waitForShadowWaiters(t *testing.T, budget *shadowAdmissionBudget, want int) {

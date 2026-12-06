@@ -193,8 +193,12 @@ func parseByteSize(s string) (int64, error) {
 // therefore keeps both cold and steady-state allocation inside the daemon's
 // configured envelope.
 func applyStandingMemoryLimit(logger *zap.Logger, cfgVal string) {
+	applyStandingMemoryLimitWithHostRAM(logger, platform.HostPhysicalMemoryBytes(), cfgVal)
+}
+
+func applyStandingMemoryLimitWithHostRAM(logger *zap.Logger, hostRAM uint64, cfgVal string) {
 	d := resolveStandingMemoryLimit(
-		platform.HostPhysicalMemoryBytes(),
+		hostRAM,
 		os.Getenv("GOMEMLIMIT"),
 		os.Getenv("GORTEX_DAEMON_MEMLIMIT"),
 		cfgVal,
@@ -205,16 +209,19 @@ func applyStandingMemoryLimit(logger *zap.Logger, cfgVal string) {
 	}
 	switch d.source {
 	case "goenv":
+		indexer.SetColdIndexMemoryLimitRaise(false)
 		if logger != nil {
 			logger.Info("daemon: standing memory limit deferred to GOMEMLIMIT")
 		}
 		return
 	case "off":
+		indexer.SetColdIndexMemoryLimitRaise(false)
 		if logger != nil {
 			logger.Info("daemon: standing memory limit disabled by configuration")
 		}
 		return
 	case "unavailable":
+		indexer.SetColdIndexMemoryLimitRaise(false)
 		if logger != nil {
 			logger.Debug("daemon: standing memory limit skipped — host RAM unknown")
 		}
@@ -231,6 +238,31 @@ func applyStandingMemoryLimit(logger *zap.Logger, cfgVal string) {
 			zap.Int64("bytes", d.limit),
 			zap.String("source", d.source))
 	}
+}
+
+// applyDaemonShadowBudget resolves and installs the daemon's host-memory-aware
+// process-wide shadow admission budget in place. Call once at daemon boot
+// immediately after applyStandingMemoryLimit (so debug.SetMemoryLimit and
+// ColdIndexMemoryLimitRaiseAllowed reflect the final standing policy) and
+// before warmup or any coordinator build starts.
+func applyDaemonShadowBudget(logger *zap.Logger) {
+	res := indexer.ResolveDaemonShadowBudget()
+	if res.Warn != "" && logger != nil {
+		logger.Warn("daemon: shadow admission budget — falling back to default policy",
+			zap.String("reason", res.Warn))
+	}
+	indexer.SetProcessShadowBudgetBytes(res.Bytes)
+	if logger == nil {
+		return
+	}
+	if res.Bytes == 0 && res.Source == "env" {
+		logger.Info("daemon: shadow admission disabled by configuration",
+			zap.String("source", res.Source))
+		return
+	}
+	logger.Info("daemon: shadow admission budget applied",
+		zap.Int64("bytes", res.Bytes),
+		zap.String("source", res.Source))
 }
 
 // memReleaseEnabled reports whether post-burst heap release is active. On by
