@@ -70,12 +70,6 @@ func (s *Store) collectWriterCacheCounters() {
 		// holds; its counters are read when the window ends.
 		return
 	}
-	if s.writerDB.Stats().Idle == 0 {
-		// A holder still has the writer connection: skip without arming a
-		// timer or queueing on the pool.
-		s.writerCache.skipped.Add(1)
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), writerCacheTakeWait)
 	defer cancel()
 	s.collectWriterCacheCountersContext(ctx)
