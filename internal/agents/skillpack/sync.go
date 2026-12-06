@@ -188,6 +188,7 @@ func Sync(w io.Writer, spec SyncSpec, allowed []string, opts agents.ApplyOpts) (
 // that Gortex did not write.
 func installSkill(w io.Writer, root, path, content string, knownHashes []string, opts agents.ApplyOpts) (agents.FileAction, error) {
 	if err := checkSkillDirectory(root, filepath.Dir(path)); errors.Is(err, errUnsafeSkillDirectory) {
+		internalutil.Warnf(w, "skipping skill %s: its directory is a link or outside %s", path, root)
 		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "unsafe-skill-directory"}, nil
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return agents.FileAction{}, err

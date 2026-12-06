@@ -280,6 +280,31 @@ func TestSyncActionsAreIDOrdered(t *testing.T) {
 	}
 }
 
+// TestSyncWarnsWhenSkippingLinkedSkillDirectory: a skill directory that is a
+// link is left alone, and the install log names the skipped path.
+func TestSyncWarnsWhenSkippingLinkedSkillDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "skills")
+	elsewhere := t.TempDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(dir, "gortex-guide")); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	var log strings.Builder
+	actions, err := skillpack.Sync(&log, specFor(dir, threeSkills()), nil, agents.ApplyOpts{})
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	guide := actionsByID(actions)["gortex-guide"]
+	if guide.Reason != "unsafe-skill-directory" {
+		t.Fatalf("gortex-guide: reason = %q, want unsafe-skill-directory", guide.Reason)
+	}
+	if !strings.Contains(log.String(), guide.Path) {
+		t.Errorf("install log does not name the skipped skill %s:\n%s", guide.Path, log.String())
+	}
+}
+
 // TestSyncIsIdempotent: `gortex install` re-runs after every upgrade and
 // `instructions switch` is re-runnable by hand, so a second pass must
 // report nothing but skips and touch no file.
