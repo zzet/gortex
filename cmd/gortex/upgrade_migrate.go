@@ -110,6 +110,8 @@ func migrateAgentConfigs(ctx context.Context, out, errw io.Writer) {
 	}
 }
 
+const upgradeFollowUpReindex = "gortex call workspace_admin --arg operation=reindex"
+
 // upgradeFollowUps renders what still has to happen after the binary lands.
 // The reindex advisory is unconditional (a new binary may carry newer
 // extractors, so an indexed graph can be stale). The config step is listed
@@ -120,7 +122,7 @@ func upgradeFollowUps(out io.Writer, ran, migrated bool) {
 		// Either a dry run (we only printed the upgrade command) or --no-migrate.
 		steps = append(steps, "gortex install    # refresh agent config for the new version")
 	}
-	steps = append(steps, "gortex index .    # reindex so the graph picks up extractor changes")
+	steps = append(steps, upgradeFollowUpReindex+"    # run from the repo to pick up extractor changes")
 
 	lead := "After upgrading:"
 	if ran {
