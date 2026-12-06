@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -613,6 +614,18 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	removedDuplicates := healDuplicateRepos(state.configManager.Global(), logger)
 	finishHeal(zap.Int("removed", removedDuplicates))
 
+	var protected map[string]bool
+	if state.lifecycle != nil {
+		var err error
+		protected, err = state.lifecycle.RecoverPublishedBareOwners(ctx)
+		if err != nil {
+			if protected == nil {
+				timings.err = fmt.Errorf("inspect pending bare-root owners: %w", err)
+				return nil, timings
+			}
+			logger.Warn("daemon: bare-root owner recovery pending", zap.Error(err))
+		}
+	}
 	configuredRepos := state.configManager.Global().ReposSnapshot()
 	// Every configured entry reads as loading, including one that prefix
 	// resolution below skips; the settle loop after the job loop ends that one
@@ -621,6 +634,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// announcement still held.
 	state.multiIndexer.ExpectRepos(configuredRepos)
 	repos := state.multiIndexer.ResolveConfiguredRepos(ctx, configuredRepos)
+	if len(protected) != 0 {
+		repos = slices.DeleteFunc(repos, func(entry config.RepoEntry) bool {
+			return protected[indexer.EffectiveRepoPrefix(state.configManager, entry)]
+		})
+	}
 
 	// Purge orphaned repo prefixes BEFORE the warmup loop re-registers the
 	// tracked repos, while the store still reflects the prior run's state. A
@@ -645,6 +663,9 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			finishScan := startWarmupStep(logger, "orphan_prefix_scan", zap.Int("repos", len(repos)))
 			// A rejected collision still names a configured prefix, not an orphan.
 			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().ReposSnapshot(), repos)
+			for prefix := range protected {
+				known = append(known, prefix)
+			}
 			orphans := orphaner.OrphanRepoPrefixes(known)
 			orphanCount = len(orphans)
 			finishScan(zap.Int("orphans", orphanCount))

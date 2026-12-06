@@ -372,7 +372,7 @@ func (p *dedicatedBasePublisher) ensureObserved(ctx context.Context, observe fun
 		if leases == nil && (active.BaseGenerationID != 0 || active.LayerID != "" || active.LowerViewFingerprint != "") {
 			return out, fmt.Errorf("%w: initial runtime cannot consume active ancestry", store_sqlite.ErrDedicatedBaseCandidate)
 		}
-		if activeIdentity != identity {
+		if activeIdentity != identity && !bareOwnerRecovery(ctx, p.authority.RepoPrefix) {
 			parentID, err = dedicatedBaseParentForAdvance(ctx, catalog, p.authority, active, identity)
 			if err != nil {
 				return out, err

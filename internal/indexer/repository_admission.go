@@ -91,6 +91,9 @@ func (l *CheckoutLifecycle) RegisterRepositoryOwner(ctx context.Context, graphID
 	if l.repositoryAdmissionsClosed {
 		return graphview.ErrRepositoryAdmissionsStopped
 	}
+	if l.bareOwnerAdmissions[graphID] != nil {
+		return graphview.ErrRepositoryAdmissionClosed
+	}
 	graph, found, err := l.catalog.GetDedicatedGraph(ctx, graphID)
 	if err != nil {
 		return err
@@ -186,6 +189,9 @@ func (l *CheckoutLifecycle) closeRepositoryAdmission(ctx context.Context, graphI
 	if l.repositoryAdmissionsClosed {
 		return store_sqlite.RepositoryCleanupIdentity{}, nil, false, graphview.ErrRepositoryAdmissionsStopped
 	}
+	if l.bareOwnerAdmissions[graphID] != nil {
+		return store_sqlite.RepositoryCleanupIdentity{}, nil, false, graphview.ErrRepositoryAdmissionClosed
+	}
 	identity, found, err := l.catalog.BeginRepositoryCleanup(ctx, graphID)
 	if err != nil || !found {
 		return identity, nil, found, err
@@ -242,7 +248,7 @@ func (l *CheckoutLifecycle) RepositoryAdmissionClosed(prefix string) bool {
 		return true
 	}
 	for graphID, owner := range l.repositoryOwners {
-		if owner.RepoPrefix == prefix && l.repositoryClosing[graphID] != nil {
+		if owner.RepoPrefix == prefix && (l.repositoryClosing[graphID] != nil || l.bareOwnerAdmissions[graphID] != nil) {
 			return true
 		}
 	}
@@ -266,6 +272,15 @@ func (l *CheckoutLifecycle) restoreRepositoryAdmissions(ctx context.Context) err
 	}
 	for _, owner := range owners {
 		if _, err := l.restoreRepositoryAdmissionLocked(owner); err != nil {
+			return err
+		}
+	}
+	pending, err := l.catalog.ListPendingBareOwnerTransitions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range pending {
+		if _, err := l.fenceBareOwnerLocked(r); err != nil {
 			return err
 		}
 	}

@@ -131,6 +131,8 @@ type basePublishRequest struct {
 	// done, when set, is called with the outcome after the worker records it.
 	// It runs off the publisher's lock.
 	done func(InitialBasePublication)
+	// recovery carries a bare-owner transfer's fence capability into the worker, which the fenced graph requires.
+	recovery *bareOwnerFence
 }
 
 // InitialBasePublisher publishes the initial committed base for the dedicated
@@ -369,6 +371,31 @@ func (p *InitialBasePublisher) RequestBase(repoPrefix string) bool {
 	return true
 }
 
+// publishBareOwner runs a bare-owner transfer's full-base rebuild on the shared pending list and waits for it.
+func (p *InitialBasePublisher) publishBareOwner(ctx context.Context, req basePublishRequest) InitialBasePublication {
+	if p == nil || req.prefix == "" || req.recovery == nil {
+		return InitialBasePublication{RepoPrefix: req.prefix, Skipped: "no publisher"}
+	}
+	outcome := make(chan InitialBasePublication, 1)
+	req.live = true
+	req.done = func(out InitialBasePublication) { outcome <- out }
+	p.mu.Lock()
+	if p.closed || p.ctx.Err() != nil {
+		p.mu.Unlock()
+		return InitialBasePublication{RepoPrefix: req.prefix, Live: true, Skipped: "publisher stopped"}
+	}
+	p.enqueueLocked(req)
+	p.mu.Unlock()
+	p.worker.Do(func() { go p.run() })
+	p.nudge()
+	select {
+	case out := <-outcome:
+		return out
+	case <-ctx.Done():
+		return InitialBasePublication{RepoPrefix: req.prefix, Live: true, Err: ctx.Err()}
+	}
+}
+
 // enqueueAdvance queues one live committed-base advance, coalescing a burst to
 // its newest target.
 //
@@ -408,6 +435,10 @@ func (p *InitialBasePublisher) enqueueLocked(req basePublishRequest) {
 		p.pendingReq = map[string]basePublishRequest{}
 	}
 	if existing, queued := p.pendingReq[req.prefix]; queued {
+		if existing.recovery != nil && req.recovery == nil {
+			// The fence refuses an ordinary request, so it must not displace the transfer's own rebuild.
+			return
+		}
 		if existing.live && !req.live {
 			// A STARTUP request never downgrades a queued LIVE one. The live
 			// request carries three things this one does not: the commit the
@@ -799,6 +830,9 @@ func publicationOutcome(out InitialBasePublication) string {
 
 // publish is the whole protocol for one repository.
 func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishRequest) (out InitialBasePublication) {
+	if req.recovery != nil {
+		ctx = context.WithValue(ctx, bareOwnerRecoveryKey{}, req.recovery)
+	}
 	// One publication, one counted outcome, whichever door asked for it. The
 	// queue worker and the synchronous PublishRepo both run this body, so a
 	// seam in only one of them would make the series a property of which door
@@ -899,7 +933,7 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 		out.Err = err
 		return out
 	}
-	if !consumers {
+	if !consumers && !bareOwnerRecovery(ctx, repoPrefix) {
 		out.Skipped = "no dependent checkout"
 		return out
 	}
