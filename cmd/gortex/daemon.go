@@ -356,6 +356,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		daemonMemLimit = gc.Daemon.MemoryLimit
 	}
 	applyStandingMemoryLimit(logger, daemonMemLimit)
+	applyDaemonShadowBudget(logger)
 
 	// View builds wait for warmup. A restart finds the graph, the routes and
 	// every ref view already stored, and building them again would run through

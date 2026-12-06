@@ -9,10 +9,26 @@ import (
 )
 
 const (
-	// Keep aggregate cold-start shadow state comfortably below the resident
-	// database working set on a typical development machine. Operators can
-	// override the process-wide ceiling before daemon start.
+	// Default process-wide shadow admission floor and package-init fallback
+	// (1 GiB). Daemon boot installs the host-memory-aware ceiling via
+	// SetProcessShadowBudgetBytes after applyStandingMemoryLimit; operators can
+	// override the ceiling verbatim via GORTEX_SHADOW_BUDGET_BYTES.
 	defaultShadowProcessBudgetBytes int64 = 1 << 30 // 1 GiB
+
+	// daemonShadowBudgetFraction allocates a quarter of the daemon's active
+	// IndexCtx memory limit (1/8 of host/cgroup RAM under the default cold-index
+	// window, or 1/4 of an explicit operator GOMEMLIMIT / daemon memory limit)
+	// to the single concurrent in-memory shadow slot.
+	daemonShadowBudgetFraction uint64 = 4
+
+	// daemonShadowBudgetCeil caps the automatic daemon shadow budget at 2 GiB:
+	// enough for ~14,000-15,500 files (covering medium-large repos and large
+	// committed-base deltas) while keeping shadowWeight + repoOverhead
+	// (<= 2.0625 GiB) comfortably below defaultIndexMemoryAdmissionBytes (3 GiB)
+	// so >= 960 MiB stays free for concurrent store-direct interactive builds,
+	// and keeping worst-case cold-start RSS well inside standingMemLimitCeil.
+	// Operators who need more can still set GORTEX_SHADOW_BUDGET_BYTES verbatim.
+	daemonShadowBudgetCeil int64 = 2 << 30 // 2 GiB
 
 	// One shadow already drives its own parser worker pool and retains the
 	// decoded graph through the destructive drain. Queue additional eligible
@@ -152,9 +168,12 @@ func newShadowAdmissionBudget(capacity int64, maxConcurrent int) *shadowAdmissio
 	}
 }
 
-// shadowProcessBudgetBytes returns the process-wide in-memory shadow budget.
-// Zero explicitly disables shadows. Invalid or negative values use the safe
-// default. The environment is read once when the process gate is constructed.
+// shadowProcessBudgetBytes returns the initial process-wide in-memory shadow
+// budget installed at package init (1 GiB floor/fallback unless overridden by
+// GORTEX_SHADOW_BUDGET_BYTES). Zero explicitly disables shadows; invalid or
+// negative values use the safe default. Daemon boot installs the host-memory-
+// aware ceiling in place via SetProcessShadowBudgetBytes after
+// applyStandingMemoryLimit.
 func shadowProcessBudgetBytes() int64 {
 	if raw := os.Getenv("GORTEX_SHADOW_BUDGET_BYTES"); raw != "" {
 		value, err := strconv.ParseInt(raw, 10, 64)
@@ -213,19 +232,18 @@ func (b *shadowAdmissionBudget) acquire(
 	ctx context.Context,
 	weight int64,
 ) (*shadowAdmissionLease, error) {
-	if b == nil || weight <= 0 || b.capacity <= 0 || b.maxConcurrent <= 0 || weight > b.capacity {
+	if b == nil || weight <= 0 {
 		return nil, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
 
 	b.mu.Lock()
+	if b.capacity <= 0 || b.maxConcurrent <= 0 || weight > b.capacity {
+		b.mu.Unlock()
+		return nil, nil
+	}
 	select {
 	case <-ctx.Done():
 		b.mu.Unlock()
@@ -252,6 +270,14 @@ func (b *shadowAdmissionBudget) acquire(
 
 	select {
 	case <-waiter.ready:
+		// waiter.granted is written under b.mu before close(waiter.ready),
+		// establishing happens-before with this read.
+		if !waiter.granted {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
 		select {
 		case <-ctx.Done():
 			b.release(weight)
@@ -276,6 +302,60 @@ func (b *shadowAdmissionBudget) acquire(
 		b.mu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+// setCapacity updates the budget's byte ceiling in place, returning the
+// previous value. Waiters that can no longer fit under the new ceiling (or
+// when disabled) are released with granted=false so acquire falls back to
+// direct-to-disk instead of blocking forever; remaining waiters that now fit
+// are granted in FIFO order.
+func (b *shadowAdmissionBudget) setCapacity(capacity int64) int64 {
+	if b == nil {
+		return 0
+	}
+	if capacity < 0 {
+		capacity = 0
+	}
+	b.mu.Lock()
+	prev := b.capacity
+	b.capacity = capacity
+	b.rejectIneligibleWaitersLocked()
+	b.grantWaitersLocked()
+	b.mu.Unlock()
+	return prev
+}
+
+// rejectIneligibleWaitersLocked removes and wakes queued waiters whose weight
+// can never be satisfied under the current capacity/slot ceiling. Caller
+// holds b.mu.
+func (b *shadowAdmissionBudget) rejectIneligibleWaitersLocked() {
+	dst := 0
+	for _, waiter := range b.waiters {
+		if b.capacity <= 0 || b.maxConcurrent <= 0 || waiter.weight > b.capacity {
+			waiter.granted = false
+			close(waiter.ready)
+			continue
+		}
+		b.waiters[dst] = waiter
+		dst++
+	}
+	for i := dst; i < len(b.waiters); i++ {
+		b.waiters[i] = nil
+	}
+	b.waiters = b.waiters[:dst]
+}
+
+// ProcessShadowBudgetBytes reports the active process-wide shadow admission
+// byte capacity.
+func ProcessShadowBudgetBytes() int64 {
+	return processShadowAdmission.snapshot().capacity
+}
+
+// SetProcessShadowBudgetBytes updates the process-wide shadow admission
+// capacity in place (so already-constructed Indexers and MultiIndexers share
+// the updated ceiling immediately) and returns the previous capacity.
+func SetProcessShadowBudgetBytes(capacity int64) int64 {
+	return processShadowAdmission.setCapacity(capacity)
 }
 
 // canGrantLocked reports whether a shadow can enter. Caller holds b.mu.
