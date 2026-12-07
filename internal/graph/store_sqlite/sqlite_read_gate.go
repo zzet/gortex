@@ -51,6 +51,8 @@ type sqliteReadGate struct {
 	closed atomic.Bool
 
 	mu sync.Mutex
+	// Optional ownership audits release their snapshots when reclaim needs older readers to leave.
+	audits map[context.Context]context.CancelFunc
 	// active counts connections that started SQL and have not been released.
 	active int
 	// epoch is the admission epoch a connection records when it becomes
@@ -102,6 +104,35 @@ func sqliteLongReadWarningThreshold() time.Duration {
 		return defaultThreshold
 	}
 	return time.Duration(ms) * time.Millisecond
+}
+
+func (g *sqliteReadGate) ownershipAuditContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if g == nil {
+		return ctx, cancel
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed.Load() {
+		cancel()
+		return ctx, cancel
+	}
+	if g.audits == nil {
+		g.audits = make(map[context.Context]context.CancelFunc)
+	}
+	g.audits[ctx] = cancel
+	return ctx, func() {
+		g.mu.Lock()
+		delete(g.audits, ctx)
+		g.mu.Unlock()
+		cancel()
+	}
+}
+
+func (g *sqliteReadGate) cancelOwnershipAuditsLocked() {
+	for _, cancel := range g.audits {
+		cancel()
+	}
 }
 
 // sqliteReadGateEnabled is the kill switch for the read-pool wrapper:
@@ -228,6 +259,7 @@ func (g *sqliteReadGate) releaseLocked(epoch uint64, counted bool) {
 func (g *sqliteReadGate) advance() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.cancelOwnershipAuditsLocked()
 	g.epoch++
 	return g.epoch
 }
@@ -355,6 +387,7 @@ func (g *sqliteReadGate) quiesceReclaim(ctx context.Context, deadline time.Time,
 	} else {
 		g.closed.Store(true)
 	}
+	g.cancelOwnershipAuditsLocked()
 	g.reopen = make(chan struct{})
 	var once sync.Once
 	reopen = func() {

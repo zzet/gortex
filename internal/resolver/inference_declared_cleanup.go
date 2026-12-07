@@ -7,8 +7,9 @@ import (
 )
 
 // A store indexed before the method-set guess was limited to the languages
-// that match interfaces by shape still holds the guesses it made for C#, PHP,
-// Rust and VB.NET types. No later pass removes them: inference only adds, and a
+// that match interfaces by shape, and to a type and interface that share a
+// runtime, still holds the guesses it made for C#, PHP, Rust and VB.NET types
+// and across languages. No later pass removes them: inference only adds, and a
 // save that leaves a file's hierarchy unchanged puts the file's prior
 // implements and overrides rows back as they were. The functions here remove
 // those guesses where the hierarchy passes run, together with the overrides
@@ -21,11 +22,13 @@ import (
 // a kind between two nodes on every backend.
 
 // DropDeclaredLanguageGuesses removes, from the given implements rows, the
-// guesses made for languages in which a type implements an interface only by
-// declaring it, with the overrides links derived from them. It returns the
-// number of edges removed. Rows of any other kind, rows without the
-// method-set marker and rows of shape-matched languages are ignored, so the
-// caller can pass a file's whole prior hierarchy.
+// guesses the method-set guess no longer makes (methodSetGuessPairAllowed):
+// those for languages in which a type implements an interface only by
+// declaring it, and those linking a type to an interface of a language it
+// cannot implement. The overrides links derived from them go too. It returns
+// the number of edges removed. Rows of any other kind, rows without the
+// method-set marker and rows the guess still makes are ignored, so the caller
+// can pass a file's whole prior hierarchy.
 func (r *Resolver) DropDeclaredLanguageGuesses(rows []*graph.Edge) int {
 	var guesses []*graph.Edge
 	for _, e := range rows {
@@ -46,7 +49,7 @@ func (r *Resolver) DropDeclaredLanguageGuesses(rows []*graph.Edge) int {
 	seen := make(map[string]struct{}, len(guesses))
 	for _, e := range guesses {
 		from, to := nodes[e.From], nodes[e.To]
-		if from == nil || to == nil || (implementsByMethodSet(from) && implementsByMethodSet(to)) {
+		if from == nil || to == nil || methodSetGuessPairAllowed(from, to) {
 			continue
 		}
 		key := inferencePairKey(e.From, e.To)
@@ -60,7 +63,7 @@ func (r *Resolver) DropDeclaredLanguageGuesses(rows []*graph.Edge) int {
 }
 
 // dropGuessesInScope is the cleanup for the whole and scoped inference passes:
-// every guess between declared-language types in repos, limited to pairs with
+// every guess in repos that the guess no longer makes, limited to pairs with
 // a side in scope when a scope is given.
 func (r *Resolver) dropGuessesInScope(repos []string, scopeTypes, scopeIfaces map[string]bool) int {
 	var pairs []guessedPair
@@ -68,7 +71,7 @@ func (r *Resolver) dropGuessesInScope(repos []string, scopeTypes, scopeIfaces ma
 		if !isRemovableMethodSetGuess(row.Edge) || row.Source == nil || row.Target == nil {
 			continue
 		}
-		if implementsByMethodSet(row.Source) && implementsByMethodSet(row.Target) {
+		if methodSetGuessPairAllowed(row.Source, row.Target) {
 			continue
 		}
 		if scopeTypes != nil && !scopeTypes[row.Edge.From] && !scopeIfaces[row.Edge.To] {

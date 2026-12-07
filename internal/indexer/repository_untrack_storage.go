@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"math"
@@ -151,9 +152,8 @@ func purgeSQLiteRepositoryPayload(ctx context.Context, store repositoryPayloadSQ
 		return nil, false, err
 	}
 	plan := &repositoryUntrackRestubs{sqlite: store, ctx: ctx}
-	restubTrackedNpmRepoIncoming(plan, prefix)
-	if plan.err != nil {
-		return nil, false, fmt.Errorf("plan surviving npm references: %w", plan.err)
+	if err := errors.Join(restubTrackedNpmRepoIncoming(plan, prefix), plan.err); err != nil {
+		return nil, false, fmt.Errorf("plan surviving npm references: %w", err)
 	}
 	if len(plan.batches) > 0 {
 		plan.parkedNpm = make(map[graph.EdgeIdentity]struct{})

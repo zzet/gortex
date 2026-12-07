@@ -202,11 +202,17 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 			l.noteRetirementWALPause(wal)
 			break
 		}
-		inUse := l.deferredRetirementInUse
+		quantumCtx := burstCtx
+		if wide {
+			quantumCtx = store_sqlite.WithWideRetirementQuantum(burstCtx)
+		}
+		inUse := func(id int64) bool { return l.deferredRetirementInUseContext(quantumCtx, id) }
 		if owner := owners[generationID]; owner != nil {
 			// Preserve both lifecycle leases/flight checks and the exact
 			// coordinator's retained ancestry, even if it was unregistered.
-			inUse = func(id int64) bool { return l.deferredRetirementInUse(id) || owner.retirementInUse(id) }
+			inUse = func(id int64) bool {
+				return l.deferredRetirementInUseContext(quantumCtx, id) || owner.retirementInUseContext(quantumCtx, id)
+			}
 		}
 		runQuantum := l.retireQuantum
 		if runQuantum == nil {
@@ -221,12 +227,9 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 			touched = append(touched, generationID)
 		}
 		releaseSeq := retirementReleaseSeq()
-		quantumCtx := burstCtx
-		if wide {
-			quantumCtx = store_sqlite.WithWideRetirementQuantum(burstCtx)
-		}
 		progress, retireErr := runQuantum(quantumCtx, generationID, inUse)
 		parked := false
+		dropped := false
 		// database/sql may finish an automatic context rollback before the
 		// caller reaches Commit. Only the cancelled burst makes ErrTxDone a
 		// budget/cancellation outcome; a live transaction error stays fatal.
@@ -250,10 +253,31 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		} else if errors.Is(retireErr, store_sqlite.ErrCatalogNotFound) {
 			l.forgetDeferredRetirement(generationID, owners[generationID], false)
 		} else if retirementStillReferenced(retireErr) {
-			l.parkReferencedRetirement(generationID, time.Now(), releaseSeq, retireErr)
-			parked = true
+			// A cache-hit/flip race or cross-checkout sharedCommit adoption can
+			// leave a live routed/retained generation in l.owed. Because
+			// Store.retirePayloadGeneration checks catalog references before
+			// inUseNow(), drop live coordinator-owned servable entries before
+			// falling back to parking.
+			var referenced *store_sqlite.GenerationReferencedError
+			allowRouted := errors.As(retireErr, &referenced) && referenced.Refs.Routed
+			if l.dropCoordinatorOwnedRetainedDebt(burstCtx, generationID, owners[generationID], allowRouted) {
+				dropped = true
+			} else if burstCtx.Err() != nil {
+				// Burst deadline/preemption expired while checking servability; stop
+				// the burst instead of falsely parking a live coordinator-owned layer.
+				break
+			} else {
+				l.parkReferencedRetirement(generationID, time.Now(), releaseSeq, retireErr)
+				parked = true
+			}
 		} else if errors.Is(retireErr, store_sqlite.ErrPayloadGenerationInUse) {
-			// Lease refusals are not progress; rotate to a sibling this burst.
+			// A live coordinator may have retained this servable generation after
+			// discovery (publish-then-retain race) or via cross-checkout commit
+			// sharing. That coordinator now owns its eviction/teardown handover,
+			// so drop the false-positive debt instead of spinning at 1 Hz. Real
+			// reader leases, active build flights, chain folds, and non-servable
+			// rows stay owed and rotate to siblings.
+			dropped = l.dropCoordinatorOwnedRetainedDebt(burstCtx, generationID, owners[generationID], false)
 		} else if errors.Is(retireErr, store_sqlite.ErrPayloadRetirementWriteWanted) {
 			deferredRetirementPreemptions.Add(1)
 			break
@@ -272,7 +296,7 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		// continuation on a swept generation commits an empty quantum before
 		// the catalog refuses it, and staying on it would repeat that refusal
 		// for the rest of the burst.
-		if progress.CatalogRemoved || progress.ChunksCommitted == 0 || parked {
+		if progress.CatalogRemoved || progress.ChunksCommitted == 0 || parked || dropped {
 			l.noteDeferredRetirementServed(generationID, false, progress.CatalogRemoved, time.Now())
 			ordered = withoutGeneration(ordered, generationID)
 			servedChunks = 0
@@ -301,4 +325,53 @@ func (l *CheckoutLifecycle) forgetDeferredRetirement(id int64, owner *CheckoutCo
 			viewmetrics.Count(viewmetrics.GenerationSweepCollectedTotal, viewmetrics.SweepCheckout)
 		}
 	}
+}
+
+// dropCoordinatorOwnedRetainedDebt clears false-positive retirement debt when
+// generationID is servable, neither leased nor in an active build flight, and
+// owned by a live registered coordinator's reuse cache or active route.
+// Returns true when handled (including if a concurrent eviction forced an
+// immediate re-owe so the caller skips parking).
+func (l *CheckoutLifecycle) dropCoordinatorOwnedRetainedDebt(
+	ctx context.Context, generationID int64, owner *CheckoutCoordinator, allowRouted bool,
+) bool {
+	if l == nil || generationID <= 0 {
+		return false
+	}
+	if l.leases != nil && l.leases.InUse(generationID) {
+		return false
+	}
+	if l.store != nil && l.store.PayloadBuildFlightActive(generationID) {
+		return false
+	}
+	inMem := l.anyRegisteredCoordinatorRetains(generationID) ||
+		(allowRouted && l.anyRegisteredCoordinatorRoutedHint(generationID))
+	if !inMem && !allowRouted {
+		return false
+	}
+	cat := l.catalogHandle()
+	if cat == nil {
+		return false
+	}
+	row, found, err := cat.GetViewGeneration(ctx, generationID)
+	if err != nil || !found || !servableGeneration(row.State) {
+		return false
+	}
+	if !inMem && allowRouted && !l.anyRegisteredCoordinatorRoutesInCatalog(ctx, generationID) {
+		return false
+	}
+
+	l.forgetDeferredRetirement(generationID, owner, false)
+	for _, coordinator := range l.registeredCoordinators() {
+		coordinator.mu.Lock()
+		delete(coordinator.backlog, generationID)
+		coordinator.mu.Unlock()
+	}
+	l.unparkRetirement(generationID)
+
+	if !l.anyRegisteredCoordinatorRetains(generationID) &&
+		(!allowRouted || !l.anyRegisteredCoordinatorRoutedHint(generationID)) {
+		l.oweRetirement(generationID)
+	}
+	return true
 }

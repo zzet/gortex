@@ -119,3 +119,135 @@ func TestConfirmedUntrackFencesSameRootRegistrationAcrossCommit(t *testing.T) {
 	require.True(t, f.watcher.isAttached("notes"))
 	require.NotNil(t, f.store.GetNode("notes/notes.go::A"))
 }
+
+func TestConfirmedUntrackDrainsSameOwnerMetadataRefresh(t *testing.T) {
+	f := newLifecycleFixture(t)
+	const prefix = "notes"
+	const oldNode = "notes/notes.go::BeforeRefresh"
+	const newNode = "notes/notes.go::AfterRefresh"
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+
+	resolving, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	var pointDone, untrackDone chan struct{}
+	t.Cleanup(func() {
+		unblock()
+		cancel()
+		for _, joined := range []chan struct{}{pointDone, untrackDone} {
+			if joined == nil {
+				continue
+			}
+			select {
+			case <-joined:
+			case <-time.After(5 * time.Second):
+				t.Error("owned untrack fixture worker did not join")
+				return
+			}
+		}
+		f.close()
+	})
+
+	root := filepath.Join(f.dir, prefix)
+	require.NoError(t, os.Mkdir(root, 0o700))
+	path := filepath.Join(root, "notes.go")
+	writeFile(t, path, "package notes\n\nfunc helper() {}\nfunc BeforeRefresh() {}\n")
+	tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: prefix}, TrackSourceMCP)
+	require.NoError(t, err)
+	require.NoError(t, tracked.CatalogErr)
+	require.Empty(t, tracked.CheckoutID)
+	require.NotNil(t, f.store.GetNode(oldNode))
+
+	preview, err := f.lc.PreviewUntrack(ctx, root)
+	require.NoError(t, err)
+	require.Equal(t, UntrackPlanEvict, preview.Plan)
+	require.Empty(t, preview.CheckoutID)
+	before := f.mi.GetMetadata(prefix)
+	require.NotNil(t, before)
+	require.Same(t, before, preview.uncatalogedOwner.meta)
+	require.NotNil(t, before.Identity)
+	idx := f.mi.GetIndexer(prefix)
+	require.NotNil(t, idx)
+	coordinator := f.mi.repositoryMutationCoordinator(prefix)
+
+	type pointPublication struct {
+		meta *RepoMetadata
+		node *graph.Node
+	}
+	published := make(chan pointPublication, 1)
+	atResolve := sync.OnceFunc(func() {
+		close(resolving)
+		<-resume
+	})
+	atDerived := sync.OnceFunc(func() {
+		published <- pointPublication{meta: f.mi.GetMetadata(prefix), node: f.store.GetNode(newNode)}
+	})
+	idx.incrementalCatchupHook = func(phase string, _ []string) {
+		switch phase {
+		case "resolve":
+			atResolve()
+		case "derived":
+			atDerived()
+		}
+	}
+	writeFile(t, path, "package notes\n\nfunc helper() {}\nfunc AfterRefresh() { helper() }\n")
+	point := make(chan error, 1)
+	pointDone = make(chan struct{})
+	go func() {
+		defer close(pointDone)
+		point <- idx.IndexFile(path)
+	}()
+	select {
+	case <-resolving:
+	case <-pointDone:
+		t.Fatalf("ordinary IndexFile completed before the resolver barrier: %v", <-point)
+	case <-ctx.Done():
+		t.Fatal("ordinary IndexFile did not reach the resolver barrier")
+	}
+
+	untrack := make(chan error, 1)
+	untrackDone = make(chan struct{})
+	go func() {
+		defer close(untrackDone)
+		_, err := f.lc.ApplyConfirmedUntrack(ctx, preview)
+		untrack <- err
+	}()
+	require.Eventually(t, func() bool {
+		coordinator.mu.Lock()
+		defer coordinator.mu.Unlock()
+		admission := coordinator.untrackAdmission
+		return admission != nil && admission.indexer == idx && coordinator.workCount > 0
+	}, 5*time.Second, time.Millisecond, "confirmed untrack must reserve the real registration while IndexFile is admitted")
+	require.Same(t, before, f.mi.GetMetadata(prefix))
+	unblock()
+
+	select {
+	case err := <-point:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("admitted IndexFile did not finish")
+	}
+	select {
+	case got := <-published:
+		require.NotNil(t, got.meta)
+		require.NotSame(t, before, got.meta, "admitted IndexFile must refresh the immutable metadata pointer")
+		require.Equal(t, before.RootPath, got.meta.RootPath)
+		require.Same(t, before.Identity, got.meta.Identity)
+		require.NotNil(t, got.node, "the admitted write must publish actual SQLite graph data")
+	case <-ctx.Done():
+		t.Fatal("admitted IndexFile did not publish metadata before draining")
+	}
+	select {
+	case err := <-untrack:
+		require.NoError(t, err, "same-owner metadata refresh must not abort confirmed untrack")
+	case <-ctx.Done():
+		t.Fatal("confirmed untrack did not finish after the admitted point drained")
+	}
+	require.Nil(t, f.mi.GetMetadata(prefix))
+	require.Nil(t, f.mi.GetIndexer(prefix))
+	require.Nil(t, f.store.GetNode(newNode))
+	require.False(t, f.watcher.isAttached(prefix))
+	persisted, err := config.LoadGlobal(f.cfgPath)
+	require.NoError(t, err)
+	require.Nil(t, persisted.FindRepoByPath(root))
+}

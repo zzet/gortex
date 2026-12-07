@@ -34,11 +34,19 @@ var (
 	projectNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 )
 
+// FileGrant binds an operator-approved original path to one physical file.
+type FileGrant struct {
+	Path     string `yaml:"path" mapstructure:"path"`
+	Target   string `yaml:"target" mapstructure:"target"`
+	Identity string `yaml:"identity" mapstructure:"identity"`
+}
+
 // RepoEntry defines a repository in the config.
 type RepoEntry struct {
-	Path string `mapstructure:"path" yaml:"path"`
-	Name string `mapstructure:"name" yaml:"name,omitempty"`
-	Ref  string `mapstructure:"ref"  yaml:"ref,omitempty"`
+	FileGrants []FileGrant `mapstructure:"file_grants" yaml:"file_grants,omitempty" json:"-"`
+	Path       string      `mapstructure:"path" yaml:"path"`
+	Name       string      `mapstructure:"name" yaml:"name,omitempty"`
+	Ref        string      `mapstructure:"ref"  yaml:"ref,omitempty"`
 	// Exclude adds repo-specific ignore patterns layered on top of the
 	// global Exclude list (gitignore semantics).
 	Exclude []string `mapstructure:"exclude" yaml:"exclude,omitempty"`
@@ -140,6 +148,7 @@ type GlobalConfig struct {
 // project. Nothing may modify a published view or the slices it holds;
 // accessors hand out fresh top-level slices and entry copies.
 type repoView struct {
+	grantEntries  []RepoEntry
 	revision      uint64
 	repos         []RepoEntry
 	projects      map[string]ProjectConfig
@@ -194,6 +203,7 @@ func cloneRepoEntries(in []RepoEntry) []RepoEntry {
 	}
 	out := make([]RepoEntry, len(in))
 	for i, entry := range in {
+		entry.FileGrants = slices.Clone(entry.FileGrants)
 		entry.Exclude = slices.Clip(slices.Clone(entry.Exclude))
 		if entry.CrossWorkspaceDeps != nil {
 			deps := make([]CrossWorkspaceDep, len(entry.CrossWorkspaceDeps))
@@ -224,7 +234,18 @@ func (gc *GlobalConfig) buildRepoViewLocked() *repoView {
 		sort.Strings(v.projectNames)
 		v.projectNames = slices.Clip(v.projectNames)
 	}
+	active, _ := v.resolveRepos(v.activeProject)
+	for _, entry := range active {
+		if len(entry.FileGrants) > 0 {
+			v.grantEntries = append(v.grantEntries, entry)
+		}
+	}
 	return v
+}
+
+// GrantedFileRepos lists only operator-owned entries with explicit grants.
+func (gc *GlobalConfig) GrantedFileRepos() []RepoEntry {
+	return cloneRepoEntries(gc.repoView().grantEntries)
 }
 
 // publishRepoViewLocked makes the live lists visible to lock-free readers.
@@ -1184,7 +1205,10 @@ func (gc *GlobalConfig) DedupeRepos() (removed []RepoEntry) {
 // Returns the "project not found" error only when both strategies yield
 // zero entries.
 func (gc *GlobalConfig) ResolveRepos(projectName string) ([]RepoEntry, error) {
-	v := gc.repoView()
+	return gc.repoView().resolveRepos(projectName)
+}
+
+func (v *repoView) resolveRepos(projectName string) ([]RepoEntry, error) {
 	if projectName == "" {
 		return append([]RepoEntry(nil), v.repos...), nil
 	}

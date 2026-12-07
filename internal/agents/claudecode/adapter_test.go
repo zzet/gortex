@@ -504,6 +504,24 @@ func TestClaudeCodeDryRunWritesNothing(t *testing.T) {
 	}
 }
 
+// TestClaudeCodeDryRunDoesNotLogRuleBlockWrite guards issue #1723:
+// --dry-run must not claim it "wrote rule block" to CLAUDE.md.
+func TestClaudeCodeDryRunDoesNotLogRuleBlockWrite(t *testing.T) {
+	env, stderr := agentstest.NewEnv(t)
+	env.Mode = agents.ModeGlobal
+	env.InstallGlobalInstructions = true
+
+	if _, err := New().Apply(env, agents.ApplyOpts{DryRun: true}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if strings.Contains(stderr.String(), "wrote rule block") {
+		t.Errorf("dry-run logged a rule block write:\n%s", stderr.String())
+	}
+	if _, err := os.Stat(userClaudeMdPath(env.Home)); err == nil {
+		t.Errorf("dry-run created CLAUDE.md")
+	}
+}
+
 // TestProjectModeSkipsMCPWhenUserScopeRegistered is the regression
 // guard for issue #201: a project `gortex init` must NOT create a
 // project .mcp.json when gortex is already registered at user scope —

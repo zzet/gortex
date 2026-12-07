@@ -61,7 +61,7 @@ var agentDetails = map[string]string{
 	"kilocode":    ".kilocode/mcp.json",
 	"kiro":        ".kiro/settings/mcp.json",
 	"muse":        ".mcp.json + AGENTS.md",
-	"oh-my-pi":    ".omp/mcp.json",
+	"oh-my-pi":    ".omp/mcp.json + .omp/gortex.json",
 	"opencode":    "opencode.json",
 	"openclaw":    ".openclaw/mcp.json",
 	"pi":          ".pi/settings.json packages + .pi/gortex.json",

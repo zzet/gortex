@@ -155,12 +155,15 @@ func TestArchitecture_SystemResolution(t *testing.T) {
 }
 
 func TestArchitecture_UnknownResolutionIsError(t *testing.T) {
-	s := newArchHierarchyTestServer(t)
+	s := newArchitectureTestServer(t)
+	t.Cleanup(s.DrainBackground)
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"resolution": "galaxy"}
 	res, err := s.handleGetArchitecture(context.Background(), req)
 	require.NoError(t, err)
 	require.True(t, res.IsError, "an unknown resolution tier must return a clean error")
+	s.backgroundMaintenance.Wait()
+	require.Zero(t, s.analysisRun.lastTook.Load(), "invalid requests must not start whole-graph analysis")
 }
 
 func TestArchitecture_HierarchyDeterministic(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -173,7 +172,7 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	// Activate actual SQLite reader holders only in the checked summary bundle,
 	// after the request has independently selected its canonical file view.
 	var holders sync.WaitGroup
-	count := min(runtime.NumCPU(), 4)
+	count := sqliteInteractivePoolCapacity()
 	release := make(chan struct{})
 	backend.release = sync.OnceFunc(func() { close(release) })
 	backend.join = holders.Wait

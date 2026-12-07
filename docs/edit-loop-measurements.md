@@ -296,10 +296,26 @@ For observed canonical attempts, the existing `graph patch complete` line adds
 `physical_attempt_before_receipt_validation`: the log happens before final
 watcher winner validation and does not claim that a superseded attempt's timing
 will be published into any receipt. The encoder formats an immutable copy and
-never samples clocks or a live collector. Native/unobserved patches keep their
+never samples clocks or a live collector. By default, native/unobserved patches keep their
 original log fields, with no new timing snapshot, phase clock or encoder.
 No extra patch line is emitted. Total instrumentation overhead remains
 unmeasured and needs the prescribed no-regression runs.
+
+Start the daemon with `GORTEX_TRACE_PATCH_WAL=1` to trace single-file watcher
+patches, including native edits. When a patch runs its incremental derived
+passes after resolution, its `graph patch complete` line includes two byte counts.
+
+- `derived_writer_wal_bytes` counts SQLite WAL writes under writer-gate holds
+  acquired by the goroutine running the incremental derived passes.
+- `derived_interval_wal_bytes` counts all process WAL writes during that same
+  interval, including concurrent work and writes by any child goroutines.
+
+The existing `wal_bytes` covers the whole patch interval. The derived writer
+count is part of the derived interval count. Parsing, resolution, and writes
+outside that lap contribute only to the whole-patch measurement.
+If ownership cannot be measured, `derived_writer_wal_unavailable`
+gives the reason and the two derived counts are absent. Tracing adds stack
+inspection at writer-gate acquisition while an attribution is active.
 
 ## Separate lifetimes
 

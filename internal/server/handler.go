@@ -84,6 +84,11 @@ type Handler struct {
 	// store the way they always did, and makes them say so on the rider
 	// (pinned:false) instead of implying a hold they do not have.
 	baseLeases BaseCorpusLeases
+
+	// promoteTool promotes a deferred tool on demand before a by-name
+	// dispatch (see SetToolPromoter). Nil leaves deferred tools unreachable
+	// until something else promotes them.
+	promoteTool func(ctx context.Context, name string) bool
 }
 
 // NewHandler creates an HTTP handler that dispatches to MCP tools.
@@ -200,6 +205,28 @@ func (h *Handler) SetOverlayManager(m *daemon.OverlayManager) { h.overlays = m }
 func (h *Handler) SetRouter(r *daemon.Router) {
 	h.router = r
 	h.decision = daemon.NewProxyDecision(func() *daemon.Router { return h.router })
+}
+
+// SetToolPromoter wires the promote-on-demand hook for deferred tools.
+// Under the defer-mode tool surface (the `core` default) most tools live
+// in a lazy catalog and are unknown to the MCP server until promoted, so
+// a by-name dispatch on /v1/tools/{name} or CallToolStrict would 404
+// without it. The router path promotes on its own; this covers the
+// direct-dispatch path used when no router is wired. Pass
+// gortexmcp.Server.EnsureToolPromotedForSession so promotion stays gated
+// on the session surface carried by ctx. Nil disables promotion.
+func (h *Handler) SetToolPromoter(fn func(ctx context.Context, name string) bool) {
+	h.promoteTool = fn
+}
+
+// lookupTool returns the live tool registered under name, promoting it
+// from the deferred catalog first when a promoter is wired.
+func (h *Handler) lookupTool(ctx context.Context, name string) *mcpserver.ServerTool {
+	tool := h.mcpServer.GetTool(name)
+	if tool == nil && h.promoteTool != nil && h.promoteTool(ctx, name) {
+		tool = h.mcpServer.GetTool(name)
+	}
+	return tool
 }
 
 // Router returns the currently-wired router (or nil). Exposed so
@@ -714,7 +741,7 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 		// dispatch below.
 	}
 
-	tool := h.mcpServer.GetTool(toolName)
+	tool := h.lookupTool(ctx, toolName)
 	if tool == nil {
 		available := h.availableToolNames()
 		WriteJSON(w, http.StatusNotFound, map[string]any{
@@ -870,8 +897,13 @@ func (h *Handler) CallTool(ctx context.Context, toolName string, args map[string
 // The returned string carries the text content in every case, including the
 // error cases — callers that want to render the message verbatim can do so
 // regardless of whether they treat it as an error.
+//
+// A deferred tool is promoted on demand through the SetToolPromoter hook.
+// Internal callers usually pass a ctx with no session attached, in which
+// case the promoter's surface gate evaluates the daemon's default
+// (no-session) surface — the same one an anonymous /v1/tools call gets.
 func (h *Handler) CallToolStrict(ctx context.Context, toolName string, args map[string]any) (string, error) {
-	tool := h.mcpServer.GetTool(toolName)
+	tool := h.lookupTool(ctx, toolName)
 	if tool == nil {
 		return "", fmt.Errorf("tool %q is not registered", toolName)
 	}

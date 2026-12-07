@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"maps"
+	"path"
 	"strings"
 	"sync"
 
@@ -27,12 +28,33 @@ import (
 //     widely-used export (zustand's `createStore`: 20 refused call edges,
 //     ~120 line-level false negatives).
 //
-// After language-specific scope and same-file resolution, an unrenamed import
-// of a directly named export beats file-level evidence. Without a symbol pick,
-// exactly one candidate in the caller's imported files (including transitive
-// barrel re-exports) wins. Otherwise leave the locality cascade unchanged.
-// Same-file declarations block both import tiers. Restrict these rules to
-// JS/TS: importing a package does not put its bare names in scope in Go.
+// An exact symbol binding wins even if several imported files define the
+// name. Without one, a unique callable in the import closure (directly or
+// through re-export hops) supplies the evidence; ambiguity is not a pick.
+//
+// Language gate: the pick only runs for JS/TS caller files. This is a
+// correctness requirement, not caution. In Go a bare call can never name a
+// symbol from another package (that call is selector-shaped and resolved
+// elsewhere), so letting an imported package's file outrank the caller's
+// own directory would manufacture impossible edges. In Python a plain
+// `import x` puts x's file in the closure without bringing `foo` into
+// scope, so file-granularity closure membership is not scope evidence
+// there. For the ES module system it is: every import form that binds a
+// bare name (named, default, aliased) makes the target module's file the
+// only place the name can come from. Go and Python resolution paths are
+// bit-for-bit unchanged.
+//
+// Granularity: the closure is FILE-level, not the directory-level closure
+// guardCrossPackageCallEdges uses. The guard's map is seeded with each
+// file's own directory (so same-package calls survive the guard), which
+// would make every same-dir shadow "import-reachable" and defeat point 3;
+// and dir granularity cannot separate two same-named candidates living in
+// one imported directory. The expansion machinery is shared, not
+// duplicated: raw specifiers go through the exact resolveJSTSImportTarget
+// helper resolveImport uses (relative join, tsconfig paths/baseUrl, npm
+// alias, extension + index probing), so the closure is identical whether
+// an import edge has already been resolved by this pass or not — the pick
+// is order-independent inside the parallel worker phase.
 
 func jsLexicalCallBinding(e *graph.Edge, target string) string {
 	if e == nil || e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -50,54 +72,16 @@ func jsLexicalCallBinding(e *graph.Edge, target string) string {
 // using O(1) point lookups without eager FindNodesByName seeding.
 func (r *Resolver) handleJSLexicalRequire(e *graph.Edge, funcName, callerRepo string, stats *ResolveStats) {
 	if pick, trackedNpmSpec := r.resolveJSRequireCallee(e, funcName, callerRepo); pick != nil {
-		e.To = pick.ID
-		e.Origin = graph.OriginASTResolved
-		e.Confidence = 0.9
-		if e.Meta == nil {
-			e.Meta = map[string]any{}
-		}
+		bindImportCall(e, pick, resolutionImportClosure, stats)
 		clearEdgeTerminal(e)
-		e.Meta["resolution"] = "import_closure"
 		if trackedNpmSpec != "" {
 			e.Meta[NpmImportSpecifierMeta] = trackedNpmSpec
 		} else {
 			delete(e.Meta, NpmImportSpecifierMeta)
 		}
-		stats.Resolved++
 		return
 	}
 	stats.Unresolved++
-}
-
-// handleJSLexicalBinding handles a bare JS/TS call whose name is bound in an
-// enclosing scope. A parameter always stays unresolved; a local with a
-// same-file callable/value candidate continues to the generic cascade (and
-// otherwise stays unresolved); a local initialized from an unshadowed static
-// require(spec) resolves strictly against spec (and its barrel re-exports) and
-// otherwise stays unresolved rather than falling through to file-wide imports
-// or locality heuristics.
-func (r *Resolver) handleJSLexicalBinding(e *graph.Edge, funcName string, candidates []*graph.Node, stats *ResolveStats) bool {
-	switch e.Meta[graph.JSLexicalBindingMeta] {
-	case graph.JSPendingParameter:
-		stats.Unresolved++
-		return true
-	case graph.JSLexicalLocal:
-		for _, c := range candidates {
-			if c.FilePath != e.FilePath {
-				continue
-			}
-			switch c.Kind {
-			case graph.KindFunction, graph.KindMethod, graph.KindVariable, graph.KindConstant:
-				return false
-			}
-		}
-		stats.Unresolved++
-		return true
-	case graph.JSLexicalRequire:
-		r.handleJSLexicalRequire(e, funcName, r.callerRepoPrefix(e), stats)
-		return true
-	}
-	return false
 }
 
 func (r *Resolver) resolveJSRequireCallee(e *graph.Edge, funcName, callerRepo string) (*graph.Node, string) {
@@ -251,7 +235,7 @@ func (r *Resolver) resolveJSBareDirTarget(e *graph.Edge, callerFile, importPath 
 	stop := func() bool {
 		return !collectAll && sameRepoQuality == exactMatch
 	}
-	if r.dirIndex != nil {
+	if r.ensurePendingDirIndex() {
 		for _, file := range r.dirIndex[importPath] {
 			consider(file)
 			if stop() {
@@ -284,6 +268,54 @@ func (r *Resolver) resolveJSBareDirTarget(e *graph.Edge, callerFile, importPath 
 		sameRepo = workspaceFile
 	}
 	return sameRepo.ID
+}
+
+func jsFileExportsNamed(getNode func(string) *graph.Node, filePath, exportName, localName string) bool {
+	if filePath == "" || exportName == "" || localName == "" {
+		return false
+	}
+	f := getNode(filePath)
+	if f == nil {
+		return false
+	}
+	locals, _ := f.Meta[graph.JSLocalExportsMeta].(string)
+	return graph.JSBinding(locals, exportName) == localName
+}
+
+func isJSNamedExportNode(getNode func(string) *graph.Node, filePath, exportName string, n *graph.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Meta["js_named_export"] == true {
+		return true
+	}
+	return jsFileExportsNamed(getNode, filePath, exportName, n.Name)
+}
+
+func directExportedLeaf(getNode func(string) *graph.Node, filePath, exportName string) *graph.Node {
+	if filePath == "" || exportName == "" {
+		return nil
+	}
+	if file := getNode(filePath); file != nil {
+		locals, _ := file.Meta[graph.JSLocalExportsMeta].(string)
+		if local := graph.JSBinding(locals, exportName); local != "" {
+			if n := getNode(graph.JSExportID(file, local)); n != nil &&
+				importableValueKind(n.Kind) &&
+				!graph.IsReExportNode(n) &&
+				n.Meta["js_cjs_reexport_binding"] != true {
+				return n
+			}
+		}
+	}
+	// Fallback for hand-constructed fixtures without JSLocalExportsMeta.
+	if n := getNode(filePath + "::" + exportName); n != nil &&
+		isImportableCallee(n, exportName) &&
+		!graph.IsReExportNode(n) &&
+		n.Meta["js_cjs_reexport_binding"] != true &&
+		n.Meta["js_named_export"] == true {
+		return n
+	}
+	return nil
 }
 
 // --- Shared Steps 1-5 require() + ES/CJS barrel resolution -----------------
@@ -430,12 +462,7 @@ func resolveJSRequireFromTargetFile(env jsRequireEnv, targetFile, lookupName, in
 		return nil, ""
 	}
 	// Step 1: Direct ES named export fast path (depth == 0).
-	if n := env.getNode(targetFile + "::" + lookupName); n != nil &&
-		isImportableCallee(n, lookupName) &&
-		!graph.IsReExportNode(n) &&
-		n.Meta["js_cjs_reexport_binding"] != true &&
-		n.Meta["js_named_export"] == true &&
-		env.eligible(n) {
+	if n := directExportedLeaf(env.getNode, targetFile, lookupName); n != nil && env.eligible(n) {
 		return n, initialTrackedNpmSpec
 	}
 
@@ -459,6 +486,7 @@ func resolveJSRequireFromTargetFile(env jsRequireEnv, targetFile, lookupName, in
 		if n := env.getNode(targetFile + "::" + lookupName); n != nil &&
 			isImportableCallee(n, lookupName) &&
 			!graph.IsReExportNode(n) &&
+			!jsFileOnlyDefaultExport(env.getNode, targetFile, n.Name) &&
 			env.eligible(n) {
 			return n, initialTrackedNpmSpec
 		}
@@ -469,7 +497,7 @@ func resolveJSRequireFromTargetFile(env jsRequireEnv, targetFile, lookupName, in
 	if res.depthTruncated && env.fetchCandidates != nil {
 		files, npmSpecByFile := requireClosureFiles(env, targetFile, lookupName)
 		candidates := env.fetchCandidates(lookupName)
-		if pick := pickRequireClosureCandidate(files, lookupName, candidates); pick != nil {
+		if pick := pickRequireClosureCandidate(env.getNode, files, lookupName, candidates); pick != nil {
 			spec := npmSpecByFile[pick.FilePath]
 			if spec == "" {
 				spec = initialTrackedNpmSpec
@@ -498,7 +526,7 @@ func pickDirectReExportCandidate(env jsRequireEnv, file, exportedName string, de
 	fileOut := env.outEdges(file)
 	hasFileReExports := false
 	for _, e := range fileOut {
-		if e != nil && e.Kind == graph.EdgeReExports && !isNamespaceReExport(e) {
+		if e != nil && e.Kind == graph.EdgeReExports && !isNamespaceReExport(e) && e.Meta["type_only"] != true {
 			hasFileReExports = true
 			break
 		}
@@ -551,12 +579,7 @@ func pickDirectReExportCandidate(env jsRequireEnv, file, exportedName string, de
 
 	// Direct exported leaf at depth > 0.
 	if depth > 0 {
-		if n := env.getNode(file + "::" + exportedName); n != nil &&
-			isImportableCallee(n, exportedName) &&
-			!graph.IsReExportNode(n) &&
-			n.Meta["js_cjs_reexport_binding"] != true &&
-			n.Meta["js_named_export"] == true &&
-			env.eligible(n) {
+		if n := directExportedLeaf(env.getNode, file, exportedName); n != nil && env.eligible(n) {
 			return finish(reExportResult{pick: n, tier: tierExact})
 		}
 	}
@@ -665,7 +688,7 @@ func pickDirectReExportCandidate(env jsRequireEnv, file, exportedName string, de
 
 	if hasFwd {
 		for _, e := range env.outEdges(fwd.ID) {
-			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) {
+			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) || e.Meta["type_only"] == true {
 				continue
 			}
 			orig := reExportOriginal(e)
@@ -681,7 +704,14 @@ func pickDirectReExportCandidate(env jsRequireEnv, file, exportedName string, de
 	}
 
 	for _, e := range fileOut {
-		if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) {
+		if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) || e.Meta["type_only"] == true {
+			continue
+		}
+		if raw, _ := e.Meta[graph.ImportBindingsMeta].(string); raw != "" {
+			if orig := graph.JSBinding(raw, exportedName); orig != "" {
+				target, hopNpmSpec := env.resolveReExport(e)
+				handlePhase1Target(target, hopNpmSpec, orig)
+			}
 			continue
 		}
 		if bindings := reExportBindings(e); len(bindings) > 0 {
@@ -729,14 +759,16 @@ func pickDirectReExportCandidate(env jsRequireEnv, file, exportedName string, de
 	anyCycle := phase1Cycle
 	anyTruncated := phase1Truncated
 	for _, e := range fileOut {
-		if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) {
+		if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) || e.Meta["type_only"] == true {
 			continue
 		}
 		isWildcard := false
-		if bindings := reExportBindings(e); len(bindings) > 0 {
-			isWildcard = isReExportWildcardFlag(e)
+		if raw, _ := e.Meta[graph.ImportBindingsMeta].(string); raw != "" {
+			isWildcard = e.Meta[graph.StarReExportMeta] == true || isReExportWildcardFlag(e)
+		} else if bindings := reExportBindings(e); len(bindings) > 0 {
+			isWildcard = e.Meta[graph.StarReExportMeta] == true || isReExportWildcardFlag(e)
 		} else {
-			isWildcard = reExportOriginal(e) == "" && reExportAlias(e) == ""
+			isWildcard = e.Meta[graph.StarReExportMeta] == true || (reExportOriginal(e) == "" && reExportAlias(e) == "")
 		}
 		if !isWildcard {
 			continue
@@ -798,13 +830,12 @@ func pickDirectReExportCandidate(env jsRequireEnv, file, exportedName string, de
 	if n := env.getNode(file + "::" + exportedName); n != nil &&
 		isImportableCallee(n, exportedName) &&
 		!graph.IsReExportNode(n) &&
-		n.Meta["js_named_export"] != true &&
 		env.eligible(n) {
 		if n.Meta["js_cjs_reexport_binding"] == true {
 			if !anyCycle && !anyTruncated {
 				mergeBucket(&bindingB, n, "", false)
 			}
-		} else {
+		} else if !isJSNamedExportNode(env.getNode, file, exportedName, n) && !jsFileOnlyDefaultExport(env.getNode, file, n.Name) {
 			mergeBucket(&fallbackB, n, "", false)
 		}
 	}
@@ -858,12 +889,16 @@ func requireClosureFiles(env jsRequireEnv, targetFile, lookupName string) (map[s
 		pending = pending[:len(pending)-1]
 		parentSpec := npmSpecByFile[f]
 		for _, e := range env.outEdges(f) {
-			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) {
+			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) || e.Meta["type_only"] == true {
 				continue
 			}
-			if bindings := reExportBindings(e); len(bindings) > 0 {
+			if raw, _ := e.Meta[graph.ImportBindingsMeta].(string); raw != "" {
+				if graph.JSBinding(raw, lookupName) == "" && e.Meta[graph.StarReExportMeta] != true && !isReExportWildcardFlag(e) {
+					continue
+				}
+			} else if bindings := reExportBindings(e); len(bindings) > 0 {
 				_, hasNamed := bindings[lookupName].(string)
-				if !hasNamed && !isReExportWildcardFlag(e) {
+				if !hasNamed && e.Meta[graph.StarReExportMeta] != true && !isReExportWildcardFlag(e) {
 					continue
 				}
 			} else if orig := reExportOriginal(e); orig != "" {
@@ -900,22 +935,37 @@ func requireClosureFiles(env jsRequireEnv, targetFile, lookupName string) (map[s
 	return files, npmSpecByFile
 }
 
+func jsFileOnlyDefaultExport(getNode func(string) *graph.Node, filePath, localName string) bool {
+	if filePath == "" || localName == "" {
+		return false
+	}
+	f := getNode(filePath)
+	if f == nil {
+		return false
+	}
+	def, _ := f.Meta[graph.DefaultExportMeta].(string)
+	return def == localName
+}
+
 // pickRequireClosureCandidate prefers a unique directly named export across
 // the required barrel closure, falling back to any unique importable symbol
 // (preferring canonical symbols over 2-step CJS re-export bindings) only when
 // the closure has no directly named export (e.g. pure CJS modules).
-func pickRequireClosureCandidate(files map[string]struct{}, funcName string, candidates []*graph.Node) *graph.Node {
+// An ES module's default-only export (`export default function f()`) is never
+// a named property on `require()` and is excluded from the CJS fallback.
+func pickRequireClosureCandidate(getNode func(string) *graph.Node, files map[string]struct{}, funcName string, candidates []*graph.Node) *graph.Node {
 	if len(files) == 0 {
 		return nil
 	}
 	var exported *graph.Node
 	for _, c := range candidates {
-		if c.Meta["js_named_export"] != true ||
-			graph.IsReExportNode(c) || c.Meta["js_cjs_reexport_binding"] == true ||
-			!isImportableCallee(c, funcName) {
+		if graph.IsReExportNode(c) || c.Meta["js_cjs_reexport_binding"] == true || !isImportableCallee(c, funcName) {
 			continue
 		}
 		if _, ok := files[c.FilePath]; !ok {
+			continue
+		}
+		if !isJSNamedExportNode(getNode, c.FilePath, funcName, c) {
 			continue
 		}
 		if exported != nil && exported.ID != c.ID {
@@ -926,7 +976,42 @@ func pickRequireClosureCandidate(files map[string]struct{}, funcName string, can
 	if exported != nil {
 		return exported
 	}
-	return pickUniqueFileCandidate(files, funcName, candidates)
+	var canonical, binding *graph.Node
+	canonicalAmbig, bindingAmbig := false, false
+	for _, c := range candidates {
+		if graph.IsReExportNode(c) || !isImportableCallee(c, funcName) {
+			continue
+		}
+		if _, ok := files[c.FilePath]; !ok {
+			continue
+		}
+		if jsFileOnlyDefaultExport(getNode, c.FilePath, c.Name) {
+			continue
+		}
+		if c.Meta["js_cjs_reexport_binding"] == true {
+			if binding != nil && binding.ID != c.ID {
+				bindingAmbig = true
+			} else {
+				binding = c
+			}
+			continue
+		}
+		if canonical != nil && canonical.ID != c.ID {
+			canonicalAmbig = true
+		} else {
+			canonical = c
+		}
+	}
+	if canonicalAmbig {
+		return nil
+	}
+	if canonical != nil {
+		return canonical
+	}
+	if bindingAmbig {
+		return nil
+	}
+	return binding
 }
 
 type jsRequireTarget struct {
@@ -1297,7 +1382,7 @@ func (cr *CrossRepoResolver) importClosureFilesMemo(target string, memo *npmImpo
 		f := pendingBarrels[len(pendingBarrels)-1]
 		pendingBarrels = pendingBarrels[:len(pendingBarrels)-1]
 		for _, e := range cr.cachedOutEdges(f) {
-			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) {
+			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) || e.Meta["type_only"] == true {
 				continue
 			}
 			to, _ := cr.importedTargetOfMemo(e, memo, getNode)
@@ -1353,51 +1438,410 @@ func pickUniqueFileCandidate(files map[string]struct{}, funcName string, candida
 	return binding
 }
 
-func (r *Resolver) pickImportEvidenceCallee(callerFile, funcName string, candidates []*graph.Node) (*graph.Node, string) {
+// pickImportEvidenceCallee is the file-closure fallback, not an explicit binding.
+func (r *Resolver) pickImportEvidenceCallee(callerFile, funcName string, candidates []*graph.Node) *graph.Node {
 	if callerFile == "" || len(candidates) == 0 || !isJSTSPath(callerFile) {
-		return nil, ""
+		return nil
 	}
-	// A candidate defined in the caller's own file is (or may be) module-
-	// local — the import pick must stand down and let the locality/scope
-	// cascade bind it. Any kind blocks: a local class, const, or nested
-	// helper of the same name all shadow an import at some scope, and
-	// falling through only preserves today's behaviour. Two exceptions: the
-	// caller's own import-statement node, whose display name is the imported
-	// module's basename (`import { useX } from './useX'`), is the import
-	// evidence itself; and a parameter or local of some other function says
-	// nothing about this call, whose own scope handleJSLexicalBinding checked.
+	if hasLocalValue(callerFile, candidates) {
+		return nil
+	}
+	imports := r.importEvidenceFor(callerFile)
+	imports.closureOnce.Do(func() { imports.files = r.importClosureFiles(callerFile, imports.direct) })
+	return pickUniqueFileCandidate(imports.files, funcName, candidates)
+}
+
+// jsCallHasScopeEvidence reports scope facts an edit can change while the call
+// keeps its shape, so neither a skip nor a carried binding can stand in for them.
+func jsCallHasScopeEvidence(e *graph.Edge) bool {
+	return e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil
+}
+
+// hasSameFileValue includes nested declarations, unlike hasLocalValue: a shadow
+// stamped on this call can be owned by a helper inside the enclosing function.
+func hasSameFileValue(file string, candidates []*graph.Node) bool {
 	for _, c := range candidates {
-		if c.FilePath != callerFile {
+		if c.FilePath != file {
 			continue
 		}
 		switch c.Kind {
-		case graph.KindImport, graph.KindParam, graph.KindLocal:
-		default:
-			return nil, ""
+		case graph.KindFunction, graph.KindMethod, graph.KindVariable, graph.KindConstant:
+			return true
 		}
 	}
-	imports := r.importEvidenceFor(callerFile)
-	var symbolPick *graph.Node
-	for _, c := range candidates {
-		if !imports.direct[c.ID] || c.Meta["js_named_export"] != true ||
-			graph.IsReExportNode(c) || c.Meta["js_cjs_reexport_binding"] == true ||
-			!isImportableCallee(c, funcName) {
+	return false
+}
+
+var (
+	resolutionImportBinding  any = "import_binding"
+	resolutionImportClosure  any = "import_closure"
+	resolutionNuxtAutoImport any = "nuxt_auto_import"
+)
+
+// The module edge retains local:export pairs even for statements too large
+// to emit a symbol edge per specifier. Bare entries have identical names.
+func (r *Resolver) tryResolveExplicitImport(e *graph.Edge, name string, stats *ResolveStats) bool {
+	imports := r.callerEvidence(e.FilePath)
+	imports.bindingsOnce.Do(func() {
+		for _, imp := range r.callerOutEdges(e.FilePath) {
+			if imp == nil || imp.Kind != graph.EdgeImports {
+				continue
+			}
+			raw, _ := imp.Meta[graph.ImportBindingsMeta].(string)
+			if raw == "" {
+				continue
+			}
+			var src *jsImportSource
+			for local, exported := range graph.JSBindingPairs(raw) {
+				if _, taken := imports.bindings[local]; taken || exported == "" {
+					continue
+				}
+				if imports.bindings == nil {
+					imports.bindings = make(map[string]*jsImportBinding)
+				}
+				if src == nil {
+					src = &jsImportSource{edge: imp}
+				}
+				imports.bindings[local] = &jsImportBinding{
+					source:   src,
+					exported: exported,
+					localAny: local,
+				}
+			}
+		}
+	})
+	binding, ok := imports.bindings[name]
+	if !ok {
+		return false
+	}
+	src := binding.source
+	src.once.Do(func() {
+		stem := r.expandJSBindingStem(src.edge)
+		if stem == "" {
+			src.bare = true
+			return
+		}
+		src.moduleStemAny = any(graph.JSModuleStem(stem))
+		if target := probeJSTSFile(r.requireGetNode, stem); target != nil {
+			src.file = target.ID
+			src.fileNode = target
+		}
+	})
+	if src.bare {
+		stem, file, fileNode, _ := r.jsBindingSourceWithNode(src.edge)
+		r.resolveExactCallWithNode(e, binding.localAny, stem, file, fileNode, binding.exported, graph.JSPendingImport, resolutionImportBinding, stats)
+		return true
+	}
+	binding.resolveOnce.Do(func() {
+		if src.file == "" {
+			binding.cached = true
+			return
+		}
+		if target, cacheable := r.exportedCalleeWalk(e.FilePath, src.file, src.fileNode, binding.exported); cacheable {
+			binding.target = target
+			binding.cached = true
+		}
+	})
+	target := binding.target
+	if !binding.cached {
+		target, _ = r.exportedCalleeWalk(e.FilePath, src.file, src.fileNode, binding.exported)
+	}
+	applyExactCallResult(e, binding.localAny, src.moduleStemAny, target, graph.JSPendingImport, resolutionImportBinding, stats)
+	return true
+}
+
+// expandJSBindingStem expands a relative, tsconfig-alias, or npm-alias import
+// source without probing the graph or consulting e.To.
+func (r *Resolver) expandJSBindingStem(e *graph.Edge) string {
+	spec, _ := e.Meta[graph.JSImportSourceMeta].(string)
+	spec, _ = splitImportSpecSymbol(spec)
+	stem := expandJSTSSpecifier(r.pathAlias, e.FilePath, spec)
+	if stem == "" {
+		if rewritten, ok := rewriteNpmAliasImport(r.npmAlias, e.FilePath, spec); ok {
+			stem = expandJSTSSpecifier(r.pathAlias, e.FilePath, rewritten)
+		}
+	}
+	return stem
+}
+
+// jsBindingStem returns the module stem for e without probing the graph when
+// direct source expansion succeeds.
+func (r *Resolver) jsBindingStem(e *graph.Edge) string {
+	if stem := r.expandJSBindingStem(e); stem != "" {
+		return stem
+	}
+	return r.importedFileOf(e)
+}
+
+// Expand the source spelling even if the old import row was parked on an
+// external stub, or resolved before a higher priority module existed.
+// bare reports that direct source expansion was empty and resolution fell back
+// to importedFileOf(e).
+func (r *Resolver) jsBindingSourceWithNode(e *graph.Edge) (stem, file string, fileNode *graph.Node, bare bool) {
+	if stem = r.expandJSBindingStem(e); stem != "" {
+		if target := probeJSTSFile(r.requireGetNode, stem); target != nil {
+			return stem, target.ID, target, false
+		}
+		return stem, "", nil, false
+	}
+	file = r.importedFileOf(e)
+	return file, file, nil, true
+}
+
+func (r *Resolver) resolveExactCallWithNode(e *graph.Edge, localAny any, stem, file string, fileNode *graph.Node, exported, kind string, evidence any, stats *ResolveStats) {
+	var moduleStemAny any
+	if stem != "" {
+		moduleStemAny = graph.JSModuleStem(stem)
+	}
+	target, _ := r.exportedCalleeWalk(e.FilePath, file, fileNode, exported)
+	applyExactCallResult(e, localAny, moduleStemAny, target, kind, evidence, stats)
+}
+
+func applyExactCallResult(e *graph.Edge, localAny, moduleStemAny any, target *graph.Node, kind string, evidence any, stats *ResolveStats) {
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	e.Meta[graph.JSBindingNameMeta] = localAny
+	if moduleStemAny != nil {
+		e.Meta[graph.JSBindingModuleMeta] = moduleStemAny
+	} else {
+		delete(e.Meta, graph.JSBindingModuleMeta)
+	}
+	if target != nil {
+		bindImportCall(e, target, evidence, stats)
+	} else {
+		parkJSBinding(e, kind, stats)
+	}
+}
+
+func parkJSBinding(e *graph.Edge, binding string, stats *ResolveStats) {
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	e.Meta[graph.JSPendingBindingMeta] = binding
+	stats.Unresolved++
+}
+
+func bindImportCall(e *graph.Edge, target *graph.Node, evidence any, stats *ResolveStats) {
+	e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.9
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	e.Meta["resolution"] = evidence
+	stats.Resolved++
+}
+
+// jsConsumerMode is what a consumer's extension proves about a CommonJS default
+// import. A .js or .ts file depends on package "type", compiler module settings
+// or a bundler, none of which identify the runtime semantics on their own.
+type jsConsumerMode uint8
+
+const (
+	jsConsumerUnproven jsConsumerMode = iota
+	jsConsumerNative                  // default import is module.exports
+	jsConsumerCompiled                // interop helper reads an __esModule .default
+)
+
+func jsConsumerModeOf(file string) jsConsumerMode {
+	switch path.Ext(file) {
+	case ".mjs", ".mts":
+		return jsConsumerNative
+	case ".cjs", ".cts":
+		return jsConsumerCompiled
+	}
+	return jsConsumerUnproven
+}
+
+func jsConsumerModeFor(file, targetName string) jsConsumerMode {
+	if targetName != graph.JSDefaultBinding {
+		return jsConsumerUnproven
+	}
+	return jsConsumerModeOf(file)
+}
+
+// A named export (including a local alias or an imported value) wins over
+// stars. Stars never forward default and two distinct implementations conflict.
+// cacheable is false whenever any traversed barrel/forwarding hop fell back to
+// a bare specifier whose edge.To can still change mid-pass.
+func (r *Resolver) exportedCalleeWalk(caller, file string, fileNode *graph.Node, name string) (pick *graph.Node, cacheable bool) {
+	if file == "" || name == graph.JSNamespaceBinding {
+		return nil, true
+	}
+	type binding struct {
+		file, name string
+		mode       jsConsumerMode
+	}
+	pending := []binding{{file, name, jsConsumerModeFor(caller, name)}}
+	var seen map[binding]bool
+	var cjsFallback *graph.Node
+	cjsFallbackAmbiguous := false
+	cacheable = true
+	firstNode := fileNode
+	for len(pending) > 0 {
+		b := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if b.file == "" || b.name == graph.JSNamespaceBinding || seen[b] {
 			continue
 		}
-		if symbolPick != nil && symbolPick.ID != c.ID {
-			return nil, ""
+		var f *graph.Node
+		if firstNode != nil {
+			f = firstNode
+			firstNode = nil
+		} else {
+			f = r.requireGetNode(b.file)
 		}
-		symbolPick = c
+		if f == nil {
+			continue
+		}
+		locals, _ := f.Meta[graph.JSLocalExportsMeta].(string)
+		local := graph.JSBinding(locals, b.name)
+		if b.name == graph.JSDefaultBinding {
+			// Compiled interop reads an __esModule object's .default; native ESM
+			// takes module.exports. Without a proven consumer mode, both modes
+			// must justify the same callable; an absent callable in either mode
+			// is disagreement.
+			native := local
+			if native == "" {
+				native, _ = f.Meta[graph.DefaultExportMeta].(string)
+			}
+			interop := graph.JSBinding(locals, graph.JSInteropDefaultBinding)
+			esModule := interop != "" || graph.JSBinding(locals, graph.JSInteropMarkerBinding) != ""
+			switch b.mode {
+			case jsConsumerNative:
+				local = native
+			case jsConsumerCompiled:
+				if esModule {
+					local = interop
+				} else {
+					local = native
+				}
+			default:
+				if esModule {
+					if native == "" || native != interop {
+						return nil, cacheable
+					}
+				}
+				local = native
+			}
+		}
+		localIsCJSBinding := false
+		if local != "" {
+			if n := r.requireGetNode(graph.JSExportID(f, local)); n != nil && !graph.IsReExportNode(n) && importableValueKind(n.Kind) {
+				if n.Meta["js_cjs_reexport_binding"] == true {
+					localIsCJSBinding = true
+					if cjsFallback != nil && cjsFallback.ID != n.ID {
+						cjsFallbackAmbiguous = true
+					} else {
+						cjsFallback = n
+					}
+				} else {
+					if pick != nil && pick.ID != n.ID {
+						return nil, cacheable
+					}
+					pick = n
+					continue
+				}
+			}
+		}
+		if seen == nil {
+			seen = map[binding]bool{}
+		}
+		seen[b] = true
+		if local == "" {
+			if n := r.requireGetNode(graph.JSExportID(f, b.name)); graph.IsReExportNode(n) {
+				orig, _ := n.Meta["reexport_original"].(string)
+				if orig == "" {
+					orig = b.name
+				}
+				for _, edge := range r.callerOutEdges(n.ID) {
+					if edge != nil && edge.Kind == graph.EdgeReExports && !isNamespaceReExport(edge) && edge.Meta["type_only"] != true {
+						_, hopFile, _, bare := r.jsBindingSourceWithNode(edge)
+						if bare {
+							cacheable = false
+						}
+						pending = append(pending, binding{hopFile, orig, jsConsumerModeFor(b.file, orig)})
+					}
+				}
+				continue
+			}
+		}
+		edges := r.callerOutEdges(b.file)
+		explicit := false
+		for _, edge := range edges {
+			if edge == nil {
+				continue
+			}
+			bindings, _ := edge.Meta[graph.ImportBindingsMeta].(string)
+			var forwarded string
+			switch {
+			case local != "" && !localIsCJSBinding && edge.Kind == graph.EdgeImports:
+				forwarded = graph.JSBinding(bindings, local)
+			case (local == "" || localIsCJSBinding) && edge.Kind == graph.EdgeReExports:
+				if isNamespaceReExport(edge) || edge.Meta["type_only"] == true {
+					continue
+				}
+				forwarded = graph.JSBinding(bindings, b.name)
+				if forwarded == "" {
+					if reBindings := reExportBindings(edge); len(reBindings) > 0 {
+						forwarded, _ = reBindings[b.name].(string)
+					} else if orig := reExportOriginal(edge); orig != "" {
+						pub := reExportAlias(edge)
+						if pub == "" {
+							pub = orig
+						}
+						if pub == b.name {
+							forwarded = orig
+						}
+					}
+				}
+			default:
+				continue
+			}
+			if forwarded != "" {
+				explicit = true
+				_, hopFile, _, bare := r.jsBindingSourceWithNode(edge)
+				if bare {
+					cacheable = false
+				}
+				pending = append(pending, binding{hopFile, forwarded, jsConsumerModeFor(b.file, forwarded)})
+			}
+		}
+		if (local != "" && !localIsCJSBinding) || explicit || b.name == graph.JSDefaultBinding {
+			continue
+		}
+		for _, edge := range edges {
+			if edge != nil && edge.Kind == graph.EdgeReExports &&
+				!isNamespaceReExport(edge) && edge.Meta["type_only"] != true &&
+				(edge.Meta[graph.StarReExportMeta] == true || isReExportWildcardFlag(edge)) {
+				_, hopFile, _, bare := r.jsBindingSourceWithNode(edge)
+				if bare {
+					cacheable = false
+				}
+				pending = append(pending, binding{hopFile, b.name, jsConsumerUnproven})
+			}
+		}
 	}
-	if symbolPick != nil {
-		return symbolPick, "import_binding"
+	if pick == nil && !cjsFallbackAmbiguous && cjsFallback != nil {
+		return cjsFallback, cacheable
 	}
-	imports.closureOnce.Do(func() { imports.files = r.importClosureFiles(callerFile, imports.direct) })
-	pick := pickUniqueFileCandidate(imports.files, funcName, candidates)
-	if pick == nil {
-		return nil, ""
+	return pick, cacheable
+}
+
+func importBindingAlias(e *graph.Edge) string {
+	if alias, _ := e.Meta["import_alias"].(string); alias != "" {
+		return alias
 	}
-	return pick, "import_closure"
+	return e.Alias
+}
+
+// Methods and type-only declarations do not introduce a module-local callable.
+func hasLocalValue(file string, candidates []*graph.Node) bool {
+	for _, c := range candidates {
+		if c.FilePath == file && isImportableCallee(c, c.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // isImportableCallee reports whether a candidate is a symbol an ES import
@@ -1412,21 +1856,51 @@ func (r *Resolver) pickImportEvidenceCallee(callerFile, funcName string, candida
 // exact value-callee shape whose repo-wide ambiguity refuses call edges
 // today (see pickTopLevelValueCallee).
 func isImportableCallee(c *graph.Node, funcName string) bool {
-	switch c.Kind {
+	return c.FilePath != "" && c.ID == c.FilePath+"::"+funcName && importableValueKind(c.Kind)
+}
+
+// IsImportableValueKind reports the declaration kinds an exact import call
+// binds to, for packages that must agree with the resolver.
+func IsImportableValueKind(kind graph.NodeKind) bool {
+	return importableValueKind(kind)
+}
+
+func importableValueKind(kind graph.NodeKind) bool {
+	switch kind {
 	case graph.KindFunction, graph.KindVariable, graph.KindConstant:
-		return c.FilePath != "" && c.ID == c.FilePath+"::"+funcName
+		return true
 	}
 	return false
 }
 
-// direct maps expanded target IDs to whether any import of that target was
-// unrenamed. Module IDs also seed the file tier but cannot match a callee ID.
-// Walk barrels only if a call actually needs the weaker file-level evidence.
+// direct holds the expanded targets of the caller's imports. Exact bindings
+// are resolved through module exports; these targets only seed the file tier.
+// Walk barrels only if a call actually needs the file-level evidence.
 type callerImportEvidence struct {
-	directOnce  sync.Once
-	direct      map[string]bool
-	closureOnce sync.Once
-	files       map[string]struct{}
+	directOnce   sync.Once
+	direct       map[string]struct{}
+	closureOnce  sync.Once
+	files        map[string]struct{}
+	bindingsOnce sync.Once
+	bindings     map[string]*jsImportBinding // first import statement wins
+}
+
+type jsImportSource struct {
+	once          sync.Once
+	edge          *graph.Edge
+	bare          bool // true when expandJSBindingStem was "" (depends on edge.To / JSImportSourceMeta)
+	moduleStemAny any  // pre-boxed graph.JSModuleStem(stem) when !bare
+	file          string
+	fileNode      *graph.Node // avoids 2nd GetNode in exportedCalleeWalk on cold first hit
+}
+
+type jsImportBinding struct {
+	source      *jsImportSource
+	exported    string
+	localAny    any // pre-boxed local name
+	resolveOnce sync.Once
+	target      *graph.Node
+	cached      bool
 }
 
 func (r *Resolver) clearImportEvidence() {
@@ -1469,7 +1943,7 @@ func (r *Resolver) requireGetNode(id string) *graph.Node {
 	return loaded
 }
 
-func (r *Resolver) importEvidenceFor(callerFile string) *callerImportEvidence {
+func (r *Resolver) callerEvidence(callerFile string) *callerImportEvidence {
 	r.importFilesMu.RLock()
 	imports := r.importsByCaller[callerFile]
 	r.importFilesMu.RUnlock()
@@ -1484,6 +1958,11 @@ func (r *Resolver) importEvidenceFor(callerFile string) *callerImportEvidence {
 		}
 		r.importFilesMu.Unlock()
 	}
+	return imports
+}
+
+func (r *Resolver) importEvidenceFor(callerFile string) *callerImportEvidence {
+	imports := r.callerEvidence(callerFile)
 	imports.directOnce.Do(func() {
 		for _, e := range r.callerOutEdges(callerFile) {
 			if e.Kind != graph.EdgeImports {
@@ -1494,17 +1973,15 @@ func (r *Resolver) importEvidenceFor(callerFile string) *callerImportEvidence {
 				continue
 			}
 			if imports.direct == nil {
-				imports.direct = make(map[string]bool)
+				imports.direct = make(map[string]struct{})
 			}
-			// SQLite retains import_alias even when Alias is not projected.
-			alias, _ := e.Meta["import_alias"].(string)
-			imports.direct[target] = imports.direct[target] || (e.Alias == "" && alias == "")
+			imports.direct[target] = struct{}{}
 		}
 	})
 	return imports
 }
 
-func (r *Resolver) importClosureFiles(excludeFile string, direct map[string]bool) map[string]struct{} {
+func (r *Resolver) importClosureFiles(excludeFile string, direct map[string]struct{}) map[string]struct{} {
 	if len(direct) == 0 {
 		return nil
 	}
@@ -1532,7 +2009,7 @@ func (r *Resolver) importClosureFiles(excludeFile string, direct map[string]bool
 		f := pendingBarrels[len(pendingBarrels)-1]
 		pendingBarrels = pendingBarrels[:len(pendingBarrels)-1]
 		for _, e := range r.callerOutEdges(f) {
-			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) {
+			if e == nil || e.Kind != graph.EdgeReExports || isNamespaceReExport(e) || e.Meta["type_only"] == true {
 				continue
 			}
 			addTarget(r.nodeFilePath(r.importedTargetOf(e)))
@@ -1540,6 +2017,13 @@ func (r *Resolver) importClosureFiles(excludeFile string, direct map[string]bool
 	}
 
 	return files
+}
+
+// importedFileOf maps an EdgeImports / EdgeReExports edge to the file path
+// of the module it names, or "" when the edge targets nothing indexable
+// (third-party package, stdlib stub, dep contract, unexpandable specifier).
+func (r *Resolver) importedFileOf(e *graph.Edge) string {
+	return r.nodeFilePath(r.importedTargetOf(e))
 }
 
 func (r *Resolver) resolveJSTSSpecTarget(e *graph.Edge, payload string) string {

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"go/ast"
-	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -32,7 +31,7 @@ func TestProjectionNoCallerArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := &types.Info{Uses: make(map[*ast.Ident]types.Object)}
-	typed, err := (&types.Config{Importer: importer.Default()}).Check("fixture", fset, []*ast.File{file}, info)
+	typed, err := (&types.Config{Importer: stdImporter()}).Check("fixture", fset, []*ast.File{file}, info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +70,7 @@ func TestProjectionVisibleCallerArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := &types.Info{Uses: make(map[*ast.Ident]types.Object)}
-	typed, err := (&types.Config{Importer: importer.Default()}).Check("fixture", fset, []*ast.File{file}, info)
+	typed, err := (&types.Config{Importer: stdImporter()}).Check("fixture", fset, []*ast.File{file}, info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +122,7 @@ func newMixedProjectionInput(t *testing.T) mixedProjectionInput {
 		t.Fatal(err)
 	}
 	callerInfo := &types.Info{Uses: make(map[*ast.Ident]types.Object)}
-	callerTypes, err := (&types.Config{Importer: importer.Default()}).Check("caller", fset, []*ast.File{callerFile}, callerInfo)
+	callerTypes, err := (&types.Config{Importer: stdImporter()}).Check("caller", fset, []*ast.File{callerFile}, callerInfo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +131,7 @@ func newMixedProjectionInput(t *testing.T) mixedProjectionInput {
 		t.Fatal(err)
 	}
 	nocallerInfo := &types.Info{Uses: make(map[*ast.Ident]types.Object)}
-	nocallerTypes, err := (&types.Config{Importer: importer.Default()}).Check("nocaller", fset, []*ast.File{nocallerFile}, nocallerInfo)
+	nocallerTypes, err := (&types.Config{Importer: stdImporter()}).Check("nocaller", fset, []*ast.File{nocallerFile}, nocallerInfo)
 	if err != nil {
 		t.Fatal(err)
 	}
