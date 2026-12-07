@@ -98,6 +98,7 @@ fn checks_wrapper() {
 func TestRustStandardArcRefusesStdTraitMethodNames(t *testing.T) {
 	const file = "demo/src/lib.rs"
 	g, _, _ := extractRustFixture(t, map[string]string{file: `use std::sync::Arc;
+use std::error::Error;
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Signal;
 impl std::fmt::Display for Signal {
@@ -116,19 +117,22 @@ impl Signal {
 #[test]
 #[allow(deprecated)]
 fn checks_wrapper() {
-    use std::error::Error;
     let signal = Arc::new(Signal::new());
     assert!(signal.source().is_none());
     assert_eq!(signal.description(), "description() is deprecated; use Display");
     assert!(signal.cause().is_none());
-    assert_eq!(*signal.clone().max(signal.clone()), Signal);
-    assert_eq!(*signal.clone().min(signal.clone()), Signal);
-    assert_eq!(*signal.clone().clamp(signal.clone(), signal.clone()), Signal);
+    let max = Arc::new(Signal::new());
+    assert_eq!(*max.max(signal.clone()), Signal);
+    let min = Arc::new(Signal::new());
+    assert_eq!(*min.min(signal.clone()), Signal);
+    let clamp = Arc::new(Signal::new());
+    assert_eq!(*clamp.clamp(signal.clone(), signal.clone()), Signal);
 }`})
 	New(g).ResolveAll()
 	ResolveRustScopeCalls(g)
 	fn := requireRustNode(t, g, "checks_wrapper", file, graph.KindFunction)
 	for _, name := range []string{"source", "description", "cause", "max", "min", "clamp"} {
+		require.Contains(t, callTargetsFromRust(g, fn.ID), "unresolved::rust_assert_arc/Signal/"+name)
 		require.NotContains(t, callTargetsFromRust(g, fn.ID), file+"::Signal."+name)
 	}
 }
