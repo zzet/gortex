@@ -2629,9 +2629,60 @@ func encodeSiblingDiffContext(result map[string]any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func extractReviewChecks(result map[string]any) *review.ReviewChecks {
+	switch v := result["checks"].(type) {
+	case *review.ReviewChecks:
+		return v
+	case review.ReviewChecks:
+		cp := v
+		return &cp
+	default:
+		return nil
+	}
+}
+
+func reviewChecksMetaKV(checks *review.ReviewChecks) []string {
+	if checks == nil {
+		return nil
+	}
+	var kv []string
+	if checks.Rulepack.Status != "" {
+		kv = append(kv, "rulepack", string(checks.Rulepack.Status))
+	}
+	if checks.Impact.Status != "" {
+		kv = append(kv, "impact", string(checks.Impact.Status))
+	}
+	return kv
+}
+
+func reviewChecksNeedSection(checks *review.ReviewChecks) bool {
+	if checks == nil {
+		return false
+	}
+	isIncomplete := func(s review.CheckState) bool {
+		return s == review.CheckPartial || s == review.CheckSkipped
+	}
+	return isIncomplete(checks.Rulepack.Status) || isIncomplete(checks.Impact.Status)
+}
+
+func writeReviewChecksSection(buf *bytes.Buffer, toolName string, checks *review.ReviewChecks) error {
+	if !reviewChecksNeedSection(checks) {
+		return nil
+	}
+	chkEnc := newGCX(buf, toolName, []string{"check", "status", "files_checked", "files_skipped", "reason"})
+	if err := chkEnc.WriteRow("rulepack", string(checks.Rulepack.Status), checks.Rulepack.FilesChecked, checks.Rulepack.FilesSkipped, checks.Rulepack.Reason); err != nil {
+		return err
+	}
+	if err := chkEnc.WriteRow("impact", string(checks.Impact.Status), checks.Impact.FilesChecked, checks.Impact.FilesSkipped, checks.Impact.Reason); err != nil {
+		return err
+	}
+	return chkEnc.Close()
+}
+
 // encodeReview renders the review tool's verdict envelope + line-anchored
-// inline comments + per-file risk into GCX1: a one-row summary section, a
-// comments row-section, and a file-risk row-section.
+// inline comments + per-file risk into GCX1: a one-row summary section, an
+// optional checks section when incomplete, a comments row-section, and a
+// file-risk row-section.
 func encodeReview(result map[string]any, budget int) ([]byte, error) {
 	var buf bytes.Buffer
 
@@ -2639,11 +2690,15 @@ func encodeReview(result map[string]any, budget int) ([]byte, error) {
 	summary, _ := result["summary"].(string)
 	total, _ := result["total"].(int)
 	depth, _ := result["depth"].(string)
-	sumEnc := newGCX(&buf, "review.summary", []string{"verdict", "total", "depth", "summary"})
+	checks := extractReviewChecks(result)
+	sumEnc := newGCX(&buf, "review.summary", []string{"verdict", "total", "depth", "summary"}, reviewChecksMetaKV(checks)...)
 	if err := sumEnc.WriteRow(verdict, total, depth, summary); err != nil {
 		return nil, err
 	}
 	if err := sumEnc.Close(); err != nil {
+		return nil, err
+	}
+	if err := writeReviewChecksSection(&buf, "review.checks", checks); err != nil {
 		return nil, err
 	}
 
@@ -2893,13 +2948,18 @@ func encodeReviewPack(result map[string]any, budget int) ([]byte, error) {
 	if ci, ok := result["contracts"].(*contractImpact); ok && ci != nil {
 		breaking = ci.Breaking
 	}
+	checks := extractReviewChecks(result)
 	sumEnc := newGCX(&buf, "review_pack.summary",
 		[]string{"verdict", "findings", "depth", "guard_violations", "contract_breaking", "verification_command", "summary"},
+		reviewChecksMetaKV(checks)...,
 	)
 	if err := sumEnc.WriteRow(verdict, total, depth, len(guards), breaking, verCmd, summary); err != nil {
 		return nil, err
 	}
 	if err := sumEnc.Close(); err != nil {
+		return nil, err
+	}
+	if err := writeReviewChecksSection(&buf, "review_pack.checks", checks); err != nil {
 		return nil, err
 	}
 

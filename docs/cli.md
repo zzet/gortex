@@ -17,7 +17,7 @@ gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
 gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone)
-gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration
+gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
 gortex workspace <sub>       list [--json] / set / set-all — manage workspace + project slugs across tracked repos

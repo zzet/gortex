@@ -137,7 +137,14 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		if caller == nil || caller.Language != "rust" {
 			continue
 		}
-		targetID := idx.resolve(e, caller)
+		var targetID string
+		if expr, ok := rustStaticReceiverChain(e); ok {
+			targetID = idx.resolveStaticReceiverChain(g, e, caller, expr)
+		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
+			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
+		} else {
+			targetID = idx.resolve(e, caller)
+		}
 		if targetID == "" || targetID == e.To {
 			continue
 		}
@@ -252,7 +259,8 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 	if ex, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(ex, "self.") {
 		return true
 	}
-	return false
+	_, ok := rustStaticReceiverChain(e)
+	return ok
 }
 
 // rustScopeIndex holds the per-repo method/function lookup tables this
@@ -405,10 +413,149 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	return idx, extendsResolved
 }
 
-// resolve returns the target node ID an unresolved Rust call edge should
-// bind to, or "" when the call can't be resolved unambiguously. It also
-// records the provenance (origin / confidence / reason) of a successful
-// binding on the index for the caller to stamp.
+func rustStaticReceiverChain(e *graph.Edge) (string, bool) {
+	expr, _ := e.Meta["rust_recv_expr"].(string)
+	return expr, strings.Contains(expr, "::")
+}
+
+// resolveStaticReceiverChain follows only declared Self-returning methods on
+// the same impl owner. A name match alone cannot prove a receiver, or a test
+// calling Settings could appear to cover an unrelated RawRequest method.
+func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.Edge, caller *graph.Node, expr string) string {
+	parts := strings.Split(expr, ".")
+	factory := parts[0]
+	i := strings.LastIndex(factory, "::")
+	if i < 0 || i+2 == len(factory) {
+		return ""
+	}
+	resolvePath := func(name string) *graph.Node {
+		owner := factory[:i]
+		if strings.Contains(owner, "::") {
+			return idx.qualifiedFactoryMethod(caller, owner, name)
+		}
+		id := idx.resolve(&graph.Edge{
+			From: e.From, To: "unresolved::" + name,
+			Meta: map[string]any{"rust_path": factory[:i+2] + name},
+		}, caller)
+		if id == "" {
+			return nil
+		}
+		return g.GetNode(id)
+	}
+	name := factory[i+2:]
+	steps := append(parts[1:], selectorCallName(e.To))
+	method := resolvePath(name)
+	if method == nil && name == "default" && steps[0] != "" {
+		// A built-in Default derive has no method body in the graph. The
+		// first selector still needs a concrete owner with that derive.
+		method = resolvePath(steps[0])
+		if method == nil || !rustMethodOwnerDerivesDefault(g, method) {
+			return ""
+		}
+		steps = steps[1:]
+	}
+	for _, next := range steps {
+		if method == nil || method.Kind != graph.KindMethod || method.Meta["rust_returns_self"] != true || next == "" {
+			return ""
+		}
+		owner := nodeReceiverType(method)
+		key := rustOwnerKey{repo: caller.RepoPrefix, owner: owner}
+		var chosen *graph.Node
+		for _, candidate := range idx.methodsByOwner[key] {
+			if candidate.Name != next || candidate.FilePath != method.FilePath || nodeReceiverType(candidate) != owner {
+				continue
+			}
+			if chosen != nil && chosen.ID != candidate.ID {
+				return ""
+			}
+			chosen = candidate
+		}
+		method = chosen
+	}
+	if method == nil {
+		return ""
+	}
+	idx.set(graph.OriginASTResolved, 0.88, "self_returning_factory_chain")
+	return method.ID
+}
+
+// The self-returning fallback needs the complete owner path, not a match
+// on its final type name. Only anchored in-crate paths can be proven here.
+func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath, method string) *graph.Node {
+	file := caller.FilePath
+	if !strings.HasPrefix(file, "src/") && !strings.Contains(file, "/src/") || rustBinTargetFile(file) {
+		return nil // a separate binary or integration-test crate
+	}
+	crate, scope := rustFactoryModule(caller)
+	prefix, remainder, ok := strings.Cut(ownerPath, "::")
+	if !ok || (prefix != "crate" && prefix != "self") {
+		return nil
+	}
+	segments := strings.Split(remainder, "::")
+	owner := segments[len(segments)-1]
+	module := strings.Join(segments[:len(segments)-1], "::")
+	if prefix == "self" && scope != "" {
+		module = strings.TrimSuffix(scope+"::"+module, "::")
+	}
+	var match *graph.Node
+	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
+		if n.Name != method {
+			continue
+		}
+		if rustBinTargetFile(n.FilePath) {
+			continue
+		}
+		targetCrate, targetModule := rustFactoryModule(n)
+		if targetCrate != crate || targetModule != module {
+			continue
+		}
+		if match != nil && match.ID != n.ID {
+			return nil
+		}
+		match = n
+	}
+	return match
+}
+
+// Files under src/bin/ belong to binary crates, not to the library crate
+// that the crate:: path of a src/ file names.
+func rustBinTargetFile(file string) bool {
+	return strings.HasPrefix(file, "src/bin/") || strings.Contains(file, "/src/bin/")
+}
+
+func rustFactoryModule(n *graph.Node) (crate, module string) {
+	crate, module = rustTraitCrateAndModule(n.FilePath)
+	if inline, _ := n.Meta["scope_mod"].(string); inline != "" {
+		module = strings.TrimPrefix(module+"::"+inline, "::")
+	}
+	return crate, module
+}
+
+func rustMethodOwnerDerivesDefault(g graph.Reader, method *graph.Node) bool {
+	if method.Kind != graph.KindMethod {
+		return false
+	}
+	for _, member := range g.GetOutEdges(method.ID) {
+		if member.Kind != graph.EdgeMemberOf {
+			continue
+		}
+		for _, impl := range g.GetOutEdges(member.To) {
+			if impl.Kind != graph.EdgeImplements || impl.Meta["via"] != "derive" {
+				continue
+			}
+			if graph.UnresolvedName(impl.To) == "Default" {
+				return true
+			}
+			if trait := g.GetNode(impl.To); trait != nil && trait.Language == "rust" && trait.Name == "Default" &&
+				(trait.Kind == graph.KindInterface || trait.Meta["kind"] == "annotation") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolve records provenance for a successful, unambiguous Rust call binding.
 func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 	repo := caller.RepoPrefix
 
@@ -837,8 +984,8 @@ func (idx *rustScopeIndex) callerShadows(callerID, name string) bool {
 }
 
 // selectorCallName extracts the method name from a selector-call
-// placeholder target of the form `unresolved::*.<name>` (or the
-// per-repo `<repo>::unresolved::*.<name>` form).
+// placeholder, either `*.<name>` or `rust_self_field/self.<field>.<name>`.
+// graph.UnresolvedName also handles repo-prefixed placeholders.
 func selectorCallName(to string) string {
 	name := graph.UnresolvedName(to)
 	if name == "" {

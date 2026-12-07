@@ -49,3 +49,30 @@ fn read_response(reader: &mut impl Read) {
 		})
 	}
 }
+
+func TestRustNamedReadLimitKeepsBufferedProvenance(t *testing.T) {
+	result, err := NewRustExtractor().Extract("lib.rs", []byte(`use std::io::{BufRead, BufReader, Read};
+const LIMIT: u64 = 10 * 1024;
+struct Socket;
+impl Read for Socket {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Ok(0) }
+}
+impl BufRead for Socket {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> { Ok(b"x\n") }
+    fn consume(&mut self, _: usize) {}
+}
+fn read_until(reader: &mut impl BufRead) {
+    let _ = reader.take(LIMIT).read_until(b'\n', &mut Vec::new());
+}
+fn bare() {
+    let mut socket = Socket {};
+    read_until(&mut socket);
+}
+fn wrapped() {
+    let mut socket = Socket {};
+    let mut buffered = BufReader::new(&mut socket);
+    read_until(&mut buffered);
+}`))
+	require.NoError(t, err)
+	requireRustStdCallers(t, result.Edges, "lib.rs::Socket.read", "lib.rs::wrapped")
+}

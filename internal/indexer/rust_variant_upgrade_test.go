@@ -72,7 +72,7 @@ func TestRustVariantAndCargoWarmUpgrade(t *testing.T) {
 	require.True(t, ok)
 	var versions map[string]int
 	require.NoError(t, json.Unmarshal([]byte(state.ExtractorVersions), &versions))
-	versions["rust"], versions["toml"] = 2, 2
+	versions["rust"], versions["toml"] = 3, 2
 	encoded, err := json.Marshal(versions)
 	require.NoError(t, err)
 	state.ExtractorVersions = string(encoded)

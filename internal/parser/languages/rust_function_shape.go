@@ -47,6 +47,13 @@ func emitRustAsyncSpawns(ownerID string, body *sitter.Node, src []byte, filePath
 			return
 		}
 		seen[key] = true
+		meta := map[string]any{"mode": mode}
+		if mode == "async" && strings.Contains(target, "::") {
+			// An await is a summary, not independent dispatch evidence.
+			// Keep the full path and suppress generic basename resolution.
+			// The ordinary calls edge carries Rust scope resolution.
+			meta["rust_path"] = target
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
 			To:       "unresolved::" + target,
@@ -54,9 +61,7 @@ func emitRustAsyncSpawns(ownerID string, body *sitter.Node, src []byte, filePath
 			FilePath: filePath,
 			Line:     line,
 			Origin:   graph.OriginASTInferred,
-			Meta: map[string]any{
-				"mode": mode,
-			},
+			Meta:     meta,
 		})
 	}
 	walkRustNodes(body, func(n *sitter.Node) bool {
@@ -121,16 +126,11 @@ func rustCallTargetName(call *sitter.Node, src []byte) string {
 		return ""
 	}
 	switch fn.Type() {
-	case "identifier":
-		return fn.Content(src)
+	case "identifier", "scoped_identifier":
+		return strings.TrimSpace(fn.Content(src))
 	case "field_expression":
 		if f := fn.ChildByFieldName("field"); f != nil {
 			return f.Content(src)
-		}
-	case "scoped_identifier":
-		// crate::foo::Bar() — pick last segment.
-		if name := fn.ChildByFieldName("name"); name != nil {
-			return name.Content(src)
 		}
 	}
 	return ""

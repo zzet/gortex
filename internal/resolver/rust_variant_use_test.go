@@ -90,3 +90,68 @@ fn external_alias() {
 		}
 	}
 }
+
+func TestRustVariantReferencesKeepChildImportScope(t *testing.T) {
+	const child = "demo/src/a.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"demo/src/lib.rs": `pub mod a;
+pub mod inner;
+pub mod foreign;`,
+		child: `pub mod inner;
+use self::{inner::Payload};
+use crate::inner::Payload as RootPayload;
+use foreign::Payload as External;
+fn relative() { let _ = Payload::Present { x: 1 }; }
+fn crate_relative() { let _ = RootPayload::Present { x: 1 }; }
+fn ambiguous() { let _ = External::Present { x: 1 }; }`,
+		"demo/src/a/inner.rs": `pub enum Payload { Present { x: u8 } }`,
+		"demo/src/inner.rs":   `pub enum Payload { Present { x: u8 } }`,
+		"demo/src/foreign.rs": `pub enum Payload { Present { x: u8 } }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for _, tc := range []struct{ name, target, wrong string }{
+		{"relative", "demo/src/a/inner.rs::Payload.Present", "demo/src/inner.rs::Payload.Present"},
+		{"crate_relative", "demo/src/inner.rs::Payload.Present", "demo/src/a/inner.rs::Payload.Present"},
+		{"ambiguous", "unresolved::rust_variant::External::Present", "demo/src/foreign.rs::Payload.Present"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := requireRustNode(t, g, tc.name, child, graph.KindFunction)
+			for _, suffix := range []string{"", ".x"} {
+				requireEdge(t, g, fn.ID, tc.target+suffix, graph.EdgeReferences, "a relative import must not be interpreted as a crate-root path")
+				for _, e := range g.GetOutEdges(fn.ID) {
+					require.NotEqual(t, tc.wrong+suffix, e.To)
+				}
+			}
+		})
+	}
+}
+
+func TestRustVariantReferencesDoNotBindAbsoluteMacroPath(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `pub mod foreign;
+fn absolute() {
+    assert_ne!(None, Some(::foreign::Payload::Present { x: 1 }));
+    assert_ne!(None, ::foreign::Payload::Present { x: 1 });
+    let _ = ::foreign::Payload::Present { x: 1 };
+}
+fn local() {
+    assert_ne!(None, Some(crate::foreign::Payload::Present { x: 1 }));
+    assert_ne!(None, Some(&foreign::Payload::Present { x: 1 }));
+}`,
+		"demo/src/foreign.rs": `pub enum Payload { Present { x: u8 } }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	fn := requireRustNode(t, g, "absolute", lib, graph.KindFunction)
+	for _, e := range g.GetOutEdges(fn.ID) {
+		if e.Kind == graph.EdgeReferences {
+			require.NotContains(t, e.To, "rust_variant::", "an absolute external path must not be captured as a local enum path")
+			require.NotContains(t, e.To, "Payload.Present", "a same-named local variant must not receive credit")
+		}
+	}
+	local := requireRustNode(t, g, "local", lib, graph.KindFunction)
+	requireEdge(t, g, local.ID, "demo/src/foreign.rs::Payload.Present", graph.EdgeReferences, "a qualified local macro use is still recognised")
+	requireEdge(t, g, local.ID, "demo/src/foreign.rs::Payload.Present.x", graph.EdgeReferences, "a qualified local macro payload is still recognised")
+}

@@ -690,6 +690,9 @@ type Resolver struct {
 	// tsserver). See lsp_helper.go for the contract. Set via
 	// SetLSPHelper before ResolveAll runs.
 	lspHelper LSPHelper
+	// passLSPHelper is active while a resolve pass owns mu. Interactive
+	// resolves start with their own helper when a bulk pass yields mu.
+	passLSPHelper LSPHelper
 	// lspResolvePassBudget bounds when NEW helper attempts may start in the
 	// deferred LSP batch of a whole-graph ResolveAll — it is not a phase
 	// wall bound. Per-page spool/hydration/liveness overhead is bounded by
@@ -2081,6 +2084,9 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// can never disable inline LSP on a later single-file ResolveFile.
 	r.bulkMode = true
 	defer func() { r.bulkMode = false }()
+	passLSPHelper := r.newPassLSPHelper()
+	r.passLSPHelper = passLSPHelper
+	defer func() { r.passLSPHelper = nil }()
 	if r.lspHelper != nil && r.lspDeferredSpool == nil {
 		var err error
 		r.lspDeferredSpool, err = newDeferredLSPSpool()
@@ -2457,6 +2463,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			// drain its own pending files instead of falsely certifying.
 			if r.validateLiveness && (hi < len(pending) || !streamDone) {
 				r.bulkMode = false
+				r.passLSPHelper = nil
 				bridge.releaseForYield()
 				yielded = true
 				yieldHook := r.chunkYieldHook
@@ -2489,6 +2496,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 				if _, err := passIndexes.refreshAfterInterleave(ctx, pending, forceRefresh); err != nil {
 					return resolveError(err)
 				}
+				r.passLSPHelper = passLSPHelper
 				r.bulkMode = true
 			}
 		}
@@ -3853,6 +3861,7 @@ func (r *Resolver) lookupDepModule(callerRepo, importPath string) string {
 // ResolveIncomingForFile pair — build them once instead of once per
 // pass.
 func (r *Resolver) buildPassIndexes() (clear func()) {
+	r.passLSPHelper = r.newPassLSPHelper()
 	r.buildDirIndexes()
 	r.buildDepModuleIndex()
 	r.buildProvidesForIndex()
@@ -3861,6 +3870,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 }
 
 func (r *Resolver) clearPassIndexes() {
+	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
 	r.scratchGeneration++
@@ -3881,6 +3891,7 @@ func (r *Resolver) clearPassIndexes() {
 // when a directory consumer or unresolved import actually needs them; the DI
 // provides index is gated on wildcard member targets.
 func (r *Resolver) buildPassIndexesForPending(pending []*graph.Edge) (clear func()) {
+	r.passLSPHelper = r.newPassLSPHelper()
 	indexes := newPendingFrontierPassIndexes(r)
 	indexes.prepare(pending)
 	return indexes.close
@@ -5546,6 +5557,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// pass, which needs the whole graph plus InferImplements — the
 		// per-edge resolver can't see that. Leave the edge untouched.
 		return oldTo, false
+	case strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix):
+		// The macro token scan saw a method, but not a receiver type.
+		// Do not award test credit on the strength of the name alone.
+		stats.Unresolved++
+		return oldTo, false
 	case strings.HasPrefix(target, "pyrel::"):
 		// Python relative-import placeholder
 		// (`unresolved::pyrel::<projectRootedStem>`). The graph-wide
@@ -5606,9 +5622,22 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 				e.Kind = graph.EdgeReferences
 			}
 		}
+	case strings.HasPrefix(target, "rust_self_field/"):
+		// The Rust scope pass can follow the declared fields. Generic
+		// selector fallback would instead borrow the caller's impl owner.
+		stats.Unresolved++
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
 		r.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
+	case e.Kind == graph.EdgeCalls && jsStaticReceiverTarget(target) && r.jsStaticReceiverRewriteOK(e):
+		// Bare constructor receivers are encoded in To (`Buffer.from`)
+		// so same-line sites keep distinct edge identities; resolve the
+		// terminal method with that receiver evidence still on Meta.
+		// Restricted to JS/TS (and Vue/Svelte/Astro inline scripts whose
+		// FilePath keeps the host extension): Julia module-qualified
+		// calls can share the same dotted spelling, and stripping the
+		// qualifier would bind a same-named local decoy.
+		r.resolveMethodCall(e, target[strings.LastIndex(target, ".")+1:], stats)
 	case e.Kind == graph.EdgeProvides || e.Kind == graph.EdgeConsumes:
 		// DI-token reference — the target is a named value (injection
 		// token), usually an `export const`, that the resolver's
@@ -5909,6 +5938,17 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 			}
 		}
 		stats.Resolved++
+		return
+	}
+	if target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string); target != "" {
+		// A Markdown path names a file, never a package, so the name cascade below must not bind it.
+		if to := markdownLinkTarget(r.cachedGetNode, callerFile, callerRepo, target); to != "" {
+			e.To = to
+			stats.Resolved++
+			return
+		}
+		e.To = "external::" + target
+		stats.External++
 		return
 	}
 
@@ -6222,6 +6262,17 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
+	if e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true {
+		// Rust associated items need a receiver or a qualified path.
+		// A parsed bare name never proves a same-named impl method.
+		var functions []*graph.Node
+		for _, n := range candidates {
+			if n.Kind == graph.KindFunction && n.Language == "rust" && nodeReceiverType(n) == "" {
+				functions = append(functions, n)
+			}
+		}
+		candidates = functions
+	}
 	if isJSTSCall {
 		switch jsLexical {
 		case graph.JSLexicalLocal:
@@ -6245,6 +6296,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		// Guessing "first function named X anywhere in the graph" is the
 		// exact name-collision bug this gate removes.
 		stats.Unresolved++
+		return
+	}
+
+	if pick := r.rustParentGlobFunction(e, candidates); pick != nil {
+		e.To = pick.ID
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+		e.Meta["resolution"] = "rust_parent_glob"
+		stats.Resolved++
 		return
 	}
 
@@ -6701,6 +6761,12 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if _, ok := rustStaticReceiverChain(e); ok {
+		// Rust scope resolution walks the typed chain. A name match here
+		// would preempt that pass and could credit the wrong method to a test.
+		stats.Unresolved++
+		return
+	}
 	if phpEdgeMetaString(e, "php_property_path") != "" && phpTypedReceiverCaller(r.cachedGetNode(e.From)) {
 		target, known := r.phpPropertyCallTarget(e, methodName)
 		if target != nil {
@@ -7107,8 +7173,11 @@ func (r *Resolver) receiverIsInterface(edge *graph.Edge, receiverType string) bo
 // applyBuiltinIfKnown routes an unresolvable method call to the
 // built-in stub (`builtin::<lang>::<category>::<method>`) when the
 // caller's language and the method name are both in our lookup tables.
-// Returns true when the edge was rewritten; caller should skip its
-// Unresolved increment in that case.
+// Constructor-bound JS/TS statics (`.static` categories) consult
+// named-import / unshadowed-global evidence so Buffer.from is not
+// labelled as Array.from, and shadowed or ambiguous receivers stay
+// unresolved. Returns true when the edge was rewritten; caller should
+// skip its Unresolved increment in that case.
 func (r *Resolver) applyBuiltinIfKnown(e *graph.Edge, methodName string, stats *ResolveStats) bool {
 	lang := langFromFilePath(e.FilePath)
 	if lang == "" {
@@ -7117,6 +7186,12 @@ func (r *Resolver) applyBuiltinIfKnown(e *graph.Edge, methodName string, stats *
 	category, ok := classifyBuiltin(methodName, lang)
 	if !ok {
 		return false
+	}
+	if lang == "js" || lang == "ts" {
+		category, ok = refineStaticBuiltin(category, methodName, edgeStaticReceiverEvidence(e))
+		if !ok {
+			return false
+		}
 	}
 	e.To = graph.StubID(r.stubRepoPrefix(e), graph.StubKindBuiltin, lang, category, methodName)
 	stats.External++
@@ -7447,11 +7522,16 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 		}
 	}
 	projectStart := time.Now()
+	var uncacheable map[string]struct{}
 	if len(projectFiles) > 0 {
 		var projected map[string][]string
 		complete := false
-		if projector, ok := r.graph.(graph.ImportAdjacencyProjector); ok {
-			projected, complete = projector.ProjectImportAdjacency(projectFiles)
+		switch store := r.graph.(type) {
+		case *graph.Graph:
+			projected, uncacheable = store.ImportTargetsBySourceFile(projectFiles)
+			complete = true
+		case graph.ImportAdjacencyProjector:
+			projected, complete = store.ProjectImportAdjacency(projectFiles)
 		}
 		if !complete {
 			// complete=false is a canonicality signal, not a cacheable
@@ -7463,7 +7543,9 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 			// ones absent from the result map — known-empty is knowledge
 			// too, else importless files re-project forever.
 			for _, filePath := range projectFiles {
-				adjacency[filePath] = projected[filePath]
+				if _, mismatched := uncacheable[filePath]; !mismatched {
+					adjacency[filePath] = projected[filePath]
+				}
 			}
 		}
 		for filePath, targets := range projected {
@@ -7490,7 +7572,8 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 
 	matchStart := time.Now()
 	for _, filePath := range missingFiles {
-		stable := true
+		_, mismatched := uncacheable[filePath]
+		stable := !mismatched
 		for _, targetID := range importsByFile[filePath] {
 			var importedDir string
 			switch {
@@ -7527,10 +7610,8 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 	return true, stats
 }
 
-// legacyImportTargetsByFile preserves the ordinary Store path for in-memory
-// stores and for SQLite projections that report malformed provenance. Reads
-// remain batched, but this intentionally retains the old materialisation cost
-// only on that compatibility path.
+// legacyImportTargetsByFile preserves ordinary Store semantics for readers
+// without a projection and projections that cannot prove a complete answer.
 func (r *Resolver) legacyImportTargetsByFile(filePaths []string) map[string][]string {
 	nodesByFile := r.graph.GetFileNodesByPaths(filePaths)
 	idsByFile := make(map[string][]string, len(filePaths))
