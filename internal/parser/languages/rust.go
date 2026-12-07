@@ -580,7 +580,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
-	emitRustVariantUses(root, funcRanges, fileID, filePath, src, result)
+	emitRustVariantUses(root, fileID, filePath, src, result)
 	emitRustStdCalls(root, funcRanges, filePath, src, result)
 
 	captureValueRefCandidates(result, root, filePath, src)

@@ -117,3 +117,45 @@ func requireRustStdCallers(t *testing.T, edges []*graph.Edge, method string, wan
 	}
 	require.ElementsMatch(t, want, callers)
 }
+
+func TestRustBufferedReadDelegationNeedsBufReader(t *testing.T) {
+	result, err := NewRustExtractor().Extract("lib.rs", []byte(`use std::io::{BufRead, BufReader, Read};
+struct Socket;
+impl Read for Socket {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Ok(0) }
+}
+impl BufRead for Socket {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> { Ok(b"x\n") }
+    fn consume(&mut self, _: usize) {}
+}
+fn consume_line(reader: &mut impl BufRead) {
+    let _ = reader.read_line(&mut String::new());
+}
+fn consume_until(reader: &mut impl BufRead) {
+    let _ = reader.take(10).read_until(b'\n', &mut Vec::new());
+}
+fn forward_line(reader: &mut impl BufRead) { consume_line(reader); }
+fn no_read_through_bare_bufread() {
+    let mut socket = Socket {};
+    consume_line(&mut socket);
+    consume_until(&mut socket);
+    forward_line(&mut socket);
+}
+fn read_through_buffered_wrapper() {
+    let mut socket = Socket {};
+    let mut wrapped = BufReader::new(&mut socket);
+    forward_line(&mut wrapped);
+}
+fn read_through_buffered_take() {
+    let mut socket = Socket {};
+    let mut wrapped = BufReader::new(&mut socket).take(10);
+    consume_until(&mut wrapped);
+}
+fn direct_read(reader: &mut impl BufRead) { let _ = reader.read(&mut [0u8]); }
+fn read_on_bufread_uses_read() {
+    let mut socket = Socket {};
+    direct_read(&mut socket);
+}`))
+	require.NoError(t, err)
+	requireRustStdCallers(t, result.Edges, "lib.rs::Socket.read", "lib.rs::read_through_buffered_wrapper", "lib.rs::read_through_buffered_take", "lib.rs::read_on_bufread_uses_read")
+}

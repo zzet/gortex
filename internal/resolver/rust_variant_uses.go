@@ -108,9 +108,16 @@ func rustVariantOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.
 			if qualified {
 				raw += "::" + tail
 			}
-			// Relative use paths are crate paths in normal Rust modules.
-			module = ""
+			// Only explicit local qualifiers prove an import in a child module.
+			// A bare head can instead name an external crate. Keep the child
+			// module for self::; crate:: is normalised below.
+			if module != "" && !strings.HasPrefix(raw, "self::") && !strings.HasPrefix(raw, "crate::") {
+				return nil
+			}
 		}
+	}
+	if strings.HasPrefix(raw, rustAbsoluteImport+"::") {
+		return nil
 	}
 	if integration {
 		manifest := g.GetNode(path.Join(crate, "Cargo.toml"))

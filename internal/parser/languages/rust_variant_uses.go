@@ -11,8 +11,21 @@ import (
 
 // emitRustVariantUses preserves the enum, variant and optional payload field
 // together. A field name alone is not enough to distinguish enum payloads.
-func emitRustVariantUses(root *sitter.Node, ranges []funcRange, fileID, filePath string, src []byte, result *parser.ExtractionResult) {
+func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte, result *parser.ExtractionResult) {
 	seen := map[string]bool{}
+	scopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
+	owners := make(map[rustVariantFunction]string)
+	for _, n := range result.Nodes {
+		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
+			continue
+		}
+		key := rustVariantFunction{name: n.Name, start: n.StartLine, end: n.EndLine}
+		if _, collision := owners[key]; collision {
+			owners[key] = fileID
+		} else {
+			owners[key] = n.ID
+		}
+	}
 	imports := rustStdModule{src: src, imports: map[string]string{}, decls: map[string]string{}}
 	walkRustNodes(root, func(n *sitter.Node) bool {
 		switch n.Type() {
@@ -30,16 +43,16 @@ func emitRustVariantUses(root *sitter.Node, ranges []funcRange, fileID, filePath
 			return
 		}
 		head, _, _ := strings.Cut(typePath, "::")
+		if head == "Self" || head == "super" {
+			return // these owners are not modelled by the resolver
+		}
 		// The resolver's import index is file-wide. A local use can shadow
 		// a name here, but it does not apply to a sibling function.
-		if rustVariantScopeMayShadow(n, head, src) {
+		if scopes.mayShadow(n, head) {
 			return
 		}
 		line := int(n.StartPoint().Row) + 1
-		owner := findEnclosingFunc(ranges, line)
-		if owner == "" {
-			owner = fileID
-		}
+		owner := rustVariantFunctionOwner(n, src, owners, fileID)
 		target := "unresolved::rust_variant::" + path
 		if field != "" {
 			target += "." + field
@@ -102,28 +115,68 @@ func emitRustVariantUses(root *sitter.Node, ranges []funcRange, fileID, filePath
 	})
 }
 
-func rustVariantScopeMayShadow(n *sitter.Node, head string, src []byte) bool {
-	for p := n.Parent(); p != nil && p.Type() != "source_file"; p = p.Parent() {
-		if p.Type() != "block" && p.Type() != "declaration_list" {
+type rustVariantFunction struct {
+	name       string
+	start, end int
+}
+
+// Identify the source by syntax ancestry instead of re-scanning every
+// function range for each variant and field in a large test module.
+func rustVariantFunctionOwner(n *sitter.Node, src []byte, owners map[rustVariantFunction]string, fileID string) string {
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		if p.Type() != "function_item" {
 			continue
 		}
-		bindings := rustStdModule{src: src, imports: map[string]string{}}
-		for item := range p.NamedChildren() {
-			if item.Type() == "use_declaration" {
-				bindings.addUse(item.ChildByFieldName("argument"), "")
+		if name := p.ChildByFieldName("name"); name != nil {
+			key := rustVariantFunction{name: name.Content(src), start: int(p.StartPoint().Row) + 1, end: int(p.EndPoint().Row) + 1}
+			if id := owners[key]; id != "" {
+				return id
 			}
-			if name := item.ChildByFieldName("name"); name != nil && name.Content(src) == head {
+		}
+		break
+	}
+	return fileID
+}
+
+type rustVariantByteRange struct{ start, end uint32 }
+
+type rustVariantScopes struct {
+	src    []byte
+	blocks map[rustVariantByteRange]map[string]bool
+}
+
+func (s rustVariantScopes) mayShadow(n *sitter.Node, head string) bool {
+	for p := n.Parent(); p != nil && p.Type() != "source_file"; p = p.Parent() {
+		if p.Type() == "block" || p.Type() == "declaration_list" {
+			names := s.blockNames(p)
+			if names[head] || names[""] { // empty name is the glob flag
 				return true
 			}
 		}
-		if _, named := bindings.imports[head]; named {
-			return true
-		}
-		if _, glob := bindings.imports[""]; glob {
-			return true
-		}
 	}
 	return false
+}
+
+func (s rustVariantScopes) blockNames(block *sitter.Node) map[string]bool {
+	key := rustVariantByteRange{start: block.StartByte(), end: block.EndByte()}
+	if names, ok := s.blocks[key]; ok {
+		return names
+	}
+	names := make(map[string]bool)
+	uses := rustStdModule{src: s.src, imports: map[string]string{}}
+	for item := range block.NamedChildren() {
+		if item.Type() == "use_declaration" {
+			uses.addUse(item.ChildByFieldName("argument"), "")
+		}
+		if name := item.ChildByFieldName("name"); name != nil {
+			names[name.Content(s.src)] = true
+		}
+	}
+	for name := range uses.imports {
+		names[name] = true
+	}
+	s.blocks[key] = names
+	return names
 }
 
 func splitRustLastPath(value string) (string, string, bool) {
@@ -147,7 +200,7 @@ func scanRustVariantTokens(tree *sitter.Node, src []byte, emit func(string, stri
 			continue
 		}
 		if first := child.Child(0); first != nil && first.Type() == "{" && before != nil && before.Type() == "identifier" {
-			if path := rustMacroCallPath(tree, i-1, src); path != "" {
+			if path, absolute := rustMacroQualifiedPath(tree, i-1, src); path != "" && !absolute {
 				emit(path, "", before)
 				for j := 1; j+1 < int(child.ChildCount())-1; j++ {
 					field, after, prev := child.Child(j), child.Child(j+1), child.Child(j-1)

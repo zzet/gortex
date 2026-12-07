@@ -287,7 +287,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@3"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@3"; got != want {
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@4"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
@@ -300,6 +300,9 @@ func TestStaleLangsDetection(t *testing.T) {
 			if got, want := merkleSaltFor(path), policySalt+"|cpp@4"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
+		}
+		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@3"; got != want {
+			t.Errorf("TOML extractor salt = %q, want %q", got, want)
 		}
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or

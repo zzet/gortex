@@ -14,11 +14,35 @@ const (
 	rustBufRead
 )
 
+type rustReadOperation uint8
+
+const (
+	rustReadOperationRead rustReadOperation = 1 << iota
+	rustReadOperationFill
+)
+
 type rustReadValue struct {
-	kind    rustReaderKind
-	param   int    // original borrowed parameter (or -1 for a concrete local)
-	typ     string // concrete std::io::Read implementor
-	adapter bool   // receiver is a proven standard-library wrapper
+	kind      rustReaderKind
+	param     int    // original borrowed parameter (or -1 for a concrete local)
+	typ       string // concrete std::io::Read implementor
+	adapter   bool   // receiver is a proven standard-library wrapper
+	bufReader bool   // fill_buf ultimately calls Read::read via BufReader
+}
+
+// A bare BufRead (including Take<BufRead>) forwards fill_buf/consume, not
+// Read::read. Keep that requirement in the helper summary until a caller
+// proves a standard BufReader, which does fill its buffer through read.
+func (v rustReadValue) forwarded(op rustReadOperation) rustReadOperation {
+	if v.kind == 0 {
+		return 0
+	}
+	if v.kind != rustBufRead {
+		return op &^ rustReadOperationFill
+	}
+	if v.bufReader && op&rustReadOperationFill != 0 {
+		return op&^rustReadOperationFill | rustReadOperationRead
+	}
+	return op
 }
 
 type rustReadFunction struct {
@@ -70,22 +94,22 @@ func (m rustStdModule) emitReadDelegation(emit func(*sitter.Node, string, string
 		})
 		functions[name] = info
 	}
-	reads := map[string]map[int]bool{}
+	reads := map[string]map[int]rustReadOperation{}
 	for pass := 0; pass < 16; pass++ {
 		changed := false
 		for name, fn := range functions {
 			if len(fn.params) == 0 {
 				continue
 			}
-			m.walkReadCalls(fn, reads, func(_ *sitter.Node, value rustReadValue) {
+			m.walkReadCalls(fn, reads, func(_ *sitter.Node, value rustReadValue, op rustReadOperation) {
 				if value.param < 0 {
 					return
 				}
 				if reads[name] == nil {
-					reads[name] = map[int]bool{}
+					reads[name] = map[int]rustReadOperation{}
 				}
-				if !reads[name][value.param] {
-					reads[name][value.param], changed = true, true
+				if have := reads[name][value.param]; have|op != have {
+					reads[name][value.param], changed = have|op, true
 				}
 			})
 		}
@@ -94,8 +118,8 @@ func (m rustStdModule) emitReadDelegation(emit func(*sitter.Node, string, string
 		}
 	}
 	for _, fn := range functions {
-		m.walkReadCalls(fn, reads, func(n *sitter.Node, value rustReadValue) {
-			if id := m.impls["Read::"+value.typ]; value.param < 0 && id != "" {
+		m.walkReadCalls(fn, reads, func(n *sitter.Node, value rustReadValue, op rustReadOperation) {
+			if id := m.impls["Read::"+value.typ]; op&rustReadOperationRead != 0 && value.param < 0 && id != "" {
 				emit(n, id, "std_io_read_delegation")
 			}
 		})
@@ -158,7 +182,7 @@ func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue,
 			if !shadow[""] && !shadow[root] && m.canonical(path) == "std::io::BufReader::new" && args != nil && args.NamedChildCount() == 1 {
 				value := m.readerValue(args.NamedChild(0), env, shadow)
 				if value.kind != 0 {
-					value.kind, value.adapter = rustBufRead, true
+					value.kind, value.adapter, value.bufReader = rustBufRead, true, true
 					return value
 				}
 			}
@@ -205,7 +229,7 @@ func rustPositiveTakeLimit(n *sitter.Node, src []byte) bool {
 	return err == nil && value > 0
 }
 
-func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[int]bool, effect func(*sitter.Node, rustReadValue)) {
+func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[int]rustReadOperation, effect func(*sitter.Node, rustReadValue, rustReadOperation)) {
 	env := map[string]rustReadValue{}
 	for name, value := range fn.params {
 		if !fn.unstable[name] {
@@ -224,17 +248,27 @@ func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[
 				}
 				if site.Type() == "field_expression" {
 					value := m.readerValue(site.ChildByFieldName("value"), env, fn.shadow)
-					method := m.text(site.ChildByFieldName("field"))
-					if value.kind != 0 && (value.typ == "" || value.adapter) && (method == "read" || (value.kind == rustBufRead && (method == "read_until" || method == "read_line"))) {
-						effect(n, value)
+					if value.typ != "" && !value.adapter {
+						return true
+					}
+					var op rustReadOperation
+					switch m.text(site.ChildByFieldName("field")) {
+					case "read":
+						op = rustReadOperationRead
+					case "read_until", "read_line":
+						op = rustReadOperationFill
+					}
+					if op := value.forwarded(op); op != 0 {
+						effect(n, value, op)
 					}
 				} else if m.localCall(n, fn.shadow) != nil {
 					args := n.ChildByFieldName("arguments")
 					if args != nil {
 						for i := 0; i < int(args.NamedChildCount()); i++ {
-							if reads[m.text(site)][i] {
-								if value := m.readerValue(args.NamedChild(i), env, fn.shadow); value.kind != 0 {
-									effect(n, value)
+							if op := reads[m.text(site)][i]; op != 0 {
+								value := m.readerValue(args.NamedChild(i), env, fn.shadow)
+								if op := value.forwarded(op); op != 0 {
+									effect(n, value, op)
 								}
 							}
 						}
