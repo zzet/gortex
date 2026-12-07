@@ -34,10 +34,11 @@ func resolveRustAssertedFields(g graph.Store, cands *frameworkPassCandidates) in
 			// Use the original use spelling for this proof, not a generic
 			// import edge's rewritten destination.
 			aliases = newRustTypeAliasIndexWithPath(g, func(edge *graph.Edge) string {
-				if raw, _ := edge.Meta["rust_source_use_path"].(string); raw != "" {
-					return normalizeRustUsePath(raw)
+				if edge.Meta["rust_use_non_root"] == true {
+					return ""
 				}
-				return rustUsePathFromEdge(edge)
+				raw, _ := edge.Meta["rust_source_use_path"].(string)
+				return raw
 			})
 		}
 		// Recheck previously bound references too: an intermediate field or

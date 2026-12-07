@@ -11,6 +11,9 @@ import (
 // re-export paths. It never falls back to a repository-wide basename.
 func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, raw string) *graph.Node {
 	crate, module := rustTraitCrateAndModule(caller.FilePath)
+	if rustNamedTypeInBinary(crate, caller.FilePath) {
+		return nil
+	}
 	testRoot, integration := rustNamedTypeIntegrationRoot(caller.FilePath)
 	if integration {
 		crate, module = testRoot, ""
@@ -53,9 +56,7 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 		raw = strings.TrimPrefix(raw, "crate::")
 		module = ""
 	}
-	if strings.HasPrefix(raw, "self::") {
-		raw = strings.TrimPrefix(raw, "self::")
-	}
+	raw = strings.TrimPrefix(raw, "self::")
 	if module != "" {
 		raw = module + "::" + raw
 	}
@@ -66,7 +67,7 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 			continue
 		}
 		nodeCrate, nodeModule := rustTraitCrateAndModule(n.FilePath)
-		if nodeCrate != crate {
+		if nodeCrate != crate || rustNamedTypeInBinary(nodeCrate, n.FilePath) {
 			continue
 		}
 		exact := name
@@ -82,6 +83,16 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 		owner = n
 	}
 	return owner
+}
+
+// A package's conventional binaries are separate crate roots. The library
+// proof cannot tell which modules a binary declares, so do not use their paths
+// as library modules or resolve their crate-relative types against the library.
+func rustNamedTypeInBinary(crate, file string) bool {
+	src := path.Join(crate, "src") + "/"
+	file = strings.Trim(strings.ReplaceAll(file, "\\", "/"), "/")
+	rel, ok := strings.CutPrefix(file, src)
+	return ok && (rel == "main.rs" || strings.HasPrefix(rel, "bin/"))
 }
 
 func rustNamedTypeIntegrationRoot(file string) (string, bool) {
