@@ -203,11 +203,7 @@ func gitBlobContent(root, commit string) func(ctx context.Context, rel string) (
 		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		cmd, err := gitcmd.Command(ctx, root, "cat-file", "blob", commit+":"+rel)
-		if err != nil {
-			return nil, false
-		}
-		out, err := cmd.Output()
+		out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Background), root, "cat-file", "blob", commit+":"+rel)
 		return out, err == nil
 	}
 }

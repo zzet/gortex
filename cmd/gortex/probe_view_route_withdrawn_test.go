@@ -20,6 +20,13 @@ import (
 func TestProbeViewRouteWithdrawnAfterTheBindingIsNotExact(t *testing.T) {
 	f := newParityFixture(t)
 	f.route(t)
+	ctx := t.Context()
+	initialRoute, found, err := f.catalog.GetCheckoutRoute(ctx, parityWorktreeID)
+	require.NoError(t, err)
+	require.True(t, found && graphview.RouteReady(initialRoute))
+	commit := initialRoute.CommitGenerationID
+	leases := f.controller.viewMaterializer.Leases
+	require.False(t, leases.InUse(commit), "fixture must start with an unleased commit generation")
 
 	withdraw := false
 	fired := 0
@@ -46,6 +53,7 @@ func TestProbeViewRouteWithdrawnAfterTheBindingIsNotExact(t *testing.T) {
 	require.NotNil(t, ready)
 	assert.True(t, ready.Exact, "a route that stayed ready was not answered exact: %+v", ready)
 	assert.Equal(t, daemon.ProbeViewWorktree, ready.Kind)
+	require.False(t, leases.InUse(commit), "the ready probe left a commit generation lease")
 
 	withdraw = true
 	probe := f.cliView(t, f.worktreeRoot)
@@ -54,4 +62,13 @@ func TestProbeViewRouteWithdrawnAfterTheBindingIsNotExact(t *testing.T) {
 	assert.False(t, probe.Exact, "the commit generation alone was answered as the worktree's exact view: %+v", probe)
 	assert.Equal(t, daemon.ProbeViewUnrouted, probe.Kind)
 	assert.Equal(t, daemon.FallbackViewBuilding, probe.FallbackReason)
+	assert.False(t, leases.InUse(commit), "the withdrawn probe left a commit generation lease")
+
+	// The pending route still materializes and leases its commit generation.
+	view, err := f.controller.viewMaterializer.MaterializeCheckout(ctx, parityWorktreeID)
+	require.NoError(t, err)
+	assert.False(t, view.ServesReadyRoute())
+	assert.True(t, leases.InUse(commit), "a materialized pending route must lease its commit generation")
+	view.Close()
+	assert.False(t, leases.InUse(commit))
 }

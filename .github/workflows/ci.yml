@@ -81,9 +81,10 @@ jobs:
     if: needs.plan.outputs.has_tests == 'true'
     runs-on: ${{ matrix.os }}
     # Whole selected packages retain the existing census, batching, failure
-    # evidence and platform behavior. Full mode includes independent Ubuntu
-    # CLI-and-bench and macOS watcher race rows.
-    timeout-minutes: 45
+    # evidence and platform behavior. Full mode gives Ubuntu and macOS
+    # independent CLI-and-bench rows and macOS its own watcher race row.
+    # Cold builds and retries can exhaust the default budget on native macOS indexer and MCP jobs.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -243,7 +244,7 @@ jobs:
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.14.0
-          args: --timeout=10m
+          args: --timeout=15m
 
       # goreleaser used to run `go mod tidy` as a release before-hook, which
       # meant an untidy go.mod was silently rewritten inside the release

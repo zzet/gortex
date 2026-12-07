@@ -95,7 +95,7 @@ func TestHardenArgsDisablesDiffPrograms(t *testing.T) {
 		{[]string{"--no-optional-locks", "status", "--porcelain"}, []string{"--no-optional-locks", "status", "--porcelain"}},
 	}
 	for _, tc := range cases {
-		got, err := hardenArgs(context.Background(), dir, tc.args)
+		got, err := hardenArgs(context.Background(), dir, tc.args, false)
 		if err != nil {
 			t.Fatalf("hardenArgs(%v): %v", tc.args, err)
 		}
@@ -156,7 +156,7 @@ func TestOverridesForScopes(t *testing.T) {
 // a config file edited after it was read.
 func TestDriverOverridesSeeConfigEdits(t *testing.T) {
 	dir := initRepo(t)
-	before, err := driverOverrides(context.Background(), dir, true)
+	before, err := driverOverrides(context.Background(), dir, true, false)
 	if err != nil {
 		t.Fatalf("driverOverrides: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestDriverOverridesSeeConfigEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	after, err := driverOverrides(context.Background(), dir, true)
+	after, err := driverOverrides(context.Background(), dir, true, false)
 	if err != nil {
 		t.Fatalf("driverOverrides: %v", err)
 	}
@@ -325,6 +325,10 @@ func TestArgsForMergesSubmodulePolicies(t *testing.T) {
 // superproject's submodules (modified content, untracked files, a moved
 // commit, a nested submodule's modified content) byte for byte as plain git.
 func TestRunReportsSubmoduleStateLikePlainGit(t *testing.T) {
+	// The cold policy discovery fans out across the gitlinks. A one-slot
+	// limit also witnesses that none of those probes waits on its caller.
+	SetConcurrency(1)
+	t.Cleanup(func() { SetConcurrency(int(defaultConcurrency())) })
 	root := initRepo(t)
 	git := func(dir string, args ...string) {
 		t.Helper()
@@ -364,6 +368,8 @@ func TestRunReportsSubmoduleStateLikePlainGit(t *testing.T) {
 	git(filepath.Join(root, "moved"), "commit", "--quiet", "-am", "moved")
 	write(filepath.Join(root, "deep", "inner", "g.txt"), "two\n")
 
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
 	for _, args := range [][]string{
 		{"status", "--porcelain"},
 		{"--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames"},
@@ -379,7 +385,7 @@ func TestRunReportsSubmoduleStateLikePlainGit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("plain git %v: %v", args, err)
 		}
-		got, err := Run(context.Background(), root, args...)
+		got, err := Run(ctx, root, args...)
 		if err != nil {
 			t.Fatalf("Run %v: %v", args, err)
 		}
@@ -387,7 +393,7 @@ func TestRunReportsSubmoduleStateLikePlainGit(t *testing.T) {
 			t.Errorf("git %v through gitcmd =\n%q\nplain git =\n%q", args, got, want)
 		}
 	}
-	status, err := Output(context.Background(), root, "status", "--porcelain")
+	status, err := Output(ctx, root, "status", "--porcelain")
 	if err != nil {
 		t.Fatal(err)
 	}

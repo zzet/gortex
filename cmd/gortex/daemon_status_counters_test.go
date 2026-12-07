@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
@@ -328,4 +329,25 @@ func TestTheViewCountersReachTheStatusPayload(t *testing.T) {
 	require.NotNil(t, after.Views)
 	require.Equal(t, baseline+1, after.Views.Counters[key],
 		"the committed-base reuse counter does not reach `daemon status`")
+}
+
+func TestGitWaitAndSpawnMetricsReachDaemonStatus(t *testing.T) {
+	ctx := t.Context()
+	f := newProbeFixture(t)
+	before, err := f.controller.Status(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, before.Views)
+	for _, class := range []gitcmd.Class{gitcmd.Interactive, gitcmd.Background} {
+		_, err := gitcmd.Run(gitcmd.WithClass(ctx, class), "", "--version")
+		require.NoError(t, err)
+	}
+	after, err := f.controller.Status(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, after.Views)
+	for _, class := range []string{"interactive", "background"} {
+		key := "{class=" + class + "}"
+		for _, metric := range []string{"gitcmd_spawn_total" + key, "gitcmd_wait_seconds" + key + "|count"} {
+			require.Greater(t, after.Views.Counters[metric], before.Views.Counters[metric], metric)
+		}
+	}
 }

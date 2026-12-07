@@ -2,8 +2,6 @@ package gitcmd
 
 import (
 	"bytes"
-	"errors"
-	"os/exec"
 	"sync"
 	"sync/atomic"
 
@@ -33,17 +31,6 @@ var (
 	warnedMu      sync.Mutex
 	warnedPartial = map[string]bool{}
 )
-
-// NoteMissingObjects logs, once per repository, that a git command in dir
-// failed because a partial clone lacks objects Gortex will not fetch. It is
-// for callers that run a gitcmd.Command themselves; Run and Output call it
-// on their own. Any other error is ignored.
-func NoteMissingObjects(dir string, err error) {
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		noteMissingObjects(dir, exitErr.Stderr)
-	}
-}
 
 func noteMissingObjects(dir string, stderr []byte) {
 	if !bytes.Contains(stderr, []byte("lazy fetching disabled")) && !bytes.Contains(stderr, []byte("from promisor remote")) {

@@ -3,6 +3,8 @@ package indexer
 import (
 	"runtime/debug"
 	"testing"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestRaisedIndexMemoryBudget(t *testing.T) {
@@ -30,7 +32,7 @@ func TestRaisedIndexMemoryBudget(t *testing.T) {
 // exactly restore GC percent and the memory limit, so this test must not run
 // in parallel with anything else touching them.
 func TestApplyIndexGCTuningMemoryLimitRaisePolicy(t *testing.T) {
-	budget := indexMemoryBudget(hostPhysicalMemory(), cgroupMemoryLimit())
+	budget := indexMemoryBudget(platform.HostPhysicalMemoryBytes(), cgroupMemoryLimit())
 	if budget <= 1<<30 {
 		t.Skipf("host budget %d too small to observe a raise above 1GiB", budget)
 	}

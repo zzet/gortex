@@ -555,14 +555,18 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		return invalidBoundary, nil
 	}
 	newUserExploreFlow := facade == "explore" && newUserTask && (operation == "task" || operation == "localize")
-	newUserReadFlow := facade == "read" && operation == "file" && newUserTask
+	// Another agent on this session may hold a localize reservation. Its first
+	// file read then runs as a plain directed read, decided once here so a
+	// localize that finishes mid-dispatch cannot refuse it at the later gates.
+	concurrentNewUserRead := facade == "read" && operation == "file" && newUserTask && terminal.localizeInFlight()
+	newUserReadFlow := facade == "read" && operation == "file" && newUserTask && !concurrentNewUserRead
 	newUserBoundaryFlow := newUserExploreFlow || newUserReadFlow
 	// Parse enough of an explicit new-task boundary to validate it, then apply
 	// the cheap terminal gate before operation lookup, shorthand resolution,
 	// overlay construction, and legacy dispatch. Non-navigation facades never
 	// enter this gate.
 	recoveryGeneration := uint64(0)
-	if !newUserBoundaryFlow {
+	if !newUserBoundaryFlow && !concurrentNewUserRead {
 		var blocked *mcpgo.CallToolResult
 		blocked, recoveryGeneration = terminal.interceptAnswerReady(facade, operation, req.GetArguments())
 		if blocked != nil {
@@ -631,7 +635,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	// navigation and replaces the prior contract only after the first call succeeds.
 	transactionalBoundaryFlow := freshLocalizeFlow || newUserBoundaryFlow
 	boundaryTask := req.GetString("task", "")
-	if newUserReadFlow {
+	if newUserReadFlow || concurrentNewUserRead {
 		target, _ := input["target"].(map[string]any)
 		boundaryTask = "read.file " + strings.TrimSpace(fmt.Sprint(target["file"]))
 	}
@@ -660,7 +664,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 			terminal.finishLocalize(taskBoundaryReservation, false)
 		}
 	}()
-	if !transactionalBoundaryFlow {
+	if !transactionalBoundaryFlow && !concurrentNewUserRead {
 		blocked, reservation := terminal.authorizeWithToken(facade, operation, req.GetArguments())
 		if blocked != nil {
 			s.recordFacadeTelemetry(facade, operation, facadeOutcomeBlocked, time.Since(started))
@@ -705,6 +709,9 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	if transactionalBoundaryFlow {
 		terminal.finishLocalize(taskBoundaryReservation, succeeded)
 		taskBoundaryFinished = true
+	}
+	if concurrentNewUserRead && succeeded {
+		terminal.deferNewUserBoundary(boundaryTask)
 	}
 	publishLocalizationAuthReceipt(localizationAuthToken, result)
 	return result, err
@@ -1189,6 +1196,16 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		outcome = facadeOutcomeInvalidArgument
 		return invalid, nil
 	}
+	if spec.Facade == "edit" {
+		if field := missingFacadeEditField(spec.Operation, normalized, legacy.tool.InputSchema.Required); field != "" {
+			outcome = facadeOutcomeInvalidArgument
+			return NewStructuredErrorResult(StructuredError{
+				ErrorCode: ErrCodeInvalidArgument,
+				Message:   fmt.Sprintf("%s is required for edit.%s", field, spec.Operation),
+				Data:      map[string]any{"field": field},
+			}), nil
+		}
+	}
 	if !facadeLegacyManagesOwnOverlay(spec.Legacy) {
 		var viewErr error
 		ctx, _, viewErr = s.prepareOverlayRequest(ctx)
@@ -1482,7 +1499,7 @@ func (s *Server) rejectInertFacadeSelector(spec facadeOperationSpec, input map[s
 		// dispatcher declares id once for every kind behind it, so a field it
 		// declares says nothing about whether this kind reads it.
 		field := facadeTargetField(spec.Legacy, selector)
-		message := fmt.Sprintf("%s has no %s.%s to act on — it would be ignored, so the call is refused rather than answered as if it had not been sent",
+		message := fmt.Sprintf("%s does not accept %s.%s. The supplied selector would be ignored.",
 			subject, container, selector)
 		if spec.Legacy != "analyze" && s.legacyDeclaresField(spec.Legacy, field) {
 			data["entity_mismatch"] = field
@@ -1795,6 +1812,42 @@ func facadeTranslatesEditAliases(facade string) bool {
 	return facade == "edit"
 }
 
+// Check the lowered arguments so older spellings and valid empty strings
+// reach the same handlers. Report the field that capabilities publishes.
+func missingFacadeEditField(operation string, args map[string]any, required []string) string {
+	switch operation {
+	case "file", "symbol", "write":
+		for _, field := range required {
+			if _, ok := args[field].(string); ok {
+				continue
+			}
+			switch field {
+			case "path":
+				return "target.file"
+			case "id":
+				return "target.symbol"
+			case "old_string", "old_source":
+				return "match"
+			case "new_string", "new_source":
+				return "replacement"
+			case "content":
+				return "content"
+			}
+		}
+	case "batch":
+		id, _ := args["transaction_id"].(string)
+		if strings.TrimSpace(id) == "" {
+			if statusOnly, _ := args["status_only"].(bool); statusOnly {
+				return "options.transaction_id"
+			}
+			if args["edits"] == nil {
+				return "changes"
+			}
+		}
+	}
+	return ""
+}
+
 // isFacadeEnvelopeKey reports whether a top-level key belongs to the request
 // envelope rather than to the operation's arguments. normalizeFacadeArguments
 // drops exactly these before merging, so the two must agree.
@@ -1987,7 +2040,7 @@ func classifyFacadeOutcome(result *mcpgo.CallToolResult, err error) string {
 		return facadeOutcomeInvalidArgument
 	case ErrCodeToolBlockedByMode, ErrCodeToolOutOfPhase:
 		return facadeOutcomeBlocked
-	case ErrCodeWorkspaceUnknown, ErrCodeProjectUnknown, ErrCodeRepoNotTracked, ErrCodeRouteUnresolved:
+	case ErrCodeWorkspaceUnknown, ErrCodeProjectUnknown, ErrCodeRepoNotTracked, ErrCodeRouteUnresolved, ErrCodeNotGitRepository:
 		return facadeOutcomeUnavailable
 	default:
 		return facadeOutcomeToolError

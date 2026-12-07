@@ -104,7 +104,17 @@ func editProbeDeleteCorrect(oracle string, body map[string]any, c Corpus, step e
 		return cleanNodes(nodes)
 	case "search_visible":
 		rows, ok := editProbeCompleteCount(body, "results", "total")
-		if !ok || !untruncated() || body["query_class"] != "symbol" || body["next_cursor"] != nil && body["next_cursor"] != "" {
+		if !ok || !untruncated() || body["next_cursor"] != nil && body["next_cursor"] != "" {
+			return false
+		}
+		class, hasClass := body["query_class"]
+		if proof, toon := body[editProbeTOONWireKey].(editProbeTOONWire); toon {
+			// The TOON search producer emits the row census but omits query_class.
+			_, hasRows := body["results"].([]any)
+			if proof.operation != "search.symbols" || !hasRows || hasClass && class != "symbol" {
+				return false
+			}
+		} else if class != "symbol" {
 			return false
 		}
 		for _, key := range []string{"_truncated_by_budget", "_truncated_by_limit"} {

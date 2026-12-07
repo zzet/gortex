@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -387,6 +389,51 @@ func TestDaemon_EndToEnd_TrackPersistsToConfig(t *testing.T) {
 	}
 	assert.Contains(t, foundPaths, absSecond,
 		"tracked repo must be persisted to the global config; got %v", foundPaths)
+}
+
+func TestDaemon_EndToEnd_TrackConfigWriteFailure(t *testing.T) {
+	configPath, socket, originalRepo, _ := spinUpDaemonWithConfig(t)
+	repo := filepath.Join(t.TempDir(), "repo-to-track")
+	require.NoError(t, os.Mkdir(repo, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "lib.go"), []byte("package lib\nfunc Foo() {}\n"), 0o644))
+
+	// An atomic replacement cannot rename the new config over a directory.
+	require.NoError(t, os.Mkdir(configPath, 0o755))
+	ctl, err := daemon.DialTo(socket, daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli"})
+	require.NoError(t, err)
+	defer ctl.Close()
+	params := daemon.TrackParams{Path: repo}
+	resp, err := ctl.Control(daemon.ControlTrack, params)
+	require.NoError(t, err)
+	require.False(t, resp.OK, "daemon acknowledged track without persisting it")
+	require.Equal(t, daemon.ErrTrackConfigPersistence, resp.ErrorCode)
+	require.Contains(t, resp.ErrorMsg, "global config")
+
+	// Give the client a writable config so we can exercise the failed daemon
+	// flush after the CLI's earlier config write succeeds.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GORTEX_AUTOSTART", "off")
+	oldName, oldWait, oldAs := trackName, trackWait, trackAsWorktree
+	trackName, trackWait, trackAsWorktree = "", false, false
+	t.Cleanup(func() { trackName, trackWait, trackAsWorktree = oldName, oldWait, oldAs })
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetErr(&output)
+	require.ErrorContains(t, runTrack(cmd, []string{repo}), "global config")
+	require.Empty(t, output.String(), "CLI must not print a tracking success summary")
+	clientConfig, err := config.LoadGlobal()
+	require.NoError(t, err)
+	require.NotNil(t, clientConfig.FindRepoByPath(repo), "retain the CLI's durable entry")
+
+	require.NoError(t, os.Remove(configPath))
+	resp, err = ctl.Control(daemon.ControlTrack, params)
+	require.NoError(t, err)
+	require.True(t, resp.OK, "retry failed: %s %s", resp.ErrorCode, resp.ErrorMsg)
+	require.Contains(t, string(resp.Result), `"status":"already_tracked"`)
+	saved, err := config.LoadGlobal(configPath)
+	require.NoError(t, err)
+	require.NotNil(t, saved.FindRepoByPath(repo))
+	require.NotNil(t, saved.FindRepoByPath(originalRepo))
 }
 
 func TestUntrackedBootstrapCallsAreNarrow(t *testing.T) {

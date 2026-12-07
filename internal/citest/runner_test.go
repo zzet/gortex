@@ -222,10 +222,9 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 				fields := strings.Fields(name)
 				seen.add(fields[len(fields)-1])
 			}
-			// Ubuntu gives the CLI and bench packages their own job budget;
-			// every other target keeps them in its rest job.
+			// Ubuntu and macOS give the CLI and bench packages a separate budget.
 			splitJob := row.Partition == "rest-cli-bench"
-			if target != "ubuntu-24.04" {
+			if target == "windows-latest" {
 				splitJob = row.Partition == "rest"
 			}
 			for _, owned := range []string{"rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"} {
@@ -376,7 +375,7 @@ func TestRunnerWorkflowRowsSupportDynamicAndLegacyLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
+	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
 		rows, err := WorkflowRows(text, p)
 		if err != nil {
 			t.Fatal(err)

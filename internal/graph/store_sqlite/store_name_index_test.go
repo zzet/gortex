@@ -2,10 +2,16 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -174,5 +180,159 @@ func TestLargeGenerationIsIndexedInTheBackground(t *testing.T) {
 	got, err = handle.FindNodesByNameContainingContext(ctx, "config", 0)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("indexed lookup = %v, %v; want %v", nodeIDs(got), err, nodeIDs(want))
+	}
+}
+
+type sealedNameFaultConnector struct {
+	driver.Connector
+	statement string
+	fault     error
+	marked    bool
+	reached   int
+	fallbacks int
+}
+
+func (c *sealedNameFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &sealedNameFaultConn{Conn: conn, fixture: c}, nil
+}
+
+type sealedNameFaultConn struct {
+	driver.Conn
+	fixture *sealedNameFaultConnector
+}
+
+func (c *sealedNameFaultConn) QueryContext(ctx context.Context, sqlText string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(sqlText, c.fixture.statement) {
+		c.fixture.reached++
+		c.fixture.marked = graph.IsSymbolSearchRead(ctx)
+		if c.fixture.fault != nil {
+			return nil, c.fixture.fault
+		}
+		return nil, &symbolReadFault{code: sqlite3.SQLITE_BUSY}
+	}
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, sqlText, args)
+}
+
+func (c *sealedNameFaultConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.fixture.fallbacks++
+	return c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
+}
+
+func TestCheckedSealedNameIndexReportsColdReadFault(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		statement string
+	}{
+		{name: "size probe", statement: "SELECT COUNT(*) FROM (SELECT 1 FROM nodes"},
+		{name: "synchronous rows", statement: "SELECT id, name FROM nodes WHERE view_gen"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			real, handle := seedNameIndexGeneration(t, true)
+			connector, err := newSQLiteStoreConnector(sqliteReaderDSN(real.dbPath))
+			require.NoError(t, err)
+			faults := &sealedNameFaultConnector{Connector: connector, statement: tc.statement}
+			db := sql.OpenDB(faults)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			checked := *handle
+			checked.storeCore = &storeCore{db: db}
+			filter := graph.NameSearchFilter{RepoAllow: map[string]bool{"repo": true}}
+
+			// A cold build failure is still optional for the ordinary lookup.
+			legacy, err := checked.FindNodesByNameContainingFilteredContext(t.Context(), "config", 5, filter)
+			require.NoError(t, err)
+			require.NotEmpty(t, legacy)
+			require.Equal(t, 1, faults.reached)
+			require.Equal(t, 1, faults.fallbacks)
+
+			ctx := graph.WithSymbolSearchRead(t.Context())
+			nodes, err := checked.FindNodesByNameContainingFilteredContext(ctx, "config", 5, filter)
+			require.Equal(t, 2, faults.reached)
+			require.ErrorIs(t, err, ErrSymbolSearchBusy)
+			require.Empty(t, nodes)
+			require.Equal(t, 1, faults.fallbacks, "the checked read must not enter the SQL fallback")
+			require.Equal(t, SymbolSearchErrorCounts{Busy: 1}, checked.SymbolSearchErrors())
+
+			visits := 0
+			err = checked.VisitNodesByNameContainingFoldedContext(ctx, "config", func(*graph.Node) bool {
+				visits++
+				return true
+			})
+			require.Equal(t, 3, faults.reached)
+			require.ErrorIs(t, err, ErrSymbolSearchBusy)
+			require.Zero(t, visits, "the checked overlay visitor must not report rows after a cold read fault")
+			require.Equal(t, SymbolSearchErrorCounts{Busy: 2}, checked.SymbolSearchErrors())
+		})
+	}
+}
+
+func TestCheckedReopenedNameIndexReportsCatalogSealFault(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		want SymbolSearchErrorCounts
+	}{
+		{name: "busy", code: sqlite3.SQLITE_BUSY, want: SymbolSearchErrorCounts{Busy: 1}},
+		{name: "corrupt", code: sqlite3.SQLITE_CORRUPT, want: SymbolSearchErrorCounts{Fatal: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer, published := seedNameIndexGeneration(t, true)
+			path, generation := writer.dbPath, published.ViewGeneration()
+			require.NoError(t, writer.Close())
+
+			reopened, err := Open(path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+			row, found, err := reopened.Catalog().GetViewGeneration(t.Context(), generation)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, ViewGenerationReady, row.State)
+
+			handle := reopened.AtGeneration(generation)
+			require.Equal(t, payloadSealUnknown, handle.seal.state.Load())
+			connector, err := newSQLiteStoreConnector(sqliteReaderDSN(path))
+			require.NoError(t, err)
+			injected := &symbolReadFault{code: tc.code}
+			faults := &sealedNameFaultConnector{
+				Connector: connector, statement: "SELECT state FROM view_generations WHERE generation_id = ?", fault: injected,
+			}
+			db := sql.OpenDB(faults)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			checked := *handle
+			checked.storeCore = &storeCore{db: db}
+			filter := graph.NameSearchFilter{RepoAllow: map[string]bool{"repo": true}}
+
+			ordinary, err := checked.FindNodesByNameContainingFilteredContext(t.Context(), "config", 5, filter)
+			require.NoError(t, err)
+			require.NotEmpty(t, ordinary)
+			require.Equal(t, 1, faults.reached)
+			require.Equal(t, 1, faults.fallbacks)
+			require.False(t, faults.marked)
+
+			ctx := graph.WithSymbolSearchRead(t.Context())
+			var nodes []*graph.Node
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				nodes, err = checked.FindNodesByNameContainingFilteredContext(ctx, "config", 5, filter)
+			}()
+			require.Equal(t, 2, faults.reached, "the reopened seal catalog read must be reached")
+			t.Logf("seal read marked=%v fallback transactions=%d error=%v panic=%v", faults.marked, faults.fallbacks, err, panicked)
+			if tc.code == sqlite3.SQLITE_BUSY {
+				require.Nil(t, panicked)
+				require.ErrorIs(t, err, ErrSymbolSearchBusy)
+			} else {
+				failure, ok := panicked.(error)
+				require.True(t, ok, "the checked read must surface fatal SQLite failure")
+				require.ErrorIs(t, failure, injected)
+			}
+			require.True(t, faults.marked)
+			require.Empty(t, nodes)
+			require.Equal(t, 1, faults.fallbacks, "the checked read must not enter the SQL fallback")
+			require.Equal(t, tc.want, checked.SymbolSearchErrors())
+		})
 	}
 }

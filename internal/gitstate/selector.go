@@ -1,7 +1,6 @@
 package gitstate
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -310,24 +309,12 @@ func localGitExitCode(err error) int {
 }
 
 // runLocalGit runs one plumbing command in dir and returns its stdout.
-//
-// It does not take a slot in internal/gitcmd's global limiter: resolution is
-// three commands per selection rather than a per-file fan-out, so it is not
-// what the limiter exists to bound. It is still built by gitcmd.CommandEnv,
-// so it carries the repository-config hardening on top of localGitEnv.
 func runLocalGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd, err := gitcmd.CommandEnv(ctx, dir, localGitEnv(), args...)
-	if err != nil {
-		return nil, err
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	out, err := gitcmd.RunEnv(ctx, dir, localGitEnv(), args...)
+	if err != nil && ctx != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return stdout.Bytes(), fmt.Errorf("git %s: %w", args[0], ctxErr)
+			return out, fmt.Errorf("git %s: %w", args[0], ctxErr)
 		}
-		return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", args[0], err, bytes.TrimSpace(stderr.Bytes()))
 	}
-	return stdout.Bytes(), nil
+	return out, err
 }

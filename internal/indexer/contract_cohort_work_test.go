@@ -30,7 +30,7 @@ func TestContractCohortWorkSurvivesPrioritySubsetRecaptureAndNextEdit(t *testing
 	require.NoError(t, err)
 	require.NoError(t, f.store.PublishPayloadGeneration(ctx, base, time.Now().Unix()))
 	w.commit = base
-	w.route(t, w.commit, 0)
+	clean := w.publishCleanDirty(t, w.commit)
 	companionRoot := t.TempDir()
 	writeFile(t, filepath.Join(companionRoot, "companion.go"), "package companion\nfunc Unrelated() int { return 7 }\n")
 	_, err = f.mi.TrackRepoCtx(ctx, config.RepoEntry{Name: "companion", Path: companionRoot})
@@ -77,7 +77,7 @@ func TestContractCohortWorkSurvivesPrioritySubsetRecaptureAndNextEdit(t *testing
 	require.Len(t, targets, 2)
 	initialRoots := roots(first.cohortWork)
 	require.NotEmpty(t, initialRoots)
-	var immutableFixtureRoot bool
+	var immutableFixtureRoot, hasCleanDirty bool
 	for _, witness := range first.Inputs {
 		if witness.GenerationID <= 0 || witness.State.RepoPrefix != "fixture" {
 			continue
@@ -86,15 +86,23 @@ func TestContractCohortWorkSurvivesPrioritySubsetRecaptureAndNextEdit(t *testing
 		require.NoError(t, readErr)
 		require.True(t, found)
 		require.Equal(t, store_sqlite.ViewGenerationReady, custody.State)
-		require.Equal(t, w.commit, witness.GenerationID)
 		physical, readErr := f.store.AtGeneration(witness.GenerationID).PendingContractWorkForScopeContext(ctx, "fixture", witness.State.CheckoutID)
 		require.NoError(t, readErr)
+		if witness.GenerationID == clean {
+			require.True(t, witness.Found)
+			require.Equal(t, contractLinkedCheckout, witness.State.CheckoutID)
+			require.Empty(t, physical, "the clean dirty layer must not manufacture work")
+			hasCleanDirty = true
+			continue
+		}
+		require.Equal(t, w.commit, witness.GenerationID)
 		for _, row := range roots(physical) {
 			require.Contains(t, initialRoots, row, "captured roots retain exact positive physical-source rows")
 			immutableFixtureRoot = true
 		}
 	}
 	require.True(t, immutableFixtureRoot, "the test must use namespace debt physically retained in a selected positive generation")
+	require.True(t, hasCleanDirty, "the exact ready route includes the published clean dirty layer")
 	report, err := run(first, targets, true)
 	require.ErrorIs(t, err, errContractJobKeyMoved)
 	require.Nil(t, report.Publication)
@@ -114,7 +122,7 @@ func TestContractCohortWorkSurvivesPrioritySubsetRecaptureAndNextEdit(t *testing
 	_, err = f.store.FlattenGenerationChain(ctx, []int64{w.commit}, folded)
 	require.NoError(t, err)
 	require.NoError(t, f.store.PublishPayloadGeneration(ctx, folded, time.Now().Unix()))
-	w.route(t, folded, 0)
+	w.publishCleanDirty(t, folded)
 	subset, remaining := capture()
 	require.Len(t, remaining, 1)
 	require.Equal(t, "companion", remaining[0].Key.RepoPrefix)
@@ -129,7 +137,7 @@ func TestContractCohortWorkSurvivesPrioritySubsetRecaptureAndNextEdit(t *testing
 	require.Equal(t, viewmetrics.ContractModeDelta, report.Cohort.Mode)
 	require.Nil(t, report.Publication, "subset work never fabricates full-target publication proof")
 	require.True(t, cache.continuation.resumesBarrier(cache.identity, first.cohortWork), "subset completion must not replace the full admitted barrier proof")
-	view := w.view(t)
+	view := w.generationView(t, folded)
 	files["routes.go"] = strings.ReplaceAll(jobRoutes, "RoutePath", `"/after-priority-subset"`)
 	writeFile(t, filepath.Join(w.root, "routes.go"), files["routes.go"])
 	dirty := w.build(t, DirtyLayerGenerationKind, folded, view, "routes.go")

@@ -207,6 +207,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if blocked := s.checkToolGate(ctx, req.Params.Name); blocked != nil {
 			return blocked, nil
 		}
+		if blocked := s.bulkQueryError(req); blocked != nil {
+			return blocked, nil
+		}
 		// Opt-in zero-config: background-index an untracked cwd on the first
 		// tool call (GORTEX_AUTOINDEX=1). Cheap getenv + sync.Once on the
 		// request path; all real work runs on a background goroutine.
@@ -291,6 +294,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 		}
 		if view != nil {
+			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}

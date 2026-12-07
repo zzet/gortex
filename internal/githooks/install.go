@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -371,14 +372,12 @@ func isInstallerStub(s string) bool {
 // runGit invokes `git` from inside repoRoot and returns trimmed
 // stdout. Errors carry stderr context.
 func runGit(repoRoot string, args ...string) (string, error) {
-	cmd, err := gitcmd.Command(context.Background(), repoRoot, args...)
-	if err != nil {
-		return "", err
-	}
+	ctx := gitcmd.WithClass(context.Background(), gitcmd.Interactive)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := gitcmd.RunCommand(ctx, repoRoot, args, func(cmd *exec.Cmd) {
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+	}); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			return "", err

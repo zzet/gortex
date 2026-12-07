@@ -495,7 +495,7 @@ func gitPathSet(
 	ctx context.Context, root string, format gitRecordFormat, wanted map[string]struct{},
 	emptyOnExitOne bool, args ...string,
 ) (map[string]struct{}, error) {
-	out, err := gitcmd.Run(ctx, root, args...)
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), root, args...)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !emptyOnExitOne || !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {

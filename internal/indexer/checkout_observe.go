@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -274,6 +275,8 @@ func (l *CheckoutLifecycle) checkoutObservation(path string, target checkoutObse
 		workTimeout = l.observationWorkTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), workTimeout)
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
+	ctx = gitcmd.WithCheckout(ctx, pathkey.IdentityKey(target.root))
 	job := &checkoutObservationJob{checkoutObservationTarget: target, ctx: ctx, cancel: cancel, proofReady: make(chan struct{}), authorized: make(chan struct{}), done: make(chan struct{})}
 	l.observationJobs[path] = job
 	l.observationWG.Add(1)

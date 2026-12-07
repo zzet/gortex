@@ -48,15 +48,37 @@ func readLinkedFullACKFixture(t *testing.T, name string) map[string]any {
 // no missing reindex_wait reason. A primary edit given the same wire shapes,
 // including the same checkout claims, keeps the strict check: the credit
 // follows the run's own admitted linked view, never a claim on the wire.
+// With several linked checkouts admitted, each route is credited under its
+// own checkout, not the run's first one, and a route whose ACK or receipt
+// names an admitted sibling checkout gets no credit.
 func TestEditProbeLinkedFullACKCountedNoWaitAtTheReceiptPoll(t *testing.T) {
-	for _, cell := range []string{"linked", "primary"} {
-		t.Run(cell, func(t *testing.T) {
+	const missing = "missing applicable A phase reindex_wait"
+	for _, cell := range []struct {
+		name    string
+		linked  int   // linked checkouts admitted after the primary
+		editors []int // routes edited in turn; 0 is the primary
+		// The route whose admitted checkout the ACK view or the receipt
+		// names instead of the edit's own; 0 keeps the edit's own.
+		ackNames, receiptNames int
+	}{
+		{name: "linked", linked: 1, editors: []int{1}},
+		{name: "primary", linked: 1, editors: []int{0}},
+		{name: "every linked route of three", linked: 3, editors: []int{1, 2, 3}},
+		{name: "ACK view names a sibling checkout", linked: 3, editors: []int{2}, ackNames: 1},
+		{name: "receipt names a sibling checkout", linked: 3, editors: []int{2}, receiptNames: 1},
+	} {
+		t.Run(cell.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			c := editProbeCorpus()
 			c.Label = "fixture"
 			p := &privateRun{Root: t.TempDir()}
-			labels := []string{"fixture", "linked-1"}
+			labels := []string{"fixture"}
+			checkouts := []string{""}
+			for i := 1; i <= cell.linked; i++ {
+				labels = append(labels, fmt.Sprintf("linked-%d", i))
+				checkouts = append(checkouts, fmt.Sprintf("expected-linked-checkout-%d", i))
+			}
 			for i, label := range labels {
 				root := filepath.Join(p.Root, label)
 				if err := os.Mkdir(root, 0o700); err != nil {
@@ -74,37 +96,64 @@ func TestEditProbeLinkedFullACKCountedNoWaitAtTheReceiptPoll(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			editor := map[string]int{"primary": 0, "linked": 1}[cell]
-			var selected editProbeStep
-			for _, step := range full.Steps {
-				if step.Editor == editor {
-					selected = step
-					break
+			// Each edited route's ACK and fixed receipt, bound to that edit's
+			// own mutation, commit and bytes, and naming the route's own
+			// admitted checkout unless the cell names a sibling's.
+			selected := make(map[int]editProbeStep, len(cell.editors))
+			acks := make(map[int]map[string]any, len(cell.editors))
+			statuses := make(map[int]map[string]any, len(cell.editors))
+			for _, editor := range cell.editors {
+				for _, step := range full.Steps {
+					if step.Editor == editor {
+						selected[editor] = step
+						break
+					}
 				}
+				ackCheckout, receiptCheckout := checkouts[editor], checkouts[editor]
+				if editor == 0 {
+					ackCheckout, receiptCheckout = checkouts[1], checkouts[1]
+				}
+				if cell.ackNames != 0 {
+					ackCheckout = checkouts[cell.ackNames]
+				}
+				if cell.receiptNames != 0 {
+					receiptCheckout = checkouts[cell.receiptNames]
+				}
+				ack := readLinkedFullACKFixture(t, "smoke-linked-ack.json")
+				ack["mutation_id"] = selected[editor].MutationID
+				ack["freshness"].(map[string]any)["checkout_id"] = ackCheckout
+				status := readLinkedFullACKFixture(t, "pr-linked-receipt.json")
+				for _, field := range []string{"mutation_id", "commit_seq", "content_sha256"} {
+					status[field] = ack[field]
+				}
+				status["receipt"], status["checkout_id"] = ack["mutation_receipt"], receiptCheckout
+				acks[editor], statuses[editor] = ack, status
 			}
-			target := p.Repos[editor]
-			disk := editProbeDiskStub(t, c, target.Path)
-			const checkout = "expected-linked-checkout"
-			ack := readLinkedFullACKFixture(t, "smoke-linked-ack.json")
-			ack["mutation_id"] = selected.MutationID
-			ack["freshness"].(map[string]any)["checkout_id"] = checkout
-			receipt, _ := ack["mutation_receipt"].(string)
-			// The fixed receipt bound to this ACK's own mutation, commit and bytes.
-			status := readLinkedFullACKFixture(t, "pr-linked-receipt.json")
-			for _, field := range []string{"mutation_id", "commit_seq", "content_sha256"} {
-				status[field] = ack[field]
+			disks := make(map[string]func(stubFrame) (any, *rpcError), len(p.Repos))
+			for _, repo := range p.Repos {
+				disks[repo.Path] = editProbeDiskStub(t, c, repo.Path)
 			}
-			status["receipt"], status["checkout_id"] = receipt, checkout
+			view := func(checkout string) map[string]any {
+				return map[string]any{"kind": "worktree", "exact": true, "repo_prefix": "fixture", "checkout_id": checkout}
+			}
+			// Every frame is answered for the checkout its session works in.
 			p.Socket = startStub(t, func(frame stubFrame) (any, *rpcError) {
+				route := slices.IndexFunc(p.Repos, func(repo privateRepo) bool { return repo.Path == frame.Cwd })
 				if frame.Kind == "search_symbols" {
-					return map[string]any{"view": map[string]any{"kind": "worktree", "exact": true, "repo_prefix": "fixture", "checkout_id": checkout}}, nil
+					if route < 1 {
+						route = 1
+					}
+					return map[string]any{"view": view(checkouts[route])}, nil
 				}
 				if frame.Method != "tools/call" {
 					return stubContent(map[string]any{}), nil
 				}
+				if route < 0 {
+					return nil, &rpcError{Code: -32000, Message: "unknown checkout"}
+				}
 				args, _ := frame.Params["arguments"].(map[string]any)
 				if frame.Params["name"] == "edit" && args["operation"] == "file" {
-					data, err := os.ReadFile(target.File)
+					data, err := os.ReadFile(p.Repos[route].File)
 					if err != nil {
 						t.Error(err)
 						return nil, &rpcError{Code: -32000, Message: "read failed"}
@@ -114,22 +163,25 @@ func TestEditProbeLinkedFullACKCountedNoWaitAtTheReceiptPoll(t *testing.T) {
 					if match == "" || strings.Count(string(data), match) != 1 {
 						return nil, &rpcError{Code: -32000, Message: "exact match missing"}
 					}
-					if err := os.WriteFile(target.File, []byte(strings.Replace(string(data), match, replacement, 1)), 0o600); err != nil {
+					if err := os.WriteFile(p.Repos[route].File, []byte(strings.Replace(string(data), match, replacement, 1)), 0o600); err != nil {
 						t.Error(err)
 						return nil, &rpcError{Code: -32000, Message: "write failed"}
 					}
-					return stubContent(ack), nil
+					return stubContent(acks[route]), nil
 				}
 				if frame.Params["name"] == "change" && args["operation"] == "receipt" {
-					return stubContent(status), nil
+					return stubContent(statuses[route]), nil
 				}
-				return disk(frame)
+				return disks[p.Repos[route].Path](frame)
 			})
-			gate, err := json.Marshal(map[string]any{"view": map[string]any{"kind": "worktree", "exact": true, "repo_prefix": "fixture", "checkout_id": checkout}})
-			if err != nil {
-				t.Fatal(err)
+			phase := &Phase{Metrics: map[string]Metric{}, Gate: map[string]json.RawMessage{}}
+			for i := 1; i <= cell.linked; i++ {
+				gate, err := json.Marshal(map[string]any{"view": view(checkouts[i])})
+				if err != nil {
+					t.Fatal(err)
+				}
+				phase.Gate[labels[i]+".view"] = gate
 			}
-			phase := &Phase{Metrics: map[string]Metric{}, Gate: map[string]json.RawMessage{"linked-1.view": gate}}
 			var clients []*socketClient
 			t.Cleanup(func() { closeClients(clients) })
 			for _, repo := range p.Repos {
@@ -139,7 +191,7 @@ func TestEditProbeLinkedFullACKCountedNoWaitAtTheReceiptPoll(t *testing.T) {
 				}
 				clients = append(clients, client)
 			}
-			run, probers, err := prepareEditProbe(ctx, runOptions{Seed: 42, EditCount: 100, Editors: len(labels), Worktrees: 1, Deadline: 2 * time.Second}, p, nil, clients, phase)
+			run, probers, err := prepareEditProbe(ctx, runOptions{Seed: 42, EditCount: 100, Editors: len(labels), Worktrees: cell.linked, Deadline: 2 * time.Second}, p, nil, clients, phase)
 			clients = append(clients, probers...)
 			if run != nil {
 				t.Cleanup(func() { _ = run.close() })
@@ -148,38 +200,49 @@ func TestEditProbeLinkedFullACKCountedNoWaitAtTheReceiptPoll(t *testing.T) {
 				t.Fatal(err)
 			}
 			run.origin = time.Now()
-			step := run.plan.Steps[selected.Ordinal]
-			state := run.states[step.Ordinal]
-			run.activate(ctx, step)
-			awaitEditProbeFirstProbe(t, state)
-			run.doEdit(ctx, step)
-			record := state.record
-			got := record.Accounting
-			// Collection ends on the published receipt. Its typed B refusal is
-			// terminal: the record completes and discloses the refusal.
-			if !record.GraphTerminal || record.Outcome != "complete" || len(record.Errors) != 0 || got.BackgroundRefusal == nil || got.BackgroundRefusal.Reason != "serving_attempt_binding_mismatch" {
-				t.Fatalf("published edit did not complete on its receipt's typed terminal accounting: %+v", record)
-			}
-			strict := checkEditProbeAccountingForTool(status, receipt, "edit.file")
-			if strict.State != "terminal_unavailable_background" || !slices.Contains(strict.Reasons, "missing applicable A phase reindex_wait") {
-				t.Fatalf("strict reading of the fixed receipt changed: %+v", strict)
-			}
-			if cell == "primary" {
-				if record.CheckoutID != "" || !reflect.DeepEqual(got, strict) {
-					t.Fatalf("a primary edit's accounting = %+v, want the strict reading %+v", got, strict)
+			for _, editor := range cell.editors {
+				step := run.plan.Steps[selected[editor].Ordinal]
+				state := run.states[step.Ordinal]
+				run.activate(ctx, step)
+				awaitEditProbeFirstProbe(t, state)
+				run.doEdit(ctx, step)
+				record := state.record
+				if record.CheckoutID != checkouts[editor] {
+					t.Fatalf("route %d record carries checkout %q, want its admitted %q", editor, record.CheckoutID, checkouts[editor])
 				}
-				return
-			}
-			if record.CheckoutID != checkout {
-				t.Fatalf("linked record lost its admitted checkout: %+v", record)
-			}
-			want := slices.DeleteFunc(slices.Clone(strict.Reasons), func(reason string) bool { return reason == "missing applicable A phase reindex_wait" })
-			if got.State != "terminal_unavailable_background" || got.A == nil || !reflect.DeepEqual(got.A, strict.A) || !slices.Equal(got.Reasons, want) {
-				t.Fatalf("linked accounting = %+v, want the strict reading less its missing reindex_wait reason %v", got, want)
-			}
-			for _, reason := range got.Reasons {
-				if strings.HasPrefix(reason, "missing applicable A phase") {
-					t.Fatalf("linked full ACK kept an A reason: %v", got.Reasons)
+				if cell.receiptNames != 0 {
+					// A receipt naming a sibling checkout cannot settle this
+					// edit, so it never reaches accounting, let alone the credit.
+					if record.Outcome == "complete" || record.Accounting.State != "not_observed" || !slices.Contains(record.Errors, "status checkout identity does not match the admitted linked view") {
+						t.Fatalf("route %d settled on a sibling checkout's receipt: %+v", editor, record)
+					}
+					continue
+				}
+				got := record.Accounting
+				// Collection ends on the published receipt. Its typed B refusal is
+				// terminal: the record completes and discloses the refusal.
+				if !record.GraphTerminal || record.Outcome != "complete" || len(record.Errors) != 0 || got.BackgroundRefusal == nil || got.BackgroundRefusal.Reason != "serving_attempt_binding_mismatch" {
+					t.Fatalf("route %d published edit did not complete on its receipt's typed terminal accounting: %+v", editor, record)
+				}
+				receipt, _ := acks[editor]["mutation_receipt"].(string)
+				strict := checkEditProbeAccountingForTool(statuses[editor], receipt, "edit.file")
+				if strict.State != "terminal_unavailable_background" || !slices.Contains(strict.Reasons, missing) {
+					t.Fatalf("strict reading of the fixed receipt changed: %+v", strict)
+				}
+				if editor == 0 || cell.ackNames != 0 {
+					if !reflect.DeepEqual(got, strict) {
+						t.Fatalf("route %d accounting = %+v, want the strict reading %+v", editor, got, strict)
+					}
+					continue
+				}
+				want := slices.DeleteFunc(slices.Clone(strict.Reasons), func(reason string) bool { return reason == missing })
+				if got.State != "terminal_unavailable_background" || got.A == nil || !reflect.DeepEqual(got.A, strict.A) || !slices.Equal(got.Reasons, want) {
+					t.Fatalf("route %d linked accounting = %+v, want the strict reading less its missing reindex_wait reason %v", editor, got, want)
+				}
+				for _, reason := range got.Reasons {
+					if strings.HasPrefix(reason, "missing applicable A phase") {
+						t.Fatalf("route %d linked full ACK kept an A reason: %v", editor, got.Reasons)
+					}
 				}
 			}
 		})

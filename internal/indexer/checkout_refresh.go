@@ -332,7 +332,7 @@ func (c *CheckoutCoordinator) captureCheckoutRefreshFrom(
 		sample = *given
 	} else {
 		var err error
-		if sample, request.freshAfter, err = c.refreshSampleSince(ctx, time.Now()); err != nil {
+		if sample, request.freshAfter, err = c.refreshSampleSince(gitcmd.WithClass(ctx, gitcmd.Interactive), time.Now()); err != nil {
 			if workingTreeMovedWhileSampling(err) {
 				// The tree moved under the capture: there is no snapshot to
 				// pin, and the caller asks again against the newer tree.

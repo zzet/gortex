@@ -86,24 +86,24 @@ func (s *Server) handleVerifyCitation(ctx context.Context, req mcp.CallToolReque
 	content, showErr := runGit(ctx, workTree, "show", fullSHA+":"+filepath.ToSlash(gitRelPath))
 	if showErr != nil {
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
-			"verified":         false,
-			"sha":              sha,
-			"sha_resolved":     fullSHA,
-			"file_path":        relPath,
-			"span_first_line":  0,
-			"match_count":      0,
-			"error":            fmt.Sprintf("git show: %v", showErr),
+			"verified":        false,
+			"sha":             sha,
+			"sha_resolved":    fullSHA,
+			"file_path":       relPath,
+			"span_first_line": 0,
+			"match_count":     0,
+			"error":           fmt.Sprintf("git show: %v", showErr),
 		})
 	}
 
 	first, count := substringMatchInfo(content, span)
 	return s.respondJSONOrTOON(ctx, req, map[string]any{
-		"verified":         count > 0,
-		"sha":              sha,
-		"sha_resolved":     fullSHA,
-		"file_path":        relPath,
-		"span_first_line":  first,
-		"match_count":      count,
+		"verified":        count > 0,
+		"sha":             sha,
+		"sha_resolved":    fullSHA,
+		"file_path":       relPath,
+		"span_first_line": first,
+		"match_count":     count,
 	})
 }
 
@@ -112,13 +112,13 @@ func (s *Server) handleVerifyCitation(ctx context.Context, req mcp.CallToolReque
 // tree, sha doesn't parse). Keeps the wire shape stable for callers.
 func citationFailure(sha, filePath, msg string) map[string]any {
 	return map[string]any{
-		"verified":         false,
-		"sha":              sha,
-		"sha_resolved":     "",
-		"file_path":        filePath,
-		"span_first_line":  0,
-		"match_count":      0,
-		"error":            msg,
+		"verified":        false,
+		"sha":             sha,
+		"sha_resolved":    "",
+		"file_path":       filePath,
+		"span_first_line": 0,
+		"match_count":     0,
+		"error":           msg,
 	}
 }
 
@@ -170,7 +170,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	out, err := gitcmd.Run(ctx, dir, args...)
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, args...)
 	if err != nil {
 		return "", err
 	}

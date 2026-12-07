@@ -222,7 +222,7 @@ func (r *editProbeRuntime) finishRestart(ctx, callCtx context.Context, s *editPr
 			s.record.Readback = measured(float64(end.Sub(started))/float64(time.Millisecond), "ms")
 			s.mu.Unlock()
 		}
-		for callCtx.Err() == nil && !s.firstCorrectComplete() {
+		for callCtx.Err() == nil && !s.visibilityProbesFinished() {
 			if waitContext(callCtx, editProbePeriod) != nil {
 				break
 			}

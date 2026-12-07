@@ -230,7 +230,7 @@ func TestMineCommandCancellationReapsOwnedHelperAndLeavesUnrelatedChild(t *testi
 	cmd.Env = append(os.Environ(), cochangeProcessMode+"=blocked", "GORTEX_COCHANGE_TEST_READY="+ready, "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	joined := make(chan struct{})
 	var result error
-	go func() { defer close(joined); _, result = mineCommandOutput(ctx, cmd) }()
+	go func() { defer close(joined); _, result = mineCommandOutput(ctx, cmd.Output) }()
 	t.Cleanup(func() {
 		cancel()
 		select {

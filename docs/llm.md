@@ -97,7 +97,7 @@ llm:
     # timeout_seconds: 180
 
   gemini:                    # provider: gemini — Google Gemini generateContent REST
-    model: gemini-2.5-pro
+    model: gemini-3.8-flash  # default when omitted
     api_key_env: GEMINI_API_KEY
     # base_url: https://generativelanguage.googleapis.com
 
@@ -125,6 +125,14 @@ llm:
     simple_model: claude-haiku-4-5    # low-complexity runs (empty = configured model)
     complex_model: claude-opus-4-7    # multi-hop / refactor-scale runs
 ```
+
+Set `llm.gemini.model` to choose a model. `GORTEX_LLM_MODEL` overrides that
+setting. Google's API routes the old `gemini-2.5-pro` endpoint to
+`gemini-3.8-flash`. Gortex estimates for `gemini-3.8-flash` use the standard
+input list rate of $1.50 per million tokens. Google lists an introductory
+input rate of $0.75 per million through December 31, 2026.
+[Google deprecations](https://aistudio.google.com/docs/deprecations#gemini-2.5-pro-models) ·
+[Google pricing](https://aistudio.google.com/docs/whats-new-gemini-3.8#pricing)
 
 **`claudecli` headless defaults.** A `claude -p` spawn otherwise loads the user's whole interactive configuration, none of which a one-shot completion wants. The provider therefore passes, by default:
 
@@ -177,8 +185,10 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |
+| `infer` | `https://infer.flow7.org/v1` | `infer/gpt-6.1-terra:low-cost` | `INFER_API_KEY` | `frontier` |
 | `llm-buzz` | `https://api.llm.buzz/api/v1` | `openai/gpt-5.4-mini` | `LLM_BUZZ_API_KEY` | `frontier` |
 | `llmtr` | `https://llmtr.com/v1` | `qwen/qwen3.8-flash` | `LLMTR_API_KEY` | `frontier` |
+| `morse` | `https://inference.trymorse.ai/v1` | `deepseek-ai/deepseek-v4.1-flash-uncensored` | `MORSE_API_KEY` | `frontier` |
 | `opper` | `https://api.opper.ai/v3/compat` | `gpt-6.1-terra` | `OPPER_API_KEY` | `frontier` |
 | `requesty` | `https://router.requesty.ai/v1` (EU: `https://router.eu.requesty.ai/v1`) | `openai/gpt-4o-mini` | `REQUESTY_API_KEY` | `frontier` |
 | `runcrate` | `https://api.runcrate.ai/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` | `frontier` |

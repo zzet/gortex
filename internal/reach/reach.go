@@ -448,11 +448,21 @@ func WritesBaseTopology(g graph.Store) bool {
 // them would serialise every unrelated store and pass in the daemon behind a
 // pass whose duration is its payload's, not the corpus's.
 func BeginTopologyMutation(g graph.Store) func(changed bool) {
+	finish, _ := BeginTopologyMutationContext(context.Background(), g)
+	return finish
+}
+
+// BeginTopologyMutationContext also lets a caller leave before admission
+// without registering a writer that might run after its request ends.
+func BeginTopologyMutationContext(ctx context.Context, g graph.Store) (func(changed bool), error) {
 	if !WritesBaseTopology(g) {
-		return func(bool) {}
+		return func(bool) {}, ctx.Err()
 	}
-	finish := beginTopologyWrite(g, "")
-	return func(changed bool) { finish(changed, nil) }
+	finish, err := beginTopologyWriteContext(ctx, g, "")
+	if err != nil {
+		return nil, err
+	}
+	return func(changed bool) { finish(changed, nil) }, nil
 }
 
 // BeginRepoTopologyMutation is BeginTopologyMutation for a mutation of the
@@ -478,13 +488,20 @@ func BeginRepoTopologyMutation(g graph.Store, prefix string) func(changed bool, 
 }
 
 func beginTopologyWrite(g graph.Store, prefix string) func(changed bool, frontier []string) {
+	finish, _ := beginTopologyWriteContext(context.Background(), g, prefix)
+	return finish
+}
+
+func beginTopologyWriteContext(ctx context.Context, g graph.Store, prefix string) (func(changed bool, frontier []string), error) {
 	t := topology
 	t.mu.Lock()
 	scope, epoch := t.writeScope(g, prefix)
 	writer := t.noteWriter(prefix, scope)
 	t.add(scope, 0, 0, 1)
 	for !t.writable(scope) {
-		t.wait(context.Background())
+		if !t.wait(ctx) {
+			break
+		}
 		if epoch != t.coupling.epoch {
 			// The coupling the scope came from was retired while this writer
 			// waited.
@@ -493,6 +510,13 @@ func beginTopologyWrite(g graph.Store, prefix string) func(changed bool, frontie
 			writer.wholeGraph = scope == nil
 			t.add(scope, 0, 0, 1)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		t.add(scope, 0, 0, -1)
+		delete(t.writers, writer)
+		t.wakeWaiters()
+		t.mu.Unlock()
+		return nil, err
 	}
 	t.add(scope, 0, 1, -1)
 	writer.admit()
@@ -525,7 +549,7 @@ func beginTopologyWrite(g graph.Store, prefix string) func(changed bool, frontie
 			t.wakeWaiters()
 			t.mu.Unlock()
 		})
-	}
+	}, nil
 }
 
 // writeScope is the gate set a mutation of prefix holds: the repositories

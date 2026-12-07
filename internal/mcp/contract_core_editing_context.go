@@ -75,7 +75,7 @@ func withFileStoreRows(ctx context.Context, reader graph.Reader, consume func(gr
 // selected-store scope capped at budget and by the caller's deadline. The
 // rows are usable only when it returns nil.
 func withCheckedStoreRows(ctx context.Context, reader graph.Reader, budget time.Duration, consume func(graph.FileEditingContextRows) error) error {
-	ctx, cancel := context.WithTimeout(ctx, budget)
+	scopeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	selected := reader
 	var core *contractCoreEdges
@@ -83,14 +83,22 @@ func withCheckedStoreRows(ctx context.Context, reader graph.Reader, budget time.
 		core = wrapped.contractCore()
 		selected = core.Reader
 	}
-	err := graph.WithFileEditingContextReader(ctx, selected, func(_ context.Context, rows graph.FileEditingContextRows) error {
+	err := graph.WithFileEditingContextReader(scopeCtx, selected, func(_ context.Context, rows graph.FileEditingContextRows) error {
 		if core != nil {
 			rows = &editingContextCoreRows{FileEditingContextRows: rows, core: core}
 		}
 		return consume(rows)
 	})
-	if err != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err == nil {
+		return nil
+	}
+	if callerErr := ctx.Err(); callerErr != nil {
+		return callerErr
+	}
+	// A revision refusal stays authoritative if only the store scope
+	// expires while returning it.
+	if scopeErr := scopeCtx.Err(); scopeErr != nil && !errors.Is(err, graph.ErrContractProjectionStale) {
+		return scopeErr
 	}
 	return err
 }

@@ -2,11 +2,13 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -47,6 +49,93 @@ func TestDeadCodeScopedPagesPreserveGenerationAndGlobalIncoming(t *testing.T) {
 		crossGenerationDead := slices.ContainsFunc(got, func(n *graph.Node) bool { return n.ID == "repo/cross-generation" })
 		require.Equal(t, generation == 0, crossGenerationDead, "only same-generation incoming edges count, regardless of caller repo")
 		require.Len(t, slices.Collect(h.NodesByKindInRepos(graph.KindFile, []string{"repo"})), 14)
+	}
+}
+
+func TestDeadCodeScopedPagesUseExplicitReaderPool(t *testing.T) {
+	previous := deadCodePageSize
+	deadCodePageSize = 2
+	t.Cleanup(func() { deadCodePageSize = previous })
+
+	s, _ := openTempStore(t)
+	stopStoreBackgroundReaders(s)
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{
+		{ID: "repo/a", Name: "baseA", Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws"},
+		{ID: "repo/base", Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws"},
+	}, []*graph.Edge{{From: "repo/base", To: "repo/a", Kind: graph.EdgeCalls}}))
+	selected := s.AtGeneration(4)
+	require.NoError(t, selected.AddBatchChecked([]*graph.Node{
+		{ID: "repo/a", Name: "selectedA", Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws"},
+		{ID: "repo/b", Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws"},
+		{ID: "repo/z", Name: "selectedZ", Kind: graph.KindFunction, RepoPrefix: "repo", WorkspaceID: "ws"},
+		{ID: "other/caller", Kind: graph.KindFunction, RepoPrefix: "other", WorkspaceID: "outside"},
+	}, []*graph.Edge{{From: "other/caller", To: "repo/b", Kind: graph.EdgeCalls}}))
+
+	kinds := []graph.NodeKind{graph.KindFunction}
+	incoming := map[graph.NodeKind][]graph.EdgeKind{graph.KindFunction: {graph.EdgeCalls}}
+	scope := graph.NodeScope{WorkspaceID: "ws"}
+	exclude := graph.DeadCodeCandidateExclusions{Stubs: true, External: true}
+
+	for _, tc := range []struct {
+		name       string
+		held       *sql.DB
+		background bool
+		wantQueue  bool
+	}{
+		{name: "bound progresses with interactive held", held: s.db, background: true},
+		{name: "bound waits with background held", held: s.backgroundDB, background: true, wantQueue: true},
+		{name: "ordinary progresses with background held", held: s.backgroundDB},
+		{name: "ordinary waits with interactive held", held: s.db, wantQueue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			defer release()
+			before := tc.held.Stats().WaitCount
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			if tc.background {
+				ctx = graph.WithBackgroundReadPool(ctx)
+			}
+			reader := graph.BindReadContext(selected, ctx).(graph.FilteredNodeScopedDeadCodeReader)
+			type result struct {
+				nodes []*graph.Node
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				nodes, err := reader.DeadCodeCandidatesInScopeFiltered(kinds, incoming, nil, scope, graph.OutlineEdgeFilter{}, exclude)
+				done <- result{nodes: nodes, err: err}
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				for range done {
+				}
+			}()
+
+			waitForCondition(t, "scoped verdict and hydration result or physical pool queue", func() bool {
+				return len(done) != 0 || tc.held.Stats().WaitCount > before
+			})
+			queued := tc.held.Stats().WaitCount > before
+			require.Equal(t, tc.wantQueue, queued, "dead-code SQL queued at the wrong physical pool")
+			if queued {
+				release()
+			}
+			got := <-done
+			require.NoError(t, got.err)
+			var names []string
+			for _, node := range got.nodes {
+				names = append(names, node.Name)
+			}
+			require.Equal(t, []string{"selectedA", "selectedZ"}, names)
+
+			if tc.held == s.backgroundDB && !queued {
+				rows, err := selected.GetNodeKindsByIDsContext(ctx, []string{"repo/a", "repo/base"})
+				require.NoError(t, err)
+				require.Equal(t, graph.KindFunction, rows["repo/a"].Kind)
+				require.NotContains(t, rows, "repo/base")
+				require.Equal(t, tc.held.Stats().MaxOpenConnections, tc.held.Stats().InUse)
+			}
+		})
 	}
 }
 

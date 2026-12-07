@@ -143,7 +143,7 @@ func (s *Store) deadCodeVerdictPage(ctx context.Context, q string, args ...any) 
 }
 
 func (s *Store) scanDeadCodeVerdictPage(ctx context.Context, q string, args ...any) ([]string, int, string, error) {
-	rows, err := outlineRows(ctx, s.db, outlineQuery{sql: q, args: args})
+	rows, err := outlineRows(ctx, s.readPool(), outlineQuery{sql: q, args: args})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 0, "", ctx.Err()
@@ -201,7 +201,7 @@ func (s *Store) nodesByIDsOrdered(ctx context.Context, ids []string) ([]*graph.N
 		end := minInt(i+lookupChunkSize, len(ids))
 		chunk := ids[i:end]
 		q := `SELECT ` + lookupNodeCols + ` FROM ` + nodesByIDSource + ` WHERE id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ? ORDER BY id`
-		page, _, _, err := s.scanNodePage(ctx, q, append(toAnyArgs(chunk), s.viewGen)...)
+		page, _, _, err := scanNodePage(ctx, s.readPool(), q, append(toAnyArgs(chunk), s.viewGen)...)
 		out = append(out, page...)
 		if err != nil {
 			return out, err

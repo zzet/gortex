@@ -119,7 +119,8 @@ func ensureTrailingSlash(s string) string {
 // repo identity (indexer.DetectIdentity → NormalizeRemoteURL canonical
 // form), then falls back to `git remote get-url origin` through gitcmd.
 func resolveSlug(ctx context.Context, repoDir string) (owner, repo string, err error) {
-	if id, idErr := indexer.DetectIdentity(repoDir); idErr == nil && id != nil {
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
+	if id, idErr := indexer.DetectIdentityContext(ctx, repoDir); idErr == nil && id != nil {
 		if o, r, ok := ownerRepoFrom(id.CanonicalID); ok {
 			return o, r, nil
 		}

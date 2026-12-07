@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -39,10 +40,11 @@ const (
 // AddBatch calls. Store.writeMu protects the production instance; tests and
 // compatibility helpers may use a stack-local zero value.
 type jsonbIngestBuffers struct {
-	payload bytes.Buffer
-	blobs   bytes.Buffer
-	args    []any
-	encoder *json.Encoder
+	payload     bytes.Buffer
+	blobs       bytes.Buffer
+	args        []any
+	encoder     *json.Encoder
+	edgeEncoder *jsontext.Encoder
 }
 
 func (buffers *jsonbIngestBuffers) reset(argsCapacity int) {
@@ -76,6 +78,7 @@ func (buffers *jsonbIngestBuffers) trim() {
 	if buffers.payload.Cap() > jsonbIngestRetainedCapacity {
 		buffers.payload = bytes.Buffer{}
 		buffers.encoder = nil
+		buffers.edgeEncoder = nil
 	}
 	if buffers.blobs.Cap() > jsonbIngestRetainedCapacity {
 		buffers.blobs = bytes.Buffer{}
@@ -138,15 +141,9 @@ SELECT
 	json_extract(row.value, '$[15]')
 FROM jsonb_each(jsonb(?1)) AS row`
 
-// jsonbNodeMetaIndex / jsonbEdgeMetaIndex are the offsets of the metadata BLOB
-// argument inside the rows appendNodeInsertArgs / appendEdgeInsertArgs build —
-// the element the encoder splits into the (offset, length) pair above. Named
-// rather than inlined at the call sites so the two SQL statements and the
-// encoder cannot drift apart silently.
-const (
-	jsonbNodeMetaIndex = 30
-	jsonbEdgeMetaIndex = 11
-)
+// jsonbNodeMetaIndex is the metadata BLOB argument in appendNodeInsertArgs.
+// The encoder splits it into the (offset, length) pair above.
+const jsonbNodeMetaIndex = 30
 
 // jsonbIngestEnabled is the operator kill switch: GORTEX_SQLITE_JSONB_INGEST=0
 // (or "false") forces the placeholder writer everywhere.
@@ -251,6 +248,10 @@ func appendJSONBIngestRow(buffers *jsonbIngestBuffers, row []any, metaIndex, row
 		buffers.payload.Truncate(rowStart)
 		return false, err
 	}
+	return finishJSONBIngestRow(buffers, rowStart, rows, meta)
+}
+
+func finishJSONBIngestRow(buffers *jsonbIngestBuffers, rowStart, rows int, meta []byte) (bool, error) {
 	encodedEnd := buffers.payload.Len()
 	if encodedEnd <= rowStart || buffers.payload.Bytes()[encodedEnd-1] != '\n' {
 		buffers.payload.Truncate(rowStart)
@@ -263,7 +264,7 @@ func appendJSONBIngestRow(buffers *jsonbIngestBuffers, row []any, metaIndex, row
 		buffers.payload.Truncate(rowStart)
 		return false, nil
 	}
-	if metaPresent {
+	if meta != nil {
 		buffers.blobs.Write(meta)
 	}
 	return true, nil
@@ -301,7 +302,7 @@ func nextJSONBNodePayloadContext(ctx context.Context, buffers *jsonbIngestBuffer
 }
 
 func nextJSONBEdgePayloadContext(ctx context.Context, buffers *jsonbIngestBuffers, viewGen int64, edges []*graph.Edge, start int) (jsonPayload, blobPayload []byte, next, rows int, err error) {
-	buffers.reset(edgeInsertParams + 1)
+	buffers.reset(0)
 	pos := start
 	for pos < len(edges) && rows < jsonbIngestEdgeRows {
 		if err := ctx.Err(); err != nil {
@@ -312,12 +313,7 @@ func nextJSONBEdgePayloadContext(ctx context.Context, buffers *jsonbIngestBuffer
 			pos++
 			continue
 		}
-		args, appendErr := appendEdgeInsertArgs(buffers.args[:0], viewGen, edge)
-		if appendErr != nil {
-			return nil, nil, start, 0, appendErr
-		}
-		buffers.args = args
-		added, appendErr := appendJSONBIngestRow(buffers, args, jsonbEdgeMetaIndex, rows)
+		added, appendErr := appendJSONBEdgeRow(buffers, viewGen, edge, rows)
 		if appendErr != nil {
 			return nil, nil, start, 0, appendErr
 		}
@@ -352,7 +348,7 @@ func insertNodeChunksJSONBTxWithBuffers(
 	returnChanged bool,
 	buffers *jsonbIngestBuffers,
 ) (rowsChanged, statements int, changedIDs map[string]int, err error) {
-	return insertNodeChunksJSONBTxWithBuffersContext(context.Background(), tx, viewGen, nodes, returnChanged, buffers)
+	return insertNodeChunksJSONBTxWithBuffersContext(context.Background(), tx, viewGen, nodes, returnChanged, buffers, nil)
 }
 
 func insertNodeChunksJSONBTxWithBuffersContext(
@@ -362,10 +358,14 @@ func insertNodeChunksJSONBTxWithBuffersContext(
 	nodes []*graph.Node,
 	returnChanged bool,
 	buffers *jsonbIngestBuffers,
+	observed *sqliteTargetNodeChanges,
 ) (rowsChanged, statements int, changedIDs map[string]int, err error) {
 	query := jsonbNodeIngestSQL
 	if returnChanged {
 		query += " RETURNING id"
+		if observed != nil {
+			query += ", file_path"
+		}
 		changedIDs = make(map[string]int)
 	}
 	stmt, err := tx.PrepareContext(ctx, query)
@@ -391,7 +391,7 @@ func insertNodeChunksJSONBTxWithBuffersContext(
 			}
 			for returned.Next() {
 				var id string
-				if scanErr := returned.Scan(&id); scanErr != nil {
+				if scanErr := observed.scan(returned, &id); scanErr != nil {
 					_ = returned.Close()
 					return rowsChanged, statements, changedIDs, scanErr
 				}

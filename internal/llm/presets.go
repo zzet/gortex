@@ -61,6 +61,17 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Infer (https://infer.flow7.org/docs) is an OpenAI-compatible API;
+	// model ids are "infer/<model>:<route>", where the route (low-cost,
+	// balanced, stable, official) picks the price tier (list: the public
+	// catalog at https://infer.flow7.org/api/public/catalog).
+	"infer": {
+		BaseURL:       "https://infer.flow7.org/v1",
+		Model:         "infer/gpt-6.1-terra:low-cost",
+		APIKeyEnv:     "INFER_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// llm.buzz (https://llm.buzz) is an OpenAI-compatible gateway; model
 	// ids carry a vendor prefix (list: GET /api/v1/models).
 	"llm-buzz": {
@@ -77,6 +88,16 @@ var gatewayPresets = map[string]CustomProvider{
 		Model:         "qwen/qwen3.8-flash",
 		APIKeyEnv:     "LLMTR_API_KEY",
 		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
+	// Morse (https://trymorse.ai/inference/docs) is a private
+	// OpenAI-compatible API whose catalog includes uncensored open-weight
+	// models; model ids carry a vendor prefix (list: GET /v1/models).
+	"morse": {
+		BaseURL:       "https://inference.trymorse.ai/v1",
+		Model:         "deepseek-ai/deepseek-v4.1-flash-uncensored",
+		APIKeyEnv:     "MORSE_API_KEY",
+		SchemaMode:    "prompt", // this model doesn't list response_format or structured_outputs in GET /v1/models
 		PromptProfile: "frontier",
 	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible

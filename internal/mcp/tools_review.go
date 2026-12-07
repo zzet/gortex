@@ -56,7 +56,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main). Selects the changeset as `git diff base...HEAD`. Alias for scope=compare + base_ref=base.")),
 			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main). `base` takes precedence when both are set.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
-			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review off-disk (the pasted-diff path). When set, no git command runs and `scope`/`base` are ignored.")),
+			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review (no git runs; `scope`/`base` ignored). Rulepack and impact run when matched.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithBoolean("use_llm", mcp.Description("Engage the LLM review phase (graph-grounded rulepack findings always run). Requires a configured LLM provider; ignored when none is available. Default: false.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
@@ -72,7 +72,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main). Selects the changeset as `git diff base...HEAD`. Alias for scope=compare + base_ref=base.")),
 			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main). `base` takes precedence when both are set.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
-			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review off-disk (the pasted-diff path). When set, no git command runs and `scope`/`base` are ignored. Contract/guard/test gates that need indexed symbols are skipped for a pasted diff.")),
+			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review (no git runs; `scope`/`base` ignored). Rulepack and graph gates run when matched.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithBoolean("use_llm", mcp.Description("Engage the LLM review phase (graph-grounded rulepack findings always run). Requires a configured LLM provider; ignored when none is available. Default: false.")),
 			mcp.WithBoolean("include_pack", mcp.Description("Include the tiered review pack (changed symbols as diff hunks, direct callers as full source, the rest as an outline). Default: false.")),
@@ -109,7 +109,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithNumber("number", mcp.Required(), mcp.Description("The PR / MR number to post comments on.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree + token (multi-repo mode).")),
 			mcp.WithString("findings", mcp.Description("JSON array of review findings to post (from a prior review / review_pack call). When omitted, the review rulepack runs over the changeset to produce findings.")),
-			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review off-disk when deriving findings (the pasted-diff path). Ignored when `findings` is supplied.")),
+			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review when deriving findings (no git runs). Ignored when `findings` is supplied.")),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main) selecting the changeset when deriving findings. Alias for scope=compare + base_ref=base.")),
 			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main) when deriving findings.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope when deriving findings: unstaged (default), staged, all, or compare.")),
@@ -502,7 +502,7 @@ func (s *Server) rawFileDiff(ctx context.Context, repoRoot, scope, baseRef, file
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	out, err := gitcmd.Run(ctx, repoRoot, args...)
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	if err != nil {
 		// An empty diff for a path is not an error (e.g. mode-only change).
 		if len(out) == 0 {
@@ -554,58 +554,61 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError("no graph available — index a repo first"), nil
 	}
 
-	diffText := strings.TrimSpace(req.GetString("diff", ""))
+	diffText, diffProvided, err := parseDiffArg(req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	scope, baseRef := siblingDiffScope(req)
 
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	repoRoot, repoPrefix := s.diffRepoScope(ctx, repo)
 	// An on-disk review needs a working tree; a pasted-diff review does not.
-	if repoRoot == "" && diffText == "" {
+	if repoRoot == "" && !diffProvided {
 		return mcp.NewToolResultError("could not resolve a repository root for the changeset diff"), nil
 	}
 
-	// Compute the deterministic rulepack matches over the changed files, and the
-	// per-changed-symbol impact map, from the on-disk changeset. For a pasted
-	// diff there is no git changeset to scan, so both stay empty and review.Run
-	// degrades to the diff-window substrate.
-	var (
-		rulepack     []astquery.Match
-		impact       map[string]*analysis.ImpactResult
-		changedFiles []string
-	)
-	if diffText == "" {
-		diff, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		allowedRepos, err := s.resolveRepoFilter(ctx, req)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		rulepack = s.reviewRulepackMatches(ctx, diff.ChangedFiles, analysis.RepoRelativePath, repoPrefix, allowedRepos)
-		impact = s.reviewImpact(ctx, diff.ChangedSymbols)
-		changedFiles = diff.ChangedFiles
-	}
-
-	// LLM seam: a closure over the optional LLM service's Generate, gated on the
-	// caller's use_llm and the service actually being enabled. nil disables the
-	// LLM phases entirely — review.Run then carries only rulepack findings.
+	// LLM seam: resolve before prepareReviewChangeset so ChangeView and
+	// reconstructed pack sources are only built when the LLM phase is active.
 	useLLM := requestBoolDefault(req, "use_llm", false)
 	gen := s.reviewLLMGenWithUsage(useLLM)
+	llmActive := useLLM && gen != nil
 
+	prep, err := s.prepareReviewChangeset(ctx, req, reviewChangesetOpts{
+		repoRoot:        repoRoot,
+		repoPrefix:      repoPrefix,
+		scope:           scope,
+		baseRef:         baseRef,
+		diffText:        diffText,
+		diffProvided:    diffProvided,
+		needImpact:      true,
+		needChangeView:  llmActive,
+		needPackSources: llmActive,
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	ruleRoot := ""
+	if prep.diskReadAllowed {
+		ruleRoot = repoRoot
+	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.RunWithUsage(ctx, s.readerFor(ctx), gen, s.reviewPricing(), review.Options{
-		RepoRoot:        repoRoot,
+		RepoRoot:        ruleRoot,
 		RepoPrefix:      repoPrefix,
-		CoverageKnown:   s.coverageKnownForDiff(ctx, repoPrefix, changedFiles),
+		CoverageKnown:   prep.coverageKnown,
 		Scope:           scope,
 		BaseRef:         baseRef,
 		Diff:            diffText,
-		RulepackMatches: rulepack,
-		Impact:          impact,
-		Rules:           s.reviewRuleResolver(repoRoot),
+		DiffProvided:    diffProvided,
+		DiffResult:      prep.diff,
+		ChangeView:      prep.changeView,
+		Checks:          prep.checks,
+		RulepackMatches: prep.rulepack,
+		Impact:          prep.impact,
+		Rules:           s.reviewRuleResolver(ruleRoot),
 		Config:          s.reviewConfig(repo),
-		UseLLM:          useLLM && gen != nil,
+		UseLLM:          llmActive,
 		TokenBudget:     intArg(req.GetArguments(), "max_tokens", 0),
 		Suppressions:    suppStore,
 		RepoKey:         suppRepoKey,
@@ -617,7 +620,8 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 	payload := reviewPayload(report)
 
 	if s.isGCX(ctx, req) {
-		return s.gcxResponseWithBudget(req)(encodeReview(payload))
+		budget, _ := gcxPayloadBudget(req)
+		return s.gcxResponseWithBudget(req)(encodeReview(payload, budget))
 	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(payload)
@@ -626,66 +630,14 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 }
 
 // reviewRulepackMatches runs the graph-grounded review detector bundle over just
-// the changed files and returns the surviving matches. It mirrors the analyze
-// review path (DetectorsByCategory("review") + GroundReviewMatches) but narrows
-// the AST targets to the changeset so the review tool only flags changed code.
-//
-// repoPrefix bridges the two path vocabularies the narrowing spans: git names
-// changed files relative to the working tree while the graph keys every file
-// node "<prefix>/<rel>". Matches come back repo-relative — the spelling that
-// rule resolution, the per-file risk ranking, and the forge comment API speak.
-//
-// domain declares which vocabulary changedFiles is spelled in, because the two
-// overlap and cannot be recovered by inspection — see reviewChangedGraphPaths.
+// the changed files and returns the surviving matches. It resolves targets in
+// O(len(changedFiles)) via 1-row PK GetNode lookup (falling back to GetFileNodes
+// on PK miss), reads each file once through a repository-rooted descriptor,
+// and runs all review detectors in single-parse RunBundle passes.
 func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) []astquery.Match {
-	bundle := astquery.DetectorsByCategory("review")
-	if len(bundle) == 0 {
+	collected := s.runReviewRulepackChangedFiles(ctx, changedFiles, domain, repoPrefix, allowedRepos)
+	if len(collected) == 0 {
 		return nil
-	}
-
-	allTargets, err := s.buildASTTargets(ctx, "", "", allowedRepos)
-	if err != nil || len(allTargets) == 0 {
-		return nil
-	}
-
-	// Narrow to the changed-file set so the rulepack only scans the changeset,
-	// not the whole repository.
-	changed := reviewChangedGraphPaths(changedFiles, domain, repoPrefix)
-	if len(changed) == 0 {
-		return nil
-	}
-	targets := make([]astquery.Target, 0, len(allTargets))
-	for _, t := range allTargets {
-		// Normalize, do not Clean. A graph path is "<prefix>/" + the rest in
-		// native separators, so filepath.Clean rewrites the prefix slash on
-		// Windows ("repo-a/pkg\widget.go" -> "repo-a\pkg\widget.go") and the
-		// key the changeset built no longer matches. graphpath.Norm is the
-		// canonical comparison form and is the identity on POSIX.
-		if changed[graphpath.Norm(t.GraphPath)] {
-			targets = append(targets, t)
-		}
-	}
-	if len(targets) == 0 {
-		return nil
-	}
-
-	detectorNames := make([]string, len(bundle))
-	for i, d := range bundle {
-		detectorNames[i] = d.Name
-	}
-	bundleResults, _ := astquery.RunBundle(ctx, astquery.BundleOptions{
-		Detectors:    detectorNames,
-		Targets:      targets,
-		Resolver:     astquery.DefaultLanguageResolver,
-		Limit:        5000,
-		ExcludeTests: true,
-	})
-	var collected []astquery.Match
-	for _, dr := range bundleResults {
-		if dr.Err != nil {
-			continue
-		}
-		collected = append(collected, dr.Result.Matches...)
 	}
 
 	// Graph-grounding post-pass: drop the N+1 / check-then-act rows the resolved
@@ -842,20 +794,23 @@ func nodeIsTestSymbol(n *graph.Node) bool {
 // The probe behind it is per-repo and shared by every session, so the verdict
 // is the base corpus's; under a view the response says so.
 func (s *Server) coverageKnownForDiff(ctx context.Context, repoPrefix string, changedFiles []string) bool {
+	needed := map[string]bool{}
+	for _, f := range changedFiles {
+		if lang, ok := testLangByExt[strings.ToLower(filepath.Ext(f))]; ok {
+			needed[lang] = true
+		}
+	}
+	if len(needed) == 0 {
+		return false
+	}
 	langs := s.testLangsIndexed(repoPrefix)
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph)
-	sawCode := false
-	for _, f := range changedFiles {
-		lang, ok := testLangByExt[strings.ToLower(filepath.Ext(f))]
-		if !ok {
-			continue
-		}
-		sawCode = true
+	for lang := range needed {
 		if !langs[lang] {
 			return false
 		}
 	}
-	return sawCode
+	return true
 }
 
 // reviewImpact builds the per-changed-symbol blast-radius map review.Run uses to
@@ -999,16 +954,7 @@ func reviewPayload(report *review.ReviewReport) map[string]any {
 			}
 			commentRows = append(commentRows, row)
 		}
-		for _, fr := range report.FileRisk {
-			fileRisk = append(fileRisk, map[string]any{
-				"file":      fr.File,
-				"risk":      fr.Risk,
-				"findings":  fr.Findings,
-				"affected":  fr.Affected,
-				"symbols":   fr.Symbols,
-				"uncovered": fr.Uncovered,
-			})
-		}
+		fileRisk = reviewFileRiskPayload(report.FileRisk)
 	}
 
 	payload := map[string]any{
@@ -1025,6 +971,9 @@ func reviewPayload(report *review.ReviewReport) map[string]any {
 	// the whole stats block.
 	if report != nil {
 		payload["gate"] = report.Stats.Gate
+		if report.Checks != nil {
+			payload["checks"] = report.Checks
+		}
 	}
 	// The per-review cost block is present only when the review ran through the
 	// usage-aware seam (it always does now), so include it whenever non-nil.
@@ -1091,6 +1040,8 @@ type reviewEnvelope struct {
 	// Cost is the per-review token + USD accounting. Nil only when no
 	// usage-aware seam ran (cannot happen on the live path now).
 	Cost *review.CostBreakdown `json:"cost,omitempty"`
+	// Checks records deterministic rulepack and graph-impact check execution status.
+	Checks *review.ReviewChecks `json:"checks,omitempty"`
 }
 
 // reviewPreview is the cost-bounded speculative-edit preview run for a single
@@ -1131,35 +1082,44 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("no graph available — index a repo first"), nil
 	}
 
-	diffText := strings.TrimSpace(req.GetString("diff", ""))
+	diffText, diffProvided, err := parseDiffArg(req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	scope, baseRef := siblingDiffScope(req)
 
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	repoRoot, repoPrefix := s.diffRepoScope(ctx, repo)
-	if repoRoot == "" && diffText == "" {
+	if repoRoot == "" && !diffProvided {
 		return mcp.NewToolResultError("could not resolve a repository root for the changeset diff"), nil
 	}
 
-	// Enumerate the changeset (on-disk path only — a pasted diff has no graph
-	// changeset, so the gates that need indexed symbols are skipped).
-	var (
-		diff     *analysis.DiffResult
-		rulepack []astquery.Match
-		impact   map[string]*analysis.ImpactResult
-		ids      []string
-	)
-	if diffText == "" {
-		d, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		diff = d
-		allowedRepos, err := s.resolveRepoFilter(ctx, req)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		rulepack = s.reviewRulepackMatches(ctx, diff.ChangedFiles, analysis.RepoRelativePath, repoPrefix, allowedRepos)
-		impact = s.reviewImpact(ctx, diff.ChangedSymbols)
+	// Resolve LLM and pack flags before prepareReviewChangeset so pack sources
+	// are retained only when needed.
+	useLLM := requestBoolDefault(req, "use_llm", false)
+	gen := s.reviewLLMGenWithUsage(useLLM)
+	llmActive := useLLM && gen != nil
+	includePack := requestBoolDefault(req, "include_pack", false)
+
+	prep, err := s.prepareReviewChangeset(ctx, req, reviewChangesetOpts{
+		repoRoot:        repoRoot,
+		repoPrefix:      repoPrefix,
+		scope:           scope,
+		baseRef:         baseRef,
+		diffText:        diffText,
+		diffProvided:    diffProvided,
+		needImpact:      true,
+		needChangeView:  true,
+		needPackSources: llmActive || includePack,
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	diff := prep.diff
+	impact := prep.impact
+	var ids []string
+	if diff != nil && prep.repoAllowed {
 		for _, cs := range diff.ChangedSymbols {
 			if cs.ID != "" {
 				ids = append(ids, cs.ID)
@@ -1175,22 +1135,28 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	// are none.
 	testTargets := s.reviewTestTargets(ctx, ids)
 
-	// The review report (deterministic rulepack always; LLM phase gated).
-	useLLM := requestBoolDefault(req, "use_llm", false)
-	gen := s.reviewLLMGenWithUsage(useLLM)
+	ruleRoot := ""
+	if prep.diskReadAllowed {
+		ruleRoot = repoRoot
+	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.RunWithUsage(ctx, s.readerFor(ctx), gen, s.reviewPricing(), review.Options{
-		RepoRoot:        repoRoot,
+		RepoRoot:        ruleRoot,
 		RepoPrefix:      repoPrefix,
-		CoverageKnown:   len(testTargets) > 0 || (diff != nil && s.coverageKnownForDiff(ctx, repoPrefix, diff.ChangedFiles)),
+		CoverageKnown:   len(testTargets) > 0 || prep.coverageKnown,
 		Scope:           scope,
 		BaseRef:         baseRef,
 		Diff:            diffText,
-		RulepackMatches: rulepack,
+		DiffProvided:    diffProvided,
+		DiffResult:      diff,
+		ChangeView:      prep.changeView,
+		Checks:          prep.checks,
+		IncludePack:     includePack,
+		RulepackMatches: prep.rulepack,
 		Impact:          impact,
-		Rules:           s.reviewRuleResolver(repoRoot),
+		Rules:           s.reviewRuleResolver(ruleRoot),
 		Config:          s.reviewConfig(repo),
-		UseLLM:          useLLM && gen != nil,
+		UseLLM:          llmActive,
 		TokenBudget:     intArg(req.GetArguments(), "max_tokens", 0),
 		Suppressions:    suppStore,
 		RepoKey:         suppRepoKey,
@@ -1223,20 +1189,22 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	verdict = optionalContractReviewVerdict(verdict, contractConsumerStatusFromContext(ctx))
 
-	// Per-symbol semantic classification, graph-grounded on the diff-hunk text.
-	var changeView *review.ChangeView
-	if diff != nil {
-		changeView = s.reviewChangeView(ctx, repoRoot, repoPrefix, scope, baseRef)
-	}
+	// Per-symbol semantic classification, graph-grounded on the diff-hunk text
+	// using the already-prepared ChangeView (zero extra git spawns).
+	changeView := prep.changeView
 	changedSyms := s.classifyChangedSymbols(ctx, diff, changeView, impact)
 
 	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff))
 
 	// Cost bound: run a speculative preview_edit for the high-risk (d=1-heavy)
-	// changed symbols only — never the whole changeset.
-	previews, previewErr := s.highRiskPreviews(ctx, diff, impact)
-	if previewErr != nil {
-		return nil, previewErr
+	// changed symbols only — skipped when disk reads are disallowed (e.g. git_ref).
+	var previews []reviewPreview
+	if prep.diskReadAllowed {
+		var previewErr error
+		previews, previewErr = s.highRiskPreviews(ctx, diff, impact)
+		if previewErr != nil {
+			return nil, previewErr
+		}
 	}
 
 	// Privacy-safe risk receipt over the whole changeset.
@@ -1259,15 +1227,21 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 		Depth:               report.Depth,
 		Gate:                report.Stats.Gate,
 		Cost:                report.Cost,
+		Checks:              report.Checks,
 	}
-	if requestBoolDefault(req, "include_pack", false) {
-		env.Pack = s.buildReviewPack(ctx, diff, changeView, impact, intArg(req.GetArguments(), "max_tokens", 0))
+	if includePack {
+		if report.Pack != nil {
+			env.Pack = report.Pack
+		} else {
+			env.Pack = s.buildReviewPack(ctx, diff, changeView, impact, intArg(req.GetArguments(), "max_tokens", 0))
+		}
 	}
 
 	payload := reviewPackPayload(env)
 
 	if s.isGCX(ctx, req) {
-		return s.gcxResponseWithBudget(req)(encodeReviewPack(payload))
+		budget, _ := gcxPayloadBudget(req)
+		return s.gcxResponseWithBudget(req)(encodeReviewPack(payload, budget))
 	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(payload)
@@ -1301,20 +1275,6 @@ func (s *Server) classifyChangedSymbols(ctx context.Context, diff *analysis.Diff
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
-}
-
-// reviewChangeView builds the ChangeView the classify/pack rendering reads its
-// diff-hunk text from, over the same working tree, prefix and diff range as the
-// changeset. Errors degrade to a nil view (the renderers tolerate it).
-func (s *Server) reviewChangeView(ctx context.Context, repoRoot, repoPrefix, scope, baseRef string) *review.ChangeView {
-	if repoRoot == "" {
-		return nil
-	}
-	view, err := review.BuildChangeView(s.readerFor(ctx), repoRoot, repoPrefix, scope, baseRef)
-	if err != nil {
-		return nil
-	}
-	return view
 }
 
 // reviewTestTargets walks the impacted symbols to their covering test files,
@@ -1406,6 +1366,9 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 // yields the symbol's broken-callers / impact preview without changing disk. Only
 // nodes with a known range under the indexed root are eligible.
 func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.WorkspaceEdit, bool) {
+	if requestReadsCommittedTree(ctx) {
+		return lsp.WorkspaceEdit{}, false
+	}
 	// Base read on purpose: this range is the "before" side the simulation
 	// is compared against.
 	n := s.graph.GetNode(id)
@@ -1539,6 +1502,30 @@ func cleanPathMCP(p string) string {
 	return filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
 }
 
+// reviewFileRiskPayload keeps legacy and compact review rows in sync. The
+// existing counters stay present even when zero.
+func reviewFileRiskPayload(risks []review.FileRisk) []map[string]any {
+	rows := make([]map[string]any, 0, len(risks))
+	for _, fr := range risks {
+		row := map[string]any{
+			"file":      fr.File,
+			"risk":      fr.Risk,
+			"findings":  fr.Findings,
+			"affected":  fr.Affected,
+			"symbols":   fr.Symbols,
+			"uncovered": fr.Uncovered,
+		}
+		if fr.RiskDriver != nil {
+			row["risk_driver"] = fr.RiskDriver
+		}
+		if len(fr.UncoveredByKind) != 0 {
+			row["uncovered_by_kind"] = fr.UncoveredByKind
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 // reviewPackPayload projects the envelope onto the wire map shape. The map form
 // keeps the GCX / TOON encoders and the byte/token budget machinery on the same
 // path as the rest of the review surface.
@@ -1552,17 +1539,7 @@ func reviewPackPayload(env reviewEnvelope) map[string]any {
 			"risk":  c.Risk,
 		})
 	}
-	fileRisk := make([]map[string]any, 0, len(env.FileRisk))
-	for _, fr := range env.FileRisk {
-		fileRisk = append(fileRisk, map[string]any{
-			"file":      fr.File,
-			"risk":      fr.Risk,
-			"findings":  fr.Findings,
-			"affected":  fr.Affected,
-			"symbols":   fr.Symbols,
-			"uncovered": fr.Uncovered,
-		})
-	}
+	fileRisk := reviewFileRiskPayload(env.FileRisk)
 	findings := make([]map[string]any, 0, len(env.Findings))
 	for _, f := range env.Findings {
 		findings = append(findings, map[string]any{
@@ -1600,6 +1577,9 @@ func reviewPackPayload(env reviewEnvelope) map[string]any {
 	}
 	if cost := reviewCostMap(env.Cost); cost != nil {
 		payload["cost"] = cost
+	}
+	if env.Checks != nil {
+		payload["checks"] = env.Checks
 	}
 	if env.Contracts != nil {
 		payload["contracts"] = env.Contracts

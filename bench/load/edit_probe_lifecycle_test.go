@@ -8,8 +8,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	toon "github.com/toon-format/toon-go"
 )
 
 func editProbeCreateDeleteCorpus(t *testing.T) Corpus {
@@ -120,6 +124,145 @@ func TestEditProbeDeleteActivatedBeforeItsCreateCompletes(t *testing.T) {
 		if record := run.states[i].record; record.Outcome != "complete" || len(record.Errors) != 0 {
 			t.Fatalf("%s did not complete: %+v", step.Sender, record)
 		}
+	}
+}
+
+func TestEditProbeTOONNativeDeleteReservesPostWriteOracleBudget(t *testing.T) {
+	for _, truncated := range []bool{false, true} {
+		name := "complete"
+		if truncated {
+			name = "truncated"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			var dispatch sync.WaitGroup
+			defer func() { cancel(); dispatch.Wait() }()
+
+			c := editProbeCreateDeleteCorpus(t)
+			c.EditOutput = "toon"
+			plan, err := makeEditProbePlan(c, 42, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			create, remove := plan.Steps[0], plan.Steps[1]
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, c.File), []byte(c.EditInitialContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			created := filepath.Join(dir, create.File)
+			disk := editProbeDiskStub(t, c, dir)
+			var creatorWaiting, allowCreate atomic.Bool
+			var beforePolls, afterPolls atomic.Int64
+			padding := strings.Repeat("x", 16<<10)
+			run := newEditProbeStubRun(t, ctx, c, plan, dir, 2, func(frame stubFrame) (any, *rpcError) {
+				reply, rpcErr := disk(frame)
+				args, _ := frame.Params["arguments"].(map[string]any)
+				output, _ := args["output"].(map[string]any)
+				envelope := reply.(map[string]any)
+				if rpcErr != nil || envelope["isError"] == true || output["format"] != "toon" {
+					return reply, rpcErr
+				}
+				text := envelope["content"].([]any)[0].(map[string]any)["text"].(string)
+				var body map[string]any
+				if err := json.Unmarshal([]byte(text), &body); err != nil {
+					t.Error(err)
+					return reply, nil
+				}
+				if frame.Params["name"] == "search" && args["operation"] == "symbols" {
+					_, err := os.Stat(created)
+					switch {
+					case frame.Connection == 2 && !allowCreate.Load():
+						if err == nil {
+							creatorWaiting.Store(true)
+						}
+						body["results"], body["total"] = []any{}, 0
+					case frame.Connection == 3 && err == nil:
+						// A stale pre-delete search can look like complete absence.
+						beforePolls.Add(1)
+						body["results"], body["total"], body["padding"] = []any{}, 0, padding
+					case frame.Connection == 3:
+						afterPolls.Add(1)
+						if truncated {
+							body["truncated"], body["padding"] = true, padding
+						}
+					}
+				}
+				wire, err := toon.Marshal(body)
+				if err != nil {
+					t.Error(err)
+					return reply, nil
+				}
+				return outputWire(string(wire), nil), nil
+			})
+			state := run.states[1]
+			state.rawLimit = 512 << 10
+			run.activate(ctx, create)
+			awaitEditProbeFirstProbe(t, run.states[0])
+			dispatch.Go(func() { run.doEdit(ctx, create) })
+			for !creatorWaiting.Load() {
+				if waitContext(ctx, editProbePeriod) != nil {
+					t.Fatal("create did not reach its held search witness")
+				}
+			}
+			run.activate(ctx, remove)
+			awaitEditProbeFirstProbe(t, state)
+			dispatch.Go(func() { run.doEdit(ctx, remove) })
+
+			// A paused search plateaus even while the predecessor still needs
+			// its own search witness and the created file remains present.
+			for last, steady := int64(0), 0; steady < 5; {
+				if waitContext(ctx, editProbePeriod) != nil {
+					t.Fatal("pre-delete search did not plateau")
+				}
+				current := beforePolls.Load()
+				if current >= 2 && current == last {
+					steady++
+				} else {
+					steady = 0
+				}
+				last = current
+			}
+			if _, err := os.Stat(created); err != nil {
+				t.Fatalf("delete escaped the create dependency: %v", err)
+			}
+			state.mu.Lock()
+			earlySearch := state.record.FirstCorrect["search_visible"]
+			state.mu.Unlock()
+			if earlySearch.Value != nil {
+				t.Fatalf("pre-write absence was scored: %v", earlySearch)
+			}
+			allowCreate.Store(true)
+			dispatch.Wait()
+			state.finishRaw()
+
+			if outcome := run.states[0].record.Outcome; outcome != "complete" {
+				t.Fatalf("create outcome = %s, errors = %v", outcome, run.states[0].record.Errors)
+			}
+			search := state.record.FirstCorrect["search_visible"]
+			if !truncated && (state.record.Outcome != "complete" || search.Value == nil) {
+				t.Fatalf("post-write search was lost: %v, errors = %v", search, state.record.Errors)
+			}
+			if truncated && (state.record.Outcome != "diagnostic_failure" || search.Value != nil || search.Reason != editProbeOracleBudgetReason) {
+				t.Fatalf("truncated post-write search gave wrong verdict: %v, outcome = %s", search, state.record.Outcome)
+			}
+			if !truncated {
+				writeEnd := *state.record.NativeWrite.EndNS - *state.record.StartedNS
+				if *search.Value < float64(writeEnd)/float64(time.Millisecond) {
+					t.Fatalf("search first-correct %.3f ms preceded delete end %s", *search.Value, time.Duration(writeEnd))
+				}
+			}
+			if state.record.FirstCorrect["source"].Value == nil || state.sinkErr != nil || state.rawBytes >= state.rawCap() || beforePolls.Load() < 2 || afterPolls.Load() == 0 {
+				t.Fatalf("phase evidence failed: before=%d after=%d source=%v spool=%v", beforePolls.Load(), afterPolls.Load(), state.record.FirstCorrect["source"], state.sinkErr)
+			}
+			spool := state.sink.(*editProbeHeldSink).data.String()
+			pause := strings.Index(spool, `"event":"oracle_budget_paused"`)
+			write := strings.Index(spool, `"event":"native_write"`)
+			stop := strings.Index(spool, `"event":"oracle_budget_reached"`)
+			if pause < 0 || write <= pause || !strings.Contains(spool, `"phase":"pre_write"`) ||
+				truncated && (stop <= write || !strings.Contains(spool, `"phase":"post_write"`)) || !truncated && stop >= 0 {
+				t.Fatalf("expected pre-write pause and conditional post-write stop: pause=%d write=%d stop=%d", pause, write, stop)
+			}
+		})
 	}
 }
 

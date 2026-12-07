@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/reconcile"
@@ -289,6 +290,7 @@ type checkoutSample struct {
 
 // sampleCheckout reads both halves of a checkout's state in one go.
 func sampleCheckout(ctx context.Context, root string) (checkoutSample, error) {
+	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
 	head, err := gitstate.SampleHEAD(ctx, root)
 	if err != nil {
 		return checkoutSample{}, fmt.Errorf("indexer: sample HEAD of %s: %w", root, err)

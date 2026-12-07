@@ -35,6 +35,8 @@ type requestViewCtxKey struct{}
 // requestView is what one request reads through, plus what the response says
 // about it.
 type requestView struct {
+	// The resolved view alone cannot distinguish automatic and explicit worktree selection.
+	selectedAutomatically     bool
 	sourceFallback            *requestView
 	sourceRequestFreshness    requestFreshness
 	sourceCapabilities        capabilityRequest
@@ -75,6 +77,9 @@ type requestView struct {
 	// routed checkout's root. Empty for a view of a committed tree, which is
 	// the whole difference a filesystem-backed capability turns on.
 	viewRoot string
+	// checkoutRouteBuilding belongs to the selected checkout even when its
+	// core reader falls back to the base corpus.
+	checkoutRouteBuilding bool
 	// suppressBufferOverlay is set only for an unavailable checkout's
 	// primary-base fallback. Grace answers must exclude both persisted dirty
 	// state and session buffers; a normal cold-build fallback may still compose
@@ -1236,6 +1241,18 @@ func (s *Server) viewForSessionCWD(ctx context.Context) (*requestView, error) {
 	if !found {
 		return nil, nil
 	}
+	if checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && s.trackedScopeForCWD(cwd).repoPrefix != "" {
+		// The session stays unresolved until this checkout resolves to its
+		// family, so a query would read nothing. The caller retries instead.
+		scope, err := s.scopeForRegisteredCheckout(ctx, checkout, s.repoPrefixForCheckoutChecked)
+		if err != nil {
+			return s.viewForCWDLookupError("", err)
+		}
+		if !scope.resolved {
+			return nil, graphview.NewViewError(graphview.CodeViewBuilding,
+				fmt.Sprintf("checkout %q is not ready yet; retry after discovery finishes", checkout.CheckoutID))
+		}
+	}
 	if !graphview.ServesAutomaticView(checkout) {
 		return nil, nil
 	}
@@ -1274,9 +1291,9 @@ func (s *Server) requestIsMutationFromContext(ctx context.Context) bool {
 	return name != "" && s.facades.mutatesSource(name)
 }
 
-// A lookup error is not proof that the canonical corpus owns this CWD. Only
-// independent tracked-root metadata may authorize the legacy catalog fallback;
-// an unknown, nested, or automatic sibling checkout must fail closed instead.
+// An exact tracked root can authorize the legacy catalog fallback. A catalog
+// error leaves ownership unresolved for other paths, including descendants
+// whose checkout marker is missing.
 func (s *Server) viewForCWDLookupError(cwd string, err error) (*requestView, error) {
 	if errors.Is(err, indexer.ErrCheckoutMutationStale) || errors.Is(err, indexer.ErrCheckoutRefreshStopped) {
 		return nil, graphview.WrapViewError(graphview.CodeCheckoutInaccessible,
@@ -1297,11 +1314,8 @@ func (s *Server) viewForCWDLookupError(cwd string, err error) (*requestView, err
 	if s.logger != nil {
 		s.logger.Debug("view routing: could not bind the session cwd to a checkout", zap.Error(err))
 	}
-	if s.multiIndexer != nil {
-		_, _, prefix, bound := s.multiIndexer.ScopeForCWD(cwd)
-		if root, found := s.multiIndexer.RepoRoot(prefix); bound && found && checkoutControlRootOwnsPath(root, cwd) == nil {
-			return viewFallback(false, graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}), err)
-		}
+	if s.isTrackedRepoRoot(cwd, s.trackedScopeForCWD(cwd).repoPrefix) {
+		return viewFallback(false, graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}), err)
 	}
 	return nil, graphview.WrapViewError(graphview.CodeCheckoutInaccessible,
 		"checkout lookup failed before a canonical root could be established", err)
@@ -1496,8 +1510,8 @@ func (s *Server) viewForBaseSelector(ctx context.Context, selector graphview.Sel
 //   - content search takes the repository to search as an argument, so the
 //     view pins that argument rather than filtering the answer — see
 //     baseGraphContentReader;
-//   - node kinds by id pass the corpus's rows through the same predicate as
-//     every node lane (GetNodeKindsByIDsContext);
+//   - checked symbol search preserves the repository predicate on names, IDs,
+//     and compact node keys; node kinds by ID use the same predicate;
 //   - file importers, in-edge counts by kind and the BFS hop-set are
 //     recomputed over this reader's own lanes, which is how they apply the
 //     predicate adjacency applies — see view_base_capabilities.go.
@@ -1551,16 +1565,11 @@ func newBaseGraphReader(reader graph.Reader, repoPrefix string) graph.Reader {
 // path is. A node stamped with another repository is never in scope, whatever
 // its path says.
 func (r *baseGraphReader) inScope(node *graph.Node) bool {
-	switch {
-	case node == nil:
-		return false
-	case node.RepoPrefix == r.repoPrefix:
-		return true
-	case node.RepoPrefix == "":
-		return r.pathInScope(node.FilePath)
-	default:
-		return false
-	}
+	return node != nil && r.ownsSearchRepo(node.RepoPrefix, node.FilePath)
+}
+
+func (r *baseGraphReader) ownsSearchRepo(repo, path string) bool {
+	return repo == r.repoPrefix || repo == "" && r.pathInScope(path)
 }
 
 // pathInScope reports whether a repo-prefixed path names a file of this
@@ -1901,7 +1910,10 @@ func (r *baseGraphReader) FindNodesByNameContaining(substr string, limit int) []
 }
 
 func (r *baseGraphReader) GetNodesByIDs(ids []string) map[string]*graph.Node {
-	found := r.base.GetNodesByIDs(ids)
+	return r.keepIDs(r.base.GetNodesByIDs(ids))
+}
+
+func (r *baseGraphReader) keepIDs(found map[string]*graph.Node) map[string]*graph.Node {
 	out := make(map[string]*graph.Node, len(found))
 	for id, node := range found {
 		if r.inScope(node) {
@@ -2345,6 +2357,7 @@ func viewFallback(strict bool, rider *graphview.ViewRider, err error) (*requestV
 		return nil, err
 	}
 	reason := graphview.CodeOf(err)
+	checkoutRouteBuilding := rider.CheckoutID != "" && reason == graphview.CodeViewBuilding
 	if reason == "" {
 		reason = graphview.CodeViewBuilding
 	}
@@ -2352,9 +2365,10 @@ func viewFallback(strict bool, rider *graphview.ViewRider, err error) (*requestV
 		return nil, markErr
 	}
 	return &requestView{
-		kind:     requestViewKindBase,
-		rider:    rider,
-		declared: baseFallbackCompleteness(),
+		kind:                  requestViewKindBase,
+		rider:                 rider,
+		declared:              baseFallbackCompleteness(),
+		checkoutRouteBuilding: checkoutRouteBuilding,
 	}, nil
 }
 
@@ -2555,7 +2569,7 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	// the whole read is over and the pin is still held.
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
-	res = mergeResultMeta(res, map[string]any{"freshness": fields})
+	res = mergeFreshnessResultMeta(res, fields)
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res

@@ -14,6 +14,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
@@ -80,6 +81,36 @@ func TestDecorateResultWithFreshness(t *testing.T) {
 	var obj4 map[string]any
 	require.NoError(t, json.Unmarshal([]byte(text4), &obj4))
 	require.Equal(t, true, obj4["freshness"].(map[string]any)["worktree_mismatch"])
+}
+
+func TestFreshnessErrorRidersPreservePayloadAndMetadata(t *testing.T) {
+	rider := map[string]any{"graph_freshness": "pending", "freshness_scope": "file"}
+	for _, body := range []string{"symbol not found: sample.go::Before", `{"condition":"symbol_not_found","data":{"id":"sample.go::Before"}}`} {
+		res := mcp.NewToolResultError(body)
+		res.Meta = mcp.NewMetaFromMap(map[string]any{"scope_note": "owned"})
+		res = decorateResultWithFreshness(res, rider)
+		res = decorateResultWithFreshness(res, rider)
+		srv := &Server{}
+		ctx := withRequestView(t.Context(), &requestView{rider: &graphview.ViewRider{RequestedView: "base", ActualView: "base", Exact: true}})
+		res = srv.attachViewRider(ctx, res)
+		require.True(t, res.IsError)
+		require.Equal(t, "owned", res.Meta.AdditionalFields["scope_note"])
+		facts := metaFreshness(t, res)
+		require.Equal(t, "pending", facts["graph_freshness"])
+		require.Equal(t, "file", facts["freshness_scope"])
+		require.Equal(t, "base", facts["actual_view"])
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		if json.Valid([]byte(body)) {
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal([]byte(text), &fields))
+			require.Equal(t, "symbol_not_found", fields["condition"])
+			require.Equal(t, "sample.go::Before", fields["data"].(map[string]any)["id"])
+			require.Equal(t, facts, fields["freshness"])
+		} else {
+			require.Equal(t, body+"\nfile: pending (1 files)", text)
+		}
+	}
 }
 
 func TestPathWithin(t *testing.T) {

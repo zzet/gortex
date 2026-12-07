@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
@@ -159,7 +160,7 @@ func (c *CheckoutCoordinator) proveFresh(ctx context.Context, checkout store_sql
 	// Concurrent requests on one checkout therefore share one in-flight
 	// sample instead of queueing for one each — but only a sample that began
 	// after every sharer arrived (SampleSince refuses an older one).
-	sample, err := c.sampler.SampleSince(ctx, proof.Since)
+	sample, err := c.sampler.SampleSince(gitcmd.WithClass(ctx, gitcmd.Interactive), proof.Since)
 	proof.Sample = time.Since(proof.SampledAt)
 	if err != nil {
 		return proof, err

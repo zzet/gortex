@@ -111,7 +111,7 @@ func TestOutlineWarmupCancellationDoesNotWaitForLazyHotspotBuild(t *testing.T) {
 	go func() { defer close(lazyDone); _ = s.getHotspots() }()
 	awaitMaintenanceDone(t, entered)
 	warmStarted = true
-	go func() { defer close(warmDone); _ = s.warmOutlineHotspotsContext(ctx) }()
+	go func() { defer close(warmDone); _, _ = s.warmOutlineHotspotsContext(ctx, false) }()
 	awaitMaintenanceDone(t, ctx.waiting) // Own context actually reached contended wait.
 	cancel()
 	awaitMaintenanceDone(t, warmDone)

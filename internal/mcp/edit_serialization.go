@@ -52,6 +52,9 @@ type mutationReindexOutcome struct {
 	Generation         uint64
 	AppliedGeneration  uint64
 	Err                error
+
+	coalescedByOwnedPublication bool
+
 	// tiers is the immutable snapshot from the existing ticket owner. Never
 	// expose a mutable receipt (and its mutex/history) through an outcome.
 	tiers indexer.MutationTierState
@@ -563,6 +566,9 @@ func (r *mutationReceipt) outcome(pending bool) mutationReindexOutcome {
 		// certifying derived work over bytes the graph never accepted.
 		if r.result.Err == nil && r.result.Reindexed {
 			outcome.DerivedFanout = r.result.DerivedFanout
+			outcome.coalescedByOwnedPublication = r.result.CoalescedByOwnedPublication &&
+				!r.checkoutScoped && r.result.RequestedGeneration == r.generation &&
+				r.result.AppliedGeneration > r.generation
 		}
 		outcome.Pending = false
 	}
@@ -649,6 +655,9 @@ func (s *Server) admitSourceMutations(ctx context.Context, absPath string) (admi
 // awaitSourceMutations performs only the admitted publication wait for a live
 // watcher. Embedded adapters retain their synchronous refresh after unlocking.
 func (s *Server) awaitSourceMutations(ctx context.Context, admission sourceMutationAdmission) mutationReindexOutcome {
+	checkoutID, _ := mutationCheckoutScope(ctx)
+	finishWait := indexer.BeginPublicationWait(ctx, checkoutID, "graph_refresh")
+	defer finishWait()
 	if admission.receipt == nil {
 		if admission.checkout != nil {
 			return s.refreshCheckoutMutation(ctx, admission.inlinePath, admission.checkout)

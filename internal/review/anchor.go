@@ -1,14 +1,15 @@
 package review
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -54,8 +55,274 @@ type FileChange struct {
 // ChangeView is the per-PR/diff view a reviewer grounds against: every changed
 // file with its new-side and old-side lines, keyed by cleaned relative path.
 type ChangeView struct {
-	RepoRoot string
-	ByFile   map[string]*FileChange
+	RepoRoot   string
+	RepoPrefix string
+	ByFile     map[string]*FileChange
+	// Sources holds in-memory reconstructed post-change file bytes keyed by
+	// cleaned repo-relative path (bounded by the request retention cap).
+	Sources map[string][]byte
+	// ReadFile, when non-nil, is the exclusive confined regular-file reader for
+	// files not present in Sources; readFile never falls back to raw os.ReadFile
+	// when ReadFile is set.
+	ReadFile func(relPath string) ([]byte, bool)
+	// LineMaps holds per-file pre-patch -> post-patch edit-block mappings for
+	// Tier 2a unapplied patches.
+	LineMaps map[string]*LineMap
+}
+
+// EditBlock describes one contiguous replacement, deletion, or pure insertion
+// mapping pre-patch lines onto post-patch lines in a Tier 2a unapplied diff.
+type EditBlock struct {
+	OldStart       int
+	OldCount       int
+	NewStart       int
+	NewCount       int
+	CumDeltaBefore int
+}
+
+func (b EditBlock) oldEnd() int {
+	if b.OldCount > 0 {
+		return b.OldStart + b.OldCount - 1
+	}
+	return b.OldStart
+}
+
+// LineMap maps pre-patch (old-side) line numbers and spans onto post-patch
+// (new-side) coordinates in O(log H) time via binary search over sorted
+// non-overlapping EditBlocks.
+type LineMap struct {
+	blocks []EditBlock
+}
+
+// NewLineMap builds a LineMap from the monotonic hunks of one UnifiedFileDiff.
+func NewLineMap(hunks []analysis.UnifiedHunk) *LineMap {
+	var blocks []EditBlock
+	for _, h := range hunks {
+		if len(h.Lines) == 0 {
+			continue
+		}
+		prevOld := h.OldStart
+		if h.OldCount > 0 {
+			prevOld = h.OldStart - 1
+		}
+		prevNew := h.NewStart
+		if h.NewCount > 0 {
+			prevNew = h.NewStart - 1
+		}
+		idx := 0
+		for idx < len(h.Lines) {
+			if h.Lines[idx].Kind == ' ' {
+				prevOld = h.Lines[idx].OldLine
+				prevNew = h.Lines[idx].NewLine
+				idx++
+				continue
+			}
+			minOld, oldCount := 0, 0
+			minNew, newCount := 0, 0
+			for idx < len(h.Lines) && h.Lines[idx].Kind != ' ' {
+				l := h.Lines[idx]
+				switch l.Kind {
+				case '-':
+					if minOld == 0 {
+						minOld = l.OldLine
+					}
+					oldCount++
+				case '+':
+					if minNew == 0 {
+						minNew = l.NewLine
+					}
+					newCount++
+				}
+				idx++
+			}
+			b := EditBlock{OldCount: oldCount, NewCount: newCount}
+			if oldCount > 0 {
+				b.OldStart = minOld
+				prevOld = minOld + oldCount - 1
+			} else {
+				b.OldStart = prevOld
+			}
+			if newCount > 0 {
+				b.NewStart = minNew
+				prevNew = minNew + newCount - 1
+			} else {
+				b.NewStart = prevNew
+			}
+			blocks = append(blocks, b)
+		}
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	sort.Slice(blocks, func(i, j int) bool {
+		if blocks[i].OldStart != blocks[j].OldStart {
+			return blocks[i].OldStart < blocks[j].OldStart
+		}
+		return blocks[i].OldCount > blocks[j].OldCount
+	})
+	cum := 0
+	for i := range blocks {
+		blocks[i].CumDeltaBefore = cum
+		cum += blocks[i].NewCount - blocks[i].OldCount
+	}
+	return &LineMap{blocks: blocks}
+}
+
+// MapSpan maps a pre-patch inclusive line span [oldStart, oldEnd] onto the
+// corresponding post-patch span [newStart, newEnd]. Returns ok == false when
+// every line in [oldStart, oldEnd] was deleted with no replacement.
+func (lm *LineMap) MapSpan(oldStart, oldEnd int) (newStart, newEnd int, ok bool) {
+	if oldStart <= 0 {
+		return 0, 0, false
+	}
+	if oldEnd < oldStart {
+		oldEnd = oldStart
+	}
+	if lm == nil || len(lm.blocks) == 0 {
+		return oldStart, oldEnd, true
+	}
+
+	// firstIdx: first block not strictly before oldStart.
+	firstIdx := sort.Search(len(lm.blocks), func(i int) bool {
+		return lm.blocks[i].oldEnd() >= oldStart
+	})
+	var deltaBefore int
+	if firstIdx < len(lm.blocks) {
+		deltaBefore = lm.blocks[firstIdx].CumDeltaBefore
+	} else {
+		last := lm.blocks[len(lm.blocks)-1]
+		deltaBefore = last.CumDeltaBefore + (last.NewCount - last.OldCount)
+		return oldStart + deltaBefore, oldEnd + deltaBefore, true
+	}
+
+	// afterIdx: first block strictly after oldEnd.
+	afterIdx := firstIdx + sort.Search(len(lm.blocks)-firstIdx, func(i int) bool {
+		b := lm.blocks[firstIdx+i]
+		if b.OldCount == 0 {
+			return b.OldStart >= oldEnd
+		}
+		return b.OldStart > oldEnd
+	})
+	if firstIdx == afterIdx {
+		return oldStart + deltaBefore, oldEnd + deltaBefore, true
+	}
+
+	haveNew := false
+	newMin, newMax := 0, 0
+	include := func(lo, hi int) {
+		if lo <= 0 || hi < lo {
+			return
+		}
+		if !haveNew {
+			newMin, newMax = lo, hi
+			haveNew = true
+			return
+		}
+		if lo < newMin {
+			newMin = lo
+		}
+		if hi > newMax {
+			newMax = hi
+		}
+	}
+
+	// 1. First surviving original line in [oldStart, oldEnd].
+	cand := oldStart
+	idx := firstIdx
+	for cand <= oldEnd && idx < afterIdx {
+		b := lm.blocks[idx]
+		if b.OldCount == 0 {
+			if b.OldStart < cand {
+				idx++
+				continue
+			}
+			break
+		}
+		if b.OldStart > cand {
+			break
+		}
+		if b.oldEnd() >= cand {
+			cand = b.oldEnd() + 1
+		}
+		idx++
+	}
+	if cand <= oldEnd {
+		var delta int
+		if idx < len(lm.blocks) {
+			delta = lm.blocks[idx].CumDeltaBefore
+		} else {
+			last := lm.blocks[len(lm.blocks)-1]
+			delta = last.CumDeltaBefore + (last.NewCount - last.OldCount)
+		}
+		line := cand + delta
+		include(line, line)
+	}
+
+	// 2. Last surviving original line in [oldStart, oldEnd].
+	cand = oldEnd
+	idx = afterIdx - 1
+	for cand >= oldStart && idx >= firstIdx {
+		b := lm.blocks[idx]
+		if b.OldCount == 0 {
+			if b.OldStart >= cand {
+				idx--
+				continue
+			}
+			break
+		}
+		if b.oldEnd() < cand {
+			break
+		}
+		if b.OldStart <= cand {
+			cand = b.OldStart - 1
+		}
+		idx--
+	}
+	if cand >= oldStart {
+		var delta int
+		if idx+1 < len(lm.blocks) {
+			delta = lm.blocks[idx+1].CumDeltaBefore
+		} else {
+			last := lm.blocks[len(lm.blocks)-1]
+			delta = last.CumDeltaBefore + (last.NewCount - last.OldCount)
+		}
+		line := cand + delta
+		include(line, line)
+	}
+
+	// 3. Replacement / inserted lines across touching blocks.
+	for i := firstIdx; i < afterIdx; i++ {
+		b := lm.blocks[i]
+		if b.NewCount > 0 {
+			include(b.NewStart, b.NewStart+b.NewCount-1)
+		}
+	}
+
+	if !haveNew {
+		return 0, 0, false
+	}
+	return newMin, newMax, true
+}
+
+// OldToNewSortLine maps a pre-patch line number onto the post-patch axis so
+// removed '-' lines interleave cleanly with '+' and context lines in
+// renderSpanHunk.
+func (lm *LineMap) OldToNewSortLine(oldLine int) int {
+	if lm == nil || len(lm.blocks) == 0 || oldLine <= 0 {
+		return oldLine
+	}
+	idx := sort.Search(len(lm.blocks), func(i int) bool {
+		return lm.blocks[i].oldEnd() >= oldLine
+	})
+	if idx == len(lm.blocks) {
+		last := lm.blocks[len(lm.blocks)-1]
+		return oldLine + last.CumDeltaBefore + (last.NewCount - last.OldCount)
+	}
+	b := lm.blocks[idx]
+	if b.OldCount > 0 && oldLine >= b.OldStart {
+		return b.NewStart
+	}
+	return oldLine + b.CumDeltaBefore
 }
 
 // Anchor is a resolved (file,line) location for a free-text snippet, plus the
@@ -69,47 +336,77 @@ type Anchor struct {
 	Side       string  `json:"side,omitempty"`
 }
 
-// BuildChangeView builds the diff view for a scope by reusing the landed
-// new-side substrate (analysis.MapGitDiffWithLines) and parsing the removed
-// old-side lines from the same diff. The graph supplies the changed-symbol
-// spans inside MapGitDiffWithLines; it may be nil (then only the line text is
-// available, which is all the resolver needs). repoPrefix anchors the node
-// join in multi-repo mode (see analysis.MapGitDiff).
-func BuildChangeView(g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*ChangeView, error) {
-	_, newLines, err := analysis.MapGitDiffWithLines(g, repoRoot, repoPrefix, scope, baseRef)
-	if err != nil {
+// BuildChangeView builds the diff view for a scope via a single `git diff -U3`
+// spawn parsed once by analysis.ParseUnifiedDiff.
+func BuildChangeView(_ graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*ChangeView, error) {
+	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(gitcmd.WithClass(context.Background(), gitcmd.Interactive), 30*time.Second)
+	defer cancel()
+	out, err := gitcmd.Run(ctx, repoRoot, analysis.GitDiffArgs(scope, baseRef, 3)...)
+	if err != nil {
+		return nil, fmt.Errorf("git diff failed: %w", err)
+	}
+	return ChangeViewFromParsed(repoRoot, repoPrefix, analysis.ParseUnifiedDiff(string(out))), nil
+}
 
-	view := &ChangeView{RepoRoot: repoRoot, ByFile: map[string]*FileChange{}}
-	for file, hunkLines := range newLines {
-		fc := view.fileChange(file)
-		for _, hl := range hunkLines {
-			fc.Lines = append(fc.Lines, DiffLine{
-				NewLine: hl.NewLine,
-				Text:    hl.Text,
-				Added:   hl.Side == "+",
-			})
+// ChangeViewFromParsed builds a ChangeView from already-parsed unified diff
+// entries without re-parsing diff text or spawning git. Deleted files populate
+// OldLines so symbolHunk and old-side snippet anchoring work on deletions.
+func ChangeViewFromParsed(repoRoot, repoPrefix string, files []analysis.UnifiedFileDiff) *ChangeView {
+	view := &ChangeView{
+		RepoRoot:   repoRoot,
+		RepoPrefix: repoPrefix,
+		ByFile:     map[string]*FileChange{},
+	}
+	for _, f := range files {
+		if f.Kind == analysis.FileDeleted {
+			p := cleanPath(f.OldPath)
+			if p == "" || p == "." {
+				continue
+			}
+			fc := view.fileChange(p)
+			for _, h := range f.Hunks {
+				for _, l := range h.Lines {
+					if l.Kind == '-' && l.OldLine > 0 {
+						fc.OldLines = append(fc.OldLines, DiffLine{NewLine: l.OldLine, Text: l.Text, Added: false})
+					}
+				}
+			}
+			continue
+		}
+		p := cleanPath(f.NewPath)
+		if p == "" || p == "." {
+			continue
+		}
+		fc := view.fileChange(p)
+		for _, h := range f.Hunks {
+			for _, l := range h.Lines {
+				switch l.Kind {
+				case '+':
+					if l.NewLine > 0 {
+						fc.Lines = append(fc.Lines, DiffLine{NewLine: l.NewLine, Text: l.Text, Added: true})
+					}
+				case ' ':
+					if l.NewLine > 0 {
+						fc.Lines = append(fc.Lines, DiffLine{NewLine: l.NewLine, Text: l.Text, Added: false})
+					}
+				case '-':
+					if l.OldLine > 0 {
+						fc.OldLines = append(fc.OldLines, DiffLine{NewLine: l.OldLine, Text: l.Text, Added: false})
+					}
+				}
+			}
 		}
 	}
-
-	// The new-side substrate discards removed lines; recover them from the raw
-	// diff so the old-side tier can match a deleted snippet.
-	if raw, derr := rawDiff(repoRoot, scope, baseRef); derr == nil {
-		applyOldSide(view, raw)
-	}
-
-	return view, nil
+	return view
 }
 
 // ChangeViewFromDiff builds a ChangeView from raw unified-diff text — the
-// pasted-diff (off-disk) path and the deterministic test seam. It parses both
-// the new-side and the old-side lines locally.
+// pasted-diff (off-disk) path and the deterministic test seam.
 func ChangeViewFromDiff(repoRoot, diffText string) *ChangeView {
-	view := &ChangeView{RepoRoot: repoRoot, ByFile: map[string]*FileChange{}}
-	applyNewSide(view, diffText)
-	applyOldSide(view, diffText)
-	return view
+	return ChangeViewFromParsed(repoRoot, "", analysis.ParseUnifiedDiff(diffText))
 }
 
 func (v *ChangeView) fileChange(file string) *FileChange {
@@ -392,154 +689,24 @@ func cleanPath(p string) string {
 	return path.Clean(filepath.ToSlash(p))
 }
 
-// --- diff parsing (local, covers both sides) ---
-
-// applyNewSide parses added + context lines (new-side) from unified-diff text.
-func applyNewSide(view *ChangeView, diffText string) {
-	var file string
-	var newLine int
-	sc := bufio.NewScanner(strings.NewReader(diffText))
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if f, ok := parseFileHeaderNew(line); ok {
-			file, newLine = f, 0
-			continue
-		}
-		if isDiffHeader(line) {
-			continue
-		}
-		if strings.HasPrefix(line, "@@") {
-			if file == "" {
-				continue
-			}
-			if start, ok := parseNewStart(line); ok {
-				newLine = start
-			}
-			continue
-		}
-		if file == "" || newLine == 0 {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(line, "+"):
-			view.fileChange(file).Lines = append(view.fileChange(file).Lines, DiffLine{NewLine: newLine, Text: line[1:], Added: true})
-			newLine++
-		case strings.HasPrefix(line, "-"):
-			// removed — handled by applyOldSide
-		case strings.HasPrefix(line, "\\"):
-			// "\ No newline at end of file"
-		default:
-			text := line
-			if strings.HasPrefix(line, " ") {
-				text = line[1:]
-			}
-			view.fileChange(file).Lines = append(view.fileChange(file).Lines, DiffLine{NewLine: newLine, Text: text, Added: false})
-			newLine++
-		}
-	}
-}
-
-// applyOldSide parses removed lines (old-side) from unified-diff text, tagging
-// each with its position in the pre-change file.
-func applyOldSide(view *ChangeView, diffText string) {
-	var file string
-	var oldLine int
-	sc := bufio.NewScanner(strings.NewReader(diffText))
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if f, ok := parseFileHeaderNew(line); ok {
-			file, oldLine = f, 0
-			continue
-		}
-		if isDiffHeader(line) {
-			continue
-		}
-		if strings.HasPrefix(line, "@@") {
-			if file == "" {
-				continue
-			}
-			if start, ok := parseOldStart(line); ok {
-				oldLine = start
-			}
-			continue
-		}
-		if file == "" || oldLine == 0 {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(line, "-"):
-			view.fileChange(file).OldLines = append(view.fileChange(file).OldLines, DiffLine{NewLine: oldLine, Text: line[1:], Added: false})
-			oldLine++
-		case strings.HasPrefix(line, "+"):
-			// added — no old-side position
-		case strings.HasPrefix(line, "\\"):
-		default:
-			// context advances the old-side counter too
-			oldLine++
-		}
-	}
-}
-
-func parseFileHeaderNew(line string) (string, bool) {
-	if strings.HasPrefix(line, "+++ b/") {
-		return cleanPath(strings.TrimPrefix(line, "+++ b/")), true
-	}
-	if strings.HasPrefix(line, "+++ /dev/null") {
-		return "", true
-	}
-	return "", false
-}
-
-func isDiffHeader(line string) bool {
-	return strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "diff ") ||
-		strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "new file") ||
-		strings.HasPrefix(line, "deleted file") || strings.HasPrefix(line, "rename ") ||
-		strings.HasPrefix(line, "similarity ") || strings.HasPrefix(line, "old mode") ||
-		strings.HasPrefix(line, "new mode") || strings.HasPrefix(line, "copy ")
-}
-
-func parseNewStart(line string) (int, bool) { return parseHunkStart(line, "+") }
-func parseOldStart(line string) (int, bool) { return parseHunkStart(line, "-") }
-
-// parseHunkStart extracts the starting line for the requested side ("+"/"-")
-// from a "@@ -a,b +c,d @@" header.
-func parseHunkStart(line, sidePrefix string) (int, bool) {
-	parts := strings.SplitN(line, "@@", 3)
-	if len(parts) < 2 {
-		return 0, false
-	}
-	for _, f := range strings.Fields(strings.TrimSpace(parts[1])) {
-		if !strings.HasPrefix(f, sidePrefix) {
-			continue
-		}
-		f = strings.TrimPrefix(f, sidePrefix)
-		rangeP := strings.SplitN(f, ",", 2)
-		start, err := strconv.Atoi(rangeP[0])
-		if err != nil {
-			return 0, false
-		}
-		return start, true
-	}
-	return 0, false
-}
-
-// rawDiff runs the same context-bearing diff MapGitDiffWithLines uses so the
-// old-side lines can be recovered. Routed through gitcmd (no ad-hoc exec).
-// analysis.GitDiffArgs pins the a/ b/ header prefixes the parsers anchor on.
-func rawDiff(repoRoot, scope, baseRef string) (string, error) {
-	return gitcmd.Output(context.Background(), repoRoot, analysis.GitDiffArgs(scope, baseRef, 3)...)
-}
-
-// readFile returns the post-change file content from disk under RepoRoot. A
-// file whose real location has left RepoRoot (a tracked file replaced by a
-// link pointing outside, or a path under such a directory) is not read.
+// readFile returns the post-change file content from in-memory Sources first,
+// then via the confined ReadFile callback exclusively when set (never falling
+// back to raw os.ReadFile), and only falls back to RepoRoot for direct callers
+// with ReadFile == nil.
 func (v *ChangeView) readFile(file string) ([]byte, bool) {
+	file = cleanPath(file)
+	if v.Sources != nil {
+		if b, ok := v.Sources[file]; ok {
+			return b, true
+		}
+	}
+	if v.ReadFile != nil {
+		return v.ReadFile(file)
+	}
 	if v.RepoRoot == "" {
 		return nil, false
 	}
-	abs := filepath.Join(v.RepoRoot, file)
+	abs := filepath.Join(v.RepoRoot, filepath.FromSlash(file))
 	if pathguard.RealPathEscapes(abs, v.RepoRoot) {
 		return nil, false
 	}

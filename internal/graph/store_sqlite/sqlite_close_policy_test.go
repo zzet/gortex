@@ -37,7 +37,7 @@ func TestSQLiteNoCloseCheckpointCoversPhysicalPoolsAndReplacements(t *testing.T)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	s.stopCheckpointLoop()
-	nilGate, err := openSQLiteReadPool(path, nil)
+	nilGate, err := openSQLiteReadPool(path, nil, sqliteBackgroundMaxOpenConns)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, nilGate.Close()) })
 	passive, err := openSQLiteStoreDB(sqliteCheckpointDSN(path))
@@ -50,10 +50,10 @@ func TestSQLiteNoCloseCheckpointCoversPhysicalPoolsAndReplacements(t *testing.T)
 	inner, err := sqlite.NewConnector(sqliteWriterDSN(path))
 	require.NoError(t, err)
 	require.Same(t, inner.Driver(), s.writerDB.Driver())
-	for name, db := range map[string]*sql.DB{"writer": s.writerDB, "readers": s.db, "nil-gate-readers": nilGate, "passive": passive, "reclaim": reclaim} {
+	for name, db := range map[string]*sql.DB{"writer": s.writerDB, "readers": s.db, "background-readers": s.backgroundDB, "nil-gate-readers": nilGate, "passive": passive, "reclaim": reclaim} {
 		t.Run(name, func(t *testing.T) {
 			count := 1
-			if name == "readers" || name == "nil-gate-readers" {
+			if name == "readers" || name == "background-readers" || name == "nil-gate-readers" {
 				count = db.Stats().MaxOpenConnections
 			}
 			var conns []*sql.Conn

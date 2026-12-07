@@ -36,6 +36,29 @@ func newCallTestCmd(t *testing.T) (*cobra.Command, *bytes.Buffer) {
 	return cmd, buf
 }
 
+func TestCall_NotFoundFreshnessKeepsErrorHeadline(t *testing.T) {
+	repo := t.TempDir()
+	stub := startStubDaemon(t, []string{repo})
+	for _, line := range []string{"file: projected (readback exact)", "file: pending (1 files)"} {
+		const headline = "symbol not found: fixture/main.go::Before — did you mean: fixture/main.go::After"
+		stub.mu.Lock()
+		stub.mcpResult = json.RawMessage(headline + "\n" + line)
+		stub.mcpToolError = true
+		stub.mu.Unlock()
+		for _, format := range []string{"json", "toon", "text", "gcx"} {
+			t.Run(line+"/"+format, func(t *testing.T) {
+				cmd, output := newCallTestCmd(t)
+				callIndex = repo
+				callJSON = `{"operation":"source","target":{"symbol":"fixture/main.go::Before"}}`
+				cmd.Flags().StringVar(&callFormat, "format", "json", "")
+				require.NoError(t, cmd.Flags().Set("format", format))
+				require.EqualError(t, runCall(cmd, []string{"read"}), headline+"\n"+line)
+				require.Empty(t, output.String(), "CLI failures stay on the error channel")
+			})
+		}
+	}
+}
+
 func TestCall_ReportsRepoLoadingRefusal(t *testing.T) {
 	original := callDaemonTool
 	t.Cleanup(func() { callDaemonTool = original })

@@ -50,6 +50,9 @@ const (
 	// reconnect and no change to tracking configuration.
 	ErrCodeRepoLoading ErrorCode = "repo_loading"
 
+	// ErrCodeStoreBusy reports transient SQLite contention on a symbol search.
+	ErrCodeStoreBusy ErrorCode = "store_busy"
+
 	// ErrCodeRepoUnavailable — the cwd belongs to a configured repository
 	// whose load after a start ended without registering it (a failed
 	// index, a taken prefix) or whose path is gone. Not retryable as is;
@@ -57,6 +60,11 @@ const (
 	ErrCodeRepoUnavailable ErrorCode = "repo_unavailable"
 	// ErrCodePrefixCollision names an already-owned repository namespace.
 	ErrCodePrefixCollision ErrorCode = "prefix_collision"
+
+	// ErrCodeNotGitRepository — a diff root is not inside a git work tree, so
+	// `change detect` has nothing to diff against. Not retriable with the same
+	// call: `change ranges` reads the graph and answers where git cannot.
+	ErrCodeNotGitRepository ErrorCode = "not_a_git_repository"
 
 	// ErrCodeSymbolNotFound — the requested symbol id is not in the
 	// index. Recoverable: the agent can search for it instead.

@@ -107,14 +107,90 @@ func TestNew_GeminiMissingKey(t *testing.T) {
 }
 
 func TestNew_GeminiOK(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "k")
-	p, err := New(llm.Config{Provider: "gemini"}.ApplyDefaults())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	defer p.Close()
-	if p.Name() != "gemini" {
-		t.Errorf("Name()=%q want gemini", p.Name())
+	const answer = `{"tool":"final_answer","args":{"text":"done"}}`
+	const keyEnv = "GORTEX_TEST_GEMINI_MOCK_KEY"
+	t.Setenv(keyEnv, "local-test-key")
+	t.Setenv("GORTEX_LLM_PROVIDER", "gemini")
+
+	for _, tc := range []struct {
+		name      string
+		model     string
+		envModel  string
+		wantModel string
+	}{
+		{name: "default", wantModel: "gemini-3.8-flash"},
+		{name: "configured model", model: "gemini-2.5-pro", wantModel: "gemini-2.5-pro"},
+		{name: "environment override", model: "gemini-2.5-pro", envModel: "gemini-3.6-flash", wantModel: "gemini-3.6-flash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORTEX_LLM_MODEL", tc.envModel)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wantPath := "/v1beta/models/" + tc.wantModel + ":generateContent"
+				if r.Method != http.MethodPost || r.URL.Path != wantPath {
+					t.Errorf("request = %s %s, want POST %s", r.Method, r.URL.Path, wantPath)
+				}
+				if r.Header.Get("x-goog-api-key") != "local-test-key" {
+					t.Error("missing mock API key header")
+				}
+
+				var request struct {
+					System     json.RawMessage            `json:"system_instruction"`
+					Contents   []struct{ Role string }    `json:"contents"`
+					Generation map[string]json.RawMessage `json:"generationConfig"`
+					Tools      json.RawMessage            `json:"tools"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decode mock request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if len(request.Contents) != 3 || request.Contents[0].Role != "user" ||
+					request.Contents[1].Role != "model" || request.Contents[2].Role != "user" {
+					t.Errorf("contents roles = %+v, want user, model, user", request.Contents)
+				}
+				if len(request.System) == 0 || len(request.Tools) != 0 {
+					t.Error("want a system instruction and an emulated tool exchange")
+				}
+				if len(request.Generation) != 3 ||
+					string(request.Generation["maxOutputTokens"]) != "256" ||
+					string(request.Generation["responseMimeType"]) != `"application/json"` ||
+					len(request.Generation["responseSchema"]) == 0 {
+					t.Errorf("unexpected generation config: %v", request.Generation)
+				}
+
+				_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"{\"tool\":\"final_answer\",\"args\":{\"text\":\"done\"}}"}]}}]}`)
+			}))
+			defer srv.Close()
+
+			cfg := llm.Config{Provider: "gemini", Gemini: llm.RemoteConfig{
+				Model: tc.model, APIKeyEnv: keyEnv, BaseURL: srv.URL,
+			}}.MergeEnv().ApplyDefaults()
+			p, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			if p.Name() != "gemini" {
+				t.Errorf("Name()=%q want gemini", p.Name())
+			}
+			resp, err := p.Complete(t.Context(), llm.CompletionRequest{
+				Messages: []llm.Message{
+					{Role: llm.RoleSystem, Content: "Use the tool result to answer."},
+					{Role: llm.RoleUser, Content: "Find the definition."},
+					{Role: llm.RoleAssistant, Content: `{"tool":"lookup","args":{}}`},
+					{Role: llm.RoleTool, ToolName: "lookup", Content: `{"definition":"example"}`},
+				},
+				MaxTokens: 256,
+				Shape:     llm.ShapeToolCall,
+				Tools:     []llm.ToolSpec{{Name: "lookup"}, {Name: "final_answer"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Text != answer {
+				t.Errorf("response = %q, want %q", resp.Text, answer)
+			}
+		})
 	}
 }
 

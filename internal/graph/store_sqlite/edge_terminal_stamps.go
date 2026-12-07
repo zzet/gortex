@@ -49,11 +49,11 @@ func (s *Store) persistEdgeTerminalStamps(edges []*graph.Edge) (edgeTerminalStam
 		txChanged := 0
 		for start := txStart; start < txEnd; start += edgeTerminalStampChunkSize {
 			end := minInt(start+edgeTerminalStampChunkSize, txEnd)
-			query, args := edgeTerminalStampUpdateStatement(s.viewGen, edges[start:end])
+			query, args := edgeTerminalStampMatchStatement(s.viewGen, edges[start:end])
 			if len(args) == 0 {
 				continue
 			}
-			result, err := tx.Exec(query, args...)
+			result, err := applyEdgeUpdateMatches(tx, query, args, edgeTerminalStampApplySQL)
 			stats.statements++
 			if err != nil {
 				_ = tx.Rollback()
@@ -87,11 +87,15 @@ func (s *Store) persistEdgeTerminalStamps(edges []*graph.Edge) (edgeTerminalStam
 	return stats, nil
 }
 
-// edgeTerminalStampUpdateStatement builds one bounded exact-identity UPDATE.
-// Duplicate identities within a statement retain their last input value;
-// duplicates across statements are applied in input order, so the final value
-// is likewise last-wins.
-func edgeTerminalStampUpdateStatement(viewGen int64, edges []*graph.Edge) (string, []any) {
+// edgeTerminalStampApplySQL writes the stamps edgeTerminalStampMatchStatement
+// staged.
+var edgeTerminalStampApplySQL = edgeUpdateMatchApplySQL("UPDATE", "resolve_terminal", "resolve_terminal_reason")
+
+// edgeTerminalStampMatchStatement builds the staging statement of one bounded
+// exact-identity update (edge_update_matches.go). Duplicate identities within a
+// statement retain their last input value; duplicates across statements are
+// applied in input order, so the final value is likewise last-wins.
+func edgeTerminalStampMatchStatement(viewGen int64, edges []*graph.Edge) (string, []any) {
 	updates := make([]*graph.Edge, 0, len(edges))
 	positions := make(map[graph.EdgeIdentity]int, len(edges))
 	for _, edge := range edges {
@@ -131,18 +135,18 @@ func edgeTerminalStampUpdateStatement(viewGen int64, edges []*graph.Edge) (strin
 		resolve_terminal, resolve_terminal_reason,
 		from_id, to_id, kind, file_path, line
 	) AS (VALUES ` + values.String() + `)
-	UPDATE edges AS e
-	SET resolve_terminal = u.resolve_terminal,
-		resolve_terminal_reason = u.resolve_terminal_reason
+	INSERT INTO temp.edge_update_matches(edge_id, resolve_terminal, resolve_terminal_reason)
+	SELECT e.id, u.resolve_terminal, u.resolve_terminal_reason
 	FROM updates AS u
-	WHERE e.from_id = u.from_id
-		AND e.to_id = u.to_id
-		AND e.kind = u.kind
-		AND e.file_path = u.file_path
-		AND e.line = u.line
-		AND e.view_gen = ?
-		AND (e.resolve_terminal IS NOT u.resolve_terminal
-			OR e.resolve_terminal_reason IS NOT u.resolve_terminal_reason)`
+	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
+	  ON e.from_id = u.from_id
+	 AND e.to_id = u.to_id
+	 AND e.kind = u.kind
+	 AND e.file_path = u.file_path
+	 AND e.line = u.line
+	 AND e.view_gen = ?
+	WHERE e.resolve_terminal IS NOT u.resolve_terminal
+	   OR e.resolve_terminal_reason IS NOT u.resolve_terminal_reason`
 	return query, args
 }
 

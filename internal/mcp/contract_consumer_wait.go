@@ -159,6 +159,14 @@ func (s *Server) prepareContractConsumer(ctx context.Context, req mcp.CallToolRe
 		return ctx, nil
 	}
 	status.consulted = true
+	view := requestViewFromContext(ctx)
+	if view != nil && view.checkoutRouteBuilding {
+		return ctx, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrorCode(graphview.CodeViewBuilding),
+			Message:   fmt.Sprintf("checkout %q is still building; retry after publication", view.rider.CheckoutID),
+			Retriable: true,
+		})
+	}
 	if s.materializer == nil {
 		return ctx, mcp.NewToolResultError(graphview.NewViewError(graphview.CodeCapabilityUnavailable, "selected contract analysis is unsupported").Error())
 	}
@@ -185,7 +193,6 @@ func (s *Server) prepareContractConsumer(ctx context.Context, req mcp.CallToolRe
 	}
 	targets := contractListTargetRepos(lowered, repos)
 	status.targetRepos = targets
-	view := requestViewFromContext(ctx)
 	var selected *graphview.RepoView
 	checkout := ""
 	if view != nil {

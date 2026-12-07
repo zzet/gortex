@@ -41,6 +41,7 @@ package search
 import (
 	"container/list"
 	"context"
+	"math/bits"
 	"os"
 	"sort"
 	"strconv"
@@ -1304,6 +1305,113 @@ func ftsBuildMatches(rows []FTSRankRow, terms, repoAllow []string) *ftsGeneratio
 // ftsBuildMatchesTokenized is ftsBuildMatches over rows whose tokens are
 // given (tokens[i] for rows[i]); a nil tokens tokenizes each row.
 func ftsBuildMatchesTokenized(rows []FTSRankRow, tokens [][]string, terms, repoAllow []string) *ftsGenerationMatches {
+	// Mixed initials can narrow the term checks for every token. Keep the
+	// direct loop for empty terms, shared initials, and masks wider than uint64.
+	if len(terms) >= 2 && len(terms) <= 64 && terms[0] != "" {
+		initial := terms[0][0]
+		mixed := false
+		nonempty := true
+		for _, term := range terms[1:] {
+			if term == "" {
+				nonempty = false
+				break
+			}
+			mixed = mixed || term[0] != initial
+		}
+		if nonempty && mixed {
+			return ftsBuildMatchesByInitial(rows, tokens, terms, repoAllow)
+		}
+	}
+	var allowed map[string]struct{}
+	if len(repoAllow) > 0 {
+		allowed = make(map[string]struct{}, len(repoAllow)+1)
+		allowed[""] = struct{}{}
+		for _, repo := range repoAllow {
+			allowed[repo] = struct{}{}
+		}
+	}
+	out := &ftsGenerationMatches{exact: true}
+	scratch := make([]float64, len(terms))
+	for i, row := range rows {
+		if allowed != nil {
+			if _, ok := allowed[row.RepoPrefix]; !ok {
+				continue
+			}
+		}
+		var rowTokens []string
+		if tokens != nil {
+			rowTokens = tokens[i]
+		} else {
+			var ok bool
+			rowTokens, ok = ftsTokensOf(row.Tokens)
+			if !ok {
+				return &ftsGenerationMatches{exact: false}
+			}
+		}
+		for k := range scratch {
+			scratch[k] = 0
+		}
+		matched := false
+		// Common exact arities avoid loop/range overhead on the fallback path.
+		if len(terms) == 1 {
+			term := terms[0]
+			for _, tok := range rowTokens {
+				if strings.HasPrefix(tok, term) {
+					scratch[0] += float64(1)
+					matched = true
+				}
+			}
+		} else if len(terms) == 4 {
+			for _, tok := range rowTokens {
+				if strings.HasPrefix(tok, terms[0]) {
+					scratch[0] += float64(1)
+					matched = true
+				}
+				if strings.HasPrefix(tok, terms[1]) {
+					scratch[1] += float64(1)
+					matched = true
+				}
+				if strings.HasPrefix(tok, terms[2]) {
+					scratch[2] += float64(1)
+					matched = true
+				}
+				if strings.HasPrefix(tok, terms[3]) {
+					scratch[3] += float64(1)
+					matched = true
+				}
+			}
+		} else {
+			for _, tok := range rowTokens {
+				for k, term := range terms {
+					if strings.HasPrefix(tok, term) {
+						scratch[k] += float64(1)
+						matched = true
+					}
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		freq := append([]float64(nil), scratch...)
+		size := row.TokenCount
+		if size <= 0 {
+			size = len(rowTokens)
+		}
+		out.rows = append(out.rows, ftsMatchRow{rowid: row.Rowid, nodeID: row.NodeID, freq: freq, size: size})
+		if len(out.rows) > ftsCacheMaxRows {
+			return &ftsGenerationMatches{exact: false}
+		}
+	}
+	sort.Slice(out.rows, func(i, j int) bool { return out.rows[i].rowid < out.rows[j].rowid })
+	return out
+}
+
+func ftsBuildMatchesByInitial(rows []FTSRankRow, tokens [][]string, terms, repoAllow []string) *ftsGenerationMatches {
+	var termMasks [256]uint64
+	for k, term := range terms {
+		termMasks[term[0]] |= uint64(1) << k
+	}
 	var allowed map[string]struct{}
 	if len(repoAllow) > 0 {
 		allowed = make(map[string]struct{}, len(repoAllow)+1)
@@ -1335,11 +1443,17 @@ func ftsBuildMatchesTokenized(rows []FTSRankRow, tokens [][]string, terms, repoA
 		}
 		matched := false
 		for _, tok := range rowTokens {
-			for k, term := range terms {
-				if strings.HasPrefix(tok, term) {
+			if tok == "" {
+				continue
+			}
+			candidates := termMasks[tok[0]]
+			for candidates != 0 {
+				k := bits.TrailingZeros64(candidates)
+				if strings.HasPrefix(tok, terms[k]) {
 					scratch[k] += float64(1)
 					matched = true
 				}
+				candidates &^= uint64(1) << k
 			}
 		}
 		if !matched {

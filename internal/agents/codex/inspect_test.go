@@ -1,7 +1,6 @@
 package codex
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -293,9 +292,8 @@ func TestInspectReportsHooksTurnedOff(t *testing.T) {
 	}
 }
 
-// TestGlobalArtifactsStaysScopedToTheFileItEdits — RemoveGlobal only rewrites
-// config.toml, so listing it because hooks.json carries Gortex entries would
-// promise the uninstall wizard a deletion that never happens.
+// TestGlobalArtifactsStaysScopedToTheFileItEdits keeps JSON hook ownership
+// separate from an unrelated config.toml in the uninstall preview.
 func TestGlobalArtifactsStaysScopedToTheFileItEdits(t *testing.T) {
 	env := codexGlobalEnv(t)
 	configPath := codexConfigPath(env)
@@ -314,89 +312,57 @@ func TestGlobalArtifactsStaysScopedToTheFileItEdits(t *testing.T) {
 	}
 }
 
-// TestApplyWarnsWhenItWouldDuplicateHooksJSON — the installer still writes its
-// own inline representation (the hooks.json entries are the user's), but Codex
-// merges the two and then runs each hook twice, so it has to say so.
-func TestApplyWarnsWhenItWouldDuplicateHooksJSON(t *testing.T) {
+func TestApplyWarnsAboutExistingMixedSources(t *testing.T) {
 	env := codexGlobalEnv(t)
-	hooksPath := writeCodexHooksJSON(t, env.Home, "gortex hook --agent=codex --mode=enrich")
-
-	res, err := New().Apply(env, agents.ApplyOpts{})
-	if err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-
-	var notice string
-	for _, w := range res.Warnings {
-		if strings.Contains(w, hooksPath) {
-			notice = w
-		}
-	}
-	if notice == "" {
-		t.Fatalf("no warning naming %s in %v", hooksPath, res.Warnings)
-	}
-	if !strings.Contains(notice, "twice") {
-		t.Errorf("the warning must name the consequence, got %q", notice)
-	}
-
-	// A machine without a hooks.json must stay quiet.
-	clean := codexGlobalEnv(t)
-	cleanRes, err := New().Apply(clean, agents.ApplyOpts{})
-	if err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	for _, w := range cleanRes.Warnings {
-		if strings.Contains(w, "hooks.json") {
-			t.Errorf("unexpected duplicate warning with no hooks.json on disk: %q", w)
-		}
-	}
-}
-
-// TestInstallHooksOnlyWarnsAboutTheSameDuplicate — `gortex init --hooks-only`
-// writes the same inline tables Apply does, through a different entry point,
-// so it can create the same silent duplicate and has to say the same thing.
-func TestInstallHooksOnlyWarnsAboutTheSameDuplicate(t *testing.T) {
-	env := codexGlobalEnv(t)
-	hooksPath := writeCodexHooksJSON(t, env.Home, "gortex hook --agent=codex --mode=enrich")
-	configPath := codexConfigPath(env)
-
-	var out bytes.Buffer
-	if _, err := InstallHooksOnly(&out, configPath, env, agents.ApplyOpts{}); err != nil {
-		t.Fatalf("install hooks: %v", err)
-	}
-	if !strings.Contains(out.String(), hooksPath) {
-		t.Errorf("no duplicate warning naming %s:\n%s", hooksPath, out.String())
-	}
-	if !strings.Contains(out.String(), "twice") {
-		t.Errorf("the warning must name the consequence:\n%s", out.String())
-	}
-
-	// Without a hooks.json there is no duplicate to warn about.
-	clean := codexGlobalEnv(t)
-	var quiet bytes.Buffer
-	if _, err := InstallHooksOnly(&quiet, codexConfigPath(clean), clean, agents.ApplyOpts{}); err != nil {
-		t.Fatalf("install hooks: %v", err)
-	}
-	if strings.Contains(quiet.String(), "hooks.json") {
-		t.Errorf("unexpected duplicate warning:\n%s", quiet.String())
-	}
-}
-
-// TestDuplicateNoticeFollowsTheConfigLayer — Codex merges hook files per
-// layer, so the notice must compare a config.toml against the hooks.json
-// beside it, not against the user's.
-func TestDuplicateNoticeFollowsTheConfigLayer(t *testing.T) {
-	env := codexGlobalEnv(t)
-	writeCodexHooksJSON(t, env.Home, "gortex hook --agent=codex --mode=enrich")
-
-	repoConfig := filepath.Join(t.TempDir(), ".codex", "config.toml")
-	if err := os.MkdirAll(filepath.Dir(repoConfig), 0o755); err != nil {
+	a := New()
+	if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if notice := codexDuplicateHookFileNotice(repoConfig); notice != "" {
-		t.Errorf("the user's hooks.json does not merge with a repo-local config.toml: %q", notice)
+	hooksPath := writeCodexHooksJSON(t, env.Home, "fixture user hook")
+	configPath := codexConfigPath(env)
+	jsonBefore := readCodexHookFixture(t, hooksPath)
+	tomlBefore := readCodexHookFixture(t, configPath)
+
+	res, err := a.Apply(env, agents.ApplyOpts{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if notice := codexDuplicateHookFileNotice(codexConfigPath(env)); notice == "" {
-		t.Error("the hooks.json beside the config does merge with it")
+	warning := strings.Join(res.Warnings, "\n")
+	for _, want := range []string{hooksPath, configPath, "single representation"} {
+		if !strings.Contains(warning, want) {
+			t.Errorf("mixed-source warning omits %q: %q", want, warning)
+		}
+	}
+	if readCodexHookFixture(t, hooksPath) != jsonBefore || readCodexHookFixture(t, configPath) != tomlBefore {
+		t.Fatal("existing hook definitions moved or changed")
+	}
+}
+
+func TestHooksOnlySelectsJSONWithinConfigLayer(t *testing.T) {
+	env := codexGlobalEnv(t)
+	env.HookCommand = "gortex hook"
+	hooksPath := writeCodexHooksJSON(t, env.Home, "fixture user hook")
+	configPath := codexConfigPath(env)
+	before := readCodexHookFixture(t, hooksPath)
+	action, err := InstallHooksOnly(env.Stderr, configPath, env, agents.ApplyOpts{DryRun: true})
+	if err != nil || action.Path != hooksPath || action.Action != agents.ActionWouldMerge {
+		t.Fatalf("dry run: %#v %v", action, err)
+	}
+	if readCodexHookFixture(t, hooksPath) != before {
+		t.Fatal("dry run wrote hooks.json")
+	}
+	action, err = InstallHooksOnly(env.Stderr, configPath, env, agents.ApplyOpts{})
+	if err != nil || action.Path != hooksPath || action.Action != agents.ActionMerge {
+		t.Fatalf("apply: %#v %v", action, err)
+	}
+	assertCodexHookFixtureSource(t, env.Home, hooksPath)
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("hooks-only unexpectedly created config.toml: %v", err)
+	}
+
+	repoConfig := filepath.Join(t.TempDir(), ".codex", "config.toml")
+	action, err = InstallHooksOnly(env.Stderr, repoConfig, env, agents.ApplyOpts{})
+	if err != nil || action.Path != repoConfig || action.Action != agents.ActionCreate {
+		t.Fatalf("a user hook file should not change repo-layer selection: %#v %v", action, err)
 	}
 }

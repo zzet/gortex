@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -108,6 +109,12 @@ func TestObserveCheckoutPathDiscoversNewWorktreeWithoutTracking(t *testing.T) {
 	builderGit(t, primary, "worktree", "add", "-b", "late", worktree)
 	if err := os.Mkdir(filepath.Join(worktree, "nested"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	lc.observationInventory = func(ctx context.Context, path string) (*gitstate.FamilyInventory, error) {
+		if got := gitcmd.ClassFromContext(ctx); got != gitcmd.Interactive {
+			t.Errorf("first-request discovery uses %q Git admission", got)
+		}
+		return gitstate.Inventory(ctx, path)
 	}
 	checkout, found, err := observeCheckoutUntilSettled(t, lc, filepath.Join(worktree, "nested"))
 	if err != nil || !found || checkout.FamilyID != familyID || !pathkey.EqualPaths(checkout.RootPath, pathkey.CanonicalExistingRoot(worktree)) || checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic || checkout.DesiredMode != store_sqlite.CheckoutModeAutomatic {

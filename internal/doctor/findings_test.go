@@ -512,7 +512,6 @@ func TestDuplicateHookEventIsAWarning(t *testing.T) {
 	agent := codexAgent()
 	agent.DuplicateHookEvents = []string{"SessionStart"}
 	agent.DuplicateHookSources = []string{"/home/u/.codex/hooks.json", "/home/u/.codex/config.toml"}
-	agent.ManagedHookFile = "/home/u/.codex/config.toml"
 
 	findings := Diagnose(agent, activity(map[string]hooks.EventActivity{
 		"SessionStart": {Runs: 3, Emitted: 3},
@@ -527,13 +526,10 @@ func TestDuplicateHookEventIsAWarning(t *testing.T) {
 			t.Errorf("summary should name %q, got %q", want, got.Summary)
 		}
 	}
-	// Cleaning the managed file is undone by the next install, so the remedy
-	// has to point at the other one.
-	if !strings.Contains(got.Remedy, "remove SessionStart from /home/u/.codex/hooks.json") {
-		t.Errorf("remedy should send the user to the unmanaged file, got %q", got.Remedy)
-	}
-	if strings.Contains(got.Remedy, "remove SessionStart from /home/u/.codex/config.toml") {
-		t.Errorf("remedy points at the file `gortex install` rewrites: %q", got.Remedy)
+	for _, want := range []string{"one file", "one Gortex declaration of SessionStart", "review moved hooks"} {
+		if !strings.Contains(got.Remedy, want) {
+			t.Errorf("remedy should name %q: %q", want, got.Remedy)
+		}
 	}
 }
 
@@ -545,7 +541,6 @@ func TestDisjointHookSourcesAreNotADuplicate(t *testing.T) {
 	agent := codexAgent()
 	agent.DuplicateHookEvents = nil
 	agent.DuplicateHookSources = []string{"/home/u/.codex/hooks.json", "/home/u/.codex/config.toml"}
-	agent.ManagedHookFile = "/home/u/.codex/config.toml"
 
 	findings := Diagnose(agent, activity(map[string]hooks.EventActivity{
 		"SessionStart": {Runs: 3, Emitted: 3},
@@ -561,7 +556,6 @@ func TestSingleHookSourceIsNotADuplicate(t *testing.T) {
 	agent := codexAgent()
 	agent.DuplicateHookEvents = []string{"SessionStart"}
 	agent.DuplicateHookSources = []string{"/home/u/.codex/config.toml"}
-	agent.ManagedHookFile = "/home/u/.codex/config.toml"
 
 	findings := Diagnose(agent, activity(map[string]hooks.EventActivity{
 		"SessionStart": {Runs: 3, Emitted: 3},
@@ -715,5 +709,21 @@ func TestPostToolUseSilenceStillWarnsUnderEnrich(t *testing.T) {
 	got := findingWith(t, findings, "nothing to say")
 	if got.Severity != SeverityWarn {
 		t.Errorf("severity=%s want WARN — enrich-mode silence is real breakage", got.Severity)
+	}
+}
+
+func TestDiagnose_HooksMissingRemedyOverride(t *testing.T) {
+	findings := Diagnose(AgentHooks{
+		Agent:              "oh-my-pi",
+		Configured:         map[string]int{"SessionStart": 0, "PreToolUse": 0},
+		HooksMissingRemedy: "omp plugin install github:gortexhq/ohmypi",
+	}, hooks.EffectivenessSummary{}, Adoption{}, time.Now())
+
+	got := findingWith(t, findings, "no Gortex lifecycle hooks configured")
+	if got.Severity != SeverityWarn {
+		t.Fatalf("severity=%s want WARN", got.Severity)
+	}
+	if got.Remedy != "omp plugin install github:gortexhq/ohmypi" {
+		t.Fatalf("remedy=%q want %q", got.Remedy, "omp plugin install github:gortexhq/ohmypi")
 	}
 }

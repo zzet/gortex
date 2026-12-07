@@ -63,6 +63,13 @@ const nodesByIDSource = `nodes INDEXED BY ` + nodesPrimaryKeyIndexName
 const lookupEdgeCols = `from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source`
 const lookupQualifiedEdgeCols = `e.from_id, e.to_id, e.kind, e.file_path, e.line, e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source`
 
+// The guard excludes ordinary flat/gob metadata; legacy JSON is also readable.
+const jsModuleExpr = `CASE WHEN substr(meta,1,1)=x'7b' AND json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT), '$.` + graph.JSBindingModuleMeta + `') END`
+
+func (s *Store) JSModuleDependents(stem string) []*graph.Edge {
+	return s.queryEdgesSQL(`SELECT `+lookupEdgeCols+` FROM edges WHERE view_gen=? AND `+jsModuleExpr+`=?`, s.viewGen, stem)
+}
+
 // Compile-time assertion: *Store satisfies graph.NodeNameClassCounter.
 var _ graph.NodeNameClassCounter = (*Store)(nil)
 var _ graph.ExistingNodeIDFinder = (*Store)(nil)
@@ -269,6 +276,11 @@ func (s *Store) GetNodeContext(ctx context.Context, id string) (*graph.Node, err
 // Partial results are returned with an error so safety-sensitive callers can
 // retain evidence while marking their result incomplete.
 func (s *Store) GetNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
+	result, err := s.getNodesByIDsContext(ctx, ids)
+	return checkedSymbolRead(s, ctx, result, err)
+}
+
+func (s *Store) getNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -711,24 +723,38 @@ func (s *Store) queryEdgeCandidatesSQLContext(ctx context.Context, query string,
 // edgesByNodeIDs runs the chunked IN-list edge fetch keyed on the given
 // column (from_id or to_id), grouping results by the supplied key extractor.
 func (s *Store) edgesByNodeIDs(ids []string, col string, key func(*graph.Edge) string) map[string][]*graph.Edge {
+	out, err := s.edgesByNodeIDsContext(context.Background(), ids, col, key)
+	panicOnFatal(err)
+	return out
+}
+
+func (s *Store) edgesByNodeIDsContext(ctx context.Context, ids []string, col string, key func(*graph.Edge) string) (map[string][]*graph.Edge, error) {
 	uniq := dedupeNonEmpty(ids)
 	if len(uniq) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string][]*graph.Edge, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE ` + col + ` IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
-		for _, e := range s.queryEdgesSQL(q, append(toAnyArgs(chunk), s.viewGen)...) {
+		rows, err := s.db.QueryContext(ctx, q, append(toAnyArgs(chunk), s.viewGen)...)
+		if err != nil {
+			return out, err
+		}
+		edges, err := s.scanEdgeRowsContext(rows)
+		for _, e := range edges {
 			if e == nil {
 				continue
 			}
 			k := key(e)
 			out[k] = append(out[k], e)
 		}
+		if err != nil {
+			return out, err
+		}
 	}
-	return out
+	return out, nil
 }
 
 // dedupeNonEmpty drops empties and duplicates, preserving first-seen order.

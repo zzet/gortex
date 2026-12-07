@@ -235,6 +235,7 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 
 	select {
 	case <-job.done:
+		job.outcomeReported.Store(true)
 		return s.trackRepositoryOutcome(ctx, req, path, entry, job.outcome, false)
 	case <-answerBy:
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -387,7 +388,7 @@ func (s *Server) handleUntrackRepository(ctx context.Context, req mcp.CallToolRe
 	// The lifecycle revokes the tracking intents, runs the plan's saga and
 	// drives every side effect from it: watcher detach, graph eviction,
 	// config persist, session invalidation, analysis rerun.
-	result, err := s.lifecycle.ApplyUntrack(ctx, preview)
+	result, err := s.lifecycle.ApplyConfirmedUntrack(ctx, preview)
 	if err != nil {
 		return untrackFailure(path, err), nil
 	}
@@ -590,7 +591,7 @@ func (s *Server) trackedDiffRepoScope(ctx context.Context, repo string) (repoRoo
 		return root, s.diffJoinPrefix(root)
 	}
 	if cwd := SessionCWDFromContext(ctx); cwd != "" && s.multiIndexer != nil {
-		if _, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd); ok && prefix != "" {
+		if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
 			if root, ok := s.multiIndexer.RepoRoot(prefix); ok && root != "" {
 				return root, prefix
 			}

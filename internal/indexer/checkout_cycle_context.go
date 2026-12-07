@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 )
 
@@ -13,6 +14,8 @@ import (
 // builder can mark publication phases on the records those tickets opened).
 
 type cycleStartKey struct{}
+
+type cycleGitDemandKey struct{}
 
 type publicationTargetKey struct{}
 
@@ -42,6 +45,18 @@ func cycleStartFrom(ctx context.Context) time.Time {
 	return started
 }
 
+// cycleGitSampleContext promotes working-copy probes for selection or a
+// ticket. The cycle's other work retains its own class.
+func cycleGitSampleContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if demanded, _ := ctx.Value(cycleGitDemandKey{}).(bool); demanded {
+		return gitcmd.WithClass(ctx, gitcmd.Interactive)
+	}
+	return ctx
+}
+
 // cycleSample is the working-copy sample one cycle's decisions share: taken
 // once and reused by the settle check, the reconcile, the working-tree slot
 // and the build's change set. Outside a cycle it is an ordinary fresh sample.
@@ -56,6 +71,7 @@ func cycleStartFrom(ctx context.Context) time.Time {
 // decides: a build still re-samples after its payload is complete
 // (confirmDirtySnapshotWith), and that is what decides whether it publishes.
 func (c *CheckoutCoordinator) cycleSample(ctx context.Context) (gitstate.DirtySnapshot, error) {
+	ctx = cycleGitSampleContext(ctx)
 	if c.cycleSampleHook != nil {
 		if err := c.cycleSampleHook(ctx); err != nil {
 			return gitstate.DirtySnapshot{}, err
@@ -70,7 +86,7 @@ func (c *CheckoutCoordinator) cycleSample(ctx context.Context) (gitstate.DirtySn
 		if signaled := c.lastSignal(); signaled.After(since) {
 			since = signaled
 		}
-		return c.sampler.SampleSince(ctx, since)
+		return c.sampler.SampleSince(gitcmd.WithClass(ctx, gitcmd.Interactive), since)
 	}
 	return c.sampler.SampleSince(ctx, started)
 }

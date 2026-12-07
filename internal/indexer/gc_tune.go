@@ -12,6 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 )
 
@@ -343,16 +344,16 @@ func shouldRaiseGCPercent(calculated, installed int64) bool {
 // restore reverts it — so a sibling index can't clobber another's restore.
 func applyIndexGCTuning(logger *zap.Logger) func() {
 	return applyIndexGCTuningWithBudget(
-		logger, indexMemoryBudget(hostPhysicalMemory(), cgroupMemoryLimit()))
+		logger, indexMemoryBudget(platform.HostPhysicalMemoryBytes(), cgroupMemoryLimit()))
 }
 
 // applyIndexGCTuningWithBudget is applyIndexGCTuning with the window's memory
 // budget passed in rather than read from the host. The budget is the single
 // input that decides whether the GC-percent knob is installed at all, and
-// hostPhysicalMemory has no portable reader everywhere — it returns 0 on any
-// platform without one, which makes the knob a property of the runner rather
-// than of this code. Supplying it keeps that decision testable, the same way
-// indexMemoryBudget takes its own inputs as parameters.
+// platform.HostPhysicalMemoryBytes has no portable reader everywhere — it
+// returns 0 on any platform without one, which makes the knob a property of
+// the runner rather than of this code. Supplying it keeps that decision
+// testable, the same way indexMemoryBudget takes its own inputs as parameters.
 func applyIndexGCTuningWithBudget(logger *zap.Logger, budget int64) func() {
 	if !gcTuneEnabled() {
 		return func() {}

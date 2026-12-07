@@ -37,11 +37,7 @@ func (s *Store) ScanNodeSearchKeys(ctx context.Context, pageSize int, yield func
 		return nil
 	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		panicOnFatal(err)
-		return err
+		return s.symbolSearchKeyReadError(ctx, err)
 	}
 
 	after := ""
@@ -68,11 +64,7 @@ ORDER BY id
 LIMIT ?`, after, highWater, s.viewGen, pageSize)
 		}
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			panicOnFatal(err)
-			return err
+			return s.symbolSearchKeyReadError(ctx, err)
 		}
 
 		page := make([]graph.NodeSearchKey, 0, pageSize)
@@ -80,29 +72,17 @@ LIMIT ?`, after, highWater, s.viewGen, pageSize)
 			var key graph.NodeSearchKey
 			if scanErr := rows.Scan(&key.ID, &key.Kind, &key.Name, &key.FilePath, &key.RepoPrefix, &key.WorkspaceID, &key.ProjectID); scanErr != nil {
 				_ = rows.Close()
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return ctxErr
-				}
-				panicOnFatal(scanErr)
-				return scanErr
+				return s.symbolSearchKeyReadError(ctx, scanErr)
 			}
 			page = append(page, key)
 		}
 		rowsErr := rows.Err()
 		closeErr := rows.Close()
 		if rowsErr != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			panicOnFatal(rowsErr)
-			return rowsErr
+			return s.symbolSearchKeyReadError(ctx, rowsErr)
 		}
 		if closeErr != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			panicOnFatal(closeErr)
-			return closeErr
+			return s.symbolSearchKeyReadError(ctx, closeErr)
 		}
 		if len(page) == 0 {
 			return nil
@@ -120,6 +100,22 @@ LIMIT ?`, after, highWater, s.viewGen, pageSize)
 		}
 		firstPage = false
 	}
+}
+
+func (s *Store) symbolSearchKeyReadError(ctx context.Context, err error) error {
+	if graph.IsSymbolSearchRead(ctx) {
+		if classified := s.symbolSearchReadError(ctx, err); classified != nil {
+			return classified
+		}
+		// A scan that already yielded keys cannot certify an empty prefix
+		// after teardown. Keep its failure visible to the caller.
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	panicOnFatal(err)
+	return err
 }
 
 var _ graph.NodeSearchKeyScanner = (*Store)(nil)

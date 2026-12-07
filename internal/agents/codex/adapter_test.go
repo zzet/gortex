@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,7 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/agentstest"
 )
 
-const testCodexHookCommand = "/tmp/test-gortex hook --agent=codex --mode=enrich"
+const testCodexHookCommand = "/tmp/gortex hook --agent=codex --mode=enrich"
 const v060CodexMCPReadPreToolUseMatcher = "^mcp__gortex__(read_file|get_editing_context)$"
 
 // TestCodexWritesMcpServersTOMLTable verifies we produce the
@@ -22,6 +23,7 @@ const v060CodexMCPReadPreToolUseMatcher = "^mcp__gortex__(read_file|get_editing_
 // [mcp.gortex] or [mcpServers.gortex].
 func TestCodexWritesMcpServersTOMLTable(t *testing.T) {
 	env, _ := agentstest.NewEnv(t)
+	env.HookCommand = "/tmp/gortex hook"
 	// Detection sentinel: ~/.codex/ exists.
 	if err := os.MkdirAll(filepath.Join(env.Home, ".codex"), 0o755); err != nil {
 		t.Fatal(err)
@@ -80,6 +82,12 @@ func TestCodexMakesGortexToolsDirectWithoutHardDependency(t *testing.T) {
 	if want := agents.ResolveGortexLaunchBinary(); server["command"] != want {
 		t.Fatalf("mcp_servers.gortex.command=%v want %q", server["command"], want)
 	}
+	if want := []any{"mcp"}; !reflect.DeepEqual(server["args"], want) {
+		t.Fatalf("mcp_servers.gortex.args=%v want %v", server["args"], want)
+	}
+	if want := []any{"XDG_RUNTIME_DIR"}; !reflect.DeepEqual(server["env_vars"], want) {
+		t.Fatalf("mcp_servers.gortex.env_vars=%v want %v", server["env_vars"], want)
+	}
 	if server["startup_timeout_sec"] != int64(codexMCPStartupTimeoutSeconds) {
 		t.Fatalf("mcp_servers.gortex.startup_timeout_sec=%v want %d", server["startup_timeout_sec"], codexMCPStartupTimeoutSeconds)
 	}
@@ -109,6 +117,7 @@ direct_only_tool_namespaces = ["mcp__history"]
 [mcp_servers.gortex]
 command = "gortex"
 args = ["mcp", "--custom"]
+env_vars = ["CUSTOM_ALLOWED", { name = "CUSTOM_REMOTE", source = "remote" }]
 required = false
 startup_timeout_sec = 15
 tool_timeout_sec = 321
@@ -118,6 +127,7 @@ CUSTOM_GORTEX = "yes"
 
 [mcp_servers.other]
 command = "other"
+env_vars = ["OTHER_ALLOWED"]
 `
 	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
 		t.Fatalf("seed config: %v", err)
@@ -156,8 +166,13 @@ command = "other"
 	if envMap["CUSTOM_GORTEX"] != "yes" {
 		t.Fatalf("custom environment changed: %#v", envMap)
 	}
-	if _, exists := servers["other"]; !exists {
-		t.Fatalf("unrelated MCP server removed: %#v", servers)
+	wantEnvVars := []any{"CUSTOM_ALLOWED", map[string]any{"name": "CUSTOM_REMOTE", "source": "remote"}, "XDG_RUNTIME_DIR"}
+	if !reflect.DeepEqual(server["env_vars"], wantEnvVars) {
+		t.Fatalf("mcp_servers.gortex.env_vars=%v want %v", server["env_vars"], wantEnvVars)
+	}
+	wantOther := map[string]any{"command": "other", "env_vars": []any{"OTHER_ALLOWED"}}
+	if !reflect.DeepEqual(servers["other"], wantOther) {
+		t.Fatalf("unrelated MCP server changed: %#v", servers["other"])
 	}
 
 	features := cfg["features"].(map[string]any)
@@ -226,6 +241,9 @@ custom = "keep"
 	if _, exists := server["startup_timeout_sec"]; exists {
 		t.Fatalf("user-owned server gained managed startup timeout: %#v", server)
 	}
+	if _, exists := server["env_vars"]; exists {
+		t.Fatalf("user-owned server gained managed environment forwarding: %#v", server)
+	}
 	features := cfg["features"].(map[string]any)
 	codeMode := features["code_mode"].(map[string]any)
 	namespaces, ok := codexStringList(codeMode["direct_only_tool_namespaces"])
@@ -240,12 +258,13 @@ func TestCodexMCPServerPreservesLongerStartupTimeout(t *testing.T) {
 			"gortex": map[string]any{
 				"command":             agents.ResolveGortexLaunchBinary(),
 				"args":                []any{"mcp"},
+				"env_vars":            []any{map[string]any{"name": "XDG_RUNTIME_DIR", "source": "local"}},
 				"startup_timeout_sec": int64(180),
 			},
 		},
 	}
 	if upsertCodexMCPServer(root, agents.ApplyOpts{}) {
-		t.Fatal("a longer user-selected startup timeout should already satisfy the invariant")
+		t.Fatal("a longer startup timeout and an explicit runtime directory source should already satisfy the defaults")
 	}
 	server := root["mcp_servers"].(map[string]any)["gortex"].(map[string]any)
 	if server["startup_timeout_sec"] != int64(180) {
@@ -528,10 +547,10 @@ func TestCodexHookModeIsOptInAndMigratesInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := readCodexConfig(t, env)
-	if !hasHookCommand(t, cfg, "PreToolUse", "/tmp/test-gortex hook --agent=codex --mode=deny") {
+	if !hasHookCommand(t, cfg, "PreToolUse", "/tmp/gortex hook --agent=codex --mode=deny") {
 		t.Fatalf("deny posture not installed: %#v", preToolUseEntries(t, cfg))
 	}
-	if !hasSessionStartCommand(t, cfg, "/tmp/test-gortex hook --agent=codex --mode=deny") {
+	if !hasSessionStartCommand(t, cfg, "/tmp/gortex hook --agent=codex --mode=deny") {
 		t.Fatalf("SessionStart did not migrate to deny command: %#v", sessionStartEntries(t, cfg))
 	}
 
@@ -540,10 +559,10 @@ func TestCodexHookModeIsOptInAndMigratesInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg = readCodexConfig(t, env)
-	if !hasHookCommand(t, cfg, "PreToolUse", "/tmp/test-gortex hook --agent=codex --mode=rewrite") {
+	if !hasHookCommand(t, cfg, "PreToolUse", "/tmp/gortex hook --agent=codex --mode=rewrite") {
 		t.Fatalf("rewrite posture not installed: %#v", preToolUseEntries(t, cfg))
 	}
-	if hasHookCommand(t, cfg, "PreToolUse", "/tmp/test-gortex hook --agent=codex --mode=deny") {
+	if hasHookCommand(t, cfg, "PreToolUse", "/tmp/gortex hook --agent=codex --mode=deny") {
 		t.Fatalf("stale deny hook survived posture migration: %#v", preToolUseEntries(t, cfg))
 	}
 	if count := gortexPreToolUseHookCount(t, cfg); count != 1 {
@@ -715,16 +734,18 @@ matcher = "^Bash$"
 
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = "/tmp/old-gortex hook --agent=codex --mode=enrich"
-statusMessage = "Old Gortex PreToolUse"
+command = "/old/gortex hook --agent=codex --mode=enrich"
+timeout = 5
+statusMessage = "Loading Gortex Bash guidance..."
 
 [[hooks.PreToolUse]]
 matcher = "^mcp__gortex__(read_file|get_editing_context)$"
 
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = "/tmp/old-gortex hook --agent=codex --mode=enrich"
-statusMessage = "Old Gortex MCP Read PreToolUse"
+command = "/old/gortex hook --agent=codex --mode=enrich"
+timeout = 5
+statusMessage = "Loading Gortex read guidance..."
 
 [[hooks.PostToolUse]]
 matcher = "^Bash$"
@@ -739,8 +760,9 @@ matcher = "^Bash$"
 
 [[hooks.PostToolUse.hooks]]
 type = "command"
-command = "/tmp/old-gortex hook --agent=codex --mode=enrich"
-statusMessage = "Old Gortex PostToolUse"
+command = "/old/gortex hook --agent=codex --mode=enrich"
+timeout = 5
+statusMessage = "Loading Gortex Bash output context..."
 `
 	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
 		t.Fatalf("seed config: %v", err)
@@ -757,10 +779,10 @@ statusMessage = "Old Gortex PostToolUse"
 	if !hasHookCommand(t, cfg, "PostToolUse", "echo user-posttooluse") {
 		t.Fatalf("Force removed user PostToolUse hook: %#v", postToolUseEntries(t, cfg))
 	}
-	if hasHookCommand(t, cfg, "PreToolUse", "/tmp/old-gortex hook --agent=codex --mode=enrich") {
+	if hasHookCommand(t, cfg, "PreToolUse", "/old/gortex hook --agent=codex --mode=enrich") {
 		t.Fatalf("Force kept stale Gortex PreToolUse hook: %#v", preToolUseEntries(t, cfg))
 	}
-	if hasHookCommand(t, cfg, "PostToolUse", "/tmp/old-gortex hook --agent=codex --mode=enrich") {
+	if hasHookCommand(t, cfg, "PostToolUse", "/old/gortex hook --agent=codex --mode=enrich") {
 		t.Fatalf("Force kept stale Gortex PostToolUse hook: %#v", postToolUseEntries(t, cfg))
 	}
 	if !hasHookCommand(t, cfg, "PreToolUse", testCodexHookCommand) {
@@ -832,7 +854,10 @@ matcher = "startup|resume|clear|compact"
 
 [[hooks.SessionStart.hooks]]
 type = "command"
-command = "` + strings.ReplaceAll(v060CodexSessionStartCommand, `\`, `\\`) + `"
+command = ` + strconv.Quote(v060CodexSessionStartCommand) + `
+command_windows = ` + strconv.Quote(v060CodexSessionStartWindowsCommand) + `
+timeout = 5
+statusMessage = "Loading Gortex graph orientation..."
 
 [[hooks.PreToolUse]]
 matcher = "^Bash$"
@@ -840,6 +865,8 @@ matcher = "^Bash$"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "` + testCodexHookCommand + `"
+timeout = 5
+statusMessage = "Loading Gortex Bash guidance..."
 
 [[hooks.PreToolUse]]
 matcher = "^mcp__gortex__(read_file|get_editing_context)$"
@@ -847,6 +874,8 @@ matcher = "^mcp__gortex__(read_file|get_editing_context)$"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "` + testCodexHookCommand + `"
+timeout = 5
+statusMessage = "Loading Gortex read guidance..."
 
 [[hooks.PreToolUse]]
 matcher = "` + codexLegacyMCPNavigationPreToolUseMatcher + `"
@@ -854,6 +883,8 @@ matcher = "` + codexLegacyMCPNavigationPreToolUseMatcher + `"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "` + testCodexHookCommand + `"
+timeout = 5
+statusMessage = "Loading Gortex read guidance..."
 `
 	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
 		t.Fatalf("seed config: %v", err)
@@ -982,16 +1013,18 @@ matcher = "^Bash$"
 
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = "/tmp/old-gortex hook --agent=codex --mode=enrich"
-statusMessage = "Old Gortex PreToolUse"
+command = "/old/gortex hook --agent=codex --mode=enrich"
+timeout = 5
+statusMessage = "Loading Gortex Bash guidance..."
 
 [[hooks.PreToolUse]]
 matcher = "^mcp__gortex__(read_file|get_editing_context)$"
 
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = "/tmp/old-gortex hook --agent=codex --mode=enrich"
-statusMessage = "Old Gortex MCP Read PreToolUse"
+command = "/old/gortex hook --agent=codex --mode=enrich"
+timeout = 5
+statusMessage = "Loading Gortex read guidance..."
 `
 	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
 		t.Fatalf("seed config: %v", err)
@@ -1012,7 +1045,7 @@ statusMessage = "Old Gortex MCP Read PreToolUse"
 	if !hasHookCommand(t, cfg, "PreToolUse", "echo user-pretooluse") {
 		t.Fatalf("Force removed user PreToolUse hook: %#v", preEntries)
 	}
-	if hasHookCommand(t, cfg, "PreToolUse", "/tmp/old-gortex hook --agent=codex --mode=enrich") {
+	if hasHookCommand(t, cfg, "PreToolUse", "/old/gortex hook --agent=codex --mode=enrich") {
 		t.Fatalf("Force kept stale Gortex PreToolUse hook: %#v", preEntries)
 	}
 	if !hasHookCommand(t, cfg, "PreToolUse", testCodexHookCommand) {
@@ -1058,6 +1091,7 @@ func codexGlobalEnv(t *testing.T) agents.Env {
 	t.Setenv(codexHookModeEnvVar, "")
 	stubCodexVersion(t, "codex-cli 0.144.1\n")
 	env, _ := agentstest.NewEnv(t)
+	env.HookCommand = "/tmp/gortex hook"
 	env.Mode = agents.ModeGlobal
 	if err := os.MkdirAll(filepath.Join(env.Home, ".codex"), 0o755); err != nil {
 		t.Fatal(err)

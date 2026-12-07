@@ -3,7 +3,6 @@ package goanalysis
 import (
 	"context"
 	"go/ast"
-	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -30,7 +29,7 @@ func TestPackageMayContainGraphVisibleGoCallerRetainsLineDirectives(t *testing.T
 			t.Fatal(err)
 		}
 		info := &types.Info{Uses: make(map[*ast.Ident]types.Object)}
-		typed, err := (&types.Config{Importer: importer.Default()}).Check("fixture", fset, []*ast.File{file}, info)
+		typed, err := (&types.Config{Importer: stdImporter()}).Check("fixture", fset, []*ast.File{file}, info)
 		if err != nil {
 			t.Fatal(err)
 		}

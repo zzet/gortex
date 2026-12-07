@@ -29,7 +29,9 @@ const indexHealthLowScoreRecommendation = "Health score below 80%. Run index_rep
 // Registrations include repositories with no successful file nodes. Read their
 // failures through the request reader so another checkout cannot supply them.
 func (s *Server) readIndexFileFailures(ctx context.Context, resolved ResolvedScope) ([]indexer.FileIndexFailure, error) {
-	reader := s.readerFor(ctx)
+	// The failure ledger belongs to the selected view and is independent of
+	// the contract-core adjacency filter that can wrap its reader.
+	reader := contractCoreSelectedReader(s.readerFor(ctx))
 	if reader == nil {
 		return nil, nil
 	}

@@ -89,6 +89,9 @@ type AgentHooks struct {
 	HooksDisabled bool
 	// HooksDisabledRemedy is how to switch execution back on.
 	HooksDisabledRemedy string
+	// HooksMissingRemedy overrides the default "gortex install" remedy when
+	// hooks live in an external plugin (e.g. `omp plugin install github:gortexhq/ohmypi`).
+	HooksMissingRemedy string
 	// DuplicateHookEvents names the lifecycle events declared in more than one
 	// hook file of the same configuration layer, and DuplicateHookSources the
 	// files involved.
@@ -99,10 +102,6 @@ type AgentHooks struct {
 	// alone would tell such a user to delete working hooks.
 	DuplicateHookEvents  []string
 	DuplicateHookSources []string
-	// ManagedHookFile is the file the installer rewrites. The durable fix for
-	// a duplicate is to drop the event from the *other* file, because this one
-	// is restored on the next install.
-	ManagedHookFile string
 }
 
 // Diagnose turns the collected evidence into ordered findings, most
@@ -151,7 +150,11 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 
 	switch {
 	case configured == 0:
-		add(SeverityWarn, "gortex install",
+		remedy := agent.HooksMissingRemedy
+		if remedy == "" {
+			remedy = "gortex install"
+		}
+		add(SeverityWarn, remedy,
 			"%s has no Gortex lifecycle hooks configured.", agent.Agent)
 	case agent.HooksDisabled:
 		// Every rule below asks why configured hooks did not run. The finding
@@ -266,15 +269,14 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 	// duplicate: harnesses that merge their hook files run each declaration,
 	// so that event's work happens twice and the user pays for it twice.
 	//
-	// Named per event, and the remedy points away from the managed file. The
-	// events that live in only one file are working configuration, and a
-	// remedy phrased as "clean up one of these two files" would take them out
-	// along with the duplicate.
+	// Name the duplicated events so cleanup preserves distinct hooks.
 	if len(agent.DuplicateHookEvents) > 0 && len(agent.DuplicateHookSources) > 1 {
-		add(SeverityWarn, duplicateHookRemedy(agent),
+		events := strings.Join(agent.DuplicateHookEvents, " and ")
+		remedy := fmt.Sprintf("consolidate user-layer hook declarations into one file, keep one Gortex declaration of %s, and review moved hooks in `/hooks`", events)
+		add(SeverityWarn, remedy,
 			"%s declares %s in both %s — it merges hook files in the same layer, so each of those runs once per declaration.",
 			agent.Agent,
-			strings.Join(agent.DuplicateHookEvents, " and "),
+			events,
 			strings.Join(agent.DuplicateHookSources, " and "))
 	}
 
@@ -311,24 +313,6 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 		return severityRank(findings[i].Severity) < severityRank(findings[j].Severity)
 	})
 	return findings
-}
-
-// duplicateHookRemedy names the file to take the duplicated events out of, and
-// only those events.
-//
-// It points at the file the installer does NOT rewrite. Cleaning the managed
-// one looks like it worked and is undone by the next `gortex install`, which
-// is worse than not advising at all — the user pays for the edit twice and
-// still has the duplicate.
-func duplicateHookRemedy(agent AgentHooks) string {
-	events := strings.Join(agent.DuplicateHookEvents, " and ")
-	for _, path := range agent.DuplicateHookSources {
-		if path != agent.ManagedHookFile {
-			return fmt.Sprintf("remove %s from %s — %s is rewritten by `gortex install`",
-				events, path, agent.ManagedHookFile)
-		}
-	}
-	return fmt.Sprintf("keep one declaration of %s", events)
 }
 
 // HasBlocker reports whether any finding is a blocker — the command's exit
@@ -397,6 +381,7 @@ var transcriptsExplainSilence = map[string]bool{
 // "continue" when an answer cites symbols outside its localization evidence.
 var correctionOnlyEvents = map[string][]string{
 	"antigravity": {"Stop"},
+	"oh-my-pi":    {"Stop"},
 }
 
 // isCorrectionOnlyEvent reports whether event only ever emits a correction

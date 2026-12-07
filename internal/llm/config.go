@@ -409,7 +409,7 @@ const (
 	defaultCursorBinary   = "cursor-agent"
 	defaultOpencodeBinary = "opencode"
 
-	defaultGeminiModel   = "gemini-2.5-pro"
+	defaultGeminiModel   = "gemini-3.8-flash"
 	defaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
 	defaultGeminiKeyEnv  = "GEMINI_API_KEY"
 

@@ -121,7 +121,7 @@ func commandIsGortex(cmd string) bool {
 // string, tolerating both / and \ separators so a path written on one
 // OS is still recognized when parsed on another (matters for
 // cross-platform tests; in production the path is always native). The
-// trailing extension (.exe on Windows) is stripped.
+// final extension is stripped, as in gortex.exe or gortex.dev.
 func gortexCommandBase(cmd string) string {
 	if cmd == "" {
 		return ""
@@ -192,6 +192,26 @@ func ResolveGortexHookBinary() string {
 	return ResolveGortexLaunchBinary()
 }
 
+// IsGortexHookLaunchBinary reports whether a path has the form emitted by
+// ResolveGortexHookBinary. Recognize Windows and Unix absolute paths so a
+// config remains readable when copied between platforms.
+func IsGortexHookLaunchBinary(binary string) bool {
+	if binary == "gortex" {
+		return true
+	}
+	if !commandIsGortex(binary) {
+		return false
+	}
+	if strings.HasPrefix(binary, "/") || strings.HasPrefix(binary, `\\`) {
+		return true
+	}
+	if len(binary) < 3 || binary[1] != ':' || (binary[2] != '/' && binary[2] != '\\') {
+		return false
+	}
+	drive := binary[0]
+	return (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
+}
+
 // ResolveGortexLaunchBinary returns the gortex binary reference to bake
 // into an MCP server stanza for a host that launches the server itself
 // rather than through the user's login shell. It is the same value (and
@@ -228,7 +248,7 @@ func ResolveGortexLaunchBinary() string {
 // PATH lookup that itself points into a temp dir is the user's own
 // PATH and is left to resolve, matching resolveGortexCommandFrom.
 func resolveGortexHookBinaryFrom(exe string, exeErr error, lookPath string, lookErr error, same func(a, b string) bool) string {
-	exeUsable := exeErr == nil && exe != "" && gortexCommandBase(exe) == "gortex" && !isUnderTempDir(exe)
+	exeUsable := exeErr == nil && exe != "gortex" && IsGortexHookLaunchBinary(exe) && !isUnderTempDir(exe)
 	if exeUsable {
 		// The running binary is a stable, non-ephemeral gortex: pin it.
 		// This is the same file the MCP stanza launches — whether that
@@ -236,7 +256,7 @@ func resolveGortexHookBinaryFrom(exe string, exeErr error, lookPath string, look
 		// absolute exe (off-PATH, or a different gortex on PATH).
 		return exe
 	}
-	if lookErr == nil && lookPath != "" {
+	if lookErr == nil && IsGortexHookLaunchBinary(lookPath) {
 		// Running binary isn't a bakeable path (go run temp build,
 		// unstattable, or not named gortex). Fall back to PATH's gortex
 		// — the file the MCP stanza collapses to — as an absolute path.

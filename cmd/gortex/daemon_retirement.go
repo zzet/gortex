@@ -34,6 +34,31 @@ type deferredRetirementWorker struct {
 	// ready and before the first sweep: the one-time correction of
 	// generations an older derivation wrote (SetAfterReady).
 	afterReady func(context.Context)
+	// hasPendingDrain and onDrain are the loop's post-drain hook
+	// (indexer.DeferredRetirementLoop): the daemon's incremental space
+	// reclamation after retirement deletes rows.
+	hasPendingDrain func() bool
+	onDrain         func(context.Context) bool
+}
+
+// SetHasPendingDrain installs the report of drain work owed outside a sweep
+// (a boot reclamation that hit its per-pass cap). It must be called before
+// MarkReady.
+func (w *deferredRetirementWorker) SetHasPendingDrain(fn func() bool) {
+	if w == nil {
+		return
+	}
+	w.hasPendingDrain = fn
+}
+
+// SetOnDrain installs work the worker runs once a retirement burst drains;
+// returning true asks for another call at the next idle point. It must be
+// called before MarkReady.
+func (w *deferredRetirementWorker) SetOnDrain(fn func(context.Context) bool) {
+	if w == nil {
+		return
+	}
+	w.onDrain = fn
 }
 
 // SetAfterReady installs work the worker runs once after MarkReady, before
@@ -100,5 +125,8 @@ func (w *deferredRetirementWorker) run(ctx context.Context, sweep deferredRetire
 		IdlePause:  w.idlePause,
 		Progress:   w.progress,
 		Wake:       w.wake,
+
+		HasPendingDrain: w.hasPendingDrain,
+		OnDrain:         w.onDrain,
 	}.Run(ctx)
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,10 +171,16 @@ type mcpDispatchResult struct {
 }
 
 const (
-	defaultMaxConcurrentMCPDispatches = 8
-	maxConfiguredMCPDispatches        = 64
-	mcpDispatchLimitEnv               = "GORTEX_MCP_MAX_CONCURRENT_DISPATCHES"
+	maxConfiguredMCPDispatches = 64
+	mcpDispatchLimitEnv        = "GORTEX_MCP_MAX_CONCURRENT_DISPATCHES"
 )
+
+var defaultMaxConcurrentMCPDispatches = defaultMCPDispatchCapacity(runtime.NumCPU())
+
+// defaultMCPDispatchCapacity scales the shared dispatch capacity with the CPU
+// count, but never below the previous fixed default of 8, so hosts with one to
+// three CPUs keep the concurrency they had before the scaling.
+func defaultMCPDispatchCapacity(cpus int) int { return max(8, min(16, 2*cpus)) }
 
 func mcpDispatchLimit(raw string) int {
 	if strings.TrimSpace(raw) == "" {

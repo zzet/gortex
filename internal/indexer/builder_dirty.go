@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -155,10 +157,8 @@ type DirtyLayerRequest struct {
 	// that already covers the working tree's dirty set stays one delta
 	// however large the dirty set is.
 	importLarge bool
-	// continueImport keeps importing file by file however small the change
-	// set has become: the parent is a link of an import still in progress, so
-	// the import stays file by file to its end.
-	continueImport bool
+	// priorPartialFingerprint identifies the previous import batch even if the planner refused its parent.
+	priorPartialFingerprint string
 	// narrowMotion, when set, is told the paths a batched build actually
 	// builds, so the caller's movement abort watches those rather than the
 	// whole dirty set: a change elsewhere does not touch what this
@@ -337,13 +337,44 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	// chained delta. Each link is short, preemptible between links, and never
 	// lost to a yield or a movement abort of a later one.
 	remaining := 0
-	importBatch := false
-	if req.importLarge && (len(changes) > importInteractivePaths || req.continueImport) {
-		importBatch = true
+	continueImport := req.priorPartialFingerprint != "" && (req.parent > 0 || req.chainFallbackReason == dirtyChainFallbackDependencyManifestChanged)
+	importBatch := req.importLarge && (len(changes) > importInteractivePaths || continueImport)
+	if importBatch && req.parent == 0 {
+		// Git still reports staged paths whose working bytes match HEAD.
+		changes = slices.DeleteFunc(changes, func(change LayerPathChange) bool {
+			_, dirty := next.entry(change.Path)
+			return !dirty
+		})
+	}
+	proof := newBuildContentProof(req.CheckoutRoot, before)
+	var resolution *resolutionInputs
+	var importPrefix string
+	partialParent := req.parent > 0 && strings.HasPrefix(req.parentManifest.fingerprint, "partial:")
+	if partialParent || (importBatch && len(changes) > importBatchFiles) {
+		resolution, err = importResolutionInputs(ctx, req, changes, before, proof)
+		if err != nil {
+			return 0, BuildReport{}, err
+		}
+		resolutionDigest := "none"
+		if resolution != nil {
+			resolutionDigest = resolution.digest
+		}
+		importPrefix = next.importDependencyPrefix() + resolutionDigest + ":"
+		if partialParent && !strings.HasPrefix(req.parentManifest.fingerprint, importPrefix) {
+			return 0, BuildReport{}, &DirtyChainFallbackError{Parent: req.parent, Reason: dirtyChainFallbackDependencyManifestChanged}
+		}
+	}
+	if importBatch {
 		if batch := selectWorkingTreeBatch(changes, importBatchFiles); len(batch) < len(changes) {
 			remaining = len(changes) - len(batch)
 			changes = batch
-			manifest, identity.LowerViewFingerprint = partialWorkingTreeManifest(req.parent > 0, req.parentManifest, next, batch, policy)
+			// A direct restart on the same sample and policy would replay the import from its first file.
+			target := sha256.Sum256([]byte(before.Fingerprint + ":" + policy))
+			targetPrefix := importPrefix + hex.EncodeToString(target[:]) + ":"
+			if req.parent == 0 && req.chainFallbackReason != "" && strings.HasPrefix(req.priorPartialFingerprint, targetPrefix) {
+				return 0, BuildReport{}, fmt.Errorf("indexer: working-tree import cannot advance on unchanged inputs: %s", req.chainFallbackReason)
+			}
+			manifest, identity.LowerViewFingerprint = partialWorkingTreeManifest(req.parent > 0, req.parentManifest, next, batch, policy, targetPrefix)
 			if req.narrowMotion != nil {
 				paths := make([]string, 0, len(batch))
 				for _, change := range batch {
@@ -389,16 +420,16 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	// The bytes the delta parses, which the fence confirms the payload by
 	// (buildContentProof); outpaced is set when it published the sample
 	// although the working copy had moved past it.
-	proof := newBuildContentProof(req.CheckoutRoot, before)
 	for _, rel := range demoted {
 		proof.recordRead(proof.abs(rel), nil, fs.ErrNotExist)
 	}
 	outpaced := false
 	generationID, report, err := b.buildWorkingTreeLayer(ctx, BuildRequest{
-		Identity:     identity,
-		importBatch:  importBatch,
-		samplePinned: true,
-		contentProof: proof,
+		Identity:        identity,
+		importBatch:     importBatch,
+		deltaResolution: resolution,
+		samplePinned:    true,
+		contentProof:    proof,
 		semanticMotion: func() func(error) {
 			if req.semanticMotion != nil {
 				return req.semanticMotion(before)
@@ -852,6 +883,9 @@ func (b *SparseGenerationBuilder) logWorkingTreeBuild(req DirtyLayerRequest, gen
 		zap.Int64("wal_bytes", report.WAL.Bytes),
 		zap.Bool("wal_reset", report.WAL.Reset),
 	}
+	if report.ClosureCap > 0 {
+		fields = append(fields, closureCapLogFields(report)...)
+	}
 	fields = append(fields, phaseFields("plan_", report.PlanSteps)...)
 	fields = append(fields, phaseFields("pass_", report.PassSteps)...)
 	if w := report.Work; w != nil {
@@ -904,6 +938,29 @@ func selectWorkingTreeBatch(changes []LayerPathChange, size int) []LayerPathChan
 	return ordered[:size]
 }
 
+// A pending inherited TypeScript config can change how an already imported caller resolves.
+func importResolutionInputs(ctx context.Context, req DirtyLayerRequest, changes []LayerPathChange, sample gitstate.DirtySnapshot, proof *buildContentProof) (*resolutionInputs, error) {
+	// Eligibility belongs to the checkout; importing a JS path cannot remove it from this sample.
+	effective := make([]LayerPathChange, 0, len(sample.Contents))
+	for _, content := range sample.Contents {
+		if !content.HeadEqual {
+			effective = append(effective, LayerPathChange{Path: content.Path})
+		}
+	}
+	possible, err := deltaMayUseAliases(ctx, &BuildRequest{Base: req.Base, RepoPrefix: req.RepoPrefix, Changes: effective})
+	if !possible || err != nil {
+		return nil, err
+	}
+	if len(changes) == 0 {
+		changes = effective
+	}
+	paths := make([]string, len(changes))
+	for i, change := range changes {
+		paths[i] = change.Path
+	}
+	return checkoutResolutionInputs(req.CheckoutRoot, proof, paths)
+}
+
 // partialWorkingTreeManifest is the manifest and identity fingerprint of an
 // import link: the state it describes is its parent's (the commit for a
 // direct build) with exactly the batch's paths moved to the sample's entries.
@@ -914,7 +971,7 @@ func partialWorkingTreeManifest(
 	chained bool,
 	parent, next resolvedManifest,
 	batch []LayerPathChange,
-	policy string,
+	policy, importPrefix string,
 ) (*generationInputManifest, string) {
 	state := resolvedManifest{policy: policy, entries: map[string]store_sqlite.InputManifestEntry{}}
 	if chained {
@@ -958,7 +1015,7 @@ func partialWorkingTreeManifest(
 			PolicyDigest:    policy,
 		},
 		entries: entries,
-	}, "partial:" + hex.EncodeToString(h.Sum(nil))
+	}, importPrefix + hex.EncodeToString(h.Sum(nil))
 }
 
 // withFollowupPaths adds the follow-up's owed paths to a change set as

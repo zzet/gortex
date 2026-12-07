@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/agents/copilotcli"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/agents/pi"
 	"github.com/zzet/gortex/internal/daemon"
@@ -51,12 +52,13 @@ var uninstallCmd = &cobra.Command{
 Counterpart to ` + "`gortex init`" + `. For machine-wide setup (user MCP config,
 rule blocks, user hooks) installed by ` + "`gortex install`" + `, pass --global
 to also strip the user-level footprint of every host Gortex configures —
-Claude Code, Codex, GitHub Copilot CLI, OpenCode, Pi and Antigravity: MCP entries,
+Claude Code, Codex, GitHub Copilot CLI, OpenCode, Oh My Pi, Pi and Antigravity: MCP entries,
 permission allowlists, hooks, the rule blocks, and the gortex skills /
-commands / sub-agents / bridge plugin / Pi sidecar. Merged files keep
+commands / sub-agents / bridge plugin / Pi and Oh My Pi sidecars. Merged files keep
 everything that is not ours, and a gortex skill you have edited is kept
-rather than deleted. Pi's own ` + "`packages`" + ` entry stays: that file is
-yours, and ` + "`pi remove npm:pi-gortex`" + ` is what takes it back.
+rather than deleted. Pi's own ` + "`packages`" + ` entry stays (` + "`pi remove npm:pi-gortex`" + `
+takes it back), and Oh My Pi's external plugin stays (` + "`omp plugin uninstall ohmypi-gortex`" + `
+takes it back).
 --global honors $CLAUDE_CONFIG_DIR; target a specific Claude Code profile
 with --claude-config-dir.
 
@@ -79,7 +81,7 @@ docs / scripts / muscle memory still work.`,
 
 func init() {
 	uninstallCmd.Flags().BoolVarP(&uninstallYes, "yes", "y", false, "skip the confirmation prompt (required when stdin is not a TTY)")
-	uninstallCmd.Flags().BoolVar(&uninstallGlobal, "global", false, "also remove the machine-level footprint of every configured host (Claude Code, Codex, Copilot CLI, OpenCode, Pi, Antigravity): user MCP entries, settings, rule blocks, hooks, skills/commands/agents/plugin, as installed by `gortex install`")
+	uninstallCmd.Flags().BoolVar(&uninstallGlobal, "global", false, "also remove the machine-level footprint of every configured host (Claude Code, Codex, Copilot CLI, OpenCode, Oh My Pi, Pi, Antigravity): user MCP entries, settings, rule blocks, hooks, skills/commands/agents/plugin, as installed by `gortex install`")
 	uninstallCmd.Flags().BoolVar(&uninstallPurge, "purge", false, "also tear down the machine-level runtime: stop the daemon, remove its OS service unit, and delete the ~/.gortex data/cache/config tree (and the binary, for an installer-script install)")
 	uninstallCmd.Flags().StringVar(&uninstallClaudeConfigDir, "claude-config-dir", "", "Claude Code config root to clean (implies --global); overrides $CLAUDE_CONFIG_DIR, defaults to ~/.claude")
 	uninstallCmd.Flags().StringVar(&uninstallClaudeConfigDir, "config-root", "", "alias for --claude-config-dir")
@@ -114,11 +116,12 @@ var (
 // express: "only the entries we own inside this directory".
 //
 // The three skill trees below are SHARED. `.agents/skills` is the
-// vendor-neutral root Codex reads, `.opencode/skills` is OpenCode's and
-// `.github/skills` is the Copilot CLI's, and in every one of them a team's
-// own hand-written skills sit directly beside the ones `gortex init`
-// generated. Adding any of these to uninstallDirs would delete the user's
-// work, which is why they get a typed target rather than a bent slice.
+// vendor-neutral root Codex reads, `.opencode/skills` is OpenCode's,
+// and `.github/skills` is the Copilot CLI's; in every one of them a
+// team's own hand-written skills sit directly beside the ones
+// `gortex init` generated. Adding any of these to uninstallDirs
+// would delete the user's work, which is why they get a typed target rather
+// than a bent slice.
 //
 // Ownership is the `gortex-` directory prefix — the same signal `gortex
 // uninstall` already uses for `.kiro/steering` files, and the only one
@@ -182,6 +185,7 @@ func runUninstall(cmd *cobra.Command, _ []string) error {
 	// what would really be removed — listing every potential path even
 	// when nothing exists feels noisy.
 	presentFiles, presentDirs := filterPresentUninstallTargets()
+	projectItems := ohmypi.ProjectArtifacts(".")
 
 	// --global also strips the user-level footprint that `gortex install`
 	// wrote, for every host that has one. Each adapter's GlobalArtifacts
@@ -215,7 +219,7 @@ func runUninstall(cmd *cobra.Command, _ []string) error {
 		purgeItems = purgeWizardItems(purge, daemon.IsRunning())
 	}
 
-	totalPresent := len(presentFiles) + len(presentDirs) + len(globalItems) + len(purgeItems)
+	totalPresent := len(presentFiles) + len(presentDirs) + len(projectItems) + len(globalItems) + len(purgeItems)
 	if totalPresent == 0 {
 		emitUninstallNothingTodo(w)
 		return nil
@@ -228,7 +232,7 @@ func runUninstall(cmd *cobra.Command, _ []string) error {
 		if !progress.IsTTY(w) || noProgress {
 			return fmt.Errorf("`gortex uninstall` is destructive; pass --yes to confirm (or run with a TTY for the interactive prompt)")
 		}
-		accepted, err := runUninstallConfirmWizard(w, presentFiles, presentDirs, globalItems, purgeItems)
+		accepted, err := runUninstallConfirmWizard(w, presentFiles, presentDirs, projectItems, globalItems, purgeItems)
 		if err != nil {
 			return err
 		}
@@ -238,20 +242,37 @@ func runUninstall(cmd *cobra.Command, _ []string) error {
 		}
 	}
 
+	var unlockGlobalAgentFiles func()
+	if uninstallGlobal && len(globalItems) > 0 {
+		unlock, ok := lockAgentFiles(agentRefreshManifestPath(), false)
+		if !ok {
+			return fmt.Errorf("agent files are busy; retry uninstall after the current writer finishes")
+		}
+		unlockGlobalAgentFiles = unlock
+	}
+
 	removed, failures := executeUninstall(presentFiles, presentDirs)
+	if len(projectItems) > 0 {
+		projectRemoved, projectFailures := ohmypi.RemoveProject(agents.Env{Root: ".", Mode: agents.ModeProject, Stderr: w}, agents.ApplyOpts{})
+		removed += projectRemoved
+		failures = append(failures, projectFailures...)
+	}
 
 	// User-level cleanup. RemoveGlobal strips only the Gortex portion
 	// of merged files (other MCP servers / hooks / CLAUDE.md prose
 	// survive) and deletes the owned skills/commands/agents. A nil
 	// Stderr keeps its per-file chatter out of the styled summary.
 	globalCleaned := false
-	if uninstallGlobal && len(globalItems) > 0 {
-		env := agents.Env{Home: home, Mode: agents.ModeGlobal}
-		for _, host := range globalHosts() {
-			gRemoved, gFailures := host.remove(env, agents.ApplyOpts{})
-			removed += gRemoved
-			failures = append(failures, gFailures...)
-		}
+	if unlockGlobalAgentFiles != nil {
+		func() {
+			defer unlockGlobalAgentFiles()
+			env := agents.Env{Home: home, Mode: agents.ModeGlobal}
+			for _, host := range globalHosts() {
+				gRemoved, gFailures := host.remove(env, agents.ApplyOpts{})
+				removed += gRemoved
+				failures = append(failures, gFailures...)
+			}
+		}()
 		globalCleaned = true
 	}
 
@@ -324,6 +345,7 @@ func globalHosts() []globalHost {
 		{artifacts: codex.GlobalArtifacts, remove: codex.New().RemoveGlobal},
 		{artifacts: copilotcli.GlobalArtifacts, remove: copilotcli.New().RemoveGlobal},
 		{artifacts: opencode.GlobalArtifacts, remove: opencode.New().RemoveGlobal},
+		{artifacts: ohmypi.GlobalArtifacts, remove: ohmypi.New().RemoveGlobal},
 		{artifacts: pi.GlobalArtifacts, remove: pi.New().RemoveGlobal},
 		{artifacts: antigravity.GlobalArtifacts, remove: antigravity.New().RemoveGlobal},
 	}
@@ -343,13 +365,16 @@ func globalUninstallArtifacts(home string) []string {
 // runUninstallConfirmWizard renders a confirm wizard listing every target
 // that would be removed, then waits for the user to accept or cancel.
 // Returns accepted=true only on an explicit yes.
-func runUninstallConfirmWizard(w io.Writer, files, dirs, global, purge []string) (bool, error) {
-	items := make([]string, 0, len(files)+len(dirs)+len(global)+len(purge))
+func runUninstallConfirmWizard(w io.Writer, files, dirs, project, global, purge []string) (bool, error) {
+	items := make([]string, 0, len(files)+len(dirs)+len(project)+len(global)+len(purge))
 	for _, f := range files {
 		items = append(items, f+"  "+progress.StyleHint.Render("(file)"))
 	}
 	for _, d := range dirs {
 		items = append(items, d+"/  "+progress.StyleHint.Render("(directory + contents)"))
+	}
+	for _, p := range project {
+		items = append(items, p+"  "+progress.StyleHint.Render("(Gortex project config)"))
 	}
 	for _, g := range global {
 		items = append(items, g+"  "+progress.StyleHint.Render("(user-level)"))
@@ -460,7 +485,7 @@ func emitUninstallSummary(w io.Writer, removed int, failures []string, totalPres
 		}
 		fmt.Fprintf(w, "[gortex uninstall] done (%d/%d items removed)\n", removed, totalPresent)
 		if globalCleaned {
-			fmt.Fprintln(w, "Note: the user-level footprint was removed for Claude Code, Codex, Copilot CLI, OpenCode, Pi and Antigravity (rule blocks, MCP entries, hooks, skills/commands/agents/plugin, Pi sidecar, Antigravity KI). Other content in those files was preserved, and any gortex skill you had edited was kept. Pi's `packages` entry stays: run `pi remove npm:pi-gortex` to drop it.")
+			fmt.Fprintln(w, "Note: the user-level footprint was removed for Claude Code, Codex, Copilot CLI, OpenCode, Pi, Oh My Pi and Antigravity (rule blocks, MCP entries, hooks, skills/commands/agents/plugin, Pi and Oh My Pi sidecars, Antigravity KI). Other content in those files was preserved, and any gortex skill you had edited was kept. Pi's `packages` entry stays: run `pi remove npm:pi-gortex` to drop it. Oh My Pi's external plugin stays: run `omp plugin uninstall ohmypi-gortex` to drop it.")
 		} else {
 			fmt.Fprintln(w, "Note: CLAUDE.md was not modified — remove the Gortex block manually if needed (or re-run with --global).")
 			fmt.Fprintln(w, "Note: Antigravity KIs are global and were not removed. Manually delete ~/.gemini/antigravity/knowledge/gortex-workflow if desired (or re-run with --global).")

@@ -2,23 +2,27 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/query"
 )
 
-// searchSymbolsScopedContext is the request-scoped equivalent of
+// searchSymbolsScopedContextErr is the request-scoped equivalent of
 // Engine.SearchSymbolsScoped. It preserves ranked-candidate order while
 // passing the caller context into the engine's contextual search path.
-func searchSymbolsScopedContext(ctx context.Context, eng *query.Engine, queryText string, limit int, scope query.QueryOptions) []*graph.Node {
+func searchSymbolsScopedContextErr(ctx context.Context, eng *query.Engine, queryText string, limit int, scope query.QueryOptions) ([]*graph.Node, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ranked := eng.SearchSymbolsRankedContext(ctx, queryText, limit, scope, scope.RerankContext)
-	if ctx.Err() != nil {
-		return nil
+	ranked, err := eng.SearchSymbolsRankedContextErr(ctx, queryText, limit, scope, scope.RerankContext)
+	if err != nil {
+		return nil, err
 	}
 	nodes := make([]*graph.Node, 0, len(ranked))
 	for _, candidate := range ranked {
@@ -26,25 +30,30 @@ func searchSymbolsScopedContext(ctx context.Context, eng *query.Engine, queryTex
 			nodes = append(nodes, candidate.Node)
 		}
 	}
-	return nodes
+	return nodes, nil
 }
 
 // fetchAndMergeBM25TimedContext is the request-scoped search-assist fetch.
 // The legacy helper remains unchanged for callers that do not carry a request
 // context. Canceled calls publish no partial candidate set.
 func fetchAndMergeBM25TimedContext(ctx context.Context, eng *query.Engine, original string, expanded []string, fetchLimit int, scope query.QueryOptions, timings *query.SearchTimings) (merged []*graph.Node, primaryCount int) {
+	results, count, _ := fetchAndMergeBM25TimedContextErr(ctx, eng, original, expanded, fetchLimit, scope, timings)
+	return results, count
+}
+
+func fetchAndMergeBM25TimedContextErr(ctx context.Context, eng *query.Engine, original string, expanded []string, fetchLimit int, scope query.QueryOptions, timings *query.SearchTimings) (merged []*graph.Node, primaryCount int, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return nil, 0
+		return nil, 0, ctx.Err()
 	}
 
 	scope.SkipInnerRerank = true
 	primaryStart := time.Now()
-	primary := searchSymbolsScopedContext(ctx, eng, original, fetchLimit, scope)
-	if ctx.Err() != nil {
-		return nil, 0
+	primary, err := searchSymbolsScopedContextErr(ctx, eng, original, fetchLimit, scope)
+	if err != nil {
+		return nil, 0, err
 	}
 	primaryCount = len(primary)
 	if timings != nil {
@@ -54,7 +63,7 @@ func fetchAndMergeBM25TimedContext(ctx context.Context, eng *query.Engine, origi
 	cleanedExpansion := make([]string, 0, len(expanded))
 	for _, term := range expanded {
 		if ctx.Err() != nil {
-			return nil, 0
+			return nil, 0, ctx.Err()
 		}
 		term = strings.TrimSpace(term)
 		if term != "" {
@@ -62,7 +71,7 @@ func fetchAndMergeBM25TimedContext(ctx context.Context, eng *query.Engine, origi
 		}
 	}
 	if len(cleanedExpansion) == 0 {
-		return primary, primaryCount
+		return primary, primaryCount, nil
 	}
 
 	seen := make(map[string]bool, len(primary)+fetchLimit)
@@ -79,9 +88,9 @@ func fetchAndMergeBM25TimedContext(ctx context.Context, eng *query.Engine, origi
 	expansionScope := scope
 	expansionScope.SkipExactNameSplice = true
 	expansionStart := time.Now()
-	extra := searchSymbolsScopedContext(ctx, eng, combined, fetchLimit, expansionScope)
-	if ctx.Err() != nil {
-		return nil, 0
+	extra, err := searchSymbolsScopedContextErr(ctx, eng, combined, fetchLimit, expansionScope)
+	if err != nil {
+		return nil, 0, err
 	}
 	if timings != nil {
 		timings.BM25ExpansionMS += time.Since(expansionStart).Milliseconds()
@@ -94,21 +103,31 @@ func fetchAndMergeBM25TimedContext(ctx context.Context, eng *query.Engine, origi
 		merged = append(merged, node)
 	}
 
-	// The exact-name rescue has no request-aware reader capability in the
-	// captured contract. Bracket it so cancellation never starts it after a
-	// canceled BM25 call and never publishes its partial result.
+	// Keep the exact-name rescue batched. An admitted read failure must
+	// discard the candidates already returned by primary and expanded BM25.
 	if ctx.Err() != nil {
-		return nil, 0
+		return nil, 0, ctx.Err()
 	}
 	if rdr, ok := graphReaderFromEngine(eng); ok {
-		nameMap := rdr.FindNodesByNames(cleanedExpansion)
+		var nameMap map[string][]*graph.Node
+		if checked, ok := rdr.(interface {
+			FindNodesByNamesContext(context.Context, []string) (map[string][]*graph.Node, error)
+		}); ok {
+			var err error
+			nameMap, err = checked.FindNodesByNamesContext(graph.WithSymbolSearchRead(ctx), cleanedExpansion)
+			if err != nil {
+				return nil, 0, err
+			}
+		} else {
+			nameMap = rdr.FindNodesByNames(cleanedExpansion)
+		}
 		if ctx.Err() != nil {
-			return nil, 0
+			return nil, 0, ctx.Err()
 		}
 		for _, term := range cleanedExpansion {
 			for _, node := range nameMap[term] {
 				if ctx.Err() != nil {
-					return nil, 0
+					return nil, 0, ctx.Err()
 				}
 				if node == nil || seen[node.ID] {
 					continue
@@ -124,5 +143,22 @@ func fetchAndMergeBM25TimedContext(ctx context.Context, eng *query.Engine, origi
 			}
 		}
 	}
-	return merged, primaryCount
+	return merged, primaryCount, nil
+}
+
+func symbolSearchRetrievalFailure(ctx context.Context, err error) (*mcpgo.CallToolResult, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
+	if store_sqlite.IsSymbolSearchBusy(err) {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeStoreBusy,
+			Message:   "The symbol search store is busy. Retry the search shortly.",
+			Retriable: true,
+		}), nil
+	}
+	return nil, err
 }

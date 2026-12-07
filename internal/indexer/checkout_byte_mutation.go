@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -55,7 +56,7 @@ func (c *CheckoutCoordinator) captureByteAnchor(ctx context.Context, route store
 	if !headEvidence.Usable() {
 		return ErrCheckoutByteAnchorUnavailable
 	}
-	head, err := gitstate.SampleHEAD(ctx, c.root)
+	head, err := gitstate.SampleHEAD(gitcmd.WithClass(ctx, gitcmd.Interactive), c.root)
 	if err != nil {
 		return err
 	}

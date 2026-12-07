@@ -105,20 +105,24 @@ const qCppAll = `
 
 // CppExtractor extracts C++ source files into graph nodes and edges.
 type CppExtractor struct {
-	lang *sitter.Language
-	qAll *parser.PreparedQuery
+	lang          *sitter.Language
+	qAll          *parser.PreparedQuery
+	qExportMacros *parser.PreparedQuery
 }
 
 func NewCppExtractor() *CppExtractor {
 	lang := cpp.GetLanguage()
 	return &CppExtractor{
-		lang: lang,
-		qAll: parser.MustPreparedQuery(qCppAll, lang),
+		lang:          lang,
+		qAll:          parser.MustPreparedQuery(qCppAll, lang),
+		qExportMacros: parser.MustPreparedQuery(qCppExportMacros, lang),
 	}
 }
 
-func (e *CppExtractor) Language() string     { return "cpp" }
-func (e *CppExtractor) Extensions() []string { return []string{".cpp", ".cc", ".cxx", ".hpp", ".hxx"} }
+func (e *CppExtractor) Language() string { return "cpp" }
+func (e *CppExtractor) Extensions() []string {
+	return []string{".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".C", ".H"}
+}
 
 // --- Deferred call buffer ----------------------------------------
 
@@ -135,7 +139,7 @@ type cppDeferredCall struct {
 }
 
 func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	tree, err := parser.ParseFile(src, e.lang)
+	tree, err := e.parseWithExportMacros(src)
 	if err != nil {
 		return nil, err
 	}
