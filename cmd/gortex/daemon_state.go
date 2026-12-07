@@ -547,6 +547,13 @@ func rotateColdInternGeneration(logger *zap.Logger, phase string) int {
 	return released
 }
 
+// initialBaseFirstCopyHold bounds how long watcher start waits for the
+// startup bases' first copy attempts. Until the watchers start, an external
+// save reaches the graph only through the poller, so the cap keeps that
+// post-start window short; past it the watchers start and a base still
+// copying relies on the copy's retries.
+const initialBaseFirstCopyHold = 15 * time.Second
+
 func warmupDaemonState(state *daemonState, logger *zap.Logger, markReady func()) (*indexer.MultiWatcher, *warmupTimings) {
 	return warmupDaemonStateContext(context.Background(), state, logger, markReady, nil)
 }
@@ -1424,6 +1431,33 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		state.multiIndexer.CompleteStartupRelations()
 	}
 	state.basePublisher.BeginDraining()
+
+	// Hold the watchers until each startup base's first copy attempt has
+	// committed or yielded (#1050). A copy yields to any queued writer, and the
+	// watchers' point reindexes are the writers that made it yield; started
+	// first, they turned nearly every startup copy into a full re-parse. The
+	// hold covers every queued base, not only the first, because the queue
+	// drains one repository at a time and a base still waiting would meet the
+	// same writers. initialBaseFirstCopyHold bounds it; a base it cuts off
+	// still has the copy's retries. Edits made meanwhile reach the graph as
+	// they do during the rest of warmup.
+	finishFirstCopies := startWarmupStep(logger, "initial_base_first_copy")
+	holdCtx, cancelHold := context.WithTimeout(ctx, initialBaseFirstCopyHold)
+	holdErr := state.basePublisher.JoinFirstCopyAttempts(holdCtx)
+	cancelHold()
+	if ctx.Err() != nil {
+		finishFirstCopies(zap.String("outcome", "cancelled"))
+		return nil, timings
+	}
+	switch {
+	case holdErr == nil:
+		finishFirstCopies(zap.String("outcome", "settled"))
+	case errors.Is(holdErr, context.DeadlineExceeded):
+		finishFirstCopies(zap.String("outcome", "hold_limit"), zap.Duration("limit", initialBaseFirstCopyHold),
+			zap.Int("pending", state.basePublisher.Pending()))
+	default:
+		finishFirstCopies(zap.String("outcome", "not_held"), zap.Error(holdErr))
+	}
 
 	finishWatchers := startWarmupStep(logger, "watcher_start")
 	watchCfgs := make(map[string]config.WatchConfig)

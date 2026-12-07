@@ -317,3 +317,29 @@ func BenchmarkAnalyzeImpact_LiveWalk(b *testing.B) {
 		AnalyzeImpact(g, []string{"sink"}, nil, nil)
 	}
 }
+
+func TestAnalyzeImpactCountsInlineRustTest(t *testing.T) {
+	g := graph.New()
+	const seed = "repro/src/lib.rs::Store.load"
+	const test = "repro/src/checks.rs::inline_load"
+	g.AddNode(&graph.Node{ID: seed, Kind: graph.KindMethod, Name: "load", FilePath: "repro/src/lib.rs", Language: "rust"})
+	g.AddNode(&graph.Node{ID: test, Kind: graph.KindFunction, Name: "inline_load", FilePath: "repro/src/checks.rs", Language: "rust", Meta: map[string]any{"is_test": true}})
+	g.AddEdge(&graph.Edge{From: test, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
+
+	t.Run("live", func(t *testing.T) {
+		got := AnalyzeImpact(g, []string{seed}, nil, nil)
+		if !setsEqual(got.TestFiles, []string{"repro/src/checks.rs"}) {
+			t.Fatalf("test files = %v", got.TestFiles)
+		}
+	})
+	t.Run("cached", func(t *testing.T) {
+		reach.BuildIndex(g)
+		result := &ImpactResult{ByDepth: make(map[int][]ImpactEntry)}
+		if !fillImpactFromReach(t.Context(), g, result, []string{seed}) {
+			t.Fatal("expected cached reachability")
+		}
+		if !setsEqual(result.TestFiles, []string{"repro/src/checks.rs"}) {
+			t.Fatalf("test files = %v", result.TestFiles)
+		}
+	})
+}

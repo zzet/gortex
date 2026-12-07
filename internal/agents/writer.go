@@ -217,7 +217,7 @@ func cleanStaleTempFiles(dir string) {
 // Keys is collected from the top-level map keys after mutation —
 // useful for the --json report but not semantically load-bearing.
 func MergeJSON(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts) (FileAction, error) {
-	return mergeJSON(w, path, mutate, opts, isJSONCPath(path))
+	return mergeJSON(w, path, mutate, opts, isJSONCPath(path), 0o644)
 }
 
 // MergeJSONC is MergeJSON for a `.json` file whose host parses it as JSONC
@@ -225,15 +225,33 @@ func MergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 // hooks.json and mcp_config.json. Without it a commented file reads as
 // malformed and every entry that is not ours drops out of the live file.
 func MergeJSONC(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts) (FileAction, error) {
-	return mergeJSON(w, path, mutate, opts, true)
+	return mergeJSON(w, path, mutate, opts, true, 0o644)
 }
 
-func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts, jsonc bool) (FileAction, error) {
+// MergePrivateJSON is MergeJSON for user-global config files that may hold
+// credentials or tokens for sibling servers. Newly created files and
+// malformed-file backups are written with 0o600, and existing files preserve
+// their current permissions rather than widening restrictive modes.
+func MergePrivateJSON(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts) (FileAction, error) {
+	return mergeJSON(w, path, mutate, opts, isJSONCPath(path), 0o600)
+}
+
+// MergePrivateJSONC is MergePrivateJSON for `.json` files whose host accepts
+// JSONC (comments and trailing commas).
+func MergePrivateJSONC(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts) (FileAction, error) {
+	return mergeJSON(w, path, mutate, opts, true, 0o600)
+}
+
+func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts, jsonc bool, defaultPerm os.FileMode) (FileAction, error) {
 	existed := false
 	root := make(map[string]any)
 	var backupPath string
+	var existingPerm os.FileMode
 
 	var backupData []byte
+	if info, statErr := os.Stat(path); statErr == nil {
+		existingPerm = info.Mode().Perm()
+	}
 	if data, err := os.ReadFile(path); err == nil {
 		existed = true
 		switch {
@@ -288,11 +306,23 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 		return FileAction{}, fmt.Errorf("marshal %s: %w", path, err)
 	}
 	if backupPath != "" {
-		// Best-effort backup of the malformed original, just before we
-		// overwrite it (never under DryRun — that returned above).
-		_ = os.WriteFile(backupPath, backupData, 0o644)
+		// Best-effort backup of the malformed original with private
+		// permissions, just before we overwrite it (never under DryRun —
+		// that returned above). AtomicWriteFile ensures an existing backup
+		// cannot retain wider permissions.
+		backupPerm := os.FileMode(0o600)
+		if existed && existingPerm != 0 {
+			if restricted := existingPerm & 0o600; restricted != 0 {
+				backupPerm = restricted
+			}
+		}
+		_ = AtomicWriteFile(backupPath, backupData, backupPerm)
 	}
-	if err := AtomicWriteFile(path, out, 0o644); err != nil {
+	perm := defaultPerm
+	if existed && existingPerm != 0 {
+		perm = existingPerm
+	}
+	if err := AtomicWriteFile(path, out, perm); err != nil {
 		return FileAction{}, err
 	}
 

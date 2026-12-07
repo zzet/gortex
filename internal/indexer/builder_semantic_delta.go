@@ -23,6 +23,9 @@ type builderSemanticTarget struct {
 type builderSemanticFile struct {
 	shapes   map[string]symbolShape
 	complete bool
+	// wildcardReExport records that the target file re-exports a whole module
+	// (`export * from './b'`). See builderWildcardReExportsMoved.
+	wildcardReExport bool
 }
 
 func newBuilderSemanticTarget(present map[string]struct{}) builderSemanticTarget {
@@ -39,10 +42,64 @@ func (t *builderSemanticTarget) record(rel string, result *parser.ExtractionResu
 	}
 	nodes, edges := storedExtractionIdentities(result.Nodes, result.Edges)
 	adj := symbolShapeAdjacencyFromExtraction(nodes, edges)
-	t.files[rel] = builderSemanticFile{
+	file := builderSemanticFile{
 		shapes:   semanticShapeSet(nodes, adj),
 		complete: true,
 	}
+	file.wildcardReExport = builderHasWildcardReExport(nodes, edges)
+	t.files[rel] = file
+}
+
+// builderHasWildcardReExport reports whether a file re-exports a whole module:
+// a re-export edge from the file itself that names no single binding.
+func builderHasWildcardReExport(nodes []*graph.Node, edges []*graph.Edge) bool {
+	files := make(map[string]struct{}, 1)
+	for _, node := range nodes {
+		if node != nil && node.Kind == graph.KindFile {
+			files[node.ID] = struct{}{}
+		}
+	}
+	for _, edge := range edges {
+		if edge == nil || edge.Kind != graph.EdgeReExports {
+			continue
+		}
+		if _, fromFile := files[edge.From]; !fromFile {
+			continue
+		}
+		if edge.Meta == nil {
+			return true
+		}
+		if original, _ := edge.Meta["reexport_original"].(string); original != "" {
+			continue
+		}
+		if bindings, _ := edge.Meta["reexport_bindings"].(map[string]any); len(bindings) > 0 {
+			if wildcard, _ := edge.Meta["reexport_wildcard"].(bool); !wildcard {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// builderWildcardReExportsMoved reports whether a modified file's wildcard
+// re-exports may bind its importers differently: it re-exports a whole module
+// before or after the change.
+//
+// A wildcard re-export declares no name in the file, so moving
+// `export * from './a'` to `'./b'` adds and reshapes nothing there, and the
+// file's importers looked unmoved: they kept their binding to a.ts. Whether
+// the wildcards themselves changed cannot be told cheaply: the stored edge is
+// resolved and no longer spells './a', and the stored import fingerprint is
+// computed over a differently prepared extraction, so it differs from the
+// target's even when nothing moved. Every edit to such a file therefore
+// re-derives its importers. A file that re-exports whole modules is usually a
+// barrel of nothing else, whose edits are re-export changes anyway.
+func builderWildcardReExportsMoved(fileNode *graph.Node, baseOut []*graph.Edge, target builderSemanticFile) bool {
+	if fileNode == nil {
+		return false
+	}
+	return target.wildcardReExport || builderHasWildcardReExport([]*graph.Node{fileNode}, baseOut)
 }
 
 // storedExtractionIdentities is an extraction as a graph store holds it: one
@@ -196,6 +253,14 @@ func builderSemanticSeedNodeIDs(
 				changed[key] = struct{}{}
 			}
 			importersUnmoved = introducesNothingImportable(rel, before, fileEvidence.shapes)
+			if importersUnmoved {
+				for _, node := range byPath[graphPath] {
+					if node.Kind == graph.KindFile &&
+						builderWildcardReExportsMoved(node, req.Base.GetOutEdges(node.ID), fileEvidence) {
+						importersUnmoved = false
+					}
+				}
+			}
 		}
 		for _, node := range byPath[graphPath] {
 			all = append(all, node.ID)

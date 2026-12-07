@@ -1,6 +1,11 @@
 package resolver
 
-import "path/filepath"
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // Built-in classifier for unresolved method calls.
 //
@@ -17,6 +22,12 @@ import "path/filepath"
 // the method name is shared across multiple built-in types and we
 // can't disambiguate without receiver-type inference. The UI treats
 // anything with a `/` as "multi — take your pick".
+//
+// Categories ending in `.static` are constructor-bound (Array.from,
+// String.fromCharCode, …). applyBuiltinIfKnown refines those with
+// named-import / unshadowed-global receiver evidence so Buffer.from
+// is not labelled as array.static, and a shadowed or lowercase
+// `buffer` binding is left unresolved rather than guessed.
 
 var jsBuiltins = map[string]string{
 	// Array
@@ -115,6 +126,27 @@ var pyBuiltins = map[string]string{
 	"find": "str",
 }
 
+// Exact-case JS/TS constructor spellings that name a `.static` category.
+// Lowercase `buffer` is intentionally absent — that is a local binding,
+// not Node's Buffer.
+var jsStaticConstructorCategory = map[string]string{
+	"Array":          "array",
+	"Buffer":         "buffer",
+	"String":         "string",
+	"Number":         "number",
+	"Promise":        "promise",
+	"Uint8Array":     "uint8array",
+	"Uint16Array":    "uint16array",
+	"Uint32Array":    "uint32array",
+	"Int8Array":      "int8array",
+	"Int16Array":     "int16array",
+	"Int32Array":     "int32array",
+	"Float32Array":   "float32array",
+	"Float64Array":   "float64array",
+	"BigInt64Array":  "bigint64array",
+	"BigUint64Array": "biguint64array",
+}
+
 // classifyBuiltin returns the category for a built-in method name in a
 // given language family, if any. Languages are normalised upstream by
 // langFromFilePath — "ts" and "js" both query jsBuiltins.
@@ -130,6 +162,166 @@ func classifyBuiltin(method, lang string) (string, bool) {
 	return "", false
 }
 
+// classifyBuiltinWithReceiver is classifyBuiltin plus receiver-aware
+// refinement for constructor-bound (`.static`) JS/TS methods. A bare
+// `from` name-only hit becomes array.static historically; exact-case
+// constructor spellings remap; lowercase / unknown spellings refuse.
+func classifyBuiltinWithReceiver(method, lang, receiver string) (string, bool) {
+	category, ok := classifyBuiltin(method, lang)
+	if !ok {
+		return "", false
+	}
+	if lang != "js" && lang != "ts" {
+		return category, true
+	}
+	spelling := stripBuiltinReceiverDecorations(receiver)
+	if spelling == "" {
+		return refineStaticBuiltin(category, method, receiverEvidence{kind: evidenceNone})
+	}
+	if cat, ok := jsStaticConstructorCategory[spelling]; ok {
+		return refineStaticBuiltin(category, method, receiverEvidence{kind: evidenceTrusted, recv: cat})
+	}
+	return refineStaticBuiltin(category, method, receiverEvidence{kind: evidenceAmbiguous})
+}
+
+type evidenceKind int
+
+const (
+	evidenceNone evidenceKind = iota
+	evidenceTrusted
+	evidenceAmbiguous
+)
+
+type receiverEvidence struct {
+	kind evidenceKind
+	recv string // category owner when trusted (array, buffer, …)
+}
+
+// refineStaticBuiltin adjusts or rejects a name-only `.static` category
+// using receiver evidence. Missing evidence keeps the historical
+// name-only guess; trusted constructor evidence remaps; ambiguous
+// spellings (shadowed bindings, lowercase `buffer`, unknown names)
+// refuse so we do not label Buffer.from as Array.from.
+func refineStaticBuiltin(category, method string, evidence receiverEvidence) (string, bool) {
+	if !strings.HasSuffix(category, ".static") {
+		return category, true
+	}
+	switch evidence.kind {
+	case evidenceNone:
+		return category, true
+	case evidenceAmbiguous:
+		return "", false
+	}
+	recv := evidence.recv
+	if recv == "" {
+		return "", false
+	}
+	expected := strings.TrimSuffix(category, ".static")
+	if recv == expected {
+		return category, true
+	}
+	if remapped := staticBuiltinForReceiver(method, recv); remapped != "" {
+		return remapped, true
+	}
+	return "", false
+}
+
+// staticBuiltinForReceiver maps (method, normalised receiver category)
+// onto a constructor-specific `.static` category when the name-only
+// table would otherwise pick the wrong owner.
+func staticBuiltinForReceiver(method, recv string) string {
+	switch method {
+	case "from":
+		switch recv {
+		case "array":
+			return "array.static"
+		case "buffer":
+			return "buffer.static"
+		case "uint8array", "uint16array", "uint32array",
+			"int8array", "int16array", "int32array",
+			"float32array", "float64array",
+			"bigint64array", "biguint64array":
+			return recv + ".static"
+		}
+	case "of", "isArray":
+		if recv == "array" {
+			return "array.static"
+		}
+	case "fromCharCode", "fromCodePoint":
+		if recv == "string" {
+			return "string.static"
+		}
+	case "parseFloat", "parseInt", "isNaN", "isFinite", "isInteger":
+		if recv == "number" {
+			return "number.static"
+		}
+	case "resolve", "reject", "all", "allSettled", "race", "any":
+		if recv == "promise" {
+			return "promise.static"
+		}
+	}
+	return ""
+}
+
+// stripBuiltinReceiverDecorations removes `typeof ` and generic/array
+// suffixes so `typeof Buffer` and `Array<string>` compare as spellings.
+// Case is preserved — callers must not lowercase before looking up
+// jsStaticConstructorCategory.
+func stripBuiltinReceiverDecorations(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "typeof ")
+	if i := strings.IndexAny(s, "<["); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
+// edgeStaticReceiverEvidence picks receiver evidence for `.static`
+// builtin classification. Named-import / unshadowed-global extractors
+// stamp receiver_builtin; typed stamps use receiver_type; a shadowed
+// local/parameter binding is ambiguous; a bare receiver_name without
+// trusted evidence is also ambiguous (do not treat `buffer` as Buffer).
+func edgeStaticReceiverEvidence(e *graph.Edge) receiverEvidence {
+	if e == nil || e.Meta == nil {
+		return receiverEvidence{kind: evidenceNone}
+	}
+	switch e.Meta[graph.JSLexicalBindingMeta] {
+	case graph.JSLexicalLocal, graph.JSPendingParameter:
+		return receiverEvidence{kind: evidenceAmbiguous}
+	}
+	if s, _ := e.Meta["receiver_builtin"].(string); s != "" {
+		s = stripBuiltinReceiverDecorations(s)
+		if cat, ok := jsStaticConstructorCategory[s]; ok {
+			return receiverEvidence{kind: evidenceTrusted, recv: cat}
+		}
+		// Already a category owner (extractor stamps "buffer", not "Buffer").
+		return receiverEvidence{kind: evidenceTrusted, recv: strings.ToLower(s)}
+	}
+	if s, _ := e.Meta["receiver_type"].(string); s != "" {
+		spelling := stripBuiltinReceiverDecorations(s)
+		if cat, ok := jsStaticConstructorCategory[spelling]; ok {
+			return receiverEvidence{kind: evidenceTrusted, recv: cat}
+		}
+		// Typed evidence that is not a known constructor spelling is
+		// still trusted as its lowercase category form when non-empty
+		// (e.g. a refined type env entry), but unknown spellings refuse.
+		if spelling == "" {
+			return receiverEvidence{kind: evidenceNone}
+		}
+		return receiverEvidence{kind: evidenceAmbiguous}
+	}
+	if s, _ := e.Meta["receiver_name"].(string); s != "" {
+		// Name alone is not enough: lowercase `buffer` and shadowed
+		// bindings must stay unresolved. Exact-case globals are only
+		// trusted when the extractor also stamped receiver_builtin.
+		return receiverEvidence{kind: evidenceAmbiguous}
+	}
+	return receiverEvidence{kind: evidenceNone}
+}
+
 // langFromFilePath infers a language family from a file extension.
 // Returns "" when the extension isn't one we classify — callers should
 // fall back to the normal Unresolved path in that case.
@@ -143,4 +335,68 @@ func langFromFilePath(p string) string {
 		return "py"
 	}
 	return ""
+}
+
+// jsOrTSLang reports whether langFromFilePath classified the caller as
+// JavaScript or TypeScript. Used to keep JS-only constructor rewrites
+// (Buffer.from) off Julia / other languages that share the same dotted
+// spelling for module-qualified calls.
+func jsOrTSLang(lang string) bool {
+	return lang == "js" || lang == "ts"
+}
+
+// jsStaticReceiverTarget reports whether an unresolved name is a bare
+// constructor.member encoding (`Buffer.from`) produced so same-line
+// static calls keep distinct edge identities. Restricted to a single
+// dot and an exact-case known constructor left-hand side so unrelated
+// dotted names stay on the default resolve path.
+func jsStaticReceiverTarget(target string) bool {
+	if target == "" || strings.Contains(target, "::") || strings.HasPrefix(target, "*.") {
+		return false
+	}
+	dot := strings.IndexByte(target, '.')
+	if dot <= 0 || dot != strings.LastIndexByte(target, '.') || dot+1 >= len(target) {
+		return false
+	}
+	_, ok := jsStaticConstructorCategory[target[:dot]]
+	return ok
+}
+
+// jsStaticReceiverRewriteOK reports whether an encoded constructor.member
+// call (`Buffer.from`) should strip to the member for resolveMethodCall.
+// Plain .js/.ts paths qualify via extension. Vue/Svelte/Astro host files
+// keep the host extension on FilePath even when the edge came from an
+// inline <script> block — those still rewrite when the caller node carries
+// extractor provenance Meta["inline_script"]. Non-JS hosts (Julia, …)
+// keep the previous module-qualified spelling.
+func (r *Resolver) jsStaticReceiverRewriteOK(e *graph.Edge) bool {
+	if e == nil {
+		return false
+	}
+	if jsOrTSLang(langFromFilePath(e.FilePath)) {
+		return true
+	}
+	return r.inlineJSHostScriptEdge(e)
+}
+
+// inlineJSHostScriptEdge reports whether e was extracted from a JS/TS
+// inline script whose recorded FilePath is the host document.
+func (r *Resolver) inlineJSHostScriptEdge(e *graph.Edge) bool {
+	if e == nil {
+		return false
+	}
+	switch filepath.Ext(e.FilePath) {
+	case ".vue", ".svelte", ".astro":
+	default:
+		return false
+	}
+	source := r.nodeByID[e.From]
+	if source == nil {
+		source = r.graph.GetNode(e.From)
+	}
+	if source == nil || source.Meta == nil {
+		return false
+	}
+	v, _ := source.Meta["inline_script"].(bool)
+	return v
 }

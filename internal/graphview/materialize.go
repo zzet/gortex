@@ -129,6 +129,9 @@ type GenerationSource struct {
 	// CheckoutID is the catalog owner, preferred when selecting input state.
 	// Copied payloads can retain a different carried input namespace.
 	CheckoutID string
+	// Kind is the catalog row's generation kind: "dedicated" for a committed
+	// base, "commit" for a commit layer, "dirty" for a working-tree layer.
+	Kind string
 	// Handle is pinned to Generation, so every index it queries answers
 	// with that generation's rows alone.
 	Handle *store_sqlite.Store
@@ -976,7 +979,7 @@ func (m *Materializer) assemble(
 			layer.failureRepoScoped = true
 			handles = append(handles, handle)
 			sources = append(sources, GenerationSource{
-				Generation: generationID, CheckoutID: row.CheckoutID, Handle: handle, Layer: layer,
+				Generation: generationID, CheckoutID: row.CheckoutID, Kind: row.GenerationKind, Handle: handle, Layer: layer,
 			})
 		}
 		return handle, layer, row, openErr

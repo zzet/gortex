@@ -276,3 +276,61 @@ func assertRustEdgeSource(t *testing.T, edges []*graph.Edge, kind graph.EdgeKind
 	}
 	t.Fatalf("missing %s edge from %q in %#v", kind, source, edges)
 }
+
+func TestRustUnwrappedFallibleConstructorResolvesReceiver(t *testing.T) {
+	src := []byte(`
+pub struct Store;
+impl Store {
+    pub fn from_primary(_: &str) -> Result<Self, ()> { Ok(Self) }
+    pub fn load(&self) -> usize { 42 }
+}
+struct UnrelatedStore;
+impl UnrelatedStore {
+    pub fn load(&self) -> usize { 9 }
+}
+#[cfg(test)]
+mod tests {
+    use super::Store;
+    #[test]
+    fn inferred_receiver() {
+        let inferred = Store::from_primary("fixture").expect("store");
+        let result = inferred.load();
+        assert_eq!(result, 42);
+    }
+    #[test]
+    fn tuple_shadow() {
+        let store = Store::from_primary("fixture").unwrap();
+        let (store,) = (UnrelatedStore,);
+        assert_eq!(store.load(), 9);
+    }
+    #[test]
+    fn explicit_receiver() {
+        let explicit: Store = Store::from_primary("fixture").expect("store");
+        let result = explicit.load();
+        assert_eq!(result, 42);
+    }
+}
+`)
+	const path = "src/lib.rs"
+	extracted, err := languages.NewRustExtractor().Extract(path, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	for _, n := range extracted.Nodes {
+		g.AddNode(n)
+	}
+	for _, e := range extracted.Edges {
+		g.AddEdge(e)
+	}
+	resolver.New(g).ResolveAll()
+	assertRustNoEdgeTarget(t, g.GetOutEdges(path+"::tuple_shadow"), graph.EdgeCalls, path+"::Store.load")
+	for _, name := range []string{"inferred_receiver", "explicit_receiver"} {
+		id := path + "::" + name
+		t.Run(name, func(t *testing.T) {
+			edges := g.GetOutEdges(id)
+			assertRustEdgeTarget(t, edges, graph.EdgeCalls, path+"::Store.load")
+			assertRustNoEdgeTarget(t, edges, graph.EdgeCalls, path+"::UnrelatedStore.load")
+		})
+	}
+}
