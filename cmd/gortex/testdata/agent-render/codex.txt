@@ -49,6 +49,7 @@ type = 'command'
 [mcp_servers.gortex]
 args = ['mcp']
 command = 'gortex'
+env_vars = ['XDG_RUNTIME_DIR']
 startup_timeout_sec = 90
 === project/root/.agents/skills/gortex-example-one/SKILL.md ===
 ---
@@ -838,4 +839,5 @@ type = 'command'
 [mcp_servers.gortex]
 args = ['mcp']
 command = 'gortex'
+env_vars = ['XDG_RUNTIME_DIR']
 startup_timeout_sec = 90

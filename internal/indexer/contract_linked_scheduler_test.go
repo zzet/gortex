@@ -157,7 +157,8 @@ func TestContractSchedulerCancellationClosesLinkedReacquisitionSource(t *testing
 
 func TestContractSchedulerFreshPendingLinkedInputsDeferUntilPublished(t *testing.T) {
 	f := newRouteConstantFixture(t)
-	newContractLinkedWorktree(t, f, map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}, "helper.go")
+	w := newContractLinkedWorktree(t, f, map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}, "helper.go")
+	w.publishCleanDirty(t, w.commit)
 	state := graph.ContractInputState{RepoPrefix: "companion", InputVersion: "v", InputFingerprint: "accepted", Accepted: true}
 	require.NoError(t, f.store.BeginContractInputMutationContext(t.Context(), nil, state, nil))
 	require.NoError(t, f.store.AcceptContractInputMutationContext(t.Context(), state))

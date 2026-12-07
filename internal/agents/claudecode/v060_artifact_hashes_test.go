@@ -114,7 +114,7 @@ func TestInstallGlobalClaudeArtifactsMigratesEveryPreWorktreeBody(t *testing.T) 
 	root := userClaudeConfigDir(home)
 	seed(filepath.Join(root, "commands"), SlashCommands)
 	seed(filepath.Join(root, "agents"), SubAgents)
-	commands, err := installGlobalSlashCommands(nil, home, agents.ApplyOpts{})
+	commands, err := syncGlobalSlashCommands(nil, home, nil, agents.ApplyOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestInstallGlobalClaudeArtifactsMigratesEveryPreWorktreeBody(t *testing.T) 
 
 func BenchmarkInstallGlobalClaudeArtifactsTwentyTwoUnchanged(b *testing.B) {
 	home := b.TempDir()
-	if _, err := installGlobalSlashCommands(nil, home, agents.ApplyOpts{}); err != nil {
+	if _, err := syncGlobalSlashCommands(nil, home, nil, agents.ApplyOpts{}); err != nil {
 		b.Fatal(err)
 	}
 	if _, err := installGlobalSubAgents(nil, home, agents.ApplyOpts{}); err != nil {
@@ -157,7 +157,7 @@ func BenchmarkInstallGlobalClaudeArtifactsTwentyTwoUnchanged(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := installGlobalSlashCommands(nil, home, agents.ApplyOpts{}); err != nil {
+		if _, err := syncGlobalSlashCommands(nil, home, nil, agents.ApplyOpts{}); err != nil {
 			b.Fatal(err)
 		}
 		if _, err := installGlobalSubAgents(nil, home, agents.ApplyOpts{}); err != nil {
@@ -207,5 +207,82 @@ func TestWriteAgentArtifactMigratesOnlyExactV060Bytes(t *testing.T) {
 	}
 	if string(got) != string(custom) {
 		t.Fatalf("custom artifact was overwritten: %q", got)
+	}
+}
+
+// A profile switch removes the slash command that pairs with each pruned
+// skill, keeps a customised command, and restores the command when the
+// skill comes back (#1722).
+func TestSyncGlobalSkillsPrunesPairedSlashCommands(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	cmdDir := filepath.Join(home, ".claude", "commands")
+	exists := func(name string) bool {
+		_, err := os.Stat(filepath.Join(cmdDir, name))
+		return err == nil
+	}
+
+	if _, err := syncGlobalSlashCommands(nil, home, nil, agents.ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if !exists("gortex-guide.md") || !exists("gortex-rename.md") {
+		t.Fatal("seed did not install the slash commands")
+	}
+	mine := filepath.Join(cmdDir, "gortex-rename.md")
+	if err := os.WriteFile(mine, []byte("my own command\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := SyncGlobalSkills(nil, home, []string{"gortex-guide"}, agents.ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if !exists("gortex-guide.md") {
+		t.Error("command for an allowed skill was removed")
+	}
+	if exists("gortex-explore.md") {
+		t.Error("command for a pruned skill was left behind")
+	}
+	if !exists("gortex-rename.md") {
+		t.Error("customised command was deleted")
+	}
+
+	if _, err := SyncGlobalSkills(nil, home, nil, agents.ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if !exists("gortex-explore.md") {
+		t.Error("command was not restored when its skill came back")
+	}
+}
+
+func TestSyncGlobalSkillsReconcilesCommandsWhenSkillWriteFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	cmdDir := filepath.Join(home, ".claude", "commands")
+	if err := os.MkdirAll(cmdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file where the skills directory belongs makes only the
+	// skill step fail.
+	if err := os.WriteFile(filepath.Join(home, ".claude", "skills"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	actions, err := SyncGlobalSkills(nil, home, nil, agents.ApplyOpts{})
+	if err == nil {
+		t.Fatal("expected the skill write failure to be reported")
+	}
+	if !strings.Contains(err.Error(), "sync skills") {
+		t.Errorf("error does not identify the skill step: %v", err)
+	}
+	if strings.Contains(err.Error(), "sync slash commands") {
+		t.Errorf("command step should not have failed: %v", err)
+	}
+	for name := range SlashCommands {
+		if _, statErr := os.Stat(filepath.Join(cmdDir, name)); statErr != nil {
+			t.Errorf("command %s was not reconciled: %v", name, statErr)
+		}
+	}
+	if len(actions) == 0 {
+		t.Error("command actions were not returned")
 	}
 }

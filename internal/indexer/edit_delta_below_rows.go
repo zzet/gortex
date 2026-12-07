@@ -1,10 +1,6 @@
 package indexer
 
-import (
-	"sync"
-
-	"github.com/zzet/gortex/internal/graph"
-)
+import "github.com/zzet/gortex/internal/graph"
 
 // The view below's rows at a changed path, kept per stack.
 //
@@ -17,15 +13,25 @@ import (
 // kept per stack key (editDeltaBaseCacheKey), like the prior view
 // (edit_delta_prior_view.go), and read once.
 
-var editDeltaBelowRows struct {
-	sync.Mutex
-	keys  []string // most recent last
-	byKey map[string]map[string]editDeltaPathRows
-}
-
 type editDeltaPathRows struct {
 	nodes    []*graph.Node
 	recorded []*graph.Edge
+	bytes    int64
+}
+
+func cachedEditDeltaBelowRows(key, path string) (editDeltaPathRows, bool) {
+	if editDeltaBudget.Limit() <= 0 {
+		return editDeltaPathRows{}, false
+	}
+	editDeltaStackReg.mu.Lock()
+	defer editDeltaStackReg.mu.Unlock()
+	if entry := editDeltaStackReg.byKey[key]; entry != nil && entry.belowRows != nil {
+		if rows, ok := entry.belowRows[path]; ok {
+			touchStackLRULocked(key)
+			return rows, true
+		}
+	}
+	return editDeltaPathRows{}, false
 }
 
 // editDeltaBelowRowsSource answers graph.BelowFileRows for a delta over the
@@ -34,9 +40,10 @@ type editDeltaPathRows struct {
 // kept for it, and the chain's layers are composed over them per read: the
 // answer is the view below the delta's.
 type editDeltaBelowRowsSource struct {
-	key   string
-	base  graph.Reader
-	chain *graph.DeltaWriter
+	key     string
+	base    graph.Reader
+	chain   *graph.DeltaWriter
+	noEvict bool
 }
 
 var _ graph.BelowFileRows = editDeltaBelowRowsSource{}
@@ -51,35 +58,67 @@ func (s editDeltaBelowRowsSource) BelowFileRows(path string) ([]*graph.Node, []*
 
 // keptRows is base's rows at path, from the kept rows or read and kept.
 func (s editDeltaBelowRowsSource) keptRows(path string) ([]*graph.Node, []*graph.Edge, bool) {
-	editDeltaBelowRows.Lock()
-	if rows, ok := editDeltaBelowRows.byKey[s.key][path]; ok {
-		editDeltaBelowRows.Unlock()
-		return rows.nodes, rows.recorded, true
+	// Phase 1: check cache without creating a shell entry.
+	if editDeltaBudget.Limit() > 0 {
+		editDeltaStackReg.mu.Lock()
+		if entry := editDeltaStackReg.byKey[s.key]; entry != nil && entry.belowRows != nil {
+			if rows, ok := entry.belowRows[path]; ok {
+				touchStackLRULocked(s.key)
+				editDeltaStackReg.mu.Unlock()
+				return rows.nodes, rows.recorded, true
+			}
+		}
+		editDeltaStackReg.mu.Unlock()
 	}
-	editDeltaBelowRows.Unlock()
+
+	// Phase 2: load unlocked.
 	recorded, ok := graph.RecordedEdgesOf(s.base)
 	if !ok {
 		return nil, nil, false
 	}
+	nodes := s.base.GetFileNodes(path)
+	recEdges := recorded.RecordedEdgesAt([]string{path})
+	limit := editDeltaBudget.Limit()
+	if limit <= 0 {
+		return nodes, recEdges, true
+	}
+	cost := estimateBelowRowsBytes(path, nodes, recEdges)
 	rows := editDeltaPathRows{
-		nodes:    s.base.GetFileNodes(path),
-		recorded: recorded.RecordedEdgesAt([]string{path}),
+		nodes:    nodes,
+		recorded: recEdges,
+		bytes:    cost,
 	}
-	editDeltaBelowRows.Lock()
-	if editDeltaBelowRows.byKey == nil {
-		editDeltaBelowRows.byKey = make(map[string]map[string]editDeltaPathRows)
+	if !s.noEvict && cost <= limit && !editDeltaBudget.HasHeadroom(cost) && !editDeltaKeyInvalidated(s.key) {
+		evictEditDeltaForHeadroom(s.key, s.key, cost, false)
 	}
-	m, ok := editDeltaBelowRows.byKey[s.key]
-	if !ok {
-		m = make(map[string]editDeltaPathRows)
-		editDeltaBelowRows.byKey[s.key] = m
-		editDeltaBelowRows.keys = append(editDeltaBelowRows.keys, s.key)
-		for len(editDeltaBelowRows.keys) > editDeltaContractCacheEntries {
-			delete(editDeltaBelowRows.byKey, editDeltaBelowRows.keys[0])
-			editDeltaBelowRows.keys = editDeltaBelowRows.keys[1:]
+
+	// Phase 3: reserve under editDeltaStackReg.mu before lazy entry creation.
+	var detached []*graph.BaseProjectionCache
+	editDeltaStackReg.mu.Lock()
+	if editDeltaBudget.Limit() > 0 {
+		entry := editDeltaStackReg.byKey[s.key]
+		if (!s.noEvict || entry != nil) && !editDeltaKeyInvalidated(s.key) {
+			exists := entry != nil && entry.belowRows != nil
+			if exists {
+				_, exists = entry.belowRows[path]
+			}
+			if !exists && editDeltaBudget.TryReserve(cost) {
+				if entry == nil {
+					entry, detached = getOrCreateStackEntryLocked(s.key)
+				} else {
+					touchStackLRULocked(s.key)
+				}
+				if entry.belowRows == nil {
+					entry.belowRows = make(map[string]editDeltaPathRows)
+				}
+				entry.belowRows[path] = rows
+				entry.belowBytes += cost
+			}
 		}
 	}
-	m[path] = rows
-	editDeltaBelowRows.Unlock()
+	editDeltaStackReg.mu.Unlock()
+	for _, b := range detached {
+		b.Detach()
+	}
 	return rows.nodes, rows.recorded, true
 }

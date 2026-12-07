@@ -906,7 +906,15 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	node := s.engineFor(ctx).GetSymbol(id)
-	if node == nil {
+	if node == nil || !s.nodeInSessionScope(ctx, node) {
+		// During bulk admission, a miss and a scoped-out node must carry
+		// the same retryable result. Suggestions need the missing indexes.
+		if s.BulkQueryIndexesUnavailable() {
+			return bulkQueryLoadingError(), nil
+		}
+		if node != nil {
+			return mcp.NewToolResultError("symbol not found: " + id), nil
+		}
 		removed, err := s.removedByPendingProjection(ctx, req, id)
 		if errors.Is(err, errProjectedSourceMoved) {
 			return nil, err
@@ -921,12 +929,6 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return pending, nil
 		}
 		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
-	}
-	// A by-id fetch must not cross the session's workspace boundary —
-	// reported the same as a genuine miss so the boundary isn't
-	// probeable.
-	if !s.nodeInSessionScope(ctx, node) {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
 	sess := s.sessionFor(ctx)
 	afterFreshSymbolAcceptance(ctx, func() {
@@ -1506,6 +1508,7 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	// Track which changed symbols are covered.
 	coveredSymbols := make(map[string]bool)
 
+	testNodes := s.nodeGetterFor(ctx)
 	for _, id := range ids {
 		node := s.engineFor(ctx).GetSymbol(id)
 		if node == nil {
@@ -1535,9 +1538,10 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 
 		// Fallback for graphs that haven't been re-indexed since the
 		// EdgeTests pass shipped, or for indirect coverage (depth > 1).
-		callers := s.engineFor(ctx).GetCallers(id, query.QueryOptions{Depth: depth, Limit: 100, Detail: "brief", Context: ctx})
+		// Keep metadata: inline tests have an is_test stamp but no test filename.
+		callers := s.engineFor(ctx).GetCallers(id, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
 		for _, cn := range callers.Nodes {
-			if !isTestFile(cn.FilePath) {
+			if !graph.NodeIsTest(testNodes, cn) {
 				continue
 			}
 			coveredSymbols[id] = true
@@ -1549,8 +1553,8 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 			}
 		}
 
-		// Also check if the symbol itself is in a test file (e.g. test helper).
-		if isTestFile(node.FilePath) {
+		// Also count the symbol itself if it belongs to a test.
+		if graph.NodeIsTest(testNodes, node) {
 			coveredSymbols[id] = true
 			if testFiles[node.FilePath] == nil {
 				testFiles[node.FilePath] = make(map[string]bool)

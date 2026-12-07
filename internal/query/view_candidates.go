@@ -61,15 +61,24 @@ func (e *Engine) viewLayersActive() bool { return len(e.viewLayers) > 0 }
 // their identities without sharing mutable slice storage.
 //
 // handled=false is reserved for an unsupported or mixed backend family. A
-// capable backend treats cancellation and runtime failure as authoritative
-// empty answers, which prevents this helper from repeating the work through
-// the sequential fallback after an error.
+// capable backend treats a failed runtime read as handled so the caller
+// can stop before attempting the sequential fallback.
 func requestViewTextBatch(
 	ctx context.Context,
 	layers []ViewLayerSource,
 	query string,
 	limit int,
 ) ([][]search.SearchResult, bool) {
+	results, handled, _ := requestViewTextBatchErr(ctx, layers, query, limit)
+	return results, handled
+}
+
+func requestViewTextBatchErr(
+	ctx context.Context,
+	layers []ViewLayerSource,
+	query string,
+	limit int,
+) ([][]search.SearchResult, bool, error) {
 	aligned := make([][]search.SearchResult, len(layers))
 	peers := make([]search.Backend, 0, len(layers))
 	positions := make([]int, 0, len(layers))
@@ -78,7 +87,9 @@ func requestViewTextBatch(
 		if layer.Search == nil {
 			continue
 		}
-		if _, ok := layer.Search.(search.ContextViewBatchSearcherBackend); !ok {
+		_, hasLegacyBatch := layer.Search.(search.ContextViewBatchSearcherBackend)
+		_, hasErrorBatch := layer.Search.(search.ContextViewBatchSearchErrorBackend)
+		if !hasLegacyBatch && !hasErrorBatch {
 			sequential = append(sequential, i)
 			continue
 		}
@@ -87,20 +98,26 @@ func requestViewTextBatch(
 	}
 	if len(peers) == 0 {
 		if len(sequential) != 0 {
-			return nil, false
+			return nil, false, nil
 		}
-		return aligned, true
+		return aligned, true, nil
 	}
-	batcher, ok := peers[0].(search.ContextViewBatchSearcherBackend)
-	if !ok {
-		return nil, false
+	var batched [][]search.SearchResult
+	var handled bool
+	if batcher, ok := peers[0].(search.ContextViewBatchSearchErrorBackend); ok {
+		var err error
+		batched, handled, err = batcher.SearchViewBatchContextErr(ctx, query, peers, limit)
+		if err != nil {
+			return nil, true, err
+		}
+	} else if batcher, ok := peers[0].(search.ContextViewBatchSearcherBackend); ok {
+		batched, handled = batcher.SearchViewBatchContext(ctx, query, peers, limit)
 	}
-	batched, handled := batcher.SearchViewBatchContext(ctx, query, peers, limit)
 	if !handled {
-		return nil, false
+		return nil, false, nil
 	}
 	if ctx.Err() != nil || len(batched) != len(peers) {
-		return aligned, true
+		return aligned, true, ctx.Err()
 	}
 	for i, results := range batched {
 		aligned[positions[i]] = append([]search.SearchResult(nil), results...)
@@ -110,11 +127,15 @@ func requestViewTextBatch(
 	// them, and still occupy their original positions in the composed stack.
 	for _, position := range sequential {
 		if ctx.Err() != nil {
-			return aligned, true
+			return aligned, true, nil
 		}
-		aligned[position] = requestTextSearch(ctx, layers[position].Search, query, limit)
+		results, err := requestTextSearchErr(ctx, layers[position].Search, query, limit)
+		if err != nil {
+			return nil, true, err
+		}
+		aligned[position] = results
 	}
-	return aligned, true
+	return aligned, true, nil
 }
 
 // viewTextCandidates enumerates the text channel across the whole stack and
@@ -148,9 +169,24 @@ func (e *Engine) viewTextCandidatesContext(
 	base []search.SearchResult,
 	refillBase func(int) []search.SearchResult,
 ) []search.SearchResult {
+	var refill func(int) ([]search.SearchResult, error)
+	if refillBase != nil {
+		refill = func(limit int) ([]search.SearchResult, error) { return refillBase(limit), nil }
+	}
+	results, _ := e.viewTextCandidatesContextErr(ctx, query, limit, base, refill)
+	return results
+}
+
+func (e *Engine) viewTextCandidatesContextErr(
+	ctx context.Context,
+	query string,
+	limit int,
+	base []search.SearchResult,
+	refillBase func(int) ([]search.SearchResult, error),
+) ([]search.SearchResult, error) {
 	ctx = liveRequestContext(ctx)
 	if ctx.Err() != nil || limit <= 0 {
-		return nil
+		return nil, ctx.Err()
 	}
 
 	fetch := limit
@@ -166,9 +202,13 @@ func (e *Engine) viewTextCandidatesContext(
 			exhausted[i+1] = true
 		}
 	}
-	if batched, handled := requestViewTextBatch(ctx, e.viewLayers, query, fetch); handled {
+	batched, handled, err := requestViewTextBatchErr(ctx, e.viewLayers, query, fetch)
+	if err != nil {
+		return nil, err
+	}
+	if handled {
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		for i, layer := range e.viewLayers {
 			if layer.Search == nil {
@@ -180,14 +220,17 @@ func (e *Engine) viewTextCandidatesContext(
 	} else {
 		for i, layer := range e.viewLayers {
 			if ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 			if layer.Search == nil {
 				continue
 			}
-			raw[i+1] = requestTextSearch(ctx, layer.Search, query, fetch)
+			raw[i+1], err = requestTextSearchErr(ctx, layer.Search, query, fetch)
+			if err != nil {
+				return nil, err
+			}
 			if ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 			exhausted[i+1] = len(raw[i+1]) < fetch
 		}
@@ -209,28 +252,31 @@ func (e *Engine) viewTextCandidatesContext(
 
 	for {
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		sources, merged := compose()
 		if len(merged) >= limit {
-			return finish(sources, merged)
+			return finish(sources, merged), nil
 		}
 
 		nextFetch := fetch * 2
 		if nextFetch <= fetch {
-			return finish(sources, merged)
+			return finish(sources, merged), nil
 		}
 		active := false
 		grew := false
 		if !exhausted[0] {
 			if ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 			active = true
 			previous := len(raw[0])
-			raw[0] = refillBase(nextFetch)
+			raw[0], err = refillBase(nextFetch)
+			if err != nil {
+				return nil, err
+			}
 			if ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 			if len(raw[0]) > previous {
 				grew = true
@@ -249,9 +295,13 @@ func (e *Engine) viewTextCandidatesContext(
 			active = true
 		}
 		if pending {
-			if batched, handled := requestViewTextBatch(ctx, pendingLayers, query, nextFetch); handled {
+			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, nextFetch)
+			if err != nil {
+				return nil, err
+			}
+			if handled {
 				if ctx.Err() != nil {
-					return nil
+					return nil, ctx.Err()
 				}
 				for i, layer := range pendingLayers {
 					if layer.Search == nil {
@@ -270,12 +320,15 @@ func (e *Engine) viewTextCandidatesContext(
 						continue
 					}
 					if ctx.Err() != nil {
-						return nil
+						return nil, ctx.Err()
 					}
 					previous := len(raw[i+1])
-					raw[i+1] = requestTextSearch(ctx, layer.Search, query, nextFetch)
+					raw[i+1], err = requestTextSearchErr(ctx, layer.Search, query, nextFetch)
+					if err != nil {
+						return nil, err
+					}
 					if ctx.Err() != nil {
-						return nil
+						return nil, ctx.Err()
 					}
 					if len(raw[i+1]) > previous {
 						grew = true
@@ -285,14 +338,14 @@ func (e *Engine) viewTextCandidatesContext(
 			}
 		}
 		if !active {
-			return finish(sources, merged)
+			return finish(sources, merged), nil
 		}
 		fetch = nextFetch
 		if !grew {
 			// Use the most recent answers even when a backend could not grow;
 			// then stop rather than reissuing the same capped query forever.
 			sources, merged = compose()
-			return finish(sources, merged)
+			return finish(sources, merged), nil
 		}
 	}
 }
@@ -302,32 +355,46 @@ func (e *Engine) viewTextCandidatesContext(
 // narrowing and never wakes the vector channel merely to refill masked BM25
 // candidates.
 func viewBaseTextRefillContext(ctx context.Context, backend search.Backend, query string, repoAllow []string) func(int) []search.SearchResult {
-	ctx = liveRequestContext(ctx)
+	refill := viewBaseTextRefillContextErr(ctx, backend, query, repoAllow)
 	return func(limit int) []search.SearchResult {
+		results, _ := refill(limit)
+		return results
+	}
+}
+
+func viewBaseTextRefillContextErr(ctx context.Context, backend search.Backend, query string, repoAllow []string) func(int) ([]search.SearchResult, error) {
+	ctx = liveRequestContext(ctx)
+	return func(limit int) ([]search.SearchResult, error) {
 		if backend == nil || limit <= 0 || ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if len(repoAllow) > 0 {
 			answer := requestScopedSymbolBundles(ctx, backend, query, repoAllow, limit)
+			if answer.err != nil {
+				return nil, answer.err
+			}
 			if answer.failed || ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 			if answer.authoritative {
-				return viewBundleResults(answer.bundles)
+				return viewBundleResults(answer.bundles), nil
 			}
 		}
 		answer := requestSymbolBundles(ctx, backend, query, limit)
+		if answer.err != nil {
+			return nil, answer.err
+		}
 		if answer.failed || ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if answer.authoritative {
-			return viewBundleResults(answer.bundles)
+			return viewBundleResults(answer.bundles), nil
 		}
-		text, _, _ := requestSearchChannels(ctx, backend, query, limit)
+		text, _, _, err := requestSearchChannelsErr(ctx, backend, query, limit)
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
-		return text
+		return text, err
 	}
 }
 

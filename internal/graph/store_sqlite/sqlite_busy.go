@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"log"
 	"time"
-
-	sqlite "modernc.org/sqlite"
 )
 
 var (
@@ -33,7 +31,7 @@ func isSQLiteBusyErr(err error) bool {
 	if errors.Is(err, errSQLiteCheckpointIncomplete) {
 		return true
 	}
-	var sqliteErr *sqlite.Error
+	var sqliteErr interface{ Code() int }
 	if !errors.As(err, &sqliteErr) {
 		return false
 	}

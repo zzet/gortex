@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -73,6 +74,27 @@ func (d *mcpDispatcher) pendingRepoRefusal(sess *daemon.Session, frame []byte, p
 	default:
 		return d.repoLoadingError(sess, frame, rec)
 	}
+}
+
+// bulkQueryRefusal runs after workspace routing so a local bulk load cannot
+// block a remote server. Lower facade calls through the execution registry;
+// checkout-family admission must not bypass this physical-store constraint.
+func (d *mcpDispatcher) bulkQueryRefusal(ctx context.Context, sess *daemon.Session, frame []byte) []byte {
+	if !d.srv.BulkQueryIndexesUnavailable() || peekFrameMethod(frame) != "tools/call" {
+		return nil
+	}
+	name, args := peekFrameToolCall(frame)
+	if !d.srv.IsToolEnabledForSession(ctx, name) {
+		return nil
+	}
+	if d.srv.BulkQueryBlocked(name, args) {
+		return jsonRPCErrorFrame(frame, "query indexes are being restored after bulk loading", map[string]any{
+			"error_code": string(gortexmcp.ErrCodeRepoLoading), "retryable": true,
+			"phase": "bulk_load", "path": requestCWD(sess, frame),
+			"suggestion": "Retry shortly in this session. Query indexes are being built or repaired; no reconnect or tracking change is needed.",
+		})
+	}
+	return nil
 }
 
 // loadingAdmittedTool names the implementation tools a loading session may

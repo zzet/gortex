@@ -38,18 +38,7 @@ func (s *Store) EvictFiles(filePaths []string) (nodesRemoved, edgesRemoved int) 
 // EvictFilesWithNodeIDs adds only the caller's exact legacy ordinary IDs, not
 // every shared target anchored to their old file spelling.
 func (s *Store) EvictFilesWithNodeIDs(filePaths, nodeIDs []string) (nodesRemoved, edgesRemoved int) {
-	paths := make([]string, 0, len(filePaths))
-	seen := make(map[string]struct{}, len(filePaths))
-	for _, filePath := range filePaths {
-		if filePath == "" {
-			continue
-		}
-		if _, duplicate := seen[filePath]; duplicate {
-			continue
-		}
-		seen[filePath] = struct{}{}
-		paths = append(paths, filePath)
-	}
+	paths := uniqueEvictPaths(filePaths)
 	if len(paths) == 0 {
 		return 0, 0
 	}
@@ -63,6 +52,66 @@ func (s *Store) EvictFilesWithNodeIDs(filePaths, nodeIDs []string) (nodesRemoved
 		return 0, 0
 	}
 	return nodesRemoved, edgesRemoved
+}
+
+// uniqueEvictPaths drops empty and repeated paths, keeping first-seen order.
+func uniqueEvictPaths(filePaths []string) []string {
+	paths := make([]string, 0, len(filePaths))
+	seen := make(map[string]struct{}, len(filePaths))
+	for _, filePath := range filePaths {
+		if filePath == "" {
+			continue
+		}
+		if _, duplicate := seen[filePath]; duplicate {
+			continue
+		}
+		seen[filePath] = struct{}{}
+		paths = append(paths, filePath)
+	}
+	return paths
+}
+
+// EvictFilesWithNodeIDsAndFence is EvictFilesWithNodeIDs that also clears
+// fenceRepo's TS alias digest in the eviction's own transaction, so a
+// structural save fences resolution without a separate WAL commit. Unlike
+// EvictFilesWithNodeIDs it returns write errors instead of panicking: a
+// refused write leaves the graph and the digest as they were. A nil error
+// always means the cleared digest is durable.
+//
+// keep names incoming edges the caller re-adds unchanged in its next
+// AddBatch: their rows survive the eviction instead of being deleted and
+// inserted again (AddBatch ignores an edge already present). Each kept edge
+// must target a node the caller re-adds; until then it dangles.
+func (s *Store) EvictFilesWithNodeIDsAndFence(filePaths, nodeIDs []string, fenceRepo string, keep []*graph.Edge) (nodesRemoved, edgesRemoved int, err error) {
+	paths := uniqueEvictPaths(filePaths)
+	if len(paths) == 0 {
+		return 0, 0, s.SetTSAliasDigest(fenceRepo, "")
+	}
+	pathsJSON, ok := projectionJSON(paths)
+	if !ok {
+		return 0, 0, s.SetTSAliasDigest(fenceRepo, "")
+	}
+	keepJSON, err := keptEdgeKeysJSON(keep)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.evictByPredicateFenced(evictFilesPredicate, pathsJSON, evictThisGeneration, true, fenceRepo, keepJSON, nodeIDs...)
+}
+
+// keptEdgeKeysJSON encodes the logical keys (the edges UNIQUE columns but
+// view_gen) of the edges an eviction keeps; "" for none.
+func keptEdgeKeysJSON(keep []*graph.Edge) (string, error) {
+	keys := make([][5]any, 0, len(keep))
+	for _, e := range keep {
+		if e != nil {
+			keys = append(keys, [5]any{e.From, e.To, string(e.Kind), e.FilePath, e.Line})
+		}
+	}
+	if len(keys) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(keys)
+	return string(raw), err
 }
 
 // evictByPredicate is the common SQLite-native scope eviction path. The
@@ -90,10 +139,18 @@ func (s *Store) evictByPredicate(predicate string, arg any, scope evictScope) (n
 // the receipt can stay complete instead of forcing the whole-graph fallback
 // resolve.
 func (s *Store) evictByPredicateResult(predicate string, arg any, scope evictScope, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
+	return s.evictByPredicateFenced(predicate, arg, scope, false, "", "", extraNodeIDs...)
+}
+
+// evictByPredicateFenced is evictByPredicateResult that, when clearAliasFence
+// is set, also clears fenceRepo's ts_alias_state digest in the same
+// transaction. The flag is explicit because a single-repo fenceRepo is "".
+// keepJSON (keptEdgeKeysJSON) lists incoming edges the delete leaves alone.
+func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictScope, clearAliasFence bool, fenceRepo, keepJSON string, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
 	// An administrative sweep changes every view, regardless of the calling
 	// handle. Base invalidation advances every view's mutation witness too.
 	if scope == evictAllGenerations && s.viewGen != baseViewGeneration {
-		return s.atBase().evictByPredicateResult(predicate, arg, scope, extraNodeIDs...)
+		return s.atBase().evictByPredicateFenced(predicate, arg, scope, clearAliasFence, fenceRepo, keepJSON, extraNodeIDs...)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -103,8 +160,19 @@ func (s *Store) evictByPredicateResult(predicate string, arg any, scope evictSco
 		return 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
+	if err := s.runEvictWriteHook(clearAliasFence); err != nil {
+		return 0, 0, err
+	}
 
 	ctx := context.Background()
+	// The fence goes first, ahead of the no-candidate early commit below, so a
+	// batch of only new files clears the certificate as durably as one that
+	// replaces rows.
+	if clearAliasFence {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO ts_alias_state (view_gen, repo_prefix, digest) VALUES (?, ?, '')`, s.viewGen, fenceRepo); err != nil {
+			return 0, 0, err
+		}
+	}
 	// A generation-scoped eviction appends the residual conjunct to every
 	// predicate and binds the handle's generation once per placeholder. A
 	// repo-administration eviction leaves all three statements byte-identical
@@ -262,7 +330,15 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 
 	scopedNodes := `SELECT id FROM nodes WHERE ` + nodeScoped
 	for _, column := range []string{"from_id", "to_id"} {
-		result, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE `+column+` IN (`+scopedNodes+`)`+edgeScope, edgeArgs...))
+		query, args := `DELETE FROM edges WHERE `+column+` IN (`+scopedNodes+`)`+edgeScope, edgeArgs
+		if column == "to_id" && keepJSON != "" {
+			// A kept edge's source survives, so only the incoming delete
+			// could reach it.
+			query += ` AND (from_id, to_id, kind, file_path, line) NOT IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+  json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]') FROM json_each(?))`
+			args = append(append([]any(nil), edgeArgs...), keepJSON)
+		}
+		result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
 		if err != nil {
 			return 0, 0, err
 		}
@@ -686,3 +762,23 @@ UNION ALL SELECT id FROM nodes WHERE id IN (SELECT CAST(value AS TEXT) FROM json
 }
 
 var _ graph.FileIdentityBatchEvicter = (*Store)(nil)
+
+// SetEvictWriteHookForTest installs a hook every predicate eviction on this
+// store calls inside its transaction, under the write gate and before any row
+// (or folded TS alias fence) is written; fenced says whether the eviction
+// carries the fence. A returned error fails the eviction exactly as a failed
+// statement would: the transaction rolls back, so neither the fence nor any
+// delete lands. The hook must not call the store's write methods. restore puts
+// the previous hook back.
+func (s *Store) SetEvictWriteHookForTest(hook func(fenced bool) error) (restore func()) {
+	previous := s.evictWriteHook.Swap(&hook)
+	return func() { s.evictWriteHook.Store(previous) }
+}
+
+func (s *Store) runEvictWriteHook(fenced bool) error {
+	hook := s.evictWriteHook.Load()
+	if hook == nil || *hook == nil {
+		return nil
+	}
+	return (*hook)(fenced)
+}

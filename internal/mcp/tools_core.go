@@ -2108,21 +2108,24 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 			// its full predicate stays in the existing post-filter below.
 			candidateScope.SearchNodeFilter = nil
 		}
-		nodes, nameMore, err = nameOnlySymbolCandidates(ctx, s.readerFor(ctx), fq.Name, fetchLimit, candidateScope)
+		nodes, nameMore, err = nameOnlySymbolCandidates(graph.WithSymbolSearchRead(ctx), s.readerFor(ctx), fq.Name, fetchLimit, candidateScope)
 		if err != nil {
 			if errors.Is(err, projectionSuperseded) {
 				return searchRefusalToolResult(annotateSearchRefusal(ctx, searchRefusalNameCandidates, err)), nil
 			}
-			return nil, err
+			return symbolSearchRetrievalFailure(ctx, err)
 		}
 		primaryCount = len(nodes)
 	} else if len(expandedTerms) > 0 {
-		nodes, primaryCount = fetchAndMergeBM25TimedContext(ctx, requestEngine, candidateQuery, expandedTerms, fetchLimit, scope, timings)
+		nodes, primaryCount, err = fetchAndMergeBM25TimedContextErr(ctx, requestEngine, candidateQuery, expandedTerms, fetchLimit, scope, timings)
 	} else {
 		bm25Start := time.Now()
-		nodes = searchSymbolsScopedContext(ctx, requestEngine, candidateQuery, fetchLimit, scope)
+		nodes, err = searchSymbolsScopedContextErr(ctx, requestEngine, candidateQuery, fetchLimit, scope)
 		timings.BM25PrimaryMS += time.Since(bm25Start).Milliseconds()
 		primaryCount = len(nodes)
+	}
+	if err != nil {
+		return symbolSearchRetrievalFailure(ctx, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -2138,7 +2141,10 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// merge dedupes by node ID; ranking among the merged set is settled
 	// by the rerank pass downstream.
 	if !nameOnly && corpus.includesDocs() {
-		nodes = s.mergeDocChannel(ctx, candidateQuery, nodes, fetchLimit, scope, timings)
+		nodes, err = mergeDocChannel(ctx, requestEngine, candidateQuery, nodes, fetchLimit, scope, timings)
+		if err != nil {
+			return symbolSearchRetrievalFailure(ctx, err)
+		}
 	}
 	// Content retrieval channel: content (data_class=content) sections live
 	// in the dedicated content index, not the symbol search, so the fetches
@@ -2272,9 +2278,12 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 			}
 			var refetched []*graph.Node
 			if len(expandedTerms) > 0 {
-				refetched, _ = fetchAndMergeBM25TimedContext(ctx, requestEngine, q, expandedTerms, deepLimit, scope, timings)
+				refetched, _, err = fetchAndMergeBM25TimedContextErr(ctx, requestEngine, q, expandedTerms, deepLimit, scope, timings)
 			} else {
-				refetched = searchSymbolsScopedContext(ctx, requestEngine, q, deepLimit, scope)
+				refetched, err = searchSymbolsScopedContextErr(ctx, requestEngine, q, deepLimit, scope)
+			}
+			if err != nil {
+				return symbolSearchRetrievalFailure(ctx, err)
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -2312,7 +2321,11 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		}
 		relaxedScope.SearchPathPrefixes = nil
 		relaxedScope.SymbolSearchStats = nil
-		relaxed := filterNodes(searchSymbolsScopedContext(ctx, requestEngine, q, fetchLimit, relaxedScope), allowed)
+		relaxedNodes, err := searchSymbolsScopedContextErr(ctx, requestEngine, q, fetchLimit, relaxedScope)
+		if err != nil {
+			return symbolSearchRetrievalFailure(ctx, err)
+		}
+		relaxed := filterNodes(relaxedNodes, allowed)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -2334,7 +2347,10 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	decomposed := false
 	if len(nodes) == 0 && queryHasDecomposableSeparator(q) {
 		if leaves := decomposeQueryToLeaves(q); len(leaves) > 0 {
-			rescued, _ := fetchAndMergeBM25TimedContext(ctx, requestEngine, "", leaves, fetchLimit, scope, timings)
+			rescued, _, err := fetchAndMergeBM25TimedContextErr(ctx, requestEngine, "", leaves, fetchLimit, scope, timings)
+			if err != nil {
+				return symbolSearchRetrievalFailure(ctx, err)
+			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -2846,6 +2862,9 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 			// without edges or dependents, and the reply stays pending.
 			if canonical != nil && validateRequestProjections(ctx) == nil {
 				sg = s.canonicalSummaryDefinitions(ctx, fp, canonical)
+			}
+			if sg == nil && ctx.Err() == nil && s.metadataReadRetryScope(req) {
+				return metadataTransientResult(ErrCodeProjectionSuperseded, "get_file_summary: "+storeErr.Error(), ""), nil
 			}
 		}
 		if sg == nil {

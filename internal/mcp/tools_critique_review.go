@@ -10,8 +10,6 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
-	"github.com/zzet/gortex/internal/analysis"
-	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/review"
 )
@@ -37,7 +35,7 @@ func (s *Server) registerCritiqueReviewTool() {
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main) selecting the changeset when deriving findings or grounding the critique. Alias for scope=compare + base_ref=base.")),
 			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main).")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
-			mcp.WithString("diff", mcp.Description("Raw unified-diff text used to ground the critique (and to derive findings off-disk when `findings` is omitted). When set, no git command runs and `scope`/`base` are ignored.")),
+			mcp.WithString("diff", mcp.Description("Raw unified-diff text to ground the critique and derive findings when `findings` is omitted (no git runs; `scope`/`base` ignored).")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithNumber("max_tokens", mcp.Description("Cap the critique LLM request at approximately this many tokens (default 1500).")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
@@ -72,6 +70,11 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("no graph available — index a repo first"), nil
 	}
 
+	diffText, diffProvided, err := parseDiffArg(req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
 	gen := s.critiqueLLMGen()
 	if gen == nil {
 		// Structured 'llm not configured' result (not a Go error), mirroring the
@@ -87,21 +90,29 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 	}
 
 	repoRoot, repoPrefix := s.prReviewRepoRoot(ctx, req)
-	diffText := strings.TrimSpace(req.GetString("diff", ""))
 
-	findings, err := s.critiqueFindingsFor(ctx, req, repoRoot, repoPrefix)
+	findings, prepDiff, haveRawDiff, err := s.critiqueFindingsWithDiff(ctx, req, repoRoot, repoPrefix)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	// Ground the critique on the changeset diff. An explicit pasted diff is used
-	// as-is; otherwise read the changeset's raw diff (best-effort — a failure
-	// just means the prompt carries no diff grounding, never an error).
+	// as-is; a changeset already diffed by critiqueFindingsWithDiff is reused
+	// without spawning git a second time; otherwise check reviewAccessPolicy
+	// before reading live disk via changesetRawDiff (never reading disk on
+	// committed-tree git_ref views or disallowed repos).
 	grounding := diffText
-	if grounding == "" && repoRoot != "" {
-		scope, baseRef := siblingDiffScope(req)
-		if raw, derr := s.changesetRawDiff(ctx, repoRoot, scope, baseRef); derr == nil {
-			grounding = raw
+	if !diffProvided {
+		if haveRawDiff {
+			grounding = prepDiff
+		} else if repoRoot != "" {
+			_, _, diskReadAllowed, policyErr := s.reviewAccessPolicy(ctx, req, repoRoot, repoPrefix)
+			if policyErr == nil && diskReadAllowed {
+				scope, baseRef := siblingDiffScope(req)
+				if raw, derr := s.changesetRawDiff(ctx, repoRoot, scope, baseRef); derr == nil {
+					grounding = raw
+				}
+			}
 		}
 	}
 
@@ -159,63 +170,72 @@ func (s *Server) critiqueLLMGen() review.LLMGen {
 // review rulepack runs over the changeset / pasted diff and its report findings
 // are used. Mirrors postReviewFindingsFor.
 func (s *Server) critiqueFindingsFor(ctx context.Context, req mcp.CallToolRequest, repoRoot, repoPrefix string) ([]review.Finding, error) {
+	findings, _, _, err := s.critiqueFindingsWithDiff(ctx, req, repoRoot, repoPrefix)
+	return findings, err
+}
+
+func (s *Server) critiqueFindingsWithDiff(ctx context.Context, req mcp.CallToolRequest, repoRoot, repoPrefix string) (findings []review.Finding, rawDiff string, haveRawDiff bool, err error) {
 	raw := strings.TrimSpace(req.GetString("findings", ""))
 	if raw == "" {
 		raw = strings.TrimSpace(req.GetString("prior_review", ""))
 	}
 	if raw != "" {
-		var findings []review.Finding
-		if err := json.Unmarshal([]byte(raw), &findings); err != nil {
-			return nil, fmt.Errorf("invalid findings JSON: %v", err)
+		var parsed []review.Finding
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return nil, "", false, fmt.Errorf("invalid findings JSON: %v", err)
 		}
-		return findings, nil
+		return parsed, "", false, nil
 	}
 
-	diffText := strings.TrimSpace(req.GetString("diff", ""))
+	diffText, diffProvided, err := parseDiffArg(req)
+	if err != nil {
+		return nil, "", false, err
+	}
 	scope, baseRef := siblingDiffScope(req)
-	if repoRoot == "" && diffText == "" {
-		return nil, errors.New("no findings supplied and no changeset to review (set `findings` or a repo / diff)")
+	if repoRoot == "" && !diffProvided {
+		return nil, "", false, errors.New("no findings supplied and no changeset to review (set `findings` or a repo / diff)")
 	}
 
-	var (
-		rulepack []astquery.Match
-		impact   map[string]*analysis.ImpactResult
-	)
-	var changedFiles []string
-	if diffText == "" {
-		diff, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return nil, err
-		}
-		allowedRepos, err := s.resolveRepoFilter(ctx, req)
-		if err != nil {
-			return nil, err
-		}
-		rulepack = s.reviewRulepackMatches(ctx, diff.ChangedFiles, analysis.RepoRelativePath, repoPrefix, allowedRepos)
-		impact = s.reviewImpact(ctx, diff.ChangedSymbols)
-		changedFiles = diff.ChangedFiles
+	prep, err := s.prepareReviewChangeset(ctx, req, reviewChangesetOpts{
+		repoRoot:        repoRoot,
+		repoPrefix:      repoPrefix,
+		scope:           scope,
+		baseRef:         baseRef,
+		diffText:        diffText,
+		diffProvided:    diffProvided,
+		needImpact:      false,
+		needChangeView:  false,
+		needPackSources: false,
+	})
+	if err != nil {
+		return nil, "", false, err
 	}
 
+	ruleRoot := ""
+	if prep.diskReadAllowed {
+		ruleRoot = repoRoot
+	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.Run(ctx, s.readerFor(ctx), nil, review.Options{
-		RepoRoot:        repoRoot,
+		RepoRoot:        ruleRoot,
 		RepoPrefix:      repoPrefix,
-		CoverageKnown:   s.coverageKnownForDiff(ctx, repoPrefix, changedFiles),
 		Scope:           scope,
 		BaseRef:         baseRef,
 		Diff:            diffText,
-		RulepackMatches: rulepack,
-		Impact:          impact,
+		DiffProvided:    diffProvided,
+		DiffResult:      prep.diff,
+		Checks:          prep.checks,
+		RulepackMatches: prep.rulepack,
 		Suppressions:    suppStore,
 		RepoKey:         suppRepoKey,
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	if report == nil {
-		return nil, nil
+		return nil, prep.rawDiff, true, nil
 	}
-	return report.Findings, nil
+	return report.Findings, prep.rawDiff, true, nil
 }
 
 // changesetRawDiff returns the raw unified diff of the whole changeset (all

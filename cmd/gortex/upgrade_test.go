@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -16,7 +16,9 @@ import (
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/claudecode"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
+	"github.com/zzet/gortex/internal/agents/pi"
 	"github.com/zzet/gortex/internal/testenv"
 )
 
@@ -253,14 +255,18 @@ func TestUpgradeMigrationFailureDoesNotFailTheUpgrade(t *testing.T) {
 }
 
 // TestUpgradeFollowUpsListConfigOnlyWhenNotDone keeps the closing advice
-// honest: it must not tell the user to run the step just performed.
+// honest: it must not tell the user to run the step just performed, and every
+// printed follow-up command must resolve through the root Cobra command.
 func TestUpgradeFollowUpsListConfigOnlyWhenNotDone(t *testing.T) {
 	var done bytes.Buffer
 	upgradeFollowUps(&done, true, true)
 	if strings.Contains(done.String(), "gortex install") {
 		t.Errorf("config was refreshed; do not ask for it again:\n%s", done.String())
 	}
-	if !strings.Contains(done.String(), "gortex index .") {
+	if strings.Contains(done.String(), "gortex index .") {
+		t.Errorf("unknown legacy command must not be recommended:\n%s", done.String())
+	}
+	if !strings.Contains(done.String(), upgradeFollowUpReindex) {
 		t.Errorf("reindex advice is unconditional:\n%s", done.String())
 	}
 
@@ -269,6 +275,63 @@ func TestUpgradeFollowUpsListConfigOnlyWhenNotDone(t *testing.T) {
 	if !strings.Contains(skipped.String(), "gortex install") {
 		t.Errorf("a dry run still owes the config step:\n%s", skipped.String())
 	}
+
+	// Verify that every printed follow-up line resolves cleanly as a CLI command.
+	for _, line := range strings.Split(skipped.String(), "\n") {
+		cmdText := strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
+		if !strings.HasPrefix(cmdText, "gortex ") {
+			continue
+		}
+		tokens := splitSimpleShellTokens(t, strings.TrimPrefix(cmdText, "gortex "))
+		found, rem, err := rootCmd.Find(tokens)
+		if err != nil {
+			t.Fatalf("printed command %q did not resolve: %v", cmdText, err)
+		}
+		if err := found.ParseFlags(rem); err != nil {
+			t.Fatalf("printed command %q failed flag parsing: %v", cmdText, err)
+		}
+		if err := found.Args(found, found.Flags().Args()); err != nil {
+			t.Fatalf("printed command %q failed arg validation: %v", cmdText, err)
+		}
+		if found == callCmd {
+			argObj, err := lowerCallArgs(found, "", "", callArgs)
+			callArgs = nil
+			if err != nil {
+				t.Fatalf("printed command %q failed call arg lowering: %v", cmdText, err)
+			}
+			require.Equal(t, []string{"workspace_admin"}, found.Flags().Args())
+			require.Equal(t, map[string]any{"operation": "reindex"}, argObj,
+				"the daemon must select the repository from the caller's session")
+		}
+	}
+}
+
+func splitSimpleShellTokens(t *testing.T, s string) []string {
+	t.Helper()
+	var tokens []string
+	var cur strings.Builder
+	inSingle := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'':
+			inSingle = !inSingle
+		case !inSingle && (c == ' ' || c == '\t'):
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if inSingle {
+		t.Fatalf("unterminated quote in %q", s)
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
 }
 
 // TestUpgradeAcceptsUpdate: "update" is what people type, and the command's
@@ -323,31 +386,47 @@ func TestPostUpgradeStepsDecision(t *testing.T) {
 	})
 }
 
-// TestUpgradeKeepsHookPosture: `gortex upgrade --run` re-runs install from
-// the new binary, whose default posture is deny. A machine installed with
-// --hook-mode=enrich must still be on enrich afterwards.
-func TestUpgradeKeepsHookPosture(t *testing.T) {
+func TestUpgradePreservesEachHostHookSettings(t *testing.T) {
 	home := t.TempDir()
 	testenv.SetHome(t, home)
-	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	for _, key := range []string{"CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "XDG_DATA_HOME"} {
+		t.Setenv(key, "")
+	}
+	env := agents.Env{Home: home, Mode: agents.ModeGlobal, InstallHooks: true, HookMode: "deny", HookCommand: "/g/gortex hook"}
+	opts := agents.ApplyOpts{ForceDetect: true}
 	settings := filepath.Join(home, ".claude", "settings.json")
-	if _, err := claudecode.InstallHookWithMode(io.Discard, settings, claudecode.HookModeEnrich, agents.ApplyOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	args := upgradeMigrateCommand(context.Background(), "/new/gortex").Args
-	if !slices.Contains(args, "--hook-mode=enrich") {
-		t.Fatalf("upgrade re-exec %v drops the installed enrich posture", args)
-	}
+	_, err := claudecode.InstallHookWithMode(io.Discard, settings, claudecode.HookModeEnrich, opts)
+	require.NoError(t, err)
+	openCode := env
+	openCode.HookMode = "nudge"
+	_, err = opencode.New().Apply(openCode, opts)
+	require.NoError(t, err)
+	omp := env
+	omp.HookMode = "consult-unlock"
+	omp.InstallHooks = false
+	_, err = ohmypi.New().Apply(omp, opts)
+	require.NoError(t, err)
 
-	// OpenCode deliberately on deny: one --hook-mode cannot keep both, so
-	// none is passed rather than moving OpenCode to enrich.
-	env := agents.Env{Home: home, Mode: agents.ModeGlobal, InstallHooks: true, HookCommand: "/g/gortex hook"}
-	if _, err := opencode.New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
-		t.Fatal(err)
-	}
-	for _, a := range upgradeMigrateCommand(context.Background(), "/new/gortex").Args {
-		if strings.HasPrefix(a, "--hook-mode") {
-			t.Fatalf("upgrade passed %s although Claude Code and OpenCode disagree", a)
-		}
-	}
+	piSidecar := pi.GlobalSidecarPath(home)
+	require.NoError(t, os.MkdirAll(filepath.Dir(piSidecar), 0o755))
+	require.NoError(t, os.WriteFile(piSidecar, []byte(`{"hook_mode":"enrich","enforce":false}`), 0o600))
+
+	args := upgradeMigrateCommand(context.Background(), "/new/gortex").Args
+	require.Equal(t, []string{"/new/gortex", "install", "--yes", "--upgrade-migration"}, args)
+	require.Equal(t, "enrich", upgradeInstallEnv(claudecode.Name, env).HookMode)
+	require.Equal(t, "nudge", upgradeInstallEnv(opencode.Name, env).HookMode)
+	migratedPi := upgradeInstallEnv(pi.Name, env)
+	require.False(t, migratedPi.InstallHooks)
+	require.Equal(t, "enrich", migratedPi.HookMode)
+	require.NoError(t, os.WriteFile(piSidecar, []byte(`{"enforce":false}`), 0o600))
+	require.Equal(t, "deny", upgradeInstallEnv(pi.Name, env).HookMode)
+	migratedOMP := upgradeInstallEnv(ohmypi.Name, env)
+	require.False(t, migratedOMP.InstallHooks)
+	require.Equal(t, "consult-unlock", migratedOMP.HookMode)
+	_, err = ohmypi.New().Apply(migratedOMP, opts)
+	require.NoError(t, err)
+	require.True(t, ohmypi.Inspect(home).HooksDisabled)
+	mode, ok := ohmypi.InstalledHookMode(home)
+	require.True(t, ok)
+	require.Equal(t, "consult-unlock", mode)
 }

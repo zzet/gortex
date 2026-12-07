@@ -76,6 +76,7 @@ func TestSQLiteInMemoryStoreKeepsOneSharedBoundedHandle(t *testing.T) {
 	defer func() { require.NoError(t, store.Close()) }()
 
 	require.Same(t, store.db, store.writerDB)
+	require.Same(t, store.db, store.backgroundDB)
 	assert.Equal(t, 1, store.db.Stats().MaxOpenConnections)
 	var queryOnly int
 	require.NoError(t, store.db.QueryRow(`PRAGMA query_only`).Scan(&queryOnly))

@@ -90,8 +90,21 @@ func (s *Store) UpsertSymbolFTS(nodeID, tokens string) error {
 // every document. One row per document is the invariant the delete path
 // maintains, so this is the corpus size.
 func (s *Store) SymbolFTSCount() (int, error) {
+	return s.symbolFTSCount(context.Background())
+}
+
+// SymbolFTSCountContext reports corpus readiness without losing driver failures.
+func (s *Store) SymbolFTSCountContext(ctx context.Context) (int, error) {
+	count, err := s.symbolFTSCount(ctx)
+	if err != nil {
+		return 0, s.symbolSearchReadError(ctx, err)
+	}
+	return count, nil
+}
+
+func (s *Store) symbolFTSCount(ctx context.Context) (int, error) {
 	var count int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM symbol_fts_rowid WHERE view_gen = ?`, s.viewGen).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM symbol_fts_rowid WHERE view_gen = ?", s.viewGen).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -713,6 +726,14 @@ func (s *Store) SearchSymbolsRepoScopedContext(ctx context.Context, query string
 }
 
 func (s *Store) searchSymbolsPathScopedContext(ctx context.Context, query string, repoAllow, pathPrefixes []string, limit int) ([]graph.SymbolHit, error) {
+	hits, err := s.searchSymbolsPathScoped(ctx, query, repoAllow, pathPrefixes, limit)
+	if err != nil {
+		return nil, s.symbolSearchReadError(ctx, err)
+	}
+	return hits, nil
+}
+
+func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoAllow, pathPrefixes []string, limit int) ([]graph.SymbolHit, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -998,10 +1019,10 @@ func (s *Store) SearchSymbolBundlesContext(ctx context.Context, query string, li
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return s.bundlesForHits(hits, stats)
+	return s.searchBundlesForHits(ctx, hits, stats)
 }
 
 // SearchSymbolBundlesRepoScoped is SearchSymbolBundles over the
@@ -1027,15 +1048,26 @@ func (s *Store) SearchSymbolBundlesRepoScopedContext(ctx context.Context, query 
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return s.bundlesForHits(hits, stats)
+	return s.searchBundlesForHits(ctx, hits, stats)
 }
 
 // bundlesForHits materialises ranked hits into SymbolBundles through
 // the content-addressed cache + batched node/edge fetches.
-func (s *Store) bundlesForHits(hits []graph.SymbolHit, stats *search.SymbolBundleTimings) ([]graph.SymbolBundle, error) {
+func (s *Store) searchBundlesForHits(ctx context.Context, hits []graph.SymbolHit, stats *search.SymbolBundleTimings) ([]graph.SymbolBundle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bundles, err := s.bundlesForHits(ctx, hits, stats)
+	if err != nil {
+		return nil, s.symbolSearchReadError(ctx, err)
+	}
+	return bundles, nil
+}
+
+func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stats *search.SymbolBundleTimings) ([]graph.SymbolBundle, error) {
 	if len(hits) == 0 {
 		return nil, nil
 	}
@@ -1085,15 +1117,22 @@ func (s *Store) bundlesForHits(hits []graph.SymbolHit, stats *search.SymbolBundl
 	// each. A full cache hit skips all three fetches entirely.
 	var nodes map[string]*graph.Node
 	var out, in map[string][]*graph.Edge
+	var err error
 	if len(missIDs) > 0 {
 		legStart := bundleLegStart(stats)
-		nodes = s.GetNodesByIDs(missIDs)
+		nodes, err = s.getNodesByIDsContext(ctx, missIDs)
+		if err != nil {
+			return nil, err
+		}
 		if stats != nil {
 			stats.NodeMS = bundleLegMS(legStart)
 			stats.NodeRows = len(nodes)
 		}
 		legStart = bundleLegStart(stats)
-		out = s.GetOutEdgesByNodeIDs(missIDs)
+		out, err = s.edgesByNodeIDsContext(ctx, missIDs, "from_id", func(e *graph.Edge) string { return e.From })
+		if err != nil {
+			return nil, err
+		}
 		if stats != nil {
 			stats.OutMS = bundleLegMS(legStart)
 			for _, rows := range out {
@@ -1101,7 +1140,10 @@ func (s *Store) bundlesForHits(hits []graph.SymbolHit, stats *search.SymbolBundl
 			}
 		}
 		legStart = bundleLegStart(stats)
-		in = s.GetInEdgesByNodeIDs(missIDs)
+		in, err = s.edgesByNodeIDsContext(ctx, missIDs, "to_id", func(e *graph.Edge) string { return e.To })
+		if err != nil {
+			return nil, err
+		}
 		if stats != nil {
 			stats.InMS = bundleLegMS(legStart)
 			for _, rows := range in {
@@ -1178,7 +1220,7 @@ func (s *Store) SearchSymbolBundlesPathScopedContext(ctx context.Context, query 
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return s.bundlesForHits(hits, stats)
+	return s.searchBundlesForHits(ctx, hits, stats)
 }
 
 func symbolPathAllowed(filePath, repo string, paths []string) bool {

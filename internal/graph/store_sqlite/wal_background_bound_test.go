@@ -495,6 +495,50 @@ func TestWALBoundReleasesWritersWhenAReaderPinsTheLog(t *testing.T) {
 	require.Equal(t, 1, lines, "one line per missed episode")
 }
 
+func TestWALBoundKeepsOrdinaryPolicyAboveLastResort(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "1")
+	setWALBoundTiming(t, 3*time.Second, time.Minute)
+	shortenWALReclaimLaneReaderWait(t, 200*time.Millisecond)
+	s, ckpt := f2CheckpointFixture(t)
+	s.stopCheckpointLoop()
+	manualStop := make(chan struct{})
+	s.stopCheckpoint = manualStop
+	defer close(manualStop)
+
+	const query = `SELECT payload FROM wal_churn WHERE id = 1`
+	pin, snapshot := f2Reader(t, s, query)
+	growWAL(t, s, 4)
+	cfg := walReclaimConfig{
+		thresholdBytes: 1 << 20, ceilingBytes: 2 << 20, hardCapBytes: 3 << 20,
+		readerWait: 200 * time.Millisecond, truncateBudget: walReclaimTruncateBudget, drainDeadline: walReclaimTruncateBudget,
+	}
+	path := s.dbPath + "-wal"
+	require.GreaterOrEqual(t, s.walReclaimPolicyBytes(path), walReclaimLastResortBytes(cfg))
+	s.installWALBound(cfg)
+	s.walReclaim.interactive.lastResortDef.Store(walReclaimInteractiveOverrideAfter)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	writer := f2Async(t, func() error { return f2WritePayload(ctx, s, "after bound miss") })
+	require.Eventually(t, func() bool { return walBoundProbe(s).waiting == 1 }, time.Second, time.Millisecond)
+
+	res := s.reclaimWALOnce(cfg, ckpt, path)
+	require.True(t, res.bound)
+	require.Contains(t, res.openGateReport, "reason=older_readers_outlasted_wait", "the mark must not end the primary reader wait")
+	require.Equal(t, walReclaimDeferred, res.outcome, res.reason)
+	require.Contains(t, res.reason, "older_readers_in_flight", "the in-lane pass must report the reader")
+	require.False(t, res.lastResort || res.interactiveOverride || res.pauseClosed)
+	require.Zero(t, s.WALReclaimStats().LastResortRuns)
+	require.EqualValues(t, 1, walBoundProbe(s).misses, "the reader miss must release the parked writer")
+	require.NoError(t, writer())
+
+	var value string
+	require.NoError(t, pin.QueryRow(query).Scan(&value))
+	require.Equal(t, snapshot, value)
+	require.NoError(t, s.db.QueryRow(query).Scan(&value))
+	require.Equal(t, "after bound miss", value)
+}
+
 // An episode ends with its last writer, however that writer leaves (here its
 // context): a writer that waits later starts a fresh episode with its own park
 // cap, rather than inheriting an old one that has already run out.

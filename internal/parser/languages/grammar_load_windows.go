@@ -30,5 +30,5 @@ func loadGrammarLanguage(libPath, symbol string) (unsafe.Pointer, error) {
 		_ = dll.Release()
 		return nil, fmt.Errorf("entry point %s returned a nil TSLanguage", symbol)
 	}
-	return unsafe.Pointer(r1), nil //nolint:govet,unsafeptr // r1 is a C pointer returned by the grammar entry point
+	return unsafe.Pointer(r1), nil //nolint:govet // unsafeptr: r1 points at the grammar DLL's static TSLanguage, which the Go collector never moves
 }

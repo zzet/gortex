@@ -302,6 +302,12 @@ func TestRegisteredExternalScopeRevisionKeepsOnlyCheckedLocalFileRows(t *testing
 				physical, err := os.ReadFile(path)
 				require.NoError(t, err)
 				require.Equal(t, expected, physical, "physical witness is after the immediate public read")
+				if tool == "get_file_summary" && transition == "unchecked_eviction" {
+					require.NotNil(t, observed.entry, "the checked summary must have borrowed the evicted owner")
+					require.NoError(t, observed.scopeErr, "exercise a live checked scope rather than its timeout fallback")
+					require.ErrorIs(t, observed.err, graph.ErrContractProjectionStale)
+					requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
+				}
 			})
 		}
 	}

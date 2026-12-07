@@ -52,6 +52,8 @@ var ErrUntrackBlocked = errors.New("indexer: this checkout cannot be untracked o
 // same value the confirm runs off, so what a user is shown and what happens
 // cannot drift apart.
 type UntrackPreview struct {
+	uncatalogedOwner prefixOwnerWitness
+
 	Prefix      string
 	CheckoutID  string
 	Incarnation string
@@ -180,8 +182,14 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 	out := UntrackPreview{Prefix: prefix, Plan: UntrackPlanEvict}
 
 	checkout, err := l.checkoutForPrefix(ctx, prefix)
-	if err != nil || checkout == nil {
+	if err != nil {
 		return out, err
+	}
+	if checkout == nil {
+		if meta := l.mi.GetMetadata(prefix); meta != nil && l.ResolvePrefix(pathOrPrefix) == prefix {
+			out.uncatalogedOwner = prefixOwnerWitness{prefix: prefix, root: meta.RootPath, meta: meta}
+		}
+		return out, nil
 	}
 	out.CheckoutID, out.Incarnation = checkout.CheckoutID, checkout.Incarnation
 	out.FamilyID = checkout.FamilyID

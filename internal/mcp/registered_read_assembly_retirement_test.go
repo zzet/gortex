@@ -80,18 +80,22 @@ func TestRegisteredMetadataEarlyScopeRetirementUsesExistingBoundedAttempt(t *tes
 	for _, tool := range []string{"get_editing_context", "get_file_summary"} {
 		for _, surface := range []string{"raw", "facade"} {
 			transitions := []string{"unchanged", "canonical_retirement", "physical_peer_same_bytes", "changed_bytes", "source_event", "unchecked_eviction", "expired", "cancelled", "canonical_no_projection"}
+			if tool == "get_file_summary" && surface == "raw" {
+				transitions = append(transitions, "physical_peer_same_bytes_expired_scope")
+			}
 			if tool == "get_editing_context" && surface == "facade" {
 				transitions = append(transitions, "nested_context_true", "nested_output_true", "nested_arguments_true", "nested_context_malformed", "nested_output_malformed", "nested_arguments_malformed", "nested_context_override_false", "malformed_options_container", "options_true_override_false")
 			}
 			for _, transition := range transitions {
 				t.Run(tool+"/"+surface+"/"+transition, func(t *testing.T) {
+					expireStoreScope := transition == "physical_peer_same_bytes_expired_scope"
 					selectedProjectionRegistry(t)
 					s, sql, path := newAssemblyRetirementFixture(t)
 					backend := &assemblyRetirementStore{Store: sql}
 					s.graph, s.engine = backend, query.NewEngine(backend)
 					var revisionFile string
 					switch transition {
-					case "physical_peer_same_bytes", "changed_bytes", "source_event", "unchecked_eviction", "canonical_no_projection":
+					case "physical_peer_same_bytes", "physical_peer_same_bytes_expired_scope", "changed_bytes", "source_event", "unchecked_eviction", "canonical_no_projection":
 						// Stage an independently indexed inventory row before
 						// the ACK. Its later removal changes the store revision
 						// without advancing the requested file's graph or hash.
@@ -206,7 +210,7 @@ func TestRegisteredMetadataEarlyScopeRetirementUsesExistingBoundedAttempt(t *tes
 							return sql.DeleteFileMetasByFiles(entry.repoPrefix, []string{revisionGraphPath})
 						}
 					}
-					backend.after = func(_ context.Context, scopeErr error) {
+					backend.after = func(scopeCtx context.Context, scopeErr error) {
 						onOwner(func() {
 							callbacks++
 							observed = scopeErr
@@ -241,16 +245,27 @@ func TestRegisteredMetadataEarlyScopeRetirementUsesExistingBoundedAttempt(t *tes
 								require.False(t, entry.suspect.Load())
 								require.Nil(t, liveEntry(pendingFileProjections, path))
 								require.True(t, checkedProjectionChange(first))
-							case transition == "physical_peer_same_bytes" || transition == "changed_bytes":
+							case transition == "physical_peer_same_bytes" || expireStoreScope || transition == "changed_bytes":
 								after := append([]byte(nil), physical...)
 								if transition == "changed_bytes" {
 									after = append(after, []byte("\nfunc ChangedPeer() {}\n")...)
 								}
 								held, release, lockErr := acquireMutationPath(t.Context(), path)
 								require.NoError(t, lockErr)
-								_, commitErr := s.commitFileMutation(held, "write_file", "", "", "main.go", path, after, 0600)
+								commit, commitErr := s.commitFileMutation(held, "write_file", "", "", "main.go", path, after, 0600)
 								release()
 								require.NoError(t, commitErr)
+								if expireStoreScope {
+									require.True(t, commit.isPhysicalCommit())
+									peer := liveEntry(pendingFileProjections, path)
+									require.NotNil(t, peer)
+									require.Greater(t, peer.sourceCommitSeq, entry.sourceCommitSeq)
+									require.Equal(t, peer.commitSeq, peer.sourceCommitSeq)
+									require.True(t, s.mutationCommits.publishedVersion(peer))
+									require.Equal(t, entry.contentSHA256, peer.contentSHA256)
+									require.False(t, os.SameFile(entry.disk.info, peer.disk.info))
+									require.False(t, checkedProjectionChange(first), "physical replacement cannot authorize early replay")
+								}
 							case transition == "source_event":
 								pendingFileProjections.markSuspect(path)
 							case transition == "unchecked_eviction":
@@ -259,6 +274,17 @@ func TestRegisteredMetadataEarlyScopeRetirementUsesExistingBoundedAttempt(t *tes
 							require.ErrorIs(t, validateRequestProjections(first), projectionSuperseded)
 							remainingAfterProducer = time.Until(deadline)
 							require.True(t, time.Now().Before(deadline), "controlled producer work must fit ORIGINAL150ms")
+							if expireStoreScope {
+								// SQLite already refused the old snapshot. Hold only the
+								// post-transaction observer until its scope clock expires.
+								scopeDeadline, ok := scopeCtx.Deadline()
+								require.True(t, ok)
+								require.True(t, scopeDeadline.Before(deadline))
+								<-scopeCtx.Done()
+								require.ErrorIs(t, scopeCtx.Err(), context.DeadlineExceeded)
+								require.NoError(t, first.Err())
+								require.True(t, time.Now().Before(deadline))
+							}
 							if transition == "expired" {
 								timer := time.NewTimer(time.Until(deadline))
 								defer timer.Stop()

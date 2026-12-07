@@ -21,6 +21,13 @@ const (
 	GitWaitSeconds      = "gitcmd_wait_seconds"
 	GitWaitBucketsTotal = "gitcmd_wait_buckets_total"
 
+	// StoreReaderInUse is the current number of checked-out readers in a
+	// physical SQLite pool.
+	StoreReaderInUse = "store_reader_inuse"
+	// StoreReaderWaitSeconds records the count and total time of SQLite
+	// reader-pool capacity waits as sampled from database/sql.
+	StoreReaderWaitSeconds = "store_reader_wait_seconds"
+
 	// Dispatcher admission series have a fixed three-lane vocabulary. Queue
 	// bucket counters are disjoint upper bounds in milliseconds, not cumulative.
 	MCPDispatchInFlight                = "views_mcp_dispatch_in_flight"
@@ -124,9 +131,9 @@ const (
 	// commit takes).
 	DedicatedBaseClaimTotal = "views_dedicated_base_claim_total"
 	// DedicatedBaseClosureTruncatedTotal counts published committed-base
-	// generations whose affected-by closure hit its cap and was cut. Such a
-	// generation is knowingly incomplete, so this is a correctness level
-	// rather than a cost one: it must stay at zero.
+	// generations whose affected closure hit its dependent or declared cap and
+	// was cut. Such a generation is knowingly incomplete, so this is a
+	// correctness level rather than a cost one: it must stay at zero.
 	DedicatedBaseClosureTruncatedTotal = "views_dedicated_base_closure_truncated_total"
 	// DedicatedBasePublicationTotal counts queued publication outcomes — both
 	// the ones a daemon start scheduled and the ones a live HEAD movement
@@ -673,6 +680,7 @@ func FallbackReasonCode(reason string) string {
 // records nothing.
 var dispatchLaneLabel = labelSpec{name: "lane", values: []string{"mutating", "fast", "slow"}}
 var gitClassLabel = labelSpec{name: "class", values: []string{"interactive", "background"}}
+var storeReaderPoolLabel = labelSpec{name: "pool", values: []string{"interactive", "background"}}
 var dispatchWaitOutcomeLabel = labelSpec{name: "outcome", values: []string{"admitted", "refused", "cancelled"}}
 
 var catalog = map[string]spec{
@@ -688,6 +696,9 @@ var catalog = map[string]spec{
 	GitWaitSeconds:                     {kind: kindDuration, labels: []labelSpec{gitClassLabel}},
 	GitWaitBucketsTotal:                {kind: kindCounter, labels: []labelSpec{gitClassLabel, {name: "bucket_ms", values: gitWaitBucketLabels()}}},
 	MCPDispatchQueueWaitBucketsTotal:   {kind: kindCounter, labels: []labelSpec{dispatchLaneLabel, dispatchWaitOutcomeLabel, {name: "bucket_ms", values: []string{"1ms", "5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1000ms", "2500ms", "5000ms", "10000ms", "30000ms", "inf"}}}},
+
+	StoreReaderInUse:       {kind: kindGauge, labels: []labelSpec{storeReaderPoolLabel}},
+	StoreReaderWaitSeconds: {kind: kindDuration, labels: []labelSpec{storeReaderPoolLabel}},
 
 	SearchRerankAnalysisSkippedBusyTotal: {kind: kindCounter},
 	FamilyInventorySeconds: {kind: kindDuration, labels: []labelSpec{

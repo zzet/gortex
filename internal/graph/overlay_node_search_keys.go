@@ -61,7 +61,25 @@ func (v *OverlaidView) ScanNodeSearchKeys(ctx context.Context, pageSize int, yie
 		}
 	}
 
-	if v.layer != nil {
+	if layer, ok := v.layer.(NodeSearchKeyScanner); ok && IsSymbolSearchRead(ctx) {
+		err := layer.ScanNodeSearchKeys(ctx, pageSize, func(keys []NodeSearchKey) bool {
+			for _, key := range keys {
+				if ctx.Err() != nil || !emit(key) {
+					return false
+				}
+			}
+			return true
+		})
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if stopped {
+			return nil
+		}
+	} else if v.layer != nil {
 		for node := range v.layer.Nodes() {
 			if err := ctx.Err(); err != nil {
 				return err

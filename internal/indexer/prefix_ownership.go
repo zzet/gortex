@@ -263,18 +263,25 @@ func newObservedPrefixCollision(prefix, owner, root string, observed prefixStatR
 	return &PrefixCollisionError{Prefix: prefix, ExistingPath: owner, Path: root, OwnerMissing: state == "missing", OwnerState: state}
 }
 
-// registeredPrefixForExactRoot deliberately does not use ResolvePrefix: a
+// registeredOwnerForExactRoot deliberately does not use ResolvePrefix: a
 // registered ancestor is useful for reads, but cannot authorize recording a
 // new checkout or graph binding for a descendant that was never indexed.
-func (mi *MultiIndexer) registeredPrefixForExactRoot(ctx context.Context, requested, root string) (string, error) {
+func (mi *MultiIndexer) registeredOwnerForExactRoot(ctx context.Context, requested, root string) (prefixOwnerWitness, error) {
 	observation, err := mi.observePrefixOwnership(ctx, requested, root)
 	if err != nil {
-		return "", err
+		return prefixOwnerWitness{}, err
 	}
 	if observation.registeredPrefix != "" {
-		return observation.registeredPrefix, nil
+		if owner := observation.snapshot.owner; owner.prefix == observation.registeredPrefix {
+			return owner, nil
+		}
+		for _, owner := range observation.snapshot.aliases {
+			if owner.prefix == observation.registeredPrefix {
+				return owner, nil
+			}
+		}
 	}
-	return "", newObservedPrefixCollision(requested, observation.snapshot.owner.root, root,
+	return prefixOwnerWitness{}, newObservedPrefixCollision(requested, observation.snapshot.owner.root, root,
 		prefixStatResult{err: errPrefixIdentityUnknown})
 }
 

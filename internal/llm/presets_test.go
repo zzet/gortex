@@ -69,6 +69,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("api-route preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(route))
 	}
 
+	inf := Config{Provider: "infer"}
+	cp, ok = inf.ActiveCustom()
+	if !ok || cp.BaseURL != "https://infer.flow7.org/v1" || cp.Model != "infer/gpt-6.1-terra:low-cost" || cp.APIKeyEnv != "INFER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(inf) != ProfileFrontier {
+		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
+	}
+
 	buzz := Config{Provider: "llm-buzz"}
 	cp, ok = buzz.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.llm.buzz/api/v1" || cp.Model != "openai/gpt-5.4-mini" || cp.APIKeyEnv != "LLM_BUZZ_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(buzz) != ProfileFrontier {
@@ -79,6 +85,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = lt.ActiveCustom()
 	if !ok || cp.BaseURL != "https://llmtr.com/v1" || cp.Model != "qwen/qwen3.8-flash" || cp.APIKeyEnv != "LLMTR_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(lt) != ProfileFrontier {
 		t.Errorf("llmtr preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(lt))
+	}
+
+	morse := Config{Provider: "morse"}
+	cp, ok = morse.ActiveCustom()
+	if !ok || cp.BaseURL != "https://inference.trymorse.ai/v1" || cp.Model != "deepseek-ai/deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "MORSE_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(morse) != ProfileFrontier {
+		t.Errorf("morse preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(morse))
 	}
 
 	opper := Config{Provider: "opper"}
