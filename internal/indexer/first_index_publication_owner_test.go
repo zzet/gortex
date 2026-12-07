@@ -178,7 +178,7 @@ func TestFirstIndexRecoveryProvesRetainedInputsOnce(t *testing.T) {
 				mi.EndBatchContext(t.Context())
 				require.NoError(t, mi.CompleteColdIndexes(t.Context()))
 			}
-			require.Equal(t, 1, counted.rebuilds, "cold completion persists reference facts once")
+			require.Zero(t, counted.rebuilds, "cold completion must not eagerly materialize an optional whole-repository sidecar")
 			// This two-file fixture distinguishes the batched historical proof
 			// from singleton checks of bytes already consumed by contract readers.
 			require.Len(t, prior, 2)

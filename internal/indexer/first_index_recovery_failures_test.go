@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/progress"
@@ -38,7 +39,7 @@ func (r *coldRecoveryCancelFinalFTS) Report(stage string, done, _ int) {
 }
 
 func TestFirstIndexRecoveryFinalFailureLeavesNoState(t *testing.T) {
-	for _, mode := range []string{"state_write", "ref_facts", "final_fts_cancel", "source_change", "superseded"} {
+	for _, mode := range []string{"state_write", "final_fts_cancel", "source_change", "superseded"} {
 		t.Run(mode, func(t *testing.T) {
 			store, _, root, prior := partialColdRecoveryFixture(t, false)
 			db, err := sql.Open("sqlite", store.Path())
@@ -48,10 +49,7 @@ func TestFirstIndexRecoveryFinalFailureLeavesNoState(t *testing.T) {
 				_, err = db.Exec("CREATE TRIGGER refuse_recovery_state BEFORE INSERT ON repo_index_state BEGIN SELECT RAISE(ABORT,'injected recovery state error'); END")
 				require.NoError(t, err)
 			}
-			if mode == "ref_facts" {
-				_, err = db.Exec("CREATE TRIGGER refuse_recovery_facts BEFORE INSERT ON ref_facts BEGIN SELECT RAISE(ABORT,'injected recovery facts error'); END")
-				require.NoError(t, err)
-			}
+
 			registry := parser.NewRegistry()
 			counter := &diskBulkCountingExtractor{Extractor: languages.NewPythonExtractor(), paths: make(map[string]int)}
 			registry.Register(counter)
@@ -86,9 +84,7 @@ func TestFirstIndexRecoveryFinalFailureLeavesNoState(t *testing.T) {
 			if mode == "state_write" {
 				require.ErrorContains(t, err, "injected recovery state error")
 			}
-			if mode == "ref_facts" {
-				require.ErrorContains(t, err, "injected recovery facts error")
-			}
+
 			if mode == "final_fts_cancel" {
 				require.ErrorIs(t, err, context.Canceled)
 			}
@@ -99,6 +95,25 @@ func TestFirstIndexRecoveryFinalFailureLeavesNoState(t *testing.T) {
 			require.Empty(t, counter.paths)
 		})
 	}
+}
+
+func TestFirstIndexRecoveryDoesNotRebuildOptionalFacts(t *testing.T) {
+	store, _, root, prior := partialColdRecoveryFixture(t, false)
+	db, err := sql.Open("sqlite", store.Path())
+	require.NoError(t, err)
+	defer db.Close()
+	priorFact := graph.RefFact{FromID: fnNodeID(t, store, "repo/app.py", "health"), ToID: fnNodeID(t, store, "repo/app.py", "helper"), Kind: string(graph.EdgeCalls), FilePath: "repo/app.py", RefName: "helper", Lang: "python"}
+	require.NoError(t, store.BulkSetRefFacts("repo", []graph.RefFact{priorFact}))
+	before, err := store.LoadRefFactsByFiles("repo", nil)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	_, err = db.Exec(`CREATE TRIGGER refuse_recovery_facts BEFORE INSERT ON ref_facts BEGIN SELECT RAISE(ABORT,'unexpected eager reference fact'); END; CREATE TRIGGER preserve_recovery_facts BEFORE DELETE ON ref_facts BEGIN SELECT RAISE(ABORT,'unexpected reference fact deletion'); END`)
+	require.NoError(t, err)
+	mi := resumeColdRecoveryFixture(t, store, root, prior, false, false)
+	require.Empty(t, mi.PendingColdIndexes())
+	facts, err := store.LoadRefFactsByFiles("repo", nil)
+	require.NoError(t, err)
+	require.Equal(t, before, facts, "historical sidecar facts must survive without rematerialization")
 }
 
 func TestFirstIndexRecoveryResetBatchCannotCertify(t *testing.T) {

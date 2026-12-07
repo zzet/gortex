@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
@@ -17,16 +18,17 @@ import (
 
 type coldCompletionOutcomeStore struct {
 	*store_sqlite.Store
-	onRebuild func([]string) error
+	onPublish func([]string) error
 }
 
-func (s *coldCompletionOutcomeStore) RebuildRefFactsForRepos(repos []string) error {
-	if s.onRebuild != nil {
-		if err := s.onRebuild(repos); err != nil {
+func (s *coldCompletionOutcomeStore) SetRepoIndexState(state graph.RepoIndexState) error {
+	repos := []string{state.RepoPrefix}
+	if s.onPublish != nil {
+		if err := s.onPublish(repos); err != nil {
 			return err
 		}
 	}
-	return s.Store.RebuildRefFactsForRepos(repos)
+	return s.Store.SetRepoIndexState(state)
 }
 
 func TestFirstIndexCompletionReceiptRequiresPublication(t *testing.T) {
@@ -65,10 +67,10 @@ func TestFirstIndexCompletionOutcomes(t *testing.T) {
 			mi.EndBatchContext(t.Context())
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			local := errors.New("b reference facts refused")
+			local := errors.New("b publication refused")
 			expected := local
 			var attempted []string
-			wrapped.onRebuild = func(repos []string) error {
+			wrapped.onPublish = func(repos []string) error {
 				require.Len(t, repos, 1)
 				attempted = append(attempted, repos[0])
 				if repos[0] != "b" {
