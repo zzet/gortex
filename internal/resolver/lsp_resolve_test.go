@@ -70,6 +70,64 @@ func hasSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
 
+type passTrackingLSPHelper struct {
+	*fakeLSPHelper
+	passes []*fakeLSPHelper
+}
+
+func (h *passTrackingLSPHelper) ForResolvePass() LSPHelper {
+	pass := &fakeLSPHelper{exts: h.exts, defs: h.defs}
+	h.passes = append(h.passes, pass)
+	return pass
+}
+
+func TestResolveAllAndInterleavedEditUseSeparateLSPPasses(t *testing.T) {
+	t.Setenv("GORTEX_RESOLVE_CHUNK", "1")
+	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "1")
+	g := graph.New()
+	const defPath = "pkg/definition.ts"
+	const defID = defPath + "::decode"
+	g.AddNode(&graph.Node{ID: defID, Kind: graph.KindFunction, Name: "decode", Language: "typescript",
+		FilePath: defPath, StartLine: 20, EndLine: 22, RepoPrefix: "repo"})
+	helper := &passTrackingLSPHelper{fakeLSPHelper: &fakeLSPHelper{defs: make(map[lspKey]lspAnswer)}}
+	addCaller := func(path string) string {
+		g.AddNode(&graph.Node{ID: path, Kind: graph.KindFile, Name: path, Language: "typescript",
+			FilePath: path, RepoPrefix: "repo"})
+		id := path + "::invoke"
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: "invoke", Language: "typescript",
+			FilePath: path, StartLine: 3, EndLine: 7, RepoPrefix: "repo"})
+		g.AddEdge(&graph.Edge{From: id, To: graph.UnresolvedMarker + "decode", Kind: graph.EdgeCalls,
+			FilePath: path, Line: 5})
+		helper.defs[lspKey{path: path, line: 5, name: "decode"}] = lspAnswer{defPath: defPath, defLine: 20}
+		return id
+	}
+	first, second := addCaller("pkg/cold_a.ts"), addCaller("pkg/cold_b.ts")
+	r := New(g)
+	r.SetLSPHelper(helper)
+	var edited string
+	r.chunkYieldHook = func() {
+		if edited == "" {
+			const path = "pkg/edit.ts"
+			edited = addCaller(path)
+			r.ResolveFileAndIncoming(path)
+		}
+	}
+	r.ResolveAll()
+
+	require.NotEmpty(t, edited)
+	require.Len(t, helper.passes, 2)
+	require.Equal(t, 2, helper.passes[0].calls)
+	require.Equal(t, 1, helper.passes[1].calls)
+	require.Zero(t, helper.calls)
+	require.Same(t, helper, r.LSPHelper())
+	for _, id := range []string{first, second, edited} {
+		edges := g.GetOutEdges(id)
+		require.Len(t, edges, 1)
+		require.Equal(t, defID, edges[0].To)
+		require.Equal(t, graph.OriginLSPResolved, edges[0].Origin)
+	}
+}
+
 // TestLSPHotPath_BarrelReExport — the canonical case the heuristic
 // loses: a method called by selector through a barrel re-export. The
 // AST resolver can find a same-named target anywhere in the repo
@@ -688,4 +746,61 @@ func TestLSPHotPath_BulkDeferRespectsKindGate(t *testing.T) {
 	assert.Equal(t, 0, stats.Resolved)
 	assert.Equal(t, 1, helper.calls, "deferred batch attempted the bind")
 	assert.True(t, graph.IsUnresolvedTarget(callEdge.To), "kind-gated LSP answer must leave the edge unresolved")
+}
+
+// TestLSPHotPath_SameLineStaticReceiversKeepDistinctBindings is the
+// #1828 follow-up: locally resolved Buffer.from and Array.from on one
+// line must not both Definition(..., "from") onto Buffer.from. The
+// helper is keyed by the full Receiver.member spelling.
+func TestLSPHotPath_SameLineStaticReceiversKeepDistinctBindings(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "src/app.ts", Kind: graph.KindFile, Name: "app.ts", FilePath: "src/app.ts", Language: "typescript"})
+	g.AddNode(&graph.Node{
+		ID: "src/app.ts::run", Kind: graph.KindFunction, Name: "run",
+		FilePath: "src/app.ts", StartLine: 1, EndLine: 3, Language: "typescript",
+	})
+	g.AddNode(&graph.Node{
+		ID: "src/lib.ts::Buffer.from", Kind: graph.KindMethod, Name: "from",
+		FilePath: "src/lib.ts", StartLine: 10, EndLine: 12, Language: "typescript",
+		Meta: map[string]any{"receiver_type": "Buffer"},
+	})
+	g.AddNode(&graph.Node{
+		ID: "src/lib.ts::Array.from", Kind: graph.KindMethod, Name: "from",
+		FilePath: "src/lib.ts", StartLine: 20, EndLine: 22, Language: "typescript",
+		Meta: map[string]any{"receiver_type": "Array"},
+	})
+
+	bufferCall := &graph.Edge{
+		From: "src/app.ts::run", To: "unresolved::Buffer.from",
+		Kind: graph.EdgeCalls, FilePath: "src/app.ts", Line: 2,
+	}
+	arrayCall := &graph.Edge{
+		From: "src/app.ts::run", To: "unresolved::Array.from",
+		Kind: graph.EdgeCalls, FilePath: "src/app.ts", Line: 2,
+	}
+	g.AddEdge(bufferCall)
+	g.AddEdge(arrayCall)
+
+	helper := &fakeLSPHelper{
+		exts: []string{".ts"},
+		defs: map[lspKey]lspAnswer{
+			{path: "src/app.ts", line: 2, name: "Buffer.from"}: {defPath: "src/lib.ts", defLine: 10},
+			{path: "src/app.ts", line: 2, name: "Array.from"}:  {defPath: "src/lib.ts", defLine: 20},
+			// Ambiguous bare "from" would wrongly pin both — ensure we
+			// never ask for it when the target keeps the receiver.
+			{path: "src/app.ts", line: 2, name: "from"}: {defPath: "src/lib.ts", defLine: 10},
+		},
+	}
+	r := New(g)
+	r.SetLSPHelper(helper)
+	stats := r.ResolveFile("src/app.ts")
+	require.Equal(t, 2, stats.Resolved)
+
+	assert.Equal(t, "src/lib.ts::Buffer.from", bufferCall.To,
+		"Buffer.from must bind its own static method, not collapse onto Array")
+	assert.Equal(t, "src/lib.ts::Array.from", arrayCall.To,
+		"Array.from must bind its own static method, not collapse onto Buffer")
+	assert.Equal(t, graph.OriginLSPResolved, bufferCall.Origin)
+	assert.Equal(t, graph.OriginLSPResolved, arrayCall.Origin)
+	assert.GreaterOrEqual(t, helper.calls, 2)
 }

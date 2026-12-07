@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/agents/internalutil"
 )
 
 // These hashes are byte-for-byte fingerprints of the artifacts shipped by
@@ -117,4 +118,27 @@ func writeAgentArtifact(w io.Writer, path, current string, migrationHashes []str
 	}
 	logWarn(w, "keeping customised agent artifact %s", path)
 	return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
+}
+
+// pruneAgentArtifact removes a slash command whose skill the active profile
+// excludes, but only when the installed bytes are still one Gortex shipped.
+func pruneAgentArtifact(w io.Writer, path, current string, migrationHashes []string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		// Not installed or unreadable: nothing to prune, and refusing to
+		// delete a file we cannot read is the safe direction.
+		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "outside-profile"}, nil
+	}
+	if !isShippedAgentArtifact(existing, current, migrationHashes...) {
+		logWarn(w, "keeping customised slash command %s (outside the active profile)", path)
+		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "customised"}, nil
+	}
+	if opts.DryRun {
+		return agents.FileAction{Path: path, Action: agents.ActionWouldDelete, Keys: []string{"command"}}, nil
+	}
+	if err := os.Remove(path); err != nil {
+		return agents.FileAction{}, err
+	}
+	internalutil.Logf(w, "[gortex] removed slash command %s (outside the active profile)", path)
+	return agents.FileAction{Path: path, Action: agents.ActionDelete, Keys: []string{"command"}}, nil
 }

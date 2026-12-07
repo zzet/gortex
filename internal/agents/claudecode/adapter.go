@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -295,7 +296,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 			agents.GlobalRulesStartMarker, agents.GlobalRulesEndMarker, opts)
 		if err != nil {
 			logWarn(w, "could not install global CLAUDE.md: %v", err)
-		} else {
+		} else if !opts.DryRun && mdAction.Action != agents.ActionSkip {
 			logf(w, "[gortex install] wrote rule block to %s", claudeMdPath)
 		}
 		// UpsertMarkedBlock is shared with the per-repo communities
@@ -311,21 +312,14 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	// skills, reconciled against the active instruction profile's
 	// subset (nil = all shipped skills). Existing files are never
 	// overwritten so user edits survive; out-of-profile skills are
-	// removed only when they still match a shipped body.
+	// removed only when they still match a shipped body. The paired
+	// ~/.claude/commands/gortex-*.md slash commands follow the same
+	// subset.
 	skillActions, err := SyncGlobalSkills(w, env.Home, profiles.Active(insDir).Skills, opts)
 	if err != nil {
 		logWarn(w, "could not install user-level skills: %v", err)
 	}
 	res.Files = append(res.Files, skillActions...)
-
-	// 4. ~/.claude/commands/gortex-*.md — slash commands, also
-	// codebase-agnostic and user-level. Claude Code discovers
-	// user-level commands alongside project-level ones.
-	cmdActions, err := installGlobalSlashCommands(w, env.Home, opts)
-	if err != nil {
-		logWarn(w, "could not install user-level slash commands: %v", err)
-	}
-	res.Files = append(res.Files, cmdActions...)
 
 	// 5. ~/.claude/agents/gortex-*.md — sub-agent definitions. Claude
 	// Code auto-routes user prompts to sub-agents based on their
@@ -751,8 +745,23 @@ func installPermissions(w io.Writer, settingsPath string, opts agents.ApplyOpts)
 //
 // Also used by `gortex instructions switch` to re-shape the installed
 // skill surface when the active profile changes.
+//
+// The slash command that shares a skill's ID (gortex-<id>.md) follows the
+// skill: Claude Code lists commands next to skills, so a pruned skill whose
+// command stayed behind would still show up in the model's skill list.
 func SyncGlobalSkills(w io.Writer, home string, allowed []string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
-	return skillpack.Sync(w, globalSkillSpec(home), allowed, opts)
+	// The two steps are independent: a failed skill write must not leave
+	// the otherwise writable command files out of date, so run both and
+	// report their errors separately.
+	out, skillErr := skillpack.Sync(w, globalSkillSpec(home), allowed, opts)
+	cmdActions, cmdErr := syncGlobalSlashCommands(w, home, allowed, opts)
+	if skillErr != nil {
+		skillErr = fmt.Errorf("sync skills: %w", skillErr)
+	}
+	if cmdErr != nil {
+		cmdErr = fmt.Errorf("sync slash commands: %w", cmdErr)
+	}
+	return append(out, cmdActions...), errors.Join(skillErr, cmdErr)
 }
 
 // globalSkillSpec is the user-level skill pack, shared by the install, the
@@ -812,17 +821,52 @@ func artifactMigrationHashes(content, v060, preWorktree string) []string {
 	return []string{v060, preWorktree, skillpack.WorktreeV1BodyHash(content, profiles.WorktreeBranchRoutingPolicy)}
 }
 
-// installGlobalSlashCommands writes ~/.claude/commands/gortex-*.md
-// for each entry in SlashCommands. Skips existing files so users
-// keep any local tweaks. Mirrors installGlobalSkills — both are
-// user-level, codebase-agnostic artifacts installed by
-// `gortex install`.
-func installGlobalSlashCommands(w io.Writer, home string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
-	out := make([]agents.FileAction, 0, len(SlashCommands))
+// syncGlobalSlashCommands reconciles ~/.claude/commands/gortex-*.md with the
+// allowed skill subset (nil = every shipped command). A command is paired
+// with the skill of the same ID (gortex-guide.md <-> gortex-guide); one
+// with no such skill is always installed.
+//
+//   - allowed commands are installed when missing; an existing file is
+//     never overwritten unless it is a body Gortex shipped, so user edits
+//     survive;
+//   - commands whose skill is OUTSIDE the subset are removed only when the
+//     on-disk file is still a body Gortex shipped; a customised copy is
+//     kept (ActionSkip) with a warning.
+//
+// Mirrors SyncGlobalSkills — both are user-level, codebase-agnostic
+// artifacts installed by `gortex install`.
+func syncGlobalSlashCommands(w io.Writer, home string, allowed []string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
+	var allowedSet map[string]bool
+	if allowed != nil {
+		allowedSet = make(map[string]bool, len(allowed))
+		for _, id := range allowed {
+			allowedSet[id] = true
+		}
+	}
+	names := make([]string, 0, len(SlashCommands))
+	for name := range SlashCommands {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]agents.FileAction, 0, len(names))
 	dir := filepath.Join(userClaudeConfigDir(home), "commands")
-	for name, content := range SlashCommands {
+	for _, name := range names {
+		content := SlashCommands[name]
 		path := filepath.Join(dir, name)
-		action, err := writeAgentArtifact(w, path, content, artifactMigrationHashes(content, v060SlashCommandHashes[name], preWorktreeSlashCommandHashes[name]), opts)
+		known := artifactMigrationHashes(content, v060SlashCommandHashes[name], preWorktreeSlashCommandHashes[name])
+
+		id := strings.TrimSuffix(name, ".md")
+		_, paired := GlobalSkills[id]
+		if allowedSet != nil && paired && !allowedSet[id] {
+			action, err := pruneAgentArtifact(w, path, content, known, opts)
+			if err != nil {
+				return out, err
+			}
+			out = append(out, action)
+			continue
+		}
+		action, err := writeAgentArtifact(w, path, content, known, opts)
 		if err != nil {
 			return out, err
 		}
@@ -834,7 +878,7 @@ func installGlobalSlashCommands(w io.Writer, home string, opts agents.ApplyOpts)
 // installGlobalSubAgents writes ~/.claude/agents/gortex-*.md for each
 // entry in SubAgents. Skips existing files so user tweaks to the
 // frontmatter (description tuning, tool allowlist edits) survive
-// re-installs. Mirrors installGlobalSkills / installGlobalSlashCommands.
+// re-installs. Mirrors installGlobalSkills / syncGlobalSlashCommands.
 func installGlobalSubAgents(w io.Writer, home string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
 	out := make([]agents.FileAction, 0, len(SubAgents))
 	dir := filepath.Join(userClaudeConfigDir(home), "agents")

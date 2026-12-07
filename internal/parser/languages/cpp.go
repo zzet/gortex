@@ -119,8 +119,10 @@ func NewCppExtractor() *CppExtractor {
 	}
 }
 
-func (e *CppExtractor) Language() string     { return "cpp" }
-func (e *CppExtractor) Extensions() []string { return []string{".cpp", ".cc", ".cxx", ".hpp", ".hxx"} }
+func (e *CppExtractor) Language() string { return "cpp" }
+func (e *CppExtractor) Extensions() []string {
+	return []string{".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".C", ".H"}
+}
 
 // --- Deferred call buffer ----------------------------------------
 

@@ -153,9 +153,15 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	if req.importBatch {
 		req.contentProof.disable()
 	}
-	mayUseAliases, err := deltaMayUseAliases(ctx, &req)
-	if err != nil {
-		return 0, BuildReport{}, err
+	// A partial import may have pinned resolution using the entire dirty
+	// sample. Its one-file batch can omit the JS/TS paths that needed it.
+	mayUseAliases := req.deltaResolution != nil
+	var err error
+	if !mayUseAliases {
+		mayUseAliases, err = deltaMayUseAliases(ctx, &req)
+		if err != nil {
+			return 0, BuildReport{}, err
+		}
 	}
 	for _, change := range req.Changes {
 		manifest := dependencyManifestPath(change.Path)
@@ -862,9 +868,11 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	var pathNodeHits, pathNodeMisses int
 	if key, ok := editDeltaBaseCacheKey(keyBase, b.Store); ok {
 		out.StackCacheKey = key
-		baseCache = editDeltaBaseCache(key)
-		baseFileHits, baseFileMisses, baseImportHits, baseImportMisses = baseCache.Stats()
-		pathNodeHits, pathNodeMisses = baseCache.StackFileNodeStats()
+		baseCache = dw.BaseProjectionCache()
+		if baseCache != nil {
+			baseFileHits, baseFileMisses, baseImportHits, baseImportMisses = baseCache.Stats()
+			pathNodeHits, pathNodeMisses = baseCache.StackFileNodeStats()
+		}
 	}
 	chainTouched := dw.ChainTouchedPaths()
 	idx := New(dw, b.Registry, b.Config, b.Logger)
@@ -943,8 +951,9 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// The registry is kept for the whole stack below the delta, the chain
 	// included: it is not composed per read (edit_delta_contract_cache.go).
 	if key, ok := editDeltaRegistryKey(keyBase, b.Store, req.RepoPrefix, req.WorkspaceID, req.ProjectID); ok && idx.contractCoreInputs == nil {
+		keepBaseKey, _ := editDeltaBaseCacheKey(keyBase, b.Store)
 		idx.contractRegistrySeed = func() {
-			out.ContractRegistryCached = seedEditDeltaContractRegistry(idx, key)
+			out.ContractRegistryCached = seedEditDeltaContractRegistryFor(idx, key, keepBaseKey, true)
 		}
 	}
 	if req.headProvenance != nil && idx.contractCoreInputs == nil {
@@ -1367,7 +1376,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			zap.Int64("resolve_major_faults", out.ResolveFaults),
 			zap.Float64("contract_registry_ms", float64(idx.contractRegistryLoad.Microseconds())/1000),
 			zap.Bool("contract_registry_cached", out.ContractRegistryCached),
-			zap.Bool("base_projection_cache", baseCache != nil),
+			zap.Bool("base_projection_cache", baseCache != nil && baseCache.MaxBytes() > 0),
 			zap.Any("phase_major_faults", out.PhaseFaults),
 			zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)),
 			zap.Any("phase_reader_wait_ms", editDeltaPhaseMillis(out.PhaseReaderWait)),
@@ -1435,7 +1444,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			return out, err
 		}
 	}
-	out.carryRegistry = editDeltaRegistryCarry(idx, req.Base, b.Store, req.RepoPrefix, req.WorkspaceID, req.ProjectID)
+	out.carryRegistry = editDeltaRegistryCarry(idx, keyBase, b.Store, req.RepoPrefix, req.WorkspaceID, req.ProjectID)
 	out.contractInputWitness = idx.contractInputWitness
 	return out, nil
 }

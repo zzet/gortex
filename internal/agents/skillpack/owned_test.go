@@ -56,3 +56,18 @@ func TestOwnedFilesFollowSyncOwnership(t *testing.T) {
 		t.Fatalf("refresh installed a skill that was not there: %v", err)
 	}
 }
+
+func TestRefreshReportsBlockedSkillDirectory(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "skills")
+	if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "gortex-guide", skillFile)); os.IsNotExist(err) {
+		t.Skip("filesystem reports a blocked parent as a missing file")
+	}
+	spec := specFor(root, threeSkills())
+	listers := []agents.NamedLister{{Name: "host", Lister: specLister(spec)}}
+	if _, _, err := agents.RefreshOwnedFiles(listers, agents.Env{}, nil, true); err == nil {
+		t.Fatal("refresh hid an error accessing the skills directory")
+	}
+}

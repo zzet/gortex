@@ -31,8 +31,8 @@ func (e preExportMacroCpp) Extract(path string, _ []byte) (*parser.ExtractionRes
 func TestReconcileRestoresExportedCppHeaderOwnership(t *testing.T) {
 	t.Setenv("GORTEX_MERKLE", "0")
 	root := t.TempDir()
-	headers := []string{"Exported.h", "Exported.hpp"}
-	for _, header := range headers {
+	cppPaths := []string{"Exported.h", "Exported.hpp", "Source.C", "Header.H"}
+	for _, header := range cppPaths {
 		writeFile(t, filepath.Join(root, header), "class MYGAME_API Widget : public Base { public: int value() { return 1; } };\n")
 	}
 	writeFile(t, filepath.Join(root, "plain.c"), "int plain(void) { return 1; }\n")
@@ -51,7 +51,7 @@ func TestReconcileRestoresExportedCppHeaderOwnership(t *testing.T) {
 	_, err = seed.IndexAll()
 	require.NoError(t, err)
 	prior := seed.GetIndexer(entry.Name).FileMtimes()
-	for _, header := range headers {
+	for _, header := range cppPaths {
 		require.NotNil(t, store.GetNode("fixture/"+header+"::MYGAME_API"))
 		require.Nil(t, store.GetNode("fixture/"+header+"::Widget"))
 		require.Nil(t, store.GetNode("fixture/"+header+"::Widget.value"))
@@ -66,8 +66,8 @@ func TestReconcileRestoresExportedCppHeaderOwnership(t *testing.T) {
 	restarted := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
 	result, err := restarted.ReconcileRepoCtx(t.Context(), entry, prior)
 	require.NoError(t, err)
-	require.Equal(t, len(headers), result.StaleFileCount)
-	for _, header := range headers {
+	require.Equal(t, len(cppPaths), result.StaleFileCount)
+	for _, header := range cppPaths {
 		id := "fixture/" + header + "::Widget"
 		require.Nil(t, store.GetNode("fixture/"+header+"::MYGAME_API"))
 		require.NotNil(t, store.GetNode(id))
@@ -530,6 +530,44 @@ func persistedORMFacts(nodes []*graph.Node, edges []*graph.Edge) (hasTable, hasM
 		}
 	}
 	return hasTable, hasModelEdge
+}
+
+// TestIncrementalReindex_NonMerkleObjCHeaderRestages: a .h file's extractor
+// is chosen from its content, so an Objective-C header is extracted by the
+// Objective-C extractor while its extension maps to "c". An Objective-C
+// extractor bump must still re-extract the unchanged header; keyed only by
+// "c", it never did, and the header kept its old extraction.
+func TestIncrementalReindex_NonMerkleObjCHeaderRestages(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "Engine.h"),
+		"#import <Foundation/Foundation.h>\n\n@protocol Starter\n- (void)start;\n@end\n\n"+
+			"@interface Engine : NSObject <Starter>\n@end\n")
+
+	store := &indexStateStore{Store: graph.New()}
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewCExtractor())
+	reg.Register(languages.NewObjCExtractor())
+	idx := New(store, reg, config.IndexConfig{Workers: 1}, zap.NewNop())
+	idx.search = search.NewNull()
+	idx.SetRootPath(dir)
+	_, err := idx.IndexCtx(testCtx(), dir)
+	require.NoError(t, err)
+
+	// Indexed before the Objective-C extractor's current version.
+	previous := extractorVersionsSnapshot()
+	previous["objc"] = extractorVersionForLang("objc") - 1
+	encoded, err := json.Marshal(previous)
+	require.NoError(t, err)
+	store.st = graph.RepoIndexState{ExtractorVersions: string(encoded)}
+	store.found = true
+
+	res, err := idx.incrementalReindexPathsMode(dir, nil, incrementalPathMode{detectDeletions: true})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.StaleFileCount, "an Objective-C extractor bump must restage an unchanged .h file")
+
+	res, err = idx.incrementalReindexPathsMode(dir, nil, incrementalPathMode{detectDeletions: true})
+	require.NoError(t, err)
+	assert.Zero(t, res.StaleFileCount, "after the re-stamp an unchanged tree must be a no-op again")
 }
 
 // TestIncrementalReindex_NonMerkleNewlyTrackedLanguageRestages is the Julia
