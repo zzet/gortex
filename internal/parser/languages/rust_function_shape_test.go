@@ -217,3 +217,29 @@ func TestCanonicalizeRustTypeRef(t *testing.T) {
 		}
 	}
 }
+
+func TestRustAsyncSpawns_QualifiedCallsKeepDistinctPaths(t *testing.T) {
+	_, edges := runRustExtract(t, "src/lib.rs", `async fn run() {
+    First::tick().await;
+    Second::tick().await;
+    tokio::spawn(async {}).await;
+}`)
+	want := map[string]string{
+		"async:unresolved::First::tick":  "First::tick",
+		"async:unresolved::Second::tick": "Second::tick",
+		"async:unresolved::tokio::spawn": "tokio::spawn",
+		"tokio:unresolved::tokio::spawn": "",
+	}
+	for _, e := range edgesByKind(edges, graph.EdgeSpawns) {
+		mode, _ := e.Meta["mode"].(string)
+		path, _ := e.Meta["rust_path"].(string)
+		key := mode + ":" + e.To
+		if expected, ok := want[key]; !ok || path != expected {
+			t.Fatalf("unexpected %s (%q)", key, path)
+		}
+		delete(want, key)
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing await/spawn summaries: %v", want)
+	}
+}

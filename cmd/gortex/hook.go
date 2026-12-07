@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"strings"
+
 	"github.com/spf13/cobra"
 
 	"github.com/zzet/gortex/internal/hooks"
@@ -15,9 +19,14 @@ var (
 
 var hookCmd = &cobra.Command{
 	Use:    "hook",
-	Short:  "Agent hook handler (Claude Code by default; --agent for Codex / Copilot CLI / Kimi / Hermes / Pi / OpenCode / Gemini / Antigravity)",
+	Short:  "Agent hook handler (Claude Code by default; --agent for Codex / Copilot CLI / Kimi / Hermes / Pi / Oh My Pi / OpenCode / Gemini / Antigravity)",
 	Hidden: true, // Not for direct user invocation.
-	Run: func(_ *cobra.Command, _ []string) {
+	Run: func(cmd *cobra.Command, _ []string) {
+		mode, warning := resolveHookMode(hookMode, cmd.Flags().Changed("mode"), os.Getenv(hookPluginEnv) != "", os.Getenv(hookModeEnv), hookAgent)
+		if warning != "" {
+			fmt.Fprintln(os.Stderr, warning)
+		}
+		hookMode = mode
 		// --agent selects the hook wire protocol. Empty (the default) is the
 		// Claude Code format; protocol-specific agents branch below, and the
 		// remaining external agents share the hookSpecificOutput.additionalContext
@@ -26,7 +35,7 @@ var hookCmd = &cobra.Command{
 		// invoked it, before any handler runs.
 		hooks.SetAgent(hookAgent)
 
-		switch hookAgent {
+		switch strings.ToLower(strings.TrimSpace(hookAgent)) {
 		case "hermes":
 			// Hermes (NousResearch hermes-agent) sends
 			// snake_case events and expects an action/message decision shape, so
@@ -38,6 +47,12 @@ var hookCmd = &cobra.Command{
 			// shells `gortex hook --agent=pi`, sending a normalized event
 			// envelope on stdin and applying the PiDecision read back.
 			hooks.RunPi(hookPort, hooks.ParseMode(hookMode))
+			return
+		case "omp", "oh-my-pi", "ohmypi":
+			// Oh My Pi (OMP): the external `ohmypi-gortex` plugin bridges
+			// lifecycle events to `gortex hook --agent=oh-my-pi`, sharing
+			// the neutral BridgeEvent core via RunOhMyPi.
+			hooks.RunOhMyPi(hookPort, hooks.ParseMode(hookMode))
 			return
 		case "opencode":
 			// OpenCode has no hook configuration at all — its Gortex plugin
@@ -81,12 +96,53 @@ var hookCmd = &cobra.Command{
 	},
 }
 
+// hookModeEnv selects the hook posture for the Claude Code marketplace
+// plugin, which runs `gortex hook` without arguments and so has no other way
+// to pick one.
+const hookModeEnv = "GORTEX_HOOK_MODE"
+
+// hookPluginEnv is set by the plugin's hook wrapper script. GORTEX_HOOK_MODE
+// is only read when it is present, so hook commands written by
+// `gortex install` keep the posture they were installed with: the default
+// deny posture is written as a bare `gortex hook`, which must not pick up a
+// GORTEX_HOOK_MODE left in the host environment.
+const hookPluginEnv = "GORTEX_HOOK_PLUGIN"
+
+// resolveHookMode returns the posture `gortex hook` runs with. An explicit
+// `--mode` always wins, and GORTEX_HOOK_MODE is only consulted for the plugin
+// invocation. There it is used when it names a posture the agent accepts; an
+// unrecognised value is dropped with a warning so the default posture applies.
+func resolveHookMode(flagValue string, flagSet, fromPlugin bool, envValue, agent string) (string, string) {
+	if flagSet || !fromPlugin {
+		return flagValue, ""
+	}
+	value := strings.ToLower(strings.TrimSpace(envValue))
+	if value == "" {
+		return flagValue, ""
+	}
+	var allowed []string
+	if agent == "codex" {
+		allowed = []string{"enrich", "deny", "hard-deny", "rewrite", "input-rewrite", "suppress", "replace-output", "output-suppression"}
+	} else {
+		allowed = []string{"deny", "enrich", "consult-unlock", "nudge", "adaptive-nudge"}
+	}
+	for _, a := range allowed {
+		if value == a {
+			return value, ""
+		}
+	}
+	if agent == "codex" {
+		return flagValue, fmt.Sprintf("gortex hook: ignoring %s=%q: Codex accepts enrich|deny|rewrite|suppress; using the default posture", hookModeEnv, envValue)
+	}
+	return flagValue, fmt.Sprintf("gortex hook: ignoring %s=%q: expected deny|enrich|consult-unlock|nudge; using the default posture", hookModeEnv, envValue)
+}
+
 func init() {
 	hookCmd.Flags().IntVar(&hookPort, "port", 8765, "Gortex web server port")
 	hookCmd.Flags().StringVar(&hookMode, "mode", "",
-		"hook posture: Claude defaults to deny and accepts deny|enrich|consult-unlock|nudge; Codex defaults to enrich and accepts enrich|deny|rewrite|suppress")
+		"hook posture: Claude defaults to deny and accepts deny|enrich|consult-unlock|nudge; Codex defaults to enrich and accepts enrich|deny|rewrite|suppress. When unset, the Claude Code plugin's hooks use "+hookModeEnv)
 	hookCmd.Flags().StringVar(&hookAgent, "agent", "",
-		"hook wire protocol: empty/'claude' (Claude Code lifecycle hooks), 'codex' (Codex Bash/MCP/apply_patch hooks), 'copilot-cli' (GitHub Copilot CLI hooks), 'kimi' (Kimi Code CLI hooks), 'hermes' (NousResearch hermes-agent hooks), 'pi' (Pi extension bridge), 'opencode' (OpenCode plugin bridge), 'antigravity' (Google Antigravity hooks), or 'gemini'. Default (empty) is Claude Code.")
+		"hook wire protocol: empty/'claude' (Claude Code lifecycle hooks), 'codex' (Codex Bash/MCP/apply_patch hooks), 'copilot-cli' (GitHub Copilot CLI hooks), 'kimi' (Kimi Code CLI hooks), 'hermes' (NousResearch hermes-agent hooks), 'pi' (Pi extension bridge), 'omp'/'oh-my-pi' (Oh My Pi plugin bridge), 'opencode' (OpenCode plugin bridge), 'antigravity' (Google Antigravity hooks), or 'gemini'. Default (empty) is Claude Code.")
 	hookCmd.Flags().StringVar(&hookEvent, "event", "",
 		"lifecycle event name when the host omits it from stdin (e.g. Antigravity SessionStart|PreInvocation|PreToolUse|PostToolUse|Stop)")
 	rootCmd.AddCommand(hookCmd)

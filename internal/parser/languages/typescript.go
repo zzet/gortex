@@ -237,6 +237,9 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// post-pass can disambiguate generic pub/sub method names and infer
 	// the broker transport.
 	var importPaths []string
+	// namedImports maps local named-import bindings to their module path
+	// so bare static receivers (`Buffer.from`) can carry import evidence.
+	namedImports := map[string]string{}
 	// classCarries accumulates (class_declaration node, classID) pairs
 	// as they're matched, so the post-pass can run a single
 	// walkClassMembers per class — covering @Inject consumer edges,
@@ -288,7 +291,11 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, src, result, imports)
 			if p := m.Captures["import.path"]; p != nil {
-				importPaths = append(importPaths, strings.Trim(p.Text, "\"'`"))
+				importPath := strings.Trim(p.Text, "\"'`")
+				importPaths = append(importPaths, importPath)
+				if def := m.Captures["import.def"]; def != nil && def.Node != nil {
+					jsCollectNamedImportLocals(def.Node, importPath, src, namedImports)
+				}
 			}
 
 		case m.Captures["reexport.def"] != nil:
@@ -467,6 +474,8 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	for _, c := range calls {
 		if !c.isMember {
 			scopes.noteCall(c.name)
+		} else if jsBareStaticReceiver(c.receiver) {
+			scopes.noteCall(c.receiver)
 		}
 	}
 	for _, c := range calls {
@@ -568,6 +577,9 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			edge.Meta = map[string]any{"receiver_type": recvType}
 		} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+		} else if jsBareStaticReceiver(c.receiver) {
+			// Known constructors encode into To; ordinary receivers keep *.
+			stampJSBareStaticReceiver(edge, c.receiver, c.method, &scopes, c.expr, src, namedImports)
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		result.Edges = append(result.Edges, edge)

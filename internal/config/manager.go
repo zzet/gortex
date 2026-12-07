@@ -868,7 +868,7 @@ func (cm *ConfigManager) effectiveExclude(repoPrefix string, gc *GlobalConfig, w
 		if root != "" {
 			patterns = loadRepoGitignore(layer.dir)
 		} else {
-			patterns = cm.excludeCache.patterns(layer.dir, layer.stat)
+			patterns = cm.excludeCache.patterns(layer.file, layer.stat)
 		}
 		out = append(out, reanchorGitignore(patterns, layer.sub)...)
 	}

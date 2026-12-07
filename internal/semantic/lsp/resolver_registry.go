@@ -25,7 +25,7 @@ import (
 // the parallel resolver workers.
 type ResolverHelperRegistry struct {
 	mu        sync.RWMutex
-	entries   []registryEntry
+	entries   []*registryEntry
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -35,9 +35,52 @@ type registryEntry struct {
 	helper resolver.LSPHelper
 }
 
+type resolvePassRegistry struct {
+	registry *ResolverHelperRegistry
+	mu       sync.Mutex
+	entries  map[*registryEntry]*registryEntry
+}
+
 // NewResolverHelperRegistry constructs an empty registry.
 func NewResolverHelperRegistry() *ResolverHelperRegistry {
 	return &ResolverHelperRegistry{}
+}
+
+// ForResolvePass borrows providers from the live registry and opens one scoped
+// helper per registration. Replacements and removals still take effect during
+// the pass.
+func (r *ResolverHelperRegistry) ForResolvePass() resolver.LSPHelper {
+	return &resolvePassRegistry{registry: r}
+}
+
+func (p *resolvePassRegistry) entryFor(relPath string) *registryEntry {
+	entry := p.registry.entryFor(relPath)
+	if entry == nil {
+		return nil
+	}
+	factory, ok := entry.helper.(resolver.LSPHelperWithPass)
+	if !ok {
+		return entry
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if scoped := p.entries[entry]; scoped != nil {
+		return scoped
+	}
+	if p.entries == nil {
+		p.entries = make(map[*registryEntry]*registryEntry)
+	}
+	scoped := &registryEntry{prefix: entry.prefix, helper: factory.ForResolvePass()}
+	p.entries[entry] = scoped
+	return scoped
+}
+
+func (p *resolvePassRegistry) SupportsPath(relPath string) bool {
+	return p.entryFor(relPath).supportsPath(relPath)
+}
+
+func (p *resolvePassRegistry) Definition(relPath string, oneBasedLine int, name string) (string, int, bool) {
+	return p.entryFor(relPath).definition(relPath, oneBasedLine, name)
 }
 
 // Register adds (or replaces) the helper for the given repo prefix.
@@ -64,7 +107,7 @@ func (r *ResolverHelperRegistry) Register(repoPrefix string, helper resolver.LSP
 	}
 	r.entries = kept
 	if helper != nil {
-		r.entries = append(r.entries, registryEntry{prefix: repoPrefix, helper: helper})
+		r.entries = append(r.entries, &registryEntry{prefix: repoPrefix, helper: helper})
 	}
 	// Sort by prefix length descending so the longest match wins.
 	for i := 1; i < len(r.entries); i++ {
@@ -124,41 +167,41 @@ func (r *ResolverHelperRegistry) Close() error {
 
 // SupportsPath implements resolver.LSPHelper.
 func (r *ResolverHelperRegistry) SupportsPath(relPath string) bool {
-	helper, _ := r.helperFor(relPath)
-	if helper == nil {
-		return false
-	}
-	stripped, _ := r.stripPrefix(relPath)
-	return helper.SupportsPath(stripped)
+	return r.entryFor(relPath).supportsPath(relPath)
 }
 
 // Definition implements resolver.LSPHelper.
 func (r *ResolverHelperRegistry) Definition(relPath string, oneBasedLine int, name string) (string, int, bool) {
-	helper, prefix := r.helperFor(relPath)
-	if helper == nil {
+	return r.entryFor(relPath).definition(relPath, oneBasedLine, name)
+}
+
+func (e *registryEntry) supportsPath(relPath string) bool {
+	return e != nil && e.helper.SupportsPath(e.stripPrefix(relPath))
+}
+
+func (e *registryEntry) definition(relPath string, oneBasedLine int, name string) (string, int, bool) {
+	if e == nil {
 		return "", 0, false
 	}
-	stripped, _ := r.stripPrefix(relPath)
-	defRel, defLine, ok := helper.Definition(stripped, oneBasedLine, name)
+	defRel, defLine, ok := e.helper.Definition(e.stripPrefix(relPath), oneBasedLine, name)
 	if !ok {
 		return "", 0, false
 	}
 	// Re-prefix the returned path so it matches the graph's
 	// node ID format. defRel is already forward-slash normalised
 	// (the helper called filepath.ToSlash before returning).
-	if prefix == "" {
+	if e.prefix == "" {
 		return defRel, defLine, true
 	}
-	return prefix + "/" + defRel, defLine, true
+	return e.prefix + "/" + defRel, defLine, true
 }
 
-// helperFor returns the helper whose prefix best matches relPath.
-// Returns (nil, "") when no entry matches.
-func (r *ResolverHelperRegistry) helperFor(relPath string) (resolver.LSPHelper, string) {
+// entryFor returns the immutable registration whose prefix best matches relPath.
+func (r *ResolverHelperRegistry) entryFor(relPath string) *registryEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if len(r.entries) == 0 {
-		return nil, ""
+		return nil
 	}
 	normalised := filepath.ToSlash(relPath)
 	for _, e := range r.entries {
@@ -166,30 +209,25 @@ func (r *ResolverHelperRegistry) helperFor(relPath string) (resolver.LSPHelper, 
 			continue
 		}
 		if normalised == e.prefix || strings.HasPrefix(normalised, e.prefix+"/") {
-			return e.helper, e.prefix
+			return e
 		}
 	}
 	// Fall back to an empty-prefix entry (single-repo).
 	for _, e := range r.entries {
 		if e.prefix == "" {
-			return e.helper, ""
+			return e
 		}
 	}
-	return nil, ""
+	return nil
 }
 
-// stripPrefix returns relPath with its registered prefix removed.
-// When no prefix matches, returns relPath unchanged.
-func (r *ResolverHelperRegistry) stripPrefix(relPath string) (string, string) {
-	_, prefix := r.helperFor(relPath)
-	if prefix == "" {
-		return relPath, ""
+func (e *registryEntry) stripPrefix(relPath string) string {
+	if e.prefix == "" {
+		return relPath
 	}
 	normalised := filepath.ToSlash(relPath)
-	stripped := strings.TrimPrefix(normalised, prefix+"/")
-	if stripped == normalised {
-		// Edge case: relPath equals the prefix exactly.
-		stripped = ""
+	if normalised == e.prefix {
+		return ""
 	}
-	return stripped, prefix
+	return strings.TrimPrefix(normalised, e.prefix+"/")
 }

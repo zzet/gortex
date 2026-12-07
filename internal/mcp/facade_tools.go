@@ -555,14 +555,18 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		return invalidBoundary, nil
 	}
 	newUserExploreFlow := facade == "explore" && newUserTask && (operation == "task" || operation == "localize")
-	newUserReadFlow := facade == "read" && operation == "file" && newUserTask
+	// Another agent on this session may hold a localize reservation. Its first
+	// file read then runs as a plain directed read, decided once here so a
+	// localize that finishes mid-dispatch cannot refuse it at the later gates.
+	concurrentNewUserRead := facade == "read" && operation == "file" && newUserTask && terminal.localizeInFlight()
+	newUserReadFlow := facade == "read" && operation == "file" && newUserTask && !concurrentNewUserRead
 	newUserBoundaryFlow := newUserExploreFlow || newUserReadFlow
 	// Parse enough of an explicit new-task boundary to validate it, then apply
 	// the cheap terminal gate before operation lookup, shorthand resolution,
 	// overlay construction, and legacy dispatch. Non-navigation facades never
 	// enter this gate.
 	recoveryGeneration := uint64(0)
-	if !newUserBoundaryFlow {
+	if !newUserBoundaryFlow && !concurrentNewUserRead {
 		var blocked *mcpgo.CallToolResult
 		blocked, recoveryGeneration = terminal.interceptAnswerReady(facade, operation, req.GetArguments())
 		if blocked != nil {
@@ -631,7 +635,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	// navigation and replaces the prior contract only after the first call succeeds.
 	transactionalBoundaryFlow := freshLocalizeFlow || newUserBoundaryFlow
 	boundaryTask := req.GetString("task", "")
-	if newUserReadFlow {
+	if newUserReadFlow || concurrentNewUserRead {
 		target, _ := input["target"].(map[string]any)
 		boundaryTask = "read.file " + strings.TrimSpace(fmt.Sprint(target["file"]))
 	}
@@ -660,7 +664,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 			terminal.finishLocalize(taskBoundaryReservation, false)
 		}
 	}()
-	if !transactionalBoundaryFlow {
+	if !transactionalBoundaryFlow && !concurrentNewUserRead {
 		blocked, reservation := terminal.authorizeWithToken(facade, operation, req.GetArguments())
 		if blocked != nil {
 			s.recordFacadeTelemetry(facade, operation, facadeOutcomeBlocked, time.Since(started))
@@ -705,6 +709,9 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	if transactionalBoundaryFlow {
 		terminal.finishLocalize(taskBoundaryReservation, succeeded)
 		taskBoundaryFinished = true
+	}
+	if concurrentNewUserRead && succeeded {
+		terminal.deferNewUserBoundary(boundaryTask)
 	}
 	publishLocalizationAuthReceipt(localizationAuthToken, result)
 	return result, err
@@ -2033,7 +2040,7 @@ func classifyFacadeOutcome(result *mcpgo.CallToolResult, err error) string {
 		return facadeOutcomeInvalidArgument
 	case ErrCodeToolBlockedByMode, ErrCodeToolOutOfPhase:
 		return facadeOutcomeBlocked
-	case ErrCodeWorkspaceUnknown, ErrCodeProjectUnknown, ErrCodeRepoNotTracked, ErrCodeRouteUnresolved:
+	case ErrCodeWorkspaceUnknown, ErrCodeProjectUnknown, ErrCodeRepoNotTracked, ErrCodeRouteUnresolved, ErrCodeNotGitRepository:
 		return facadeOutcomeUnavailable
 	default:
 		return facadeOutcomeToolError

@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1795,7 +1794,7 @@ func gen0SourceFingerprint(source *graphview.RawRepositoryMutationLease, content
 	if content != nil && !content.Moved && prior != "" {
 		return prior
 	}
-	h := sha256.New()
+	h := newFingerprintHasher()
 	writeFingerprintString(h, "gortex.gen0.source.v1")
 	writeFingerprintString(h, prior)
 	if content == nil {

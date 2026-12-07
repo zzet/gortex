@@ -2,35 +2,38 @@ package citest
 
 import (
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 )
 
-func TestPolicyUbuntuCLIHasIndependentPartition(t *testing.T) {
+func TestPolicyCLIAndBenchHaveIndependentPartitions(t *testing.T) {
 	policy, err := LoadPolicy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner := MatrixRow{"ubuntu-24.04", "rest-cli-bench"}
+	ubuntu := MatrixRow{"ubuntu-24.04", "rest-cli-bench"}
+	darwin := MatrixRow{"macos-latest", "rest-cli-bench"}
 	full := policy.FullMatrix().Include
 	var cliRows []MatrixRow
 	for _, row := range full {
-		if row.Partition == owner.Partition {
+		if row.Partition == ubuntu.Partition {
 			cliRows = append(cliRows, row)
 		}
 	}
-	if !slices.Equal(cliRows, []MatrixRow{owner}) {
-		t.Fatalf("full CI must include one Ubuntu CLI job: %v", cliRows)
+	if !slices.Equal(cliRows, []MatrixRow{ubuntu, darwin}) {
+		t.Fatalf("full CI must include one CLI and bench job each for Ubuntu and macOS: %v", cliRows)
 	}
 	if err := CheckLayout(full, policy); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range [][]MatrixRow{
-		slices.DeleteFunc(slices.Clone(full), func(row MatrixRow) bool { return row == owner }),
-		append(slices.Clone(full), owner),
-		append(slices.Clone(full), MatrixRow{"macos-latest", owner.Partition}),
-		append(slices.Clone(full), MatrixRow{"windows-latest", owner.Partition}),
+		slices.DeleteFunc(slices.Clone(full), func(row MatrixRow) bool { return row == ubuntu }),
+		slices.DeleteFunc(slices.Clone(full), func(row MatrixRow) bool { return row == darwin }),
+		append(slices.Clone(full), ubuntu),
+		append(slices.Clone(full), darwin),
+		append(slices.Clone(full), MatrixRow{"windows-latest", ubuntu.Partition}),
 	} {
 		if err := CheckLayout(bad, policy); err == nil {
 			t.Fatalf("invalid CLI ownership passed: %v", bad)
@@ -43,7 +46,7 @@ func TestPolicyUbuntuCLIHasIndependentPartition(t *testing.T) {
 	}
 }
 
-func TestPolicyUbuntuCLISelectionDoesNotAddOtherPlatformJobs(t *testing.T) {
+func TestPolicyCLIAndBenchSelectionPreservesPlatformOwnership(t *testing.T) {
 	policy, err := LoadPolicy()
 	if err != nil {
 		t.Fatal(err)
@@ -51,10 +54,10 @@ func TestPolicyUbuntuCLISelectionDoesNotAddOtherPlatformJobs(t *testing.T) {
 	module := "example.org/fixture"
 	cli, bench, other := module+"/cmd/gortex", module+"/bench/load", module+"/internal/hooks"
 	for _, row := range []struct {
-		name         string
-		packages     []string
-		ubuntu       []string
-		otherTargets []string
+		name     string
+		packages []string
+		split    []string
+		windows  []string
 	}{
 		{"CLI only", []string{cli}, []string{"rest-cli-bench"}, []string{"rest"}},
 		{"bench only", []string{bench}, []string{"rest-cli-bench"}, []string{"rest"}},
@@ -74,9 +77,9 @@ func TestPolicyUbuntuCLISelectionDoesNotAddOtherPlatformJobs(t *testing.T) {
 				byTarget[job.OS] = append(byTarget[job.OS], job.Partition)
 			}
 			for _, target := range policy.Targets {
-				want := row.otherTargets
-				if target.Runner == "ubuntu-24.04" {
-					want = row.ubuntu
+				want := row.windows
+				if target.Runner == "ubuntu-24.04" || target.Runner == "macos-latest" {
+					want = row.split
 				}
 				if !slices.Equal(byTarget[target.Runner], want) {
 					t.Errorf("%s selected %v, want %v", target.Runner, byTarget[target.Runner], want)
@@ -86,7 +89,7 @@ func TestPolicyUbuntuCLISelectionDoesNotAddOtherPlatformJobs(t *testing.T) {
 	}
 }
 
-func TestRunnerUbuntuCLISplitRejectsIncompatibleFullSelection(t *testing.T) {
+func TestRunnerCLISplitRejectsIncompatibleFullSelection(t *testing.T) {
 	f := newFixture(t)
 	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLIFixture")
 	head := f.commit()
@@ -95,13 +98,25 @@ func TestRunnerUbuntuCLISplitRejectsIncompatibleFullSelection(t *testing.T) {
 		t.Fatalf("expected a sealed full selection: %v %v", manifest.Mode, err)
 	}
 	selection := writeManifest(t, f, manifest)
-	for _, partition := range []string{"rest", "rest-cli-bench"} {
-		report, err := RunPartition(t.Context(), RunOptions{
-			Root: f.root, Partition: partition, SelectionFile: selection, Target: "ubuntu-24.04",
-			Windows: true, Workers: 1, Env: fixtureEnv(), Output: io.Discard,
-		})
-		if err == nil || !strings.Contains(err.Error(), "selected Ubuntu rest job requires native Linux") || report.Scratch != "" {
-			t.Fatalf("%s accepted an incompatible full selection: %s %v", partition, report.Scratch, err)
+	for _, target := range []struct {
+		runner, goos string
+	}{
+		{"ubuntu-24.04", "linux"},
+		{"macos-latest", "darwin"},
+	} {
+		for _, partition := range []string{"rest", "rest-cli-bench"} {
+			for _, windows := range []bool{false, true} {
+				if runtime.GOOS == target.goos && !windows {
+					continue
+				}
+				report, err := RunPartition(t.Context(), RunOptions{
+					Root: f.root, Partition: partition, SelectionFile: selection, Target: target.runner,
+					Windows: windows, Workers: 1, Env: fixtureEnv(), Output: io.Discard,
+				})
+				if err == nil || !strings.Contains(strings.ToLower(err.Error()), "requires native "+target.goos) || report.Scratch != "" {
+					t.Errorf("%s %s accepted an incompatible full selection (Windows=%t): %s %v", target.runner, partition, windows, report.Scratch, err)
+				}
+			}
 		}
 	}
 }

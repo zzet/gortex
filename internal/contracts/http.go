@@ -1032,16 +1032,11 @@ func filterFileNodes(filePath string, nodes []*graph.Node) []*graph.Node {
 	return out
 }
 
-// findEnclosingSymbol returns the ID of the nearest function/method that
-// encloses the given line number.  Falls back to "" if none found.
-//
-// Strict containment (StartLine ≤ line ≤ EndLine) is preferred, but some
-// language extractors (notably Dart's tree-sitter path) report EndLine as
-// the signature line rather than the closing brace, so a call on the very
-// next line wouldn't match. When strict containment fails, fall back to
-// the closest-preceding symbol whose EndLine ≥ (line - closeProximity) —
-// the call is most likely inside its body. "" still means nothing's even
-// near enough.
+// findEnclosingSymbol returns the ID of the innermost function/method whose
+// reported range (StartLine ≤ line ≤ EndLine) contains the given line, or ""
+// when none does. Code outside every function — class-level fields,
+// module-level statements, decorator lines — stays unattributed rather than
+// landing on the closest function above it.
 func findEnclosingSymbol(sortedNodes []*graph.Node, line int) string {
 	best := ""
 	bestStart := 0
@@ -1054,24 +1049,7 @@ func findEnclosingSymbol(sortedNodes []*graph.Node, line int) string {
 			bestStart = n.StartLine
 		}
 	}
-	if best != "" {
-		return best
-	}
-	// Fallback: the closest function/method whose declaration precedes
-	// the line — tolerates off-by-N EndLine reports from extractors that
-	// don't compute the closing brace.
-	fallback := ""
-	fallbackStart := 0
-	for _, n := range sortedNodes {
-		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
-			continue
-		}
-		if n.StartLine <= line && n.StartLine > fallbackStart {
-			fallback = n.ID
-			fallbackStart = n.StartLine
-		}
-	}
-	return fallback
+	return best
 }
 
 // findFunctionByName returns the ID of a function or method declared in the
