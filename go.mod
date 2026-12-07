@@ -287,7 +287,7 @@ require (
 	golang.org/x/tools v0.53.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/libc v1.81.0
+	modernc.org/libc v1.80.1
 	modernc.org/sqlite v1.64.0
 	pgregory.net/rapid v1.3.0
 )
