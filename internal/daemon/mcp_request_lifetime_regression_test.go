@@ -365,7 +365,7 @@ func TestServeMCPInitializedNotificationWaitsForInitializeResponse(t *testing.T)
 }
 
 func TestMCPDispatchLimitConfiguration(t *testing.T) {
-	wantDefault := min(16, 2*runtime.NumCPU())
+	wantDefault := defaultMCPDispatchCapacity(runtime.NumCPU())
 	for _, test := range []struct {
 		name string
 		raw  string
@@ -390,6 +390,24 @@ func TestMCPDispatchLimitConfiguration(t *testing.T) {
 	}
 	if got := cap(newMCPDispatchSlots(0)); got != wantDefault {
 		t.Fatalf("zero-capacity test override = %d, want %d", got, wantDefault)
+	}
+}
+
+func TestDefaultMCPDispatchCapacityNeverBelowEight(t *testing.T) {
+	for _, test := range []struct {
+		cpus int
+		want int
+	}{
+		{cpus: 1, want: 8},
+		{cpus: 2, want: 8},
+		{cpus: 4, want: 8},
+		{cpus: 6, want: 12},
+		{cpus: 8, want: 16},
+		{cpus: 18, want: 16},
+	} {
+		if got := defaultMCPDispatchCapacity(test.cpus); got != test.want {
+			t.Errorf("defaultMCPDispatchCapacity(%d) = %d, want %d", test.cpus, got, test.want)
+		}
 	}
 }
 
