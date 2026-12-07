@@ -108,7 +108,7 @@ func TestFirstIndexFreshCompletionDoesNotValidateFreshInputs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, store.LoadFileMtimes("repo"), 1)
 	require.Empty(t, counted.paths, "fresh files must not enter retained-source proof")
-	require.Equal(t, 1, counted.rebuilds)
+	require.Zero(t, counted.rebuilds, "fresh completion must not rebuild reference facts for the whole repository")
 	_, found, err := store.GetRepoIndexState("repo")
 	require.NoError(t, err)
 	require.True(t, found)
