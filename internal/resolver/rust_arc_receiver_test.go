@@ -98,6 +98,7 @@ fn checks_wrapper() {
 func TestRustStandardArcRefusesStdTraitMethodNames(t *testing.T) {
 	const file = "demo/src/lib.rs"
 	g, _, _ := extractRustFixture(t, map[string]string{file: `use std::sync::Arc;
+use std::error::Error;
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Signal;
 impl std::fmt::Display for Signal {
@@ -116,7 +117,6 @@ impl Signal {
 #[test]
 #[allow(deprecated)]
 fn checks_wrapper() {
-    use std::error::Error;
     let signal = Arc::new(Signal::new());
     assert!(signal.source().is_none());
     assert_eq!(signal.description(), "description() is deprecated; use Display");
