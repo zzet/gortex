@@ -245,6 +245,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"indexer.repositoryCleanupPayload":                     "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"indexer.repositoryPayloadSQLite":                      "atomic confirmed untrack of an uncataloged repository on the native base SQLite store; unsupported backends and derived views retain ApplyUntrack",
 	"indexer.drainCheckedWriter":                           "checked write of the whole-repository shadow drain into the durable store (full index, shadow replacement); not on a file delta's per-save path, and a store without it takes the void AddBatch",
+	"resolver.LSPHelperWithPass":                           "resolver LSP helper contract, asserted on the resolve-time LSP helper rather than the graph store",
 	"resolver.backendResolveWorkIndicator":                 "whole-graph pass (ResolveAll, a cold warm-up, a whole-repository derived rebuild); a delta resolves and re-derives by its receipt frontier",
 	"resolver.batchClaimingResolver":                       "framework synthesizer contract, asserted on synthesizers",
 	"resolver.claimEdgeVocabulary":                         "framework synthesizer contract, asserted on synthesizers",

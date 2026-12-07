@@ -344,7 +344,7 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 				ConfidenceLabel: graph.ConfidenceLabelFor(candidate.edge.Kind, candidate.edge.Confidence),
 			})
 			emitted++
-			if isTestFile(n.FilePath) {
+			if graph.NodeIsTest(g, n) {
 				result.TestFiles = append(result.TestFiles, n.FilePath)
 			}
 		}
@@ -462,7 +462,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 					EdgeConfidence:  entry.Conf,
 					ConfidenceLabel: entry.Label,
 				})
-				if isTestFile(n.FilePath) {
+				if graph.NodeIsTest(r, n) {
 					result.TestFiles = append(result.TestFiles, n.FilePath)
 				}
 			}
@@ -539,7 +539,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 				EdgeConfidence:  entry.Conf,
 				ConfidenceLabel: entry.Label,
 			})
-			if isTestFile(n.FilePath) {
+			if graph.NodeIsTest(r, n) {
 				result.TestFiles = append(result.TestFiles, n.FilePath)
 			}
 		}
@@ -575,9 +575,9 @@ func assessRisk(directDeps, transitiveDeps int) RiskLevel {
 	return RiskLow
 }
 
-// IsTestFile reports whether path looks like a test source file — the same
-// predicate the impact traversal uses to collect covering tests, exported
-// for callers that need to probe whether a graph indexes tests at all.
+// IsTestFile reports whether the path follows a test source convention.
+// Impact traversal also recognizes test symbols stamped by the indexer in
+// files whose paths do not identify them as tests.
 //
 // It delegates to internal/testpath, the convention table the indexer's
 // test-edge pass classifies with. Before that, this was a seven-fragment

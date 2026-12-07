@@ -13,22 +13,25 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/profiles"
 	"github.com/zzet/gortex/internal/testenv"
 )
 
 // sandboxInstructionsEnv points the profile dir (XDG_DATA_HOME) and the
-// home dir at temp dirs, and neutralises the profile env override so
-// on-disk state decides. The home has to be isolated the cross-platform
-// way: runInstructionsSwitch hands os.UserHomeDir() to SyncGlobalSkills,
-// which prunes shipped skills out of <home>/.claude/skills — against the
-// developer's real profile on Windows, where a HOME-only override is a
-// no-op.
+// home dir at temp dirs, and neutralises host config env overrides so
+// on-disk state decides and tests never touch real user skill trees.
 func sandboxInstructionsEnv(t *testing.T) (home, dataDir string) {
 	t.Helper()
 	d := testenv.Sandbox(t)
 	t.Setenv(profiles.ActiveEnv, "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("COPILOT_HOME", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_PROFILE", "")
 	return d.Home, d.Data
 }
 
@@ -77,21 +80,17 @@ func installedSkillIDs(t *testing.T, root string) []string {
 // than against a fixture.
 func TestInstructionsSwitchReshapesEverySkillHost(t *testing.T) {
 	home, _ := sandboxInstructionsEnv(t)
-	// Both of these relocate a host's config root when exported, and the
-	// sandbox home reads as the machine's real home, so a developer's own
-	// value would redirect the prune outside the sandbox.
-	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	t.Setenv("COPILOT_HOME", "")
 
 	claudeRoot := filepath.Join(home, ".claude", "skills")
 	codexRoot := filepath.Join(home, ".agents", "skills")
 	opencodeRoot := filepath.Join(home, ".config", "opencode", "skills")
+	ompRoot := filepath.Join(home, ".omp", "agent", "skills")
 
-	// Seed each host's full pack. The two newer adapters no-op unless
+	// Seed each host's full pack. The newer adapters no-op unless
 	// their root already exists — a switch must never install a host —
 	// so the directory is created first, exactly as `gortex install`
 	// would have left it.
-	for _, root := range []string{codexRoot, opencodeRoot} {
+	for _, root := range []string{codexRoot, opencodeRoot, ompRoot} {
 		if err := os.MkdirAll(root, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -112,6 +111,10 @@ func TestInstructionsSwitchReshapesEverySkillHost(t *testing.T) {
 			_, err := opencode.SyncSkills(w, home, nil, agents.ApplyOpts{})
 			return err
 		}},
+		{"oh my pi", func(w *bytes.Buffer, home string) error {
+			_, err := ohmypi.SyncSkills(w, home, nil, agents.ApplyOpts{})
+			return err
+		}},
 	} {
 		if err := seed.sync(&bytes.Buffer{}, home); err != nil {
 			t.Fatalf("seed %s: %v", seed.name, err)
@@ -122,7 +125,7 @@ func TestInstructionsSwitchReshapesEverySkillHost(t *testing.T) {
 	if len(full) < 4 {
 		t.Fatalf("seeded pack is %v — too small for a subset to prove anything", full)
 	}
-	for _, root := range []string{codexRoot, opencodeRoot} {
+	for _, root := range []string{codexRoot, opencodeRoot, ompRoot} {
 		if got := installedSkillIDs(t, root); len(got) != len(full) {
 			t.Fatalf("%s seeded with %d skills, want the full pack (%d)", root, len(got), len(full))
 		}
@@ -132,7 +135,7 @@ func TestInstructionsSwitchReshapesEverySkillHost(t *testing.T) {
 	// survive on every host: enforcing a profile is worth deleting files
 	// Gortex wrote, never a file the user did.
 	const mine = "---\nname: gortex-rename\ndescription: mine\n---\nmy own steps\n"
-	for _, root := range []string{claudeRoot, codexRoot, opencodeRoot} {
+	for _, root := range []string{claudeRoot, codexRoot, opencodeRoot, ompRoot} {
 		if err := os.WriteFile(filepath.Join(root, "gortex-rename", "SKILL.md"), []byte(mine), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -151,7 +154,7 @@ func TestInstructionsSwitchReshapesEverySkillHost(t *testing.T) {
 	want = append(want, "gortex-rename") // kept: customised
 	sort.Strings(want)
 
-	for _, root := range []string{claudeRoot, codexRoot, opencodeRoot} {
+	for _, root := range []string{claudeRoot, codexRoot, opencodeRoot, ompRoot} {
 		if got := installedSkillIDs(t, root); strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Errorf("%s holds %v after the switch, want %v", root, got, want)
 		}
@@ -178,7 +181,7 @@ func TestInstructionsSwitchReshapesEverySkillHost(t *testing.T) {
 	if err := runInstructionsSwitch(cmd, []string{"core"}); err != nil {
 		t.Fatalf("switch back: %v", err)
 	}
-	for _, root := range []string{claudeRoot, codexRoot, opencodeRoot} {
+	for _, root := range []string{claudeRoot, codexRoot, opencodeRoot, ompRoot} {
 		if got := installedSkillIDs(t, root); strings.Join(got, ",") != strings.Join(full, ",") {
 			t.Errorf("%s holds %v after switching back to core, want the full pack %v", root, got, full)
 		}
@@ -194,8 +197,6 @@ func TestInstructionsSwitchReshapesEverySkillHost(t *testing.T) {
 // must not error because those trees are absent.
 func TestInstructionsSwitchLeavesUninstalledHostsAlone(t *testing.T) {
 	home, _ := sandboxInstructionsEnv(t)
-	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	t.Setenv("COPILOT_HOME", "")
 
 	cmd, _, _ := captureCmd()
 	if err := runInstructionsSwitch(cmd, []string{"localization"}); err != nil {
@@ -205,6 +206,7 @@ func TestInstructionsSwitchLeavesUninstalledHostsAlone(t *testing.T) {
 		filepath.Join(home, ".agents", "skills"),
 		filepath.Join(home, ".config", "opencode", "skills"),
 		filepath.Join(home, ".copilot", "skills"),
+		filepath.Join(home, ".omp", "agent", "skills"),
 	} {
 		if _, err := os.Stat(root); !os.IsNotExist(err) {
 			t.Errorf("switch created %s on a machine with no such host (stat err = %v)", root, err)

@@ -36,16 +36,17 @@ func NewRegistry() *Registry {
 //     matched against the file's basename exactly
 //   - "Name.*"   — a basename STEM, matched against a basename of the
 //     form "Name.<suffix>" for any suffix that is not itself a
-//     registered extension (Dockerfile.perf, but not Dockerfile.md)
+//     registered extension (Dockerfile.perf, but not Dockerfile.md).
+//     The stem may be a dotfile name (".env.*" matches .env.example).
 func (r *Registry) Register(e Extractor) {
 	lang := e.Language()
 	r.extractors[lang] = e
 	for _, s := range e.Extensions() {
 		switch {
-		case strings.HasPrefix(s, "."):
-			r.extMap[s] = lang
 		case strings.HasSuffix(s, ".*"):
 			r.stemMap[strings.TrimSuffix(s, ".*")] = lang
+		case strings.HasPrefix(s, "."):
+			r.extMap[s] = lang
 		default:
 			r.nameMap[s] = lang
 		}
@@ -118,8 +119,10 @@ func (r *Registry) DetectLanguageContent(filePath string, content []byte) (strin
 	// Unknown suffix on a known basename stem — `Dockerfile.perf`,
 	// `Containerfile.build`, `Makefile.am`. Reached only after the
 	// extension lookups failed, so a real extension keeps its language.
-	if idx := strings.Index(base, "."); idx > 0 {
-		if lang, ok := r.stemMap[base[:idx]]; ok {
+	// A leading dot belongs to the stem, so a dotfile stem such as
+	// ".env.*" matches `.env.example` / `.env.local`.
+	if idx := strings.Index(base[1:], "."); idx >= 0 {
+		if lang, ok := r.stemMap[base[:idx+1]]; ok {
 			return lang, true
 		}
 	}

@@ -432,5 +432,5 @@ func rustCandidateEdge(e graph.FrameworkCensusEdge) bool {
 	}
 	return strings.Contains(e.RustPath, "::") ||
 		e.RustRecv == "self" || e.RustRecv == "Self" ||
-		e.ReceiverType != "" || strings.HasPrefix(e.RustRecvExpr, "self.")
+		e.ReceiverType != "" || strings.HasPrefix(e.RustRecvExpr, "self.") || strings.Contains(e.RustRecvExpr, "::")
 }

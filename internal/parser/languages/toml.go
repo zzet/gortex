@@ -176,7 +176,7 @@ func (e *TOMLExtractor) cargoLibraryName(root *sitter.Node, src []byte) string {
 		lib = strings.ReplaceAll(pkg, "-", "_")
 	}
 	for _, c := range lib {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			return ""
 		}
 	}

@@ -94,3 +94,67 @@ fn checks_wrapper() {
 		require.NotEqual(t, file+"::Signal.is_pending", e.To)
 	}
 }
+
+func TestRustStandardArcRefusesStdTraitMethodNames(t *testing.T) {
+	const file = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{file: `use std::sync::Arc;
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Signal;
+impl std::fmt::Display for Signal {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(out, "signal") }
+}
+impl std::error::Error for Signal {}
+impl Signal {
+    fn new() -> Self { Self }
+    fn source(&self) -> bool { true }
+    fn description(&self) -> bool { true }
+    fn cause(&self) -> bool { true }
+    fn max(&self, _other: Arc<Signal>) -> bool { true }
+    fn min(&self, _other: Arc<Signal>) -> bool { true }
+    fn clamp(&self, _min: Arc<Signal>, _max: Arc<Signal>) -> bool { true }
+}
+#[test]
+#[allow(deprecated)]
+fn checks_wrapper() {
+    use std::error::Error;
+    let signal = Arc::new(Signal::new());
+    assert!(signal.source().is_none());
+    assert_eq!(signal.description(), "description() is deprecated; use Display");
+    assert!(signal.cause().is_none());
+    assert_eq!(*signal.clone().max(signal.clone()), Signal);
+    assert_eq!(*signal.clone().min(signal.clone()), Signal);
+    assert_eq!(*signal.clone().clamp(signal.clone(), signal.clone()), Signal);
+}`})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	fn := requireRustNode(t, g, "checks_wrapper", file, graph.KindFunction)
+	for _, name := range []string{"source", "description", "cause", "max", "min", "clamp"} {
+		require.NotContains(t, callTargetsFromRust(g, fn.ID), file+"::Signal."+name)
+	}
+}
+
+func TestRustStandardArcPlaceholderBypassesGenericAndLSPResolution(t *testing.T) {
+	const file = "demo/src/lib.rs"
+	const stub = "rust_assert_arc/Signal/is_pending"
+	g, _, _ := extractRustFixture(t, map[string]string{file: `use std::sync::Arc;
+struct Signal;
+impl Signal {
+    fn new() -> Self { Self }
+    fn is_pending(&self) -> bool { true }
+}
+fn checks_wrapper() {
+    let signal = Arc::new(Signal::new());
+    assert!(signal.is_pending());
+}`})
+	caller := requireRustNode(t, g, "checks_wrapper", file, graph.KindFunction)
+	method := requireRustNode(t, g, "is_pending", file, graph.KindMethod)
+	g.AddNode(&graph.Node{ID: file + "::decoy", Kind: graph.KindFunction, Name: stub, FilePath: file, Language: "rust"})
+	helper := &fakeLSPHelper{defs: map[lspKey]lspAnswer{{path: file, line: 9, name: stub}: {path: file, line: method.StartLine}}}
+	r := New(g)
+	r.SetLSPHelper(helper)
+	r.ResolveAll()
+	require.Contains(t, callTargetsFromRust(g, caller.ID), graph.UnresolvedMarker+stub)
+	require.NotContains(t, callTargetsFromRust(g, caller.ID), file+"::decoy")
+	ResolveRustScopeCalls(g)
+	require.Contains(t, callTargetsFromRust(g, caller.ID), method.ID)
+}

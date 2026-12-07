@@ -75,8 +75,8 @@ func rustArcInnerMethod(g graph.Store, aliases *rustTypeAliasIndex, caller *grap
 	// stop at Arc before autoderef. Never guess its common std/blanket
 	// trait methods, or any name with a competing in-repo method.
 	switch name {
-	case "as_ref", "borrow", "clone", "clone_from", "cmp", "deref", "eq", "fmt", "ge", "gt", "hash",
-		"into", "le", "lt", "ne", "partial_cmp", "poll", "poll_next", "to_owned", "to_string", "try_into", "type_id":
+	case "as_ref", "borrow", "cause", "clamp", "clone", "clone_from", "cmp", "deref", "description", "eq", "fmt", "ge", "gt", "hash",
+		"into", "le", "lt", "max", "min", "ne", "partial_cmp", "poll", "poll_next", "source", "to_owned", "to_string", "try_into", "type_id":
 		return nil
 	}
 	typ := rustNamedTypeInScope(g, aliases, caller, owner)
