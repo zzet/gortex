@@ -19,7 +19,7 @@ var (
 
 var hookCmd = &cobra.Command{
 	Use:    "hook",
-	Short:  "Agent hook handler (Claude Code by default; --agent for Codex / Copilot CLI / Kimi / Hermes / Pi / OpenCode / Gemini / Antigravity)",
+	Short:  "Agent hook handler (Claude Code by default; --agent for Codex / Copilot CLI / Kimi / Hermes / Pi / Oh My Pi / OpenCode / Gemini / Antigravity)",
 	Hidden: true, // Not for direct user invocation.
 	Run: func(cmd *cobra.Command, _ []string) {
 		mode, warning := resolveHookMode(hookMode, cmd.Flags().Changed("mode"), os.Getenv(hookPluginEnv) != "", os.Getenv(hookModeEnv), hookAgent)
@@ -35,7 +35,7 @@ var hookCmd = &cobra.Command{
 		// invoked it, before any handler runs.
 		hooks.SetAgent(hookAgent)
 
-		switch hookAgent {
+		switch strings.ToLower(strings.TrimSpace(hookAgent)) {
 		case "hermes":
 			// Hermes (NousResearch hermes-agent) sends
 			// snake_case events and expects an action/message decision shape, so
@@ -47,6 +47,12 @@ var hookCmd = &cobra.Command{
 			// shells `gortex hook --agent=pi`, sending a normalized event
 			// envelope on stdin and applying the PiDecision read back.
 			hooks.RunPi(hookPort, hooks.ParseMode(hookMode))
+			return
+		case "omp", "oh-my-pi", "ohmypi":
+			// Oh My Pi (OMP): the external `ohmypi-gortex` plugin bridges
+			// lifecycle events to `gortex hook --agent=oh-my-pi`, sharing
+			// the neutral BridgeEvent core via RunOhMyPi.
+			hooks.RunOhMyPi(hookPort, hooks.ParseMode(hookMode))
 			return
 		case "opencode":
 			// OpenCode has no hook configuration at all — its Gortex plugin
@@ -136,7 +142,7 @@ func init() {
 	hookCmd.Flags().StringVar(&hookMode, "mode", "",
 		"hook posture: Claude defaults to deny and accepts deny|enrich|consult-unlock|nudge; Codex defaults to enrich and accepts enrich|deny|rewrite|suppress. When unset, the Claude Code plugin's hooks use "+hookModeEnv)
 	hookCmd.Flags().StringVar(&hookAgent, "agent", "",
-		"hook wire protocol: empty/'claude' (Claude Code lifecycle hooks), 'codex' (Codex Bash/MCP/apply_patch hooks), 'copilot-cli' (GitHub Copilot CLI hooks), 'kimi' (Kimi Code CLI hooks), 'hermes' (NousResearch hermes-agent hooks), 'pi' (Pi extension bridge), 'opencode' (OpenCode plugin bridge), 'antigravity' (Google Antigravity hooks), or 'gemini'. Default (empty) is Claude Code.")
+		"hook wire protocol: empty/'claude' (Claude Code lifecycle hooks), 'codex' (Codex Bash/MCP/apply_patch hooks), 'copilot-cli' (GitHub Copilot CLI hooks), 'kimi' (Kimi Code CLI hooks), 'hermes' (NousResearch hermes-agent hooks), 'pi' (Pi extension bridge), 'omp'/'oh-my-pi' (Oh My Pi plugin bridge), 'opencode' (OpenCode plugin bridge), 'antigravity' (Google Antigravity hooks), or 'gemini'. Default (empty) is Claude Code.")
 	hookCmd.Flags().StringVar(&hookEvent, "event", "",
 		"lifecycle event name when the host omits it from stdin (e.g. Antigravity SessionStart|PreInvocation|PreToolUse|PostToolUse|Stop)")
 	rootCmd.AddCommand(hookCmd)

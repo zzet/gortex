@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -38,6 +40,8 @@ func (s *Server) registerCheckoutAdminTools() {
 				"build coordinator is live for it), and the named views rooted in its graphs. Reads the "+
 				"catalog only — run reconcile_checkouts for a fresh look at the filesystem."),
 			mcp.WithString("family", mcp.Description("Narrow to one visible family: a family id, a graph id, a repo prefix, or a path inside a tracked repository. Omit for every visible family.")),
+			mcp.WithString("checkout_id", mcp.Description("Narrow to one registered checkout by checkout id, including its route and newest view build.")),
+			mcp.WithString("path", mcp.Description("Narrow to the registered checkout containing this filesystem path, including its route and newest view build.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithString("fields", mcp.Description("Comma-separated family fields to keep (for example family_id,primary_graph_id,checkouts). Drops the rest before response budgeting.")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes; truncation metadata rides on the response.")),
@@ -97,23 +101,133 @@ func (s *Server) registerCheckoutAdminTools() {
 	)
 }
 
+var listCheckoutsAllowedArgs = map[string]struct{}{
+	"family":      {},
+	"checkout_id": {},
+	"path":        {},
+	"view":        {},
+}
+
+var listCheckoutsValidArgs = []string{
+	"checkout_id",
+	"family",
+	"fields",
+	"format",
+	"max_bytes",
+	"max_tokens",
+	"path",
+}
+
+func parseListCheckoutsFilter(req mcp.CallToolRequest) (indexer.FamiliesOverviewFilter, *mcp.CallToolResult) {
+	args := req.GetArguments()
+	var unknown []string
+	for key := range args {
+		if _, ok := listCheckoutsAllowedArgs[key]; ok {
+			continue
+		}
+		if _, shaping := toolArgShapingKeys[key]; shaping {
+			continue
+		}
+		if _, freshness := requestFreshnessArgKeys[key]; freshness {
+			continue
+		}
+		unknown = append(unknown, key)
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return indexer.FamiliesOverviewFilter{}, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message: fmt.Sprintf(
+				"list_checkouts does not accept argument(s): %s; valid arguments: %s",
+				toolArgGuardEcho(unknown), strings.Join(listCheckoutsValidArgs, ", "),
+			),
+			Data: map[string]any{
+				"unknown_arguments": unknown,
+				"valid_arguments":   listCheckoutsValidArgs,
+			},
+		})
+	}
+
+	family, invalid := optionalStringArg(args, "family")
+	if invalid != nil {
+		return indexer.FamiliesOverviewFilter{}, invalid
+	}
+	checkoutID, invalid := optionalStringArg(args, "checkout_id")
+	if invalid != nil {
+		return indexer.FamiliesOverviewFilter{}, invalid
+	}
+	pathSelector, invalid := optionalStringArg(args, "path")
+	if invalid != nil {
+		return indexer.FamiliesOverviewFilter{}, invalid
+	}
+	if checkoutID != "" && pathSelector != "" {
+		return indexer.FamiliesOverviewFilter{}, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   "list_checkouts accepts at most one of checkout_id or path",
+			Data:      map[string]any{"fields": []string{"checkout_id", "path"}},
+		})
+	}
+	return indexer.FamiliesOverviewFilter{
+		Family:     family,
+		CheckoutID: checkoutID,
+		Path:       pathSelector,
+	}, nil
+}
+
+func optionalStringArg(args map[string]any, key string) (string, *mcp.CallToolResult) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return "", nil
+	}
+	value, ok := raw.(string)
+	if !ok {
+		return "", NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   fmt.Sprintf("%s must be a string", key),
+			Data:      map[string]any{"field": key, "expected_type": "string"},
+		})
+	}
+	return strings.TrimSpace(value), nil
+}
+
 // handleListCheckouts answers the administrative read model.
 func (s *Server) handleListCheckouts(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	filter, invalid := parseListCheckoutsFilter(req)
+	if invalid != nil {
+		return invalid, nil
+	}
 	if s.lifecycle == nil {
 		return mcp.NewToolResultError("checkout lifecycle is not wired"), nil
 	}
-	overview, err := s.lifecycle.FamiliesOverview(ctx, req.GetString("family", ""))
+	overview, err := s.lifecycle.FamiliesOverviewFiltered(ctx, filter)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	repos, bound := s.sessionWorkspaceRepoSet(ctx)
 	overview = checkoutOverviewInScope(overview, repos, bound)
+	if filter.CheckoutID != "" || filter.Path != "" {
+		overview = dropFamiliesWithoutCheckouts(overview)
+	}
 	if s.isTOON(ctx, req) || s.isGCX(ctx, req) {
 		_, payload := prepareCheckoutOverviewResponseWithSizer(req, overview, checkoutOverviewTOONSize)
 		return returnTOON(payload)
 	}
 	renderReq, payload := prepareCheckoutOverviewResponse(req, overview)
 	return s.respondJSONOrTOON(ctx, renderReq, payload)
+}
+
+func dropFamiliesWithoutCheckouts(overview indexer.FamiliesOverview) indexer.FamiliesOverview {
+	if len(overview.Families) == 0 {
+		return overview
+	}
+	filtered := make([]indexer.FamilyOverview, 0, len(overview.Families))
+	for _, family := range overview.Families {
+		if len(family.Checkouts) > 0 {
+			filtered = append(filtered, family)
+		}
+	}
+	overview.Families = filtered
+	return overview
 }
 
 // checkoutOverviewInScope applies the same repository boundary as checkout
@@ -148,6 +262,9 @@ func checkoutOverviewInScope(overview indexer.FamiliesOverview, repos map[string
 			}
 			if !visible[graphID] || (checkout.Route != nil && !visible[checkout.Route.GraphID]) {
 				continue
+			}
+			if checkout.LatestViewBuild != nil && checkout.LatestViewBuild.GraphID != "" && !visible[checkout.LatestViewBuild.GraphID] {
+				checkout.LatestViewBuild = nil
 			}
 			filtered.Checkouts = append(filtered.Checkouts, checkout)
 		}

@@ -115,6 +115,26 @@ type CheckoutOverview struct {
 	IntentDetails []IntentOverview `json:"intent_details,omitempty"`
 	// Transition is the in-flight mode change, empty when the slot is free.
 	Transition string `json:"transition,omitempty"`
+	// LatestViewBuild is the newest view generation recorded for this checkout,
+	// populated on targeted single-checkout lookups (checkout_id or path).
+	LatestViewBuild *ViewBuildOverview `json:"latest_view_build,omitempty"`
+}
+
+// ViewBuildOverview summarizes the newest view generation recorded for a checkout.
+type ViewBuildOverview struct {
+	GenerationID     int64  `json:"generation_id"`
+	GraphID          string `json:"graph_id,omitempty"`
+	OwnerKind        string `json:"owner_kind,omitempty"`
+	GenerationKind   string `json:"generation_kind"`
+	BaseGenerationID int64  `json:"base_generation_id,omitempty"`
+	TreeOID          string `json:"tree_oid,omitempty"`
+	State            string `json:"state"`
+	CoveredFiles     int64  `json:"covered_files,omitempty"`
+	AffectedFiles    int64  `json:"affected_files,omitempty"`
+	Completeness     string `json:"completeness,omitempty"`
+	CreatedAt        int64  `json:"created_at,omitempty"`
+	PublishedAt      int64  `json:"published_at,omitempty"`
+	Error            string `json:"error,omitempty"`
 }
 
 // IntentOverview is one active tracking intent as the catalog records it.
@@ -180,6 +200,14 @@ type RefViewOverview struct {
 	LastError    string `json:"last_error,omitempty"`
 }
 
+// FamiliesOverviewFilter narrows FamiliesOverviewFiltered to one family and/or
+// one checkout. At most one of CheckoutID and Path may be set.
+type FamiliesOverviewFilter struct {
+	Family     string
+	CheckoutID string
+	Path       string
+}
+
 // FamiliesOverview reads the whole administrative picture out of the catalog.
 //
 // familyFilter narrows the answer to one family; an empty value takes every
@@ -187,19 +215,34 @@ type RefViewOverview struct {
 // graph id or a path inside a tracked repository, so a caller can ask about
 // "this checkout" without first having to learn its family's identifier.
 func (l *CheckoutLifecycle) FamiliesOverview(ctx context.Context, familyFilter string) (FamiliesOverview, error) {
+	return l.FamiliesOverviewFiltered(ctx, FamiliesOverviewFilter{Family: familyFilter})
+}
+
+// FamiliesOverviewFiltered reads the administrative picture narrowed by family
+// and/or a single checkout selector (CheckoutID or Path). Targeted checkout
+// lookups return only that checkout (without unrelated checkouts or ref views)
+// and populate its LatestViewBuild.
+func (l *CheckoutLifecycle) FamiliesOverviewFiltered(ctx context.Context, filter FamiliesOverviewFilter) (FamiliesOverview, error) {
 	if l == nil {
 		return FamiliesOverview{}, fmt.Errorf("indexer: checkout lifecycle is not wired")
 	}
 	if l.catalog == nil {
 		return FamiliesOverview{}, errNoCatalog
 	}
+	if filter.CheckoutID != "" && filter.Path != "" {
+		return FamiliesOverview{}, fmt.Errorf("%w: checkout_id and path are mutually exclusive", store_sqlite.ErrCatalogInvalidValue)
+	}
 	wanted := ""
-	if familyFilter != "" {
-		resolved, err := l.resolveFamilyID(ctx, familyFilter)
+	if filter.Family != "" {
+		resolved, err := l.resolveFamilyID(ctx, filter.Family)
 		if err != nil {
 			return FamiliesOverview{}, err
 		}
 		wanted = resolved
+	}
+
+	if filter.CheckoutID != "" || filter.Path != "" {
+		return l.singleCheckoutFamiliesOverview(ctx, wanted, filter)
 	}
 
 	families, err := l.catalog.ListRepositoryFamilies(ctx)
@@ -220,10 +263,42 @@ func (l *CheckoutLifecycle) FamiliesOverview(ctx context.Context, familyFilter s
 	return out, nil
 }
 
-// familyOverview assembles one family's entry.
-func (l *CheckoutLifecycle) familyOverview(
-	ctx context.Context, family store_sqlite.RepositoryFamily,
-) (FamilyOverview, error) {
+func (l *CheckoutLifecycle) singleCheckoutFamiliesOverview(
+	ctx context.Context, wantedFamilyID string, filter FamiliesOverviewFilter,
+) (FamiliesOverview, error) {
+	var (
+		checkout store_sqlite.Checkout
+		found    bool
+		err      error
+	)
+	if filter.CheckoutID != "" {
+		checkout, found, err = l.catalog.GetCheckout(ctx, filter.CheckoutID)
+	} else {
+		checkout, found, err = l.checkoutForPath(ctx, filter.Path)
+	}
+	if err != nil {
+		return FamiliesOverview{}, err
+	}
+	if !found || (wantedFamilyID != "" && checkout.FamilyID != wantedFamilyID) {
+		return FamiliesOverview{Families: make([]FamilyOverview, 0)}, nil
+	}
+	family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID)
+	if err != nil {
+		return FamiliesOverview{}, err
+	}
+	if !found {
+		return FamiliesOverview{Families: make([]FamilyOverview, 0)}, nil
+	}
+	overview, err := l.singleCheckoutFamilyOverview(ctx, family, checkout)
+	if err != nil {
+		return FamiliesOverview{}, err
+	}
+	return FamiliesOverview{Families: []FamilyOverview{overview}}, nil
+}
+
+func (l *CheckoutLifecycle) populateFamilyGraphs(
+	ctx context.Context, family store_sqlite.RepositoryFamily, includeRefViews bool,
+) (FamilyOverview, map[string]string, error) {
 	out := FamilyOverview{
 		FamilyID:      family.FamilyID,
 		CommonDir:     family.CommonDirIdentity,
@@ -236,7 +311,7 @@ func (l *CheckoutLifecycle) familyOverview(
 
 	graphs, err := l.catalog.ListDedicatedGraphs(ctx, family.FamilyID)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	ownedBy := make(map[string]string, len(graphs))
 	for _, dedicated := range graphs {
@@ -256,13 +331,27 @@ func (l *CheckoutLifecycle) familyOverview(
 			Served:             l.mi != nil && l.mi.GetMetadata(dedicated.RepoPrefix) != nil,
 		})
 
+		if !includeRefViews {
+			continue
+		}
 		views, err := l.catalog.ListRefViews(ctx, dedicated.GraphID)
 		if err != nil {
-			return out, err
+			return out, nil, err
 		}
 		for _, view := range views {
 			out.RefViews = append(out.RefViews, refViewOverview(view))
 		}
+	}
+	return out, ownedBy, nil
+}
+
+// familyOverview assembles one family's entry.
+func (l *CheckoutLifecycle) familyOverview(
+	ctx context.Context, family store_sqlite.RepositoryFamily,
+) (FamilyOverview, error) {
+	out, ownedBy, err := l.populateFamilyGraphs(ctx, family, true)
+	if err != nil {
+		return out, err
 	}
 
 	checkouts, err := l.catalog.ListCheckouts(ctx, family.FamilyID)
@@ -270,7 +359,7 @@ func (l *CheckoutLifecycle) familyOverview(
 		return out, err
 	}
 	for _, checkout := range checkouts {
-		entry, err := l.checkoutOverview(ctx, checkout, ownedBy[checkout.CheckoutID])
+		entry, err := l.checkoutOverview(ctx, checkout, ownedBy[checkout.CheckoutID], false)
 		if err != nil {
 			return out, err
 		}
@@ -279,9 +368,24 @@ func (l *CheckoutLifecycle) familyOverview(
 	return out, nil
 }
 
+func (l *CheckoutLifecycle) singleCheckoutFamilyOverview(
+	ctx context.Context, family store_sqlite.RepositoryFamily, checkout store_sqlite.Checkout,
+) (FamilyOverview, error) {
+	out, ownedBy, err := l.populateFamilyGraphs(ctx, family, false)
+	if err != nil {
+		return out, err
+	}
+	entry, err := l.checkoutOverview(ctx, checkout, ownedBy[checkout.CheckoutID], true)
+	if err != nil {
+		return out, err
+	}
+	out.Checkouts = []CheckoutOverview{entry}
+	return out, nil
+}
+
 // checkoutOverview assembles one checkout's entry.
 func (l *CheckoutLifecycle) checkoutOverview(
-	ctx context.Context, checkout store_sqlite.Checkout, graphID string,
+	ctx context.Context, checkout store_sqlite.Checkout, graphID string, includeLatestBuild bool,
 ) (CheckoutOverview, error) {
 	out := CheckoutOverview{
 		CheckoutID:      checkout.CheckoutID,
@@ -358,7 +462,37 @@ func (l *CheckoutLifecycle) checkoutOverview(
 	if inFlight {
 		out.Transition = string(transition.State)
 	}
+	if includeLatestBuild {
+		generations, err := l.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
+			CheckoutID: checkout.CheckoutID,
+			Limit:      1,
+		})
+		if err != nil {
+			return out, err
+		}
+		if len(generations) > 0 {
+			out.LatestViewBuild = viewBuildOverviewOf(generations[0])
+		}
+	}
 	return out, nil
+}
+
+func viewBuildOverviewOf(g store_sqlite.ViewGeneration) *ViewBuildOverview {
+	return &ViewBuildOverview{
+		GenerationID:     g.GenerationID,
+		GraphID:          g.GraphID,
+		OwnerKind:        g.OwnerKind,
+		GenerationKind:   g.GenerationKind,
+		BaseGenerationID: g.BaseGenerationID,
+		TreeOID:          g.TreeOID,
+		State:            string(g.State),
+		CoveredFiles:     g.CoveredFiles,
+		AffectedFiles:    g.AffectedFiles,
+		Completeness:     g.Completeness,
+		CreatedAt:        g.CreatedAt,
+		PublishedAt:      g.PublishedAt,
+		Error:            g.Error,
+	}
 }
 
 // routeOverviewOf projects one route row.
