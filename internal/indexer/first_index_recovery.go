@@ -323,11 +323,6 @@ func (idx *Indexer) prepareColdCompletionAcceptance(ctx context.Context) error {
 		return err
 	}
 
-	if rebuilder, ok := idx.graph.(graph.RefFactsRebuilder); ok {
-		if err := rebuilder.RebuildRefFactsForRepos([]string{idx.repoPrefix}); err != nil {
-			return err
-		}
-	}
 	if journal := idx.contractCoreInputs; journal != nil {
 		if backend, ok := journal.backend.(*contractCoreStorageBackend); ok {
 			if err := backend.prepareColdBaseline(ctx, idx); err != nil {
