@@ -74,7 +74,7 @@ func (b *SparseGenerationBuilder) editDeltaDependents(ctx context.Context, req B
 		return nil, false, err
 	}
 	var out []string
-	for _, graphPath := range walk.admitAll(found) {
+	for _, graphPath := range walk.admitAll(found, closureDependent) {
 		if rel, owned := builderRelPath(req.RepoPrefix, graphPath); owned {
 			out = append(out, rel)
 		}
@@ -191,7 +191,7 @@ func (b *SparseGenerationBuilder) editDeltaDependentsWalk(ctx context.Context, r
 		return nil, err
 	}
 	var out []string
-	for _, graphPath := range walk.admitAll(dependents) {
+	for _, graphPath := range walk.admitAll(dependents, closureDependent) {
 		if rel, owned := builderRelPath(req.RepoPrefix, graphPath); owned {
 			out = append(out, rel)
 		}

@@ -387,6 +387,129 @@ func e2eAdversarialRowBoundedCandidateWork(t *testing.T, rec *e2eLifecycleRecord
 			t.Error(err)
 		}
 	})
+
+	t.Run("declared_context_cut", func(t *testing.T) {
+		spec := e2eLifecycleSmallSpec(8119).normalize()
+		files := sustainedIOGenerateFixture(spec)
+		const declaredCutConfig = "index:\n  affected_by_reresolve_max: 1\n  declared_context_max: 1\n"
+		const declaredCutBaseHub = "package declaredcut\n\nfunc DeclaredCutHub() int {\n\treturn H1() + H2() + H3() + H4()\n}\n"
+
+		f := newIssue767FixtureWithCorpus(t, binary, func(f *issue767Fixture) {
+			for _, file := range files {
+				f.write(filepath.Join(f.primary, filepath.FromSlash(file.Path)), file.Content)
+			}
+			f.write(filepath.Join(f.primary, ".gortex.yaml"), declaredCutConfig)
+			// Second root manifest beside go.mod so admittableManifests == 2 > ceiling (1)
+			// triggers manifest_floor while four isolated helpers exceed the floor.
+			f.write(filepath.Join(f.primary, "package.json"), "{\"name\":\"declaredcut\"}\n")
+			for i := 1; i <= 4; i++ {
+				f.write(
+					filepath.Join(f.primary, "declaredcut", fmt.Sprintf("h%d.go", i)),
+					fmt.Sprintf("package declaredcut\n\nfunc H%d() int { return %d }\n", i, i),
+				)
+			}
+			f.write(filepath.Join(f.primary, "declaredcut", "hub.go"), declaredCutBaseHub)
+		})
+		e := &e2eLifecycleEnv{t: t, f: f, spec: spec, marker: spec.Marker}
+		e.start()
+		wt := e.addWorktree("wt01", "w01", "GxDeclaredCutWtMarker")
+		e.awaitExact(wt, "GxDeclaredCutWtMarker", e.markerPath(wt), issue767AsAutomaticWorktree)
+		e.f.settle()
+
+		// Commit on the worktree FIRST so CheckoutCoordinator.resolveCommitLayer
+		// builds over complete B0 before primary publishes a truncated B1.
+		e.f.write(
+			filepath.Join(wt, "declaredcut", "hub.go"),
+			declaredCutBaseHub+"\nfunc GxDeclaredCutWt() int { return H1() + H2() + H3() + H4() }\n",
+		)
+		e.f.git(wt, "add", filepath.FromSlash("declaredcut/hub.go"))
+		e.f.git(wt, "commit", "-m", "declared context cut on worktree")
+		e.awaitExact(wt, "GxDeclaredCutWt", filepath.Join(wt, "declaredcut", "hub.go"), issue767AsAutomaticWorktree)
+		e.f.settle()
+
+		// Commit on primary SECOND so dedicated-base delta B0 -> B1 builds over
+		// complete B0 and increments views_dedicated_base_closure_truncated_total.
+		e.f.write(
+			filepath.Join(e.f.primary, "declaredcut", "hub.go"),
+			declaredCutBaseHub+"\nfunc GxDeclaredCutPrimary() int { return H1() + H2() + H3() + H4() }\n",
+		)
+		e.f.git(e.f.primary, "add", filepath.FromSlash("declaredcut/hub.go"))
+		e.f.git(e.f.primary, "commit", "-m", "declared context cut on primary")
+		e.awaitExact(e.f.primary, "GxDeclaredCutPrimary", filepath.Join(e.f.primary, "declaredcut", "hub.go"), issue767AsPrimary)
+		e.f.settle()
+
+		counters := e.counters()
+		cut := e2eLifecycleCounterSum(counters, "views_dedicated_base_closure_truncated_total")
+		logText := e.daemonLog()
+		lanes := e2eAdversarialTruncationLanes(logText)
+		rec.note("declared_context_cut: truncated counter=%d, lanes=%s", cut, lanes)
+		if cut <= 0 {
+			t.Errorf("views_dedicated_base_closure_truncated_total = %d, want > 0", cut)
+		}
+		if !lanes.Builder || !lanes.Coordinator {
+			t.Errorf("expected both builder and coordinator truncation logs, got lanes=%s", lanes)
+		}
+		if err := e2eAdversarialTruncationHonest(lanes, cut); err != nil {
+			t.Error(err)
+		}
+		for _, msg := range []string{
+			"indexer: sparse generation closure truncated",
+			"checkout coordinator: commit layer closure truncated",
+		} {
+			e2eAdversarialAssertTruncationLogFields(t, logText, msg, 2, "manifest_floor", true, false)
+		}
+		if err := e2eLifecycleQuiescedWithEvidence(rec, counters); err != nil {
+			t.Error(err)
+		}
+		if err := e2eLifecycleNoStorageFailures(e.status().Views); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func e2eAdversarialAssertTruncationLogFields(
+	t *testing.T,
+	logText, msg string,
+	wantDeclaredCap int,
+	wantDeclaredCapSource string,
+	wantDeclaredTruncated, wantDependentsTruncated bool,
+) {
+	t.Helper()
+	var matched int
+	for _, line := range strings.Split(logText, "\n") {
+		if !strings.Contains(line, msg) {
+			continue
+		}
+		idx := strings.IndexByte(line, '{')
+		if idx < 0 {
+			t.Errorf("truncation log line for %q has no structured JSON payload: %s", msg, line)
+			continue
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(line[idx:]), &fields); err != nil {
+			t.Errorf("decode truncation log line for %q: %v (%s)", msg, err, line)
+			continue
+		}
+		if rawMsg, ok := fields["msg"].(string); ok && rawMsg != msg {
+			continue
+		}
+		matched++
+		if got, ok := fields["declared_cap"].(float64); !ok || int(got) != wantDeclaredCap {
+			t.Errorf("%q declared_cap = %v, want %d (%s)", msg, fields["declared_cap"], wantDeclaredCap, line)
+		}
+		if got, ok := fields["declared_cap_source"].(string); !ok || got != wantDeclaredCapSource {
+			t.Errorf("%q declared_cap_source = %v, want %q (%s)", msg, fields["declared_cap_source"], wantDeclaredCapSource, line)
+		}
+		if got, ok := fields["declared_truncated"].(bool); !ok || got != wantDeclaredTruncated {
+			t.Errorf("%q declared_truncated = %v, want %v (%s)", msg, fields["declared_truncated"], wantDeclaredTruncated, line)
+		}
+		if got, ok := fields["dependents_truncated"].(bool); !ok || got != wantDependentsTruncated {
+			t.Errorf("%q dependents_truncated = %v, want %v (%s)", msg, fields["dependents_truncated"], wantDependentsTruncated, line)
+		}
+	}
+	if matched == 0 {
+		t.Errorf("no structured daemon log line matched %q", msg)
+	}
 }
 
 // e2eAdversarialTruncationLanesSeen is which of the three lanes that can cut a closure

@@ -173,7 +173,7 @@ func TestPendingTextAbsenceRequiresAnOwnedMissingPath(t *testing.T) {
 				}
 			}
 			server := &Server{}
-			rows, excluded, err := server.scanPendingTextFiles(t.Context(), []pendingTextFile{{abs: path, path: "sub/main.go", relative: "sub/main.go", indexer: idx}}, "BeforeDeletion", nil, 10)
+			rows, excluded, err := server.scanPendingTextFiles(t.Context(), []pendingTextFile{{abs: path, path: "sub/main.go", relative: "sub/main.go", indexer: idx}}, "BeforeDeletion", nil, 10, &sourceTextUsage{})
 			if mode != "missing leaf" && mode != "missing directory" {
 				require.Error(t, err, "an unsafe unresolved path is not evidence of deletion")
 				return

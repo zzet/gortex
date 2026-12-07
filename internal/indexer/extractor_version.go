@@ -42,20 +42,25 @@ var extractorVersions = map[string]int{
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
 	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
-	"rust":       2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared impls are kept
+	"rust":       3,                                      // retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
-	"cpp":        3,                                      // recover class and member names after export macros
+	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
+	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges
+	"dart":       2,                                      // a type's `implements` clause emits declared implements edges
+	"objc":       2,                                      // an @interface's adopted protocols emit declared implements edges
+	"objcpp":     2,                                      // .mm files run the Objective-C extractor: adopted protocols emit declared implements edges
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
-	"javascript": 5,                                      // module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding
-	"typescript": 7,                                      // same export and shadowing evidence as JavaScript, plus ambient function declarations (was: each interface method signature gets its own node)
+	"javascript": 5,                                      // known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding
+	"typescript": 7,                                      // known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations
 	"vue":        2,                                      // embedded JS/TS export bindings (normal script) and shared script-tag parsing
 	"svelte":     2,
 	"astro":      2,
 	"html":       2,
+	"markdown":   2, // relative path links are marked so the resolver binds them to the linked file
 	// Config files: node metadata (signatures, search signatures) now has
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
@@ -65,10 +70,13 @@ var extractorVersions = map[string]int{
 	"hcl":        2,
 	"properties": 2,
 	"ini":        2,
-	"dotenv":     2,
+	// 3: env-var provider contracts are now extracted from dotenv files,
+	// so stores re-extract their .env files once (.env.* files were not
+	// admitted before and index fresh).
+	"dotenv": 3,
 }
 
-// extractorSaltExtLang maps a lower-case file extension to the language
+// extractorSaltExtLang maps a freshness extension key to the language
 // key used in extractorVersions. It need not be exhaustive: an unmapped
 // extension simply carries no extractor-version salt (content-only
 // staleness, the pre-existing behaviour). Extensions are grouped to the
@@ -95,6 +103,8 @@ var extractorSaltExtLang = map[string]string{
 	".rs":     "rust",
 	".c":      "c",
 	".h":      "c",
+	".C":      "cpp",
+	".H":      "cpp",
 	".cc":     "cpp",
 	".cpp":    "cpp",
 	".cxx":    "cpp",
@@ -124,6 +134,8 @@ var extractorSaltExtLang = map[string]string{
 	".bash":   "bash",
 	".jl":     "julia",
 	".sql":    "sql",
+	".md":     "markdown",
+	".mdx":    "markdown",
 	// Config formats, so a redaction-policy bump re-extracts only them.
 	".yaml":       "yaml",
 	".yml":        "yaml",
@@ -144,7 +156,17 @@ var extractorSaltExtLang = map[string]string{
 // extractor-version tracking. Used to tell whether a touched file belongs to a
 // language whose extractor is stale.
 func ExtractorLangForFile(rel string) string {
-	return extractorSaltExtLang[strings.ToLower(filepath.Ext(rel))]
+	return extractorSaltExtLang[extractorVersionExtension(rel)]
+}
+
+func extractorVersionExtension(rel string) string {
+	ext := filepath.Ext(rel)
+	switch ext {
+	case ".C", ".H":
+		return ext
+	default:
+		return strings.ToLower(ext)
+	}
 }
 
 // A .h file can select C++ or Objective-C from its contents. Path-only
@@ -156,7 +178,8 @@ var additionalExtractorLangs = map[string][]string{
 // StaleExtractorLangsForFile narrows the repository's stale extractors to
 // those that could have produced the payload stored for rel.
 func (idx *Indexer) StaleExtractorLangsForFile(rel, versions string) []string {
-	primary := ExtractorLangForFile(rel)
+	ext := extractorVersionExtension(rel)
+	primary := extractorSaltExtLang[ext]
 	if primary == "" {
 		return nil
 	}
@@ -164,7 +187,7 @@ func (idx *Indexer) StaleExtractorLangsForFile(rel, versions string) []string {
 	if len(stale) == 0 {
 		return nil
 	}
-	others := additionalExtractorLangs[strings.ToLower(filepath.Ext(rel))]
+	others := additionalExtractorLangs[ext]
 	canExtract := func(lang string) bool { return lang == primary || slices.Contains(others, lang) }
 	stale = slices.DeleteFunc(stale, func(lang string) bool { return !canExtract(lang) })
 	if len(stale) == 0 || len(others) == 0 {
@@ -193,10 +216,11 @@ func extractorVersionForLang(lang string) int {
 
 // merkleSaltFor returns the Merkle leaf salt for a repo-relative path. Every
 // mapped source language carries the global post-extraction policy epoch; a
-// bumped language additionally carries its extractor version. An unmapped
-// extension remains content-only and therefore has no salt.
+// bumped language additionally carries its extractor version, and a file
+// several extractors may own carries each bumped one's. An unmapped extension
+// remains content-only and therefore has no salt.
 func merkleSaltFor(rel string) string {
-	ext := strings.ToLower(filepath.Ext(rel))
+	ext := extractorVersionExtension(rel)
 	lang := extractorSaltExtLang[ext]
 	if lang == "" {
 		return ""
@@ -324,12 +348,12 @@ func (idx *Indexer) extractorVersionStaleLangSet() map[string]struct{} {
 	return set
 }
 
-// extractorLangStale reports whether rel belongs to a language in set.
+// extractorLangStale reports whether rel may belong to a language in set.
 func extractorLangStale(set map[string]struct{}, rel string) bool {
 	if len(set) == 0 {
 		return false
 	}
-	ext := strings.ToLower(filepath.Ext(rel))
+	ext := extractorVersionExtension(rel)
 	if _, ok := set[extractorSaltExtLang[ext]]; ok {
 		return true
 	}

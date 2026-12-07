@@ -115,7 +115,7 @@ func (mi *MultiIndexer) loadNpmPackageSnapshotFor(roots, workspaces map[string]s
 	watch := func(file string) { files[file] = npmPackageStamp(file) }
 	packages := map[string][]entry{}
 	repoPackages := map[string]map[string]struct{}{}
-	h := sha256.New()
+	h := newFingerprintHasher()
 	for _, prefix := range slices.Sorted(maps.Keys(roots)) {
 		root := roots[prefix]
 		watch(filepath.Join(root, "package.json"))

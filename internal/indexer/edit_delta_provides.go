@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"sort"
-	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -30,44 +29,122 @@ type providesRow struct {
 	file string // the source node's file
 }
 
-type editDeltaProvidesEntry struct {
-	key  string
-	rows []providesRow
-}
-
-var editDeltaProvidesCache struct {
-	sync.Mutex
-	entries []editDeltaProvidesEntry // most recent last
-}
-
 func cachedEditDeltaProvides(key string) ([]providesRow, bool) {
-	editDeltaProvidesCache.Lock()
-	defer editDeltaProvidesCache.Unlock()
-	for i := len(editDeltaProvidesCache.entries) - 1; i >= 0; i-- {
-		entry := editDeltaProvidesCache.entries[i]
-		if entry.key != key {
-			continue
-		}
-		editDeltaProvidesCache.entries = append(append(editDeltaProvidesCache.entries[:i:i], editDeltaProvidesCache.entries[i+1:]...), entry)
-		return entry.rows, true
+	if editDeltaBudget.Limit() <= 0 {
+		return nil, false
+	}
+	editDeltaStackReg.mu.Lock()
+	defer editDeltaStackReg.mu.Unlock()
+	if entry := editDeltaStackReg.byKey[key]; entry != nil && entry.hasProvides {
+		touchStackLRULocked(key)
+		return entry.provides, true
 	}
 	return nil, false
 }
 
 func storeEditDeltaProvides(key string, rows []providesRow) {
-	editDeltaProvidesCache.Lock()
-	defer editDeltaProvidesCache.Unlock()
-	editDeltaProvidesCache.entries = append(editDeltaProvidesCache.entries, editDeltaProvidesEntry{key: key, rows: rows})
-	if over := len(editDeltaProvidesCache.entries) - editDeltaContractCacheEntries; over > 0 {
-		editDeltaProvidesCache.entries = append([]editDeltaProvidesEntry(nil), editDeltaProvidesCache.entries[over:]...)
-	}
+	storeEditDeltaProvidesWithEvict(key, rows, true)
 }
 
-// resetEditDeltaProvides empties the cache (tests).
-func resetEditDeltaProvides() {
-	editDeltaProvidesCache.Lock()
-	editDeltaProvidesCache.entries = nil
-	editDeltaProvidesCache.Unlock()
+func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict bool) {
+	newBytes := estimateProvidesRowsBytes(key, rows)
+	limit := editDeltaBudget.Limit()
+	if limit <= 0 {
+		return
+	}
+	if newBytes > limit {
+		if !allowEvict {
+			return
+		}
+		editDeltaStackReg.mu.Lock()
+		var oldBytes int64
+		if entry := editDeltaStackReg.byKey[key]; entry != nil && entry.hasProvides {
+			oldBytes = entry.providesBytes
+			entry.provides = nil
+			entry.hasProvides = false
+			entry.providesBytes = 0
+			if entry.isEmpty() {
+				delete(editDeltaStackReg.byKey, key)
+				removeStackKeyFromLRULocked(key)
+			}
+		}
+		editDeltaStackReg.mu.Unlock()
+		if oldBytes > 0 {
+			editDeltaBudget.Release(oldBytes)
+		}
+		return
+	}
+	if !editDeltaBudget.HasHeadroom(newBytes) {
+		editDeltaStackReg.mu.Lock()
+		if editDeltaBudget.Limit() <= 0 {
+			editDeltaStackReg.mu.Unlock()
+			return
+		}
+		need := newBytes
+		if entry := editDeltaStackReg.byKey[key]; entry != nil && entry.hasProvides {
+			oldBytes := entry.providesBytes
+			if newBytes <= oldBytes {
+				entry.provides = rows
+				entry.providesBytes = newBytes
+				touchStackLRULocked(key)
+				editDeltaStackReg.mu.Unlock()
+				if diff := oldBytes - newBytes; diff > 0 {
+					editDeltaBudget.Release(diff)
+				}
+				return
+			}
+			need = newBytes - oldBytes
+		}
+		editDeltaStackReg.mu.Unlock()
+		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) && !editDeltaKeyInvalidated(key) {
+			evictEditDeltaForHeadroom(key, key, need, false)
+		}
+	}
+
+	var detached []*graph.BaseProjectionCache
+	editDeltaStackReg.mu.Lock()
+	if editDeltaBudget.Limit() > 0 && !editDeltaKeyInvalidated(key) {
+		entry := editDeltaStackReg.byKey[key]
+		if entry != nil && entry.hasProvides {
+			oldBytes := entry.providesBytes
+			if newBytes <= oldBytes {
+				entry.provides = rows
+				entry.providesBytes = newBytes
+				touchStackLRULocked(key)
+				if diff := oldBytes - newBytes; diff > 0 {
+					editDeltaBudget.Release(diff)
+				}
+			} else if editDeltaBudget.TryReserve(newBytes - oldBytes) {
+				entry.provides = rows
+				entry.providesBytes = newBytes
+				touchStackLRULocked(key)
+			} else if allowEvict {
+				entry.provides = nil
+				entry.hasProvides = false
+				entry.providesBytes = 0
+				editDeltaBudget.Release(oldBytes)
+				if entry.isEmpty() {
+					delete(editDeltaStackReg.byKey, key)
+					removeStackKeyFromLRULocked(key)
+				}
+			}
+		} else if allowEvict || entry != nil {
+			if editDeltaBudget.TryReserve(newBytes) {
+				if entry == nil {
+					entry, detached = getOrCreateStackEntryLocked(key)
+				} else {
+					touchStackLRULocked(key)
+				}
+				entry.provides = rows
+				entry.hasProvides = true
+				entry.providesBytes = newBytes
+			}
+		}
+	}
+	editDeltaStackReg.mu.Unlock()
+	for _, b := range detached {
+		b.Detach()
+	}
 }
 
 // editDeltaProvides is one delta's provides source.
@@ -190,25 +267,28 @@ func (o *editDeltaProvides) rows() map[string][]*graph.Edge {
 	_, hit := cachedEditDeltaProvides(o.key)
 	// A pre-warm reading the same rows is waited for, not repeated.
 	dw, _ := o.view.(*graph.DeltaWriter)
-	singleFlight("provides\x00"+o.key, func() bool { _, ok := cachedEditDeltaProvides(o.key); return ok }, func() {
-		// The stack's own answer, kept for the next delta: read below every
-		// layer the rows are not kept for when the delta can split its view,
-		// otherwise the view's rows with the change set's rows as the stack
-		// holds them.
-		if rows, ok := providesRowsBelowChain(dw); ok {
-			storeEditDeltaProvides(o.key, rows)
-			return
-		}
-		var rows []providesRow
-		for _, row := range scanProvidesRows(o.view) {
-			if _, mine := changed[row.file]; !mine {
-				rows = append(rows, row)
+	stackRows := singleFlightValue("provides\x00"+o.key,
+		func() ([]providesRow, bool) { return cachedEditDeltaProvides(o.key) },
+		func() []providesRow {
+			// The stack's own answer, kept for the next delta: read below every
+			// layer the rows are not kept for when the delta can split its view,
+			// otherwise the view's rows with the change set's rows as the stack
+			// holds them.
+			if rows, ok := providesRowsBelowChain(dw); ok {
+				storeEditDeltaProvides(o.key, rows)
+				return rows
 			}
-		}
-		rows = append(rows, providesRowsOf(o.stack, o.changed)...)
-		storeEditDeltaProvides(o.key, rows)
-	})
-	stackRows, _ := cachedEditDeltaProvides(o.key)
+			var rows []providesRow
+			for _, row := range scanProvidesRows(o.view) {
+				if _, mine := changed[row.file]; !mine {
+					rows = append(rows, row)
+				}
+			}
+			rows = append(rows, providesRowsOf(o.stack, o.changed)...)
+			storeEditDeltaProvides(o.key, rows)
+			return rows
+		},
+	)
 	o.cached = hit
 	out := make(map[string][]*graph.Edge)
 	for _, row := range stackRows {

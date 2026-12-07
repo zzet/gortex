@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -320,7 +319,7 @@ func newResolutionTree(root string, dir *os.Root, proof *buildContentProof) *res
 // load runs both loaders over t.paths and digests every read they made.
 func (t *resolutionTree) load() *resolutionInputs {
 	current := &resolutionInputs{aliases: tsalias.LoadTree(t), nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
-	h := sha256.New()
+	h := newFingerprintHasher()
 	for _, rel := range slices.Sorted(maps.Keys(current.reads)) {
 		writeFingerprintString(h, rel)
 		writeFingerprintString(h, current.reads[rel])

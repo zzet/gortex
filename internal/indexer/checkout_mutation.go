@@ -185,7 +185,10 @@ func (l *CheckoutLifecycle) beginCheckoutMutation(ctx context.Context, checkoutI
 		if err := c.refuseStaleAdmission(gitstate.WithUrgentSample(waitCtx), expectedRouteEpoch); err != nil {
 			return nil, err
 		}
-		if err := acquireCycleLock(waitCtx, c); err != nil {
+		finishWait := BeginPublicationWait(ctx, checkoutID, "checkout_cycle_lock")
+		err := acquireCycleLock(waitCtx, c)
+		finishWait()
+		if err != nil {
 			return nil, checkoutMutationAdmissionError(waitCtx, "checkout cycle lock", err)
 		}
 	}
@@ -456,7 +459,9 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	m.coordinator.cancelDirtyChainCompaction(compactionYieldCheckoutMutation)
 	laneQueued := time.Now()
 	laneBefore := m.coordinator.gate.Stats()
+	finishWait := BeginPublicationWait(ctx, m.checkout.CheckoutID, "shared_build_lane")
 	releaseLane, err := m.coordinator.gate.Acquire(ctx, ViewBuildInteractive)
+	finishWait()
 	if err != nil {
 		return CheckoutCycle{}, checkoutMutationAdmissionError(ctx, "shared view-build gate", err)
 	}
@@ -797,6 +802,9 @@ func (c *CheckoutCoordinator) admitSourceMutation() bool {
 		c.sourceMutationsDrained = make(chan struct{})
 	}
 	c.sourceMutations++
+	if c.queuedMutationYield != nil {
+		c.queuedMutationYield()
+	}
 	return true
 }
 

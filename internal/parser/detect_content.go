@@ -123,7 +123,12 @@ var ambiguousExtensions = map[string]bool{
 // never a content-backed answer — so a caller that later reads the file
 // must re-detect with the content before choosing an extractor.
 func ExtensionNeedsContentProbe(filePath string) bool {
-	return ambiguousExtensions[strings.ToLower(filepath.Ext(filePath))]
+	return extensionNeedsContentProbe(filepath.Ext(filePath))
+}
+
+func extensionNeedsContentProbe(ext string) bool {
+	// Uppercase .H explicitly selects C++; only lowercase .h is contested.
+	return ext != ".H" && ambiguousExtensions[strings.ToLower(ext)]
 }
 
 // sniffAmbiguous refines the language of a file whose extension maps
@@ -133,7 +138,7 @@ func ExtensionNeedsContentProbe(filePath string) bool {
 // extension is not ambiguous or the probe is inconclusive — the
 // caller then keeps the extension's default mapping.
 func sniffAmbiguous(filePath, ext string, content []byte) (string, bool) {
-	if len(content) == 0 || !ambiguousExtensions[strings.ToLower(ext)] {
+	if len(content) == 0 || !extensionNeedsContentProbe(ext) {
 		return "", false
 	}
 	probe := content

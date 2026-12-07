@@ -172,6 +172,9 @@ func (e *DartExtractor) extractTypes(
 		if node.Type() == "class_definition" {
 			e.emitDartMixinEdges(node, src, id, filePath, result)
 		}
+		// Every owner, an `abstract interface class` (KindInterface) included:
+		// its `implements` clause is declared the same way.
+		emitDartInterfaceEdges(node, src, id, filePath, result)
 		if node.Type() == "enum_declaration" {
 			e.emitDartEnumConstants(node, src, id, name, filePath, result, seen)
 		}
@@ -280,6 +283,38 @@ func (e *DartExtractor) emitDartMixinEdges(classNode *sitter.Node, src []byte, c
 					Meta: map[string]any{"via": "mixin"},
 				})
 			}
+		}
+	}
+}
+
+// emitDartInterfaceEdges emits an EdgeImplements edge from a class, enum or
+// mixin to each type named in its `implements` clause. Dart has no separate
+// interface declaration: any class, usually an abstract one, is implemented by
+// naming it there, and naming it is the only way to implement it. The method-set
+// guess does not run for Dart, so this declared edge is Dart's only source of
+// "implements". The grammar lists the names as interfaces → type_identifier;
+// a type's generic arguments are a sibling type_arguments node and are skipped.
+func emitDartInterfaceEdges(typeNode *sitter.Node, src []byte, typeID, filePath string, result *parser.ExtractionResult) {
+	for i, _nc := 0, int(typeNode.ChildCount()); i < _nc; i++ {
+		clause := typeNode.Child(i)
+		if clause == nil || clause.Type() != "interfaces" {
+			continue
+		}
+		for j, _nc := 0, int(clause.ChildCount()); j < _nc; j++ {
+			c := clause.Child(j)
+			if c == nil || c.Type() != "type_identifier" {
+				continue
+			}
+			if next := c.NextSibling(); next != nil && next.Type() == "." {
+				// `implements p.Foo`: p is an import prefix, not a type.
+				continue
+			}
+			result.Edges = append(result.Edges, &graph.Edge{
+				From: typeID, To: "unresolved::" + c.Content(src),
+				Kind: graph.EdgeImplements, FilePath: filePath, Line: int(c.StartPoint().Row) + 1,
+				Origin: graph.OriginASTResolved,
+				Meta:   map[string]any{"ref_context": graph.RefContextInherit},
+			})
 		}
 	}
 }
