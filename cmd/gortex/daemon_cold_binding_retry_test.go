@@ -76,7 +76,7 @@ func TestDaemonColdTransientBindingRefusalPublishesRepairedGraph(t *testing.T) {
 	defer cancel()
 	mw, _ := warmupDaemonStateContext(ctx, state, logger, func() {}, func(context.Context, *indexer.MultiWatcher) error { return nil })
 	if mw != nil {
-		defer mw.Stop()
+		defer func() { require.NoError(t, mw.Stop()) }()
 	}
 	require.NoError(t, ctx.Err())
 	store.mu.Lock()
