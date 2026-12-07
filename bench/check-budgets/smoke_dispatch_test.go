@@ -78,6 +78,9 @@ func TestManualSmokeRequiresExactTrustedRolePins(t *testing.T) {
 }
 
 func TestManualSmokeWorkflowSelectsExistingBoundedLane(t *testing.T) {
+	const measureStep = "Run five standalone steps and same-job microbenchmark comparison"
+	const traceEnv = "GORTEX_MICROBENCH_QUERY_SETUP_TRACE"
+	const manualTrace = "${{ (github.event_name == 'workflow_dispatch' && inputs.trace_query_setup) && '1' || '' }}"
 	data, err := os.ReadFile("../../.github/workflows/perf-gate.yml")
 	if err != nil {
 		t.Fatal(err)
@@ -98,8 +101,10 @@ func TestManualSmokeWorkflowSelectsExistingBoundedLane(t *testing.T) {
 				Name string            `yaml:"name"`
 				Run  string            `yaml:"run"`
 				With map[string]string `yaml:"with"`
+				Env  map[string]string `yaml:"env"`
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
+		Env map[string]string `yaml:"env"`
 	}
 	if err = yaml.Unmarshal(data, &workflow); err != nil {
 		t.Fatal(err)
@@ -110,7 +115,7 @@ func TestManualSmokeWorkflowSelectsExistingBoundedLane(t *testing.T) {
 			t.Errorf("manual smoke lacks explicit resolved role pin %s", key)
 		}
 	}
-	for _, key := range []string{"run_smoke", "retain_read_source_failures"} {
+	for _, key := range []string{"run_smoke", "retain_read_source_failures", "trace_query_setup"} {
 		if inputs[key].Type != "boolean" || inputs[key].Default != "false" {
 			t.Errorf("manual smoke %s must default off", key)
 		}
@@ -129,18 +134,41 @@ func TestManualSmokeWorkflowSelectsExistingBoundedLane(t *testing.T) {
 			t.Errorf("missing dispatch input binding %s", key)
 		}
 	}
+	if _, present := workflow.Env[traceEnv]; present {
+		t.Error("query setup trace must not be set for the whole workflow")
+	}
+	for jobName, job := range workflow.Jobs {
+		if _, present := job.Env[traceEnv]; present {
+			t.Errorf("query setup trace must not be set for the whole %s job", jobName)
+		}
+		for _, step := range job.Steps {
+			value, present := step.Env[traceEnv]
+			if jobName == "smoke" && step.Name == measureStep {
+				if value != manualTrace {
+					t.Errorf("measured query setup trace must require the manual input, got %q", value)
+				}
+			} else if present {
+				t.Errorf("query setup trace is outside the measurement step: %s/%s", jobName, step.Name)
+			}
+		}
+	}
 	var build, retrieve, measure, upload string
+	measurementSteps := 0
 	for _, step := range job.Steps {
 		switch step.Name {
 		case "Build clean candidate and owned measurement commands":
 			build = step.Run
 		case "Retrieve the exact main pinned at PR planning time":
 			retrieve = step.Run
-		case "Run five standalone steps and same-job microbenchmark comparison":
+		case measureStep:
+			measurementSteps++
 			measure = step.Run
 		case "Preserve attempted smoke reports and failures":
 			upload = step.With["path"]
 		}
+	}
+	if measurementSteps != 1 {
+		t.Errorf("expected exactly one smoke measurement step, got %d", measurementSteps)
 	}
 	for _, required := range []string{"git rev-parse HEAD", "GITHUB_SHA", "PERF_SMOKE_CANDIDATE_REVISION", "perf-role-builds.json", "sha256sum"} {
 		if !strings.Contains(build, required) {

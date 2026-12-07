@@ -40,6 +40,17 @@ type DeferredRetirementLoop struct {
 	// Wake, when set, returns a channel closed when work arrives; it ends the
 	// idle pause early.
 	Wake func() <-chan struct{}
+	// HasPendingDrain, when set, reports drain work owed from elsewhere (such
+	// as a multi-GiB boot freelist that hit the per-pass slice cap), so
+	// OnDrain runs at the next idle point even if no sweep committed work.
+	HasPendingDrain func() bool
+	// OnDrain, when set, runs once a retirement burst has drained (no error,
+	// nothing pending) after at least one generation was retired, a sweep
+	// committed slice progress, or HasPendingDrain reported owed work: the
+	// moment the rows retirement deleted can be returned to the filesystem.
+	// Returning true asks for another call at the next idle point (bounded
+	// space reclamation continuing across idle pauses).
+	OnDrain func(context.Context) (moreWork bool)
 }
 
 // deferredRetirementCommitted counts committed retirement work in this
@@ -71,6 +82,8 @@ func (cfg DeferredRetirementLoop) Run(ctx context.Context) {
 	errorBackoff := basePause
 	var retiredSinceLog int
 	var lastLog time.Time
+	// workSinceDrain records committed retirement work OnDrain has not seen.
+	workSinceDrain := false
 	for {
 		var wake <-chan struct{}
 		if cfg.Wake != nil {
@@ -84,6 +97,9 @@ func (cfg DeferredRetirementLoop) Run(ctx context.Context) {
 		// traffic. Its shared build permit and Store quantum guard actual work.
 		retired, pending, err := cfg.Sweep(ctx)
 		progressed := cfg.Progress != nil && cfg.Progress() != before
+		// Progress catches slices a partial sweep committed even when no
+		// generation finished retiring (one parked on a reference).
+		workSinceDrain = workSinceDrain || retired > 0 || progressed
 		retiredSinceLog += retired
 		if retiredSinceLog > 0 && (!pending || time.Since(lastLog) >= deferredRetirementProgressLog) {
 			logger.Info("daemon: deferred startup retirement progress", zap.Int("retired_generations", retiredSinceLog), zap.Bool("pending", pending),
@@ -107,6 +123,12 @@ func (cfg DeferredRetirementLoop) Run(ctx context.Context) {
 			errorBackoff = basePause
 		default:
 			errorBackoff = basePause
+			if !workSinceDrain && cfg.HasPendingDrain != nil && cfg.HasPendingDrain() {
+				workSinceDrain = true
+			}
+			if workSinceDrain && cfg.OnDrain != nil && ctx.Err() == nil {
+				workSinceDrain = cfg.OnDrain(ctx)
+			}
 			if cfg.IdlePause <= 0 {
 				// Direct test/embedding workers retain the original one-shot
 				// behavior. The daemon starter sets a bounded lifetime cadence.

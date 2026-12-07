@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -130,6 +131,56 @@ func TestCheckoutLifecycleCancelsAllBeforeBlockedAnalysisJoin(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("released analysis pass did not join")
 	}
+}
+
+// TestCheckoutLifecycleCloseJoinsRunningAnalysisPass pins that Close joins an
+// analysis pass already in flight, not only a lane still in its quiet
+// interval (which Cancel alone stops). No coordinators are involved, so
+// nothing else in Close can keep it busy while the pass runs.
+func TestCheckoutLifecycleCloseJoinsRunningAnalysisPass(t *testing.T) {
+	shortAnalysisQuiet(t)
+	n := &shutdownBlockedAnalysis{entered: make(chan struct{}), release: make(chan struct{})}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(n.release) }) }
+	l := &CheckoutLifecycle{logger: zap.NewNop(), analysis: newLifecycleAnalysisLane(), notifier: n}
+	t.Cleanup(func() { unblock(); require.NoError(t, l.Close()) })
+	l.requestAnalysis(analysisRequest{unconditional: true})
+	select {
+	case <-n.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("analysis worker did not enter its controlled pass")
+	}
+	done := make(chan error, 1)
+	go func() { done <- l.Close() }()
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned while the analysis pass was still running: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the analysis pass was released")
+	}
+	select {
+	case <-l.analysis.done:
+	default:
+		t.Fatal("analysis lane worker outlived Close")
+	}
+	// Other tests in the package run in parallel, so only this lifecycle's
+	// worker counts: the stack shows the method receiver's address.
+	worker := fmt.Sprintf("(*CheckoutLifecycle).runAnalysisLane(%p", l)
+	buf := make([]byte, 1<<20)
+	for {
+		if m := runtime.Stack(buf, true); m < len(buf) {
+			buf = buf[:m]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	require.NotContains(t, string(buf), worker, "a runAnalysisLane goroutine survived Close")
 }
 
 func TestCheckoutLifecycleCancelsLateAdmittedActorAndJoinsItsSource(t *testing.T) {

@@ -129,15 +129,29 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 	if err != nil {
 		return err
 	}
+	changed, err := purgeRepositoryRowsTx(ctx, tx, prefix, ids)
+	if err != nil {
+		return err
+	}
+	if err := owner.commit(ctx); err != nil {
+		return err
+	}
+	s.noteRepositoryPurgeCommitLocked(prefix, len(ids) > 0, changed)
+	return nil
+}
+
+// purgeRepositoryRowsTx removes nodes, incident edges and sidecars from all
+// payload generations. The caller owns the transaction and its commit.
+func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids []string) (bool, error) {
 	if err := deleteByIDColumnsTxContext(ctx, tx, "edges", []string{"from_id", "to_id"}, ids); err != nil {
-		return fmt.Errorf("store_sqlite: PurgeRepo edges: %w", err)
+		return false, fmt.Errorf("store_sqlite: PurgeRepo edges: %w", err)
 	}
 	changed := len(ids) > 0
 	for _, table := range purgeSidecarTables {
 		res, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo_prefix = ?`, prefix)
 		noteTableRows(table, res, err)
 		if err != nil {
-			return fmt.Errorf("store_sqlite: PurgeRepo %s: %w", table, err)
+			return false, fmt.Errorf("store_sqlite: PurgeRepo %s: %w", table, err)
 		}
 		if n, rowsErr := res.RowsAffected(); rowsErr == nil && n > 0 {
 			changed = true
@@ -146,24 +160,24 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 
 	res, err := countNodeWrite(tx.ExecContext(ctx, `DELETE FROM nodes WHERE repo_prefix = ?`, prefix))
 	if err != nil {
-		return fmt.Errorf("store_sqlite: PurgeRepo nodes: %w", err)
+		return false, fmt.Errorf("store_sqlite: PurgeRepo nodes: %w", err)
 	}
 	if n, rowsErr := res.RowsAffected(); rowsErr == nil && n > 0 {
 		changed = true
 	}
 
-	if err := owner.commit(ctx); err != nil {
-		return err
-	}
+	return changed, nil
+}
+
+func (s *Store) noteRepositoryPurgeCommitLocked(prefix string, graphChanged, changed bool) {
 	s.firstIndexDrainsMu.Lock()
 	delete(s.firstIndexDrains, prefix)
 	s.firstIndexDrainsMu.Unlock()
-	s.finishAnalysisMutationLocked(len(ids) > 0)
+	s.finishAnalysisMutationLocked(graphChanged)
 	if changed {
 		s.payloadInputAdminRevision.Add(1)
 		s.markMutationReceiptsIncompleteLocked()
 	}
-	return nil
 }
 
 // orphanScanTables are the tables OrphanRepoPrefixes unions DISTINCT

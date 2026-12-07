@@ -158,6 +158,14 @@ func TestJoinRelativePath_VariousShapes(t *testing.T) {
 		{"a", "../../escape.dart", ""},
 		{"a/b/c", "../../../d.dart", "d.dart"},
 		{"a/b/c", "../../../../d.dart", ""},
+		{"", "", ""},
+		{"/", "x", "//x"},
+		{"/", "../x", "/x"},
+		{"a/", "../b", "a/b"},
+		{"a//b", "../c", "a//c"},
+		{"a//b", "../../c", "a/c"},
+		{"a/b", "", "a/b"},
+		{"d01/d02/d03/d04/d05/d06/d07/d08/d09/d10/d11/d12/d13/d14/d15/d16/d17", "../d18/leaf.ts", "d01/d02/d03/d04/d05/d06/d07/d08/d09/d10/d11/d12/d13/d14/d15/d16/d18/leaf.ts"},
 	}
 	for _, c := range cases {
 		got := joinRelativePath(c.dir, c.rel)

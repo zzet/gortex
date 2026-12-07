@@ -95,9 +95,9 @@ const docChannelMaxLimit = 200
 // their fetch order (the rerank pass settles final ranking). Dedup is
 // by node ID. When the wider fetch surfaces no new docs the input is
 // returned unchanged.
-func (s *Server) mergeDocChannel(ctx context.Context, query string, nodes []*graph.Node, fetchLimit int, scope query.QueryOptions, timings *query.SearchTimings) []*graph.Node {
+func mergeDocChannel(ctx context.Context, engine *query.Engine, query string, nodes []*graph.Node, fetchLimit int, scope query.QueryOptions, timings *query.SearchTimings) ([]*graph.Node, error) {
 	if strings.TrimSpace(query) == "" {
-		return nodes
+		return nodes, nil
 	}
 	docLimit := fetchLimit * docChannelFetchMultiple
 	if docLimit > docChannelMaxLimit {
@@ -108,12 +108,15 @@ func (s *Server) mergeDocChannel(ctx context.Context, query string, nodes []*gra
 	}
 
 	start := time.Now()
-	wide := s.engineFor(ctx).SearchSymbolsScoped(query, docLimit, scope)
+	wide, err := engine.SearchSymbolsRankedContextErr(ctx, query, docLimit, scope, nil)
 	if timings != nil {
 		timings.BM25ExpansionMS += time.Since(start).Milliseconds()
 	}
+	if err != nil {
+		return nil, err
+	}
 	if len(wide) == 0 {
-		return nodes
+		return nodes, nil
 	}
 
 	seen := make(map[string]struct{}, len(nodes))
@@ -123,7 +126,8 @@ func (s *Server) mergeDocChannel(ctx context.Context, query string, nodes []*gra
 		}
 	}
 	merged := nodes
-	for _, n := range wide {
+	for _, candidate := range wide {
+		n := candidate.Node
 		if n == nil || n.Kind != graph.KindDoc {
 			continue
 		}
@@ -133,7 +137,7 @@ func (s *Server) mergeDocChannel(ctx context.Context, query string, nodes []*gra
 		seen[n.ID] = struct{}{}
 		merged = append(merged, n)
 	}
-	return merged
+	return merged, nil
 }
 
 // mergeContentChannel is the retrieval channel for content sections. Since

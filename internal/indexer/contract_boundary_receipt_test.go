@@ -264,3 +264,238 @@ func TestContractBoundaryReceiptSpringParameterCandidates(t *testing.T) {
 	unrelated := collect("fixture/Unrelated.java", "class Unrelated { public void ordinary(String value) {} }")
 	require.False(t, contractBoundaryAffectedByProducedKeys(bean, diffContractBoundaryReceipts(nil, &unrelated).ChangedProducedKeys))
 }
+
+func TestContractBoundaryReceiptIgnoresSpanlessEventByName(t *testing.T) {
+	t.Run("javascript_express_close_listener", func(t *testing.T) {
+		const path = "fixture/routes.js"
+		src := []byte(`import { Router } from "express";
+export function makeRouter() {
+  const router = Router();
+  router.get("/demo", async (_req, res) => {
+    res.once("close", () => {});
+    res.end("ok");
+  });
+  return router;
+}
+`)
+		idx := newTestIndexer(graph.New())
+		idx.graph = nil
+		idx.SetRepoPrefix("fixture")
+		t.Cleanup(idx.Close)
+		parsed, err := languages.NewJavaScriptExtractor().Extract("routes.js", src)
+		require.NoError(t, err)
+		if parsed.Tree != nil {
+			defer parsed.Tree.Release()
+		}
+		require.Condition(t, func() bool {
+			for _, node := range parsed.Nodes {
+				if node != nil && node.Kind == graph.KindEvent && node.Name == "close" && node.StartLine == 0 && node.EndLine == 0 {
+					return true
+				}
+			}
+			return false
+		}, "fixture must produce the spanless close topic")
+		receipt, err := idx.collectContractBoundaryReceipt(t.Context(), path, "javascript", src, parsed)
+		require.NoError(t, err)
+		require.Len(t, receipt.Groups, 1)
+		require.Equal(t, "http::GET::/demo", receipt.Groups[0].ContractID)
+		require.NotEmpty(t, receipt.HandlerInputs[path+"::express-handler@4"])
+		require.NotContains(t, receipt.HandlerInputs, "fixture/event::emitter::res::close")
+	})
+
+	t.Run("typescript_express_error_listener", func(t *testing.T) {
+		const path = "fixture/routes.ts"
+		src := []byte(`import { Router, Request, Response } from "express";
+export function makeRouter() {
+  const router = Router();
+  router.post("/bundle", async (_req: Request, res: Response) => {
+    bundle.on("error", () => {});
+    res.end("ok");
+  });
+  return router;
+}
+`)
+		idx := newTestIndexer(graph.New())
+		idx.graph = nil
+		idx.SetRepoPrefix("fixture")
+		t.Cleanup(idx.Close)
+		parsed, err := languages.NewTypeScriptExtractor().Extract("routes.ts", src)
+		require.NoError(t, err)
+		if parsed.Tree != nil {
+			defer parsed.Tree.Release()
+		}
+		require.Condition(t, func() bool {
+			for _, node := range parsed.Nodes {
+				if node != nil && node.Kind == graph.KindEvent && node.Name == "error" && node.StartLine == 0 && node.EndLine == 0 {
+					return true
+				}
+			}
+			return false
+		}, "fixture must produce the spanless error topic")
+		receipt, err := idx.collectContractBoundaryReceipt(t.Context(), path, "typescript", src, parsed)
+		require.NoError(t, err)
+		require.Contains(t, receipt.Groups, graph.ContractWorkGroup{
+			WorkspaceID: "fixture",
+			ProjectID:   "fixture",
+			ContractID:  "http::POST::/bundle",
+		})
+		require.NotEmpty(t, receipt.HandlerInputs[path+"::express-handler@4"])
+		require.NotContains(t, receipt.HandlerInputs, "fixture/event::emitter::bundle::error")
+	})
+
+	t.Run("javascript_named_handler_with_emitter_listener", func(t *testing.T) {
+		const path = "fixture/routes.js"
+		src := []byte(`import { Router } from "express";
+function close(_req, res) {
+  res.once("close", () => {});
+  res.json([]);
+}
+export function makeRouter() {
+  const router = Router();
+  router.get("/items", close);
+  return router;
+}
+`)
+		idx := newTestIndexer(graph.New())
+		idx.graph = nil
+		idx.SetRepoPrefix("fixture")
+		t.Cleanup(idx.Close)
+		parsed, err := languages.NewJavaScriptExtractor().Extract("routes.js", src)
+		require.NoError(t, err)
+		if parsed.Tree != nil {
+			defer parsed.Tree.Release()
+		}
+		require.Condition(t, func() bool {
+			for _, node := range parsed.Nodes {
+				if node != nil && node.Kind == graph.KindEvent && node.Name == "close" && node.StartLine == 0 && node.EndLine == 0 {
+					return true
+				}
+			}
+			return false
+		}, "fixture must produce the spanless close topic")
+		receipt, err := idx.collectContractBoundaryReceipt(t.Context(), path, "javascript", src, parsed)
+		require.NoError(t, err)
+		require.NotEmpty(t, receipt.HandlerInputs[path+"::close"])
+		require.NotContains(t, receipt.HandlerInputs, "fixture/event::emitter::res::close")
+	})
+}
+
+func TestContractBoundaryReceiptHandlerSelectionPreservesSpanAndExplicitIDChecks(t *testing.T) {
+	t.Run("spanless_callable_by_name_still_fails", func(t *testing.T) {
+		const path = "fixture/routes.js"
+		src := []byte(`import { Router } from "express";
+function withAuth(_req, _res, next) {
+  next();
+}
+function handleDemo(_req, res) {
+  res.end("ok");
+}
+export function makeRouter() {
+  const router = Router();
+  router.get("/demo", withAuth, handleDemo);
+  return router;
+}
+`)
+		idx := newTestIndexer(graph.New())
+		idx.graph = nil
+		idx.SetRepoPrefix("fixture")
+		t.Cleanup(idx.Close)
+		parsed, err := languages.NewJavaScriptExtractor().Extract("routes.js", src)
+		require.NoError(t, err)
+		if parsed.Tree != nil {
+			defer parsed.Tree.Release()
+		}
+		mutated := false
+		for _, node := range parsed.Nodes {
+			if node != nil && node.Kind == graph.KindFunction && node.Name == "handleDemo" {
+				node.StartLine = 0
+				node.EndLine = 0
+				mutated = true
+			}
+		}
+		require.True(t, mutated)
+		_, err = idx.collectContractBoundaryReceipt(t.Context(), path, "javascript", src, parsed)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "missing accepted handler span fixture/routes.js::handleDemo")
+	})
+
+	t.Run("trail_alias_does_not_cross_match_non_callable_id", func(t *testing.T) {
+		const path = "routes.js"
+		src := []byte(`import { Router } from "express";
+export function makeRouter() {
+  const router = Router();
+  router.get("/demo", async (_req, res) => {
+    res.once("close", () => {});
+    res.end("ok");
+  });
+  return router;
+}
+`)
+		idx := newTestIndexer(graph.New())
+		idx.graph = nil
+		idx.SetRepoPrefix("")
+		t.Cleanup(idx.Close)
+		parsed, err := languages.NewJavaScriptExtractor().Extract("routes.js", src)
+		require.NoError(t, err)
+		if parsed.Tree != nil {
+			defer parsed.Tree.Release()
+		}
+		parsed.Nodes = append(parsed.Nodes, &graph.Node{
+			ID:       "close",
+			Kind:     graph.KindEvent,
+			Name:     "other",
+			FilePath: path,
+			Language: "javascript",
+		})
+		receipt, err := idx.collectContractBoundaryReceipt(t.Context(), path, "javascript", src, parsed)
+		require.NoError(t, err)
+		require.NotEmpty(t, receipt.HandlerInputs[path+"::express-handler@4"])
+		require.NotContains(t, receipt.HandlerInputs, "close")
+	})
+
+	t.Run("explicit_non_go_non_callable_by_id_preserved", func(t *testing.T) {
+		const path = "fixture/infra/lambda.tf"
+		const resourceID = "fixture/hcl::infra::aws_lambda_function.processor"
+		src := []byte(`resource "aws_lambda_function" "processor" {
+  function_name = "processor"
+  environment {
+    variables = {
+      MAX_BATCH_SIZE = "100"
+    }
+  }
+}
+`)
+		idx := newTestIndexer(graph.New())
+		idx.graph = nil
+		idx.SetRepoPrefix("fixture")
+		t.Cleanup(idx.Close)
+		parsed, err := languages.NewHCLExtractor().Extract("infra/lambda.tf", src)
+		require.NoError(t, err)
+		if parsed.Tree != nil {
+			defer parsed.Tree.Release()
+		}
+		var resourceNode *graph.Node
+		for _, node := range parsed.Nodes {
+			if node != nil && node.Kind == graph.KindType && node.Meta["tf_address"] == "aws_lambda_function.processor" {
+				resourceNode = node
+				break
+			}
+		}
+		require.NotNil(t, resourceNode, "fixture must emit the non-callable KindType resource node")
+
+		receipt, err := idx.collectContractBoundaryReceipt(t.Context(), path, "hcl", src, parsed)
+		require.NoError(t, err)
+		require.Contains(t, receipt.Groups, graph.ContractWorkGroup{
+			WorkspaceID: "fixture",
+			ProjectID:   "fixture",
+			ContractID:  "env::MAX_BATCH_SIZE",
+		})
+		require.NotEmpty(t, receipt.HandlerInputs[resourceID])
+
+		resourceNode.StartLine = 0
+		resourceNode.EndLine = 0
+		_, err = idx.collectContractBoundaryReceipt(t.Context(), path, "hcl", src, parsed)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "missing accepted handler span "+resourceID)
+	})
+}

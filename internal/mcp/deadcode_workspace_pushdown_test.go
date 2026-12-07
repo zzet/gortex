@@ -52,3 +52,48 @@ func (r *workspaceDeadCodeSpy) DeadCodeCandidatesInScopeFiltered(k []graph.NodeK
 	}
 	return nodes, err
 }
+
+type deadCodeReadBindingProbe struct {
+	*store_sqlite.Store
+	background *[]bool
+}
+
+func (r *deadCodeReadBindingProbe) BindReadContext(ctx context.Context) graph.Reader {
+	*r.background = append(*r.background, graph.BackgroundReadPoolRequested(ctx))
+	return r.WithReadContext(ctx)
+}
+
+func TestAnalyzeDeadCodeBindsSelectedReaderToBackgroundPool(t *testing.T) {
+	s, store := outlineFixture(t)
+	require.NoError(t, store.AddBatchChecked([]*graph.Node{
+		{ID: "base-only", Name: "privateBase", Kind: graph.KindFunction, RepoPrefix: "a", WorkspaceID: "ws", FilePath: "a/base.go", Language: "go"},
+	}, nil))
+	selected := store.AtGeneration(4)
+	require.NoError(t, selected.AddBatchChecked([]*graph.Node{
+		{ID: "selected-only", Name: "privateSelected", Kind: graph.KindFunction, RepoPrefix: "a", WorkspaceID: "ws", FilePath: "a/selected.go", Language: "go"},
+		{ID: "foreign-only", Name: "privateForeign", Kind: graph.KindFunction, RepoPrefix: "c", WorkspaceID: "foreign", FilePath: "c/foreign.go", Language: "go"},
+	}, nil))
+	var background []bool
+	probe := &deadCodeReadBindingProbe{Store: selected, background: &background}
+	ctx := outlineBoundContext(s, "dead-code-pool", "ws", nil)
+	ctx = withRequestView(ctx, &requestView{reader: newContractCoreEdges(probe, ctx, nil)})
+
+	t.Run("live analyzer", func(t *testing.T) {
+		result, err := s.handleAnalyze(ctx, makeReq("analyze", map[string]any{"kind": "dead_code", "format": "json"}))
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+		output := toolResultText(result)
+		require.Contains(t, output, "selected-only")
+		require.NotContains(t, output, "base-only")
+		require.NotContains(t, output, "foreign-only")
+		require.Equal(t, []bool{true}, background, "the live dead-code walk must bind its selected reader to the background pool")
+	})
+
+	t.Run("ordinary caller", func(t *testing.T) {
+		background = nil
+		nodes := s.scopedNodesByKinds(ctx, []graph.NodeKind{graph.KindFunction})
+		require.Len(t, nodes, 1)
+		require.Equal(t, "selected-only", nodes[0].ID)
+		require.Equal(t, []bool{false}, background)
+	})
+}

@@ -210,6 +210,10 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 		}
 	}
 
+	if refused := d.bulkQueryRefusal(ctx, sess, frame); refused != nil {
+		return refused, nil
+	}
+
 	// Promote-on-demand: a tools/call naming a deferred tool (one held out of
 	// the eager tools/list under the defer-mode surface) would otherwise return
 	// "tool not found" — the underlying MCP server only knows live tools until
@@ -475,6 +479,11 @@ func checkoutAdmissionError(cwd string, inbound []byte, err error) []byte {
 			data["path"] = pending.Root
 		}
 	}
+	var unsafeCWD *gortexmcp.UnsafeCWDAdmissionError
+	if errors.As(err, &unsafeCWD) {
+		data["reason"] = unsafeCWD.Reason
+		data["remedy"] = "start the session in a repository or a workspace folder"
+	}
 	out, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      req.ID,
@@ -576,6 +585,12 @@ func (d *mcpDispatcher) cwdReachableChecked(ctx context.Context, cwd string) (bo
 					reachable, err := probe(ctx, cwd)
 					if err != nil || reachable {
 						return err == nil && reachable, err
+					}
+				}
+				if reason := indexer.UnsafeIndexRootReason(cwd); reason != "" {
+					return false, &gortexmcp.UnsafeCWDAdmissionError{
+						Path:   cwd,
+						Reason: reason,
 					}
 				}
 				if instructions, known := gortexmcp.PendingAutomaticCheckoutInstructions(cwd, d.familyRoots()...); known {

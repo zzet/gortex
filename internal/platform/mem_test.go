@@ -15,10 +15,10 @@ func TestHostPhysicalMemoryBytes(t *testing.T) {
 		t.Fatalf("implausible host RAM: %d bytes", got)
 	}
 
-	// linux and darwin carry real readers, so a live host must report a
-	// non-zero figure; other platforms deliberately return 0 (unknown).
+	// linux, darwin, and windows carry real readers, so a live host must
+	// report a non-zero figure; other platforms deliberately return 0 (unknown).
 	switch runtime.GOOS {
-	case "linux", "darwin":
+	case "linux", "darwin", "windows":
 		if got == 0 {
 			t.Fatalf("expected non-zero host RAM on %s", runtime.GOOS)
 		}

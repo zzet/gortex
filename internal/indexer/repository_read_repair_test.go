@@ -211,7 +211,9 @@ func TestRepositoryReadRepairCompletionIsOutsideCoordinatorLocks(t *testing.T) {
 					observation.causes[0].session = "caller mutation"
 				},
 			})
-			coordinator.work.Wait()
+			if err := coordinator.wait(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			if (err != nil) != failed || snapshot.executionSucceeded == failed || snapshot.started.IsZero() || snapshot.finished.Before(snapshot.started) {
 				t.Fatalf("execution window mismatch: failed=%v err=%v observation=%+v", failed, err, snapshot)
 			}
@@ -254,7 +256,9 @@ func TestRepositoryReadRepairContentRequiresSuccessfulAuthorityAndResult(t *test
 			_, _ = coordinator.reconcileObserved(t.Context(), []string{"file.go"}, &repositoryReadRepairRequest{
 				complete: func(observation ReadRepairObservation) { snapshot = observation },
 			})
-			coordinator.work.Wait()
+			if err := coordinator.wait(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			if snapshot.executionSucceeded || snapshot.acceptedBlobSHA != "" {
 				t.Fatalf("unsuccessful publisher retained content authority: %+v", snapshot)
 			}

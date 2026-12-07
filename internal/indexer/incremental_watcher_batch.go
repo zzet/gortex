@@ -47,7 +47,7 @@ func (idx *Indexer) incrementalReindexPathsWithReceiptMode(
 	paths []string,
 	mode incrementalPathMode,
 ) (result *IndexResult, receipt *graph.MutationReceipt, batch *reparsePendingEnrichmentBatch, err error) {
-	batch = &reparsePendingEnrichmentBatch{deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead}
+	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead}
 	receiptStore, _ := idx.graph.(graph.MutationReceiptStore)
 	if receiptStore == nil {
 		result, err = idx.incrementalReindexPathsMode(root, paths, mode, batch)
@@ -203,7 +203,8 @@ func (idx *Indexer) observeIncrementalCatchup(kind string, files []string) {
 func (idx *Indexer) runIncrementalResolutionCatchup(
 	files []string,
 	batch *reparsePendingEnrichmentBatch,
-	resolveFiles func([]string) bool,
+	canCertify bool,
+	resolveFiles func([]string) *resolver.ResolveStats,
 ) ([]string, bool) {
 	files = appendUniqueSorted(nil, files...)
 	if len(files) == 0 {
@@ -212,7 +213,13 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 	idx.observeIncrementalCatchup("resolve", files)
 	resolve := batch.publicationStamps().beginPatchLap(patchResolve)
 	resolveRefused := false
-	idx.resolveWithDeferredEvidence(batch, func() { resolveRefused = resolveFiles(files) })
+	idx.resolveWithDeferredEvidence(batch, func() {
+		stats := resolveFiles(files)
+		batch.recordResolveStats(stats)
+		if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
+			resolveRefused = true
+		}
+	})
 	resolve.end()
 
 	affected := batch.deferredAffectedPlan()
@@ -227,15 +234,45 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 	idx.observeIncrementalCatchup("dataflow", files)
 	idx.materializeDataflowParamsForFiles(files)
 
-	writeRefused := idx.executeAffectedByPlan(affected)
+	affectedStats := idx.executeAffectedByPlan(affected)
+	batch.recordResolveStats(affectedStats)
+	writeRefused := affectedStats != nil && (affectedStats.WriteRefused || len(affectedStats.DroppedFiles) > 0)
 
 	// Facts are rebuilt once, after both resolver frontiers are current. This
 	// avoids one delete/set transaction per structural chunk and also ensures an
 	// affected caller that degraded to a stub drops its stale durable fact.
 	idx.observeIncrementalCatchup("ref_facts", factFiles)
-	idx.persistRefFactsForFiles(factFiles)
+	if !idx.persistRefFactsAndCertify(factFiles, batch, canCertify && !writeRefused) {
+		idx.persistRefFactsForFiles(factFiles)
+	}
 	bookkeeping.end()
 	return factFiles, writeRefused
+}
+
+// persistRefFactsAndCertify refreshes the ref facts and certifies the
+// batch's resolution inputs in one transaction when canCertify (the caller
+// knows no later pass of this catch-up rebinds) and certifiesAtRefFacts
+// hold. On success finishResolutionPass sees the inputs already applied and
+// writes no digest of its own. It reports whether it wrote the facts.
+func (idx *Indexer) persistRefFactsAndCertify(factFiles []string, batch *reparsePendingEnrichmentBatch, canCertify bool) bool {
+	if !canCertify {
+		return false
+	}
+	certFiles := uniqueSortedRefFactPaths(factFiles)
+	if len(certFiles) == 0 {
+		return false
+	}
+	store, ok := idx.certifiesAtRefFacts(batch)
+	if !ok {
+		return false
+	}
+	if err := store.ReplaceRefFactsForFilesAndCertify(idx.repoPrefix, certFiles, batch.resolution.inputs.digest); err != nil {
+		// Nothing was written; the ordinary refresh and stamp run instead.
+		idx.logger.Debug("ref-facts: certify fold failed", zap.Error(err))
+		return false
+	}
+	idx.appliedResolution.Store(batch.resolution.inputs)
+	return true
 }
 
 func (idx *Indexer) runIncrementalWatcherSemantic(graphPaths []string) []string {
@@ -346,32 +383,37 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 		strings.HasSuffix(strings.ToLower(graphPath), ".csproj")
 
 	eviction := idx.evictFileIncrementalRaw(path)
+	eviction.batch.dropPriorJSForwarders()
 	result := eviction.result
+	if result.mutationErr != nil {
+		return 0, 0, result.mutationErr
+	}
 	files, needed, exact := incrementalResolutionFrontier(result, nil)
 	fallbackWholeRepo := needed && len(files) == 0 && !exact
 	var renamedCallers []string
 	if eviction.batch != nil && len(eviction.batch.renamedRequireCallers) > 0 {
 		renamedCallers = filterSameRepoPaths(idx.repoPrefix, eviction.batch.renamedRequireCallers)
 	}
-	if !fallbackWholeRepo && len(renamedCallers) > 0 {
-		files = appendUniqueSorted(files, renamedCallers...)
-		needed = true
+	if !fallbackWholeRepo {
+		if eviction.batch != nil && len(eviction.batch.bindingCallers) > 0 {
+			files = appendUniqueSorted(files, eviction.batch.bindingCallers...)
+			needed = true
+		}
+		if len(renamedCallers) > 0 {
+			files = appendUniqueSorted(files, renamedCallers...)
+			needed = true
+		}
 	}
 	resolutionRefused := false
 	retryFull := false
 	var factFiles []string
-	if needed && len(files) > 0 {
+	if needed && !fallbackWholeRepo && len(files) > 0 {
 		var affectedWriteRefused bool
-		factFiles, affectedWriteRefused = idx.runIncrementalResolutionCatchup(files, eviction.batch, func(frontier []string) bool {
+		factFiles, affectedWriteRefused = idx.runIncrementalResolutionCatchup(files, eviction.batch, false, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
-				idx.incrementalResolveFilesHook(frontier)
-				return false
+				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
 			}
-			if stats := idx.resolver.ResolveFilesAndIncomingObserved(frontier, eviction.batch.publicationStamps().mutationResolveMutexObserver()); stats != nil && stats.WriteRefused {
-				resolutionRefused = true
-				return true
-			}
-			return false
+			return idx.resolver.ResolveFilesAndIncomingObserved(frontier, eviction.batch.publicationStamps().mutationResolveMutexObserver())
 		})
 		if affectedWriteRefused {
 			resolutionRefused = true
@@ -381,16 +423,26 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 		resolveErr := idx.resolveAll()
 		if resolveErr != nil {
 			idx.logger.Error("indexer: full resolution failed", zap.Error(resolveErr))
+			eviction.batch.recordCatchupErr(resolveErr)
 			if errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
 				resolutionRefused = true
 				retryFull = true
 			}
 		}
-		if resolveErr == nil && len(renamedCallers) > 0 {
-			idx.observeIncrementalCatchup("dataflow", renamedCallers)
-			idx.materializeDataflowParamsForFiles(renamedCallers)
-			idx.observeIncrementalCatchup("ref_facts", renamedCallers)
-			idx.persistRefFactsForFiles(renamedCallers)
+		if resolveErr == nil {
+			var known []string
+			if eviction.batch != nil && len(eviction.batch.bindingCallers) > 0 {
+				known = appendUniqueSorted(known, eviction.batch.bindingCallers...)
+			}
+			if len(renamedCallers) > 0 {
+				known = appendUniqueSorted(known, renamedCallers...)
+			}
+			if len(known) > 0 {
+				idx.observeIncrementalCatchup("dataflow", known)
+				idx.materializeDataflowParamsForFiles(known)
+				idx.observeIncrementalCatchup("ref_facts", known)
+				idx.persistRefFactsForFiles(known)
+			}
 		}
 	}
 	if resolutionRefused {
@@ -400,10 +452,17 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 			derived = result.DerivedInvalidation
 		}
 		idx.recordPendingResolutionRetry(retrySaveFiles, retryFull || !exact || len(retrySaveFiles) == 0, derived)
+		if eviction.batch != nil && len(eviction.batch.resolution.dropped) == 0 {
+			eviction.batch.resolution.retryScoped = true
+		}
 	}
 	if evictedGlobals {
 		idx.reresolveCSharpGlobalUsingDependents(
-			[]string{graphPath}, map[string]struct{}{graphPath: {}})
+			[]string{graphPath}, map[string]struct{}{graphPath: {}}, eviction.batch)
+	}
+	eviction.batch.resolution.alwaysSuppressRefusal = true
+	if err := idx.finishResolutionPass(eviction.batch.resolution); err != nil {
+		return eviction.nodesRemoved, eviction.edgesRemoved, err
 	}
 	if result != nil && result.DeletedFileCount > 0 {
 		if !resolutionRefused {
@@ -637,7 +696,6 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 	topologyChanged := true
 	defer func() { finishTopologyMutation(topologyChanged) }()
 
-	defer idx.clearAliasPass()
 	result, receipt, batch, err := idx.incrementalReindexPathsWithReceiptMode(root, paths, mode)
 	if err != nil {
 		return result, err
@@ -671,7 +729,7 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			needed = true
 			exact = false
 			files = nil
-		} else if idx.hasUncertifiedAliasPass() {
+		} else if idx.hasUncertifiedInputChange() {
 			ownRetryFiles = append([]string(nil), retryFiles...)
 			if result != nil {
 				result.retriedResolution = true
@@ -704,67 +762,119 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 		}
 	}
 	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
-	if !fallbackWholeRepo && len(renamedCallers) > 0 {
-		files = appendUniqueSorted(files, renamedCallers...)
-		needed = true
+	if !fallbackWholeRepo {
+		if batch != nil && len(batch.bindingCallers) > 0 {
+			files = appendUniqueSorted(files, batch.bindingCallers...)
+			needed = true
+		}
+		if len(renamedCallers) > 0 {
+			files = appendUniqueSorted(files, renamedCallers...)
+			needed = true
+		}
 	}
+	// Every reparse of this mutation has run; the catch-up re-binds the
+	// forwarding edges these stood in for.
+	batch.dropPriorJSForwarders()
 	if result == nil || result.DeletedFileCount > 0 {
 		batch.dropDeferredPriorBindings()
 	}
 	if !needed || len(files) == 0 {
 		mode.publication.markSharedOptionalDisposition("patch_analysis", "resolution_catchup_not_entered")
 	}
+	syncBatchErr := func() {
+		if result == nil || result.resolutionErr != nil || batch == nil {
+			return
+		}
+		if batch.resolutionWriteRefused() {
+			if batch.resolution.catchupErr != nil {
+				result.resolutionErr = batch.resolution.catchupErr
+			} else {
+				result.resolutionErr = resolver.ErrReindexWriteRefused
+			}
+		} else if batch.resolution.catchupErr != nil {
+			result.resolutionErr = batch.resolution.catchupErr
+		}
+	}
+	syncBatchErr()
+	// The catch-up's resolver frontier does not add or remove declarations,
+	// so the vanished names are read once, here.
+	var vanished []string
+	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
+		vanished = vanishedReceiptNames(idx.graph, receipt)
+	}
+	catchupRuns := (needed && (fallbackWholeRepo || len(files) > 0)) || len(otherRetryFiles) > 0
+	if catchupRuns && catchupNeedsFence(batch, hadCarriedRetry, fallbackWholeRepo, files, len(vanished)) {
+		if err := idx.ensureResolutionFenced(batch); err != nil {
+			// No resolver write runs unfenced. The taken retry and this
+			// save's frontier wait for the next mutation.
+			batch.recordCatchupErr(err)
+			syncBatchErr()
+			retryDerived := retryDerivedCopy
+			if result != nil {
+				retryDerived = cloneDerivedInvalidationPlan(result.DerivedInvalidation)
+				retryDerived.Merge(retryDerivedCopy)
+			}
+			idx.recordPendingResolutionRetry(appendUniqueSorted(appendUniqueSorted(nil, files...), carriedRetryFiles...),
+				!exact || fallbackWholeRepo || carriedRetryFull || len(vanished) > 0, retryDerived)
+			needed, fallbackWholeRepo = false, false
+			ownRetryFiles, otherRetryFiles = nil, nil
+		}
+	}
 	var factFiles []string
 	namesWriteRefused := false
-	if needed && len(files) > 0 {
+	if needed && !fallbackWholeRepo && len(files) > 0 {
 		var affectedWriteRefused bool
-		factFiles, affectedWriteRefused = idx.runIncrementalResolutionCatchup(files, batch, func(frontier []string) bool {
+		canCertify := len(vanished) == 0 && len(otherRetryFiles) == 0 && !hadCarriedRetry &&
+			(result == nil || (result.resolutionErr == nil && len(result.FailedFiles) == 0)) && !idx.semanticRunsOnWatch()
+		factFiles, affectedWriteRefused = idx.runIncrementalResolutionCatchup(files, batch, canCertify, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
-				idx.incrementalResolveFilesHook(frontier)
-				return false
+				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
 			}
 			stats := idx.resolver.ResolveFilesAndIncomingObserved(frontier, batch.publicationStamps().mutationResolveMutexObserver())
 			idx.observePointRebind(batch, stats)
-			if stats != nil && stats.WriteRefused {
-				if result != nil && result.resolutionErr == nil {
-					result.resolutionErr = resolver.ErrReindexWriteRefused
-				}
-				return true
-			}
-			return false
+			return stats
 		})
 		if affectedWriteRefused && result != nil && result.resolutionErr == nil {
 			result.resolutionErr = resolver.ErrReindexWriteRefused
 		}
+		syncBatchErr()
 		if result != nil && result.resolutionErr != nil {
-			if receipt != nil && receipt.Complete && len(vanishedReceiptNames(idx.graph, receipt)) > 0 {
+			if len(vanished) > 0 {
 				namesWriteRefused = true
 			}
 		} else {
 			names := mode.publication.beginPatchLap(patchResolve)
-			if stats := idx.resolveReceiptNamePendings(receipt); stats != nil && stats.WriteRefused {
+			nameStats := idx.resolveReceiptNames(vanished)
+			batch.recordResolveStats(nameStats)
+			if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 				namesWriteRefused = true
-				if result != nil && result.resolutionErr == nil {
-					result.resolutionErr = resolver.ErrReindexWriteRefused
-				}
 			}
 			names.end()
+			syncBatchErr()
 		}
 	} else if fallbackWholeRepo {
 		idx.observeIncrementalCatchup("resolve", nil)
 		resolve := mode.publication.beginPatchLap(patchResolve)
 		if err := idx.resolveAll(); err != nil {
 			idx.logger.Error("indexer: full resolution failed", zap.Error(err))
-			if result != nil {
-				result.resolutionErr = err
-			}
+			batch.recordCatchupErr(err)
 		}
 		resolve.end()
-		if len(renamedCallers) > 0 {
-			idx.observeIncrementalCatchup("dataflow", renamedCallers)
-			idx.materializeDataflowParamsForFiles(renamedCallers)
-			idx.observeIncrementalCatchup("ref_facts", renamedCallers)
-			idx.persistRefFactsForFiles(renamedCallers)
+		syncBatchErr()
+		if result == nil || result.resolutionErr == nil {
+			var known []string
+			if batch != nil && len(batch.bindingCallers) > 0 {
+				known = appendUniqueSorted(known, batch.bindingCallers...)
+			}
+			if len(renamedCallers) > 0 {
+				known = appendUniqueSorted(known, renamedCallers...)
+			}
+			if len(known) > 0 {
+				idx.observeIncrementalCatchup("dataflow", known)
+				idx.materializeDataflowParamsForFiles(known)
+				idx.observeIncrementalCatchup("ref_facts", known)
+				idx.persistRefFactsForFiles(known)
+			}
 		}
 	}
 	var repairedFiles []string
@@ -788,6 +898,9 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			retryDerivedSave.Merge(retryDerivedCopy)
 		}
 		idx.recordPendingResolutionRetry(retrySaveFiles, !exact || len(retrySaveFiles) == 0 || namesWriteRefused, retryDerivedSave)
+		if batch != nil && len(batch.resolution.dropped) == 0 {
+			batch.resolution.retryScoped = true
+		}
 	}
 	if (result == nil || result.resolutionErr == nil) && len(otherRetryFiles) > 0 {
 		limit := len(otherRetryFiles)
@@ -799,8 +912,10 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 		otherRefused := false
 		idx.observeIncrementalCatchup("resolve", selectedOther)
 		if idx.incrementalResolveFilesHook != nil {
-			idx.incrementalResolveFilesHook(selectedOther)
-		} else if stats := idx.resolver.ResolveFilesAndIncomingObservedWithTimeout(selectedOther, nil, opportunisticRetryResolveTimeout); stats != nil && stats.WriteRefused {
+			if dropped := idx.incrementalResolveFilesHook(selectedOther); len(dropped) > 0 {
+				otherRefused = true
+			}
+		} else if stats := idx.resolver.ResolveFilesAndIncomingObservedWithTimeout(selectedOther, nil, opportunisticRetryResolveTimeout); stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 			otherRefused = true
 		}
 		if otherRefused {
@@ -851,15 +966,16 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			mode.onRelations(batch.pointRebindRefused || result.resolutionErr != nil)
 		}
 		idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
-		derived := mode.publication.beginDerivedPatchLap()
-		idx.runStandaloneIncrementalDerivedPassesWithPrior(result.DerivedInvalidation, result.capabilityPrior)
-		derived.endDerived()
+		result.derivedWAL = mode.runDerivedPatchLap(idx.graph, func() {
+			idx.runStandaloneIncrementalDerivedPassesWithPrior(result.DerivedInvalidation, result.capabilityPrior)
+		})
 		if mode.onRepairedFiles != nil && (result == nil || result.resolutionErr == nil) && (repairedAll || len(repairedFiles) > 0) {
 			mode.onRepairedFiles(idx.absPathsForGraphPaths(repairedFiles), repairedAll)
 		}
 	}
 	topologyChanged = incrementalTopologyChanged(result)
-	if err := idx.finishAliasPass(result); err != nil {
+	batch.resolution.returnRefusal = mode.returnResolutionRefusal
+	if err := idx.finishResolutionPass(batch.resolution); err != nil {
 		return result, err
 	}
 	if mode.returnResolutionRefusal && result != nil && errors.Is(result.resolutionErr, resolver.ErrReindexWriteRefused) {
@@ -868,17 +984,13 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 	return result, nil
 }
 
-// resolveReceiptNamePendings rebinds pending references parked under the
-// unresolved stubs of names an exact receipt recorded (evicted definitions):
-// those references are reachable by name only, never by file frontier — the
-// definition's file no longer declares the name, so the file-scoped incoming
-// pass above cannot enumerate their stub.
-func (idx *Indexer) resolveReceiptNamePendings(receipt *graph.MutationReceipt) *resolver.ResolveStats {
-	if receipt == nil || !receipt.Complete || len(receipt.EvictedNames) == 0 || idx.resolver == nil {
-		return nil
-	}
-	names := vanishedReceiptNames(idx.graph, receipt)
-	if len(names) == 0 {
+// resolveReceiptNames rebinds pending references parked under the
+// unresolved stubs of names an exact receipt recorded as evicted and
+// vanishedReceiptNames found no longer declared: those references are
+// reachable by name only, never by file frontier, so the file-scoped
+// incoming pass cannot enumerate their stub.
+func (idx *Indexer) resolveReceiptNames(names []string) *resolver.ResolveStats {
+	if len(names) == 0 || idx.resolver == nil {
 		return nil
 	}
 	return idx.resolver.ResolveIncomingForNames(names, []string{idx.repoPrefix})
@@ -1104,6 +1216,9 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		if len(batch.npmConsumerFiles) > 0 {
 			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, batch.npmConsumerFiles...)
 		}
+		if len(batch.bindingCallers) > 0 {
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, batch.bindingCallers...)
+		}
 		if len(batch.renamedRequireCallers) > 0 {
 			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, batch.renamedRequireCallers...)
 			for _, f := range batch.renamedRequireCallers {
@@ -1162,7 +1277,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 				if retryFull {
 					wide, retryWide = true, true
 				}
-			} else if idx.hasUncertifiedAliasPass() {
+			} else if idx.hasUncertifiedInputChange() {
 				ownRetryFiles = append([]string(nil), retryFiles...)
 				if result != nil {
 					result.retriedResolution = true
@@ -1204,44 +1319,120 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		}
 	}
 	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
-	if !fallbackWholeRepo && len(sameRepoRenamed) > 0 {
-		files = appendUniqueSorted(files, sameRepoRenamed...)
-		needed = true
+	if !fallbackWholeRepo {
+		if batch != nil && len(batch.bindingCallers) > 0 {
+			files = appendUniqueSorted(files, batch.bindingCallers...)
+			needed = true
+		}
+		if len(sameRepoRenamed) > 0 {
+			files = appendUniqueSorted(files, sameRepoRenamed...)
+			needed = true
+		}
 	}
+	// Every reparse of this mutation has run; the catch-up re-binds the
+	// forwarding edges these stood in for.
+	batch.dropPriorJSForwarders()
 	if result == nil || result.DeletedFileCount > 0 {
 		batch.dropDeferredPriorBindings()
 	}
 	if !needed || len(files) == 0 || idx == nil {
 		batch.publicationStamps().markSharedOptionalDisposition("patch_analysis", "resolution_catchup_not_entered")
 	}
-	if needed && len(files) > 0 && idx != nil {
-		resolvedFiles, affectedWriteRefused := idx.runIncrementalResolutionCatchup(files, batch, func(frontier []string) bool {
+	syncBatchErr := func() {
+		if result == nil || result.resolutionErr != nil || batch == nil {
+			return
+		}
+		if batch.resolutionWriteRefused() {
+			if batch.resolution.catchupErr != nil {
+				result.resolutionErr = batch.resolution.catchupErr
+			} else {
+				result.resolutionErr = resolver.ErrReindexWriteRefused
+			}
+		} else if batch.resolution.catchupErr != nil {
+			result.resolutionErr = batch.resolution.catchupErr
+		}
+	}
+	recordStats := func(stats *resolver.ResolveStats) {
+		if stats == nil {
+			return
+		}
+		batch.recordResolveStats(stats)
+		if (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
+			result.resolutionErr = resolver.ErrReindexWriteRefused
+		}
+	}
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		batch.recordCatchupErr(err)
+		if result != nil && result.resolutionErr == nil {
+			result.resolutionErr = err
+		}
+	}
+	syncBatchErr()
+	// Read once: the master resolve below adds and removes no declarations.
+	var vanished []string
+	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
+		vanished = vanishedReceiptNames(mi.graph, receipt)
+	}
+	fenceFailed := false
+	if idx != nil {
+		// The cross-repo pass below runs on ownCrossRepoFiles whenever the
+		// master resolve does or the reparse parked npm/require callers.
+		crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))
+		frontier := files
+		if crossRuns {
+			frontier = appendUniqueSorted(appendUniqueSorted(nil, files...), ownCrossRepoFiles...)
+		}
+		catchupRuns := crossRuns || len(otherRetryFiles) > 0
+		if catchupRuns && catchupNeedsFence(batch, hadCarriedRetry, fallbackWholeRepo, frontier, len(vanished)) {
+			if err := idx.ensureResolutionFenced(batch); err != nil {
+				// No resolver write runs unfenced; the master, names,
+				// semantic and cross-repo passes below all skip.
+				fenceFailed = true
+				recordErr(err)
+				retryDerived := retryDerivedCopy
+				if result != nil {
+					retryDerived = cloneDerivedInvalidationPlan(result.DerivedInvalidation)
+					retryDerived.Merge(retryDerivedCopy)
+				}
+				idx.recordPendingResolutionRetry(appendUniqueSorted(appendUniqueSorted(nil, files...), carriedRetryFiles...),
+					!exact || fallbackWholeRepo || carriedRetryFull || len(vanished) > 0, retryDerived)
+				needed, fallbackWholeRepo = false, false
+				ownRetryFiles, otherRetryFiles, vanished = nil, nil, nil
+			}
+		}
+	}
+	if needed && !fallbackWholeRepo && len(files) > 0 && idx != nil {
+		// A single-repo workspace has no sibling for cross_repo to bind, so
+		// its ref facts are the last binding write and may certify.
+		canCertify := mi.canCertifySingleRepoAtRefFacts() && len(vanished) == 0 && len(otherRetryFiles) == 0 && !hadCarriedRetry &&
+			(batch == nil || (len(batch.npmConsumerFiles) == 0 && len(batch.renamedRequireCallers) == 0)) &&
+			(result == nil || (result.resolutionErr == nil && len(result.FailedFiles) == 0)) && !idx.semanticRunsOnWatch()
+		resolvedFiles, affectedWriteRefused := idx.runIncrementalResolutionCatchup(files, batch, canCertify, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
-				idx.incrementalResolveFilesHook(frontier)
-				return false
+				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
 			}
 			stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver())
 			idx.observePointRebind(batch, stats)
-			if stats != nil && stats.WriteRefused {
-				if result != nil && result.resolutionErr == nil {
-					result.resolutionErr = resolver.ErrReindexWriteRefused
-				}
-				return true
+			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
+				result.resolutionErr = resolver.ErrReindexWriteRefused
 			}
-			return false
+			return stats
 		})
 		if affectedWriteRefused && result != nil && result.resolutionErr == nil {
 			result.resolutionErr = resolver.ErrReindexWriteRefused
 		}
+		syncBatchErr()
 		if len(resolvedFiles) > 0 {
 			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, resolvedFiles...)
 		}
-	} else if needed && len(files) > 0 {
+	} else if needed && !fallbackWholeRepo && len(files) > 0 {
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
-		if stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, files, false, nil, batch.publicationStamps().mutationResolveMutexObserver()); stats != nil && stats.WriteRefused && result != nil && result.resolutionErr == nil {
-			result.resolutionErr = resolver.ErrReindexWriteRefused
-		}
+		recordStats(mi.runMasterResolveFilesForRepoObserved(repoPrefix, files, false, nil, batch.publicationStamps().mutationResolveMutexObserver()))
 		resolve.end()
+		syncBatchErr()
 	} else if fallbackWholeRepo {
 		wide = true
 		wholeGraphRun = true
@@ -1250,19 +1441,24 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			scope = nil
 		}
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
-		if err := mi.runMasterResolve(scope, false); err != nil && result != nil && result.resolutionErr == nil {
-			result.resolutionErr = err
+		if err := mi.runMasterResolveHookedContext(context.Background(), scope, false, nil); err != nil {
+			mi.logger.Error("indexer: full resolution failed", zap.Error(err))
+			recordErr(err)
 		}
 		resolve.end()
+		syncBatchErr()
 		// No scoped frontier survived. Refresh any known files without adding a
 		// second graph-wide dataflow or durable-fact scan.
-		if idx != nil && (result != nil || len(sameRepoRenamed) > 0 || len(carriedRetryFiles) > 0) {
+		if idx != nil && (result == nil || result.resolutionErr == nil) && (result != nil || len(sameRepoRenamed) > 0 || (batch != nil && len(batch.bindingCallers) > 0) || len(carriedRetryFiles) > 0) {
 			var known []string
 			if result != nil && len(result.DerivedInvalidation.Files) > 0 {
 				known = appendUniqueSorted(known, result.DerivedInvalidation.Files...)
 			}
 			if len(carriedRetryFiles) > 0 {
 				known = appendUniqueSorted(known, carriedRetryFiles...)
+			}
+			if batch != nil && len(batch.bindingCallers) > 0 {
+				known = appendUniqueSorted(known, batch.bindingCallers...)
 			}
 			if len(sameRepoRenamed) > 0 {
 				known = appendUniqueSorted(known, sameRepoRenamed...)
@@ -1276,28 +1472,23 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			}
 		}
 	}
-	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
-		vanished := vanishedReceiptNames(mi.graph, receipt)
-		if len(vanished) > 0 {
-			wide = true
-		}
+	if len(vanished) > 0 {
+		wide = true
 		if result != nil && result.resolutionErr != nil {
-			if len(vanished) > 0 {
-				namesWriteRefused = true
-			}
-		} else if len(vanished) > 0 {
+			namesWriteRefused = true
+		} else {
 			names := batch.publicationStamps().beginPatchLap(patchResolve)
-			if stats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished); stats != nil && stats.WriteRefused {
+			nameStats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished)
+			recordStats(nameStats)
+			if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 				namesWriteRefused = true
-				if result != nil && result.resolutionErr == nil {
-					result.resolutionErr = resolver.ErrReindexWriteRefused
-				}
 			}
 			names.end()
+			syncBatchErr()
 		}
 	}
 
-	masterFailed := result != nil && result.resolutionErr != nil
+	masterFailed := fenceFailed || (result != nil && result.resolutionErr != nil)
 	var semanticFiles []string
 	if !masterFailed && idx != nil && result != nil {
 		if exactPointSemantic {
@@ -1324,8 +1515,8 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		}
 		cross := batch.publicationStamps().beginPatchLap(patchResolve)
 		if !retryWide && len(ownCrossRepoFiles) > 0 {
-			if stats := mi.runCrossRepoResolveMutationFrontiersObserved(ownCrossRepoFiles, ownCrossRepoFiles, ownCrossRepoFiles, batch.publicationStamps().mutationResolveMutexObserver()); stats != nil && stats.WriteRefused && result != nil && result.resolutionErr == nil {
-				result.resolutionErr = resolver.ErrReindexWriteRefused
+			if stats := mi.runCrossRepoResolveMutationFrontiersObserved(ownCrossRepoFiles, ownCrossRepoFiles, ownCrossRepoFiles, batch.publicationStamps().mutationResolveMutexObserver()); stats != nil && stats.WriteRefused {
+				recordErr(resolver.ErrReindexWriteRefused)
 			}
 		} else {
 			wide = true
@@ -1335,44 +1526,45 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			}
 			if err := mi.runCrossRepoResolveContext(context.Background(), false); err != nil {
 				mi.logger.Error("cross-repo resolve", zap.Error(err))
-				if result != nil && result.resolutionErr == nil {
-					result.resolutionErr = err
-				}
+				recordErr(err)
 			}
 		}
 		cross.end()
-		var foreignPostCrossRepo []string
-		if len(foreignRepoRenamed) > 0 {
-			foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignRepoRenamed...)
-		}
-		if len(foreignAffected) > 0 {
-			foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignAffected...)
-		}
-		if batch != nil && result != nil && result.DeletedFileCount > 0 && repoPrefix != "" && len(batch.npmConsumerFiles) > 0 {
-			var deletedForeignConsumers []string
-			for _, f := range batch.npmConsumerFiles {
-				if f != "" && graph.RepoPrefixOfID(f) != repoPrefix {
-					deletedForeignConsumers = append(deletedForeignConsumers, f)
+		syncBatchErr()
+		if result == nil || result.resolutionErr == nil {
+			var foreignPostCrossRepo []string
+			if len(foreignRepoRenamed) > 0 {
+				foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignRepoRenamed...)
+			}
+			if len(foreignAffected) > 0 {
+				foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, foreignAffected...)
+			}
+			if batch != nil && result != nil && result.DeletedFileCount > 0 && repoPrefix != "" && len(batch.npmConsumerFiles) > 0 {
+				var deletedForeignConsumers []string
+				for _, f := range batch.npmConsumerFiles {
+					if f != "" && graph.RepoPrefixOfID(f) != repoPrefix {
+						deletedForeignConsumers = append(deletedForeignConsumers, f)
+					}
+				}
+				if len(deletedForeignConsumers) > 0 {
+					foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, deletedForeignConsumers...)
 				}
 			}
-			if len(deletedForeignConsumers) > 0 {
-				foreignPostCrossRepo = appendUniqueSorted(foreignPostCrossRepo, deletedForeignConsumers...)
-			}
-		}
-		if len(foreignPostCrossRepo) > 0 {
-			materializeDataflowParamsForFilesInGraph(mi.graph, foreignPostCrossRepo)
-			byOwner := make(map[string][]string)
-			var owners []string
-			for _, f := range foreignPostCrossRepo {
-				owner := graph.RepoPrefixOfID(f)
-				if _, exists := byOwner[owner]; !exists {
-					owners = append(owners, owner)
+			if len(foreignPostCrossRepo) > 0 {
+				materializeDataflowParamsForFilesInGraph(mi.graph, foreignPostCrossRepo)
+				byOwner := make(map[string][]string)
+				var owners []string
+				for _, f := range foreignPostCrossRepo {
+					owner := graph.RepoPrefixOfID(f)
+					if _, exists := byOwner[owner]; !exists {
+						owners = append(owners, owner)
+					}
+					byOwner[owner] = append(byOwner[owner], f)
 				}
-				byOwner[owner] = append(byOwner[owner], f)
-			}
-			sort.Strings(owners)
-			for _, owner := range owners {
-				persistRefFactsForFilesInGraph(mi.graph, owner, byOwner[owner], mi.logger)
+				sort.Strings(owners)
+				for _, owner := range owners {
+					persistRefFactsForFilesInGraph(mi.graph, owner, byOwner[owner], mi.logger)
+				}
 			}
 		}
 	}
@@ -1397,6 +1589,9 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			}
 			retryFullFlag := !exact || retryWide || namesWriteRefused || wholeGraphRun || len(retrySaveFiles) == 0
 			idx.recordPendingResolutionRetry(retrySaveFiles, retryFullFlag, retryDerivedSave)
+			if batch != nil && len(batch.resolution.dropped) == 0 {
+				batch.resolution.retryScoped = true
+			}
 		}
 	}
 	if idx != nil && (result == nil || result.resolutionErr == nil) && len(otherRetryFiles) > 0 {
@@ -1409,8 +1604,10 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 		otherRefused := false
 		idx.observeIncrementalCatchup("resolve", selectedOther)
 		if idx.incrementalResolveFilesHook != nil {
-			idx.incrementalResolveFilesHook(selectedOther)
-		} else if stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout); stats != nil && stats.WriteRefused {
+			if dropped := idx.incrementalResolveFilesHook(selectedOther); len(dropped) > 0 {
+				otherRefused = true
+			}
+		} else if stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout); stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 			otherRefused = true
 		}
 		var otherSemanticFiles []string

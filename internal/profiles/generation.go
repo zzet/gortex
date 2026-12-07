@@ -38,6 +38,18 @@ var legacyGeneratedHashes = map[string][]string{
 	"localization.md": {"e0fe619f5f6535bd83d1afc2eb43525ec43f79e956e32b3272788cbcff948c27", "df16fabe37b56fa7811aa7da3a7a101c65e03a910ab071c015cf6b059914adde"},
 }
 
+// LegacyGeneratedProfile returns the current profile matching exact shipped
+// legacy body bytes. The recognized fingerprints are also used by regeneration.
+func LegacyGeneratedProfile(body []byte) (Profile, bool) {
+	hash := generatedHash(body)
+	for _, profile := range Table() {
+		if containsGeneratedHash(legacyGeneratedHashes[profile.Name+".md"], hash) {
+			return profile, true
+		}
+	}
+	return Profile{}, false
+}
+
 // RegenerateIfNeeded refreshes an existing managed installation. It never
 // installs profiles just because a daemon starts. Modified/unrecognized files
 // are preserved and returned as actionable errors; daemon callers log and proceed.

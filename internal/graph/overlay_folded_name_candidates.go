@@ -15,7 +15,18 @@ func (v *OverlaidView) FindFoldedNameCandidatesContext(ctx context.Context, need
 	}
 	set := NewFoldedNameCandidateSet(needle, limit)
 	nodes := make(map[string]*Node)
-	if v.layer != nil {
+	overlayMore := false
+	if layer, ok := v.layer.(FoldedNameCandidateReader); ok && IsSymbolSearchRead(ctx) {
+		layerNodes, more, err := layer.FindFoldedNameCandidatesContext(ctx, needle, limit, filter)
+		if err != nil {
+			return nil, false, err
+		}
+		overlayMore = more
+		for _, node := range layerNodes {
+			set.Add(nodeSearchKey(node))
+			nodes[node.ID] = node
+		}
+	} else if v.layer != nil {
 		for node := range v.layer.Nodes() {
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
@@ -60,7 +71,7 @@ func (v *OverlaidView) FindFoldedNameCandidatesContext(ctx context.Context, need
 		}
 		out = append(out, cloneDeltaNode(node))
 	}
-	return out, baseMore || set.More(), ctx.Err()
+	return out, overlayMore || baseMore || set.More(), ctx.Err()
 }
 
 var _ FoldedNameCandidateReader = (*OverlaidView)(nil)

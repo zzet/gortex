@@ -3,11 +3,13 @@ package store_sqlite
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
@@ -114,6 +116,117 @@ func TestContractSeedNodeCandidatesKeepLegacyMetadataAndGenerationScope(t *testi
 	lower, err := s.ContractSeedNodesContext(t.Context(), "repo")
 	require.NoError(t, err)
 	require.Len(t, lower, 2)
+}
+
+func TestContractFillSeedNodesUseExplicitReaderPool(t *testing.T) {
+	s := openPayloadStore(t)
+	stopStoreBackgroundReaders(s)
+	seedPayloadControlPlane(t, s)
+
+	const id = "repo/shared.java::M"
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{
+		{ID: id, Name: "baseM", Kind: graph.KindMethod, RepoPrefix: "repo", Language: "java"},
+		{ID: "repo/base.java::M", Name: "baseOnly", Kind: graph.KindMethod, RepoPrefix: "repo", Language: "java"},
+	}, nil))
+	_, selected, err := s.BeginPayloadGeneration(t.Context(), payloadRequest())
+	require.NoError(t, err)
+	method := &graph.Node{
+		ID: id, Name: "selectedM", Kind: graph.KindMethod, RepoPrefix: "repo", Language: "java",
+		FilePath: "repo/shared.java", Meta: map[string]any{"signature": "selected snapshot"},
+	}
+	require.NoError(t, selected.AddBatchChecked([]*graph.Node{
+		method,
+		{ID: "repo/config.go::Key", Name: "selectedKey", Kind: graph.KindField, RepoPrefix: "repo",
+			Meta: map[string]any{"spring_config_keys": "selected.config"}},
+		{ID: "repo/nonseed.go::M", Name: "nonSeed", Kind: graph.KindMethod, RepoPrefix: "repo", Language: "go"},
+		{ID: "other/foreign.java::M", Name: "foreignSeed", Kind: graph.KindMethod, RepoPrefix: "other", Language: "java"},
+	}, nil))
+
+	for _, tc := range []struct {
+		name       string
+		held       *sql.DB
+		background bool
+		wantQueue  bool
+	}{
+		{name: "bound seed transaction proceeds with interactive held", held: s.db, background: true},
+		{name: "bound seed checkout cancels with background held", held: s.backgroundDB, background: true, wantQueue: true},
+		{name: "ordinary seed transaction proceeds with background held", held: s.backgroundDB},
+		{name: "ordinary seed checkout cancels with interactive held", held: s.db, wantQueue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			before := tc.held.Stats().WaitCount
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			if tc.background {
+				ctx = graph.WithBackgroundReadPool(ctx)
+			}
+			bound := graph.BindReadContext(selected, ctx).(*Store)
+			type result struct {
+				nodes []*graph.Node
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				nodes, err := bound.ContractSeedNodesContext(ctx, "repo")
+				done <- result{nodes: nodes, err: err}
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				release()
+				for range done {
+				}
+			}()
+
+			if tc.held == s.backgroundDB {
+				rows, err := selected.GetNodeKindsByIDsContext(ctx, []string{id, "repo/base.java::M"})
+				require.NoError(t, err)
+				require.Equal(t, graph.KindMethod, rows[id].Kind)
+				require.NotContains(t, rows, "repo/base.java::M")
+			}
+			waitForCondition(t, "contract seed transaction result or physical pool queue", func() bool {
+				return len(done) != 0 || tc.held.Stats().WaitCount > before
+			})
+			queued := tc.held.Stats().WaitCount > before
+			require.Equal(t, tc.wantQueue, queued, "contract seed transaction queued at the wrong physical pool")
+			if queued {
+				cancel()
+				got := <-done
+				require.ErrorIs(t, got.err, context.Canceled)
+				require.Empty(t, got.nodes)
+			} else {
+				got := <-done
+				require.NoError(t, got.err)
+				require.Len(t, got.nodes, 2)
+				require.Equal(t, "selectedKey", got.nodes[0].Name)
+				require.Equal(t, id, got.nodes[1].ID)
+				require.Equal(t, "selectedM", got.nodes[1].Name)
+				require.Equal(t, "selected snapshot", got.nodes[1].Meta["signature"])
+			}
+			require.Equal(t, tc.held.Stats().MaxOpenConnections, tc.held.Stats().InUse,
+				"outcome must be observed before any held connection is released")
+		})
+	}
+
+	t.Run("bound hydration keeps its snapshot across a committed write", func(t *testing.T) {
+		ctx := graph.WithBackgroundReadPool(t.Context())
+		bound := graph.BindReadContext(selected, ctx).(*Store)
+		got, err := bound.contractSeedNodesContext(ctx, "repo", func() {
+			changed := *method
+			changed.Language = "go"
+			changed.Meta = map[string]any{"signature": "later nonseed"}
+			require.NoError(t, selected.AddBatchChecked([]*graph.Node{&changed}, nil))
+		})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.Equal(t, "selected snapshot", got[1].Meta["signature"])
+		after, err := selected.ContractSeedNodesContext(t.Context(), "repo")
+		require.NoError(t, err)
+		require.Len(t, after, 1)
+		require.Equal(t, "selectedKey", after[0].Name)
+		require.Zero(t, s.db.Stats().InUse)
+		require.Zero(t, s.backgroundDB.Stats().InUse)
+	})
 }
 
 func TestContractSeedNodeCandidatesUseOneSnapshotAcrossHydration(t *testing.T) {

@@ -116,7 +116,7 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 	var batch []*graph.Edge
 	added := 0
 	emit := func(typeInfo *implementationType, iface implementationInterface) {
-		if iface.id == typeInfo.node.ID {
+		if iface.id == typeInfo.node.ID || !methodSetGuessAllowed(typeInfo.node.Language, iface.language) {
 			return
 		}
 		for _, required := range iface.methods {

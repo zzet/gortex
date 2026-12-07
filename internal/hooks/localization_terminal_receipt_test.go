@@ -304,6 +304,10 @@ func TestLocalizationAuthPreservesPreToolUsePolicyBranches(t *testing.T) {
 		{name: "permissive auto approve", mode: ModeDeny, permissionMode: "auto", wantDecision: "allow"},
 		{name: "accept edits auto approve", mode: ModeDeny, permissionMode: "acceptEdits", wantDecision: "allow"},
 		{name: "bypass permissions auto approve", mode: ModeDeny, permissionMode: "bypassPermissions", wantDecision: "allow"},
+		{name: "dontAsk leaves rewrite decision to host", mode: ModeDeny, permissionMode: "dontAsk"},
+		{name: "dontAsk enrich leaves rewrite decision to host", mode: ModeEnrich, permissionMode: "dontAsk"},
+		{name: "dontAsk consult unlock leaves rewrite decision to host", mode: ModeConsultUnlock, permissionMode: "dontAsk", wantConsulted: true},
+		{name: "dontAsk adaptive nudge leaves rewrite decision to host", mode: ModeAdaptiveNudge, permissionMode: "dontAsk"},
 		{name: "default preserves prompt", mode: ModeDeny, permissionMode: "default", wantDecision: "ask"},
 		{name: "plan preserves prompt", mode: ModeDeny, permissionMode: "plan", wantDecision: "ask"},
 		{name: "consult unlock marker", mode: ModeConsultUnlock, wantDecision: "ask", wantConsulted: true},
@@ -353,6 +357,71 @@ func TestLocalizationAuthPreservesPreToolUsePolicyBranches(t *testing.T) {
 			}
 			if got := loadSessionState(identity.SessionID).GraphConsulted; got != tt.wantConsulted {
 				t.Fatalf("GraphConsulted = %v, want %v", got, tt.wantConsulted)
+			}
+		})
+	}
+}
+
+func TestLocalizationAuthDontAskLeavesRewriteDecisionToHostWhenDaemonUp(t *testing.T) {
+	previousReachable := daemonReachableFn
+	daemonReachableFn = func() bool { return true }
+	t.Cleanup(func() { daemonReachableFn = previousReachable })
+
+	for _, tt := range []struct {
+		name        string
+		mode        Mode
+		tool        string
+		input       map[string]any
+		wantContext bool
+	}{
+		{
+			name: "explore localize under ModeDeny",
+			mode: ModeDeny,
+			tool: gortexMCPToolPrefix + "explore",
+			input: map[string]any{
+				"operation": "localize",
+				"task":      "literal symptom",
+				"options":   map[string]any{"new_user_task": true},
+			},
+		},
+		{
+			name: "read whole file with nudge under ModeEnrich",
+			mode: ModeEnrich,
+			tool: gortexMCPToolPrefix + "read",
+			input: map[string]any{
+				"operation": "file",
+				"target":    map[string]any{"file": "internal/hooks/pretooluse.go"},
+			},
+			wantContext: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			configureLocalizationTerminalTestHome(t)
+			identity := beginTestLocalizationTurn(t, t.Name(), "prompt", t.TempDir())
+			pre := mustJSON(t, map[string]any{
+				"hook_event_name": "PreToolUse",
+				"tool_name":       tt.tool,
+				"tool_use_id":     "tool-use",
+				"tool_input":      tt.input,
+				"session_id":      identity.SessionID,
+				"prompt_id":       identity.PromptID,
+				"cwd":             identity.CWD,
+				"permission_mode": "dontAsk",
+			})
+			output := captureHookStdout(t, func() { runPreToolUse(pre, 0, tt.mode) })
+			var decoded HookOutput
+			if err := json.Unmarshal([]byte(output), &decoded); err != nil || decoded.HookSpecificOutput == nil {
+				t.Fatalf("invalid PreToolUse output: %v\n%s", err, output)
+			}
+			hso := decoded.HookSpecificOutput
+			if hso.PermissionDecision != "" {
+				t.Fatalf("permission decision = %q, want the host to decide", hso.PermissionDecision)
+			}
+			if token, ok := hso.UpdatedInput[localizationauth.ArgumentKey].(string); !ok || token == "" {
+				t.Fatalf("rewrite lost terminal auth token: %#v", hso)
+			}
+			if tt.wantContext && hso.AdditionalContext == "" {
+				t.Fatalf("expected advisory context alongside rewrite, got %#v", hso)
 			}
 		})
 	}

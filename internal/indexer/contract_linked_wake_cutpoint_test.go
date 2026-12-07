@@ -29,7 +29,8 @@ func checkLinkedAcceptancePublishedCutpoint(t *testing.T, beforePark bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	f := newRouteConstantFixture(t)
-	newContractLinkedWorktree(t, f, map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}, "helper.go")
+	w := newContractLinkedWorktree(t, f, map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}, "helper.go")
+	w.publishCleanDirty(t, w.commit)
 	accepted := graph.ContractInputState{RepoPrefix: "companion", InputVersion: "v", InputFingerprint: "accepted", Accepted: true}
 	require.NoError(t, f.store.BeginContractInputMutationContext(ctx, nil, accepted, nil))
 	require.NoError(t, f.store.AcceptContractInputMutationContext(ctx, accepted))

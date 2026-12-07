@@ -5,6 +5,7 @@ package gitstate
 import (
 	"fmt"
 	"io/fs"
+	"os"
 	"syscall"
 )
 
@@ -24,4 +25,8 @@ func pathIdentity(_ string, fi fs.FileInfo) (volumeKind, volumeToken, identity s
 	volumeToken = fmt.Sprintf("%d", st.Dev)
 	identity = fmt.Sprintf("%s:%s:%d", VolumeKindUnixDev, volumeToken, st.Ino)
 	return VolumeKindUnixDev, volumeToken, identity
+}
+
+func openIdentityFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 }

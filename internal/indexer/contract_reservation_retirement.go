@@ -18,7 +18,7 @@ func (l *CheckoutLifecycle) DeferContractReservationRetirement(ctx context.Conte
 		return fmt.Errorf("%w: reservation retirement needs the lifecycle's exact store", store_sqlite.ErrCatalogInvalidValue)
 	}
 	owned := func(id int64) bool {
-		return (inUse != nil && inUse(id)) || l.deferredRetirementInUse(id)
+		return (inUse != nil && inUse(id)) || l.deferredRetirementInUseContext(ctx, id)
 	}
 	if err := catalog.FencePayloadGenerationRetirement(ctx, generation, owned); err != nil {
 		return err

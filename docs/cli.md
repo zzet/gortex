@@ -17,7 +17,7 @@ gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
 gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone)
-gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration
+gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
 gortex workspace <sub>       list [--json] / set / set-all — manage workspace + project slugs across tracked repos
@@ -42,6 +42,8 @@ gortex version               Print version
 gortex install                      # interactive-free: MCP + skills + slash commands + sub-agents at ~/.claude/
 gortex install --start --track      # also spawn the daemon and track the current directory
 gortex install --no-hooks           # skip user-level hook installation
+gortex install --hook-mode enrich   # hook posture: deny (default) | enrich | consult-unlock | nudge
+export GORTEX_HOOK_MODE=enrich      # posture for the Claude Code plugin's hooks (set it where Claude Code starts)
 
 # Daemon lifecycle (also spawned by `gortex install --start`):
 gortex daemon start --detach        # spawn in background
@@ -205,6 +207,43 @@ it indexes; checkouts of other repositories and submodules are walked as before.
 including on the first Ctrl-C or SIGTERM while the store is in use (send it
 again to exit at once). Stores left behind by a killed run on the same host are
 removed by the next `gortex init`.
+
+### Read selected files outside a repository
+
+To make a particular file available to a repository, run
+`gortex file-grant /absolute/path/to/notes.md`. The command prints a YAML list
+item with the original path, resolved target, and physical file identity. Place
+that item under `file_grants` on the owning repository in your **user-level**
+Gortex configuration, then run `gortex daemon reload`. With named projects,
+only grants on the active project’s repository entries participate. A repository checkout
+cannot configure its own external grants.
+
+The owning repository's scoped `search.files` catalog includes the original
+filename. `search.text` searches current verified file content, including
+literal and regular-expression queries, subject to the normal redaction and
+size limits. When search verifies the checkout from disk, its file and byte limits
+cover both the checkout and the grants. On an indexed search, unpublished
+files and grants share those limits. If a grant exceeds either budget, the search returns an
+error. Repeated grants for one path produce one result per matching line.
+Files already in the selected repository use their usual editor overlays.
+An external alias to one of those files also shows unsaved edits in the
+current session. Search reports an error if it cannot verify an in-scope grant.
+A search that verifies the checkout from disk reports that evidence in
+`source_evidence` and reports grants separately in `grant_evidence`, because each
+grant is verified on its own rather than in the checkout snapshot.
+`read.file` accepts the exact original absolute path. These
+entries are assembled at query time. Symbols, embeddings, and historical Git
+views do not include them. An explicit worktree or base view also keeps its
+own file set. The multi-repository daemon requires a workspace-bound session.
+
+A grant adds no filesystem roots and confers no write access. An adjacent file
+or another spelling of the same target needs its own grant. To revoke the
+grant, remove the list item and reload the configuration. New reads and
+searches use the reloaded configuration. Edits made in place remain visible.
+After a rename, replacement (including an editor's atomic save), or symlink
+retarget, inspect the file again and replace the YAML entry. Identity checks
+require creation-time and file ID metadata on macOS, Linux, or Windows.
+Filesystems without the required metadata cannot grant a file.
 
 ## Worktrees and checkouts
 

@@ -27,6 +27,10 @@ on:
         description: Exact candidate SHA (must equal this main dispatch github.sha)
         type: string
         default: ''
+      trace_query_setup:
+        description: Retain setup timing sidecars for measured query benchmarks
+        type: boolean
+        default: false
       retain_read_source_failures:
         description: Retain bounded read.source failure wires in every smoke report
         type: boolean
@@ -145,6 +149,8 @@ jobs:
           --out "${{ runner.temp }}/perf-candidate-tests"
       - name: Run five standalone steps and same-job microbenchmark comparison
         timeout-minutes: 122
+        env:
+          GORTEX_MICROBENCH_QUERY_SETUP_TRACE: ${{ (github.event_name == 'workflow_dispatch' && inputs.trace_query_setup) && '1' || '' }}
         # Resolve the tool caches prepared by this job before private daemons
         # isolate HOME. Graph stores remain fresh and owned by their build.
         run: |
@@ -178,6 +184,8 @@ jobs:
             ${{ runner.temp }}/perf-smoke-evidence/microbench/*.json
             ${{ runner.temp }}/perf-smoke-evidence/microbench/*.txt
             ${{ runner.temp }}/perf-smoke-evidence/microbench/*/*.txt
+            ${{ runner.temp }}/perf-smoke-evidence/microbench/internal-query-*/query-setup.start.json
+            ${{ runner.temp }}/perf-smoke-evidence/microbench/internal-query-*/query-setup.finish.json
             ${{ runner.temp }}/perf-fixture/fixture.json
             ${{ runner.temp }}/perf-fixture/fixture-setup.log
             ${{ runner.temp }}/perf-candidate-tests/test-build.json
