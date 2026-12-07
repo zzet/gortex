@@ -12,13 +12,11 @@ func rustAssertedFieldCandidate(e graph.FrameworkCensusEdge) bool {
 	return e.Via == rustAssertedFieldVia
 }
 
-func resolveRustAssertedFields(g graph.Store, cands *frameworkPassCandidates) int {
+func resolveRustAssertedFields(g graph.Store, cands *frameworkPassCandidates, aliases func() *rustTypeAliasIndex) int {
 	stream := g.EdgesByKind(graph.EdgeReferences)
 	if cands != nil {
 		stream = frameworkEdgeSeq(cands.refs)
 	}
-	var aliases *rustTypeAliasIndex
-	aliasesBuilt := false
 	var batch []graph.EdgeReindex
 	for e := range stream {
 		if e == nil || e.Meta["via"] != rustAssertedFieldVia {
@@ -29,21 +27,10 @@ func resolveRustAssertedFields(g graph.Store, cands *frameworkPassCandidates) in
 		if path == "" || caller == nil || caller.Language != "rust" {
 			continue
 		}
-		if !aliasesBuilt {
-			aliasesBuilt = true
-			// Use the original use spelling for this proof, not a generic
-			// import edge's rewritten destination.
-			aliases = newRustTypeAliasIndexWithPath(g, func(edge *graph.Edge) string {
-				if raw, _ := edge.Meta["rust_source_use_path"].(string); raw != "" {
-					return normalizeRustUsePath(raw)
-				}
-				return rustUsePathFromEdge(edge)
-			})
-		}
 		// Recheck previously bound references too: an intermediate field or
 		// return declaration can change while the assertion file is untouched.
 		to, origin, confidence := "unresolved::rust_assert_field/"+path, "", 0.0
-		if field := resolveRustAssertedFieldPath(g, aliases, caller, path); field != nil {
+		if field := resolveRustAssertedFieldPath(g, aliases(), caller, path); field != nil {
 			to, origin, confidence = field.ID, graph.OriginASTResolved, 0.9
 		}
 		if e.To == to && e.Origin == origin && e.Confidence == confidence {

@@ -462,6 +462,8 @@ func TestIdentifierFromTarget(t *testing.T) {
 		{"import::pkg/foo", ""},
 		{"pyrel::foo", ""},
 		{"grpc::Svc::Method", ""},
+		{"rust_assert_arc/Signal/is_pending", ""},
+		{"rust_library_result/Service/from_transport/prune", ""},
 	}
 	for _, c := range cases {
 		got := identifierFromTarget(c.in)

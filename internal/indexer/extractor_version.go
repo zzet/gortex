@@ -42,7 +42,7 @@ var extractorVersions = map[string]int{
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
 	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
-	"rust":       6,                                      // retain Cargo constructor receiver evidence; retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors
+	"rust":       6,                                      // retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors; retain Rust assertion field paths, file-root use evidence, standard Arc assertion receivers, and Cargo library constructor receiver evidence
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
@@ -65,7 +65,7 @@ var extractorVersions = map[string]int{
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
 	"yaml":       2,
-	"toml":       4, // distinguish explicit default Cargo library roots
+	"toml":       4, // distinguish explicit default Cargo library roots and retain the Cargo library name
 	"json":       2,
 	"hcl":        2,
 	"properties": 2,

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -76,8 +77,15 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Module-path `use crate::…`/`self::…`/`super::…` → module-file binding.
 	// Independent of the call-edge resolution below, so it runs even when the
 	// graph has no unresolved Rust call edges.
-	bound := resolveRustModuleImports(g) + resolveRustAssertedFields(g, cands)
-	bound += resolveRustAssertedArc(g, cands) + resolveRustLibraryResultReceivers(g, cands)
+	bound := resolveRustModuleImports(g)
+	// The three receiver/field proofs read the same file-root import evidence.
+	// Build the index only if one of them encounters a candidate edge.
+	aliases := sync.OnceValue(func() *rustTypeAliasIndex {
+		return newRustTypeAliasIndexWithPath(g, rustNamedTypeUseEvidence)
+	})
+	bound += resolveRustAssertedFields(g, cands, aliases)
+	bound += resolveRustAssertedArc(g, cands, aliases)
+	bound += resolveRustLibraryResultReceivers(g, cands, aliases)
 
 	var snap *frameworkNodeSnapshot
 	if cands != nil {

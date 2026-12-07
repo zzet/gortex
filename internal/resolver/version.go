@@ -61,8 +61,10 @@ import (
 // evidence (and refuse shadowed or lowercase `buffer` bindings), and known
 // constructor receivers are encoded in unresolved To so same-line sites survive.
 // Rust factory chains bind only to a qualified, in-crate owner.
+// Rust assertion fields resolve through proven type paths and file-root imports.
+// Standard Arc assertions resolve only when the inner method has no competing wrapper dispatch.
 // Cargo-library fallible call proof must preserve earlier receiver evidence.
-const ResolutionSemanticsVersion = 16
+const ResolutionSemanticsVersion = 17
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

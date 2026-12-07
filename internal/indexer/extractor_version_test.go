@@ -49,6 +49,27 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("rust_asserted_fields_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 3, "toml": 2})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust", "toml"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous assertion field extraction must restage Rust and TOML: got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("rust_standard_arc_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 4})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous standard Arc extraction must restage Rust: got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("rust_cargo_library_result_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 5, "toml": 3})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust", "toml"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous Cargo library receiver extraction must restage Rust and TOML: got %v, want %v", got, want)
+		}
+	})
+
 	t.Run("only_behind_langs", func(t *testing.T) {
 		stored := map[string]int{"go": 1, "python": 2, "ruby": 1}
 		current := map[string]int{"go": 2, "python": 2, "ruby": 1, "rust": 3, "lua": 1}
@@ -287,11 +308,11 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@3"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@4"; got != want {
-			t.Errorf("Cargo manifest extractor salt = %q, want %q", got, want)
-		}
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@6"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@4"; got != want {
+			t.Errorf("TOML extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)

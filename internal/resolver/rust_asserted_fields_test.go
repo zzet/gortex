@@ -109,3 +109,59 @@ fn check() {
 		require.NotEqual(t, file+"::Rollback.survivor", edge.To)
 	}
 }
+
+func TestRustAssertedFieldsIgnoreUsesOutsideTheFileRoot(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `mod other;
+pub struct Outcome { pub rollback: bool }
+fn make() -> Outcome { todo!() }
+fn sibling() { use crate::other::Outcome; }
+mod inline { use crate::other::Outcome; }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+		"demo/src/other.rs": `pub struct Outcome { pub rollback: bool }`,
+	})
+	ResolveRustScopeCalls(g)
+	got := ""
+	for edge := range g.EdgesByKind(graph.EdgeReferences) {
+		if edge.From == lib+"::check" && edge.Meta["via"] == rustAssertedFieldVia {
+			got = edge.To
+		}
+	}
+	require.Equal(t, lib+"::Outcome.rollback", got)
+}
+
+func TestRustAssertedFieldsDoNotTreatBinariesAsLibraryModules(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	const bin = "demo/src/main.rs"
+	const child = "demo/src/bin/tool/action.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `pub struct Outcome { pub rollback: bool }
+fn make() -> crate::Outcome { todo!() }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+		bin: `struct Outcome { rollback: bool }
+fn make() -> crate::Outcome { todo!() }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+		"demo/src/bin/tool/main.rs": `mod action;
+pub struct Outcome { pub rollback: bool }`,
+		child: `use crate::Outcome;
+fn make() -> Outcome { todo!() }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+	})
+	ResolveRustScopeCalls(g)
+	got := make(map[string]string)
+	for edge := range g.EdgesByKind(graph.EdgeReferences) {
+		if edge.Meta["via"] == rustAssertedFieldVia {
+			got[edge.From] = edge.To
+		}
+	}
+	require.Equal(t, map[string]string{
+		lib + "::check":   lib + "::Outcome.rollback",
+		bin + "::check":   "unresolved::rust_assert_field/crate::Outcome/field:rollback",
+		child + "::check": "unresolved::rust_assert_field/Outcome/field:rollback",
+	}, got)
+}

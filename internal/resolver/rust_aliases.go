@@ -22,9 +22,10 @@ type rustExportAliasKey struct {
 }
 
 type rustAliasEntry struct {
-	source    string
-	file      string
-	ambiguous bool
+	source          string
+	file            string
+	ambiguous       bool
+	libraryEligible bool
 }
 
 type rustTypeAliasIndex struct {
@@ -63,11 +64,12 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 			repo = from.RepoPrefix
 		}
 		bindings := parseRustUseBindings(raw)
+		libraryUse := edge.Meta["rust_library_use"]
 		for _, binding := range bindings {
 			if binding.local == "" || binding.source == "" || binding.local == "_" {
 				continue
 			}
-			entry := rustAliasEntry{source: binding.source, file: edge.From}
+			entry := rustAliasEntry{source: binding.source, file: edge.From, libraryEligible: libraryUse == "local" || libraryUse == "public"}
 			addRustAlias(idx.local, rustAliasKey{repo: repo, file: edge.From, name: binding.local}, entry)
 			if edge.Meta != nil {
 				if reexport, _ := edge.Meta["reexport"].(bool); reexport {
@@ -94,8 +96,9 @@ func addRustAlias[K comparable](aliases map[K]rustAliasEntry, key K, entry rustA
 	}
 	if current.ambiguous || current.source != entry.source {
 		current.ambiguous = true
-		aliases[key] = current
 	}
+	current.libraryEligible = current.libraryEligible && entry.libraryEligible
+	aliases[key] = current
 }
 
 // resolve follows aliases visible in node's source file, then public re-export

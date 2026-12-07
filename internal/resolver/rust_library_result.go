@@ -16,13 +16,11 @@ func rustLibraryResultCandidate(edge graph.FrameworkCensusEdge) bool {
 
 // Re-evaluate the proof even if the caller did not change: a manifest,
 // re-export, or method signature may have changed independently.
-func resolveRustLibraryResultReceivers(g graph.Store, cands *frameworkPassCandidates) int {
+func resolveRustLibraryResultReceivers(g graph.Store, cands *frameworkPassCandidates, aliases func() *rustTypeAliasIndex) int {
 	stream := g.EdgesByKind(graph.EdgeCalls)
 	if cands != nil {
 		stream = frameworkEdgeSeq(cands.calls)
 	}
-	var aliases *rustTypeAliasIndex
-	aliasesBuilt := false
 	var batch []graph.EdgeReindex
 	for e := range stream {
 		if e == nil || e.Meta["via"] != rustLibraryResultVia {
@@ -37,12 +35,8 @@ func resolveRustLibraryResultReceivers(g graph.Store, cands *frameworkPassCandid
 		}
 		to, origin, resolution, conf := stub, "", "", 0.0
 		if e.Meta["rust_library_lexical"] == true {
-			if !aliasesBuilt {
-				aliases = newRustTypeAliasIndexWithPath(g, rustLibraryUseEvidence)
-				aliasesBuilt = true
-			}
 			caller := g.GetNode(e.From)
-			if typ := rustLibraryResultOwner(g, aliases, caller, owner); typ != nil {
+			if typ := rustLibraryResultOwner(g, aliases(), caller, owner); typ != nil {
 				if target := rustLibraryResultMethod(g, caller, typ, factory, method); target != "" {
 					to, origin, resolution, conf = target, graph.OriginASTInferred, "rust_library_result_receiver", 0.88
 				}
@@ -70,13 +64,6 @@ func resolveRustLibraryResultReceivers(g graph.Store, cands *frameworkPassCandid
 	return len(batch)
 }
 
-func rustLibraryUseEvidence(e *graph.Edge) string {
-	if e.Meta["rust_library_use"] != "local" && e.Meta["rust_library_use"] != "public" {
-		return ""
-	}
-	return rustArcImportEvidence(e)
-}
-
 // Match one explicit import from this package's Cargo library, and one
 // public re-export from a declared default-layout child module.
 func rustLibraryResultOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, name string) *graph.Node {
@@ -93,7 +80,7 @@ func rustLibraryResultOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *
 	}
 	library, _ := libDecl.Meta["cargo_default_library_name"].(string)
 	use, ok := aliases.local[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: name}]
-	if library == "" || !ok || use.ambiguous {
+	if library == "" || !ok || use.ambiguous || !use.libraryEligible {
 		return nil
 	}
 	export, ok := strings.CutPrefix(use.source, library+"::")
@@ -110,7 +97,7 @@ func rustLibraryResultOwner(g graph.Store, aliases *rustTypeAliasIndex, caller *
 		if edge.Kind != graph.EdgeImports || edge.Meta["rust_library_use"] != "public" {
 			continue
 		}
-		for _, b := range parseRustUseBindings(rustLibraryUseEvidence(edge)) {
+		for _, b := range parseRustUseBindings(rustNamedTypeUseEvidence(edge)) {
 			if b.local == export {
 				if source != "" {
 					return nil
