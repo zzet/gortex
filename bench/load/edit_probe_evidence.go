@@ -532,8 +532,10 @@ func checkEditProbeAcknowledgement(status map[string]any, receipt, requestedFiel
 }
 
 // Callers stay strict unless the original committed ACK and receipt establish
-// no-wait eligibility (editProbeCountedNoWait). The producer must still attest
-// the skipped phase.
+// no-wait eligibility: editProbeCountedNoWait for a single-file receipt, and
+// for batch members the batch rule in edit_probe_batch.go (a local ACK whose
+// request did not require fresh, matched by batchAcknowledgementMatches). The
+// producer must still attest the skipped phase.
 func checkEditProbeAcknowledgementWithWaitDisposition(status map[string]any, receipt, requestedField string, sharedAcknowledgement map[string]any, parseMayBeInapplicable, countedNoWait bool) editProbeAccounting {
 	out := editProbeAccounting{State: "unavailable"}
 	fail := func(reason string) { out.Reasons = append(out.Reasons, reason) }

@@ -107,7 +107,7 @@ func (s *Server) resolveSymbolID(ctx context.Context, id string) string {
 	if s.multiIndexer != nil {
 		cwd := SessionCWDFromContext(ctx)
 		if cwd != "" {
-			if _, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd); ok && prefix != "" {
+			if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
 				if cand := prefix + "/" + id; reader.GetNode(cand) != nil {
 					return cand
 				}

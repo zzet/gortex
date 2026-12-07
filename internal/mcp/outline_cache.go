@@ -85,11 +85,11 @@ func (s *Server) outlineCacheKey(reader graph.Reader, scope graph.NodeScope, bou
 	key.epoch = s.analysisEpoch
 	key.generation = s.analysisGeneration.GenerationID
 	key.ready = s.analysisGenerationReady
-	current := s.analysisEpoch > 0 && s.communitiesToken.analysisRevision == writer.AnalysisMutationRevision() && s.communitiesToken.edgeIdentity == s.graph.EdgeIdentityRevisions()
+	current := s.analysisRevisionCurrentLocked(writer)
 	hotReady := s.hotspotsReady
 	s.analysisMu.RUnlock()
 	// Do not turn a transient failed/lazy materialization into a permanent
-	// empty answer. Before the first analysis, absence retains legacy behavior.
+	// empty answer. Pending responses are returned without being cached.
 	if current && !hotReady {
 		return outlineResponseKey{}, false
 	}

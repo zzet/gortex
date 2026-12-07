@@ -294,7 +294,7 @@ func TestCheckoutAdmissionPreservesPrefixCatalogFailure(t *testing.T) {
 	stack := newViewStack(t)
 	var catalogErr error
 	called := false
-	workspace, project, prefix, served, err := stack.srv.scopeForAutomaticCheckoutWithPrefix(
+	scope, err := stack.srv.scopeForAutomaticCheckoutWithPrefix(
 		context.Background(), stack.worktreeRoot, func(_ context.Context, checkout store_sqlite.Checkout) (string, error) {
 			called = true
 			require.Equal(t, viewTestWorktree, checkout.CheckoutID, "checkout lookup must succeed before this injected catalog failure")
@@ -308,12 +308,10 @@ func TestCheckoutAdmissionPreservesPrefixCatalogFailure(t *testing.T) {
 			return result, lookupErr
 		})
 	require.True(t, called)
-	require.False(t, served)
-	require.Empty(t, workspace)
-	require.Empty(t, project)
-	require.Empty(t, prefix)
+	require.True(t, scope.registered, "a failed family lookup still preserves checkout ownership")
+	require.Equal(t, cwdScope{}, scope.cwdScope)
 	require.Equal(t, catalogErr, err, "catalog failure must not become false,nil/untracked")
-	served, err = stack.srv.CheckoutServesCWDChecked(context.Background(), stack.worktreeRoot)
+	served, err := stack.srv.CheckoutServesCWDChecked(context.Background(), stack.worktreeRoot)
 	require.NoError(t, err)
 	require.True(t, served)
 }

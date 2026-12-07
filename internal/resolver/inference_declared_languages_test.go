@@ -61,10 +61,11 @@ func hasOverrides(g *graph.Graph, from string) bool {
 // pair also produced wrong "overrides" links for the matching methods.
 //
 // The guess is off only where the extractor records the declaration as an
-// "implements" edge. Java, Kotlin, Swift and the others record it as a
+// "implements" edge: C#, VB.NET, PHP, Rust, Razor, and Kotlin, Dart and
+// Objective-C (#1760). Java, Swift, Scala and the others record it as a
 // reference, so for them the guess is still the only source and stays on.
 func TestInferImplementsOnlyWhereTheLanguageMatchesByShape(t *testing.T) {
-	for _, language := range []string{"csharp", "vbnet", "php", "rust"} {
+	for _, language := range []string{"csharp", "vbnet", "php", "rust", "razor", "kotlin", "dart", "objc"} {
 		g, typ, iface := declaredImplementsGraph(language)
 		r := New(g)
 		assert.Zero(t, r.InferImplements(), language)
@@ -75,7 +76,7 @@ func TestInferImplementsOnlyWhereTheLanguageMatchesByShape(t *testing.T) {
 			"%s: a per-save pass makes the same decision as the whole pass", language)
 	}
 
-	for _, language := range []string{"go", "typescript", "python", "java", "kotlin", "swift", "dart", "scala", "objc", ""} {
+	for _, language := range []string{"go", "typescript", "python", "java", "swift", "scala", ""} {
 		g, typ, iface := declaredImplementsGraph(language)
 		assert.Equal(t, 1, New(g).InferImplements(), "language %q", language)
 		assert.True(t, hasImplements(g, typ, iface), "language %q: satisfying the method set is implementing", language)

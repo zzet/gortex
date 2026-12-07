@@ -33,7 +33,7 @@ func (s *Server) outlineHotspots() []analysis.HotspotEntry {
 	writer, _ := s.analysisGenerationBackends()
 	if writer != nil {
 		s.analysisMu.RLock()
-		if s.analysisEpoch > 0 && s.hotspotsReady && s.communitiesToken.analysisRevision == writer.AnalysisMutationRevision() && s.communitiesToken.edgeIdentity == s.graph.EdgeIdentityRevisions() {
+		if s.hotspotsReady && s.analysisRevisionCurrentLocked(writer) {
 			result := s.hotspots
 			s.analysisMu.RUnlock()
 			return result

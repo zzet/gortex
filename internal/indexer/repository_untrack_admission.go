@@ -71,14 +71,16 @@ func (mi *MultiIndexer) fenceLegacyRepositoryUntrack(prefix string) error {
 // Ordinary registry withdrawal and completed cleanup belong to the caller
 // after the storage operation reports a durable commit.
 type repositoryUntrackAdmission struct {
-	owner       *MultiIndexer
-	expected    prefixOwnerWitness
-	indexer     *Indexer
-	coordinator *repositoryMutationCoordinator
-	drained     <-chan struct{}
-	done        chan struct{}
-	committed   bool // guarded by coordinator.mu
-	finalizing  bool // guarded by coordinator.mu
+	owner           *MultiIndexer
+	expected        prefixOwnerWitness
+	indexer         *Indexer
+	coordinator     *repositoryMutationCoordinator
+	drained         <-chan struct{}
+	done            chan struct{}
+	refreshEligible bool // the previously attached lane had work at admission
+	drainVerified   bool // guarded by coordinator.mu
+	committed       bool // guarded by coordinator.mu
+	finalizing      bool // guarded by coordinator.mu
 }
 
 func (mi *MultiIndexer) beginRepositoryUntrackAdmission(expected prefixOwnerWitness) (*repositoryUntrackAdmission, error) {
@@ -88,6 +90,7 @@ func (mi *MultiIndexer) beginRepositoryUntrackAdmission(expected prefixOwnerWitn
 	mi.mu.RLock()
 	idx := mi.indexers[expected.prefix]
 	mi.mu.RUnlock()
+	attached := idx.attachedRepositoryMutationCoordinator()
 	c, current := mi.repositoryMutationCoordinatorForTeardownSnapshot(expected.prefix, expected.meta, idx)
 	if !current {
 		return nil, errPrefixOwnerChanged
@@ -116,6 +119,7 @@ func (mi *MultiIndexer) beginRepositoryUntrackAdmission(expected prefixOwnerWitn
 	a := &repositoryUntrackAdmission{
 		owner: mi, expected: expected, indexer: idx, coordinator: c,
 		drained: c.workDrainLocked(), done: make(chan struct{}),
+		refreshEligible: attached == c && c.workCount > 0,
 	}
 	c.untrackAdmission = a
 	return a, nil
@@ -151,20 +155,47 @@ func (a *repositoryUntrackAdmission) verify(commit bool) error {
 	defer mi.repositoryMutationMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if mi.repos[a.expected.prefix] != a.expected.meta || mi.indexers[a.expected.prefix] != a.indexer ||
-		mi.repositoryMutations[a.expected.prefix] != c || c.untrackAdmission != a {
+	prefix := a.expected.prefix
+	if mi.indexers[prefix] != a.indexer || mi.repositoryMutations[prefix] != c || c.untrackAdmission != a {
+		return errPrefixOwnerChanged
+	}
+	current := mi.repos[prefix]
+	if current != a.expected.meta && (commit || !a.canAdoptDrainedMetadataLocked(current)) {
 		return errPrefixOwnerChanged
 	}
 	if c.workCount != 0 {
-		return fmt.Errorf("indexer: repository mutations for %s are still draining", a.expected.prefix)
+		return fmt.Errorf("indexer: repository mutations for %s are still draining", prefix)
 	}
 	if commit {
 		c.closeAndDrainLocked()
 		a.committed = true
-	} else if c.closed || mi.lifecycleClosed {
+		return nil
+	}
+	if c.closed || mi.lifecycleClosed {
 		return errMultiIndexerClosed
 	}
+	if !a.drainVerified {
+		// The pre-SQL wait and all later checks require this exact snapshot.
+		a.expected.meta = current
+		a.drainVerified = true
+	}
 	return nil
+}
+
+// An already-admitted mutation can refresh the immutable metadata without
+// replacing its registration. Only the first successful drain check can
+// accept that refresh, using the exact registered Indexer and lane verified
+// by the caller. Legacy teardown snapshots have no such owner authority.
+func (a *repositoryUntrackAdmission) canAdoptDrainedMetadataLocked(current *RepoMetadata) bool {
+	old := a.expected.meta
+	c := a.coordinator
+	return a.refreshEligible && !a.drainVerified && !a.committed && !a.finalizing &&
+		!c.closed && !a.owner.lifecycleClosed && c.cleanupReservation == nil &&
+		a.owner.pendingRepositoryUntracks[a.expected.prefix] == nil &&
+		a.indexer != nil && a.indexer.repositoryMutationOwner == a.owner && a.indexer.repoPrefix == a.expected.prefix &&
+		old.Identity != nil && current != nil && current.Identity == old.Identity &&
+		current.RepoPrefix == a.expected.prefix && current.RootPath == a.expected.root &&
+		current.IsWorktree == old.IsWorktree
 }
 
 // claimFinalization gives exactly one caller the postcommit continuation. A

@@ -5,6 +5,7 @@ package gitstate
 import (
 	"fmt"
 	"io/fs"
+	"os"
 	"strings"
 	"unsafe"
 
@@ -33,6 +34,21 @@ func pathIdentity(path string, _ fs.FileInfo) (volumeKind, volumeToken, identity
 		return VolumeKindUnsupported, "", ""
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
+	return handleIdentity(handle)
+}
+
+// OpenFileIdentity includes the creation time because Windows can reuse file IDs.
+func OpenFileIdentity(f *os.File) string {
+	h := windows.Handle(f.Fd())
+	_, _, id := handleIdentity(h)
+	var stat windows.ByHandleFileInformation
+	if id == "" || windows.GetFileInformationByHandle(h, &stat) != nil || stat.CreationTime == (windows.Filetime{}) {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d:%d", id, stat.CreationTime.HighDateTime, stat.CreationTime.LowDateTime)
+}
+
+func handleIdentity(handle windows.Handle) (volumeKind, volumeToken, identity string) {
 	var info windowsFileIDInfo
 	if err := windows.GetFileInformationByHandleEx(handle, windows.FileIdInfo,
 		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
@@ -58,3 +74,5 @@ func windowsIdentityPath(path string) string {
 	}
 	return `\\?\` + path
 }
+
+func openIdentityFile(path string) (*os.File, error) { return os.Open(path) }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -174,9 +173,7 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	// Activate actual SQLite reader holders only in the checked summary bundle,
 	// after the request has independently selected its canonical file view.
 	var holders sync.WaitGroup
-	// The on-disk interactive pool opened by store_sqlite.Open is capped
-	// at eight or the CPU count, whichever is smaller.
-	count := min(runtime.NumCPU(), 8)
+	count := sqliteInteractivePoolCapacity()
 	interactivePool := func() (inUse, waits int64) {
 		var sample viewmetrics.Snapshot
 		sql.AppendReaderPoolMetrics(&sample)
