@@ -3809,7 +3809,7 @@ func (r *Resolver) cachedFindNodesByNameInRepo(name, repo string) []*graph.Node 
 // have no module path embedded in the ID.
 func (r *Resolver) buildDepModuleIndex() {
 	by := make(map[string][]depModuleEntry)
-	for n := range graph.RepoNodeIdentitiesSeq(r.graph, nil, graph.KindContract) {
+	for n := range graph.DependencyModuleIdentitiesSeq(r.graph) {
 		if !strings.HasPrefix(n.ID, "dep::") {
 			continue
 		}

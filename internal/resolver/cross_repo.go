@@ -1513,7 +1513,7 @@ func (cr *CrossRepoResolver) buildDirIndexes() {
 // importing file's own go.mod.
 func (cr *CrossRepoResolver) buildDepModuleIndex() {
 	by := make(map[string][]depModuleEntry)
-	for n := range graph.RepoNodeIdentitiesSeq(cr.graph, nil, graph.KindContract) {
+	for n := range graph.DependencyModuleIdentitiesSeq(cr.graph) {
 		if !strings.HasPrefix(n.ID, "dep::") {
 			continue
 		}
