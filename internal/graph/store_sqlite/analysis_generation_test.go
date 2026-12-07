@@ -68,12 +68,8 @@ func buildMinimalAnalysisGeneration(t *testing.T, store *Store, prefix string, c
 	return generationID
 }
 
-func TestAnalysisGenerationActivationAndBoundedQueries(t *testing.T) {
-	store, err := Open(filepathForAnalysisTest(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+func buildAnalysisQueryFixture(t *testing.T, store *Store) int64 {
+	t.Helper()
 	revision := store.AnalysisMutationRevision()
 	header := graph.AnalysisGenerationHeader{
 		FormatVersion: 91, NodeCount: 3, CommunityCount: 2, ProcessCount: 1, ConceptCount: 3,
@@ -120,6 +116,16 @@ func TestAnalysisGenerationActivationAndBoundedQueries(t *testing.T) {
 		t.Fatalf("sealed component accepted append: accepted=%v err=%v", accepted, err)
 	}
 	requireAnalysisAccepted(t)(store.ActivateAnalysisGeneration(revision, generationID))
+	return generationID
+}
+
+func TestAnalysisGenerationActivationAndBoundedQueries(t *testing.T) {
+	store, err := Open(filepathForAnalysisTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	generationID := buildAnalysisQueryFixture(t, store)
 
 	gotHeader, found, err := store.LoadActiveAnalysisHeader(91)
 	if err != nil || !found {
@@ -202,6 +208,80 @@ func TestAnalysisGenerationActivationAndBoundedQueries(t *testing.T) {
 	}
 }
 
+func TestLoadActiveAnalysisHeaderDoesNotRequireWriter(t *testing.T) {
+	store, err := Open(filepathForAnalysisTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const readerWait = 3 * time.Second
+	var done chan struct{}
+	defer func() {
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(readerWait):
+				t.Error("active header reader remained blocked after writer release; leaving the fixture store open")
+				return
+			}
+		}
+		if err := store.Close(); err != nil {
+			t.Errorf("close fixture store: %v", err)
+		}
+	}()
+	const format = 77
+	generation := buildMinimalAnalysisGeneration(t, store, "ready", 0, true)
+	want, found, err := store.LoadActiveAnalysisHeader(format)
+	if err != nil || !found || want.GenerationID != generation || want.NodeCount != 1 {
+		t.Fatalf("healthy baseline header = %+v, found = %v, err = %v, want ready generation %d", want, found, err, generation)
+	}
+	if !store.analysisGenerationPresent {
+		t.Fatal("ready generation did not set the mutation latch")
+	}
+
+	store.writeMu.Lock()
+	// The disk writer pool has one connection and uses _txlock=immediate.
+	// Holding its transaction also rules out waiting for a SQLite writer
+	// through a path that skips writeMu.
+	writer, err := store.writerDB.BeginTx(t.Context(), nil)
+	if err != nil {
+		store.writeMu.Unlock()
+		t.Fatal(err)
+	}
+	defer func() {
+		err := writer.Rollback()
+		store.writeMu.Unlock()
+		if err != nil {
+			t.Errorf("release fixture writer: %v", err)
+		}
+	}()
+	type result struct {
+		header graph.AnalysisGenerationHeader
+		found  bool
+		err    error
+	}
+	read := make(chan result, 1)
+	started := make(chan struct{})
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		header, found, err := store.LoadActiveAnalysisHeader(format)
+		read <- result{header, found, err}
+	}()
+	<-started
+	select {
+	case got := <-read:
+		if got.err != nil || !got.found || got.header != want {
+			t.Fatalf("header = %+v, found = %v, err = %v, want %+v", got.header, got.found, got.err, want)
+		}
+		if !store.analysisGenerationPresent {
+			t.Fatal("healthy read cleared the mutation latch")
+		}
+	case <-time.After(readerWait):
+		t.Fatal("healthy active header did not return while writeMu and a SQLite writer transaction were held")
+	}
+}
+
 func TestAnalysisGenerationCorruptionClearsActivePointer(t *testing.T) {
 	store, err := Open(filepathForAnalysisTest(t))
 	if err != nil {
@@ -224,6 +304,152 @@ func TestAnalysisGenerationCorruptionClearsActivePointer(t *testing.T) {
 	}
 	if active != 0 || state != analysisGenerationStale {
 		t.Fatalf("corrupt generation active=%d state=%d", active, state)
+	}
+}
+
+func TestLoadActiveAnalysisHeaderRepairsMalformedFormatVersion(t *testing.T) {
+	cases := []struct {
+		name       string
+		version    any
+		valueType  string
+		shouldDrop bool
+	}{
+		{name: "negative_integer", version: int64(-1), valueType: "integer", shouldDrop: true},
+		{name: "oversized_integer", version: int64(1) << 32, valueType: "integer", shouldDrop: true},
+		{name: "noninteger_text", version: "invalid-version", valueType: "text", shouldDrop: true},
+		{name: "valid_unsupported_integer", version: (int64(1) << 32) - 1, valueType: "integer"},
+	}
+	const requested = 77
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := Open(filepathForAnalysisTest(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			generation := buildMinimalAnalysisGeneration(t, store, "header", 0, true)
+			if header, found, err := store.LoadActiveAnalysisHeader(requested); err != nil || !found || header.GenerationID != generation {
+				t.Fatalf("initial active header=%+v found=%v err=%v", header, found, err)
+			}
+
+			if _, err := store.writerDB.Exec(`UPDATE analysis_generations SET format_version = ? WHERE view_gen = ? AND generation_id = ?`, tc.version, store.viewGen, generation); err != nil {
+				t.Fatal(err)
+			}
+			var valueType string
+			var persisted any
+			if err := store.db.QueryRow(`
+				SELECT typeof(g.format_version), g.format_version
+				FROM analysis_active_generation a
+				JOIN analysis_generations g ON g.generation_id = a.generation_id
+				WHERE a.view_gen = ? AND a.slot = 1 AND a.generation_id = ?`, store.viewGen, generation).Scan(&valueType, &persisted); err != nil {
+				t.Fatal(err)
+			}
+			if valueType != tc.valueType || persisted != tc.version {
+				t.Fatalf("same active pointer stores %v (%s), want %v (%s)", persisted, valueType, tc.version, tc.valueType)
+			}
+
+			_, found, err := store.LoadActiveAnalysisHeader(requested)
+			wantPointers, wantState := 1, analysisGenerationReady
+			if tc.shouldDrop {
+				wantPointers, wantState = 0, analysisGenerationStale
+				if found || !errors.Is(err, graph.ErrAnalysisGenerationCorrupt) {
+					t.Errorf("malformed active header found=%v err=%v, want typed corruption after repair", found, err)
+				}
+			} else if found || err != nil {
+				t.Errorf("valid unsupported header found=%v err=%v, want clean miss", found, err)
+			}
+			pointers := scalarInt(t, store.db, `SELECT COUNT(*) FROM analysis_active_generation WHERE view_gen = ? AND slot = 1 AND generation_id = ?`, store.viewGen, generation)
+			state := scalarInt(t, store.db, `SELECT state FROM analysis_generations WHERE view_gen = ? AND generation_id = ?`, store.viewGen, generation)
+			if pointers != wantPointers || state != wantState || store.analysisGenerationPresent != (wantPointers != 0) {
+				t.Errorf("active pointer count=%d state=%d latch=%v, want %d/%d/%v", pointers, state, store.analysisGenerationPresent, wantPointers, wantState, wantPointers != 0)
+			}
+		})
+	}
+}
+
+func TestCorruptActiveAnalysisRepairKeepsReplacement(t *testing.T) {
+	store, err := Open(filepathForAnalysisTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wait = 3 * time.Second
+	var done chan struct{}
+	defer func() {
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(wait):
+				t.Error("corrupt active header repair remained blocked; leaving the fixture store open")
+				return
+			}
+		}
+		if err := store.Close(); err != nil {
+			t.Errorf("close fixture store: %v", err)
+		}
+	}()
+	corrupt := buildMinimalAnalysisGeneration(t, store, "corrupt", 0, true)
+	replacement := buildMinimalAnalysisGeneration(t, store, "replacement", 0, false)
+	if _, err := store.writerDB.Exec(`DELETE FROM analysis_generation_components WHERE generation_id = ? AND component = ?`, corrupt, string(graph.AnalysisComponentNodes)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause only the repair, after it found corruption and before it takes
+	// writeMu. The real activation path can replace the pointer in that gap.
+	readCtx, cancelRead := context.WithCancel(t.Context())
+	defer cancelRead()
+	atRepair, resume := make(chan struct{}), make(chan struct{})
+	previous := store.writeMu.admit.Load()
+	admit := func(ctx context.Context) error {
+		if ctx != readCtx {
+			if previous != nil {
+				return (*previous)(ctx)
+			}
+			return nil
+		}
+		close(atRepair)
+		select {
+		case <-resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	store.writeMu.admit.Store(&admit)
+	defer store.writeMu.admit.Store(previous)
+	result := make(chan error, 1)
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		_, found, err := store.WithReadContext(readCtx).LoadActiveAnalysisHeader(77)
+		if found {
+			err = fmt.Errorf("corrupt snapshot was returned as found: %v", err)
+		}
+		result <- err
+	}()
+	select {
+	case <-atRepair:
+	case err := <-result:
+		t.Fatalf("corrupt header returned before repair admission: %v", err)
+	case <-time.After(wait):
+		t.Fatal("corrupt header did not reach repair admission")
+	}
+	activateCtx, cancelActivate := context.WithTimeout(t.Context(), wait)
+	defer cancelActivate()
+	requireAnalysisAccepted(t)(store.BindAnalysisWriteContext(activateCtx).ActivateAnalysisGeneration(store.AnalysisMutationRevision(), replacement))
+	close(resume)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("superseded repair should return a clean miss: %v", err)
+		}
+	case <-time.After(wait):
+		t.Fatal("superseded repair did not return after release")
+	}
+	if state := scalarInt(t, store.db, `SELECT state FROM analysis_generations WHERE generation_id = ?`, corrupt); state != analysisGenerationReady {
+		t.Fatalf("superseded repair changed the previous generation state to %d", state)
+	}
+	if header, found, err := store.LoadActiveAnalysisHeader(77); err != nil || !found || header.GenerationID != replacement || !store.analysisGenerationPresent {
+		t.Fatalf("replacement header=%+v found=%v err=%v latch=%v", header, found, err, store.analysisGenerationPresent)
 	}
 }
 
