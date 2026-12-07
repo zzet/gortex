@@ -81,6 +81,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("llm-buzz preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(buzz))
 	}
 
+	ir := Config{Provider: "impact-relay"}
+	cp, ok = ir.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.impact-relay.com/v1" || cp.Model != "deepseek-v4.1-flash-free" || cp.APIKeyEnv != "IMPACT_RELAY_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(ir) != ProfileFrontier {
+		t.Errorf("impact-relay preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ir))
+	}
+
 	lt := Config{Provider: "llmtr"}
 	cp, ok = lt.ActiveCustom()
 	if !ok || cp.BaseURL != "https://llmtr.com/v1" || cp.Model != "qwen/qwen3.8-flash" || cp.APIKeyEnv != "LLMTR_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(lt) != ProfileFrontier {
