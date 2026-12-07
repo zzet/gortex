@@ -120,7 +120,13 @@ func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 							release()
 							require.NoError(t, commitErr)
 							require.Greater(t, commit.commitSeq, entry.commitSeq)
-							require.NotSame(t, entry, liveEntry(pendingFileProjections, path))
+							current := liveEntry(pendingFileProjections, path)
+							require.NotSame(t, entry, current)
+							if transition == "peer_same_bytes" {
+								require.NotNil(t, current, "the peer must publish a live replacement")
+								require.Equal(t, commit.commitSeq, current.sourceCommitSeq)
+								require.Equal(t, entry.rawHash, current.rawHash, "the physical owner changed with identical bytes")
+							}
 						}
 						require.ErrorIs(t, validateRequestProjections(ctx), projectionSuperseded)
 					}) {
@@ -156,6 +162,16 @@ func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 				}
 				if transition != "unchanged" {
 					require.ErrorIs(t, validateRequestProjections(context.WithoutCancel(first)), projectionSuperseded, "completion must not revive the old selection")
+				}
+				switch transition {
+				case "peer_same_bytes":
+					require.NoError(t, ctx.Err())
+					require.True(t, time.Now().Before(deadline), "the refusal must arrive inside the original projection allowance")
+					require.NotContains(t, resultText(result), `"edges"`, "refusal must not carry a successful graph")
+					require.NotContains(t, resultText(result), "main.go::Caller", "refusal must not leak the refused edge")
+					requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
+				case "expired_allowance", "active_enrichment":
+					require.False(t, metadataTransientRefusal(result), "expired or effectful caller attempt must not grant retry authority")
 				}
 			})
 		}

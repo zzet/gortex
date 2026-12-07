@@ -2,13 +2,17 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/query"
 )
 
 // TestFindHotspots_PendingBeforeFirstAnalysisPass pins the on-demand
@@ -68,22 +72,96 @@ func seedHotspotNodes(t *testing.T, srv *Server, n int) {
 	}
 }
 
-// With an explicit threshold the handler computes synchronously, so it
-// must not be gated on the background pass.
-func TestFindHotspots_ExplicitThresholdSkipsPendingGate(t *testing.T) {
-	srv, _ := setupTestServer(t)
-	seedHotspotNodes(t, srv, 12)
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "analyze"
-	req.Params.Arguments = map[string]any{
-		"threshold": 0.0 + 500.0, // no survivor can pass; synchronous verdict
+// Each consumer must start analysis itself. A call to another tool must not
+// be needed to turn a cold result into the published ranking.
+func TestHotspotConsumersStartAnalysis(t *testing.T) {
+	for _, surface := range []string{"god-nodes", "surprises", "report", "get_architecture", "get_repo_outline", "gortex_wakeup", "explicit"} {
+		t.Run(surface, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "ledger.go::Post", Name: "Post", FilePath: "ledger.go", Language: "go", Kind: graph.KindFunction})
+			for i := range 15 {
+				name := fmt.Sprintf("Caller%d", i)
+				caller := "ledger.go::" + name
+				g.AddNode(&graph.Node{ID: caller, Name: name, FilePath: "ledger.go", Language: "go", Kind: graph.KindFunction})
+				g.AddEdge(&graph.Edge{From: caller, To: "ledger.go::Post", Kind: graph.EdgeCalls})
+			}
+			srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
+			t.Cleanup(srv.DrainBackground)
+			read := func() map[string]any {
+				switch surface {
+				case "god-nodes":
+					return readResource(t, srv.handleResourceGodNodes, "gortex://god-nodes")
+				case "surprises":
+					return readResource(t, srv.handleResourceSurprises, "gortex://surprises")
+				case "report":
+					return readResource(t, srv.handleResourceReport, "gortex://report")
+				}
+				handler := srv.handleFindHotspots
+				req := mcplib.CallToolRequest{}
+				args := map[string]any{"format": "json"}
+				switch surface {
+				case "get_architecture":
+					handler = srv.handleGetArchitecture
+				case "get_repo_outline":
+					handler = srv.handleGetRepoOutline
+				case "gortex_wakeup":
+					handler = srv.handleGortexWakeup
+				case "explicit":
+					args["threshold"] = 0.1
+				}
+				req.Params.Arguments = args
+				result, err := handler(t.Context(), req)
+				require.NoError(t, err)
+				require.False(t, result.IsError)
+				return decodeJSONResult(t, result)
+			}
+			cold := read()
+			require.Equal(t, "analysis_pending", cold["status"])
+			require.Positive(t, cold["retry_after_seconds"])
+			require.NotEmpty(t, cold["message"])
+			switch surface {
+			case "god-nodes":
+				require.Equal(t, []any{}, cold["god_nodes"])
+			case "surprises":
+				require.Equal(t, []any{}, cold["cross_community_hubs"])
+			case "explicit":
+				require.Equal(t, []any{}, cold["hotspots"])
+			case "report":
+				require.Contains(t, cold["pending_fields"], "hotspots")
+				require.EqualValues(t, 16, cold["total_nodes"])
+				require.Nil(t, cold["hotspots"])
+			case "get_architecture", "get_repo_outline":
+				require.Contains(t, cold["pending_fields"], "hotspots")
+				require.NotEmpty(t, cold["summary"])
+				require.Equal(t, []any{}, cold["hotspots"])
+			case "gortex_wakeup":
+				require.Contains(t, cold["pending_fields"], "hotspots")
+				require.Contains(t, cold["markdown"], "Retry in")
+				require.Contains(t, cold["markdown"], "16 indexed symbols")
+			}
+			require.Eventually(t, srv.analysisSnapshotStillCurrent, 5*time.Second, 10*time.Millisecond)
+			warm := read()
+			require.NotContains(t, warm, "status")
+			switch surface {
+			case "god-nodes":
+				require.NotEmpty(t, warm["god_nodes"])
+			case "surprises":
+				require.Contains(t, warm, "cross_community_hubs")
+			case "report":
+				require.Positive(t, warm["hotspots"])
+			case "gortex_wakeup":
+				require.Contains(t, warm["markdown"], "`Post`")
+			case "explicit":
+				require.NotEmpty(t, warm["hotspots"])
+				req := makeReq("analyze", map[string]any{"threshold": 500.0, "format": "json"})
+				result, err := srv.handleFindHotspots(t.Context(), req)
+				require.NoError(t, err)
+				empty := decodeJSONResult(t, result)
+				require.NotContains(t, empty, "status")
+				require.EqualValues(t, 0, empty["total"])
+			default:
+				require.NotEmpty(t, warm["hotspots"])
+			}
+		})
 	}
-	res, err := srv.handleFindHotspots(context.Background(), req)
-	require.NoError(t, err)
-	require.False(t, res.IsError)
-
-	payload := decodeJSONResult(t, res)
-	require.NotContains(t, payload, "status",
-		"an explicit-threshold run is synchronous and must not report analysis_pending")
-	require.Equal(t, float64(0), payload["total"])
 }

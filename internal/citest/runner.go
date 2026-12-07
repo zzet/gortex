@@ -21,7 +21,10 @@ var raceFlags = []string{"-race", "-gcflags=modernc.org/sqlite/lib=-race=false",
 var coverFlags = []string{"-cover", "-covermode=atomic"}
 var darwinRaceTests = regexp.MustCompile(`Watch|Storm|Realtime|Poller`)
 
-const testBudget = 35 * time.Minute
+const (
+	testBudget               = 35 * time.Minute
+	darwinExtendedTestBudget = 55 * time.Minute
+)
 
 var ErrTestsFailed = errors.New("CI tests failed")
 
@@ -484,6 +487,18 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 	j.printf("%s: done in %.0fs\n", tag, time.Since(started).Seconds())
 	return nil
 }
+func partitionBudget(opts RunOptions, parts []Partition, goos string) time.Duration {
+	if opts.Budget != 0 {
+		return opts.Budget
+	}
+	if opts.SelectionFile != "" && opts.Target == "macos-latest" && goos == "darwin" && !opts.Race && !opts.Windows &&
+		len(parts) == 1 &&
+		(opts.Partition == "mcp" || parts[0].Group == darwinRacePartition || parts[0].Group == "indexer" && parts[0].Count > 1) {
+		return darwinExtendedTestBudget
+	}
+	return testBudget
+}
+
 func newJob(ctx context.Context, opts RunOptions, planner *Planner) (*job, error) {
 	base := envValue(opts.Env, "RUNNER_TEMP")
 	if base == "" {
@@ -518,15 +533,11 @@ func newJob(ctx context.Context, opts RunOptions, planner *Planner) (*job, error
 	if opts.Windows {
 		env = withEnv(env, map[string]string{"GOTMPDIR": root})
 	}
-	budget := opts.Budget
-	if budget == 0 {
-		budget = testBudget
-	}
 	output := opts.Output
 	if output == nil {
 		output = os.Stdout
 	}
-	return &job{ctx: ctx, root: planner.Root, scratch: scratch, env: env, race: opts.Race, windows: opts.Windows, workers: opts.Workers, deadline: time.Now().Add(budget), stdout: output, durations: map[string]float64{}}, nil
+	return &job{ctx: ctx, root: planner.Root, scratch: scratch, env: env, race: opts.Race, windows: opts.Windows, workers: opts.Workers, deadline: time.Now().Add(opts.Budget), stdout: output, durations: map[string]float64{}}, nil
 }
 func RunPartition(ctx context.Context, opts RunOptions) (report Report, err error) {
 	policy, err := LoadPolicy()
@@ -543,13 +554,14 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	if opts.Partition == darwinRacePartition && (runtime.GOOS != "darwin" || opts.Windows) {
 		return report, fmt.Errorf("indexer-race requires native macOS")
 	}
-	split := opts.SelectionFile != "" && policy.ownsUbuntuSplit(opts.Target)
-	if split && (opts.Partition == "rest" || opts.Partition == ubuntuSplitPartition) &&
-		(runtime.GOOS != "linux" || opts.Windows) {
-		return report, fmt.Errorf("selected Ubuntu rest job requires native Linux")
+	splitGOOS := policy.restCLIBenchGOOS(opts.Target)
+	split := opts.SelectionFile != "" && splitGOOS != ""
+	if split && (opts.Partition == "rest" || opts.Partition == restCLIBenchPartition) &&
+		(runtime.GOOS != splitGOOS || opts.Windows) {
+		return report, fmt.Errorf("selected %s rest job requires native %s", opts.Target, splitGOOS)
 	}
-	if opts.Partition == ubuntuSplitPartition && !split {
-		return report, fmt.Errorf("%s requires a native Ubuntu selection", ubuntuSplitPartition)
+	if opts.Partition == restCLIBenchPartition && !split {
+		return report, fmt.Errorf("%s requires a native Linux or macOS selection", restCLIBenchPartition)
 	}
 	planner := NewPlanner(opts.Root)
 	planner.Env = baseEnv(opts.Env)
@@ -600,6 +612,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	} else if opts.Target != "" {
 		return report, fmt.Errorf("a selection target requires --selection")
 	}
+	opts.Budget = partitionBudget(opts, parts, runtime.GOOS)
 	j, err := newJob(ctx, opts, planner)
 	if err != nil {
 		return report, err
@@ -623,7 +636,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		if part.Group == "rest" {
 			rest := []string{}
 			for _, pkg := range packages {
-				if split && ubuntuSplitOwns(module, pkg) {
+				if split && restCLIBenchOwns(module, pkg) {
 					continue
 				}
 				if !slices.ContainsFunc([]string{"indexer", "mcp", "store"}, func(group string) bool { return large[group] == pkg }) && (selected == nil || selected.has(pkg)) {
@@ -635,15 +648,15 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 					return report, err
 				}
 			}
-		} else if part.Group == ubuntuSplitPartition {
+		} else if part.Group == restCLIBenchPartition {
 			owned := []string{}
 			for _, pkg := range packages {
-				if ubuntuSplitOwns(module, pkg) && (selected == nil || selected.has(pkg)) {
+				if restCLIBenchOwns(module, pkg) && (selected == nil || selected.has(pkg)) {
 					owned = append(owned, pkg)
 				}
 			}
 			if len(owned) == 0 {
-				return report, fmt.Errorf("selected job has none of its Ubuntu CLI or bench packages")
+				return report, fmt.Errorf("selected job has none of its CLI or bench packages")
 			}
 			// runRest runs the bench packages first, then the CLI in its own
 			// guarded namespace, both against this job's own budget.

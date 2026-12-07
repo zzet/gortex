@@ -267,6 +267,12 @@ func (c *committedHolders) preemptAll() int {
 	return len(preempts)
 }
 
+// committedPass reports whether ctx belongs to a committed-tree checkout pass.
+func committedPass(ctx context.Context) bool {
+	scope, ok := semantic.CheckoutCompilerScopeFrom(ctx)
+	return ok && scope.Committed
+}
+
 // committedPreempt returns the preemption of a committed-tree pass, nil for
 // every other load.
 func committedPreempt(ctx context.Context) func() {
@@ -296,6 +302,19 @@ func committedOverlay(ctx context.Context) map[string][]byte {
 // user's GOFLAGS (environment or `go env -w`) is left untouched.
 func noVCSStamping(flags []string) []string {
 	return append(append([]string(nil), flags...), "-buildvcs=false")
+}
+
+// compilerLoadBuildFlags returns the go command flags for loadCompilerProgram:
+// always -trimpath (so plain, bypass, committed, file-scoped, and cold loads
+// share GOCACHE artifacts with runListing and across linked worktrees) plus
+// -buildvcs=false, and a bounded -p=<n> on background committed-tree passes.
+func compilerLoadBuildFlags(ctx context.Context) []string {
+	var flags []string
+	if committedPass(ctx) {
+		flags = append(flags, "-p="+strconv.Itoa(backgroundBuildParallelism()))
+	}
+	flags = append(flags, "-trimpath")
+	return noVCSStamping(flags)
 }
 
 // committedEnv is the environment of a committed-tree pass's go command, nil
@@ -755,6 +774,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	var (
 		pkgs                       []*packages.Package
 		fset                       *token.FileSet
+		passPaths                  *graphPaths
 		externals                  *externalsAttribution
 		objToNode                  map[types.Object]string
 		repoNodes                  []*graph.Node
@@ -805,6 +825,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			clearGoPackageCompilerRoots(pkgs)
 			pkgs = nil
 			fset = nil
+			passPaths = nil
 			if externals != nil {
 				externals.releaseCompilerReferences()
 				externals.moduleByPath = nil
@@ -1047,7 +1068,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// Project compiler state to compact strings before any graph work. SQLite
 	// replaces the repo atomically; the provider mirrors it in a small indexed
 	// map for the in-memory backend and compatibility lookup path.
-	bindings := buildSemanticBindingTypes(pkgs, fset, absRoot, repoPrefix)
+	passPaths = newGraphPathsForPackages(absRoot, repoPrefix, pkgs, closure, fset)
+	bindings := buildSemanticBindingTypesWithPaths(pkgs, fset, passPaths)
 	if checkoutPass {
 		// A generation handle's binding rows describe the files it carries.
 		// Every other file's rows compose from the layers beneath, keyed by
@@ -1142,7 +1164,6 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 
 	// Phase 1: Map definitions.
 	defsStart := time.Now()
-	passPaths := newGraphPaths(absRoot, repoPrefix)
 	for _, pkg := range pkgs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1155,14 +1176,13 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		// a checkout pass's root package parses hundreds of sibling files
 		// for their declarations alone, and their syntax contexts and
 		// definitions were walked for nothing.
-		definitionContexts := buildGoDefinitionContexts(graphVisibleSyntax(pkg.Syntax, fset, absRoot, repoPrefix, nodesByFile))
+		definitionContexts := buildGoDefinitionContexts(graphVisibleSyntaxWithPaths(pkg.Syntax, fset, passPaths, nodesByFile))
 		for ident, obj := range pkg.TypesInfo.Defs {
 			if obj == nil || ident.Pos() == token.NoPos {
 				continue
 			}
 
-			pos := fset.Position(ident.Pos())
-			graphPath := passPaths.of(pos.Filename)
+			pos, graphPath := passPaths.ofPos(fset, ident.Pos())
 			if graphPath == "" {
 				continue
 			}
@@ -1206,7 +1226,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// Once Uses are detached below, packages.Package can release every AST/type
 	// field instead of pinning the compiler heap for the full SQLite apply.
 	stampPlanStart := time.Now()
-	stamps, err := buildGoNodeStamps(ctx, pkgs, fset, absRoot, repoPrefix, nodesByFile)
+	stamps, err := buildGoNodeStampsWithPaths(ctx, pkgs, fset, passPaths, nodesByFile)
 	if err != nil {
 		return nil, err
 	}
@@ -1225,7 +1245,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// The reader is the layer below, not the handle, so no handle lock slice
 	// is taken for it; coverage stays the handle's own.
 	if checkoutPass && checkoutScope.Declarations != nil {
-		mapCheckoutContextDeclarations(pkgs, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations)
+		mapCheckoutContextDeclarations(pkgs, closure, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations)
 	}
 
 	refsStart := time.Now()
@@ -1234,7 +1254,10 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// drops a use outside a function of a file the projection indexes
 	// before it asks the externals attribution for anything.
 	externalNodeIDs := externals.existingNodeIDs(pkgs, objToNode, func(ident *ast.Ident) bool {
-		graphPath := passPaths.of(fset.Position(ident.Pos()).Filename)
+		if ident == nil || !ident.Pos().IsValid() {
+			return false
+		}
+		_, graphPath := passPaths.ofPos(fset, ident.Pos())
 		return graphPath != "" && funcIndexByFile[graphPath] != nil
 	})
 	if err := resolveSlices.with(ctx, func() error {
@@ -1249,8 +1272,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// external string identities only. Clearing each packages.Package afterwards
 	// breaks AST/types/import closures while preserving Name/PkgPath/Module for
 	// the externals metadata map.
-	usePlan, useStats, err := projectGoUsesAndReleaseCompilerStateWithStats(
-		ctx, pkgs, fset, absRoot, repoPrefix, funcIndexByFile, objToNode, externals,
+	usePlan, useStats, err := projectGoUsesAndReleaseCompilerStateWithPaths(
+		ctx, pkgs, fset, passPaths, funcIndexByFile, objToNode, externals,
 	)
 	if err != nil {
 		return nil, err
@@ -1630,7 +1653,8 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		return nil, fmt.Errorf("load packages for %d files: %w", len(requestedFiles), err)
 	}
 
-	rows := buildSemanticBindingTypes(pkgs, fset, absRoot, repoPrefix)
+	filePathsMemo := newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset)
+	rows := buildSemanticBindingTypesWithPaths(pkgs, fset, filePathsMemo)
 	loadedSet := make(map[string]struct{}, len(requestedFiles))
 	for _, filePath := range requestedFiles {
 		loadedSet[filePath] = struct{}{}
@@ -1646,7 +1670,7 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 			if syntax == nil {
 				continue
 			}
-			relPath := relativePath(fset.Position(syntax.Pos()).Filename, absRoot)
+			_, relPath := filePathsMemo.relOfPos(fset, syntax.Pos())
 			if relPath == "" {
 				continue
 			}
@@ -1730,6 +1754,14 @@ func envPositiveInt(key string, def int) int {
 }
 
 func buildSemanticBindingTypes(pkgs []*packages.Package, fset *token.FileSet, absRoot, repoPrefix string) []graph.SemanticBindingType {
+	return buildSemanticBindingTypesWithPaths(pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset))
+}
+
+func buildSemanticBindingTypesWithPaths(pkgs []*packages.Package, fset *token.FileSet, paths *graphPaths) []graph.SemanticBindingType {
+	if paths == nil {
+		return nil
+	}
+	repoPrefix := paths.repoPrefix
 	bySite := make(map[graph.SemanticBindingSite]string)
 	add := func(site graph.SemanticBindingSite, typeName string) {
 		if typeName == "" {
@@ -1748,12 +1780,10 @@ func buildSemanticBindingTypes(pkgs []*packages.Package, fset *token.FileSet, ab
 			if file == nil {
 				continue
 			}
-			pos := fset.Position(file.Pos())
-			relPath := relativePath(pos.Filename, absRoot)
-			if relPath == "" {
+			_, graphPath := paths.ofPos(fset, file.Pos())
+			if graphPath == "" {
 				continue
 			}
-			graphPath := scopedGraphPath(repoPrefix, relPath)
 			ast.Inspect(file, func(node ast.Node) bool {
 				switch decl := node.(type) {
 				case *ast.AssignStmt:
@@ -2118,7 +2148,7 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 	// A compiler load is interactive work: a background warm-up listing
 	// yields to it. A committed tree's load is background work itself: it
 	// neither preempts nor holds back the working copy's warm-up.
-	if committedPreempt(ctx) == nil {
+	if !committedPass(ctx) {
 		defer p.beginCompilerLoad(dir)()
 	}
 	mode := packages.NeedName |
@@ -2150,7 +2180,7 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 		ParseFile:  parseFile,
 		Overlay:    committedOverlay(ctx),
 		Env:        committedEnv(ctx),
-		BuildFlags: noVCSStamping(nil),
+		BuildFlags: compilerLoadBuildFlags(ctx),
 	}
 
 	load := p.packagesLoad
@@ -2222,6 +2252,20 @@ func buildGoNodeStamps(
 	absRoot, repoPrefix string,
 	nodesByFile map[string][]*graph.Node,
 ) (map[string]goNodeStamp, error) {
+	return buildGoNodeStampsWithPaths(ctx, pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset), nodesByFile)
+}
+
+func buildGoNodeStampsWithPaths(
+	ctx context.Context,
+	pkgs []*packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
+	nodesByFile map[string][]*graph.Node,
+) (map[string]goNodeStamp, error) {
+	if paths == nil {
+		return map[string]goNodeStamp{}, nil
+	}
+	repoPrefix := paths.repoPrefix
 	type defEntry struct {
 		line int
 		obj  types.Object
@@ -2239,8 +2283,7 @@ func buildGoNodeStamps(
 			if obj == nil || ident.Pos() == token.NoPos || ident.Name == "" || ident.Name == "_" {
 				continue
 			}
-			pos := fset.Position(ident.Pos())
-			rel := relativePath(pos.Filename, absRoot)
+			pos, rel := paths.relOfPos(fset, ident.Pos())
 			if rel == "" {
 				continue
 			}
@@ -2481,9 +2524,22 @@ func projectGoUsesAndReleaseCompilerStateWithStats(
 	objToNode map[types.Object]string,
 	externals *externalsAttribution,
 ) (*goUsePlan, goUseProjectionStats, error) {
+	return projectGoUsesAndReleaseCompilerStateWithPaths(
+		ctx, pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset), funcIndex, objToNode, externals,
+	)
+}
+
+func projectGoUsesAndReleaseCompilerStateWithPaths(
+	ctx context.Context,
+	pkgs []*packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
+	funcIndex map[string]*fileFuncIndex,
+	objToNode map[types.Object]string,
+	externals *externalsAttribution,
+) (*goUsePlan, goUseProjectionStats, error) {
 	plan := newGoUsePlan(len(pkgs))
 	var stats goUseProjectionStats
-	paths := newGraphPaths(absRoot, repoPrefix)
 	for pkgIndex, pkg := range pkgs {
 		if err := ctx.Err(); err != nil {
 			return nil, stats, err
@@ -2494,7 +2550,7 @@ func projectGoUsesAndReleaseCompilerStateWithStats(
 			continue
 		}
 		uses := len(pkg.TypesInfo.Uses)
-		if !packageMayContainGraphVisibleGoCaller(pkg, fset, absRoot, repoPrefix, funcIndex) {
+		if !packageMayContainGraphVisibleGoCallerWithPaths(pkg, fset, paths, funcIndex) {
 			stats.packagesSkipped++
 			stats.identsSkipped += uses
 			plan.setPackage(pkgIndex, nil)
@@ -2524,6 +2580,10 @@ func projectGoUsesAndReleaseCompilerStateWithStats(
 // conservatively any file carrying a line directive (its identifiers may
 // report positions in another file).
 func graphVisibleSyntax(files []*ast.File, fset *token.FileSet, absRoot, repoPrefix string, nodesByFile map[string][]*graph.Node) []*ast.File {
+	return graphVisibleSyntaxWithPaths(files, fset, newGraphPaths(absRoot, repoPrefix), nodesByFile)
+}
+
+func graphVisibleSyntaxWithPaths(files []*ast.File, fset *token.FileSet, paths *graphPaths, nodesByFile map[string][]*graph.Node) []*ast.File {
 	out := make([]*ast.File, 0, len(files))
 	for _, file := range files {
 		if file == nil {
@@ -2533,8 +2593,8 @@ func graphVisibleSyntax(files []*ast.File, fset *token.FileSet, absRoot, repoPre
 			out = append(out, file)
 			continue
 		}
-		relPath := relativePath(fset.Position(file.Pos()).Filename, absRoot)
-		if relPath != "" && len(nodesByFile[scopedGraphPath(repoPrefix, relPath)]) > 0 {
+		_, graphPath := paths.ofPos(fset, file.Pos())
+		if graphPath != "" && len(nodesByFile[graphPath]) > 0 {
 			out = append(out, file)
 		}
 	}
@@ -2590,6 +2650,15 @@ func packageMayContainGraphVisibleGoCaller(
 	absRoot, repoPrefix string,
 	funcIndex map[string]*fileFuncIndex,
 ) bool {
+	return packageMayContainGraphVisibleGoCallerWithPaths(pkg, fset, newGraphPaths(absRoot, repoPrefix), funcIndex)
+}
+
+func packageMayContainGraphVisibleGoCallerWithPaths(
+	pkg *packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
+	funcIndex map[string]*fileFuncIndex,
+) bool {
 	if len(pkg.Syntax) == 0 {
 		return len(pkg.TypesInfo.Uses) > 0
 	}
@@ -2604,12 +2673,8 @@ func packageMayContainGraphVisibleGoCaller(
 				}
 			}
 		}
-		pos := fset.Position(file.Pos())
-		relPath := relativePath(pos.Filename, absRoot)
-		if relPath == "" {
-			continue
-		}
-		if funcIndex[scopedGraphPath(repoPrefix, relPath)] != nil {
+		_, graphPath := paths.ofPos(fset, file.Pos())
+		if graphPath != "" && funcIndex[graphPath] != nil {
 			return true
 		}
 	}
@@ -2645,8 +2710,7 @@ func resolveGoUseWithPaths(
 	if ident == nil || obj == nil || ident.Pos() == token.NoPos {
 		return resolvedGoUse{}, false
 	}
-	pos := fset.Position(ident.Pos())
-	graphPath := paths.of(pos.Filename)
+	pos, graphPath := paths.ofPos(fset, ident.Pos())
 	if graphPath == "" {
 		return resolvedGoUse{}, false
 	}
@@ -2971,6 +3035,13 @@ func relativePath(absPath, repoRoot string) string {
 	return filepath.ToSlash(rel)
 }
 
+type cgoSourceFile struct {
+	staleFilename string
+	relPath       string
+	graphPath     string
+	absPath       string
+}
+
 // graphPaths memoizes the graph path of a compiler file name for one pass.
 // Every definition and use of a package names one of a few hundred files;
 // deriving the path per identifier (filepath.Rel plus the prefix join)
@@ -2978,10 +3049,111 @@ func relativePath(absPath, repoRoot string) string {
 type graphPaths struct {
 	absRoot, repoPrefix string
 	byFile              map[string]string
+	cgoFiles            map[*token.File]cgoSourceFile
 }
 
 func newGraphPaths(absRoot, repoPrefix string) *graphPaths {
 	return &graphPaths{absRoot: absRoot, repoPrefix: repoPrefix, byFile: make(map[string]string)}
+}
+
+// newGraphPathsForPackages constructs a pass path memo that also remaps
+// cmd/cgo's cached //line directives back to the active checkout's listed
+// GoFiles when a GOCACHE entry was originally generated in another checkout
+// under -trimpath. Pure-Go passes leave cgoFiles nil with zero per-lookup overhead.
+func newGraphPathsForPackages(
+	absRoot, repoPrefix string,
+	pkgs []*packages.Package,
+	closure map[string]*packages.Package,
+	fset *token.FileSet,
+) *graphPaths {
+	p := newGraphPaths(absRoot, repoPrefix)
+	compiledToGoByBase := make(map[string]map[string]string)
+	seen := make(map[*packages.Package]bool)
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil {
+			return
+		}
+		if cur := closure[pkg.PkgPath]; cur != nil {
+			pkg = cur
+		}
+		if seen[pkg] {
+			return
+		}
+		seen[pkg] = true
+		for _, dep := range pkg.Imports {
+			visit(dep)
+		}
+		if pkg.Dir == "" || relativePath(pkg.Dir, absRoot) == "" || sameFiles(pkg.CompiledGoFiles, pkg.GoFiles) {
+			return
+		}
+		pkgDir := filepath.Clean(pkg.Dir)
+		goFileSet := make(map[string]struct{}, len(pkg.GoFiles))
+		goByBase := make(map[string]string, len(pkg.GoFiles))
+		for _, f := range pkg.GoFiles {
+			clean := filepath.Clean(f)
+			goFileSet[clean] = struct{}{}
+			if !filepath.IsAbs(f) || filepath.Clean(filepath.Dir(f)) != pkgDir {
+				continue
+			}
+			if relativePath(f, absRoot) == "" {
+				continue
+			}
+			goByBase[filepath.Base(f)] = f
+		}
+		if len(goByBase) == 0 {
+			return
+		}
+		for _, cf := range pkg.CompiledGoFiles {
+			clean := filepath.Clean(cf)
+			if _, isSource := goFileSet[clean]; isSource {
+				continue
+			}
+			compiledToGoByBase[clean] = goByBase
+		}
+	}
+	for _, pkg := range pkgs {
+		visit(pkg)
+	}
+	for _, pkg := range closure {
+		visit(pkg)
+	}
+	if len(compiledToGoByBase) == 0 || fset == nil {
+		return p
+	}
+	cgoFiles := make(map[*token.File]cgoSourceFile)
+	fset.Iterate(func(tf *token.File) bool {
+		if tf == nil || tf.LineCount() < 4 {
+			return true
+		}
+		goByBase, ok := compiledToGoByBase[filepath.Clean(tf.Name())]
+		if !ok {
+			return true
+		}
+		hdr := tf.Position(tf.LineStart(4))
+		if hdr.Filename == "" || hdr.Filename == tf.Name() {
+			return true
+		}
+		realAbs, ok := goByBase[filepath.Base(filepath.FromSlash(hdr.Filename))]
+		if !ok {
+			return true
+		}
+		rel := relativePath(realAbs, absRoot)
+		if rel == "" {
+			return true
+		}
+		cgoFiles[tf] = cgoSourceFile{
+			staleFilename: hdr.Filename,
+			relPath:       rel,
+			graphPath:     scopedGraphPath(repoPrefix, rel),
+			absPath:       realAbs,
+		}
+		return true
+	})
+	if len(cgoFiles) > 0 {
+		p.cgoFiles = cgoFiles
+	}
+	return p
 }
 
 // of returns scopedGraphPath(repoPrefix, relativePath(filename, absRoot)),
@@ -2996,6 +3168,42 @@ func (p *graphPaths) of(filename string) string {
 	}
 	p.byFile[filename] = graphPath
 	return graphPath
+}
+
+// ofPos resolves pos in fset and returns its (possibly CGO-remapped)
+// token.Position along with its scoped graph path.
+func (p *graphPaths) ofPos(fset *token.FileSet, pos token.Pos) (token.Position, string) {
+	if p == nil || fset == nil || !pos.IsValid() {
+		return token.Position{}, ""
+	}
+	position := fset.Position(pos)
+	if len(p.cgoFiles) > 0 {
+		if tf := fset.File(pos); tf != nil {
+			if entry, ok := p.cgoFiles[tf]; ok && position.Filename == entry.staleFilename {
+				position.Filename = entry.absPath
+				return position, entry.graphPath
+			}
+		}
+	}
+	return position, p.of(position.Filename)
+}
+
+// relOfPos resolves pos in fset and returns its (possibly CGO-remapped)
+// token.Position along with its repo-relative path.
+func (p *graphPaths) relOfPos(fset *token.FileSet, pos token.Pos) (token.Position, string) {
+	if p == nil || fset == nil || !pos.IsValid() {
+		return token.Position{}, ""
+	}
+	position := fset.Position(pos)
+	if len(p.cgoFiles) > 0 {
+		if tf := fset.File(pos); tf != nil {
+			if entry, ok := p.cgoFiles[tf]; ok && position.Filename == entry.staleFilename {
+				position.Filename = entry.absPath
+				return position, entry.relPath
+			}
+		}
+	}
+	return position, relativePath(position.Filename, p.absRoot)
 }
 
 // scopedGraphPath converts a repository-relative source path into the path

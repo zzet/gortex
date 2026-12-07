@@ -100,7 +100,7 @@ func runReview(cmd *cobra.Command, args []string) error {
 	if reviewRepo != "" {
 		toolArgs["repo"] = reviewRepo
 	}
-	if diffText != "" {
+	if reviewDiff != "" {
 		toolArgs["diff"] = diffText
 	}
 
@@ -136,7 +136,7 @@ func runReviewPost(cmd *cobra.Command, repoPath, diffText string) error {
 	if reviewRepo != "" {
 		toolArgs["repo"] = reviewRepo
 	}
-	if diffText != "" {
+	if reviewDiff != "" {
 		toolArgs["diff"] = diffText
 	}
 
@@ -186,8 +186,9 @@ type reviewPayloadCLI struct {
 		Symbols   int    `json:"symbols"`
 		Uncovered int    `json:"uncovered"`
 	} `json:"file_risk"`
-	Depth string `json:"depth"`
-	Cost  *struct {
+	Depth  string               `json:"depth"`
+	Checks *review.ReviewChecks `json:"checks"`
+	Cost   *struct {
 		InputTokens      int     `json:"input_tokens"`
 		OutputTokens     int     `json:"output_tokens"`
 		CacheReadTokens  int     `json:"cache_read_tokens"`
@@ -210,6 +211,7 @@ func reviewReportFromPayload(p reviewPayloadCLI) *review.ReviewReport {
 		Verdict: review.Verdict(p.Verdict),
 		Summary: p.Summary,
 		Depth:   p.Depth,
+		Checks:  p.Checks,
 	}
 	if report.Verdict == "" {
 		report.Verdict = review.VerdictApprove

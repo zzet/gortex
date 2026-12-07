@@ -36,7 +36,7 @@ func (dw *DeltaWriter) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]E
 		return dw.composeInIdentities(s, reader, uniq)
 	}
 	below := deltaStack{base: s.base, layers: s.layers[:k]}
-	kept := dw.baseCache.stackInIdentities(uniq, func(missing []string) map[string][]EdgeIdentity {
+	kept := dw.baseCache.stackInIdentities(uniq, !dw.speculativeCacheFill, func(missing []string) map[string][]EdgeIdentity {
 		return dw.composeInIdentities(below, reader, missing)
 	})
 	out := make(map[string][]EdgeIdentity, len(uniq))
@@ -100,35 +100,93 @@ func (dw *DeltaWriter) composeInIdentities(s deltaStack, reader InEdgeIdentityBa
 
 // stackInIdentities answers the stack's incoming identities below the delta
 // per target identity from the cache or loads the missing ones.
-func (c *BaseProjectionCache) stackInIdentities(ids []string, load func([]string) map[string][]EdgeIdentity) map[string][]EdgeIdentity {
+func (c *BaseProjectionCache) stackInIdentities(ids []string, allowEvict bool, load func([]string) map[string][]EdgeIdentity) map[string][]EdgeIdentity {
 	out := make(map[string][]EdgeIdentity, len(ids))
+	seen := make(map[string]struct{}, len(ids))
 	var missing []string
 	c.mu.Lock()
-	if c.stackInIDs == nil {
-		c.stackInIDs = make(map[string][]EdgeIdentity)
-	}
-	for _, id := range ids {
-		if rows, ok := c.stackInIDs[id]; ok {
-			out[id] = rows
-			c.stackInIDHit++
-			continue
+	if c.detached || c.maxBytes <= 0 {
+		for _, id := range ids {
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			missing = append(missing, id)
 		}
-		missing = append(missing, id)
+		c.stackInIDMis += len(missing)
+		c.mu.Unlock()
+	} else {
+		for _, id := range ids {
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			if entry, ok := c.stackInIDs[id]; ok {
+				c.touchLRULocked(entry.lru, false)
+				out[id] = entry.val
+				c.stackInIDHit++
+				continue
+			}
+			missing = append(missing, id)
+		}
+		c.stackInIDMis += len(missing)
+		c.mu.Unlock()
 	}
-	c.stackInIDMis += len(missing)
-	c.mu.Unlock()
 	if len(missing) == 0 {
 		return out
 	}
 	loaded := load(missing)
-	c.mu.Lock()
-	for _, id := range missing {
+	vals := make([][]EdgeIdentity, len(missing))
+	for i, id := range missing {
 		rows := loaded[id]
 		if rows == nil {
 			rows = []EdgeIdentity{}
 		}
-		c.stackInIDs[id] = rows
+		vals[i] = rows
 		out[id] = rows
+	}
+	if c.detachedAtomic.Load() || c.maxBytes <= 0 {
+		return out
+	}
+	costs := make([]int64, len(missing))
+	remAvail := c.remLocalAvail(false)
+	var budgetLimit int64
+	if c.budget != nil {
+		budgetLimit = c.budget.Limit()
+	}
+	var admittableCost int64
+	for i, id := range missing {
+		cost := EstimateMapEntryBytes(len(id)) + EstimateEdgeIdentitiesBytes(vals[i])
+		costs[i] = cost
+		if cost <= remAvail && (c.budget == nil || cost <= budgetLimit) {
+			admittableCost += cost
+			remAvail -= cost
+		}
+	}
+	if admittableCost > 0 {
+		c.prepareHeadroom(admittableCost, false, false, allowEvict)
+	}
+	c.mu.Lock()
+	if c.detached || c.maxBytes <= 0 {
+		c.mu.Unlock()
+		return out
+	}
+	batch := c.beginAdmitBatchLocked(allowEvict)
+	for i, id := range missing {
+		if c.stackInIDs != nil {
+			if _, exists := c.stackInIDs[id]; exists {
+				continue
+			}
+		}
+		if !c.tryAdmitLocked(costs[i], false, &batch) {
+			continue
+		}
+		if c.stackInIDs == nil {
+			c.stackInIDs = make(map[string]baseCacheEntry[[]EdgeIdentity])
+		}
+		elem := &baseCacheLRUElem{key: id, bytes: costs[i], kind: cacheKindStackInIDs}
+		c.stackInIDs[id] = baseCacheEntry[[]EdgeIdentity]{val: vals[i], lru: elem}
+		c.linkLRULocked(elem, false, &batch)
 	}
 	c.mu.Unlock()
 	return out

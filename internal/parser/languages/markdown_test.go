@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -156,4 +157,102 @@ Body text with a [[Sibling]] link.
 	// `tags:` entries become topic relations.
 	assert.Contains(t, refs, "unresolved::tag::parsing")
 	assert.Contains(t, refs, "unresolved::tag::graph")
+}
+
+// Only path links are marked for the resolver; wiki links and frontmatter values are not.
+func TestMarkdownExtractor_MarksOnlyPathLinks(t *testing.T) {
+	src := []byte(`---
+up: ../index.md
+---
+
+# Doc
+
+Path [p](../a.md "Title"), image ![](img/b.png), wiki [[Wiki Page]] and [r][ref].
+
+[ref]: <c d.md>
+
+| Cell |
+| ---- |
+| [cell](e%20f.md?x=1#top) |
+`)
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+
+	marked := map[string]string{}
+	for _, ed := range edgesOfKind(result.Edges, graph.EdgeImports) {
+		v, _ := ed.Meta[graph.MarkdownPathLinkMeta].(string)
+		marked[ed.To] = v
+	}
+	assert.Equal(t, map[string]string{
+		"unresolved::import::../index.md": "",
+		"unresolved::import::../a.md":     "../a.md",
+		"unresolved::import::img/b.png":   "img/b.png",
+		"unresolved::import::Wiki Page":   "",
+		"unresolved::import::c d.md":      "c d.md",
+		"unresolved::import::e f.md":      "e f.md",
+	}, marked)
+}
+
+// One target linked both ways keeps one edge, and the path link marks it.
+func TestMarkdownExtractor_PathLinkMarksEarlierWikiOrFrontmatterEdge(t *testing.T) {
+	src := []byte(`---
+up: ../index.md
+---
+
+# Doc
+
+Wiki [[guide.md]] then [guide](guide.md) and [index](../index.md).
+`)
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	require.Len(t, imports, 2)
+	for _, ed := range imports {
+		assert.Equal(t, strings.TrimPrefix(ed.To, "unresolved::import::"), ed.Meta[graph.MarkdownPathLinkMeta])
+	}
+}
+
+// A footnote definition parses as a reference definition but names no file.
+func TestMarkdownExtractor_FootnoteIsNotALink(t *testing.T) {
+	src := []byte("# Doc\n\nClaim.[^n]\n\n[^n]: Ibid.\n")
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
+}
+
+// One file written two ways is one link edge.
+func TestMarkdownExtractor_PathLinkSpellingsShareOneEdge(t *testing.T) {
+	src := []byte("# Doc\n\n[a](./b.md)\n\n[b](b.md) and [c](x/../b.md)\n")
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	require.Len(t, imports, 1)
+	assert.Equal(t, "unresolved::import::b.md", imports[0].To)
+}
+
+// A destination with a URL scheme or a protocol-relative host names no file.
+func TestMarkdownExtractor_URLSchemesAreNotLinks(t *testing.T) {
+	src := []byte(`# Doc
+
+Mail [m](mailto:a@example.com), image ![](data:image/png;base64,iVBORw0KGgo=), host [h](//cdn.example.com/x.md).
+
+[r]: ftp://host/file.md
+[s]: mailto:b@example.com
+
+| Call |
+| ---- |
+| [t](tel:+15551234) |
+`)
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
+}
+
+// An empty label is an image only after "!"; a C++ lambda in prose is not a link.
+func TestMarkdownExtractor_EmptyLabelNeedsImageMarker(t *testing.T) {
+	src := []byte("# Doc\n\nUse `std::sort(v.begin(), v.end(), [](int x, int y) { return x < y; })`.\n")
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
 }

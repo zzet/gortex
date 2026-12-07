@@ -160,15 +160,19 @@ func interfaceMethodNames(meta map[string]any) []string {
 // The list is limited to languages whose extractor emits the declared edge, so
 // turning the guess off loses nothing that was right. Razor is listed because
 // its @code blocks are C#, extracted by the C# extractor and only relabelled.
+// Kotlin, Dart and Objective-C emit the declared edge from a class's supertype
+// list, `implements` clause and adopted-protocol list; their extractors do not
+// record an interface's method names, so the guess never found anything there.
 // Java, Swift and Scala also require a declaration, but their extractors record
 // it only as a reference, so the guess is still their only "implements" source
-// and stays on until they emit the edge. Kotlin, Dart and Objective-C are in the
-// same position, except that their extractors do not record an interface's
-// method names either, so the guess finds nothing for them. Go, where a type
-// satisfies any interface whose methods it has, keeps the guess, as does
-// TypeScript, whose interfaces are matched by shape.
+// and stays on until they emit the edge. Go, where a type satisfies any
+// interface whose methods it has, keeps the guess, as does TypeScript, whose
+// interfaces are matched by shape.
 var declaredImplementationLanguages = map[string]bool{
 	"csharp": true,
+	"dart":   true,
+	"kotlin": true,
+	"objc":   true,
 	"php":    true,
 	"razor":  true,
 	"rust":   true,

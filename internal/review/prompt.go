@@ -130,18 +130,20 @@ func sortedRuleFiles(rules map[string]config.ReviewRule) []string {
 
 // parseCandidates extracts the JSON finding array from a model reply. It is
 // lenient about surrounding prose / a ```json fence (models add them despite the
-// instruction) by slicing to the outermost array. A reply with no array, or one
-// that does not parse, yields no candidates and no error — the flow degrades to
-// the deterministic findings rather than failing.
-func parseCandidates(out string) []reviewCandidate {
+// instruction) by slicing to the outermost array. The boolean return reports
+// whether a valid schema-conforming array was parsed: `[]` yields (nil, true),
+// whereas unparseable prose or a non-empty array whose entries all fail schema
+// validation yields (nil, false).
+func parseCandidates(out string) ([]reviewCandidate, bool) {
 	body := sliceJSONArray(out)
 	if body == "" {
-		return nil
+		return nil, false
 	}
 	var cands []reviewCandidate
 	if err := json.Unmarshal([]byte(body), &cands); err != nil {
-		return nil
+		return nil, false
 	}
+	rawCount := len(cands)
 	cleaned := cands[:0]
 	for _, c := range cands {
 		c.File = strings.TrimSpace(c.File)
@@ -151,7 +153,10 @@ func parseCandidates(out string) []reviewCandidate {
 		}
 		cleaned = append(cleaned, c)
 	}
-	return cleaned
+	if rawCount > 0 && len(cleaned) == 0 {
+		return nil, false
+	}
+	return cleaned, true
 }
 
 // sliceJSONArray returns the substring from the first '[' to its matching ']',

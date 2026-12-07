@@ -63,9 +63,13 @@ const defaultAffectedByMax = 200
 // pass — for a batch that is the whole batch, not each changed file in it: a
 // per-file cap over N changed files is a bound of N*cap, which is not a bound
 // at all on the batches this path actually sees (a branch switch reindexes
-// hundreds of paths at once). The sparse builder reads the same config key for
-// the same reason and applies it to the whole closure walk, not per seed
-// (builder_closure.go builderClosureCap).
+// hundreds of paths at once). On sparse builds, the same config key bounds the
+// dependent class (builder_closure.go builderClosureCap); when it is the only
+// explicit knob, values <= 1024 are inherited as the declared ceiling while
+// raised values > 1024 stay at max(1024, dependentCap) (precedence: explicit
+// index.declared_context_max > explicit old knob <= 1024 > default 1024,
+// floored at the dependent cap and non-seed root manifests) — it no longer
+// promises a single shared total ceiling across both classes.
 func (idx *Indexer) affectedByMaxFiles() int {
 	if n := idx.config.AffectedByReresolveMax; n > 0 {
 		return n
@@ -572,7 +576,38 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 			b.WriteByte(';')
 		}
 	}
+	writeReExportShape(&b, n, adj)
 	return b.String()
+}
+
+// writeReExportShape folds where a re-exported name comes from into its shape:
+// the module it is re-exported from and the name it has there. Moving a
+// barrel's `export { run } from './a'` to `'./b'` keeps the name and kind of
+// the barrel's run, so without this the shape did not change, the barrel's
+// importers were not re-derived, and they kept their binding to a.ts's run.
+// Both parts are the source's own spelling, the same before and after
+// resolution, so the shape stays resolution-insensitive.
+func writeReExportShape(b *strings.Builder, n *graph.Node, adj symbolShapeAdjacency) {
+	source, _ := n.Meta["reexport_source"].(string)
+	if source == "" {
+		return
+	}
+	var originals []string
+	for _, e := range adj.outEdges[n.ID] {
+		if e == nil || e.Kind != graph.EdgeReExports {
+			continue
+		}
+		if original, _ := e.Meta["reexport_original"].(string); original != "" {
+			originals = append(originals, original)
+		}
+	}
+	sort.Strings(originals)
+	b.WriteString("|x:")
+	b.WriteString(source)
+	for _, original := range originals {
+		b.WriteByte(';')
+		b.WriteString(original)
+	}
 }
 
 // bareTypeName reduces a type-reference edge target to a bare, line- and
