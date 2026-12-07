@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -143,19 +144,14 @@ func (idx *rustScopeIndex) borrowedFieldTraitMethod(g graph.Store, e *graph.Edge
 
 func (idx *rustScopeIndex) rustArcHasCompetitor(g graph.Store, caller *graph.Node, target, name, raw string) bool {
 	key := rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath}
-	var imports []rustUseBinding
 	if idx.typeAliases != nil {
-		if idx.typeAliases.globs[key] {
+		if idx.typeAliases.opaqueUses[key] {
 			return true
 		}
-		imports = idx.typeAliases.uses[key]
-	}
-	for _, use := range imports {
-		// Anonymous traits and opaque imports named as extension traits
-		// can participate in lookup even without an indexed declaration.
-		source := rustUseBindingName(use.source)
-		if use.local == "_" || strings.HasSuffix(source, "Ext") || strings.HasSuffix(source, "Extension") {
-			return true
+		for _, use := range idx.typeAliases.uses[key] {
+			if !idx.rustArcKnownImport(g, caller, use) {
+				return true
+			}
 		}
 	}
 	wrapper, _, _ := strings.Cut(raw, "<")
@@ -184,6 +180,54 @@ func (idx *rustScopeIndex) rustArcHasCompetitor(g graph.Store, caller *graph.Nod
 		}
 	}
 	return false
+}
+
+// An opaque named import may bring an extension trait into scope, regardless
+// of its spelling. Accept standard Arc and directly indexed local traits; the
+// latter are still subject to the wrapper/blanket impl checks above.
+func (idx *rustScopeIndex) rustArcKnownImport(g graph.Reader, caller *graph.Node, use rustUseBinding) bool {
+	if use.local == "_" {
+		return false
+	}
+	if rustStandardArcPath(use.source) {
+		return true
+	}
+	anchor, rest, ok := strings.Cut(use.source, "::")
+	if !ok || (anchor != "self" && anchor != "crate") {
+		return false
+	}
+	trait := g.GetNode(idx.traitTargets.resolve(caller, use.source))
+	if trait == nil || trait.Meta["rust_file_root"] != true {
+		return false
+	}
+	key := rustAliasKey{repo: caller.RepoPrefix, file: trait.FilePath}
+	if idx.typeAliases.opaqueUses[key] {
+		return false
+	}
+	key.name = trait.Name
+	if _, rebound := idx.typeAliases.rootUses[key]; rebound {
+		return false
+	}
+	if trait.FilePath == caller.FilePath {
+		return rest == trait.Name
+	}
+	// File layout alone does not prove a module path: a #[path] or an
+	// inline module can point elsewhere. Only follow a declared direct child.
+	if base := path.Base(caller.FilePath); base != "lib.rs" && base != "main.rs" {
+		return false
+	}
+	module, name, ok := strings.Cut(rest, "::")
+	if !ok || name != trait.Name {
+		return false
+	}
+	declaration := g.GetNode(caller.FilePath + "::" + module)
+	if declaration == nil || declaration.Meta["rust_default_module_file"] != true {
+		return false
+	}
+	stem := path.Join(path.Dir(caller.FilePath), module)
+	flat, nested := stem+".rs", stem+"/mod.rs"
+	return (trait.FilePath == flat && g.GetNode(nested) == nil) ||
+		(trait.FilePath == nested && g.GetNode(flat) == nil)
 }
 
 func rustArcImplTraits(g graph.Store, aliases *rustTypeAliasIndex) map[rustNameKey]bool {

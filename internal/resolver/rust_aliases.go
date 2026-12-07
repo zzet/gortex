@@ -28,11 +28,11 @@ type rustAliasEntry struct {
 }
 
 type rustTypeAliasIndex struct {
-	uses     map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
-	globs    map[rustAliasKey]bool
-	rootUses map[rustAliasKey]rustAliasEntry
-	local    map[rustAliasKey]rustAliasEntry
-	exported map[rustExportAliasKey]rustAliasEntry
+	uses       map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
+	opaqueUses map[rustAliasKey]bool
+	rootUses   map[rustAliasKey]rustAliasEntry
+	local      map[rustAliasKey]rustAliasEntry
+	exported   map[rustExportAliasKey]rustAliasEntry
 }
 
 type rustUseBinding struct {
@@ -45,11 +45,11 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 		return nil
 	}
 	idx := &rustTypeAliasIndex{
-		uses:     make(map[rustAliasKey][]rustUseBinding),
-		globs:    make(map[rustAliasKey]bool),
-		rootUses: make(map[rustAliasKey]rustAliasEntry),
-		local:    make(map[rustAliasKey]rustAliasEntry),
-		exported: make(map[rustExportAliasKey]rustAliasEntry),
+		uses:       make(map[rustAliasKey][]rustUseBinding),
+		opaqueUses: make(map[rustAliasKey]bool),
+		rootUses:   make(map[rustAliasKey]rustAliasEntry),
+		local:      make(map[rustAliasKey]rustAliasEntry),
+		exported:   make(map[rustExportAliasKey]rustAliasEntry),
 	}
 	for edge := range g.EdgesByKind(graph.EdgeImports) {
 		if edge == nil || !strings.HasSuffix(edge.From, ".rs") {
@@ -66,8 +66,10 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 			repo = from.RepoPrefix
 		}
 		key := rustAliasKey{repo: repo, file: edge.From}
-		if strings.Contains(source, "*") {
-			idx.globs[key] = true
+		// The textual use-tree parser cannot enumerate globs or reliably
+		// split a tree containing comments. Older edges may lack source text.
+		if source == "" || strings.Contains(source, "*") || strings.Contains(source, "//") {
+			idx.opaqueUses[key] = true
 		}
 		if source != "" {
 			uses := parseRustUseBindings(source)
@@ -95,7 +97,7 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 			}
 		}
 	}
-	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.globs) == 0 {
+	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 {
 		return nil
 	}
 	return idx

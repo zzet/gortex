@@ -170,6 +170,10 @@ func TestRustScope_ArcTraitFieldRefusesBlanketDispatch(t *testing.T) {
 		{"blanket method", "", "trait Ext { fn recover(&self); } impl<T: ?Sized> Ext for T { fn recover(&self) {} }"},
 		{"default blanket method", "", "trait Ext { fn recover(&self) {} } impl<T: ?Sized> Ext for T {}"},
 		{"external extension", "use other::Ext;", ""},
+		{"external ordinary name", "use other::Methods;", ""},
+		{"aliased external ordinary name", "use other::{Methods as Behavior};", ""},
+		{"comment in grouped external import", "use other::{/* } */ Methods};", ""},
+		{"opaque crate re-export", "use crate::bridge::Methods;", "mod bridge { pub use other::Methods; }"},
 		{"anonymous import", "use other::Methods as _;", ""},
 		{"glob import", "use other::{Something, nested::*};", ""},
 	} {
@@ -247,17 +251,23 @@ impl Engine { fn run(&self) { self.lifecycle.recover(); } }`})
 }
 
 func TestRustScope_ArcTraitFieldDistinguishesImportedDefaultImpl(t *testing.T) {
-	for _, tc := range []struct{ name, impl, want string }{
-		{"concrete", "struct Other; impl ExtensionLike for Other {}", "demo/src/lib.rs::Lifecycle.recover"},
-		{"blanket", "impl<T: ?Sized> ExtensionLike for T {}", "unresolved::rust_self_field/self.lifecycle.recover"},
-		{"on Arc", "use std::sync::Arc as Shared; impl ExtensionLike for Shared<dyn crate::Lifecycle> {}", "unresolved::rust_self_field/self.lifecycle.recover"},
+	const (
+		concrete   = "struct Other; impl ExtensionLike for Other {}"
+		linked     = "demo/src/lib.rs::Lifecycle.recover"
+		unresolved = "unresolved::rust_self_field/self.lifecycle.recover"
+	)
+	for _, tc := range []struct{ name, module, impl, want string }{
+		{"concrete", "mod extension;", concrete, linked},
+		{"blanket", "mod extension;", "impl<T: ?Sized> ExtensionLike for T {}", unresolved},
+		{"on Arc", "mod extension;", "use std::sync::Arc as Shared; impl ExtensionLike for Shared<dyn crate::Lifecycle> {}", unresolved},
+		{"redirected module", `#[path = "bridge.rs"] mod extension;`, concrete, unresolved},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g, _, _ := extractRustFixture(t, map[string]string{
 				"demo/src/extension.rs": "pub trait ExtensionLike { fn recover(&self) {} }\n" + tc.impl,
-				"demo/src/lib.rs": `
-mod extension;
-use crate::extension::ExtensionLike;
+				"demo/src/bridge.rs":    "pub use other::Methods as ExtensionLike;",
+				"demo/src/lib.rs": tc.module + `
+use crate::extension::ExtensionLike as Visible;
 use std::sync::Arc;
 trait Lifecycle { fn recover(&self); }
 struct Engine { lifecycle: Arc<dyn Lifecycle> }
