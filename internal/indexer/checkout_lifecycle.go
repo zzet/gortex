@@ -197,6 +197,9 @@ type CheckoutLifecycle struct {
 	buildingRecoveryCutoff int64
 	// idle records checkout use for the idle release (checkout_idle_release.go).
 	idle idleCheckoutState
+	// retainedSweep tracks the throttling state for evictRetainedCoordinatorLayers
+	// (checkout_retained_budget.go).
+	retainedSweep retainedLayerSweepState
 
 	// observationMu bounds and coalesces first-request metadata work. Jobs
 	// belong to this lifecycle, not whichever request first waits for them.
@@ -2838,6 +2841,7 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		Logger:           l.logger,
 		Gate:             l.buildGate(),
 		ContractAnalysis: l.contractAnalysis.Load(),
+		now:              l.clock,
 		// The on-demand half of the committed-base consumer gate. This
 		// coordinator IS a consumer — it is built for a ready automatic
 		// checkout, which is what dedicatedBaseConsumers counts — so the
@@ -3385,6 +3389,9 @@ func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
 	}
 	added := make([]int64, 0, len(generations))
 	l.coordMu.Lock()
+	if l.owed == nil {
+		l.owed = make(map[int64]struct{}, len(generations))
+	}
 	for _, generationID := range generations {
 		if generationID <= 0 {
 			continue

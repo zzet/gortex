@@ -1,8 +1,10 @@
 package store_sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -66,6 +68,8 @@ var (
 	// walShrinkSliceCap caps a slice regardless of the measured rate (tests
 	// set it to exercise many slices on a small file).
 	walShrinkSliceCap = walShrinkMaxSlice
+	// A synchronous pass must give the shared reclaim loop back to live WAL.
+	walShrinkPassBudget = 5 * time.Second
 	// walShrinkTruncate is the file truncation (a seam for the cases that
 	// record every call).
 	walShrinkTruncate = os.Truncate
@@ -74,7 +78,10 @@ var (
 	walShrinkBeforeRestore func()
 )
 
-var errWALResetNotRestarted = errors.New("store_sqlite: wal in-place reset: the log did not restart")
+var (
+	errWALResetNotRestarted = errors.New("store_sqlite: wal in-place reset: the log did not restart")
+	errWALShrinkWALRegrown  = errors.New("store_sqlite: wal shrink yielded: live WAL regrew above reclaim threshold")
+)
 
 // resetWALForReclaim is the reclaim's reset: a TRUNCATE checkpoint for a small
 // log, the in-place reset (and a pending shrink) for a big one. The caller
@@ -382,15 +389,63 @@ func (s *Store) walShrinkNeeded() bool {
 	if s.walShrinkPending.Load() {
 		return true
 	}
-	if kept := s.walLimitKept.Load(); kept != nil && s.walKeptLogRestarted(kept) {
-		return true
+	needed, _ := s.walShrinkState(walFileSize(s.dbPath + "-wal"))
+	return needed
+}
+
+const walReclaimBytesUnknown int64 = -1
+
+// walShrinkState reports whether shrink needs work and which size can drive
+// reclaim policy. If the file can contain a dead tail, an unreadable index
+// proves neither that the log reached a mark nor that it dropped below one.
+func (s *Store) walShrinkState(fileBytes int64) (needed bool, policyBytes int64) {
+	needed = s.walShrinkPending.Load()
+	if !needed {
+		if kept := s.walLimitKept.Load(); kept != nil {
+			needed = s.walKeptLogRestarted(kept)
+		} else if fileBytes < walShrinkInPlaceBytes {
+			return false, fileBytes
+		}
 	}
-	snap, ok := readWALIndexSnapshot(s.dbPath)
-	if !ok {
-		return false
+	live, known := s.liveWALBytes()
+	if !known {
+		return needed, walReclaimBytesUnknown
 	}
-	used := int64(32) + int64(snap.MxFrame)*(24+4096)
-	return snap.WALBytes > max(used, walShrinkKeepBytes)+walShrinkMinSlice && snap.WALBytes >= walShrinkInPlaceBytes
+	if needed || (fileBytes >= walShrinkInPlaceBytes && fileBytes > max(32+live, walShrinkKeepBytes)+walShrinkMinSlice) {
+		return true, live
+	}
+	return false, fileBytes
+}
+
+// liveWALBytes reads just the wal-index. Reject uninitialized and torn headers
+// rather than mistaking a physical dead tail for live frames.
+func (s *Store) liveWALBytes() (int64, bool) {
+	if s.coreless() || s.dbPath == "" {
+		return 0, false
+	}
+	var hdr [96]byte
+	if readWALIndexHeader(s.dbPath, hdr[:]) != nil || !bytes.Equal(hdr[:48], hdr[48:]) || hdr[12] == 0 {
+		return 0, false
+	}
+	pageSize := int64(binary.NativeEndian.Uint16(hdr[14:16]))
+	if pageSize == 1 {
+		pageSize = 65536
+	} else if pageSize < 512 || pageSize&(pageSize-1) != 0 {
+		return 0, false
+	}
+	mxFrame := binary.NativeEndian.Uint32(hdr[16:20])
+	return int64(mxFrame) * (pageSize + walFrameHeaderBytes), true
+}
+
+// Keep physical peaks in telemetry. Below the in-place threshold, skip
+// wal-index reads only if there is no pending shrink or kept journal-limit record.
+func (s *Store) walReclaimPolicyBytes(walPath string) int64 {
+	return s.walReclaimPolicyBytesFor(s.observedWALFileSize(walPath))
+}
+
+func (s *Store) walReclaimPolicyBytesFor(fileBytes int64) int64 {
+	_, size := s.walShrinkState(fileBytes)
+	return size
 }
 
 // walKeptLogRestarted reports whether a kept log has restarted (its salt
@@ -411,40 +466,77 @@ func (s *Store) walKeptLogRestarted(kept *walReclaimFrontier) bool {
 // the writer's journal_size_limit. It stops early on ctx or a slice error
 // (the next poll resumes it).
 func (s *Store) shrinkWAL(ctx context.Context, ckptDB *sql.DB) (slices int, shrunk int64, err error) {
-	if err := ctx.Err(); err != nil {
+	return s.shrinkWALBounded(ctx, ckptDB, 0)
+}
+
+func (s *Store) shrinkWALBounded(ctx context.Context, ckptDB *sql.DB, regrowLimit int64) (slices int, shrunk int64, err error) {
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if regrowLimit > 0 {
+			if live, ok := s.liveWALBytes(); ok && live > regrowLimit {
+				return errWALShrinkWALRegrown
+			}
+		}
+		return nil
+	}
+	if err := check(); err != nil {
 		return 0, 0, err
 	}
-	// Even a heuristic shrink must retain cleanup intent if restoring the
-	// pager setting fails after the file reaches its floor.
+	// Even a heuristic shrink owes cleanup if restoring the pager setting fails.
 	s.walShrinkPending.Store(true)
 	walPath := s.dbPath + "-wal"
 	startBytes := s.observedWALFileSize(walPath)
 	started := time.Now()
 	slice := min(walShrinkFirstSlice, walShrinkSliceCap)
 	var maxHold time.Duration
+	defer func() {
+		if slices > 0 {
+			log.Printf("store_sqlite: wal shrunk bytes_before=%d bytes_after=%d slices=%d max_slice_hold=%s elapsed=%s",
+				startBytes, s.observedWALFileSize(walPath), slices, maxHold.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
+		}
+	}()
+	var poll *time.Ticker
+	waitPoll := func() error {
+		if poll == nil {
+			poll = time.NewTicker(walReclaimYieldPoll)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-poll.C:
+			return nil
+		}
+	}
+	defer func() {
+		if poll != nil {
+			poll.Stop()
+		}
+	}()
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := check(); err != nil {
 			return slices, shrunk, err
 		}
-		// A slice is an ftruncate under the writer: it waits for a queued
-		// write and for the gaps between edit cycles.
-		for s.writeWanted() || (s.cycleYieldEnabled() && s.buildLaneBusy() && s.warmupWALWaiters.Load() == 0) {
-			select {
-			case <-ctx.Done():
-				return slices, shrunk, ctx.Err()
-			case <-time.After(walReclaimYieldPoll):
+		// A slice is an ftruncate under the writer. Wait for a gap, but
+		// reassess regrowth on every tick while yielding to writers.
+		if s.writeWanted() || (s.cycleYieldEnabled() && s.buildLaneBusy() && s.warmupWALWaiters.Load() == 0) {
+			if err := waitPoll(); err != nil {
+				return slices, shrunk, err
 			}
+			continue
 		}
 		step, serr := s.shrinkWALSliceOnce(ctx, ckptDB, slice)
 		if serr != nil {
 			// A foreground writer can arrive after the outer idle check but
 			// before admission. Yield through the same writer-free wait, not
 			// a failed shrink; interactive/build refusals still stop this pass.
-			if errors.Is(serr, errWALReclaimWriterWaiting) && ctx.Err() == nil {
-				select {
-				case <-ctx.Done():
-					return slices, shrunk, ctx.Err()
-				case <-time.After(walReclaimYieldPoll):
+			if err := ctx.Err(); err != nil {
+				return slices, shrunk, err
+			}
+			if errors.Is(serr, errWALReclaimWriterWaiting) {
+				if err := waitPoll(); err != nil {
+					return slices, shrunk, err
 				}
 				continue
 			}
@@ -470,6 +562,9 @@ func (s *Store) shrinkWAL(ctx context.Context, ckptDB *sql.DB) (slices int, shru
 		if step.done {
 			break
 		}
+		if err := check(); err != nil {
+			return slices, shrunk, err
+		}
 		select {
 		case <-ctx.Done():
 			return slices, shrunk, ctx.Err()
@@ -480,37 +575,35 @@ func (s *Store) shrinkWAL(ctx context.Context, ckptDB *sql.DB) (slices int, shru
 		hook()
 	}
 	for {
+		if err := check(); err != nil {
+			return slices, shrunk, err
+		}
 		lerr := s.restoreWriterJournalLimit(ctx)
 		if lerr == nil {
 			break
 		}
-		if errors.Is(lerr, errWALReclaimWriterWaiting) && ctx.Err() == nil {
+		if err := ctx.Err(); err != nil {
+			return slices, shrunk, err
+		}
+		if errors.Is(lerr, errWALReclaimWriterWaiting) {
 			// Restoration is still pending. Wait without the writer, just as
 			// between slices, and retry only this actual demand refusal.
-			select {
-			case <-ctx.Done():
-				return slices, shrunk, ctx.Err()
-			case <-time.After(walReclaimYieldPoll):
+			if err := waitPoll(); err != nil {
+				return slices, shrunk, err
 			}
 			continue
 		}
 		log.Printf("store_sqlite: wal shrink could not restore the writer's journal_size_limit error=%q", lerr)
 		return slices, shrunk, lerr
 	}
-	if slices > 0 {
-		log.Printf("store_sqlite: wal shrunk bytes_before=%d bytes_after=%d slices=%d max_slice_hold=%s elapsed=%s",
-			startBytes, s.observedWALFileSize(walPath), slices, maxHold.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
-	}
 	return slices, shrunk, nil
 }
 
-// restoreWriterJournalLimit gives the writer its 64 MiB journal_size_limit
-// back once the file is shrunk, and clears a kept log that has restarted. A
-// kept log that has not restarted yet keeps the limit lifted: its frames are
-// live, so no slice could cut the file, and the commit that restarts it must
-// not truncate the file in one call. walShrinkNeeded reports it once it has
-// restarted. Decided under the write gate, which a reset that keeps a log
-// also holds.
+// restoreWriterJournalLimit gives the writer its 64 MiB limit back once the
+// file is shrunk. If live frames filled a large file before shrink finished,
+// keep the limit lifted for that incarnation: the commit that restarts it
+// must not truncate it in one call. Decided under the write gate so a newer
+// reset's cleanup cannot be lost.
 func (s *Store) restoreWriterJournalLimit(ctx context.Context) error {
 	res := &walReclaimResult{warmupShrink: true}
 	defer s.noteReclaimDeferral(res)
@@ -558,6 +651,16 @@ func (s *Store) restoreWriterJournalLimit(ctx context.Context) error {
 		if info.Size() > floor {
 			// Do not erase the newer reset's pending shrink. The next poll
 			// resumes bounded slices instead of allowing a whole-file truncate.
+			return nil
+		}
+		if info.Size() >= walShrinkInPlaceBytes {
+			// The file is at its live floor, not small enough to safely
+			// truncate on the next foreground restart.
+			if err := s.setWriterJournalLimitLocked(ctx, -1); err != nil {
+				return err
+			}
+			s.walLimitKept.Store(&frontier)
+			s.walShrinkPending.Store(false)
 			return nil
 		}
 	}

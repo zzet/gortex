@@ -446,7 +446,7 @@ func deltaWriteSetSeparate(
 	separation, err := builderNewBuilder(store).separateContextPayload(
 		context.Background(),
 		BuildRequest{RepoPrefix: builderRepoPrefix, Base: store},
-		plan, handle)
+		plan, handle, nil)
 	if err != nil {
 		t.Fatalf("separateContextPayload: %v", err)
 	}
@@ -741,11 +741,19 @@ func TestCommittedBaseClosureCapReachesTheBuild(t *testing.T) {
 		if report.ClosureCapSource != ClosureCapFromOperator {
 			t.Fatalf("cap source %q, want %q", report.ClosureCapSource, ClosureCapFromOperator)
 		}
-		if !report.ClosureTruncated {
-			t.Fatalf("a %d-leaf closure was not truncated at cap %d", leaves, knob)
+		if report.ClosureDeclaredCap != knob || report.ClosureDeclaredCapSource != declaredCapSourceOperatorInherited {
+			t.Fatalf("declared cap = (%d, %q), want (%d, %q)",
+				report.ClosureDeclaredCap, report.ClosureDeclaredCapSource, knob, declaredCapSourceOperatorInherited)
 		}
-		if report.ClosureFiles > knob {
-			t.Fatalf("the closure kept %d files past a cap of %d", report.ClosureFiles, knob)
+		if !report.ClosureTruncated || !report.ClosureDeclaredTruncated || report.ClosureDependentsTruncated {
+			t.Fatalf("truncation flags = (truncated=%v dep=%v decl=%v), want (true, false, true)",
+				report.ClosureTruncated, report.ClosureDependentsTruncated, report.ClosureDeclaredTruncated)
+		}
+		if len(report.ClosureDependentPaths) > knob {
+			t.Fatalf("the closure kept %d dependents past a cap of %d", len(report.ClosureDependentPaths), knob)
+		}
+		if len(report.ClosureDeclaredPaths) != knob {
+			t.Fatalf("the closure kept %d declared files, want %d", len(report.ClosureDeclaredPaths), knob)
 		}
 		// The knowingly incomplete generation says WHY it is incomplete, and
 		// the reason names the bound an operator can move.
@@ -762,8 +770,8 @@ func TestCommittedBaseClosureCapReachesTheBuild(t *testing.T) {
 				reason = row.Reason
 			}
 		}
-		if !strings.Contains(reason, "index.affected_by_reresolve_max") {
-			t.Fatalf("the truncation reason %q does not name the operator bound that cut it", reason)
+		if !strings.Contains(reason, "declared context") || !strings.Contains(reason, "index.affected_by_reresolve_max") {
+			t.Fatalf("the truncation reason %q does not name the operator-inherited declared cut", reason)
 		}
 	})
 }

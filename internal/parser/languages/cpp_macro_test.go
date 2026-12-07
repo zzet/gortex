@@ -52,3 +52,75 @@ func TestCppExtractor_MacroPlainCallRegression(t *testing.T) {
 	assert.Contains(t, macroCallTargets(result, "m.cpp::TRACE"),
 		"unresolved::log_event")
 }
+
+func TestCppExtractor_ExportMacroClassNames(t *testing.T) {
+	src := []byte(`class MYGAME_API First : public Base {
+public:
+    int one() { return 1; }
+};
+
+class MYGAME_API Second final : public Base {
+public:
+    int two() { return 2; }
+};
+struct OTHER_API Third {
+    int value;
+};
+class NORMAL_API final { public: int n; };
+class NORMAL_API make_normal();
+class NORMAL_API value{1};
+class NORMAL_API empty_value{};
+`)
+	result, err := NewCppExtractor().Extract("exported.hpp", src)
+	require.NoError(t, err)
+
+	types := map[string]*graph.Node{}
+	for _, n := range nodesOfKind(result.Nodes, graph.KindType) {
+		types[n.Name] = n
+	}
+	assert.NotContains(t, types, "MYGAME_API")
+	assert.NotContains(t, types, "OTHER_API")
+	assert.NotContains(t, types, "value")
+	assert.NotContains(t, types, "empty_value")
+	assert.Contains(t, types, "NORMAL_API")
+	for name, span := range map[string][2]int{"First": {1, 4}, "Second": {6, 9}, "Third": {10, 12}} {
+		require.Contains(t, types, name)
+		assert.Equal(t, "exported.hpp::"+name, types[name].ID)
+		assert.Equal(t, span[0], types[name].StartLine)
+		assert.Equal(t, span[1], types[name].EndLine)
+	}
+	assert.Equal(t, "Base", types["First"].Meta["scope_parent"])
+	assert.Equal(t, "Base", types["Second"].Meta["scope_parent"])
+
+	members := map[string]string{}
+	for _, edge := range edgesOfKind(result.Edges, graph.EdgeMemberOf) {
+		members[edge.From] = edge.To
+	}
+	assert.Equal(t, "exported.hpp::First", members["exported.hpp::First.one"])
+	assert.Equal(t, "exported.hpp::Second", members["exported.hpp::Second.two"])
+}
+
+func TestCppExtractor_ElaboratedTypeVariables(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, variable string
+	}{
+		{"type alias macro", `struct Implementation { int n; };
+#define VERSION_API Implementation
+struct VERSION_API client{};
+`, "client"},
+		{"undefined export macro", `#define PLUGIN_API
+class PLUGIN_API Exported {};
+#undef PLUGIN_API
+struct PLUGIN_API { int n; };
+struct PLUGIN_API instance{};
+`, "instance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := NewCppExtractor().Extract("types.cpp", []byte(tc.source))
+			require.NoError(t, err)
+			for _, n := range nodesOfKind(result.Nodes, graph.KindType) {
+				assert.NotEqual(t, tc.variable, n.Name)
+			}
+		})
+	}
+}

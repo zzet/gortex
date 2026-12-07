@@ -122,6 +122,18 @@ class X extends Base with M implements I {}
 	assert.True(t, dartRefEdge(res.Edges, graph.EdgeReferences, "I", graph.RefContextInherit),
 		"implements I should emit inherit reference")
 
+	// Only the `implements` clause is a declared implementation, owned by the
+	// class itself; `extends` and `with` are not.
+	implemented := map[string]bool{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements {
+			assert.Equal(t, "x.dart::X", e.From)
+			assert.Equal(t, graph.OriginASTResolved, e.Origin)
+			implemented[e.To] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"unresolved::I": true}, implemented)
+
 	// Inherit references attribute to the file node (the class line is not
 	// inside a function range) and ride OriginASTResolved.
 	for _, e := range res.Edges {
@@ -131,6 +143,49 @@ class X extends Base with M implements I {}
 			assert.Equal(t, "x.dart", e.From)
 		}
 	}
+}
+
+// TestDartDeclaredImplementsOnEnumsAndMixins: an enum and a mixin implement
+// the types in their `implements` clause too.
+func TestDartDeclaredImplementsOnEnumsAndMixins(t *testing.T) {
+	src := []byte(`abstract class Starter { void start(); }
+
+enum Mode implements Starter {
+  fast;
+  void start() {}
+}
+
+mixin Engine on Object implements Starter {
+  void start() {}
+}
+
+abstract interface class Runner implements Starter {}
+`)
+	res, err := NewDartExtractor().Extract("x.dart", src)
+	require.NoError(t, err)
+	implemented := map[string]bool{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements && e.To == "unresolved::Starter" {
+			implemented[e.From] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"x.dart::Mode": true, "x.dart::Engine": true, "x.dart::Runner": true}, implemented,
+		"an enum, a mixin and an abstract interface class declare what they implement the same way")
+}
+
+// TestDartDeclaredImplementsSkipsImportPrefix: in `implements p.Foo` the
+// prefix p names an import, not a type, so only Foo gets the edge.
+func TestDartDeclaredImplementsSkipsImportPrefix(t *testing.T) {
+	src := []byte("import 'package:core/core.dart' as p;\n\nclass A implements p.Foo, Bar<int> {}\n")
+	res, err := NewDartExtractor().Extract("x.dart", src)
+	require.NoError(t, err)
+	var got []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImplements {
+			got = append(got, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"unresolved::Foo", "unresolved::Bar"}, got)
 }
 
 // TestDartRefForm_CastAndTypeTest covers `x as Foo`, `x is Foo`, `x is! Foo`.

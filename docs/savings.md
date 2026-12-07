@@ -3,7 +3,7 @@
 Gortex tracks how many tokens it saves compared to naive file reads — per-call, per-session, and cumulative across restarts:
 
 - **Per-call:** two shapes of call book an observation server-side. The per-call value is deliberately not echoed in responses (agents don't act on it and it would burn tokens on every reply); it lands in the ledger.
-  - **Read-family** — `read_file`, `get_file_summary`, `get_editing_context`, `get_symbol_source`, `batch_symbols` (with `include_source`), `smart_context`: tokens actually returned vs the *one* full file the response stands in for.
+  - **Read-family** — `read_file`, `get_file_summary`, `get_editing_context`, `get_symbol_source`, `batch_symbols` (with `include_source`), `smart_context`, `export_context` (books its `smart_context` retrieval under its own name): tokens actually returned vs the *one* full file the response stands in for.
   - **Retrieval** — `explore`, `context_closure`, `prefetch_context`, `get_repo_outline`, `get_artifact`, the `search_*` family, the relations family (`find_usages`, `get_callers`, `get_dependencies`, `get_dependents`, `find_implementations`, …), the trace family (`get_call_chain`, `flow_between`, `taint_paths`, `walk_graph`, …), `nav`, `suggest_pattern`: tokens returned vs the *set* of whole files the page cites. These are the calls that replace a grep-then-read sweep, so their counterfactual is the files the caller would otherwise have opened.
 
 - **Session-level:** `graph_stats` returns a `token_savings` object with `calls_counted`, `tokens_returned`, `tokens_saved`, `efficiency_ratio`.

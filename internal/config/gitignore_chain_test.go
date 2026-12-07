@@ -14,8 +14,16 @@ import (
 
 // mkGitRepo marks dir as a git repository root by planting a `.git`
 // directory — enough for the chain walk, which only tests for presence.
+//
+// It also points XDG_CONFIG_HOME at an empty directory. Planting a `.git` is
+// what brings the two exclude sources outside the `.gitignore` chain into
+// scope, and both resolve through $XDG_CONFIG_HOME: the global ignores file
+// and the user's git config. Without this the chain — and any test counting
+// reads or asserting an exact exclude list — would silently depend on
+// whatever the developer's ~/.config/git/ignore happens to contain.
 func mkGitRepo(t *testing.T, dir string) {
 	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".git"), 0o755))
 }
 
@@ -384,10 +392,26 @@ func TestGitignoreChain_TrackedRootIsGitRoot(t *testing.T) {
 	writeGitignore(t, root, "junk/\n")
 
 	chain := gitignoreChain(root)
-	require.Len(t, chain, 1, "the git root's own file is the whole chain")
-	assert.Equal(t, root, chain[0].dir)
-	assert.Empty(t, chain[0].sub)
-	assert.True(t, chain[0].stat.exists)
+	// The git root's own `.gitignore` is the whole `.gitignore` chain, but not
+	// the whole chain: git also reads the repository's private excludes and the
+	// user's global ones, and both rank below it.
+	require.Len(t, chain, 3)
+	gitignores := gitignoreLayersOf(chain)
+	require.Len(t, gitignores, 1, "the git root's own file is the whole .gitignore chain")
+	assert.Equal(t, root, gitignores[0].dir)
+	assert.Empty(t, gitignores[0].sub)
+	assert.True(t, gitignores[0].stat.exists)
+
+	// Both extra sources are named even though neither file exists: a layer
+	// whose stat says "absent" contributes no patterns, so creating the file
+	// later needs no chain rediscovery.
+	require.Equal(t, filepath.Join(root, ".git", "info", "exclude"), chain[1].file)
+	assert.Equal(t, root, chain[1].dir)
+	assert.Empty(t, chain[1].sub)
+	assert.False(t, chain[1].stat.exists)
+	assert.NotEqual(t, chain[0].file, chain[1].file, "the two extra sources must not share a parse cache key")
+	assert.Equal(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "git", "ignore"), chain[0].file)
+	assert.False(t, chain[0].stat.exists)
 }
 
 func TestGitignoreChain_OrderedOutermostFirst(t *testing.T) {
@@ -397,11 +421,35 @@ func TestGitignoreChain_OrderedOutermostFirst(t *testing.T) {
 	app := mkDir(t, projects, "app")
 
 	chain := gitignoreChain(app)
-	require.Len(t, chain, 3)
+	require.Len(t, chain, 5)
+
+	// The two non-`.gitignore` sources come first: git ranks core.excludesFile
+	// below $GIT_DIR/info/exclude, and both below every `.gitignore` file, so
+	// a deeper `.gitignore` can still un-ignore what they exclude.
+	assert.Equal(t, filepath.Join(root, ".git", "info", "exclude"), chain[1].file)
+	assert.Equal(t, []string{"projects/app", "projects/app"},
+		[]string{chain[0].sub, chain[1].sub},
+		"both extra sources re-anchor through the tracked root's subdirectory")
+
+	gitignores := gitignoreLayersOf(chain)
+	require.Len(t, gitignores, 3)
 	assert.Equal(t, []string{root, projects, app},
-		[]string{chain[0].dir, chain[1].dir, chain[2].dir})
+		[]string{gitignores[0].dir, gitignores[1].dir, gitignores[2].dir})
 	assert.Equal(t, []string{"projects/app", "app", ""},
-		[]string{chain[0].sub, chain[1].sub, chain[2].sub})
+		[]string{gitignores[0].sub, gitignores[1].sub, gitignores[2].sub})
+}
+
+// gitignoreLayersOf keeps only the `.gitignore` members of a chain, so a shape
+// assertion can talk about the ignore files it was written about while the
+// chain also carries the two sources that live outside them.
+func gitignoreLayersOf(chain []gitignoreLayer) []gitignoreLayer {
+	var out []gitignoreLayer
+	for _, l := range chain {
+		if l.file == ignoreFilePath(l.dir) {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func TestReanchorPattern(t *testing.T) {

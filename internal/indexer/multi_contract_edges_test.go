@@ -634,6 +634,41 @@ func TestEnvConsumer_SymbolIDSet(t *testing.T) {
 		"expected EdgeConsumes %s → env::DATABASE_URL (SymbolID must anchor on loadDatabase)", want)
 }
 
+// TestDotenvFilesYieldEnvProviderContracts pins that the env-var extractor
+// runs on dotenv files: .env and the .env.example variant (reached by the
+// ".env.*" basename stem) each declare a provider for their variables.
+func TestDotenvFilesYieldEnvProviderContracts(t *testing.T) {
+	repo := setupGoEnvConsumerRepo(t, "svc", "DATABASE_URL")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".env.example"), []byte("DATABASE_URL=postgres://localhost/app\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".env"), []byte("LOG_LEVEL=debug\n"), 0o644))
+
+	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: repo, Name: "svc"}}}
+	pinRepoYAMLSlugs(gc)
+	gc.SetConfigPath(tmpCfg)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(tmpCfg)
+	require.NoError(t, err)
+
+	g := graph.New()
+	mi := NewMultiIndexer(g, newMultiLangRegistry(), search.NewNull(), cm, zap.NewNop())
+	for _, entry := range cm.Global().Repos {
+		_, err := mi.TrackRepoCtx(context.Background(), entry)
+		require.NoError(t, err)
+	}
+
+	providers := map[string]string{}
+	for _, n := range g.AllNodes() {
+		if n.Kind == graph.KindContract && n.Meta["role"] == "provider" {
+			providers[n.ID] = n.FilePath
+		}
+	}
+	assert.Equal(t, map[string]string{
+		"env::DATABASE_URL": "svc/.env.example",
+		"env::LOG_LEVEL":    "svc/.env",
+	}, providers)
+}
+
 // setupGRPCProtoProviderRepo writes a repo containing:
 //   - a .proto file declaring service Users with one RPC
 //   - a Go implementation file with UsersServer.GetUser as the handler

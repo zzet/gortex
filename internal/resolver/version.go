@@ -43,14 +43,25 @@ import (
 // Import evidence on single-candidate JS/TS calls raises those edges out of text_matched.
 // Lua/Luau requires bind by path in the Lua pass instead of the generic import
 // cascade, changing import edges for an unchanged corpus.
+// Relative tsconfig extends can change bindings without changing source bytes.
 // Direct named JS/TS import bindings now disambiguate otherwise competing files,
 // and lexically shadowed bare calls no longer bind by name.
-// Relative tsconfig extends can change bindings without changing source bytes.
 // A local bound by an unshadowed static JS/TS require() binds against its
 // required module instead of file-wide imports.
 // The method-set implements guess links a type only to interfaces of a
 // language sharing its runtime, and no longer runs for Razor.
-const ResolutionSemanticsVersion = 12
+// Exact JS/TS and Nuxt calls follow module exports, aliases and lexical scope,
+// including CommonJS assignments and the normal script of a Vue component.
+// Vue forwarding exports bind through the normal script's symbol scope.
+// Scoped imports require export evidence; compiled CommonJS defaults can bind.
+// Relative Markdown path links bind to the linked file in the same repository.
+// Kotlin, Dart and Objective-C emit declared implements edges, and the
+// method-set guess no longer runs for them.
+// JS/TS `.static` builtins use named-import / unshadowed-global receiver
+// evidence (and refuse shadowed or lowercase `buffer` bindings), and known
+// constructor receivers are encoded in unresolved To so same-line sites survive.
+// Rust factory chains bind only to a qualified, in-crate owner.
+const ResolutionSemanticsVersion = 14
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

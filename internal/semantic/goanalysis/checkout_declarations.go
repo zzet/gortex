@@ -45,6 +45,7 @@ import (
 // already mapped, are left alone.
 func mapCheckoutContextDeclarations(
 	pkgs []*packages.Package,
+	closure map[string]*packages.Package,
 	fset *token.FileSet,
 	paths *graphPaths,
 	handleFiles map[string]struct{},
@@ -101,11 +102,10 @@ func mapCheckoutContextDeclarations(
 			if !mainModulePackage(obj.Pkg().Path(), modulePath) || !contextDeclarationKind(obj) {
 				continue
 			}
-			pos := fset.Position(obj.Pos())
-			relPath := relativePath(pos.Filename, paths.absRoot)
+			pos, relPath := paths.relOfPos(fset, obj.Pos())
 			if relPath == "" && !filepath.IsAbs(pos.Filename) {
 				if trimmedFiles == nil {
-					trimmedFiles = checkoutTrimmedDeclarationFiles(pkgs, paths.absRoot, modulePath)
+					trimmedFiles = checkoutTrimmedDeclarationFilesWithClosure(pkgs, closure, paths.absRoot, modulePath)
 				}
 				relPath = trimmedFiles[filepath.ToSlash(pos.Filename)]
 			}
@@ -158,11 +158,21 @@ func mapCheckoutContextDeclarations(
 // A local replacement can qualify; an outside replacement, unknown //line
 // target or generated file cannot acquire a checkout path by its basename.
 func checkoutTrimmedDeclarationFiles(pkgs []*packages.Package, absRoot, modulePath string) map[string]string {
+	return checkoutTrimmedDeclarationFilesWithClosure(pkgs, nil, absRoot, modulePath)
+}
+
+func checkoutTrimmedDeclarationFilesWithClosure(pkgs []*packages.Package, closure map[string]*packages.Package, absRoot, modulePath string) map[string]string {
 	files := make(map[string]string)
 	seen := make(map[*packages.Package]bool)
 	var visit func(*packages.Package)
 	visit = func(pkg *packages.Package) {
-		if pkg == nil || seen[pkg] {
+		if pkg == nil {
+			return
+		}
+		if cur := closure[pkg.PkgPath]; cur != nil {
+			pkg = cur
+		}
+		if seen[pkg] {
 			return
 		}
 		seen[pkg] = true
@@ -195,6 +205,9 @@ func checkoutTrimmedDeclarationFiles(pkgs []*packages.Package, absRoot, modulePa
 	for _, pkg := range pkgs {
 		visit(pkg)
 	}
+	for _, pkg := range closure {
+		visit(pkg)
+	}
 	return files
 }
 
@@ -204,7 +217,7 @@ func handleFileUse(ident *ast.Ident, fset *token.FileSet, paths *graphPaths, han
 	if ident == nil || !ident.Pos().IsValid() {
 		return false
 	}
-	graphPath := paths.of(fset.Position(ident.Pos()).Filename)
+	_, graphPath := paths.ofPos(fset, ident.Pos())
 	if graphPath == "" {
 		return false
 	}

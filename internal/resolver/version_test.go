@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -22,7 +23,7 @@ import (
 // and say which in the commit message. A diff that changes this line and
 // nothing else in internal/resolver is the signal that something re-keyed
 // every cached generation by accident.
-const resolverVersionGolden = "resolver-12:a85fdb8eba24f3d711800d241ccf7b7d"
+const resolverVersionGolden = "resolver-14:a900ceebd3022c598554580029f268a0"
 
 func TestResolverVersionIsPinned(t *testing.T) {
 	if got := Version(); got != resolverVersionGolden {
@@ -38,7 +39,7 @@ func TestResolverVersionIsStable(t *testing.T) {
 	if first != second {
 		t.Fatalf("two reads of the resolution contract disagree: %q then %q", first, second)
 	}
-	if !strings.HasPrefix(first, "resolver-12:") {
+	if !strings.HasPrefix(first, "resolver-"+strconv.Itoa(ResolutionSemanticsVersion)+":") {
 		t.Fatalf("the version %q does not name the semantics version it was produced under", first)
 	}
 }

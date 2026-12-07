@@ -46,6 +46,21 @@ type Options struct {
 	// Diff, when non-empty, is raw unified-diff text reviewed off-disk instead
 	// of shelling out to git (the pasted-diff path and the test seam).
 	Diff string
+	// DiffProvided marks an explicit caller-supplied diff argument (including
+	// an explicit empty diff: ""), preventing fallback to shelling out to git.
+	DiffProvided bool
+	// DiffResult is an optional pre-computed diff->symbol result supplied by
+	// the caller (e.g. prepareReviewChangeset) to avoid redundant git spawns.
+	DiffResult *analysis.DiffResult
+	// ChangeView is an optional pre-computed ChangeView supplied by the caller.
+	ChangeView *ChangeView
+	// Checks carries deterministic check execution status (rulepack + impact).
+	// When nil (legacy/direct library callers), check-based verdict escalation
+	// is disabled.
+	Checks *ReviewChecks
+	// IncludePack forces planReview to build the tiered ReviewPack (exposed on
+	// ReviewReport.Pack) even when the LLM phase is inactive.
+	IncludePack bool
 	// RulepackMatches are the pre-computed deterministic review-rule hits the
 	// caller produced (analyze review category). They are merged into the report
 	// as rulepack findings; the flow never re-runs the detectors.
@@ -90,18 +105,18 @@ const defaultMaxLLMTokens = 2048
 // failure to assemble the deterministic substrate (e.g. an unreadable git diff on
 // the on-disk path) surfaces as an error.
 func Run(ctx context.Context, g graph.Reader, gen LLMGen, opts Options) (*ReviewReport, error) {
-	plan, err := planReview(g, opts)
+	plan, err := planReview(g, opts, gen != nil)
 	if err != nil {
 		return nil, err
 	}
 
 	// MAIN + RELOCATE: ask the LLM for findings and ground each to an exact line.
 	// Disabled or failing — the slice is simply empty.
-	llmFindings, dropped, truncated := mainAndRelocate(ctx, g, gen, opts, plan)
+	llmFindings, dropped, truncated, llmRan := mainAndRelocate(ctx, g, gen, opts, plan)
 
 	// COMPRESS: merge the deterministic + LLM findings, dedup, rank per-file
 	// risk, and resolve the worst-of verdict.
-	report := compress(opts, plan, llmFindings, dropped, truncated)
+	report := compressWithLLMState(opts, plan, llmFindings, dropped, truncated, llmRan)
 	return report, nil
 }
 
@@ -168,8 +183,8 @@ type reviewPlan struct {
 // deterministic grounding once — the change view (from pasted diff or git), the
 // diff→symbol map, the tiered review pack, the per-file rule resolution, and the
 // deterministic rule findings translated from the caller's matches.
-func planReview(g graph.Reader, opts Options) (*reviewPlan, error) {
-	view, diff, err := buildSubstrate(g, opts)
+func planReview(g graph.Reader, opts Options, llmEnabled bool) (*reviewPlan, error) {
+	view, diff, err := buildSubstrate(g, opts, llmEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -192,15 +207,19 @@ func planReview(g graph.Reader, opts Options) (*reviewPlan, error) {
 	rules := resolveRules(opts.Rules, changedFiles)
 	ruleFinds := ruleFindings(opts.RulepackMatches, opts.Rules)
 
-	// The pack is built from a flat impact over the changed symbols so the
-	// caller's per-symbol impact map (used for risk ranking) need not be a
-	// single ImpactResult. A nil pack still renders an empty section.
-	pack := BuildReviewPack(g, view, diff, mergedImpact(opts.Impact), opts.TokenBudget)
-
-	// Classify the adaptive review depth from the change size. A zero-value
-	// ReviewConfig falls back to the built-in default thresholds, so a caller
-	// that configures none gets the default ladder.
+	// Classify the adaptive review depth from the change size BEFORE building
+	// the review pack so DepthQuick (and deterministic-only runs without
+	// IncludePack) skip BuildReviewPack's disk I/O, splitting, and BPE count.
 	depth := ClassifyDepth(ChangedLinesFromDiff(diff), ChangedFilesFromDiff(diff), opts.Config)
+
+	var pack *ReviewPack
+	needPack := opts.IncludePack || (opts.UseLLM && llmEnabled && (!depthConfigured(opts.Config) || depth != DepthQuick))
+	if needPack {
+		// The pack is built from a flat impact over the changed symbols so the
+		// caller's per-symbol impact map (used for risk ranking) need not be a
+		// single ImpactResult. A nil pack still renders an empty section.
+		pack = BuildReviewPack(g, view, diff, mergedImpact(opts.Impact), opts.TokenBudget)
+	}
 
 	return &reviewPlan{
 		view:        view,
@@ -214,15 +233,37 @@ func planReview(g graph.Reader, opts Options) (*reviewPlan, error) {
 }
 
 // buildSubstrate produces the change view and diff→symbol map for the run,
-// preferring the pasted-diff text when present (off-disk / test path) and
-// otherwise shelling out via the landed git substrate.
-func buildSubstrate(g graph.Reader, opts Options) (*ChangeView, *analysis.DiffResult, error) {
-	if strings.TrimSpace(opts.Diff) != "" {
-		view := ChangeViewFromDiff(opts.RepoRoot, opts.Diff)
-		// A pasted diff has no graph-backed symbol map; synthesize a minimal
-		// DiffResult from the changed file set so the pack and risk ranking have
-		// something to work with.
-		return view, diffFromView(view), nil
+// preferring prebuilt caller substrates, then pasted-diff text when present
+// (off-disk / test path), and otherwise shelling out via the landed git
+// substrate.
+func buildSubstrate(g graph.Reader, opts Options, llmEnabled bool) (*ChangeView, *analysis.DiffResult, error) {
+	useLLM := opts.UseLLM && llmEnabled
+	if opts.DiffResult != nil && (opts.ChangeView != nil || (!useLLM && !opts.IncludePack)) {
+		return opts.ChangeView, opts.DiffResult, nil
+	}
+
+	if opts.DiffProvided || strings.TrimSpace(opts.Diff) != "" {
+		view := opts.ChangeView
+		if view == nil {
+			if strings.TrimSpace(opts.Diff) == "" {
+				view = &ChangeView{
+					RepoRoot:   opts.RepoRoot,
+					RepoPrefix: opts.RepoPrefix,
+					ByFile:     map[string]*FileChange{},
+				}
+			} else {
+				view = ChangeViewFromDiff(opts.RepoRoot, opts.Diff)
+				view.RepoPrefix = opts.RepoPrefix
+			}
+		}
+		diff := opts.DiffResult
+		if diff == nil {
+			// A pasted diff without a prebuilt DiffResult synthesizes a minimal
+			// DiffResult from the changed file set so the pack and risk ranking
+			// have something to work with.
+			diff = diffFromView(view)
+		}
+		return view, diff, nil
 	}
 
 	view, err := BuildChangeView(g, opts.RepoRoot, opts.RepoPrefix, opts.Scope, opts.BaseRef)
@@ -323,11 +364,13 @@ func ruleFindings(matches []astquery.Match, resolver *RuleResolver) []Finding {
 // mainAndRelocate is the MAIN + RELOCATE phases. MAIN builds the rule-grounded
 // prompt and asks the LLM for free-text findings; RELOCATE grounds each to an
 // exact line via the deterministic tiers plus the LLM fallback, dropping any that
-// stay unresolved. Returns the anchored findings, the dropped count, and whether
-// a token bound trimmed candidates.
-func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Options, plan *reviewPlan) (findings []Finding, dropped int, truncated bool) {
+// stay unresolved. Returns the anchored findings, the dropped count, whether a
+// token bound trimmed candidates, and whether the LLM actually produced a valid
+// review pass (llmRan is false when disabled, gated out by DepthQuick, errored,
+// unparseable/wrong-schema, or every candidate failed relocation).
+func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Options, plan *reviewPlan) (findings []Finding, dropped int, truncated bool, llmRan bool) {
 	if !opts.UseLLM || gen == nil {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 	// Adaptive depth gating: when the caller opted into depth thresholds, a
 	// quick changeset skips the LLM MAIN phase entirely — the deterministic
@@ -336,7 +379,7 @@ func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Optio
 	// catalogue. With no thresholds configured the gate is inert and the flow
 	// runs its pre-adaptive single pass.
 	if depthConfigured(opts.Config) && plan.depth == DepthQuick {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 
 	prompt := buildReviewPrompt(promptInput{
@@ -353,10 +396,13 @@ func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Optio
 	out, err := gen(ctx, prompt, maxTok)
 	if err != nil {
 		// A failing LLM is not an error for the flow — degrade to deterministic.
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 
-	cands := parseCandidates(out)
+	cands, ok := parseCandidates(out)
+	if !ok {
+		return nil, 0, false, false
+	}
 	cands, truncated = boundCandidates(cands, opts.TokenBudget)
 
 	for _, c := range cands {
@@ -369,7 +415,10 @@ func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Optio
 		}
 		findings = append(findings, f)
 	}
-	return findings, dropped, truncated
+	if len(cands) > 0 && len(findings) == 0 {
+		return findings, dropped, truncated, false
+	}
+	return findings, dropped, truncated, true
 }
 
 // compress is the COMPRESS phase: it merges the deterministic rule findings with
@@ -378,6 +427,10 @@ func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Optio
 // the report with its statistics. The dedup + budget bound is the seam a later
 // rolling-summary compaction hangs off; it is a real bound today, not a stub.
 func compress(opts Options, plan *reviewPlan, llmFindings []Finding, dropped int, truncated bool) *ReviewReport {
+	return compressWithLLMState(opts, plan, llmFindings, dropped, truncated, false)
+}
+
+func compressWithLLMState(opts Options, plan *reviewPlan, llmFindings []Finding, dropped int, truncated bool, llmRan bool) *ReviewReport {
 	merged := make([]Finding, 0, len(plan.ruleFinds)+len(llmFindings))
 	merged = append(merged, plan.ruleFinds...)
 	merged = append(merged, llmFindings...)
@@ -394,7 +447,17 @@ func compress(opts Options, plan *reviewPlan, llmFindings []Finding, dropped int
 		Apply(merged)
 
 	fileRisk := rankFileRisk(plan.diff, opts.Impact, merged, opts.RepoPrefix, opts.CoverageKnown)
-	verdict := computeVerdict(merged, fileRisk)
+	riskVerdict := computeVerdict(merged, fileRisk)
+	verdict := riskVerdict
+	checkEscalated := false
+	if opts.Checks != nil && verdict == VerdictApprove {
+		rp := opts.Checks.Rulepack.Status
+		imp := opts.Checks.Impact.Status
+		if isIncompleteCheck(rp) || (rp == CheckNotApplicable && isIncompleteCheck(imp) && !llmRan) {
+			verdict = VerdictReview
+			checkEscalated = true
+		}
+	}
 
 	bySeverity := map[string]int{}
 	for _, f := range merged {
@@ -405,8 +468,10 @@ func compress(opts Options, plan *reviewPlan, llmFindings []Finding, dropped int
 		Verdict:  verdict,
 		Findings: merged,
 		FileRisk: fileRisk,
-		Summary:  summarize(verdict, merged, fileRisk, opts.CoverageKnown),
+		Summary:  summarizeWithChecks(verdict, riskVerdict, merged, fileRisk, opts.CoverageKnown, opts.Checks, checkEscalated),
 		Depth:    plan.depth.String(),
+		Checks:   opts.Checks,
+		Pack:     plan.pack,
 		Stats: ReviewStats{
 			Rulepack:     len(plan.ruleFinds),
 			LLM:          len(llmFindings),
@@ -467,40 +532,114 @@ func sortFindings(findings []Finding) {
 // the first from the second made the headline assert "the index carries no
 // test symbols" over a graph full of them.
 func summarize(verdict Verdict, findings []Finding, fileRisk []FileRisk, coverageKnown bool) string {
-	if len(findings) == 0 {
-		if verdict != VerdictApprove && len(fileRisk) > 0 {
-			worst := fileRisk[0].Risk // sorted worst-first
-			n, untested, evaluated := 0, 0, false
-			for _, fr := range fileRisk {
-				if fr.Symbols > 0 {
-					evaluated = true
-				}
-				if fr.Risk != worst {
-					continue
-				}
-				n++
-				if fr.Symbols > 0 && fr.Uncovered > 0 {
-					untested++
-				}
+	return summarizeWithChecks(verdict, verdict, findings, fileRisk, coverageKnown, nil, false)
+}
+
+func summarizeWithChecks(
+	verdict Verdict,
+	riskVerdict Verdict,
+	findings []Finding,
+	fileRisk []FileRisk,
+	coverageKnown bool,
+	checks *ReviewChecks,
+	checkEscalated bool,
+) string {
+	if len(findings) > 0 {
+		return fmt.Sprintf("%s: %d finding(s) across %d changed file(s)", verdict, len(findings), len(fileRisk))
+	}
+	riskEscalated := riskVerdict != VerdictApprove && len(fileRisk) > 0
+	if riskEscalated {
+		worst := fileRisk[0].Risk // sorted worst-first
+		n, untested, evaluated := 0, 0, false
+		for _, fr := range fileRisk {
+			if fr.Symbols > 0 {
+				evaluated = true
 			}
-			switch {
-			case untested > 0:
-				return fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (%d without covering tests)",
-					verdict, n, len(fileRisk), worst, untested)
-			case evaluated:
-				return fmt.Sprintf("%s: no rule findings; %d of %d changed file(s) carry %s blast-radius risk, all test-covered",
-					verdict, n, len(fileRisk), worst)
-			case !coverageKnown:
-				return fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (test coverage unknown — the index carries no test symbols for the changed language(s))",
-					verdict, n, len(fileRisk), worst)
-			default:
-				return fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (coverage not evaluated — no changed symbol mapped to the graph)",
-					verdict, n, len(fileRisk), worst)
+			if fr.Risk != worst {
+				continue
+			}
+			n++
+			if fr.Symbols > 0 && fr.Uncovered > 0 {
+				untested++
 			}
 		}
-		return fmt.Sprintf("%s: no findings across %d changed file(s)", verdict, len(fileRisk))
+		var base string
+		switch {
+		case untested > 0:
+			base = fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (%d without covering tests)",
+				verdict, n, len(fileRisk), worst, untested)
+		case evaluated:
+			base = fmt.Sprintf("%s: no rule findings; %d of %d changed file(s) carry %s blast-radius risk, all test-covered",
+				verdict, n, len(fileRisk), worst)
+		case !coverageKnown:
+			base = fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (test coverage unknown — the index carries no test symbols for the changed language(s))",
+				verdict, n, len(fileRisk), worst)
+		default:
+			base = fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (coverage not evaluated — no changed symbol mapped to the graph)",
+				verdict, n, len(fileRisk), worst)
+		}
+		if checks != nil && isIncompleteCheck(checks.Rulepack.Status) {
+			base += fmt.Sprintf("; deterministic rulepack was incomplete (%s)", checkReasonOrStatus(checks.Rulepack))
+		}
+		return base
 	}
-	return fmt.Sprintf("%s: %d finding(s) across %d changed file(s)", verdict, len(findings), len(fileRisk))
+	if checkEscalated {
+		if reason := escalationReason(checks); reason != "" {
+			return fmt.Sprintf("%s: no findings across %d changed file(s), but deterministic checks were incomplete (%s)",
+				verdict, len(fileRisk), reason)
+		}
+		return fmt.Sprintf("%s: no findings across %d changed file(s), but deterministic checks were incomplete",
+			verdict, len(fileRisk))
+	}
+	base := fmt.Sprintf("%s: no findings across %d changed file(s)", verdict, len(fileRisk))
+	if verdict == VerdictApprove && checks != nil && isIncompleteCheck(checks.Impact.Status) {
+		if r := strings.TrimSpace(checks.Impact.Reason); r != "" {
+			base += fmt.Sprintf(" (impact analysis %s: %s)", checks.Impact.Status, r)
+		} else {
+			base += fmt.Sprintf(" (impact analysis %s)", checks.Impact.Status)
+		}
+	}
+	return base
+}
+
+func isIncompleteCheck(s CheckState) bool {
+	return s == CheckPartial || s == CheckSkipped
+}
+
+func checkReasonOrStatus(st CheckStatus) string {
+	if r := strings.TrimSpace(st.Reason); r != "" {
+		return r
+	}
+	if st.Status != "" {
+		return string(st.Status)
+	}
+	return "incomplete"
+}
+
+func escalationReason(checks *ReviewChecks) string {
+	if checks == nil {
+		return ""
+	}
+	var reasons []string
+	add := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			return
+		}
+		for _, prev := range reasons {
+			if prev == r {
+				return
+			}
+		}
+		reasons = append(reasons, r)
+	}
+	if isIncompleteCheck(checks.Rulepack.Status) {
+		add(checkReasonOrStatus(checks.Rulepack))
+	}
+	if isIncompleteCheck(checks.Impact.Status) {
+		add(checkReasonOrStatus(checks.Impact))
+	}
+	return strings.Join(reasons, "; ")
 }
 
 // boundCandidates trims LLM candidates so their combined snippet+message token
