@@ -141,6 +141,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("uberllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ul))
 	}
 
+	wr := Config{Provider: "worldrouter"}
+	cp, ok = wr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://inference-api.worldrouter.ai/v1" || cp.Model != "claude-sonnet-4-6:value-lite" || cp.APIKeyEnv != "WORLDROUTER_API_KEY" || cp.SchemaMode != "json_object" || ProfileFor(wr) != ProfileFrontier {
+		t.Errorf("worldrouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(wr))
+	}
+
 	// A user custom provider of the same name always wins, wholesale —
 	// no preset field leaks into it.
 	c.Custom = map[string]CustomProvider{"testgw": {BaseURL: "https://mine/v1", Model: "my-model"}}

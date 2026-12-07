@@ -173,6 +173,19 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// WorldRouter (https://router.worldclaw.ai) is an OpenAI-compatible
+	// multi-model gateway; model ids are bare (list: GET /v1/models). The
+	// ":value-lite" suffix picks one of its pricing routes for the same model.
+	// Claude models there ignore a strict json_schema response_format (the
+	// reply came back as Markdown) but honour json_object, and do not reason
+	// unless asked, so the 192-token expand budget goes to the JSON.
+	"worldrouter": {
+		BaseURL:       "https://inference-api.worldrouter.ai/v1",
+		Model:         "claude-sonnet-4-6:value-lite",
+		APIKeyEnv:     "WORLDROUTER_API_KEY",
+		SchemaMode:    "json_object",
+		PromptProfile: "frontier",
+	},
 }
 
 // Preset returns the named gateway preset (matched case-insensitively
