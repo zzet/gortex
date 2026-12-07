@@ -153,7 +153,7 @@ fn checks_wrapper() {
 	caller := requireRustNode(t, g, "checks_wrapper", file, graph.KindFunction)
 	method := requireRustNode(t, g, "is_pending", file, graph.KindMethod)
 	g.AddNode(&graph.Node{ID: file + "::decoy", Kind: graph.KindFunction, Name: stub, FilePath: file, Language: "rust"})
-	helper := &fakeLSPHelper{defs: map[lspKey]lspAnswer{{path: file, line: 9, name: stub}: {path: file, line: method.StartLine}}}
+	helper := &fakeLSPHelper{defs: map[lspKey]lspAnswer{{path: file, line: 9, name: stub}: {defPath: file, defLine: method.StartLine}}}
 	r := New(g)
 	r.SetLSPHelper(helper)
 	r.ResolveAll()
