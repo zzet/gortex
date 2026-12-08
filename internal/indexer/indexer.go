@@ -4756,6 +4756,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				idx.graph = streamingDisk
 				return nil, err
 			}
+			// A full streaming index replaces the repository's clone corpus:
+			// clear rows left by a prior index before the first chunk's node
+			// drain writes its pending rows.
+			if chunkStart == 0 {
+				if err := resetShadowCloneCorpus(streamingDisk, idx.RepoPrefix()); err != nil {
+					idx.graph = streamingDisk
+					return nil, fmt.Errorf("indexer: reset streaming clone corpus: %w", err)
+				}
+			}
 			// Flush the chunk to disk through the same explicit caps as the
 			// admitted whole-repository shadow. Node and edge buffers never
 			// overlap, and compact sidecars drain independently afterwards.
@@ -4804,6 +4813,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// After all chunks, idx.graph points at the disk store so
 		// the resolver and subpasses read/mutate the merged state.
 		idx.graph = streamingDisk
+		if err := markShadowCloneCorpus(streamingDisk, idx.RepoPrefix()); err != nil {
+			return nil, fmt.Errorf("indexer: streaming-flush: %w", err)
+		}
 	} else {
 		if err := parseChunk(files); err != nil {
 			flushStreamedMtimes()
