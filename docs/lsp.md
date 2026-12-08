@@ -758,8 +758,12 @@ not understand `--jvm-arg`; if jdtls fails to start or ignores the cap, set
   in `index_health`:** the server started but answered none of the
   requests the pass sent (every one timed out or failed), so the pass
   produced nothing for that language and `semantic_enrichment_ok` is
-  false. `degraded_reason` gives the request count. Run the server by
-  hand against the repository, or try a newer release of it.
+  false. `degraded_reason` gives the request count. A server that is
+  still warming up, for example on its first index of a workspace, can
+  also time out every request of a small pass (30 s each by default;
+  `GORTEX_LSP_CALL_TIMEOUT` changes it); the flag clears on the next
+  pass once it answers. If it persists, run the server by hand against the
+  repository, or try a newer release of it.
 - **`workspace ... is not usable as a working directory` error:** the
   caller supplied a workspace root that names no directory. The router
   refuses it rather than spawning the server there, because that value
