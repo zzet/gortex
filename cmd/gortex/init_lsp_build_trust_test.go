@@ -122,3 +122,53 @@ func TestInitRejectsUnknownLSPBuildTrust(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--lsp-build-trust")
 }
+
+// TestApplyLSPBuildTrustReportsEffectiveSetting: after a change the command
+// prints the setting now in effect, names a parent entry it removed, warns
+// about a trust variable in the environment, and words the restart note by
+// direction.
+func TestApplyLSPBuildTrustReportsEffectiveSetting(t *testing.T) {
+	isolateUserConfig(t)
+	t.Setenv("GORTEX_LSP_TRUST_BUILD", "")
+	t.Setenv("GORTEX_LSP_SWIFT_TRUST_BUILD", "")
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	child := filepath.Join(parent, "app")
+	require.NoError(t, os.MkdirAll(child, 0o755))
+
+	var on bytes.Buffer
+	require.NoError(t, applyLSPBuildTrust(&on, "project", parent, false))
+	assert.Contains(t, on.String(), "build-running language servers for "+parent+": project")
+	assert.Contains(t, on.String(), "no restart needed")
+
+	var off bytes.Buffer
+	require.NoError(t, applyLSPBuildTrust(&off, "off", child, false))
+	assert.Contains(t, off.String(), "removed the trust entry for "+parent)
+	assert.Contains(t, off.String(), child+": off")
+	assert.Contains(t, off.String(), "until the daemon restarts")
+	assert.NotContains(t, off.String(), "warning:")
+
+	t.Setenv("GORTEX_LSP_SWIFT_TRUST_BUILD", "1")
+	var status bytes.Buffer
+	configLSPBuildTrustCmd.SetOut(&status)
+	require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, []string{"status", child}))
+	assert.Contains(t, status.String(), "warning: GORTEX_LSP_SWIFT_TRUST_BUILD=1")
+}
+
+// TestInitWizard_UntouchedNarrowSettingIsKept: a narrower setting than any
+// pick (a global list of one server) is shown and left alone when the user
+// does not change the pick.
+func TestInitWizard_UntouchedNarrowSettingIsKept(t *testing.T) {
+	defaults := defaultDefaults()
+	defaults.lspServers = []string{"sourcekit-lsp (swift)"}
+	defaults.lspTrust = "global: swift"
+	m := newInitWizardModel(".", sampleRegistered(), sampleDetected(), defaults)
+	m = pressSpecial(m, tea.KeyEnter)
+	m = pressKey(m, "N")
+	require.Equal(t, stepLSPTrust, m.step)
+	assert.Contains(t, m.View(), "global: swift")
+	m = pressSpecial(m, tea.KeyEnter)
+	m = pressSpecial(m, tea.KeyEnter)
+	require.True(t, m.confirmed)
+	assert.Empty(t, m.lspTrustPicked, "an untouched pick must not rewrite the setting")
+}

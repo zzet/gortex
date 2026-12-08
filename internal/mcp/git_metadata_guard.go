@@ -420,11 +420,14 @@ func mutationLockError(op string, err error) string {
 	return op + " cancelled while waiting for exclusive file access: " + err.Error()
 }
 
-// userConfigTarget reports whether path — as spelled or symlink-resolved —
-// lies in the user's Gortex config directory, which holds settings only the
-// user may grant (language server build trust, tracked repositories). Agent
-// sessions are confined to tracked roots already; this keeps the directory
-// out of reach even when a tracked root contains it.
+// userConfigTarget reports whether path lies in the user's Gortex config
+// directory, which holds settings only the user may grant (language server
+// build trust, tracked repositories). Agent sessions are confined to tracked
+// roots already; this keeps the directory out of reach even when a tracked
+// root contains it (a dotfiles repository the directory links into). The
+// path is compared as spelled and symlink-resolved — case-insensitively where
+// the filesystem usually is (macOS, Windows) — and by identity: any existing
+// ancestor that is the config directory itself, however it is reached.
 func userConfigTarget(path string) (string, bool) {
 	dir := platform.ConfigDir()
 	if strings.TrimSpace(dir) == "" {
@@ -432,12 +435,39 @@ func userConfigTarget(path string) (string, bool) {
 	}
 	roots := []string{filepath.Clean(dir), resolveLinksLenient(filepath.Clean(dir))}
 	clean := filepath.Clean(path)
-	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
+	cands := []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)}
+	for _, c := range cands {
 		for _, r := range roots {
-			if rel, err := filepath.Rel(r, c); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if pathWithinFold(r, c) {
 				return c, true
 			}
 		}
 	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, c := range cands {
+		for d := c; ; {
+			if fi, err := os.Stat(d); err == nil && os.SameFile(fi, dirInfo) {
+				return c, true
+			}
+			parent := filepath.Dir(d)
+			if parent == d {
+				break
+			}
+			d = parent
+		}
+	}
 	return "", false
+}
+
+// pathWithinFold reports whether p is root or lies below it, ignoring case on
+// the platforms whose filesystems usually do.
+func pathWithinFold(root, p string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		root, p = strings.ToLower(root), strings.ToLower(p)
+	}
+	rel, err := filepath.Rel(root, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

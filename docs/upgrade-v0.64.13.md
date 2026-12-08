@@ -193,8 +193,9 @@ Visible effects:
   - Or set `lsp.build_trust` in `~/.gortex/config.yaml` by hand, or a
     server's `GORTEX_LSP_<SERVER>_TRUST_BUILD=1` (`GORTEX_LSP_TRUST_BUILD=1`
     for all) in the daemon's environment.
-  - A repository's `.gortex.yaml` cannot turn them on. Restart the daemon to
-    apply a change to servers already running.
+  - A repository's `.gortex.yaml` cannot turn them on. Turning servers on
+    applies without a restart; after turning them off, a server already
+    running keeps running until `gortex daemon restart`.
 - **Once on, uncommitted build files still block a server.** For example,
   Swift files under an untracked or modified `Package.swift`,
   `Package@swift-*.swift`, `Package.resolved` or `.sourcekit-lsp/config.json`
@@ -203,7 +204,7 @@ Visible effects:
   refused writes to `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
   `.swiftpm/`, `.build/`, `rust-analyzer.toml`, `rust-project.json`,
   `.cargo/config(.toml)`, `rust-toolchain(.toml)`, `.phpactor.json` /
-  `.phpactor.yml`, `*.pth`, `.venv/`, `venv/`, `site-packages/`,
+  `.phpactor.yml`, `*.pth`, `pyvenv.cfg`, `.venv/`, `venv/`, `site-packages/`,
   `node_modules/`, `.ruby-lsp/`, `.terraform/` and your Gortex config
   directory, at any depth, fixture, example and template trees included.
   Build files such as `Package.swift`, `Cargo.toml` or `*.csproj` stay

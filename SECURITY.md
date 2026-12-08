@@ -254,11 +254,13 @@ presence of one:
   `buildServer.json`, anything under `.bsp/`, `.sourcekit-lsp/`, `.swiftpm/`
   or `.build/`, `rust-analyzer.toml`, `rust-project.json`, `.cargo/config`
   and `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml`,
-  `.phpactor.json` and `.phpactor.yml`, `*.pth`, anything under `.venv/`,
+  `.phpactor.json` and `.phpactor.yml`, `*.pth`, `pyvenv.cfg`, anything under `.venv/`,
   `venv/` or `site-packages/`, and anything under `node_modules/`,
   `.ruby-lsp/` or `.terraform/`. Your Gortex config directory
   (`~/.gortex`, or `$XDG_CONFIG_HOME/gortex`) is refused too, even when a
-  tracked root contains it (see
+  tracked root contains it (a dotfiles repository it links into): it is
+  matched as spelled, symlink-resolved, case-insensitively on macOS and
+  Windows, and by file identity (see
   [Language servers and repository build code](#language-servers-and-repository-build-code)).
   Gortex's own `.gortex.yaml` — and a bare `.gortex` or
   `.gortex.<ext>` for any extension the config loader has accepted — is
@@ -587,7 +589,7 @@ whatever their contents and at any depth: build server configs,
 (it overrides the build settings above) and `rust-project.json`, cargo's
 `.cargo/config(.toml)`, `rust-toolchain(.toml)`, phpactor's
 `.phpactor.json` / `.phpactor.yml`, the Python environment an interpreter
-loads (`*.pth`, `.venv/`, `venv/`, `site-packages/`), and the installed
+loads (`*.pth`, `pyvenv.cfg`, `.venv/`, `venv/`, `site-packages/`), and the installed
 dependency trees servers load as code (`node_modules/`, `.ruby-lsp/`,
 `.terraform/`).
 

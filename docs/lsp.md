@@ -739,7 +739,11 @@ without build code in a build-free mode.
   project, or every project), and `gortex init --lsp-build-trust
   off|project|global` sets it without the wizard;
 - `gortex config lsp-build-trust project [path]` / `global` / `off` changes it
-  later, and `gortex config lsp-build-trust status [path]` shows it;
+  later, and `gortex config lsp-build-trust status [path]` shows it. Each
+  change leaves exactly the setting asked for: `project` also clears the
+  global setting, and `off` also removes a parent project entry that covered
+  the path (it says which). Both print the setting now in effect, and warn
+  when a trust variable is set in the environment;
 - edit your user config by hand:
 
   ```yaml
@@ -757,8 +761,10 @@ without build code in a build-free mode.
 
 The setting is read only from your own config and the daemon's environment: a
 repository's `.gortex.yaml` cannot set it, and agent sessions cannot write your
-config. Changes to the config file are picked up on the next server start;
-restart the daemon to apply them to servers already running.
+config. Turning servers on applies the next time Gortex uses them, with no
+restart. Turning them off stops new files reaching them at once; a server
+already running keeps running until the daemon restarts (`gortex daemon
+restart`).
 
 **The build-file gate (second layer).** Once a server with build files is on,
 it is still not started in a workspace, and no file is opened in it, while one
@@ -783,7 +789,7 @@ Agent sessions cannot write the files that pick what these servers run,
 whatever their contents — `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
 `.swiftpm/`, `.build/`, `rust-analyzer.toml`, `rust-project.json`,
 `.cargo/config(.toml)`, `rust-toolchain(.toml)`, `.phpactor.json` /
-`.phpactor.yml`, `*.pth`, `.venv/`, `venv/`, `site-packages/`,
+`.phpactor.yml`, `*.pth`, `pyvenv.cfg`, `.venv/`, `venv/`, `site-packages/`,
 `node_modules/`, `.ruby-lsp/` and `.terraform/` — at any depth (see
 [SECURITY.md](../SECURITY.md#language-servers-and-repository-build-code)).
 

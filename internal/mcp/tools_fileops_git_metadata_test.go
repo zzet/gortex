@@ -659,10 +659,43 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 		"env/lib/python3.12/site-packages/mod.py",
 		// The user's own Gortex config, which holds language server trust.
 		"usercfg/gortex/config.yaml",
+		// A venv's pyvenv.cfg picks the interpreter home, whatever the venv
+		// directory is called.
+		"pyvenv.cfg", ".tox/py312/pyvenv.cfg", "env/pyvenv.cfg",
 	} {
 		refused, txt := write(path)
 		require.True(t, refused, "%s must be refused: %s", path, txt)
 	}
+	// macOS and Windows open a case variant of the config directory as the
+	// same directory.
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "usercfg", "gortex"), 0o755))
+		for _, path := range []string{"USERCFG/gortex/config.yaml", "usercfg/GORTEX/config.yaml", "UserCfg/Gortex/Config.yaml"} {
+			refused, txt := write(path)
+			require.True(t, refused, "%s must be refused: %s", path, txt)
+		}
+	}
+	// The config directory linked into a tracked repository (a dotfiles
+	// checkout): writes through the repository are refused, in any spelling
+	// the filesystem resolves to it.
+	if runtime.GOOS != "windows" {
+		outside, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "dotfiles", "gortex"), 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(root, "dotfiles", "gortex"), filepath.Join(outside, "gortex")))
+		t.Setenv("XDG_CONFIG_HOME", outside)
+		paths := []string{"dotfiles/gortex/config.yaml"}
+		if runtime.GOOS == "darwin" {
+			paths = append(paths, "dotfiles/GORTEX/config.yaml", "Dotfiles/Gortex/config.yaml")
+		}
+		for _, path := range paths {
+			refused, txt := write(path)
+			require.True(t, refused, "%s must be refused: %s", path, txt)
+		}
+		require.NoFileExists(t, filepath.Join(root, "dotfiles", "gortex", "config.yaml"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "usercfg"))
+	}
+
 	// Moving a file onto such a path is refused like writing it.
 	require.NoError(t, os.WriteFile(filepath.Join(root, "notes.toml"), []byte("[build]\n"), 0o644))
 	res := callFileTool(t, ctx, "batch_edit", srv.handleBatchEdit, map[string]any{"edits": []any{
@@ -675,7 +708,7 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 	for _, path := range []string{
 		"Package.swift", "tools/gen/Package.swift", "rs/Cargo.toml", "rs/build.rs", "Gemfile",
 		"docs/rust-toolchain.md", "docs/build-notes.md", ".github/workflows/ci.yml", "src/node_modules.go",
-		"pyproject.toml", "requirements.txt", "src/venv_utils.py", "docs/pth.md",
+		"pyproject.toml", "requirements.txt", "src/venv_utils.py", "docs/pth.md", "docs/pyvenv.cfg.md",
 	} {
 		refused, txt := write(path)
 		require.False(t, refused, "%s must stay writable: %s", path, txt)
