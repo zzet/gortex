@@ -42,8 +42,10 @@ func TestEnrichAll_UnresponsivePassWarnsAndWritesNoMarker(t *testing.T) {
 	opts := EnrichOptions{RepoState: map[string]RepoEnrichState{
 		markerRepo: {SHA: "sha-xyz"},
 	}}
-	_, _, err := mgr.EnrichAll(g, markerRoots(t), opts)
+	_, partial, err := mgr.EnrichAll(g, markerRoots(t), opts)
 	require.NoError(t, err)
+	assert.True(t, partial[markerRepo],
+		"an unresponsive pass leaves the repo incomplete, so no whole-repo marker skips the next pass")
 
 	_, found, err := g.GetEnrichmentState(markerRepo, "test-py")
 	require.NoError(t, err)
@@ -66,7 +68,7 @@ func TestEnrichAll_UnresponsivePassWarnsAndWritesNoMarker(t *testing.T) {
 	assert.Equal(t, reason, st.DegradedReason)
 }
 
-// A clean pass keeps its info-level completion line.
+// A clean pass keeps its info-level completion line and completes the repo.
 func TestEnrichAll_CleanPassLogsInfo(t *testing.T) {
 	cfg := Config{
 		Enabled: true,
@@ -84,8 +86,9 @@ func TestEnrichAll_CleanPassLogsInfo(t *testing.T) {
 			return &EnrichResult{Provider: "test-py", Language: "python", EdgesConfirmed: 3}, nil
 		},
 	})
-	_, _, err := mgr.EnrichAll(newMarkerStore(t), markerRoots(t), EnrichOptions{})
+	_, partial, err := mgr.EnrichAll(newMarkerStore(t), markerRoots(t), EnrichOptions{})
 	require.NoError(t, err)
+	assert.False(t, partial[markerRepo])
 
 	done := logs.FilterMessage("semantic enrichment complete").All()
 	require.Len(t, done, 1)

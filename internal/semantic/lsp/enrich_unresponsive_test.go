@@ -1,9 +1,12 @@
 package lsp
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -87,6 +90,59 @@ func TestLSP_Enrich_SilentServerIsUnresponsiveWithBreakerOff(t *testing.T) {
 
 	res := enrichResult(t, providerWithSilentServer(t, []string{"go"}), g, repoRoot)
 	assert.True(t, res.Unresponsive)
+}
+
+// distinctTargetsFixture seeds n caller files, each with one ambiguous edge
+// to its own declaration, so the confirm phase asks one question per target.
+func distinctTargetsFixture(t *testing.T, repoRoot string, g graph.Store, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		def := fmt.Sprintf("def%03d.go", i)
+		name := fmt.Sprintf("target%03d", i)
+		require.NoError(t, os.WriteFile(filepath.Join(repoRoot, def),
+			[]byte("package p\nfunc "+name+"() {}\n"), 0o644))
+		g.AddNode(&graph.Node{ID: def + "::" + name, Kind: graph.KindFunction, Name: name,
+			FilePath: def, StartLine: 2, EndLine: 2, Language: "go"})
+		rel := fmt.Sprintf("call%03d.go", i)
+		require.NoError(t, os.WriteFile(filepath.Join(repoRoot, rel),
+			[]byte("package p\nfunc caller() { "+name+"() }\n"), 0o644))
+		g.AddNode(&graph.Node{ID: rel + "::caller", Kind: graph.KindFunction, Name: "caller",
+			FilePath: rel, StartLine: 2, EndLine: 2, Language: "go"})
+		g.AddEdge(&graph.Edge{
+			From: rel + "::caller", To: def + "::" + name, Kind: graph.EdgeCalls,
+			FilePath: rel, Line: 2,
+			Confidence: 0.7, ConfidenceLabel: "INFERRED", Origin: graph.OriginTextMatched,
+		})
+	}
+}
+
+// A server that answers every request with an error did answer, but it does
+// not work either. Once both breakers abandon the pass on it, the pass is
+// unresponsive too.
+func TestLSP_Enrich_ErrorOnlyServerTrippingBothBreakersIsUnresponsive(t *testing.T) {
+	t.Setenv(SweepEnv, "full")
+	t.Setenv("GORTEX_LSP_BREAKER", "3")
+	repoRoot := t.TempDir()
+	g := graph.New()
+	distinctTargetsFixture(t, repoRoot, g, 10)
+
+	server := newFakeLSPServer()
+	for _, m := range []string{
+		"textDocument/references", "textDocument/definition", "textDocument/implementation",
+		"textDocument/hover", "textDocument/prepareCallHierarchy", "textDocument/prepareTypeHierarchy",
+	} {
+		server.handle(m, func(json.RawMessage) (any, *jsonRPCError) {
+			return nil, &jsonRPCError{Code: -32603, Message: "boom"}
+		})
+	}
+	p, cleanup := providerWithFakeServerParallel(t, server, []string{"go"}, 1)
+	defer cleanup()
+	res := enrichResult(t, p, g, repoRoot)
+
+	require.Positive(t, p.reqStats.answered.Load(), "error replies are answers")
+	assert.True(t, res.Degraded)
+	assert.True(t, res.Unresponsive)
+	assert.Contains(t, res.DegradedReason, "zero-yield breaker")
 }
 
 // A server that answers every request, even with nothing, is working: an

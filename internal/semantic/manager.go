@@ -1423,6 +1423,12 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 			state = EnrichStatePartial
 			partial[repoName] = true
 		}
+		// The pass finished, but the server never worked, so the repo is not
+		// enriched: report it incomplete, which keeps the whole-repo marker
+		// unwritten and lets a later pass retry.
+		if result.Unresponsive {
+			partial[repoName] = true
+		}
 		// A degraded (compile-db-missing) pass completes normally; surface its
 		// reason as the status detail when there is no abort reason to report.
 		detail := result.AbortReason

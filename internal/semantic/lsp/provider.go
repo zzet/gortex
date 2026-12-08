@@ -2033,6 +2033,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		result.DegradedReason = fmt.Sprintf("language server answered none of the %d requests sent for this workspace (every one timed out or failed)", sent)
 	} else if landedNothing && targetedBreaker.isTripped() && hoverBreaker.isTripped() {
 		result.Degraded = true
+		result.Unresponsive = true
 		result.DegradedReason = "language server answered no request for this workspace; pass abandoned by zero-yield breaker"
 	}
 
