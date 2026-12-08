@@ -726,6 +726,7 @@ func (r *Router) forSpecWorkspace(spec *ServerSpec, workspace string, pin bool) 
 	// Spawn outside the lock — initialize() blocks on stdio I/O.
 	constructStarted := time.Now()
 	p := NewProviderFromSpec(spec, r.logger)
+	p.setBoundRoot(workspace)
 	p.workspaceFolders = r.additionalWorkspaceFolders
 	p.excludeGlobs = r.enrichExcludeGlobs
 	p.sweepMode = r.enrichSweepMode
@@ -764,7 +765,10 @@ func (r *Router) forSpecWorkspace(spec *ServerSpec, workspace string, pin bool) 
 		// `rust-analyzer` shim whose toolchain lacks the component) would
 		// otherwise be re-attempted on every repo. Mark it unavailable so the
 		// router stops retrying it for this session.
-		if !errors.Is(err, errProviderClosed) {
+		// A build gate refusal is about this workspace and the user's current
+		// trust settings, not the binary: leave the server available so
+		// another workspace, or this one after the user opts in, can start it.
+		if !errors.Is(err, errProviderClosed) && !errors.Is(err, ErrUntrustedBuild) && !errors.Is(err, ErrLocalBuildServerRefused) {
 			r.markSpawnFailed(spec.Name, err)
 		}
 		return nil, errors.Join(fmt.Errorf("spawn %s: %w", spec.Name, err), p.Close())

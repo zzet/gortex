@@ -72,6 +72,11 @@ type Provider struct {
 	altInitOptions     json.RawMessage
 	altInitOptionsFunc func(repoRoot string) json.RawMessage
 
+	// boundRoot is the workspace root the server was started (or routed)
+	// for. The build gates check documents against it, never against a
+	// directory a caller passes in (trustRoot).
+	boundRoot atomic.Pointer[string]
+
 	client *Client
 
 	// lifetimeMu guards publication, constructor admission and permanent close.
@@ -322,6 +327,92 @@ func NewProviderFromSpec(spec *ServerSpec, logger *zap.Logger) *Provider {
 	return p
 }
 
+// configurationReply answers a workspace/configuration request: one entry
+// per requested item, null ("use defaults") except for the server's own
+// settings section (ServerSpec.ConfigSection), which gets the effective
+// initialization options. A server that re-reads its settings this way
+// (rust-analyzer does on a configuration change) would otherwise replace the
+// safe options with its own build-running defaults.
+func (p *Provider) configurationReply(workspaceRoot string, params json.RawMessage) []any {
+	var req struct {
+		Items []struct {
+			Section string `json:"section"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(params, &req)
+	n := max(len(req.Items), 1)
+	out := make([]any, n)
+	section := ""
+	if p.spec != nil {
+		section = p.spec.ConfigSection
+	}
+	if section == "" {
+		return out
+	}
+	for i, item := range req.Items {
+		if item.Section == section {
+			if opts := p.effectiveInitOptions(workspaceRoot); len(opts) > 0 {
+				out[i] = opts
+			}
+		}
+	}
+	return out
+}
+
+// setBoundRoot records the workspace root the server serves.
+func (p *Provider) setBoundRoot(root string) {
+	if strings.TrimSpace(root) == "" {
+		return
+	}
+	r := filepath.Clean(root)
+	if abs, err := filepath.Abs(r); err == nil {
+		r = abs
+	}
+	p.boundRoot.Store(&r)
+}
+
+// trustRoot is the root the build gates check absPath against: the workspace
+// the server serves when absPath lies inside it, otherwise the work tree that
+// contains absPath, otherwise its volume root. It is never a directory chosen
+// by the caller, so a gate's directory walk and workspace listing always
+// cover the directories the server itself would search.
+func (p *Provider) trustRoot(absPath string) string {
+	if r := p.boundRoot.Load(); r != nil {
+		for _, cand := range []string{*r, resolvedDir(*r)} {
+			for _, doc := range []string{absPath, resolvedPath(absPath)} {
+				if rel, err := filepath.Rel(cand, doc); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return cand
+				}
+			}
+		}
+	}
+	return enclosingWorkTree(absPath)
+}
+
+// resolvedPath symlink-resolves p, falling back to its clean form.
+func resolvedPath(p string) string {
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return filepath.Clean(p)
+}
+
+// enclosingWorkTree returns the nearest directory above absPath that holds a
+// .git entry, or the volume root when there is none.
+func enclosingWorkTree(absPath string) string {
+	d := filepath.Dir(filepath.Clean(absPath))
+	for {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return d
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return d
+		}
+		d = parent
+	}
+}
+
 // effectiveInitOptions resolves the initializationOptions to send in this
 // provider's initialize request. When the provider was built from a spec
 // whose primary command was absent and an alternative won on PATH, that
@@ -338,7 +429,7 @@ func (p *Provider) effectiveInitOptions(workspaceRoot string) json.RawMessage {
 	if len(p.altInitOptions) > 0 {
 		return p.altInitOptions
 	}
-	return effectiveInitializationOptions(p.spec)
+	return effectiveInitializationOptions(p.spec, workspaceRoot)
 }
 
 func (p *Provider) Name() string        { return "lsp-" + p.command }
@@ -829,11 +920,12 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 
-	// Build-server preflight: sourcekit-lsp would run the argv of a Build
-	// Server Protocol config in this workspace, so the pass is skipped (not
-	// failed) unless the operator opted in — reported the same way as the
-	// project-readiness skip above.
-	if reason, refused := p.localBuildServerRefusal(absRoot); refused {
+	// Build preflight: sourcekit-lsp would run the argv of a Build Server
+	// Protocol config in this workspace, and a server that runs the project's
+	// build would run build files that are not committed, so the pass is
+	// skipped (not failed) unless the operator opted in — reported the same
+	// way as the project-readiness skip above.
+	if reason, err := p.localBuildServerRefusal(absRoot); err != nil {
 		result.DegradedReason = reason
 		result.DurationMs = time.Since(start).Milliseconds()
 		return result, nil
@@ -2147,11 +2239,13 @@ func (p *Provider) dialOrSpawn(workspaceRoot string) (*Client, error) {
 		return nil, fmt.Errorf("lsp: no command configured and no passive attach available")
 	}
 	// sourcekit-lsp runs the argv a Build Server Protocol config in the
-	// workspace names as soon as it initializes; refuse to start it beside
-	// one unless the operator opted in. Checked on every spawn, restarts
-	// included, so a config written after the daemon started is still caught.
-	if reason, refused := p.localBuildServerRefusal(workspaceRoot); refused {
-		return nil, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	// workspace names as soon as it initializes, and a server that runs the
+	// project's build loads its build files; refuse to start beside such a
+	// config, or beside build files that are not committed, unless the
+	// operator opted in. Checked on every spawn, restarts included, so a file
+	// written after the daemon started is still caught.
+	if _, err := p.localBuildServerRefusal(workspaceRoot); err != nil {
+		return nil, err
 	}
 	args := p.args
 	// jdtls with no -data lets the launcher default its Eclipse workspace to
@@ -2382,6 +2476,11 @@ func (p *Provider) maybeCSharpPreRestore(workspaceRoot string) {
 	if !p.csharpPreRestoreEligible() {
 		return
 	}
+	// The restore evaluates the same project files the server would, so it
+	// is skipped wherever the server itself would be refused.
+	if _, err := p.localBuildServerRefusal(workspaceRoot); err != nil {
+		return
+	}
 	if _, err := exec.LookPath("dotnet"); err != nil {
 		if p.logger != nil {
 			p.logger.Debug("lsp: csharp pre-restore skipped — dotnet not on PATH",
@@ -2434,6 +2533,7 @@ func lastBytes(b []byte, n int) []byte {
 // exponential backoff, falling back to spawn only if the spec's
 // Connect.FallbackSpawn is true.
 func (p *Provider) initializeClient(workspaceRoot string, start *providerClientStart) error {
+	p.setBoundRoot(workspaceRoot)
 	// Liveness probe — if we have a client but its read loop has
 	// terminated, the server (or socket) is gone. Treat as
 	// disconnected: drop the dead handle and reset per-connection
@@ -2510,10 +2610,8 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 	// to applyEdit when we're an indexer is wrong, so we say no by
 	// default and let the apply-code-action path opt in explicitly.
 	client.OnRequest("workspace/configuration",
-		func(_ string, _ json.RawMessage) (any, *jsonRPCError) {
-			// Reply with one nil per requested item — servers that ask
-			// for configuration treat null as "use defaults".
-			return []any{nil}, nil
+		func(_ string, params json.RawMessage) (any, *jsonRPCError) {
+			return p.configurationReply(workspaceRoot, params), nil
 		})
 	// client/registerCapability and client/unregisterCapability —
 	// dynamic capability announcements. Some servers send these as
@@ -2863,8 +2961,8 @@ func uriToAbsPath(uri string) string {
 // starts clean.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
-	if reason, refused := p.documentBuildServerRefusal(repoRoot, absPath, nil); refused {
-		return fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	if err := p.documentBuildServerRefusal(p.trustRoot(absPath), absPath, nil); err != nil {
+		return err
 	}
 	p.docMu.Lock()
 	if p.openDocs[absPath] {

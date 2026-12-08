@@ -65,9 +65,37 @@ type ServerSpec struct {
 	// parameters sent in the "initialize" request. For jdtls this
 	// includes Maven/Gradle import settings so the server can resolve
 	// project dependencies instead of falling back to an "invisible
-	// project" with only JRE on the classpath. Nil/empty for servers
-	// that don't need it (gopls, rust-analyzer, etc.).
+	// project" with only JRE on the classpath. For rust-analyzer it turns
+	// build scripts and proc-macros off. Nil/empty for servers that don't
+	// need it (gopls, etc.).
 	InitializationOptions json.RawMessage `json:"initializationOptions,omitempty"`
+	// TrustBuildEnv names the daemon environment variable that trusts this
+	// server to run the indexed project's build (see trustsBuild). Empty for
+	// a server that runs no project code.
+	TrustBuildEnv string
+	// TrustedInitializationOptions replace InitializationOptions once the
+	// operator trusts the build (TrustBuildEnv): the options that turn the
+	// server's build execution back on. Empty keeps InitializationOptions.
+	TrustedInitializationOptions json.RawMessage
+	// BuildFiles are the project files the server evaluates as code, or that
+	// choose what it runs, as case-insensitive slash patterns matched in any
+	// directory ("Package.swift", "*.csproj", ".sourcekit-lsp/config.json",
+	// "buildSrc/**"). A server with build files is off until the user trusts
+	// its build (trustsBuild); once trusted, it is still not started, and no
+	// document is opened in it, while such a file in its workspace is
+	// untracked or differs from the committed HEAD (build_trust_gate.go).
+	BuildFiles []string
+	// RunsProjectSource marks a server whose project load runs code the
+	// project chooses beyond its build files — ordinary source evaluated at
+	// compile time, or an interpreter or command named in project config — so
+	// a committed build does not bound what it runs. It is off until the
+	// user trusts its build, and then runs without the build file check.
+	RunsProjectSource bool
+	// ConfigSection is the settings section the server asks for through
+	// workspace/configuration. The reply carries the effective
+	// initialization options, so a settings pull cannot reset them to the
+	// server's own defaults.
+	ConfigSection string
 	// Connect, when non-nil, switches this spec from spawn mode to
 	// passive-attach: instead of starting a subprocess via Command +
 	// Args, Gortex dials the configured network endpoint and uses
@@ -229,6 +257,69 @@ type ServerAlt struct {
 // enable it for repositories you trust.
 const JdtlsTrustBuildEnv = "GORTEX_LSP_JDTLS_TRUST_BUILD"
 
+// RustTrustBuildEnv, when truthy, lets rust-analyzer run the indexed project's
+// build scripts (build.rs) and proc-macros. OFF by default: both are code from
+// the indexed repository, compiled and run as you, and an agent session can
+// write them. Without them, symbols a build script generates (include! of
+// OUT_DIR files, cfgs it emits) and proc-macro expansions are missing.
+const RustTrustBuildEnv = "GORTEX_LSP_RUST_TRUST_BUILD"
+
+// Trust variables for the other servers that run the indexed project's build
+// code (see ServerSpec.BuildFiles / RunsProjectSource and build_trust_gate.go).
+const (
+	SwiftTrustBuildEnv   = "GORTEX_LSP_SWIFT_TRUST_BUILD"
+	RubyTrustBuildEnv    = "GORTEX_LSP_RUBY_TRUST_BUILD"
+	KotlinTrustBuildEnv  = "GORTEX_LSP_KOTLIN_TRUST_BUILD"
+	CSharpTrustBuildEnv  = "GORTEX_LSP_CSHARP_TRUST_BUILD"
+	ZigTrustBuildEnv     = "GORTEX_LSP_ZIG_TRUST_BUILD"
+	OCamlTrustBuildEnv   = "GORTEX_LSP_OCAML_TRUST_BUILD"
+	LuaTrustBuildEnv     = "GORTEX_LSP_LUA_TRUST_BUILD"
+	PyreflyTrustBuildEnv = "GORTEX_LSP_PYREFLY_TRUST_BUILD"
+	PHPTrustBuildEnv     = "GORTEX_LSP_PHP_TRUST_BUILD"
+	HaskellTrustBuildEnv = "GORTEX_LSP_HASKELL_TRUST_BUILD"
+	ElixirTrustBuildEnv  = "GORTEX_LSP_ELIXIR_TRUST_BUILD"
+)
+
+// TrustAllBuildsEnv, when truthy, trusts every language server's build at
+// once, as if each server's own trust variable were set.
+const TrustAllBuildsEnv = "GORTEX_LSP_TRUST_BUILD"
+
+// rustSafeInitOptions keeps rust-analyzer from compiling and running project
+// code: no build scripts, no proc-macro expansion, no `cargo check` on save
+// (which would build both). Cargo metadata and the static analysis still run.
+const rustSafeInitOptions = `{
+	"cargo": {"buildScripts": {"enable": false}},
+	"procMacro": {"enable": false},
+	"checkOnSave": false
+}`
+
+// rustBuildInitOptions restores rust-analyzer's build-backed defaults. Sent
+// only when the operator trusts the build through RustTrustBuildEnv.
+const rustBuildInitOptions = `{
+	"cargo": {"buildScripts": {"enable": true}},
+	"procMacro": {"enable": true},
+	"checkOnSave": true
+}`
+
+// trustsBuild reports whether the user trusts spec's server to run the
+// indexed project's build in the workspace rooted at root: its own trust
+// variable or TrustAllBuildsEnv is set in the daemon's environment, or the
+// user config (lsp.build_trust in ~/.gortex/config.yaml) trusts it globally
+// or for a project containing root. A repository's own config cannot set any
+// of these.
+func trustsBuild(spec *ServerSpec, root string) bool {
+	if spec == nil || spec.TrustBuildEnv == "" {
+		return false
+	}
+	if envTruthy(spec.TrustBuildEnv) || envTruthy(TrustAllBuildsEnv) {
+		return true
+	}
+	if root != "" {
+		root = resolvedDir(root)
+	}
+	return loadUserBuildTrust().Trusts(root, append([]string{spec.Name}, spec.Languages...)...)
+}
+
 // heavyCheckoutWorkspaceWeight is what a language server whose resident set is
 // measured in gigabytes charges against the per-checkout workspace budget. The
 // budget's unit is one ordinary server — the 200-500MB subprocess most specs
@@ -284,15 +375,15 @@ const jdtlsBuildInitOptions = `{
 }`
 
 // effectiveInitializationOptions returns the InitializationOptions to send for
-// spec. jdtls is upgraded from its safe (no-build) defaults to build-backed
-// options ONLY when the operator opted in via JdtlsTrustBuildEnv; every other
-// server gets its spec options unchanged.
-func effectiveInitializationOptions(spec *ServerSpec) json.RawMessage {
+// spec. A server shipped with safe (no-build) options — jdtls, rust-analyzer —
+// is upgraded to its build-backed options ONLY when the operator trusts its
+// build (trustsBuild); every other server gets its spec options unchanged.
+func effectiveInitializationOptions(spec *ServerSpec, root string) json.RawMessage {
 	if spec == nil {
 		return nil
 	}
-	if spec.Command == "jdtls" && envTruthy(JdtlsTrustBuildEnv) {
-		return json.RawMessage(jdtlsBuildInitOptions)
+	if len(spec.TrustedInitializationOptions) > 0 && trustsBuild(spec, root) {
+		return spec.TrustedInitializationOptions
 	}
 	return spec.InitializationOptions
 }
@@ -407,6 +498,11 @@ var Servers = []ServerSpec{
 		Priority:    6,
 		Daemon:      true,
 		MaxParallel: 10,
+		// pyrefly runs the Python interpreter, or the interpreter-finding
+		// command, that the project's pyrefly.toml / pyproject.toml names,
+		// and otherwise a venv it finds in the project.
+		TrustBuildEnv:     PyreflyTrustBuildEnv,
+		RunsProjectSource: true,
 	},
 	{
 		Name:       "rust-analyzer",
@@ -425,6 +521,16 @@ var Servers = []ServerSpec{
 		// its recall lives in the full sweep. Default to it (operator config
 		// / GORTEX_LSP_SWEEP still override).
 		DefaultSweepMode: sweepModeFull,
+		// SAFE BY DEFAULT: build scripts and proc-macros are project code
+		// rust-analyzer compiles and runs, so they stay off unless the
+		// operator trusts the build (GORTEX_LSP_RUST_TRUST_BUILD). The
+		// workspace-local files that could turn them back on or pick what
+		// cargo runs (rust-analyzer.toml, .cargo/config.toml,
+		// rust-toolchain.toml) are refused to agent sessions.
+		InitializationOptions:        json.RawMessage(rustSafeInitOptions),
+		TrustedInitializationOptions: json.RawMessage(rustBuildInitOptions),
+		TrustBuildEnv:                RustTrustBuildEnv,
+		ConfigSection:                "rust-analyzer",
 	},
 	{
 		Name:    "clangd",
@@ -489,7 +595,9 @@ var Servers = []ServerSpec{
 		// repo never runs its build. Build-backed resolution — which EXECUTES the
 		// repo's own build (Gradle scripts run on import; autobuild compiles) — is
 		// opt-in via GORTEX_LSP_JDTLS_TRUST_BUILD; see effectiveInitializationOptions.
-		InitializationOptions: json.RawMessage(jdtlsSafeInitOptions),
+		InitializationOptions:        json.RawMessage(jdtlsSafeInitOptions),
+		TrustedInitializationOptions: json.RawMessage(jdtlsBuildInitOptions),
+		TrustBuildEnv:                JdtlsTrustBuildEnv,
 	},
 	{
 		Name:       "kotlin-language-server",
@@ -503,6 +611,14 @@ var Servers = []ServerSpec{
 		Priority:    6,
 		Daemon:      true,
 		MaxParallel: 6,
+		// The server resolves the classpath by running the project's Gradle
+		// (through its wrapper) or Maven build.
+		TrustBuildEnv: KotlinTrustBuildEnv,
+		BuildFiles: []string{
+			"*.gradle", "*.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat",
+			"gradle/wrapper/*", "gradle/*.versions.toml", "buildSrc/**",
+			"pom.xml", "mvnw", "mvnw.cmd", ".mvn/**",
+		},
 	},
 	{
 		Name:       "omnisharp",
@@ -544,6 +660,14 @@ var Servers = []ServerSpec{
 		AlternativeCommands: []ServerAlt{
 			{Command: "csharp-ls"},
 		},
+		// Both drivers evaluate MSBuild project files (and Gortex's own
+		// pre-restore runs `dotnet restore`): targets, inline tasks and
+		// package sources are code and code locations the build runs.
+		TrustBuildEnv: CSharpTrustBuildEnv,
+		BuildFiles: []string{
+			"*.csproj", "*.fsproj", "*.vbproj", "*.proj", "*.sln", "*.slnx", "*.slnf",
+			"*.props", "*.targets", "*.rsp", "global.json", "nuget.config", "omnisharp.json",
+		},
 	},
 	{
 		Name:       "ruby-lsp",
@@ -560,6 +684,14 @@ var Servers = []ServerSpec{
 		UseWorkspaceBundleGemfile: true,
 		AlternativeCommands: []ServerAlt{
 			{Command: "solargraph", Args: []string{"stdio"}},
+		},
+		// Bundler evaluates the Gemfile and gemspecs as Ruby; ruby-lsp loads
+		// project add-ons and RuboCop's `require:`s, and solargraph its
+		// configured plugins.
+		TrustBuildEnv: RubyTrustBuildEnv,
+		BuildFiles: []string{
+			"Gemfile", "gems.rb", "Gemfile.lock", "gems.locked", "*.gemspec",
+			".bundle/config", ".rubocop.yml", ".solargraph.yml", "ruby_lsp/**",
 		},
 	},
 	{
@@ -580,6 +712,14 @@ var Servers = []ServerSpec{
 			// default global location outside the engine's isolation.
 			{Command: "intelephense", Args: []string{"--stdio"}, InitOptionsFunc: intelephenseInitOptions},
 		},
+		// phpactor includes the project's Composer autoloader, which runs the
+		// autoload `files` of the project and its vendor tree. SAFE BY
+		// DEFAULT: off (its indexer still locates classes) unless the user
+		// trusts the build. Agent sessions cannot write the workspace
+		// phpactor config that could turn it back on.
+		InitializationOptions:        json.RawMessage(`{"composer.enable": false}`),
+		TrustedInitializationOptions: json.RawMessage(`{"composer.enable": true}`),
+		TrustBuildEnv:                PHPTrustBuildEnv,
 	},
 	{
 		Name:       "lua-language-server",
@@ -592,6 +732,10 @@ var Servers = []ServerSpec{
 		Priority:    5,
 		Daemon:      true,
 		MaxParallel: 4,
+		// A workspace .luarc can name a runtime plugin, Lua code the server
+		// loads into itself.
+		TrustBuildEnv: LuaTrustBuildEnv,
+		BuildFiles:    []string{".luarc.json", ".luarc.jsonc"},
 	},
 	{
 		Name:       "sourcekit-lsp",
@@ -604,6 +748,15 @@ var Servers = []ServerSpec{
 		Priority:    5,
 		Daemon:      true,
 		MaxParallel: 6,
+		// SwiftPM evaluates a package manifest (Swift code) to load it, and
+		// the workspace's sourcekit-lsp config can change how it does so
+		// (sandboxing included). Build server configs have their own gate
+		// (build_server_gate.go).
+		TrustBuildEnv: SwiftTrustBuildEnv,
+		BuildFiles: []string{
+			"Package.swift", "Package@swift-*.swift", "Package.resolved",
+			".sourcekit-lsp/config.json",
+		},
 	},
 	{
 		Name:       "haskell-language-server",
@@ -618,6 +771,11 @@ var Servers = []ServerSpec{
 		Priority:    5,
 		Daemon:      true,
 		MaxParallel: 4,
+		// Type checking runs Template Haskell splices, which any source file
+		// can enable, and the cradle (hie.yaml, cabal, stack) runs Setup
+		// scripts and named programs.
+		TrustBuildEnv:     HaskellTrustBuildEnv,
+		RunsProjectSource: true,
 	},
 	{
 		Name:       "elixir-ls",
@@ -631,6 +789,11 @@ var Servers = []ServerSpec{
 		Priority:    5,
 		Daemon:      true,
 		MaxParallel: 4,
+		// Loading the project evaluates mix.exs and config scripts, and the
+		// build it runs executes module bodies and macros from every source
+		// file.
+		TrustBuildEnv:     ElixirTrustBuildEnv,
+		RunsProjectSource: true,
 	},
 	{
 		Name:       "ocamllsp",
@@ -644,6 +807,11 @@ var Servers = []ServerSpec{
 		Priority:    5,
 		Daemon:      true,
 		MaxParallel: 4,
+		// Merlin configuration comes from dune (a dune file may be an OCaml
+		// script) or a .merlin file, either of which can name preprocessor
+		// commands to run.
+		TrustBuildEnv: OCamlTrustBuildEnv,
+		BuildFiles:    []string{"dune", "dune-project", "dune-workspace", ".merlin"},
 	},
 	{
 		Name:       "zls",
@@ -657,6 +825,10 @@ var Servers = []ServerSpec{
 		Priority:    5,
 		Daemon:      true,
 		MaxParallel: 4,
+		// zls compiles and runs build.zig (and the dependencies' build.zig
+		// files build.zig.zon fetches) to learn the module layout.
+		TrustBuildEnv: ZigTrustBuildEnv,
+		BuildFiles:    []string{"build.zig", "build.zig.zon", "zls.json"},
 	},
 	{
 		Name:       "terraform-ls",
