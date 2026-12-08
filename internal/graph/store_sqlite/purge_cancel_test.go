@@ -105,8 +105,20 @@ func TestPurgeRepoCancellationRollsBackSQLBeforeWriterRelease(t *testing.T) {
 	var edges int
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE from_id = 'gone::a.go::X'`).Scan(&edges))
 	require.Equal(t, 1, edges)
+	// The edge pass's TEMP ID table rolls back with the transaction, so the
+	// same writer can purge again without a name clash or stale IDs.
+	purgeTempTables := func() int {
+		var n int
+		require.NoError(t, s.writerDB.QueryRow(`SELECT count(*) FROM temp.sqlite_master WHERE name = 'purge_node_ids'`).Scan(&n))
+		return n
+	}
+	require.Zero(t, purgeTempTables())
 	_, err = s.writerDB.Exec(`DROP TRIGGER test_shadow_delete`)
 	require.NoError(t, err)
-	require.NoError(t, s.PurgeRepo("gone"), "joined rollback must leave the writer usable")
-	require.Zero(t, countByPrefix(t, s.db, "nodes", "gone"))
+	seedRepoRows(t, s.writerDB, "next")
+	for _, prefix := range []string{"gone", "next"} {
+		require.NoError(t, s.PurgeRepo(prefix), "joined rollback must leave the writer usable")
+		require.Zero(t, countByPrefix(t, s.db, "nodes", prefix))
+		require.Zero(t, purgeTempTables())
+	}
 }
