@@ -620,3 +620,22 @@ func BuildRunningServers() []*ServerSpec {
 // SpecInstalled reports whether spec's server (or one of its alternative
 // commands) is on PATH.
 func SpecInstalled(spec *ServerSpec) bool { return specCommandAvailable(spec) }
+
+// TrustBuildEnvsSet lists the build trust variables set to a truthy value in
+// this process's environment, as "NAME=value", sorted.
+func TrustBuildEnvsSet() []string {
+	names := map[string]bool{TrustAllBuildsEnv: true}
+	for i := range Servers {
+		if Servers[i].TrustBuildEnv != "" {
+			names[Servers[i].TrustBuildEnv] = true
+		}
+	}
+	var out []string
+	for name := range names {
+		if envTruthy(name) {
+			out = append(out, name+"="+os.Getenv(name))
+		}
+	}
+	slices.Sort(out)
+	return out
+}

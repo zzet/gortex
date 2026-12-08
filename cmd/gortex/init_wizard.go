@@ -132,11 +132,15 @@ type initWizardModel struct {
 
 	// lspServers are the build-running language servers found on PATH; the
 	// build trust step is shown only when there are any. lspTrust holds the
-	// off / project / global pick, lspTrustInitial the setting it started
+	// off / project / global pick; lspTrustInitial is the setting in effect
+	// (possibly narrower than any pick, e.g. "global: swift") and
+	// lspTrustStart the pick the select started on, so an untouched select
+	// changes nothing.
 	// from.
 	lspServers      []string
 	lspTrust        tui.Select
 	lspTrustInitial string
+	lspTrustStart   string
 	lspTrustPicked  string
 }
 
@@ -225,6 +229,7 @@ func newInitWizardModel(rootPath string, registered []agents.Adapter, detected m
 		lspServers:      defaults.lspServers,
 		lspTrust:        newLSPTrustSelect(defaults.lspTrust),
 		lspTrustInitial: firstNonEmpty(defaults.lspTrust, "off"),
+		lspTrustStart:   newLSPTrustSelect(defaults.lspTrust).Value(),
 		step:            stepAgents,
 		checklist:       cl,
 		options:         opts,
@@ -469,7 +474,7 @@ func (m *initWizardModel) collectChoices() {
 		m.hookMode = m.options.Selects[0].Value()
 	}
 	m.lspTrustPicked = ""
-	if len(m.lspServers) > 0 && m.lspTrust.Value() != m.lspTrustInitial {
+	if len(m.lspServers) > 0 && m.lspTrust.Value() != m.lspTrustStart {
 		m.lspTrustPicked = m.lspTrust.Value()
 	}
 }
@@ -566,6 +571,8 @@ func (m *initWizardModel) renderLSPTrust() string {
 	sb.WriteString("\n")
 	sb.WriteString(wrapHint(lspBuildTrustRisk))
 	sb.WriteString("\n\n")
+	sb.WriteString(wrapHint("Current setting for this project: " + m.lspTrustInitial))
+	sb.WriteString("\n")
 	sb.WriteString(tui.OptionsPanel{Selects: []tui.Select{m.lspTrust}}.Render())
 	sb.WriteString("\n\n")
 	sb.WriteString(wrapHint(lspBuildTrustLater))
