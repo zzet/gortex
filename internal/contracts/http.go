@@ -1033,10 +1033,12 @@ func filterFileNodes(filePath string, nodes []*graph.Node) []*graph.Node {
 }
 
 // findEnclosingSymbol returns the ID of the innermost function/method whose
-// reported range (StartLine ≤ line ≤ EndLine) contains the given line, or ""
-// when none does. Code outside every function — class-level fields,
-// module-level statements, decorator lines — stays unattributed rather than
-// landing on the closest function above it.
+// range contains the given line, or "" when none does. A function's range
+// runs from its first decorator or attribute (graph.MetaDecoratedFromLine,
+// when the extractor's StartLine is the def/fn line) to EndLine, so a route
+// declared on a decorator line belongs to the function it decorates. Code
+// outside every function — class-level fields, module-level statements —
+// stays unattributed rather than landing on the closest function above it.
 func findEnclosingSymbol(sortedNodes []*graph.Node, line int) string {
 	best := ""
 	bestStart := 0
@@ -1044,9 +1046,13 @@ func findEnclosingSymbol(sortedNodes []*graph.Node, line int) string {
 		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
 			continue
 		}
-		if n.StartLine <= line && n.EndLine >= line && n.StartLine >= bestStart {
+		start := n.StartLine
+		if d := graph.DecoratedFromLine(n); d > 0 && d < start {
+			start = d
+		}
+		if start <= line && n.EndLine >= line && start >= bestStart {
 			best = n.ID
-			bestStart = n.StartLine
+			bestStart = start
 		}
 	}
 	return best

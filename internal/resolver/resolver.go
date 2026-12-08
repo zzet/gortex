@@ -6380,7 +6380,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) &&
 			c.FilePath != "" && c.FilePath == e.FilePath {
-			if sameFile == nil {
+			// A function and a method may share a name in one file. Where a
+			// bare name never reaches a method, the function is the callee.
+			if sameFile == nil || (sameFile.Kind == graph.KindMethod &&
+				c.Kind == graph.KindFunction && bareCallSkipsMethods(c.Language)) {
 				sameFile = c
 			}
 			sameFileCount++

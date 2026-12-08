@@ -195,3 +195,25 @@ func TestGetTestTargetsIndirectRustTests(t *testing.T) {
 	require.Contains(t, out, "integration_calls_cleanup")
 	require.Contains(t, out, "inline_calls_cleanup")
 }
+
+func TestGetTestTargetsDirectAndIndirectTests(t *testing.T) {
+	s := newTestTargetsServer(t)
+	const helper = "pkg/s.go::Helper"
+	const wrapper = "pkg/app.go::Greet"
+	const direct = "pkg/s_test.go::TestHelper"
+	const indirect = "pkg/app_test.go::TestGreet"
+	s.graph.AddNode(&graph.Node{ID: helper, Kind: graph.KindFunction, Name: "Helper", FilePath: "pkg/s.go"})
+	s.graph.AddNode(&graph.Node{ID: wrapper, Kind: graph.KindFunction, Name: "Greet", FilePath: "pkg/app.go"})
+	s.graph.AddNode(&graph.Node{ID: direct, Kind: graph.KindFunction, Name: "TestHelper", FilePath: "pkg/s_test.go"})
+	s.graph.AddNode(&graph.Node{ID: indirect, Kind: graph.KindFunction, Name: "TestGreet", FilePath: "pkg/app_test.go"})
+	s.graph.AddEdge(&graph.Edge{From: direct, To: helper, Kind: graph.EdgeCalls, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: direct, To: helper, Kind: graph.EdgeTests})
+	s.graph.AddEdge(&graph.Edge{From: wrapper, To: helper, Kind: graph.EdgeCalls, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: indirect, To: wrapper, Kind: graph.EdgeCalls, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: indirect, To: wrapper, Kind: graph.EdgeTests})
+
+	out := testTargetsText(t, s, map[string]any{"ids": helper})
+	require.Contains(t, out, "pkg/s_test.go")
+	require.Contains(t, out, "pkg/app_test.go")
+	require.Contains(t, out, "TestGreet")
+}
