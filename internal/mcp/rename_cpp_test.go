@@ -269,3 +269,63 @@ func TestCppClassBodyDeclarationsReadsWholeDeclaration(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.False(t, got[0].virtual(), "a comment after the declaration does not make it virtual")
 }
+
+// hidingFiles is a non-virtual Base::Reset hidden by Derived::Reset, which
+// calls it qualified.
+func hidingFiles() map[string]string {
+	return map[string]string{
+		"Base.h":      "#pragma once\nclass Base {\npublic:\n    void Reset();\n};\n",
+		"Base.cpp":    "#include \"Base.h\"\nvoid Base::Reset()\n{\n}\n",
+		"Derived.h":   "#pragma once\n#include \"Base.h\"\nclass Derived : public Base {\npublic:\n    void Reset();\n};\n",
+		"Derived.cpp": "#include \"Derived.h\"\nvoid Derived::Reset()\n{\n    Base::Reset();\n}\n",
+		"User.cpp":    "#include \"Derived.h\"\nvoid Use(Base& B)\n{\n    B.Reset();\n}\n",
+	}
+}
+
+// The type-hierarchy fallback and the generic override inference link a
+// method to a same-named base method without checking virtual. Following such
+// an edge renamed the hidden Base::Reset and every caller of it.
+func TestRenameSymbol_CppRefusesHidingMethodLinkedAsOverride(t *testing.T) {
+	files := hidingFiles()
+	srv, dir := setupCppRenameServer(t, files)
+	srv.graph.AddEdge(&graph.Edge{From: "Derived.cpp::Derived.Reset", To: "Base.cpp::Base.Reset",
+		Kind: graph.EdgeOverrides, FilePath: "Derived.cpp", Line: 2, Origin: graph.OriginASTInferred})
+	require.Len(t, srv.engine.FindOverridden("Derived.cpp::Derived.Reset"), 1)
+
+	for _, target := range []string{"Derived.cpp::Derived.Reset", "Base.cpp::Base.Reset"} {
+		for _, dryRun := range []bool{true, false} {
+			res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+				"id": target, "new_name": "Clear", "dry_run": dryRun,
+			})
+			require.True(t, res.IsError, "%s dry_run=%v: %v", target, dryRun, res.Content)
+			assert.Contains(t, res.Content[0].(mcplib.TextContent).Text, "only hides Base.cpp::Base.Reset")
+		}
+	}
+	assert.Equal(t, files, cppRenameFiles(t, dir, files), "a refused rename writes nothing")
+
+}
+
+// C++ makes an override virtual even without the keyword, so an edge to a
+// method that says nothing but overrides a virtual one is still followed.
+func TestRenameSymbol_CppOverrideWithoutKeywordsJoinsFamily(t *testing.T) {
+	files := map[string]string{
+		"Base.h":   "#pragma once\nclass Base {\npublic:\n    virtual void Tick(float Dt);\n};\n",
+		"Base.cpp": "#include \"Base.h\"\nvoid Base::Tick(float Dt)\n{\n}\n",
+		"Mid.h":    "#pragma once\n#include \"Base.h\"\nclass Mid : public Base {\npublic:\n    void Tick(float Dt);\n};\n",
+		"Mid.cpp":  "#include \"Mid.h\"\nvoid Mid::Tick(float Dt)\n{\n}\n",
+		"Leaf.h":   "#pragma once\n#include \"Mid.h\"\nclass Leaf : public Mid {\npublic:\n    void Tick(float Dt);\n};\n",
+		"Leaf.cpp": "#include \"Leaf.h\"\nvoid Leaf::Tick(float Dt)\n{\n}\n",
+	}
+	srv, _ := setupCppRenameServer(t, files)
+	srv.graph.AddEdge(&graph.Edge{From: "Mid.cpp::Mid.Tick", To: "Base.cpp::Base.Tick",
+		Kind: graph.EdgeOverrides, FilePath: "Mid.cpp", Line: 2, Origin: graph.OriginASTInferred})
+	srv.graph.AddEdge(&graph.Edge{From: "Leaf.cpp::Leaf.Tick", To: "Mid.cpp::Mid.Tick",
+		Kind: graph.EdgeOverrides, FilePath: "Leaf.cpp", Line: 2, Origin: graph.OriginASTInferred})
+
+	res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+		"id": "Leaf.cpp::Leaf.Tick", "new_name": "Step", "dry_run": true,
+	})
+	require.False(t, res.IsError, "%v", res.Content)
+	assert.Equal(t, []string{"Base.cpp:2", "Base.h:4", "Leaf.cpp:2", "Leaf.h:5", "Mid.cpp:2", "Mid.h:5"},
+		renameEditSites(t, decodeRenameResp(t, res)))
+}

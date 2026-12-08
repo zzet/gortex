@@ -58,11 +58,6 @@ func isCppMethodNode(n *graph.Node) bool {
 // rewrite. A non-empty refusal means the rename cannot be made complete and
 // must not be offered.
 func (s *Server) planCppMethodRename(ctx context.Context, eng *query.Engine, node *graph.Node, resolvePath func(string) string) (*cppRenamePlan, string) {
-	family, refusal := cppOverrideFamily(eng, node)
-	if refusal != "" {
-		return nil, refusal
-	}
-	plan := &cppRenamePlan{}
 	lines := map[string][]string{}
 	readLines := func(graphPath string) []string {
 		if ls, ok := lines[graphPath]; ok {
@@ -77,15 +72,19 @@ func (s *Server) planCppMethodRename(ctx context.Context, eng *query.Engine, nod
 		lines[graphPath] = ls
 		return ls
 	}
+	w := &cppFamilyWalk{eng: eng, readLines: readLines, resolvePath: resolvePath,
+		decls: map[string]cppDeclaration{}, virtuals: map[string]bool{}}
+	family, refusal := w.family(node)
+	if refusal != "" {
+		return nil, refusal
+	}
+	plan := &cppRenamePlan{}
 	for _, m := range family {
-		if m.FilePath == "" || m.StartLine <= 0 || resolvePath(m.FilePath) == "" {
-			return nil, fmt.Sprintf("override family member %s has no source location in the indexed repositories", m.ID)
-		}
 		if m.ID != node.ID {
 			plan.members = append(plan.members, m)
 			plan.sites = append(plan.sites, cppRenameSite{file: m.FilePath, line: m.StartLine, reason: "override family definition"})
 		}
-		decl, refusal := cppMethodDeclaration(eng, m, readLines)
+		decl, refusal := w.decl(m)
 		if refusal != "" {
 			return nil, refusal
 		}
@@ -132,37 +131,123 @@ func cppSubclass(eng *query.Engine, owner *graph.Node) *graph.Node {
 	return nil
 }
 
-// cppOverrideFamily returns node plus every method reachable from it over
-// overrides edges in either direction, sorted by ID.
-func cppOverrideFamily(eng *query.Engine, node *graph.Node) ([]*graph.Node, string) {
+// cppFamilyWalk collects an override family, reading each member's
+// declaration once.
+type cppFamilyWalk struct {
+	eng         *query.Engine
+	readLines   func(string) []string
+	resolvePath func(string) string
+	decls       map[string]cppDeclaration
+	virtuals    map[string]bool
+}
+
+// decl returns the in-class declaration of m (see cppMethodDeclaration).
+func (w *cppFamilyWalk) decl(m *graph.Node) (cppDeclaration, string) {
+	if d, ok := w.decls[m.ID]; ok {
+		return d, ""
+	}
+	if m.FilePath == "" || m.StartLine <= 0 || w.resolvePath(m.FilePath) == "" {
+		return cppDeclaration{}, fmt.Sprintf("override family member %s has no source location in the indexed repositories", m.ID)
+	}
+	d, refusal := cppMethodDeclaration(w.eng, m, w.readLines)
+	if refusal != "" {
+		return cppDeclaration{}, refusal
+	}
+	w.decls[m.ID] = d
+	return d, ""
+}
+
+// virtual reports whether m is a virtual method: its declaration says
+// virtual, override or final, or it overrides a virtual method. The last case
+// covers an override written without any of those keywords, which C++ makes
+// virtual all the same.
+func (w *cppFamilyWalk) virtual(m *graph.Node) (bool, string) {
+	if v, ok := w.virtuals[m.ID]; ok {
+		return v, ""
+	}
+	w.virtuals[m.ID] = false // an overrides cycle ends here
+	d, refusal := w.decl(m)
+	if refusal != "" {
+		return false, refusal
+	}
+	if d.virtual() {
+		w.virtuals[m.ID] = true
+		return true, ""
+	}
+	for _, e := range w.eng.GetOutEdges(m.ID) {
+		if e.Kind != graph.EdgeOverrides {
+			continue
+		}
+		base := w.eng.GetSymbol(e.To)
+		if base == nil || base.Name != m.Name {
+			continue
+		}
+		v, refusal := w.virtual(base)
+		if refusal != "" {
+			return false, refusal
+		}
+		if v {
+			w.virtuals[m.ID] = true
+			return true, ""
+		}
+	}
+	return false, ""
+}
+
+// family returns node plus every method reachable from it over overrides
+// edges in either direction, sorted by ID.
+//
+// Not every overrides edge comes from the compiler. Without the native clangd
+// override pass, the type-hierarchy fallback and the generic override
+// inference link a method to a same-named method of a base class whether or
+// not that one is virtual. An edge is followed only when it is a real
+// override: the base method is virtual, or the derived declaration says
+// override or final. Any other edge links a method that hides its namesake,
+// and the rename is refused: renaming both renames a method the user did not
+// ask for, and renaming the target alone is not safe either, because the
+// parser binds a qualified Base::Name() call in the target's body to the
+// target itself, so that call would be rewritten to a name the base does not
+// have.
+func (w *cppFamilyWalk) family(node *graph.Node) ([]*graph.Node, string) {
 	seen := map[string]*graph.Node{node.ID: node}
 	queue := []*graph.Node{node}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		var next []string
-		for _, e := range eng.GetOutEdges(cur.ID) {
+		type link struct {
+			other        string
+			curIsDerived bool
+		}
+		var next []link
+		for _, e := range w.eng.GetOutEdges(cur.ID) {
 			if e.Kind == graph.EdgeOverrides {
-				next = append(next, e.To)
+				next = append(next, link{e.To, true})
 			}
 		}
-		for _, e := range eng.GetInEdges(cur.ID) {
+		for _, e := range w.eng.GetInEdges(cur.ID) {
 			if e.Kind == graph.EdgeOverrides {
-				next = append(next, e.From)
+				next = append(next, link{e.From, false})
 			}
 		}
-		for _, id := range next {
-			if _, ok := seen[id]; ok {
+		for _, l := range next {
+			if _, ok := seen[l.other]; ok {
 				continue
 			}
-			m := eng.GetSymbol(id)
+			m := w.eng.GetSymbol(l.other)
 			if m == nil {
-				return nil, fmt.Sprintf("override family member %s of %s is not in the graph", id, node.ID)
+				return nil, fmt.Sprintf("override family member %s of %s is not in the graph", l.other, node.ID)
 			}
 			if m.Name != node.Name {
 				return nil, fmt.Sprintf("override family member %s is named %q, not %q", m.ID, m.Name, node.Name)
 			}
-			seen[id] = m
+			derived, base := m, cur
+			if l.curIsDerived {
+				derived, base = cur, m
+			}
+			if refusal := w.checkOverride(derived, base); refusal != "" {
+				return nil, refusal
+			}
+			seen[m.ID] = m
 			queue = append(queue, m)
 		}
 	}
@@ -172,6 +257,25 @@ func cppOverrideFamily(eng *query.Engine, node *graph.Node) ([]*graph.Node, stri
 	}
 	sort.Slice(family, func(i, j int) bool { return family[i].ID < family[j].ID })
 	return family, ""
+}
+
+// checkOverride returns a refusal unless derived really overrides base.
+func (w *cppFamilyWalk) checkOverride(derived, base *graph.Node) string {
+	d, refusal := w.decl(derived)
+	if refusal != "" {
+		return refusal
+	}
+	if d.overrides() {
+		return ""
+	}
+	v, refusal := w.virtual(base)
+	if refusal != "" {
+		return refusal
+	}
+	if v {
+		return ""
+	}
+	return fmt.Sprintf("%s only hides %s, which is not virtual, but the graph links them as an override; renaming both would rename a method that was not asked for, and renaming one alone can rewrite a qualified call to the other", derived.ID, base.ID)
 }
 
 // cppDeclaration is where a method is declared in its class, with the code
@@ -195,7 +299,7 @@ func cppMethodDeclaration(eng *query.Engine, m *graph.Node, readLines func(strin
 		// Not a class member as far as the graph knows: nothing to declare,
 		// and the definition line is all there is to read.
 		text := ""
-		if ls := readLines(m.FilePath); m.StartLine <= len(ls) {
+		if ls := readLines(m.FilePath); m.StartLine >= 1 && m.StartLine <= len(ls) {
 			text = ls[m.StartLine-1]
 		}
 		return cppDeclaration{file: m.FilePath, cppDeclHit: cppDeclHit{line: m.StartLine, prefix: text, suffix: text}}, ""
