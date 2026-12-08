@@ -24,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // warmupResolveFailureStore fails one resolver scan on demand without closing
@@ -146,6 +147,111 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 			assert.Equal(t, true, health["enriched"])
 			assert.Len(t, logs.FilterMessage("daemon: enrichment complete").All(), 1)
 			assert.Empty(t, logs.FilterMessage("daemon: warmup incomplete").All())
+		})
+	}
+}
+
+// partialEnrichProvider is a semantic provider whose every pass stops partial,
+// as one that hit its deadline does.
+type partialEnrichProvider struct{ calls atomic.Int64 }
+
+func (*partialEnrichProvider) Name() string        { return "partial" }
+func (*partialEnrichProvider) Languages() []string { return []string{"go"} }
+func (*partialEnrichProvider) Available() bool     { return true }
+func (*partialEnrichProvider) Close() error        { return nil }
+func (p *partialEnrichProvider) Enrich(graph.Store, string) (*semantic.EnrichResult, error) {
+	p.calls.Add(1)
+	return &semantic.EnrichResult{Provider: "partial", Language: "go", Partial: true, AbortReason: "deadline"}, nil
+}
+func (p *partialEnrichProvider) EnrichFile(g graph.Store, root, _ string) (*semantic.EnrichResult, error) {
+	return p.Enrich(g, root)
+}
+
+// A required enrichment pass that stopped partial during warmup must not be
+// reported as enrichment complete either.
+func TestWarmupCompletionAfterPartialEnrichment(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	require.NoError(t, os.Mkdir(repo, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	g := graph.New()
+	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Path: repo}))
+	core, logs := observer.New(zap.InfoLevel)
+	logger := zap.New(core)
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	idx := indexer.New(g, reg, config.Default().Index, logger)
+	mi := indexer.NewMultiIndexer(g, reg, idx.Search(), cm, logger)
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	provider := &partialEnrichProvider{}
+	manager := semantic.NewManager(semantic.Config{Enabled: true}, logger)
+	manager.RegisterProvider(provider)
+	mi.SetSemanticManager(manager)
+	srv := gortexmcp.NewServer(query.NewEngine(g), g, idx, nil, logger, nil)
+	state := &daemonState{graph: g, indexer: idx, multiIndexer: mi, configManager: cm, mcpServer: srv}
+	controller := &realController{graph: g}
+
+	mw, warmup := warmupDaemonState(state, logger, func() { controller.MarkReady(time.Millisecond) })
+	if mw != nil {
+		t.Cleanup(func() { require.NoError(t, mw.Stop()) })
+	}
+	require.NotNil(t, warmup)
+	require.Positive(t, provider.calls.Load(), "the warmup must run the required enrichment pass")
+	publishWarmupCompletion(context.Background(), state, controller, logger, indexer.NewViewBuildGate(), warmup, time.Millisecond, time.Second)
+
+	phase, ready := srv.ReadinessPhase()
+	assert.True(t, ready)
+	assert.Equal(t, "warmup_incomplete", phase)
+	assert.True(t, controller.IsReady())
+	assert.False(t, controller.IsEnriched(), "a partial enrichment pass must not be reported as enrichment complete")
+	assert.True(t, controller.WarmupIncomplete())
+	assert.Empty(t, logs.FilterMessage("daemon: enrichment complete").All())
+	require.Len(t, logs.FilterMessage("daemon: warmup incomplete").All(), 1)
+}
+
+// The outcome table: success, a failed required enrichment, and a canceled
+// startup, which publishes no outcome at all.
+func TestPublishWarmupCompletionOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		warmup   *warmupTimings
+		canceled bool
+		phase    string
+	}{
+		{name: "success", warmup: &warmupTimings{}, phase: "enrichment_complete"},
+		{name: "enrichment_failed", warmup: &warmupTimings{enrichErr: errors.New("repo: go (3 files): partial enrichment")}, phase: "warmup_incomplete"},
+		{name: "canceled_success", warmup: &warmupTimings{}, canceled: true},
+		{name: "canceled_failure", warmup: &warmupTimings{resolveErr: errors.New("injected")}, canceled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			if tc.canceled {
+				cancel()
+			} else {
+				defer cancel()
+			}
+			core, logs := observer.New(zap.InfoLevel)
+			logger := zap.New(core)
+			srv := gortexmcp.NewServer(query.NewEngine(graph.New()), graph.New(), nil, nil, logger, nil)
+			controller := &realController{}
+			viewBuilds := indexer.NewViewBuildGate()
+
+			publishWarmupCompletion(ctx, &daemonState{mcpServer: srv}, controller, logger, viewBuilds, tc.warmup, time.Millisecond, time.Second)
+
+			phase, _ := srv.ReadinessPhase()
+			if tc.canceled {
+				assert.False(t, viewBuilds.IsOpen(), "a canceled startup must not admit view builds")
+				assert.Zero(t, logs.Len(), "a canceled startup must not log a warmup outcome")
+				assert.Empty(t, phase)
+				return
+			}
+			assert.Equal(t, tc.phase, phase)
+			assert.True(t, controller.IsReady())
+			assert.Equal(t, tc.phase == "enrichment_complete", controller.IsEnriched())
+			assert.Equal(t, tc.phase == "warmup_incomplete", controller.WarmupIncomplete())
 		})
 	}
 }

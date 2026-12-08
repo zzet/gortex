@@ -905,23 +905,32 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 // publishes the final readiness phase. A canceled ctx stops before view
 // admission and publication.
 //
-// A warmup whose resolve failed ends in warmup_incomplete, not
-// enrichment_complete: the daemon stays queryable and the view builds are
-// released (the tail has joined either way), but enrichment is not claimed.
+// A warmup whose resolve failed, or whose required enrichment failed or
+// stopped partial, ends in warmup_incomplete, not enrichment_complete: the
+// daemon stays queryable and the view builds are released (the tail has
+// joined either way), but enrichment is not claimed.
 func publishWarmupCompletion(ctx context.Context, state *daemonState, controller *realController, logger *zap.Logger, viewBuilds *indexer.ViewBuildGate, warmup *warmupTimings, queryable, elapsed time.Duration) {
-	if warmup != nil && warmup.resolveErr != nil {
+	var incompleteErr error
+	detail := "warmup resolve failed; check the daemon log"
+	if warmup != nil {
+		incompleteErr = errors.Join(warmup.resolveErr, warmup.enrichErr)
+		if warmup.resolveErr == nil {
+			detail = "warmup enrichment incomplete; check the daemon log"
+		}
+	}
+	if incompleteErr != nil {
 		controller.MarkWarmupIncomplete()
 		if ctx.Err() != nil {
 			return
 		}
 		viewBuilds.Open()
-		logger.Warn("daemon: warmup incomplete", zap.Error(warmup.resolveErr), zap.Duration("warmup", elapsed))
+		logger.Warn("daemon: warmup incomplete", zap.Error(incompleteErr), zap.Duration("warmup", elapsed))
 		publishReadinessPhase(state, "warmup_incomplete", true, map[string]any{
 			"enriched":       false,
 			"warmup_seconds": int64(elapsed.Seconds()),
 			"warmup_ms":      elapsed.Milliseconds(),
 			// Storage details stay in the daemon log, not the readiness channel.
-			"error": "warmup resolve failed; check the daemon log",
+			"error": detail,
 		})
 		logWarmupSummary(logger, warmup, queryable, elapsed)
 		return

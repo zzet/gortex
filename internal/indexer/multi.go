@@ -644,8 +644,12 @@ func (mi *MultiIndexer) SeedPendingEnrichAll() int {
 // The mutation revision is captured at that completion boundary so lifecycle
 // callers can fail closed if any graph writer interleaves before they decide
 // whether a later safety sweep is redundant.
+//
+// EnrichErr joins every required enrichment pass that failed or stopped
+// partial; those repos keep their pending markers for a later retry.
 type DeferredPassesResult struct {
 	EnrichScheduled                int
+	EnrichErr                      error
 	ExactCrossRepoComplete         bool
 	CrossRepoComplete              bool
 	CrossRepoMutationRevision      uint64
@@ -707,6 +711,7 @@ type DeferredPassesRun struct {
 	lanesHeld       bool
 	attemptAborted  bool
 	enrichScheduled int
+	enrichErr       error
 	catchupNeeded   bool
 	catchupKnown    bool
 	catchupScope    map[string]struct{}
@@ -854,7 +859,8 @@ func (mi *MultiIndexer) beginDeferredPasses(_ context.Context, applyGate <-chan 
 	run.attempts = started
 	go func() {
 		defer close(run.poolDone)
-		mi.runDeferredEnrichPool(run.workIndexers)
+		// Written before poolDone closes; FinishTailResult reads it after Wait.
+		run.enrichErr = mi.runDeferredEnrichPoolErr(run.workIndexers)
 	}()
 	return run
 }
@@ -890,6 +896,7 @@ func (r *DeferredPassesRun) FinishTailResult() DeferredPassesResult {
 	}
 	return DeferredPassesResult{
 		EnrichScheduled:                r.enrichScheduled,
+		EnrichErr:                      r.enrichErr,
 		ExactCrossRepoComplete:         crossRepoComplete && mode != deferredResolveFallback,
 		CrossRepoComplete:              crossRepoComplete,
 		CrossRepoMutationRevision:      mutationRevision,
@@ -2420,8 +2427,14 @@ func (mi *MultiIndexer) RunDeferredGoModAll() {
 // Everything else — LSP sweeps, tree-sitter type providers, the other
 // languages of the same repo — flows through the pool lanes.
 func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
+	_ = mi.runDeferredEnrichPoolErr(indexers)
+}
+
+// runDeferredEnrichPoolErr is runDeferredEnrichPool returning every repo's
+// failed or partial required pass, joined.
+func (mi *MultiIndexer) runDeferredEnrichPoolErr(indexers []*Indexer) error {
 	if len(indexers) == 0 {
-		return
+		return nil
 	}
 	// Per-repo language sets computed once from a single graph-stats scan,
 	// shared by the spec-grouped ordering and the pool-raise sizing so the
@@ -2479,13 +2492,17 @@ func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
 			}
 		}
 	}()
+	var failures []error
 	runOne := func(lane int, idx *Indexer) {
 		laneMu.Lock()
 		lanes[lane] = laneWork{repo: idx.repoPrefix, since: time.Now()}
 		laneMu.Unlock()
-		idx.runDeferredEnrich()
+		err := idx.runDeferredEnrichErr()
 		laneMu.Lock()
 		delete(lanes, lane)
+		if err != nil {
+			failures = append(failures, err)
+		}
 		laneMu.Unlock()
 		completed.Add(1)
 	}
@@ -2494,7 +2511,7 @@ func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
 		for _, idx := range queue {
 			runOne(0, idx)
 		}
-		return
+		return errors.Join(failures...)
 	}
 
 	jobs := make(chan *Indexer)
@@ -2513,6 +2530,7 @@ func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
 	}
 	close(jobs)
 	wg.Wait()
+	return errors.Join(failures...)
 }
 
 // goHeavyEnrichNodeThreshold splits Go repositories into two scheduling

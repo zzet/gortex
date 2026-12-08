@@ -374,6 +374,7 @@ type warmupTimings struct {
 	// the outer startup owner even when its context remains live.
 	err               error
 	resolveErr        error // failed startup resolve: still queryable, but ends warmup_incomplete
+	enrichErr         error // failed or partial required enrichment: also ends warmup_incomplete
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -1190,6 +1191,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		// prefixed strings after the main parse generation was released. Every
 		// deferred lane is joined here, so rotate that tail generation too.
 		rotateColdInternGeneration(logger, "deferred_passes_all")
+		timings.enrichErr = deferredResult.EnrichErr
 		timings.enrichScheduled = deferredResult.EnrichScheduled
 		timings.enrich = time.Since(phaseStart)
 		logger.Info("daemon: warmup phase done",
