@@ -517,6 +517,28 @@ var Servers = []ServerSpec{
 		RunsProjectSource: true,
 	},
 	{
+		// ty is Astral's Rust-based Python type checker; `ty server`
+		// speaks LSP over stdio. It sits behind pyright and pyrefly so
+		// routing is unchanged for anyone who already has either one; it
+		// serves Python when neither is installed, and a user opts in by
+		// raising its priority in .gortex.yaml. Unlike pyright it also
+		// advertises type hierarchy and implementation; the enrichment
+		// pass gates every hierarchy request on the advertised
+		// capabilities, so no ty-specific handling is needed.
+		Name:       "ty",
+		Command:    "ty",
+		Args:       []string{"server"},
+		Languages:  []string{"python"},
+		Extensions: []string{".py", ".pyi"},
+		LanguageIDs: map[string]string{
+			".py":  "python",
+			".pyi": "python",
+		},
+		Priority:    7,
+		Daemon:      true,
+		MaxParallel: 10,
+	},
+	{
 		Name:       "rust-analyzer",
 		Command:    "rust-analyzer",
 		Languages:  []string{"rust"},

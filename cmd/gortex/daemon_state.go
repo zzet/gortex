@@ -718,7 +718,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				switch spec {
 				case "typescript-language-server", "tsgo":
 					tsRepos++
-				case "pyright", "pyrefly":
+				case "pyright", "pyrefly", "ty":
 					pythonRepos++
 				}
 			}
