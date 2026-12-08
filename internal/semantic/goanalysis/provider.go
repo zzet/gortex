@@ -1645,22 +1645,28 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
 	}
 
-	patterns := make([]string, 0, len(requestedFiles))
+	absFiles := make([]string, 0, len(requestedFiles))
 	for _, graphPath := range requestedFiles {
 		relPath := graphPath
 		if prefix != "" {
 			relPath = strings.TrimPrefix(relPath, prefix+"/")
 		}
-		patterns = append(patterns, "file="+filepath.Join(absRoot, filepath.FromSlash(relPath)))
+		absFiles = append(absFiles, filepath.Join(absRoot, filepath.FromSlash(relPath)))
 	}
-	// The file= patterns are absolute, but Dir still selects the module whose
+	// The patterns are absolute, but Dir still selects the module whose
 	// build list resolves them: a repository whose module lives in a
 	// subdirectory resolves nothing from the root. absRoot remains the
 	// relativization base for graph paths.
 	fileLoadDir, _ := goLoadDir(absRoot)
-	pkgs, fset, err := p.loadPackagesContext(ctx, fileLoadDir, patterns...)
-	if err != nil {
-		return nil, fmt.Errorf("load packages for %d files: %w", len(requestedFiles), err)
+	var (
+		pkgs []*packages.Package
+		fset = token.NewFileSet()
+	)
+	if patterns := partialLoadPatterns(fileLoadDir, absFiles, p.includeTest); len(patterns) > 0 {
+		pkgs, fset, err = p.loadPackagesContext(ctx, fileLoadDir, patterns...)
+		if err != nil {
+			return nil, fmt.Errorf("load packages for %d files: %w", len(requestedFiles), err)
+		}
 	}
 
 	filePathsMemo := newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset)
@@ -1714,6 +1720,36 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		Language:   "go",
 		DurationMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// partialLoadPatterns returns the go/packages patterns of a partial load of
+// the absolute files from loadDir. Inside a module a file names its
+// directory, so the load follows the default build the full "./..." pass
+// uses: a file build constraints exclude is not loaded, nor a directory of a
+// module outside the build, and several files of one package cost one
+// listing. A file= pattern would instead hand a file the default build
+// excludes to the driver's ad-hoc command-line-arguments package, which
+// type-checks it with its build tags ignored, merged with every other such
+// file. Test files are skipped when tests are not loaded. Without a module
+// manifest at loadDir, and for a file outside it, the file= pattern stays.
+func partialLoadPatterns(loadDir string, absFiles []string, includeTest bool) []string {
+	moduleLoad := hasGoManifest(loadDir)
+	patterns := make([]string, 0, len(absFiles))
+	seenDirs := make(map[string]bool, len(absFiles))
+	for _, file := range absFiles {
+		if !moduleLoad || relativePath(file, loadDir) == "" {
+			patterns = append(patterns, "file="+file)
+			continue
+		}
+		if !includeTest && strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		if dir := filepath.Dir(file); !seenDirs[dir] {
+			seenDirs[dir] = true
+			patterns = append(patterns, dir)
+		}
+	}
+	return patterns
 }
 
 // LookupTypeAtLine returns the resolved type name of the first
