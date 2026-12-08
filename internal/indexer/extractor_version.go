@@ -49,6 +49,7 @@ var extractorVersions = map[string]int{
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
 	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
+	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
 	"ruby":       2,                                      // Rails callback edges are emitted in a stable action order
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges

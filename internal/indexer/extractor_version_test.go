@@ -269,10 +269,13 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		policySalt := "_post_extraction_policy@2"
-		for _, path := range []string{"Model.java", "schema.ex", "tool.bash"} {
+		for _, path := range []string{"Model.java", "tool.bash"} {
 			if got := merkleSaltFor(path); got != policySalt {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
+		}
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@2"; got != want {
+			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@2"; got != want {
 			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
