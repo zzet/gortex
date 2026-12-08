@@ -3110,6 +3110,12 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
+		var receipt string
+		if node, receipt = s.pendingSymbolTarget(ctx, id); receipt != "" {
+			return symbolEditPendingResult(id, receipt), nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
 	}
 
@@ -3170,17 +3176,13 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		var ambiguity *symbolProjectionAmbiguity
 		if errors.As(locateErr, &ambiguity) {
 			if receipt := s.pendingSymbolEditReceipt(ctx, node, ambiguity.entry); receipt != "" {
-				return NewStructuredErrorResult(StructuredError{
-					ErrorCode: ErrCodeSymbolEditPending,
-					Message:   "Wait for the earlier edit of this file to publish, then retry resolving the symbol.",
-					Retriable: true,
-					Data: map[string]any{
-						"symbol":           id,
-						"reindex_receipt":  receipt,
-						"disk_status":      mutationDiskNotApplied,
-						"delivery_unknown": false,
-					},
-				}), nil
+				return symbolEditPendingResult(id, receipt), nil
+			}
+		} else if errors.Is(locateErr, errSymbolAmbiguous) {
+			// No projection of these bytes answered, and the graph rows the
+			// bytes were compared with may predate a publication in flight.
+			if receipt := s.pendingPathReceipt(ctx, node, absPath); receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
 			}
 		}
 		return mcp.NewToolResultError(locateErr.Error()), nil
