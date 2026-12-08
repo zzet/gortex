@@ -241,13 +241,9 @@ func (s *Store) searchSymbolFTSRangePlan(ctx context.Context, match string, gene
 		observe(generation, ranges)
 	}
 
-	type rankedRow struct {
-		id    string
-		score float64
-		rowid int64
-	}
-	// Each range's first limit rows hold every row of the merged first limit.
-	var ranked []rankedRow
+	// Each range's first limit rows, in search order, hold every row of the
+	// merged first limit.
+	var ranked []symbolFTSRow
 	query := symbolFTSBoundedQuery(`symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid`, len(repoAllow), true)
 	for _, r := range ranges {
 		args := make([]any, 0, 5+len(repoAllow))
@@ -255,44 +251,19 @@ func (s *Store) searchSymbolFTSRangePlan(ctx context.Context, match string, gene
 		for _, repo := range repoAllow {
 			args = append(args, repo)
 		}
-		args = append(args, limit)
-		rows, err := tx.QueryContext(ctx, query, args...)
+		rows, _, err := symbolFTSRankedHead(ctx, tx, query, args, limit)
 		if err != nil {
 			return nil, true, err
 		}
-		for rows.Next() {
-			var row rankedRow
-			if err := rows.Scan(&row.id, &row.score, &row.rowid); err != nil {
-				_ = rows.Close()
-				return nil, true, err
-			}
-			ranked = append(ranked, row)
-		}
-		err = rows.Err()
-		if closeErr := rows.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return nil, true, err
-		}
+		ranked = append(ranked, rows...)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	slices.SortFunc(ranked, func(a, b rankedRow) int {
-		if c := cmp.Compare(a.score, b.score); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.rowid, b.rowid)
-	})
+	slices.SortFunc(ranked, compareSymbolFTSRows)
 	if len(ranked) > limit {
 		ranked = ranked[:limit]
 	}
-	var hits []graph.SymbolHit
-	for _, row := range ranked {
-		if row.id != "" {
-			hits = append(hits, graph.SymbolHit{NodeID: row.id, Score: -row.score})
-		}
-	}
+	hits := symbolFTSHits(ranked)
 	return hits, true, nil
 }

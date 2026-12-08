@@ -837,13 +837,13 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 	// the generation and its symbol_fts_rowid_by_rowid index is UNIQUE on
 	// fts_rowid, so the join is a per-candidate point seek and the bm25
 	// ordering below is untouched.
-	q := `SELECT symbol_fts.node_id, bm25(symbol_fts)
+	q := `SELECT symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid
 FROM symbol_fts
 JOIN symbol_fts_rowid
   ON symbol_fts_rowid.fts_rowid = symbol_fts.rowid AND symbol_fts_rowid.view_gen = ?
 WHERE symbol_fts MATCH ?`
 	if len(pathPrefixes) > 0 {
-		q = `SELECT symbol_fts.node_id, bm25(symbol_fts)
+		q = `SELECT symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid
 FROM symbol_fts
 JOIN symbol_fts_rowid ON symbol_fts_rowid.fts_rowid = symbol_fts.rowid AND symbol_fts_rowid.view_gen = ?
 JOIN nodes AS path_node ON path_node.view_gen = symbol_fts_rowid.view_gen AND path_node.id = symbol_fts.node_id
@@ -868,34 +868,23 @@ WHERE symbol_fts MATCH ?`
 	// an external sort of every match. Pin the mapping per query so a stored
 	// custom rank configuration cannot change the existing BM25 scores.
 	q += ` AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank LIMIT ?`
-	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, _, err := symbolFTSRankedHead(ctx, s.db, q, args, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return symbolFTSHits(rows), nil
+}
 
+// symbolFTSHits drops empty node ids and negates bm25 (lower is better in
+// SQLite) so a higher score is better, matching the SymbolHit contract.
+func symbolFTSHits(rows []symbolFTSRow) []graph.SymbolHit {
 	var hits []graph.SymbolHit
-	for rows.Next() {
-		var (
-			id    string
-			score float64
-		)
-		if err := rows.Scan(&id, &score); err != nil {
-			return nil, err
+	for _, row := range rows {
+		if row.id != "" {
+			hits = append(hits, graph.SymbolHit{NodeID: row.id, Score: -row.score})
 		}
-		if id == "" {
-			continue
-		}
-		// bm25() is negative-better in SQLite; negate so higher = better,
-		// matching the SymbolHit contract. Rows already arrive in bm25
-		// (best-first) order from the ORDER BY.
-		hits = append(hits, graph.SymbolHit{NodeID: id, Score: -score})
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return hits, nil
+	return hits
 }
 
 type symbolExactNode struct {
