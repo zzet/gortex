@@ -130,9 +130,11 @@ to spaces before the parse; byte offsets and line numbers do not move.
   struct or `enum class` head that goes on with a base clause, `final`, or a
   `{` that ends its line
   (`class MYLIB_API Widget : public Base, public IFoo`).
-- Project macros go in `index.cpp_ignore_macros` (like `ctags -I` or Doxygen
-  `PREDEFINED`). An entry is a macro name, with at most one leading or trailing
-  `*` wildcard; the argument list after a use is dropped with it:
+- Project macros go in `index.cpp_ignore_macros`: each listed macro is read
+  as if it expanded to nothing. An entry is a macro name, with at most one
+  leading or trailing `*` wildcard; the argument list after a use is dropped
+  with it. A change to the list applies to a file when it is next extracted,
+  that is when the file changes or the repository is reindexed:
 
 ```yaml
 index:
@@ -143,6 +145,10 @@ A class defined after a forward declaration in the same file keeps the
 definition's node, span and members. A head that still cannot be read gives no
 type node rather than one named after the macro; add the macro to
 `index.cpp_ignore_macros`.
+
+A `.h` file that an older index stored as C stays C until the file changes or
+the repository is reindexed, even when it now holds Unreal markers or an
+exported class head.
 
 ### TypeScript path aliases
 
