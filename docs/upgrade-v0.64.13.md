@@ -270,6 +270,7 @@ Visible effects:
   with a repository-scoped witness"). #1754's bounded retries cover it until
   then (see Contributor fixes above).
 - **#1778** ("indexer: base re-parse under concurrent edits grows the WAL to
-  8–31 GB"): #1778 reproduced; fix not shipped; tracked in #1778.
+  8–31 GB"): reproduced, but the fix is not in this release. It moved to
+  v0.64.14.
 - Read-back under 0.5 s p95 is not met in v0.64.13; it is tracked for
   v0.64.14/v0.65.
