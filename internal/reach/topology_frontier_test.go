@@ -3,6 +3,7 @@ package reach
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -102,12 +103,17 @@ func TestLiveLookupBesidePendingFrontierReadSeesACrossingMutation(t *testing.T) 
 			[]*graph.Edge{{From: "b/c.go::C", To: seedB, Kind: graph.EdgeCalls, Confidence: 1}})
 		finish(true, []string{"b/c.go"})
 	}
+	before := Topology(store).LookupCrossings
 	_, _, _, hit, truncated := LookupContext(context.Background(), store, seedA)
 	if !hit {
 		t.Fatal("the lookup of a found no record")
 	}
 	if !truncated && store.walks.Load() < 2 {
 		t.Fatal("a walk of a that a mutation of b crossed came back exact without a retry, while b's frontier read was pending")
+	}
+	after := Topology(store).LookupCrossings
+	if after.Retried == before.Retried || after.BesidePendingFrontierRead == before.BesidePendingFrontierRead {
+		t.Fatalf("lookup crossings %+v -> %+v, want a retry seen beside the pending frontier read", before, after)
 	}
 }
 
@@ -164,5 +170,86 @@ func TestFailedFrontierReadRetiresEveryRecord(t *testing.T) {
 				t.Fatalf("coupling after a frontier read %s = %q, want %q", tc.name, got, tc.coupling)
 			}
 		})
+	}
+}
+
+// A walk that overlapped no pending frontier read of its store is checked
+// against its own repository's generation alone. A patch of an unrelated
+// repository that finished, and whose frontier was read, during the walk does
+// not make it retry.
+func TestLiveLookupBesideAnUnrelatedFinishedPatchStaysExact(t *testing.T) {
+	store := newFrontierStore(t, "")
+	awaitRepoCoupling(t, store)
+	store.seed = seedA
+	store.midWalk = func() {
+		BeginRepoTopologyMutation(store, "c")(true, []string{"c/c.go"})
+		if !AwaitFrontierReads(context.Background()) {
+			t.Error("the frontier read of c never landed")
+		}
+	}
+	before := Topology(store).LookupCrossings
+	_, _, _, hit, truncated := LookupContext(context.Background(), store, seedA)
+	if !hit || truncated {
+		t.Fatalf("lookup of a beside an unrelated patch: hit=%v truncated=%v, want an exact hit", hit, truncated)
+	}
+	if after := Topology(store).LookupCrossings; after != before {
+		t.Fatalf("lookup crossings %+v -> %+v beside an unrelated patch, want none", before, after)
+	}
+	if walks := store.walks.Load(); walks != 1 {
+		t.Fatalf("lookup of a walked %d times beside an unrelated patch of c, want once", walks)
+	}
+}
+
+// A frontier read whose coupling was reset while it ran still counts as
+// pending for its store until it lands: the edges it covers were never
+// learned, so the store's published records must not be served meanwhile.
+func TestResetFrontierReadStaysPendingUntilItLands(t *testing.T) {
+	store := newFrontierStore(t, "b/b.go")
+	awaitRepoCoupling(t, store)
+	BuildIndex(store)
+	parkFrontierOfB(t, store)
+	defer func() {
+		close(store.release)
+		if !AwaitFrontierReads(context.Background()) {
+			t.Error("the dropped frontier read never landed")
+		}
+	}()
+
+	ensureRepoCoupling(repoTopologyStore(t))
+	if _, _, _, hit, _ := LookupCached(store, seedA); hit {
+		t.Fatal("a record of a was served while a frontier read of its store, reset but still running, had not landed")
+	}
+}
+
+// Queued frontiers are read oldest first, so files that sort late are not
+// starved by a steady inflow of files that sort early.
+func TestFrontierReadsAreReadOldestFirst(t *testing.T) {
+	store := newFrontierStore(t, "b/gate.go")
+	awaitRepoCoupling(t, store)
+	BeginRepoTopologyMutation(store, "b")(true, []string{"b/gate.go"})
+	select {
+	case <-store.entered:
+	case <-time.After(topologyScopeWait):
+		t.Fatal("the first frontier read never started")
+	}
+	var late, early []string
+	for i := range frontierReadBatchFiles {
+		late = append(late, fmt.Sprintf("b/z%03d.go", i))
+		early = append(early, fmt.Sprintf("b/a%03d.go", i))
+	}
+	BeginRepoTopologyMutation(store, "b")(true, late)
+	BeginRepoTopologyMutation(store, "b")(true, append(slices.Clone(early), late[0]))
+	close(store.release)
+	if !AwaitFrontierReads(context.Background()) {
+		t.Fatal("the frontier reads never landed")
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.batches) < 3 {
+		t.Fatalf("frontier reads = %d batches, want the gate, then the late files, then the early ones", len(store.batches))
+	}
+	if got := slices.Sorted(slices.Values(store.batches[1])); !slices.Equal(got, late) {
+		t.Fatalf("second frontier read covered %v, want the %d files queued first", got, len(late))
 	}
 }
