@@ -196,6 +196,16 @@ type ServerSpec struct {
 	// the initializationOptions. The options are read once at initialize,
 	// so a pass that finds a different set restarts the server once.
 	ScriptSearchPathOptions func(base json.RawMessage, dirs []string) json.RawMessage
+	// OutgoingCallsOmitPropertyReads marks a server whose
+	// callHierarchy/outgoingCalls leaves out reads of a property getter
+	// (`item.value` for a `@property def value`), while incomingCalls on the
+	// getter lists every reader. The file sweep's outgoing leg then never
+	// produces those edges, so for such a server it also asks incomingCalls
+	// on every property getter it visits (one request per getter) and lands
+	// the readers through the same recordHierarchyCall path, at the same
+	// lsp_resolved tier. ty 1.3.0 is the case; pyright lists the reads in
+	// outgoingCalls itself.
+	OutgoingCallsOmitPropertyReads bool
 }
 
 // ConnectSpec carries the transport coordinates for passive LSP attach
@@ -556,6 +566,8 @@ var Servers = []ServerSpec{
 		// ty searches only its configured roots; pass it the directories
 		// of script-style sibling imports as environment.extra-paths.
 		ScriptSearchPathOptions: tyExtraPathsInitOptions,
+		// ty's outgoingCalls skips property reads its incomingCalls reports.
+		OutgoingCallsOmitPropertyReads: true,
 	},
 	{
 		Name:       "rust-analyzer",

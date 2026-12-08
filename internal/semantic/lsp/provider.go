@@ -1691,6 +1691,9 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		nodeDispatch[n.ID] = enrichCallableIsDispatchRelevantFromView(view, n)
 		nodeTypeDispatch[n.ID] = enrichTypeIsDispatchRelevantFromView(view, n, langHierarchyEvidence)
 	}
+	// Property getters whose reads only incomingCalls reports
+	// (ServerSpec.OutgoingCallsOmitPropertyReads); nil for other servers.
+	nodeGetter := p.propertyGetters(g, langNodes)
 
 	// Group enrichment targets by file so each file's open/close lifecycle
 	// spans all of its symbols. Files keep encounter order; symbols keep
@@ -1718,7 +1721,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		if nodeDemand[n.ID] {
 			ft.demand++
 		}
-		if nodeDispatch[n.ID] || nodeTypeDispatch[n.ID] {
+		if nodeDispatch[n.ID] || nodeTypeDispatch[n.ID] || nodeGetter[n.ID] {
 			ft.dispatch = true
 		}
 	}
@@ -1907,10 +1910,12 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						// incomingCalls rides the same FindReferences
 						// machinery as references — a NoHeavyRequests
 						// server never gets the round trip, whatever the
-						// sweep mode says.
+						// sweep mode says. A property getter on a server
+						// whose outgoing side omits property reads needs
+						// it too: it is the only leg that sees the readers.
 						wantIncoming := !p.noHeavyRequests &&
 							(sweepMode == sweepModeFull ||
-								nodeDispatch[n.ID] || nodeDemand[n.ID])
+								nodeDispatch[n.ID] || nodeDemand[n.ID] || nodeGetter[n.ID])
 						for _, item := range items {
 							if outs, oerr := p.outgoingCalls(item); oerr == nil {
 								for _, oc := range outs {
