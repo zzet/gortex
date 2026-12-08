@@ -40,8 +40,9 @@ import (
 //	deferred_passes_all_done → global_resolve → global_resolve_done →
 //	end_batch → end_batch_done → watcher_started → enrichment_complete
 //
-// A warmup whose resolve or required enrichment failed ends in
-// warmup_incomplete instead of enrichment_complete.
+// A warmup whose startup resolve failed ends in warmup_incomplete instead of
+// enrichment_complete; a successful retry of its catch-up publishes
+// enrichment_complete later.
 //
 // The weights are cost-proportional rather than evenly spaced:
 // parallel_parse (parsing every tracked repo off disk) dominates total
@@ -136,8 +137,8 @@ func (w warmupState) warming() bool { return w.known && !w.ready }
 // `ready` is published before deferred/global startup passes finish. Only
 // whole-graph consumers use this predicate; ordinary graph lookups remain
 // available as soon as ready is true. A terminal warmup_incomplete releases
-// those consumers without claiming enrichment succeeded: no enrichment phase
-// will follow it for them to wait on.
+// those consumers without claiming enrichment succeeded: the startup passes
+// have stopped, and only a catch-up retry, not an enrichment phase, follows.
 func (w warmupState) enrichmentIncomplete() bool {
 	return w.known && !w.enriched && w.phase != "warmup_incomplete"
 }
@@ -255,7 +256,7 @@ var enrichmentDeferredResources = map[string]struct{}{
 func newEnrichmentPendingEnvelope(w warmupState) warmupEnvelope {
 	env := newWarmupEnvelope(w, false)
 	env.Message = fmt.Sprintf(
-		"daemon startup enrichment is still running (phase %q); this whole-graph operation is deferred to protect indexing; retry after workspace readiness reaches enrichment_complete",
+		"daemon startup enrichment is still running (phase %q); this whole-graph operation is deferred to protect indexing; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)",
 		w.phase)
 	return env
 }

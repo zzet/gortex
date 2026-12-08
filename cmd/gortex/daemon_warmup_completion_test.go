@@ -32,12 +32,13 @@ import (
 type warmupResolveFailureStore struct {
 	*store_sqlite.Store
 	failScan    atomic.Bool
+	failAlways  atomic.Bool
 	resolveErr  error
 	forceImpact atomic.Bool
 }
 
 func (s *warmupResolveFailureStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph.UnresolvedEdgeScan, error) {
-	if s.failScan.Swap(false) {
+	if s.failScan.Swap(false) || s.failAlways.Load() {
 		return graph.UnresolvedEdgeScan{}, s.resolveErr
 	}
 	return s.Store.BeginUnresolvedEdgeScan(ctx)
@@ -54,9 +55,11 @@ func (s *warmupResolveFailureStore) BackfillWorkspaceSlugsWithImpact(slugs []gra
 	return result
 }
 
-// A warmup whose resolve failed must not report enrichment complete: the
-// daemon stays queryable, but publishes warmup_incomplete with enriched=false
-// instead of enrichment_complete.
+// A warmup whose startup resolve failed must not report enrichment complete:
+// the daemon stays queryable and publishes warmup_incomplete. The state is not
+// permanent: a later successful full catch-up in the same warmup clears it,
+// and so does a successful retry of the failed catch-up. Only a failure that
+// outlasts every retry stays warmup_incomplete, with relations still pending.
 func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -66,16 +69,20 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 		failAfterReady bool
 		// lateStep fails the full cross-repo catch-up forced after this step.
 		lateStep string
-		wantLog  string
+		// persistent fails every scan from lateStep on, retries included.
+		persistent bool
+		wantLog    string
+		// caughtUp: a later full catch-up in the warmup itself cleared it.
+		caughtUp bool
 	}{
 		{name: "success"},
-		{name: "before_ready", failBeforeReady: true, wantLog: "daemon: warmup resolve failed"},
-		{name: "after_ready", failAfterReady: true, wantLog: "daemon: warmup resolve failed"},
+		{name: "before_ready", failBeforeReady: true, wantLog: "daemon: warmup resolve failed", caughtUp: true},
+		{name: "after_ready", failAfterReady: true, wantLog: "daemon: warmup resolve failed", caughtUp: true},
 		{name: "global_resolve", lateStep: "workspace_backfill_before_derived", wantLog: "daemon: warmup global resolve incomplete"},
 		{name: "post_batch_resolve", lateStep: "workspace_backfill_after_derived", wantLog: "daemon: warmup post-batch resolve incomplete"},
+		{name: "persistent", lateStep: "workspace_backfill_after_derived", persistent: true, wantLog: "daemon: warmup post-batch resolve incomplete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			failed := tc.wantLog != ""
 			dir := t.TempDir()
 			repo := filepath.Join(dir, "repo")
 			require.NoError(t, os.Mkdir(repo, 0o755))
@@ -98,6 +105,7 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 				if steps[len(steps)-1].ContextMap()["step"] == tc.lateStep {
 					g.forceImpact.Store(true)
 					g.failScan.Store(true)
+					g.failAlways.Store(tc.persistent)
 				}
 				return nil
 			}))
@@ -119,8 +127,11 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 				t.Cleanup(func() { require.NoError(t, mw.Stop()) })
 			}
 			require.NotNil(t, warmup)
-			if failed {
+			if tc.wantLog != "" {
 				require.Len(t, logs.FilterMessage(tc.wantLog).All(), 1, "the injected failure must reach the selected resolve pass")
+			}
+			if tc.caughtUp {
+				require.Len(t, logs.FilterMessage("daemon: full catch-up succeeded after an earlier startup resolve failure").All(), 1)
 			}
 			viewBuilds := indexer.NewViewBuildGate()
 			publishWarmupCompletion(context.Background(), state, controller, logger, viewBuilds, warmup, time.Millisecond, time.Second)
@@ -130,23 +141,48 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 			assert.Len(t, logs.FilterMessage("daemon: warmup summary").All(), 1)
 			phase, ready := srv.ReadinessPhase()
 			assert.True(t, ready)
-			health := buildDaemonHealthSnapshot(time.Now(), controller, state, nil)
-			if failed {
+			if tc.wantLog != "" && !tc.caughtUp {
 				assert.Equal(t, "warmup_incomplete", phase)
 				assert.False(t, controller.IsEnriched(), "a failed resolve must not be reported as enrichment complete")
-				assert.Equal(t, false, health["enriched"])
+				assert.Equal(t, false, buildDaemonHealthSnapshot(time.Now(), controller, state, nil)["enriched"])
 				assert.Empty(t, logs.FilterMessage("daemon: enrichment complete").All())
 				entries := logs.FilterMessage("daemon: warmup incomplete").All()
 				require.Len(t, entries, 1)
 				assert.Contains(t, entries[0].ContextMap()["error"], resolveErr.Error())
 				assert.True(t, mi.RelationsPending(), "a failed resolve must not certify startup relations")
-				return
+				probe, err := controller.Probe(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, warmupIncompleteRetrying, probe.WarmupIncompleteReason)
+
+				retryWarmupCatchup(context.Background(), state, controller, logger, warmup, time.Now(), []time.Duration{0, 0})
+				phase, _ = srv.ReadinessPhase()
+				probe, err = controller.Probe(t.Context())
+				require.NoError(t, err)
+				if tc.persistent {
+					assert.Equal(t, "warmup_incomplete", phase)
+					assert.Len(t, logs.FilterMessage("daemon: warmup catch-up retry failed").All(), 2)
+					assert.False(t, controller.IsEnriched())
+					assert.True(t, probe.WarmupIncomplete)
+					assert.Equal(t, warmupIncompleteExhausted, probe.WarmupIncompleteReason)
+					assert.True(t, mi.RelationsPending())
+					return
+				}
+				// A transient failure clears on the first retry.
+				assert.Empty(t, logs.FilterMessage("daemon: warmup catch-up retry failed").All())
+				assert.Len(t, logs.FilterMessage("daemon: warmup catch-up retry succeeded; enrichment complete").All(), 1)
+			} else {
+				assert.Empty(t, logs.FilterMessage("daemon: warmup incomplete").All())
+				assert.Len(t, logs.FilterMessage("daemon: enrichment complete").All(), 1)
 			}
+			phase, _ = srv.ReadinessPhase()
 			assert.Equal(t, "enrichment_complete", phase)
 			assert.True(t, controller.IsEnriched())
-			assert.Equal(t, true, health["enriched"])
-			assert.Len(t, logs.FilterMessage("daemon: enrichment complete").All(), 1)
-			assert.Empty(t, logs.FilterMessage("daemon: warmup incomplete").All())
+			assert.False(t, controller.WarmupIncomplete())
+			assert.Equal(t, true, buildDaemonHealthSnapshot(time.Now(), controller, state, nil)["enriched"])
+			assert.False(t, mi.RelationsPending(), "a successful catch-up certifies startup relations")
+			probe, err := controller.Probe(t.Context())
+			require.NoError(t, err)
+			assert.Empty(t, probe.WarmupIncompleteReason)
 		})
 	}
 }
@@ -167,8 +203,10 @@ func (p *partialEnrichProvider) EnrichFile(g graph.Store, root, _ string) (*sema
 	return p.Enrich(g, root)
 }
 
-// A required enrichment pass that stopped partial during warmup must not be
-// reported as enrichment complete either.
+// A semantic enrichment pass that stopped partial (a provider that hit its
+// time budget, routine on large repositories) must not hold the warmup back:
+// references are complete, so the warmup ends enrichment_complete, startup
+// relations are certified, and the partial pass rides along as detail.
 func TestWarmupCompletionAfterPartialEnrichment(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	dir := t.TempDir()
@@ -199,30 +237,40 @@ func TestWarmupCompletionAfterPartialEnrichment(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, mw.Stop()) })
 	}
 	require.NotNil(t, warmup)
-	require.Positive(t, provider.calls.Load(), "the warmup must run the required enrichment pass")
+	require.Positive(t, provider.calls.Load(), "the warmup must run the semantic enrichment pass")
+	require.Error(t, warmup.enrichErr, "the partial pass must be reported to the warmup")
 	publishWarmupCompletion(context.Background(), state, controller, logger, indexer.NewViewBuildGate(), warmup, time.Millisecond, time.Second)
 
 	phase, ready := srv.ReadinessPhase()
 	assert.True(t, ready)
-	assert.Equal(t, "warmup_incomplete", phase)
-	assert.True(t, controller.IsReady())
-	assert.False(t, controller.IsEnriched(), "a partial enrichment pass must not be reported as enrichment complete")
-	assert.True(t, controller.WarmupIncomplete())
-	assert.Empty(t, logs.FilterMessage("daemon: enrichment complete").All())
-	require.Len(t, logs.FilterMessage("daemon: warmup incomplete").All(), 1)
+	assert.Equal(t, "enrichment_complete", phase)
+	assert.True(t, controller.IsEnriched(), "a partial enrichment pass must not hold the warmup incomplete")
+	assert.False(t, controller.WarmupIncomplete())
+	assert.False(t, mi.RelationsPending(), "a partial enrichment pass must not leave relations pending")
+	assert.Len(t, logs.FilterMessage("daemon: enrichment complete").All(), 1)
+	assert.Len(t, logs.FilterMessage("daemon: semantic enrichment partial").All(), 1)
+	assert.Empty(t, logs.FilterMessage("daemon: warmup incomplete").All())
+	probe, err := controller.Probe(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, enrichmentPartialDetail, probe.EnrichmentPartial)
+	payload := enrichmentCompletePayload(controller, time.Second)
+	assert.Equal(t, true, payload["enrichment_partial"])
+	assert.Equal(t, enrichmentPartialDetail, payload["enrichment_detail"])
 }
 
-// The outcome table: success, a failed required enrichment, and a canceled
-// startup, which publishes no outcome at all.
+// The outcome table: success, a partial enrichment pass, a failed resolve,
+// and a canceled startup, which publishes no outcome at all.
 func TestPublishWarmupCompletionOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		warmup   *warmupTimings
 		canceled bool
 		phase    string
+		partial  bool
 	}{
 		{name: "success", warmup: &warmupTimings{}, phase: "enrichment_complete"},
-		{name: "enrichment_failed", warmup: &warmupTimings{enrichErr: errors.New("repo: go (3 files): partial enrichment")}, phase: "warmup_incomplete"},
+		{name: "enrichment_partial", warmup: &warmupTimings{enrichErr: errors.New("repo: go (3 files): partial enrichment")}, phase: "enrichment_complete", partial: true},
+		{name: "resolve_failed", warmup: &warmupTimings{resolveErr: errors.New("injected")}, phase: "warmup_incomplete"},
 		{name: "canceled_success", warmup: &warmupTimings{}, canceled: true},
 		{name: "canceled_failure", warmup: &warmupTimings{resolveErr: errors.New("injected")}, canceled: true},
 	} {
@@ -252,6 +300,9 @@ func TestPublishWarmupCompletionOutcomes(t *testing.T) {
 			assert.True(t, controller.IsReady())
 			assert.Equal(t, tc.phase == "enrichment_complete", controller.IsEnriched())
 			assert.Equal(t, tc.phase == "warmup_incomplete", controller.WarmupIncomplete())
+			probe, err := controller.Probe(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tc.partial, probe.EnrichmentPartial != "")
 		})
 	}
 }

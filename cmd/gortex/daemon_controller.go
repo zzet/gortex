@@ -154,14 +154,19 @@ type realController struct {
 	// shard locks (the periodic snapshotter) gate on enriched, not ready.
 	// enrichSeconds records the full warmup duration.
 	//
-	// warmupIncomplete is the other terminal outcome: the warmup tail
-	// finished, but a resolve or required enrichment pass failed, so the
-	// daemon serves a queryable graph without claiming enrichment.
-	ready            atomic.Bool
-	warmupSeconds    atomic.Int64
-	enriched         atomic.Bool
-	enrichSeconds    atomic.Int64
-	warmupIncomplete atomic.Bool
+	// warmupIncomplete is the other outcome: the warmup tail finished but a
+	// startup resolve pass failed, so the daemon serves a queryable graph
+	// without claiming enrichment while the failed catch-up is retried. A
+	// successful retry moves it to enriched. incompleteReason is the short,
+	// client-facing reason. enrichmentPartial is the detail of an enriched
+	// warmup whose semantic enrichment did not cover every repository.
+	ready             atomic.Bool
+	warmupSeconds     atomic.Int64
+	enriched          atomic.Bool
+	enrichSeconds     atomic.Int64
+	warmupIncomplete  atomic.Bool
+	incompleteReason  atomic.Pointer[string]
+	enrichmentPartial atomic.Pointer[string]
 
 	// lastAggregate is the mutex-guarded half of the last status pass that
 	// managed to take mu: the repo table, the workspace rollup and the rest
@@ -928,9 +933,11 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 	}
 
 	resp := daemon.ProbeResponse{
-		Ready:            c.ready.Load(),
-		Enriched:         c.enriched.Load(),
-		WarmupIncomplete: c.warmupIncomplete.Load(),
+		Ready:                  c.ready.Load(),
+		Enriched:               c.enriched.Load(),
+		WarmupIncomplete:       c.warmupIncomplete.Load(),
+		WarmupIncompleteReason: loadString(&c.incompleteReason),
+		EnrichmentPartial:      loadString(&c.enrichmentPartial),
 	}
 	if policy, ok := c.graph.(interface{ CloseCheckpointPolicy() string }); ok {
 		resp.CloseCheckpointPolicy = policy.CloseCheckpointPolicy()
@@ -1223,6 +1230,8 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		ToolPresetMode:     agg.toolPresetMode,
 		LearnedTools:       agg.learnedTools,
 	}
+	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
+	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
@@ -2449,19 +2458,42 @@ func (c *realController) IsReady() bool {
 // and the graph-wide derivation passes finish in the background, recording
 // the full warmup duration. It also sets ready, so the degenerate path where
 // MarkReady was skipped still reports a usable daemon.
+//
+// It also clears a warmup-incomplete outcome: a startup catch-up that
+// succeeded on retry completes the warmup it left incomplete.
 func (c *realController) MarkEnriched(d time.Duration) {
 	c.enrichSeconds.Store(int64(d.Seconds()))
 	c.enriched.Store(true)
 	c.ready.Store(true)
+	c.warmupIncomplete.Store(false)
+	c.incompleteReason.Store(nil)
 }
 
 // MarkWarmupIncomplete records that the warmup tail finished without
-// completing its resolve or required enrichment. The daemon stays usable —
-// ready is set even when compute-ready was skipped, as MarkEnriched does — but
-// enrichment is not claimed.
-func (c *realController) MarkWarmupIncomplete() {
+// completing its startup resolve, with the client-facing reason. The daemon
+// stays usable — ready is set even when compute-ready was skipped, as
+// MarkEnriched does — but enrichment is not claimed.
+func (c *realController) MarkWarmupIncomplete(reason string) {
+	c.incompleteReason.Store(&reason)
 	c.warmupIncomplete.Store(true)
 	c.ready.Store(true)
+}
+
+// SetEnrichmentPartial records why an enriched warmup's semantic enrichment
+// did not cover every repository; empty clears it.
+func (c *realController) SetEnrichmentPartial(detail string) {
+	if detail == "" {
+		c.enrichmentPartial.Store(nil)
+		return
+	}
+	c.enrichmentPartial.Store(&detail)
+}
+
+func loadString(p *atomic.Pointer[string]) string {
+	if v := p.Load(); v != nil {
+		return *v
+	}
+	return ""
 }
 
 // WarmupIncomplete reports whether the warmup ended without completing.

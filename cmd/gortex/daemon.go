@@ -885,6 +885,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			migrationStep()
 		}
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
+		// A failed startup resolve is retried here, inside the warmup task,
+		// so shutdown cancels and joins it like the rest of the warmup.
+		retryWarmupCatchup(ctx, state, controller, logger, warmup, start, warmupCatchupRetryDelays)
 	})
 
 	// Serve returns directly on the signal path. Register this last so startup
@@ -898,58 +901,6 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// subsequently blocks. The usual execute error path remains unchanged.
 	exitGuard.setExitCode(serveErr)
 	return serveErr
-}
-
-// publishWarmupCompletion records the warmup's terminal outcome on the
-// controller, admits the view builds that waited for the warmup tail, and
-// publishes the final readiness phase. A canceled ctx stops before view
-// admission and publication.
-//
-// A warmup whose resolve failed, or whose required enrichment failed or
-// stopped partial, ends in warmup_incomplete, not enrichment_complete: the
-// daemon stays queryable and the view builds are released (the tail has
-// joined either way), but enrichment is not claimed.
-func publishWarmupCompletion(ctx context.Context, state *daemonState, controller *realController, logger *zap.Logger, viewBuilds *indexer.ViewBuildGate, warmup *warmupTimings, queryable, elapsed time.Duration) {
-	var incompleteErr error
-	detail := "warmup resolve failed; check the daemon log"
-	if warmup != nil {
-		incompleteErr = errors.Join(warmup.resolveErr, warmup.enrichErr)
-		if warmup.resolveErr == nil {
-			detail = "warmup enrichment incomplete; check the daemon log"
-		}
-	}
-	if incompleteErr != nil {
-		controller.MarkWarmupIncomplete()
-		if ctx.Err() != nil {
-			return
-		}
-		viewBuilds.Open()
-		logger.Warn("daemon: warmup incomplete", zap.Error(incompleteErr), zap.Duration("warmup", elapsed))
-		publishReadinessPhase(state, "warmup_incomplete", true, map[string]any{
-			"enriched":       false,
-			"warmup_seconds": int64(elapsed.Seconds()),
-			"warmup_ms":      elapsed.Milliseconds(),
-			// Storage details stay in the daemon log, not the readiness channel.
-			"error": detail,
-		})
-		logWarmupSummary(logger, warmup, queryable, elapsed)
-		return
-	}
-	controller.MarkEnriched(elapsed)
-	// The warmup tail is done, so the view builds that were competing with
-	// it are admitted. Every coordinator holding a cycle and every ref-view
-	// build parked on a claim starts here, without being asked again.
-	if ctx.Err() != nil {
-		return
-	}
-	viewBuilds.Open()
-	logger.Info("daemon: enrichment complete", zap.Duration("warmup", elapsed))
-	publishReadinessPhase(state, "enrichment_complete", true, map[string]any{
-		"enriched":       true,
-		"warmup_seconds": int64(elapsed.Seconds()),
-		"warmup_ms":      elapsed.Milliseconds(),
-	})
-	logWarmupSummary(logger, warmup, queryable, elapsed)
 }
 
 // installDaemonTeardown wires one once-guarded teardown into both of the
@@ -1979,15 +1930,16 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	case st.Ready && st.IndexDegraded:
 		t.AppendRow(table.Row{"state", fmt.Sprintf("degraded — %d failed files (%d unreadable); queryable", st.FailedFiles, st.UnreadableFiles)})
 	case st.Ready && st.EnrichmentComplete:
-		t.AppendRow(table.Row{
-			"state",
-			fmt.Sprintf("ready (warmup %s)", formatDuration(time.Duration(st.EnrichSeconds)*time.Second)),
-		})
+		state := fmt.Sprintf("ready (warmup %s)", formatDuration(time.Duration(st.EnrichSeconds)*time.Second))
+		if st.EnrichmentPartial != "" {
+			state += "; " + st.EnrichmentPartial
+		}
+		t.AppendRow(table.Row{"state", state})
 	case st.Ready && st.WarmupIncomplete:
 		t.AppendRow(table.Row{
 			"state",
-			fmt.Sprintf("ready — queryable (warmup %s); warmup incomplete, semantic enrichment did not finish (see the daemon log)",
-				formatDuration(time.Duration(st.WarmupSeconds)*time.Second)),
+			fmt.Sprintf("ready — queryable (warmup %s); warmup incomplete: %s (see the daemon log)",
+				formatDuration(time.Duration(st.WarmupSeconds)*time.Second), warmupIncompleteText(st.WarmupIncompleteReason)),
 		})
 	case st.Ready:
 		t.AppendRow(table.Row{
