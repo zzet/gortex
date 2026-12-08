@@ -46,6 +46,9 @@ func TestStructuralReplaceGateMarksTheEvictionGap(t *testing.T) {
 	}
 	windows := map[string][]seen{}
 	restore := SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+		if writer != "indexFile" && writer != "structuralBatch" {
+			return
+		}
 		require.Equal(t, []string{"b.go"}, paths)
 		_, idle := idx.StructuralReplaceState()
 		windows[writer] = append(windows[writer], seen{nodes: len(g.GetFileNodes("b.go")), busy: idle != nil})

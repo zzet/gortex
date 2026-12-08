@@ -3672,6 +3672,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// this handle's generation after the replacement parse succeeds and
 			// before its first disk write. Immutable payload generations sharing
 			// the prefix remain queryable through their catalog pointers.
+			// From here until the drain returns the repository's rows are
+			// evicted or partly re-added (structural_replace_gate.go).
+			endReplace := idx.structuralReplace.begin()
+			defer endReplace()
 			if idx.repositoryMutationOwner != nil {
 				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
 			}

@@ -110,8 +110,8 @@ func writeGapFile(t *testing.T, path, body string) {
 
 func (f *reindexGapFixture) hold(t *testing.T) {
 	f.entered, f.release, f.stuck = make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
-	t.Cleanup(indexer.SetStructuralReplaceHookForTest(func(_ string, paths []string) {
-		if slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, "b.go") }) {
+	t.Cleanup(indexer.SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+		if (writer == "indexFile" || writer == "structuralBatch") && slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, "b.go") }) {
 			select {
 			case f.entered <- struct{}{}:
 			default:
@@ -192,7 +192,7 @@ func (f *reindexGapFixture) targetOnDisk(t *testing.T) bool {
 	t.Helper()
 	raw, err := os.ReadFile(f.a)
 	require.NoError(t, err)
-	return strings.Contains(string(raw), "func Target()")
+	return strings.Contains(string(raw), "func Target(")
 }
 
 // Given an external save whose re-index holds b.go, the only caller file,
@@ -278,8 +278,8 @@ func TestSafeDeleteWaitsOutAReindexAndRefusesOneDuringItsReads(t *testing.T) {
 					return
 				}
 				entered := make(chan struct{})
-				indexer.SetStructuralReplaceHookForTest(func(_ string, paths []string) {
-					if slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, "b.go") }) {
+				indexer.SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+					if (writer == "indexFile" || writer == "structuralBatch") && slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, "b.go") }) {
 						close(entered)
 						select {
 						case <-proceed:
@@ -317,4 +317,98 @@ func TestSafeDeleteWaitsOutAReindexAndRefusesOneDuringItsReads(t *testing.T) {
 			awaitGap(t, done, "the re-index of b.go")
 		})
 	}
+}
+
+// holdWriter installs a hook that stops the given re-index writer at its hook
+// point when its paths match, until release is closed (or a failing delete
+// blocked behind it), and returns a channel closed when it got there.
+func (f *reindexGapFixture) holdWriter(t *testing.T, writer, suffix string, release <-chan struct{}) <-chan struct{} {
+	t.Helper()
+	entered := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(indexer.SetStructuralReplaceHookForTest(func(w string, paths []string) {
+		if w == writer && slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, suffix) }) {
+			once.Do(func() { close(entered) })
+			select {
+			case <-release:
+			case <-f.stuck:
+			}
+		}
+	}))
+	return entered
+}
+
+// Given a watcher-style batch that changes Target's signature (b.go's call
+// still compiles), when the batch has re-added a.go and restubbed b.go's call
+// onto Target's unresolved placeholder but not yet resolved it, then a real
+// delete of Target counts that call site as a reference and deletes nothing.
+func TestSafeDeleteCountsACallerParkedOnAnUnresolvedPlaceholder(t *testing.T) {
+	f := newReindexGapFixture(t)
+	release := make(chan struct{})
+	entered := f.holdWriter(t, "structuralBatchAdded", "a.go", release)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	writeGapFile(t, f.a, "package a\n\nfunc Target(xs ...int) int { return len(xs) }\n")
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.idx.IncrementalReindexPaths(filepath.Dir(f.a), []string{f.a})
+		done <- err
+	}()
+	awaitGap(t, entered, "the batch re-adding a.go")
+
+	out := f.delete(t, false)
+	close(release)
+	assert.True(t, f.targetOnDisk(t), "nothing was deleted: %v", out)
+	assert.Equal(t, "rejected_has_references", out["status"], out)
+	refs, _ := out["references"].([]any)
+	require.Len(t, refs, 1, out)
+	assert.Equal(t, unresolvedReferenceKind, refs[0].(map[string]any)["kind"])
+	assert.Equal(t, "b.go", refs[0].(map[string]any)["file_path"])
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(reindexGapBound):
+		t.Fatal("the batch did not finish")
+	}
+}
+
+// Given the daemon's multi-repository indexer re-indexing all of repo-b, the
+// repository holding the only call to repo-a's Target, when the re-index has
+// evicted repo-b and not yet rebuilt it, then a real delete of Target refuses
+// with a retriable error and deletes nothing; once the re-index finishes the
+// delete sees the reference.
+func TestSafeDeleteRefusesDuringAWholeRepositoryReindex(t *testing.T) {
+	f := newCrossRepoReindexGapFixture(t)
+	release := make(chan struct{})
+	entered := f.holdWriter(t, "repository", "repo-b", release)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.s.multiIndexer.IndexRepo("repo-b")
+		done <- err
+	}()
+	awaitGap(t, entered, "the repository re-index evicting repo-b")
+
+	out := f.delete(t, false)
+	assert.True(t, f.targetOnDisk(t), "nothing was deleted: %v", out)
+	assert.Equal(t, map[string]any{"reason": "reindex_in_flight", "retry_scope": "read_only", "delivery_unknown": false}, out["data"], out)
+	close(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(reindexGapBound):
+		t.Fatal("the repository re-index did not finish")
+	}
+	assert.Equal(t, "rejected_has_references", f.delete(t, false)["status"])
 }

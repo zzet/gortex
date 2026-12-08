@@ -193,6 +193,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			idx.deletionReparsePaths[idx.prefixPath(idx.relKey(path))] = struct{}{}
 		}
 		defer func() { idx.deletionReparsePaths = nil }()
+		// A delete-then-add rename evicts the old path here and re-adds its
+		// rows under the new path later in this pass: mark that gap
+		// (structural_replace_gate.go).
+		endReplace := idx.structuralReplace.begin()
+		defer endReplace()
 	}
 	deleteTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "graph_delete",
 		zap.Int("deleted_files", len(deletedFiles)))
@@ -1413,6 +1418,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	}
 	idx.addIncrementalNodes(nodes, append(edges, carried...), markerBatch)
 	endReplace()
+	inStructuralReplaceWindow("structuralBatchAdded", paths)
 	idx.restateUnchangedContracts(stages)
 	idx.applyLap("add_batch")
 	idx.relinkImportNodesToModules(nodes)
