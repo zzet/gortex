@@ -157,7 +157,8 @@ func requireBin(t *testing.T, name string) {
 }
 
 // TestIndex_CppIgnoreMacros proves index.cpp_ignore_macros reaches the C++
-// parse: a project export macro no longer names the class.
+// parse: without it the grammar cannot read the class head and the class is
+// lost; with it the class and its member are indexed.
 func TestIndex_CppIgnoreMacros(t *testing.T) {
 	dir := t.TempDir()
 	src := "class MYLIB_EXPORT Widget {\npublic:\n  int size() { return 1; }\n};\n"
@@ -176,7 +177,7 @@ func TestIndex_CppIgnoreMacros(t *testing.T) {
 	}
 
 	g := index(nil)
-	require.NotEmpty(t, g.FindNodesByName("MYLIB_EXPORT"), "without the setting the macro names the type")
+	require.Empty(t, g.FindNodesByName("Widget"), "without the setting the class head is unreadable")
 
 	g = index([]string{"MYLIB_EXPORT"})
 	require.Empty(t, g.FindNodesByName("MYLIB_EXPORT"))
