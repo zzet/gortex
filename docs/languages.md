@@ -120,12 +120,15 @@ to spaces before the parse; byte offsets and line numbers do not move.
   `GENERATED_BODY`, a `.generated.h` include, `DECLARE_DYNAMIC_*` and so on).
   In such a file `UCLASS`/`USTRUCT`/`UENUM`/`UINTERFACE`/`UFUNCTION`/
   `UPROPERTY`/`UPARAM`/`UMETA`/`UDELEGATE`, `GENERATED_*BODY`,
-  `UE_DEPRECATED`, `PURE_VIRTUAL`, `FORCEINLINE` and every `MODULE_API`
+  `UE_DEPRECATED`, `PURE_VIRTUAL`, `FORCEINLINE`, `P_NATIVE_BEGIN`/`END`
+  and every `MODULE_API`
   export macro in a declaration head are blanked with their argument lists,
   and each `DECLARE_*DELEGATE*` / `DECLARE_*EVENT*` declares a type node with
   `type_flavor: delegate`. A `.h` header with these markers is parsed as C++.
-- In other files, an all-caps `*_API` macro is blanked in a class or struct
-  head that goes on with a base clause or `final`
+- In other files, an all-caps export macro (a `*_API` name, or one containing
+  `EXPORT` such as `MYLIB_EXPORT` or `Q_CORE_EXPORT`) is blanked in a class,
+  struct or `enum class` head that goes on with a base clause, `final`, or a
+  `{` that ends its line
   (`class MYLIB_API Widget : public Base, public IFoo`).
 - Project macros go in `index.cpp_ignore_macros` (like `ctags -I` or Doxygen
   `PREDEFINED`). An entry is a macro name, with at most one leading or trailing
@@ -133,11 +136,13 @@ to spaces before the parse; byte offsets and line numbers do not move.
 
 ```yaml
 index:
-  cpp_ignore_macros: [MYLIB_EXPORT, "MYLIB_ATTR*", "*_DEPRECATED"]
+  cpp_ignore_macros: [MYLIB_VISIBLE, "MYLIB_ATTR*", "*_DEPRECATED"]
 ```
 
 A class defined after a forward declaration in the same file keeps the
-definition's node, span and members.
+definition's node, span and members. A head that still cannot be read gives no
+type node rather than one named after the macro; add the macro to
+`index.cpp_ignore_macros`.
 
 ### TypeScript path aliases
 
