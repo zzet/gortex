@@ -14,8 +14,9 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// frontierStore parks the frontier reads of any batch that contains gateFile
-// until release, and answers them with err when it is set. Its batches records
+// frontierStore parks the first frontier read of a batch that contains
+// gateFile until release, before querying or, with readFirst, after, and
+// answers frontier reads with err when it is set. Its batches records
 // the files of every frontier read. midWalk, when set, runs once inside the
 // first bounded incoming-edge read of a lookup's walk, and walks counts those
 // reads of seed.
@@ -24,6 +25,7 @@ type frontierStore struct {
 	gateFile         string
 	entered, release chan struct{}
 	enterOnce        sync.Once
+	readFirst        bool
 	err              error
 
 	mu      sync.Mutex
@@ -48,12 +50,26 @@ func (s *frontierStore) RepoCouplingPairsForFiles(ctx context.Context, files []s
 	s.mu.Lock()
 	s.batches = append(s.batches, slices.Clone(files))
 	s.mu.Unlock()
+	var pairs [][2]string
+	var err error
+	if s.readFirst {
+		pairs, err = s.Store.RepoCouplingPairsForFiles(ctx, files)
+	}
 	if s.gateFile != "" && slices.Contains(files, s.gateFile) {
-		s.enterOnce.Do(func() { close(s.entered) })
-		<-s.release
+		parked := false
+		s.enterOnce.Do(func() {
+			close(s.entered)
+			parked = true
+		})
+		if parked {
+			<-s.release
+		}
 	}
 	if s.err != nil {
 		return nil, s.err
+	}
+	if s.readFirst {
+		return pairs, err
 	}
 	return s.Store.RepoCouplingPairsForFiles(ctx, files)
 }
@@ -251,5 +267,105 @@ func TestFrontierReadsAreReadOldestFirst(t *testing.T) {
 	}
 	if got := slices.Sorted(slices.Values(store.batches[1])); !slices.Equal(got, late) {
 		t.Fatalf("second frontier read covered %v, want the %d files queued first", got, len(late))
+	}
+}
+
+// A frontier read sees only the joins that still exist when it runs. A walk
+// of a that started with nothing pending can see part of an edge from b into
+// a that a mutation of b bound and the next mutation of b removed, both
+// finishing behind an unrelated read that lands before the walk ends. Their
+// frontiers then read nothing, a is never retired, and the walk must still
+// not come back exact.
+func TestLiveLookupSeesAJoinUndoneBehindAPendingRead(t *testing.T) {
+	store := newFrontierStore(t, "c/hub.go")
+	awaitRepoCoupling(t, store)
+	store.seed = seedA
+	store.midWalk = func() {
+		BeginRepoTopologyMutation(store, "c")(true, []string{"c/hub.go"})
+		select {
+		case <-store.entered:
+		case <-time.After(topologyScopeWait):
+			t.Error("the frontier read of c never started")
+		}
+		bind := BeginRepoTopologyMutation(store, "b")
+		store.AddBatch(nil, []*graph.Edge{{From: seedB, To: seedA, Kind: graph.EdgeCalls, Confidence: 1}})
+		bind(true, []string{"b/b.go"})
+		unbind := BeginRepoTopologyMutation(store, "b")
+		store.RemoveEdge(seedB, seedA, graph.EdgeCalls)
+		unbind(true, []string{"b/b.go"})
+		close(store.release)
+		if !AwaitFrontierReads(context.Background()) {
+			t.Error("the frontier reads never landed")
+		}
+	}
+	_, _, _, hit, truncated := LookupContext(context.Background(), store, seedA)
+	if !hit {
+		t.Fatal("the lookup of a found no record")
+	}
+	if !truncated && store.walks.Load() < 2 {
+		t.Fatal("a walk of a crossed by a join of b that was undone behind a pending read came back exact without a retry")
+	}
+}
+
+// A store switch that drops frontiers queued but not yet read retires every
+// record: the joins they covered were never learned.
+func TestStoreSwitchDroppingQueuedFrontiersRetiresEveryRecord(t *testing.T) {
+	store := repoTopologyStore(t)
+	awaitRepoCoupling(t, store)
+	BuildIndex(store)
+	store.AddBatch(nil, []*graph.Edge{{From: seedB, To: seedA, Kind: graph.EdgeCalls, Confidence: 1}})
+	// Queue a frontier with no reader running, as between an enqueue and its
+	// reader's start.
+	topology.mu.Lock()
+	c := &topology.coupling
+	busy := c.learnBusy
+	c.learnFiles, c.learnBusy = []string{"b/b.go"}, true
+	topology.mu.Unlock()
+	defer func() {
+		topology.mu.Lock()
+		topology.coupling.learnBusy = busy
+		topology.mu.Unlock()
+	}()
+
+	ensureRepoCoupling(repoTopologyStore(t))
+	if _, _, _, hit, _ := LookupCached(store, seedA); hit {
+		t.Fatal("a store switch dropped an unread frontier of b and left the records of a current")
+	}
+}
+
+// A file queued again while a read of it is in flight is read again, so an
+// edge bound after the first read's query is learned.
+func TestFrontierFileRequeuedWhileInFlightIsReadAgain(t *testing.T) {
+	store := newFrontierStore(t, "b/b.go")
+	store.readFirst = true
+	awaitRepoCoupling(t, store)
+	BuildIndex(store)
+	BeginRepoTopologyMutation(store, "b")(true, []string{"b/b.go"})
+	select {
+	case <-store.entered:
+	case <-time.After(topologyScopeWait):
+		t.Fatal("the first frontier read of b never started")
+	}
+	finish := BeginRepoTopologyMutation(store, "b")
+	store.AddBatch(nil, []*graph.Edge{{From: seedB, To: seedA, Kind: graph.EdgeCalls, Confidence: 1}})
+	finish(true, []string{"b/b.go"})
+	close(store.release)
+	if !AwaitFrontierReads(context.Background()) {
+		t.Fatal("the frontier reads never landed")
+	}
+
+	store.mu.Lock()
+	reads := 0
+	for _, batch := range store.batches {
+		if slices.Contains(batch, "b/b.go") {
+			reads++
+		}
+	}
+	store.mu.Unlock()
+	if reads != 2 {
+		t.Fatalf("b/b.go was read %d times, want twice: once in flight, once requeued", reads)
+	}
+	if _, _, _, hit, _ := LookupCached(store, seedA); hit {
+		t.Fatal("the edge from b into a, bound while b/b.go was in flight, was never learned")
 	}
 }
