@@ -2,7 +2,9 @@ package indexer
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -20,8 +22,21 @@ import (
 // restate Go files, when the repository is reconciled, then its unchanged Go
 // files are re-derived from source without reusing the prior resolutions
 // (the confirmation is gone) and queued for semantic enrichment again, so the
-// running go-types pass writes its current output.
+// running go-types pass writes its current output. A directory discovery
+// cannot read keeps the repository-wide snapshot unstamped, but the restated
+// language is stamped on its own, so the next reconcile does not restate it
+// again.
 func TestGoExtractorBumpRestatesFilesAndQueuesGoTypes(t *testing.T) {
+	t.Run("clean", func(t *testing.T) { testGoExtractorBumpRestates(t, false) })
+	t.Run("unreadable_dir", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("directory permissions do not make a directory unreadable on Windows")
+		}
+		testGoExtractorBumpRestates(t, true)
+	})
+}
+
+func testGoExtractorBumpRestates(t *testing.T, unreadableDir bool) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "main.go"), "package sample\n\nfunc Alpha() {}\n\nfunc Beta() { Alpha() }\n")
 	entry := config.RepoEntry{Path: root, Name: "repo"}
@@ -67,6 +82,17 @@ func TestGoExtractorBumpRestatesFilesAndQueuesGoTypes(t *testing.T) {
 	state.ExtractorVersions = string(encoded)
 	require.NoError(t, store.SetRepoIndexState(state))
 
+	if unreadableDir {
+		locked := filepath.Join(root, "locked")
+		require.NoError(t, os.MkdirAll(locked, 0o755))
+		writeFile(t, filepath.Join(locked, "x.go"), "package locked\n")
+		require.NoError(t, os.Chmod(locked, 0))
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		if _, err := os.ReadDir(locked); err == nil {
+			t.Skip("directory permissions are not enforced for this user")
+		}
+	}
+
 	restarted := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
 	_, err = restarted.ReconcileRepoCtx(t.Context(), entry, prior)
 	require.NoError(t, err)
@@ -79,5 +105,8 @@ func TestGoExtractorBumpRestatesFilesAndQueuesGoTypes(t *testing.T) {
 
 	state, _, err = store.GetRepoIndexState(seedIdx.repoPrefix)
 	require.NoError(t, err)
-	assert.Empty(t, ExtractorVersionStaleLangs(state.ExtractorVersions), "the restage fires once per bump")
+	assert.NotContains(t, ExtractorVersionStaleLangs(state.ExtractorVersions), "go", "the restage fires once per bump")
+	if !unreadableDir {
+		assert.Empty(t, ExtractorVersionStaleLangs(state.ExtractorVersions))
+	}
 }

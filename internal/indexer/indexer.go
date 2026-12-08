@@ -8289,6 +8289,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
 		idx.reconcileRepoIndexState(context.Background(), absRoot)
 	}
+	// A restated language re-derives every stale file it holds, so its stamp
+	// must not wait on the repository-wide one above: a discovery failure
+	// keeps that unstamped, and the next full reconcile would restate the
+	// language again, re-queueing every file for enrichment each time. Stamp
+	// it alone once none of its files failed.
+	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
+		for lang := range extractorRestateLangs {
+			only := map[string]struct{}{lang: {}}
+			if !slices.ContainsFunc(failedFiles, func(path string) bool { return extractorLangStale(only, path) }) {
+				idx.persistExtractorVersion(lang)
+			}
+		}
+	}
 	idx.warnIfEdgeSanityViolated(result)
 	// Partial work always queues the exact changed/deleted/dependent graph-file
 	// frontier. runDeferredEnrich partitions surviving files by language in one
