@@ -93,6 +93,17 @@ const qGoAll = `
       name: (identifier) @var.name
       type: (_)? @var.type)) @var.def
 
+  ; A grouped package-level block, var ( ... ), wraps its specs in a
+  ; var_spec_list, which the pattern above does not reach. Only a
+  ; source_file's own declaration matches, and each name takes its
+  ; spec's line (the spec is @var.def).
+  (source_file
+    (var_declaration
+      (var_spec_list
+        (var_spec
+          name: (identifier) @var.name
+          type: (_)? @var.type) @var.def)))
+
   (const_declaration
     (const_spec
       name: (identifier) @const.name)) @const.def
