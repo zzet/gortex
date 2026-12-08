@@ -65,6 +65,7 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"identifier value under credential key", "c.yaml", "session_key: user_session_id\n", "user_session_id"},
 		{"unquoted sentence", "c.yaml", "forgot_password: Forgot your password?\n", "Forgot your"},
 		{"quoted sentence in dotenv", ".env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
+		{"quoted sentence in *.env", "deploy/prod.env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
 		{"slack xoxs", "c.yaml", "S: xoxs-1234567890-abcdefghij\n", "xoxs-1234567890"},
 	}
 	for _, c := range cases {
