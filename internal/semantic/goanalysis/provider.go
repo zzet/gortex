@@ -880,9 +880,11 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// goes silent between the manager's "starting" line and the result.
 	loadStart := time.Now()
 	loadUsage := readProcessUsage()
-	patterns := []string{"./..."}
+	var patterns []string
 	var parseFile func(*token.FileSet, string, []byte) (*ast.File, error)
-	if useHandleRoots {
+	if !useHandleRoots {
+		patterns = wholeModulePatterns(ctx, loadDir)
+	} else {
 		patterns = roots.patterns
 		if checkoutScope.StripSiblingBodies {
 			parseFile = stripSiblingBodiesParser(roots.handleAbs)
@@ -949,7 +951,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			useHandleRoots = false
 			compiler.Scope = semantic.CompilerScopeFull
 			compiler.ScopeReason = semantic.CompilerScopeReasonScopedThenFull
-			program, err = p.loadCompilerProgram(ctx, loadDir, nil, "./...")
+			program, err = p.loadCompilerProgram(ctx, loadDir, nil, wholeModulePatterns(ctx, loadDir)...)
 			compiler.Loads++
 			if err == nil && !goTypesNeedDepsClosure() {
 				depIndexStart := time.Now()
@@ -1255,7 +1257,12 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// The reader is the layer below, not the handle, so no handle lock slice
 	// is taken for it; coverage stays the handle's own.
 	if checkoutPass && checkoutScope.Declarations != nil {
-		mapCheckoutContextDeclarations(pkgs, closure, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations)
+		var nested nestedBuildModules
+		if useHandleRoots {
+			// A whole-module load holds the replace targets as roots.
+			nested = findNestedBuildModules(loadDir, nil, nil)
+		}
+		mapCheckoutContextDeclarations(pkgs, closure, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations, nested)
 	}
 
 	refsStart := time.Now()
@@ -1664,7 +1671,7 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		pkgs []*packages.Package
 		fset = token.NewFileSet()
 	)
-	if patterns := partialLoadPatterns(fileLoadDir, absFiles, p.includeTest); len(patterns) > 0 {
+	if patterns := partialLoadPatterns(ctx, fileLoadDir, absFiles, p.includeTest); len(patterns) > 0 {
 		pkgs, fset, err = p.loadPackagesContext(ctx, fileLoadDir, patterns...)
 		if err != nil {
 			return nil, fmt.Errorf("load packages for %d files: %w", len(requestedFiles), err)
@@ -1732,12 +1739,16 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 // listing. A file= pattern would instead hand a file the default build
 // excludes to the driver's ad-hoc command-line-arguments package, which
 // type-checks it with its build tags ignored, merged with every other such
-// file. Test files are skipped when tests are not loaded. Without a module
-// manifest at loadDir, and for a file outside it, the file= pattern stays.
-func partialLoadPatterns(loadDir string, absFiles []string, includeTest bool) []string {
+// file. Test files are skipped when tests are not loaded. A file of a
+// nested module the build includes loads as the full pass loads it
+// (nestedBuildModules); the manifests are read only when a file sits under a
+// nested go.mod. Without a module manifest at loadDir, and for a file outside
+// it, the file= pattern stays.
+func partialLoadPatterns(ctx context.Context, loadDir string, absFiles []string, includeTest bool) []string {
 	moduleLoad := hasGoManifest(loadDir)
 	patterns := make([]string, 0, len(absFiles))
 	seenDirs := make(map[string]bool, len(absFiles))
+	var nested nestedBuildModules
 	for _, file := range absFiles {
 		if !moduleLoad || relativePath(file, loadDir) == "" {
 			patterns = append(patterns, "file="+file)
@@ -1746,12 +1757,37 @@ func partialLoadPatterns(loadDir string, absFiles []string, includeTest bool) []
 		if !includeTest && strings.HasSuffix(file, "_test.go") {
 			continue
 		}
-		if dir := filepath.Dir(file); !seenDirs[dir] {
-			seenDirs[dir] = true
-			patterns = append(patterns, dir)
+		dir := filepath.Dir(file)
+		if seenDirs[dir] {
+			continue
 		}
+		seenDirs[dir] = true
+		pattern := dir
+		if underNestedGoMod(loadDir, dir) {
+			if nested == nil {
+				nested = findNestedBuildModules(loadDir, committedOverlay(ctx), committedEnv(ctx))
+			}
+			// A go.work member's directory resolves as it is; a replace
+			// target's package needs its import path. A directory of a
+			// module outside the build resolves neither and loads nothing.
+			if module := nested.moduleOf(dir); module != "" && !strings.HasPrefix(nested[module], "./") {
+				pattern = nested.patternFor(module, dir)
+			}
+		}
+		patterns = append(patterns, pattern)
 	}
 	return patterns
+}
+
+// underNestedGoMod reports whether the absolute directory dir lies in a
+// directory below loadDir that holds a go.mod.
+func underNestedGoMod(loadDir, dir string) bool {
+	for d := filepath.Clean(dir); d != loadDir && relativePath(d, loadDir) != ""; d = filepath.Dir(d) {
+		if fileExists(filepath.Join(d, "go.mod")) {
+			return true
+		}
+	}
+	return false
 }
 
 // LookupTypeAtLine returns the resolved type name of the first
@@ -2132,7 +2168,7 @@ func (p *Provider) loadDepModuleIndex(ctx context.Context, dir string) (map[stri
 	if load == nil {
 		load = packages.Load
 	}
-	roots, err := load(cfg, "./...")
+	roots, err := load(cfg, wholeModulePatterns(ctx, dir)...)
 	if err != nil {
 		return nil, err
 	}
