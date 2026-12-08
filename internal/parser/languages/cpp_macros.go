@@ -211,6 +211,8 @@ type cppMacroScanner struct {
 	// prevIdent is the identifier right before the current token, or "" when
 	// something else came between them; prevIdent2 is the one before that.
 	prevIdent, prevIdent2 string
+	// lineAt is the offset up to which line breaks are counted in lines.
+	lineAt, lines int
 }
 
 func scanCppMacrosWith(src []byte, user *cppIgnoreMacroSet, unreal, exportAPI bool) cppMacroScan {
@@ -404,13 +406,24 @@ func (s *cppMacroScanner) delegate(tok string, start, end int) (int, bool) {
 		stop = p + 1
 	}
 	s.blank(start, stop)
-	startLine := bytes.Count(s.src[:start], []byte("\n")) + 1
+	startLine := s.lineOf(start)
 	s.delegates = append(s.delegates, cppDelegateDecl{
 		name:      name,
 		startLine: startLine,
-		endLine:   startLine + bytes.Count(s.src[start:closeAt], []byte("\n")),
+		endLine:   s.lineOf(closeAt),
 	})
 	return stop, true
+}
+
+// lineOf returns the 1-based line of offset i. The scanner only moves
+// forward, so each call counts line breaks from where the last one stopped
+// and the file is counted once in all.
+func (s *cppMacroScanner) lineOf(i int) int {
+	if i > s.lineAt {
+		s.lines += bytes.Count(s.src[s.lineAt:i], []byte("\n"))
+		s.lineAt = i
+	}
+	return s.lines + 1
 }
 
 // blank overwrites src[start:end] with spaces in the masked copy, keeping
