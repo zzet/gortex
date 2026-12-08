@@ -275,11 +275,21 @@ class Q_CORE_EXPORT QThing : public QBase, public QOther
 };
 struct DLLEXPORT Plain final {};
 class EXPORTED_FLAG value{1};
+class MYLIB_EXPORT NextLine
+{
+};
+struct MYLIB_API NextStruct
+{
+  int x;
+};
 `
 	types, _ := cppTypesByName(t, "widget.hpp", src)
 	assertCppType(t, types, "Widget", "class", 1, 4)
 	assertCppType(t, types, "QThing", "class", 5, 7)
 	assertCppType(t, types, "Plain", "struct", 8, 8)
+	assertCppType(t, types, "NextLine", "class", 10, 12)
+	assertCppType(t, types, "NextStruct", "struct", 13, 16)
+	assert.NotContains(t, types, "MYLIB_API")
 	assert.NotContains(t, types, "MYLIB_EXPORT")
 	assert.NotContains(t, types, "Q_CORE_EXPORT")
 	assert.NotContains(t, types, "value")
