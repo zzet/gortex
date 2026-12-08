@@ -140,21 +140,22 @@ func projectedReadBudgetAfterFreshness(ctx context.Context) context.Context {
 	defer allowance.deadlineMu.Unlock()
 	if allowance.deadline.IsZero() {
 		deadline := projectedReadDeadline(ctx, time.Now())
-		if allowance.restartAfterBind {
-			// The context's projection deadline is this allowance's own
+		caps := []time.Time{allowance.inherited}
+		if !allowance.restartAfterBind {
+			// A restartable allowance's context deadline is its own
 			// entry-time window; only what the request inherited caps it.
-			if !allowance.inherited.IsZero() && allowance.inherited.Before(deadline) {
-				deadline = allowance.inherited
-			}
-		} else {
-			for _, key := range []any{projectedSourceDeadlineKey{}, freshSymbolDeadlineKey{}} {
-				if prior, ok := ctx.Value(key).(time.Time); ok && prior.Before(deadline) {
-					deadline = prior
-				}
-			}
+			caps[0], _ = ctx.Value(projectedSourceDeadlineKey{}).(time.Time)
 		}
-		if caller, ok := ctx.Deadline(); ok && caller.Before(deadline) {
-			deadline = caller
+		if fresh, ok := ctx.Value(freshSymbolDeadlineKey{}).(time.Time); ok {
+			caps = append(caps, fresh)
+		}
+		if caller, ok := ctx.Deadline(); ok {
+			caps = append(caps, caller)
+		}
+		for _, limit := range caps {
+			if !limit.IsZero() && limit.Before(deadline) {
+				deadline = limit
+			}
 		}
 		allowance.deadline = deadline
 	}
