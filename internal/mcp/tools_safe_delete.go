@@ -379,6 +379,17 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 	}
 	defer finishWrites()
+	// The reads below decide the delete. A re-index of a caller file evicts
+	// its rows and re-adds them in two store transactions; a read between
+	// them counts no reference from that file. Take them with no re-index in
+	// that gap, and write nothing if one began or ended while they ran.
+	quiet, err := s.quietReindexSnapshot(ctx, relationWaitDeadline(ctx, takeRequestFreshness(&req)))
+	if err != nil {
+		return nil, err
+	}
+	if quiet == nil {
+		return reindexInFlightRefusal(), nil
+	}
 	currentNode := g.GetNode(id)
 	if currentNode == nil || currentNode.FilePath != node.FilePath {
 		return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "the selected declaration changed while acquiring the complete source frontier; request a new plan"})
@@ -403,6 +414,9 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			}
 		}
 	}
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
 	if len(propagationPlan) > 0 {
 		// Original provisional rows stay manual. Compare exact graph-derived
 		// occurrences and accepted source identities before the first write.
@@ -415,6 +429,10 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 		if !reflect.DeepEqual(originalGraphPlan, currentPlan) {
 			return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "caller occurrences or accepted bytes changed while acquiring the complete source frontier; request a new plan"})
+		}
+		// The plan read the caller files' occurrences too.
+		if !quiet.unchanged() {
+			return reindexInFlightRefusal(), nil
 		}
 		var callerWrites []committedSourceMutation
 		var propagationErr error

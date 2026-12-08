@@ -223,6 +223,9 @@ type deferredPassAttempt struct {
 type Indexer struct {
 	pendingColdManifests *coldManifestCensus
 	deferredAttempt      *deferredPassAttempt
+	// structuralReplace marks a file re-index between its eviction and its
+	// re-add (structural_replace_gate.go).
+	structuralReplace structuralReplaceGate
 
 	graph graph.Store
 	// primaryWatcherWriteIntent is captured from the original durable store at
@@ -5578,7 +5581,15 @@ func (idx *Indexer) indexFile(
 		}
 		return nil
 	}
+	// The eviction below and the AddBatch that re-adds the file are separate
+	// store transactions. The gate marks that gap for readers that must not
+	// act on a file with no rows (structural_replace_gate.go); every exit
+	// ends it.
+	endReplace := func() {}
+	defer func() { endReplace() }()
 	evictExisting := func(freshNodes []*graph.Node) {
+		endReplace()
+		endReplace = idx.structuralReplace.begin()
 		// The native symbol backend's Remove is a no-op. Explicitly delete
 		// stale ordinary documents; contract lifetime follows its owners.
 		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
@@ -5587,6 +5598,7 @@ func (idx *Indexer) indexFile(
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
+		inStructuralReplaceWindow("indexFile", []string{graphPath})
 	}
 	flushRenamedRequireCallers := func() {
 		if !resolve || deferredResolverCatchup || idx.resolver == nil || len(renamedRequireCallers) == 0 {
@@ -5676,6 +5688,7 @@ func (idx *Indexer) indexFile(
 			}
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			endReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5708,6 +5721,7 @@ func (idx *Indexer) indexFile(
 			}
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			endReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5904,6 +5918,7 @@ func (idx *Indexer) indexFile(
 		stampReparseLedger(result.Nodes)
 	}
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
+	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	idx.persistConstValues(result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {

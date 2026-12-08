@@ -1386,10 +1386,16 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	} else {
 		keep = keptCarriedEdges(carried, view, nodes)
 	}
+	// The eviction and the AddBatch below are separate store transactions;
+	// between them a reader sees these files with no rows. The gate marks
+	// that gap (structural_replace_gate.go).
+	endReplace := idx.structuralReplace.begin()
+	defer endReplace()
 	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
 		idx.bindingWriteErr = err
 		return
 	}
+	inStructuralReplaceWindow("structuralBatch", paths)
 	idx.applyLap("evict")
 	// The carried in-edges ride the same AddBatch as the fresh payload: the
 	// eviction above deletes every edge incident to a doomed node, including
@@ -1406,6 +1412,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		}
 	}
 	idx.addIncrementalNodes(nodes, append(edges, carried...), markerBatch)
+	endReplace()
 	idx.restateUnchangedContracts(stages)
 	idx.applyLap("add_batch")
 	idx.relinkImportNodesToModules(nodes)
