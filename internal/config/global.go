@@ -577,6 +577,13 @@ func (gc *GlobalConfig) SetConfigPath(path string) {
 
 // ConfigPath returns the file path used by Save().
 func (gc *GlobalConfig) ConfigPath() string {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	return gc.configPathLocked()
+}
+
+// configPathLocked is ConfigPath for callers holding globalConfigMu.
+func (gc *GlobalConfig) configPathLocked() string {
 	if gc.configPath == "" {
 		return DefaultGlobalConfigPath()
 	}
@@ -596,7 +603,7 @@ func (gc *GlobalConfig) Save() error {
 }
 
 func saveGlobalConfigLocked(gc *GlobalConfig) error {
-	path := gc.ConfigPath()
+	path := gc.configPathLocked()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("creating config directory %s: %w", dir, err)

@@ -48,7 +48,13 @@ func TestSetConfigPathDoesNotRaceSave(t *testing.T) {
 	gc := &GlobalConfig{}
 	gc.SetConfigPath(filepath.Join(dir, "a.yaml"))
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			_ = gc.ConfigPath()
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		for i := range 20 {
