@@ -200,13 +200,7 @@ func cppMethodDeclaration(eng *query.Engine, m *graph.Node, readLines func(strin
 	if owner.FilePath == m.FilePath && owner.StartLine <= m.StartLine && m.StartLine <= owner.EndLine {
 		return m.FilePath, m.StartLine, ""
 	}
-	ls := readLines(owner.FilePath)
-	var found []int
-	for line := owner.StartLine; line <= owner.EndLine && line <= len(ls); line++ {
-		if declaresMethod(ls[line-1], m.Name) {
-			found = append(found, line)
-		}
-	}
+	found := cppClassBodyDeclarations(readLines(owner.FilePath), owner.StartLine, owner.EndLine, m.Name)
 	switch len(found) {
 	case 1:
 		return owner.FilePath, found[0], ""
@@ -265,24 +259,51 @@ func cppOwningClass(eng *query.Engine, m *graph.Node) (*graph.Node, string) {
 	}
 }
 
-// declaresMethod reports whether a class-body line names method name followed
-// by an opening parenthesis, as a declaration does. Comment lines do not count.
-func declaresMethod(line, name string) bool {
-	trimmed := strings.TrimSpace(line)
-	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "/*") {
-		return false
-	}
-	for pos := 0; ; {
-		start := indexIdentifier(line, name, pos)
-		if start < 0 {
-			return false
+// cppClassBodyDeclarations returns the lines in a class's range where name
+// opens a parameter list directly in the class body (brace depth 1), as a
+// member declaration does. A call from an inline member body or a namesake in
+// a nested class sits deeper, and comments and literals are skipped, so neither
+// is taken for an overload.
+func cppClassBodyDeclarations(ls []string, start, end int, name string) []int {
+	depth := 0
+	inComment := false
+	var found []int
+	for line := start; line <= end && line <= len(ls); line++ {
+		text := ls[line-1]
+		hit := false
+		for i := 0; i < len(text); i++ {
+			rest := text[i:]
+			switch {
+			case inComment:
+				if strings.HasPrefix(rest, "*/") {
+					inComment = false
+					i++
+				}
+			case strings.HasPrefix(rest, "//"):
+				i = len(text)
+			case strings.HasPrefix(rest, "/*"):
+				inComment = true
+				i++
+			case text[i] == '"' || text[i] == '\'':
+				quote := text[i]
+				for i++; i < len(text) && text[i] != quote; i++ {
+					if text[i] == '\\' {
+						i++
+					}
+				}
+			case text[i] == '{':
+				depth++
+			case text[i] == '}':
+				depth--
+			case depth == 1 && !hit && strings.HasPrefix(rest, name) && identifierBoundary(text, i, i+len(name)):
+				hit = strings.HasPrefix(strings.TrimLeft(text[i+len(name):], " \t"), "(")
+			}
 		}
-		rest := strings.TrimLeft(line[start+len(name):], " \t")
-		if strings.HasPrefix(rest, "(") {
-			return true
+		if hit {
+			found = append(found, line)
 		}
-		pos = start + len(name)
 	}
+	return found
 }
 
 // hasIdentifier reports whether line contains any of words as a whole

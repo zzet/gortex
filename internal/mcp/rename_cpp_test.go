@@ -83,7 +83,7 @@ func renameEditSites(t *testing.T, resp map[string]any) []string {
 // "out-of-line definition does not match any declaration".
 func TestRenameSymbol_CppOutOfLineMethodRenamesDeclaration(t *testing.T) {
 	files := map[string]string{
-		"Hero.h":   "#pragma once\nclass Hero {\npublic:\n    // GetHealth( is mentioned in a comment too.\n    int GetHealth() const;\n};\n",
+		"Hero.h":   "#pragma once\nclass Hero {\npublic:\n    // GetHealth( is mentioned in a comment too.\n    int GetHealth() const;\n    int Twice() const { return GetHealth() * 2; }\n};\n",
 		"Hero.cpp": "#include \"Hero.h\"\nint Hero::GetHealth() const\n{\n    return 1;\n}\n",
 		"User.cpp": "#include \"Hero.h\"\nint Read(Hero& H)\n{\n    return H.GetHealth();\n}\n",
 	}
@@ -94,7 +94,8 @@ func TestRenameSymbol_CppOutOfLineMethodRenamesDeclaration(t *testing.T) {
 	})
 	resp := decodeRenameResp(t, res)
 	assert.Equal(t, "would_apply", resp["status"])
-	assert.Equal(t, []string{"Hero.cpp:2", "Hero.h:5", "User.cpp:4"}, renameEditSites(t, resp))
+	// Hero.h:6 is the inline caller, a usage rather than a second declaration.
+	assert.Equal(t, []string{"Hero.cpp:2", "Hero.h:5", "Hero.h:6", "User.cpp:4"}, renameEditSites(t, resp))
 
 	res = callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
 		"id": "Hero.cpp::Hero.GetHealth", "new_name": "GetHitPoints",
@@ -104,6 +105,7 @@ func TestRenameSymbol_CppOutOfLineMethodRenamesDeclaration(t *testing.T) {
 	got := cppRenameFiles(t, dir, files)
 	assert.Contains(t, got["Hero.h"], "    int GetHitPoints() const;\n")
 	assert.Contains(t, got["Hero.h"], "// GetHealth( is mentioned", "a comment is not the declaration")
+	assert.Contains(t, got["Hero.h"], "{ return GetHitPoints() * 2; }")
 	assert.Contains(t, got["Hero.cpp"], "int Hero::GetHitPoints() const\n")
 	assert.Contains(t, got["User.cpp"], "return H.GetHitPoints();")
 }
