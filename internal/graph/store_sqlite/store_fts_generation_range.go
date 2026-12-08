@@ -173,7 +173,7 @@ func (s *Store) searchSymbolFTSSpan(
 		observe(span.generation)
 	}
 	if sqlLimit {
-		rows, _, err := symbolFTSRankedHead(ctx, s.db, symbolFTSSpanQuery(len(repoAllow), true), args, limit)
+		rows, _, err := symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: s.db, query: symbolFTSSpanQuery(len(repoAllow), false), args: args}, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -233,7 +233,7 @@ func (s *Store) querySymbolFTSSpanRows(
 	if observe := symbolFTSSpanQueryObserver; observe != nil {
 		observe(span.generation)
 	}
-	return symbolFTSRankedHead(ctx, s.db, symbolFTSSpanQuery(len(repoAllow), true), args, max)
+	return symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: s.db, query: symbolFTSSpanQuery(len(repoAllow), false), args: args}, max)
 }
 
 // symbolFTSSpanQueryObserver, when set by a test, is told every bounded FTS

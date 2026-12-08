@@ -19,6 +19,8 @@ import (
 // The rank-sorted FTS5 queries keep their own LIMIT: FTS5 then keeps only the
 // best rows while it scores the match, which an ORDER BY with a second key
 // cannot do. Ties are put in order after the read (symbolFTSRankedHead).
+// Plans SQLite sorts itself order by bm25, node id and rowid directly
+// (symbolFTSSortedHead).
 
 // symbolFTSRow is one ranked row of a symbol-FTS read. score is bm25 as
 // SQLite returns it: lower is better.
@@ -39,44 +41,120 @@ func compareSymbolFTSRows(a, b symbolFTSRow) int {
 }
 
 // symbolFTSTieSlack is how many rows past the page a rank-sorted read asks
-// for, so a run of equal scores at the page's end is usually read whole by
-// the first query. FTS5 keeps the best LIMIT rows while it scores the match,
-// so a few more rows cost the same as the page alone.
-const symbolFTSTieSlack = 32
+// for, so a run of equal scores at the page's end is read whole by the first
+// query. FTS5 keeps the best LIMIT rows while it scores the match, so the
+// extra rows cost next to nothing; on a store indexed from this repository no
+// sampled query at limit 20, 50 or 1024 had a boundary run longer than 71 rows.
+const symbolFTSTieSlack = 128
 
 type symbolFTSQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-// symbolFTSRankedHead returns the first n rows of a rank-sorted symbol-FTS
-// query in symbol search order, empty node ids included (they count toward
-// the page, as they count toward the query's own LIMIT). query selects node
-// id, bm25 and rowid and ends with a LIMIT bind; args are the binds before
-// it. The read widens until the run of equal scores at the page's end is
-// complete, so the rows kept never depend on rowid order. complete reports
-// that the query matched no more than n rows.
-func symbolFTSRankedHead(ctx context.Context, q symbolFTSQueryer, query string, args []any, n int) ([]symbolFTSRow, bool, error) {
+// symbolFTSRankSource is one rank-sorted symbol-FTS query: rows of node id,
+// bm25 and rowid in FTS5 rank order, equal scores in rowid order.
+type symbolFTSRankSource interface {
+	// head reads the query's first limit rows.
+	head(ctx context.Context, limit int) ([]symbolFTSRow, error)
+	// scan reads the query without a LIMIT until yield returns false.
+	scan(ctx context.Context, yield func(symbolFTSRow) bool) error
+}
+
+// sqlSymbolFTSRanks is a rank-sorted query without its LIMIT and its binds.
+type sqlSymbolFTSRanks struct {
+	q     symbolFTSQueryer
+	query string
+	args  []any
+}
+
+func (r sqlSymbolFTSRanks) head(ctx context.Context, limit int) ([]symbolFTSRow, error) {
+	return readSymbolFTSRows(ctx, r.q, r.query+` LIMIT ?`, append(slices.Clip(r.args), limit))
+}
+
+func (r sqlSymbolFTSRanks) scan(ctx context.Context, yield func(symbolFTSRow) bool) error {
+	rows, err := r.q.QueryContext(ctx, r.query, r.args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row symbolFTSRow
+		if err := rows.Scan(&row.id, &row.score, &row.rowid); err != nil {
+			return err
+		}
+		if !yield(row) {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// symbolFTSRankedHead returns the first n rows of a rank-sorted query in
+// symbol search order, empty node ids included (they count toward the page,
+// as they count toward a LIMIT). The first read asks for symbolFTSTieSlack
+// rows past the page. Only when the run of equal scores at the page's end
+// reaches the last row read does it read once more, without a LIMIT, and stop
+// where that run ends: scoring the match is the cost of either read, so the
+// work is at most two queries. complete reports that the query matched no
+// more than n rows.
+func symbolFTSRankedHead(ctx context.Context, src symbolFTSRankSource, n int) ([]symbolFTSRow, bool, error) {
 	if n <= 0 {
 		return nil, false, ctx.Err()
 	}
 	fetch := n + symbolFTSTieSlack
-	for {
-		rows, err := readSymbolFTSRows(ctx, q, query, append(slices.Clip(args), fetch))
+	rows, err := src.head(ctx, fetch)
+	if err != nil {
+		return nil, false, err
+	}
+	exhausted := len(rows) < fetch
+	if !exhausted && rows[len(rows)-1].score == rows[n-1].score {
+		// The boundary comes from this read's own row n, so a write between
+		// the two reads cannot leave a run half read.
+		rows, exhausted = nil, true
+		err = src.scan(ctx, func(row symbolFTSRow) bool {
+			if len(rows) >= n && row.score != rows[n-1].score {
+				exhausted = false
+				return false
+			}
+			rows = append(rows, row)
+			return true
+		})
 		if err != nil {
 			return nil, false, err
 		}
-		exhausted := len(rows) < fetch
-		if !exhausted && len(rows) > n && rows[len(rows)-1].score == rows[n-1].score {
-			fetch *= 4
-			continue
-		}
-		slices.SortFunc(rows, compareSymbolFTSRows)
-		complete := exhausted && len(rows) <= n
-		if len(rows) > n {
-			rows = rows[:n]
-		}
-		return rows, complete, nil
 	}
+	slices.SortFunc(rows, compareSymbolFTSRows)
+	complete := exhausted && len(rows) <= n
+	return symbolFTSPage(rows, n), complete, nil
+}
+
+// symbolFTSSortedHead reads a query SQLite already sorts in symbol search
+// order (bm25, node id, rowid) and that ends with a LIMIT bind: n+1 rows, the
+// last only to learn whether the query matched more than n.
+func symbolFTSSortedHead(ctx context.Context, q symbolFTSQueryer, query string, args []any, n int) ([]symbolFTSRow, bool, error) {
+	if n <= 0 {
+		return nil, false, ctx.Err()
+	}
+	rows, err := readSymbolFTSRows(ctx, q, query, append(slices.Clip(args), n+1))
+	if err != nil {
+		return nil, false, err
+	}
+	return symbolFTSPage(rows, n), len(rows) <= n, nil
+}
+
+// symbolFTSPage cuts rows to n. A page memoized from a much larger read gets
+// its own array, so the memo does not keep the whole read alive.
+func symbolFTSPage(rows []symbolFTSRow, n int) []symbolFTSRow {
+	if len(rows) > n {
+		rows = rows[:n]
+	}
+	if cap(rows) > 2*len(rows) {
+		rows = slices.Clone(rows)
+	}
+	return rows
 }
 
 func readSymbolFTSRows(ctx context.Context, q symbolFTSQueryer, query string, args []any) ([]symbolFTSRow, error) {

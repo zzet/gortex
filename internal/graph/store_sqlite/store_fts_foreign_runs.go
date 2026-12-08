@@ -244,14 +244,14 @@ func (s *Store) searchSymbolFTSRangePlan(ctx context.Context, match string, gene
 	// Each range's first limit rows, in search order, hold every row of the
 	// merged first limit.
 	var ranked []symbolFTSRow
-	query := symbolFTSBoundedQuery(`symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid`, len(repoAllow), true)
+	query := symbolFTSBoundedQuery(`symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid`, len(repoAllow), false)
 	for _, r := range ranges {
 		args := make([]any, 0, 5+len(repoAllow))
 		args = append(args, match, r.lo, r.hi, generation)
 		for _, repo := range repoAllow {
 			args = append(args, repo)
 		}
-		rows, _, err := symbolFTSRankedHead(ctx, tx, query, args, limit)
+		rows, _, err := symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: tx, query: query, args: args}, limit)
 		if err != nil {
 			return nil, true, err
 		}

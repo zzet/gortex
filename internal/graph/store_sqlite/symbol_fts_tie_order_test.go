@@ -223,3 +223,86 @@ func TestSymbolFTSPathTieOrderIgnoresInsertionHistory(t *testing.T) {
 		}
 	}
 }
+
+// stubSymbolFTSRanks serves rows in FTS5 rank order (score, then rowid) and
+// counts the reads symbolFTSRankedHead makes.
+type stubSymbolFTSRanks struct {
+	rows                  []symbolFTSRow
+	heads, scans, scanned int
+}
+
+func (s *stubSymbolFTSRanks) head(_ context.Context, limit int) ([]symbolFTSRow, error) {
+	s.heads++
+	return slices.Clone(s.rows[:min(limit, len(s.rows))]), nil
+}
+
+func (s *stubSymbolFTSRanks) scan(_ context.Context, yield func(symbolFTSRow) bool) error {
+	s.scans++
+	for _, row := range s.rows {
+		s.scanned++
+		if !yield(row) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// rankRuns builds runs of equal scores, best first. Node ids fall as rowids
+// rise, so symbol search order reverses each run's rowid order.
+func rankRuns(runs ...int) []symbolFTSRow {
+	var rows []symbolFTSRow
+	for score, n := range runs {
+		for range n {
+			rowid := int64(len(rows) + 1)
+			rows = append(rows, symbolFTSRow{id: fmt.Sprintf("n%05d", 99999-rowid), score: float64(score - 100), rowid: rowid})
+		}
+	}
+	return rows
+}
+
+func TestSymbolFTSRankedHeadReadsTiesWhole(t *testing.T) {
+	slack := symbolFTSTieSlack
+	cases := []struct {
+		name         string
+		runs         []int
+		n            int
+		scans        int
+		scanned      int // rows the scan read, when it ran
+		wantComplete bool
+	}{
+		{name: "boundary run inside the slack", runs: []int{5, 10, 200}, n: 10},
+		{name: "boundary run reaches the last row read", runs: []int{5, slack + 10, 50}, n: 10, scans: 1, scanned: 5 + slack + 10 + 1},
+		{name: "boundary run far longer than the first read", runs: []int{5, 8 * slack, 50}, n: 10, scans: 1, scanned: 5 + 8*slack + 1},
+		{name: "boundary run to the end of the match", runs: []int{5, 3 * slack}, n: 10, scans: 1, scanned: 5 + 3*slack},
+		{name: "exhausted read of exactly n rows", runs: []int{4, 6}, n: 10, wantComplete: true},
+		{name: "one row more than n", runs: []int{4, 7}, n: 10},
+		{name: "page cut between runs", runs: []int{10, slack + 50}, n: 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &stubSymbolFTSRanks{rows: rankRuns(tc.runs...)}
+			got, complete, err := symbolFTSRankedHead(context.Background(), src, tc.n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := slices.Clone(src.rows)
+			slices.SortFunc(want, compareSymbolFTSRows)
+			want = want[:min(tc.n, len(want))]
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("page differs\n got %v\nwant %v", got, want)
+			}
+			if complete != tc.wantComplete {
+				t.Fatalf("complete = %v, want %v", complete, tc.wantComplete)
+			}
+			if src.heads != 1 || src.scans != tc.scans {
+				t.Fatalf("reads: %d heads, %d scans; want 1 head, %d scans", src.heads, src.scans, tc.scans)
+			}
+			if tc.scans > 0 && src.scanned != tc.scanned {
+				t.Fatalf("the scan read %d rows, want %d: it must stop right after the boundary run", src.scanned, tc.scanned)
+			}
+		})
+	}
+	if rows, complete, err := symbolFTSRankedHead(context.Background(), &stubSymbolFTSRanks{rows: rankRuns(3)}, 0); rows != nil || complete || err != nil {
+		t.Fatalf("n=0: rows=%v complete=%v err=%v", rows, complete, err)
+	}
+}

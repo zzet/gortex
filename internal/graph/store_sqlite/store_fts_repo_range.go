@@ -67,7 +67,10 @@ WHERE view_gen = ? AND repo_prefix = ? ORDER BY fts_rowid `+order+` LIMIT 1`, s.
 	if err = tx.QueryRowContext(ctx, `SELECT fts_rowid FROM symbol_fts_rowid ORDER BY fts_rowid DESC LIMIT 1`).Scan(&span.tableMax); err != nil {
 		return nil, true, err
 	}
-	query := symbolFTSSpanQuery(1, true)
+	// The span query is FTS5's rank sort; the two plans SQLite sorts itself
+	// already return symbol search order and need no tie read.
+	query := symbolFTSSpanQuery(1, false)
+	sorted := false
 	args := []any{match, span.lo, span.hi, span.generation, repo}
 	if !span.dense() {
 		// Only the base single-repository door uses this plan. A complete
@@ -88,7 +91,7 @@ WHERE view_gen = ? AND repo_prefix = ? ORDER BY fts_rowid `+order+` LIMIT 1`, s.
 			if len(ids) == 0 {
 				return nil, true, ctx.Err()
 			}
-			query = symbolRepoMembershipQuery(len(ids))
+			query, sorted = symbolRepoMembershipQuery(len(ids)), true
 			args = []any{s.viewGen, match}
 			for _, id := range ids {
 				args = append(args, id)
@@ -96,7 +99,7 @@ WHERE view_gen = ? AND repo_prefix = ? ORDER BY fts_rowid `+order+` LIMIT 1`, s.
 			args = append(args, repo)
 		}
 	} else if s.viewGen == baseViewGeneration {
-		query = symbolRepoDenseSpanQuery
+		query, sorted = symbolRepoDenseSpanQuery, true
 	}
 	if afterProbe != nil {
 		if err = afterProbe(tx); err != nil {
@@ -114,7 +117,13 @@ WHERE view_gen = ? AND repo_prefix = ? ORDER BY fts_rowid `+order+` LIMIT 1`, s.
 	}
 	// Generation/repository ownership still decides membership in both plans,
 	// and BM25 continues to use the complete shared table.
-	ranked, complete, err := symbolFTSRankedHead(ctx, tx, query, args, limit)
+	var ranked []symbolFTSRow
+	var complete bool
+	if sorted {
+		ranked, complete, err = symbolFTSSortedHead(ctx, tx, query, args, limit)
+	} else {
+		ranked, complete, err = symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: tx, query: query, args: args}, limit)
+	}
 	if err != nil {
 		return nil, true, err
 	}

@@ -867,8 +867,8 @@ WHERE symbol_fts MATCH ?`
 	// FTS5's rank ordering can stop after the requested in-scope hits without
 	// an external sort of every match. Pin the mapping per query so a stored
 	// custom rank configuration cannot change the existing BM25 scores.
-	q += ` AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank LIMIT ?`
-	rows, _, err := symbolFTSRankedHead(ctx, s.db, q, args, limit)
+	q += ` AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank`
+	rows, _, err := symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: s.db, query: q, args: args}, limit)
 	if err != nil {
 		return nil, err
 	}
