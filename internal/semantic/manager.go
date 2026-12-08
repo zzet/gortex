@@ -469,8 +469,15 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 	// whose randomised order let whichever language the map happened to yield
 	// first win the wall-clock — a Go-primary repo with a minor TS tree could
 	// see its gopls pass never run because tsserver enriched first.
+	// A provider that serves several languages wins each of them, but one pass
+	// over a repository covers them all: a SCIP indexer listed for [c, cpp]
+	// compiles the whole repository each time it runs.
+	ranProviders := make(map[Provider]struct{}, len(langProviders))
 	for _, lang := range orderLangsByComposition(langProviders, langCounts) {
 		provider := langProviders[lang]
+		if _, ran := ranProviders[provider]; ran {
+			continue
+		}
 		if !provider.Available() {
 			m.logger.Debug("semantic provider unavailable, skipping",
 				zap.String("provider", provider.Name()),
@@ -493,6 +500,7 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 			continue
 		}
 
+		ranProviders[provider] = struct{}{}
 		results = m.runEnrichForProvider(g, roots, lang, provider, nodeCounts, opts, checkoutErrors, results, partial)
 	}
 
