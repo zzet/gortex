@@ -139,7 +139,7 @@ type cppDeferredCall struct {
 }
 
 func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	tree, err := e.parseWithExportMacros(src)
+	tree, delegates, err := e.parseWithExportMacros(src)
 	if err != nil {
 		return nil, err
 	}
@@ -225,6 +225,8 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		})
 	})
 
+	emitCppDelegates(delegates, filePath, fileID, result, seen)
+
 	// Resolve call edges against funcRanges.
 	funcRanges := buildFuncRanges(result)
 
@@ -305,11 +307,6 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, filePath, fileID string, 
 	className := m.Captures["class.name"].Text
 	def := m.Captures["class.def"]
 	classID := filePath + "::" + className
-	if seen[classID] {
-		return
-	}
-	seen[classID] = true
-	seen[cppTypeMarker(filePath, className)] = true
 	meta := map[string]any{"type_flavor": "class"}
 	if ns := enclosingCppNamespace(def.Node, src); ns != "" {
 		meta["scope_ns"] = ns
@@ -317,15 +314,77 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, filePath, fileID string, 
 	if parent := extractCppParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
+	if !emitCppTypeNode(def.Node, classID, className, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
+		return
+	}
+	e.walkClassBody(def.Node, src, filePath, fileID, className, classID, seen, result)
+}
+
+// emitCppTypeNode emits the type node for a class or struct specifier and
+// reports whether the caller should go on to walk its body. A header often
+// forward-declares a class before defining it (class AActor; ... class AActor
+// : public UObject { ... }), and both specifiers share one id. The first one
+// seen used to keep the id, so the definition, its span and its members were
+// dropped. A bodiless declaration now holds the id only until a definition in
+// the same file takes it over.
+func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, startLine, endLine int, meta map[string]any, result *parser.ExtractionResult, seen map[string]bool) bool {
+	hasBody := spec.ChildByFieldName("body") != nil
+	forward := id + "\x00forward"
+	if seen[id] {
+		if !hasBody || !seen[forward] {
+			return false
+		}
+		delete(seen, forward)
+		for _, n := range result.Nodes {
+			if n.ID == id {
+				n.StartLine, n.EndLine, n.Meta = startLine, endLine, meta
+				break
+			}
+		}
+		for _, edge := range result.Edges {
+			if edge.To == id && edge.From == fileID && edge.Kind == graph.EdgeDefines {
+				edge.Line = startLine
+				break
+			}
+		}
+		return true
+	}
+	seen[id] = true
+	seen[cppTypeMarker(filePath, name)] = true
+	if !hasBody {
+		seen[forward] = true
+	}
 	result.Nodes = append(result.Nodes, &graph.Node{
-		ID: classID, Kind: graph.KindType, Name: className,
-		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
+		ID: id, Kind: graph.KindType, Name: name,
+		FilePath: filePath, StartLine: startLine, EndLine: endLine,
 		Language: "cpp", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
-		From: fileID, To: classID, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
+		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine,
 	})
-	e.walkClassBody(def.Node, src, filePath, fileID, className, classID, seen, result)
+	return true
+}
+
+// emitCppDelegates emits a type node for each Unreal delegate or event type
+// declared through a DECLARE_*DELEGATE* / DECLARE_*EVENT* macro. The macro
+// call is blanked before the parse, so the tree has nothing for them.
+func emitCppDelegates(delegates []cppDelegateDecl, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool) {
+	for _, d := range delegates {
+		id := filePath + "::" + d.name
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		seen[cppTypeMarker(filePath, d.name)] = true
+		result.Nodes = append(result.Nodes, &graph.Node{
+			ID: id, Kind: graph.KindType, Name: d.name,
+			FilePath: filePath, StartLine: d.startLine, EndLine: d.endLine,
+			Language: "cpp", Meta: map[string]any{"type_flavor": "delegate"},
+		})
+		result.Edges = append(result.Edges, &graph.Edge{
+			From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: d.startLine,
+		})
+	}
 }
 
 func (e *CppExtractor) walkClassBody(classNode *sitter.Node, src []byte, filePath, fileID, className, classID string, seen map[string]bool, result *parser.ExtractionResult) {
@@ -435,19 +494,10 @@ func (e *CppExtractor) emitStruct(m parser.QueryResult, filePath, fileID string,
 	name := m.Captures["struct.name"].Text
 	def := m.Captures["struct.def"]
 	id := filePath + "::" + name
-	if seen[id] {
+	meta := map[string]any{"type_flavor": "struct"}
+	if !emitCppTypeNode(def.Node, id, name, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
 		return
 	}
-	seen[id] = true
-	seen[cppTypeMarker(filePath, name)] = true
-	result.Nodes = append(result.Nodes, &graph.Node{
-		ID: id, Kind: graph.KindType, Name: name,
-		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "cpp", Meta: map[string]any{"type_flavor": "struct"},
-	})
-	result.Edges = append(result.Edges, &graph.Edge{
-		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
-	})
 	e.emitCppStructFieldTypeUse(def.Node, id, filePath, src, result)
 }
 

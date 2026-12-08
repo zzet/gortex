@@ -241,12 +241,15 @@ func hasObjCMarkers(b []byte) bool {
 
 // hasCppMarkers reports whether the content carries a syntax construct
 // that is valid C++ but not C — enough to type an ambiguous `.h`
-// header as C++ rather than C.
+// header as C++ rather than C. Unreal Engine reflection markers count too:
+// a header holding only a USTRUCT or a UENUM class often has none of the
+// other markers, and the C extractor cannot read it.
 func hasCppMarkers(b []byte) bool {
 	for _, m := range []string{
 		"::", "namespace ", "template<", "template <",
 		"public:", "private:", "protected:", "virtual ",
-		"nullptr", "constexpr",
+		"nullptr", "constexpr", "enum class ",
+		".generated.h\"", "GENERATED_BODY(", "GENERATED_USTRUCT_BODY(",
 	} {
 		if bytes.Contains(b, []byte(m)) {
 			return true
