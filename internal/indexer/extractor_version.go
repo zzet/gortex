@@ -46,7 +46,7 @@ var extractorVersions = map[string]int{
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"python":     2,                                      // decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler
-	"go":         5,                                      // GraphQL contract operations are limited to string literals
+	"go":         6,                                      // re-derive go-types output: implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets (was: GraphQL contract operations are limited to string literals)
 	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges
@@ -77,6 +77,21 @@ var extractorVersions = map[string]int{
 	// so stores re-extract their .env files once (.env.* files were not
 	// admitted before and index fresh).
 	"dotenv": 4,
+}
+
+// extractorRestateVersions marks the bumps whose restage must re-derive every
+// file of the language from source without reusing the file's prior
+// resolutions. An ordinary bump keeps the stored rows of a file whose
+// extraction did not change, which is right when only extraction changed.
+// When a bump is about output the extraction cannot show — what a semantic
+// provider such as go-types confirms or adds on top of the parsed rows —
+// those stored rows are the stale part: an index whose stored version for the
+// language is below the entry restates each of its files, dropping that
+// output, and queues them for semantic enrichment, which writes the current
+// output. Record the language's new version here in the same change that
+// raises it in extractorVersions.
+var extractorRestateVersions = map[string]int{
+	"go": 6,
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
@@ -316,6 +331,27 @@ func staleLangsBetween(stored, current map[string]int) []string {
 	return stale
 }
 
+// restateLangsBetween returns the stale languages whose stored version is
+// below their extractorRestateVersions entry. A language the stored snapshot
+// never recorded carries the implicit baseline version 1.
+func restateLangsBetween(stored map[string]int, stale []string) []string {
+	var restate []string
+	for _, lang := range stale {
+		from, ok := extractorRestateVersions[lang]
+		if !ok {
+			continue
+		}
+		storedV, recorded := stored[lang]
+		if !recorded {
+			storedV = 1
+		}
+		if storedV < from {
+			restate = append(restate, lang)
+		}
+	}
+	return restate
+}
+
 // extractorVersionStaleLangSet reads the repo's persisted extractor
 // versions and returns the languages the running binary has bumped
 // since. nil when the backend has no durable index state (the
@@ -323,9 +359,16 @@ func staleLangsBetween(stored, current map[string]int) []string {
 // non-Merkle upgrade path is then inert, exactly the pre-feature
 // behaviour.
 func (idx *Indexer) extractorVersionStaleLangSet() map[string]struct{} {
+	stale, _ := idx.extractorVersionStaleLangSets()
+	return stale
+}
+
+// extractorVersionStaleLangSets is extractorVersionStaleLangSet plus the stale
+// languages whose files a restage must re-derive in full (restateLangsBetween).
+func (idx *Indexer) extractorVersionStaleLangSets() (stale, restate map[string]struct{}) {
 	r, ok := graph.Store(idx.graph).(graph.RepoIndexStateReader)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	st, found, err := r.GetRepoIndexState(idx.repoPrefix)
 	if err != nil {
@@ -333,20 +376,29 @@ func (idx *Indexer) extractorVersionStaleLangSet() map[string]struct{} {
 		// would otherwise report the tree clean while stale extractions
 		// persist until an unrelated edit.
 		idx.logger.Warn("extractor version state read failed; skipping restage check", zap.Error(err))
-		return nil
+		return nil, nil
 	}
 	if !found {
-		return nil
+		return nil, nil
 	}
 	langs := ExtractorVersionStaleLangs(st.ExtractorVersions)
 	if len(langs) == 0 {
-		return nil
+		return nil, nil
 	}
-	set := make(map[string]struct{}, len(langs))
+	stale = make(map[string]struct{}, len(langs))
 	for _, lang := range langs {
-		set[lang] = struct{}{}
+		stale[lang] = struct{}{}
 	}
-	return set
+	// ExtractorVersionStaleLangs found langs, so the stored map parses.
+	var stored map[string]int
+	_ = json.Unmarshal([]byte(st.ExtractorVersions), &stored)
+	for _, lang := range restateLangsBetween(stored, langs) {
+		if restate == nil {
+			restate = make(map[string]struct{})
+		}
+		restate[lang] = struct{}{}
+	}
+	return stale, restate
 }
 
 // extractorLangStale reports whether rel may belong to a language in set.

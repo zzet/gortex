@@ -7838,9 +7838,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// The mtime path uses this set to restage files, while Merkle detects
 	// upgrades through leaf salts. Both modes must stamp the policy after
 	// a successful whole-repository pass for per-file freshness reporting.
-	var extractorStaleLangs map[string]struct{}
+	var extractorStaleLangs, extractorRestateLangs map[string]struct{}
 	if fullRoot {
-		extractorStaleLangs = idx.extractorVersionStaleLangSet()
+		extractorStaleLangs, extractorRestateLangs = idx.extractorVersionStaleLangSets()
 	}
 
 	// Added discovery roots find implementations without acquiring deletion
@@ -8146,6 +8146,24 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			return nil, err
 		}
 		markerBatch.resolutionFenced = inputs != nil && (bindingWrites || idx.resolutionInputsChanged)
+	}
+	// A bump recorded in extractorRestateVersions re-derives every file of
+	// its language from source, prior resolutions dropped, as the importers
+	// of a deleted file are: an unchanged extraction would otherwise keep the
+	// stored rows, and with them the old semantic output the bump retires.
+	if len(extractorRestateLangs) > 0 {
+		prior := idx.forcedReparse
+		forced := make(map[string]struct{}, len(prior)+len(sourceStaleFiles))
+		for path := range prior {
+			forced[path] = struct{}{}
+		}
+		for _, path := range sourceStaleFiles {
+			if extractorLangStale(extractorRestateLangs, path) {
+				forced[filepath.Clean(path)] = struct{}{}
+			}
+		}
+		idx.forcedReparse = forced
+		defer func() { idx.forcedReparse = prior }()
 	}
 	invalidation, reparsedFiles, failedFiles, versionChangedFiles := idx.reindexIncrementalFilesBatched(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
