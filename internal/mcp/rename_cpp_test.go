@@ -181,6 +181,27 @@ func TestRenameSymbol_CppRefusesIncompleteRename(t *testing.T) {
 			reason: "is virtual",
 		},
 		{
+			// clang-format wraps a long parameter list, which puts
+			// `override` on a later line than the name.
+			name: "wrapped override whose base method is not in the graph",
+			files: map[string]string{
+				"Hero.h":   "#pragma once\n#include \"GameFramework/Pawn.h\"\nclass AHero : public APawn {\npublic:\n    void SetupPlayerInputComponent(\n        class UInputComponent* PlayerInputComponent) override;\n};\n",
+				"Hero.cpp": "#include \"Hero.h\"\nvoid AHero::SetupPlayerInputComponent(class UInputComponent* PlayerInputComponent)\n{\n}\n",
+			},
+			target: "Hero.cpp::AHero.SetupPlayerInputComponent",
+			reason: "declared override",
+		},
+		{
+			name: "virtual on the line before the name, class with subclasses",
+			files: func() map[string]string {
+				f := cppFamilyFiles()
+				f["Base.h"] = "#pragma once\nclass Base {\npublic:\n    virtual ~Base() = default;\n    virtual\n    void Tick(float Dt);\n};\n"
+				return f
+			}(),
+			target: "Base.cpp::Base.Tick",
+			reason: "is virtual",
+		},
+		{
 			name: "overloaded declaration",
 			files: map[string]string{
 				"Hero.h":   "#pragma once\nclass Hero {\npublic:\n    void Set(int V);\n    void Set(float V);\n};\n",
@@ -220,4 +241,31 @@ func TestRenameSymbol_CppRefusesIncompleteRename(t *testing.T) {
 			assert.Equal(t, tc.files, cppRenameFiles(t, dir, tc.files), "a refused rename writes nothing")
 		})
 	}
+}
+
+// The declaration text runs from the end of the previous member to the `;` or
+// `{` that ends this one, outside parentheses and without comments.
+func TestCppClassBodyDeclarationsReadsWholeDeclaration(t *testing.T) {
+	src := []string{
+		"class A : public B {",
+		"public:",
+		"    void Other(); // virtual Tick( in a comment",
+		"    UFUNCTION()",
+		"    virtual",
+		"    void Tick(",
+		"        std::vector<int> V = {}) override;",
+		"    void Done() final;",
+		"};",
+	}
+	got := cppClassBodyDeclarations(src, 1, len(src), "Tick")
+	require.Len(t, got, 1)
+	assert.Equal(t, 6, got[0].line)
+	assert.True(t, got[0].virtual())
+	assert.True(t, got[0].overrides(), "suffix %q", got[0].suffix)
+	assert.NotContains(t, got[0].prefix, "Other", "the previous member is not part of the declaration")
+	assert.NotContains(t, got[0].suffix, "Done", "the next member is not part of the declaration")
+
+	got = cppClassBodyDeclarations(src, 1, len(src), "Other")
+	require.Len(t, got, 1)
+	assert.False(t, got[0].virtual(), "a comment after the declaration does not make it virtual")
 }

@@ -77,14 +77,6 @@ func (s *Server) planCppMethodRename(ctx context.Context, eng *query.Engine, nod
 		lines[graphPath] = ls
 		return ls
 	}
-	lineAt := func(graphPath string, line int) string {
-		ls := readLines(graphPath)
-		if line < 1 || line > len(ls) {
-			return ""
-		}
-		return strings.TrimSuffix(ls[line-1], "\r")
-	}
-
 	for _, m := range family {
 		if m.FilePath == "" || m.StartLine <= 0 || resolvePath(m.FilePath) == "" {
 			return nil, fmt.Sprintf("override family member %s has no source location in the indexed repositories", m.ID)
@@ -93,25 +85,24 @@ func (s *Server) planCppMethodRename(ctx context.Context, eng *query.Engine, nod
 			plan.members = append(plan.members, m)
 			plan.sites = append(plan.sites, cppRenameSite{file: m.FilePath, line: m.StartLine, reason: "override family definition"})
 		}
-		declFile, declLine, refusal := cppMethodDeclaration(eng, m, readLines)
+		decl, refusal := cppMethodDeclaration(eng, m, readLines)
 		if refusal != "" {
 			return nil, refusal
 		}
-		if declLine != m.StartLine || declFile != m.FilePath {
-			plan.sites = append(plan.sites, cppRenameSite{file: declFile, line: declLine, reason: "declaration"})
+		if decl.line != m.StartLine || decl.file != m.FilePath {
+			plan.sites = append(plan.sites, cppRenameSite{file: decl.file, line: decl.line, reason: "declaration"})
 		}
 		// A declaration that overrides something whose method is not in the
 		// family means the base lives outside the graph (an engine or
 		// library class): renaming only the repository side breaks the
 		// override.
-		declText := lineAt(declFile, declLine)
-		if hasIdentifier(declText, "override", "final") && len(eng.FindOverridden(m.ID)) == 0 {
-			return nil, fmt.Sprintf("%s is declared override at %s:%d but the method it overrides is not in the graph, so the rename cannot cover the whole override family", m.ID, declFile, declLine)
+		if decl.overrides() && len(eng.FindOverridden(m.ID)) == 0 {
+			return nil, fmt.Sprintf("%s is declared override at %s:%d but the method it overrides is not in the graph, so the rename cannot cover the whole override family", m.ID, decl.file, decl.line)
 		}
 		// Without a language server the graph has no overrides edges for
 		// C++, so a virtual method can look like a family of one. If its
 		// class has subclasses, their overrides would be left behind.
-		if len(family) == 1 && hasIdentifier(declText, "virtual") {
+		if len(family) == 1 && hasIdentifier(decl.prefix, "virtual") {
 			if owner, _ := cppOwningClass(eng, m); owner != nil {
 				if sub := cppSubclass(eng, owner); sub != nil {
 					return nil, fmt.Sprintf("%s is virtual and %s derives from %s, but the graph has no override edges to rename the overrides with it", m.ID, sub.ID, owner.Name)
@@ -183,31 +174,56 @@ func cppOverrideFamily(eng *query.Engine, node *graph.Node) ([]*graph.Node, stri
 	return family, ""
 }
 
-// cppMethodDeclaration returns the line that declares m inside its class. A
-// method defined inside the class body is its own declaration. An out-of-line
-// definition is matched to the single line in the class body that names the
-// method and opens a parameter list; none, or more than one (overloads), is a
-// refusal, since picking one would be a guess.
-func cppMethodDeclaration(eng *query.Engine, m *graph.Node, readLines func(string) []string) (string, int, string) {
+// cppDeclaration is where a method is declared in its class, with the code
+// of that declaration (see cppDeclHit).
+type cppDeclaration struct {
+	file string
+	cppDeclHit
+}
+
+// cppMethodDeclaration returns the declaration of m inside its class. A method
+// defined inside the class body is its own declaration. An out-of-line
+// definition is matched to the single declaration in the class body that names
+// the method and opens a parameter list; none, or more than one (overloads),
+// is a refusal, since picking one would be a guess.
+func cppMethodDeclaration(eng *query.Engine, m *graph.Node, readLines func(string) []string) (cppDeclaration, string) {
 	owner, refusal := cppOwningClass(eng, m)
 	if refusal != "" {
-		return "", 0, refusal
+		return cppDeclaration{}, refusal
 	}
 	if owner == nil {
-		// Not a class member as far as the graph knows: nothing to declare.
-		return m.FilePath, m.StartLine, ""
-	}
-	if owner.FilePath == m.FilePath && owner.StartLine <= m.StartLine && m.StartLine <= owner.EndLine {
-		return m.FilePath, m.StartLine, ""
+		// Not a class member as far as the graph knows: nothing to declare,
+		// and the definition line is all there is to read.
+		text := ""
+		if ls := readLines(m.FilePath); m.StartLine <= len(ls) {
+			text = ls[m.StartLine-1]
+		}
+		return cppDeclaration{file: m.FilePath, cppDeclHit: cppDeclHit{line: m.StartLine, prefix: text, suffix: text}}, ""
 	}
 	found := cppClassBodyDeclarations(readLines(owner.FilePath), owner.StartLine, owner.EndLine, m.Name)
+	if owner.FilePath == m.FilePath && owner.StartLine <= m.StartLine && m.StartLine <= owner.EndLine {
+		// Defined in the class body. The definition stays the edit site; the
+		// declaration text is read for its virtual and override keywords.
+		decl := cppDeclaration{file: m.FilePath, cppDeclHit: cppDeclHit{line: m.StartLine}}
+		for _, h := range found {
+			if h.line >= m.StartLine && (h.line <= m.EndLine || m.EndLine < m.StartLine) {
+				decl.prefix, decl.suffix = h.prefix, h.suffix
+				break
+			}
+		}
+		return decl, ""
+	}
 	switch len(found) {
 	case 1:
-		return owner.FilePath, found[0], ""
+		return cppDeclaration{file: owner.FilePath, cppDeclHit: found[0]}, ""
 	case 0:
-		return "", 0, fmt.Sprintf("cannot find the declaration of %s in class %s (%s:%d-%d)", m.ID, owner.Name, owner.FilePath, owner.StartLine, owner.EndLine)
+		return cppDeclaration{}, fmt.Sprintf("cannot find the declaration of %s in class %s (%s:%d-%d)", m.ID, owner.Name, owner.FilePath, owner.StartLine, owner.EndLine)
 	default:
-		return "", 0, fmt.Sprintf("class %s declares %s on %d lines (%s:%v); an overloaded method cannot be renamed one declaration at a time", owner.Name, m.Name, len(found), owner.FilePath, found)
+		lines := make([]int, len(found))
+		for i, h := range found {
+			lines[i] = h.line
+		}
+		return cppDeclaration{}, fmt.Sprintf("class %s declares %s on %d lines (%s:%v); an overloaded method cannot be renamed one declaration at a time", owner.Name, m.Name, len(found), owner.FilePath, lines)
 	}
 }
 
@@ -259,18 +275,52 @@ func cppOwningClass(eng *query.Engine, m *graph.Node) (*graph.Node, string) {
 	}
 }
 
-// cppClassBodyDeclarations returns the lines in a class's range where name
-// opens a parameter list directly in the class body (brace depth 1), as a
-// member declaration does. A call from an inline member body or a namesake in
-// a nested class sits deeper, and comments and literals are skipped, so neither
-// is taken for an overload.
-func cppClassBodyDeclarations(ls []string, start, end int, name string) []int {
-	depth := 0
-	inComment := false
-	var found []int
+// cppDeclHit is one member declaration found in a class body: the line that
+// names the method, and the code of the whole declaration around the name.
+// prefix runs from the end of the previous member up to the name, so it holds
+// `virtual` even on an earlier line; suffix runs from the name to the `;` or
+// `{` that ends the declaration, so it holds `override` and `final` even when
+// the parameter list wraps onto later lines. Comments and literals are left
+// out of both.
+type cppDeclHit struct {
+	line           int
+	prefix, suffix string
+}
+
+// virtual reports whether the declaration makes the method virtual: it says
+// `virtual`, or it says `override` or `final`, which only a virtual method can.
+func (h cppDeclHit) virtual() bool {
+	return hasIdentifier(h.prefix, "virtual") || h.overrides()
+}
+
+// overrides reports whether the declaration says `override` or `final`.
+func (h cppDeclHit) overrides() bool {
+	return hasIdentifier(h.suffix, "override", "final")
+}
+
+// cppClassBodyDeclarations returns the declarations in a class's range where
+// name opens a parameter list directly in the class body (brace depth 1,
+// outside any parentheses), as a member declaration does. A call from an
+// inline member body or a namesake in a nested class sits deeper, and
+// comments and literals are skipped, so neither is taken for an overload.
+func cppClassBodyDeclarations(ls []string, start, end int, name string) []cppDeclHit {
+	var (
+		found     []cppDeclHit
+		depth     int
+		parens    int
+		inComment bool
+		code      strings.Builder // code of the current member so far
+		hit       *cppDeclHit     // a declaration whose end is not reached yet
+		hitParens int
+	)
+	finish := func() {
+		hit.suffix = code.String()
+		found = append(found, *hit)
+		hit = nil
+		code.Reset()
+	}
 	for line := start; line <= end && line <= len(ls); line++ {
 		text := ls[line-1]
-		hit := false
 		for i := 0; i < len(text); i++ {
 			rest := text[i:]
 			switch {
@@ -279,11 +329,15 @@ func cppClassBodyDeclarations(ls []string, start, end int, name string) []int {
 					inComment = false
 					i++
 				}
+				continue
 			case strings.HasPrefix(rest, "//"):
 				i = len(text)
+				continue
 			case strings.HasPrefix(rest, "/*"):
 				inComment = true
 				i++
+				code.WriteByte(' ')
+				continue
 			case text[i] == '"' || text[i] == '\'':
 				quote := text[i]
 				for i++; i < len(text) && text[i] != quote; i++ {
@@ -291,17 +345,64 @@ func cppClassBodyDeclarations(ls []string, start, end int, name string) []int {
 						i++
 					}
 				}
-			case text[i] == '{':
-				depth++
-			case text[i] == '}':
-				depth--
-			case depth == 1 && !hit && strings.HasPrefix(rest, name) && identifierBoundary(text, i, i+len(name)):
-				hit = strings.HasPrefix(strings.TrimLeft(text[i+len(name):], " \t"), "(")
+				code.WriteByte(' ')
+				continue
 			}
+			c := text[i]
+			if hit != nil {
+				// Inside a declaration: it ends at the first `;` or `{`
+				// outside its parentheses, so a default argument such as
+				// `= {}` does not end it early.
+				switch {
+				case c == '(':
+					hitParens++
+				case c == ')':
+					hitParens--
+				case hitParens <= 0 && (c == ';' || c == '{'):
+					finish()
+					if c == '{' {
+						depth++
+					}
+					continue
+				}
+				code.WriteByte(c)
+				continue
+			}
+			switch {
+			case c == '{':
+				depth++
+				parens = 0
+				code.Reset()
+				continue
+			case c == '}':
+				depth--
+				parens = 0
+				code.Reset()
+				continue
+			case c == ';':
+				parens = 0
+				code.Reset()
+				continue
+			case c == '(':
+				parens++
+			case c == ')':
+				parens--
+			case depth == 1 && parens == 0 && strings.HasPrefix(rest, name) && identifierBoundary(text, i, i+len(name)) &&
+				strings.HasPrefix(strings.TrimLeft(text[i+len(name):], " \t"), "("):
+				if n := len(found); n == 0 || found[n-1].line != line {
+					hit = &cppDeclHit{line: line, prefix: code.String()}
+					hitParens = 0
+					code.Reset()
+					i += len(name) - 1
+					continue
+				}
+			}
+			code.WriteByte(c)
 		}
-		if hit {
-			found = append(found, line)
-		}
+		code.WriteByte(' ')
+	}
+	if hit != nil {
+		finish()
 	}
 	return found
 }
