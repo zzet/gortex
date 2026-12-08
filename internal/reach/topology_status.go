@@ -3,6 +3,7 @@ package reach
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -23,6 +24,10 @@ type TopologyStatus struct {
 	Coupling string `json:"coupling"`
 	// LastRead is the last read of the coupling that landed or missed.
 	LastRead *CouplingRead `json:"last_read,omitempty"`
+	// FrontierReads is present while finished mutations' frontiers are
+	// queued or being read in the background. Until those reads land, no
+	// published reach record is served.
+	FrontierReads *FrontierReads `json:"frontier_reads,omitempty"`
 	// WholeGraph counts the holders of the whole-graph gate. Its writers
 	// include repository mutations that started while the coupling was not
 	// ready; they keep the whole graph until they finish.
@@ -76,6 +81,15 @@ func (t *topologyState) noteWriter(prefix string, scope []string) *topologyWrite
 // held.
 func (w *topologyWriter) admit() {
 	w.holding, w.since = true, time.Now()
+}
+
+// FrontierReads is the background reading of finished mutations' frontiers:
+// the files queued, the files the read in flight covers, and the repositories
+// whose mutations queued them.
+type FrontierReads struct {
+	QueuedFiles   int      `json:"queued_files"`
+	InFlightFiles int      `json:"in_flight_files"`
+	Repositories  []string `json:"repositories,omitempty"`
 }
 
 // TopologyGate counts one gate's readers, writers and waiting writers.
@@ -160,6 +174,13 @@ func Topology(g graph.Store, repos ...string) TopologyStatus {
 			Outcome:     c.lastRead.outcome,
 			EndedUnixMS: c.lastRead.ended.UnixMilli(),
 			TookMS:      float64(c.lastRead.took.Microseconds()) / 1000,
+		}
+	}
+	if supported && c.frontierPending(g) {
+		status.FrontierReads = &FrontierReads{
+			QueuedFiles:   len(c.learnFiles),
+			InFlightFiles: c.learnInflight,
+			Repositories:  slices.Clone(c.learnRepos),
 		}
 	}
 	if len(repos) == 0 {
