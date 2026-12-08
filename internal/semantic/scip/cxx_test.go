@@ -259,3 +259,42 @@ func TestResolveCxxExternalSymbolsNamesakes(t *testing.T) {
 			"namesake or one in another namespace, nor a global one to a namespaced namesake; a namespaced and a "+
 			"global function each bind to their own")
 }
+
+// TestResolveCxxExternalTypeNamespaces covers how a type symbol's namespace
+// meets a node's scope_ns: a global symbol refuses a namespaced namesake,
+// which no longer makes the global node ambiguous, and a namespaced symbol
+// still binds to a node that records no namespace, as every struct node does.
+func TestResolveCxxExternalTypeNamespaces(t *testing.T) {
+	const (
+		pluginClient = "engine/Plugins/Anim/ViewportClient.h::FViewportClient"
+		globalName   = "engine/CoreUObject/PackageName.h::FPackageName"
+		pluginName   = "engine/Plugins/Tool/PackageName.h::FPackageName"
+		logData      = "engine/Core/LogMacros.h::FStaticBasicLogDynamicData"
+
+		clientSym  = "cxx . . $ FViewportClient#"
+		nameSym    = "cxx . . $ FPackageName#"
+		logDataSym = "cxx . . $ UE/Logging/Private/FStaticBasicLogDynamicData#"
+	)
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		// The global FViewportClient has no node; only a plugin's namesake does.
+		{ID: pluginClient, Kind: graph.KindType, Name: "FViewportClient", FilePath: "engine/Plugins/Anim/ViewportClient.h", StartLine: 18, EndLine: 61, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "class", "scope_ns": "UE::Anim::Editor"}},
+		{ID: globalName, Kind: graph.KindType, Name: "FPackageName", FilePath: "engine/CoreUObject/PackageName.h", StartLine: 40, EndLine: 900, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "class"}},
+		{ID: pluginName, Kind: graph.KindType, Name: "FPackageName", FilePath: "engine/Plugins/Tool/PackageName.h", StartLine: 10, EndLine: 30, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "class", "scope_ns": "UE::Tool"}},
+		// A struct node never records its namespace.
+		{ID: logData, Kind: graph.KindType, Name: "FStaticBasicLogDynamicData", FilePath: "engine/Core/LogMacros.h", StartLine: 123, EndLine: 128, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "struct"}},
+	}, nil)
+
+	got := resolveCxxExternalSymbols(g, []string{clientSym, nameSym, logDataSym})
+	ids := make(map[string]string, len(got))
+	for symbol, n := range got {
+		ids[symbol] = n.ID
+	}
+	assert.Equal(t, map[string]string{nameSym: globalName, logDataSym: logData}, ids,
+		"a global type does not bind to a namespaced namesake, and so binds to the one global node; "+
+			"a namespaced type binds to a node with no recorded namespace")
+}

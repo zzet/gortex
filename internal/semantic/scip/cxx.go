@@ -293,8 +293,9 @@ func cxxNodeMatches(n *graph.Node, s cxxSymbol) bool {
 // looking across every tracked repository. A symbol whose name fits several
 // nodes (overloads, the same class name in two namespaces, a class seen
 // only through forward declarations, a method of a class name that two
-// libraries define) maps to nothing, and a free function binds only to a
-// node in its own namespace. Type nodes that span a single line are forward
+// libraries define) maps to nothing, a free function binds only to a node in
+// its own namespace, and a type binds only to a node in its own namespace or
+// to one that records none. Type nodes that span a single line are forward
 // declarations and are not candidates.
 func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*graph.Node {
 	parsed := make(map[string]cxxSymbol, len(symbols))
@@ -335,6 +336,17 @@ func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*grap
 				// line ("struct FFoo { int32 X; };") is skipped too. Binding
 				// a symbol to a forward declaration is the worse mistake.
 				continue
+			}
+			if s.isType() {
+				// A type node that records a namespace is in that namespace,
+				// so it is not the type that a symbol from another namespace,
+				// or from none, names. A node without scope_ns stays a
+				// candidate (see cxxNodeMatches). Methods are not held to
+				// this: their scope_ns can name the outer class of a nested
+				// class.
+				if ns, _ := n.Meta["scope_ns"].(string); ns != "" && ns != s.namespace {
+					continue
+				}
 			}
 			if s.isCallable() && s.owner == "" {
 				// A free function is told apart from its namesakes only by
