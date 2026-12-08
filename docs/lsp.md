@@ -229,6 +229,15 @@ semantic:
       languages: [python]
       priority: 1
       enabled: true
+    - name: scip-cpp
+      command: scip-clang
+      args:
+        - --compdb-path=/abs/path/to/compile_commands.json
+        - --index-output-path={output}
+        - --jobs=8
+      languages: [cpp, c]
+      priority: 1
+      enabled: true
 ```
 
 How an entry is read:
@@ -244,6 +253,10 @@ How an entry is read:
   appended to `args`, and sets `SCIP_OUTPUT` to the same path. A tool
   that ignores both and writes `index.scip` or `dump.scip` in the
   repository root is picked up from there.
+- A tool whose output flag has another name takes the path through the
+  `{output}` placeholder: an argument containing `{output}` gets the
+  path in its place, and `--output` is then not appended. scip-clang
+  needs this (`--index-output-path={output}`); it rejects `--output`.
 - `mode: definitions` imports definitions only and skips the reference
   edges.
 - The entries are read from the daemon's own configuration, for example
@@ -259,7 +272,8 @@ What to expect:
   nothing changed, start the daemon once with
   `GORTEX_WARMUP_FORCE_ENRICH=1`. It is a whole-repository run each time:
   an edit is not reflected in the imported edges until the next run.
-- An entry that lists two languages runs the tool once for each.
+- An entry that lists two languages runs the tool once per repository,
+  not once per language.
 - The run shares the per-repository enrichment time limit: ten minutes
   plus 40 ms per symbol node, capped at ninety minutes, or exactly
   `GORTEX_LSP_ENRICH_TIMEOUT` when that is set. A tool still running at
@@ -268,6 +282,35 @@ What to expect:
   its dependencies first (`dotnet restore`, `npm install`, a Python
   environment); a project the tool cannot load contributes no edges.
 
+C and C++ indexes (scip-clang) are read with a few rules of their own:
+
+- A class lists its whole ancestry in the index. Gortex records `extends`
+  edges to its direct bases only, and an overriding method gets an
+  `overrides` edge to the method it overrides, so `relations` with
+  `hierarchy` and `overrides` answer from them.
+- A class or function the index uses but does not define, because its
+  body is in a file outside the compilation database (an engine or SDK
+  tracked as a second repository), is bound to the one node of a tracked
+  repository with the same owner, name and kind. An overloaded name, a
+  class seen only through forward declarations, a method of a class name
+  that two libraries define, and a free function whose only namesake is in
+  another namespace bind to nothing.
+- That binding needs the other repository in the store when the pass
+  runs. The first index of a repository under 50,000 files is built in
+  memory (`GORTEX_SHADOW_MAX_FILES`), and its pass sees only that
+  repository. Track the engine or SDK first, then the game, then restart
+  the daemon once with `GORTEX_WARMUP_FORCE_ENRICH=1`. That pass runs the
+  tool again, against the store, and adds the edges into the other
+  repository.
+- scip-clang indexes the files under the directory it runs in, the
+  repository root; headers outside it are not imported.
+- A provider entry has no per-repository setting: it runs in every
+  tracked repository with C or C++ files, with the same arguments. With a
+  game and its engine tracked, a `--compdb-path` that names the game's
+  database would also be run from the engine's root. Point `command` at a
+  wrapper that runs the tool only in the game's root and elsewhere writes
+  an empty file to the output path, which imports nothing.
+
 Tools the import has been run against:
 
 | Language                | Tool                             | Notes |
@@ -275,6 +318,7 @@ Tools the import has been run against:
 | C#                      | `scip-dotnet` 0.2.16             | Run on a 19,900-file repository with several solutions. `index` with no path uses the solution in the repository root; list the solutions after `index` when there are several or they live in subdirectories. |
 | Rust                    | `rust-analyzer scip` (1.95.0)    | Small sample only. Calls through a trait object and a generic resolve. |
 | TypeScript / JavaScript | `scip-typescript` 0.5.2          | Small sample only. Needs a `tsconfig.json` in the repository root, or add `--infer-tsconfig`. Calls through an interface method were not attributed in that run, which predates the TypeScript extractor emitting a node for each interface method signature. |
+| C / C++                 | `scip-clang` 0.4.3               | An Unreal Engine 5 game: 1,619 translation units from its `compile_commands.json`, 3,248 files in the index. 16 minutes with `--jobs=10` on a 32-thread machine that was busy with other builds, peak memory of the tool's processes 9-11 GB, a 121 MB index, imported in 3 seconds: 34,048 edges confirmed, 37,867 added, among them 1,041 method overrides and 873 base classes. Pass `--compdb-path` with an absolute path and `--index-output-path={output}`. Unreal writes each command into a `@file.rsp` response file that ends with `-MD -MF <file>`; that run used a copy of the database with the response files expanded and those flags removed, so nothing was written next to the sources. With the engine (88,000 files) tracked as a second repository, a second pass bound 15,948 calls, 1,370 overrides and 582 base classes into it; its import took 12 seconds after the tool run. |
 | Python                  | `scip-python` 0.6.8              | Two repositories of about 300 Python files each, in under 30 seconds. It reads every Python file under the repository root, tracked or not, so a local virtual environment or generated output inside the checkout multiplies its work: one such checkout had not finished after 46 minutes, and its tracked files alone took four. It also needs git, or `--project-version`, to name the project. On Windows this release stops at start-up with an invalid regular expression error (it builds a pattern from the path separator), so it needs a fixed build there. |
 
 ## Lifecycle
