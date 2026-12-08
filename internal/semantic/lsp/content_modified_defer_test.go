@@ -34,7 +34,7 @@ func contentModifiedFirst(n int64, calls *atomic.Int64, next func(json.RawMessag
 	}
 }
 
-func enrichResult(t *testing.T, p *Provider, g graph.Store, repoRoot string) *semantic.EnrichResult {
+func enrichPassResult(t *testing.T, p *Provider, g graph.Store, repoRoot string) *semantic.EnrichResult {
 	t.Helper()
 	type out struct {
 		r   *semantic.EnrichResult
@@ -75,7 +75,7 @@ func TestLSP_Enrich_ReferencesContentModifiedRetriedLater(t *testing.T) {
 	p, cleanup := providerWithFakeServer(t, server, []string{"go"})
 	defer cleanup()
 
-	r := enrichResult(t, p, g, repoRoot)
+	r := enrichPassResult(t, p, g, repoRoot)
 
 	assert.Equal(t, int64(contentModifiedRetries+2), calls.Load(), "the client's attempts, then one deferred request")
 	assert.Equal(t, graph.OriginLSPResolved, edge.Origin, "the deferred answer must confirm the edge")
@@ -99,7 +99,7 @@ func TestLSP_Enrich_ReferencesContentModifiedForeverMarksPartial(t *testing.T) {
 	p, cleanup := providerWithFakeServer(t, server, []string{"go"})
 	defer cleanup()
 
-	r := enrichResult(t, p, g, repoRoot)
+	r := enrichPassResult(t, p, g, repoRoot)
 
 	assert.Equal(t, int64((contentModifiedRetries+1)*(1+len(deferredRefSettle))), calls.Load(),
 		"the first request and every deferred round, each with the client's retries")
@@ -127,7 +127,7 @@ func TestLSP_Enrich_HoverContentModifiedMarksPartial(t *testing.T) {
 	p, cleanup := providerWithFakeServer(t, server, []string{"go"})
 	defer cleanup()
 
-	r := enrichResult(t, p, g, repoRoot)
+	r := enrichPassResult(t, p, g, repoRoot)
 
 	require.Positive(t, calls.Load(), "the sweep must have asked hover")
 	assert.True(t, r.Partial)
@@ -146,7 +146,7 @@ func TestLSP_Enrich_NoContentModifiedStaysComplete(t *testing.T) {
 	p, cleanup := providerWithFakeServer(t, server, []string{"go"})
 	defer cleanup()
 
-	r := enrichResult(t, p, g, repoRoot)
+	r := enrichPassResult(t, p, g, repoRoot)
 
 	assert.Equal(t, int64(1), refs.Load())
 	assert.Equal(t, graph.OriginLSPResolved, edge.Origin)
