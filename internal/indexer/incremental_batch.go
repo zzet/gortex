@@ -1377,7 +1377,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.applyLap("capability_prior")
 	// Canonical FTS lifetime follows the backend's atomic owner decision.
 	// Retained contracts keep existing rows; actual orphans are deleted there.
-	idx.deleteSymbolFTS(oldFTSNodeIDs)
+	idx.deleteStaleSymbolFTS(oldFTSNodeIDs, nodes)
 	idx.applyLap("fts_delete")
 	evictBatch := markerBatch
 	var keep []*graph.Edge
@@ -2415,6 +2415,35 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 	return graph.RemoveEdgesExact(g, doomed)
 }
 
+// deleteStaleSymbolFTS leaves surviving documents for the upsert to compare
+// with their final tokens. Only exact, still-searchable IDs in the accepted
+// replacement can keep a prior document.
+func (idx *Indexer) deleteStaleSymbolFTS(priorIDs []string, freshNodes []*graph.Node) {
+	if len(priorIDs) == 0 {
+		return
+	}
+	if _, ok := idx.graph.(graph.SymbolFTSBatchDeleter); !ok {
+		return
+	}
+	if _, ok := idx.graph.(graph.SymbolFTSBatchUpserter); !ok || len(freshNodes) == 0 {
+		idx.deleteSymbolFTS(priorIDs)
+		return
+	}
+	survivors := make(map[string]struct{}, len(freshNodes))
+	for _, node := range freshNodes {
+		if node != nil && idx.shouldIndexForSearch(node) {
+			survivors[node.ID] = struct{}{}
+		}
+	}
+	stale := priorIDs[:0]
+	for _, id := range priorIDs {
+		if _, retained := survivors[id]; !retained {
+			stale = append(stale, id)
+		}
+	}
+	idx.deleteSymbolFTS(stale)
+}
+
 func (idx *Indexer) deleteSymbolFTS(nodeIDs []string) {
 	if deleter, ok := idx.graph.(graph.SymbolFTSBatchDeleter); ok {
 		if err := deleter.BatchDeleteSymbolFTS(nodeIDs); err != nil {
@@ -2457,8 +2486,8 @@ func (idx *Indexer) replaceIncrementalContentBatch(stages []*incrementalBatchSta
 			Items:    collectContentItems(stage.result.Nodes),
 		})
 	}
-	if replacer, ok := searcher.(graph.ContentFTSBatchReplacer); ok {
-		if err := replacer.ReplaceContentFiles(idx.repoPrefix, replacements); err != nil {
+	if writeFiles := incrementalContentFileWriter(searcher); writeFiles != nil {
+		if err := writeFiles(idx.repoPrefix, replacements); err != nil {
 			idx.logger.Warn("indexer: batched incremental content replacement failed; retaining full text",
 				zap.Int("files", len(replacements)), zap.Error(err))
 			return

@@ -5513,7 +5513,7 @@ func (idx *Indexer) indexFile(
 	// first leaves the file at zero nodes whenever the on-disk bytes are
 	// transiently unparseable (a save mid-edit) — a failed extraction
 	// then returns early and the symbols stay nuked. Capturing the old
-	// state up front and deferring the actual eviction to evictExisting(result)
+	// state up front and deferring the actual eviction until parsing succeeds
 	// keeps the file stale-but-present on failure (stale beats empty) and
 	// shrinks the no-nodes window to the gap between evict and AddBatch.
 	//
@@ -5527,7 +5527,8 @@ func (idx *Indexer) indexFile(
 	var oldFuncIDs []string
 	var renamedRequireCallers []string
 	deferredResolverCatchup := markerBatch != nil && markerBatch.deferResolverCatchup
-	evictExisting := func(result *parser.ExtractionResult) error {
+	var oldFTSNodeIDs []string
+	prepareEviction := func(result *parser.ExtractionResult) error {
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error
@@ -5556,7 +5557,6 @@ func (idx *Indexer) indexFile(
 		if err != nil {
 			return err
 		}
-		var oldFTSNodeIDs []string
 		for _, n := range priorNodes {
 			if n == nil {
 				continue
@@ -5569,10 +5569,6 @@ func (idx *Indexer) indexFile(
 				oldFuncIDs = append(oldFuncIDs, n.ID)
 			}
 		}
-		// The native symbol backend's Remove is a no-op. Match structural
-		// batch replacement by deleting its prior documents explicitly;
-		// canonical contracts follow the store's owner-retention decision.
-		idx.deleteSymbolFTS(oldFTSNodeIDs)
 		if len(batchRenamed) > 0 {
 			renamedRequireCallers = appendUniqueSorted(renamedRequireCallers, batchRenamed...)
 		}
@@ -5580,12 +5576,17 @@ func (idx *Indexer) indexFile(
 			markerBatch.npmConsumerFiles = appendUniqueSorted(markerBatch.npmConsumerFiles, npmConsumers...)
 			markerBatch.renamedRequireCallers = appendUniqueSorted(markerBatch.renamedRequireCallers, batchRenamed...)
 		}
+		return nil
+	}
+	evictExisting := func(freshNodes []*graph.Node) {
+		// The native symbol backend's Remove is a no-op. Explicitly delete
+		// stale ordinary documents; contract lifetime follows its owners.
+		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
-		return nil
 	}
 	flushRenamedRequireCallers := func() {
 		if !resolve || deferredResolverCatchup || idx.resolver == nil || len(renamedRequireCallers) == 0 {
@@ -5670,9 +5671,10 @@ func (idx *Indexer) indexFile(
 					return err
 				}
 			}
-			if err := evictExisting(result); err != nil {
+			if err := prepareEviction(result); err != nil {
 				return err
 			}
+			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
@@ -5701,9 +5703,10 @@ func (idx *Indexer) indexFile(
 					return err
 				}
 			}
-			if err := evictExisting(result); err != nil {
+			if err := prepareEviction(result); err != nil {
 				return err
 			}
+			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
@@ -5834,7 +5837,9 @@ func (idx *Indexer) indexFile(
 			}
 		}
 	}
-	if err := evictExisting(result); err != nil {
+	// Restub from the raw extraction. The later FTS deletion decision
+	// uses the final, prefixed nodes, including any coverage artifacts.
+	if err := prepareEviction(result); err != nil {
 		return err
 	}
 
@@ -5853,6 +5858,7 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	evictExisting(result.Nodes)
 
 	// Reuse prior resolutions for edges whose source-side shape is unchanged
 	// (the common case on a small edit), so the resolver below only handles
