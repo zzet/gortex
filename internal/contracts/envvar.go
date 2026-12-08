@@ -35,8 +35,9 @@ var (
 		regexp.MustCompile(`os\.Setenv\(\s*"([^"]+)"`),
 	}
 
-	// .env file lines: VAR=value
-	envFileLineRe = regexp.MustCompile(`(?m)^([A-Z][A-Z0-9_]+)\s*=`)
+	// .env file lines: VAR=value, or `export VAR=value` (the form a file
+	// that is also sourced by a shell uses).
+	envFileLineRe = regexp.MustCompile(`(?m)^(?:export[ \t]+)?([A-Z][A-Z0-9_]+)\s*=`)
 
 	// docker-compose environment entries: - VAR=value or VAR: value
 	dockerEnvRe = regexp.MustCompile(`(?m)^\s*-?\s*([A-Z][A-Z0-9_]+)\s*[=:]`)
@@ -188,12 +189,15 @@ func (e *EnvVarExtractor) extractDockerComposeProviders(filePath string, src []b
 	return contracts
 }
 
+// isEnvFile reports whether path names a dotenv file: `.env`, a `.env.*`
+// variant (`.env.example`), or a `*.env` file (`prod.env`), which the
+// registry also detects as dotenv.
 func isEnvFile(path string) bool {
 	base := path
 	if idx := strings.LastIndex(path, "/"); idx >= 0 {
 		base = path[idx+1:]
 	}
-	return base == ".env" || strings.HasPrefix(base, ".env.")
+	return base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
 }
 
 func isDockerCompose(path string) bool {
