@@ -147,8 +147,7 @@ type node rather than one named after the macro; add the macro to
 `index.cpp_ignore_macros`.
 
 A `.h` file that an older index stored as C stays C until the file changes or
-the repository is reindexed, even when it now holds Unreal markers or an
-exported class head.
+the repository is reindexed, even though this version would parse it as C++.
 
 ### TypeScript path aliases
 
