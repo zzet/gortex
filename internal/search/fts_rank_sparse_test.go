@@ -154,7 +154,7 @@ func (o *ownedFTSTable) storeRankOwned(t *testing.T, generation int64, query str
 	}
 	sort.Strings(ids)
 	rows, err := o.db.Query(`SELECT node_id, bm25(symbol_fts) FROM symbol_fts WHERE symbol_fts MATCH ? AND rowid IN (`+strings.Join(ids, ",")+`)
- AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank LIMIT ?`, search.FTSRankMatch(terms), limit)
+ AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank, symbol_fts.node_id, symbol_fts.rowid LIMIT ?`, search.FTSRankMatch(terms), limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func (o *ownedFTSTable) storeRankOwnedLarge(t *testing.T, generation int64, quer
 	}
 	sort.Strings(ids)
 	rows, err := o.db.Query(`SELECT node_id, bm25(symbol_fts) FROM symbol_fts WHERE symbol_fts MATCH ? AND +rowid IN (`+strings.Join(ids, ",")+`)
- AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank LIMIT ?`, search.FTSRankMatch(terms), limit)
+ AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank, symbol_fts.node_id, symbol_fts.rowid LIMIT ?`, search.FTSRankMatch(terms), limit)
 	if err != nil {
 		t.Fatal(err)
 	}
