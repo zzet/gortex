@@ -1,0 +1,176 @@
+package analysis
+
+import (
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+)
+
+// liveImpactReader hides every capability of the store but graph.Reader, so
+// AnalyzeImpact cannot use the reach index and takes the live walk.
+type liveImpactReader struct{ graph.Reader }
+
+// moduleLevelFixture mirrors a Python layout where helpers are used from the
+// top of other scripts:
+//
+//	common.py:  def region_at(x)   def ea_zones(): region_at(0.0)
+//	bestiary.py: EA_ZONES = ea_zones()   def nearest(x): region_at(x)   print(nearest(1.0))
+//	housing.py:  EA_ZONES = ea_zones()
+//	mixed.py:    a module-level reference to ea_zones, then a module-level call
+//	refs.py:     only a module-level reference to ea_zones
+//
+// A module-level call is a `calls` edge from the file node.
+func moduleLevelFixture() ([]*graph.Node, []*graph.Edge) {
+	nodes := []*graph.Node{
+		{ID: "common.py", Kind: graph.KindFile, Name: "common.py", FilePath: "common.py", StartLine: 1, EndLine: 7},
+		{ID: "bestiary.py", Kind: graph.KindFile, Name: "bestiary.py", FilePath: "bestiary.py", StartLine: 1, EndLine: 11},
+		{ID: "housing.py", Kind: graph.KindFile, Name: "housing.py", FilePath: "housing.py", StartLine: 1, EndLine: 4},
+		{ID: "mixed.py", Kind: graph.KindFile, Name: "mixed.py", FilePath: "mixed.py", StartLine: 1, EndLine: 5},
+		{ID: "refs.py", Kind: graph.KindFile, Name: "refs.py", FilePath: "refs.py", StartLine: 1, EndLine: 3},
+		{ID: "common.py::region_at", Kind: graph.KindFunction, Name: "region_at", FilePath: "common.py", StartLine: 1, EndLine: 2},
+		{ID: "common.py::ea_zones", Kind: graph.KindFunction, Name: "ea_zones", FilePath: "common.py", StartLine: 5, EndLine: 6},
+		{ID: "bestiary.py::nearest", Kind: graph.KindFunction, Name: "nearest", FilePath: "bestiary.py", StartLine: 6, EndLine: 7},
+		{ID: "bestiary.py::import::common", Kind: graph.KindImport, Name: "common", FilePath: "bestiary.py", StartLine: 1, EndLine: 1},
+	}
+	edges := []*graph.Edge{
+		{From: "common.py", To: "common.py::region_at", Kind: graph.EdgeDefines},
+		{From: "common.py", To: "common.py::ea_zones", Kind: graph.EdgeDefines},
+		{From: "bestiary.py", To: "bestiary.py::nearest", Kind: graph.EdgeDefines},
+		{From: "common.py::ea_zones", To: "common.py::region_at", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 6},
+		{From: "bestiary.py::nearest", To: "common.py::region_at", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 7},
+		{From: "bestiary.py", To: "common.py::ea_zones", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+		{From: "bestiary.py", To: "bestiary.py::nearest", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 10},
+		{From: "housing.py", To: "common.py::ea_zones", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+		// The reference is read first; the later call still makes mixed.py a caller.
+		{From: "mixed.py", To: "common.py::ea_zones", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
+		{From: "mixed.py", To: "common.py::ea_zones", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 4},
+		// Wiring, not use: neither may enter a tier.
+		{From: "refs.py", To: "common.py::ea_zones", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
+		{From: "bestiary.py::import::common", To: "common.py::ea_zones", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 1},
+	}
+	return nodes, edges
+}
+
+func moduleLevelReaders(t *testing.T) map[string]graph.Reader {
+	t.Helper()
+	nodes, edges := moduleLevelFixture()
+
+	mem := graph.New()
+	for _, n := range nodes {
+		mem.AddNode(n)
+	}
+	for _, e := range edges {
+		mem.AddEdge(e)
+	}
+
+	liveNodes, liveEdges := moduleLevelFixture()
+	liveGraph := graph.New()
+	for _, n := range liveNodes {
+		liveGraph.AddNode(n)
+	}
+	for _, e := range liveEdges {
+		liveGraph.AddEdge(e)
+	}
+
+	s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "impact.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	sqlNodes, sqlEdges := moduleLevelFixture()
+	s.AddBatch(sqlNodes, sqlEdges)
+
+	return map[string]graph.Reader{
+		"reach":  mem,
+		"live":   liveImpactReader{liveGraph},
+		"sqlite": s,
+	}
+}
+
+func sortedIDs(entries []ImpactEntry) []string {
+	ids := idSet(entries)
+	slices.Sort(ids)
+	return ids
+}
+
+func TestAnalyzeImpact_ModuleLevelCallerIsDirectDependent(t *testing.T) {
+	for name, r := range moduleLevelReaders(t) {
+		t.Run(name, func(t *testing.T) {
+			got := AnalyzeImpact(r, []string{"common.py::ea_zones"}, nil, nil)
+			want := []string{"bestiary.py", "housing.py", "mixed.py"}
+			if ids := sortedIDs(got.ByDepth[1]); !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 = %v, want %v", ids, want)
+			}
+			for _, e := range got.ByDepth[1] {
+				if e.Kind != string(graph.KindFile) {
+					t.Errorf("entry %s kind = %q, want file", e.ID, e.Kind)
+				}
+			}
+			if got.TotalAffected != len(want) {
+				t.Errorf("TotalAffected = %d, want %d", got.TotalAffected, len(want))
+			}
+		})
+	}
+}
+
+func TestAnalyzeImpact_ModuleLevelCallerPastFirstHop(t *testing.T) {
+	for name, r := range moduleLevelReaders(t) {
+		t.Run(name, func(t *testing.T) {
+			got := AnalyzeImpact(r, []string{"common.py::region_at"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"bestiary.py::nearest", "common.py::ea_zones"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 = %v, want %v", ids, want)
+			}
+			if ids, want := sortedIDs(got.ByDepth[2]), []string{"bestiary.py", "housing.py", "mixed.py"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 2 = %v, want %v", ids, want)
+			}
+		})
+	}
+}
+
+func TestAnalyzeImpact_ModuleLevelCallersAcrossSeeds(t *testing.T) {
+	for name, r := range moduleLevelReaders(t) {
+		t.Run(name, func(t *testing.T) {
+			got := AnalyzeImpact(r, []string{"common.py::ea_zones", "bestiary.py::nearest"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"bestiary.py", "housing.py", "mixed.py"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 = %v, want %v", ids, want)
+			}
+		})
+	}
+}
+
+// A module-level caller goes through the same depth 2/3 confidence filter as
+// a function caller: a name-matched (confidence 0) edge is kept at depth 1 and
+// dropped past it, for both.
+func TestAnalyzeImpact_ModuleLevelCallerSharesHeuristicFilter(t *testing.T) {
+	build := func() graph.Store {
+		g := graph.New()
+		for _, n := range []*graph.Node{
+			{ID: "lib.py", Kind: graph.KindFile, FilePath: "lib.py"},
+			{ID: "script.py", Kind: graph.KindFile, FilePath: "script.py"},
+			{ID: "lib.py::leaf", Kind: graph.KindFunction, Name: "leaf", FilePath: "lib.py"},
+			{ID: "lib.py::mid", Kind: graph.KindFunction, Name: "mid", FilePath: "lib.py"},
+			{ID: "app.py::guessed", Kind: graph.KindFunction, Name: "guessed", FilePath: "app.py"},
+		} {
+			g.AddNode(n)
+		}
+		g.AddEdge(&graph.Edge{From: "lib.py::mid", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9})
+		g.AddEdge(&graph.Edge{From: "script.py", To: "lib.py::mid", Kind: graph.EdgeCalls, Confidence: 0})
+		g.AddEdge(&graph.Edge{From: "app.py::guessed", To: "lib.py::mid", Kind: graph.EdgeCalls, Confidence: 0})
+		return g
+	}
+	for name, r := range map[string]graph.Reader{"reach": build(), "live": liveImpactReader{build()}} {
+		t.Run(name, func(t *testing.T) {
+			direct := AnalyzeImpact(r, []string{"lib.py::mid"}, nil, nil)
+			if ids, want := sortedIDs(direct.ByDepth[1]), []string{"app.py::guessed", "script.py"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 of mid = %v, want %v", ids, want)
+			}
+			deep := AnalyzeImpact(r, []string{"lib.py::leaf"}, nil, nil)
+			if ids := sortedIDs(deep.ByDepth[2]); len(ids) != 0 {
+				t.Fatalf("depth 2 of leaf = %v, want none (both edges are name matches)", ids)
+			}
+		})
+	}
+}
