@@ -382,7 +382,10 @@ func cppStandaloneSpecifier(spec *sitter.Node) bool {
 		return true
 	}
 	switch parent.Type() {
-	case "translation_unit", "declaration_list", "template_declaration", "linkage_specification":
+	case "translation_unit", "declaration_list", "template_declaration", "linkage_specification",
+		"preproc_if", "preproc_ifdef", "preproc_elif", "preproc_elifdef", "preproc_else":
+		// A declaration inside an #if / #ifdef block (an include guard
+		// included) is a child of the preprocessor node.
 		return true
 	case "field_declaration":
 		return parent.ChildByFieldName("declarator") == nil

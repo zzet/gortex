@@ -387,6 +387,27 @@ struct I x;
 	for _, name := range []string{"D", "E", "H", "I"} {
 		assert.NotContains(t, types, name)
 	}
+
+	guarded := `#ifndef GUARDED_H
+#define GUARDED_H
+class A;
+#ifdef WITH_B
+class B;
+#elif defined(WITH_C)
+class C;
+#else
+class D;
+#endif
+#if 0
+class E* make();
+#endif
+#endif
+`
+	types, _ = cppTypesByName(t, "guarded.h", guarded)
+	for _, name := range []string{"A", "B", "C", "D"} {
+		assert.Contains(t, types, name)
+	}
+	assert.NotContains(t, types, "E")
 }
 
 // A CustomThunk body ends with P_NATIVE_END and no semicolon; the macro
