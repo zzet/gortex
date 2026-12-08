@@ -300,7 +300,7 @@ func (s *Server) handleGetDiagnostics(ctx context.Context, req mcp.CallToolReque
 
 	var diags []lsp.Diagnostic
 	if wait {
-		diags = provider.WaitForDiagnostics(absPath, time.Duration(timeoutMs)*time.Millisecond)
+		diags = provider.WaitForDiagnostics(ctx, absPath, time.Duration(timeoutMs)*time.Millisecond)
 	} else {
 		d, _ := provider.LastDiagnostics(absPath)
 		diags = d
@@ -479,6 +479,7 @@ func (s *Server) handleFixAllInFile(ctx context.Context, req mcp.CallToolRequest
 		MaxActionsPerIter: req.GetInt("max_actions_per_iter", 50),
 		DiagnosticTimeout: time.Duration(req.GetInt("diagnostic_timeout_ms", 5000)) * time.Millisecond,
 		PathGuard:         s.lspEditTargetGuard(ctx),
+		Context:           ctx,
 	}
 	res, err := provider.FixAllInFile(opts)
 	if err != nil {

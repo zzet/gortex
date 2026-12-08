@@ -1182,53 +1182,64 @@ func (s *Server) simulateDiagnosticsAtStep(ctx context.Context, sim *simulation,
 		if err != nil || absPath == "" {
 			continue
 		}
-		// The provider is selected off the canonical-checkout spelling so the
-		// SERVER stays repo-rooted; every path handed to it below is still the
-		// view's (simulationLSPAnchorPath).
-		provider, _, release, perr := s.lspProviderForPath(s.simulationLSPAnchorPath(ctx, absPath))
-		if perr != nil || provider == nil {
-			continue
+		if entry := s.simulateFileDiagnostics(ctx, overlayPath, absPath, bySnapshotPath, timeout); entry != nil {
+			out = append(out, entry)
 		}
-		// Open the file on the LSP server (idempotent — keeps base
-		// content visible to other sessions until the change pass).
-		if err := provider.EnsureFileOpen(filepath.Dir(absPath), filepath.Base(absPath)); err != nil {
-			release()
-			continue
-		}
-		// Read the on-disk authoritative content so we can restore.
-		original, readErr := s.readSimFile(ctx, absPath)
-		if readErr != nil {
-			// File may not exist on disk yet (new file via overlay).
-			// Treat the LSP server as having "" as the prior state;
-			// restore via didChange("") at the end.
-			original = ""
-		}
-		// Push the simulated content via didChange (full-text
-		// replace) so the server re-analyses.
-		ov, hadSim := bySnapshotPath[filepath.Clean(absPath)]
-		simContent := ""
-		if hadSim && !ov.Deleted {
-			simContent = ov.Content
-		}
-		if err := provider.PushSimulatedContent(absPath, simContent); err != nil {
-			release()
-			continue
-		}
-		diags := provider.WaitForDiagnostics(absPath, timeout)
-		// Restore the on-disk state so other sessions don't see the
-		// simulation. We use the same didChange path, which bumps
-		// the version monotonically (the simulated push already
-		// did) — no leaks.
-		_ = provider.PushSimulatedContent(absPath, original)
-		release()
-		out = append(out, map[string]any{
-			"path":        overlayPath,
-			"server":      provider.Name(),
-			"diagnostics": diagsToWire(diags),
-			"total":       len(diags),
-		})
 	}
 	return out
+}
+
+// simulateFileDiagnostics pushes one file's simulated content to its
+// language server, collects the diagnostics and restores the on-disk
+// content. The server stays pinned for the whole exchange and is released on
+// every return, a panic included. Nil means no server or no exchange.
+func (s *Server) simulateFileDiagnostics(ctx context.Context, overlayPath, absPath string, bySnapshotPath map[string]daemon.OverlayFile, timeout time.Duration) map[string]any {
+	// The provider is selected off the canonical-checkout spelling so the
+	// SERVER stays repo-rooted; every path handed to it below is still the
+	// view's (simulationLSPAnchorPath).
+	provider, _, release, perr := s.lspProviderForPath(s.simulationLSPAnchorPath(ctx, absPath))
+	if perr != nil || provider == nil {
+		return nil
+	}
+	defer release()
+	// Open the file on the LSP server (idempotent — keeps base
+	// content visible to other sessions until the change pass).
+	if err := provider.EnsureFileOpen(filepath.Dir(absPath), filepath.Base(absPath)); err != nil {
+		return nil
+	}
+	// Read the on-disk authoritative content so we can restore.
+	original, readErr := s.readSimFile(ctx, absPath)
+	if readErr != nil {
+		// File may not exist on disk yet (new file via overlay).
+		// Treat the LSP server as having "" as the prior state;
+		// restore via didChange("") at the end.
+		original = ""
+	}
+	// Push the simulated content via didChange (full-text
+	// replace) so the server re-analyses.
+	ov, hadSim := bySnapshotPath[filepath.Clean(absPath)]
+	simContent := ""
+	if hadSim && !ov.Deleted {
+		simContent = ov.Content
+	}
+	if err := provider.PushSimulatedContent(absPath, simContent); err != nil {
+		return nil
+	}
+	if s.simulateDiagnosticsHook != nil {
+		s.simulateDiagnosticsHook(absPath)
+	}
+	diags := provider.WaitForDiagnostics(ctx, absPath, timeout)
+	// Restore the on-disk state so other sessions don't see the
+	// simulation. We use the same didChange path, which bumps
+	// the version monotonically (the simulated push already
+	// did) — no leaks.
+	_ = provider.PushSimulatedContent(absPath, original)
+	return map[string]any{
+		"path":        overlayPath,
+		"server":      provider.Name(),
+		"diagnostics": diagsToWire(diags),
+		"total":       len(diags),
+	}
 }
 
 // summariseDiagnostics buckets a per-file diagnostics payload into

@@ -232,3 +232,27 @@ func TestLSPToolsReleaseTheirServer(t *testing.T) {
 		}
 	}
 }
+
+// A panic while simulate_chain holds a file's language server (the tool
+// firewall recovers it) must still release the server's pin.
+func TestSimulateDiagnosticsReleasesItsServerOnPanic(t *testing.T) {
+	f := newRouterLSPPeer(t, "")
+	f.stack.srv.simulateDiagnosticsHook = func(string) {
+		if got := f.inUse(t); got != 1 {
+			t.Errorf("pins while simulating = %d, want 1", got)
+		}
+		panic("injected simulate panic")
+	}
+	sim := &simulation{snapshots: [][]daemon.OverlayFile{{{Path: f.path, Content: "fn simulated() {}\n"}}}}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the injected panic never fired")
+			}
+		}()
+		f.stack.srv.simulateDiagnosticsAtStep(t.Context(), sim, 0, []string{f.path}, time.Millisecond)
+	}()
+	if n := f.inUse(t); n != 0 {
+		t.Fatalf("panicking simulation left %d pins", n)
+	}
+}
