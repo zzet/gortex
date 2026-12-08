@@ -359,11 +359,14 @@ func TestSafeDeleteRefusesWhileACallerIsParkedForRebind(t *testing.T) {
 		name       string
 		newFixture func(*testing.T) *reindexGapFixture
 		writer     string
+		restart    bool // the in-memory ledger is lost; the edge stash remains
 	}{
-		{"single repository", newReindexGapFixture, "structuralBatchAdded"},
-		{"cross repository", newCrossRepoReindexGapFixture, "structuralBatchAdded"},
-		{"single repository, deferred catch-up", newReindexGapFixture, "resolverCatchup"},
-		{"cross repository, deferred catch-up", newCrossRepoReindexGapFixture, "resolverCatchup"},
+		{"single repository", newReindexGapFixture, "structuralBatchAdded", false},
+		{"cross repository", newCrossRepoReindexGapFixture, "structuralBatchAdded", false},
+		{"single repository, deferred catch-up", newReindexGapFixture, "resolverCatchup", false},
+		{"cross repository, deferred catch-up", newCrossRepoReindexGapFixture, "resolverCatchup", false},
+		{"single repository, after a restart", newReindexGapFixture, "resolverCatchup", true},
+		{"cross repository, after a restart", newCrossRepoReindexGapFixture, "resolverCatchup", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := tc.newFixture(t)
@@ -381,6 +384,9 @@ func TestSafeDeleteRefusesWhileACallerIsParkedForRebind(t *testing.T) {
 				done <- err
 			}()
 			awaitGap(t, entered, "the batch re-adding a.go")
+			if tc.restart {
+				indexer.ForgetParkedReferencesForTest(f.s.graph)
+			}
 
 			out := f.delete(t, false)
 			releaseOnce(release)
@@ -400,6 +406,9 @@ func TestSafeDeleteRefusesWhileACallerIsParkedForRebind(t *testing.T) {
 				t.Fatal("the batch did not finish")
 			}
 			assert.Empty(t, indexer.ParkedReferences(f.s.graph, f.target), "resolution bound the call again")
+			target := f.s.graph.GetNode(f.target)
+			require.NotNil(t, target)
+			assert.Empty(t, indexer.PersistedParkedReferences(f.s.graph, target, f.s.multiIndexer.GoModulePath(target.RepoPrefix)), "resolution dropped the stash")
 			assert.Equal(t, "rejected_has_references", f.delete(t, false)["status"])
 		})
 	}

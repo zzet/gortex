@@ -1,8 +1,10 @@
 package indexer
 
 import (
+	"path"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"weak"
 
@@ -24,6 +26,10 @@ import (
 // (rebound, re-stubbed again, or removed) is dropped when read. So it needs no
 // clearing at batch end, and an aborted batch cannot leave a stale entry that
 // blocks anything.
+//
+// The ledger is in memory. Most restubs also stash the previous target on the
+// edge (graph.StashRestubProvenance), which survives a restart until
+// resolution processes the edge; PersistedParkedReferences reads that.
 
 // ParkedReference is one reference a re-index parked on an unresolved
 // placeholder that still waits there.
@@ -35,16 +41,26 @@ type ParkedReference struct {
 	Placeholder string
 }
 
+// parkedEntry is a recorded reference and the ledger sequence it was recorded
+// at. A pruning pass removes only entries it checked, by sequence, so an entry
+// recorded again while the pass ran outside the lock survives it.
+type parkedEntry struct {
+	ref ParkedReference
+	seq uint64
+}
+
 type rebindLedger struct {
-	mu       sync.Mutex
-	byTarget  map[string][]ParkedReference
-	size      int
-	compactAt int // 0 means parkedLedgerCompactAt
+	mu         sync.Mutex
+	byTarget   map[string][]parkedEntry
+	seq        uint64
+	size       int
+	compactAt  int // 0 means parkedLedgerCompactAt
+	compacting bool
 }
 
 // parkedLedgerCompactAt bounds a ledger whose entries are never read: past it,
-// recording drops every entry the graph has moved past, and the next
-// compaction waits until the ledger has doubled.
+// a background pass drops every entry the graph has moved past, and the next
+// pass waits until the ledger has doubled.
 const parkedLedgerCompactAt = 1 << 16
 
 // parkedLedgers maps a store to its ledger. A store is keyed weakly, so a
@@ -74,7 +90,7 @@ func ledgerFor(g graph.Store, create bool) *rebindLedger {
 	if !create {
 		return nil
 	}
-	v, loaded := parkedLedgers.LoadOrStore(key, &rebindLedger{byTarget: make(map[string][]ParkedReference)})
+	v, loaded := parkedLedgers.LoadOrStore(key, &rebindLedger{byTarget: make(map[string][]parkedEntry)})
 	if !loaded {
 		runtime.AddCleanup(p, func(key weak.Pointer[byte]) { parkedLedgers.Delete(key) }, key)
 	}
@@ -97,25 +113,62 @@ func recordParkedReferences(g graph.Store, batch []graph.EdgeReindex) {
 				return
 			}
 			ledger.mu.Lock()
-			defer ledger.mu.Unlock()
 		}
-		ledger.byTarget[r.OldTo] = append(ledger.byTarget[r.OldTo], ParkedReference{
-			FromID: e.From, Kind: e.Kind, FilePath: e.FilePath, Line: e.Line, Placeholder: e.To,
+		ledger.seq++
+		ledger.byTarget[r.OldTo] = append(ledger.byTarget[r.OldTo], parkedEntry{
+			ref: ParkedReference{FromID: e.From, Kind: e.Kind, FilePath: e.FilePath, Line: e.Line, Placeholder: e.To},
+			seq: ledger.seq,
 		})
 		ledger.size++
 	}
-	if ledger != nil && ledger.size > max(ledger.compactAt, parkedLedgerCompactAt) {
-		ledger.size = 0
-		for target, refs := range ledger.byTarget {
-			kept := stillParked(g, refs)
-			if len(kept) == 0 {
-				delete(ledger.byTarget, target)
-				continue
-			}
-			ledger.byTarget[target] = kept
-			ledger.size += len(kept)
+	if ledger == nil {
+		return
+	}
+	var snapshot map[string][]parkedEntry
+	if !ledger.compacting && ledger.size > max(ledger.compactAt, parkedLedgerCompactAt) {
+		ledger.compacting = true
+		snapshot = make(map[string][]parkedEntry, len(ledger.byTarget))
+		for target, entries := range ledger.byTarget {
+			snapshot[target] = append([]parkedEntry(nil), entries...)
 		}
-		ledger.compactAt = 2 * ledger.size
+	}
+	ledger.mu.Unlock()
+	if snapshot != nil {
+		// The edge reads run off the lock and off the writer that recorded.
+		go ledger.compact(g, snapshot)
+	}
+}
+
+func (ledger *rebindLedger) compact(g graph.Reader, snapshot map[string][]parkedEntry) {
+	gone := make(map[string]map[uint64]bool, len(snapshot))
+	for target, entries := range snapshot {
+		if dead := movedPast(g, entries); len(dead) > 0 {
+			gone[target] = dead
+		}
+	}
+	ledger.mu.Lock()
+	defer ledger.mu.Unlock()
+	ledger.compacting = false
+	ledger.prune(gone)
+	ledger.compactAt = 2 * ledger.size
+}
+
+// prune removes the entries gone names, by sequence. Caller holds mu.
+func (ledger *rebindLedger) prune(gone map[string]map[uint64]bool) {
+	for target, dead := range gone {
+		entries := ledger.byTarget[target]
+		var kept []parkedEntry
+		for _, entry := range entries {
+			if !dead[entry.seq] {
+				kept = append(kept, entry)
+			}
+		}
+		ledger.size -= len(entries) - len(kept)
+		if len(kept) == 0 {
+			delete(ledger.byTarget, target)
+		} else {
+			ledger.byTarget[target] = kept
+		}
 	}
 }
 
@@ -127,45 +180,109 @@ func ParkedReferences(g graph.Store, target string) []ParkedReference {
 		return nil
 	}
 	ledger.mu.Lock()
-	defer ledger.mu.Unlock()
-	refs := ledger.byTarget[target]
-	if len(refs) == 0 {
+	entries := append([]parkedEntry(nil), ledger.byTarget[target]...)
+	ledger.mu.Unlock()
+	if len(entries) == 0 {
 		return nil
 	}
-	kept := stillParked(g, refs)
-	ledger.size -= len(refs) - len(kept)
-	if len(kept) == 0 {
-		delete(ledger.byTarget, target)
-		return nil
+	dead := movedPast(g, entries)
+	if len(dead) > 0 {
+		ledger.mu.Lock()
+		ledger.prune(map[string]map[uint64]bool{target: dead})
+		ledger.mu.Unlock()
 	}
-	ledger.byTarget[target] = kept
-	return append([]ParkedReference(nil), kept...)
+	var out []ParkedReference
+	seen := make(map[ParkedReference]bool, len(entries))
+	for _, entry := range entries {
+		if !dead[entry.seq] && !seen[entry.ref] {
+			seen[entry.ref] = true
+			out = append(out, entry.ref)
+		}
+	}
+	return out
 }
 
-// stillParked keeps the references whose edge g still holds on the same
-// placeholder, once each.
-func stillParked(g graph.Reader, refs []ParkedReference) []ParkedReference {
-	var kept []ParkedReference
-	seen := make(map[ParkedReference]bool, len(refs))
+// movedPast returns the sequences of the entries whose edge g no longer holds
+// on the placeholder. The line is not compared: a caller re-indexed while its
+// reference waits can move the call without rebinding it.
+func movedPast(g graph.Reader, entries []parkedEntry) map[uint64]bool {
+	dead := make(map[uint64]bool)
 	byFrom := make(map[string][]*graph.Edge)
-	for _, ref := range refs {
-		if seen[ref] {
-			continue
-		}
-		seen[ref] = true
+	for _, entry := range entries {
+		ref := entry.ref
 		out, ok := byFrom[ref.FromID]
 		if !ok {
 			out = g.GetOutEdges(ref.FromID)
 			byFrom[ref.FromID] = out
 		}
+		parked := false
 		for _, e := range out {
-			if e != nil && e.To == ref.Placeholder && e.Kind == ref.Kind && e.Line == ref.Line {
-				kept = append(kept, ref)
+			if e != nil && e.To == ref.Placeholder && e.Kind == ref.Kind {
+				parked = true
 				break
 			}
 		}
+		if !parked {
+			dead[entry.seq] = true
+		}
 	}
-	return kept
+	return dead
+}
+
+// PersistedParkedReferences returns the references a restub parked off
+// target that resolution has not processed yet, read from the restub stash on
+// the edge (restub_prev_to). Unlike the ledger it survives a restart. It reads
+// only target's own placeholders: its unresolved-name forms and, for a Go
+// function or type with a known module path, its Go module placeholder.
+func PersistedParkedReferences(g graph.Store, target *graph.Node, goModule string) []ParkedReference {
+	if g == nil || target == nil {
+		return nil
+	}
+	ids := graph.UnresolvedNameCandidateIDs(target)
+	if spec := goModuleSpec(target, goModule); spec != "" {
+		ids = append(ids, graph.UnresolvedMarker+"extern::"+spec)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var out []ParkedReference
+	for placeholder, incoming := range g.GetInEdgesByNodeIDs(ids) {
+		for _, e := range incoming {
+			if e != nil && graph.RestubPrevTo(e) == target.ID {
+				out = append(out, ParkedReference{FromID: e.From, Kind: e.Kind, FilePath: e.FilePath, Line: e.Line, Placeholder: placeholder})
+			}
+		}
+	}
+	return out
+}
+
+// goModuleSpec is the go_import spec a cross-repository call to n carries, as
+// the Go module restub parks it.
+func goModuleSpec(n *graph.Node, module string) string {
+	if module == "" || n.Language != "go" || n.Name == "" ||
+		(n.Kind != graph.KindFunction && n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
+		return ""
+	}
+	dir := path.Dir(n.FilePath)
+	if dir != n.RepoPrefix && !strings.HasPrefix(dir, n.RepoPrefix+"/") {
+		return ""
+	}
+	return module + strings.TrimPrefix(dir, n.RepoPrefix) + "::" + n.Name
+}
+
+// ForgetParkedReferencesForTest drops g's ledger, as a restart does.
+func ForgetParkedReferencesForTest(g graph.Store) {
+	if key, _, ok := ledgerKey(g); ok {
+		parkedLedgers.Delete(key)
+	}
+}
+
+// GoModulePath returns the Go module path of a tracked repository, or "".
+func (mi *MultiIndexer) GoModulePath(repoPrefix string) string {
+	if mi == nil {
+		return ""
+	}
+	return mi.trackedGoModules()[repoPrefix]
 }
 
 // applyParkingReindexes writes a restub batch and records what it parked,

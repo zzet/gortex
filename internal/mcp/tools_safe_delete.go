@@ -417,9 +417,9 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	// not an incoming edge of it until resolution binds it again. force
 	// overrides it like any other reference.
 	if !force {
-		deleting := []string{id}
+		deleting := []*graph.Node{currentNode}
 		for _, item := range pending[1:] {
-			deleting = append(deleting, item.node.ID)
+			deleting = append(deleting, item.node)
 		}
 		if parked := s.parkedReferences(deleting); len(parked) > 0 {
 			return pendingRebindRefusal(parked), nil

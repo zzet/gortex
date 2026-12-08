@@ -93,3 +93,13 @@ func HasRestubProvenance(e *Edge) bool {
 	_, ok := e.Meta[metaRestubPrevTo]
 	return ok
 }
+
+// RestubPrevTo returns the target e held before a restub parked it, while
+// resolution has not processed e yet, or "".
+func RestubPrevTo(e *Edge) string {
+	if e == nil || e.Meta == nil {
+		return ""
+	}
+	prev, _ := e.Meta[metaRestubPrevTo].(string)
+	return prev
+}

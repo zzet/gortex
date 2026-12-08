@@ -149,10 +149,11 @@ func repositoryReindexRefusal(repos []string) *mcp.CallToolResult {
 // maxReportedParked bounds the parked references a refusal lists.
 const maxReportedParked = 20
 
-// parkedReferences returns the references a re-index parked off any of ids
-// that still wait to be bound again, from every store the server's indexers
-// write.
-func (s *Server) parkedReferences(ids []string) []indexer.ParkedReference {
+// parkedReferences returns the references a re-index parked off any of
+// nodes that still wait to be bound again, from every store the server's
+// indexers write: the in-memory ledger, and on a miss the restub stash the
+// edges carry, which also covers a re-index a restart interrupted.
+func (s *Server) parkedReferences(nodes []*graph.Node) []indexer.ParkedReference {
 	stores := []graph.Store{s.graph}
 	for _, idx := range s.reindexIndexers() {
 		stores = append(stores, idx.Graph())
@@ -165,8 +166,12 @@ func (s *Server) parkedReferences(ids []string) []indexer.ParkedReference {
 			continue
 		}
 		seen[store] = true
-		for _, id := range ids {
-			out = append(out, indexer.ParkedReferences(store, id)...)
+		for _, n := range nodes {
+			parked := indexer.ParkedReferences(store, n.ID)
+			if len(parked) == 0 {
+				parked = indexer.PersistedParkedReferences(store, n, s.multiIndexer.GoModulePath(n.RepoPrefix))
+			}
+			out = append(out, parked...)
 		}
 	}
 	return out
