@@ -1604,6 +1604,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		if ctx.Err() != nil {
 			result.Partial = true
 			result.AbortReason = ctx.Err().Error()
+			result.BoundReason = semantic.EnrichBoundBudget
 		}
 		if p.logger != nil {
 			didOpens, reopenedFiles, docEvictions, peakOpenDocs := session.stats()
@@ -2212,6 +2213,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		// graph and counted; only the un-visited remainder was skipped.
 		result.Partial = true
 		result.AbortReason = ctx.Err().Error()
+		result.BoundReason = semantic.EnrichBoundBudget
 		p.logger.Warn("LSP enrich: pass cancelled at deadline; completed work already landed",
 			zap.String("repo_prefix", repoPrefix),
 			zap.Int("edges_confirmed", result.EdgesConfirmed),

@@ -132,7 +132,9 @@ func (p *Provider) retryDeferredReferences(ctx context.Context, absRoot, repoPre
 // markContentModifiedLoss marks the pass partial when any request it sent
 // ended ContentModified and was never answered on a later attempt. The edges
 // behind such a request stay unconfirmed, and a pass reported complete would
-// write the completion marker and keep the next pass from asking again.
+// write the completion marker and keep the next pass from asking again. The
+// bound reason is content_modified, not budget, so index_health does not
+// advise a longer deadline; a deadline that also cuts the pass overrides it.
 func (p *Provider) markContentModifiedLoss(repoPrefix string, result *semantic.EnrichResult) {
 	n := p.reqStats.contentModifiedUnanswered()
 	if n <= 0 {
@@ -148,5 +150,6 @@ func (p *Provider) markContentModifiedLoss(repoPrefix string, result *semantic.E
 	if !result.Partial {
 		result.Partial = true
 		result.AbortReason = reason
+		result.BoundReason = semantic.EnrichBoundContentModified
 	}
 }

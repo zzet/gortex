@@ -106,6 +106,8 @@ func TestLSP_Enrich_ReferencesContentModifiedForeverMarksPartial(t *testing.T) {
 	assert.Equal(t, graph.OriginTextMatched, edge.Origin, "an unanswered request confirms nothing")
 	assert.True(t, r.Partial, "a lost request must not read as a complete pass")
 	assert.Contains(t, r.AbortReason, "ContentModified")
+	assert.Equal(t, semantic.EnrichBoundContentModified, r.BoundReason,
+		"a pass that finished in time must not read as cut by its deadline")
 	assert.Equal(t, int64(1), p.reqStats.contentModifiedUnanswered())
 }
 
@@ -130,6 +132,7 @@ func TestLSP_Enrich_HoverContentModifiedMarksPartial(t *testing.T) {
 	require.Positive(t, calls.Load(), "the sweep must have asked hover")
 	assert.True(t, r.Partial)
 	assert.Contains(t, r.AbortReason, "ContentModified")
+	assert.Equal(t, semantic.EnrichBoundContentModified, r.BoundReason)
 }
 
 // A pass whose server never answers ContentModified is unchanged.

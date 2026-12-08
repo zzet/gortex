@@ -82,10 +82,13 @@ in-flight request when an open document changes and answer it with
 three times when that happens. A reference-confirmation request that is
 still cancelled after that is asked again once the concurrent part of the
 pass has stopped opening and closing documents. A request that never gets
-an answer marks the pass `partial`, with the count in `abort_reason`:
-`index_health` reports the enrichment as incomplete, no completion marker
-is written, and the deferred enrichment path keeps the repository pending
-so a later pass asks again. `ty` keeps the `didOpen` / `didClose`
+an answer marks the pass `partial`, with the count in `abort_reason` and
+`bound_reason: content_modified`: `index_health` reports the enrichment as
+incomplete and advises re-running it (a longer
+`GORTEX_LSP_ENRICH_TIMEOUT` does not help, since the pass finished in
+time), no completion marker is written, and the deferred enrichment path
+keeps the repository pending so a later pass asks again. A pass that is
+also cut by its deadline reports `bound_reason: budget`. `ty` keeps the `didOpen` / `didClose`
 document lifecycle: it does not notice on-disk edits to a file that was
 never opened, so `GORTEX_LSP_OPEN_DOCS=off` would let it answer from
 stale text.
