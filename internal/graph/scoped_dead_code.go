@@ -1,6 +1,9 @@
 package graph
 
-import "iter"
+import (
+	"iter"
+	"strings"
+)
 
 // DeadCodeCandidateExclusions removes only declarations already ineligible for
 // dead-code reporting. This is a conservative accelerator: backends may retain
@@ -53,6 +56,17 @@ type ScopedDeadCodeReader interface {
 type FilteredScopedDeadCodeReader interface {
 	DeadCodeCandidatesInReposFiltered(kinds []NodeKind, incoming map[NodeKind][]EdgeKind, prefixes []string, filter OutlineEdgeFilter) ([]*Node, error)
 	IfaceImplementsRowsInReposFiltered(prefixes []string, filter OutlineEdgeFilter) ([]IfaceImplementsRow, error)
+}
+
+// IsOwnBindingMemberOf reports whether e only attaches one of target's own
+// bindings to it: a member_of edge into a function or method from a node whose
+// ID is "<target-id>#..." (a local, a closure or a type parameter). Such an
+// edge records where the binding is declared, so dead-code analysis does not
+// count it as a use of the function or method. Every candidate path applies it.
+func IsOwnBindingMemberOf(e *Edge, target *Node) bool {
+	return e != nil && target != nil && e.Kind == EdgeMemberOf &&
+		(target.Kind == KindFunction || target.Kind == KindMethod) &&
+		strings.HasPrefix(e.From, target.ID+"#")
 }
 
 var _ ScopedDeadCodeReader = (*Graph)(nil)

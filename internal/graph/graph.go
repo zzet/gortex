@@ -1883,7 +1883,7 @@ func (g *Graph) deadCodeCandidates(allowedNodeKinds []NodeKind, allowedInEdgeKin
 			incoming := g.GetInEdges(n.ID)
 			dead := true
 			for _, e := range incoming {
-				if e == nil {
+				if e == nil || IsOwnBindingMemberOf(e, n) {
 					continue
 				}
 				if filtering && !filter.Allows(e, g.GetNode(e.From), n) {
