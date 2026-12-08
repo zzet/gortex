@@ -1382,6 +1382,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 				zap.Duration("elapsed", time.Since(applyStart)))
 		}
 
+		// One site record per package: a pair's uses can span chunks.
+		useSites := newGoUseSites(resolvedUses)
 		const goUseApplyChunkSize = 512
 		for chunkStart := 0; chunkStart < len(resolvedUses); chunkStart += goUseApplyChunkSize {
 			if err := ctx.Err(); err != nil {
@@ -1442,11 +1444,11 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 					// External: claim a resolver-stub edge if one exists, else add
 					// a fresh edge. Internal: confirm or add as before.
 					if use.external != nil {
-						if upgraded := externals.claimAndUpgradeProjectedStub(use.callerID, use.external, use.targetNodeID, use.line); upgraded != nil {
+						if upgraded := externals.claimAndUpgradeProjectedStub(use.external, use.site(), useSites); upgraded != nil {
 							result.EdgesConfirmed++
 							continue
 						}
-						existing := candidates.EndpointKind(use.callerID, use.targetNodeID, use.kind)
+						existing := useSites.pick(use.site(), candidates.EndpointKindEdges(use.callerID, use.targetNodeID, use.kind))
 						if existing != nil {
 							if existing.Confidence < 1.0 {
 								semantic.ConfirmEdge(existing, p.Name())
@@ -1465,7 +1467,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						continue
 					}
 
-					existing := candidates.EndpointKind(use.callerID, use.targetNodeID, use.kind)
+					existing := useSites.pick(use.site(), candidates.EndpointKindEdges(use.callerID, use.targetNodeID, use.kind))
 					if existing != nil {
 						if existing.Confidence < 1.0 {
 							semantic.ConfirmEdge(existing, p.Name())
@@ -2661,11 +2663,11 @@ func fileHasLineDirective(file *ast.File) bool {
 }
 
 // sortResolvedGoUses puts a package's uses in source order. TypesInfo.Uses
-// is a map, and the apply keeps the first use of a caller/target/kind as the
-// edge (later uses of the same pair confirm it): without an order, which
-// line a new edge carries, and which resolver stub an external use claims,
-// changed from one pass to the next over identical source. The earliest use
-// wins now, in every pass and in a whole index alike.
+// is a map, and the apply writes or confirms one edge per use line of a
+// caller/target/kind (goUseSites.pick): without an order, which resolver
+// stub an external use claims, and which edge at no use's line a use
+// confirms, changed from one pass to the next over identical source. The
+// earlier use claims first now, in every pass and in a whole index alike.
 func sortResolvedGoUses(uses []resolvedGoUse) {
 	sort.Slice(uses, func(i, j int) bool {
 		a, b := uses[i], uses[j]
@@ -2683,6 +2685,81 @@ func sortResolvedGoUses(uses []resolvedGoUse) {
 		}
 		return a.kind < b.kind
 	})
+}
+
+// goUseSite is an edge's identity: caller, target, kind, file and line.
+type goUseSite struct {
+	from, to string
+	kind     graph.EdgeKind
+	file     string
+	line     int
+}
+
+func (u resolvedGoUse) site() goUseSite {
+	return goUseSite{from: u.callerID, to: u.targetNodeID, kind: u.kind, file: u.graphPath, line: u.line}
+}
+
+// goUseSites records, for one package's apply, which edge each use took. An
+// edge is keyed by its site rather than its pointer: each apply chunk reads
+// its candidates again, and SQLite hands out new pointers.
+type goUseSites struct {
+	// taken holds the site of every use, and of every edge a use took
+	// from another line, so no use takes the edge at another use's line.
+	taken map[goUseSite]struct{}
+	// took maps a use site to the site of the edge it took from another
+	// line, so a second use at the same site (B(B(1))) takes it again
+	// instead of adding an edge of its own.
+	took map[goUseSite]goUseSite
+}
+
+func newGoUseSites(uses []resolvedGoUse) *goUseSites {
+	sites := &goUseSites{taken: make(map[goUseSite]struct{}, len(uses)), took: make(map[goUseSite]goUseSite)}
+	for _, use := range uses {
+		sites.taken[use.site()] = struct{}{}
+	}
+	return sites
+}
+
+// pick returns the edge among edges (one caller, target and kind) the use at
+// site takes: the one at the use's own file and line; else the one an
+// earlier use at this site took; else the first by file and line that stands
+// at no use's site and that no other use took, which it takes now. An edge's
+// site counts with the use's target, so a resolver stub the use would
+// upgrade is judged where it will stand. nil means the use takes none.
+//
+// One edge per use line follows the AST extractors, whose edges are keyed by
+// file and line too: a caller using a target on three lines keeps three
+// edges, each confirmed in place.
+func (s *goUseSites) pick(site goUseSite, edges []*graph.Edge) *graph.Edge {
+	siteOf := func(edge *graph.Edge) goUseSite {
+		return goUseSite{from: edge.From, to: site.to, kind: edge.Kind, file: edge.FilePath, line: edge.Line}
+	}
+	for _, edge := range edges {
+		if edge.FilePath == site.file && edge.Line == site.line {
+			return edge
+		}
+	}
+	if took, ok := s.took[site]; ok {
+		for _, edge := range edges {
+			if siteOf(edge) == took {
+				return edge
+			}
+		}
+	}
+	var free *graph.Edge
+	for _, edge := range edges {
+		if _, taken := s.taken[siteOf(edge)]; taken {
+			continue
+		}
+		if free == nil || edge.FilePath < free.FilePath || (edge.FilePath == free.FilePath && edge.Line < free.Line) {
+			free = edge
+		}
+	}
+	if free != nil {
+		s.taken[siteOf(free)] = struct{}{}
+		s.took[site] = siteOf(free)
+	}
+	return free
 }
 
 // packageMayContainGraphVisibleGoCaller retains packages with a graph-visible
