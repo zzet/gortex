@@ -223,12 +223,12 @@ func TestResolveExtern_PythonSiblingModuleImportEdge(t *testing.T) {
 	assert.Equal(t, "src/shop/pricing.py::apply_discount", e.To)
 }
 
-// A per-name import no definition matches (third-party name, submodule)
-// falls back to its module like the statement-level import edge, instead
-// of a per-name `dep::` stub.
+// A per-name import of a third-party name falls back to its module like
+// the statement-level import edge, instead of a per-name `dep::` stub.
 func TestResolveExtern_PythonUnresolvedFromImportEdgeFallsBackToModule(t *testing.T) {
 	e := pyImport("extern::numpy.linalg.norm::norm")
 	r := seedPythonExternGraph(t, nil, e)
+	r.buildDirIndexes()
 
 	stats := resolvePyExtern(r, e)
 	assert.Equal(t, "external::numpy.linalg", e.To)
@@ -237,8 +237,50 @@ func TestResolveExtern_PythonUnresolvedFromImportEdgeFallsBackToModule(t *testin
 	// Calls keep their per-symbol stub.
 	c := pyCall("extern::numpy.linalg.norm::norm")
 	r = seedPythonExternGraph(t, nil, c)
+	r.buildDirIndexes()
 	resolvePyExtern(r, c)
 	assert.Equal(t, "dep::numpy.linalg.norm::norm", c.To)
+}
+
+// A per-name import of a first-party name that is not a module-level
+// function or class stays unresolved: `external::<mod>` would become
+// `module::pypi:<top>` and record the package as a third-party dependency.
+func TestResolveExtern_PythonLocalPackageNameStaysOffExternal(t *testing.T) {
+	file := func(p string) *graph.Node {
+		return &graph.Node{ID: p, Kind: graph.KindFile, Name: p, FilePath: p}
+	}
+	defs := []*graph.Node{
+		file("app/main.py"),
+		file("pkg/__init__.py"),
+		file("pkg/submodule.py"),
+		file("pkg/consts.py"),
+		file("pkg/widgets.py"),
+		file("scripts/common.py"),
+		file("scripts/tool.py"),
+		{ID: "pkg/consts.py::MAX_SIZE", Kind: graph.KindVariable, Name: "MAX_SIZE", FilePath: "pkg/consts.py"},
+		// pkg/__init__.py re-exports it: `from .widgets import Widget`.
+		{ID: "pkg/widgets.py::Widget", Kind: graph.KindType, Name: "Widget", FilePath: "pkg/widgets.py"},
+		{ID: "scripts/common.py::LIMIT", Kind: graph.KindVariable, Name: "LIMIT", FilePath: "scripts/common.py"},
+	}
+	imp := func(from, target string) *graph.Edge {
+		return &graph.Edge{From: from, To: "unresolved::" + target, Kind: graph.EdgeImports, FilePath: from, Line: 1}
+	}
+	for _, c := range []struct{ name, from, target string }{
+		{"submodule", "app/main.py", "extern::pkg.submodule::submodule"},
+		{"module-level constant", "app/main.py", "extern::pkg.consts.MAX_SIZE::MAX_SIZE"},
+		{"class re-exported by __init__.py", "app/main.py", "extern::pkg.Widget::Widget"},
+		{"sibling script constant", "scripts/tool.py", "extern::common.LIMIT::LIMIT"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := imp(c.from, c.target)
+			r := seedPythonExternGraph(t, defs, e)
+			r.buildDirIndexes()
+
+			stats := resolvePyExtern(r, e)
+			assert.Equal(t, "unresolved::"+c.target, e.To)
+			assert.Equal(t, 1, stats.Unresolved)
+		})
+	}
 }
 
 func TestPythonFromImportModule(t *testing.T) {
