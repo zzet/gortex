@@ -8,7 +8,8 @@ import (
 )
 
 func TestEffectiveInitializationOptions_JdtlsBuildGate(t *testing.T) {
-	spec := &ServerSpec{Command: "jdtls", InitializationOptions: json.RawMessage(jdtlsSafeInitOptions)}
+	spec := SpecByName("jdtls")
+	t.Setenv(TrustAllBuildsEnv, "")
 
 	// Default (gate unset): safe — no autobuild, no import.
 	t.Setenv(JdtlsTrustBuildEnv, "")
