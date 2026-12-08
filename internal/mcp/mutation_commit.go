@@ -152,6 +152,7 @@ type mutationCommitRecord struct {
 	dirtyGeneration     uint64 // a checkout's routed generation; appliedGeneration stays in the ticket's domain
 	checkoutID          string
 	checkoutIncarnation string
+	checkoutSessionID   string // immutable; only bound checkout reads use it
 	errText             string
 	graphReason         string
 
@@ -701,6 +702,32 @@ func (l *mutationCommitLedger) physicalProjectionRecord(entry *projectionEntry) 
 	return nil
 }
 
+// publishedLinkedSymbolProjection binds the live projection to a committed edit
+// in the requesting session's exact checkout incarnation.
+func (l *mutationCommitLedger) publishedLinkedSymbolProjection(entry *projectionEntry, sessionID, checkoutID, incarnation string) bool {
+	if entry.commitSeq == 0 || entry.contentSHA256 == "" || sessionID == "" || incarnation == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.ordered) - 1; i >= 0; i-- {
+		record := l.ordered[i]
+		if !record.isPhysicalCommit() || record.checkoutSessionID != sessionID {
+			continue
+		}
+		record.mu.RLock()
+		match := record.commitSeq == entry.commitSeq && record.disk == mutationDiskCommitted &&
+			record.checkoutID == checkoutID && record.checkoutIncarnation == incarnation &&
+			record.contentSHA256 == entry.contentSHA256 && record.fileProjection.Value() == entry &&
+			record.readbackExact && record.graph == mutationGraphPending && record.reindexReceipt != ""
+		record.mu.RUnlock()
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // publishedVersion reports whether entry is the projection a recorded physical
 // tool commit published, or a checked read copy of that commit's version: the
 // copy keeps the commit's sequence and its raw-byte SHA-256, and the record is
@@ -847,6 +874,7 @@ func (s *Server) beginMutationCommit(ctx context.Context, tool, mutationID, fing
 	if state := checkoutMutationFromContext(ctx); state != nil {
 		record.checkoutID = state.checkoutID
 		record.checkoutIncarnation = state.incarnation
+		record.checkoutSessionID = SessionIDFromContext(ctx)
 	}
 	s.pendingSourceFiles.register(record)
 	s.mutationCommits.put(record)

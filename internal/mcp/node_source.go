@@ -180,7 +180,13 @@ func (s *Server) readNodeSource(ctx context.Context, node *graph.Node, absPath s
 		return nodeSource{}, err
 	}
 	var entry *projectionEntry
-	if facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
+	if view := requestViewFromContext(ctx); view != nil && view.linkedSymbolSource != nil {
+		selected := view.linkedSymbolSource
+		if node.ID != selected.node.ID || key != selected.entry.key {
+			return nodeSource{}, errProjectedSourceMoved
+		}
+		entry = selected.entry
+	} else if facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
 		facts.mu.RLock()
 		entry = facts.entries[key]
 		facts.mu.RUnlock()
