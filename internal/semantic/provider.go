@@ -196,7 +196,7 @@ type EnrichResult struct {
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
 	// Unresponsive reports that the language server did not work for this
-	// workspace (see EnrichResult.Unresponsive).
+	// workspace (see EnrichmentStatus.Unresponsive).
 	Unresponsive bool `json:"unresponsive,omitempty"`
 	// Compiler is the compiler-context work of a go/packages-backed pass:
 	// loads, type-checked packages and compiled files, and the load scope.
