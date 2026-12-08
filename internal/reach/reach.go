@@ -1001,6 +1001,10 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 	truncated := false
 	edgesRemaining := maxLookupEdges
 	visited := map[string]struct{}{seedID: {}}
+	// unlistedFiles holds files walked as wiring at an earlier depth. A call
+	// from one of them at a later depth still lists it there, as a
+	// module-level caller, without walking it again.
+	unlistedFiles := make(map[string]struct{})
 	current := []string{seedID}
 	for depth := 1; depth <= 3 && len(current) > 0; depth++ {
 		if ctx.Err() != nil || edgesRemaining <= 0 {
@@ -1047,8 +1051,19 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 					continue
 				}
 				if _, seen := visited[e.From]; seen {
-					if i, ok := levelCand[e.From]; ok && e.Kind == graph.EdgeCalls && cands[i].kind != graph.EdgeCalls {
-						cands[i].conf, cands[i].kind = e.Confidence, e.Kind
+					if e.Kind != graph.EdgeCalls {
+						continue
+					}
+					if i, ok := levelCand[e.From]; ok {
+						if cands[i].kind != graph.EdgeCalls {
+							cands[i].conf, cands[i].kind = e.Confidence, e.Kind
+						}
+						continue
+					}
+					if _, ok := unlistedFiles[e.From]; ok {
+						delete(unlistedFiles, e.From)
+						levelCand[e.From] = len(cands)
+						cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind})
 					}
 					continue
 				}
@@ -1078,7 +1093,13 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 		slot := depth - 1
 		for _, c := range cands {
 			row, ok := kinds[c.from]
-			if !ok || !TierNode(row.Kind, c.kind) {
+			if !ok {
+				continue
+			}
+			if !TierNode(row.Kind, c.kind) {
+				if row.Kind == graph.KindFile {
+					unlistedFiles[c.from] = struct{}{}
+				}
 				continue
 			}
 			result[slot].IDs = append(result[slot].IDs, c.from)

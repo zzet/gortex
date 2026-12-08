@@ -174,3 +174,53 @@ func TestAnalyzeImpact_ModuleLevelCallerSharesHeuristicFilter(t *testing.T) {
 		})
 	}
 }
+
+// A file first reached at depth 1 through wiring (a module-level reference to
+// the seed, or an import of it) is walked there without being listed. Its
+// module-level call into a depth-1 caller still lists it at depth 2.
+func TestAnalyzeImpact_ModuleLevelCallerFirstReachedAsWiring(t *testing.T) {
+	for _, via := range []graph.EdgeKind{graph.EdgeReferences, graph.EdgeImports} {
+		build := func() ([]*graph.Node, []*graph.Edge) {
+			return []*graph.Node{
+				{ID: "lib.py", Kind: graph.KindFile, FilePath: "lib.py"},
+				{ID: "tools.py", Kind: graph.KindFile, FilePath: "tools.py"},
+				{ID: "lib.py::leaf", Kind: graph.KindFunction, Name: "leaf", FilePath: "lib.py"},
+				{ID: "lib.py::mid", Kind: graph.KindFunction, Name: "mid", FilePath: "lib.py"},
+			}, []*graph.Edge{
+				{From: "tools.py", To: "lib.py::leaf", Kind: via, Confidence: 0.9, Line: 1},
+				{From: "lib.py::mid", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+				{From: "tools.py", To: "lib.py::mid", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+			}
+		}
+		mem := graph.New()
+		live := graph.New()
+		for _, g := range []*graph.Graph{mem, live} {
+			nodes, edges := build()
+			for _, n := range nodes {
+				g.AddNode(n)
+			}
+			for _, e := range edges {
+				g.AddEdge(e)
+			}
+		}
+		s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "impact.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		nodes, edges := build()
+		s.AddBatch(nodes, edges)
+
+		for name, r := range map[string]graph.Reader{"reach": mem, "live": liveImpactReader{live}, "sqlite": s} {
+			t.Run(string(via)+"/"+name, func(t *testing.T) {
+				got := AnalyzeImpact(r, []string{"lib.py::leaf"}, nil, nil)
+				if ids, want := sortedIDs(got.ByDepth[1]), []string{"lib.py::mid"}; !slices.Equal(ids, want) {
+					t.Fatalf("depth 1 = %v, want %v", ids, want)
+				}
+				if ids, want := sortedIDs(got.ByDepth[2]), []string{"tools.py"}; !slices.Equal(ids, want) {
+					t.Fatalf("depth 2 = %v, want %v", ids, want)
+				}
+			})
+		}
+	}
+}
