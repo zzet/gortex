@@ -2267,6 +2267,12 @@ func (mi *MultiIndexer) RunPreEnrichResolve(ctx context.Context, scope map[strin
 // RunPreEnrichResolveFiles preserves an exact warm-reconcile frontier through
 // same-repository and cross-repository resolution. A restart that reparsed one
 // file must not promote that delta to every unresolved edge in its repository.
+//
+// The one exception is a frontier whose incoming references are too many to
+// admit: the exact pass would drop them, leaving every caller into the changed
+// files unresolved. That frontier runs the whole-graph pass instead, chosen by
+// a preflight before the exact pass reads anything, or after it when the pass
+// itself reports the refusal.
 func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) error {
 	pending := mi.warmResolutionPasses(nil)
 	for _, work := range pending {
@@ -2279,9 +2285,34 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	incomingRefused := false
 	if len(files) > 0 {
-		if stats := mi.runMasterResolveFiles(files, true); stats != nil && (len(stats.DroppedFiles) != 0 || stats.WriteRefused) {
-			return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+		admission, err := resolver.PreflightIncomingFiles(ctx, mi.graph, files, mi.logger)
+		if err != nil && !admission.Refused {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return err
+		}
+		incomingRefused = admission.Refused
+		if !incomingRefused {
+			stats := mi.runMasterResolveFiles(files, true)
+			if stats != nil && (len(stats.DroppedFiles) != 0 || stats.WriteRefused) {
+				return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+			}
+			incomingRefused = stats != nil && stats.IncomingAdmissionRefused
+		}
+		if incomingRefused {
+			mi.logger.Info("startup resolve: incoming references of the changed files exceed the exact-pass bound; running the whole-graph pass",
+				zap.Int("files", len(files)))
+			// The whole-graph pass fires compute-ready at its own boundary;
+			// the call below must not fire it a second time.
+			if onComputeDone != nil {
+				onComputeDone = sync.OnceFunc(onComputeDone)
+			}
+			if err := mi.runMasterResolveHookedContext(ctx, nil, true, onComputeDone); err != nil {
+				return err
+			}
 		}
 	}
 	if err := context.Cause(ctx); err != nil {
@@ -2299,12 +2330,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	if resolutionAffected > 0 {
+	fullCross := incomingRefused || resolutionAffected > 0
+	if !fullCross {
+		stats, admission := mi.runCrossRepoResolveFilesBounded(files)
+		if stats != nil && stats.WriteRefused {
+			return resolver.ErrReindexWriteRefused
+		}
+		fullCross = admission.Refused
+	}
+	if fullCross {
 		if err := mi.runCrossRepoResolveContext(ctx, false); err != nil {
 			return err
 		}
-	} else if stats := mi.runCrossRepoResolveFiles(files); stats != nil && stats.WriteRefused {
-		return resolver.ErrReindexWriteRefused
 	}
 	if err := context.Cause(ctx); err != nil {
 		return err

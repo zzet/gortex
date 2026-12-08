@@ -562,6 +562,23 @@ func (mi *MultiIndexer) runCrossRepoResolveFiles(filePaths []string) *resolver.C
 	return mi.runCrossRepoResolveMutationFiles(filePaths, filePaths)
 }
 
+// runCrossRepoResolveFilesBounded is runCrossRepoResolveFiles plus the incoming
+// leg's admission fact, for a caller that must fall back to the whole-graph
+// pass when the frontier's incoming half was refused for size.
+func (mi *MultiIndexer) runCrossRepoResolveFilesBounded(filePaths []string) (*resolver.CrossRepoStats, resolver.CrossRepoIncomingAdmission) {
+	if len(filePaths) == 0 {
+		return nil, resolver.CrossRepoIncomingAdmission{}
+	}
+	cr := mi.newCrossRepoResolver()
+	if cr == nil {
+		return nil, resolver.CrossRepoIncomingAdmission{}
+	}
+	stats, admission := cr.ResolveMutationFrontiersBounded(filePaths, filePaths, filePaths)
+	mi.finishGoModuleCalls(cr)
+	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
+	return stats, admission
+}
+
 func (mi *MultiIndexer) runCrossRepoResolveMutationFiles(resolutionFiles, materializationFiles []string) *resolver.CrossRepoStats {
 	return mi.runCrossRepoResolveMutationFrontiers(resolutionFiles, materializationFiles, materializationFiles)
 }
