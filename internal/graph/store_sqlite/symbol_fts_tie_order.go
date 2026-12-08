@@ -60,10 +60,9 @@ type symbolFTSQueryer interface {
 // symbolFTSRankSource is one rank-sorted symbol-FTS query: rows of node id,
 // bm25 and rowid in FTS5 rank order, equal scores in rowid order.
 type symbolFTSRankSource interface {
-	// head reads the query's first limit rows.
-	head(ctx context.Context, limit int) ([]symbolFTSRow, error)
-	// scan reads the query without a LIMIT until yield returns false.
-	scan(ctx context.Context, yield func(symbolFTSRow) bool) error
+	// read reads the query with LIMIT limit (none when limit <= 0) until
+	// yield returns false.
+	read(ctx context.Context, limit int, yield func(symbolFTSRow) bool) error
 }
 
 // sqlSymbolFTSRanks is a rank-sorted query without its LIMIT and its binds.
@@ -73,12 +72,12 @@ type sqlSymbolFTSRanks struct {
 	args  []any
 }
 
-func (r sqlSymbolFTSRanks) head(ctx context.Context, limit int) ([]symbolFTSRow, error) {
-	return readSymbolFTSRows(ctx, r.q, r.query+` LIMIT ?`, append(slices.Clip(r.args), limit))
-}
-
-func (r sqlSymbolFTSRanks) scan(ctx context.Context, yield func(symbolFTSRow) bool) error {
-	rows, err := r.q.QueryContext(ctx, r.query, r.args...)
+func (r sqlSymbolFTSRanks) read(ctx context.Context, limit int, yield func(symbolFTSRow) bool) error {
+	query, args := r.query, r.args
+	if limit > 0 {
+		query, args = query+` LIMIT ?`, append(slices.Clip(args), limit)
+	}
+	rows, err := r.q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -100,37 +99,39 @@ func (r sqlSymbolFTSRanks) scan(ctx context.Context, yield func(symbolFTSRow) bo
 
 // symbolFTSRankedHead returns the first n rows of a rank-sorted query in
 // symbol search order, empty node ids included (they count toward the page,
-// as they count toward a LIMIT). The first read asks for symbolFTSTieSlackFor
-// rows past the page. Only when the run of equal scores at the page's end
-// reaches the last row read does it read once more, without a LIMIT, and stop
-// where that run ends: scoring the match is the cost of either read, so the
-// work is at most two queries. complete reports that the query matched no
-// more than n rows.
+// as they count toward a LIMIT). The first read allows symbolFTSTieSlackFor
+// rows past the page but stops at the first row after the run of equal scores
+// at the page's end. Only when that run reaches the read's last row does it
+// read once more, without a LIMIT, to the end of the run: scoring the match is
+// the cost of either read, so the work is at most two queries. complete
+// reports that the query matched no more than n rows.
 func symbolFTSRankedHead(ctx context.Context, src symbolFTSRankSource, n int) ([]symbolFTSRow, bool, error) {
 	if n <= 0 {
 		return nil, false, ctx.Err()
 	}
+	var rows []symbolFTSRow
+	runEnded := false
+	// The boundary is the read's own row n, so a write between the two reads
+	// cannot leave a run half read.
+	take := func(row symbolFTSRow) bool {
+		if len(rows) >= n && row.score != rows[n-1].score {
+			runEnded = true
+			return false
+		}
+		rows = append(rows, row)
+		return true
+	}
 	fetch := n + symbolFTSTieSlackFor(n)
-	rows, err := src.head(ctx, fetch)
-	if err != nil {
+	if err := src.read(ctx, fetch, take); err != nil {
 		return nil, false, err
 	}
-	exhausted := len(rows) < fetch
-	if !exhausted && rows[len(rows)-1].score == rows[n-1].score {
-		// The boundary comes from this read's own row n, so a write between
-		// the two reads cannot leave a run half read.
-		rows, exhausted = nil, true
-		err = src.scan(ctx, func(row symbolFTSRow) bool {
-			if len(rows) >= n && row.score != rows[n-1].score {
-				exhausted = false
-				return false
-			}
-			rows = append(rows, row)
-			return true
-		})
-		if err != nil {
+	exhausted := !runEnded && len(rows) < fetch
+	if !runEnded && len(rows) == fetch {
+		rows = nil
+		if err := src.read(ctx, 0, take); err != nil {
 			return nil, false, err
 		}
+		exhausted = !runEnded
 	}
 	slices.SortFunc(rows, compareSymbolFTSRows)
 	complete := exhausted && len(rows) <= n

@@ -225,21 +225,22 @@ func TestSymbolFTSPathTieOrderIgnoresInsertionHistory(t *testing.T) {
 }
 
 // stubSymbolFTSRanks serves rows in FTS5 rank order (score, then rowid) and
-// counts the reads symbolFTSRankedHead makes.
+// records how many rows each read handed out.
 type stubSymbolFTSRanks struct {
-	rows                  []symbolFTSRow
-	heads, scans, scanned int
+	rows    []symbolFTSRow
+	limits  []int
+	scanned []int
 }
 
-func (s *stubSymbolFTSRanks) head(_ context.Context, limit int) ([]symbolFTSRow, error) {
-	s.heads++
-	return slices.Clone(s.rows[:min(limit, len(s.rows))]), nil
-}
-
-func (s *stubSymbolFTSRanks) scan(_ context.Context, yield func(symbolFTSRow) bool) error {
-	s.scans++
-	for _, row := range s.rows {
-		s.scanned++
+func (s *stubSymbolFTSRanks) read(_ context.Context, limit int, yield func(symbolFTSRow) bool) error {
+	rows := s.rows
+	if limit > 0 {
+		rows = rows[:min(limit, len(rows))]
+	}
+	s.limits = append(s.limits, limit)
+	s.scanned = append(s.scanned, 0)
+	for _, row := range rows {
+		s.scanned[len(s.scanned)-1]++
 		if !yield(row) {
 			return nil
 		}
@@ -266,17 +267,17 @@ func TestSymbolFTSRankedHeadReadsTiesWhole(t *testing.T) {
 		name         string
 		runs         []int
 		n            int
-		scans        int
-		scanned      int // rows the scan read, when it ran
+		scanned      []int // rows each read handed out; a second entry is the read without a LIMIT
 		wantComplete bool
 	}{
-		{name: "boundary run inside the slack", runs: []int{5, 10, 200}, n: 10},
-		{name: "boundary run reaches the last row read", runs: []int{5, slack + 10, 50}, n: 10, scans: 1, scanned: 5 + slack + 10 + 1},
-		{name: "boundary run far longer than the first read", runs: []int{5, 8 * slack, 50}, n: 10, scans: 1, scanned: 5 + 8*slack + 1},
-		{name: "boundary run to the end of the match", runs: []int{5, 3 * slack}, n: 10, scans: 1, scanned: 5 + 3*slack},
-		{name: "exhausted read of exactly n rows", runs: []int{4, 6}, n: 10, wantComplete: true},
-		{name: "one row more than n", runs: []int{4, 7}, n: 10},
-		{name: "page cut between runs", runs: []int{10, slack + 50}, n: 10},
+		{name: "boundary run inside the slack", runs: []int{5, 10, 200}, n: 10, scanned: []int{16}},
+		{name: "boundary run reaches the last row read", runs: []int{5, slack + 10, 50}, n: 10, scanned: []int{10 + slack, 5 + slack + 10 + 1}},
+		{name: "boundary run far longer than the first read", runs: []int{5, 8 * slack, 50}, n: 10, scanned: []int{10 + slack, 5 + 8*slack + 1}},
+		{name: "boundary run to the end of the match", runs: []int{5, 3 * slack}, n: 10, scanned: []int{10 + slack, 5 + 3*slack}},
+		{name: "exhausted read of exactly n rows", runs: []int{4, 6}, n: 10, scanned: []int{10}, wantComplete: true},
+		{name: "one row more than n", runs: []int{4, 7}, n: 10, scanned: []int{11}},
+		{name: "page cut between runs", runs: []int{10, slack + 50}, n: 10, scanned: []int{11}},
+		{name: "large page reads a quarter page past it", runs: []int{1000, 30, 400}, n: 1024, scanned: []int{1031}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -294,11 +295,11 @@ func TestSymbolFTSRankedHeadReadsTiesWhole(t *testing.T) {
 			if complete != tc.wantComplete {
 				t.Fatalf("complete = %v, want %v", complete, tc.wantComplete)
 			}
-			if src.heads != 1 || src.scans != tc.scans {
-				t.Fatalf("reads: %d heads, %d scans; want 1 head, %d scans", src.heads, src.scans, tc.scans)
+			if !reflect.DeepEqual(src.scanned, tc.scanned) {
+				t.Fatalf("reads handed out %v rows, want %v: each read must stop right after the boundary run", src.scanned, tc.scanned)
 			}
-			if tc.scans > 0 && src.scanned != tc.scanned {
-				t.Fatalf("the scan read %d rows, want %d: it must stop right after the boundary run", src.scanned, tc.scanned)
+			if wantLimit := tc.n + symbolFTSTieSlackFor(tc.n); src.limits[0] != wantLimit || len(src.limits) > 1 && src.limits[1] > 0 {
+				t.Fatalf("read limits %v, want %d then none", src.limits, wantLimit)
 			}
 		})
 	}
