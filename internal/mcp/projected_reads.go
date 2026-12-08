@@ -414,6 +414,15 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 	if !requestViewFromContext(requestCtx).routed() {
 		matches, err := idx.IndexedContentMatchesContext(buildCtx, rel, raw)
 		if err != nil {
+			if registry != nil && expected == nil && errors.Is(err, context.DeadlineExceeded) && requestCtx.Err() == nil {
+				allowance, _ := requestCtx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+				if allowance != nil && allowance.tool == "get_file_summary" {
+					*summary = canonicalSummarySource{
+						indexer: idx, root: root, abs: abs, readPath: readPath, key: key,
+						graphPath: graphPath, stamp: after, bytes: raw, metadataTimeoutRegistry: registry,
+					}
+				}
+			}
 			return nil, err
 		}
 		if matches {
