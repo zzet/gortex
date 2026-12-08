@@ -64,6 +64,7 @@ func TestDotenvVariantFilesDetectAsDotenv(t *testing.T) {
 	for _, path := range []string{
 		".env", ".env.example", ".env.sample", ".env.local", ".env.development",
 		".env.production", ".env.staging", ".env.test", "services/api/.env.example",
+		"prod.env", "deploy/staging.env",
 	} {
 		lang, ok := reg.DetectLanguage(path)
 		assert.True(t, ok, "%s must be detected", path)

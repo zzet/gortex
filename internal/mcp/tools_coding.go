@@ -1530,11 +1530,10 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 			continue
 		}
 
-		// Fast path: use the persistent EdgeTests edges that the
-		// indexer's test-edge pass attached to the graph. A direct
-		// inverse-edge walk is one hop instead of the BFS-on-EdgeCalls
-		// that this tool used to do, and it's exact (no isTestFile
-		// post-filter needed).
+		// Direct testers come from the persistent EdgeTests edges that the
+		// indexer's test-edge pass attached to the graph. Those only link
+		// tests that call the symbol themselves, so the caller walk below
+		// still runs to find tests that reach it through other code.
 		if testers := s.engineFor(ctx).GetTesters(id); len(testers) > 0 {
 			for _, tn := range testers {
 				if tn == nil {
@@ -1548,11 +1547,10 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 					testFiles[tn.FilePath][tn.Name] = true
 				}
 			}
-			continue
 		}
 
-		// Fallback for graphs that haven't been re-indexed since the
-		// EdgeTests pass shipped, or for indirect coverage (depth > 1).
+		// Indirect coverage (depth > 1), and graphs that haven't been
+		// re-indexed since the EdgeTests pass shipped.
 		// Keep metadata: inline tests have an is_test stamp but no test filename.
 		callers := s.engineFor(ctx).GetCallers(id, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
 		for _, cn := range callers.Nodes {

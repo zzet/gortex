@@ -71,6 +71,36 @@ func EmitAnnotationEdge(
 		edge.Meta = map[string]any{"args": trimmed}
 	}
 	result.Edges = append(result.Edges, edge)
+	markDecoratedFrom(result, fromID, line)
+}
+
+// markDecoratedFrom records graph.MetaDecoratedFromLine on the function or
+// method fromID when the annotation at line sits above its StartLine, keeping
+// the smallest such line. Java, C#, Kotlin, PHP, Scala and Swift start a
+// method's range at its annotations, so they leave it unset. The node is
+// searched from the end of result.Nodes because extractors append it just
+// before emitting its annotations.
+func markDecoratedFrom(result *parser.ExtractionResult, fromID string, line int) {
+	for i := len(result.Nodes) - 1; i >= 0; i-- {
+		n := result.Nodes[i]
+		if n == nil || n.ID != fromID {
+			continue
+		}
+		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
+			return
+		}
+		if line <= 0 || line >= n.StartLine {
+			return
+		}
+		if prev := graph.DecoratedFromLine(n); prev > 0 && prev <= line {
+			return
+		}
+		if n.Meta == nil {
+			n.Meta = map[string]any{}
+		}
+		n.Meta[graph.MetaDecoratedFromLine] = line
+		return
+	}
 }
 
 // truncateAnnotationArgs trims surrounding whitespace and caps the
