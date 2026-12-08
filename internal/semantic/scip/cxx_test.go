@@ -63,8 +63,10 @@ func TestIndexerArgsOutputPlaceholder(t *testing.T) {
 //   - a call to that engine method binds to the engine node by name, owner and
 //     kind, and a call to an overloaded engine method binds to nothing;
 //   - the class body declaring its own method does not make the class call it;
-//   - the GENERATED_BODY typedef on the class's line, and the file symbol on
-//     line 1, map to no node.
+//   - the GENERATED_BODY typedef inside the class, and the file symbol on
+//     line 1, map to no node;
+//   - a class the extractor named after its export macro still binds, by the
+//     line its node starts on.
 func TestEnrichFromIndexCxx(t *testing.T) {
 	p := NewProvider("scip-clang", nil, []string{"cpp"}, 120, zap.NewNop())
 
@@ -82,6 +84,9 @@ func TestEnrichFromIndexCxx(t *testing.T) {
 		engineMoveA  = engineCpp + "::ACharacter.Move"
 		engineMoveB  = engineCpp + "::ACharacter.Move_L40"
 		pawnClass    = "engine/Pawn.h::APawn"
+		heroHeader   = "game/Source/Hero.h"
+		heroNode     = heroHeader + "::GAME_API"
+		heroSym      = "cxx . . $ AHero#"
 
 		classSym    = "cxx . . $ AGameChar#"
 		superSym    = "cxx . . $ AGameChar#Super#"
@@ -116,6 +121,8 @@ func TestEnrichFromIndexCxx(t *testing.T) {
 			Meta: map[string]any{"receiver": "ACharacter"}},
 		{ID: engineMoveB, Kind: graph.KindMethod, Name: "Move", FilePath: engineCpp, StartLine: 40, EndLine: 46, Language: "cpp", RepoPrefix: "engine",
 			Meta: map[string]any{"receiver": "ACharacter"}},
+		// The extractor named this class after its export macro, on one line.
+		{ID: heroNode, Kind: graph.KindType, Name: "GAME_API", FilePath: heroHeader, StartLine: 5, EndLine: 5, Language: "cpp", RepoPrefix: "game"},
 		// Another class's Tick in the game: a name alone must not bind to it.
 		{ID: "game/Source/Other.cpp::AOther.Tick", Kind: graph.KindMethod, Name: "Tick", FilePath: "game/Source/Other.cpp", StartLine: 3, EndLine: 9, Language: "cpp", RepoPrefix: "game",
 			Meta: map[string]any{"receiver": "AOther"}},
@@ -147,6 +154,13 @@ func TestEnrichFromIndexCxx(t *testing.T) {
 				},
 				Symbols: []SCIPSymbolInfo{
 					{Symbol: classSym, Relationships: impl(charSym, pawnSym, objectSym)},
+				},
+			},
+			{
+				RelativePath: "Source/Hero.h",
+				Occurrences:  []SCIPOccurrence{def(5, heroSym)},
+				Symbols: []SCIPSymbolInfo{
+					{Symbol: heroSym, Relationships: impl(classSym, charSym, pawnSym, objectSym)},
 				},
 			},
 			{
@@ -186,6 +200,8 @@ func TestEnrichFromIndexCxx(t *testing.T) {
 	assert.Equal(t, []string{engineClass}, out(classNode, graph.EdgeExtends),
 		"only the direct base, and the multi-line engine class rather than its forward declaration")
 	assert.Empty(t, out(classNode, graph.EdgeImplements), "C++ inheritance is not an implements edge")
+	assert.Equal(t, []string{classNode}, out(heroNode, graph.EdgeExtends),
+		"a class node named after its export macro still takes the class's bases, direct only")
 	assert.Equal(t, []string{engineTick}, out(tickNode, graph.EdgeOverrides),
 		"the override binds to the engine method the index never defined")
 	assert.ElementsMatch(t, []string{engineTick, engineJump}, out(tickNode, graph.EdgeCalls),

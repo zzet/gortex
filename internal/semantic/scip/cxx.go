@@ -482,3 +482,15 @@ func implementationRelationships(sym SCIPSymbolInfo, ancestry map[string]map[str
 	}
 	return out
 }
+
+// misnamedCxxType reports whether a type node that starts on a type symbol's
+// definition line is that type under another name. The C++ extractor can name
+// a class after the export macro in front of it ("class GAME_API AHero :
+// public ABase, public IFoo" becomes a type "GAME_API"), but the node still
+// marks where the class is defined, and the compiler's symbol is the
+// authority on what is defined there. A typedef inside the class, such as the
+// Super that GENERATED_BODY() declares, is defined on a later line than the
+// class node starts on and does not qualify.
+func misnamedCxxType(node *graph.Node, s cxxSymbol, line int) bool {
+	return s.isType() && (node.Kind == graph.KindType || node.Kind == graph.KindInterface) && node.StartLine == line
+}

@@ -276,7 +276,7 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 					// interface's member to that class's method.
 					continue
 				}
-				if cxx && node != nil && node.Name != cxxSym.name {
+				if cxx && node != nil && node.Name != cxxSym.name && !misnamedCxxType(node, cxxSym, line) {
 					// The smallest node on a C++ definition line is often
 					// something else: the class around a typedef that
 					// GENERATED_BODY() declares on the same line, or the
