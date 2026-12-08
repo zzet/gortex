@@ -1723,7 +1723,10 @@ func isExportedGoName(name string) bool {
 // requested name whose const node carries no literal but a Meta["const_ref"]
 // is chased to the referenced const's literal value by a bounded fixpoint,
 // so an ALL_CAPS dispatch name that is itself an alias (ALIAS = REAL =
-// "lit") still dereferences. Cycles never progress and are dropped.
+// "lit") still dereferences. Cycles never progress and are dropped. Aliases
+// follow the same ambiguity rule as literals: a name whose const nodes give
+// different values, through literals, aliases or one of each, is dropped, and
+// so is every alias that reaches a dropped name.
 func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 	if len(names) == 0 {
 		return nil
@@ -1738,7 +1741,7 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 	// Bounded passes keep a malicious / cyclic graph from looping. The same
 	// sweep collects Java string-constant fields (see javaFieldVals).
 	idToName := map[string]string{}
-	aliasRef := map[string]string{} // name → referenced const name
+	aliasRefs := map[string]map[string]struct{}{} // name → referenced const names
 	// javaFieldVals collects Java string constants (`static final String`),
 	// which the Java extractor emits as KindField nodes carrying the literal
 	// on Meta["value"] rather than through the queryable constant sidecar.
@@ -1760,7 +1763,10 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 				case n.Kind == graph.KindConstant || n.Kind == graph.KindFunction || n.Kind == graph.KindMethod:
 					idToName[n.ID] = name
 					if ref, ok := n.Meta["const_ref"].(string); ok && ref != "" {
-						aliasRef[name] = ref
+						if aliasRefs[name] == nil {
+							aliasRefs[name] = map[string]struct{}{}
+						}
+						aliasRefs[name][ref] = struct{}{}
 					}
 					// A Java `static final String` is classified KindConstant
 					// but carries its literal on Meta["value"] (the Java
@@ -1783,9 +1789,11 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 	resolveNames(nameSet)
 	for pass := 0; pass < 8; pass++ {
 		pending := map[string]struct{}{}
-		for _, ref := range aliasRef {
-			if _, known := nameSet[ref]; !known {
-				pending[ref] = struct{}{}
+		for _, refs := range aliasRefs {
+			for ref := range refs {
+				if _, known := nameSet[ref]; !known {
+					pending[ref] = struct{}{}
+				}
 			}
 		}
 		if len(pending) == 0 {
@@ -1831,19 +1839,40 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 		ingest(name, v)
 	}
 
-	// Collapse alias chains against the literal map: an alias name with no
-	// literal of its own inherits its referent's resolved literal. Run to the
-	// fixpoint: a productive pass gives at least one more alias a value and
-	// none loses one, so the loop ends, and the converged map does not depend
-	// on the order the range visits aliasRef. A cycle never progresses and
-	// stays absent.
+	// Collapse alias chains against the literal map. A name's value joins its
+	// own literal with the value of every referent: equal values agree, a
+	// different value or a dropped referent drops the name, and a referent
+	// with no value yet adds nothing. A name only moves from no value to one
+	// value to dropped, so the loop ends, and the converged map does not
+	// depend on the order the ranges visit aliasRefs. A cycle with no literal
+	// never progresses and stays absent.
+	drop := func(name string) {
+		delete(out, name)
+		ambiguous[name] = struct{}{}
+	}
 	for {
 		progressed := false
-		for name, ref := range aliasRef {
-			if _, has := out[name]; has {
-				continue
-			}
-			if v, ok := out[ref]; ok && v != "" {
+		for name, refs := range aliasRefs {
+			for ref := range refs {
+				if _, dropped := ambiguous[name]; dropped {
+					break
+				}
+				if _, refDropped := ambiguous[ref]; refDropped {
+					drop(name)
+					progressed = true
+					break
+				}
+				v, ok := out[ref]
+				if !ok || v == "" {
+					continue
+				}
+				if existing, seen := out[name]; seen {
+					if existing != v {
+						drop(name)
+						progressed = true
+					}
+					continue
+				}
 				out[name] = v
 				progressed = true
 			}

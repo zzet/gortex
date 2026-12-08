@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -832,5 +833,103 @@ func TestBuildConstDerefMap_AliasChainIgnoresMapOrder(t *testing.T) {
 
 		// Then the fetch stops 8 hops short of A0 and the name stays absent.
 		assert.NotContains(t, got, "A12")
+	})
+}
+
+// ambiguityGraph builds string consts from (id, name, literal, const_ref)
+// rows; an empty literal or ref is left out.
+func ambiguityGraph(t *testing.T, rows [][4]string) graph.Store {
+	t.Helper()
+	g := graph.New()
+	var values []graph.ConstantValueRow
+	for _, r := range rows {
+		id, name, lit, ref := r[0], r[1], r[2], r[3]
+		file := id[:strings.Index(id, "::")]
+		n := &graph.Node{ID: id, Kind: graph.KindConstant, Name: name, FilePath: file, Language: "go"}
+		if ref != "" {
+			n.Meta = map[string]any{"const_ref": ref}
+		}
+		g.AddNode(n)
+		if lit != "" {
+			values = append(values, graph.ConstantValueRow{NodeID: id, FilePath: file, Value: lit})
+		}
+	}
+	require.NoError(t, g.BulkSetConstantValues("", values))
+	return g
+}
+
+// TestBuildConstDerefMap_AliasesFollowTheAmbiguityRule: a name whose const
+// nodes give different values never dereferences, whether the values come
+// from literals, from aliases, or from one of each.
+func TestBuildConstDerefMap_AliasesFollowTheAmbiguityRule(t *testing.T) {
+	t.Run("two aliases with different referents", func(t *testing.T) {
+		// Given X = A in a.go and X = B in b.go, with A = "a" and B = "b".
+		g := ambiguityGraph(t, [][4]string{
+			{"a.go::X", "X", "", "A"}, {"b.go::X", "X", "", "B"},
+			{"c.go::A", "A", "a", ""}, {"c.go::B", "B", "b", ""},
+		})
+
+		// When X is dereferenced.
+		got := buildConstDerefMap(g, []string{"X"})
+
+		// Then X is ambiguous and absent.
+		assert.NotContains(t, got, "X")
+	})
+
+	t.Run("name ambiguous by literals that also has an alias", func(t *testing.T) {
+		// Given X = "one" in a.go, X = "two" in b.go and X = A in c.go, A = "a".
+		g := ambiguityGraph(t, [][4]string{
+			{"a.go::X", "X", "one", ""}, {"b.go::X", "X", "two", ""},
+			{"c.go::X", "X", "", "A"}, {"d.go::A", "A", "a", ""},
+		})
+
+		// When X is dereferenced.
+		got := buildConstDerefMap(g, []string{"X"})
+
+		// Then the alias does not give the ambiguous name a value.
+		assert.NotContains(t, got, "X")
+	})
+
+	t.Run("literal and alias that disagree", func(t *testing.T) {
+		// Given X = "one" in a.go and X = A in b.go, A = "a".
+		g := ambiguityGraph(t, [][4]string{
+			{"a.go::X", "X", "one", ""}, {"b.go::X", "X", "", "A"},
+			{"c.go::A", "A", "a", ""},
+		})
+
+		// When X is dereferenced.
+		got := buildConstDerefMap(g, []string{"X"})
+
+		// Then the conflict drops X.
+		assert.NotContains(t, got, "X")
+	})
+
+	t.Run("alias of a dropped name", func(t *testing.T) {
+		// Given Y = X, where X = "one" in a.go and X = A in b.go, A = "a".
+		g := ambiguityGraph(t, [][4]string{
+			{"a.go::X", "X", "one", ""}, {"b.go::X", "X", "", "A"},
+			{"c.go::A", "A", "a", ""}, {"d.go::Y", "Y", "", "X"},
+		})
+
+		// When Y is dereferenced.
+		got := buildConstDerefMap(g, []string{"Y"})
+
+		// Then Y does not inherit a value X never had.
+		assert.NotContains(t, got, "Y")
+	})
+
+	t.Run("agreeing literal and aliases", func(t *testing.T) {
+		// Given X = "a" in a.go, X = A in b.go, X = B in c.go, A = B = "a".
+		g := ambiguityGraph(t, [][4]string{
+			{"a.go::X", "X", "a", ""}, {"b.go::X", "X", "", "A"},
+			{"c.go::X", "X", "", "B"}, {"d.go::A", "A", "a", ""},
+			{"d.go::B", "B", "a", ""},
+		})
+
+		// When X is dereferenced.
+		got := buildConstDerefMap(g, []string{"X"})
+
+		// Then every node agrees and X dereferences.
+		assert.Equal(t, "a", got["X"])
 	})
 }
