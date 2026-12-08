@@ -19,28 +19,31 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // ErrUntrustedBuild is returned when a language server that runs the indexed
 // project's build code would start in, or open a document under, a workspace
-// whose build files are not the committed ones, and the operator has not
-// trusted that server's build.
-var ErrUntrustedBuild = errors.New("lsp: language server not used: the workspace's build files are not committed")
+// where the user has not turned it on, or whose build files are not the
+// committed ones.
+var ErrUntrustedBuild = errors.New("lsp: language server not used for this workspace")
 
-// A build file is trusted when its bytes are the ones committed at HEAD: the
-// operator chose to index that repository, and SECURITY.md accepts that
-// indexing a trusted repository runs its build code. A build file that is
-// untracked, ignored, staged-only or modified is not — anything with write
-// access to the tree, an agent session included, could have put it there —
-// so a server that would evaluate it is neither started nor given documents.
+// A server that runs the project's build code is off until the user turns it
+// on (trustsBuild). Once on, this file's check is a second layer: a build file
+// is trusted when its bytes are the ones committed at HEAD. One that is
+// untracked, staged-only or modified is not — anything with write access to
+// the tree, an agent session included, could have put it there — so a server
+// that would evaluate it is neither started nor given documents.
 //
 // The check covers two sets of files. The build files in every directory
 // from the document up to the workspace root are checked on each call, so a
-// file written a moment ago is caught. The build files anywhere else in the
-// workspace (a nested package another one depends on by path) come from a
-// git listing refreshed every buildTrustSnapshotTTL. Every verdict is cached
+// file written a moment ago, or an ignored one, is caught. The build files
+// elsewhere in the workspace (a nested package another one depends on by
+// path) come from a git listing of tracked and untracked, not ignored, files
+// refreshed every buildTrustSnapshotTTL. Every verdict is cached
 // by the file's identity, size and modification time, so the common case —
 // nothing changed — costs a stat per file.
 
@@ -74,11 +77,26 @@ func (p *Provider) buildGateSpec() *ServerSpec {
 	if p.spec != nil {
 		return nil
 	}
+	// A provider configured without a registry spec: gate it as the registry
+	// server for its language, but only for a language every registry server
+	// of which runs project build code (a Python provider may be pyright).
 	for _, lang := range p.languages {
+		var gated *ServerSpec
+		all := true
 		for i := range Servers {
-			if gatesBuild(&Servers[i]) && slices.Contains(Servers[i].Languages, lang) {
-				return &Servers[i]
+			if !slices.Contains(Servers[i].Languages, lang) {
+				continue
 			}
+			if !gatesBuild(&Servers[i]) {
+				all = false
+				break
+			}
+			if gated == nil {
+				gated = &Servers[i]
+			}
+		}
+		if all && gated != nil {
+			return gated
 		}
 	}
 	return nil
@@ -90,28 +108,86 @@ func gatesBuild(spec *ServerSpec) bool {
 }
 
 // buildTrustRefusal decides whether the server may start in root (absPath
-// empty) or open absPath under root. It returns the reason and true when the
-// server runs the project's build, the operator has not trusted it, and
-// either the server runs project source or a build file is not committed.
+// empty) or open absPath under root. A server that runs the project's build
+// is off until the user trusts it (trustsBuild); once trusted, it is still
+// kept away from build files that are not committed. It returns the reason
+// and true when the server must not be used.
 func (p *Provider) buildTrustRefusal(root, absPath string) (string, bool) {
 	spec := p.buildGateSpec()
-	if spec == nil || trustsBuild(spec) || strings.TrimSpace(root) == "" {
+	if spec == nil {
 		return "", false
 	}
-	if spec.RunsProjectSource {
-		reason := fmt.Sprintf("%s skipped: loading the project runs its source code; set %s=1 in the daemon environment to allow it for trusted repositories",
-			spec.Name, spec.TrustBuildEnv)
+	if !trustsBuild(spec, root) {
+		reason := buildTrustOffReason(spec)
 		p.warnBuildTrustRefusal(spec.Name, root, reason)
 		return reason, true
+	}
+	if spec.RunsProjectSource || len(spec.BuildFiles) == 0 || strings.TrimSpace(root) == "" {
+		return "", false
 	}
 	rel := untrustedBuildFile(root, absPath, spec.BuildFiles)
 	if rel == "" {
 		return "", false
 	}
-	reason := fmt.Sprintf("%s skipped: build file %s is not committed or differs from HEAD, and %s would run it; commit it, or set %s=1 in the daemon environment to allow it for trusted repositories",
-		spec.Name, rel, spec.Name, spec.TrustBuildEnv)
+	reason := fmt.Sprintf("%s skipped: build file %s is not committed or differs from HEAD, and %s would run it; it is used here again once the file is committed",
+		spec.Name, rel, spec.Name)
 	p.warnBuildTrustRefusal(spec.Name, root, reason)
 	return reason, true
+}
+
+// buildTrustOffReason is the skip reason for a build-running server the user
+// has not turned on.
+func buildTrustOffReason(spec *ServerSpec) string {
+	what := "it runs the project's build code"
+	if spec.RunsProjectSource {
+		what = "loading a project runs its source code"
+	}
+	return fmt.Sprintf("%s is off: %s, so an agent that can edit the repository could make it run code as you. "+
+		"Turn it on for projects you trust with `gortex config lsp-build-trust project <path>` (or `global`), "+
+		"or set %s=1 in the daemon environment",
+		spec.Name, what, spec.TrustBuildEnv)
+}
+
+// userConfigPath is the user config that holds the build trust settings;
+// swappable in tests.
+var userConfigPath = config.DefaultGlobalConfigPath
+
+// userTrust caches the lsp.build_trust block of the user config, re-read when
+// the file changes. A repository's own .gortex.yaml has no such block.
+var userTrust struct {
+	mu     sync.Mutex
+	path   string
+	mod    time.Time
+	size   int64
+	loaded bool
+	trust  config.LSPBuildTrust
+}
+
+// loadUserBuildTrust returns the user's build trust settings. A missing or
+// unreadable file trusts nothing.
+func loadUserBuildTrust() config.LSPBuildTrust {
+	path := userConfigPath()
+	info, err := os.Stat(path)
+	userTrust.mu.Lock()
+	defer userTrust.mu.Unlock()
+	if err != nil {
+		userTrust.loaded = false
+		return config.LSPBuildTrust{}
+	}
+	if userTrust.loaded && userTrust.path == path && userTrust.size == info.Size() && userTrust.mod.Equal(info.ModTime()) {
+		return userTrust.trust
+	}
+	var doc struct {
+		LSP config.GlobalLSPConfig `yaml:"lsp"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || yaml.Unmarshal(data, &doc) != nil {
+		userTrust.loaded = false
+		return config.LSPBuildTrust{}
+	}
+	userTrust.path, userTrust.mod, userTrust.size, userTrust.loaded = path, info.ModTime(), info.Size(), true
+	userTrust.trust = doc.LSP.BuildTrust
+	return userTrust.trust
 }
 
 // buildTrustWarned remembers the (server, root, reason) triples already
@@ -125,7 +201,7 @@ func (p *Provider) warnBuildTrustRefusal(server, root, reason string) {
 	if _, seen := buildTrustWarned.LoadOrStore(server+"\x00"+root+"\x00"+reason, struct{}{}); seen {
 		return
 	}
-	p.logger.Warn("lsp: language server not used, workspace build files are not committed",
+	p.logger.Warn("lsp: language server not used for this workspace",
 		zap.String("server", server),
 		zap.String("workspace", root),
 		zap.String("reason", reason))
@@ -269,8 +345,13 @@ func headOIDFor(f string) string {
 	return oids[f]
 }
 
+// linkOIDPrefix marks a HEAD entry that is a symbolic link (mode 120000): its
+// blob holds the link's target text, not file content.
+const linkOIDPrefix = "link:"
+
 // parseLsTree reads `git ls-tree -z` output (run with cwd base) into absolute
-// path → blob id. Non-blob entries (trees, submodules) are skipped.
+// path → blob id, with linkOIDPrefix on symbolic links. Non-blob entries
+// (trees, submodules) are skipped.
 func parseLsTree(base string, out []byte) map[string]string {
 	oids := map[string]string{}
 	for _, rec := range bytes.Split(out, []byte{0}) {
@@ -282,7 +363,11 @@ func parseLsTree(base string, out []byte) map[string]string {
 		if len(fields) != 3 || fields[1] != "blob" {
 			continue
 		}
-		oids[filepath.Join(base, filepath.FromSlash(string(name)))] = fields[2]
+		oid := fields[2]
+		if fields[0] == "120000" {
+			oid = linkOIDPrefix + oid
+		}
+		oids[filepath.Join(base, filepath.FromSlash(string(name)))] = oid
 	}
 	return oids
 }
@@ -301,13 +386,25 @@ type buildFileVerdict struct {
 	trusted bool
 	oid     string
 	at      time.Time
+	// target and targetInfo identify what a symbolic link resolved to, so a
+	// change to the target is noticed as well as one to the link.
+	target     string
+	targetInfo os.FileInfo
 }
 
 type buildTrustCache struct {
 	mu        sync.Mutex
 	snapshots map[string]*buildTrustSnapshot
 	verdicts  map[string]buildFileVerdict
-	now       func() time.Time
+	// listing holds the refresh in flight per key, so concurrent opens of
+	// one workspace share a single git listing.
+	listing map[string]*snapshotFlight
+	now     func() time.Time
+}
+
+type snapshotFlight struct {
+	done chan struct{}
+	snap *buildTrustSnapshot
 }
 
 var buildTrust = &buildTrustCache{now: time.Now}
@@ -321,10 +418,24 @@ func (c *buildTrustCache) snapshot(root string, patterns []string, maxAge time.D
 	c.mu.Lock()
 	snap := c.snapshots[key]
 	now := c.now()
-	c.mu.Unlock()
 	if snap != nil && now.Sub(snap.at) < maxAge {
+		c.mu.Unlock()
 		return snap
 	}
+	if f := c.listing[key]; f != nil {
+		// A refresh is already running; its result is at least as new as
+		// this caller needs.
+		c.mu.Unlock()
+		<-f.done
+		return f.snap
+	}
+	f := &snapshotFlight{done: make(chan struct{})}
+	if c.listing == nil {
+		c.listing = map[string]*snapshotFlight{}
+	}
+	c.listing[key] = f
+	c.mu.Unlock()
+
 	snap = listBuildFiles(root, patterns)
 	snap.at = now
 	c.mu.Lock()
@@ -332,7 +443,10 @@ func (c *buildTrustCache) snapshot(root string, patterns []string, maxAge time.D
 		c.snapshots = map[string]*buildTrustSnapshot{}
 	}
 	c.snapshots[key] = snap
+	delete(c.listing, key)
 	c.mu.Unlock()
+	f.snap = snap
+	close(f.done)
 	return snap
 }
 
@@ -377,33 +491,66 @@ func listBuildFiles(root string, patterns []string) *buildTrustSnapshot {
 // resolve is non-nil the id is not known up front: resolve supplies it, and
 // is called only when no cached verdict applies. A missing file is trusted
 // (there is nothing to evaluate); a non-regular one, or one with no committed
-// copy, is not. Verdicts are cached by identity, size and modification time
-// (and by the blob id when it is known up front, so a moved HEAD is noticed);
-// a negative one is re-checked after buildTrustNegativeTTL.
+// copy, is not. A symbolic link is trusted when HEAD records the same link
+// and its target is itself a committed, unchanged file. Verdicts are cached by
+// identity, size and modification time (of the link and its target), and by
+// the blob id when it is known up front, so a moved HEAD is noticed; a
+// negative one is re-checked after buildTrustNegativeTTL.
 func (c *buildTrustCache) fileTrusted(f, oid string, resolve func() string) bool {
-	info, err := os.Stat(f)
+	info, err := os.Lstat(f)
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
+	}
+	target, targetInfo := "", os.FileInfo(nil)
+	if info.Mode()&os.ModeSymlink != 0 {
+		if real, err := filepath.EvalSymlinks(f); err == nil {
+			if ti, err := os.Stat(real); err == nil {
+				target, targetInfo = real, ti
+			}
+		}
 	}
 	now := c.now()
 	c.mu.Lock()
 	v, ok := c.verdicts[f]
 	c.mu.Unlock()
-	if ok && (resolve != nil || v.oid == oid) && os.SameFile(v.info, info) && v.info.Size() == info.Size() &&
-		v.info.ModTime().Equal(info.ModTime()) && (v.trusted || now.Sub(v.at) < buildTrustNegativeTTL) {
+	if ok && (resolve != nil || v.oid == oid) && sameFileState(v.info, info) && v.target == target &&
+		(v.targetInfo == nil) == (targetInfo == nil) && (targetInfo == nil || sameFileState(v.targetInfo, targetInfo)) &&
+		(v.trusted || now.Sub(v.at) < buildTrustNegativeTTL) {
 		return v.trusted
 	}
 	if resolve != nil {
 		oid = resolve()
 	}
-	trusted := info.Mode().IsRegular() && oid != "" && contentMatchesBlob(f, info, oid)
+	trusted := matchesHead(f, info, oid, target, targetInfo)
 	c.mu.Lock()
 	if c.verdicts == nil {
 		c.verdicts = map[string]buildFileVerdict{}
 	}
-	c.verdicts[f] = buildFileVerdict{info: info, trusted: trusted, oid: oid, at: now}
+	c.verdicts[f] = buildFileVerdict{info: info, trusted: trusted, oid: oid, at: now, target: target, targetInfo: targetInfo}
 	c.mu.Unlock()
 	return trusted
+}
+
+func sameFileState(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && a.Mode() == b.Mode()
+}
+
+// matchesHead compares f (lstat info) with HEAD's entry oid.
+func matchesHead(f string, info os.FileInfo, oid, target string, targetInfo os.FileInfo) bool {
+	want, isLink := strings.CutPrefix(oid, linkOIDPrefix)
+	if !isLink {
+		return info.Mode().IsRegular() && oid != "" && contentMatchesBlob(f, info, oid)
+	}
+	if info.Mode()&os.ModeSymlink == 0 || targetInfo == nil || !targetInfo.Mode().IsRegular() {
+		return false
+	}
+	text, err := os.Readlink(f)
+	if err != nil || blobID([]byte(filepath.ToSlash(text)), len(want)) != want {
+		return false
+	}
+	// The link is the committed one; what it points at must be committed too.
+	targetOID := headOIDFor(target)
+	return !strings.HasPrefix(targetOID, linkOIDPrefix) && targetOID != "" && contentMatchesBlob(target, targetInfo, targetOID)
 }
 
 // contentMatchesBlob reports whether f's bytes hash to git blob oid (SHA-1 or
@@ -457,3 +604,19 @@ func resetBuildTrustCache() {
 	buildTrust.verdicts = nil
 	buildTrust.mu.Unlock()
 }
+
+// BuildRunningServers returns the registry servers that run the indexed
+// project's build code and are therefore off until the user trusts them.
+func BuildRunningServers() []*ServerSpec {
+	var out []*ServerSpec
+	for i := range Servers {
+		if gatesBuild(&Servers[i]) {
+			out = append(out, &Servers[i])
+		}
+	}
+	return out
+}
+
+// SpecInstalled reports whether spec's server (or one of its alternative
+// commands) is on PATH.
+func SpecInstalled(spec *ServerSpec) bool { return specCommandAvailable(spec) }

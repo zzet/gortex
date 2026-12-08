@@ -99,6 +99,7 @@ type wizardStep int
 const (
 	stepAgents wizardStep = iota
 	stepOptions
+	stepLSPTrust
 	stepConfirm
 	stepCancelled
 )
@@ -128,6 +129,15 @@ type initWizardModel struct {
 	skills        bool
 	telemetry     bool
 	showTelemetry bool
+
+	// lspServers are the build-running language servers found on PATH; the
+	// build trust step is shown only when there are any. lspTrust holds the
+	// off / project / global pick, lspTrustInitial the setting it started
+	// from.
+	lspServers      []string
+	lspTrust        tui.Select
+	lspTrustInitial string
+	lspTrustPicked  string
 }
 
 // initialDetection runs adapter.Detect for every registered adapter so the
@@ -212,17 +222,20 @@ func newInitWizardModel(rootPath string, registered []agents.Adapter, detected m
 	}
 
 	return &initWizardModel{
-		step:          stepAgents,
-		checklist:     cl,
-		options:       opts,
-		title:         "gortex init",
-		rootPath:      rootPath,
-		hooks:         defaults.hooks,
-		hookMode:      defaults.hookMode,
-		analyze:       defaults.analyze,
-		skills:        defaults.skills,
-		telemetry:     defaults.telemetry,
-		showTelemetry: defaults.showTelemetry,
+		lspServers:      defaults.lspServers,
+		lspTrust:        newLSPTrustSelect(defaults.lspTrust),
+		lspTrustInitial: firstNonEmpty(defaults.lspTrust, "off"),
+		step:            stepAgents,
+		checklist:       cl,
+		options:         opts,
+		title:           "gortex init",
+		rootPath:        rootPath,
+		hooks:           defaults.hooks,
+		hookMode:        defaults.hookMode,
+		analyze:         defaults.analyze,
+		skills:          defaults.skills,
+		telemetry:       defaults.telemetry,
+		showTelemetry:   defaults.showTelemetry,
 	}
 }
 
@@ -239,6 +252,29 @@ type initDefaults struct {
 	// leaves both zero so the toggle never appears there.
 	telemetry     bool
 	showTelemetry bool
+	// lspServers lists the build-running language servers on PATH (empty
+	// hides the build trust step); lspTrust is the current setting.
+	lspServers []string
+	lspTrust   string
+}
+
+// newLSPTrustSelect builds the off / project / global pick, starting at the
+// current setting (off when unknown).
+func newLSPTrustSelect(current string) tui.Select {
+	sel := tui.Select{
+		Label: "Build-running servers",
+		Options: []tui.SelectOption{
+			{Value: "off", Label: "off", Detail: "leave them off (default); other languages keep full enrichment"},
+			{Value: "project", Label: "this project", Detail: "on for this repository and below"},
+			{Value: "global", Label: "all projects", Detail: "on for every repository Gortex indexes"},
+		},
+	}
+	for i, o := range sel.Options {
+		if o.Value == current {
+			sel.Picked = i
+		}
+	}
+	return sel
 }
 
 // hookModeIndex maps a hook-mode value to its Select index, defaulting to
@@ -298,6 +334,8 @@ func (m *initWizardModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleAgentsKey(k)
 	case stepOptions:
 		return m.handleOptionsKey(k)
+	case stepLSPTrust:
+		return m.handleLSPTrustKey(k)
 	case stepConfirm:
 		return m.handleConfirmKey(k)
 	}
@@ -347,7 +385,7 @@ func (m *initWizardModel) handleOptionsKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// Select row: ←/→ behaviour; enter still advances when nothing
 			// is highlighted to flip.
 			if k.String() == "enter" {
-				m.step = stepConfirm
+				m.step = m.afterOptions()
 			}
 		}
 	case "left", "h":
@@ -355,9 +393,32 @@ func (m *initWizardModel) handleOptionsKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "right", "l":
 		m.options.CycleCursor(1)
 	case "tab", "N":
-		m.step = stepConfirm
+		m.step = m.afterOptions()
 	case "backspace":
 		m.step = stepAgents
+	}
+	return m, nil
+}
+
+// afterOptions is the step after the options panel: the build trust screen
+// when build-running servers are installed, else the confirmation.
+func (m *initWizardModel) afterOptions() wizardStep {
+	if len(m.lspServers) > 0 {
+		return stepLSPTrust
+	}
+	return stepConfirm
+}
+
+func (m *initWizardModel) handleLSPTrustKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch k.String() {
+	case "left", "h", "up", "k":
+		m.lspTrust.Move(-1)
+	case "right", "l", "down", "j", " ":
+		m.lspTrust.Move(1)
+	case "enter", "tab", "N":
+		m.step = stepConfirm
+	case "backspace":
+		m.step = stepOptions
 	}
 	return m, nil
 }
@@ -370,6 +431,9 @@ func (m *initWizardModel) handleConfirmKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "backspace", "b":
 		m.step = stepOptions
+		if len(m.lspServers) > 0 {
+			m.step = stepLSPTrust
+		}
 	}
 	return m, nil
 }
@@ -403,6 +467,10 @@ func (m *initWizardModel) collectChoices() {
 	}
 	if len(m.options.Selects) >= 1 {
 		m.hookMode = m.options.Selects[0].Value()
+	}
+	m.lspTrustPicked = ""
+	if len(m.lspServers) > 0 && m.lspTrust.Value() != m.lspTrustInitial {
+		m.lspTrustPicked = m.lspTrust.Value()
 	}
 }
 
@@ -443,9 +511,21 @@ func (m *initWizardModel) View() string {
 		hint = tui.KeyHint("enter run", "backspace prev", "q quit")
 	}
 
+	total := 3
+	if len(m.lspServers) > 0 {
+		total = 4
+		switch m.step {
+		case stepLSPTrust:
+			step, heading = 3, "Language servers that run build code"
+			body = m.renderLSPTrust()
+			hint = tui.KeyHint("←/→ choose", "enter next", "backspace prev", "q quit")
+		case stepConfirm:
+			step = 4
+		}
+	}
 	stepLine := ""
 	if heading != "" {
-		stepLine = tui.StepLine(step, 3, heading)
+		stepLine = tui.StepLine(step, total, heading)
 	}
 
 	parts := []string{banner, "", stepLine, "", body, "", hint}
@@ -464,10 +544,37 @@ func subtitleForStep(s wizardStep, root string) string {
 		return "Welcome — let's wire " + target + "."
 	case stepOptions:
 		return "Tune the integration."
+	case stepLSPTrust:
+		return "Decide what language servers may run."
 	case stepConfirm:
 		return "Review and run."
 	}
 	return ""
+}
+
+// renderLSPTrust draws the build trust screen: what the servers give, what
+// turning them on risks, which are installed, and the pick.
+func (m *initWizardModel) renderLSPTrust() string {
+	var sb strings.Builder
+	sb.WriteString(wrapHint(lspBuildTrustBenefit))
+	sb.WriteString("\n\n")
+	sb.WriteString(progress.Heading("installed", fmt.Sprintf("%d", len(m.lspServers))))
+	sb.WriteString("\n  ")
+	sb.WriteString(progress.Chips(m.lspServers, 64))
+	sb.WriteString("\n\n")
+	sb.WriteString(progress.Heading("risk"))
+	sb.WriteString("\n")
+	sb.WriteString(wrapHint(lspBuildTrustRisk))
+	sb.WriteString("\n\n")
+	sb.WriteString(tui.OptionsPanel{Selects: []tui.Select{m.lspTrust}}.Render())
+	sb.WriteString("\n\n")
+	sb.WriteString(wrapHint(lspBuildTrustLater))
+	return sb.String()
+}
+
+// wrapHint renders text as indented, wrapped dim lines.
+func wrapHint(text string) string {
+	return progress.StyleHint.Render(lipgloss.NewStyle().Width(76).PaddingLeft(2).Render(text))
 }
 
 // renderConfirmSummary draws a card-style block listing every choice so the
@@ -495,7 +602,12 @@ func (m *initWizardModel) renderConfirmSummary() string {
 	sb.WriteString(progress.Row("Analyze repo", chipBool(m.options.Toggles[1].On), 18))
 	sb.WriteString("\n")
 	sb.WriteString(progress.Row("Generate skills", chipBool(m.options.Toggles[2].On), 18))
-	sb.WriteString("\n\n")
+	sb.WriteString("\n")
+	if len(m.lspServers) > 0 {
+		sb.WriteString(progress.Row("Build servers", m.lspTrust.Options[m.lspTrust.Picked].Label, 18))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
 
 	sb.WriteString(progress.StyleHint.Render("  press enter to apply these changes — files are written atomically and dry-run is available via --dry-run."))
 
@@ -524,6 +636,8 @@ func chipBool(on bool) string {
 // than passing scalars leaves room to grow without touching every callsite.
 type cobraInitState struct {
 	rootPath string
+	// lspTrust shows the language server build trust step (gortex init).
+	lspTrust bool
 }
 
 // runInitWizard launches the bubbletea wizard, blocks until the user either
@@ -556,6 +670,10 @@ func runInitWizard(cmd interface {
 		analyze:  initAnalyze,
 		skills:   initSkills,
 	}
+	if st.lspTrust {
+		defaults.lspServers = lspBuildServersOnPath()
+		defaults.lspTrust = firstNonEmpty(initLSPBuildTrust, currentLSPBuildTrust(st.rootPath))
+	}
 	model := newInitWizardModel(st.rootPath, registered, detected, defaults)
 
 	prog := tea.NewProgram(model,
@@ -581,6 +699,9 @@ func runInitWizard(cmd interface {
 	initHookMode = m.hookMode
 	initAnalyze = m.analyze
 	initSkills = m.skills
+	if m.lspTrustPicked != "" {
+		initLSPBuildTrust = m.lspTrustPicked
+	}
 	if len(m.pickedAgents) > 0 {
 		initAgents = strings.Join(m.pickedAgents, ",")
 	}
