@@ -356,3 +356,23 @@ func TestRenameSymbol_CppIgnoresForwardDeclaredClass(t *testing.T) {
 		})
 	}
 }
+
+// A site in a file whose relations are pending is only ever a provisional,
+// unwritten edit. For a declaration or a family member that leaves code that
+// does not compile, so the rename is refused instead.
+func TestRenameSymbol_CppRefusesPendingDeclarationFile(t *testing.T) {
+	files := map[string]string{
+		"Hero.h":   "#pragma once\nclass Hero {\npublic:\n    int GetHealth() const;\n};\n",
+		"Hero.cpp": "#include \"Hero.h\"\nint Hero::GetHealth() const\n{\n    return 1;\n}\n",
+	}
+	srv, dir := setupCppRenameServer(t, files)
+	pendingFreshnessReceipt(srv, "pending-header", "", filepath.Join(dir, "Hero.h"), 1)
+	for _, dryRun := range []bool{true, false} {
+		res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+			"id": "Hero.cpp::Hero.GetHealth", "new_name": "GetHitPoints", "dry_run": dryRun,
+		})
+		require.True(t, res.IsError, "dry_run=%v: %v", dryRun, res.Content)
+		assert.Contains(t, res.Content[0].(mcplib.TextContent).Text, "Hero.h:4 (declaration) is in a file whose relations are still pending")
+	}
+	assert.Equal(t, files, cppRenameFiles(t, dir, files), "a refused rename writes nothing")
+}
