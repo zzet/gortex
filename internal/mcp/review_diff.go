@@ -1476,8 +1476,6 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			}
 
 			if !shortCircuitOversized {
-				anchoredOld := countAnchoredOld(f.Hunks)
-
 				applyTier2a := func() error {
 					fs.tier = tier2aPatchedDisk
 					fs.impactMatched = f.Kind != analysis.FileRenamed || (!f.UnsafeOldPath && !f.UnsafeNewPath)
@@ -1558,33 +1556,32 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 					return nil
 				}
 
+				// If the hunk adds lines and the checked-out file already contains
+				// them, the file is the post-image. Re-applying the patch (Tier
+				// 2a) would duplicate those lines, which fails parsing and hides
+				// the changed symbol. A Tier 2b match on the post-image wins over
+				// Tier 2a whenever the change is additive; end-of-file appends
+				// leave the preceding context identical, so Tier 2a alone cannot
+				// tell the committed file from the pre-image. For non-additive
+				// changes (pure deletions) and true pre-image disks the original
+				// Tier 2a-first order is preserved.
+				addedNew := countAddedNew(f.Hunks)
 				switch {
-				case anchoredOld > 0 && disk2aOK && matchTier2a(disk2aLines, f.Hunks):
+				case addedNew > 0 && disk2bOK && matchTier2b(disk2bLines, f.Hunks):
+					if err := applyTier2b(); err != nil {
+						return nil, err
+					}
+					handledTier2 = true
+				case disk2aOK && matchTier2a(disk2aLines, f.Hunks):
 					if err := applyTier2a(); err != nil {
 						return nil, err
 					}
 					handledTier2 = true
-				case anchoredOld == 0:
-					// Pure -U0 insertions only: check Tier 2b first to prevent double-insertion.
-					if disk2bOK && matchTier2b(disk2bLines, f.Hunks) {
-						if err := applyTier2b(); err != nil {
-							return nil, err
-						}
-						handledTier2 = true
-					} else if disk2aOK && matchTier2a(disk2aLines, f.Hunks) {
-						if err := applyTier2a(); err != nil {
-							return nil, err
-						}
-						handledTier2 = true
+				case disk2bOK && matchTier2b(disk2bLines, f.Hunks):
+					if err := applyTier2b(); err != nil {
+						return nil, err
 					}
-				default:
-					// anchoredOld > 0 and Tier 2a did not match: try Tier 2b.
-					if disk2bOK && matchTier2b(disk2bLines, f.Hunks) {
-						if err := applyTier2b(); err != nil {
-							return nil, err
-						}
-						handledTier2 = true
-					}
+					handledTier2 = true
 				}
 			}
 		}
@@ -2064,11 +2061,14 @@ func splitDiskLines(data []byte) (lines []string, trailingNL bool) {
 	return strings.Split(s, "\n"), trailingNL
 }
 
-func countAnchoredOld(hunks []analysis.UnifiedHunk) int {
+// countAddedNew counts the added new-side lines across all hunks. A nonzero
+// result means applying the patch to the pre-image is additive; matching the
+// post-image is then the safer, non-duplicating interpretation.
+func countAddedNew(hunks []analysis.UnifiedHunk) int {
 	n := 0
 	for _, h := range hunks {
 		for _, l := range h.Lines {
-			if l.Kind == ' ' || l.Kind == '-' {
+			if l.Kind == '+' {
 				n++
 			}
 		}
