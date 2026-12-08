@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // errGitMetadataMutation marks a mutation an agent session may not make
@@ -56,6 +57,10 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory or a hooks/include path its config names. "+
 			"Gortex does not let agent sessions modify Git hooks or configuration; ask the user to make this change or use your editor's file tool, which asks the user",
 			errGitMetadataMutation, path, gitPath)
+	}
+	if cfgPath, ok := userConfigTarget(path); ok {
+		return fmt.Errorf("%w: Gortex does not write agent or editor configuration (%s, the user's own Gortex config) for agent sessions; "+
+			"ask the user, or use your editor's own file tool, which asks the user", errAgentConfigMutation, cfgPath)
 	}
 	if cfgPath, ok := agentConfigTarget(path, anchors...); ok {
 		return fmt.Errorf("%w: Gortex does not write agent or editor configuration (%s) for agent sessions; "+
@@ -413,4 +418,26 @@ func mutationLockError(op string, err error) string {
 		return err.Error()
 	}
 	return op + " cancelled while waiting for exclusive file access: " + err.Error()
+}
+
+// userConfigTarget reports whether path — as spelled or symlink-resolved —
+// lies in the user's Gortex config directory, which holds settings only the
+// user may grant (language server build trust, tracked repositories). Agent
+// sessions are confined to tracked roots already; this keeps the directory
+// out of reach even when a tracked root contains it.
+func userConfigTarget(path string) (string, bool) {
+	dir := platform.ConfigDir()
+	if strings.TrimSpace(dir) == "" {
+		return "", false
+	}
+	roots := []string{filepath.Clean(dir), resolveLinksLenient(filepath.Clean(dir))}
+	clean := filepath.Clean(path)
+	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
+		for _, r := range roots {
+			if rel, err := filepath.Rel(r, c); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return c, true
+			}
+		}
+	}
+	return "", false
 }

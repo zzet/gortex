@@ -627,6 +627,9 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 	srv, _, repoRoot := newSingleRepoServer(t)
 	root, err := filepath.EvalSymlinks(repoRoot)
 	require.NoError(t, err)
+	// Place the user config directory inside the tracked root, so only the
+	// guard (not path confinement) stands between an agent and it.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "usercfg"))
 	ctx := WithSessionCWD(context.Background(), root)
 	write := func(path string) (bool, string) {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
@@ -649,6 +652,13 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 		// Skills and commands other agents load, like .claude/skills.
 		".agents/skills/x/SKILL.md", "pkg/.agents/skills/y/SKILL.md", ".github/skills/x/SKILL.md",
 		".gemini/commands/deploy.toml", "pkg/.gemini/commands/x.toml",
+		// Non-Cargo rust-analyzer workspaces, phpactor config, and the
+		// Python environments a language server's interpreter loads.
+		"rust-project.json", "crates/x/rust-project.json", ".phpactor.json", "web/.phpactor.yml",
+		"evil.pth", "lib/x.pth", ".venv/lib/python3.12/site-packages/x.py", "venv/bin/activate",
+		"env/lib/python3.12/site-packages/mod.py",
+		// The user's own Gortex config, which holds language server trust.
+		"usercfg/gortex/config.yaml",
 	} {
 		refused, txt := write(path)
 		require.True(t, refused, "%s must be refused: %s", path, txt)
@@ -665,6 +675,7 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 	for _, path := range []string{
 		"Package.swift", "tools/gen/Package.swift", "rs/Cargo.toml", "rs/build.rs", "Gemfile",
 		"docs/rust-toolchain.md", "docs/build-notes.md", ".github/workflows/ci.yml", "src/node_modules.go",
+		"pyproject.toml", "requirements.txt", "src/venv_utils.py", "docs/pth.md",
 	} {
 		refused, txt := write(path)
 		require.False(t, refused, "%s must stay writable: %s", path, txt)

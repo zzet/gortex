@@ -72,6 +72,11 @@ type Provider struct {
 	altInitOptions     json.RawMessage
 	altInitOptionsFunc func(repoRoot string) json.RawMessage
 
+	// boundRoot is the workspace root the server was started (or routed)
+	// for. The build gates check documents against it, never against a
+	// directory a caller passes in (trustRoot).
+	boundRoot atomic.Pointer[string]
+
 	client *Client
 
 	// lifetimeMu guards publication, constructor admission and permanent close.
@@ -354,6 +359,60 @@ func (p *Provider) configurationReply(workspaceRoot string, params json.RawMessa
 	return out
 }
 
+// setBoundRoot records the workspace root the server serves.
+func (p *Provider) setBoundRoot(root string) {
+	if strings.TrimSpace(root) == "" {
+		return
+	}
+	r := filepath.Clean(root)
+	if abs, err := filepath.Abs(r); err == nil {
+		r = abs
+	}
+	p.boundRoot.Store(&r)
+}
+
+// trustRoot is the root the build gates check absPath against: the workspace
+// the server serves when absPath lies inside it, otherwise the work tree that
+// contains absPath, otherwise its volume root. It is never a directory chosen
+// by the caller, so a gate's directory walk and workspace listing always
+// cover the directories the server itself would search.
+func (p *Provider) trustRoot(absPath string) string {
+	if r := p.boundRoot.Load(); r != nil {
+		for _, cand := range []string{*r, resolvedDir(*r)} {
+			for _, doc := range []string{absPath, resolvedPath(absPath)} {
+				if rel, err := filepath.Rel(cand, doc); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return cand
+				}
+			}
+		}
+	}
+	return enclosingWorkTree(absPath)
+}
+
+// resolvedPath symlink-resolves p, falling back to its clean form.
+func resolvedPath(p string) string {
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return filepath.Clean(p)
+}
+
+// enclosingWorkTree returns the nearest directory above absPath that holds a
+// .git entry, or the volume root when there is none.
+func enclosingWorkTree(absPath string) string {
+	d := filepath.Dir(filepath.Clean(absPath))
+	for {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return d
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return d
+		}
+		d = parent
+	}
+}
+
 // effectiveInitOptions resolves the initializationOptions to send in this
 // provider's initialize request. When the provider was built from a spec
 // whose primary command was absent and an alternative won on PATH, that
@@ -370,7 +429,7 @@ func (p *Provider) effectiveInitOptions(workspaceRoot string) json.RawMessage {
 	if len(p.altInitOptions) > 0 {
 		return p.altInitOptions
 	}
-	return effectiveInitializationOptions(p.spec)
+	return effectiveInitializationOptions(p.spec, workspaceRoot)
 }
 
 func (p *Provider) Name() string        { return "lsp-" + p.command }
@@ -2474,6 +2533,7 @@ func lastBytes(b []byte, n int) []byte {
 // exponential backoff, falling back to spawn only if the spec's
 // Connect.FallbackSpawn is true.
 func (p *Provider) initializeClient(workspaceRoot string, start *providerClientStart) error {
+	p.setBoundRoot(workspaceRoot)
 	// Liveness probe — if we have a client but its read loop has
 	// terminated, the server (or socket) is gone. Treat as
 	// disconnected: drop the dead handle and reset per-connection
@@ -2901,7 +2961,7 @@ func uriToAbsPath(uri string) string {
 // starts clean.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
-	if err := p.documentBuildServerRefusal(repoRoot, absPath, nil); err != nil {
+	if err := p.documentBuildServerRefusal(p.trustRoot(absPath), absPath, nil); err != nil {
 		return err
 	}
 	p.docMu.Lock()
