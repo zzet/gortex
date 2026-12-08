@@ -12,7 +12,7 @@ import (
 
 // Given unexported Go code extracted as the indexer stores it: a method and
 // functions whose only incoming edges are the member_of edges of their own
-// local, closure or type parameter, and a method of the same type that a
+// receiver, local, closure or type parameter, and a method of the same type that a
 // function calls, when dead code is found through the candidate capability and
 // through the fallback re-check, then the unused method and functions are
 // reported, and neither the called method nor the type (its methods are
@@ -41,7 +41,7 @@ func generic[T any]() {}
 	require.NoError(t, err)
 	g := graph.New()
 	g.AddBatch(result.Nodes, result.Edges)
-	for _, id := range []string{"pkg/foo.go::server.handle#local:y@+2", "pkg/foo.go::run#closure@+3", "pkg/foo.go::generic#tparam:T"} {
+	for _, id := range []string{"pkg/foo.go::server.handle#param:s", "pkg/foo.go::server.handle#local:y@+2", "pkg/foo.go::run#closure@+3", "pkg/foo.go::generic#tparam:T"} {
 		require.NotNil(t, g.GetNode(id), id)
 	}
 	g.AddEdge(&graph.Edge{From: "pkg/foo.go::run", To: "pkg/foo.go::server.used", Kind: graph.EdgeCalls, FilePath: "pkg/foo.go", Line: 16})

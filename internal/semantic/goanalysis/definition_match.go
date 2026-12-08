@@ -355,16 +355,17 @@ func goDefinitionKindRanks(obj types.Object, context goDefinitionContext) map[gr
 		switch context.role {
 		case goDefinitionField:
 			ranks[graph.KindField] = 0
-		case goDefinitionParam:
+		case goDefinitionParam, goDefinitionReceiver:
+			// A named receiver is a KindParam node of its method (Meta
+			// receiver=true), matched by owner like any parameter.
 			ranks[graph.KindParam] = 0
 		case goDefinitionLocal:
 			ranks[graph.KindLocal] = 0
 		case goDefinitionPackageVar:
 			ranks[graph.KindVariable] = 0
-		case goDefinitionReceiver, goDefinitionResult:
-			// Receivers and named results currently have no dedicated graph
-			// definition nodes. Mapping either to a nearby param/local would
-			// fabricate identity, so leave them unmapped.
+		case goDefinitionResult:
+			// Named results have no graph definition node. Mapping one to a
+			// nearby param/local would fabricate identity, so leave it unmapped.
 			return ranks
 		default:
 			switch {
@@ -397,7 +398,7 @@ func goDefinitionExpectedOwner(obj types.Object, context goDefinitionContext) st
 		}
 	case *types.Var:
 		switch context.role {
-		case goDefinitionField, goDefinitionParam, goDefinitionLocal:
+		case goDefinitionField, goDefinitionParam, goDefinitionReceiver, goDefinitionLocal:
 			return context.owner
 		}
 	case *types.TypeName:

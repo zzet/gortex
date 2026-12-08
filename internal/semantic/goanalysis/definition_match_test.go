@@ -128,7 +128,7 @@ func (w Widget) Method(param int) (result int) {
 		{name: "param", line: 14, wantID: "sample.go::Widget.Method#param:param"},
 		{name: "local", line: 15, wantID: "sample.go::Widget.Method#local:local@+1"},
 		{name: "declared", line: 17, wantID: "sample.go::Widget.Method#local:declared@+3"},
-		{name: "w", line: 14, wantID: ""},
+		{name: "w", line: 14, wantID: "sample.go::Widget.Method#param:w"},
 		{name: "result", line: 14, wantID: ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -265,5 +265,38 @@ func UseAdded() { Hello("added") }
 		require.NotNil(t, correct, "semantic call from %s must target Hello", callerID)
 		assert.Equal(t, 1.0, correct.Confidence)
 		assert.Equal(t, graph.OriginLSPResolved, correct.Origin)
+	}
+}
+
+// Given two one-line methods on adjacent lines that both name their receiver
+// s, a function with a parameter s, and a method with an unnamed receiver,
+// when each definition is matched, then each receiver maps to its own
+// method's receiver node, never the neighbour's or the function's, and the
+// function's parameter keeps its own node.
+func TestMatchRepoDefinitionNodeReceiverStaysWithItsMethod(t *testing.T) {
+	const source = `package sample
+
+type S struct{}
+
+func (s S) A() {}
+func (s S) B() {}
+func F(s S)    {}
+func (S) C()   {}
+`
+	definitions := checkedGoDefinitions(t, source)
+	nodes := []*graph.Node{
+		{ID: "sample.go::S.A", Kind: graph.KindMethod, Name: "A", StartLine: 5, EndLine: 5},
+		{ID: "sample.go::S.A#param:s", Kind: graph.KindParam, Name: "s", StartLine: 5, EndLine: 5, Meta: map[string]any{"receiver": true}},
+		{ID: "sample.go::S.B", Kind: graph.KindMethod, Name: "B", StartLine: 6, EndLine: 6},
+		{ID: "sample.go::S.B#param:s", Kind: graph.KindParam, Name: "s", StartLine: 6, EndLine: 6, Meta: map[string]any{"receiver": true}},
+		{ID: "sample.go::F", Kind: graph.KindFunction, Name: "F", StartLine: 7, EndLine: 7},
+		{ID: "sample.go::F#param:s", Kind: graph.KindParam, Name: "s", StartLine: 7, EndLine: 7, Meta: map[string]any{"position": 0}},
+		{ID: "sample.go::S.C", Kind: graph.KindMethod, Name: "C", StartLine: 8, EndLine: 8},
+	}
+	for line, want := range map[int]string{5: "sample.go::S.A#param:s", 6: "sample.go::S.B#param:s", 7: "sample.go::F#param:s"} {
+		definition := requireCheckedGoDefinition(t, definitions, "s", line)
+		matched := matchRepoDefinitionNode(nodes, definition.position, definition.ident.Name, definition.object, definition.context)
+		require.NotNil(t, matched, "line %d", line)
+		assert.Equal(t, want, matched.ID, "line %d", line)
 	}
 }
