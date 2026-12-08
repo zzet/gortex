@@ -228,9 +228,11 @@ func TestAnalyzeImpact_ModuleLevelCallerFirstReachedAsWiring(t *testing.T) {
 // Only a file takes a later call edge as its representative. A function
 // reached first by a resolved reference and then by a name-matched call keeps
 // the reference, so the depth 2/3 confidence filter keeps it, as on main.
-// The in-memory graph returns in-edges in insertion order, which pins the
-// edge order; the SQLite store reads calls before references, so on it the
-// call is the first edge on main as well.
+// Both edges go into the same function here, and the in-memory graph returns
+// them in insertion order. The SQLite store reads one node's in-edges ordered
+// by kind (calls before references), so on it the call is the first edge on
+// main as well; TestAnalyzeImpact_FunctionKeepsFirstEdgeAcrossTargets pins
+// the same rule on all three stores.
 func TestAnalyzeImpact_FunctionKeepsFirstEdgeOverLaterCall(t *testing.T) {
 	build := func() ([]*graph.Node, []*graph.Edge) {
 		return []*graph.Node{
@@ -262,6 +264,62 @@ func TestAnalyzeImpact_FunctionKeepsFirstEdgeOverLaterCall(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got := AnalyzeImpact(r, []string{"lib.py::leaf"}, nil, nil)
 			if ids, want := sortedIDs(got.ByDepth[1]), []string{"lib.py::mid"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 = %v, want %v", ids, want)
+			}
+			if ids, want := sortedIDs(got.ByDepth[2]), []string{"app.py::user"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 2 = %v, want %v", ids, want)
+			}
+			e := got.ByDepth[2][0]
+			if e.EdgeConfidence != 0.9 || e.ConfidenceLabel != wantLabel {
+				t.Errorf("depth 2 edge = %v %q, want 0.9 %q (the first edge)", e.EdgeConfidence, e.ConfidenceLabel, wantLabel)
+			}
+		})
+	}
+}
+
+// The same rule with the two edges going into different depth-1 callers: the
+// reference into mid_a is read before the name-matched call into mid_b on
+// every store, because the walk reads the level in depth-1 order.
+func TestAnalyzeImpact_FunctionKeepsFirstEdgeAcrossTargets(t *testing.T) {
+	build := func() ([]*graph.Node, []*graph.Edge) {
+		return []*graph.Node{
+			{ID: "lib.py", Kind: graph.KindFile, FilePath: "lib.py"},
+			{ID: "app.py", Kind: graph.KindFile, FilePath: "app.py"},
+			{ID: "lib.py::leaf", Kind: graph.KindFunction, Name: "leaf", FilePath: "lib.py"},
+			{ID: "lib.py::mid_a", Kind: graph.KindFunction, Name: "mid_a", FilePath: "lib.py"},
+			{ID: "lib.py::mid_b", Kind: graph.KindFunction, Name: "mid_b", FilePath: "lib.py"},
+			{ID: "app.py::user", Kind: graph.KindFunction, Name: "user", FilePath: "app.py"},
+		}, []*graph.Edge{
+			{From: "lib.py::mid_a", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+			{From: "lib.py::mid_b", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+			{From: "app.py::user", To: "lib.py::mid_a", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
+			{From: "app.py::user", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Confidence: 0, Line: 3},
+		}
+	}
+	mem := graph.New()
+	live := graph.New()
+	for _, g := range []*graph.Graph{mem, live} {
+		nodes, edges := build()
+		for _, n := range nodes {
+			g.AddNode(n)
+		}
+		for _, e := range edges {
+			g.AddEdge(e)
+		}
+	}
+	s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "impact.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	nodes, edges := build()
+	s.AddBatch(nodes, edges)
+
+	wantLabel := graph.ConfidenceLabelFor(graph.EdgeReferences, 0.9)
+	for name, r := range map[string]graph.Reader{"reach": mem, "live": liveImpactReader{live}, "sqlite": s} {
+		t.Run(name, func(t *testing.T) {
+			got := AnalyzeImpact(r, []string{"lib.py::leaf"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"lib.py::mid_a", "lib.py::mid_b"}; !slices.Equal(ids, want) {
 				t.Fatalf("depth 1 = %v, want %v", ids, want)
 			}
 			if ids, want := sortedIDs(got.ByDepth[2]), []string{"app.py::user"}; !slices.Equal(ids, want) {
