@@ -314,6 +314,16 @@ func (t *topologyState) retire(scope []string) {
 	}
 }
 
+// frontierReadPending reports whether the frontier of a finished mutation is
+// queued or being read. Until that read lands, the mutation may have joined any
+// repository to its own without that repository's records being retired, so
+// no published record is served.
+func frontierReadPending() bool {
+	topology.mu.Lock()
+	defer topology.mu.Unlock()
+	return topology.coupling.learnBusy
+}
+
 // retireWhole is retire for the whole graph, taking t.mu.
 func retireWhole() {
 	topology.mu.Lock()
@@ -1327,7 +1337,7 @@ func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit, trunca
 	}
 	build := generation(scope)
 	n := g.GetNode(seedID)
-	if n != nil && ImpactSeedKind(n.Kind) {
+	if n != nil && ImpactSeedKind(n.Kind) && !frontierReadPending() {
 		d1, d2, d3, truncated, hit = readCached(n, build)
 	}
 	stable := build == generation(scope)
@@ -1409,8 +1419,9 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 			return nil, nil, nil, false, false
 		}
 		// A published record describes unfiltered adjacency, so a filtered
-		// lookup always computes.
-		if keep == nil {
+		// lookup always computes, as does any lookup while a frontier read is
+		// pending.
+		if keep == nil && !frontierReadPending() {
 			if d1, d2, d3, cachedTruncated, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) {
 				unlock()
 				releaseTopology()

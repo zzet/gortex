@@ -135,8 +135,9 @@ func awaitCouplingLearned(t *testing.T, g graph.Store) {
 // be added to every patch while the coupling is known. Until the read lands,
 // a mutation of the repository whose frontier is being read holds the whole
 // graph, and a mutation of any other repository also holds that repository,
-// since the edges being read may join the two. Once it lands, the repositories
-// the frontier joined are retired together.
+// since the edges being read may join the two, and no published record is
+// served. Once it lands, the repositories the frontier joined are retired
+// together.
 func TestRepoTopologyMutationDoesNotWaitForItsFrontierRead(t *testing.T) {
 	store := &learningCouplingStore{
 		Store:    repoTopologyStore(t),
@@ -164,6 +165,10 @@ func TestRepoTopologyMutationDoesNotWaitForItsFrontierRead(t *testing.T) {
 	case <-store.entered:
 	case <-time.After(topologyScopeWait):
 		t.Fatal("the frontier of the mutation of b was never read")
+	}
+	if _, _, _, hit, _ := LookupCached(store, seedA); hit {
+		close(store.release)
+		t.Fatal("a record of a was served while the frontier read of b, which may join them, was pending")
 	}
 
 	finishA, ok := admitted(func() func(bool, []string) { return BeginRepoTopologyMutation(store, "a") })

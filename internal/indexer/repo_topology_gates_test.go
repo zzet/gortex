@@ -299,8 +299,13 @@ func TestForeignRepoEditKeepsReachRecordsHot(t *testing.T) {
 
 	_, _, _, hit, _ := reach.LookupCached(g, "app/main.go::Run")
 	require.False(t, hit, "control: the edited repository's records must be retired")
-	d1, _, _, hit, _ := reach.LookupCached(g, "lib/lib.go::Hello")
-	require.True(t, hit, "an edit in app retired the records of lib")
+	// No record is served while the patch's frontier is read; once it lands
+	// and found no edge into lib, lib's record is served again.
+	var d1 []reach.Entry
+	require.Eventually(t, func() bool {
+		d1, _, _, hit, _ = reach.LookupCached(g, "lib/lib.go::Hello")
+		return hit
+	}, 5*time.Second, time.Millisecond, "an edit in app retired the records of lib")
 	require.Equal(t, []string{"lib/lib.go::Local"}, reachIDs(d1))
 }
 
@@ -340,12 +345,8 @@ func TestRepoPatchBindingAReferenceRetiresTheOtherRepo(t *testing.T) {
 	}
 	require.True(t, bound, "the reference must survive the patch's later passes")
 
-	// The patch's frontier is read after it returns, and lib is retired once
-	// that read finds the reference.
-	require.Eventually(t, func() bool {
-		_, _, _, hit, _ := reach.LookupCached(g, "lib/lib.go::Hello")
-		return !hit
-	}, 5*time.Second, time.Millisecond, "a reference bound from app into lib left the records of lib current")
+	_, _, _, hit, _ = reach.LookupCached(g, "lib/lib.go::Hello")
+	require.False(t, hit, "a reference bound from app into lib left the records of lib current")
 }
 
 // Patches of independent repositories run their resolver and derived tails
