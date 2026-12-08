@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 	"golang.org/x/tools/go/packages"
@@ -1106,6 +1107,14 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		Provider: p.Name(),
 		Language: "go",
 		Compiler: compiler,
+	}
+	// Hard load errors leave those packages' files without compiler links;
+	// the edges of the packages that loaded still land below. pkgs holds only
+	// packages with type information, so a package that failed too early to
+	// have any is counted in neither number; test variants of a package count
+	// once.
+	if loadErrs.hard > 0 {
+		result.Degraded, result.DegradedReason = true, loadErrs.degradedReason(absRoot, loadDir, filepath.Separator)
 	}
 
 	// Keep compiler/heavy admission for the complete lifetime of pkgs, but hold
@@ -3232,24 +3241,48 @@ type loadErrorSummary struct {
 	hard   int
 	kinds  map[string]int
 	sample []string
+	// packages counts distinct package paths, so test variants count once;
+	// failed holds the distinct paths with a hard error, sorted, and first
+	// each one's first hard error as one line.
+	packages int
+	failed   []string
+	first    map[string]loadErrorLine
 }
 
-const loadErrorSampleSize = 5
+// loadErrorLine is one error as a single line. loadRelative marks a line that
+// starts with a position relative to the go list working directory.
+type loadErrorLine struct {
+	text         string
+	loadRelative bool
+}
+
+const (
+	loadErrorSampleSize = 5
+	loadErrorLineBytes  = 200
+)
 
 func classifyLoadErrors(pkgs []*packages.Package) loadErrorSummary {
-	out := loadErrorSummary{kinds: map[string]int{}}
+	out := loadErrorSummary{kinds: map[string]int{}, first: map[string]loadErrorLine{}}
 	var softSample []string
+	paths := map[string]bool{}
 	for _, pkg := range pkgs {
 		if pkg == nil {
 			continue
 		}
+		paths[pkg.PkgPath] = true
 		soft := make(map[string]int, len(pkg.TypeErrors))
+		softLines := make(map[string]bool, len(pkg.TypeErrors))
 		for _, terr := range pkg.TypeErrors {
 			if terr.Soft && terr.Fset != nil {
-				soft[terr.Fset.Position(terr.Pos).String()+"\x00"+terr.Msg]++
+				pos := terr.Fset.Position(terr.Pos)
+				soft[pos.String()+"\x00"+terr.Msg]++
+				softLines[fmt.Sprintf("%s:%d:%d: %s", filepath.Base(pos.Filename), pos.Line, pos.Column, terr.Msg)] = true
 			}
 		}
 		for _, e := range pkg.Errors {
+			if e.Kind == packages.ListError && listEchoesSoft(e.Msg, softLines) {
+				continue
+			}
 			if key := e.Pos + "\x00" + e.Msg; e.Kind == packages.TypeError && soft[key] > 0 {
 				soft[key]--
 				out.soft++
@@ -3263,12 +3296,95 @@ func classifyLoadErrors(pkgs []*packages.Package) loadErrorSummary {
 			if len(out.sample) < loadErrorSampleSize {
 				out.sample = append(out.sample, e.Pos+": "+e.Msg)
 			}
+			if _, ok := out.first[pkg.PkgPath]; !ok {
+				out.first[pkg.PkgPath] = firstLoadErrorLine(e, softLines)
+				out.failed = append(out.failed, pkg.PkgPath)
+			}
 		}
 	}
+	out.packages = len(paths)
+	sort.Strings(out.failed)
 	if out.hard == 0 {
 		out.sample = softSample
 	}
 	return out
+}
+
+// listEchoesSoft reports a list error that only repeats the package's soft
+// type errors: go list's compile output ("# <package>", then one
+// "<file>:<line>:<col>: <message>" line per error), each line naming a soft
+// type error's file, position and message.
+func listEchoesSoft(msg string, softLines map[string]bool) bool {
+	header, body, ok := strings.Cut(msg, "\n")
+	if !ok || !strings.HasPrefix(header, "# ") {
+		return false
+	}
+	for line := range strings.Lines(body) {
+		if !softEchoLine(line, softLines) {
+			return false
+		}
+	}
+	return true
+}
+
+func softEchoLine(line string, softLines map[string]bool) bool {
+	path, rest, ok := strings.Cut(strings.TrimSpace(line), ".go:")
+	return ok && softLines[filepath.Base(path)+".go:"+rest]
+}
+
+// firstLoadErrorLine is e as one line: for go list's compile output ("# " and
+// the compiler's lines) its first line that is not a soft type error's echo,
+// otherwise the first line of the message, after the position unless that is
+// empty or "-".
+func firstLoadErrorLine(e packages.Error, softLines map[string]bool) loadErrorLine {
+	if header, body, ok := strings.Cut(e.Msg, "\n"); ok && e.Kind == packages.ListError && strings.HasPrefix(header, "# ") {
+		for line := range strings.Lines(body) {
+			if !softEchoLine(line, softLines) {
+				return loadErrorLine{text: strings.TrimSpace(line), loadRelative: true}
+			}
+		}
+	}
+	text, _, _ := strings.Cut(e.Msg, "\n")
+	text = strings.TrimSpace(text)
+	if e.Pos == "" || e.Pos == "-" {
+		return loadErrorLine{text: text}
+	}
+	return loadErrorLine{text: e.Pos + ": " + text, loadRelative: e.Kind == packages.ListError && !filepath.IsAbs(e.Pos)}
+}
+
+// degradedReason is the EnrichResult reason for a load with hard errors: the
+// failed and loaded package counts, the first failed paths, and the first
+// listed package's first error. That line, root and loadDir use sep (the
+// caller passes filepath.Separator) and are read in slash form, so the
+// reason reads the same on every OS. In the line a go list position
+// relative to loadDir becomes relative to root, and root's own prefix is
+// removed wherever it appears; the line is cut at loadErrorLineBytes.
+func (s loadErrorSummary) degradedReason(root, loadDir string, sep rune) string {
+	paths, more := s.failed, ""
+	if len(paths) > loadErrorSampleSize {
+		paths, more = paths[:loadErrorSampleSize], ", ..."
+	}
+	slash := func(p string) string { return strings.ReplaceAll(p, string(sep), "/") }
+	root = slash(root)
+	first := s.first[s.failed[0]]
+	text := slash(first.text)
+	if first.loadRelative {
+		text = strings.TrimPrefix(text, "./")
+		// loadDir is root or a module directory below it (goLoadDir).
+		if rel, ok := strings.CutPrefix(slash(loadDir), root+"/"); ok {
+			text = rel + "/" + text
+		}
+	}
+	text = strings.ReplaceAll(text, root+"/", "")
+	if len(text) > loadErrorLineBytes {
+		cut := loadErrorLineBytes
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut]
+	}
+	return fmt.Sprintf("go/packages: %d of %d packages failed to load (%s%s): %s; compiler links in their files may be missing",
+		len(s.failed), s.packages, strings.Join(paths, ", "), more, text)
 }
 
 func loadErrorKind(kind packages.ErrorKind) string {

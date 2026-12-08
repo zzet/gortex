@@ -3583,10 +3583,11 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 
 	// Degraded providers split by whether the pass still landed work.
 	//
-	// REDUCED is the shape this concept was written for: a clangd pass with no
-	// compile_commands.json runs reference confirmation only. Edges still land,
-	// so it is a genuine partial success — semantic_enrichment_ok stays true
-	// and the remediation points at the compilation database.
+	// REDUCED is a pass that still landed edges, a genuine partial success:
+	// semantic_enrichment_ok stays true. For lsp-clangd with no
+	// compile_commands.json (reference confirmation only) the remediation
+	// points at the compilation database; any other provider (go-types with
+	// packages that failed to load) reports its own reason.
 	//
 	// INERT is different in kind: the provider degraded and landed nothing at
 	// all — no edges, no nodes, no symbols. For that language the semantic tier
@@ -3595,7 +3596,7 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	// is full of. It counts as incomplete, and it reports the provider's own
 	// reason rather than a canned compilation-database remediation that may not
 	// even name the right toolchain.
-	var reducedProviders, inertProviders, inertReasons []string
+	var reducedProviders, reducedReasons, inertProviders, inertReasons []string
 	for _, st := range enrichStatuses {
 		if !st.Degraded {
 			continue
@@ -3614,7 +3615,22 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 			}
 			continue
 		}
+		if landed == 0 {
+			continue // a language the graph does not hold: nothing to report
+		}
+		if st.Provider != "lsp-clangd" {
+			reducedReasons = append(reducedReasons, label+": "+cmp.Or(st.DegradedReason, "no reason reported"))
+			continue
+		}
 		reducedProviders = append(reducedProviders, label)
+	}
+	if len(reducedReasons) > 0 {
+		msg := "Semantic enrichment ran degraded but still landed edges — reported reason — " + strings.Join(reducedReasons, "; ") + "."
+		if recommendation == "" {
+			recommendation = msg
+		} else {
+			recommendation = msg + " " + recommendation
+		}
 	}
 	if len(reducedProviders) > 0 {
 		msg := "Semantic enrichment ran in degraded (reference-confirmation-only) mode for " + strings.Join(reducedProviders, ", ") + " because no compilation database was found — hover types and call/type-hierarchy edges were skipped. Generate compile_commands.json (cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON, bear -- make, or meson) at the repo root, then reindex_repository."
