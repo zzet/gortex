@@ -157,65 +157,66 @@ Visible effects:
 - **Remote routing** follows the workspace the daemon granted the working
   directory's repository, not the raw `.gortex.yaml` text.
 
-## Language servers no longer run uncommitted build code
+## Language servers that run project build code are off by default
 
-Language servers that compile or evaluate project files now leave build code
-alone unless it is the repository's committed code, and run in a build-free
-mode where they have one. See
+Language servers that run a project's own build code while loading it are now
+off until you turn them on, because any agent with access to Gortex could make
+them run code as you. See
 [docs/lsp.md](lsp.md#servers-that-run-the-projects-build) and
 [SECURITY.md](../SECURITY.md#language-servers-and-repository-build-code).
 
 Visible effects:
 
-- **Rust: build scripts and proc-macros are off.** rust-analyzer starts with
-  `cargo.buildScripts.enable`, `procMacro.enable` and `checkOnSave` set to
-  `false`. Symbols that come from a build script (`include!` of generated
-  `OUT_DIR` files, `cfg`s it emits) are missing, and code produced by
-  proc-macros — derives, attribute macros, function-like macros — is not
-  expanded, so references through it are not resolved by the language server.
-  The tree-sitter graph is unchanged. Opt in with
-  `GORTEX_LSP_RUST_TRUST_BUILD=1`.
-- **Swift: files under an untracked or modified manifest are not
-  LSP-enriched.** sourcekit-lsp is not started, and no Swift file is opened in
-  it, while a `Package.swift`, `Package@swift-*.swift`, `Package.resolved` or
-  `.sourcekit-lsp/config.json` in the file's directory chain or elsewhere in
-  the work tree is untracked, ignored, staged but not committed, or differs
-  from `HEAD`. Committed, unchanged packages work as before. Commit the change,
-  or opt in with `GORTEX_LSP_SWIFT_TRUST_BUILD=1`.
-- **The same gate applies to the other build-running servers:**
-  kotlin-language-server (Gradle / Maven files), the C# servers and the C#
-  pre-restore (MSBuild files), ruby-lsp / solargraph (Bundler files and
-  add-ons), zls (`build.zig`, `build.zig.zon`, `zls.json`), ocamllsp (dune
-  files, `.merlin`) and lua-language-server (`.luarc.json`). Opt in per server
-  with `GORTEX_LSP_KOTLIN_TRUST_BUILD`, `GORTEX_LSP_CSHARP_TRUST_BUILD`,
-  `GORTEX_LSP_RUBY_TRUST_BUILD`, `GORTEX_LSP_ZIG_TRUST_BUILD`,
-  `GORTEX_LSP_OCAML_TRUST_BUILD` or `GORTEX_LSP_LUA_TRUST_BUILD`.
-- **haskell-language-server and elixir-ls are not started by default.**
-  Loading a project in either runs its source code (Template Haskell; Elixir
-  compilation). Opt in with `GORTEX_LSP_HASKELL_TRUST_BUILD=1` or
-  `GORTEX_LSP_ELIXIR_TRUST_BUILD=1`.
-- **phpactor does not include the project's Composer autoloader.** Its own
-  indexer still locates classes. Opt in with `GORTEX_LSP_PHP_TRUST_BUILD=1`.
-- **`GORTEX_LSP_TRUST_BUILD=1` trusts every server at once.** All of these
-  variables are read from the daemon's environment only; restart the daemon
-  after changing one. A skipped workspace or file is reported with the reason
-  (enrichment status, on-demand tool errors) and one daemon warning that names
-  the variable.
-- **Agents cannot write language server build configuration.** Agent sessions
-  are refused writes to `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
-  `.swiftpm/`, `.build/`, `rust-analyzer.toml`, `.cargo/config(.toml)`,
-  `rust-toolchain(.toml)`, `node_modules/`, `.ruby-lsp/` and `.terraform/` at
-  any depth, fixture, example and template trees included. Committed build
-  files such as `Package.swift`, `Cargo.toml` or `*.csproj` stay writable.
+- **Off by default:** sourcekit-lsp (Swift), OmniSharp / csharp-ls (C#,
+  including the `dotnet restore` Gortex ran before them),
+  kotlin-language-server, ruby-lsp / solargraph, zls (Zig), ocamllsp (OCaml),
+  lua-language-server, haskell-language-server, elixir-ls and pyrefly. Files
+  in those languages keep their tree-sitter graph but get no LSP enrichment;
+  the enrichment status and on-demand LSP tools say the server is off and how
+  to turn it on.
+- **Rust: build scripts and proc-macros are off.** rust-analyzer stays on,
+  with `cargo.buildScripts.enable`, `procMacro.enable` and `checkOnSave` set
+  to `false`. Symbols that come from a build script (`include!` of generated
+  `OUT_DIR` files, `cfg`s it emits) are missing, and proc-macro expansions
+  (derives, attribute and function-like macros) are not resolved by the
+  language server. Opt in with `GORTEX_LSP_RUST_TRUST_BUILD=1` (or the
+  settings below).
+- **phpactor** stays on without including the project's Composer autoloader;
+  `GORTEX_LSP_PHP_TRUST_BUILD=1` restores it. pyright stays on.
+- **How to turn them on:**
+  - `gortex init` shows a screen listing the installed build-running servers,
+    with their benefit and risk, and asks: off (default), this project, or all
+    projects. `gortex init --lsp-build-trust off|project|global` does the same
+    without the wizard.
+  - `gortex config lsp-build-trust project [path]` / `global` / `off` changes
+    it later; `gortex config lsp-build-trust status [path]` shows it.
+  - Or set `lsp.build_trust` in `~/.gortex/config.yaml` by hand, or a
+    server's `GORTEX_LSP_<SERVER>_TRUST_BUILD=1` (`GORTEX_LSP_TRUST_BUILD=1`
+    for all) in the daemon's environment.
+  - A repository's `.gortex.yaml` cannot turn them on. Restart the daemon to
+    apply a change to servers already running.
+- **Once on, uncommitted build files still block a server.** For example,
+  Swift files under an untracked or modified `Package.swift`,
+  `Package@swift-*.swift`, `Package.resolved` or `.sourcekit-lsp/config.json`
+  are not LSP-enriched until the change is committed.
+- **Agents cannot write language server configuration:** agent sessions are
+  refused writes to `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
+  `.swiftpm/`, `.build/`, `rust-analyzer.toml`, `rust-project.json`,
+  `.cargo/config(.toml)`, `rust-toolchain(.toml)`, `.phpactor.json` /
+  `.phpactor.yml`, `*.pth`, `.venv/`, `venv/`, `site-packages/`,
+  `node_modules/`, `.ruby-lsp/`, `.terraform/` and your Gortex config
+  directory, at any depth, fixture, example and template trees included.
+  Build files such as `Package.swift`, `Cargo.toml` or `*.csproj` stay
+  writable.
 - **Agents cannot write other agents' skills or commands:** `.agents/skills/`,
   `.github/skills/` and `.gemini/commands/` are refused on the same terms as
   `.claude/skills/`.
+- **Text search redacts Terraform files like `read_file` does:** `.tf`,
+  `.tofu` and `Kustomization` files are config files by name, so text search
+  withholds their credential values.
 
 ## Redaction
 
-- Terraform files (`.tf`, `.tofu`) and `Kustomization` files are config files
-  by name, so text search withholds their credential values as `read_file`
-  does.
 - A URL password (`scheme://user:pass@host`) is withheld from every file a read
   tool serves. Config files use the broad pattern; other files use a narrower
   one that leaves URLs like `http://host:8080/x@y` alone.

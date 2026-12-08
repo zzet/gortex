@@ -24,9 +24,15 @@ const (
 	allTrustEnvName    = "GORTEX_LSP_TRUST_BUILD"
 )
 
-// clearBuildTrustEnv unsets every trust variable for the test.
-func clearBuildTrustEnv(t *testing.T) {
+// clearBuildTrustEnv unsets every trust variable for the test and points the
+// user config at an empty file of the test's own, so no machine setting leaks
+// in. It returns that config path.
+func clearBuildTrustEnv(t *testing.T) string {
 	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	cfg := filepath.Join(dir, "gortex", "config.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg), 0o700))
 	for _, name := range []string{
 		swiftTrustEnvName, rustTrustEnvName, kotlinTrustEnvName, elixirTrustEnvName, allTrustEnvName,
 		"GORTEX_LSP_RUBY_TRUST_BUILD", "GORTEX_LSP_CSHARP_TRUST_BUILD", "GORTEX_LSP_ZIG_TRUST_BUILD",
@@ -35,6 +41,13 @@ func clearBuildTrustEnv(t *testing.T) {
 	} {
 		t.Setenv(name, "")
 	}
+	return cfg
+}
+
+// trustInUserConfig writes an lsp.build_trust block to the test's user config.
+func trustInUserConfig(t *testing.T, cfg, block string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(cfg, []byte("lsp:\n  build_trust:\n"+block), 0o600))
 }
 
 // gitRepo makes a git work tree at a fresh directory, writes files and
@@ -89,10 +102,10 @@ func sourceKitProvider(t *testing.T) (*Provider, *instrumentedServer) {
 	return p, server
 }
 
-// TestSourceKitOpenGate pins the per-document gate: a Swift file is not opened
-// in sourcekit-lsp while a package manifest or sourcekit-lsp config that
-// governs it is not the committed version, wherever it came from; committed,
-// unchanged ones keep working; the operator variable lifts the gate.
+// TestSourceKitOpenGate pins the per-document gate once the user has turned
+// sourcekit-lsp on for the project: a Swift file is still not opened while a
+// package manifest or sourcekit-lsp config that governs it is not the
+// committed version, wherever it came from; committed, unchanged ones work.
 func TestSourceKitOpenGate(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -130,12 +143,13 @@ func TestSourceKitOpenGate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			clearBuildTrustEnv(t)
+			cfg := clearBuildTrustEnv(t)
 			root := gitRepo(t, map[string]string{
 				"Package.swift":                 testManifest,
 				"Sources/App/a.swift":           testSource,
 				"Packages/Shared/Package.swift": testManifest,
 			})
+			trustInUserConfig(t, cfg, "    projects:\n      - root: "+root+"\n        servers: [swift]\n")
 			writeFiles(t, root, tc.after)
 			p, server := sourceKitProvider(t)
 
@@ -148,76 +162,111 @@ func TestSourceKitOpenGate(t *testing.T) {
 			}
 			require.Error(t, err, "the document must not reach sourcekit-lsp")
 			assert.Contains(t, err.Error(), tc.refused)
-			assert.Contains(t, err.Error(), swiftTrustEnvName, "the refusal must name the opt-in variable")
 			assert.False(t, server.wasOpened(pathToURI(filepath.Join(root, tc.open))))
 
-			// The operator opt-in lifts the gate.
+			// The gate is a second layer: trusting the build through the
+			// environment does not lift it either.
 			t.Setenv(swiftTrustEnvName, "1")
-			require.NoError(t, p.openDocument(root, tc.open))
+			require.Error(t, p.openDocument(root, tc.open))
 		})
 	}
 }
 
-// TestSourceKitSpawnGate pins the start: sourcekit-lsp is not started in a
-// workspace whose root manifest is not committed, since it loads the root
-// package as it initializes, and starts again once it is committed.
-func TestSourceKitSpawnGate(t *testing.T) {
-	clearBuildTrustEnv(t)
-	useHelper(t, helperCat, 0)
-	root := gitRepo(t, map[string]string{"Sources/App/a.swift": testSource})
-	writeFiles(t, root, map[string]string{"Package.swift": testManifest})
-	p := NewProvider(helperCommand(t), helperArgs, []string{"swift"}, true, 2, zap.NewNop())
-	p.spec = SpecByName("sourcekit-lsp")
-
+// spawnSpec starts the stand-in child under the named registry spec in root
+// and reports the start error.
+func spawnSpec(t *testing.T, spec, root string) error {
+	t.Helper()
+	p := NewProvider(helperCommand(t), helperArgs, SpecByName(spec).Languages, true, 2, zap.NewNop())
+	p.spec = SpecByName(spec)
 	c, err := p.dialOrSpawn(root)
 	if c != nil {
-		_ = c.Shutdown()
+		_ = c.Shutdown() // the stand-in child is not a real server; only the start matters
 	}
+	return err
+}
+
+// TestBuildRunningServersOffByDefault: a server that runs the project's build
+// code is not started, even in a clean, committed repository, until the user
+// turns it on — globally or for the project, in the user config, or through
+// the environment. Trust for another project does not count.
+func TestBuildRunningServersOffByDefault(t *testing.T) {
+	useHelper(t, helperCat, 0)
+	repos := map[string]map[string]string{
+		"sourcekit-lsp":           {"Package.swift": testManifest, "Sources/App/a.swift": testSource},
+		"kotlin-language-server":  {"settings.gradle.kts": "rootProject.name = \"app\"\n", "src/main/kotlin/A.kt": "fun a() = 1\n"},
+		"omnisharp":               {"App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />\n", "A.cs": "class A {}\n"},
+		"ruby-lsp":                {"Gemfile": "source \"https://rubygems.org\"\n", "a.rb": "1\n"},
+		"zls":                     {"build.zig": "pub fn build() void {}\n", "a.zig": "const a = 1;\n"},
+		"ocamllsp":                {"dune-project": "(lang dune 3.0)\n", "a.ml": "let a = 1\n"},
+		"lua-language-server":     {"a.lua": "local a = 1\n"},
+		"haskell-language-server": {"a.hs": "main = pure ()\n"},
+		"elixir-ls":               {"mix.exs": "defmodule App.MixProject do\nend\n", "lib/app.ex": "defmodule App do\nend\n"},
+		"pyrefly":                 {"a.py": "a = 1\n"},
+	}
+	for name, files := range repos {
+		t.Run(name, func(t *testing.T) {
+			cfg := clearBuildTrustEnv(t)
+			root := gitRepo(t, files)
+			other := gitRepo(t, map[string]string{"README.md": "x\n"})
+
+			err := spawnSpec(t, name, root)
+			require.Error(t, err, "%s must be off by default", name)
+			assert.Contains(t, err.Error(), "is off")
+			assert.Contains(t, err.Error(), SpecByName(name).TrustBuildEnv)
+
+			trustInUserConfig(t, cfg, "    projects:\n      - root: "+other+"\n")
+			require.Error(t, spawnSpec(t, name, root), "trust for another project does not cover this one")
+
+			trustInUserConfig(t, cfg, "    projects:\n      - root: "+root+"\n")
+			require.NoError(t, spawnSpec(t, name, root), "turned on for this project")
+
+			trustInUserConfig(t, cfg, "    global: [all]\n")
+			require.NoError(t, spawnSpec(t, name, root), "turned on globally")
+
+			trustInUserConfig(t, cfg, "")
+			t.Setenv(SpecByName(name).TrustBuildEnv, "1")
+			require.NoError(t, spawnSpec(t, name, root), "turned on through the environment")
+		})
+	}
+}
+
+// TestBuildTrustSpawnGateAfterOptIn: once a server is on, it still does not
+// start beside build files that are not committed, and starts again once
+// they are.
+func TestBuildTrustSpawnGateAfterOptIn(t *testing.T) {
+	clearBuildTrustEnv(t)
+	useHelper(t, helperCat, 0)
+	t.Setenv(swiftTrustEnvName, "1")
+	t.Setenv(kotlinTrustEnvName, "1")
+
+	root := gitRepo(t, map[string]string{"Sources/App/a.swift": testSource})
+	writeFiles(t, root, map[string]string{"Package.swift": testManifest})
+	err := spawnSpec(t, "sourcekit-lsp", root)
 	require.Error(t, err, "sourcekit-lsp must not start beside an uncommitted root manifest")
 	assert.Contains(t, err.Error(), "Package.swift")
-	assert.Contains(t, err.Error(), swiftTrustEnvName)
-
 	runGitIn(t, root, "add", "-A")
 	runGitIn(t, root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
 		"commit", "-q", "-m", "manifest")
-	c, err = p.dialOrSpawn(root)
-	require.NoError(t, err, "a committed manifest is the operator's own build code")
-	_ = c.Shutdown()
-}
+	require.NoError(t, spawnSpec(t, "sourcekit-lsp", root), "a committed manifest is the user's own build code")
 
-// TestBuildRunningServersSpawnGate covers the other servers that run the
-// project's build: kotlin-language-server is not started beside an
-// uncommitted Gradle build file, and elixir-ls — whose load runs ordinary
-// source — is not started at all unless trusted.
-func TestBuildRunningServersSpawnGate(t *testing.T) {
-	clearBuildTrustEnv(t)
-	useHelper(t, helperCat, 0)
-	spawn := func(spec string, root string) error {
-		p := NewProvider(helperCommand(t), helperArgs, SpecByName(spec).Languages, true, 2, zap.NewNop())
-		p.spec = SpecByName(spec)
-		c, err := p.dialOrSpawn(root)
-		if c != nil {
-			_ = c.Shutdown()
-		}
-		return err
-	}
-
-	root := gitRepo(t, map[string]string{"settings.gradle.kts": "rootProject.name = \"app\"\n", "src/main/kotlin/A.kt": "fun a() = 1\n"})
-	require.NoError(t, spawn("kotlin-language-server", root), "a committed build loads as before")
-	writeFiles(t, root, map[string]string{"app/build.gradle.kts": "plugins { }\n"})
-	err := spawn("kotlin-language-server", root)
+	kt := gitRepo(t, map[string]string{"settings.gradle.kts": "rootProject.name = \"app\"\n"})
+	require.NoError(t, spawnSpec(t, "kotlin-language-server", kt))
+	writeFiles(t, kt, map[string]string{"app/build.gradle.kts": "plugins { }\n"})
+	err = spawnSpec(t, "kotlin-language-server", kt)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "app/build.gradle.kts")
-	assert.Contains(t, err.Error(), kotlinTrustEnvName)
-	t.Setenv(kotlinTrustEnvName, "1")
-	require.NoError(t, spawn("kotlin-language-server", root))
+}
 
-	ex := gitRepo(t, map[string]string{"mix.exs": "defmodule App.MixProject do\nend\n", "lib/app.ex": "defmodule App do\nend\n"})
-	err = spawn("elixir-ls", ex)
-	require.Error(t, err, "elixir-ls compiles the project, which runs its source")
-	assert.Contains(t, err.Error(), elixirTrustEnvName)
-	t.Setenv(allTrustEnvName, "1")
-	require.NoError(t, spawn("elixir-ls", ex), "the all-servers variable trusts every build")
+// TestRepositoryConfigCannotTrustBuild: a repository's own .gortex.yaml
+// carrying a build trust block changes nothing; only the user config counts.
+func TestRepositoryConfigCannotTrustBuild(t *testing.T) {
+	clearBuildTrustEnv(t)
+	useHelper(t, helperCat, 0)
+	root := gitRepo(t, map[string]string{
+		"Package.swift": testManifest, "Sources/App/a.swift": testSource,
+		".gortex.yaml": "lsp:\n  build_trust:\n    global: [all]\n",
+	})
+	require.Error(t, spawnSpec(t, "sourcekit-lsp", root))
 }
 
 // TestRustAnalyzerInitializeDisablesBuildExecution pins the initialize request
@@ -267,7 +316,7 @@ func TestRustAnalyzerInitializeDisablesBuildExecution(t *testing.T) {
 		return opts
 	}
 
-	clearBuildTrustEnv(t)
+	_ = clearBuildTrustEnv(t)
 	opts := initOptions(t)
 	assert.False(t, *opts.Cargo.BuildScripts.Enable, "build scripts are project code")
 	assert.False(t, *opts.ProcMacro.Enable, "proc-macros are project code")

@@ -80,14 +80,16 @@ type ServerSpec struct {
 	// BuildFiles are the project files the server evaluates as code, or that
 	// choose what it runs, as case-insensitive slash patterns matched in any
 	// directory ("Package.swift", "*.csproj", ".sourcekit-lsp/config.json",
-	// "buildSrc/**"). Until the build is trusted, the server is not started
-	// and no document is opened in it while such a file in its workspace is
+	// "buildSrc/**"). A server with build files is off until the user trusts
+	// its build (trustsBuild); once trusted, it is still not started, and no
+	// document is opened in it, while such a file in its workspace is
 	// untracked or differs from the committed HEAD (build_trust_gate.go).
 	BuildFiles []string
-	// RunsProjectSource marks a server whose project load runs ordinary
-	// source code, not only build files (compile-time evaluation), so a
-	// committed build does not bound what it runs. Until the build is
-	// trusted it is not started.
+	// RunsProjectSource marks a server whose project load runs code the
+	// project chooses beyond its build files — ordinary source evaluated at
+	// compile time, or an interpreter or command named in project config — so
+	// a committed build does not bound what it runs. It is off until the
+	// user trusts its build, and then runs without the build file check.
 	RunsProjectSource bool
 	// ConfigSection is the settings section the server asks for through
 	// workspace/configuration. The reply carries the effective
@@ -283,6 +285,7 @@ const (
 	ZigTrustBuildEnv     = "GORTEX_LSP_ZIG_TRUST_BUILD"
 	OCamlTrustBuildEnv   = "GORTEX_LSP_OCAML_TRUST_BUILD"
 	LuaTrustBuildEnv     = "GORTEX_LSP_LUA_TRUST_BUILD"
+	PyreflyTrustBuildEnv = "GORTEX_LSP_PYREFLY_TRUST_BUILD"
 	PHPTrustBuildEnv     = "GORTEX_LSP_PHP_TRUST_BUILD"
 	HaskellTrustBuildEnv = "GORTEX_LSP_HASKELL_TRUST_BUILD"
 	ElixirTrustBuildEnv  = "GORTEX_LSP_ELIXIR_TRUST_BUILD"
@@ -309,14 +312,23 @@ const rustBuildInitOptions = `{
 	"checkOnSave": true
 }`
 
-// trustsBuild reports whether the operator trusts spec's server to run the
-// indexed project's build: its own trust variable or TrustAllBuildsEnv is set
-// in the daemon's environment. Repository config cannot set either.
-func trustsBuild(spec *ServerSpec) bool {
+// trustsBuild reports whether the user trusts spec's server to run the
+// indexed project's build in the workspace rooted at root: its own trust
+// variable or TrustAllBuildsEnv is set in the daemon's environment, or the
+// user config (lsp.build_trust in ~/.gortex/config.yaml) trusts it globally
+// or for a project containing root. A repository's own config cannot set any
+// of these.
+func trustsBuild(spec *ServerSpec, root string) bool {
 	if spec == nil || spec.TrustBuildEnv == "" {
 		return false
 	}
-	return envTruthy(spec.TrustBuildEnv) || envTruthy(TrustAllBuildsEnv)
+	if envTruthy(spec.TrustBuildEnv) || envTruthy(TrustAllBuildsEnv) {
+		return true
+	}
+	if root != "" {
+		root = resolvedDir(root)
+	}
+	return loadUserBuildTrust().Trusts(root, append([]string{spec.Name}, spec.Languages...)...)
 }
 
 // heavyCheckoutWorkspaceWeight is what a language server whose resident set is
@@ -377,11 +389,11 @@ const jdtlsBuildInitOptions = `{
 // spec. A server shipped with safe (no-build) options — jdtls, rust-analyzer —
 // is upgraded to its build-backed options ONLY when the operator trusts its
 // build (trustsBuild); every other server gets its spec options unchanged.
-func effectiveInitializationOptions(spec *ServerSpec) json.RawMessage {
+func effectiveInitializationOptions(spec *ServerSpec, root string) json.RawMessage {
 	if spec == nil {
 		return nil
 	}
-	if len(spec.TrustedInitializationOptions) > 0 && trustsBuild(spec) {
+	if len(spec.TrustedInitializationOptions) > 0 && trustsBuild(spec, root) {
 		return spec.TrustedInitializationOptions
 	}
 	return spec.InitializationOptions
@@ -498,6 +510,11 @@ var Servers = []ServerSpec{
 		Priority:    6,
 		Daemon:      true,
 		MaxParallel: 10,
+		// pyrefly runs the Python interpreter, or the interpreter-finding
+		// command, that the project's pyrefly.toml / pyproject.toml names,
+		// and otherwise a venv it finds in the project.
+		TrustBuildEnv:     PyreflyTrustBuildEnv,
+		RunsProjectSource: true,
 	},
 	{
 		Name:       "rust-analyzer",
@@ -709,13 +726,12 @@ var Servers = []ServerSpec{
 		},
 		// phpactor includes the project's Composer autoloader, which runs the
 		// autoload `files` of the project and its vendor tree. SAFE BY
-		// DEFAULT: off (its indexer still locates classes) unless the operator
-		// trusts the build; a workspace phpactor config that could turn it
-		// back on, or point it elsewhere, must be committed.
+		// DEFAULT: off (its indexer still locates classes) unless the user
+		// trusts the build. Agent sessions cannot write the workspace
+		// phpactor config that could turn it back on.
 		InitializationOptions:        json.RawMessage(`{"composer.enable": false}`),
 		TrustedInitializationOptions: json.RawMessage(`{"composer.enable": true}`),
 		TrustBuildEnv:                PHPTrustBuildEnv,
-		BuildFiles:                   []string{".phpactor.json", ".phpactor.yml"},
 	},
 	{
 		Name:       "lua-language-server",

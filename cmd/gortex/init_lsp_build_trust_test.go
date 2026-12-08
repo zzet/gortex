@@ -1,0 +1,124 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/config"
+)
+
+// isolateUserConfig points the user config at a fresh directory.
+func isolateUserConfig(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	return filepath.Join(dir, "gortex", "config.yaml")
+}
+
+// TestInitWizard_LSPBuildTrustStep: with build-running servers installed, the
+// wizard asks about them after the options; the default stays off, and a pick
+// other than the current setting is handed to init.
+func TestInitWizard_LSPBuildTrustStep(t *testing.T) {
+	defaults := defaultDefaults()
+	defaults.lspServers = []string{"sourcekit-lsp (swift)"}
+	defaults.lspTrust = "off"
+	m := newInitWizardModel(".", sampleRegistered(), sampleDetected(), defaults)
+
+	m = pressSpecial(m, tea.KeyEnter) // agents → options
+	m = pressKey(m, "N")              // options → build trust
+	require.Equal(t, stepLSPTrust, m.step)
+	view := m.View()
+	assert.Contains(t, view, "run code as you")
+	assert.Contains(t, view, "sourcekit-lsp (swift)")
+	assert.Equal(t, "off", m.lspTrust.Value(), "off is the default")
+
+	m = pressSpecial(m, tea.KeyRight) // off → this project
+	m = pressSpecial(m, tea.KeyEnter) // → confirm
+	require.Equal(t, stepConfirm, m.step)
+	m = pressSpecial(m, tea.KeyEnter)
+	require.True(t, m.confirmed)
+	assert.Equal(t, "project", m.lspTrustPicked)
+
+	// Leaving the current setting as it is changes nothing.
+	m = newInitWizardModel(".", sampleRegistered(), sampleDetected(), defaults)
+	m = pressSpecial(m, tea.KeyEnter)
+	m = pressKey(m, "N")
+	m = pressSpecial(m, tea.KeyEnter)
+	m = pressSpecial(m, tea.KeyEnter)
+	require.True(t, m.confirmed)
+	assert.Empty(t, m.lspTrustPicked)
+}
+
+// TestInitWizard_NoBuildServersSkipsTrustStep: without such servers on PATH
+// the wizard goes straight from the options to the confirmation.
+func TestInitWizard_NoBuildServersSkipsTrustStep(t *testing.T) {
+	m := newInitWizardModel(".", sampleRegistered(), sampleDetected(), defaultDefaults())
+	m = pressSpecial(m, tea.KeyEnter)
+	m = pressKey(m, "N")
+	assert.Equal(t, stepConfirm, m.step)
+}
+
+// TestApplyLSPBuildTrust records each mode in the user config, never in the
+// repository, and reads it back.
+func TestApplyLSPBuildTrust(t *testing.T) {
+	cfg := isolateUserConfig(t)
+	repo := t.TempDir()
+	var out bytes.Buffer
+
+	require.NoError(t, applyLSPBuildTrust(&out, "project", repo, false))
+	gc, err := config.LoadGlobal(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, config.LSPBuildTrustModeProject, gc.LSPBuildTrustMode(repo))
+	assert.Equal(t, config.LSPBuildTrustModeOff, gc.LSPBuildTrustMode(t.TempDir()), "another repository stays off")
+	assert.NoFileExists(t, filepath.Join(repo, ".gortex.yaml"), "the repository is not written")
+
+	require.NoError(t, applyLSPBuildTrust(&out, "global", repo, false))
+	assert.Equal(t, config.LSPBuildTrustModeGlobal, currentLSPBuildTrust(t.TempDir()))
+
+	require.NoError(t, applyLSPBuildTrust(&out, "off", repo, false))
+	assert.Equal(t, config.LSPBuildTrustModeOff, currentLSPBuildTrust(repo))
+
+	// Dry run reports and writes nothing.
+	before, _ := os.ReadFile(cfg)
+	require.NoError(t, applyLSPBuildTrust(&out, "global", repo, true))
+	after, _ := os.ReadFile(cfg)
+	assert.Equal(t, before, after)
+
+	require.Error(t, applyLSPBuildTrust(&out, "yes", repo, false))
+}
+
+// TestConfigLSPBuildTrustCommand drives `gortex config lsp-build-trust`.
+func TestConfigLSPBuildTrustCommand(t *testing.T) {
+	isolateUserConfig(t)
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	run := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		configLSPBuildTrustCmd.SetOut(&out)
+		require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, args))
+		return out.String()
+	}
+	assert.Contains(t, run("status", repo), ": off")
+	run("project", repo)
+	assert.Contains(t, run("status", repo), ": project")
+	run("off", repo)
+	assert.Contains(t, run("status", repo), ": off")
+}
+
+// TestInitRejectsUnknownLSPBuildTrust: the flag accepts only the three modes.
+func TestInitRejectsUnknownLSPBuildTrust(t *testing.T) {
+	isolateUserConfig(t)
+	prev := initLSPBuildTrust
+	t.Cleanup(func() { initLSPBuildTrust = prev })
+	initLSPBuildTrust = "always"
+	err := runInit(initCmd, []string{t.TempDir()})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--lsp-build-trust")
+}
