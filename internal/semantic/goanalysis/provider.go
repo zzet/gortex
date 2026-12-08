@@ -1234,6 +1234,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	implementsPlanStart := time.Now()
 	interfaceIDs := implementationInterfaceIDs(objToNode, nodesByID)
 	missingPairs := missingImplementationPairs(objToNode, nodesByID)
+	verifiedPairs := implementationPairSet(missingPairs)
 	implementsPlanDur := time.Since(implementsPlanStart)
 
 	// A checkout pass's handle carries only the files its generation
@@ -1519,7 +1520,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		chunk := interfaceIDs[start:end]
 		var implementsConfirmed int
 		if err := resolveSlices.with(ctx, func() error {
-			implementsConfirmed = p.enrichImplementsByIDs(g, chunk)
+			implementsConfirmed = p.enrichImplementsByIDs(g, chunk, verifiedPairs)
 			return nil
 		}); err != nil {
 			return nil, err
@@ -2785,35 +2786,28 @@ func implementationInterfaceIDs(objToNode map[types.Object]string, nodesByID map
 	return interfaceIDs
 }
 
-func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string) int {
-	if len(interfaceIDs) == 0 {
+// enrichImplementsByIDs confirms the heuristic implements edges into the
+// loaded interfaces whose (concrete, interface) pair go/types verified. Any
+// other heuristic edge keeps its tier: a source this load did not type-check,
+// or one whose method set does not satisfy the interface, is not confirmed.
+func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string, verified map[implementationPair]struct{}) int {
+	if len(interfaceIDs) == 0 || len(verified) == 0 {
 		return 0
 	}
 	// Fetch inbound edges for every loaded interface in one predicate-shaped
-	// batch. This preserves cross-repo concrete sources without scanning the
-	// graph-wide EdgeImplements set once per repository.
+	// batch instead of scanning the graph-wide EdgeImplements set once per
+	// repository.
 	inbound := g.GetInEdgesByNodeIDs(interfaceIDs)
 
-	var pending []*graph.Edge
-	fromIDs := make(map[string]struct{})
+	var confirmedEdges []*graph.Edge
 	for _, interfaceID := range interfaceIDs {
 		for _, edge := range inbound[interfaceID] {
 			if edge == nil || edge.Kind != graph.EdgeImplements || edge.Confidence >= 1.0 {
 				continue
 			}
-			pending = append(pending, edge)
-			fromIDs[edge.From] = struct{}{}
-		}
-	}
-	ids := make([]string, 0, len(fromIDs))
-	for id := range fromIDs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	fromNodes := g.GetNodesByIDs(ids)
-	confirmedEdges := make([]*graph.Edge, 0, len(pending))
-	for _, edge := range pending {
-		if fromNode := fromNodes[edge.From]; fromNode != nil && fromNode.Language == "go" {
+			if _, ok := verified[implementationPair{from: edge.From, to: edge.To}]; !ok {
+				continue
+			}
 			semantic.ConfirmEdge(edge, p.Name())
 			confirmedEdges = append(confirmedEdges, edge)
 		}
@@ -2824,7 +2818,17 @@ func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string) i
 }
 
 func (p *Provider) enrichImplements(g graph.Store, objToNode map[types.Object]string, nodesByID map[string]*graph.Node) int {
-	return p.enrichImplementsByIDs(g, implementationInterfaceIDs(objToNode, nodesByID))
+	return p.enrichImplementsByIDs(g, implementationInterfaceIDs(objToNode, nodesByID),
+		implementationPairSet(missingImplementationPairs(objToNode, nodesByID)))
+}
+
+// implementationPairSet indexes the go/types-verified implementation pairs.
+func implementationPairSet(pairs []implementationPair) map[implementationPair]struct{} {
+	set := make(map[implementationPair]struct{}, len(pairs))
+	for _, pair := range pairs {
+		set[pair] = struct{}{}
+	}
+	return set
 }
 
 func implementationMethodNames(typ, pointer types.Type) map[string]struct{} {
