@@ -259,8 +259,7 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("leaf/value.go"))
-	// Integrity is checked before native-target metadata or test execution.
-	const target = "ubuntu-24.04"
+	target := nativeTarget(t)
 	m.Packages[target] = []string{}
 	path := writeManifest(t, f, m)
 	var out bytes.Buffer
