@@ -203,8 +203,8 @@ type cppMacroScanner struct {
 	exportAPI bool
 	delegates []cppDelegateDecl
 	// prevIdent is the identifier right before the current token, or "" when
-	// something else came between them.
-	prevIdent string
+	// something else came between them; prevIdent2 is the one before that.
+	prevIdent, prevIdent2 string
 }
 
 func scanCppMacrosWith(src []byte, user *cppIgnoreMacroSet, unreal, exportAPI bool) cppMacroScan {
@@ -259,8 +259,8 @@ func (s *cppMacroScanner) run() {
 // resumes.
 func (s *cppMacroScanner) token(start, end int) int {
 	tok := string(s.src[start:end])
-	prev := s.prevIdent
-	s.prevIdent = tok
+	prev, prev2 := s.prevIdent, s.prevIdent2
+	s.prevIdent, s.prevIdent2 = tok, prev
 	switch {
 	case s.unreal && strings.HasPrefix(tok, "DECLARE_"):
 		if next, ok := s.delegate(tok, start, end); ok {
@@ -277,21 +277,23 @@ func (s *cppMacroScanner) token(start, end int) int {
 			s.prevIdent = prev
 		}
 	case s.exportAPI && isCppExportMacro(tok) && (prev == "class" || prev == "struct"):
-		if s.exportHead(end) {
+		if s.exportHead(end, prev2 == "enum") {
 			s.blank(start, end)
-			s.prevIdent = prev
+			s.prevIdent, s.prevIdent2 = prev, prev2
 		}
 	}
 	return end
 }
 
-// exportHead reports whether `class TOK` continues as a named class head with
-// a base clause or `final`: class TOK Name : Base, or class TOK Name final.
-// Without a preprocessor `class NAME_API value{1};` is a variable of type
-// NAME_API, so a bare `{` after the name is left to the tree-based recovery.
-func (s *cppMacroScanner) exportHead(end int) bool {
+// exportHead reports whether `class TOK` continues as a named class head:
+// class TOK Name : Base, class TOK Name final, or class TOK Name followed by a
+// `{` that ends its line. Without a preprocessor `class NAME_API value{1};`
+// is a variable of type NAME_API, so a brace with more on its line is left to
+// the tree-based recovery. After `enum class` any brace opens the enumerator
+// list.
+func (s *cppMacroScanner) exportHead(end int, enum bool) bool {
 	src := s.src
-	p := skipCppSpace(src, end)
+	p := skipCppSpaceComments(src, end)
 	q := p
 	for q < len(src) && isCppIdentByte(src[q]) {
 		q++
@@ -299,15 +301,38 @@ func (s *cppMacroScanner) exportHead(end int) bool {
 	if q == p || !isCppIdentStart(src[p]) || string(src[p:q]) == "final" {
 		return false
 	}
-	r := skipCppSpace(src, q)
+	r := skipCppSpaceComments(src, q)
 	if r < len(src) && src[r] == ':' {
 		return r+1 >= len(src) || src[r+1] != ':'
+	}
+	if r < len(src) && src[r] == '{' {
+		return enum || cppRestOfLineBlank(src, r+1)
 	}
 	t := r
 	for t < len(src) && isCppIdentByte(src[t]) {
 		t++
 	}
 	return string(src[r:t]) == "final"
+}
+
+// cppRestOfLineBlank reports whether only white space or a comment follows i
+// on its line.
+func cppRestOfLineBlank(src []byte, i int) bool {
+	for i < len(src) {
+		switch c := src[i]; {
+		case c == '\n':
+			return true
+		case c == ' ' || c == '\t' || c == '\r':
+			i++
+		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+			return true
+		case c == '/' && i+1 < len(src) && src[i+1] == '*':
+			i = skipCppComment(src, i)
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // blankMacro blanks a macro token and the balanced argument list right after
@@ -464,6 +489,17 @@ func skipCppSpace(src []byte, i int) int {
 		}
 	}
 	return i
+}
+
+// skipCppSpaceComments is skipCppSpace that also steps over comments.
+func skipCppSpaceComments(src []byte, i int) int {
+	for {
+		i = skipCppSpace(src, i)
+		if i+1 >= len(src) || src[i] != '/' || (src[i+1] != '/' && src[i+1] != '*') {
+			return i
+		}
+		i = skipCppComment(src, i)
+	}
 }
 
 // skipCppDirective skips a preprocessor line and its backslash continuations.

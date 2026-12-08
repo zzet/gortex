@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -255,8 +256,14 @@ func hasCppMarkers(b []byte) bool {
 			return true
 		}
 	}
-	return false
+	// A class or struct exported with a MODULE_API macro is a C++ class
+	// even when its body uses nothing C cannot parse.
+	return bytes.Contains(b, []byte("_API")) && cppExportedTypeHead.Match(b)
 }
+
+// cppExportedTypeHead matches `struct MYLIB_API Name` opening a definition: a
+// base clause, `final` or a brace.
+var cppExportedTypeHead = regexp.MustCompile(`\b(?:class|struct)\s+[A-Z][A-Z0-9_]*_API\s+[A-Za-z_]\w*\s*(?::[^:]|\{|final\b)`)
 
 // hasCFragmentMarkers reports whether a contested-extension file carries an
 // unmistakable C signal — a line-leading C preprocessor directive, or a C block

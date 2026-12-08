@@ -326,9 +326,13 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, filePath, fileID string, 
 // : public UObject { ... }), and both specifiers share one id. The first one
 // seen used to keep the id, so the definition, its span and its members were
 // dropped. A bodiless declaration now holds the id only until a definition in
-// the same file takes it over.
+// the same file takes it over. An elaborated type use (static class APawn*
+// GetPawn()) declares nothing here and gets no node.
 func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, startLine, endLine int, meta map[string]any, result *parser.ExtractionResult, seen map[string]bool) bool {
 	hasBody := spec.ChildByFieldName("body") != nil
+	if !hasBody && !cppStandaloneSpecifier(spec) {
+		return false
+	}
 	forward := id + "\x00forward"
 	if seen[id] {
 		if !hasBody || !seen[forward] {
@@ -363,6 +367,23 @@ func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, start
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine,
 	})
 	return true
+}
+
+// cppStandaloneSpecifier reports whether a bodiless class or struct specifier
+// is a forward declaration of its own (class AActor;) rather than the type of
+// a variable, parameter or return value (class AActor* Owner).
+func cppStandaloneSpecifier(spec *sitter.Node) bool {
+	parent := spec.Parent()
+	if parent == nil {
+		return true
+	}
+	switch parent.Type() {
+	case "translation_unit", "declaration_list", "template_declaration", "linkage_specification":
+		return true
+	case "field_declaration":
+		return parent.ChildByFieldName("declarator") == nil
+	}
+	return false
 }
 
 // emitCppDelegates emits a type node for each Unreal delegate or event type

@@ -105,6 +105,7 @@ class UShooterStatics : public UBlueprintFunctionLibrary
 	types, edges := cppTypesByName(t, "Statics.h", src)
 	assertCppType(t, types, "UShooterStatics", "class", 2, 10)
 	assert.NotContains(t, types, "ENGINE_API")
+	assert.NotContains(t, types, "AGameStateBase", "an elaborated return type declares no type")
 	assert.Equal(t, "Statics.h::UShooterStatics", cppMemberOwners(edges)["Statics.h::UShooterStatics.Count"])
 }
 
@@ -240,6 +241,17 @@ class MYGAME_API
 class MYGAME_API AFinal final
 {
 };
+enum class MYGAME_API EOrigin { Loading, Unloading };
+class AOuter
+{
+public:
+	struct MYGAME_API FNested // body on the next lines
+	{
+#if WITH_TESTS
+		int Value;
+#endif
+	};
+};
 `
 	types, _ := cppTypesByName(t, "Two.h", src)
 	assert.NotContains(t, types, "MYGAME_API")
@@ -247,6 +259,8 @@ class MYGAME_API AFinal final
 	assertCppType(t, types, "FTwo", "struct", 6, 9)
 	assertCppType(t, types, "AWrapped", "class", 10, 13)
 	assertCppType(t, types, "AFinal", "class", 14, 16)
+	assertCppType(t, types, "EOrigin", "enum", 17, 17)
+	assertCppType(t, types, "FNested", "struct", 21, 26)
 }
 
 // Macro names in comments, literals and preprocessor lines are left alone,
@@ -321,4 +335,24 @@ func TestMaskCppMacros_UserList(t *testing.T) {
 func TestCppExtractor_EmptyUnrealHeader(t *testing.T) {
 	types, _ := cppTypesByName(t, "Empty.h", "#pragma once\n#include \"Empty.generated.h\"\n")
 	assert.Empty(t, types)
+}
+
+// Only a specifier that stands alone declares a type. One that is the type of
+// a variable, member, parameter or return value only refers to it.
+func TestCppExtractor_ElaboratedTypeUsesDeclareNothing(t *testing.T) {
+	src := `class A;
+namespace n { class B; }
+struct S { class C; class D* d; };
+void f(class E* e);
+template<class T> class F;
+class H* make();
+struct I x;
+`
+	types, _ := cppTypesByName(t, "elab.h", src)
+	for _, name := range []string{"A", "B", "S", "C", "F"} {
+		assert.Contains(t, types, name)
+	}
+	for _, name := range []string{"D", "E", "H", "I"} {
+		assert.NotContains(t, types, name)
+	}
 }
