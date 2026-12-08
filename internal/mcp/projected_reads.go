@@ -199,6 +199,12 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 			(guard == projectionOwnerAbsentBefore || guard == projectionOwnerAbsentAfter) && retryAfterCheckedProjectionChange(ctx) {
 			return ctx, errProjectedSourceMoved
 		}
+		// A file retained earlier in this loop can be superseded while later
+		// files are projected. Nothing has been served yet, so restart the
+		// whole attempt exactly as for the file being projected above.
+		if auditedSourceProjectionMismatch(ctx, err) {
+			return ctx, errProjectedSourceMoved
+		}
 		return ctx, err
 	}
 	if len(layers) == 0 {

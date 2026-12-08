@@ -460,7 +460,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	laneQueued := time.Now()
 	laneBefore := m.coordinator.gate.Stats()
 	finishWait := BeginPublicationWait(ctx, m.checkout.CheckoutID, "shared_build_lane")
-	releaseLane, err := m.coordinator.gate.Acquire(ctx, ViewBuildInteractive)
+	releaseLane, err := m.coordinator.gate.AcquireForFamily(ctx, ViewBuildInteractive, m.coordinator.familyID)
 	finishWait()
 	if err != nil {
 		return CheckoutCycle{}, checkoutMutationAdmissionError(ctx, "shared view-build gate", err)

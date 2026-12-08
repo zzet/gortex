@@ -37,10 +37,60 @@ func (s *Server) metadataReadError(ctx context.Context, req mcplib.CallToolReque
 	return result
 }
 
-// A caller can retry from a new request only after a live physical commit
-// replaced the one file this completed read selected, with identical bytes.
-// This proof never changes the selection or grants internal replay authority.
+// A caller can retry from a new request once every file this read selected
+// that is no longer live was replaced by a newer recorded physical commit of
+// the same path whose bytes are still on disk. A write with no commit record,
+// a deletion or a checked retirement does not qualify. The proof uses no
+// projection allowance and never changes the selection or grants internal
+// replay authority.
 func (s *Server) callerPeerRefusalRetryScope(ctx context.Context, req mcplib.CallToolRequest) bool {
+	if !s.ordinaryCallerRead(ctx, req) {
+		return false
+	}
+	state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt)
+	if state == nil || state.replayUnsafe || state.withdrawn {
+		return false
+	}
+	facts, _ := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
+	if facts == nil {
+		return false
+	}
+	facts.mu.RLock()
+	selection := make([]*projectionEntry, 0, len(facts.entries))
+	for _, entry := range facts.entries {
+		selection = append(selection, entry)
+	}
+	facts.mu.RUnlock()
+	replaced := false
+	for _, selected := range selection {
+		if ctx.Err() != nil || selected == nil {
+			return false
+		}
+		if liveProjectionForAcknowledgement(selected) {
+			continue
+		}
+		if selected.tombstone || selected.layer == nil || selected.sourceCommitSeq == 0 {
+			return false
+		}
+		pendingFileProjections.mu.Lock()
+		current := pendingFileProjections.snap.Load().entries[selected.key]
+		newer := committedVersionOwner(current) && current.sourceCommitSeq > selected.sourceCommitSeq &&
+			current.key == selected.key && current.absPath == selected.absPath &&
+			current.graphPath == selected.graphPath && current.repoPrefix == selected.repoPrefix
+		pendingFileProjections.mu.Unlock()
+		// The ledger attests to the physical publisher of that version; liveness
+		// rechecks the same pointer and its disk stamp before and after the stat.
+		if !newer || !s.mutationCommits.publishedVersion(current) || !liveProjectionForAcknowledgement(current) {
+			return false
+		}
+		replaced = true
+	}
+	return replaced
+}
+
+// An ordinary audited caller read: not exact, not require_fresh, no explicit
+// wait deadline or freshness scope, and not a committed-tree read.
+func (s *Server) ordinaryCallerRead(ctx context.Context, req mcplib.CallToolRequest) bool {
 	legacy, known := s.legacyToolName(&req)
 	if !known || legacy != "get_callers" || requestReadsCommittedTree(ctx) {
 		return false
@@ -49,43 +99,8 @@ func (s *Server) callerPeerRefusalRetryScope(ctx context.Context, req mcplib.Cal
 	if freshness.err != nil || freshness.requireExact || freshness.requireFresh || freshness.hasDeadline || freshness.scope != "" {
 		return false
 	}
-	state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt)
-	if state == nil || state.replayUnsafe || state.withdrawn {
-		return false
-	}
-	_, available, ok := fileReadRetryWindow(ctx, legacy)
-	if !ok {
-		return false
-	}
-	facts, _ := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
-	if facts == nil {
-		return false
-	}
-	facts.mu.RLock()
-	var selected *projectionEntry
-	if len(facts.entries) == 1 {
-		for _, entry := range facts.entries {
-			selected = entry
-		}
-	}
-	facts.mu.RUnlock()
-	if selected == nil || selected.tombstone || selected.layer == nil ||
-		selected.sourceCommitSeq == 0 || selected.contentSHA256 == "" {
-		return false
-	}
-	pendingFileProjections.mu.Lock()
-	current := pendingFileProjections.snap.Load().entries[selected.key]
-	replaced := committedVersionOwner(current) && current.commitSeq != 0 && current.sourceCommitSeq > selected.sourceCommitSeq &&
-		current.key == selected.key && current.absPath == selected.absPath &&
-		current.graphPath == selected.graphPath && current.repoPrefix == selected.repoPrefix &&
-		current.rawHash == selected.rawHash && current.contentSHA256 == selected.contentSHA256
-	pendingFileProjections.mu.Unlock()
-	if !replaced {
-		return false
-	}
-	// The ledger attests to the physical publisher; liveness rechecks the
-	// same pointer and its disk stamp before and after the stat.
-	return s.mutationCommits.publishedProjection(current) && liveProjectionForAcknowledgement(current) && available()
+	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+	return allowance != nil && allowance.tool == legacy && !allowance.afterFreshness
 }
 
 // Only an actual request-local unavailable-file observation qualifies. Empty
