@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -55,134 +56,230 @@ func (s *warmupResolveFailureStore) BackfillWorkspaceSlugsWithImpact(slugs []gra
 	return result
 }
 
+// warmupFailureFixture is one daemon warmup over a one-file repository whose
+// store fails resolver scans on demand.
+type warmupFailureFixture struct {
+	repo       string
+	g          *warmupResolveFailureStore
+	mi         *indexer.MultiIndexer
+	mw         *indexer.MultiWatcher
+	srv        *gortexmcp.Server
+	state      *daemonState
+	controller *realController
+	logger     *zap.Logger
+	logs       *observer.ObservedLogs
+	warmup     *warmupTimings
+}
+
+type warmupFailurePlan struct {
+	// failBeforeReady fails the first resolver scan, before compute-ready.
+	failBeforeReady bool
+	// failAfterReady fails the next scan after compute-ready fired.
+	failAfterReady bool
+	// lateStep fails the full cross-repo catch-up forced after this step.
+	lateStep string
+	// persistent fails every scan from lateStep on, retries included.
+	persistent bool
+	// catchupStep forces a full cross-repo catch-up after this step, without
+	// failing it.
+	catchupStep string
+}
+
+func runWarmupWithFailure(t *testing.T, plan warmupFailurePlan) *warmupFailureFixture {
+	t.Helper()
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	require.NoError(t, os.Mkdir(repo, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\nfunc main() { missing() }\n"), 0o644))
+	backend, err := store_sqlite.Open(filepath.Join(dir, "store.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, backend.Close()) })
+	g := &warmupResolveFailureStore{Store: backend, resolveErr: errors.New("injected resolve failure")}
+	g.failScan.Store(plan.failBeforeReady)
+	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Path: repo}))
+	core, logs := observer.New(zap.InfoLevel)
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if entry.Message != "daemon: warmup step start" {
+			return nil
+		}
+		steps := logs.FilterMessage(entry.Message).All()
+		switch steps[len(steps)-1].ContextMap()["step"] {
+		case plan.lateStep:
+			g.forceImpact.Store(true)
+			g.failScan.Store(true)
+			g.failAlways.Store(plan.persistent)
+		case plan.catchupStep:
+			g.forceImpact.Store(true)
+		}
+		return nil
+	}))
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	idx := indexer.New(g, reg, config.Default().Index, logger)
+	mi := indexer.NewMultiIndexer(g, reg, idx.Search(), cm, logger)
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	srv := gortexmcp.NewServer(query.NewEngine(g), g, idx, nil, logger, nil)
+	state := &daemonState{graph: g, indexer: idx, multiIndexer: mi, configManager: cm, mcpServer: srv}
+	controller := &realController{graph: g}
+	markReady := sync.OnceFunc(func() {
+		controller.MarkReady(time.Millisecond)
+		g.failScan.Store(plan.failAfterReady)
+	})
+	mw, warmup := warmupDaemonState(state, logger, markReady)
+	if mw != nil {
+		t.Cleanup(func() { require.NoError(t, mw.Stop()) })
+	}
+	require.NotNil(t, warmup)
+	return &warmupFailureFixture{repo: repo, g: g, mi: mi, mw: mw, srv: srv, state: state, controller: controller, logger: logger, logs: logs, warmup: warmup}
+}
+
+func (f *warmupFailureFixture) assertEnrichmentComplete(t *testing.T) {
+	t.Helper()
+	phase, ready := f.srv.ReadinessPhase()
+	assert.True(t, ready)
+	assert.Equal(t, "enrichment_complete", phase)
+	assert.True(t, f.controller.IsEnriched())
+	assert.False(t, f.controller.WarmupIncomplete())
+	assert.Equal(t, true, buildDaemonHealthSnapshot(time.Now(), f.controller, f.state, nil)["enriched"])
+	assert.False(t, f.mi.RelationsPending(), "a successful catch-up certifies startup relations")
+	probe, err := f.controller.Probe(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, probe.WarmupIncompleteReason)
+}
+
 // A warmup whose startup resolve failed must not report enrichment complete:
 // the daemon stays queryable and publishes warmup_incomplete. The state is not
-// permanent: a later successful full catch-up in the same warmup clears it,
-// and so does a successful retry of the failed catch-up. Only a failure that
-// outlasts every retry stays warmup_incomplete, with relations still pending.
+// permanent. A failed cross-repo catch-up is cleared by a later successful
+// cross-repo catch-up in the same warmup, or by a retry of that catch-up. A
+// failed master resolve is cleared only by a retry that reruns the master
+// resolve: the cross-repo pass that follows it in the warmup does not count.
+// A failure that outlasts every retry stays warmup_incomplete, with relations
+// still pending.
 func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		// failBeforeReady fails the first resolver scan, before compute-ready.
-		failBeforeReady bool
-		// failAfterReady fails the next scan after compute-ready fired.
-		failAfterReady bool
-		// lateStep fails the full cross-repo catch-up forced after this step.
-		lateStep string
-		// persistent fails every scan from lateStep on, retries included.
-		persistent bool
-		wantLog    string
+		name    string
+		plan    warmupFailurePlan
+		wantLog string
 		// caughtUp: a later full catch-up in the warmup itself cleared it.
 		caughtUp bool
+		master   bool
 	}{
 		{name: "success"},
-		{name: "before_ready", failBeforeReady: true, wantLog: "daemon: warmup resolve failed", caughtUp: true},
-		{name: "after_ready", failAfterReady: true, wantLog: "daemon: warmup resolve failed", caughtUp: true},
-		{name: "global_resolve", lateStep: "workspace_backfill_before_derived", wantLog: "daemon: warmup global resolve incomplete"},
-		{name: "post_batch_resolve", lateStep: "workspace_backfill_after_derived", wantLog: "daemon: warmup post-batch resolve incomplete"},
-		{name: "persistent", lateStep: "workspace_backfill_after_derived", persistent: true, wantLog: "daemon: warmup post-batch resolve incomplete"},
+		{name: "before_ready", plan: warmupFailurePlan{failBeforeReady: true}, wantLog: "daemon: warmup resolve failed", master: true},
+		{name: "after_ready", plan: warmupFailurePlan{failAfterReady: true}, wantLog: "daemon: warmup resolve failed", master: true},
+		{name: "global_resolve", plan: warmupFailurePlan{lateStep: "workspace_backfill_before_derived"}, wantLog: "daemon: warmup global resolve incomplete"},
+		{name: "global_then_post_batch_catchup", plan: warmupFailurePlan{lateStep: "workspace_backfill_before_derived", catchupStep: "workspace_backfill_after_derived"}, wantLog: "daemon: warmup global resolve incomplete", caughtUp: true},
+		{name: "post_batch_resolve", plan: warmupFailurePlan{lateStep: "workspace_backfill_after_derived"}, wantLog: "daemon: warmup post-batch resolve incomplete"},
+		{name: "persistent", plan: warmupFailurePlan{lateStep: "workspace_backfill_after_derived", persistent: true}, wantLog: "daemon: warmup post-batch resolve incomplete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			repo := filepath.Join(dir, "repo")
-			require.NoError(t, os.Mkdir(repo, 0o755))
-			require.NoError(t, os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\nfunc main() { missing() }\n"), 0o644))
-			backend, err := store_sqlite.Open(filepath.Join(dir, "store.sqlite"))
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, backend.Close()) })
-			resolveErr := errors.New("injected resolve failure")
-			g := &warmupResolveFailureStore{Store: backend, resolveErr: resolveErr}
-			g.failScan.Store(tc.failBeforeReady)
-			cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
-			require.NoError(t, err)
-			require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Path: repo}))
-			core, logs := observer.New(zap.InfoLevel)
-			logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
-				if tc.lateStep == "" || entry.Message != "daemon: warmup step start" {
-					return nil
-				}
-				steps := logs.FilterMessage(entry.Message).All()
-				if steps[len(steps)-1].ContextMap()["step"] == tc.lateStep {
-					g.forceImpact.Store(true)
-					g.failScan.Store(true)
-					g.failAlways.Store(tc.persistent)
-				}
-				return nil
-			}))
-			reg := parser.NewRegistry()
-			reg.Register(languages.NewGoExtractor())
-			idx := indexer.New(g, reg, config.Default().Index, logger)
-			mi := indexer.NewMultiIndexer(g, reg, idx.Search(), cm, logger)
-			t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
-			srv := gortexmcp.NewServer(query.NewEngine(g), g, idx, nil, logger, nil)
-			state := &daemonState{graph: g, indexer: idx, multiIndexer: mi, configManager: cm, mcpServer: srv}
-			controller := &realController{graph: g}
-			markReady := sync.OnceFunc(func() {
-				controller.MarkReady(time.Millisecond)
-				g.failScan.Store(tc.failAfterReady)
-			})
-
-			mw, warmup := warmupDaemonState(state, logger, markReady)
-			if mw != nil {
-				t.Cleanup(func() { require.NoError(t, mw.Stop()) })
-			}
-			require.NotNil(t, warmup)
+			f := runWarmupWithFailure(t, tc.plan)
+			logs := f.logs
 			if tc.wantLog != "" {
 				require.Len(t, logs.FilterMessage(tc.wantLog).All(), 1, "the injected failure must reach the selected resolve pass")
 			}
+			caughtUpLogs := logs.FilterMessage("daemon: full catch-up succeeded after an earlier startup resolve failure").All()
 			if tc.caughtUp {
-				require.Len(t, logs.FilterMessage("daemon: full catch-up succeeded after an earlier startup resolve failure").All(), 1)
+				require.Len(t, caughtUpLogs, 1)
+			} else {
+				require.Empty(t, caughtUpLogs, "a cross-repo pass must not clear a failed master resolve")
 			}
 			viewBuilds := indexer.NewViewBuildGate()
-			publishWarmupCompletion(context.Background(), state, controller, logger, viewBuilds, warmup, time.Millisecond, time.Second)
+			publishWarmupCompletion(context.Background(), f.state, f.controller, f.logger, viewBuilds, f.warmup, time.Millisecond, time.Second)
 
-			assert.True(t, controller.IsReady(), "the daemon must stay queryable, even when compute-ready was skipped")
+			assert.True(t, f.controller.IsReady(), "the daemon must stay queryable, even when compute-ready was skipped")
 			assert.True(t, viewBuilds.IsOpen(), "the warmup tail joined; waiting view builds are released either way")
 			assert.Len(t, logs.FilterMessage("daemon: warmup summary").All(), 1)
-			phase, ready := srv.ReadinessPhase()
-			assert.True(t, ready)
-			if tc.wantLog != "" && !tc.caughtUp {
-				assert.Equal(t, "warmup_incomplete", phase)
-				assert.False(t, controller.IsEnriched(), "a failed resolve must not be reported as enrichment complete")
-				assert.Equal(t, false, buildDaemonHealthSnapshot(time.Now(), controller, state, nil)["enriched"])
-				assert.Empty(t, logs.FilterMessage("daemon: enrichment complete").All())
-				entries := logs.FilterMessage("daemon: warmup incomplete").All()
-				require.Len(t, entries, 1)
-				assert.Contains(t, entries[0].ContextMap()["error"], resolveErr.Error())
-				assert.True(t, mi.RelationsPending(), "a failed resolve must not certify startup relations")
-				probe, err := controller.Probe(t.Context())
-				require.NoError(t, err)
-				assert.Equal(t, warmupIncompleteRetrying, probe.WarmupIncompleteReason)
-
-				retryWarmupCatchup(context.Background(), state, controller, logger, warmup, time.Now(), []time.Duration{0, 0})
-				phase, _ = srv.ReadinessPhase()
-				probe, err = controller.Probe(t.Context())
-				require.NoError(t, err)
-				if tc.persistent {
-					assert.Equal(t, "warmup_incomplete", phase)
-					assert.Len(t, logs.FilterMessage("daemon: warmup catch-up retry failed").All(), 2)
-					assert.False(t, controller.IsEnriched())
-					assert.True(t, probe.WarmupIncomplete)
-					assert.Equal(t, warmupIncompleteExhausted, probe.WarmupIncompleteReason)
-					assert.True(t, mi.RelationsPending())
-					return
-				}
-				// A transient failure clears on the first retry.
-				assert.Empty(t, logs.FilterMessage("daemon: warmup catch-up retry failed").All())
-				assert.Len(t, logs.FilterMessage("daemon: warmup catch-up retry succeeded; enrichment complete").All(), 1)
-			} else {
+			if tc.wantLog == "" || tc.caughtUp {
 				assert.Empty(t, logs.FilterMessage("daemon: warmup incomplete").All())
 				assert.Len(t, logs.FilterMessage("daemon: enrichment complete").All(), 1)
+				f.assertEnrichmentComplete(t)
+				return
 			}
-			phase, _ = srv.ReadinessPhase()
-			assert.Equal(t, "enrichment_complete", phase)
-			assert.True(t, controller.IsEnriched())
-			assert.False(t, controller.WarmupIncomplete())
-			assert.Equal(t, true, buildDaemonHealthSnapshot(time.Now(), controller, state, nil)["enriched"])
-			assert.False(t, mi.RelationsPending(), "a successful catch-up certifies startup relations")
-			probe, err := controller.Probe(t.Context())
+			phase, ready := f.srv.ReadinessPhase()
+			assert.True(t, ready)
+			assert.Equal(t, "warmup_incomplete", phase)
+			assert.False(t, f.controller.IsEnriched(), "a failed resolve must not be reported as enrichment complete")
+			assert.Equal(t, false, buildDaemonHealthSnapshot(time.Now(), f.controller, f.state, nil)["enriched"])
+			assert.Empty(t, logs.FilterMessage("daemon: enrichment complete").All())
+			entries := logs.FilterMessage("daemon: warmup incomplete").All()
+			require.Len(t, entries, 1)
+			assert.Contains(t, entries[0].ContextMap()["error"], f.g.resolveErr.Error())
+			assert.True(t, f.mi.RelationsPending(), "a failed resolve must not certify startup relations")
+			assert.Equal(t, tc.master, f.warmup.masterFailed)
+			probe, err := f.controller.Probe(t.Context())
 			require.NoError(t, err)
-			assert.Empty(t, probe.WarmupIncompleteReason)
+			assert.Equal(t, warmupIncompleteRetrying, probe.WarmupIncompleteReason)
+
+			retryWarmupCatchup(context.Background(), f.state, f.controller, f.logger, f.warmup, time.Now(), []time.Duration{0, 0})
+			if tc.plan.persistent {
+				phase, _ = f.srv.ReadinessPhase()
+				assert.Equal(t, "warmup_incomplete", phase)
+				assert.Len(t, logs.FilterMessage("daemon: warmup catch-up retry failed").All(), 2)
+				assert.False(t, f.controller.IsEnriched())
+				probe, err = f.controller.Probe(t.Context())
+				require.NoError(t, err)
+				assert.True(t, probe.WarmupIncomplete)
+				assert.Equal(t, warmupIncompleteExhausted, probe.WarmupIncompleteReason)
+				assert.True(t, f.mi.RelationsPending())
+				return
+			}
+			// A transient failure clears on the first retry, through the pass
+			// that failed: the master resolve when it was the master.
+			assert.Empty(t, logs.FilterMessage("daemon: warmup catch-up retry failed").All())
+			retried := logs.FilterMessage("daemon: warmup catch-up retry succeeded; enrichment complete").All()
+			require.Len(t, retried, 1)
+			assert.Equal(t, tc.master, retried[0].ContextMap()["master"])
+			f.assertEnrichmentComplete(t)
+		})
+	}
+}
+
+// The retry runs after the watchers start, so it must take the mutation
+// admission a watcher batch takes. Run it against concurrent watcher batches
+// under -race: both finish, and the edit and the retry both land.
+func TestWarmupCatchupRetryConcurrentWithWatcherBatch(t *testing.T) {
+	for _, master := range []bool{false, true} {
+		t.Run(fmt.Sprintf("master=%v", master), func(t *testing.T) {
+			plan := warmupFailurePlan{lateStep: "workspace_backfill_after_derived"}
+			if master {
+				plan = warmupFailurePlan{failBeforeReady: true}
+			}
+			f := runWarmupWithFailure(t, plan)
+			require.NotNil(t, f.mw, "the warmup must start the watcher")
+			require.Equal(t, master, f.warmup.masterFailed)
+			publishWarmupCompletion(context.Background(), f.state, f.controller, f.logger, indexer.NewViewBuildGate(), f.warmup, time.Millisecond, time.Second)
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			path := filepath.Join(f.repo, "main.go")
+			retryDone := make(chan struct{})
+			go func() {
+				defer close(retryDone)
+				retryWarmupCatchup(ctx, f.state, f.controller, f.logger, f.warmup, time.Now(), []time.Duration{0})
+			}()
+			for i := range 3 {
+				body := fmt.Sprintf("package main\nfunc main() { helper%d() }\nfunc helper%d() {}\n", i, i)
+				require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+				ticket, err := f.mw.EnqueueToolMutation(ctx, path)
+				require.NoError(t, err)
+				require.NotNil(t, ticket, "the watcher must accept the mutation")
+				select {
+				case <-ticket.Done:
+				case <-ctx.Done():
+					t.Fatal("watcher batch did not finish beside the retry")
+				}
+			}
+			select {
+			case <-retryDone:
+			case <-ctx.Done():
+				t.Fatal("retry did not finish beside the watcher batches")
+			}
+			f.assertEnrichmentComplete(t)
+			nodes := f.g.FindNodesByName("helper2")
+			require.NotEmpty(t, nodes, "the last watcher batch must land")
 		})
 	}
 }

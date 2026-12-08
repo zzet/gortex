@@ -73,13 +73,17 @@ func publishWarmupCompletion(ctx context.Context, state *daemonState, controller
 	logWarmupSummary(logger, warmup, queryable, elapsed)
 }
 
-// retryWarmupCatchup reruns the whole-graph catch-up after a failed startup
-// resolve, waiting delays[i] before attempt i. The catch-up binds every
-// reference still unbound, whichever startup pass failed to bind it, and is
-// safe to run after the watchers start. On success the startup relations are
+// retryWarmupCatchup reruns the startup resolve that failed, waiting
+// delays[i] before attempt i: the whole-graph master resolve plus the
+// cross-repo pass when the master resolve failed, otherwise the cross-repo
+// catch-up. RetryStartupResolve takes the mutation admission the watchers
+// take, so it is safe after they start. On success the startup relations are
 // certified and the warmup completes as enrichment_complete. After the last
 // failed attempt the reason says the retries are exhausted. A canceled ctx
 // stops without publishing.
+//
+// It runs in its own task, not the warmup task, so the boot compaction that
+// waits on the warmup does not wait on the retry backoff.
 func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *realController, logger *zap.Logger, warmup *warmupTimings, start time.Time, delays []time.Duration) {
 	if warmup == nil || warmup.resolveErr == nil || state == nil || state.multiIndexer == nil {
 		return
@@ -92,18 +96,18 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 			return
 		case <-timer.C:
 		}
-		err := state.multiIndexer.RunGlobalResolveContext(ctx)
+		err := state.multiIndexer.RetryStartupResolve(ctx, warmup.masterFailed)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			logger.Warn("daemon: warmup catch-up retry failed", zap.Int("attempt", attempt+1), zap.Int("attempts", len(delays)), zap.Error(err))
+			logger.Warn("daemon: warmup catch-up retry failed", zap.Int("attempt", attempt+1), zap.Int("attempts", len(delays)), zap.Bool("master", warmup.masterFailed), zap.Error(err))
 			continue
 		}
 		state.multiIndexer.CompleteStartupRelations()
 		elapsed := time.Since(start)
 		markWarmupEnriched(controller, logger, warmup, elapsed)
-		logger.Info("daemon: warmup catch-up retry succeeded; enrichment complete", zap.Int("attempt", attempt+1), zap.Duration("warmup", elapsed))
+		logger.Info("daemon: warmup catch-up retry succeeded; enrichment complete", zap.Int("attempt", attempt+1), zap.Bool("master", warmup.masterFailed), zap.Duration("warmup", elapsed))
 		publishEnrichmentComplete(state, controller, elapsed)
 		return
 	}
@@ -112,14 +116,22 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 	publishWarmupIncomplete(state, warmupIncompleteExhausted, false, time.Since(start))
 }
 
-// clearResolveErr records a successful whole-graph catch-up. That pass binds
-// every reference an earlier failed startup resolve left unbound, so the
-// earlier failure no longer makes the warmup incomplete.
-func (t *warmupTimings) clearResolveErr(logger *zap.Logger) {
-	if t.resolveErr != nil {
-		logger.Info("daemon: full catch-up succeeded after an earlier startup resolve failure", zap.NamedError("earlier", t.resolveErr))
-		t.resolveErr = nil
+// crossCatchupSucceeded records a successful whole-graph cross-repo
+// catch-up and reports whether startup resolution is now complete. The pass
+// binds every reference an earlier failed cross-repo catch-up left unbound,
+// so it clears that failure. It does not clear a failed master resolve: its
+// same-repo tier matches by name only, and the deferred tail may skip the
+// master pass, so only a master rerun (retryWarmupCatchup) clears that.
+func (t *warmupTimings) crossCatchupSucceeded(logger *zap.Logger) bool {
+	if t.resolveErr == nil {
+		return true
 	}
+	if t.masterFailed {
+		return false
+	}
+	logger.Info("daemon: full catch-up succeeded after an earlier startup resolve failure", zap.NamedError("earlier", t.resolveErr))
+	t.resolveErr = nil
+	return true
 }
 
 // markWarmupEnriched marks the warmup enriched, carrying a failed or partial

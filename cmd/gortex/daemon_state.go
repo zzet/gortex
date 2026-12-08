@@ -374,6 +374,7 @@ type warmupTimings struct {
 	// the outer startup owner even when its context remains live.
 	err               error
 	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
+	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
 	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
 	prelude           time.Duration
 	prepareResolve    time.Duration
@@ -1138,6 +1139,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		}
 		if resolveErr != nil {
 			timings.resolveErr = resolveErr
+			timings.masterFailed = true
 			resolveOK = false
 			exactWarmDelta = false
 			scopeUnknown.Store(true)
@@ -1304,8 +1306,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				resolveOK = false
 				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
 			} else if err == nil {
-				timings.clearResolveErr(logger)
-				resolveOK = true
+				resolveOK = timings.crossCatchupSucceeded(logger)
 			}
 		}
 		fullCrossRepo := globalResolveAction == warmGlobalResolveFull
@@ -1393,8 +1394,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				logger.Warn("daemon: warmup post-batch resolve incomplete", zap.Error(err))
 			}
 		} else {
-			timings.clearResolveErr(logger)
-			resolveOK = true
+			resolveOK = timings.crossCatchupSucceeded(logger)
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
 	}

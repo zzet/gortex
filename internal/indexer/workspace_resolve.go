@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -465,6 +466,36 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 		return err
 	}
 	return mi.runCrossRepoResolveContext(ctx, true)
+}
+
+// RetryStartupResolve reruns a startup resolve that failed, after the
+// watchers may have started. master reruns the whole-graph master resolve
+// (RunPreEnrichResolve) ahead of the cross-repo pass; the cross-repo pass
+// alone does not replace it, because its same-repo tier matches by name only.
+// Without master it reruns the whole-graph cross-repo catch-up.
+//
+// It holds the batch transition gate's write side and the reachability
+// topology writer for the complete pass, as EndBatch does, so every watcher,
+// MCP and janitor mutation waits at batch admission before taking a lane and
+// runs wholly before or after it.
+func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) error {
+	mi.batchMutationGate.Lock()
+	defer mi.batchMutationGate.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
+	defer finishTopologyMutation(true)
+	if !master {
+		return mi.runCrossRepoResolveContext(ctx, true)
+	}
+	if err := mi.RunPreEnrichResolve(ctx, nil, nil); err != nil {
+		return err
+	}
+	// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
+	// later global pass, which a startup retry does not run.
+	mi.ReconcileContractEdges()
+	return ctx.Err()
 }
 
 // runCrossRepoResolve runs the cross-repo resolver over the shared graph,

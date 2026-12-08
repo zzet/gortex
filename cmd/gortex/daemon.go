@@ -405,6 +405,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer warmupTask.cancel()
 	compactionTask := newDaemonWarmup(cmd.Context())
 	defer compactionTask.cancel()
+	// catchupTask retries a failed startup resolve. It is separate from the
+	// warmup task so the boot compaction, which waits on the warmup, does not
+	// wait on the retry backoff; shutdown cancels and joins it.
+	catchupTask := newDaemonWarmup(cmd.Context())
+	defer catchupTask.cancel()
 	// compactionGate orders the boot compaction before the incremental
 	// reclamation the retirement worker runs after each retirement burst.
 	compactionGate := &daemonCompactionGate{}
@@ -456,6 +461,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		startupReporter.Cancel()
 		warmupTask.cancel()
 		compactionTask.cancel()
+		catchupTask.cancel()
 		contractAnalysis.Cancel()
 		state.shared.BeginSemanticClose()
 		state.shared.BeginBackgroundClose()
@@ -471,6 +477,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// Revoke startup before any join. The completion boundary is also
 		// the watcher handoff barrier: startup cannot attach/publish another
 		// watcher after StopWatcher has finished.
+		// The retry holds the mutation admission gate, so join it before the
+		// watcher stop waits for batches parked behind that gate. It is
+		// already canceled, and a warmup still running cannot start it.
+		joinDaemonTask(catchupTask, "warmup_catchup_retry", logger)
 		stopDaemonWarmup(warmupTask, controller, logger)
 		joinDaemonCompaction(compactionTask, logger)
 		if stopJanitor != nil {
@@ -885,9 +895,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			migrationStep()
 		}
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
-		// A failed startup resolve is retried here, inside the warmup task,
-		// so shutdown cancels and joins it like the rest of the warmup.
-		retryWarmupCatchup(ctx, state, controller, logger, warmup, start, warmupCatchupRetryDelays)
+		if warmup != nil && warmup.resolveErr != nil {
+			catchupTask.start(func(ctx context.Context) {
+				retryWarmupCatchup(ctx, state, controller, logger, warmup, start, warmupCatchupRetryDelays)
+			})
+		}
 	})
 
 	// Serve returns directly on the signal path. Register this last so startup
@@ -895,6 +907,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// once-guarded backend teardown is reached.
 	defer warmupTask.cancel()
 	defer compactionTask.cancel()
+	defer catchupTask.cancel()
 	<-serveDone
 	// Record a real error before deferred cleanup can complete both receipts.
 	// The watchdog must preserve normal error exit codes if an outer finalizer
