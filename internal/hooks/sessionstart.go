@@ -175,6 +175,7 @@ func sessionStartStatusFromProbe(probe daemon.ProbeResponse) *daemon.StatusRespo
 		Sessions:           probe.Sessions,
 		Ready:              probe.Ready,
 		EnrichmentComplete: probe.Enriched,
+		WarmupIncomplete:   probe.WarmupIncomplete,
 		CountsUnknown:      true,
 	}
 	for _, r := range probe.TrackedRepos {
@@ -358,6 +359,9 @@ func renderDaemonReadiness(s *daemon.StatusResponse) string {
 	switch {
 	case s.Ready && s.EnrichmentComplete:
 		fmt.Fprintf(&sb, "✓ Gortex daemon ready (v%s, uptime %s). ", daemonVersionLabel(s.Version), formatDuration(s.UptimeSeconds))
+	case s.Ready && s.WarmupIncomplete:
+		fmt.Fprintf(&sb, "✓ Gortex daemon ready — references queryable (v%s, uptime %s); warmup incomplete, semantic enrichment did not finish (see the daemon log). ",
+			daemonVersionLabel(s.Version), formatDuration(s.UptimeSeconds))
 	case s.Ready:
 		fmt.Fprintf(&sb, "✓ Gortex daemon ready — references queryable (v%s, uptime %s); semantic enrichment still running. ",
 			daemonVersionLabel(s.Version), formatDuration(s.UptimeSeconds))

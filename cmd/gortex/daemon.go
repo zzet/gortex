@@ -862,22 +862,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		if ctx.Err() != nil {
 			return
 		}
-		elapsed := time.Since(start)
-		controller.MarkEnriched(elapsed)
-		// The warmup tail is done, so the view builds that were competing with
-		// it are admitted. Every coordinator holding a cycle and every ref-view
-		// build parked on a claim starts here, without being asked again.
-		if ctx.Err() != nil {
-			return
-		}
-		viewBuilds.Open()
-		logger.Info("daemon: enrichment complete", zap.Duration("warmup", elapsed))
-		publishReadinessPhase(state, "enrichment_complete", true, map[string]any{
-			"enriched":       true,
-			"warmup_seconds": int64(elapsed.Seconds()),
-			"warmup_ms":      elapsed.Milliseconds(),
-		})
-		logWarmupSummary(logger, warmup, queryableElapsed, elapsed)
+		publishWarmupCompletion(ctx, state, controller, logger, viewBuilds, warmup, queryableElapsed, time.Since(start))
 		// Audit repo ownership once the graph has settled. Runs here, after
 		// every reconcile and derived pass, so it observes the state the
 		// daemon will actually serve rather than a mid-warmup transient.
@@ -913,6 +898,49 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// subsequently blocks. The usual execute error path remains unchanged.
 	exitGuard.setExitCode(serveErr)
 	return serveErr
+}
+
+// publishWarmupCompletion records the warmup's terminal outcome on the
+// controller, admits the view builds that waited for the warmup tail, and
+// publishes the final readiness phase. A canceled ctx stops before view
+// admission and publication.
+//
+// A warmup whose resolve failed ends in warmup_incomplete, not
+// enrichment_complete: the daemon stays queryable and the view builds are
+// released (the tail has joined either way), but enrichment is not claimed.
+func publishWarmupCompletion(ctx context.Context, state *daemonState, controller *realController, logger *zap.Logger, viewBuilds *indexer.ViewBuildGate, warmup *warmupTimings, queryable, elapsed time.Duration) {
+	if warmup != nil && warmup.resolveErr != nil {
+		controller.MarkWarmupIncomplete()
+		if ctx.Err() != nil {
+			return
+		}
+		viewBuilds.Open()
+		logger.Warn("daemon: warmup incomplete", zap.Error(warmup.resolveErr), zap.Duration("warmup", elapsed))
+		publishReadinessPhase(state, "warmup_incomplete", true, map[string]any{
+			"enriched":       false,
+			"warmup_seconds": int64(elapsed.Seconds()),
+			"warmup_ms":      elapsed.Milliseconds(),
+			// Storage details stay in the daemon log, not the readiness channel.
+			"error": "warmup resolve failed; check the daemon log",
+		})
+		logWarmupSummary(logger, warmup, queryable, elapsed)
+		return
+	}
+	controller.MarkEnriched(elapsed)
+	// The warmup tail is done, so the view builds that were competing with
+	// it are admitted. Every coordinator holding a cycle and every ref-view
+	// build parked on a claim starts here, without being asked again.
+	if ctx.Err() != nil {
+		return
+	}
+	viewBuilds.Open()
+	logger.Info("daemon: enrichment complete", zap.Duration("warmup", elapsed))
+	publishReadinessPhase(state, "enrichment_complete", true, map[string]any{
+		"enriched":       true,
+		"warmup_seconds": int64(elapsed.Seconds()),
+		"warmup_ms":      elapsed.Milliseconds(),
+	})
+	logWarmupSummary(logger, warmup, queryable, elapsed)
 }
 
 // installDaemonTeardown wires one once-guarded teardown into both of the
@@ -1945,6 +1973,12 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 		t.AppendRow(table.Row{
 			"state",
 			fmt.Sprintf("ready (warmup %s)", formatDuration(time.Duration(st.EnrichSeconds)*time.Second)),
+		})
+	case st.Ready && st.WarmupIncomplete:
+		t.AppendRow(table.Row{
+			"state",
+			fmt.Sprintf("ready — queryable (warmup %s); warmup incomplete, semantic enrichment did not finish (see the daemon log)",
+				formatDuration(time.Duration(st.WarmupSeconds)*time.Second)),
 		})
 	case st.Ready:
 		t.AppendRow(table.Row{

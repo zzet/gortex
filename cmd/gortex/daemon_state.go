@@ -373,6 +373,7 @@ type warmupTimings struct {
 	// err prevents an incomplete repair from being promoted to enriched by
 	// the outer startup owner even when its context remains live.
 	err               error
+	resolveErr        error // failed startup resolve: still queryable, but ends warmup_incomplete
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -1135,6 +1136,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Any("timing", state.lspRouter.TimingStats().Sub(lspBefore)))
 		}
 		if resolveErr != nil {
+			timings.resolveErr = resolveErr
 			resolveOK = false
 			exactWarmDelta = false
 			scopeUnknown.Store(true)
@@ -1296,6 +1298,8 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Int("contract_edges", reconciled))
 		case warmGlobalResolveFull:
 			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil && ctx.Err() == nil {
+				timings.resolveErr = err
+				resolveOK = false
 				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
 			}
 		}
@@ -1378,6 +1382,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			zap.Int("contract_edges", reconciled))
 	case warmGlobalResolveFull:
 		if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
+			timings.resolveErr = err
 			resolveOK = false
 			if ctx.Err() == nil {
 				logger.Warn("daemon: warmup post-batch resolve incomplete", zap.Error(err))

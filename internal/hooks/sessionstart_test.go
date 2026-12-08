@@ -663,3 +663,16 @@ func TestSessionStartSharedDegradedGuidanceAcrossStates(t *testing.T) {
 		})
 	}
 }
+
+// A probe that reports a warmup which ended incomplete must not tell the
+// agent that semantic enrichment is still running.
+func TestSessionStartWarmupIncompleteWording(t *testing.T) {
+	status := sessionStartStatusFromProbe(daemon.ProbeResponse{Ready: true, WarmupIncomplete: true})
+	message := renderDaemonReadiness(status)
+	if !strings.Contains(message, "warmup incomplete") {
+		t.Fatalf("readiness line %q does not report the incomplete warmup", message)
+	}
+	if strings.Contains(message, "still running") {
+		t.Fatalf("readiness line %q claims enrichment is still running", message)
+	}
+}

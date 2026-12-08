@@ -327,6 +327,9 @@ type ProbeResponse struct {
 	// deciding whether to trust a graph answer wants Ready.
 	Ready    bool `json:"ready"`
 	Enriched bool `json:"enriched"`
+	// WarmupIncomplete reports a warmup that finished without completing its
+	// resolve or required enrichment: Ready, but Enriched will not follow.
+	WarmupIncomplete bool `json:"warmup_incomplete,omitempty"`
 	// TrackedRepos carries identity only — path, prefix, and the workspace
 	// grouping. No counts, no byte estimates, and no on-disk liveness stat:
 	// each of those is a scan, and identity is what a scope decision needs.
@@ -449,6 +452,11 @@ type StatusResponse struct {
 	// still false. EnrichSeconds records the full warmup duration.
 	EnrichmentComplete bool  `json:"enrichment_complete"`
 	EnrichSeconds      int64 `json:"enrich_seconds,omitempty"`
+	// WarmupIncomplete is true when the warmup finished without completing
+	// its resolve or required enrichment. The daemon stays Ready, but
+	// EnrichmentComplete will not flip until a restart; the daemon log names
+	// the failure.
+	WarmupIncomplete bool `json:"warmup_incomplete,omitempty"`
 
 	// Enrichment reports live semantic-enrichment progress (repos
 	// finished vs total, and the in-flight pass) so a client sees a

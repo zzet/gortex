@@ -153,10 +153,15 @@ type realController struct {
 	// Background timers that must not fight the enrichment pipeline for
 	// shard locks (the periodic snapshotter) gate on enriched, not ready.
 	// enrichSeconds records the full warmup duration.
-	ready         atomic.Bool
-	warmupSeconds atomic.Int64
-	enriched      atomic.Bool
-	enrichSeconds atomic.Int64
+	//
+	// warmupIncomplete is the other terminal outcome: the warmup tail
+	// finished, but a resolve or required enrichment pass failed, so the
+	// daemon serves a queryable graph without claiming enrichment.
+	ready            atomic.Bool
+	warmupSeconds    atomic.Int64
+	enriched         atomic.Bool
+	enrichSeconds    atomic.Int64
+	warmupIncomplete atomic.Bool
 
 	// lastAggregate is the mutex-guarded half of the last status pass that
 	// managed to take mu: the repo table, the workspace rollup and the rest
@@ -923,8 +928,9 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 	}
 
 	resp := daemon.ProbeResponse{
-		Ready:    c.ready.Load(),
-		Enriched: c.enriched.Load(),
+		Ready:            c.ready.Load(),
+		Enriched:         c.enriched.Load(),
+		WarmupIncomplete: c.warmupIncomplete.Load(),
 	}
 	if policy, ok := c.graph.(interface{ CloseCheckpointPolicy() string }); ok {
 		resp.CloseCheckpointPolicy = policy.CloseCheckpointPolicy()
@@ -996,7 +1002,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 func (c *realController) StatusExact(ctx context.Context) (daemon.StatusResponse, error) {
 	g := c.graph // write-once at construction; see the field comment
 	scanner, ok := graph.Store(g).(graph.RepoMemoryEstimateScanner)
-	if !ok || !c.enriched.Load() {
+	if !ok || !c.warmupSettled() {
 		// Nothing to reconcile against — an in-memory backend maintains its
 		// counters on every mutation, and a graph that has not finished
 		// enriching has no counters worth auditing yet. Say so: a user who
@@ -1088,9 +1094,12 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// exact (store-memoised) estimates without holding the controller mutex.
 	g := c.graph // write-once at construction; see the field comment
 	enriched := c.enriched.Load()
+	// A warmup that ended incomplete has stopped competing for the store
+	// just as an enriched one has, so its exact figures are as cheap to read.
+	settled := c.warmupSettled()
 	var memEstimates map[string]graph.RepoMemoryEstimate
 	var wholeStoreNodes, wholeStoreEdges int
-	if g != nil && enriched {
+	if g != nil && settled {
 		memEstimates = g.AllRepoMemoryEstimates()
 		// NodeCount/EdgeCount share that profile: COUNT(*) on the SQLite
 		// backend, a walk of every shard in memory. They were computed
@@ -1152,7 +1161,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	}
 
 	agg, cached, err := c.statusAggregateFor(ctx, waitForAggregate, statusAggregateInput{
-		enriched:        enriched,
+		settled:         settled,
 		memEstimates:    memEstimates,
 		wholeStoreNodes: wholeStoreNodes,
 		wholeStoreEdges: wholeStoreEdges,
@@ -1200,6 +1209,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		WarmupSeconds:      c.warmupSeconds.Load(),
 		EnrichmentComplete: enriched,
 		EnrichSeconds:      c.enrichSeconds.Load(),
+		WarmupIncomplete:   c.warmupIncomplete.Load(),
 		Workspaces:         agg.workspaces,
 		ConfiguredServers:  agg.configuredServers,
 		LocalServerSlug:    agg.localServerSlug,
@@ -1274,7 +1284,8 @@ type statusAggregate struct {
 // aggregate pass: the corpus-wide estimates and the repo-path liveness map are
 // deliberately gathered before the mutex is taken (see status).
 type statusAggregateInput struct {
-	enriched        bool
+	// settled is true once the warmup tail finished, enriched or not.
+	settled         bool
 	memEstimates    map[string]graph.RepoMemoryEstimate
 	wholeStoreNodes int
 	wholeStoreEdges int
@@ -1393,7 +1404,7 @@ func lockContext(ctx context.Context, mu *sync.Mutex, budget time.Duration) erro
 // must hold c.mu: it reads the indexer registry that track / untrack / reload
 // mutate.
 func (c *realController) buildStatusAggregate(in statusAggregateInput) *statusAggregate {
-	enriched := in.enriched
+	enriched := in.settled
 	memEstimates := in.memEstimates
 	repoMissing := in.repoMissing
 	wholeStoreNodes, wholeStoreEdges := in.wholeStoreNodes, in.wholeStoreEdges
@@ -2442,6 +2453,26 @@ func (c *realController) MarkEnriched(d time.Duration) {
 	c.enrichSeconds.Store(int64(d.Seconds()))
 	c.enriched.Store(true)
 	c.ready.Store(true)
+}
+
+// MarkWarmupIncomplete records that the warmup tail finished without
+// completing its resolve or required enrichment. The daemon stays usable —
+// ready is set even when compute-ready was skipped, as MarkEnriched does — but
+// enrichment is not claimed.
+func (c *realController) MarkWarmupIncomplete() {
+	c.warmupIncomplete.Store(true)
+	c.ready.Store(true)
+}
+
+// WarmupIncomplete reports whether the warmup ended without completing.
+func (c *realController) WarmupIncomplete() bool {
+	return c.warmupIncomplete.Load()
+}
+
+// warmupSettled reports whether the warmup tail has finished, successfully or
+// not: the point after which whole-store reads no longer compete with it.
+func (c *realController) warmupSettled() bool {
+	return c.enriched.Load() || c.warmupIncomplete.Load()
 }
 
 // IsEnriched reports whether the background enrichment + derivation passes

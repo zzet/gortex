@@ -193,6 +193,22 @@ func TestRenderDaemonHeader_EnrichmentProgress_NoSummary(t *testing.T) {
 	assert.Contains(t, buf.String(), "enrichment in progress")
 }
 
+// A warmup that ended incomplete must not keep reading as enrichment in
+// progress: nothing is running, and nothing will finish it before a restart.
+func TestRenderDaemonHeader_WarmupIncomplete(t *testing.T) {
+	st := sampleStatus()
+	st.Ready = true
+	st.EnrichmentComplete = false
+	st.WarmupIncomplete = true
+	st.Enrichment = &daemon.EnrichmentProgress{ReposTotal: 2, ReposDone: 2}
+	var buf bytes.Buffer
+	renderDaemonHeader(&buf, st)
+	out := buf.String()
+	assert.Contains(t, out, "warmup incomplete")
+	assert.NotContains(t, out, "enrichment in progress")
+	assert.NotContains(t, out, "enriching")
+}
+
 func TestRenderDaemonHeader_EnrichmentProgress_WithCurrent(t *testing.T) {
 	st := sampleStatus()
 	st.Ready = true
