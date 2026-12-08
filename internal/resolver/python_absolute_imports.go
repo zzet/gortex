@@ -73,7 +73,9 @@ func pythonModuleFileMatches(filePath, module string) bool {
 
 // pythonFromImportModule returns the module a Python per-name import edge
 // (`from a.b import f` → EdgeImports to `extern::a.b.f::f`) imports from,
-// so a name no pass can bind to a definition still lands on its module.
+// so a third-party name no pass can bind to a definition still lands on its
+// module. resolveExtern leaves a first-party one unresolved instead
+// (pythonModuleInRepo).
 func pythonFromImportModule(e *graph.Edge, importPath, symbol string) (string, bool) {
 	if e.Kind != graph.EdgeImports || !isPythonSourcePath(e.FilePath) || !isDottedPythonModule(importPath) {
 		return "", false

@@ -973,8 +973,9 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 	// left `from common import region_at` out and a rename broke the
 	// importer. The target is the extern form a call through the same
 	// binding carries (`extern::<mod>.<name>::<name>`), so the resolver
-	// lands both on the same definition; a name it cannot place falls back
-	// to the module, like the statement-level edge above.
+	// lands both on the same definition. A third-party name it cannot place
+	// falls back to the module, like the statement-level edge above; a
+	// first-party one stays unresolved (resolveExtern).
 	emitBinding := func(name, alias string, nameNode *sitter.Node) {
 		edge := &graph.Edge{
 			From: fileID, To: "unresolved::extern::" + mod.Text + "." + name + "::" + name,
