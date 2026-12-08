@@ -22,6 +22,11 @@ type linkedSymbolSource struct {
 // resolvePendingLinkedSymbolSource admits only the exact file and symbol of
 // an acknowledged linked edit. A miss leaves ordinary view selection in charge.
 func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector graphview.Selector, req *mcp.CallToolRequest, freshness requestFreshness, capabilities capabilityRequest) *requestView {
+	// A cancelled caller has no response to serve. Leave it to ordinary
+	// selection before touching shared projection state.
+	if ctx.Err() != nil {
+		return nil
+	}
 	sessionID := SessionIDFromContext(ctx)
 	if sessionID == "" || selector.Kind != graphview.SelectorAuto || freshness.requireExact || freshness.requireFresh ||
 		(freshness.scope != "" && freshness.scope != "file") || capabilities.requireComplete {
