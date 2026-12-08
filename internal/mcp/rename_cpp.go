@@ -23,6 +23,10 @@ import (
 // compiles covers the whole override family: every member's definition, its
 // in-class declaration and its usages. When any part of that cannot be found
 // the rename is refused rather than offered half done.
+//
+// Known limit: the extractor makes an out-of-line definition of a lower-case
+// class (void my_class::run()) a free function, not a method, so none of this
+// runs for it and its declaration in the header is still not renamed.
 
 // cppRenameSite is one extra line a C++ method rename has to rewrite.
 type cppRenameSite struct {
