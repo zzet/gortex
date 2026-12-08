@@ -1,0 +1,198 @@
+package scip
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+func TestParseCxxSymbol(t *testing.T) {
+	cases := []struct {
+		symbol string
+		want   cxxSymbol
+		ok     bool
+	}{
+		{"cxx . . $ ABH1CharacterBase#", cxxSymbol{name: "ABH1CharacterBase", suffix: '#'}, true},
+		{"cxx . . $ ABH1CharacterBase#OnDeathStarted(a0d34a269893e286).",
+			cxxSymbol{owner: "ABH1CharacterBase", name: "OnDeathStarted", suffix: '('}, true},
+		{"cxx . . $ UE/Math/TVector#Size(49f6e7a06ebc5aa8).",
+			cxxSymbol{namespace: "UE::Math", owner: "TVector", name: "Size", suffix: '('}, true},
+		{"cxx . . $ ABH1CharacterBase#`operator new`(d3ae1967ce9cc5c7).",
+			cxxSymbol{owner: "ABH1CharacterBase", name: "operator new", suffix: '('}, true},
+		{"cxx . . $ ABH1CharacterBase#HealthComponent.", cxxSymbol{owner: "ABH1CharacterBase", name: "HealthComponent", suffix: '.'}, true},
+		{"cxx . . $ LogBH1Character.", cxxSymbol{name: "LogBH1Character", suffix: '.'}, true},
+		{"cxx . . $ `unrealengine/Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h:779:9`!",
+			cxxSymbol{name: "unrealengine/Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h:779:9", suffix: '!'}, true},
+		// A file, a local, a member of a function: nothing the graph names.
+		{"cxx . . $ `<file>/bh1/Source/BountyHunter/Character/BH1CharacterBase.h`/", cxxSymbol{}, false},
+		{"local 17", cxxSymbol{}, false},
+		{"cxx . . $ F#run(1a).Local#", cxxSymbol{}, false},
+		{"cxx . . $ F#run(1a).(x)", cxxSymbol{}, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseCxxSymbol(tc.symbol)
+		assert.Equal(t, tc.ok, ok, tc.symbol)
+		if tc.ok {
+			assert.Equal(t, tc.want, got, tc.symbol)
+		}
+	}
+}
+
+func TestIndexerArgsOutputPlaceholder(t *testing.T) {
+	assert.Equal(t, []string{"index", "--output", "/tmp/x/index.scip"},
+		indexerArgs([]string{"index"}, "/tmp/x/index.scip"),
+		"without a placeholder --output is appended")
+	assert.Equal(t, []string{"--compdb-path=/w/cdb.json", "--index-output-path=/tmp/x/index.scip"},
+		indexerArgs([]string{"--compdb-path=/w/cdb.json", "--index-output-path={output}"}, "/tmp/x/index.scip"),
+		"a placeholder is substituted and --output is not appended")
+}
+
+// TestEnrichFromIndexCxx imports a scip-clang shaped index for a game module
+// whose character class derives from an engine class, and pins what each
+// part of it becomes in the graph:
+//
+//   - the class lists its whole ancestry, and only the direct base becomes an
+//     "extends" edge;
+//   - an overriding method's relationship becomes an "overrides" edge, to a
+//     base method that is defined in another repository's .cpp file the index
+//     never compiled;
+//   - a call to that engine method binds to the engine node by name, owner and
+//     kind, and a call to an overloaded engine method binds to nothing;
+//   - the class body declaring its own method does not make the class call it;
+//   - the GENERATED_BODY typedef on the class's line, and the file symbol on
+//     line 1, map to no node.
+func TestEnrichFromIndexCxx(t *testing.T) {
+	p := NewProvider("scip-clang", nil, []string{"cpp"}, 120, zap.NewNop())
+
+	const (
+		header       = "game/Source/Char.h"
+		source       = "game/Source/Char.cpp"
+		classNode    = header + "::AGameChar"
+		tickNode     = source + "::AGameChar.Tick"
+		helperNode   = source + "::AGameChar.Helper"
+		engineHeader = "engine/Character.h"
+		engineCpp    = "engine/Character.cpp"
+		engineClass  = engineHeader + "::ACharacter"
+		engineTick   = engineCpp + "::ACharacter.Tick"
+		engineJump   = engineCpp + "::ACharacter.Jump"
+		engineMoveA  = engineCpp + "::ACharacter.Move"
+		engineMoveB  = engineCpp + "::ACharacter.Move_L40"
+		pawnClass    = "engine/Pawn.h::APawn"
+
+		classSym    = "cxx . . $ AGameChar#"
+		superSym    = "cxx . . $ AGameChar#Super#"
+		tickSym     = "cxx . . $ AGameChar#Tick(aa)."
+		helperSym   = "cxx . . $ AGameChar#Helper(bb)."
+		fileSym     = "cxx . . $ `<file>/Source/Char.h`/"
+		charSym     = "cxx . . $ ACharacter#"
+		pawnSym     = "cxx . . $ APawn#"
+		objectSym   = "cxx . . $ UObject#"
+		charTickSym = "cxx . . $ ACharacter#Tick(aa)."
+		charJumpSym = "cxx . . $ ACharacter#Jump(cc)."
+		charMoveSym = "cxx . . $ ACharacter#Move(dd)."
+	)
+
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "game/Source/Char.h", Kind: graph.KindFile, Name: "Char.h", FilePath: header, StartLine: 1, EndLine: 30, Language: "cpp", RepoPrefix: "game"},
+		{ID: classNode, Kind: graph.KindType, Name: "AGameChar", FilePath: header, StartLine: 3, EndLine: 20, Language: "cpp", RepoPrefix: "game"},
+		{ID: tickNode, Kind: graph.KindMethod, Name: "Tick", FilePath: source, StartLine: 5, EndLine: 12, Language: "cpp", RepoPrefix: "game",
+			Meta: map[string]any{"receiver": "AGameChar"}},
+		{ID: helperNode, Kind: graph.KindMethod, Name: "Helper", FilePath: source, StartLine: 14, EndLine: 16, Language: "cpp", RepoPrefix: "game",
+			Meta: map[string]any{"receiver": "AGameChar"}},
+		// The engine repository: tree-sitter nodes only, nothing compiled.
+		{ID: engineClass, Kind: graph.KindType, Name: "ACharacter", FilePath: engineHeader, StartLine: 10, EndLine: 90, Language: "cpp", RepoPrefix: "engine"},
+		{ID: engineHeader + "::ACharacter_fwd", Kind: graph.KindType, Name: "ACharacter", FilePath: "engine/Other.h", StartLine: 4, EndLine: 4, Language: "cpp", RepoPrefix: "engine"},
+		{ID: pawnClass, Kind: graph.KindType, Name: "APawn", FilePath: "engine/Pawn.h", StartLine: 10, EndLine: 80, Language: "cpp", RepoPrefix: "engine"},
+		{ID: engineTick, Kind: graph.KindMethod, Name: "Tick", FilePath: engineCpp, StartLine: 10, EndLine: 20, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"receiver": "ACharacter"}},
+		{ID: engineJump, Kind: graph.KindMethod, Name: "Jump", FilePath: engineCpp, StartLine: 22, EndLine: 30, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"receiver": "ACharacter"}},
+		{ID: engineMoveA, Kind: graph.KindMethod, Name: "Move", FilePath: engineCpp, StartLine: 32, EndLine: 38, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"receiver": "ACharacter"}},
+		{ID: engineMoveB, Kind: graph.KindMethod, Name: "Move", FilePath: engineCpp, StartLine: 40, EndLine: 46, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"receiver": "ACharacter"}},
+		// Another class's Tick in the game: a name alone must not bind to it.
+		{ID: "game/Source/Other.cpp::AOther.Tick", Kind: graph.KindMethod, Name: "Tick", FilePath: "game/Source/Other.cpp", StartLine: 3, EndLine: 9, Language: "cpp", RepoPrefix: "game",
+			Meta: map[string]any{"receiver": "AOther"}},
+	}, nil)
+
+	def := func(line int, symbol string) SCIPOccurrence {
+		return SCIPOccurrence{Range: []int32{int32(line - 1), 0, 1}, Symbol: symbol, SymbolRoles: 1}
+	}
+	ref := func(line int, symbol string) SCIPOccurrence {
+		return SCIPOccurrence{Range: []int32{int32(line - 1), 0, 1}, Symbol: symbol}
+	}
+	impl := func(symbols ...string) []SCIPRelationship {
+		out := make([]SCIPRelationship, 0, len(symbols))
+		for _, s := range symbols {
+			out = append(out, SCIPRelationship{Symbol: s, IsImplementation: true})
+		}
+		return out
+	}
+	index := &SCIPIndex{
+		Documents: []SCIPDocument{
+			{
+				RelativePath: "Source/Char.h",
+				Occurrences: []SCIPOccurrence{
+					def(1, fileSym),
+					def(3, classSym),
+					ref(3, charSym),
+					def(4, superSym), // GENERATED_BODY() line inside the class
+					ref(8, tickSym),  // in-class declaration of the override
+				},
+				Symbols: []SCIPSymbolInfo{
+					{Symbol: classSym, Relationships: impl(charSym, pawnSym, objectSym)},
+				},
+			},
+			{
+				RelativePath: "Source/Char.cpp",
+				Occurrences: []SCIPOccurrence{
+					ref(1, fileSym), // #include "Char.h"
+					def(5, tickSym),
+					ref(7, charTickSym), // Super::Tick()
+					ref(8, charJumpSym),
+					ref(9, charMoveSym), // overloaded in the engine
+					ref(10, superSym),
+					def(14, helperSym),
+				},
+				Symbols: []SCIPSymbolInfo{
+					{Symbol: tickSym, Relationships: []SCIPRelationship{{Symbol: charTickSym, IsImplementation: true, IsReference: true}}},
+				},
+			},
+		},
+		ExternalSymbols: []SCIPSymbolInfo{
+			{Symbol: charSym, Relationships: impl(pawnSym, objectSym)},
+			{Symbol: pawnSym, Relationships: impl(objectSym)},
+		},
+	}
+
+	result := p.enrichFromIndexScoped(g, index, "game", "/repo/game")
+	require.NotNil(t, result)
+
+	out := func(from string, kind graph.EdgeKind) []string {
+		var to []string
+		for _, e := range g.GetOutEdges(from) {
+			if e.Kind == kind {
+				to = append(to, e.To)
+			}
+		}
+		return to
+	}
+	assert.Equal(t, []string{engineClass}, out(classNode, graph.EdgeExtends),
+		"only the direct base, and the multi-line engine class rather than its forward declaration")
+	assert.Empty(t, out(classNode, graph.EdgeImplements), "C++ inheritance is not an implements edge")
+	assert.Equal(t, []string{engineTick}, out(tickNode, graph.EdgeOverrides),
+		"the override binds to the engine method the index never defined")
+	assert.ElementsMatch(t, []string{engineTick, engineJump}, out(tickNode, graph.EdgeCalls),
+		"calls into the engine bind by owner and name; the overloaded Move binds to nothing")
+	assert.Empty(t, out(classNode, graph.EdgeCalls), "the class body declaring Tick is not a call")
+	for _, e := range g.GetOutEdges(tickNode) {
+		assert.NotEqual(t, classNode, e.To, "Super is a typedef, not the class itself")
+	}
+	assert.Empty(t, g.GetInEdges("game/Source/Other.cpp::AOther.Tick"), "another class's Tick is untouched")
+}

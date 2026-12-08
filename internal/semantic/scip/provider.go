@@ -139,9 +139,7 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 
 	outputPath := filepath.Join(tmpDir, "index.scip")
 
-	args := make([]string, len(p.args))
-	copy(args, p.args)
-	args = append(args, "--output", outputPath)
+	args := indexerArgs(p.args, outputPath)
 
 	// The indexer is often a launcher (a .cmd file, npm's wrapper for a Node
 	// program) with the real tool as its child. Stopping the run must stop
@@ -195,6 +193,30 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 	return outputPath, nil
 }
 
+// outputPlaceholder in a provider's args stands for the path the index must
+// be written to. Most SCIP indexers take that path as "--output <file>", which
+// is appended when no argument names it; one that spells the flag differently,
+// such as scip-clang's "--index-output-path", writes it as
+// "--index-output-path={output}".
+const outputPlaceholder = "{output}"
+
+// indexerArgs returns the indexer's command-line arguments for one run.
+func indexerArgs(configured []string, outputPath string) []string {
+	args := make([]string, 0, len(configured)+2)
+	placed := false
+	for _, arg := range configured {
+		if strings.Contains(arg, outputPlaceholder) {
+			arg = strings.ReplaceAll(arg, outputPlaceholder, outputPath)
+			placed = true
+		}
+		args = append(args, arg)
+	}
+	if !placed {
+		args = append(args, "--output", outputPath)
+	}
+	return args
+}
+
 // enrichFromIndex maps SCIP data to the Gortex graph.
 func (p *Provider) enrichFromIndex(g graph.Store, index *SCIPIndex, repoRoot string) *semantic.EnrichResult {
 	return p.enrichFromIndexScoped(g, index, "", repoRoot)
@@ -211,15 +233,34 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 	// and each of its parameters, and lists a file once per project that
 	// compiles it, so several definitions land on one node.
 	covered := make(map[string]struct{})
+	// containerSymbols lists, per type or namespace node, the symbols mapped
+	// to it, so a C++ class body's declarations of its own members are not
+	// read as the class referring to them.
+	containerSymbols := make(map[string][]string)
+	// defined holds every symbol the index defines somewhere; a C or C++
+	// symbol it only references is resolved against the whole graph below.
+	defined := make(map[string]struct{})
+	hasCxx := false
 	for _, doc := range index.Documents {
 		relPath := scipGraphPath(repoPrefix, doc.RelativePath)
 		for _, occ := range doc.Occurrences {
 			if !occ.IsDefinition() || isDocumentLocalSymbol(occ.Symbol) {
 				continue
 			}
+			defined[occ.Symbol] = struct{}{}
+			var cxxSym cxxSymbol
+			cxx := isCxxSymbol(occ.Symbol)
+			if cxx {
+				hasCxx = true
+				var ok bool
+				if cxxSym, ok = parseCxxSymbol(occ.Symbol); !ok {
+					// A file, a local, a member of a function: no graph node.
+					continue
+				}
+			}
 			line := occ.StartLine()
 			var node *graph.Node
-			if paramKind, paramName, ok := scipParameterSymbol(occ.Symbol); ok {
+			if paramKind, paramName, ok := scipParameterSymbol(occ.Symbol); ok && !cxx {
 				// A parameter is mapped to its own node or to none: the
 				// declaration it belongs to must not stand in for it.
 				node = matchSCIPParameterNode(nodesByFile[relPath], line, paramKind, paramName)
@@ -235,9 +276,20 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 					// interface's member to that class's method.
 					continue
 				}
+				if cxx && node != nil && node.Name != cxxSym.name {
+					// The smallest node on a C++ definition line is often
+					// something else: the class around a typedef that
+					// GENERATED_BODY() declares on the same line, or the
+					// function around a local type. Only a node of the
+					// symbol's own name stands for it.
+					node = nil
+				}
 				if node == nil {
 					// Try by name.
 					symName := extractSymbolName(occ.Symbol)
+					if cxx {
+						symName = cxxSym.name
+					}
 					if symName != "" {
 						node = matchSCIPNodeByName(nodesByFile[relPath], symName, container)
 					}
@@ -246,10 +298,16 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 			if node != nil {
 				symMap.Add(occ.Symbol, node.ID)
 				covered[node.ID] = struct{}{}
+				if cxx && isContainerNodeKind(node.Kind) {
+					containerSymbols[node.ID] = append(containerSymbols[node.ID], occ.Symbol)
+				}
 			}
 		}
 	}
 	result.SymbolsCovered = len(covered)
+	if hasCxx {
+		resolveCxxReferencedSymbols(g, index, defined, symMap, nodesByID)
+	}
 
 	// Count total symbols through language predicates. A provider language list
 	// is tiny, and each store evaluates it without materializing unrelated nodes.
@@ -288,11 +346,13 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 		defNodeID string
 		filePath  string
 		line      int
+		cxx       bool
 	}
 	var references []referenceCandidate
 	type implementationCandidate struct {
 		implID  string
 		ifaceID string
+		kind    graph.EdgeKind
 	}
 	var implementations []implementationCandidate
 	var endpoints []graph.EdgeEndpoint
@@ -319,26 +379,38 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 			if !ok {
 				continue
 			}
-			references = append(references, referenceCandidate{refNode: refNode, defNodeID: defNodeID, filePath: relPath, line: refLine})
+			if declaresOwnMember(containerSymbols[refNode.ID], occ.Symbol) {
+				// A class body declaring one of its own members, which C++
+				// indexes record as a reference to the member's definition.
+				continue
+			}
+			references = append(references, referenceCandidate{refNode: refNode, defNodeID: defNodeID, filePath: relPath, line: refLine, cxx: isCxxSymbol(occ.Symbol)})
 			endpoints = append(endpoints, graph.EdgeEndpoint{From: refNode.ID, To: defNodeID})
 		}
 	}
 
+	var ancestry map[string]map[string]struct{}
+	if hasCxx {
+		ancestry = cxxAncestry(index)
+	}
+	seenImplementation := make(map[implementationCandidate]struct{})
 	for _, doc := range index.Documents {
 		for _, sym := range doc.Symbols {
-			for _, rel := range sym.Relationships {
-				if !rel.IsImplementation {
+			implID, ok := symMap.GortexID(sym.Symbol)
+			if !ok {
+				continue
+			}
+			for _, rel := range implementationRelationships(sym, ancestry) {
+				ifaceID, ok := symMap.GortexID(rel.symbol)
+				if !ok || ifaceID == implID {
 					continue
 				}
-				implID, ok := symMap.GortexID(sym.Symbol)
-				if !ok {
+				candidate := implementationCandidate{implID: implID, ifaceID: ifaceID, kind: rel.kind}
+				if _, duplicate := seenImplementation[candidate]; duplicate {
 					continue
 				}
-				ifaceID, ok := symMap.GortexID(rel.Symbol)
-				if !ok {
-					continue
-				}
-				implementations = append(implementations, implementationCandidate{implID: implID, ifaceID: ifaceID})
+				seenImplementation[candidate] = struct{}{}
+				implementations = append(implementations, candidate)
 				endpoints = append(endpoints, graph.EdgeEndpoint{From: implID, To: ifaceID})
 			}
 		}
@@ -352,6 +424,12 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 	for _, ref := range references {
 		// Determine edge kind from context.
 		kind := inferEdgeKind(ref.refNode, nodesByID[ref.defNodeID])
+		if ref.cxx && kind == graph.EdgeCalls && isContainerNodeKind(ref.refNode.Kind) {
+			// A class or namespace body names a function without calling it
+			// from any function of its own: a friend declaration, a member
+			// pointer, a default member initializer.
+			kind = graph.EdgeReferences
+		}
 		existing := candidates.Endpoint(ref.refNode.ID, ref.defNodeID)
 		if existing != nil && existing.Confidence < 1.0 {
 			semantic.ConfirmEdge(existing, p.Name())
@@ -391,13 +469,13 @@ func (p *Provider) enrichFromIndexScoped(g graph.Store, index *SCIPIndex, repoPr
 
 	// Phase 3: Process implementation relationships.
 	for _, implementation := range implementations {
-		existing := candidates.EndpointKind(implementation.implID, implementation.ifaceID, graph.EdgeImplements)
+		existing := candidates.EndpointKind(implementation.implID, implementation.ifaceID, implementation.kind)
 		if existing != nil {
 			semantic.ConfirmEdge(existing, p.Name())
 			confirmedEdges = append(confirmedEdges, existing)
 			result.EdgesConfirmed++
 		} else if implNode := nodesByID[implementation.implID]; implNode != nil {
-			edge := semantic.NewSemanticEdge(implementation.implID, implementation.ifaceID, graph.EdgeImplements,
+			edge := semantic.NewSemanticEdge(implementation.implID, implementation.ifaceID, implementation.kind,
 				implNode.FilePath, implNode.StartLine, p.Name())
 			addedEdges = append(addedEdges, edge)
 			candidates.Add(edge)
