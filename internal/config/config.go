@@ -907,6 +907,17 @@ type IndexConfig struct {
 	// path-shaped string literal. Empty by default. Configured under
 	// `index.http_client_aliases` in .gortex.yaml.
 	HTTPClientAliases []string `mapstructure:"http_client_aliases" yaml:"http_client_aliases,omitempty"`
+	// CppIgnoreMacros names C and C++ macros the parser should read as if
+	// they expanded to nothing, like ctags -I or Doxygen PREDEFINED. Gortex
+	// parses without the build's preprocessor, so an export or attribute
+	// macro in a declaration head (class MYLIB_EXPORT Widget, MYLIB_INLINE
+	// int f()) otherwise reads as a type name and can cost the declaration.
+	// An entry is a macro name, optionally with one leading or trailing `*`
+	// wildcard (`*_EXPORT`, `MYLIB_*`); the argument list after a use is
+	// dropped with it. Unreal Engine reflection and export macros are
+	// handled without configuration. Empty by default. Configured under
+	// `index.cpp_ignore_macros` in .gortex.yaml.
+	CppIgnoreMacros []string `mapstructure:"cpp_ignore_macros" yaml:"cpp_ignore_macros,omitempty"`
 	// ExtractorPlugins registers external post-parse extractor passes —
 	// the "add a custom extractor without forking Gortex" entry point.
 	// Each spec names a language + file extensions and an external
