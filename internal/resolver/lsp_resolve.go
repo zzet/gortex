@@ -543,6 +543,7 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 			de.edge.Kind = clones[i].Kind
 			de.edge.CrossRepo = clones[i].CrossRepo
 			de.edge.Confidence = clones[i].Confidence
+			de.edge.ConfidenceLabel = clones[i].ConfidenceLabel
 			de.edge.Origin = clones[i].Origin
 			de.edge.Meta = clones[i].Meta
 		}

@@ -6756,7 +6756,8 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 	// before falling through to method resolution. A directory match alone
 	// cannot choose between two Go fields of this name: the edge stays
 	// unresolved rather than landing on whichever was found first, and
-	// does not fall through to a same-named method either.
+	// does not fall through to a same-named method either, unless the
+	// receiver type is known.
 	var local *graph.Node
 	goFields := 0
 	for _, c := range candidates {
@@ -6771,6 +6772,11 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 		}
 	}
 	if goFields > 1 {
+		if receiverType != "" {
+			// A known receiver may name a method of that type: let method
+			// resolution decide instead of refusing here.
+			return false
+		}
 		stats.Unresolved++
 		return true
 	}

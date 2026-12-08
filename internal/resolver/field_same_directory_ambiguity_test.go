@@ -89,3 +89,16 @@ func TestSameDirectoryFieldFallbackRefusesAnAmbiguousGoOwner(t *testing.T) {
 		})
 	}
 }
+
+// With two same-directory Go fields but a known receiver type, the fallback
+// defers to method resolution, which binds the receiver's same-named method.
+func TestSameDirectoryFieldFallbackDefersToMethodWhenReceiverKnown(t *testing.T) {
+	g := sameDirectoryFieldGraph()
+	edge := &graph.Edge{From: "src/use.go::caller", To: "unresolved::*.Lane", Kind: graph.EdgeReads,
+		FilePath: "src/use.go", Line: 3, Meta: map[string]any{"receiver_type": "Thing"}}
+	g.AddEdge(edge)
+	New(g).resolveEdge(edge, &ResolveStats{})
+	if edge.To != "src/thing.go::Thing.Lane" {
+		t.Fatalf("target %q, want the receiver's method", edge.To)
+	}
+}

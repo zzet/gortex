@@ -834,13 +834,20 @@ func TestLSPHotPath_BulkLSPRetargetDropsHeuristicResolutionTag(t *testing.T) {
 	}
 	r := New(g)
 	r.SetLSPHelper(helper)
+	pre := fooCallEdge(g, "Caller.cs::Runner.Run")
+	require.NotNil(t, pre)
+	pre.ConfidenceLabel = graph.ConfidenceLabelFor(pre.Kind, 0.1)
 	r.ResolveAll()
+	assert.Equal(t, graph.ConfidenceLabelFor(pre.Kind, 1.0), pre.ConfidenceLabel,
+		"the in-memory edge the pass started from must carry the LSP bind's label")
 
 	// Then the edge follows the LSP and sheds the abandoned bind's tag.
 	e := fooCallEdge(g, "Caller.cs::Runner.Run")
 	require.NotNil(t, e)
 	assert.Equal(t, "Util.cs::Util.Foo", e.To)
 	assert.Equal(t, graph.OriginLSPResolved, e.Origin)
+	assert.Equal(t, graph.ConfidenceLabelFor(e.Kind, e.Confidence), e.ConfidenceLabel,
+		"the live edge must carry the LSP bind's label, not the heuristic's")
 	assert.Equal(t, "lsp", e.Meta["resolved_by"])
 	assert.NotContains(t, e.Meta, "resolution",
 		"a retargeted edge must not keep the heuristic resolution tag")
