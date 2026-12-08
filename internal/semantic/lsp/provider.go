@@ -3,6 +3,7 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -199,6 +200,11 @@ type requestStats struct {
 	// sweep declined to make because the declaration's callers are already
 	// recoverable from the outgoing side — a derived saving, not a request.
 	incomingSkipped atomic.Int64
+	// answered counts the requests the server replied to, with a result or
+	// a JSON-RPC error. A timeout, a dead connection or a refused send is
+	// not an answer. Requests sent and none answered is the signature of a
+	// server that is up but not working for this workspace.
+	answered atomic.Int64
 }
 
 // reset zeroes every counter at the start of an enrichment pass.
@@ -214,6 +220,15 @@ func (r *requestStats) reset() {
 	r.supertypes.Store(0)
 	r.subtypes.Store(0)
 	r.incomingSkipped.Store(0)
+	r.answered.Store(0)
+}
+
+// countAnswer records whether one request got a reply from the server.
+func (r *requestStats) countAnswer(err error) {
+	var rpcErr *jsonRPCError
+	if err == nil || errors.As(err, &rpcErr) {
+		r.answered.Add(1)
+	}
 }
 
 // Dial-retry constants for passive-attach reconnect. The window
@@ -2001,13 +2016,24 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		zap.String("first_hover_error", diagFirstHoverError),
 		zap.String("first_node_name", diagFirstNodeName),
 		zap.String("first_node_file", diagFirstNodeFile),
+		zap.Int64("req_answered", p.reqStats.answered.Load()),
 		zap.Bool("targeted_breaker_tripped", targetedBreaker.isTripped()),
 		zap.Bool("hover_breaker_tripped", hoverBreaker.isTripped()),
 	)
 
-	if targetedBreaker.isTripped() && hoverBreaker.isTripped() &&
-		result.EdgesConfirmed == 0 && result.EdgesRebound == 0 &&
-		result.EdgesAdded == 0 && result.NodesEnriched == 0 {
+	// A pass that landed nothing is degraded when the server was the reason:
+	// it answered none of the requests it was sent, or both breakers gave up
+	// on it. Without Degraded the pass reads as a clean completion, and
+	// index_health reports the language as fully enriched.
+	landedNothing := result.EdgesConfirmed == 0 && result.EdgesRebound == 0 &&
+		result.EdgesAdded == 0 && result.NodesEnriched == 0
+	if sent := p.reqStats.total(); landedNothing && sent > 0 && p.reqStats.answered.Load() == 0 {
+		result.Degraded = true
+		result.Unresponsive = true
+		result.DegradedReason = fmt.Sprintf("language server answered none of the %d requests sent for this workspace (every one timed out or failed)", sent)
+	} else if landedNothing && targetedBreaker.isTripped() && hoverBreaker.isTripped() {
+		result.Degraded = true
+		result.Unresponsive = true
 		result.DegradedReason = "language server answered no request for this workspace; pass abandoned by zero-yield breaker"
 	}
 
@@ -2244,6 +2270,14 @@ func (p *Provider) servesCSharp() bool {
 		}
 	}
 	return false
+}
+
+// announcesConfiguration reports whether the client sends an empty
+// workspace/didChangeConfiguration after `initialized` (see
+// ServerSpec.AnnounceConfiguration).
+func (p *Provider) announcesConfiguration() bool {
+	return p.spec != nil && p.spec.AnnounceConfiguration &&
+		p.connect == nil && p.command == p.spec.Command
 }
 
 // CSharpDiagFilterEnv toggles the C# advisory-diagnostic filter (see
@@ -2621,6 +2655,13 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 	if err := client.Notify("initialized", struct{}{}); err != nil {
 		_ = p.closeClient(client)
 		return fmt.Errorf("initialized: %w", err)
+	}
+	if p.announcesConfiguration() {
+		if err := client.Notify("workspace/didChangeConfiguration",
+			map[string]any{"settings": map[string]any{}}); err != nil {
+			_ = p.closeClient(client)
+			return fmt.Errorf("workspace/didChangeConfiguration: %w", err)
+		}
 	}
 
 	// The (possibly slow) cold-workspace load is done — bound every
@@ -3274,7 +3315,9 @@ func (p *Provider) hoverWith(c *Client, repoRoot, relPath string, line, col int)
 
 	p.reqStats.hovers.Add(1)
 	var result HoverResult
-	if err := c.Call("textDocument/hover", params, &result); err != nil {
+	err := c.Call("textDocument/hover", params, &result)
+	p.reqStats.countAnswer(err)
+	if err != nil {
 		return nil, err
 	}
 	if result.Contents.Value == "" {
@@ -3545,7 +3588,9 @@ func (p *Provider) FindDefinition(repoRoot, relPath string, line, col int, timeo
 		// (most common), fall back to single Location on unmarshal
 		// error.
 		var raw json.RawMessage
-		if err := client.Call("textDocument/definition", params, &raw); err != nil {
+		err := client.Call("textDocument/definition", params, &raw)
+		p.reqStats.countAnswer(err)
+		if err != nil {
 			ch <- result{nil, err}
 			return
 		}

@@ -200,6 +200,7 @@ func (p *Provider) cppMethodImplementations(ctx context.Context, client *Client,
 	p.reqStats.implementations.Add(1)
 	var locations []Location
 	err := client.call("textDocument/implementation", implementationParams(path, pos), &locations, false, timeout)
+	p.reqStats.countAnswer(err)
 	return locations, err
 }
 
