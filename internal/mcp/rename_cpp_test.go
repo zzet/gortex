@@ -376,3 +376,22 @@ func TestRenameSymbol_CppRefusesPendingDeclarationFile(t *testing.T) {
 	}
 	assert.Equal(t, files, cppRenameFiles(t, dir, files), "a refused rename writes nothing")
 }
+
+// An export macro in the class head (class MYGAME_API DApi : public Base) is
+// the common Unreal shape; its declaration is found and renamed like any other.
+func TestRenameSymbol_CppExportMacroClassInFamily(t *testing.T) {
+	files := cppFamilyFiles()
+	files["DApi.h"] = "#pragma once\n#include \"Base.h\"\nclass MYGAME_API DApi : public Base {\npublic:\n    void Tick(float Dt) override;\n};\n"
+	files["DApi.cpp"] = "#include \"DApi.h\"\nvoid DApi::Tick(float Dt)\n{\n}\n"
+	srv, _ := setupCppRenameServer(t, files)
+	addCppOverrideFamilyEdges(srv)
+	srv.graph.AddEdge(&graph.Edge{From: "DApi.cpp::DApi.Tick", To: "Base.cpp::Base.Tick",
+		Kind: graph.EdgeOverrides, FilePath: "DApi.cpp", Line: 2, Origin: graph.OriginLSPDispatch})
+
+	res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+		"id": "DApi.cpp::DApi.Tick", "new_name": "Step", "dry_run": true,
+	})
+	require.False(t, res.IsError, "%v", res.Content)
+	sites := renameEditSites(t, decodeRenameResp(t, res))
+	assert.Subset(t, sites, []string{"Base.h:5", "DApi.cpp:2", "DApi.h:5", "DOther.h:5", "DPlain.h:5"})
+}
