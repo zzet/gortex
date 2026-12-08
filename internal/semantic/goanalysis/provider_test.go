@@ -23,6 +23,7 @@ type queryCountingStore struct {
 	getFileNodesCalls     int
 	getNodesByIDsCalls    int
 	existingNodeIDCalls   int
+	nodeKindCalls         int
 	repoSummaryCalls      int
 	semanticStampCalls    int
 	getOutEdgesCalls      int
@@ -74,6 +75,11 @@ func (s *queryCountingStore) GetNodesByIDs(ids []string) map[string]*graph.Node 
 func (s *queryCountingStore) ExistingNodeIDs(ids []string) map[string]struct{} {
 	s.existingNodeIDCalls++
 	return graph.LookupExistingNodeIDs(s.Store, ids)
+}
+
+func (s *queryCountingStore) GetNodeKindsByIDsContext(ctx context.Context, ids []string) (map[string]graph.NodeKindRow, error) {
+	s.nodeKindCalls++
+	return graph.GetNodeKindsByIDsContext(ctx, s.Store, ids)
 }
 
 func (s *queryCountingStore) GetRepoNodeSummariesByLanguage(repoPrefix, language string) []*graph.Node {
@@ -756,8 +762,8 @@ func TestProviderEnrichRepoBatchesExternalSQLiteMutations(t *testing.T) {
 	_, err = provider.Enrich(counting, root)
 	require.NoError(t, err)
 
-	require.Equal(t, 2, counting.existingNodeIDCalls,
-		"external prefetch and final apply recheck must each use one lightweight ID-existence batch")
+	require.Equal(t, 2, counting.nodeKindCalls,
+		"external prefetch and final apply recheck must each use one lightweight ID-and-kind batch")
 	require.Zero(t, counting.getNodesByIDsCalls,
 		"external prefetch and SQLite stamps must not materialize full nodes")
 	require.Equal(t, 1, counting.repoSummaryCalls)

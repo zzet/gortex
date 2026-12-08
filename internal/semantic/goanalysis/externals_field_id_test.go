@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // externalDepFixture writes the host module at root and the module
@@ -237,4 +238,36 @@ func TestExternalSameNamedFieldsOfTwoStructsStayApart(t *testing.T) {
 		"ext::go:net/http::Response.Header": graph.KindField,
 	}, externalNodeKinds(t, g, graph.EdgeReferences))
 	require.Nil(t, g.GetNode("ext::go:net/http::Header"))
+}
+
+// Given a store upgraded from the scheme where a field shared its name's
+// node and was stored as a variable (ext::go:example.com/dep::Header, which
+// is now the ID of the type Header), when the pass references the type, then
+// the node is rewritten as a type rather than reused with the stale kind.
+func TestExternalNodeStoredWithAnOlderKindIsRewritten(t *testing.T) {
+	root := externalDepFixture(t, "package dep\n\ntype Header map[string]string\n\ntype Request struct{ Header Header }\n",
+		"package use\n\nimport \"example.com/dep\"\n\nfunc Use(r dep.Request) dep.Header {\n\treturn r.Header\n}\n")
+	const header = "ext::go:example.com/dep::Header"
+	for name, open := range map[string]func(t *testing.T) graph.Store{
+		"memory": func(*testing.T) graph.Store { return graph.New() },
+		"sqlite": func(t *testing.T) graph.Store {
+			store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			return store
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := open(t)
+			seed := useGraph(7)
+			g.AddBatch(seed.AllNodes(), nil)
+			g.AddNode(&graph.Node{ID: header, Kind: graph.KindVariable, Name: "Header", FilePath: "external::go:example.com/dep", Language: "go"})
+			_, err := newTestProvider(t).EnrichRepoContext(context.Background(), g, "", root, nil)
+			require.NoError(t, err)
+			node := g.GetNode(header)
+			require.NotNil(t, node)
+			require.Equal(t, graph.KindType, node.Kind)
+			require.Equal(t, graph.KindField, g.GetNode("ext::go:example.com/dep::Request.Header").Kind)
+		})
+	}
 }

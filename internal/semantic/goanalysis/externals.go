@@ -171,8 +171,8 @@ func newExternalsAttribution(g graph.Store, roots []*packages.Package, provider,
 // Only IDs stay resident; decoded nodes are discarded immediately. keep, when
 // non-nil, limits the walk to the uses it accepts (the ones the pass can
 // project).
-func (e *externalsAttribution) existingNodeIDs(pkgs []*packages.Package, objToNode map[types.Object]string, keep func(*ast.Ident) bool) []string {
-	ids := make(map[string]struct{})
+func (e *externalsAttribution) existingNodeIDs(pkgs []*packages.Package, objToNode map[types.Object]string, keep func(*ast.Ident) bool) map[string]graph.NodeKind {
+	ids := make(map[string]graph.NodeKind)
 	for _, root := range pkgs {
 		if root == nil || root.TypesInfo == nil {
 			continue
@@ -189,31 +189,53 @@ func (e *externalsAttribution) existingNodeIDs(pkgs []*packages.Package, objToNo
 			}
 			pkg := e.pkgByPath[obj.Pkg().Path()]
 			moduleID := e.externalModuleNodeID(pkg)
-			if moduleID == "" || externalNodeKind(obj) == "" {
+			kind := externalNodeKind(obj)
+			if moduleID == "" || kind == "" {
 				continue
 			}
 			nodeID := e.externalNodeID(obj.Pkg().Path(), obj)
 			if nodeID == "" {
 				continue
 			}
-			ids[moduleID] = struct{}{}
-			ids[nodeID] = struct{}{}
+			ids[moduleID] = graph.KindModule
+			ids[nodeID] = kind
 		}
 	}
-	batch := make([]string, 0, len(ids))
-	for id := range ids {
-		batch = append(batch, id)
-	}
-	return batch
+	return ids
 }
 
-func (e *externalsAttribution) prefetchExistingNodeIDs(batch []string) {
-	if len(batch) == 0 {
+// prefetchExistingNodeIDs marks known the expected IDs the store already
+// holds with the expected kind. A node stored under an older scheme with
+// another kind (a field once stored as a variable under the ID its type now
+// uses) stays unknown, so the pass writes the node again and the upsert
+// corrects it.
+func (e *externalsAttribution) prefetchExistingNodeIDs(expected map[string]graph.NodeKind) {
+	if len(expected) == 0 {
 		return
 	}
-	for id := range graph.LookupExistingNodeIDs(e.g, batch) {
+	for id := range e.storedWithKind(expected) {
 		e.knownNodeIDs[id] = struct{}{}
 	}
+}
+
+// storedWithKind returns the IDs of expected the store holds with the
+// expected kind. A failed read reports none, so the nodes are written again.
+func (e *externalsAttribution) storedWithKind(expected map[string]graph.NodeKind) map[string]struct{} {
+	ids := make([]string, 0, len(expected))
+	for id := range expected {
+		ids = append(ids, id)
+	}
+	rows, err := graph.GetNodeKindsByIDsContext(context.Background(), e.g, ids)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(rows))
+	for id, row := range rows {
+		if kind, ok := expected[id]; ok && row.Kind == kind {
+			out[id] = struct{}{}
+		}
+	}
+	return out
 }
 
 // resolveSymbol returns the graph node ID for an external go/types object,
@@ -605,16 +627,18 @@ func (e *externalsAttribution) drainPendingNodes(limit int) []*graph.Node {
 		return nodes
 	}
 
-	ids := make([]string, 0, len(nodes))
+	expected := make(map[string]graph.NodeKind, len(nodes))
 	for _, node := range nodes {
 		if node != nil && node.ID != "" {
-			ids = append(ids, node.ID)
+			expected[node.ID] = node.Kind
 		}
 	}
-	if len(ids) == 0 {
+	if len(expected) == 0 {
 		return nodes
 	}
-	existing := graph.LookupExistingNodeIDs(e.g, ids)
+	// Only a node stored with this kind is reused; one stored with another
+	// kind (an older ID scheme) is written again so AddBatch upserts it.
+	existing := e.storedWithKind(expected)
 	if len(existing) == 0 {
 		return nodes
 	}
