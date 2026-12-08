@@ -219,7 +219,16 @@ Visible effects:
   `modernc.org/libc` pinned to v1.80.1. Read latency at 16 and 32 agents
   improved slightly and store allocations dropped. The 8-editor full-ACK tail
   (#1997) showed no change beyond run-to-run noise in the release
-  measurement.
+  measurement. Small store cleanups for the new driver follow in #2016; they
+  change no behaviour.
+- **`edit_symbol` and `move_symbol` no longer fail while the file is
+  publishing** (#1718, via #2017). Earlier, if a previous edit of the same
+  file had not yet reached the graph, a declaration that exists on disk could
+  fail with an untyped "symbol not found". These tools now resolve the target
+  under the file's edit order, from the file's current contents. When that is
+  not possible yet, they return the typed, retriable `symbol_edit_pending`
+  refusal. Edits whose target is already in the graph take the same path as
+  before.
 
 ## Contributor fixes (#1968)
 
