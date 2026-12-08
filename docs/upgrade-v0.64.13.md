@@ -233,8 +233,29 @@ Visible effects:
 ## Contributor fixes (#1968)
 
 - **Automatic re-extraction on upgrade** for Rust, TypeScript, JavaScript,
-  Dart, Kotlin, Objective-C and Markdown: their extractor versions changed, so
-  existing indexes re-extract those files on the first start.
+  Dart, Kotlin, Objective-C, Markdown, Python and C++: their extractor versions
+  changed, so existing indexes re-extract those files on the first start.
+- **Python `from X import a, b` lines link to what they import** (#2003).
+  Each imported name gets its own edge, so import lines show up in
+  `find_usages` and are rewritten by `rename_symbol`. First-party modules are
+  no longer reported as external packages.
+- **C++: Unreal Engine and export macros** (#2005). Classes behind reflection
+  and `*_API`/`*_EXPORT` macros are read correctly, and a definition replaces
+  its forward declaration. Project-specific macros can be listed in the new
+  `index.cpp_ignore_macros` setting; see [languages.md](languages.md).
+- **C++ rename covers method declarations and override families** (#2006).
+  `rename_symbol` on a C++ method also renames its in-class declaration and
+  the methods that really override it. It refuses when a planned site is
+  still pending, or when a same-name method hides the target instead of
+  overriding it.
+- **scip-clang indexes can be imported for C and C++** (#2007); see
+  [lsp.md](lsp.md).
+- **A language server that answers nothing is flagged** (#2002) in
+  `index_health` instead of looking like a completed enrichment pass.
+- **Impact keeps module-level callers** (#2004). Callers at file scope stay
+  in the blast radius; such entries have kind `file`.
+- **`*.env` files are treated as dotenv text** for secret redaction (#1996).
+- **LSP inbound dispatch edges use an index seek** (#2001) instead of a scan.
 - **#1953** ("don't attribute code after a function to that function"): the
   corrected contract attribution applies only to files that are re-indexed.
 - **`.env` and `.env.*` files are indexed** for env-var providers, with their
