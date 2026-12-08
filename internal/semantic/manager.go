@@ -897,6 +897,7 @@ func (m *Manager) setEnrichStatus(repo, provider, lang, state string, deadline t
 		st.ReferencesAddPass = result.ReferencesAddPass
 		st.Degraded = result.Degraded
 		st.DegradedReason = result.DegradedReason
+		st.Unresponsive = result.Unresponsive
 	}
 	key := repo + "\x00" + provider
 	m.mu.Lock()
@@ -1435,14 +1436,23 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 		// partial / cut pass writes NOTHING — its marker must not claim the
 		// repo is fully enriched. recordEnrichMarker is a no-op when the caller
 		// supplied no sha or the backend does not persist enrichment state.
-		if !result.Partial {
+		// An unresponsive pass writes none either: the server never worked,
+		// and a marker would skip the pass on restart even after the server
+		// is fixed or replaced.
+		if !result.Partial && !result.Unresponsive {
 			m.recordEnrichMarker(g, repoName, provider.Name(), rs, result.CoveragePercent)
 		}
 
-		m.logger.Info("semantic enrichment complete",
+		logDone := m.logger.Info
+		if result.Unresponsive {
+			logDone = m.logger.Warn
+		}
+		logDone("semantic enrichment complete",
 			zap.String("provider", provider.Name()),
 			zap.String("language", lang),
 			zap.Bool("partial", result.Partial),
+			zap.Bool("degraded", result.Degraded),
+			zap.String("degraded_reason", result.DegradedReason),
 			zap.Int("confirmed", result.EdgesConfirmed),
 			zap.Int("added", result.EdgesAdded),
 			zap.Int("refuted", result.EdgesRefuted),

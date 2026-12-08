@@ -195,6 +195,9 @@ type EnrichResult struct {
 	// hover types and hierarchy edges are absent. DegradedReason carries why.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
+	// Unresponsive reports that the language server answered none of the
+	// requests the pass sent (see EnrichResult.Unresponsive).
+	Unresponsive bool `json:"unresponsive,omitempty"`
 	// Compiler is the compiler-context work of a go/packages-backed pass:
 	// loads, type-checked packages and compiled files, and the load scope.
 	// nil when the provider reports none.
@@ -264,7 +267,12 @@ type EnrichmentStatus struct {
 	// and only the second lowers semantic_enrichment_ok.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
-	Detail         string `json:"detail,omitempty"`
+	// Unresponsive marks a degraded pass in which the language server was
+	// sent requests and answered none of them: it started, but does not
+	// work for this workspace. Nothing the pass reports as covered came
+	// from the server, so index_health treats it as having landed nothing.
+	Unresponsive bool   `json:"unresponsive,omitempty"`
+	Detail       string `json:"detail,omitempty"`
 }
 
 // ProviderStatus represents the current state of a semantic provider.
