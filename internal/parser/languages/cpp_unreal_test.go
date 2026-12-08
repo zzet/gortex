@@ -378,3 +378,28 @@ struct I x;
 		assert.NotContains(t, types, name)
 	}
 }
+
+// A CustomThunk body ends with P_NATIVE_END and no semicolon; the macro
+// closes the block P_NATIVE_BEGIN opened.
+func TestCppExtractor_UnrealCustomThunk(t *testing.T) {
+	src := `UCLASS(MinimalAPI)
+class UPairLibrary : public UPairLibraryBase
+{
+	GENERATED_BODY()
+public:
+	DECLARE_FUNCTION(execSwap)
+	{
+		P_FINISH;
+		P_NATIVE_BEGIN;
+		SwapPair();
+		P_NATIVE_END
+
+	}
+
+	int32 Count() const { return 2; }
+};
+`
+	types, edges := cppTypesByName(t, "PairLibrary.h", src)
+	assertCppType(t, types, "UPairLibrary", "class", 2, 16)
+	assert.Equal(t, "PairLibrary.h::UPairLibrary", cppMemberOwners(edges)["PairLibrary.h::UPairLibrary.Count"])
+}
