@@ -224,3 +224,53 @@ func TestAnalyzeImpact_ModuleLevelCallerFirstReachedAsWiring(t *testing.T) {
 		}
 	}
 }
+
+// Only a file takes a later call edge as its representative. A function
+// reached first by a resolved reference and then by a name-matched call keeps
+// the reference, so the depth 2/3 confidence filter keeps it, as on main.
+// The in-memory graph returns in-edges in insertion order, which pins the
+// edge order; the SQLite store reads calls before references, so on it the
+// call is the first edge on main as well.
+func TestAnalyzeImpact_FunctionKeepsFirstEdgeOverLaterCall(t *testing.T) {
+	build := func() ([]*graph.Node, []*graph.Edge) {
+		return []*graph.Node{
+			{ID: "lib.py", Kind: graph.KindFile, FilePath: "lib.py"},
+			{ID: "app.py", Kind: graph.KindFile, FilePath: "app.py"},
+			{ID: "lib.py::leaf", Kind: graph.KindFunction, Name: "leaf", FilePath: "lib.py"},
+			{ID: "lib.py::mid", Kind: graph.KindFunction, Name: "mid", FilePath: "lib.py"},
+			{ID: "app.py::user", Kind: graph.KindFunction, Name: "user", FilePath: "app.py"},
+		}, []*graph.Edge{
+			{From: "lib.py::mid", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+			// The reference is read first; the name-matched call comes second.
+			{From: "app.py::user", To: "lib.py::mid", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
+			{From: "app.py::user", To: "lib.py::mid", Kind: graph.EdgeCalls, Confidence: 0, Line: 3},
+		}
+	}
+	mem := graph.New()
+	live := graph.New()
+	for _, g := range []*graph.Graph{mem, live} {
+		nodes, edges := build()
+		for _, n := range nodes {
+			g.AddNode(n)
+		}
+		for _, e := range edges {
+			g.AddEdge(e)
+		}
+	}
+	wantLabel := graph.ConfidenceLabelFor(graph.EdgeReferences, 0.9)
+	for name, r := range map[string]graph.Reader{"reach": mem, "live": liveImpactReader{live}} {
+		t.Run(name, func(t *testing.T) {
+			got := AnalyzeImpact(r, []string{"lib.py::leaf"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"lib.py::mid"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 = %v, want %v", ids, want)
+			}
+			if ids, want := sortedIDs(got.ByDepth[2]), []string{"app.py::user"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 2 = %v, want %v", ids, want)
+			}
+			e := got.ByDepth[2][0]
+			if e.EdgeConfidence != 0.9 || e.ConfidenceLabel != wantLabel {
+				t.Errorf("depth 2 edge = %v %q, want 0.9 %q (the first edge)", e.EdgeConfidence, e.ConfidenceLabel, wantLabel)
+			}
+		})
+	}
+}

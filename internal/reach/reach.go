@@ -1029,15 +1029,19 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 
 		// First pass: discover this level's new From-nodes in
 		// deterministic (current-order, edge-order) order, recording the
-		// representative in-edge for each.
+		// representative in-edge for each. The first edge stays the
+		// representative; the first call edge is kept on the side and
+		// replaces it only when the kind pass finds a file.
 		type cand struct {
-			from string
-			conf float64
-			kind graph.EdgeKind
+			from     string
+			conf     float64
+			kind     graph.EdgeKind
+			hasCall  bool
+			callConf float64
 		}
 		var next []string
 		var cands []cand
-		// levelCand indexes this level's candidates so a source first reached
+		// levelCand indexes this level's candidates so a file first reached
 		// through another edge kind is still a module-level caller when one of
 		// its edges into this level is a call.
 		levelCand := make(map[string]int)
@@ -1055,22 +1059,25 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 						continue
 					}
 					if i, ok := levelCand[e.From]; ok {
-						if cands[i].kind != graph.EdgeCalls {
-							cands[i].conf, cands[i].kind = e.Confidence, e.Kind
+						if !cands[i].hasCall {
+							cands[i].hasCall, cands[i].callConf = true, e.Confidence
 						}
 						continue
 					}
 					if _, ok := unlistedFiles[e.From]; ok {
 						delete(unlistedFiles, e.From)
 						levelCand[e.From] = len(cands)
-						cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind})
+						cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind,
+							hasCall: true, callConf: e.Confidence})
 					}
 					continue
 				}
 				visited[e.From] = struct{}{}
 				next = append(next, e.From)
 				levelCand[e.From] = len(cands)
-				cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind})
+				isCall := e.Kind == graph.EdgeCalls
+				cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind,
+					hasCall: isCall, callConf: e.Confidence})
 			}
 		}
 
@@ -1096,16 +1103,20 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 			if !ok {
 				continue
 			}
-			if !TierNode(row.Kind, c.kind) {
+			conf, via := c.conf, c.kind
+			if row.Kind == graph.KindFile && c.hasCall {
+				conf, via = c.callConf, graph.EdgeCalls
+			}
+			if !TierNode(row.Kind, via) {
 				if row.Kind == graph.KindFile {
 					unlistedFiles[c.from] = struct{}{}
 				}
 				continue
 			}
 			result[slot].IDs = append(result[slot].IDs, c.from)
-			result[slot].Conf = append(result[slot].Conf, c.conf)
+			result[slot].Conf = append(result[slot].Conf, conf)
 			result[slot].Labels = append(result[slot].Labels,
-				graph.ConfidenceLabelFor(c.kind, c.conf))
+				graph.ConfidenceLabelFor(via, conf))
 		}
 		current = next
 		if limited {

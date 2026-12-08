@@ -295,9 +295,13 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 			break
 		}
 
+		// edge is the first edge from the source, the representative as on
+		// main; call is its first call edge, used only when the source is a
+		// file (a module-level caller).
 		type candidate struct {
 			id   string
 			edge *graph.Edge
+			call *graph.Edge
 		}
 		next := make([]string, 0)
 		candidates := make([]candidate, 0)
@@ -312,29 +316,33 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 					continue
 				}
 				if visited[edge.From] {
-					// Same rule as reach.compute: a call edge makes the
-					// source a module-level caller even when another edge
-					// kind reached it first, at this level or an earlier one.
+					// Same rule as reach.compute: a call edge makes a file a
+					// module-level caller even when another edge kind reached
+					// it first, at this level or an earlier one.
 					if edge.Kind != graph.EdgeCalls {
 						continue
 					}
 					if i, ok := levelCandidate[edge.From]; ok {
-						if candidates[i].edge.Kind != graph.EdgeCalls {
-							candidates[i].edge = edge
+						if candidates[i].call == nil {
+							candidates[i].call = edge
 						}
 						continue
 					}
 					if unlistedFiles[edge.From] {
 						delete(unlistedFiles, edge.From)
 						levelCandidate[edge.From] = len(candidates)
-						candidates = append(candidates, candidate{id: edge.From, edge: edge})
+						candidates = append(candidates, candidate{id: edge.From, edge: edge, call: edge})
 					}
 					continue
 				}
 				visited[edge.From] = true
 				next = append(next, edge.From)
 				levelCandidate[edge.From] = len(candidates)
-				candidates = append(candidates, candidate{id: edge.From, edge: edge})
+				c := candidate{id: edge.From, edge: edge}
+				if edge.Kind == graph.EdgeCalls {
+					c.call = edge
+				}
+				candidates = append(candidates, c)
 			}
 		}
 
@@ -357,7 +365,11 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 			if n == nil {
 				continue
 			}
-			if !reach.TierNode(n.Kind, candidate.edge.Kind) {
+			edge := candidate.edge
+			if n.Kind == graph.KindFile && candidate.call != nil {
+				edge = candidate.call
+			}
+			if !reach.TierNode(n.Kind, edge.Kind) {
 				if n.Kind == graph.KindFile {
 					unlistedFiles[n.ID] = true
 				}
@@ -374,8 +386,8 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 				FilePath:        n.FilePath,
 				Line:            n.StartLine,
 				RepoPrefix:      n.RepoPrefix,
-				EdgeConfidence:  candidate.edge.Confidence,
-				ConfidenceLabel: graph.ConfidenceLabelFor(candidate.edge.Kind, candidate.edge.Confidence),
+				EdgeConfidence:  edge.Confidence,
+				ConfidenceLabel: graph.ConfidenceLabelFor(edge.Kind, edge.Confidence),
 			})
 			emitted++
 			if graph.NodeIsTest(g, n) {
