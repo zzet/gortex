@@ -84,6 +84,22 @@ document lifecycle: it does not notice on-disk edits to a file that was
 never opened, so `GORTEX_LSP_OPEN_DOCS=off` would let it answer from
 stale text.
 
+`ty` searches only its configured roots, so a script that imports a file
+beside it by bare name (`from common import read`, with `common.py` in the
+script's own directory, which Python puts on `sys.path`) resolves under
+`pyright` but not under `ty`. The enrichment pass finds those directories
+in the graph (a per-name import edge that landed on a definition next to
+the importing file) and passes them to `ty` as `environment.extra-paths`
+in its `initializationOptions`. Nothing is written into the repository.
+`ty` merges them after the project's own `ty.toml` / `[tool.ty]` list,
+which keeps its entries and wins on a module name both define. Extra
+paths apply to the whole workspace and are searched before the standard
+library, so a directory is left out when it holds a module some file
+imports under a name that is also a standard-library module, a top-level
+module of the repository root or `src/`, or a module of another such
+directory. `ty` reads its options only at initialize, so the first pass
+that finds a different set restarts the server once.
+
 `clangd` is the one server that needs a compilation database for full
 enrichment. Point it at a `compile_commands.json` (or a `compile_flags.txt`
 / `.clangd`) at the repo root; without one, gortex degrades that repository's
@@ -597,6 +613,12 @@ that still carries unresolved demand — or under `full` mode. Files are swept
 demand-first, so a declaration whose incoming calls are skipped at a deadline
 cut still loses no reachable edge. The count of declined round trips rides on
 the pass-complete log as `incoming_calls_skipped`.
+
+A server whose outgoing side omits property reads (`ty`: its outgoing calls
+leave out `item.value` for a `@property def value`, while incoming calls on the
+getter list every reader) is also asked for the incoming calls of every
+property getter the sweep visits, one request per getter. The readers land as
+`lsp_resolved` call edges at the read, as an outgoing hop would have put them.
 
 ### Compile-database preflight (clangd)
 
