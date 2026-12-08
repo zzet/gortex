@@ -41,3 +41,28 @@ func TestGlobalConfigConcurrentAddRepoPreservesUniqueEntries(t *testing.T) {
 		seen[repo.Path] = struct{}{}
 	}
 }
+
+// SetConfigPath must not race a Save running on another goroutine.
+func TestSetConfigPathDoesNotRaceSave(t *testing.T) {
+	dir := t.TempDir()
+	gc := &GlobalConfig{}
+	gc.SetConfigPath(filepath.Join(dir, "a.yaml"))
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			gc.SetConfigPath(filepath.Join(dir, fmt.Sprintf("b%d.yaml", i%2)))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			if err := gc.Save(); err != nil {
+				t.Errorf("save: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
