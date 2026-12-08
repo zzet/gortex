@@ -220,6 +220,27 @@ type requestStats struct {
 	// not an answer. Requests sent and none answered is the signature of a
 	// server that is up but not working for this workspace.
 	answered atomic.Int64
+	// contentModifiedLost counts requests that still ended ContentModified
+	// after the client's retries, and contentModifiedRedone the ones of those
+	// the pass asked again later. The difference is the number of requests
+	// whose answer the pass never got: the edges behind them stay
+	// unconfirmed, so a pass with any left over must not read as complete.
+	contentModifiedLost   atomic.Int64
+	contentModifiedRedone atomic.Int64
+}
+
+// noteContentModified records a request that ended ContentModified after
+// the client's retries (see contentModifiedLost).
+func (r *requestStats) noteContentModified(err error) {
+	if isContentModified(err) {
+		r.contentModifiedLost.Add(1)
+	}
+}
+
+// contentModifiedUnanswered is the number of requests the pass lost to
+// ContentModified and did not get answered on a later attempt.
+func (r *requestStats) contentModifiedUnanswered() int64 {
+	return r.contentModifiedLost.Load() - r.contentModifiedRedone.Load()
 }
 
 // reset zeroes every counter at the start of an enrichment pass.
@@ -235,6 +256,8 @@ func (r *requestStats) reset() {
 	r.supertypes.Store(0)
 	r.subtypes.Store(0)
 	r.incomingSkipped.Store(0)
+	r.contentModifiedLost.Store(0)
+	r.contentModifiedRedone.Store(0)
 	r.answered.Store(0)
 }
 
@@ -1288,6 +1311,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	var confirmMu sync.Mutex
 	confirmPromotions := make(map[*graph.Edge]struct{})
 	var fallback []enrichTarget
+	var deferredRefs []deferredRefTarget
 	if p.noHeavyRequests {
 		// This server leaks per references request (ServerSpec.NoHeavyRequests)
 		// — the reference sweep never runs. Every sited target goes straight
@@ -1346,8 +1370,9 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 				// records a server error so repeat targets skip exactly as the
 				// un-cached path did (error → skip, no fallback).
 				type cachedRefs struct {
-					refs []Location
-					ok   bool
+					refs            []Location
+					ok              bool
+					contentModified bool
 				}
 				refsByTarget := make(map[string]cachedRefs, len(grp.targets))
 				for _, t := range grp.targets {
@@ -1367,8 +1392,18 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						col := identifierColumn(content, toNode.StartLine, toNode.Name)
 						refs, err := p.findReferences(absRoot, grp.rel, line, col)
 						targetedBreaker.observe(err == nil)
-						cr = cachedRefs{refs: refs, ok: err == nil}
+						cr = cachedRefs{refs: refs, ok: err == nil, contentModified: isContentModified(err)}
 						refsByTarget[t.edge.To] = cr
+					}
+					if cr.contentModified {
+						// The server kept cancelling this query while other
+						// documents cycled. Ask again once the concurrent
+						// phase has settled instead of dropping every edge
+						// behind the target.
+						confirmMu.Lock()
+						deferredRefs = append(deferredRefs, deferredRefTarget{rel: grp.rel, line: line, col: identifierColumn(content, toNode.StartLine, toNode.Name), target: t})
+						confirmMu.Unlock()
+						continue
 					}
 					if !cr.ok {
 						continue
@@ -1391,6 +1426,16 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			}(grp)
 		}
 		wg.Wait()
+		if len(deferredRefs) > 0 {
+			p.retryDeferredReferences(targetedCtx, absRoot, repoPrefix, session, deferredRefs, func(t enrichTarget, confirmed bool) {
+				if confirmed {
+					usefulYield.Add(1)
+					confirmPromotions[t.edge] = struct{}{}
+				} else if t.edge.Line > 0 {
+					fallback = append(fallback, t)
+				}
+			})
+		}
 	}
 	if len(confirmPromotions) > 0 {
 		mutations := newLSPMutationBatch()
@@ -1555,6 +1600,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			result.CoveragePercent = float64(result.SymbolsCovered) / float64(result.SymbolsTotal) * 100
 		}
 		result.DurationMs = time.Since(start).Milliseconds()
+		p.markContentModifiedLoss(repoPrefix, result)
 		if ctx.Err() != nil {
 			result.Partial = true
 			result.AbortReason = ctx.Err().Error()
@@ -2160,6 +2206,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		return result, fmt.Errorf("LSP enrichment aborted: %w", abortErr)
 	}
 
+	p.markContentModifiedLoss(repoPrefix, result)
 	if ctx.Err() != nil {
 		// Deadline / cancellation: everything flushed so far is in the
 		// graph and counted; only the un-visited remainder was skipped.
@@ -3444,6 +3491,7 @@ func (p *Provider) hoverWith(c *Client, repoRoot, relPath string, line, col int)
 	err := c.Call("textDocument/hover", params, &result)
 	p.reqStats.countAnswer(err)
 	if err != nil {
+		p.reqStats.noteContentModified(err)
 		return nil, err
 	}
 	if result.Contents.Value == "" {
@@ -3717,6 +3765,7 @@ func (p *Provider) FindDefinition(repoRoot, relPath string, line, col int, timeo
 		err := client.Call("textDocument/definition", params, &raw)
 		p.reqStats.countAnswer(err)
 		if err != nil {
+			p.reqStats.noteContentModified(err)
 			ch <- result{nil, err}
 			return
 		}

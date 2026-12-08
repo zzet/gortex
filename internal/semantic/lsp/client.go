@@ -365,6 +365,10 @@ func (c *Client) Call(method string, params any, result any) error {
 		}
 		err = c.call(method, params, result, false, timeout)
 	}
+	if isContentModified(err) && c.logger != nil {
+		c.logger.Debug("LSP: request still ContentModified after retries",
+			zap.String("method", method), zap.Int("attempts", contentModifiedRetries+1))
+	}
 	return err
 }
 
