@@ -70,6 +70,20 @@ func pythonModuleFileMatches(filePath, module string) bool {
 	return false
 }
 
+// pythonFromImportModule returns the module a Python per-name import edge
+// (`from a.b import f` → EdgeImports to `extern::a.b.f::f`) imports from,
+// so a name no pass can bind to a definition still lands on its module.
+func pythonFromImportModule(e *graph.Edge, importPath, symbol string) (string, bool) {
+	if e.Kind != graph.EdgeImports || !isPythonSourcePath(e.FilePath) || !isDottedPythonModule(importPath) {
+		return "", false
+	}
+	module, ok := strings.CutSuffix(importPath, "."+symbol)
+	if !ok || module == "" {
+		return "", false
+	}
+	return module, true
+}
+
 // resolvePythonModuleExtern resolves a Python caller's extern edge onto the
 // module-level function or class it imports. It tries the two readings of a
 // dotted import path in turn — the symbol defined in the module importPath

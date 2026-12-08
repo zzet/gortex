@@ -195,3 +195,66 @@ func TestResolveExtern_PythonStepSkipsOtherLanguages(t *testing.T) {
 	resolvePyExtern(r, e)
 	require.Equal(t, "internal/shop/pricing.go::ApplyDiscount", e.To)
 }
+
+func pyImport(target string) *graph.Edge {
+	return &graph.Edge{From: "tests/test_pricing.py", To: "unresolved::" + target,
+		Kind: graph.EdgeImports, FilePath: "tests/test_pricing.py", Line: 1}
+}
+
+// The per-name import edge of `from shop.pricing import apply_discount`
+// lands on the definition, so find_usages and rename_symbol see the import
+// line, not only the calls below it.
+func TestResolveExtern_PythonFromImportEdgeLandsOnDefinition(t *testing.T) {
+	e := pyImport("extern::shop.pricing.apply_discount::apply_discount")
+	r := seedPythonExternGraph(t, []*graph.Node{applyDiscountFn}, e)
+
+	stats := resolvePyExtern(r, e)
+	assert.Equal(t, "src/shop/pricing.py::apply_discount", e.To)
+	assert.Equal(t, 1, stats.Resolved)
+}
+
+// A sibling script imported by its bare module name (`from pricing import
+// apply_discount`, the script's own directory on sys.path) resolves too.
+func TestResolveExtern_PythonSiblingModuleImportEdge(t *testing.T) {
+	e := pyImport("extern::pricing.apply_discount::apply_discount")
+	r := seedPythonExternGraph(t, []*graph.Node{applyDiscountFn}, e)
+
+	resolvePyExtern(r, e)
+	assert.Equal(t, "src/shop/pricing.py::apply_discount", e.To)
+}
+
+// A per-name import no definition matches (third-party name, submodule)
+// falls back to its module like the statement-level import edge, instead
+// of a per-name `dep::` stub.
+func TestResolveExtern_PythonUnresolvedFromImportEdgeFallsBackToModule(t *testing.T) {
+	e := pyImport("extern::numpy.linalg.norm::norm")
+	r := seedPythonExternGraph(t, nil, e)
+
+	stats := resolvePyExtern(r, e)
+	assert.Equal(t, "external::numpy.linalg", e.To)
+	assert.Equal(t, 1, stats.External)
+
+	// Calls keep their per-symbol stub.
+	c := pyCall("extern::numpy.linalg.norm::norm")
+	r = seedPythonExternGraph(t, nil, c)
+	resolvePyExtern(r, c)
+	assert.Equal(t, "dep::numpy.linalg.norm::norm", c.To)
+}
+
+func TestPythonFromImportModule(t *testing.T) {
+	imp := &graph.Edge{Kind: graph.EdgeImports, FilePath: "app/x.py"}
+	call := &graph.Edge{Kind: graph.EdgeCalls, FilePath: "app/x.py"}
+	goImp := &graph.Edge{Kind: graph.EdgeImports, FilePath: "app/x.go"}
+
+	mod, ok := pythonFromImportModule(imp, "a.b.f", "f")
+	assert.True(t, ok)
+	assert.Equal(t, "a.b", mod)
+	_, ok = pythonFromImportModule(imp, "a.b.f", "g") // aliased call shape, not a per-name import
+	assert.False(t, ok)
+	_, ok = pythonFromImportModule(imp, "f", "f")
+	assert.False(t, ok)
+	_, ok = pythonFromImportModule(call, "a.b.f", "f")
+	assert.False(t, ok)
+	_, ok = pythonFromImportModule(goImp, "a.b.f", "f")
+	assert.False(t, ok)
+}

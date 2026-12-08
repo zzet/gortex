@@ -966,6 +966,26 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 	// children are imported names. `aliased_import` children carry
 	// the optional `as <alias>`. `wildcard_import` (`from X import *`)
 	// is intentionally skipped — there's no specific name to bind.
+	//
+	// Each imported name also gets its own EdgeImports edge, the
+	// per-binding shape JS/TS and Julia emit. Without it the import line
+	// had no edge to the symbol it names, so find_usages and rename_symbol
+	// left `from common import region_at` out and a rename broke the
+	// importer. The target is the extern form a call through the same
+	// binding carries (`extern::<mod>.<name>::<name>`), so the resolver
+	// lands both on the same definition; a name it cannot place falls back
+	// to the module, like the statement-level edge above.
+	emitBinding := func(name, alias string, nameNode *sitter.Node) {
+		edge := &graph.Edge{
+			From: fileID, To: "unresolved::extern::" + mod.Text + "." + name + "::" + name,
+			Kind: graph.EdgeImports, FilePath: filePath, Line: int(nameNode.StartPoint().Row) + 1,
+		}
+		if alias != "" && alias != name {
+			edge.Alias = alias
+			edge.Meta = map[string]any{"import_alias": alias}
+		}
+		result.Edges = append(result.Edges, edge)
+	}
 	moduleSeen := false
 	for i, _nc := 0, int(stmt.NamedChildCount()); i < _nc; i++ {
 		child := stmt.NamedChild(i)
@@ -980,6 +1000,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 				continue
 			}
 			imports[name] = mod.Text + "." + name
+			emitBinding(name, "", child)
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -995,6 +1016,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 				continue
 			}
 			imports[alias] = mod.Text + "." + importedName
+			emitBinding(importedName, alias, child)
 		}
 	}
 }
