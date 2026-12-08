@@ -40,12 +40,18 @@ func compareSymbolFTSRows(a, b symbolFTSRow) int {
 	return cmp.Compare(a.rowid, b.rowid)
 }
 
-// symbolFTSTieSlack is how many rows past the page a rank-sorted read asks
-// for, so a run of equal scores at the page's end is read whole by the first
-// query. FTS5 keeps the best LIMIT rows while it scores the match, so the
-// extra rows cost next to nothing; on a store indexed from this repository no
-// sampled query at limit 20, 50 or 1024 had a boundary run longer than 71 rows.
+// symbolFTSTieSlack is the least number of rows past the page a rank-sorted
+// read asks for, so a run of equal scores at the page's end is read whole by
+// the first query. FTS5 keeps the best LIMIT rows while it scores the match,
+// so the extra rows cost next to nothing. On a store indexed from this
+// repository, every word of its symbol names as a query: 128 rows covered the
+// boundary run of all but 2 of 8,238 pages of 20 or 50 rows; for the 1,024-row
+// page memo, a quarter page (256) covered all but 12 of 736.
 const symbolFTSTieSlack = 128
+
+func symbolFTSTieSlackFor(n int) int {
+	return max(symbolFTSTieSlack, n/4)
+}
 
 type symbolFTSQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -94,7 +100,7 @@ func (r sqlSymbolFTSRanks) scan(ctx context.Context, yield func(symbolFTSRow) bo
 
 // symbolFTSRankedHead returns the first n rows of a rank-sorted query in
 // symbol search order, empty node ids included (they count toward the page,
-// as they count toward a LIMIT). The first read asks for symbolFTSTieSlack
+// as they count toward a LIMIT). The first read asks for symbolFTSTieSlackFor
 // rows past the page. Only when the run of equal scores at the page's end
 // reaches the last row read does it read once more, without a LIMIT, and stop
 // where that run ends: scoring the match is the cost of either read, so the
@@ -104,7 +110,7 @@ func symbolFTSRankedHead(ctx context.Context, src symbolFTSRankSource, n int) ([
 	if n <= 0 {
 		return nil, false, ctx.Err()
 	}
-	fetch := n + symbolFTSTieSlack
+	fetch := n + symbolFTSTieSlackFor(n)
 	rows, err := src.head(ctx, fetch)
 	if err != nil {
 		return nil, false, err
