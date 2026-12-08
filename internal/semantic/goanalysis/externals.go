@@ -70,6 +70,9 @@ type externalsAttribution struct {
 	// pkgByPath before graph apply, so types.Object never crosses that boundary.
 	extByObj    map[types.Object]string
 	useByNodeID map[string]*externalUseIdentity
+	// fieldOwners maps each dependency package with a field use to its
+	// fields' owners (fieldOwnersOf). Projection-only, like extByObj.
+	fieldOwners map[*types.Package]map[*types.Var]string
 	provider    string
 
 	// repoPrefix is the owning repo's prefix, used to namespace stub
@@ -174,7 +177,7 @@ func (e *externalsAttribution) existingNodeIDs(pkgs []*packages.Package, objToNo
 			if moduleID == "" || externalNodeKind(obj) == "" {
 				continue
 			}
-			nodeID := externalNodeID(obj.Pkg().Path(), obj)
+			nodeID := e.externalNodeID(obj.Pkg().Path(), obj)
 			if nodeID == "" {
 				continue
 			}
@@ -241,13 +244,13 @@ func (e *externalsAttribution) resolveSymbol(obj types.Object) string {
 	if kind == "" {
 		return ""
 	}
-	nodeID := externalNodeID(importPath, obj)
+	nodeID := e.externalNodeID(importPath, obj)
 	if nodeID == "" {
 		return ""
 	}
 
 	if _, exists := e.knownNodeIDs[nodeID]; !exists {
-		e.pendingNodes = append(e.pendingNodes, buildExternalNode(nodeID, kind, importPath, moduleID, pkg, obj, e.provider, e.fset))
+		e.pendingNodes = append(e.pendingNodes, buildExternalNode(nodeID, kind, importPath, moduleID, pkg, obj, e.externalOwner(obj), e.provider, e.fset))
 		e.knownNodeIDs[nodeID] = struct{}{}
 		e.nodesAdded++
 	}
@@ -286,6 +289,7 @@ func (e *externalsAttribution) resolveSymbol(obj types.Object) string {
 func (e *externalsAttribution) releaseCompilerReferences() {
 	e.extByObj = nil
 	e.pkgByPath = nil
+	e.fieldOwners = nil
 }
 
 // projectedUse interns the compact, string-only facts needed by the graph
@@ -726,7 +730,7 @@ func externalUseIdentityFor(repoPrefix, importPath string, obj types.Object) *ex
 // buildExternalNode constructs a graph node for an external symbol. The
 // FilePath is a synthetic "external::go:<importPath>" string so byFile
 // lookups don't pollute real source-file buckets.
-func buildExternalNode(nodeID string, kind graph.NodeKind, importPath, moduleID string, pkg *packages.Package, obj types.Object, provider string, fset *token.FileSet) *graph.Node {
+func buildExternalNode(nodeID string, kind graph.NodeKind, importPath, moduleID string, pkg *packages.Package, obj types.Object, owner, provider string, fset *token.FileSet) *graph.Node {
 	moduleKind, version := classifyPackage(pkg)
 	meta := map[string]any{
 		"external":        true,
@@ -760,12 +764,10 @@ func buildExternalNode(nodeID string, kind graph.NodeKind, importPath, moduleID 
 	if typeStr := types.TypeString(obj.Type(), nil); typeStr != "" && typeStr != "invalid type" {
 		meta["semantic_type"] = typeStr
 	}
-	if recv := receiverTypeName(obj); recv != "" {
-		meta["receiver"] = recv
-	}
 	qualName := importPath + "." + obj.Name()
-	if recv := receiverTypeName(obj); recv != "" {
-		qualName = importPath + "." + recv + "." + obj.Name()
+	if owner != "" {
+		meta["receiver"] = owner
+		qualName = importPath + "." + owner + "." + obj.Name()
 	}
 	return &graph.Node{
 		ID:       nodeID,
@@ -1014,19 +1016,157 @@ func receiverTypeName(obj types.Object) string {
 }
 
 // externalNodeID returns the canonical ID for an external symbol node.
-// Methods are disambiguated by receiver type so `os.File.Write` and a
-// hypothetical `os.Foo.Write` would land on distinct nodes; pure
-// functions / vars / consts / types use the package-qualified short
-// name. Returns "" when name is empty.
-func externalNodeID(importPath string, obj types.Object) string {
+// Methods and fields are qualified by their owner (externalOwner), so
+// `os.File.Write`, `http.Request.Header` and `http.Response.Header` land
+// on distinct nodes, and a field never shares a node with a same-named
+// function, var, const or type; functions, vars, consts and types use the
+// package-qualified short name. Returns "" when name is empty.
+func (e *externalsAttribution) externalNodeID(importPath string, obj types.Object) string {
 	name := obj.Name()
 	if name == "" {
 		return ""
 	}
-	if recv := receiverTypeName(obj); recv != "" {
-		return "ext::go:" + importPath + "::" + recv + "." + name
+	if owner := e.externalOwner(obj); owner != "" {
+		return "ext::go:" + importPath + "::" + owner + "." + name
 	}
 	return "ext::go:" + importPath + "::" + name
+}
+
+// unownedFieldOwner stands in for the owner of a field whose struct has no
+// package-level name (a function-local type or a struct in a signature). It
+// is no identifier, so such a field never shares a node with a
+// package-level object; same-named fields of such structs share one.
+const unownedFieldOwner = "struct{}"
+
+// externalOwner returns what an external object's node ID is qualified by:
+// a method's receiver type, a field's owner (the dotted path from a
+// package-level type or var, or unownedFieldOwner), or "" for a
+// package-level object.
+func (e *externalsAttribution) externalOwner(obj types.Object) string {
+	if recv := receiverTypeName(obj); recv != "" {
+		return recv
+	}
+	field, ok := obj.(*types.Var)
+	if !ok || !field.IsField() || field.Pkg() == nil {
+		return ""
+	}
+	owners, ok := e.fieldOwners[field.Pkg()]
+	if !ok {
+		if e.fieldOwners == nil {
+			e.fieldOwners = map[*types.Package]map[*types.Var]string{}
+		}
+		owners = fieldOwnersOf(field.Pkg())
+		e.fieldOwners[field.Pkg()] = owners
+	}
+	// A field of an instantiated generic struct is its own object; its
+	// origin is the declared one.
+	if owner := owners[field.Origin()]; owner != "" {
+		return owner
+	}
+	return unownedFieldOwner
+}
+
+// fieldOwnersOf maps every field reachable from pkg's package scope to its
+// owner. A struct is reached by a package-level type name, defined or alias,
+// whose underlying type is the struct, and by a package var whose type,
+// after Unalias, is the struct; through pointer, slice, array and map value
+// types too (anonymousStruct), so `var V []struct{ Name string }` reaches
+// it. The owner of a struct's fields is the reaching name with the greatest
+// position at or before the struct's first field (export data keeps lines,
+// not columns, so a one-line `type T struct{ X int }` puts T and X at one
+// position): the `type T struct{` or `var V struct{` that declares it, not a
+// later `type Alpha T` or `var Default T`. When no reaching name has such a
+// position (positions are missing), defined types win over aliases and
+// aliases over vars, each in name order. The fields of an anonymous struct
+// reached from a field extend that field's path ("T.Inner", "T.Items" for
+// `Items []struct{ Name string }`), unless a package-level name reaches that
+// struct too: then that name owns it.
+func fieldOwnersOf(pkg *types.Package) map[*types.Var]string {
+	type candidate struct {
+		name string
+		pos  token.Pos
+		rank int // 0 defined type, 1 alias, 2 var
+	}
+	reached := map[*types.Struct][]candidate{}
+	var order []*types.Struct
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		var s *types.Struct
+		rank := 2
+		switch obj := scope.Lookup(name).(type) {
+		case *types.TypeName:
+			s, rank = anonymousStruct(obj.Type().Underlying()), 0
+			if obj.IsAlias() {
+				rank = 1
+			}
+		case *types.Var:
+			s = anonymousStruct(obj.Type())
+		}
+		if s == nil || s.NumFields() == 0 {
+			continue
+		}
+		if _, ok := reached[s]; !ok {
+			order = append(order, s)
+		}
+		reached[s] = append(reached[s], candidate{name, scope.Lookup(name).Pos(), rank})
+	}
+	owners := map[*types.Var]string{}
+	var walk func(owner string, s *types.Struct)
+	walk = func(owner string, s *types.Struct) {
+		for field := range s.Fields() {
+			if _, seen := owners[field]; seen {
+				continue
+			}
+			owners[field] = owner
+			// A struct that a package-level name reaches is walked under
+			// its own owner, even through an alias (`B Base` with
+			// `type Base = struct{ X int }`).
+			if nested := anonymousStruct(field.Type()); nested != nil && reached[nested] == nil {
+				walk(owner+"."+field.Name(), nested)
+			}
+		}
+	}
+	for _, s := range order {
+		cands, first := reached[s], s.Field(0).Pos()
+		best := -1
+		for i, c := range cands {
+			if first.IsValid() && c.pos.IsValid() && c.pos <= first && (best < 0 || c.pos > cands[best].pos) {
+				best = i
+			}
+		}
+		if best < 0 {
+			best = 0
+			for i, c := range cands {
+				if c.rank < cands[best].rank {
+					best = i
+				}
+			}
+		}
+		walk(cands[best].name, s)
+	}
+	return owners
+}
+
+// anonymousStruct returns the struct a type literal reaches through
+// pointer, slice, array and map value types, or nil when it reaches a named
+// type or no struct.
+func anonymousStruct(t types.Type) *types.Struct {
+	for {
+		switch u := types.Unalias(t).(type) {
+		case *types.Struct:
+			return u
+		case *types.Pointer:
+			t = u.Elem()
+		case *types.Slice:
+			t = u.Elem()
+		case *types.Array:
+			t = u.Elem()
+		case *types.Map:
+			t = u.Elem()
+		default:
+			return nil
+		}
+	}
 }
 
 // externalNodeKind classifies a types.Object into the matching graph
@@ -1049,6 +1189,9 @@ func externalNodeKind(obj types.Object) graph.NodeKind {
 		}
 		return graph.KindType
 	case *types.Var:
+		if t.IsField() {
+			return graph.KindField
+		}
 		return graph.KindVariable
 	case *types.Const:
 		return graph.KindConstant
