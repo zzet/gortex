@@ -43,20 +43,23 @@ var unrealFileMarkers = [][]byte{
 // unrealIgnoredMacros expand to nothing, or to attributes and generated
 // boilerplate, in an Unreal build. Their argument list, when one follows, is
 // blanked with them.
-var unrealIgnoredMacros = map[string]bool{
-	"UCLASS": true, "USTRUCT": true, "UENUM": true, "UINTERFACE": true,
-	"UFUNCTION": true, "UPROPERTY": true, "UPARAM": true, "UMETA": true,
-	"UDELEGATE": true,
-	"GENERATED_BODY": true, "GENERATED_BODY_LEGACY": true,
-	"GENERATED_UCLASS_BODY": true, "GENERATED_USTRUCT_BODY": true,
-	"GENERATED_IINTERFACE_BODY": true, "GENERATED_UINTERFACE_BODY": true,
-	"UE_DEPRECATED": true, "UE_DEPRECATED_FORGAME": true, "DEPRECATED_FORGAME": true,
-	"PURE_VIRTUAL":                    true,
-	"UE_INLINE_GENERATED_CPP_BY_NAME": true,
-	"FORCEINLINE":                     true, "FORCENOINLINE": true, "FORCEINLINE_DEBUGGABLE": true,
-	"UE_NODISCARD":                        true,
-	"PRAGMA_DISABLE_DEPRECATION_WARNINGS": true,
-	"PRAGMA_ENABLE_DEPRECATION_WARNINGS":  true,
+var unrealIgnoredMacros = cppMacroNames(
+	"UCLASS", "USTRUCT", "UENUM", "UINTERFACE", "UFUNCTION", "UPROPERTY",
+	"UPARAM", "UMETA", "UDELEGATE",
+	"GENERATED_BODY", "GENERATED_BODY_LEGACY", "GENERATED_UCLASS_BODY",
+	"GENERATED_USTRUCT_BODY", "GENERATED_IINTERFACE_BODY", "GENERATED_UINTERFACE_BODY",
+	"UE_DEPRECATED", "UE_DEPRECATED_FORGAME", "DEPRECATED_FORGAME", "PURE_VIRTUAL",
+	"UE_INLINE_GENERATED_CPP_BY_NAME",
+	"FORCEINLINE", "FORCENOINLINE", "FORCEINLINE_DEBUGGABLE", "UE_NODISCARD",
+	"PRAGMA_DISABLE_DEPRECATION_WARNINGS", "PRAGMA_ENABLE_DEPRECATION_WARNINGS",
+)
+
+func cppMacroNames(names ...string) map[string]bool {
+	set := make(map[string]bool, len(names))
+	for _, name := range names {
+		set[name] = true
+	}
+	return set
 }
 
 // cppDelegateDecl is one Unreal delegate or event type declared by a
