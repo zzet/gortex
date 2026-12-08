@@ -293,18 +293,18 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@4"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@5"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
 		for _, path := range []string{"include/widget.H", "src/widget.C"} {
-			if got, want := merkleSaltFor(path), policySalt+"|cpp@4"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@5"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@4|objc@2"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@5|objc@2"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
