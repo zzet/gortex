@@ -1723,7 +1723,7 @@ func isExportedGoName(name string) bool {
 // requested name whose const node carries no literal but a Meta["const_ref"]
 // is chased to the referenced const's literal value by a bounded fixpoint,
 // so an ALL_CAPS dispatch name that is itself an alias (ALIAS = REAL =
-// "lit") still dereferences. Cycles never progress and are dropped at the cap.
+// "lit") still dereferences. Cycles never progress and are dropped.
 func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 	if len(names) == 0 {
 		return nil
@@ -1831,10 +1831,13 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 		ingest(name, v)
 	}
 
-	// Collapse alias chains against the literal map by a bounded fixpoint: an
-	// alias name with no literal of its own inherits its referent's resolved
-	// literal. Cycles never progress and are dropped at the cap.
-	for pass := 0; pass < 8; pass++ {
+	// Collapse alias chains against the literal map: an alias name with no
+	// literal of its own inherits its referent's resolved literal. Run to the
+	// fixpoint: a productive pass gives at least one more alias a value and
+	// none loses one, so the loop ends, and the converged map does not depend
+	// on the order the range visits aliasRef. A cycle never progresses and
+	// stays absent.
+	for {
 		progressed := false
 		for name, ref := range aliasRef {
 			if _, has := out[name]; has {
