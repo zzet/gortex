@@ -522,9 +522,12 @@ var Servers = []ServerSpec{
 		// routing is unchanged for anyone who already has either one; it
 		// serves Python when neither is installed, and a user opts in by
 		// raising its priority in .gortex.yaml. Unlike pyright it also
-		// advertises type hierarchy and implementation; the enrichment
-		// pass gates every hierarchy request on the advertised
-		// capabilities, so no ty-specific handling is needed.
+		// advertises type hierarchy and implementation, which the pass
+		// gates on the advertised capabilities. ty cancels in-flight
+		// queries with ContentModified whenever an open document
+		// changes; Client.Call retries those. It keeps the didOpen
+		// lifecycle: ty does not notice on-disk edits to a file that was
+		// never opened, so NoDidOpen would serve stale positions.
 		Name:       "ty",
 		Command:    "ty",
 		Args:       []string{"server"},
