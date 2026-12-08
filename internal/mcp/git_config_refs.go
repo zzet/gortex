@@ -287,6 +287,20 @@ var languageServerBuildConfig = [][]string{
 	{".cargo", "config.toml"},
 	{"rust-toolchain"},
 	{"rust-toolchain.toml"},
+	// rust-analyzer: a rust-project.json describes a non-Cargo workspace,
+	// including the commands that produce its build data.
+	{"rust-project.json"},
+	// phpactor: its workspace config can include the project's Composer
+	// autoloader, which Gortex turns off.
+	{".phpactor.json"},
+	{".phpactor.yml"},
+	// Python: a server that runs an interpreter (pyright, to read sys.path)
+	// processes the .pth files of that interpreter's site-packages, and
+	// pyrefly also looks for a virtual environment in the project.
+	{"*.pth"},
+	{".venv", "**"},
+	{"venv", "**"},
+	{"site-packages", "**"},
 	// Installed dependency trees a language server loads as code: the
 	// workspace TypeScript server and its plugins, ruby-lsp's composed
 	// bundle, and the Terraform provider binaries terraform-ls starts.
