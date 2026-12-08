@@ -2,7 +2,10 @@ package reach
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,14 +15,14 @@ import (
 
 const seedC = "c/c.go::C"
 
-// learningCouplingStore parks the frontier read of gateFile alone until
-// release.
-// With readHold set, its store read answers from a snapshot taken when the
+// learningCouplingStore parks the first frontier read whose batch contains
+// gateFile until release. With readHold set, its store read answers from a snapshot taken when the
 // read starts, closing snapshotted, but returns only once readHold is closed.
 type learningCouplingStore struct {
 	*store_sqlite.Store
 	gateFile         string
 	entered, release chan struct{}
+	enterOnce        sync.Once
 	readHold         chan struct{}
 	snapshotted      chan struct{}
 }
@@ -39,9 +42,15 @@ func (s *learningCouplingStore) RepoCouplingPairs(ctx context.Context) ([][2]str
 }
 
 func (s *learningCouplingStore) RepoCouplingPairsForFiles(ctx context.Context, files []string) ([][2]string, error) {
-	if len(files) == 1 && files[0] == s.gateFile {
-		close(s.entered)
-		<-s.release
+	if slices.Contains(files, s.gateFile) {
+		parked := false
+		s.enterOnce.Do(func() {
+			close(s.entered)
+			parked = true
+		})
+		if parked {
+			<-s.release
+		}
 	}
 	return s.Store.RepoCouplingPairsForFiles(ctx, files)
 }
@@ -51,11 +60,11 @@ func joinCToB(store *learningCouplingStore) {
 }
 
 // What a repository mutation learns from its frontier joins the coupling even
-// when the coupling grew while the mutation read its frontier: beside another
-// mutation that learned a coupling of its own, or because the store read,
-// whose snapshot predates the mutation's edge, landed meanwhile. A coupling
-// that dropped it would let a later mutation of a keep the records of b,
-// although an edge joins them.
+// when the coupling changed while the mutation's frontier was read: another
+// mutation queued a frontier of its own behind it, or the store read, whose
+// snapshot predates the mutation's edge, landed meanwhile. A coupling that
+// dropped it would let a later mutation of a keep the records of b, although
+// an edge joins them.
 func TestRepoCouplingKeepsWhatAMutationLearnedWhileItGrew(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -64,7 +73,7 @@ func TestRepoCouplingKeepsWhatAMutationLearnedWhileItGrew(t *testing.T) {
 		prepare, grow func(t *testing.T, store *learningCouplingStore)
 	}{
 		{
-			name: "beside another mutation's learning",
+			name: "with another mutation's frontier queued behind it",
 			prepare: func(t *testing.T, store *learningCouplingStore) {
 				awaitRepoCoupling(t, store)
 			},
@@ -133,11 +142,9 @@ func awaitCouplingLearned(t *testing.T, g graph.Store) {
 // A finishing repository mutation does not wait for the read of its frontier:
 // on a large store that read can take hundreds of milliseconds, and it would
 // be added to every patch while the coupling is known. Until the read lands,
-// a mutation of the repository whose frontier is being read holds the whole
-// graph, and a mutation of any other repository also holds that repository,
-// since the edges being read may join the two, and no published record is
-// served. Once it lands, the repositories the frontier joined are retired
-// together.
+// Topology reports it and no published record is served, while repository
+// mutations keep holding only what is known to be coupled with them. Once it
+// lands, the repositories the frontier joined are retired together.
 func TestRepoTopologyMutationDoesNotWaitForItsFrontierRead(t *testing.T) {
 	store := &learningCouplingStore{
 		Store:    repoTopologyStore(t),
@@ -171,33 +178,58 @@ func TestRepoTopologyMutationDoesNotWaitForItsFrontierRead(t *testing.T) {
 		t.Fatal("a record of a was served while the frontier read of b, which may join them, was pending")
 	}
 
+	if reads := Topology(store).FrontierReads; reads == nil || reads.InFlightFiles != 1 || !reflect.DeepEqual(reads.Repositories, []string{"b"}) {
+		close(store.release)
+		t.Fatalf("frontier reads beside the parked read of b = %+v, want one file in flight for b", reads)
+	}
+
 	finishA, ok := admitted(func() func(bool, []string) { return BeginRepoTopologyMutation(store, "a") })
 	if !ok {
 		close(store.release)
 		t.Fatal("a mutation of a waited for the frontier read of b")
 	}
-	want := []RepositoryTopologyGate{{Repo: "a", TopologyGate: TopologyGate{Writers: 1}}, {Repo: "b", TopologyGate: TopologyGate{Writers: 1}}}
+	want := []RepositoryTopologyGate{{Repo: "a", TopologyGate: TopologyGate{Writers: 1}}, {Repo: "b"}}
 	if status := Topology(store, "a", "b"); !reflect.DeepEqual(status.Repositories, want) {
 		finishA(false, nil)
 		close(store.release)
-		t.Fatalf("gates beside a pending frontier read of b = %+v, want a mutation of a holding a and b", status.Repositories)
-	}
-	queued := make(chan func(bool, []string), 1)
-	go func() { queued <- BeginRepoTopologyMutation(store, "b") }()
-	select {
-	case finish := <-queued:
-		finish(false, nil)
-		finishA(false, nil)
-		close(store.release)
-		t.Fatal("a mutation of b entered beside a mutation of a before its frontier read landed")
-	case <-time.After(20 * time.Millisecond):
+		t.Fatalf("gates beside a pending frontier read of b = %+v, want a mutation of a holding a alone", status.Repositories)
 	}
 	finishA(false, nil)
-	(<-queued)(false, nil)
 
 	close(store.release)
 	awaitCouplingLearned(t, store)
+	if reads := Topology(store).FrontierReads; reads != nil {
+		t.Fatalf("frontier reads after the read landed = %+v, want none", reads)
+	}
 	if _, _, _, hit, _ := LookupCached(store, seedA); hit {
 		t.Fatal("the records of a were kept after the frontier read of b found an edge joining them")
+	}
+}
+
+// A burst of frontiers is read in batches of at most frontierReadBatchFiles
+// files, each within its own budget, and every file is read.
+func TestFrontierReadsAreBatched(t *testing.T) {
+	store := newFrontierStore(t, "")
+	awaitRepoCoupling(t, store)
+	var frontier []string
+	for i := range 2*frontierReadBatchFiles + 3 {
+		frontier = append(frontier, fmt.Sprintf("b/f%03d.go", i))
+	}
+	finish := BeginRepoTopologyMutation(store, "b")
+	finish(true, frontier)
+	awaitCouplingLearned(t, store)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var read []string
+	for _, batch := range store.batches {
+		if len(batch) > frontierReadBatchFiles {
+			t.Fatalf("a frontier read covered %d files, want at most %d", len(batch), frontierReadBatchFiles)
+		}
+		read = append(read, batch...)
+	}
+	slices.Sort(read)
+	if !slices.Equal(read, frontier) {
+		t.Fatalf("frontier reads covered %d files, want all %d once", len(read), len(frontier))
 	}
 }

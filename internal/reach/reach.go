@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"math"
 	"slices"
 	"sort"
@@ -314,14 +315,60 @@ func (t *topologyState) retire(scope []string) {
 	}
 }
 
-// frontierReadPending reports whether the frontier of a finished mutation is
-// queued or being read. Until that read lands, the mutation may have joined any
-// repository to its own without that repository's records being retired, so
-// no published record is served.
-func frontierReadPending() bool {
-	topology.mu.Lock()
-	defer topology.mu.Unlock()
-	return topology.coupling.learnBusy
+// frontierMark is what a lookup notes about g's frontier reads before it
+// reads: whether one is queued or running, how many frontiers had been queued,
+// and the build of the whole graph.
+//
+// Until a frontier read lands, the mutation behind it may have joined any
+// repository to its own without that repository's records being retired. So
+// no published record is served while a read is pending, and a lookup that
+// overlapped a pending read, or a newly queued frontier, checks the whole
+// graph's build instead of its own repository's: a mutation of a repository
+// joined to the seed's, but not yet known to be, retires only its own.
+type frontierMark struct {
+	pending bool
+	seq     uint64
+	build   uint64
+}
+
+func markFrontierReads(g graph.Store) frontierMark {
+	t := topology
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return frontierMark{pending: t.coupling.frontierPending(g), seq: t.coupling.learnSeq, build: atomic.LoadUint64(&buildCounter)}
+}
+
+// crossed reports whether a mutation may have changed what a lookup that took
+// m read, unseen by the seed's repository generation.
+func (m frontierMark) crossed(g graph.Store) bool {
+	t := topology
+	t.mu.Lock()
+	pending, seq := t.coupling.frontierPending(g), t.coupling.learnSeq
+	t.mu.Unlock()
+	if !m.pending && !pending && seq == m.seq {
+		return false
+	}
+	return atomic.LoadUint64(&buildCounter) != m.build
+}
+
+// AwaitFrontierReads waits until no frontier read of the repository coupling
+// is queued or running, and reports false when ctx ends first. Tests use it to
+// observe what a patch's background read leaves, and to drain the reader
+// before the store it reads goes away.
+func AwaitFrontierReads(ctx context.Context) bool {
+	for {
+		topology.mu.Lock()
+		busy := topology.coupling.learnBusy
+		topology.mu.Unlock()
+		if !busy {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // retireWhole is retire for the whole graph, taking t.mu.
@@ -541,15 +588,16 @@ func beginTopologyWriteContext(ctx context.Context, g graph.Store, prefix string
 			if changed {
 				c := &t.coupling
 				// What the mutation held and what its repository is coupled
-				// with; the whole graph while the coupling is unknown. The
-				// couplings its frontier made are read after it returns, and
-				// what they join is retired when that read lands.
+				// with; the whole graph when it held the whole graph or the
+				// coupling is unknown. The couplings its frontier made are read
+				// after it returns, and what they join is retired when that
+				// read lands.
 				var retired []string
 				if prefix == "" || frontier == nil {
 					// Edges anywhere may have moved.
 					c.forget(g)
 				} else {
-					if c.ready && c.store == g {
+					if scope != nil && c.ready && c.store == g {
 						retired = mergeScopes(c.component(prefix), scope)
 					}
 					t.learnRepoCoupling(g, prefix, frontier)
@@ -569,25 +617,15 @@ func beginTopologyWriteContext(ctx context.Context, g graph.Store, prefix string
 // coupling of g is unknown. The epoch tells a waiting writer when to ask
 // again. t.mu is held.
 //
-// While the frontier of an earlier mutation is still being read, the
-// repositories that mutation held may have been joined to any other. A
-// mutation coupled with one of them holds the whole graph; any other mutation
-// also holds them, since the pending read may join it to them.
+// A coupling that a pending frontier read has yet to learn is not held: the
+// only readers of a repository's gates are lookups, which serve no published
+// record meanwhile and check the whole graph's build after a live walk.
 func (t *topologyState) writeScope(g graph.Store, prefix string) ([]string, uint64) {
 	c := &t.coupling
 	if prefix == "" || !c.ready || c.store != g {
 		return nil, c.epoch
 	}
-	scope := c.component(prefix)
-	for _, learning := range [][]string{c.learnScope, c.learnInflight} {
-		for _, member := range learning {
-			if c.find(member) == c.find(prefix) {
-				return nil, c.epoch
-			}
-			scope = mergeScopes(scope, c.component(member))
-		}
-	}
-	return scope, c.epoch
+	return c.component(prefix), c.epoch
 }
 
 // mergeScopes is the sorted union of two sorted scopes. It never aliases a.
@@ -621,7 +659,8 @@ func mergeScopes(a, b []string) []string {
 // whole graph until it is read again.
 //
 // Frontiers are read in the background too, after their mutations return, by
-// one worker that reads every frontier queued meanwhile in one query.
+// one worker that reads the frontiers queued meanwhile in batches of at most
+// frontierReadBatchFiles files.
 type repoCoupling struct {
 	store graph.Store
 	epoch uint64
@@ -635,13 +674,15 @@ type repoCoupling struct {
 	// pending holds what mutations learned while the read was in flight.
 	pending [][2]string
 	parent  map[string]string
-	// learnFiles are the frontiers queued for the next frontier read, and
-	// learnScope the repositories their mutations held. learnInflight is
-	// learnScope of the read in flight. learnBusy says the worker runs; it
-	// outlives a reset, which drops the rest.
+	// learnFiles are the frontier files queued for reading, learnInflight
+	// the count of files the read in flight covers, and learnRepos the
+	// repositories whose mutations queued them, for Topology. learnSeq counts
+	// every frontier ever queued; it never resets. learnBusy says the worker
+	// runs; it outlives a reset, which drops the rest.
 	learnFiles    []string
-	learnScope    []string
-	learnInflight []string
+	learnInflight int
+	learnRepos    []string
+	learnSeq      uint64
 	learnBusy     bool
 	// lastRead is the last read of the whole store, or a later read of one
 	// mutation's frontier that missed, for Topology.
@@ -704,7 +745,12 @@ func (c *repoCoupling) reset(g graph.Store) {
 	}
 	c.store, c.epoch, c.resets = g, c.epoch+1, c.resets+1
 	c.ready, c.seeding, c.pending, c.parent = false, false, nil, nil
-	c.learnFiles, c.learnScope, c.learnInflight = nil, nil, nil
+	c.learnFiles, c.learnInflight, c.learnRepos = nil, 0, nil
+}
+
+// frontierPending reports whether a frontier read of g is queued or running.
+func (c *repoCoupling) frontierPending(g graph.Store) bool {
+	return c.store == g && (len(c.learnFiles) > 0 || c.learnInflight > 0)
 }
 
 // forget drops what is known about g's coupling.
@@ -772,6 +818,11 @@ func readRepoCoupling(g graph.Store, source repoCouplingSource, resets uint64) {
 	c.ready, c.seeding, c.pending = true, false, nil
 }
 
+// frontierReadBatchFiles bounds the files one frontier read covers, so a
+// burst of large frontiers is read in several queries, each within
+// couplingReadBudget, rather than in one that may run past it.
+const frontierReadBatchFiles = 64
+
 // learnRepoCoupling queues frontier, the files a finished mutation of prefix
 // bound edges at, for a background read of the couplings those edges make to
 // g's coupling, while it is known or being read. t.mu is held.
@@ -780,25 +831,22 @@ func (t *topologyState) learnRepoCoupling(g graph.Store, prefix string, frontier
 	if _, ok := g.(repoCouplingSource); !ok || len(frontier) == 0 || c.store != g || (!c.ready && !c.seeding) {
 		return
 	}
-	held := []string{prefix}
-	if c.ready {
-		held = c.component(prefix)
-	}
 	c.learnFiles = append(c.learnFiles, frontier...)
-	c.learnScope = mergeScopes(c.learnScope, held)
-	// Queued writers must recompute their gate set.
-	c.epoch++
+	c.learnRepos = mergeScopes(c.learnRepos, []string{prefix})
+	c.learnSeq++
 	if !c.learnBusy {
 		c.learnBusy = true
 		go t.readRepoCouplingFrontiers()
 	}
 }
 
-// readRepoCouplingFrontiers reads the queued frontiers until none is left. A
-// failed read gives the coupling up, since what the mutations bound is then
-// unknown, and retires every record. The repositories a read joins are retired
-// once it lands: the mutations that bound the edges retired only what they
-// knew to be coupled when they finished.
+// readRepoCouplingFrontiers reads the queued frontiers until none is left.
+// The repositories a read joins are retired once it lands: the mutations that
+// bound the edges retired only what they knew to be coupled when they
+// finished. Every record is retired when that cannot be known: the read was
+// dropped because the coupling was reset while it ran, or it failed. A read
+// past its budget forgets the coupling, which is read again; any other failure
+// gives it up.
 func (t *topologyState) readRepoCouplingFrontiers() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -806,20 +854,26 @@ func (t *topologyState) readRepoCouplingFrontiers() {
 	for len(c.learnFiles) > 0 {
 		g, resets := c.store, c.resets
 		files := slices.Compact(slices.Sorted(slices.Values(c.learnFiles)))
-		c.learnInflight, c.learnFiles, c.learnScope = c.learnScope, nil, nil
+		batch := files[:min(len(files), frontierReadBatchFiles)]
+		c.learnFiles, c.learnInflight = files[len(batch):], len(batch)
 		source := g.(repoCouplingSource)
 		t.mu.Unlock()
 		started := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), couplingReadBudget)
-		pairs, err := source.RepoCouplingPairsForFiles(ctx, files)
+		pairs, err := source.RepoCouplingPairsForFiles(ctx, batch)
 		cancel()
 		t.mu.Lock()
+		c.learnInflight = 0
 
 		switch {
 		case c.store != g || c.resets != resets:
-			// Forgotten meanwhile: the next read sees these edges. Another
-			// mutation's union, or the store read landing, only grew it.
-			continue
+			// Forgotten meanwhile: the next read sees these edges, but what
+			// they joined was never retired.
+			t.retire(nil)
+		case errors.Is(err, context.DeadlineExceeded):
+			c.lastRead = endCouplingRead(couplingScopeFrontier, started, err, false)
+			c.forget(g)
+			t.retire(nil)
 		case err != nil:
 			c.lastRead = endCouplingRead(couplingScopeFrontier, started, err, false)
 			c.miss()
@@ -839,8 +893,10 @@ func (t *topologyState) readRepoCouplingFrontiers() {
 				t.retire(joined)
 			}
 		}
-		c.learnInflight = nil
-		c.epoch++
+		if len(c.learnFiles) == 0 {
+			c.learnRepos = nil
+		}
+		// Waiting writers recheck a coupling that grew or was forgotten.
 		t.wakeWaiters()
 	}
 	c.learnBusy = false
@@ -1336,11 +1392,12 @@ func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit, trunca
 		return nil, nil, nil, false, true
 	}
 	build := generation(scope)
+	mark := markFrontierReads(g)
 	n := g.GetNode(seedID)
-	if n != nil && ImpactSeedKind(n.Kind) && !frontierReadPending() {
+	if n != nil && ImpactSeedKind(n.Kind) && !mark.pending {
 		d1, d2, d3, truncated, hit = readCached(n, build)
 	}
-	stable := build == generation(scope)
+	stable := build == generation(scope) && !mark.crossed(g)
 	unlock()
 	releaseTopology()
 	if !stable {
@@ -1407,6 +1464,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 			return nil, nil, nil, false, true
 		}
 		currentBuild := generation(scope)
+		mark := markFrontierReads(g)
 		n, nodeErr := getNodeContext(ctx, g, seedID)
 		if nodeErr != nil {
 			unlock()
@@ -1421,8 +1479,8 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 		// A published record describes unfiltered adjacency, so a filtered
 		// lookup always computes, as does any lookup while a frontier read is
 		// pending.
-		if keep == nil && !frontierReadPending() {
-			if d1, d2, d3, cachedTruncated, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) {
+		if keep == nil && !mark.pending {
+			if d1, d2, d3, cachedTruncated, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) && !mark.crossed(g) {
 				unlock()
 				releaseTopology()
 				return d1, d2, d3, true, cachedTruncated
@@ -1447,7 +1505,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 		if ctx.Err() != nil {
 			return entriesForTier(tiers[0]), entriesForTier(tiers[1]), entriesForTier(tiers[2]), true, true
 		}
-		if currentBuild != generation(scope) {
+		if currentBuild != generation(scope) || mark.crossed(g) {
 			if !retried {
 				continue
 			}

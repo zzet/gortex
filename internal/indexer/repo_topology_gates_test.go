@@ -301,11 +301,9 @@ func TestForeignRepoEditKeepsReachRecordsHot(t *testing.T) {
 	require.False(t, hit, "control: the edited repository's records must be retired")
 	// No record is served while the patch's frontier is read; once it lands
 	// and found no edge into lib, lib's record is served again.
-	var d1 []reach.Entry
-	require.Eventually(t, func() bool {
-		d1, _, _, hit, _ = reach.LookupCached(g, "lib/lib.go::Hello")
-		return hit
-	}, 5*time.Second, time.Millisecond, "an edit in app retired the records of lib")
+	require.True(t, reach.AwaitFrontierReads(t.Context()))
+	d1, _, _, hit, _ := reach.LookupCached(g, "lib/lib.go::Hello")
+	require.True(t, hit, "an edit in app retired the records of lib")
 	require.Equal(t, []string{"lib/lib.go::Local"}, reachIDs(d1))
 }
 

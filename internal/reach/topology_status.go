@@ -3,6 +3,7 @@ package reach
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -15,8 +16,7 @@ import (
 type TopologyStatus struct {
 	// Coupling is what is known of the store's repository coupling, which
 	// decides how much a repository mutation holds. "ready": only the
-	// repositories coupled with its own, widened while an earlier mutation's
-	// frontier is still being read. "reading" or "unknown": the whole
+	// repositories coupled with its own. "reading" or "unknown": the whole
 	// graph, for each mutation that starts before the read lands. "missed": a
 	// read failed, so every repository mutation holds the whole graph until
 	// the process restarts. "unsupported": the store cannot report its
@@ -24,6 +24,10 @@ type TopologyStatus struct {
 	Coupling string `json:"coupling"`
 	// LastRead is the last read of the coupling that landed or missed.
 	LastRead *CouplingRead `json:"last_read,omitempty"`
+	// FrontierReads is present while finished mutations' frontiers are
+	// queued or being read in the background. Until those reads land, no
+	// published reach record is served.
+	FrontierReads *FrontierReads `json:"frontier_reads,omitempty"`
 	// WholeGraph counts the holders of the whole-graph gate. Its writers
 	// include repository mutations that started while the coupling was not
 	// ready; they keep the whole graph until they finish.
@@ -43,8 +47,7 @@ type TopologyWriter struct {
 	Repo string `json:"repo,omitempty"`
 	// WholeGraph says the mutation holds or waits for the whole graph: a
 	// whole-graph mutation, or a repository mutation that began while the
-	// coupling was not ready or while the frontier of an earlier mutation
-	// coupled with it was still being read.
+	// coupling was not ready.
 	WholeGraph bool `json:"whole_graph"`
 	// State is "holding" or "waiting".
 	State string `json:"state"`
@@ -78,6 +81,15 @@ func (t *topologyState) noteWriter(prefix string, scope []string) *topologyWrite
 // held.
 func (w *topologyWriter) admit() {
 	w.holding, w.since = true, time.Now()
+}
+
+// FrontierReads is the background reading of finished mutations' frontiers:
+// the files queued, the files the read in flight covers, and the repositories
+// whose mutations queued them.
+type FrontierReads struct {
+	QueuedFiles   int      `json:"queued_files"`
+	InFlightFiles int      `json:"in_flight_files"`
+	Repositories  []string `json:"repositories,omitempty"`
 }
 
 // TopologyGate counts one gate's readers, writers and waiting writers.
@@ -162,6 +174,13 @@ func Topology(g graph.Store, repos ...string) TopologyStatus {
 			Outcome:     c.lastRead.outcome,
 			EndedUnixMS: c.lastRead.ended.UnixMilli(),
 			TookMS:      float64(c.lastRead.took.Microseconds()) / 1000,
+		}
+	}
+	if supported && c.frontierPending(g) {
+		status.FrontierReads = &FrontierReads{
+			QueuedFiles:   len(c.learnFiles),
+			InFlightFiles: c.learnInflight,
+			Repositories:  slices.Clone(c.learnRepos),
 		}
 	}
 	if len(repos) == 0 {
