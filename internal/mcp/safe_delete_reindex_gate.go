@@ -2,73 +2,118 @@ package mcp
 
 import (
 	"context"
+	"fmt"
+	"reflect"
+	"sort"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
 )
 
-// replaceStater is an indexer, or the multi-repository indexer, that marks
-// the gap between a re-index's eviction and its re-add
-// (indexer.StructuralReplaceState).
-type replaceStater interface {
-	StructuralReplaceState() (uint64, <-chan struct{})
+// A real safe_delete_symbol takes its decisive reads only where a re-index in
+// flight cannot hide a reference:
+//
+//   - no whole-repository re-index is running anywhere, since the caller may
+//     live in that repository (refused at once, naming the repositories);
+//   - no indexer has files half replaced, from the restub that parks their
+//     incoming references to the AddBatch that re-adds them (waited for up
+//     to the relation wait, then refused); and no such window opens or closes
+//     during the reads;
+//   - no reference that was bound to the target or a cascade member is still
+//     parked on an unresolved placeholder waiting for the incoming resolution
+//     to bind it again (refused until it is rebound).
+//
+// Every refusal is retriable and writes nothing.
+
+// reindexIndexers is the server's indexers: the multi-repository indexer's
+// per-repository ones, or the single indexer.
+func (s *Server) reindexIndexers() []*indexer.Indexer {
+	var out []*indexer.Indexer
+	if s.multiIndexer != nil {
+		for _, prefix := range s.multiIndexer.RepoPrefixes() {
+			if idx := s.multiIndexer.GetIndexer(prefix); idx != nil {
+				out = append(out, idx)
+			}
+		}
+	}
+	if s.indexer != nil {
+		out = append(out, s.indexer)
+	}
+	return out
 }
 
-// reindexSnapshot is each replaceStater's sequence, observed while none of
-// them was inside such a gap.
-type reindexSnapshot map[replaceStater]uint64
+// reindexSnapshot is the sequences of every indexer's windows and of every
+// whole-repository re-index, observed while none was in flight.
+type reindexSnapshot struct {
+	files map[*indexer.Indexer]uint64
+	repos map[repositoryReindexer]uint64
+}
 
-// unchanged reports whether no file re-index began or ended since the
-// snapshot, so reads taken in between saw no file with its rows evicted.
+type repositoryReindexer interface {
+	RepositoryReindexState() (uint64, []string)
+}
+
+// unchanged reports whether no window and no whole-repository re-index began
+// or ended since the snapshot.
 func (snapshot reindexSnapshot) unchanged() bool {
-	for idx, seq := range snapshot {
+	for idx, seq := range snapshot.files {
 		if now, _ := idx.StructuralReplaceState(); now != seq {
+			return false
+		}
+	}
+	for r, seq := range snapshot.repos {
+		if now, _ := r.RepositoryReindexState(); now != seq {
 			return false
 		}
 	}
 	return true
 }
 
-// safeDeleteReindexWaitHook runs when a delete waits on an in-flight file
-// re-index. Tests use it to end the re-index at that point.
+// safeDeleteReindexWaitHook runs when a delete waits on an open window.
+// Tests use it to end the window at that point.
 var safeDeleteReindexWaitHook func()
 
-// quietReindexSnapshot waits, until deadline, for no indexer to hold files
-// between their eviction and their re-add, and returns the sequences it then
-// saw. A re-index of a caller file empties that file for the gap, so a
-// reference count read there would wrongly allow a delete. Every indexer is
-// watched, and the multi-repository indexer for whole-repository re-indexes:
-// in a multi-repository daemon the caller may live in another repository. A
-// nil snapshot with a nil error means the deadline passed first.
-func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (reindexSnapshot, error) {
-	var indexers []replaceStater
+// quietReindexSnapshot returns the sequences once nothing is in flight. A
+// whole-repository re-index refuses at once; an open window is waited for
+// until deadline, then refused.
+func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (reindexSnapshot, *mcp.CallToolResult, error) {
+	indexers := s.reindexIndexers()
+	var repoReindexers []repositoryReindexer
 	if s.multiIndexer != nil {
-		indexers = append(indexers, s.multiIndexer)
-		for _, prefix := range s.multiIndexer.RepoPrefixes() {
-			if idx := s.multiIndexer.GetIndexer(prefix); idx != nil {
-				indexers = append(indexers, idx)
-			}
-		}
+		repoReindexers = append(repoReindexers, s.multiIndexer)
 	}
-	if s.indexer != nil {
-		indexers = append(indexers, s.indexer)
+	for _, idx := range indexers {
+		repoReindexers = append(repoReindexers, idx)
 	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {
-		snapshot := make(reindexSnapshot, len(indexers))
+		snapshot := reindexSnapshot{
+			files: make(map[*indexer.Indexer]uint64, len(indexers)),
+			repos: make(map[repositoryReindexer]uint64, len(repoReindexers)),
+		}
+		var repos []string
+		for _, r := range repoReindexers {
+			seq, inFlight := r.RepositoryReindexState()
+			snapshot.repos[r] = seq
+			repos = append(repos, inFlight...)
+		}
+		if len(repos) > 0 {
+			return snapshot, repositoryReindexRefusal(repos), nil
+		}
 		var busy <-chan struct{}
 		for _, idx := range indexers {
 			seq, idle := idx.StructuralReplaceState()
-			snapshot[idx] = seq
+			snapshot.files[idx] = seq
 			if busy == nil {
 				busy = idle
 			}
 		}
 		if busy == nil {
-			return snapshot, nil
+			return snapshot, nil, nil
 		}
 		if hook := safeDeleteReindexWaitHook; hook != nil {
 			hook()
@@ -76,9 +121,9 @@ func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (
 		select {
 		case <-busy:
 		case <-timer.C:
-			return nil, nil
+			return snapshot, reindexInFlightRefusal(), nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return snapshot, nil, ctx.Err()
 		}
 	}
 }
@@ -88,63 +133,57 @@ func reindexInFlightRefusal() *mcp.CallToolResult {
 		"a file is being re-indexed; references cannot be counted until it is re-added", "reindex_in_flight")
 }
 
-// unresolvedReferenceKind marks a reference that is an unresolved call site
-// naming the symbol.
-const unresolvedReferenceKind = "unresolved"
+func repositoryReindexRefusal(repos []string) *mcp.CallToolResult {
+	sort.Strings(repos)
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileViewPending,
+		Message:   fmt.Sprintf("repository re-index in flight (%v); references cannot be counted until it finishes", repos),
+		Retriable: true,
+		Data: map[string]any{
+			"reason": "reindex_in_flight", "repositories": repos,
+			"retry_scope": "read_only", "delivery_unknown": false,
+		},
+	})
+}
 
-// unresolvedNameReferences returns the referencing edges parked on an
-// unresolved placeholder for node's name, in any tracked repository, except
-// those from a symbol in skip. Zero resolved incoming edges is not proof of
-// no use while such edges exist: a re-index that changes a symbol's contract
-// restubs its callers onto these placeholders and binds them again only when
-// the forward and incoming resolution runs, which a watcher batch defers to a
-// later catch-up; a caller re-added without reusable resolutions waits there
-// too. Dead-code analysis reads the same placeholders for the same reason.
-func (s *Server) unresolvedNameReferences(g graph.Reader, node *graph.Node, skip map[string]bool) []safeDeleteReference {
-	if node == nil {
-		return nil
+// maxReportedParked bounds the parked references a refusal lists.
+const maxReportedParked = 20
+
+// parkedReferences returns the references a re-index parked off any of ids
+// that still wait to be bound again, from every store the server's indexers
+// write.
+func (s *Server) parkedReferences(ids []string) []indexer.ParkedReference {
+	stores := []graph.Store{s.graph}
+	for _, idx := range s.reindexIndexers() {
+		stores = append(stores, idx.Graph())
 	}
-	ids := graph.UnresolvedNameCandidateIDs(node)
-	if s.multiIndexer != nil {
-		for _, prefix := range s.multiIndexer.RepoPrefixes() {
-			ids = append(ids, graph.UnresolvedNameCandidateIDsForName(node.Name, prefix)...)
-		}
-	}
-	var out []safeDeleteReference
-	seenID := make(map[string]bool, len(ids))
-	seenRef := make(map[safeDeleteReference]bool)
-	for _, id := range ids {
-		if seenID[id] {
+	seen := make(map[graph.Store]bool, len(stores))
+	var out []indexer.ParkedReference
+	for _, store := range stores {
+		// Only a pointer store can key the ledger (indexer.ParkedReferences).
+		if store == nil || reflect.TypeOf(store).Kind() != reflect.Pointer || seen[store] {
 			continue
 		}
-		seenID[id] = true
-		for _, e := range g.GetInEdges(id) {
-			if e == nil || !isReferencingEdgeKind(e.Kind) || e.From == node.ID || skip[e.From] {
-				continue
-			}
-			row := safeDeleteReference{FromID: e.From, Kind: unresolvedReferenceKind, Line: e.Line, FilePath: e.FilePath}
-			if from := g.GetNode(e.From); from != nil {
-				row.FromName = from.Name
-				if row.FilePath == "" {
-					row.FilePath = from.FilePath
-				}
-			}
-			if !seenRef[row] {
-				seenRef[row] = true
-				out = append(out, row)
-			}
+		seen[store] = true
+		for _, id := range ids {
+			out = append(out, indexer.ParkedReferences(store, id)...)
 		}
 	}
 	return out
 }
 
-// cascadeDeleteSet is the target and every cascade member: an unresolved call
-// from a symbol the cascade deletes does not keep another member alive.
-func cascadeDeleteSet(target string, closure []cascadeClosureEntry) map[string]bool {
-	set := make(map[string]bool, len(closure)+1)
-	set[target] = true
-	for _, entry := range closure {
-		set[entry.ID] = true
+func pendingRebindRefusal(parked []indexer.ParkedReference) *mcp.CallToolResult {
+	sites := make([]map[string]any, 0, min(len(parked), maxReportedParked))
+	for _, ref := range parked[:min(len(parked), maxReportedParked)] {
+		sites = append(sites, map[string]any{"from_id": ref.FromID, "kind": string(ref.Kind), "file_path": ref.FilePath, "line": ref.Line})
 	}
-	return set
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileViewPending,
+		Message:   fmt.Sprintf("%d reference(s) a re-index parked are not bound again yet; retry once resolution catches up", len(parked)),
+		Retriable: true,
+		Data: map[string]any{
+			"reason": "references_pending_rebind", "parked_count": len(parked), "parked": sites,
+			"retry_scope": "read_only", "delivery_unknown": false,
+		},
+	})
 }

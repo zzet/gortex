@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"sort"
 	"strings"
 
@@ -113,7 +112,6 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	// EdgeDefines / EdgeMemberOf are skipped (they don't represent
 	// "someone calls this").
 	refs := collectReferencingEdges(g, id)
-	refs = append(refs, s.unresolvedNameReferences(g, node, nil)...)
 	// A call that an edit added and the graph has not read yet blocks the
 	// delete like a graph reference does: a provisional reference here, a
 	// manual patch in propagate mode. The same snapshot labels the answer.
@@ -164,14 +162,6 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 				File: site.File, Line: site.Line, CurrentText: site.Text, Action: "manual", Reason: reason,
 			})
 		}
-		for _, ref := range refs {
-			if ref.Kind == unresolvedReferenceKind {
-				plan = append(plan, callerPatch{
-					File: ref.FilePath, Line: ref.Line, Action: "manual",
-					Reason: "unresolved: a call site the graph has not bound yet names this symbol — patch by hand, or retry once it resolves",
-				})
-			}
-		}
 		manual := countManual(plan)
 		if dryRun {
 			needsRevalidation := false
@@ -208,10 +198,6 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	}
 
 	if len(refs) > 0 && !force && len(propagationPlan) == 0 {
-		hint := "remove every referencing edge first, or pass force=true to override"
-		if slices.ContainsFunc(refs, func(ref safeDeleteReference) bool { return ref.Kind == unresolvedReferenceKind }) {
-			hint = "remove every referencing edge first, or pass force=true to override; an unresolved reference is a call site naming this symbol that the graph has not bound yet, and one a re-index left pending clears once it resolves"
-		}
 		return respond(map[string]any{
 			"status":             "rejected_has_references",
 			"symbol":             id,
@@ -222,7 +208,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			"force":              force,
 			"cascade_mode":       cascadeMode,
 			"cascade_into_tests": cascadeIntoTests,
-			"hint":               hint,
+			"hint":               "remove every referencing edge first, or pass force=true to override",
 		})
 	}
 
@@ -248,14 +234,12 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 				continue
 			}
 			sites := s.provisionalSites(g, gaps, member)
-			unresolved := s.unresolvedNameReferences(g, member, cascadeDeleteSet(id, closure))
-			if len(sites) > 0 || len(unresolved) > 0 {
+			if len(sites) > 0 {
 				members = append(members, entry.ID)
 			}
 			for _, site := range sites {
 				blocked = append(blocked, safeDeleteReference{Kind: "provisional", FilePath: site.File, Line: site.Line})
 			}
-			blocked = append(blocked, unresolved...)
 		}
 		if len(blocked) > 0 {
 			return respond(map[string]any{
@@ -268,7 +252,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 				"force":           force,
 				"cascade_mode":    cascadeMode,
 				"cascade_closure": closure,
-				"hint":            "cascade member(s) " + strings.Join(members, ", ") + " are named by edits the graph has not read yet or by call sites it has not resolved; retry once those publish, or delete without cascade",
+				"hint":            "cascade member(s) " + strings.Join(members, ", ") + " are named in files whose edits the graph has not read yet; retry once those publish, or delete without cascade",
 			})
 		}
 	}
@@ -395,16 +379,15 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 	}
 	defer finishWrites()
-	// The reads below decide the delete. A re-index of a caller file evicts
-	// its rows and re-adds them in two store transactions; a read between
-	// them counts no reference from that file. Take them with no re-index in
-	// that gap, and write nothing if one began or ended while they ran.
-	quiet, err := s.quietReindexSnapshot(ctx, relationWaitDeadline(ctx, takeRequestFreshness(&req)))
+	// The reads below decide the delete. A re-index in flight can hide a
+	// reference from them (safe_delete_reindex_gate.go): take them with none
+	// in flight, and write nothing if one began or ended while they ran.
+	quiet, refusal, err := s.quietReindexSnapshot(ctx, relationWaitDeadline(ctx, takeRequestFreshness(&req)))
 	if err != nil {
 		return nil, err
 	}
-	if quiet == nil {
-		return reindexInFlightRefusal(), nil
+	if refusal != nil {
+		return refusal, nil
 	}
 	currentNode := g.GetNode(id)
 	if currentNode == nil || currentNode.FilePath != node.FilePath {
@@ -413,7 +396,6 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	currentGaps := s.laggingMutationReceipts(ctx)
 	currentProvisional := s.provisionalSites(g, currentGaps, currentNode)
 	currentRefs := collectReferencingEdges(g, id)
-	currentRefs = append(currentRefs, s.unresolvedNameReferences(g, currentNode, nil)...)
 	for _, site := range currentProvisional {
 		currentRefs = append(currentRefs, safeDeleteReference{Kind: "provisional", FilePath: site.File, Line: site.Line})
 	}
@@ -426,10 +408,21 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "cascade membership changed while acquiring the complete source frontier; request a new plan"})
 		}
 		for _, member := range pending[1:] {
-			if len(s.provisionalSites(g, currentGaps, member.node)) > 0 ||
-				len(s.unresolvedNameReferences(g, member.node, cascadeDeleteSet(id, closure))) > 0 {
+			if len(s.provisionalSites(g, currentGaps, member.node)) > 0 {
 				return respond(map[string]any{"status": "rejected_has_references", "symbol": id, "written": false, "hint": "a cascade member gained an unpublished reference; publish it and request a new plan"})
 			}
+		}
+	}
+	// A reference a re-index parked off the target or a cascade member is
+	// not an incoming edge of it until resolution binds it again. force
+	// overrides it like any other reference.
+	if !force {
+		deleting := []string{id}
+		for _, item := range pending[1:] {
+			deleting = append(deleting, item.node.ID)
+		}
+		if parked := s.parkedReferences(deleting); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
 		}
 	}
 	if !quiet.unchanged() {

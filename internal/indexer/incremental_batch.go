@@ -1347,6 +1347,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	if _, fold := idx.foldsResolutionFence(markerBatch); fold && slices.ContainsFunc(stages, func(s *incrementalBatchStage) bool { return closureJSTSPath(s.graphPath) }) {
 		fenceBeforeWrite = func() error { return idx.ensureResolutionFenced(markerBatch) }
 	}
+	// From the restub below, which parks incoming references and records
+	// them (parked_references.go), through the eviction to the AddBatch that
+	// re-adds these files, a reader can see them half replaced. The gate
+	// marks that window (structural_replace_gate.go).
+	endReplace := idx.structuralReplace.begin()
+	defer endReplace()
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {
 		idx.bindingWriteErr = err
@@ -1391,11 +1397,6 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	} else {
 		keep = keptCarriedEdges(carried, view, nodes)
 	}
-	// The eviction and the AddBatch below are separate store transactions;
-	// between them a reader sees these files with no rows. The gate marks
-	// that gap (structural_replace_gate.go).
-	endReplace := idx.structuralReplace.begin()
-	defer endReplace()
 	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
 		idx.bindingWriteErr = err
 		return
@@ -2276,6 +2277,7 @@ func restubIncomingRefsFromViewWithFence(
 		}
 	}
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, reindexes))
+	recordParkedReferences(g, reindexes)
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)

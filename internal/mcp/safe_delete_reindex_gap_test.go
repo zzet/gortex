@@ -338,61 +338,110 @@ func (f *reindexGapFixture) holdWriter(t *testing.T, writer, suffix string, rele
 	return entered
 }
 
-// Given a watcher-style batch that changes Target's signature (b.go's call
-// still compiles), when the batch has re-added a.go and restubbed b.go's call
-// onto Target's unresolved placeholder but not yet resolved it, then a real
-// delete of Target counts that call site as a reference and deletes nothing.
-func TestSafeDeleteCountsACallerParkedOnAnUnresolvedPlaceholder(t *testing.T) {
-	f := newReindexGapFixture(t)
-	release := make(chan struct{})
-	entered := f.holdWriter(t, "structuralBatchAdded", "a.go", release)
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
-	writeGapFile(t, f.a, "package a\n\nfunc Target(xs ...int) int { return len(xs) }\n")
-	done := make(chan error, 1)
-	go func() {
-		_, err := f.idx.IncrementalReindexPaths(filepath.Dir(f.a), []string{f.a})
-		done <- err
-	}()
-	awaitGap(t, entered, "the batch re-adding a.go")
-
-	out := f.delete(t, false)
-	close(release)
-	assert.True(t, f.targetOnDisk(t), "nothing was deleted: %v", out)
-	assert.Equal(t, "rejected_has_references", out["status"], out)
-	refs, _ := out["references"].([]any)
-	require.Len(t, refs, 1, out)
-	assert.Equal(t, unresolvedReferenceKind, refs[0].(map[string]any)["kind"])
-	assert.Equal(t, "b.go", refs[0].(map[string]any)["file_path"])
+// releaseOnce closes release unless it already is.
+func releaseOnce(release chan struct{}) {
 	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(reindexGapBound):
-		t.Fatal("the batch did not finish")
+	case <-release:
+	default:
+		close(release)
 	}
+}
+
+// Given a batch that changes Target's signature (the call still compiles),
+// held after it re-added a.go (or later, in its deferred resolver catch-up)
+// with b.go's call parked on a placeholder (in the cross-repository case the
+// Go module one, unresolved::extern::example.com/a::Target), when Target is
+// deleted for real, then the delete refuses with a retriable error naming the
+// parked call and deletes nothing. Once resolution binds the call again the
+// delete sees it as a reference.
+func TestSafeDeleteRefusesWhileACallerIsParkedForRebind(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newFixture func(*testing.T) *reindexGapFixture
+		writer     string
+	}{
+		{"single repository", newReindexGapFixture, "structuralBatchAdded"},
+		{"cross repository", newCrossRepoReindexGapFixture, "structuralBatchAdded"},
+		{"single repository, deferred catch-up", newReindexGapFixture, "resolverCatchup"},
+		{"cross repository, deferred catch-up", newCrossRepoReindexGapFixture, "resolverCatchup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.newFixture(t)
+			owner := f.s.indexer
+			if f.s.multiIndexer != nil {
+				owner = f.s.multiIndexer.GetIndexer("repo-a")
+			}
+			release := make(chan struct{})
+			entered := f.holdWriter(t, tc.writer, "a.go", release)
+			t.Cleanup(func() { releaseOnce(release) })
+			writeGapFile(t, f.a, "package a\n\nfunc Target(xs ...int) int { return len(xs) }\n")
+			done := make(chan error, 1)
+			go func() {
+				_, err := owner.IncrementalReindexPaths(filepath.Dir(f.a), []string{f.a})
+				done <- err
+			}()
+			awaitGap(t, entered, "the batch re-adding a.go")
+
+			out := f.delete(t, false)
+			releaseOnce(release)
+			assert.True(t, f.targetOnDisk(t), "nothing was deleted: %v", out)
+			assert.Equal(t, true, out["retriable"], out)
+			data, _ := out["data"].(map[string]any)
+			require.NotNil(t, data, out)
+			assert.Equal(t, "references_pending_rebind", data["reason"])
+			assert.EqualValues(t, 1, data["parked_count"])
+			parked, _ := data["parked"].([]any)
+			require.Len(t, parked, 1)
+			assert.True(t, strings.HasSuffix(parked[0].(map[string]any)["file_path"].(string), "b.go"), parked)
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(reindexGapBound):
+				t.Fatal("the batch did not finish")
+			}
+			assert.Empty(t, indexer.ParkedReferences(f.s.graph, f.target), "resolution bound the call again")
+			assert.Equal(t, "rejected_has_references", f.delete(t, false)["status"])
+		})
+	}
+}
+
+// Given an unrelated Python call x.Close() on a receiver the graph cannot
+// type, which stays on unresolved::*.Close for good, when an unused T.Close is deleted with
+// no re-index in flight, then it is deleted: an unresolved call that merely
+// shares the name does not block it.
+func TestSafeDeleteIgnoresAnUnrelatedSameNameUnresolvedCall(t *testing.T) {
+	dir := t.TempDir()
+	writeGapFile(t, filepath.Join(dir, "go.mod"), "module example.com/a\n\ngo 1.22\n")
+	writeGapFile(t, filepath.Join(dir, "a.go"), "package a\n\ntype T struct{}\n\nfunc (T) Close() error { return nil }\n")
+	writeGapFile(t, filepath.Join(dir, "b.py"), "def use(x):\n    x.Close()\n")
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	var parkedOnName int
+	for _, id := range graph.UnresolvedNameCandidateIDsForName("Close", "") {
+		parkedOnName += len(g.GetInEdges(id))
+	}
+	require.Positive(t, parkedOnName, "the fixture needs an unresolved same-name call")
+	s := &Server{indexer: idx, graph: g, session: newSessionState(), tokenStats: &tokenStats{},
+		symHistory: &symbolHistory{entries: make(map[string][]SymbolModification)}, sessions: newSessionMap(), toolScopes: newScopeRegistry()}
+	out := callSafeDelete(t, s, map[string]any{"id": "a.go::T.Close", "dry_run": false})
+	assert.Equal(t, "deleted", out["status"], out)
 }
 
 // Given the daemon's multi-repository indexer re-indexing all of repo-b, the
 // repository holding the only call to repo-a's Target, when the re-index has
 // evicted repo-b and not yet rebuilt it, then a real delete of Target refuses
-// with a retriable error and deletes nothing; once the re-index finishes the
-// delete sees the reference.
+// at once, naming repo-b, without waiting, and deletes nothing; once the
+// re-index finishes the delete sees the reference.
 func TestSafeDeleteRefusesDuringAWholeRepositoryReindex(t *testing.T) {
 	f := newCrossRepoReindexGapFixture(t)
 	release := make(chan struct{})
 	entered := f.holdWriter(t, "repository", "repo-b", release)
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
+	t.Cleanup(func() { releaseOnce(release) })
+	waited := false
+	safeDeleteReindexWaitHook = func() { waited = true }
+	t.Cleanup(func() { safeDeleteReindexWaitHook = nil })
 	done := make(chan error, 1)
 	go func() {
 		_, err := f.s.multiIndexer.IndexRepo("repo-b")
@@ -402,8 +451,9 @@ func TestSafeDeleteRefusesDuringAWholeRepositoryReindex(t *testing.T) {
 
 	out := f.delete(t, false)
 	assert.True(t, f.targetOnDisk(t), "nothing was deleted: %v", out)
-	assert.Equal(t, map[string]any{"reason": "reindex_in_flight", "retry_scope": "read_only", "delivery_unknown": false}, out["data"], out)
-	close(release)
+	assert.False(t, waited, "a repository re-index refuses without waiting")
+	assert.Equal(t, map[string]any{"reason": "reindex_in_flight", "repositories": []any{"repo-b"}, "retry_scope": "read_only", "delivery_unknown": false}, out["data"], out)
+	releaseOnce(release)
 	select {
 	case err := <-done:
 		require.NoError(t, err)

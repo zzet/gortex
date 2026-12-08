@@ -87,11 +87,11 @@ type repositoryUntrackState struct {
 
 // MultiIndexer orchestrates indexing across multiple repositories.
 type MultiIndexer struct {
-	// structuralReplace marks a whole-repository re-index between its
+	// repositoryReindex marks a whole-repository re-index between its
 	// eviction and the end of its rebuild (structural_replace_gate.go). The
 	// rebuild runs on a fresh per-repository Indexer that is not installed
-	// yet, so its own gate is not visible to readers.
-	structuralReplace   structuralReplaceGate
+	// yet, so its own gates are not visible to readers.
+	repositoryReindex   repositoryReindexGate
 	graph               graph.Store
 	relationsPending    atomic.Bool // restart batch has not published its shared resolver tail
 	contractCoreRuntime atomic.Pointer[ContractCoreRuntimeHooks]
@@ -3397,7 +3397,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string) (*IndexResult, error) {
 	// From the eviction until the rebuild has re-added and resolved the
 	// repository, its files have no rows: mark that gap for readers that
 	// must not act on it.
-	endReplace := mi.structuralReplace.begin()
+	endReplace := mi.repositoryReindex.begin(repoPrefix)
 	defer endReplace()
 	restubGoModuleRepoIncoming(mi.graph, repoPrefix)
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {

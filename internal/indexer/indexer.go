@@ -223,9 +223,11 @@ type deferredPassAttempt struct {
 type Indexer struct {
 	pendingColdManifests *coldManifestCensus
 	deferredAttempt      *deferredPassAttempt
-	// structuralReplace marks a file re-index between its eviction and its
-	// re-add (structural_replace_gate.go).
+	// structuralReplace marks a file re-index between its restub and its
+	// re-add, repositoryReindex a whole-repository rebuild
+	// (structural_replace_gate.go).
 	structuralReplace structuralReplaceGate
+	repositoryReindex repositoryReindexGate
 
 	graph graph.Store
 	// primaryWatcherWriteIntent is captured from the original durable store at
@@ -3674,7 +3676,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// the prefix remain queryable through their catalog pointers.
 			// From here until the drain returns the repository's rows are
 			// evicted or partly re-added (structural_replace_gate.go).
-			endReplace := idx.structuralReplace.begin()
+			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
 			if idx.repositoryMutationOwner != nil {
 				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
@@ -5535,7 +5537,16 @@ func (idx *Indexer) indexFile(
 	var renamedRequireCallers []string
 	deferredResolverCatchup := markerBatch != nil && markerBatch.deferResolverCatchup
 	var oldFTSNodeIDs []string
+	// From the restub in prepareEviction, through the eviction, to the
+	// AddBatch that re-adds the file, a reader can see it half replaced: its
+	// incoming references parked and then its own rows gone. The gate marks
+	// that window for readers that must not act on it
+	// (structural_replace_gate.go); every exit ends it.
+	endReplace := func() {}
+	defer func() { endReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
+		endReplace()
+		endReplace = idx.structuralReplace.begin()
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error
@@ -5585,15 +5596,7 @@ func (idx *Indexer) indexFile(
 		}
 		return nil
 	}
-	// The eviction below and the AddBatch that re-adds the file are separate
-	// store transactions. The gate marks that gap for readers that must not
-	// act on a file with no rows (structural_replace_gate.go); every exit
-	// ends it.
-	endReplace := func() {}
-	defer func() { endReplace() }()
 	evictExisting := func(freshNodes []*graph.Node) {
-		endReplace()
-		endReplace = idx.structuralReplace.begin()
 		// The native symbol backend's Remove is a no-op. Explicitly delete
 		// stale ordinary documents; contract lifetime follows its owners.
 		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
@@ -6616,7 +6619,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
-	markerBatch.recordDropped(graph.ApplyEdgeReindexes(idx.graph, batch))
+	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
