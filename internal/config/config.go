@@ -917,7 +917,7 @@ type IndexConfig struct {
 	// dropped with it. Unreal Engine reflection and export macros are
 	// handled without configuration. Empty by default. Configured under
 	// `index.cpp_ignore_macros` in .gortex.yaml.
-	CppIgnoreMacros []string `mapstructure:"cpp_ignore_macros" yaml:"cpp_ignore_macros,omitempty"`
+	CppIgnoreMacros []string `mapstructure:"cpp_ignore_macros" yaml:"cpp_ignore_macros,omitempty" json:",omitempty"`
 	// ExtractorPlugins registers external post-parse extractor passes —
 	// the "add a custom extractor without forking Gortex" entry point.
 	// Each spec names a language + file extensions and an external

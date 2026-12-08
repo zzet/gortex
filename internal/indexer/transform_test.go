@@ -161,7 +161,7 @@ func requireBin(t *testing.T, name string) {
 // lost; with it the class and its member are indexed.
 func TestIndex_CppIgnoreMacros(t *testing.T) {
 	dir := t.TempDir()
-	src := "class MYLIB_EXPORT Widget {\npublic:\n  int size() { return 1; }\n};\n"
+	src := "class MYLIB_VISIBLE Widget {\npublic:\n  int size() { return 1; }\n};\n"
 	writeFile(t, filepath.Join(dir, "widget.hpp"), src)
 
 	index := func(macros []string) *graph.Graph {
@@ -179,12 +179,36 @@ func TestIndex_CppIgnoreMacros(t *testing.T) {
 	g := index(nil)
 	require.Empty(t, g.FindNodesByName("Widget"), "without the setting the class head is unreadable")
 
-	g = index([]string{"MYLIB_EXPORT"})
-	require.Empty(t, g.FindNodesByName("MYLIB_EXPORT"))
+	g = index([]string{"MYLIB_VISIBLE"})
+	require.Empty(t, g.FindNodesByName("MYLIB_VISIBLE"))
 	widgets := g.FindNodesByName("Widget")
 	require.Len(t, widgets, 1)
 	require.Equal(t, 1, widgets[0].StartLine)
 	require.Equal(t, 4, widgets[0].EndLine)
+	require.NotEmpty(t, g.FindNodesByName("size"))
+}
+
+// The pass runs before extraction is handed to a crash-isolation worker,
+// so isolated parses see the blanked bytes too.
+func TestIndex_CppIgnoreMacrosCrashIsolation(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "1")
+	t.Setenv(crashWorkerEnv, "1")
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "widget.hpp"), "class MYLIB_VISIBLE Widget {\npublic:\n  int size() { return 1; }\n};\n")
+
+	g := graph.New()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewCppExtractor())
+	cfg := config.Default().Index
+	cfg.Workers = 1
+	cfg.CppIgnoreMacros = []string{"MYLIB_VISIBLE"}
+	idx := New(g, reg, cfg, zap.NewNop())
+	t.Cleanup(idx.Close)
+	require.True(t, idx.crashIsolationEnabled())
+	result, err := idx.Index(dir)
+	require.NoError(t, err)
+	require.Equal(t, 0, result.QuarantinedFiles)
+	require.Len(t, g.FindNodesByName("Widget"), 1)
 	require.NotEmpty(t, g.FindNodesByName("size"))
 }
 

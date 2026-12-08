@@ -92,11 +92,11 @@ private:
 // specifier between them, used to drop the class.
 func TestCppExtractor_UnrealGeneratedBodyBeforeMember(t *testing.T) {
 	src := `UCLASS(MinimalAPI)
-class UShooterStatics : public UBlueprintFunctionLibrary
+class UShooterStatics : public UShooterLibraryBase
 {
 	GENERATED_UCLASS_BODY()
-	UFUNCTION(BlueprintPure, Category = "Game", meta = (WorldContext = "WorldContextObject"))
-	static ENGINE_API class AGameStateBase* GetGameState(const UObject* WorldContextObject);
+	UFUNCTION(BlueprintPure, Category = "Game", meta = (WorldContext = "Context"))
+	static ENGINE_API class AMatchState* FindMatchState(const UObject* Context);
 
 	UFUNCTION(BlueprintCallable)
 	static ENGINE_API int32 Count() { return 0; }
@@ -105,7 +105,7 @@ class UShooterStatics : public UBlueprintFunctionLibrary
 	types, edges := cppTypesByName(t, "Statics.h", src)
 	assertCppType(t, types, "UShooterStatics", "class", 2, 10)
 	assert.NotContains(t, types, "ENGINE_API")
-	assert.NotContains(t, types, "AGameStateBase", "an elaborated return type declares no type")
+	assert.NotContains(t, types, "AMatchState", "an elaborated return type declares no type")
 	assert.Equal(t, "Statics.h::UShooterStatics", cppMemberOwners(edges)["Statics.h::UShooterStatics.Count"])
 }
 
@@ -261,6 +261,28 @@ public:
 	assertCppType(t, types, "AFinal", "class", 14, 16)
 	assertCppType(t, types, "EOrigin", "enum", 17, 17)
 	assertCppType(t, types, "FNested", "struct", 21, 26)
+}
+
+// Export macros that do not end in _API (Qt, CMake GenerateExportHeader)
+// follow the same head rule.
+func TestCppExtractor_OtherExportMacroHeads(t *testing.T) {
+	src := `class MYLIB_EXPORT Widget {
+public:
+  int size() { return 1; }
+};
+class Q_CORE_EXPORT QThing : public QBase, public QOther
+{
+};
+struct DLLEXPORT Plain final {};
+class EXPORTED_FLAG value{1};
+`
+	types, _ := cppTypesByName(t, "widget.hpp", src)
+	assertCppType(t, types, "Widget", "class", 1, 4)
+	assertCppType(t, types, "QThing", "class", 5, 7)
+	assertCppType(t, types, "Plain", "struct", 8, 8)
+	assert.NotContains(t, types, "MYLIB_EXPORT")
+	assert.NotContains(t, types, "Q_CORE_EXPORT")
+	assert.NotContains(t, types, "value")
 }
 
 // Macro names in comments, literals and preprocessor lines are left alone,

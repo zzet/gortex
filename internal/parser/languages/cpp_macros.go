@@ -140,10 +140,10 @@ func MaskCppMacros(src []byte, names []string) []byte {
 
 // scanCppMacros runs the extractor's built-in macro handling: the Unreal
 // preset on files that carry an Unreal marker, and the export macro rule on
-// files that mention `_API`.
+// files that mention `_API` or `EXPORT`.
 func scanCppMacros(src []byte) cppMacroScan {
 	unreal := isUnrealSource(src)
-	if !unreal && !bytes.Contains(src, []byte("_API")) {
+	if !unreal && !bytes.Contains(src, []byte("_API")) && !bytes.Contains(src, []byte("EXPORT")) {
 		return cppMacroScan{}
 	}
 	return scanCppMacrosWith(src, nil, unreal, true)
@@ -158,10 +158,15 @@ func isUnrealSource(src []byte) bool {
 	return false
 }
 
-// isCppExportMacro reports whether tok has the MODULE_API shape: upper case,
-// digits and underscores, ending in _API with something before it.
+// isCppExportMacro reports whether tok has the shape of a symbol export
+// macro: upper case, digits and underscores, and either ending in _API with
+// something before it (MODULE_API) or containing EXPORT (MYLIB_EXPORT,
+// Q_CORE_EXPORT, DLLEXPORT).
 func isCppExportMacro(tok string) bool {
-	if len(tok) <= len("_API") || !strings.HasSuffix(tok, "_API") || tok[0] < 'A' || tok[0] > 'Z' {
+	if tok == "" || tok[0] < 'A' || tok[0] > 'Z' {
+		return false
+	}
+	if !(len(tok) > len("_API") && strings.HasSuffix(tok, "_API")) && !strings.Contains(tok, "EXPORT") {
 		return false
 	}
 	for i := 0; i < len(tok); i++ {
