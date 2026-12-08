@@ -64,3 +64,78 @@ func TestEnrichImplementsConfirmsOnlyMethodSetMatches(t *testing.T) {
 	assert.Equal(t, 0.5, byFrom[badID].Confidence, "a type without Run must not be confirmed")
 	assert.NotEqual(t, "go-types", byFrom[badID].Meta["semantic_source"])
 }
+
+// Given heuristic implements edges from an interface that embeds another
+// (Ext embeds Base), and into a generic interface (Getter[T]) from a generic
+// type (Box[T]) and from a type whose method fixes T (IntBox), when the pass
+// runs, then go/types verifies and confirms each of them, while a type with
+// the right method name but the wrong signature (StrBox against Sized) stays
+// heuristic. No interface-to-interface edge is added where none existed.
+func TestEnrichImplementsConfirmsEmbeddedAndGenericInterfaces(t *testing.T) {
+	root := resolvedTempDir(t)
+	writeGoMod(t, root, "example.com/generic")
+	writeFile(t, root, "main.go", `package main
+
+type Base interface{ Close() error }
+
+type Ext interface {
+	Base
+	Name() string
+}
+
+type Getter[T any] interface{ Get() T }
+
+type Box[T any] struct{ v T }
+
+func (b Box[T]) Get() T { return b.v }
+
+type IntBox struct{}
+
+func (IntBox) Get() int { return 1 }
+
+type Sized interface{ Size() int }
+
+type StrBox struct{}
+
+func (StrBox) Size() string { return "" }
+
+type Other interface{ Close() error }
+`)
+	node := func(name string, kind graph.NodeKind, line int) *graph.Node {
+		return &graph.Node{ID: "main.go::" + name, Kind: kind, Name: name, FilePath: "main.go", StartLine: line, EndLine: line, Language: "go"}
+	}
+	g := graph.New()
+	for _, n := range []*graph.Node{
+		node("Base", graph.KindInterface, 3), node("Ext", graph.KindInterface, 5),
+		node("Getter", graph.KindInterface, 10), node("Box", graph.KindType, 12),
+		node("IntBox", graph.KindType, 16), node("Sized", graph.KindInterface, 20),
+		node("StrBox", graph.KindType, 22), node("Other", graph.KindInterface, 26),
+	} {
+		g.AddNode(n)
+	}
+	heuristic := [][2]string{{"Ext", "Base"}, {"Box", "Getter"}, {"IntBox", "Getter"}, {"StrBox", "Sized"}}
+	for _, pair := range heuristic {
+		g.AddEdge(&graph.Edge{From: "main.go::" + pair[0], To: "main.go::" + pair[1], Kind: graph.EdgeImplements, FilePath: "main.go", Confidence: 0.5})
+	}
+
+	_, err := newTestProvider(t).Enrich(g, root)
+	require.NoError(t, err)
+
+	implements := func(from, to string) *graph.Edge {
+		for _, e := range g.GetOutEdges("main.go::" + from) {
+			if e.Kind == graph.EdgeImplements && e.To == "main.go::"+to {
+				return e
+			}
+		}
+		return nil
+	}
+	for _, pair := range heuristic[:3] {
+		edge := implements(pair[0], pair[1])
+		require.NotNil(t, edge, "%s -> %s", pair[0], pair[1])
+		assert.Equal(t, 1.0, edge.Confidence, "%s -> %s is verified", pair[0], pair[1])
+		assert.Equal(t, "go-types", edge.Meta["semantic_source"])
+	}
+	assert.Equal(t, 0.5, implements("StrBox", "Sized").Confidence, "Size() string does not satisfy Size() int")
+	assert.Nil(t, implements("Ext", "Other"), "a method-set superset between interfaces adds no edge")
+	assert.Nil(t, implements("Base", "Other"))
+}

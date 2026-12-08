@@ -1242,8 +1242,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	stampPlanDur := time.Since(stampPlanStart)
 	implementsPlanStart := time.Now()
 	interfaceIDs := implementationInterfaceIDs(objToNode, nodesByID)
-	missingPairs := missingImplementationPairs(objToNode, nodesByID)
-	verifiedPairs := implementationPairSet(missingPairs)
+	missingPairs, embeddedPairs := verifiedImplementationPairs(objToNode, nodesByID)
+	verifiedPairs := implementationPairSet(missingPairs, embeddedPairs)
 	implementsPlanDur := time.Since(implementsPlanStart)
 
 	// A checkout pass's handle carries only the files its generation
@@ -2828,14 +2828,16 @@ func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string, v
 
 func (p *Provider) enrichImplements(g graph.Store, objToNode map[types.Object]string, nodesByID map[string]*graph.Node) int {
 	return p.enrichImplementsByIDs(g, implementationInterfaceIDs(objToNode, nodesByID),
-		implementationPairSet(missingImplementationPairs(objToNode, nodesByID)))
+		implementationPairSet(verifiedImplementationPairs(objToNode, nodesByID)))
 }
 
 // implementationPairSet indexes the go/types-verified implementation pairs.
-func implementationPairSet(pairs []implementationPair) map[implementationPair]struct{} {
-	set := make(map[implementationPair]struct{}, len(pairs))
-	for _, pair := range pairs {
-		set[pair] = struct{}{}
+func implementationPairSet(lists ...[]implementationPair) map[implementationPair]struct{} {
+	set := make(map[implementationPair]struct{})
+	for _, pairs := range lists {
+		for _, pair := range pairs {
+			set[pair] = struct{}{}
+		}
 	}
 	return set
 }
@@ -2858,28 +2860,46 @@ type implementationPair struct {
 }
 
 func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) []implementationPair {
-	// Collect interfaces and concrete types. Concrete method names form a cheap,
-	// lossless prefilter: exact go/types checks still decide every edge.
+	pairs, _ := verifiedImplementationPairs(objToNode, nodesByID)
+	return pairs
+}
+
+// verifiedImplementationPairs returns the (type, interface) pairs go/types
+// verifies, and separately the (interface, interface) pairs where the first
+// interface's method set covers the second's (an interface that embeds
+// another). Both confirm an existing heuristic edge; only the first adds a
+// missing one, since a method-set superset between two interfaces is not a
+// declared relation. A generic interface is checked against its
+// instantiations with type arguments the source's own type parameters or
+// method signatures supply (implementsInterface).
+func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) (pairs, embedded []implementationPair) {
+	// Collect interfaces and the types to check against them. Method names
+	// form a cheap, lossless prefilter: exact go/types checks still decide
+	// every edge.
 	type ifaceEntry struct {
 		nodeID string
+		named  *types.Named // nil for an alias of an unnamed interface
 		iface  *types.Interface
 	}
-	type concreteEntry struct {
+	type sourceEntry struct {
 		nodeID      string
 		typ         types.Type
 		pointer     types.Type
 		methodNames map[string]struct{}
+		isInterface bool
 	}
 
 	var ifaces []ifaceEntry
-	var concretes []concreteEntry
+	var sources []sourceEntry
 
 	for obj, nodeID := range objToNode {
 		tn, ok := obj.(*types.TypeName)
 		if !ok {
 			continue
 		}
-		if iface, ok := tn.Type().Underlying().(*types.Interface); ok {
+		typ := tn.Type()
+		pointer := types.NewPointer(typ)
+		if iface, ok := typ.Underlying().(*types.Interface); ok {
 			// Kind gate — see implementsInterfaceNode: an interface object
 			// mis-mapped onto a non-interface node (a signature-line param)
 			// must never enter this list, or an empty interface fans out an
@@ -2887,38 +2907,38 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 			if !implementsInterfaceNode(nodesByID, nodeID) {
 				continue
 			}
-			ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, iface: iface.Complete()})
-		} else {
-			if !implementsConcreteNode(nodesByID, nodeID) {
-				continue
-			}
-			typ := tn.Type()
-			pointer := types.NewPointer(typ)
-			concretes = append(concretes, concreteEntry{
-				nodeID:      nodeID,
-				typ:         typ,
-				pointer:     pointer,
-				methodNames: implementationMethodNames(typ, pointer),
-			})
+			named, _ := types.Unalias(typ).(*types.Named)
+			ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, named: named, iface: iface.Complete()})
+			sources = append(sources, sourceEntry{nodeID: nodeID, typ: typ, pointer: pointer,
+				methodNames: implementationMethodNames(typ, pointer), isInterface: true})
+			continue
 		}
+		if !implementsConcreteNode(nodesByID, nodeID) {
+			continue
+		}
+		sources = append(sources, sourceEntry{
+			nodeID:      nodeID,
+			typ:         typ,
+			pointer:     pointer,
+			methodNames: implementationMethodNames(typ, pointer),
+		})
 	}
 
-	// Index each method name to the concrete types that expose it on T or *T.
-	// For every interface, seed exact checks from its rarest required method.
-	// Empty interfaces still require checking every concrete type.
+	// Index each method name to the sources that expose it on T or *T. For
+	// every interface, seed exact checks from its rarest required method.
+	// Empty interfaces still require checking every source.
 	byMethod := make(map[string][]int)
-	allConcreteIndexes := make([]int, len(concretes))
-	for concreteIndex, concrete := range concretes {
-		allConcreteIndexes[concreteIndex] = concreteIndex
-		for methodName := range concrete.methodNames {
-			byMethod[methodName] = append(byMethod[methodName], concreteIndex)
+	allSourceIndexes := make([]int, len(sources))
+	for sourceIndex, source := range sources {
+		allSourceIndexes[sourceIndex] = sourceIndex
+		for methodName := range source.methodNames {
+			byMethod[methodName] = append(byMethod[methodName], sourceIndex)
 		}
 	}
 
-	var pairs []implementationPair
 	for _, ifaceEntry := range ifaces {
 		requiredNames := make([]string, 0, ifaceEntry.iface.NumMethods())
-		candidateIndexes := allConcreteIndexes
+		candidateIndexes := allSourceIndexes
 		for methodIndex := 0; methodIndex < ifaceEntry.iface.NumMethods(); methodIndex++ {
 			methodName := ifaceEntry.iface.Method(methodIndex).Name()
 			requiredNames = append(requiredNames, methodName)
@@ -2927,19 +2947,19 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 				candidateIndexes = nil
 				break
 			}
-			if len(candidateIndexes) == len(allConcreteIndexes) || len(methodCandidates) < len(candidateIndexes) {
+			if len(candidateIndexes) == len(allSourceIndexes) || len(methodCandidates) < len(candidateIndexes) {
 				candidateIndexes = methodCandidates
 			}
 		}
 
-		for _, concreteIndex := range candidateIndexes {
-			concrete := concretes[concreteIndex]
-			if concrete.nodeID == ifaceEntry.nodeID {
+		for _, sourceIndex := range candidateIndexes {
+			source := sources[sourceIndex]
+			if source.nodeID == ifaceEntry.nodeID {
 				continue
 			}
 			containsAllMethodNames := true
 			for _, methodName := range requiredNames {
-				if _, ok := concrete.methodNames[methodName]; !ok {
+				if _, ok := source.methodNames[methodName]; !ok {
 					containsAllMethodNames = false
 					break
 				}
@@ -2947,12 +2967,105 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 			if !containsAllMethodNames {
 				continue
 			}
-			if types.Implements(concrete.typ, ifaceEntry.iface) || types.Implements(concrete.pointer, ifaceEntry.iface) {
-				pairs = append(pairs, implementationPair{from: concrete.nodeID, to: ifaceEntry.nodeID})
+			if !implementsInterface(source.typ, source.pointer, ifaceEntry.named, ifaceEntry.iface, requiredNames) {
+				continue
+			}
+			pair := implementationPair{from: source.nodeID, to: ifaceEntry.nodeID}
+			if source.isInterface {
+				embedded = append(embedded, pair)
+			} else {
+				pairs = append(pairs, pair)
 			}
 		}
 	}
-	return pairs
+	return pairs, embedded
+}
+
+// maxInterfaceTypeArgCandidates bounds the type arguments implementsInterface
+// tries per type parameter of a generic interface.
+const maxInterfaceTypeArgCandidates = 8
+
+// implementsInterface reports whether typ or pointer implements iface. For a
+// generic interface (named carries type parameters) it also tries the
+// instantiations whose type arguments are typ's own type parameters, in
+// order (Box[T] against Getter[T]), or, for an interface with one or two
+// type parameters, the types in the signatures of typ's methods that the
+// interface names (IntBox's Get() int against Getter[int]). Each candidate is
+// decided by types.Implements, so a match is always a real implementation.
+func implementsInterface(typ, pointer types.Type, named *types.Named, iface *types.Interface, methodNames []string) bool {
+	if types.Implements(typ, iface) || types.Implements(pointer, iface) {
+		return true
+	}
+	if named == nil || named.TypeParams().Len() == 0 {
+		return false
+	}
+	arity := named.TypeParams().Len()
+	try := func(args []types.Type) bool {
+		inst, err := types.Instantiate(nil, named, args, true)
+		if err != nil {
+			return false
+		}
+		instIface, ok := inst.Underlying().(*types.Interface)
+		return ok && (types.Implements(typ, instIface) || types.Implements(pointer, instIface))
+	}
+	if own, ok := types.Unalias(typ).(*types.Named); ok && own.TypeParams().Len() == arity {
+		args := make([]types.Type, arity)
+		for i := range arity {
+			args[i] = own.TypeParams().At(i)
+		}
+		if try(args) {
+			return true
+		}
+	}
+	if arity > 2 {
+		return false
+	}
+	var candidates []types.Type
+	add := func(t types.Type) {
+		if len(candidates) >= maxInterfaceTypeArgCandidates {
+			return
+		}
+		for _, c := range candidates {
+			if types.Identical(c, t) {
+				return
+			}
+		}
+		candidates = append(candidates, t)
+	}
+	methodSet := types.NewMethodSet(pointer)
+	for _, name := range methodNames {
+		for i := 0; i < methodSet.Len(); i++ {
+			fn, ok := methodSet.At(i).Obj().(*types.Func)
+			if !ok || fn.Name() != name {
+				continue
+			}
+			sig, ok := fn.Type().(*types.Signature)
+			if !ok {
+				continue
+			}
+			for _, tuple := range []*types.Tuple{sig.Params(), sig.Results()} {
+				for j := 0; j < tuple.Len(); j++ {
+					add(tuple.At(j).Type())
+				}
+			}
+		}
+	}
+	if arity == 1 {
+		for _, c := range candidates {
+			if try([]types.Type{c}) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, a := range candidates {
+		for _, b := range candidates {
+			if try([]types.Type{a, b}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *Provider) addMissingImplementationPairs(g graph.Store, pairs []implementationPair, nodesByID map[string]*graph.Node) int {
