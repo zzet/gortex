@@ -26,6 +26,8 @@ The core registry (`internal/semantic/lsp/registry.go`):
 | `tsgo`                       | `tsgo --lsp`                     | typescript, javascript      | 5                |
 | `typescript-language-server` | `typescript-language-server`     | typescript, javascript      | 6                |
 | `pyright`                    | `pyright-langserver`             | python                      | 5                |
+| `pyrefly`                    | `pyrefly lsp`                    | python                      | 6                |
+| `ty`                         | `ty server`                      | python                      | 7                |
 | `rust-analyzer`              | `rust-analyzer`                  | rust                        | 5                |
 | `clangd`                     | `clangd --background-index`      | c, c++, objc, objc++        | 5                |
 | `jdtls`                      | `jdtls`                          | java                        | 6                |
@@ -59,7 +61,28 @@ native-Go TypeScript compiler's LSP mode — is the default TS/JS winner
 when its binary is on `PATH` (one native process instead of a
 node + tsserver + typingsInstaller tree); `typescript-language-server`
 serves wherever `tsgo` is missing or fails to spawn. The same rule
-gives `.py` a `pyrefly` fallback when `pyright` is not installed.
+gives `.py` a `pyrefly` fallback when `pyright` is not installed, and a
+`ty` fallback after that. `ty` (Astral's Python type checker) is ranked
+last so installing it never changes routing for a machine that already
+has `pyright` or `pyrefly`. The `pyright` spec counts as installed when
+only one of its alternates (`jedi-language-server`, `pylsp`) is on
+`PATH`, so those still win over `ty`.
+
+To make `ty` the Python server while `pyright` is also installed, disable
+`pyright` (`GORTEX_LSP_DISABLE=pyright`, or `enabled: false` under its
+`semantic.providers` entry). Raising `ty`'s `priority` in `.gortex.yaml`
+moves only the index-time enrichment pass to `ty`; query-time requests
+can still start `pyright`, because extension routing follows the
+built-in order above.
+
+`ty` and other servers built on incremental query engines cancel every
+in-flight request when an open document changes and answer it with
+`ContentModified` (`-32801`). Gortex resends read-only requests
+(`textDocument/*`, call and type hierarchy, `workspace/symbol`) up to
+three times when that happens. `ty` keeps the `didOpen` / `didClose`
+document lifecycle: it does not notice on-disk edits to a file that was
+never opened, so `GORTEX_LSP_OPEN_DOCS=off` would let it answer from
+stale text.
 
 `clangd` is the one server that needs a compilation database for full
 enrichment. Point it at a `compile_commands.json` (or a `compile_flags.txt`
@@ -123,6 +146,7 @@ rustup component add rust-analyzer
 
 # Python (pick one)
 npm install -g pyright            # recommended
+uv tool install ty                # alt (ty server)
 pip install jedi-language-server  # alt
 pip install python-lsp-server     # alt (pylsp)
 
