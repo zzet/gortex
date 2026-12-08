@@ -465,10 +465,20 @@ func splitCppMacroArgs(b []byte) []string {
 	return append(args, string(b[last:]))
 }
 
+// maxCppMacroArgsLen caps how far matchCppParen looks for the closing
+// parenthesis. The longest argument list in the Unreal Engine sources and a
+// large game project is about 1.1 KiB, so the cap is far above real code; it
+// keeps malformed input with many unclosed invocations linear.
+const maxCppMacroArgsLen = 8 << 10
+
 // matchCppParen returns the index of the ')' closing the '(' at open, or -1.
 // Parentheses inside comments and literals do not count, and the search stops
-// at a preprocessor line so a broken invocation cannot swallow the file.
+// at a preprocessor line, or maxCppMacroArgsLen bytes after open, so a broken
+// invocation cannot swallow the file.
 func matchCppParen(src []byte, open int) int {
+	if len(src)-open > maxCppMacroArgsLen {
+		src = src[:open+maxCppMacroArgsLen]
+	}
 	depth := 0
 	for i := open; i < len(src); {
 		c := src[i]

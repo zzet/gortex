@@ -2,6 +2,7 @@ package languages
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -492,5 +493,27 @@ class BENCH_API ABenchActor : public ABenchBase, public IBenchFirst, public IBen
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, _ = e.Extract("Bench.h", src)
+	}
+}
+
+// An argument list that does not close within maxCppMacroArgsLen bytes is
+// treated as unclosed, so malformed input cannot make the scan quadratic.
+func TestScanCppMacros_ArgumentListCap(t *testing.T) {
+	long := "UPROPERTY(meta = (ToolTip = \"" + strings.Repeat("x", maxCppMacroArgsLen) + "\"))\nint32 A;\n"
+	scan := scanCppMacros([]byte("#include \"A.generated.h\"\n" + long))
+	assert.Nil(t, scan.masked, "an over-long argument list is left alone")
+
+	ok := "UPROPERTY(meta = (ToolTip = \"" + strings.Repeat("x", 2048) + "\"))\nint32 A;\n"
+	scan = scanCppMacros([]byte("#include \"A.generated.h\"\n" + ok))
+	require.NotNil(t, scan.masked)
+	assert.True(t, strings.HasSuffix(string(scan.masked), "\nint32 A;\n"))
+	assert.Equal(t, "", strings.TrimSpace(strings.Split(string(scan.masked), "\n")[1]))
+}
+
+func BenchmarkScanCppMacrosUnclosed(b *testing.B) {
+	src := []byte("#include \"A.generated.h\"\n" + strings.Repeat("UPROPERTY(\n", 20000))
+	b.SetBytes(int64(len(src)))
+	for b.Loop() {
+		scanCppMacros(src)
 	}
 }
