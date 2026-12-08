@@ -2263,14 +2263,6 @@ func lspCallTimeout() time.Duration {
 // servesCSharp reports whether this provider routes C# (.cs) files. Used to
 // scope the C#-specific pre-restore and diagnostic-filter behaviour so it can
 // never touch another language's provider.
-// announcesConfiguration reports whether the client sends an empty
-// workspace/didChangeConfiguration after `initialized` (see
-// ServerSpec.AnnounceConfiguration).
-func (p *Provider) announcesConfiguration() bool {
-	return p.spec != nil && p.spec.AnnounceConfiguration &&
-		p.connect == nil && p.command == p.spec.Command
-}
-
 func (p *Provider) servesCSharp() bool {
 	for _, l := range p.languages {
 		if l == "csharp" {
@@ -2278,6 +2270,14 @@ func (p *Provider) servesCSharp() bool {
 		}
 	}
 	return false
+}
+
+// announcesConfiguration reports whether the client sends an empty
+// workspace/didChangeConfiguration after `initialized` (see
+// ServerSpec.AnnounceConfiguration).
+func (p *Provider) announcesConfiguration() bool {
+	return p.spec != nil && p.spec.AnnounceConfiguration &&
+		p.connect == nil && p.command == p.spec.Command
 }
 
 // CSharpDiagFilterEnv toggles the C# advisory-diagnostic filter (see
