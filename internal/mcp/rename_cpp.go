@@ -102,7 +102,7 @@ func (s *Server) planCppMethodRename(ctx context.Context, eng *query.Engine, nod
 		// C++, so a virtual method can look like a family of one. If its
 		// class has subclasses, their overrides would be left behind.
 		if len(family) == 1 && hasIdentifier(decl.prefix, "virtual") {
-			if owner, _ := cppOwningClass(eng, m); owner != nil {
+			if owner, _ := cppOwningClass(eng, m, w.readLines); owner != nil {
 				if sub := cppSubclass(eng, owner); sub != nil {
 					return nil, fmt.Sprintf("%s is virtual and %s derives from %s, but the graph has no override edges to rename the overrides with it", m.ID, sub.ID, owner.Name)
 				}
@@ -291,7 +291,7 @@ type cppDeclaration struct {
 // the method and opens a parameter list; none, or more than one (overloads),
 // is a refusal, since picking one would be a guess.
 func cppMethodDeclaration(eng *query.Engine, m *graph.Node, readLines func(string) []string) (cppDeclaration, string) {
-	owner, refusal := cppOwningClass(eng, m)
+	owner, refusal := cppOwningClass(eng, m, readLines)
 	if refusal != "" {
 		return cppDeclaration{}, refusal
 	}
@@ -335,8 +335,10 @@ func cppMethodDeclaration(eng *query.Engine, m *graph.Node, readLines func(strin
 // receiver. Out-of-line definitions carry the class name in Meta["receiver"]
 // and have no member_of edge when the class lives in another file, so the
 // class is found by name in the same repository; a reference edge from m to
-// one of several same-named classes breaks the tie.
-func cppOwningClass(eng *query.Engine, m *graph.Node) (*graph.Node, string) {
+// one of several same-named classes breaks the tie. A forward declaration
+// (class Hero; in another header) is a type node too, but has no body to
+// declare anything in, so it is never a candidate.
+func cppOwningClass(eng *query.Engine, m *graph.Node, readLines func(string) []string) (*graph.Node, string) {
 	for _, e := range eng.GetOutEdges(m.ID) {
 		if e.Kind == graph.EdgeMemberOf {
 			if owner := eng.GetSymbol(e.To); owner != nil {
@@ -350,7 +352,7 @@ func cppOwningClass(eng *query.Engine, m *graph.Node) (*graph.Node, string) {
 	}
 	var candidates []*graph.Node
 	for _, n := range eng.FindSymbols(recv, graph.KindType) {
-		if n.RepoPrefix == m.RepoPrefix && n.Language == m.Language && n.StartLine > 0 {
+		if n.RepoPrefix == m.RepoPrefix && n.Language == m.Language && n.StartLine > 0 && cppHasClassBody(readLines(n.FilePath), n) {
 			candidates = append(candidates, n)
 		}
 	}
@@ -400,6 +402,17 @@ func (h cppDeclHit) virtual() bool {
 // overrides reports whether the declaration says `override` or `final`.
 func (h cppDeclHit) overrides() bool {
 	return hasIdentifier(h.suffix, "override", "final")
+}
+
+// cppHasClassBody reports whether the source of type node n opens a body. A
+// forward declaration spans only `class Hero`.
+func cppHasClassBody(ls []string, n *graph.Node) bool {
+	for line := n.StartLine; line <= max(n.EndLine, n.StartLine) && line <= len(ls); line++ {
+		if strings.Contains(ls[line-1], "{") {
+			return true
+		}
+	}
+	return false
 }
 
 // cppClassBodyDeclarations returns the declarations in a class's range where

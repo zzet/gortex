@@ -329,3 +329,30 @@ func TestRenameSymbol_CppOverrideWithoutKeywordsJoinsFamily(t *testing.T) {
 	assert.Equal(t, []string{"Base.cpp:2", "Base.h:4", "Leaf.cpp:2", "Leaf.h:5", "Mid.cpp:2", "Mid.h:5"},
 		renameEditSites(t, decodeRenameResp(t, res)))
 }
+
+// A forward declaration in another header is a second type node named Hero,
+// and the method's reference edge can point at it (which one it points at
+// follows the file names, hence both orders). It has no body, so it is not
+// taken for the class that declares the method.
+func TestRenameSymbol_CppIgnoresForwardDeclaredClass(t *testing.T) {
+	for _, fwd := range []string{"Fwd.h", "User.h"} {
+		t.Run(fwd, func(t *testing.T) {
+			files := map[string]string{
+				"Hero.h":   "#pragma once\nclass Hero {\npublic:\n    int GetHealth() const;\n};\n",
+				"Hero.cpp": "#include \"Hero.h\"\nint Hero::GetHealth() const\n{\n    return 1;\n}\n",
+				fwd:        "#pragma once\nclass Hero;\nclass User {\npublic:\n    Hero* H;\n};\n",
+			}
+			srv, dir := setupCppRenameServer(t, files)
+			require.Len(t, srv.engine.FindSymbols("Hero", graph.KindType), 2, "the forward declaration is a type node too")
+
+			res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+				"id": "Hero.cpp::Hero.GetHealth", "new_name": "GetHitPoints",
+			})
+			require.False(t, res.IsError, "%v", res.Content)
+			assert.Equal(t, []string{"Hero.cpp:2", "Hero.h:4"}, renameEditSites(t, decodeRenameResp(t, res)))
+			got := cppRenameFiles(t, dir, files)
+			assert.Contains(t, got["Hero.h"], "    int GetHitPoints() const;\n")
+			assert.Equal(t, files[fwd], got[fwd])
+		})
+	}
+}
