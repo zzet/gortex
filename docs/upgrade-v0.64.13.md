@@ -68,10 +68,10 @@ Visible effects:
   `.vibe/config.toml`, `.vibe/hooks.toml`, `opencode.json(c)`, `.opencode/`,
   `.roo/mcp.json`, `.amazonq/mcp.json`, `.windsurf/hooks.json`,
   `.aider.conf.yml`, `.github/hooks/*.json`, `.idea/runConfigurations/`,
-  and `.sourcekit-lsp/config.json`, on the same terms as the existing list;
-  `.claude/commands|agents|skills/`, `buildServer.json` and `.bsp/` at any
-  depth outside fixture trees; and a bare `.gortex` or `.gortex.<ext>`
-  anywhere. See
+  on the same terms as the existing list; `.claude/commands|agents|skills/`
+  at any depth outside fixture trees; and a bare `.gortex` or
+  `.gortex.<ext>` anywhere. Language server build configuration is covered
+  below. See
   [SECURITY.md](../SECURITY.md#file-system-access).
 - **Only `.gortex.yaml` is read from the working directory.** The config loader
   used to accept `.gortex.json`, `.gortex.toml`, `.gortex.yml` and other
@@ -157,8 +157,65 @@ Visible effects:
 - **Remote routing** follows the workspace the daemon granted the working
   directory's repository, not the raw `.gortex.yaml` text.
 
+## Language servers no longer run uncommitted build code
+
+Language servers that compile or evaluate project files now leave build code
+alone unless it is the repository's committed code, and run in a build-free
+mode where they have one. See
+[docs/lsp.md](lsp.md#servers-that-run-the-projects-build) and
+[SECURITY.md](../SECURITY.md#language-servers-and-repository-build-code).
+
+Visible effects:
+
+- **Rust: build scripts and proc-macros are off.** rust-analyzer starts with
+  `cargo.buildScripts.enable`, `procMacro.enable` and `checkOnSave` set to
+  `false`. Symbols that come from a build script (`include!` of generated
+  `OUT_DIR` files, `cfg`s it emits) are missing, and code produced by
+  proc-macros — derives, attribute macros, function-like macros — is not
+  expanded, so references through it are not resolved by the language server.
+  The tree-sitter graph is unchanged. Opt in with
+  `GORTEX_LSP_RUST_TRUST_BUILD=1`.
+- **Swift: files under an untracked or modified manifest are not
+  LSP-enriched.** sourcekit-lsp is not started, and no Swift file is opened in
+  it, while a `Package.swift`, `Package@swift-*.swift`, `Package.resolved` or
+  `.sourcekit-lsp/config.json` in the file's directory chain or elsewhere in
+  the work tree is untracked, ignored, staged but not committed, or differs
+  from `HEAD`. Committed, unchanged packages work as before. Commit the change,
+  or opt in with `GORTEX_LSP_SWIFT_TRUST_BUILD=1`.
+- **The same gate applies to the other build-running servers:**
+  kotlin-language-server (Gradle / Maven files), the C# servers and the C#
+  pre-restore (MSBuild files), ruby-lsp / solargraph (Bundler files and
+  add-ons), zls (`build.zig`, `build.zig.zon`, `zls.json`), ocamllsp (dune
+  files, `.merlin`) and lua-language-server (`.luarc.json`). Opt in per server
+  with `GORTEX_LSP_KOTLIN_TRUST_BUILD`, `GORTEX_LSP_CSHARP_TRUST_BUILD`,
+  `GORTEX_LSP_RUBY_TRUST_BUILD`, `GORTEX_LSP_ZIG_TRUST_BUILD`,
+  `GORTEX_LSP_OCAML_TRUST_BUILD` or `GORTEX_LSP_LUA_TRUST_BUILD`.
+- **haskell-language-server and elixir-ls are not started by default.**
+  Loading a project in either runs its source code (Template Haskell; Elixir
+  compilation). Opt in with `GORTEX_LSP_HASKELL_TRUST_BUILD=1` or
+  `GORTEX_LSP_ELIXIR_TRUST_BUILD=1`.
+- **phpactor does not include the project's Composer autoloader.** Its own
+  indexer still locates classes. Opt in with `GORTEX_LSP_PHP_TRUST_BUILD=1`.
+- **`GORTEX_LSP_TRUST_BUILD=1` trusts every server at once.** All of these
+  variables are read from the daemon's environment only; restart the daemon
+  after changing one. A skipped workspace or file is reported with the reason
+  (enrichment status, on-demand tool errors) and one daemon warning that names
+  the variable.
+- **Agents cannot write language server build configuration.** Agent sessions
+  are refused writes to `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
+  `.swiftpm/`, `.build/`, `rust-analyzer.toml`, `.cargo/config(.toml)`,
+  `rust-toolchain(.toml)`, `node_modules/`, `.ruby-lsp/` and `.terraform/` at
+  any depth, fixture, example and template trees included. Committed build
+  files such as `Package.swift`, `Cargo.toml` or `*.csproj` stay writable.
+- **Agents cannot write other agents' skills or commands:** `.agents/skills/`,
+  `.github/skills/` and `.gemini/commands/` are refused on the same terms as
+  `.claude/skills/`.
+
 ## Redaction
 
+- Terraform files (`.tf`, `.tofu`) and `Kustomization` files are config files
+  by name, so text search withholds their credential values as `read_file`
+  does.
 - A URL password (`scheme://user:pass@host`) is withheld from every file a read
   tool serves. Config files use the broad pattern; other files use a narrower
   one that leaves URLs like `http://host:8080/x@y` alone.

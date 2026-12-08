@@ -322,6 +322,38 @@ func NewProviderFromSpec(spec *ServerSpec, logger *zap.Logger) *Provider {
 	return p
 }
 
+// configurationReply answers a workspace/configuration request: one entry
+// per requested item, null ("use defaults") except for the server's own
+// settings section (ServerSpec.ConfigSection), which gets the effective
+// initialization options. A server that re-reads its settings this way
+// (rust-analyzer does on a configuration change) would otherwise replace the
+// safe options with its own build-running defaults.
+func (p *Provider) configurationReply(workspaceRoot string, params json.RawMessage) []any {
+	var req struct {
+		Items []struct {
+			Section string `json:"section"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(params, &req)
+	n := max(len(req.Items), 1)
+	out := make([]any, n)
+	section := ""
+	if p.spec != nil {
+		section = p.spec.ConfigSection
+	}
+	if section == "" {
+		return out
+	}
+	for i, item := range req.Items {
+		if item.Section == section {
+			if opts := p.effectiveInitOptions(workspaceRoot); len(opts) > 0 {
+				out[i] = opts
+			}
+		}
+	}
+	return out
+}
+
 // effectiveInitOptions resolves the initializationOptions to send in this
 // provider's initialize request. When the provider was built from a spec
 // whose primary command was absent and an alternative won on PATH, that
@@ -829,11 +861,12 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 
-	// Build-server preflight: sourcekit-lsp would run the argv of a Build
-	// Server Protocol config in this workspace, so the pass is skipped (not
-	// failed) unless the operator opted in — reported the same way as the
-	// project-readiness skip above.
-	if reason, refused := p.localBuildServerRefusal(absRoot); refused {
+	// Build preflight: sourcekit-lsp would run the argv of a Build Server
+	// Protocol config in this workspace, and a server that runs the project's
+	// build would run build files that are not committed, so the pass is
+	// skipped (not failed) unless the operator opted in — reported the same
+	// way as the project-readiness skip above.
+	if reason, err := p.localBuildServerRefusal(absRoot); err != nil {
 		result.DegradedReason = reason
 		result.DurationMs = time.Since(start).Milliseconds()
 		return result, nil
@@ -2147,11 +2180,13 @@ func (p *Provider) dialOrSpawn(workspaceRoot string) (*Client, error) {
 		return nil, fmt.Errorf("lsp: no command configured and no passive attach available")
 	}
 	// sourcekit-lsp runs the argv a Build Server Protocol config in the
-	// workspace names as soon as it initializes; refuse to start it beside
-	// one unless the operator opted in. Checked on every spawn, restarts
-	// included, so a config written after the daemon started is still caught.
-	if reason, refused := p.localBuildServerRefusal(workspaceRoot); refused {
-		return nil, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	// workspace names as soon as it initializes, and a server that runs the
+	// project's build loads its build files; refuse to start beside such a
+	// config, or beside build files that are not committed, unless the
+	// operator opted in. Checked on every spawn, restarts included, so a file
+	// written after the daemon started is still caught.
+	if _, err := p.localBuildServerRefusal(workspaceRoot); err != nil {
+		return nil, err
 	}
 	args := p.args
 	// jdtls with no -data lets the launcher default its Eclipse workspace to
@@ -2382,6 +2417,11 @@ func (p *Provider) maybeCSharpPreRestore(workspaceRoot string) {
 	if !p.csharpPreRestoreEligible() {
 		return
 	}
+	// The restore evaluates the same project files the server would, so it
+	// is skipped wherever the server itself would be refused.
+	if _, err := p.localBuildServerRefusal(workspaceRoot); err != nil {
+		return
+	}
 	if _, err := exec.LookPath("dotnet"); err != nil {
 		if p.logger != nil {
 			p.logger.Debug("lsp: csharp pre-restore skipped — dotnet not on PATH",
@@ -2510,10 +2550,8 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 	// to applyEdit when we're an indexer is wrong, so we say no by
 	// default and let the apply-code-action path opt in explicitly.
 	client.OnRequest("workspace/configuration",
-		func(_ string, _ json.RawMessage) (any, *jsonRPCError) {
-			// Reply with one nil per requested item — servers that ask
-			// for configuration treat null as "use defaults".
-			return []any{nil}, nil
+		func(_ string, params json.RawMessage) (any, *jsonRPCError) {
+			return p.configurationReply(workspaceRoot, params), nil
 		})
 	// client/registerCapability and client/unregisterCapability —
 	// dynamic capability announcements. Some servers send these as
@@ -2863,8 +2901,8 @@ func uriToAbsPath(uri string) string {
 // starts clean.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
-	if reason, refused := p.documentBuildServerRefusal(repoRoot, absPath, nil); refused {
-		return fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	if err := p.documentBuildServerRefusal(repoRoot, absPath, nil); err != nil {
+		return err
 	}
 	p.docMu.Lock()
 	if p.openDocs[absPath] {
