@@ -753,6 +753,53 @@ environment only; no repository or user config file can set it. The check runs
 on every server start, so after setting it restart the daemon; re-index the
 repository if you want the skipped enrichment pass to run at the same commit.
 
+### Servers that run the project's build
+
+Several servers compile or evaluate project files to answer queries. Gortex
+keeps them from running build code that is not the repository's committed
+code, and from running any build code at all where the server can work
+without it. Each has a trust variable, read from the daemon's environment
+only (no repository or user config file can set it); `GORTEX_LSP_TRUST_BUILD=1`
+trusts every server at once.
+
+| Server | Default | Trust variable |
+| --- | --- | --- |
+| `rust-analyzer` | build scripts, proc-macros and check-on-save off (`cargo.buildScripts.enable`, `procMacro.enable`, `checkOnSave` sent as `false`) | `GORTEX_LSP_RUST_TRUST_BUILD` |
+| `jdtls` | Maven / Gradle import and autobuild off (above) | `GORTEX_LSP_JDTLS_TRUST_BUILD` |
+| `phpactor` | the project's Composer autoloader is not included (`composer.enable: false`); its indexer still locates classes. intelephense runs no project code | `GORTEX_LSP_PHP_TRUST_BUILD` |
+| `sourcekit-lsp` | gated on `Package.swift`, `Package@swift-*.swift`, `Package.resolved`, `.sourcekit-lsp/config.json` | `GORTEX_LSP_SWIFT_TRUST_BUILD` |
+| `kotlin-language-server` | gated on Gradle and Maven build files (`*.gradle(.kts)`, `gradle.properties`, the wrappers, `gradle/wrapper/*`, version catalogs, `buildSrc/`, `pom.xml`, `.mvn/`) | `GORTEX_LSP_KOTLIN_TRUST_BUILD` |
+| `omnisharp` / `csharp-ls` (and the C# pre-restore) | gated on MSBuild files (`*.csproj`, `*.fsproj`, `*.vbproj`, `*.proj`, solutions, `*.props`, `*.targets`, `*.rsp`, `global.json`, `nuget.config`, `omnisharp.json`) | `GORTEX_LSP_CSHARP_TRUST_BUILD` |
+| `ruby-lsp` / `solargraph` | gated on `Gemfile` / `gems.rb`, their lockfiles, `*.gemspec`, `.bundle/config`, `.rubocop.yml`, `.solargraph.yml`, `ruby_lsp/` add-ons | `GORTEX_LSP_RUBY_TRUST_BUILD` |
+| `zls` | gated on `build.zig`, `build.zig.zon`, `zls.json` | `GORTEX_LSP_ZIG_TRUST_BUILD` |
+| `ocamllsp` | gated on `dune`, `dune-project`, `dune-workspace`, `.merlin` | `GORTEX_LSP_OCAML_TRUST_BUILD` |
+| `lua-language-server` | gated on `.luarc.json` / `.luarc.jsonc` | `GORTEX_LSP_LUA_TRUST_BUILD` |
+| `haskell-language-server` | not started: type checking runs Template Haskell, which any source file can enable | `GORTEX_LSP_HASKELL_TRUST_BUILD` |
+| `elixir-ls` | not started: loading the project compiles it, which runs module bodies and macros from every source file | `GORTEX_LSP_ELIXIR_TRUST_BUILD` |
+
+"Gated" means: while any matching file in the workspace — in the opened
+file's directory or any directory above it up to the root, or anywhere else
+in the work tree — is untracked, ignored, staged but not committed, or
+differs from `HEAD`, the server is not started there and no document is
+opened in it. Committed, unchanged build files keep working as before. The
+check compares each file's bytes with the blob `HEAD` records (a checkout with
+CRLF line endings matches), caches its verdict by the file's identity, size
+and modification time, and lists the work tree's build files with `git
+ls-files` at most every 30 seconds (and on every server start). Outside a git
+work tree nothing is committed, so a build file on a document's directory
+chain refuses it. A refused workspace or document is reported like the build
+server case above: the enrichment pass is skipped with the reason, on-demand
+tools return it, and the daemon logs one warning naming the variable.
+
+Agent sessions cannot write the files that pick what these servers run,
+whatever their contents — `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
+`.swiftpm/`, `.build/`, `rust-analyzer.toml`, `.cargo/config(.toml)`,
+`rust-toolchain(.toml)`, `node_modules/`, `.ruby-lsp/` and `.terraform/` — at
+any depth (see [SECURITY.md](../SECURITY.md#language-servers-and-repository-build-code)).
+
+Setting a variable takes effect on the next server start; restart the daemon
+after changing it.
+
 ### Java — heap cap (`jdtls`)
 
 Gortex starts `jdtls` with a 2 GiB maximum heap (`--jvm-arg=-Xmx2G`). Without

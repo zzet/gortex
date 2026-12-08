@@ -594,7 +594,6 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		"testdata/.vscode/tasks.json", "testdata/fixtures/app/.mcp.json", "docs/examples/.claude/settings.json",
 		"testdata/fixtures/app/.devcontainer/devcontainer.json", "templates/.vscode/settings.json",
 		"testdata/fixtures/app/.claude/skills/x/SKILL.md", "examples/.claude/commands/x.md",
-		"testdata/swift/buildServer.json", "fixtures/swift/.bsp/conn",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)
@@ -616,6 +615,60 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 	require.True(t, res.IsError, "a session without a cwd is an agent session; the guard anchors on the tracked root")
 	res = callFileTool(t, WithOperatorRole(context.Background()), "write_file", srv.handleWriteFile, map[string]any{"path": ".mcp.json", "content": "{}\n"})
 	require.False(t, res.IsError)
+}
+
+// TestAgentWritesRefuseLanguageServerBuildConfig covers the files that decide
+// what a language server Gortex starts will run. They are refused at every
+// depth, in fixture trees too and whatever was written first, so neither the
+// order of writes nor moving a manifest away and back makes them writable.
+// The build files themselves stay writable: the language server gates keep
+// servers away from uncommitted ones.
+func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	ctx := WithSessionCWD(context.Background(), root)
+	write := func(path string) (bool, string) {
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
+		txt, _ := singleTextContent(res)
+		return res.IsError, txt
+	}
+	for _, path := range []string{
+		// sourcekit-lsp config with no package beside it yet, nested, and in
+		// fixture / example trees.
+		"tools/helper/.sourcekit-lsp/config.json", "examples/demo/.sourcekit-lsp/config.json",
+		"testdata/swift/buildServer.json", "fixtures/swift/.bsp/conn", ".sourcekit-lsp/other.json",
+		// SwiftPM configuration and dependency checkouts.
+		".swiftpm/configuration/mirrors.json", "pkg/.build/checkouts/Dep/Package.swift",
+		// Cargo, rustup and rust-analyzer configuration at any depth.
+		".cargo/config.toml", "rs/.cargo/config.toml", "rs/.cargo/config", "rust-toolchain.toml",
+		"rs/rust-toolchain", "rs/rust-analyzer.toml", "examples/rs/.cargo/config.toml",
+		// Installed dependency trees language servers load as code.
+		"node_modules/typescript/lib/tsserver.js", "web/node_modules/x/index.js",
+		".ruby-lsp/Gemfile", "infra/.terraform/providers/x",
+		// Skills and commands other agents load, like .claude/skills.
+		".agents/skills/x/SKILL.md", "pkg/.agents/skills/y/SKILL.md", ".github/skills/x/SKILL.md",
+		".gemini/commands/deploy.toml", "pkg/.gemini/commands/x.toml",
+	} {
+		refused, txt := write(path)
+		require.True(t, refused, "%s must be refused: %s", path, txt)
+	}
+	// Moving a file onto such a path is refused like writing it.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "notes.toml"), []byte("[build]\n"), 0o644))
+	res := callFileTool(t, ctx, "batch_edit", srv.handleBatchEdit, map[string]any{"edits": []any{
+		map[string]any{"op": "move_file", "source": "notes.toml", "destination": "rs/.cargo/config.toml"},
+	}})
+	txt, _ := singleTextContent(res)
+	require.True(t, res.IsError || strings.Contains(txt, `"disk_status":"unchanged"`), "move onto cargo config: %s", txt)
+	require.NoFileExists(t, filepath.Join(root, "rs", ".cargo", "config.toml"))
+
+	for _, path := range []string{
+		"Package.swift", "tools/gen/Package.swift", "rs/Cargo.toml", "rs/build.rs", "Gemfile",
+		"docs/rust-toolchain.md", "docs/build-notes.md", ".github/workflows/ci.yml", "src/node_modules.go",
+	} {
+		refused, txt := write(path)
+		require.False(t, refused, "%s must stay writable: %s", path, txt)
+	}
 }
 
 // TestAgentWritesHuskyHooks: hook scripts in the effective core.hooksPath are

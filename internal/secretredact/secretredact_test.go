@@ -138,12 +138,15 @@ func TestIsSecretNamedPath(t *testing.T) {
 		"home/.aws/credentials", ".vault-token", ".terraformrc", ".dockercfg", "home/.docker/config.json", "settings.xml",
 		"nuget.config", "appsettings.Production.json", "client_secret_123.apps.googleusercontent.com.json",
 		"gcp-service-account.json",
+		// HCL / Terraform sources are config files by extension too, so a
+		// lane that knows only the path redacts them like a read does.
+		"infra/main.tf", "modules/db/variables.tf", "main.tofu", "deploy/Kustomization",
 	} {
 		if !IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = false, want true", p)
 		}
 	}
-	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go", "docs/guide.asc"} {
+	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go", "docs/guide.asc", "docs/tf.md"} {
 		if IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = true, want false", p)
 		}

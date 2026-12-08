@@ -19,7 +19,7 @@ func IsConfigLeafLanguage(lang string) bool {
 
 // IsConfigLeafPath reports whether a path is a configuration / data-leaf file
 // by extension or basename: config formats (yaml, toml, ini, dotenv,
-// properties, …) and files named like credential stores — .env variants, key
+// properties, HCL / Terraform, …) and files named like credential stores — .env variants, key
 // material, credentials / secrets files, tool credential files (.npmrc, .netrc,
 // .pgpass, .htpasswd, docker / kube / aws / vault / terraform config), and
 // cloud-credential JSON (service accounts, client secrets, appsettings).
@@ -30,11 +30,11 @@ func IsConfigLeafPath(path string) bool {
 func isConfigFormatPath(path string) bool {
 	base := strings.ToLower(filepath.Base(path))
 	switch filepath.Ext(base) {
-	case ".yaml", ".yml", ".toml", ".ini", ".env", ".cfg", ".conf", ".properties", ".tfvars", ".hcl":
+	case ".yaml", ".yml", ".toml", ".ini", ".env", ".cfg", ".conf", ".properties", ".tf", ".tofu", ".tfvars", ".hcl":
 		return true
 	}
 	switch base {
-	case "dockerfile", "makefile", ".gitignore", ".dockerignore":
+	case "dockerfile", "makefile", ".gitignore", ".dockerignore", "kustomization":
 		return true
 	}
 	return false
