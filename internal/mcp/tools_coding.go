@@ -913,7 +913,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 				if errors.Is(err, errProjectedSourceMoved) {
 					return nil, err
 				}
-				return mcp.NewToolResultError(err.Error()), nil
+				return s.metadataReadError(ctx, req, err), nil
 			}
 		}
 		node = s.engineFor(ctx).GetSymbol(id)
@@ -932,7 +932,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return nil, err
 		}
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 		if removed {
 			return removedProjectedSymbolGuidance(id, true), nil
