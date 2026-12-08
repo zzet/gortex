@@ -48,6 +48,7 @@ var extractorVersions = map[string]int{
 	"python":     2,                                      // decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
 	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
+	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
 	"ruby":       2,                                      // Rails callback edges are emitted in a stable action order
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges
@@ -104,6 +105,7 @@ var extractorSaltExtLang = map[string]string{
 	".htm":    "html",
 	".java":   "java",
 	".rb":     "ruby",
+	".thrift": "thrift",
 	".rs":     "rust",
 	".c":      "c",
 	".h":      "c",
