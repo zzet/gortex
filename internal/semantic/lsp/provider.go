@@ -78,6 +78,16 @@ type Provider struct {
 	// directory a caller passes in (trustRoot).
 	boundRoot atomic.Pointer[string]
 
+	// searchPaths holds the absolute script-import directories the next
+	// initialize sends (ServerSpec.ScriptSearchPathOptions); clientSearchPaths
+	// is what the live client was initialized with. rememberSearchPaths,
+	// set by the router, keeps the set for a provider that replaces this one
+	// after an idle reap, so a query-time spawn starts with it too.
+	searchPathMu        sync.Mutex
+	searchPaths         []string
+	clientSearchPaths   []string
+	rememberSearchPaths func([]string)
+
 	client *Client
 
 	// lifetimeMu guards publication, constructor admission and permanent close.
@@ -966,6 +976,11 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			)
 		}
 	}
+
+	// Hand a server that cannot see script-style sibling imports their
+	// directories before it answers anything; restarts a live client once
+	// when the set changed.
+	p.applyScriptSearchPaths(g, repoPrefix, absRoot)
 
 	// Start or reuse the client now that there is work to do.
 	if err := p.ensureClient(absRoot); err != nil {
@@ -2732,7 +2747,12 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 	// Pass server-specific InitializationOptions (e.g. Maven/Gradle import
 	// settings for jdtls, or a per-repo storagePath for a resolved-
 	// alternative intelephense) when the provider was built from a ServerSpec.
-	if opts := p.effectiveInitOptions(workspaceRoot); len(opts) > 0 {
+	opts := p.effectiveInitOptions(workspaceRoot)
+	searchPaths := p.pendingSearchPaths()
+	if len(searchPaths) > 0 {
+		opts = p.spec.ScriptSearchPathOptions(opts, searchPaths)
+	}
+	if len(opts) > 0 {
 		initParams.InitializationOptions = opts
 	}
 
@@ -2741,6 +2761,9 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 		_ = p.closeClient(client)
 		return fmt.Errorf("initialize: %w", err)
 	}
+	p.searchPathMu.Lock()
+	p.clientSearchPaths = searchPaths
+	p.searchPathMu.Unlock()
 
 	// Snapshot the server's static capabilities so Supports() can
 	// answer "did the server advertise this at initialize time?".

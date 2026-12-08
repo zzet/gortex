@@ -187,6 +187,15 @@ type ServerSpec struct {
 	// of NeedsCompileDB for servers whose failure is a missing dependency
 	// tree rather than a missing compilation database.
 	ProjectReady func(root string) (ready bool, remediation string)
+	// ScriptSearchPathOptions, when non-nil, marks a Python server that
+	// resolves imports only from its configured search roots, so a script
+	// importing a sibling file by bare name (`from common import f`, the
+	// script's own directory on sys.path) resolves under pyright but not
+	// here. The enrichment pass derives those directories from the graph
+	// (scriptImportDirs) and this func merges them, as absolute paths, into
+	// the initializationOptions. The options are read once at initialize,
+	// so a pass that finds a different set restarts the server once.
+	ScriptSearchPathOptions func(base json.RawMessage, dirs []string) json.RawMessage
 }
 
 // ConnectSpec carries the transport coordinates for passive LSP attach
@@ -544,6 +553,9 @@ var Servers = []ServerSpec{
 		Priority:    7,
 		Daemon:      true,
 		MaxParallel: 10,
+		// ty searches only its configured roots; pass it the directories
+		// of script-style sibling imports as environment.extra-paths.
+		ScriptSearchPathOptions: tyExtraPathsInitOptions,
 	},
 	{
 		Name:       "rust-analyzer",
