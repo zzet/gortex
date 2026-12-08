@@ -273,6 +273,14 @@ func cxxNodeMatches(n *graph.Node, s cxxSymbol) bool {
 		}
 	}
 	if s.namespace != "" {
+		// A node without scope_ns is accepted on purpose: for types and
+		// methods an empty scope_ns means the namespace is unknown, not that
+		// the declaration is global. The C++ extractor never stamps it on a
+		// struct or an enum, and a method defined out of line after
+		// "using namespace ns;" has none either. Requiring a match here
+		// would drop most bindings to namespaced engine structs, such as
+		// the ones every UE_LOG expands to. Free functions are held to their
+		// namespace in resolveCxxExternalSymbols instead.
 		if ns, _ := n.Meta["scope_ns"].(string); ns != "" && ns != s.namespace {
 			return false
 		}
@@ -322,6 +330,10 @@ func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*grap
 				continue
 			}
 			if s.isType() && n.EndLine <= n.StartLine {
+				// Deliberate trade-off: a one-line type node is treated as a
+				// forward declaration, so a real definition written on one
+				// line ("struct FFoo { int32 X; };") is skipped too. Binding
+				// a symbol to a forward declaration is the worse mistake.
 				continue
 			}
 			if s.isCallable() && s.owner == "" {
@@ -354,6 +366,8 @@ func cxxOwnerAmbiguous(candidates []*graph.Node, s cxxSymbol) bool {
 	owner := cxxSymbol{namespace: s.namespace, name: s.owner, suffix: '#'}
 	definitions := 0
 	for _, n := range candidates {
+		// One-line type nodes count as forward declarations here too, with
+		// the same trade-off as in resolveCxxExternalSymbols.
 		if n.EndLine > n.StartLine && cxxNodeMatches(n, owner) {
 			definitions++
 		}
