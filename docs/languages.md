@@ -110,6 +110,35 @@ language, so a missing definition is not a missing implementation.
 
 Recent extraction refinements (each covered by a per-feature CI golden): Java `@interface` annotation types index as interfaces and participate in implementation matching; Java `new T(){…}` and C# `new { … }` anonymous classes/types become synthetic type nodes with an `extends` edge (to the instantiated type, or to `object` for C#); JS/TS arrow-valued class fields (`x = () => {…}`) are emitted as callable methods; JS/TS named imports emit one `imports` edge per binding (alias-aware via `Edge.Alias`) and barrel re-exports emit `re_exports` edges; JS/TS cross-file imports resolve onto the target file/symbol for relative specifiers (`./x`, `../x`) and for `tsconfig.json` / `jsconfig.json` `compilerOptions.paths` / `baseUrl` path aliases (`@/lib/x`), so callers / usages / blast-radius span aliased imports the same as relative ones; chained / factory-call receivers (`New().Build()`) carry an inferred `receiver_type`. See [features.md](features.md) and [architecture.md](architecture.md) for the edge semantics.
 
+### C++ macros and Unreal Engine
+
+C and C++ are parsed without the build's preprocessor, so a macro that expands
+to nothing still looks like code to the grammar. Two passes blank such macros
+to spaces before the parse; byte offsets and line numbers do not move.
+
+- Unreal Engine code is recognised by its reflection markers (`UCLASS(`,
+  `GENERATED_BODY`, a `.generated.h` include, `DECLARE_DYNAMIC_*` and so on).
+  In such a file `UCLASS`/`USTRUCT`/`UENUM`/`UINTERFACE`/`UFUNCTION`/
+  `UPROPERTY`/`UPARAM`/`UMETA`/`UDELEGATE`, `GENERATED_*BODY`,
+  `UE_DEPRECATED`, `PURE_VIRTUAL`, `FORCEINLINE` and every `MODULE_API`
+  export macro in a declaration head are blanked with their argument lists,
+  and each `DECLARE_*DELEGATE*` / `DECLARE_*EVENT*` declares a type node with
+  `type_flavor: delegate`. A `.h` header with these markers is parsed as C++.
+- In other files, an all-caps `*_API` macro is blanked in a class or struct
+  head that goes on with a base clause or `final`
+  (`class MYLIB_API Widget : public Base, public IFoo`).
+- Project macros go in `index.cpp_ignore_macros` (like `ctags -I` or Doxygen
+  `PREDEFINED`). An entry is a macro name, with at most one leading or trailing
+  `*` wildcard; the argument list after a use is dropped with it:
+
+```yaml
+index:
+  cpp_ignore_macros: [MYLIB_EXPORT, "MYLIB_ATTR*", "*_DEPRECATED"]
+```
+
+A class defined after a forward declaration in the same file keeps the
+definition's node, span and members.
+
 ### TypeScript path aliases
 
 `tsconfig.json` and `jsconfig.json` accept JSONC comments and trailing commas.
