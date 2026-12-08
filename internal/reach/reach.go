@@ -93,6 +93,21 @@ var reachMetaKeys = [...]string{
 	MetaReachBuild, MetaReachComplete, MetaReachEpoch, MetaReachTruncated,
 }
 
+// TierNode reports whether a node reached through an edge of kind via belongs
+// in an impact tier. File and import nodes are wiring and are walked through
+// without being listed, with one exception: a file reached by a `calls` edge
+// is a module-level caller (code at the top of a script or module), so it is
+// listed like any calling function. AnalyzeImpact applies the same rule.
+func TierNode(kind graph.NodeKind, via graph.EdgeKind) bool {
+	switch kind {
+	case graph.KindImport:
+		return false
+	case graph.KindFile:
+		return via == graph.EdgeCalls
+	}
+	return true
+}
+
 // ReachableEdge returns true when an edge participates in the impact
 // graph. Mirrors AnalyzeImpact's filter exactly so the precomputed
 // sets and the live walk agree on membership. Exported so the
@@ -975,7 +990,7 @@ func writeRecord(meta map[string]any, build uint64, tiers [3]tier, truncated boo
 // most one tier (BFS visited set is shared across depths). Edges are
 // filtered with ReachableEdge so the result matches AnalyzeImpact;
 // file / import nodes are walked through for fan-out but excluded
-// from the tier slices.
+// from the tier slices, except a file reached by a call (TierNode).
 //
 // A non-nil keep narrows each level's bounded read to the edges a caller's
 // reader shows; that read carries each edge's metadata so keep can inspect it.
@@ -1018,6 +1033,10 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 		}
 		var next []string
 		var cands []cand
+		// levelCand indexes this level's candidates so a source first reached
+		// through another edge kind is still a module-level caller when one of
+		// its edges into this level is a call.
+		levelCand := make(map[string]int)
 		for _, id := range current {
 			for _, e := range inEdges[id] {
 				if ctx.Err() != nil {
@@ -1028,10 +1047,14 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 					continue
 				}
 				if _, seen := visited[e.From]; seen {
+					if i, ok := levelCand[e.From]; ok && e.Kind == graph.EdgeCalls && cands[i].kind != graph.EdgeCalls {
+						cands[i].conf, cands[i].kind = e.Confidence, e.Kind
+					}
 					continue
 				}
 				visited[e.From] = struct{}{}
 				next = append(next, e.From)
+				levelCand[e.From] = len(cands)
 				cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind})
 			}
 		}
@@ -1041,8 +1064,8 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 		// query storm on disk backends). Only presence and kind decide a
 		// tier, so the kind projection answers without decoding node
 		// bodies. File / import nodes are still walked through for
-		// fan-out (they stay in `next`) but excluded from the result
-		// tiers, exactly as before.
+		// fan-out (they stay in `next`); TierNode keeps them out of the
+		// result tiers unless a file is a module-level caller.
 		ids := make([]string, len(cands))
 		for i := range cands {
 			ids[i] = cands[i].from
@@ -1055,7 +1078,7 @@ func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter)
 		slot := depth - 1
 		for _, c := range cands {
 			row, ok := kinds[c.from]
-			if !ok || row.Kind == graph.KindFile || row.Kind == graph.KindImport {
+			if !ok || !TierNode(row.Kind, c.kind) {
 				continue
 			}
 			result[slot].IDs = append(result[slot].IDs, c.from)

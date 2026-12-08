@@ -299,17 +299,28 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 		}
 		next := make([]string, 0)
 		candidates := make([]candidate, 0)
+		levelCandidate := make(map[string]int)
 		for _, id := range current {
 			for _, edge := range inEdges[id] {
 				edgesRemaining--
-				if edge == nil || visited[edge.From] {
+				if edge == nil {
 					continue
 				}
 				if edge.Kind == graph.EdgeDefines || edge.Kind == graph.EdgeMemberOf {
 					continue
 				}
+				if visited[edge.From] {
+					// Same rule as reach.compute: a call edge makes the
+					// source a module-level caller even when another edge
+					// kind reached it first at this level.
+					if i, ok := levelCandidate[edge.From]; ok && edge.Kind == graph.EdgeCalls && candidates[i].edge.Kind != graph.EdgeCalls {
+						candidates[i].edge = edge
+					}
+					continue
+				}
 				visited[edge.From] = true
 				next = append(next, edge.From)
+				levelCandidate[edge.From] = len(candidates)
 				candidates = append(candidates, candidate{id: edge.From, edge: edge})
 			}
 		}
@@ -326,7 +337,7 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 				break
 			}
 			n := nodes[candidate.id]
-			if n == nil || n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+			if n == nil || !reach.TierNode(n.Kind, candidate.edge.Kind) {
 				continue
 			}
 			if emitted >= maxImpactEntriesPerTier {
@@ -449,7 +460,9 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 					break
 				}
 				n := nodes[entry.ID]
-				if n == nil || n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+				// The reach tiers were classified by reach.TierNode, which
+				// lists a file only as a module-level caller.
+				if n == nil || n.Kind == graph.KindImport {
 					continue
 				}
 				out = append(out, ImpactEntry{
@@ -526,7 +539,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 				break
 			}
 			n := nodes[entry.ID]
-			if n == nil || n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+			if n == nil || n.Kind == graph.KindImport {
 				continue
 			}
 			result.ByDepth[depth] = append(result.ByDepth[depth], ImpactEntry{
