@@ -275,9 +275,12 @@ func (s *cppMacroScanner) token(start, end int) int {
 		}
 	case s.unreal && unrealIgnoredMacros[tok], s.user.has(tok):
 		return s.blankMacro(start, end)
-	case s.unreal && isCppExportMacro(tok):
-		// In Unreal code an export macro is always followed by the rest of
-		// a declaration head: class ENGINE_API AActor, ENGINE_API void F().
+	case s.unreal && strings.HasSuffix(tok, "_API") && isCppExportMacro(tok):
+		// In Unreal code a MODULE_API export macro is always followed by the
+		// rest of a declaration head: class ENGINE_API AActor,
+		// ENGINE_API void F(). EXPORT forms are left to the head rule below,
+		// as an all-caps name with EXPORT in it can be a real type
+		// (IMAGE_EXPORT_DIRECTORY Dir;).
 		if p := skipCppSpace(s.src, end); p < len(s.src) && (isCppIdentStart(s.src[p]) || s.src[p] == '~') {
 			s.blank(start, end)
 			s.prevIdent = prev

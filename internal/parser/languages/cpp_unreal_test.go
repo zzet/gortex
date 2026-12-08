@@ -295,6 +295,37 @@ struct MYLIB_API NextStruct
 	assert.NotContains(t, types, "value")
 }
 
+// In an Unreal file only MODULE_API names are blanked wherever they start a
+// declaration. An all-caps name with EXPORT in it can be a real type, so it
+// is blanked only in a class head.
+func TestScanCppMacros_UnrealKeepsExportTypeNames(t *testing.T) {
+	src := []byte(`#include "Exports.generated.h"
+int32 CountExports(const IMAGE_EXPORT_DIRECTORY* Dir)
+{
+	IMAGE_EXPORT_DIRECTORY Copy = *Dir;
+	return Copy.NumberOfNames;
+}
+class MYLIB_EXPORT FWidget : public FBase
+{
+};
+class ENGINE_API AThing : public AActor
+{
+};
+`)
+	scan := scanCppMacros(src)
+	require.NotNil(t, scan.masked)
+	lines := bytes.Split(scan.masked, []byte("\n"))
+	assert.Equal(t, "int32 CountExports(const IMAGE_EXPORT_DIRECTORY* Dir)", string(lines[1]))
+	assert.Equal(t, "\tIMAGE_EXPORT_DIRECTORY Copy = *Dir;", string(lines[3]))
+	assert.Equal(t, "class              FWidget : public FBase", string(lines[6]))
+	assert.Equal(t, "class            AThing : public AActor", string(lines[9]))
+
+	types, _ := cppTypesByName(t, "Exports.h", string(src))
+	assertCppType(t, types, "FWidget", "class", 7, 9)
+	assertCppType(t, types, "AThing", "class", 10, 12)
+	assert.NotContains(t, types, "IMAGE_EXPORT_DIRECTORY")
+}
+
 // Macro names in comments, literals and preprocessor lines are left alone,
 // and so is an invocation whose argument list never closes.
 func TestScanCppMacros_SkipsCommentsLiteralsAndDirectives(t *testing.T) {
