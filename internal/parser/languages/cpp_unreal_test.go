@@ -403,3 +403,32 @@ public:
 	assertCppType(t, types, "UPairLibrary", "class", 2, 16)
 	assert.Equal(t, "PairLibrary.h::UPairLibrary", cppMemberOwners(edges)["PairLibrary.h::UPairLibrary.Count"])
 }
+
+func BenchmarkCppExtractorUnreal(b *testing.B) {
+	src := []byte(`#pragma once
+#include "Bench.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBenchChanged, float, Value);
+
+UCLASS(Blueprintable, meta = (ShortTooltip = "Bench"))
+class BENCH_API ABenchActor : public ABenchBase, public IBenchFirst, public IBenchSecond
+{
+	GENERATED_BODY()
+	UFUNCTION(BlueprintCallable, Category = "Bench")
+	float GetValue() const { return Value; }
+
+	UPROPERTY(EditAnywhere, meta = (ClampMin = "0", ToolTip = "value (x)"))
+	float Value = 0.f;
+
+	UFUNCTION(BlueprintCallable)
+	static BENCH_API class ABenchActor* Find(const UObject* Context);
+};
+`)
+	src = bytes.Repeat(src, 20)
+	e := NewCppExtractor()
+	b.SetBytes(int64(len(src)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = e.Extract("Bench.h", src)
+	}
+}

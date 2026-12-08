@@ -333,8 +333,8 @@ func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, start
 	if !hasBody && !cppStandaloneSpecifier(spec) {
 		return false
 	}
-	forward := id + "\x00forward"
 	if seen[id] {
+		forward := cppForwardMarker(id)
 		if !hasBody || !seen[forward] {
 			return false
 		}
@@ -356,7 +356,7 @@ func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, start
 	seen[id] = true
 	seen[cppTypeMarker(filePath, name)] = true
 	if !hasBody {
-		seen[forward] = true
+		seen[cppForwardMarker(id)] = true
 	}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -368,6 +368,10 @@ func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, start
 	})
 	return true
 }
+
+// cppForwardMarker is the seen-set key recording that id so far has only a
+// forward declaration.
+func cppForwardMarker(id string) string { return id + "\x00forward" }
 
 // cppStandaloneSpecifier reports whether a bodiless class or struct specifier
 // is a forward declaration of its own (class AActor;) rather than the type of
