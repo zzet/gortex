@@ -82,6 +82,9 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 		return false
 	}
 
+	if !lspTargetKeepsResolutionTag(e, node) {
+		delete(e.Meta, "resolution")
+	}
 	e.To = node.ID
 	if e.Confidence < 1.0 {
 		e.Confidence = 1.0
@@ -106,6 +109,9 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 	if e.Kind == graph.EdgeReads && (node.Kind == graph.KindMethod || node.Kind == graph.KindFunction) {
 		e.Kind = graph.EdgeReferences
 	}
+	// The label names the confidence tier of the bind that set it; the
+	// heuristic bind's label does not describe an LSP bind.
+	e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 
 	// Multi-repo tracking: if the resolved node lives in a
 	// different repo than the caller, mark CrossRepo so the
@@ -116,6 +122,26 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 
 	stats.Resolved++
 	return true
+}
+
+// lspTargetKeepsResolutionTag reports whether e's heuristic resolution tag
+// still describes node, the target the LSP is about to bind. The tag's live
+// readers on an LSP edge are the C# visibility restub and the reuse carry
+// (indexer/incremental_resolve.go), which re-price an edge by its tag alone.
+// The two C# visibility tags are judged by the target's shape, as the guard
+// keeps judge them, so an LSP move between two extensions or two using-static
+// overloads keeps a tag that is still true. Any other tag describes the bind
+// that chose the edge's current target and survives only when the LSP
+// confirms it; a restubbed edge's stale tag never does.
+func lspTargetKeepsResolutionTag(e *graph.Edge, node *graph.Node) bool {
+	switch res, _ := e.Meta["resolution"].(string); res {
+	case "extension_method":
+		return isCSharpExtension(node)
+	case "using_static":
+		return csharpUsingStaticImportable(node)
+	default:
+		return e.To == node.ID
+	}
 }
 
 // deferredLSPEdge is one entry in the bulk-mode deferred LSP batch: the live
