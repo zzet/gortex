@@ -211,13 +211,13 @@ func TestRenameSymbol_CppRefusesIncompleteRename(t *testing.T) {
 			reason: "overloaded",
 		},
 		{
-			// The class node of `class MYGAME_API DApiTwo : public Base,
-			// public IFoo` is named after the macro, so DApiTwo's
-			// declaration cannot be found.
+			// DOther's header is not indexed (outside the repository, or a
+			// class head the extractor misses), so DOther's declaration
+			// cannot be found.
 			name: "family member whose class is not in the graph",
 			files: func() map[string]string {
 				f := cppFamilyFiles()
-				f["DOther.h"] = "#pragma once\n#include \"Base.h\"\nclass IFoo {};\nclass MYGAME_API DOther : public Base, public IFoo {\npublic:\n    void Tick(float Dt) override;\n};\n"
+				delete(f, "DOther.h")
 				return f
 			}(),
 			edges:  true,
