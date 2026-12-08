@@ -17,6 +17,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/semantic"
 )
 
@@ -81,6 +82,12 @@ type externalsAttribution struct {
 	// form, which graph.IsStdlibStub / friends still recognise.
 	repoPrefix string
 
+	// repoRoot is the indexed repository's directory, canonical
+	// (pathkey.CanonicalPath), or "" for none; inRepoDirs caches
+	// inRepoModule per replacement directory.
+	repoRoot   string
+	inRepoDirs map[string]bool
+
 	// edgeCandidates is replaced for each loaded package by EnrichRepo. The
 	// SQLite backend fills it with predicate-shaped queries, so stub claiming
 	// never issues GetOutEdges once per go/types use or retains a repository's
@@ -113,7 +120,10 @@ type externalsAttribution struct {
 // roots' Imports maps hold ID-only stubs with an empty PkgPath, so the walk
 // alone would leave every dependency unclassifiable. Roots overlay the index
 // entries — they carry the fuller (typed) package for their own path.
-func newExternalsAttribution(g graph.Store, roots []*packages.Package, provider, repoPrefix string, depIndex map[string]*packages.Package, fset *token.FileSet) *externalsAttribution {
+// repoRoot is the indexed repository's directory ("" in projection tests):
+// a module replaced by a directory below it is the repository's own
+// (inRepoModule).
+func newExternalsAttribution(g graph.Store, roots []*packages.Package, provider, repoPrefix, repoRoot string, depIndex map[string]*packages.Package, fset *token.FileSet) *externalsAttribution {
 	pkgByPath := make(map[string]*packages.Package, len(depIndex))
 	var visit func(p *packages.Package)
 	visit = func(p *packages.Package) {
@@ -138,9 +148,14 @@ func newExternalsAttribution(g graph.Store, roots []*packages.Package, provider,
 			pkgByPath[path] = pkg
 		}
 	}
+	if repoRoot != "" {
+		repoRoot = pathkey.CanonicalPath(repoRoot)
+	}
 	return &externalsAttribution{
 		g:            g,
 		fset:         fset,
+		repoRoot:     repoRoot,
+		inRepoDirs:   make(map[string]bool),
 		pkgByPath:    pkgByPath,
 		moduleByPath: make(map[string]string),
 		extByObj:     make(map[types.Object]string),
@@ -173,7 +188,7 @@ func (e *externalsAttribution) existingNodeIDs(pkgs []*packages.Package, objToNo
 				continue
 			}
 			pkg := e.pkgByPath[obj.Pkg().Path()]
-			moduleID := externalModuleNodeID(pkg)
+			moduleID := e.externalModuleNodeID(pkg)
 			if moduleID == "" || externalNodeKind(obj) == "" {
 				continue
 			}
@@ -234,9 +249,10 @@ func (e *externalsAttribution) resolveSymbol(obj types.Object) string {
 	}
 	moduleID := e.ensureModuleNode(pkg)
 	if moduleID == "" {
-		// pkg belongs to the indexed repo (Main module). Caller should
-		// have routed obj through objToNode before falling back to
-		// externals — return "" so the caller drops the use.
+		// pkg belongs to the indexed repo: the main module or an in-repo
+		// replace target (inRepoModule). Caller should have routed obj
+		// through objToNode before falling back to externals — return ""
+		// so the caller drops the use.
 		return ""
 	}
 
@@ -476,7 +492,7 @@ func (e *externalsAttribution) ensureModuleNode(pkg *packages.Package) string {
 		return stdlibModuleID
 	}
 
-	if pkg.Module.Main {
+	if pkg.Module.Main || e.inRepoModule(pkg.Module) {
 		// The indexed repo itself — caller should treat this obj as
 		// internal and look it up in objToNode instead.
 		e.moduleByPath[importPath] = ""
@@ -516,14 +532,16 @@ func (e *externalsAttribution) ensureModuleNode(pkg *packages.Package) string {
 	return moduleID
 }
 
-func externalModuleNodeID(pkg *packages.Package) string {
+// externalModuleNodeID is the side-effect-free twin of ensureModuleNode for
+// the prefetch, which is why both check inRepoModule.
+func (e *externalsAttribution) externalModuleNodeID(pkg *packages.Package) string {
 	if pkg == nil {
 		return ""
 	}
 	if pkg.Module == nil {
 		return stdlibModuleID
 	}
-	if pkg.Module.Main {
+	if pkg.Module.Main || e.inRepoModule(pkg.Module) {
 		return ""
 	}
 	mod := pkg.Module
@@ -531,6 +549,26 @@ func externalModuleNodeID(pkg *packages.Package) string {
 		mod = mod.Replace
 	}
 	return goModuleNodeID(mod.Path, mod.Version)
+}
+
+// inRepoModule reports a module replaced by a directory that lies in the
+// indexed repository: a local replace target the repository holds. Its
+// objects are the repository's own, as the main module's are, so one without
+// a graph node gets no external node either. A replace target outside the
+// repository (`=> ../dep`), a versioned replace and a module that is not
+// replaced (its Dir is in the module cache, which may sit under the
+// repository) stay external. With no repoRoot, relativePath reports none.
+func (e *externalsAttribution) inRepoModule(mod *packages.Module) bool {
+	if mod.Replace == nil || mod.Replace.Version != "" || mod.Replace.Dir == "" {
+		return false
+	}
+	dir := mod.Replace.Dir
+	if in, ok := e.inRepoDirs[dir]; ok {
+		return in
+	}
+	in := relativePath(pathkey.CanonicalPath(dir), e.repoRoot) != ""
+	e.inRepoDirs[dir] = in
+	return in
 }
 
 // drainPendingAdds performs the final missing-node recheck immediately before
