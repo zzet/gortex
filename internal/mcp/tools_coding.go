@@ -2840,9 +2840,58 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
+	// Graph-backed edits in a pending file are provisional too: its current
+	// line can have a different binding even when the spelling still matches.
+	pendingFiles := make(map[string]bool, len(gaps))
+	for _, gap := range gaps {
+		pendingFiles[s.repoRelative(gap.path)] = true
+	}
+
+	// 1b. C++ methods: the in-class declaration (not a graph node) and, for a
+	// virtual method, the rest of its override family. See rename_cpp.go.
+	var usageEdges []*graph.Edge
+	if isCppMethodNode(node) {
+		plan, refusal := s.planCppMethodRename(ctx, s.engineFor(ctx), node, resolvePath)
+		if refusal != "" {
+			return mcp.NewToolResultError("rename refused: " + refusal), nil
+		}
+		// A provisional edit is reported but never written. Leaving a
+		// declaration or a family member behind does not compile, so a
+		// pending file among them refuses the whole rename instead.
+		for _, site := range append([]cppRenameSite{{file: node.FilePath, line: node.StartLine, reason: "definition"}}, plan.sites...) {
+			if pendingFiles[site.file] {
+				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) is in a file whose relations are still pending, so it could only be a provisional edit; retry once the file is reindexed", site.file, site.line, site.reason)), nil
+			}
+		}
+		for _, site := range plan.sites {
+			key := fmt.Sprintf("%s:%d", site.file, site.line)
+			if editSeen[key] {
+				continue
+			}
+			srcLine := s.readSingleLineAt(ctx, resolvePath(site.file), site.line)
+			newText, ok := rewrite(srcLine)
+			if !ok {
+				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) does not name %s", site.file, site.line, site.reason, oldName)), nil
+			}
+			editSeen[key] = true
+			edits = append(edits, renameEdit{
+				File:       site.file,
+				Line:       site.line,
+				OldText:    srcLine,
+				NewText:    newText,
+				Confidence: "high",
+				Reason:     site.reason,
+			})
+		}
+		for _, m := range plan.members {
+			usageEdges = append(usageEdges, s.engineFor(ctx).FindUsages(m.ID).Edges...)
+		}
+	}
+
 	// 2. All graph usages (calls, references, instantiates).
 	usages := s.engineFor(ctx).FindUsages(id)
-	for _, edge := range usages.Edges {
+	usageEdges = append(append([]*graph.Edge(nil), usages.Edges...), usageEdges...)
+	for _, edge := range usageEdges {
 		if edge.Line == 0 {
 			continue
 		}
@@ -2942,12 +2991,6 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
-	// Graph-backed edits in a pending file are provisional too: its current
-	// line can have a different binding even when the spelling still matches.
-	pendingFiles := make(map[string]bool, len(gaps))
-	for _, gap := range gaps {
-		pendingFiles[s.repoRelative(gap.path)] = true
-	}
 	var verified, provisional []renameEdit
 	for _, edit := range edits {
 		if pendingFiles[edit.File] {
