@@ -583,9 +583,23 @@ func (r *Router) ForSpec(spec *ServerSpec) (*Provider, error) {
 
 // ForSpecWorkspace returns the provider for a named spec under the
 // given workspace root, spawning it on first call. The (spec,
-// workspace) tuple uniquely identifies the cached Provider.
+// workspace) tuple uniquely identifies the cached Provider. The result
+// is not pinned, so eviction may close it at any time; a caller that
+// drives the server through a request uses AcquireSpecWorkspace.
 func (r *Router) ForSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, error) {
 	return r.forSpecWorkspace(spec, workspace, false)
+}
+
+// AcquireSpecWorkspace is ForSpecWorkspace pinned for one request: the LRU
+// evictor, idle reaper and checkout eviction all skip the provider until
+// release is called, so a request never has its server closed under it. The
+// release is idempotent. An error pins nothing and returns no release.
+func (r *Router) AcquireSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, func(), error) {
+	p, err := r.forSpecWorkspace(spec, workspace, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, sync.OnceFunc(func() { r.ReleaseSpecWorkspace(spec.Name, workspace) }), nil
 }
 
 // providerStart is a provider start in progress for one providerKey. done
