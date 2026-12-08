@@ -251,28 +251,71 @@ func TestBulkDurabilityReservationAdmission(t *testing.T) {
 // resets the log. The reserved durability TRUNCATE is that reset, and its
 // reservation refuses the reclaim, so its own writer admission must not park
 // on the bound: it used to wait out the whole park cap, then record a miss
-// and switch the bound off for its cool-down.
+// and switch the bound off for its cool-down. Only the TRUNCATE is exempt:
+// another writer still parks, and the TRUNCATE's reset releases it.
 func TestBulkDurabilityCheckpointSkipsWALBoundPark(t *testing.T) {
-	s, _ := openWALBoundStore(t)
-	s.BeginBulkLoad()
-	exit, err := s.flushBulkLocked()
-	require.NoError(t, err)
-	require.True(t, exit.durabilityCheckpoint)
-	// Grow the log past the bound behind the gate's back, so no write of the
-	// fixture itself is admitted (or parked) by the bound.
-	for k := 0; s.retirementLogBytes() < 2*int64(walBoundCaseBytes); k++ {
-		_, err := s.writerDB.Exec(`UPDATE wal_churn SET payload = randomblob(1024) WHERE id % 16 = ?`, k%16)
+	overBound := func(t *testing.T) (*Store, bulkWindowExit) {
+		t.Helper()
+		s, _ := openWALBoundStore(t)
+		s.BeginBulkLoad()
+		exit, err := s.flushBulkLocked()
 		require.NoError(t, err)
+		require.True(t, exit.durabilityCheckpoint)
+		// Grow the log past the bound behind the gate's back, so no write of
+		// the fixture itself is admitted (or parked) by the bound.
+		for k := 0; s.retirementLogBytes() < 2*int64(walBoundCaseBytes); k++ {
+			_, err := s.writerDB.Exec(`UPDATE wal_churn SET payload = randomblob(1024) WHERE id % 16 = ?`, k%16)
+			require.NoError(t, err)
+		}
+		require.True(t, walBoundProbe(s).hookInstalled)
+		return s, exit
 	}
-	require.True(t, walBoundProbe(s).hookInstalled)
-	synctest.Test(t, func(t *testing.T) {
-		started := time.Now()
-		require.NoError(t, s.finishBulkWindowExit(exit))
-		require.Less(t, time.Since(started), walBoundMaxPark, "durability parked on the WAL bound")
+	noMiss := func(t *testing.T, s *Store, parks int64) {
+		t.Helper()
+		got := walBoundProbe(s)
+		require.Equal(t, parks, got.parks)
+		require.Zero(t, got.misses)
+		require.Zero(t, s.walBound.cooldown.Load(), "no miss cool-down switches the bound off")
+		require.Zero(t, walFileSize(s.dbPath+"-wal"), "the durability TRUNCATE resets the log")
+	}
+
+	t.Run("durability_truncate", func(t *testing.T) {
+		s, exit := overBound(t)
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			require.NoError(t, s.finishBulkWindowExit(exit))
+			require.Less(t, time.Since(started), walBoundMaxPark, "durability parked on the WAL bound")
+		})
+		noMiss(t, s, 0)
 	})
-	got := walBoundProbe(s)
-	require.Zero(t, got.parks, "the reserved TRUNCATE must not park on the bound")
-	require.Zero(t, got.misses)
-	require.Zero(t, s.walBound.cooldown.Load(), "no miss cool-down switches the bound off")
-	require.Zero(t, walFileSize(s.dbPath+"-wal"), "the durability TRUNCATE resets the log")
+
+	t.Run("other_writer_still_parks", func(t *testing.T) {
+		s, _ := overBound(t)
+		synctest.Test(t, func(t *testing.T) {
+			require.NoError(t, s.reserveForegroundCheckpoint(t.Context()))
+			defer s.releaseForegroundCheckpoint()
+			writerDone := make(chan struct{})
+			go func() {
+				defer close(writerDone)
+				if err := s.writeMu.LockContext(t.Context()); err == nil {
+					s.writeMu.Unlock()
+				}
+			}()
+			synctest.Wait()
+			require.EqualValues(t, 1, walBoundProbe(s).parks, "an ordinary writer must still park during the reservation")
+			select {
+			case <-writerDone:
+				t.Fatal("an ordinary writer bypassed the WAL bound during the reservation")
+			default:
+			}
+			// The marked TRUNCATE passes admission, and its reset releases the
+			// parked writer well before the park cap.
+			started := time.Now()
+			_, err := s.checkpointWALWithContextResult(context.WithValue(t.Context(), durabilityCheckpointKey{}, true))
+			require.NoError(t, err)
+			<-writerDone
+			require.Less(t, time.Since(started), walBoundMaxPark)
+		})
+		noMiss(t, s, 1)
+	})
 }
