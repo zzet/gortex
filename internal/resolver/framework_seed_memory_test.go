@@ -2,12 +2,14 @@ package resolver
 
 import (
 	"iter"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 type frameworkCandidateYieldCounter struct {
@@ -29,7 +31,8 @@ func (s *frameworkCandidateYieldCounter) EdgesInScopeSeq(repos, files []string, 
 
 func TestFrameworkCandidateGateDoesNotRetainWholeKind(t *testing.T) {
 	// Given one matching call followed by unrelated calls, when the gate
-	// finds its witness, then it neither yields nor caches the remaining kind.
+	// streams the kind, then it keeps only the witness and the pass's name
+	// tokens, and the later name reader does not stream the kind again.
 	g := graph.New()
 	g.AddNode(frameworkTestNode("repo", "changed.go", "caller", graph.KindFunction, "caller", "go", nil))
 	g.AddEdge(&graph.Edge{From: "caller", To: "unresolved::stub", Kind: graph.EdgeCalls, FilePath: "changed.go", Line: 1, Meta: map[string]any{"via": "grpc.stub"}})
@@ -42,12 +45,11 @@ func TestFrameworkCandidateGateDoesNotRetainWholeKind(t *testing.T) {
 	require.True(t, has)
 	require.Equal(t, 1, witness.Line)
 	requireNoFrameworkWholeKindCache(t, seed)
-	require.Equal(t, 1, store.yields)
-	require.Equal(t, 2, seed.rows, "one file node plus the gate witness")
-	// A later declared name reader still gets the whole projection.
+	require.Equal(t, 100, store.yields)
+	require.Equal(t, 101, seed.rows, "one file node plus one pass over the kind")
 	require.Contains(t, seed.declaredNames(frameworkSynthSeedDeclarationFor(SynthGRPCStub)), "stub")
-	require.Equal(t, 101, store.yields)
-	require.Equal(t, 102, seed.rows, "name extraction counts the complete stream")
+	require.Equal(t, 100, store.yields, "name extraction reuses the gate's tokens")
+	require.Equal(t, 101, seed.rows)
 }
 
 func TestFrameworkIncomingSeedOmitsSourceOwnedRows(t *testing.T) {
@@ -300,24 +302,35 @@ func TestFrameworkPopulatedDeltaIncomingMatchesSourceProjection(t *testing.T) {
 // BenchmarkFrameworkScopedSeedLargeFile measures the allocation a scoped run
 // pays to gate and name-extract a very large changed file.
 func BenchmarkFrameworkScopedSeedLargeFile(b *testing.B) {
-	g := graph.New()
-	g.AddNode(frameworkTestNode("repo", "big.go", "caller", graph.KindFunction, "caller", "go", nil))
-	g.AddEdge(&graph.Edge{From: "caller", To: "unresolved::stub", Kind: graph.EdgeCalls, FilePath: "big.go", Line: 1,
-		Meta: map[string]any{"via": "grpc.stub", "grpc_service": "S", "grpc_method": "M"}})
-	for line := 2; line <= 50000; line++ {
-		g.AddEdge(&graph.Edge{From: "caller", To: "unresolved::ordinary", Kind: graph.EdgeCalls, FilePath: "big.go", Line: line,
-			Meta: map[string]any{"k": "v"}})
+	for _, name := range []string{"graph", "sqlite"} {
+		b.Run(name, func(b *testing.B) {
+			var store graph.Store = graph.New()
+			if name == "sqlite" {
+				sq, err := store_sqlite.Open(filepath.Join(b.TempDir(), "graph.sqlite"))
+				require.NoError(b, err)
+				b.Cleanup(func() { _ = sq.Close() })
+				store = sq
+			}
+			nodes := []*graph.Node{frameworkTestNode("repo", "big.go", "caller", graph.KindFunction, "caller", "go", nil)}
+			edges := []*graph.Edge{{From: "caller", To: "unresolved::stub", Kind: graph.EdgeCalls, FilePath: "big.go", Line: 1,
+				Meta: map[string]any{"via": "grpc.stub", "grpc_service": "S", "grpc_method": "M"}}}
+			for line := 2; line <= 50000; line++ {
+				edges = append(edges, &graph.Edge{From: "caller", To: "unresolved::ordinary", Kind: graph.EdgeCalls, FilePath: "big.go", Line: line,
+					Meta: map[string]any{"k": "v"}})
+			}
+			store.AddBatch(nodes, edges)
+			decl := frameworkSynthSeedDeclarationFor(SynthGRPCStub)
+			b.ReportAllocs()
+			var retained uint64
+			for b.Loop() {
+				seed := newFrameworkDeclaredSeed(store, map[string]bool{"repo": true}, []string{"big.go"})
+				seed.passCandidate(SynthGRPCStub)
+				seed.declaredNames(decl)
+				retained = seedRetainedEdges(seed)
+			}
+			b.ReportMetric(float64(retained), "retained-edges")
+		})
 	}
-	decl := frameworkSynthSeedDeclarationFor(SynthGRPCStub)
-	b.ReportAllocs()
-	var retained uint64
-	for b.Loop() {
-		seed := newFrameworkDeclaredSeed(g, map[string]bool{"repo": true}, []string{"big.go"})
-		seed.passCandidate(SynthGRPCStub)
-		seed.declaredNames(decl)
-		retained = seedRetainedEdges(seed)
-	}
-	b.ReportMetric(float64(retained), "retained-edges")
 }
 
 func seedRetainedEdges(seed *frameworkDeclaredSeed) uint64 {

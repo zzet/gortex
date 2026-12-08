@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +40,8 @@ import (
 
 // frameworkSeedDeclaration is what one synthesizer needs from the change.
 type frameworkSeedDeclaration struct {
+	// name is the pass the declaration belongs to, set by frameworkSynthSeedDeclarationFor.
+	name string
 	// legacy selects the bounded shared seed (see above).
 	legacy bool
 	// incoming lists the edge kinds of rows sourced outside the changed
@@ -241,6 +244,7 @@ func frameworkSynthSeedDeclarationFor(name string) frameworkSeedDeclaration {
 	if !ok {
 		panic("framework synthesizer has no seed declaration: " + name)
 	}
+	decl.name = name
 	return decl
 }
 
@@ -286,6 +290,10 @@ type frameworkDeclaredSeed struct {
 
 	incomingRead bool
 	incoming     map[graph.EdgeKind][]*graph.Edge
+
+	// fused holds, per pass, the join tokens its candidate gate already
+	// extracted from a streamed kind, so name extraction need not stream it again.
+	fused map[string]map[graph.EdgeKind]map[string]struct{}
 
 	endpointsRead bool
 	endpoints     map[string]*graph.Node
@@ -492,27 +500,13 @@ func (d *frameworkDeclaredSeed) declaredNames(decl frameworkSeedDeclaration) []s
 		}
 	}
 	if decl.nameEdge != nil {
-		note := func(edge *graph.Edge) {
-			if edge == nil || edge.Meta == nil || !decl.nameEdge(edge) {
-				return
-			}
-			if graph.IsUnresolvedTarget(edge.To) {
-				addDeclaredFrameworkToken(tokens, graph.UnresolvedName(edge.To))
-			}
-			if decl.nameKeys == nil {
-				for _, value := range edge.Meta {
-					addDeclaredFrameworkToken(tokens, value)
-				}
-				return
-			}
-			for _, key := range decl.nameKeys {
-				if value, ok := edge.Meta[key]; ok {
-					addDeclaredFrameworkToken(tokens, value)
-				}
-			}
-		}
+		note := func(edge *graph.Edge) { decl.noteNameEdge(tokens, edge) }
 		for _, kind := range decl.nameKinds {
-			if d.store != nil && len(d.fileIDs) > 0 {
+			if got, ok := d.fused[decl.name][kind]; ok {
+				for token := range got {
+					tokens[token] = struct{}{}
+				}
+			} else if d.store != nil && len(d.fileIDs) > 0 {
 				started := time.Now()
 				for row := range graph.EdgesInScopeSeq(d.store, d.scope.repoPrefixes, d.scope.filePaths, kind) {
 					if row.Edge != nil {
@@ -535,6 +529,27 @@ func (d *frameworkDeclaredSeed) declaredNames(decl frameworkSeedDeclaration) []s
 	}
 	sort.Strings(names)
 	return names
+}
+
+// noteNameEdge adds the join tokens of one edge the declaration names.
+func (decl frameworkSeedDeclaration) noteNameEdge(tokens map[string]struct{}, edge *graph.Edge) {
+	if edge == nil || edge.Meta == nil || !decl.nameEdge(edge) {
+		return
+	}
+	if graph.IsUnresolvedTarget(edge.To) {
+		addDeclaredFrameworkToken(tokens, graph.UnresolvedName(edge.To))
+	}
+	if decl.nameKeys == nil {
+		for _, value := range edge.Meta {
+			addDeclaredFrameworkToken(tokens, value)
+		}
+		return
+	}
+	for _, key := range decl.nameKeys {
+		if value, ok := edge.Meta[key]; ok {
+			addDeclaredFrameworkToken(tokens, value)
+		}
+	}
 }
 
 // namedNodes returns every node carrying one of names, read once per name
@@ -692,18 +707,37 @@ func (d *frameworkDeclaredSeed) passCandidate(name string) (bool, *graph.Edge) {
 	}
 	for _, kind := range kinds {
 		if d.store != nil && len(d.fileIDs) > 0 {
-			// Stream the kind instead of caching it: a gate needs one witness,
-			// and a cached kind stayed on the seed for the whole registry run.
+			// Stream the kind once instead of caching it. A kind the pass also
+			// names from is read to the end so the same pass keeps only its
+			// small token set; otherwise the first witness is enough.
 			started := time.Now()
 			var witness *graph.Edge
+			var tokens map[string]struct{}
+			if decl.nameEdge != nil && slices.Contains(decl.nameKinds, kind) {
+				tokens = make(map[string]struct{})
+			}
 			for row := range graph.EdgesInScopeSeq(d.store, d.scope.repoPrefixes, d.scope.filePaths, kind) {
 				if row.Edge != nil {
 					d.rows++
 				}
-				if edge := row.Edge; edge != nil && edge.Meta != nil && selects(edge) {
-					witness = edge
-					break
+				if tokens != nil {
+					decl.noteNameEdge(tokens, row.Edge)
 				}
+				if edge := row.Edge; witness == nil && edge != nil && edge.Meta != nil && selects(edge) {
+					witness = edge
+					if tokens == nil {
+						break
+					}
+				}
+			}
+			if tokens != nil {
+				if d.fused == nil {
+					d.fused = make(map[string]map[graph.EdgeKind]map[string]struct{})
+				}
+				if d.fused[name] == nil {
+					d.fused[name] = make(map[graph.EdgeKind]map[string]struct{})
+				}
+				d.fused[name][kind] = tokens
 			}
 			d.elapsed += time.Since(started)
 			if witness != nil {
