@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -755,6 +756,43 @@ func TestReviewDiff_Tier2aStaleGroundingSymbolOnlyGraphAndStandalone(t *testing.
 		outDot := decodeReviewDiff(t, callReview(t, srv, map[string]any{"repo": ".", "diff": diff}))
 		require.Equal(t, "APPROVE", outDot.Verdict)
 		require.Equal(t, review.CheckRan, outDot.Checks.Rulepack.Status)
+	})
+}
+
+// gitCaptured runs git and returns stdout, for building exact paste fixtures.
+func gitCaptured(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	require.NoError(t, err, "git %v", args)
+	return string(out)
+}
+
+func TestReviewDiff_PastedU3AppendOnCommittedDiskPrefersTier2b(t *testing.T) {
+	t.Run("-U3 append already on disk must not double-insert", func(t *testing.T) {
+		base := "package pkg\n\ntype Store struct{}\n\nfunc Existing(v any) string {\n\treturn \"\"\n}\n"
+		post := base + "\n// Validate runs validation matching the appended source path.\nfunc (s Store) Validate() error {\n\treturn nil\n}\n"
+		dir := initReviewDiffGitRepo(t, map[string]string{"pkg/w.go": base})
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pkg/w.go"), []byte(post), 0o644))
+		// Real default-context append diff, exactly as a user would paste.
+		diff := gitCaptured(t, dir, "diff", "-U3", "HEAD", "--", "pkg/w.go")
+		srv := indexedSiblingServer(t, dir)
+		out := decodeReviewDiff(t, callReview(t, srv, map[string]any{"repo": dir, "diff": diff}))
+		// The committed file already contains the change. Gortex must treat it
+		// as the post-image (Tier 2b). Re-applying the insertion onto the same
+		// file with Tier 2a duplicates the method, fails Go parsing, and hides
+		// the changed symbol (0 symbols / false approve).
+		require.Equal(t, review.CheckRan, out.Checks.Rulepack.Status)
+		require.Equal(t, review.CheckRan, out.Checks.Impact.Status)
+		var found bool
+		for _, risk := range out.FileRisk {
+			if risk.File == "pkg/w.go" {
+				found = true
+				require.Greater(t, risk.Symbols, 0, "changed symbol must be detected on committed post-image")
+			}
+		}
+		require.True(t, found, "pkg/w.go must appear in file risk")
 	})
 }
 
