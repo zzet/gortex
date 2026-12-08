@@ -40,7 +40,7 @@ var extractorVersions = map[string]int{
 	// the same change that alters a language's extraction logic, e.g.
 	//   "go": 2,
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
-	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
+	"php":        4,                                      // framework edges and attribute args are emitted in a stable order (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges))
 	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"rust":       7,                                      // retain source imports for trait-object dispatch; decorated fns carry decorated_from_line so a route on an attribute line attributes to its handler; retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
@@ -48,6 +48,7 @@ var extractorVersions = map[string]int{
 	"python":     2,                                      // decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
 	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
+	"ruby":       2,                                      // Rails callback edges are emitted in a stable action order
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges
 	"dart":       2,                                      // a type's `implements` clause emits declared implements edges
