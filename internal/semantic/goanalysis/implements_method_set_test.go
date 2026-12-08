@@ -70,7 +70,8 @@ func TestEnrichImplementsConfirmsOnlyMethodSetMatches(t *testing.T) {
 // type (Box[T]) and from a type whose method fixes T (IntBox), when the pass
 // runs, then go/types verifies and confirms each of them, while a type with
 // the right method name but the wrong signature (StrBox against Sized) stays
-// heuristic. No interface-to-interface edge is added where none existed.
+// heuristic. Both kinds only confirm: no interface-to-interface edge and no
+// generic-instantiation edge is added where none existed.
 func TestEnrichImplementsConfirmsEmbeddedAndGenericInterfaces(t *testing.T) {
 	root := resolvedTempDir(t)
 	writeGoMod(t, root, "example.com/generic")
@@ -100,6 +101,8 @@ type StrBox struct{}
 func (StrBox) Size() string { return "" }
 
 type Other interface{ Close() error }
+
+type Lister[T any] interface{ Get() T }
 `)
 	node := func(name string, kind graph.NodeKind, line int) *graph.Node {
 		return &graph.Node{ID: "main.go::" + name, Kind: kind, Name: name, FilePath: "main.go", StartLine: line, EndLine: line, Language: "go"}
@@ -110,6 +113,7 @@ type Other interface{ Close() error }
 		node("Getter", graph.KindInterface, 10), node("Box", graph.KindType, 12),
 		node("IntBox", graph.KindType, 16), node("Sized", graph.KindInterface, 20),
 		node("StrBox", graph.KindType, 22), node("Other", graph.KindInterface, 26),
+		node("Lister", graph.KindInterface, 28),
 	} {
 		g.AddNode(n)
 	}
@@ -138,4 +142,6 @@ type Other interface{ Close() error }
 	assert.Equal(t, 0.5, implements("StrBox", "Sized").Confidence, "Size() string does not satisfy Size() int")
 	assert.Nil(t, implements("Ext", "Other"), "a method-set superset between interfaces adds no edge")
 	assert.Nil(t, implements("Base", "Other"))
+	assert.Nil(t, implements("IntBox", "Lister"), "a generic instantiation match adds no edge")
+	assert.Nil(t, implements("Box", "Lister"))
 }

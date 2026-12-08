@@ -1242,8 +1242,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	stampPlanDur := time.Since(stampPlanStart)
 	implementsPlanStart := time.Now()
 	interfaceIDs := implementationInterfaceIDs(objToNode, nodesByID)
-	missingPairs, embeddedPairs := verifiedImplementationPairs(objToNode, nodesByID)
-	verifiedPairs := implementationPairSet(missingPairs, embeddedPairs)
+	missingPairs, confirmOnlyPairs := verifiedImplementationPairs(objToNode, nodesByID)
+	verifiedPairs := implementationPairSet(missingPairs, confirmOnlyPairs)
 	implementsPlanDur := time.Since(implementsPlanStart)
 
 	// A checkout pass's handle carries only the files its generation
@@ -2865,14 +2865,15 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 }
 
 // verifiedImplementationPairs returns the (type, interface) pairs go/types
-// verifies, and separately the (interface, interface) pairs where the first
-// interface's method set covers the second's (an interface that embeds
-// another). Both confirm an existing heuristic edge; only the first adds a
-// missing one, since a method-set superset between two interfaces is not a
-// declared relation. A generic interface is checked against its
-// instantiations with type arguments the source's own type parameters or
-// method signatures supply (implementsInterface).
-func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) (pairs, embedded []implementationPair) {
+// verifies directly, and separately the pairs that may only confirm an
+// existing heuristic edge: an interface whose method set covers another's
+// (one that embeds it), and a match against a generic interface found by
+// instantiating it with type arguments the source supplies
+// (implementsInterface). Only the first list adds missing edges: a
+// method-set superset between two interfaces is not a declared relation,
+// and an instantiation match would link every type with a matching method
+// to a single-method generic interface.
+func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) (pairs, confirmOnly []implementationPair) {
 	// Collect interfaces and the types to check against them. Method names
 	// form a cheap, lossless prefilter: exact go/types checks still decide
 	// every edge.
@@ -2967,18 +2968,19 @@ func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID ma
 			if !containsAllMethodNames {
 				continue
 			}
-			if !implementsInterface(source.typ, source.pointer, ifaceEntry.named, ifaceEntry.iface, requiredNames) {
+			ok, instantiated := implementsInterface(source.typ, source.pointer, ifaceEntry.named, ifaceEntry.iface, requiredNames)
+			if !ok {
 				continue
 			}
 			pair := implementationPair{from: source.nodeID, to: ifaceEntry.nodeID}
-			if source.isInterface {
-				embedded = append(embedded, pair)
+			if source.isInterface || instantiated {
+				confirmOnly = append(confirmOnly, pair)
 			} else {
 				pairs = append(pairs, pair)
 			}
 		}
 	}
-	return pairs, embedded
+	return pairs, confirmOnly
 }
 
 // maxInterfaceTypeArgCandidates bounds the type arguments implementsInterface
@@ -2992,12 +2994,13 @@ const maxInterfaceTypeArgCandidates = 8
 // type parameters, the types in the signatures of typ's methods that the
 // interface names (IntBox's Get() int against Getter[int]). Each candidate is
 // decided by types.Implements, so a match is always a real implementation.
-func implementsInterface(typ, pointer types.Type, named *types.Named, iface *types.Interface, methodNames []string) bool {
+// instantiated reports a match found only through an instantiation.
+func implementsInterface(typ, pointer types.Type, named *types.Named, iface *types.Interface, methodNames []string) (ok, instantiated bool) {
 	if types.Implements(typ, iface) || types.Implements(pointer, iface) {
-		return true
+		return true, false
 	}
 	if named == nil || named.TypeParams().Len() == 0 {
-		return false
+		return false, false
 	}
 	arity := named.TypeParams().Len()
 	try := func(args []types.Type) bool {
@@ -3014,11 +3017,11 @@ func implementsInterface(typ, pointer types.Type, named *types.Named, iface *typ
 			args[i] = own.TypeParams().At(i)
 		}
 		if try(args) {
-			return true
+			return true, true
 		}
 	}
 	if arity > 2 {
-		return false
+		return false, false
 	}
 	var candidates []types.Type
 	add := func(t types.Type) {
@@ -3053,19 +3056,19 @@ func implementsInterface(typ, pointer types.Type, named *types.Named, iface *typ
 	if arity == 1 {
 		for _, c := range candidates {
 			if try([]types.Type{c}) {
-				return true
+				return true, true
 			}
 		}
-		return false
+		return false, false
 	}
 	for _, a := range candidates {
 		for _, b := range candidates {
 			if try([]types.Type{a, b}) {
-				return true
+				return true, true
 			}
 		}
 	}
-	return false
+	return false, false
 }
 
 func (p *Provider) addMissingImplementationPairs(g graph.Store, pairs []implementationPair, nodesByID map[string]*graph.Node) int {
