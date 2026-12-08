@@ -167,7 +167,7 @@ func isCppExportMacro(tok string) bool {
 	if tok == "" || tok[0] < 'A' || tok[0] > 'Z' {
 		return false
 	}
-	if !(len(tok) > len("_API") && strings.HasSuffix(tok, "_API")) && !strings.Contains(tok, "EXPORT") {
+	if (len(tok) <= len("_API") || !strings.HasSuffix(tok, "_API")) && !strings.Contains(tok, "EXPORT") {
 		return false
 	}
 	for i := 0; i < len(tok); i++ {
