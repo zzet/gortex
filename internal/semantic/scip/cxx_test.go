@@ -212,3 +212,50 @@ func TestEnrichFromIndexCxx(t *testing.T) {
 	}
 	assert.Empty(t, g.GetInEdges("game/Source/Other.cpp::AOther.Tick"), "another class's Tick is untouched")
 }
+
+// TestResolveCxxExternalSymbolsNamesakes covers the namesakes the cross-repo
+// lookup has to refuse: a method of a class name that two libraries define,
+// and a free function whose namesake lives in another namespace.
+func TestResolveCxxExternalSymbolsNamesakes(t *testing.T) {
+	const (
+		coreArray  = "engine/Core/Array.h::TArray"
+		chaosArray = "engine/Chaos/Array.h::TArray"
+		chaosNum   = "engine/Chaos/Array.h::TArray.Num"
+		testEnsure = "engine/Tests/AssertTest.cpp::EnsureFailed"
+		basicLog   = "engine/Logging/Log.cpp::BasicLog"
+		exitReq    = "engine/CoreGlobals.h::IsEngineExitRequested"
+
+		numSym     = "cxx . . $ TArray#Num(aa)."
+		ensureSym  = "cxx . . $ UE/Assert/Private/EnsureFailed(bb)."
+		logSym     = "cxx . . $ UE/Logging/Private/BasicLog(cc)."
+		exitSym    = "cxx . . $ IsEngineExitRequested(dd)."
+		otherLogNS = "cxx . . $ UE/Other/BasicLog(ee)."
+		isValidSym = "cxx . . $ IsValid(ff)."
+		testLocal  = "game/Tests/MinimapTest.cpp::IsValid"
+	)
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: coreArray, Kind: graph.KindType, Name: "TArray", FilePath: "engine/Core/Array.h", StartLine: 700, EndLine: 1200, Language: "cpp", RepoPrefix: "engine"},
+		{ID: chaosArray, Kind: graph.KindType, Name: "TArray", FilePath: "engine/Chaos/Array.h", StartLine: 12, EndLine: 51, Language: "cpp", RepoPrefix: "engine"},
+		// Only the Chaos class has a method node for Num.
+		{ID: chaosNum, Kind: graph.KindMethod, Name: "Num", FilePath: "engine/Chaos/Array.h", StartLine: 31, EndLine: 34, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"receiver": "TArray"}},
+		{ID: testEnsure, Kind: graph.KindFunction, Name: "EnsureFailed", FilePath: "engine/Tests/AssertTest.cpp", StartLine: 15, EndLine: 18, Language: "cpp", RepoPrefix: "engine"},
+		{ID: basicLog, Kind: graph.KindFunction, Name: "BasicLog", FilePath: "engine/Logging/Log.cpp", StartLine: 40, EndLine: 60, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"scope_ns": "UE::Logging::Private"}},
+		{ID: exitReq, Kind: graph.KindFunction, Name: "IsEngineExitRequested", FilePath: "engine/CoreGlobals.h", StartLine: 300, EndLine: 303, Language: "cpp", RepoPrefix: "engine"},
+		// A test's namespace-local helper; the global IsValid has no node.
+		{ID: testLocal, Kind: graph.KindFunction, Name: "IsValid", FilePath: "game/Tests/MinimapTest.cpp", StartLine: 20, EndLine: 23, Language: "cpp", RepoPrefix: "game",
+			Meta: map[string]any{"scope_ns": "MinimapTestLocal"}},
+	}, nil)
+
+	got := resolveCxxExternalSymbols(g, []string{numSym, ensureSym, logSym, exitSym, otherLogNS, isValidSym})
+	ids := make(map[string]string, len(got))
+	for symbol, n := range got {
+		ids[symbol] = n.ID
+	}
+	assert.Equal(t, map[string]string{logSym: basicLog, exitSym: exitReq}, ids,
+		"TArray is defined twice, so its Num binds to nothing; a namespaced function does not bind to a global "+
+			"namesake or one in another namespace, nor a global one to a namespaced namesake; a namespaced and a "+
+			"global function each bind to their own")
+}

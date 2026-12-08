@@ -284,8 +284,10 @@ func cxxNodeMatches(n *graph.Node, s cxxSymbol) bool {
 // but never defines to the one graph node that holds their declaration,
 // looking across every tracked repository. A symbol whose name fits several
 // nodes (overloads, the same class name in two namespaces, a class seen
-// only through forward declarations) maps to nothing. Type nodes that span a
-// single line are forward declarations and are not candidates.
+// only through forward declarations, a method of a class name that two
+// libraries define) maps to nothing, and a free function binds only to a
+// node in its own namespace. Type nodes that span a single line are forward
+// declarations and are not candidates.
 func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*graph.Node {
 	parsed := make(map[string]cxxSymbol, len(symbols))
 	nameSet := make(map[string]struct{})
@@ -296,6 +298,9 @@ func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*grap
 		}
 		parsed[symbol] = s
 		nameSet[s.name] = struct{}{}
+		if s.owner != "" {
+			nameSet[s.owner] = struct{}{}
+		}
 	}
 	if len(parsed) == 0 {
 		return nil
@@ -307,6 +312,9 @@ func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*grap
 	byName := g.FindNodesByNames(names)
 	out := make(map[string]*graph.Node, len(parsed))
 	for symbol, s := range parsed {
+		if s.owner != "" && cxxOwnerAmbiguous(byName[s.owner], s) {
+			continue
+		}
 		var found *graph.Node
 		ambiguous := false
 		for _, n := range byName[s.name] {
@@ -315,6 +323,14 @@ func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*grap
 			}
 			if s.isType() && n.EndLine <= n.StartLine {
 				continue
+			}
+			if s.isCallable() && s.owner == "" {
+				// A free function is told apart from its namesakes only by
+				// its namespace, so a node in another namespace, or in none
+				// when the symbol has one, is not it.
+				if ns, _ := n.Meta["scope_ns"].(string); ns != s.namespace {
+					continue
+				}
 			}
 			if found != nil && found.ID != n.ID {
 				ambiguous = true
@@ -327,6 +343,22 @@ func resolveCxxExternalSymbols(g graph.Store, symbols []string) map[string]*grap
 		}
 	}
 	return out
+}
+
+// cxxOwnerAmbiguous reports whether the type a member symbol belongs to has
+// more than one class definition in the graph, as when two libraries each
+// define a TArray. A method node records its class only by name, so a
+// unique method name would still bind to whichever library's class the
+// graph happens to hold a method node for.
+func cxxOwnerAmbiguous(candidates []*graph.Node, s cxxSymbol) bool {
+	owner := cxxSymbol{namespace: s.namespace, name: s.owner, suffix: '#'}
+	definitions := 0
+	for _, n := range candidates {
+		if n.EndLine > n.StartLine && cxxNodeMatches(n, owner) {
+			definitions++
+		}
+	}
+	return definitions > 1
 }
 
 // directCxxBases keeps, of the types a class lists as implementation
