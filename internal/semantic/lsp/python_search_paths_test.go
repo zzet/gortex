@@ -113,6 +113,73 @@ func TestScriptImportDirs_DropsShadowingDirs(t *testing.T) {
 	assert.Equal(t, []string{"keep", "keep2"}, scriptImportDirs(f.nodes, f.edges))
 }
 
+// thirdPartyImport records `import <module>` in file rel that the resolver
+// bound to a third-party module (to is the edge target it wrote).
+func (f *pyFixture) thirdPartyImport(rel, module, to string) {
+	if f.lines == nil {
+		f.lines = map[string]int{}
+	}
+	f.lines[rel] += 2
+	line := f.lines[rel]
+	f.nodes = append(f.nodes, &graph.Node{ID: f.id(rel) + "::import::" + module, Kind: graph.KindImport,
+		FilePath: f.id(rel), RepoPrefix: f.prefix, Language: "python", StartLine: line,
+		Meta: map[string]any{"path": module}})
+	f.edges = append(f.edges, &graph.Edge{From: f.id(rel), To: to, Kind: graph.EdgeImports,
+		FilePath: f.id(rel), Line: line})
+}
+
+// Extra paths come before site-packages, so a script directory holding a
+// module named like an installed package (its own yaml.py) would rebind
+// every `import yaml` elsewhere in the repo. It is dropped when a file
+// outside it imports that name as third-party. The sibling scripts' own
+// statement-level `import yaml` lands on module::pypi:yaml too (the
+// resolver cannot tell), so imports from inside the directory do not count.
+func TestScriptImportDirs_DropsDirShadowingThirdPartyImport(t *testing.T) {
+	for _, to := range []string{"module::pypi:yaml", "external::yaml", "external::yaml.loader"} {
+		t.Run(to, func(t *testing.T) {
+			f := &pyFixture{}
+			f.file("scripts/run.py")
+			f.file("scripts/yaml.py")
+			f.importName("scripts/run.py", "yaml", "scripts/yaml.py::load")
+			f.thirdPartyImport("scripts/run.py", "yaml", "module::pypi:yaml")
+			f.file("tools/cfg.py")
+			f.thirdPartyImport("tools/cfg.py", "yaml", to)
+			assert.Empty(t, scriptImportDirs(f.nodes, f.edges))
+		})
+	}
+
+	t.Run("only inside the dir", func(t *testing.T) {
+		f := &pyFixture{}
+		f.file("scripts/run.py")
+		f.file("scripts/yaml.py")
+		f.importName("scripts/run.py", "yaml", "scripts/yaml.py::load")
+		f.thirdPartyImport("scripts/run.py", "yaml", "module::pypi:yaml")
+		// A subdirectory runs with its own script dir, so it is outside.
+		f.file("tools/cfg.py")
+		f.thirdPartyImport("tools/cfg.py", "requests", "module::pypi:requests")
+		assert.Equal(t, []string{"scripts"}, scriptImportDirs(f.nodes, f.edges))
+
+		f.file("scripts/sub/x.py")
+		f.thirdPartyImport("scripts/sub/x.py", "yaml", "module::pypi:yaml")
+		assert.Empty(t, scriptImportDirs(f.nodes, f.edges), "a file in a subdirectory is outside the dir")
+	})
+}
+
+func TestThirdPartyImportTop(t *testing.T) {
+	for to, want := range map[string]string{
+		"module::pypi:yaml":               "yaml",
+		"external::yaml":                  "yaml",
+		"external::google.protobuf":       "google",
+		"external::.sibling":              "",
+		"external::reader/src/pkg/cli":    "",
+		"module::python:stdlib::json":     "",
+		"unresolved::extern::shapes.D::D": "",
+		"scripts/yaml.py::load":           "",
+	} {
+		assert.Equal(t, want, thirdPartyImportTop(to), to)
+	}
+}
+
 func TestScriptImportDirs_ReadsModuleFromNodeIDWithoutMeta(t *testing.T) {
 	f := &pyFixture{}
 	f.file("scripts/run.py")

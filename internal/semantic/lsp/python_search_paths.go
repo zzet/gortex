@@ -30,13 +30,18 @@ import (
 // qualifies (every server already searches it).
 //
 // Extra search paths are workspace-wide and searched before the standard
-// library and first-party roots, so a qualifying directory is dropped when
-// adding it could rebind an import anywhere else in the repo: when one of
-// its modules is named like a standard-library module, like a top-level
-// module of the repo root or of src/, or like a module of another
-// qualifying directory, and some file in the repo imports that name.
-// Dropping leaves those imports as unresolved as they were; keeping them
-// could bind them to the wrong file.
+// library, first-party roots and site-packages, so a qualifying directory
+// is dropped when adding it could rebind an import anywhere else in the
+// repo: when one of its modules is named like a standard-library module,
+// like a top-level module of the repo root or of src/, or like a module of
+// another qualifying directory, and some file in the repo imports that
+// name; or when a file outside the directory imports one of its module
+// names and the resolver bound that import to a third-party module
+// (external:: or module::pypi:). A file in the directory itself does not
+// count: run as a script it already imports its sibling, and the resolver
+// files such a statement-level import under pypi. Dropping leaves those
+// imports as unresolved as they were; keeping them could bind them to the
+// wrong file.
 //
 // nodes are the repo's Python nodes (file and import nodes are read);
 // importEdges are the out-edges of its Python file nodes.
@@ -92,6 +97,7 @@ func scriptImportDirs(nodes []*graph.Node, importEdges []*graph.Edge) []string {
 	}
 
 	candidates := map[string]bool{}
+	thirdParty := map[string]map[string]bool{} // top module name -> dirs of files importing it as third-party
 	for _, e := range importEdges {
 		if e == nil || e.Kind != graph.EdgeImports {
 			continue
@@ -101,6 +107,13 @@ func scriptImportDirs(nodes []*graph.Node, importEdges []*graph.Edge) []string {
 			continue
 		}
 		dir := path.Dir(from)
+		if top := thirdPartyImportTop(e.To); top != "" {
+			if thirdParty[top] == nil {
+				thirdParty[top] = map[string]bool{}
+			}
+			thirdParty[top][dir] = true
+			continue
+		}
 		if dir == "." || candidates[dir] {
 			continue
 		}
@@ -132,11 +145,20 @@ func scriptImportDirs(nodes []*graph.Node, importEdges []*graph.Edge) []string {
 	firstParty := func(name string) bool {
 		return modules[""][name] || modules["src"][name]
 	}
+	importedElsewhereAsThirdParty := func(name, dir string) bool {
+		for d := range thirdParty[name] {
+			if d != dir {
+				return true
+			}
+		}
+		return false
+	}
 	var dirs []string
 	for dir := range candidates {
 		clash := false
 		for name := range modules[dir] {
-			if imported[name] && (pythonStdlibModule[name] || owners[name] > 1 || firstParty(name)) {
+			if imported[name] && (pythonStdlibModule[name] || owners[name] > 1 || firstParty(name)) ||
+				importedElsewhereAsThirdParty(name, dir) {
 				clash = true
 				break
 			}
@@ -147,6 +169,28 @@ func scriptImportDirs(nodes []*graph.Node, importEdges []*graph.Edge) []string {
 	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+// thirdPartyImportTop returns the top module name of an import edge target
+// the resolver bound to a third-party module: `module::pypi:<top>` after
+// module attribution, or `external::<dotted.module>` when attribution left
+// it alone. Relative and file-path stems (a leading dot, a slash) are not
+// module names and give "".
+func thirdPartyImportTop(to string) string {
+	var mod string
+	switch {
+	case strings.HasPrefix(to, "module::pypi:"):
+		mod = strings.TrimPrefix(to, "module::pypi:")
+	case strings.HasPrefix(to, "external::"):
+		mod = strings.TrimPrefix(to, "external::")
+	default:
+		return ""
+	}
+	if mod == "" || strings.HasPrefix(mod, ".") || strings.ContainsAny(mod, "/:") {
+		return ""
+	}
+	top, _, _ := strings.Cut(mod, ".")
+	return top
 }
 
 // pyImportStmt is one absolute import statement of a file: the line its

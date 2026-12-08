@@ -100,10 +100,12 @@ in its `initializationOptions`. Nothing is written into the repository.
 `ty` merges them after the project's own `ty.toml` / `[tool.ty]` list,
 which keeps its entries and wins on a module name both define. Extra
 paths apply to the whole workspace and are searched before the standard
-library, so a directory is left out when it holds a module some file
-imports under a name that is also a standard-library module, a top-level
-module of the repository root or `src/`, or a module of another such
-directory. `ty` reads its options only at initialize, so the first pass
+library and installed packages, so a directory is left out when it holds
+a module some file imports under a name that is also a standard-library
+module, a top-level module of the repository root or `src/`, or a module
+of another such directory, or a module that a file outside the directory
+imports as a third-party package (a script folder with its own `yaml.py`
+next to `import yaml` elsewhere). `ty` reads its options only at initialize, so the first pass
 that finds a different set restarts the server once.
 
 `clangd` is the one server that needs a compilation database for full
