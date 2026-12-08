@@ -340,8 +340,12 @@ func TestRepoPatchBindingAReferenceRetiresTheOtherRepo(t *testing.T) {
 	}
 	require.True(t, bound, "the reference must survive the patch's later passes")
 
-	_, _, _, hit, _ = reach.LookupCached(g, "lib/lib.go::Hello")
-	require.False(t, hit, "a reference bound from app into lib left the records of lib current")
+	// The patch's frontier is read after it returns, and lib is retired once
+	// that read finds the reference.
+	require.Eventually(t, func() bool {
+		_, _, _, hit, _ := reach.LookupCached(g, "lib/lib.go::Hello")
+		return !hit
+	}, 5*time.Second, time.Millisecond, "a reference bound from app into lib left the records of lib current")
 }
 
 // Patches of independent repositories run their resolver and derived tails

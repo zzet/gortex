@@ -184,6 +184,7 @@ func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {
 				store.AddBatch(nil, tc.bind)
 			}
 			finish(true, tc.frontier)
+			awaitCouplingLearned(t, store)
 
 			if _, _, _, hit, _ := LookupCached(store, seedB); hit {
 				t.Fatal("the mutated repository kept its records")
@@ -203,6 +204,7 @@ func TestRepoCouplingLearnsAnUnownedNodeTurnedHub(t *testing.T) {
 	finish := BeginRepoTopologyMutation(store, "b")
 	store.AddBatch(nil, []*graph.Edge{{From: "dep::x::X", To: seedB, Kind: graph.EdgeValueFlow, Confidence: 1}})
 	finish(true, []string{"b/b.go"})
+	awaitCouplingLearned(t, store)
 
 	BuildIndex(store)
 	finish = BeginRepoTopologyMutation(store, "a")
@@ -283,7 +285,7 @@ func TestRepoTopologyMutationDoesNotWaitForTheCouplingRead(t *testing.T) {
 	}
 
 	close(store.release)
-	awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready })
+	awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready && !c.learnBusy })
 	if status := Topology(store); status.Coupling != "ready" || status.LastRead == nil ||
 		status.LastRead.Scope != "store" || status.LastRead.Outcome != "ready" || status.LastRead.TookMS < 0 {
 		t.Fatalf("topology status after the read landed = %+v, want ready with the store read recorded", status)

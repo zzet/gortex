@@ -2,6 +2,7 @@ package reach
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -11,7 +12,8 @@ import (
 
 const seedC = "c/c.go::C"
 
-// learningCouplingStore parks the frontier read of gateFile until release.
+// learningCouplingStore parks the frontier read of gateFile alone until
+// release.
 // With readHold set, its store read answers from a snapshot taken when the
 // read starts, closing snapshotted, but returns only once readHold is closed.
 type learningCouplingStore struct {
@@ -102,25 +104,15 @@ func TestRepoCouplingKeepsWhatAMutationLearnedWhileItGrew(t *testing.T) {
 
 			finishA := BeginRepoTopologyMutation(store, "a")
 			store.AddBatch(nil, []*graph.Edge{{From: seedA, To: seedB, Kind: graph.EdgeCalls, Confidence: 1}})
-			doneA := make(chan struct{})
-			go func() {
-				finishA(true, []string{"a/a.go"})
-				close(doneA)
-			}()
+			finishA(true, []string{"a/a.go"})
 			select {
 			case <-store.entered:
-			case <-doneA:
-				t.Fatal("the mutation of a finished without reading its frontier")
 			case <-time.After(topologyScopeWait):
-				t.Fatal("the mutation of a never read its frontier")
+				t.Fatal("the frontier of the mutation of a was never read")
 			}
 			tc.grow(t, store)
 			close(store.release)
-			select {
-			case <-doneA:
-			case <-time.After(topologyScopeWait):
-				t.Fatal("the mutation of a never finished")
-			}
+			awaitCouplingLearned(t, store)
 
 			BuildIndex(store)
 			BeginRepoTopologyMutation(store, "a")(true, []string{})
@@ -128,5 +120,79 @@ func TestRepoCouplingKeepsWhatAMutationLearnedWhileItGrew(t *testing.T) {
 				t.Fatal("a mutation of a kept the records of b, although an edge joins them: the coupling dropped what a learned")
 			}
 		})
+	}
+}
+
+// awaitCouplingLearned waits until no frontier read of g's coupling is queued
+// or running.
+func awaitCouplingLearned(t *testing.T, g graph.Store) {
+	t.Helper()
+	awaitCoupling(t, g, func(c *repoCoupling) bool { return !c.learnBusy })
+}
+
+// A finishing repository mutation does not wait for the read of its frontier:
+// on a large store that read can take hundreds of milliseconds, and it would
+// be added to every patch while the coupling is known. Until the read lands,
+// a mutation of the repository whose frontier is being read holds the whole
+// graph, and a mutation of any other repository also holds that repository,
+// since the edges being read may join the two. Once it lands, the repositories
+// the frontier joined are retired together.
+func TestRepoTopologyMutationDoesNotWaitForItsFrontierRead(t *testing.T) {
+	store := &learningCouplingStore{
+		Store:    repoTopologyStore(t),
+		gateFile: "b/b.go",
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	awaitRepoCoupling(t, store)
+	BuildIndex(store)
+
+	finishB := BeginRepoTopologyMutation(store, "b")
+	store.AddBatch(nil, []*graph.Edge{{From: seedB, To: seedA, Kind: graph.EdgeReferences, Confidence: 1}})
+	finished := make(chan struct{})
+	go func() {
+		finishB(true, []string{"b/b.go"})
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(topologyScopeWait):
+		close(store.release)
+		t.Fatal("the mutation of b waited for the read of its frontier")
+	}
+	select {
+	case <-store.entered:
+	case <-time.After(topologyScopeWait):
+		t.Fatal("the frontier of the mutation of b was never read")
+	}
+
+	finishA, ok := admitted(func() func(bool, []string) { return BeginRepoTopologyMutation(store, "a") })
+	if !ok {
+		close(store.release)
+		t.Fatal("a mutation of a waited for the frontier read of b")
+	}
+	want := []RepositoryTopologyGate{{Repo: "a", TopologyGate: TopologyGate{Writers: 1}}, {Repo: "b", TopologyGate: TopologyGate{Writers: 1}}}
+	if status := Topology(store, "a", "b"); !reflect.DeepEqual(status.Repositories, want) {
+		finishA(false, nil)
+		close(store.release)
+		t.Fatalf("gates beside a pending frontier read of b = %+v, want a mutation of a holding a and b", status.Repositories)
+	}
+	queued := make(chan func(bool, []string), 1)
+	go func() { queued <- BeginRepoTopologyMutation(store, "b") }()
+	select {
+	case finish := <-queued:
+		finish(false, nil)
+		finishA(false, nil)
+		close(store.release)
+		t.Fatal("a mutation of b entered beside a mutation of a before its frontier read landed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	finishA(false, nil)
+	(<-queued)(false, nil)
+
+	close(store.release)
+	awaitCouplingLearned(t, store)
+	if _, _, _, hit, _ := LookupCached(store, seedA); hit {
+		t.Fatal("the records of a were kept after the frontier read of b found an edge joining them")
 	}
 }

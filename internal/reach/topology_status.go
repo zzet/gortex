@@ -15,7 +15,8 @@ import (
 type TopologyStatus struct {
 	// Coupling is what is known of the store's repository coupling, which
 	// decides how much a repository mutation holds. "ready": only the
-	// repositories coupled with its own. "reading" or "unknown": the whole
+	// repositories coupled with its own, widened while an earlier mutation's
+	// frontier is still being read. "reading" or "unknown": the whole
 	// graph, for each mutation that starts before the read lands. "missed": a
 	// read failed, so every repository mutation holds the whole graph until
 	// the process restarts. "unsupported": the store cannot report its
@@ -42,7 +43,8 @@ type TopologyWriter struct {
 	Repo string `json:"repo,omitempty"`
 	// WholeGraph says the mutation holds or waits for the whole graph: a
 	// whole-graph mutation, or a repository mutation that began while the
-	// coupling was not ready.
+	// coupling was not ready or while the frontier of an earlier mutation
+	// coupled with it was still being read.
 	WholeGraph bool `json:"whole_graph"`
 	// State is "holding" or "waiting".
 	State string `json:"state"`
