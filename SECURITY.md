@@ -158,7 +158,7 @@ choices, and the risk is yours once made.
 | Configure a hosted or subprocess **LLM provider** | Prompts derived from your source leave the machine | No provider is configured by default |
 | Enable **federation / proxy** | Graph queries go to the daemons you configure | Off unless configured; read-only by default |
 | Index a repository you do not trust | Its content reaches the agent's context, widening the prompt-injection surface | This is the threat the confinement boundaries exist for |
-| Set a language server trust variable (`GORTEX_LSP_<SERVER>_TRUST_BUILD`, `GORTEX_LSP_TRUST_BUILD`, `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`) | That server runs the indexed repository's build code as you — including build files an agent session wrote or changed since the last commit — whenever an agent's read query opens a file in it | Off by default: build-running servers run only committed build files, in a build-free mode where they have one. Read from the daemon's environment only. See [Language servers and repository build code](#language-servers-and-repository-build-code) |
+| Turn on a build-running language server (`gortex init --lsp-build-trust`, `gortex config lsp-build-trust`, `lsp.build_trust` in your user config, `GORTEX_LSP_<SERVER>_TRUST_BUILD`, `GORTEX_LSP_TRUST_BUILD`, `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`) | **Every agent session can run code as you** through that server in the repositories it covers: an agent writes build code, then an ordinary read query makes the server run it | Off by default (sourcekit-lsp, C#, Kotlin, Ruby, Zig, OCaml, Lua, Haskell, Elixir, pyrefly); rust-analyzer, jdtls and phpactor run without build code unless trusted. A committed-build-file check narrows it but is not a boundary. See [Language servers and repository build code](#language-servers-and-repository-build-code) |
 
 ## What Gortex does not protect you from
 
@@ -252,9 +252,13 @@ presence of one:
   Gortex starts will run are refused at every depth, fixture, example and
   template trees included, because Gortex opens files there too:
   `buildServer.json`, anything under `.bsp/`, `.sourcekit-lsp/`, `.swiftpm/`
-  or `.build/`, `rust-analyzer.toml`, `.cargo/config` and
-  `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml`, and
-  anything under `node_modules/`, `.ruby-lsp/` or `.terraform/` (see
+  or `.build/`, `rust-analyzer.toml`, `rust-project.json`, `.cargo/config`
+  and `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml`,
+  `.phpactor.json` and `.phpactor.yml`, `*.pth`, anything under `.venv/`,
+  `venv/` or `site-packages/`, and anything under `node_modules/`,
+  `.ruby-lsp/` or `.terraform/`. Your Gortex config directory
+  (`~/.gortex`, or `$XDG_CONFIG_HOME/gortex`) is refused too, even when a
+  tracked root contains it (see
   [Language servers and repository build code](#language-servers-and-repository-build-code)).
   Gortex's own `.gortex.yaml` — and a bare `.gortex` or
   `.gortex.<ext>` for any extension the config loader has accepted — is
@@ -265,8 +269,8 @@ presence of one:
   suffix (`::$DATA`) on these names are refused like the plain name. Other files that influence what runs remain
   writable and are your responsibility to review like any agent-authored
   change: `.envrc`, `.pre-commit-config.yaml`,
-  `.github/workflows/`, `Makefile` and other build files (the build-running
-  language servers Gortex starts leave uncommitted build files alone; see
+  `.github/workflows/`, `Makefile` and other build files (build-running
+  language servers are off unless you turn them on; see
   [Language servers and repository build code](#language-servers-and-repository-build-code)),
   and instruction files such as `AGENTS.md` / `CLAUDE.md`, which tell an
   agent what to do but run nothing themselves.
@@ -506,88 +510,92 @@ Residual risk and visible effects:
 When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
 a language server for each language it finds whose server binary is on your
 `PATH`. Several language servers execute code from the repository they open,
-as you: rust-analyzer runs build scripts and proc-macros, Gradle- and
-Maven-based Java/Kotlin servers run the build, the C# server runs MSBuild /
-`dotnet restore`, Ruby servers run Bundler, and SwiftPM, mix, cabal / stack,
-dune, `zig build`, Composer autoloaders, Terraform providers and `tsserver`
-plugins from the workspace's `node_modules` behave similarly. Indexing a
-repository you trust can therefore run its committed build code, as building
-it would. Track and index only repositories you trust, and review cloned code
-before indexing it. For untrusted code, turn language servers off:
+as you: Swift's SwiftPM manifests, MSBuild projects, Gradle and Maven builds,
+Bundler's Gemfiles, `zig build`, dune, Template Haskell, Elixir compilation,
+a Python interpreter a project names, Rust build scripts and proc-macros, and
+Composer autoloaders. Any agent with access to Gortex can write such files
+into a tracked repository and then, with an ordinary read (`find_usages`,
+hover, diagnostics), make the server run them. **Giving an agent MCP access
+while a build-running language server is turned on means you accept that the
+agent can run code as you through it.**
+
+The defaults keep that off:
+
+- **Off unless you turn them on:** sourcekit-lsp, the C# servers (OmniSharp,
+  csharp-ls, and Gortex's own `dotnet restore` before them),
+  kotlin-language-server, ruby-lsp / solargraph, zls, ocamllsp,
+  lua-language-server, haskell-language-server, elixir-ls and pyrefly are not
+  started, and no file is opened in them.
+- **On, in a build-free mode:** rust-analyzer starts with build scripts,
+  proc-macro expansion and check-on-save off; jdtls without Maven / Gradle
+  import or autobuild; phpactor without including the project's Composer
+  autoloader. Settings a server pulls back from Gortex later carry the same
+  values.
+- Servers that run no project code (gopls, clangd without `--query-driver`,
+  pyright, tsgo, …) are unaffected. pyright runs a Python interpreter to read
+  its search paths: the one on the daemon's `PATH`, not one a repository
+  names.
+
+**Turning them on** is your decision and is read only from places an agent
+session cannot write: your user config (`~/.gortex/config.yaml`,
+`lsp.build_trust`, globally or for a list of project roots and servers) or the
+daemon's environment (`GORTEX_LSP_<SERVER>_TRUST_BUILD` per server, or
+`GORTEX_LSP_TRUST_BUILD` for all). `gortex init` asks when such a server is
+installed (`--lsp-build-trust off|project|global` without the wizard), and
+`gortex config lsp-build-trust` changes it later. A repository's own
+`.gortex.yaml` cannot turn them on, and agent sessions cannot write your
+Gortex config directory. The per-server files and variables are listed in
+[docs/lsp.md](docs/lsp.md#servers-that-run-the-projects-build).
+
+**Once on, a second check applies:** a server with build files is not started,
+and no file is opened in it, while one of those files in the opened file's
+directory or any directory above it up to the workspace root is not the
+committed version, or while `git ls-files` lists one elsewhere in the work
+tree that is untracked, staged but not committed, or differs from `HEAD`.
+Committed, unchanged build code runs, as building the repository would. This
+check narrows the exposure; it is not a boundary. By turning a server on you
+also accept:
+
+- **Committed build code is trusted.** Anything committed — by you, or by an
+  agent that has its own shell and can run `git commit` — runs.
+- **Build code the check does not see:** files git ignores outside the opened
+  file's directory chain (for example an MSBuild `obj/*.targets` file, or a
+  directory an agent added to `.gitignore`), and files in nested repositories
+  or submodules other than on that chain.
+- **Code that runs from source rather than build files:** Swift macro and
+  build-tool plugin targets during sourcekit-lsp's background indexing,
+  Roslyn analyzers and source generators in the repository, Gradle convention
+  plugins in an included build, files a `build.zig` imports, Ruby code a
+  gemspec requires or that ruby-lsp add-ons (such as a Rails add-on) load,
+  Template Haskell, Elixir compilation.
+- **A server that is already running** may reload changed project files
+  through its own file watcher (OmniSharp's design-time builds, sourcekit-lsp's
+  background preparation) before the next start or open is checked.
+- **Outside a git work tree, or when git cannot list the work tree,** only the
+  opened file's directory chain is checked.
+
+`sourcekit-lsp` also launches the command a repository's Build Server Protocol
+config (`buildServer.json`, or any file in `.bsp/`) names, so even when it is
+on Gortex does not start it beside such a config at a workspace root, and does
+not open a Swift file under a directory that has one, committed or not, unless
+`GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
+(environment only; no config file can set it). See [docs/lsp.md](docs/lsp.md).
+
+Agent sessions cannot write the files that choose what these servers run,
+whatever their contents and at any depth: build server configs,
+`.sourcekit-lsp/`, SwiftPM's `.swiftpm/` and `.build/`, `rust-analyzer.toml`
+(it overrides the build settings above) and `rust-project.json`, cargo's
+`.cargo/config(.toml)`, `rust-toolchain(.toml)`, phpactor's
+`.phpactor.json` / `.phpactor.yml`, the Python environment an interpreter
+loads (`*.pth`, `.venv/`, `venv/`, `site-packages/`), and the installed
+dependency trees servers load as code (`node_modules/`, `.ruby-lsp/`,
+`.terraform/`).
+
+For untrusted code, you can also turn language servers off entirely:
 `GORTEX_LSP_DISABLE=all` in the daemon's environment skips them all (or name
 individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
 `semantic.enabled: false` in your config turns semantic enrichment off, and
 `gortex mcp --no-semantic` does the same for the embedded server.
-
-Build code that is not the repository's committed code — anything an agent
-session, or anything else with write access to the tree, has written since
-the last commit — is not run by default:
-
-- **Servers with a build-free mode run in it.** rust-analyzer starts with
-  build scripts, proc-macro expansion and check-on-save off; jdtls without
-  Maven / Gradle import or autobuild; phpactor without including the
-  project's Composer autoloader. Settings a server pulls back from Gortex
-  later carry the same values.
-- **Servers that must load the build are gated on committed build files.**
-  sourcekit-lsp, kotlin-language-server, the C# servers (and Gortex's own C#
-  pre-restore), ruby-lsp / solargraph, zls, ocamllsp and lua-language-server
-  are not started in a workspace, and no file is opened in them, while one of
-  their build files — in the opened file's directory or any directory above
-  it, or anywhere else in the work tree — is untracked, ignored, staged but
-  not committed, or differs from `HEAD`. The files per server (manifests,
-  lockfiles, project files, the server's own workspace config such as
-  `.sourcekit-lsp/config.json`) are listed in
-  [docs/lsp.md](docs/lsp.md#servers-that-run-the-projects-build). The check
-  runs where the server starts and where each document is opened, so the
-  order in which files were written, and where in the tree they sit, does
-  not matter. Outside a git work tree nothing is committed, so a build file
-  there refuses the files beneath it.
-- **Servers whose project load runs ordinary source code are not started:**
-  haskell-language-server (Template Haskell, which any source file can turn
-  on) and elixir-ls (compiling the project runs module bodies and macros).
-
-Each server has a trust variable that lifts this for repositories you trust —
-`GORTEX_LSP_RUST_TRUST_BUILD`, `GORTEX_LSP_JDTLS_TRUST_BUILD`,
-`GORTEX_LSP_PHP_TRUST_BUILD`, `GORTEX_LSP_SWIFT_TRUST_BUILD`,
-`GORTEX_LSP_KOTLIN_TRUST_BUILD`, `GORTEX_LSP_CSHARP_TRUST_BUILD`,
-`GORTEX_LSP_RUBY_TRUST_BUILD`, `GORTEX_LSP_ZIG_TRUST_BUILD`,
-`GORTEX_LSP_OCAML_TRUST_BUILD`, `GORTEX_LSP_LUA_TRUST_BUILD`,
-`GORTEX_LSP_HASKELL_TRUST_BUILD`, `GORTEX_LSP_ELIXIR_TRUST_BUILD` — and
-`GORTEX_LSP_TRUST_BUILD` lifts all of them. They are read from the daemon's
-environment only; no repository or user config file can set them.
-
-`sourcekit-lsp` also launches the command a repository's Build Server Protocol
-config (`buildServer.json`, or any file in `.bsp/`) names, so Gortex does not
-start it beside such a config at a workspace root, and does not open a Swift
-file under a directory that has one, committed or not, unless
-`GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
-(environment only; no config file can set it). Swift enrichment for that
-workspace, or that subtree, is reported as skipped. See
-[docs/lsp.md](docs/lsp.md).
-
-Agent sessions cannot write the files that choose what these servers run,
-whatever their contents and at any depth: build server configs,
-`.sourcekit-lsp/`, SwiftPM's `.swiftpm/` and `.build/` (configuration and
-dependency checkouts), `rust-analyzer.toml` (it overrides the build settings
-above), cargo's `.cargo/config(.toml)` (the rustc, wrapper and environment
-cargo runs, read in every directory above a crate), `rust-toolchain(.toml)`
-(which can point rustup at another toolchain directory), and the installed
-dependency trees servers load as code (`node_modules/`, `.ruby-lsp/`,
-`.terraform/`).
-
-Residual risk:
-
-- A committed build that compiles and runs project source as part of loading
-  — Swift macro and build-tool plugin targets during sourcekit-lsp's
-  background indexing, in-repository Roslyn analyzers or source generators,
-  Gradle convention plugins in an included build, a `build.zig` that imports
-  other files — runs an agent's edit to that source the next time the server
-  loads it. Turn the server off, as above, where that matters.
-- A server already running when its workspace's build files change may reload
-  them through its own file watcher (OmniSharp does) before the next start or
-  open is checked.
-- A package elsewhere on disk that a committed manifest names by path is
-  checked only if it sits in the same work tree.
 
 ### Secrets in served content
 
