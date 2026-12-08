@@ -268,7 +268,15 @@ Visible effects:
 - **Caller reads that lose their projection get a typed refusal** (#1868,
   "Return a typed refusal when a caller read loses its same-byte projection",
   via #1869). Such a read now returns a typed, retriable refusal instead of an
-  untyped error. One rare case remains; see Known issue below.
+  untyped error.
+- **Every read tool types a superseded refusal the same way** (#2019). When a
+  concurrent edit supersedes the pending file view a read was built on, read
+  tools return the typed, retriable `projection_superseded` refusal.
+  Previously callers, call chain, cfg, `get_symbol`, `get_symbol_source`,
+  `search_symbols`, `read_file` and `search_text` could return it as an
+  untyped error. That included a caller read that outlived its retry allowance
+  while a peer's edit retired its file view. Write tools keep the generic
+  error.
 - **A linked worktree family is admitted once its own base is ready** (#1500,
   "admit a linked worktree family once its own base is ready", via #1989).
   At startup a linked worktree no longer waits for unrelated repositories'
@@ -332,13 +340,6 @@ Visible effects:
   generation retirement"): stores use incremental `auto_vacuum` and reclaim
   disk space after a generation is retired. `GORTEX_SKIP_STORE_COMPACT=1` turns
   it off.
-
-## Known issue
-
-- Under heavy concurrent edits, a callers read (`get_callers`) can
-  rarely return the pending-projection refusal ("projection not published:
-  superseded") without its typed retry code. Retrying the call answers it. A
-  fix follows in the next release.
 
 ## Not in this release
 
