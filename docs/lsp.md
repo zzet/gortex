@@ -68,6 +68,14 @@ has `pyright` or `pyrefly`. The `pyright` spec counts as installed when
 only one of its alternates (`jedi-language-server`, `pylsp`) is on
 `PATH`, so those still win over `ty`.
 
+`ty` runs no project code: it reads the virtual environment from its
+layout and never starts an interpreter, so, like `pyright`, it is on
+without a build trust opt-in. `pyrefly` is off until you trust its build
+(see [Servers that run the project's build](#servers-that-run-the-projects-build)),
+but routing still picks an installed `pyrefly` over `ty` and then leaves
+Python without a server. To have `ty` serve on a machine with `pyrefly`
+installed and not trusted, disable `pyrefly` (`GORTEX_LSP_DISABLE=pyrefly`).
+
 To make `ty` the Python server while `pyright` is also installed, disable
 `pyright` (`GORTEX_LSP_DISABLE=pyright`, or `enabled: false` under its
 `semantic.providers` entry). Raising `ty`'s `priority` in `.gortex.yaml`
@@ -832,7 +840,7 @@ without build code in a build-free mode.
 | `lua-language-server` | **off**; when on, gated on `.luarc.json` / `.luarc.jsonc` | `GORTEX_LSP_LUA_TRUST_BUILD` |
 | `haskell-language-server` | **off**: type checking runs Template Haskell, which any source file can enable | `GORTEX_LSP_HASKELL_TRUST_BUILD` |
 | `elixir-ls` | **off**: loading the project compiles it, which runs module bodies and macros from every source file | `GORTEX_LSP_ELIXIR_TRUST_BUILD` |
-| `pyrefly` | **off**: it runs the interpreter, or interpreter-finding command, the project's `pyrefly.toml` / `pyproject.toml` names, or a venv it finds in the project. pyright (the default Python server) stays on | `GORTEX_LSP_PYREFLY_TRUST_BUILD` |
+| `pyrefly` | **off**: it runs the interpreter, or interpreter-finding command, the project's `pyrefly.toml` / `pyproject.toml` names, or a venv it finds in the project. pyright (the default Python server) and ty stay on | `GORTEX_LSP_PYREFLY_TRUST_BUILD` |
 
 **Turning them on.** Pick one of:
 

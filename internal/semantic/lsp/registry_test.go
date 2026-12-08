@@ -227,6 +227,14 @@ func TestTySpec(t *testing.T) {
 			t.Errorf("ty languageId for %s = %q, want python", ext, ty.LanguageIDs[ext])
 		}
 	}
+	// ty runs no project code, so it is on without a build trust opt-in,
+	// as pyright is; pyrefly, which runs the project's interpreter, is not.
+	if gatesBuild(ty) || ty.TrustBuildEnv != "" {
+		t.Errorf("ty must not be build gated: TrustBuildEnv %q, gated %v", ty.TrustBuildEnv, gatesBuild(ty))
+	}
+	if reason, refused := NewProviderFromSpec(ty, nil).buildTrustRefusal(t.TempDir(), ""); refused {
+		t.Errorf("ty refused without an opt-in: %s", reason)
+	}
 	for _, other := range []string{"pyright", "pyrefly"} {
 		s := SpecByName(other)
 		if s == nil || s.Priority >= ty.Priority {

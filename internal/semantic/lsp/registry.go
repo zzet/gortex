@@ -550,7 +550,10 @@ var Servers = []ServerSpec{
 		// ContentModified whenever an open document changes;
 		// Client.Call retries those. It keeps the didOpen lifecycle: ty
 		// does not notice on-disk edits to a file that was never
-		// opened, so NoDidOpen would serve stale positions.
+		// opened, so NoDidOpen would serve stale positions. ty reads the
+		// Python environment from its layout (pyvenv.cfg, site-packages)
+		// and runs no interpreter or project code, so, like pyright, it
+		// has no build trust gate and starts without an opt-in.
 		Name:       "ty",
 		Command:    "ty",
 		Args:       []string{"server"},
