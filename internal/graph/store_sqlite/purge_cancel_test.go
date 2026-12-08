@@ -117,6 +117,14 @@ func TestPurgeRepoCancellationRollsBackSQLBeforeWriterRelease(t *testing.T) {
 	require.NoError(t, err)
 	seedRepoRows(t, s.writerDB, "next")
 	for _, prefix := range []string{"gone", "next"} {
+		if prefix == "next" {
+			// A table some failed path left on the pooled writer must not
+			// block (or leak stale IDs into) a later purge.
+			_, err := s.writerDB.Exec(`CREATE TEMP TABLE purge_node_ids(id TEXT PRIMARY KEY) WITHOUT ROWID`)
+			require.NoError(t, err)
+			_, err = s.writerDB.Exec(`INSERT INTO temp.purge_node_ids(id) VALUES ('external_call::dep:shared')`)
+			require.NoError(t, err)
+		}
 		require.NoError(t, s.PurgeRepo(prefix), "joined rollback must leave the writer usable")
 		require.Zero(t, countByPrefix(t, s.db, "nodes", prefix))
 		require.Zero(t, purgeTempTables())

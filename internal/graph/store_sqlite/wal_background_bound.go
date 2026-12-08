@@ -315,6 +315,12 @@ func (s *Store) admitWALBound(ctx context.Context) error {
 	if s.writeIntents.Load() > 0 || s.walReclaim.interactive.active.Load() > 0 {
 		return nil
 	}
+	// A reserved bulk durability checkpoint refuses the reclaim a park waits
+	// for, and its own TRUNCATE is the reset: parking would only run out the
+	// park cap, record a miss and switch the bound off for its cool-down.
+	if s.backgroundCheckpoint.foregroundReserved.Load() {
+		return nil
+	}
 	now := time.Now()
 	if until := b.cooldown.Load(); until != 0 && now.UnixNano() < until {
 		return nil

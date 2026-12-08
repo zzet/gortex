@@ -132,7 +132,9 @@ SELECT 100000+i*3, 'other', CASE WHEN i >= ?2 AND i < 2*?2 THEN 'kept' ELSE '0' 
 				require.NoError(t, s.PurgeRepo("repoA"))
 
 				fromStatements, toStatements, emptyChunks := 0, 0, 0
-				var previousUpper int64
+				// Outgoing deletes remove the per-node rows first, so the walk
+				// starts just below the first fixture key.
+				previousUpper := int64(100000 - 1)
 				for _, statement := range statements {
 					shape := statement.query[:minInt(len(statement.query), 64)]
 					for _, detail := range statement.plan {

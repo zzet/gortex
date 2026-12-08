@@ -464,6 +464,11 @@ func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) erro
 			return err
 		}
 	}
+	// Drop first so a table some failed path left on this pooled writer
+	// connection cannot block every later purge.
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS temp.purge_node_ids`); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE purge_node_ids(id TEXT PRIMARY KEY) WITHOUT ROWID`); err != nil {
 		return err
 	}
@@ -478,11 +483,17 @@ func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) erro
 		}
 	}
 	// A fixed final key avoids an extra empty DELETE for an exact-size tail.
-	var last sql.NullInt64
+	// The walk starts just below the first key, whatever its sign.
+	// Separate MIN and MAX queries each take SQLite's one-seek shortcut;
+	// combined in one SELECT they would scan the table.
+	var first, last sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(id) FROM edges`).Scan(&first); err != nil {
+		return err
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM edges`).Scan(&last); err != nil {
 		return err
 	}
-	for lower := int64(0); last.Valid && lower < last.Int64; {
+	for lower := first.Int64 - 1; last.Valid && lower < last.Int64; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

@@ -246,3 +246,33 @@ func TestBulkDurabilityReservationAdmission(t *testing.T) {
 		})
 	})
 }
+
+// The WAL bound parks a foreground writer on a quiet store until a reclaim
+// resets the log. The reserved durability TRUNCATE is that reset, and its
+// reservation refuses the reclaim, so its own writer admission must not park
+// on the bound: it used to wait out the whole park cap, then record a miss
+// and switch the bound off for its cool-down.
+func TestBulkDurabilityCheckpointSkipsWALBoundPark(t *testing.T) {
+	s, _ := openWALBoundStore(t)
+	s.BeginBulkLoad()
+	exit, err := s.flushBulkLocked()
+	require.NoError(t, err)
+	require.True(t, exit.durabilityCheckpoint)
+	// Grow the log past the bound behind the gate's back, so no write of the
+	// fixture itself is admitted (or parked) by the bound.
+	for k := 0; s.retirementLogBytes() < 2*int64(walBoundCaseBytes); k++ {
+		_, err := s.writerDB.Exec(`UPDATE wal_churn SET payload = randomblob(1024) WHERE id % 16 = ?`, k%16)
+		require.NoError(t, err)
+	}
+	require.True(t, walBoundProbe(s).hookInstalled)
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		require.NoError(t, s.finishBulkWindowExit(exit))
+		require.Less(t, time.Since(started), walBoundMaxPark, "durability parked on the WAL bound")
+	})
+	got := walBoundProbe(s)
+	require.Zero(t, got.parks, "the reserved TRUNCATE must not park on the bound")
+	require.Zero(t, got.misses)
+	require.Zero(t, s.walBound.cooldown.Load(), "no miss cool-down switches the bound off")
+	require.Zero(t, walFileSize(s.dbPath+"-wal"), "the durability TRUNCATE resets the log")
+}
