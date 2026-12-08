@@ -1,0 +1,221 @@
+package mcp
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/query"
+)
+
+func setupCppRenameServer(t *testing.T, files map[string]string) (*Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, src := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644))
+	}
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	idx.ResolveAll()
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+	srv.RunAnalysis()
+	return srv, dir
+}
+
+func cppFamilyFiles() map[string]string {
+	derivedH := func(name string) string {
+		return "#pragma once\n#include \"Base.h\"\nclass " + name + " : public Base {\npublic:\n    void Tick(float Dt) override;\n};\n"
+	}
+	derivedCpp := func(name string) string {
+		return "#include \"" + name + ".h\"\nvoid " + name + "::Tick(float Dt)\n{\n    Base::Tick(Dt);\n}\n"
+	}
+	return map[string]string{
+		"Base.h":     "#pragma once\nclass Base {\npublic:\n    virtual ~Base() = default;\n    virtual void Tick(float Dt);\n};\n",
+		"Base.cpp":   "#include \"Base.h\"\nvoid Base::Tick(float Dt)\n{\n}\n",
+		"DPlain.h":   derivedH("DPlain"),
+		"DPlain.cpp": derivedCpp("DPlain"),
+		"DOther.h":   derivedH("DOther"),
+		"DOther.cpp": derivedCpp("DOther"),
+		"Driver.cpp": "#include \"Base.h\"\nvoid Drive(Base& B)\n{\n    B.Tick(0.5f);\n}\n",
+	}
+}
+
+// cppRenameFiles reads every fixture file back from disk.
+func cppRenameFiles(t *testing.T, dir string, files map[string]string) map[string]string {
+	t.Helper()
+	out := make(map[string]string, len(files))
+	for name := range files {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		out[name] = string(b)
+	}
+	return out
+}
+
+func renameEditSites(t *testing.T, resp map[string]any) []string {
+	t.Helper()
+	raw, ok := resp["edits"].([]any)
+	require.True(t, ok, "edits: %v", resp["edits"])
+	var sites []string
+	for _, e := range raw {
+		m := e.(map[string]any)
+		sites = append(sites, fmt.Sprintf("%s:%v", m["file"], m["line"]))
+	}
+	sort.Strings(sites)
+	return sites
+}
+
+// An out-of-line C++ method has its declaration in the class body, which is
+// not a graph node. Renaming the definition alone produced
+// "out-of-line definition does not match any declaration".
+func TestRenameSymbol_CppOutOfLineMethodRenamesDeclaration(t *testing.T) {
+	files := map[string]string{
+		"Hero.h":   "#pragma once\nclass Hero {\npublic:\n    // GetHealth( is mentioned in a comment too.\n    int GetHealth() const;\n};\n",
+		"Hero.cpp": "#include \"Hero.h\"\nint Hero::GetHealth() const\n{\n    return 1;\n}\n",
+		"User.cpp": "#include \"Hero.h\"\nint Read(Hero& H)\n{\n    return H.GetHealth();\n}\n",
+	}
+	srv, dir := setupCppRenameServer(t, files)
+
+	res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+		"id": "Hero.cpp::Hero.GetHealth", "new_name": "GetHitPoints", "dry_run": true,
+	})
+	resp := decodeRenameResp(t, res)
+	assert.Equal(t, "would_apply", resp["status"])
+	assert.Equal(t, []string{"Hero.cpp:2", "Hero.h:5", "User.cpp:4"}, renameEditSites(t, resp))
+
+	res = callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+		"id": "Hero.cpp::Hero.GetHealth", "new_name": "GetHitPoints",
+	})
+	resp = decodeRenameResp(t, res)
+	assert.Equal(t, "applied", resp["status"])
+	got := cppRenameFiles(t, dir, files)
+	assert.Contains(t, got["Hero.h"], "    int GetHitPoints() const;\n")
+	assert.Contains(t, got["Hero.h"], "// GetHealth( is mentioned", "a comment is not the declaration")
+	assert.Contains(t, got["Hero.cpp"], "int Hero::GetHitPoints() const\n")
+	assert.Contains(t, got["User.cpp"], "return H.GetHitPoints();")
+}
+
+// addCppOverrideFamilyEdges adds what the clangd pass contributes to
+// cppFamilyFiles: the overrides edges, the resolved virtual call in Drive,
+// and the dispatch callers clangd 23 reports for an override (every caller
+// of Base::Tick, here the qualified Base::Tick(Dt) in DOther's body).
+func addCppOverrideFamilyEdges(srv *Server) {
+	for _, d := range []string{"DPlain", "DOther"} {
+		srv.graph.AddEdge(&graph.Edge{From: d + ".cpp::" + d + ".Tick", To: "Base.cpp::Base.Tick",
+			Kind: graph.EdgeOverrides, FilePath: d + ".cpp", Line: 2, Origin: graph.OriginLSPDispatch})
+	}
+	srv.graph.AddEdge(&graph.Edge{From: "Driver.cpp::Drive", To: "Base.cpp::Base.Tick",
+		Kind: graph.EdgeCalls, FilePath: "Driver.cpp", Line: 4, Origin: graph.OriginLSPResolved})
+	srv.graph.AddEdge(&graph.Edge{From: "DOther.cpp::DOther.Tick", To: "DPlain.cpp::DPlain.Tick",
+		Kind: graph.EdgeCalls, FilePath: "DOther.cpp", Line: 4, Origin: graph.OriginLSPResolved})
+}
+
+// Renaming one override alone leaves an `override` that overrides nothing,
+// and the sibling definitions the old rename touched (through the dispatch
+// call edges) were renamed without their declarations. The whole family is
+// renamed together: every definition, declaration and call.
+func TestRenameSymbol_CppOverrideFamilyRenamedTogether(t *testing.T) {
+	files := cppFamilyFiles()
+	srv, dir := setupCppRenameServer(t, files)
+	addCppOverrideFamilyEdges(srv)
+
+	res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+		"id": "DPlain.cpp::DPlain.Tick", "new_name": "Step", "dry_run": true,
+	})
+	resp := decodeRenameResp(t, res)
+	assert.Equal(t, []string{
+		"Base.cpp:2", "Base.h:5",
+		"DOther.cpp:2", "DOther.cpp:4", "DOther.h:5",
+		"DPlain.cpp:2", "DPlain.cpp:4", "DPlain.h:5",
+		"Driver.cpp:4",
+	}, renameEditSites(t, resp))
+
+	// The base method gives the same plan.
+	res = callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+		"id": "Base.cpp::Base.Tick", "new_name": "Step",
+	})
+	resp = decodeRenameResp(t, res)
+	assert.Equal(t, "applied", resp["status"])
+	for name, src := range cppRenameFiles(t, dir, files) {
+		assert.NotContains(t, src, "Tick", "%s still names Tick:\n%s", name, src)
+	}
+	got := cppRenameFiles(t, dir, files)
+	assert.Contains(t, got["Base.h"], "    virtual void Step(float Dt);\n")
+	assert.Contains(t, got["DOther.h"], "    void Step(float Dt) override;\n")
+	assert.Contains(t, got["DOther.cpp"], "    Base::Step(Dt);\n")
+}
+
+func TestRenameSymbol_CppRefusesIncompleteRename(t *testing.T) {
+	cases := []struct {
+		name   string
+		files  map[string]string
+		edges  bool
+		target string
+		reason string
+	}{
+		{
+			name:   "override whose base method is not in the graph",
+			files:  cppFamilyFiles(),
+			target: "DPlain.cpp::DPlain.Tick",
+			reason: "declared override",
+		},
+		{
+			name:   "virtual method of a class with subclasses but no override edges",
+			files:  cppFamilyFiles(),
+			target: "Base.cpp::Base.Tick",
+			reason: "is virtual",
+		},
+		{
+			name: "overloaded declaration",
+			files: map[string]string{
+				"Hero.h":   "#pragma once\nclass Hero {\npublic:\n    void Set(int V);\n    void Set(float V);\n};\n",
+				"Hero.cpp": "#include \"Hero.h\"\nvoid Hero::Set(int V) {}\nvoid Hero::Set(float V) {}\n",
+			},
+			target: "Hero.cpp::Hero.Set",
+			reason: "overloaded",
+		},
+		{
+			// The class node of `class MYGAME_API DApiTwo : public Base,
+			// public IFoo` is named after the macro, so DApiTwo's
+			// declaration cannot be found.
+			name: "family member whose class is not in the graph",
+			files: func() map[string]string {
+				f := cppFamilyFiles()
+				f["DOther.h"] = "#pragma once\n#include \"Base.h\"\nclass IFoo {};\nclass MYGAME_API DOther : public Base, public IFoo {\npublic:\n    void Tick(float Dt) override;\n};\n"
+				return f
+			}(),
+			edges:  true,
+			target: "DPlain.cpp::DPlain.Tick",
+			reason: "cannot find class DOther",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, dir := setupCppRenameServer(t, tc.files)
+			if tc.edges {
+				addCppOverrideFamilyEdges(srv)
+			}
+			for _, dryRun := range []bool{true, false} {
+				res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+					"id": tc.target, "new_name": "Renamed", "dry_run": dryRun,
+				})
+				require.True(t, res.IsError, "dry_run=%v: a partial rename was offered: %v", dryRun, res.Content)
+				assert.Contains(t, res.Content[0].(mcplib.TextContent).Text, tc.reason)
+			}
+			assert.Equal(t, tc.files, cppRenameFiles(t, dir, tc.files), "a refused rename writes nothing")
+		})
+	}
+}
