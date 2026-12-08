@@ -216,8 +216,12 @@ turn them on for every project; `--lsp-build-trust off|project|global` does the
 same without the wizard. The choice is written to your user config
 (`~/.gortex/config.yaml`, `lsp.build_trust`), never to the repository. Change
 it later with `gortex config lsp-build-trust off|project|global [path]`, or
-check it with `gortex config lsp-build-trust status [path]`; restart the daemon
-to apply a change to servers already running. See
+check it with `gortex config lsp-build-trust status [path]`. `project` also
+clears the global setting and `off` also removes a parent project entry that
+covered the path, so the result is exactly the mode asked for; each change
+prints the setting now in effect and warns about trust variables set in the
+environment. Turning servers on needs no restart; after turning them off, a
+server already running keeps running until `gortex daemon restart`. See
 [lsp.md](lsp.md#servers-that-run-the-projects-build).
 
 `gortex init` builds its index in a temporary store that it removes on exit,

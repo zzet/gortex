@@ -58,3 +58,40 @@ func TestSetLSPBuildTrustRoundTrip(t *testing.T) {
 	require.Error(t, gc.SetLSPBuildTrust("maybe", root))
 	require.Error(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, ""))
 }
+
+// TestSetLSPBuildTrustLeavesExactlyTheModeAsked: after a change the setting
+// for the path is what the user picked — "project" does not leave a global
+// list trusting every other repository, and "off" does not leave a parent's
+// entry trusting the path.
+func TestSetLSPBuildTrustLeavesExactlyTheModeAsked(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	child := filepath.Join(parent, "app")
+	require.NoError(t, os.MkdirAll(child, 0o755))
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	gc := &GlobalConfig{}
+
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeGlobal, child))
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, child))
+	assert.Equal(t, LSPBuildTrustModeProject, gc.LSPBuildTrustMode(child))
+	assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(other), "picking one project clears the global setting")
+
+	gc = &GlobalConfig{}
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, parent))
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeOff, child))
+	assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(child), "a parent entry must not keep the path trusted")
+}
+
+// TestLSPBuildTrustModeNamesNarrowLists: a list of servers is reported as that
+// list, not as every server.
+func TestLSPBuildTrustModeNamesNarrowLists(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	gc := &GlobalConfig{LSP: GlobalLSPConfig{BuildTrust: LSPBuildTrust{Global: []string{"swift"}}}}
+	assert.Equal(t, "global: swift", gc.LSPBuildTrustMode(root))
+	gc = &GlobalConfig{LSP: GlobalLSPConfig{BuildTrust: LSPBuildTrust{Projects: []LSPBuildTrustProject{{Root: root, Servers: []string{"kotlin"}}}}}}
+	assert.Equal(t, "project: kotlin", gc.LSPBuildTrustMode(root))
+	gc = &GlobalConfig{LSP: GlobalLSPConfig{BuildTrust: LSPBuildTrust{Global: []string{"all"}}}}
+	assert.Equal(t, LSPBuildTrustModeGlobal, gc.LSPBuildTrustMode(root))
+}

@@ -298,6 +298,7 @@ var languageServerBuildConfig = [][]string{
 	// processes the .pth files of that interpreter's site-packages, and
 	// pyrefly also looks for a virtual environment in the project.
 	{"*.pth"},
+	{"pyvenv.cfg"}, // a venv's home = picks the interpreter and stdlib it runs
 	{".venv", "**"},
 	{"venv", "**"},
 	{"site-packages", "**"},
