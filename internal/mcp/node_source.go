@@ -28,6 +28,14 @@ var errSymbolRemoved = errors.New("symbol was removed from the file since it was
 // indexed, so the current bytes cannot say which of them it is.
 var errSymbolAmbiguous = errors.New("symbol cannot be told apart from same-named declarations added or removed since the file was indexed")
 
+// symbolProjectionAmbiguity retains the exact projection used by the resolver.
+type symbolProjectionAmbiguity struct {
+	error
+	entry *projectionEntry
+}
+
+func (e *symbolProjectionAmbiguity) Unwrap() error { return e.error }
+
 // nodeLinesIn returns node's 1-based line range within content, the bytes
 // the caller read for node's file. The stored range is used only while the
 // index records exactly these bytes and still holds that range; otherwise the
@@ -172,7 +180,13 @@ func (s *Server) readNodeSource(ctx context.Context, node *graph.Node, absPath s
 		return nodeSource{}, err
 	}
 	var entry *projectionEntry
-	if facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
+	if view := requestViewFromContext(ctx); view != nil && view.linkedSymbolSource != nil {
+		selected := view.linkedSymbolSource
+		if node.ID != selected.node.ID || key != selected.entry.key {
+			return nodeSource{}, errProjectedSourceMoved
+		}
+		entry = selected.entry
+	} else if facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
 		facts.mu.RLock()
 		entry = facts.entries[key]
 		facts.mu.RUnlock()
@@ -208,8 +222,47 @@ func (s *Server) symbolLinesUnderLock(ctx context.Context, node *graph.Node, abs
 	if entry != nil && !entry.tombstone && entry.graphPath == node.FilePath && entry.rawHash == blake3.Sum256(content) {
 		start, end, err := s.declarationLinesIn(ctx, node, entry.layer.FileNodes(node.FilePath))
 		if pendingFileProjections.snap.Load().entries[key] == entry {
+			if err != nil && errors.Is(err, errSymbolAmbiguous) {
+				return 0, 0, &symbolProjectionAmbiguity{error: err, entry: entry}
+			}
 			return start, end, err
 		}
 	}
 	return s.nodeLinesIn(ctx, node, content)
+}
+
+// pendingSymbolEditReceipt ties the exact projection to its own publication.
+// A receipt for another commit, even on the same path, cannot explain the
+// ambiguity this resolver found.
+func (s *Server) pendingSymbolEditReceipt(ctx context.Context, node *graph.Node, entry *projectionEntry) string {
+	if ctx.Err() != nil || entry.repoPrefix != node.RepoPrefix || !s.nodeInSessionScope(ctx, node) {
+		return ""
+	}
+	record := s.mutationCommits.physicalProjectionRecord(entry)
+	if record == nil {
+		return ""
+	}
+	checkoutID, incarnation := mutationCheckoutScope(ctx)
+	record.mu.RLock()
+	receiptID, generation := record.publicationReceipt, record.reindexGeneration
+	owned := record.owner == s && record.relPath == entry.graphPath && record.graph == mutationGraphPending &&
+		mutationCheckoutScopeMatches(checkoutID, incarnation, record.checkoutID, record.checkoutIncarnation)
+	record.mu.RUnlock()
+	if !owned || receiptID == "" || generation == 0 {
+		return ""
+	}
+	value, _ := s.mutationReceipts.Load(receiptID)
+	receipt, ok := value.(*mutationReceipt)
+	if !ok || receipt.id != receiptID || receipt.generation != generation || receipt.repo != entry.repoPrefix ||
+		pathkey.MutationKey(receipt.path) != entry.key ||
+		!mutationCheckoutScopeMatches(checkoutID, incarnation, receipt.checkoutID, receipt.checkoutIncarnation) {
+		return ""
+	}
+	receipt.mu.RLock()
+	pending := !receipt.completed
+	receipt.mu.RUnlock()
+	if !pending || ctx.Err() != nil || pendingFileProjections.snap.Load().entries[entry.key] != entry {
+		return ""
+	}
+	return receipt.id
 }

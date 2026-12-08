@@ -2850,6 +2850,8 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 				// projection window. The request proved its bytes equal the
 				// index, so the file's own published rows answer, still pending.
 				sg = published
+			} else if definitions := s.summaryDefinitionsAfterMetadataTimeout(ctx, fp, canonical); definitions != nil {
+				sg = definitions
 			}
 		}
 	} else if storeErr != nil {
