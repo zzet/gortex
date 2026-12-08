@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"fmt"
 	"iter"
 	"path/filepath"
 	"reflect"
@@ -299,50 +300,74 @@ func TestFrameworkPopulatedDeltaIncomingMatchesSourceProjection(t *testing.T) {
 	}
 }
 
-// BenchmarkFrameworkScopedSeedLargeFile measures the allocation a scoped run
-// pays to gate and name-extract a very large changed file.
-func BenchmarkFrameworkScopedSeedLargeFile(b *testing.B) {
-	for _, name := range []string{"graph", "sqlite"} {
-		b.Run(name, func(b *testing.B) {
-			var store graph.Store = graph.New()
-			if name == "sqlite" {
-				sq, err := store_sqlite.Open(filepath.Join(b.TempDir(), "graph.sqlite"))
-				require.NoError(b, err)
-				b.Cleanup(func() { _ = sq.Close() })
-				store = sq
-			}
-			nodes := []*graph.Node{frameworkTestNode("repo", "big.go", "caller", graph.KindFunction, "caller", "go", nil)}
-			edges := []*graph.Edge{{From: "caller", To: "unresolved::stub", Kind: graph.EdgeCalls, FilePath: "big.go", Line: 1,
-				Meta: map[string]any{"via": "grpc.stub", "grpc_service": "S", "grpc_method": "M"}}}
-			for line := 2; line <= 50000; line++ {
-				edges = append(edges, &graph.Edge{From: "caller", To: "unresolved::ordinary", Kind: graph.EdgeCalls, FilePath: "big.go", Line: line,
-					Meta: map[string]any{"k": "v"}})
-			}
-			store.AddBatch(nodes, edges)
-			decl := frameworkSynthSeedDeclarationFor(SynthGRPCStub)
-			b.ReportAllocs()
-			var retained uint64
-			for b.Loop() {
-				seed := newFrameworkDeclaredSeed(store, map[string]bool{"repo": true}, []string{"big.go"})
-				seed.passCandidate(SynthGRPCStub)
-				seed.declaredNames(decl)
-				retained = seedRetainedEdges(seed)
-			}
-			b.ReportMetric(float64(retained), "retained-edges")
-		})
-	}
+type frameworkKindStreamCounter struct {
+	*frameworkScopeTrapStore
+	streams map[graph.EdgeKind]int
 }
 
-func seedRetainedEdges(seed *frameworkDeclaredSeed) uint64 {
-	cache := reflect.ValueOf(seed).Elem().FieldByName("fileEdges")
-	var n uint64
-	if cache.IsValid() {
-		for _, k := range cache.MapKeys() {
-			n += uint64(cache.MapIndex(k).Len())
+func (s *frameworkKindStreamCounter) EdgesInScopeSeq(repos, files []string, kinds ...graph.EdgeKind) iter.Seq[graph.ScopedEdgeRow] {
+	for _, kind := range kinds {
+		s.streams[kind]++
+	}
+	return graph.EdgesInScopeSeq(s.Store, repos, files, kinds...)
+}
+
+func TestFrameworkScopedRunStreamsCallsOncePerRun(t *testing.T) {
+	// Given every candidate-gated pass reads Calls, when a full scoped
+	// registry run gates them, then the changed file's Calls stream once.
+	g := graph.New()
+	g.AddNode(frameworkTestNode("repo", "big.go", "big.go::F", graph.KindFunction, "F", "go", nil))
+	for line := 1; line <= 100; line++ {
+		g.AddEdge(&graph.Edge{From: "big.go::F", To: "unresolved::x", Kind: graph.EdgeCalls, FilePath: "big.go", Line: line, Meta: map[string]any{"k": "v"}})
+	}
+	store := &frameworkKindStreamCounter{frameworkScopeTrapStore: &frameworkScopeTrapStore{Store: g}, streams: map[graph.EdgeKind]int{}}
+	RunFrameworkSynthesizersScopedForFiles(store, map[string]bool{"repo": true}, []string{"big.go"}, false)
+	require.Equal(t, 1, store.streams[graph.EdgeCalls])
+}
+
+// BenchmarkFrameworkScopedRegistryLargeFile runs the whole scoped registry on
+// one changed file with N outgoing calls plus incoming calls from other files.
+func BenchmarkFrameworkScopedRegistryLargeFile(b *testing.B) {
+	for _, backend := range []string{"graph", "sqlite"} {
+		for _, n := range []int{300, 3000} {
+			b.Run(fmt.Sprintf("%s/calls=%d", backend, n), func(b *testing.B) {
+				var store graph.Store = graph.New()
+				if backend == "sqlite" {
+					sq, err := store_sqlite.Open(filepath.Join(b.TempDir(), "graph.sqlite"))
+					require.NoError(b, err)
+					b.Cleanup(func() { _ = sq.Close() })
+					store = sq
+				}
+				const funcs = 20
+				var nodes []*graph.Node
+				var edges []*graph.Edge
+				for f := 0; f < funcs; f++ {
+					nodes = append(nodes, frameworkTestNode("repo", "big.go", fmt.Sprintf("big.go::F%d", f), graph.KindFunction, fmt.Sprintf("F%d", f), "go", nil))
+				}
+				for o := 0; o < 50; o++ {
+					id := fmt.Sprintf("other%d.go::G", o)
+					nodes = append(nodes, frameworkTestNode("repo", fmt.Sprintf("other%d.go", o), id, graph.KindFunction, "G", "go", nil))
+					edges = append(edges, &graph.Edge{From: id, To: fmt.Sprintf("big.go::F%d", o%funcs), Kind: graph.EdgeCalls, FilePath: fmt.Sprintf("other%d.go", o), Line: 1})
+				}
+				for i := 0; i < n; i++ {
+					from := fmt.Sprintf("big.go::F%d", i%funcs)
+					to := "unresolved::ordinary"
+					if i%3 == 0 {
+						to = fmt.Sprintf("big.go::F%d", (i+1)%funcs)
+					}
+					edges = append(edges, &graph.Edge{From: from, To: to, Kind: graph.EdgeCalls, FilePath: "big.go", Line: i + 1, Meta: map[string]any{"k": "v"}})
+					if i%5 == 0 {
+						edges = append(edges, &graph.Edge{From: from, To: "unresolved::T", Kind: graph.EdgeReferences, FilePath: "big.go", Line: i + 1})
+					}
+				}
+				store.AddBatch(nodes, edges)
+				b.ReportAllocs()
+				var rep FrameworkSynthReport
+				for b.Loop() {
+					rep = RunFrameworkSynthesizersScopedForFiles(store, map[string]bool{"repo": true}, []string{"big.go"}, false)
+				}
+				b.ReportMetric(float64(rep.ScopeRows), "scope-rows")
+			})
 		}
 	}
-	for _, edges := range seed.incoming {
-		n += uint64(len(edges))
-	}
-	return n
 }

@@ -294,6 +294,7 @@ type frameworkDeclaredSeed struct {
 	// fused holds, per pass, the join tokens its candidate gate already
 	// extracted from a streamed kind, so name extraction need not stream it again.
 	fused map[string]map[graph.EdgeKind]map[string]struct{}
+	gates map[graph.EdgeKind]frameworkGateKind
 
 	endpointsRead bool
 	endpoints     map[string]*graph.Node
@@ -707,41 +708,18 @@ func (d *frameworkDeclaredSeed) passCandidate(name string) (bool, *graph.Edge) {
 	}
 	for _, kind := range kinds {
 		if d.store != nil && len(d.fileIDs) > 0 {
-			// Stream the kind once instead of caching it. A kind the pass also
-			// names from is read to the end so the same pass keeps only its
-			// small token set; otherwise the first witness is enough.
-			started := time.Now()
-			var witness *graph.Edge
-			var tokens map[string]struct{}
-			if decl.nameEdge != nil && slices.Contains(decl.nameKinds, kind) {
-				tokens = make(map[string]struct{})
-			}
-			for row := range graph.EdgesInScopeSeq(d.store, d.scope.repoPrefixes, d.scope.filePaths, kind) {
-				if row.Edge != nil {
-					d.rows++
-				}
-				if tokens != nil {
-					decl.noteNameEdge(tokens, row.Edge)
-				}
-				if edge := row.Edge; witness == nil && edge != nil && edge.Meta != nil && selects(edge) {
-					witness = edge
-					if tokens == nil {
-						break
-					}
-				}
-			}
-			if tokens != nil {
+			res := d.gateKind(kind)[name]
+			if res.tokens != nil {
 				if d.fused == nil {
 					d.fused = make(map[string]map[graph.EdgeKind]map[string]struct{})
 				}
 				if d.fused[name] == nil {
 					d.fused[name] = make(map[graph.EdgeKind]map[string]struct{})
 				}
-				d.fused[name][kind] = tokens
+				d.fused[name][kind] = res.tokens
 			}
-			d.elapsed += time.Since(started)
-			if witness != nil {
-				return true, witness
+			if res.witness != nil {
+				return true, res.witness
 			}
 		}
 		if decl.declaresIncoming(kind) {
@@ -753,4 +731,81 @@ func (d *frameworkDeclaredSeed) passCandidate(name string) (bool, *graph.Edge) {
 		}
 	}
 	return false, nil
+}
+
+type frameworkGateResult struct {
+	witness *graph.Edge
+	tokens  map[string]struct{}
+}
+
+type frameworkGateKind struct {
+	writes  int
+	results map[string]frameworkGateResult
+}
+
+func (o *frameworkScopedOutputs) writeMark() int {
+	if o == nil {
+		return 0
+	}
+	return len(o.order) + len(o.removed) + len(o.edges) + len(o.nodes)
+}
+
+// gateKind streams one kind once for every candidate-gated pass that reads
+// it, keeping only each pass's witness and name tokens. A write through any
+// pass view since the stream invalidates it.
+func (d *frameworkDeclaredSeed) gateKind(kind graph.EdgeKind) map[string]frameworkGateResult {
+	mark := d.outputs.writeMark()
+	if cached, ok := d.gates[kind]; ok && cached.writes == mark {
+		return cached.results
+	}
+	type reader struct {
+		name    string
+		decl    frameworkSeedDeclaration
+		selects func(*graph.Edge) bool
+	}
+	var readers []reader
+	results := make(map[string]frameworkGateResult)
+	for name := range frameworkCandidateGatedPasses {
+		decl := frameworkSynthSeedDeclarationFor(name)
+		selects, kinds := decl.nameEdge, decl.nameKinds
+		if decl.candidateEdge != nil {
+			selects = decl.candidateEdge
+		}
+		if len(decl.candidateKinds) > 0 {
+			kinds = decl.candidateKinds
+		}
+		if decl.legacy || selects == nil || !slices.Contains(kinds, kind) {
+			continue
+		}
+		res := frameworkGateResult{}
+		if decl.nameEdge != nil && slices.Contains(decl.nameKinds, kind) {
+			res.tokens = make(map[string]struct{})
+		}
+		results[name] = res
+		readers = append(readers, reader{name, decl, selects})
+	}
+	started := time.Now()
+	for row := range graph.EdgesInScopeSeq(d.store, d.scope.repoPrefixes, d.scope.filePaths, kind) {
+		edge := row.Edge
+		if edge == nil {
+			continue
+		}
+		d.rows++
+		for _, r := range readers {
+			res := results[r.name]
+			if res.tokens != nil {
+				r.decl.noteNameEdge(res.tokens, edge)
+			}
+			if res.witness == nil && edge.Meta != nil && r.selects(edge) {
+				res.witness = edge
+				results[r.name] = res
+			}
+		}
+	}
+	d.elapsed += time.Since(started)
+	if d.gates == nil {
+		d.gates = make(map[graph.EdgeKind]frameworkGateKind)
+	}
+	d.gates[kind] = frameworkGateKind{writes: mark, results: results}
+	return results
 }
