@@ -371,3 +371,15 @@ func BenchmarkFrameworkScopedRegistryLargeFile(b *testing.B) {
 		}
 	}
 }
+
+func TestFrameworkGateCacheInvalidatesOnRemoveThenAdd(t *testing.T) {
+	// Given a pass that removes an edge an earlier pass created, when another
+	// pass adds one, then the write mark moves even if overlay sizes repeat.
+	seed := newFrameworkDeclaredSeed(graph.New(), map[string]bool{"repo": true}, []string{"changed.go"})
+	view := &frameworkScopedStore{seed: &frameworkScopedSeed{outputs: seed.outputs}}
+	view.recordOutputEdge(&graph.Edge{From: "a", To: "b", Kind: graph.EdgeCalls})
+	before := seed.outputs.writeMark()
+	view.removeOutputIdentity(graph.EdgeIdentity{From: "a", To: "b", Kind: graph.EdgeCalls})
+	view.recordOutputEdge(&graph.Edge{From: "c", To: "d", Kind: graph.EdgeCalls})
+	require.NotEqual(t, before, seed.outputs.writeMark())
+}

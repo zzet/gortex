@@ -739,15 +739,15 @@ type frameworkGateResult struct {
 }
 
 type frameworkGateKind struct {
-	writes  int
+	writes  uint64
 	results map[string]frameworkGateResult
 }
 
-func (o *frameworkScopedOutputs) writeMark() int {
+func (o *frameworkScopedOutputs) writeMark() uint64 {
 	if o == nil {
 		return 0
 	}
-	return len(o.order) + len(o.removed) + len(o.edges) + len(o.nodes)
+	return o.writes
 }
 
 // gateKind streams one kind once for every candidate-gated pass that reads
