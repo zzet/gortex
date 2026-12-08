@@ -52,3 +52,37 @@ func TestGoGroupedPackageVarsAreVariableNodes(t *testing.T) {
 	assert.Nil(t, fix.nodesByID["pkg/foo.go::gx"], "a function's var block is no package var")
 	assert.NotNil(t, fix.nodesByID["pkg/foo.go::F#local:gx@+3"])
 }
+
+// Given a function that declares a single local with var (with and without a
+// value), when the Go extractor runs, then neither local is a package-level
+// variable node: each is the function's own local node, and a package var of
+// the same name elsewhere in the file keeps its node.
+func TestGoFunctionLocalVarIsNoPackageVar(t *testing.T) {
+	fix := runGoExtract(t, `package foo
+
+var shared int
+
+func F() int {
+	var x int
+	var y = 2
+	var shared string
+	_ = shared
+	return x + y
+}
+`)
+	for _, name := range []string{"x", "y"} {
+		assert.Nil(t, fix.nodesByID["pkg/foo.go::"+name], "function-local var %s is no package var", name)
+	}
+	assert.NotNil(t, fix.nodesByID["pkg/foo.go::F#local:x@+2"])
+	assert.NotNil(t, fix.nodesByID["pkg/foo.go::F#local:y@+3"])
+	pkgShared := fix.nodesByID["pkg/foo.go::shared"]
+	require.NotNil(t, pkgShared)
+	assert.Equal(t, 3, pkgShared.StartLine, "the local shared must not overwrite the package var")
+	var defines int
+	for _, e := range fix.edgesByKind[graph.EdgeDefines] {
+		if e.To == "pkg/foo.go::shared" {
+			defines++
+		}
+	}
+	assert.Equal(t, 1, defines, "one defines edge for the package var shared")
+}

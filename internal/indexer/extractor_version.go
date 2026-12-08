@@ -46,7 +46,7 @@ var extractorVersions = map[string]int{
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"python":     2,                                      // decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler
-	"go":         6,                                      // grouped package-level var ( ... ) blocks emit a variable node per name (was: GraphQL contract operations are limited to string literals)
+	"go":         7,                                      // a function-local var x is no package variable node (was: grouped package-level var ( ... ) blocks emit a variable node per name)
 	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges

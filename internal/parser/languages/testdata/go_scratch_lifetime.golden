@@ -21,7 +21,6 @@ edge {"from":"parity.go","to":"parity.go::handler","kind":"defines","file_path":
 edge {"from":"parity.go","to":"parity.go::import::context","kind":"contains","file_path":"parity.go","line":4,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"parity.go::import::example.com/proto","kind":"contains","file_path":"parity.go","line":5,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"parity.go::import::go.temporal.io/sdk/workflow","kind":"contains","file_path":"parity.go","line":6,"confidence":0,"meta":null}
-edge {"from":"parity.go","to":"parity.go::values","kind":"defines","file_path":"parity.go","line":37,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"unresolved::T","kind":"references","file_path":"parity.go","line":19,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"unresolved::import::context","kind":"imports","file_path":"parity.go","line":4,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"unresolved::import::example.com/proto","kind":"imports","file_path":"parity.go","line":5,"confidence":0,"meta":null}
@@ -132,5 +131,4 @@ node {"id":"parity.go::handler#param:v","kind":"param","name":"v","file_path":"p
 node {"id":"parity.go::import::context","kind":"import","name":"context","file_path":"parity.go","start_line":4,"end_line":4,"language":"go","meta":{"is_external":false,"path":"context"},"fetched_at":"0001-01-01T00:00:00Z"}
 node {"id":"parity.go::import::example.com/proto","kind":"import","name":"pb","file_path":"parity.go","start_line":5,"end_line":5,"language":"go","meta":{"alias":"pb","is_external":true,"path":"example.com/proto"},"fetched_at":"0001-01-01T00:00:00Z"}
 node {"id":"parity.go::import::go.temporal.io/sdk/workflow","kind":"import","name":"workflow","file_path":"parity.go","start_line":6,"end_line":6,"language":"go","meta":{"is_external":true,"path":"go.temporal.io/sdk/workflow"},"fetched_at":"0001-01-01T00:00:00Z"}
-node {"id":"parity.go::values","kind":"variable","name":"values","file_path":"parity.go","start_line":37,"end_line":37,"language":"go","meta":{"visibility":"package"},"fetched_at":"0001-01-01T00:00:00Z"}
 node {"id":"route::goframe::POST::/users","kind":"contract","name":"POST /users","file_path":"parity.go","start_line":21,"language":"go","meta":{"framework":"goframe","goframe_request_pkg":"parity","goframe_request_type":"CreateReq","method":"POST","path":"/users","role":"provider","type":"http"},"fetched_at":"0001-01-01T00:00:00Z"}
