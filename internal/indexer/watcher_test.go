@@ -503,7 +503,7 @@ func TestMutationAdmissionBoundsConcurrency(t *testing.T) {
 
 	releases := make([]func(), 0, slots)
 	for i := 0; i < slots; i++ {
-		release, err := w.admitMutationWork("held.go")
+		release, err := w.admitMutationWork("held.go", time.Time{})
 		require.NoError(t, err, "the first %d admissions must succeed", slots)
 		releases = append(releases, release)
 	}
@@ -511,7 +511,7 @@ func TestMutationAdmissionBoundsConcurrency(t *testing.T) {
 	// The semaphore is full: a further admission blocks until a slot frees.
 	admitted := make(chan error, 1)
 	go func() {
-		release, err := w.admitMutationWork("queued.go")
+		release, err := w.admitMutationWork("queued.go", time.Time{})
 		if err == nil {
 			release()
 		}
@@ -534,14 +534,14 @@ func TestMutationAdmissionReleasedOnStop(t *testing.T) {
 	w := &Watcher{logger: zap.NewNop(), done: make(chan struct{})}
 	held := make([]func(), 0, cap(w.mutationSlots()))
 	for i := 0; i < cap(w.mutationSlots()); i++ {
-		release, err := w.admitMutationWork("held.go")
+		release, err := w.admitMutationWork("held.go", time.Time{})
 		require.NoError(t, err)
 		held = append(held, release)
 	}
 
 	admitted := make(chan error, 1)
 	go func() {
-		_, err := w.admitMutationWork("stopping.go")
+		_, err := w.admitMutationWork("stopping.go", time.Time{})
 		admitted <- err
 	}()
 	close(w.done)
@@ -599,7 +599,7 @@ func TestDeferredPatchLoggingSurvivesNilLogger(t *testing.T) {
 // waiting on a stuck repository lane must not park a goroutine forever.
 func TestMutationLaneContextCarriesDeadline(t *testing.T) {
 	w := &Watcher{logger: zap.NewNop(), done: make(chan struct{})}
-	ctx, cancel := w.mutationLaneContext()
+	ctx, cancel := w.mutationLaneContext(time.Time{})
 	defer cancel()
 
 	deadline, ok := ctx.Deadline()

@@ -47,7 +47,15 @@ func (idx *Indexer) incrementalReindexPathsWithReceiptMode(
 	paths []string,
 	mode incrementalPathMode,
 ) (result *IndexResult, receipt *graph.MutationReceipt, batch *reparsePendingEnrichmentBatch, err error) {
-	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead}
+	batch = &reparsePendingEnrichmentBatch{
+		pointPublicationTarget: mode.pointPublicationTarget,
+		deferResolverCatchup:   true,
+		publication:            mode.publication,
+		readRepair:             mode.readRepair,
+		pointPreparation:       mode.pointPreparation,
+		relationsRead:          mode.relationsRead,
+		pointChanges:           mode.pointChanges,
+	}
 	receiptStore, _ := idx.graph.(graph.MutationReceiptStore)
 	if receiptStore == nil {
 		result, err = idx.incrementalReindexPathsMode(root, paths, mode, batch)
@@ -1048,29 +1056,106 @@ func (w *Watcher) reindexExplicitMutationPaths(paths []string, admitted ...map[s
 }
 
 func (w *Watcher) reindexMutationPaths(paths []string, force bool, frontier map[string]uint64) (*IndexResult, DerivedFanoutCompleteness, error) {
-	return w.reindexMutationPathsObserved(paths, force, frontier, nil)
+	return w.reindexMutationPathsObserved(paths, force, frontier, nil, nil, time.Time{})
 }
 
-func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, frontier map[string]uint64, stamps *PublicationStamps) (*IndexResult, DerivedFanoutCompleteness, error) {
+type pointFileDelta uint8
+
+const (
+	pointDeltaInert pointFileDelta = iota + 1
+	pointDeltaMetadata
+	pointDeltaStructural
+	pointDeltaDeleted
+)
+
+type pointBatchObservation struct {
+	duplicates map[string]uint64
+}
+
+// reindexMutationPathsObserved shares the explicit set executor. A coalesced
+// point set also carries the before-images and per-file outcomes used for the
+// normal point notifications. Native and explicit storm callers keep their
+// existing publication path.
+func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, frontier map[string]uint64, stamps *PublicationStamps, pointBatch *pointBatchObservation, deadline time.Time) (*IndexResult, DerivedFanoutCompleteness, error) {
 	var result *IndexResult
 	var fanout DerivedFanoutCompleteness
-	ctx, cancel := w.mutationLaneContext()
+	var notifications []symbolChangeNotification
+	ctx, cancel := w.mutationLaneContext(deadline)
 	defer cancel()
 	if stamps != nil {
 		stamps.markDirectSharedOwnerEntry()
 		ctx = context.WithValue(ctx, publicationStampsKey{}, stamps)
 	}
+	// Like explicit sets, this batch retains the lane's conservative source
+	// witness. Aggregate counts cannot prove an unchanged point-source read.
 	err := w.indexer.coordinateRepositoryMutation(ctx, OutputEntryWatcherPatchGraph, func() error {
 		idx := w.currentMutationIndexer()
 		if idx == nil {
 			return errWatcherIndexerMissing
+		}
+		var pointChanges map[string]pointFileDelta
+		var before map[string]pointChangeBefore
+		var start time.Time
+		var pointBatchComplete bool
+		if force {
+			start = time.Now()
+		}
+		if pointBatch != nil {
+			stamps.bindWriterGraph(idx.graph)
+			// The fixed frontier never credits a later write admitted while the
+			// batch is running. Drop already superseded entries before reading.
+			current := paths[:0]
+			before = make(map[string]pointChangeBefore, len(paths))
+			rebindPending := idx.hasPendingResolutionRetry()
+			for _, path := range paths {
+				if !w.generationCurrent(path, frontier[path]) {
+					delete(frontier, path)
+					continue
+				}
+				snapshot := w.failedToolPointChange(path)
+				if snapshot.carried == 0 && !rebindPending && idx.fileMtimeMatches(path) {
+					if pointBatch.duplicates == nil {
+						pointBatch.duplicates = make(map[string]uint64)
+					}
+					generation := frontier[path]
+					w.markRefusedRelationTiers(path, generation, true)
+					pointBatch.duplicates[path] = generation
+					delete(frontier, path)
+					continue
+				}
+				current = append(current, path)
+				if snapshot.carried == 0 {
+					snapshot = w.capturePointChange(idx, path, ChangeModified)
+				}
+				before[path] = snapshot
+			}
+			paths = current
+			if len(paths) == 0 {
+				result = &IndexResult{}
+				return nil
+			}
+			pointChanges = make(map[string]pointFileDelta, len(paths))
+			defer func() {
+				if !pointBatchComplete {
+					// The structural writes can have landed before the shared
+					// resolver failed. Keep the existing rebind obligation so a
+					// point fallback cannot certify an inert reparse alone.
+					files := idx.graphFilePaths(paths)
+					plan := DerivedInvalidationPlan{Files: files, LegacyFallback: result == nil}
+					if result != nil {
+						plan.Merge(result.DerivedInvalidation)
+					}
+					idx.recordPendingResolutionRetry(files, false, plan)
+					w.retainFailedToolPointChanges(idx, before, pointChanges)
+				}
+			}()
 		}
 		observation := beginDerivedFanoutObservation(idx)
 		defer observation.close()
 		if !force && idx.deferGlobalPasses.Load() {
 			w.markDeferredMutationTiers(frontier)
 		}
-		mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
+		mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps, pointChanges: pointChanges,
 			onRelations: func(refused bool) {
 				if !refused {
 					w.markRelationsFrontier(frontier)
@@ -1089,10 +1174,62 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		measured := observation.close()
 		if err == nil {
 			fanout = measured
+			if force && result != nil && len(result.FailedFiles) == 0 {
+				applied := min(len(paths), result.StaleFileCount+result.DeletedFileCount)
+				w.notePointPatchWork(time.Since(start), applied)
+			}
+			if pointBatch != nil && result != nil {
+				if len(result.FailedFiles) > 0 {
+					failedKeys := make(map[string]bool, len(result.FailedFiles))
+					for _, path := range result.FailedFiles {
+						failedKeys[idx.relKey(path)] = true
+					}
+					var admittedFailures []string
+					for _, path := range paths {
+						if failedKeys[idx.relKey(path)] {
+							admittedFailures = append(admittedFailures, path)
+						}
+					}
+					result.FailedFiles = appendUniqueSorted(result.FailedFiles, admittedFailures...)
+				}
+				notifications = w.announceCoalescedPointChanges(idx, paths, before, pointChanges, result.FailedFiles, start)
+				pointBatchComplete = true
+			}
 		}
 		return err
 	})
+	for i := range notifications {
+		notifications[i].dispatch()
+	}
 	return result, fanout, err
+}
+
+func (w *Watcher) announceCoalescedPointChanges(idx *Indexer, paths []string, before map[string]pointChangeBefore, changes map[string]pointFileDelta, failed []string, start time.Time) []symbolChangeNotification {
+	failedPaths := make(map[string]bool, len(failed))
+	for _, path := range failed {
+		failedPaths[filepath.Clean(path)] = true
+	}
+	var notifications []symbolChangeNotification
+	for _, path := range paths {
+		delta := changes[idx.relKey(path)]
+		if (delta == 0 && before[path].carried == 0) || failedPaths[filepath.Clean(path)] {
+			continue
+		}
+		kind := ChangeModified
+		var plan DerivedInvalidationPlan
+		switch delta {
+		case pointDeltaInert:
+			plan.InertFiles = 1
+		case pointDeltaMetadata:
+			plan.MetadataOnlyFiles = 1
+		case pointDeltaDeleted:
+			kind = ChangeDeleted
+		}
+		var notification symbolChangeNotification
+		w.announcePointChange(idx, path, kind, before[path], plan, start, &notification)
+		notifications = append(notifications, notification)
+	}
+	return notifications
 }
 
 func (w *Watcher) reindexStormPaths(paths []string, admitted ...map[string]uint64) (*IndexResult, error) {

@@ -7626,7 +7626,8 @@ type incrementalPathMode struct {
 	pointPublicationTarget string // optional exact graph path for observed ownership
 	readRepair             *ReadRepairObservation
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
-	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
+	pointChanges           map[string]pointFileDelta
+	onRelations            func(bool) // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
 }
 
@@ -8164,6 +8165,14 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)
+	if mode.pointChanges != nil {
+		for _, path := range reparsedFiles {
+			mode.pointChanges[idx.relKey(path)] = pointDeltaStructural
+		}
+		for _, path := range deletedFiles {
+			mode.pointChanges[path] = pointDeltaDeleted
+		}
+	}
 	invalidation.Files = appendUniqueSorted(invalidation.Files, deletedDependencyFiles...)
 	mtimes := mode.publication.beginPatchLap(patchMtimes)
 	idx.pruneDeletedFileMtimes(deletedFiles)

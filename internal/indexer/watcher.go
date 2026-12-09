@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"weak"
@@ -78,6 +79,7 @@ type mutationWaiter struct {
 	sharedInvocation   *sharedSetInvocation
 	ticket             *MutationTicket
 	tool               bool
+	parkedToolPoint    bool
 	done               chan MutationResult
 	publication        *PublicationPhaseRecord
 	schedulingEntered  time.Time
@@ -215,6 +217,11 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
+	pointDrainOwners       int                 // watcher callbacks that can hand off the ready points, guarded by mu
+	drainingToolPoints     bool                // one callback owns the ready point drain, guarded by mu
+	readyToolPoints        readyToolPointQueue // newest ready generation per path, guarded by mu
+	pointPatchWorkNS       atomic.Int64        // smoothed in-lane work per path
+	failedToolPointBefore  map[string]pointChangeBefore
 	// patchMu serialises per-path patchGraph invocations so the
 	// post-patch reach rebuild (which scans every Node.Meta) cannot
 	// race with another debounced patch's IndexFile / EvictFile /
@@ -1280,6 +1287,8 @@ func (w *Watcher) Stop() error {
 	}
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
+	w.readyToolPoints = readyToolPointQueue{}
+	w.failedToolPointBefore = nil
 	w.heldNative = nil
 	w.mu.Unlock()
 	if w.stopAdmissionClosed != nil {
@@ -2081,7 +2090,7 @@ func (w *Watcher) EnqueueFileMutations(ctx context.Context, files []string) (map
 		// background coverage stays unavailable until the storm executor proves it.
 		w.mutationWaiters[path][generation] = mutationWaiter{done: done, tool: true, ticket: ticket,
 			publication: ticket.PublicationRecord, schedulingEntered: schedulingEntered, backgroundEligible: backgroundEligible, sharedInvocation: call}
-		w.pendingGeneration[path] = generation
+		w.setPendingGenerationLocked(path, generation)
 		w.stormGenerations[path] = generation
 		w.stormBatch[path] = ChangeModified
 		tickets[path] = ticket
@@ -2173,7 +2182,7 @@ func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, rec
 		w.mutationWaiters[path] = make(map[uint64]mutationWaiter)
 	}
 	done := make(chan MutationResult, 1)
-	w.pendingGeneration[path] = generation
+	w.setPendingGenerationLocked(path, generation)
 	ticket := newMutationTierTicket(path, generation, done)
 	if record != nil && record.bindCanonicalTicket(generation, time.Now()) {
 		ticket.PublicationRecord = record
@@ -2264,19 +2273,7 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 			}
 			return
 		}
-		publication := w.runPointMutationObserved(path, kind, generation, retryAttempt, observation)
-		if publication != nil && observation != nil {
-			// The mutation returned after its existing completion and cohort-release
-			// defers. Timing publication does not move Done or resource ownership.
-			finished := time.Now()
-			publication.finishPhysicalAttempt(observation.entered, finished, retryAttempt, w.logger)
-			if observation.background != nil {
-				observation.background.finish(publication, observation.entered, finished, retryAttempt)
-			}
-		} else if observation != nil && observation.background != nil {
-			observation.background.invalidate("serving_attempt_unavailable")
-			observation.background.publishUnavailable()
-		}
+		w.runPointTimer(pointTimerWork{path: path, kind: kind, generation: generation, retry: retryAttempt, observation: observation})
 	}
 	if observation != nil {
 		armObservedMutationTimer(delay, callback, func(armed *time.Timer) {
@@ -2294,10 +2291,10 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 }
 
 func (w *Watcher) runPointMutation(path string, kind ChangeKind, generation uint64, retryAttempt int) {
-	w.runPointMutationObserved(path, kind, generation, retryAttempt, nil)
+	w.runPointMutationObserved(path, kind, generation, retryAttempt, nil, time.Time{})
 }
 
-func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generation uint64, retryAttempt int, observation *canonicalPointTimer) (publication *pointPublicationAttempt) {
+func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generation uint64, retryAttempt int, observation *canonicalPointTimer, deadline time.Time) (publication *pointPublicationAttempt) {
 	publication = w.beginPointPublicationObserved(path, generation, retryAttempt, observation)
 	var writer *store_sqlite.WriterAttribution
 	if publication != nil && observation != nil {
@@ -2305,15 +2302,41 @@ func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generat
 		publication.stamps.startAttemptControl(observation.entered)
 		writer = publication.stamps.openWriterAttribution()
 	}
-	// The observed attempt runs inside its writer attribution: the SQLite
-	// writes its own goroutine makes are this attempt's (writer_write).
-	store_sqlite.AttributeWriterWrites(writer, func() {
-		w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication)
-	})
-	return publication
+	for {
+		var wait watcherPointUntrackWait
+		// The attempt's own goroutine reports its SQLite writes (writer_write).
+		store_sqlite.AttributeWriterWrites(writer, func() {
+			wait = w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication, deadline)
+		})
+		if wait == nil {
+			return publication
+		}
+		if deadline.IsZero() {
+			// A new callback (including a retry after the original deadline)
+			// retains the ticket through the existing per-path backoff.
+			w.schedulePointMutationRetry(path, kind, generation, retryAttempt+1)
+			return publication
+		}
+		// The rejected attempt released its cohort slot. Keep its exact
+		// generation and original admission budget while the reservation resolves.
+		timer := time.NewTimer(time.Until(deadline))
+		select {
+		case <-wait:
+			timer.Stop()
+			if !w.generationCurrent(path, generation) {
+				return publication
+			}
+		case <-w.done:
+			timer.Stop()
+			return publication
+		case <-timer.C:
+			w.schedulePointMutationRetry(path, kind, generation, retryAttempt+1)
+			return publication
+		}
+	}
 }
 
-func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt) {
+func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt, deadline time.Time) (untrackWait watcherPointUntrackWait) {
 	if w.pointMutationClaimed != nil {
 		w.pointMutationClaimed(path)
 	}
@@ -2326,7 +2349,7 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 	if publication != nil {
 		cohortAdmission = publication.stamps.beginCanonicalAdmission(canonicalCohortAdmission)
 	}
-	release, admissionErr := w.admitMutationWork(path)
+	release, admissionErr := w.admitMutationWork(path, deadline)
 	cohortAdmission.end()
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errWatcherStopped) {
@@ -2401,7 +2424,7 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		// a prior attempt that failed after persisting file_meta/fileMtimes
 		// (e.g. ErrReindexWriteRefused during resolution) still needs re-resolution.
 		// The receipt itself is unchecked, so point preparation stays available.
-		patchErr = w.patchGraphPointAttempt(path, kind, generation, false, retryAttempt > 0, &fanout, publication)
+		patchErr = w.patchGraphPointAttempt(path, kind, generation, false, retryAttempt > 0, &fanout, publication, deadline)
 	}
 	var storageErr *store_sqlite.StorageError
 	if errors.As(patchErr, &storageErr) {
@@ -2427,6 +2450,10 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		// now needs another patch. Pre-write aborts and errors cover none.
 		complete = patchErr == nil
 		return
+	}
+	if wait, deferred := patchErr.(watcherPointUntrackWait); deferred && w.parkedToolPointCurrent(path, generation) {
+		complete = false
+		return wait
 	}
 	if !retryableMutationError(patchErr) {
 		return
@@ -2454,6 +2481,7 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		patchErr = errMutationSuperseded
 		complete = false
 	}
+	return nil
 }
 
 func (w *Watcher) schedulePointMutationRetry(path string, kind ChangeKind, generation uint64, attempt int) bool {
@@ -2538,7 +2566,10 @@ func (w *Watcher) completeMutationWaitersObserved(
 	// pending ordinal. Its exact waiter must still exist, with no newer owner.
 	currentIndependent := hasAppliedWaiter && w.pendingGeneration[path] <= appliedGeneration
 	if requireCurrent && w.pendingGeneration[path] == appliedGeneration {
-		delete(w.pendingGeneration, path)
+		w.clearPendingGenerationLocked(path)
+	}
+	if err != nil && w.pendingGeneration[path] <= appliedGeneration {
+		delete(w.failedToolPointBefore, path)
 	}
 	var completions []completion
 	var accepted *PublicationPhaseRecord
@@ -2753,7 +2784,7 @@ func (w *Watcher) recordInStormEvent(path string, kind ChangeKind, native bool) 
 		done := make(chan MutationResult, 1)
 		ticket := newMutationTierTicket(path, generation, done)
 		w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket}
-		w.pendingGeneration[path] = generation
+		w.setPendingGenerationLocked(path, generation)
 		w.stormGenerations[path] = generation
 	}
 	w.mu.Unlock()
@@ -2785,6 +2816,10 @@ func (w *Watcher) armStormTimerLocked(delay time.Duration) {
 	w.stormTimerObservation = observation
 	callback := func() {
 		defer w.stormWork.Done()
+		w.mu.Lock()
+		w.pointDrainOwners++
+		w.mu.Unlock()
+		defer w.finishPointDrainOwner()
 		attempt := w.drainStormObserved(observation)
 		returned := time.Now()
 		if w.sharedOwnerBeforeProjection != nil {
@@ -2899,7 +2934,7 @@ func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finish
 		if publication != nil {
 			stamps = publication.stamps
 		}
-		result, fanout, err = w.reindexMutationPathsObserved(paths, true, generations, stamps)
+		result, fanout, err = w.reindexMutationPathsObserved(paths, true, generations, stamps, nil, time.Time{})
 	} else {
 		result, fanout, err = w.reindexStormPathsObserved(paths, generations)
 	}
@@ -3043,7 +3078,10 @@ func (w *Watcher) completeStormMutationWaiters(
 			continue
 		}
 		if w.pendingGeneration[path] == appliedGeneration {
-			delete(w.pendingGeneration, path)
+			w.clearPendingGenerationLocked(path)
+		}
+		if pathErr != nil && w.pendingGeneration[path] <= appliedGeneration {
+			delete(w.failedToolPointBefore, path)
 		}
 		pathFanout := fanout
 		if pathErr != nil {
@@ -3153,9 +3191,19 @@ func (w *Watcher) finishGeneration(path string, generation uint64) {
 	}
 	w.mu.Lock()
 	if w.pendingGeneration[path] == generation {
-		delete(w.pendingGeneration, path)
+		w.clearPendingGenerationLocked(path)
 	}
 	w.mu.Unlock()
+}
+
+func (w *Watcher) setPendingGenerationLocked(path string, generation uint64) {
+	w.readyToolPoints.remove(path)
+	w.pendingGeneration[path] = generation
+}
+
+func (w *Watcher) clearPendingGenerationLocked(path string) {
+	w.readyToolPoints.remove(path)
+	delete(w.pendingGeneration, path)
 }
 
 func (w *Watcher) patchGraph(path string, kind ChangeKind, generations ...uint64) error {
@@ -3206,7 +3254,7 @@ func (w *Watcher) patchGraphWithReceiptStateObserved(
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
 ) error {
-	return w.patchGraphPointAttempt(path, kind, generation, receiptChecked, false, fanout, publication)
+	return w.patchGraphPointAttempt(path, kind, generation, receiptChecked, false, fanout, publication, time.Time{})
 }
 
 // patchGraphPointAttempt runs one point mutation. retry marks a watcher retry
@@ -3221,6 +3269,7 @@ func (w *Watcher) patchGraphPointAttempt(
 	retry bool,
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
+	deadline time.Time,
 ) error {
 	if !w.generationCurrent(path, generation) {
 		return errMutationSuperseded
@@ -3230,7 +3279,7 @@ func (w *Watcher) patchGraphPointAttempt(
 	// created. Select the registered Indexer only after admission, because an
 	// IndexRepo replacement uses the same lane and cannot change underneath
 	// the raw patch.
-	laneCtx, cancelLane := w.mutationLaneContext()
+	laneCtx, cancelLane := w.mutationLaneContext(deadline)
 	laneCtx = publication.withContext(laneCtx)
 	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
 	err := w.indexer.coordinateRepositoryMutationPreparedSource(laneCtx, OutputEntryWatcherPatchGraph, preparation, func(observe func(*OutputSourceContent)) error {
@@ -3246,8 +3295,10 @@ func (w *Watcher) patchGraphPointAttempt(
 	pending.dispatch()
 	// A transient writer-gate deadline keeps the generation live: its existing
 	// receipt and waiters are retried by the watcher without inventing a new
-	// mutation. Every terminal outcome releases the generation normally.
-	if !retryableMutationError(err) {
+	// mutation. A reversible untrack refusal also retains a parked generation
+	// until its reservation resolves. Terminal outcomes release the generation.
+	_, waitingForUntrack := err.(watcherPointUntrackWait)
+	if !retryableMutationError(err) && (!waitingForUntrack || !w.parkedToolPointCurrent(path, generation)) {
 		w.finishGeneration(path, generation)
 	}
 	return err
@@ -3343,11 +3394,12 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	start := time.Now()
 	writes := idx.writeCounterMark()
 	kind = w.reconcileKindWithDisk(path, kind)
+	before := w.failedToolPointChange(path)
 	// A startup replay that already checked a receipt still forces its original
 	// exact path, and a watcher retry re-runs a failed attempt in full.
 	// Otherwise the persisted hash/size/version gate identifies a duplicate;
 	// only its checked source proof may restore the prior witness.
-	if kind == ChangeModified && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
+	if kind == ChangeModified && !receiptChecked && !preparation.isRetry() && before.carried == 0 && !idx.hasPendingResolutionRetry() {
 		duplicate, content := idx.pointDuplicateSourceContent(ctx, path)
 		if duplicate {
 			if observe != nil && content != nil {
@@ -3359,21 +3411,9 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		}
 	}
 
-	relPath := idx.relKey(path)
-	callbackPath := idx.RelKey(path)
-	graphKey := idx.prefixPath(relPath)
-	priorNodes := idx.graph.GetFileNodes(graphKey)
-	priorFingerprint := storedExtractionGraphFingerprints(priorNodes)
-	priorEdges := w.countFileEdges(priorNodes)
-	priorResolved := 0
-	var priorIncoming map[string]int
-	if kind == ChangeModified {
-		priorResolved = w.countResolvedFileEdges(priorNodes)
-		priorIncoming = w.resolvedIncomingByNode(priorNodes)
+	if before.carried == 0 {
+		before = w.capturePointChange(idx, path, kind)
 	}
-	// Freeze the before-image while the lane still owns the pre-mutation graph.
-	// Metadata-only refreshes may reuse and mutate the graph-owned node objects.
-	oldSymbols := cloneSymbolChangeNodes(callbackSymbols(priorNodes))
 
 	// Opened immediately around the executor so the window spans every bounded
 	// derived pass this mutation runs — the affected-by re-resolution inside
@@ -3438,72 +3478,13 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	}
 	// A second absent-file notification reaches a graph with neither source
 	// rows nor sidecar ownership. It is an identity duplicate, not a deletion.
-	if result.StaleFileCount == 0 && result.DeletedFileCount == 0 {
+	if result.StaleFileCount == 0 && result.DeletedFileCount == 0 && before.carried == 0 {
 		return nil
 	}
 
-	freshNodes := idx.graph.GetFileNodes(graphKey)
-	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
-	classification := pointMutationClassification(kind, result.DerivedInvalidation, priorFingerprint, freshFingerprint)
-	freshEdges := w.countFileEdges(freshNodes)
-
-	ev := GraphChangeEvent{
-		FilePath: path,
-		// The per-repo Indexer's prefix IS the key this watcher is
-		// registered under in MultiWatcher, so stamping it here is what
-		// makes a merged history row attributable to its repository.
-		RepoPrefix:     idx.RepoPrefix(),
-		Kind:           kind,
-		Classification: classification,
-		Timestamp:      time.Now(),
-		DurationMs:     time.Since(start).Milliseconds(),
-	}
-	switch kind {
-	case ChangeCreated:
-		ev.NodesAdded = len(freshNodes)
-		ev.EdgesAdded = freshEdges
-		w.captureSymbolChange(pending, callbackPath, nil, callbackSymbols(freshNodes))
-	case ChangeModified:
-		if classification == "structural" || classification == "artifact_only" {
-			ev.NodesRemoved = len(priorNodes)
-			ev.NodesAdded = len(freshNodes)
-			if freshEdges >= priorEdges {
-				ev.EdgesAdded = freshEdges - priorEdges
-			} else {
-				ev.EdgesRemoved = priorEdges - freshEdges
-			}
-			incomingBefore, incomingAfter := w.incomingRegressionForSurvivors(priorIncoming, freshNodes)
-			w.guardResolvedEdgeRegression(
-				path,
-				len(priorNodes),
-				len(freshNodes),
-				priorResolved,
-				w.countResolvedFileEdges(freshNodes),
-				incomingBefore,
-				incomingAfter,
-			)
-		}
-		if classification == "inert" {
-			w.captureSymbolChange(pending, callbackPath, oldSymbols, oldSymbols)
-		} else {
-			w.captureSymbolChange(pending, callbackPath, oldSymbols, callbackSymbols(freshNodes))
-		}
-	case ChangeDeleted, ChangeRenamed:
-		ev.NodesRemoved = len(priorNodes)
-		ev.EdgesRemoved = priorEdges
-		w.captureSymbolChange(pending, callbackPath, oldSymbols, nil)
-	}
-
-	w.historyMu.Lock()
-	w.history = append(w.history, ev)
-	if len(w.history) > maxHistory {
-		w.history = w.history[len(w.history)-maxHistory:]
-	}
-	w.historyMu.Unlock()
-	select {
-	case w.events <- ev:
-	default:
-	}
+	ev := w.announcePointChange(idx, path, kind, before, result.DerivedInvalidation, start, pending)
+	w.notePointPatchWork(ev.Timestamp.Sub(start), 1)
+	classification := ev.Classification
 	if w.logger != nil {
 		if laps, observed := PublicationStampsFrom(ctx).snapshotPatchLog(); observed {
 			w.logger.Info("graph patch complete",
@@ -3511,7 +3492,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("kind", string(kind)),
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
-				zap.Int("incident_edges", priorEdges),
+				zap.Int("incident_edges", before.priorEdges),
 				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}),
 				zap.Inline(laps))
 		} else {
@@ -3522,7 +3503,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.String("kind", string(kind)),
 				zap.String("delta_class", classification),
 				zap.Int64("ms", ev.DurationMs),
-				zap.Int("incident_edges", priorEdges),
+				zap.Int("incident_edges", before.priorEdges),
 				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}))
 		}
 	}
@@ -3540,6 +3521,145 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		publication.publishedChange = result.pointPublicationCommitted
 	}
 	return nil
+}
+
+type pointChangeBefore struct {
+	graphKey      string
+	callbackPath  string
+	fingerprint   fileDeltaFingerprints
+	nodeCount     int
+	priorEdges    int
+	priorResolved int
+	priorIncoming map[string]int
+	oldSymbols    []*graph.Node
+	carried       pointFileDelta
+}
+
+func (w *Watcher) capturePointChange(idx *Indexer, path string, kind ChangeKind) pointChangeBefore {
+	relPath := idx.relKey(path)
+	callbackPath := idx.RelKey(path)
+	graphKey := idx.prefixPath(relPath)
+	priorNodes := idx.graph.GetFileNodes(graphKey)
+	priorFingerprint := storedExtractionGraphFingerprints(priorNodes)
+	priorEdges := w.countFileEdges(priorNodes)
+	priorResolved := 0
+	var priorIncoming map[string]int
+	if kind == ChangeModified {
+		priorResolved = w.countResolvedFileEdges(priorNodes)
+		priorIncoming = w.resolvedIncomingByNode(priorNodes)
+	}
+	// Freeze the before-image while the lane still owns the pre-mutation graph.
+	// Metadata-only refreshes may reuse and mutate the graph-owned node objects.
+	oldSymbols := cloneSymbolChangeNodes(callbackSymbols(priorNodes))
+
+	return pointChangeBefore{graphKey: graphKey, callbackPath: callbackPath, fingerprint: priorFingerprint,
+		nodeCount: len(priorNodes), priorEdges: priorEdges, priorResolved: priorResolved, priorIncoming: priorIncoming, oldSymbols: oldSymbols}
+}
+
+func (w *Watcher) announcePointChange(idx *Indexer, path string, kind ChangeKind, before pointChangeBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification) GraphChangeEvent {
+	if before.carried != 0 {
+		// A retry may see an inert file because the failed batch already wrote
+		// its rows. Announce the change against the pre-batch image instead.
+		if before.carried == pointDeltaStructural || before.carried == pointDeltaDeleted {
+			plan.InertFiles, plan.MetadataOnlyFiles = 0, 0
+		} else if plan.InertFiles > 0 {
+			plan.InertFiles, plan.MetadataOnlyFiles = 0, 1
+		}
+		w.mu.Lock()
+		delete(w.failedToolPointBefore, path)
+		w.mu.Unlock()
+	}
+	freshNodes := idx.graph.GetFileNodes(before.graphKey)
+	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
+	classification := pointMutationClassification(kind, plan, before.fingerprint, freshFingerprint)
+	freshEdges := w.countFileEdges(freshNodes)
+
+	now := time.Now()
+	ev := GraphChangeEvent{
+		FilePath: path,
+		// The per-repo Indexer's prefix IS the key this watcher is
+		// registered under in MultiWatcher, so stamping it here is what
+		// makes a merged history row attributable to its repository.
+		RepoPrefix:     idx.RepoPrefix(),
+		Kind:           kind,
+		Classification: classification,
+		Timestamp:      now,
+		DurationMs:     now.Sub(start).Milliseconds(),
+	}
+	switch kind {
+	case ChangeCreated:
+		ev.NodesAdded = len(freshNodes)
+		ev.EdgesAdded = freshEdges
+		w.captureSymbolChange(pending, before.callbackPath, nil, callbackSymbols(freshNodes))
+	case ChangeModified:
+		if classification == "structural" || classification == "artifact_only" {
+			ev.NodesRemoved = before.nodeCount
+			ev.NodesAdded = len(freshNodes)
+			if freshEdges >= before.priorEdges {
+				ev.EdgesAdded = freshEdges - before.priorEdges
+			} else {
+				ev.EdgesRemoved = before.priorEdges - freshEdges
+			}
+			incomingBefore, incomingAfter := w.incomingRegressionForSurvivors(before.priorIncoming, freshNodes)
+			w.guardResolvedEdgeRegression(
+				path,
+				before.nodeCount,
+				len(freshNodes),
+				before.priorResolved,
+				w.countResolvedFileEdges(freshNodes),
+				incomingBefore,
+				incomingAfter,
+			)
+		}
+		if classification == "inert" {
+			w.captureSymbolChange(pending, before.callbackPath, before.oldSymbols, before.oldSymbols)
+		} else {
+			w.captureSymbolChange(pending, before.callbackPath, before.oldSymbols, callbackSymbols(freshNodes))
+		}
+	case ChangeDeleted, ChangeRenamed:
+		ev.NodesRemoved = before.nodeCount
+		ev.EdgesRemoved = before.priorEdges
+		w.captureSymbolChange(pending, before.callbackPath, before.oldSymbols, nil)
+	}
+
+	w.historyMu.Lock()
+	w.history = append(w.history, ev)
+	if len(w.history) > maxHistory {
+		w.history = w.history[len(w.history)-maxHistory:]
+	}
+	w.historyMu.Unlock()
+	select {
+	case w.events <- ev:
+	default:
+	}
+	return ev
+}
+
+func (w *Watcher) failedToolPointChange(path string) pointChangeBefore {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failedToolPointBefore[path]
+}
+
+// Keep the earliest before-image of a partially applied path until a later
+// successful patch announces it, or until its final waiter fails or stops.
+func (w *Watcher) retainFailedToolPointChanges(idx *Indexer, before map[string]pointChangeBefore, changes map[string]pointFileDelta) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopping {
+		return
+	}
+	for path, snapshot := range before {
+		delta := changes[idx.relKey(path)]
+		if delta == 0 || delta == pointDeltaInert || w.failedToolPointBefore[path].carried != 0 {
+			continue
+		}
+		if w.failedToolPointBefore == nil {
+			w.failedToolPointBefore = make(map[string]pointChangeBefore)
+		}
+		snapshot.carried = delta
+		w.failedToolPointBefore[path] = snapshot
+	}
 }
 
 // countFileEdges counts the edges incident to the given file nodes:

@@ -85,11 +85,13 @@ func TestWatcherRelationTierRequiresAppliedRebind(t *testing.T) {
 		deny                    bool
 		denyOnce                bool
 		duplicateBeforeComplete bool
+		queuedToolDuplicate     bool
 	}{
 		{name: "applied"},
 		{name: "writer_gate_refused_transient_recovers", denyOnce: true},
 		{name: "writer_gate_refused", deny: true},
 		{name: "writer_gate_refused_before_completion", deny: true, duplicateBeforeComplete: true},
+		{name: "writer_gate_refused_queued_before_completion", deny: true, duplicateBeforeComplete: true, queuedToolDuplicate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -172,10 +174,35 @@ func TestWatcherRelationTierRequiresAppliedRebind(t *testing.T) {
 					t.Fatal("refused mutation did not reach the pre-completion boundary")
 				}
 				require.EqualValues(t, 1, ticket.Generation)
-				duplicate, duplicateResult = submit(path)
-				releaseCompletion()
+				if tc.queuedToolDuplicate {
+					duplicate = enqueue(path)
+					require.Eventually(t, func() bool {
+						watcher.mu.Lock()
+						defer watcher.mu.Unlock()
+						ready := watcher.readyToolPoints.byPath[path]
+						return ready != nil && ready.generation == duplicate.Generation
+					}, 5*time.Second, time.Millisecond, "duplicate must park before the first receipt completes")
+					releaseCompletion()
+					duplicateResult = wait(duplicate)
+				} else {
+					// Keep the original inverted completion order on the
+					// non-tool route. A ready tool callback waits for this
+					// owner to return, as the queued control above proves.
+					duplicate, err = watcher.EnqueueFileMutation(ctx, path)
+					require.NoError(t, err)
+					require.NotNil(t, duplicate)
+					duplicateResult = wait(duplicate)
+					releaseCompletion()
+				}
 			}
 			result := wait(ticket)
+			require.Equal(t, ticket.Generation, result.RequestedGeneration)
+			if tc.duplicateBeforeComplete && !tc.queuedToolDuplicate {
+				require.Equal(t, duplicate.Generation, result.AppliedGeneration)
+			}
+			if tc.queuedToolDuplicate {
+				require.Equal(t, ticket.Generation, result.AppliedGeneration)
+			}
 			var observation watcherRelationRebindObservation
 			select {
 			case observation = <-probe.first:
@@ -218,6 +245,8 @@ func TestWatcherRelationTierRequiresAppliedRebind(t *testing.T) {
 			}
 			require.NoError(t, duplicateResult.Err)
 			require.Greater(t, duplicate.Generation, ticket.Generation)
+			require.Equal(t, duplicate.Generation, duplicateResult.RequestedGeneration)
+			require.Equal(t, duplicate.Generation, duplicateResult.AppliedGeneration)
 			require.GreaterOrEqual(t, probe.calls.Load(), int32(6), "same-byte save while pendingResolutionRetry is armed must intentionally retry before degrading")
 			t.Logf("same-byte generation=%d applied=%d tiers=%+v", duplicate.Generation, duplicateResult.AppliedGeneration, duplicate.TierState())
 			require.True(t, duplicate.TierState().Partial, "sustained contention still carries the checked refusal")

@@ -2,12 +2,52 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestConcurrentEnqueueFileMutationsKeepTheirOwnGenerations(t *testing.T) {
+	root, idx, watcher := inertMutationSetWatcher(t, "target.go", "package main\nfunc Target() {}\n")
+	watcher.config.DebounceMs = 1
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	const count = 16
+	var paths [count]string
+	var tickets [count]*MutationTicket
+	var errs [count]error
+	for i := range paths {
+		paths[i] = filepath.Join(root, fmt.Sprintf("follower%02d.go", i))
+		writeTestFile(t, paths[i], "package main\nfunc Follower() { Target() }\n")
+	}
+	start := make(chan struct{})
+	var callers sync.WaitGroup
+	for i, path := range paths {
+		callers.Go(func() {
+			<-start
+			tickets[i], errs[i] = watcher.EnqueueFileMutation(t.Context(), path)
+		})
+	}
+	close(start)
+	callers.Wait()
+	seen := make(map[uint64]bool, count)
+	for i, ticket := range tickets {
+		require.NoError(t, errs[i])
+		require.NotNil(t, ticket)
+		require.Equal(t, paths[i], ticket.Path)
+		require.False(t, seen[ticket.Generation], "each admission has a unique generation")
+		seen[ticket.Generation] = true
+		result := awaitMutationSetTicket(t, ticket)
+		require.NoError(t, result.Err)
+		require.True(t, result.Reindexed)
+		require.Equal(t, ticket.Generation, result.RequestedGeneration)
+		require.Equal(t, ticket.Generation, result.AppliedGeneration)
+		require.NotNil(t, idx.graph.GetNode(filepath.Base(ticket.Path)+"::Follower"))
+	}
+}
 
 func TestWatcherEnqueueFileMutationLatestGenerationWins(t *testing.T) {
 	dir, _, watcher := inertTestWatcher(t, "main.go", "package main\n\nfunc value() int { return 0 }\n")
