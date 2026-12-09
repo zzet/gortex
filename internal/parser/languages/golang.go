@@ -88,6 +88,10 @@ const qGoAll = `
         package: (_) @callmg.receiver
         name: (type_identifier) @callmg.method))) @callmg.expr
 
+  ; A single var spec, package-level or function-local. emitVar gives a
+  ; node only to a source_file's own declaration: a function's var x is
+  ; its #local node (go_dataflow.go), and here only types its receiver
+  ; calls.
   (var_declaration
     (var_spec
       name: (identifier) @var.name
@@ -2065,6 +2069,14 @@ func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, res
 		return
 	}
 	name := nameCap.Text
+	if typeCap, ok := m.Captures["var.type"]; ok && typeCap.Text != "" {
+		if typeName := normalizeGoTypeName(typeCap.Text); typeName != "" {
+			tenv[name] = typeName
+		}
+	}
+	if !goPackageLevelVarDef(def) {
+		return
+	}
 	id := filePath + "::" + name
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindVariable, Name: name,
@@ -2075,11 +2087,28 @@ func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, res
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
-	if typeCap, ok := m.Captures["var.type"]; ok && typeCap.Text != "" {
-		if typeName := normalizeGoTypeName(typeCap.Text); typeName != "" {
-			tenv[name] = typeName
+}
+
+// goPackageLevelVarDef reports whether a @var.def capture declares a package
+// variable: a var_declaration that is a direct child of the source_file, or a
+// var_spec the grouped pattern took from one. A var declared inside a
+// function is no package variable; its #local node comes from the dataflow
+// walker.
+func goPackageLevelVarDef(def *parser.CapturedNode) bool {
+	if def == nil || def.Node == nil {
+		return false
+	}
+	decl := def.Node
+	if decl.Type() == "var_spec" {
+		if list := decl.Parent(); list != nil {
+			decl = list.Parent()
 		}
 	}
+	if decl == nil || decl.Type() != "var_declaration" {
+		return false
+	}
+	parent := decl.Parent()
+	return parent != nil && parent.Type() == "source_file"
 }
 
 func (e *GoExtractor) emitConst(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
