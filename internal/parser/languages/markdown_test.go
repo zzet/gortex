@@ -258,7 +258,7 @@ func TestMarkdownExtractor_EmptyLabelNeedsImageMarker(t *testing.T) {
 }
 
 func TestMarkdownExtractor_CodeSpansDoNotEmitLinks(t *testing.T) {
-	src := []byte("# Docs\n\nWrite `[label](fake/path.md)` and `[[Fake Page]]`.\n\nReal [path](real/path.md) and [[Real Page]] stay.\n\nA link next to `[ignored](ignored/path.md)` is [adjacent](adjacent/path.md).\n")
+	src := []byte("# Docs\n\nWrite `[label](fake/path.md)` and `[[Fake Page]]`.\n\nReal [path](real/path.md) and [[Real Page]] stay.\n\nA link next to `[ignored](ignored/path.md)` is [adjacent](adjacent/path.md).\n\n| Syntax | Page |\n| ------ | ---- |\n| `[x](table/fake.md)` | [cell](table/real.md) |\n")
 	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
 	require.NoError(t, err)
 
@@ -271,5 +271,6 @@ func TestMarkdownExtractor_CodeSpansDoNotEmitLinks(t *testing.T) {
 		"unresolved::import::real/path.md",
 		"unresolved::import::Real Page",
 		"unresolved::import::adjacent/path.md",
+		"unresolved::import::table/real.md",
 	}, targets)
 }
