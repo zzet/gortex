@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -759,40 +758,42 @@ func TestReviewDiff_Tier2aStaleGroundingSymbolOnlyGraphAndStandalone(t *testing.
 	})
 }
 
-// gitCaptured runs git and returns stdout, for building exact paste fixtures.
-func gitCaptured(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	require.NoError(t, err, "git %v", args)
-	return string(out)
-}
+// TestReviewDiff_PastedAppendOnCommittedFileReadsThePostImage pins the tier
+// choice for a pasted end-of-file append. With the default three lines of
+// context, the hunk's old side is only the lines before the append, and those
+// lines sit at the same place in the post-image. With the post-image on disk,
+// the review must read the file as the post-image (Tier 2b). Applying the
+// patch again (Tier 2a) reads the edit through old-side spans, and an append
+// has none, so the appended method was missing from the changed symbols.
+func TestReviewDiff_PastedAppendOnCommittedFileReadsThePostImage(t *testing.T) {
+	const rel = "pkg/w.go"
+	base := "package pkg\n\ntype Store struct{}\n\nfunc Existing(v any) string {\n\treturn \"\"\n}\n"
+	post := base + "\n// Validate checks the store.\nfunc (s Store) Validate(v any) string {\n\tx := v.(string)\n\treturn x\n}\n"
+	patch := gitDiffOf(t, rel, base, post)
 
-func TestReviewDiff_PastedU3AppendOnCommittedDiskPrefersTier2b(t *testing.T) {
-	t.Run("-U3 append already on disk must not double-insert", func(t *testing.T) {
-		base := "package pkg\n\ntype Store struct{}\n\nfunc Existing(v any) string {\n\treturn \"\"\n}\n"
-		post := base + "\n// Validate runs validation matching the appended source path.\nfunc (s Store) Validate() error {\n\treturn nil\n}\n"
-		dir := initReviewDiffGitRepo(t, map[string]string{"pkg/w.go": base})
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "pkg/w.go"), []byte(post), 0o644))
-		// Real default-context append diff, exactly as a user would paste.
-		diff := gitCaptured(t, dir, "diff", "-U3", "HEAD", "--", "pkg/w.go")
-		srv := indexedSiblingServer(t, dir)
-		out := decodeReviewDiff(t, callReview(t, srv, map[string]any{"repo": dir, "diff": diff}))
-		// The committed file already contains the change. Gortex must treat it
-		// as the post-image (Tier 2b). Re-applying the insertion onto the same
-		// file with Tier 2a duplicates the method, fails Go parsing, and hides
-		// the changed symbol (0 symbols / false approve).
+	t.Run("post_image_on_disk", func(t *testing.T) {
+		dir := initReviewDiffGitRepo(t, map[string]string{rel: post})
+		out := decodeReviewPackDiff(t, callReviewPack(t, indexedSiblingServer(t, dir), map[string]any{"diff": patch}))
+		require.NotNil(t, out.Checks)
+		require.Equal(t, review.CheckRan, out.Checks.Impact.Status)
+		ids := make([]string, 0, len(out.ChangedSymbols))
+		for _, cs := range out.ChangedSymbols {
+			ids = append(ids, cs.ID)
+		}
+		require.Contains(t, ids, "pkg/w.go::Store.Validate", "the appended method is the change under review")
+	})
+
+	t.Run("pre_image_on_disk", func(t *testing.T) {
+		// The same diff against the real pre-image still applies the patch
+		// (Tier 2a), so the rulepack sees the appended line once, at its
+		// post-image line.
+		dir := initReviewDiffGitRepo(t, map[string]string{rel: base})
+		out := decodeReviewDiff(t, callReview(t, indexedSiblingServer(t, dir), map[string]any{"diff": patch}))
 		require.Equal(t, review.CheckRan, out.Checks.Rulepack.Status)
 		require.Equal(t, review.CheckRan, out.Checks.Impact.Status)
-		var found bool
-		for _, risk := range out.FileRisk {
-			if risk.File == "pkg/w.go" {
-				found = true
-				require.Greater(t, risk.Symbols, 0, "changed symbol must be detected on committed post-image")
-			}
-		}
-		require.True(t, found, "pkg/w.go must appear in file risk")
+		require.Len(t, out.Comments, 1)
+		require.Equal(t, "go-unchecked-type-assertion", out.Comments[0].Rule)
+		require.Equal(t, 11, out.Comments[0].Line)
 	})
 }
 
