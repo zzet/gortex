@@ -460,6 +460,9 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 		idx.reresolveCSharpGlobalUsingDependents(
 			[]string{graphPath}, map[string]struct{}{graphPath: {}}, eviction.batch)
 	}
+	if !resolutionRefused {
+		idx.retireUnreferencedStdlibStubs()
+	}
 	eviction.batch.resolution.alwaysSuppressRefusal = true
 	if err := idx.finishResolutionPass(eviction.batch.resolution); err != nil {
 		return eviction.nodesRemoved, eviction.edgesRemoved, err
@@ -945,6 +948,9 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			}
 		}
 	}
+	if result == nil || result.resolutionErr == nil {
+		idx.retireUnreferencedStdlibStubs()
+	}
 	if mode.forceExplicitFiles || !idx.deferGlobalPasses.Load() {
 		if result == nil || result.resolutionErr == nil {
 			if mode.exactPointSemantic {
@@ -1256,6 +1262,15 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	hadCarriedRetry := false
 	carriedRetryFull := false
 	idx := mi.GetIndexer(repoPrefix)
+	if idx != nil {
+		// After the same-repo and cross-repo passes have bound the edit's
+		// references, whichever way this returns.
+		defer func() {
+			if result == nil || result.resolutionErr == nil {
+				idx.retireUnreferencedStdlibStubs()
+			}
+		}()
+	}
 	if idx != nil {
 		if retryFiles, retryFull, retryDerived := idx.takePendingResolutionRetry(); retryFull || len(retryFiles) > 0 {
 			hadCarriedRetry = true

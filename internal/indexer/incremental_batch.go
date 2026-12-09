@@ -1386,6 +1386,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	} else {
 		keep = keptCarriedEdges(carried, view, nodes)
 	}
+	idx.noteStdlibStubCandidates(&view, append(append([]string(nil), paths...), legacyPaths...)...)
 	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
 		idx.bindingWriteErr = err
 		return
@@ -3433,6 +3434,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		idx.deleteSymbolFTS(ftsNodeIDs)
 		idx.deleteRefFactsForFiles(idx.repoPrefix, graphPaths)
 		idx.clearIncrementalContent(graphPaths)
+		idx.noteStdlibStubCandidates(&view, graphPaths...)
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {

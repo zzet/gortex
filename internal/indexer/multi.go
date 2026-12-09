@@ -880,6 +880,9 @@ func (r *DeferredPassesRun) FinishTailResult() DeferredPassesResult {
 		r.unresolvedCounter.UnresolvedEdgeInsertions() == r.unresolvedBase
 	mode, crossRepoComplete := r.mi.resolveDeferredMutations(mutationReceipt, r.catchupNeeded, scope, noNewUnresolved)
 	crossRepoComplete = crossRepoComplete && !r.attemptAborted
+	if crossRepoComplete {
+		r.mi.retireParkedStdlibStubs(r.lanesHeld)
+	}
 	var mutationRevision uint64
 	var mutationRevisionKnown bool
 	if crossRepoComplete {
