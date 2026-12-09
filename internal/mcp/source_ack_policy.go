@@ -36,11 +36,14 @@ func (p sourceAckPolicy) local() bool {
 // Explicit tier waits reuse the single freshness producer. They never turn a
 // file/relations stamp into whole-patch completion, and own no source locks.
 func (s *Server) awaitSourceAckTier(ctx context.Context, policy sourceAckPolicy, paths []string, published <-chan struct{}) error {
+	return s.awaitSourceAckTierUntil(ctx, policy, paths, published, policy.freshness.effectiveDeadline(time.Now(), ctx))
+}
+
+func (s *Server) awaitSourceAckTierUntil(ctx context.Context, policy sourceAckPolicy, paths []string, published <-chan struct{}, deadline time.Time) error {
 	scope := policy.freshness.scope
 	if scope == "" {
 		scope = "file"
 	}
-	deadline := policy.freshness.effectiveDeadline(time.Now(), ctx)
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	resumeIntent := suspendSourceMutationWriteIntent(ctx)

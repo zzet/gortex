@@ -59,7 +59,7 @@ func testBatchReaderAcrossAdmission(t *testing.T, finishBeforeAdmission bool) {
 	require.NotNil(t, idx)
 	watcher := &canonicalPublicationWatcher{hold: true}
 	s := newAtomicBatchTestServer(t, watcher)
-	s.mutationReindexWait = time.Nanosecond
+	s.editAckMode = config.EditAckLocal
 	type execution struct {
 		observation indexer.ReadRepairObservation
 		err         error

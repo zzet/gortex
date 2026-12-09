@@ -327,7 +327,7 @@ func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo,
 		receipt.completed = true
 		receipt.mu.Unlock()
 		completeCanonicalPublication(publication, result)
-		if result.Err == nil && result.Reindexed && !receipt.checkoutScoped {
+		if result.Err == nil && result.Reindexed && !receipt.checkoutScoped && receipt.generation != 0 {
 			s.resolveSupersededFailedReceipts(receipt.path, receipt.generation, result)
 		}
 		if result.Err == nil && result.Reindexed && result.AppliedGeneration > 0 && receipt.checkoutScoped {
@@ -421,7 +421,7 @@ func (s *Server) resolveSupersededFailedReceipts(succeededPath string, succeeded
 		if !ok || other.checkoutScoped {
 			return true
 		}
-		if other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
+		if other.generation == 0 || other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
 			return true
 		}
 		other.mu.RLock()
@@ -440,7 +440,7 @@ func (s *Server) resolveSupersededFailedReceipts(succeededPath string, succeeded
 			continue
 		}
 		other, ok := value.(*mutationReceipt)
-		if !ok || other.checkoutScoped || other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
+		if !ok || other.checkoutScoped || other.generation == 0 || other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
 			continue
 		}
 		other.mu.Lock()

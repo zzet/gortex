@@ -12,6 +12,7 @@ import (
 	"weak"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 )
 
 func TestBatchFilePublicationBindsOnlyOriginalCommittedObservation(t *testing.T) {
@@ -161,7 +162,7 @@ func TestBatchFileObservationRealReadmissionCannotReplaceOriginalTicket(t *testi
 	done := make(chan indexer.MutationResult)
 	defer close(done)
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{generation: 71, done: done})
-	s.mutationReindexWait = time.Nanosecond
+	s.editAckMode = config.EditAckLocal
 	file := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "before\n")
 	req := editOperationRequest("batch_edit", "")
 	req.Params.Arguments = map[string]any{"transaction_id": "file-observation-readmission", "edits": []any{
@@ -198,7 +199,7 @@ func TestBatchFileObservationActualAdmissionRefusesEarlyPublisher(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			watcher := &canonicalPublicationWatcher{hold: !immediate}
 			s := newAtomicBatchTestServer(t, watcher)
-			s.mutationReindexWait = time.Nanosecond
+			s.editAckMode = config.EditAckLocal
 			defer func() {
 				if !immediate {
 					for _, done := range watcher.results {
