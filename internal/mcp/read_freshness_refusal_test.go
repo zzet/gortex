@@ -330,9 +330,8 @@ func TestMetadataTransientContractLeavesTerminalErrorsUnmarked(t *testing.T) {
 		{"genuine_notfound", "get_editing_context", errors.New("no symbols found for file: main.go"), nil, false},
 		{"scope_denial", "get_editing_context", errors.New("scope denied"), nil, false},
 		{"write", "edit_file", projectionSuperseded, nil, false},
-		{"unaudited_callers", "get_callers", projectionSuperseded, nil, false},
-		{"compressed", "get_editing_context", projectionSuperseded, map[string]any{"compress_bodies": true}, false},
 		{"caller_cancelled", "get_file_summary", projectionSuperseded, nil, true},
+		{"caller_cancelled_callers", "get_callers", projectionSuperseded, nil, true},
 		{"file_cap", "get_file_summary", projectionOverFiles, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -350,6 +349,27 @@ func TestMetadataTransientContractLeavesTerminalErrorsUnmarked(t *testing.T) {
 			_ = json.Unmarshal([]byte(resultText(result)), &body)
 			require.NotEqual(t, "projection_superseded", body.Code)
 			require.NotEqual(t, "file_view_pending", body.Code)
+		})
+	}
+	// Every read-only tool types a superseded selection the same way, whether
+	// or not it holds a projection allowance or an audited response shape.
+	for _, tc := range []struct {
+		name, tool string
+		args       map[string]any
+	}{
+		{"callers", "get_callers", nil},
+		{"callers_with_deadline", "get_callers", map[string]any{waitDeadlineArgName: time.Now().Add(time.Minute).Format(time.RFC3339Nano)}},
+		{"facade_callers", "relations", map[string]any{"operation": "callers"}},
+		{"call_chain", "get_call_chain", nil},
+		{"usages", "find_usages", nil},
+		{"symbol", "get_symbol", nil},
+		{"symbol_source", "get_symbol_source", nil},
+		{"search", "search_symbols", nil},
+		{"compressed", "get_editing_context", map[string]any{"compress_bodies": true}},
+	} {
+		t.Run("typed/"+tc.name, func(t *testing.T) {
+			err := annotateProjectionReadRefusal(projectionReadValidation, projectionOwnerLive, projectionSuperseded)
+			requireReadFreshnessContract(t, s.metadataReadError(t.Context(), makeReq(tc.tool, tc.args), err), string(ErrCodeProjectionSuperseded))
 		})
 	}
 	ctx := withRequestProjectionFacts(t.Context())

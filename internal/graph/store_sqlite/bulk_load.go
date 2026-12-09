@@ -312,8 +312,9 @@ func (s *Store) beginWriteOnWithLifetimeContext(ctx, lifetime context.Context, b
 	err := s.withSQLiteBusyRetry(ctx, "begin_write", func(context.Context) error {
 		var beginErr error
 		tx, beginErr = beginner.BeginTx(lifetime, nil)
-		// The driver interrupts a BEGIN when lifetime ends but, unlike a
-		// statement, returns the bare SQLITE_INTERRUPT.
+		// The driver reports a BEGIN that lifetime ended with lifetime's
+		// error; contextInterrupt keeps a bare SQLITE_INTERRUPT from reading
+		// as a storage failure if one ever gets through.
 		return contextInterrupt(lifetime, beginErr)
 	})
 	if err != nil {
