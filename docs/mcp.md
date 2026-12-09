@@ -494,8 +494,8 @@ all* is a third question — see the next section.
 
 A tool call is bounded (`GORTEX_MCP_TOOL_TIMEOUT`, default 60s). When a handler
 outruns that budget the transport is released and the handler keeps running, so
-a write can land *after* the client was answered. The mutating tools make that
-observable instead of leaving it unknown:
+a write can land *after* the client was answered. The single-file edit tools
+make that observable instead of leaving it unknown:
 
 - **Before the disk commit**, a cancelled request is refused and nothing is
   written. The response says `disk_status=not_applied` and retrying is safe.
@@ -508,10 +508,24 @@ observable instead of leaving it unknown:
 - `edit_file` / `write_file` / `edit_symbol` accept an optional `mutation_id`
   idempotency key. Retrying with the same key and the identical edit replays
   the original result without writing again; reusing it for a different edit is
-  refused. `batch_edit` has the equivalent `transaction_id`.
+  refused.
 
-Successful edit responses carry `disk_status`, `graph_status`, and
+Successful single-file edit responses carry `disk_status`, `graph_status`, and
 `mutation_receipt` alongside the existing `new_sha` / `reindexed` fields.
+
+For `edit.batch` (legacy `batch_edit`), the optional `transaction_id` identifies
+the durable transaction. The server allocates one if omitted and includes it in
+the success or `batch_transaction={...}` deadline response. Supply the ID
+before sending the edit if you need to recover from losing the entire reply.
+
+Query the original checkout with `change` operation `receipt` and
+`options.transaction_id`, or ask for batch status without edits. Neither lookup
+writes files or admits publication. If the journal was interrupted or
+`graph_status=untracked`, replay the identical edits under the same ID to
+resume recovery or publication without repeating the source writes. Pending
+publication is still tracked and can finish on its own. A `failed` publication
+is terminal for that transaction; repair it separately with
+`workspace_admin` operation `reindex`.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write

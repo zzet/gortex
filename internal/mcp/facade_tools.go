@@ -1844,9 +1844,6 @@ func missingFacadeEditField(operation string, args map[string]any, required []st
 		if args["edits"] == nil {
 			return "changes"
 		}
-		if dryRun, _ := args["dry_run"].(bool); !dryRun {
-			return "options.transaction_id"
-		}
 	}
 	return ""
 }

@@ -60,6 +60,16 @@ func batchRequestID(args map[string]any) string {
 	return strings.TrimSpace(id)
 }
 
+type generatedBatchIDKey struct{}
+
+func batchExecutionID(ctx context.Context, args map[string]any) string {
+	if id := batchRequestID(args); id != "" {
+		return id
+	}
+	id, _ := ctx.Value(generatedBatchIDKey{}).(string)
+	return id
+}
+
 func (s *Server) validateBatchCheckout(ctx context.Context, receipt batchTransactionReceipt) error {
 	mutation := checkoutMutationFromContext(ctx)
 	control := checkoutControlFromContext(ctx)
@@ -213,7 +223,6 @@ func (s *Server) refreshCheckoutBatchGraph(ctx context.Context, state *batchTran
 	}
 	applyBatchPublicationResult(&receipt, "", outcome)
 	s.finishBatchPublication(state, receipt)
-	s.settleBatchPublication(state, receipt)
 }
 
 type checkoutBatchAuthority interface {

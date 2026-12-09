@@ -217,6 +217,30 @@ func TestAtomicBatchTerminalManifestFailureRetainsRecoveryBackups(t *testing.T) 
 	}
 }
 
+func TestAtomicBatchCommitJournalWarningSurvivesPublication(t *testing.T) {
+	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	path := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "old\n")
+	const id = "first-commit-manifest-fails"
+	s.batchDurabilityOverride = &batchDurabilityOps{writeFile: func(path string, data []byte, mode os.FileMode) error {
+		if path == batchManifestPath(id) && strings.Contains(string(data), `"graph_status": "pending"`) {
+			return errors.New("injected post-commit journal failure")
+		}
+		return durableAtomicWriteFile(path, data, mode)
+	}}
+	receipt, err := s.runBatchTransaction(t.Context(), []batchEditItem{atomicFileEdit(path, "old", "new")}, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const warning = "disk committed; terminal journal update failed: injected post-commit journal failure"
+	if receipt.DiskStatus != "committed" || receipt.GraphStatus != "fresh" || receipt.Error != warning {
+		t.Fatalf("reply lost the post-commit warning: %+v", receipt)
+	}
+	stored, found, err := readBatchManifest(id)
+	if err != nil || !found || stored.Error != warning || stored.GraphStatus != "fresh" {
+		t.Fatalf("final journal lost the warning: %+v, found=%v, err=%v", stored, found, err)
+	}
+}
+
 func TestAtomicBatchRecoveryConflictRetainsBackup(t *testing.T) {
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
 	path := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "old\n")

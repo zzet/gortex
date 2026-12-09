@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -119,19 +120,18 @@ func TestAtomicBatchEditFileThroughSymlinkPreservesTargetPermissions(t *testing.
 }
 
 func TestBatchTransactionDefaultIDsAreUnique(t *testing.T) {
-	fingerprint := strings.Repeat("a", 64)
-	first, err := normalizeBatchTransactionID("", fingerprint)
+	first, err := normalizeBatchTransactionID("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := normalizeBatchTransactionID("", fingerprint)
+	second, err := normalizeBatchTransactionID("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first == second {
 		t.Fatalf("default transaction IDs collided: %q", first)
 	}
-	explicit, err := normalizeBatchTransactionID("caller-key", fingerprint)
+	explicit, err := normalizeBatchTransactionID("caller-key")
 	if err != nil || explicit != "caller-key" {
 		t.Fatalf("explicit id = %q, err=%v", explicit, err)
 	}
@@ -620,6 +620,73 @@ func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	require.Equal(t, "after\n", readAtomicBatchFixture(t, path))
 }
 
+func TestBatchGeneratedIDSurvivesDeadline(t *testing.T) {
+	for _, toolName := range []string{"edit", "batch_edit"} {
+		t.Run(toolName, func(t *testing.T) {
+			s, root := setupTestServer(t)
+			t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+			s.ToolCallTimeout = 250 * time.Millisecond
+			s.watcher = mutationTestWatcher{}
+			path := writeAtomicBatchFixture(t, root, "optional-id.txt", "before\n")
+			edits := []any{map[string]any{"op": "edit_file", "path": path, "old_string": "before", "new_string": "after"}}
+			req := mcpgo.CallToolRequest{}
+			req.Params.Name = toolName
+			args := map[string]any{"edits": edits}
+			apply := s.handleAtomicBatchEdit
+			if toolName == "edit" {
+				args = map[string]any{"operation": "batch", "changes": edits, "options": map[string]any{"transaction_id": " "}}
+				apply = func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+					return s.handleFacade(ctx, "edit", req)
+				}
+			}
+			req.Params.Arguments = args
+			type outcome struct {
+				result *mcpgo.CallToolResult
+				err    error
+			}
+			completed := make(chan outcome, 1)
+			release, exited := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			deadline, err := s.runBoundToolHandler(t.Context(), req, func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				defer close(exited)
+				result, err := apply(ctx, req)
+				completed <- outcome{result, err}
+				<-release
+				return result, err
+			})
+			require.NoError(t, err)
+			require.True(t, deadline.IsError, toolResultText(deadline))
+			var applied outcome
+			select {
+			case applied = <-completed:
+			default:
+				t.Fatal("batch did not complete before the response barrier")
+			}
+			unblock()
+			select {
+			case <-exited:
+			case <-time.After(time.Second):
+				t.Fatal("abandoned reply did not drain")
+			}
+			require.NoError(t, applied.err)
+			require.False(t, applied.result.IsError, toolResultText(applied.result))
+			payload := unmarshalResult(t, applied.result)
+			id, _ := payload["transaction_id"].(string)
+			require.NotEmpty(t, id)
+			_, tail, ok := strings.Cut(toolResultText(deadline), "batch_transaction=")
+			require.True(t, ok)
+			var ref map[string]string
+			require.NoError(t, json.Unmarshal([]byte(tail), &ref))
+			require.Equal(t, id, ref["transaction_id"])
+			call := facadeFrameCaller(t, s, t.Context())
+			status := unmarshalResult(t, call(1, "change", map[string]any{"operation": "receipt", "options": map[string]any{"transaction_id": id}}))
+			require.Equal(t, "committed", status["disk_status"])
+			require.Equal(t, "after\n", readAtomicBatchFixture(t, path))
+		})
+	}
+}
+
 func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *testing.T) {
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
@@ -635,6 +702,12 @@ func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *tes
 		t.Fatalf("pending receipt = %+v", receipt)
 	}
 
+	// The batch still owns the live ticket independently of the bounded lookup
+	// registry. Expiry alone cannot make tracked work need replay.
+	s.mutationReceipts.Delete(receipt.Files[0].ReindexReceipt)
+	stillOwned, err := s.batchTransactionStatus(t.Context(), "pending-graph")
+	require.NoError(t, err)
+	require.Equal(t, "pending", stillOwned.GraphStatus)
 	done <- indexer.MutationResult{RequestedGeneration: 7, AppliedGeneration: 8, Reindexed: true}
 	close(done)
 	// A later daemon must see the final graph outcome without a live ticket or
