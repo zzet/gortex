@@ -16,19 +16,19 @@ func TestParseCxxSymbol(t *testing.T) {
 		want   cxxSymbol
 		ok     bool
 	}{
-		{"cxx . . $ ABH1CharacterBase#", cxxSymbol{name: "ABH1CharacterBase", suffix: '#'}, true},
-		{"cxx . . $ ABH1CharacterBase#OnDeathStarted(a0d34a269893e286).",
-			cxxSymbol{owner: "ABH1CharacterBase", name: "OnDeathStarted", suffix: '('}, true},
+		{"cxx . . $ AMyCharacterBase#", cxxSymbol{name: "AMyCharacterBase", suffix: '#'}, true},
+		{"cxx . . $ AMyCharacterBase#OnDeathStarted(a0d34a269893e286).",
+			cxxSymbol{owner: "AMyCharacterBase", name: "OnDeathStarted", suffix: '('}, true},
 		{"cxx . . $ UE/Math/TVector#Size(49f6e7a06ebc5aa8).",
 			cxxSymbol{namespace: "UE::Math", owner: "TVector", name: "Size", suffix: '('}, true},
-		{"cxx . . $ ABH1CharacterBase#`operator new`(d3ae1967ce9cc5c7).",
-			cxxSymbol{owner: "ABH1CharacterBase", name: "operator new", suffix: '('}, true},
-		{"cxx . . $ ABH1CharacterBase#HealthComponent.", cxxSymbol{owner: "ABH1CharacterBase", name: "HealthComponent", suffix: '.'}, true},
-		{"cxx . . $ LogBH1Character.", cxxSymbol{name: "LogBH1Character", suffix: '.'}, true},
+		{"cxx . . $ AMyCharacterBase#`operator new`(d3ae1967ce9cc5c7).",
+			cxxSymbol{owner: "AMyCharacterBase", name: "operator new", suffix: '('}, true},
+		{"cxx . . $ AMyCharacterBase#HealthComponent.", cxxSymbol{owner: "AMyCharacterBase", name: "HealthComponent", suffix: '.'}, true},
+		{"cxx . . $ LogMyCharacter.", cxxSymbol{name: "LogMyCharacter", suffix: '.'}, true},
 		{"cxx . . $ `unrealengine/Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h:779:9`!",
 			cxxSymbol{name: "unrealengine/Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h:779:9", suffix: '!'}, true},
 		// A file, a local, a member of a function: nothing the graph names.
-		{"cxx . . $ `<file>/bh1/Source/BountyHunter/Character/BH1CharacterBase.h`/", cxxSymbol{}, false},
+		{"cxx . . $ `<file>/MyGame/Source/MyGame/Character/MyCharacterBase.h`/", cxxSymbol{}, false},
 		{"local 17", cxxSymbol{}, false},
 		{"cxx . . $ F#run(1a).Local#", cxxSymbol{}, false},
 		{"cxx . . $ F#run(1a).(x)", cxxSymbol{}, false},
