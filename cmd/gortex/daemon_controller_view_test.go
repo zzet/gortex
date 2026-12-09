@@ -474,7 +474,7 @@ func TestProbeOfTrackedPathClampsSymbolEvidenceToItsRepo(t *testing.T) {
 	// The same query without a path stays unscoped, which is what proves the
 	// clamp comes from the probed path's repo rather than a missing sibling.
 	// Asserted on file paths: ElementsMatch over identical names is a
-	// len()==2 in disguise and checks names only, not provenance (issue #18).
+	// len()==2 in disguise and checks names only, not provenance.
 	unscoped, err := f.controller.SearchSymbols(ctx, daemon.SearchSymbolsParams{
 		Query: "BaseOnly",
 	})
@@ -514,12 +514,11 @@ func TestProbeOfDedicatedCheckoutInRemovalGraceIsLabeledFallback(t *testing.T) {
 	assert.Equal(t, string(store_sqlite.CheckoutStateRemovalGrace), result.View.FallbackReason)
 }
 
-// TestProbeOfUntrackedPathAnswersNoEvidence re-pins the untracked contract
-// (issue #18): a path no corpus claims is answered with NO evidence.
-// Union-graph symbols would hand the hook deny evidence from repos the
-// deny's own redirect targets cannot answer about — the untracked variant
-// of the false-deny shape #15 clamped for tracked paths. The base view
-// still names what answered; the empty hit list is the point.
+// TestProbeOfUntrackedPathAnswersNoEvidence pins that a path no tracked repo
+// claims gets no symbol evidence. Union-graph symbols come from repos the path
+// does not belong to, and a hook would deny on them. The answer is still an
+// exact base view: nothing else is the path's own, and its empty RepoPrefix
+// says no corpus claims it.
 func TestProbeOfUntrackedPathAnswersNoEvidence(t *testing.T) {
 	f := newProbeFixture(t)
 	ctx := context.Background()
@@ -532,6 +531,8 @@ func TestProbeOfUntrackedPathAnswersNoEvidence(t *testing.T) {
 		"the path is outside every tracked corpus, so no symbol is evidence for it")
 	require.NotNil(t, found.View)
 	assert.Equal(t, daemon.ProbeViewBase, found.View.Kind)
+	assert.True(t, found.View.Exact)
+	assert.Empty(t, found.View.RepoPrefix)
 }
 
 // TestSearchSymbolsWithoutAPathKeepsTheLegacyWireShape is the compatibility

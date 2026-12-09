@@ -1128,6 +1128,12 @@ const (
 // For a dedicated checkout that is the checkout's own corpus, which holds
 // its uncommitted edits once its watcher has indexed them. Exact does not
 // promise freshness: edits that are not indexed yet are not in the answer.
+//
+// An exact base answer with an empty RepoPrefix names no corpus. It is the
+// answer for a path no tracked repo claims, and for a ready dedicated
+// checkout whose graph has no row yet. No other view is more the path's own,
+// so the answer is exact, but there is no repo to clamp a search to, and a
+// path-scoped symbol probe returns no hits for it.
 type ProbeView struct {
 	Kind       string `json:"kind"`
 	CheckoutID string `json:"checkout_id,omitempty"`
