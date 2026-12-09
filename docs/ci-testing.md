@@ -153,6 +153,14 @@ produces an explicit full plan; an unexpected planner failure blocks CI. A
 legitimate zero-package plan is explicit and still gets builds, lint and runtime
 smoke checks. It cannot substitute for a failed plan.
 
+## Test build cache
+
+Test jobs restore one Go build and module cache per OS. Only `main` saves it:
+the `mcp` job, which compiles the most test code on every OS, saves a new entry
+on the first push or nightly run of each day (key: OS, architecture, `go.sum`
+hash and UTC date). Pull requests restore it and never save their own, so PR
+entries cannot evict `main`'s cache.
+
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.

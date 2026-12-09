@@ -182,6 +182,9 @@ func assertCIWorkflowWiring(t *testing.T, input string) {
 		"go test -count=1 ./internal/citest", "go run ./scripts/ci-select --output test-selection.json",
 		"go run ./scripts/ci-test --selection test-selection.json",
 		"deep: ${{ steps.select.outputs.deep }}",
+		// The test build cache: restored everywhere, saved only from main.
+		"uses: actions/cache/restore@", "uses: actions/cache/save@",
+		"github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("workflow is missing required wiring %q", required)

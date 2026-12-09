@@ -99,9 +99,28 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            go.mod
+          # The test build cache is restored and saved below instead: one entry
+          # per OS, refreshed daily from main by the largest test build, never
+          # saved by a pull request.
+          cache: false
+      - name: Locate the Go build and module caches
+        id: gocache
+        shell: bash
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - name: Restore the test build cache
+        id: restore-test-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
+          restore-keys: |
+            go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-
+            go-test-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-selection
@@ -125,6 +144,20 @@ jobs:
         with:
           name: affected-coverage-${{ strategy.job-index }}
           path: coverage.out
+      # Only main saves, once a day per OS, from the mcp job: it compiles the
+      # most test code on every OS. Pull requests restore and never save, so
+      # their entries cannot evict main's.
+      - name: Save the test build cache
+        if: >-
+          always() && steps.restore-test-cache.outputs.cache-hit != 'true' &&
+          github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') &&
+          matrix.partition == 'mcp'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
       - name: Upload test logs
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
