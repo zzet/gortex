@@ -27,15 +27,6 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 		}
 	}
 	imports := rustStdModule{src: src, imports: map[string]string{}, decls: map[string]string{}}
-	walkRustNodes(root, func(n *sitter.Node) bool {
-		switch n.Type() {
-		case "use_declaration":
-			imports.addUse(n.ChildByFieldName("argument"), "")
-		case "macro_definition", "mod_item":
-			imports.decls[imports.text(n.ChildByFieldName("name"))] = n.Type()
-		}
-		return n.Type() != "macro_invocation" && n.Type() != "macro_definition"
-	})
 	emit := func(path, field string, n *sitter.Node) {
 		path = strings.Join(strings.Fields(path), "")
 		typePath, variant, ok := splitRustLastPath(path)
@@ -63,8 +54,18 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			result.Edges = append(result.Edges, &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
 		}
 	}
+	// One walk: imports and declarations apply to the whole file, so macro
+	// paths are canonicalised after it has seen every use.
+	var macros []*sitter.Node
 	walkRustNodes(root, func(n *sitter.Node) bool {
 		switch n.Type() {
+		case "use_declaration":
+			imports.addUse(n.ChildByFieldName("argument"), "")
+		case "macro_definition":
+			imports.decls[imports.text(n.ChildByFieldName("name"))] = n.Type()
+			return false
+		case "mod_item":
+			imports.decls[imports.text(n.ChildByFieldName("name"))] = n.Type()
 		case "struct_expression":
 			name, body := n.ChildByFieldName("name"), n.ChildByFieldName("body")
 			if name != nil && body != nil && name.Type() == "scoped_type_identifier" {
@@ -96,23 +97,26 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 				}
 			}
 		case "macro_invocation":
-			name := n.ChildByFieldName("macro")
-			if name == nil {
-				break
-			}
-			path := imports.canonical(name.Content(src))
-			switch strings.TrimPrefix(strings.TrimPrefix(path, "std::"), "core::") {
-			case "assert", "assert_eq", "assert_ne", "matches", "debug_assert", "debug_assert_eq", "debug_assert_ne":
-				for child := range n.NamedChildren() {
-					if child.Type() == "token_tree" {
-						scanRustVariantTokens(child, src, emit)
-					}
-				}
-			}
+			macros = append(macros, n)
 			return false
 		}
 		return true
 	})
+	for _, n := range macros {
+		name := n.ChildByFieldName("macro")
+		if name == nil {
+			continue
+		}
+		path := imports.canonical(name.Content(src))
+		switch strings.TrimPrefix(strings.TrimPrefix(path, "std::"), "core::") {
+		case "assert", "assert_eq", "assert_ne", "matches", "debug_assert", "debug_assert_eq", "debug_assert_ne":
+			for child := range n.NamedChildren() {
+				if child.Type() == "token_tree" {
+					scanRustVariantTokens(child, src, emit)
+				}
+			}
+		}
+	}
 }
 
 type rustVariantFunction struct {
