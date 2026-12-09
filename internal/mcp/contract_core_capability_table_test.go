@@ -178,6 +178,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"BlameEnrichmentReader", capOf[graph.BlameEnrichmentReader], capSelected, ""},
 		{"FileIndexFailureReader", capOf[graph.FileIndexFailureReader], capSelected, "generation-scoped failure ledger independent of adjacency"},
 		{"BoundedExactNameReader", capOf[graph.BoundedExactNameReader], capSelected, ""},
+		{"BindingCappedNameReader", capOf[graph.BindingCappedNameReader], capSelected, "exact-name splice with bindings capped; node-only"},
 		{"RepoNamesNodeFinder", capOf[graph.RepoNamesNodeFinder], capSelected, "bound-session symbol shorthand"},
 		{"local:FindNodesByNames", capOf[namesReader], capSelected, "search assist's exact-name rescue"},
 		{"local:FindNodesByNamesContext", capOf[capNamesContext], capSelected, "checked exact-name rescue on the selected reader, with its batched FindNodesByNames fallback"},

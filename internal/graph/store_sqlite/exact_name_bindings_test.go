@@ -11,8 +11,9 @@ import (
 
 // TestFindNodesByNameBindingCapped pins the capped exact-name lookup on the
 // SQLite store and the in-memory graph: every declaration, the lowest-ID
-// bindings up to the limit, truncation reported, and scope applied before
-// the cap. A reader without the capability gets the same answer.
+// bindings up to the limit, truncation reported, and scope, path prefixes
+// and the accept predicate applied before the cap. A reader without any
+// optional capability gets the same answer.
 func TestFindNodesByNameBindingCapped(t *testing.T) {
 	var nodes []*graph.Node
 	for i := range 6 {
@@ -38,24 +39,35 @@ func TestFindNodesByNameBindingCapped(t *testing.T) {
 		mem.AddNode(n)
 	}
 	repoA := graph.NodeScope{RepoAllow: map[string]bool{"a": true}}
+	// Paths are repo-relative: f3.go and f4.go exist in both repositories.
+	underF34 := graph.NameBindingFilter{PathPrefixes: []string{"f3.go", "f4.go"}}
+	notParam := graph.NameBindingFilter{Accept: func(n *graph.Node) bool { return n.Kind != graph.KindParam }}
 	cases := []struct {
 		name      string
 		scope     graph.NodeScope
+		filter    graph.NameBindingFilter
 		limit     int
 		decls     []string
 		bindings  []string
 		truncated bool
 	}{
-		{"capped", graph.NodeScope{}, 3, []string{"a/z.go::T.cfg", "b/z.go::cfg"},
+		{"capped", graph.NodeScope{}, graph.NameBindingFilter{}, 3, []string{"a/z.go::T.cfg", "b/z.go::cfg"},
 			[]string{"a/f0.go::F#local:cfg@+1", "a/f0.go::F#param:cfg", "a/f1.go::F#local:cfg@+1"}, true},
-		{"zero limit", graph.NodeScope{}, 0, []string{"a/z.go::T.cfg", "b/z.go::cfg"}, nil, true},
-		{"scoped before cap", repoA, 2, []string{"a/z.go::T.cfg"},
+		{"zero limit", graph.NodeScope{}, graph.NameBindingFilter{}, 0, []string{"a/z.go::T.cfg", "b/z.go::cfg"}, nil, true},
+		{"scoped before cap", repoA, graph.NameBindingFilter{}, 2, []string{"a/z.go::T.cfg"},
 			[]string{"a/f0.go::F#local:cfg@+1", "a/f0.go::F#param:cfg"}, true},
-		{"fits", repoA, 12, []string{"a/z.go::T.cfg"}, nil, false},
+		{"fits", repoA, graph.NameBindingFilter{}, 12, []string{"a/z.go::T.cfg"}, nil, false},
+		{"paths before cap", graph.NodeScope{}, underF34, 3, nil,
+			[]string{"a/f3.go::F#local:cfg@+1", "a/f3.go::F#param:cfg", "a/f4.go::F#local:cfg@+1"}, true},
+		{"paths fit", repoA, underF34, 4, nil,
+			[]string{"a/f3.go::F#local:cfg@+1", "a/f3.go::F#param:cfg", "a/f4.go::F#local:cfg@+1", "a/f4.go::F#param:cfg"}, false},
+		// Accept rejects every other binding, so SQLite pages past its first read.
+		{"accept before cap", graph.NodeScope{}, notParam, 3, []string{"a/z.go::T.cfg", "b/z.go::cfg"},
+			[]string{"a/f0.go::F#local:cfg@+1", "a/f1.go::F#local:cfg@+1", "a/f2.go::F#local:cfg@+1"}, true},
 	}
 	for _, tc := range cases {
 		for readerName, reader := range map[string]graph.Reader{"sqlite": store, "memory": mem, "fallback": plainReader{mem}} {
-			got, truncated, err := graph.FindNodesByNameBindingCappedContext(context.Background(), reader, "cfg", tc.scope, tc.limit)
+			got, truncated, err := graph.FindNodesByNameBindingCappedContext(context.Background(), reader, "cfg", tc.scope, tc.filter, tc.limit)
 			if err != nil {
 				t.Fatalf("%s/%s: %v", tc.name, readerName, err)
 			}

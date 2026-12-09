@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -149,5 +150,66 @@ func TestSearchSymbolsRankedCappedBindingSplice(t *testing.T) {
 	}
 	if locals == 0 {
 		t.Errorf("no local of cfg was spliced in")
+	}
+}
+
+// TestSearchSymbolsRankedPathScopedBindingSplice pins that a path-scoped
+// search caps only the bindings under its path. 200 helpers outside the path
+// sort before the 3 inside it; were they counted, they would fill the cap,
+// the in-path bindings would be dropped, and the capped splice would also
+// suppress the fallback that finds cfgLoader.
+func TestSearchSymbolsRankedPathScopedBindingSplice(t *testing.T) {
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "scoped.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var nodes []*graph.Node
+	var items []graph.SymbolFTSItem
+	for _, set := range []struct {
+		dir string
+		n   int
+	}{{"aaa", 200}, {"zzz", 3}} {
+		for i := range set.n {
+			file := fmt.Sprintf("repo/%s/f%03d.go", set.dir, i)
+			param := file + "::F#param:cfg"
+			nodes = append(nodes,
+				&graph.Node{ID: param, Kind: graph.KindParam, Name: "cfg", FilePath: file, RepoPrefix: "repo", Language: "go", StartLine: 3, EndLine: 3},
+				&graph.Node{ID: file + "::F#local:cfg@+1", Kind: graph.KindLocal, Name: "cfg", FilePath: file, RepoPrefix: "repo", Language: "go", StartLine: 4, EndLine: 4},
+			)
+			items = append(items, graph.SymbolFTSItem{NodeID: param, Tokens: "cfg"})
+		}
+	}
+	nodes = append(nodes, &graph.Node{
+		ID: "repo/zzz/load.go::cfgLoader", Kind: graph.KindFunction, Name: "cfgLoader",
+		FilePath: "repo/zzz/load.go", RepoPrefix: "repo", Language: "go", StartLine: 1, EndLine: 2,
+	})
+	if err := store.AddBatchChecked(nodes, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BatchUpsertSymbolFTS(items); err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(store)
+	e.SetSearch(search.NewSymbolSearcherBackend(store))
+
+	prefixes := []string{"zzz"}
+	opts := QueryOptions{
+		SearchPathPrefixes: prefixes,
+		SearchNodeFilter: func(n *graph.Node) bool {
+			return graph.RepoRelativePathUnder(n.FilePath, n.RepoPrefix, prefixes)
+		},
+	}
+	var got []string
+	for _, c := range e.SearchSymbolsRanked("cfg", 30, opts, nil) {
+		got = append(got, c.Node.ID)
+	}
+	if len(got) != 7 {
+		t.Fatalf("got %d results, want the 6 in-path bindings and cfgLoader: %v", len(got), got)
+	}
+	for _, want := range []string{"repo/zzz/f002.go::F#local:cfg@+1", "repo/zzz/load.go::cfgLoader"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("missing %s: %v", want, got)
+		}
 	}
 }

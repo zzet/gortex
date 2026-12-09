@@ -1247,7 +1247,11 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 		}
 		findNameStart := time.Now()
 		bindingLimit := max(minSplicedBindings, laneLimit-len(cands))
-		nameMatches, capped, err := graph.FindNodesByNameBindingCappedContext(readCtx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow}, bindingLimit)
+		// The cap counts only bindings the lane can show: path and node
+		// filters run before it, or out-of-scope bindings fill the cap and
+		// suppress the fallback while the scoped list stays short.
+		filter := graph.NameBindingFilter{PathPrefixes: opts.SearchPathPrefixes, Accept: opts.SearchNodeFilter}
+		nameMatches, capped, err := graph.FindNodesByNameBindingCappedContext(readCtx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow}, filter, bindingLimit)
 		bindingsCapped = capped
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
