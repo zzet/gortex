@@ -21,7 +21,9 @@ import (
 // global_resolve → end_batch → watcher_started → enrichment_complete,
 // plus steady-state ticks when re-indexing finishes. `ready` flips true
 // at the `ready` phase — ahead of enrichment — and stays true; the later
-// phases carry ready:true and report enrichment progress.
+// phases carry ready:true and report enrichment progress. A watcher
+// degradation publishes `degraded` over whatever warmup state was reached
+// (see watchDegradedOverWarmup).
 //
 // Sessions opt in via `subscribe_workspace_readiness`. The current
 // state is replayed immediately as `initial_replay: true` so a freshly
@@ -57,15 +59,21 @@ func newReadinessBroadcaster(srv specificNotificationSender, logger *zap.Logger)
 // The caller-supplied payload map is copied before storage so a
 // subsequent caller-side mutation can't race the next subscribe replay.
 func (b *readinessBroadcaster) publish(payload map[string]any) {
+	b.publishOver(func(map[string]any) map[string]any { return copyPayload(payload) })
+}
+
+// publishOver is publish with a payload derived from the last-known state.
+// build runs under the broadcaster lock, so a concurrent publish cannot land
+// between reading the prior state and replacing it. build must return a map
+// it owns and must not retain prior.
+func (b *readinessBroadcaster) publishOver(build func(prior map[string]any) map[string]any) {
 	if b == nil || b.server == nil {
 		return
 	}
-	out := copyPayload(payload)
-	out["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
-
-	hash := hashPayload(out)
-
 	b.mu.Lock()
+	out := build(b.state)
+	out["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
+	hash := hashPayload(out)
 	if b.lastHash == hash {
 		b.mu.Unlock()
 		return
@@ -234,7 +242,41 @@ func (s *Server) PublishReadiness(phase string, ready bool, extra map[string]any
 	}
 	payload["phase"] = phase
 	payload["ready"] = ready
+	if phase == readinessPhaseWatchDegraded {
+		s.readinessBroadcaster.publishOver(func(prior map[string]any) map[string]any {
+			return watchDegradedOverWarmup(prior, payload)
+		})
+		return
+	}
 	s.readinessBroadcaster.publish(payload)
+}
+
+// readinessPhaseWatchDegraded is the phase the daemon publishes when a file
+// watcher degrades. It reports watcher health, which can change at any point,
+// including long after warmup finished.
+const readinessPhaseWatchDegraded = "degraded"
+
+// watchDegradedOverWarmup builds a `degraded` payload that keeps the warmup
+// state already reached. Without it, a watcher degrading after
+// enrichment_complete or warmup_incomplete replaced that terminal state, and
+// expensive analyses were refused as if enrichment were still running until
+// the daemon restarted. The prior payload's fields (enriched,
+// enrichment_partial, error, ...) carry over, and warmup_phase names the
+// warmup phase the degradation was raised over; a repeated degradation keeps
+// the warmup_phase it already carries.
+func watchDegradedOverWarmup(prior, degraded map[string]any) map[string]any {
+	out := copyPayload(prior)
+	if out == nil {
+		out = make(map[string]any, len(degraded)+1)
+	}
+	delete(out, "ts")
+	if phase, _ := prior["phase"].(string); phase != "" && phase != readinessPhaseWatchDegraded {
+		out["warmup_phase"] = phase
+	}
+	for k, v := range degraded {
+		out[k] = v
+	}
+	return out
 }
 
 // ReadinessPhase returns the daemon's last-published warmup phase and whether
@@ -264,7 +306,7 @@ func (s *Server) ReadinessPhase() (phase string, ready bool) {
 func (s *Server) registerReadinessTools() {
 	s.addTool(
 		mcp.NewTool("subscribe_workspace_readiness",
-			mcp.WithDescription("Opt the current MCP session into `notifications/workspace_readiness` push events. Once subscribed, every daemon warmup-phase transition (snapshot_loaded → parallel_parse → resolve → ready → deferred_passes_all → global_resolve → end_batch → watcher_started → enrichment_complete) plus steady-state re-index completions are pushed to your session as `{phase, ready, ts, ...}`. `ready` flips true at the `ready` phase — once references are resolved and the graph is queryable — ahead of the slower semantic enrichment, which completes at `enrichment_complete`. `warmup_incomplete` is the other terminal phase: a startup resolve pass failed, references may be incomplete, and `error` gives the reason; the daemon retries the catch-up with backoff (`retrying: true`) and publishes `enrichment_complete` once a retry succeeds. An `enrichment_complete` carrying `enrichment_partial: true` means semantic enrichment did not cover every repository (`enrichment_detail` says why); references are complete. The last-known state is replayed immediately as `initial_replay: true` so a freshly connected client knows where the daemon is on its warmup curve. Pair with `unsubscribe_workspace_readiness` to opt back out."),
+			mcp.WithDescription("Opt the current MCP session into `notifications/workspace_readiness` push events. Once subscribed, every daemon warmup-phase transition (snapshot_loaded → parallel_parse → resolve → ready → deferred_passes_all → global_resolve → end_batch → watcher_started → enrichment_complete) plus steady-state re-index completions are pushed to your session as `{phase, ready, ts, ...}`. `ready` flips true at the `ready` phase — once references are resolved and the graph is queryable — ahead of the slower semantic enrichment, which completes at `enrichment_complete`. `warmup_incomplete` is the other terminal phase: a startup resolve pass failed, references may be incomplete, and `error` gives the reason; the daemon retries the catch-up with backoff (`retrying: true`) and publishes `enrichment_complete` once a retry succeeds. An `enrichment_complete` carrying `enrichment_partial: true` means semantic enrichment did not cover every repository (`enrichment_detail` says why); references are complete. A `degraded` phase reports file-watcher health (`watch_degraded` gives the reason) at any point, including after warmup; it keeps the warmup state already reached, with `warmup_phase` naming the phase it was raised over. The last-known state is replayed immediately as `initial_replay: true` so a freshly connected client knows where the daemon is on its warmup curve. Pair with `unsubscribe_workspace_readiness` to opt back out."),
 		),
 		s.handleSubscribeReadiness,
 	)

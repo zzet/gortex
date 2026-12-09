@@ -97,6 +97,71 @@ func TestAnalyzeAdmissionDefersOnlyExpensiveKindsUntilEnriched(t *testing.T) {
 	release()
 }
 
+// A file watcher can degrade at any time, including after warmup finished.
+// The daemon announces it as the `degraded` readiness phase; that phase
+// describes watcher health and must keep the warmup state already reached,
+// or expensive analyses are refused with "retry after enrichment_complete"
+// until the daemon restarts.
+func TestWatchDegradedKeepsWarmupState(t *testing.T) {
+	mustAdmit := func(t *testing.T, s *Server, when string) {
+		t.Helper()
+		release, err := s.acquireAnalyzeAdmission(context.Background(), "hotspots")
+		if err != nil {
+			t.Fatalf("hotspots %s: %v", when, err)
+		}
+		release()
+	}
+	degrade := func(s *Server, reason string) {
+		// The daemon's watcher callback publishes exactly this.
+		s.PublishReadiness("degraded", true, map[string]any{"watch_degraded": reason})
+	}
+
+	for _, tt := range []struct {
+		terminal string
+		enriched bool
+	}{
+		{terminal: "enrichment_complete", enriched: true},
+		{terminal: "warmup_incomplete", enriched: false},
+	} {
+		t.Run(tt.terminal, func(t *testing.T) {
+			s := serverAtEnrichmentPhase(tt.terminal, true, tt.enriched)
+			degrade(s, "inotify watch limit reached")
+			degrade(s, "file descriptor limit reached")
+			mustAdmit(t, s, "after watcher degraded")
+
+			snap := s.readinessBroadcaster.snapshot()
+			if snap["phase"] != "degraded" || snap["watch_degraded"] != "file descriptor limit reached" {
+				t.Fatalf("degraded payload lost the watcher report: %v", snap)
+			}
+			if snap["warmup_phase"] != tt.terminal {
+				t.Fatalf("warmup_phase = %v, want %q: %v", snap["warmup_phase"], tt.terminal, snap)
+			}
+			if got, _ := snap["enriched"].(bool); got != tt.enriched {
+				t.Fatalf("published enriched = %v, want %v: %v", got, tt.enriched, snap)
+			}
+			if got := s.warmupSnapshot().enriched; got != tt.enriched {
+				t.Fatalf("warmup state enriched = %v, want %v", got, tt.enriched)
+			}
+
+			// A later warmup phase still replaces the degraded state: here a
+			// successful catch-up retry completes enrichment.
+			s.PublishReadiness("enrichment_complete", true, map[string]any{"enriched": true})
+			if !s.warmupSnapshot().enriched {
+				t.Fatal("enrichment_complete after degraded did not read as enriched")
+			}
+			mustAdmit(t, s, "after enrichment_complete followed degraded")
+		})
+	}
+
+	t.Run("during warmup", func(t *testing.T) {
+		s := serverAtEnrichmentPhase("end_batch", true, false)
+		degrade(s, "inotify watch limit reached")
+		if _, err := s.acquireAnalyzeAdmission(context.Background(), "hotspots"); !errors.Is(err, errAnalysisWarmup) {
+			t.Fatalf("hotspots while warmup still running = %v, want %v", err, errAnalysisWarmup)
+		}
+	})
+}
+
 func TestAnalyzerResourcesAreDeferredBeforeHandlerStarts(t *testing.T) {
 	warming := serverAtEnrichmentPhase("end_batch", true, false)
 	for uri := range enrichmentDeferredResources {
