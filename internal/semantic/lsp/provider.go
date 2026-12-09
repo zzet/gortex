@@ -3,6 +3,7 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -71,6 +72,11 @@ type Provider struct {
 	// intelephense standing in for phpactor) sends these instead.
 	altInitOptions     json.RawMessage
 	altInitOptionsFunc func(repoRoot string) json.RawMessage
+
+	// boundRoot is the workspace root the server was started (or routed)
+	// for. The build gates check documents against it, never against a
+	// directory a caller passes in (trustRoot).
+	boundRoot atomic.Pointer[string]
 
 	client *Client
 
@@ -199,6 +205,11 @@ type requestStats struct {
 	// sweep declined to make because the declaration's callers are already
 	// recoverable from the outgoing side — a derived saving, not a request.
 	incomingSkipped atomic.Int64
+	// answered counts the requests the server replied to, with a result or
+	// a JSON-RPC error. A timeout, a dead connection or a refused send is
+	// not an answer. Requests sent and none answered is the signature of a
+	// server that is up but not working for this workspace.
+	answered atomic.Int64
 }
 
 // reset zeroes every counter at the start of an enrichment pass.
@@ -214,6 +225,15 @@ func (r *requestStats) reset() {
 	r.supertypes.Store(0)
 	r.subtypes.Store(0)
 	r.incomingSkipped.Store(0)
+	r.answered.Store(0)
+}
+
+// countAnswer records whether one request got a reply from the server.
+func (r *requestStats) countAnswer(err error) {
+	var rpcErr *jsonRPCError
+	if err == nil || errors.As(err, &rpcErr) {
+		r.answered.Add(1)
+	}
 }
 
 // Dial-retry constants for passive-attach reconnect. The window
@@ -322,6 +342,92 @@ func NewProviderFromSpec(spec *ServerSpec, logger *zap.Logger) *Provider {
 	return p
 }
 
+// configurationReply answers a workspace/configuration request: one entry
+// per requested item, null ("use defaults") except for the server's own
+// settings section (ServerSpec.ConfigSection), which gets the effective
+// initialization options. A server that re-reads its settings this way
+// (rust-analyzer does on a configuration change) would otherwise replace the
+// safe options with its own build-running defaults.
+func (p *Provider) configurationReply(workspaceRoot string, params json.RawMessage) []any {
+	var req struct {
+		Items []struct {
+			Section string `json:"section"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(params, &req)
+	n := max(len(req.Items), 1)
+	out := make([]any, n)
+	section := ""
+	if p.spec != nil {
+		section = p.spec.ConfigSection
+	}
+	if section == "" {
+		return out
+	}
+	for i, item := range req.Items {
+		if item.Section == section {
+			if opts := p.effectiveInitOptions(workspaceRoot); len(opts) > 0 {
+				out[i] = opts
+			}
+		}
+	}
+	return out
+}
+
+// setBoundRoot records the workspace root the server serves.
+func (p *Provider) setBoundRoot(root string) {
+	if strings.TrimSpace(root) == "" {
+		return
+	}
+	r := filepath.Clean(root)
+	if abs, err := filepath.Abs(r); err == nil {
+		r = abs
+	}
+	p.boundRoot.Store(&r)
+}
+
+// trustRoot is the root the build gates check absPath against: the workspace
+// the server serves when absPath lies inside it, otherwise the work tree that
+// contains absPath, otherwise its volume root. It is never a directory chosen
+// by the caller, so a gate's directory walk and workspace listing always
+// cover the directories the server itself would search.
+func (p *Provider) trustRoot(absPath string) string {
+	if r := p.boundRoot.Load(); r != nil {
+		for _, cand := range []string{*r, resolvedDir(*r)} {
+			for _, doc := range []string{absPath, resolvedPath(absPath)} {
+				if rel, err := filepath.Rel(cand, doc); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return cand
+				}
+			}
+		}
+	}
+	return enclosingWorkTree(absPath)
+}
+
+// resolvedPath symlink-resolves p, falling back to its clean form.
+func resolvedPath(p string) string {
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return filepath.Clean(p)
+}
+
+// enclosingWorkTree returns the nearest directory above absPath that holds a
+// .git entry, or the volume root when there is none.
+func enclosingWorkTree(absPath string) string {
+	d := filepath.Dir(filepath.Clean(absPath))
+	for {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return d
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return d
+		}
+		d = parent
+	}
+}
+
 // effectiveInitOptions resolves the initializationOptions to send in this
 // provider's initialize request. When the provider was built from a spec
 // whose primary command was absent and an alternative won on PATH, that
@@ -338,7 +444,7 @@ func (p *Provider) effectiveInitOptions(workspaceRoot string) json.RawMessage {
 	if len(p.altInitOptions) > 0 {
 		return p.altInitOptions
 	}
-	return effectiveInitializationOptions(p.spec)
+	return effectiveInitializationOptions(p.spec, workspaceRoot)
 }
 
 func (p *Provider) Name() string        { return "lsp-" + p.command }
@@ -829,11 +935,12 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 
-	// Build-server preflight: sourcekit-lsp would run the argv of a Build
-	// Server Protocol config in this workspace, so the pass is skipped (not
-	// failed) unless the operator opted in — reported the same way as the
-	// project-readiness skip above.
-	if reason, refused := p.localBuildServerRefusal(absRoot); refused {
+	// Build preflight: sourcekit-lsp would run the argv of a Build Server
+	// Protocol config in this workspace, and a server that runs the project's
+	// build would run build files that are not committed, so the pass is
+	// skipped (not failed) unless the operator opted in — reported the same
+	// way as the project-readiness skip above.
+	if reason, err := p.localBuildServerRefusal(absRoot); err != nil {
 		result.DegradedReason = reason
 		result.DurationMs = time.Since(start).Milliseconds()
 		return result, nil
@@ -2001,13 +2108,24 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		zap.String("first_hover_error", diagFirstHoverError),
 		zap.String("first_node_name", diagFirstNodeName),
 		zap.String("first_node_file", diagFirstNodeFile),
+		zap.Int64("req_answered", p.reqStats.answered.Load()),
 		zap.Bool("targeted_breaker_tripped", targetedBreaker.isTripped()),
 		zap.Bool("hover_breaker_tripped", hoverBreaker.isTripped()),
 	)
 
-	if targetedBreaker.isTripped() && hoverBreaker.isTripped() &&
-		result.EdgesConfirmed == 0 && result.EdgesRebound == 0 &&
-		result.EdgesAdded == 0 && result.NodesEnriched == 0 {
+	// A pass that landed nothing is degraded when the server was the reason:
+	// it answered none of the requests it was sent, or both breakers gave up
+	// on it. Without Degraded the pass reads as a clean completion, and
+	// index_health reports the language as fully enriched.
+	landedNothing := result.EdgesConfirmed == 0 && result.EdgesRebound == 0 &&
+		result.EdgesAdded == 0 && result.NodesEnriched == 0
+	if sent := p.reqStats.total(); landedNothing && sent > 0 && p.reqStats.answered.Load() == 0 {
+		result.Degraded = true
+		result.Unresponsive = true
+		result.DegradedReason = fmt.Sprintf("language server answered none of the %d requests sent for this workspace (every one timed out or failed)", sent)
+	} else if landedNothing && targetedBreaker.isTripped() && hoverBreaker.isTripped() {
+		result.Degraded = true
+		result.Unresponsive = true
 		result.DegradedReason = "language server answered no request for this workspace; pass abandoned by zero-yield breaker"
 	}
 
@@ -2147,11 +2265,13 @@ func (p *Provider) dialOrSpawn(workspaceRoot string) (*Client, error) {
 		return nil, fmt.Errorf("lsp: no command configured and no passive attach available")
 	}
 	// sourcekit-lsp runs the argv a Build Server Protocol config in the
-	// workspace names as soon as it initializes; refuse to start it beside
-	// one unless the operator opted in. Checked on every spawn, restarts
-	// included, so a config written after the daemon started is still caught.
-	if reason, refused := p.localBuildServerRefusal(workspaceRoot); refused {
-		return nil, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	// workspace names as soon as it initializes, and a server that runs the
+	// project's build loads its build files; refuse to start beside such a
+	// config, or beside build files that are not committed, unless the
+	// operator opted in. Checked on every spawn, restarts included, so a file
+	// written after the daemon started is still caught.
+	if _, err := p.localBuildServerRefusal(workspaceRoot); err != nil {
+		return nil, err
 	}
 	args := p.args
 	// jdtls with no -data lets the launcher default its Eclipse workspace to
@@ -2244,6 +2364,14 @@ func (p *Provider) servesCSharp() bool {
 		}
 	}
 	return false
+}
+
+// announcesConfiguration reports whether the client sends an empty
+// workspace/didChangeConfiguration after `initialized` (see
+// ServerSpec.AnnounceConfiguration).
+func (p *Provider) announcesConfiguration() bool {
+	return p.spec != nil && p.spec.AnnounceConfiguration &&
+		p.connect == nil && p.command == p.spec.Command
 }
 
 // CSharpDiagFilterEnv toggles the C# advisory-diagnostic filter (see
@@ -2382,6 +2510,11 @@ func (p *Provider) maybeCSharpPreRestore(workspaceRoot string) {
 	if !p.csharpPreRestoreEligible() {
 		return
 	}
+	// The restore evaluates the same project files the server would, so it
+	// is skipped wherever the server itself would be refused.
+	if _, err := p.localBuildServerRefusal(workspaceRoot); err != nil {
+		return
+	}
 	if _, err := exec.LookPath("dotnet"); err != nil {
 		if p.logger != nil {
 			p.logger.Debug("lsp: csharp pre-restore skipped — dotnet not on PATH",
@@ -2434,6 +2567,7 @@ func lastBytes(b []byte, n int) []byte {
 // exponential backoff, falling back to spawn only if the spec's
 // Connect.FallbackSpawn is true.
 func (p *Provider) initializeClient(workspaceRoot string, start *providerClientStart) error {
+	p.setBoundRoot(workspaceRoot)
 	// Liveness probe — if we have a client but its read loop has
 	// terminated, the server (or socket) is gone. Treat as
 	// disconnected: drop the dead handle and reset per-connection
@@ -2510,10 +2644,8 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 	// to applyEdit when we're an indexer is wrong, so we say no by
 	// default and let the apply-code-action path opt in explicitly.
 	client.OnRequest("workspace/configuration",
-		func(_ string, _ json.RawMessage) (any, *jsonRPCError) {
-			// Reply with one nil per requested item — servers that ask
-			// for configuration treat null as "use defaults".
-			return []any{nil}, nil
+		func(_ string, params json.RawMessage) (any, *jsonRPCError) {
+			return p.configurationReply(workspaceRoot, params), nil
 		})
 	// client/registerCapability and client/unregisterCapability —
 	// dynamic capability announcements. Some servers send these as
@@ -2621,6 +2753,13 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 	if err := client.Notify("initialized", struct{}{}); err != nil {
 		_ = p.closeClient(client)
 		return fmt.Errorf("initialized: %w", err)
+	}
+	if p.announcesConfiguration() {
+		if err := client.Notify("workspace/didChangeConfiguration",
+			map[string]any{"settings": map[string]any{}}); err != nil {
+			_ = p.closeClient(client)
+			return fmt.Errorf("workspace/didChangeConfiguration: %w", err)
+		}
 	}
 
 	// The (possibly slow) cold-workspace load is done — bound every
@@ -2863,8 +3002,8 @@ func uriToAbsPath(uri string) string {
 // starts clean.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
-	if reason, refused := p.documentBuildServerRefusal(repoRoot, absPath, nil); refused {
-		return fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+	if err := p.documentBuildServerRefusal(p.trustRoot(absPath), absPath, nil); err != nil {
+		return err
 	}
 	p.docMu.Lock()
 	if p.openDocs[absPath] {
@@ -3274,7 +3413,9 @@ func (p *Provider) hoverWith(c *Client, repoRoot, relPath string, line, col int)
 
 	p.reqStats.hovers.Add(1)
 	var result HoverResult
-	if err := c.Call("textDocument/hover", params, &result); err != nil {
+	err := c.Call("textDocument/hover", params, &result)
+	p.reqStats.countAnswer(err)
+	if err != nil {
 		return nil, err
 	}
 	if result.Contents.Value == "" {
@@ -3545,7 +3686,9 @@ func (p *Provider) FindDefinition(repoRoot, relPath string, line, col int, timeo
 		// (most common), fall back to single Location on unmarshal
 		// error.
 		var raw json.RawMessage
-		if err := client.Call("textDocument/definition", params, &raw); err != nil {
+		err := client.Call("textDocument/definition", params, &raw)
+		p.reqStats.countAnswer(err)
+		if err != nil {
 			ch <- result{nil, err}
 			return
 		}

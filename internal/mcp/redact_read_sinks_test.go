@@ -35,14 +35,17 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		"service-account.json": "{\n  \"type\": \"service_account\",\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nJsonPemBodyAAAA\\n-----END PRIVATE KEY-----\\n\",\n  \"client_secret\": \"JsonSecretValue123\"\n}\n",
 		"id_rsa":               "-----BEGIN OPENSSH PRIVATE KEY-----\nIdRsaBodyAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
 		"terraform.tfvars":     "db_password = \"TfvarsSecretValue123\"\n",
-		"kube/config":          "users:\n- name: a\n  user:\n    token: KubeTokenValue123456\n",
-		"settings.toml":        "api_key = \"TomlSecretValue123\"\n",
-		"app.properties":       "db.password=PropsSecretValue123\n",
-		"docker/config.json":   "{\"auths\":{\"ghcr.io\":{\"auth\":\"RG9ja2VyQXV0aFZhbHVlMTIz\"}}}\n",
-		"deploy/secret.yaml":   "apiVersion: v1\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZTEyMw==\nstringData:\n  conn: postgres://u:UrlPassValue123@db/x\n",
-		"config/multi.yaml":    "password: |\n  BlockSecretValue1\napi_key:\n  NextLineSecret1\napi_token:\n  - ListSecretValue1\napi_keys:\n  - PluralKeyValue1\nsecrets:\n  - PluralSecretValue1\nname: plain\n",
-		"conf.json":            "{\n  \"client_secret\":\n    \"JsonNextLineSecret77\",\n  \"password\": {\"value\": \"SecretInObject1\"},\n  \"token\": {\"default\": \"SecretDefault1\"},\n  \"name\": \"x\"\n}\n",
-		"api/openapi.json":     "{\n  \"components\": {\n    \"schemas\": {\n      \"Login\": {\n        \"properties\": {\n          \"password\": {\"type\": \"string\", \"format\": \"password\"},\n          \"token\": {\n            \"type\": \"string\",\n            \"$ref\": \"#/components/schemas/Token\"\n          }\n        }\n      }\n    }\n  }\n}\n",
+		// A .tf module is a config file by its extension, so the lanes that
+		// redact by path alone (text search) withhold its values too.
+		"infra/main.tf":      "resource \"aws_iam_access_key\" \"k\" {\n  secret_key = \"TfMainSecretValue123\"\n}\n",
+		"kube/config":        "users:\n- name: a\n  user:\n    token: KubeTokenValue123456\n",
+		"settings.toml":      "api_key = \"TomlSecretValue123\"\n",
+		"app.properties":     "db.password=PropsSecretValue123\n",
+		"docker/config.json": "{\"auths\":{\"ghcr.io\":{\"auth\":\"RG9ja2VyQXV0aFZhbHVlMTIz\"}}}\n",
+		"deploy/secret.yaml": "apiVersion: v1\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZTEyMw==\nstringData:\n  conn: postgres://u:UrlPassValue123@db/x\n",
+		"config/multi.yaml":  "password: |\n  BlockSecretValue1\napi_key:\n  NextLineSecret1\napi_token:\n  - ListSecretValue1\napi_keys:\n  - PluralKeyValue1\nsecrets:\n  - PluralSecretValue1\nname: plain\n",
+		"conf.json":          "{\n  \"client_secret\":\n    \"JsonNextLineSecret77\",\n  \"password\": {\"value\": \"SecretInObject1\"},\n  \"token\": {\"default\": \"SecretDefault1\"},\n  \"name\": \"x\"\n}\n",
+		"api/openapi.json":   "{\n  \"components\": {\n    \"schemas\": {\n      \"Login\": {\n        \"properties\": {\n          \"password\": {\"type\": \"string\", \"format\": \"password\"},\n          \"token\": {\n            \"type\": \"string\",\n            \"$ref\": \"#/components/schemas/Token\"\n          }\n        }\n      }\n    }\n  }\n}\n",
 	}
 	for p, c := range files {
 		abs := filepath.Join(dir, p)
@@ -71,7 +74,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	srv.RunAnalysis()
 
 	secrets := []string{"EnvSecretValue123", "YamlSecretValue123", "YamlSecretValue456", "JsonPemBodyAAAA", "JsonSecretValue123",
-		"IdRsaBodyAAAA", "TfvarsSecretValue123", "KubeTokenValue123456", "TomlSecretValue123", "PropsSecretValue123",
+		"IdRsaBodyAAAA", "TfvarsSecretValue123", "TfMainSecretValue123", "KubeTokenValue123456", "TomlSecretValue123", "PropsSecretValue123",
 		"RG9ja2VyQXV0aFZhbHVlMTIz", "S3ViZURhdGFWYWx1ZTEyMw", "UrlPassValue123",
 		"BlockSecretValue1", "NextLineSecret1", "ListSecretValue1", "PluralKeyValue1", "PluralSecretValue1", "JsonNextLineSecret77",
 		"SecretInObject1", "SecretDefault1"}
@@ -117,7 +120,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		check("read_file "+p, "read_file", map[string]any{"path": p})
 		check("get_file_summary "+p, "get_file_summary", map[string]any{"path": p})
 	}
-	for _, q := range []string{"SecretValue", "password", "PRIVATE KEY", "token"} {
+	for _, q := range []string{"SecretValue", "password", "PRIVATE KEY", "token", "secret_key"} {
 		check("search_text "+q, "search_text", map[string]any{"query": q})
 		check("search_text regex "+q, "search_text", map[string]any{"query": q + ".*", "regex": true})
 		check("search_symbols "+q, "search_symbols", map[string]any{"query": q, "assist": "off"})

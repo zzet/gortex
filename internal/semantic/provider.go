@@ -196,6 +196,9 @@ type EnrichResult struct {
 	// load some packages, so their files have no compiler links.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
+	// Unresponsive reports that the language server did not work for this
+	// workspace (see EnrichmentStatus.Unresponsive).
+	Unresponsive bool `json:"unresponsive,omitempty"`
 	// Compiler is the compiler-context work of a go/packages-backed pass:
 	// loads, type-checked packages and compiled files, and the load scope.
 	// nil when the provider reports none.
@@ -266,7 +269,15 @@ type EnrichmentStatus struct {
 	// and only the second lowers semantic_enrichment_ok.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
-	Detail         string `json:"detail,omitempty"`
+	// Unresponsive marks a degraded pass that landed nothing because the
+	// language server did not work for this workspace: it answered none of
+	// the requests it was sent, or failed them until both zero-yield
+	// breakers abandoned the pass. Nothing the pass reports as covered came
+	// from the server, so index_health treats it as having landed nothing,
+	// and the repo is reported incomplete so no completion marker skips the
+	// next pass.
+	Unresponsive bool   `json:"unresponsive,omitempty"`
+	Detail       string `json:"detail,omitempty"`
 }
 
 // ProviderStatus represents the current state of a semantic provider.
