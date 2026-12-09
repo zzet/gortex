@@ -166,6 +166,44 @@ func TestIndexHealth_SurfacesDegradedEnrichment(t *testing.T) {
 	assert.Contains(t, rec, "lsp-clangd in repo-a", "the recommendation should name the repo/provider")
 }
 
+// A go-types pass with packages that failed to load still landed edges: a
+// partial success that keeps semantic_enrichment_ok, reported with its own
+// reason and not the clangd compilation-database remediation.
+func TestIndexHealth_ReducedGoTypesReportsItsOwnReason(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	mgr := semantic.NewManager(semantic.Config{
+		Enabled: true,
+		Providers: []semantic.ProviderConfig{
+			{Name: "go-types", Languages: []string{"go"}, Priority: 1, Enabled: true},
+		},
+	}, zap.NewNop())
+	mgr.RegisterProvider(&fakeSemProvider{
+		name: "go-types",
+		result: &semantic.EnrichResult{
+			Provider:       "go-types",
+			Language:       "go",
+			EdgesConfirmed: 3,
+			Degraded:       true,
+			DegradedReason: "go/packages: 1 of 2 packages failed to load (example.com/broken/a): a/a.go:3:8: could not import example.com/missing/pkg; compiler links in their files may be missing",
+		},
+	})
+	_, _, err := mgr.EnrichAll(srv.graph, map[string]string{"repo-a": t.TempDir()}, semantic.EnrichOptions{})
+	require.NoError(t, err)
+	srv.SetSemanticManager(mgr)
+
+	payload := srv.buildIndexHealthPayload()
+	require.NotNil(t, payload)
+	okFlag, ok := payload["semantic_enrichment_ok"].(bool)
+	require.True(t, ok)
+	assert.True(t, okFlag, "a degraded pass that landed edges is a partial success")
+
+	rec, _ := payload["recommendation"].(string)
+	assert.Contains(t, rec, "go-types in repo-a: go/packages: 1 of 2 packages failed to load", "the provider's own reason must be surfaced, got: %q", rec)
+	assert.NotContains(t, rec, "compile_commands.json", "a Go pass must not be handed a C/C++ compilation-database remediation")
+	assert.NotContains(t, rec, "compilation database")
+}
+
 // A degraded pass that landed NOTHING is not a partial success: for that
 // language the semantic tier does not exist. It must not report as ok, and it
 // must report its own reason rather than the compile-database remediation.
@@ -244,6 +282,8 @@ func TestIndexHealth_InertDegradedForAbsentLanguageStaysOK(t *testing.T) {
 	rec, _ := payload["recommendation"].(string)
 	assert.NotContains(t, rec, "produced nothing",
 		"an absent language must not raise the inert-enrichment alarm, got: %q", rec)
+	assert.NotContains(t, rec, "still landed edges", "a pass that landed nothing must not be reported as landing edges")
+	assert.NotContains(t, rec, "compile_commands.json", "a pass that landed nothing has no reduced mode to remedy")
 }
 
 // A language server that answered none of the pass's requests landed nothing,

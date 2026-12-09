@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -187,9 +188,9 @@ func Sibling() string {
 	require.NoError(t, err)
 	require.Len(t, pkgs, 1)
 	fset := pkgs[0].Fset
-	externals := newExternalsAttribution(graph.New(), pkgs, "go-types", "", nil, fset)
-	hasOS := func(ids []string) bool {
-		return slices.ContainsFunc(ids, func(id string) bool { return strings.Contains(id, "go:os") })
+	externals := newExternalsAttribution(graph.New(), pkgs, "go-types", "", "", nil, fset)
+	hasOS := func(ids map[string]graph.NodeKind) bool {
+		return slices.ContainsFunc(slices.Collect(maps.Keys(ids)), func(id string) bool { return strings.Contains(id, "go:os") })
 	}
 	require.True(t, hasOS(externals.existingNodeIDs(pkgs, nil, nil)), "the fixture's sibling names os")
 	onlyAPI := func(ident *ast.Ident) bool {
@@ -197,6 +198,6 @@ func Sibling() string {
 	}
 	ids := externals.existingNodeIDs(pkgs, nil, onlyAPI)
 	require.False(t, hasOS(ids), "a use the pass cannot project must not be prefetched: %v", ids)
-	require.True(t, slices.ContainsFunc(ids, func(id string) bool { return strings.Contains(id, "strings") }),
+	require.True(t, slices.ContainsFunc(slices.Collect(maps.Keys(ids)), func(id string) bool { return strings.Contains(id, "strings") }),
 		"the projected file's externals are still prefetched: %v", ids)
 }

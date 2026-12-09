@@ -23,6 +23,7 @@ type queryCountingStore struct {
 	getFileNodesCalls     int
 	getNodesByIDsCalls    int
 	existingNodeIDCalls   int
+	nodeKindCalls         int
 	repoSummaryCalls      int
 	semanticStampCalls    int
 	getOutEdgesCalls      int
@@ -74,6 +75,11 @@ func (s *queryCountingStore) GetNodesByIDs(ids []string) map[string]*graph.Node 
 func (s *queryCountingStore) ExistingNodeIDs(ids []string) map[string]struct{} {
 	s.existingNodeIDCalls++
 	return graph.LookupExistingNodeIDs(s.Store, ids)
+}
+
+func (s *queryCountingStore) GetNodeKindsByIDsContext(ctx context.Context, ids []string) (map[string]graph.NodeKindRow, error) {
+	s.nodeKindCalls++
+	return graph.GetNodeKindsByIDsContext(ctx, s.Store, ids)
 }
 
 func (s *queryCountingStore) GetRepoNodeSummariesByLanguage(repoPrefix, language string) []*graph.Node {
@@ -756,8 +762,8 @@ func TestProviderEnrichRepoBatchesExternalSQLiteMutations(t *testing.T) {
 	_, err = provider.Enrich(counting, root)
 	require.NoError(t, err)
 
-	require.Equal(t, 2, counting.existingNodeIDCalls,
-		"external prefetch and final apply recheck must each use one lightweight ID-existence batch")
+	require.Equal(t, 2, counting.nodeKindCalls,
+		"external prefetch and final apply recheck must each use one lightweight ID-and-kind batch")
 	require.Zero(t, counting.getNodesByIDsCalls,
 		"external prefetch and SQLite stamps must not materialize full nodes")
 	require.Equal(t, 1, counting.repoSummaryCalls)
@@ -1007,13 +1013,17 @@ func TestEnrichImplementsUsesOneInboundBatchWithoutKindScan(t *testing.T) {
 	pkg := types.NewPackage("example.com/repo", "repo")
 	interfaceObj := types.NewTypeName(token.NoPos, pkg, "Service", nil)
 	types.NewNamed(interfaceObj, types.NewInterfaceType(nil, nil).Complete(), nil)
+	// The concrete type is type-checked by the same load, so go/types verifies
+	// the pair; an unchecked source would stay heuristic.
+	concreteObj := types.NewTypeName(token.NoPos, types.NewPackage("example.com/other", "other"), "Implementation", nil)
+	types.NewNamed(concreteObj, types.NewStruct(nil, nil), nil)
 	provider := newTestProvider(t)
 
-	confirmed := provider.enrichImplements(store, map[types.Object]string{interfaceObj: interfaceID},
-		map[string]*graph.Node{interfaceID: {ID: interfaceID, Kind: graph.KindInterface}})
+	confirmed := provider.enrichImplements(store, map[types.Object]string{interfaceObj: interfaceID, concreteObj: concreteID},
+		map[string]*graph.Node{interfaceID: {ID: interfaceID, Kind: graph.KindInterface}, concreteID: {ID: concreteID, Kind: graph.KindType}})
 	assert.Equal(t, 1, confirmed)
 	assert.Equal(t, 1, store.inboundBatchCalls)
-	assert.Equal(t, 1, store.fullNodeBatches)
+	assert.Zero(t, store.fullNodeBatches, "the verified pair set decides; no source node fetch")
 	assert.Zero(t, store.edgeKindScans, "repo enrichment must not scan graph-wide implements edges")
 
 	var implementation *graph.Edge

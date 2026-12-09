@@ -7889,9 +7889,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// The mtime path uses this set to restage files, while Merkle detects
 	// upgrades through leaf salts. Both modes must stamp the policy after
 	// a successful whole-repository pass for per-file freshness reporting.
-	var extractorStaleLangs map[string]struct{}
+	var extractorStaleLangs, extractorRestateLangs map[string]struct{}
 	if fullRoot {
-		extractorStaleLangs = idx.extractorVersionStaleLangSet()
+		extractorStaleLangs, extractorRestateLangs = idx.extractorVersionStaleLangSets()
 	}
 
 	// Added discovery roots find implementations without acquiring deletion
@@ -8198,6 +8198,24 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		}
 		markerBatch.resolutionFenced = inputs != nil && (bindingWrites || idx.resolutionInputsChanged)
 	}
+	// A bump recorded in extractorRestateVersions re-derives every file of
+	// its language from source, prior resolutions dropped, as the importers
+	// of a deleted file are: an unchanged extraction would otherwise keep the
+	// stored rows, and with them the old semantic output the bump retires.
+	if len(extractorRestateLangs) > 0 {
+		prior := idx.forcedReparse
+		forced := make(map[string]struct{}, len(prior)+len(sourceStaleFiles))
+		for path := range prior {
+			forced[path] = struct{}{}
+		}
+		for _, path := range sourceStaleFiles {
+			if extractorLangStale(extractorRestateLangs, path) {
+				forced[filepath.Clean(path)] = struct{}{}
+			}
+		}
+		idx.forcedReparse = forced
+		defer func() { idx.forcedReparse = prior }()
+	}
 	invalidation, reparsedFiles, failedFiles, versionChangedFiles := idx.reindexIncrementalFilesBatched(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)
@@ -8321,6 +8339,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	result.failuresRetryable = len(discoveryFailed) == 0 && idx.failedFilesSafelyRetryable(failedFiles)
 	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
 		idx.reconcileRepoIndexState(context.Background(), absRoot)
+	}
+	// A restated language re-derives every stale file it holds, so its stamp
+	// must not wait on the repository-wide one above: a discovery failure
+	// keeps that unstamped, and the next full reconcile would restate the
+	// language again, re-queueing every file for enrichment each time. Stamp
+	// it alone once none of its files failed.
+	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
+		for lang := range extractorRestateLangs {
+			only := map[string]struct{}{lang: {}}
+			if !slices.ContainsFunc(failedFiles, func(path string) bool { return extractorLangStale(only, path) }) {
+				idx.persistExtractorVersion(lang)
+			}
+		}
 	}
 	idx.warnIfEdgeSanityViolated(result)
 	// Partial work always queues the exact changed/deleted/dependent graph-file

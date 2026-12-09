@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 	"golang.org/x/tools/go/packages"
@@ -1107,6 +1108,14 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		Language: "go",
 		Compiler: compiler,
 	}
+	// Hard load errors leave those packages' files without compiler links;
+	// the edges of the packages that loaded still land below. pkgs holds only
+	// packages with type information, so a package that failed too early to
+	// have any is counted in neither number; test variants of a package count
+	// once.
+	if loadErrs.hard > 0 {
+		result.Degraded, result.DegradedReason = true, loadErrs.degradedReason(absRoot, loadDir, filepath.Separator)
+	}
 
 	// Keep compiler/heavy admission for the complete lifetime of pkgs, but hold
 	// the graph resolve mutex only for bounded store-dependent slices. CPU-only
@@ -1233,7 +1242,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	stampPlanDur := time.Since(stampPlanStart)
 	implementsPlanStart := time.Now()
 	interfaceIDs := implementationInterfaceIDs(objToNode, nodesByID)
-	missingPairs := missingImplementationPairs(objToNode, nodesByID)
+	missingPairs, confirmOnlyPairs := verifiedImplementationPairs(objToNode, nodesByID)
+	verifiedPairs := implementationPairSet(missingPairs, confirmOnlyPairs)
 	implementsPlanDur := time.Since(implementsPlanStart)
 
 	// A checkout pass's handle carries only the files its generation
@@ -1249,7 +1259,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	}
 
 	refsStart := time.Now()
-	externals = newExternalsAttribution(g, pkgs, p.Name(), repoPrefix, depIndex, fset)
+	externals = newExternalsAttribution(g, pkgs, p.Name(), repoPrefix, absRoot, depIndex, fset)
 	// Prefetch only the externals a projected use can name: resolveGoUse
 	// drops a use outside a function of a file the projection indexes
 	// before it asks the externals attribution for anything.
@@ -1519,7 +1529,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		chunk := interfaceIDs[start:end]
 		var implementsConfirmed int
 		if err := resolveSlices.with(ctx, func() error {
-			implementsConfirmed = p.enrichImplementsByIDs(g, chunk)
+			implementsConfirmed = p.enrichImplementsByIDs(g, chunk, verifiedPairs)
 			return nil
 		}); err != nil {
 			return nil, err
@@ -2785,35 +2795,28 @@ func implementationInterfaceIDs(objToNode map[types.Object]string, nodesByID map
 	return interfaceIDs
 }
 
-func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string) int {
-	if len(interfaceIDs) == 0 {
+// enrichImplementsByIDs confirms the heuristic implements edges into the
+// loaded interfaces whose (concrete, interface) pair go/types verified. Any
+// other heuristic edge keeps its tier: a source this load did not type-check,
+// or one whose method set does not satisfy the interface, is not confirmed.
+func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string, verified map[implementationPair]struct{}) int {
+	if len(interfaceIDs) == 0 || len(verified) == 0 {
 		return 0
 	}
 	// Fetch inbound edges for every loaded interface in one predicate-shaped
-	// batch. This preserves cross-repo concrete sources without scanning the
-	// graph-wide EdgeImplements set once per repository.
+	// batch instead of scanning the graph-wide EdgeImplements set once per
+	// repository.
 	inbound := g.GetInEdgesByNodeIDs(interfaceIDs)
 
-	var pending []*graph.Edge
-	fromIDs := make(map[string]struct{})
+	var confirmedEdges []*graph.Edge
 	for _, interfaceID := range interfaceIDs {
 		for _, edge := range inbound[interfaceID] {
 			if edge == nil || edge.Kind != graph.EdgeImplements || edge.Confidence >= 1.0 {
 				continue
 			}
-			pending = append(pending, edge)
-			fromIDs[edge.From] = struct{}{}
-		}
-	}
-	ids := make([]string, 0, len(fromIDs))
-	for id := range fromIDs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	fromNodes := g.GetNodesByIDs(ids)
-	confirmedEdges := make([]*graph.Edge, 0, len(pending))
-	for _, edge := range pending {
-		if fromNode := fromNodes[edge.From]; fromNode != nil && fromNode.Language == "go" {
+			if _, ok := verified[implementationPair{from: edge.From, to: edge.To}]; !ok {
+				continue
+			}
 			semantic.ConfirmEdge(edge, p.Name())
 			confirmedEdges = append(confirmedEdges, edge)
 		}
@@ -2824,7 +2827,19 @@ func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string) i
 }
 
 func (p *Provider) enrichImplements(g graph.Store, objToNode map[types.Object]string, nodesByID map[string]*graph.Node) int {
-	return p.enrichImplementsByIDs(g, implementationInterfaceIDs(objToNode, nodesByID))
+	return p.enrichImplementsByIDs(g, implementationInterfaceIDs(objToNode, nodesByID),
+		implementationPairSet(verifiedImplementationPairs(objToNode, nodesByID)))
+}
+
+// implementationPairSet indexes the go/types-verified implementation pairs.
+func implementationPairSet(lists ...[]implementationPair) map[implementationPair]struct{} {
+	set := make(map[implementationPair]struct{})
+	for _, pairs := range lists {
+		for _, pair := range pairs {
+			set[pair] = struct{}{}
+		}
+	}
+	return set
 }
 
 func implementationMethodNames(typ, pointer types.Type) map[string]struct{} {
@@ -2845,28 +2860,47 @@ type implementationPair struct {
 }
 
 func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) []implementationPair {
-	// Collect interfaces and concrete types. Concrete method names form a cheap,
-	// lossless prefilter: exact go/types checks still decide every edge.
+	pairs, _ := verifiedImplementationPairs(objToNode, nodesByID)
+	return pairs
+}
+
+// verifiedImplementationPairs returns the (type, interface) pairs go/types
+// verifies directly, and separately the pairs that may only confirm an
+// existing heuristic edge: an interface whose method set covers another's
+// (one that embeds it), and a match against a generic interface found by
+// instantiating it with type arguments the source supplies
+// (implementsInterface). Only the first list adds missing edges: a
+// method-set superset between two interfaces is not a declared relation,
+// and an instantiation match would link every type with a matching method
+// to a single-method generic interface.
+func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) (pairs, confirmOnly []implementationPair) {
+	// Collect interfaces and the types to check against them. Method names
+	// form a cheap, lossless prefilter: exact go/types checks still decide
+	// every edge.
 	type ifaceEntry struct {
 		nodeID string
+		named  *types.Named // nil for an alias of an unnamed interface
 		iface  *types.Interface
 	}
-	type concreteEntry struct {
+	type sourceEntry struct {
 		nodeID      string
 		typ         types.Type
 		pointer     types.Type
 		methodNames map[string]struct{}
+		isInterface bool
 	}
 
 	var ifaces []ifaceEntry
-	var concretes []concreteEntry
+	var sources []sourceEntry
 
 	for obj, nodeID := range objToNode {
 		tn, ok := obj.(*types.TypeName)
 		if !ok {
 			continue
 		}
-		if iface, ok := tn.Type().Underlying().(*types.Interface); ok {
+		typ := tn.Type()
+		pointer := types.NewPointer(typ)
+		if iface, ok := typ.Underlying().(*types.Interface); ok {
 			// Kind gate — see implementsInterfaceNode: an interface object
 			// mis-mapped onto a non-interface node (a signature-line param)
 			// must never enter this list, or an empty interface fans out an
@@ -2874,38 +2908,38 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 			if !implementsInterfaceNode(nodesByID, nodeID) {
 				continue
 			}
-			ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, iface: iface.Complete()})
-		} else {
-			if !implementsConcreteNode(nodesByID, nodeID) {
-				continue
-			}
-			typ := tn.Type()
-			pointer := types.NewPointer(typ)
-			concretes = append(concretes, concreteEntry{
-				nodeID:      nodeID,
-				typ:         typ,
-				pointer:     pointer,
-				methodNames: implementationMethodNames(typ, pointer),
-			})
+			named, _ := types.Unalias(typ).(*types.Named)
+			ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, named: named, iface: iface.Complete()})
+			sources = append(sources, sourceEntry{nodeID: nodeID, typ: typ, pointer: pointer,
+				methodNames: implementationMethodNames(typ, pointer), isInterface: true})
+			continue
 		}
+		if !implementsConcreteNode(nodesByID, nodeID) {
+			continue
+		}
+		sources = append(sources, sourceEntry{
+			nodeID:      nodeID,
+			typ:         typ,
+			pointer:     pointer,
+			methodNames: implementationMethodNames(typ, pointer),
+		})
 	}
 
-	// Index each method name to the concrete types that expose it on T or *T.
-	// For every interface, seed exact checks from its rarest required method.
-	// Empty interfaces still require checking every concrete type.
+	// Index each method name to the sources that expose it on T or *T. For
+	// every interface, seed exact checks from its rarest required method.
+	// Empty interfaces still require checking every source.
 	byMethod := make(map[string][]int)
-	allConcreteIndexes := make([]int, len(concretes))
-	for concreteIndex, concrete := range concretes {
-		allConcreteIndexes[concreteIndex] = concreteIndex
-		for methodName := range concrete.methodNames {
-			byMethod[methodName] = append(byMethod[methodName], concreteIndex)
+	allSourceIndexes := make([]int, len(sources))
+	for sourceIndex, source := range sources {
+		allSourceIndexes[sourceIndex] = sourceIndex
+		for methodName := range source.methodNames {
+			byMethod[methodName] = append(byMethod[methodName], sourceIndex)
 		}
 	}
 
-	var pairs []implementationPair
 	for _, ifaceEntry := range ifaces {
 		requiredNames := make([]string, 0, ifaceEntry.iface.NumMethods())
-		candidateIndexes := allConcreteIndexes
+		candidateIndexes := allSourceIndexes
 		for methodIndex := 0; methodIndex < ifaceEntry.iface.NumMethods(); methodIndex++ {
 			methodName := ifaceEntry.iface.Method(methodIndex).Name()
 			requiredNames = append(requiredNames, methodName)
@@ -2914,19 +2948,19 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 				candidateIndexes = nil
 				break
 			}
-			if len(candidateIndexes) == len(allConcreteIndexes) || len(methodCandidates) < len(candidateIndexes) {
+			if len(candidateIndexes) == len(allSourceIndexes) || len(methodCandidates) < len(candidateIndexes) {
 				candidateIndexes = methodCandidates
 			}
 		}
 
-		for _, concreteIndex := range candidateIndexes {
-			concrete := concretes[concreteIndex]
-			if concrete.nodeID == ifaceEntry.nodeID {
+		for _, sourceIndex := range candidateIndexes {
+			source := sources[sourceIndex]
+			if source.nodeID == ifaceEntry.nodeID {
 				continue
 			}
 			containsAllMethodNames := true
 			for _, methodName := range requiredNames {
-				if _, ok := concrete.methodNames[methodName]; !ok {
+				if _, ok := source.methodNames[methodName]; !ok {
 					containsAllMethodNames = false
 					break
 				}
@@ -2934,12 +2968,107 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 			if !containsAllMethodNames {
 				continue
 			}
-			if types.Implements(concrete.typ, ifaceEntry.iface) || types.Implements(concrete.pointer, ifaceEntry.iface) {
-				pairs = append(pairs, implementationPair{from: concrete.nodeID, to: ifaceEntry.nodeID})
+			ok, instantiated := implementsInterface(source.typ, source.pointer, ifaceEntry.named, ifaceEntry.iface, requiredNames)
+			if !ok {
+				continue
+			}
+			pair := implementationPair{from: source.nodeID, to: ifaceEntry.nodeID}
+			if source.isInterface || instantiated {
+				confirmOnly = append(confirmOnly, pair)
+			} else {
+				pairs = append(pairs, pair)
 			}
 		}
 	}
-	return pairs
+	return pairs, confirmOnly
+}
+
+// maxInterfaceTypeArgCandidates bounds the type arguments implementsInterface
+// tries per type parameter of a generic interface.
+const maxInterfaceTypeArgCandidates = 8
+
+// implementsInterface reports whether typ or pointer implements iface. For a
+// generic interface (named carries type parameters) it also tries the
+// instantiations whose type arguments are typ's own type parameters, in
+// order (Box[T] against Getter[T]), or, for an interface with one or two
+// type parameters, the types in the signatures of typ's methods that the
+// interface names (IntBox's Get() int against Getter[int]). Each candidate is
+// decided by types.Implements, so a match is always a real implementation.
+// instantiated reports a match found only through an instantiation.
+func implementsInterface(typ, pointer types.Type, named *types.Named, iface *types.Interface, methodNames []string) (ok, instantiated bool) {
+	if types.Implements(typ, iface) || types.Implements(pointer, iface) {
+		return true, false
+	}
+	if named == nil || named.TypeParams().Len() == 0 {
+		return false, false
+	}
+	arity := named.TypeParams().Len()
+	try := func(args []types.Type) bool {
+		inst, err := types.Instantiate(nil, named, args, true)
+		if err != nil {
+			return false
+		}
+		instIface, ok := inst.Underlying().(*types.Interface)
+		return ok && (types.Implements(typ, instIface) || types.Implements(pointer, instIface))
+	}
+	if own, ok := types.Unalias(typ).(*types.Named); ok && own.TypeParams().Len() == arity {
+		args := make([]types.Type, arity)
+		for i := range arity {
+			args[i] = own.TypeParams().At(i)
+		}
+		if try(args) {
+			return true, true
+		}
+	}
+	if arity > 2 {
+		return false, false
+	}
+	var candidates []types.Type
+	add := func(t types.Type) {
+		if len(candidates) >= maxInterfaceTypeArgCandidates {
+			return
+		}
+		for _, c := range candidates {
+			if types.Identical(c, t) {
+				return
+			}
+		}
+		candidates = append(candidates, t)
+	}
+	methodSet := types.NewMethodSet(pointer)
+	for _, name := range methodNames {
+		for i := 0; i < methodSet.Len(); i++ {
+			fn, ok := methodSet.At(i).Obj().(*types.Func)
+			if !ok || fn.Name() != name {
+				continue
+			}
+			sig, ok := fn.Type().(*types.Signature)
+			if !ok {
+				continue
+			}
+			for _, tuple := range []*types.Tuple{sig.Params(), sig.Results()} {
+				for j := 0; j < tuple.Len(); j++ {
+					add(tuple.At(j).Type())
+				}
+			}
+		}
+	}
+	if arity == 1 {
+		for _, c := range candidates {
+			if try([]types.Type{c}) {
+				return true, true
+			}
+		}
+		return false, false
+	}
+	for _, a := range candidates {
+		for _, b := range candidates {
+			if try([]types.Type{a, b}) {
+				return true, true
+			}
+		}
+	}
+	return false, false
 }
 
 func (p *Provider) addMissingImplementationPairs(g graph.Store, pairs []implementationPair, nodesByID map[string]*graph.Node) int {
@@ -3228,24 +3357,48 @@ type loadErrorSummary struct {
 	hard   int
 	kinds  map[string]int
 	sample []string
+	// packages counts distinct package paths, so test variants count once;
+	// failed holds the distinct paths with a hard error, sorted, and first
+	// each one's first hard error as one line.
+	packages int
+	failed   []string
+	first    map[string]loadErrorLine
 }
 
-const loadErrorSampleSize = 5
+// loadErrorLine is one error as a single line. loadRelative marks a line that
+// starts with a position relative to the go list working directory.
+type loadErrorLine struct {
+	text         string
+	loadRelative bool
+}
+
+const (
+	loadErrorSampleSize = 5
+	loadErrorLineBytes  = 200
+)
 
 func classifyLoadErrors(pkgs []*packages.Package) loadErrorSummary {
-	out := loadErrorSummary{kinds: map[string]int{}}
+	out := loadErrorSummary{kinds: map[string]int{}, first: map[string]loadErrorLine{}}
 	var softSample []string
+	paths := map[string]bool{}
 	for _, pkg := range pkgs {
 		if pkg == nil {
 			continue
 		}
+		paths[pkg.PkgPath] = true
 		soft := make(map[string]int, len(pkg.TypeErrors))
+		softLines := make(map[string]bool, len(pkg.TypeErrors))
 		for _, terr := range pkg.TypeErrors {
 			if terr.Soft && terr.Fset != nil {
-				soft[terr.Fset.Position(terr.Pos).String()+"\x00"+terr.Msg]++
+				pos := terr.Fset.Position(terr.Pos)
+				soft[pos.String()+"\x00"+terr.Msg]++
+				softLines[fmt.Sprintf("%s:%d:%d: %s", filepath.Base(pos.Filename), pos.Line, pos.Column, terr.Msg)] = true
 			}
 		}
 		for _, e := range pkg.Errors {
+			if e.Kind == packages.ListError && listEchoesSoft(e.Msg, softLines) {
+				continue
+			}
 			if key := e.Pos + "\x00" + e.Msg; e.Kind == packages.TypeError && soft[key] > 0 {
 				soft[key]--
 				out.soft++
@@ -3259,12 +3412,95 @@ func classifyLoadErrors(pkgs []*packages.Package) loadErrorSummary {
 			if len(out.sample) < loadErrorSampleSize {
 				out.sample = append(out.sample, e.Pos+": "+e.Msg)
 			}
+			if _, ok := out.first[pkg.PkgPath]; !ok {
+				out.first[pkg.PkgPath] = firstLoadErrorLine(e, softLines)
+				out.failed = append(out.failed, pkg.PkgPath)
+			}
 		}
 	}
+	out.packages = len(paths)
+	sort.Strings(out.failed)
 	if out.hard == 0 {
 		out.sample = softSample
 	}
 	return out
+}
+
+// listEchoesSoft reports a list error that only repeats the package's soft
+// type errors: go list's compile output ("# <package>", then one
+// "<file>:<line>:<col>: <message>" line per error), each line naming a soft
+// type error's file, position and message.
+func listEchoesSoft(msg string, softLines map[string]bool) bool {
+	header, body, ok := strings.Cut(msg, "\n")
+	if !ok || !strings.HasPrefix(header, "# ") {
+		return false
+	}
+	for line := range strings.Lines(body) {
+		if !softEchoLine(line, softLines) {
+			return false
+		}
+	}
+	return true
+}
+
+func softEchoLine(line string, softLines map[string]bool) bool {
+	path, rest, ok := strings.Cut(strings.TrimSpace(line), ".go:")
+	return ok && softLines[filepath.Base(path)+".go:"+rest]
+}
+
+// firstLoadErrorLine is e as one line: for go list's compile output ("# " and
+// the compiler's lines) its first line that is not a soft type error's echo,
+// otherwise the first line of the message, after the position unless that is
+// empty or "-".
+func firstLoadErrorLine(e packages.Error, softLines map[string]bool) loadErrorLine {
+	if header, body, ok := strings.Cut(e.Msg, "\n"); ok && e.Kind == packages.ListError && strings.HasPrefix(header, "# ") {
+		for line := range strings.Lines(body) {
+			if !softEchoLine(line, softLines) {
+				return loadErrorLine{text: strings.TrimSpace(line), loadRelative: true}
+			}
+		}
+	}
+	text, _, _ := strings.Cut(e.Msg, "\n")
+	text = strings.TrimSpace(text)
+	if e.Pos == "" || e.Pos == "-" {
+		return loadErrorLine{text: text}
+	}
+	return loadErrorLine{text: e.Pos + ": " + text, loadRelative: e.Kind == packages.ListError && !filepath.IsAbs(e.Pos)}
+}
+
+// degradedReason is the EnrichResult reason for a load with hard errors: the
+// failed and loaded package counts, the first failed paths, and the first
+// listed package's first error. That line, root and loadDir use sep (the
+// caller passes filepath.Separator) and are read in slash form, so the
+// reason reads the same on every OS. In the line a go list position
+// relative to loadDir becomes relative to root, and root's own prefix is
+// removed wherever it appears; the line is cut at loadErrorLineBytes.
+func (s loadErrorSummary) degradedReason(root, loadDir string, sep rune) string {
+	paths, more := s.failed, ""
+	if len(paths) > loadErrorSampleSize {
+		paths, more = paths[:loadErrorSampleSize], ", ..."
+	}
+	slash := func(p string) string { return strings.ReplaceAll(p, string(sep), "/") }
+	root = slash(root)
+	first := s.first[s.failed[0]]
+	text := slash(first.text)
+	if first.loadRelative {
+		text = strings.TrimPrefix(text, "./")
+		// loadDir is root or a module directory below it (goLoadDir).
+		if rel, ok := strings.CutPrefix(slash(loadDir), root+"/"); ok {
+			text = rel + "/" + text
+		}
+	}
+	text = strings.ReplaceAll(text, root+"/", "")
+	if len(text) > loadErrorLineBytes {
+		cut := loadErrorLineBytes
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut]
+	}
+	return fmt.Sprintf("go/packages: %d of %d packages failed to load (%s%s): %s; compiler links in their files may be missing",
+		len(s.failed), s.packages, strings.Join(paths, ", "), more, text)
 }
 
 func loadErrorKind(kind packages.ErrorKind) string {
