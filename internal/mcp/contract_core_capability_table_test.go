@@ -467,6 +467,7 @@ func contractCoreNonStoreInterfaces() []contractCoreCapName {
 		{"OverlayLayerRecordedEdgeReader", capOf[graph.OverlayLayerRecordedEdgeReader]},
 		{"OverlayLayerScopedNameReader", capOf[graph.OverlayLayerScopedNameReader]},
 		{"OverlayLocalizationIdentityReader", capOf[graph.OverlayLocalizationIdentityReader]},
+		{"OverlayOwnedIdentityLister", capOf[graph.OverlayOwnedIdentityLister]},
 		{"PageRanker", capOf[graph.PageRanker]},
 		{"RecordedEdgeProvider", capOf[graph.RecordedEdgeProvider]},
 		{"RefFactsChainSplitter", capOf[graph.RefFactsChainSplitter]},
