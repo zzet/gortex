@@ -781,12 +781,16 @@ func (c *realController) Reload(ctx context.Context) (json.RawMessage, error) {
 		return nil, err
 	}
 
-	return json.Marshal(map[string]any{
+	out := map[string]any{
 		"added":     result.Added,
 		"removed":   result.Removed,
 		"pending":   result.Pending,
 		"refreshed": result.Refreshed,
-	})
+	}
+	if len(result.Errors) > 0 {
+		out["errors"] = result.Errors
+	}
+	return json.Marshal(out)
 }
 
 // trigramCacheForResponse snapshots the process-wide trigram searcher
