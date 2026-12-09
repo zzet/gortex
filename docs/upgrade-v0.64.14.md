@@ -21,16 +21,22 @@ transfer after checking that the same checkout and configuration still exist.
 
 The daemon's default `edit.ack` mode changes from `full` to `local`. An edit
 now returns once it is committed to disk, the edited file's own view is exact
-and the watcher has admitted the change, instead of waiting for the whole
-admitted patch. Edits that used to hit the three-second publication budget,
-such as a change to a large, widely used file, now return in a few hundred
-milliseconds. The response's `ack_mode` field reports `local`.
+when available and the watcher has admitted the change, instead of waiting for
+the whole admitted patch. A later edit can replace that view first, in which
+case the response reports `readback_exact:false`. Edits that used to hit the
+three-second publication budget, such as a change to a large, widely used file,
+now return in a few hundred milliseconds. The response's `ack_mode` field
+reports `local`.
 
 Agents that read cross-file relations (callers, usages, impact, rename plans)
-immediately after an edit may see them a few seconds stale. To wait for fresh
-relations on one call, send `require_fresh:true`,
-`freshness_scope:"relations"` and an absolute `wait_deadline`; see [Source
-mutation acknowledgement policy](mcp.md#source-mutation-acknowledgement-policy).
+immediately after an edit may see them a few seconds stale. On large files under
+heavy load the lag can be much longer: in our measurement, relations for an edit
+to a large, widely used Go file took 4–16 s to catch up, and `full` mode did
+not shorten that lag; it replied after its three-second cap with relations still
+pending. Agents that need fresh
+relations immediately should send `require_fresh:true`,
+`freshness_scope:"relations"` and an absolute `wait_deadline` with the call; see
+[Source mutation acknowledgement policy](mcp.md#source-mutation-acknowledgement-policy).
 To restore the previous behaviour for every edit, set this in the daemon's
 configuration and restart it:
 
