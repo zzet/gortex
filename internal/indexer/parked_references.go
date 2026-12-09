@@ -27,9 +27,10 @@ import (
 // clearing at batch end, and an aborted batch cannot leave a stale entry that
 // blocks anything.
 //
-// The ledger is in memory. Most restubs also stash the previous target on the
-// edge (graph.StashRestubProvenance), which survives a restart until
-// resolution processes the edge; PersistedParkedReferences reads that.
+// The ledger is in memory. A restub also records the previous target on the
+// edge (graph.StashRestubProvenance, or graph.RecordParkedPrevTo for a JS/TS
+// exact call), which survives a restart until resolution processes the edge;
+// PersistedParkedReferences reads that.
 
 // ParkedReference is one reference a re-index parked on an unresolved
 // placeholder that still waits there.
@@ -230,10 +231,13 @@ func movedPast(g graph.Reader, entries []parkedEntry) map[uint64]bool {
 }
 
 // PersistedParkedReferences returns the references a restub parked off
-// target that resolution has not processed yet, read from the restub stash on
-// the edge (restub_prev_to). Unlike the ledger it survives a restart. It reads
-// only target's own placeholders: its unresolved-name forms and, for a Go
-// function or type with a known module path, its Go module placeholder.
+// target that resolution has not processed yet, read from the previous target
+// the parked edge records (graph.RestubPrevTo). Unlike the ledger it survives
+// a restart. It reads target's own placeholders: its unresolved-name forms
+// and, for a Go function or type with a known module path, its Go module
+// placeholder. A JS/TS reference parks on its caller's spelling instead, so
+// for a JS/TS target it also reads the references that bind through target's
+// module, on a store that indexes them.
 func PersistedParkedReferences(g graph.Store, target *graph.Node, goModule string) []ParkedReference {
 	if g == nil || target == nil {
 		return nil
@@ -242,14 +246,73 @@ func PersistedParkedReferences(g graph.Store, target *graph.Node, goModule strin
 	if spec := goModuleSpec(target, goModule); spec != "" {
 		ids = append(ids, graph.UnresolvedMarker+"extern::"+spec)
 	}
-	if len(ids) == 0 {
+	var out []ParkedReference
+	seen := make(map[ParkedReference]bool)
+	add := func(e *graph.Edge, placeholder string) {
+		if e == nil || graph.RestubPrevTo(e) != target.ID {
+			return
+		}
+		ref := ParkedReference{FromID: e.From, Kind: e.Kind, FilePath: e.FilePath, Line: e.Line, Placeholder: placeholder}
+		if !seen[ref] {
+			seen[ref] = true
+			out = append(out, ref)
+		}
+	}
+	if len(ids) > 0 {
+		for placeholder, incoming := range g.GetInEdgesByNodeIDs(ids) {
+			for _, e := range incoming {
+				add(e, placeholder)
+			}
+		}
+	}
+	for _, e := range jsModuleUnresolvedBindings(g, target) {
+		add(e, e.To)
+	}
+	return out
+}
+
+// jsModuleUnresolvedBindings returns the unresolved edges that bind through
+// the JS/TS module holding target, or through a module that forwards it, as
+// the store's reverse module index keys them (graph.JSBindingModuleMeta). It
+// returns nil for a store without that index: reading it there would
+// enumerate the call graph, and such a store does not outlive the process
+// that holds its ledger.
+func jsModuleUnresolvedBindings(g graph.Store, target *graph.Node) []*graph.Edge {
+	indexed, ok := g.(interface{ JSModuleDependents(string) []*graph.Edge })
+	if !ok || !closureJSTSPath(target.FilePath) {
 		return nil
 	}
-	var out []ParkedReference
-	for placeholder, incoming := range g.GetInEdgesByNodeIDs(ids) {
-		for _, e := range incoming {
-			if e != nil && graph.RestubPrevTo(e) == target.ID {
-				out = append(out, ParkedReference{FromID: e.From, Kind: e.Kind, FilePath: e.FilePath, Line: e.Line, Placeholder: placeholder})
+	var queue []string
+	visited := make(map[string]bool)
+	addFile := func(file string) {
+		if !closureJSTSPath(file) {
+			return
+		}
+		stems := []string{graph.JSModuleStem(file)}
+		if path.Base(stems[0]) == "index" {
+			stems = append(stems, path.Dir(stems[0]))
+		}
+		for _, stem := range stems {
+			if !visited[stem] {
+				visited[stem] = true
+				queue = append(queue, stem)
+			}
+		}
+	}
+	addFile(target.FilePath)
+	var out []*graph.Edge
+	for len(queue) > 0 {
+		stem := queue[0]
+		queue = queue[1:]
+		for _, e := range indexed.JSModuleDependents(stem) {
+			if e == nil {
+				continue
+			}
+			if e.Kind == graph.EdgeReExports || e.Meta[graph.JSForwardsImportMeta] == true {
+				addFile(e.FilePath)
+			}
+			if graph.IsUnresolvedTarget(e.To) {
+				out = append(out, e)
 			}
 		}
 	}

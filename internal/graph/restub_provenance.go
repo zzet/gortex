@@ -22,6 +22,7 @@ const (
 	metaRestubPrevOrigin = "restub_prev_origin"
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
+	metaParkedPrevTo     = "parked_prev_to"
 )
 
 // StashRestubProvenance records e's current target + resolved provenance in its
@@ -100,6 +101,32 @@ func RestubPrevTo(e *Edge) string {
 	if e == nil || e.Meta == nil {
 		return ""
 	}
-	prev, _ := e.Meta[metaRestubPrevTo].(string)
+	if prev, _ := e.Meta[metaRestubPrevTo].(string); prev != "" {
+		return prev
+	}
+	prev, _ := e.Meta[metaParkedPrevTo].(string)
 	return prev
+}
+
+// RecordParkedPrevTo records e's current target as the one it held before a
+// re-index parks it on its caller's own spelling, a JS/TS exact call. Unlike
+// StashRestubProvenance it keeps no provenance to restore and does not mark
+// e as rebound by the incoming pass: the call is resolved again from its
+// import binding, which drops the record (ClearParkedPrevTo). Call it just
+// before rewriting e.To. No-op on a nil edge.
+func RecordParkedPrevTo(e *Edge) {
+	if e == nil {
+		return
+	}
+	if e.Meta == nil {
+		e.Meta = map[string]any{}
+	}
+	e.Meta[metaParkedPrevTo] = e.To
+}
+
+// ClearParkedPrevTo drops the record RecordParkedPrevTo left on e.
+func ClearParkedPrevTo(e *Edge) {
+	if e != nil && e.Meta != nil {
+		delete(e.Meta, metaParkedPrevTo)
+	}
 }
