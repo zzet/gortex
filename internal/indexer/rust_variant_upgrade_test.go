@@ -32,7 +32,8 @@ func (e preVariantEvidence) Extract(path string, src []byte) (*parser.Extraction
 	return res, err
 }
 
-func TestRustVariantAndCargoWarmUpgrade(t *testing.T) {
+func writeRustVariantFixture(t *testing.T) (*config.ConfigManager, config.RepoEntry, *store_sqlite.Store) {
+	t.Helper()
 	root := t.TempDir()
 	for name, contents := range map[string]string{
 		"Cargo.toml":     "[package]\nname = \"demo-package\"\n[lib]\nname = \"demo\"\n",
@@ -50,21 +51,41 @@ func TestRustVariantAndCargoWarmUpgrade(t *testing.T) {
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "index.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
+	return cm, entry, store
+}
+
+func rustVariantPayloadLinked(store *store_sqlite.Store) bool {
+	for _, edge := range store.GetOutEdges("fixture/tests/check.rs::payload") {
+		if edge.Kind == graph.EdgeReferences && edge.To == "fixture/src/lib.rs::Payload.Present.required" {
+			return true
+		}
+	}
+	return false
+}
+
+// The root-manifest dependency pass writes its own Cargo.toml file node. A
+// plain cold index must still carry the library name the resolver reads.
+func TestRustVariantCargoColdIndex(t *testing.T) {
+	cm, entry, store := writeRustVariantFixture(t)
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewRustExtractor())
+	reg.Register(languages.NewTOMLExtractor())
+	_, err := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop()).ReconcileRepoCtx(t.Context(), entry, nil)
+	require.NoError(t, err)
+	require.Equal(t, "demo", store.GetNode("fixture/Cargo.toml").Meta["cargo_library_name"])
+	require.True(t, rustVariantPayloadLinked(store))
+}
+
+func TestRustVariantAndCargoWarmUpgrade(t *testing.T) {
+	cm, entry, store := writeRustVariantFixture(t)
 	reg := parser.NewRegistry()
 	rust, toml := languages.NewRustExtractor(), languages.NewTOMLExtractor()
 	reg.Register(preVariantEvidence{rust})
 	reg.Register(preVariantEvidence{toml})
 	seed := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
-	_, err = seed.ReconcileRepoCtx(t.Context(), entry, nil)
+	_, err := seed.ReconcileRepoCtx(t.Context(), entry, nil)
 	require.NoError(t, err)
-	linked := func() bool {
-		for _, edge := range store.GetOutEdges("fixture/tests/check.rs::payload") {
-			if edge.Kind == graph.EdgeReferences && edge.To == "fixture/src/lib.rs::Payload.Present.required" {
-				return true
-			}
-		}
-		return false
-	}
+	linked := func() bool { return rustVariantPayloadLinked(store) }
 	require.False(t, linked())
 	previous := seed.GetIndexer(entry.Name).FileMtimes()
 	state, ok, err := store.GetRepoIndexState(entry.Name)
