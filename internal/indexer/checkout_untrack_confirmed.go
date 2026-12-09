@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -80,15 +78,7 @@ func (mi *MultiIndexer) commitConfirmedUntrackPayload(
 ) (payload committedRepositoryUntrack, committed bool, err error) {
 	// The reservation already drained admitted workers. Taking the batch
 	// gate now cannot invert their batch-before-repository ordering.
-	for !mi.batchMutationGate.TryRLock() {
-		select {
-		case <-ctx.Done():
-			return payload, false, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	defer mi.batchMutationGate.RUnlock()
-	finishTopology, err := reach.BeginTopologyMutationContext(ctx, mi.graph)
+	finishTopology, err := mi.admitRepositoryTeardown(ctx)
 	if err != nil {
 		return payload, false, err
 	}

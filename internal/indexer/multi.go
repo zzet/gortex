@@ -191,6 +191,9 @@ type MultiIndexer struct {
 	// explicit/global derived runs from interleaving with one another.
 	batchMutationGate sync.RWMutex
 	globalPassMu      sync.Mutex
+	// topologyBatch is the active RunRepositoryTopologyBatch, which repository
+	// teardown joins instead of waiting for it to release batchMutationGate.
+	topologyBatch atomic.Pointer[repositoryTopologyBatch]
 
 	// repoLoads records where each configured repository stands on its way
 	// into repos after a start: queued or running while warmup works on it,
@@ -2257,8 +2260,14 @@ func (mi *MultiIndexer) runMasterResolveNames(names []string) *resolver.ResolveS
 // cross-repo passes starved cross-repo to a standstill (measured: 1,049s for
 // a pass that runs in ~38s uncontended on the same workspace).
 func (mi *MultiIndexer) RunPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func()) error {
+	return mi.runPreEnrichResolve(ctx, scope, onComputeDone, false)
+}
+
+// lanesHeld is for a caller that already holds the lanes of every registered
+// repository (the multi-repository cold index), as in withDeferredRepositoryMutation.
+func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), lanesHeld bool) error {
 	pending := mi.warmResolutionPasses(scope)
-	mi.runDeferredGoModAll()
+	mi.runDeferredGoModAll(lanesHeld)
 	if err := mi.runMasterResolveHookedContext(ctx, scope, true, onComputeDone); err != nil {
 		return err
 	}
@@ -2296,7 +2305,7 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		files = appendUniqueSorted(files, work.frontier...)
 	}
-	mi.runDeferredGoModAll()
+	mi.runDeferredGoModAll(false)
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
@@ -2364,7 +2373,16 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	return finishWarmResolutions(pending)
 }
 
-func (mi *MultiIndexer) runDeferredGoModAll() {
+// afterDeferredGoModSnapshot and beforeDeferredGoModWrite are test
+// observation points: between the drain's registry snapshot and its first
+// repository, and inside one repository's admitted step before it writes.
+// Production leaves both nil.
+var (
+	afterDeferredGoModSnapshot func()
+	beforeDeferredGoModWrite   func(prefix string)
+)
+
+func (mi *MultiIndexer) runDeferredGoModAll(lanesHeld bool) {
 	var memBefore runtime.MemStats
 	runtime.ReadMemStats(&memBefore)
 	started := time.Now()
@@ -2378,12 +2396,23 @@ func (mi *MultiIndexer) runDeferredGoModAll() {
 	sort.Slice(indexers, func(i, j int) bool {
 		return indexers[i].repoPrefix < indexers[j].repoPrefix
 	})
+	if hook := afterDeferredGoModSnapshot; hook != nil {
+		hook()
+	}
 
 	pending := 0
 	for _, idx := range indexers {
-		wasPending := idx.pendingContractReg != nil && !idx.deferredGoModDone
 		repoStart := time.Now()
-		idx.runDeferredGoMod()
+		wasPending := false
+		// The snapshot can name a repository untracked since: its lane is then
+		// closed or reserved, and its dependency nodes must not come back.
+		if err := mi.runDeferredGoModAdmitted(idx, lanesHeld, &wasPending); err != nil {
+			if mi.logger != nil {
+				mi.logger.Info("deferred go.mod drain skipped repository",
+					zap.String("repo_prefix", idx.repoPrefix), zap.Error(err))
+			}
+			continue
+		}
 		elapsed := time.Since(repoStart)
 		if wasPending {
 			pending++
@@ -2413,12 +2442,39 @@ func (mi *MultiIndexer) runDeferredGoModAll() {
 	}
 }
 
+// runDeferredGoModAdmitted drains one repository's go.mod contracts on its
+// stable lane, so an untrack either drains it first or refuses it. Inside a
+// topology batch (warmup, whose drain holds no lane) it runs as a batch member:
+// lane only, since the batch already holds the gate, plus the batch writers'
+// shared side, so a teardown joined to the batch never interleaves with it.
+func (mi *MultiIndexer) runDeferredGoModAdmitted(idx *Indexer, lanesHeld bool, wasPending *bool) error {
+	drain := func() {
+		if hook := beforeDeferredGoModWrite; hook != nil {
+			hook(idx.repoPrefix)
+		}
+		*wasPending = idx.pendingContractReg != nil && !idx.deferredGoModDone
+		idx.runDeferredGoMod()
+	}
+	if batch := mi.topologyBatch.Load(); !lanesHeld && batch != nil && batch.active.Load() {
+		ctx := context.Background()
+		return idx.repositoryMutations().runExclusiveLaneOnlyFor(ctx, OutputEntryDeferredPasses, func() error {
+			batch.writers.RLock()
+			defer batch.writers.RUnlock()
+			return idx.withOutputGeneration(ctx, OutputEntryDeferredPasses, func() error {
+				drain()
+				return nil
+			})
+		})
+	}
+	return mi.withDeferredRepositoryMutation(idx, lanesHeld, drain)
+}
+
 // RunDeferredGoModAll materializes deferred dependency contract nodes for all
 // repositories. Each per-repository drain is idempotent, so warmup can run it
 // while a coordinated bulk load is still open and the normal pre-enrichment
 // path remains a safe fallback for every other caller.
 func (mi *MultiIndexer) RunDeferredGoModAll() {
-	mi.runDeferredGoModAll()
+	mi.runDeferredGoModAll(false)
 }
 
 // runDeferredEnrichPool drains per-repo semantic enrichment through a
