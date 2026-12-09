@@ -749,8 +749,9 @@ func TestAdjacencyKindFilterParitySQLite(t *testing.T) {
 // off, and every page must start from adjacency equal to the store's.
 //
 // A deep run checks every budget x full mode on every fixture and backend.
-// Otherwise each fixture and backend checks one of the four, chosen so every
-// pair of fixture, backend, budget and mode values still meets at least once.
+// Otherwise every fixture runs the production filtered mode (full=false) on
+// both backends, with the budget alternating, and the legacy full mode once,
+// on alternating backends and budgets.
 func TestAdjacencyKindFilterParityMultiPage(t *testing.T) {
 	deep := testenv.Deep(t)
 	budgets, fulls := []string{"", "1"}, []bool{true, false}
@@ -758,12 +759,10 @@ func TestAdjacencyKindFilterParityMultiPage(t *testing.T) {
 		providers := fixtureProviders(t, fixture)
 		for b, sqlite := range []bool{false, true} {
 			backend := map[bool]string{false: "memory", true: "sqlite"}[sqlite]
-			// The memory backend takes variant i mod 4 and SQLite its
-			// complement, so each fixture sees both budgets and both modes.
-			pick := i % 4
-			if b == 1 {
-				pick = 3 - pick
-			}
+			// Filtered mode: budget (i+b) mod 2, so each fixture sees both
+			// budgets across its two backends. Legacy mode: one backend and
+			// budget per fixture, alternating.
+			filteredBudget, legacy := (i+b)%2, b == i%2
 			t.Run(fmt.Sprintf("%s/fixture%d", backend, i), func(t *testing.T) {
 				var reference paritySnapshot
 				t.Run("cache=off", func(t *testing.T) {
@@ -772,8 +771,8 @@ func TestAdjacencyKindFilterParityMultiPage(t *testing.T) {
 				})
 				for bi, budget := range budgets {
 					var modes []bool
-					for fi, full := range fulls {
-						if deep || bi<<1|fi == pick {
+					for _, full := range fulls {
+						if deep || (!full && bi == filteredBudget) || (full && legacy && bi == i%2) {
 							modes = append(modes, full)
 						}
 					}
