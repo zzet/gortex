@@ -45,16 +45,15 @@ func (f *editProbeFakeRestarter) start(context.Context) error {
 // The edit splices the fixture on disk and, unless its receipt is already
 // terminal, holds its ACK until the restart, as a daemon waiting on the
 // receipt would. Status by mutation_id reads committed and pending (or
-// terminal) before the kill and is unknown to the restarted daemon. Sessions
-// opened before the kill (connections 1 and 2) must not be used after it.
+// terminal) before the kill and is unknown to the restarted daemon. The stub
+// does not check which session a frame came on: a frame sent before the kill
+// can be handled after the restart, and a closed pre-kill client refuses calls
+// (client.go). requireFreshSessions checks the sessions the probe holds.
 func editProbeRestartStub(t *testing.T, c Corpus, dir string, terminal bool, restarted *atomic.Bool) func(stubFrame) (any, *rpcError) {
 	disk := editProbeDiskStub(t, c, dir)
 	var committed atomic.Bool
 	return func(frame stubFrame) (any, *rpcError) {
 		args, _ := frame.Params["arguments"].(map[string]any)
-		if frame.Method != "" && restarted.Load() && frame.Connection <= 2 {
-			t.Errorf("pre-kill session %d used after restart: %s", frame.Connection, frame.Method)
-		}
 		switch {
 		case frame.Method == "resources/read":
 			return map[string]any{"contents": []any{map[string]any{"type": "text", "text": `{"total_nodes":1}`}}}, nil
@@ -123,6 +122,15 @@ func runEditProbeRestartCell(t *testing.T, terminal bool, startErr error) (*edit
 	return run, fake, before
 }
 
+// requireFreshSessions checks that after a successful restart the probe's
+// editor and prober are sessions opened after the kill, none of before.
+func requireFreshSessions(t *testing.T, run *editProbeRuntime, before []*socketClient) {
+	t.Helper()
+	if slices.Contains(before, run.editors[0]) || slices.Contains(before, run.states[0].client) {
+		t.Fatal("a session opened before the kill is still in use after the restart")
+	}
+}
+
 func TestEditProbeRestartReopensSessionsAndNeverReusesPreKillAnswers(t *testing.T) {
 	run, fake, before := runEditProbeRestartCell(t, false, nil)
 	record := run.states[0].record
@@ -163,7 +171,8 @@ func TestEditProbeRestartReopensSessionsAndNeverReusesPreKillAnswers(t *testing.
 			t.Fatalf("%s first-correct is not a post-restart answer: %+v %+v", name, value, fromReady)
 		}
 	}
-	if run.editors[0] == before[0] || run.states[0].client == before[1] || len(run.restarted) != 2 {
+	requireFreshSessions(t, run, before)
+	if len(run.restarted) != 2 {
 		t.Fatal("restart did not reopen the editor and prober sessions")
 	}
 	// The killed daemon's committed write is on disk, so restore proceeds.
@@ -177,6 +186,7 @@ func TestEditProbeRestartReopensSessionsAndNeverReusesPreKillAnswers(t *testing.
 // the scenario's first session died with the killed daemon.
 func TestEditProbeRestartClosingReceiptUsesTheReopenedEditor(t *testing.T) {
 	run, _, before := runEditProbeRestartCell(t, false, nil)
+	requireFreshSessions(t, run, before)
 	dead := &Phase{}
 	captureReceipt(t.Context(), run.p, before[0], dead)
 	if len(dead.Stats) != 0 || len(dead.Errors) != 1 || !strings.HasPrefix(dead.Errors[0], "stats receipt: ") {
@@ -190,13 +200,14 @@ func TestEditProbeRestartClosingReceiptUsesTheReopenedEditor(t *testing.T) {
 }
 
 func TestEditProbeRestartRequiresObservedPendingReceipt(t *testing.T) {
-	run, fake, _ := runEditProbeRestartCell(t, true, nil)
+	run, fake, before := runEditProbeRestartCell(t, true, nil)
 	record := run.states[0].record
 	if record.Outcome != "diagnostic_failure" || record.Restart.Qualification != "receipt terminal before kill" || !slices.Contains(record.Errors, "receipt terminal before kill") || len(fake.calls) != 2 {
 		t.Fatalf("terminal receipt passed as a restart: %+v", record)
 	}
+	requireFreshSessions(t, run, before) // the daemon restarted; only the receipt was terminal
 
-	run, _, before := runEditProbeRestartCell(t, false, errors.New("socket never came back"))
+	run, _, before = runEditProbeRestartCell(t, false, errors.New("socket never came back"))
 	record = run.states[0].record
 	if record.Outcome != "diagnostic_failure" || record.Restart.ReadyNS != nil || record.Restart.Downtime.Value != nil || run.editors[0] != before[0] || len(run.restarted) != 0 {
 		t.Fatalf("failed restart reported as measured: %+v", record.Restart)
