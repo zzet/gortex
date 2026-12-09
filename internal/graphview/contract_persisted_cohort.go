@@ -3,7 +3,6 @@ package graphview
 import (
 	"context"
 	"slices"
-	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -133,16 +132,12 @@ func (m *Materializer) OpenPersistedContractCohort(ctx context.Context, selected
 			return nil, graph.ErrContractProjectionStale
 		}
 	}
-	// prune removes a terminally unusable row (a required attachment or source
-	// generation retired): it can only ever refuse from now on, and keeping it
-	// would leak one dead row per deleted checkout or obsolete repo set. The
+	// prune hands a terminally unusable row (a required attachment or source
+	// generation retired) to the store's background writer: it can only ever
+	// refuse from now on. A read never takes the write gate itself. The
 	// delete is compare-and-delete on the loaded content, so a newer
 	// publication that replaced the row since the read survives.
-	prune := func() {
-		pruneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = m.Store.DeleteContractPublishedCohortIfUnchangedContext(pruneCtx, cohort)
-		cancel()
-	}
+	prune := func() { m.Store.QueueContractPublishedCohortPrune(cohort) }
 	historicalCustody := func() error {
 		for _, w := range historical {
 			if w.GenerationID <= 0 {

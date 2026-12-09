@@ -35,6 +35,80 @@ type StoredContractCohortTarget struct {
 	PayloadGeneration int64
 }
 
+// storedCohortWitness and storedCohortTarget are the row's JSON format, with
+// explicit names: renaming a field of the graph types must not silently change
+// what is stored (a row that no longer decodes would only ever refuse).
+type storedCohortWitness struct {
+	GenerationID             int64  `json:"generation_id"`
+	Found                    bool   `json:"found"`
+	RepoPrefix               string `json:"repo_prefix"`
+	CheckoutID               string `json:"checkout_id"`
+	InputVersion             string `json:"input_version"`
+	InputFingerprint         string `json:"input_fingerprint"`
+	PreviousInputVersion     string `json:"previous_input_version"`
+	PreviousInputFingerprint string `json:"previous_input_fingerprint"`
+	Accepted                 bool   `json:"accepted"`
+}
+
+type storedCohortTarget struct {
+	RepoPrefix        string `json:"repo_prefix"`
+	CheckoutID        string `json:"checkout_id"`
+	InputVersion      string `json:"input_version"`
+	InputFingerprint  string `json:"input_fingerprint"`
+	PayloadGeneration int64  `json:"payload_generation"`
+}
+
+func encodeCohortWitnesses(in []graph.ContractInputWitness) ([]byte, error) {
+	out := make([]storedCohortWitness, 0, len(in))
+	for _, w := range in {
+		out = append(out, storedCohortWitness{
+			GenerationID: w.GenerationID, Found: w.Found,
+			RepoPrefix: w.State.RepoPrefix, CheckoutID: w.State.CheckoutID,
+			InputVersion: w.State.InputVersion, InputFingerprint: w.State.InputFingerprint,
+			PreviousInputVersion: w.State.PreviousInputVersion, PreviousInputFingerprint: w.State.PreviousInputFingerprint,
+			Accepted: w.State.Accepted,
+		})
+	}
+	return json.Marshal(out)
+}
+
+func decodeCohortWitnesses(data []byte) ([]graph.ContractInputWitness, error) {
+	var in []storedCohortWitness
+	if err := json.Unmarshal(data, &in); err != nil {
+		return nil, err
+	}
+	out := make([]graph.ContractInputWitness, 0, len(in))
+	for _, w := range in {
+		out = append(out, graph.ContractInputWitness{GenerationID: w.GenerationID, Found: w.Found, State: graph.ContractInputState{
+			RepoPrefix: w.RepoPrefix, CheckoutID: w.CheckoutID,
+			InputVersion: w.InputVersion, InputFingerprint: w.InputFingerprint,
+			PreviousInputVersion: w.PreviousInputVersion, PreviousInputFingerprint: w.PreviousInputFingerprint,
+			Accepted: w.Accepted,
+		}})
+	}
+	return out, nil
+}
+
+func encodeCohortTargets(in []StoredContractCohortTarget) ([]byte, error) {
+	out := make([]storedCohortTarget, 0, len(in))
+	for _, t := range in {
+		out = append(out, storedCohortTarget{RepoPrefix: t.Key.RepoPrefix, CheckoutID: t.Key.CheckoutID, InputVersion: t.Key.InputVersion, InputFingerprint: t.Key.InputFingerprint, PayloadGeneration: t.PayloadGeneration})
+	}
+	return json.Marshal(out)
+}
+
+func decodeCohortTargets(data []byte) ([]StoredContractCohortTarget, error) {
+	var in []storedCohortTarget
+	if err := json.Unmarshal(data, &in); err != nil {
+		return nil, err
+	}
+	out := make([]StoredContractCohortTarget, 0, len(in))
+	for _, t := range in {
+		out = append(out, StoredContractCohortTarget{Key: graph.ContractAttachmentKey{RepoPrefix: t.RepoPrefix, CheckoutID: t.CheckoutID, InputVersion: t.InputVersion, InputFingerprint: t.InputFingerprint}, PayloadGeneration: t.PayloadGeneration})
+	}
+	return out, nil
+}
+
 const contractPublishedCohortSchemaSQL = `
 CREATE TABLE IF NOT EXISTS contract_published_cohorts (
  cohort_key TEXT PRIMARY KEY,
@@ -58,11 +132,11 @@ func (s *Store) SaveContractPublishedCohortContext(ctx context.Context, cohort S
 	if cohort.CohortKey == "" || len(cohort.Witnesses) == 0 || len(cohort.Targets) == 0 {
 		return fmt.Errorf("store: contract cohort persist: empty key, witnesses or targets")
 	}
-	witnesses, err := json.Marshal(cohort.Witnesses)
+	witnesses, err := encodeCohortWitnesses(cohort.Witnesses)
 	if err != nil {
 		return fmt.Errorf("store: contract cohort persist witnesses: %w", err)
 	}
-	targets, err := json.Marshal(cohort.Targets)
+	targets, err := encodeCohortTargets(cohort.Targets)
 	if err != nil {
 		return fmt.Errorf("store: contract cohort persist targets: %w", err)
 	}
@@ -112,6 +186,25 @@ func (s *Store) DeleteContractPublishedCohortIfUnchangedContext(ctx context.Cont
 	return tx.Commit()
 }
 
+// trimContractPublishedCohorts keeps the newest keep rows by publication time.
+func (s *Store) trimContractPublishedCohorts(ctx context.Context, keep int) error {
+	release, err := s.HoldWriteGate(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := s.beginWriteContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contract_published_cohorts WHERE cohort_key IN (
+		SELECT cohort_key FROM contract_published_cohorts ORDER BY published_at DESC, cohort_key LIMIT -1 OFFSET ?)`, keep); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // LatestContractPublishedCohortContext loads the persisted cohort for an exact
 // cohort key (checkout plus sorted repository set). (nil, nil) when none.
 func (s *Store) LatestContractPublishedCohortContext(ctx context.Context, cohortKey string) (*StoredContractCohort, error) {
@@ -137,10 +230,10 @@ func (s *Store) LatestContractPublishedCohortContext(ctx context.Context, cohort
 	cohort.PublishedAt = publishedAt
 	cohort.witnessesRaw = witnessesJSON
 	cohort.targetsRaw = targetsJSON
-	if err := json.Unmarshal([]byte(witnessesJSON), &cohort.Witnesses); err != nil {
+	if cohort.Witnesses, err = decodeCohortWitnesses([]byte(witnessesJSON)); err != nil {
 		return nil, fmt.Errorf("store: contract cohort load witnesses: %w", err)
 	}
-	if err := json.Unmarshal([]byte(targetsJSON), &cohort.Targets); err != nil {
+	if cohort.Targets, err = decodeCohortTargets([]byte(targetsJSON)); err != nil {
 		return nil, fmt.Errorf("store: contract cohort load targets: %w", err)
 	}
 	if len(cohort.Witnesses) == 0 || len(cohort.Targets) == 0 {

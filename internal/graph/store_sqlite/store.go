@@ -129,6 +129,9 @@ type storeCore struct {
 	db           *sql.DB
 	backgroundDB *sql.DB
 	writerDB     *sql.DB
+	// cohortQueue applies persisted contract cohort rows off the publish and
+	// read paths (contract_published_cohort_queue.go).
+	cohortQueue contractCohortQueue
 
 	// readGate is the common admission point of the on-disk reader pools (nil for
 	// in-memory stores, whose single pool has no WAL). The bounded WAL reclaim
@@ -1976,6 +1979,8 @@ func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
 	}
+	// Queued cohort rows are written while the store still accepts writes.
+	s.cohortQueue.close(s)
 	// Before GenerationInvalidationStoreClosed below: caches keyed by this
 	// core stop publishing for it (Closed).
 	if !s.coreless() {

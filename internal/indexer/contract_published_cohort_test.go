@@ -65,6 +65,7 @@ func TestContractPublishedCohortPersistedAtPublish(t *testing.T) {
 	want := contractActorWant{key: "publish-key", seq: 9}
 	c.actors[actor].want = want
 	c.endJob(c.actors[actor], want, viewmetrics.ContractJobPublished, time.Second, batch.Publication)
+	require.NoError(t, f.store.FlushContractPublishedCohorts(t.Context()))
 	key := graph.ContractCohortPersistKey("", []string{"repo-a", "repo-b"})
 	stored, err := f.store.LatestContractPublishedCohortContext(t.Context(), key)
 	require.NoError(t, err)
@@ -80,6 +81,7 @@ func TestContractPublishedCohortPersistedAtPublish(t *testing.T) {
 	want.seq = 10
 	c.actors[actor].want = want
 	c.endJob(c.actors[actor], want, "", time.Second)
+	require.NoError(t, f.store.FlushContractPublishedCohorts(t.Context()))
 	again, err := f.store.LatestContractPublishedCohortContext(t.Context(), key)
 	require.NoError(t, err)
 	require.NotNil(t, again)

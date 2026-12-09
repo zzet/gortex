@@ -1938,15 +1938,9 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 			Witnesses:   owned.Witnesses,
 			Targets:     targets,
 		}
-		// Detached from the job's context (a canceled job must not lose the
-		// row) but bounded: the write gate can be held by another writer, and
-		// an unbounded wait would stall the actor's job slot and shutdown.
-		persistCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := c.options.Store.SaveContractPublishedCohortContext(persistCtx, cohort)
-		cancel()
-		if err != nil && c.options.Logger != nil {
-			c.options.Logger.Warn("contract cohort persist failed", zap.String("actor", a.id.String()), zap.Error(err))
-		}
+		// Queued, not written here: the store's background writer takes the
+		// write gate, so a publish never waits on edits for discovery metadata.
+		c.options.Store.QueueContractPublishedCohort(cohort)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
