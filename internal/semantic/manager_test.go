@@ -222,6 +222,8 @@ type fakeRouter struct {
 	// trustOff reports the (spec, workspace) pairs the build trust gate
 	// refuses; nil refuses none.
 	trustOff func(name, workspace string) bool
+	// started records each ProviderForSpecWorkspace call as spec@workspace.
+	started []string
 }
 
 func (f *fakeRouter) EnabledSpecNames() []string {
@@ -279,6 +281,7 @@ func (f *fakeRouter) ProviderForSpec(name string) (Provider, error) {
 
 func (f *fakeRouter) ProviderForSpecWorkspace(name, workspace string) (Provider, error) {
 	f.calls = append(f.calls, "ProviderForSpecWorkspace:"+name)
+	f.started = append(f.started, name+"@"+workspace)
 	if err, ok := f.providerErrs[name]; ok {
 		return nil, err
 	}
@@ -548,6 +551,40 @@ func TestManager_EnrichAll_ArbitratesRouterDupes(t *testing.T) {
 			t.Fatalf("loser spec was spawned — calls: %v", r.calls)
 		}
 	}
+}
+
+// TestManager_EnrichAll_RefusedSpecFallsThroughPerRepo: a winning spec the
+// build trust gate refuses in one repo gives that repo's language to the
+// next spec, while a repo that trusts it keeps it. The refused spec is never
+// asked to start where it would be refused.
+func TestManager_EnrichAll_RefusedSpecFallsThroughPerRepo(t *testing.T) {
+	mgr := NewManager(Config{Enabled: true, EagerLSP: true}, zap.NewNop())
+	pyreflyProvider := &mockProvider{name: "lsp-pyrefly", languages: []string{"python"}, available: true}
+	tyProvider := &mockProvider{name: "lsp-ty", languages: []string{"python"}, available: true}
+	r := &fakeRouter{
+		specs:      []string{"pyrefly", "ty"},
+		available:  map[string]bool{"pyrefly": true, "ty": true},
+		languages:  map[string][]string{"pyrefly": {"python"}, "ty": {"python"}},
+		priorities: map[string]int{"pyrefly": 6, "ty": 7},
+		providers:  map[string]Provider{"pyrefly": pyreflyProvider, "ty": tyProvider},
+		trustOff: func(name, workspace string) bool {
+			return name == "pyrefly" && workspace == "/tmp/untrusted"
+		},
+	}
+	mgr.SetLSPRouter(r)
+
+	roots := map[string]string{"trusted": "/tmp/trusted", "untrusted": "/tmp/untrusted"}
+	_, _, err := mgr.EnrichAll(graph.New(), roots, EnrichOptions{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"pyrefly@/tmp/trusted", "ty@/tmp/untrusted"}, r.started)
+
+	// With every candidate refused the winner stays, so its own start
+	// reports why it is off; nothing else is started in its place.
+	r.trustOff = func(string, string) bool { return true }
+	r.started = nil
+	_, _, err = mgr.EnrichAll(graph.New(), roots, EnrichOptions{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"pyrefly@/tmp/trusted", "pyrefly@/tmp/untrusted"}, r.started)
 }
 
 // TestManager_EnrichAll_RouterTieBreakerByName — equal priorities tie-
