@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -31,7 +32,7 @@ func resolveRustAssertedArc(g graph.Store, cands *frameworkPassCandidates) int {
 			continue
 		}
 		if !aliasesBuilt {
-			aliases = newRustTypeAliasIndexWithPath(g, rustArcImportEvidence)
+			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
 			aliasesBuilt = true
 		}
 		to, origin, confidence, resolution := graph.UnresolvedMarker+"rust_assert_arc/"+owner+"/"+name, "", 0.0, ""
@@ -57,26 +58,16 @@ func resolveRustAssertedArc(g graph.Store, cands *frameworkPassCandidates) int {
 	return len(batch)
 }
 
-func rustArcImportEvidence(edge *graph.Edge) string {
-	if edge.Meta["rust_use_non_root"] == true {
-		return ""
-	}
-	raw, _ := edge.Meta["rust_source_use_path"].(string)
-	raw = strings.TrimSpace(raw)
-	compact := strings.Join(strings.Fields(raw), "")
-	if strings.HasPrefix(compact, "::") || strings.Contains(compact, "{::") || strings.Contains(compact, ",::") {
-		return "!external::" + raw
-	}
-	return raw
-}
-
 func rustArcInnerMethod(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, owner, name string) *graph.Node {
 	// Arc's inherent API is associated functions, but trait dispatch can
 	// stop at Arc before autoderef. Never guess its common std/blanket
 	// trait methods, or any name with a competing in-repo method.
 	switch name {
-	case "as_ref", "borrow", "cause", "clamp", "clone", "clone_from", "cmp", "deref", "description", "eq", "fmt", "ge", "gt", "hash",
+	case "as_ref", "borrow", "borrow_mut", "cause", "clamp", "clone", "clone_from", "clone_into", "cmp", "deref", "description", "eq", "fmt", "ge", "gt", "hash",
 		"into", "le", "lt", "max", "min", "ne", "partial_cmp", "poll", "poll_next", "source", "to_owned", "to_string", "try_into", "type_id":
+		return nil
+	}
+	if !rustArcImportsIndexed(g, aliases, caller) {
 		return nil
 	}
 	typ := rustNamedTypeInScope(g, aliases, caller, owner)
@@ -97,4 +88,35 @@ func rustArcInnerMethod(g graph.Store, aliases *rustTypeAliasIndex, caller *grap
 		}
 	}
 	return method
+}
+
+// A trait imported from a crate outside the repository can have a blanket
+// impl whose method is found on the Arc before autoderef reaches the inner
+// type, and its methods are not indexed for the competitor check. Accept only
+// std, core and alloc (their wrapper methods are denied by name), local paths
+// and this package's own library.
+func rustArcImportsIndexed(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node) bool {
+	if aliases == nil {
+		return true
+	}
+	key := rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath}
+	if aliases.opaqueUses[key] {
+		return false
+	}
+	library := ""
+	if root, integration := rustIntegrationTestRoot(caller.FilePath); integration {
+		if manifest := g.GetNode(path.Join(root, "Cargo.toml")); manifest != nil && manifest.RepoPrefix == caller.RepoPrefix {
+			library, _ = manifest.Meta["cargo_library_name"].(string)
+		}
+	}
+	for _, use := range aliases.uses[key] {
+		switch head, _, _ := strings.Cut(use.source, "::"); head {
+		case "std", "core", "alloc", "crate", "self", "super":
+		default:
+			if library == "" || head != library {
+				return false
+			}
+		}
+	}
+	return true
 }
