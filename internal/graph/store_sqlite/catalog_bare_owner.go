@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS bare_owner_transitions (
 	reason TEXT NOT NULL DEFAULT '',
 	operator_required INTEGER NOT NULL DEFAULT 0,
 	mutable_receipt TEXT NOT NULL DEFAULT '',
-	new_generation_id INTEGER NOT NULL DEFAULT 0
+	new_generation_id INTEGER NOT NULL DEFAULT 0,
+	staged_target_intent TEXT NOT NULL DEFAULT ''
 ) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS prevent_bare_owner_intent BEFORE INSERT ON tracking_intents
 WHEN NEW.active AND EXISTS (SELECT 1 FROM bare_owner_transitions WHERE source_id=NEW.checkout_id AND phase!='draining')
@@ -71,14 +72,16 @@ type BareOwnerTransition struct {
 	OperatorRequired bool
 	MutableReceipt   string
 	NewGenerationID  int64
+	// StagedTargetIntent is the target's configuration intent this record created, revoked if the transfer never commits.
+	StagedTargetIntent string
 }
 
-const bareOwnerColumns = `observation,transition_id,phase,reason,operator_required,mutable_receipt,new_generation_id`
+const bareOwnerColumns = `observation,transition_id,phase,reason,operator_required,mutable_receipt,new_generation_id,staged_target_intent`
 
 func scanBareOwnerTransition(scan func(...any) error) (BareOwnerTransition, error) {
 	var r BareOwnerTransition
 	var raw string
-	if err := scan(&raw, &r.TransitionID, &r.Phase, &r.Reason, &r.OperatorRequired, &r.MutableReceipt, &r.NewGenerationID); err != nil {
+	if err := scan(&raw, &r.TransitionID, &r.Phase, &r.Reason, &r.OperatorRequired, &r.MutableReceipt, &r.NewGenerationID, &r.StagedTargetIntent); err != nil {
 		return r, err
 	}
 	err := json.Unmarshal([]byte(raw), &r.BareOwnerObservation)
@@ -281,11 +284,16 @@ func validateBareOwnerSource(ctx context.Context, tx *sql.Tx, o BareOwnerObserva
 func (c *Catalog) StageBareOwnerTransition(ctx context.Context, o BareOwnerObservation) (BareOwnerTransition, error) {
 	out := BareOwnerTransition{BareOwnerObservation: o, Phase: BareOwnerDraining}
 	err := c.withTx(ctx, func(tx *sql.Tx) error {
-		if err := validateBareOwnerSource(ctx, tx, o); err != nil {
-			return err
-		}
 		existing, found, err := bareOwnerTransitionRow(ctx, tx, o.Graph.GraphID)
 		if err != nil {
+			return err
+		}
+		if !found {
+			if out.StagedTargetIntent, err = stageBareOwnerTargetIntent(ctx, tx, o); err != nil {
+				return err
+			}
+		}
+		if err := validateBareOwnerSource(ctx, tx, o); err != nil {
 			return err
 		}
 		if found {
@@ -299,10 +307,25 @@ func (c *Catalog) StageBareOwnerTransition(ctx context.Context, o BareOwnerObser
 		if err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, `INSERT INTO bare_owner_transitions(graph_id,repo_prefix,source_id,observation,phase)
-		VALUES(?,?,?,?,?) RETURNING transition_id`, o.Graph.GraphID, o.Graph.RepoPrefix, o.Source.CheckoutID, string(raw), BareOwnerDraining).Scan(&out.TransitionID)
+		return tx.QueryRowContext(ctx, `INSERT INTO bare_owner_transitions(graph_id,repo_prefix,source_id,observation,phase,staged_target_intent)
+		VALUES(?,?,?,?,?,?) RETURNING transition_id`, o.Graph.GraphID, o.Graph.RepoPrefix, o.Source.CheckoutID, string(raw), BareOwnerDraining, out.StagedTargetIntent).Scan(&out.TransitionID)
 	})
 	return out, err
+}
+
+// The target's configuration intent commits with the record, so a refused admission leaves none behind.
+// An intent the target already holds is not the record's to revoke.
+func stageBareOwnerTargetIntent(ctx context.Context, tx *sql.Tx, o BareOwnerObservation) (string, error) {
+	total, _, err := activeConfigIntents(ctx, tx, o.Target.CheckoutID, o.TargetRoot)
+	if err != nil || total > 0 {
+		return "", err
+	}
+	var id string
+	err = tx.QueryRowContext(ctx, `INSERT INTO tracking_intents(intent_id,checkout_id,source_kind,source_locator,active,created_at,revoked_at,last_error)
+		VALUES(lower(hex(randomblob(16))),?,?,?,1,unixepoch(),0,'')
+		ON CONFLICT(checkout_id,source_kind,source_locator) DO UPDATE SET active=1,revoked_at=0,last_error=''
+		RETURNING intent_id`, o.Target.CheckoutID, string(IntentSourceManualConfig), o.TargetRoot).Scan(&id)
+	return id, err
 }
 
 func (c *Catalog) CancelBareOwnerDrain(ctx context.Context, expected BareOwnerTransition) error {
@@ -315,6 +338,11 @@ func (c *Catalog) CancelBareOwnerDrain(ctx context.Context, expected BareOwnerTr
 		}
 		if err := validateBareOwnerSource(ctx, tx, expected.BareOwnerObservation); err != nil {
 			return err
+		}
+		if expected.StagedTargetIntent != "" {
+			if err := execGuardedTx(ctx, tx, "bare owner target intent", `UPDATE tracking_intents SET active=0,revoked_at=unixepoch() WHERE intent_id=? AND active=1`, expected.StagedTargetIntent); err != nil {
+				return err
+			}
 		}
 		return execGuardedTx(ctx, tx, "bare owner drain", `DELETE FROM bare_owner_transitions WHERE graph_id=?`, expected.Graph.GraphID)
 	})

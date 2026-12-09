@@ -327,3 +327,61 @@ func TestBareOwnerBackgroundRetryWaitsForTheOperatorAndStopsAtShutdown(t *testin
 	require.NoError(t, err)
 	require.True(t, now.OperatorRequired)
 }
+
+// A transfer that never commits must not leave the HEAD worktree tracked on its own.
+func TestBareOwnerUncommittedTransferLeavesNoTargetIntent(t *testing.T) {
+	activeTargetIntents := func(t *testing.T, f legacyBareFixture) []string {
+		t.Helper()
+		target, err := f.lc.checkoutByAdminName(t.Context(), FamilyIDFor(f.common), filepath.Base(f.target))
+		require.NoError(t, err)
+		require.NotNil(t, target)
+		intents, err := f.catalog.ListTrackingIntents(t.Context(), target.CheckoutID)
+		require.NoError(t, err)
+		var ids []string
+		for _, intent := range intents {
+			if intent.Active {
+				ids = append(ids, intent.IntentID)
+			}
+		}
+		return ids
+	}
+	refuseAdmission := func(t *testing.T, f legacyBareFixture) {
+		t.Helper()
+		f.lc.repositoryAdmissionMu.Lock()
+		f.lc.repositoryAdmissionsClosed = true
+		f.lc.repositoryAdmissionMu.Unlock()
+		_, ok, err := f.lc.stageBareOwner(t.Context(), 0, f.cm.Global().ReposSnapshot()[0])
+		require.ErrorIs(t, err, graphview.ErrRepositoryAdmissionClosed)
+		require.False(t, ok)
+		f.lc.repositoryAdmissionMu.Lock()
+		f.lc.repositoryAdmissionsClosed = false
+		f.lc.repositoryAdmissionMu.Unlock()
+	}
+	stageAndCancel := func(t *testing.T, f legacyBareFixture) {
+		t.Helper()
+		m, ok, err := f.lc.stageBareOwner(t.Context(), 0, f.cm.Global().ReposSnapshot()[0])
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Len(t, activeTargetIntents(t, f), 1)
+		require.NoError(t, f.catalog.CancelBareOwnerDrain(t.Context(), m))
+	}
+	t.Run("refused admission", func(t *testing.T) {
+		f := newLegacyBareFixture(t, false)
+		refuseAdmission(t, f)
+		require.Empty(t, activeTargetIntents(t, f))
+	})
+	t.Run("cancelled before transfer", func(t *testing.T) {
+		f := newLegacyBareFixture(t, false)
+		stageAndCancel(t, f)
+		require.Empty(t, activeTargetIntents(t, f))
+	})
+	t.Run("pre-existing intent is kept", func(t *testing.T) {
+		f := newLegacyBareFixture(t, false)
+		refuseAdmission(t, f) // allocates the target checkout without staging
+		target, err := f.lc.checkoutByAdminName(t.Context(), FamilyIDFor(f.common), filepath.Base(f.target))
+		require.NoError(t, err)
+		require.NoError(t, f.catalog.UpsertTrackingIntent(t.Context(), store_sqlite.TrackingIntent{IntentID: "kept", CheckoutID: target.CheckoutID, SourceKind: TrackSourceConfig, SourceLocator: f.target, Active: true}))
+		stageAndCancel(t, f)
+		require.Equal(t, []string{"kept"}, activeTargetIntents(t, f))
+	})
+}

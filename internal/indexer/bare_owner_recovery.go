@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"uuid"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitstate"
@@ -288,20 +287,10 @@ func (l *CheckoutLifecycle) stageBareOwner(ctx context.Context, i int, entry con
 	if err != nil {
 		return zero, false, err
 	}
-	hasIntent := false
+	// Staging creates the target's configuration intent in the transfer record's transaction.
 	for _, intent := range intents {
-		if !intent.Active {
-			continue
-		}
-		if intent.SourceKind != TrackSourceConfig || !samePathOrDirectory(intent.SourceLocator, m.entry.Path) {
+		if intent.Active && (intent.SourceKind != TrackSourceConfig || !samePathOrDirectory(intent.SourceLocator, m.entry.Path)) {
 			return zero, false, fmt.Errorf("%w: target checkout has another tracking intent", errBareOwnerMapping)
-		}
-		hasIntent = true
-	}
-	if !hasIntent {
-		err = l.catalog.UpsertTrackingIntent(ctx, store_sqlite.TrackingIntent{IntentID: uuid.NewV7().String(), CheckoutID: target.CheckoutID, SourceKind: TrackSourceConfig, SourceLocator: m.entry.Path, Active: true, CreatedAt: l.clock().Unix()})
-		if err != nil {
-			return zero, false, err
 		}
 	}
 	family, found, err := l.catalog.GetRepositoryFamily(ctx, g.FamilyID)
