@@ -558,7 +558,7 @@ func (idx *Indexer) restubCSharpExtensionBinds(files []string) []string {
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
-	return graph.ApplyEdgeReindexes(idx.graph, batch)
+	return idx.applyParkingReindexes(batch)
 }
 
 // reresolveCSharpGlobalUsingDependents re-resolves the files a

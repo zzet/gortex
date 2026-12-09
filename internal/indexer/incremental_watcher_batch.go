@@ -210,6 +210,7 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 	if len(files) == 0 {
 		return nil, false
 	}
+	inStructuralReplaceWindow("resolverCatchup", files)
 	idx.observeIncrementalCatchup("resolve", files)
 	resolve := batch.publicationStamps().beginPatchLap(patchResolve)
 	resolveRefused := false

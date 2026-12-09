@@ -223,6 +223,11 @@ type deferredPassAttempt struct {
 type Indexer struct {
 	pendingColdManifests *coldManifestCensus
 	deferredAttempt      *deferredPassAttempt
+	// structuralReplace marks a file re-index between its restub and its
+	// re-add, repositoryReindex a whole-repository rebuild
+	// (structural_replace_gate.go).
+	structuralReplace structuralReplaceGate
+	repositoryReindex repositoryReindexGate
 
 	graph graph.Store
 	// primaryWatcherWriteIntent is captured from the original durable store at
@@ -3669,6 +3674,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// this handle's generation after the replacement parse succeeds and
 			// before its first disk write. Immutable payload generations sharing
 			// the prefix remain queryable through their catalog pointers.
+			// From here until the drain returns the repository's rows are
+			// evicted or partly re-added (structural_replace_gate.go).
+			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
+			defer endReplace()
 			if idx.repositoryMutationOwner != nil {
 				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
 			}
@@ -5528,7 +5537,16 @@ func (idx *Indexer) indexFile(
 	var renamedRequireCallers []string
 	deferredResolverCatchup := markerBatch != nil && markerBatch.deferResolverCatchup
 	var oldFTSNodeIDs []string
+	// From the restub in prepareEviction, through the eviction, to the
+	// AddBatch that re-adds the file, a reader can see it half replaced: its
+	// incoming references parked and then its own rows gone. The gate marks
+	// that window for readers that must not act on it
+	// (structural_replace_gate.go); every exit ends it.
+	endReplace := func() {}
+	defer func() { endReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
+		endReplace()
+		endReplace = idx.structuralReplace.begin()
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error
@@ -5587,6 +5605,7 @@ func (idx *Indexer) indexFile(
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
+		inStructuralReplaceWindow("indexFile", []string{graphPath})
 	}
 	flushRenamedRequireCallers := func() {
 		if !resolve || deferredResolverCatchup || idx.resolver == nil || len(renamedRequireCallers) == 0 {
@@ -5676,6 +5695,7 @@ func (idx *Indexer) indexFile(
 			}
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			endReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5708,6 +5728,7 @@ func (idx *Indexer) indexFile(
 			}
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			endReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5904,6 +5925,7 @@ func (idx *Indexer) indexFile(
 		stampReparseLedger(result.Nodes)
 	}
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
+	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	idx.persistConstValues(result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
@@ -6597,7 +6619,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
-	markerBatch.recordDropped(graph.ApplyEdgeReindexes(idx.graph, batch))
+	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)

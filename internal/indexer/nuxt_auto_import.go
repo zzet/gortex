@@ -592,7 +592,7 @@ func (idx *Indexer) parkModuleDependents(deltas []jsModuleDelta, priorForwarders
 			}
 		}
 	}
-	batch.recordDropped(graph.ApplyEdgeReindexes(idx.graph, moves))
+	batch.recordDropped(idx.applyParkingReindexes(moves))
 	return appendUniqueSorted(nil, callers...)
 }
 
