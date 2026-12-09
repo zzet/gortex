@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"encoding/binary"
+	"maps"
 	"sort"
 	"strings"
 
@@ -23,9 +24,11 @@ import (
 // captured resolution is pre-pointed at that target before it enters the
 // graph, so the resolver skips it and only touches genuinely-new edges.
 //
-// Correctness is conservative by construction: a shape that resolved to two
-// different targets (the key cannot tell them apart) is dropped and re-resolved
-// from scratch, and a captured target that no longer exists is ignored. The
+// Correctness is conservative by construction: a shape whose resolved edges
+// differ in target or provenance (the key cannot tell them apart: one call
+// site confirmed by a semantic pass and another left at its heuristic tier
+// share it) is dropped and re-resolved from scratch (reuseBindDiffers), and a
+// captured target that no longer exists is ignored. The
 // reuse therefore can only ever reproduce a prior resolution or fall back to
 // the full resolver — never invent a wrong target.
 
@@ -178,7 +181,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	if !reusableResolvedEdge(e) {
 		poisonReuse(reuse, k) // a bound call shares the key -> never reuse
 	} else if cur, seen := reuse[k]; seen {
-		if cur != nil && cur.to != e.To {
+		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, k) // ambiguous -> never reuse
 		}
 	} else {
@@ -209,7 +212,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 			return
 		}
 		if cur, seen := reuse[ek]; seen {
-			if cur != nil && (cur.to != e.To || cur.jsBindingModule != module || cur.resolution != res) {
+			if cur != nil && (reuseBindDiffers(cur, e, semMeta) || cur.jsBindingModule != module || cur.resolution != res) {
 				poisonReuse(reuse, ek)
 			}
 			return
@@ -235,7 +238,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 		return
 	}
 	if cur, seen := reuse[mk]; seen {
-		if cur != nil && cur.to != e.To {
+		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, mk)
 		}
 		return
@@ -244,6 +247,17 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 		to: e.To, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
 		origin: e.Origin, tier: e.Tier, semanticMeta: semMeta,
 	}
+}
+
+// reuseBindDiffers reports an edge whose bind a key's captured value cannot
+// stand for: another target, or the same target with other provenance
+// (confidence, label, origin, tier or the captured confirmation meta). The
+// key carries no line, so one call site confirmed by a semantic pass and
+// another left at its heuristic tier share it; reusing either bind for both
+// would move the confirmation from one site to the other.
+func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool {
+	return cur.to != e.To || cur.confidence != e.Confidence || cur.confLabel != e.ConfidenceLabel ||
+		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
 // lookupReuseVal finds the captured resolution a freshly extracted pending
