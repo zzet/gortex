@@ -1602,8 +1602,6 @@ func applyExactCallResult(e *graph.Edge, localAny, moduleStemAny any, target *gr
 		e.Meta = make(map[string]any)
 	}
 	e.Meta[graph.JSBindingNameMeta] = localAny
-	// Resolution has processed the call: it is no longer parked.
-	graph.ClearParkedPrevTo(e)
 	if moduleStemAny != nil {
 		e.Meta[graph.JSBindingModuleMeta] = moduleStemAny
 	} else {

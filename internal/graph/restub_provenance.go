@@ -111,9 +111,9 @@ func RestubPrevTo(e *Edge) string {
 // RecordParkedPrevTo records e's current target as the one it held before a
 // re-index parks it on its caller's own spelling, a JS/TS exact call. Unlike
 // StashRestubProvenance it keeps no provenance to restore and does not mark
-// e as rebound by the incoming pass: the call is resolved again from its
-// import binding, which drops the record (ClearParkedPrevTo). Call it just
-// before rewriting e.To. No-op on a nil edge.
+// e as rebound by the incoming pass. Resolution drops the record
+// (ClearParkedPrevTo) when it processes e, on whichever path binds it. Call
+// it just before rewriting e.To. No-op on a nil edge.
 func RecordParkedPrevTo(e *Edge) {
 	if e == nil {
 		return
