@@ -478,6 +478,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result)
 	}
 
+	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
@@ -503,6 +504,9 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				// receiver cannot borrow the enclosing impl's method owner.
 				edge.Meta = map[string]any{"rust_recv_expr": c.selfField}
 				edge.To = "unresolved::rust_self_field/" + c.selfField + "." + c.name
+			} else if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
+				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
+				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
 			} else if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
@@ -575,8 +579,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// Runs after the sentinel so `#[wasm_bindgen] impl Foreign` still
 	// stamps the file even though its annotation edge is dropped here.
 	dropRustImplEdgesWithoutSource(result, implBlockEdges)
-
-	emitRustAssertedFields(root, funcRanges, filePath, src, result)
 
 	// Emit the reference-form edges (construction, trait impls / bounds,
 	// casts, path / static access, derive attributes) the declaration-only

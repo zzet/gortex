@@ -8,24 +8,36 @@ import (
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
+const rustAssertArcBinding = "std-arc:"
+
+type rustAssertArcSite struct {
+	caller, receiver, method string
+	line                     int
+}
+
 // Track immutable, simple lets and field operands of the standard assertions
 // in a function's outer block. In particular, token trees inside other macros
 // and formatting arguments do not prove a read by the test.
-func emitRustAssertedFields(root *sitter.Node, ranges []funcRange, file string, src []byte, result *parser.ExtractionResult) {
-	m := rustAssertionModule{src: src, blocked: map[string]bool{}, funcs: map[string]*sitter.Node{}}
+func emitRustAssertedFields(root *sitter.Node, ranges []funcRange, file string, src []byte, result *parser.ExtractionResult) map[rustAssertArcSite]string {
+	var arcSites map[rustAssertArcSite]string
+	m := rustAssertionModule{src: src, blocked: map[string]bool{}, funcs: map[string]*sitter.Node{}, arcNames: map[string]bool{}}
 	for n := range root.NamedChildren() {
 		name := m.text(n.ChildByFieldName("name"))
 		switch n.Type() {
 		case "use_declaration":
 			m.markNames(m.blocked, n)
+			m.recordArcImport(n.ChildByFieldName("argument"))
 		case "function_item":
 			if _, exists := m.funcs[name]; exists { // e.g. conditional overloads
 				m.funcs[name] = nil
 			} else {
 				m.funcs[name] = n
 			}
-		case "macro_definition", "mod_item":
+		case "macro_definition", "mod_item", "extern_crate_declaration":
 			m.blocked[name] = true
+			if name == "std" || m.text(n.ChildByFieldName("alias")) == "std" {
+				m.stdShadowed = true
+			}
 		}
 	}
 	for fn := range root.NamedChildren() {
@@ -85,10 +97,16 @@ func emitRustAssertedFields(root *sitter.Node, ranges []funcRange, file string, 
 					result.Edges = append(result.Edges, &graph.Edge{From: caller, To: "unresolved::rust_assert_field/" + path,
 						Kind: graph.EdgeReferences, FilePath: file, Line: int(field.StartPoint().Row) + 1,
 						Meta: map[string]any{"via": "rust_assert_field", "rust_field_path": path}})
+				}, func(owner, receiver string, method *sitter.Node) {
+					if arcSites == nil {
+						arcSites = make(map[rustAssertArcSite]string)
+					}
+					arcSites[rustAssertArcSite{caller, receiver, m.text(method), int(method.StartPoint().Row) + 1}] = owner
 				})
 			}
 		}
 	}
+	return arcSites
 }
 
 func rustAssertionType(raw string, shadow map[string]bool) string {
@@ -117,7 +135,7 @@ func (m rustAssertionModule) assertedFieldPath(n *sitter.Node, locals map[string
 		return ""
 	}
 	appendOp := func(base *sitter.Node, op string) string {
-		if path := m.assertedFieldPath(base, locals, shadow, depth+1); path != "" && strings.Count(path, "/") < 12 {
+		if path := m.assertedFieldPath(base, locals, shadow, depth+1); path != "" && !strings.HasPrefix(path, rustAssertArcBinding) && strings.Count(path, "/") < 12 {
 			return path + "/" + op
 		}
 		return ""
@@ -141,6 +159,9 @@ func (m rustAssertionModule) assertedFieldPath(n *sitter.Node, locals map[string
 				return appendOp(fn.ChildByFieldName("value"), "method:"+m.text(method))
 			}
 		}
+		if arc := m.assertedArcConstructor(n, shadow); arc != "" {
+			return rustAssertArcBinding + arc
+		}
 		if local := m.funcs[m.text(fn)]; fn.Type() == "identifier" && local != nil && !shadow[m.text(fn)] && !shadow[""] && len(rustTypeParams(local, m.src)) == 0 {
 			raw := rustAssertionType(rustRawReturnType(local, m.src), shadow)
 			if raw != "" && rustFnQualifiers(local, m.src)["is_async"] == true {
@@ -152,7 +173,7 @@ func (m rustAssertionModule) assertedFieldPath(n *sitter.Node, locals map[string
 	return ""
 }
 
-func (m rustAssertionModule) scanAssertedFields(tree *sitter.Node, args int, locals map[string]string, emit func(string, *sitter.Node)) {
+func (m rustAssertionModule) scanAssertedFields(tree *sitter.Node, args int, locals map[string]string, emit func(string, *sitter.Node), emitArc func(string, string, *sitter.Node)) {
 	// Only inspect the assertion operands. Child token trees (including
 	// closures, blocks and nested macros) need their own scope proof.
 	end := 1
@@ -176,22 +197,33 @@ func (m rustAssertionModule) scanAssertedFields(tree *sitter.Node, args int, loc
 		if prev := tree.Child(i - 1).Type(); prev == "." || prev == "::" {
 			continue
 		}
+		receiver := m.text(root)
+		path := locals[receiver]
+		owner, isArc := strings.CutPrefix(path, rustAssertArcBinding)
 		if i+3 < end {
 			next := tree.Child(i + 3)
-			if next.Type() == "=" || next.Type() == "::" || (next.Type() == "token_tree" && strings.HasPrefix(m.text(next), "(")) {
-				continue // assignment or method call, not a field read
+			if next.Type() == "token_tree" && strings.HasPrefix(m.text(next), "(") {
+				if isArc {
+					emitArc(owner, receiver, field)
+				}
+				continue
+			}
+			if next.Type() == "=" || next.Type() == "::" {
+				continue // assignment or qualified method call, not a field read
 			}
 		}
-		if path := locals[m.text(root)]; path != "" {
+		if path != "" && !isArc {
 			emit(path+"/field:"+m.text(field), field)
 		}
 	}
 }
 
 type rustAssertionModule struct {
-	src     []byte
-	blocked map[string]bool
-	funcs   map[string]*sitter.Node
+	src         []byte
+	blocked     map[string]bool
+	funcs       map[string]*sitter.Node
+	arcNames    map[string]bool
+	stdShadowed bool
 }
 
 func (m rustAssertionModule) text(n *sitter.Node) string {
