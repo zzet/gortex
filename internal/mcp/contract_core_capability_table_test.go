@@ -252,6 +252,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"FileMetaReader", capOf[graph.FileMetaReader], capDropped, capReasonBackend},
 		{"FileMetaPathReader", capOf[graph.FileMetaPathReader], capDropped, "projection retirement reads durable content evidence on the backend, never a request reader"},
 		{"local:FileMetasByPaths+GetFileNodes", capOf[projectionStore], capDropped, capReasonBackend},
+		{"local:AllEdges+AllNodes+EdgeCount+EdgeIdentityRevisions+EdgesByKind+FileMetasByPathsContext+FindNodesByName+FindNodesByNameContaining+GetFileNodes+GetInEdges+GetInEdgesByNodeIDs+GetNode+GetNodeByQualName+GetNodesByIDs+GetOutEdges+GetOutEdgesByNodeIDs+GetRepoNodes+NodeCount+NodesByKind+RepoStats+Stats", capOf[searchCanonicalMetadataReader], capDropped, "the checked search rebind reads canonical file metadata and node rows on s.graph, the serving backend, never through a request reader"},
 		{"local:FilePayloadAbsentContext", capOf[capFilePayloadAbsentContext], capDropped, capReasonBackend + " (canonical deletion proof reads the physical backend's file and node rows)"},
 		{"ConstantValueProjectionReader", capOf[graph.ConstantValueProjectionReader], capDropped, "selected retirement reads checked metadata through the same leased handoff; never forwarded through contract-core request readers"},
 		{"RepoIndexStateReader", capOf[graph.RepoIndexStateReader], capDropped, capReasonBackend},
