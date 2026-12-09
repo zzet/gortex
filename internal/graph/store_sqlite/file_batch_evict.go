@@ -165,6 +165,11 @@ func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictSco
 	}
 
 	ctx := context.Background()
+	if scope == evictAllGenerations {
+		if err := rejectBareOwnerPrefixRemoval(ctx, tx, arg); err != nil {
+			return 0, 0, err
+		}
+	}
 	// The fence goes first, ahead of the no-candidate early commit below, so a
 	// batch of only new files clears the certificate as durably as one that
 	// replaces rows.

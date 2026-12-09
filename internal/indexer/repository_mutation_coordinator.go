@@ -124,6 +124,7 @@ type repositoryMutationCoordinator struct {
 	// hand-built by fixtures leave it false and keep running unfenced.
 	authorityRequired  bool
 	cleanupReservation *byte
+	bareOwner          *bareOwnerFence
 	closed             bool
 	running            bool
 
@@ -169,7 +170,7 @@ func (c *repositoryMutationCoordinator) reconcileObserved(
 		c.mu.Unlock()
 		return nil, errRepositoryMutationCoordinatorClosed
 	}
-	if c.untrackAdmission != nil {
+	if c.bareOwner != nil || c.untrackAdmission != nil {
 		c.mu.Unlock()
 		return nil, errRepositoryUntrackInProgress
 	}
@@ -425,6 +426,10 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 		c.mu.Unlock()
 		return errRepositoryMutationCoordinatorClosed
 	}
+	if c.bareOwner != nil && ctx.Value(bareOwnerRecoveryKey{}) != c.bareOwner {
+		c.mu.Unlock()
+		return graphview.ErrRepositoryAdmissionClosed
+	}
 	if c.untrackAdmission != nil {
 		c.mu.Unlock()
 		return errRepositoryUntrackInProgress
@@ -543,7 +548,7 @@ func (c *repositoryMutationCoordinator) wait(ctx context.Context) error {
 
 func (c *repositoryMutationCoordinator) closeAndWait(ctx context.Context) error {
 	c.mu.Lock()
-	if c.untrackAdmission != nil {
+	if c.bareOwner != nil || c.untrackAdmission != nil {
 		c.mu.Unlock()
 		return errRepositoryUntrackInProgress
 	}
@@ -773,7 +778,7 @@ func (mi *MultiIndexer) TryRepositoryMutationLanesFor(holder OutputMutationEntry
 // the lane's tenant until the release.
 func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry) (func(), bool) {
 	c.mu.Lock()
-	if c.closed || c.untrackAdmission != nil {
+	if c.closed || c.bareOwner != nil || c.untrackAdmission != nil {
 		c.mu.Unlock()
 		return nil, false
 	}
@@ -906,6 +911,11 @@ func (mi *MultiIndexer) detachRepositoryMutationCoordinator(
 	mi.repositoryMutationMu.Lock()
 	defer mi.repositoryMutationMu.Unlock()
 	if mi.repositoryMutations[repoPrefix] != expected {
+		return false
+	}
+	expected.mu.Lock()
+	defer expected.mu.Unlock()
+	if expected.bareOwner != nil {
 		return false
 	}
 	delete(mi.repositoryMutations, repoPrefix)
@@ -1296,6 +1306,7 @@ var outputMutationEntryKinds = map[OutputMutationEntry]OutputGenerationKind{
 // writes. OwnerKey is the serialization identity: two mutations that name the
 // same OwnerKey are mutations of the same output, whichever lane raised them.
 type OutputMutationTarget struct {
+	prefixKey   string
 	Kind        OutputGenerationKind
 	OwnerKey    string
 	RepoPrefix  string
@@ -1337,8 +1348,9 @@ func (t OutputMutationTarget) validate() error {
 }
 
 type outputGenerationOwnerState struct {
-	latest uint64
-	live   int
+	prefixKey string
+	latest    uint64
+	live      int
 }
 
 // OutputGenerationAuthority is the process-wide authority every repository
@@ -1355,6 +1367,7 @@ type OutputGenerationAuthority struct {
 	closed     bool
 	seq        uint64
 	owners     map[string]*outputGenerationOwnerState
+	bareOwners map[string]*bareOwnerWriterFence
 	issued     uint64
 	settled    uint64
 	superseded uint64
@@ -1507,6 +1520,13 @@ type OutputMutationReceipts []*OutputMutationReceipt
 // Begin admits one mutation. It refuses an unregistered entry point, an entry
 // whose declared axis does not match the target, a target that does not name
 // exactly one output generation and owner, and admission after Close.
+func (a *OutputGenerationAuthority) bareOwnerWriter(target OutputMutationTarget) *bareOwnerWriterFence {
+	if gate := a.bareOwners[target.OwnerKey]; gate != nil {
+		return gate
+	}
+	return a.bareOwners[target.prefixKey]
+}
+
 func (a *OutputGenerationAuthority) Begin(
 	ctx context.Context, entry OutputMutationEntry, target OutputMutationTarget,
 ) (*OutputMutationReceipt, error) {
@@ -1532,11 +1552,22 @@ func (a *OutputGenerationAuthority) Begin(
 		a.mu.Unlock()
 		return nil, ErrOutputMutationAuthorityClosed
 	}
+	if target.Kind == OutputGenerationLegacy {
+		fence := a.bareOwnerWriter(target)
+		recovery, _ := ctx.Value(bareOwnerRecoveryKey{}).(*bareOwnerFence)
+		if (fence != nil && (recovery == nil || recovery.writers != fence)) || (fence == nil && recovery != nil && recovery.writers.owns(target)) {
+			a.mu.Unlock()
+			return nil, graphview.ErrRepositoryAdmissionClosed
+		}
+	}
 	a.seq++
 	seq := a.seq
 	state := a.owners[target.OwnerKey]
 	if state == nil {
 		state = &outputGenerationOwnerState{}
+		if target.Kind == OutputGenerationLegacy {
+			state.prefixKey = target.prefixKey
+		}
 		a.owners[target.OwnerKey] = state
 	}
 	state.latest = seq
@@ -1622,7 +1653,7 @@ func (a *OutputGenerationAuthority) openSourceWitness(ctx context.Context, recei
 	if prefix == "" || root == "" {
 		return nil
 	}
-	lease, err := a.leases.AcquireBaseCorpusMutation(ctx, prefix, root)
+	lease, err := a.leases.AcquireBaseCorpusMutationForOwner(ctx, prefix, root, bareOwnerRecoveryDrain(ctx, prefix))
 	if err != nil {
 		if unwitnessedRepository(err) {
 			return a.invalidateSourceWitness(prefix)
@@ -1905,6 +1936,12 @@ func (a *OutputGenerationAuthority) settle(r *OutputMutationReceipt) bool {
 			delete(a.owners, r.target.OwnerKey)
 		}
 	}
+	if fence := a.bareOwnerWriter(r.target); fence != nil && r.target.Kind == OutputGenerationLegacy && !channelClosed(fence.drained) {
+		fence.remaining--
+		if fence.remaining == 0 {
+			close(fence.drained)
+		}
+	}
 	a.settled++
 	if superseded {
 		a.superseded++
@@ -2110,6 +2147,9 @@ func (r *outputStoreIDRegistry) retire(address uintptr, id uint64) {
 
 func legacyOutputTargetFor(output, prefix, root, fallback string) OutputMutationTarget {
 	target := OutputMutationTarget{Kind: OutputGenerationLegacy, RepoPrefix: prefix}
+	if prefix != "" {
+		target.prefixKey = output + "|prefix:" + prefix
+	}
 	if root != "" {
 		if abs, err := filepath.Abs(root); err == nil {
 			root = abs

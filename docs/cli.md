@@ -203,6 +203,15 @@ single worktree can stand in — for example after a `git checkout <sha>` in
 the prefix's existing index and retries on its next pass. A bare entry whose
 HEAD worktree is also configured on its own is skipped in favour of that entry.
 
+If the bare root already owns a published graph, startup or reload verifies the
+Git family and the checkout on its HEAD branch before moving publication
+authority. The graph keeps its ID and prefix. Requests for that graph stay
+pending while Gortex rebuilds the working index and publishes a new committed
+base. A feature checkout must also publish its own current relationship view.
+An independent owner, a detached checkout or an ambiguous mapping cannot
+authorize this transfer. If the recorded mapping changes during recovery,
+restore the original checkout and configuration before retrying.
+
 Every index walk skips worktrees of the same repository nested under the root
 it indexes; checkouts of other repositories and submodules are walked as before.
 
