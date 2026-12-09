@@ -40,7 +40,7 @@ var extractorVersions = map[string]int{
 	// the same change that alters a language's extraction logic, e.g.
 	//   "go": 2,
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
-	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
+	"php":        4,                                      // framework edges and attribute args are emitted in a stable order (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges))
 	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"rust":       7,                                      // retain source imports for trait-object dispatch; decorated fns carry decorated_from_line so a route on an attribute line attributes to its handler; retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
@@ -48,6 +48,9 @@ var extractorVersions = map[string]int{
 	"python":     3,                                      // each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename (was: decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
 	"go":         9,                                      // a method's named receiver and named results get their own nodes; a function-local var x is no package variable (was: grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets)
 	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
+	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
+	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
+	"ruby":       2,                                      // Rails callback edges are emitted in a stable action order
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges
 	"dart":       2,                                      // a type's `implements` clause emits declared implements edges
@@ -56,7 +59,7 @@ var extractorVersions = map[string]int{
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"javascript": 5,                                      // known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding
-	"typescript": 8,                                      // decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations
+	"typescript": 9,                                      // gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations
 	"vue":        2,                                      // embedded JS/TS export bindings (normal script) and shared script-tag parsing
 	"svelte":     2,
 	"astro":      2,
@@ -118,6 +121,7 @@ var extractorSaltExtLang = map[string]string{
 	".htm":    "html",
 	".java":   "java",
 	".rb":     "ruby",
+	".thrift": "thrift",
 	".rs":     "rust",
 	".c":      "c",
 	".h":      "c",
