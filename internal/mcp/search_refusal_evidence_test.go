@@ -85,7 +85,8 @@ func TestRegisteredNativeSearchRefusalEvidenceIsOptIn(t *testing.T) {
 			require.NoError(t, callErr)
 			require.NotNil(t, result)
 			require.True(t, result.IsError, "evidence cannot turn a physical supersession into success")
-			require.Equal(t, "projection not published: superseded", resultText(result))
+			requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
+			require.Contains(t, resultText(result), projectionSuperseded.Error())
 			require.NotNil(t, result.Meta)
 			evidence, present := result.Meta.AdditionalFields["gortex_search_refusal"]
 			if !enabled {
@@ -220,7 +221,8 @@ func TestRegisteredNativeLiteralRefusalEvidenceIdentifiesFinalValidation(t *test
 	require.NoError(t, final.err)
 	require.NotNil(t, final.result)
 	require.True(t, final.result.IsError, "stage evidence never authorizes mutable literal fallback")
-	require.Equal(t, "projection not published: superseded", resultText(final.result))
+	requireReadFreshnessContract(t, final.result, string(ErrCodeProjectionSuperseded))
+	require.Contains(t, resultText(final.result), projectionSuperseded.Error())
 	require.NotNil(t, final.result.Meta)
 	require.Equal(t, map[string]any{"stage": "response.projection_validation", "capture_state": "disabled"}, final.result.Meta.AdditionalFields["gortex_search_refusal"])
 	encoded, err := json.Marshal(final.result)

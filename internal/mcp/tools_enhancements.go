@@ -3607,7 +3607,9 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 		// module gate exists to skip cheaply. Only a language actually present
 		// in the graph can be under-enriched, so only that can lower health.
 		presentInGraph := st.Language != "" && stats.ByLanguage[st.Language] > 0
-		if landed == 0 && presentInGraph {
+		// An unresponsive server landed nothing whatever the counters say:
+		// SymbolsCovered is pre-seeded with symbols an earlier pass stamped.
+		if (landed == 0 || st.Unresponsive) && presentInGraph {
 			inertProviders = append(inertProviders, label)
 			if st.DegradedReason != "" {
 				inertReasons = append(inertReasons, label+": "+st.DegradedReason)

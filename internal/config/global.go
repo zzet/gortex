@@ -134,6 +134,12 @@ type GlobalConfig struct {
 	// Agents carries policy for the agent files Gortex generates.
 	Agents AgentsConfig `mapstructure:"agents" yaml:"agents,omitempty"`
 
+	// LSP carries language server policy that only the user may set: which
+	// servers may run the indexed project's build code, and where. It lives
+	// here, not in a repository's .gortex.yaml, because agent sessions can
+	// write a repository.
+	LSP GlobalLSPConfig `mapstructure:"lsp" yaml:"lsp,omitempty"`
+
 	// configPath stores the file path used for Save(). Set by LoadGlobal or SetConfigPath.
 	configPath string `yaml:"-"`
 	// repoRevision invalidates ConfigManager's root lookup after list edits.
@@ -395,7 +401,7 @@ type GlobalReviewPostConfig struct {
 var knownGlobalTopLevelKeys = map[string]bool{
 	"projects": true, "repos": true, "active_project": true,
 	"exclude": true, "llm": true, "embedding": true, "mcp": true,
-	"daemon": true, "review": true, "semantic": true,
+	"daemon": true, "review": true, "semantic": true, "lsp": true,
 }
 
 // UnknownGlobalKeys returns the top-level keys present in the global config file

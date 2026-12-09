@@ -245,9 +245,6 @@ var agentConfigFiles = [][]string{
 	{".codex", "config.toml"},
 	{".gemini", "settings.json"},
 	{".gortex", "providers.json"},
-	// sourcekit-lsp's own config can change the server's initialization
-	// options. (Build server configs are refused at any depth, below.)
-	{".sourcekit-lsp", "config.json"},
 }
 
 // anyDepthAgentConfig are agent configuration paths refused at any depth
@@ -258,11 +255,59 @@ var anyDepthAgentConfig = [][]string{
 	{".claude", "commands", "**"}, // slash commands, which may pre-approve tools
 	{".claude", "agents", "**"},   // subagent definitions: prompts and tool grants
 	{".claude", "skills", "**"},   // model-invoked skills, which may pre-approve tools
-	// A build server config names a command sourcekit-lsp runs, and the
-	// server discovers one in any directory above an opened Swift file. Also
-	// gated where the server starts and opens files (internal/semantic/lsp).
+	{".agents", "skills", "**"},   // the same skills, as other agents load them
+	{".github", "skills", "**"},
+	{".gemini", "commands", "**"}, // custom commands, which may run shell commands
+}
+
+// languageServerBuildConfig are paths that decide what code a language server
+// Gortex starts will run, refused at every depth with no fixture exemption:
+// Gortex opens files in fixture, example and template trees too, and these
+// servers look for the files in every directory above the one they open.
+// Committed copies of the build files themselves (Package.swift, Gemfile,
+// *.csproj, ...) stay writable; the servers are kept away from uncommitted
+// ones where documents are opened (internal/semantic/lsp build gates).
+var languageServerBuildConfig = [][]string{
+	// sourcekit-lsp: a build server config names a command the server runs;
+	// its own config can lift SwiftPM's sandbox; .swiftpm and .build hold
+	// SwiftPM's configuration (mirrors, registries) and the dependency
+	// checkouts whose manifests it evaluates.
 	{"buildServer.json"},
 	{".bsp", "**"},
+	{".sourcekit-lsp", "**"},
+	{".swiftpm", "**"},
+	{".build", "**"},
+	// rust-analyzer: a workspace rust-analyzer.toml overrides the client's
+	// build settings (build scripts, override commands); cargo config names
+	// the rustc, wrapper and environment cargo runs, in every directory above
+	// the crate; a toolchain file can point rustup at another toolchain
+	// directory whose binaries run.
+	{"rust-analyzer.toml"},
+	{".cargo", "config"},
+	{".cargo", "config.toml"},
+	{"rust-toolchain"},
+	{"rust-toolchain.toml"},
+	// rust-analyzer: a rust-project.json describes a non-Cargo workspace,
+	// including the commands that produce its build data.
+	{"rust-project.json"},
+	// phpactor: its workspace config can include the project's Composer
+	// autoloader, which Gortex turns off.
+	{".phpactor.json"},
+	{".phpactor.yml"},
+	// Python: a server that runs an interpreter (pyright, to read sys.path)
+	// processes the .pth files of that interpreter's site-packages, and
+	// pyrefly also looks for a virtual environment in the project.
+	{"*.pth"},
+	{"pyvenv.cfg"}, // a venv's home = picks the interpreter and stdlib it runs
+	{".venv", "**"},
+	{"venv", "**"},
+	{"site-packages", "**"},
+	// Installed dependency trees a language server loads as code: the
+	// workspace TypeScript server and its plugins, ruby-lsp's composed
+	// bundle, and the Terraform provider binaries terraform-ls starts.
+	{"node_modules", "**"},
+	{".ruby-lsp", "**"},
+	{".terraform", "**"},
 }
 
 // isGortexConfigName reports a leaf Gortex reads as its own config, refused
@@ -284,14 +329,17 @@ func isGortexConfigName(leaf string) bool {
 // is agent or editor configuration that runs commands or adds tools: a file in
 // agentConfigFiles (or under one of its directory patterns) sitting at a
 // project root, anything under an anyDepthAgentConfig directory outside a
-// fixture tree, or a Gortex config name anywhere. A project root is a
+// fixture tree, a languageServerBuildConfig path anywhere, or a Gortex config
+// name anywhere. A project root is a
 // repository or worktree root (it holds a .git entry), the session's checkout
 // (anchors), or a workspace / package root (it holds a manifest such as go.mod
 // or package.json) that is not inside a test-fixture, example or template
 // tree. Names compare case-insensitively, and on Windows a trailing dot or
 // space and an NTFS stream suffix are ignored, as the filesystem does. Copies
-// of such files in fixtures (testdata/.vscode/tasks.json) stay writable: no
-// tool loads them from there.
+// of agent and editor configuration in fixtures (testdata/.vscode/tasks.json)
+// stay writable: no tool loads them from there. Language server build
+// configuration does not get that exemption, since Gortex itself opens fixture
+// files in the servers that read it.
 func agentConfigTarget(path string, anchors ...string) (string, bool) {
 	clean := filepath.Clean(path)
 	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
@@ -309,6 +357,11 @@ func agentConfigTarget(path string, anchors ...string) (string, bool) {
 				return filepath.Join(raw[:start]...)
 			}
 			return vol + string(filepath.Separator) + filepath.Join(raw[:start]...)
+		}
+		for _, pattern := range languageServerBuildConfig {
+			if _, ok := matchAgentConfig(parts, pattern); ok {
+				return c, true
+			}
 		}
 		for _, pattern := range anyDepthAgentConfig {
 			if start, ok := matchAgentConfig(parts, pattern); ok && !inFixtureTree(dirOf(start), anchors) {
