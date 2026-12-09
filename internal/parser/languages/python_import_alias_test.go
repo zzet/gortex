@@ -74,3 +74,40 @@ def go():
 		"unresolved::extern::os.path::join",
 		"`import os.path` binds `os`, so os.path.join resolves through it")
 }
+
+// `from X import a, b as c` emits one EdgeImports per imported name, on the
+// line that names it, in the extern form a call through the binding uses.
+// Without it the import line had no edge to the symbol, so rename_symbol
+// left it unchanged and broke the importer.
+func TestPyImports_FromImportEmitsOneEdgePerName(t *testing.T) {
+	src := []byte(`from common import ea_zones, region_at
+from shop.pricing import (
+    apply_discount as ad,
+    Cart,
+)
+from numpy import *
+`)
+	result, err := NewPythonExtractor().Extract("scripts/bestiary.py", src)
+	require.NoError(t, err)
+
+	got := map[string]int{}
+	var aliased *graph.Edge
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeImports) {
+		got[e.To] = e.Line
+		if e.Alias != "" {
+			aliased = e
+		}
+	}
+	assert.Equal(t, map[string]int{
+		"unresolved::import::common":                                      1,
+		"unresolved::extern::common.ea_zones::ea_zones":                   1,
+		"unresolved::extern::common.region_at::region_at":                 1,
+		"unresolved::import::shop.pricing":                                2,
+		"unresolved::extern::shop.pricing.apply_discount::apply_discount": 3,
+		"unresolved::extern::shop.pricing.Cart::Cart":                     4,
+		"unresolved::import::numpy":                                       6,
+	}, got)
+	require.NotNil(t, aliased)
+	assert.Equal(t, "ad", aliased.Alias)
+	assert.Equal(t, "ad", aliased.Meta["import_alias"])
+}

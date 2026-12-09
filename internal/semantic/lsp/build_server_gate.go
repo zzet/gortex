@@ -196,36 +196,46 @@ func (p *Provider) gatesBuildServers() bool {
 	return isSourceKitServer(p.specName(), p.command, p.args) || slices.Contains(p.languages, "swift")
 }
 
-// localBuildServerRefusal applies the spawn-time decision to this provider —
+// localBuildServerRefusal applies the spawn-time decisions to this provider —
 // the primary root and every additional workspace folder it advertises to the
-// server — and logs the first refusal per root at warn level.
-func (p *Provider) localBuildServerRefusal(root string) (string, bool) {
-	if !p.gatesBuildServers() {
-		return "", false
-	}
-	for _, r := range append([]string{root}, p.workspaceFolders...) {
-		if cfg := rootBuildServerConfig(r); cfg != "" {
-			reason := buildServerRefusalReason(cfg)
-			p.warnBuildServerRefusal(r, reason)
-			return reason, true
+// server: the build server gate (a Build Server Protocol config at the root),
+// then the build trust gate (build_trust_gate.go). The first refusal per root
+// is logged at warn level. err wraps the refusing gate's sentinel.
+func (p *Provider) localBuildServerRefusal(root string) (string, error) {
+	roots := append([]string{root}, p.workspaceFolders...)
+	if p.gatesBuildServers() {
+		for _, r := range roots {
+			if cfg := rootBuildServerConfig(r); cfg != "" {
+				reason := buildServerRefusalReason(cfg)
+				p.warnBuildServerRefusal(r, reason)
+				return reason, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+			}
 		}
 	}
-	return "", false
+	for _, r := range roots {
+		if reason, refused := p.buildTrustRefusal(r, ""); refused {
+			return reason, fmt.Errorf("%w: %s", ErrUntrustedBuild, reason)
+		}
+	}
+	return "", nil
 }
 
-// documentBuildServerRefusal applies the per-document decision before absPath
-// is opened on a running server. memo may be nil.
-func (p *Provider) documentBuildServerRefusal(root, absPath string, memo map[string]string) (string, bool) {
-	if !p.gatesBuildServers() {
-		return "", false
+// documentBuildServerRefusal applies the per-document decisions before
+// absPath is opened on a running server: a Build Server Protocol config in
+// its directory chain, then build files that are not committed. memo (may be
+// nil) caches the build server finds for one pass.
+func (p *Provider) documentBuildServerRefusal(root, absPath string, memo map[string]string) error {
+	if p.gatesBuildServers() {
+		if cfg := buildServerConfigInAncestors(root, absPath, memo); cfg != "" {
+			reason := buildServerRefusalReason(cfg)
+			p.warnBuildServerRefusal(root, reason)
+			return fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+		}
 	}
-	cfg := buildServerConfigInAncestors(root, absPath, memo)
-	if cfg == "" {
-		return "", false
+	if reason, refused := p.buildTrustRefusal(root, absPath); refused {
+		return fmt.Errorf("%w: %s", ErrUntrustedBuild, reason)
 	}
-	reason := buildServerRefusalReason(cfg)
-	p.warnBuildServerRefusal(root, reason)
-	return reason, true
+	return nil
 }
 
 // warnBuildServerRefusal logs the first refusal per workspace root.

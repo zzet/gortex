@@ -420,7 +420,7 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 		if closeErr != nil {
 			return nil, closeErr
 		}
-		return newTransformPipeline(configs[file.RepoPrefix].Transforms, options.Registry, options.Logger).run(rel, raw), ctx.Err()
+		return newTransformPipeline(configs[file.RepoPrefix].Transforms, options.Registry, options.Logger).withCppIgnoreMacros(configs[file.RepoPrefix].CppIgnoreMacros).run(rel, raw), ctx.Err()
 	}
 	read := func(ctx context.Context, file ContractFollowupFile) (ContractAcceptedSource, error) {
 		accepted, err := readDisk(ctx, file)
