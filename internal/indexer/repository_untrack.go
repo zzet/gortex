@@ -152,6 +152,12 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	if ownerErr != nil {
 		return 0, 0, ownerErr
 	}
+	// Deferred semantic enrichment runs outside the lane drained above.
+	// Withdraw it before the purge so it cannot write the repository back;
+	// this waits for an in-flight write, not for the enrichment's compute.
+	if committed == nil {
+		idxSnapshot.withdrawDeferredEnrichment()
+	}
 
 	// The lane is already closed, so admission keeps the historical
 	// wait-until-admitted contract rather than leaving a closed lane with no
