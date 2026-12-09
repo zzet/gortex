@@ -59,6 +59,13 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("rust_asserted_fields_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 3, "toml": 2})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust", "toml"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous assertion field extraction must restage Rust and TOML: got %v, want %v", got, want)
+		}
+	})
+
 	t.Run("only_behind_langs", func(t *testing.T) {
 		stored := map[string]int{"go": 1, "python": 2, "ruby": 1}
 		current := map[string]int{"go": 2, "python": 2, "ruby": 1, "rust": 3, "lua": 1}
@@ -303,7 +310,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@4"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@8"; got != want {
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@10"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
