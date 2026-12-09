@@ -53,6 +53,7 @@ func assertNamesTextCapability(t *testing.T, res *mcplib.CallToolResult) {
 // bytes would have matched.
 func TestSearchTextRefusesAViewOfACommittedTree(t *testing.T) {
 	stack := newRefStack(t)
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
 
 	res, err := stack.call(t, "search_text", refSelector("git_ref", "refs/heads/feature"),
 		map[string]any{"query": "func Keeper"}, stack.srv.handleSearchText)
@@ -85,6 +86,7 @@ func TestSearchTextRefusesAViewOfACommittedTree(t *testing.T) {
 // handler — with the same code, naming the same capability.
 func TestSearchTextRefusalIsTheCapabilityEvaluationsRefusal(t *testing.T) {
 	stack := newRefStack(t)
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
 
 	required, err := stack.call(t, "search_text", refSelector("git_ref", "refs/heads/feature"),
 		map[string]any{"query": "func Keeper", requireCompleteArgName: true}, stack.srv.handleSearchText)

@@ -80,14 +80,14 @@ def go():
 // Without it the import line had no edge to the symbol, so rename_symbol
 // left it unchanged and broke the importer.
 func TestPyImports_FromImportEmitsOneEdgePerName(t *testing.T) {
-	src := []byte(`from common import ea_zones, region_at
+	src := []byte(`from common import all_rates, rate_at
 from shop.pricing import (
     apply_discount as ad,
     Cart,
 )
 from numpy import *
 `)
-	result, err := NewPythonExtractor().Extract("scripts/bestiary.py", src)
+	result, err := NewPythonExtractor().Extract("scripts/billing.py", src)
 	require.NoError(t, err)
 
 	got := map[string]int{}
@@ -100,8 +100,8 @@ from numpy import *
 	}
 	assert.Equal(t, map[string]int{
 		"unresolved::import::common":                                      1,
-		"unresolved::extern::common.ea_zones::ea_zones":                   1,
-		"unresolved::extern::common.region_at::region_at":                 1,
+		"unresolved::extern::common.all_rates::all_rates":                 1,
+		"unresolved::extern::common.rate_at::rate_at":                     1,
 		"unresolved::import::shop.pricing":                                2,
 		"unresolved::extern::shop.pricing.apply_discount::apply_discount": 3,
 		"unresolved::extern::shop.pricing.Cart::Cart":                     4,

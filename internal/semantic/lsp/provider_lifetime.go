@@ -48,6 +48,7 @@ func (p *Provider) callCurrentClient(method string, params, result any) error {
 		return err
 	}
 	err = client.Call(method, params, result)
+	p.reqStats.noteContentModified(err)
 	p.reqStats.countAnswer(err)
 	return err
 }

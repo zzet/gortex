@@ -150,7 +150,12 @@ type Router struct {
 	closeErr     error
 	closeErrors  map[*Provider]error
 	providers    map[providerKey]*routedProvider // (spec.Name, workspace) → cached provider
-	enabled      map[string]*ServerSpec          // spec.Name → spec marked enabled by config (no spawn until For/ForSpec)
+	// searchPaths keeps the script-import directories an enrichment pass
+	// derived per (spec, workspace) (ServerSpec.ScriptSearchPathOptions), so
+	// a provider started later for the same key, after an idle reap or LRU
+	// eviction, initializes with them instead of waiting for the next pass.
+	searchPaths map[providerKey][]string
+	enabled     map[string]*ServerSpec // spec.Name → spec marked enabled by config (no spawn until For/ForSpec)
 
 	// limits — zero means "no limit / no reaping". maxAlive is guarded by
 	// r.mu; SetMaxAlive mutates it at runtime (batch enrichment raises the
@@ -583,9 +588,23 @@ func (r *Router) ForSpec(spec *ServerSpec) (*Provider, error) {
 
 // ForSpecWorkspace returns the provider for a named spec under the
 // given workspace root, spawning it on first call. The (spec,
-// workspace) tuple uniquely identifies the cached Provider.
+// workspace) tuple uniquely identifies the cached Provider. The result
+// is not pinned, so eviction may close it at any time; a caller that
+// drives the server through a request uses AcquireSpecWorkspace.
 func (r *Router) ForSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, error) {
 	return r.forSpecWorkspace(spec, workspace, false)
+}
+
+// AcquireSpecWorkspace is ForSpecWorkspace pinned for one request: the LRU
+// evictor, idle reaper and checkout eviction all skip the provider until
+// release is called, so a request never has its server closed under it. The
+// release is idempotent. An error pins nothing and returns no release.
+func (r *Router) AcquireSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, func(), error) {
+	p, err := r.forSpecWorkspace(spec, workspace, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, sync.OnceFunc(func() { r.ReleaseSpecWorkspace(spec.Name, workspace) }), nil
 }
 
 // providerStart is a provider start in progress for one providerKey. done
@@ -732,6 +751,19 @@ func (r *Router) forSpecWorkspace(spec *ServerSpec, workspace string, pin bool) 
 	p.sweepMode = r.enrichSweepMode
 	p.opensDocs = resolveOpensDocs(r.enrichOpenDocs, spec)
 	p.maxParallel = resolveMaxParallel(r.enrichMaxParallel, spec.MaxParallel)
+	if spec.ScriptSearchPathOptions != nil {
+		r.mu.Lock()
+		p.searchPaths = r.searchPaths[key]
+		r.mu.Unlock()
+		p.rememberSearchPaths = func(dirs []string) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.searchPaths == nil {
+				r.searchPaths = make(map[providerKey][]string)
+			}
+			r.searchPaths[key] = dirs
+		}
+	}
 	// ruby-lsp (and any spec opting in) runs a `bundle install` for a composed
 	// bundle on spawn unless BUNDLE_GEMFILE is set; point it at the workspace's
 	// own Gemfile when present so enrichment skips that install.

@@ -63,6 +63,12 @@ type backgroundCheckpointCoordination struct {
 	generationLease generationBulkCheckpointLease
 	boundGeneration int64
 	active          *backgroundCheckpointAttempt
+
+	// foregroundGate serializes bulk durability checkpoints. While one holds
+	// it, foregroundReserved refuses new background attempts; the WAL copy
+	// pacer also reads it (without mu) to stop pausing a pass it would delay.
+	foregroundGate     sqliteWriteGate
+	foregroundReserved atomic.Bool
 }
 
 type storeCore struct {
@@ -119,9 +125,10 @@ type storeCore struct {
 	// fence transaction, seal, writer drain) this store ran; a fenced
 	// continuation skips them (RetirePayloadGenerationQuantumFenced).
 	retirementPreambles atomic.Int64
-	// backgroundCheckpoint coordinates the periodic PASSIVE worker with the
-	// generation-scoped bulk owner before either touches the physical writer.
-	// It lives on the shared core so every AtGeneration handle sees one token.
+	// backgroundCheckpoint coordinates the periodic PASSIVE worker and reclaim
+	// with the generation-scoped bulk owner and the final bulk durability
+	// checkpoint before any of them touches the physical writer. It lives on
+	// the shared core so every AtGeneration handle sees one token.
 	backgroundCheckpoint backgroundCheckpointCoordination
 	// The interactive and background readers have separate connection limits.
 	// The writer remains capped at one. Memory stores share one max-one
@@ -1249,7 +1256,8 @@ var errGenerationBulkCheckpointCoordination = errors.New("store_sqlite: generati
 
 // beginBackgroundCheckpointAttempt registers the one background checkpoint
 // attempt. It is refused (errWALCheckpointDeferredBulk) while a generation
-// bulk window holds the lease or another attempt runs, and — for a yielding
+// bulk window holds the lease, (errWALCheckpointInFlight) while another
+// attempt runs or a bulk durability checkpoint is reserved, and — for a yielding
 // attempt with a build-lane predicate installed — while a mutation cycle holds
 // the lane (errWALCheckpointYieldedToCycle); a yielding attempt is also
 // cancelled with that cause when a cycle takes the lane (see
@@ -1284,9 +1292,10 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 
 	coordination := &s.backgroundCheckpoint
 	coordination.mu.Lock()
-	if (coordination.generationLease != 0 && !overridesLease) || coordination.active != nil {
+	reserved := coordination.foregroundReserved.Load()
+	if reserved || (coordination.generationLease != 0 && !overridesLease) || coordination.active != nil {
 		refusal := errWALCheckpointDeferredBulk
-		if coordination.generationLease == 0 || overridesLease {
+		if reserved || coordination.generationLease == 0 || overridesLease {
 			refusal = errWALCheckpointInFlight
 		}
 		coordination.mu.Unlock()
@@ -1332,6 +1341,44 @@ func (s *Store) finishBackgroundCheckpointAttempt(attempt *backgroundCheckpointA
 		coordination.mu.Unlock()
 		close(attempt.done)
 	})
+}
+
+// reserveForegroundCheckpoint admits one bulk durability checkpoint: it
+// refuses new background attempts, then waits for the active one (if any) to
+// finish without cancelling it. A background PASSIVE or reclaim pass holds the
+// WAL checkpoint lock until it returns, so a TRUNCATE started beside it only
+// sees SQLITE_BUSY; cancelling the pass instead would throw away the backfill
+// it already copied. The reserved flag also makes the copy pacer stop pausing
+// or budgeting that pass, so the wait is the pass's own copy time. It is taken
+// before writeMu, so the attempt can still finish its writer-gated steps.
+// On error the reservation is not held.
+func (s *Store) reserveForegroundCheckpoint(ctx context.Context) error {
+	coordination := &s.backgroundCheckpoint
+	if err := coordination.foregroundGate.LockContext(ctx); err != nil {
+		return err
+	}
+	coordination.mu.Lock()
+	coordination.foregroundReserved.Store(true)
+	attempt := coordination.active
+	coordination.mu.Unlock()
+	if attempt == nil {
+		return nil
+	}
+	select {
+	case <-attempt.done:
+		return nil
+	case <-ctx.Done():
+		s.releaseForegroundCheckpoint()
+		return ctx.Err()
+	}
+}
+
+func (s *Store) releaseForegroundCheckpoint() {
+	coordination := &s.backgroundCheckpoint
+	coordination.mu.Lock()
+	coordination.foregroundReserved.Store(false)
+	coordination.mu.Unlock()
+	coordination.foregroundGate.Unlock()
 }
 
 func (s *Store) runBackgroundCheckpointAttempt(run func(context.Context) (complete, retry bool)) (complete, retry bool) {

@@ -193,6 +193,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			idx.deletionReparsePaths[idx.prefixPath(idx.relKey(path))] = struct{}{}
 		}
 		defer func() { idx.deletionReparsePaths = nil }()
+		// A delete-then-add rename evicts the old path here and re-adds its
+		// rows under the new path later in this pass: mark that gap
+		// (structural_replace_gate.go).
+		endReplace := idx.structuralReplace.begin()
+		defer endReplace()
 	}
 	deleteTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "graph_delete",
 		zap.Int("deleted_files", len(deletedFiles)))
@@ -1357,6 +1362,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	if _, fold := idx.foldsResolutionFence(markerBatch); fold && slices.ContainsFunc(stages, func(s *incrementalBatchStage) bool { return closureJSTSPath(s.graphPath) }) {
 		fenceBeforeWrite = func() error { return idx.ensureResolutionFenced(markerBatch) }
 	}
+	// From the restub below, which parks incoming references and records
+	// them (parked_references.go), through the eviction to the AddBatch that
+	// re-adds these files, a reader can see them half replaced. The gate
+	// marks that window (structural_replace_gate.go).
+	endReplace := idx.structuralReplace.begin()
+	defer endReplace()
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {
 		idx.bindingWriteErr = err
@@ -1401,10 +1412,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	} else {
 		keep = keptCarriedEdges(carried, view, nodes)
 	}
+	idx.noteStdlibStubCandidates(&view, append(append([]string(nil), paths...), legacyPaths...)...)
 	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
 		idx.bindingWriteErr = err
 		return
 	}
+	inStructuralReplaceWindow("structuralBatch", paths)
 	idx.applyLap("evict")
 	// The carried in-edges ride the same AddBatch as the fresh payload: the
 	// eviction above deletes every edge incident to a doomed node, including
@@ -1421,6 +1434,8 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		}
 	}
 	idx.addIncrementalNodes(nodes, append(edges, carried...), markerBatch)
+	endReplace()
+	inStructuralReplaceWindow("structuralBatchAdded", paths)
 	idx.restateUnchangedContracts(stages)
 	idx.applyLap("add_batch")
 	idx.relinkImportNodesToModules(nodes)
@@ -2329,6 +2344,7 @@ func restubIncomingRefsFromViewWithFence(
 		}
 	}
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, reindexes))
+	recordParkedReferences(g, reindexes)
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
@@ -3499,6 +3515,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		idx.deleteSymbolFTS(ftsNodeIDs)
 		idx.deleteRefFactsForFiles(idx.repoPrefix, graphPaths)
 		idx.clearIncrementalContent(graphPaths)
+		idx.noteStdlibStubCandidates(&view, graphPaths...)
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {

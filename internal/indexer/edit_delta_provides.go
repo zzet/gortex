@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -22,16 +24,108 @@ import (
 // index: the delta re-derives its changed files, and a row it restates for
 // another source (a claimed source whose target moved) keeps the reference's
 // name and its provides_for binding, which are all the index reads.
+//
+// Over a dirty chain the kept rows hold every provides edge below the chain,
+// including those whose source no layer there places, indexed by the paths
+// they name. A delta revisits only the kept rows the layers above that stack
+// (the chain's and its own) speak for, adds the edges those layers carry from
+// their edge scans, and places only those sources through its own view: a
+// chain layer can place a source outside the paths it covers, and reading the
+// chain's paths through the view's adjacency costs a read per node on every
+// save.
 
 type providesRow struct {
 	edge *graph.Edge
-	repo string
+	repo string // empty when the stack does not place the source
 	file string // the source node's file
 }
 
-func cachedEditDeltaProvides(key string) ([]providesRow, bool) {
+// providesStack is a stack's kept provides answer. With an index, rows hold
+// every provides edge of the stack (an unplaced source's with an empty repo),
+// sorted by recorded path; without one they hold the placed rows alone, which
+// a chained delta cannot compose.
+type providesStack struct {
+	rows  []providesRow
+	index *providesIndex
+}
+
+func (s providesStack) complete() bool { return s.index != nil }
+
+// providesIndex is a complete stack's rows as a chained delta reads them. It
+// is immutable once built and shared by every delta over the stack.
+type providesIndex struct {
+	byRepo   map[string][]*graph.Edge // placed rows by repository, read-only
+	repoPos  []int32                  // a row's position in byRepo, -1 unplaced
+	bySource []int32                  // rows by their source's path key; nil when it is every row's recorded path
+	byTarget []int32                  // rows by their target's path key
+	unplaced []int32
+}
+
+// newProvidesStack indexes every provides edge of a stack, each placed there.
+func newProvidesStack(rows []providesRow) providesStack {
+	slices.SortFunc(rows, func(a, b providesRow) int { return strings.Compare(a.edge.FilePath, b.edge.FilePath) })
+	x := &providesIndex{byRepo: make(map[string][]*graph.Edge), repoPos: make([]int32, len(rows))}
+	sources := make([]string, len(rows))
+	targets := make([]string, len(rows))
+	sameSource := true
+	for i, row := range rows {
+		if row.repo == "" {
+			x.repoPos[i] = -1
+			x.unplaced = append(x.unplaced, int32(i))
+		} else {
+			x.repoPos[i] = int32(len(x.byRepo[row.repo]))
+			x.byRepo[row.repo] = append(x.byRepo[row.repo], row.edge)
+		}
+		sources[i], targets[i] = providesSourceKey(row), providesTargetKey(row)
+		if sources[i] != row.edge.FilePath {
+			sameSource = false
+		}
+	}
+	for repo, edges := range x.byRepo {
+		x.byRepo[repo] = edges[:len(edges):len(edges)]
+	}
+	order := func(keys []string) []int32 {
+		out := make([]int32, len(keys))
+		for i := range out {
+			out[i] = int32(i)
+		}
+		slices.SortFunc(out, func(a, b int32) int { return strings.Compare(keys[a], keys[b]) })
+		return out
+	}
+	if !sameSource {
+		x.bySource = order(sources)
+	}
+	x.byTarget = order(targets)
+	return providesStack{rows: rows, index: x}
+}
+
+func providesSourceKey(row providesRow) string { return graph.IdentityPathKey(row.edge.From) }
+func providesTargetKey(row providesRow) string { return graph.IdentityPathKey(row.edge.To) }
+
+// touched appends the positions of the rows whose recorded path, source key
+// or target key is one of keys.
+func (s providesStack) touched(keys map[string]struct{}, out []int32) []int32 {
+	rows := s.rows
+	for key := range keys {
+		for i := sort.Search(len(rows), func(i int) bool { return rows[i].edge.FilePath >= key }); i < len(rows) && rows[i].edge.FilePath == key; i++ {
+			out = append(out, int32(i))
+		}
+		for _, by := range []struct {
+			order []int32
+			key   func(providesRow) string
+		}{{s.index.bySource, providesSourceKey}, {s.index.byTarget, providesTargetKey}} {
+			order := by.order
+			for i := sort.Search(len(order), func(i int) bool { return by.key(rows[order[i]]) >= key }); i < len(order) && by.key(rows[order[i]]) == key; i++ {
+				out = append(out, order[i])
+			}
+		}
+	}
+	return out
+}
+
+func cachedEditDeltaProvides(key string) (providesStack, bool) {
 	if editDeltaBudget.Limit() <= 0 {
-		return nil, false
+		return providesStack{}, false
 	}
 	editDeltaStackReg.mu.Lock()
 	defer editDeltaStackReg.mu.Unlock()
@@ -39,15 +133,20 @@ func cachedEditDeltaProvides(key string) ([]providesRow, bool) {
 		touchStackLRULocked(key)
 		return entry.provides, true
 	}
-	return nil, false
+	return providesStack{}, false
 }
 
+// storeEditDeltaProvides keeps the placed rows alone (an incomplete stack).
 func storeEditDeltaProvides(key string, rows []providesRow) {
-	storeEditDeltaProvidesWithEvict(key, rows, true)
+	storeEditDeltaProvidesStack(key, providesStack{rows: rows}, true)
 }
 
 func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict bool) {
-	newBytes := estimateProvidesRowsBytes(key, rows)
+	storeEditDeltaProvidesStack(key, providesStack{rows: rows}, allowEvict)
+}
+
+func storeEditDeltaProvidesStack(key string, stack providesStack, allowEvict bool) {
+	newBytes := estimateProvidesStackBytes(key, stack)
 	limit := editDeltaBudget.Limit()
 	if limit <= 0 {
 		return
@@ -60,7 +159,7 @@ func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict 
 		var oldBytes int64
 		if entry := editDeltaStackReg.byKey[key]; entry != nil && entry.hasProvides {
 			oldBytes = entry.providesBytes
-			entry.provides = nil
+			entry.provides = providesStack{}
 			entry.hasProvides = false
 			entry.providesBytes = 0
 			if entry.isEmpty() {
@@ -84,7 +183,7 @@ func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict 
 		if entry := editDeltaStackReg.byKey[key]; entry != nil && entry.hasProvides {
 			oldBytes := entry.providesBytes
 			if newBytes <= oldBytes {
-				entry.provides = rows
+				entry.provides = stack
 				entry.providesBytes = newBytes
 				touchStackLRULocked(key)
 				editDeltaStackReg.mu.Unlock()
@@ -108,18 +207,18 @@ func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict 
 		if entry != nil && entry.hasProvides {
 			oldBytes := entry.providesBytes
 			if newBytes <= oldBytes {
-				entry.provides = rows
+				entry.provides = stack
 				entry.providesBytes = newBytes
 				touchStackLRULocked(key)
 				if diff := oldBytes - newBytes; diff > 0 {
 					editDeltaBudget.Release(diff)
 				}
 			} else if editDeltaBudget.TryReserve(newBytes - oldBytes) {
-				entry.provides = rows
+				entry.provides = stack
 				entry.providesBytes = newBytes
 				touchStackLRULocked(key)
 			} else if allowEvict {
-				entry.provides = nil
+				entry.provides = providesStack{}
 				entry.hasProvides = false
 				entry.providesBytes = 0
 				editDeltaBudget.Release(oldBytes)
@@ -135,7 +234,7 @@ func storeEditDeltaProvidesWithEvict(key string, rows []providesRow, allowEvict 
 				} else {
 					touchStackLRULocked(key)
 				}
-				entry.provides = rows
+				entry.provides = stack
 				entry.hasProvides = true
 				entry.providesBytes = newBytes
 			}
@@ -159,42 +258,20 @@ type editDeltaProvides struct {
 }
 
 // installEditDeltaProvides sets the per-stack provides source on idx's
-// resolver. Over a dirty chain (a delta whose view splits its cache below the
-// chain), the rows are kept for the stack below the chain: the paths the
-// chain speaks for, and the sources of the provides rows its layers carry,
-// are answered by the delta's view like the change set's.
+// resolver. Over a dirty chain the rows are kept for the stack below the
+// chain, so a delta whose view cannot split its cache there has none.
 func installEditDeltaProvides(idx *Indexer, stack graph.Reader, key string, changedRel []string) *editDeltaProvides {
 	if idx == nil || idx.resolver == nil || key == "" || stack == nil {
 		return nil
 	}
+	if dw, ok := idx.graph.(*graph.DeltaWriter); ok && dw.ChainLayers() > 0 {
+		if _, split := dw.ChainSplitBase(); !split {
+			return nil
+		}
+	}
 	changed := make([]string, 0, len(changedRel))
 	for _, rel := range changedRel {
 		changed = append(changed, idx.prefixPath(rel))
-	}
-	if dw, ok := idx.graph.(*graph.DeltaWriter); ok && dw.ChainLayers() > 0 {
-		below, split := dw.ChainSplitBase()
-		if !split {
-			return nil
-		}
-		stack = below
-		seen := make(map[string]struct{}, len(changed))
-		for _, p := range changed {
-			seen[p] = struct{}{}
-		}
-		add := func(p string) {
-			if _, dup := seen[p]; !dup && p != "" {
-				seen[p] = struct{}{}
-				changed = append(changed, p)
-			}
-		}
-		for p := range dw.ChainTouchedPaths() {
-			add(p)
-		}
-		for _, e := range dw.ChainLayerEdgesByKinds([]graph.EdgeKind{graph.EdgeProvides}) {
-			add(e.FilePath)
-			add(graph.IDFile(e.From))
-		}
-		sort.Strings(changed)
 	}
 	o := &editDeltaProvides{view: idx.graph, stack: stack, key: key, changed: changed, logger: idx.logger}
 	idx.resolver.SetProvidesRowsSource(o.rows)
@@ -232,13 +309,32 @@ func providesRowsOf(r graph.Reader, paths []string) []providesRow {
 // scanProvidesRows is the composed read the resolver makes without a source:
 // every provides row of s with its source's placement.
 func scanProvidesRows(s graph.Store) []providesRow {
+	var rows []providesRow
+	for _, row := range scanProvidesEdges(s) {
+		if row.repo != "" {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+// scanProvidesEdges is every provides edge of s, each placed through s; an
+// edge whose source s does not place keeps an empty repo.
+func scanProvidesEdges(s graph.Store) []providesRow {
 	var edges []*graph.Edge
-	sources := make(map[string]struct{})
 	for e := range s.EdgesByKind(graph.EdgeProvides) {
 		if e != nil {
 			edges = append(edges, e)
-			sources[e.From] = struct{}{}
 		}
+	}
+	return placeProvidesEdges(s, edges)
+}
+
+// placeProvidesEdges places the sources of non-nil edges through s.
+func placeProvidesEdges(s graph.Store, edges []*graph.Edge) []providesRow {
+	sources := make(map[string]struct{})
+	for _, e := range edges {
+		sources[e.From] = struct{}{}
 	}
 	ids := make([]string, 0, len(sources))
 	for id := range sources {
@@ -248,10 +344,7 @@ func scanProvidesRows(s graph.Store) []providesRow {
 	placements := graph.NodePlacementsByIDs(s, ids)
 	rows := make([]providesRow, 0, len(edges))
 	for _, e := range edges {
-		placement, ok := placements[e.From]
-		if !ok || placement.RepoPrefix == "" {
-			continue
-		}
+		placement := placements[e.From]
 		rows = append(rows, providesRow{edge: e, repo: placement.RepoPrefix, file: placement.FilePath})
 	}
 	return rows
@@ -260,23 +353,26 @@ func scanProvidesRows(s graph.Store) []providesRow {
 func (o *editDeltaProvides) rows() map[string][]*graph.Edge {
 	started := time.Now()
 	o.calls++
+	dw, _ := o.view.(*graph.DeltaWriter)
+	if dw != nil && dw.ChainLayers() > 0 {
+		return o.chainRows(dw, started)
+	}
 	changed := make(map[string]struct{}, len(o.changed))
 	for _, p := range o.changed {
 		changed[p] = struct{}{}
 	}
 	_, hit := cachedEditDeltaProvides(o.key)
 	// A pre-warm reading the same rows is waited for, not repeated.
-	dw, _ := o.view.(*graph.DeltaWriter)
-	stackRows := singleFlightValue("provides\x00"+o.key,
-		func() ([]providesRow, bool) { return cachedEditDeltaProvides(o.key) },
-		func() []providesRow {
+	stack := singleFlightValue("provides\x00"+o.key,
+		func() (providesStack, bool) { return cachedEditDeltaProvides(o.key) },
+		func() providesStack {
 			// The stack's own answer, kept for the next delta: read below every
 			// layer the rows are not kept for when the delta can split its view,
 			// otherwise the view's rows with the change set's rows as the stack
 			// holds them.
-			if rows, ok := providesRowsBelowChain(dw); ok {
-				storeEditDeltaProvides(o.key, rows)
-				return rows
+			if stack, ok := providesRowsBelowChain(dw); ok {
+				storeEditDeltaProvidesStack(o.key, stack, true)
+				return stack
 			}
 			var rows []providesRow
 			for _, row := range scanProvidesRows(o.view) {
@@ -286,17 +382,17 @@ func (o *editDeltaProvides) rows() map[string][]*graph.Edge {
 			}
 			rows = append(rows, providesRowsOf(o.stack, o.changed)...)
 			storeEditDeltaProvides(o.key, rows)
-			return rows
+			return providesStack{rows: rows}
 		},
 	)
 	o.cached = hit
 	out := make(map[string][]*graph.Edge)
-	for _, row := range stackRows {
+	for _, row := range stack.rows {
 		if _, mine := changed[row.file]; mine || row.repo == "" {
 			continue
 		}
-		// A layer above the kept stack (the chain's, the delta's own) may
-		// hide a row it does not re-derive: its target's identity.
+		// A layer above the kept stack (the delta's own) may hide a row it
+		// does not re-derive: its target's identity.
 		if dw != nil && !dw.EdgeVisibleAboveChain(row.edge) {
 			continue
 		}
@@ -307,28 +403,125 @@ func (o *editDeltaProvides) rows() map[string][]*graph.Edge {
 			out[row.repo] = append(out[row.repo], row.edge)
 		}
 	}
-	if o.logger != nil {
-		o.logger.Info("edit delta: provides rows",
-			zap.Bool("stack_cached", hit), zap.Int("stack_rows", len(stackRows)),
-			zap.Int64("ms", time.Since(started).Milliseconds()))
-	}
+	o.log(hit, len(stack.rows), started)
 	return out
 }
 
-// providesRowsBelowChain is scanProvidesRows over the part of dw's stack its
-// caches are kept for, placed there; ok is false when dw cannot split its
-// view or scan that part.
-func providesRowsBelowChain(dw *graph.DeltaWriter) ([]providesRow, bool) {
+// chainRows is rows over a dirty chain: the kept rows below the chain, with
+// the ones a layer above speaks for re-read (dropped when a layer hides them,
+// placed through the delta's view when a layer speaks for their source), then
+// the edges those layers add. The chain's paths need no adjacency read.
+func (o *editDeltaProvides) chainRows(dw *graph.DeltaWriter, started time.Time) map[string][]*graph.Edge {
+	complete := func() (providesStack, bool) {
+		stack, ok := cachedEditDeltaProvides(o.key)
+		return stack, ok && stack.complete()
+	}
+	_, hit := complete()
+	stack := singleFlightValue("provides\x00"+o.key, complete, func() providesStack {
+		stack, ok := providesRowsBelowChain(dw)
+		if ok {
+			storeEditDeltaProvidesStack(o.key, stack, true)
+		}
+		return stack
+	})
+	o.cached = hit
+	out := make(map[string][]*graph.Edge)
+	if !stack.complete() {
+		// The stack below the chain could not be read (or a leader kept its
+		// placed rows alone): the view's own scan, never kept for the stack.
+		for _, row := range scanProvidesRows(o.view) {
+			out[row.repo] = append(out[row.repo], row.edge)
+		}
+		o.log(hit, len(stack.rows), started)
+		return out
+	}
+	// The rows a layer above may speak for: those naming a path it speaks
+	// for, every row when a layer cannot list that, and the unplaced rows.
+	var revisit []int32
+	keys, listed := dw.PathKeysAboveChain()
+	if listed {
+		revisit = stack.touched(keys, revisit)
+	} else {
+		revisit = make([]int32, len(stack.rows))
+		for i := range revisit {
+			revisit[i] = int32(i)
+		}
+	}
+	revisit = append(revisit, stack.index.unplaced...)
+	slices.Sort(revisit)
+	revisit = slices.Compact(revisit)
+	sourceAbove := func(id string) bool {
+		if !listed {
+			return dw.IdentityAboveChain(id)
+		}
+		_, ok := keys[graph.IdentityPathKey(id)]
+		return ok
+	}
+	dropped := make(map[string][]int32) // positions in byRepo, ascending
+	var kept []providesRow
+	var place []*graph.Edge
+	for _, pos := range revisit {
+		row := stack.rows[pos]
+		if p := stack.index.repoPos[pos]; p >= 0 {
+			dropped[row.repo] = append(dropped[row.repo], p)
+		}
+		switch {
+		case !dw.EdgeVisibleAboveChain(row.edge):
+		case row.repo == "" || sourceAbove(row.edge.From):
+			place = append(place, row.edge)
+		default:
+			kept = append(kept, row)
+		}
+	}
+	place = append(place, dw.EdgesByKindAboveChain(graph.EdgeProvides)...)
+	for repo, edges := range stack.index.byRepo {
+		drop := dropped[repo]
+		if len(drop) == 0 {
+			out[repo] = edges // shared and read-only; an append copies it
+			continue
+		}
+		rest := make([]*graph.Edge, 0, len(edges)-len(drop))
+		from := 0
+		for _, p := range drop {
+			rest = append(rest, edges[from:p]...)
+			from = int(p) + 1
+		}
+		out[repo] = append(rest, edges[from:]...)
+	}
+	for _, row := range kept {
+		out[row.repo] = append(out[row.repo], row.edge)
+	}
+	for _, row := range placeProvidesEdges(o.view, place) {
+		if row.repo != "" {
+			out[row.repo] = append(out[row.repo], row.edge)
+		}
+	}
+	o.log(hit, len(stack.rows), started)
+	return out
+}
+
+func (o *editDeltaProvides) log(hit bool, stackRows int, started time.Time) {
+	if o.logger != nil {
+		o.logger.Info("edit delta: provides rows",
+			zap.Bool("stack_cached", hit), zap.Int("stack_rows", stackRows),
+			zap.Int64("ms", time.Since(started).Milliseconds()))
+	}
+}
+
+// providesRowsBelowChain is every provides edge of the part of dw's stack its
+// caches are kept for, each placed there (an empty repo when it is not); ok
+// is false when dw cannot split its view or scan that part.
+func providesRowsBelowChain(dw *graph.DeltaWriter) (providesStack, bool) {
 	if dw == nil {
-		return nil, false
+		return providesStack{}, false
 	}
 	below, ok := dw.ChainSplitBase()
 	if !ok {
-		return nil, false
+		return providesStack{}, false
 	}
 	edges, ok := dw.EdgesByKindBelowChain(graph.EdgeProvides)
 	if !ok {
-		return nil, false
+		return providesStack{}, false
 	}
 	sources := make(map[string]struct{})
 	for _, e := range edges {
@@ -347,11 +540,11 @@ func providesRowsBelowChain(dw *graph.DeltaWriter) ([]providesRow, bool) {
 		if e == nil {
 			continue
 		}
-		n := placed[e.From]
-		if n == nil || n.RepoPrefix == "" {
-			continue
+		row := providesRow{edge: e}
+		if n := placed[e.From]; n != nil {
+			row.repo, row.file = n.RepoPrefix, n.FilePath
 		}
-		rows = append(rows, providesRow{edge: e, repo: n.RepoPrefix, file: n.FilePath})
+		rows = append(rows, row)
 	}
-	return rows, true
+	return newProvidesStack(rows), true
 }

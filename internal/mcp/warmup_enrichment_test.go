@@ -44,6 +44,7 @@ func TestWarmupStateDistinguishesQueryableFromEnriched(t *testing.T) {
 		{name: "post-ready derived pass", snapshot: map[string]any{"phase": "end_batch", "ready": true}, incomplete: true},
 		{name: "terminal phase implies enriched", snapshot: map[string]any{"phase": "enrichment_complete", "ready": true}, incomplete: false},
 		{name: "explicit enriched flag", snapshot: map[string]any{"phase": "future_terminal", "ready": true, "enriched": true}, incomplete: false},
+		{name: "terminal incomplete stops waiting", snapshot: map[string]any{"phase": "warmup_incomplete", "ready": true, "enriched": false}, incomplete: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,6 +53,24 @@ func TestWarmupStateDistinguishesQueryableFromEnriched(t *testing.T) {
 				t.Fatalf("enrichmentIncomplete() = %v, want %v", got, tt.incomplete)
 			}
 		})
+	}
+}
+
+// A warmup that ended incomplete publishes no later enrichment phase, so
+// expensive analyses must run instead of waiting for one, without the
+// snapshot claiming enrichment succeeded.
+func TestAnalyzeAdmissionAfterWarmupIncomplete(t *testing.T) {
+	s := serverAtEnrichmentPhase("warmup_incomplete", true, false)
+	if s.warmupSnapshot().enriched {
+		t.Fatal("warmup_incomplete must not read as enriched")
+	}
+	release, err := s.acquireAnalyzeAdmission(context.Background(), "hotspots")
+	if err != nil {
+		t.Fatalf("hotspots after warmup_incomplete: %v", err)
+	}
+	defer release()
+	if _, err := s.acquireAnalyzeAdmission(context.Background(), "cycles"); !errors.Is(err, errAnalysisBusy) {
+		t.Fatalf("second analysis = %v, want errAnalysisBusy: a terminal warmup must not bypass the concurrency limit", err)
 	}
 }
 

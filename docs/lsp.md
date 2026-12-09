@@ -26,6 +26,8 @@ The core registry (`internal/semantic/lsp/registry.go`):
 | `tsgo`                       | `tsgo --lsp`                     | typescript, javascript      | 5                |
 | `typescript-language-server` | `typescript-language-server`     | typescript, javascript      | 6                |
 | `pyright`                    | `pyright-langserver`             | python                      | 5                |
+| `pyrefly`                    | `pyrefly lsp`                    | python                      | 6                |
+| `ty`                         | `ty server`                      | python                      | 7                |
 | `rust-analyzer`              | `rust-analyzer`                  | rust                        | 5                |
 | `clangd`                     | `clangd --background-index`      | c, c++, objc, objc++        | 5                |
 | `jdtls`                      | `jdtls`                          | java                        | 6                |
@@ -59,7 +61,63 @@ native-Go TypeScript compiler's LSP mode — is the default TS/JS winner
 when its binary is on `PATH` (one native process instead of a
 node + tsserver + typingsInstaller tree); `typescript-language-server`
 serves wherever `tsgo` is missing or fails to spawn. The same rule
-gives `.py` a `pyrefly` fallback when `pyright` is not installed.
+gives `.py` a `pyrefly` fallback when `pyright` is not installed, and a
+`ty` fallback after that. `ty` (Astral's Python type checker) is ranked
+last so installing it never changes routing for a machine that already
+has `pyright` or `pyrefly`. The `pyright` spec counts as installed when
+only one of its alternates (`jedi-language-server`, `pylsp`) is on
+`PATH`, so those still win over `ty`.
+
+`ty` runs no project code: it reads the virtual environment from its
+layout and never starts an interpreter, so, like `pyright`, it is on
+without a build trust opt-in. `pyrefly` is off until you trust its build
+(see [Servers that run the project's build](#servers-that-run-the-projects-build)),
+but routing still picks an installed `pyrefly` over `ty` and then leaves
+Python without a server. To have `ty` serve on a machine with `pyrefly`
+installed and not trusted, disable `pyrefly` (`GORTEX_LSP_DISABLE=pyrefly`).
+
+To make `ty` the Python server while `pyright` is also installed, disable
+`pyright` (`GORTEX_LSP_DISABLE=pyright`, or `enabled: false` under its
+`semantic.providers` entry). Raising `ty`'s `priority` in `.gortex.yaml`
+moves only the index-time enrichment pass to `ty`; query-time requests
+can still start `pyright`, because extension routing follows the
+built-in order above.
+
+`ty` and other servers built on incremental query engines cancel every
+in-flight request when an open document changes and answer it with
+`ContentModified` (`-32801`). Gortex resends read-only requests
+(`textDocument/*`, call and type hierarchy, `workspace/symbol`) up to
+three times when that happens. A reference-confirmation request that is
+still cancelled after that is asked again once the concurrent part of the
+pass has stopped opening and closing documents. A request that never gets
+an answer marks the pass `partial`, with the count in `abort_reason` and
+`bound_reason: content_modified`: `index_health` reports the enrichment as
+incomplete and advises re-running it (a longer
+`GORTEX_LSP_ENRICH_TIMEOUT` does not help, since the pass finished in
+time), no completion marker is written, and the deferred enrichment path
+keeps the repository pending so a later pass asks again. A pass that is
+also cut by its deadline reports `bound_reason: budget`. `ty` keeps the `didOpen` / `didClose`
+document lifecycle: it does not notice on-disk edits to a file that was
+never opened, so `GORTEX_LSP_OPEN_DOCS=off` would let it answer from
+stale text.
+
+`ty` searches only its configured roots, so a script that imports a file
+beside it by bare name (`from common import read`, with `common.py` in the
+script's own directory, which Python puts on `sys.path`) resolves under
+`pyright` but not under `ty`. The enrichment pass finds those directories
+in the graph (a per-name import edge that landed on a definition next to
+the importing file) and passes them to `ty` as `environment.extra-paths`
+in its `initializationOptions`. Nothing is written into the repository.
+`ty` merges them after the project's own `ty.toml` / `[tool.ty]` list,
+which keeps its entries and wins on a module name both define. Extra
+paths apply to the whole workspace and are searched before the standard
+library and installed packages, so a directory is left out when it holds
+a module some file imports under a name that is also a standard-library
+module, a top-level module of the repository root or `src/`, or a module
+of another such directory, or a module that a file outside the directory
+imports as a third-party package (a script folder with its own `yaml.py`
+next to `import yaml` elsewhere). `ty` reads its options only at initialize, so the first pass
+that finds a different set restarts the server once.
 
 `clangd` is the one server that needs a compilation database for full
 enrichment. Point it at a `compile_commands.json` (or a `compile_flags.txt`
@@ -123,6 +181,7 @@ rustup component add rust-analyzer
 
 # Python (pick one)
 npm install -g pyright            # recommended
+uv tool install ty                # alt (ty server)
 pip install jedi-language-server  # alt
 pip install python-lsp-server     # alt (pylsp)
 
@@ -574,6 +633,12 @@ demand-first, so a declaration whose incoming calls are skipped at a deadline
 cut still loses no reachable edge. The count of declined round trips rides on
 the pass-complete log as `incoming_calls_skipped`.
 
+A server whose outgoing side omits property reads (`ty`: its outgoing calls
+leave out `item.value` for a `@property def value`, while incoming calls on the
+getter list every reader) is also asked for the incoming calls of every
+property getter the sweep visits, one request per getter. The readers land as
+`lsp_resolved` call edges at the read, as an outgoing hop would have put them.
+
 ### Compile-database preflight (clangd)
 
 Before enriching a repository with a server that needs a compilation database
@@ -775,7 +840,7 @@ without build code in a build-free mode.
 | `lua-language-server` | **off**; when on, gated on `.luarc.json` / `.luarc.jsonc` | `GORTEX_LSP_LUA_TRUST_BUILD` |
 | `haskell-language-server` | **off**: type checking runs Template Haskell, which any source file can enable | `GORTEX_LSP_HASKELL_TRUST_BUILD` |
 | `elixir-ls` | **off**: loading the project compiles it, which runs module bodies and macros from every source file | `GORTEX_LSP_ELIXIR_TRUST_BUILD` |
-| `pyrefly` | **off**: it runs the interpreter, or interpreter-finding command, the project's `pyrefly.toml` / `pyproject.toml` names, or a venv it finds in the project. pyright (the default Python server) stays on | `GORTEX_LSP_PYREFLY_TRUST_BUILD` |
+| `pyrefly` | **off**: it runs the interpreter, or interpreter-finding command, the project's `pyrefly.toml` / `pyproject.toml` names, or a venv it finds in the project. pyright (the default Python server) and ty stay on | `GORTEX_LSP_PYREFLY_TRUST_BUILD` |
 
 **Turning them on.** Pick one of:
 

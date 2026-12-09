@@ -179,7 +179,9 @@ type EnrichResult struct {
 	AbortReason string `json:"abort_reason,omitempty"`
 	// BoundReason states why the add-phase stopped where it did, so a
 	// "completed" state that covered < 100% of its targets is never read as
-	// full coverage: "budget" (a deadline cut the pass), "cap" (the pass
+	// full coverage: "budget" (a deadline cut the pass), "content_modified"
+	// (the pass finished in time, but the server cancelled some requests
+	// with ContentModified and never answered them), "cap" (the pass
 	// finished but some targets were skipped, e.g. no source position or an
 	// unservable file), or "completed_all" (every target visited).
 	BoundReason string `json:"bound_reason,omitempty"`
@@ -188,11 +190,12 @@ type EnrichResult struct {
 	// server advertised references but no call hierarchy — e.g. intelephense.
 	// Lets index_health distinguish this add mode from the hierarchy mode.
 	ReferencesAddPass bool `json:"references_add_pass,omitempty"`
-	// Degraded reports that the pass ran in a reduced mode — reference
-	// confirmation only, no hover / hierarchy sweep — because a server that
-	// needs a compilation database (clangd) found none. It is an intentional
-	// degradation, not a failure: the confirmed edges are trustworthy, but
-	// hover types and hierarchy edges are absent. DegradedReason carries why.
+	// Degraded reports that the pass ran in a reduced mode, not a failure:
+	// the edges it landed are trustworthy, but some are absent.
+	// DegradedReason carries why. Examples: a server that needs a
+	// compilation database (clangd) found none, so it confirmed references
+	// only, without hover types or hierarchy edges; or go/packages failed to
+	// load some packages, so their files have no compiler links.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
 	// Unresponsive reports that the language server did not work for this
@@ -207,9 +210,14 @@ type EnrichResult struct {
 // Bounding reasons for the enrichment add-phase (EnrichResult.BoundReason /
 // EnrichmentStatus.BoundReason).
 const (
-	EnrichBoundBudget       = "budget"
-	EnrichBoundCap          = "cap"
-	EnrichBoundCompletedAll = "completed_all"
+	EnrichBoundBudget = "budget"
+	// EnrichBoundContentModified marks a partial pass that finished inside
+	// its deadline but lost requests the language server kept answering
+	// with ContentModified. A longer deadline does not help; running the
+	// pass again does.
+	EnrichBoundContentModified = "content_modified"
+	EnrichBoundCap             = "cap"
+	EnrichBoundCompletedAll    = "completed_all"
 )
 
 // Enrichment lifecycle states surfaced per (repo, provider) via
@@ -257,8 +265,9 @@ type EnrichmentStatus struct {
 	// add mode. Distinguishes it from the call-hierarchy add mode.
 	ReferencesAddPass bool `json:"references_add_pass,omitempty"`
 	// Degraded marks that this provider could not run its full pass — e.g. a
-	// clangd sweep with no compilation database, or a language toolchain that
-	// would not load. State stays "completed"; DegradedReason says why.
+	// clangd sweep with no compilation database, a language toolchain that
+	// would not load, or Go packages that failed to load. State stays
+	// "completed"; DegradedReason says why.
 	//
 	// Degraded alone does not say whether anything landed, and the difference
 	// matters to index_health: a pass that still confirmed edges is a partial

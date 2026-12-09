@@ -346,9 +346,60 @@ func (c *Client) Done() <-chan struct{} { return c.done }
 // completed, leaving the (possibly slow) cold-workspace load unbounded.
 func (c *Client) SetCallTimeout(d time.Duration) { c.callTimeout.Store(int64(d)) }
 
-// Call sends a request and waits for the response.
+// Call sends a request and waits for the response. A read-only request
+// the server answers with ContentModified is retried a bounded number of
+// times; see contentModifiedRetryable.
 func (c *Client) Call(method string, params any, result any) error {
-	return c.call(method, params, result, false, time.Duration(c.callTimeout.Load()))
+	timeout := time.Duration(c.callTimeout.Load())
+	err := c.call(method, params, result, false, timeout)
+	if !contentModifiedRetryable(method) {
+		return err
+	}
+	for attempt := 0; attempt < contentModifiedRetries && isContentModified(err); attempt++ {
+		backoff := time.NewTimer(contentModifiedBackoff << attempt)
+		select {
+		case <-c.done:
+			backoff.Stop()
+			return err
+		case <-backoff.C:
+		}
+		err = c.call(method, params, result, false, timeout)
+	}
+	if isContentModified(err) && c.logger != nil {
+		c.logger.Debug("LSP: request still ContentModified after retries",
+			zap.String("method", method), zap.Int("attempts", contentModifiedRetries+1))
+	}
+	return err
+}
+
+// lspContentModified is LSP's ContentModified error code. Servers built on
+// incremental query engines (ty, rust-analyzer) cancel every in-flight
+// query when any open document changes and answer it with this code. The
+// enrichment pass keeps up to maxParallel documents cycling through
+// didOpen / didClose while its queries run, so against such a server a
+// large share of requests would otherwise come back as errors and the
+// edges behind them would silently stay unconfirmed. The LSP spec asks
+// clients to retry the request when it is still relevant.
+const lspContentModified = -32801
+
+const (
+	contentModifiedRetries = 3
+	contentModifiedBackoff = 10 * time.Millisecond
+)
+
+func isContentModified(err error) bool {
+	rpcErr, ok := err.(*jsonRPCError)
+	return ok && rpcErr.Code == lspContentModified
+}
+
+// contentModifiedRetryable reports whether method is a read-only query
+// that is safe to resend. Commands and lifecycle requests are never
+// retried.
+func contentModifiedRetryable(method string) bool {
+	return strings.HasPrefix(method, "textDocument/") ||
+		strings.HasPrefix(method, "callHierarchy/") ||
+		strings.HasPrefix(method, "typeHierarchy/") ||
+		method == "workspace/symbol"
 }
 
 func (c *Client) call(method string, params any, result any, shutdown bool, timeoutBudget time.Duration) error {

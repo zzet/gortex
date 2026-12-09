@@ -76,10 +76,10 @@ func TestEditDeltaParamIndexIsKeptPerStackOutsideTheChangeSet(t *testing.T) {
 
 // The file-scoped parameter index equals the param_of-edge index for every
 // function and method of a real Go extraction (receivers, variadics, several
-// names sharing a type, no parameters).
+// names sharing a type, no parameters, named results).
 func TestParamIndexByFileMatchesTheEdgeIndex(t *testing.T) {
 	dir := t.TempDir()
-	src := "package p\n\ntype T struct{}\n\nfunc (t *T) M(a, b int, rest ...string) {}\n\nfunc F(x int, y string) {}\n\nfunc None() {}\n\nfunc G(fn func(int) int, n int) int { return fn(n) }\n"
+	src := "package p\n\ntype T struct{}\n\nfunc (t *T) M(a, b int, rest ...string) {}\n\nfunc F(x int, y string) {}\n\nfunc None() {}\n\nfunc G(fn func(int) int, n int) int { return fn(n) }\n\nfunc R(x int) (n int, err error) { return }\n"
 	if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
