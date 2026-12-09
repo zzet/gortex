@@ -731,7 +731,7 @@ func (c *ContractAnalysisCoordinator) registerLocked(id ContractActor, split str
 		}
 	}
 	_, joins := units[contractAdmissionUnit{split: split}]
-	for !(split != "" && joins) && len(units) >= contractSchedulerMaxActors {
+	for (split == "" || !joins) && len(units) >= contractSchedulerMaxActors {
 		var victimKey contractAdmissionUnit
 		var victim *unitState
 		for key, unit := range units {
@@ -783,7 +783,7 @@ func (c *ContractAnalysisCoordinator) admissionLocked(now time.Time, split strin
 	for _, a := range c.actors {
 		switch {
 		case a.hasWork():
-			queued := !(a.state == contractActorQueued && c.idleHeldLocked(a, now))
+			queued := a.state != contractActorQueued || !c.idleHeldLocked(a, now)
 			active[a.unit()] = active[a.unit()] || queued
 		case a.split != "" && a.interestUntil.After(now):
 			active[a.unit()] = active[a.unit()] || !c.idleHeldLocked(a, now)

@@ -338,8 +338,13 @@ type EnrichmentOutcome struct {
 	// sorted. They are not failures: the next build over this checkout asks
 	// again, and by then a slot may have come free.
 	Starved []string
-	// Partial reports that a provider that ran was cut short at its deadline.
+	// Partial reports that a provider that ran was cut short at its deadline,
+	// or ran against a language server that answered nothing
+	// (UnresponsiveReason).
 	Partial bool
+	// UnresponsiveReason names each language server that answered nothing,
+	// with why. Empty when every server answered.
+	UnresponsiveReason string
 	// Disabled reports that enrichment is switched off rather than unable to
 	// run — the difference between waiting being pointless and waiting being
 	// the fix.
@@ -1404,6 +1409,7 @@ func (b *SparseGenerationBuilder) runEnrichment(
 	}
 	out.Ran, out.Starved = pass.Ran, pass.Starved
 	out.Partial, out.Disabled, out.Reason = pass.Partial, pass.Disabled, pass.Reason
+	out.UnresponsiveReason = pass.UnresponsiveReason
 }
 
 // checkoutCompilerScope is the compiler scope a working-tree build asks of the
@@ -3518,6 +3524,10 @@ func lspProducerRow(
 		return disabled(out.Reason)
 	case len(out.Ran) == 0:
 		return incomplete("no language server enriched this checkout: " + enrichmentReason(out))
+	case out.Partial && out.UnresponsiveReason != "":
+		// A silent server is the more specific cause, so it names the row
+		// even when another provider in the same pass was also cut short.
+		return incomplete("a language server answered nothing for this checkout: " + out.UnresponsiveReason)
 	case out.Partial:
 		return incomplete("a language server was cut short before it finished this checkout")
 	case len(out.Starved) > 0:

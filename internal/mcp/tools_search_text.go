@@ -226,6 +226,9 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	pendingFiles, pendingErr := s.pendingTextFiles(ctx, resolved, pathFilter)
 	if pendingErr != nil {
+		if typed := s.typedProjectionReadRefusal(ctx, req, pendingErr); typed != nil {
+			return typed, nil
+		}
 		return mcp.NewToolResultError("search_text: " + pendingErr.Error()), nil
 	}
 	var usage sourceTextUsage
@@ -241,6 +244,9 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		}
 		pendingMatches, excluded, pendingErr = s.scanPendingTextFiles(ctx, pendingFiles, query, expression, limit, &usage)
 		if pendingErr != nil {
+			if typed := s.typedProjectionReadRefusal(ctx, req, pendingErr); typed != nil {
+				return typed, nil
+			}
 			return mcp.NewToolResultError("search_text: " + pendingErr.Error()), nil
 		}
 	}

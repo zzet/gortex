@@ -419,4 +419,12 @@ func TestScopedOutlineMetadataViaContainsNUL(t *testing.T) {
 	if counts.TotalEdges != 0 || len(counts.FileImports) != 0 {
 		t.Fatalf("NUL via value was truncated: %+v", counts)
 	}
+	// The SQL passes both values uncast. Flat metadata starts with a NUL byte,
+	// so metadata that reaches the function as TEXT must arrive whole too.
+	meta, err := encodeMeta(map[string]any{"via": via})
+	require.NoError(t, err)
+	require.True(t, isFlatMeta(meta))
+	var excluded int
+	require.NoError(t, s.db.QueryRowContext(t.Context(), `SELECT gortex_outline_via_is(CAST(? AS TEXT), ?)`, meta, via).Scan(&excluded))
+	require.Equal(t, 1, excluded, "TEXT metadata with a NUL byte was truncated")
 }
