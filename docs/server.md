@@ -36,7 +36,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 | `/v1/tools` | GET | List all available tools with descriptions |
 | `/v1/tools/{name}` | POST | Invoke any MCP tool with JSON arguments. Accepts `?format=gcx` or top-level `"format"` in the body. Under the `core`/`defer` default surface, aliased `analyze` kinds (`processes`, `communities`, `contracts`, …) are routed through the facade to their legacy handlers without requiring `tools_search` promotion — the dashboard's `/v1/processes`, `/v1/communities`, and `/v1/contracts` endpoints rely on this. Non-aliased kinds dispatch as usual. |
 | `/v1/stats` | GET | Graph statistics by kind and language, plus `server_id` + `started_at` |
-| `/v1/graph` | GET | Full brief-graph dump (nodes + edges + stats); accepts `?project=` and/or `?repo=` for scoping |
+| `/v1/graph` | GET | Full brief-graph dump (nodes + edges + stats); accepts `?project=` and/or `?repo=` for scoping. The dump is built in memory, so it is limited to 200,000 nodes and 1,000,000 edges, scoped or not: a larger selection returns 413 with a pointer to `/v1/graph/constellation` and `/v1/graph/3d`. One dump runs at a time; a concurrent request returns 503. Scoped dumps report zero `stats` (derive counts from the arrays) |
 | `/v1/graph/constellation` | GET | Bounded graph preview with precomputed positions and indexed edges |
 | `/v1/events` | GET | SSE stream of graph-change events (the daemon watches tracked repos by default) |
 
