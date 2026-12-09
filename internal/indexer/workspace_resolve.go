@@ -496,7 +496,10 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	if !master {
 		return mi.runCrossRepoResolveContext(ctx, true)
 	}
-	if err := mi.RunPreEnrichResolve(ctx, nil, nil); err != nil {
+	// The gate's write side is held here, so the go.mod drain inside takes
+	// repository lanes only (goModGateHeld): batch admission would wait on
+	// this hold.
+	if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
 		return err
 	}
 	// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the

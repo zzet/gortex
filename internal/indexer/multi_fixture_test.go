@@ -413,7 +413,7 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 				// was the dominant cold-index regression. runDeferredGoMod is generation-
 				// idempotent, so RunDeferredPassesAll does not repeat the pre-resolve work.
 				deferCtx := context.Background()
-				if err := mi.runPreEnrichResolve(deferCtx, nil, nil, true); err != nil {
+				if err := mi.runPreEnrichResolve(deferCtx, nil, nil, goModLanesHeld); err != nil {
 					return results, fmt.Errorf("multi-repo pre-enrichment resolve: %w", err)
 				}
 				completedIndexers := make([]*Indexer, 0, len(completed))
