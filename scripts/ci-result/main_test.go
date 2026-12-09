@@ -65,8 +65,10 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 			results: map[string]string{"smoke": "skipped"}},
 		{name: "full main", event: "push", outputs: map[string]string{"mode": "full", "macos": "true"},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
-		{name: "full manual", event: "workflow_dispatch", outputs: map[string]string{"mode": "full", "macos": "true"},
+		{name: "full manual", event: "workflow_dispatch", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true"},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped", "parser-stress": "success"}},
+		{name: "full nightly", event: "schedule", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true"},
+			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			needs := affectedPRNeeds()
@@ -220,5 +222,22 @@ func TestCIResultCLIRejectsMissingMalformedOrNonObjectNeeds(t *testing.T) {
 				t.Fatalf("unexpected invalid-input response: stdout=%s stderr=%s", &stdout, &stderr)
 			}
 		})
+	}
+}
+
+// Nightly and manual runs carry the deep-only work, so the gate refuses them
+// when the plan is not deep.
+func TestCIResultGateRequiresTheDeepTierForNightlyAndManualRuns(t *testing.T) {
+	for _, event := range []string{"schedule", "workflow_dispatch"} {
+		needs := affectedPRNeeds()
+		needs["plan"].Outputs["mode"] = "full"
+		needs["plan"].Outputs["macos"] = "true"
+		needs["plan"].Outputs["deep"] = "false"
+		needs["smoke"] = ciNeed{Result: "skipped"}
+		needs["benchmark"] = ciNeed{Result: "skipped"}
+		if event == "workflow_dispatch" {
+			needs["parser-stress"] = ciNeed{Result: "success"}
+		}
+		runCIGate(t, event, needs, "the deep tier must run for "+event)
 	}
 }

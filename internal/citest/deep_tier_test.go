@@ -102,7 +102,7 @@ func TestAffectedBenchChangeSelectsTheBenchHarness(t *testing.T) {
 	}
 }
 
-func TestRestFilterSkipsBenchOnlyWhenNotDeepAndPlanJobPackagesOnlyOnLinux(t *testing.T) {
+func TestRestFilterSkipsBenchAndPlanJobPackagesOnlyOnNonDeepRuns(t *testing.T) {
 	p, err := LoadPolicy()
 	if err != nil {
 		t.Fatal(err)
@@ -119,13 +119,13 @@ func TestRestFilterSkipsBenchOnlyWhenNotDeepAndPlanJobPackagesOnlyOnLinux(t *tes
 		rest, owned []string
 	}{
 		{"linux push", "ubuntu-24.04", true, true, []string{leaf}, []string{cli}},
-		{"linux deep", "ubuntu-24.04", false, true, []string{leaf}, []string{bench, cli}},
+		{"linux deep", "ubuntu-24.04", false, true, []string{citest, leaf, result}, []string{bench, cli}},
 		{"macOS push", "macos-latest", true, true, []string{citest, leaf, result}, []string{cli}},
 		{"windows push", "windows-latest", true, false, []string{cli, citest, leaf, result}, nil},
 		{"windows deep", "windows-latest", false, false, []string{bench, cli, citest, leaf, result}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := restFilter{module: module, skipBench: tc.skipBench, skipPlanJob: p.targetGOOS(tc.target) == "linux"}
+			f := restFilter{module: module, skipBench: tc.skipBench, skipPlanJob: p.targetGOOS(tc.target) == "linux" && tc.skipBench}
 			if got := f.restPackages(packages, large, nil, tc.split); !slices.Equal(got, tc.rest) {
 				t.Errorf("rest = %v, want %v", got, tc.rest)
 			}

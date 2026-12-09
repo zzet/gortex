@@ -614,7 +614,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 			selected = newSet(names)
 		}
 		filter.skipBench = manifest.Mode == "full" && !manifest.Deep
-		filter.skipPlanJob = policy.targetGOOS(opts.Target) == "linux"
+		filter.skipPlanJob = policy.targetGOOS(opts.Target) == "linux" && !manifest.Deep
 	} else if opts.Target != "" {
 		return report, fmt.Errorf("a selection target requires --selection")
 	}
@@ -687,7 +687,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 type restFilter struct {
 	module      string
 	skipBench   bool // a full plan that is not deep: bench harness tests run in deep runs
-	skipPlanJob bool // the Linux target: the plan job already ran these packages
+	skipPlanJob bool // a non-deep Linux run: the plan job already ran these packages; deep runs keep them for race and coverage
 }
 
 func (f restFilter) skips(pkg string) bool {

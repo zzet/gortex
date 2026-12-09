@@ -27,9 +27,11 @@ These run in the **nightly** scheduled run (03:17 UTC on `main`), in manual
 or the indexer still runs them as before. `test-selection.json` records the
 decision as `deep`, and the job summary says whether the deep-only work ran.
 
-The Linux `rest` job also skips `internal/citest` and `scripts/ci-result`,
-because the plan job runs both before any test job starts. macOS and Windows
-still run them in `rest`.
+On plain pushes and affected PRs, the Linux `rest` job also skips
+`internal/citest` and `scripts/ci-result`, because the plan job runs both before
+any test job starts. Deep runs keep them in Linux `rest`, so they still run with
+the race detector and count toward coverage. macOS and Windows always run them
+in `rest`.
 
 ## Force the full suite
 
@@ -157,9 +159,10 @@ smoke checks. It cannot substitute for a failed plan.
 
 Test jobs restore one Go build and module cache per OS. Only `main` saves it:
 the `mcp` job, which compiles the most test code on every OS, saves a new entry
-on the first push or nightly run of each day (key: OS, architecture, `go.sum`
-hash and UTC date). Pull requests restore it and never save their own, so PR
-entries cannot evict `main`'s cache.
+on the first push or nightly run of each day (key: OS, architecture, Go
+version, `go.sum` hash and UTC date). A run that was cancelled or never reached
+the test step does not save. Pull requests restore it and never save their own,
+so PR entries cannot evict `main`'s cache.
 
 ## Test partitions
 

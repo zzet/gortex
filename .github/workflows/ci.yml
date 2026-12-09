@@ -13,8 +13,9 @@ on:
     - cron: '17 3 * * *'
 
 # One group per PR and one per branch. A new push cancels the PR's older run.
-# The nightly run has its own group, so a main push never replaces a pending
-# nightly deep run, and a nightly run never replaces a pending push.
+# Nightly and manual runs are deep runs with groups of their own, so a main
+# push never replaces a pending deep run, and a deep run never replaces a
+# pending push.
 # On main a running run always finishes; GitHub keeps one pending run per
 # group, so a newer push replaces only the older run that has not started yet.
 #
@@ -22,7 +23,7 @@ on:
 # other label gets its own group, so it cannot cancel or replace the PR's
 # run, and every job below skips it (see the label gate on each job).
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:macos' && github.event.label.name != 'ci:full' && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('{0}-nightly', github.ref) || github.ref }}
+  group: ${{ github.workflow }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:macos' && github.event.label.name != 'ci:full' && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('nightly-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Match the release builds, including dependency grammars and C++ scanners (#821).
@@ -112,6 +113,7 @@ jobs:
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "go=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
       - name: Restore the test build cache
         id: restore-test-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -119,14 +121,15 @@ jobs:
           path: |
             ${{ steps.gocache.outputs.build }}
             ${{ steps.gocache.outputs.mod }}
-          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
+          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
           restore-keys: |
-            go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-
-            go-test-${{ runner.os }}-${{ runner.arch }}-
+            go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-
+            go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-selection
       - name: Test
+        id: test
         shell: bash
         env:
           TEST_PARTITION: ${{ matrix.partition }}
@@ -151,7 +154,7 @@ jobs:
       # their entries cannot evict main's.
       - name: Save the test build cache
         if: >-
-          always() && steps.restore-test-cache.outputs.cache-hit != 'true' &&
+          !cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' &&
           github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') &&
           matrix.partition == 'mcp'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -159,7 +162,7 @@ jobs:
           path: |
             ${{ steps.gocache.outputs.build }}
             ${{ steps.gocache.outputs.mod }}
-          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
+          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
       - name: Upload test logs
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
