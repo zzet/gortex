@@ -6,12 +6,20 @@ func readFreshnessCode(code string) bool {
 	return code == "projection_superseded" || code == "file_view_pending"
 }
 
+// readFreshnessRequest names the workload reads whose typed read-only refusal
+// permits a fresh RPC. Callers and symbol search bind every pending file of
+// the checkout, so a peer's edit can supersede their selection exactly as it
+// can a summary's. Other workload reads never bind a pending projection.
 func readFreshnessRequest(r request, args map[string]any, role string) bool {
-	if role != "workload" || r.Tool != "read" || args["operation"] != r.Operation || r.Operation != "summary" && r.Operation != "editing_context" && r.Operation != "source" {
+	if role != "workload" || args["operation"] != r.Operation {
 		return false
 	}
-	if r.Operation == "summary" {
+	switch r.name() {
+	case "read.summary", "relations.callers", "search.symbols":
 		return true
+	case "read.editing_context", "read.source":
+	default:
+		return false
 	}
 	values := []map[string]any{args}
 	if value, present := args["options"]; present {
@@ -32,15 +40,29 @@ func readFreshnessRequest(r request, args map[string]any, role string) bool {
 	return true
 }
 
+// readFreshnessCodeFor narrows the shared codes per read. Source retries a
+// deferred miss or a superseded selection; callers and symbol search can only
+// refuse a superseded selection.
+func readFreshnessCodeFor(tool, code string, reason any) bool {
+	switch tool {
+	case "read.source":
+		return code == "projection_superseded" || code == "file_view_pending" && reason == "projection_deferred"
+	case "relations.callers", "search.symbols":
+		return code == "projection_superseded"
+	default:
+		return readFreshnessCode(code)
+	}
+}
+
 func (e *rpcError) retryReadFreshness(r request, args map[string]any, role string) bool {
 	if e == nil || e.Code != -32000 || !readFreshnessRequest(r, args, role) {
 		return false
 	}
 	code, _ := e.Data["error_code"].(string)
-	if r.Operation == "source" && (code != "file_view_pending" || e.Data["reason"] != "projection_deferred") {
+	if !readFreshnessCodeFor(r.name(), code, e.Data["reason"]) {
 		return false
 	}
 	retriable, _ := e.Data["retriable"].(bool)
 	unknown, known := e.Data["delivery_unknown"].(bool)
-	return readFreshnessCode(code) && retriable && known && !unknown && e.Data["retry_scope"] == "read_only"
+	return retriable && known && !unknown && e.Data["retry_scope"] == "read_only"
 }

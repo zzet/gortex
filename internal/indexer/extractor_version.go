@@ -45,9 +45,9 @@ var extractorVersions = map[string]int{
 	"rust":       7,                                      // retain source imports for trait-object dispatch; decorated fns carry decorated_from_line so a route on an attribute line attributes to its handler; retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
-	"python":     2,                                      // decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler
+	"python":     3,                                      // each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename (was: decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
-	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
+	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
 	"ruby":       2,                                      // Rails callback edges are emitted in a stable action order

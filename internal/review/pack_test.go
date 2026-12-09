@@ -113,6 +113,38 @@ func TestBuildReviewPack_Tiers(t *testing.T) {
 	require.False(t, pack.Truncated, "an unbounded pack is never truncated")
 }
 
+// TestBuildReviewPack_ModuleLevelCallerIsOutline proves a depth-1 caller that is
+// a whole file (code at module level) is listed as an outline entry: its graph
+// span is the entire file, so rendering it as caller source would spend the
+// budget on the whole module.
+func TestBuildReviewPack_ModuleLevelCallerIsOutline(t *testing.T) {
+	g, view, diff, impact, repoRoot := newPackFixture(t)
+	script := "package main\n\nvar _ = svc.Handle\n\nfunc init() { svc.Handle() }\n"
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "app/script.go"), []byte(script), 0o644))
+	g.AddNode(&graph.Node{
+		ID: "app/script.go", Kind: graph.KindFile, Name: "script.go",
+		FilePath: "app/script.go", Language: "go", StartLine: 1, EndLine: 5,
+	})
+	impact.ByDepth[1] = append(impact.ByDepth[1], analysis.ImpactEntry{
+		ID: "app/script.go", Name: "script.go", Kind: string(graph.KindFile), FilePath: "app/script.go", Line: 1,
+	})
+
+	pack := BuildReviewPack(g, view, diff, impact, 0)
+
+	require.Len(t, pack.Callers, 1)
+	require.Equal(t, "app/svc.go::Caller", pack.Callers[0].ID)
+	require.Len(t, pack.Outline, 2)
+	var file PackEntry
+	for _, e := range pack.Outline {
+		if e.ID == "app/script.go" {
+			file = e
+		}
+	}
+	require.Equal(t, TierOutline, file.Tier, "a module-level caller is listed in the outline tier")
+	require.Equal(t, "script.go", file.Signature)
+	require.Empty(t, file.Source, "the whole file is never rendered as caller source")
+}
+
 // TestBuildReviewPack_BudgetDemotesOutlineFirst proves the budget fills tier 1,
 // then tier 2, then tier 3 — and demotes tier 3 before tier 2 when tight.
 func TestBuildReviewPack_BudgetDemotesOutlineFirst(t *testing.T) {

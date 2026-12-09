@@ -120,6 +120,17 @@ type ServerSpec struct {
 	// degrades to reference confirmation: it skips the sweep and header
 	// files and warns with the remediation.
 	NeedsCompileDB bool
+	// AnnounceConfiguration makes the client send an empty
+	// `workspace/didChangeConfiguration` right after `initialized`, for a
+	// server that waits for one before it starts work. pyright 1.1.403 (the
+	// version Serena 2.1.0 pins) is the case: for a client that advertises
+	// workspace folders it never pulls its settings and never answers a
+	// later textDocument request until the notification arrives. Newer
+	// pyright starts on `initialized` alone, and editors send the
+	// notification anyway, so it costs a server that does not need it
+	// nothing. Not sent over a dialed (shared IDE) connection, and not to an
+	// alternative command the spec falls back to.
+	AnnounceConfiguration bool
 	// DefaultSweepMode overrides the global demand-gated default of the
 	// per-file hover / call-hierarchy sweep for this server. Empty keeps
 	// the "demand" default; "full" makes the server sweep every file
@@ -472,9 +483,10 @@ var Servers = []ServerSpec{
 			".py":  "python",
 			".pyi": "python",
 		},
-		Priority:    5,
-		Daemon:      true,
-		MaxParallel: 10,
+		Priority:              5,
+		Daemon:                true,
+		MaxParallel:           10,
+		AnnounceConfiguration: true,
 		AlternativeCommands: []ServerAlt{
 			// jedi-language-server / pylsp are common alternates.
 			{Command: "jedi-language-server"},

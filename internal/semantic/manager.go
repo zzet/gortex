@@ -469,8 +469,15 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 	// whose randomised order let whichever language the map happened to yield
 	// first win the wall-clock — a Go-primary repo with a minor TS tree could
 	// see its gopls pass never run because tsserver enriched first.
+	// A provider that serves several languages wins each of them, but one pass
+	// over a repository covers them all: a SCIP indexer listed for [c, cpp]
+	// compiles the whole repository each time it runs.
+	ranProviders := make(map[Provider]struct{}, len(langProviders))
 	for _, lang := range orderLangsByComposition(langProviders, langCounts) {
 		provider := langProviders[lang]
+		if _, ran := ranProviders[provider]; ran {
+			continue
+		}
 		if !provider.Available() {
 			m.logger.Debug("semantic provider unavailable, skipping",
 				zap.String("provider", provider.Name()),
@@ -493,6 +500,7 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 			continue
 		}
 
+		ranProviders[provider] = struct{}{}
 		results = m.runEnrichForProvider(g, roots, lang, provider, nodeCounts, opts, checkoutErrors, results, partial)
 	}
 
@@ -897,6 +905,7 @@ func (m *Manager) setEnrichStatus(repo, provider, lang, state string, deadline t
 		st.ReferencesAddPass = result.ReferencesAddPass
 		st.Degraded = result.Degraded
 		st.DegradedReason = result.DegradedReason
+		st.Unresponsive = result.Unresponsive
 	}
 	key := repo + "\x00" + provider
 	m.mu.Lock()
@@ -1422,6 +1431,12 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 			state = EnrichStatePartial
 			partial[repoName] = true
 		}
+		// The pass finished, but the server never worked, so the repo is not
+		// enriched: report it incomplete, which keeps the whole-repo marker
+		// unwritten and lets a later pass retry.
+		if result.Unresponsive {
+			partial[repoName] = true
+		}
 		// A degraded (compile-db-missing) pass completes normally; surface its
 		// reason as the status detail when there is no abort reason to report.
 		detail := result.AbortReason
@@ -1435,14 +1450,23 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 		// partial / cut pass writes NOTHING — its marker must not claim the
 		// repo is fully enriched. recordEnrichMarker is a no-op when the caller
 		// supplied no sha or the backend does not persist enrichment state.
-		if !result.Partial {
+		// An unresponsive pass writes none either: the server never worked,
+		// and a marker would skip the pass on restart even after the server
+		// is fixed or replaced.
+		if !result.Partial && !result.Unresponsive {
 			m.recordEnrichMarker(g, repoName, provider.Name(), rs, result.CoveragePercent)
 		}
 
-		m.logger.Info("semantic enrichment complete",
+		logDone := m.logger.Info
+		if result.Unresponsive {
+			logDone = m.logger.Warn
+		}
+		logDone("semantic enrichment complete",
 			zap.String("provider", provider.Name()),
 			zap.String("language", lang),
 			zap.Bool("partial", result.Partial),
+			zap.Bool("degraded", result.Degraded),
+			zap.String("degraded_reason", result.DegradedReason),
 			zap.Int("confirmed", result.EdgesConfirmed),
 			zap.Int("added", result.EdgesAdded),
 			zap.Int("refuted", result.EdgesRefuted),

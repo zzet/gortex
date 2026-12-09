@@ -96,52 +96,87 @@ func cleanTrustRoot(root string) string {
 	return filepath.Clean(root)
 }
 
-// SetLSPBuildTrust applies a build trust mode for root:
-//   - "off" removes root's project entry and clears the global setting, so
-//     no build-running server runs in root unless an environment variable
-//     says so;
-//   - "project" trusts every server in root (replacing any narrower entry);
+// SetLSPBuildTrust applies a build trust mode for root, so that afterwards
+// the setting for root is exactly what the mode says:
+//   - "off" clears the global setting and removes every project entry that
+//     covers root — root's own and any parent's, since a parent entry would
+//     keep root trusted — so no build-running server runs in root unless an
+//     environment variable says so;
+//   - "project" trusts every server in root (replacing any entry for root)
+//     and clears the global setting, which would otherwise trust every other
+//     repository too;
 //   - "global" trusts every server in every repository.
 //
 // It changes the in-memory config only; call Save to persist it.
 func (gc *GlobalConfig) SetLSPBuildTrust(mode, root string) error {
+	_, err := gc.SetLSPBuildTrustReport(mode, root)
+	return err
+}
+
+// SetLSPBuildTrustReport is SetLSPBuildTrust that also returns the project
+// roots it removed.
+func (gc *GlobalConfig) SetLSPBuildTrustReport(mode, root string) ([]string, error) {
 	bt := &gc.LSP.BuildTrust
+	var removed []string
+	drop := func(match func(entry string) bool) {
+		bt.Projects = slices.DeleteFunc(bt.Projects, func(p LSPBuildTrustProject) bool {
+			if p.Root != "" && match(cleanTrustRoot(p.Root)) {
+				removed = append(removed, cleanTrustRoot(p.Root))
+				return true
+			}
+			return false
+		})
+	}
 	switch mode {
 	case LSPBuildTrustModeOff:
 		bt.Global = nil
 		if root != "" {
 			r := cleanTrustRoot(root)
-			bt.Projects = slices.DeleteFunc(bt.Projects, func(p LSPBuildTrustProject) bool { return cleanTrustRoot(p.Root) == r })
+			drop(func(entry string) bool { return pathWithin(entry, r) })
 		}
 	case LSPBuildTrustModeProject:
 		if root == "" {
-			return fmt.Errorf("lsp build trust: project mode needs a project root")
+			return nil, fmt.Errorf("lsp build trust: project mode needs a project root")
 		}
 		r := cleanTrustRoot(root)
-		bt.Projects = slices.DeleteFunc(bt.Projects, func(p LSPBuildTrustProject) bool { return cleanTrustRoot(p.Root) == r })
+		bt.Global = nil
+		drop(func(entry string) bool { return entry == r })
+		removed = nil // replaced by the new entry, not removed
 		bt.Projects = append(bt.Projects, LSPBuildTrustProject{Root: r})
 	case LSPBuildTrustModeGlobal:
 		bt.Global = []string{LSPBuildTrustAll}
 	default:
-		return fmt.Errorf("lsp build trust: unknown mode %q (want off, project or global)", mode)
+		return nil, fmt.Errorf("lsp build trust: unknown mode %q (want off, project or global)", mode)
 	}
-	return nil
+	return removed, nil
 }
 
 // LSPBuildTrustMode describes the setting that applies to root: "global"
-// (some or all servers trusted everywhere), "project" (an entry covers root)
-// or "off".
+// (every server trusted everywhere), "global: <servers>" for a narrower
+// global list, "project" (an entry covering root trusts every server),
+// "project: <servers>" for a narrower entry, or "off".
 func (gc *GlobalConfig) LSPBuildTrustMode(root string) string {
 	bt := gc.LSP.BuildTrust
 	if len(bt.Global) > 0 {
-		return LSPBuildTrustModeGlobal
+		if lspTrustListMatches(bt.Global, nil) {
+			return LSPBuildTrustModeGlobal
+		}
+		return LSPBuildTrustModeGlobal + ": " + strings.Join(bt.Global, ", ")
 	}
 	if root != "" {
 		r := cleanTrustRoot(root)
+		var narrow []string
 		for _, p := range bt.Projects {
-			if p.Root != "" && pathWithin(cleanTrustRoot(p.Root), r) {
+			if p.Root == "" || !pathWithin(cleanTrustRoot(p.Root), r) {
+				continue
+			}
+			if len(p.Servers) == 0 || lspTrustListMatches(p.Servers, nil) {
 				return LSPBuildTrustModeProject
 			}
+			narrow = append(narrow, p.Servers...)
+		}
+		if len(narrow) > 0 {
+			return LSPBuildTrustModeProject + ": " + strings.Join(narrow, ", ")
 		}
 	}
 	return LSPBuildTrustModeOff

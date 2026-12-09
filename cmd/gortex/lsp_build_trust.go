@@ -60,7 +60,8 @@ func currentLSPBuildTrust(root string) string {
 }
 
 // applyLSPBuildTrust writes a build trust mode for root into the user config
-// (~/.gortex/config.yaml) and says what it did. dryRun only reports.
+// (~/.gortex/config.yaml), then reports the setting now in effect for root.
+// dryRun only reports.
 func applyLSPBuildTrust(w io.Writer, mode, root string, dryRun bool) error {
 	if !validLSPBuildTrustMode(mode) {
 		return fmt.Errorf("--lsp-build-trust: want off, project or global, got %q", mode)
@@ -72,23 +73,43 @@ func applyLSPBuildTrust(w io.Writer, mode, root string, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	if err := gc.SetLSPBuildTrust(mode, root); err != nil {
+	before := gc.LSPBuildTrustMode(root)
+	removed, err := gc.SetLSPBuildTrustReport(mode, root)
+	if err != nil {
 		return err
 	}
-	what := map[string]string{
-		config.LSPBuildTrustModeOff:     "build-running language servers are off for " + root,
-		config.LSPBuildTrustModeProject: "build-running language servers are on for " + root,
-		config.LSPBuildTrustModeGlobal:  "build-running language servers are on for every repository",
-	}[mode]
 	if dryRun {
-		fmt.Fprintf(w, "[dry-run] would record in %s: %s\n", gc.ConfigPath(), what)
+		fmt.Fprintf(w, "[dry-run] would record in %s: build-running language servers for %s: %s\n",
+			gc.ConfigPath(), root, gc.LSPBuildTrustMode(root))
 		return nil
 	}
 	if err := gc.Save(); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "  %s (recorded in %s; restart the daemon to apply it to servers already running)\n", what, gc.ConfigPath())
+	for _, r := range removed {
+		if r != root {
+			fmt.Fprintf(w, "  removed the trust entry for %s, which covered %s\n", r, root)
+		}
+	}
+	fmt.Fprintf(w, "  recorded in %s\n", gc.ConfigPath())
+	reportLSPBuildTrust(w, root, gc.LSPBuildTrustMode(root))
+	if before != config.LSPBuildTrustModeOff && mode == config.LSPBuildTrustModeOff {
+		fmt.Fprintln(w, "  servers already running keep running until the daemon restarts (`gortex daemon restart`); no new file is opened in them")
+	} else if mode != config.LSPBuildTrustModeOff {
+		fmt.Fprintln(w, "  applies the next time Gortex starts or uses one of these servers; no restart needed")
+	}
 	return nil
+}
+
+// reportLSPBuildTrust prints the setting in effect for root: the user config
+// mode, and any trust variable set in this environment, which turns servers
+// on whatever the config says.
+func reportLSPBuildTrust(w io.Writer, root, mode string) {
+	fmt.Fprintf(w, "  build-running language servers for %s: %s\n", root, mode)
+	if envs := lsp.TrustBuildEnvsSet(); len(envs) > 0 {
+		fmt.Fprintf(w, "  warning: %s set in this environment; a daemon started with it keeps those servers on regardless of this setting\n",
+			strings.Join(envs, ", "))
+	}
 }
 
 var configLSPBuildTrustCmd = &cobra.Command{
@@ -98,9 +119,15 @@ var configLSPBuildTrustCmd = &cobra.Command{
 
 Modes:
   status   show the setting for path (default: the current directory)
-  off      turn them off for path, and clear the setting for every repository
-  project  turn them on for path and everything below it
+  off      turn them off for path: clears the global setting and removes
+           every project entry covering path (a parent's included)
+  project  turn them on for path and everything below it, and clear the
+           global setting
   global   turn them on for every repository
+
+Turning servers on applies the next time Gortex uses them. Turning them off
+stops new files reaching them at once; a server already running keeps running
+until the daemon restarts.
 
 The setting lives in your own config (~/.gortex/config.yaml, lsp.build_trust),
 which a repository's .gortex.yaml cannot change and agent sessions cannot
@@ -122,9 +149,9 @@ on as well.`,
 			return err
 		}
 		if mode == "status" {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", abs, currentLSPBuildTrust(abs))
+			reportLSPBuildTrust(cmd.OutOrStdout(), abs, currentLSPBuildTrust(abs))
 			if servers := lspBuildServersOnPath(); len(servers) > 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "installed: %s\n", strings.Join(servers, ", "))
+				fmt.Fprintf(cmd.OutOrStdout(), "  installed: %s\n", strings.Join(servers, ", "))
 			}
 			return nil
 		}
