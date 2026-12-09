@@ -26,18 +26,6 @@ Visible effects:
 
 ## Bare repository roots and nested worktrees
 
-For a store with a previously published graph at a bare root, take a consistent
-backup of the store and its matching configuration before upgrading. The new
-catalog format records a transfer to the worktree on Git's symbolic HEAD
-branch. Older binaries refuse the newer format, including when rebuild is
-enabled. To downgrade, restore a compatible backup before starting the older
-binary.
-
-A transfer preserves the graph ID and primary role. Existing readers retain
-their pinned data. New reads of the affected graph wait for recovery or report
-the reason they cannot proceed. Startup and reload resume an interrupted
-transfer after checking that the same checkout and configuration still exist.
-
 - **A bare-root entry now indexes its HEAD worktree, under the same prefix.** A
   `repos` entry naming a bare repository's directory (`repo/` of
   `git clone --bare <url> repo/.git`, as an older `gortex init` or
