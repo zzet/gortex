@@ -411,7 +411,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
 			if err := contractCoreReadError(ctx); err != nil {
-				res = mcp.NewToolResultError(err.Error())
+				res = s.metadataReadError(ctx, req, err)
 			}
 		}
 		if status := contractConsumerStatusFromContext(ctx); status != nil && hErr == nil && res != nil &&
@@ -421,7 +421,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			// was read (or exact policy failed), its checked failure cannot be hidden.
 			if binding != nil && (status.mode == contractConsumerRequired || len(binding.views) > 0 || binding.lazyErr != nil) {
 				if err := binding.validate(ctx); err != nil {
-					res = mcp.NewToolResultError(err.Error())
+					res = s.metadataReadError(ctx, req, err)
 				}
 			}
 		}

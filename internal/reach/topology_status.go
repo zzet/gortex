@@ -28,6 +28,9 @@ type TopologyStatus struct {
 	// queued or being read in the background. Until those reads land, no
 	// published reach record is served.
 	FrontierReads *FrontierReads `json:"frontier_reads,omitempty"`
+	// LookupCrossings counts, for the process, the impact lookups a
+	// mutation crossed.
+	LookupCrossings LookupCrossings `json:"lookup_crossings"`
 	// WholeGraph counts the holders of the whole-graph gate. Its writers
 	// include repository mutations that started while the coupling was not
 	// ready; they keep the whole graph until they finish.
@@ -90,6 +93,24 @@ type FrontierReads struct {
 	QueuedFiles   int      `json:"queued_files"`
 	InFlightFiles int      `json:"in_flight_files"`
 	Repositories  []string `json:"repositories,omitempty"`
+}
+
+// LookupCrossings counts impact lookups that a mutation crossed. Retried walks
+// were read again; truncated ones returned a lower bound after a second
+// crossing, or no record after a crossed cached read. BesidePendingFrontierRead
+// counts the crossings that only the whole graph's build showed, because the
+// lookup overlapped a pending frontier read.
+type LookupCrossings struct {
+	Retried                   uint64 `json:"retried"`
+	Truncated                 uint64 `json:"truncated"`
+	BesidePendingFrontierRead uint64 `json:"beside_pending_frontier_read"`
+}
+
+func inFlightFiles(c *repoCoupling, g graph.Store) int {
+	if c.inflightStore != g {
+		return 0
+	}
+	return c.learnInflight
 }
 
 // TopologyGate counts one gate's readers, writers and waiting writers.
@@ -176,12 +197,17 @@ func Topology(g graph.Store, repos ...string) TopologyStatus {
 			TookMS:      float64(c.lastRead.took.Microseconds()) / 1000,
 		}
 	}
+	status.LookupCrossings = LookupCrossings{
+		Retried:                   lookupRetried.Load(),
+		Truncated:                 lookupTruncated.Load(),
+		BesidePendingFrontierRead: lookupCrossedBesideFrontierRead.Load(),
+	}
 	if supported && c.frontierPending(g) {
-		status.FrontierReads = &FrontierReads{
-			QueuedFiles:   len(c.learnFiles),
-			InFlightFiles: c.learnInflight,
-			Repositories:  slices.Clone(c.learnRepos),
+		reads := &FrontierReads{InFlightFiles: inFlightFiles(c, g)}
+		if c.store == g {
+			reads.QueuedFiles, reads.Repositories = len(c.learnFiles), slices.Clone(c.learnRepos)
 		}
+		status.FrontierReads = reads
 	}
 	if len(repos) == 0 {
 		for repo := range t.repos {
