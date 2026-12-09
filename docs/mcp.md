@@ -529,9 +529,10 @@ is terminal for that transaction; repair it separately with
 
 Once a batch commits, it can return `disk_status=committed` and
 `graph_status=pending` even during daemon startup, before the watcher is ready.
-Full ACK gives graph admission and publication a shared wait budget. Local ACK
-does not wait for graph publication. Check the same transaction ID for the final
-verdict; do not resend to make a pending batch finish.
+For canonical batches, full ACK gives graph admission and publication a shared
+wait budget, and local ACK does not wait for publication. Checkout batches
+return after ticket admission without waiting for publication. Check the same
+transaction ID for the final verdict; do not resend to make a pending batch finish.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write

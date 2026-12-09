@@ -90,6 +90,9 @@ type IndexResult struct {
 	// whole repo as changed because of one unparseable file. Empty on
 	// a clean pass and on full-index passes.
 	FailedFiles []string `json:"failed_files,omitempty"`
+	// ReparsedFiles are absolute paths successfully reparsed by this pass.
+	// Unlike StaleFileCount, this is per-file evidence, not discovery work.
+	ReparsedFiles []string `json:"-"`
 	// QuarantinedFiles is the number of files held in the parser
 	// crash-isolation quarantine after this pass — files that
 	// SIGSEGV'd / hung / panicked the parser and were skipped with a
@@ -8246,6 +8249,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		StaleFileCount:      len(staleFiles),
 		DeletedFileCount:    len(deletedFiles),
 		FailedFiles:         failedFiles,
+		ReparsedFiles:       reparsedFiles,
 		DurationMs:          time.Since(start).Milliseconds(),
 		DerivedInvalidation: invalidation,
 		CountsCached:        countsCached,

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1427,7 +1428,8 @@ func applyBatchPublicationResult(receipt *batchTransactionReceipt, path string, 
 // Hold ticket references independently of the bounded receipt registry until
 // the durable batch verdict has been recorded.
 func (s *Server) batchSettlementTickets(receipt batchTransactionReceipt) map[string]*mutationReceipt {
-	if receipt.GraphStatus != "pending" {
+	// A failed member does not make the other members' outcomes terminal.
+	if receipt.GraphStatus != "pending" && !slices.ContainsFunc(receipt.Results, func(r batchEditResult) bool { return r.ReindexPending }) {
 		return nil
 	}
 	tickets := make(map[string]*mutationReceipt, len(receipt.Files))
@@ -1452,6 +1454,16 @@ func (s *Server) settleBatchPublication(state *batchTransactionState, tickets ma
 	state.graphMu.Lock()
 	defer state.graphMu.Unlock()
 	current := state.snapshot()
+	if current.GraphStatus == "failed" {
+		// The failed verdict is sticky, but the admitted siblings still settle.
+		for _, file := range current.Files {
+			if ticket, ok := tickets[file.ReindexReceipt]; ok {
+				applyBatchPublicationResult(&current, file.RelativePath, ticket.outcome(false))
+			}
+		}
+		s.finishBatchPublication(state, current)
+		return
+	}
 	if current.GraphStatus != "pending" {
 		return
 	}

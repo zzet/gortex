@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
 
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -81,6 +83,7 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 	go func() {
 		defer done()
 		for target, group := range groups {
+			priorFailures := s.batchReconciliationFailures(group.paths)
 			var result *indexer.IndexResult
 			var err error
 			if target.root != "" {
@@ -88,14 +91,71 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 			} else {
 				result, err = s.multiIndexer.IncrementalReindexRepo(target.prefix, group.paths)
 			}
-			outcome := indexer.MutationResult{Reindexed: incrementalReindexSucceeded(result, err), Err: err}
-			if !outcome.Reindexed && outcome.Err == nil {
-				outcome.Err = errors.New("scoped batch reconciliation did not index the complete frontier")
+			var failures map[string]error
+			if err == nil {
+				failures, err = batchReconciliationFileErrors(result, group.paths)
 			}
-			for _, result := range group.results {
-				result <- outcome
-				close(result)
+			if err == nil && !result.ResolutionWriteRefused {
+				for _, prior := range priorFailures {
+					if failures[prior.path] == nil && slices.Contains(result.ReparsedFiles, prior.path) {
+						prior.mu.Lock()
+						prior.reconciled = true
+						prior.mu.Unlock()
+					}
+				}
+			}
+			for i, done := range group.results {
+				memberErr := err
+				if memberErr == nil {
+					memberErr = failures[group.paths[i]]
+				}
+				done <- indexer.MutationResult{Reindexed: memberErr == nil, Err: memberErr}
+				close(done)
 			}
 		}
 	}()
+}
+
+// Snapshot only older failures from this path set. Pending tickets, including
+// ones that fail during the reconcile, are not evidence of an older gap.
+func (s *Server) batchReconciliationFailures(paths []string) []*mutationReceipt {
+	var failures []*mutationReceipt
+	s.mutationReceipts.Range(func(_, value any) bool {
+		receipt := value.(*mutationReceipt)
+		if receipt.checkoutScoped || receipt.generation != 0 || !slices.Contains(paths, receipt.path) {
+			return true
+		}
+		receipt.mu.RLock()
+		failed := !receipt.reconciled && receipt.completed && (receipt.result.Err != nil || !receipt.result.Reindexed)
+		receipt.mu.RUnlock()
+		if failed {
+			failures = append(failures, receipt)
+		}
+		return true
+	})
+	return failures
+}
+
+func batchReconciliationFileErrors(result *indexer.IndexResult, paths []string) (map[string]error, error) {
+	if result != nil {
+		if len(result.FailedFiles) == 0 {
+			return nil, nil
+		}
+		failed := make(map[string]error, len(result.FailedFiles))
+		for _, path := range result.FailedFiles {
+			if clean := filepath.Clean(path); slices.Contains(paths, clean) {
+				failed[clean] = errors.New("scoped batch reconciliation did not index this file")
+			}
+		}
+		if len(failed) != 0 {
+			for _, detail := range result.Errors {
+				if clean := filepath.Clean(detail.FilePath); failed[clean] != nil && detail.Error != "" {
+					failed[clean] = errors.New(detail.Error)
+				}
+			}
+			return failed, nil
+		}
+	}
+	// Preserve a pass-level failure if there is no attributable member.
+	return nil, errors.New("scoped batch reconciliation did not index the complete frontier")
 }

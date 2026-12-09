@@ -1,7 +1,10 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -12,6 +15,8 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
@@ -138,6 +143,12 @@ func (w *blockedBatchAdmissionWatcher) EnqueueFileMutations(ctx context.Context,
 }
 
 func TestAtomicBatchFullACKBoundsBlockedAdmission(t *testing.T) {
+	t.Run("apply", func(t *testing.T) { testAtomicBatchBlockedAdmission(t, false) })
+	t.Run("recover", func(t *testing.T) { testAtomicBatchBlockedAdmission(t, true) })
+}
+
+func testAtomicBatchBlockedAdmission(t *testing.T, recoverPrepared bool) {
+	t.Helper()
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	w := &blockedBatchAdmissionWatcher{entered: make(chan struct{}), release: release}
@@ -147,6 +158,13 @@ func TestAtomicBatchFullACKBoundsBlockedAdmission(t *testing.T) {
 	root := t.TempDir()
 	a := writeAtomicBatchFixture(t, root, "a.txt", "before\n")
 	b := writeAtomicBatchFixture(t, root, "b.txt", "before\n")
+	const id = "blocked-admission"
+	if recoverPrepared {
+		prepareAtomicRecoveryFixture(t, s, id, []string{a, b}, []string{"before\n", "before\n"}, []string{"after\n", "after\n"})
+		for _, path := range []string{a, b} {
+			require.NoError(t, os.WriteFile(path, []byte("after\n"), 0o644))
+		}
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	joined := make(chan struct{})
@@ -154,7 +172,7 @@ func TestAtomicBatchFullACKBoundsBlockedAdmission(t *testing.T) {
 	var runErr error
 	go func() {
 		defer close(joined)
-		receipt, runErr = s.runBatchTransaction(ctx, []batchEditItem{atomicFileEdit(a, "before", "after"), atomicFileEdit(b, "before", "after")}, "blocked-admission")
+		receipt, runErr = s.runBatchTransaction(ctx, []batchEditItem{atomicFileEdit(a, "before\n", "after\n"), atomicFileEdit(b, "before\n", "after\n")}, id)
 	}()
 	select {
 	case <-w.entered:
@@ -171,11 +189,72 @@ func TestAtomicBatchFullACKBoundsBlockedAdmission(t *testing.T) {
 	require.Equal(t, "pending", receipt.GraphStatus)
 	require.Equal(t, "after\n", readAtomicBatchFixture(t, a))
 	require.Equal(t, "after\n", readAtomicBatchFixture(t, b))
+	stored, err := (&Server{}).batchTransactionStatus(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, "committed", stored.DiskStatus, "a restart can verify the ACK while admission is still blocked")
+	require.Equal(t, recoverPrepared, stored.Recovered)
 	unblock()
 	require.Eventually(t, func() bool {
-		receipt, found, err := readBatchManifest("blocked-admission")
+		receipt, found, err := readBatchManifest(id)
 		return err == nil && found && receipt.GraphStatus == "fresh"
 	}, 2*time.Second, 5*time.Millisecond)
 	s.DrainBackground()
 	require.Equal(t, [][]string{{a, b}}, w.sets)
+}
+
+type batchFailingExtractor struct{ parser.Extractor }
+
+func (e batchFailingExtractor) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
+	if bytes.Contains(src, []byte("func BrokenAfter()")) {
+		return nil, errors.New("injected file extraction failure")
+	}
+	return e.Extractor.Extract(path, src)
+}
+
+func TestAtomicBatchWatcherlessPartialFailureAndRepair(t *testing.T) {
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	reg := parser.NewRegistry()
+	reg.Register(batchFailingExtractor{languages.NewGoExtractor()})
+	s, root := setupTestServerWithRegistry(t, reg)
+	t.Cleanup(s.DrainBackground)
+	good := filepath.Join(root, "main.go")
+	bad := writeAtomicBatchFixture(t, root, "bad.go", "package main\nfunc BeforeBad() {}\n")
+	_, err := s.indexer.IncrementalReindexPaths(root, []string{bad})
+	require.NoError(t, err)
+	first, err := s.runBatchTransaction(t.Context(), []batchEditItem{
+		atomicFileEdit(good, "func helper()", "func HealthyAfter()"),
+		atomicFileEdit(bad, "func BeforeBad()", "func BrokenAfter()"),
+	}, "partial-watcherless")
+	require.NoError(t, err)
+	require.Equal(t, "committed", first.DiskStatus)
+	require.Equal(t, "failed", first.GraphStatus)
+	byFile := func(receipt batchTransactionReceipt) map[string]batchEditResult {
+		results := make(map[string]batchEditResult, len(receipt.Results))
+		for _, member := range receipt.Results {
+			results[filepath.Base(member.FilePath)] = member
+		}
+		return results
+	}
+	members := byFile(first)
+	require.True(t, members["main.go"].Reindexed, "%+v", members)
+	require.Empty(t, members["main.go"].ReindexError)
+	require.False(t, members["bad.go"].Reindexed)
+	require.Contains(t, members["bad.go"].ReindexError, "injected file extraction failure")
+	require.NotNil(t, s.graph.GetNode("main.go::HealthyAfter"))
+	require.Equal(t, "failed", s.freshnessFor(t.Context(), "relations", nil, []string{bad}).state)
+
+	second, err := s.runBatchTransaction(t.Context(), []batchEditItem{
+		atomicFileEdit(bad, "func BrokenAfter()", "func RepairedAfter()"),
+	}, "repair-watcherless")
+	require.NoError(t, err)
+	require.Equal(t, "fresh", second.GraphStatus)
+	require.NotNil(t, s.graph.GetNode("bad.go::RepairedAfter"))
+	require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{bad}).state)
+	historical, err := s.batchTransactionStatus(t.Context(), first.TransactionID)
+	require.NoError(t, err)
+	require.Equal(t, "failed", historical.GraphStatus)
+	require.Equal(t, members["bad.go"].ReindexError, byFile(historical)["bad.go"].ReindexError)
+	ticket, ok := s.mutationReceiptState(members["bad.go"].ReindexReceipt)
+	require.True(t, ok)
+	require.ErrorContains(t, ticket.Err, "injected file extraction failure")
 }

@@ -86,6 +86,7 @@ type mutationReceipt struct {
 	checkoutID                 string
 	checkoutIncarnation        string
 	barrierRecoveredGeneration uint64
+	reconciled                 bool // a later scoped reparse repaired this generationless failure
 	// viewPin is the requesting call's hold on the view the admitted work was
 	// admitted against. Publication runs on a coordinator or watcher loop the
 	// request does not wait for, so the request's own lease is long gone by
@@ -796,7 +797,7 @@ func (s *Server) mutationReceiptsForRepos(ctx context.Context, repos ...string) 
 		// never marks an original result fresh; exact route readiness remains
 		// the authority for the current view.
 		receipt.mu.RLock()
-		historical := receipt.checkoutScoped && receipt.completed && (errors.Is(receipt.result.Err, indexer.ErrCheckoutRefreshSuperseded) || receipt.barrierRecoveredGeneration > 0)
+		historical := receipt.reconciled || receipt.checkoutScoped && receipt.completed && (errors.Is(receipt.result.Err, indexer.ErrCheckoutRefreshSuperseded) || receipt.barrierRecoveredGeneration > 0)
 		receipt.mu.RUnlock()
 		if historical {
 			return true

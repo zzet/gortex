@@ -380,6 +380,15 @@ func (s *Server) recoverBatchTransaction(ctx context.Context, state *batchTransa
 		receipt.Summary = batchSummary(receipt.Results)
 		receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "committed", "committed", "pending"
 		receipt.Error = ""
+		// ACK can return while graph admission is blocked. A fresh server must
+		// be able to verify the recovered disk verdict without that worker.
+		if err := s.persistBatchManifest(receipt); err != nil {
+			prepared := state.snapshot()
+			prepared.DiskStatus = "unknown"
+			prepared.Error = "could not persist recovered commit: " + err.Error()
+			state.publish(prepared, true)
+			return
+		}
 		state.publish(receipt, false)
 		s.refreshBatchGraphReleasing(ctx, state, release)
 		release = nil // graph admission took ownership of the frontier
