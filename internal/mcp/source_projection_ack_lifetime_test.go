@@ -14,7 +14,7 @@ import (
 // leaf call which has no original-RPC lifetime. Graph publication and physical
 // bytes are real; neither a completed ticket nor cached exact=true is proof.
 func TestOriginalFullAcknowledgementSurvivesVerifiedProjectionRetirement(t *testing.T) {
-	for _, mode := range []string{"", "full"} {
+	for _, mode := range []string{"full"} {
 		t.Run("mode="+mode, func(t *testing.T) {
 			previous := pendingFileProjections
 			registry := newPendingProjections()

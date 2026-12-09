@@ -180,7 +180,7 @@ func TestReadbackReferenceCampaign(t *testing.T) {
 		cell = readbackReferenceProtocolSchedule(cell, time.Duration(p.ProductDeadlineSeconds)*time.Second)
 	}
 	if role == "no_edit" && cell.Cell.ACKMode != "" {
-		t.Fatal("no-edit representative uses default full; local reuse requires proven equivalent report")
+		t.Fatal("no-edit representative uses the omitted product default; explicit local reuse requires proven equivalent report")
 	}
 	output := fmt.Sprintf("%s.cell-%03d.%s.json", p.Output, *readbackReferenceCellIndex, role)
 	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {

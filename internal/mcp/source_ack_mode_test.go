@@ -30,8 +30,17 @@ func ackModeServer(t *testing.T, mode string) (*Server, string) {
 	return s, root
 }
 
-func TestEditAckLocalConfigurationReturnsBeforeQueuedPublication(t *testing.T) {
-	s, root := ackModeServer(t, "local")
+func TestEditAckDefaultAndExplicitLocalReturnBeforeQueuedPublication(t *testing.T) {
+	for _, mode := range []string{"", "local"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			testEditAckLocalReturnsBeforeQueuedPublication(t, mode)
+		})
+	}
+}
+
+func testEditAckLocalReturnsBeforeQueuedPublication(t *testing.T, mode string) {
+	t.Helper()
+	s, root := ackModeServer(t, mode)
 	published := make(chan indexer.MutationResult, 1)
 	watcher := &renameFrontierWatcher{mutationTestWatcher: mutationTestWatcher{done: published}, announced: make(chan []string, 1)}
 	s.SetWatcher(watcher)
@@ -61,7 +70,7 @@ func TestEditAckLocalConfigurationReturnsBeforeQueuedPublication(t *testing.T) {
 	select {
 	case <-joined:
 	case <-time.After(time.Second):
-		t.Fatal("explicit edit.ack=local waited for unpublished background work")
+		t.Fatalf("edit.ack=%q waited for unpublished background work", mode)
 	}
 	require.NoError(t, resultErr)
 	require.False(t, result.IsError, "%v", result.Content)
@@ -85,8 +94,8 @@ func TestEditAckLocalConfigurationReturnsBeforeQueuedPublication(t *testing.T) {
 		window["counts"].(map[string]any)["reindex_wait"])
 }
 
-func TestEditAckDefaultAndExplicitFullWaitForActualPublication(t *testing.T) {
-	for _, mode := range []string{"", "full"} {
+func TestEditAckExplicitFullWaitsForActualPublication(t *testing.T) {
+	for _, mode := range []string{"full"} {
 		t.Run("mode="+mode, func(t *testing.T) {
 			s, root := ackModeServer(t, mode)
 			published := make(chan indexer.MutationResult, 1)
