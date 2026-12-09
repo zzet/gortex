@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 // The sparse-generation equivalence properties.
@@ -43,9 +44,13 @@ const (
 	// default corpus is fixed so a CI run is deterministic and cheap; a soak
 	// run sets this to a few hundred.
 	propSeedsEnv = "GORTEX_BUILDER_PROPERTY_SEEDS"
-	// propDefaultSeeds is the committed corpus size, chosen to keep both
-	// properties together well inside a minute and a half.
-	propDefaultSeeds = 12
+	// propDefaultSeeds is the committed corpus size of an ordinary run: a
+	// few seeds still check every property on every push.
+	propDefaultSeeds = 3
+	// propDeepSeeds is the corpus size of a deep run (testenv.Deep), chosen
+	// to keep both commit and dirty properties well inside a minute and a
+	// half each. Its first propDefaultSeeds seeds are the ordinary corpus.
+	propDeepSeeds = 12
 	// propGraphID names the dedicated graph every generated case builds for.
 	propGraphID = "graph-property"
 	// propDirtyLayerID names the working-tree layer of the generated checkout.
@@ -106,6 +111,9 @@ func propNewBuilder(store *store_sqlite.Store) *SparseGenerationBuilder {
 func propSeedCorpus(t *testing.T) []int64 {
 	t.Helper()
 	n := propDefaultSeeds
+	if testenv.Deep(t) {
+		n = propDeepSeeds
+	}
 	if raw := os.Getenv(propSeedsEnv); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 {

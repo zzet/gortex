@@ -20,6 +20,7 @@ import (
 	sitterparser "github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 // The adjacency preload loads only the edge kinds the applier reads. These
@@ -746,23 +747,44 @@ func TestAdjacencyKindFilterParitySQLite(t *testing.T) {
 // cache residency differs between the modes. Every run — legacy and
 // filtered, on every budget — must equal the filtered run with the hot cache
 // off, and every page must start from adjacency equal to the store's.
+//
+// A deep run checks every budget x full mode on every fixture and backend.
+// Otherwise each fixture and backend checks one of the four, chosen so every
+// pair of fixture, backend, budget and mode values still meets at least once.
 func TestAdjacencyKindFilterParityMultiPage(t *testing.T) {
+	deep := testenv.Deep(t)
+	budgets, fulls := []string{"", "1"}, []bool{true, false}
 	for i, fixture := range multiPageFixtures() {
 		providers := fixtureProviders(t, fixture)
-		for _, sqlite := range []bool{false, true} {
+		for b, sqlite := range []bool{false, true} {
 			backend := map[bool]string{false: "memory", true: "sqlite"}[sqlite]
+			// The memory backend takes variant i mod 4 and SQLite its
+			// complement, so each fixture sees both budgets and both modes.
+			pick := i % 4
+			if b == 1 {
+				pick = 3 - pick
+			}
 			t.Run(fmt.Sprintf("%s/fixture%d", backend, i), func(t *testing.T) {
 				var reference paritySnapshot
 				t.Run("cache=off", func(t *testing.T) {
 					t.Setenv("GORTEX_TSTYPES_HOTCACHE", "off")
 					reference = enrichSnapshot(t, "cache off", fixture, providers, parityRun{sqlite: sqlite, fan: 60})
 				})
-				for _, budget := range []string{"", "1"} {
+				for bi, budget := range budgets {
+					var modes []bool
+					for fi, full := range fulls {
+						if deep || bi<<1|fi == pick {
+							modes = append(modes, full)
+						}
+					}
+					if len(modes) == 0 {
+						continue
+					}
 					t.Run("budget="+budget, func(t *testing.T) {
 						if budget != "" {
 							t.Setenv("GORTEX_TSTYPES_HOTCACHE_MB", budget)
 						}
-						for _, full := range []bool{true, false} {
+						for _, full := range modes {
 							label := fmt.Sprintf("%s multipage %d budget=%q full=%v", backend, i, budget, full)
 							got := enrichSnapshot(t, label, fixture, providers, parityRun{sqlite: sqlite, fan: 60, full: full})
 							diffParity(t, label+" vs cache off", reference, got)
@@ -777,11 +799,18 @@ func TestAdjacencyKindFilterParityMultiPage(t *testing.T) {
 // The single-file pass runs all four phases on one applier: adjacency the
 // supers phase loaded (structural kinds only) is what the calls phase reads,
 // with the file's callers' calls loaded beside it.
+//
+// A deep run checks every fixture on both backends. Otherwise the fixtures
+// alternate between them, so each backend still sees at least two.
 func TestAdjacencyKindFilterParityEnrichFile(t *testing.T) {
+	deep := testenv.Deep(t)
 	fixtures := append(multiPageFixtures(), goldenFixtureFiles())
 	for i, fixture := range fixtures {
 		providers := fixtureProviders(t, fixture)
 		for _, sqlite := range []bool{false, true} {
+			if !deep && sqlite != (i%2 == 1) {
+				continue
+			}
 			label := fmt.Sprintf("enrichfile fixture%d sqlite=%v", i, sqlite)
 			legacy := enrichSnapshot(t, label, fixture, providers, parityRun{sqlite: sqlite, fan: 20, full: true, perFile: true})
 			filtered := enrichSnapshot(t, label, fixture, providers, parityRun{sqlite: sqlite, fan: 20, perFile: true})
