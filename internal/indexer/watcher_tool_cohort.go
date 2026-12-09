@@ -90,7 +90,7 @@ type toolPublicationMember struct {
 
 type toolPublicationResult struct {
 	attempted map[string]uint64
-	completed map[string]uint64
+	landed    map[string]uint64 // graph writes, not accepted receipts
 	members   []toolPublicationMember
 	result    *IndexResult
 	fanout    DerivedFanoutCompleteness
@@ -104,36 +104,73 @@ func (w *Watcher) drainToolPublications() {
 	w.publishQueuedToolPublications(ctx)
 }
 
+// The queue stays open until the repository lane becomes available. Check
+// that it can batch before opening an output mutation, without using this
+// read-only check as a substitute for the protected executor's checks.
+type toolPublicationPreparation struct {
+	watcher *Watcher
+	points  []queuedToolPublication
+	indexer *Indexer
+	taken   bool
+}
+
+func (p *toolPublicationPreparation) prepare() (bool, error) {
+	p.taken = true
+	p.points = p.watcher.takeToolPublications()
+	if len(p.points) < 2 {
+		return false, nil
+	}
+	p.indexer = p.watcher.currentMutationIndexer()
+	if p.indexer == nil {
+		return false, errWatcherIndexerMissing
+	}
+	var first string
+	for _, point := range p.points {
+		path, eligible := p.watcher.toolPublicationCandidate(p.indexer, point)
+		if !eligible {
+			continue
+		}
+		if first != "" && path != first {
+			return true, nil
+		}
+		first = path
+	}
+	return false, nil
+}
+
+func (w *Watcher) toolPublicationCandidate(idx *Indexer, point queuedToolPublication) (string, bool) {
+	if !w.generationCurrent(point.path, point.generation) || w.reconcileKindWithDisk(point.path, ChangeModified) != ChangeModified {
+		return "", false
+	}
+	if !idx.hasPendingResolutionRetry() && idx.fileMtimeMatches(point.path) {
+		return "", false // The point executor owns checked duplicate/unchanged-source proof.
+	}
+	return idx.prefixPath(idx.relKey(point.path)), true
+}
+
 func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 	attempt := newMutationSetPublicationAttempt(time.Now(), 0)
 	ctx = context.WithValue(ctx, publicationStampsKey{}, attempt.stamps)
 
-	var points []queuedToolPublication
+	preparation := toolPublicationPreparation{watcher: w}
 	var result toolPublicationResult
-	entered := false
-	err := w.indexer.coordinateRepositoryMutationPreparedSource(ctx, OutputEntryWatcherPatchGraph, nil, func(_ func(*OutputSourceContent)) error {
-		entered = true
-		points = w.takeToolPublications()
-		if len(points) < 2 {
-			return nil
-		}
-		idx := w.currentMutationIndexer()
-		if idx == nil {
-			return errWatcherIndexerMissing
-		}
+	executed := false
+	err := w.indexer.coordinateToolPublicationCohort(ctx, &preparation, func() error {
+		executed = true
 		var err error
-		result, err = w.reindexToolPublicationCohort(ctx, idx, points, attempt)
-		if err == nil {
-			// The history and event channel follow graph commit order. Only
-			// the nonblocking announcement belongs under the repository lane.
-			for i := range result.members {
-				w.publishGraphChange(result.members[i].event)
-			}
+		result, err = w.reindexToolPublicationCohort(ctx, preparation.indexer, preparation.points, attempt)
+		// These graph changes landed under this lane even when relation
+		// rebinding or the later output acceptance does not succeed.
+		for i := range result.members {
+			w.publishGraphChange(result.members[i].event)
 		}
 		return err
 	})
-	if !entered {
-		points = w.takeToolPublications()
+	points := preparation.points
+	if !executed && err != nil {
+		if !preparation.taken {
+			points = w.takeToolPublications()
+		}
 		retry := retryableMutationError(err)
 		for _, point := range points {
 			if retry {
@@ -148,11 +185,11 @@ func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 		return
 	}
 	defer clear(points)
-	if len(result.completed) != 0 {
+	if err == nil && len(result.landed) != 0 {
 		w.finishMutationSetPublication(attempt, result.result, nil, time.Now())
 	}
 	if len(result.members) != 0 {
-		if callbacks := w.dispatchToolPublicationMembers(result); callbacks != nil {
+		if callbacks := w.dispatchToolPublicationMembers(result, err); callbacks != nil {
 			// Keep the drain's asyncWork token until its callbacks return,
 			// without making any other member wait for them.
 			defer callbacks.Wait()
@@ -160,8 +197,8 @@ func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 	}
 	fallbacks := points[:0]
 	for _, point := range points {
-		if (err == nil && result.completed[point.path] == point.generation) || !w.generationCurrent(point.path, point.generation) {
-			continue
+		if result.landed[point.path] == point.generation || !w.generationCurrent(point.path, point.generation) {
+			continue // Landed members have their own completion or retry above.
 		}
 		if result.attempted[point.path] == point.generation && retryableMutationError(err) {
 			if !w.schedulePointMutationRetry(point.path, ChangeModified, point.generation, 1) {
@@ -191,27 +228,38 @@ func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 	w.runPointMutation(point.path, ChangeModified, point.generation, 0)
 }
 
-func (w *Watcher) dispatchToolPublicationMembers(result toolPublicationResult) *sync.WaitGroup {
-	complete := len(result.completed) != 0
+func (w *Watcher) dispatchToolPublicationMembers(result toolPublicationResult, err error) *sync.WaitGroup {
 	callbackCount := 0
 	for i := range result.members {
 		if result.members[i].notification.callback != nil {
 			callbackCount++
 		}
 	}
-	if callbackCount == 0 {
-		w.completeStormMutationWaiters(result.completed, result.result, nil, result.fanout)
-		return nil
-	}
-	if readyCount := len(result.members) - callbackCount; complete && readyCount > 0 {
-		ready := make(map[string]uint64, readyCount)
+	if err == nil {
+		if callbackCount == 0 {
+			w.completeStormMutationWaiters(result.landed, result.result, nil, result.fanout)
+			return nil
+		}
+		if readyCount := len(result.members) - callbackCount; readyCount > 0 {
+			ready := make(map[string]uint64, readyCount)
+			for i := range result.members {
+				member := &result.members[i]
+				if member.notification.callback == nil {
+					ready[member.point.path] = member.point.generation
+				}
+			}
+			w.completeStormMutationWaiters(ready, result.result, nil, result.fanout)
+		}
+	} else {
 		for i := range result.members {
 			member := &result.members[i]
 			if member.notification.callback == nil {
-				ready[member.point.path] = member.point.generation
+				w.finishLandedToolPublication(member.point, result.fanout, err)
 			}
 		}
-		w.completeStormMutationWaiters(ready, result.result, nil, result.fanout)
+		if callbackCount == 0 {
+			return nil
+		}
 	}
 
 	var callbacks sync.WaitGroup
@@ -225,15 +273,29 @@ func (w *Watcher) dispatchToolPublicationMembers(result toolPublicationResult) *
 		go func(point queuedToolPublication, notification symbolChangeNotification) {
 			defer callbacks.Done()
 			notification.dispatch()
-			if complete && !w.completeMutationWaitersGuarded(point.path, point.generation, nil, fanout, true) {
-				// A successor can be admitted during the callback. Cover
-				// the landed generation without consuming its successor.
-				w.noteMutationSuperseded()
-				w.completeMutationWaitersGuarded(point.path, point.generation, nil, fanout, false)
-			}
+			w.finishLandedToolPublication(point, fanout, err)
 		}(member.point, member.notification)
 	}
 	return &callbacks
+}
+
+func (w *Watcher) finishLandedToolPublication(point queuedToolPublication, fanout DerivedFanoutCompleteness, err error) {
+	if err != nil {
+		if retryableMutationError(err) {
+			// Rearm this member only after its own callback returns. The
+			// point retry must not complete while that callback is pending.
+			w.schedulePointMutationRetry(point.path, ChangeModified, point.generation, 1)
+		} else {
+			w.completeMutationWaitersIfCurrent(point.path, point.generation, err)
+		}
+		return
+	}
+	if !w.completeMutationWaitersGuarded(point.path, point.generation, nil, fanout, true) {
+		// A successor can be admitted during the callback. Cover the
+		// landed generation without consuming its successor.
+		w.noteMutationSuperseded()
+		w.completeMutationWaitersGuarded(point.path, point.generation, nil, fanout, false)
+	}
 }
 
 // Called under the repository lane. Snapshot real before-images, run one
@@ -244,15 +306,12 @@ func (w *Watcher) reindexToolPublicationCohort(ctx context.Context, idx *Indexer
 	members := make([]toolPublicationMember, 0, len(points))
 	changes := make(map[string]watcherFileChange, len(points))
 	for _, point := range points {
-		if !w.generationCurrent(point.path, point.generation) || w.reconcileKindWithDisk(point.path, ChangeModified) != ChangeModified {
+		graphPath, eligible := w.toolPublicationCandidate(idx, point)
+		if !eligible {
 			continue
 		}
-		graphPath := idx.prefixPath(idx.relKey(point.path))
 		if _, present := changes[graphPath]; present {
 			continue // Different filesystem spellings of one graph file are not independent.
-		}
-		if !idx.hasPendingResolutionRetry() && idx.fileMtimeMatches(point.path) {
-			continue // The point executor owns checked duplicate/unchanged-source proof.
 		}
 		changes[graphPath] = watcherFileUnchanged
 		paths = append(paths, point.path)
@@ -275,9 +334,7 @@ func (w *Watcher) reindexToolPublicationCohort(ctx context.Context, idx *Indexer
 	for _, path := range result.FailedFiles {
 		failed[filepath.Clean(path)] = true
 	}
-	if err == nil {
-		out.completed = make(map[string]uint64, len(members))
-	}
+	out.landed = make(map[string]uint64, len(members))
 	out.members = members[:0]
 	for _, member := range members {
 		path := member.point.path
@@ -285,16 +342,8 @@ func (w *Watcher) reindexToolPublicationCohort(ctx context.Context, idx *Indexer
 		if failed[path] || change == watcherFileUnchanged {
 			continue
 		}
-		if err != nil {
-			// The rebind failed after these declarations landed. Send
-			// the original symbol delta, but leave the receipt to retry.
-			if change == watcherFileReparsed {
-				w.captureSymbolChange(&member.notification, member.before.callbackPath, member.before.symbols, callbackSymbols(idx.graph.GetFileNodes(member.before.graphKey)))
-				if member.notification.callback != nil {
-					out.members = append(out.members, member)
-				}
-			}
-			continue
+		if err != nil && change != watcherFileReparsed {
+			continue // Keep the partial-rebind announcement scoped to landed declarations.
 		}
 		plan := DerivedInvalidationPlan{}
 		switch change {
@@ -303,12 +352,12 @@ func (w *Watcher) reindexToolPublicationCohort(ctx context.Context, idx *Indexer
 		case watcherFileMetadata:
 			plan.MetadataOnlyFiles = 1
 		}
-		member.event = w.capturePointFileChange(idx, path, ChangeModified, member.before, plan, attempt.entered, &member.notification)
-		out.completed[path] = member.point.generation
+		member.event = w.captureCommittedFileChange(idx, path, ChangeModified, member.before, plan, attempt.entered, &member.notification, err == nil)
+		out.landed[path] = member.point.generation
 		out.members = append(out.members, member)
 	}
 	if err == nil {
-		attempt.members = w.mutationSetPublicationMembers(out.completed)
+		attempt.members = w.mutationSetPublicationMembers(out.landed)
 		attempt.executorFiles = len(paths)
 	}
 	return out, err

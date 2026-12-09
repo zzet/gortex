@@ -287,6 +287,13 @@ func TestToolPublicationCohortReportsLandedSiblingDuringRebindRetry(t *testing.T
 		}
 		return nil
 	}
+	callbackEntered, unblock := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(unblock) })
+	t.Cleanup(resume)
+	pause := sync.OnceFunc(func() {
+		close(callbackEntered)
+		<-unblock
+	})
 	var mu sync.Mutex
 	var deltas [][2]string
 	w.OnSymbolChange(func(path string, old, fresh []*graph.Node) {
@@ -294,6 +301,7 @@ func TestToolPublicationCohortReportsLandedSiblingDuringRebindRetry(t *testing.T
 			mu.Lock()
 			deltas = append(deltas, [2]string{old[0].Name, fresh[0].Name})
 			mu.Unlock()
+			pause()
 		}
 	})
 	owner := NewPublicationPhaseRecorder(16, 2)
@@ -308,11 +316,31 @@ func TestToolPublicationCohortReportsLandedSiblingDuringRebindRetry(t *testing.T
 	b := enqueueCohortEdit(t, w, owner, filepath.Join(root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
 	awaitCohortBacklog(t, w, 2)
 	release()
-	for _, ticket := range []*MutationTicket{lead, a, b} {
+	select {
+	case <-callbackEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cohort did not deliver b.go's landed declaration delta")
+	}
+	for _, ticket := range []*MutationTicket{lead, a} {
 		result := awaitMutationSetTicket(t, ticket)
-		require.NoError(t, result.Err)
+		require.NoError(t, result.Err, "sibling retries must not wait for b.go's callback")
 		require.True(t, result.Reindexed)
 	}
+	require.True(t, func() bool {
+		for _, event := range w.History() {
+			if event.FilePath == b.Path && event.NodesAdded > 0 && event.NodesRemoved > 0 {
+				return true
+			}
+		}
+		return false
+	}(), "recent changes must include the landed declaration delta")
+	select {
+	case <-b.Done:
+		t.Fatal("b.go acknowledged before its own landed-delta callback returned")
+	default:
+	}
+	resume()
+	require.NoError(t, awaitMutationSetTicket(t, b).Err)
 	select {
 	case <-refused:
 	default:
@@ -321,6 +349,106 @@ func TestToolPublicationCohortReportsLandedSiblingDuringRebindRetry(t *testing.T
 	require.NoError(t, stop())
 	require.Equal(t, [][2]string{{"OldB", "NextB"}}, deltas,
 		"the committed sibling's removal must be announced once despite the relation retry")
+}
+
+func TestToolPublicationCohortDoesNotAcknowledgeRejectedContractAcceptance(t *testing.T) {
+	f := newContractJobFixture(t, map[string]string{
+		"lead.go": "package pair\nfunc Lead() {}\n",
+		"a.go":    "package pair\nfunc A() {}\n",
+		"b.go":    "package pair\nfunc B() {}\n",
+	})
+	f.mi.mu.RLock()
+	idx := f.mi.indexers["fixture"]
+	f.mi.mu.RUnlock()
+	require.NotNil(t, idx)
+	w, err := NewWatcher(idx, config.WatchConfig{Enabled: true}, zap.NewNop())
+	require.NoError(t, err)
+	w.degradedNoFsnotify = true
+	t.Cleanup(func() { require.NoError(t, w.Stop()) })
+	release := holdToolCohortLane(t, idx)
+	// Drive the scheduled drain ourselves so only its contract accept sees
+	// cancellation. Both source writes must already have landed.
+	w.mu.Lock()
+	w.toolPublications.scheduled = true
+	w.mu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	idx.incrementalCatchupHook = func(phase string, _ []string) {
+		if phase == "derived" && idx.graph.GetNode("fixture/b.go::NextB") != nil {
+			cancel()
+		}
+	}
+	owner := NewPublicationPhaseRecorder(16, 2)
+	defer runtime.KeepAlive(owner)
+	lead := enqueueCohortEdit(t, w, owner, filepath.Join(f.root, "lead.go"), "lead", "package pair\nfunc First() {}\n")
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.toolPublications.running == 1
+	}, 5*time.Second, time.Millisecond)
+	a := enqueueCohortEdit(t, w, owner, filepath.Join(f.root, "a.go"), "a", "package pair\nfunc NextA() {}\n")
+	b := enqueueCohortEdit(t, w, owner, filepath.Join(f.root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
+	awaitCohortBacklog(t, w, 2)
+	release()
+	w.publishQueuedToolPublications(ctx)
+	require.NoError(t, awaitMutationSetTicket(t, lead).Err)
+	for _, ticket := range []*MutationTicket{a, b} {
+		result := awaitMutationSetTicket(t, ticket)
+		require.ErrorIs(t, result.Err, context.Canceled)
+		require.False(t, result.Reindexed)
+		file := "fixture/" + filepath.Base(ticket.Path)
+		row, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", file)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.False(t, row.Accepted, "no receipt may succeed unless its contract rows were accepted")
+	}
+	require.NotNil(t, idx.graph.GetNode("fixture/a.go::NextA"))
+	require.NotNil(t, idx.graph.GetNode("fixture/b.go::NextB"))
+}
+
+func TestToolPublicationCohortIneligibleQueueDoesNotOpenOutputMutation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		duplicate bool
+	}{
+		{name: "singleton"},
+		{name: "singleton_with_queued_duplicate", duplicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, idx, w, _ := toolCohortFixture(t, map[string]string{
+				"lead.go": "package pair\nfunc Lead() {}\n",
+				"a.go":    "package pair\nfunc A() {}\n",
+				"b.go":    "package pair\nfunc B() {}\n",
+			})
+			release := holdToolCohortLane(t, idx)
+			authority := idx.outputGenerationAuthority()
+			issued := authority.Stats().Issued
+			owner := NewPublicationPhaseRecorder(16, 2)
+			defer runtime.KeepAlive(owner)
+			lead := enqueueCohortEdit(t, w, owner, filepath.Join(root, "lead.go"), "lead", "package pair\nfunc First() {}\n")
+			require.Eventually(t, func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return w.toolPublications.running == 1
+			}, 5*time.Second, time.Millisecond)
+			a := enqueueCohortEdit(t, w, owner, filepath.Join(root, "a.go"), "a", "package pair\nfunc NextA() {}\n")
+			tickets := []*MutationTicket{lead, a}
+			if tc.duplicate {
+				b, err := w.EnqueueToolMutation(t.Context(), filepath.Join(root, "b.go"))
+				require.NoError(t, err)
+				require.NotNil(t, b)
+				tickets = append(tickets, b)
+			}
+			awaitCohortBacklog(t, w, len(tickets)-1)
+			release()
+			for _, ticket := range tickets {
+				require.NoError(t, awaitMutationSetTicket(t, ticket).Err)
+			}
+			require.EqualValues(t, len(tickets), authority.Stats().Issued-issued,
+				"declining a cohort must not consume an extra output admission")
+			require.NotEmpty(t, idx.graph.FindNodesByName("NextA"))
+		})
+	}
 }
 
 func TestToolPublicationCohortRetriesCurrentEditsAfterLaneTimeout(t *testing.T) {

@@ -3508,6 +3508,10 @@ func capturePointFileBefore(idx *Indexer, path string, kind ChangeKind) pointFil
 }
 
 func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification) GraphChangeEvent {
+	return w.captureCommittedFileChange(idx, path, kind, before, plan, start, pending, true)
+}
+
+func (w *Watcher) captureCommittedFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification, relationsComplete bool) GraphChangeEvent {
 	freshNodes := idx.graph.GetFileNodes(before.graphKey)
 	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
 	classification := pointMutationClassification(kind, plan, before.fingerprint, freshFingerprint)
@@ -3542,16 +3546,18 @@ func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeK
 			} else {
 				ev.EdgesRemoved = before.edges.incident - freshEdges.incident
 			}
-			incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, freshEdges.incoming, freshNodes)
-			w.guardResolvedEdgeRegression(
-				path,
-				before.nodes,
-				len(freshNodes),
-				before.edges.resolvedOutgoing,
-				freshEdges.resolvedOutgoing,
-				incomingBefore,
-				incomingAfter,
-			)
+			if relationsComplete {
+				incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, freshEdges.incoming, freshNodes)
+				w.guardResolvedEdgeRegression(
+					path,
+					before.nodes,
+					len(freshNodes),
+					before.edges.resolvedOutgoing,
+					freshEdges.resolvedOutgoing,
+					incomingBefore,
+					incomingAfter,
+				)
+			}
 		}
 		if classification == "inert" {
 			w.captureSymbolChange(pending, before.callbackPath, before.symbols, before.symbols)
