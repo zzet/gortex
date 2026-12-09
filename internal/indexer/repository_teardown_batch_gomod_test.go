@@ -92,27 +92,36 @@ func TestDeferredGoModDrainOutsideBatchOrdersAgainstUntrack(t *testing.T) {
 	preview, err := f.lc.PreviewUntrack(ctx, entries["a"].Path)
 	require.NoError(t, err)
 
-	untrackDone := make(chan error, 1)
+	var untrackErr error
+	untrackDone := make(chan struct{})
 	beforeDeferredGoModWrite = func(prefix string) {
 		if prefix != "a" {
+			// The untrack's purge refuses when any payload input moved since
+			// it planned, so another repository's drain write landing in that
+			// window would refuse it for a reason unrelated to this ordering.
+			// Hold later repositories until the untrack has finished.
+			select {
+			case <-untrackDone:
+			case <-ctx.Done():
+			}
 			return
 		}
 		go func() {
-			_, err := f.lc.ApplyConfirmedUntrack(ctx, preview)
-			untrackDone <- err
+			defer close(untrackDone)
+			_, untrackErr = f.lc.ApplyConfirmedUntrack(ctx, preview)
 		}()
 		// Give the untrack every chance to run before the write. It must wait
 		// for this step instead of purging underneath it.
 		select {
-		case err := <-untrackDone:
-			untrackDone <- err
+		case <-untrackDone:
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
 	t.Cleanup(func() { beforeDeferredGoModWrite = nil })
 
 	f.mi.RunDeferredGoModAll()
-	require.NoError(t, <-untrackDone)
+	<-untrackDone
+	require.NoError(t, untrackErr)
 
 	require.Nil(t, f.mi.GetMetadata("a"))
 	for _, node := range f.store.GetRepoNodes("a") {

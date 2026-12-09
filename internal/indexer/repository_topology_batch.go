@@ -173,35 +173,26 @@ func (mi *MultiIndexer) newPerRepoIndexerForMutation(
 	return mi.newPerRepoIndexer(cfg)
 }
 
-func (mi *MultiIndexer) coordinateRepositoryTopologyMutation(
-	ctx context.Context,
-	idx *Indexer,
-	fn func() error,
-) error {
-	return mi.coordinateRepositoryBatchMutation(ctx, idx, OutputEntryRepositoryTopology, fn)
-}
-
-// coordinateRepositoryBatchMutation runs fn on idx's stable lane. Inside a
+// coordinateRepositoryTopologyMutation runs fn on idx's stable lane. Inside a
 // topology batch it is a batch member: lane only, plus the batch's writer read
 // side, so a teardown joined to the batch never interleaves with it. A closed
 // lane or an untrack reservation refuses fn either way.
-func (mi *MultiIndexer) coordinateRepositoryBatchMutation(
+func (mi *MultiIndexer) coordinateRepositoryTopologyMutation(
 	ctx context.Context,
 	idx *Indexer,
-	entry OutputMutationEntry,
 	fn func() error,
 ) error {
 	if batch := activeRepositoryTopologyBatch(ctx, mi); batch != nil {
 		// The lane-only arm is the second door into the same generation-zero
 		// payload. It names its output generation through the same authority,
 		// inside the lane, exactly as the coordinated arm does.
-		return idx.repositoryMutations().runExclusiveLaneOnlyFor(ctx, entry, func() error {
+		return idx.repositoryMutations().runExclusiveLaneOnlyFor(ctx, OutputEntryRepositoryTopology, func() error {
 			batch.writers.RLock()
 			defer batch.writers.RUnlock()
-			return idx.withOutputGeneration(ctx, entry, fn)
+			return idx.withOutputGeneration(ctx, OutputEntryRepositoryTopology, fn)
 		})
 	}
-	return idx.coordinateRepositoryMutation(ctx, entry, fn)
+	return idx.coordinateRepositoryMutation(ctx, OutputEntryRepositoryTopology, fn)
 }
 
 func (mi *MultiIndexer) beginRepositoryTopologyMutation(ctx context.Context) func(changed bool) {
