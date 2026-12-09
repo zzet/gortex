@@ -63,7 +63,8 @@ import (
 // Rust factory chains bind only to a qualified, in-crate owner.
 // Rust Arc trait-object calls require evidence that wrapper methods cannot win.
 // Scoped Rust enum variant and payload references bind only with local owner evidence.
-const ResolutionSemanticsVersion = 16
+// Rust assertion fields resolve through proven type paths and file-root imports.
+const ResolutionSemanticsVersion = 17
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

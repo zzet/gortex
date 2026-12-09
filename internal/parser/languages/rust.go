@@ -576,6 +576,8 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// stamps the file even though its annotation edge is dropped here.
 	dropRustImplEdgesWithoutSource(result, implBlockEdges)
 
+	emitRustAssertedFields(root, funcRanges, filePath, src, result)
+
 	// Emit the reference-form edges (construction, trait impls / bounds,
 	// casts, path / static access, derive attributes) the declaration-only
 	// type-use pass above does not cover. Owner attribution reuses the same
@@ -633,6 +635,11 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		}
 		if doc != "" {
 			meta["doc"] = doc
+		}
+		if len(typeParams) == 0 && len(rustTypeParams(def.Node.Parent().Parent(), src)) == 0 {
+			if typ := rustAssertionType(rustRawReturnType(def.Node, src), nil); typ != "" && typ != "Self" {
+				meta["rust_field_return"] = typ
+			}
 		}
 		if rt := extractRustReturnType(def.Node, src); rt != "" {
 			meta["return_type"] = rt
