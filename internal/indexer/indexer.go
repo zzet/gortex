@@ -1499,7 +1499,11 @@ func (idx *Indexer) runDeferredEnrichErr() (err error) {
 		return nil
 	}
 	defer func() {
-		if err != nil && fence.Withdrawn() {
+		// Only a teardown that still holds the fence removes the repository.
+		// One whose purge did not commit reopened it with a fresh fence: the
+		// repository is still tracked and this pass did not finish, so its
+		// error stands and its pending marker stays set.
+		if err != nil && fence.Withdrawn() && idx.deferredEnrichFence() == fence {
 			idx.logger.Info("deferred enrichment withdrawn",
 				zap.String("repo", idx.repoPrefix), zap.Error(err))
 			err = nil

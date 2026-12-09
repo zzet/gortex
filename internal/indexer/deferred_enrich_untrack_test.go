@@ -216,3 +216,59 @@ func TestUntrackWithdrawsInFlightDeferredEnrichment(t *testing.T) {
 		})
 	}
 }
+
+// A teardown whose purge does not commit reopens the fence. The pass it
+// cancelled did not finish and the repository is still tracked, so the pass
+// reports its error and stays pending instead of passing as withdrawn.
+func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	for _, reopen := range []bool{false, true} {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "r/r.go::F", Kind: graph.KindFunction, Name: "F",
+			FilePath: "r/r.go", StartLine: 1, EndLine: 1, Language: "go", RepoPrefix: "r"})
+		provider := newHeldComputeProvider("r")
+		mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+		mgr.RegisterProvider(provider)
+		idx := New(g, newTestRegistry(), config.Default().Index, zap.NewNop())
+		idx.SetRepoPrefix("r")
+		idx.SetSemanticManager(mgr)
+		idx.pendingEnrich.Store(true)
+
+		passErr := make(chan error, 1)
+		go func() { passErr <- idx.runDeferredEnrichErr() }()
+		<-provider.computing
+		idx.withdrawDeferredEnrichment()
+		if reopen {
+			idx.reopenDeferredEnrichment()
+		}
+		close(provider.release)
+		err := <-passErr
+
+		require.False(t, provider.didApply("r"), "reopen=%v: the withdrawn pass wrote", reopen)
+		require.True(t, idx.pendingEnrich.Load(), "reopen=%v: the withdrawn pass cleared its pending marker", reopen)
+		if reopen {
+			require.Error(t, err, "a pass cancelled by an untrack that did not commit must not report success")
+		} else {
+			require.NoError(t, err, "a removed repository has no enrichment left to report")
+		}
+	}
+}
+
+// A repository re-index swaps in a new indexer while the pool may still run
+// the old one's pass. The new indexer shares the old fence, so withdrawing it
+// withdraws the old pass too.
+func TestReplacedIndexerSharesDeferredEnrichmentFence(t *testing.T) {
+	g := graph.New()
+	cfg := config.Default().Index
+	old := New(g, newTestRegistry(), cfg, zap.NewNop())
+	replacement := New(g, newTestRegistry(), cfg, zap.NewNop())
+	oldFence := old.deferredEnrichFence()
+	replacement.inheritDeferredEnrichFence(old)
+	replacement.withdrawDeferredEnrichment()
+	require.True(t, oldFence.Withdrawn(), "withdrawing the replacement left the old pass unfenced")
+
+	// A replacement never inherits a fence a teardown already withdrew.
+	next := New(g, newTestRegistry(), cfg, zap.NewNop())
+	next.inheritDeferredEnrichFence(replacement)
+	require.False(t, next.deferredEnrichFence().Withdrawn())
+}

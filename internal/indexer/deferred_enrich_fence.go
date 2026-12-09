@@ -37,3 +37,20 @@ func (idx *Indexer) reopenDeferredEnrichment() {
 		idx.enrichFence = semantic.NewApplyFence()
 	}
 }
+
+// inheritDeferredEnrichFence makes idx, which replaces old for the same
+// repository, share old's fence. The pool keeps the indexers it started with,
+// so old's pass can outlive the swap; a teardown that later withdraws idx's
+// fence must withdraw that pass too.
+func (idx *Indexer) inheritDeferredEnrichFence(old *Indexer) {
+	if idx == nil || old == nil || old == idx {
+		return
+	}
+	fence := old.deferredEnrichFence()
+	if fence.Withdrawn() {
+		return
+	}
+	idx.enrichFenceMu.Lock()
+	idx.enrichFence = fence
+	idx.enrichFenceMu.Unlock()
+}
