@@ -586,6 +586,10 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		}
 	}
 	var selected set
+	// Under a selection, a full plan that is not deep (a plain push to main)
+	// skips the bench harness packages, and the Linux rest job skips the
+	// packages the plan job has already tested.
+	filter := restFilter{module: module}
 	if opts.SelectionFile != "" {
 		path := opts.SelectionFile
 		if !filepath.IsAbs(path) {
@@ -609,6 +613,8 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		if manifest.Mode == "affected" {
 			selected = newSet(names)
 		}
+		filter.skipBench = manifest.Mode == "full" && !manifest.Deep
+		filter.skipPlanJob = policy.targetGOOS(opts.Target) == "linux" && !manifest.Deep
 	} else if opts.Target != "" {
 		return report, fmt.Errorf("a selection target requires --selection")
 	}
@@ -634,27 +640,16 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	j.printf("partition %s: race=%t workers=%d scratch=%s\n", opts.Partition, opts.Race, opts.Workers, j.scratch)
 	for _, part := range parts {
 		if part.Group == "rest" {
-			rest := []string{}
-			for _, pkg := range packages {
-				if split && restCLIBenchOwns(module, pkg) {
-					continue
-				}
-				if !slices.ContainsFunc([]string{"indexer", "mcp", "store"}, func(group string) bool { return large[group] == pkg }) && (selected == nil || selected.has(pkg)) {
-					rest = append(rest, pkg)
-				}
-			}
+			rest := filter.restPackages(packages, large, selected, split)
+			j.printSkipped(filter, packages, selected, func(pkg string) bool { return !split || !restCLIBenchOwns(module, pkg) })
 			if len(rest) > 0 {
 				if err := j.runRest(rest); err != nil {
 					return report, err
 				}
 			}
 		} else if part.Group == restCLIBenchPartition {
-			owned := []string{}
-			for _, pkg := range packages {
-				if restCLIBenchOwns(module, pkg) && (selected == nil || selected.has(pkg)) {
-					owned = append(owned, pkg)
-				}
-			}
+			owned := filter.cliBenchPackages(packages, selected)
+			j.printSkipped(filter, packages, selected, func(pkg string) bool { return restCLIBenchOwns(module, pkg) })
 			if len(owned) == 0 {
 				return report, fmt.Errorf("selected job has none of its CLI or bench packages")
 			}
@@ -686,4 +681,55 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		}
 	}
 	return report, nil
+}
+
+// restFilter decides which packages the rest and CLI-and-bench jobs run.
+type restFilter struct {
+	module      string
+	skipBench   bool // a full plan that is not deep: bench harness tests run in deep runs
+	skipPlanJob bool // a non-deep Linux run: the plan job already ran these packages; deep runs keep them for race and coverage
+}
+
+func (f restFilter) skips(pkg string) bool {
+	return f.skipBench && benchHarnessPackage(f.module, pkg) || f.skipPlanJob && planJobPackage(f.module, pkg)
+}
+
+// restPackages lists the rest group's packages: every package outside the
+// large groups (and outside the CLI-and-bench job where it is split off).
+func (f restFilter) restPackages(packages []string, large map[string]string, selected set, split bool) []string {
+	rest := []string{}
+	for _, pkg := range packages {
+		if split && restCLIBenchOwns(f.module, pkg) || f.skips(pkg) {
+			continue
+		}
+		if !slices.ContainsFunc([]string{"indexer", "mcp", "store"}, func(group string) bool { return large[group] == pkg }) && (selected == nil || selected.has(pkg)) {
+			rest = append(rest, pkg)
+		}
+	}
+	return rest
+}
+
+// cliBenchPackages lists the CLI-and-bench job's packages.
+func (f restFilter) cliBenchPackages(packages []string, selected set) []string {
+	owned := []string{}
+	for _, pkg := range packages {
+		if restCLIBenchOwns(f.module, pkg) && !f.skips(pkg) && (selected == nil || selected.has(pkg)) {
+			owned = append(owned, pkg)
+		}
+	}
+	return owned
+}
+
+// printSkipped names the packages a filter leaves out, so a job log shows
+// what ran elsewhere.
+func (j *job) printSkipped(f restFilter, packages []string, selected set, owns func(string) bool) {
+	var skipped []string
+	for _, pkg := range packages {
+		if owns(pkg) && f.skips(pkg) && (selected == nil || selected.has(pkg)) {
+			skipped = append(skipped, pkg)
+		}
+	}
+	if len(skipped) > 0 {
+		j.printf("skipped here (bench harness: deep runs only; plan-job packages: tested in the plan job): %s\n", strings.Join(skipped, " "))
+	}
 }
