@@ -580,12 +580,33 @@ func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolReques
 				RequestID string `json:"request_id"`
 				indexer.PublicationWaitSnapshot
 			}{requestID, wait})
-			return mcp.NewToolResultError("request_diagnostic=" + string(diagnostic) + "\n" + abandonedToolMessage(name, timeout, note.verdict(), retained)), nil
+			message := s.abandonedBatchMessage(&req, timeout, retained)
+			if message == "" {
+				message = abandonedToolMessage(name, timeout, note.verdict(), retained)
+			}
+			return mcp.NewToolResultError("request_diagnostic=" + string(diagnostic) + "\n" + message), nil
 		},
 		func(r any) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(fmt.Sprintf("tool %q internal error: %v", name, r)), nil
 		},
 	)(ctx, req)
+}
+
+func (s *Server) abandonedBatchMessage(req *mcp.CallToolRequest, timeout time.Duration, retained *requestViewPin) string {
+	if legacy, _ := s.legacyToolName(req); legacy != "batch_edit" {
+		return ""
+	}
+	args := s.batchRequestArguments(req)
+	id := batchRequestID(args)
+	dryRun, _ := args["dry_run"].(bool)
+	if id == "" || dryRun || batchStatusRequest(args) {
+		return ""
+	}
+	ref, _ := json.Marshal(map[string]string{"transaction_id": id})
+	return fmt.Sprintf("tool %q exceeded its %s deadline; the batch outcome is unknown. "+
+		"Do not submit a new edit: query change.receipt with options.transaction_id in the same view. "+
+		"If replaying, use the same transaction_id and identical changes.%s\nbatch_transaction=%s",
+		req.Params.Name, timeout, retainedLeaseNote(retained), ref)
 }
 
 // addResource registers a resource with the same hang firewall tool calls get.

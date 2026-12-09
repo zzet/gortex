@@ -227,7 +227,7 @@ func TestAtomicBatchRecoveryConflictRetainsBackup(t *testing.T) {
 	}
 
 	restarted := &Server{watcher: mutationTestWatcher{}, session: newSessionState()}
-	receipt, err := restarted.batchTransactionStatus(context.Background(), transactionID)
+	receipt, err := restarted.runBatchTransaction(context.Background(), []batchEditItem{atomicFileEdit(path, "old\n", "new\n")}, transactionID)
 	if err != nil {
 		t.Fatal(err)
 	}

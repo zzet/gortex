@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -21,22 +20,17 @@ func (s *Server) isBatchContinuation(legacy string, req *mcp.CallToolRequest) bo
 	if legacy != "batch_edit" {
 		return false
 	}
-	args := req.GetArguments()
-	if isFacadeToolName(req.Params.Name) {
-		if spec, ok := s.viewFacadeOperation(req); ok {
-			args = normalizeFacadeArguments(spec, args)
-		}
-	}
+	args := s.batchRequestArguments(req)
 	// A preview still needs the selected graph and path authority, even when
 	// its caller happens to reuse an existing transaction identifier.
 	if dryRun, _ := args["dry_run"].(bool); dryRun {
 		return false
 	}
-	id, _ := args["transaction_id"].(string)
+	id := batchRequestID(args)
 	if id == "" {
 		return false
 	}
-	if status, _ := args["status_only"].(bool); status {
+	if batchStatusRequest(args) {
 		return true
 	}
 	if _, ok := s.batchTransactions.Load(id); ok {
@@ -44,6 +38,26 @@ func (s *Server) isBatchContinuation(legacy string, req *mcp.CallToolRequest) bo
 	}
 	_, found, err := readBatchManifest(id)
 	return found || err != nil
+}
+
+func (s *Server) batchRequestArguments(req *mcp.CallToolRequest) map[string]any {
+	args := req.GetArguments()
+	if isFacadeToolName(req.Params.Name) {
+		if spec, ok := s.viewFacadeOperation(req); ok {
+			return normalizeFacadeArguments(spec, args)
+		}
+	}
+	return args
+}
+
+func batchStatusRequest(args map[string]any) bool {
+	statusOnly, _ := args["status_only"].(bool)
+	return statusOnly || args["edits"] == nil
+}
+
+func batchRequestID(args map[string]any) string {
+	id, _ := args["transaction_id"].(string)
+	return strings.TrimSpace(id)
 }
 
 func (s *Server) validateBatchCheckout(ctx context.Context, receipt batchTransactionReceipt) error {
@@ -197,34 +211,9 @@ func (s *Server) refreshCheckoutBatchGraph(ctx context.Context, state *batchTran
 	for i := range receipt.Files {
 		receipt.Files[i].ReindexReceipt, receipt.Files[i].ReindexGeneration = outcome.Receipt, outcome.Generation
 	}
-	for i := range receipt.Results {
-		result := &receipt.Results[i]
-		result.Reindexed, result.ReindexPending = outcome.Reindexed, outcome.Pending
-		result.ReindexReceipt, result.ReindexGeneration, result.ReindexAppliedGeneration = outcome.Receipt, outcome.Generation, outcome.AppliedGeneration
-		result.ReindexError = ""
-		if outcome.Err != nil {
-			result.ReindexError = outcome.Err.Error()
-		}
-	}
-	// Failed tickets may be re-admitted by a later status call after verifying
-	// the complete durable after-state again.
-	if outcome.Err != nil {
-		for i := range receipt.Files {
-			receipt.Files[i].ReindexReceipt = ""
-		}
-	}
-	if receipt.CompletedAt == nil {
-		now := time.Now().UTC()
-		receipt.CompletedAt = &now
-	}
-	persistErr := s.persistBatchManifest(receipt)
-	if persistErr != nil {
-		receipt.Error = strings.TrimSpace(receipt.Error + "; terminal journal update failed: " + persistErr.Error())
-	}
-	state.publish(receipt, true)
-	if persistErr == nil && batchReceiptCleanupSafe(receipt) {
-		_ = s.cleanupBatchBackups(receipt)
-	}
+	applyBatchPublicationResult(&receipt, "", outcome)
+	s.finishBatchPublication(state, receipt)
+	s.settleBatchPublication(state, receipt)
 }
 
 type checkoutBatchAuthority interface {
