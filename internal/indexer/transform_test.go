@@ -155,3 +155,76 @@ func requireBin(t *testing.T, name string) {
 		t.Skipf("%s not available on PATH", name)
 	}
 }
+
+// TestIndex_CppIgnoreMacros proves index.cpp_ignore_macros reaches the C++
+// parse: without it the grammar cannot read the class head and the class is
+// lost; with it the class and its member are indexed.
+func TestIndex_CppIgnoreMacros(t *testing.T) {
+	dir := t.TempDir()
+	src := "class MYLIB_VISIBLE Widget {\npublic:\n  int size() { return 1; }\n};\n"
+	writeFile(t, filepath.Join(dir, "widget.hpp"), src)
+
+	index := func(macros []string) *graph.Graph {
+		g := graph.New()
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewCppExtractor())
+		cfg := config.Default().Index
+		cfg.Workers = 1
+		cfg.CppIgnoreMacros = macros
+		_, err := New(g, reg, cfg, zap.NewNop()).Index(dir)
+		require.NoError(t, err)
+		return g
+	}
+
+	g := index(nil)
+	require.Empty(t, g.FindNodesByName("Widget"), "without the setting the class head is unreadable")
+
+	g = index([]string{"MYLIB_VISIBLE"})
+	require.Empty(t, g.FindNodesByName("MYLIB_VISIBLE"))
+	widgets := g.FindNodesByName("Widget")
+	require.Len(t, widgets, 1)
+	require.Equal(t, 1, widgets[0].StartLine)
+	require.Equal(t, 4, widgets[0].EndLine)
+	require.NotEmpty(t, g.FindNodesByName("size"))
+}
+
+// The pass runs before extraction is handed to a crash-isolation worker,
+// so isolated parses see the blanked bytes too.
+func TestIndex_CppIgnoreMacrosCrashIsolation(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "1")
+	t.Setenv(crashWorkerEnv, "1")
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "widget.hpp"), "class MYLIB_VISIBLE Widget {\npublic:\n  int size() { return 1; }\n};\n")
+
+	g := graph.New()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewCppExtractor())
+	cfg := config.Default().Index
+	cfg.Workers = 1
+	cfg.CppIgnoreMacros = []string{"MYLIB_VISIBLE"}
+	idx := New(g, reg, cfg, zap.NewNop())
+	t.Cleanup(idx.Close)
+	require.True(t, idx.crashIsolationEnabled())
+	result, err := idx.Index(dir)
+	require.NoError(t, err)
+	require.Equal(t, 0, result.QuarantinedFiles)
+	require.Len(t, g.FindNodesByName("Widget"), 1)
+	require.NotEmpty(t, g.FindNodesByName("size"))
+}
+
+func TestCppIgnoreMacrosTransform_Matches(t *testing.T) {
+	tr := cppIgnoreMacrosTransform{names: []string{"X"}}
+	for _, path := range []string{"a.h", "a.hpp", "a.cpp", "a.C", "a.H", "a.cc", "a.inl", "a.c"} {
+		require.True(t, tr.matches(path), path)
+	}
+	for _, path := range []string{"a.go", "a.cs", "a.m", "a.py"} {
+		require.False(t, tr.matches(path), path)
+	}
+	require.Equal(t, []byte("  ;"), tr.rewrite("a.h", []byte("X ;")))
+	require.Equal(t, []byte("Y ;"), tr.rewrite("a.h", []byte("Y ;")))
+	require.Nil(t, (*transformPipeline)(nil).withCppIgnoreMacros([]string{"X"}))
+	p := newTransformPipeline(nil, nil, zap.NewNop())
+	before := len(p.prePass)
+	require.Len(t, p.withCppIgnoreMacros(nil).prePass, before)
+	require.Len(t, p.withCppIgnoreMacros([]string{"X"}).prePass, before+1)
+}

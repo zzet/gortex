@@ -165,6 +165,18 @@ func buildImpactEntries(g graph.Reader, view *ChangeView, impact *analysis.Impac
 			continue
 		}
 		seen[e.ID] = true
+		if e.Kind == string(graph.KindFile) {
+			// A module-level caller is a whole file: its span is the file, so
+			// "full source" would spend the budget on the entire module.
+			outline = append(outline, PackEntry{
+				ID:        e.ID,
+				File:      cleanPath(e.FilePath),
+				Line:      e.Line,
+				Tier:      TierOutline,
+				Signature: signatureOf(g, e.ID, e.Name),
+			})
+			continue
+		}
 		callers = append(callers, PackEntry{
 			ID:     e.ID,
 			File:   cleanPath(e.FilePath),
