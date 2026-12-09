@@ -768,6 +768,14 @@ type Indexer struct {
 	preparedMu sync.Mutex
 	prepared   map[string]*preparedExtraction
 
+	// projected holds a write projection's extraction until the write's
+	// patch takes it (projected_extraction.go), so the written bytes are
+	// parsed once. projectedOrder is oldest first, for eviction.
+	projectedMu    sync.Mutex
+	projected      map[string]*projectedExtraction
+	projectedOrder []*projectedExtraction
+	projectedBytes int64
+
 	// repositoryMutation is the single discovery/parse/resolve/derived lane
 	// for this repository. It is lazy so focused Indexer fixtures do not need
 	// constructor changes, while every production entry point shares it.
