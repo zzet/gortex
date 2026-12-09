@@ -5626,6 +5626,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// The Rust scope pass can follow the declared fields. Generic
 		// selector fallback would instead borrow the caller's impl owner.
 		stats.Unresolved++
+	case strings.HasPrefix(target, "rust_assert_arc/"):
+		// Only the Rust scope pass can prove the standard Arc receiver.
+		stats.Unresolved++
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
 		r.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)

@@ -64,7 +64,8 @@ import (
 // Rust Arc trait-object calls require evidence that wrapper methods cannot win.
 // Scoped Rust enum variant and payload references bind only with local owner evidence.
 // Rust assertion fields resolve through proven type paths and file-root imports.
-const ResolutionSemanticsVersion = 17
+// Standard Arc assertions resolve only when the inner method has no competing wrapper dispatch.
+const ResolutionSemanticsVersion = 18
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

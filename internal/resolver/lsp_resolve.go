@@ -552,8 +552,8 @@ func identifierFromTarget(target string) string {
 	case strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix):
 		// A line-and-name lookup cannot distinguish these token-only receivers.
 		return ""
-	case strings.HasPrefix(target, "rust_self_field/"):
-		return "" // Rust scope resolution owns this qualified receiver.
+	case strings.HasPrefix(target, "rust_self_field/"), strings.HasPrefix(target, "rust_assert_arc/"):
+		return "" // Rust scope resolution owns these qualified receivers.
 	case strings.HasPrefix(target, "*."):
 		return strings.TrimPrefix(target, "*.")
 	case strings.HasPrefix(target, "extern::"):

@@ -77,6 +77,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Independent of the call-edge resolution below, so it runs even when the
 	// graph has no unresolved Rust call edges.
 	bound := resolveRustModuleImports(g) + resolveRustAssertedFields(g, cands)
+	bound += resolveRustAssertedArc(g, cands)
 
 	var snap *frameworkNodeSnapshot
 	if cands != nil {
