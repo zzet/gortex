@@ -61,7 +61,7 @@ var extractorVersions = map[string]int{
 	"svelte":     2,
 	"astro":      2,
 	"html":       2,
-	"markdown":   2, // relative path links are marked so the resolver binds them to the linked file
+	"markdown":   3, // link syntax inside a code span is literal and emits no edge (was: relative path links are marked so the resolver binds them to the linked file)
 	// Config files: node metadata (signatures, search signatures) now has
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
