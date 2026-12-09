@@ -15,10 +15,25 @@ func scopedReadTool(tool string) bool {
 	return tool == "read.summary" || tool == "read.editing_context"
 }
 
-// Source refusal accounting does not broaden partial-metadata observation:
-// that independent contract still uses scopedReadTool's two metadata tools.
+// Source, callers and symbol-search refusal accounting does not broaden
+// partial-metadata observation: that independent contract still uses
+// scopedReadTool's two metadata tools. Callers and symbol search bind every
+// pending file of the checkout, so a peer's edit can supersede their selection.
 func freshnessRetryTool(tool string) bool {
-	return scopedReadTool(tool) || tool == "read.source"
+	return scopedReadTool(tool) || tool == "read.source" || tool == "relations.callers" || tool == "search.symbols"
+}
+
+// Source retries a deferred miss or a superseded selection; callers and symbol
+// search can only refuse a superseded selection.
+func freshnessRetryCode(tool, code string, reason any) bool {
+	switch tool {
+	case "read.source":
+		return code == "projection_superseded" || code == "file_view_pending" && reason == "projection_deferred"
+	case "relations.callers", "search.symbols":
+		return code == "projection_superseded"
+	default:
+		return code == "projection_superseded" || code == "file_view_pending"
+	}
 }
 
 func readFreshnessKeyOf(a attempt) (readFreshnessKey, bool) {
@@ -30,11 +45,8 @@ func readFreshnessKeyOf(a attempt) (readFreshnessKey, bool) {
 
 func explicitReadFreshness(a attempt) bool {
 	code, _ := a.ErrorData["error_code"].(string)
-	if a.Tool == "read.source" && (code != "file_view_pending" || a.ErrorData["reason"] != "projection_deferred") {
-		return false
-	}
 	unknown, known := a.ErrorData["delivery_unknown"].(bool)
-	return a.Role == "workload" && freshnessRetryTool(a.Tool) && a.Outcome == "retryable" && a.Code != nil && *a.Code == -32000 && a.Error != "" && (code == "projection_superseded" || code == "file_view_pending") && a.ErrorData["retriable"] == true && a.ErrorData["retry_scope"] == "read_only" && known && !unknown
+	return a.Role == "workload" && freshnessRetryTool(a.Tool) && a.Outcome == "retryable" && a.Code != nil && *a.Code == -32000 && a.Error != "" && freshnessRetryCode(a.Tool, code, a.ErrorData["reason"]) && a.ErrorData["retriable"] == true && a.ErrorData["retry_scope"] == "read_only" && known && !unknown
 }
 
 // A refused first response remains refused. Only the separately retained final

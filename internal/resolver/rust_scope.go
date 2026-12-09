@@ -92,6 +92,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Trait-impl override edges bind independently of unresolved call edges,
 	// so resolve them before the call-edge early-out below.
 	resolved := resolveRustTraitOverrides(g, idx)
+	resolved += resolveRustVariantReferences(g, cands)
 	var reindexBatch []graph.EdgeReindex
 
 	// Collect candidate edges (still-unresolved Rust EdgeCalls) plus the
@@ -279,6 +280,8 @@ type rustScopeIndex struct {
 	// typeAliases follows file-scoped use aliases and crate-visible re-export
 	// chains before owner and trait lookup. Ambiguous aliases fail closed.
 	typeAliases *rustTypeAliasIndex
+	// Built lazily only for Arc trait-object calls.
+	arcImplTraits map[rustNameKey]bool
 	// freeFuncsByName: (repo, name) → free function nodes.
 	freeFuncsByName map[rustNameKey][]*graph.Node
 	// paramsByOwner: caller function/method ID → set of param names,

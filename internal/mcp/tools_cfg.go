@@ -93,7 +93,7 @@ func (s *Server) handleGetCFG(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if parts := strings.SplitN(id, "::", 2); len(parts) == 2 {
 		ctx, err = s.ensureProjected(ctx, []string{parts[0]})
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
 
