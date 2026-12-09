@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
@@ -22,6 +24,15 @@ const (
 	constellationEdgeLimit = 3000
 	graphPreviewCacheLimit = 4
 )
+
+// graphPreviewRebuildInterval limits how often a moved store rebuilds a
+// preview. An entry whose store has not moved serves as fresh indefinitely;
+// once the mutation revision moves, the entry keeps serving (marked stale)
+// until it is this old, and only then does a request rebuild it. A live daemon
+// mutates constantly and a cold build of a large store takes minutes, so
+// without the interval every request would rebuild. A var so tests can expire
+// entries immediately.
+var graphPreviewRebuildInterval = 60 * time.Second
 
 type graphPreviewNode struct {
 	ID     string         `json:"id"`
@@ -58,8 +69,12 @@ type constellationSnapshot struct {
 type graphPreviewEntry struct {
 	key      string
 	revision uint64
+	builtAt  time.Time
 	body     []byte
 	etag     string
+	// changed records that the corpus moved during the build. The snapshot is
+	// internally consistent but already old, so it never answers as fresh.
+	changed bool
 }
 
 type graphPreviewCache struct {
@@ -100,9 +115,19 @@ func (h *Handler) handleGraph3D(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, threeD bool) {
 	q := r.URL.Query()
-	if len(r.URL.RawQuery) > 4096 || len(q["repo"]) > 64 || len(q["kind"]) > 64 {
+	if len(r.URL.RawQuery) > 16384 || len(q["repo"]) > 256 || len(q["kind"]) > 64 || len(q["exclude_repo"]) > 256 {
 		WriteJSONError(w, http.StatusBadRequest, "Graph preview filters exceed their limits")
 		return
+	}
+	// Individual values are short identifiers; an oversized one is an abuse of
+	// the endpoint, not a filter.
+	for _, values := range [][]string{q["repo"], q["kind"], q["exclude_repo"]} {
+		for _, v := range values {
+			if len(v) > 255 {
+				WriteJSONError(w, http.StatusBadRequest, "Graph preview filters exceed their limits")
+				return
+			}
+		}
 	}
 	repos, err := h.resolveRepoFilter(strings.TrimSpace(q.Get("project")), "")
 	if err != nil {
@@ -123,9 +148,22 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 			kinds[kind] = true
 		}
 	}
+	// Exclusions express a wide selection within the wire limits: the corpus
+	// minus the named repositories, still ranked inside that scope.
+	excludes := make(map[string]struct{})
+	for _, repo := range q["exclude_repo"] {
+		if repo = strings.TrimSpace(repo); repo != "" {
+			excludes[repo] = struct{}{}
+		}
+	}
+	scope := graph.PreviewScope{
+		Repos:        slices.Sorted(maps.Keys(repos)),
+		NodeKinds:    slices.Sorted(maps.Keys(kinds)),
+		ExcludeRepos: slices.Sorted(maps.Keys(excludes)),
+	}
 	// A cache key records resolved scope (rather than a potentially changed
 	// project configuration) and the request's view selector for the rider.
-	keyJSON, _ := json.Marshal([4]any{threeD, repos, kinds, requestViewCWD(r)})
+	keyJSON, _ := json.Marshal([5]any{threeD, repos, kinds, excludes, requestViewCWD(r)})
 	key := string(keyJSON)
 	var prefix string
 	if len(repos) == 1 {
@@ -136,13 +174,24 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	read := h.beginBaseRead(r, prefix, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
 	revision, hasRevision := h.graph.(interface{ MutationRevision() uint64 })
+	// Fresh means the store has not moved since the entry was built: it answers
+	// with its ETag for as long as that holds. Once the store moves the entry is
+	// stale, and keeps serving as such until it is graphPreviewRebuildInterval
+	// old; past that a request rebuilds it.
 	current := func(entry graphPreviewEntry) bool {
-		return hasRevision && revision.MutationRevision() == entry.revision && read.pin.ValidateCurrent() != graphview.ErrBaseCorpusChanged
+		return hasRevision && !entry.changed && revision.MutationRevision() == entry.revision &&
+			read.pin.ValidateCurrent() != graphview.ErrBaseCorpusChanged
 	}
 	c := &h.graphPreview
-	if entry, ok := c.lookup(key); ok && current(entry) {
-		writeGraphPreview(w, r, entry, false)
-		return
+	if entry, ok := c.lookup(key); ok {
+		if current(entry) {
+			writeGraphPreview(w, r, entry, false)
+			return
+		}
+		if time.Since(entry.builtAt) < graphPreviewRebuildInterval {
+			writeGraphPreview(w, r, entry, true)
+			return
+		}
 	}
 	c.once.Do(func() { c.build = make(chan struct{}, 1) })
 	select {
@@ -162,15 +211,21 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	if hasRevision {
 		start = revision.MutationRevision()
 	}
-	corpus, err := readGraphPreview(r.Context(), h.graph, threeD)
+	corpus, err := readGraphPreview(r.Context(), h.graph, scope, threeD)
 	var snapshot any
 	var view **BaseScopedRider
 	if err == nil {
+		// Exclusions narrow an otherwise unscoped selection: as a display
+		// filter they become the corpus's repositories minus the excluded ones.
+		visibleRepos := repos
+		if visibleRepos == nil && len(excludes) > 0 {
+			visibleRepos = corpusReposExcept(corpus, excludes)
+		}
 		if threeD {
-			scene := buildGraph3D(r.Context(), corpus, repos, kinds)
+			scene := buildGraph3D(r.Context(), corpus, visibleRepos, kinds)
 			snapshot, view = &scene, &scene.View
 		} else {
-			preview := selectConstellation(r.Context(), corpus, repos, kinds)
+			preview := selectConstellation(r.Context(), corpus, visibleRepos, kinds)
 			snapshot, view = &preview, &preview.View
 		}
 	}
@@ -184,29 +239,33 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	}
 	*view = read.close()
 	changed := (hasRevision && revision.MutationRevision() != start) || (*view != nil && (*view).BaseChanged)
-	if changed {
-		if entry, ok := c.lookup(key); ok {
-			writeGraphPreview(w, r, entry, true)
-			return
-		}
-		// SQLite reads both projections in one transaction. A concurrent change
-		// can make that snapshot old, but it cannot mix its node/edge positions.
-		// A generic graph reader cannot make the same snapshot guarantee.
-		if _, ok := h.graph.(graphPreviewReader); !ok {
-			WriteJSONError(w, http.StatusServiceUnavailable, "Graph changed during preview read; retry shortly")
-			return
-		}
-	}
 	body, err := json.Marshal(snapshot)
 	if err != nil {
 		WriteJSONError(w, http.StatusInternalServerError, "Graph preview encoding failed")
 		return
 	}
-	entry := graphPreviewEntry{key: key, revision: start, body: body, etag: fmt.Sprintf(`"%x"`, sha256.Sum256(body))}
-	if hasRevision && !changed {
+	entry := graphPreviewEntry{key: key, revision: start, builtAt: time.Now(), body: body, etag: fmt.Sprintf(`"%x"`, sha256.Sum256(body)), changed: changed}
+	// The ranked SQLite build reads in one transaction, so a build the store
+	// moved under is old but internally consistent and may serve as stale. A
+	// generic reader has no snapshot guarantee: its changed build is served
+	// once and never cached.
+	_, snapshotSafe := h.graph.(graphPreviewTopReader)
+	if hasRevision && (!changed || snapshotSafe) {
 		c.remember(entry)
 	}
 	writeGraphPreview(w, r, entry, changed)
+}
+
+// corpusReposExcept is every repository prefix the corpus holds (including the
+// empty prefix) except the excluded ones.
+func corpusReposExcept(corpus graphPreviewCorpus, excludes map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, n := range corpus.nodes {
+		if _, skip := excludes[n.Repo]; !skip {
+			out[n.Repo] = struct{}{}
+		}
+	}
+	return out
 }
 
 func writeGraphPreview(w http.ResponseWriter, r *http.Request, entry graphPreviewEntry, stale bool) {
@@ -229,67 +288,87 @@ func writeGraphPreview(w http.ResponseWriter, r *http.Request, entry graphPrevie
 	_, _ = w.Write(entry.body)
 }
 
-type graphPreviewReader interface {
-	ReadGraphPreview(context.Context, bool, func(int, int), func(graph.Node), func(string, string, int)) error
+// graphPreviewTopReader is the bounded preview build: SQL ranks the scope's
+// nodes by corpus degree, hydrates the best, and reads only edges between
+// them, so a preview costs O(selection) memory instead of O(corpus).
+// perRepoLimit > 0 selects each repository's own top nodes (the 3D scene's
+// groups).
+type graphPreviewTopReader interface {
+	ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScope, includeCalls bool, maxNodes, perRepoLimit int, size func(int, int), node func(graph.Node, int), edge func(string, string, int)) error
 }
 
 type graphPreviewCorpus struct {
 	nodes []graphPreviewNode
 	edges []constellationEdge
+	// totals, when known, are the store's corpus counts. A bounded build reads
+	// only its selection, so the slices cannot stand in for the corpus.
+	totalsKnown bool
+	totalNodes  int
+	totalEdges  int
 }
 
-func readGraphPreview(ctx context.Context, store graph.Store, includeCalls bool) (graphPreviewCorpus, error) {
+func readGraphPreview(ctx context.Context, store graph.Store, scope graph.PreviewScope, threeD bool) (graphPreviewCorpus, error) {
 	var corpus graphPreviewCorpus
 	ids := make(map[string]int)
-	acceptNode := func(n graph.Node) {
+	// Call flags are cheap per row and every consumer uses them: the 3D scene
+	// highlights calls, and the web UI derives its edge kinds from them.
+	if top, ok := store.(graphPreviewTopReader); ok {
+		// The 3D scene ranks per repository so every repo keeps its own
+		// nodes; the constellation ranks scope-wide.
+		perRepo := 0
+		if threeD {
+			perRepo = maxGalaxyNodes
+		}
+		err := top.ReadGraphPreviewTop(ctx, scope, true, constellationNodeLimit, perRepo, func(nodes, edges int) {
+			corpus.totalsKnown, corpus.totalNodes, corpus.totalEdges = true, nodes, edges
+			corpus.nodes = make([]graphPreviewNode, 0, min(nodes, constellationNodeLimit))
+			corpus.edges = make([]constellationEdge, 0, min(edges, constellationEdgeLimit))
+			ids = make(map[string]int, min(nodes, constellationNodeLimit))
+		}, func(n graph.Node, degree int) {
+			ids[n.ID] = len(corpus.nodes)
+			corpus.nodes = append(corpus.nodes, graphPreviewNode{ID: n.ID, Name: n.Name, Kind: n.Kind, File: n.FilePath, Line: n.StartLine, Repo: n.RepoPrefix, Degree: degree})
+		}, func(from, to string, flags int) {
+			a, aok := ids[from]
+			b, bok := ids[to]
+			if !aok || !bok {
+				return
+			}
+			corpus.edges = append(corpus.edges, constellationEdge{a, b, flags})
+		})
+		return corpus, err
+	}
+	// A reader that cannot rank in the store reads the light corpus and the
+	// selectors filter it, as before.
+	for n := range graph.NodesLightSeq(graph.BindReadContext(store, ctx)) {
+		if err := ctx.Err(); err != nil {
+			return graphPreviewCorpus{}, err
+		}
 		ids[n.ID] = len(corpus.nodes)
 		corpus.nodes = append(corpus.nodes, graphPreviewNode{ID: n.ID, Name: n.Name, Kind: n.Kind, File: n.FilePath, Line: n.StartLine, Repo: n.RepoPrefix})
 	}
-	acceptEdge := func(from, to string, flags int) {
-		a, aok := ids[from]
-		b, bok := ids[to]
+	all := store.AllEdges
+	if light, ok := store.(graph.LightEdgeScanner); ok {
+		all = func() []*graph.Edge { return light.AllEdgesLight() }
+	}
+	for _, e := range all() {
+		if err := ctx.Err(); err != nil {
+			return graphPreviewCorpus{}, err
+		}
+		a, aok := ids[e.From]
+		b, bok := ids[e.To]
 		if !aok || !bok {
-			return
+			continue
+		}
+		var flags int
+		if e.CrossRepo {
+			flags |= previewCross
+		}
+		if e.Kind == graph.EdgeCalls {
+			flags |= previewCall
 		}
 		corpus.nodes[a].Degree++
 		corpus.nodes[b].Degree++
 		corpus.edges = append(corpus.edges, constellationEdge{a, b, flags})
-	}
-	if reader, ok := store.(graphPreviewReader); ok {
-		if err := reader.ReadGraphPreview(ctx, includeCalls, func(nodes, edges int) {
-			// These are capacity hints only. Cap up-front allocation on very
-			// large stores so cancellation doesn't immediately reserve it all.
-			const maxHint = 1 << 17
-			corpus.nodes = make([]graphPreviewNode, 0, min(nodes, maxHint))
-			corpus.edges = make([]constellationEdge, 0, min(edges, maxHint))
-			ids = make(map[string]int, min(nodes, maxHint))
-		}, acceptNode, acceptEdge); err != nil {
-			return graphPreviewCorpus{}, err
-		}
-	} else {
-		for n := range graph.NodesLightSeq(graph.BindReadContext(store, ctx)) {
-			if err := ctx.Err(); err != nil {
-				return graphPreviewCorpus{}, err
-			}
-			acceptNode(*n)
-		}
-		all := store.AllEdges
-		if light, ok := store.(graph.LightEdgeScanner); ok {
-			all = func() []*graph.Edge { return light.AllEdgesLight() }
-		}
-		for _, e := range all() {
-			if err := ctx.Err(); err != nil {
-				return graphPreviewCorpus{}, err
-			}
-			var flags int
-			if e.CrossRepo {
-				flags |= previewCross
-			}
-			if includeCalls && e.Kind == graph.EdgeCalls {
-				flags |= previewCall
-			}
-			acceptEdge(e.From, e.To, flags)
-		}
 	}
 	return corpus, ctx.Err()
 }
@@ -307,6 +386,9 @@ func previewNodeVisible(n graphPreviewNode, repos map[string]struct{}, kinds map
 func selectConstellation(ctx context.Context, corpus graphPreviewCorpus, repos map[string]struct{}, kinds map[string]bool) constellationSnapshot {
 	nodes, edges := corpus.nodes, corpus.edges
 	result := constellationSnapshot{Nodes: []constellationNode{}, Edges: []constellationEdge{}, TotalNodes: len(nodes), TotalEdges: len(edges)}
+	if corpus.totalsKnown {
+		result.TotalNodes, result.TotalEdges = corpus.totalNodes, corpus.totalEdges
+	}
 	visible := make([]int, 0, len(nodes))
 	for i, n := range nodes {
 		if previewNodeVisible(n, repos, kinds) {

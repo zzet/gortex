@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
@@ -50,7 +51,8 @@ func TestConstellationCacheAndScope(t *testing.T) {
 			require.Equal(t, 1, result.TotalEdges)
 			require.Equal(t, "a.go::A", result.Nodes[0].ID)
 			require.Equal(t, 3, result.Nodes[0].Line)
-			require.Equal(t, []constellationEdge{{0, 1, 1}}, result.Edges)
+			// Flags: bit 0 cross-repository, bit 1 call.
+			require.Equal(t, []constellationEdge{{0, 1, previewCross | previewCall}}, result.Edges)
 			tag := w.Header().Get("ETag")
 			require.NotEmpty(t, tag)
 			require.Equal(t, http.StatusNotModified, constellationRequest(h, "", "W/"+tag).Code)
@@ -69,6 +71,10 @@ func TestConstellationCacheAndScope(t *testing.T) {
 			require.Equal(t, "no-store", stale.Header().Get("Cache-Control"))
 			require.Equal(t, http.StatusServiceUnavailable, constellationRequest(h, "?repo=unseen", "").Code)
 			<-h.graphPreview.build
+			// Within the rebuild interval a moved store keeps serving its old
+			// entry as stale instead of rebuilding.
+			require.Equal(t, "true", constellationRequest(h, "", tag).Header().Get("X-Gortex-Snapshot-Stale"))
+			withPreviewRebuildInterval(t, 0)
 			fresh := constellationRequest(h, "", tag)
 			require.Equal(t, http.StatusOK, fresh.Code, fresh.Body.String())
 			require.Empty(t, fresh.Header().Get("X-Gortex-Snapshot-Stale"))
@@ -92,7 +98,7 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 			g.AddEdge(&graph.Edge{From: fmt.Sprintf("n%04d", i), To: fmt.Sprintf("n%04d", (i+j)%1600), Kind: graph.EdgeCalls})
 		}
 	}
-	corpus, err := readGraphPreview(t.Context(), g, false)
+	corpus, err := readGraphPreview(t.Context(), g, graph.PreviewScope{}, false)
 	require.NoError(t, err)
 	s := selectConstellation(t.Context(), corpus, nil, nil)
 	require.NoError(t, err)
@@ -113,8 +119,66 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 	require.Equal(t, s, s2)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = readGraphPreview(ctx, g, false)
+	_, err = readGraphPreview(ctx, g, graph.PreviewScope{}, false)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
 func absCoordinate(x int) int { return max(x, -x) }
+
+func withPreviewRebuildInterval(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := graphPreviewRebuildInterval
+	graphPreviewRebuildInterval = d
+	t.Cleanup(func() { graphPreviewRebuildInterval = prev })
+}
+
+// An idle store serves its entry as fresh indefinitely: the rebuild interval
+// only limits how often a store that moved rebuilds.
+func TestGraphPreviewIdleStoreNeverRebuilds(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "a.go::A", Name: "A", Kind: graph.KindFunction, FilePath: "a.go", RepoPrefix: "a"})
+	h := NewHandler(nil, g, "test", zap.NewNop())
+	first := constellationRequest(h, "", "")
+	require.Equal(t, http.StatusOK, first.Code)
+	tag := first.Header().Get("ETag")
+	withPreviewRebuildInterval(t, 0)
+	// A held build slot would turn any rebuild attempt into a stale answer.
+	h.graphPreview.build <- struct{}{}
+	defer func() { <-h.graphPreview.build }()
+	require.Equal(t, http.StatusNotModified, constellationRequest(h, "", tag).Code)
+	again := constellationRequest(h, "", "")
+	require.Equal(t, http.StatusOK, again.Code)
+	require.Equal(t, tag, again.Header().Get("ETag"))
+	require.Empty(t, again.Header().Get("X-Gortex-Snapshot-Stale"))
+}
+
+// Excluding a repository narrows an otherwise unscoped preview.
+func TestGraphPreviewExcludeRepo(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			var g graph.Store = graph.New()
+			if backend == "sqlite" {
+				s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, s.Close()) })
+				g = s
+			}
+			g.AddNode(&graph.Node{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"})
+			g.AddNode(&graph.Node{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"})
+			g.AddNode(&graph.Node{ID: "c::C", Name: "C", Kind: graph.KindFunction, RepoPrefix: "c"})
+			g.AddEdge(&graph.Edge{From: "a::A", To: "c::C", Kind: graph.EdgeCalls, CrossRepo: true})
+			h := NewHandler(nil, g, "test", zap.NewNop())
+			w := constellationRequest(h, "?exclude_repo=b", "")
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var result constellationSnapshot
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+			var ids []string
+			for _, n := range result.Nodes {
+				ids = append(ids, n.ID)
+			}
+			require.ElementsMatch(t, []string{"a::A", "c::C"}, ids)
+			require.Len(t, result.Edges, 1)
+			require.Equal(t, 3, result.TotalNodes, "totals count the corpus before display filters")
+		})
+	}
+}

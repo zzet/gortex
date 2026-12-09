@@ -129,6 +129,9 @@ type storeCore struct {
 	db           *sql.DB
 	backgroundDB *sql.DB
 	writerDB     *sql.DB
+	// previewRank is the long-lived graph-preview ranking connection
+	// (graph_preview_conn.go), opened on first use and closed with the store.
+	previewRank previewRankPool
 
 	// readGate is the common admission point of the on-disk reader pools (nil for
 	// in-memory stores, whose single pool has no WAL). The bounded WAL reclaim
@@ -2089,7 +2092,7 @@ func (s *Store) Close() (closeErr error) {
 			_ = st.Close()
 		}
 	}
-	return errors.Join(bulkErr, checkpointErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
+	return errors.Join(bulkErr, checkpointErr, s.previewRank.close(), closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
 }
 
 const (
