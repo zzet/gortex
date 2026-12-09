@@ -6704,9 +6704,11 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 
 // resolveFieldRef lands an EdgeWrites/EdgeReads edge on a KindField
 // node when the receiver type is known. Returns true when a field
-// candidate was picked — caller falls back to method resolution
-// otherwise (handles cases where the extractor labelled the edge as a
-// write but the runtime target is actually a method/property).
+// candidate was picked, or when the edge is left unresolved on purpose
+// because the same-directory fallback is ambiguous — caller falls back
+// to method resolution otherwise (handles cases where the extractor
+// labelled the edge as a write but the runtime target is actually a
+// method/property).
 func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *ResolveStats) bool {
 	receiverType := edgeReceiverType(e)
 	candidates := r.cachedFindNodesByNameInRepoForEdge(fieldName, r.callerRepoPrefix(e), e)
@@ -6766,14 +6768,38 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 	}
 
 	// Pass 4: same-directory field of any owner type — last resort
-	// before falling through to method resolution.
+	// before falling through to method resolution. A directory match alone
+	// cannot choose between two Go fields of this name: the edge stays
+	// unresolved rather than landing on whichever was found first, and
+	// does not fall through to a same-named method either, unless the
+	// receiver type is known.
+	var local *graph.Node
+	goFields := 0
 	for _, c := range candidates {
-		if c.Kind == graph.KindField && r.dirFor(c.FilePath) == callerDir {
-			e.To = c.ID
-			e.Confidence = 0.6
-			stats.Resolved++
-			return true
+		if c.Kind != graph.KindField || r.dirFor(c.FilePath) != callerDir {
+			continue
 		}
+		if local == nil {
+			local = c
+		}
+		if c.Language == "go" {
+			goFields++
+		}
+	}
+	if goFields > 1 {
+		if receiverType != "" {
+			// A known receiver may name a method of that type: let method
+			// resolution decide instead of refusing here.
+			return false
+		}
+		stats.Unresolved++
+		return true
+	}
+	if local != nil {
+		e.To = local.ID
+		e.Confidence = 0.6
+		stats.Resolved++
+		return true
 	}
 	return false
 }
