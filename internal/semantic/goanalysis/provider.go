@@ -1443,7 +1443,11 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						zap.Duration("elapsed", lookupElapsed))
 				}
 				externals.edgeCandidates = &candidates
-				defer func() { externals.edgeCandidates = nil }()
+				useSites.bind(&candidates)
+				defer func() {
+					externals.edgeCandidates = nil
+					useSites.bind(nil)
+				}()
 
 				var confirmedEdges []*graph.Edge
 				var newEdges []*graph.Edge
@@ -1452,10 +1456,11 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 					// a fresh edge. Internal: confirm or add as before.
 					if use.external != nil {
 						if upgraded := externals.claimAndUpgradeProjectedStub(use.external, use.site(), useSites); upgraded != nil {
+							useSites.added(upgraded)
 							result.EdgesConfirmed++
 							continue
 						}
-						existing := useSites.pick(use.site(), candidates.EndpointKindEdges(use.callerID, use.targetNodeID, use.kind))
+						existing := useSites.pick(use.site(), use.bucket())
 						if existing != nil {
 							if existing.Confidence < 1.0 {
 								semantic.ConfirmEdge(existing, p.Name())
@@ -1468,13 +1473,14 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
 								use.graphPath, use.line, p.Name())
 							candidates.Add(edge)
+							useSites.added(edge)
 							newEdges = append(newEdges, edge)
 							result.EdgesAdded++
 						}
 						continue
 					}
 
-					existing := useSites.pick(use.site(), candidates.EndpointKindEdges(use.callerID, use.targetNodeID, use.kind))
+					existing := useSites.pick(use.site(), use.bucket())
 					if existing != nil {
 						if existing.Confidence < 1.0 {
 							semantic.ConfirmEdge(existing, p.Name())
@@ -1486,6 +1492,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
 								use.graphPath, use.line, p.Name())
 							candidates.Add(edge)
+							useSites.added(edge)
 							newEdges = append(newEdges, edge)
 							result.EdgesAdded++
 						}
@@ -2746,6 +2753,43 @@ type goUseSites struct {
 	// line, so a second use at the same site (B(B(1))) takes it again
 	// instead of adding an edge of its own.
 	took map[goUseSite]goUseSite
+	// candidates are the bound chunk's; buckets indexes them once per
+	// caller, target and kind on first read, so a pick is a map lookup
+	// plus a cursor step rather than a scan of the whole bucket.
+	candidates *graph.EdgeCandidateSet
+	buckets    map[goUseBucketKey]*goUseBucket
+}
+
+// goUseBucketKey names the edges of one caller, target and kind.
+type goUseBucketKey struct {
+	from, to string
+	kind     graph.EdgeKind
+}
+
+func (u resolvedGoUse) bucket() goUseBucketKey {
+	return goUseBucketKey{from: u.callerID, to: u.targetNodeID, kind: u.kind}
+}
+
+type goUseLine struct {
+	file string
+	line int
+}
+
+// goUseBucket is one bucket's edges by file and line, and sorted by file and
+// line (bucket order within a line). An upgrade moves a stub edge to the
+// use's target, so an edge can stay listed after it left; holds checks it.
+// next maps the target a pick judges sites with to the first sorted edge it
+// may still take: every edge before it was taken or left the bucket, and
+// neither is undone.
+type goUseBucket struct {
+	key    goUseBucketKey
+	byLine map[goUseLine][]*graph.Edge
+	sorted []*graph.Edge
+	next   map[string]int
+}
+
+func (b *goUseBucket) holds(edge *graph.Edge) bool {
+	return edge.From == b.key.from && edge.To == b.key.to && edge.Kind == b.key.kind
 }
 
 func newGoUseSites(uses []resolvedGoUse) *goUseSites {
@@ -2756,46 +2800,92 @@ func newGoUseSites(uses []resolvedGoUse) *goUseSites {
 	return sites
 }
 
-// pick returns the edge among edges (one caller, target and kind) the use at
-// site takes: the one at the use's own file and line; else the one an
-// earlier use at this site took; else the first by file and line that stands
-// at no use's site and that no other use took, which it takes now. An edge's
-// site counts with the use's target, so a resolver stub the use would
-// upgrade is judged where it will stand. nil means the use takes none.
+// bind starts an apply chunk over its candidates (nil releases them).
+func (s *goUseSites) bind(candidates *graph.EdgeCandidateSet) {
+	s.candidates, s.buckets = candidates, nil
+}
+
+// added records an edge just added to (or moved into) the bound candidates'
+// bucket at its line. It stands at its use's site, which is taken, so it
+// joins only the line index a later use at that site reads.
+func (s *goUseSites) added(edge *graph.Edge) {
+	if b := s.buckets[goUseBucketKey{from: edge.From, to: edge.To, kind: edge.Kind}]; b != nil {
+		at := goUseLine{file: edge.FilePath, line: edge.Line}
+		b.byLine[at] = append(b.byLine[at], edge)
+	}
+}
+
+func (s *goUseSites) bucket(key goUseBucketKey) *goUseBucket {
+	if b := s.buckets[key]; b != nil {
+		return b
+	}
+	var edges []*graph.Edge
+	if s.candidates != nil {
+		edges = s.candidates.EndpointKindEdges(key.from, key.to, key.kind)
+	}
+	b := &goUseBucket{key: key, byLine: make(map[goUseLine][]*graph.Edge, len(edges)), sorted: edges}
+	for _, edge := range edges {
+		at := goUseLine{file: edge.FilePath, line: edge.Line}
+		b.byLine[at] = append(b.byLine[at], edge)
+	}
+	sort.SliceStable(b.sorted, func(i, j int) bool {
+		x, y := b.sorted[i], b.sorted[j]
+		if x.FilePath != y.FilePath {
+			return x.FilePath < y.FilePath
+		}
+		return x.Line < y.Line
+	})
+	if s.buckets == nil {
+		s.buckets = make(map[goUseBucketKey]*goUseBucket)
+	}
+	s.buckets[key] = b
+	return b
+}
+
+// pick returns the edge of the bucket key the use at site takes: the one at
+// the use's own file and line; else the one an earlier use at this site
+// took; else the first by file and line that stands at no use's site and
+// that no other use took, which it takes now. An edge's site counts with the
+// use's target, so a resolver stub the use would upgrade is judged where it
+// will stand. nil means the use takes none.
 //
 // One edge per use line follows the AST extractors, whose edges are keyed by
 // file and line too: a caller using a target on three lines keeps three
 // edges, each confirmed in place.
-func (s *goUseSites) pick(site goUseSite, edges []*graph.Edge) *graph.Edge {
+func (s *goUseSites) pick(site goUseSite, key goUseBucketKey) *graph.Edge {
+	b := s.bucket(key)
 	siteOf := func(edge *graph.Edge) goUseSite {
 		return goUseSite{from: edge.From, to: site.to, kind: edge.Kind, file: edge.FilePath, line: edge.Line}
 	}
-	for _, edge := range edges {
-		if edge.FilePath == site.file && edge.Line == site.line {
+	for _, edge := range b.byLine[goUseLine{file: site.file, line: site.line}] {
+		if b.holds(edge) {
 			return edge
 		}
 	}
 	if took, ok := s.took[site]; ok {
-		for _, edge := range edges {
-			if siteOf(edge) == took {
+		for _, edge := range b.byLine[goUseLine{file: took.file, line: took.line}] {
+			if b.holds(edge) && siteOf(edge) == took {
 				return edge
 			}
 		}
 	}
-	var free *graph.Edge
-	for _, edge := range edges {
+	if b.next == nil {
+		b.next = make(map[string]int)
+	}
+	for i := b.next[site.to]; i < len(b.sorted); i++ {
+		edge := b.sorted[i]
+		b.next[site.to] = i + 1
+		if !b.holds(edge) {
+			continue
+		}
 		if _, taken := s.taken[siteOf(edge)]; taken {
 			continue
 		}
-		if free == nil || edge.FilePath < free.FilePath || (edge.FilePath == free.FilePath && edge.Line < free.Line) {
-			free = edge
-		}
+		s.taken[siteOf(edge)] = struct{}{}
+		s.took[site] = siteOf(edge)
+		return edge
 	}
-	if free != nil {
-		s.taken[siteOf(free)] = struct{}{}
-		s.took[site] = siteOf(free)
-	}
-	return free
+	return nil
 }
 
 // packageMayContainGraphVisibleGoCaller retains packages with a graph-visible

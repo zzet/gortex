@@ -355,7 +355,7 @@ func (e *externalsAttribution) claimAndUpgradeProjectedStub(identity *externalUs
 		return nil
 	}
 	pick := func(target string) *graph.Edge {
-		return sites.pick(site, e.edgeCandidates.EndpointKindEdges(site.from, target, identity.kind))
+		return sites.pick(site, goUseBucketKey{from: site.from, to: target, kind: identity.kind})
 	}
 	if edge := e.claimByExactTargets(site.from, identity.stubTargets, identity.kind, site.to, pick); edge != nil {
 		return edge
