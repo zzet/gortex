@@ -59,20 +59,20 @@ func rustLibraryResultReceiver(recv *sitter.Node, src []byte) rustLibraryResultS
 	}
 	site := rustLibraryResultSite{owner: owner.Content(src), factory: method.Content(src)}
 	if prev.ChildByFieldName("type") != nil || len(rustCollectAttributes(prev)) != 0 {
-		return site
+		return rustLibraryResultSite{}
 	}
 	for c := range prev.NamedChildren() {
 		if c.Type() == "mutable_specifier" {
-			return site
+			return rustLibraryResultSite{}
 		}
 	}
 	fn := findEnclosingRustContainer(block, "function_item")
 	if fn == nil || fn.Parent() == nil || fn.Parent().Type() != "source_file" || fn.ChildByFieldName("type_parameters") != nil {
-		return site
+		return rustLibraryResultSite{}
 	}
 	for scope := block; scope != nil && scope.Type() != "source_file"; scope = scope.Parent() {
 		if scope.Type() == "block" && rustScopeMayBind(scope, site.owner, src) {
-			return site
+			return rustLibraryResultSite{}
 		}
 	}
 	root := fn.Parent()

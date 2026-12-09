@@ -42,6 +42,19 @@ func resolveRustLibraryResultReceivers(g graph.Store, cands *frameworkPassCandid
 				}
 			}
 		}
+		if to == stub {
+			// The library proof failed (for example a manifest with no
+			// [lib] path, or a receiver we cannot tie to the library type).
+			// Revert to the ordinary method-call path so the call resolves
+			// exactly as it did before library-result interception.
+			to = graph.UnresolvedMarker + "*." + method
+			origin, resolution, conf = "", "", 0.0
+			delete(e.Meta, "via")
+			delete(e.Meta, "rust_library_owner")
+			delete(e.Meta, "rust_library_factory")
+			delete(e.Meta, "rust_library_method")
+			delete(e.Meta, "rust_library_lexical")
+		}
 		if e.To == to && e.Origin == origin && e.Meta["resolution"] == resolution && e.Confidence == conf {
 			continue
 		}

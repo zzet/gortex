@@ -50,6 +50,10 @@ fn exercise() {
 		{"test-local trait by reference", manifest, lib, source, test + "\ntrait Consume { fn prune(&self); } impl Consume for Service { fn prune(&self) {} }", true},
 		{"block import shadows owner", manifest, lib, source, strings.Replace(test, "let service =", "use external::Service;\n        let service =", 1), false},
 		{"mutable local", manifest, lib, source, strings.Replace(test, "let service =", "let mut service =", 1), false},
+		{"generic test function", manifest, lib, source, "use demo_fx::{EffectsError, Service};\nfn exercise<T>() {\n    let service = Service::from_transport().expect(\"service\");\n    let report = service.prune();\n}\n", false},
+		{"inline test module", manifest, lib, source, "use demo_fx::{EffectsError, Service};\nmod inner {\n    pub fn exercise() {\n        let service = Service::from_transport().expect(\"service\");\n        let report = service.prune();\n    }\n}\n", false},
+		{"attribute on the binding", manifest, lib, source, "use demo_fx::{EffectsError, Service};\nfn exercise() {\n    #[allow(unused)]\n    let service = Service::from_transport().expect(\"service\");\n    let report = service.prune();\n}\n", false},
+		{"glob import of the library", manifest, lib, source, "use demo_fx::*;\nfn exercise() {\n    let service = Service::from_transport().expect(\"service\");\n    let report = service.prune();\n}\n", false},
 	}
 	for _, tc := range scenarios {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,11 +87,12 @@ fn exercise() {
 				require.NotNil(t, ctor)
 				delete(ctor.Meta, "rust_library_result_self")
 				ResolveRustScopeCalls(g)
-				require.Contains(t, callTargetsFromRust(g, testFile+"::exercise"), "unresolved::rust_library_result/Service/from_transport/prune")
+				require.NotContains(t, callTargetsFromRust(g, testFile+"::exercise"), "unresolved::rust_library_result/Service/from_transport/prune")
+				require.Contains(t, callTargetsFromRust(g, testFile+"::exercise"), "unresolved::*.prune")
 				require.NotContains(t, callTargetsFromRust(g, testFile+"::exercise"), target)
 			} else {
 				require.Empty(t, proved)
-				require.Contains(t, callTargetsFromRust(g, testFile+"::exercise"), "unresolved::rust_library_result/Service/from_transport/prune")
+				require.NotContains(t, callTargetsFromRust(g, testFile+"::exercise"), "unresolved::rust_library_result/Service/from_transport/prune")
 			}
 		})
 	}
