@@ -129,7 +129,7 @@ func (w Widget) Method(param int) (result int) {
 		{name: "local", line: 15, wantID: "sample.go::Widget.Method#local:local@+1"},
 		{name: "declared", line: 17, wantID: "sample.go::Widget.Method#local:declared@+3"},
 		{name: "w", line: 14, wantID: "sample.go::Widget.Method#param:w"},
-		{name: "result", line: 14, wantID: ""},
+		{name: "result", line: 14, wantID: "sample.go::Widget.Method#param:result"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			definition := requireCheckedGoDefinition(t, definitions, test.name, test.line)

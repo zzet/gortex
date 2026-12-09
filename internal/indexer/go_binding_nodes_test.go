@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -91,20 +92,29 @@ func use(x *T) {}
 	assert.Equal(t, usages(false), named)
 }
 
-// goBindingSave is one saved version of a.go and the binding nodes (receiver,
-// literal and named-result nodes of F and S.M) it must leave in the graph.
-type goBindingSave struct {
-	src  string
-	want []string
+// goBindingSource is a.go with a method M of S whose receiver is recv and
+// whose body returns body, and a function F (line 7) with the given result
+// list and body lines, which end in a bare return.
+func goBindingSource(recv, body, results string, lines ...string) string {
+	return "package a\n\ntype S struct{ n int }\n\nfunc (" + recv + ") M() int { return " + body + " }\n\nfunc F() " + results + " {\n\t" + strings.Join(lines, "\n\t") + "\n\treturn\n}\n"
 }
 
-// goBindingIDs returns the sorted IDs of the receiver, literal-binding and
-// named-result nodes in a.go.
-func goBindingIDs(r graph.Reader) []string {
+// isGoBindingNode reports a receiver or named-result node.
+func isGoBindingNode(n *graph.Node) bool {
+	return n.Meta["receiver"] == true || n.Meta["result"] == true
+}
+
+// isGoBindingID reports an ID shaped like a parameter, named result or
+// receiver.
+func isGoBindingID(id string) bool {
+	return strings.Contains(id, "#param:")
+}
+
+// goBindingIDs returns the sorted IDs of the binding nodes in file.
+func goBindingIDs(r graph.Reader, file string) []string {
 	var out []string
-	for _, n := range r.GetFileNodes("a.go") {
-		if n.Meta["receiver"] == true || n.Meta["result"] == true ||
-			strings.Contains(n.ID, "#closure@") && n.Kind != graph.KindClosure {
+	for _, n := range r.GetFileNodes(file) {
+		if isGoBindingNode(n) {
 			out = append(out, n.ID)
 		}
 	}
@@ -112,20 +122,43 @@ func goBindingIDs(r graph.Reader) []string {
 	return out
 }
 
-// Given an indexed file, when it is saved as each version in turn, each save
-// re-indexed through IndexFile or IncrementalReindexPaths on the in-memory
-// and SQLite stores, then after each save the binding nodes are exactly those
-// of the current source, and no node or edge of an earlier one remains.
-func TestGoBindingNodesFollowIncrementalSaves(t *testing.T) {
-	method := func(recv, body string) string {
-		return "package a\n\ntype S struct{ n int }\n\nfunc (" + recv + ") M() int { return " + body + " }\n"
+// goBindingStale returns the edges of r with an end that looks like a
+// binding but is not in want.
+func goBindingStale(r graph.Reader, want []string) []string {
+	var stale []string
+	for _, e := range r.AllEdges() {
+		for _, end := range []string{e.From, e.To} {
+			if isGoBindingID(end) && !slices.Contains(want, end) && !strings.HasPrefix(end, "unresolved::") {
+				stale = append(stale, string(e.Kind)+" "+e.From+" -> "+e.To)
+			}
+		}
 	}
-	const m = "a.go::S.M"
-	first := method("s *S", "s.n")
-	saves := []goBindingSave{
-		{method("t *S", "t.n"), []string{m + "#param:t"}},
-		{method("*S", "0"), nil},
-		{method("s S", "s.n"), []string{m + "#param:s"}},
+	return stale
+}
+
+const (
+	goBindingM       = "a.go::S.M"
+	goBindingF       = "a.go::F"
+)
+
+// Given an indexed file whose method M names its receiver and whose function
+// F has a named result, when it is saved with the receiver and the result
+// renamed and a result added, then with the receiver and results unnamed,
+// then with the receiver named again, each save re-indexed through IndexFile
+// or IncrementalReindexPaths on the in-memory and SQLite stores, then after
+// each save the binding nodes are exactly those of the current source, and
+// no node or edge of an earlier one remains.
+func TestGoBindingNodesFollowIncrementalSaves(t *testing.T) {
+	first := goBindingSource("s *S", "s.n", "(n int)", "_ = n")
+	firstWant := []string{goBindingF + "#param:n", goBindingM + "#param:s"}
+	saves := []struct {
+		src  string
+		want []string
+	}{
+		{goBindingSource("t *S", "t.n", "(m int, err error)", "_ = m"),
+			[]string{goBindingF + "#param:err", goBindingF + "#param:m", goBindingM + "#param:t"}},
+		{goBindingSource("*S", "0", "(int, error)", "_ = 1"), nil},
+		{goBindingSource("s S", "s.n", "", "_ = 1"), []string{goBindingM + "#param:s"}},
 	}
 	backends := map[string]func(t *testing.T) (*Indexer, graph.Store){
 		"memory": func(t *testing.T) (*Indexer, graph.Store) {
@@ -145,7 +178,7 @@ func TestGoBindingNodesFollowIncrementalSaves(t *testing.T) {
 				idx, g := open(t)
 				_, err := idx.Index(dir)
 				require.NoError(t, err)
-				require.Equal(t, []string{m + "#param:s"}, goBindingIDs(g))
+				require.Equal(t, firstWant, goBindingIDs(g, "a.go"))
 				for i, save := range saves {
 					bumpMtime(t, file, save.src)
 					if path == "IndexFile" {
@@ -154,18 +187,116 @@ func TestGoBindingNodesFollowIncrementalSaves(t *testing.T) {
 						_, err := idx.IncrementalReindexPaths(dir, []string{file})
 						require.NoError(t, err)
 					}
-					assert.Equal(t, save.want, goBindingIDs(g), "save %d", i)
-					var stale []string
-					for _, e := range g.AllEdges() {
-						for _, end := range []string{e.From, e.To} {
-							if strings.Contains(end, "#param:") && !slices.Contains(save.want, end) {
-								stale = append(stale, string(e.Kind)+" "+e.From+" -> "+e.To)
-							}
-						}
-					}
-					assert.Empty(t, stale, "save %d", i)
+					assert.Equal(t, save.want, goBindingIDs(g, "a.go"), "save %d", i)
+					assert.Empty(t, goBindingStale(g, save.want), "save %d", i)
 				}
 			})
 		}
 	}
+}
+
+// Given a committed checkout whose method M names its receiver s and whose
+// function F has a named result n, when the working copy renames s to t and
+// n to m and adds a result err, and the working-tree generation is built by
+// the edit-delta path, then the composed view holds exactly the binding
+// nodes a clean index of the edited tree holds, and nothing is left of the
+// old receiver or result: no node and no edge.
+func TestGoBindingNodesFollowEditDelta(t *testing.T) {
+	builderIsolateGit(t)
+	store := builderOpenStore(t, "binding")
+	repoDir := builderTempDir(t, "checkout-binding")
+	builderGit(t, repoDir, "init", "--initial-branch=main")
+	builderWriteTree(t, repoDir, map[string]string{
+		"go.mod": "module example.com/a\n\ngo 1.22\n",
+		"a.go":   goBindingSource("s *S", "s.n", "(n int)", "_ = n"),
+	})
+	builderGit(t, repoDir, "add", "-A")
+	builderGit(t, repoDir, "commit", "-q", "-m", "base")
+	builderIndex(t, store, repoDir)
+	path := builderGraphPath(builderRepoPrefix, "a.go")
+	m, f := path+"::S.M", path+"::F"
+	require.Equal(t, []string{f + "#param:n", m + "#param:s"}, goBindingIDs(store, path))
+
+	builder := builderNewBuilder(store)
+	h := newDirtyChainBuilder(t, builder, store, repoDir, false)
+	builderWriteFile(t, repoDir, "a.go", goBindingSource("t *S", "t.n", "(m int, err error)", "_ = m"))
+	id, _, err := builder.BuildDirtyLayer(context.Background(), h.request())
+	require.NoError(t, err)
+	composed := dirtyChainComposed(t, store, []int64{id})
+	clean := builderOpenStore(t, "binding-clean")
+	builderIndex(t, clean, repoDir)
+
+	want := []string{f + "#param:err", f + "#param:m", m + "#param:t"}
+	assert.Equal(t, want, goBindingIDs(clean, path))
+	assert.Equal(t, want, goBindingIDs(composed, path))
+	for _, old := range []string{m + "#param:s", f + "#param:n"} {
+		assert.Nil(t, composed.GetNode(old), old)
+		assert.Empty(t, composed.GetOutEdges(old), old)
+		assert.Empty(t, composed.GetInEdges(old), old)
+	}
+}
+
+// Given an indexed function F(x) with two named results and a caller G,
+// then F's signature shape is the one it has without the results' nodes, F's
+// parameter position index holds only x, and G's argument flows into F's x:
+// a named result is no declared parameter.
+func TestGoNamedResultsLeaveTheFunctionShape(t *testing.T) {
+	g := indexGoSource(t, `package a
+
+func F(x int) (n int, err error) {
+	n = x
+	return
+}
+
+func G(k int) int { n, _ := F(k); return n }
+`)
+	const fn = "a.go::F"
+	node := g.GetNode(fn)
+	require.NotNil(t, node)
+	results := []string{fn + "#param:n", fn + "#param:err"}
+	for _, id := range results {
+		require.NotNil(t, g.GetNode(id), id)
+	}
+	assert.Equal(t, map[string]map[int]string{fn: {0: fn + "#param:x"}}, buildParamPositionIndex(g, map[string]struct{}{fn: {}}))
+	with := symbolShapeFor(g, node)
+	for _, id := range results {
+		g.RemoveEdgesExact(g.GetOutEdges(id))
+	}
+	assert.Equal(t, symbolShapeFor(g, node), with)
+	var argOf []string
+	for _, e := range g.GetInEdges(fn + "#param:x") {
+		if e.Kind == graph.EdgeArgOf {
+			argOf = append(argOf, e.From)
+		}
+	}
+	assert.Contains(t, argOf, "a.go::G#param:k", "G's argument reaches F's x")
+}
+
+// Given a function whose named result out is read before an inner block
+// declares its own out, and read again inside that block, when the
+// repository is indexed and resolved, then the outer read binds to the
+// result node and the inner read to the inner local.
+func TestGoNamedResultReadsBindInScope(t *testing.T) {
+	g := indexGoSource(t, `package a
+
+func use(string) {}
+
+func F() (out string) {
+	use(out)
+	if true {
+		out := "x"
+		use(out)
+	}
+	return
+}
+`)
+	require.NotNil(t, g.GetNode("a.go::F#param:out"))
+	reads := map[int]string{}
+	for _, e := range g.GetOutEdges("a.go::F") {
+		if e.Kind == graph.EdgeReads && strings.Contains(e.To, "out") {
+			reads[e.Line] = e.To
+		}
+	}
+	assert.Equal(t, "a.go::F#param:out", reads[6])
+	assert.Equal(t, "a.go::F#local:out@+4", reads[9])
 }
