@@ -847,7 +847,8 @@ without build code in a build-free mode.
 > `cargo metadata` to load the workspace graph. That can fetch git and registry
 > dependencies declared in `Cargo.toml` over the network from the daemon
 > process — outside an agent's sandbox. Set `GORTEX_LSP_DISABLE=rust-analyzer`
-> on untrusted repositories if you want to prevent that network access.
+> in the daemon's environment to turn `rust-analyzer` off for every repository
+> if you want to prevent that network access.
 
 **Turning them on.** Pick one of:
 
@@ -875,9 +876,12 @@ without build code in a build-free mode.
 - or set the server's variable (or `GORTEX_LSP_TRUST_BUILD=1` for all of them)
   in the daemon's environment.
 
-The setting is read only from your own config and the daemon's environment: a
-repository's `.gortex.yaml` cannot set it, and agent sessions cannot write your
-config. Turning servers on applies the next time Gortex uses them, with no
+The setting is read only from your user config (`~/.gortex/config.yaml`, or
+`$XDG_CONFIG_HOME/gortex/config.yaml`) and the daemon's environment: neither a
+repository's `.gortex.yaml` nor a server config file passed via `--config`
+grants trust, and agent sessions cannot write your config directory. Run
+`gortex config lsp-build-trust status` to see which config file is read.
+Turning servers on applies the next time Gortex uses them, with no
 restart. Turning them off stops new files reaching them at once; a server
 already running keeps running until the daemon restarts (`gortex daemon
 restart`).

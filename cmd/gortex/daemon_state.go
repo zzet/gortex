@@ -109,7 +109,6 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	lsp.SetUserConfigPath(cfgFile)
 	gc, _ := config.LoadGlobal()
 	// Fold --tools / --tools-mode into mcp.tools (flag overrides config;
 	// GORTEX_TOOLS still overrides). Survives --detach because the

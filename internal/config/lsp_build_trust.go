@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -80,14 +81,119 @@ func lspTrustListMatches(list, names []string) bool {
 	return false
 }
 
-// pathWithin reports whether p is root or lies below it, using the host
-// filesystem's case-folding policy (case-insensitive on darwin and windows,
-// overridable via GORTEX_CASE_SENSITIVE_PATHS).
+// pathWithin reports whether p is root or lies below it. Exact matches are
+// accepted without touching the filesystem. A match that appears only after
+// Unicode-form or case folding is accepted only when os.SameFile confirms
+// that the directory at root's depth is the stored root; any stat error
+// trusts nothing.
 func pathWithin(root, p string) bool {
 	if root == "" || p == "" {
 		return false
 	}
-	return pathkey.HasPathPrefix(p, root)
+	root = filepath.Clean(root)
+	p = filepath.Clean(p)
+	if pathWithinExact(root, p) {
+		return true
+	}
+	prefix, ok := foldedPrefixAtDepth(root, p)
+	if !ok {
+		return false
+	}
+	return sameExistingFile(root, prefix)
+}
+
+func pathWithinExact(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// sameTrustRoot reports whether a and b refer to the same root directory: an
+// exact match, or folded-equal paths confirmed by os.SameFile.
+func sameTrustRoot(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	if !foldedPathsEqual(a, b) {
+		return false
+	}
+	return sameExistingFile(a, b)
+}
+
+func splitAbsCleanPath(clean string) (vol, base string, elems []string, ok bool) {
+	if !filepath.IsAbs(clean) {
+		return "", "", nil, false
+	}
+	sep := string(filepath.Separator)
+	vol = filepath.VolumeName(clean)
+	rest := clean[len(vol):]
+	if strings.HasPrefix(rest, sep) {
+		base = vol + sep
+		rest = strings.TrimPrefix(rest, sep)
+	} else {
+		base = vol
+	}
+	if rest != "" {
+		elems = strings.Split(rest, sep)
+	}
+	return vol, base, elems, true
+}
+
+func foldSegmentEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return strings.EqualFold(pathkey.Normalize(a), pathkey.Normalize(b))
+}
+
+// foldedPrefixAtDepth checks whether p matches root (or lies below it) once
+// volume names and path components are NFC- and case-folded, and returns the
+// prefix of p at root's depth.
+func foldedPrefixAtDepth(root, p string) (string, bool) {
+	rVol, _, rElems, rOK := splitAbsCleanPath(root)
+	pVol, pBase, pElems, pOK := splitAbsCleanPath(p)
+	if !rOK || !pOK || !foldSegmentEqual(rVol, pVol) || len(pElems) < len(rElems) {
+		return "", false
+	}
+	for i, re := range rElems {
+		if !foldSegmentEqual(re, pElems[i]) {
+			return "", false
+		}
+	}
+	if len(rElems) == 0 {
+		return filepath.Clean(pBase), true
+	}
+	return pBase + strings.Join(pElems[:len(rElems)], string(filepath.Separator)), true
+}
+
+func foldedPathsEqual(a, b string) bool {
+	aVol, _, aElems, aOK := splitAbsCleanPath(a)
+	bVol, _, bElems, bOK := splitAbsCleanPath(b)
+	if !aOK || !bOK || len(aElems) != len(bElems) || !foldSegmentEqual(aVol, bVol) {
+		return false
+	}
+	for i, ae := range aElems {
+		if !foldSegmentEqual(ae, bElems[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameExistingFile(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
 }
 
 // cleanTrustRoot makes a configured root absolute and symlink-resolved, so it
@@ -147,7 +253,7 @@ func (gc *GlobalConfig) SetLSPBuildTrustReport(mode, root string) ([]string, err
 		}
 		r := cleanTrustRoot(root)
 		bt.Global = nil
-		drop(func(entry string) bool { return pathkey.EqualPaths(entry, r) })
+		drop(func(entry string) bool { return sameTrustRoot(entry, r) })
 		removed = nil // replaced by the new entry, not removed
 		bt.Projects = append(bt.Projects, LSPBuildTrustProject{Root: r})
 	case LSPBuildTrustModeGlobal:

@@ -7,8 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/zzet/gortex/internal/pathkey"
 )
 
 func TestLSPBuildTrustTrusts(t *testing.T) {
@@ -98,38 +96,86 @@ func TestLSPBuildTrustModeNamesNarrowLists(t *testing.T) {
 	assert.Equal(t, LSPBuildTrustModeGlobal, gc.LSPBuildTrustMode(root))
 }
 
-// TestLSPBuildTrustCaseInsensitiveRoots verifies project-root matching under
-// case-insensitive (darwin/windows) and case-sensitive (linux) path policies.
-func TestLSPBuildTrustCaseInsensitiveRoots(t *testing.T) {
-	prev := pathkey.CaseInsensitivePaths
-	t.Cleanup(func() { pathkey.CaseInsensitivePaths = prev })
-
+// TestLSPBuildTrustFoldedRoots verifies folded root matching against the real
+// filesystem: on a case-insensitive volume a differently-cased spelling of the
+// same directory is trusted, on a case-sensitive volume it is not (even when a
+// second directory exists at the folded spelling), and any stat error trusts
+// nothing while exact matches keep working.
+func TestLSPBuildTrustFoldedRoots(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	upperRoot := filepath.Join(base, "Code", "App")
+	require.NoError(t, os.MkdirAll(upperRoot, 0o755))
 	lowerRoot := filepath.Join(base, "code", "app")
 	lowerSub := filepath.Join(lowerRoot, "pkg")
 	lowerSibling := filepath.Join(base, "code", "app-sibling")
 
-	pathkey.CaseInsensitivePaths = true
+	upperInfo, err := os.Stat(upperRoot)
+	require.NoError(t, err)
+	lowerInfo, lowerErr := os.Stat(lowerRoot)
+	caseInsensitiveFS := lowerErr == nil && os.SameFile(upperInfo, lowerInfo)
 
 	project := LSPBuildTrust{Projects: []LSPBuildTrustProject{{Root: upperRoot}}}
-	assert.True(t, project.Trusts(lowerRoot, "zls"), "stored root matches different letter case on darwin/windows")
-	assert.True(t, project.Trusts(lowerSub, "zls"), "stored root covers differently-cased subdirectory")
-	assert.False(t, project.Trusts(lowerSibling, "zls"), "component boundary is still enforced")
+	if caseInsensitiveFS {
+		assert.True(t, project.Trusts(lowerRoot, "zls"), "other case spelling of the same directory is trusted on a case-insensitive volume")
+		assert.True(t, project.Trusts(lowerSub, "zls"), "subdirectory under other case spelling is trusted when ancestor at root depth is the same directory")
+		assert.False(t, project.Trusts(lowerSibling, "zls"), "component boundary is still enforced")
 
-	gc := &GlobalConfig{}
-	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, upperRoot))
-	assert.Equal(t, LSPBuildTrustModeProject, gc.LSPBuildTrustMode(lowerRoot))
-	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, lowerRoot))
-	assert.Len(t, gc.LSP.BuildTrust.Projects, 1, "re-setting with different case replaces the entry")
-	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeOff, upperRoot))
-	assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(lowerRoot))
-	assert.Empty(t, gc.LSP.BuildTrust.Projects)
+		gc := &GlobalConfig{}
+		require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, upperRoot))
+		assert.Equal(t, LSPBuildTrustModeProject, gc.LSPBuildTrustMode(lowerRoot))
+		require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, lowerRoot))
+		assert.Len(t, gc.LSP.BuildTrust.Projects, 1, "re-setting the same directory with different case replaces the entry")
+		require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeOff, upperRoot))
+		assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(lowerRoot))
+		assert.Empty(t, gc.LSP.BuildTrust.Projects)
+	} else {
+		assert.False(t, project.Trusts(lowerRoot, "zls"), "missing differently-cased path is not trusted on a case-sensitive volume")
+		assert.False(t, project.Trusts(lowerSub, "zls"))
 
-	pathkey.CaseInsensitivePaths = false
-	assert.False(t, project.Trusts(lowerRoot, "zls"), "case-sensitive policy keeps distinct letter case separate")
-	gc = &GlobalConfig{}
-	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, upperRoot))
-	assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(lowerRoot))
+		require.NoError(t, os.MkdirAll(lowerRoot, 0o755))
+		distinctInfo, err := os.Stat(lowerRoot)
+		require.NoError(t, err)
+		require.False(t, os.SameFile(upperInfo, distinctInfo))
+
+		assert.False(t, project.Trusts(lowerRoot, "zls"), "distinct directory with differently-cased name must not be trusted on a case-sensitive volume")
+		assert.False(t, project.Trusts(lowerSub, "zls"))
+
+		gc := &GlobalConfig{}
+		require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, upperRoot))
+		assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(lowerRoot))
+		require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, lowerRoot))
+		assert.Len(t, gc.LSP.BuildTrust.Projects, 2, "distinct directories keep separate trust entries")
+		require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeOff, lowerRoot))
+		assert.Equal(t, LSPBuildTrustModeProject, gc.LSPBuildTrustMode(upperRoot))
+	}
+
+	// Non-existent paths: exact matches continue to work, but folded matches
+	// trust nothing when stat fails (even on case-insensitive volumes).
+	missingUpper := filepath.Join(base, "Missing", "App")
+	missingLower := filepath.Join(base, "missing", "app")
+	missingProject := LSPBuildTrust{Projects: []LSPBuildTrustProject{{Root: missingUpper}}}
+	assert.True(t, missingProject.Trusts(missingUpper, "zls"), "exact matches do not depend on stat")
+	assert.True(t, missingProject.Trusts(filepath.Join(missingUpper, "pkg"), "zls"))
+	assert.False(t, missingProject.Trusts(missingLower, "zls"), "stat error must trust nothing for folded spelling")
+	assert.False(t, missingProject.Trusts(filepath.Join(missingLower, "pkg"), "zls"))
+
+	// Unicode NFC/NFD spellings follow the same os.SameFile check.
+	nfcRoot := filepath.Join(base, "caf\u00e9")
+	nfdRoot := filepath.Join(base, "cafe\u0301")
+	require.NoError(t, os.MkdirAll(nfcRoot, 0o755))
+	nfcInfo, err := os.Stat(nfcRoot)
+	require.NoError(t, err)
+	nfdInfo, nfdErr := os.Stat(nfdRoot)
+	unicodeFoldSame := nfdErr == nil && os.SameFile(nfcInfo, nfdInfo)
+
+	unicodeProject := LSPBuildTrust{Projects: []LSPBuildTrustProject{{Root: nfcRoot}}}
+	if unicodeFoldSame {
+		assert.True(t, unicodeProject.Trusts(nfdRoot, "zls"))
+		assert.True(t, unicodeProject.Trusts(filepath.Join(nfdRoot, "pkg"), "zls"))
+	} else {
+		assert.False(t, unicodeProject.Trusts(nfdRoot, "zls"))
+		require.NoError(t, os.MkdirAll(nfdRoot, 0o755))
+		assert.False(t, unicodeProject.Trusts(nfdRoot, "zls"), "distinct NFC and NFD directories must not share trust")
+	}
 }
