@@ -186,6 +186,9 @@ type MultiIndexer struct {
 	// explicit/global derived runs from interleaving with one another.
 	batchMutationGate sync.RWMutex
 	globalPassMu      sync.Mutex
+	// topologyBatch is the active RunRepositoryTopologyBatch, which repository
+	// teardown joins instead of waiting for it to release batchMutationGate.
+	topologyBatch atomic.Pointer[repositoryTopologyBatch]
 
 	// repoLoads records where each configured repository stands on its way
 	// into repos after a start: queued or running while warmup works on it,
