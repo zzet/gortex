@@ -6,6 +6,8 @@ import (
 	"errors"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/daemon"
 )
 
 func (s *Server) metadataReadRetryScope(req mcplib.CallToolRequest) bool {
@@ -21,71 +23,40 @@ func metadataTransientResult(code ErrorCode, message, reason string) *mcplib.Cal
 	return NewStructuredErrorResult(StructuredError{ErrorCode: code, Message: message, Retriable: true, Data: data})
 }
 
-// Classification is at the existing refusal boundary: no selection, replay,
-// new allowance, physical guard or successful response changes here.
+// projectionReadRetryScope reports whether req is a read whose superseded
+// projection refusal is a typed retriable result. A refused read served
+// nothing, so a new request may select the current owner of every file. Tools
+// with any durable, external or session effect keep the generic error.
+func (s *Server) projectionReadRetryScope(req mcplib.CallToolRequest) bool {
+	name, known := s.legacyToolName(&req)
+	return known && !daemon.IsEffectful(name)
+}
+
+// metadataReadError is the one classification point for a read that refused
+// a superseded projection selection. Classification is by error identity at
+// the refusal boundary, never by message text: no selection, replay, new
+// allowance, physical guard or successful response changes here. Every
+// read-only tool reports the same typed result, whichever pending-file
+// transition superseded its selection.
 func (s *Server) metadataReadError(ctx context.Context, req mcplib.CallToolRequest, err error) *mcplib.CallToolResult {
 	retainPredicateError(ctx, err)
 	original := searchRefusalToolResult(err)
-	if ctx.Err() != nil || !errors.Is(err, projectionSuperseded) {
+	typed := s.typedProjectionReadRefusal(ctx, req, err)
+	if typed == nil {
 		return original
 	}
-	if !s.metadataReadRetryScope(req) && !s.callerPeerRefusalRetryScope(ctx, req) {
-		return original
-	}
-	result := metadataTransientResult(ErrCodeProjectionSuperseded, err.Error(), "")
-	result.Meta = original.Meta
-	return result
+	typed.Meta = original.Meta
+	return typed
 }
 
-// A caller can retry from a new request once every file this read selected
-// that is no longer live was replaced by a newer recorded physical commit of
-// the same path whose bytes are still on disk. A write with no commit record,
-// a deletion or a checked retirement does not qualify. The proof uses no
-// projection allowance and never changes the selection or grants internal
-// replay authority.
-func (s *Server) callerPeerRefusalRetryScope(ctx context.Context, req mcplib.CallToolRequest) bool {
-	if !s.ordinaryCallerRead(ctx, req) {
-		return false
+// typedProjectionReadRefusal returns the typed retriable refusal for a
+// superseded projection on a read, or nil when the caller keeps its own
+// error shape.
+func (s *Server) typedProjectionReadRefusal(ctx context.Context, req mcplib.CallToolRequest, err error) *mcplib.CallToolResult {
+	if ctx.Err() != nil || !errors.Is(err, projectionSuperseded) || !s.projectionReadRetryScope(req) {
+		return nil
 	}
-	state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt)
-	if state == nil || state.replayUnsafe || state.withdrawn {
-		return false
-	}
-	facts, _ := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
-	if facts == nil {
-		return false
-	}
-	facts.mu.RLock()
-	selection := make([]*projectionEntry, 0, len(facts.entries))
-	for _, entry := range facts.entries {
-		selection = append(selection, entry)
-	}
-	facts.mu.RUnlock()
-	replaced := false
-	for _, selected := range selection {
-		if ctx.Err() != nil || selected == nil {
-			return false
-		}
-		if liveProjectionForAcknowledgement(selected) {
-			continue
-		}
-		if selected.tombstone || selected.layer == nil || selected.sourceCommitSeq == 0 {
-			return false
-		}
-		pendingFileProjections.mu.Lock()
-		current := pendingFileProjections.snap.Load().entries[selected.key]
-		newer := committedVersionOwner(current) && current.sourceCommitSeq > selected.sourceCommitSeq &&
-			current.key == selected.key && current.absPath == selected.absPath &&
-			current.graphPath == selected.graphPath && current.repoPrefix == selected.repoPrefix
-		pendingFileProjections.mu.Unlock()
-		// The ledger attests to the physical publisher of that version; liveness
-		// rechecks the same pointer and its disk stamp before and after the stat.
-		if !newer || !s.mutationCommits.publishedVersion(current) || !liveProjectionForAcknowledgement(current) {
-			return false
-		}
-		replaced = true
-	}
-	return replaced
+	return metadataTransientResult(ErrCodeProjectionSuperseded, err.Error(), "")
 }
 
 // An ordinary audited caller read: not exact, not require_fresh, no explicit

@@ -1714,6 +1714,49 @@ func carriedJSImport(frontier restubFrontier, fileID string, node *graph.Node, e
 	return &moved
 }
 
+// carriedPythonImport decides a Python importer's per-name import of node
+// (`from mod import name`, an imports edge from the importer's file node), a
+// definition in a re-parsed module, and reports whether to re-state the row
+// as is.
+//
+// Like a JS/TS per-binding import, the row is recorded in the importer, which
+// this save does not re-parse, so the eviction of node deletes it and no pass
+// re-derives it. The resolver binds the edge to a module-level function or
+// class by its module and name only (resolvePythonModuleExtern), so a body or
+// signature change never matters: while node's ID survives the reparse with a
+// kind that binding accepts, a whole index of the edited tree holds this row.
+func carriedPythonImport(frontier restubFrontier, freshKinds map[string]graph.NodeKind, node *graph.Node, edge *graph.Edge) bool {
+	if edge.To != node.ID || frontier.survivingIDs == nil || !pythonSourcePath(edge.FilePath) {
+		return false
+	}
+	switch freshKinds[node.ID] {
+	case graph.KindFunction, graph.KindType:
+		return true
+	}
+	return false
+}
+
+// pythonSourcePath reports whether p is a Python source or stub file.
+func pythonSourcePath(p string) bool {
+	return strings.HasSuffix(p, ".py") || strings.HasSuffix(p, ".pyi")
+}
+
+// pythonFreshKinds is the kind of every node the stage's fresh extraction
+// holds, by ID, or nil when the stage re-parses no Python file.
+func pythonFreshKinds(stage *incrementalBatchStage) map[string]graph.NodeKind {
+	if stage == nil || stage.result == nil || !pythonSourcePath(stage.graphPath) {
+		return nil
+	}
+	nodes := extractionNodes(stage.result)
+	out := make(map[string]graph.NodeKind, len(nodes))
+	for _, n := range nodes {
+		if n != nil && n.ID != "" {
+			out[n.ID] = n.Kind
+		}
+	}
+	return out
+}
+
 func repointReExportToFile(edge *graph.Edge, fileID, origName string) *graph.Edge {
 	moved := *edge
 	moved.To = fileID
@@ -2034,6 +2077,7 @@ func restubIncomingRefsFromViewWithFence(
 			}
 		}
 		_, fileSurvives := frontier.survivingIDs[stage.graphPath]
+		pyFreshKinds := pythonFreshKinds(stage)
 		var fresh jsFreshImportIndex
 		if jsModule && fileSurvives {
 			// Deletion stages carry no result; nothing is carried then.
@@ -2166,6 +2210,13 @@ func restubIncomingRefsFromViewWithFence(
 				}
 				if edge != nil && edge.Kind == graph.EdgeImports {
 					if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
+						continue
+					}
+					if carriedPythonImport(frontier, pyFreshKinds, node, edge) {
+						if _, duplicate := carriedSeen[edge]; !duplicate {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
+						}
 						continue
 					}
 					switch kept := carriedJSImport(frontier, stage.graphPath, node, edge); {

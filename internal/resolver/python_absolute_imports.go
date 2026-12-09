@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -68,6 +69,61 @@ func pythonModuleFileMatches(filePath, module string) bool {
 		}
 	}
 	return false
+}
+
+// pythonFromImportModule returns the module a Python per-name import edge
+// (`from a.b import f` → EdgeImports to `extern::a.b.f::f`) imports from,
+// so a third-party name no pass can bind to a definition still lands on its
+// module. resolveExtern leaves a first-party one unresolved instead
+// (pythonModuleInRepo).
+func pythonFromImportModule(e *graph.Edge, importPath, symbol string) (string, bool) {
+	if e.Kind != graph.EdgeImports || !isPythonSourcePath(e.FilePath) || !isDottedPythonModule(importPath) {
+		return "", false
+	}
+	module, ok := strings.CutSuffix(importPath, "."+symbol)
+	if !ok || module == "" {
+		return "", false
+	}
+	return module, true
+}
+
+// pythonModuleInRepo reports whether the top-level package or module of a
+// Python import's dotted module path is in the caller's repository: a
+// directory of that name holding Python files, or a `<top>.py` / `<top>.pyi`
+// beside the caller or in one of its parent directories (a sibling script
+// imported by its bare name). It reads the directory index resolveImport
+// builds for the statement-level edge of the same import, so it adds no
+// scan. Without that index it answers true: a first-party name left
+// unresolved costs less than one recorded as a pypi package.
+func (r *Resolver) pythonModuleInRepo(e *graph.Edge, module string) bool {
+	top, _, _ := strings.Cut(module, ".")
+	if top == "" || !r.ensurePendingDirIndex() {
+		return true
+	}
+	callerRepo := r.callerRepoPrefix(e)
+	sameRepo := func(f graph.FileNodeIdentity) bool {
+		return callerRepo == "" || f.RepoPrefix == callerRepo
+	}
+	for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[top], r.lastDirIndex[top]} {
+		for _, f := range files {
+			if sameRepo(f) && isPythonSourcePath(f.FilePath) {
+				return true
+			}
+		}
+	}
+	for dir := filePathDir(e.FilePath); ; dir = filePathDir(dir) {
+		for _, f := range r.dirIndex[dir] {
+			if !sameRepo(f) {
+				continue
+			}
+			if base := path.Base(f.FilePath); base == top+".py" || base == top+".pyi" {
+				return true
+			}
+		}
+		if dir == "." || dir == "/" || dir == "" {
+			return false
+		}
+	}
 }
 
 // resolvePythonModuleExtern resolves a Python caller's extern edge onto the
