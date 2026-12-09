@@ -102,9 +102,17 @@ func pathWithin(root, p string) bool {
 	return sameExistingFile(root, prefix)
 }
 
+// pathWithinExact compares byte for byte. filepath.Rel is not used: on
+// Windows it compares components case-insensitively, which would let a
+// differently-cased spelling through without the os.SameFile check.
 func pathWithinExact(root, p string) bool {
-	rel, err := filepath.Rel(root, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+	if p == root {
+		return true
+	}
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+	}
+	return strings.HasPrefix(p, root)
 }
 
 // sameTrustRoot reports whether a and b refer to the same root directory: an
