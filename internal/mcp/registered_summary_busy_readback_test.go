@@ -22,6 +22,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/tokens"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 func TestRegisteredFullAckSummaryReturnsOwnDefinitionOnStoreDeadline(t *testing.T) {
@@ -173,8 +174,22 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	// after the request has independently selected its canonical file view.
 	var holders sync.WaitGroup
 	count := sqliteInteractivePoolCapacity()
+	interactivePool := func() (inUse, waits int64) {
+		var sample viewmetrics.Snapshot
+		sql.AppendReaderPoolMetrics(&sample)
+		return sample.Gauges["store_reader_inuse{pool=interactive}"],
+			sample.Durations["store_reader_wait_seconds{pool=interactive}"].Count
+	}
+	var beforeInteractiveWaits, interactiveWaits int64
+	started := 0
 	release := make(chan struct{})
-	backend.release = sync.OnceFunc(func() { close(release) })
+	backend.release = sync.OnceFunc(func() {
+		if started > 0 {
+			_, after := interactivePool()
+			interactiveWaits = after - beforeInteractiveWaits
+		}
+		close(release)
+	})
 	backend.join = holders.Wait
 	t.Cleanup(func() {
 		backend.release()
@@ -184,7 +199,6 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	var selected context.Context
 	var projectionRemainingAtStore time.Duration
 	var holdErr error
-	started := 0
 	backend.hold = func(ctx context.Context) error {
 		selected = ctx
 		if deadline, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); ok {
@@ -224,6 +238,9 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 				return ctx.Err()
 			}
 		}
+		used, waits := interactivePool()
+		beforeInteractiveWaits = waits
+		require.EqualValues(t, count, used, "bundle must start with the expected interactive readers held")
 		return nil
 	}
 	require.Nil(t, liveEntry(pendingFileProjections, path))
@@ -249,6 +266,7 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	} else {
 		require.ErrorIs(t, backend.observedErr, context.DeadlineExceeded)
 		require.Positive(t, backend.waits, "summary must actually wait for the real SQLite reader pool")
+		require.Positive(t, interactiveWaits, "summary must wait for the interactive SQLite reader pool")
 	}
 	require.Positive(t, backend.budget)
 	require.LessOrEqual(t, backend.budget, 30*time.Millisecond)

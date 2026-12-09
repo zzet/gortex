@@ -61,6 +61,29 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Impact Relay (https://impact-relay.com/docs) is an OpenAI-compatible
+	// gateway; model ids are bare (list: GET /v1/models). The default
+	// model is zero-priced and reasons by default, which can spend the
+	// whole 192-token expand budget before any JSON; "none" turns that off.
+	"impact-relay": {
+		BaseURL:         "https://api.impact-relay.com/v1",
+		Model:           "deepseek-v4.1-flash-free",
+		APIKeyEnv:       "IMPACT_RELAY_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
+	// Infer (https://infer.flow7.org/docs) is an OpenAI-compatible API;
+	// model ids are "infer/<model>:<route>", where the route (low-cost,
+	// balanced, stable, official) picks the price tier (list: the public
+	// catalog at https://infer.flow7.org/api/public/catalog).
+	"infer": {
+		BaseURL:       "https://infer.flow7.org/v1",
+		Model:         "infer/gpt-6.1-terra:low-cost",
+		APIKeyEnv:     "INFER_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// llm.buzz (https://llm.buzz) is an OpenAI-compatible gateway; model
 	// ids carry a vendor prefix (list: GET /api/v1/models).
 	"llm-buzz": {
@@ -148,6 +171,19 @@ var gatewayPresets = map[string]CustomProvider{
 		Model:         "deepseek/deepseek-v4-flash",
 		APIKeyEnv:     "UBERLLM_API_KEY",
 		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
+	// WorldRouter (https://router.worldclaw.ai) is an OpenAI-compatible
+	// multi-model gateway; model ids are bare (list: GET /v1/models). The
+	// ":value-lite" suffix picks one of its pricing routes for the same model.
+	// Claude models there ignore a strict json_schema response_format (the
+	// reply came back as Markdown) but honour json_object, and do not reason
+	// unless asked, so the 192-token expand budget goes to the JSON.
+	"worldrouter": {
+		BaseURL:       "https://inference-api.worldrouter.ai/v1",
+		Model:         "claude-sonnet-4-6:value-lite",
+		APIKeyEnv:     "WORLDROUTER_API_KEY",
+		SchemaMode:    "json_object",
 		PromptProfile: "frontier",
 	},
 }

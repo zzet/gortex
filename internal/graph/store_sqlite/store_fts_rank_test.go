@@ -64,7 +64,7 @@ WHERE symbol_fts MATCH ?`
 			args = append(args, repoPrefix)
 		}
 	}
-	q += ` ORDER BY bm25(symbol_fts)`
+	q += ` ORDER BY bm25(symbol_fts), symbol_fts.node_id, symbol_fts.rowid`
 	rows, err := store.db.Query(q, args...)
 	if err != nil {
 		t.Fatal(err)

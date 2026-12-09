@@ -94,6 +94,8 @@ func BenchmarkSQLiteReceiverCandidateQuery(b *testing.B) {
 				b.Fatalf("clear retained candidates: %v", err)
 			}
 			insertSQL := `INSERT INTO temp.go_receiver_rebind_candidates (edge_id, new_to) ` + bench.sql
+			// The candidate query binds the view generation once per relation.
+			gen := store.viewGen
 			b.ReportAllocs()
 			b.ReportMetric(methodCount, "candidates/op")
 			b.ResetTimer()
@@ -105,7 +107,7 @@ func BenchmarkSQLiteReceiverCandidateQuery(b *testing.B) {
 					}
 					b.StartTimer()
 				}
-				result, err := conn.ExecContext(ctx, insertSQL)
+				result, err := conn.ExecContext(ctx, insertSQL, gen, gen, gen, gen)
 				if err != nil {
 					b.Fatalf("collect candidates: %v", err)
 				}

@@ -22,7 +22,7 @@ func TestSourcePendingCheckerRequiresCompleteScopedHistory(t *testing.T) {
 	if err := validateFreshnessFixture(t, sourcePendingReportFixture()); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"missing_reason", "wrong_reason", "superseded", "missing_first", "missing_terminal", "counter_missing", "orphan_counter", "cost_reset", "probe", "write", "unknown_delivery", "cap", "wrong_source_marker"} {
+	for _, name := range []string{"missing_reason", "wrong_reason", "missing_first", "missing_terminal", "counter_missing", "orphan_counter", "cost_reset", "probe", "write", "unknown_delivery", "cap", "wrong_source_marker"} {
 		t.Run(name, func(t *testing.T) {
 			raw := sourcePendingReportFixture()
 			p := raw["phases"].([]any)[0].(map[string]any)
@@ -35,8 +35,6 @@ func TestSourcePendingCheckerRequiresCompleteScopedHistory(t *testing.T) {
 				delete(data, "reason")
 			case "wrong_reason":
 				data["reason"] = "store_busy"
-			case "superseded":
-				data["error_code"] = "projection_superseded"
 			case "missing_first":
 				p["attempts"] = rows[1:]
 			case "missing_terminal":

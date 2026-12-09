@@ -213,8 +213,13 @@ type InitialBasePublisher struct {
 	// not move, so neither does the accounting.
 	queued    int
 	attempted int
-	outcomes  []InitialBasePublication
-	closed    bool
+	// firstSettled counts the requests whose first initial-base copy attempt
+	// has settled: committed, yielded, or never needed (the build took another
+	// route, or the publication ended without one). It moves once per request,
+	// no later than attempted does. JoinFirstCopyAttempts reads it.
+	firstSettled int
+	outcomes     []InitialBasePublication
+	closed       bool
 	// changed is closed and replaced on every queued/attempted movement, so
 	// Wait parks on a channel instead of polling.
 	changed chan struct{}
@@ -537,14 +542,53 @@ func (p *InitialBasePublisher) run() {
 			// accounting Wait reads stays exact for this item, then stop:
 			// whatever is still pending is abandoned, and Wait reports the
 			// cancellation rather than completion.
-			p.record(InitialBasePublication{RepoPrefix: req.prefix, Live: req.live, Skipped: "publisher stopped"}, req.done)
+			p.record(InitialBasePublication{RepoPrefix: req.prefix, Live: req.live, Skipped: "publisher stopped"}, req.done, nil)
 			return
 		}
-		p.record(p.publish(p.ctx, req), req.done)
+		settle := p.firstCopySettler()
+		p.record(p.publish(withFirstCopySettled(p.ctx, settle), req), req.done, settle)
 	}
 }
 
-func (p *InitialBasePublisher) record(outcome InitialBasePublication, done func(InitialBasePublication)) {
+// firstCopySettler returns the once-only callback that counts one request's
+// first copy attempt as settled. The build calls it as soon as that attempt
+// commits or yields, or once it knows no copy will run; record calls it again
+// so a publication that never reached the build still counts.
+func (p *InitialBasePublisher) firstCopySettler() func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.firstSettled++
+			p.notifyLocked()
+			p.mu.Unlock()
+		})
+	}
+}
+
+// firstCopySettledKey carries a publication's firstCopySettler to the build.
+type firstCopySettledKey struct{}
+
+func withFirstCopySettled(ctx context.Context, settle func()) context.Context {
+	return context.WithValue(ctx, firstCopySettledKey{}, settle)
+}
+
+// firstCopySettled returns the callback withFirstCopySettled attached, or a
+// no-op for a build no queued publication started (PublishRepo, a live
+// advance's own build, a test).
+func firstCopySettled(ctx context.Context) func() {
+	if settle, ok := ctx.Value(firstCopySettledKey{}).(func()); ok && settle != nil {
+		return settle
+	}
+	return func() {}
+}
+
+func (p *InitialBasePublisher) record(outcome InitialBasePublication, done func(InitialBasePublication), settle func()) {
+	if settle != nil {
+		settle()
+	} else {
+		p.firstCopySettler()()
+	}
 	p.mu.Lock()
 	p.outcomes = append(p.outcomes, outcome)
 	p.attempted++
@@ -635,6 +679,48 @@ func (p *InitialBasePublisher) JoinScheduled(ctx context.Context) ([]InitialBase
 			return outcomes, ctx.Err()
 		case <-p.ctx.Done():
 			return outcomes, p.ctx.Err()
+		case <-changed:
+		}
+		p.mu.Lock()
+	}
+}
+
+// JoinFirstCopyAttempts waits, for each request queued on entry, until its
+// first initial-base copy attempt has settled: committed, yielded, or found
+// not to be needed. A request that takes another route (a re-parse, a resumed
+// payload, an advance of an existing base) or ends without a build settles as
+// soon as that is known, so the wait never covers a re-parse.
+//
+// The daemon calls it between BeginDraining and watcher start, under its own
+// deadline. The file watchers' point reindexes are the writers that make a
+// copy yield, so holding them back lets each startup copy's first attempt run
+// with none queued; the retries cover the requests the deadline cuts off. Like
+// JoinScheduled, it refuses an unreleased queue rather than wait for it.
+func (p *InitialBasePublisher) JoinFirstCopyAttempts(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.mu.Lock()
+	target := p.queued
+	if !p.drainReleased && target > p.firstSettled {
+		p.mu.Unlock()
+		return errors.New("indexer: startup publication queue has not been released")
+	}
+	for {
+		settled := p.firstSettled >= target
+		changed := p.changed
+		p.mu.Unlock()
+		if settled {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.ctx.Done():
+			return p.ctx.Err()
 		case <-changed:
 		}
 		p.mu.Lock()
@@ -897,6 +983,9 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 		// refuses, so re-entering through ensureCurrent is safe rather than a
 		// second publication attempt.
 		out.Advanced = true
+		// An advance builds over the published base and never copies
+		// generation 0, so nothing is left for watcher start to wait for.
+		firstCopySettled(ctx)()
 		result, err = publisher.ensureCurrent(ctx, p.runtime.ViewLeases(), observe)
 	}
 	out.GenerationID = result.Adoption.GenerationID

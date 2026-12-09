@@ -33,7 +33,9 @@ import (
 
 type editDeltaGoInventoryEntry struct {
 	key   string
+	meta  editDeltaKeyMeta
 	files []string // graph paths of the stack's Go files, sorted
+	bytes int64
 }
 
 var editDeltaGoInventories struct {
@@ -42,6 +44,9 @@ var editDeltaGoInventories struct {
 }
 
 func cachedEditDeltaGoInventory(key string) ([]string, bool) {
+	if editDeltaBudget.Limit() <= 0 {
+		return nil, false
+	}
 	editDeltaGoInventories.Lock()
 	defer editDeltaGoInventories.Unlock()
 	for i := len(editDeltaGoInventories.entries) - 1; i >= 0; i-- {
@@ -49,26 +54,135 @@ func cachedEditDeltaGoInventory(key string) ([]string, bool) {
 		if entry.key != key {
 			continue
 		}
-		editDeltaGoInventories.entries = append(append(editDeltaGoInventories.entries[:i:i], editDeltaGoInventories.entries[i+1:]...), entry)
+		copy(editDeltaGoInventories.entries[i:], editDeltaGoInventories.entries[i+1:])
+		editDeltaGoInventories.entries[len(editDeltaGoInventories.entries)-1] = entry
 		return entry.files, true
 	}
 	return nil, false
 }
 
 func storeEditDeltaGoInventory(key string, files []string) {
-	editDeltaGoInventories.Lock()
-	defer editDeltaGoInventories.Unlock()
-	editDeltaGoInventories.entries = append(editDeltaGoInventories.entries, editDeltaGoInventoryEntry{key: key, files: files})
-	if over := len(editDeltaGoInventories.entries) - editDeltaContractCacheEntries; over > 0 {
-		editDeltaGoInventories.entries = append([]editDeltaGoInventoryEntry(nil), editDeltaGoInventories.entries[over:]...)
-	}
+	storeEditDeltaGoInventoryWithEvict(key, files, true)
 }
 
-// resetEditDeltaGoInventories empties the cache (tests).
-func resetEditDeltaGoInventories() {
+func storeEditDeltaGoInventoryWithEvict(invKey string, files []string, allowEvict bool) {
+	newBytes := estimateGoInventoryBytes(invKey, files)
+	meta := parseEditDeltaKeyMeta(invKey)
+	keepBaseKey := editDeltaBaseKeyFromScopeKey(invKey)
+	limit := editDeltaBudget.Limit()
+	if limit <= 0 {
+		return
+	}
+	if newBytes > limit {
+		if !allowEvict {
+			return
+		}
+		editDeltaGoInventories.Lock()
+		var oldBytes int64
+		for i, entry := range editDeltaGoInventories.entries {
+			if entry.key == invKey {
+				oldBytes = entry.bytes
+				copy(editDeltaGoInventories.entries[i:], editDeltaGoInventories.entries[i+1:])
+				editDeltaGoInventories.entries[len(editDeltaGoInventories.entries)-1] = editDeltaGoInventoryEntry{}
+				editDeltaGoInventories.entries = editDeltaGoInventories.entries[:len(editDeltaGoInventories.entries)-1]
+				break
+			}
+		}
+		editDeltaGoInventories.Unlock()
+		if oldBytes > 0 {
+			editDeltaBudget.Release(oldBytes)
+		}
+		return
+	}
+	if !editDeltaBudget.HasHeadroom(newBytes) {
+		editDeltaGoInventories.Lock()
+		if editDeltaBudget.Limit() <= 0 {
+			editDeltaGoInventories.Unlock()
+			return
+		}
+		need := newBytes
+		for i, entry := range editDeltaGoInventories.entries {
+			if entry.key != invKey {
+				continue
+			}
+			oldBytes := entry.bytes
+			if newBytes <= oldBytes {
+				updated := editDeltaGoInventoryEntry{key: invKey, meta: meta, files: files, bytes: newBytes}
+				copy(editDeltaGoInventories.entries[i:], editDeltaGoInventories.entries[i+1:])
+				editDeltaGoInventories.entries[len(editDeltaGoInventories.entries)-1] = updated
+				editDeltaGoInventories.Unlock()
+				if diff := oldBytes - newBytes; diff > 0 {
+					editDeltaBudget.Release(diff)
+				}
+				return
+			}
+			need = newBytes - oldBytes
+			break
+		}
+		editDeltaGoInventories.Unlock()
+		if allowEvict && need > 0 && !editDeltaBudget.HasHeadroom(need) && !editDeltaMetaInvalidated(meta) {
+			evictEditDeltaForHeadroom(invKey, keepBaseKey, need, false)
+		}
+	}
+
 	editDeltaGoInventories.Lock()
-	editDeltaGoInventories.entries = nil
-	editDeltaGoInventories.Unlock()
+	defer editDeltaGoInventories.Unlock()
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaInvalidated(meta) {
+		return
+	}
+	idx := -1
+	for i, entry := range editDeltaGoInventories.entries {
+		if entry.key == invKey {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		oldBytes := editDeltaGoInventories.entries[idx].bytes
+		if newBytes <= oldBytes {
+			updated := editDeltaGoInventoryEntry{key: invKey, meta: meta, files: files, bytes: newBytes}
+			copy(editDeltaGoInventories.entries[idx:], editDeltaGoInventories.entries[idx+1:])
+			editDeltaGoInventories.entries[len(editDeltaGoInventories.entries)-1] = updated
+			if diff := oldBytes - newBytes; diff > 0 {
+				editDeltaBudget.Release(diff)
+			}
+			return
+		}
+		if editDeltaBudget.TryReserve(newBytes - oldBytes) {
+			updated := editDeltaGoInventoryEntry{key: invKey, meta: meta, files: files, bytes: newBytes}
+			copy(editDeltaGoInventories.entries[idx:], editDeltaGoInventories.entries[idx+1:])
+			editDeltaGoInventories.entries[len(editDeltaGoInventories.entries)-1] = updated
+			return
+		}
+		if !allowEvict {
+			return
+		}
+		copy(editDeltaGoInventories.entries[idx:], editDeltaGoInventories.entries[idx+1:])
+		editDeltaGoInventories.entries[len(editDeltaGoInventories.entries)-1] = editDeltaGoInventoryEntry{}
+		editDeltaGoInventories.entries = editDeltaGoInventories.entries[:len(editDeltaGoInventories.entries)-1]
+		editDeltaBudget.Release(oldBytes)
+		return
+	}
+	if !allowEvict && len(editDeltaGoInventories.entries) >= editDeltaMaxStackEntries {
+		return
+	}
+	if !editDeltaBudget.TryReserve(newBytes) {
+		return
+	}
+	editDeltaGoInventories.entries = append(editDeltaGoInventories.entries, editDeltaGoInventoryEntry{
+		key:   invKey,
+		meta:  meta,
+		files: files,
+		bytes: newBytes,
+	})
+	for len(editDeltaGoInventories.entries) > editDeltaMaxStackEntries {
+		oldest := editDeltaGoInventories.entries[0]
+		copy(editDeltaGoInventories.entries, editDeltaGoInventories.entries[1:])
+		editDeltaGoInventories.entries[len(editDeltaGoInventories.entries)-1] = editDeltaGoInventoryEntry{}
+		editDeltaGoInventories.entries = editDeltaGoInventories.entries[:len(editDeltaGoInventories.entries)-1]
+		editDeltaBudget.Release(oldest.bytes)
+		editDeltaCacheEvictions.Add(1)
+	}
 }
 
 // goInventoryOf lists the graph paths of the Go file nodes in nodes, sorted.
@@ -103,6 +217,11 @@ type editDeltaGoOwnership struct {
 	reused         bool // the lookup came from an earlier delta
 }
 
+type editDeltaGoOwnershipLookupEntry struct {
+	lookup map[string]resolver.GoPackageOwnershipLookup
+	meta   editDeltaKeyMeta
+}
+
 // editDeltaGoOwnershipLookups keeps prepared ownership lookups across deltas.
 // A lookup is a pure function of the Go file set (each file's directory) and
 // the module and workspace manifests on the directories' ancestor chains,
@@ -113,7 +232,7 @@ type editDeltaGoOwnership struct {
 // ancestor from the working tree: about 15 ms per edit on this repository.
 var editDeltaGoOwnershipLookups struct {
 	sync.Mutex
-	entries map[string]map[string]resolver.GoPackageOwnershipLookup
+	entries map[string]editDeltaGoOwnershipLookupEntry
 	keys    []string
 }
 
@@ -121,25 +240,47 @@ var editDeltaGoOwnershipLookups struct {
 const editDeltaGoOwnershipLookupEntries = 16
 
 func cachedEditDeltaGoOwnership(key string) (map[string]resolver.GoPackageOwnershipLookup, bool) {
+	if editDeltaBudget.Limit() <= 0 {
+		return nil, false
+	}
 	editDeltaGoOwnershipLookups.Lock()
 	defer editDeltaGoOwnershipLookups.Unlock()
 	v, ok := editDeltaGoOwnershipLookups.entries[key]
-	return v, ok
+	if !ok {
+		return nil, false
+	}
+	return v.lookup, true
 }
 
 func storeEditDeltaGoOwnership(key string, lookup map[string]resolver.GoPackageOwnershipLookup) {
+	storeEditDeltaGoOwnershipWithMeta(key, editDeltaKeyMeta{}, lookup)
+}
+
+func storeEditDeltaGoOwnershipWithMeta(lookupKey string, meta editDeltaKeyMeta, lookup map[string]resolver.GoPackageOwnershipLookup) {
+	if editDeltaBudget.Limit() <= 0 {
+		return
+	}
 	editDeltaGoOwnershipLookups.Lock()
 	defer editDeltaGoOwnershipLookups.Unlock()
+	if editDeltaBudget.Limit() <= 0 || editDeltaMetaInvalidated(meta) {
+		return
+	}
 	if editDeltaGoOwnershipLookups.entries == nil {
-		editDeltaGoOwnershipLookups.entries = make(map[string]map[string]resolver.GoPackageOwnershipLookup)
+		editDeltaGoOwnershipLookups.entries = make(map[string]editDeltaGoOwnershipLookupEntry)
 	}
-	if _, ok := editDeltaGoOwnershipLookups.entries[key]; !ok {
-		editDeltaGoOwnershipLookups.keys = append(editDeltaGoOwnershipLookups.keys, key)
+	if _, ok := editDeltaGoOwnershipLookups.entries[lookupKey]; !ok {
+		editDeltaGoOwnershipLookups.keys = append(editDeltaGoOwnershipLookups.keys, lookupKey)
 	}
-	editDeltaGoOwnershipLookups.entries[key] = lookup
+	editDeltaGoOwnershipLookups.entries[lookupKey] = editDeltaGoOwnershipLookupEntry{
+		lookup: lookup,
+		meta:   meta,
+	}
 	for len(editDeltaGoOwnershipLookups.keys) > editDeltaGoOwnershipLookupEntries {
-		delete(editDeltaGoOwnershipLookups.entries, editDeltaGoOwnershipLookups.keys[0])
-		editDeltaGoOwnershipLookups.keys = editDeltaGoOwnershipLookups.keys[1:]
+		oldest := editDeltaGoOwnershipLookups.keys[0]
+		delete(editDeltaGoOwnershipLookups.entries, oldest)
+		copy(editDeltaGoOwnershipLookups.keys, editDeltaGoOwnershipLookups.keys[1:])
+		editDeltaGoOwnershipLookups.keys[len(editDeltaGoOwnershipLookups.keys)-1] = ""
+		editDeltaGoOwnershipLookups.keys = editDeltaGoOwnershipLookups.keys[:len(editDeltaGoOwnershipLookups.keys)-1]
 	}
 }
 
@@ -214,14 +355,17 @@ func primeEditDeltaGoOwnership(idx *Indexer, key string, changedRel []string) *e
 	o := &editDeltaGoOwnership{idx: idx, key: key, changed: changed, manifestChange: manifestChange}
 	_, o.baseHit = cachedEditDeltaGoInventory(key)
 	// A pre-warm reading the same inventory is waited for, not repeated.
-	singleFlight("inventory\x00"+key, func() bool { _, ok := cachedEditDeltaGoInventory(key); return ok }, func() {
-		files := goInventoryOf(graph.NodesInScopeSeq(idx.graph, []string{idx.repoPrefix}, nil, graph.KindFile))
-		if belowChain != nil {
-			files = goInventoryBelowChain(files, chainTouched, belowChain, idx.repoPrefix)
-		}
-		storeEditDeltaGoInventory(key, files)
-	})
-	o.base, _ = cachedEditDeltaGoInventory(key)
+	o.base = singleFlightValue("inventory\x00"+key,
+		func() ([]string, bool) { return cachedEditDeltaGoInventory(key) },
+		func() []string {
+			files := goInventoryOf(graph.NodesInScopeSeq(idx.graph, []string{idx.repoPrefix}, nil, graph.KindFile))
+			if belowChain != nil {
+				files = goInventoryBelowChain(files, chainTouched, belowChain, idx.repoPrefix)
+			}
+			storeEditDeltaGoInventory(key, files)
+			return files
+		},
+	)
 	idx.resolver.SetGoPackageOwnershipFactory(o.factory)
 	return o
 }
@@ -294,7 +438,11 @@ func (o *editDeltaGoOwnership) factory(ctx context.Context, prefixes []string, f
 	}
 	o.prepared, o.ready = prepared, true
 	if lookupKey != "" {
-		storeEditDeltaGoOwnership(lookupKey, prepared)
+		var meta editDeltaKeyMeta
+		if o.idx.headProvenance == nil || o.idx.headProvenance.sha == "" {
+			meta = parseEditDeltaKeyMeta(o.key)
+		}
+		storeEditDeltaGoOwnershipWithMeta(lookupKey, meta, prepared)
 	}
 	if o.idx.logger != nil {
 		o.idx.logger.Info("edit delta: go package ownership",

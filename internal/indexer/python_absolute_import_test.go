@@ -88,3 +88,59 @@ def test_cart():
 		require.True(t, hasEdge(c.test, graph.EdgeTests, c.target), "%s must test %s", c.test, c.target)
 	}
 }
+
+// TestIndex_PythonLocalPackageImportsStayOffPyPI indexes a local package and
+// importers of the names resolvePythonModuleExtern cannot bind: a submodule,
+// a module-level constant, a class re-exported by __init__.py, and a sibling
+// script's constant. Their per-name import edges stay unresolved through
+// resolution and module attribution, so none records the local package as a
+// pypi dependency; a third-party name still lands on its pypi module.
+func TestIndex_PythonLocalPackageImportsStayOffPyPI(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"pkg/__init__.py":   "from .widgets import Widget\n",
+		"pkg/submodule.py":  "def run():\n    return 1\n",
+		"pkg/consts.py":     "MAX_SIZE = 10\n",
+		"pkg/widgets.py":    "class Widget:\n    pass\n",
+		"app/main.py":       "from pkg.consts import MAX_SIZE\nfrom pkg import Widget\nfrom requests import get\n\n\ndef main():\n    return Widget(), MAX_SIZE, get\n",
+		"app/sub_only.py":   "from pkg import submodule\n\n\ndef go():\n    return submodule.run()\n",
+		"scripts/common.py": "LIMIT = 3\n",
+		"scripts/tool.py":   "from common import LIMIT\n\nprint(LIMIT)\n",
+	}
+	for rel, src := range files {
+		path := filepath.Join(dir, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		writeFile(t, path, src)
+	}
+
+	g := graph.New()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewPythonExtractor())
+	idx := New(g, reg, config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	edgesTo := func(from string, kind graph.EdgeKind) []string {
+		var out []string
+		for _, e := range g.GetOutEdges(from) {
+			if e.Kind == kind {
+				out = append(out, e.To)
+			}
+		}
+		return out
+	}
+	for _, c := range []struct{ file, target string }{
+		{"app/sub_only.py", "unresolved::extern::pkg.submodule::submodule"},
+		{"app/main.py", "unresolved::extern::pkg.consts.MAX_SIZE::MAX_SIZE"},
+		{"app/main.py", "unresolved::extern::pkg.Widget::Widget"},
+		{"scripts/tool.py", "unresolved::extern::common.LIMIT::LIMIT"},
+	} {
+		require.Contains(t, edgesTo(c.file, graph.EdgeImports), c.target, "per-name import edge of %s", c.file)
+	}
+	// `from pkg import submodule` is the only import of sub_only.py: nothing
+	// there may name the local package as a pypi module.
+	for _, kind := range []graph.EdgeKind{graph.EdgeImports, graph.EdgeDependsOnModule} {
+		require.NotContains(t, edgesTo("app/sub_only.py", kind), "module::pypi:pkg", "%s edge of sub_only.py", kind)
+	}
+	require.Contains(t, edgesTo("app/main.py", graph.EdgeImports), "module::pypi:requests")
+}

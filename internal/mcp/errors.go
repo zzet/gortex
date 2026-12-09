@@ -61,6 +61,11 @@ const (
 	// ErrCodePrefixCollision names an already-owned repository namespace.
 	ErrCodePrefixCollision ErrorCode = "prefix_collision"
 
+	// ErrCodeNotGitRepository — a diff root is not inside a git work tree, so
+	// `change detect` has nothing to diff against. Not retriable with the same
+	// call: `change ranges` reads the graph and answers where git cannot.
+	ErrCodeNotGitRepository ErrorCode = "not_a_git_repository"
+
 	// ErrCodeSymbolNotFound — the requested symbol id is not in the
 	// index. Recoverable: the agent can search for it instead.
 	ErrCodeSymbolNotFound ErrorCode = "symbol_not_found"
@@ -68,6 +73,10 @@ const (
 	// ErrCodeSymbolNotIndexed — the symbol's file exists and is in scope but
 	// carries no indexed symbols, so semantic rename cannot see it.
 	ErrCodeSymbolNotIndexed ErrorCode = "symbol_not_indexed"
+
+	// ErrCodeSymbolEditPending reports that a prior edit's publication prevents
+	// resolving the current edit's target. The current edit has not written.
+	ErrCodeSymbolEditPending ErrorCode = "symbol_edit_pending"
 
 	// ErrCodeFileNotIndexed — no symbols are indexed for the requested
 	// file (new / ignored / unsupported language). Recoverable.

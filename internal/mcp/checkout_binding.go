@@ -818,7 +818,17 @@ func (s *Server) checkoutForRequestPath(ctx context.Context, path string) (store
 		return store_sqlite.Checkout{}, false, observeErr
 	}
 	if !present {
-		return store_sqlite.Checkout{}, false, parentErr
+		if parentErr != nil {
+			return store_sqlite.Checkout{}, false, unownedNestedPathError{parentErr}
+		}
+		return store_sqlite.Checkout{}, false, nil
 	}
 	return observed, true, nil
 }
+
+// unownedNestedPathError marks the one definite refusal of checkoutForRequestPath:
+// observation ran and no known Git family owns the nested folder, so nothing
+// about it is pending. It keeps the refusal's view error code for every caller.
+type unownedNestedPathError struct{ error }
+
+func (e unownedNestedPathError) Unwrap() error { return e.error }

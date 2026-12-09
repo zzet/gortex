@@ -35,6 +35,8 @@ type requestViewCtxKey struct{}
 // requestView is what one request reads through, plus what the response says
 // about it.
 type requestView struct {
+	// The resolved view alone cannot distinguish automatic and explicit worktree selection.
+	selectedAutomatically     bool
 	sourceFallback            *requestView
 	sourceRequestFreshness    requestFreshness
 	sourceCapabilities        capabilityRequest
@@ -45,6 +47,7 @@ type requestView struct {
 	sourceRepoPrefix          string
 	sourceGraphPending        bool
 	sourcePendingPaths        []string
+	linkedSymbolSource        *linkedSymbolSource
 	// reader is the composed routed stack. Nil means the base corpus serves,
 	// which is what every request read before routed views existed.
 	reader graph.Reader
@@ -1239,6 +1242,18 @@ func (s *Server) viewForSessionCWD(ctx context.Context) (*requestView, error) {
 	if !found {
 		return nil, nil
 	}
+	if checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && s.trackedScopeForCWD(cwd).repoPrefix != "" {
+		// The session stays unresolved until this checkout resolves to its
+		// family, so a query would read nothing. The caller retries instead.
+		scope, err := s.scopeForRegisteredCheckout(ctx, checkout, s.repoPrefixForCheckoutChecked)
+		if err != nil {
+			return s.viewForCWDLookupError("", err)
+		}
+		if !scope.resolved {
+			return nil, graphview.NewViewError(graphview.CodeViewBuilding,
+				fmt.Sprintf("checkout %q is not ready yet; retry after discovery finishes", checkout.CheckoutID))
+		}
+	}
 	if !graphview.ServesAutomaticView(checkout) {
 		return nil, nil
 	}
@@ -1277,9 +1292,9 @@ func (s *Server) requestIsMutationFromContext(ctx context.Context) bool {
 	return name != "" && s.facades.mutatesSource(name)
 }
 
-// A lookup error is not proof that the canonical corpus owns this CWD. Only
-// independent tracked-root metadata may authorize the legacy catalog fallback;
-// an unknown, nested, or automatic sibling checkout must fail closed instead.
+// An exact tracked root can authorize the legacy catalog fallback. A catalog
+// error leaves ownership unresolved for other paths, including descendants
+// whose checkout marker is missing.
 func (s *Server) viewForCWDLookupError(cwd string, err error) (*requestView, error) {
 	if errors.Is(err, indexer.ErrCheckoutMutationStale) || errors.Is(err, indexer.ErrCheckoutRefreshStopped) {
 		return nil, graphview.WrapViewError(graphview.CodeCheckoutInaccessible,
@@ -1300,11 +1315,8 @@ func (s *Server) viewForCWDLookupError(cwd string, err error) (*requestView, err
 	if s.logger != nil {
 		s.logger.Debug("view routing: could not bind the session cwd to a checkout", zap.Error(err))
 	}
-	if s.multiIndexer != nil {
-		_, _, prefix, bound := s.multiIndexer.ScopeForCWD(cwd)
-		if root, found := s.multiIndexer.RepoRoot(prefix); bound && found && checkoutControlRootOwnsPath(root, cwd) == nil {
-			return viewFallback(false, graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}), err)
-		}
+	if s.isTrackedRepoRoot(cwd, s.trackedScopeForCWD(cwd).repoPrefix) {
+		return viewFallback(false, graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}), err)
 	}
 	return nil, graphview.WrapViewError(graphview.CodeCheckoutInaccessible,
 		"checkout lookup failed before a canonical root could be established", err)
@@ -2549,7 +2561,7 @@ func (s *Server) refuseRoutedViewMutation(ctx context.Context, tool string) *mcp
 // diagram — carry it on the response envelope, which every shape has.
 func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *mcp.CallToolResult {
 	view := requestViewFromContext(ctx)
-	if view == nil || view.rider == nil {
+	if view == nil || view.rider == nil || (view.linkedSymbolSource != nil && (res == nil || res.IsError)) {
 		return res
 	}
 	// The last thing the route learns about itself: whether the corpus under
@@ -2626,6 +2638,12 @@ func viewRiderFields(view *requestView) map[string]any {
 		fields["checkout_incarnation"] = view.sourceCheckoutIncarnation
 		fields["capability_scope"] = view.sourceScope
 		appendSourceFreshness(fields, view)
+		if source := view.linkedSymbolSource; source != nil {
+			fields["file_view"] = "projected"
+			fields["readback_exact"] = true
+			fields["commit_seq"] = source.entry.commitSeq
+			fields["content_sha256"] = source.entry.contentSHA256
+		}
 		if len(view.sourcePendingPaths) > 0 {
 			fields["pending_file_count"] = len(view.sourcePendingPaths)
 			fields["pending_files"] = view.sourcePendingPaths[:min(16, len(view.sourcePendingPaths))]

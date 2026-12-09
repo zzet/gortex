@@ -65,6 +65,7 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"identifier value under credential key", "c.yaml", "session_key: user_session_id\n", "user_session_id"},
 		{"unquoted sentence", "c.yaml", "forgot_password: Forgot your password?\n", "Forgot your"},
 		{"quoted sentence in dotenv", ".env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
+		{"quoted sentence in *.env", "deploy/prod.env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
 		{"slack xoxs", "c.yaml", "S: xoxs-1234567890-abcdefghij\n", "xoxs-1234567890"},
 	}
 	for _, c := range cases {
@@ -137,12 +138,15 @@ func TestIsSecretNamedPath(t *testing.T) {
 		"home/.aws/credentials", ".vault-token", ".terraformrc", ".dockercfg", "home/.docker/config.json", "settings.xml",
 		"nuget.config", "appsettings.Production.json", "client_secret_123.apps.googleusercontent.com.json",
 		"gcp-service-account.json",
+		// HCL / Terraform sources are config files by extension too, so a
+		// lane that knows only the path redacts them like a read does.
+		"infra/main.tf", "modules/db/variables.tf", "main.tofu", "deploy/Kustomization",
 	} {
 		if !IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = false, want true", p)
 		}
 	}
-	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go", "docs/guide.asc"} {
+	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go", "docs/guide.asc", "docs/tf.md"} {
 		if IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = true, want false", p)
 		}

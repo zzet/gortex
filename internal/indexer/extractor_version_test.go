@@ -83,6 +83,17 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("markdown_relative_link_upgrade", func(t *testing.T) {
+		for _, rel := range []string{"docs/a.md", "docs/b.mdx"} {
+			if got := ExtractorLangForFile(rel); got != "markdown" {
+				t.Fatalf("ExtractorLangForFile(%q) = %q, want markdown", rel, got)
+			}
+		}
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"markdown": 1})); !reflect.DeepEqual(got, []string{"markdown"}) {
+			t.Fatalf("Markdown extracted before path-link marking must restage only Markdown: %v", got)
+		}
+	})
+
 	t.Run("newly_tracked_language_is_stale", func(t *testing.T) {
 		// A language whose extension mapping ships in the SAME change that
 		// raises its version cannot appear in the previous release's
@@ -248,7 +259,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		policySalt := "_post_extraction_policy@2"
-		for _, path := range []string{"model.py", "Model.java", "model.rb", "schema.ex"} {
+		for _, path := range []string{"Model.java", "model.rb", "schema.ex"} {
 			if got := merkleSaltFor(path); got != policySalt {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
@@ -258,7 +269,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
-		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@7", "index.htm": policySalt + "|html@2"} {
+		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@8", "model.py": policySalt + "|python@3", "index.htm": policySalt + "|html@2"} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
@@ -276,17 +287,25 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@3"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@2"; got != want {
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@7"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@3"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@5"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.H"), merkleSaltFor("plain.c")+"|cpp@3"; got != want {
-			t.Errorf("C/C++ header extractor salt = %q, want %q", got, want)
+		for _, path := range []string{"include/widget.H", "src/widget.C"} {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@5"; got != want {
+				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
+			}
+		}
+		// A lowercase .h file's extractor is chosen from its content, so its
+		// salt carries every header language's bumped version: a C++ or
+		// Objective-C extractor bump must reach an unchanged header too.
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@5|objc@2"; got != want {
+			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
 			t.Errorf("unmapped extension salt = %q, want empty", got)
@@ -306,8 +325,25 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got := ExtractorLangForFile("include/widget.hxx"); got != "cpp" {
 			t.Errorf("ExtractorLangForFile(.hxx) = %q, want cpp", got)
 		}
+		for path, want := range map[string]string{"src/widget.C": "cpp", "include/widget.H": "cpp", "src/widget.c": "c", "include/widget.h": "c"} {
+			if got := ExtractorLangForFile(path); got != want {
+				t.Errorf("ExtractorLangForFile(%s) = %q, want %q", path, got, want)
+			}
+		}
 		if got := ExtractorLangForFile("README.zzz"); got != "" {
 			t.Errorf("ExtractorLangForFile(unknown) = %q, want \"\"", got)
 		}
 	})
+}
+
+func TestExtractorVersionStaleLangsWhenSwitchingFromNewerExtractor(t *testing.T) {
+	stored := extractorVersionsSnapshot()
+	stored["rust"] += 7 // e.g. switch from a fork to a lower upstream epoch
+	data, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ExtractorVersionStaleLangs(string(data)); !reflect.DeepEqual(got, []string{"rust"}) {
+		t.Fatalf("higher Rust epoch must invalidate Rust files only: got %v", got)
+	}
 }

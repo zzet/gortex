@@ -69,10 +69,22 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("api-route preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(route))
 	}
 
+	inf := Config{Provider: "infer"}
+	cp, ok = inf.ActiveCustom()
+	if !ok || cp.BaseURL != "https://infer.flow7.org/v1" || cp.Model != "infer/gpt-6.1-terra:low-cost" || cp.APIKeyEnv != "INFER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(inf) != ProfileFrontier {
+		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
+	}
+
 	buzz := Config{Provider: "llm-buzz"}
 	cp, ok = buzz.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.llm.buzz/api/v1" || cp.Model != "openai/gpt-5.4-mini" || cp.APIKeyEnv != "LLM_BUZZ_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(buzz) != ProfileFrontier {
 		t.Errorf("llm-buzz preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(buzz))
+	}
+
+	ir := Config{Provider: "impact-relay"}
+	cp, ok = ir.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.impact-relay.com/v1" || cp.Model != "deepseek-v4.1-flash-free" || cp.APIKeyEnv != "IMPACT_RELAY_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(ir) != ProfileFrontier {
+		t.Errorf("impact-relay preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ir))
 	}
 
 	lt := Config{Provider: "llmtr"}
@@ -127,6 +139,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = ul.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.uberllm.dev/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "UBERLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ul) != ProfileFrontier {
 		t.Errorf("uberllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ul))
+	}
+
+	wr := Config{Provider: "worldrouter"}
+	cp, ok = wr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://inference-api.worldrouter.ai/v1" || cp.Model != "claude-sonnet-4-6:value-lite" || cp.APIKeyEnv != "WORLDROUTER_API_KEY" || cp.SchemaMode != "json_object" || ProfileFor(wr) != ProfileFrontier {
+		t.Errorf("worldrouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(wr))
 	}
 
 	// A user custom provider of the same name always wins, wholesale —

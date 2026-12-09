@@ -17,17 +17,16 @@ import (
 // TestIndexKeepsDeclaredImplementationsInEveryLanguage indexes real source
 // with every extractor registered and pins where "implements" comes from.
 //
-// The method-set guess is off only for C#, PHP, Rust and VB.NET, whose
-// extractors emit the declared relationship themselves; a type there that
-// merely shares a method name implements nothing. Java and Swift record a
+// The method-set guess is off for C#, PHP, Rust, VB.NET, Kotlin, Dart and
+// Objective-C, whose extractors emit the declared relationship themselves; a
+// type there that merely shares a method name implements nothing. Java and Swift record a
 // declared conformance only as a reference, so for them the guess is still the
 // source of "implements" and must keep producing it: turning it off for every
 // language that implements by declaration left find_implementations empty for
 // Java and Swift interfaces. Go matches by shape and is the control.
 //
-// Kotlin is not listed: its extractor records neither the declared edge nor an
-// interface's method list, so the guess has nothing to match and Kotlin gets
-// no "implements" edge, with or without this gate.
+// Kotlin, Dart and Objective-C record no interface method list, so before they
+// emitted the declared edge they had no "implements" edge at all (#1760).
 func TestIndexKeepsDeclaredImplementationsInEveryLanguage(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
@@ -49,6 +48,17 @@ func TestIndexKeepsDeclaredImplementationsInEveryLanguage(t *testing.T) {
 			"pub struct LookalikeRs;\nimpl LookalikeRs { pub fn go(&self) {} }\n",
 		"golang/run.go": "package run\n\ntype Runner interface{ Run() }\n\n" +
 			"type Worker struct{}\n\nfunc (Worker) Run() {}\n",
+		"kotlin/Engine.kt": "interface Starter { fun start() }\n" +
+			"class Engine : Starter { override fun start() {} }\n" +
+			"class LookalikeKt { fun start() {} }\n" +
+			"class KtWorker : Runner { override fun run() {} }\n",
+		"dart/engine.dart": "abstract class StarterDart { void start(); }\n" +
+			"class EngineDart implements StarterDart { void start() {} }\n" +
+			"class LookalikeDart { void start() {} }\n",
+		"objc/Engine.m": "@protocol StarterObjC\n- (void)start;\n@end\n\n" +
+			"@interface EngineObjC : NSObject <StarterObjC>\n@end\n\n" +
+			"@interface LookalikeObjC : NSObject\n- (void)start;\n@end\n\n" +
+			"@interface ObjCPen : NSObject <Drawable>\n@end\n",
 	}
 	for rel, content := range files {
 		path := filepath.Join(dir, filepath.FromSlash(rel))
@@ -91,6 +101,13 @@ func TestIndexKeepsDeclaredImplementationsInEveryLanguage(t *testing.T) {
 		{"php:ImplPhp", "php:IRunPhp"},
 		{"rust:ImplRs", "rust:Runs"},
 		{"go:Worker", "go:Runner"},
+		{"kotlin:Engine", "kotlin:Starter"},
+		{"dart:EngineDart", "dart:StarterDart"},
+		{"objc:EngineObjC", "objc:StarterObjC"},
+		// The declared edge crosses languages of one runtime: the guess no
+		// longer runs for Kotlin or Objective-C types, so it must.
+		{"kotlin:KtWorker", "java:Runner"},
+		{"objc:ObjCPen", "swift:Drawable"},
 	} {
 		require.True(t, implements(t, c.typ, c.iface), "%s must implement %s", c.typ, c.iface)
 	}
@@ -99,6 +116,9 @@ func TestIndexKeepsDeclaredImplementationsInEveryLanguage(t *testing.T) {
 		{"vbnet:LookalikeVb", "vbnet:IRunVb"},
 		{"php:LookalikePhp", "php:IRunPhp"},
 		{"rust:LookalikeRs", "rust:Runs"},
+		{"kotlin:LookalikeKt", "kotlin:Starter"},
+		{"dart:LookalikeDart", "dart:StarterDart"},
+		{"objc:LookalikeObjC", "objc:StarterObjC"},
 	} {
 		require.False(t, implements(t, c.typ, c.iface), "%s declares nothing; sharing a method name is not implementing %s", c.typ, c.iface)
 	}

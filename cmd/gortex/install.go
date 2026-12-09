@@ -25,25 +25,26 @@ import (
 // kept separate to avoid cross-pollination when wiring from the
 // interactive wizard or the --json reporters.
 var (
-	installYes             bool
-	installInteractive     bool
-	installAgents          string
-	installPrintConfig     string
-	installAgentsSkip      string
-	installJSON            bool
-	installDryRun          bool
-	installForce           bool
-	installHooks           = true
-	installNoHooks         bool
-	installHookMode        string
-	installClaudeMd        = true
-	installNoClaudeMd      bool
-	installClaudeConfigDir string
-	installStartDaemon     bool
-	installTrackRepo       bool
-	installTrackPath       string
-	installTelemetry       bool
-	installNoTelemetry     bool
+	installYes              bool
+	installUpgradeMigration bool
+	installInteractive      bool
+	installAgents           string
+	installPrintConfig      string
+	installAgentsSkip       string
+	installJSON             bool
+	installDryRun           bool
+	installForce            bool
+	installHooks            = true
+	installNoHooks          bool
+	installHookMode         string
+	installClaudeMd         = true
+	installNoClaudeMd       bool
+	installClaudeConfigDir  string
+	installStartDaemon      bool
+	installTrackRepo        bool
+	installTrackPath        string
+	installTelemetry        bool
+	installNoTelemetry      bool
 )
 
 var installCmd = &cobra.Command{
@@ -59,6 +60,8 @@ each repository.`,
 }
 
 func init() {
+	installCmd.Flags().BoolVar(&installUpgradeMigration, "upgrade-migration", false, "preserve host hook settings while refreshing after upgrade")
+	_ = installCmd.Flags().MarkHidden("upgrade-migration")
 	installCmd.Flags().BoolVarP(&installYes, "yes", "y", false, "skip any interactive prompts (implied when stdin is not a TTY)")
 	installCmd.Flags().BoolVarP(&installInteractive, "interactive", "i", false, "force the full-screen install wizard (banner + agent checklist + options panel + live dashboard)")
 	installCmd.Flags().StringVar(&installAgents, "agents", "", "comma-separated list of agents to configure ('auto' means every registered adapter)")
@@ -238,6 +241,9 @@ func runInstall(cmd *cobra.Command, _ []string) (err error) {
 	for _, a := range selected {
 		prog.Sub(a.Name())
 		adapterEnv := env
+		if installUpgradeMigration {
+			adapterEnv = upgradeInstallEnv(a.Name(), adapterEnv)
+		}
 		if a.Name() == codex.Name && !installDryRun && !agentFilesLocked && env.InstallGlobalInstructions {
 			adapterEnv.InstallGlobalInstructions = false
 			fmt.Fprintln(cmd.ErrOrStderr(), "[gortex install] warning: could not lock agent files; retry to install Codex instructions")
