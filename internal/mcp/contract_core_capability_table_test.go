@@ -361,6 +361,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"MutationReceiptStore", capOf[graph.MutationReceiptStore]},
 		{"MutationScopedCrossRepoCandidates", capOf[graph.MutationScopedCrossRepoCandidates]},
 		{"NamedLanguageNodeSequencer", capOf[graph.NamedLanguageNodeSequencer]},
+		{"NamesExcludingKindsFinder", capOf[graph.NamesExcludingKindsFinder]},
 		{"NodeIDNamesByKindsSequencer", capOf[graph.NodeIDNamesByKindsSequencer]},
 		{"NodeKindMembershipReader", capOf[graph.NodeKindMembershipReader]},
 		{"NodeNameClassCounter", capOf[graph.NodeNameClassCounter]},
