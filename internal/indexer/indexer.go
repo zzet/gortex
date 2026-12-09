@@ -10740,6 +10740,13 @@ func (idx *Indexer) extractOneModuleManifestSource(
 			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
 		}
 	}
+	// The TOML extractor stamps the same name on its own node for this file.
+	// This node replaces it, so carry the name the Rust resolver reads.
+	if filepath.Base(relPath) == "Cargo.toml" {
+		if name := modules.CargoLibraryName(src); name != "" {
+			manifestNode.Meta = map[string]any{"cargo_library_name": name}
+		}
+	}
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)
 	idx.applyRepoPrefix(allNodes, edges)
 	idx.graph.AddBatch(allNodes, edges)
