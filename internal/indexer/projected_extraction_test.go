@@ -237,3 +237,31 @@ func TestTakenSilentZeroExtractionRequeuesItsNote(t *testing.T) {
 	idx.silentZeroMu.Unlock()
 	require.True(t, queued)
 }
+
+// The handoff set is shared by every Indexer in the process. An indexer
+// takes and releases only the handoffs it projected.
+func TestProjectedHandoffsBelongToTheirIndexer(t *testing.T) {
+	a, _, abs, _ := newHandoffFixture(t)
+	b, _, otherAbs, _ := newHandoffFixture(t)
+	// One registry for both, so only the owner check can tell them apart.
+	b.registry = a.registry
+	ext, _ := a.registry.GetByLanguage("go")
+	src := []byte(handoffAfter)
+
+	// Same path: B does not take A's handoff and leaves it in place.
+	_, err := a.ProjectWrite(t.Context(), abs, src)
+	require.NoError(t, err)
+	require.Nil(t, b.takeProjectedExtraction(abs, "handoff.go", "go", ext, b.crashIsolationEnabled(), src))
+	require.Equal(t, 1, handoffCount(a))
+
+	// Closing A frees only A's handoffs.
+	_, err = b.ProjectWrite(t.Context(), otherAbs, src)
+	require.NoError(t, err)
+	a.releaseProjectedExtractions()
+	require.Zero(t, handoffCount(a))
+	require.Equal(t, 1, handoffCount(b))
+	taken := b.takeProjectedExtraction(otherAbs, "handoff.go", "go", ext, b.crashIsolationEnabled(), src)
+	require.NotNil(t, taken)
+	require.NotNil(t, taken.Tree, "B's handoff must keep its tree when A closes")
+	taken.ReleaseTree()
+}
