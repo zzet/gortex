@@ -966,6 +966,56 @@ export class UsersController {
 	}
 }
 
+// TestTSExtractor_AnnotationEdgesSkipComments pins that a comment between a
+// decorator and its class member, or between two decorators, does not end the
+// walk over the member's decorators.
+func TestTSExtractor_AnnotationEdgesSkipComments(t *testing.T) {
+	src := []byte(`export class UsersController {
+  list() {}
+
+  @Get(':id')
+  // fetch one user
+  @UseGuards(AuthGuard)
+  /* cached */
+  findOne() {}
+
+  @Inject(USER_TOKEN)
+  // injected
+  private userService: UserService;
+}
+`)
+	result, err := NewTypeScriptExtractor().Extract("users.ts", src)
+	require.NoError(t, err)
+
+	edges := map[string][]string{}
+	for _, e := range result.Edges {
+		if e.Kind == graph.EdgeAnnotated {
+			edges[e.From] = append(edges[e.From], e.To)
+		}
+	}
+	methodID := "users.ts::UsersController.findOne"
+	for _, want := range []string{"Get", "UseGuards"} {
+		if !contains(edges[methodID], "annotation::typescript::"+want) {
+			t.Fatalf("missing @%s on findOne, got %v", want, edges[methodID])
+		}
+	}
+	if !contains(edges["users.ts::UsersController.userService"], "annotation::typescript::Inject") {
+		t.Fatalf("missing @Inject on field, got %v", edges["users.ts::UsersController.userService"])
+	}
+	if got := edges["users.ts::UsersController.list"]; len(got) != 0 {
+		t.Fatalf("list() has no decorators, got %v", got)
+	}
+	for _, n := range result.Nodes {
+		if n.ID == methodID {
+			if got := graph.DecoratedFromLine(n); got != 4 {
+				t.Fatalf("findOne decorated_from_line = %d, want 4", got)
+			}
+			return
+		}
+	}
+	t.Fatalf("no node %s", methodID)
+}
+
 func contains(haystack []string, needle string) bool {
 	for _, h := range haystack {
 		if h == needle {
