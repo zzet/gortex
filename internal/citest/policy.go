@@ -23,6 +23,21 @@ const (
 	benchPackagePrefix    = "/bench/"
 )
 
+// planJobPackages are tested by the plan job on Linux before any test job
+// starts, so the Linux rest job does not run them a second time.
+var planJobPackages = []string{"/internal/citest", "/scripts/ci-result"}
+
+// benchHarnessPackage reports whether pkg is a bench harness package. A plain
+// push to main leaves these to the deep runs (nightly, manual, ci:full).
+func benchHarnessPackage(module, pkg string) bool {
+	return strings.HasPrefix(pkg, module+benchPackagePrefix)
+}
+
+// planJobPackage reports whether pkg already ran in the plan job.
+func planJobPackage(module, pkg string) bool {
+	return slices.ContainsFunc(planJobPackages, func(suffix string) bool { return pkg == module+suffix })
+}
+
 // restCLIBenchOwns reports whether pkg belongs to the CLI and bench partition.
 func restCLIBenchOwns(module, pkg string) bool {
 	return pkg == module+cliPackageSuffix || strings.HasPrefix(pkg, module+benchPackagePrefix)
@@ -71,6 +86,14 @@ func LoadPolicy() (Policy, error) {
 	}
 	return p, nil
 }
+func (p Policy) targetGOOS(runner string) string {
+	for _, target := range p.Targets {
+		if target.Runner == runner {
+			return target.GOOS
+		}
+	}
+	return ""
+}
 func (p Policy) restCLIBenchGOOS(runner string) string {
 	for _, target := range p.Targets {
 		if target.Runner == runner && (target.GOOS == "linux" || target.GOOS == "darwin") {
@@ -93,6 +116,23 @@ func (p Policy) FullMatrix() Matrix {
 		}
 	}
 	return m
+}
+
+// fullMatrixFor is the full-suite layout. A deep plan runs every job. A plain
+// push to main leaves out the macOS watcher race job, whose tests already run
+// natively on macOS and under the race detector on Linux; deep runs keep it.
+func (p Policy) fullMatrixFor(deep bool) Matrix {
+	full := p.FullMatrix()
+	if deep {
+		return full
+	}
+	out := Matrix{Include: []MatrixRow{}}
+	for _, row := range full.Include {
+		if row.Partition != darwinRacePartition {
+			out.Include = append(out.Include, row)
+		}
+	}
+	return out
 }
 func (p Policy) SelectedMatrix(module string, byTarget map[string][]string) Matrix {
 	m := Matrix{Include: []MatrixRow{}}

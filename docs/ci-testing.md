@@ -4,10 +4,34 @@ Pull requests normally run every test in each affected Go package, including
 transitive reverse dependencies through ordinary imports, internal test imports,
 and external test imports. A test-only edit still selects its complete package
 and reverse dependents. This is a conservative package trial, not test-name
-selection. Pushes to `main` and manual `workflow_dispatch` runs use the full
-cross-platform suite. Manual runs also retain the extended parser stress gate.
+selection. Pushes to `main`, the nightly run and manual `workflow_dispatch`
+runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
+pieces a plain push leaves to the nightly run. Manual runs also retain the
+extended parser stress gate.
 Pull requests run the macOS test partitions only when they need them; see
 [macOS test partitions on pull requests](#macos-test-partitions-on-pull-requests).
+
+## Deep runs
+
+A full plan is either **deep** or not. Every full plan is deep except a plain
+push to `main`, which leaves out two pieces:
+
+- the macOS `indexer-race` job. Its watcher tests still run natively on macOS
+  in the indexer shards, and under the race detector on Linux;
+- the bench harness packages under `bench/`. `cmd/gortex` still runs in
+  `rest-cli-bench` (Ubuntu, macOS) or `rest` (Windows).
+
+These run in the **nightly** scheduled run (03:17 UTC on `main`), in manual
+`workflow_dispatch` runs, on PRs labelled **`ci:full`**, and whenever
+`CI_FULL_TESTS=true`. A pull request whose affected packages include `bench/`
+or the indexer still runs them as before. `test-selection.json` records the
+decision as `deep`, and the job summary says whether the deep-only work ran.
+
+On plain pushes and affected PRs, the Linux `rest` job also skips
+`internal/citest` and `scripts/ci-result`, because the plan job runs both before
+any test job starts. Deep runs keep them in Linux `rest`, so they still run with
+the race detector and count toward coverage. macOS and Windows always run them
+in `rest`.
 
 ## Force the full suite
 
@@ -61,8 +85,10 @@ test partitions out of its matrix unless one of these holds:
 - The PR asks for the full suite (`ci:full` or `CI_FULL_TESTS=true`), is a
   Dependabot PR, or its changed paths cannot be determined.
 
-Pushes to `main` and manual runs always run the full macOS matrix. The single
-macOS `build-native` compile job runs on every PR either way.
+Pushes to `main`, the nightly run and manual runs always run the macOS test
+partitions; a plain push leaves out only the deep-only `indexer-race` job (see
+[Deep runs](#deep-runs)). The single macOS `build-native` compile job runs on
+every PR either way.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
@@ -129,6 +155,15 @@ produces an explicit full plan; an unexpected planner failure blocks CI. A
 legitimate zero-package plan is explicit and still gets builds, lint and runtime
 smoke checks. It cannot substitute for a failed plan.
 
+## Test build cache
+
+Test jobs restore one Go build and module cache per OS. Only `main` saves it:
+the `mcp` job, which compiles the most test code on every OS, saves a new entry
+on the first push or nightly run of each day (key: OS, architecture, Go
+version, `go.sum` hash and UTC date). A run that was cancelled or never reached
+the test step does not save. Pull requests restore it and never save their own,
+so PR entries cannot evict `main`'s cache.
+
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
@@ -138,10 +173,66 @@ internally and 65 minutes overall. Cold compilation can exhaust the default
 budget before watcher test discovery or leave too little time for MCP retries.
 On Ubuntu and macOS, `rest-cli-bench` gives `cmd/gortex` and every package
 under `bench/` a budget separate from `rest`. Windows runs them in `rest`.
-macOS `indexer-race` has its own budget for watcher race tests. The full
-layout is 18 test jobs, or 11 on a pull request that leaves macOS out.
+macOS `indexer-race` has its own budget for watcher race tests. The deep
+layout is 18 test jobs; a plain push to `main` runs 17 (no `indexer-race`),
+and a pull request that leaves macOS out runs at most 11.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
+
+## Shard balance
+
+Both indexer shards plan the same split by measured time, not by test count.
+`internal/citest/durations.json` holds each indexer test's measured seconds
+(the median of the CI observations the table was made from). The runner deals
+the tests longest first, each to the shard with the least time so far, then
+splits each shard into batches the same way and hands the longest batch out
+first. The split uses whole milliseconds and the same checked-in table on
+every OS, so on each target the two shards run every compiled test exactly
+once. A test the table does not know, such as one added since the table was
+made, weighs the table's mean for its package. Packages the table does not
+cover (`mcp`, `store`) keep batches of equal test count. Each job log prints
+the shard's planned time: `runs N tests (Ss by the duration table)`.
+
+Regenerate the table when the two shards' `done in` times drift apart by more
+than a few minutes, or after large test changes. A failed or cancelled test job
+uploads its per-batch `-test.v` logs as the `test-logs-<os>-<n>` artifact,
+kept for 7 days:
+
+```bash
+mkdir -p /tmp/ci-logs
+gh run list --workflow ci.yml --status failure --limit 30 --json databaseId -q '.[].databaseId' |
+  while read -r id; do gh run download "$id" --pattern 'test-logs-*' --dir "/tmp/ci-logs/$id" || true; done
+go run ./scripts/ci-durations -o internal/citest/durations.json /tmp/ci-logs
+```
+
+The command reads every `<group>-<n>.log` batch log under the given paths. It
+skips reruns, the `indexer-race` job, and the runner's own small test fixtures
+that the artifacts also carry. Any other file is read as a job log
+(`gh run view <id> --log`), whose "Slowest tests" table adds each job's slowest
+tests. It writes each test's median and prints the planned two-shard split of
+the measured tests by count and by time. `-groups indexer,mcp,store` also
+measures the unsharded packages, which then get batches of equal time too.
+
+## Reruns
+
+A batch that fails without a race report, panic, crash or timeout gets one
+rerun after the worker pool drains. When every test in the batch reported a
+result and named tests failed, each failed test reruns alone. One that passes
+alone is reported as flaky with the first attempt's output; one that fails
+again is a failure. When no named test accounts for the failure (a test never
+reported a result, or the process exited nonzero with every test passing), the
+whole batch reruns alone, as it also does when more than five tests of one
+batch failed. A race report, panic, crash or timeout is never rerun. The `rest`
+partitions rerun a failed package alone.
+
+A test that fails only after another test in the same process ran (shared
+globals, environment or files) passes when it reruns alone, so it shows up as
+flaky rather than as a failure. Treat a recurring flaky title as a bug: its
+first-attempt output names the batch it failed in.
+
+The job log line `runs N tests (Xs by the duration table; M tests not in it)`
+says how many tests the table does not know yet; regenerate the table when M
+grows.
 
 ## What stays enabled
 
@@ -149,8 +240,8 @@ The dynamic matrix omits test partitions with no selected packages. Selected
 packages retain all their tests, examples and fuzz seeds, the existing census,
 batching, race/panic/crash handling, rerun rules and failure logs. Linux retains
 race detection and coverage. macOS/Windows retain native execution; whenever the
-indexer is selected, the independent macOS `indexer-race` job runs the
-watcher tests under race detection.
+indexer is selected on a pull request, or in any deep run, the independent macOS
+`indexer-race` job runs the watcher tests under race detection.
 
 A small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and
