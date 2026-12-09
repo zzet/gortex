@@ -160,6 +160,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"local:GetNodeContext", capOf[capNodeContext], capWrapper, "checked forwarder"},
 		{"local:GetNodesByIDsContext", capOf[capNodesByIDsContext], capWrapper, "checked forwarder"},
 		{"local:FindNodesByNameContext", capOf[capNameContext], capWrapper, "checked forwarder"},
+		{"BindingCappedNameReader", capOf[graph.BindingCappedNameReader], capWrapper, "node-only capped exact-name forwarder; the request's node filter runs before the cap"},
 		{"local:FindNodesByNameContainingContext", capOf[capNameContainingContext], capWrapper, "checked forwarder"},
 		{"local:AllNodesLight", capOf[capAllNodesLight], capWrapper, "forwarder"},
 		{"local:StatsContext", capOf[capStatsContext], capWrapper, "selected reader statistics"},
