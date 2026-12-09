@@ -95,50 +95,46 @@ func testEditAckLocalReturnsBeforeQueuedPublication(t *testing.T, mode string) {
 }
 
 func TestEditAckExplicitFullWaitsForActualPublication(t *testing.T) {
-	for _, mode := range []string{"full"} {
-		t.Run("mode="+mode, func(t *testing.T) {
-			s, root := ackModeServer(t, mode)
-			published := make(chan indexer.MutationResult, 1)
-			s.SetWatcher(mutationTestWatcher{done: published})
-			s.mutationReindexWait = time.Minute
-			waiting := make(chan struct{}, 1)
-			s.releaseDispatchSlot = func(context.Context, <-chan struct{}) bool { waiting <- struct{}{}; return true }
-			complete := sync.OnceFunc(func() { published <- indexer.MutationResult{Reindexed: true}; close(published) })
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			joined := make(chan struct{})
-			var result *mcplib.CallToolResult
-			var resultErr error
-			request := editFileRequest(map[string]any{"path": filepath.Join(root, "main.go"), "old_string": "func helper() {}", "new_string": "func helper() { println(1) }", "format": "json"})
-			go func() { defer close(joined); result, resultErr = s.runAcknowledgedEdit(ctx, request, s.handleEditFile) }()
-			defer func() {
-				cancel()
-				complete()
-				select {
-				case <-joined:
-				case <-time.After(3 * time.Second):
-					t.Error("owned full ACK did not join")
-				}
-			}()
-			select {
-			case <-waiting:
-			case <-time.After(3 * time.Second):
-				t.Fatal("full ACK did not enter publication wait")
-			}
-			select {
-			case <-joined:
-				t.Fatal("full ACK claimed completion before actual publication")
-			default:
-			}
-			complete()
-			select {
-			case <-joined:
-			case <-time.After(3 * time.Second):
-				t.Fatal("published full ACK did not return")
-			}
-			require.NoError(t, resultErr)
-			require.False(t, result.IsError, "%v", result.Content)
-			require.Contains(t, toolResultText(result), `"ack_mode":"full"`)
-		})
+	s, root := ackModeServer(t, "full")
+	published := make(chan indexer.MutationResult, 1)
+	s.SetWatcher(mutationTestWatcher{done: published})
+	s.mutationReindexWait = time.Minute
+	waiting := make(chan struct{}, 1)
+	s.releaseDispatchSlot = func(context.Context, <-chan struct{}) bool { waiting <- struct{}{}; return true }
+	complete := sync.OnceFunc(func() { published <- indexer.MutationResult{Reindexed: true}; close(published) })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	joined := make(chan struct{})
+	var result *mcplib.CallToolResult
+	var resultErr error
+	request := editFileRequest(map[string]any{"path": filepath.Join(root, "main.go"), "old_string": "func helper() {}", "new_string": "func helper() { println(1) }", "format": "json"})
+	go func() { defer close(joined); result, resultErr = s.runAcknowledgedEdit(ctx, request, s.handleEditFile) }()
+	defer func() {
+		cancel()
+		complete()
+		select {
+		case <-joined:
+		case <-time.After(3 * time.Second):
+			t.Error("owned full ACK did not join")
+		}
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("full ACK did not enter publication wait")
 	}
+	select {
+	case <-joined:
+		t.Fatal("full ACK claimed completion before actual publication")
+	default:
+	}
+	complete()
+	select {
+	case <-joined:
+	case <-time.After(3 * time.Second):
+		t.Fatal("published full ACK did not return")
+	}
+	require.NoError(t, resultErr)
+	require.False(t, result.IsError, "%v", result.Content)
+	require.Contains(t, toolResultText(result), `"ack_mode":"full"`)
 }
