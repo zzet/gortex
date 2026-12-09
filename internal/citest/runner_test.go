@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -101,6 +102,36 @@ func TestRunnerBatchRerunsOnlyTheFailedTestsEachAlone(t *testing.T) {
 			if !strings.HasPrefix(failed[i], prefix) {
 				t.Fatalf("failed %v, want %v", failed, tc.fail)
 			}
+		}
+	}
+}
+
+// More failed tests than maxSoloReruns in one batch point at a broken change:
+// the whole batch reruns once instead of one process per failed test.
+func TestRunnerManyFailuresRerunTheWholeBatchOnce(t *testing.T) {
+	names := []string{}
+	var first, rerun strings.Builder
+	for i := 0; i <= maxSoloReruns; i++ {
+		name := fmt.Sprintf("TestFail%d", i)
+		names = append(names, name)
+		fmt.Fprintf(&first, "--- FAIL: %s (0.10s)\n", name)
+		fmt.Fprintf(&rerun, "--- PASS: %s (0.10s)\n", name)
+	}
+	j, calls := fakeJob(t, []processResult{{1, first.String()}, {0, rerun.String()}})
+	retry, err := j.runBatch("indexer:1/1", "fixture.test", ".", names, 0, "b")
+	if err != nil || retry == nil {
+		t.Fatalf("missing retry: %v", err)
+	}
+	if err := j.rerunBatches("indexer:1/1", "fixture.test", ".", []*retryBatch{retry}); err != nil {
+		t.Fatal(err)
+	}
+	patterns := runPatterns(t, *calls)
+	if len(patterns) != 2 {
+		t.Fatalf("executions = %d, want the batch and one whole-batch rerun", len(patterns))
+	}
+	for _, name := range names {
+		if !patterns[1].MatchString(name) {
+			t.Fatalf("rerun pattern %s misses %s", patterns[1], name)
 		}
 	}
 }
@@ -516,6 +547,7 @@ func TestRunnerIndexerShardsRunEachCensusTestOnce(t *testing.T) {
 	}
 	census := slices.Sorted(maps.Keys(w.ms))
 	census = append(census[:min(len(census), 300)], "TestAddedSinceTheTableWasMade", "ExampleNotInTheTable")
+	var mu sync.Mutex // fakeJob runs two workers
 	seen := map[string]int{}
 	for shard := 0; shard < 2; shard++ {
 		j, _ := fakeJob(t, nil)
@@ -530,7 +562,9 @@ func TestRunnerIndexerShardsRunEachCensusTestOnce(t *testing.T) {
 			var out strings.Builder
 			for _, name := range census {
 				if re.MatchString(name) {
+					mu.Lock()
 					seen[name]++
+					mu.Unlock()
 					fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
 				}
 			}

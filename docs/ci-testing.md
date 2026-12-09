@@ -221,8 +221,18 @@ result and named tests failed, each failed test reruns alone. One that passes
 alone is reported as flaky with the first attempt's output; one that fails
 again is a failure. When no named test accounts for the failure (a test never
 reported a result, or the process exited nonzero with every test passing), the
-whole batch reruns alone. A race report, panic, crash or timeout is never
-rerun. The `rest` partitions rerun a failed package alone.
+whole batch reruns alone, as it also does when more than five tests of one
+batch failed. A race report, panic, crash or timeout is never rerun. The `rest`
+partitions rerun a failed package alone.
+
+A test that fails only after another test in the same process ran (shared
+globals, environment or files) passes when it reruns alone, so it shows up as
+flaky rather than as a failure. Treat a recurring flaky title as a bug: its
+first-attempt output names the batch it failed in.
+
+The job log line `runs N tests (Xs by the duration table; M tests not in it)`
+says how many tests the table does not know yet; regenerate the table when M
+grows.
 
 ## What stays enabled
 

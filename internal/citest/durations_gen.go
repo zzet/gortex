@@ -117,9 +117,11 @@ func buildDurationTable(samples durationSamples) durationTable {
 	table := durationTable{Comment: durationsComment, Groups: map[string]groupDurations{}}
 	for group, tests := range samples {
 		g := groupDurations{Tests: map[string]float64{}}
+		// Sum in name order: float addition is not associative, and map order
+		// would let the default differ between identical regenerations.
 		total := 0.0
-		for name, values := range tests {
-			seconds := roundSeconds(median(values))
+		for _, name := range slices.Sorted(maps.Keys(tests)) {
+			seconds := roundSeconds(median(tests[name]))
 			g.Tests[name] = seconds
 			total += seconds
 		}

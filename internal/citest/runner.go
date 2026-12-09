@@ -260,6 +260,9 @@ func (j *job) runBatch(label, binary, dir string, names []string, slot int, tag 
 	return &retryBatch{names, attributedFailures(names, results), tag, r.output}, nil
 }
 
+// maxSoloReruns caps how many failed tests of one batch rerun one by one.
+const maxSoloReruns = 5
+
 // rerunBatches retries each failed batch once, serially, after the worker
 // pool has drained. When named tests account for the failure, each of them
 // reruns alone; a test that passes alone is reported as flaky with the first
@@ -269,7 +272,10 @@ func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) err
 		if retry == nil {
 			continue
 		}
-		if len(retry.failed) > 0 {
+		// Many failures in one batch point at a broken change, not flakes:
+		// per-test reruns would only add process startups, so the whole
+		// batch reruns once instead.
+		if len(retry.failed) > 0 && len(retry.failed) <= maxSoloReruns {
 			passed := []string{}
 			for i, name := range retry.failed {
 				tag := fmt.Sprintf("%s-rerun-%d", retry.tag, i)
@@ -370,16 +376,24 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		return err
 	}
 	label := fmt.Sprintf("%s%s:%d/%d", group, suffix, part.Shard+1, part.Count)
-	total, measured := 0, int64(0)
+	total, measured, unknown := 0, int64(0), 0
 	for _, batch := range batches {
 		total += len(batch)
 		for _, name := range batch {
 			measured += weights.of(name)
+			if _, ok := weights.ms[name]; !ok {
+				unknown++
+			}
 		}
 	}
 	planned := ""
 	if weights.ms != nil {
-		planned = fmt.Sprintf(" (%.0fs by the duration table)", float64(measured)/1000)
+		planned = fmt.Sprintf(" (%.0fs by the duration table", float64(measured)/1000)
+		if unknown > 0 {
+			// A stale table weighs new tests at the default; say how many.
+			planned += fmt.Sprintf("; %d tests not in it", unknown)
+		}
+		planned += ")"
 	}
 	j.printf("%s: %s runs %d tests%s in %d batches on %d workers (built in %.0fs)\n", label, pkg, total, planned, len(batches), j.workers, time.Since(started).Seconds())
 	retries := make([]*retryBatch, len(batches))
