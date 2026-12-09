@@ -538,9 +538,11 @@ var Servers = []ServerSpec{
 	{
 		// ty is Astral's Rust-based Python type checker; `ty server`
 		// speaks LSP over stdio. It sits behind pyright and pyrefly so
-		// routing is unchanged for anyone who already has either one; it
-		// serves Python when neither is installed (a pyright alternate,
-		// jedi-language-server or pylsp, still wins). To prefer ty while
+		// routing is unchanged for anyone who already has pyright or a
+		// trusted pyrefly; it serves Python when neither is installed (a
+		// pyright alternate, jedi-language-server or pylsp, still wins),
+		// and in a repository where an installed pyrefly is off because
+		// its build is not trusted (PreferredSpec). To prefer ty while
 		// pyright is installed, disable pyright (GORTEX_LSP_DISABLE or
 		// `enabled: false`): a raised .gortex.yaml priority moves only
 		// the eager enrichment pass, and queries can still start
