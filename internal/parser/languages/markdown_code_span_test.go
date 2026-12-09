@@ -32,6 +32,21 @@ func TestMaskMarkdownCodeSpans(t *testing.T) {
 			want:  "`[a](x.md)",
 		},
 		{
+			name:  "escaped backticks open no span",
+			input: "\\`[a](x.md)\\`",
+			want:  "\\`[a](x.md)\\`",
+		},
+		{
+			name:  "escaped backtick before a real span",
+			input: "\\` `[a](x.md)`",
+			want:  "\\` " + strings.Repeat(" ", len("`[a](x.md)`")),
+		},
+		{
+			name:  "backslash inside a span is literal",
+			input: "`\\`[a](x.md)",
+			want:  "   [a](x.md)",
+		},
+		{
 			name:  "link next to code span",
 			input: "`x`[real](y.md)",
 			want:  "   [real](y.md)",
