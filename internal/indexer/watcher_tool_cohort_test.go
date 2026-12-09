@@ -177,6 +177,117 @@ func TestToolPublicationCohortKeepsReceiptsAndCallbacks(t *testing.T) {
 	}, "the batch must resolve a caller against the new sibling declaration")
 }
 
+func TestToolPublicationCohortPublishesInOrderWithoutWaitingForSiblingCallback(t *testing.T) {
+	root, idx, w, _ := toolCohortFixture(t, map[string]string{
+		"lead.go": "package pair\nfunc Lead() {}\n",
+		"a.go":    "package pair\nfunc A() {}\n",
+		"b.go":    "package pair\nfunc B() {}\n",
+	})
+	release := holdToolCohortLane(t, idx)
+	enteredA, unblockA := make(chan struct{}), make(chan struct{})
+	resumeA := sync.OnceFunc(func() { close(unblockA) })
+	t.Cleanup(resumeA)
+	w.OnSymbolChange(func(path string, _, _ []*graph.Node) {
+		if path == "a.go" {
+			close(enteredA)
+			<-unblockA
+		}
+	})
+	owner := NewPublicationPhaseRecorder(16, 2)
+	defer runtime.KeepAlive(owner)
+	lead := enqueueCohortEdit(t, w, owner, filepath.Join(root, "lead.go"), "lead", "package pair\nfunc First() {}\n")
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.toolPublications.running == 1
+	}, 5*time.Second, time.Millisecond)
+	a := enqueueCohortEdit(t, w, owner, filepath.Join(root, "a.go"), "a", "package pair\nfunc NextA() {}\n")
+	b := enqueueCohortEdit(t, w, owner, filepath.Join(root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
+	awaitCohortBacklog(t, w, 2)
+	release()
+
+	select {
+	case <-enteredA:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cohort did not enter a.go's callback")
+	}
+	bHistory := func() []GraphChangeEvent {
+		var events []GraphChangeEvent
+		for _, event := range w.History() {
+			if event.FilePath == b.Path {
+				events = append(events, event)
+			}
+		}
+		return events
+	}
+	published := bHistory()
+	require.Len(t, published, 1, "b.go's committed event must precede callback dispatch")
+	require.NoError(t, awaitMutationSetTicket(t, b).Err, "b.go's receipt must not wait for a.go's callback")
+	require.NotEmpty(t, idx.graph.FindNodesByName("NextB"))
+
+	newer := enqueueCohortEdit(t, w, owner, b.Path, "newer", "package pair\nfunc NewestB() {}\n")
+	require.NoError(t, awaitMutationSetTicket(t, newer).Err)
+	history := bHistory()
+	require.Len(t, history, 2)
+	require.Equal(t, published[0], history[0])
+	require.NotEmpty(t, idx.graph.FindNodesByName("NewestB"))
+	select {
+	case <-a.Done:
+		t.Fatal("a.go's receipt completed before its own callback returned")
+	default:
+	}
+	resumeA()
+	require.NoError(t, awaitMutationSetTicket(t, a).Err)
+	require.NoError(t, awaitMutationSetTicket(t, lead).Err)
+}
+
+func TestToolPublicationCohortRetriesCurrentEditsAfterLaneTimeout(t *testing.T) {
+	root, idx, w, _ := toolCohortFixture(t, map[string]string{
+		"lead.go": "package pair\nfunc Lead() {}\n",
+		"a.go":    "package pair\nfunc A() {}\n",
+		"b.go":    "package pair\nfunc B() {}\n",
+	})
+	release := holdToolCohortLane(t, idx)
+	// Let the real timers queue their edits, but supply the scheduled drain
+	// with a short deadline instead of the watcher's production budget.
+	w.mu.Lock()
+	w.toolPublications.scheduled = true
+	w.mu.Unlock()
+	owner := NewPublicationPhaseRecorder(16, 2)
+	defer runtime.KeepAlive(owner)
+	lead := enqueueCohortEdit(t, w, owner, filepath.Join(root, "lead.go"), "lead", "package pair\nfunc First() {}\n")
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.toolPublications.running == 1
+	}, 5*time.Second, time.Millisecond)
+	older := enqueueCohortEdit(t, w, owner, filepath.Join(root, "a.go"), "older", "package pair\nfunc OlderA() {}\n")
+	awaitCohortBacklog(t, w, 1)
+	a := enqueueCohortEdit(t, w, owner, older.Path, "newest", "package pair\nfunc NewestA() {}\n")
+	b := enqueueCohortEdit(t, w, owner, filepath.Join(root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
+	awaitCohortBacklog(t, w, 3)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	w.publishQueuedToolPublications(ctx)
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	release()
+
+	for _, ticket := range []*MutationTicket{lead, a, b} {
+		result := awaitMutationSetTicket(t, ticket)
+		require.NoError(t, result.Err)
+		require.True(t, result.Reindexed)
+		require.Equal(t, ticket.Generation, result.AppliedGeneration)
+	}
+	covered := awaitMutationSetTicket(t, older)
+	require.NoError(t, covered.Err)
+	require.Equal(t, older.Generation, covered.RequestedGeneration)
+	require.Equal(t, a.Generation, covered.AppliedGeneration)
+	require.Empty(t, idx.graph.FindNodesByName("OlderA"))
+	require.NotEmpty(t, idx.graph.FindNodesByName("NewestA"))
+	require.NotEmpty(t, idx.graph.FindNodesByName("NextB"))
+}
+
 func TestToolPublicationCohortSupersessionDoesNotDonateExecution(t *testing.T) {
 	root, _, w, _ := toolCohortFixture(t, map[string]string{
 		"lead.go": "package pair\nfunc Lead() {}\n",

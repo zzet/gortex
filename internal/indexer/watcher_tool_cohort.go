@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -100,6 +101,10 @@ func (w *Watcher) drainToolPublications() {
 	defer w.finishToolPublication()
 	ctx, cancel := w.mutationLaneContext()
 	defer cancel()
+	w.publishQueuedToolPublications(ctx)
+}
+
+func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 	attempt := newMutationSetPublicationAttempt(time.Now(), 0)
 	ctx = context.WithValue(ctx, publicationStampsKey{}, attempt.stamps)
 
@@ -118,12 +123,26 @@ func (w *Watcher) drainToolPublications() {
 		}
 		var err error
 		result, err = w.reindexToolPublicationCohort(ctx, idx, points, attempt)
+		if err == nil {
+			// The history and event channel follow graph commit order. Only
+			// the nonblocking announcement belongs under the repository lane.
+			for i := range result.members {
+				w.publishGraphChange(result.members[i].event)
+			}
+		}
 		return err
 	})
 	if !entered {
 		points = w.takeToolPublications()
+		retry := retryableMutationError(err)
 		for _, point := range points {
-			w.completeMutationWaitersIfCurrent(point.path, point.generation, err)
+			if retry {
+				// No executor ran. If the rearm loses ownership, the
+				// successor generation or Stop owns this receipt.
+				w.schedulePointMutationRetry(point.path, ChangeModified, point.generation, 1)
+			} else {
+				w.completeMutationWaitersIfCurrent(point.path, point.generation, err)
+			}
 		}
 		clear(points)
 		return
@@ -131,11 +150,11 @@ func (w *Watcher) drainToolPublications() {
 	defer clear(points)
 	if err == nil && len(result.completed) != 0 {
 		w.finishMutationSetPublication(attempt, result.result, nil, time.Now())
-		for _, member := range result.members {
-			w.publishGraphChange(member.event)
-			member.notification.dispatch()
+		if callbacks := w.completeToolPublicationReceipts(result); callbacks != nil {
+			// Keep the drain's asyncWork token until its callbacks return,
+			// without making any other member wait for them.
+			defer callbacks.Wait()
 		}
-		w.completeStormMutationWaiters(result.completed, result.result, nil, result.fanout)
 	}
 	for _, point := range points {
 		if (err == nil && result.completed[point.path] == point.generation) || !w.generationCurrent(point.path, point.generation) {
@@ -151,6 +170,50 @@ func (w *Watcher) drainToolPublications() {
 		// batch outcome keep the point executor's independent checks/errors.
 		w.runPointMutation(point.path, ChangeModified, point.generation, 0)
 	}
+}
+
+func (w *Watcher) completeToolPublicationReceipts(result toolPublicationResult) *sync.WaitGroup {
+	callbackCount := 0
+	for i := range result.members {
+		if result.members[i].notification.callback != nil {
+			callbackCount++
+		}
+	}
+	if callbackCount == 0 {
+		w.completeStormMutationWaiters(result.completed, result.result, nil, result.fanout)
+		return nil
+	}
+	if readyCount := len(result.members) - callbackCount; readyCount > 0 {
+		ready := make(map[string]uint64, readyCount)
+		for i := range result.members {
+			member := &result.members[i]
+			if member.notification.callback == nil {
+				ready[member.point.path] = member.point.generation
+			}
+		}
+		w.completeStormMutationWaiters(ready, result.result, nil, result.fanout)
+	}
+
+	var callbacks sync.WaitGroup
+	callbacks.Add(callbackCount)
+	fanout := result.fanout
+	for i := range result.members {
+		member := &result.members[i]
+		if member.notification.callback == nil {
+			continue
+		}
+		go func(point queuedToolPublication, notification symbolChangeNotification) {
+			defer callbacks.Done()
+			notification.dispatch()
+			if !w.completeMutationWaitersGuarded(point.path, point.generation, nil, fanout, true) {
+				// A successor can be admitted during the callback. Cover
+				// the landed generation without consuming its successor.
+				w.noteMutationSuperseded()
+				w.completeMutationWaitersGuarded(point.path, point.generation, nil, fanout, false)
+			}
+		}(member.point, member.notification)
+	}
+	return &callbacks
 }
 
 // Called under the repository lane. Snapshot real before-images, run one
