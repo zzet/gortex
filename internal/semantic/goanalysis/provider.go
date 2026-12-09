@@ -341,6 +341,9 @@ func (p *Provider) ReadsCommittedTree() bool { return true }
 // holding it before it waits. A committed pass that is preempted publishes its generation without
 // the type checker's facts and says so; an edit never waits minutes behind it.
 func (p *Provider) acquireHeavy(ctx context.Context, large bool) (func(), error) {
+	if heldStartupFileAdmission(ctx, p) {
+		return func() {}, nil
+	}
 	preempt := committedPreempt(ctx)
 	if preempt == nil {
 		p.committed.interactive.Add(1)
@@ -1637,43 +1640,13 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 	}
 	defer release()
 
-	absRoot, err := filepath.Abs(repoRoot)
+	absRoot, requestedFiles, absFiles, fileLoadDir, err := partialLoadFiles(repoPrefix, repoRoot, filePaths)
 	if err != nil {
-		return nil, fmt.Errorf("absolute path: %w", err)
+		return nil, err
 	}
-
-	prefix := normalizeRelPath(repoPrefix)
-	seen := make(map[string]struct{}, len(filePaths))
-	requestedFiles := make([]string, 0, len(filePaths))
-	for _, filePath := range filePaths {
-		graphPath := normalizeRelPath(filePath)
-		if graphPath == "" {
-			continue
-		}
-		if _, ok := seen[graphPath]; ok {
-			continue
-		}
-		seen[graphPath] = struct{}{}
-		requestedFiles = append(requestedFiles, graphPath)
-	}
-	sort.Strings(requestedFiles)
 	if len(requestedFiles) == 0 {
 		return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
 	}
-
-	absFiles := make([]string, 0, len(requestedFiles))
-	for _, graphPath := range requestedFiles {
-		relPath := graphPath
-		if prefix != "" {
-			relPath = strings.TrimPrefix(relPath, prefix+"/")
-		}
-		absFiles = append(absFiles, filepath.Join(absRoot, filepath.FromSlash(relPath)))
-	}
-	// The patterns are absolute, but Dir still selects the module whose
-	// build list resolves them: a repository whose module lives in a
-	// subdirectory resolves nothing from the root. absRoot remains the
-	// relativization base for graph paths.
-	fileLoadDir, _ := goLoadDir(absRoot)
 	var (
 		pkgs []*packages.Package
 		fset = token.NewFileSet()
@@ -1736,6 +1709,52 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		Language:   "go",
 		DurationMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// partialLoadFiles normalizes a partial load's graph paths: it returns the
+// repository's absolute root, the deduplicated sorted graph paths, their
+// absolute files, and the directory the load runs from. The partial binding
+// pass and its startup export preparation share it so both load the same
+// packages.
+func partialLoadFiles(repoPrefix, repoRoot string, filePaths []string) (absRoot string, requestedFiles, absFiles []string, loadDir string, err error) {
+	absRoot, err = filepath.Abs(repoRoot)
+	if err != nil {
+		return "", nil, nil, "", fmt.Errorf("absolute path: %w", err)
+	}
+
+	prefix := normalizeRelPath(repoPrefix)
+	seen := make(map[string]struct{}, len(filePaths))
+	requestedFiles = make([]string, 0, len(filePaths))
+	for _, filePath := range filePaths {
+		graphPath := normalizeRelPath(filePath)
+		if graphPath == "" {
+			continue
+		}
+		if _, ok := seen[graphPath]; ok {
+			continue
+		}
+		seen[graphPath] = struct{}{}
+		requestedFiles = append(requestedFiles, graphPath)
+	}
+	sort.Strings(requestedFiles)
+	if len(requestedFiles) == 0 {
+		return absRoot, requestedFiles, nil, "", nil
+	}
+
+	absFiles = make([]string, 0, len(requestedFiles))
+	for _, graphPath := range requestedFiles {
+		relPath := graphPath
+		if prefix != "" {
+			relPath = strings.TrimPrefix(relPath, prefix+"/")
+		}
+		absFiles = append(absFiles, filepath.Join(absRoot, filepath.FromSlash(relPath)))
+	}
+	// The patterns are absolute, but Dir still selects the module whose
+	// build list resolves them: a repository whose module lives in a
+	// subdirectory resolves nothing from the root. absRoot remains the
+	// relativization base for graph paths.
+	loadDir, _ = goLoadDir(absRoot)
+	return absRoot, requestedFiles, absFiles, loadDir, nil
 }
 
 // partialLoadPatterns returns the go/packages patterns of a partial load of

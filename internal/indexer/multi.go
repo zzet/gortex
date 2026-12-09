@@ -2587,7 +2587,9 @@ func (mi *MultiIndexer) runDeferredEnrichPoolErr(indexers []*Indexer) error {
 		laneMu.Lock()
 		lanes[lane] = laneWork{repo: idx.repoPrefix, since: time.Now()}
 		laneMu.Unlock()
-		err := idx.runDeferredEnrichErr()
+		// The pool runs only for the daemon warmup's deferred passes, so a
+		// file frontier takes the startup form (exports prepared first).
+		err := idx.runDeferredEnrichErr(true)
 		laneMu.Lock()
 		delete(lanes, lane)
 		if err != nil {

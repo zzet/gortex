@@ -1520,6 +1520,26 @@ func (m *Manager) EnrichFiles(g graph.Store, repoPrefix, repoRoot, language stri
 // callers that already own a tighter deadline can pass it here without it
 // being replaced by a Background root.
 func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
+	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, false)
+}
+
+// startupFileExportTimeout bounds the export-preparation stage of a startup
+// file pass. A cold build cache compiles the whole dependency closure of the
+// changed packages there, which can take minutes on a large repository.
+const startupFileExportTimeout = 480 * time.Second
+
+// EnrichStartupFilesContext is the daemon-startup form of EnrichFiles. When the
+// primary provider implements FileBatchExportPreparer it first prepares the
+// file batch's compiled exports under startupFileExportTimeout, and only then
+// starts the semantic.timeout_seconds deadline for the binding pass. Without
+// that split, the binding deadline also had to cover a cold `go list -export`
+// compile, and the startup pass stopped partial. ctx should carry no binding
+// deadline of its own: this method adds it.
+func (m *Manager) EnrichStartupFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
+	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, true)
+}
+
+func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string, startup bool) (*EnrichResult, error) {
 	if !m.config.Enabled || language == "" || len(filePaths) == 0 {
 		return nil, nil
 	}
@@ -1550,6 +1570,26 @@ func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	}
 	sort.Strings(files)
 
+	var primaryProvider Provider
+	if provider, ok := m.selectProviders()[language]; ok && provider.Available() {
+		primaryProvider = provider
+	}
+	releaseAdmission := func() {}
+	if startup {
+		bindCtx, release, err := m.prepareStartupFileExports(ctx, primaryProvider, repoPrefix, repoRoot, language, files)
+		if err != nil {
+			return nil, err
+		}
+		releaseAdmission = sync.OnceFunc(release)
+		defer releaseAdmission()
+		ctx = bindCtx
+		if m.config.TimeoutSeconds > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(m.config.TimeoutSeconds)*time.Second)
+			defer cancel()
+		}
+	}
+
 	run := func(provider Provider) (*EnrichResult, error) {
 		if batch, ok := provider.(ContextFileBatchEnricher); ok {
 			return batch.EnrichFilesContext(ctx, g, repoPrefix, repoRoot, files)
@@ -1569,12 +1609,13 @@ func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPre
 		return provider.Enrich(g, repoRoot)
 	}
 
-	langProviders := m.selectProviders()
 	var primary *EnrichResult
 	var primaryErr error
-	if provider, ok := langProviders[language]; ok && provider.Available() {
-		primary, primaryErr = run(provider)
+	if primaryProvider != nil {
+		primary, primaryErr = run(primaryProvider)
 	}
+	// The startup admission covers the primary provider's two stages only.
+	releaseAdmission()
 
 	// Supplemental providers preserve EnrichAll parity. Each receives one
 	// batched call when supported, otherwise one repo call for a multi-file
@@ -1608,6 +1649,53 @@ func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	}
 
 	return primary, primaryErr
+}
+
+// prepareStartupFileExports runs the export-preparation stage of a startup file
+// pass under its own deadline, derived from ctx. It returns the context the
+// binding stage must use (carrying a held admission when the provider offers
+// one, never the preparation deadline) and the release for that admission. A
+// provider without the capability is a no-op.
+func (m *Manager) prepareStartupFileExports(ctx context.Context, provider Provider, repoPrefix, repoRoot, language string, files []string) (context.Context, func(), error) {
+	noop := func() {}
+	preparer, ok := provider.(FileBatchExportPreparer)
+	if !ok {
+		return ctx, noop, nil
+	}
+	prepareCtx, cancel := context.WithTimeout(ctx, startupFileExportTimeout)
+	defer cancel()
+	started := time.Now()
+	release := noop
+	var err error
+	if admission, ok := provider.(FileBatchExportAdmission); ok {
+		var decorate func(context.Context) context.Context
+		decorate, release, err = admission.AcquireFileExportAdmission(prepareCtx)
+		if err == nil {
+			prepareCtx = decorate(prepareCtx)
+			ctx = decorate(ctx)
+		} else {
+			release = noop
+		}
+	}
+	if err == nil {
+		err = preparer.PrepareFileExportsContext(prepareCtx, repoPrefix, repoRoot, files)
+	}
+	if err == nil {
+		// A preparer that returns nil after its deadline did not finish.
+		err = prepareCtx.Err()
+	}
+	m.logger.Info("semantic startup export preparation",
+		zap.String("provider", provider.Name()),
+		zap.String("language", language),
+		zap.Int("files", len(files)),
+		zap.Duration("elapsed", time.Since(started)),
+		zap.Error(err),
+	)
+	if err != nil {
+		release()
+		return nil, nil, fmt.Errorf("prepare file exports: %w", err)
+	}
+	return ctx, release, nil
 }
 
 // selectProviders returns the highest-priority available provider per language.
