@@ -481,20 +481,6 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	return fn()
 }
 
-// admissionRefused reports why new work would be refused right now: a closed
-// lane or an untrack reservation.
-func (c *repositoryMutationCoordinator) admissionRefused() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return errRepositoryMutationCoordinatorClosed
-	}
-	if c.untrackAdmission != nil {
-		return errRepositoryUntrackInProgress
-	}
-	return nil
-}
-
 func (c *repositoryMutationCoordinator) closeAdmission() {
 	c.mu.Lock()
 	c.closed = true
