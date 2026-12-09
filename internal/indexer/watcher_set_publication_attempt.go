@@ -89,12 +89,17 @@ func (w *Watcher) beginMutationSetPublication(frontier map[string]uint64, entere
 	if len(members) == 0 {
 		return nil
 	}
+	a := newMutationSetPublicationAttempt(entered, retry)
+	a.members, a.executorFiles = members, len(frontier)
+	w.prepareSharedOwnerAttempt(a)
+	return a
+}
+
+func newMutationSetPublicationAttempt(entered time.Time, retry int) *mutationSetPublicationAttempt {
 	stamps := &PublicationStamps{patchLaps: &canonicalPatchLaps{origin: entered}}
 	stamps.markAt(PublicationCycleStarted, entered)
 	stamps.startAttemptControl(entered)
-	a := &mutationSetPublicationAttempt{members: members, stamps: stamps, entered: entered, retry: retry, executorFiles: len(frontier)}
-	w.prepareSharedOwnerAttempt(a)
-	return a
+	return &mutationSetPublicationAttempt{stamps: stamps, entered: entered, retry: retry}
 }
 
 // Reject failed, stale, stopped and evicted members without changing graph

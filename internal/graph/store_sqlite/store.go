@@ -606,6 +606,8 @@ type storeCore struct {
 	unresolvedInserts       atomic.Uint64
 	stmtOutEdges            *sql.Stmt
 	stmtInEdges             *sql.Stmt
+	stmtSmallOutEdges       *sql.Stmt
+	stmtSmallInEdges        *sql.Stmt
 	stmtRepoEdges           *sql.Stmt
 	stmtAllEdges            *sql.Stmt
 	stmtGenerationAllEdges  *sql.Stmt
@@ -2078,7 +2080,7 @@ func (s *Store) Close() (closeErr error) {
 		s.stmtAllRepoStateCounts, s.stmtIndexStateTotals,
 		s.stmtStatsByKind, s.stmtStatsByLanguage,
 		s.stmtInsertEdge, s.stmtOutEdges, s.stmtInEdges,
-		s.stmtRepoEdges,
+		s.stmtSmallOutEdges, s.stmtSmallInEdges, s.stmtRepoEdges,
 		s.stmtAllEdges, s.stmtGenerationAllEdges,
 		s.stmtEdgeCount, s.stmtGenerationEdgeCount, s.stmtRemoveEdge,
 		s.stmtUpdateEdgeOrigin, s.stmtUpdateEdgeAttrs, s.stmtSelectEdgeOrigin, s.stmtDeleteEdgeByKey,
@@ -2279,6 +2281,8 @@ func (s *Store) prepare() error {
 		`SELECT `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`)
 	prep(&s.stmtInEdges,
 		`SELECT `+edgeCols+` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`)
+	prep(&s.stmtSmallOutEdges, edgeLookupBatchSQL("from_id", smallEdgeLookupSize))
+	prep(&s.stmtSmallInEdges, edgeLookupBatchSQL("to_id", smallEdgeLookupSize))
 	prep(&s.stmtRepoEdges,
 		`SELECT `+lookupQualifiedEdgeCols+`
 		   FROM edges e

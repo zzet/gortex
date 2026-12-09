@@ -7623,7 +7623,8 @@ type incrementalPathMode struct {
 	// Existing batch/reconcile/direct callers leave it nil. No live receipt or
 	// mutable Indexer tracing state is installed by this per-call observation.
 	publication            *PublicationStamps
-	pointPublicationTarget string // optional exact graph path for observed ownership
+	pointPublicationTarget string                       // optional exact graph path for observed ownership
+	watcherFileChanges     map[string]watcherFileChange // optional cohort outcomes, keyed by graph path
 	readRepair             *ReadRepairObservation
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused

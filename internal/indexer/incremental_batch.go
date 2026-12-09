@@ -204,6 +204,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		return invalidation, nil, deletedFiles, nil
 	}
 	idx.rebindParkedCalls(parked, markerBatch)
+	if markerBatch != nil && markerBatch.watcherFileChanges != nil {
+		for _, path := range deletedFiles {
+			markerBatch.noteWatcherFileChange(idx.prefixPath(idx.relKey(path)), watcherFileReparsed)
+		}
+	}
 	deletion.end()
 	deleteTiming.complete(nil)
 	if (markerBatch == nil || !markerBatch.deferResolverCatchup) && len(deletedRenamedCallers) > 0 {
@@ -609,6 +614,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 	freshSet := make(map[string]struct{}, len(freshPaths))
 	for _, filePath := range freshPaths {
 		freshSet[filePath] = struct{}{}
+		if markerBatch != nil && markerBatch.watcherFileChanges != nil {
+			markerBatch.noteWatcherFileChange(idx.prefixPath(idx.relKey(filePath)), watcherFileInert)
+		}
 	}
 	if markerBatch != nil && markerBatch.readRepair != nil {
 		for _, receipt := range receipts {
@@ -657,6 +665,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 			continue
 		}
 		idx.noteFileIndexFailure(fallback.filePath, nil)
+		markerBatch.noteWatcherFileChange(fallback.graphPath, watcherFileReparsed)
 		reparsed = append(reparsed, fallback.filePath)
 	}
 	if fallbackTiming != nil {
@@ -664,7 +673,13 @@ func (idx *Indexer) reindexIncrementalChunk(
 		fallbackTiming.complete(nil, zap.Int("failed_files", len(failed)-failedBeforeFallback))
 	}
 	for _, stage := range stages {
-		if _, fresh := freshSet[stage.absPath]; fresh && !stage.metadataOnly {
+		if _, fresh := freshSet[stage.absPath]; !fresh {
+			continue
+		}
+		if stage.metadataOnly {
+			markerBatch.noteWatcherFileChange(stage.graphPath, watcherFileMetadata)
+		} else {
+			markerBatch.noteWatcherFileChange(stage.graphPath, watcherFileReparsed)
 			reparsed = append(reparsed, stage.absPath)
 		}
 	}
