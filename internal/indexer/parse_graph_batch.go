@@ -42,10 +42,12 @@ type stagedParseGraph struct {
 // durable. The original slice order and duplicates are retained so backend
 // upsert/dedup semantics are unchanged.
 type parseGraphBatch struct {
-	store  graph.Store
-	limits parseGraphBatchLimits
+	store             graph.Store
+	limits            parseGraphBatchLimits
+	beforeAcknowledge func() error
 
 	mu        sync.Mutex
+	failure   any // a failed batch must never be retried or acknowledge mtimes
 	pending   []stagedParseGraph
 	nodeCount int
 	edgeCount int
@@ -84,6 +86,9 @@ func (b *parseGraphBatch) addWithPriorAlias(nodes []*graph.Node, edges []*graph.
 	entryBytes := estimateParseGraphBytes(nodes, edges)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.failure != nil {
+		panic(b.failure)
+	}
 	if len(b.pending) > 0 && b.wouldExceed(len(nodes), len(edges), entryBytes) {
 		b.flushLocked()
 	}
@@ -105,6 +110,9 @@ func (b *parseGraphBatch) flush() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.failure != nil {
+		panic(b.failure)
+	}
 	b.flushLocked()
 }
 
@@ -123,6 +131,12 @@ func (b *parseGraphBatch) atLimit() bool {
 }
 
 func (b *parseGraphBatch) flushLocked() {
+	defer func() {
+		if failure := recover(); failure != nil {
+			b.failure = failure
+			panic(failure)
+		}
+	}()
 	if len(b.pending) == 0 {
 		return
 	}
@@ -140,6 +154,11 @@ func (b *parseGraphBatch) flushLocked() {
 		removePriorAliasEdgesBatch(b.store, priorFiles)
 	}
 	b.store.AddBatch(nodes, edges)
+	if b.beforeAcknowledge != nil {
+		if err := b.beforeAcknowledge(); err != nil {
+			panic(err)
+		}
+	}
 	for _, entry := range b.pending {
 		if entry.onDurable != nil {
 			entry.onDurable()

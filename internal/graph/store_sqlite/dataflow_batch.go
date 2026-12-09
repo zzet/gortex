@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -222,6 +223,10 @@ func (s *Store) queryDataflowLightActive(query string, args ...any) []*graph.Edg
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	rows, err := s.queryActiveWriteLocked(context.Background(), query, args...)
+	if isNoSuchIndexErr(err) {
+		unhinted := strings.NewReplacer(" INDEXED BY edges_by_from", "", " INDEXED BY edges_by_to", "").Replace(query)
+		rows, err = s.queryActiveWriteLocked(context.Background(), unhinted, args...)
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return nil

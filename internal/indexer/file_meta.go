@@ -181,9 +181,13 @@ func (idx *Indexer) prepareFileMeta(relPath string, src []byte, result *parser.E
 }
 
 func persistFileMetaRows(target graph.Store, repoPrefix string, rows []graph.FileMetaRow) {
+	_ = persistFileMetaRowsChecked(target, repoPrefix, rows)
+}
+
+func persistFileMetaRowsChecked(target graph.Store, repoPrefix string, rows []graph.FileMetaRow) error {
 	fw, ok := target.(graph.FileMetaWriter)
 	if !ok || len(rows) == 0 {
-		return
+		return nil
 	}
 	files := make([]string, 0, len(rows))
 	for _, row := range rows {
@@ -191,8 +195,10 @@ func persistFileMetaRows(target graph.Store, repoPrefix string, rows []graph.Fil
 			files = append(files, row.FilePath)
 		}
 	}
-	_ = fw.DeleteFileMetasByFiles(repoPrefix, files)
-	_ = fw.SetFileMetas(repoPrefix, rows)
+	if err := fw.DeleteFileMetasByFiles(repoPrefix, files); err != nil {
+		return err
+	}
+	return fw.SetFileMetas(repoPrefix, rows)
 }
 
 // setReparsePendingEnrichment sets or clears

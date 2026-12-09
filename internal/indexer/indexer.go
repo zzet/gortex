@@ -52,8 +52,9 @@ import (
 
 // IndexResult holds the outcome of an indexing operation.
 type IndexResult struct {
-	NodeCount int `json:"node_count"`
-	EdgeCount int `json:"edge_count"`
+	ColdCompletionPending bool `json:"cold_completion_pending,omitempty"`
+	NodeCount             int  `json:"node_count"`
+	EdgeCount             int  `json:"edge_count"`
 	// Exact observed point target only. The batch sets this at an owned write.
 	pointPublicationCommitted bool
 	// FileCount is the total number of language files the indexer
@@ -221,6 +222,11 @@ type deferredPassAttempt struct {
 
 // Indexer walks a repository and populates the graph.
 type Indexer struct {
+	coldCompletionPending     atomic.Bool
+	coldCompletionReady       atomic.Bool
+	coldCompletionDerived     atomic.Bool
+	coldCompletionWorkspaceFP string
+
 	pendingColdManifests *coldManifestCensus
 	deferredAttempt      *deferredPassAttempt
 
@@ -4007,7 +4013,22 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 	}
 
+	// Explicit completion prevents a programmer panic from publishing success.
+	var publishDirectBaseline func()
+	directBodyComplete, directSealComplete, directFTSComplete := false, true, false
 	if !shadowTaken {
+		defer func() {
+			if !directBodyComplete || !directSealComplete || !directFTSComplete || retErr != nil {
+				return
+			}
+			if retErr = ctx.Err(); retErr != nil {
+				return
+			}
+			if publishDirectBaseline != nil {
+				publishDirectBaseline()
+				graph.MaybeEnsurePlannerStatsFresh(ctx, idx.indexStateTarget(nil))
+			}
+		}()
 		// Without a shadow there is no drain, and the drain is the only place a
 		// full parse writes the backend's symbol FTS — graph mutations do not
 		// maintain it. Left alone, symbol search would be degraded on exactly
@@ -4016,7 +4037,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// resolution and enrichment keep adding nodes after the parse returns,
 		// so running here would index a corpus the shadow path never produces.
 		defer func() {
-			if retErr != nil {
+			if !directBodyComplete || !directSealComplete || retErr != nil {
+				return
+			}
+			if retErr = ctx.Err(); retErr != nil {
 				return
 			}
 			if err := idx.markSymbolFTSNormalizationPending(idx.graph); err != nil {
@@ -4030,6 +4054,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := idx.markSymbolFTSNormalization(idx.graph); err != nil {
 				retErr = err
 			}
+			directFTSComplete = retErr == nil
 		}()
 	}
 
@@ -4081,6 +4106,63 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			})
 		}
 		defer releaseLargeDirectAdmission()
+	}
+
+	// Register after FTS so sealing runs first. The store owns the cold proof
+	// and preserves coordinated/generation owners; streaming owns its chunks.
+	if !shadowTaken && firstIndex && !streamingParse {
+		if bl, ok := idx.graph.(graph.BulkLoader); ok {
+			bulkStart := time.Now()
+			writeStart := idx.writeCounterMark()
+			bl.BeginBulkLoad()
+			window := "unknown"
+			if status, ok := idx.graph.(interface{ BulkLoadWindow() string }); ok {
+				window = status.BulkLoadWindow()
+			}
+			idx.logger.Info("indexer: direct bulk window decision",
+				zap.String("repo", idx.RepoPrefix()), zap.String("window", window),
+				zap.Int("files", len(files)), zap.Bool("over_file_count", !belowShadowMax),
+				zap.Int64("input_bytes", totalFileBytes), zap.Bool("over_byte_budget", !belowShadowBytes),
+				zap.Int64("shadow_weight_bytes", shadowWeight), zap.Int64("shadow_process_budget_bytes", shadowStats.capacity))
+			directSealComplete = false
+			defer func() {
+				originalPanic := recover()
+				defer func() {
+					if originalPanic != nil {
+						panic(originalPanic)
+					}
+				}()
+				// #1027: a seal panic releases the gate. Retry once for cleanup,
+				// retaining the original panic on the owning goroutine.
+				flushReturned := false
+				defer func() {
+					outcome := "completed"
+					if originalPanic != nil || !flushReturned {
+						outcome = "panic"
+					} else if retErr != nil || !directBodyComplete {
+						outcome = "failed"
+					}
+					fields := []zap.Field{zap.String("repo", idx.RepoPrefix()), zap.String("window", window),
+						zap.Duration("elapsed", time.Since(bulkStart)), zap.String("outcome", outcome), zap.Error(retErr)}
+					fields = append(fields, writeCounterFields("interval_", idx.writeCounterMark().Since(writeStart))...)
+					idx.logger.Info("indexer: direct bulk finalization", fields...)
+				}()
+				defer func() {
+					if !flushReturned {
+						retryBulkFlushAfterPanic(bl, idx.logger, idx.RepoPrefix())
+					}
+				}()
+				err := bl.FlushBulk()
+				flushReturned = true
+				if err != nil && retErr == nil {
+					retErr = fmt.Errorf("indexer: close direct bulk window: %w", err)
+				}
+				if retErr == nil {
+					retErr = ctx.Err()
+				}
+				directSealComplete = err == nil && originalPanic == nil
+			}()
+		}
 	}
 
 	// Content-index rebuild strategy. The crash-safe path (on-disk store)
@@ -4295,6 +4377,21 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 	}
 
+	if diskTarget == nil && coldProgressStore(idx.graph) {
+		if reader, ok := idx.graph.(graph.RepoIndexStateReader); ok {
+			_, found, err := reader.GetRepoIndexState(idx.repoPrefix)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				idx.coldCompletionPending.Store(true)
+				idx.coldCompletionReady.Store(false)
+				idx.coldCompletionDerived.Store(false)
+				idx.coldCompletionWorkspaceFP = ""
+			}
+		}
+	}
+
 	// parseChunk runs the per-file worker pool over the supplied
 	// slice. Closure over outer state (errors, counters, contract
 	// registry, parsePool, quarantine) so it can be called multiple
@@ -4303,9 +4400,31 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// bounded slice into a per-chunk in-memory shadow.
 	dispatchCheck := rateLimitedDispatchCheck(idx.passCheckNeeded, time.Now)
 	parseChunk := func(chunkFiles []walkedFile) error {
+		ctx, cancelWorkers := context.WithCancel(ctx)
+		defer cancelWorkers()
+		var panicOnce sync.Once
+		var workerPanic any
+
 		sidecars := newParseSidecarBatch(idx)
 		contentBatch := newParseContentBatch(idx)
 		graphBatch := newParseGraphBatch(idx.graph)
+		flushProgressInputs := func() error {
+			if err := sidecars.flushChecked(); err != nil {
+				return err
+			}
+			if journal := idx.contractCoreInputs; journal != nil {
+				if backend, ok := journal.backend.(*contractCoreStorageBackend); ok {
+					return backend.flushProgressInputs(ctx)
+				}
+			}
+			return nil
+		}
+		if graphBatch != nil {
+			graphBatch.beforeAcknowledge = flushProgressInputs
+		}
+		if contentBatch != nil {
+			contentBatch.beforeAcknowledge = flushProgressInputs
+		}
 		nativePressure := newNativeParsePressureRelief()
 		fileCh := make(chan walkedFile, workers*4)
 		var wg sync.WaitGroup
@@ -4313,8 +4432,23 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if failure := recover(); failure != nil {
+						panicOnce.Do(func() { workerPanic = failure })
+						cancelWorkers()
+					}
+				}()
+				var activeLease *parseAdmissionLease
+				var activeResult *parser.ExtractionResult
+				defer func() {
+					activeResult.ReleaseTree()
+					activeLease.Release()
+				}()
 				var localContracts []contracts.Contract
 				for wf := range fileCh {
+					if ctx.Err() != nil {
+						return
+					}
 					path := wf.path
 					p := atomic.AddInt64(&processed, 1)
 					if p == 1 || p%parseReportEvery == 0 {
@@ -4333,6 +4467,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					if aerr != nil {
 						return
 					}
+					activeLease = parseLease
 					if parseLease != nil {
 						atomic.AddInt64(&parseSemWaitNS, int64(time.Since(semStart)))
 					}
@@ -4359,10 +4494,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					// The byte route also produces source-versioned metadata and contract
 					// receipts. A streaming handle has no such journal bracket: an
 					// installed producer must use the existing admitted byte route.
-					streamable := idx.contentSource() == nil && idx.contractCoreInputs == nil
+					// Cold completion also requires source-versioned metadata before mtime acknowledgement.
+					streamable := idx.contentSource() == nil && idx.contractCoreInputs == nil && !idx.coldCompletionPending.Load()
 					if walkExt, found := idx.registry.GetByLanguage(wf.lang); found && parsePool == nil && streamable {
 						if se, ok := walkExt.(parser.StreamingExtractor); ok {
 							result, serr := idx.extractStreaming(se, path, relPath)
+							activeResult = result
 							if serr != nil {
 								recordFileOutcome(path, serr)
 								errMu.Lock()
@@ -4377,6 +4514,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 								continue
 							}
 							idx.applyRepoPrefix(result.Nodes, result.Edges)
+							sidecars.addConstValues(result)
 							contentHandled := false
 							if contentBatch != nil {
 								durablePath, durableMtime := path, wf.mtimeNano
@@ -4400,7 +4538,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 									recordStreamedMtime(durablePath, durableMtime)
 								}
 							}
-							sidecars.addConstValues(result)
+							result.ReleaseTree()
 							if serr == nil {
 								recordFileOutcome(path, nil)
 							}
@@ -4459,6 +4597,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 						ctx, nativeParseAdmission, parseLease,
 						parsePool, quarantine, path, relPath, lang, ext, src,
 					)
+					activeResult = result
 					atomic.AddInt64(&parseExtractNS, int64(time.Since(extractStart)))
 					omitSecondarySourceScans := extractionDispositionFor(result).omitSecondarySourceScans()
 					recordNativePressure := parsePool == nil && shouldRecordNativeParsePressure(result)
@@ -4561,6 +4700,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					if diskTarget == nil && !skipped && err == nil && idx.inputsStaleForFile(relPath) {
 						priorAliasFile = idx.prefixPath(relPath)
 					}
+					// Queue compact inputs before a graph batch can acknowledge this file.
+					sidecars.add(relPath, src, result)
 
 					// Stream this file's content (data_class=content) section
 					// bodies into the dedicated content index and lean the
@@ -4606,7 +4747,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 						}
 						atomic.AddInt64(&parseBatchNS, int64(time.Since(batchStart)))
 					}
-					sidecars.add(relPath, src, result)
 
 					if idx.contractCoreInputs == nil && !skipped && !omitSecondarySourceScans && fileGraphPath != "" {
 						exts := contractExtractorsByLang[lang]
@@ -4677,6 +4817,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 		close(fileCh)
 		wg.Wait()
+		// No worker can write or retain parser resources past this boundary.
+		// The owner's existing recovery converts only typed storage failures.
+		if workerPanic != nil {
+			panic(workerPanic)
+		}
 		nativePressure.flush()
 		if nativeStats := nativePressure.stats(); nativeStats.calls > 0 {
 			idx.logger.Info("indexer: native parser pressure relief",
@@ -4737,6 +4882,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	if streamingParse {
 		bl, _ := idx.graph.(graph.BulkLoader)
 		streamingDisk := idx.graph
+		defer func() { idx.graph = streamingDisk }()
 		chunkSize := streamingChunkSize()
 		idx.logger.Info("indexer: streaming-flush parse",
 			zap.Int("files", len(files)),
@@ -5173,6 +5319,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 	}
 
+	if idx.coldCompletionPending.Load() && !idx.deferResolve.Load() && !idx.deferGlobalPasses.Load() {
+		idx.coldCompletionReady.Store(true)
+	}
 	reporter.Report("indexing complete", int(fileCount), len(files))
 
 	// Persist the Merkle baseline so the next incremental pass diffs
@@ -5192,7 +5341,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	if diskTarget != nil {
 		publishShadowBaseline = publishBaseline
 	} else {
-		publishBaseline()
+		publishDirectBaseline = publishBaseline
 	}
 	idx.indexGen.Add(1) // invalidate the trigram search cache
 	// The persisted counters are what the planner-statistics freshness check
@@ -5217,10 +5366,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// carried to the next boundary on the resume cursor. The two health
 	// probes, the present-index list and the stat-row set sit outside that
 	// bound — read-pool queries taking no store lock.
-	if diskTarget == nil {
-		graph.MaybeEnsurePlannerStatsFresh(ctx, idx.indexStateTarget(nil))
-	}
 	result = &IndexResult{
+		ColdCompletionPending:  idx.coldCompletionPending.Load() && !idx.coldCompletionReady.Load(),
 		NodeCount:              nodes,
 		EdgeCount:              edges,
 		FileCount:              int(fileCount),
@@ -5243,6 +5390,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		idx.fullReindexed.Store(true)
 		idx.resumeUntrusted.Store(true)
 	}
+	directBodyComplete = true
 	return result, nil
 }
 
@@ -8638,6 +8786,12 @@ func (idx *Indexer) commitContracts(reg *contracts.Registry) {
 	}
 	if idx.contractAnalysisOnly {
 		springScope.ReadSource = idx.readAcceptedContractSource
+	} else if idx.coldCompletionPending.Load() {
+		springScope.ReadSource = func(path string) ([]byte, error) {
+			data, err := idx.coldRecoverySource(path)
+			idx.rememberContractInputError(err)
+			return data, err
+		}
 	}
 	contracts.BindSpringConfig(idx.graph, springScope)
 
@@ -8799,6 +8953,11 @@ func (idx *Indexer) contractFileSrc(filePath string) []byte {
 	// an analysis-only read never asks the census about an empty path.
 	if filePath == "" {
 		return nil
+	}
+	if idx.coldCompletionPending.Load() {
+		data, err := idx.coldRecoverySource(filePath)
+		idx.rememberContractInputError(err)
+		return data
 	}
 	if idx.contractAnalysisOnly {
 		data, _ := idx.readAcceptedContractSource(filePath)
@@ -10892,10 +11051,24 @@ func (idx *Indexer) extractGoModContracts(reg *contracts.Registry) {
 // are already cached). IndexCtx instead runs the per-file work inline
 // with parsing — see the worker loop — and skips this function.
 func (idx *Indexer) extractContracts() {
-	if idx.contractCoreInputs != nil {
-		return
+	reg, err := idx.collectRepoContracts(context.Background(), false)
+	if err == nil && reg != nil {
+		idx.commitContracts(reg)
+	}
+}
+
+func (idx *Indexer) collectRepoContracts(ctx context.Context, strict bool) (*contracts.Registry, error) {
+	if idx.contractCoreInputs != nil && !strict {
+		return nil, nil
 	}
 	reg := contracts.NewRegistry()
+	if strict && idx.pendingColdManifests != nil {
+		idx.pendingColdManifests.registry = reg
+	}
+	if idx.contractCoreInputs != nil {
+		idx.extractGoModContracts(reg)
+		return reg, idx.contractInputError()
+	}
 	_, byLang := idx.buildPerFileContractExtractors()
 
 	// Track which file nodes we saw this pass so we can prune stale
@@ -10943,6 +11116,9 @@ func (idx *Indexer) extractContracts() {
 	}
 
 	for _, fileNode := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if fileNode.Kind != graph.KindFile {
 			continue
 		}
@@ -10960,6 +11136,9 @@ func (idx *Indexer) extractContracts() {
 		absPath := filepath.Join(idx.rootPath, relPath)
 		currentMtime, _, readable := idx.contentFileVersion(absPath)
 		if !readable {
+			if strict {
+				return nil, &ColdRecoveryInputError{fileNode.FilePath, "contract source unreadable"}
+			}
 			continue
 		}
 		seenFiles[fileNode.FilePath] = struct{}{}
@@ -10972,7 +11151,7 @@ func (idx *Indexer) extractContracts() {
 		idx.contractCacheMu.RLock()
 		cached, ok := idx.contractCache[fileNode.FilePath]
 		idx.contractCacheMu.RUnlock()
-		if ok && cached.mtimeNano == currentMtime {
+		if !strict && ok && cached.mtimeNano == currentMtime {
 			for _, c := range cached.contracts {
 				reg.Add(c)
 			}
@@ -10980,7 +11159,13 @@ func (idx *Indexer) extractContracts() {
 		}
 
 		src, err := idx.readFileContent(absPath)
+		if strict {
+			src, err = idx.coldRecoverySource(fileNode.FilePath)
+		}
 		if err != nil {
+			if strict {
+				return nil, err
+			}
 			continue
 		}
 
@@ -11025,7 +11210,10 @@ func (idx *Indexer) extractContracts() {
 
 	idx.extractGoModContracts(reg)
 	idx.extractDIContracts(reg)
-	idx.commitContracts(reg)
+	if err := idx.contractInputError(); err != nil && strict {
+		return nil, err
+	}
+	return reg, ctx.Err()
 }
 
 // IsStale returns true if the file at relPath has been modified on disk since

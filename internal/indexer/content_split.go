@@ -205,10 +205,12 @@ type stagedContentFile struct {
 // preserving the search fallback. Workers may keep inspecting their extractor
 // results because only copies are leaned.
 type parseContentBatch struct {
-	idx      *Indexer
-	replacer graph.ContentFTSBatchReplacer
+	idx               *Indexer
+	replacer          graph.ContentFTSBatchReplacer
+	beforeAcknowledge func() error
 
 	mu        sync.Mutex
+	failure   any // a failed batch must never be retried or acknowledge mtimes
 	pending   []stagedContentFile
 	itemCount int
 	bodyBytes int
@@ -242,6 +244,9 @@ func (b *parseContentBatch) add(nodes []*graph.Node, edges []*graph.Edge, onDura
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.failure != nil {
+		panic(b.failure)
+	}
 	if len(b.pending) > 0 && (len(b.pending) >= parseContentBatchFiles ||
 		b.itemCount+len(items) > parseContentBatchItems ||
 		b.bodyBytes+bytes > parseContentBatchBytes) {
@@ -268,10 +273,19 @@ func (b *parseContentBatch) flush() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.failure != nil {
+		panic(b.failure)
+	}
 	b.flushLocked()
 }
 
 func (b *parseContentBatch) flushLocked() {
+	defer func() {
+		if failure := recover(); failure != nil {
+			b.failure = failure
+			panic(failure)
+		}
+	}()
 	if len(b.pending) == 0 {
 		return
 	}
@@ -311,6 +325,11 @@ func (b *parseContentBatch) flushLocked() {
 			zap.Int("files", len(b.pending)), zap.Error(err))
 	}
 	b.idx.graph.AddBatch(nodes, edges)
+	if b.beforeAcknowledge != nil {
+		if err := b.beforeAcknowledge(); err != nil {
+			panic(err)
+		}
+	}
 	for _, file := range b.pending {
 		if file.onDurable != nil {
 			file.onDurable()

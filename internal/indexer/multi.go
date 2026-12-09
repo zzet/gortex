@@ -3106,6 +3106,16 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	mi.logger.Info("global pass: cross-repo edges", fields...)
 	mi.logger.Info("global passes complete",
 		zap.Duration("total", time.Since(globalStart)))
+	if ctx.Err() == nil {
+		mi.mu.RLock()
+		for prefix, idx := range mi.indexers {
+			_, selected := scope[prefix]
+			if scope == nil || selected {
+				idx.coldCompletionDerived.Store(true)
+			}
+		}
+		mi.mu.RUnlock()
+	}
 }
 
 // externalCallSynthesisEnabled resolves whether external-call placeholder
@@ -3320,7 +3330,7 @@ func (mi *MultiIndexer) IndexRepo(repoPrefix string) (*IndexResult, error) {
 		}
 		// The outer receipt has settled: accept the cold namespace's journal
 		// inside the lane, as every other cold door does, and announce it.
-		return mi.acceptInstalledContractCoreInputs(context.Background(), repoPrefix)
+		return mi.acceptInstalledContractCoreInputs(context.Background(), repoPrefix, true)
 	})
 	if err != nil {
 		return result, err
@@ -4408,6 +4418,17 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		churn := len(changed) + len(deleted)
 		priorCount := len(priorMtimes)
 		forceFull := os.Getenv("GORTEX_WARMUP_FULL_RETRACK") == "1"
+		// Durable mtimes without successful provenance are interrupted progress,
+		// not a completed repository with high churn. Only proven absence opts
+		// into this route; a failed ledger read must not masquerade as absence.
+		interrupted := false
+		if reader, ok := idx.graph.(graph.RepoIndexStateReader); ok && priorCount > 0 && coldProgressStore(idx.graph) {
+			_, found, stateErr := reader.GetRepoIndexState(prefix)
+			if stateErr != nil && !forceFull {
+				return stateErr
+			}
+			interrupted = stateErr == nil && !found
+		}
 		manifestOnly := churn > 0
 		for _, relPath := range append(append([]string(nil), changed...), deleted...) {
 			absChangedPath := filepath.Join(absPath, filepath.FromSlash(relPath))
@@ -4420,6 +4441,45 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			zap.Int("changed_files", len(changed)), zap.Int("deleted_files", len(deleted)),
 			zap.Bool("force_full", forceFull), zap.Bool("census_failed", censusErr != nil))
 		defer applyTiming.abort()
+
+		if interrupted && !forceFull {
+			if censusErr != nil {
+				return censusErr
+			}
+			idx.coldCompletionPending.Store(true)
+			idx.coldCompletionReady.Store(false)
+			idx.coldCompletionDerived.Store(false)
+			if err := idx.validateColdProgress(ctx, priorMtimes, append(append([]string(nil), changed...), deleted...)); err != nil {
+				return err
+			}
+			if journal := idx.contractCoreInputs; journal != nil {
+				if backend, ok := journal.backend.(*contractCoreStorageBackend); ok {
+					if err := backend.beginFullCoreNamespace(ctx); err != nil {
+						return err
+					}
+				}
+			}
+			// A killed direct parse can have durable graph/mtime batches but
+			// no FTS: its deferred full publication never ran. Seed retained
+			// rows before incremental reconciliation can certify success. That
+			// reconciliation then replaces changed/new rows and removes deletions.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := idx.markSymbolFTSNormalizationPending(idx.graph); err != nil {
+				return err
+			}
+			if err := idx.populateSymbolFTS(progress.FromContext(ctx)); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := idx.markSymbolFTSNormalization(idx.graph); err != nil {
+				return err
+			}
+		}
+
 		switch {
 		case censusErr != nil:
 			// A partial filesystem census cannot safely authorize replacement:
@@ -4430,6 +4490,15 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		case forceFull:
 			route = "full_retrack"
 			result, err = fullRetrack()
+
+		case interrupted:
+			route = "interrupted_scoped"
+			if churn == 0 {
+				nodes, edges := idx.repoNodeEdgeCount()
+				result = &IndexResult{FileCount: detected, NodeCount: nodes, EdgeCount: edges}
+			} else {
+				result, receipt, batch, err = idx.incrementalReindexPathsWithReceiptMode(absPath, append(changed, deleted...), incrementalPathMode{detectDeletions: true, forceExplicitFiles: true})
+			}
 		case churn == 0 && !idx.merkleEnabled() && len(idx.extractorVersionStaleLangSet()) == 0 && idx.censusResolutionCurrent(absPath):
 			route = "census_noop"
 			result, err = idx.cleanCensusResult(ctx, detected, start)
@@ -4527,7 +4596,20 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		// Parallel warmup deliberately defers both tails to its later workspace
 		// resolve/global phases. A full retrack already ran its own resolve/derived
 		// pipeline and only needs the existing cross-repository contract reconcile.
-		if !result.FullRetrack && !batchMode.deferResolve {
+		if idx.coldCompletionPending.Load() && !result.FullRetrack {
+			if len(result.FailedFiles) > 0 {
+				return fmt.Errorf("cold recovery: file reconciliation incomplete")
+			}
+			if err := idx.prepareRecoveredDeferredInputs(ctx); err != nil {
+				return err
+			}
+			result.ColdCompletionPending = true
+			if !batchMode.deferResolve && !batchMode.deferGlobalPasses {
+				if err := mi.finishRecoveredGraphTopologyHeld(ctx, idx); err != nil {
+					return err
+				}
+			}
+		} else if !result.FullRetrack && !batchMode.deferResolve {
 			mi.resolveIncrementalRepoMutation(prefix, result, receipt, batch)
 			if !batchMode.deferGlobalPasses {
 				idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
@@ -4577,6 +4659,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	}
 	if err != nil {
 		return nil, err
+	}
+	if result != nil {
+		result.ColdCompletionPending = idx.coldCompletionPending.Load()
 	}
 	return result, nil
 }

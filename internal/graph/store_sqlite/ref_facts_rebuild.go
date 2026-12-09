@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -105,7 +106,11 @@ func (s *Store) rebuildRefFactsForRepos(repoPrefixes []string) (statements int, 
 		statements++
 		insert = refFactInsertPrefix + `    FROM nodes AS n
     JOIN edges AS e INDEXED BY edges_by_from ON e.from_id = n.id AND e.view_gen = n.view_gen` + refFactInsertSuffix
-		if _, err := tx.Exec(insert, s.viewGen, s.viewGen); err != nil {
+		_, err = tx.Exec(insert, s.viewGen, s.viewGen)
+		if isNoSuchIndexErr(err) {
+			_, err = tx.Exec(strings.ReplaceAll(insert, " INDEXED BY edges_by_from", ""), s.viewGen, s.viewGen)
+		}
+		if err != nil {
 			return statements, err
 		}
 		statements++
@@ -126,7 +131,11 @@ WHERE view_gen = ?
 		insert = refFactInsertPrefix + `    FROM json_each(?) AS requested
     JOIN nodes AS n ON n.repo_prefix = CAST(requested.value AS TEXT)
     JOIN edges AS e INDEXED BY edges_by_from ON e.from_id = n.id AND e.view_gen = n.view_gen` + refFactInsertSuffix
-		if _, err := tx.Exec(insert, string(reposJSON), s.viewGen, s.viewGen); err != nil {
+		_, err = tx.Exec(insert, string(reposJSON), s.viewGen, s.viewGen)
+		if isNoSuchIndexErr(err) {
+			_, err = tx.Exec(strings.ReplaceAll(insert, " INDEXED BY edges_by_from", ""), string(reposJSON), s.viewGen, s.viewGen)
+		}
+		if err != nil {
 			return statements, err
 		}
 		statements++

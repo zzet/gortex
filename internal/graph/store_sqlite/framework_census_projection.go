@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"iter"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -76,6 +77,9 @@ FROM edges INDEXED BY edges_by_kind
 WHERE kind = ? AND view_gen = ?
 ORDER BY id`
 	rows, err := s.db.Query(query, string(kind), s.viewGen)
+	if isNoSuchIndexErr(err) {
+		rows, err = s.db.Query(strings.Replace(query, " INDEXED BY edges_by_kind", "", 1), string(kind), s.viewGen)
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return false

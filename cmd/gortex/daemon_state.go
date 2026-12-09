@@ -26,9 +26,30 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/progress"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/serverstack"
 )
+
+// Retry only a refused binding write: resolver replay retains the unfinished
+// bindings. A permanent failure, cancellation, or mixed joined error is not
+// evidence that replay can repair the graph. The caller logs the first error.
+func retryWarmupBindingWrite(ctx context.Context, err error, retry func() error) error {
+	if ctx.Err() != nil {
+		return errors.Join(err, ctx.Err())
+	}
+	cause := err
+	for cause != nil && cause != resolver.ErrReindexWriteRefused {
+		cause = errors.Unwrap(cause)
+	}
+	if cause != resolver.ErrReindexWriteRefused {
+		return err
+	}
+	if retryErr := retry(); retryErr != nil {
+		return errors.Join(err, retryErr)
+	}
+	return ctx.Err()
+}
 
 // daemonState is the bundle of long-lived objects the daemon owns. One
 // instance per running daemon; every session the daemon accepts shares
@@ -429,7 +450,7 @@ func (frontier *warmupDeltaFrontier) invalidate() {
 func (frontier *warmupDeltaFrontier) record(result *indexer.IndexResult) {
 	frontier.mu.Lock()
 	defer frontier.mu.Unlock()
-	if result == nil || result.RepoPrefix == "" || result.FullRetrack || len(result.FailedFiles) > 0 {
+	if result == nil || result.RepoPrefix == "" || result.FullRetrack || result.ColdCompletionPending || len(result.FailedFiles) > 0 {
 		frontier.exact = false
 		return
 	}
@@ -852,6 +873,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Duration("elapsed", elapsed))
 		}
 	}
+	coldCompletionOK := true
 	if err := state.multiIndexer.RunRepositoryTopologyBatch(ctx, func(batchCtx context.Context) error {
 		coordinatedBulk, _ := state.graph.(graph.CoordinatedBulkLoader)
 		coordinatedBulkActive := coordinatedBulk != nil && coordinatedBulk.BeginCoordinatedBulkLoad()
@@ -925,6 +947,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 
 		if coordinatedBulkActive {
 			if finalizeErr != nil {
+				coldCompletionOK = false
 				logger.Error("daemon: coordinated cold bulk-load finalize failed", zap.Error(finalizeErr))
 			} else {
 				logger.Info("daemon: coordinated cold bulk-load complete",
@@ -937,6 +960,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		if ctx.Err() != nil {
 			logger.Info("daemon: warmup canceled", zap.String("phase", "parallel_parse"), zap.Error(ctx.Err()))
 		} else {
+			coldCompletionOK = false
 			logger.Error("daemon: repository topology batch failed", zap.Error(err))
 		}
 	}
@@ -1135,10 +1159,16 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Any("timing", state.lspRouter.TimingStats().Sub(lspBefore)))
 		}
 		if resolveErr != nil {
-			resolveOK = false
 			exactWarmDelta = false
 			scopeUnknown.Store(true)
 			logger.Error("daemon: warmup resolve failed", zap.Error(resolveErr))
+			resolveErr = retryWarmupBindingWrite(ctx, resolveErr, func() error {
+				return state.multiIndexer.RunPreEnrichResolve(ctx, resolveScope, nil)
+			})
+			resolveOK = resolveErr == nil
+			if resolveErr != nil {
+				logger.Error("daemon: warmup resolve remains incomplete", zap.Error(resolveErr))
+			}
 		}
 		timings.resolve = time.Since(phaseStart)
 		logger.Info("daemon: warmup phase done",
@@ -1295,8 +1325,14 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			logger.Info("daemon: contract-edge catch-up complete; skipped full cross-repo sweep",
 				zap.Int("contract_edges", reconciled))
 		case warmGlobalResolveFull:
-			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil && ctx.Err() == nil {
-				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
+			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
+				if ctx.Err() == nil {
+					logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
+				}
+				if retryErr := retryWarmupBindingWrite(ctx, err, func() error { return state.multiIndexer.RunGlobalResolveContext(ctx) }); retryErr != nil {
+					resolveOK = false
+					logger.Warn("daemon: warmup global resolve remains incomplete", zap.Error(retryErr))
+				}
 			}
 		}
 		fullCrossRepo := globalResolveAction == warmGlobalResolveFull
@@ -1378,9 +1414,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			zap.Int("contract_edges", reconciled))
 	case warmGlobalResolveFull:
 		if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
-			resolveOK = false
 			if ctx.Err() == nil {
 				logger.Warn("daemon: warmup post-batch resolve incomplete", zap.Error(err))
+			}
+			if retryErr := retryWarmupBindingWrite(ctx, err, func() error { return state.multiIndexer.RunGlobalResolveContext(ctx) }); retryErr != nil {
+				resolveOK = false
+				logger.Warn("daemon: warmup post-batch resolve remains incomplete", zap.Error(retryErr))
 			}
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
@@ -1398,8 +1437,23 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	finishModuleSeed := startWarmupStep(logger, "go_module_seed")
 	if err := state.multiIndexer.SeedGoModuleDeps(ctx); err != nil {
 		logger.Warn("daemon: seed Go module retries", zap.Error(err))
+		if retryErr := retryWarmupBindingWrite(ctx, err, func() error { return state.multiIndexer.SeedGoModuleDeps(ctx) }); retryErr != nil {
+			coldCompletionOK = false
+			logger.Warn("daemon: seed Go module retries remain incomplete", zap.Error(retryErr))
+		}
 	}
 	finishModuleSeed()
+	if coldCompletionOK && resolveOK && ctx.Err() == nil {
+		outcomes, err := state.multiIndexer.CompleteColdIndexesWithResults(ctx)
+		if err != nil {
+			logger.Error("daemon: cold completion remains pending", zap.Error(err))
+		}
+		for _, outcome := range outcomes {
+			if outcome.Completed {
+				state.basePublisher.Schedule(outcome.RepoPrefix)
+			}
+		}
+	}
 	if ctx.Err() != nil {
 		return nil, timings
 	}
