@@ -180,7 +180,7 @@ func TestReadbackReferenceCampaign(t *testing.T) {
 		cell = readbackReferenceProtocolSchedule(cell, time.Duration(p.ProductDeadlineSeconds)*time.Second)
 	}
 	if role == "no_edit" && cell.Cell.ACKMode != "" {
-		t.Fatal("no-edit representative uses the omitted product default; explicit local reuse requires proven equivalent report")
+		t.Fatal("no-edit representative uses the omitted product default; explicit full reuse requires proven equivalent report")
 	}
 	output := fmt.Sprintf("%s.cell-%03d.%s.json", p.Output, *readbackReferenceCellIndex, role)
 	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
@@ -452,7 +452,7 @@ func runReadbackReferenceCase(parent context.Context, plan readbackReferencePlan
 				row.Errors = append(row.Errors, "post-probe disk bytes differ from planned after-image")
 			}
 		}
-		expectedMode := "full"
+		expectedMode := "local"
 		if schedule.Cell.ACKMode != "" {
 			expectedMode = schedule.Cell.ACKMode
 		}
