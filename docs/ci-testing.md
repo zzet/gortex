@@ -179,6 +179,40 @@ and a pull request that leaves macOS out runs at most 11.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
+## Shard balance
+
+Both indexer shards plan the same split by measured time, not by test count.
+`internal/citest/durations.json` holds each indexer test's measured seconds
+(the median of the CI observations the table was made from). The runner deals
+the tests longest first, each to the shard with the least time so far, then
+splits each shard into batches the same way and hands the longest batch out
+first. The split uses whole milliseconds and the same checked-in table on
+every OS, so on each target the two shards run every compiled test exactly
+once. A test the table does not know, such as one added since the table was
+made, weighs the table's mean for its package. Packages the table does not
+cover (`mcp`, `store`) keep batches of equal test count. Each job log prints
+the shard's planned time: `runs N tests (Ss by the duration table)`.
+
+Regenerate the table when the two shards' `done in` times drift apart by more
+than a few minutes, or after large test changes. A failed or cancelled test job
+uploads its per-batch `-test.v` logs as the `test-logs-<os>-<n>` artifact,
+kept for 7 days:
+
+```bash
+mkdir -p /tmp/ci-logs
+gh run list --workflow ci.yml --status failure --limit 30 --json databaseId -q '.[].databaseId' |
+  while read -r id; do gh run download "$id" --pattern 'test-logs-*' --dir "/tmp/ci-logs/$id" || true; done
+go run ./scripts/ci-durations -o internal/citest/durations.json /tmp/ci-logs
+```
+
+The command reads every `<group>-<n>.log` batch log under the given paths. It
+skips reruns, the `indexer-race` job, and the runner's own small test fixtures
+that the artifacts also carry. Any other file is read as a job log
+(`gh run view <id> --log`), whose "Slowest tests" table adds each job's slowest
+tests. It writes each test's median and prints the planned two-shard split of
+the measured tests by count and by time. `-groups indexer,mcp,store` also
+measures the unsharded packages, which then get batches of equal time too.
+
 ## Reruns
 
 A batch that fails without a race report, panic, crash or timeout gets one

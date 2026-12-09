@@ -361,16 +361,27 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		}
 		names = filtered
 	}
-	batches, err := planBatches(names, part.Shard, part.Count, 8*j.workers)
+	weights, err := weightsFor(group)
+	if err != nil {
+		return err
+	}
+	batches, err := planBatches(names, part.Shard, part.Count, 8*j.workers, weights)
 	if err != nil {
 		return err
 	}
 	label := fmt.Sprintf("%s%s:%d/%d", group, suffix, part.Shard+1, part.Count)
-	total := 0
+	total, measured := 0, int64(0)
 	for _, batch := range batches {
 		total += len(batch)
+		for _, name := range batch {
+			measured += weights.of(name)
+		}
 	}
-	j.printf("%s: %s runs %d tests in %d batches on %d workers (built in %.0fs)\n", label, pkg, total, len(batches), j.workers, time.Since(started).Seconds())
+	planned := ""
+	if weights.ms != nil {
+		planned = fmt.Sprintf(" (%.0fs by the duration table)", float64(measured)/1000)
+	}
+	j.printf("%s: %s runs %d tests%s in %d batches on %d workers (built in %.0fs)\n", label, pkg, total, planned, len(batches), j.workers, time.Since(started).Seconds())
 	retries := make([]*retryBatch, len(batches))
 	errs := make([]error, len(batches))
 	indices := make(chan int)

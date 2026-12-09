@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -505,3 +507,45 @@ func TestRunnerRestMixedPackagesKeepHardFailureAttributionAndOrdinaryRetry(t *te
 	}
 }
 
+// The two indexer shards, each planning from the same census and the
+// checked-in duration table, run every compiled test exactly once.
+func TestRunnerIndexerShardsRunEachCensusTestOnce(t *testing.T) {
+	w, err := weightsFor("indexer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	census := slices.Sorted(maps.Keys(w.ms))
+	census = append(census[:min(len(census), 300)], "TestAddedSinceTheTableWasMade", "ExampleNotInTheTable")
+	seen := map[string]int{}
+	for shard := 0; shard < 2; shard++ {
+		j, _ := fakeJob(t, nil)
+		j.runOverride = func(args []string, _ int, _, _ string) (processResult, error) {
+			if slices.Contains(args, "-c") {
+				return processResult{0, ""}, nil
+			}
+			if slices.Contains(args, "-test.list") {
+				return processResult{0, strings.Join(census, "\n") + "\n"}, nil
+			}
+			re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+			var out strings.Builder
+			for _, name := range census {
+				if re.MatchString(name) {
+					seen[name]++
+					fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+				}
+			}
+			return processResult{0, out.String()}, nil
+		}
+		if err := j.runPackage("indexer", "example.org/gortex/internal/indexer", Partition{Group: "indexer", Shard: shard, Count: 2}, ".", false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(j.failures) != 0 {
+			t.Fatalf("shard %d failed: %+v", shard, j.failures)
+		}
+	}
+	for _, name := range census {
+		if seen[name] != 1 {
+			t.Fatalf("%s ran %d times across the two shards", name, seen[name])
+		}
+	}
+}
