@@ -165,6 +165,57 @@ func TestBuildIndex_FilesAndImportsExcludedFromTiers(t *testing.T) {
 	}
 }
 
+// TestBuildIndex_ModuleLevelCallerInTiers asserts that a file reached by a
+// `calls` edge (a call at the top of a script or module) is listed at every
+// depth, while a file reached only by a reference stays wiring.
+func TestBuildIndex_ModuleLevelCallerInTiers(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "leaf", Kind: graph.KindFunction, FilePath: "lib.py"})
+	g.AddNode(&graph.Node{ID: "helper", Kind: graph.KindFunction, FilePath: "lib.py"})
+	g.AddNode(&graph.Node{ID: "script.py", Kind: graph.KindFile, FilePath: "script.py"})
+	g.AddNode(&graph.Node{ID: "refs.py", Kind: graph.KindFile, FilePath: "refs.py"})
+	g.AddEdge(&graph.Edge{From: "helper", To: "leaf", Kind: graph.EdgeCalls, Confidence: 1})
+	g.AddEdge(&graph.Edge{From: "script.py", To: "helper", Kind: graph.EdgeCalls, Confidence: 1})
+	g.AddEdge(&graph.Edge{From: "refs.py", To: "helper", Kind: graph.EdgeReferences, Confidence: 1})
+
+	BuildIndex(g)
+	d1, _, _, hit := Lookup(g, "helper")
+	if !hit {
+		t.Fatal("expected build stamp")
+	}
+	if len(d1) != 1 || d1[0].ID != "script.py" {
+		t.Errorf("helper d1 = %v, want [script.py]", d1)
+	}
+	d1, d2, _, _ := Lookup(g, "leaf")
+	if len(d1) != 1 || d1[0].ID != "helper" {
+		t.Errorf("leaf d1 = %v, want [helper]", d1)
+	}
+	if len(d2) != 1 || d2[0].ID != "script.py" {
+		t.Errorf("leaf d2 = %v, want [script.py]", d2)
+	}
+}
+
+func TestTierNode(t *testing.T) {
+	cases := []struct {
+		kind graph.NodeKind
+		via  graph.EdgeKind
+		want bool
+	}{
+		{graph.KindFunction, graph.EdgeCalls, true},
+		{graph.KindFunction, graph.EdgeReferences, true},
+		{graph.KindFile, graph.EdgeCalls, true},
+		{graph.KindFile, graph.EdgeReferences, false},
+		{graph.KindFile, graph.EdgeImports, false},
+		{graph.KindImport, graph.EdgeCalls, false},
+		{graph.KindImport, graph.EdgeReferences, false},
+	}
+	for _, c := range cases {
+		if got := TierNode(c.kind, c.via); got != c.want {
+			t.Errorf("TierNode(%s, %s) = %v, want %v", c.kind, c.via, got, c.want)
+		}
+	}
+}
+
 // TestLookup_LazyComputesOnFirstMiss asserts that Lookup is self-
 // populating: a seed that has never been precomputed (no eager
 // BuildIndex run) still returns a hit, having run the BFS on demand
