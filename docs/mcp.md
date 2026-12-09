@@ -610,6 +610,12 @@ topology gates the holder takes. Daemon status (`repository_lanes`,
 `reach_topology`) and `index_health` (`repository_lanes`) report the same
 lanes, with past tenures in daemon status.
 
+When primary tool edits share a watcher publication, each edit keeps its own
+receipt. An observed `phase_timing.shared_set_execution` describes work shared
+by the cohort; its timings must not be added across member receipts. It does
+not supply a per-edit patch window, and `requested_background_unavailable` can
+report `coalesced_tool_publication`.
+
 The receipt of a committed single-file linked edit (`edit_file`, `write_file`,
 `edit_symbol`) closes its timing accounting on the same poll that first reads
 it published, as a primary receipt does. Batch tickets (a linked `batch_edit`

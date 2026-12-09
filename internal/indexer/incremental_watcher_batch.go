@@ -47,7 +47,7 @@ func (idx *Indexer) incrementalReindexPathsWithReceiptMode(
 	paths []string,
 	mode incrementalPathMode,
 ) (result *IndexResult, receipt *graph.MutationReceipt, batch *reparsePendingEnrichmentBatch, err error) {
-	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead}
+	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead, watcherFileChanges: mode.watcherFileChanges}
 	receiptStore, _ := idx.graph.(graph.MutationReceiptStore)
 	if receiptStore == nil {
 		result, err = idx.incrementalReindexPathsMode(root, paths, mode, batch)
@@ -1072,34 +1072,50 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		if idx == nil {
 			return errWatcherIndexerMissing
 		}
-		observation := beginDerivedFanoutObservation(idx)
-		defer observation.close()
-		if !force && idx.deferGlobalPasses.Load() {
-			w.markDeferredMutationTiers(frontier)
-		}
-		mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
-			onRelations: func(refused bool) {
-				if !refused {
-					w.markRelationsFrontier(frontier)
-				}
-			},
-			onRepairedFiles: w.markRepairedFailedPaths,
-		}
 		var err error
-		stamps.switchAttemptControlAt(patchExecutorControl, markPointPublication(ctx, PublicationPatchExecutionStarted))
-		if owner := idx.repositoryMutationOwner; owner != nil && idx.repoPrefix != "" {
-			result, err = owner.incrementalReindexRepoRawMode(idx.repoPrefix, paths, mode)
-		} else {
-			result, err = idx.incrementalWatcherPaths(idx.rootPath, paths, mode)
-		}
-		stamps.switchAttemptControlAt(patchAttemptFinalize, markPointPublication(ctx, PublicationPatchExecutionFinished))
-		measured := observation.close()
-		if err == nil {
-			fanout = measured
-		}
+		result, fanout, err = w.reindexMutationPathsRawObserved(ctx, idx, paths, force, frontier, stamps, nil)
 		return err
 	})
 	return result, fanout, err
+}
+
+func (w *Watcher) reindexMutationPathsRawObserved(
+	ctx context.Context,
+	idx *Indexer,
+	paths []string,
+	force bool,
+	frontier map[string]uint64,
+	stamps *PublicationStamps,
+	changes map[string]watcherFileChange,
+) (*IndexResult, DerivedFanoutCompleteness, error) {
+	observation := beginDerivedFanoutObservation(idx)
+	defer observation.close()
+	if !force && idx.deferGlobalPasses.Load() {
+		w.markDeferredMutationTiers(frontier)
+	}
+	mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
+		watcherFileChanges: changes,
+		onRelations: func(refused bool) {
+			if !refused {
+				w.markRelationsFrontier(frontier)
+			}
+		},
+		onRepairedFiles: w.markRepairedFailedPaths,
+	}
+	var result *IndexResult
+	var err error
+	stamps.switchAttemptControlAt(patchExecutorControl, markPointPublication(ctx, PublicationPatchExecutionStarted))
+	if owner := idx.repositoryMutationOwner; owner != nil && idx.repoPrefix != "" {
+		result, err = owner.incrementalReindexRepoRawMode(idx.repoPrefix, paths, mode)
+	} else {
+		result, err = idx.incrementalWatcherPaths(idx.rootPath, paths, mode)
+	}
+	stamps.switchAttemptControlAt(patchAttemptFinalize, markPointPublication(ctx, PublicationPatchExecutionFinished))
+	measured := observation.close()
+	if err != nil {
+		return result, DerivedFanoutCompleteness{}, err
+	}
+	return result, measured, nil
 }
 
 func (w *Watcher) reindexStormPaths(paths []string, admitted ...map[string]uint64) (*IndexResult, error) {

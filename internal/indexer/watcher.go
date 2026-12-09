@@ -199,6 +199,7 @@ type Watcher struct {
 	pending                    map[string]*time.Timer
 	pendingGeneration          map[string]uint64
 	mutationWaiters            map[string]map[uint64]mutationWaiter
+	toolPublications           toolPublicationQueue
 	failedPaths                map[string]MutationTierState // retained failures only; guarded by mu
 	heldNative                 map[string]ChangeKind        // native echoes awaiting outstanding tool receipts; guarded by mu
 	mutationEchoesAttached     uint64
@@ -1281,6 +1282,7 @@ func (w *Watcher) Stop() error {
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
 	w.heldNative = nil
+	w.toolPublications.waiting = nil
 	w.mu.Unlock()
 	if w.stopAdmissionClosed != nil {
 		w.stopAdmissionClosed()
@@ -2244,6 +2246,8 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 	if w.mutationTimerArmed != nil {
 		w.mutationTimerArmed(delay)
 	}
+	canCoalesce := retryAttempt == 0 && kind == ChangeModified && w.mutationWaiters[path][generation].tool &&
+		w.indexer != nil && w.pointReindexRaw == nil && w.pointMutationPatch == nil
 	callback := func() {
 		if observation != nil {
 			observation.entered = time.Now() // callback entry precedes claim/admission
@@ -2263,6 +2267,19 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 				observation.background.publishUnavailable()
 			}
 			return
+		}
+		if canCoalesce {
+			leader, queued := w.admitToolPublication(queuedToolPublication{path: path, generation: generation})
+			if queued {
+				if observation != nil && observation.background != nil {
+					observation.background.invalidate("coalesced_tool_publication")
+					observation.background.publishUnavailable()
+				}
+				return
+			}
+			if leader {
+				defer w.finishToolPublication()
+			}
 		}
 		publication := w.runPointMutationObserved(path, kind, generation, retryAttempt, observation)
 		if publication != nil && observation != nil {
@@ -3491,6 +3508,10 @@ func capturePointFileBefore(idx *Indexer, path string, kind ChangeKind) pointFil
 }
 
 func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification) GraphChangeEvent {
+	return w.captureCommittedFileChange(idx, path, kind, before, plan, start, pending, true)
+}
+
+func (w *Watcher) captureCommittedFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification, relationsComplete bool) GraphChangeEvent {
 	freshNodes := idx.graph.GetFileNodes(before.graphKey)
 	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
 	classification := pointMutationClassification(kind, plan, before.fingerprint, freshFingerprint)
@@ -3525,16 +3546,18 @@ func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeK
 			} else {
 				ev.EdgesRemoved = before.edges.incident - freshEdges.incident
 			}
-			incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, freshEdges.incoming, freshNodes)
-			w.guardResolvedEdgeRegression(
-				path,
-				before.nodes,
-				len(freshNodes),
-				before.edges.resolvedOutgoing,
-				freshEdges.resolvedOutgoing,
-				incomingBefore,
-				incomingAfter,
-			)
+			if relationsComplete {
+				incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, freshEdges.incoming, freshNodes)
+				w.guardResolvedEdgeRegression(
+					path,
+					before.nodes,
+					len(freshNodes),
+					before.edges.resolvedOutgoing,
+					freshEdges.resolvedOutgoing,
+					incomingBefore,
+					incomingAfter,
+				)
+			}
 		}
 		if classification == "inert" {
 			w.captureSymbolChange(pending, before.callbackPath, before.symbols, before.symbols)
