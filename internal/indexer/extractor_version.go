@@ -42,11 +42,12 @@ var extractorVersions = map[string]int{
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        3,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges)
 	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
-	"rust":       3,                                      // retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors
+	"rust":       7,                                      // retain source imports for trait-object dispatch; decorated fns carry decorated_from_line so a route on an attribute line attributes to its handler; retain qualification on Rust await summaries; inferred fallible receiver types obey lexical binding evidence; preserve multiline annotation ranges and factory evidence; preserve Rust lexical callable evidence; retain evidence for declared Rust parent glob imports; distinguish Rust self-field calls from generic selectors
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
+	"python":     3,                                      // each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename (was: decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
 	"go":         5,                                      // GraphQL contract operations are limited to string literals
-	"cpp":        4,                                      // explicit C++ dispatch for .C and .H
+	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"swift":      2,                                      // generic calls and ordinary member calls emit call edges
 	"kotlin":     2,                                      // a class's or object's bare supertypes and `by` delegations emit declared implements edges
 	"dart":       2,                                      // a type's `implements` clause emits declared implements edges
@@ -55,7 +56,7 @@ var extractorVersions = map[string]int{
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"javascript": 5,                                      // known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding
-	"typescript": 7,                                      // known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations
+	"typescript": 8,                                      // decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations
 	"vue":        2,                                      // embedded JS/TS export bindings (normal script) and shared script-tag parsing
 	"svelte":     2,
 	"astro":      2,
@@ -70,10 +71,12 @@ var extractorVersions = map[string]int{
 	"hcl":        2,
 	"properties": 2,
 	"ini":        2,
+	// 4: `export VAR=` lines and `*.env` files (prod.env) yield env-var
+	// providers.
 	// 3: env-var provider contracts are now extracted from dotenv files,
 	// so stores re-extract their .env files once (.env.* files were not
 	// admitted before and index fresh).
-	"dotenv": 3,
+	"dotenv": 4,
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
@@ -238,12 +241,10 @@ func merkleSaltFor(rel string) string {
 	return salt
 }
 
-// ExtractorVersionStaleLangs reports which languages' extractors have been
-// bumped SINCE the graph was last indexed — comparing the per-language
-// versions persisted on RepoIndexState (a JSON object lang->version) against
-// the running binary's current versions. A language is stale when its stored
-// version is behind the current one: its already-indexed files would
-// re-extract on the next reconcile. Returns the stale languages, sorted.
+// ExtractorVersionStaleLangs reports which indexed languages were extracted
+// under different versions from the running binary. Epochs identify compatible
+// extraction, not just age: switching back from a newer fork can require
+// restaging just as an upgrade does. Returns the stale languages, sorted.
 //
 // This is the per-LANGUAGE precision that turns "your index is from an older
 // binary" into "reindex only Go + Python" — a scoped reindex instead of a full
@@ -260,14 +261,14 @@ func ExtractorVersionStaleLangs(storedJSON string) []string {
 	return staleLangsBetween(stored, extractorVersionsSnapshot())
 }
 
-// staleLangsBetween returns the languages whose stored version is behind the
-// current version. Iteration is over CURRENT, not stored: a language the
+// staleLangsBetween returns the languages whose recorded version differs
+// from the current version. Iteration is over CURRENT, not stored: a language the
 // stored snapshot never recorded is compared against the implicit baseline
 // version 1 that every untracked language carries, and flagged only when the
 // running binary has raised it above that baseline.
 //
 // The reserved post-extraction policy epoch is global: when current tracks it
-// and stored is missing or behind, every real current language is stale. A
+// and stored is missing or different, every real current language is stale. A
 // language present in stored but absent from current is dropped because its
 // extension is no longer version-tracked.
 func staleLangsBetween(stored, current map[string]int) []string {
@@ -280,7 +281,7 @@ func staleLangsBetween(stored, current map[string]int) []string {
 	staleSet := make(map[string]struct{})
 	if currentPolicy, tracked := current[postExtractionPolicySnapshotKey]; tracked {
 		storedPolicy, found := stored[postExtractionPolicySnapshotKey]
-		if !found || storedPolicy < currentPolicy {
+		if !found || storedPolicy != currentPolicy {
 			for lang := range current {
 				if lang != postExtractionPolicySnapshotKey {
 					staleSet[lang] = struct{}{}
@@ -302,7 +303,7 @@ func staleLangsBetween(stored, current map[string]int) []string {
 			}
 			continue
 		}
-		if storedV < cur {
+		if storedV != cur {
 			staleSet[lang] = struct{}{}
 		}
 	}

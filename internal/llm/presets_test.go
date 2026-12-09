@@ -81,6 +81,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("llm-buzz preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(buzz))
 	}
 
+	ir := Config{Provider: "impact-relay"}
+	cp, ok = ir.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.impact-relay.com/v1" || cp.Model != "deepseek-v4.1-flash-free" || cp.APIKeyEnv != "IMPACT_RELAY_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(ir) != ProfileFrontier {
+		t.Errorf("impact-relay preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ir))
+	}
+
 	lt := Config{Provider: "llmtr"}
 	cp, ok = lt.ActiveCustom()
 	if !ok || cp.BaseURL != "https://llmtr.com/v1" || cp.Model != "qwen/qwen3.8-flash" || cp.APIKeyEnv != "LLMTR_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(lt) != ProfileFrontier {
@@ -133,6 +139,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = ul.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.uberllm.dev/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "UBERLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ul) != ProfileFrontier {
 		t.Errorf("uberllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ul))
+	}
+
+	wr := Config{Provider: "worldrouter"}
+	cp, ok = wr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://inference-api.worldrouter.ai/v1" || cp.Model != "claude-sonnet-4-6:value-lite" || cp.APIKeyEnv != "WORLDROUTER_API_KEY" || cp.SchemaMode != "json_object" || ProfileFor(wr) != ProfileFrontier {
+		t.Errorf("worldrouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(wr))
 	}
 
 	// A user custom provider of the same name always wins, wholesale —

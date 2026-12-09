@@ -111,7 +111,7 @@ func (s *Store) symbolFTSGenerationSpan(ctx context.Context, generation int64) (
 // used (it counts every row); the batch reads without it and stops after limit
 // non-empty ids, which is how the shared stream counts.
 func symbolFTSSpanQuery(repos int, withLimit bool) string {
-	return symbolFTSBoundedQuery(`symbol_fts.node_id, bm25(symbol_fts)`, repos, withLimit)
+	return symbolFTSBoundedQuery(`symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid`, repos, withLimit)
 }
 
 // symbolFTSBoundedQuery is symbolFTSSpanQuery selecting columns.
@@ -169,36 +169,48 @@ func (s *Store) searchSymbolFTSSpan(
 	for _, repo := range repoAllow {
 		args = append(args, repo)
 	}
-	if sqlLimit {
-		args = append(args, limit)
-	}
 	if observe := symbolFTSSpanQueryObserver; observe != nil {
 		observe(span.generation)
 	}
-	rows, err := s.db.QueryContext(ctx, symbolFTSSpanQuery(len(repoAllow), sqlLimit), args...)
+	if sqlLimit {
+		rows, _, err := symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: s.db, query: symbolFTSSpanQuery(len(repoAllow), false), args: args}, limit)
+		if err != nil {
+			return nil, err
+		}
+		return symbolFTSHits(rows), ctx.Err()
+	}
+	rows, err := s.db.QueryContext(ctx, symbolFTSSpanQuery(len(repoAllow), false), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var hits []graph.SymbolHit
-	for rows.Next() {
-		var (
-			id    string
-			score float64
-		)
-		if err := rows.Scan(&id, &score); err != nil {
+	group := symbolFTSTieGroup[symbolFTSRow]{key: func(r symbolFTSRow) symbolFTSRow { return r }}
+	take := func(run []symbolFTSRow) bool {
+		for _, row := range run {
+			if row.id == "" {
+				continue
+			}
+			hits = append(hits, graph.SymbolHit{NodeID: row.id, Score: -row.score})
+			if len(hits) >= limit {
+				return true
+			}
+		}
+		return false
+	}
+	full := false
+	for !full && rows.Next() {
+		var row symbolFTSRow
+		if err := rows.Scan(&row.id, &row.score, &row.rowid); err != nil {
 			return nil, err
 		}
-		if id == "" {
-			continue
-		}
-		hits = append(hits, graph.SymbolHit{NodeID: id, Score: -score})
-		if !sqlLimit && len(hits) >= limit {
-			break
-		}
+		full = take(group.add(row))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if !full {
+		take(group.flush())
 	}
 	return hits, ctx.Err()
 }
@@ -218,44 +230,15 @@ func (s *Store) querySymbolFTSSpanRows(
 	for _, repo := range repoAllow {
 		args = append(args, repo)
 	}
-	args = append(args, max+1)
 	if observe := symbolFTSSpanQueryObserver; observe != nil {
 		observe(span.generation)
 	}
-	rows, err := s.db.QueryContext(ctx, symbolFTSSpanQuery(len(repoAllow), true), args...)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	var out []symbolFTSRow
-	for rows.Next() {
-		var row symbolFTSRow
-		if err := rows.Scan(&row.id, &row.score); err != nil {
-			return nil, false, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	if len(out) > max {
-		return out[:max], false, nil
-	}
-	return out, true, nil
+	return symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: s.db, query: symbolFTSSpanQuery(len(repoAllow), false), args: args}, max)
 }
 
 // symbolFTSSpanQueryObserver, when set by a test, is told every bounded FTS
 // query a generation runs. nil in production.
 var symbolFTSSpanQueryObserver func(generation int64)
-
-// symbolFTSRow is one ranked row of a generation's run.
-type symbolFTSRow struct {
-	id    string
-	score float64
-}
 
 // symbolFTSPageCacheRows is how many ranked rows one memoized query keeps: far
 // more than any first page or refill a composed-view search asks for, and small

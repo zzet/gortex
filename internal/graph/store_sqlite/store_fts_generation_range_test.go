@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,8 +12,8 @@ import (
 )
 
 // unboundedSymbolPages is the reference: every generation ranked out of the
-// one shared, unbounded FTS rank stream, exactly as the batch did before
-// generations were bounded by their rowid runs.
+// one shared, unbounded FTS rank stream, read whole and put in symbol search
+// order, as the batch did before generations were bounded by their rowid runs.
 func unboundedSymbolPages(t *testing.T, store *Store, query string, repos []string, generations []int64, limit int) map[int64][]graph.SymbolHit {
 	t.Helper()
 	out := make(map[int64][]graph.SymbolHit, len(generations))
@@ -31,22 +32,28 @@ func unboundedSymbolPages(t *testing.T, store *Store, query string, repos []stri
 		t.Fatal(err)
 	}
 	defer rows.Close()
+	type streamed struct {
+		generation int64
+		row        symbolFTSRow
+	}
+	var all []streamed
 	for rows.Next() {
-		var (
-			generation int64
-			id         string
-			score      float64
-		)
-		if err := rows.Scan(&generation, &id, &score); err != nil {
+		var r streamed
+		if err := rows.Scan(&r.generation, &r.row.id, &r.row.score, &r.row.rowid); err != nil {
 			t.Fatal(err)
 		}
-		if id == "" || len(out[generation]) >= limit {
-			continue
-		}
-		out[generation] = append(out[generation], graph.SymbolHit{NodeID: id, Score: -score})
+		all = append(all, r)
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
+	}
+	// The whole stream in symbol search order: equal scores by node id.
+	slices.SortStableFunc(all, func(a, b streamed) int { return compareSymbolFTSRows(a.row, b.row) })
+	for _, r := range all {
+		if r.row.id == "" || len(out[r.generation]) >= limit {
+			continue
+		}
+		out[r.generation] = append(out[r.generation], graph.SymbolHit{NodeID: r.row.id, Score: -r.row.score})
 	}
 	return out
 }
@@ -66,7 +73,7 @@ WHERE symbol_fts MATCH ?`
 			args = append(args, repo)
 		}
 	}
-	q += ` AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank LIMIT ?`
+	q += ` AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank, symbol_fts.node_id, symbol_fts.rowid LIMIT ?`
 	args = append(args, limit)
 	rows, err := store.db.Query(q, args...)
 	if err != nil {
