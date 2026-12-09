@@ -158,6 +158,7 @@ func TestRegisteredSearchRebindsOnlyCheckedRetirementBeforeSeal(t *testing.T) {
 		name, file string
 		checked    bool
 		otherStore bool
+		sameHash   bool
 		localAck   bool
 	}{
 		{name: "unretained_checked", file: "z.go", checked: true},
@@ -166,6 +167,8 @@ func TestRegisteredSearchRebindsOnlyCheckedRetirementBeforeSeal(t *testing.T) {
 		{name: "retained_unchecked", file: "a.go"},
 		{name: "unretained_checked_elsewhere", file: "z.go", checked: true, otherStore: true},
 		{name: "retained_checked_elsewhere", file: "a.go", checked: true, otherStore: true},
+		{name: "unretained_hash_matches_but_nodes_missing", file: "z.go", checked: true, otherStore: true, sameHash: true},
+		{name: "retained_hash_matches_but_nodes_missing", file: "a.go", checked: true, otherStore: true, sameHash: true},
 		{name: "local_ack_keeps_single_pass", file: "z.go", checked: true, localAck: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -187,7 +190,14 @@ func TestRegisteredSearchRebindsOnlyCheckedRetirementBeforeSeal(t *testing.T) {
 				_, err := idx.Index(filepath.Dir(path))
 				require.NoError(t, err)
 				require.NotNil(t, other.GetNode(symbol))
-				require.Nil(t, backend.GetNode(symbol), "the canonical store has not caught up")
+				if tc.sameHash {
+					rows, err := other.FileMetasByPaths(entry.repoPrefix, []string{entry.graphPath})
+					require.NoError(t, err)
+					row := rows[entry.graphPath]
+					require.Equal(t, entry.hash, row.ContentHash)
+					require.NoError(t, backend.SetFileMetas(entry.repoPrefix, []graph.FileMetaRow{row}))
+				}
+				require.Nil(t, backend.GetNode(symbol), "canonical symbol rows have not caught up")
 				retirementStore = other
 			} else if tc.checked {
 				require.NoError(t, s.indexer.IndexFile(peerPath))

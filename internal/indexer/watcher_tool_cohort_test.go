@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -178,6 +179,15 @@ func TestToolPublicationCohortKeepsReceiptsAndCallbacks(t *testing.T) {
 }
 
 func TestToolPublicationCohortPublishesInOrderWithoutWaitingForSiblingCallback(t *testing.T) {
+	testToolPublicationSiblingCallbacks(t, false)
+}
+
+func TestToolPublicationCohortPointFallbacksDoNotWaitForSiblingCallback(t *testing.T) {
+	testToolPublicationSiblingCallbacks(t, true)
+}
+
+func testToolPublicationSiblingCallbacks(t *testing.T, deleteBeforeAdmission bool) {
+	t.Helper()
 	root, idx, w, _ := toolCohortFixture(t, map[string]string{
 		"lead.go": "package pair\nfunc Lead() {}\n",
 		"a.go":    "package pair\nfunc A() {}\n",
@@ -202,8 +212,13 @@ func TestToolPublicationCohortPublishesInOrderWithoutWaitingForSiblingCallback(t
 		return w.toolPublications.running == 1
 	}, 5*time.Second, time.Millisecond)
 	a := enqueueCohortEdit(t, w, owner, filepath.Join(root, "a.go"), "a", "package pair\nfunc NextA() {}\n")
+	awaitCohortBacklog(t, w, 1)
 	b := enqueueCohortEdit(t, w, owner, filepath.Join(root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
 	awaitCohortBacklog(t, w, 2)
+	if deleteBeforeAdmission {
+		require.NoError(t, os.Remove(a.Path))
+		require.NoError(t, os.Remove(b.Path))
+	}
 	release()
 
 	select {
@@ -220,10 +235,17 @@ func TestToolPublicationCohortPublishesInOrderWithoutWaitingForSiblingCallback(t
 		}
 		return events
 	}
-	published := bHistory()
-	require.Len(t, published, 1, "b.go's committed event must precede callback dispatch")
+	if !deleteBeforeAdmission {
+		require.Len(t, bHistory(), 1, "b.go's committed cohort event must precede callback dispatch")
+	}
 	require.NoError(t, awaitMutationSetTicket(t, b).Err, "b.go's receipt must not wait for a.go's callback")
-	require.NotEmpty(t, idx.graph.FindNodesByName("NextB"))
+	published := bHistory()
+	require.Len(t, published, 1)
+	if deleteBeforeAdmission {
+		require.Empty(t, idx.graph.FindNodesByName("B"), "b.go's deletion must not wait for a.go's callback")
+	} else {
+		require.NotEmpty(t, idx.graph.FindNodesByName("NextB"))
+	}
 
 	newer := enqueueCohortEdit(t, w, owner, b.Path, "newer", "package pair\nfunc NewestB() {}\n")
 	require.NoError(t, awaitMutationSetTicket(t, newer).Err)
@@ -239,6 +261,66 @@ func TestToolPublicationCohortPublishesInOrderWithoutWaitingForSiblingCallback(t
 	resumeA()
 	require.NoError(t, awaitMutationSetTicket(t, a).Err)
 	require.NoError(t, awaitMutationSetTicket(t, lead).Err)
+}
+
+func TestToolPublicationCohortReportsLandedSiblingDuringRebindRetry(t *testing.T) {
+	root, idx, w, stop := toolCohortFixture(t, map[string]string{
+		"lead.go": "package pair\nfunc Lead() {}\n",
+		"a.go":    "package pair\nfunc A() { OldB() }\n",
+		"b.go":    "package pair\nfunc OldB() {}\n",
+	})
+	release := holdToolCohortLane(t, idx)
+	refused := make(chan struct{})
+	idx.incrementalResolveFilesHook = func(files []string) []string {
+		if idx.graph.GetNode("b.go::NextB") != nil {
+			for _, file := range files {
+				if file == "a.go" {
+					select {
+					case <-refused:
+						return nil
+					default:
+						close(refused)
+						return []string{file}
+					}
+				}
+			}
+		}
+		return nil
+	}
+	var mu sync.Mutex
+	var deltas [][2]string
+	w.OnSymbolChange(func(path string, old, fresh []*graph.Node) {
+		if path == "b.go" && len(old) == 1 && len(fresh) == 1 && old[0].Name != fresh[0].Name {
+			mu.Lock()
+			deltas = append(deltas, [2]string{old[0].Name, fresh[0].Name})
+			mu.Unlock()
+		}
+	})
+	owner := NewPublicationPhaseRecorder(16, 2)
+	defer runtime.KeepAlive(owner)
+	lead := enqueueCohortEdit(t, w, owner, filepath.Join(root, "lead.go"), "lead", "package pair\nfunc First() {}\n")
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.toolPublications.running == 1
+	}, 5*time.Second, time.Millisecond)
+	a := enqueueCohortEdit(t, w, owner, filepath.Join(root, "a.go"), "a", "package pair\nfunc NextA() { NextB() }\n")
+	b := enqueueCohortEdit(t, w, owner, filepath.Join(root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
+	awaitCohortBacklog(t, w, 2)
+	release()
+	for _, ticket := range []*MutationTicket{lead, a, b} {
+		result := awaitMutationSetTicket(t, ticket)
+		require.NoError(t, result.Err)
+		require.True(t, result.Reindexed)
+	}
+	select {
+	case <-refused:
+	default:
+		t.Fatal("the cohort did not hit the resolver refusal after b.go landed")
+	}
+	require.NoError(t, stop())
+	require.Equal(t, [][2]string{{"OldB", "NextB"}}, deltas,
+		"the committed sibling's removal must be announced once despite the relation retry")
 }
 
 func TestToolPublicationCohortRetriesCurrentEditsAfterLaneTimeout(t *testing.T) {

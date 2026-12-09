@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
@@ -347,6 +348,7 @@ func checkedSearchCanonicalHandoff(entry *projectionEntry) bool {
 }
 
 type searchCanonicalMetadataReader interface {
+	graph.Reader
 	FileMetasByPathsContext(context.Context, string, []string) (map[string]graph.FileMetaRow, error)
 }
 
@@ -371,14 +373,34 @@ func searchCanonicalHandoffsCurrent(ctx context.Context, deadline time.Time, rea
 		for _, entry := range group {
 			paths = append(paths, entry.graphPath)
 		}
-		rows, err := reader.FileMetasByPathsContext(proofCtx, repo, paths)
+		matchesHashes := func() bool {
+			rows, err := reader.FileMetasByPathsContext(proofCtx, repo, paths)
+			if err != nil {
+				return false
+			}
+			for _, entry := range group {
+				if row, ok := rows[entry.graphPath]; !ok || row.ContentHash != entry.hash {
+					return false
+				}
+			}
+			return true
+		}
+		if !matchesHashes() {
+			return false
+		}
+		// Matching bytes do not prove this store accepted the same symbols.
+		// Require the same hash/node/hash evidence as checked retirement.
+		nodes, err := graph.ContractFileNodesContext(proofCtx, reader, repo, paths)
 		if err != nil {
 			return false
 		}
 		for _, entry := range group {
-			if row, ok := rows[entry.graphPath]; !ok || row.ContentHash != entry.hash {
+			if len(indexer.DiffProjectedNodes(entry.layer.FileNodes(entry.graphPath), nodes[entry.graphPath])) != 0 {
 				return false
 			}
+		}
+		if !matchesHashes() {
+			return false
 		}
 	}
 	if proofCtx.Err() != nil {
