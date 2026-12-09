@@ -142,7 +142,8 @@ var (
 // a credential key (block scalars, next-line values, list items).
 func ConfigLeaf(path, body string) (string, int) {
 	base := strings.ToLower(filepath.Base(filepath.ToSlash(path)))
-	env := base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.")
+	// Dotenv text: .env, .envrc, .env.* and *.env (prod.env).
+	env := base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
 	out, hits := redact(body, false, env)
 	count := func(n int) { hits += n }
 	switch {

@@ -3,7 +3,9 @@ package semantic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -51,8 +53,14 @@ type CheckoutEnrichReport struct {
 	// Starved lists the languages the workspace cap could not admit, sorted.
 	// They are not failures — the next build over this checkout tries again.
 	Starved []string
-	// Partial reports that a provider that ran was cut short at its deadline.
+	// Partial reports that a provider that ran was cut short at its deadline,
+	// or ran against a language server that answered nothing
+	// (UnresponsiveReason).
 	Partial bool
+	// UnresponsiveReason names each language server that answered nothing in
+	// this pass, with why, so a caller can say so instead of "cut short".
+	// Empty when every server answered.
+	UnresponsiveReason string
 	// Disabled reports that checkout enrichment is switched off rather than
 	// unable to run, which is the difference between waiting being pointless
 	// and waiting being the fix.
@@ -212,6 +220,7 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 		return report, err
 	}
 	report.Partial = partial[req.RepoPrefix]
+	report.UnresponsiveReason = unresponsiveReason(results)
 	report.Ran = enrichedLanguages(results)
 	if len(report.Starved) > 0 {
 		report.Reason = "the global language-server workspace cap refused some of this checkout's languages"
@@ -244,6 +253,24 @@ func (m *Manager) enrichableLanguages(g graph.Store, roots map[string]string, fl
 	}
 	sort.Strings(out)
 	return out
+}
+
+// unresponsiveReason joins, for every result whose language server answered
+// nothing, the provider, its language and the pass's degraded reason. Empty
+// when no result was unresponsive.
+func unresponsiveReason(results []*EnrichResult) string {
+	var parts []string
+	for _, result := range results {
+		if result == nil || !result.Unresponsive {
+			continue
+		}
+		reason := result.DegradedReason
+		if reason == "" {
+			reason = "language server answered no request"
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s): %s", result.Provider, result.Language, reason))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // enrichedLanguages collapses a pass's results into the sorted language set it

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,9 @@ type checkoutEnrichSpy struct {
 	// partial makes every pass report itself cut short, which is the other way
 	// a generation loses its claim to a whole lsp capability.
 	partial bool
+	// unresponsive makes every pass report a language server that answered
+	// nothing, with this as its degraded reason.
+	unresponsive string
 }
 
 func (s *checkoutEnrichSpy) Name() string        { return "checkout-spy" }
@@ -42,9 +46,13 @@ func (s *checkoutEnrichSpy) Enrich(_ graph.Store, repoRoot string) (*semantic.En
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.roots = append(s.roots, repoRoot)
-	return &semantic.EnrichResult{
+	result := &semantic.EnrichResult{
 		Provider: "checkout-spy", Language: "go", Partial: s.partial, CoveragePercent: 88,
-	}, nil
+	}
+	if s.unresponsive != "" {
+		result.Degraded, result.Unresponsive, result.DegradedReason = true, true, s.unresponsive
+	}
+	return result, nil
 }
 
 func (s *checkoutEnrichSpy) EnrichFile(graph.Store, string, string) (*semantic.EnrichResult, error) {
@@ -364,6 +372,38 @@ func TestPartialCheckoutEnrichmentNeverClaimsComplete(t *testing.T) {
 	}
 }
 
+// TestUnresponsiveCheckoutEnrichmentNamesTheServer pins the third way a pass
+// falls short: it ran to the end, but the language server answered nothing.
+// The generation loses the claim, and the row says the server was silent
+// rather than that it was cut short.
+func TestUnresponsiveCheckoutEnrichmentNamesTheServer(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	f := newCoordinatorFixture(t)
+	const silent = "language server answered none of the 2 requests sent for this workspace"
+	spy := &checkoutEnrichSpy{unresponsive: silent}
+	mgr := enrichmentManager(t, 4, spy)
+	c := f.enrichingCoordinator(t, mgr)
+	enrichableWorktree(t, f.worktree, "unresponsive-marker")
+
+	cycle := coordinatorReconcile(t, c)
+	if len(spy.enriched()) != 1 {
+		t.Fatalf("the pass did not run: %v", spy.enriched())
+	}
+	row := lspStates(t, f.store, cycle.DirtyGenerationID)
+	if row.State != store_sqlite.ProducerStateIncomplete {
+		t.Errorf("an unresponsive pass declares lsp %q (%s), want incomplete", row.State, row.Reason)
+	}
+	if !strings.Contains(row.Reason, "checkout-spy (go): "+silent) {
+		t.Errorf("an unresponsive pass names %q, want the server and its degraded reason", row.Reason)
+	}
+	if strings.Contains(row.Reason, "cut short") {
+		t.Errorf("an unresponsive pass reads as cut short: %q", row.Reason)
+	}
+	if _, found := enrichmentMarker(t, f.store, cycle.DirtyGenerationID, f.checkoutID); found {
+		t.Error("an unresponsive pass left a completion marker")
+	}
+}
+
 // TestCheckoutEnrichmentOffLeavesTheGenerationDisabled pins the config switch
 // end to end: the stage does not run, and the generation says so with the
 // state that means waiting will not help.
@@ -412,6 +452,9 @@ func TestLSPProducerRowTruthTable(t *testing.T) {
 			store_sqlite.ProducerStateIncomplete},
 		{"cut short", checkout, EnrichmentOutcome{Requested: true, Ran: []string{"go"}, Partial: true},
 			store_sqlite.ProducerStateIncomplete},
+		{"server answered nothing", checkout, EnrichmentOutcome{
+			Requested: true, Ran: []string{"go"}, Partial: true, UnresponsiveReason: "gopls (go): silent",
+		}, store_sqlite.ProducerStateIncomplete},
 		{"one language starved", checkout,
 			EnrichmentOutcome{Requested: true, Ran: []string{"go"}, Starved: []string{"typescript"}},
 			store_sqlite.ProducerStateIncomplete},
@@ -432,6 +475,10 @@ func TestLSPProducerRowTruthTable(t *testing.T) {
 			}
 			if row.Reason == "" {
 				t.Error("a narrowed capability carries no reason")
+			}
+			if tc.outcome.UnresponsiveReason != "" &&
+				(!strings.Contains(row.Reason, tc.outcome.UnresponsiveReason) || strings.Contains(row.Reason, "cut short")) {
+				t.Errorf("an unresponsive pass gives reason %q, want the server's reason and no \"cut short\"", row.Reason)
 			}
 		})
 	}
