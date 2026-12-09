@@ -1729,8 +1729,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 			return err
 		}
 		c.mu.Lock()
-		// A newer seq at the job's own key still wants this job's output.
-		moved := a.want.seq > want.seq && a.want.key != want.key
+		newer := a.want.seq > want.seq
 		changed := false
 		for _, repo := range a.repos {
 			changed = changed || c.acceptedEpoch[repo] != checkedAccepted[repo]
@@ -1743,7 +1742,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 			}
 		}
 		c.mu.Unlock()
-		if moved {
+		if newer {
 			return errContractJobKeyMoved
 		}
 		// A cheap relevant-repo notification triggers one full input fence.
