@@ -62,8 +62,14 @@ from pathlib import Path
 	result, err := e.Extract("app.py", src)
 	require.NoError(t, err)
 
+	// Two module edges plus the per-name edge for `Path`.
 	imports := edgesOfKind(result.Edges, graph.EdgeImports)
-	require.Len(t, imports, 2)
+	require.Len(t, imports, 3)
+	assert.ElementsMatch(t, []string{
+		"unresolved::import::os",
+		"unresolved::import::pathlib",
+		"unresolved::extern::pathlib.Path::Path",
+	}, pyEdgeTargets(imports, graph.EdgeImports))
 }
 
 func TestPyExtractor_TypeEnv_TypeHint(t *testing.T) {

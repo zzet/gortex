@@ -577,6 +577,11 @@ func (c *gatedConn) Close() error {
 	return c.inner.Close()
 }
 
+// Unwrap returns the driver connection the gate wraps, so code that needs the
+// driver's own connection can reach it without knowing this type. The driver
+// follows it too: sqlite.Limit works on a read-pool connection.
+func (c *gatedConn) Unwrap() driver.Conn { return c.inner }
+
 // Begin satisfies driver.Conn; database/sql itself always calls BeginTx.
 func (c *gatedConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})

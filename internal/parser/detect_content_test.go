@@ -111,6 +111,24 @@ func TestDetectLanguageContent_AmbiguousHeader(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "cpp", lang)
 
+	// Unreal Engine headers holding only a USTRUCT or a UENUM class have none
+	// of the markers above.
+	for name, src := range map[string]string{
+		"Stats.h": "#pragma once\n#include \"Stats.generated.h\"\nUSTRUCT()\nstruct FStats\n{\n\tGENERATED_BODY()\n\tint32 X = 0;\n};\n",
+		"Mode.h":  "#pragma once\nUENUM()\nenum class EMode : uint8 { A, B };\n",
+		"Old.h":   "USTRUCT()\nstruct FOld\n{\n\tGENERATED_USTRUCT_BODY()\n};\n",
+		"Base.h":  "#pragma once\nstruct AKAUDIO_API FPlatformBase\n{\n\tstatic void Init() {}\n};\n",
+	} {
+		lang, ok = r.DetectLanguageContent("Source/"+name, []byte(src))
+		assert.True(t, ok)
+		assert.Equal(t, "cpp", lang, name)
+	}
+
+	// A C export macro on functions does not make a header C++.
+	lang, ok = r.DetectLanguageContent("inc/lua.h", []byte("LUA_API int (lua_gettop) (lua_State *L);\nstruct lua_Debug { int event; };\n"))
+	assert.True(t, ok)
+	assert.Equal(t, "c", lang)
+
 	// Objective-C header.
 	lang, ok = r.DetectLanguageContent("inc/View.h", []byte("#import <Foundation/Foundation.h>\n@interface View\n@end\n"))
 	assert.True(t, ok)

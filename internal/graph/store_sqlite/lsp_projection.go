@@ -265,6 +265,28 @@ ORDER BY r.id`, idsJSON, s.viewGen)
 	return out
 }
 
+// lspInEdgesByNodeIDsAndKindsSQL drives from the requested ids, then the
+// requested kinds, into edges_by_to (view_gen, to_id, kind), so each
+// (id, kind) pair is one index seek. The CROSS JOINs pin that order. Left to
+// the planner, the statement walked every edge of the generation through
+// edges_by_from (view_gen=?), which also yields rows in the ORDER BY's
+// from_id order, and rescanned both json_each lists for every edge. The cost
+// was edges x ids: 51.7 s for 2,000 ids on a 337k-edge store, run by the
+// eager LSP pass before its first request. The pinned form takes
+// milliseconds; only the matched edges are sorted.
+const lspInEdgesByNodeIDsAndKindsSQL = `
+WITH requested_nodes(id) AS (
+    SELECT CAST(value AS TEXT) FROM json_each(?)
+), requested_kinds(kind) AS (
+    SELECT CAST(value AS TEXT) FROM json_each(?)
+)
+SELECT ` + lookupQualifiedEdgeCols + `
+FROM requested_nodes AS r
+CROSS JOIN requested_kinds AS k
+CROSS JOIN edges AS e
+WHERE e.view_gen = ? AND e.to_id = r.id AND e.kind = k.kind
+ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`
+
 // LSPInEdgesByNodeIDsAndKinds projects only dispatch-relevant inbound edges
 // for a node frontier. Cross-repository overrides/implements/extends remain
 // visible without materializing unrelated calls, references, or dataflow.
@@ -281,17 +303,7 @@ func (s *Store) LSPInEdgesByNodeIDsAndKinds(nodeIDs []string, kinds []graph.Edge
 	if !ok {
 		return nil
 	}
-	rows, err := s.db.Query(`
-WITH requested_nodes(id) AS (
-    SELECT CAST(value AS TEXT) FROM json_each(?)
-), requested_kinds(kind) AS (
-    SELECT CAST(value AS TEXT) FROM json_each(?)
-)
-SELECT `+lookupQualifiedEdgeCols+`
-FROM requested_nodes AS r
-JOIN edges AS e ON e.to_id = r.id AND e.view_gen = ?
-JOIN requested_kinds AS k ON k.kind = e.kind
-ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`, idsJSON, kindsJSON, s.viewGen)
+	rows, err := s.db.Query(lspInEdgesByNodeIDsAndKindsSQL, idsJSON, kindsJSON, s.viewGen)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
