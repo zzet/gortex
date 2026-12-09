@@ -187,6 +187,25 @@ type ServerSpec struct {
 	// of NeedsCompileDB for servers whose failure is a missing dependency
 	// tree rather than a missing compilation database.
 	ProjectReady func(root string) (ready bool, remediation string)
+	// ScriptSearchPathOptions, when non-nil, marks a Python server that
+	// resolves imports only from its configured search roots, so a script
+	// importing a sibling file by bare name (`from common import f`, the
+	// script's own directory on sys.path) resolves under pyright but not
+	// here. The enrichment pass derives those directories from the graph
+	// (scriptImportDirs) and this func merges them, as absolute paths, into
+	// the initializationOptions. The options are read once at initialize,
+	// so a pass that finds a different set restarts the server once.
+	ScriptSearchPathOptions func(base json.RawMessage, dirs []string) json.RawMessage
+	// OutgoingCallsOmitPropertyReads marks a server whose
+	// callHierarchy/outgoingCalls leaves out reads of a property getter
+	// (`item.value` for a `@property def value`), while incomingCalls on the
+	// getter lists every reader. The file sweep's outgoing leg then never
+	// produces those edges, so for such a server it also asks incomingCalls
+	// on every property getter it visits (one request per getter) and lands
+	// the readers through the same recordHierarchyCall path, at the same
+	// lsp_resolved tier. ty 1.3.0 is the case; pyright lists the reads in
+	// outgoingCalls itself.
+	OutgoingCallsOmitPropertyReads bool
 }
 
 // ConnectSpec carries the transport coordinates for passive LSP attach
@@ -515,6 +534,43 @@ var Servers = []ServerSpec{
 		// and otherwise a venv it finds in the project.
 		TrustBuildEnv:     PyreflyTrustBuildEnv,
 		RunsProjectSource: true,
+	},
+	{
+		// ty is Astral's Rust-based Python type checker; `ty server`
+		// speaks LSP over stdio. It sits behind pyright and pyrefly so
+		// routing is unchanged for anyone who already has either one; it
+		// serves Python when neither is installed (a pyright alternate,
+		// jedi-language-server or pylsp, still wins). To prefer ty while
+		// pyright is installed, disable pyright (GORTEX_LSP_DISABLE or
+		// `enabled: false`): a raised .gortex.yaml priority moves only
+		// the eager enrichment pass, and queries can still start
+		// pyright. Unlike pyright, ty also advertises type hierarchy
+		// and implementation, which the pass gates on the advertised
+		// capabilities. ty cancels in-flight queries with
+		// ContentModified whenever an open document changes;
+		// Client.Call retries those. It keeps the didOpen lifecycle: ty
+		// does not notice on-disk edits to a file that was never
+		// opened, so NoDidOpen would serve stale positions. ty reads the
+		// Python environment from its layout (pyvenv.cfg, site-packages)
+		// and runs no interpreter or project code, so, like pyright, it
+		// has no build trust gate and starts without an opt-in.
+		Name:       "ty",
+		Command:    "ty",
+		Args:       []string{"server"},
+		Languages:  []string{"python"},
+		Extensions: []string{".py", ".pyi"},
+		LanguageIDs: map[string]string{
+			".py":  "python",
+			".pyi": "python",
+		},
+		Priority:    7,
+		Daemon:      true,
+		MaxParallel: 10,
+		// ty searches only its configured roots; pass it the directories
+		// of script-style sibling imports as environment.extra-paths.
+		ScriptSearchPathOptions: tyExtraPathsInitOptions,
+		// ty's outgoingCalls skips property reads its incomingCalls reports.
+		OutgoingCallsOmitPropertyReads: true,
 	},
 	{
 		Name:       "rust-analyzer",

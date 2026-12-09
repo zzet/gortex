@@ -89,6 +89,59 @@ func TestIndexHealth_SurfacesSemanticEnrichmentState(t *testing.T) {
 		"partial enrichment must surface a recommendation, got: %q", rec)
 }
 
+// enrichmentRecommendation runs one fake pass with result and returns the
+// index_health recommendation and the pass's reported bound reason.
+func enrichmentRecommendation(t *testing.T, result *semantic.EnrichResult) (string, string) {
+	t.Helper()
+	srv, _ := setupTestServer(t)
+	mgr := semantic.NewManager(semantic.Config{
+		Enabled: true,
+		Providers: []semantic.ProviderConfig{
+			{Name: "lsp-fake", Languages: []string{"go"}, Priority: 1, Enabled: true},
+		},
+	}, zap.NewNop())
+	mgr.RegisterProvider(&fakeSemProvider{name: "lsp-fake", result: result})
+	_, _, err := mgr.EnrichAll(srv.graph, map[string]string{"repo-a": t.TempDir()}, semantic.EnrichOptions{})
+	require.NoError(t, err)
+	srv.SetSemanticManager(mgr)
+
+	payload := srv.buildIndexHealthPayload()
+	require.NotNil(t, payload)
+	statuses, ok := payload["semantic_enrichment"].([]semantic.EnrichmentStatus)
+	require.True(t, ok)
+	require.Len(t, statuses, 1)
+	assert.Equal(t, semantic.EnrichStatePartial, statuses[0].State)
+	okFlag, _ := payload["semantic_enrichment_ok"].(bool)
+	assert.False(t, okFlag)
+	rec, _ := payload["recommendation"].(string)
+	return rec, statuses[0].BoundReason
+}
+
+// TestIndexHealth_ContentModifiedPartialAdvice verifies a pass that is
+// partial only because its server kept answering ContentModified reports
+// bound_reason content_modified and is not told to raise the deadline,
+// while a pass cut by its deadline still is.
+func TestIndexHealth_ContentModifiedPartialAdvice(t *testing.T) {
+	rec, bound := enrichmentRecommendation(t, &semantic.EnrichResult{
+		Provider: "lsp-fake", Language: "go", EdgesConfirmed: 4, Partial: true,
+		AbortReason: "3 LSP request(s) still answered ContentModified after retries; the edges behind them are unconfirmed",
+		BoundReason: semantic.EnrichBoundContentModified,
+	})
+	assert.Equal(t, semantic.EnrichBoundContentModified, bound)
+	assert.Contains(t, rec, "Semantic enrichment")
+	assert.Contains(t, rec, "ContentModified")
+	assert.Contains(t, rec, "reindex_repository")
+	assert.Contains(t, rec, "does not help", "the advice must say a longer deadline is no fix, got: %q", rec)
+	assert.NotContains(t, rec, "raise GORTEX_LSP_ENRICH_TIMEOUT")
+
+	rec, bound = enrichmentRecommendation(t, &semantic.EnrichResult{
+		Provider: "lsp-fake", Language: "go", EdgesConfirmed: 4, Partial: true,
+		AbortReason: "context deadline exceeded",
+	})
+	assert.Equal(t, semantic.EnrichBoundBudget, bound)
+	assert.Contains(t, rec, "raise GORTEX_LSP_ENRICH_TIMEOUT")
+}
+
 // TestIndexHealth_SemanticEnrichmentCompletedIsGreen verifies a fully
 // completed pass reports ok=true and adds no enrichment recommendation.
 func TestIndexHealth_SemanticEnrichmentCompletedIsGreen(t *testing.T) {

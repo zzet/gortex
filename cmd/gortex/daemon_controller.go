@@ -2212,6 +2212,17 @@ func (c *realController) SearchSymbols(ctx context.Context, p daemon.SearchSymbo
 	if p.Repo == "" {
 		p.Repo = view.searchScope
 	}
+	if p.Repo == "" && p.Path != "" {
+		// A path was given, but its view names no repo to clamp the search
+		// to. That is the case for a path no tracked repo claims, and also
+		// when no view catalog is wired, when the checkout lookup failed, or
+		// when a ready dedicated checkout has no graph row yet. Searching the
+		// union graph would cite symbols from repos the path does not belong
+		// to, and a hook would deny on that evidence. This is the untracked
+		// side of the tracked-path clamp (#880). No hits means no deny, so
+		// each of these cases fails open.
+		return daemon.SearchSymbolsResult{Hits: []daemon.SymbolHit{}, View: view.answer}, nil
+	}
 
 	limit := p.Limit
 	if limit <= 0 || limit > 50 {
