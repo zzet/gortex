@@ -304,7 +304,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("model.go"), policySalt+"|go@9"; got != want {
+		if got, want := merkleSaltFor("model.go"), policySalt+"|go@10"; got != want {
 			t.Errorf("Go extractor salt = %q, want %q", got, want)
 		}
 
