@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -467,6 +468,43 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 	return mi.runCrossRepoResolveContext(ctx, true)
 }
 
+// RetryStartupResolve reruns a startup resolve that failed, after the
+// watchers may have started. master reruns the whole-graph master resolve
+// (RunPreEnrichResolve) ahead of the cross-repo pass; the cross-repo pass
+// alone does not replace it, because its same-repo tier matches by name only.
+// Without master it reruns the whole-graph cross-repo catch-up.
+//
+// It holds the batch transition gate's write side and the reachability
+// topology writer for the complete pass, as EndBatch does, so every watcher,
+// MCP and janitor mutation waits at batch admission before taking a lane and
+// runs wholly before or after it.
+//
+// Edits and watcher batches wait for the whole pass; the hold is logged.
+func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) error {
+	mi.batchMutationGate.Lock()
+	held := time.Now()
+	defer func() {
+		mi.batchMutationGate.Unlock()
+		mi.logger.Info("indexer: startup resolve retry released mutation admission",
+			zap.Bool("master", master), zap.Duration("held", time.Since(held)))
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
+	defer finishTopologyMutation(true)
+	if !master {
+		return mi.runCrossRepoResolveContext(ctx, true)
+	}
+	if err := mi.RunPreEnrichResolve(ctx, nil, nil); err != nil {
+		return err
+	}
+	// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
+	// later global pass, which a startup retry does not run.
+	mi.ReconcileContractEdges()
+	return ctx.Err()
+}
+
 // runCrossRepoResolve runs the cross-repo resolver over the shared graph,
 // lifting references that span repo boundaries. When reconcileContracts is
 // true it also reconciles contract-bridge edges; the pre-enrichment resolve
@@ -560,6 +598,23 @@ func (mi *MultiIndexer) runCrossRepoResolveContext(ctx context.Context, reconcil
 // and cross-repository phases.
 func (mi *MultiIndexer) runCrossRepoResolveFiles(filePaths []string) *resolver.CrossRepoStats {
 	return mi.runCrossRepoResolveMutationFiles(filePaths, filePaths)
+}
+
+// runCrossRepoResolveFilesBounded is runCrossRepoResolveFiles plus the incoming
+// leg's admission fact, for a caller that must fall back to the whole-graph
+// pass when the frontier's incoming half was refused for size.
+func (mi *MultiIndexer) runCrossRepoResolveFilesBounded(filePaths []string) (*resolver.CrossRepoStats, resolver.CrossRepoIncomingAdmission) {
+	if len(filePaths) == 0 {
+		return nil, resolver.CrossRepoIncomingAdmission{}
+	}
+	cr := mi.newCrossRepoResolver()
+	if cr == nil {
+		return nil, resolver.CrossRepoIncomingAdmission{}
+	}
+	stats, admission := cr.ResolveMutationFrontiersBounded(filePaths, filePaths, filePaths)
+	mi.finishGoModuleCalls(cr)
+	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
+	return stats, admission
 }
 
 func (mi *MultiIndexer) runCrossRepoResolveMutationFiles(resolutionFiles, materializationFiles []string) *resolver.CrossRepoStats {

@@ -327,6 +327,16 @@ type ProbeResponse struct {
 	// deciding whether to trust a graph answer wants Ready.
 	Ready    bool `json:"ready"`
 	Enriched bool `json:"enriched"`
+	// WarmupIncomplete reports a warmup whose startup resolve failed: Ready,
+	// but references may be incomplete until a retry of the failed catch-up
+	// succeeds (Enriched then follows). WarmupIncompleteReason is the short
+	// client-facing reason, retry state included.
+	WarmupIncomplete       bool   `json:"warmup_incomplete,omitempty"`
+	WarmupIncompleteReason string `json:"warmup_incomplete_reason,omitempty"`
+	// EnrichmentPartial, when set, says why an enriched warmup's semantic
+	// enrichment did not cover every repository (for example a provider that
+	// hit its time budget). References are complete; the pass reruns later.
+	EnrichmentPartial string `json:"enrichment_partial,omitempty"`
 	// TrackedRepos carries identity only — path, prefix, and the workspace
 	// grouping. No counts, no byte estimates, and no on-disk liveness stat:
 	// each of those is a scan, and identity is what a scope decision needs.
@@ -449,6 +459,17 @@ type StatusResponse struct {
 	// still false. EnrichSeconds records the full warmup duration.
 	EnrichmentComplete bool  `json:"enrichment_complete"`
 	EnrichSeconds      int64 `json:"enrich_seconds,omitempty"`
+	// WarmupIncomplete is true when a startup resolve pass failed. The daemon
+	// stays Ready, but references may be incomplete; the failed catch-up is
+	// retried with backoff, and EnrichmentComplete flips when a retry
+	// succeeds. WarmupIncompleteReason is the short client-facing reason,
+	// retry state included; the daemon log names the failure.
+	WarmupIncomplete       bool   `json:"warmup_incomplete,omitempty"`
+	WarmupIncompleteReason string `json:"warmup_incomplete_reason,omitempty"`
+	// EnrichmentPartial, when set, says why an enriched warmup's semantic
+	// enrichment did not cover every repository (for example a provider that
+	// hit its time budget). References are complete; the pass reruns later.
+	EnrichmentPartial string `json:"enrichment_partial,omitempty"`
 
 	// Enrichment reports live semantic-enrichment progress (repos
 	// finished vs total, and the in-flight pass) so a client sees a

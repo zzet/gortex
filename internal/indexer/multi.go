@@ -649,8 +649,12 @@ func (mi *MultiIndexer) SeedPendingEnrichAll() int {
 // The mutation revision is captured at that completion boundary so lifecycle
 // callers can fail closed if any graph writer interleaves before they decide
 // whether a later safety sweep is redundant.
+//
+// EnrichErr joins every required enrichment pass that failed or stopped
+// partial; those repos keep their pending markers for a later retry.
 type DeferredPassesResult struct {
 	EnrichScheduled                int
+	EnrichErr                      error
 	ExactCrossRepoComplete         bool
 	CrossRepoComplete              bool
 	CrossRepoMutationRevision      uint64
@@ -712,6 +716,7 @@ type DeferredPassesRun struct {
 	lanesHeld       bool
 	attemptAborted  bool
 	enrichScheduled int
+	enrichErr       error
 	catchupNeeded   bool
 	catchupKnown    bool
 	catchupScope    map[string]struct{}
@@ -859,7 +864,8 @@ func (mi *MultiIndexer) beginDeferredPasses(_ context.Context, applyGate <-chan 
 	run.attempts = started
 	go func() {
 		defer close(run.poolDone)
-		mi.runDeferredEnrichPool(run.workIndexers)
+		// Written before poolDone closes; FinishTailResult reads it after Wait.
+		run.enrichErr = mi.runDeferredEnrichPoolErr(run.workIndexers)
 	}()
 	return run
 }
@@ -895,6 +901,7 @@ func (r *DeferredPassesRun) FinishTailResult() DeferredPassesResult {
 	}
 	return DeferredPassesResult{
 		EnrichScheduled:                r.enrichScheduled,
+		EnrichErr:                      r.enrichErr,
 		ExactCrossRepoComplete:         crossRepoComplete && mode != deferredResolveFallback,
 		CrossRepoComplete:              crossRepoComplete,
 		CrossRepoMutationRevision:      mutationRevision,
@@ -2272,6 +2279,12 @@ func (mi *MultiIndexer) RunPreEnrichResolve(ctx context.Context, scope map[strin
 // RunPreEnrichResolveFiles preserves an exact warm-reconcile frontier through
 // same-repository and cross-repository resolution. A restart that reparsed one
 // file must not promote that delta to every unresolved edge in its repository.
+//
+// The one exception is a frontier whose incoming references are too many to
+// admit: the exact pass would drop them, leaving every caller into the changed
+// files unresolved. That frontier runs the whole-graph pass instead, chosen by
+// a preflight before the exact pass reads anything, or after it when the pass
+// itself reports the refusal.
 func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) error {
 	pending := mi.warmResolutionPasses(nil)
 	for _, work := range pending {
@@ -2284,9 +2297,34 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	incomingRefused := false
 	if len(files) > 0 {
-		if stats := mi.runMasterResolveFiles(files, true); stats != nil && (len(stats.DroppedFiles) != 0 || stats.WriteRefused) {
-			return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+		admission, err := resolver.PreflightIncomingFiles(ctx, mi.graph, files, mi.logger)
+		if err != nil && !admission.Refused {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return err
+		}
+		incomingRefused = admission.Refused
+		if !incomingRefused {
+			stats := mi.runMasterResolveFiles(files, true)
+			if stats != nil && (len(stats.DroppedFiles) != 0 || stats.WriteRefused) {
+				return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+			}
+			incomingRefused = stats != nil && stats.IncomingAdmissionRefused
+		}
+		if incomingRefused {
+			mi.logger.Info("startup resolve: incoming references of the changed files exceed the exact-pass bound; running the whole-graph pass",
+				zap.Int("files", len(files)))
+			// The whole-graph pass fires compute-ready at its own boundary;
+			// the call below must not fire it a second time.
+			if onComputeDone != nil {
+				onComputeDone = sync.OnceFunc(onComputeDone)
+			}
+			if err := mi.runMasterResolveHookedContext(ctx, nil, true, onComputeDone); err != nil {
+				return err
+			}
 		}
 	}
 	if err := context.Cause(ctx); err != nil {
@@ -2304,12 +2342,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	if resolutionAffected > 0 {
+	fullCross := incomingRefused || resolutionAffected > 0
+	if !fullCross {
+		stats, admission := mi.runCrossRepoResolveFilesBounded(files)
+		if stats != nil && stats.WriteRefused {
+			return resolver.ErrReindexWriteRefused
+		}
+		fullCross = admission.Refused
+	}
+	if fullCross {
 		if err := mi.runCrossRepoResolveContext(ctx, false); err != nil {
 			return err
 		}
-	} else if stats := mi.runCrossRepoResolveFiles(files); stats != nil && stats.WriteRefused {
-		return resolver.ErrReindexWriteRefused
 	}
 	if err := context.Cause(ctx); err != nil {
 		return err
@@ -2388,8 +2432,14 @@ func (mi *MultiIndexer) RunDeferredGoModAll() {
 // Everything else — LSP sweeps, tree-sitter type providers, the other
 // languages of the same repo — flows through the pool lanes.
 func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
+	_ = mi.runDeferredEnrichPoolErr(indexers)
+}
+
+// runDeferredEnrichPoolErr is runDeferredEnrichPool returning every repo's
+// failed or partial required pass, joined.
+func (mi *MultiIndexer) runDeferredEnrichPoolErr(indexers []*Indexer) error {
 	if len(indexers) == 0 {
-		return
+		return nil
 	}
 	// Per-repo language sets computed once from a single graph-stats scan,
 	// shared by the spec-grouped ordering and the pool-raise sizing so the
@@ -2447,13 +2497,17 @@ func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
 			}
 		}
 	}()
+	var failures []error
 	runOne := func(lane int, idx *Indexer) {
 		laneMu.Lock()
 		lanes[lane] = laneWork{repo: idx.repoPrefix, since: time.Now()}
 		laneMu.Unlock()
-		idx.runDeferredEnrich()
+		err := idx.runDeferredEnrichErr()
 		laneMu.Lock()
 		delete(lanes, lane)
+		if err != nil {
+			failures = append(failures, err)
+		}
 		laneMu.Unlock()
 		completed.Add(1)
 	}
@@ -2462,7 +2516,7 @@ func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
 		for _, idx := range queue {
 			runOne(0, idx)
 		}
-		return
+		return errors.Join(failures...)
 	}
 
 	jobs := make(chan *Indexer)
@@ -2481,6 +2535,7 @@ func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
 	}
 	close(jobs)
 	wg.Wait()
+	return errors.Join(failures...)
 }
 
 // goHeavyEnrichNodeThreshold splits Go repositories into two scheduling

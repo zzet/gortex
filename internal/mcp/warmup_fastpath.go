@@ -40,6 +40,10 @@ import (
 //	deferred_passes_all_done → global_resolve → global_resolve_done →
 //	end_batch → end_batch_done → watcher_started → enrichment_complete
 //
+// A warmup whose startup resolve failed ends in warmup_incomplete instead of
+// enrichment_complete; a successful retry of its catch-up publishes
+// enrichment_complete later.
+//
 // The weights are cost-proportional rather than evenly spaced:
 // parallel_parse (parsing every tracked repo off disk) dominates total
 // warmup time, so it spans 15→55. `ready` fires at the resolve point —
@@ -62,6 +66,7 @@ var warmupPhaseProgress = map[string]int{
 	"watcher_started":          98,
 	"ready":                    100,
 	"enrichment_complete":      100,
+	"warmup_incomplete":        100,
 }
 
 // warmupExemptTools is the set of MCP tools that do NOT depend on the
@@ -111,7 +116,7 @@ type warmupState struct {
 	// !known as "not warming, proceed normally".
 	known bool
 	// ready is true once the daemon has made the graph queryable. Expensive
-	// whole-graph work remains deferred until enriched is also true.
+	// whole-graph work remains deferred while startup passes are running.
 	ready bool
 	// enriched is true only after the daemon publishes its terminal
 	// enrichment_complete phase.
@@ -131,8 +136,12 @@ func (w warmupState) warming() bool { return w.known && !w.ready }
 // enrichmentIncomplete is intentionally stricter than warming: queryable
 // `ready` is published before deferred/global startup passes finish. Only
 // whole-graph consumers use this predicate; ordinary graph lookups remain
-// available as soon as ready is true.
-func (w warmupState) enrichmentIncomplete() bool { return w.known && !w.enriched }
+// available as soon as ready is true. A terminal warmup_incomplete releases
+// those consumers without claiming enrichment succeeded: the startup passes
+// have stopped, and only a catch-up retry, not an enrichment phase, follows.
+func (w warmupState) enrichmentIncomplete() bool {
+	return w.known && !w.enriched && w.phase != "warmup_incomplete"
+}
 
 // warmupStateFromSnapshot derives a warmupState from a readiness
 // broadcaster payload (the `{phase, ready, ...}` map the broadcaster
@@ -247,7 +256,7 @@ var enrichmentDeferredResources = map[string]struct{}{
 func newEnrichmentPendingEnvelope(w warmupState) warmupEnvelope {
 	env := newWarmupEnvelope(w, false)
 	env.Message = fmt.Sprintf(
-		"daemon startup enrichment is still running (phase %q); this whole-graph operation is deferred to protect indexing; retry after workspace readiness reaches enrichment_complete",
+		"daemon startup enrichment is still running (phase %q); this whole-graph operation is deferred to protect indexing; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)",
 		w.phase)
 	return env
 }

@@ -1450,8 +1450,16 @@ func (idx *Indexer) runDeferredGoMod() {
 // repo-scoped binding strings; tstypes is stateless; and providers serialize
 // graph mutations on the backend resolve mutex.
 func (idx *Indexer) runDeferredEnrich() {
+	_ = idx.runDeferredEnrichErr()
+}
+
+// runDeferredEnrichErr is runDeferredEnrich reporting whether the required
+// pass failed or stopped partial. Such a pass leaves its pending marker set for
+// a later retry, and the error lets the daemon warmup say it did not complete
+// instead of reporting enrichment done. Skipped (unchanged) repos return nil.
+func (idx *Indexer) runDeferredEnrichErr() error {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
-		return
+		return nil
 	}
 	// Gate the pass to repos that actually changed. The daemon warmup collects
 	// every indexer and enriches them all, but an unchanged repo's persisted
@@ -1464,7 +1472,7 @@ func (idx *Indexer) runDeferredEnrich() {
 			idx.logger.Info("deferred enrichment skipped",
 				zap.String("repo", idx.repoPrefix),
 				zap.String("reason", "unchanged"))
-			return
+			return nil
 		}
 		idx.logger.Info("deferred enrichment forced despite no pending changes",
 			zap.String("repo", idx.repoPrefix))
@@ -1504,7 +1512,7 @@ func (idx *Indexer) runDeferredEnrich() {
 					zap.String("language", language),
 					zap.Int("files", len(files)),
 					zap.Error(err))
-				return
+				return fmt.Errorf("%s: %s enrichment of %d files: %w", idx.repoPrefix, language, len(files), err)
 			}
 			if result != nil {
 				idx.logger.Info("semantic enrichment result",
@@ -1517,7 +1525,7 @@ func (idx *Indexer) runDeferredEnrich() {
 					zap.Float64("coverage", result.CoveragePercent),
 				)
 				if result.Partial {
-					return
+					return fmt.Errorf("%s: %s enrichment of %d files stopped partial", idx.repoPrefix, language, len(files))
 				}
 			}
 		}
@@ -1533,7 +1541,7 @@ func (idx *Indexer) runDeferredEnrich() {
 			// declined, so this does not run.
 			idx.dischargePendingEnrichFrontier(pendingFiles)
 		}
-		return
+		return nil
 	}
 	// A re-parse this run evicted the persisted hover edges of the re-parsed
 	// files, so force the pass past the completion-marker gate — an unchanged
@@ -1571,7 +1579,7 @@ func (idx *Indexer) runDeferredEnrich() {
 	results, partialRepos, err := idx.semanticMgr.EnrichAll(idx.graph, roots, opts)
 	if err != nil {
 		idx.logger.Warn("semantic enrichment failed", zap.Error(err))
-		return
+		return fmt.Errorf("%s: enrichment: %w", idx.repoPrefix, err)
 	}
 	for _, r := range results {
 		idx.logger.Info("semantic enrichment result",
@@ -1602,6 +1610,10 @@ func (idx *Indexer) runDeferredEnrich() {
 		// re-arms the pass on the next start. No-op on a dirty tree / empty sha.
 		idx.semanticMgr.RecordRepoEnrichmentComplete(idx.graph, idx.repoPrefix, sha, dirty)
 	}
+	if partialRepos[idx.repoPrefix] {
+		return fmt.Errorf("%s: enrichment stopped partial", idx.repoPrefix)
+	}
+	return nil
 }
 
 // MaybeSeedPendingEnrich re-arms the deferred-enrichment gate for a repo whose
