@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -218,6 +219,10 @@ type checkoutWarmup struct {
 // warmupRegistry tracks the provider's warm-ups and its interactive
 // compiler loads, which warm-ups yield to.
 type warmupRegistry struct {
+	// startup counts the open daemon startup windows (BeginStartupWarmup).
+	// While one is open a background listing takes the startup lease and
+	// runs a bounded go command.
+	startup atomic.Int32
 	mu      sync.Mutex
 	entries map[string]*checkoutWarmup
 	// loads counts the interactive compiler loads running per module
@@ -473,6 +478,46 @@ func isExecutable(path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
+// preemptListingsLocked cancels the running warm-up listings and export
+// relists over the module directory dir, or over every directory when dir is
+// empty. The caller holds r.mu.
+func (r *warmupRegistry) preemptListingsLocked(dir string) {
+	for _, e := range r.entries {
+		if e.cancel != nil && (dir == "" || filepath.Clean(e.loadDir) == dir) {
+			e.cancel()
+			e.cancel = nil
+			e.status.Preemptions++
+			e.status.State = warmupPreempted
+			r.notifyLocked()
+		}
+	}
+	for relistDir, cancel := range r.relistCancel {
+		if dir == "" || relistDir == dir {
+			cancel()
+			delete(r.relistCancel, relistDir)
+		}
+	}
+}
+
+// acquireStartupListing takes the startup lease for a background listing
+// while a startup window is open, so the listing does not compile beside
+// startup's own enrichment. It returns ctx marked as holding the lease (the
+// listing's go command then runs bounded), or ctx unchanged and a no-op
+// release outside a startup window.
+func (p *Provider) acquireStartupListing(ctx context.Context) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, err
+	}
+	if !p.startupWindow() {
+		return ctx, func() {}, nil
+	}
+	release, err := p.acquireStartupLease(ctx, false)
+	if err != nil {
+		return ctx, nil, err
+	}
+	return withStartupLease(ctx, p), release, nil
+}
+
 // beginCompilerLoad marks an interactive compiler load over the module
 // directory dir: it preempts that directory's running warm-up and export
 // relist, and holds new ones back until the load ends. The returned func
@@ -494,19 +539,7 @@ func (p *Provider) beginCompilerLoad(dir string) func() {
 		r.loads = map[string]int{}
 	}
 	r.loads[dir]++
-	for _, e := range r.entries {
-		if e.cancel != nil && filepath.Clean(e.loadDir) == dir {
-			e.cancel()
-			e.cancel = nil
-			e.status.Preemptions++
-			e.status.State = warmupPreempted
-			r.notifyLocked()
-		}
-	}
-	if cancel := r.relistCancel[dir]; cancel != nil {
-		cancel()
-		delete(r.relistCancel, dir)
-	}
+	r.preemptListingsLocked(dir)
 	r.mu.Unlock()
 	var once sync.Once
 	return func() {
@@ -978,24 +1011,31 @@ func (p *Provider) runWarmup(e *checkoutWarmup) {
 			r.notifyLocked()
 			r.mu.Unlock()
 		}
-		listCtx, stalled := p.backgroundListingDeadline(ctx, !targetedBatch && !escalated)
-		var flags []string
-		if targetedBatch || escalated {
-			flags = targetedWarmupBuildFlags()
-		} else {
-			flags = warmupBuildFlags(listCtx)
-		}
+		// Waiting for the startup lease is not a stalled compile: arm the
+		// stall deadline only once the listing holds it.
+		leaseCtx, releaseListing, err := p.acquireStartupListing(ctx)
 		var (
 			listing *tcListing
-			err     error
+			stall   bool
 		)
-		if listCtx.Err() != nil {
-			err = listCtx.Err()
-		} else {
-			listing, err = p.runListing(listCtx, e.loadDir, batch, flags)
+		if err == nil {
+			listCtx, stalled := p.backgroundListingDeadline(leaseCtx, !targetedBatch && !escalated)
+			var flags []string
+			if targetedBatch || escalated {
+				flags = targetedWarmupBuildFlags()
+			} else {
+				flags = warmupBuildFlags(listCtx)
+			}
+			if listCtx.Err() != nil {
+				err = listCtx.Err()
+			} else {
+				listing, err = p.runListing(listCtx, e.loadDir, batch, flags)
+			}
+			stall = stalled()
+			releaseListing()
 		}
 		preempted := ctx.Err() != nil
-		stall := stalled() && !preempted
+		stall = stall && !preempted
 		cancel()
 		if stall {
 			// A background listing that has not finished within the stall

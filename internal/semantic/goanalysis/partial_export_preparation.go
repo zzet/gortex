@@ -55,6 +55,7 @@ func (p *Provider) PrepareFileExportsContext(ctx context.Context, repoPrefix, re
 		Env:        committedEnv(ctx),
 		BuildFlags: compilerLoadBuildFlags(ctx),
 	}
+	boundStartupCompiler(ctx, p, cfg)
 	load := p.packagesLoad
 	if load == nil {
 		load = packages.Load

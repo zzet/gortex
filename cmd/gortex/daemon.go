@@ -811,6 +811,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 				deferredRetirements.MarkReady()
 			}
 		})
+		// The Go provider runs one bounded compiler at a time from here
+		// through the join of the committed bases started during warmup.
+		releaseStartupCompiler := beginStartupCompilerWindow(startupSemanticProviders(state))
+		defer releaseStartupCompiler()
 		mw, warmup := warmupDaemonStateContext(ctx, state, logger, markReady, controller.startAndAttachWatcher)
 		if !warmup.canFinalize(ctx) {
 			if warmup != nil && warmup.err != nil {
@@ -834,6 +838,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			zap.Int("published", baseReport.published), zap.Int("owner_only", baseReport.ownerOnly),
 			zap.Int("uncommitted", baseReport.uncommitted),
 			zap.Int("failed", baseReport.failed), zap.Error(baseErr))
+		releaseStartupCompiler()
 		if baseErr != nil {
 			logger.Warn("daemon: known committed base preparation incomplete; view builds remain available for recovery", zap.Error(baseErr))
 			if ctx.Err() != nil || baseReport.interrupted {

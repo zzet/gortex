@@ -69,6 +69,10 @@ type Provider struct {
 	// before detached graph apply. Small repos and file-bounded incremental loads do
 	// not take this gate and may use the remaining heavyGate lane.
 	largeGate chan struct{}
+	// startupGate is the startup lease (startup_lease.go): one slot, shared
+	// by startup's own enrichment and, while a startup window is open, the
+	// background listings. Loads for edits and the watcher never take it.
+	startupGate chan struct{}
 	// committed is the committed-tree passes holding compiler admission, and
 	// interactive counts the loads waiting for it that may overtake them
 	// (see acquireHeavy).
@@ -340,7 +344,34 @@ func (p *Provider) ReadsCommittedTree() bool { return true }
 // waits, and a load that finds the admission taken ends the committed passes
 // holding it before it waits. A committed pass that is preempted publishes its generation without
 // the type checker's facts and says so; an edit never waits minutes behind it.
+//
+// Startup's own enrichment (semantic.WithStartupCompile) takes the startup
+// lease before the admission (startup_lease.go); every other load goes
+// straight to the admission.
 func (p *Provider) acquireHeavy(ctx context.Context, large bool) (func(), error) {
+	if !semantic.StartupCompile(ctx) {
+		return p.acquireCompilerAdmission(ctx, large)
+	}
+	// Startup's own enrichment first takes the startup lease, so its
+	// programs compile one at a time without holding any admission an edit
+	// needs while they wait.
+	releaseLease, err := p.acquireStartupLease(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	release, err := p.acquireCompilerAdmission(ctx, large)
+	if err != nil {
+		releaseLease()
+		return nil, err
+	}
+	return func() {
+		release()
+		releaseLease()
+	}, nil
+}
+
+// acquireCompilerAdmission is acquireHeavy's admission to the compiler gates.
+func (p *Provider) acquireCompilerAdmission(ctx context.Context, large bool) (func(), error) {
 	preempt := committedPreempt(ctx)
 	if preempt == nil {
 		p.committed.interactive.Add(1)
@@ -2289,6 +2320,7 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 		Env:        committedEnv(ctx),
 		BuildFlags: compilerLoadBuildFlags(ctx),
 	}
+	boundStartupCompiler(ctx, p, cfg)
 
 	load := p.packagesLoad
 	if load == nil {

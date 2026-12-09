@@ -29,3 +29,22 @@ func EnrichmentAdmissionNodes(ctx context.Context) (nodes int, ok bool) {
 	nodes, ok = ctx.Value(enrichmentAdmissionNodesKey{}).(int)
 	return nodes, ok
 }
+
+type startupCompileKey struct{}
+
+// WithStartupCompile marks ctx as the daemon startup's own enrichment. A
+// compiler-backed provider may bound that work (one compile at a time, a
+// small go command) so startup's CPU and memory peak stays low; loads for
+// edits and the watcher never carry the mark and keep their priority.
+func WithStartupCompile(ctx context.Context) context.Context {
+	return context.WithValue(ctx, startupCompileKey{}, true)
+}
+
+// StartupCompile reports whether ctx carries WithStartupCompile.
+func StartupCompile(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(startupCompileKey{}).(bool)
+	return marked
+}

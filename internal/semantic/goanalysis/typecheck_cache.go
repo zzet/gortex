@@ -528,6 +528,7 @@ func (p *Provider) runListing(ctx context.Context, loadDir string, patterns, bui
 		// declaration positions are restored only from listed checkout files.
 		BuildFlags: noVCSStamping(append(append([]string(nil), buildFlags...), "-trimpath")),
 	}
+	boundStartupCompiler(ctx, p, cfg)
 	load := p.packagesLoad
 	if load == nil {
 		load = packages.Load
@@ -1570,10 +1571,13 @@ func (p *Provider) loadCheckoutProgramCached(ctx context.Context, loadDir, diges
 		}
 		if check.missReason != "" {
 			stats.ValidateMs += time.Since(validateStart).Milliseconds()
-			if !listed && !targetedWaited && (check.missReason == "root_unlisted" || check.missReason == "cold") {
+			if !listed && !targetedWaited && !p.startupLeaseContended(ctx) && (check.missReason == "root_unlisted" || check.missReason == "cold") {
 				// The warm-up is listing this root's package right now
 				// (a dirty or recently touched package): wait for that
 				// listing, bounded, instead of listing it a second time.
+				// Not while the warm-up's listing may be queued for the
+				// startup lease (startupLeaseContended): the pass lists the
+				// root itself.
 				targetedWaited = true
 				st.mu.Unlock()
 				waited, outcome := p.waitTargetedListing(ctx, filepath.Clean(loadDir), plan.rootDirs, targetedWaitBound())

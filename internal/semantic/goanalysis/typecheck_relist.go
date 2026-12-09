@@ -156,24 +156,31 @@ func (p *Provider) runExportRelist(parent context.Context, st *checkoutTypecheck
 				}
 			}
 		}
-		listCtx, stalled := p.backgroundListingDeadline(ctx, !escalated)
-		var flags []string
-		if escalated {
-			flags = targetedWarmupBuildFlags()
-		} else {
-			flags = warmupBuildFlags(listCtx)
-		}
+		// As in runWarmup, the stall deadline starts once the relist holds
+		// the startup lease.
+		leaseCtx, releaseListing, err := p.acquireStartupListing(ctx)
 		var (
 			listing *tcListing
-			err     error
+			stall   bool
 		)
-		if listCtx.Err() != nil {
-			err = listCtx.Err()
-		} else {
-			listing, err = p.runListing(listCtx, dir, patterns, flags)
+		if err == nil {
+			listCtx, stalled := p.backgroundListingDeadline(leaseCtx, !escalated)
+			var flags []string
+			if escalated {
+				flags = targetedWarmupBuildFlags()
+			} else {
+				flags = warmupBuildFlags(listCtx)
+			}
+			if listCtx.Err() != nil {
+				err = listCtx.Err()
+			} else {
+				listing, err = p.runListing(listCtx, dir, patterns, flags)
+			}
+			stall = stalled()
+			releaseListing()
 		}
 		preempted := ctx.Err() != nil
-		stall := stalled() && !preempted
+		stall = stall && !preempted
 		cancel()
 		r.mu.Lock()
 		delete(r.relistCancel, dir)

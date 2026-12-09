@@ -27,6 +27,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/progress"
+	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/serverstack"
 )
@@ -564,6 +565,34 @@ func warmupDaemonState(state *daemonState, logger *zap.Logger, markReady func())
 
 // Production supplies its daemon-owned context and watcher handoff. The
 // background wrapper above remains useful to isolated startup fixtures.
+// startupCompilerWindow is a semantic provider that bounds its compiler work
+// while the daemon starts (the go-types provider).
+type startupCompilerWindow interface{ BeginStartupWarmup() func() }
+
+// startupSemanticProviders is every semantic provider the daemon registered.
+func startupSemanticProviders(state *daemonState) []semantic.Provider {
+	if state == nil || state.indexer == nil || state.indexer.SemanticManager() == nil {
+		return nil
+	}
+	return state.indexer.SemanticManager().AllProviders()
+}
+
+// beginStartupCompilerWindow opens the startup window of every provider that
+// has one and returns the idempotent end of all of them.
+func beginStartupCompilerWindow(providers []semantic.Provider) func() {
+	var ends []func()
+	for _, provider := range providers {
+		if window, ok := provider.(startupCompilerWindow); ok {
+			ends = append(ends, window.BeginStartupWarmup())
+		}
+	}
+	return sync.OnceFunc(func() {
+		for _, end := range ends {
+			end()
+		}
+	})
+}
+
 func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *zap.Logger, markReady func(), startWatcher func(context.Context, *indexer.MultiWatcher) error) (*indexer.MultiWatcher, *warmupTimings) {
 	timings := &warmupTimings{}
 	if state == nil {

@@ -1471,6 +1471,12 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) erro
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
 		return nil
 	}
+	if startup {
+		// Startup's own enrichment: a compiler-backed provider runs it one
+		// bounded compile at a time, leaving edits and the watcher their
+		// priority (semantic.WithStartupCompile).
+		ctx = semantic.WithStartupCompile(ctx)
+	}
 	// Gate the pass to repos that actually changed. The daemon warmup collects
 	// every indexer and enriches them all, but an unchanged repo's persisted
 	// graph already carries its enrichment edges — re-running gopls hover for
@@ -1592,6 +1598,11 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) erro
 		},
 		MinLanguageNodes: semantic.EnrichmentAdmissionFloor(),
 		ApplyGate:        idx.deferredApplyGate,
+	}
+	if startup {
+		// Only the startup mark: the whole-repository pass keeps the
+		// Manager lifecycle as its only cancellation parent.
+		opts.Context = semantic.WithStartupCompile(context.Background())
 	}
 	results, partialRepos, err := idx.semanticMgr.EnrichAll(idx.graph, roots, opts)
 	if err != nil {
