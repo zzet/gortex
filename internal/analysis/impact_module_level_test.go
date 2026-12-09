@@ -16,40 +16,40 @@ type liveImpactReader struct{ graph.Reader }
 // moduleLevelFixture mirrors a Python layout where helpers are used from the
 // top of other scripts:
 //
-//	common.py:  def region_at(x)   def ea_zones(): region_at(0.0)
-//	bestiary.py: EA_ZONES = ea_zones()   def nearest(x): region_at(x)   print(nearest(1.0))
-//	housing.py:  EA_ZONES = ea_zones()
-//	mixed.py:    a module-level reference to ea_zones, then a module-level call
-//	refs.py:     only a module-level reference to ea_zones
+//	common.py:   def rate_at(x)   def all_rates(): rate_at(0.0)
+//	billing.py:  ALL_RATES = all_rates()   def nearest(x): rate_at(x)   print(nearest(1.0))
+//	history.py:  ALL_RATES = all_rates()
+//	mixed.py:    a module-level reference to all_rates, then a module-level call
+//	refs.py:     only a module-level reference to all_rates
 //
 // A module-level call is a `calls` edge from the file node.
 func moduleLevelFixture() ([]*graph.Node, []*graph.Edge) {
 	nodes := []*graph.Node{
 		{ID: "common.py", Kind: graph.KindFile, Name: "common.py", FilePath: "common.py", StartLine: 1, EndLine: 7},
-		{ID: "bestiary.py", Kind: graph.KindFile, Name: "bestiary.py", FilePath: "bestiary.py", StartLine: 1, EndLine: 11},
-		{ID: "housing.py", Kind: graph.KindFile, Name: "housing.py", FilePath: "housing.py", StartLine: 1, EndLine: 4},
+		{ID: "billing.py", Kind: graph.KindFile, Name: "billing.py", FilePath: "billing.py", StartLine: 1, EndLine: 11},
+		{ID: "history.py", Kind: graph.KindFile, Name: "history.py", FilePath: "history.py", StartLine: 1, EndLine: 4},
 		{ID: "mixed.py", Kind: graph.KindFile, Name: "mixed.py", FilePath: "mixed.py", StartLine: 1, EndLine: 5},
 		{ID: "refs.py", Kind: graph.KindFile, Name: "refs.py", FilePath: "refs.py", StartLine: 1, EndLine: 3},
-		{ID: "common.py::region_at", Kind: graph.KindFunction, Name: "region_at", FilePath: "common.py", StartLine: 1, EndLine: 2},
-		{ID: "common.py::ea_zones", Kind: graph.KindFunction, Name: "ea_zones", FilePath: "common.py", StartLine: 5, EndLine: 6},
-		{ID: "bestiary.py::nearest", Kind: graph.KindFunction, Name: "nearest", FilePath: "bestiary.py", StartLine: 6, EndLine: 7},
-		{ID: "bestiary.py::import::common", Kind: graph.KindImport, Name: "common", FilePath: "bestiary.py", StartLine: 1, EndLine: 1},
+		{ID: "common.py::rate_at", Kind: graph.KindFunction, Name: "rate_at", FilePath: "common.py", StartLine: 1, EndLine: 2},
+		{ID: "common.py::all_rates", Kind: graph.KindFunction, Name: "all_rates", FilePath: "common.py", StartLine: 5, EndLine: 6},
+		{ID: "billing.py::nearest", Kind: graph.KindFunction, Name: "nearest", FilePath: "billing.py", StartLine: 6, EndLine: 7},
+		{ID: "billing.py::import::common", Kind: graph.KindImport, Name: "common", FilePath: "billing.py", StartLine: 1, EndLine: 1},
 	}
 	edges := []*graph.Edge{
-		{From: "common.py", To: "common.py::region_at", Kind: graph.EdgeDefines},
-		{From: "common.py", To: "common.py::ea_zones", Kind: graph.EdgeDefines},
-		{From: "bestiary.py", To: "bestiary.py::nearest", Kind: graph.EdgeDefines},
-		{From: "common.py::ea_zones", To: "common.py::region_at", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 6},
-		{From: "bestiary.py::nearest", To: "common.py::region_at", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 7},
-		{From: "bestiary.py", To: "common.py::ea_zones", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
-		{From: "bestiary.py", To: "bestiary.py::nearest", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 10},
-		{From: "housing.py", To: "common.py::ea_zones", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+		{From: "common.py", To: "common.py::rate_at", Kind: graph.EdgeDefines},
+		{From: "common.py", To: "common.py::all_rates", Kind: graph.EdgeDefines},
+		{From: "billing.py", To: "billing.py::nearest", Kind: graph.EdgeDefines},
+		{From: "common.py::all_rates", To: "common.py::rate_at", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 6},
+		{From: "billing.py::nearest", To: "common.py::rate_at", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 7},
+		{From: "billing.py", To: "common.py::all_rates", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+		{From: "billing.py", To: "billing.py::nearest", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 10},
+		{From: "history.py", To: "common.py::all_rates", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
 		// The reference is read first; the later call still makes mixed.py a caller.
-		{From: "mixed.py", To: "common.py::ea_zones", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
-		{From: "mixed.py", To: "common.py::ea_zones", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 4},
+		{From: "mixed.py", To: "common.py::all_rates", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
+		{From: "mixed.py", To: "common.py::all_rates", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 4},
 		// Wiring, not use: neither may enter a tier.
-		{From: "refs.py", To: "common.py::ea_zones", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
-		{From: "bestiary.py::import::common", To: "common.py::ea_zones", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 1},
+		{From: "refs.py", To: "common.py::all_rates", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 2},
+		{From: "billing.py::import::common", To: "common.py::all_rates", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 1},
 	}
 	return nodes, edges
 }
@@ -99,8 +99,8 @@ func sortedIDs(entries []ImpactEntry) []string {
 func TestAnalyzeImpact_ModuleLevelCallerIsDirectDependent(t *testing.T) {
 	for name, r := range moduleLevelReaders(t) {
 		t.Run(name, func(t *testing.T) {
-			got := AnalyzeImpact(r, []string{"common.py::ea_zones"}, nil, nil)
-			want := []string{"bestiary.py", "housing.py", "mixed.py"}
+			got := AnalyzeImpact(r, []string{"common.py::all_rates"}, nil, nil)
+			want := []string{"billing.py", "history.py", "mixed.py"}
 			if ids := sortedIDs(got.ByDepth[1]); !slices.Equal(ids, want) {
 				t.Fatalf("depth 1 = %v, want %v", ids, want)
 			}
@@ -119,11 +119,11 @@ func TestAnalyzeImpact_ModuleLevelCallerIsDirectDependent(t *testing.T) {
 func TestAnalyzeImpact_ModuleLevelCallerPastFirstHop(t *testing.T) {
 	for name, r := range moduleLevelReaders(t) {
 		t.Run(name, func(t *testing.T) {
-			got := AnalyzeImpact(r, []string{"common.py::region_at"}, nil, nil)
-			if ids, want := sortedIDs(got.ByDepth[1]), []string{"bestiary.py::nearest", "common.py::ea_zones"}; !slices.Equal(ids, want) {
+			got := AnalyzeImpact(r, []string{"common.py::rate_at"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"billing.py::nearest", "common.py::all_rates"}; !slices.Equal(ids, want) {
 				t.Fatalf("depth 1 = %v, want %v", ids, want)
 			}
-			if ids, want := sortedIDs(got.ByDepth[2]), []string{"bestiary.py", "housing.py", "mixed.py"}; !slices.Equal(ids, want) {
+			if ids, want := sortedIDs(got.ByDepth[2]), []string{"billing.py", "history.py", "mixed.py"}; !slices.Equal(ids, want) {
 				t.Fatalf("depth 2 = %v, want %v", ids, want)
 			}
 		})
@@ -133,8 +133,8 @@ func TestAnalyzeImpact_ModuleLevelCallerPastFirstHop(t *testing.T) {
 func TestAnalyzeImpact_ModuleLevelCallersAcrossSeeds(t *testing.T) {
 	for name, r := range moduleLevelReaders(t) {
 		t.Run(name, func(t *testing.T) {
-			got := AnalyzeImpact(r, []string{"common.py::ea_zones", "bestiary.py::nearest"}, nil, nil)
-			if ids, want := sortedIDs(got.ByDepth[1]), []string{"bestiary.py", "housing.py", "mixed.py"}; !slices.Equal(ids, want) {
+			got := AnalyzeImpact(r, []string{"common.py::all_rates", "billing.py::nearest"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"billing.py", "history.py", "mixed.py"}; !slices.Equal(ids, want) {
 				t.Fatalf("depth 1 = %v, want %v", ids, want)
 			}
 		})

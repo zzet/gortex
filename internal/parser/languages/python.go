@@ -970,7 +970,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 	// Each imported name also gets its own EdgeImports edge, the
 	// per-binding shape JS/TS and Julia emit. Without it the import line
 	// had no edge to the symbol it names, so find_usages and rename_symbol
-	// left `from common import region_at` out and a rename broke the
+	// left `from common import rate_at` out and a rename broke the
 	// importer. The target is the extern form a call through the same
 	// binding carries (`extern::<mod>.<name>::<name>`), so the resolver
 	// lands both on the same definition. A third-party name it cannot place
