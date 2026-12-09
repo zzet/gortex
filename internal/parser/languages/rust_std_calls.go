@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -90,7 +91,8 @@ func emitRustStdCalls(root *sitter.Node, ranges []funcRange, file string, src []
 				Origin: graph.OriginASTInferred, Meta: map[string]any{"rust_dispatch": via}})
 		}
 	}
-	if hasDisplay {
+	// The capture pass walks every function; it can only match log::warn.
+	if hasDisplay && bytes.Contains(src, []byte("warn")) {
 		m.emitCapturedDisplay(root, emit)
 	}
 	if hasRead {
