@@ -14,7 +14,7 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 	if rustNamedTypeInBinary(crate, caller.FilePath) {
 		return nil
 	}
-	testRoot, integration := rustNamedTypeIntegrationRoot(caller.FilePath)
+	testRoot, integration := rustIntegrationTestRoot(caller.FilePath)
 	if integration {
 		crate, module = testRoot, ""
 	}
@@ -28,9 +28,16 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 			if qualified {
 				raw += "::" + tail
 			}
-			// Relative use paths are crate paths in normal Rust modules.
-			module = ""
+			// Only explicit local qualifiers prove an import in a child module.
+			// A bare head can instead name an external crate. Keep the child
+			// module for self::; crate:: is normalised below.
+			if module != "" && !strings.HasPrefix(raw, "self::") && !strings.HasPrefix(raw, "crate::") {
+				return nil
+			}
 		}
+	}
+	if strings.HasPrefix(raw, rustAbsoluteImport+"::") {
+		return nil
 	}
 	if integration {
 		manifest := g.GetNode(path.Join(crate, "Cargo.toml"))
@@ -95,7 +102,7 @@ func rustNamedTypeInBinary(crate, file string) bool {
 	return ok && (rel == "main.rs" || strings.HasPrefix(rel, "bin/"))
 }
 
-func rustNamedTypeIntegrationRoot(file string) (string, bool) {
+func rustIntegrationTestRoot(file string) (string, bool) {
 	if strings.Contains(file, "/src/") || strings.HasPrefix(file, "src/") {
 		return "", false
 	}

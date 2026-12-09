@@ -31,15 +31,9 @@ func resolveRustAssertedFields(g graph.Store, cands *frameworkPassCandidates) in
 		}
 		if !aliasesBuilt {
 			aliasesBuilt = true
-			// Use the original use spelling for this proof, not a generic
-			// import edge's rewritten destination.
-			aliases = newRustTypeAliasIndexWithPath(g, func(edge *graph.Edge) string {
-				if edge.Meta["rust_use_non_root"] == true {
-					return ""
-				}
-				raw, _ := edge.Meta["rust_source_use_path"].(string)
-				return raw
-			})
+			// Use the original file-root use spelling for this proof, not a
+			// generic import edge's rewritten destination.
+			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
 		}
 		// Recheck previously bound references too: an intermediate field or
 		// return declaration can change while the assertion file is untouched.
