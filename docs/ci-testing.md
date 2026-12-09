@@ -4,10 +4,34 @@ Pull requests normally run every test in each affected Go package, including
 transitive reverse dependencies through ordinary imports, internal test imports,
 and external test imports. A test-only edit still selects its complete package
 and reverse dependents. This is a conservative package trial, not test-name
-selection. Pushes to `main` and manual `workflow_dispatch` runs use the full
-cross-platform suite. Manual runs also retain the extended parser stress gate.
+selection. Pushes to `main`, the nightly run and manual `workflow_dispatch`
+runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
+pieces a plain push leaves to the nightly run. Manual runs also retain the
+extended parser stress gate.
 Pull requests run the macOS test partitions only when they need them; see
 [macOS test partitions on pull requests](#macos-test-partitions-on-pull-requests).
+
+## Deep runs
+
+A full plan is either **deep** or not. Every full plan is deep except a plain
+push to `main`, which leaves out two pieces:
+
+- the macOS `indexer-race` job. Its watcher tests still run natively on macOS
+  in the indexer shards, and under the race detector on Linux;
+- the bench harness packages under `bench/`. `cmd/gortex` still runs in
+  `rest-cli-bench` (Ubuntu, macOS) or `rest` (Windows).
+
+These run in the **nightly** scheduled run (03:17 UTC on `main`), in manual
+`workflow_dispatch` runs, on PRs labelled **`ci:full`**, and whenever
+`CI_FULL_TESTS=true`. A pull request whose affected packages include `bench/`
+or the indexer still runs them as before. `test-selection.json` records the
+decision as `deep`, and the job summary says whether the deep-only work ran.
+
+On plain pushes and affected PRs, the Linux `rest` job also skips
+`internal/citest` and `scripts/ci-result`, because the plan job runs both before
+any test job starts. Deep runs keep them in Linux `rest`, so they still run with
+the race detector and count toward coverage. macOS and Windows always run them
+in `rest`.
 
 ## Force the full suite
 
@@ -61,8 +85,10 @@ test partitions out of its matrix unless one of these holds:
 - The PR asks for the full suite (`ci:full` or `CI_FULL_TESTS=true`), is a
   Dependabot PR, or its changed paths cannot be determined.
 
-Pushes to `main` and manual runs always run the full macOS matrix. The single
-macOS `build-native` compile job runs on every PR either way.
+Pushes to `main`, the nightly run and manual runs always run the macOS test
+partitions; a plain push leaves out only the deep-only `indexer-race` job (see
+[Deep runs](#deep-runs)). The single macOS `build-native` compile job runs on
+every PR either way.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
@@ -129,6 +155,15 @@ produces an explicit full plan; an unexpected planner failure blocks CI. A
 legitimate zero-package plan is explicit and still gets builds, lint and runtime
 smoke checks. It cannot substitute for a failed plan.
 
+## Test build cache
+
+Test jobs restore one Go build and module cache per OS. Only `main` saves it:
+the `mcp` job, which compiles the most test code on every OS, saves a new entry
+on the first push or nightly run of each day (key: OS, architecture, Go
+version, `go.sum` hash and UTC date). A run that was cancelled or never reached
+the test step does not save. Pull requests restore it and never save their own,
+so PR entries cannot evict `main`'s cache.
+
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
@@ -138,8 +173,9 @@ internally and 65 minutes overall. Cold compilation can exhaust the default
 budget before watcher test discovery or leave too little time for MCP retries.
 On Ubuntu and macOS, `rest-cli-bench` gives `cmd/gortex` and every package
 under `bench/` a budget separate from `rest`. Windows runs them in `rest`.
-macOS `indexer-race` has its own budget for watcher race tests. The full
-layout is 18 test jobs, or 11 on a pull request that leaves macOS out.
+macOS `indexer-race` has its own budget for watcher race tests. The deep
+layout is 18 test jobs; a plain push to `main` runs 17 (no `indexer-race`),
+and a pull request that leaves macOS out runs at most 11.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
@@ -149,8 +185,8 @@ The dynamic matrix omits test partitions with no selected packages. Selected
 packages retain all their tests, examples and fuzz seeds, the existing census,
 batching, race/panic/crash handling, rerun rules and failure logs. Linux retains
 race detection and coverage. macOS/Windows retain native execution; whenever the
-indexer is selected, the independent macOS `indexer-race` job runs the
-watcher tests under race detection.
+indexer is selected on a pull request, or in any deep run, the independent macOS
+`indexer-race` job runs the watcher tests under race detection.
 
 A small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and

@@ -1,0 +1,185 @@
+package citest
+
+import (
+	"io"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// A plain push to main leaves out only the macOS watcher race job; every
+// other full plan keeps the complete layout.
+func TestFullMatrixForPushOmitsOnlyTheDarwinRaceJob(t *testing.T) {
+	p, err := LoadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deep := p.fullMatrixFor(true).Include
+	if !slices.Equal(deep, p.FullMatrix().Include) {
+		t.Fatalf("deep layout differs from the complete layout: %v", deep)
+	}
+	push := p.fullMatrixFor(false).Include
+	want := slices.DeleteFunc(slices.Clone(deep), func(row MatrixRow) bool { return row == MatrixRow{"macos-latest", darwinRacePartition} })
+	if !slices.Equal(push, want) || len(push) != len(deep)-1 {
+		t.Fatalf("push layout = %v, want the deep layout without the macOS race job", push)
+	}
+}
+
+func TestPlanDeepTierByEvent(t *testing.T) {
+	f := newFixture(t)
+	head := f.base
+	hasRace := func(m Manifest) bool {
+		return slices.Contains(m.Matrix.Include, MatrixRow{"macos-latest", darwinRacePartition})
+	}
+	for _, tc := range []struct {
+		name  string
+		event Event
+		deep  bool
+	}{
+		{"plain push", Event{Name: "push", Head: head, Ref: "refs/heads/main"}, false},
+		{"push with CI_FULL_TESTS", Event{Name: "push", Head: head, Ref: "refs/heads/main", Full: true}, true},
+		{"nightly", Event{Name: "schedule", Head: head, Ref: "refs/heads/main"}, true},
+		{"manual", Event{Name: "workflow_dispatch", Head: head, Ref: "refs/heads/main"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := f.planner.Plan(t.Context(), tc.event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.Mode != "full" || m.Deep != tc.deep || hasRace(m) != tc.deep || !m.MacOS.Selected {
+				t.Fatalf("mode=%s deep=%t race=%t macOS=%t, want full deep=%t", m.Mode, m.Deep, hasRace(m), m.MacOS.Selected, tc.deep)
+			}
+			if _, err := f.planner.Validate(t.Context(), m, "", nil); err != nil {
+				t.Fatalf("sealed plan does not validate: %v", err)
+			}
+			flipped := m
+			flipped.Deep = !m.Deep
+			if _, err := f.planner.Validate(t.Context(), flipped, "", nil); err == nil {
+				t.Fatal("a manifest whose deep flag changed after sealing validated")
+			}
+			flipped.SHA256 = flipped.Seal()
+			if _, err := f.planner.Validate(t.Context(), flipped, "", nil); err == nil {
+				t.Fatal("a resealed manifest whose deep flag disagrees with its matrix validated")
+			}
+			if summary := m.Summary(); !strings.Contains(summary, "Deep-only work") {
+				t.Fatalf("summary does not report the deep-only work:\n%s", summary)
+			}
+		})
+	}
+
+	labelled := f.planWith(head, "ci:full")
+	if labelled.Mode != "full" || !labelled.Deep || !hasRace(labelled) {
+		t.Fatalf("ci:full must plan a deep full run: mode=%s deep=%t race=%t", labelled.Mode, labelled.Deep, hasRace(labelled))
+	}
+	affected := f.planWith(f.change("leaf/value.go"), macOSLabel)
+	requireAffected(t, affected)
+	if affected.Deep {
+		t.Fatal("an affected plan is never deep")
+	}
+	affected.Deep = true
+	affected.SHA256 = affected.Seal()
+	if _, err := f.planner.Validate(t.Context(), affected, "", nil); err == nil || !strings.Contains(err.Error(), "invalid test selection manifest") {
+		t.Fatalf("a deep affected manifest validated: %v", err)
+	}
+}
+
+// An affected pull request that touches the bench harness still tests it.
+func TestAffectedBenchChangeSelectsTheBenchHarness(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
+	f.commit()
+	f.base = f.git("rev-parse", "HEAD")
+	m := f.plan(f.change("bench/load/value.go"))
+	requireAffected(t, m)
+	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
+		if !slices.Contains(m.Packages[target], "example.org/fixture/bench/load") {
+			t.Fatalf("%s did not select the changed bench package: %v", target, m.Packages[target])
+		}
+	}
+	if !slices.Contains(m.Matrix.Include, MatrixRow{"ubuntu-24.04", restCLIBenchPartition}) {
+		t.Fatalf("the CLI-and-bench job is missing: %v", m.Matrix.Include)
+	}
+}
+
+func TestRestFilterSkipsBenchAndPlanJobPackagesOnlyOnNonDeepRuns(t *testing.T) {
+	p, err := LoadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	module := "example.org/fixture"
+	cli, bench, citest, result, leaf := module+"/cmd/gortex", module+"/bench/load", module+"/internal/citest", module+"/scripts/ci-result", module+"/leaf"
+	large := map[string]string{"indexer": module + "/internal/indexer", "mcp": module + "/internal/mcp", "store": module + "/internal/graph/store_sqlite"}
+	packages := []string{bench, cli, large["indexer"], citest, large["mcp"], large["store"], leaf, result}
+	for _, tc := range []struct {
+		name        string
+		target      string
+		skipBench   bool
+		split       bool
+		rest, owned []string
+	}{
+		{"linux push", "ubuntu-24.04", true, true, []string{leaf}, []string{cli}},
+		{"linux deep", "ubuntu-24.04", false, true, []string{citest, leaf, result}, []string{bench, cli}},
+		{"macOS push", "macos-latest", true, true, []string{citest, leaf, result}, []string{cli}},
+		{"windows push", "windows-latest", true, false, []string{cli, citest, leaf, result}, nil},
+		{"windows deep", "windows-latest", false, false, []string{bench, cli, citest, leaf, result}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := restFilter{module: module, skipBench: tc.skipBench, skipPlanJob: p.targetGOOS(tc.target) == "linux" && tc.skipBench}
+			if got := f.restPackages(packages, large, nil, tc.split); !slices.Equal(got, tc.rest) {
+				t.Errorf("rest = %v, want %v", got, tc.rest)
+			}
+			if !tc.split {
+				return
+			}
+			if got := f.cliBenchPackages(packages, nil); !slices.Equal(got, tc.owned) {
+				t.Errorf("CLI and bench = %v, want %v", got, tc.owned)
+			}
+		})
+	}
+	// Without a selection (a local run) nothing is filtered.
+	if got := (restFilter{module: module}).restPackages(packages, large, nil, false); !slices.Contains(got, bench) || !slices.Contains(got, citest) {
+		t.Fatalf("a local run filtered packages: %v", got)
+	}
+}
+
+// The real runner on the native target: a plain push runs the CLI but not the
+// bench harness; a deep run runs both.
+func TestRunnerPushSkipsTheBenchHarnessAndDeepRunsRunIt(t *testing.T) {
+	target := nativeTarget(t)
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLIFixture")
+	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
+	head := f.commit()
+	partition := restCLIBenchPartition
+	if runtime.GOOS == "windows" {
+		partition = "rest"
+	}
+	const cliTest, benchTest = "rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"
+	for _, tc := range []struct {
+		event string
+		bench bool
+	}{
+		{"push", false},
+		{"schedule", true},
+	} {
+		m, err := f.planner.Plan(t.Context(), Event{Name: tc.event, Head: head, Ref: "refs/heads/main"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		selection := writeManifest(t, f, m)
+		report, err := RunPartition(t.Context(), RunOptions{
+			Root: f.root, Partition: partition, SelectionFile: selection, Target: target,
+			Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.event, err)
+		}
+		if _, ran := report.Durations[cliTest]; !ran {
+			t.Fatalf("%s: the CLI tests did not run: %v", tc.event, report.Durations)
+		}
+		if _, ran := report.Durations[benchTest]; ran != tc.bench {
+			t.Fatalf("%s: bench harness ran=%t, want %t: %v", tc.event, ran, tc.bench, report.Durations)
+		}
+	}
+}

@@ -7,8 +7,15 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   # Run on the merged commit to verify the extended parser regression gate (#991).
   workflow_dispatch:
+  # Nightly deep run on main: the full suite plus the deep-only work a plain
+  # push leaves out (the macOS watcher race job and the bench harness tests).
+  schedule:
+    - cron: '17 3 * * *'
 
 # One group per PR and one per branch. A new push cancels the PR's older run.
+# Nightly and manual runs are deep runs with groups of their own, so a main
+# push never replaces a pending deep run, and a deep run never replaces a
+# pending push.
 # On main a running run always finishes; GitHub keeps one pending run per
 # group, so a newer push replaces only the older run that has not started yet.
 #
@@ -16,7 +23,7 @@ on:
 # other label gets its own group, so it cannot cancel or replace the PR's
 # run, and every job below skips it (see the label gate on each job).
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:macos' && github.event.label.name != 'ci:full' && format('label-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:macos' && github.event.label.name != 'ci:full' && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('nightly-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Match the release builds, including dependency grammars and C++ scanners (#821).
@@ -51,6 +58,7 @@ jobs:
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       mode: ${{ steps.select.outputs.mode }}
+      deep: ${{ steps.select.outputs.deep }}
       has_tests: ${{ steps.select.outputs.has_tests }}
       empty_ok: ${{ steps.select.outputs.empty_ok }}
       macos: ${{ steps.select.outputs.macos }}
@@ -82,7 +90,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Whole selected packages retain the existing census, batching, failure
     # evidence and platform behavior. Full mode gives Ubuntu and macOS
-    # independent CLI-and-bench rows and macOS its own watcher race row.
+    # independent CLI-and-bench rows; deep full runs (nightly, manual, ci:full)
+    # also give macOS its own watcher race row and run the bench harness tests.
     # Cold builds and retries can exhaust the default budget on native macOS indexer and MCP jobs.
     timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}
     strategy:
@@ -93,13 +102,34 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            go.mod
+          # The test build cache is restored and saved below instead: one entry
+          # per OS, refreshed daily from main by the largest test build, never
+          # saved by a pull request.
+          cache: false
+      - name: Locate the Go build and module caches
+        id: gocache
+        shell: bash
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "go=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+      - name: Restore the test build cache
+        id: restore-test-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
+          restore-keys: |
+            go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-
+            go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-selection
       - name: Test
+        id: test
         shell: bash
         env:
           TEST_PARTITION: ${{ matrix.partition }}
@@ -119,6 +149,20 @@ jobs:
         with:
           name: affected-coverage-${{ strategy.job-index }}
           path: coverage.out
+      # Only main saves, once a day per OS, from the mcp job: it compiles the
+      # most test code on every OS. Pull requests restore and never save, so
+      # their entries cannot evict main's.
+      - name: Save the test build cache
+        if: >-
+          !cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' &&
+          github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') &&
+          matrix.partition == 'mcp'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
       - name: Upload test logs
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
