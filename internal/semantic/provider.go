@@ -57,18 +57,11 @@ type ContextFileBatchEnricher interface {
 // (for Go, the dependencies' export data) without loading types or writing any
 // graph state. Manager.EnrichStartupFilesContext runs it under its own deadline
 // before the binding pass, so a cold build cache does not use up the binding
-// pass's semantic.timeout_seconds window.
+// pass's semantic.timeout_seconds window. An implementation must not take the
+// compiler admission its binding loads use: the manager runs one preparation
+// at a time under its own slot, and other loads must not wait behind it.
 type FileBatchExportPreparer interface {
 	PrepareFileExportsContext(ctx context.Context, repoPrefix, repoRoot string, filePaths []string) error
-}
-
-// FileBatchExportAdmission optionally holds one provider admission across the
-// export preparation and the binding pass that follows it, so the binding pass
-// does not queue again behind other loads after its exports are ready. decorate
-// carries the held admission into a stage's context; it does not carry the
-// preparation deadline. release must be called once both stages finish.
-type FileBatchExportAdmission interface {
-	AcquireFileExportAdmission(ctx context.Context) (decorate func(context.Context) context.Context, release func(), err error)
 }
 
 // RepoScopedProvider is an optional interface a Provider MAY implement to

@@ -3,6 +3,7 @@ package semantic
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,21 +14,17 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-type startupAdmissionKey struct{}
-
 // exportStageProvider is a file-batch provider with the optional export
-// preparation and admission capabilities. Each stage records the deadline it
-// ran under and whether it saw the held admission.
+// preparation capability. Each stage records the deadline it ran under.
 type exportStageProvider struct {
-	prepare         func(context.Context) error
-	prepared        int
-	bound           int
-	acquired        int
-	released        int
-	prepareLeft     time.Duration
-	bindLeft        time.Duration
-	bindAdmitted    bool
-	prepareAdmitted bool
+	mu          sync.Mutex
+	prepare     func(context.Context) error
+	prepared    int
+	bound       int
+	active      int // preparations running now
+	maxActive   int
+	prepareLeft []time.Duration
+	bindLeft    time.Duration
 }
 
 func (p *exportStageProvider) Name() string                                      { return "export-stage" }
@@ -39,28 +36,31 @@ func (p *exportStageProvider) EnrichFile(graph.Store, string, string) (*EnrichRe
 	return nil, nil
 }
 
-func (p *exportStageProvider) AcquireFileExportAdmission(context.Context) (func(context.Context) context.Context, func(), error) {
-	p.acquired++
-	return func(ctx context.Context) context.Context {
-		return context.WithValue(ctx, startupAdmissionKey{}, true)
-	}, func() { p.released++ }, nil
-}
-
 func (p *exportStageProvider) PrepareFileExportsContext(ctx context.Context, _, _ string, _ []string) error {
+	p.mu.Lock()
 	p.prepared++
-	p.prepareAdmitted = ctx.Value(startupAdmissionKey{}) != nil
+	p.active++
+	p.maxActive = max(p.maxActive, p.active)
 	if d, ok := ctx.Deadline(); ok {
-		p.prepareLeft = time.Until(d)
+		p.prepareLeft = append(p.prepareLeft, time.Until(d))
 	}
-	if p.prepare != nil {
-		return p.prepare(ctx)
+	prepare := p.prepare
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.active--
+		p.mu.Unlock()
+	}()
+	if prepare != nil {
+		return prepare(ctx)
 	}
 	return nil
 }
 
 func (p *exportStageProvider) EnrichFilesContext(ctx context.Context, _ graph.Store, _, _ string, _ []string) (*EnrichResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.bound++
-	p.bindAdmitted = ctx.Value(startupAdmissionKey{}) != nil
 	if d, ok := ctx.Deadline(); ok {
 		p.bindLeft = time.Until(d)
 	}
@@ -73,6 +73,12 @@ func newExportStageManager(p *exportStageProvider) *Manager {
 	return m
 }
 
+// enrichStartup runs a one-file startup pass; the fake provider ignores the root.
+func enrichStartup(ctx context.Context, _ *testing.T, m *Manager) error {
+	_, err := m.EnrichStartupFilesContext(ctx, graph.New(), "r", "root", "go", []string{"r/a.go"})
+	return err
+}
+
 func TestEnrichStartupFilesPreparesExportsBeforeTheBindingDeadline(t *testing.T) {
 	t.Run("preparation outlasting the semantic timeout leaves binding its full window", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -83,15 +89,11 @@ func TestEnrichStartupFilesPreparesExportsBeforeTheBindingDeadline(t *testing.T)
 			m := newExportStageManager(p)
 			defer func() { _ = m.Close() }()
 
-			_, err := m.EnrichStartupFilesContext(t.Context(), graph.New(), "r", t.TempDir(), "go", []string{"r/a.go"})
-			require.NoError(t, err)
+			require.NoError(t, enrichStartup(t.Context(), t, m))
 			require.Equal(t, 1, p.prepared)
 			require.Equal(t, 1, p.bound)
-			require.Equal(t, startupFileExportTimeout, p.prepareLeft)
+			require.Equal(t, []time.Duration{startupFileExportTimeout}, p.prepareLeft)
 			require.Equal(t, 2*time.Second, p.bindLeft)
-			require.True(t, p.prepareAdmitted && p.bindAdmitted, "one admission spans both stages")
-			require.Equal(t, 1, p.acquired)
-			require.Equal(t, 1, p.released)
 		})
 	})
 
@@ -103,8 +105,56 @@ func TestEnrichStartupFilesPreparesExportsBeforeTheBindingDeadline(t *testing.T)
 		_, err := m.EnrichFiles(graph.New(), "r", t.TempDir(), "go", []string{"r/a.go"})
 		require.NoError(t, err)
 		require.Zero(t, p.prepared)
-		require.Zero(t, p.acquired)
 		require.Equal(t, 1, p.bound)
+	})
+
+	t.Run("preparations run one at a time, each with a full window once admitted", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := &exportStageProvider{prepare: func(context.Context) error {
+				time.Sleep(300 * time.Second) // most of the window, twice over in total
+				return nil
+			}}
+			m := newExportStageManager(p)
+			defer func() { _ = m.Close() }()
+
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			for i := range errs {
+				wg.Go(func() { errs[i] = enrichStartup(t.Context(), t, m) })
+			}
+			wg.Wait()
+			require.NoError(t, errors.Join(errs...), "the queued repository keeps its full window")
+			require.Equal(t, 1, p.maxActive)
+			require.Equal(t, []time.Duration{startupFileExportTimeout, startupFileExportTimeout}, p.prepareLeft)
+			require.Equal(t, 2, p.bound)
+		})
+	})
+
+	t.Run("waiting for a turn is bounded by the caller's context", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			p := &exportStageProvider{prepare: func(context.Context) error {
+				<-release
+				return nil
+			}}
+			m := newExportStageManager(p)
+			defer func() { _ = m.Close() }()
+
+			first := make(chan error, 1)
+			go func() { first <- enrichStartup(t.Context(), t, m) }()
+			synctest.Wait() // the first preparation holds the slot
+
+			waiting, cancel := context.WithCancel(t.Context())
+			second := make(chan error, 1)
+			go func() { second <- enrichStartup(waiting, t, m) }()
+			synctest.Wait()
+			cancel()
+			require.ErrorIs(t, <-second, context.Canceled)
+			require.Equal(t, 1, p.prepared, "the cancelled pass never prepared")
+
+			close(release)
+			require.NoError(t, <-first)
+		})
 	})
 
 	for name, prepare := range map[string]func(context.Context) error{
@@ -126,14 +176,18 @@ func TestEnrichStartupFilesPreparesExportsBeforeTheBindingDeadline(t *testing.T)
 				m := newExportStageManager(p)
 				defer func() { _ = m.Close() }()
 
-				_, err := m.EnrichStartupFilesContext(parent, graph.New(), "r", t.TempDir(), "go", []string{"r/a.go"})
+				err := enrichStartup(parent, t, m)
 				require.Error(t, err)
 				require.Zero(t, p.bound)
-				require.Equal(t, 1, p.released, "a failed stage returns its admission")
 				require.NoError(t, parent.Err(), "the stage deadline is local to the pass")
 				if name != "failure" {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 				}
+
+				p.mu.Lock()
+				p.prepare = nil
+				p.mu.Unlock()
+				require.NoError(t, enrichStartup(parent, t, m), "a failed preparation frees the slot")
 			})
 		})
 	}

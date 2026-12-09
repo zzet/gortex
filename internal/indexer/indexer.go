@@ -1454,7 +1454,7 @@ func (idx *Indexer) runDeferredGoMod() {
 // repo-scoped binding strings; tstypes is stateless; and providers serialize
 // graph mutations on the backend resolve mutex.
 func (idx *Indexer) runDeferredEnrich() {
-	_ = idx.runDeferredEnrichErr(false)
+	_ = idx.runDeferredEnrichErr(context.Background(), false)
 }
 
 // runDeferredEnrichErr is runDeferredEnrich reporting whether the required
@@ -1465,7 +1465,9 @@ func (idx *Indexer) runDeferredEnrich() {
 // startup selects the daemon-startup form of a file-frontier pass: a provider
 // that can prepare its compiled exports does so first, under its own deadline,
 // so a cold build cache does not use up the binding pass's semantic timeout.
-func (idx *Indexer) runDeferredEnrichErr(startup bool) error {
+// ctx bounds that startup pass (the daemon cancels it on shutdown); a
+// cancelled pass fails and keeps its pending marker like any other failure.
+func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) error {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
 		return nil
 	}
@@ -1514,7 +1516,7 @@ func (idx *Indexer) runDeferredEnrichErr(startup bool) error {
 			var result *semantic.EnrichResult
 			var err error
 			if startup {
-				result, err = idx.semanticMgr.EnrichStartupFilesContext(context.Background(),
+				result, err = idx.semanticMgr.EnrichStartupFilesContext(ctx,
 					idx.graph, idx.repoPrefix, idx.rootPath, language, files)
 			} else {
 				result, err = idx.semanticMgr.EnrichFiles(

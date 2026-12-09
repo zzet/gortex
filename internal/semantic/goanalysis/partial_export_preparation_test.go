@@ -57,23 +57,44 @@ func TestPrepareFileExportsMatchesThePartialBindingLoad(t *testing.T) {
 	require.Contains(t, prepare.pkgs[0].Imports, "example.com/exports/dep")
 }
 
-// A startup file pass holds its admission across both stages: a context the
-// admission decorated is admitted at once, while another load still waits.
-func TestFileExportAdmissionSpansBothStages(t *testing.T) {
+// Given a startup export preparation still compiling and a single compiler
+// admission, when a watcher file pass loads another batch, then it is admitted
+// and finishes at once: the export stage holds no admission, so watcher and
+// edit loads never queue behind a cold compile.
+func TestWatcherFileLoadIsNotBlockedByStartupExportPreparation(t *testing.T) {
+	root := resolvedTempDir(t)
+	writeGoMod(t, root, "example.com/exports")
+	writeFile(t, root, "dep/dep.go", "package dep\n\ntype W struct{}\n")
+	writeFile(t, root, "app/app.go", "package app\n\nimport \"example.com/exports/dep\"\n\nfunc A() { w := dep.W{}; _ = w }\n")
+
 	provider := newTestProvider(t)
 	t.Cleanup(func() { require.NoError(t, provider.Close()) })
 	provider.heavyGate = make(chan struct{}, 1) // one admission, whatever the host memory
+	compiling := make(chan struct{})
+	finishCompile := make(chan struct{})
+	provider.packagesLoad = func(cfg *packages.Config, patterns ...string) ([]*packages.Package, error) {
+		if cfg.Mode&packages.NeedExportFile != 0 {
+			close(compiling)
+			select {
+			case <-finishCompile:
+			case <-cfg.Context.Done():
+				return nil, cfg.Context.Err()
+			}
+		}
+		return packages.Load(cfg, patterns...)
+	}
 
-	decorate, release, err := provider.AcquireFileExportAdmission(t.Context())
-	require.NoError(t, err)
-	defer release()
+	prepared := make(chan error, 1)
+	go func() {
+		prepared <- provider.PrepareFileExportsContext(t.Context(), "", root, []string{"app/app.go"})
+	}()
+	<-compiling
 
-	held, err := provider.acquireHeavy(decorate(t.Context()), false)
-	require.NoError(t, err, "the stage reuses the held admission")
-	held()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	_, err = provider.acquireHeavy(ctx, false)
-	require.ErrorIs(t, err, context.DeadlineExceeded, "another load still waits for the admission")
+	_, err := provider.EnrichFilesContext(ctx, graph.New(), "", root, []string{"dep/dep.go"})
+	require.NoError(t, err, "the watcher load must not wait for the export stage")
+
+	close(finishCompile)
+	require.NoError(t, <-prepared)
 }

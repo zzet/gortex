@@ -787,7 +787,7 @@ func (mi *MultiIndexer) BeginDeferredPasses(ctx context.Context, applyGate <-cha
 
 // The lanes-held route receives only completed cold indexers already covered
 // by the caller's mutation lanes; the public route coordinates each indexer.
-func (mi *MultiIndexer) beginDeferredPasses(_ context.Context, applyGate <-chan struct{}, indexers []*Indexer, lanesHeld bool) *DeferredPassesRun {
+func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-chan struct{}, indexers []*Indexer, lanesHeld bool) *DeferredPassesRun {
 	indexers = append([]*Indexer(nil), indexers...)
 	sort.Slice(indexers, func(i, j int) bool {
 		return indexers[i].repoPrefix < indexers[j].repoPrefix
@@ -868,7 +868,9 @@ func (mi *MultiIndexer) beginDeferredPasses(_ context.Context, applyGate <-chan 
 	go func() {
 		defer close(run.poolDone)
 		// Written before poolDone closes; FinishTailResult reads it after Wait.
-		run.enrichErr = mi.runDeferredEnrichPoolErr(run.workIndexers)
+		// ctx (the daemon warmup's) bounds only the enrichment work, so a
+		// shutdown during a cold startup compile cancels it promptly.
+		run.enrichErr = mi.runDeferredEnrichPoolErr(ctx, run.workIndexers)
 	}()
 	return run
 }
@@ -2517,12 +2519,12 @@ func (mi *MultiIndexer) RunDeferredGoModAll() {
 // Everything else — LSP sweeps, tree-sitter type providers, the other
 // languages of the same repo — flows through the pool lanes.
 func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
-	_ = mi.runDeferredEnrichPoolErr(indexers)
+	_ = mi.runDeferredEnrichPoolErr(context.Background(), indexers)
 }
 
 // runDeferredEnrichPoolErr is runDeferredEnrichPool returning every repo's
 // failed or partial required pass, joined.
-func (mi *MultiIndexer) runDeferredEnrichPoolErr(indexers []*Indexer) error {
+func (mi *MultiIndexer) runDeferredEnrichPoolErr(ctx context.Context, indexers []*Indexer) error {
 	if len(indexers) == 0 {
 		return nil
 	}
@@ -2589,7 +2591,7 @@ func (mi *MultiIndexer) runDeferredEnrichPoolErr(indexers []*Indexer) error {
 		laneMu.Unlock()
 		// The pool runs only for the daemon warmup's deferred passes, so a
 		// file frontier takes the startup form (exports prepared first).
-		err := idx.runDeferredEnrichErr(true)
+		err := idx.runDeferredEnrichErr(ctx, true)
 		laneMu.Lock()
 		delete(lanes, lane)
 		if err != nil {

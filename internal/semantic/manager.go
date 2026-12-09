@@ -136,6 +136,12 @@ type Manager struct {
 	closeOnce       sync.Once
 	closeDone       chan struct{}
 	closeErr        error
+
+	// startupExportSlot admits one startup export preparation at a time,
+	// across every repository. It is separate from any provider's compiler
+	// admission, so watcher and edit loads never queue behind a cold compile.
+	startupExportOnce sync.Once
+	startupExportSlot chan struct{}
 }
 
 // NewManager creates a Manager from configuration.
@@ -1530,11 +1536,13 @@ const startupFileExportTimeout = 480 * time.Second
 
 // EnrichStartupFilesContext is the daemon-startup form of EnrichFiles. When the
 // primary provider implements FileBatchExportPreparer it first prepares the
-// file batch's compiled exports under startupFileExportTimeout, and only then
-// starts the semantic.timeout_seconds deadline for the binding pass. Without
-// that split, the binding deadline also had to cover a cold `go list -export`
-// compile, and the startup pass stopped partial. ctx should carry no binding
-// deadline of its own: this method adds it.
+// file batch's compiled exports (one repository at a time, each with its own
+// startupFileExportTimeout once its turn comes), and only then starts the
+// semantic.timeout_seconds deadline for the binding pass. Without that split,
+// the binding deadline also had to cover a cold `go list -export` compile, and
+// the startup pass stopped partial. ctx bounds the whole pass, including the
+// wait for a preparation turn; it should carry no binding deadline of its own:
+// this method adds it.
 func (m *Manager) EnrichStartupFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
 	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, true)
 }
@@ -1574,15 +1582,10 @@ func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	if provider, ok := m.selectProviders()[language]; ok && provider.Available() {
 		primaryProvider = provider
 	}
-	releaseAdmission := func() {}
 	if startup {
-		bindCtx, release, err := m.prepareStartupFileExports(ctx, primaryProvider, repoPrefix, repoRoot, language, files)
-		if err != nil {
+		if err := m.prepareStartupFileExports(ctx, primaryProvider, repoPrefix, repoRoot, language, files); err != nil {
 			return nil, err
 		}
-		releaseAdmission = sync.OnceFunc(release)
-		defer releaseAdmission()
-		ctx = bindCtx
 		if m.config.TimeoutSeconds > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, time.Duration(m.config.TimeoutSeconds)*time.Second)
@@ -1614,8 +1617,6 @@ func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	if primaryProvider != nil {
 		primary, primaryErr = run(primaryProvider)
 	}
-	// The startup admission covers the primary provider's two stages only.
-	releaseAdmission()
 
 	// Supplemental providers preserve EnrichAll parity. Each receives one
 	// batched call when supported, otherwise one repo call for a multi-file
@@ -1652,34 +1653,30 @@ func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPre
 }
 
 // prepareStartupFileExports runs the export-preparation stage of a startup file
-// pass under its own deadline, derived from ctx. It returns the context the
-// binding stage must use (carrying a held admission when the provider offers
-// one, never the preparation deadline) and the release for that admission. A
-// provider without the capability is a no-op.
-func (m *Manager) prepareStartupFileExports(ctx context.Context, provider Provider, repoPrefix, repoRoot, language string, files []string) (context.Context, func(), error) {
-	noop := func() {}
+// pass. It waits for the manager's startup export slot under ctx alone, so a
+// repository queued behind another one's cold compile keeps its full
+// preparation window, then prepares under startupFileExportTimeout. It takes no
+// provider compiler admission: the binding stage takes that afterwards, as any
+// file pass does. A provider without the capability is a no-op.
+func (m *Manager) prepareStartupFileExports(ctx context.Context, provider Provider, repoPrefix, repoRoot, language string, files []string) error {
 	preparer, ok := provider.(FileBatchExportPreparer)
 	if !ok {
-		return ctx, noop, nil
+		return nil
 	}
+	slot := m.startupExportGate()
+	queued := time.Now()
+	select {
+	case slot <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("prepare file exports: %w", ctx.Err())
+	}
+	defer func() { <-slot }()
+	wait := time.Since(queued)
+
 	prepareCtx, cancel := context.WithTimeout(ctx, startupFileExportTimeout)
 	defer cancel()
 	started := time.Now()
-	release := noop
-	var err error
-	if admission, ok := provider.(FileBatchExportAdmission); ok {
-		var decorate func(context.Context) context.Context
-		decorate, release, err = admission.AcquireFileExportAdmission(prepareCtx)
-		if err == nil {
-			prepareCtx = decorate(prepareCtx)
-			ctx = decorate(ctx)
-		} else {
-			release = noop
-		}
-	}
-	if err == nil {
-		err = preparer.PrepareFileExportsContext(prepareCtx, repoPrefix, repoRoot, files)
-	}
+	err := preparer.PrepareFileExportsContext(prepareCtx, repoPrefix, repoRoot, files)
 	if err == nil {
 		// A preparer that returns nil after its deadline did not finish.
 		err = prepareCtx.Err()
@@ -1688,14 +1685,19 @@ func (m *Manager) prepareStartupFileExports(ctx context.Context, provider Provid
 		zap.String("provider", provider.Name()),
 		zap.String("language", language),
 		zap.Int("files", len(files)),
+		zap.Duration("slot_wait", wait),
 		zap.Duration("elapsed", time.Since(started)),
 		zap.Error(err),
 	)
 	if err != nil {
-		release()
-		return nil, nil, fmt.Errorf("prepare file exports: %w", err)
+		return fmt.Errorf("prepare file exports: %w", err)
 	}
-	return ctx, release, nil
+	return nil
+}
+
+func (m *Manager) startupExportGate() chan struct{} {
+	m.startupExportOnce.Do(func() { m.startupExportSlot = make(chan struct{}, 1) })
+	return m.startupExportSlot
 }
 
 // selectProviders returns the highest-priority available provider per language.

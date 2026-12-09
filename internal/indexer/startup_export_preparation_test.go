@@ -27,6 +27,10 @@ type coldExportProvider struct {
 	prepares  int
 	binds     int
 	bindAfter time.Duration // binding deadline left when the binding pass began
+	// blockPrepare makes preparation wait for its context, announcing entry
+	// on entered, so a test can cancel a startup pass mid-compile.
+	blockPrepare bool
+	entered      chan struct{}
 }
 
 func (p *coldExportProvider) Name() string        { return "cold-export" }
@@ -41,6 +45,14 @@ func (p *coldExportProvider) EnrichFile(graph.Store, string, string) (*semantic.
 }
 
 func (p *coldExportProvider) PrepareFileExportsContext(ctx context.Context, _, _ string, _ []string) error {
+	p.mu.Lock()
+	block := p.blockPrepare
+	p.mu.Unlock()
+	if block {
+		close(p.entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	select {
 	case <-time.After(p.compile):
 	case <-ctx.Done():
@@ -102,7 +114,7 @@ func TestStartupDeferredEnrichCompilesExportsOutsideBindingTimeout(t *testing.T)
 		idx.markPendingEnrichFiles([]string{"r/main.go"})
 
 		mi := newEmptyMultiIndexer(t, g)
-		require.NoError(t, mi.runDeferredEnrichPoolErr([]*Indexer{idx}),
+		require.NoError(t, mi.runDeferredEnrichPoolErr(t.Context(), []*Indexer{idx}),
 			"the startup file pass must not spend its binding timeout compiling exports")
 
 		assert.Equal(t, 1, provider.prepares, "exports are prepared once, before binding")
@@ -113,20 +125,19 @@ func TestStartupDeferredEnrichCompilesExportsOutsideBindingTimeout(t *testing.T)
 	})
 }
 
-// The watcher's deferred pass keeps the plain file entry point: its build
-// cache is warm after startup, so it never pays for a separate export stage.
-func TestWatcherDeferredEnrichDoesNotPrepareExports(t *testing.T) {
-	provider := &coldExportProvider{}
+// newColdExportIndexer wires one repository with a pending one-file Go
+// frontier to a manager whose only Go provider is p.
+func newColdExportIndexer(t *testing.T, p *coldExportProvider) (*Indexer, *semantic.Manager) {
+	t.Helper()
 	manager := semantic.NewManager(semantic.Config{
 		Enabled:        true,
 		TimeoutSeconds: 2,
 		Providers: []semantic.ProviderConfig{{
-			Name: provider.Name(), Languages: provider.Languages(), Priority: 1, Enabled: true,
+			Name: p.Name(), Languages: p.Languages(), Priority: 1, Enabled: true,
 		}},
 	}, zap.NewNop())
 	t.Cleanup(func() { _ = manager.Close() })
-	manager.RegisterProvider(provider)
-
+	manager.RegisterProvider(p)
 	g := graph.New()
 	idx := New(g, newTestRegistry(), config.Default().Index, zap.NewNop())
 	idx.SetRepoPrefix("r")
@@ -137,6 +148,54 @@ func TestWatcherDeferredEnrichDoesNotPrepareExports(t *testing.T) {
 		FilePath: "r/main.go", Language: "go", RepoPrefix: "r",
 	})
 	idx.markPendingEnrichFiles([]string{"r/main.go"})
+	return idx, manager
+}
+
+// Given a startup deferred pass compiling exports for a cold build cache, when
+// the daemon cancels the warmup context (a stop during startup), then the pass
+// returns promptly with the cancellation, keeps the frontier pending, and
+// frees the export slot for the next startup pass.
+func TestStartupDeferredEnrichStopsOnWarmupCancel(t *testing.T) {
+	provider := &coldExportProvider{blockPrepare: true, entered: make(chan struct{})}
+	idx, manager := newColdExportIndexer(t, provider)
+	mi := newEmptyMultiIndexer(t, idx.graph)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run := mi.beginDeferredPasses(ctx, nil, []*Indexer{idx}, true)
+	select {
+	case <-provider.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("export preparation never started")
+	}
+	cancel()
+	done := make(chan DeferredPassesResult, 1)
+	go func() { done <- run.FinishTailResult() }()
+	var result DeferredPassesResult
+	select {
+	case result = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the startup pass did not stop after the warmup context was cancelled")
+	}
+	require.ErrorIs(t, result.EnrichErr, context.Canceled)
+	assert.Zero(t, provider.binds, "a cancelled preparation does not bind")
+	assert.True(t, idx.pendingEnrich.Load(), "the cancelled frontier stays pending")
+
+	provider.mu.Lock()
+	provider.blockPrepare = false
+	provider.mu.Unlock()
+	again, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	_, err := manager.EnrichStartupFilesContext(again, idx.graph, "r", idx.rootPath, "go", []string{"r/main.go"})
+	require.NoError(t, err, "the cancelled pass released the export slot")
+	assert.Equal(t, 1, provider.prepares)
+}
+
+// The watcher's deferred pass keeps the plain file entry point: its build
+// cache is warm after startup, so it never pays for a separate export stage.
+func TestWatcherDeferredEnrichDoesNotPrepareExports(t *testing.T) {
+	provider := &coldExportProvider{}
+	idx, _ := newColdExportIndexer(t, provider)
 
 	idx.runDeferredEnrich()
 

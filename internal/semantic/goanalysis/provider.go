@@ -341,9 +341,6 @@ func (p *Provider) ReadsCommittedTree() bool { return true }
 // holding it before it waits. A committed pass that is preempted publishes its generation without
 // the type checker's facts and says so; an edit never waits minutes behind it.
 func (p *Provider) acquireHeavy(ctx context.Context, large bool) (func(), error) {
-	if heldStartupFileAdmission(ctx, p) {
-		return func() {}, nil
-	}
 	preempt := committedPreempt(ctx)
 	if preempt == nil {
 		p.committed.interactive.Add(1)
