@@ -93,6 +93,8 @@ type IndexResult struct {
 	// ReparsedFiles are absolute paths successfully reparsed by this pass.
 	// Unlike StaleFileCount, this is per-file evidence, not discovery work.
 	ReparsedFiles []string `json:"-"`
+	// EvictedFiles are absolute paths whose deletion the pass applied.
+	EvictedFiles []string `json:"-"`
 	// QuarantinedFiles is the number of files held in the parser
 	// crash-isolation quarantine after this pass — files that
 	// SIGSEGV'd / hung / panicked the parser and were skipped with a
@@ -8242,6 +8244,15 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// reaching the scoped path). The scope is all we know about.
 		fileCount = len(diskFiles)
 	}
+	// Deletion errors leave via batchRefusal above; only the applied
+	// eviction set becomes evidence for downstream freshness repair.
+	var evictedFiles []string
+	if len(deletedFiles) > 0 {
+		evictedFiles = make([]string, len(deletedFiles))
+		for i, rel := range deletedFiles {
+			evictedFiles[i] = filepath.Join(absRoot, filepath.FromSlash(rel))
+		}
+	}
 	result := &IndexResult{
 		NodeCount:           nodes,
 		EdgeCount:           edges,
@@ -8250,6 +8261,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		DeletedFileCount:    len(deletedFiles),
 		FailedFiles:         failedFiles,
 		ReparsedFiles:       reparsedFiles,
+		EvictedFiles:        evictedFiles,
 		DurationMs:          time.Since(start).Milliseconds(),
 		DerivedInvalidation: invalidation,
 		CountsCached:        countsCached,

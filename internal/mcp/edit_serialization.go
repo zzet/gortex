@@ -86,7 +86,7 @@ type mutationReceipt struct {
 	checkoutID                 string
 	checkoutIncarnation        string
 	barrierRecoveredGeneration uint64
-	reconciled                 bool // a later scoped reparse repaired this generationless failure
+	reconciled                 bool // a later publication repaired this generationless failure
 	// viewPin is the requesting call's hold on the view the admitted work was
 	// admitted against. Publication runs on a coordinator or watcher loop the
 	// request does not wait for, so the request's own lease is long gone by
@@ -523,6 +523,13 @@ func (s *Server) resolveReindexedPathReceipts(reindexedPath string, eligible map
 		}
 		receipt.mu.Lock()
 		if receipt.completed && (receipt.result.Err != nil || !receipt.result.Reindexed) {
+			if receipt.generation == 0 {
+				// A batch member's terminal outcome is historical, not a
+				// verdict on the path repaired by this reindex.
+				receipt.reconciled = true
+				receipt.mu.Unlock()
+				return true
+			}
 			// The repaired result deliberately carries no DerivedFanout: the
 			// pass that repaired this path was a different mutation, and its
 			// bounded-derived verdict is not this receipt's to publish. The

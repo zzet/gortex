@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -118,6 +119,11 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 			require.Nil(t, store.GetNode("fixture/frontier_a.go::AfterA"))
 			require.Nil(t, store.GetNode("fixture/frontier_b.go::AfterB"))
 
+			// The watcher starts idle: it has no tier for already-admitted work.
+			s.SetWatcher(&watchedTierFixture{})
+			label := s.freshnessFor(t.Context(), "relations", nil, []string{a})
+			require.Equal(t, "pending", label.state)
+			require.Equal(t, []string{"fixture/frontier_a.go"}, label.files)
 			openGate()
 			require.Eventually(t, func() bool {
 				// Prove the journal settles without a status call re-admitting work.
@@ -126,6 +132,7 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 			}, 2*time.Second, 5*time.Millisecond)
 			require.NotNil(t, store.GetNode("fixture/frontier_a.go::AfterA"))
 			require.NotNil(t, store.GetNode("fixture/frontier_b.go::AfterB"))
+			require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{a}).files)
 		})
 	}
 }
@@ -212,6 +219,13 @@ func (e batchFailingExtractor) Extract(path string, src []byte) (*parser.Extract
 }
 
 func TestAtomicBatchWatcherlessPartialFailureAndRepair(t *testing.T) {
+	for _, repair := range []string{"edit", "delete", "explicit_reindex"} {
+		t.Run(repair, func(t *testing.T) { testAtomicBatchWatcherlessRepair(t, repair) })
+	}
+}
+
+func testAtomicBatchWatcherlessRepair(t *testing.T, repair string) {
+	t.Helper()
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 	reg := parser.NewRegistry()
 	reg.Register(batchFailingExtractor{languages.NewGoExtractor()})
@@ -243,12 +257,31 @@ func TestAtomicBatchWatcherlessPartialFailureAndRepair(t *testing.T) {
 	require.NotNil(t, s.graph.GetNode("main.go::HealthyAfter"))
 	require.Equal(t, "failed", s.freshnessFor(t.Context(), "relations", nil, []string{bad}).state)
 
-	second, err := s.runBatchTransaction(t.Context(), []batchEditItem{
-		atomicFileEdit(bad, "func BrokenAfter()", "func RepairedAfter()"),
-	}, "repair-watcherless")
-	require.NoError(t, err)
-	require.Equal(t, "fresh", second.GraphStatus)
-	require.NotNil(t, s.graph.GetNode("bad.go::RepairedAfter"))
+	switch repair {
+	case "edit":
+		second, err := s.runBatchTransaction(t.Context(), []batchEditItem{
+			atomicFileEdit(bad, "func BrokenAfter()", "func RepairedAfter()"),
+		}, "repair-watcherless")
+		require.NoError(t, err)
+		require.Equal(t, "fresh", second.GraphStatus)
+		require.NotNil(t, s.graph.GetNode("bad.go::RepairedAfter"))
+	case "delete":
+		require.NotEmpty(t, s.graph.GetFileNodes("bad.go"), "the failed file has graph rows to evict")
+		second, err := s.runBatchTransaction(t.Context(), []batchEditItem{{Op: "delete_file", Path: bad}}, "delete-watcherless")
+		require.NoError(t, err)
+		require.Equal(t, "committed", second.DiskStatus)
+		require.Equal(t, "fresh", second.GraphStatus)
+		require.NoFileExists(t, bad)
+		require.Empty(t, s.graph.GetFileNodes("bad.go"))
+	case "explicit_reindex":
+		bumpFile(t, bad, "package main\nfunc RepairedAfter() {}\n")
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"paths": []any{bad}}
+		res, err := s.handleReindexRepository(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, 1, decodeReindexResult(t, res).StaleFileCount)
+		require.NotNil(t, s.graph.GetNode("bad.go::RepairedAfter"))
+	}
 	require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{bad}).state)
 	historical, err := s.batchTransactionStatus(t.Context(), first.TransactionID)
 	require.NoError(t, err)

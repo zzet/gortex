@@ -97,7 +97,7 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 			}
 			if err == nil && !result.ResolutionWriteRefused {
 				for _, prior := range priorFailures {
-					if failures[prior.path] == nil && slices.Contains(result.ReparsedFiles, prior.path) {
+					if failures[prior.path] == nil && (slices.Contains(result.ReparsedFiles, prior.path) || slices.Contains(result.EvictedFiles, prior.path)) {
 						prior.mu.Lock()
 						prior.reconciled = true
 						prior.mu.Unlock()
