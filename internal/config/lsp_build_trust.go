@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // GlobalLSPConfig is the lsp block of ~/.gortex/config.yaml.
@@ -51,8 +53,9 @@ func (t LSPBuildTrust) Trusts(root string, names ...string) bool {
 	if root == "" {
 		return false
 	}
+	cleanRoot := cleanTrustRoot(root)
 	for _, p := range t.Projects {
-		if p.Root == "" || !pathWithin(cleanTrustRoot(p.Root), root) {
+		if p.Root == "" || !pathWithin(cleanTrustRoot(p.Root), cleanRoot) {
 			continue
 		}
 		if len(p.Servers) == 0 || lspTrustListMatches(p.Servers, names) {
@@ -77,10 +80,14 @@ func lspTrustListMatches(list, names []string) bool {
 	return false
 }
 
-// pathWithin reports whether p is root or lies below it.
+// pathWithin reports whether p is root or lies below it, using the host
+// filesystem's case-folding policy (case-insensitive on darwin and windows,
+// overridable via GORTEX_CASE_SENSITIVE_PATHS).
 func pathWithin(root, p string) bool {
-	rel, err := filepath.Rel(root, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+	if root == "" || p == "" {
+		return false
+	}
+	return pathkey.HasPathPrefix(p, root)
 }
 
 // cleanTrustRoot makes a configured root absolute and symlink-resolved, so it
@@ -140,7 +147,7 @@ func (gc *GlobalConfig) SetLSPBuildTrustReport(mode, root string) ([]string, err
 		}
 		r := cleanTrustRoot(root)
 		bt.Global = nil
-		drop(func(entry string) bool { return entry == r })
+		drop(func(entry string) bool { return pathkey.EqualPaths(entry, r) })
 		removed = nil // replaced by the new entry, not removed
 		bt.Projects = append(bt.Projects, LSPBuildTrustProject{Root: r})
 	case LSPBuildTrustModeGlobal:

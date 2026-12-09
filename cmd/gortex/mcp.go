@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/savings"
+	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/server"
 	"github.com/zzet/gortex/internal/server/hub"
 	"github.com/zzet/gortex/internal/serverstack"
@@ -364,6 +365,7 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	lsp.SetUserConfigPath(cfgFile)
 	// Resolve the embedded semantic decision: --no-semantic forces off,
 	// --semantic forces on, otherwise semantic.enabled in config decides.
 	cfg.Semantic.Enabled = !mcpNoSemantic && (mcpSemantic || cfg.Semantic.Enabled)

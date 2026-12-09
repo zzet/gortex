@@ -52,7 +52,7 @@ func validLSPBuildTrustMode(mode string) bool {
 // currentLSPBuildTrust returns the user config's setting for root, "off"
 // when the config cannot be read.
 func currentLSPBuildTrust(root string) string {
-	gc, err := config.LoadGlobal()
+	gc, err := config.LoadGlobal(cfgFile)
 	if err != nil || gc == nil {
 		return config.LSPBuildTrustModeOff
 	}
@@ -69,7 +69,7 @@ func applyLSPBuildTrust(w io.Writer, mode, root string, dryRun bool) error {
 	if abs, err := filepath.Abs(root); err == nil {
 		root = abs
 	}
-	gc, err := config.LoadGlobal()
+	gc, err := config.LoadGlobal(cfgFile)
 	if err != nil {
 		return err
 	}

@@ -112,6 +112,35 @@ func TestConfigLSPBuildTrustCommand(t *testing.T) {
 	assert.Contains(t, run("status", repo), ": off")
 }
 
+// TestConfigLSPBuildTrustCommand_CustomConfigPath verifies that --config
+// directs `gortex config lsp-build-trust` to the specified config file rather
+// than the default user config path.
+func TestConfigLSPBuildTrustCommand_CustomConfigPath(t *testing.T) {
+	defaultCfg := isolateUserConfig(t)
+	customCfg := filepath.Join(t.TempDir(), "daemon.yaml")
+	prevCfgFile := cfgFile
+	cfgFile = customCfg
+	t.Cleanup(func() { cfgFile = prevCfgFile })
+
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	configLSPBuildTrustCmd.SetOut(&out)
+	require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, []string{"project", repo}))
+	assert.Contains(t, out.String(), customCfg)
+	assert.NoFileExists(t, defaultCfg, "default user config must not be written when --config is set")
+
+	gc, err := config.LoadGlobal(customCfg)
+	require.NoError(t, err)
+	assert.Equal(t, config.LSPBuildTrustModeProject, gc.LSPBuildTrustMode(repo))
+
+	out.Reset()
+	configLSPBuildTrustCmd.SetOut(&out)
+	require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, []string{"status", repo}))
+	assert.Contains(t, out.String(), ": project")
+}
+
 // TestInitRejectsUnknownLSPBuildTrust: the flag accepts only the three modes.
 func TestInitRejectsUnknownLSPBuildTrust(t *testing.T) {
 	isolateUserConfig(t)

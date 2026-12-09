@@ -842,6 +842,13 @@ without build code in a build-free mode.
 | `elixir-ls` | **off**: loading the project compiles it, which runs module bodies and macros from every source file | `GORTEX_LSP_ELIXIR_TRUST_BUILD` |
 | `pyrefly` | **off**: it runs the interpreter, or interpreter-finding command, the project's `pyrefly.toml` / `pyproject.toml` names, or a venv it finds in the project. pyright (the default Python server) and ty stay on | `GORTEX_LSP_PYREFLY_TRUST_BUILD` |
 
+> **Note on `rust-analyzer`:** even in its default build-free mode (build
+> scripts, proc-macros, and check-on-save off), `rust-analyzer` still runs
+> `cargo metadata` to load the workspace graph. That can fetch git and registry
+> dependencies declared in `Cargo.toml` over the network from the daemon
+> process — outside an agent's sandbox. Set `GORTEX_LSP_DISABLE=rust-analyzer`
+> on untrusted repositories if you want to prevent that network access.
+
 **Turning them on.** Pick one of:
 
 - `gortex init` asks when any of these servers is installed (off, this

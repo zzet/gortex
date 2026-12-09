@@ -38,3 +38,37 @@ func TestUserBuildTrustSeesSameSizeRewrite(t *testing.T) {
 	require.True(t, loadUserBuildTrust().Trusts(b, "zls"), "the rewritten config trusts b")
 	require.False(t, loadUserBuildTrust().Trusts(a, "zls"), "the rewritten config no longer trusts a")
 }
+
+// TestUserBuildTrustFollowsConfiguredPath verifies that when a daemon loads a
+// non-default config via --config, lsp.build_trust follows that file and
+// reloads when it changes, while clearing the override restores the default.
+func TestUserBuildTrustFollowsConfiguredPath(t *testing.T) {
+	dir := t.TempDir()
+	defaultCfg := filepath.Join(dir, "default.yaml")
+	customCfg := filepath.Join(dir, "daemon.yaml")
+	repo := filepath.Join(dir, "repo")
+	other := filepath.Join(dir, "other")
+
+	require.NoError(t, os.WriteFile(defaultCfg, []byte("repos: []\n"), 0o600))
+	require.NoError(t, os.WriteFile(customCfg, []byte("lsp:\n  build_trust:\n    projects:\n      - root: "+repo+"\n"), 0o600))
+
+	prev := userConfigPath
+	userConfigPath = func() string { return defaultCfg }
+	t.Cleanup(func() {
+		SetUserConfigPath("")
+		userConfigPath = prev
+	})
+
+	require.False(t, loadUserBuildTrust().Trusts(repo, "zls"), "default config does not trust repo")
+
+	SetUserConfigPath(customCfg)
+	require.True(t, loadUserBuildTrust().Trusts(repo, "zls"), "custom daemon config trusts repo")
+	require.False(t, loadUserBuildTrust().Trusts(other, "zls"))
+
+	require.NoError(t, os.WriteFile(customCfg, []byte("lsp:\n  build_trust:\n    projects:\n      - root: "+other+"\n"), 0o600))
+	require.True(t, loadUserBuildTrust().Trusts(other, "zls"), "rewritten custom config reloads live")
+	require.False(t, loadUserBuildTrust().Trusts(repo, "zls"))
+
+	SetUserConfigPath("")
+	require.False(t, loadUserBuildTrust().Trusts(other, "zls"), "clearing override returns to default config")
+}

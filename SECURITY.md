@@ -543,7 +543,12 @@ The defaults keep that off:
   proc-macro expansion and check-on-save off; jdtls without Maven / Gradle
   import or autobuild; phpactor without including the project's Composer
   autoloader. Settings a server pulls back from Gortex later carry the same
-  values.
+  values. Note that even with build scripts and proc macros off,
+  `rust-analyzer` still runs `cargo metadata`, which can fetch git and registry
+  dependencies named in a `Cargo.toml` — network access from the daemon outside
+  an agent's sandbox (disable `rust-analyzer` with
+  `GORTEX_LSP_DISABLE=rust-analyzer` on untrusted repositories if that network
+  access is unwanted).
 - Servers that run no project code (gopls, clangd without `--query-driver`,
   pyright, tsgo, …) are unaffected. pyright runs a Python interpreter to read
   its search paths: the one on the daemon's `PATH`, not one a repository

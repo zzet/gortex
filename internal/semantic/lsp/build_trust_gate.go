@@ -158,17 +158,37 @@ var userConfigPath = config.DefaultGlobalConfigPath
 // the same size inside one file-timestamp tick must not keep serving the
 // previous settings. A repository's own .gortex.yaml has no such block.
 var userTrust struct {
-	mu     sync.Mutex
-	path   string
-	data   []byte
-	loaded bool
-	trust  config.LSPBuildTrust
+	mu           sync.Mutex
+	overridePath string
+	path         string
+	data         []byte
+	loaded       bool
+	trust        config.LSPBuildTrust
+}
+
+// SetUserConfigPath configures the operator config path read for
+// lsp.build_trust (for example when the daemon or embedded MCP server is
+// started with --config). Passing "" clears the override and falls back to the
+// default user config path.
+func SetUserConfigPath(path string) {
+	userTrust.mu.Lock()
+	defer userTrust.mu.Unlock()
+	userTrust.overridePath = strings.TrimSpace(path)
+	userTrust.loaded = false
+	userTrust.path = ""
+	userTrust.data = nil
+	userTrust.trust = config.LSPBuildTrust{}
 }
 
 // loadUserBuildTrust returns the user's build trust settings. A missing or
 // unreadable file trusts nothing.
 func loadUserBuildTrust() config.LSPBuildTrust {
-	path := userConfigPath()
+	userTrust.mu.Lock()
+	path := userTrust.overridePath
+	userTrust.mu.Unlock()
+	if path == "" {
+		path = userConfigPath()
+	}
 	data, err := os.ReadFile(path)
 	userTrust.mu.Lock()
 	defer userTrust.mu.Unlock()

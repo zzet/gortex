@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 func TestLSPBuildTrustTrusts(t *testing.T) {
@@ -94,4 +96,40 @@ func TestLSPBuildTrustModeNamesNarrowLists(t *testing.T) {
 	assert.Equal(t, "project: kotlin", gc.LSPBuildTrustMode(root))
 	gc = &GlobalConfig{LSP: GlobalLSPConfig{BuildTrust: LSPBuildTrust{Global: []string{"all"}}}}
 	assert.Equal(t, LSPBuildTrustModeGlobal, gc.LSPBuildTrustMode(root))
+}
+
+// TestLSPBuildTrustCaseInsensitiveRoots verifies project-root matching under
+// case-insensitive (darwin/windows) and case-sensitive (linux) path policies.
+func TestLSPBuildTrustCaseInsensitiveRoots(t *testing.T) {
+	prev := pathkey.CaseInsensitivePaths
+	t.Cleanup(func() { pathkey.CaseInsensitivePaths = prev })
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	upperRoot := filepath.Join(base, "Code", "App")
+	lowerRoot := filepath.Join(base, "code", "app")
+	lowerSub := filepath.Join(lowerRoot, "pkg")
+	lowerSibling := filepath.Join(base, "code", "app-sibling")
+
+	pathkey.CaseInsensitivePaths = true
+
+	project := LSPBuildTrust{Projects: []LSPBuildTrustProject{{Root: upperRoot}}}
+	assert.True(t, project.Trusts(lowerRoot, "zls"), "stored root matches different letter case on darwin/windows")
+	assert.True(t, project.Trusts(lowerSub, "zls"), "stored root covers differently-cased subdirectory")
+	assert.False(t, project.Trusts(lowerSibling, "zls"), "component boundary is still enforced")
+
+	gc := &GlobalConfig{}
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, upperRoot))
+	assert.Equal(t, LSPBuildTrustModeProject, gc.LSPBuildTrustMode(lowerRoot))
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, lowerRoot))
+	assert.Len(t, gc.LSP.BuildTrust.Projects, 1, "re-setting with different case replaces the entry")
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeOff, upperRoot))
+	assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(lowerRoot))
+	assert.Empty(t, gc.LSP.BuildTrust.Projects)
+
+	pathkey.CaseInsensitivePaths = false
+	assert.False(t, project.Trusts(lowerRoot, "zls"), "case-sensitive policy keeps distinct letter case separate")
+	gc = &GlobalConfig{}
+	require.NoError(t, gc.SetLSPBuildTrust(LSPBuildTrustModeProject, upperRoot))
+	assert.Equal(t, LSPBuildTrustModeOff, gc.LSPBuildTrustMode(lowerRoot))
 }
