@@ -15,8 +15,10 @@ import (
 	tree_sitter_markdown "github.com/zzet/gortex/internal/parser/tsitter/markdown"
 )
 
-// linkPattern matches inline links and images; only an image may have an empty label: [text](target), ![](target)
-var linkPattern = regexp.MustCompile(`(?:!\[[^\]]*\]|\[[^\]]+\])\(([^)]+)\)`)
+// linkPattern matches inline links and images; only an image may have an empty label: [text](target), ![](target).
+// A link label may hold one image, as in a badge link: [![alt](badge.svg)](target).
+// Group 1 is the link label (empty for an image), group 2 the destination.
+var linkPattern = regexp.MustCompile(`(?:!\[[^\]]*\]|\[((?:[^\[\]]|!\[[^\]]*\]\([^)]*\))+)\])\(([^)]+)\)`)
 
 // wikiLinkPattern matches wiki-style links: [[target]], [[target|label]],
 // [[target#heading]].
@@ -175,7 +177,11 @@ func (e *MarkdownExtractor) extractCodeBlock(node *sitter.Node, src []byte, file
 
 func (e *MarkdownExtractor) extractLinks(text, filePath, fileID string, seen map[string]bool, result *parser.ExtractionResult, line int) {
 	for _, m := range linkPattern.FindAllStringSubmatch(text, -1) {
-		emitMarkdownPathLink(fileID, filePath, m[1], line, seen, result)
+		if strings.Contains(m[1], "![") {
+			// The image inside the label is a link of its own, ahead of the link around it.
+			e.extractLinks(m[1], filePath, fileID, seen, result, line)
+		}
+		emitMarkdownPathLink(fileID, filePath, m[2], line, seen, result)
 	}
 }
 

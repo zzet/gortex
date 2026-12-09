@@ -274,3 +274,38 @@ func TestMarkdownExtractor_CodeSpansDoNotEmitLinks(t *testing.T) {
 		"unresolved::import::table/real.md",
 	}, targets)
 }
+
+// A link around an image keeps both targets: the badge and the page it links to.
+func TestMarkdownExtractor_LinkAroundImageKeepsBothTargets(t *testing.T) {
+	src := []byte(`# Doc
+
+[![build](badge.svg)](docs/ci.md) and [![](img/logo.png "Logo") docs](guide.md#top).
+
+![plain](img/plain.png)
+`)
+	result, err := NewMarkdownExtractor().Extract("README.md", src)
+	require.NoError(t, err)
+
+	marked := map[string]string{}
+	for _, ed := range edgesOfKind(result.Edges, graph.EdgeImports) {
+		v, _ := ed.Meta[graph.MarkdownPathLinkMeta].(string)
+		marked[ed.To] = v
+	}
+	assert.Equal(t, map[string]string{
+		"unresolved::import::badge.svg":     "badge.svg",
+		"unresolved::import::docs/ci.md":    "docs/ci.md",
+		"unresolved::import::img/logo.png":  "img/logo.png",
+		"unresolved::import::guide.md":      "guide.md",
+		"unresolved::import::img/plain.png": "img/plain.png",
+	}, marked)
+}
+
+// A badge inside a link to a URL still yields the badge image when it is a path.
+func TestMarkdownExtractor_LinkAroundImageSkipsURLTargets(t *testing.T) {
+	src := []byte("# Doc\n\n[![build](badge.svg)](https://ci.example.com/run)\n")
+	result, err := NewMarkdownExtractor().Extract("README.md", src)
+	require.NoError(t, err)
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	require.Len(t, imports, 1)
+	assert.Equal(t, "unresolved::import::badge.svg", imports[0].To)
+}
