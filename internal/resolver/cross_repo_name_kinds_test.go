@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -41,9 +42,12 @@ func (s *nameRowCountingStore) FindNodesByNamesExcludingKinds(names []string, ex
 	return s.count(s.Store.FindNodesByNamesExcludingKinds(names, exclude))
 }
 
-// crossRepoNameKindsFixture is one repository whose parameters, locals,
-// fields and imports share names with the functions and methods its pending edges name, plus
-// names only a parameter or local carries.
+// crossRepoNameKindsFixture holds pending edges that the cross-repo pass binds
+// to each kind its consumers accept: a function and a method by name, a Go
+// type in the caller's own module and a Go interface in a tracked module, and
+// a JS variable and constant through a required barrel closure. Parameters,
+// locals, fields and imports share those names, and some names belong only to
+// a parameter or a local.
 func crossRepoNameKindsFixture(t *testing.T, g graph.Store) {
 	t.Helper()
 	g.AddBatch([]*graph.Node{
@@ -61,6 +65,12 @@ func crossRepoNameKindsFixture(t *testing.T, g graph.Store) {
 		{ID: "app/b.go::import::Close", Kind: graph.KindImport, Name: "Close", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/b.go::T.ok", Kind: graph.KindField, Name: "ok", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
 		{ID: "ext::go:example.org/log::Logger.Info", Kind: graph.KindMethod, Name: "Info", Language: "go"},
+		{ID: "app/sub/t.go", Kind: graph.KindFile, Name: "t.go", FilePath: "app/sub/t.go", RepoPrefix: "app", Language: "go"},
+		{ID: "app/sub/t.go::Widget", Kind: graph.KindType, Name: "Widget", FilePath: "app/sub/t.go", RepoPrefix: "app", Language: "go"},
+		{ID: "app/b.go::Wrap#param:Widget", Kind: graph.KindParam, Name: "Widget", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
+		{ID: "lib/api/i.go", Kind: graph.KindFile, Name: "i.go", FilePath: "lib/api/i.go", RepoPrefix: "lib", Language: "go"},
+		{ID: "lib/api/i.go::Reader", Kind: graph.KindInterface, Name: "Reader", FilePath: "lib/api/i.go", RepoPrefix: "lib", Language: "go"},
+		{ID: "app/b.go::T.Reader", Kind: graph.KindField, Name: "Reader", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
 	}, []*graph.Edge{
 		{From: "app/a.go::Run", To: "unresolved::helper", Kind: graph.EdgeCalls, FilePath: "app/a.go", Line: 3},
 		{From: "app/a.go::Run", To: "unresolved::*.Close", Kind: graph.EdgeCalls, FilePath: "app/a.go", Line: 4},
@@ -69,7 +79,47 @@ func crossRepoNameKindsFixture(t *testing.T, g graph.Store) {
 		{From: "app/a.go::Run#param:err", To: "unresolved::*.Info", Kind: graph.EdgeArgOf, FilePath: "app/a.go", Line: 7},
 		{From: "app/a.go::Run#local:ok", To: "unresolved::*.err", Kind: graph.EdgeValueFlow, FilePath: "app/a.go", Line: 8},
 		{From: "app/a.go::Run", To: "unresolved::extern::example.org/lib::helper", Kind: graph.EdgeCalls, FilePath: "app/a.go", Line: 9},
+		{From: "app/a.go::Run", To: "unresolved::extern::example.org/app/sub::Widget", Kind: graph.EdgeReferences, FilePath: "app/a.go", Line: 10},
+		{From: "app/a.go::Run", To: "unresolved::extern::example.org/lib/api::Reader", Kind: graph.EdgeReferences, FilePath: "app/a.go", Line: 11},
 	})
+	crossRepoNameKindsJSFixture(t, g)
+}
+
+// crossRepoNameKindsGoModules maps the fixture's repositories to modules.
+var crossRepoNameKindsGoModules = map[string]string{"app": "example.org/app", "lib": "example.org/lib"}
+
+// crossRepoNameKindsJSFiles is a require() through a barrel chain deeper than
+// the re-export walk follows, so the call binds through the require-closure
+// candidates (a name lookup) rather than the walk. other() calls the same
+// names without a require binding, which puts them in the name warm-up.
+func crossRepoNameKindsJSFiles() map[string]string {
+	files := map[string]string{
+		"app/web/main.js": "export function run() { const { work, limit } = require('./r0'); work(); limit() }\n" +
+			"export function other() { work(); limit() }\n" +
+			"export function third(work, limit) { return [work, limit] }\n",
+		"app/web/leaf.js": "export let work = make()\nexport let limit = make()\n",
+	}
+	for i := 0; i <= 10; i++ {
+		next := fmt.Sprintf("./r%d", i+1)
+		if i == 10 {
+			next = "./leaf"
+		}
+		files[fmt.Sprintf("app/web/r%d.js", i)] = "export * from '" + next + "'\n"
+	}
+	return files
+}
+
+func crossRepoNameKindsJSFixture(t *testing.T, g graph.Store) {
+	t.Helper()
+	js := buildGraphFromSources(t, crossRepoNameKindsJSFiles())
+	nodes := js.AllNodes()
+	for _, n := range nodes {
+		n.RepoPrefix = "app"
+		if n.ID == "app/web/leaf.js::limit" {
+			n.Kind = graph.KindConstant // the extractor emits both as variables
+		}
+	}
+	g.AddBatch(nodes, js.AllEdges())
 }
 
 func crossRepoEdgeRows(g graph.Store) []string {
@@ -89,8 +139,9 @@ func runCrossRepoNameKindsPass(t *testing.T, skipNonCandidates bool) (*nameRowCo
 	t.Cleanup(func() { require.NoError(t, base.Close()) })
 	store := &nameRowCountingStore{Store: base}
 	crossRepoNameKindsFixture(t, store)
-	files := []string{"app/a.go"}
+	files := []string{"app/a.go", "app/web/main.js"}
 	cr := NewCrossRepo(store)
+	cr.SetGoModules(crossRepoNameKindsGoModules)
 	cr.nameLookupKeepsAllKinds = !skipNonCandidates
 	stats := cr.ResolveMutationFrontiers(files, files, files)
 	return store, stats
@@ -108,10 +159,17 @@ func TestCrossRepoNameLookupSkipsNonCandidateKindsWithSameEdges(t *testing.T) {
 	require.Equal(t, wantStats.Resolved, gotStats.Resolved)
 	require.Equal(t, wantStats.Unresolved, gotStats.Unresolved)
 	require.Equal(t, wantStats.CrossRepoEdges, gotStats.CrossRepoEdges)
-	// The fixture exercises the name tiers: the same-repository function and
-	// method, and the synthetic method a parameter flows into.
-	require.Contains(t, got, "app/a.go::Run -calls-> app/b.go::helper @3 cross=false origin= conf=0.00 meta=map[]")
-	require.Positive(t, gotStats.Resolved)
+	// Each kind a consumer accepts is bound through the pass.
+	for _, row := range []string{
+		"app/a.go::Run -calls-> app/b.go::helper @3 ",                      // function
+		"app/a.go::Run -calls-> app/b.go::T.Close @4 ",                     // method
+		"app/a.go::Run -references-> app/sub/t.go::Widget @10 ",            // type
+		"app/a.go::Run -references-> lib/api/i.go::Reader @11 cross=true ", // interface
+		"app/web/main.js::run -calls-> app/web/leaf.js::work ",             // variable
+		"app/web/main.js::run -calls-> app/web/leaf.js::limit ",            // constant
+	} {
+		require.True(t, slices.ContainsFunc(got, func(r string) bool { return strings.HasPrefix(r, row) }), "no edge %q in\n%s", row, strings.Join(got, "\n"))
+	}
 
 	require.Positive(t, unfiltered.nameReads)
 	require.Positive(t, unfiltered.nonCandidateRs, "the unfiltered read returned rows the pass cannot bind")
@@ -159,4 +217,22 @@ func TestFindNodesByNamesExcludingKindsMatchesFilteredRead(t *testing.T) {
 	hidden := struct{ graph.Store }{base} // no backend capability: the in-Go filter
 	require.Equal(t, ids(graph.FindNodesByNamesExcludingKinds(hidden, names, exclude)), ids(base.FindNodesByNamesExcludingKinds(names, exclude)))
 	require.Len(t, base.FindNodesByNamesExcludingKinds([]string{"Dup"}, exclude)["Dup"], 3)
+}
+
+// The denylist and the kinds the pass's name consumers accept must not meet:
+// a consumed kind on the denylist would turn real candidates into cached
+// negatives.
+func TestCrossRepoNonCandidateKindsMissEveryConsumedKind(t *testing.T) {
+	consumed := []graph.NodeKind{graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface, graph.KindVariable, graph.KindConstant}
+	for _, kind := range consumed {
+		require.NotContains(t, crossRepoNonCandidateKinds, kind)
+	}
+	for _, kind := range crossRepoNonCandidateKinds {
+		require.False(t, importableValueKind(kind), "require-closure accepts %s", kind)
+		for _, probe := range []*graph.Node{
+			{ID: "app/x.go::N", Kind: kind, Name: "N", FilePath: "app/x/x.go", RepoPrefix: "app", Language: "go"},
+		} {
+			require.Nil(t, goModulePreciseLocal(crossRepoNameKindsGoModules, "example.org/app/x", []*graph.Node{probe}, "app", ""), "Go module tier accepts %s", kind)
+		}
+	}
 }

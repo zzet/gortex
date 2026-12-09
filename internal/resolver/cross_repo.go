@@ -1900,6 +1900,10 @@ func (cr *CrossRepoResolver) clearLookupCache() {
 // per-pass name→repo index collects only the relevant few. Names absent from
 // the index (not pre-warmed) fall through to the flat cache, preserving the
 // negative-cache + correctness contract.
+//
+// Like cachedFindNodesByName, the pre-warmed index holds no parameter,
+// local, field or import node (crossRepoNonCandidateKinds): a name only
+// those kinds carry reads as an authoritative negative here.
 func (cr *CrossRepoResolver) scopedCandidates(e *graph.Edge, name string) []*graph.Node {
 	byRepo, ok := cr.nodesByNameRepo[name]
 	if !ok {
@@ -1957,6 +1961,12 @@ func (cr *CrossRepoResolver) cachedGetNode(id string) *graph.Node {
 // cachedFindNodesByName consults the per-pass name cache first. A
 // pre-warmed name with no node returns empty (authoritative negative);
 // a name absent from the cache falls through to the store.
+//
+// The pre-warmed buckets leave out crossRepoNonCandidateKinds (parameters,
+// locals, fields, imports), so a name only those kinds carry is a cached
+// negative. A future consumer of fields or imports by name must not read
+// this cache (or scopedCandidates, built from it) without widening the
+// warm-up first.
 func (cr *CrossRepoResolver) cachedFindNodesByName(name string) []*graph.Node {
 	if name == "" {
 		return nil
