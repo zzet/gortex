@@ -190,3 +190,25 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 		}
 	}
 }
+
+// The nightly run is the deep run a plain push leaves to later: the macOS
+// watcher race job and the bench harness tests.
+func TestCINightlyDeepRunIsScheduled(t *testing.T) {
+	workflow := readWorkflowEvents(t, "ci.yml")
+	event, ok := workflow.On["schedule"]
+	if !ok {
+		t.Fatal("ci.yml has no nightly schedule")
+	}
+	var crons []struct {
+		Cron string `yaml:"cron"`
+	}
+	if err := event.Decode(&crons); err != nil {
+		t.Fatal(err)
+	}
+	if len(crons) != 1 || len(strings.Fields(crons[0].Cron)) != 5 {
+		t.Fatalf("want one five-field cron, got %+v", crons)
+	}
+	if _, ok := workflow.On["workflow_dispatch"]; !ok {
+		t.Fatal("manual deep runs are not available")
+	}
+}
