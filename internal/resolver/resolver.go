@@ -5732,6 +5732,21 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	if r.resolvePythonModuleExtern(e, importPath, symbol, callerRepo, stats) {
 		return
 	}
+	// A Python per-name import (`from mod import name`) that names no
+	// indexed function or class. A third-party name belongs to its module
+	// like the statement-level import edge; a `dep::` stub would invent a
+	// dependency per imported name. A name from a module in the repository
+	// (a submodule, a constant, a re-export) stays unresolved: module
+	// attribution would record `external::<mod>` as a pypi package.
+	if module, ok := pythonFromImportModule(e, importPath, symbol); ok {
+		if r.pythonModuleInRepo(e, module) {
+			stats.Unresolved++
+			return
+		}
+		e.To = "external::" + module
+		stats.External++
+		return
+	}
 	goOwnership := r.goImportGateForEdge(e, importPath)
 
 	// Pass 1: does the symbol live in a file under this import path?
