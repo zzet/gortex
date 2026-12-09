@@ -86,6 +86,9 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 		delete(e.Meta, "resolution")
 	}
 	e.To = node.ID
+	// The deferred batch binds a clone of the stored edge without
+	// resolveEdge, which drops the parked record on every other path.
+	graph.ClearParkedPrevTo(e)
 	if e.Confidence < 1.0 {
 		e.Confidence = 1.0
 	}
