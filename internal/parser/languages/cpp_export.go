@@ -28,7 +28,22 @@ const qCppExportMacros = `
 ]
 `
 
-func (e *CppExtractor) parseWithExportMacros(src []byte) (*sitter.Tree, error) {
+// parseWithExportMacros parses src with known annotation and export macros
+// blanked (see scanCppMacros), then recovers any export macro the textual
+// rules left in a class head the grammar could not read. It returns the
+// delegate types the scan found, which have no node in the tree.
+func (e *CppExtractor) parseWithExportMacros(src []byte) (*sitter.Tree, []cppDelegateDecl, error) {
+	scan := scanCppMacros(src)
+	if scan.masked != nil {
+		src = scan.masked
+	}
+	tree, err := e.recoverExportMacros(src)
+	return tree, scan.delegates, err
+}
+
+// recoverExportMacros parses src and, when a class or struct head still reads
+// an export macro as the type name, parses again with that macro blanked.
+func (e *CppExtractor) recoverExportMacros(src []byte) (*sitter.Tree, error) {
 	tree, err := parser.ParseFile(src, e.lang)
 	if err != nil || !bytes.Contains(src, []byte("_API")) {
 		return tree, err
@@ -60,7 +75,8 @@ func (e *CppExtractor) parseWithExportMacros(src []byte) (*sitter.Tree, error) {
 	if masked == nil {
 		return tree, nil
 	}
-	// Only the parse input changes. All captures still slice the original bytes.
+	// Only the parse input changes. All captures still slice the caller's
+	// original bytes.
 	recovered, err := parser.ParseFile(masked, e.lang)
 	if err != nil {
 		return tree, nil

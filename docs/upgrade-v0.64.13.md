@@ -193,8 +193,9 @@ Visible effects:
   - Or set `lsp.build_trust` in `~/.gortex/config.yaml` by hand, or a
     server's `GORTEX_LSP_<SERVER>_TRUST_BUILD=1` (`GORTEX_LSP_TRUST_BUILD=1`
     for all) in the daemon's environment.
-  - A repository's `.gortex.yaml` cannot turn them on. Restart the daemon to
-    apply a change to servers already running.
+  - A repository's `.gortex.yaml` cannot turn them on. Turning servers on
+    applies without a restart; after turning them off, a server already
+    running keeps running until `gortex daemon restart`.
 - **Once on, uncommitted build files still block a server.** For example,
   Swift files under an untracked or modified `Package.swift`,
   `Package@swift-*.swift`, `Package.resolved` or `.sourcekit-lsp/config.json`
@@ -203,7 +204,7 @@ Visible effects:
   refused writes to `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
   `.swiftpm/`, `.build/`, `rust-analyzer.toml`, `rust-project.json`,
   `.cargo/config(.toml)`, `rust-toolchain(.toml)`, `.phpactor.json` /
-  `.phpactor.yml`, `*.pth`, `.venv/`, `venv/`, `site-packages/`,
+  `.phpactor.yml`, `*.pth`, `pyvenv.cfg`, `.venv/`, `venv/`, `site-packages/`,
   `node_modules/`, `.ruby-lsp/`, `.terraform/` and your Gortex config
   directory, at any depth, fixture, example and template trees included.
   Build files such as `Package.swift`, `Cargo.toml` or `*.csproj` stay
@@ -226,3 +227,140 @@ Visible effects:
 - Repository, directory and symbol names are rendered as one bounded, inert line
   wherever they appear in initialize instructions, hook output and localization
   text, and suggested shell commands quote every path.
+
+## What this release changes on the edit and read paths
+
+- **Unchanged search documents are no longer rewritten on an edit**
+  (#1042, "Structural reconcile: delete FTS documents only for symbols that
+  vanished", via #1822). An edit that adds, removes or renames a symbol now
+  deletes the search documents of only the symbols that vanished and inserts
+  only the new ones, instead of deleting and re-inserting every symbol in the
+  file. A one-symbol rename in a large file (`internal/graph/graph.go`) writes
+  2 symbol-search rows instead of about 1,100. No schema change; existing
+  stores are used as they are.
+- **Equal-score symbol search results come back in a fixed order** (#1998,
+  "order equal-score symbol hits by node id"). Symbol hits with the same score
+  used to come back in storage row order, which depended on the store's edit
+  history. They are now ordered by node id on every symbol search path and in
+  the ranker. Results, scores and the set of hits are unchanged; only the order
+  among ties is now deterministic, so the top hit for a query with tied scores
+  may differ from v0.64.12.
+- **Repository coupling is read after an edit's patch returns, not inside it**
+  (#1988, "Edit patches spend ~250 ms refreshing repository coupling, and
+  whether they do depends on a 2 s startup read", via #1990 and #1999). The
+  coupling frontier read no longer runs on the edit path, so an edit's patch
+  no longer waits for it, whether or not the startup coupling read finished.
+- **Analysis reads no longer wait for the store writer** (#1047, "Move analysis
+  readers off writeMu and bound edit-path WAL holders", via #1838). Mandatory
+  analysis reads take their generation check and rows from one read snapshot
+  instead of holding the writer gate. Bounding edit-path WAL holders is not
+  part of this release; it is tracked in #1072.
+- **The default MCP dispatch cap scales with CPUs** (#1045, "Grow the SQLite
+  reader pool, split interactive from background reads, then raise the
+  dispatch cap", via #1985). The default is now twice the visible CPU count, at
+  least 8 and at most 16. Hosts with 1–4 CPUs keep the previous 8. With 16
+  readers or more, read latency is unchanged or slightly lower and no request
+  is refused as busy; peak memory footprint is about 125–160 MiB higher in our
+  measurement. With 32 agents all editing at once, local edit acknowledgement
+  p95 rises from about 20 ms to about 100 ms, because twice as many requests
+  run concurrently. To return to the previous behaviour, set
+  `GORTEX_MCP_MAX_CONCURRENT_DISPATCHES=8` in the daemon's environment.
+- **Caller reads that lose their projection get a typed refusal** (#1868,
+  "Return a typed refusal when a caller read loses its same-byte projection",
+  via #1869). Such a read now returns a typed, retriable refusal instead of an
+  untyped error.
+- **Every read tool types a superseded refusal the same way** (#2019). When a
+  concurrent edit supersedes the pending file view a read was built on, read
+  tools return the typed, retriable `projection_superseded` refusal.
+  Previously callers, call chain, cfg, `get_symbol`, `get_symbol_source`,
+  `search_symbols`, `read_file` and `search_text` could return it as an
+  untyped error. That included a caller read that outlived its retry allowance
+  while a peer's edit retired its file view. Write tools keep the generic
+  error.
+- **A linked worktree family is admitted once its own base is ready** (#1500,
+  "admit a linked worktree family once its own base is ready", via #1989).
+  At startup a linked worktree no longer waits for unrelated repositories'
+  bases before it can serve; in our measurement its gate opened 12.9 s sooner
+  (median of 10 runs).
+- **SQLite driver upgraded** (via #1987): `modernc.org/sqlite` v1.64.0, with
+  `modernc.org/libc` pinned to v1.80.1. Read latency at 16 and 32 agents
+  improved slightly and store allocations dropped. The 8-editor full-ACK tail
+  (#1997) showed no change beyond run-to-run noise in the release
+  measurement. Small store cleanups for the new driver follow in #2016; they
+  change no behaviour.
+- **`edit_symbol` and `move_symbol` no longer fail while the file is
+  publishing** (#1718, via #2017). Earlier, if a previous edit of the same
+  file had not yet reached the graph, a declaration that exists on disk could
+  fail with an untyped "symbol not found". These tools now resolve the target
+  under the file's edit order, from the file's current contents. When that is
+  not possible yet, they return the typed, retriable `symbol_edit_pending`
+  refusal. Edits whose target is already in the graph take the same path as
+  before.
+
+## Contributor fixes (#1968)
+
+- **Automatic re-extraction on upgrade** for Rust, TypeScript, JavaScript,
+  Dart, Kotlin, Objective-C, Markdown, Python and C++: their extractor versions
+  changed, so existing indexes re-extract those files on the first start.
+- **Python `from X import a, b` lines link to what they import** (#2003).
+  Each imported name gets its own edge, so import lines show up in
+  `find_usages` and are rewritten by `rename_symbol`. First-party modules are
+  no longer reported as external packages.
+- **C++: Unreal Engine and export macros** (#2005). Classes behind reflection
+  and `*_API`/`*_EXPORT` macros are read correctly, and a definition replaces
+  its forward declaration. Project-specific macros can be listed in the new
+  `index.cpp_ignore_macros` setting; see [languages.md](languages.md).
+- **C++ rename covers method declarations and override families** (#2006).
+  `rename_symbol` on a C++ method also renames its in-class declaration and
+  the methods that really override it. It refuses when a planned site is
+  still pending, or when a same-name method hides the target instead of
+  overriding it.
+- **scip-clang indexes can be imported for C and C++** (#2007); see
+  [lsp.md](lsp.md).
+- **A language server that answers nothing is flagged** (#2002) in
+  `index_health` instead of looking like a completed enrichment pass.
+- **Impact keeps module-level callers** (#2004). Callers at file scope stay
+  in the blast radius; such entries have kind `file`.
+- **`*.env` files are treated as dotenv text** for secret redaction (#1996).
+- **LSP inbound dispatch edges use an index seek** (#2001) instead of a scan.
+- **#1953** ("don't attribute code after a function to that function"): the
+  corrected contract attribution applies only to files that are re-indexed.
+- **`.env` and `.env.*` files are indexed** for env-var providers, with their
+  values redacted.
+- **Guessed Rust links are no longer emitted.** Some links that were correct
+  by luck, such as builder chains and `X::new().m()` in integration tests, stay
+  unresolved.
+- **#1754** ("retry a yielded initial base copy, and start watchers after the
+  first attempt"): a startup base copy that yields is retried a bounded number
+  of times, and watchers are held for at most 15 seconds.
+- **#1964** ("size daemon shadow admission budget from host memory"): the
+  daemon's in-memory index budget is sized from host memory, so peak heap can
+  be higher than in v0.64.12.
+- **#1851** ("enable incremental auto_vacuum and reclaim disk space after
+  generation retirement"): stores use incremental `auto_vacuum` and reclaim
+  disk space after a generation is retired. `GORTEX_SKIP_STORE_COMPACT=1` turns
+  it off.
+
+## Not in this release
+
+- **Edit coalescing (#1041, "Coalesce concurrent edits into one graph patch
+  per repository") is not shipped.** Concurrent edits to one repository still
+  each run their own graph patch. The work moved to a later release.
+- **Worktree work** #1037 (remainder; "Worktree edits: fast ack with exact
+  read-back, edit-preemptible view builds, no 5 s route wait"), #1038
+  ("Worktrees: incremental dirty builds, coalesced view builds, own
+  interactive build slots") and #1043 ("Prioritize edits on the repository
+  lane: background work yields in ≤250 ms chunks") moved to v0.64.14.
+- **The one-editor relations latency target** (how soon callers and usages
+  reflect an edit) moved to #1054 ("Split the edit executor so the file graph
+  commits in one transaction before relations").
+- **Cold-path maintenance work** is not in this release.
+- **#1050** ("Retry the committed-base copy with backoff and run it before
+  watchers start") is superseded by #1777 ("indexer: stepped initial-base copy
+  with a repository-scoped witness"). #1754's bounded retries cover it until
+  then (see Contributor fixes above).
+- **#1778** ("indexer: base re-parse under concurrent edits grows the WAL to
+  8–31 GB"): reproduced, but the fix is not in this release. It moved to
+  v0.64.14.
+- Read-back under 0.5 s p95 is not met in v0.64.13; it is tracked for
+  v0.64.14/v0.65.

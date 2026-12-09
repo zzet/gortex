@@ -245,3 +245,46 @@ func TestIndexHealth_InertDegradedForAbsentLanguageStaysOK(t *testing.T) {
 	assert.NotContains(t, rec, "produced nothing",
 		"an absent language must not raise the inert-enrichment alarm, got: %q", rec)
 }
+
+// A language server that answered none of the pass's requests landed nothing,
+// even when the status counts symbols as covered: SymbolsCovered is
+// pre-seeded with symbols an earlier pass already stamped. It must lower
+// semantic_enrichment_ok and surface the provider's own reason, not be read as
+// a reduced pass handed the compilation-database remediation.
+func TestIndexHealth_UnresponsiveEnrichmentIsNotOK(t *testing.T) {
+	srv, _ := setupTestServer(t) // indexes a main.go, so the graph has Go nodes
+
+	mgr := semantic.NewManager(semantic.Config{
+		Enabled: true,
+		Providers: []semantic.ProviderConfig{
+			{Name: "lsp-gopls", Languages: []string{"go"}, Priority: 1, Enabled: true},
+		},
+	}, zap.NewNop())
+	mgr.RegisterProvider(&fakeSemProvider{
+		name: "lsp-gopls",
+		result: &semantic.EnrichResult{
+			Provider:       "lsp-gopls",
+			Language:       "go",
+			SymbolsTotal:   10,
+			SymbolsCovered: 4,
+			Degraded:       true,
+			Unresponsive:   true,
+			DegradedReason: "language server answered none of the 2 requests sent for this workspace (every one timed out or failed)",
+		},
+	})
+	_, _, err := mgr.EnrichAll(srv.graph, map[string]string{"repo-a": t.TempDir()}, semantic.EnrichOptions{})
+	require.NoError(t, err)
+	srv.SetSemanticManager(mgr)
+
+	payload := srv.buildIndexHealthPayload()
+	require.NotNil(t, payload)
+
+	okFlag, ok := payload["semantic_enrichment_ok"].(bool)
+	require.True(t, ok)
+	assert.False(t, okFlag, "a pass the server never answered must not report as ok")
+
+	rec, _ := payload["recommendation"].(string)
+	assert.Contains(t, rec, "produced nothing for lsp-gopls in repo-a")
+	assert.Contains(t, rec, "answered none of the 2 requests")
+	assert.NotContains(t, rec, "compile_commands.json")
+}
