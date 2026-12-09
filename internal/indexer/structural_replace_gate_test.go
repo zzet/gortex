@@ -1,8 +1,10 @@
 package indexer
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,10 +29,15 @@ func replaceGateRepo(t *testing.T) (*Indexer, *graph.Graph, string) {
 }
 
 // replaceGateSave rewrites b.go with one more function, a structural change
-// that keeps its call to Target.
+// that keeps its call to Target. Each save gets its own mtime: the mtime
+// ledger compares mtimes alone, and two saves stamped from the same coarse
+// wall-clock tick (Windows) would leave the second one looking unchanged.
 func replaceGateSave(t *testing.T, b string, n int) {
 	t.Helper()
-	bumpMtime(t, b, "package a\n\nfunc Caller() int { return Target() }\n\nfunc Extra"+string(rune('A'+n))+"() {}\n")
+	src := "package a\n\nfunc Caller() int { return Target() }\n\nfunc Extra" + string(rune('A'+n)) + "() {}\n"
+	require.NoError(t, os.WriteFile(b, []byte(src), 0o644))
+	stamp := time.Now().Add(time.Duration(2+n) * time.Second)
+	require.NoError(t, os.Chtimes(b, stamp, stamp))
 }
 
 // Given an indexed caller file, when it is re-indexed by indexFile and by the
