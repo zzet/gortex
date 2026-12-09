@@ -155,6 +155,18 @@ func (c EdgeCandidateSet) EndpointKind(from, to string, kind EdgeKind) *Edge {
 	return nil
 }
 
+// EndpointKindEdges returns every edge matching an exact endpoint and kind,
+// in bucket order.
+func (c EdgeCandidateSet) EndpointKindEdges(from, to string, kind EdgeKind) []*Edge {
+	var edges []*Edge
+	for _, edge := range c.byEndpointKind[edgeEndpointKind{From: from, To: to, Kind: kind}] {
+		if edge != nil && edge.From == from && edge.To == to && edge.Kind == kind {
+			edges = append(edges, edge)
+		}
+	}
+	return edges
+}
+
 // Site returns candidate edges at one source line, optionally scoped by kind.
 func (c EdgeCandidateSet) Site(from string, line int, kind EdgeKind) []*Edge {
 	return c.bySite[EdgeSite{From: from, Line: line, Kind: kind}]

@@ -675,9 +675,14 @@ func TestEnrichFilesUsesOneLoadForSameAndDifferentPackages(t *testing.T) {
 			_, err := provider.EnrichFiles(graph.New(), "repo", root, tc.files)
 			require.NoError(t, err)
 			require.Equal(t, 1, loadCalls)
-			wantPatterns := make([]string, 0, len(tc.want))
+			// One directory pattern per package: a file's package is
+			// resolved under the default build, as the full pass does.
+			var wantPatterns []string
 			for _, relPath := range tc.want {
-				wantPatterns = append(wantPatterns, "file="+filepath.Join(root, filepath.FromSlash(relPath)))
+				dir := filepath.Dir(filepath.Join(root, filepath.FromSlash(relPath)))
+				if len(wantPatterns) == 0 || wantPatterns[len(wantPatterns)-1] != dir {
+					wantPatterns = append(wantPatterns, dir)
+				}
 			}
 			assert.Equal(t, wantPatterns, gotPatterns)
 			assert.NotContains(t, gotPatterns, "./...")

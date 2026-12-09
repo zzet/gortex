@@ -347,14 +347,20 @@ func (e *externalsAttribution) projectedUse(obj types.Object, nodeID string) *ex
 	return identity
 }
 
-func (e *externalsAttribution) claimAndUpgradeProjectedStub(callerID string, identity *externalUseIdentity, newTarget string, line int) *graph.Edge {
+// claimAndUpgradeProjectedStub upgrades the resolver stub the use at site
+// takes (goUseSites.pick, as for in-repo uses): the stub at the use's own
+// line, else one at no use's line that no other use took.
+func (e *externalsAttribution) claimAndUpgradeProjectedStub(identity *externalUseIdentity, site goUseSite, sites *goUseSites) *graph.Edge {
 	if identity == nil {
 		return nil
 	}
-	if edge := e.claimByExactTargets(callerID, identity.stubTargets, identity.kind, newTarget); edge != nil {
+	pick := func(target string) *graph.Edge {
+		return sites.pick(site, goUseBucketKey{from: site.from, to: target, kind: identity.kind})
+	}
+	if edge := e.claimByExactTargets(site.from, identity.stubTargets, identity.kind, site.to, pick); edge != nil {
 		return edge
 	}
-	if edge := e.claimByLineAndNameKind(callerID, identity.name, identity.kind, newTarget, line); edge != nil {
+	if edge := e.claimByLineAndNameKind(site.from, identity.name, identity.kind, site.to, site.line); edge != nil {
 		return edge
 	}
 	return nil
@@ -367,15 +373,19 @@ func (e *externalsAttribution) claimByExactStub(callerID string, importPath stri
 	if identity == nil {
 		return nil
 	}
-	return e.claimByExactTargets(callerID, identity.stubTargets, identity.kind, newTarget)
+	return e.claimByExactTargets(callerID, identity.stubTargets, identity.kind, newTarget, func(target string) *graph.Edge {
+		return e.edgeCandidates.EndpointKind(callerID, target, identity.kind)
+	})
 }
 
-func (e *externalsAttribution) claimByExactTargets(callerID string, targets [3]string, kind graph.EdgeKind, newTarget string) *graph.Edge {
+// claimByExactTargets upgrades the stub pick chooses among the caller's edges
+// of kind to each resolver-shaped target, in target order.
+func (e *externalsAttribution) claimByExactTargets(callerID string, targets [3]string, kind graph.EdgeKind, newTarget string, pick func(target string) *graph.Edge) *graph.Edge {
 	if e.edgeCandidates == nil {
 		return nil
 	}
 	for _, target := range targets {
-		edge := e.edgeCandidates.EndpointKind(callerID, target, kind)
+		edge := pick(target)
 		if edge == nil {
 			continue
 		}
