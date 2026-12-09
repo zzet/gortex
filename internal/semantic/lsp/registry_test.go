@@ -208,6 +208,62 @@ func TestPyreflyAndTsgoSpecs(t *testing.T) {
 	}
 }
 
+// TestTySpec verifies Astral's ty is registered as a Python server
+// started with `ty server`, contributed to the default provider list, and
+// ranked behind pyright and pyrefly so existing routing is unchanged.
+func TestTySpec(t *testing.T) {
+	ty := SpecByName("ty")
+	if ty == nil {
+		t.Fatal("ty spec not registered")
+	}
+	if ty.Command != "ty" || len(ty.Args) != 1 || ty.Args[0] != "server" {
+		t.Errorf("ty invocation: %s %v, want ty [server]", ty.Command, ty.Args)
+	}
+	if len(ty.Languages) != 1 || ty.Languages[0] != "python" {
+		t.Errorf("ty should cover python only, got %v", ty.Languages)
+	}
+	for _, ext := range []string{".py", ".pyi"} {
+		if ty.LanguageIDs[ext] != "python" {
+			t.Errorf("ty languageId for %s = %q, want python", ext, ty.LanguageIDs[ext])
+		}
+	}
+	// ty runs no project code, so it is on without a build trust opt-in,
+	// as pyright is; pyrefly, which runs the project's interpreter, is not.
+	if gatesBuild(ty) || ty.TrustBuildEnv != "" {
+		t.Errorf("ty must not be build gated: TrustBuildEnv %q, gated %v", ty.TrustBuildEnv, gatesBuild(ty))
+	}
+	if reason, refused := NewProviderFromSpec(ty, nil).buildTrustRefusal(t.TempDir(), ""); refused {
+		t.Errorf("ty refused without an opt-in: %s", reason)
+	}
+	for _, other := range []string{"pyright", "pyrefly"} {
+		s := SpecByName(other)
+		if s == nil || s.Priority >= ty.Priority {
+			t.Errorf("%s (%v) must outrank ty (prio %d)", other, s, ty.Priority)
+		}
+	}
+	found := false
+	for _, s := range SpecsForExtension(".py") {
+		if s.Name == "ty" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("ty missing from the .py candidates")
+	}
+	have := false
+	for _, p := range semantic.DefaultConfig().Providers {
+		if p.Name == "ty" {
+			have = true
+			if p.Command != "ty" || p.Priority != ty.Priority {
+				t.Errorf("ty default provider: command %q prio %d", p.Command, p.Priority)
+			}
+		}
+	}
+	if !have {
+		t.Error("ty missing from DefaultConfig providers")
+	}
+}
+
 // TestSpecForExtensionPrefersInstalledPriorityWinner pins the
 // multi-spec extension ladder: the highest-priority spec whose binary
 // is installed wins, and the priority winner is reported when none is.
@@ -246,6 +302,30 @@ func TestSpecForExtensionPrefersInstalledPriorityWinner(t *testing.T) {
 		stubInstalledCommands(t, "pyrefly")
 		if s := SpecForExtension(".py"); s == nil || s.Name != "pyrefly" {
 			t.Errorf(".py with only pyrefly: got %v, want pyrefly", s)
+		}
+	})
+	t.Run("python default unchanged when ty is also installed", func(t *testing.T) {
+		stubInstalledCommands(t, "pyright-langserver", "pyrefly", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyright" {
+			t.Errorf(".py with all three installed: got %v, want pyright", s)
+		}
+	})
+	t.Run("pyrefly keeps outranking ty", func(t *testing.T) {
+		stubInstalledCommands(t, "pyrefly", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyrefly" {
+			t.Errorf(".py with pyrefly and ty: got %v, want pyrefly", s)
+		}
+	})
+	t.Run("python falls back to ty when pyright and pyrefly missing", func(t *testing.T) {
+		stubInstalledCommands(t, "ty")
+		if s := SpecForExtension(".pyi"); s == nil || s.Name != "ty" {
+			t.Errorf(".pyi with only ty: got %v, want ty", s)
+		}
+	})
+	t.Run("pyright alternates still outrank ty", func(t *testing.T) {
+		stubInstalledCommands(t, "jedi-language-server", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyright" {
+			t.Errorf(".py with jedi-language-server and ty: got %v, want pyright (via its alternate)", s)
 		}
 	})
 }

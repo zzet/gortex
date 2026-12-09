@@ -78,6 +78,16 @@ type Provider struct {
 	// directory a caller passes in (trustRoot).
 	boundRoot atomic.Pointer[string]
 
+	// searchPaths holds the absolute script-import directories the next
+	// initialize sends (ServerSpec.ScriptSearchPathOptions); clientSearchPaths
+	// is what the live client was initialized with. rememberSearchPaths,
+	// set by the router, keeps the set for a provider that replaces this one
+	// after an idle reap, so a query-time spawn starts with it too.
+	searchPathMu        sync.Mutex
+	searchPaths         []string
+	clientSearchPaths   []string
+	rememberSearchPaths func([]string)
+
 	client *Client
 
 	// lifetimeMu guards publication, constructor admission and permanent close.
@@ -210,6 +220,27 @@ type requestStats struct {
 	// not an answer. Requests sent and none answered is the signature of a
 	// server that is up but not working for this workspace.
 	answered atomic.Int64
+	// contentModifiedLost counts requests that still ended ContentModified
+	// after the client's retries, and contentModifiedRedone the ones of those
+	// the pass asked again later. The difference is the number of requests
+	// whose answer the pass never got: the edges behind them stay
+	// unconfirmed, so a pass with any left over must not read as complete.
+	contentModifiedLost   atomic.Int64
+	contentModifiedRedone atomic.Int64
+}
+
+// noteContentModified records a request that ended ContentModified after
+// the client's retries (see contentModifiedLost).
+func (r *requestStats) noteContentModified(err error) {
+	if isContentModified(err) {
+		r.contentModifiedLost.Add(1)
+	}
+}
+
+// contentModifiedUnanswered is the number of requests the pass lost to
+// ContentModified and did not get answered on a later attempt.
+func (r *requestStats) contentModifiedUnanswered() int64 {
+	return r.contentModifiedLost.Load() - r.contentModifiedRedone.Load()
 }
 
 // reset zeroes every counter at the start of an enrichment pass.
@@ -225,6 +256,8 @@ func (r *requestStats) reset() {
 	r.supertypes.Store(0)
 	r.subtypes.Store(0)
 	r.incomingSkipped.Store(0)
+	r.contentModifiedLost.Store(0)
+	r.contentModifiedRedone.Store(0)
 	r.answered.Store(0)
 }
 
@@ -967,6 +1000,11 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 
+	// Hand a server that cannot see script-style sibling imports their
+	// directories before it answers anything; restarts a live client once
+	// when the set changed.
+	p.applyScriptSearchPaths(g, repoPrefix, absRoot)
+
 	// Start or reuse the client now that there is work to do.
 	if err := p.ensureClient(absRoot); err != nil {
 		return nil, fmt.Errorf("start LSP server: %w", err)
@@ -1273,6 +1311,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	var confirmMu sync.Mutex
 	confirmPromotions := make(map[*graph.Edge]struct{})
 	var fallback []enrichTarget
+	var deferredRefs []deferredRefTarget
 	if p.noHeavyRequests {
 		// This server leaks per references request (ServerSpec.NoHeavyRequests)
 		// — the reference sweep never runs. Every sited target goes straight
@@ -1331,8 +1370,9 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 				// records a server error so repeat targets skip exactly as the
 				// un-cached path did (error → skip, no fallback).
 				type cachedRefs struct {
-					refs []Location
-					ok   bool
+					refs            []Location
+					ok              bool
+					contentModified bool
 				}
 				refsByTarget := make(map[string]cachedRefs, len(grp.targets))
 				for _, t := range grp.targets {
@@ -1352,8 +1392,18 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						col := identifierColumn(content, toNode.StartLine, toNode.Name)
 						refs, err := p.findReferences(absRoot, grp.rel, line, col)
 						targetedBreaker.observe(err == nil)
-						cr = cachedRefs{refs: refs, ok: err == nil}
+						cr = cachedRefs{refs: refs, ok: err == nil, contentModified: isContentModified(err)}
 						refsByTarget[t.edge.To] = cr
+					}
+					if cr.contentModified {
+						// The server kept cancelling this query while other
+						// documents cycled. Ask again once the concurrent
+						// phase has settled instead of dropping every edge
+						// behind the target.
+						confirmMu.Lock()
+						deferredRefs = append(deferredRefs, deferredRefTarget{rel: grp.rel, line: line, col: identifierColumn(content, toNode.StartLine, toNode.Name), target: t})
+						confirmMu.Unlock()
+						continue
 					}
 					if !cr.ok {
 						continue
@@ -1376,6 +1426,16 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			}(grp)
 		}
 		wg.Wait()
+		if len(deferredRefs) > 0 {
+			p.retryDeferredReferences(targetedCtx, absRoot, repoPrefix, session, deferredRefs, func(t enrichTarget, confirmed bool) {
+				if confirmed {
+					usefulYield.Add(1)
+					confirmPromotions[t.edge] = struct{}{}
+				} else if t.edge.Line > 0 {
+					fallback = append(fallback, t)
+				}
+			})
+		}
 	}
 	if len(confirmPromotions) > 0 {
 		mutations := newLSPMutationBatch()
@@ -1540,9 +1600,11 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			result.CoveragePercent = float64(result.SymbolsCovered) / float64(result.SymbolsTotal) * 100
 		}
 		result.DurationMs = time.Since(start).Milliseconds()
+		p.markContentModifiedLoss(repoPrefix, result)
 		if ctx.Err() != nil {
 			result.Partial = true
 			result.AbortReason = ctx.Err().Error()
+			result.BoundReason = semantic.EnrichBoundBudget
 		}
 		if p.logger != nil {
 			didOpens, reopenedFiles, docEvictions, peakOpenDocs := session.stats()
@@ -1676,6 +1738,9 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		nodeDispatch[n.ID] = enrichCallableIsDispatchRelevantFromView(view, n)
 		nodeTypeDispatch[n.ID] = enrichTypeIsDispatchRelevantFromView(view, n, langHierarchyEvidence)
 	}
+	// Property getters whose reads only incomingCalls reports
+	// (ServerSpec.OutgoingCallsOmitPropertyReads); nil for other servers.
+	nodeGetter := p.propertyGetters(g, langNodes)
 
 	// Group enrichment targets by file so each file's open/close lifecycle
 	// spans all of its symbols. Files keep encounter order; symbols keep
@@ -1703,7 +1768,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		if nodeDemand[n.ID] {
 			ft.demand++
 		}
-		if nodeDispatch[n.ID] || nodeTypeDispatch[n.ID] {
+		if nodeDispatch[n.ID] || nodeTypeDispatch[n.ID] || nodeGetter[n.ID] {
 			ft.dispatch = true
 		}
 	}
@@ -1892,10 +1957,12 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						// incomingCalls rides the same FindReferences
 						// machinery as references — a NoHeavyRequests
 						// server never gets the round trip, whatever the
-						// sweep mode says.
+						// sweep mode says. A property getter on a server
+						// whose outgoing side omits property reads needs
+						// it too: it is the only leg that sees the readers.
 						wantIncoming := !p.noHeavyRequests &&
 							(sweepMode == sweepModeFull ||
-								nodeDispatch[n.ID] || nodeDemand[n.ID])
+								nodeDispatch[n.ID] || nodeDemand[n.ID] || nodeGetter[n.ID])
 						for _, item := range items {
 							if outs, oerr := p.outgoingCalls(item); oerr == nil {
 								for _, oc := range outs {
@@ -2140,11 +2207,13 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		return result, fmt.Errorf("LSP enrichment aborted: %w", abortErr)
 	}
 
+	p.markContentModifiedLoss(repoPrefix, result)
 	if ctx.Err() != nil {
 		// Deadline / cancellation: everything flushed so far is in the
 		// graph and counted; only the un-visited remainder was skipped.
 		result.Partial = true
 		result.AbortReason = ctx.Err().Error()
+		result.BoundReason = semantic.EnrichBoundBudget
 		p.logger.Warn("LSP enrich: pass cancelled at deadline; completed work already landed",
 			zap.String("repo_prefix", repoPrefix),
 			zap.Int("edges_confirmed", result.EdgesConfirmed),
@@ -2732,7 +2801,12 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 	// Pass server-specific InitializationOptions (e.g. Maven/Gradle import
 	// settings for jdtls, or a per-repo storagePath for a resolved-
 	// alternative intelephense) when the provider was built from a ServerSpec.
-	if opts := p.effectiveInitOptions(workspaceRoot); len(opts) > 0 {
+	opts := p.effectiveInitOptions(workspaceRoot)
+	searchPaths := p.pendingSearchPaths()
+	if len(searchPaths) > 0 {
+		opts = p.spec.ScriptSearchPathOptions(opts, searchPaths)
+	}
+	if len(opts) > 0 {
 		initParams.InitializationOptions = opts
 	}
 
@@ -2741,6 +2815,9 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 		_ = p.closeClient(client)
 		return fmt.Errorf("initialize: %w", err)
 	}
+	p.searchPathMu.Lock()
+	p.clientSearchPaths = searchPaths
+	p.searchPathMu.Unlock()
 
 	// Snapshot the server's static capabilities so Supports() can
 	// answer "did the server advertise this at initialize time?".
@@ -3416,6 +3493,7 @@ func (p *Provider) hoverWith(c *Client, repoRoot, relPath string, line, col int)
 	err := c.Call("textDocument/hover", params, &result)
 	p.reqStats.countAnswer(err)
 	if err != nil {
+		p.reqStats.noteContentModified(err)
 		return nil, err
 	}
 	if result.Contents.Value == "" {
@@ -3689,6 +3767,7 @@ func (p *Provider) FindDefinition(repoRoot, relPath string, line, col int, timeo
 		err := client.Call("textDocument/definition", params, &raw)
 		p.reqStats.countAnswer(err)
 		if err != nil {
+			p.reqStats.noteContentModified(err)
 			ch <- result{nil, err}
 			return
 		}

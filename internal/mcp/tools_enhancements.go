@@ -3565,15 +3565,24 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	if s.semanticMgr != nil {
 		enrichStatuses = s.semanticMgr.EnrichmentStatuses()
 	}
-	enrichmentIncomplete := false
+	// A pass partial only because its server kept cancelling requests with
+	// ContentModified (bound_reason content_modified) finished inside its
+	// deadline, so the timeout advice is given only when some incomplete
+	// pass was cut, abandoned or failed for another reason.
+	enrichmentIncomplete, timeoutMayHelp := false, false
 	for _, st := range enrichStatuses {
 		if st.State == semantic.EnrichStatePartial || st.State == semantic.EnrichStateAbandoned || st.State == semantic.EnrichStateFailed {
 			enrichmentIncomplete = true
-			break
+			if st.BoundReason != semantic.EnrichBoundContentModified {
+				timeoutMayHelp = true
+			}
 		}
 	}
 	if enrichmentIncomplete {
 		msg := "Semantic enrichment did not complete for at least one repo/provider (see semantic_enrichment) — LSP-tier edges may be missing and tier-filtered queries (e.g. find_usages min_tier=lsp_resolved) may under-report. Re-run enrichment (reindex_repository) or raise GORTEX_LSP_ENRICH_TIMEOUT."
+		if !timeoutMayHelp {
+			msg = "Semantic enrichment did not complete for at least one repo/provider (see semantic_enrichment): the language server cancelled some requests with ContentModified and never answered them (bound_reason content_modified), so LSP-tier edges may be missing and tier-filtered queries (e.g. find_usages min_tier=lsp_resolved) may under-report. The pass finished inside its deadline, so raising GORTEX_LSP_ENRICH_TIMEOUT does not help; re-run enrichment (reindex_repository)."
+		}
 		if recommendation == "" {
 			recommendation = msg
 		} else {

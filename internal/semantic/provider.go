@@ -179,7 +179,9 @@ type EnrichResult struct {
 	AbortReason string `json:"abort_reason,omitempty"`
 	// BoundReason states why the add-phase stopped where it did, so a
 	// "completed" state that covered < 100% of its targets is never read as
-	// full coverage: "budget" (a deadline cut the pass), "cap" (the pass
+	// full coverage: "budget" (a deadline cut the pass), "content_modified"
+	// (the pass finished in time, but the server cancelled some requests
+	// with ContentModified and never answered them), "cap" (the pass
 	// finished but some targets were skipped, e.g. no source position or an
 	// unservable file), or "completed_all" (every target visited).
 	BoundReason string `json:"bound_reason,omitempty"`
@@ -207,9 +209,14 @@ type EnrichResult struct {
 // Bounding reasons for the enrichment add-phase (EnrichResult.BoundReason /
 // EnrichmentStatus.BoundReason).
 const (
-	EnrichBoundBudget       = "budget"
-	EnrichBoundCap          = "cap"
-	EnrichBoundCompletedAll = "completed_all"
+	EnrichBoundBudget = "budget"
+	// EnrichBoundContentModified marks a partial pass that finished inside
+	// its deadline but lost requests the language server kept answering
+	// with ContentModified. A longer deadline does not help; running the
+	// pass again does.
+	EnrichBoundContentModified = "content_modified"
+	EnrichBoundCap             = "cap"
+	EnrichBoundCompletedAll    = "completed_all"
 )
 
 // Enrichment lifecycle states surfaced per (repo, provider) via
