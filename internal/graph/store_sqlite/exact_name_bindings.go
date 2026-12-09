@@ -8,6 +8,9 @@ import (
 
 var _ graph.BindingCappedNameReader = (*Store)(nil)
 
+// maxBindingPage bounds one filtered binding page read.
+const maxBindingPage = 4096
+
 // FindNodesByNameBindingCapped reads every declaration with this exact name
 // and at most bindingLimit parameters and locals, lowest IDs first. The kind
 // test and the binding LIMIT run on the name index, and path prefixes are
@@ -36,12 +39,22 @@ func (s *Store) findNodesByNameBindingCapped(ctx context.Context, name string, s
 		predicate += ` AND (` + pathPredicate + `)`
 		filterArgs = append(filterArgs, pathArgs...)
 	}
-	base := `SELECT ` + qualifiedNodeColumns("path_node", lookupNodeCols) + ` FROM nodes path_node INDEXED BY nodes_by_name
-WHERE path_node.name = ? AND path_node.view_gen = ? AND `
-	kindArgs := []any{name, s.viewGen, string(graph.KindParam), string(graph.KindLocal)}
+	// IDs are chosen on the covering name index and rows fetched by key: a
+	// row-returning scan of the name index reads the table row of every
+	// same-named entry, the thousands of skipped bindings included (30 ms
+	// for err here, against 2 ms this way).
+	selectIDs := func(kind string) string {
+		return `SELECT path_node.id FROM nodes path_node INDEXED BY nodes_by_name
+WHERE path_node.name = ? AND path_node.view_gen = ? AND path_node.kind ` + kind + ` AND ` + predicate
+	}
+	fetch := func(ids string) string {
+		return `SELECT ` + qualifiedNodeColumns("n", lookupNodeCols) + ` FROM nodes n
+WHERE n.view_gen = ? AND n.id IN (` + ids + `) ORDER BY n.id`
+	}
+	kindArgs := []any{s.viewGen, name, s.viewGen, string(graph.KindParam), string(graph.KindLocal)}
 
 	decls, err := s.scanNameRows(ctx, outlineQuery{
-		sql:  base + `path_node.kind NOT IN (?, ?) AND ` + predicate + ` ORDER BY path_node.id`,
+		sql:  fetch(selectIDs(`NOT IN (?, ?)`)),
 		args: append(append([]any{}, kindArgs...), filterArgs...),
 	})
 	var out []*graph.Node
@@ -54,9 +67,11 @@ WHERE path_node.name = ? AND path_node.view_gen = ? AND `
 		return out, false, err
 	}
 
-	// Bindings are read in ID-ordered pages of limit+1: one sentinel row past
-	// the limit tells a capped name from one that fits. Accept runs between
-	// pages, with no rows open; a page it thins out is followed by the next.
+	// Bindings are read in ID-ordered pages, the first of limit+1: one
+	// sentinel row past the limit tells a capped name from one that fits.
+	// Accept runs between pages, with no rows open; a page it thins out is
+	// followed by the next, twice as large, so a filter that rejects most
+	// bindings costs a few reads rather than one per limit+1 rows.
 	page := bindingLimit + 1
 	var bindings []*graph.Node
 	after := ""
@@ -64,7 +79,7 @@ WHERE path_node.name = ? AND path_node.view_gen = ? AND `
 		args := append(append([]any{}, kindArgs...), after)
 		args = append(append(args, filterArgs...), page)
 		rows, err := s.scanNameRows(ctx, outlineQuery{
-			sql:  base + `path_node.kind IN (?, ?) AND path_node.id > ? AND ` + predicate + ` ORDER BY path_node.id LIMIT ?`,
+			sql:  fetch(selectIDs(`IN (?, ?) AND path_node.id > ?`) + ` ORDER BY path_node.id LIMIT ?`),
 			args: args,
 		})
 		for _, n := range rows {
@@ -79,6 +94,7 @@ WHERE path_node.name = ? AND path_node.view_gen = ? AND `
 			break
 		}
 		after = rows[len(rows)-1].ID
+		page = max(page, min(page*2, maxBindingPage))
 	}
 	truncated := len(bindings) > bindingLimit
 	if truncated {
