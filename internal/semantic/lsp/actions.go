@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -63,6 +64,9 @@ type FixAllOptions struct {
 	// edit naming any refused file is not applied and the run stops with
 	// that error.
 	PathGuard func(absPath string) error
+	// Context, when set, ends each diagnostics wait early once it is
+	// done, so a cancelled caller stops waiting on the server.
+	Context context.Context
 }
 
 // FixAllResult summarises a fix-all run.
@@ -102,6 +106,9 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 	}
 	if opts.MaxActionsPerIter <= 0 {
 		opts.MaxActionsPerIter = 50
+	}
+	if opts.Context == nil {
+		opts.Context = context.Background()
 	}
 	if opts.DiagnosticTimeout <= 0 {
 		opts.DiagnosticTimeout = 5 * time.Second
@@ -196,7 +203,7 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 		// Wait for the server to refresh diagnostics so the next
 		// iteration sees the new state. Best-effort; if no waiter
 		// fires we move on with the cached snapshot.
-		_ = p.WaitForDiagnostics(opts.AbsPath, opts.DiagnosticTimeout)
+		_ = p.WaitForDiagnostics(opts.Context, opts.AbsPath, opts.DiagnosticTimeout)
 	}
 	if d, ok := p.LastDiagnostics(opts.AbsPath); ok {
 		result.FinalDiagnostics = d

@@ -104,8 +104,10 @@ func resolveFnPointerDispatch(g graph.Store, cands *frameworkPassCandidates) int
 		return 0
 	}
 
-	// Field←field propagation fixpoint.
-	for iter := 0; iter < 8; iter++ {
+	// Field←field propagation, run to the fixpoint: a productive pass adds at
+	// least one function to a slot and none is removed, so the loop ends, and
+	// the converged slots do not depend on the order copies arrive in.
+	for {
 		changed := false
 		for _, c := range copies {
 			for id, n := range slotFns[c.from] {

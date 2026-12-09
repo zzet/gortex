@@ -126,12 +126,17 @@ func deadCodeVerdictPageSQL(allowedEdgeKinds int) string {
 }
 
 func deadCodeIncomingProbeSQL(allowedEdgeKinds int) string {
-	probe := `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.view_gen = n.view_gen)`
+	probe := `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	if allowedEdgeKinds > 0 {
-		probe = `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen)`
+		probe = `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	}
 	return probe
 }
+
+// deadCodeNotOwnBindingSQL keeps a member_of edge from one of a function's or
+// method's own bindings ("<id>#...") out of its usage probe, as
+// graph.IsOwnBindingMemberOf does. It reads e.from_id only for such edges.
+const deadCodeNotOwnBindingSQL = ` AND NOT (e.kind = '` + string(graph.EdgeMemberOf) + `' AND n.kind IN ('` + string(graph.KindFunction) + `', '` + string(graph.KindMethod) + `') AND substr(e.from_id, 1, length(n.id) + 1) = n.id || '#')`
 
 // deadCodeVerdictPage runs one verdict page: the dead ids (in id order), how
 // many ids it examined, and the last one.

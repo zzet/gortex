@@ -184,3 +184,63 @@ func TestRunRepositoryTopologyBatchReleasesOnEveryExitAndRejectsStaleContext(t *
 		t.Fatal("ordinary topology mutation remained blocked after batch exit")
 	}
 }
+
+// A repository teardown during a topology batch joins it instead of waiting
+// for the batch to release the gate. No batch member step writes beside it,
+// and the batch cannot end under it.
+func TestRepositoryTeardownJoinsTopologyBatch(t *testing.T) {
+	configManager, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mi := NewMultiIndexer(graph.New(), parser.NewRegistry(), search.NewNull(), configManager, zap.NewNop())
+
+	joined := make(chan func(bool), 1)
+	batchDone := make(chan error, 1)
+	go func() {
+		batchDone <- mi.RunRepositoryTopologyBatch(context.Background(), func(context.Context) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			finish, err := mi.admitRepositoryTeardown(ctx)
+			if err != nil {
+				return err
+			}
+			joined <- finish
+			return nil
+		})
+	}()
+	var finish func(bool)
+	select {
+	case finish = <-joined:
+	case err := <-batchDone:
+		t.Fatalf("teardown was not admitted inside the batch: %v", err)
+	}
+	if mi.topologyBatch.Load().writers.TryRLock() {
+		t.Fatal("a batch member step must not write beside a joined teardown")
+	}
+	select {
+	case err := <-batchDone:
+		t.Fatalf("batch ended under an admitted teardown: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	finish(true)
+	if err := <-batchDone; err != nil {
+		t.Fatal(err)
+	}
+
+	// Outside a batch the teardown takes the gate's read side as before.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	finish, err = mi.admitRepositoryTeardown(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mi.batchMutationGate.TryLock() {
+		t.Fatal("teardown outside a batch must hold the batch gate's read side")
+	}
+	finish(false)
+	if !mi.batchMutationGate.TryLock() {
+		t.Fatal("teardown finish must release the batch gate")
+	}
+	mi.batchMutationGate.Unlock()
+}

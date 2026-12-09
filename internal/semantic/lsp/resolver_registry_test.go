@@ -218,9 +218,9 @@ func TestResolverHelperMux_RoutesByExtension(t *testing.T) {
 func TestNewLazyResolverHelper_LookupRunsPerCall(t *testing.T) {
 	var calls int
 	h := NewLazyResolverHelper(
-		func() (*Provider, error) {
+		func() (*Provider, func(), error) {
 			calls++
-			return nil, errors.New("simulated")
+			return nil, nil, errors.New("simulated")
 		},
 		t.TempDir(),
 		nil,

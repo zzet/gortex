@@ -413,11 +413,19 @@ func emitGoFunctionShapeWithCapturePlan(ownerID string, defNode *sitter.Node, pa
 		emitGoFunctionShape(ownerID, defNode, paramsCap, resultCap, src, filePath, declLine, imports, result)
 		return
 	}
+	receiver, receiverType := emitGoReceiverNode(ownerID, defNode, src, filePath, result)
 	emitGoParamNodes(ownerID, paramsCap, src, filePath, declLine, result)
 	emitGoReturnEdges(ownerID, resultCap, src, filePath, declLine, result)
+	results := emitGoResultNodes(ownerID, capturedGoNode(resultCap), src, filePath, result)
 	emitGoGenericParamNodes(ownerID, defNode, src, filePath, declLine, result)
 	emitGoPlannedClosures(ownerID, declLine, src, filePath, result, plan)
 	emitGoPlannedChannels(ownerID, src, filePath, result, plan)
 	params := goParamNamesFromCapture(paramsCap, src)
+	if receiver != "" {
+		params[receiver] = receiverType
+	}
+	for name, typ := range results {
+		params[name] = typ
+	}
 	emitGoPlannedDataflow(ownerID, declLine, plan, params, imports, src, filePath, result)
 }
