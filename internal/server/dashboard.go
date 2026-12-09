@@ -176,10 +176,6 @@ func splitOwner(prefix string) (owner, name string) {
 	return "", prefix
 }
 
-func reposFromGraph(g graph.Store) []repoEntry {
-	return repoEntries(g.RepoStats())
-}
-
 func repoEntries(stats map[string]graph.GraphStats) []repoEntry {
 	out := make([]repoEntry, 0, len(stats))
 	for prefix, s := range stats {
@@ -1574,6 +1570,10 @@ type dashboardSnapshot struct {
 		Repos      int    `json:"repos"`
 		Caveats    int    `json:"caveats"`
 		Version    string `json:"version"`
+		// SnapshotAgeMS is the age of the older of the cached stats and repo
+		// snapshots this response was built from; 0 when both were collected
+		// for this request.
+		SnapshotAgeMS int64 `json:"snapshot_age_ms"`
 	} `json:"stats"`
 	Kinds     []kvEntry                  `json:"kinds"`
 	Languages []kvEntry                  `json:"languages"`
@@ -1607,14 +1607,27 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// counters and the repo table describe one generation.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	stats := h.graph.Stats()
+	// Both halves are whole-corpus aggregates, so they come from the shared
+	// snapshot caches: polled and concurrent dashboards join one collection
+	// instead of each rescanning the store.
+	stats, statsAge, err := h.statsSnapshot.get(r.Context(), h.graph, read.pin)
+	if err != nil {
+		WriteJSONError(w, http.StatusServiceUnavailable, "Dashboard stats are not available: "+err.Error())
+		return
+	}
+	repos, reposAge, err := h.repoSnapshot.get(r.Context(), h.graph, read.pin)
+	if err != nil {
+		WriteJSONError(w, http.StatusServiceUnavailable, "Dashboard repositories are not available: "+err.Error())
+		return
+	}
 	snap := dashboardSnapshot{}
 	snap.Stats.TotalNodes = stats.TotalNodes
 	snap.Stats.TotalEdges = stats.TotalEdges
 	snap.Stats.Version = h.version
+	snap.Stats.SnapshotAgeMS = max(statsAge, reposAge).Milliseconds()
 	snap.Kinds = mapToOrderedKV(stats.ByKind)
 	snap.Languages = mapToOrderedKV(stats.ByLanguage)
-	snap.Repos = reposFromGraph(h.graph)
+	snap.Repos = repos
 	snap.Stats.Repos = len(snap.Repos)
 
 	if h.activity != nil {
