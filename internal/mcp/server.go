@@ -465,6 +465,11 @@ type Server struct {
 	// link.
 	outputPreWriteHook func(path string)
 
+	// simulateDiagnosticsHook is a fault-injection seam, nil in production.
+	// It fires in simulateDiagnosticsAtStep while the file's language server
+	// is pinned, so a test can show a panic there still releases the pin.
+	simulateDiagnosticsHook func(absPath string)
+
 	// batchTransactions holds daemon-lifetime delivery receipts for atomic
 	// batch edits. sync.Map's zero value keeps directly-constructed test and
 	// embedded servers usable without constructor wiring. The write/remove

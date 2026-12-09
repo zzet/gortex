@@ -329,7 +329,9 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 	const npmRestubChunkSize = 2048
 	for start := 0; start < len(calls); start += npmRestubChunkSize {
 		end := min(start+npmRestubChunkSize, len(calls))
-		if dropped := graph.ApplyEdgeReindexes(g, calls[start:end]); len(dropped) != 0 {
+		dropped := graph.ApplyEdgeReindexes(g, calls[start:end])
+		recordParkedReferences(g, calls[start:end])
+		if len(dropped) != 0 {
 			return nil, fmt.Errorf("npm binding write did not apply; refusing provider eviction (%d caller edges)", len(dropped))
 		}
 		var chunkObsolete []*graph.Edge
@@ -342,7 +344,9 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 			graph.RemoveEdgesExact(g, chunkObsolete)
 		}
 	}
-	if dropped := graph.ApplyEdgeReindexes(g, imports); len(dropped) != 0 {
+	dropped := graph.ApplyEdgeReindexes(g, imports)
+	recordParkedReferences(g, imports)
+	if len(dropped) != 0 {
 		return nil, fmt.Errorf("npm binding write did not apply; refusing provider eviction (%d caller edges)", len(dropped))
 	}
 	if len(consumerSet) == 0 {

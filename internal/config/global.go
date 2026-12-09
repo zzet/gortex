@@ -566,13 +566,24 @@ func LoadGlobal(configPath ...string) (*GlobalConfig, error) {
 	return gc, nil
 }
 
-// SetConfigPath overrides the file path used by Save().
+// SetConfigPath overrides the file path used by Save(). It takes the save
+// lock, so a save running on another goroutine sees either path, never a
+// torn write.
 func (gc *GlobalConfig) SetConfigPath(path string) {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
 	gc.configPath = path
 }
 
 // ConfigPath returns the file path used by Save().
 func (gc *GlobalConfig) ConfigPath() string {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	return gc.configPathLocked()
+}
+
+// configPathLocked is ConfigPath for callers holding globalConfigMu.
+func (gc *GlobalConfig) configPathLocked() string {
 	if gc.configPath == "" {
 		return DefaultGlobalConfigPath()
 	}
@@ -592,7 +603,7 @@ func (gc *GlobalConfig) Save() error {
 }
 
 func saveGlobalConfigLocked(gc *GlobalConfig) error {
-	path := gc.ConfigPath()
+	path := gc.configPathLocked()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("creating config directory %s: %w", dir, err)

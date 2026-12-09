@@ -49,6 +49,30 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("thrift_namespace_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, nil, "thrift")
+		if got, want := ExtractorVersionStaleLangs(old), []string{"thrift"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous Thrift extraction must restage only Thrift: got %v, want %v", got, want)
+		}
+		if got, want := merkleSaltFor("x.thrift"), "_post_extraction_policy@2|thrift@2"; got != want {
+			t.Errorf("Thrift extractor salt = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("rust_asserted_fields_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 3, "toml": 2})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust", "toml"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous assertion field extraction must restage Rust and TOML: got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("rust_standard_arc_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 4})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous standard Arc extraction must restage Rust: got %v, want %v", got, want)
+		}
+	})
+
 	t.Run("only_behind_langs", func(t *testing.T) {
 		stored := map[string]int{"go": 1, "python": 2, "ruby": 1}
 		current := map[string]int{"go": 2, "python": 2, "ruby": 1, "rust": 3, "lua": 1}
@@ -259,22 +283,28 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		policySalt := "_post_extraction_policy@2"
-		for _, path := range []string{"Model.java", "model.rb", "schema.ex"} {
+		for _, path := range []string{"Model.java", "tool.bash"} {
 			if got := merkleSaltFor(path); got != policySalt {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
+		}
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@2"; got != want {
+			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@2"; got != want {
+			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
 		}
 		// Previous JS/TS rows lack evidence of directly named exports.
 		if got := ExtractorVersionStaleLangs(
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
-		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@8", "model.py": policySalt + "|python@3", "index.htm": policySalt + "|html@2"} {
+		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@10", "model.py": policySalt + "|python@3", "index.htm": policySalt + "|html@2"} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("model.go"), policySalt+"|go@5"; got != want {
+		if got, want := merkleSaltFor("model.go"), policySalt+"|go@9"; got != want {
 			t.Errorf("Go extractor salt = %q, want %q", got, want)
 		}
 
@@ -284,10 +314,10 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@3"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@4"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@7"; got != want {
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@11"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
@@ -300,6 +330,9 @@ func TestStaleLangsDetection(t *testing.T) {
 			if got, want := merkleSaltFor(path), policySalt+"|cpp@5"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
+		}
+		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@3"; got != want {
+			t.Errorf("TOML extractor salt = %q, want %q", got, want)
 		}
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or

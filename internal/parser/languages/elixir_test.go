@@ -166,3 +166,50 @@ end
 	assert.Contains(t, loadActions, "user_controller.ex::MyAppWeb.UserController.update")
 	assert.NotContains(t, loadActions, "user_controller.ex::MyAppWeb.UserController.index")
 }
+
+// Given a Phoenix controller with plugs over several actions and a LiveView
+// whose HEEx template renders several components, when each is extracted 32
+// times, then the plug and renders_child edges come in the same order every
+// time: plugs in source order with actions by name, components by name.
+func TestElixirExtractor_FrameworkEdgesInStableOrder(t *testing.T) {
+	controller := `defmodule MyAppWeb.UserController do
+  plug :authenticate
+  plug :load_user when action in [:show, :update]
+
+  def update(conn, _params), do: conn
+  def index(conn, _params), do: conn
+  def show(conn, _params), do: conn
+
+  def authenticate(conn, _), do: conn
+  def load_user(conn, _), do: conn
+end
+`
+	extract := func(path, src string) func() ([]*graph.Edge, error) {
+		return func() ([]*graph.Edge, error) {
+			res, err := NewElixirExtractor().Extract(path, []byte(src))
+			if err != nil {
+				return nil, err
+			}
+			return res.Edges, nil
+		}
+	}
+	const c = "user_controller.ex::MyAppWeb.UserController."
+	var plugs []string
+	for _, e := range extractRepeatedly(t, extract("user_controller.ex", controller), graph.EdgeCalls) {
+		if p, _ := e.Meta["phoenix_plug"].(string); p != "" {
+			plugs = append(plugs, p+" "+e.From)
+		}
+	}
+	require.Equal(t, []string{
+		"authenticate " + c + "index", "authenticate " + c + "show", "authenticate " + c + "update",
+		"load_user " + c + "show", "load_user " + c + "update",
+	}, plugs)
+
+	live := "defmodule MyApp.PageLive do\n  use Phoenix.LiveView\n\n  def render(assigns) do\n    ~H\"\"\"\n" +
+		"    <MyApp.UI.Zed /><.button>Save</.button><MyApp.UI.Card /><.alpha />\n    \"\"\"\n  end\nend\n"
+	var children []string
+	for _, e := range extractRepeatedly(t, extract("page_live.ex", live), graph.EdgeRendersChild) {
+		children = append(children, e.Meta["child_name"].(string))
+	}
+	require.Equal(t, []string{".alpha", ".button", "MyApp.UI.Card", "MyApp.UI.Zed"}, children)
+}

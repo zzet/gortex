@@ -727,3 +727,31 @@ func TestRouter_Stats_ReportsInUsePin(t *testing.T) {
 		t.Fatalf("want InUse=0 after release, got %+v", stats)
 	}
 }
+
+// AcquireSpecWorkspace pins its provider until release; a repeated release
+// must not drop a pin some other request still holds.
+func TestRouter_AcquireSpecWorkspace_ReleaseIsPerAcquisition(t *testing.T) {
+	root := t.TempDir()
+	r := NewRouter(root, zap.NewNop())
+	spec := &ServerSpec{Name: "acquire-fixture", Languages: []string{"go"}}
+	r.RegisterSpec(spec)
+	r.avail[spec.Name] = true
+	injectProvider(r, spec.Name, root, time.Now(), 0)
+
+	p, releaseA, err := r.AcquireSpecWorkspace(spec, root)
+	require.NoError(t, err)
+	_, releaseB, err := r.AcquireSpecWorkspace(spec, root)
+	require.NoError(t, err)
+	releaseA()
+	releaseA()
+	assert.Equal(t, 1, r.Stats()[0].InUse, "a repeated release consumed another request's pin")
+	assert.Zero(t, r.CloseCheckoutWorkspace("go", root), "eviction closed a pinned provider")
+	assert.False(t, p.closed)
+	releaseB()
+	assert.Equal(t, 1, r.CloseCheckoutWorkspace("go", root))
+
+	require.NoError(t, r.Close())
+	_, release, err := r.AcquireSpecWorkspace(spec, root)
+	require.Error(t, err)
+	assert.Nil(t, release, "a failed acquisition pins nothing")
+}

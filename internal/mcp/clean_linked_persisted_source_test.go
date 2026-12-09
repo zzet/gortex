@@ -42,6 +42,7 @@ type cleanLinkedSourceFixture struct {
 	ids       []store_sqlite.Checkout
 	close     func()
 	observed  map[string]any
+	prepare   func(context.Context) context.Context // optional, applied to the call's context
 }
 
 func newCleanLinkedSourceFixture(t *testing.T) *cleanLinkedSourceFixture {
@@ -219,7 +220,11 @@ func (f *cleanLinkedSourceFixture) call(t *testing.T, root string, requestID int
 	defer f.srv.facades.capture(leaf.tool, leaf.handler)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	return f.readSource(t, f.session(t, ctx, root, root), requestID)
+	ctx = f.session(t, ctx, root, root)
+	if f.prepare != nil {
+		ctx = f.prepare(ctx)
+	}
+	return f.readSource(t, ctx, requestID)
 }
 
 // session connects and initializes a facade session whose working directory
