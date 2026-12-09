@@ -13,11 +13,12 @@ import (
 // edges where an external library's call is not represented in the graph.
 // A duplicate declaration/import is ambiguous and never grants a link.
 type rustStdModule struct {
-	src     []byte
-	imports map[string]string
-	decls   map[string]string
-	funcs   map[string]*sitter.Node
-	impls   map[string]string
+	src        []byte
+	imports    map[string]string
+	decls      map[string]string
+	funcs      map[string]*sitter.Node
+	impls      map[string]string
+	readLimits map[string]bool
 }
 
 func emitRustStdCalls(root *sitter.Node, ranges []funcRange, file string, src []byte, result *parser.ExtractionResult) {
@@ -96,6 +97,7 @@ func emitRustStdCalls(root *sitter.Node, ranges []funcRange, file string, src []
 		m.emitCapturedDisplay(root, emit)
 	}
 	if hasRead {
+		m.readLimits = m.positiveReadLimits(root)
 		m.emitReadDelegation(emit)
 	}
 }
@@ -193,7 +195,7 @@ func (m rustStdModule) fnShadow(fn *sitter.Node) map[string]bool {
 				names[name] = true
 			}
 			return false
-		case "macro_definition", "mod_item", "struct_item", "type_item", "enum_item":
+		case "macro_definition", "mod_item", "struct_item", "type_item", "enum_item", "const_item", "static_item", "const_parameter":
 			names[m.text(n.ChildByFieldName("name"))] = true
 			return false
 		case "function_item":

@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"math"
 	"strconv"
 	"strings"
 
@@ -46,10 +47,11 @@ func (v rustReadValue) forwarded(op rustReadOperation) rustReadOperation {
 }
 
 type rustReadFunction struct {
-	body     *sitter.Node
-	params   map[string]rustReadValue
-	shadow   map[string]bool
-	unstable map[string]bool
+	body             *sitter.Node
+	params           map[string]rustReadValue
+	shadow           map[string]bool
+	unstable         map[string]bool
+	opaqueLimitScope bool
 }
 
 // Model the borrowed std::io adapters whose read operations delegate to the
@@ -87,7 +89,16 @@ func (m rustStdModule) emitReadDelegation(emit func(*sitter.Node, string, string
 				}
 			case "let_condition", "match_arm", "for_expression":
 				m.markPattern(info.unstable, n.ChildByFieldName("pattern"))
-			case "function_item", "closure_expression", "macro_invocation":
+			case "macro_invocation":
+				// A statement macro can declare a local const. An expression
+				// nested inside another expression cannot shadow callers.
+				parent := n.Parent()
+				if parent != nil && parent.Type() == "expression_statement" {
+					parent = parent.Parent()
+				}
+				info.opaqueLimitScope = info.opaqueLimitScope || (parent != nil && parent.Type() == "block")
+				return false
+			case "function_item", "closure_expression":
 				return false
 			}
 			return true
@@ -156,13 +167,14 @@ func (m rustStdModule) borrowedReader(text string) rustReaderKind {
 	return kind
 }
 
-func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue, shadow map[string]bool) rustReadValue {
+func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue, scope *rustReadFunction) rustReadValue {
+	shadow := scope.shadow
 	if n == nil {
 		return rustReadValue{}
 	}
 	switch n.Type() {
 	case "reference_expression":
-		return m.readerValue(n.ChildByFieldName("value"), env, shadow)
+		return m.readerValue(n.ChildByFieldName("value"), env, scope)
 	case "identifier":
 		return env[m.text(n)]
 	case "struct_expression":
@@ -180,7 +192,7 @@ func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue,
 			root, _, _ := strings.Cut(path, "::")
 			args := n.ChildByFieldName("arguments")
 			if !shadow[""] && !shadow[root] && m.canonical(path) == "std::io::BufReader::new" && args != nil && args.NamedChildCount() == 1 {
-				value := m.readerValue(args.NamedChild(0), env, shadow)
+				value := m.readerValue(args.NamedChild(0), env, scope)
 				if value.kind != 0 {
 					value.kind, value.adapter, value.bufReader = rustBufRead, true, true
 					return value
@@ -191,10 +203,10 @@ func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue,
 			// Read::take preserves the bound of its input; Take<R> also
 			// implements BufRead when R does.
 			args := n.ChildByFieldName("arguments")
-			if args == nil || args.NamedChildCount() != 1 || !rustPositiveTakeLimit(args.NamedChild(0), m.src) {
+			if args == nil || args.NamedChildCount() != 1 || !m.positiveTakeLimit(args.NamedChild(0), scope) {
 				return rustReadValue{}
 			}
-			value := m.readerValue(fn.ChildByFieldName("value"), env, shadow)
+			value := m.readerValue(fn.ChildByFieldName("value"), env, scope)
 			if value.kind != 0 && (value.typ == "" || value.adapter) {
 				value.adapter = true
 				return value
@@ -204,16 +216,62 @@ func (m rustStdModule) readerValue(n *sitter.Node, env map[string]rustReadValue,
 	return rustReadValue{}
 }
 
-// A dynamic limit can be zero. Only accept the supported positive literals,
-// including their parenthesised, underscored, and u64 spellings.
-func rustPositiveTakeLimit(n *sitter.Node, src []byte) bool {
+// A dynamic limit can be zero. For named limits, accept only an unshadowed
+// module-level u64 const with a positive literal or a product of two literals.
+func (m rustStdModule) positiveReadLimits(root *sitter.Node) map[string]bool {
+	limits := make(map[string]bool)
+	for n := range root.NamedChildren() {
+		if n.Type() != "const_item" || m.text(n.ChildByFieldName("type")) != "u64" {
+			continue
+		}
+		name := m.text(n.ChildByFieldName("name"))
+		if _, imported := m.imports[name]; m.decls[name] != "const_item" || imported {
+			continue
+		}
+		// Rust outer attributes, including cfg, are siblings of the item.
+		previous := n.PrevNamedSibling()
+		for previous != nil && (previous.Type() == "line_comment" || previous.Type() == "block_comment") {
+			previous = previous.PrevNamedSibling()
+		}
+		if previous != nil && previous.Type() == "attribute_item" {
+			continue
+		}
+		value := rustTakeUnparen(n.ChildByFieldName("value"))
+		if m.takeLimitLiteral(value) > 0 {
+			limits[name] = true
+		} else if value != nil && value.Type() == "binary_expression" && m.text(value.ChildByFieldName("operator")) == "*" {
+			left := m.takeLimitLiteral(value.ChildByFieldName("left"))
+			right := m.takeLimitLiteral(value.ChildByFieldName("right"))
+			if left > 0 && right > 0 && left <= math.MaxUint64/right {
+				limits[name] = true
+			}
+		}
+	}
+	return limits
+}
+
+func (m rustStdModule) positiveTakeLimit(n *sitter.Node, scope *rustReadFunction) bool {
+	n = rustTakeUnparen(n)
+	if n != nil && n.Type() == "identifier" {
+		name := m.text(n)
+		return !scope.opaqueLimitScope && !scope.shadow[""] && !scope.shadow[name] && m.readLimits[name]
+	}
+	return m.takeLimitLiteral(n) > 0
+}
+
+func rustTakeUnparen(n *sitter.Node) *sitter.Node {
 	for n != nil && n.Type() == "parenthesized_expression" && n.NamedChildCount() == 1 {
 		n = n.NamedChild(0)
 	}
+	return n
+}
+
+func (m rustStdModule) takeLimitLiteral(n *sitter.Node) uint64 {
+	n = rustTakeUnparen(n)
 	if n == nil || n.Type() != "integer_literal" {
-		return false
+		return 0
 	}
-	text := strings.ReplaceAll(strings.TrimSuffix(n.Content(src), "u64"), "_", "")
+	text := strings.ReplaceAll(strings.TrimSuffix(m.text(n), "u64"), "_", "")
 	base := 10
 	if len(text) > 2 && text[0] == '0' {
 		switch text[1] {
@@ -226,7 +284,10 @@ func rustPositiveTakeLimit(n *sitter.Node, src []byte) bool {
 		}
 	}
 	value, err := strconv.ParseUint(text, base, 64)
-	return err == nil && value > 0
+	if err != nil {
+		return 0
+	}
+	return value
 }
 
 func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[int]rustReadOperation, effect func(*sitter.Node, rustReadValue, rustReadOperation)) {
@@ -247,7 +308,7 @@ func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[
 					return true
 				}
 				if site.Type() == "field_expression" {
-					value := m.readerValue(site.ChildByFieldName("value"), env, fn.shadow)
+					value := m.readerValue(site.ChildByFieldName("value"), env, fn)
 					if value.typ != "" && !value.adapter {
 						return true
 					}
@@ -266,7 +327,7 @@ func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[
 					if args != nil {
 						for i := 0; i < int(args.NamedChildCount()); i++ {
 							if op := reads[m.text(site)][i]; op != 0 {
-								value := m.readerValue(args.NamedChild(i), env, fn.shadow)
+								value := m.readerValue(args.NamedChild(i), env, fn)
 								if op := value.forwarded(op); op != 0 {
 									effect(n, value, op)
 								}
@@ -285,7 +346,7 @@ func (m rustStdModule) walkReadCalls(fn *rustReadFunction, reads map[string]map[
 			}
 			name := m.text(pattern)
 			if !fn.unstable[name] {
-				env[name] = m.readerValue(stmt.ChildByFieldName("value"), env, fn.shadow)
+				env[name] = m.readerValue(stmt.ChildByFieldName("value"), env, fn)
 			}
 		}
 	}
