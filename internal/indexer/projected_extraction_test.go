@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -106,10 +107,29 @@ func fileGraph(g graph.Store, graphPath string) []string {
 	return rows
 }
 
-func projectedHandoffs(idx *Indexer) int {
-	idx.projectedMu.Lock()
-	defer idx.projectedMu.Unlock()
-	return len(idx.projected)
+// handoffCount counts the handoffs idx owns in the process-wide set.
+func handoffCount(idx *Indexer) int {
+	projectedHandoffs.mu.Lock()
+	defer projectedHandoffs.mu.Unlock()
+	n := 0
+	for _, entry := range projectedHandoffs.order {
+		if entry.owner == idx {
+			n++
+		}
+	}
+	return n
+}
+
+// metaSnapshot renders every node's and edge's metadata.
+func metaSnapshot(p *Projection) string {
+	var b strings.Builder
+	for _, n := range p.Nodes {
+		fmt.Fprintf(&b, "%s %v\n", n.ID, n.Meta)
+	}
+	for _, e := range p.Edges {
+		fmt.Fprintf(&b, "%s>%s %v\n", e.From, e.To, e.Meta)
+	}
+	return b.String()
 }
 
 // A write projects its bytes before writing them; the patch that follows
@@ -120,18 +140,22 @@ func TestWritePatchReusesProjectionExtraction(t *testing.T) {
 	parseIdx, parseGraph, parseAbs, parseParses := newHandoffFixture(t)
 
 	handoffParses.calls.Store(0)
-	_, err := handoffIdx.ProjectWrite(t.Context(), handoffAbs, []byte(handoffAfter))
+	projection, err := handoffIdx.ProjectWrite(t.Context(), handoffAbs, []byte(handoffAfter))
 	require.NoError(t, err)
-	require.Equal(t, 1, projectedHandoffs(handoffIdx))
+	require.Equal(t, 1, handoffCount(handoffIdx))
+	published := metaSnapshot(projection)
 	writeAndPatch(t, handoffIdx, handoffAbs, handoffAfter)
 	require.EqualValues(t, 1, handoffParses.calls.Load(), "the patch parsed the projected bytes again")
-	require.Zero(t, projectedHandoffs(handoffIdx))
+	require.Zero(t, handoffCount(handoffIdx))
+	// The patch stamped fingerprints and contract inputs onto the handed-off
+	// nodes; the projection readers see must not have changed with them.
+	require.Equal(t, published, metaSnapshot(projection))
 
 	// The read projection hands nothing off, so this patch parses.
 	parseParses.calls.Store(0)
 	_, err = parseIdx.ProjectSource(t.Context(), parseAbs, []byte(handoffAfter))
 	require.NoError(t, err)
-	require.Zero(t, projectedHandoffs(parseIdx))
+	require.Zero(t, handoffCount(parseIdx))
 	writeAndPatch(t, parseIdx, parseAbs, handoffAfter)
 	require.EqualValues(t, 2, parseParses.calls.Load())
 
@@ -152,14 +176,15 @@ func TestWritePatchParsesWhenBytesDifferFromProjection(t *testing.T) {
 	require.NoError(t, err)
 	writeAndPatch(t, idx, abs, handoffAfter)
 	require.EqualValues(t, 2, parses.calls.Load(), "the patch must parse bytes it was not handed")
-	require.Zero(t, projectedHandoffs(idx))
+	require.Zero(t, handoffCount(idx))
 
 	rows := fmt.Sprint(fileGraph(g, "handoff/handoff.go"))
 	require.Contains(t, rows, "handoff/handoff.go::Added")
 	require.NotContains(t, rows, "handoff/handoff.go::Stale")
 }
 
-// A handoff nobody takes, as for a refused write, is bounded and freed.
+// A handoff nobody takes, as for a refused write, is bounded and freed, and
+// a large source is not handed off at all.
 func TestProjectedHandoffsAreBoundedAndReleased(t *testing.T) {
 	idx, _, abs, _ := newHandoffFixture(t)
 	dir := filepath.Dir(abs)
@@ -167,17 +192,48 @@ func TestProjectedHandoffsAreBoundedAndReleased(t *testing.T) {
 		_, err := idx.ProjectWrite(t.Context(), filepath.Join(dir, fmt.Sprintf("f%d.go", i)), []byte(handoffAfter))
 		require.NoError(t, err)
 	}
-	require.Equal(t, projectedHandoffMaxFiles, projectedHandoffs(idx))
-	idx.projectedMu.Lock()
-	oldest := idx.projectedOrder[0]
-	idx.projectedMu.Unlock()
+	require.Equal(t, projectedHandoffMaxFiles, handoffCount(idx))
+	projectedHandoffs.mu.Lock()
+	oldest := projectedHandoffs.order[0]
+	projectedHandoffs.mu.Unlock()
 	require.Equal(t, filepath.Join(dir, "f2.go"), oldest.absPath)
 
 	// Expiry frees the tree without waiting for a patch.
-	idx.expireProjectedExtraction(oldest)
-	require.Equal(t, projectedHandoffMaxFiles-1, projectedHandoffs(idx))
+	projectedHandoffs.expire(oldest)
+	require.Equal(t, projectedHandoffMaxFiles-1, handoffCount(idx))
 	require.Nil(t, oldest.result.Tree)
 
+	// A source over the bound keeps the double parse and evicts nothing.
+	ext, _ := idx.registry.GetByLanguage("go")
+	big := make([]byte, projectedHandoffMaxBytes+1)
+	result := &parser.ExtractionResult{}
+	require.Same(t, result, idx.offerProjectedExtraction(filepath.Join(dir, "big.go"), "big.go", "go", ext, nil, false, big, result))
+	require.Equal(t, projectedHandoffMaxFiles-1, handoffCount(idx))
+
 	idx.releaseProjectedExtractions()
-	require.Zero(t, projectedHandoffs(idx))
+	require.Zero(t, handoffCount(idx))
+}
+
+// The projection's extraction queued the silent-zero note before the write;
+// a pass may flush the queue before the patch takes the extraction, so the
+// take queues it again for the patch's own pass.
+func TestTakenSilentZeroExtractionRequeuesItsNote(t *testing.T) {
+	idx, _, abs, _ := newHandoffFixture(t)
+	ext, _ := idx.registry.GetByLanguage("go")
+	src := []byte("package handoff\n\nfunc broken( {\n")
+	silent := &parser.ExtractionResult{Nodes: []*graph.Node{{
+		ID: "handoff.go", Kind: graph.KindFile, FilePath: "handoff.go",
+		Meta: map[string]any{"parse_health": "partial"},
+	}}}
+	require.True(t, silentZeroExtraction(silent))
+	idx.offerProjectedExtraction(abs, "handoff.go", "go", ext, idx.extractionOptions.Load(), idx.crashIsolationEnabled(), src, silent)
+
+	idx.silentZeroMu.Lock()
+	clear(idx.silentZero)
+	idx.silentZeroMu.Unlock()
+	require.NotNil(t, idx.takeProjectedExtraction(abs, "handoff.go", "go", ext, idx.crashIsolationEnabled(), src))
+	idx.silentZeroMu.Lock()
+	_, queued := idx.silentZero["handoff.go"]
+	idx.silentZeroMu.Unlock()
+	require.True(t, queued)
 }

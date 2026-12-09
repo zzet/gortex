@@ -14,28 +14,43 @@ import (
 // extraction is handed to the patch so a file is parsed once per write.
 //
 // The handoff keeps the parse tree, because the patch reads it for contract
-// receipts and parse-error locations. Tree memory is native and invisible to
-// the Go GC, so a handoff is short-lived and bounded: it is released when the
-// patch takes it, when a newer projection of the same file replaces it, when
-// the bounds below evict it, or when it expires.
+// receipts and parse-error locations. A retained extraction costs about 45x
+// its source in Go heap plus its native tree (internal/resolver/resolver.go,
+// 318 KiB: 14 MiB heap, about 25 MiB resident), so handoffs are short-lived
+// and bounded for the whole process, not per repository. A handoff is
+// released when the patch takes it, when a newer projection of the same file
+// replaces it, when the bounds below evict it, or when it expires. A file
+// whose handoff is gone is parsed by its patch, as before.
 const (
 	// projectedHandoffTTL covers the gap between a write's projection and
 	// its patch, including a wait for the repository lane behind an earlier
 	// patch. A handoff nobody takes, such as for a refused write, is freed
 	// then.
 	projectedHandoffTTL = 10 * time.Second
-	// The bounds hold one maximum-size source, or a few small files of a
-	// batch write. Older handoffs are evicted first; an evicted file is
-	// parsed by its patch as before.
+	// The process holds at most projectedHandoffMaxBytes of handed-off
+	// source: one large file, or a few small files of a batch write. A larger
+	// source is not handed off. Older handoffs are evicted first.
 	projectedHandoffMaxFiles = 8
-	projectedHandoffMaxBytes = maxAdHocExtractSourceBytes
+	projectedHandoffMaxBytes = 512 << 10
 )
+
+// projectedHandoffs is the process-wide handoff set, shared by every Indexer
+// so the memory bound does not grow with the number of repositories.
+var projectedHandoffs projectedHandoffSet
+
+type projectedHandoffSet struct {
+	mu     sync.Mutex
+	byPath map[string]*projectedExtraction
+	order  []*projectedExtraction // oldest first, for eviction
+	bytes  int64
+}
 
 // projectedExtraction is a projection's extraction, before the repository
 // prefix is applied: the state prepareFileDelta reaches after its own
 // extraction and coverage pass. It records what the extraction depended on
 // so the patch takes it only for the same bytes, parsed the same way.
 type projectedExtraction struct {
+	owner    *Indexer
 	absPath  string
 	relPath  string
 	lang     string
@@ -62,11 +77,13 @@ func (p *projectedExtraction) release() {
 }
 
 // offerProjectedExtraction keeps result for the next patch of absPath and
-// returns the copy the projection itself may use. The projection applies the
-// repository prefix and publishes its nodes to readers, while the patch
-// stamps fingerprints and contract inputs onto its own; neither may see the
-// other's writes, so the projection gets fresh nodes, edges and metadata and
-// no tree. result must not have the repository prefix applied yet.
+// returns the extraction the projection itself may use. When result is kept,
+// that is a copy: the projection applies the repository prefix and publishes
+// its nodes to readers, while the patch stamps fingerprints and contract
+// inputs onto its own, so neither may see the other's writes. The copy has
+// fresh nodes, edges and metadata and no tree. A source over the bound is not
+// kept, and result is returned as it is. result must not have the
+// repository prefix applied yet.
 func (idx *Indexer) offerProjectedExtraction(absPath, relPath, lang string, ext parser.Extractor, opts *parser.ExtractionOptions, isolated bool, src []byte, result *parser.ExtractionResult) *parser.ExtractionResult {
 	if int64(len(src)) > projectedHandoffMaxBytes {
 		return result
@@ -79,6 +96,7 @@ func (idx *Indexer) offerProjectedExtraction(absPath, relPath, lang string, ext 
 		ConstValues:  append([]parser.ConstValue(nil), result.ConstValues...),
 	}
 	entry := &projectedExtraction{
+		owner:    idx,
 		absPath:  absPath,
 		relPath:  relPath,
 		lang:     lang,
@@ -89,23 +107,24 @@ func (idx *Indexer) offerProjectedExtraction(absPath, relPath, lang string, ext 
 		result:   result,
 	}
 
+	set := &projectedHandoffs
 	var evicted []*projectedExtraction
-	idx.projectedMu.Lock()
-	if idx.projected == nil {
-		idx.projected = make(map[string]*projectedExtraction)
+	set.mu.Lock()
+	if set.byPath == nil {
+		set.byPath = make(map[string]*projectedExtraction)
 	}
-	if prev := idx.projected[absPath]; prev != nil {
-		evicted = append(evicted, idx.removeProjectedLocked(prev))
+	if prev := set.byPath[absPath]; prev != nil {
+		evicted = append(evicted, set.removeLocked(prev))
 	}
-	for len(idx.projectedOrder) > 0 && (len(idx.projectedOrder) >= projectedHandoffMaxFiles ||
-		idx.projectedBytes+int64(len(entry.src)) > projectedHandoffMaxBytes) {
-		evicted = append(evicted, idx.removeProjectedLocked(idx.projectedOrder[0]))
+	for len(set.order) > 0 && (len(set.order) >= projectedHandoffMaxFiles ||
+		set.bytes+int64(len(entry.src)) > projectedHandoffMaxBytes) {
+		evicted = append(evicted, set.removeLocked(set.order[0]))
 	}
-	idx.projected[absPath] = entry
-	idx.projectedOrder = append(idx.projectedOrder, entry)
-	idx.projectedBytes += int64(len(entry.src))
-	entry.timer = time.AfterFunc(projectedHandoffTTL, func() { idx.expireProjectedExtraction(entry) })
-	idx.projectedMu.Unlock()
+	set.byPath[absPath] = entry
+	set.order = append(set.order, entry)
+	set.bytes += int64(len(entry.src))
+	entry.timer = time.AfterFunc(projectedHandoffTTL, func() { set.expire(entry) })
+	set.mu.Unlock()
 
 	// Released outside the lock: a release closes the tree through cgo.
 	for _, old := range evicted {
@@ -114,45 +133,49 @@ func (idx *Indexer) offerProjectedExtraction(absPath, relPath, lang string, ext 
 	return projectionCopy
 }
 
-// removeProjectedLocked unlinks entry from the handoff set. The caller holds
-// projectedMu and releases entry after unlocking.
-func (idx *Indexer) removeProjectedLocked(entry *projectedExtraction) *projectedExtraction {
-	if idx.projected[entry.absPath] == entry {
-		delete(idx.projected, entry.absPath)
+// removeLocked unlinks entry from the set. The caller holds mu and releases
+// entry after unlocking.
+func (set *projectedHandoffSet) removeLocked(entry *projectedExtraction) *projectedExtraction {
+	if set.byPath[entry.absPath] == entry {
+		delete(set.byPath, entry.absPath)
 	}
-	for i, queued := range idx.projectedOrder {
+	for i, queued := range set.order {
 		if queued == entry {
-			idx.projectedOrder = append(idx.projectedOrder[:i], idx.projectedOrder[i+1:]...)
-			idx.projectedBytes -= int64(len(entry.src))
+			set.order = append(set.order[:i], set.order[i+1:]...)
+			set.bytes -= int64(len(entry.src))
 			break
 		}
 	}
 	return entry
 }
 
-func (idx *Indexer) expireProjectedExtraction(entry *projectedExtraction) {
-	idx.projectedMu.Lock()
-	if idx.projected[entry.absPath] != entry {
-		idx.projectedMu.Unlock()
+func (set *projectedHandoffSet) expire(entry *projectedExtraction) {
+	set.mu.Lock()
+	if set.byPath[entry.absPath] != entry {
+		set.mu.Unlock()
 		return
 	}
-	idx.removeProjectedLocked(entry)
-	idx.projectedMu.Unlock()
+	set.removeLocked(entry)
+	set.mu.Unlock()
 	entry.release()
 }
 
 // takeProjectedExtraction returns the handed-off extraction of absPath when
-// it was built from exactly src, the transformed bytes the caller read, by the
-// same extractor and options it would parse with now. Any other handoff for
-// the path is released: the file has moved past it. The caller owns the
-// returned result, tree included.
+// this indexer projected it from exactly src, the transformed bytes the
+// caller read, with the same extractor and options it would parse with now.
+// Any other handoff of this indexer for the path is released: the file has
+// moved past it. The caller owns the returned result, tree included.
 func (idx *Indexer) takeProjectedExtraction(absPath, relPath, lang string, ext parser.Extractor, isolated bool, src []byte) *parser.ExtractionResult {
-	idx.projectedMu.Lock()
-	entry := idx.projected[absPath]
-	if entry != nil {
-		idx.removeProjectedLocked(entry)
+	set := &projectedHandoffs
+	set.mu.Lock()
+	entry := set.byPath[absPath]
+	if entry != nil && entry.owner != idx {
+		entry = nil
 	}
-	idx.projectedMu.Unlock()
+	if entry != nil {
+		set.removeLocked(entry)
+	}
+	set.mu.Unlock()
 	if entry == nil {
 		return nil
 	}
@@ -167,16 +190,27 @@ func (idx *Indexer) takeProjectedExtraction(absPath, relPath, lang string, ext p
 	}
 	result := entry.result
 	entry.result = nil
+	// The projection's extraction queued its silent-zero note; a pass that
+	// flushed the queue since would let this patch's read receipt clear the
+	// ledger row, so queue the note again for this pass.
+	if silentZeroExtraction(result) {
+		idx.noteSilentZeroExtraction(relPath)
+	}
 	return result
 }
 
-// releaseProjectedExtractions frees every handoff; the indexer is closing.
+// releaseProjectedExtractions frees this indexer's handoffs; it is closing.
 func (idx *Indexer) releaseProjectedExtractions() {
-	idx.projectedMu.Lock()
-	entries := idx.projectedOrder
-	idx.projected, idx.projectedOrder, idx.projectedBytes = nil, nil, 0
-	idx.projectedMu.Unlock()
-	for _, entry := range entries {
+	set := &projectedHandoffs
+	var released []*projectedExtraction
+	set.mu.Lock()
+	for _, entry := range append([]*projectedExtraction(nil), set.order...) {
+		if entry.owner == idx {
+			released = append(released, set.removeLocked(entry))
+		}
+	}
+	set.mu.Unlock()
+	for _, entry := range released {
 		entry.release()
 	}
 }
