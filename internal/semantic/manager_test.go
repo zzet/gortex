@@ -219,6 +219,9 @@ type fakeRouter struct {
 	maxAlive     int
 	evictions    uint64
 	calls        []string // method-name trace for ordering assertions
+	// trustOff reports the (spec, workspace) pairs the build trust gate
+	// refuses; nil refuses none.
+	trustOff func(name, workspace string) bool
 }
 
 func (f *fakeRouter) EnabledSpecNames() []string {
@@ -256,6 +259,10 @@ func (f *fakeRouter) SpecPriority(name string) int {
 		return p
 	}
 	return 99
+}
+
+func (f *fakeRouter) SpecBuildTrustOff(name, workspace string) bool {
+	return f.trustOff != nil && f.trustOff(name, workspace)
 }
 
 func (f *fakeRouter) ProviderForSpec(name string) (Provider, error) {
