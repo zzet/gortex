@@ -23,6 +23,7 @@ gortex untrack <path>        Remove a repository from the tracked workspace
 gortex workspace <sub>       list [--json] / set / set-all — manage workspace + project slugs across tracked repos
 gortex workspace deps <sub>  list / add / mode / remove — edit a repo's `cross_workspace_deps` on its entry in `~/.gortex/config.yaml` (operator-only; a block in the repo's own `.gortex.yaml` is ignored). Offline: it edits the file, then `gortex daemon reload`
 gortex config exclude ...    add / list / remove entries in the effective ignore list
+gortex config lsp-build-trust [off|project|global|status] [path]   turn language servers that run project build code on or off (user config only)
 gortex query <sub>           Query the knowledge graph from the CLI
 gortex prs [number]          List open PRs with a one-shot review-state classification, or deep-dive one PR's blast radius (gortex prs bundle <n> writes a reviewer graph bundle)
 gortex review [path]         Review a changeset and print line-anchored inline comments + a BLOCK/REVIEW/APPROVE verdict (--diff, --base, --audience, --post)
@@ -170,6 +171,8 @@ gortex init --hooks-only                # (re)install repo-local hooks only, ski
 gortex init --no-hooks                  # full init but skip hook installation
 gortex init --dry-run-intake --json     # inspect admitted/skipped corpus buckets; no parsing/storage/writes,
                                         # no raw paths or file contents in the report
+gortex init --lsp-build-trust project   # turn build-running language servers on for this repository
+                                        # (off | project | global; unset leaves your setting unchanged)
 
 # Standalone mode requires `mcp.allow_embedded: true` in the user-level config.
 # `--no-daemon` is deprecated and does not bypass the opt-in.
@@ -202,6 +205,24 @@ HEAD worktree is also configured on its own is skipped in favour of that entry.
 
 Every index walk skips worktrees of the same repository nested under the root
 it indexes; checkouts of other repositories and submodules are walked as before.
+
+Language servers that run the project's own build code (sourcekit-lsp, the C#
+servers, kotlin-language-server, ruby-lsp / solargraph, zls, ocamllsp,
+lua-language-server, haskell-language-server, elixir-ls, pyrefly) are off by
+default: any agent with access to Gortex could make them run code as you. When
+any is installed, the `gortex init` wizard has a screen that lists them and
+asks whether to keep them off (the default), turn them on for this project, or
+turn them on for every project; `--lsp-build-trust off|project|global` does the
+same without the wizard. The choice is written to your user config
+(`~/.gortex/config.yaml`, `lsp.build_trust`), never to the repository. Change
+it later with `gortex config lsp-build-trust off|project|global [path]`, or
+check it with `gortex config lsp-build-trust status [path]`. `project` also
+clears the global setting and `off` also removes a parent project entry that
+covered the path, so the result is exactly the mode asked for; each change
+prints the setting now in effect and warns about trust variables set in the
+environment. Turning servers on needs no restart; after turning them off, a
+server already running keeps running until `gortex daemon restart`. See
+[lsp.md](lsp.md#servers-that-run-the-projects-build).
 
 `gortex init` builds its index in a temporary store that it removes on exit,
 including on the first Ctrl-C or SIGTERM while the store is in use (send it

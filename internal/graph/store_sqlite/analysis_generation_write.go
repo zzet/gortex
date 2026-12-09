@@ -694,6 +694,7 @@ func analysisHeaderComponentRowsTxContext(ctx context.Context, tx *sql.Tx, gener
 
 func loadAnalysisGenerationHeaderTxContext(ctx context.Context, tx *sql.Tx, generationID int64) (graph.AnalysisGenerationHeader, int, error) {
 	var header graph.AnalysisGenerationHeader
+	var storedFormatVersion any
 	var buildRevision int64
 	var state int
 	var truncated int
@@ -703,17 +704,30 @@ func loadAnalysisGenerationHeaderTxContext(ctx context.Context, tx *sql.Tx, gene
 			pagerank_max, authority_max, hub_max, modularity,
 			processes_truncated, processes_truncation_reason
 		FROM analysis_generations WHERE generation_id = ?`, generationID).Scan(
-		&header.GenerationID, &header.FormatVersion, &buildRevision, &header.CreatedAtUnix, &state,
+		&header.GenerationID, &storedFormatVersion, &buildRevision, &header.CreatedAtUnix, &state,
 		&header.NodeCount, &header.CommunityCount, &header.ProcessCount, &header.ConceptCount,
 		&header.PageRankMax, &header.AuthorityMax, &header.HubMax, &header.Modularity,
 		&truncated, &header.ProcessesTruncationReason)
 	if err != nil {
 		return graph.AnalysisGenerationHeader{}, 0, err
 	}
+	// INTEGER affinity alone does not enforce the persisted type or range.
+	formatVersion, integer := storedFormatVersion.(int64)
+	if !integer || formatVersion < 0 || formatVersion > math.MaxUint32 {
+		return graph.AnalysisGenerationHeader{}, 0, invalidAnalysisGeneration("format_version must be a SQLite integer in the uint32 range")
+	}
+	header.FormatVersion = uint32(formatVersion)
 	header.GraphRevision = uint64(buildRevision)
 	header.ProcessesTruncated = truncated != 0
 	return header, state, nil
 }
+
+// invalidAnalysisGeneration distinguishes a confirmed manifest or payload
+// defect from a read failure. Only repair of a poisoned active pointer exposes
+// graph.ErrAnalysisGenerationCorrupt.
+type invalidAnalysisGeneration string
+
+func (e invalidAnalysisGeneration) Error() string { return string(e) }
 
 // validateAnalysisGenerationTx re-counts every sealed primary component and
 // verifies subordinate process/node links. Activation therefore cannot expose
@@ -750,7 +764,7 @@ func validateAnalysisGenerationTxContext(ctx context.Context, tx *sql.Tx, genera
 	for _, component := range requiredAnalysisComponents {
 		sealedRows, ok := sealed[component]
 		if !ok {
-			return graph.AnalysisGenerationHeader{}, fmt.Errorf("missing sealed component %s", component)
+			return graph.AnalysisGenerationHeader{}, invalidAnalysisGeneration(fmt.Sprintf("missing sealed component %s", component))
 		}
 		actual, err := analysisComponentRowsTxContext(ctx, tx, generationID, component)
 		if err != nil {
@@ -761,7 +775,7 @@ func validateAnalysisGenerationTxContext(ctx context.Context, tx *sql.Tx, genera
 			return graph.AnalysisGenerationHeader{}, err
 		}
 		if sealedRows != actual || actual != headerRows {
-			return graph.AnalysisGenerationHeader{}, fmt.Errorf("component %s count sealed=%d actual=%d manifest=%d", component, sealedRows, actual, headerRows)
+			return graph.AnalysisGenerationHeader{}, invalidAnalysisGeneration(fmt.Sprintf("component %s count sealed=%d actual=%d manifest=%d", component, sealedRows, actual, headerRows))
 		}
 	}
 	var brokenSteps int
@@ -772,7 +786,7 @@ func validateAnalysisGenerationTxContext(ctx context.Context, tx *sql.Tx, genera
 		return graph.AnalysisGenerationHeader{}, err
 	}
 	if brokenSteps != 0 {
-		return graph.AnalysisGenerationHeader{}, fmt.Errorf("%d process steps reference a node outside the generation", brokenSteps)
+		return graph.AnalysisGenerationHeader{}, invalidAnalysisGeneration(fmt.Sprintf("%d process steps reference a node outside the generation", brokenSteps))
 	}
 	var mismatchedProcesses int
 	if err := tx.QueryRowContext(ctx, `
@@ -784,7 +798,7 @@ func validateAnalysisGenerationTxContext(ctx context.Context, tx *sql.Tx, genera
 		return graph.AnalysisGenerationHeader{}, err
 	}
 	if mismatchedProcesses != 0 {
-		return graph.AnalysisGenerationHeader{}, fmt.Errorf("%d process step counts differ from their manifests", mismatchedProcesses)
+		return graph.AnalysisGenerationHeader{}, invalidAnalysisGeneration(fmt.Sprintf("%d process step counts differ from their manifests", mismatchedProcesses))
 	}
 	return header, nil
 }
@@ -889,12 +903,4 @@ func sortedUniqueAnalysisStrings(values []string, kind string) ([]string, error)
 		}
 	}
 	return out, nil
-}
-
-func loadAnalysisGenerationHeaderTx(tx *sql.Tx, generationID int64) (graph.AnalysisGenerationHeader, int, error) {
-	return loadAnalysisGenerationHeaderTxContext(context.Background(), tx, generationID)
-}
-
-func validateAnalysisGenerationTx(tx *sql.Tx, generationID int64) (graph.AnalysisGenerationHeader, error) {
-	return validateAnalysisGenerationTxContext(context.Background(), tx, generationID)
 }

@@ -264,6 +264,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			emitRustExternCrate(m.Captures["xcrate.def"].Node, filePath, fileID, src, result)
 
 		case m.Captures["impl.def"] != nil:
+			rustRecordTraitImplReceiver(fileNode, m.Captures["impl.def"].Node, src)
 			before := len(result.Edges)
 			emitRustImplBlock(m.Captures["impl.def"].Node, filePath, src, result, annotationSeen)
 			implBlockEdges = append(implBlockEdges, result.Edges[before:]...)
@@ -582,6 +583,8 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
+	emitRustVariantUses(root, fileID, filePath, src, result)
+	emitRustStdCalls(root, funcRanges, filePath, src, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
@@ -1663,7 +1666,7 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// tell a transparent forward from a private `use`. A plain `use`
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
-		if parent := def.Node.Parent(); parent != nil && parent.Type() != "source_file" {
+		if !rustAtFileRoot(def.Node) {
 			edge.Meta["rust_use_non_root"] = true
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {

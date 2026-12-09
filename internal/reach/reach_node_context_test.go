@@ -84,11 +84,13 @@ func TestComputeClassifiesReachedNodesFromTheKindProjection(t *testing.T) {
 	g, ids := newCallChain(t, 3)
 	g.AddNode(&graph.Node{ID: "ghost", Kind: graph.KindFunction, Name: "ghost", FilePath: "main.go"})
 	g.AddEdge(&graph.Edge{From: "ghost", To: ids[2], Kind: graph.EdgeCalls, Confidence: 1})
-	// The projection decides: a file is walked through but left out of the
-	// tiers, and an identity it does not return is left out entirely.
+	// The projection decides: an import is walked through but left out of the
+	// tiers, and an identity it does not return is left out entirely. (A file
+	// reached by a call is a module-level caller and is listed, so the wiring
+	// kind here is an import.)
 	store := &kindProjectionStore{Store: g, t: t, kinds: map[string]graph.NodeKind{
 		ids[0]: graph.KindFunction,
-		ids[1]: graph.KindFile,
+		ids[1]: graph.KindImport,
 	}}
 
 	tiers, truncated := compute(context.Background(), store, ids[2], nil)
@@ -99,10 +101,10 @@ func TestComputeClassifiesReachedNodesFromTheKindProjection(t *testing.T) {
 		t.Fatal("compute never read the kind projection")
 	}
 	if len(tiers[0].IDs) != 0 {
-		t.Fatalf("depth 1 = %v, want the file and the unprojected caller left out", tiers[0].IDs)
+		t.Fatalf("depth 1 = %v, want the import and the unprojected caller left out", tiers[0].IDs)
 	}
 	if len(tiers[1].IDs) != 1 || tiers[1].IDs[0] != ids[0] {
-		t.Fatalf("depth 2 = %v, want [%s] reached through the file", tiers[1].IDs, ids[0])
+		t.Fatalf("depth 2 = %v, want [%s] reached through the import", tiers[1].IDs, ids[0])
 	}
 }
 
