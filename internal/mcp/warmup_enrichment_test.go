@@ -136,6 +136,9 @@ func TestWatchDegradedKeepsWarmupState(t *testing.T) {
 			if snap["warmup_phase"] != tt.terminal {
 				t.Fatalf("warmup_phase = %v, want %q: %v", snap["warmup_phase"], tt.terminal, snap)
 			}
+			if phase, _ := s.ReadinessPhase(); phase != tt.terminal {
+				t.Fatalf("ReadinessPhase() = %q, want %q: the handshake ack's warmup_phase must match the payload's", phase, tt.terminal)
+			}
 			if got, _ := snap["enriched"].(bool); got != tt.enriched {
 				t.Fatalf("published enriched = %v, want %v: %v", got, tt.enriched, snap)
 			}

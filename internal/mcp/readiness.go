@@ -283,7 +283,9 @@ func watchDegradedOverWarmup(prior, degraded map[string]any) map[string]any {
 // warmup has completed, read from the readiness broadcaster's last-known
 // state. Returns ("", false) before the first publish. Used by the daemon to
 // stamp the handshake ack (HandshakeAck.WarmupPhase) so a connecting client
-// sees where the daemon is on its warmup curve.
+// sees where the daemon is on its warmup curve. While a watcher is degraded
+// it returns the payload's warmup_phase, so the ack's warmup_phase and the
+// readiness payload's warmup_phase name the same phase.
 func (s *Server) ReadinessPhase() (phase string, ready bool) {
 	if s == nil || s.readinessBroadcaster == nil {
 		return "", false
@@ -294,6 +296,11 @@ func (s *Server) ReadinessPhase() (phase string, ready bool) {
 	}
 	if p, ok := snap["phase"].(string); ok {
 		phase = p
+	}
+	if phase == readinessPhaseWatchDegraded {
+		if p, ok := snap["warmup_phase"].(string); ok && p != "" {
+			phase = p
+		}
 	}
 	if r, ok := snap["ready"].(bool); ok {
 		ready = r
