@@ -1504,7 +1504,7 @@ func (s *Store) checkpointBulkWAL() error {
 // retains its existing unlimited individual checkpoint and retry policy.
 func (s *Store) checkpointBulkWALContext(ctx context.Context) error {
 	started := time.Now()
-	result, err := s.checkpointWALWithContextResult(ctx)
+	result, err := s.checkpointBulkWALResult(ctx)
 	s.emitBulkFinalizeEvent(bulkFinalizeEvent{
 		Stage: "checkpoint", Name: "wal_truncate", Elapsed: time.Since(started),
 		Busy: result.Busy, WALFrames: result.WALFrames,
@@ -1520,6 +1520,28 @@ func (s *Store) checkpointBulkWALContext(ctx context.Context) error {
 		return fmt.Errorf("store_sqlite: bulk checkpoint: %w", err)
 	}
 	return nil
+}
+
+// checkpointBulkWALResult waits for any background checkpoint pass to finish
+// before the TRUNCATE (reserveForegroundCheckpoint), so the durability
+// boundary never fails on a WAL lock the store itself holds. It runs after
+// the bulk pin is released and reserves before writeMu, whose admission it
+// passes without parking on the WAL bound.
+func (s *Store) checkpointBulkWALResult(ctx context.Context) (walCheckpointResult, error) {
+	if err := s.reserveForegroundCheckpoint(ctx); err != nil {
+		return walCheckpointResult{}, err
+	}
+	defer s.releaseForegroundCheckpoint()
+	return s.checkpointWALWithContextResult(context.WithValue(ctx, durabilityCheckpointKey{}, true))
+}
+
+// durabilityCheckpointKey marks the reserved durability TRUNCATE's context so
+// its writer admission skips the WAL bound park (admitWALBound).
+type durabilityCheckpointKey struct{}
+
+func durabilityCheckpointContext(ctx context.Context) bool {
+	marked, _ := ctx.Value(durabilityCheckpointKey{}).(bool)
+	return marked
 }
 
 // checkpointBulkWALPassiveLocked is a best-effort repository boundary while
