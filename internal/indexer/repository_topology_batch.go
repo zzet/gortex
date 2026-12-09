@@ -19,10 +19,12 @@ type repositoryTopologyBatch struct {
 	owner   *MultiIndexer
 	active  atomic.Bool
 	changed atomic.Bool
-	// joiners is held for reading by each repository teardown admitted into
-	// the batch. The batch takes the write side before it ends, so it never
-	// seals its topology generation under a teardown still writing in it.
-	joiners sync.RWMutex
+	// writers orders repository teardown against the batch's own writers.
+	// Each lane step of a batch member holds the read side; a teardown that
+	// joins the batch holds the write side, so its removal never interleaves
+	// with another repository's batch writes; the batch takes the write side
+	// before it ends, so it never seals its generation under a teardown.
+	writers sync.RWMutex
 }
 
 func repositoryTopologyBatchFromContext(ctx context.Context) *repositoryTopologyBatch {
@@ -77,10 +79,10 @@ func (mi *MultiIndexer) RunRepositoryTopologyBatch(
 	mi.topologyBatch.Store(batch)
 	batchCtx := context.WithValue(ctx, repositoryTopologyBatchContextKey{}, batch)
 	defer func() {
-		batch.joiners.Lock()
+		batch.writers.Lock()
 		batch.active.Store(false)
 		mi.topologyBatch.CompareAndSwap(batch, nil)
-		batch.joiners.Unlock()
+		batch.writers.Unlock()
 		finishTopologyMutation(batch.changed.Load())
 		mi.batchMutationGate.Unlock()
 	}()
@@ -93,9 +95,9 @@ func (mi *MultiIndexer) RunRepositoryTopologyBatch(
 // topology writer of its own. A topology batch (the daemon's warmup load)
 // holds the gate's write side until every repository has loaded, so a
 // teardown waiting for it would wait for the whole warmup. It joins the
-// batch's topology generation instead, like one more repository written under
-// it: its own lane is already drained and closed, and the batch cannot end
-// until the returned finish runs.
+// batch's topology generation instead: its own lane is already drained and
+// closed, it waits only for the batch steps other repositories have in
+// flight, and the batch cannot end until the returned finish runs.
 func (mi *MultiIndexer) admitRepositoryTeardown(ctx context.Context) (func(changed bool), error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -112,7 +114,11 @@ func (mi *MultiIndexer) admitRepositoryTeardown(ctx context.Context) (func(chang
 				mi.batchMutationGate.RUnlock()
 			}, nil
 		}
-		if finish, ok := mi.joinTopologyBatch(); ok {
+		finish, joined, err := mi.joinTopologyBatch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if joined {
 			return finish, nil
 		}
 		select {
@@ -123,15 +129,28 @@ func (mi *MultiIndexer) admitRepositoryTeardown(ctx context.Context) (func(chang
 	}
 }
 
-func (mi *MultiIndexer) joinTopologyBatch() (func(changed bool), bool) {
+func (mi *MultiIndexer) joinTopologyBatch(ctx context.Context) (func(changed bool), bool, error) {
 	batch := mi.topologyBatch.Load()
 	if batch == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	batch.joiners.RLock()
+	acquired := make(chan struct{})
+	go func() {
+		batch.writers.Lock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-ctx.Done():
+		go func() {
+			<-acquired
+			batch.writers.Unlock()
+		}()
+		return nil, false, ctx.Err()
+	}
 	if !batch.active.Load() {
-		batch.joiners.RUnlock()
-		return nil, false
+		batch.writers.Unlock()
+		return nil, false, nil
 	}
 	var once sync.Once
 	return func(changed bool) {
@@ -139,9 +158,9 @@ func (mi *MultiIndexer) joinTopologyBatch() (func(changed bool), bool) {
 			if changed {
 				batch.changed.Store(true)
 			}
-			batch.joiners.RUnlock()
+			batch.writers.Unlock()
 		})
-	}, true
+	}, true, nil
 }
 
 func (mi *MultiIndexer) newPerRepoIndexerForMutation(
@@ -159,15 +178,30 @@ func (mi *MultiIndexer) coordinateRepositoryTopologyMutation(
 	idx *Indexer,
 	fn func() error,
 ) error {
-	if activeRepositoryTopologyBatch(ctx, mi) != nil {
+	return mi.coordinateRepositoryBatchMutation(ctx, idx, OutputEntryRepositoryTopology, fn)
+}
+
+// coordinateRepositoryBatchMutation runs fn on idx's stable lane. Inside a
+// topology batch it is a batch member: lane only, plus the batch's writer read
+// side, so a teardown joined to the batch never interleaves with it. A closed
+// lane or an untrack reservation refuses fn either way.
+func (mi *MultiIndexer) coordinateRepositoryBatchMutation(
+	ctx context.Context,
+	idx *Indexer,
+	entry OutputMutationEntry,
+	fn func() error,
+) error {
+	if batch := activeRepositoryTopologyBatch(ctx, mi); batch != nil {
 		// The lane-only arm is the second door into the same generation-zero
 		// payload. It names its output generation through the same authority,
 		// inside the lane, exactly as the coordinated arm does.
-		return idx.repositoryMutations().runExclusiveLaneOnlyFor(ctx, OutputEntryRepositoryTopology, func() error {
-			return idx.withOutputGeneration(ctx, OutputEntryRepositoryTopology, fn)
+		return idx.repositoryMutations().runExclusiveLaneOnlyFor(ctx, entry, func() error {
+			batch.writers.RLock()
+			defer batch.writers.RUnlock()
+			return idx.withOutputGeneration(ctx, entry, fn)
 		})
 	}
-	return idx.coordinateRepositoryMutation(ctx, OutputEntryRepositoryTopology, fn)
+	return idx.coordinateRepositoryMutation(ctx, entry, fn)
 }
 
 func (mi *MultiIndexer) beginRepositoryTopologyMutation(ctx context.Context) func(changed bool) {

@@ -186,7 +186,8 @@ func TestRunRepositoryTopologyBatchReleasesOnEveryExitAndRejectsStaleContext(t *
 }
 
 // A repository teardown during a topology batch joins it instead of waiting
-// for the batch to release the gate, and the batch cannot end under it.
+// for the batch to release the gate. No batch member step writes beside it,
+// and the batch cannot end under it.
 func TestRepositoryTeardownJoinsTopologyBatch(t *testing.T) {
 	configManager, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
 	if err != nil {
@@ -213,6 +214,9 @@ func TestRepositoryTeardownJoinsTopologyBatch(t *testing.T) {
 	case finish = <-joined:
 	case err := <-batchDone:
 		t.Fatalf("teardown was not admitted inside the batch: %v", err)
+	}
+	if mi.topologyBatch.Load().writers.TryRLock() {
+		t.Fatal("a batch member step must not write beside a joined teardown")
 	}
 	select {
 	case err := <-batchDone:
