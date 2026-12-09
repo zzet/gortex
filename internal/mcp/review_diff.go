@@ -1556,15 +1556,15 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 					return nil
 				}
 
-				// If the hunk adds lines and the checked-out file already contains
-				// them, the file is the post-image. Re-applying the patch (Tier
-				// 2a) would duplicate those lines, which fails parsing and hides
-				// the changed symbol. A Tier 2b match on the post-image wins over
-				// Tier 2a whenever the change is additive; end-of-file appends
-				// leave the preceding context identical, so Tier 2a alone cannot
-				// tell the committed file from the pre-image. For non-additive
-				// changes (pure deletions) and true pre-image disks the original
-				// Tier 2a-first order is preserved.
+				// When the hunks add lines and the file on disk already holds
+				// every new-side line in place, the file is the post-image, so a
+				// Tier 2b match wins. Tier 2a alone cannot tell: in an end-of-file
+				// append the old side is only leading context, which sits at the
+				// same place in the post-image. Tier 2a would then read the edit
+				// through old-side spans, and an append has none, so the appended
+				// symbol would be missing from the impact. A real pre-image almost
+				// never holds every new-side line, so it still falls to Tier 2a.
+				// Hunks that only delete lines keep the Tier 2a-first order.
 				addedNew := countAddedNew(f.Hunks)
 				switch {
 				case addedNew > 0 && disk2bOK && matchTier2b(disk2bLines, f.Hunks):
@@ -2062,8 +2062,8 @@ func splitDiskLines(data []byte) (lines []string, trailingNL bool) {
 }
 
 // countAddedNew counts the added new-side lines across all hunks. A nonzero
-// result means applying the patch to the pre-image is additive; matching the
-// post-image is then the safer, non-duplicating interpretation.
+// result means the patch adds lines, so a verified post-image match is tried
+// before re-applying the patch.
 func countAddedNew(hunks []analysis.UnifiedHunk) int {
 	n := 0
 	for _, h := range hunks {
