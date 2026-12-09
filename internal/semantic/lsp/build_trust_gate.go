@@ -152,13 +152,15 @@ func buildTrustOffReason(spec *ServerSpec) string {
 // swappable in tests.
 var userConfigPath = config.DefaultGlobalConfigPath
 
-// userTrust caches the lsp.build_trust block of the user config, re-read when
-// the file changes. A repository's own .gortex.yaml has no such block.
+// userTrust caches the lsp.build_trust block of the user config, parsed
+// again whenever the file's bytes change. The file is small and read only
+// when a server is about to start, so it is compared by content: a rewrite of
+// the same size inside one file-timestamp tick must not keep serving the
+// previous settings. A repository's own .gortex.yaml has no such block.
 var userTrust struct {
 	mu     sync.Mutex
 	path   string
-	mod    time.Time
-	size   int64
+	data   []byte
 	loaded bool
 	trust  config.LSPBuildTrust
 }
@@ -167,25 +169,24 @@ var userTrust struct {
 // unreadable file trusts nothing.
 func loadUserBuildTrust() config.LSPBuildTrust {
 	path := userConfigPath()
-	info, err := os.Stat(path)
+	data, err := os.ReadFile(path)
 	userTrust.mu.Lock()
 	defer userTrust.mu.Unlock()
 	if err != nil {
 		userTrust.loaded = false
 		return config.LSPBuildTrust{}
 	}
-	if userTrust.loaded && userTrust.path == path && userTrust.size == info.Size() && userTrust.mod.Equal(info.ModTime()) {
+	if userTrust.loaded && userTrust.path == path && bytes.Equal(userTrust.data, data) {
 		return userTrust.trust
 	}
 	var doc struct {
 		LSP config.GlobalLSPConfig `yaml:"lsp"`
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || yaml.Unmarshal(data, &doc) != nil {
+	if yaml.Unmarshal(data, &doc) != nil {
 		userTrust.loaded = false
 		return config.LSPBuildTrust{}
 	}
-	userTrust.path, userTrust.mod, userTrust.size, userTrust.loaded = path, info.ModTime(), info.Size(), true
+	userTrust.path, userTrust.data, userTrust.loaded = path, data, true
 	userTrust.trust = doc.LSP.BuildTrust
 	return userTrust.trust
 }
