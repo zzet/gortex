@@ -47,15 +47,16 @@ func isSQLiteInterrupt(err error) bool {
 // contextInterrupt reads an SQLITE_INTERRUPT under an ended context as that
 // context's error.
 //
-// The driver interrupts the connection when a statement's context ends, and
-// usually reports the context's own error. Not always: a BEGIN returns the
-// bare interrupt, and a context that ends just as a query returns its first
-// row leaves the interrupt for the next step to report. Read raw, a budget
-// that expired at the wrong moment is a storage failure — a retirement
-// quantum counted its own yield as a refusal with an error, recorded
-// "SQLite code 9" against the generation, and the sweep returned the error
-// instead of resuming. Any other error, and an interrupt under a live
-// context, is returned unchanged.
+// When a context ends, the driver interrupts the statement it is running and
+// reports the context's own error: for a statement, a BEGIN or COMMIT, and a
+// row step or close that was waiting for a lock. An interrupt that arrives
+// just after a query returns its first row is reported by the next step,
+// also as the context's error. This mapping is the guard for any path that
+// still hands back the bare code. Read raw, a budget that expired at the
+// wrong moment is a storage failure — a retirement quantum once counted its
+// own yield as a refusal with an error, recorded "SQLite code 9" against the
+// generation, and the sweep returned the error instead of resuming. Any
+// other error, and an interrupt under a live context, is returned unchanged.
 func contextInterrupt(ctx context.Context, err error) error {
 	if err == nil || ctx.Err() == nil || !isSQLiteInterrupt(err) {
 		return err
