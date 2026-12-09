@@ -478,9 +478,16 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 // topology writer for the complete pass, as EndBatch does, so every watcher,
 // MCP and janitor mutation waits at batch admission before taking a lane and
 // runs wholly before or after it.
+//
+// Edits and watcher batches wait for the whole pass; the hold is logged.
 func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) error {
 	mi.batchMutationGate.Lock()
-	defer mi.batchMutationGate.Unlock()
+	held := time.Now()
+	defer func() {
+		mi.batchMutationGate.Unlock()
+		mi.logger.Info("indexer: startup resolve retry released mutation admission",
+			zap.Bool("master", master), zap.Duration("held", time.Since(held)))
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
