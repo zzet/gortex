@@ -21,15 +21,8 @@ const demoteBinding = 0.5
 // candidate and 1.0 otherwise. A query that spells a binding's own ID
 // ("Func#param:x") is asking for the binding, so it is not demoted.
 func bindingDemotion(query string, c *Candidate) float64 {
-	if c == nil || c.Node == nil {
+	if c == nil || c.Node == nil || !graph.IsBindingKind(c.Node.Kind) || strings.Contains(query, "#") {
 		return 1.0
 	}
-	switch c.Node.Kind {
-	case graph.KindParam, graph.KindLocal:
-		if strings.Contains(query, "#") {
-			return 1.0
-		}
-		return demoteBinding
-	}
-	return 1.0
+	return demoteBinding
 }
