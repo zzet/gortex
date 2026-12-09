@@ -279,6 +279,8 @@ type rustScopeIndex struct {
 	// typeAliases follows file-scoped use aliases and crate-visible re-export
 	// chains before owner and trait lookup. Ambiguous aliases fail closed.
 	typeAliases *rustTypeAliasIndex
+	// Built lazily only for Arc trait-object calls.
+	arcImplTraits map[rustNameKey]bool
 	// freeFuncsByName: (repo, name) → free function nodes.
 	freeFuncsByName map[rustNameKey][]*graph.Node
 	// paramsByOwner: caller function/method ID → set of param names,

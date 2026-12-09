@@ -329,11 +329,11 @@ func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) m
 	}
 }
 
-// A spent allowance ends the read. Summary and editing-context reads keep
-// the typed retriable refusal their first attempt reports for a superseded
-// selection; other reads keep the generic error.
+// A spent allowance ends the read. Summary, editing-context and ordinary
+// caller reads report the typed retriable refusal: both attempts were
+// superseded before anything was served. Other reads keep the generic error.
 func (s *Server) projectedReadAllowanceSpent(ctx context.Context, req mcplib.CallToolRequest) *mcplib.CallToolResult {
-	if ctx.Err() == nil && s.metadataReadRetryScope(req) {
+	if ctx.Err() == nil && (s.metadataReadRetryScope(req) || s.ordinaryCallerRead(ctx, req)) {
 		return metadataTransientResult(ErrCodeProjectionSuperseded, errProjectedSourceMoved.Error(), "")
 	}
 	return mcplib.NewToolResultError(errProjectedSourceMoved.Error())

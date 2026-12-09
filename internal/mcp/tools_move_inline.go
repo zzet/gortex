@@ -81,6 +81,12 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
+		var receipt string
+		if node, receipt = s.pendingSymbolTarget(ctx, id); receipt != "" {
+			return symbolEditPendingResult(id, receipt), nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
 	if !isGoSourcePath(node.FilePath) {

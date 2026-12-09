@@ -513,9 +513,10 @@ type walReclaimResult struct {
 	hasBlocker bool
 	// openGateReport describes the open-gate stage's give-up, "" when it
 	// reset or did not run.
-	openGateReport string
-	bytesBefore    int64
-	bytesAfter     int64
+	openGateReport  string
+	bytesBefore     int64
+	bytesAfter      int64
+	aboveThreshold  bool
 	// leaseOverride: the attempt runs inside a bulk window (WAL over the
 	// ceiling); its writer step accepts the window's pinned connection.
 	leaseOverride bool
@@ -628,6 +629,7 @@ func (s *Store) reclaimWALOnce(cfg walReclaimConfig, ckptDB *sql.DB, walPath str
 	if res.outcome == walReclaimReset {
 		res.progressed = true
 	}
+	res.aboveThreshold = cfg.thresholdBytes > 0 && max(res.bytesBefore, res.bytesAfter) >= cfg.thresholdBytes
 	s.walReclaim.update(func(st *WALReclaimStats) {
 		st.ThresholdBytes = cfg.thresholdBytes
 		st.noteInterruption(res)
@@ -2047,7 +2049,11 @@ func logWALReclaimOutcome(res walReclaimResult, next time.Duration, skips *walRe
 		log.Printf("store_sqlite: wal reclaimed stage=%s bytes_before=%d bytes_after=%d frames=%d reader_pause=%s writer_hold=%s%s",
 			stage, res.bytesBefore, res.bytesAfter, res.frames, res.pause, res.writerHold.Round(time.Millisecond), res.convergenceSuffix()+res.stampSuffix())
 	case walReclaimDeferred, walReclaimFailed:
-		if res.hasBlocker && res.blocker.Age >= walReclaimBlockedReaderWarnAge {
+		warnAge := walReclaimBlockedReaderWarnAge
+		if res.aboveThreshold {
+			warnAge = min(warnAge, 10*time.Second)
+		}
+		if res.hasBlocker && res.blocker.Age >= warnAge {
 			log.Printf("store_sqlite: WARN wal reclaim blocked by a long reader: age=%s admitted_epoch=%d statement=%q (a read transaction that old pins the WAL snapshot; the log cannot reset until it ends)",
 				res.blocker.Age.Round(time.Second), res.blocker.Epoch, res.blocker.Label)
 		}

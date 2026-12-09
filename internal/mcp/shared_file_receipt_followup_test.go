@@ -98,9 +98,11 @@ func sharedReceiptRefusal(raw json.RawMessage) (reason string, selected, success
 		reply.Content[0].Type != "text" || reply.Meta.Trace.Overflow {
 		return "", 0, 0, nil
 	}
-	switch reply.Content[0].Text {
-	case "projection not published: superseded", "relations: pending (1 files)\nprojection not published: superseded":
-	default:
+	// The refusal is the typed retriable projection_superseded result, never
+	// the plain error text.
+	var typed StructuredError
+	if json.Unmarshal([]byte(reply.Content[0].Text), &typed) != nil || typed.ErrorCode != ErrCodeProjectionSuperseded ||
+		typed.Message != projectionSuperseded.Error() || !typed.Retriable || typed.Data["retry_scope"] != "read_only" {
 		return "", 0, 0, nil
 	}
 	var route struct {
@@ -540,8 +542,9 @@ func TestSharedReceiptCallerRefusalEvidence(t *testing.T) {
 				tc.edit(first, sample, meta)
 			}
 			meta["gortex_projection_predicate"] = map[string]any{"first_refusal": first, "recovery_samples": []any{sample}}
+			refusal := metadataTransientResult(ErrCodeProjectionSuperseded, projectionSuperseded.Error(), "")
 			wire := map[string]any{"isError": true, "_meta": meta,
-				"content": []any{map[string]any{"type": "text", "text": "projection not published: superseded"}}}
+				"content": []any{map[string]any{"type": "text", "text": resultText(refusal)}}}
 			raw, err := json.Marshal(wire)
 			require.NoError(t, err)
 			got, selected, next, wait := sharedReceiptRefusal(raw)

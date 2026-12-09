@@ -76,6 +76,10 @@ var (
 	initDryRun       bool
 	initDryRunIntake bool
 	initForce        bool
+
+	// initLSPBuildTrust is the --lsp-build-trust choice ("" leaves the
+	// user's setting as it is).
+	initLSPBuildTrust string
 )
 
 var initCmd = &cobra.Command{
@@ -113,6 +117,10 @@ func init() {
 	initCmd.Flags().BoolVar(&initDryRun, "dry-run", false, "plan writes without modifying disk")
 	initCmd.Flags().BoolVar(&initDryRunIntake, "dry-run-intake", false, "emit a privacy-safe corpus intake manifest and exit before parsing or writing")
 	initCmd.Flags().BoolVar(&initForce, "force", false, "overwrite keys we would otherwise preserve during a merge; also bypasses the filesystem-root/home-directory safety check")
+	initCmd.Flags().StringVar(&initLSPBuildTrust, "lsp-build-trust", "",
+		"language servers that run the project's build code (Swift, C#, Kotlin, Ruby, Zig, OCaml, Lua, Haskell, Elixir, pyrefly): "+
+			"'off' (the default), 'project' (on for this repository) or 'global' (on everywhere). Any agent with Gortex access "+
+			"can make these servers run code as you. Recorded in your user config; unset leaves it unchanged")
 
 	rootCmd.AddCommand(initCmd)
 }
@@ -174,6 +182,9 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 		}
 	}
 
+	if initLSPBuildTrust != "" && !validLSPBuildTrustMode(initLSPBuildTrust) {
+		return fmt.Errorf("--lsp-build-trust: want off, project or global, got %q", initLSPBuildTrust)
+	}
 	if initNoHooks {
 		initInstallHooks = false
 	}
@@ -193,6 +204,7 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	if wantWizard {
 		cancelled, err := runInitWizard(cmd, &cobraInitState{
 			rootPath: root,
+			lspTrust: true,
 		})
 		if err != nil {
 			return err
@@ -239,6 +251,14 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	if !initDryRun && !initHooksOnly {
 		if err := ensureProjectMarker(absRoot, cmd.ErrOrStderr()); err != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "[gortex init] warning: could not create %s: %v\n", workspace.IndexDir, err)
+		}
+	}
+
+	// Record the language server build trust choice (flag or wizard) in the
+	// user's own config, never in the repository.
+	if initLSPBuildTrust != "" && !initHooksOnly {
+		if err := applyLSPBuildTrust(cmd.ErrOrStderr(), initLSPBuildTrust, absRoot, initDryRun); err != nil {
+			return err
 		}
 	}
 

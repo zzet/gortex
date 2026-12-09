@@ -6,6 +6,8 @@ import (
 	"errors"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/daemon"
 )
 
 func (s *Server) metadataReadRetryScope(req mcplib.CallToolRequest) bool {
@@ -21,17 +23,55 @@ func metadataTransientResult(code ErrorCode, message, reason string) *mcplib.Cal
 	return NewStructuredErrorResult(StructuredError{ErrorCode: code, Message: message, Retriable: true, Data: data})
 }
 
-// Classification is at the existing refusal boundary: no selection, replay,
-// new allowance, physical guard or successful response changes here.
+// projectionReadRetryScope reports whether req is a read whose superseded
+// projection refusal is a typed retriable result. A refused read served
+// nothing, so a new request may select the current owner of every file. Tools
+// with any durable, external or session effect keep the generic error.
+func (s *Server) projectionReadRetryScope(req mcplib.CallToolRequest) bool {
+	name, known := s.legacyToolName(&req)
+	return known && !daemon.IsEffectful(name)
+}
+
+// metadataReadError is the one classification point for a read that refused
+// a superseded projection selection. Classification is by error identity at
+// the refusal boundary, never by message text: no selection, replay, new
+// allowance, physical guard or successful response changes here. Every
+// read-only tool reports the same typed result, whichever pending-file
+// transition superseded its selection.
 func (s *Server) metadataReadError(ctx context.Context, req mcplib.CallToolRequest, err error) *mcplib.CallToolResult {
 	retainPredicateError(ctx, err)
 	original := searchRefusalToolResult(err)
-	if ctx.Err() != nil || !s.metadataReadRetryScope(req) || !errors.Is(err, projectionSuperseded) {
+	typed := s.typedProjectionReadRefusal(ctx, req, err)
+	if typed == nil {
 		return original
 	}
-	result := metadataTransientResult(ErrCodeProjectionSuperseded, err.Error(), "")
-	result.Meta = original.Meta
-	return result
+	typed.Meta = original.Meta
+	return typed
+}
+
+// typedProjectionReadRefusal returns the typed retriable refusal for a
+// superseded projection on a read, or nil when the caller keeps its own
+// error shape.
+func (s *Server) typedProjectionReadRefusal(ctx context.Context, req mcplib.CallToolRequest, err error) *mcplib.CallToolResult {
+	if ctx.Err() != nil || !errors.Is(err, projectionSuperseded) || !s.projectionReadRetryScope(req) {
+		return nil
+	}
+	return metadataTransientResult(ErrCodeProjectionSuperseded, err.Error(), "")
+}
+
+// An ordinary audited caller read: not exact, not require_fresh, no explicit
+// wait deadline or freshness scope, and not a committed-tree read.
+func (s *Server) ordinaryCallerRead(ctx context.Context, req mcplib.CallToolRequest) bool {
+	legacy, known := s.legacyToolName(&req)
+	if !known || legacy != "get_callers" || requestReadsCommittedTree(ctx) {
+		return false
+	}
+	freshness := takeRequestFreshness(&req)
+	if freshness.err != nil || freshness.requireExact || freshness.requireFresh || freshness.hasDeadline || freshness.scope != "" {
+		return false
+	}
+	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+	return allowance != nil && allowance.tool == legacy && !allowance.afterFreshness
 }
 
 // Only an actual request-local unavailable-file observation qualifies. Empty

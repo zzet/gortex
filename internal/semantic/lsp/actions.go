@@ -115,7 +115,7 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 	}
 
 	// Open if needed.
-	repoRoot := r0(p.spec, opts.AbsPath)
+	repoRoot := p.trustRoot(opts.AbsPath)
 	if err := p.openDocument(repoRoot, relForOpen(repoRoot, opts.AbsPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		// Already-open is a no-op; only abort on non-trivial errors.
 		return nil, fmt.Errorf("open document: %w", err)
@@ -516,16 +516,6 @@ func sortActions(actions []CodeActionOrCommand) {
 		}
 		return a.Title < b.Title
 	})
-}
-
-// r0 picks a sensible workspace root for an opened document — for
-// most LSP servers the workspace root in the initialize call is the
-// truth, but FixAllInFile may be called against a path under that
-// root. We don't have access to the original workspaceRoot here, so
-// fall back to the directory containing the file.
-func r0(spec *ServerSpec, abs string) string {
-	_ = spec
-	return filepath.Dir(abs)
 }
 
 // relForOpen returns abs minus the leading repoRoot — so openDocument

@@ -1,12 +1,13 @@
 package languages
 
 import (
+	"path/filepath"
+
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/toml"
-	"path/filepath"
-	"strings"
 )
 
 // TOMLExtractor extracts TOML files into graph nodes and edges.
@@ -38,7 +39,7 @@ func (e *TOMLExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		Language: "toml",
 	}
 	if filepath.Base(filePath) == "Cargo.toml" {
-		if name := e.cargoLibraryName(root, src); name != "" {
+		if name := modules.CargoLibraryName(src); name != "" {
 			fileNode.Meta = map[string]any{"cargo_library_name": name}
 		}
 	}
@@ -141,44 +142,4 @@ func (e *TOMLExtractor) findChild(node *sitter.Node, childType string) *sitter.N
 		}
 	}
 	return nil
-}
-
-// Rust integration tests import their own package by its library name, not
-// necessarily by the repository directory. Cargo permits an explicit [lib]
-// name; otherwise the [package] name is used with dashes turned into `_`.
-func (e *TOMLExtractor) cargoLibraryName(root *sitter.Node, src []byte) string {
-	var pkg, lib string
-	for table := range root.NamedChildren() {
-		if table.Type() != "table" {
-			continue
-		}
-		section := e.extractTableName(table, src)
-		if section != "package" && section != "lib" {
-			continue
-		}
-		for pair := range table.NamedChildren() {
-			if pair.Type() != "pair" || pair.NamedChildCount() != 2 || pair.NamedChild(0).Content(src) != "name" {
-				continue
-			}
-			value := pair.NamedChild(1)
-			if value.Type() != "string" {
-				continue
-			}
-			text := strings.Trim(value.Content(src), "\"'")
-			if section == "lib" {
-				lib = text
-			} else {
-				pkg = text
-			}
-		}
-	}
-	if lib == "" {
-		lib = strings.ReplaceAll(pkg, "-", "_")
-	}
-	for _, c := range lib {
-		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
-			return ""
-		}
-	}
-	return lib
 }
