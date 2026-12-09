@@ -688,6 +688,10 @@ type Indexer struct {
 	// delta forces its change set: the delta restates their prior rows
 	// (graph.DeltaWriter.RestateBelowRows), as the primary path keeps them.
 	inertReparsed map[string]struct{}
+	// stdlibStubs holds the stdlib stubs an incremental mutation's evicted
+	// files referenced, until its resolution has run and the ones left
+	// unreferenced are retired (stdlib_stub_retire.go).
+	stdlibStubs stdlibStubCandidates
 	// versionRaceTearsBuild is set by the per-file delta of a sample-pinned
 	// working-tree build: a file saved after its read is newer than the
 	// build's sample, which the prepublish fence can never confirm, so the
@@ -5624,6 +5628,7 @@ func (idx *Indexer) indexFile(
 		// The native symbol backend's Remove is a no-op. Explicitly delete
 		// stale ordinary documents; contract lifetime follows its owners.
 		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
+		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
 		} else {
@@ -8382,6 +8387,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			if len(completion.dropped) == 0 {
 				completion.retryScoped = true
 			}
+		} else {
+			// Resolution ran inline above; the edit's references are final.
+			idx.retireUnreferencedStdlibStubs()
 		}
 	}
 	if idx.deferResolve.Load() {

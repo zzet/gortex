@@ -67,7 +67,9 @@ import (
 // Temporal const aliases resolve to convergence; Temporal aliases follow the
 // literal ambiguity rule. A Go field read or write whose only evidence is a
 // same-directory match among two or more same-named fields stays unresolved.
-const ResolutionSemanticsVersion = 16
+// Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
+// reference the layer replaces, so stored layers carrying it must rebuild.
+const ResolutionSemanticsVersion = 17
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
