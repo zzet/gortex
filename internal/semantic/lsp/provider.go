@@ -3148,34 +3148,41 @@ func (p *Provider) LastDiagnostics(absPath string) ([]Diagnostic, bool) {
 }
 
 // WaitForDiagnostics blocks until the server publishes the next
-// publishDiagnostics for absPath, or the timeout elapses (returning the
-// last known diagnostics if any). Callers register their interest
-// before triggering the change that will cause the publish, otherwise
-// they may miss the event.
-func (p *Provider) WaitForDiagnostics(absPath string, timeout time.Duration) []Diagnostic {
+// publishDiagnostics for absPath, or the timeout elapses, ctx ends or the
+// provider closes (returning the last known diagnostics if any). Ending on
+// ctx and close matters because a caller usually holds a router pin while it
+// waits: a cancelled request must not keep its server pinned for the rest of
+// a caller-chosen timeout. Callers register their interest before
+// triggering the change that will cause the publish, otherwise they may
+// miss the event.
+func (p *Provider) WaitForDiagnostics(ctx context.Context, absPath string, timeout time.Duration) []Diagnostic {
 	ch := make(chan []Diagnostic, 1)
 	p.diagWaitersMu.Lock()
 	p.diagWaiters[absPath] = append(p.diagWaiters[absPath], ch)
 	p.diagWaitersMu.Unlock()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case d := <-ch:
 		return d
-	case <-time.After(timeout):
-		// Drain & remove our waiter so we don't leak.
-		p.diagWaitersMu.Lock()
-		var kept []chan []Diagnostic
-		for _, w := range p.diagWaiters[absPath] {
-			if w != ch {
-				kept = append(kept, w)
-			}
-		}
-		p.diagWaiters[absPath] = kept
-		p.diagWaitersMu.Unlock()
-		if d, ok := p.LastDiagnostics(absPath); ok {
-			return d
-		}
-		return nil
+	case <-timer.C:
+	case <-ctx.Done():
+	case <-p.providerContext().Done():
 	}
+	// Drain & remove our waiter so we don't leak.
+	p.diagWaitersMu.Lock()
+	var kept []chan []Diagnostic
+	for _, w := range p.diagWaiters[absPath] {
+		if w != ch {
+			kept = append(kept, w)
+		}
+	}
+	p.diagWaiters[absPath] = kept
+	p.diagWaitersMu.Unlock()
+	if d, ok := p.LastDiagnostics(absPath); ok {
+		return d
+	}
+	return nil
 }
 
 // Client exposes the underlying LSP client for advanced callers (e.g.

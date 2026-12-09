@@ -227,7 +227,10 @@ func TestSharedSemanticCloseKeepsLateRouterBackedHelperForFinalRegistryJoin(t *t
 	s.BeginSemanticClose() // Warmup/lifecycle registration has not joined yet.
 	var lookups atomic.Int32
 	helperErr := errors.New("late registered helper cleanup")
-	helper := &countedLateResolver{ResolverHelper: lsp.NewLazyResolverHelper(func() (*lsp.Provider, error) { lookups.Add(1); return nil, errors.New("must not borrow during close") }, t.TempDir(), []string{".go"}, time.Second, zap.NewNop()), err: helperErr}
+	helper := &countedLateResolver{ResolverHelper: lsp.NewLazyResolverHelper(func() (*lsp.Provider, func(), error) {
+		lookups.Add(1)
+		return nil, nil, errors.New("must not borrow during close")
+	}, t.TempDir(), []string{".go"}, time.Second, zap.NewNop()), err: helperErr}
 	s.ResolverLSPRegistry.Register("late-warmup", helper)
 	require.Contains(t, s.ResolverLSPRegistry.Helpers(), helper)
 	first := s.Close()
