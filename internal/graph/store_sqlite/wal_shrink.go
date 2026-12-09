@@ -131,11 +131,11 @@ func (s *Store) resetWALForReclaimWithBusyTimeout(ctx context.Context, busyMilli
 }
 
 // walResetInterrupted reports a reset whose error is only its context ending.
-// Once a statement's interrupt fired during the call, the driver returns
-// ctx.Err() in place of its result even when SQLite finished the work, and
-// SQLite's wait for readers to leave the log never checks the interrupt, so a
-// reset can complete just after its deadline. The reset then reads from the
-// log whether it happened, while the writer is still held.
+// Once the context ended during the call, the driver returns ctx.Err() in
+// place of its result even when SQLite finished the work: the syncs that end
+// a checkpoint are not interrupted, so a reset can complete just after its
+// deadline. The reset then reads from the log whether it happened, while the
+// writer is still held.
 func walResetInterrupted(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
@@ -178,6 +178,10 @@ func (s *Store) withWriterResetConnWithBusyTimeout(ctx context.Context, busyMill
 		return err
 	}
 	busy := max(busyMillis, 0)
+	// The driver also ends a lock wait once ctx is done, but SQLite's own
+	// timeout ending first keeps the reset closer to its deadline: with a
+	// reader pinning the log, a TRUNCATE reset without this clamp overran
+	// its deadline by hundreds of milliseconds far more often.
 	if deadline, ok := ctx.Deadline(); ok {
 		busy = min(busy, max(time.Until(deadline).Milliseconds(), 0))
 	}

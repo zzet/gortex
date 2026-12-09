@@ -183,20 +183,20 @@ func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 				if transition != "unchanged" {
 					require.ErrorIs(t, validateRequestProjections(context.WithoutCancel(first)), projectionSuperseded, "completion must not revive the old selection")
 				}
-				switch transition {
-				case "peer_same_bytes", "changed_bytes", "changed_bytes_expired_allowance":
-					// A recorded newer physical commit owns the file now, so a
-					// fresh client request selects it. The refusal never carries
-					// the refused graph, whatever allowance is left.
+				if transition != "unchanged" && transition != "canonical_retirement" {
+					// Whatever superseded the selection (a newer commit, an
+					// unrecorded write, a retirement after the allowance expired
+					// or an enrichment that vetoes internal replay), nothing was
+					// served, so a fresh client request may select the current
+					// owner. The refusal is typed and never carries the refused
+					// graph, whatever allowance is left.
 					require.NoError(t, ctx.Err())
-					if transition != "changed_bytes_expired_allowance" {
+					if transition == "peer_same_bytes" || transition == "changed_bytes" {
 						require.True(t, time.Now().Before(deadline), "the refusal must arrive inside the original projection allowance")
 					}
 					require.NotContains(t, resultText(result), `"edges"`, "refusal must not carry a successful graph")
 					require.NotContains(t, resultText(result), "main.go::Caller", "refusal must not leak the refused edge")
 					requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
-				case "external_bytes", "expired_allowance", "active_enrichment":
-					require.False(t, metadataTransientRefusal(result), "an unrecorded writer, expired retirement or effectful caller attempt must not grant retry authority")
 				}
 			})
 		}
