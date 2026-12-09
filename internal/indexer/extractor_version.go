@@ -94,7 +94,7 @@ var extractorVersions = map[string]int{
 // output. Record the language's new version here in the same change that
 // raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go": 7,
+	"go": 9,
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
