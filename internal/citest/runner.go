@@ -180,9 +180,12 @@ func (j *job) execute(binary, dir string, names []string, slot int, tag string) 
 	return r, parseResults(r.output), err
 }
 
+// retryBatch is a batch that failed without a hard failure. failed names the
+// tests that account for the whole failure; it is empty when the failure
+// cannot be attributed to named tests, and then the whole batch reruns.
 type retryBatch struct {
-	names      []string
-	tag, first string
+	names, failed []string
+	tag, first    string
 }
 
 func completeResults(names []string, results map[string]testResult) bool {
@@ -200,6 +203,27 @@ func anyFailed(results map[string]testResult) bool {
 		}
 	}
 	return false
+}
+
+// clean reports whether a run passed every named test without a hard failure.
+func clean(r processResult, names []string, results map[string]testResult) bool {
+	return r.code == 0 && completeResults(names, results) && !anyFailed(results) && !hardFailure(r.output)
+}
+
+// attributedFailures names the failed tests when they account for the whole
+// failure: every test reported a result and at least one of them failed.
+func attributedFailures(names []string, results map[string]testResult) []string {
+	if !completeResults(names, results) {
+		return nil
+	}
+	failed := []string{}
+	for _, name := range names {
+		if results[name].status == "FAIL" {
+			failed = append(failed, name)
+		}
+	}
+	slices.Sort(failed)
+	return failed
 }
 func (j *job) batchFailure(label, tag string, names []string, results map[string]testResult, r processResult) {
 	missing, failed := 0, 0
@@ -226,25 +250,50 @@ func (j *job) runBatch(label, binary, dir string, names []string, slot int, tag 
 	}
 	j.record(label, results)
 	j.printf("%s [%s] %d tests, exit %d, %.0fs\n", label, tag, len(names), r.code, time.Since(started).Seconds())
-	if r.code == 0 && completeResults(names, results) && !anyFailed(results) && !hardFailure(r.output) {
+	if clean(r, names, results) {
 		return nil, nil
 	}
 	if r.code == 0 || hardFailure(r.output) {
 		j.batchFailure(label, tag, names, results, r)
 		return nil, nil
 	}
-	return &retryBatch{names, tag, r.output}, nil
+	return &retryBatch{names, attributedFailures(names, results), tag, r.output}, nil
 }
+
+// rerunBatches retries each failed batch once, serially, after the worker
+// pool has drained. When named tests account for the failure, each of them
+// reruns alone; a test that passes alone is reported as flaky with the first
+// attempt's output. Otherwise the whole batch reruns alone.
 func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) error {
 	for _, retry := range retries {
 		if retry == nil {
+			continue
+		}
+		if len(retry.failed) > 0 {
+			passed := []string{}
+			for i, name := range retry.failed {
+				tag := fmt.Sprintf("%s-rerun-%d", retry.tag, i)
+				names := []string{name}
+				r, results, err := j.execute(binary, dir, names, 0, tag)
+				if err != nil {
+					return err
+				}
+				if clean(r, names, results) {
+					passed = append(passed, name)
+				} else {
+					j.batchFailure(label, tag, names, results, r)
+				}
+			}
+			if len(passed) > 0 {
+				j.markFlaky(label+" "+strings.Join(passed, " "), retry.first)
+			}
 			continue
 		}
 		r, results, err := j.execute(binary, dir, retry.names, 0, retry.tag+"-rerun")
 		if err != nil {
 			return err
 		}
-		if r.code == 0 && completeResults(retry.names, results) && !anyFailed(results) && !hardFailure(r.output) {
+		if clean(r, retry.names, results) {
 			failed := []string{}
 			for name, result := range parseResults(retry.first) {
 				if result.status == "FAIL" {

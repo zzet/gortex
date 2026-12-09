@@ -179,6 +179,17 @@ and a pull request that leaves macOS out runs at most 11.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
+## Reruns
+
+A batch that fails without a race report, panic, crash or timeout gets one
+rerun after the worker pool drains. When every test in the batch reported a
+result and named tests failed, each failed test reruns alone. One that passes
+alone is reported as flaky with the first attempt's output; one that fails
+again is a failure. When no named test accounts for the failure (a test never
+reported a result, or the process exited nonzero with every test passing), the
+whole batch reruns alone. A race report, panic, crash or timeout is never
+rerun. The `rest` partitions rerun a failed package alone.
+
 ## What stays enabled
 
 The dynamic matrix omits test partitions with no selected packages. Selected
