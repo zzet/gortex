@@ -259,7 +259,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		policySalt := "_post_extraction_policy@2"
-		for _, path := range []string{"model.py", "Model.java", "model.rb", "schema.ex"} {
+		for _, path := range []string{"Model.java", "model.rb", "schema.ex"} {
 			if got := merkleSaltFor(path); got != policySalt {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
@@ -269,7 +269,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
-		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@7", "index.htm": policySalt + "|html@2"} {
+		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@8", "model.py": policySalt + "|python@3", "index.htm": policySalt + "|html@2"} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
@@ -287,17 +287,17 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@3"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@4"; got != want {
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@8"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@4"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@5"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
 		for _, path := range []string{"include/widget.H", "src/widget.C"} {
-			if got, want := merkleSaltFor(path), policySalt+"|cpp@4"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@5"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
@@ -307,7 +307,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@4|objc@2"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@5|objc@2"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
@@ -337,4 +337,16 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("ExtractorLangForFile(unknown) = %q, want \"\"", got)
 		}
 	})
+}
+
+func TestExtractorVersionStaleLangsWhenSwitchingFromNewerExtractor(t *testing.T) {
+	stored := extractorVersionsSnapshot()
+	stored["rust"] += 7 // e.g. switch from a fork to a lower upstream epoch
+	data, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ExtractorVersionStaleLangs(string(data)); !reflect.DeepEqual(got, []string{"rust"}) {
+		t.Fatalf("higher Rust epoch must invalidate Rust files only: got %v", got)
+	}
 }

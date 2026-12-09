@@ -47,6 +47,7 @@ type requestView struct {
 	sourceRepoPrefix          string
 	sourceGraphPending        bool
 	sourcePendingPaths        []string
+	linkedSymbolSource        *linkedSymbolSource
 	// reader is the composed routed stack. Nil means the base corpus serves,
 	// which is what every request read before routed views existed.
 	reader graph.Reader
@@ -2560,7 +2561,7 @@ func (s *Server) refuseRoutedViewMutation(ctx context.Context, tool string) *mcp
 // diagram — carry it on the response envelope, which every shape has.
 func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *mcp.CallToolResult {
 	view := requestViewFromContext(ctx)
-	if view == nil || view.rider == nil {
+	if view == nil || view.rider == nil || (view.linkedSymbolSource != nil && (res == nil || res.IsError)) {
 		return res
 	}
 	// The last thing the route learns about itself: whether the corpus under
@@ -2637,6 +2638,12 @@ func viewRiderFields(view *requestView) map[string]any {
 		fields["checkout_incarnation"] = view.sourceCheckoutIncarnation
 		fields["capability_scope"] = view.sourceScope
 		appendSourceFreshness(fields, view)
+		if source := view.linkedSymbolSource; source != nil {
+			fields["file_view"] = "projected"
+			fields["readback_exact"] = true
+			fields["commit_seq"] = source.entry.commitSeq
+			fields["content_sha256"] = source.entry.contentSHA256
+		}
 		if len(view.sourcePendingPaths) > 0 {
 			fields["pending_file_count"] = len(view.sourcePendingPaths)
 			fields["pending_files"] = view.sourcePendingPaths[:min(16, len(view.sourcePendingPaths))]

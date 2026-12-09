@@ -28,8 +28,11 @@ type rustAliasEntry struct {
 }
 
 type rustTypeAliasIndex struct {
-	local    map[rustAliasKey]rustAliasEntry
-	exported map[rustExportAliasKey]rustAliasEntry
+	uses       map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
+	opaqueUses map[rustAliasKey]bool
+	rootUses   map[rustAliasKey]rustAliasEntry
+	local      map[rustAliasKey]rustAliasEntry
+	exported   map[rustExportAliasKey]rustAliasEntry
 }
 
 type rustUseBinding struct {
@@ -46,15 +49,19 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		return nil
 	}
 	idx := &rustTypeAliasIndex{
-		local:    make(map[rustAliasKey]rustAliasEntry),
-		exported: make(map[rustExportAliasKey]rustAliasEntry),
+		uses:       make(map[rustAliasKey][]rustUseBinding),
+		opaqueUses: make(map[rustAliasKey]bool),
+		rootUses:   make(map[rustAliasKey]rustAliasEntry),
+		local:      make(map[rustAliasKey]rustAliasEntry),
+		exported:   make(map[rustExportAliasKey]rustAliasEntry),
 	}
 	for edge := range g.EdgesByKind(graph.EdgeImports) {
 		if edge == nil || !strings.HasSuffix(edge.From, ".rs") {
 			continue
 		}
 		raw := usePath(edge)
-		if raw == "" {
+		source, _ := edge.Meta["rust_source_use_path"].(string)
+		if raw == "" && source == "" {
 			continue
 		}
 		from := g.GetNode(edge.From)
@@ -62,8 +69,22 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		if from != nil {
 			repo = from.RepoPrefix
 		}
-		bindings := parseRustUseBindings(raw)
-		for _, binding := range bindings {
+		key := rustAliasKey{repo: repo, file: edge.From}
+		// The textual use-tree parser cannot enumerate globs or reliably
+		// split a tree containing comments. Older edges may lack source text.
+		if source == "" || strings.Contains(source, "*") || strings.Contains(source, "//") {
+			idx.opaqueUses[key] = true
+		}
+		if source != "" {
+			uses := parseRustUseBindings(source)
+			idx.uses[key] = append(idx.uses[key], uses...)
+			if edge.Meta["rust_use_non_root"] != true {
+				for _, binding := range uses {
+					addRustAlias(idx.rootUses, rustAliasKey{repo: repo, file: edge.From, name: binding.local}, rustAliasEntry{source: binding.source, file: edge.From})
+				}
+			}
+		}
+		for _, binding := range parseRustUseBindings(raw) {
 			if binding.local == "" || binding.source == "" || binding.local == "_" {
 				continue
 			}
@@ -80,7 +101,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 			}
 		}
 	}
-	if len(idx.local) == 0 && len(idx.exported) == 0 {
+	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 {
 		return nil
 	}
 	return idx

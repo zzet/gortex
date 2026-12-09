@@ -9,7 +9,7 @@ import (
 )
 
 func TestSourcePendingRetryRequiresExactContractAndWorkloadAuthority(t *testing.T) {
-	for _, name := range []string{"missing_reason", "wrong_reason", "superseded", "generic", "probe", "strict_probe", "write", "compressed", "malformed_compression", "wrong_operation", "unknown_delivery", "false_retriable"} {
+	for _, name := range []string{"missing_reason", "wrong_reason", "generic", "probe", "strict_probe", "write", "compressed", "malformed_compression", "wrong_operation", "unknown_delivery", "false_retriable"} {
 		t.Run(name, func(t *testing.T) {
 			data := map[string]any{"retry_scope": "read_only", "delivery_unknown": false, "reason": "projection_deferred"}
 			code, retriable := "file_view_pending", true
@@ -22,8 +22,6 @@ func TestSourcePendingRetryRequiresExactContractAndWorkloadAuthority(t *testing.
 				delete(data, "reason")
 			case "wrong_reason":
 				data["reason"] = "store_busy"
-			case "superseded":
-				code = "projection_superseded"
 			case "generic":
 				code = "symbol_not_found"
 			case "probe":

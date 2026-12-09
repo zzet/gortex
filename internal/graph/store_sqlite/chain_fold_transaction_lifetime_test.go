@@ -73,13 +73,24 @@ func TestCanceledFoldKeepsPinnedWriterUntilRollbackCompletes(t *testing.T) {
 			// On the broken path, wait until automatic rollback has claimed the
 			// Tx but is stuck behind Scan. An owned lifetime stays live throughout
 			// this bounded observation and rolls back synchronously on return.
-			deadline := time.Now().Add(25 * time.Millisecond)
-			for time.Now().Before(deadline) {
-				_, err := tx.ExecContext(context.WithoutCancel(stepCtx), `SELECT 1`)
-				if errors.Is(err, sql.ErrTxDone) {
-					break
+			// Since Go 1.27 Rows.Scan holds the driver connection while the
+			// blocked scanner runs, so a probe on the same Tx can wait for the
+			// connection; keep the observation bounded off this goroutine.
+			probed := make(chan struct{})
+			go func() {
+				defer close(probed)
+				deadline := time.Now().Add(25 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					_, err := tx.ExecContext(context.WithoutCancel(stepCtx), `SELECT 1`)
+					if errors.Is(err, sql.ErrTxDone) {
+						return
+					}
+					time.Sleep(time.Millisecond)
 				}
-				time.Sleep(time.Millisecond)
+			}()
+			select {
+			case <-probed:
+			case <-time.After(25 * time.Millisecond):
 			}
 			return stepCtx.Err()
 		})

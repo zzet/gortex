@@ -1950,7 +1950,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	if req.GetBool("compress_bodies", false) && req.GetString("keep", "") != "" && elide.IsSupported(language) && sourceRequestView(ctx) == nil && refViewFilesFor(ctx) == nil && !granted && !installedSkillPath(rawPath) {
 		ctx, err = s.ensureProjected(ctx, []string{relPath})
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 		if !servedFromOverlay {
 			var entry *projectionEntry

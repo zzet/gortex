@@ -16,7 +16,7 @@ import (
 // fixture does not identify the transition behind a retained paired refusal.
 func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 	for _, surface := range []string{"raw", "facade"} {
-		for _, transition := range []string{"unchanged", "canonical_retirement", "peer_same_bytes", "changed_bytes", "expired_allowance", "active_enrichment"} {
+		for _, transition := range []string{"unchanged", "canonical_retirement", "peer_same_bytes", "changed_bytes", "changed_bytes_expired_allowance", "external_bytes", "expired_allowance", "active_enrichment"} {
 			t.Run(surface+"/"+transition, func(t *testing.T) {
 				selectedProjectionRegistry(t)
 				s, store, path := canonicalPromotionReadFixture(t)
@@ -109,9 +109,22 @@ func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 								defer timer.Stop()
 								<-timer.C
 							}
+						case "external_bytes":
+							// A write with no commit record. A later read publishes
+							// the new bytes as a read-built owner, not a commit.
+							after := []byte(strings.Replace(string(raw), "value := 7", "value := 77", 1))
+							require.NoError(t, os.WriteFile(path, after, 0600))
+							abs, graphPath, resolveErr := s.resolveFilePath(t.Context(), "main.go")
+							require.NoError(t, resolveErr)
+							_, rel := s.indexerForRel(graphPath)
+							current, projectErr := s.projectCurrentTrackedFile(t.Context(), t.Context(), abs, graphPath, rel)
+							require.NoError(t, projectErr)
+							require.NotNil(t, current)
+							require.NotSame(t, entry, current)
+							require.Zero(t, current.commitSeq, "an external write must not gain a commit record")
 						default:
 							after := raw
-							if transition == "changed_bytes" {
+							if transition != "peer_same_bytes" {
 								after = []byte(strings.Replace(string(raw), "value := 7", "value := 8", 1))
 							}
 							held, release, lockErr := acquireMutationPath(t.Context(), path)
@@ -120,7 +133,20 @@ func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 							release()
 							require.NoError(t, commitErr)
 							require.Greater(t, commit.commitSeq, entry.commitSeq)
-							require.NotSame(t, entry, liveEntry(pendingFileProjections, path))
+							current := liveEntry(pendingFileProjections, path)
+							require.NotSame(t, entry, current)
+							require.NotNil(t, current, "the peer must publish a live replacement")
+							require.Equal(t, commit.commitSeq, current.sourceCommitSeq)
+							if transition == "peer_same_bytes" {
+								require.Equal(t, entry.rawHash, current.rawHash, "the physical owner changed with identical bytes")
+							} else {
+								require.NotEqual(t, entry.rawHash, current.rawHash, "the physical owner changed the bytes")
+							}
+							if transition == "changed_bytes_expired_allowance" {
+								timer := time.NewTimer(time.Until(deadline))
+								defer timer.Stop()
+								<-timer.C
+							}
 						}
 						require.ErrorIs(t, validateRequestProjections(ctx), projectionSuperseded)
 					}) {
@@ -156,6 +182,21 @@ func TestRegisteredCallersProjectionTransitionBoundary(t *testing.T) {
 				}
 				if transition != "unchanged" {
 					require.ErrorIs(t, validateRequestProjections(context.WithoutCancel(first)), projectionSuperseded, "completion must not revive the old selection")
+				}
+				if transition != "unchanged" && transition != "canonical_retirement" {
+					// Whatever superseded the selection (a newer commit, an
+					// unrecorded write, a retirement after the allowance expired
+					// or an enrichment that vetoes internal replay), nothing was
+					// served, so a fresh client request may select the current
+					// owner. The refusal is typed and never carries the refused
+					// graph, whatever allowance is left.
+					require.NoError(t, ctx.Err())
+					if transition == "peer_same_bytes" || transition == "changed_bytes" {
+						require.True(t, time.Now().Before(deadline), "the refusal must arrive inside the original projection allowance")
+					}
+					require.NotContains(t, resultText(result), `"edges"`, "refusal must not carry a successful graph")
+					require.NotContains(t, resultText(result), "main.go::Caller", "refusal must not leak the refused edge")
+					requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
 				}
 			})
 		}

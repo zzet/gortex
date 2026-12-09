@@ -61,8 +61,9 @@ import (
 // evidence (and refuse shadowed or lowercase `buffer` bindings), and known
 // constructor receivers are encoded in unresolved To so same-line sites survive.
 // Rust factory chains bind only to a qualified, in-crate owner.
+// Rust Arc trait-object calls require evidence that wrapper methods cannot win.
 // Scoped Rust enum variant and payload references bind only with local owner evidence.
-const ResolutionSemanticsVersion = 15
+const ResolutionSemanticsVersion = 16
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

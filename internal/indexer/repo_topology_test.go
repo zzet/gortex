@@ -44,6 +44,8 @@ func repoTopologyFixture(t *testing.T, extra ...string) (*MultiIndexer, graph.St
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	mi := NewMultiIndexer(s, newTestRegistry(), search.NewNull(), newTestConfigManager(t), zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	// Drain background frontier reads before the indexer and store close.
+	t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
 	for _, entry := range entries {
 		_, err := mi.TrackRepoCtx(t.Context(), entry)
 		require.NoError(t, err)

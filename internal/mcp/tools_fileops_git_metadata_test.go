@@ -594,7 +594,6 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		"testdata/.vscode/tasks.json", "testdata/fixtures/app/.mcp.json", "docs/examples/.claude/settings.json",
 		"testdata/fixtures/app/.devcontainer/devcontainer.json", "templates/.vscode/settings.json",
 		"testdata/fixtures/app/.claude/skills/x/SKILL.md", "examples/.claude/commands/x.md",
-		"testdata/swift/buildServer.json", "fixtures/swift/.bsp/conn",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)
@@ -616,6 +615,104 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 	require.True(t, res.IsError, "a session without a cwd is an agent session; the guard anchors on the tracked root")
 	res = callFileTool(t, WithOperatorRole(context.Background()), "write_file", srv.handleWriteFile, map[string]any{"path": ".mcp.json", "content": "{}\n"})
 	require.False(t, res.IsError)
+}
+
+// TestAgentWritesRefuseLanguageServerBuildConfig covers the files that decide
+// what a language server Gortex starts will run. They are refused at every
+// depth, in fixture trees too and whatever was written first, so neither the
+// order of writes nor moving a manifest away and back makes them writable.
+// The build files themselves stay writable: the language server gates keep
+// servers away from uncommitted ones.
+func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	// Place the user config directory inside the tracked root, so only the
+	// guard (not path confinement) stands between an agent and it.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "usercfg"))
+	ctx := WithSessionCWD(context.Background(), root)
+	write := func(path string) (bool, string) {
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
+		txt, _ := singleTextContent(res)
+		return res.IsError, txt
+	}
+	for _, path := range []string{
+		// sourcekit-lsp config with no package beside it yet, nested, and in
+		// fixture / example trees.
+		"tools/helper/.sourcekit-lsp/config.json", "examples/demo/.sourcekit-lsp/config.json",
+		"testdata/swift/buildServer.json", "fixtures/swift/.bsp/conn", ".sourcekit-lsp/other.json",
+		// SwiftPM configuration and dependency checkouts.
+		".swiftpm/configuration/mirrors.json", "pkg/.build/checkouts/Dep/Package.swift",
+		// Cargo, rustup and rust-analyzer configuration at any depth.
+		".cargo/config.toml", "rs/.cargo/config.toml", "rs/.cargo/config", "rust-toolchain.toml",
+		"rs/rust-toolchain", "rs/rust-analyzer.toml", "examples/rs/.cargo/config.toml",
+		// Installed dependency trees language servers load as code.
+		"node_modules/typescript/lib/tsserver.js", "web/node_modules/x/index.js",
+		".ruby-lsp/Gemfile", "infra/.terraform/providers/x",
+		// Skills and commands other agents load, like .claude/skills.
+		".agents/skills/x/SKILL.md", "pkg/.agents/skills/y/SKILL.md", ".github/skills/x/SKILL.md",
+		".gemini/commands/deploy.toml", "pkg/.gemini/commands/x.toml",
+		// Non-Cargo rust-analyzer workspaces, phpactor config, and the
+		// Python environments a language server's interpreter loads.
+		"rust-project.json", "crates/x/rust-project.json", ".phpactor.json", "web/.phpactor.yml",
+		"evil.pth", "lib/x.pth", ".venv/lib/python3.12/site-packages/x.py", "venv/bin/activate",
+		"env/lib/python3.12/site-packages/mod.py",
+		// The user's own Gortex config, which holds language server trust.
+		"usercfg/gortex/config.yaml",
+		// A venv's pyvenv.cfg picks the interpreter home, whatever the venv
+		// directory is called.
+		"pyvenv.cfg", ".tox/py312/pyvenv.cfg", "env/pyvenv.cfg",
+	} {
+		refused, txt := write(path)
+		require.True(t, refused, "%s must be refused: %s", path, txt)
+	}
+	// macOS and Windows open a case variant of the config directory as the
+	// same directory.
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "usercfg", "gortex"), 0o755))
+		for _, path := range []string{"USERCFG/gortex/config.yaml", "usercfg/GORTEX/config.yaml", "UserCfg/Gortex/Config.yaml"} {
+			refused, txt := write(path)
+			require.True(t, refused, "%s must be refused: %s", path, txt)
+		}
+	}
+	// The config directory linked into a tracked repository (a dotfiles
+	// checkout): writes through the repository are refused, in any spelling
+	// the filesystem resolves to it.
+	if runtime.GOOS != "windows" {
+		outside, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "dotfiles", "gortex"), 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(root, "dotfiles", "gortex"), filepath.Join(outside, "gortex")))
+		t.Setenv("XDG_CONFIG_HOME", outside)
+		paths := []string{"dotfiles/gortex/config.yaml"}
+		if runtime.GOOS == "darwin" {
+			paths = append(paths, "dotfiles/GORTEX/config.yaml", "Dotfiles/Gortex/config.yaml")
+		}
+		for _, path := range paths {
+			refused, txt := write(path)
+			require.True(t, refused, "%s must be refused: %s", path, txt)
+		}
+		require.NoFileExists(t, filepath.Join(root, "dotfiles", "gortex", "config.yaml"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "usercfg"))
+	}
+
+	// Moving a file onto such a path is refused like writing it.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "notes.toml"), []byte("[build]\n"), 0o644))
+	res := callFileTool(t, ctx, "batch_edit", srv.handleBatchEdit, map[string]any{"edits": []any{
+		map[string]any{"op": "move_file", "source": "notes.toml", "destination": "rs/.cargo/config.toml"},
+	}})
+	txt, _ := singleTextContent(res)
+	require.True(t, res.IsError || strings.Contains(txt, `"disk_status":"unchanged"`), "move onto cargo config: %s", txt)
+	require.NoFileExists(t, filepath.Join(root, "rs", ".cargo", "config.toml"))
+
+	for _, path := range []string{
+		"Package.swift", "tools/gen/Package.swift", "rs/Cargo.toml", "rs/build.rs", "Gemfile",
+		"docs/rust-toolchain.md", "docs/build-notes.md", ".github/workflows/ci.yml", "src/node_modules.go",
+		"pyproject.toml", "requirements.txt", "src/venv_utils.py", "docs/pth.md", "docs/pyvenv.cfg.md",
+	} {
+		refused, txt := write(path)
+		require.False(t, refused, "%s must stay writable: %s", path, txt)
+	}
 }
 
 // TestAgentWritesHuskyHooks: hook scripts in the effective core.hooksPath are
