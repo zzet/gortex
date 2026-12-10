@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRescanSchedulerCoalescesDuplicateAndDescendantDrops(t *testing.T) {
@@ -369,5 +370,81 @@ func TestRescanSchedulerDoesNotLiftPathsOutsideWatchedRoots(t *testing.T) {
 		if p != gate && p != sentinel && !enqueued[p] {
 			t.Fatalf("rescan climbed to %s, above every reported path; scans = %v", p, scans)
 		}
+	}
+}
+
+func TestAsyncEventDispatcherOverflowNeverDegradesRemovalOrRename(t *testing.T) {
+	root := filepath.Clean(t.TempDir())
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	allHandled := make(chan struct{})
+
+	var (
+		mu         sync.Mutex
+		handled    []string
+		overflowed []string
+	)
+	d := newAsyncEventDispatcher(context.Background(), 1, func(ev WatchEvent) {
+		mu.Lock()
+		handled = append(handled, ev.Path)
+		n := len(handled)
+		mu.Unlock()
+		switch n {
+		case 1:
+			close(firstStarted)
+			<-releaseFirst
+		case 4:
+			close(allHandled)
+		}
+	}, func(ev WatchEvent) {
+		mu.Lock()
+		overflowed = append(overflowed, ev.Path)
+		mu.Unlock()
+	})
+	defer d.stop()
+	defer release() // runs before d.stop, so a failed assertion cannot hang
+
+	busy := filepath.Join(root, "busy.go")
+	filler := filepath.Join(root, "filler.go")
+	removed := filepath.Join(root, "removed.go")
+	renamed := filepath.Join(root, "renamed.go")
+
+	d.enqueue(WatchEvent{Path: busy, Types: []EventType{EventMod}})
+	<-firstStarted
+	if !d.enqueue(WatchEvent{Path: filler, Types: []EventType{EventMod}}) {
+		t.Fatal("filler enqueue unexpectedly rejected")
+	}
+
+	// The queue is full. A rescan only reports entries that still exist, so
+	// it cannot recover a removal or the old side of a rename: those events
+	// must wait for queue space instead of degrading to a rescan.
+	accepted := make(chan bool, 2)
+	go func() {
+		accepted <- d.enqueue(WatchEvent{Path: removed, Types: []EventType{EventRemove}})
+		accepted <- d.enqueue(WatchEvent{Path: renamed, Types: []EventType{EventRename}})
+	}()
+	select {
+	case ok := <-accepted:
+		t.Fatalf("removal enqueue returned %v while the queue was full; want it to wait for space", ok)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	for range 2 {
+		if !<-accepted {
+			t.Fatal("removal or rename event was not delivered")
+		}
+	}
+	<-allHandled
+	d.stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{busy, filler, removed, renamed}; !slices.Equal(handled, want) {
+		t.Fatalf("handled = %v, want %v", handled, want)
+	}
+	if len(overflowed) != 0 {
+		t.Fatalf("removal or rename degraded to rescan: %v", overflowed)
 	}
 }

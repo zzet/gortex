@@ -205,8 +205,8 @@ func (s *rescanScheduler) stop() {
 }
 
 // asyncEventDispatcher moves per-path filtering off an OS event callback onto
-// a single bounded worker goroutine. Enqueue is non-blocking and never closes
-// its queue channel, so concurrent callback teardown cannot panic.
+// a single bounded worker goroutine. Enqueue never closes its queue channel,
+// so concurrent callback teardown cannot panic.
 type asyncEventDispatcher struct {
 	ctx        context.Context
 	queue      chan WatchEvent
@@ -242,8 +242,11 @@ func newAsyncEventDispatcher(
 	return d
 }
 
-// enqueue delivers ev to the worker without blocking. When the queue is full
-// it invokes onOverflow and returns false so the caller never stalls.
+// enqueue delivers ev to the worker. When the queue is full, an event that a
+// rescan can recover is handed to onOverflow and enqueue returns false without
+// blocking. A rescan reports only entries that still exist, so it cannot
+// recover a removal or the old side of a rename; those events wait for queue
+// space instead, so a deletion is never lost.
 func (d *asyncEventDispatcher) enqueue(ev WatchEvent) bool {
 	select {
 	case <-d.stopCh:
@@ -260,11 +263,21 @@ func (d *asyncEventDispatcher) enqueue(ev WatchEvent) bool {
 	case <-d.ctx.Done():
 		return false
 	default:
-		if d.onOverflow != nil {
-			d.onOverflow(ev)
-		}
-		return false
 	}
+	if slices.Contains(ev.Types, EventRemove) || slices.Contains(ev.Types, EventRename) {
+		select {
+		case d.queue <- ev:
+			return true
+		case <-d.stopCh:
+			return false
+		case <-d.ctx.Done():
+			return false
+		}
+	}
+	if d.onOverflow != nil {
+		d.onOverflow(ev)
+	}
+	return false
 }
 
 func (d *asyncEventDispatcher) run() {

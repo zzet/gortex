@@ -30,7 +30,8 @@ serialization and join semantics.
 - Serialize and coalesce macOS FSEvents drop-triggered rescans onto a single
   bounded worker joined on shutdown, and offload per-path event filtering from
   the FSEvents CGo callback onto a bounded async dispatcher that degrades
-  queue overflow to coalesced directory rescans.
+  queue overflow to coalesced directory rescans. Removals and renames, which
+  a rescan cannot recover, wait for queue space instead.
 - Remove one unused logging helper and annotate cross-platform helpers so the
   vendored package satisfies Gortex's host-platform lint configuration.
 
