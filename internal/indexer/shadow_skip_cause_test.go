@@ -72,6 +72,96 @@ func lastLogFields(t *testing.T, logs *observer.ObservedLogs, message string) ma
 	return entries[len(entries)-1].ContextMap()
 }
 
+// TestShadowRefusalLogsSkipCause pins the diagnostic contract of the shadow
+// route choice: every decision names the gate that refused the in-memory
+// shadow (or "none" when it was taken) and whether the pass targets a derived
+// view generation. The decision line carries both on every pass, because the
+// bounded-RAM skip line fires only on an empty store and so stays silent for a
+// first index into a populated one. Where the skip line does fire, it carries
+// the same two fields.
+func TestShadowRefusalLogsSkipCause(t *testing.T) {
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "1000000")
+	t.Setenv("GORTEX_SHADOW_MAX_BYTES", "1073741824")
+
+	cases := []struct {
+		name      string
+		env       map[string]string
+		derived   bool
+		setup     func(*Indexer)
+		reindex   bool
+		wantCause string
+		wantSkip  bool
+	}{
+		{name: "taken", wantCause: "none"},
+		{
+			name:      "over_file_count",
+			env:       map[string]string{"GORTEX_SHADOW_MAX_FILES": "0"},
+			wantCause: "over_file_count",
+			wantSkip:  true,
+		},
+		{
+			name:      "over_byte_budget",
+			env:       map[string]string{"GORTEX_SHADOW_MAX_BYTES": "16"},
+			wantCause: "over_byte_budget",
+			wantSkip:  true,
+		},
+		{
+			name:      "derived_generation_unfiltered",
+			derived:   true,
+			wantCause: "derived_generation_unfiltered",
+			wantSkip:  true,
+		},
+		{
+			name: "shadow_budget_refused",
+			setup: func(idx *Indexer) {
+				idx.shadowAdmission = newShadowAdmissionBudget(0, 1)
+			},
+			wantCause: "shadow_budget_refused",
+			wantSkip:  true,
+		},
+		{name: "not_first_index", reindex: true, wantCause: "not_first_index"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			store := builderOpenStore(t, "skip-cause-"+tc.name)
+			target := store
+			if tc.derived {
+				target = store.AtGeneration(41)
+			}
+			dir := writeShadowFixtureRepo(t, "Skip", 3)
+
+			idx, logs := newShadowDecisionIndexer(t, target, "skiprepo", tc.setup)
+			_, err := idx.IndexCtx(context.Background(), dir)
+			require.NoError(t, err)
+			if tc.reindex {
+				_, err = idx.IndexCtx(context.Background(), dir)
+				require.NoError(t, err)
+			}
+
+			decision := lastLogFields(t, logs, shadowDecisionMessage)
+			require.Equal(t, tc.wantCause, decision["skip_cause"],
+				"decision line must name the refusing gate: %#v", decision)
+			require.Equal(t, tc.derived, decision["derived_generation"],
+				"decision line must say whether the pass targets a derived generation: %#v", decision)
+			require.Equal(t, tc.wantCause == "none", decision["shadow_taken"],
+				"skip_cause and shadow_taken must agree: %#v", decision)
+
+			skips := logs.FilterMessage(shadowSkipMessage).All()
+			if !tc.wantSkip {
+				require.Empty(t, skips, "no skip line when the shadow was taken or the store was not empty")
+				return
+			}
+			require.Len(t, skips, 1, "an empty-store refusal logs the bounded-RAM skip line once")
+			skip := skips[0].ContextMap()
+			require.Equal(t, tc.wantCause, skip["skip_cause"], "skip line: %#v", skip)
+			require.Equal(t, tc.derived, skip["derived_generation"], "skip line: %#v", skip)
+		})
+	}
+}
+
 // TestSmallFirstIndexPopulatedStoreTakesShadow characterizes today's route for
 // the plain case behind the small-first-index report: a few-file repository
 // indexed for the first time into a store that already holds another
