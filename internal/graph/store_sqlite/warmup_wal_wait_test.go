@@ -131,6 +131,7 @@ func TestWarmupWALWaitReclaimsLargeRetainedAllocation(t *testing.T) {
 
 func TestWarmupWALWaitReclaimsInsideGenerationWindowWithWaitingTicket(t *testing.T) {
 	s, _ := warmupWALFixture(t)
+	(&fakeBuildLane{}).install(s)
 	require.NoError(t, s.CheckpointWAL())
 	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
 	const generation = 77

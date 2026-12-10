@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // A background checkout cycle holds the one build lane for its whole build,
@@ -45,18 +46,32 @@ var shadowEvictionBranchHook func(retirement bool)
 
 type initialDrainCooperationKey struct{}
 
+// The physical drain is sequential; this state lasts across its node and edge
+// chunks so a single pinned reader cannot impose another full wait per chunk.
+type initialDrainCooperation struct {
+	wanted         func() bool
+	walWaitRefused bool
+}
+
 // Only the initial claimed base pauses in place for announced checkout work.
 // Its claim and bulk window stay owned throughout; this is not lane yielding.
 func withInitialDrainCooperation(ctx context.Context, wanted func() bool) context.Context {
-	return context.WithValue(ctx, initialDrainCooperationKey{}, wanted)
+	return context.WithValue(ctx, initialDrainCooperationKey{}, &initialDrainCooperation{wanted: wanted})
 }
 
-func initialDrainDemand(ctx context.Context) func() bool {
+func initialDrainState(ctx context.Context) *initialDrainCooperation {
 	if ctx == nil {
 		return nil
 	}
-	wanted, _ := ctx.Value(initialDrainCooperationKey{}).(func() bool)
-	return wanted
+	initial, _ := ctx.Value(initialDrainCooperationKey{}).(*initialDrainCooperation)
+	return initial
+}
+
+func initialDrainDemand(ctx context.Context) func() bool {
+	if initial := initialDrainState(ctx); initial != nil {
+		return initial.wanted
+	}
+	return nil
 }
 
 // A continuously announced ticket must not prevent initial publication. Each
@@ -99,14 +114,19 @@ func drainYieldable(ctx context.Context) bool {
 // slice. Both background drains also wait for WAL headroom between slices;
 // ordinary and foreground drains keep their single-batch behavior.
 //
-// A cooperative stop returns the context's own error; anything else is the
-// store refusing a write (see drainWrite). drainBatchError tells them apart.
+// A WAL refusal stops a yieldable build before the next write. The initial
+// claimed base may be an edit prerequisite; after one refused wait it drains
+// the rest of the payload without waiting on the same pressure again.
 func drainAddBatch(ctx context.Context, target graph.Store, nodes []*graph.Node, edges []*graph.Edge) error {
-	wanted := initialDrainDemand(ctx)
-	if !drainYieldable(ctx) && wanted == nil {
+	initial := initialDrainState(ctx)
+	if initial == nil && !drainYieldable(ctx) {
 		return drainWrite(ctx, target, nodes, edges)
 	}
-	wal, _ := target.(interface{ AwaitWarmupWAL(context.Context) error })
+	var wanted func() bool
+	if initial != nil {
+		wanted = initial.wanted
+	}
+	store, _ := target.(*store_sqlite.Store)
 	step := drainYieldRows
 	if step <= 0 {
 		step = 1024
@@ -119,9 +139,15 @@ func drainAddBatch(ctx context.Context, target graph.Store, nodes []*graph.Node,
 		if err := awaitInitialDrainTurn(ctx, wanted); err != nil {
 			return err
 		}
-		if wal != nil {
-			if err := wal.AwaitWarmupWAL(ctx); err != nil {
-				return err
+		if store != nil && (initial == nil || !initial.walWaitRefused) {
+			if err := awaitWarmupWAL(store, ctx); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if initial == nil || !errors.Is(err, store_sqlite.ErrWarmupWALPressure) {
+					return err
+				}
+				initial.walWaitRefused = true
 			}
 		}
 		if drainSubBatchHook != nil {
@@ -167,7 +193,7 @@ func drainWrite(ctx context.Context, target graph.Store, nodes []*graph.Node, ed
 // cooperative stop keeps its established wording, and a refused write says the
 // graph could not be persisted.
 func drainBatchError(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+	if ctxErr := ctx.Err(); errors.Is(err, store_sqlite.ErrWarmupWALPressure) || (ctxErr != nil && errors.Is(err, ctxErr)) {
 		return fmt.Errorf("indexer: cooperative drain stopped: %w", err)
 	}
 	return fmt.Errorf("indexer: persist bulk graph batch: %w", err)

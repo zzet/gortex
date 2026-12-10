@@ -78,7 +78,7 @@ func (s *Store) interactiveReadYieldActive(res *walReclaimResult) bool {
 }
 
 func (s *Store) editBurstActive() bool {
-	return s.buildLaneBusy() || (s.warmupWALWaiters.Load() == 0 && s.editIntentActive()) || s.writeDemandCause() != nil
+	return s.buildLaneBusy() || s.editIntentActive() || s.writeDemandCause() != nil
 }
 
 func (r *walReclaimResult) burstException() bool {

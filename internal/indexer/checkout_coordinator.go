@@ -1725,6 +1725,13 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 		out = c.treeMovedCycle(out, admission, "sample")
 	case workingTreeMovedWhileSampling(out.Err):
 		out = c.sampleMovedTicketCycle(out, admission)
+	case priority == ViewBuildBackground && ctx.Err() == nil && errors.Is(out.Err, store_sqlite.ErrWarmupWALPressure):
+		c.resetBackgroundLaneYields()
+		c.logger.Info("checkout coordinator: background build paused for WAL headroom",
+			zap.String("checkout", c.checkoutID), zap.Error(out.Err))
+		out.Err, out.Rescheduled, out.rescheduledBy = nil, true, "wal_pressure"
+		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
+		c.Signal("background build paused for WAL headroom")
 	case priority == ViewBuildBackground:
 		c.resetBackgroundLaneYields()
 		// A failed cycle keeps the motion backoff, or a checkout whose builds

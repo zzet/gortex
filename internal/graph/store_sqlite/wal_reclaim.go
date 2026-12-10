@@ -1775,6 +1775,11 @@ var editIntentStandDownMax = 2 * time.Minute
 // its release (after the route flip), unless the announcements have been held
 // continuously past editIntentStandDownMax.
 func (s *Store) editIntentActive() bool {
+	if s.warmupWALWaiters.Load() > 0 {
+		// A checkout ticket may be waiting for this producer. It cannot
+		// stand in for a busy build lane until its edit is actually admitted.
+		return s.foldWriteIntents.Load() > 0
+	}
 	if s.writeIntents.Load() <= 0 {
 		return false
 	}
