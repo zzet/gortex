@@ -319,3 +319,32 @@ func TestGlobalConfigSave_ConcurrentIndependentInstancesAndFileLock(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, "locked-test", final.ActiveProject)
 }
+
+// Repos merged in from disk must invalidate lookups cached while the save ran.
+func TestGlobalConfigSave_MergedReposInvalidateCachedLookups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	seed, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.NoError(t, seed.AddRepo(RepoEntry{Path: repoA, Name: "repo-a"}))
+	require.NoError(t, seed.Save())
+
+	cm, err := NewConfigManager(path)
+	require.NoError(t, err)
+	other, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.NoError(t, other.AddRepo(RepoEntry{Path: repoB, Name: "repo-b"}))
+	require.NoError(t, other.Save())
+
+	originalWriter := globalConfigWriteFile
+	globalConfigWriteFile = func(p string, data []byte, perm os.FileMode) error {
+		_ = cm.RepoTrackSnapshot() // a lock-free reader caches the pre-merge view
+		return originalWriter(p, data, perm)
+	}
+	t.Cleanup(func() { globalConfigWriteFile = originalWriter })
+	require.NoError(t, cm.Global().Save())
+	globalConfigWriteFile = originalWriter
+
+	assert.NotEmpty(t, cm.RepoTrackSnapshot().RootCandidates(repoB))
+}

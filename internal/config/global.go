@@ -622,12 +622,7 @@ func (gc *GlobalConfig) Save() error {
 	// Fields may have been assigned directly; the in-memory state is what
 	// readers see whether or not the write below succeeds.
 	gc.publishRepoViewLocked()
-	if err := saveGlobalConfigLocked(gc); err != nil {
-		return err
-	}
-	// Republish in case Save merged concurrent on-disk updates into gc.
-	gc.publishRepoViewLocked()
-	return nil
+	return saveGlobalConfigLocked(gc)
 }
 
 func saveGlobalConfigLocked(gc *GlobalConfig) error {
@@ -683,6 +678,10 @@ func saveGlobalConfigLocked(gc *GlobalConfig) error {
 		var refreshed GlobalConfig
 		if err := yaml.Unmarshal(writeBytes, &refreshed); err == nil {
 			gc.applyMergedFieldsLocked(&refreshed)
+			// A new revision makes lookups cached from the pre-merge view
+			// rebuild; callers hold globalConfigMu.
+			gc.repoRevision++
+			gc.publishRepoViewLocked()
 			if _, canonMap, cerr := marshalGlobalConfigToMap(gc); cerr == nil {
 				gc.loadedPath = path
 				gc.loadedYAML = canonMap
