@@ -221,23 +221,31 @@ func TestUntrackWithdrawsInFlightDeferredEnrichment(t *testing.T) {
 // cancelled did not finish and the repository is still tracked, so the pass
 // reports its error and stays pending instead of passing as withdrawn. That
 // holds for a pass of an indexer a re-index replaced: the teardown withdraws
-// and reopens the replacement, which shares the replaced indexer's fence.
+// and reopens the replacement, which shares the replaced indexer's fence. It
+// also holds when the pool reaches the replaced indexer only after the reopen.
 func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	for _, tc := range []struct {
-		name             string
-		replaced, reopen bool
+		name                     string
+		replaced, queued, reopen bool
 	}{
-		{"withdrawn", false, false},
-		{"reopened", false, true},
-		{"replaced withdrawn", true, false},
-		{"replaced reopened", true, true},
+		{"withdrawn", false, false, false},
+		{"reopened", false, false, true},
+		{"replaced withdrawn", true, false, false},
+		{"replaced reopened", true, false, true},
+		{"replaced queued withdrawn", true, true, false},
+		{"replaced queued reopened", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := graph.New()
 			g.AddNode(&graph.Node{ID: "r/r.go::F", Kind: graph.KindFunction, Name: "F",
 				FilePath: "r/r.go", StartLine: 1, EndLine: 1, Language: "go", RepoPrefix: "r"})
-			provider := newHeldComputeProvider("r")
+			hold := "r"
+			if tc.queued {
+				// A queued pass starts after the teardown; nothing to hold.
+				hold = ""
+			}
+			provider := newHeldComputeProvider(hold)
 			mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
 			mgr.RegisterProvider(provider)
 			cfg := config.Default().Index
@@ -247,8 +255,10 @@ func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
 			idx.pendingEnrich.Store(true)
 
 			passErr := make(chan error, 1)
-			go func() { passErr <- idx.runDeferredEnrichErr() }()
-			<-provider.computing
+			if !tc.queued {
+				go func() { passErr <- idx.runDeferredEnrichErr() }()
+				<-provider.computing
+			}
 			// The teardown acts on the indexer registered for the repository.
 			current := idx
 			if tc.replaced {
@@ -263,7 +273,11 @@ func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
 			if tc.reopen {
 				current.reopenDeferredEnrichment()
 			}
-			close(provider.release)
+			if tc.queued {
+				passErr <- idx.runDeferredEnrichErr()
+			} else {
+				close(provider.release)
+			}
 			err := <-passErr
 
 			require.False(t, provider.didApply("r"), "the withdrawn pass wrote")
@@ -302,7 +316,7 @@ func TestUntrackReTrackReindexFencesStaleEnrichment(t *testing.T) {
 		return f.mi.indexers["a"]
 	}
 	// enrich runs one deferred pass on the registered indexer with a provider
-	// that does not hold, and reports whether it applied.
+	// that does not hold, and asserts that the pass applied its write.
 	enrich := func(step string) {
 		t.Helper()
 		provider := newHeldComputeProvider("")
