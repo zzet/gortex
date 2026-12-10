@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,6 +18,10 @@ type resolverNameLookupGroup struct {
 	scope     resolverNameLookupScope
 	languages []string
 	names     map[string]struct{}
+	// allKinds holds the names some edge of the page may bind, or be kept
+	// from binding, through a node of goBareNameIgnoredKinds; the rest of
+	// names are read without them.
+	allKinds map[string]struct{}
 }
 
 // resolverCompatibleLanguages returns the stable cache key and exact promoted
@@ -79,7 +84,7 @@ func (r *Resolver) resolverNameScopeForEdge(e *graph.Edge, repo string) (resolve
 	return resolverNameScope(repo, language)
 }
 
-func addResolverLookupName(groups map[resolverNameLookupScope]*resolverNameLookupGroup, scope resolverNameLookupScope, languages []string, name string) {
+func addResolverLookupName(groups map[resolverNameLookupScope]*resolverNameLookupGroup, scope resolverNameLookupScope, languages []string, name string, allKinds bool) {
 	if name == "" {
 		return
 	}
@@ -89,10 +94,64 @@ func addResolverLookupName(groups map[resolverNameLookupScope]*resolverNameLooku
 			scope:     scope,
 			languages: append([]string(nil), languages...),
 			names:     make(map[string]struct{}),
+			allKinds:  make(map[string]struct{}),
 		}
 		groups[scope] = group
 	}
 	group.names[name] = struct{}{}
+	if allKinds {
+		group.allKinds[name] = struct{}{}
+	}
+}
+
+// goBareNameIgnoredKinds are node kinds no lookup made for a Go bare-name
+// reference can choose, nor be steered by. Such a reference (a call, read,
+// write, capture, argument or value flow of `err`, `ctx`, `helper`, a type
+// position of `Widget`) reaches resolveFunctionCall, resolveTypeOrFunc or resolveTypeRef,
+// whose Go tiers keep only functions, methods, types and interfaces. Their
+// other tiers belong to other languages (JS/TS values, Rust globs, C#
+// applicability, PHP and C# namespace narrowing). Parameters, locals, fields
+// and imports carry the commonest names of a Go codebase, and were most of
+// the rows an edit's warm-up read.
+//
+// Other references keep every kind: a kind-blind narrowing step decides some
+// of them. resolveMethodCall's reachability filter keeps its input whole when
+// no candidate is reachable, so a parameter in the caller's own directory
+// changes what a method call binds to; a DI token takes a candidate of any
+// kind.
+var goBareNameIgnoredKinds = []graph.NodeKind{graph.KindParam, graph.KindLocal, graph.KindField, graph.KindImport}
+
+// goBareNameReference reports whether every lookup edge makes by its own name
+// ignores goBareNameIgnoredKinds: a Go edge whose target is a bare
+// identifier, of a kind resolveEdge sends to resolveFunctionCall,
+// resolveTypeOrFunc or resolveTypeRef. A selector (`*.err`, the shape of
+// dataflow through a field or method) goes to resolveMethodCall instead.
+func goBareNameReference(edge *graph.Edge, source *graph.Node, target string) bool {
+	if source == nil || source.Language != "go" || !strings.HasSuffix(edge.FilePath, ".go") || !isGoIdentifier(target) {
+		return false
+	}
+	switch edge.Kind {
+	case graph.EdgeCalls, graph.EdgeReads, graph.EdgeWrites, graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeCaptures,
+		graph.EdgeReferences, graph.EdgeInstantiates,
+		graph.EdgeTypedAs, graph.EdgeReturns, graph.EdgeExtends, graph.EdgeImplements, graph.EdgeComposes:
+		return true
+	}
+	return false
+}
+
+// isGoIdentifier reports a nonempty name of ASCII letters, digits and
+// underscores: no selector, qualifier or placeholder prefix.
+func isGoIdentifier(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c != '_' && (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 // warmRepoLanguageNameCache groups a pending page by exact source repository
@@ -153,9 +212,9 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 		}
 
 		scope, languages := resolverNameScope(repo, language)
-		addResolverLookupName(groups, scope, languages, name)
+		addResolverLookupName(groups, scope, languages, name, r.nameLookupKeepsAllKinds || !goBareNameReference(edge, source, target))
 		if receiverType := edgeReceiverType(edge); receiverType != "" {
-			addResolverLookupName(groups, scope, languages, receiverType)
+			addResolverLookupName(groups, scope, languages, receiverType, true)
 		}
 	}
 
@@ -182,31 +241,65 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 	// queried. Extern/AllRepos groups are never cached: extern candidate
 	// nodes can be materialised mid-pass.
 	cachedByScope := make(map[resolverNameLookupScope]map[string][]*graph.Node)
+	putCached := func(scope resolverNameLookupScope, name string, hits []*graph.Node) {
+		cached := cachedByScope[scope]
+		if cached == nil {
+			cached = make(map[string][]*graph.Node)
+			cachedByScope[scope] = cached
+		}
+		cached[name] = hits
+	}
+	// A repository scope asks for the names read with every kind
+	// (requests[i]) and, when it has any, for the names only Go bare-name
+	// references asked for, read without goBareNameIgnoredKinds
+	// (bareRequests[bareOf[i]]).
 	requests := make([]graph.ResolverNameScope, 0, groupCount)
-	for _, scope := range ordered {
+	var bareRequests []graph.ResolverNameScope
+	bareOf := make(map[int]int)
+	for i, scope := range ordered {
 		group := groups[scope]
 		names := make([]string, 0, len(group.names))
+		var bareNames []string
 		for name := range group.names {
+			_, allKinds := group.allKinds[name]
 			if r.hotCache != nil && scope.repo != "" {
 				if hits, ok := r.hotCache.getNames(hotNameKey(scope.repo, scope.languageKey, name)); ok {
-					cached := cachedByScope[scope]
-					if cached == nil {
-						cached = make(map[string][]*graph.Node)
-						cachedByScope[scope] = cached
+					if !allKinds {
+						hits = withoutKinds(hits, goBareNameIgnoredKinds)
 					}
-					cached[name] = hits
+					putCached(scope, name, hits)
 					continue
 				}
+				if !allKinds {
+					if hits, ok := r.hotCache.getNames(hotBareNameKey(scope.repo, scope.languageKey, name)); ok {
+						putCached(scope, name, hits)
+						continue
+					}
+				}
 			}
-			names = append(names, name)
+			if allKinds {
+				names = append(names, name)
+			} else {
+				bareNames = append(bareNames, name)
+			}
 		}
 		sort.Strings(names)
-		queriedNames += len(names)
+		sort.Strings(bareNames)
+		queriedNames += len(names) + len(bareNames)
 		requests = append(requests, graph.ResolverNameScope{
 			RepoPrefix: scope.repo,
 			Languages:  append([]string(nil), group.languages...),
 			Names:      names,
 		})
+		if len(bareNames) > 0 {
+			bareOf[i] = len(bareRequests)
+			bareRequests = append(bareRequests, graph.ResolverNameScope{
+				RepoPrefix:   scope.repo,
+				Languages:    append([]string(nil), group.languages...),
+				Names:        bareNames,
+				ExcludeKinds: goBareNameIgnoredKinds,
+			})
+		}
 	}
 	for _, languageKey := range externKeys {
 		group := externGroups[languageKey]
@@ -222,6 +315,9 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 			Names:     names,
 		})
 	}
+
+	bareBase := len(requests)
+	requests = append(requests, bareRequests...)
 
 	results, lookupErr := graph.FindNodesByResolverNameScopes(r.graph, requests)
 	if lookupErr != nil {
@@ -248,6 +344,15 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 				r.hotCache.putNames(hotNameKey(scope.repo, scope.languageKey, name), hits[name])
 			}
 		}
+		if b, ok := bareOf[i]; ok {
+			bare := results[bareBase+b]
+			for _, name := range requests[bareBase+b].Names {
+				hits[name] = bare[name]
+				if r.hotCache != nil && scope.repo != "" {
+					r.hotCache.putNames(hotBareNameKey(scope.repo, scope.languageKey, name), bare[name])
+				}
+			}
+		}
 		for name, cachedHits := range cachedByScope[scope] {
 			hits[name] = cachedHits
 		}
@@ -258,7 +363,14 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 			repoHits = make(map[string][]*graph.Node)
 			nodesByRepoName[scope.repo] = repoHits
 		}
+		allKinds := groups[scope].allKinds
 		for name, nodes := range hits {
+			// The repository view answers lookups by other names' edges
+			// too; a name read without some kinds stays out of it and
+			// is read whole on demand.
+			if _, whole := allKinds[name]; !whole {
+				continue
+			}
 			repoHits[name] = appendUniqueResolverNodes(repoHits[name], nodes, mergeSeen)
 		}
 	}
@@ -467,4 +579,21 @@ func (r *Resolver) cachedFindExternNodesByName(name string, edge *graph.Edge) ([
 		return nil, fmt.Errorf("resolver extern lookup returned %d results for one scope", len(results))
 	}
 	return results[0][name], nil
+}
+
+// withoutKinds returns nodes without those of the excluded kinds; the input
+// slice, which a cache may share, is never modified.
+func withoutKinds(nodes []*graph.Node, exclude []graph.NodeKind) []*graph.Node {
+	for i, n := range nodes {
+		if n != nil && slices.Contains(exclude, n.Kind) {
+			kept := append([]*graph.Node(nil), nodes[:i]...)
+			for _, m := range nodes[i+1:] {
+				if m == nil || !slices.Contains(exclude, m.Kind) {
+					kept = append(kept, m)
+				}
+			}
+			return kept
+		}
+	}
+	return nodes
 }

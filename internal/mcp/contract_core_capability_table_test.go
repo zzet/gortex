@@ -393,6 +393,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"RepoLanguageCountReader", capOf[graph.RepoLanguageCountReader]},
 		{"RepoLanguageFileCountReader", capOf[graph.RepoLanguageFileCountReader]},
 		{"RepoLanguageNameFinder", capOf[graph.RepoLanguageNameFinder]},
+		{"RepoLanguageNamesExcludingKindsFinder", capOf[graph.RepoLanguageNamesExcludingKindsFinder]},
 		{"RepoLanguageNodeSummaryReader", capOf[graph.RepoLanguageNodeSummaryReader]},
 		{"RepoLanguageSymbolCounter", capOf[graph.RepoLanguageSymbolCounter]},
 		{"RepoLightNodeReader", capOf[graph.RepoLightNodeReader]},
