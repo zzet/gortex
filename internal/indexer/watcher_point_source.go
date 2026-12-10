@@ -72,11 +72,15 @@ func (s *pointDuplicateState) matches(after *pointDuplicateState) bool {
 }
 
 func (idx *Indexer) pointDuplicateSourceContent(ctx context.Context, path string) (bool, *OutputSourceContent) {
+	candidate, ok := idx.statReceiptCandidate(path)
+	if !ok {
+		return false, nil
+	}
+	// Only bracket a possible replay with root identity and repository revision
+	// reads. A changed mtime cannot be a replay, and an equal one still needs
+	// the original content, file-version, and resolver-input checks.
 	before := idx.capturePointDuplicateState(ctx, path)
-	// Keep the original duplicate predicate even when witness proof is unknown.
-	// Equal mtime alone never passes: this reads and hashes the actual bytes and
-	// checks the persisted transformed content hash/size and file version.
-	if !idx.fileMtimeMatches(path) {
+	if !idx.indexedReceiptContentMatches(candidate) || !idx.pointResolutionInputsUnchanged(path) {
 		return false, nil
 	}
 	if !before.matches(idx.capturePointDuplicateState(ctx, path)) {
