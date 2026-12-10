@@ -256,7 +256,7 @@ type editDeltaStackEntry struct {
 	priorBatchGen uint64
 	belowRows     map[string]editDeltaPathRows
 	belowBytes    int64
-	provides      []providesRow
+	provides      providesStack
 	hasProvides   bool
 	providesBytes int64
 	paramIndex    map[string]paramIndexEntry
@@ -434,7 +434,7 @@ func getOrCreateStackEntryLocked(key string) (entry *editDeltaStackEntry, detach
 			}
 			victim.clearPriorViewsLocked()
 			victim.belowRows = nil
-			victim.provides = nil
+			victim.provides = providesStack{}
 			victim.hasProvides = false
 			victim.paramIndex = nil
 			victim.deps = nil
@@ -552,7 +552,7 @@ func popOldestEditDeltaStack(keepKey, keepBaseKey string) (freed int64, evicted 
 			entry.base = nil
 			entry.clearPriorViewsLocked()
 			entry.belowRows = nil
-			entry.provides = nil
+			entry.provides = providesStack{}
 			entry.hasProvides = false
 			entry.paramIndex = nil
 			entry.deps = nil
@@ -716,7 +716,7 @@ func resetEditDeltaProvides() {
 	var freed int64
 	for _, entry := range editDeltaStackReg.byKey {
 		freed += entry.providesBytes
-		entry.provides = nil
+		entry.provides = providesStack{}
 		entry.hasProvides = false
 		entry.providesBytes = 0
 	}
@@ -792,7 +792,7 @@ func resetAllEditDeltaStackCaches() {
 		}
 		entry.clearPriorViewsLocked()
 		entry.belowRows = nil
-		entry.provides = nil
+		entry.provides = providesStack{}
 		entry.hasProvides = false
 		entry.paramIndex = nil
 		entry.deps = nil
@@ -874,7 +874,7 @@ func handleEditDeltaGenerationInvalidationWith(ev store_sqlite.GenerationInvalid
 			}
 			entry.clearPriorViewsLocked()
 			entry.belowRows = nil
-			entry.provides = nil
+			entry.provides = providesStack{}
 			entry.hasProvides = false
 			entry.paramIndex = nil
 			entry.deps = nil
@@ -1081,6 +1081,19 @@ func estimateProvidesRowsBytes(key string, rows []providesRow) int64 {
 	n := graph.EstimateMapEntryBytes(len(key))
 	for _, r := range rows {
 		n += editDeltaProvidesOverhead + int64(len(r.repo)+len(r.file)) + graph.EstimateEdgeBytes(r.edge)
+	}
+	return n
+}
+
+// estimateProvidesStackBytes adds a complete stack's index to its rows: the
+// rows grouped by repository and three position lists.
+func estimateProvidesStackBytes(key string, stack providesStack) int64 {
+	n := estimateProvidesRowsBytes(key, stack.rows)
+	if x := stack.index; x != nil {
+		n += int64(len(stack.rows))*8 + int64(len(x.repoPos)+len(x.bySource)+len(x.byTarget)+len(x.unplaced))*4
+		for repo := range x.byRepo {
+			n += graph.EstimateMapEntryBytes(len(repo)) + 24
+		}
 	}
 	return n
 }

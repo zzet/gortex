@@ -265,6 +265,7 @@ func mutationStatusFor(t *testing.T, s *Server, edit map[string]any) map[string]
 // what it published before this item — nothing.
 func TestServedMutationStatusNamesTheDerivedFanoutCut(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 	fanout := derivedFanoutFromServedStore(t, s, []string{"pkg/caller_b.go", "pkg/caller_a.go"})
 	require.True(t, fanout.Observed)
 	require.False(t, fanout.Complete, "the served store lost the cut before the wiring was exercised")
@@ -296,6 +297,7 @@ func TestServedMutationStatusNamesTheDerivedFanoutCut(t *testing.T) {
 // tell a finished fan-out from a path that never measured one.
 func TestServedMutationStatusReportsACompleteDerivedFanout(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 	fanout := derivedFanoutFromServedStore(t, s, nil)
 	require.True(t, fanout.Observed)
 	require.True(t, fanout.Complete)
@@ -317,6 +319,7 @@ func TestServedMutationStatusReportsACompleteDerivedFanout(t *testing.T) {
 // exactly this zero value today.
 func TestUnobservedDerivedFanoutPublishesNoVerdict(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 
 	target := filepath.Join(t.TempDir(), "def.go")
 	edit, status := serveMutationWithFanout(t, s, target, indexer.DerivedFanoutCompleteness{})
@@ -404,6 +407,7 @@ func TestDerivedFanoutForMutationIsScopedToItsPathAndGeneration(t *testing.T) {
 // failed edit response publishes derived_fanout_* keys again.
 func TestFailedMutationPublishesNoDerivedFanoutVerdict(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 	fanout := derivedFanoutFromServedStore(t, s, []string{"pkg/caller_a.go", "pkg/caller_b.go"})
 	require.True(t, fanout.Observed, "the fixture verdict was never observed; the test would be vacuous")
 	require.False(t, fanout.Complete)
@@ -475,6 +479,7 @@ func TestServedEditThroughARealWatcherNamesTheDerivedFanoutCut(t *testing.T) {
 	require.NoError(t, err)
 
 	s := newTestServer(t)
+	s.editAckMode = config.EditAckFull
 	s.graph = st
 	s.session = &sessionState{}
 	s.watcher = w

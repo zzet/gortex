@@ -55,7 +55,10 @@ import (
 // Coordination: the reclaim registers as the background checkpoint attempt,
 // so it is refused while a generation bulk window holds the checkpoint lease
 // and a bulk window opening mid-reclaim cancels it (the lease acquisition
-// waits for it exactly as it waits for the background PASSIVE). It enters the
+// waits for it exactly as it waits for the background PASSIVE). A standalone
+// bulk window's final durability checkpoint instead reserves admission and
+// waits for the reclaim to finish without cancelling it; while reserved, the
+// step-1 copy neither pauses for edits nor waits for budget. It enters the
 // maintenance lane as a whole-file job, so it never interleaves with VACUUM or
 // the TRUNCATE drain. Lock order is the lane's: lane token, then writeMu, then
 // the read gate; every wait is bounded, so no cycle can hold anyone forever.

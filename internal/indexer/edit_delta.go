@@ -1167,6 +1167,9 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		out.InertRestated = len(inert) - len(skipped)
 	}
 	idx.inertReparsed = nil
+	// With the inert files' rows back, the stdlib stubs the pass's edits left
+	// unreferenced are known (retireUnreferencedStdlibStubs waits for this).
+	idx.retireUnreferencedStdlibStubs()
 
 	fixed := make(map[string]struct{}, len(out.Paths))
 	for _, rel := range out.Paths {

@@ -327,6 +327,12 @@ func TestOptionalContractMiddlewareRefusesCheckedRegistryFailureWithValidCustody
 					return proof, func() { released++ }, nil
 				}
 				f.srv.SetContractAnalysisRuntime(fake.runtime())
+				if policy == "default_served" {
+					// The predecessor open loads the registry, so the checked failure is found there.
+					f.srv.contractRegistries.load = func(context.Context, graph.Reader, contracts.RegistryLoadOptions) (*contracts.Registry, error) {
+						return nil, failure
+					}
+				}
 				args := map[string]any{"format": "json"}
 				if policy == "exact_current" {
 					args["require_exact"] = true
@@ -337,7 +343,9 @@ func TestOptionalContractMiddlewareRefusesCheckedRegistryFailureWithValidCustody
 					binding := contractAnalysisFromContext(ctx)
 					require.NoError(t, binding.ensure(ctx))
 					require.NotEmpty(t, binding.views)
-					require.NoError(t, binding.validate(ctx), "custody, revision and current input stamps are valid before the checked read")
+					if policy != "default_served" { // served: the checked read already ran at the open
+						require.NoError(t, binding.validate(ctx), "custody, revision and current input stamps are valid before the checked read")
+					}
 					selected := binding.views["repo"]
 					selected.RegistryReader = failedContractAnalysisRegistry{Reader: selected.RegistryReader, failure: failure}
 					require.Nil(t, f.srv.optionalContractRegistryForContext(ctx), "the optional helper omits a failed registry")

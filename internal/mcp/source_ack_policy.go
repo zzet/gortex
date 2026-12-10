@@ -24,7 +24,7 @@ func (s *Server) sourceAckPolicy(ctx context.Context) sourceAckPolicy {
 	}
 	mode := s.editAckMode
 	if mode == "" {
-		mode = config.EditAckFull
+		mode = config.EditAckLocal
 	}
 	return sourceAckPolicy{owner: s, mode: mode}
 }

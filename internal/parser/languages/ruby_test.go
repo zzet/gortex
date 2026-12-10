@@ -286,3 +286,42 @@ func TestRubyExtractor_MixinsBareCallsVisibility(t *testing.T) {
 	assert.Equal(t, "prepend", mixins["unresolved::Loggable"], "prepend composes Loggable")
 	assert.True(t, sawBareCall, "a bare `helper` call should produce a call edge")
 }
+
+// Given a Rails controller with before_action over three actions (the
+// users_controller.rb shape), when it is extracted 32 times, then the
+// callback edges come in the same order every time, in action name order.
+func TestRubyExtractor_RailsCallbackEdgesInStableOrder(t *testing.T) {
+	src := `
+class UsersController
+  before_action :authenticate
+  before_action :load_user, only: [:update, :show]
+
+  def show; @user end
+  def index; end
+  def update; @user end
+
+  private
+
+  def authenticate; end
+  def load_user; end
+end
+`
+	extract := func() ([]*graph.Edge, error) {
+		res, err := NewRubyExtractor().Extract("users_controller.rb", []byte(src))
+		if err != nil {
+			return nil, err
+		}
+		return res.Edges, nil
+	}
+	var callbacks []string
+	for _, e := range extractRepeatedly(t, extract, graph.EdgeCalls) {
+		if cb, _ := e.Meta["rails_callback"].(string); cb != "" {
+			callbacks = append(callbacks, cb+" "+e.From)
+		}
+	}
+	const c = "users_controller.rb::UsersController."
+	require.Equal(t, []string{
+		"authenticate " + c + "index", "authenticate " + c + "show", "authenticate " + c + "update",
+		"load_user " + c + "show", "load_user " + c + "update",
+	}, callbacks)
+}

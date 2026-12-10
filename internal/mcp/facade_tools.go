@@ -335,6 +335,10 @@ func (s *Server) wrapLegacyFacade(name string, raw server.ToolHandlerFunc) serve
 	return func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		args := req.GetArguments()
 		_, explicitOperation := args["operation"]
+		// A top-level `op` is a misspelt discriminator, never a legacy argument
+		// (no legacy schema declares one), so it routes to the public dispatcher
+		// for the same refusal a facade-v1 session gets.
+		_, misspeltOperation := args["op"]
 		facadeSession := s.effectiveSessionPolicy(ctx).preset == FacadeSurfaceVersion
 		// `operation` cannot be the only compact-call signal: analyze
 		// discriminates on `kind`, so a well-formed compact analyze call
@@ -342,7 +346,7 @@ func (s *Server) wrapLegacyFacade(name string, raw server.ToolHandlerFunc) serve
 		// analyze(kind=…, target={…}) call outside a facade-v1 session went
 		// straight to the legacy handler, which has no target to read — the
 		// caller got a repo-wide ranking that looks like an answer.
-		if !facadeSession && !explicitOperation && !usesFacadeVocabulary(args) {
+		if !facadeSession && !explicitOperation && !misspeltOperation && !usesFacadeVocabulary(args) {
 			// A bare analyze(kind=…) call with no facade vocabulary still
 			// needs the facade when the kind is an aliased operation
 			// (processes, communities, contracts, …): the facade holds the
@@ -546,6 +550,12 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 	started := time.Now()
 	input, _ := req.Params.Arguments.(map[string]any)
 	localizationAuthToken := localizationauth.TakeArgument(input)
+	if refused := refuseFacadeOpField(facade, input); refused != nil {
+		// The caller's operation never resolved, so telemetry gets the fixed
+		// sentinel rather than the default the dispatcher would have picked.
+		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidArgument, time.Since(started))
+		return refused, nil
+	}
 	operation := facadeRequestOperation(facade, req)
 	terminal := s.localizationFor(ctx)
 	freshLocalizeFlow := facade == "explore" && operation == "localize"
@@ -985,6 +995,37 @@ var facadeSessionChannels = []string{
 
 func validFacadeSessionChannel(channel string) bool {
 	return slices.Contains(facadeSessionChannels, channel)
+}
+
+// facadeOperationField is the top-level field a facade reads its operation
+// from: kind for analyze, operation for every other facade.
+func facadeOperationField(facade string) string {
+	if facade == "analyze" {
+		return "kind"
+	}
+	return "operation"
+}
+
+// refuseFacadeOpField fails closed on a top-level `op`. No facade declares it,
+// so without this the dispatcher runs its inferred or default operation and the
+// caller reads that answer as a reply to the operation it named. There is
+// deliberately no alias: one would widen the public schema and keep agents
+// learning the wrong name. Only the top level is checked, because `op` inside
+// an edit batch item (changes[].op) is that item's own field.
+func refuseFacadeOpField(facade string, input map[string]any) *mcpgo.CallToolResult {
+	if _, present := input["op"]; !present {
+		return nil
+	}
+	field := facadeOperationField(facade)
+	noun := "operation"
+	if field == "kind" {
+		noun = "analysis kind"
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeInvalidArgument,
+		Message:   fmt.Sprintf("unknown field %q; %s takes its %s as %q", "op", facade, noun, field),
+		Data:      map[string]any{"field": "op", "suggested_field": field, "facade": facade},
+	})
 }
 
 func defaultFacadeOperation(facade string) string {
@@ -2679,6 +2720,11 @@ func (s *Server) handleCapabilities(ctx context.Context, req mcpgo.CallToolReque
 		}
 		s.recordFacadeTelemetry("capabilities", telemetryOperation, outcome, time.Since(started))
 	}()
+	if refused := refuseFacadeOpField("capabilities", req.GetArguments()); refused != nil {
+		telemetryOperation = "unknown"
+		outcome = facadeOutcomeInvalidArgument
+		return refused, nil
+	}
 	domain := normalizeFacadeOperation(req.GetString("domain", ""))
 	operation := normalizeFacadeOperation(req.GetString("operation", ""))
 	detail := normalizeFacadeOperation(req.GetString("detail", "summary"))

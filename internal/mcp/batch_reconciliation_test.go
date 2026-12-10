@@ -160,6 +160,7 @@ func testAtomicBatchBlockedAdmission(t *testing.T, recoverPrepared bool) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	w := &blockedBatchAdmissionWatcher{entered: make(chan struct{}), release: release}
 	s := newAtomicBatchTestServer(t, w)
+	s.editAckMode = config.EditAckFull
 	t.Cleanup(s.DrainBackground)
 	t.Cleanup(unblock)
 	root := t.TempDir()
@@ -230,6 +231,7 @@ func testAtomicBatchWatcherlessRepair(t *testing.T, repair string) {
 	reg := parser.NewRegistry()
 	reg.Register(batchFailingExtractor{languages.NewGoExtractor()})
 	s, root := setupTestServerWithRegistry(t, reg)
+	s.editAckMode = config.EditAckFull
 	t.Cleanup(s.DrainBackground)
 	good := filepath.Join(root, "main.go")
 	bad := writeAtomicBatchFixture(t, root, "bad.go", "package main\nfunc BeforeBad() {}\n")

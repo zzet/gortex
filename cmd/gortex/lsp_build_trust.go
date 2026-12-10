@@ -50,13 +50,21 @@ func validLSPBuildTrustMode(mode string) bool {
 }
 
 // currentLSPBuildTrust returns the user config's setting for root, "off"
-// when the config cannot be read.
+// when the config cannot be read or is not used (userConfigInsideRepository).
 func currentLSPBuildTrust(root string) string {
 	gc, err := config.LoadGlobal()
-	if err != nil || gc == nil {
+	if err != nil || gc == nil || userConfigInsideRepository(gc, root) != "" {
 		return config.LSPBuildTrustModeOff
 	}
 	return gc.LSPBuildTrustMode(root)
+}
+
+// userConfigInsideRepository returns the directory that contains the user
+// config gc when it lies inside a repository — root, a repository it tracks,
+// or the working directory — and so is not used for build trust or embedded
+// mode; "" otherwise.
+func userConfigInsideRepository(gc *config.GlobalConfig, root string) string {
+	return config.UserConfigInsideRoot(gc.ConfigPath(), append(gc.ConfiguredRepoRoots(), root)...)
 }
 
 // applyLSPBuildTrust writes a build trust mode for root into the user config
@@ -102,10 +110,20 @@ func applyLSPBuildTrust(w io.Writer, mode, root string, dryRun bool) error {
 }
 
 // reportLSPBuildTrust prints the setting in effect for root: the user config
-// mode, and any trust variable set in this environment, which turns servers
-// on whatever the config says.
+// mode ("off" when that config is not used because it lies inside a
+// repository), and any trust variable set in this environment, which turns
+// servers on in a daemon started with it whatever the config says.
 func reportLSPBuildTrust(w io.Writer, root, mode string) {
+	var ignored string
+	if gc, err := config.LoadGlobal(); err == nil && gc != nil {
+		if inside := userConfigInsideRepository(gc, root); inside != "" {
+			mode = config.LSPBuildTrustModeOff
+			ignored = fmt.Sprintf("  the config %s lies inside %s; a Gortex config inside a repository is not used for build trust or embedded mode\n",
+				gc.ConfigPath(), inside)
+		}
+	}
 	fmt.Fprintf(w, "  build-running language servers for %s: %s\n", root, mode)
+	fmt.Fprint(w, ignored)
 	if envs := lsp.TrustBuildEnvsSet(); len(envs) > 0 {
 		fmt.Fprintf(w, "  warning: %s set in this environment; a daemon started with it keeps those servers on regardless of this setting\n",
 			strings.Join(envs, ", "))
@@ -129,11 +147,14 @@ Turning servers on applies the next time Gortex uses them. Turning them off
 stops new files reaching them at once; a server already running keeps running
 until the daemon restarts.
 
-The setting lives in your own config (~/.gortex/config.yaml, lsp.build_trust),
-which a repository's .gortex.yaml cannot change and agent sessions cannot
-write. Each server's GORTEX_LSP_<SERVER>_TRUST_BUILD variable, or
-GORTEX_LSP_TRUST_BUILD for all of them, in the daemon's environment turns it
-on as well.`,
+The setting lives in your own config (~/.gortex/config.yaml, or
+$XDG_CONFIG_HOME/gortex/config.yaml, lsp.build_trust), which neither a
+repository's .gortex.yaml nor a --config server file can change and agent
+sessions cannot write. A config that lies inside a repository (reached through
+XDG_CONFIG_HOME, HOME or a symbolic link) is not used. Each server's
+GORTEX_LSP_<SERVER>_TRUST_BUILD variable, or GORTEX_LSP_TRUST_BUILD for all of
+them, in the daemon's environment turns it on as well; an embedded
+` + "`gortex mcp`" + ` ignores these variables.`,
 	Args: cobra.RangeArgs(0, 2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		mode := "status"
@@ -150,6 +171,7 @@ on as well.`,
 		}
 		if mode == "status" {
 			reportLSPBuildTrust(cmd.OutOrStdout(), abs, currentLSPBuildTrust(abs))
+			fmt.Fprintf(cmd.OutOrStdout(), "  config: %s\n", config.DefaultGlobalConfigPath())
 			if servers := lspBuildServersOnPath(); len(servers) > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "  installed: %s\n", strings.Join(servers, ", "))
 			}

@@ -374,6 +374,9 @@ type warmupTimings struct {
 	// err prevents an incomplete repair from being promoted to enriched by
 	// the outer startup owner even when its context remains live.
 	err               error
+	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
+	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
+	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -1156,6 +1159,8 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Any("timing", state.lspRouter.TimingStats().Sub(lspBefore)))
 		}
 		if resolveErr != nil {
+			timings.resolveErr = resolveErr
+			timings.masterFailed = true
 			resolveOK = false
 			exactWarmDelta = false
 			scopeUnknown.Store(true)
@@ -1209,6 +1214,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		// prefixed strings after the main parse generation was released. Every
 		// deferred lane is joined here, so rotate that tail generation too.
 		rotateColdInternGeneration(logger, "deferred_passes_all")
+		timings.enrichErr = deferredResult.EnrichErr
 		timings.enrichScheduled = deferredResult.EnrichScheduled
 		timings.enrich = time.Since(phaseStart)
 		logger.Info("daemon: warmup phase done",
@@ -1317,7 +1323,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Int("contract_edges", reconciled))
 		case warmGlobalResolveFull:
 			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil && ctx.Err() == nil {
+				timings.resolveErr = err
+				resolveOK = false
 				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
+			} else if err == nil {
+				resolveOK = timings.crossCatchupSucceeded(logger)
 			}
 		}
 		fullCrossRepo := globalResolveAction == warmGlobalResolveFull
@@ -1399,10 +1409,13 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			zap.Int("contract_edges", reconciled))
 	case warmGlobalResolveFull:
 		if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
+			timings.resolveErr = err
 			resolveOK = false
 			if ctx.Err() == nil {
 				logger.Warn("daemon: warmup post-batch resolve incomplete", zap.Error(err))
 			}
+		} else {
+			resolveOK = timings.crossCatchupSucceeded(logger)
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
 	}

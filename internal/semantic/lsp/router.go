@@ -564,20 +564,52 @@ func (r *Router) For(relPath string) (*Provider, error) {
 // priority order and takes the first one its own availability cache
 // reports live — so a preferred server that is missing from PATH or
 // was downgraded by markSpawnFailed falls back to the next candidate
-// (tsgo → typescript-language-server) instead of erroring.
+// (tsgo → typescript-language-server) instead of erroring. A server
+// the build trust gate would refuse in workspace is passed over the
+// same way (see PreferredSpec). When none is available it routes to
+// the priority winner so the caller gets the same "not available on
+// PATH" error shape as before.
 func (r *Router) ForWorkspace(relPath, workspace string) (*Provider, error) {
 	specs := SpecsForExtension(filepath.Ext(relPath))
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("no LSP server registered for %s", filepath.Ext(relPath))
 	}
-	for _, spec := range specs {
-		if r.specAvailable(spec) {
-			return r.ForSpecWorkspace(spec, workspace)
-		}
+	if workspace == "" {
+		workspace = r.defaultWorkspace
 	}
-	// None available: route to the priority winner so the caller gets
-	// the same "not available on PATH" error shape as before.
-	return r.ForSpecWorkspace(specs[0], workspace)
+	return r.ForSpecWorkspace(PreferredSpec(specs, absWorkspace(workspace), r.specAvailable), workspace)
+}
+
+// SpecForExtensionWorkspace returns the spec that serves files with the
+// extension under workspace: the first registered spec covering it whose
+// command is on PATH and that the build trust gate lets start in
+// workspace (see PreferredSpec). A spec left unregistered by
+// GORTEX_LSP_DISABLE or `enabled: false` counts as missing. Pure read,
+// no spawn. Returns nil when no spec covers the extension.
+func (r *Router) SpecForExtensionWorkspace(ext, workspace string) *ServerSpec {
+	if workspace == "" {
+		workspace = r.defaultWorkspace
+	}
+	return PreferredSpec(SpecsForExtension(ext), absWorkspace(workspace), func(spec *ServerSpec) bool {
+		return r.SpecAvailable(spec.Name)
+	})
+}
+
+// SpecBuildTrustOff reports whether the named registered spec runs the
+// project's build and the user has not turned it on for workspace, so
+// the router would refuse to start it there. Pure read, no spawn. Batch
+// enrichment uses it to give a language to the next server instead.
+func (r *Router) SpecBuildTrustOff(name, workspace string) bool {
+	r.mu.Lock()
+	spec, ok := r.enabled[name]
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if workspace == "" {
+		workspace = r.defaultWorkspace
+	}
+	return BuildTrustOff(spec, absWorkspace(workspace))
 }
 
 // ForSpec returns the provider for a named spec under the router's
@@ -588,9 +620,23 @@ func (r *Router) ForSpec(spec *ServerSpec) (*Provider, error) {
 
 // ForSpecWorkspace returns the provider for a named spec under the
 // given workspace root, spawning it on first call. The (spec,
-// workspace) tuple uniquely identifies the cached Provider.
+// workspace) tuple uniquely identifies the cached Provider. The result
+// is not pinned, so eviction may close it at any time; a caller that
+// drives the server through a request uses AcquireSpecWorkspace.
 func (r *Router) ForSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, error) {
 	return r.forSpecWorkspace(spec, workspace, false)
+}
+
+// AcquireSpecWorkspace is ForSpecWorkspace pinned for one request: the LRU
+// evictor, idle reaper and checkout eviction all skip the provider until
+// release is called, so a request never has its server closed under it. The
+// release is idempotent. An error pins nothing and returns no release.
+func (r *Router) AcquireSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, func(), error) {
+	p, err := r.forSpecWorkspace(spec, workspace, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, sync.OnceFunc(func() { r.ReleaseSpecWorkspace(spec.Name, workspace) }), nil
 }
 
 // providerStart is a provider start in progress for one providerKey. done

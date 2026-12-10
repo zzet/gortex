@@ -73,7 +73,7 @@ func (r *contractCoreEdges) DeadCodeCandidatesInRepos(kinds []graph.NodeKind, in
 			for _, n := range batch {
 				used := false
 				for _, edge := range edges[n.ID] {
-					if edge == nil {
+					if edge == nil || graph.IsOwnBindingMemberOf(edge, n) {
 						continue
 					}
 					if len(incoming[kind]) == 0 {

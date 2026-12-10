@@ -141,6 +141,7 @@ func TestBatchTransactionDefaultIDsAreUnique(t *testing.T) {
 func TestAtomicBatchSameFileIsSequentialAndIdempotent(t *testing.T) {
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+	s.editAckMode = config.EditAckFull
 	dir := t.TempDir()
 	path := writeAtomicBatchFixture(t, dir, "same.txt", "alpha beta\n")
 	edits := []batchEditItem{
@@ -185,7 +186,7 @@ func TestAtomicBatchSameFileIsSequentialAndIdempotent(t *testing.T) {
 	}
 
 	// Idempotency is durable, not just daemon-local.
-	restarted := &Server{watcher: mutationTestWatcher{}, session: newSessionState()}
+	restarted := &Server{editAckMode: config.EditAckFull, watcher: mutationTestWatcher{}, session: newSessionState()}
 	restarted.batchWriteOverride = func(string, []byte, os.FileMode) error {
 		t.Fatal("durable retry attempted a write")
 		return nil
@@ -199,6 +200,7 @@ func TestAtomicBatchSameFileIsSequentialAndIdempotent(t *testing.T) {
 func TestAtomicBatchConcurrentIdempotencyWritesOnce(t *testing.T) {
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+	s.editAckMode = config.EditAckFull
 	path := writeAtomicBatchFixture(t, t.TempDir(), "concurrent.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	var writes atomic.Int64
@@ -283,6 +285,7 @@ func TestBatchTransactionPublishCopiesReceiptStorage(t *testing.T) {
 
 func TestAtomicBatchSnapshotIsolatedFromCommitInProgress(t *testing.T) {
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	s.editAckMode = config.EditAckFull
 	path := writeAtomicBatchFixture(t, t.TempDir(), "isolated.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	fingerprint := batchEditFingerprint(edits)
@@ -441,6 +444,7 @@ func TestAtomicBatchCancellationBoundaries(t *testing.T) {
 	t.Run("before-commit", func(t *testing.T) {
 		var scheduled atomic.Int64
 		s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+		s.editAckMode = config.EditAckFull
 		path := writeAtomicBatchFixture(t, t.TempDir(), "cancel.txt", "before\n")
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -459,6 +463,7 @@ func TestAtomicBatchCancellationBoundaries(t *testing.T) {
 	t.Run("after-first-commit", func(t *testing.T) {
 		var scheduled atomic.Int64
 		s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+		s.editAckMode = config.EditAckFull
 		dir := t.TempDir()
 		a := writeAtomicBatchFixture(t, dir, "a.txt", "a0\n")
 		b := writeAtomicBatchFixture(t, dir, "b.txt", "b0\n")
@@ -506,6 +511,7 @@ func TestFacadeBatchDeadlineReconcilesByTransactionID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, root := setupTestServer(t)
 			t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+			s.editAckMode = config.EditAckFull
 			s.ToolCallTimeout = 250 * time.Millisecond
 			var scheduled, writes atomic.Int64
 			s.watcher = mutationTestWatcher{scheduled: &scheduled, scheduleErr: errors.New("publication refused")}
@@ -569,6 +575,7 @@ func TestFacadeBatchDeadlineReconcilesByTransactionID(t *testing.T) {
 func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	s, root := setupTestServer(t)
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	s.editAckMode = config.EditAckFull
 	s.ToolCallTimeout = 250 * time.Millisecond
 	s.watcher = mutationTestWatcher{}
 	path := writeAtomicBatchFixture(t, root, "lost-reply.txt", "before\n")
@@ -626,6 +633,7 @@ func TestBatchGeneratedIDSurvivesDeadline(t *testing.T) {
 		t.Run(toolName, func(t *testing.T) {
 			s, root := setupTestServer(t)
 			t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+			s.editAckMode = config.EditAckFull
 			s.ToolCallTimeout = 250 * time.Millisecond
 			s.watcher = mutationTestWatcher{}
 			path := writeAtomicBatchFixture(t, root, "optional-id.txt", "before\n")
@@ -686,6 +694,26 @@ func TestBatchGeneratedIDSurvivesDeadline(t *testing.T) {
 			require.Equal(t, "after\n", readAtomicBatchFixture(t, path))
 		})
 	}
+}
+
+func TestAtomicBatchPendingSettlerJoinsBackgroundDrain(t *testing.T) {
+	done := make(chan indexer.MutationResult, 1)
+	s := newAtomicBatchTestServer(t, mutationTestWatcher{done: done, generation: 7})
+	s.mutationReindexWait = 5 * time.Millisecond
+	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
+	receipt, err := s.runBatchTransaction(t.Context(), []batchEditItem{atomicFileEdit(path, "old", "new")}, "drained-settler")
+	require.NoError(t, err)
+	require.Equal(t, "pending", receipt.GraphStatus)
+	value, ok := s.batchTransactions.Load("drained-settler")
+	require.True(t, ok)
+	state := value.(*batchTransactionState)
+	require.True(t, state.ownsPublication(), "a live settler owns the pending ticket")
+
+	// Shutdown joins the settler, so no journal write can follow it. The
+	// journal stays pending and a replay with the same ID re-admits it.
+	s.DrainBackground()
+	require.False(t, state.ownsPublication(), "the settler outlived DrainBackground")
+	close(done)
 }
 
 func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *testing.T) {

@@ -228,12 +228,12 @@ func (s *Server) registerEnhancementTools() {
 	// batch_edit
 	s.addTool(
 		mcp.NewTool("batch_edit",
-			mcp.WithDescription("Atomically applies a dependency-ordered edit set. Every guard and replacement is evaluated against one locked snapshot before any file is written; a commit failure restores all touched files. The durable transaction receipt survives response loss and daemon restart. Supply transaction_id to recover even if no reply arrives. Otherwise the server generates one and returns it in the success or deadline response. Query read-only status by ID; replay with the same transaction_id and identical edits only to join or recover the original transaction. Each edit is one of four operations selected by `op`:\n  • edit_symbol (default): {id, old_source, new_source} — replace a fragment inside a symbol's body.\n  • edit_file: {op:\"edit_file\", path, old_string, new_string, replace_all?} — replace a string in any file (imports, config, comments).\n  • move_file: {op:\"move_file\", source, destination, expected_sha256?} — move one regular file without overwriting the destination.\n  • delete_file: {op:\"delete_file\", path, expected_sha256?} — delete one regular file.\nPass `edits` as a JSON array of objects (a JSON-encoded string is accepted for compatibility)."),
+			mcp.WithDescription("Atomically applies a dependency-ordered edit set. Every guard and replacement is evaluated against one locked snapshot before any file is written; a commit failure restores all touched files. The durable transaction receipt survives response loss and daemon restart. Set transaction_id to recover if no reply arrives (else use the returned ID). Omit edits to query status; replay the same ID and edits only to recover. Each edit is one of four operations selected by `op`:\n  • edit_symbol (default): {id, old_source, new_source} — replace a fragment inside a symbol's body.\n  • edit_file: {op:\"edit_file\", path, old_string, new_string, replace_all?} — replace a string in any file (imports, config, comments).\n  • move_file: {op:\"move_file\", source, destination, expected_sha256?} — move one regular file without overwriting the destination.\n  • delete_file: {op:\"delete_file\", path, expected_sha256?} — delete one regular file.\nPass `edits` as a JSON array of objects (a JSON-encoded string is accepted for compatibility)."),
 			mcp.WithArray("edits",
 				mcp.Description("Edit operations. Required for execution; omit only when querying an existing transaction. Each item is an edit_symbol, edit_file, move_file, or delete_file object selected by `op`."),
 				mcp.Items(batchEditItemsSchema()),
 			),
-			mcp.WithString("transaction_id", mcp.Description("Optional idempotency key. Supply it before sending the edit if you may lose the whole reply. Otherwise use the server-generated ID from the success or deadline response. Query change.receipt with this transaction_id; only replay identical edits with the same ID.")),
+			mcp.WithString("transaction_id", mcp.Description("Optional idempotency key: set it if you may lose the reply, else use the returned ID.")),
 			mcp.WithBoolean("status_only", mcp.Description("Read-only transaction status. Edits may also simply be omitted.")),
 			mcp.WithBoolean("dry_run", mcp.Description("Return the dependency-ordered plan without applying changes")),
 			mcp.WithBoolean("compact", mcp.Description("One-line transaction and per-edit summary")),
@@ -3592,10 +3592,11 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 
 	// Degraded providers split by whether the pass still landed work.
 	//
-	// REDUCED is the shape this concept was written for: a clangd pass with no
-	// compile_commands.json runs reference confirmation only. Edges still land,
-	// so it is a genuine partial success — semantic_enrichment_ok stays true
-	// and the remediation points at the compilation database.
+	// REDUCED is a pass that still landed edges, a genuine partial success:
+	// semantic_enrichment_ok stays true. For lsp-clangd with no
+	// compile_commands.json (reference confirmation only) the remediation
+	// points at the compilation database; any other provider (go-types with
+	// packages that failed to load) reports its own reason.
 	//
 	// INERT is different in kind: the provider degraded and landed nothing at
 	// all — no edges, no nodes, no symbols. For that language the semantic tier
@@ -3604,7 +3605,7 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	// is full of. It counts as incomplete, and it reports the provider's own
 	// reason rather than a canned compilation-database remediation that may not
 	// even name the right toolchain.
-	var reducedProviders, inertProviders, inertReasons []string
+	var reducedProviders, reducedReasons, inertProviders, inertReasons []string
 	for _, st := range enrichStatuses {
 		if !st.Degraded {
 			continue
@@ -3625,7 +3626,22 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 			}
 			continue
 		}
+		if landed == 0 {
+			continue // a language the graph does not hold: nothing to report
+		}
+		if st.Provider != "lsp-clangd" {
+			reducedReasons = append(reducedReasons, label+": "+cmp.Or(st.DegradedReason, "no reason reported"))
+			continue
+		}
 		reducedProviders = append(reducedProviders, label)
+	}
+	if len(reducedReasons) > 0 {
+		msg := "Semantic enrichment ran degraded but still landed edges — reported reason — " + strings.Join(reducedReasons, "; ") + "."
+		if recommendation == "" {
+			recommendation = msg
+		} else {
+			recommendation = msg + " " + recommendation
+		}
 	}
 	if len(reducedProviders) > 0 {
 		msg := "Semantic enrichment ran in degraded (reference-confirmation-only) mode for " + strings.Join(reducedProviders, ", ") + " because no compilation database was found — hover types and call/type-hierarchy edges were skipped. Generate compile_commands.json (cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON, bear -- make, or meson) at the repo root, then reindex_repository."

@@ -28,8 +28,13 @@ func emitGoFunctionShape(ownerID string, defNode *sitter.Node, paramsCap, result
 	if defNode == nil {
 		return
 	}
+	// The dataflow block below runs only for a body, and a function with a
+	// body takes the capture-plan path, which binds the receiver and named
+	// results there.
+	emitGoReceiverNode(ownerID, defNode, src, filePath, result)
 	emitGoParamNodes(ownerID, paramsCap, src, filePath, declLine, result)
 	emitGoReturnEdges(ownerID, resultCap, src, filePath, declLine, result)
+	emitGoResultNodes(ownerID, capturedGoNode(resultCap), src, filePath, result)
 	emitGoGenericParamNodes(ownerID, defNode, src, filePath, declLine, result)
 	if body := goFuncBody(defNode); body != nil {
 		emitGoClosureNodes(ownerID, declLine, body, src, filePath, result)
@@ -259,6 +264,124 @@ func emitGoParamNodes(ownerID string, paramsCap *parser.CapturedNode, src []byte
 			}
 		}
 	}
+}
+
+// emitGoReceiverNode emits a method's named receiver as a KindParam node,
+// `<method-id>#param:<name>`, and returns its name and canonical type ("" for
+// a function, or an unnamed or blank receiver). Rust's self and Python's
+// self/cls get no node, but a Go receiver is an ordinary named variable the
+// body reads like any parameter, so its reads need a node to bind to. It is
+// no declared parameter: it is linked by EdgeMemberOf, not EdgeParamOf, and
+// carries Meta receiver=true and no position, so parameter counts, signature
+// shapes and argument positions stay those of the declared parameters. Its
+// type stays in Meta with no typed_as edge: the method's own member_of edge
+// already ties it to the type, so the type's usages do not depend on whether
+// receivers are named. In code that compiles, no parameter shares the
+// receiver's name, so the ID is unique.
+func emitGoReceiverNode(ownerID string, defNode *sitter.Node, src []byte, filePath string, result *parser.ExtractionResult) (string, string) {
+	list := defNode.ChildByFieldName("receiver")
+	if list == nil {
+		return "", ""
+	}
+	for i, _nc := 0, int(list.NamedChildCount()); i < _nc; i++ {
+		decl := list.NamedChild(i)
+		if decl == nil {
+			continue
+		}
+		typeNode := decl.ChildByFieldName("type")
+		typeName := ""
+		if typeNode != nil {
+			typeName = canonicalizeGoTypeRef(typeNode.Content(src))
+		}
+		for j, _nc := 0, int(decl.NamedChildCount()); j < _nc; j++ {
+			c := decl.NamedChild(j)
+			if c == nil || c.Type() != "identifier" {
+				continue
+			}
+			name := c.Content(src)
+			if name == "" || name == "_" {
+				return "", ""
+			}
+			id := goParamNodeID(ownerID, name, 0)
+			line := int(c.StartPoint().Row) + 1
+			meta := map[string]any{"receiver": true}
+			if typeName != "" {
+				meta["type"] = typeName
+			}
+			result.Nodes = append(result.Nodes, &graph.Node{
+				ID: id, Kind: graph.KindParam, Name: name, FilePath: filePath,
+				StartLine: line, EndLine: int(c.EndPoint().Row) + 1, Language: "go", Meta: meta,
+			})
+			result.Edges = append(result.Edges, &graph.Edge{
+				From: id, To: ownerID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: line, Origin: graph.OriginASTResolved,
+			})
+			return name, typeName
+		}
+	}
+	return "", ""
+}
+
+// emitGoResultNodes emits each named result of a result list as a KindParam
+// node, `<owner>#param:<name>`, and returns the names with their canonical
+// types. list is the result field of a function or method declaration: a
+// parameter_list when the results are parenthesized, else a bare type with no
+// name and no parameter_declaration child. Like a receiver, a named result is
+// no declared parameter: it is linked by EdgeMemberOf, not EdgeParamOf, and
+// carries Meta result=true and its type but no position and no typed_as edge,
+// so parameter counts, signature shapes and argument positions stay those of
+// the declared parameters. Go forbids a result named like a parameter or the
+// receiver, so the ID is unique. Blank and unnamed results get no node, and so
+// do a function literal's results: a literal's bindings are left out to keep
+// the graph small.
+func emitGoResultNodes(ownerID string, list *sitter.Node, src []byte, filePath string, result *parser.ExtractionResult) map[string]string {
+	if list == nil {
+		return nil
+	}
+	names := map[string]string{}
+	for i, _nc := 0, int(list.NamedChildCount()); i < _nc; i++ {
+		decl := list.NamedChild(i)
+		if decl == nil || decl.Type() != "parameter_declaration" {
+			continue
+		}
+		typeNode := decl.ChildByFieldName("type")
+		typeName := ""
+		if typeNode != nil {
+			typeName = canonicalizeGoTypeRef(typeNode.Content(src))
+		}
+		for j, _nc := 0, int(decl.NamedChildCount()); j < _nc; j++ {
+			c := decl.NamedChild(j)
+			if c == nil || c == typeNode || c.Type() != "identifier" {
+				continue
+			}
+			name := c.Content(src)
+			if name == "" || name == "_" {
+				continue
+			}
+			id := goParamNodeID(ownerID, name, 0)
+			line := int(c.StartPoint().Row) + 1
+			meta := map[string]any{"result": true}
+			if typeName != "" {
+				meta["type"] = typeName
+			}
+			result.Nodes = append(result.Nodes, &graph.Node{
+				ID: id, Kind: graph.KindParam, Name: name, FilePath: filePath,
+				StartLine: line, EndLine: int(c.EndPoint().Row) + 1, Language: "go", Meta: meta,
+			})
+			result.Edges = append(result.Edges, &graph.Edge{
+				From: id, To: ownerID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: line, Origin: graph.OriginASTResolved,
+			})
+			names[name] = typeName
+		}
+	}
+	return names
+}
+
+// capturedGoNode returns a capture's node, or nil.
+func capturedGoNode(c *parser.CapturedNode) *sitter.Node {
+	if c == nil {
+		return nil
+	}
+	return c.Node
 }
 
 // emitGoReturnEdges emits one EdgeReturns per declared return type.

@@ -913,25 +913,11 @@ func applyBatchFileToContent(edit batchEditItem, content []byte) ([]byte, bool, 
 	if matches.count > 1 && !edit.ReplaceAll {
 		return nil, false, fmt.Errorf("old_string matches %d locations%s. Provide a larger fragment for uniqueness or set replace_all=true", matches.count, matchSpansHint(fileStr, matches.spans))
 	}
-	var newContent string
-	normalized := false
-	switch {
-	case matches.normalized:
-		limit := 1
-		if edit.ReplaceAll {
-			limit = -1
-		}
-		newContent = spliceSpansEOL(fileStr, matches.spans, edit.NewString, limit)
-		normalized = true
-	case edit.ReplaceAll:
-		newContent = strings.ReplaceAll(fileStr, edit.OldString, edit.NewString)
-	default:
-		newContent = strings.Replace(fileStr, edit.OldString, edit.NewString, 1)
+	newContent := matches.replace(fileStr, edit.NewString)
+	if string(newContent) == fileStr {
+		return nil, matches.normalized, fmt.Errorf("old_string and new_string are identical after line-ending normalization")
 	}
-	if newContent == fileStr {
-		return nil, normalized, fmt.Errorf("old_string and new_string are identical after line-ending normalization")
-	}
-	return []byte(newContent), normalized, nil
+	return newContent, matches.normalized, nil
 }
 
 func applyBatchSymbolToContent(edit batchEditItem, node *graph.Node, content []byte) ([]byte, bool, error) {
@@ -1446,10 +1432,15 @@ func (s *Server) batchSettlementTickets(receipt batchTransactionReceipt) map[str
 	return tickets
 }
 
-func (s *Server) settleBatchPublication(state *batchTransactionState, tickets map[string]*mutationReceipt) {
+func (s *Server) settleBatchPublication(ctx context.Context, state *batchTransactionState, tickets map[string]*mutationReceipt, release func()) {
+	defer release()
 	defer state.publicationOwners.Add(-1)
 	for _, ticket := range tickets {
-		<-ticket.done
+		select {
+		case <-ticket.done:
+		case <-ctx.Done():
+			return // Shutdown: the journal stays pending for a replay to re-admit.
+		}
 	}
 	state.graphMu.Lock()
 	defer state.graphMu.Unlock()
@@ -1834,13 +1825,22 @@ func (s *Server) finishBatchPublication(state *batchTransactionState, receipt ba
 		}
 		receipt.Error += "terminal journal update failed: " + persistErr.Error()
 	}
+	var settleCtx context.Context
+	var releaseSettle func()
+	settle := false
 	if len(tickets) > 0 {
+		// DrainBackground joins the settler, so no journal write follows
+		// shutdown. Without admission the journal stays pending and a replay
+		// with the same ID re-admits publication.
+		settleCtx, releaseSettle, settle = s.admitBackground()
+	}
+	if settle {
 		// Transfer publication ownership before closing the original ACK.
 		state.publicationOwners.Add(1)
 	}
 	state.publish(receipt, true)
-	if len(tickets) > 0 {
-		go s.settleBatchPublication(state, tickets)
+	if settle {
+		go s.settleBatchPublication(settleCtx, state, tickets, releaseSettle)
 	}
 	if persistErr == nil && batchReceiptCleanupSafe(receipt) {
 		_ = s.cleanupBatchBackups(receipt)

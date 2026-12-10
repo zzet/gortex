@@ -2,6 +2,10 @@ package contracts
 
 import (
 	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/parser"
 )
 
 func TestGRPCExtractor_ProtoProvider(t *testing.T) {
@@ -362,6 +366,44 @@ func TestGRPCExtractor_TSClientsRequireGRPCEvidence(t *testing.T) {
 			findContract(t, got, "grpc::Hub", RoleConsumer)
 		})
 	}
+}
+
+func TestGRPCExtractor_SkipsTypeScriptParseForGoAndPython(t *testing.T) {
+	ext := &GRPCExtractor{}
+	for _, tc := range []struct {
+		path string
+		lang string
+		src  string
+	}{
+		{"client.go", "go", `package p
+// grpc example: new PreviewClient("host")
+func f() { _ = pb.NewUsersClient(conn) }
+`},
+		{"client.py", "python", `# generated users_pb example: new PreviewClient("host")
+stub = UsersStub(channel)
+`},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			before := parser.ParseCount()
+			got := ext.Extract(tc.path, []byte(tc.src), nil, nil)
+			require.Equal(t, before, parser.ParseCount(), "a %s file must not be parsed as TypeScript", tc.lang)
+			consumer := findContract(t, got, "grpc::Users", RoleConsumer)
+			require.Equal(t, tc.lang, consumer.Meta["lang"])
+		})
+	}
+}
+
+func TestGRPCExtractor_UppercaseTSXUsesTSXGrammar(t *testing.T) {
+	// TSX sees the require call inside a JSX expression; the plain TS grammar
+	// does not, so picking the wrong grammar changes the result.
+	src := []byte(`const view = <div>{require("./users_pb")}</div>;
+const client = new UsersClient("host");
+`)
+	ext := &GRPCExtractor{}
+	got := ext.Extract("client.TSX", src, nil, nil)
+	consumer := findContract(t, got, "grpc::Users", RoleConsumer)
+	require.Equal(t, "typescript", consumer.Meta["lang"])
+	require.Empty(t, ext.Extract("client.ts", src, nil, nil), "plain TS grammar must not interpret the JSX require")
 }
 
 func assertContract(t *testing.T, c Contract, id string, ctype ContractType, role Role) {
