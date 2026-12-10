@@ -517,17 +517,21 @@ func GitDiffArgs(scope, baseRef string, unified int) []string {
 		args = append(args, baseRef+"...HEAD")
 	default: // unstaged — bare `git diff`
 	}
-	return append(args, fmt.Sprintf("--unified=%d", unified))
+	// --relative scopes output and paths to the directory git runs in (the
+	// indexed root, via -C), so a root that is a subfolder of a larger
+	// repository sees only its own changes, with root-relative paths. At the
+	// repository top level it changes nothing.
+	return append(args, fmt.Sprintf("--unified=%d", unified), "--relative")
 }
 
 func buildDiffArgs(scope, baseRef string) []string {
-	return append(GitDiffArgs(scope, baseRef, 0), "--relative")
+	return GitDiffArgs(scope, baseRef, 0)
 }
 
 // buildDiffArgsWithContext mirrors buildDiffArgs but emits a context window so
 // the new-side line text survives into the hunk body for snippet grounding.
 func buildDiffArgsWithContext(scope, baseRef string) []string {
-	return append(GitDiffArgs(scope, baseRef, 3), "--relative")
+	return GitDiffArgs(scope, baseRef, 3)
 }
 
 // HunkLine is a single new-side line carried out of a unified diff: added lines
