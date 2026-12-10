@@ -5,7 +5,34 @@ import (
 	"encoding/hex"
 	"errors"
 	"path/filepath"
+	"strings"
+
+	"github.com/zzet/gortex/internal/pathguard"
 )
+
+// AdmitsSourcePath reports whether absPath lies in this Indexer's tracked
+// tree: inside its root, not excluded by the layered or per-folder ignore
+// rules, not reached through a link that leaves the root, and not inside a
+// nested checkout of the same Git family. These are the containment checks
+// the watcher makes before it issues a mutation ticket, without needing a
+// started watcher, so an edit that gets no ticket can tell an unwatched but
+// tracked path from one this repository never indexes. The language check is
+// left out on purpose: files outside the parsed languages can still carry
+// graph nodes, and their reconcile stays bounded.
+func (idx *Indexer) AdmitsSourcePath(absPath string) bool {
+	if idx == nil {
+		return false
+	}
+	root := idx.RootPath()
+	if root == "" || absPath == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, absPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return !idx.shouldExclude(absPath, root, false) && !pathguard.RealPathEscapes(absPath, root)
+}
 
 // CommittedFileReconcileResult reports one accepted source edit. Its identity
 // is independent of watcher generations and is never the batch IndexResult.
