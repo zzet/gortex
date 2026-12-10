@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -35,7 +34,7 @@ func (s *Store) repoLanguageNamesQuery(names []string, repoPrefix string, langua
 }
 
 // FindNodesByNamesInRepoLanguagesContext is FindNodesByNamesInRepoLanguages
-// without the nodes of the excluded kinds, returning the read's error instead
+// (FindNodesByNamesInRepoLanguagesExcludingKinds with exclude), returning the read's error instead
 // of an empty or partial answer. A caller that keeps a miss as known-absent
 // (the resolver's name caches, a delta's per-stack name cache) reads through
 // it: the public form turns a failed read into misses.
@@ -43,6 +42,15 @@ func (s *Store) FindNodesByNamesInRepoLanguagesContext(ctx context.Context, name
 	uniqNames := uniqueNonEmptyStrings(names)
 	if len(uniqNames) == 0 {
 		return nil, nil
+	}
+	if len(exclude) > 0 {
+		// The kinds are left out on the name index, before any table row is
+		// read, as FindNodesByNamesInRepoLanguagesExcludingKinds does.
+		hits, err := s.findNodesByNamesInRepoLanguagesExcludingKinds(ctx, uniqNames, repoPrefix, uniqueStrings(languages), exclude)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite repository name lookup: %w", err)
+		}
+		return hits, nil
 	}
 	q, args, ok := s.repoLanguageNamesQuery(uniqNames, repoPrefix, uniqueStrings(languages))
 	if !ok {
@@ -57,7 +65,7 @@ func (s *Store) FindNodesByNamesInRepoLanguagesContext(ctx context.Context, name
 	}
 	out := make(map[string][]*graph.Node, len(uniqNames))
 	for _, node := range nodes {
-		if node != nil && !slices.Contains(exclude, node.Kind) {
+		if node != nil {
 			out[node.Name] = append(out[node.Name], node)
 		}
 	}

@@ -1,9 +1,6 @@
 package graph
 
-import (
-	"context"
-	"slices"
-)
+import "context"
 
 // CheckedNameReader is the error-returning form of the name reads a
 // DeltaWriter composes the resolver's name scopes from
@@ -70,19 +67,7 @@ func (r *nameReads) baseRepoNames(base RepoLanguageNameFinder, names []string, r
 		r.fail(err)
 		return hits
 	}
-	hits := base.FindNodesByNamesInRepoLanguages(names, repoPrefix, languages)
-	if len(exclude) == 0 {
-		return hits
-	}
-	out := make(map[string][]*Node, len(hits))
-	for name, nodes := range hits {
-		for _, n := range nodes {
-			if n != nil && !slices.Contains(exclude, n.Kind) {
-				out[name] = append(out[name], n)
-			}
-		}
-	}
-	return out
+	return baseRepoNames(base, names, repoPrefix, languages, exclude)
 }
 
 // layerNames is an immutable layer's name read.

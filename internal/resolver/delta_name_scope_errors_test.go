@@ -20,6 +20,7 @@ func deltaNameScopeNodes() []*graph.Node {
 		{ID: "app/a.go::Run", Kind: graph.KindFunction, Name: "Run", FilePath: "app/a.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/b.go::Helper", Kind: graph.KindFunction, Name: "Helper", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/c.py::Helper", Kind: graph.KindFunction, Name: "Helper", FilePath: "app/c.py", RepoPrefix: "app", Language: "python"},
+		{ID: "app/a.go::Run#param:Helper", Kind: graph.KindParam, Name: "Helper", FilePath: "app/a.go", RepoPrefix: "app", Language: "go"},
 		{ID: "lib/l.go::Helper", Kind: graph.KindFunction, Name: "Helper", FilePath: "lib/l.go", RepoPrefix: "lib", Language: "go"},
 	}
 }
@@ -51,6 +52,8 @@ func deltaNameScopeRequests() []graph.ResolverNameScope {
 		{RepoPrefix: "app", Languages: []string{"", "go"}, Names: []string{"Helper", "Missing"}},
 		{RepoPrefix: "app", Names: []string{"Helper"}},
 		{AllRepos: true, Languages: []string{"", "go"}, Names: []string{"Helper"}},
+		{RepoPrefix: "app", Languages: []string{"", "go"}, Names: []string{"Helper"}, ExcludeKinds: goBareNameIgnoredKinds},
+		{AllRepos: true, Languages: []string{"", "go"}, Names: []string{"Helper"}, ExcludeKinds: goBareNameIgnoredKinds},
 	}
 }
 
@@ -89,7 +92,7 @@ func TestDeltaWriterNameScopeErrorsCacheNoNegatives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wants := []int{1, 2, 2}
+	wants := []int{2, 3, 3, 1, 2}
 	for i, want := range wants {
 		if got := len(results[i]["Helper"]); got != want {
 			t.Fatalf("scope %d: %d Helper rows after a failed read over the same cache, want %d: %v", i, got, want, results[i]["Helper"])
@@ -155,7 +158,7 @@ func TestDeltaWriterUnscopedNameReadReturnsBaseStoreErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []int{1, 2, 2} {
+	for i, want := range []int{2, 3, 3, 1, 2} {
 		if got := len(results[i]["Helper"]); got != want {
 			t.Fatalf("scope %d: %d Helper rows, want %d", i, got, want)
 		}
@@ -187,7 +190,7 @@ func TestDeltaWriterPublicNameReadKeepsNoNegativesOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []int{1, 2} {
+	for i, want := range []int{2, 3} {
 		if got := len(results[i]["Helper"]); got != want {
 			t.Fatalf("scope %d: %d Helper rows after a failed public read over the same cache, want %d", i, got, want)
 		}
