@@ -45,7 +45,7 @@ var extractorVersions = map[string]int{
 	"rust":       11,                                     // preserve proven standard Arc receivers in Rust assertions (was: trace Rust assertion operands to proven struct fields)
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
-	"python":     3,                                      // each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename (was: decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
+	"python":     4,                                      // optional env-var consumer reads record has_default and cover os.environ.get / single quotes (was: each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
 	"go":         9,                                      // a method's named receiver and named results get their own nodes; a function-local var x is no package variable (was: grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets)
 	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
@@ -58,8 +58,8 @@ var extractorVersions = map[string]int{
 	"objcpp":     2,                                      // .mm files run the Objective-C extractor: adopted protocols emit declared implements edges
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
-	"javascript": 5,                                      // known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding
-	"typescript": 10,                                     // gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; a comment between a decorator and its class member no longer drops the decorator; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations
+	"javascript": 6,                                      // optional env-var consumer reads record has_default for ?? / || fallbacks (was: known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding)
+	"typescript": 11,                                     // optional env-var consumer reads record has_default for ?? / || fallbacks (was: gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; a comment between a decorator and its class member no longer drops the decorator; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations)
 	"vue":        2,                                      // embedded JS/TS export bindings (normal script) and shared script-tag parsing
 	"svelte":     2,
 	"astro":      2,
@@ -74,12 +74,14 @@ var extractorVersions = map[string]int{
 	"hcl":        2,
 	"properties": 2,
 	"ini":        2,
+	// 5: commented `# VAR=value` lines in .env.example-style template files
+	// yield optional env-var providers.
 	// 4: `export VAR=` lines and `*.env` files (prod.env) yield env-var
 	// providers.
 	// 3: env-var provider contracts are now extracted from dotenv files,
 	// so stores re-extract their .env files once (.env.* files were not
 	// admitted before and index fresh).
-	"dotenv": 4,
+	"dotenv": 5,
 }
 
 // extractorRestateVersions marks the bumps whose restage must re-derive every
