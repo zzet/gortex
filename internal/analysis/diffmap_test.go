@@ -831,3 +831,114 @@ func TestJoinHunksToSymbolsPrefixedDeleteAndRename(t *testing.T) {
 		}
 	}
 }
+
+// TestMapGitDiffTrackedSubfolder verifies that when the tracked root is a
+// subfolder of a larger git repository, MapGitDiff and MapGitDiffWithLines
+// exclude changes outside the tracked root and emit paths relative to it so
+// symbol lookup joins the indexed keys across every scope (issue #1925).
+func TestMapGitDiffTrackedSubfolder(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init")
+	gitIn(t, dir, "config", "user.email", "t@t")
+	gitIn(t, dir, "config", "user.name", "t")
+	// Confirm --relative wins even when repo config disables diff.relative.
+	gitIn(t, dir, "config", "diff.relative", "false")
+
+	subRoot := filepath.Join(dir, "scripts")
+	if err := os.MkdirAll(filepath.Join(subRoot, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("notes.md", "# notes\n")
+	write("scripts/tool.go", "package scripts\n\nfunc Run() int {\n\treturn 1\n}\n")
+	write("scripts/sub/helper.go", "package sub\n\nfunc Helper() int {\n\treturn 1\n}\n")
+	gitIn(t, dir, "add", ".")
+	gitIn(t, dir, "commit", "-m", "base")
+
+	write("notes.md", "# updated notes outside tracked root\n")
+	write("scripts/tool.go", "package scripts\n\nfunc Run() int {\n\treturn 2\n}\n")
+	write("scripts/sub/helper.go", "package sub\n\nfunc Helper() int {\n\treturn 2\n}\n")
+	gitIn(t, dir, "add", ".")
+	gitIn(t, dir, "commit", "-m", "edit")
+
+	const prefix = "workspace-scripts"
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID:        prefix + "/tool.go::Run",
+		Kind:      graph.KindFunction,
+		Name:      "Run",
+		FilePath:  prefix + "/tool.go",
+		StartLine: 3,
+		EndLine:   5,
+		Language:  "go",
+	})
+	g.AddNode(&graph.Node{
+		ID:        prefix + "/sub/helper.go::Helper",
+		Kind:      graph.KindFunction,
+		Name:      "Helper",
+		FilePath:  prefix + "/sub/helper.go",
+		StartLine: 3,
+		EndLine:   5,
+		Language:  "go",
+	})
+
+	res, err := MapGitDiff(g, subRoot, prefix, "compare", "HEAD~1")
+	if err != nil {
+		t.Fatalf("MapGitDiff compare: %v", err)
+	}
+	wantFiles := []string{"sub/helper.go", "tool.go"}
+	if !reflect.DeepEqual(res.ChangedFiles, wantFiles) {
+		t.Fatalf("compare ChangedFiles = %#v, want %#v", res.ChangedFiles, wantFiles)
+	}
+	wantSyms := []string{prefix + "/sub/helper.go::Helper", prefix + "/tool.go::Run"}
+	if got := symbolIDs(res.ChangedSymbols); !reflect.DeepEqual(got, wantSyms) {
+		t.Fatalf("compare ChangedSymbols = %#v, want %#v", got, wantSyms)
+	}
+	if _, leaked := findFileChange(res.FileChanges, "notes.md"); leaked {
+		t.Fatalf("outside file notes.md leaked into FileChanges: %#v", res.FileChanges)
+	}
+
+	resLines, lines, err := MapGitDiffWithLines(g, subRoot, prefix, "compare", "HEAD~1")
+	if err != nil {
+		t.Fatalf("MapGitDiffWithLines compare: %v", err)
+	}
+	if !reflect.DeepEqual(resLines.ChangedFiles, wantFiles) {
+		t.Fatalf("MapGitDiffWithLines ChangedFiles = %#v, want %#v", resLines.ChangedFiles, wantFiles)
+	}
+	if len(lines["tool.go"]) == 0 || len(lines["sub/helper.go"]) == 0 {
+		t.Fatalf("expected subfolder-relative lines, got %#v", lines)
+	}
+	if len(lines["notes.md"]) != 0 || len(lines["scripts/tool.go"]) != 0 {
+		t.Fatalf("unexpected non-relative or outside lines: %#v", lines)
+	}
+
+	// Stage an inside edit and leave an outside edit unstaged: unstaged must
+	// see nothing inside the tracked root, while staged sees only tool.go.
+	write("notes.md", "# unstaged outside change\n")
+	write("scripts/tool.go", "package scripts\n\nfunc Run() int {\n\treturn 3\n}\n")
+	gitIn(t, dir, "add", "scripts/tool.go")
+
+	unstaged, err := MapGitDiff(g, subRoot, prefix, "unstaged", "")
+	if err != nil {
+		t.Fatalf("MapGitDiff unstaged: %v", err)
+	}
+	if len(unstaged.ChangedFiles) != 0 || len(unstaged.ChangedSymbols) != 0 || len(unstaged.FileChanges) != 0 {
+		t.Fatalf("outside unstaged change leaked into tracked subfolder: %#v", unstaged)
+	}
+
+	staged, err := MapGitDiff(g, subRoot, prefix, "staged", "")
+	if err != nil {
+		t.Fatalf("MapGitDiff staged: %v", err)
+	}
+	if !reflect.DeepEqual(staged.ChangedFiles, []string{"tool.go"}) {
+		t.Fatalf("staged ChangedFiles = %#v, want [tool.go]", staged.ChangedFiles)
+	}
+	if got := symbolIDs(staged.ChangedSymbols); !reflect.DeepEqual(got, []string{prefix + "/tool.go::Run"}) {
+		t.Fatalf("staged ChangedSymbols = %#v, want [%s/tool.go::Run]", got, prefix)
+	}
+}

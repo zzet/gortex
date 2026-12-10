@@ -491,12 +491,16 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 // parseDiffLines anchor on "+++ b/", which a developer's diff.mnemonicPrefix
 // (c/ w/ headers on worktree-side diffs) or diff.noprefix config would
 // otherwise silently zero out — every hunk drops, every diff-driven tool
-// reports an empty changeset.
+// reports an empty changeset. --relative restricts the diff to the tracked
+// root (-C repoRoot) and emits paths relative to it, so a tracked subfolder of
+// a larger git repository neither leaks sibling files outside the root nor
+// mismatches the index's root-relative keys.
 func GitDiffArgs(scope, baseRef string, unified int) []string {
 	args := []string{
 		"-c", "diff.mnemonicPrefix=false",
 		"-c", "diff.noprefix=false",
 		"diff",
+		"--relative",
 	}
 	switch scope {
 	case "staged":
