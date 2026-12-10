@@ -1557,6 +1557,11 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 			defer cancel()
 			stop := context.AfterFunc(ctx, cancel)
 			defer stop()
+			// AfterFunc on a context that is already done runs cancel in a
+			// new goroutine, so the pass could start before it lands.
+			if ctx.Err() != nil {
+				cancel()
+			}
 		}
 		for _, language := range languages {
 			files := byLanguage[language]
