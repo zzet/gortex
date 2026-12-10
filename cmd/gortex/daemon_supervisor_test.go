@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -96,6 +97,17 @@ func TestSystemdUnitConfigured(t *testing.T) {
 			}
 		})
 	}
+	// Without systemctl no systemd supervisor can run the unit, so a leftover
+	// unit file (a home directory shared with a host that has systemd) must
+	// not disable autostart.
+	t.Run("systemctl missing", func(t *testing.T) {
+		got := systemdUnitConfigured(func(string) (string, error) {
+			return "", &exec.Error{Name: "systemctl", Err: exec.ErrNotFound}
+		})
+		if got {
+			t.Fatal("systemdUnitConfigured with systemctl missing = true, want false")
+		}
+	})
 }
 
 func TestLaunchdTemplate_RestartsOnlyOnFailure(t *testing.T) {

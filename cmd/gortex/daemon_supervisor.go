@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -75,9 +76,13 @@ func systemdIsEnabled(unit string) (string, error) {
 // unit file has been confirmed on disk. Only explicit disabled/masked/absent
 // states release the unit; an unreachable D-Bus session (e.g. headless SSH)
 // keeps the installed unit treated as configured so CLI commands never spawn
-// a rogue detached daemon behind it.
+// a rogue detached daemon behind it. A missing systemctl releases it too: no
+// systemd supervisor can run the unit on this host.
 func systemdUnitConfigured(probe func(string) (string, error)) bool {
-	out, _ := probe(daemonServiceName)
+	out, err := probe(daemonServiceName)
+	if errors.Is(err, exec.ErrNotFound) {
+		return false
+	}
 	switch strings.TrimSpace(out) {
 	case "disabled", "masked", "masked-runtime", "not-found":
 		return false
