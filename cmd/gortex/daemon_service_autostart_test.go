@@ -194,3 +194,32 @@ func TestRunDaemonStart_LogsConflictWhenPIDHeld(t *testing.T) {
 		t.Fatalf("expected conflict log reason to mention pid, got: %q", reason)
 	}
 }
+
+// A stopped service-managed daemon must not send an MCP client to
+// `gortex daemon start`: that starts a second daemon outside the supervisor,
+// the conflict the autostart guard exists to prevent.
+func TestRunMCP_ServiceConfiguredNamesServiceStart(t *testing.T) {
+	testenv.Sandbox(t)
+	stubUnavailableMCPDaemon(t)
+	t.Setenv("GORTEX_AUTOSTART", "on")
+	t.Cleanup(restoreSeams)
+
+	var spawned atomic.Int32
+	stopIntentActive = func() bool { return false }
+	serviceConfigured = func() bool { return true }
+	spawnDaemon = func() error { spawned.Add(1); return nil }
+
+	for _, forceProxy := range []bool{false, true} {
+		mcpForceProxy = forceProxy
+		err := runMCP(mcpCmd, nil)
+		if err == nil || !strings.Contains(err.Error(), serviceStartHint()) {
+			t.Fatalf("proxy=%v: runMCP error = %v, want the service start command %q", forceProxy, err, serviceStartHint())
+		}
+		if strings.Contains(err.Error(), "`gortex daemon start`") {
+			t.Fatalf("proxy=%v: runMCP error %q must not suggest an unsupervised start", forceProxy, err)
+		}
+	}
+	if spawned.Load() != 0 {
+		t.Fatalf("runMCP spawned %d detached daemons behind a configured service", spawned.Load())
+	}
+}

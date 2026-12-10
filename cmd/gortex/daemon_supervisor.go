@@ -107,6 +107,16 @@ func serviceStartHint() string {
 	}
 }
 
+// daemonStartCommand names the command that brings the daemon up: the service
+// unit's start command when one is configured, because `gortex daemon start`
+// would run a second daemon outside the supervisor.
+func daemonStartCommand() string {
+	if serviceConfigured() {
+		return serviceStartHint()
+	}
+	return "gortex daemon start"
+}
+
 // defaultServiceActive reports whether an installed service unit currently owns
 // the daemon (unit file present AND the supervisor reports it active/loaded).
 // It short-circuits on a missing unit file so the common, unsupervised case
