@@ -49,6 +49,10 @@ type Step struct {
 // registered automatically by New; callers must not pre-register it.
 const FinalAnswerTool = "final_answer"
 
+// ErrEmptyFinalAnswer is returned when the model ends the loop with an empty
+// or whitespace-only final_answer.
+var ErrEmptyFinalAnswer = errors.New("agent: the model returned an empty final answer")
+
 // stepMaxTokens caps a single tool-call emission. A tool call is a
 // small JSON object, so this is generous.
 const stepMaxTokens = 512
@@ -175,6 +179,9 @@ func (a *Agent) Run(ctx context.Context, systemExtras, userQuestion string, maxS
 			transcript = append(transcript, Step{
 				Kind: "final", Raw: text, Tool: call.Tool, Args: call.Args,
 			})
+			if strings.TrimSpace(text) == "" {
+				return "", transcript, fmt.Errorf("step %d: %w", step, ErrEmptyFinalAnswer)
+			}
 			return text, transcript, nil
 		}
 
