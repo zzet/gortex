@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -1319,6 +1320,22 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 	go func() {
 		var r *EnrichResult
 		var e error
+		// A provider is arbitrary in-process code: a decoder panic on a
+		// malformed index must fail this pass, not take down the daemon. The
+		// deferred send guarantees the drain below always receives an outcome.
+		defer func() {
+			if rec := recover(); rec != nil {
+				m.logger.Error("semantic enrichment panicked",
+					zap.String("provider", provider.Name()),
+					zap.String("language", lang),
+					zap.String("repo", repoName),
+					zap.Any("panic", rec),
+					zap.String("stack", string(debug.Stack())),
+				)
+				e = fmt.Errorf("semantic enrichment panicked: %v", rec)
+			}
+			done <- enrichOutcome{result: r, err: e}
+		}()
 		if isContextEnricher {
 			// enrichRepoTimeout is the lazy deadline policy: the provider calls
 			// it with its post-filter candidate count to size its own context
@@ -1332,7 +1349,6 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 				return provider.Enrich(g, repoRoot)
 			})
 		}
-		done <- enrichOutcome{result: r, err: e}
 	}()
 
 	abandoned := false
