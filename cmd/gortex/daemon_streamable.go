@@ -190,6 +190,18 @@ func (d *daemonStreamableDispatcher) unbridge(sid string) {
 	d.mu.Unlock()
 }
 
+// sessionStarted mirrors the unix-socket transport's on-connect hook for
+// a streamable session: the inner dispatcher registers write as the
+// session's notification sink. SessionEnded (onSessionEnded) undoes it.
+func (d *daemonStreamableDispatcher) sessionStarted(sess *daemon.Session, write func([]byte) error) {
+	if sess == nil {
+		return
+	}
+	if hook, ok := d.inner.(daemon.SessionStartedHook); ok && hook != nil {
+		hook.SessionStarted(sess, write)
+	}
+}
+
 // onSessionEnded mirrors the unix-socket transport's defer cleanup:
 // when a streamable session is dropped (DELETE /mcp or store
 // eviction) the daemon-side bookkeeping must let go too. Wired into
@@ -255,8 +267,12 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	// transport can advertise it to clients.
 	sessionTTL := streamable.SessionIdleTTLFromEnv(0)
 	store := streamable.NewMemoryStore(sessionTTL)
+	// An idle session the store expires on its own skips the wrapper's
+	// Delete, so release its daemon session and notification sink here.
+	store.SetOnEvict(bridge.onSessionEnded)
 	wrapped := wrapStreamableStoreWithCleanup(store, bridge.onSessionEnded)
-	transport := streamable.New(streamable.Config{
+	var transport *streamable.Transport
+	transport = streamable.New(streamable.Config{
 		Dispatcher:            bridge,
 		Store:                 wrapped,
 		Logger:                logger,
@@ -267,7 +283,19 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 			// Bridge the new streamable session into the daemon's
 			// session registry up-front so the daemon-status block
 			// shows it before the first tool call lands.
-			bridge.acquire(state.ID, state.CWD)
+			sess := bridge.acquire(state.ID, state.CWD)
+			// Register it for server-initiated notifications too, the
+			// way the unix socket does on connect, so pushes reach the
+			// session's GET stream. The hook runs before initialize is
+			// dispatched, so mcp-go marks the session initialized.
+			bridge.sessionStarted(sess, func(frame []byte) error {
+				// Push drops the frame when no GET stream is open or
+				// its buffer is full; that is the stream's contract,
+				// not a dead session, so it is never reported as an
+				// error that would unbind the session's writer.
+				transport.Push(sess.ID, json.RawMessage(frame))
+				return nil
+			})
 		},
 	})
 	mux := http.NewServeMux()

@@ -99,6 +99,11 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 		totalNodesScoped = reader.NodeCount()
 	}
 
+	// The sections below are separate whole-scope passes; check between
+	// them so a cancelled call stops instead of finishing the snapshot.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// 1. Summary — language mix + node/edge counts.
 	summary := architectureSummary(scoped, inScope, totalNodesScoped, reader)
 
@@ -118,6 +123,9 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	// 4. Entry points — functions with zero in-edges that have
 	// out-edges (called by no one, calls into the system). Sorted
 	// by out-degree so the most-impactful entry points surface first.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entries := architectureEntryPoints(inScope, reader, topEntryPoints)
 
 	// 5. Processes — analysis.DiscoverProcesses output, trimmed.
@@ -133,6 +141,9 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	// 6. Cross-repo edges — rollup by (from_repo, to_repo, kind) so
 	// the architecture view shows which repos talk to which without
 	// dumping every individual call site.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	crossRepo := architectureCrossRepo(reader)
 
 	// 7. Contracts — count by type and role, plus a per-workspace
@@ -164,6 +175,9 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 		availability.markPending(out, fields...)
 	}
 	if resolution != "" {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		out["hierarchy"] = architectureHierarchy(s.graph, communities, resolution)
 	}
 
