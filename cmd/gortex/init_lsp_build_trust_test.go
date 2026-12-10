@@ -243,4 +243,12 @@ func TestConfigLSPBuildTrustCommand_AfterConfigDeleted(t *testing.T) {
 	require.NoError(t, os.Remove(cfg))
 	run("project", repo)
 	assert.Contains(t, run("status", repo), ": project", "the command writes trust into a missing file")
+
+	// The daemon's next save keeps its roster in the file the command
+	// recreated, and the trust as the command wrote it.
+	require.NoError(t, daemon.Save())
+	assert.Contains(t, run("status", repo), ": project")
+	gc, err = config.LoadGlobal(cfg)
+	require.NoError(t, err)
+	assert.NotNil(t, gc.FindRepoByPath(repo), "the roster survives the recreated file")
 }

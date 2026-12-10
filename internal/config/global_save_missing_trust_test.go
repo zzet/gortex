@@ -121,3 +121,40 @@ func TestGlobalConfigSave_DeletedFileKeepsTrustAddedSinceLoad(t *testing.T) {
 	assert.Equal(t, LSPBuildTrustProject{Root: root2, Servers: []string{"zls"}}, reloaded.LSP.BuildTrust.Projects[0])
 	assert.Equal(t, reloaded.LSP.BuildTrust, daemon.LSP.BuildTrust)
 }
+
+// A file recreated by an explicit trust command after the deletion does not
+// cost the daemon its roster: its next save keeps the roster and its other
+// settings, and the trust exactly as the command wrote it.
+func TestGlobalConfigSave_RecreatedFileKeepsRosterAndNewTrust(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	repo, root, root2 := t.TempDir(), t.TempDir(), t.TempDir()
+	daemon := seedTrustedConfig(t, path, repo, root)
+	require.NoError(t, os.Remove(path))
+
+	cli, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.NoError(t, cli.SetLSPBuildTrust(LSPBuildTrustModeProject, root2))
+	require.NoError(t, cli.Save())
+
+	require.NoError(t, daemon.Save())
+
+	reloaded, err := LoadGlobal(path)
+	require.NoError(t, err)
+	assert.NotNil(t, reloaded.FindRepoByPath(repo), "the roster is kept")
+	assert.Equal(t, "4GiB", reloaded.Daemon.MemoryLimit)
+	assert.Empty(t, reloaded.LSP.BuildTrust.Global, "the loaded global trust stays dropped")
+	require.Len(t, reloaded.LSP.BuildTrust.Projects, 1)
+	assert.Equal(t, cleanTrustRoot(root2), reloaded.LSP.BuildTrust.Projects[0].Root)
+	assert.Equal(t, reloaded.LSP.BuildTrust, daemon.LSP.BuildTrust)
+
+	// The daemon now follows the recreated file: a repository another
+	// process removes from it stays removed.
+	other, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.NoError(t, other.RemoveRepo(repo))
+	require.NoError(t, other.Save())
+	require.NoError(t, daemon.Save())
+	reloaded, err = LoadGlobal(path)
+	require.NoError(t, err)
+	assert.Nil(t, reloaded.FindRepoByPath(repo))
+}
