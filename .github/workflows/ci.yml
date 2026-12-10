@@ -97,6 +97,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    # The indexer shards list this run's artifacts to find the test binary
+    # the other shard shared.
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TEST_PARTITION: ${{ matrix.partition }}
+      TEST_TARGET: ${{ matrix.os }}
+      TEST_RACE: ${{ matrix.os == 'ubuntu-24.04' }}
+      TEST_WINDOWS: ${{ matrix.os == 'windows-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -128,17 +138,51 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-selection
+      # macOS runners have 7 GB of memory; their indexer test compile has
+      # taken from 7 to 40 minutes. Log memory, swap and paging around the
+      # build and the tests to see whether memory pressure explains it.
+      - name: Log runner memory before the build
+        if: runner.os == 'macOS'
+        run: sh scripts/ci-memory-probe.sh "before the build"
+      # Both indexer shards run the same test binary. Each compiles it while
+      # polling this run's artifacts; the first binary ready wins. A shard
+      # that finishes compiling shares its binary, and a shard that finds a
+      # shared one first stops compiling and adopts it. See docs/ci-testing.md.
+      - name: Build or adopt the shared test binary
+        id: prebuild
+        if: startsWith(matrix.partition, 'indexer:')
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: go run ./scripts/ci-test --prebuild "$RUNNER_TEMP/prebuilt"
+      - name: Share the test binary with the other shard
+        if: steps.prebuild.outputs.upload == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.prebuild.outputs.artifact }}
+          path: ${{ steps.prebuild.outputs.dir }}
+          if-no-files-found: error
+          # The other shard needs it only during this run; a rerun replaces it.
+          retention-days: 1
+          overwrite: true
+          compression-level: 1
+      - name: Log runner memory after the build
+        if: runner.os == 'macOS' && startsWith(matrix.partition, 'indexer:')
+        run: sh scripts/ci-memory-probe.sh "after the build"
       - name: Test
         id: test
         shell: bash
         env:
-          TEST_PARTITION: ${{ matrix.partition }}
-          TEST_TARGET: ${{ matrix.os }}
-          TEST_RACE: ${{ matrix.os == 'ubuntu-24.04' }}
-          TEST_WINDOWS: ${{ matrix.os == 'windows-latest' }}
           # Heavy tests run their full-scale workloads only on deep runs.
           GORTEX_TEST_DEEP: ${{ needs.plan.outputs.deep == 'true' && '1' || '0' }}
+          # The binary the prebuild step left; the time it spent comes out of
+          # the test budget. Without a usable binary the step compiles.
+          TEST_PREBUILT: ${{ steps.prebuild.outputs.dir }}
+          TEST_PREBUILD_SECONDS: ${{ steps.prebuild.outputs.seconds }}
         run: go run ./scripts/ci-test --selection test-selection.json
+      - name: Log runner memory after the tests
+        if: always() && runner.os == 'macOS'
+        run: sh scripts/ci-memory-probe.sh "after the tests"
       - name: Upload full-suite coverage
         if: matrix.os == 'ubuntu-24.04' && needs.plan.outputs.mode == 'full'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

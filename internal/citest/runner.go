@@ -41,6 +41,10 @@ type RunOptions struct {
 	Env                                    []string
 	Output                                 io.Writer
 	Budget                                 time.Duration
+	// PrebuiltDir holds the shared test binary of a sharded partition;
+	// PrebuildSpent is the time the prebuild step took from the job.
+	PrebuiltDir   string
+	PrebuildSpent time.Duration
 }
 type processResult struct {
 	code   int
@@ -49,6 +53,7 @@ type processResult struct {
 type job struct {
 	ctx             context.Context
 	root, scratch   string
+	prebuilt        string
 	env             []string
 	race, windows   bool
 	workers         int
@@ -324,28 +329,25 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	if race && !j.race {
 		suffix = "-race"
 	}
-	ext := ".test"
-	if j.windows {
-		ext += ".exe"
+	name := testBinaryName(group, suffix, j.windows)
+	flags := testBinaryFlags(race, j.race)
+	binary, sharedErr := j.sharedBinary(name, pkg, flags)
+	if sharedErr != nil {
+		if j.prebuilt != "" {
+			j.printf("%s: the shared test binary is unusable (%v); compiling instead\n", pkg, sharedErr)
+		}
+		binary = filepath.Join(j.scratch, name)
+		args := append(append([]string{"go", "test", "-c", "-o", binary}, flags...), pkg)
+		r, err := j.run(args, 0, group+suffix+"-build", j.root)
+		if err != nil {
+			return err
+		}
+		if r.code != 0 {
+			j.fail("compile "+pkg, r.output)
+			return fmt.Errorf("compile %s failed", pkg)
+		}
 	}
-	binary := filepath.Join(j.scratch, group+suffix+ext)
-	args := []string{"go", "test", "-c", "-o", binary}
-	if race {
-		args = append(args, raceFlags...)
-	}
-	if j.race {
-		args = append(args, coverFlags...)
-	}
-	args = append(args, pkg)
-	r, err := j.run(args, 0, group+suffix+"-build", j.root)
-	if err != nil {
-		return err
-	}
-	if r.code != 0 {
-		j.fail("compile "+pkg, r.output)
-		return fmt.Errorf("compile %s failed", pkg)
-	}
-	r, err = j.run([]string{binary, "-test.list", "."}, 0, group+suffix+"-census", dir)
+	r, err := j.run([]string{binary, "-test.list", "."}, 0, group+suffix+"-census", dir)
 	if err != nil {
 		return err
 	}
@@ -562,15 +564,17 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 	return nil
 }
 func partitionBudget(opts RunOptions, parts []Partition, goos string) time.Duration {
+	budget := testBudget
 	if opts.Budget != 0 {
-		return opts.Budget
-	}
-	if opts.SelectionFile != "" && opts.Target == "macos-latest" && goos == "darwin" && !opts.Race && !opts.Windows &&
+		budget = opts.Budget
+	} else if opts.SelectionFile != "" && opts.Target == "macos-latest" && goos == "darwin" && !opts.Race && !opts.Windows &&
 		len(parts) == 1 &&
 		(opts.Partition == "mcp" || parts[0].Group == darwinRacePartition || parts[0].Group == "indexer" && parts[0].Count > 1) {
-		return darwinExtendedTestBudget
+		budget = darwinExtendedTestBudget
 	}
-	return testBudget
+	// The prebuild step compiled the binary the test step used to compile
+	// inside this budget.
+	return max(budget-opts.PrebuildSpent, 0)
 }
 
 func newJob(ctx context.Context, opts RunOptions, planner *Planner) (*job, error) {
@@ -611,7 +615,7 @@ func newJob(ctx context.Context, opts RunOptions, planner *Planner) (*job, error
 	if output == nil {
 		output = os.Stdout
 	}
-	return &job{ctx: ctx, root: planner.Root, scratch: scratch, env: env, race: opts.Race, windows: opts.Windows, workers: opts.Workers, deadline: time.Now().Add(opts.Budget), stdout: output, durations: map[string]float64{}}, nil
+	return &job{ctx: ctx, root: planner.Root, scratch: scratch, prebuilt: opts.PrebuiltDir, env: env, race: opts.Race, windows: opts.Windows, workers: opts.Workers, deadline: time.Now().Add(opts.Budget), stdout: output, durations: map[string]float64{}}, nil
 }
 func RunPartition(ctx context.Context, opts RunOptions) (report Report, err error) {
 	policy, err := LoadPolicy()
