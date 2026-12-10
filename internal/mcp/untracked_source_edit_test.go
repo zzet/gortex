@@ -29,7 +29,7 @@ func TestEditToExcludedPathSettlesWithoutReindexingParent(t *testing.T) {
 	root := filepath.Join(dir, "repo")
 	require.NoError(t, os.Mkdir(root, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package fixture\n\nfunc Main() {}\n"), 0o600))
-	excludedDir := filepath.Join(root, "node_modules", "dep")
+	excludedDir := filepath.Join(root, "dist", "dep")
 	require.NoError(t, os.MkdirAll(excludedDir, 0o700))
 	excluded := filepath.Join(excludedDir, "dep.go")
 	require.NoError(t, os.WriteFile(excluded, []byte("package dep\n\nfunc Original() {}\n"), 0o600))
@@ -47,7 +47,7 @@ func TestEditToExcludedPathSettlesWithoutReindexingParent(t *testing.T) {
 	registerMCPFixtureRepos(t, multi, configManager)
 	prefix := multi.RepoForFile(excluded)
 	require.NotEmpty(t, prefix, "the excluded file lies under the tracked root")
-	require.Nil(t, store.GetNode(prefix+"/node_modules/dep/dep.go::Original"), "the repository never indexed the excluded file")
+	require.Nil(t, store.GetNode(prefix+"/dist/dep/dep.go::Original"), "the repository never indexed the excluded file")
 
 	srv := NewServer(query.NewEngine(store), store, nil, nil, zap.NewNop(), nil, MultiRepoOptions{
 		ConfigManager: configManager,
