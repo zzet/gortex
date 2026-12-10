@@ -311,7 +311,12 @@ func TestSelectionMainManualOverridesDependabotAndExplicitEmpty(t *testing.T) {
 		event.Base = f.base
 		event.Head = head
 		m, err := f.planner.Plan(t.Context(), event)
-		if err != nil || m.Mode != "full" || !m.MacOS.Selected || len(m.Matrix.Include) != fullRows(t, true) {
+		// A plain push is full without the deep-only macOS race job.
+		want, deep := fullRows(t, true), event.Name != "push"
+		if !deep {
+			want--
+		}
+		if err != nil || m.Mode != "full" || m.Deep != deep || !m.MacOS.Selected || len(m.Matrix.Include) != want {
 			t.Fatalf("override %+v: %+v %v", event, m, err)
 		}
 	}

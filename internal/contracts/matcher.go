@@ -89,7 +89,12 @@ func Match(reg *Registry) MatchResult {
 		seen[key] = struct{}{}
 		cons := consumers[key]
 		if len(cons) == 0 {
-			result.OrphanProviders = append(result.OrphanProviders, provs...)
+			for _, p := range provs {
+				if isOptionalProvider(p) {
+					continue
+				}
+				result.OrphanProviders = append(result.OrphanProviders, p)
+			}
 			continue
 		}
 		for _, consumer := range cons {
@@ -107,16 +112,46 @@ func Match(reg *Registry) MatchResult {
 		if _, ok := seen[key]; ok {
 			continue
 		}
-		// No provider in this bucket — every consumer is orphaned.
+		// No provider in this bucket — every consumer is orphaned, except
+		// optional consumers that carry an inline fallback default.
 		// Orphan, never pair across the boundary even when an
 		// ID-equivalent exists in a sibling workspace.
-		result.OrphanConsumers = append(result.OrphanConsumers, cons...)
+		for _, c := range cons {
+			if isOptionalConsumer(c) {
+				continue
+			}
+			result.OrphanConsumers = append(result.OrphanConsumers, c)
+		}
 	}
 
 	joinRPCCanonical(&result)
 	joinTRPCCanonical(&result)
 
 	return result
+}
+
+// isOptionalProvider reports whether a provider was extracted as an optional
+// declaration (e.g. a commented `# VAR=value` line in `.env.example`). Such
+// providers still pair with consumers in Matched, but do not raise an
+// orphan-provider warning when unused.
+func isOptionalProvider(c Contract) bool {
+	if c.Meta == nil {
+		return false
+	}
+	opt, _ := c.Meta["optional"].(bool)
+	return opt
+}
+
+// isOptionalConsumer reports whether a consumer carries an inline fallback
+// default (e.g. `os.getenv("X", d)`, `process.env.X ?? d`). Such consumers
+// still pair with providers in Matched and appear in Registry listings, but
+// cannot fail when unset and so are excluded from orphan-consumer reports.
+func isOptionalConsumer(c Contract) bool {
+	if c.Meta == nil {
+		return false
+	}
+	hasDefault, _ := c.Meta["has_default"].(bool)
+	return hasDefault
 }
 
 // isRPCFamily reports whether a contract belongs to the RPC IDL

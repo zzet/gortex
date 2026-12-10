@@ -52,6 +52,18 @@ type ContextFileBatchEnricher interface {
 	EnrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot string, filePaths []string) (*EnrichResult, error)
 }
 
+// FileBatchExportPreparer is an optional capability of a file-batch provider:
+// it compiles whatever the provider's later file load reads from a build cache
+// (for Go, the dependencies' export data) without loading types or writing any
+// graph state. Manager.EnrichStartupFilesContext runs it under its own deadline
+// before the binding pass, so a cold build cache does not use up the binding
+// pass's semantic.timeout_seconds window. An implementation must not take the
+// compiler admission its binding loads use: the manager runs one preparation
+// at a time under its own slot, and other loads must not wait behind it.
+type FileBatchExportPreparer interface {
+	PrepareFileExportsContext(ctx context.Context, repoPrefix, repoRoot string, filePaths []string) error
+}
+
 // RepoScopedProvider is an optional interface a Provider MAY implement to
 // receive the repo prefix of the enrichment root alongside the root path.
 // In a multi-repo daemon the shared graph holds file nodes from every

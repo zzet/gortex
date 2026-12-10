@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -31,6 +32,7 @@ func TestEditAcknowledgementMarksOnlyPostAwaitFormatting(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "published", true: "cancelled"}[cancelled], func(t *testing.T) {
 			s := newMutationServer()
+			s.editAckMode = config.EditAckFull
 			spy := &interactiveReadStoreSpy{Store: graph.New(), entered: make(chan struct{})}
 			s.graph = spy
 			path := filepath.Join(t.TempDir(), "edited.txt")

@@ -12,6 +12,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
@@ -20,6 +21,7 @@ import (
 
 func TestScaffoldAdmitsOneFinalFileBeforeUnlockedPublicationWait(t *testing.T) {
 	s, root := setupTestServer(t)
+	s.editAckMode = config.EditAckFull
 	path := filepath.Join(root, "main.go")
 	publications := make(chan indexer.MutationResult, 1)
 	watcher := &renameFrontierWatcher{mutationTestWatcher: mutationTestWatcher{done: publications}, announced: make(chan []string, 1)}
@@ -160,6 +162,7 @@ func TestScaffoldUsesTheRequestedReaderInsteadOfCanonicalGraph(t *testing.T) {
 
 func TestOverlayDiskMergeAdmitsWholeFrontierBeforeUnlockedWait(t *testing.T) {
 	s, session, _, first, second, ctx := branchBootstrap(t)
+	s.editAckMode = config.EditAckFull
 	_, _ = invokeTool(t, s, ctx, "overlay_fork", map[string]any{"name": "queued-writer", "activate": true})
 	cohort := map[string]string{first: "package main\nfunc Target() {}\nfunc AddedTarget() {}\n", second: "package main\nfunc Caller() { Target() }\nfunc AddedCaller() {}\n"}
 	for path, body := range cohort {

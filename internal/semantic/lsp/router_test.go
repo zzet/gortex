@@ -755,3 +755,42 @@ func TestRouter_AcquireSpecWorkspace_ReleaseIsPerAcquisition(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, release, "a failed acquisition pins nothing")
 }
+
+// TestRouter_SpecForExtensionWorkspace_SkipsRefusedAndDisabled pins the
+// router's choice for a file: a server GORTEX_LSP_DISABLE left out, or one
+// the build trust gate refuses in the file's workspace, gives the file to
+// the next registered server for its extension.
+func TestRouter_SpecForExtensionWorkspace_SkipsRefusedAndDisabled(t *testing.T) {
+	cfg := clearBuildTrustEnv(t)
+	trusted, other := t.TempDir(), t.TempDir()
+	trustInUserConfig(t, cfg, "    projects:\n      - root: "+trusted+"\n        servers: [pyrefly]\n")
+
+	newRouter := func(disabled map[string]bool) *Router {
+		r := NewRouter(other, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+		r.availMu.Lock()
+		r.avail["pyright"] = false
+		r.avail["pyrefly"] = true
+		r.avail["ty"] = true
+		r.availMu.Unlock()
+		r.RegisterAvailable(disabled)
+		return r
+	}
+
+	r := newRouter(nil)
+	assert.Equal(t, "pyrefly", r.SpecForExtensionWorkspace(".py", trusted).Name,
+		"pyrefly trusted for this project keeps outranking ty")
+	assert.Equal(t, "ty", r.SpecForExtensionWorkspace(".py", other).Name,
+		"untrusted pyrefly falls through to ty")
+	assert.Equal(t, "ty", r.SpecForExtensionWorkspace(".py", "").Name,
+		"an empty workspace is the router's default one")
+	assert.False(t, r.SpecBuildTrustOff("pyrefly", trusted))
+	assert.True(t, r.SpecBuildTrustOff("pyrefly", other))
+	assert.False(t, r.SpecBuildTrustOff("ty", other), "ty has no build trust gate")
+	assert.Nil(t, r.SpecForExtensionWorkspace(".unknown_ext", other))
+
+	r = newRouter(map[string]bool{"pyrefly": true})
+	assert.Equal(t, "ty", r.SpecForExtensionWorkspace(".py", trusted).Name,
+		"a disabled pyrefly is skipped even where it is trusted")
+	assert.False(t, r.SpecBuildTrustOff("pyrefly", other), "an unregistered spec is never reported refused")
+}

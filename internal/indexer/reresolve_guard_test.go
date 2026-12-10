@@ -12,26 +12,33 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// TestCountResolvedFileEdges proves the resolved-edge count excludes stub
-// (`unresolved::`) targets — the signal countFileEdges cannot give, since an
-// edge demoted from a concrete target to a stub keeps the incident-edge total
-// identical.
-func TestCountResolvedFileEdges(t *testing.T) {
-	idx, _, _ := newToggleIndexer(t)
-	g := idx.graph
-	g.AddBatch([]*graph.Node{
-		{ID: "a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "a.go"},
-		{ID: "a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "a.go"},
-	}, []*graph.Edge{
-		{From: "a.go::Foo", To: "b.go::Bar", Kind: graph.EdgeCalls, FilePath: "a.go"},
-		{From: "a.go::Foo", To: "unresolved::Baz", Kind: graph.EdgeCalls, FilePath: "a.go"},
+func TestCountPointFileEdges(t *testing.T) {
+	file := &graph.Node{ID: "a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "a.go"}
+	foo := &graph.Node{ID: "a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "a.go"}
+	gone := &graph.Node{ID: "a.go::Gone", Kind: graph.KindFunction, Name: "Gone", FilePath: "a.go"}
+	bar := &graph.Node{ID: "b.go::Bar", Kind: graph.KindFunction, Name: "Bar", FilePath: "b.go"}
+	g := graph.New()
+	g.AddBatch([]*graph.Node{file, foo, gone, bar}, []*graph.Edge{
+		{From: foo.ID, To: bar.ID, Kind: graph.EdgeCalls, FilePath: "a.go"},
+		{From: foo.ID, To: "unresolved::Baz", Kind: graph.EdgeCalls, FilePath: "a.go"},
+		{From: foo.ID, To: gone.ID, Kind: graph.EdgeCalls, FilePath: "a.go"},
+		{From: bar.ID, To: foo.ID, Kind: graph.EdgeCalls, FilePath: "b.go"},
+		{From: bar.ID, To: gone.ID, Kind: graph.EdgeCalls, FilePath: "b.go"},
+		{From: bar.ID, To: file.ID, Kind: graph.EdgeReferences, FilePath: "b.go"},
 	})
 
-	w, err := NewWatcher(idx, config.WatchConfig{Enabled: true}, zap.NewNop())
-	require.NoError(t, err)
+	before := countPointFileEdges(g, g.GetFileNodes("a.go"), true)
+	assert.Equal(t, 6, before.incident, "count an intra-file edge once")
+	assert.Equal(t, 2, before.resolvedOutgoing, "do not credit an unresolved target")
+	assert.Equal(t, map[string]int{foo.ID: 1, gone.ID: 2}, before.incoming)
 
-	assert.Equal(t, 1, w.countResolvedFileEdges(g.GetFileNodes("a.go")),
-		"only the resolved out-edge counts; the unresolved stub does not")
+	updated := graph.New()
+	updated.AddBatch([]*graph.Node{file, foo, bar}, nil)
+	freshNodes := updated.GetFileNodes("a.go")
+	after := countPointFileEdges(updated, freshNodes, true)
+	oldRefs, newRefs := incomingRegressionForSurvivors(before.incoming, after.incoming, freshNodes)
+	assert.Equal(t, 1, oldRefs, "do not charge deleted definitions' callers as regressions")
+	assert.Zero(t, newRefs, "a surviving definition can lose its last incoming edge")
 }
 
 // TestGuardResolvedEdgeRegression covers the F4.1 shape-degradation guard: a

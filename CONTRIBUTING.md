@@ -151,7 +151,9 @@ macOS-sensitive path (darwin-specific or cgo Go files, `internal/platform`,
 path keys, the file watcher, daemon start and socket code, native sources,
 `go.mod`/`go.sum`, or the CI workflows and scripts) or carries the `ci:macos`
 label. The macOS build runs on every PR, and pushes to `main` always run the
-full macOS matrix. Other labels do not start CI work.
+macOS test partitions. A plain push to `main` leaves the macOS watcher race job
+and the bench harness tests to the nightly run; `ci:full`, manual runs and the
+nightly run include them. Other labels do not start CI work.
 
 Additional workflows cover security scanning, the install script, init smoke
 tests, and skill drift.
