@@ -128,3 +128,122 @@ func TestDeferredGoModDrainOutsideBatchOrdersAgainstUntrack(t *testing.T) {
 		t.Errorf("untracked repository a has node %s (%s) after the drain", node.ID, node.Kind)
 	}
 }
+
+// RetryStartupResolve holds the batch gate's write side for its whole pass,
+// and its master resolve runs the deferred go.mod drain inside that hold. Each
+// repository's drain step must take only its lane: taking batch admission
+// would wait on the retry's own write side forever. A lane reserved for an
+// untrack is skipped, and the untrack purges after the retry releases the gate.
+func TestRetryStartupResolveDrainsGoModUnderItsGateHold(t *testing.T) {
+	// A regressed retry stays wedged holding the gate and the process-wide
+	// reachability topology writer, with no way to interrupt it. Later cases
+	// would wait on that writer, and closing the fixture would wait on the
+	// gate, so a wedge skips both instead of hanging until the test timeout.
+	wedged := false
+	for _, tc := range []struct {
+		name    string
+		untrack bool
+	}{
+		{name: "drains every repository"},
+		{name: "skips lane reserved for untrack", untrack: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if wedged {
+				t.Skip("an earlier case left a startup resolve retry wedged")
+			}
+			f := newLifecycleFixture(t)
+			t.Cleanup(func() {
+				if !wedged {
+					f.close()
+				}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			entries := goModUntrackRepos(t, f)
+
+			f.mi.BeginParallelBatch()
+			defer func() {
+				if !wedged {
+					f.mi.ResetBatch()
+				}
+			}()
+			for _, name := range []string{"a", "b"} {
+				_, err := f.mi.TrackRepoCtx(ctx, entries[name])
+				require.NoError(t, err)
+				require.False(t, hasGoModDependency(f, name), "%s's go.mod drain must still be pending", name)
+			}
+
+			var drained []string
+			beforeDeferredGoModWrite = func(prefix string) { drained = append(drained, prefix) }
+			t.Cleanup(func() { beforeDeferredGoModWrite = nil })
+			var untrackErr error
+			untrackDone := make(chan struct{})
+			if tc.untrack {
+				preview, err := f.lc.PreviewUntrack(ctx, entries["a"].Path)
+				require.NoError(t, err)
+				afterDeferredGoModSnapshot = func() {
+					go func() {
+						defer close(untrackDone)
+						_, untrackErr = f.lc.ApplyConfirmedUntrack(ctx, preview)
+					}()
+					// The reservation takes no gate, so it lands while the
+					// retry holds the write side; the purge then waits for it.
+					// This runs on the retry's goroutine: report, don't FailNow.
+					c := f.mi.existingRepositoryMutationCoordinator("a")
+					for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+						c.mu.Lock()
+						reserved := c.untrackAdmission != nil
+						c.mu.Unlock()
+						if reserved {
+							return
+						}
+						if time.Now().After(deadline) {
+							t.Error("untrack did not reserve a's lane")
+							return
+						}
+					}
+				}
+				t.Cleanup(func() { afterDeferredGoModSnapshot = nil })
+			} else {
+				close(untrackDone)
+			}
+
+			retried := make(chan error, 1)
+			go func() { retried <- f.mi.RetryStartupResolve(ctx, true) }()
+			select {
+			case err := <-retried:
+				require.NoError(t, err)
+			case <-time.After(20 * time.Second):
+				wedged = true
+				t.Fatal("startup resolve retry deadlocked on its own batch gate hold in the go.mod drain")
+			}
+			select {
+			case <-untrackDone:
+			case <-ctx.Done():
+				t.Fatal("untrack did not finish after the startup resolve retry released the gate")
+			}
+			require.NoError(t, untrackErr)
+
+			require.True(t, hasGoModDependency(f, "b"), "the retry drains b's go.mod")
+			if !tc.untrack {
+				require.Equal(t, []string{"a", "b"}, drained)
+				require.True(t, hasGoModDependency(f, "a"), "the retry drains a's go.mod")
+				return
+			}
+			require.Equal(t, []string{"b"}, drained, "the retry must skip the lane reserved for the untrack")
+			require.Nil(t, f.mi.GetMetadata("a"))
+			for _, node := range f.store.GetRepoNodes("a") {
+				t.Errorf("untracked repository a has node %s (%s) after the retry", node.ID, node.Kind)
+			}
+		})
+	}
+}
+
+func hasGoModDependency(f *lifecycleFixture, name string) bool {
+	for _, node := range f.store.GetRepoNodes(name) {
+		if strings.Contains(node.ID, "github.com/foo/"+name+"dep") {
+			return true
+		}
+	}
+	return false
+}

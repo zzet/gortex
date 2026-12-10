@@ -46,7 +46,7 @@ var extractorVersions = map[string]int{
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"python":     3,                                      // each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename (was: decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
-	"go":         9,                                      // a method's named receiver and named results get their own nodes; a function-local var x is no package variable (was: grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets)
+	"go":         10,                                     // re-derive go-types output: constants of an iota block map to their enum-member nodes, so their uses are linked (was: a method's named receiver and named results get their own nodes; a function-local var x is no package variable (was: grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets))
 	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
@@ -95,7 +95,7 @@ var extractorVersions = map[string]int{
 // output. Record the language's new version here in the same change that
 // raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go": 9,
+	"go": 10, // go-types links the uses of iota-block constants
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language

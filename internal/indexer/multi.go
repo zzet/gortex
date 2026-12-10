@@ -3567,6 +3567,9 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string) (*IndexResult, error) {
 
 		IsWorktree: meta.IsWorktree,
 	}
+	// The replaced indexer's deferred enrichment may still be running; the
+	// new one shares its fence, so a later untrack withdraws both passes.
+	idx.inheritDeferredEnrichFence(oldIdx)
 	mi.indexers[repoPrefix] = idx
 	mi.mu.Unlock()
 	installed = true

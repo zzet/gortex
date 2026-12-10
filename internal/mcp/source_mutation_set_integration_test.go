@@ -19,6 +19,9 @@ import (
 // control. It uses real physical commits, one real set admission, the actual
 // parser/executor, and the existing status renderer. It claims no strict P/B.
 func TestMutationSetPhysicalOwnersReachActualSharedExecutorStatus(t *testing.T) {
+	// The write would hand its parse to the patch, which then never enters
+	// the held parser; make the patch parse as it does without a handoff.
+	t.Cleanup(indexer.SuspendProjectedHandoffs())
 	extractor := &movePhysicalStatusExtractor{Extractor: languages.NewGoExtractor(), entered: make(chan struct{}, 16), release: make(chan struct{})}
 	registry := parser.NewRegistry()
 	registry.Register(extractor)

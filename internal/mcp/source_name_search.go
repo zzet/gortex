@@ -101,8 +101,17 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 	if paths := s.resolvePathFilter(req, fq); len(paths) > 0 {
 		nodes = applyPathFilter(nodes, paths)
 	}
+	// Parameters and locals carry the name they bind, so a bare name matches
+	// every one of them: they follow the declarations, as in ranked search,
+	// unless the query spells a binding ID.
+	demoteBindings := !strings.Contains(query, "#")
 	sort.SliceStable(nodes, func(i, j int) bool {
 		a, b := nodes[i], nodes[j]
+		if demoteBindings {
+			if bindA, bindB := graph.IsBindingKind(a.Kind), graph.IsBindingKind(b.Kind); bindA != bindB {
+				return bindB
+			}
+		}
 		exactA := strings.EqualFold(a.Name, query) || strings.EqualFold(a.QualName, query) || strings.EqualFold(a.RetrievalMetadata().QualName, query)
 		exactB := strings.EqualFold(b.Name, query) || strings.EqualFold(b.QualName, query) || strings.EqualFold(b.RetrievalMetadata().QualName, query)
 		if exactA != exactB {

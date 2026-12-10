@@ -1233,12 +1233,26 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 	// match a literal Name (the combined-OR fan-out's concatenated bag
 	// of expansion terms, for example) — saves the query round-trip
 	// that would unconditionally return zero rows.
+	//
+	// Every declaration of the name is spliced, but only enough bindings
+	// (parameters, receivers, locals) to fill the lane: a common name such
+	// as err matches thousands of them, and loading and reranking them all
+	// cost hundreds of milliseconds for a list that keeps 60. A capped
+	// splice means the lane already has more exact matches than it can
+	// show, so the substring fallback below must not fire.
+	bindingsCapped := false
 	if !opts.SkipExactNameSplice {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		findNameStart := time.Now()
-		nameMatches, err := graph.FindNodesByNameScopedContext(readCtx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow})
+		bindingLimit := max(minSplicedBindings, laneLimit-len(cands))
+		// The cap counts only bindings the lane can show: path and node
+		// filters run before it, or out-of-scope bindings fill the cap and
+		// suppress the fallback while the scoped list stays short.
+		filter := graph.NameBindingFilter{PathPrefixes: opts.SearchPathPrefixes, Accept: opts.SearchNodeFilter}
+		nameMatches, capped, err := graph.FindNodesByNameBindingCappedContext(readCtx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow}, filter, bindingLimit)
+		bindingsCapped = capped
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -1272,7 +1286,7 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 	// (10M+ symbols, hundreds of MB of nodes per query). We over-fetch
 	// by a small slack factor so dedup against existing cands still
 	// leaves room to fill `laneLimit`.
-	if len(cands) < laneLimit {
+	if len(cands) < laneLimit && !bindingsCapped {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -1324,6 +1338,11 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 }
 
 const substringSearchPageSize = 256
+
+// minSplicedBindings is the fewest same-named bindings the exact-name splice
+// keeps when the lane is already full, so a name declared nowhere still
+// lists some of its parameters and locals next to the text hits.
+const minSplicedBindings = 10
 
 type substringCandidate struct {
 	id      string
