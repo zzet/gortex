@@ -10,6 +10,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -23,6 +24,7 @@ func TestMoveAndInlineAdmitWholeFrontierBeforeWaiting(t *testing.T) {
 				args = map[string]any{"id": "pkg/a.go::GetX", "format": "json"}
 			}
 			s, root := setupMoveInlineRepo(t, files)
+			s.editAckMode = config.EditAckFull
 			s.ToolCallTimeout = -1
 			s.mutationReindexWait = time.Minute
 			publications := make(chan indexer.MutationResult, 2)

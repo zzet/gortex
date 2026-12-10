@@ -490,6 +490,11 @@ func (s *resolveLockSlices) with(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	release, ok := semantic.BeginApply(ctx)
+	if !ok {
+		return semantic.ErrApplyWithdrawn
+	}
+	defer release()
 	return fn()
 }
 
@@ -1316,10 +1321,16 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	}
 
 	// Binding rows are a compact compiler projection. Their repository-scoped
-	// replacement is atomic and serialized by the store's own write gate.
+	// replacement is atomic and serialized by the store's own write gate. It
+	// runs inside the pass's apply fence: a repository withdrawn for removal
+	// must not get its rows back after the purge.
 	if writer, ok := g.(graph.SemanticBindingTypeWriter); ok {
-		if err := writer.ReplaceSemanticBindingTypes(repoPrefix, bindings); err != nil {
-			return nil, fmt.Errorf("persist semantic binding types: %w", err)
+		var bindErr error
+		if !semantic.AdmitApply(ctx, func() { bindErr = writer.ReplaceSemanticBindingTypes(repoPrefix, bindings) }) {
+			return nil, semantic.ErrApplyWithdrawn
+		}
+		if bindErr != nil {
+			return nil, fmt.Errorf("persist semantic binding types: %w", bindErr)
 		}
 	}
 	// A cancellation after the atomic SQLite replace may leave these compact,
@@ -1637,43 +1648,13 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 	}
 	defer release()
 
-	absRoot, err := filepath.Abs(repoRoot)
+	absRoot, requestedFiles, absFiles, fileLoadDir, err := partialLoadFiles(repoPrefix, repoRoot, filePaths)
 	if err != nil {
-		return nil, fmt.Errorf("absolute path: %w", err)
+		return nil, err
 	}
-
-	prefix := normalizeRelPath(repoPrefix)
-	seen := make(map[string]struct{}, len(filePaths))
-	requestedFiles := make([]string, 0, len(filePaths))
-	for _, filePath := range filePaths {
-		graphPath := normalizeRelPath(filePath)
-		if graphPath == "" {
-			continue
-		}
-		if _, ok := seen[graphPath]; ok {
-			continue
-		}
-		seen[graphPath] = struct{}{}
-		requestedFiles = append(requestedFiles, graphPath)
-	}
-	sort.Strings(requestedFiles)
 	if len(requestedFiles) == 0 {
 		return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
 	}
-
-	absFiles := make([]string, 0, len(requestedFiles))
-	for _, graphPath := range requestedFiles {
-		relPath := graphPath
-		if prefix != "" {
-			relPath = strings.TrimPrefix(relPath, prefix+"/")
-		}
-		absFiles = append(absFiles, filepath.Join(absRoot, filepath.FromSlash(relPath)))
-	}
-	// The patterns are absolute, but Dir still selects the module whose
-	// build list resolves them: a repository whose module lives in a
-	// subdirectory resolves nothing from the root. absRoot remains the
-	// relativization base for graph paths.
-	fileLoadDir, _ := goLoadDir(absRoot)
 	var (
 		pkgs []*packages.Package
 		fset = token.NewFileSet()
@@ -1724,8 +1705,12 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 	rows = filtered
 	_, persistentBindings := g.(graph.SemanticBindingTypeStore)
 	if writer, ok := g.(graph.SemanticBindingTypeWriter); ok {
-		if err := writer.ReplaceSemanticBindingTypesForFiles(repoPrefix, loadedFiles, rows); err != nil {
-			return nil, fmt.Errorf("persist semantic binding types for %d files: %w", len(loadedFiles), err)
+		var bindErr error
+		if !semantic.AdmitApply(ctx, func() { bindErr = writer.ReplaceSemanticBindingTypesForFiles(repoPrefix, loadedFiles, rows) }) {
+			return nil, semantic.ErrApplyWithdrawn
+		}
+		if bindErr != nil {
+			return nil, fmt.Errorf("persist semantic binding types for %d files: %w", len(loadedFiles), bindErr)
 		}
 	}
 	if !persistentBindings {
@@ -1736,6 +1721,52 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		Language:   "go",
 		DurationMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// partialLoadFiles normalizes a partial load's graph paths: it returns the
+// repository's absolute root, the deduplicated sorted graph paths, their
+// absolute files, and the directory the load runs from. The partial binding
+// pass and its startup export preparation share it so both load the same
+// packages.
+func partialLoadFiles(repoPrefix, repoRoot string, filePaths []string) (absRoot string, requestedFiles, absFiles []string, loadDir string, err error) {
+	absRoot, err = filepath.Abs(repoRoot)
+	if err != nil {
+		return "", nil, nil, "", fmt.Errorf("absolute path: %w", err)
+	}
+
+	prefix := normalizeRelPath(repoPrefix)
+	seen := make(map[string]struct{}, len(filePaths))
+	requestedFiles = make([]string, 0, len(filePaths))
+	for _, filePath := range filePaths {
+		graphPath := normalizeRelPath(filePath)
+		if graphPath == "" {
+			continue
+		}
+		if _, ok := seen[graphPath]; ok {
+			continue
+		}
+		seen[graphPath] = struct{}{}
+		requestedFiles = append(requestedFiles, graphPath)
+	}
+	sort.Strings(requestedFiles)
+	if len(requestedFiles) == 0 {
+		return absRoot, requestedFiles, nil, "", nil
+	}
+
+	absFiles = make([]string, 0, len(requestedFiles))
+	for _, graphPath := range requestedFiles {
+		relPath := graphPath
+		if prefix != "" {
+			relPath = strings.TrimPrefix(relPath, prefix+"/")
+		}
+		absFiles = append(absFiles, filepath.Join(absRoot, filepath.FromSlash(relPath)))
+	}
+	// The patterns are absolute, but Dir still selects the module whose
+	// build list resolves them: a repository whose module lives in a
+	// subdirectory resolves nothing from the root. absRoot remains the
+	// relativization base for graph paths.
+	loadDir, _ = goLoadDir(absRoot)
+	return absRoot, requestedFiles, absFiles, loadDir, nil
 }
 
 // partialLoadPatterns returns the go/packages patterns of a partial load of

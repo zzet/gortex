@@ -214,6 +214,7 @@ func (c *repositoryMutationCoordinator) drain() {
 			batchMutationGate.RLock()
 		}
 		c.noteLaneWait(-1, 1)
+		waitingSince := time.Now()
 		<-c.lane
 
 		c.mu.Lock()
@@ -237,7 +238,7 @@ func (c *repositoryMutationCoordinator) drain() {
 		readRepairExecutor := c.readRepairExecutor
 		outputGeneration := c.outputGeneration
 		authorityRequired := c.authorityRequired
-		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, true)
+		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, waitingSince)
 		c.laneTelemetry.tenant.batch = &repositoryLaneBatch{requests: len(waiters), paths: len(paths), full: paths == nil}
 		c.mu.Unlock()
 
@@ -376,10 +377,17 @@ func (c *repositoryMutationCoordinator) runExclusiveFor(ctx context.Context, hol
 	return c.runExclusiveMode(ctx, true, holder, fn)
 }
 
-// runExclusiveLaneOnly acquires only the stable repository lane. A multi-repo
-// transition uses it recursively in sorted-prefix order, then acquires the one
-// shared batch gate after every lane is held. Calling runExclusive there would
-// nest batch read locks and can deadlock behind a queued transition writer.
+// runExclusiveLaneOnly acquires only the stable repository lane, for a caller
+// that already holds the shared batch gate, or (via withRepositoryMutationLanes)
+// never takes it. A multi-repo transition takes the gate's read side first,
+// then each lane recursively in sorted-prefix order
+// (withRepositoryMutationLanes). A topology batch member and the startup
+// resolve retry's go.mod drain run under the gate's write side, held by the
+// batch or by the retry itself, and take no batch admission before the lane
+// (goModGateHeld in runDeferredGoModAdmitted). Calling runExclusive in either
+// case would take the read side again: nested read locks can deadlock behind
+// a queued transition writer, and a read lock under the caller's own write
+// side never returns.
 func (c *repositoryMutationCoordinator) runExclusiveLaneOnly(ctx context.Context, fn func() error) error {
 	return c.runExclusiveMode(ctx, false, "", fn)
 }
@@ -467,6 +475,7 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	}
 
 	c.noteLaneWait(-1, 1)
+	waitingSince := time.Now()
 	laneTiming := beginCanonicalLaneWait(ctx)
 	select {
 	case <-ctx.Done():
@@ -475,7 +484,7 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	case <-c.lane:
 		laneTiming.canonicalLaneAcquired()
 	}
-	c.beginLaneTenure(holder, true)
+	c.beginLaneTenure(holder, waitingSince)
 	defer func() {
 		c.endLaneTenure()
 		c.lane <- struct{}{}
@@ -692,7 +701,9 @@ func (mi *MultiIndexer) withRepositoryOutputGenerationSource(
 
 // withRepositoryMutationLanes acquires a deterministic set of stable lanes.
 // The caller must already hold the shared batch gate's read side so batch
-// admission precedes every lane. Recursive defers release lanes in reverse
+// admission precedes every lane, or hold no part of the gate at all and never
+// take it under these lanes, as the contract baseline does (see
+// reconcilePrimaryContractBaseline). Recursive defers release lanes in reverse
 // order, preserving the global sorted-prefix lock order on every exit path.
 func (mi *MultiIndexer) withRepositoryMutationLanes(
 	ctx context.Context,
@@ -798,7 +809,7 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		c.finishWork()
 		return nil, false
 	}
-	c.beginLaneTenure(holder, false)
+	c.beginLaneTenure(holder, time.Time{})
 	return func() {
 		c.endLaneTenure()
 		c.lane <- struct{}{}
@@ -2298,17 +2309,17 @@ func (idx *Indexer) withOutputGenerationSource(
 // Complete; that residual case is the reporting half, and its caller gets the
 // refusal so the work is retried rather than reported as fulfilled.
 func runUnderOutputReceipt(receipt *OutputMutationReceipt, fn func() error) error {
+	// Release the source gate even when the caller recovers a storage panic.
+	// Abandon is a no-op after Complete settles the receipt.
+	defer receipt.Abandon()
 	if fn == nil {
-		receipt.Abandon()
 		return nil
 	}
 	if receipt.Superseded() {
-		receipt.Abandon()
 		return fmt.Errorf("%w: entry %q owner %q generation %d was taken over before its payload started",
 			ErrOutputMutationReceiptSuperseded, receipt.Entry(), receipt.Target().OwnerKey, receipt.Target().Generation)
 	}
 	if err := fn(); err != nil {
-		receipt.Abandon()
 		return err
 	}
 	return receipt.Complete()

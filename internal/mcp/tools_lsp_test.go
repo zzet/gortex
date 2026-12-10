@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -325,5 +327,61 @@ func TestLSPEnrichmentCapabilityNamesWhatWasNotServed(t *testing.T) {
 	}
 	if got := lspEnrichmentCapability(EnrichProducerSemanticType); got != graphview.CapLSPHover {
 		t.Fatalf("semantic type annotates %q, want %q", got, graphview.CapLSPHover)
+	}
+}
+
+// TestLSPProviderSelectionSkipsRefusedServer pins the LSP tools' server
+// choice for a Python file: an installed pyrefly that the build trust gate
+// refuses in the file's workspace, or that GORTEX_LSP_DISABLE leaves out,
+// hands the file to ty.
+func TestLSPProviderSelectionSkipsRefusedServer(t *testing.T) {
+	bin := t.TempDir()
+	for _, name := range []string{"pyrefly", "ty"} {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv(lsp.PyreflyTrustBuildEnv, "")
+	t.Setenv(lsp.TrustAllBuildsEnv, "")
+	root := t.TempDir()
+	file := filepath.Join(root, "main.py")
+	if err := os.WriteFile(file, []byte("print(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The fixture binaries cannot start, so the start error names the
+	// server the selection captured.
+	selected := func(disabled map[string]bool) string {
+		t.Helper()
+		router := lsp.NewRouter(root, zap.NewNop())
+		router.RegisterAvailable(disabled)
+		mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+		mgr.SetLSPRouter(router)
+		t.Cleanup(func() { _ = mgr.Close() })
+		srv := &Server{semanticMgr: mgr}
+		start, _, err := srv.lspProviderStartForPath(file)
+		if err != nil {
+			t.Fatalf("select candidate: %v", err)
+		}
+		if _, _, err = start(); err == nil {
+			t.Fatal("an empty fixture binary started")
+		}
+		return err.Error()
+	}
+
+	if got := selected(nil); !strings.HasPrefix(got, "router spawn ty:") {
+		t.Errorf("untrusted pyrefly: got %q, want ty", got)
+	}
+	t.Setenv(lsp.PyreflyTrustBuildEnv, "1")
+	if got := selected(nil); !strings.HasPrefix(got, "router spawn pyrefly:") {
+		t.Errorf("trusted pyrefly: got %q, want pyrefly", got)
+	}
+	if got := selected(map[string]bool{"pyrefly": true}); !strings.HasPrefix(got, "router spawn ty:") {
+		t.Errorf("disabled pyrefly: got %q, want ty", got)
 	}
 }

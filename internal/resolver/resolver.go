@@ -582,6 +582,10 @@ type Resolver struct {
 	// language; unlike the former nodesByName scan it never crosses repositories.
 	nodesByRepoLanguageName map[resolverNameLookupScope]map[string][]*graph.Node
 	nodesByRepoName         map[string]map[string][]*graph.Node
+	// nameLookupKeepsAllKinds makes the name warm-up read every kind for Go
+	// bare-name references too, as it did before goBareNameIgnoredKinds;
+	// tests compare the two.
+	nameLookupKeepsAllKinds bool
 	// nodesByExternLanguageName is the authoritative global candidate cache for
 	// explicit extern targets. Its language-family key prevents same-named Go,
 	// Python, and other definitions from leaking into one another while retaining
@@ -5464,6 +5468,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	if resolutionExempt(e) {
 		return oldTo, false
 	}
+	// Resolution processes the edge now, whichever path binds it or leaves
+	// it unresolved: it no longer waits as a parked reference.
+	graph.ClearParkedPrevTo(e)
 	var priorBinding, priorModule string
 	if e.Meta != nil {
 		if v, ok := e.Meta[graph.JSPendingBindingMeta]; ok {

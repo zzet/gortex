@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -15,6 +16,7 @@ func TestDurableBatchReleasesWholeFrontierBeforePublicationWait(t *testing.T) {
 	published := make(chan indexer.MutationResult, 2)
 	watcher := &renameFrontierWatcher{mutationTestWatcher: mutationTestWatcher{done: published}, announced: make(chan []string, 1)}
 	s := newAtomicBatchTestServer(t, watcher)
+	s.editAckMode = config.EditAckFull
 	s.mutationReindexWait = time.Minute
 	root := t.TempDir()
 	paths := []string{writeAtomicBatchFixture(t, root, "a.txt", "before\n"), writeAtomicBatchFixture(t, root, "b.txt", "before\n")}

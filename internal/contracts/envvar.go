@@ -12,21 +12,29 @@ import (
 // EnvVarExtractor detects environment variable reads (consumers) and definitions (providers).
 type EnvVarExtractor struct{}
 
+type envConsumerPattern struct {
+	re *regexp.Regexp
+	// defaultGroup, when > 0, is the capture group whose non-empty match marks
+	// an inline fallback default (e.g. `os.getenv("X", d)`, `process.env.X ?? d`).
+	defaultGroup int
+}
+
 var (
 	// Consumer patterns.
-	envConsumerPatterns = []*regexp.Regexp{
+	envConsumerPatterns = []envConsumerPattern{
 		// Go: os.Getenv("VAR"), os.LookupEnv("VAR")
-		regexp.MustCompile(`os\.Getenv\(\s*"([^"]+)"`),
-		regexp.MustCompile(`os\.LookupEnv\(\s*"([^"]+)"`),
-		// TS: process.env.VAR
-		regexp.MustCompile(`process\.env\.([A-Z][A-Z0-9_]+)`),
-		// TS: process.env["VAR"]
-		regexp.MustCompile(`process\.env\[\s*"([^"]+)"\s*\]`),
-		// Python: os.environ["VAR"], os.getenv("VAR")
-		regexp.MustCompile(`os\.environ\[\s*"([^"]+)"\s*\]`),
-		regexp.MustCompile(`os\.getenv\(\s*"([^"]+)"`),
+		{re: regexp.MustCompile(`os\.Getenv\(\s*"([^"]+)"`)},
+		{re: regexp.MustCompile(`os\.LookupEnv\(\s*"([^"]+)"`)},
+		// TS/JS: process.env.VAR [?? / || default]
+		{re: regexp.MustCompile(`process\.env\.([A-Z][A-Z0-9_]+)(?:[ \t]*(\?\?|\|\|))?`), defaultGroup: 2},
+		// TS/JS: process.env["VAR"] [?? / || default]
+		{re: regexp.MustCompile(`process\.env\[\s*["']([^"']+)["']\s*\](?:[ \t]*(\?\?|\|\|))?`), defaultGroup: 2},
+		// Python: os.environ["VAR"], os.environ.get("VAR"[, default]), os.getenv("VAR"[, default])
+		{re: regexp.MustCompile(`os\.environ\[\s*["']([^"']+)["']\s*\]`)},
+		{re: regexp.MustCompile(`os\.environ\.get\(\s*["']([^"']+)["'](?:\s*(,))?`), defaultGroup: 2},
+		{re: regexp.MustCompile(`os\.getenv\(\s*["']([^"']+)["'](?:\s*(,))?`), defaultGroup: 2},
 		// Java: System.getenv("VAR")
-		regexp.MustCompile(`System\.getenv\(\s*"([^"]+)"`),
+		{re: regexp.MustCompile(`System\.getenv\(\s*"([^"]+)"`)},
 	}
 
 	// Provider patterns.
@@ -38,6 +46,10 @@ var (
 	// .env file lines: VAR=value, or `export VAR=value` (the form a file
 	// that is also sourced by a shell uses).
 	envFileLineRe = regexp.MustCompile(`(?m)^(?:export[ \t]+)?([A-Z][A-Z0-9_]+)\s*=`)
+
+	// Commented optional lines in .env.example-style template files:
+	// `# VAR=value` or `# export VAR=value`.
+	envFileCommentedLineRe = regexp.MustCompile(`(?m)^#[ \t]*(?:export[ \t]+)?([A-Z][A-Z0-9_]+)[ \t]*=`)
 
 	// docker-compose environment entries: - VAR=value or VAR: value
 	dockerEnvRe = regexp.MustCompile(`(?m)^\s*-?\s*([A-Z][A-Z0-9_]+)\s*[=:]`)
@@ -97,10 +109,18 @@ func (e *EnvVarExtractor) extractCodeConsumers(filePath string, src []byte, file
 	text := string(src)
 	lines := strings.Split(text, "\n")
 
-	for _, re := range envConsumerPatterns {
-		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+	for _, pat := range envConsumerPatterns {
+		for _, m := range pat.re.FindAllStringSubmatchIndex(text, -1) {
 			varName := text[m[2]:m[3]]
 			ln := lineNumber(lines, m[0])
+			meta := map[string]any{"var": varName}
+			if pat.defaultGroup > 0 && pat.defaultGroup*2+1 < len(m) {
+				gStart := m[pat.defaultGroup*2]
+				gEnd := m[pat.defaultGroup*2+1]
+				if gStart >= 0 && gEnd > gStart {
+					meta["has_default"] = true
+				}
+			}
 			contracts = append(contracts, Contract{
 				ID:         fmt.Sprintf("env::%s", varName),
 				Type:       ContractEnv,
@@ -108,7 +128,7 @@ func (e *EnvVarExtractor) extractCodeConsumers(filePath string, src []byte, file
 				SymbolID:   findEnclosingSymbol(fileNodes, ln),
 				FilePath:   filePath,
 				Line:       ln,
-				Meta:       map[string]any{"var": varName},
+				Meta:       meta,
 				Confidence: 0.9,
 			})
 		}
@@ -145,8 +165,10 @@ func (e *EnvVarExtractor) extractEnvFileProviders(filePath string, src []byte) [
 	text := string(src)
 	lines := strings.Split(text, "\n")
 
+	declared := make(map[string]bool)
 	for _, m := range envFileLineRe.FindAllStringSubmatchIndex(text, -1) {
 		varName := text[m[2]:m[3]]
+		declared[varName] = true
 		contracts = append(contracts, Contract{
 			ID:         fmt.Sprintf("env::%s", varName),
 			Type:       ContractEnv,
@@ -156,6 +178,25 @@ func (e *EnvVarExtractor) extractEnvFileProviders(filePath string, src []byte) [
 			Meta:       map[string]any{"var": varName, "source": "dotenv"},
 			Confidence: 0.95,
 		})
+	}
+
+	if isExampleEnvFile(filePath) {
+		for _, m := range envFileCommentedLineRe.FindAllStringSubmatchIndex(text, -1) {
+			varName := text[m[2]:m[3]]
+			if declared[varName] {
+				continue
+			}
+			declared[varName] = true
+			contracts = append(contracts, Contract{
+				ID:         fmt.Sprintf("env::%s", varName),
+				Type:       ContractEnv,
+				Role:       RoleProvider,
+				FilePath:   filePath,
+				Line:       lineNumber(lines, m[0]),
+				Meta:       map[string]any{"var": varName, "source": "dotenv", "optional": true},
+				Confidence: 0.9,
+			})
+		}
 	}
 
 	return contracts
@@ -198,6 +239,29 @@ func isEnvFile(path string) bool {
 		base = path[idx+1:]
 	}
 	return base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
+}
+
+// isExampleEnvFile reports whether path names an example/template dotenv file
+// where optional settings are commonly documented as commented assignments
+// (`# VAR=value`). Live `.env` files are excluded so disabled entries do not
+// masquerade as providers.
+func isExampleEnvFile(path string) bool {
+	base := path
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		base = path[idx+1:]
+	}
+	if idx := strings.LastIndex(base, "\\"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	lower := strings.ToLower(base)
+	switch lower {
+	case ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults", ".env.default",
+		"example.env", "sample.env", "template.env", "defaults.env", "default.env":
+		return true
+	}
+	return strings.HasPrefix(lower, ".env.") &&
+		(strings.HasSuffix(lower, ".example") || strings.HasSuffix(lower, ".sample") ||
+			strings.HasSuffix(lower, ".template") || strings.HasSuffix(lower, ".dist"))
 }
 
 func isDockerCompose(path string) bool {

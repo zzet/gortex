@@ -2,9 +2,12 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // GlobalLSPConfig is the lsp block of ~/.gortex/config.yaml.
@@ -51,8 +54,9 @@ func (t LSPBuildTrust) Trusts(root string, names ...string) bool {
 	if root == "" {
 		return false
 	}
+	cleanRoot := cleanTrustRoot(root)
 	for _, p := range t.Projects {
-		if p.Root == "" || !pathWithin(cleanTrustRoot(p.Root), root) {
+		if p.Root == "" || !pathWithin(cleanTrustRoot(p.Root), cleanRoot) {
 			continue
 		}
 		if len(p.Servers) == 0 || lspTrustListMatches(p.Servers, names) {
@@ -77,10 +81,127 @@ func lspTrustListMatches(list, names []string) bool {
 	return false
 }
 
-// pathWithin reports whether p is root or lies below it.
+// pathWithin reports whether p is root or lies below it. Exact matches are
+// accepted without touching the filesystem. A match that appears only after
+// Unicode-form or case folding is accepted only when os.SameFile confirms
+// that the directory at root's depth is the stored root; any stat error
+// trusts nothing.
 func pathWithin(root, p string) bool {
-	rel, err := filepath.Rel(root, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+	if root == "" || p == "" {
+		return false
+	}
+	root = filepath.Clean(root)
+	p = filepath.Clean(p)
+	if pathWithinExact(root, p) {
+		return true
+	}
+	prefix, ok := foldedPrefixAtDepth(root, p)
+	if !ok {
+		return false
+	}
+	return sameExistingFile(root, prefix)
+}
+
+// pathWithinExact compares byte for byte. filepath.Rel is not used: on
+// Windows it compares components case-insensitively, which would let a
+// differently-cased spelling through without the os.SameFile check.
+func pathWithinExact(root, p string) bool {
+	if p == root {
+		return true
+	}
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+	}
+	return strings.HasPrefix(p, root)
+}
+
+// sameTrustRoot reports whether a and b refer to the same root directory: an
+// exact match, or folded-equal paths confirmed by os.SameFile.
+func sameTrustRoot(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	if !foldedPathsEqual(a, b) {
+		return false
+	}
+	return sameExistingFile(a, b)
+}
+
+func splitAbsCleanPath(clean string) (vol, base string, elems []string, ok bool) {
+	if !filepath.IsAbs(clean) {
+		return "", "", nil, false
+	}
+	sep := string(filepath.Separator)
+	vol = filepath.VolumeName(clean)
+	rest := clean[len(vol):]
+	if strings.HasPrefix(rest, sep) {
+		base = vol + sep
+		rest = strings.TrimPrefix(rest, sep)
+	} else {
+		base = vol
+	}
+	if rest != "" {
+		elems = strings.Split(rest, sep)
+	}
+	return vol, base, elems, true
+}
+
+func foldSegmentEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return strings.EqualFold(pathkey.Normalize(a), pathkey.Normalize(b))
+}
+
+// foldedPrefixAtDepth checks whether p matches root (or lies below it) once
+// volume names and path components are NFC- and case-folded, and returns the
+// prefix of p at root's depth.
+func foldedPrefixAtDepth(root, p string) (string, bool) {
+	rVol, _, rElems, rOK := splitAbsCleanPath(root)
+	pVol, pBase, pElems, pOK := splitAbsCleanPath(p)
+	if !rOK || !pOK || !foldSegmentEqual(rVol, pVol) || len(pElems) < len(rElems) {
+		return "", false
+	}
+	for i, re := range rElems {
+		if !foldSegmentEqual(re, pElems[i]) {
+			return "", false
+		}
+	}
+	if len(rElems) == 0 {
+		return filepath.Clean(pBase), true
+	}
+	return pBase + strings.Join(pElems[:len(rElems)], string(filepath.Separator)), true
+}
+
+func foldedPathsEqual(a, b string) bool {
+	aVol, _, aElems, aOK := splitAbsCleanPath(a)
+	bVol, _, bElems, bOK := splitAbsCleanPath(b)
+	if !aOK || !bOK || len(aElems) != len(bElems) || !foldSegmentEqual(aVol, bVol) {
+		return false
+	}
+	for i, ae := range aElems {
+		if !foldSegmentEqual(ae, bElems[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameExistingFile(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
 }
 
 // cleanTrustRoot makes a configured root absolute and symlink-resolved, so it
@@ -107,7 +228,9 @@ func cleanTrustRoot(root string) string {
 //     repository too;
 //   - "global" trusts every server in every repository.
 //
-// It changes the in-memory config only; call Save to persist it.
+// It changes the in-memory config only; call Save to persist it. It is for
+// explicit user commands: Save writes a change made here even when the config
+// file is missing, while a background save of trust loaded earlier does not.
 func (gc *GlobalConfig) SetLSPBuildTrust(mode, root string) error {
 	_, err := gc.SetLSPBuildTrustReport(mode, root)
 	return err
@@ -140,7 +263,7 @@ func (gc *GlobalConfig) SetLSPBuildTrustReport(mode, root string) ([]string, err
 		}
 		r := cleanTrustRoot(root)
 		bt.Global = nil
-		drop(func(entry string) bool { return entry == r })
+		drop(func(entry string) bool { return sameTrustRoot(entry, r) })
 		removed = nil // replaced by the new entry, not removed
 		bt.Projects = append(bt.Projects, LSPBuildTrustProject{Root: r})
 	case LSPBuildTrustModeGlobal:
@@ -148,6 +271,7 @@ func (gc *GlobalConfig) SetLSPBuildTrustReport(mode, root string) ([]string, err
 	default:
 		return nil, fmt.Errorf("lsp build trust: unknown mode %q (want off, project or global)", mode)
 	}
+	gc.buildTrustSet = true
 	return removed, nil
 }
 

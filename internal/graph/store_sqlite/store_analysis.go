@@ -14,6 +14,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -511,6 +512,24 @@ func (s *Store) CrossRepoCandidatesForMutation(baseKinds []graph.EdgeKind, edgeS
 	return s.crossRepoCandidates(baseKinds, nil, edgeFiles, incidentFiles)
 }
 
+// crossRepoCandidatesProjection is the shared tail of the candidate queries,
+// formatted with the edge source. It is the authoritative generation filter:
+// both endpoint joins pair with the edge's generation and the edge itself is
+// bound, so a candidate id the frontier CTE produced for another generation
+// cannot survive here. CROSS JOIN keeps the edges as the outer loop and the
+// endpoints pin the (id, view_gen) primary key: with repaired statistics the
+// planner otherwise read an endpoint through nodes_by_generation on view_gen
+// alone.
+const crossRepoCandidatesProjection = `SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
+       e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
+       nf.repo_prefix, nt.repo_prefix
+FROM %s
+CROSS JOIN nodes nf INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nf.id = e.from_id AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nt.id = e.to_id AND nt.view_gen = e.view_gen
+WHERE nf.repo_prefix <> '' AND nt.repo_prefix <> ''
+  AND nf.repo_prefix <> nt.repo_prefix
+  AND e.view_gen = ?`
+
 // crossRepoCandidatesQuery builds the candidate query of crossRepoCandidates;
 // ok is false when the scope is empty or cannot be encoded.
 func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixes, edgeSourceFiles, incidentNodeFiles []string) (string, []any, bool) {
@@ -518,21 +537,6 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 	if len(uniq) == 0 {
 		return "", nil, false
 	}
-	// The projection is the authoritative generation filter: both endpoint
-	// joins pair with the edge's generation and the edge itself is bound, so
-	// a candidate id the frontier CTE produced for another generation cannot
-	// survive here. The CTE arms pair their own node joins for the same
-	// reason, which costs no extra bind.
-	const projection = `SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
-       e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
-       nf.repo_prefix, nt.repo_prefix
-FROM %s
-JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
-	WHERE nf.repo_prefix <> '' AND nt.repo_prefix <> ''
-  AND nf.repo_prefix <> nt.repo_prefix
-  AND e.view_gen = ?`
-
 	appendKinds := func(args []any) []any {
 		for _, kind := range uniq {
 			args = append(args, string(kind))
@@ -546,23 +550,31 @@ JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 		if !ok {
 			return "", nil, false
 		}
+		// Both arms start at the repositories' nodes of the selected
+		// generation (nodes_by_repo on repo_prefix and view_gen) and seek
+		// their incident edges; CROSS JOIN pins that order. Without the
+		// generation bound and the pin, the planner walked edges_by_kind over
+		// every generation and probed nodes per edge: 47-51 s for a repository
+		// with no nodes on a large store, 3.6 ms driven from its nodes.
 		q = `WITH candidate_edges(id) AS (
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
   UNION
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
 )
-` + fmt.Sprintf(projection, `candidate_edges ce JOIN edges e ON e.id = ce.id`)
-		args = append(args, scopeJSON)
+` + fmt.Sprintf(crossRepoCandidatesProjection, `candidate_edges ce CROSS JOIN edges e ON e.id = ce.id`)
+		args = append(args, scopeJSON, s.viewGen)
 		args = appendKinds(args)
-		args = append(args, scopeJSON)
+		args = append(args, scopeJSON, s.viewGen)
 		args = appendKinds(args)
 		args = append(args, s.viewGen)
 	} else if len(edgeSourceFiles) > 0 || len(incidentNodeFiles) > 0 {
@@ -613,10 +625,10 @@ JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 		q = `WITH candidate_edges(id) AS (
 ` + strings.Join(candidateQueries, "\n  UNION\n  ") + `
 )
-` + fmt.Sprintf(projection, `candidate_edges ce CROSS JOIN edges e ON e.id = ce.id`)
+` + fmt.Sprintf(crossRepoCandidatesProjection, `candidate_edges ce CROSS JOIN edges e ON e.id = ce.id`)
 		args = append(args, s.viewGen)
 	} else {
-		q = fmt.Sprintf(projection, `edges e`) + ` AND e.kind IN (` + inPlaceholders(len(uniq)) + `)`
+		q = fmt.Sprintf(crossRepoCandidatesProjection, `edges e`) + ` AND e.kind IN (` + inPlaceholders(len(uniq)) + `)`
 		// The projection's generation bind precedes the kind list in the text.
 		args = append(args, s.viewGen)
 		args = appendKinds(args)
@@ -628,6 +640,19 @@ func (s *Store) crossRepoCandidates(baseKinds []graph.EdgeKind, repoPrefixes, ed
 	q, args, ok := s.crossRepoCandidatesQuery(baseKinds, repoPrefixes, edgeSourceFiles, incidentNodeFiles)
 	if !ok {
 		return nil
+	}
+	// A candidate joins two different non-empty repositories, so a view with
+	// fewer than two has none. Every edit runs a file frontier and every
+	// repository settle runs a repository frontier; on a one-repository
+	// store the arms otherwise read every incident edge to return nothing.
+	if !s.viewHasTwoRepoPrefixes() {
+		return nil
+	}
+	if len(repoPrefixes) == 1 && s.repoOutnumbersTheRest(repoPrefixes[0]) {
+		q, args, ok = s.crossRepoRestCandidatesQuery(baseKinds, repoPrefixes[0])
+		if !ok {
+			return nil
+		}
 	}
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
@@ -665,6 +690,106 @@ func (s *Store) crossRepoCandidates(baseKinds []graph.EdgeKind, repoPrefixes, ed
 		return nil
 	}
 	return out
+}
+
+// crossRepoRestCandidatesQuery is the candidate query for one repository that
+// holds more nodes than every other repository of the generation together.
+// Its candidates are exactly the edges between it and those other nodes, so
+// both arms start at the other repositories' nodes (two nodes_by_repo ranges
+// around the prefix) and seek the far endpoint, keeping it only when it is in
+// the repository. The repository's own edges are never read: driven from the
+// repository instead, a 100k-node repository read 400k internal edges to
+// return the 50 that cross into a small neighbour.
+func (s *Store) crossRepoRestCandidatesQuery(baseKinds []graph.EdgeKind, repo string) (string, []any, bool) {
+	uniq := anaDedupeEdgeKinds(baseKinds)
+	if len(uniq) == 0 || repo == "" {
+		return "", nil, false
+	}
+	// nodes_by_repo_kind is always live and carries (id, view_gen) as its
+	// key suffix; left to the planner, the ranges read nodes_by_generation on
+	// view_gen alone.
+	const rest = `(SELECT id, view_gen FROM nodes INDEXED BY nodes_by_repo_kind
+      WHERE repo_prefix > '' AND repo_prefix < ? AND view_gen = ?
+    UNION ALL
+    SELECT id, view_gen FROM nodes INDEXED BY nodes_by_repo_kind
+      WHERE repo_prefix > ? AND view_gen = ?)`
+	var args []any
+	arm := func(near, far string) string {
+		args = append(args, repo, s.viewGen, repo, s.viewGen)
+		for _, kind := range uniq {
+			args = append(args, string(kind))
+		}
+		args = append(args, repo)
+		return `SELECT e.id
+  FROM ` + rest + ` c
+  CROSS JOIN edges e ON e.` + near + ` = c.id AND e.view_gen = c.view_gen
+  CROSS JOIN nodes n INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON n.id = e.` + far + ` AND n.view_gen = e.view_gen
+  WHERE e.kind IN (` + inPlaceholders(len(uniq)) + `)
+    AND n.repo_prefix = ?`
+	}
+	q := `WITH candidate_edges(id) AS (
+  ` + arm("to_id", "from_id") + `
+  UNION
+  ` + arm("from_id", "to_id") + `
+)
+` + fmt.Sprintf(crossRepoCandidatesProjection, `candidate_edges ce CROSS JOIN edges e ON e.id = ce.id`)
+	return q, append(args, s.viewGen), true
+}
+
+// repoOutnumbersTheRest reports whether repo holds more nodes in this
+// generation than all other non-empty repositories together. Each side is
+// counted only up to the smaller one (the repository side up to a cap), so
+// the check costs a bounded index walk, not a count of the whole store.
+func (s *Store) repoOutnumbersTheRest(repo string) bool {
+	const repoCountCap = 1 << 17
+	var inRepo int
+	if err := s.db.QueryRow(`SELECT count(*) FROM (SELECT 1 FROM nodes INDEXED BY nodes_by_repo_kind
+WHERE repo_prefix = ? AND view_gen = ? LIMIT ?)`, repo, s.viewGen, repoCountCap).Scan(&inRepo); err != nil {
+		panicOnFatal(err)
+		return false
+	}
+	if inRepo == 0 {
+		return false
+	}
+	var rest int
+	if err := s.db.QueryRow(`SELECT count(*) FROM (
+  SELECT 1 FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > '' AND repo_prefix < ? AND view_gen = ?
+  UNION ALL
+  SELECT 1 FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ? AND view_gen = ?
+  LIMIT ?)`, repo, s.viewGen, repo, s.viewGen, inRepo).Scan(&rest); err != nil {
+		panicOnFatal(err)
+		return false
+	}
+	return rest < inRepo
+}
+
+// viewHasTwoRepoPrefixes reports whether this view's generation holds nodes of
+// at least two different non-empty repositories. Two seeks on the always-live
+// nodes_by_repo_kind index: the smallest prefix, then any larger one. When the
+// generations hold the same repositories each seek reads a few index rows; it
+// walks further only past other generations' rows of prefixes this one lacks.
+func (s *Store) viewHasTwoRepoPrefixes() bool {
+	var first string
+	err := s.db.QueryRow(`SELECT repo_prefix FROM nodes INDEXED BY nodes_by_repo_kind
+WHERE repo_prefix > '' AND view_gen = ? ORDER BY repo_prefix LIMIT 1`, s.viewGen).Scan(&first)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		panicOnFatal(err)
+		// Unknown: let the candidate query decide.
+		return true
+	}
+	var one int
+	err = s.db.QueryRow(`SELECT 1 FROM nodes INDEXED BY nodes_by_repo_kind
+WHERE repo_prefix > ? AND view_gen = ? LIMIT 1`, first, s.viewGen).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		panicOnFatal(err)
+	}
+	return true
 }
 
 // --- ThrowerErrorSurfacer -----------------------------------------------
