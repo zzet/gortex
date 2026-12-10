@@ -1460,14 +1460,20 @@ func (idx *Indexer) runDeferredGoMod() {
 // repo-scoped binding strings; tstypes is stateless; and providers serialize
 // graph mutations on the backend resolve mutex.
 func (idx *Indexer) runDeferredEnrich() {
-	_ = idx.runDeferredEnrichErr()
+	_ = idx.runDeferredEnrichErr(context.Background(), false)
 }
 
 // runDeferredEnrichErr is runDeferredEnrich reporting whether the required
 // pass failed or stopped partial. Such a pass leaves its pending marker set for
 // a later retry, and the error lets the daemon warmup say it did not complete
 // instead of reporting enrichment done. Skipped (unchanged) repos return nil.
-func (idx *Indexer) runDeferredEnrichErr() (err error) {
+//
+// startup selects the daemon-startup form of a file-frontier pass: a provider
+// that can prepare its compiled exports does so first, under its own deadline,
+// so a cold build cache does not use up the binding pass's semantic timeout.
+// ctx bounds that startup pass (the daemon cancels it on shutdown); a
+// cancelled pass fails and keeps its pending marker like any other failure.
+func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err error) {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
 		return nil
 	}
@@ -1534,11 +1540,29 @@ func (idx *Indexer) runDeferredEnrichErr() (err error) {
 			languages = append(languages, language)
 		}
 		sort.Strings(languages)
+		// The startup form runs under both bounds: the fence's context, whose
+		// value admits the pass's writes and whose withdrawal stops it, and
+		// the caller's, which the daemon cancels on shutdown.
+		startupCtx := enrichCtx
+		if startup && ctx != nil {
+			var cancel context.CancelFunc
+			startupCtx, cancel = context.WithCancel(enrichCtx)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+		}
 		for _, language := range languages {
 			files := byLanguage[language]
-			result, err := idx.semanticMgr.EnrichFilesWithin(
-				enrichCtx, idx.graph, idx.repoPrefix, idx.rootPath, language, files,
-			)
+			var result *semantic.EnrichResult
+			var err error
+			if startup {
+				result, err = idx.semanticMgr.EnrichStartupFilesContext(startupCtx,
+					idx.graph, idx.repoPrefix, idx.rootPath, language, files)
+			} else {
+				result, err = idx.semanticMgr.EnrichFilesWithin(
+					enrichCtx, idx.graph, idx.repoPrefix, idx.rootPath, language, files,
+				)
+			}
 			if err != nil {
 				idx.logger.Warn("file-scoped deferred semantic enrichment failed",
 					zap.String("repo", idx.repoPrefix),
