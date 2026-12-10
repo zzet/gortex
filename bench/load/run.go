@@ -91,7 +91,7 @@ func parseRun(args []string) (runOptions, error) {
 }
 
 func bindRunFlags(f *flag.FlagSet, o *runOptions) {
-	f.StringVar(&o.EditACKMode, "edit-ack", "", "owned daemon edit.ack policy: local or full; omit to preserve the full default")
+	f.StringVar(&o.EditACKMode, "edit-ack", "", "owned daemon edit.ack policy: local or full; omit to keep the product default (local)")
 	f.StringVar(&o.Binary, "binary", "", "Gortex binary (never an existing daemon)")
 	f.StringVar(&o.Manifest, "manifest", "", "pinned JSON corpus manifest; source roots are read-only")
 	f.StringVar(&o.Scratch, "scratch", "", "artifact/private-clone parent outside all source roots")

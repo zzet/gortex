@@ -1460,14 +1460,20 @@ func (idx *Indexer) runDeferredGoMod() {
 // repo-scoped binding strings; tstypes is stateless; and providers serialize
 // graph mutations on the backend resolve mutex.
 func (idx *Indexer) runDeferredEnrich() {
-	_ = idx.runDeferredEnrichErr()
+	_ = idx.runDeferredEnrichErr(context.Background(), false)
 }
 
 // runDeferredEnrichErr is runDeferredEnrich reporting whether the required
 // pass failed or stopped partial. Such a pass leaves its pending marker set for
 // a later retry, and the error lets the daemon warmup say it did not complete
 // instead of reporting enrichment done. Skipped (unchanged) repos return nil.
-func (idx *Indexer) runDeferredEnrichErr() (err error) {
+//
+// startup selects the daemon-startup form of a file-frontier pass: a provider
+// that can prepare its compiled exports does so first, under its own deadline,
+// so a cold build cache does not use up the binding pass's semantic timeout.
+// ctx bounds that startup pass (the daemon cancels it on shutdown); a
+// cancelled pass fails and keeps its pending marker like any other failure.
+func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err error) {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
 		return nil
 	}
@@ -1534,11 +1540,29 @@ func (idx *Indexer) runDeferredEnrichErr() (err error) {
 			languages = append(languages, language)
 		}
 		sort.Strings(languages)
+		// The startup form runs under both bounds: the fence's context, whose
+		// value admits the pass's writes and whose withdrawal stops it, and
+		// the caller's, which the daemon cancels on shutdown.
+		startupCtx := enrichCtx
+		if startup && ctx != nil {
+			var cancel context.CancelFunc
+			startupCtx, cancel = context.WithCancel(enrichCtx)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+		}
 		for _, language := range languages {
 			files := byLanguage[language]
-			result, err := idx.semanticMgr.EnrichFilesWithin(
-				enrichCtx, idx.graph, idx.repoPrefix, idx.rootPath, language, files,
-			)
+			var result *semantic.EnrichResult
+			var err error
+			if startup {
+				result, err = idx.semanticMgr.EnrichStartupFilesContext(startupCtx,
+					idx.graph, idx.repoPrefix, idx.rootPath, language, files)
+			} else {
+				result, err = idx.semanticMgr.EnrichFilesWithin(
+					enrichCtx, idx.graph, idx.repoPrefix, idx.rootPath, language, files,
+				)
+			}
 			if err != nil {
 				idx.logger.Warn("file-scoped deferred semantic enrichment failed",
 					zap.String("repo", idx.repoPrefix),
@@ -3440,8 +3464,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// (beginBulkLoadLocked / coldGraphStoreEmpty), so a derived generation
 	// over a populated base corpus leaves it a no-op and every row still
 	// lands through the ordinary generation-scoped writer.
-	shadowLocallyEligible := blOK && firstIndex && belowShadowMax && belowShadowBytes &&
-		(!derivedGenerationTarget(idx.graph) || idx.passCorpusFilter != nil)
+	shadowGateState := shadowGates{
+		bulkLoader:        blOK,
+		firstIndex:        firstIndex,
+		belowFileCount:    belowShadowMax,
+		belowByteBudget:   belowShadowBytes,
+		derivedGeneration: derivedGenerationTarget(idx.graph),
+		passCorpusFilter:  idx.passCorpusFilter != nil,
+	}
+	shadowLocallyEligible := shadowGateState.locallyEligible()
 
 	// Acquire a queued shadow slot before the shared repository-memory envelope.
 	// Waiting candidates therefore hold no general memory reservation. Every
@@ -3454,6 +3485,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	admissionWait := shadowAdmissionWaitFor(ctx, idx.passCorpusFilter != nil)
 	shadowAdmissionStarted := time.Now()
 	var shadowLease *shadowAdmissionLease
+	shadowSlotWaitExpired := false
 	if shadowLocallyEligible {
 		// For an ordinary cold index the in-memory route is the only
 		// affordable one, so queueing for a slot is right: the alternative is
@@ -3484,9 +3516,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.String("repo", idx.RepoPrefix()),
 				zap.Duration("wait_budget", admissionWait), zap.Error(err))
 			shadowLease = nil
+			shadowSlotWaitExpired = true
 		}
 	}
 	shadowTaken := shadowLease != nil
+	shadowSkip := shadowGateState.skipCause(shadowTaken, shadowSlotWaitExpired)
 	if shadowLease != nil {
 		// Registered before both the memory lease and shadow-drain defer below.
 		// Reverse defer order retains the shadow slot through all parsing, durable
@@ -3518,6 +3552,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		zap.Duration("shadow_wait_budget", admissionWait),
 		zap.Bool("shadow_budget_granted", shadowTaken),
 		zap.Bool("shadow_taken", shadowTaken),
+		zap.String("skip_cause", string(shadowSkip)),
+		zap.Bool("derived_generation", shadowGateState.derivedGeneration),
 	)
 
 	// Reserve one process-wide, repository-scale working-set envelope after the
@@ -4065,7 +4101,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.Int64("shadow_weight_bytes", shadowWeight),
 				zap.Int64("shadow_process_budget_bytes", shadowStats.capacity),
 				zap.Int64("shadow_process_used_bytes", shadowStats.used),
-				zap.Bool("shadow_disabled_or_oversized", shadowLocallyEligible && !shadowTaken))
+				zap.Bool("shadow_disabled_or_oversized", shadowLocallyEligible && !shadowTaken),
+				zap.String("skip_cause", string(shadowSkip)),
+				zap.Bool("derived_generation", shadowGateState.derivedGeneration))
 		}
 	}
 

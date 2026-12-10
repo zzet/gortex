@@ -97,8 +97,10 @@ func TestAffectedBenchChangeSelectsTheBenchHarness(t *testing.T) {
 			t.Fatalf("%s did not select the changed bench package: %v", target, m.Packages[target])
 		}
 	}
-	if !slices.Contains(m.Matrix.Include, MatrixRow{"ubuntu-24.04", restCLIBenchPartition}) {
-		t.Fatalf("the CLI-and-bench job is missing: %v", m.Matrix.Include)
+	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
+		if !slices.Contains(m.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) {
+			t.Fatalf("the %s CLI-and-bench job is missing: %v", target, m.Matrix.Include)
+		}
 	}
 }
 
@@ -152,9 +154,6 @@ func TestRunnerPushSkipsTheBenchHarnessAndDeepRunsRunIt(t *testing.T) {
 	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
 	head := f.commit()
 	partition := restCLIBenchPartition
-	if runtime.GOOS == "windows" {
-		partition = "rest"
-	}
 	const cliTest, benchTest = "rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"
 	for _, tc := range []struct {
 		event string

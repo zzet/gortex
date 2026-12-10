@@ -29,6 +29,17 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Atlara (https://cloud.atlara.ai/docs) is a local-first,
+	// OpenAI-compatible API; most model ids are bare, a few carry a
+	// vendor prefix (list: GET /v1/models, needs the key). The default
+	// model answers the expand pass with JSON without a reasoning setting.
+	"atlara": {
+		BaseURL:       "https://api.atlara.ai/v1",
+		Model:         "deepseek/deepseek-v4-flash",
+		APIKeyEnv:     "ATLARA_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// cheapaimodel (https://cheapaimodel.ai/docs) serves DeepSeek, GLM,
 	// Kimi and Grok models over the OpenAI Chat Completions API; model ids
 	// are bare (list: https://cheapaimodel.ai/models). The default model
