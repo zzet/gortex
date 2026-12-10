@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/savings"
+	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/server"
 	"github.com/zzet/gortex/internal/server/hub"
 	"github.com/zzet/gortex/internal/serverstack"
@@ -226,8 +227,11 @@ func newEmbeddedStorePath() (string, func(), error) {
 
 // loadEmbeddedMCPGlobalConfig enforces the machine-level permission for the
 // one-shot MCP server. Repository config is deliberately not consulted: a
-// checked-in .gortex.yaml must not be able to authorize extra processes.
-func loadEmbeddedMCPGlobalConfig(path string) (*config.GlobalConfig, error) {
+// checked-in .gortex.yaml must not be able to authorize extra processes. Nor
+// is a user config that lies inside a repository — one of roots (the
+// repositories about to be served), a repository the config tracks, or the
+// working directory — since that file is repository content too.
+func loadEmbeddedMCPGlobalConfig(path string, roots ...string) (*config.GlobalConfig, error) {
 	global, err := config.LoadGlobal(path)
 	if err != nil {
 		return nil, fmt.Errorf("load global config %q for embedded MCP policy: %w", path, err)
@@ -238,7 +242,24 @@ func loadEmbeddedMCPGlobalConfig(path string) (*config.GlobalConfig, error) {
 			path,
 		)
 	}
+	if inside := config.UserConfigInsideRoot(path, append(global.ConfiguredRepoRoots(), roots...)...); inside != "" {
+		return nil, fmt.Errorf(
+			"gortex daemon is unavailable and embedded MCP mode stays disabled: the config %q lies inside %q, and a config inside a repository is not used to enable it; run `gortex daemon start`",
+			path, inside,
+		)
+	}
 	return global, nil
+}
+
+// ignoreEmbeddedTrustEnvironment makes the embedded server read build trust
+// only from the user config. Its environment is whatever the MCP client that
+// launched it supplied; the build trust variables are read from the daemon's
+// environment only.
+func ignoreEmbeddedTrustEnvironment(logger *zap.Logger) {
+	if ignored := lsp.IgnoreTrustEnvironment(true); len(ignored) > 0 {
+		logger.Warn("mcp: build trust variables are read only from the daemon's environment; the embedded server ignores them",
+			zap.Strings("variables", ignored))
+	}
 }
 
 func runMCP(cmd *cobra.Command, args []string) error {
@@ -316,13 +337,14 @@ func runMCP(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("gortex daemon is unavailable and --proxy requires it; start the daemon with `gortex daemon start`")
 	}
 
-	global, err := loadEmbeddedMCPGlobalConfig(config.DefaultGlobalConfigPath())
+	global, err := loadEmbeddedMCPGlobalConfig(config.DefaultGlobalConfigPath(), mcpIndex)
 	if err != nil {
 		return err
 	}
 
 	logger := newLogger()
 	defer func() { _ = logger.Sync() }()
+	ignoreEmbeddedTrustEnvironment(logger)
 
 	// We only reach here when no daemon is available (or autostart is off).
 	// A bare `gortex mcp` with no --index used to serve an EMPTY embedded

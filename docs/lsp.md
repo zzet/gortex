@@ -814,7 +814,8 @@ language, and Swift repositories without such a file, are unaffected.
 
 Set `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` (or `true`) in the daemon's
 environment to allow it for repositories you trust. It is read from the
-environment only; no repository or user config file can set it. The check runs
+daemon's environment only; no repository or user config file can set it, and
+an embedded `gortex mcp` ignores it. The check runs
 on every server start, so after setting it restart the daemon; re-index the
 repository if you want the skipped enrichment pass to run at the same commit.
 
@@ -870,7 +871,21 @@ without build code in a build-free mode.
 
 The setting is read only from your own config and the daemon's environment: a
 repository's `.gortex.yaml` cannot set it, and agent sessions cannot write your
-config. Turning servers on applies the next time Gortex uses them, with no
+config.
+
+- **The trust variables apply to the daemon's environment only.** An embedded
+  `gortex mcp` (enabled by `mcp.allow_embedded`) runs with the environment its
+  MCP client gives it, so it ignores `GORTEX_LSP_<SERVER>_TRUST_BUILD`,
+  `GORTEX_LSP_TRUST_BUILD` and `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`, logs one
+  warning naming the ones it ignored, and reads build trust from your user
+  config alone.
+- **A Gortex config inside a repository is never used** for build trust or for
+  `mcp.allow_embedded`. When the user config path (after `XDG_CONFIG_HOME`,
+  `HOME` and symbolic links are resolved) lies inside a served or tracked
+  repository, or inside the working directory, nothing is trusted from it, and
+  `gortex config lsp-build-trust status` says the config is not used. Your
+  home directory and its parent directories do not count.
+ Turning servers on applies the next time Gortex uses them, with no
 restart. Turning them off stops new files reaching them at once; a server
 already running keeps running until the daemon restarts (`gortex daemon
 restart`).

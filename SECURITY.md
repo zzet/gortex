@@ -146,7 +146,7 @@ choices, and the risk is yours once made.
 | `gortex track <path>` | Every agent session on the machine can read **and write** that tree by absolute path, in any workspace | Persisted to your global config. Tracking is the act that grants file access — treat it as such |
 | Use the CLI / control channel | Unconfined file writes (`gortex export --out <anywhere>`) and indexing of a root the safety check refuses (`gortex init --force`) | Intentional. The equivalent operations are refused on the agent channel |
 | Give several repos the same `workspace:` slug | A session opened *above* your repos binds to the whole slug — including repos that share it from **elsewhere on disk**, outside the directory you opened | A slug is an explicit grouping you declared, so it is honoured over the narrower "what this folder contains" inference |
-| Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
+| Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. Read only from a user config outside every repository. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
 | `--http-addr` (even `127.0.0.1`) | **Every local process, and any page your browser loads**, can reach the MCP surface | The unix socket's permissions do not cover a TCP port. Prefer the socket |
 | Omit `--http-auth-token` on a loopback bind | Unauthenticated access to that port | Permitted by design; a non-loopback bind refuses to start without a token. Without a token the listener answers only to local `Host` names (`localhost`, `127.0.0.1`, `[::1]`, `host.docker.internal`, `gateway.docker.internal`, or none), which refuses DNS-rebinding pages. Residual: where the Docker names are not pinned in the hosts file, an attacker controlling DNS on your network could rebind one of them; such a page reaches GET routes only (tool calls and POSTs stay refused). Set a token to close it |
 | `--http-allowed-host <name>` (daemon, `mcp --server`, `eval-server`; daemon alias `--conversation-host`) | A token-less listener also answers to that Host name, on every route | Empty by default |
@@ -560,6 +560,18 @@ installed (`--lsp-build-trust off|project|global` without the wizard), and
 Gortex config directory. The per-server files and variables are listed in
 [docs/lsp.md](docs/lsp.md#servers-that-run-the-projects-build).
 
+The trust variables (`GORTEX_LSP_<SERVER>_TRUST_BUILD`,
+`GORTEX_LSP_TRUST_BUILD`, `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`) apply to the
+daemon's environment only. An embedded `gortex mcp` runs with the environment
+its MCP client gives it, so it ignores them, logs one warning naming those it
+ignored, and reads build trust from your user config alone. A Gortex config
+located inside a repository — a served or tracked repository, or the working
+directory, whether reached through `XDG_CONFIG_HOME`, `HOME` or a symbolic
+link — is never used for build trust or for `mcp.allow_embedded`: nothing is
+trusted from it, and `gortex config lsp-build-trust status` says it is not
+used. Your home directory and its parent directories do not count as such a
+location.
+
 **Once on, a second check applies:** a server with build files is not started,
 and no file is opened in it, while one of those files in the opened file's
 directory or any directory above it up to the workspace root is not the
@@ -592,7 +604,8 @@ config (`buildServer.json`, or any file in `.bsp/`) names, so even when it is
 on Gortex does not start it beside such a config at a workspace root, and does
 not open a Swift file under a directory that has one, committed or not, unless
 `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
-(environment only; no config file can set it). See [docs/lsp.md](docs/lsp.md).
+(the daemon's environment only; no config file can set it, and an embedded
+`gortex mcp` ignores it). See [docs/lsp.md](docs/lsp.md).
 
 Agent sessions cannot write the files that choose what these servers run,
 whatever their contents and at any depth: build server configs,
