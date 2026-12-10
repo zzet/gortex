@@ -17,10 +17,11 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
-const (
-	globalConfigLockTimeout = 10 * time.Second
-	globalConfigLockRetry   = 15 * time.Millisecond
-)
+const globalConfigLockRetry = 15 * time.Millisecond
+
+// globalConfigLockTimeout bounds the wait for another process's save, so a
+// stuck holder fails this save instead of hanging it; a variable for tests.
+var globalConfigLockTimeout = 10 * time.Second
 
 // lockGlobalConfigFile acquires a cross-process advisory file lock next to the
 // global config file (config.yaml.lock) using flock on Unix and LockFileEx on

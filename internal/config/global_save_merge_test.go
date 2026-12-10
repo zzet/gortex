@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -320,6 +321,61 @@ func TestGlobalConfigSave_ConcurrentIndependentInstancesAndFileLock(t *testing.T
 	assert.Equal(t, "locked-test", final.ActiveProject)
 }
 
+// A long-lived instance (the daemon's) that loaded a trusted root must not
+// bring the trust back after the user removed it from another process.
+func TestGlobalConfigSave_StaleInstanceDoesNotRestoreRemovedTrust(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	root := t.TempDir()
+	repo := t.TempDir()
+	seed, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.NoError(t, seed.SetLSPBuildTrust(LSPBuildTrustModeProject, root))
+	seed.LSP.BuildTrust.Global = []string{LSPBuildTrustAll}
+	require.NoError(t, seed.Save())
+
+	daemon, err := LoadGlobal(path)
+	require.NoError(t, err)
+	cli, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.NoError(t, cli.SetLSPBuildTrust(LSPBuildTrustModeOff, root))
+	require.NoError(t, cli.Save())
+
+	require.NoError(t, daemon.AddRepo(RepoEntry{Path: repo, Name: "repo"}))
+	require.NoError(t, daemon.Save())
+
+	reloaded, err := LoadGlobal(path)
+	require.NoError(t, err)
+	assert.Equal(t, LSPBuildTrustModeOff, reloaded.LSPBuildTrustMode(root))
+	assert.NotNil(t, reloaded.FindRepoByPath(repo))
+	assert.Equal(t, LSPBuildTrustModeOff, daemon.LSPBuildTrustMode(root), "the saving instance follows the merged file")
+}
+
+// An empty server list on a project entry trusts every server, so merging two
+// narrowed lists must never produce an empty one.
+func TestGlobalConfigSave_ConcurrentServerNarrowingNeverTrustsEveryServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	root := t.TempDir()
+	seed, err := LoadGlobal(path)
+	require.NoError(t, err)
+	seed.LSP.BuildTrust.Projects = []LSPBuildTrustProject{{Root: root, Servers: []string{"gopls", "pyright"}}}
+	require.NoError(t, seed.Save())
+
+	a, err := LoadGlobal(path)
+	require.NoError(t, err)
+	b, err := LoadGlobal(path)
+	require.NoError(t, err)
+	b.LSP.BuildTrust.Projects[0].Servers = []string{"pyright"}
+	require.NoError(t, b.Save())
+	a.LSP.BuildTrust.Projects[0].Servers = []string{"gopls"}
+	require.NoError(t, a.Save())
+
+	reloaded, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.Len(t, reloaded.LSP.BuildTrust.Projects, 1)
+	assert.NotEmpty(t, reloaded.LSP.BuildTrust.Projects[0].Servers)
+	assert.NotEqual(t, LSPBuildTrustModeProject, reloaded.LSPBuildTrustMode(root))
+}
+
 // Repos merged in from disk must invalidate lookups cached while the save ran.
 func TestGlobalConfigSave_MergedReposInvalidateCachedLookups(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
@@ -349,28 +405,62 @@ func TestGlobalConfigSave_MergedReposInvalidateCachedLookups(t *testing.T) {
 	assert.NotEmpty(t, cm.RepoTrackSnapshot().RootCandidates(repoB))
 }
 
-// An empty server list on a project entry trusts every server, so merging two
-// narrowed lists must never produce an empty one.
-func TestGlobalConfigSave_ConcurrentServerNarrowingNeverTrustsEveryServer(t *testing.T) {
+// A daemon must not hang on a lock another process never releases.
+func TestGlobalConfigSave_LockTimeoutReturnsError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	root := t.TempDir()
+	gc, err := LoadGlobal(path)
+	require.NoError(t, err)
+	held := flock.New(path + ".lock")
+	locked, err := held.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked)
+	t.Cleanup(func() { _ = held.Unlock() })
+
+	originalTimeout := globalConfigLockTimeout
+	globalConfigLockTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { globalConfigLockTimeout = originalTimeout })
+
+	gc.ActiveProject = "blocked"
+	require.ErrorContains(t, gc.Save(), "locking global config")
+	_, statErr := os.Stat(path)
+	assert.True(t, os.IsNotExist(statErr), "nothing is written without the lock")
+}
+
+// TestGlobalConfigSaveHelperProcess is the other process of
+// TestGlobalConfigSave_OtherProcessSaveAndCrashWithLockHeld.
+func TestGlobalConfigSaveHelperProcess(t *testing.T) {
+	path := os.Getenv("GORTEX_TEST_GLOBAL_CONFIG_HELPER")
+	if path == "" {
+		t.Skip("helper process only")
+	}
+	gc, err := LoadGlobal(path)
+	require.NoError(t, err)
+	gc.Daemon.HTTPAddr = "127.0.0.1:7411"
+	require.NoError(t, gc.Save())
+	// Take the lock and exit without releasing it, as a crash would.
+	require.NoError(t, flock.New(path+".lock").Lock())
+	os.Exit(0)
+}
+
+func TestGlobalConfigSave_OtherProcessSaveAndCrashWithLockHeld(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	seed, err := LoadGlobal(path)
 	require.NoError(t, err)
-	seed.LSP.BuildTrust.Projects = []LSPBuildTrustProject{{Root: root, Servers: []string{"gopls", "pyright"}}}
+	seed.Daemon.MemoryLimit = "2GiB"
 	require.NoError(t, seed.Save())
-
 	a, err := LoadGlobal(path)
 	require.NoError(t, err)
-	b, err := LoadGlobal(path)
-	require.NoError(t, err)
-	b.LSP.BuildTrust.Projects[0].Servers = []string{"pyright"}
-	require.NoError(t, b.Save())
-	a.LSP.BuildTrust.Projects[0].Servers = []string{"gopls"}
-	require.NoError(t, a.Save())
 
+	cmd := exec.Command(os.Args[0], "-test.run=^TestGlobalConfigSaveHelperProcess$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "GORTEX_TEST_GLOBAL_CONFIG_HELPER="+path)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	a.ActiveProject = "work"
+	require.NoError(t, a.Save(), "the OS releases a dead process's lock")
 	reloaded, err := LoadGlobal(path)
 	require.NoError(t, err)
-	require.Len(t, reloaded.LSP.BuildTrust.Projects, 1)
-	assert.NotEmpty(t, reloaded.LSP.BuildTrust.Projects[0].Servers)
-	assert.NotEqual(t, LSPBuildTrustModeProject, reloaded.LSPBuildTrustMode(root))
+	assert.Equal(t, "work", reloaded.ActiveProject)
+	assert.Equal(t, "127.0.0.1:7411", reloaded.Daemon.HTTPAddr, "the other process's save survives")
+	assert.Equal(t, "2GiB", reloaded.Daemon.MemoryLimit)
 }
