@@ -706,7 +706,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	// Waiting producers give reclaim a stable frontier without taking credit
 	// from edits. Keep the ordinary yielding policy while serving them.
 	bound := s.walBoundAttempt()
-	producerWaiting := s.warmupWALWaiters.Load() > 0 && !laneBusy && !s.writeWanted()
+	producerWaiting := s.warmupWALWaiters.Load() > 0 && !laneBusy && s.writeDemandCause() == nil
 	servingProducer := bound || producerWaiting
 	lastResortMark := walReclaimLastResortBytes(cfg)
 	var size int64
@@ -821,8 +821,8 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "copy_budget"}
 	}
 
-	fileBefore := s.observedWALFileSize(walPath)
-	policyBefore := s.walReclaimPolicyBytesFor(fileBefore)
+	state := s.sampleWALReclaim(walPath, cfg)
+	fileBefore, policyBefore := state.fileBytes, state.policyBytes
 	res = walReclaimResult{
 		attempt: attempt, bytesBefore: fileBefore, leaseOverride: leaseOverride, began: true,
 		copy: attempt.copy, pressure: pressure, hardCap: hardCap, bulkCompletion: leaseOverride, bound: bound,
@@ -830,7 +830,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		lastResort:      lastResortMark > 0 && policyBefore >= lastResortMark && !servingProducer,
 	}
 	// Nothing in the log and nothing to shrink: never touch the writer.
-	if snap, ok := readWALIndexSnapshot(s.dbPath); ok && snap.MxFrame == 0 && policyBefore <= cfg.thresholdBytes {
+	if snap, ok := readWALIndexSnapshot(s.dbPath); ok && snap.MxFrame == 0 && !state.due {
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "nothing_to_reclaim", bytesBefore: res.bytesBefore}
 	}
 	// A below-ceiling standalone bulk writer cannot grant reset authority.
@@ -929,7 +929,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			// Never inside an edit: only an attempt that runs through a busy
 			// lane (pressure, hard cap) may hold the writer during one.
 			yieldsToLane := !res.pressure && !res.hardCap
-			if s.walRemainderFits(&res) && (!s.writeWanted() || res.burstException()) && (!yieldsToLane || !s.buildLaneBusy()) {
+			if s.walRemainderFits(&res) && (s.writeDemandCause() == nil || res.burstException()) && (!yieldsToLane || !s.buildLaneBusy()) {
 				outcome, reason := res.outcome, res.reason
 				var done bool
 				var herr error
@@ -1350,7 +1350,7 @@ func (s *Store) reclaimWALInLane(ctx context.Context, cfg walReclaimConfig, ckpt
 	if derr != nil && (!errors.Is(derr, errSQLiteCheckpointIncomplete) || yctx.Err() != nil) {
 		return giveUp(fmt.Sprintf("backfill_failed error=%v", derr), derr)
 	}
-	if delta.WALFrames == 0 && s.walReclaimPolicyBytes(s.dbPath+"-wal") <= cfg.thresholdBytes {
+	if delta.WALFrames == 0 && !s.sampleWALReclaim(s.dbPath+"-wal", cfg).due {
 		res.outcome, res.reason = walReclaimSkipped, "nothing_to_reclaim"
 		return errWALReclaimNothing
 	}
@@ -1418,7 +1418,7 @@ func (s *Store) reclaimWALWithOpenReadGate(yctx, operationCtx context.Context, c
 			return err, expired
 		}
 		res.frames = delta.WALFrames
-		if delta.WALFrames == 0 && s.walReclaimPolicyBytes(s.dbPath+"-wal") <= cfg.thresholdBytes {
+		if delta.WALFrames == 0 && !s.sampleWALReclaim(s.dbPath+"-wal", cfg).due {
 			res.outcome, res.reason = walReclaimSkipped, "nothing_to_reclaim"
 			return errWALReclaimNothing, false
 		}
@@ -1890,8 +1890,8 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 			_ = ckptDB.Close()
 		}
 	}()
-	// The loop attempts only while the log is over its threshold, so the
-	// pressure cap bounds every wait between attempts there.
+	// Bound retry spacing while the log is over its threshold or a producer
+	// is waiting for headroom.
 	schedule := newWALReclaimSchedule(walReclaimBackoffInitial, min(walReclaimBackoffMax, walReclaimPressureBackoffMax))
 	var skipLog walReclaimSkipLog
 	ticker := time.NewTicker(poll)
@@ -1917,10 +1917,6 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 		}
 		return err
 	}
-	sample := func() (policyBytes int64, shrink, overThreshold bool) {
-		shrink, policyBytes = s.walShrinkState(s.observedWALFileSize(walPath))
-		return policyBytes, shrink, policyBytes > cfg.thresholdBytes
-	}
 	runShrink := func(postReset, overThreshold bool) bool {
 		if overThreshold {
 			if postReset {
@@ -1935,7 +1931,7 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 		if postReset && errors.Is(err, errWALShrinkWALRegrown) {
 			wakeLoop()
 		} else if slices > 0 && errors.Is(err, context.DeadlineExceeded) {
-			if _, shrink, over := sample(); shrink && !over {
+			if state := s.sampleWALReclaim(walPath, cfg); state.shrink && state.policyBytes <= cfg.thresholdBytes {
 				wakeLoop()
 			}
 		}
@@ -1958,15 +1954,17 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 			// A residue drain handed its busy TRUNCATE over: try now.
 			schedule.nextAt = now
 		}
-		size, shrink, overThreshold := sample()
-		if shrink && runShrink(false, overThreshold) {
+		state := s.sampleWALReclaim(walPath, cfg)
+		// Shrink dead space before resetting live frames. A producer may need
+		// that space back even when the ordinary reset threshold is not met.
+		if state.shrink && runShrink(false, state.policyBytes > cfg.thresholdBytes) {
 			now = time.Now()
-			size, _, overThreshold = sample()
+			state = s.sampleWALReclaim(walPath, cfg)
 		}
 		if s.walReclaim.interactive.lastResortDef.Load() > 0 {
-			s.clearLastResortDeferralsBelow(size, walReclaimLastResortBytes(cfg))
+			s.clearLastResortDeferralsBelow(state.policyBytes, walReclaimLastResortBytes(cfg))
 		}
-		if !schedule.ready(now) || !overThreshold {
+		if !schedule.ready(now) || !state.due {
 			continue
 		}
 		if err := openCheckpoint(); err != nil {
@@ -1985,11 +1983,26 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 			wakeLoop()
 		}
 		if res.outcome == walReclaimReset {
-			if _, shrink, over := sample(); shrink {
-				runShrink(true, over)
+			if state := s.sampleWALReclaim(walPath, cfg); state.shrink {
+				runShrink(true, state.policyBytes > cfg.thresholdBytes)
 			}
 		}
 	}
+}
+
+type walReclaimSample struct {
+	fileBytes, policyBytes int64
+	shrink, due            bool
+}
+
+func (s *Store) sampleWALReclaim(walPath string, cfg walReclaimConfig) walReclaimSample {
+	fileBytes := s.observedWALFileSize(walPath)
+	shrink, policyBytes := s.walShrinkState(fileBytes)
+	due := policyBytes > cfg.thresholdBytes
+	if !due && s.warmupWALWaiters.Load() > 0 {
+		due = !s.warmupWALReady(fileBytes, retirementWALMark(cfg.thresholdBytes, cfg.ceilingBytes), cfg.ceilingBytes)
+	}
+	return walReclaimSample{fileBytes: fileBytes, policyBytes: policyBytes, shrink: shrink, due: due}
 }
 
 // shrinkWALUntilStopped gives the shared loop a bounded, shutdown-aware pass.
@@ -2399,7 +2412,7 @@ func (s *Store) reclaimWALResetHoldOnce(ctx context.Context, cfg walReclaimConfi
 	}
 	if first {
 		res.frames = delta.WALFrames
-		if delta.WALFrames == 0 && s.walReclaimPolicyBytes(s.dbPath+"-wal") <= cfg.thresholdBytes {
+		if delta.WALFrames == 0 && !s.sampleWALReclaim(s.dbPath+"-wal", cfg).due {
 			res.outcome, res.reason = walReclaimSkipped, "nothing_to_reclaim"
 			return false, errWALReclaimNothing
 		}

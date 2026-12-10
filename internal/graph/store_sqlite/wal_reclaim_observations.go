@@ -33,7 +33,13 @@ func (s *Store) writeDemandCause() error {
 	if s.writeMu.waiting() > 0 {
 		return walParkedDemand
 	}
-	if s.writeIntents.Load() > 0 {
+	intents := &s.writeIntents
+	if s.warmupWALWaiters.Load() > 0 {
+		// A queued checkout ticket may need this producer to finish before it
+		// can write. Keep priority for ordinary mutations and parked writers.
+		intents = &s.foldWriteIntents
+	}
+	if intents.Load() > 0 {
 		return walIntentDemand
 	}
 	return nil

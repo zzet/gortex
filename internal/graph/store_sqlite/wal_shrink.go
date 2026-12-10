@@ -524,7 +524,7 @@ func (s *Store) shrinkWALBounded(ctx context.Context, ckptDB *sql.DB, regrowLimi
 		}
 		// A slice is an ftruncate under the writer. Wait for a gap, but
 		// reassess regrowth on every tick while yielding to writers.
-		if s.writeWanted() || (s.cycleYieldEnabled() && s.buildLaneBusy() && s.warmupWALWaiters.Load() == 0) {
+		if s.writeDemandCause() != nil || (s.cycleYieldEnabled() && s.buildLaneBusy() && s.warmupWALWaiters.Load() == 0) {
 			if err := waitPoll(); err != nil {
 				return slices, shrunk, err
 			}

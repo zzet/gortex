@@ -78,7 +78,7 @@ func (s *Store) interactiveReadYieldActive(res *walReclaimResult) bool {
 }
 
 func (s *Store) editBurstActive() bool {
-	return s.buildLaneBusy() || s.editIntentActive() || s.writeWanted()
+	return s.buildLaneBusy() || (s.warmupWALWaiters.Load() == 0 && s.editIntentActive()) || s.writeDemandCause() != nil
 }
 
 func (r *walReclaimResult) burstException() bool {
@@ -119,8 +119,8 @@ func (s *Store) reclaimCompletionCause(ctx context.Context, r *walReclaimResult)
 	completionBurst := s.editBurstActive()
 	if r.warmupShrink && s.warmupWALWaiters.Load() > 0 {
 		// The producer holds no store lock while it waits for this shrink.
-		// Exempt only its build lane, never writer demand or interactive reads.
-		completionBurst = s.writeWanted() || s.editIntentActive()
+		// Exempt its build lane; competing writers and interactive reads still win.
+		completionBurst = s.writeDemandCause() != nil
 	}
 	if !r.burstException() && completionBurst {
 		r.deferredEditBurst = true

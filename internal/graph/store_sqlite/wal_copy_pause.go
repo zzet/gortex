@@ -306,12 +306,12 @@ func (p *walCopyPacer) beforeWrite(n int64) {
 	// A blocked warm producer is not an edit burst: its own lane must not
 	// consume the background editing allowance before it can make progress.
 	// Recheck actual writer demand for every page and inside an existing wait.
-	warmupWaiting := st.warmupWALWaiters.Load() > 0 && !st.writeWanted()
+	warmupWaiting := st.warmupWALWaiters.Load() > 0 && st.writeDemandCause() == nil
 	if p.rate > 0 && !p.overPacingMark && !warmupWaiting && st.walCopy.editing(now) && !p.stopped() {
 		if wait := st.walCopy.take(now, n, p.rate); wait > 0 {
 			deadline := now.Add(wait)
 			for time.Now().Before(deadline) && !p.stopped() {
-				if st.warmupWALWaiters.Load() > 0 && !st.writeWanted() {
+				if st.warmupWALWaiters.Load() > 0 && st.writeDemandCause() == nil {
 					break
 				}
 				// Writers can cross the pressure mark while this page waits

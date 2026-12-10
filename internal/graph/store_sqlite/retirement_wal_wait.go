@@ -156,7 +156,7 @@ func (s *Store) AwaitWarmupWAL(ctx context.Context) error {
 		return nil
 	}
 	ready := func() bool {
-		return s.retirementLogBytes() < mark && walFileSize(s.dbPath+"-wal") <= ceiling/2
+		return s.warmupWALReady(walFileSize(s.dbPath+"-wal"), mark, ceiling)
 	}
 	if ready() {
 		return nil
@@ -174,6 +174,12 @@ func (s *Store) AwaitWarmupWAL(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// warmupWALReady is shared by the producer and the reclaim loop: a valid
+// ceiling can require physical headroom before the live WAL reaches its mark.
+func (s *Store) warmupWALReady(fileBytes, mark, ceiling int64) bool {
+	return fileBytes <= ceiling/2 && s.retirementLogBytes() < mark
 }
 
 func (s *Store) waitForWALReclaim(ctx context.Context, maxWait time.Duration, ready func() bool) error {
