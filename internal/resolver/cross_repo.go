@@ -91,6 +91,9 @@ type CrossRepoResolver struct {
 	// sound; an interleaving writer is detected via the store mutation
 	// revision at the chunk yield and flushes it.
 	hotCache *resolveHotCache
+	// nameLookupKeepsAllKinds makes the name warm-up read every kind, as it
+	// did before crossRepoNonCandidateKinds; tests compare the two.
+	nameLookupKeepsAllKinds bool
 	// placeholderSrcIdx is the cross-repo mirror of the field of the same
 	// name on Resolver: the per-ResolveAll-pass set of dataflow placeholder
 	// sources consulted before any reconciliation probe (see
@@ -1897,6 +1900,10 @@ func (cr *CrossRepoResolver) clearLookupCache() {
 // per-pass name→repo index collects only the relevant few. Names absent from
 // the index (not pre-warmed) fall through to the flat cache, preserving the
 // negative-cache + correctness contract.
+//
+// Like cachedFindNodesByName, the pre-warmed index holds no parameter,
+// local, field or import node (crossRepoNonCandidateKinds): a name only
+// those kinds carry reads as an authoritative negative here.
 func (cr *CrossRepoResolver) scopedCandidates(e *graph.Edge, name string) []*graph.Node {
 	byRepo, ok := cr.nodesByNameRepo[name]
 	if !ok {
@@ -1954,6 +1961,12 @@ func (cr *CrossRepoResolver) cachedGetNode(id string) *graph.Node {
 // cachedFindNodesByName consults the per-pass name cache first. A
 // pre-warmed name with no node returns empty (authoritative negative);
 // a name absent from the cache falls through to the store.
+//
+// The pre-warmed buckets leave out crossRepoNonCandidateKinds (parameters,
+// locals, fields, imports), so a name only those kinds carry is a cached
+// negative. A future consumer of fields or imports by name must not read
+// this cache (or scopedCandidates, built from it) without widening the
+// warm-up first.
 func (cr *CrossRepoResolver) cachedFindNodesByName(name string) []*graph.Node {
 	if name == "" {
 		return nil
@@ -2682,13 +2695,27 @@ func (cr *CrossRepoResolver) hotCachedNodesByIDs(ids []string) map[string]*graph
 	return out
 }
 
+// crossRepoNonCandidateKinds are node kinds no cross-repository lookup by name
+// can choose: every consumer of the pass's name buckets keeps only functions,
+// methods, types, interfaces, variables and constants. Parameters, locals,
+// fields and import nodes carry the commonest names in a codebase (err, ok,
+// ctx, import aliases) and were nearly all of the rows an edit's warm-up read.
+var crossRepoNonCandidateKinds = []graph.NodeKind{graph.KindLocal, graph.KindParam, graph.KindField, graph.KindImport}
+
+func (cr *CrossRepoResolver) findCandidateNodesByNames(names []string) map[string][]*graph.Node {
+	if cr.nameLookupKeepsAllKinds {
+		return cr.graph.FindNodesByNames(names)
+	}
+	return graph.FindNodesByNamesExcludingKinds(cr.graph, names, crossRepoNonCandidateKinds)
+}
+
 // hotCachedNodesByNames answers global name buckets from the pass-scoped hot
 // cache, including cached negatives — no nodes are created while the pass
 // holds its mutex, and an interleaving writer flushes the cache at the chunk
 // yield. Only cache misses reach the store.
 func (cr *CrossRepoResolver) hotCachedNodesByNames(names []string) map[string][]*graph.Node {
 	if cr.hotCache == nil {
-		return cr.graph.FindNodesByNames(names)
+		return cr.findCandidateNodesByNames(names)
 	}
 	out := make(map[string][]*graph.Node, len(names))
 	missing := make([]string, 0, len(names))
@@ -2702,7 +2729,7 @@ func (cr *CrossRepoResolver) hotCachedNodesByNames(names []string) map[string][]
 		}
 	}
 	if len(missing) > 0 {
-		fetched := cr.graph.FindNodesByNames(missing)
+		fetched := cr.findCandidateNodesByNames(missing)
 		for _, name := range missing {
 			hits := fetched[name]
 			if hits != nil {

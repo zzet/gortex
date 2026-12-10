@@ -234,7 +234,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		daemon.ClearStopIntent()
 	}
 	if isDaemonRunning() {
-		return fmt.Errorf("daemon already running (socket: %s)", daemon.SocketPath())
+		err := fmt.Errorf("daemon already running (socket: %s)", daemon.SocketPath())
+		if pid, ok := daemon.RunningPID(); ok {
+			err = fmt.Errorf("daemon already running (socket: %s, pid %d) — stop it with `gortex daemon stop`, or use `gortex daemon restart`", daemon.SocketPath(), pid)
+		}
+		if !daemonDetach {
+			logDaemonStartConflict(daemon.LogFilePath(), "socket already held by another daemon", err)
+		}
+		return err
 	}
 	// IsRunning only probes the socket. A daemon that is mid-shutdown — or
 	// one whose socket wedged — still owns the PID file and, crucially, still
@@ -245,7 +252,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// yet (that happens in the serve loop), so this can't false-positive on
 	// the daemon we're in the middle of starting.
 	if pid, ok := daemon.RunningPID(); ok {
-		return fmt.Errorf("daemon already running (pid %d) — stop it with `gortex daemon stop`, or use `gortex daemon restart`", pid)
+		err := fmt.Errorf("daemon already running (pid %d) — stop it with `gortex daemon stop`, or use `gortex daemon restart`", pid)
+		if !daemonDetach {
+			logDaemonStartConflict(daemon.LogFilePath(), "pid file held by another daemon", err)
+		}
+		return err
 	}
 	if daemonDetach && os.Getenv("GORTEX_DAEMON_CHILD") != "1" {
 		return spawnDetachedDaemon(detachedDaemonArgs(cmd.Flags(), daemonStartAcceptedFlags()))
@@ -326,6 +337,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		srv.HTTPAddr, srv.HTTPHandler = httpAddr, httpHandoff
 	}
 	if err := srv.Listen(); err != nil {
+		logger.Error("daemon: failed to bind control socket (another daemon may already hold it)",
+			zap.String("socket", daemon.SocketPath()),
+			zap.Error(err),
+		)
 		startupReporter.Fail(err)
 		return err
 	}
@@ -336,6 +351,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 
 	state, err := buildDaemonStateForStart(logger, startupReporter.ObserveMigration)
 	if err != nil {
+		logger.Error("daemon: startup failed", zap.Error(err))
 		startupReporter.Fail(err)
 		return fmt.Errorf("build daemon state: %w", err)
 	}

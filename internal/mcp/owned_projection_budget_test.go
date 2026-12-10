@@ -74,6 +74,9 @@ func (s *ownedBudgetCarryStore) GetOutEdgesByNodeIDsWithMetadataContext(ctx cont
 }
 
 func TestRegisteredSummaryKeepsOwnedProjectionAfterCarryBudgetExpires(t *testing.T) {
+	// The write would hand its parse to the patch, which then never enters
+	// the held parser; make the patch parse as it does without a handoff.
+	t.Cleanup(indexer.SuspendProjectedHandoffs())
 	selectedProjectionRegistry(t)
 	require.True(t, tokens.EncoderReady())
 	t.Setenv("GORTEX_FORCE_FSNOTIFY", "1")

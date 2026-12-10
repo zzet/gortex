@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -200,10 +201,39 @@ func TestBenchCmd_Registered(t *testing.T) {
 	}
 }
 
+// TestSwebenchAvailable_DefaultsHonest pins that swebench reports itself
+// available only with both a Python interpreter on PATH and an eval/
+// directory in the working directory, so the bench subcommand skips
+// gracefully everywhere else.
 func TestSwebenchAvailable_DefaultsHonest(t *testing.T) {
-	// On a developer box with python3 + an eval/ directory this
-	// returns true; on a stripped-down CI it returns false. Either
-	// way, the function must NOT panic and the bench subcommand
-	// will respect the result by skipping gracefully.
-	_ = swebenchAvailable()
+	work := t.TempDir()
+	t.Chdir(work)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if swebenchAvailable() {
+		t.Error("available with neither a Python interpreter nor eval/")
+	}
+
+	python := filepath.Join(bin, "python3")
+	if runtime.GOOS == "windows" {
+		python += ".exe" // LookPath matches by PATHEXT on Windows
+	}
+	if err := os.WriteFile(python, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if swebenchAvailable() {
+		t.Error("available without an eval/ directory")
+	}
+
+	if err := os.Mkdir(filepath.Join(work, "eval"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !swebenchAvailable() {
+		t.Error("unavailable with python3 on PATH and an eval/ directory")
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	if swebenchAvailable() {
+		t.Error("available with eval/ but no Python interpreter on PATH")
+	}
 }

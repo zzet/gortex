@@ -240,8 +240,8 @@ func loadEmbeddedMCPGlobalConfig(path string, roots ...string) (*config.GlobalCo
 	}
 	if !global.MCP.AllowEmbedded {
 		return nil, fmt.Errorf(
-			"gortex daemon is unavailable and embedded MCP mode is disabled by default; run `gortex daemon start` or set `mcp.allow_embedded: true` in the machine-global config %q",
-			path,
+			"gortex daemon is unavailable and embedded MCP mode is disabled by default; run `%s` or set `mcp.allow_embedded: true` in the machine-global config %q",
+			daemonStartCommand(), path,
 		)
 	}
 	if err := embeddedConfigInRepository(path, append(global.ConfiguredRepoRoots(), roots...)...); err != nil {
@@ -402,7 +402,7 @@ func runMCP(cmd *cobra.Command, args []string) error {
 		return daemonMismatchError(observedMismatch)
 	}
 	if mcpForceProxy {
-		return fmt.Errorf("gortex daemon is unavailable and --proxy requires it; start the daemon with `gortex daemon start`")
+		return fmt.Errorf("gortex daemon is unavailable and --proxy requires it; start the daemon with `%s`", daemonStartCommand())
 	}
 
 	logger := newLogger()
