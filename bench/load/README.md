@@ -1310,7 +1310,8 @@ than printing an unqualified verdict. It lists every comparable timing metric
 more than 15% slower, without introducing budgets or CI pass/fail lanes.
 
 `--cpu-profile 60s` records an owned loopback pprof capture during an eligible
-8-reader or primary-plus-4-linked-worktree phase (duration must fit the phase).
+8-reader, or primary-plus-4 or primary-plus-8-linked-worktree, phase (duration
+must fit the phase).
 Inspect artifacts with `go tool pprof -top -nodecount=30 profile.cpu.pprof` and
 retain the exact run JSON alongside them. Real reference/floor baselines,
 repeatability, throughput scaling, and CPU-cause attribution require measured

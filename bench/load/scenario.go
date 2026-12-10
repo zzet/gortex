@@ -543,7 +543,7 @@ func measureStandalone(ctx context.Context, o runOptions, p *privateRun, clients
 	phase.Started = time.Now()
 	monitor := startMonitor(p, sampler, group)
 	var profileDone chan error
-	if o.CPUProfile > 0 && ((phase.Name == "read" && o.Agents == 8) || (phase.Name == "worktrees" && o.Worktrees == 4)) {
+	if o.CPUProfile > 0 && ((phase.Name == "read" && o.Agents == 8) || (phase.Name == "worktrees" && (o.Worktrees == 4 || o.Worktrees == 8))) {
 		profileDone = make(chan error, 1)
 		path := filepath.Join(p.Root, phase.Name+".cpu.pprof")
 		artifacts["cpu_profile"] = path
