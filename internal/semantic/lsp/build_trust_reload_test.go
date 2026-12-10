@@ -57,5 +57,7 @@ func TestUserBuildTrustHonorsXDGConfigHome(t *testing.T) {
 	cfg := filepath.Join(cfgDir, "config.yaml")
 	require.NoError(t, os.WriteFile(cfg, []byte("lsp:\n  build_trust:\n    projects:\n      - root: "+repo+"\n"), 0o600))
 
-	require.True(t, loadUserBuildTrust().Trusts(repo, "zls"))
+	trust, inside := loadUserBuildTrust(repo)
+	require.Empty(t, inside)
+	require.True(t, trust.Trusts(repo, "zls"))
 }
