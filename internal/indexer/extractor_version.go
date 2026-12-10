@@ -186,6 +186,15 @@ func ExtractorLangForFile(rel string) string {
 }
 
 func extractorVersionExtension(rel string) string {
+	// .env.example, .env.local and other .env.* files are dotenv files whose
+	// extension is their suffix; key them as .env so a dotenv bump reaches them.
+	base := rel
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	if strings.HasPrefix(base, ".env.") {
+		return ".env"
+	}
 	ext := filepath.Ext(rel)
 	switch ext {
 	case ".C", ".H":
