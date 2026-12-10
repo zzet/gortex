@@ -16,11 +16,19 @@ import (
 // kept only when no layer above its level speaks for its identity (the same
 // composition rule as composedFindNodesByNames).
 //
-// Every part of the read goes through the checked form its source offers
-// (CheckedNameReader, OverlayLayerCheckedNameReader), and a failed part fails
-// the read: the resolver keeps a scope read's misses as known-absent for the
-// rest of its pass, and the per-stack cache keeps them for every delta over
-// the stack, so a failure answered as misses would leave edges unresolved.
+// The store and the immutable layers are read through the checked form each
+// offers (CheckedNameReader, OverlayLayerCheckedNameReader), and a failed read
+// fails the scope read: the resolver keeps a scope read's misses as
+// known-absent for the rest of its pass, and the per-stack cache keeps them
+// for every delta over the stack, so a failure answered as misses would leave
+// edges unresolved.
+//
+// One exception remains: a dirty-chain layer whose rows the chain-row keeper
+// holds (chainRowsFor) is answered from those rows, which the keeper loads
+// whole through the layer's unchecked Nodes and Edges and keeps across the
+// stack. If that load fails (a chain layer's Nodes read during a store swap),
+// the keeper keeps the partial rows, and later scope reads return a nil error
+// with the layer's names missing.
 
 var _ ResolverNameScopeFinder = (*DeltaWriter)(nil)
 var _ RepoNamesNodeFinder = (*DeltaWriter)(nil)
@@ -284,6 +292,8 @@ func (dw *DeltaWriter) upperLayerNames(s deltaStack, reads *nameReads, k int, na
 			continue
 		}
 		if rows, ok := dw.chainRowsFor(l); ok {
+			// Kept whole-layer rows, loaded unchecked: the exception the
+			// file comment names.
 			for _, name := range names {
 				for _, n := range rows.byName[name] {
 					keep(name, n)

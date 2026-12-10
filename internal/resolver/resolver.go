@@ -592,6 +592,10 @@ type Resolver struct {
 	// workers, so namesMissMu guards it. Cleared with the page caches.
 	namesMiss   map[resolverNameLookupScope]map[string][]*graph.Node
 	namesMissMu sync.RWMutex
+	// namesMissFailLogged is set once namesInScopeMiss has logged a failed
+	// lookup at Warn in this pass; the pass's later failures log at Debug, so
+	// a failing store does not log one Warn line per edge.
+	namesMissFailLogged atomic.Bool
 
 	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
@@ -1987,6 +1991,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 
 	passIndexes := newResolveAllPassIndexes(r)
 	defer passIndexes.close()
+	r.namesMissFailLogged.Store(false)
 
 	// Pass-scoped hot lookup cache: answers repeat node/name hydration across
 	// pages (and the guard's re-reads) without re-touching the store. Torn

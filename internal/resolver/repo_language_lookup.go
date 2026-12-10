@@ -353,8 +353,9 @@ func (r *Resolver) cachedFindNodesByNameInRepoForEdge(name, repo string, edge *g
 // namesInScopeMiss answers a name the warm-up did not read, through the
 // store's scoped name finder when it has one (a per-file delta keeps those
 // answers per stack), and keeps the answer for the rest of the pass. A failed
-// read is logged and kept nowhere: the edge is answered from the store's
-// public read for this lookup only, and the name is read again next time.
+// read is kept nowhere: the edge is answered from the store's public read for
+// this lookup only, and the name is read again next time. The pass's first
+// failure is logged at Warn, the rest at Debug.
 //
 // It runs inside ResolveAllContext's parallel workers. The warmed page cache
 // (nodesByRepoLanguageName) is installed whole before the workers start and
@@ -377,7 +378,11 @@ func (r *Resolver) namesInScopeMiss(scope resolverNameLookupScope, languages []s
 	}})
 	if err != nil || len(results) != 1 {
 		if err != nil {
-			r.logger.Warn("resolver: scoped name lookup failed",
+			log := r.logger.Debug
+			if r.namesMissFailLogged.CompareAndSwap(false, true) {
+				log = r.logger.Warn
+			}
+			log("resolver: scoped name lookup failed",
 				zap.String("name", name),
 				zap.String("repo", scope.repo),
 				zap.Error(err))

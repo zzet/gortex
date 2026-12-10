@@ -30,8 +30,8 @@ type OverlayLayerCheckedNameReader interface {
 
 // nameReads reads the parts of one composed name read. A checked one reads
 // through the checked form each source offers and keeps the first error; a
-// source without one (an in-memory graph or layer) cannot fail and is read
-// through its public form. An unchecked one is the public forms throughout,
+// source without one is read through its public form (the current ones, an
+// in-memory graph or layer, have reads that do not fail). An unchecked one is the public forms throughout,
 // for the public reads, which keep their failure behaviour. A composition is
 // read on one goroutine, so nameReads takes no lock.
 type nameReads struct {

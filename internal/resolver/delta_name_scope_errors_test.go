@@ -195,8 +195,8 @@ func TestDeltaWriterPublicNameReadKeepsNoNegativesOnFailure(t *testing.T) {
 }
 
 // A name the warm-up did not read is looked up on its own; when that lookup
-// fails, the failure is logged and its answer is kept nowhere, so the next
-// lookup of the name reads it again.
+// fails, its answer is kept nowhere, so the next lookup of the name reads it
+// again, and the pass logs one Warn line, not one per failing lookup.
 func TestNamesInScopeMissKeepsNoAnswerOfAFailedRead(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	r := New(graph.NewDeltaWriter(closedDeltaNameScopeStore(t), nil))
@@ -206,13 +206,16 @@ func TestNamesInScopeMissKeepsNoAnswerOfAFailedRead(t *testing.T) {
 	source := &graph.Node{ID: "app/a.go::Run", Kind: graph.KindFunction, Name: "Run", FilePath: "app/a.go", RepoPrefix: "app", Language: "go"}
 	r.nodeByID = map[string]*graph.Node{source.ID: source}
 	edge := &graph.Edge{From: source.ID, To: "unresolved::Helper", Kind: graph.EdgeCalls, FilePath: "app/a.go", Line: 3}
-	if got := r.cachedFindNodesByNameInRepoForEdge("Helper", "app", edge); len(got) != 0 {
-		t.Fatalf("a closed store answered %v", got)
+	for range 3 {
+		if got := r.cachedFindNodesByNameInRepoForEdge("Helper", "app", edge); len(got) != 0 {
+			t.Fatalf("a closed store answered %v", got)
+		}
+		if _, kept := r.namesMiss[scope]["Helper"]; kept {
+			t.Fatal("the answer of a failed lookup was kept for the rest of the pass")
+		}
 	}
-	if _, kept := r.namesMiss[scope]["Helper"]; kept {
-		t.Fatal("the answer of a failed lookup was kept for the rest of the pass")
-	}
+	// One Warn line for the pass, however many lookups fail.
 	if logs.FilterMessage("resolver: scoped name lookup failed").Len() != 1 {
-		t.Fatalf("the failed lookup was not logged: %v", logs.All())
+		t.Fatalf("failed lookups logged %d Warn lines, want 1: %v", logs.FilterMessage("resolver: scoped name lookup failed").Len(), logs.All())
 	}
 }

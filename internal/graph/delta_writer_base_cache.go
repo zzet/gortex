@@ -826,14 +826,6 @@ func (c *BaseProjectionCache) StackNodeStats() (hits, misses int) {
 	return c.stackNodeHit, c.stackNodeMis
 }
 
-// stackNames is stackNamesChecked for a load that cannot fail.
-func (c *BaseProjectionCache) stackNames(scopeKey string, names []string, allowEvict bool, load func([]string) map[string][]*Node) map[string][]*Node {
-	out, _ := c.stackNamesChecked(scopeKey, names, allowEvict, func(missing []string) (map[string][]*Node, error) {
-		return load(missing), nil
-	})
-	return out
-}
-
 // stackNamesChecked answers names in one repository/language scope as the
 // layers below a delta compose them, loading the missing names in one call.
 // An absent name is kept as known-absent, so a load that fails keeps nothing:
