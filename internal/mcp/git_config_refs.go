@@ -340,9 +340,9 @@ func isGortexConfigName(leaf string) bool {
 // stay writable: no tool loads them from there. Language server build
 // configuration does not get that exemption, since Gortex itself opens fixture
 // files in the servers that read it.
-func agentConfigTarget(path string, anchors ...string) (string, bool) {
-	clean := filepath.Clean(path)
-	for _, c := range []string{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)} {
+func agentConfigTarget(path writeGuardPath, anchors ...string) (string, bool) {
+	var candidateBuf [3]string
+	for _, c := range path.appendSpellings(candidateBuf[:0]) {
 		vol := filepath.VolumeName(c)
 		raw := strings.FieldsFunc(c[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator })
 		parts := make([]string, len(raw))

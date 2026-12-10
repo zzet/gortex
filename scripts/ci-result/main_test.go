@@ -65,8 +65,10 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 			results: map[string]string{"smoke": "skipped"}},
 		{name: "full main", event: "push", outputs: map[string]string{"mode": "full", "macos": "true"},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
-		{name: "full manual", event: "workflow_dispatch", outputs: map[string]string{"mode": "full", "macos": "true"},
+		{name: "full manual", event: "workflow_dispatch", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true"},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped", "parser-stress": "success"}},
+		{name: "full nightly", event: "schedule", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true"},
+			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			needs := affectedPRNeeds()
@@ -181,6 +183,10 @@ func assertCIWorkflowWiring(t *testing.T, input string) {
 		"if: always()", "go test -count=1 ./scripts/ci-result", "run: go run ./scripts/ci-result",
 		"go test -count=1 ./internal/citest", "go run ./scripts/ci-select --output test-selection.json",
 		"go run ./scripts/ci-test --selection test-selection.json",
+		"deep: ${{ steps.select.outputs.deep }}",
+		// The test build cache: restored everywhere, saved only from main.
+		"uses: actions/cache/restore@", "uses: actions/cache/save@",
+		"github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("workflow is missing required wiring %q", required)
@@ -216,5 +222,22 @@ func TestCIResultCLIRejectsMissingMalformedOrNonObjectNeeds(t *testing.T) {
 				t.Fatalf("unexpected invalid-input response: stdout=%s stderr=%s", &stdout, &stderr)
 			}
 		})
+	}
+}
+
+// Nightly and manual runs carry the deep-only work, so the gate refuses them
+// when the plan is not deep.
+func TestCIResultGateRequiresTheDeepTierForNightlyAndManualRuns(t *testing.T) {
+	for _, event := range []string{"schedule", "workflow_dispatch"} {
+		needs := affectedPRNeeds()
+		needs["plan"].Outputs["mode"] = "full"
+		needs["plan"].Outputs["macos"] = "true"
+		needs["plan"].Outputs["deep"] = "false"
+		needs["smoke"] = ciNeed{Result: "skipped"}
+		needs["benchmark"] = ciNeed{Result: "skipped"}
+		if event == "workflow_dispatch" {
+			needs["parser-stress"] = ciNeed{Result: "success"}
+		}
+		runCIGate(t, event, needs, "the deep tier must run for "+event)
 	}
 }

@@ -912,25 +912,11 @@ func applyBatchFileToContent(edit batchEditItem, content []byte) ([]byte, bool, 
 	if matches.count > 1 && !edit.ReplaceAll {
 		return nil, false, fmt.Errorf("old_string matches %d locations%s. Provide a larger fragment for uniqueness or set replace_all=true", matches.count, matchSpansHint(fileStr, matches.spans))
 	}
-	var newContent string
-	normalized := false
-	switch {
-	case matches.normalized:
-		limit := 1
-		if edit.ReplaceAll {
-			limit = -1
-		}
-		newContent = spliceSpansEOL(fileStr, matches.spans, edit.NewString, limit)
-		normalized = true
-	case edit.ReplaceAll:
-		newContent = strings.ReplaceAll(fileStr, edit.OldString, edit.NewString)
-	default:
-		newContent = strings.Replace(fileStr, edit.OldString, edit.NewString, 1)
+	newContent := matches.replace(fileStr, edit.NewString)
+	if string(newContent) == fileStr {
+		return nil, matches.normalized, fmt.Errorf("old_string and new_string are identical after line-ending normalization")
 	}
-	if newContent == fileStr {
-		return nil, normalized, fmt.Errorf("old_string and new_string are identical after line-ending normalization")
-	}
-	return []byte(newContent), normalized, nil
+	return newContent, matches.normalized, nil
 }
 
 func applyBatchSymbolToContent(edit batchEditItem, node *graph.Node, content []byte) ([]byte, bool, error) {

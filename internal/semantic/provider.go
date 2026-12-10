@@ -190,11 +190,12 @@ type EnrichResult struct {
 	// server advertised references but no call hierarchy — e.g. intelephense.
 	// Lets index_health distinguish this add mode from the hierarchy mode.
 	ReferencesAddPass bool `json:"references_add_pass,omitempty"`
-	// Degraded reports that the pass ran in a reduced mode — reference
-	// confirmation only, no hover / hierarchy sweep — because a server that
-	// needs a compilation database (clangd) found none. It is an intentional
-	// degradation, not a failure: the confirmed edges are trustworthy, but
-	// hover types and hierarchy edges are absent. DegradedReason carries why.
+	// Degraded reports that the pass ran in a reduced mode, not a failure:
+	// the edges it landed are trustworthy, but some are absent.
+	// DegradedReason carries why. Examples: a server that needs a
+	// compilation database (clangd) found none, so it confirmed references
+	// only, without hover types or hierarchy edges; or go/packages failed to
+	// load some packages, so their files have no compiler links.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
 	// Unresponsive reports that the language server did not work for this
@@ -264,8 +265,9 @@ type EnrichmentStatus struct {
 	// add mode. Distinguishes it from the call-hierarchy add mode.
 	ReferencesAddPass bool `json:"references_add_pass,omitempty"`
 	// Degraded marks that this provider could not run its full pass — e.g. a
-	// clangd sweep with no compilation database, or a language toolchain that
-	// would not load. State stays "completed"; DegradedReason says why.
+	// clangd sweep with no compilation database, a language toolchain that
+	// would not load, or Go packages that failed to load. State stays
+	// "completed"; DegradedReason says why.
 	//
 	// Degraded alone does not say whether anything landed, and the difference
 	// matters to index_health: a pass that still confirmed edges is a partial

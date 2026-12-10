@@ -47,11 +47,16 @@ func (s *Server) Start() error {
 	assert.Equal(t, "server.go::Server.Start", methods[0].ID)
 	assert.Equal(t, "Server", methods[0].Meta["receiver"])
 
-	// Check member_of edge.
+	// Check member_of edges: the method belongs to its type, and the
+	// method's named receiver node belongs to the method.
 	memberEdges := edgesOfKind(result.Edges, graph.EdgeMemberOf)
-	require.Len(t, memberEdges, 1)
-	assert.Equal(t, "server.go::Server.Start", memberEdges[0].From)
-	assert.Equal(t, "server.go::Server", memberEdges[0].To)
+	require.Len(t, memberEdges, 2)
+	members := map[string]string{}
+	for _, e := range memberEdges {
+		members[e.From] = e.To
+	}
+	assert.Equal(t, "server.go::Server", members["server.go::Server.Start"])
+	assert.Equal(t, "server.go::Server.Start", members["server.go::Server.Start#param:s"])
 }
 
 func TestGoExtractor_Struct(t *testing.T) {

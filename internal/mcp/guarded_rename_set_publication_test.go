@@ -54,6 +54,9 @@ func (w *guardedRenameSetWatcher) EnqueueToolMutation(ctx context.Context, path 
 // composition or the separate point-publication MOVE control. Shared executor
 // evidence stays nonadditive and never becomes an independent per-file P/B.
 func TestGuardedRenameOriginalOwnersThroughRealSetPublication(t *testing.T) {
+	// The write would hand its parse to the patch, which then never enters
+	// the held parser; make the patch parse as it does without a handoff.
+	t.Cleanup(indexer.SuspendProjectedHandoffs())
 	previous := pendingFileProjections
 	pendingFileProjections = newPendingProjections()
 	t.Cleanup(func() { pendingFileProjections = previous })

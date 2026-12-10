@@ -7,7 +7,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
 )
@@ -153,10 +152,20 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	if ownerErr != nil {
 		return 0, 0, ownerErr
 	}
+	// Deferred semantic enrichment runs outside the lane drained above.
+	// Withdraw it before the purge so it cannot write the repository back;
+	// this waits for an in-flight write, not for the enrichment's compute.
+	if committed == nil {
+		idxSnapshot.withdrawDeferredEnrichment()
+	}
 
-	mi.batchMutationGate.RLock()
-	defer mi.batchMutationGate.RUnlock()
-	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
+	// The lane is already closed, so admission keeps the historical
+	// wait-until-admitted contract rather than leaving a closed lane with no
+	// continuation behind on cancellation.
+	finishTopologyMutation, err := mi.admitRepositoryTeardown(context.WithoutCancel(ctx))
+	if err != nil {
+		return 0, 0, err
+	}
 	topologyChanged := false
 	defer func() { finishTopologyMutation(topologyChanged) }()
 

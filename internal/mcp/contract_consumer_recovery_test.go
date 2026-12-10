@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -215,6 +216,10 @@ func TestContractRecoveryMiddlewareRejectsCheckedRegistryFailure(t *testing.T) {
 	f.publish(t, nil, "", "/old")
 	moveConsumerInput(t, f, "new")
 	absentRecoveryRuntime(t, f)
+	// The predecessor open loads the registry, so the checked failure is found there.
+	f.srv.contractRegistries.load = func(context.Context, graph.Reader, contracts.RegistryLoadOptions) (*contracts.Registry, error) {
+		return nil, graph.ErrContractProjectionLimit
+	}
 	result, err := f.request(t.Context(), "get_architecture", map[string]any{"format": "json"}, func(ctx context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		binding := contractAnalysisFromContext(ctx)
 		require.NoError(t, binding.ensure(ctx))

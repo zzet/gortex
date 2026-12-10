@@ -154,9 +154,11 @@ func TestLSPProviderSelectionDoesNotStartAndCapturesItsCandidate(t *testing.T) {
 	// A later manager change cannot make the captured start select another
 	// provider or silently classify a selected candidate as an inert absence.
 	stack.srv.semanticMgr = &semantic.Manager{}
-	if provider, err := start(); err != nil || provider == nil {
+	provider, release, err := start()
+	if err != nil || provider == nil {
 		t.Fatalf("start captured candidate: %v", err)
 	}
+	release()
 	if got := connections.Load(); got != 1 {
 		t.Fatalf("captured candidate opened %d connections, want one", got)
 	}
