@@ -529,7 +529,9 @@ func withRequestProjectionFacts(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
 		return ctx
 	}
-	return context.WithValue(ctx, requestProjectionFactsKey{}, &requestProjectionFacts{entries: make(map[string]*projectionEntry)})
+	facts := &requestProjectionFacts{entries: make(map[string]*projectionEntry)}
+	notePendingSearchBindingFacts(ctx, facts)
+	return context.WithValue(ctx, requestProjectionFactsKey{}, facts)
 }
 
 // A queued storm defers disk projection for this request. Keep its observed

@@ -60,6 +60,7 @@ func restoreSeams() {
 	binaryVersion = canonicalVersion
 	stopStaleDaemon = stopDaemonForHandoff
 	serviceActive = defaultServiceActive
+	serviceConfigured = defaultServiceConfigured
 	serviceRestart = defaultServiceRestart
 }
 
@@ -67,8 +68,11 @@ func restoreSeams() {
 // dir per test so concurrent runs and prior fail-markers don't interfere.
 func isolateSpawnLock(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	prevServiceConfigured := serviceConfigured
+	serviceConfigured = func() bool { return false }
 	_ = os.Remove(daemon.SpawnFailMarkerPath())
 	t.Cleanup(func() {
+		serviceConfigured = prevServiceConfigured
 		_ = os.Remove(daemon.SpawnFailMarkerPath())
 		_ = os.Remove(daemon.SpawnLockPath())
 	})
@@ -113,6 +117,26 @@ func TestEnsureDaemon_StopIntentSuppressesAutostart(t *testing.T) {
 	}
 	if atomic.LoadInt32(&spawned) != 0 {
 		t.Fatal("a deliberately-stopped daemon must not be auto-respawned")
+	}
+}
+
+func TestEnsureDaemon_ServiceConfiguredSuppressesAutostart(t *testing.T) {
+	isolateSpawnLock(t)
+	defer restoreSeams()
+	var spawned int32
+	isDaemonRunning = func() bool { return false }
+	stopIntentActive = func() bool { return false }
+	serviceConfigured = func() bool { return true }
+	spawnDaemon = func() error { atomic.AddInt32(&spawned, 1); return nil }
+
+	// Autostart is enabled, no stop-intent is set, and the daemon is down,
+	// but a service unit (systemd/launchd) is configured: never spawn a
+	// detached daemon that will fight the supervisor over the socket/store.
+	if d := ensureDaemonReady(true); d != daemonUnavailable {
+		t.Fatalf("configured service must suppress autostart => daemonUnavailable, got %d", d)
+	}
+	if atomic.LoadInt32(&spawned) != 0 {
+		t.Fatal("must not spawn an unsupervised daemon when a service unit is configured")
 	}
 }
 

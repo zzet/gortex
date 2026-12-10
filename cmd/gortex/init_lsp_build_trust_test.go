@@ -95,7 +95,7 @@ func TestApplyLSPBuildTrust(t *testing.T) {
 
 // TestConfigLSPBuildTrustCommand drives `gortex config lsp-build-trust`.
 func TestConfigLSPBuildTrustCommand(t *testing.T) {
-	isolateUserConfig(t)
+	cfg := isolateUserConfig(t)
 	repo, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	run := func(args ...string) string {
@@ -105,11 +105,52 @@ func TestConfigLSPBuildTrustCommand(t *testing.T) {
 		require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, args))
 		return out.String()
 	}
-	assert.Contains(t, run("status", repo), ": off")
+	status := run("status", repo)
+	assert.Contains(t, status, ": off")
+	assert.Contains(t, status, cfg, "status prints the user config file it reads")
 	run("project", repo)
 	assert.Contains(t, run("status", repo), ": project")
 	run("off", repo)
 	assert.Contains(t, run("status", repo), ": off")
+}
+
+// TestConfigLSPBuildTrustCommand_IgnoresDaemonConfigFlag verifies that a
+// lsp.build_trust block in a --config server file does not grant trust, that
+// `status` reports the user config path it actually reads, and that modifying
+// trust writes the user config without rewriting the --config file.
+func TestConfigLSPBuildTrustCommand_IgnoresDaemonConfigFlag(t *testing.T) {
+	defaultCfg := isolateUserConfig(t)
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	customCfg := filepath.Join(t.TempDir(), "daemon.yaml")
+	customBody := []byte("index:\n  batch_size: 42\nlsp:\n  build_trust:\n    global: [all]\n    projects:\n      - root: " + repo + "\n")
+	require.NoError(t, os.WriteFile(customCfg, customBody, 0o600))
+
+	prevCfgFile := cfgFile
+	cfgFile = customCfg
+	t.Cleanup(func() { cfgFile = prevCfgFile })
+
+	var out bytes.Buffer
+	configLSPBuildTrustCmd.SetOut(&out)
+	require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, []string{"status", repo}))
+	assert.Contains(t, out.String(), ": off", "trust block in --config file must not count")
+	assert.Contains(t, out.String(), defaultCfg, "status must report the user config file it reads")
+	assert.NotContains(t, out.String(), customCfg)
+
+	out.Reset()
+	configLSPBuildTrustCmd.SetOut(&out)
+	require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, []string{"project", repo}))
+	assert.Contains(t, out.String(), defaultCfg)
+	assert.FileExists(t, defaultCfg)
+
+	afterCustom, err := os.ReadFile(customCfg)
+	require.NoError(t, err)
+	assert.Equal(t, customBody, afterCustom, "--config file must not be rewritten")
+
+	gc, err := config.LoadGlobal(defaultCfg)
+	require.NoError(t, err)
+	assert.Equal(t, config.LSPBuildTrustModeProject, gc.LSPBuildTrustMode(repo))
 }
 
 // TestInitRejectsUnknownLSPBuildTrust: the flag accepts only the three modes.
