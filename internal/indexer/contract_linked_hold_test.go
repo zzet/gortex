@@ -373,8 +373,8 @@ func TestContractLinkedIdleHoldsLeaveTheQueueCapacity(t *testing.T) {
 	h.release("r/wt4@k")
 	require.Equal(t, ContractActorPublished, h.wait(strict).Result)
 
-	// Held actors count against the registry: once every actor it keeps has
-	// work, a new one is refused.
+	// Held actors and the recently published strict actor share the
+	// registry bound, even though the latter no longer has work.
 	refused := false
 	for i := 5; i < 2*contractSchedulerMaxActors && !refused; i++ {
 		_, err := h.c.Schedule(t.Context(), h.linkedRequest(fmt.Sprintf("wt%d", i), "r", "k", false))
@@ -386,13 +386,17 @@ func TestContractLinkedIdleHoldsLeaveTheQueueCapacity(t *testing.T) {
 	require.True(t, refused)
 	h.c.mu.Lock()
 	withWork := 0
+	registered := len(h.c.actors)
+	keptStrict := h.c.actors[strict.Actor] != nil
 	for _, a := range h.c.actors {
 		if a.hasWork() {
 			withWork++
 		}
 	}
 	h.c.mu.Unlock()
-	require.Equal(t, contractSchedulerMaxActors, withWork)
+	require.Equal(t, contractSchedulerMaxActors, registered)
+	require.True(t, keptStrict, "the published actor still has live interest")
+	require.Equal(t, contractSchedulerMaxActors-1, withWork)
 }
 
 // TestContractLinkedPolicyLeavesPrimaryActorsAlone: a held linked actor

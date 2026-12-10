@@ -48,8 +48,8 @@ import (
 // contractInterestTTL is how long a request's interest in an actor lasts.
 const contractInterestTTL = 60 * time.Second
 
-// Registry bounds: actors with pending or running work, and actors kept,
-// counted in admission units (one workspace split counts once).
+// Queue admission counts workspace splits as single units. The registry
+// separately bounds the number of actors, including members of those units.
 const (
 	contractSchedulerCapacity    = 8
 	contractSchedulerMaxCapacity = 32
@@ -628,6 +628,13 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 			return result, &ContractQueueFullError{RetryAfter: c.retryAfterLocked()}
 		}
 		a = c.registerLocked(req.Actor, split, now)
+		if a == nil && len(req.Siblings) > contractSchedulerMaxActors && c.evictExpiredSiblingLocked(split, now) {
+			a = c.registerLocked(req.Actor, split, now)
+		}
+		if a == nil {
+			label = viewmetrics.ContractRequestQueueFull
+			return result, &ContractQueueFullError{RetryAfter: c.retryAfterLocked()}
+		}
 	}
 	if a.split != split && !c.splitWantedLocked(a.split, now) {
 		// An actor stays in a split a request still wants, whatever another
@@ -706,12 +713,28 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 	return result, nil
 }
 
-// registerLocked adds an actor, evicting least recently used idle units
-// while the registry is full. A unit any of whose actors has work or a
-// request's interest is never evicted: the registry may exceed its bound
-// until that interest ends. An actor joining its split's unit takes no new
-// place.
+// registerLocked adds an actor or refuses if the full registry has no
+// idle, uninterested unit to evict. Queue sharing does not exempt a
+// sibling from taking a registry entry.
 func (c *ContractAnalysisCoordinator) registerLocked(id ContractActor, split string, now time.Time) *contractActor {
+	if len(c.actors) >= contractSchedulerMaxActors && !c.evictIdleUnitLocked(now) {
+		return nil
+	}
+	repos := id.Repos()
+	ring := c.rings[repos[0]]
+	if ring == nil {
+		ring = &contractRing{repo: repos[0], wake: make(chan struct{}, 1)}
+		c.rings[repos[0]] = ring
+		c.workers.Add(1)
+		go c.dispatch(ring)
+	}
+	a := &contractActor{id: id, repos: repos, ring: ring, lastUsed: now, changed: make(chan struct{}), split: split}
+	c.actors[id] = a
+	ring.actors = append(ring.actors, a)
+	return a
+}
+
+func (c *ContractAnalysisCoordinator) evictIdleUnitLocked(now time.Time) bool {
 	type unitState struct {
 		members  []*contractActor
 		busy     bool
@@ -730,42 +753,44 @@ func (c *ContractAnalysisCoordinator) registerLocked(id ContractActor, split str
 			unit.lastUsed = candidate.lastUsed
 		}
 	}
-	_, joins := units[contractAdmissionUnit{split: split}]
-	for (split == "" || !joins) && len(units) >= contractSchedulerMaxActors {
-		var victimKey contractAdmissionUnit
-		var victim *unitState
-		for key, unit := range units {
-			if unit.busy {
-				continue
-			}
-			if victim == nil || unit.lastUsed.Before(victim.lastUsed) {
-				victimKey, victim = key, unit
-			}
-		}
-		if victim == nil {
-			break
-		}
-		delete(units, victimKey)
-		for _, member := range victim.members {
-			c.deltaCaches.put(member.id, nil)
-			c.deltaRegistryEvictions++
-			delete(c.actors, member.id)
-			member.ring.actors = slices.DeleteFunc(member.ring.actors, func(a *contractActor) bool { return a == member })
-			member.notifyLocked()
+	var victim *unitState
+	for _, unit := range units {
+		if !unit.busy && (victim == nil || unit.lastUsed.Before(victim.lastUsed)) {
+			victim = unit
 		}
 	}
-	repos := id.Repos()
-	ring := c.rings[repos[0]]
-	if ring == nil {
-		ring = &contractRing{repo: repos[0], wake: make(chan struct{}, 1)}
-		c.rings[repos[0]] = ring
-		c.workers.Add(1)
-		go c.dispatch(ring)
+	if victim == nil {
+		return false
 	}
-	a := &contractActor{id: id, repos: repos, ring: ring, lastUsed: now, changed: make(chan struct{}), split: split}
-	c.actors[id] = a
-	ring.actors = append(ring.actors, a)
-	return a
+	for _, member := range victim.members {
+		c.evictActorLocked(member)
+	}
+	return true
+}
+
+// An oversized split cannot fit even in an otherwise empty registry. On
+// retry, let a missing sibling take an expired member's place without
+// displacing work or a live interest. Fitting splits retain custody whole.
+func (c *ContractAnalysisCoordinator) evictExpiredSiblingLocked(split string, now time.Time) bool {
+	var victim *contractActor
+	for _, a := range c.actors {
+		if a.split == split && !a.wanted(now) && (victim == nil || a.lastUsed.Before(victim.lastUsed)) {
+			victim = a
+		}
+	}
+	if victim == nil {
+		return false
+	}
+	c.evictActorLocked(victim)
+	return true
+}
+
+func (c *ContractAnalysisCoordinator) evictActorLocked(a *contractActor) {
+	c.deltaCaches.put(a.id, nil)
+	c.deltaRegistryEvictions++
+	delete(c.actors, a.id)
+	a.ring.actors = slices.DeleteFunc(a.ring.actors, func(member *contractActor) bool { return a == member })
+	a.notifyLocked()
 }
 
 // contractAdmissionLoad is the scheduler's load in admission units: active
