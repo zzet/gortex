@@ -131,6 +131,9 @@ func PinSharedRepoLocalSlugs(gc *GlobalConfig, markerPath string, hostsRemote fu
 		gc.publishRepoViewLocked()
 		if gc.configPathLocked() != "" {
 			saveErr = saveGlobalConfigLocked(gc)
+			if saveErr == nil {
+				gc.publishRepoViewLocked()
+			}
 		}
 	}
 	globalConfigMu.Unlock()
