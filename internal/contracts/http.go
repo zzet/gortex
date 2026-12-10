@@ -653,7 +653,7 @@ func (h *HTTPExtractor) extract(
 	})
 
 	var out []Contract
-	fileConsts := extractSameFileURLConsts(text)
+	fileConsts := &sameFileURLConsts{text: text}
 
 	// C# ASP.NET attribute routing needs class context: a controller's
 	// class-level [Route("api/[controller]")] prefix and its verb-less
@@ -908,14 +908,14 @@ func (h *HTTPExtractor) extract(
 	// fetch/axios consumer heuristics, which are TS/JS only. Stays
 	// hard-wired: its gate reads h.ClientAliases (instance state), not src.
 	if len(h.ClientAliases) > 0 && (lang == "typescript" || lang == "javascript") {
-		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree)...)
+		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree, fileConsts)...)
 	}
 
 	// Import-gated HTTP client-library consumers for the languages whose client
 	// surface is bound to a resolved import rather than a call-text substring
 	// (python/rust/ruby/php/java/kotlin/scala). Runs after the regex / framework
 	// passes so the canonical contract IDs match the provider side.
-	out = append(out, h.detectClientLibConsumers(filePath, lang, src, lines, fileNodes, tree, store, repoPrefix)...)
+	out = append(out, h.detectClientLibConsumers(filePath, lang, src, lines, fileNodes, tree, store, repoPrefix, fileConsts)...)
 
 	// Preserve the developer-written path and stamp the per-reference route
 	// kind on every HTTP contract.

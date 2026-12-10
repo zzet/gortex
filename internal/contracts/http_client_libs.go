@@ -183,6 +183,7 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 	suppliedTree *parser.ParseTree,
 	store EndpointConstStore,
 	repoPrefix string,
+	fileConsts *sameFileURLConsts,
 ) []Contract {
 	libs := httpClientLibraries[lang]
 	ad := clientLibAdapters[lang]
@@ -226,7 +227,9 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 
 	var out []Contract
 	seen := map[string]bool{}
-	fileConsts := extractSameFileURLConsts(string(src))
+	if fileConsts == nil {
+		fileConsts = &sameFileURLConsts{text: string(src)}
+	}
 	ad.walkCalls(root, src, func(recv, method string, args []*sitter.Node, line int) {
 		libName, ok := env[recv]
 		if !ok {
@@ -241,7 +244,7 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 			var resolvedOK bool
 			path, resolvedOK = ResolveEndpointArg(urlArg, src, filePath, repoPrefix, store, true)
 			if !resolvedOK && urlArg.Type() == "identifier" {
-				if v, found := fileConsts[strings.TrimSpace(urlArg.Content(src))]; found {
+				if v, found := fileConsts.lookup(strings.TrimSpace(urlArg.Content(src))); found && isValidConstURLFallback(v) {
 					path, resolvedOK = v, true
 				}
 			}

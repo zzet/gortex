@@ -147,12 +147,15 @@ func NormalizeHTTPPathWithParams(path string) (string, []string) {
 		} else {
 			path = "/"
 		}
+	} else {
+		// Strip a leading template-literal placeholder (with optional leading
+		// slash) — the base-URL slot that a consumer interpolates. After this
+		// the path is the same shape as the provider's route declaration. Only
+		// run when the input did not already carry a scheme+authority; once
+		// "https://host" has been stripped, a leading "/${path}" or "/${id}"
+		// is a path parameter (or wrapper-forwarded path), not a base URL.
+		path = tplBasePrefix.ReplaceAllString(path, "")
 	}
-
-	// Strip a leading template-literal placeholder (with optional leading
-	// slash) — the base-URL slot that a consumer interpolates. After this
-	// the path is the same shape as the provider's route declaration.
-	path = tplBasePrefix.ReplaceAllString(path, "")
 
 	// Any remaining inline placeholders are path parameters. Both ${name}
 	// (group 1) and Dart-style $name (group 2) collapse to {name} so the

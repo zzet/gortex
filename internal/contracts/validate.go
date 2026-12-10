@@ -82,9 +82,18 @@ func Validate(reg *Registry, lookup ShapeLookup) []ContractIssue {
 	if lookup == nil {
 		lookup = func(string) *Shape { return nil }
 	}
-	// Group by canonical contract ID.
+	// Group by canonical contract ID and precompute workspace hosts — any host
+	// whose consumer pairs with a provider in this registry belongs to the
+	// workspace rather than a third-party API, so unmatched calls to that host
+	// remain visible as orphan_consumer issues.
 	ids := reg.AllIDs()
-	var out []ContractIssue
+	type idGroup struct {
+		id        string
+		providers []Contract
+		consumers []Contract
+	}
+	groups := make([]idGroup, 0, len(ids))
+	workspaceHosts := make(map[string]struct{})
 	for _, id := range ids {
 		items := reg.ByID(id)
 		if len(items) == 0 {
@@ -99,11 +108,35 @@ func Validate(reg *Registry, lookup ShapeLookup) []ContractIssue {
 				consumers = append(consumers, c)
 			}
 		}
+		if len(providers) > 0 {
+			for _, c := range consumers {
+				if host := httpConsumerHost(c); host != "" {
+					workspaceHosts[host] = struct{}{}
+				}
+			}
+		}
+		groups = append(groups, idGroup{
+			id:        id,
+			providers: providers,
+			consumers: consumers,
+		})
+	}
+
+	var out []ContractIssue
+	for _, g := range groups {
+		id := g.id
+		providers := g.providers
+		consumers := g.consumers
 		// Orphan cases — easy.
 		if len(providers) == 0 {
 			for _, c := range consumers {
-				if isOptionalConsumer(c) || isExternalConsumer(c) {
+				if isOptionalConsumer(c) {
 					continue
+				}
+				if isExternalConsumer(c) {
+					if _, isWSHost := workspaceHosts[httpConsumerHost(c)]; !isWSHost {
+						continue
+					}
 				}
 				out = append(out, ContractIssue{
 					ContractID: id,

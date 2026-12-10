@@ -20,8 +20,35 @@ var sameFileURLConstRe = regexp.MustCompile(`(?m)^[ \t]*(?:(?:export|public|priv
 // referencing a bare identifier, e.g. `${BASE_URL}/v2/ticker`.
 var tplLeadingIdentRe = regexp.MustCompile(`^/?\$\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}`)
 
+// adjacentWrapperTailRe matches a single bare `${ident}` placeholder
+// immediately following a base-URL placeholder without a separating slash,
+// e.g. the `${path}` tail of `fetch(`${SERVER_URL}${path}`)` — the classic
+// HTTP-wrapper shape that InlineWrappers seeds from.
+var adjacentWrapperTailRe = regexp.MustCompile(`^\$\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}$`)
+
 // httpSchemePrefixRe validates an RFC 3986 scheme at the start of a URL.
 var httpSchemePrefixRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
+
+// sameFileURLConsts lazily parses unambiguous same-file HTTP(S) URL string
+// constants at most once per file, only when a consumer actually encounters a
+// leading placeholder or bare identifier argument.
+type sameFileURLConsts struct {
+	text   string
+	parsed bool
+	vals   map[string]string
+}
+
+func (c *sameFileURLConsts) lookup(name string) (string, bool) {
+	if c == nil || name == "" {
+		return "", false
+	}
+	if !c.parsed {
+		c.parsed = true
+		c.vals = extractSameFileURLConsts(c.text)
+	}
+	v, ok := c.vals[name]
+	return v, ok
+}
 
 // extractSameFileURLConsts scans text for unambiguous HTTP(S) URL string
 // constant bindings in the same file. If the same identifier is assigned two
@@ -147,23 +174,73 @@ func stampHTTPClientHost(meta map[string]any, host string) {
 	}
 }
 
+// httpConsumerHost returns the lowercased host metadata stamped on an HTTP
+// consumer contract, or "" if none was recorded.
+func httpConsumerHost(c Contract) string {
+	if c.Meta == nil {
+		return ""
+	}
+	host, _ := c.Meta["host"].(string)
+	return strings.ToLower(strings.TrimSpace(host))
+}
+
+// joinBaseURLAndRest joins a resolved scheme-bearing base URL with a trailing
+// path or placeholder fragment. When rest starts with a placeholder or bare
+// segment rather than "/", "?", or "#" (e.g. `${API_URL}${path}` where API_URL
+// is "https://api.example.com" and path carries a leading slash at runtime), a
+// "/" separator is inserted so the tail stays in the path instead of fusing
+// into the URL authority.
+func joinBaseURLAndRest(base, rest string) string {
+	if rest == "" {
+		return base
+	}
+	if strings.HasPrefix(rest, "/") {
+		return strings.TrimRight(base, "/") + rest
+	}
+	if strings.HasPrefix(rest, "?") || strings.HasPrefix(rest, "#") {
+		return base + rest
+	}
+	if strings.HasSuffix(base, "/") {
+		return base + rest
+	}
+	return base + "/" + rest
+}
+
+// isValidConstURLFallback checks that a URL dereferenced solely from a
+// same-file constant (without any additional path literal at the call site)
+// carries a real HTTP route path rather than a bare origin like
+// "http://billing-svc:8080" or a filesystem/static-asset path.
+func isValidConstURLFallback(rawURL string) bool {
+	normPath := NormalizeHTTPPath(rawURL)
+	return hasLiteralPathSegment(normPath) &&
+		IsLikelyHTTPRouteLiteral(normPath, "") &&
+		!IsStaticAssetPath(normPath)
+}
+
 // resolveLeadingTemplateURL expands a leading `${IDENT}` placeholder from
 // fileConsts when known, and reports whether the URL still has an unresolved
 // leading base-URL placeholder (e.g. `${server}/${topic}` or `${API_URL}/v1`).
-func resolveLeadingTemplateURL(raw string, fileConsts map[string]string) (resolved string, unresolvedBase bool) {
+// Adjacent wrapper templates (`${SERVER_URL}${path}` with no separating slash)
+// keep unresolvedBase=false so seedWrappers can still discover and inline the
+// wrapper's callers even when SERVER_URL is imported from another file.
+func resolveLeadingTemplateURL(raw string, fileConsts *sameFileURLConsts) (resolved string, unresolvedBase bool) {
 	trimmed := strings.Trim(raw, " \t\"'`")
 	if m := tplLeadingIdentRe.FindStringSubmatchIndex(trimmed); m != nil {
 		ident := trimmed[m[2]:m[3]]
 		rest := trimmed[m[1]:]
-		if val, ok := fileConsts[ident]; ok && val != "" {
-			if strings.HasPrefix(rest, "/") {
-				val = strings.TrimRight(val, "/")
-			}
-			return val + rest, false
+		if val, ok := fileConsts.lookup(ident); ok && val != "" {
+			return joinBaseURLAndRest(val, rest), false
+		}
+		if adjacentWrapperTailRe.MatchString(rest) {
+			return trimmed, false
 		}
 		return trimmed, true
 	}
-	if tplBasePrefix.MatchString(trimmed) {
+	if loc := tplBasePrefix.FindStringIndex(trimmed); loc != nil {
+		rest := trimmed[loc[1]:]
+		if adjacentWrapperTailRe.MatchString(rest) {
+			return trimmed, false
+		}
 		return trimmed, true
 	}
 	return trimmed, false
@@ -229,7 +306,7 @@ func interpolationExprName(n *sitter.Node, src []byte) string {
 func resolveInterpolatedClientURL(
 	arg *sitter.Node,
 	src []byte,
-	fileConsts map[string]string,
+	fileConsts *sameFileURLConsts,
 	filePath, repoPrefix string,
 	store EndpointConstStore,
 ) (rawURL string, unresolvedBase bool, handled bool) {
@@ -253,6 +330,8 @@ func resolveInterpolatedClientURL(
 		return "", false, false
 	}
 
+	var leadResolved string
+	hasLeadResolved := false
 	var b strings.Builder
 	for i := 0; i < childCount; i++ {
 		ch := arg.NamedChild(i)
@@ -267,10 +346,10 @@ func resolveInterpolatedClientURL(
 				continue
 			}
 			expr := interpolationExprName(ch, src)
-			if b.Len() == 0 {
+			if !hasLeadResolved && b.Len() == 0 {
 				val := ""
 				if expr != "" {
-					if v, ok := fileConsts[expr]; ok {
+					if v, ok := fileConsts.lookup(expr); ok {
 						val = v
 					} else if store != nil {
 						if v, ok := resolveConstIdentifier(expr, filePath, repoPrefix, store); ok {
@@ -279,24 +358,8 @@ func resolveInterpolatedClientURL(
 					}
 				}
 				if val != "" {
-					nextStartsSlash := false
-					for j := i + 1; j < childCount; j++ {
-						next := arg.NamedChild(j)
-						if next == nil {
-							continue
-						}
-						if next.Type() == "string_content" || next.Type() == "string_fragment" {
-							nextStartsSlash = strings.HasPrefix(next.Content(src), "/")
-							break
-						}
-						if isInterpolationNode(next.Type()) {
-							break
-						}
-					}
-					if nextStartsSlash {
-						val = strings.TrimRight(val, "/")
-					}
-					b.WriteString(val)
+					leadResolved = val
+					hasLeadResolved = true
 				} else {
 					unresolvedBase = true
 					if expr == "" {
@@ -316,6 +379,12 @@ func resolveInterpolatedClientURL(
 			}
 		}
 	}
+	if hasLeadResolved {
+		if b.Len() == 0 && !isValidConstURLFallback(leadResolved) {
+			return "", false, true
+		}
+		return joinBaseURLAndRest(leadResolved, b.String()), false, true
+	}
 	return b.String(), unresolvedBase, true
 }
 
@@ -325,9 +394,10 @@ func isSimpleParamIdent(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-			return false
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
 		}
+		return false
 	}
 	return true
 }

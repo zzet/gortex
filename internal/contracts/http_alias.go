@@ -87,10 +87,13 @@ func (h *HTTPExtractor) detectClientAliasConsumers(
 	fileNodes []*graph.Node,
 	lang string,
 	tree *parser.ParseTree,
+	fileConsts *sameFileURLConsts,
 ) []Contract {
 	var out []Contract
 	seen := make(map[string]bool) // de-dupe (contractID, line) within the file
-	fileConsts := extractSameFileURLConsts(text)
+	if fileConsts == nil {
+		fileConsts = &sameFileURLConsts{text: text}
+	}
 
 	for _, alias := range h.ClientAliases {
 		alias = strings.TrimSpace(alias)
