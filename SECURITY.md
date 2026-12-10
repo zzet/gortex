@@ -563,7 +563,9 @@ all). `gortex init` asks when such a server is installed (`--lsp-build-trust
 off|project|global` without the wizard), and `gortex config lsp-build-trust`
 changes it later (`status` prints the user config file it reads). Neither a
 repository's own `.gortex.yaml` nor a server config file passed via `--config`
-grants trust, and agent sessions cannot write your Gortex config directory. The
+grants trust, and agent sessions cannot write your Gortex config directory.
+Deleting the user config resets build trust: a running daemon writes its
+tracked repositories back to it, but not `lsp.build_trust`. The
 per-server files and variables are listed in
 [docs/lsp.md](docs/lsp.md#servers-that-run-the-projects-build).
 
