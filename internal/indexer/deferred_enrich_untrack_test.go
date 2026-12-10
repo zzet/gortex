@@ -219,56 +219,166 @@ func TestUntrackWithdrawsInFlightDeferredEnrichment(t *testing.T) {
 
 // A teardown whose purge does not commit reopens the fence. The pass it
 // cancelled did not finish and the repository is still tracked, so the pass
-// reports its error and stays pending instead of passing as withdrawn.
+// reports its error and stays pending instead of passing as withdrawn. That
+// holds for a pass of an indexer a re-index replaced: the teardown withdraws
+// and reopens the replacement, which shares the replaced indexer's fence. It
+// also holds when the pool reaches the replaced indexer only after the reopen.
 func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
-	for _, reopen := range []bool{false, true} {
-		g := graph.New()
-		g.AddNode(&graph.Node{ID: "r/r.go::F", Kind: graph.KindFunction, Name: "F",
-			FilePath: "r/r.go", StartLine: 1, EndLine: 1, Language: "go", RepoPrefix: "r"})
-		provider := newHeldComputeProvider("r")
-		mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
-		mgr.RegisterProvider(provider)
-		idx := New(g, newTestRegistry(), config.Default().Index, zap.NewNop())
-		idx.SetRepoPrefix("r")
-		idx.SetSemanticManager(mgr)
-		idx.pendingEnrich.Store(true)
+	for _, tc := range []struct {
+		name                     string
+		replaced, queued, reopen bool
+	}{
+		{"withdrawn", false, false, false},
+		{"reopened", false, false, true},
+		{"replaced withdrawn", true, false, false},
+		{"replaced reopened", true, false, true},
+		{"replaced queued withdrawn", true, true, false},
+		{"replaced queued reopened", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "r/r.go::F", Kind: graph.KindFunction, Name: "F",
+				FilePath: "r/r.go", StartLine: 1, EndLine: 1, Language: "go", RepoPrefix: "r"})
+			hold := "r"
+			if tc.queued {
+				// A queued pass starts after the teardown; nothing to hold.
+				hold = ""
+			}
+			provider := newHeldComputeProvider(hold)
+			mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+			mgr.RegisterProvider(provider)
+			cfg := config.Default().Index
+			idx := New(g, newTestRegistry(), cfg, zap.NewNop())
+			idx.SetRepoPrefix("r")
+			idx.SetSemanticManager(mgr)
+			idx.pendingEnrich.Store(true)
 
-		passErr := make(chan error, 1)
-		go func() { passErr <- idx.runDeferredEnrichErr() }()
-		<-provider.computing
-		idx.withdrawDeferredEnrichment()
-		if reopen {
-			idx.reopenDeferredEnrichment()
-		}
-		close(provider.release)
-		err := <-passErr
+			passErr := make(chan error, 1)
+			if !tc.queued {
+				go func() { passErr <- idx.runDeferredEnrichErr() }()
+				<-provider.computing
+			}
+			// The teardown acts on the indexer registered for the repository.
+			current := idx
+			if tc.replaced {
+				current = New(g, newTestRegistry(), cfg, zap.NewNop())
+				current.inheritDeferredEnrichFence(idx)
+			}
+			current.withdrawDeferredEnrichment()
+			// A re-index during the teardown never inherits the withdrawn fence.
+			next := New(g, newTestRegistry(), cfg, zap.NewNop())
+			next.inheritDeferredEnrichFence(current)
+			require.False(t, next.deferredEnrichFence().Withdrawn(), "a replacement inherited a withdrawn fence")
+			if tc.reopen {
+				current.reopenDeferredEnrichment()
+			}
+			if tc.queued {
+				passErr <- idx.runDeferredEnrichErr()
+			} else {
+				close(provider.release)
+			}
+			err := <-passErr
 
-		require.False(t, provider.didApply("r"), "reopen=%v: the withdrawn pass wrote", reopen)
-		require.True(t, idx.pendingEnrich.Load(), "reopen=%v: the withdrawn pass cleared its pending marker", reopen)
-		if reopen {
-			require.Error(t, err, "a pass cancelled by an untrack that did not commit must not report success")
-		} else {
-			require.NoError(t, err, "a removed repository has no enrichment left to report")
-		}
+			require.False(t, provider.didApply("r"), "the withdrawn pass wrote")
+			require.True(t, idx.pendingEnrich.Load(), "the withdrawn pass cleared its pending marker")
+			if tc.reopen {
+				require.Error(t, err, "a pass cancelled by an untrack that did not commit must not report success")
+			} else {
+				require.NoError(t, err, "a removed repository has no enrichment left to report")
+			}
+		})
 	}
 }
 
-// A repository re-index swaps in a new indexer while the pool may still run
-// the old one's pass. The new indexer shares the old fence, so withdrawing it
-// withdraws the old pass too.
-func TestReplacedIndexerSharesDeferredEnrichmentFence(t *testing.T) {
-	g := graph.New()
-	cfg := config.Default().Index
-	old := New(g, newTestRegistry(), cfg, zap.NewNop())
-	replacement := New(g, newTestRegistry(), cfg, zap.NewNop())
-	oldFence := old.deferredEnrichFence()
-	replacement.inheritDeferredEnrichFence(old)
-	replacement.withdrawDeferredEnrichment()
-	require.True(t, oldFence.Withdrawn(), "withdrawing the replacement left the old pass unfenced")
+// A re-index swaps in a new indexer while the pool may still run the old
+// one's pass. Driven through the lifecycle: re-index a while its enrichment
+// computes, untrack it, track it again and release the old pass. The untrack
+// withdraws the old pass through the replacement, so the old pass writes
+// nothing into the re-tracked repository. The re-tracked repository enriches,
+// before and after another re-index: no withdrawn fence blocks it.
+func TestUntrackReTrackReindexFencesStaleEnrichment(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	f := newLifecycleFixture(t)
+	t.Cleanup(f.close)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
 
-	// A replacement never inherits a fence a teardown already withdrew.
-	next := New(g, newTestRegistry(), cfg, zap.NewNop())
-	next.inheritDeferredEnrichFence(replacement)
-	require.False(t, next.deferredEnrichFence().Withdrawn())
+	root := filepath.Join(f.dir, "a")
+	require.NoError(t, os.Mkdir(root, 0o700))
+	writeFile(t, filepath.Join(root, "a.go"), "package a\n\nfunc F() {}\n")
+	entry := config.RepoEntry{Path: root, Name: "a"}
+	_, err := f.mi.TrackRepoCtx(ctx, entry)
+	require.NoError(t, err)
+	current := func() *Indexer {
+		f.mi.mu.RLock()
+		defer f.mi.mu.RUnlock()
+		return f.mi.indexers["a"]
+	}
+	// enrich runs one deferred pass on the registered indexer with a provider
+	// that does not hold, and asserts that the pass applied its write.
+	enrich := func(step string) {
+		t.Helper()
+		provider := newHeldComputeProvider("")
+		mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+		mgr.RegisterProvider(provider)
+		idx := current()
+		require.NotNil(t, idx, step)
+		idx.SetSemanticManager(mgr)
+		idx.pendingEnrich.Store(true)
+		require.NoError(t, f.mi.runDeferredEnrichPoolErr([]*Indexer{idx}), step)
+		require.True(t, provider.didApply("a"), "%s: enrichment was blocked", step)
+		require.NotNil(t, f.store.GetNode(enrichedNode("a").ID), "%s: enrichment node missing", step)
+	}
+
+	stale := newHeldComputeProvider("a")
+	staleMgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+	staleMgr.RegisterProvider(stale)
+	original := current()
+	require.NotNil(t, original)
+	original.SetSemanticManager(staleMgr)
+	original.pendingEnrich.Store(true)
+	stalePass := make(chan error, 1)
+	go func() { stalePass <- f.mi.runDeferredEnrichPoolErr([]*Indexer{original}) }()
+	select {
+	case <-stale.computing:
+	case <-ctx.Done():
+		t.Fatal("the original indexer's enrichment never started computing")
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(stale.release)
+		}
+	}()
+
+	_, err = f.mi.IndexRepo("a")
+	require.NoError(t, err)
+	require.NotSame(t, original, current(), "the re-index did not replace the indexer")
+
+	preview, err := f.lc.PreviewUntrack(ctx, root)
+	require.NoError(t, err)
+	_, err = f.lc.ApplyConfirmedUntrack(ctx, preview)
+	require.NoError(t, err)
+	require.Nil(t, f.mi.GetMetadata("a"))
+
+	_, err = f.mi.TrackRepoCtx(ctx, entry)
+	require.NoError(t, err)
+	require.NotNil(t, current())
+
+	close(stale.release)
+	released = true
+	select {
+	case err := <-stalePass:
+		require.NoError(t, err, "the withdrawn pass of an untracked repository has nothing to report")
+	case <-ctx.Done():
+		t.Fatal("the original indexer's enrichment never finished")
+	}
+	require.False(t, stale.didApply("a"), "the replaced indexer's pass applied after its repository was untracked")
+	require.Nil(t, f.store.GetNode(enrichedNode("a").ID), "the replaced indexer's pass wrote into the re-tracked repository")
+
+	enrich("after re-track")
+	_, err = f.mi.IndexRepo("a")
+	require.NoError(t, err)
+	enrich("after re-index")
 }
