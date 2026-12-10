@@ -146,3 +146,33 @@ func TestDiversifyByFile_DeclarationsStayAboveBindings(t *testing.T) {
 		t.Errorf("binding-first list: diversifyByFile = %v, want %v", ids, want)
 	}
 }
+
+// TestDiversifyByFile_CappedBindingHoldsNoDeclaration pins that a binding
+// which is itself capped, and so moves to the end, does not hold a capped
+// declaration above the declarations after it; and that a list of only
+// bindings diversifies as before.
+func TestDiversifyByFile_CappedBindingHoldsNoDeclaration(t *testing.T) {
+	local := &graph.Node{ID: "x.go::F#local:x@+1", Name: "x", Kind: graph.KindLocal, FilePath: "x.go"}
+	nodes := []*graph.Node{
+		divNode("X1", "x.go"), divNode("X2", "x.go"), divNode("X3", "x.go"),
+		divNode("X4", "x.go"), local, divNode("E", "e.go"), divNode("F", "f.go"),
+	}
+	got, _ := diversifyByFile(nodes, nil, 3)
+	want := []string{"X1", "X2", "X3", "E", "F", "X4", "x.go::F#local:x@+1"}
+	if ids := divIDs(got); !equalStrings(ids, want) {
+		t.Errorf("diversifyByFile = %v, want %v", ids, want)
+	}
+
+	param := func(id, file string) *graph.Node {
+		return &graph.Node{ID: id, Name: "x", Kind: graph.KindParam, FilePath: file}
+	}
+	nodes = []*graph.Node{
+		param("P1", "a.go"), param("P2", "a.go"), param("P3", "a.go"),
+		param("P4", "a.go"), param("P5", "b.go"),
+	}
+	got, _ = diversifyByFile(nodes, nil, 3)
+	want = []string{"P1", "P2", "P3", "P5", "P4"}
+	if ids := divIDs(got); !equalStrings(ids, want) {
+		t.Errorf("all bindings: diversifyByFile = %v, want %v", ids, want)
+	}
+}

@@ -1,6 +1,7 @@
 package rerank
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -46,5 +47,45 @@ func TestApplyFileDiversity_DeclarationsStayAboveBindings(t *testing.T) {
 	}
 	if pos["s1"] >= pos["b4"] || pos["p1"] != len(cands)-1 {
 		t.Fatalf("declaration run must still diversify with the binding last: %v", pos)
+	}
+}
+
+// TestApplyFileDiversity_DemotedBindingHoldsOnlyItsOwnPlace pins that a
+// demoted declaration is held above a later binding at the binding's
+// demoted position, not its original one, so it still moves past the
+// declarations ranked between them; and that a list of only bindings is
+// demoted as before.
+func TestApplyFileDiversity_DemotedBindingHoldsOnlyItsOwnPlace(t *testing.T) {
+	mk := func(id, fp string, kind graph.NodeKind) *Candidate {
+		return &Candidate{Node: &graph.Node{ID: id, Kind: kind, FilePath: fp}}
+	}
+	ids := func(cands []*Candidate) []string {
+		out := make([]string, len(cands))
+		for i, c := range cands {
+			out[i] = c.Node.ID
+		}
+		return out
+	}
+	// d3 is demoted three places, the big.go local six: d3 passes e but
+	// stays above the local.
+	cands := []*Candidate{
+		mk("d1", "big.go", graph.KindField), mk("d2", "big.go", graph.KindField),
+		mk("d3", "big.go", graph.KindField), mk("p", "big.go", graph.KindLocal),
+		mk("e", "e.go", graph.KindFunction), mk("f", "f.go", graph.KindFunction),
+		mk("g", "g.go", graph.KindFunction),
+	}
+	applyFileDiversity(cands)
+	if got, want := ids(cands), []string{"d1", "d2", "e", "d3", "f", "g", "p"}; !slices.Equal(got, want) {
+		t.Fatalf("applyFileDiversity = %v, want %v", got, want)
+	}
+
+	cands = []*Candidate{
+		mk("b1", "big.go", graph.KindParam), mk("b2", "big.go", graph.KindParam),
+		mk("b3", "big.go", graph.KindParam), mk("b4", "big.go", graph.KindParam),
+		mk("b5", "big.go", graph.KindParam), mk("s1", "small.go", graph.KindParam),
+	}
+	applyFileDiversity(cands)
+	if got, want := ids(cands), []string{"b1", "b2", "b3", "s1", "b4", "b5"}; !slices.Equal(got, want) {
+		t.Fatalf("all bindings: applyFileDiversity = %v, want %v", got, want)
 	}
 }

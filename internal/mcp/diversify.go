@@ -20,10 +20,11 @@ const defaultMaxPerFile = 3
 // file still gets them, just after the diverse head.
 //
 // A capped declaration is not demoted below a parameter or local: it
-// goes to the end of its run of consecutive declarations, above the
-// next binding the rerank placed after it. One file holding four of a
-// name's declarations otherwise lists the fourth after every same-named
-// parameter in the repository. Capped bindings still go to the end.
+// goes to the end of its run of declarations, above the next binding
+// that keeps its place. One file holding four of a name's declarations
+// otherwise lists the fourth after every same-named parameter in the
+// repository. Capped bindings still go to the end, so they hold no
+// declaration above them.
 //
 // The reorder is stable: input order is preserved within both the
 // head and the demoted tail, so the result is byte-identical across
@@ -50,12 +51,15 @@ func diversifyByFile(nodes []*graph.Node, breakdown []*rerank.Candidate, maxPerF
 			fp = n.FilePath
 		}
 		binding := isBindingNode(n)
-		if binding && len(declTail) > 0 {
-			flush()
-		}
 		// Nodes with no file path can't over-represent a file, so they
 		// always stay in the head at their reranked position.
-		if fp != "" && seen[fp] >= maxPerFile {
+		capped := fp != "" && seen[fp] >= maxPerFile
+		// A binding that stays in place holds the capped declarations
+		// above it; a capped one goes to the end and holds nothing.
+		if binding && !capped && len(declTail) > 0 {
+			flush()
+		}
+		if capped {
 			demoted = true
 			if binding {
 				bindingTail = append(bindingTail, i)
