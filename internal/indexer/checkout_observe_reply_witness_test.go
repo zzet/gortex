@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -18,10 +17,14 @@ import (
 // product failure: in_progress is a bounded request result, not a worker lease.
 func TestObserveCheckoutHistoricalInProgressIsNotARetainedWorker(t *testing.T) {
 	lc, _, primary, family, _, _ := newCheckoutObservationFixture(t)
-	worktree := filepath.Join(filepath.Dir(primary), "late")
-	builderGit(t, primary, "worktree", "add", "-b", "late", worktree)
-	initial := filepath.Join(worktree, "initial")
-	require.NoError(t, os.Mkdir(initial, 0o700))
+	// Discovery is one entry per checkout root, so every request below is
+	// its own worktree.
+	addWorktree := func(name string) string {
+		root := filepath.Join(filepath.Dir(primary), name)
+		builderGit(t, primary, "worktree", "add", "-q", "--detach", root)
+		return pathkey.CanonicalExistingRoot(root)
+	}
+	initial := addWorktree("initial")
 	entered := make(chan string, checkoutObservationFamilyCapacity+1)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) }) // Before lifecycle's already registered join.
@@ -47,8 +50,13 @@ func TestObserveCheckoutHistoricalInProgressIsNotARetainedWorker(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("initial worker never entered actual inventory seam")
 	}
-	// No timer/sleep inference: Done is after forgetCheckoutObservation, so this
-	// joins the exact real worker and proves its historical reply outlived it.
+	// The entry no longer expires on its own; end it the way the lifecycle
+	// does (retirement or invalidation cancels it). No timer/sleep inference:
+	// Done is after forgetCheckoutObservation, so this joins the exact real
+	// worker and proves its historical reply outlived it.
+	if job := checkoutObservationJobForTest(lc, initial); job != nil {
+		job.cancel()
+	}
 	finished := make(chan struct{})
 	go func() { lc.observationWG.Wait(); close(finished) }()
 	select {
@@ -62,8 +70,7 @@ func TestObserveCheckoutHistoricalInProgressIsNotARetainedWorker(t *testing.T) {
 	require.Nil(t, retained, "a historical in_progress reply cannot certify current worker ownership")
 	results := make(chan error, checkoutObservationFamilyCapacity)
 	for i := range checkoutObservationFamilyCapacity {
-		path := filepath.Join(worktree, fmt.Sprintf("held-%d", i))
-		require.NoError(t, os.Mkdir(path, 0o700))
+		path := addWorktree(fmt.Sprintf("held-%d", i))
 		go func() { _, _, err := lc.ObserveCheckoutPath(ctx, path); results <- err }()
 	}
 	observed := map[string]bool{}
@@ -91,7 +98,7 @@ func TestObserveCheckoutHistoricalInProgressIsNotARetainedWorker(t *testing.T) {
 	pending = nil
 	require.ErrorAs(t, err, &pending)
 	require.Equal(t, checkoutDiscoveryFamilyCapacity, pending.Reason)
-	require.True(t, pathkey.EqualPaths(worktree, pending.Root))
+	require.True(t, pathkey.EqualPaths(initial, pending.Root))
 	require.Equal(t, family, pending.Family)
 	require.True(t, errors.Is(err, ErrCheckoutMutationBusy))
 	for range checkoutObservationFamilyCapacity {

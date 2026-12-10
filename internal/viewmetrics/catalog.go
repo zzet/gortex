@@ -47,10 +47,34 @@ const (
 	// FamilyInventorySeconds is how long enumerating one checkout family's
 	// worktrees took, split by whether git answered.
 	FamilyInventorySeconds = "views_family_inventory_seconds"
-	// FamilyDiscoveryLagSeconds is how long a checkout existed before a
-	// reconciliation pass first observed it — the staleness window between a
-	// worktree being created and the daemon knowing about it.
+	// FamilyDiscoveryLagSeconds is the gap between observations of a known
+	// checkout: how long a reconciliation pass found since the last one wrote
+	// it. A first sighting records nothing here; see
+	// CheckoutFirstSightingSeconds.
 	FamilyDiscoveryLagSeconds = "views_family_discovery_lag_seconds"
+
+	// First-request checkout discovery. One entry per checkout root proves a
+	// new worktree, waits for an authorized request, and allocates its
+	// identity.
+	//
+	// CheckoutObservationSeconds is how long one entry ran from its first
+	// request to its outcome.
+	CheckoutObservationSeconds = "views_checkout_observation_seconds"
+	// CheckoutObservationRestartsTotal counts entries that ended on positive
+	// invalidation and so must start over; retryable failures never count.
+	CheckoutObservationRestartsTotal = "views_checkout_observation_restarts_total"
+	// CheckoutObservationGitSpawnsTotal counts the Git processes entries
+	// started; divided by CheckoutObservationJobsTotal it is the spawn cost
+	// of one discovery.
+	CheckoutObservationGitSpawnsTotal = "views_checkout_observation_git_spawns_total"
+	// CheckoutObservationJobsTotal counts entries started.
+	CheckoutObservationJobsTotal = "views_checkout_observation_jobs_total"
+	// CheckoutObservationResumesTotal counts requests that joined an entry
+	// still in progress: discovery work continued across requests.
+	CheckoutObservationResumesTotal = "views_checkout_observation_resumes_total"
+	// CheckoutFirstSightingSeconds is how long a new worktree waited, from the
+	// first request in it, until its identity was allocated.
+	CheckoutFirstSightingSeconds = "views_checkout_first_sighting_seconds"
 	// Families is how many checkout families the last sweep reconciled.
 	Families = "views_families"
 
@@ -621,6 +645,16 @@ const (
 	OutcomeError = "error"
 )
 
+// How a first-request discovery entry ended: an identity found, nothing to
+// discover, a stale proof, cancellation, or another error.
+const (
+	ObservationOutcomeFound    = "found"
+	ObservationOutcomeNone     = "none"
+	ObservationOutcomeStale    = "stale"
+	ObservationOutcomeCanceled = "canceled"
+	ObservationOutcomeError    = "error"
+)
+
 // Probe answer exactness.
 const (
 	AnswerExact    = "exact"
@@ -706,6 +740,15 @@ var catalog = map[string]spec{
 	}},
 	FamilyDiscoveryLagSeconds: {kind: kindDuration},
 	Families:                  {kind: kindGauge},
+
+	CheckoutObservationSeconds: {kind: kindDuration, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{ObservationOutcomeFound, ObservationOutcomeNone, ObservationOutcomeStale, ObservationOutcomeCanceled, ObservationOutcomeError}},
+	}},
+	CheckoutObservationRestartsTotal:  {kind: kindCounter},
+	CheckoutObservationGitSpawnsTotal: {kind: kindCounter},
+	CheckoutObservationJobsTotal:      {kind: kindCounter},
+	CheckoutObservationResumesTotal:   {kind: kindCounter},
+	CheckoutFirstSightingSeconds:      {kind: kindDuration},
 
 	CheckoutTransitionTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelFrom, values: checkoutStates},

@@ -203,12 +203,16 @@ func newDiscoveryLifecycle(t testing.TB, primary string) (*CheckoutLifecycle, st
 }
 
 // firstRequestDiscoverySpawns builds layout with n existing linked worktrees,
-// adds one more and returns the Git processes the first request in it spawned
-// until its identity was allocated, plus the family's linked-record count.
-func firstRequestDiscoverySpawns(t *testing.T, layout discoveryLayout, n int) (spawns [][]string, linked int) {
+// adds one more and makes the first request in it. It returns the Git
+// processes the discovery entry counted and, where a counting git shim can be
+// installed, the ones the shim saw until the identity was allocated.
+func firstRequestDiscoverySpawns(t *testing.T, layout discoveryLayout, n int) (entry int64, shim [][]string, shimmed bool) {
 	t.Helper()
 	builderIsolateGit(t)
-	shim := installCountingGit(t)
+	var counting *countingGit
+	if runtime.GOOS != "windows" {
+		counting = installCountingGit(t)
+	}
 	dir := builderTempDir(t, "spawns")
 	primary, add := layout.build(t, dir)
 	lc, familyID := newDiscoveryLifecycle(t, primary)
@@ -217,30 +221,43 @@ func firstRequestDiscoverySpawns(t *testing.T, layout discoveryLayout, n int) (s
 	}
 	root := add("new")
 	cwd := layout.cwd(t, root)
-	shim.reset(t)
+	if counting != nil {
+		counting.reset(t)
+	}
 	checkout, found, err := observeCheckoutUntilSettled(t, lc, cwd)
-	spawns = shim.spawns(t, "rev-parse", "worktree", "symbolic-ref")
+	if counting != nil {
+		shim = counting.spawns(t, "rev-parse", "worktree", "symbolic-ref")
+	}
 	if err != nil || !found || checkout.FamilyID != familyID {
 		t.Fatalf("%s n=%d: first request was not identified: %+v found=%v err=%v", layout.name, n, checkout, found, err)
 	}
-	linked = n + 1 // the existing worktrees and the new one
-	if layout.name == "bare_hub" {
-		linked++ // the registered `main` worktree is linked too
+	job := checkoutObservationJobForTest(lc, root)
+	if job == nil {
+		t.Fatalf("%s n=%d: no discovery entry for the worktree root", layout.name, n)
 	}
-	return spawns, linked
+	return job.spawns.Load(), shim, counting != nil
 }
 
-// TestFirstRequestDiscoveryGitSpawnsBaseline locks how many Git processes the
-// first request in a new linked worktree costs before any change: one
-// directory resolve, a whole-family inventory (a resolve, the listing and one
-// rev-parse per linked record), a second resolve and three HEAD samples.
-func TestFirstRequestDiscoveryGitSpawnsBaseline(t *testing.T) {
-	for _, layout := range discoveryLayouts()[:1] {
-		for _, n := range []int{1, 20, 50} {
+// TestFirstRequestDiscoveryGitSpawns: identifying one new worktree costs a
+// fixed number of Git processes whatever the family's size and shape. On Unix
+// that is the one listing and the listed commit's tree; Windows adds the one
+// rev-parse that resolves the checkout, since its markers are not read
+// directly. Before this change it was one process per linked worktree plus
+// seven (227 at N = 220).
+func TestFirstRequestDiscoveryGitSpawns(t *testing.T) {
+	want := int64(2)
+	if runtime.GOOS == "windows" {
+		want = 3
+	}
+	for _, layout := range discoveryLayouts() {
+		for _, n := range []int{1, 20, 220} {
 			t.Run(fmt.Sprintf("%s/n=%d", layout.name, n), func(t *testing.T) {
-				spawns, linked := firstRequestDiscoverySpawns(t, layout, n)
-				if want := linked + 7; len(spawns) != want {
-					t.Fatalf("spawns = %d, want %d (linked %d + 7): %q", len(spawns), want, linked, spawns)
+				entry, shim, shimmed := firstRequestDiscoverySpawns(t, layout, n)
+				if entry != want {
+					t.Fatalf("discovery entry counted %d Git processes, want %d", entry, want)
+				}
+				if shimmed && int64(len(shim)) != entry {
+					t.Fatalf("the git shim saw %d processes, the entry counted %d: %q", len(shim), entry, shim)
 				}
 			})
 		}
