@@ -156,3 +156,61 @@ func TestContractSchedulerReturningKeyAcceptsTheRunningPublication(t *testing.T)
 	require.Never(t, func() bool { return len(p.started()) > 1 }, 200*time.Millisecond, 10*time.Millisecond,
 		"the same key must not run again: %v", p.started())
 }
+
+func TestContractSchedulerReturningLinkedSourceReleased(t *testing.T) {
+	for _, mode := range []string{"published", "job-noop", "capture-noop"} {
+		t.Run(mode, func(t *testing.T) {
+			p := newSchedulerProbe(t, nil)
+			entered := make(chan struct{})
+			resume := make(chan struct{})
+			var calls atomic.Int64
+			capture := p.c.options.Capture
+			p.c.options.Capture = func(ctx context.Context, source *ContractCaptureSource, inputs *graphview.SelectedContractInputs, repo, checkout string) (ContractFollowupSnapshot, []ContractFollowupTarget, error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return ContractFollowupSnapshot{}, nil, ctx.Err()
+					}
+				}
+				if mode == "capture-noop" {
+					return ContractFollowupSnapshot{}, nil, nil
+				}
+				return capture(ctx, source, inputs, repo, checkout)
+			}
+			if mode == "job-noop" {
+				p.outcome = func(string, int) string { return "" }
+			}
+			first := scheduleLinkedProbe(t, p, "same", &ContractCaptureSource{})
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("capture did not start")
+			}
+			scheduleLinkedProbe(t, p, "other", &ContractCaptureSource{})
+			released := make(chan struct{})
+			again := scheduleLinkedProbe(t, p, "same", &ContractCaptureSource{onRelease: func() {
+				// Release must happen outside the scheduler mutex.
+				p.c.Status(first.Actor)
+				close(released)
+			}})
+			require.Greater(t, again.ArrivalSeq, first.ArrivalSeq)
+			close(resume)
+			require.Equal(t, ContractActorPublished, p.wait(again).Result)
+			select {
+			case <-released:
+			case <-time.After(10 * time.Second):
+				t.Fatal("returning source was not released")
+			}
+			p.c.mu.Lock()
+			a := p.c.actors[first.Actor]
+			running, queued, source := a.running.seq, len(a.ring.queue), a.want.source
+			p.c.mu.Unlock()
+			require.Zero(t, running)
+			require.Zero(t, queued)
+			require.Nil(t, source)
+			require.EqualValues(t, 1, calls.Load())
+		})
+	}
+}
