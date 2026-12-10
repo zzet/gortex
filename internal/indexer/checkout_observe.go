@@ -238,7 +238,7 @@ func (job *checkoutObservationJob) idleFor() time.Duration {
 	return time.Since(time.Unix(0, job.lastTouch.Load()))
 }
 
-func (job *checkoutObservationJob) publish(stage checkoutObservationStage, attempt int, retryAfter time.Duration, reason string) {
+func (job *checkoutObservationJob) setStatus(stage checkoutObservationStage, attempt int, retryAfter time.Duration, reason string) {
 	job.status.Store(&checkoutObservationStatus{stage: stage, attempt: attempt, retryAfter: retryAfter, reason: reason})
 }
 
@@ -523,7 +523,7 @@ func (l *CheckoutLifecycle) checkoutObservation(key string, target checkoutObser
 	}
 	job.ctx = gitcmd.WithSpawnCounter(ctx, &job.spawns)
 	job.touch()
-	job.publish(observationStageStarted, 0, 0, "")
+	job.setStatus(observationStageStarted, 0, 0, "")
 	l.observationJobs[key] = job
 	viewmetrics.Count(viewmetrics.CheckoutObservationJobsTotal)
 	l.observationWG.Add(1)
@@ -632,7 +632,7 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 	// retry waits out a retryable failure. It reports false when the entry
 	// was cancelled or idled out meanwhile.
 	retry := func(stage checkoutObservationStage, err error) bool {
-		job.publish(stage, attempt, backoff, observationFailureReason(err))
+		job.setStatus(stage, attempt, backoff, observationFailureReason(err))
 		timer := time.NewTimer(backoff)
 		defer timer.Stop()
 		select {
@@ -650,7 +650,7 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 	for {
 		attempt++
 		attemptCtx, attemptCancel = context.WithTimeout(job.ctx, l.observationAttemptTimeout())
-		job.publish(cp.stage, attempt, 0, "")
+		job.setStatus(cp.stage, attempt, 0, "")
 		proof, err := l.proveCheckoutObservation(attemptCtx, key, &cp)
 		flush()
 		if err == nil {
@@ -672,7 +672,7 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 	}
 	close(job.proofReady)
 	proofClosed = true
-	job.publish(observationStageProven, attempt, 0, "")
+	job.setStatus(observationStageProven, attempt, 0, "")
 
 	// Authorize: an entry started from an explicit-path selector stops here
 	// until a caller allowed to use it arrives. Authorization inside the
@@ -695,7 +695,7 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 		if !sameAttempt {
 			attempt++
 		}
-		job.publish(observationStageAuthorized, attempt, 0, "")
+		job.setStatus(observationStageAuthorized, attempt, 0, "")
 		ctx, cancel := context.WithTimeout(job.ctx, l.observationAttemptTimeout())
 		proof := job.proof
 		var err error
@@ -713,7 +713,7 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 		flush()
 		sameAttempt = false
 		if err == nil {
-			job.publish(observationStageAllocated, attempt, 0, "")
+			job.setStatus(observationStageAllocated, attempt, 0, "")
 			end(nil)
 			return
 		}
