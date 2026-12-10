@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -14,11 +15,16 @@ const (
 	committedReconcileUnproved     = "publication_unproved"
 	committedReconcileSuperseded   = "publication_superseded"
 	committedReconcileOwnerChanged = "publication_owner_changed"
+	// committedReconcileNotTracked settles an edit to a path no tracked
+	// repository indexes: an excluded path, a nested checkout of the same
+	// family, or a file outside every tracked root. The bytes are on disk;
+	// the canonical graph will never read them, so nothing is reindexed.
+	committedReconcileNotTracked = "path_not_tracked"
 )
 
 func settledCommittedReconcileWithoutPublication(reason string) bool {
 	switch reason {
-	case committedReconcileUnproved, committedReconcileSuperseded, committedReconcileOwnerChanged:
+	case committedReconcileUnproved, committedReconcileSuperseded, committedReconcileOwnerChanged, committedReconcileNotTracked:
 		return true
 	default:
 		return false
@@ -132,4 +138,57 @@ func (s *Server) completeCommittedSourceReconcile(owner *indexer.Indexer, commit
 			s.canonicalProjectionRetirement(receipt.path).run()
 		}
 	}
+}
+
+// untrackedSourcePath reports whether an edit that got no watcher ticket
+// targets a path no tracked repository indexes. Reindexing the parent
+// repository for such a path does no useful work and holds its mutation
+// lane, so these edits settle at once instead.
+func (s *Server) untrackedSourcePath(ctx context.Context, absPath string, fallback committedSourceReconcile) bool {
+	if s.multiIndexer == nil || requestViewFromContext(ctx).readsOwnCheckout() {
+		return false
+	}
+	owner, repo := fallback.owner, fallback.repo
+	if owner == nil && repo == "" {
+		owner, repo = s.multiIndexer.IndexerForFile(absPath)
+		if owner == nil {
+			// A single-repository index may register under the empty prefix.
+			owner = s.multiIndexer.GetIndexer("")
+		}
+	}
+	if owner == nil {
+		return repo == ""
+	}
+	return !owner.AdmitsSourcePath(absPath)
+}
+
+// admitUntrackedSourcePath settles an edit to an untracked path with a
+// terminal outcome. When a registered linked checkout owns the path, its
+// coordinator is asked to refresh in the background, so that checkout's view
+// picks the bytes up; the canonical graph still never reads them.
+func (s *Server) admitUntrackedSourcePath(ctx context.Context, absPath string) sourceMutationAdmission {
+	s.requestOwningCheckoutRefresh(ctx, absPath)
+	return sourceMutationAdmission{immediate: mutationReindexOutcome{graphReason: committedReconcileNotTracked}}
+}
+
+func (s *Server) requestOwningCheckoutRefresh(ctx context.Context, absPath string) {
+	if s.lifecycle == nil {
+		return
+	}
+	checkout, found, err := s.registeredCheckoutForPath(ctx, absPath)
+	if err != nil || !found || checkout.State != store_sqlite.CheckoutStateReady || checkout.RootPath == "" {
+		return
+	}
+	if owner, _ := s.multiIndexer.IndexerForFile(absPath); owner != nil && pathkey.EqualPaths(owner.RootPath(), checkout.RootPath) {
+		// The path's own tracked root is not another checkout to route to.
+		return
+	}
+	bg, finish, alive := s.admitBackground()
+	if !alive {
+		return
+	}
+	go func() {
+		defer finish()
+		_, _ = s.lifecycle.RequestCheckoutRefresh(bg, checkout.CheckoutID, checkout.RootPath)
+	}()
 }

@@ -659,6 +659,11 @@ func (s *Server) admitSourceMutationsWithReconcile(ctx context.Context, absPath 
 		failMutationPhases(publication)
 		pin.release()
 	}
+	if s.untrackedSourcePath(ctx, absPath, fallback) {
+		// No tracked repository indexes this path: never reindex the parent
+		// for it, and never hold the edit on that work.
+		return s.admitUntrackedSourcePath(ctx, absPath)
+	}
 	if fallback.repo != "" {
 		receipt, err := s.admitCommittedSourceReconcile(ctx, absPath, fallback)
 		return sourceMutationAdmission{receipt: receipt, immediate: mutationReindexOutcome{Err: err}}
