@@ -21,6 +21,13 @@ var graphFreshnessReceiptID = regexp.MustCompile(`^mutation-\d+$`)
 // is left holding into two independent facts: whether the bytes reached disk,
 // and whether the graph has caught up with them.
 func (s *Server) handleMutationStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if id := strings.TrimSpace(req.GetString("transaction_id", "")); id != "" {
+		receipt, err := s.batchTransactionStatus(ctx, id)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return s.respondJSONOrTOON(ctx, req, s.batchProjectionResponse(receipt))
+	}
 	receipt := strings.TrimSpace(req.GetString("receipt", ""))
 	mutationID := strings.TrimSpace(req.GetString("mutation_id", ""))
 	rawPath := strings.TrimSpace(req.GetString("path", ""))
