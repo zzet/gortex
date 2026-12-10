@@ -915,10 +915,14 @@ func parseSCIPFileWithin(path string, maxBytes int64) (*SCIPIndex, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
+	// Size the buffer from the stat, as os.ReadFile does: io.ReadAll would
+	// read in growing chunks and copy them into a final slice, more than
+	// doubling the allocation for a large index.
+	buf := bytes.NewBuffer(make([]byte, 0, info.Size()+bytes.MinRead))
+	if _, err := buf.ReadFrom(io.LimitReader(f, maxBytes+1)); err != nil {
 		return nil, err
 	}
+	data := buf.Bytes()
 	if int64(len(data)) > maxBytes {
 		return nil, fmt.Errorf("SCIP index %q is too large: more than %d bytes", path, maxBytes)
 	}
