@@ -3476,8 +3476,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// (beginBulkLoadLocked / coldGraphStoreEmpty), so a derived generation
 	// over a populated base corpus leaves it a no-op and every row still
 	// lands through the ordinary generation-scoped writer.
-	shadowLocallyEligible := blOK && firstIndex && belowShadowMax && belowShadowBytes &&
-		(!derivedGenerationTarget(idx.graph) || idx.passCorpusFilter != nil)
+	shadowGateState := shadowGates{
+		bulkLoader:        blOK,
+		firstIndex:        firstIndex,
+		belowFileCount:    belowShadowMax,
+		belowByteBudget:   belowShadowBytes,
+		derivedGeneration: derivedGenerationTarget(idx.graph),
+		passCorpusFilter:  idx.passCorpusFilter != nil,
+	}
+	shadowLocallyEligible := shadowGateState.locallyEligible()
 
 	// Acquire a queued shadow slot before the shared repository-memory envelope.
 	// Waiting candidates therefore hold no general memory reservation. Every
@@ -3490,6 +3497,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	admissionWait := shadowAdmissionWaitFor(ctx, idx.passCorpusFilter != nil)
 	shadowAdmissionStarted := time.Now()
 	var shadowLease *shadowAdmissionLease
+	shadowSlotWaitExpired := false
 	if shadowLocallyEligible {
 		// For an ordinary cold index the in-memory route is the only
 		// affordable one, so queueing for a slot is right: the alternative is
@@ -3520,9 +3528,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.String("repo", idx.RepoPrefix()),
 				zap.Duration("wait_budget", admissionWait), zap.Error(err))
 			shadowLease = nil
+			shadowSlotWaitExpired = true
 		}
 	}
 	shadowTaken := shadowLease != nil
+	shadowSkip := shadowGateState.skipCause(shadowTaken, shadowSlotWaitExpired)
 	if shadowLease != nil {
 		// Registered before both the memory lease and shadow-drain defer below.
 		// Reverse defer order retains the shadow slot through all parsing, durable
@@ -3554,6 +3564,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		zap.Duration("shadow_wait_budget", admissionWait),
 		zap.Bool("shadow_budget_granted", shadowTaken),
 		zap.Bool("shadow_taken", shadowTaken),
+		zap.String("skip_cause", string(shadowSkip)),
+		zap.Bool("derived_generation", shadowGateState.derivedGeneration),
 	)
 
 	// Reserve one process-wide, repository-scale working-set envelope after the
@@ -4101,7 +4113,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.Int64("shadow_weight_bytes", shadowWeight),
 				zap.Int64("shadow_process_budget_bytes", shadowStats.capacity),
 				zap.Int64("shadow_process_used_bytes", shadowStats.used),
-				zap.Bool("shadow_disabled_or_oversized", shadowLocallyEligible && !shadowTaken))
+				zap.Bool("shadow_disabled_or_oversized", shadowLocallyEligible && !shadowTaken),
+				zap.String("skip_cause", string(shadowSkip)),
+				zap.Bool("derived_generation", shadowGateState.derivedGeneration))
 		}
 	}
 
