@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/config"
 )
 
 func atomicFileMove(source, destination, expectedSHA256 string) batchEditItem {
@@ -35,6 +36,7 @@ func testSHA256(content string) string {
 func TestAtomicBatchMovesAndDeletesWholeFiles(t *testing.T) {
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+	s.editAckMode = config.EditAckFull
 	dir := t.TempDir()
 	source := writeAtomicBatchFixture(t, dir, "source.txt", "move me\n")
 	destination := filepath.Join(dir, "nested", "destination.txt")
