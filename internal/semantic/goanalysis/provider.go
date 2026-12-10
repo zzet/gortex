@@ -490,6 +490,11 @@ func (s *resolveLockSlices) with(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	release, ok := semantic.BeginApply(ctx)
+	if !ok {
+		return semantic.ErrApplyWithdrawn
+	}
+	defer release()
 	return fn()
 }
 
@@ -1316,10 +1321,16 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	}
 
 	// Binding rows are a compact compiler projection. Their repository-scoped
-	// replacement is atomic and serialized by the store's own write gate.
+	// replacement is atomic and serialized by the store's own write gate. It
+	// runs inside the pass's apply fence: a repository withdrawn for removal
+	// must not get its rows back after the purge.
 	if writer, ok := g.(graph.SemanticBindingTypeWriter); ok {
-		if err := writer.ReplaceSemanticBindingTypes(repoPrefix, bindings); err != nil {
-			return nil, fmt.Errorf("persist semantic binding types: %w", err)
+		var bindErr error
+		if !semantic.AdmitApply(ctx, func() { bindErr = writer.ReplaceSemanticBindingTypes(repoPrefix, bindings) }) {
+			return nil, semantic.ErrApplyWithdrawn
+		}
+		if bindErr != nil {
+			return nil, fmt.Errorf("persist semantic binding types: %w", bindErr)
 		}
 	}
 	// A cancellation after the atomic SQLite replace may leave these compact,
@@ -1724,8 +1735,12 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 	rows = filtered
 	_, persistentBindings := g.(graph.SemanticBindingTypeStore)
 	if writer, ok := g.(graph.SemanticBindingTypeWriter); ok {
-		if err := writer.ReplaceSemanticBindingTypesForFiles(repoPrefix, loadedFiles, rows); err != nil {
-			return nil, fmt.Errorf("persist semantic binding types for %d files: %w", len(loadedFiles), err)
+		var bindErr error
+		if !semantic.AdmitApply(ctx, func() { bindErr = writer.ReplaceSemanticBindingTypesForFiles(repoPrefix, loadedFiles, rows) }) {
+			return nil, semantic.ErrApplyWithdrawn
+		}
+		if bindErr != nil {
+			return nil, fmt.Errorf("persist semantic binding types for %d files: %w", len(loadedFiles), bindErr)
 		}
 	}
 	if !persistentBindings {

@@ -163,3 +163,42 @@ func (t *T) run(x int) (n int, err error) {
 	}
 	assert.Contains(t, dead, method)
 }
+
+// Given an indexed iota block, whose constants the Go extractor stores as
+// enum members, and functions that read each constant once, when an agent
+// asks for an enum member's usages after the go-types pass ran, then
+// find_usages lists the line that reads it: go-types maps the constant's
+// definition to its enum-member node.
+func TestGoIotaConstantUsagesListTheirReads(t *testing.T) {
+	srv, _ := goBindingServer(t, `package main
+
+type Color int
+
+const (
+	Red Color = iota
+	Green
+)
+
+func Paint() Color {
+	return Red
+}
+
+func Pick(c Color) bool {
+	return c == Green
+}
+`)
+	for _, tc := range []struct {
+		id   string
+		read int
+	}{
+		{"a.go::Red", 11},
+		{"a.go::Green", 15},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			node := srv.graph.GetNode(tc.id)
+			require.NotNil(t, node, tc.id)
+			require.Equal(t, graph.KindEnumMember, node.Kind)
+			assert.Equal(t, []int{tc.read}, usageLines(t, srv, tc.id))
+		})
+	}
+}

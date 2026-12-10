@@ -121,7 +121,10 @@ type warmupState struct {
 	// enriched is true only after the daemon publishes its terminal
 	// enrichment_complete phase.
 	enriched bool
-	// phase is the last-published warmup phase name.
+	// incomplete is true once warmup ended in the warmup_incomplete
+	// terminal phase.
+	incomplete bool
+	// phase is the last-published readiness phase name.
 	phase string
 	// percent is the cost-proportional completion percentage in
 	// 0..100, derived from phase.
@@ -140,7 +143,7 @@ func (w warmupState) warming() bool { return w.known && !w.ready }
 // those consumers without claiming enrichment succeeded: the startup passes
 // have stopped, and only a catch-up retry, not an enrichment phase, follows.
 func (w warmupState) enrichmentIncomplete() bool {
-	return w.known && !w.enriched && w.phase != "warmup_incomplete"
+	return w.known && !w.enriched && !w.incomplete
 }
 
 // warmupStateFromSnapshot derives a warmupState from a readiness
@@ -161,16 +164,25 @@ func warmupStateFromSnapshot(snap map[string]any) warmupState {
 	if enriched, ok := snap["enriched"].(bool); ok {
 		st.enriched = enriched
 	}
+	// A watcher-degraded payload keeps the warmup phase it was raised over
+	// in warmup_phase; warmup progress is read from that phase.
+	warmupPhase := st.phase
+	if st.phase == readinessPhaseWatchDegraded {
+		if p, ok := snap["warmup_phase"].(string); ok && p != "" {
+			warmupPhase = p
+		}
+	}
 	// The phase name is the compatibility source for publishers that omit the
 	// explicit enriched flag from their terminal payload.
-	if st.phase == "enrichment_complete" {
+	if warmupPhase == "enrichment_complete" {
 		st.enriched = true
 	}
+	st.incomplete = warmupPhase == "warmup_incomplete"
 	// Percentage is derived from the published phase. An unrecognised
 	// phase (forward-compatibility: the daemon added a phase this
 	// build does not know) falls back to ready vs. mid-warmup
 	// extremes so the number is never a placeholder.
-	if pct, ok := warmupPhaseProgress[st.phase]; ok {
+	if pct, ok := warmupPhaseProgress[warmupPhase]; ok {
 		st.percent = pct
 	} else if st.ready {
 		st.percent = 100

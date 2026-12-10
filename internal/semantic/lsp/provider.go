@@ -1284,7 +1284,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			interfaceMutations.stagePersist(existing)
 			result.EdgesConfirmed++
 		}
-		interfaceMutations.apply(g, nil)
+		interfaceMutations.apply(ctx, g, nil)
 		rmu.Unlock()
 	}
 	implsDone := time.Now()
@@ -1445,7 +1445,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			mutations.stagePersist(edge)
 			result.EdgesConfirmed++
 		}
-		mutations.apply(g, nil)
+		mutations.apply(ctx, g, nil)
 		rmu.Unlock()
 	}
 	confirmDone := time.Now()
@@ -1585,7 +1585,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	if len(fallbackMutations.reindexes) > 0 || len(fallbackMutations.persists) > 0 ||
 		len(fallbackMutations.adds) > 0 {
 		rmu.Lock()
-		fallbackMutations.apply(g, nil)
+		fallbackMutations.apply(ctx, g, nil)
 		rmu.Unlock()
 	}
 	defsDone := time.Now()
@@ -1853,7 +1853,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 				cppOverrideBases[base.ID] = struct{}{}
 			}
 		}
-		mutations.apply(g, stamped)
+		mutations.apply(ctx, g, stamped)
 	}
 
 	// fileSem bounds the number of simultaneously-open documents; hoverSem
@@ -3428,7 +3428,7 @@ func (p *Provider) ConfirmSymbolRefs(g graph.Store, repoRoot string, n *graph.No
 	for _, h := range hops {
 		p.recordHierarchyCall(view, mutations, n.RepoPrefix, absRoot, n, h.other, false, h.ranges, result)
 	}
-	mutations.apply(g, nil)
+	mutations.apply(context.Background(), g, nil)
 	rmu.Unlock()
 	return result.EdgesConfirmed + result.EdgesAdded, nil
 }
@@ -4031,7 +4031,7 @@ func addOverrideEdges(g graph.Store, child, parent *graph.Node, provider, origin
 	rmu := g.ResolveMutex()
 	rmu.Lock()
 	addOverrideEdgesBatch(view, mutations, child, parent, provider, origin, result)
-	mutations.apply(g, nil)
+	mutations.apply(context.Background(), g, nil)
 	rmu.Unlock()
 }
 

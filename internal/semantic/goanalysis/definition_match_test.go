@@ -95,6 +95,13 @@ func (w Widget) Method(param int) (result int) {
 	_ = declared
 	return
 }
+
+type Color int
+
+const (
+	Red Color = iota
+	Green
+)
 `
 	definitions := checkedGoDefinitions(t, source)
 	nodes := []*graph.Node{
@@ -111,6 +118,10 @@ func (w Widget) Method(param int) (result int) {
 		{ID: "sample.go::Widget.Method#param:result", Kind: graph.KindParam, Name: "result", StartLine: 14},
 		{ID: "sample.go::Widget.Method#local:local@+1", Kind: graph.KindLocal, Name: "local", StartLine: 15},
 		{ID: "sample.go::Widget.Method#local:declared@+3", Kind: graph.KindLocal, Name: "declared", StartLine: 17},
+		{ID: "sample.go::Color", Kind: graph.KindType, Name: "Color", StartLine: 22, EndLine: 22},
+		// The Go extractor emits each constant of an iota block as an enum member.
+		{ID: "sample.go::Red", Kind: graph.KindEnumMember, Name: "Red", StartLine: 25, EndLine: 25},
+		{ID: "sample.go::Green", Kind: graph.KindEnumMember, Name: "Green", StartLine: 26, EndLine: 26},
 	}
 
 	for _, test := range []struct {
@@ -130,6 +141,9 @@ func (w Widget) Method(param int) (result int) {
 		{name: "declared", line: 17, wantID: "sample.go::Widget.Method#local:declared@+3"},
 		{name: "w", line: 14, wantID: "sample.go::Widget.Method#param:w"},
 		{name: "result", line: 14, wantID: "sample.go::Widget.Method#param:result"},
+		{name: "Color", line: 22, wantID: "sample.go::Color"},
+		{name: "Red", line: 25, wantID: "sample.go::Red"},
+		{name: "Green", line: 26, wantID: "sample.go::Green"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			definition := requireCheckedGoDefinition(t, definitions, test.name, test.line)
