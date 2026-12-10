@@ -12,6 +12,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 )
@@ -52,6 +53,7 @@ func TestRenameAdmitsWholeFrontierAndReleasesPathsBeforeGraphWait(t *testing.T) 
 	pendingFileProjections = newPendingProjections()
 	t.Cleanup(func() { pendingFileProjections = previous })
 	s, root := setupRenameServer(t, renameTargetSrc, renameCallerSrc)
+	s.editAckMode = config.EditAckFull
 	publications := make(chan indexer.MutationResult, 2)
 	watcher := &renameFrontierWatcher{mutationTestWatcher: mutationTestWatcher{done: publications}, announced: make(chan []string, 1)}
 	s.SetWatcher(watcher)
