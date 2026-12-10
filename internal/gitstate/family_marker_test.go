@@ -21,7 +21,7 @@ func TestResolveFamilyDirsFromMarkerAgreesWithGitOrFallsBack(t *testing.T) {
 	root := tempRoot(t)
 	primary := initRepo(t, filepath.Join(root, "primary"))
 	sibling := addWorktree(t, primary, filepath.Join(root, "sibling"), "--detach")
-	nested := addWorktree(t, primary, filepath.Join(primary, ".claude", "worktrees", "a"), "--detach")
+	nested := addWorktree(t, primary, filepath.Join(primary, ".agents", "worktrees", "a"), "--detach")
 	if err := os.MkdirAll(filepath.Join(nested, "sub", "deeper"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestResolveFamilyDirsFromMarkerAgreesWithGitOrFallsBack(t *testing.T) {
 	}
 	rows := []row{
 		{"main checkout", primary, true, MainAdminName, primary},
-		{"main checkout subdirectory", filepath.Join(primary, ".claude"), true, MainAdminName, primary},
+		{"main checkout subdirectory", filepath.Join(primary, ".agents"), true, MainAdminName, primary},
 		{"absolute gitdir", sibling, true, "sibling", sibling},
 		{"nested worktree", nested, true, "a", nested},
 		{"nested worktree subdirectory", filepath.Join(nested, "sub", "deeper"), true, "a", nested},
@@ -224,7 +224,7 @@ func TestInventoryNamesDepartedWorktreeWithRelativeGitdir(t *testing.T) {
 // One listing, one annotated record: the deepest one holding the cwd.
 func TestInventorySelectedListsOnceAndAnnotatesTheDeepestRecord(t *testing.T) {
 	root, primary := buildFamily(t, 220)
-	nested := addWorktree(t, primary, filepath.Join(primary, ".claude", "worktrees", "a"), "--detach")
+	nested := addWorktree(t, primary, filepath.Join(primary, ".agents", "worktrees", "a"), "--detach")
 	cwd := filepath.Join(nested, "sub")
 	if err := os.Mkdir(cwd, 0o755); err != nil {
 		t.Fatal(err)

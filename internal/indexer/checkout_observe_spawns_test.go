@@ -156,7 +156,7 @@ func discoveryLayouts() []discoveryLayout {
 				}
 				commitTree(t, primary)
 				return primary, func(name string) string {
-					root := filepath.Join(primary, ".claude", "worktrees", name)
+					root := filepath.Join(primary, ".agents", "worktrees", name)
 					builderGit(t, primary, "worktree", "add", "-q", "--detach", root)
 					return root
 				}
