@@ -1,6 +1,9 @@
 package indexer
 
 import (
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -62,4 +65,84 @@ func TestParkedReferencesFollowTheEdge(t *testing.T) {
 	defer ledger.mu.Unlock()
 	assert.Empty(t, ledger.byTarget)
 	assert.Zero(t, ledger.size)
+}
+
+// Given a JS/TS module whose export f changes so that its callers' exact
+// calls park on the caller's own spelling (here unresolved::f or the alias
+// unresolved::k), held at the deferred resolver catch-up, when the ledger is
+// lost as a restart loses it, then PersistedParkedReferences still finds the
+// parked call in the SQLite store. Once resolution binds the call again it
+// finds nothing, and the bound edge keeps no parked record.
+func TestPersistedParkedReferencesFindJSExactCallsAfterARestart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		files     map[string]string
+		edit      string // new content of the module holding f
+		caller    string // the file whose g calls f
+		module    string
+		placehold string
+	}{
+		{
+			name: "javascript",
+			files: map[string]string{
+				"a.js": "export function f(a) { return 1 }\n",
+				"b.js": "import { f } from './a'\nexport function g() { return f(1) }\n",
+			},
+			edit: "export const f = (a) => 1\n", caller: "b.js", module: "a.js", placehold: "unresolved::f",
+		},
+		{
+			name: "typescript, aliased import",
+			files: map[string]string{
+				"a.ts": "export function f(a: number): number { return 1 }\n",
+				"b.ts": "import { f as k } from './a'\nexport function g(): number { return k(1) }\n",
+			},
+			edit: "export function f(a: number, b?: number): number { return 1 }\n", caller: "b.ts", module: "a.ts", placehold: "unresolved::k",
+		},
+		{
+			name: "typescript, aliased import through a barrel",
+			files: map[string]string{
+				"lib/a.ts":     "export function f(a: number): number { return 1 }\n",
+				"lib/index.ts": "export { f } from './a'\n",
+				"b.ts":         "import { f as k } from './lib'\nexport function g(): number { return k(1) }\n",
+			},
+			edit: "export function f(a: number, b?: number): number { return 1 }\n", caller: "b.ts", module: "lib/a.ts", placehold: "unresolved::k",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for name, content := range tc.files {
+				writeFileMk(t, filepath.Join(root, name), content)
+			}
+			idx, store := newSQLiteIndexer(t)
+			_, err := idx.Index(root)
+			require.NoError(t, err)
+			target := tc.module + "::f"
+			require.Equal(t, target, callTargetForName(t, store, tc.caller, "g"))
+
+			var held bool
+			var parked []ParkedReference
+			t.Cleanup(SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+				if writer != "resolverCatchup" || held || !slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, tc.module) }) {
+					return
+				}
+				held = true
+				require.Len(t, ParkedReferences(store, target), 1, "the ledger recorded the parked call")
+				ForgetParkedReferencesForTest(store)
+				parked = PersistedParkedReferences(store, store.GetNode(target), "")
+			}))
+			bumpMtime(t, filepath.Join(root, tc.module), tc.edit)
+			_, err = idx.IncrementalReindexPaths(root, []string{filepath.Join(root, tc.module)})
+			require.NoError(t, err)
+			require.True(t, held, "the edit reached the resolver catch-up")
+			require.Len(t, parked, 1, "the parked call survives the lost ledger")
+			assert.Equal(t, tc.caller, parked[0].FilePath)
+			assert.Equal(t, tc.placehold, parked[0].Placeholder)
+
+			assert.Equal(t, target, callTargetForName(t, store, tc.caller, "g"), "resolution bound the call again")
+			assert.Empty(t, PersistedParkedReferences(store, store.GetNode(target), ""))
+			for _, e := range store.GetOutEdges(fnNodeID(t, store, tc.caller, "g")) {
+				assert.Empty(t, graph.RestubPrevTo(e), "a bound edge keeps no parked record: %v", e.Meta)
+			}
+		})
+	}
 }

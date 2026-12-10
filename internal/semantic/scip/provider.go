@@ -105,8 +105,12 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		return scipPartialResult(p, start, ctxErr), nil
 	}
 
-	// Build symbol map and enrich the graph.
-	result := p.enrichFromIndexScoped(g, index, repoPrefix, repoRoot)
+	// Build symbol map and enrich the graph. The graph phase runs inside the
+	// pass's apply fence: a repository withdrawn for removal is not written.
+	var result *semantic.EnrichResult
+	if !semantic.AdmitApply(ctx, func() { result = p.enrichFromIndexScoped(g, index, repoPrefix, repoRoot) }) {
+		return scipPartialResult(p, start, semantic.ErrApplyWithdrawn), nil
+	}
 	result.Provider = p.Name()
 	result.Language = p.languages[0]
 	result.DurationMs = time.Since(start).Milliseconds()

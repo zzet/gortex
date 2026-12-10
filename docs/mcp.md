@@ -214,6 +214,8 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 | `get_repo_outline` | Narrative single-call repo overview — top languages, communities, hotspots, most-imported files, entry points |
 | `plan_turn` | Opening-move router — returns ranked next calls with pre-filled args for a task description (~200 tokens) |
 
+Under full ACK, `search_symbols` can retry once before ranking when the serving store proves an equivalent retirement of the superseded projection. It still returns the typed, retriable `projection_superseded` refusal when that proof is missing or the retry budget expires. Local ACK and pinned or editor-overlay searches do not take this retry.
+
 ## Graph traversal
 
 | Tool | Description |

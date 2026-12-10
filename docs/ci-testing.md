@@ -27,6 +27,13 @@ These run in the **nightly** scheduled run (03:17 UTC on `main`), in manual
 or the indexer still runs them as before. `test-selection.json` records the
 decision as `deep`, and the job summary says whether the deep-only work ran.
 
+Deep runs also set `GORTEX_TEST_DEEP=1` in the test step. The heaviest tests
+read it through `testenv.Deep` (`internal/testenv`). Without it, they run a
+reduced workload that still checks the same invariant: a race-detector-sized
+fixture scale, a small fixed seed set, a pairwise subset of a sweep, or fewer
+worktrees. With it, they run at full scale. Local runs default to the reduced
+scale; set `GORTEX_TEST_DEEP=1` to reproduce a deep run.
+
 On plain pushes and affected PRs, the Linux `rest` job also skips
 `internal/citest` and `scripts/ci-result`, because the plan job runs both before
 any test job starts. Deep runs keep them in Linux `rest`, so they still run with

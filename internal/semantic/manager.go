@@ -1341,10 +1341,13 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 			// it with its post-filter candidate count to size its own context
 			// bound inside the generous outer ceiling already on ctx.
 			r, e = ce.EnrichRepoContext(ctx, g, repoName, repoRoot, enrichRepoTimeout)
-		} else if rsp, ok := provider.(RepoScopedProvider); ok {
-			r, e = rsp.EnrichRepo(g, repoName, repoRoot)
 		} else {
-			r, e = provider.Enrich(g, repoRoot)
+			r, e = admitLegacyEnrich(ctx, func() (*EnrichResult, error) {
+				if rsp, ok := provider.(RepoScopedProvider); ok {
+					return rsp.EnrichRepo(g, repoName, repoRoot)
+				}
+				return provider.Enrich(g, repoRoot)
+			})
 		}
 	}()
 
@@ -1469,8 +1472,11 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 		// An unresponsive pass writes none either: the server never worked,
 		// and a marker would skip the pass on restart even after the server
 		// is fixed or replaced.
+		// A withdrawn repository gets no marker: its payload is being purged.
 		if !result.Partial && !result.Unresponsive {
-			m.recordEnrichMarker(g, repoName, provider.Name(), rs, result.CoveragePercent)
+			AdmitApply(ctx, func() {
+				m.recordEnrichMarker(g, repoName, provider.Name(), rs, result.CoveragePercent)
+			})
 		}
 
 		logDone := m.logger.Info
@@ -1522,10 +1528,20 @@ func (m *Manager) EnrichFile(g graph.Store, repoRoot, filePath string) (*EnrichR
 // without that capability gets one repository call for multi-file work, never
 // an N+1 loop of EnrichFile calls.
 func (m *Manager) EnrichFiles(g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
-	ctx := context.Background()
-	var cancel context.CancelFunc
+	return m.EnrichFilesWithin(context.Background(), g, repoPrefix, repoRoot, language, filePaths)
+}
+
+// EnrichFilesWithin is EnrichFiles under a caller's parent context: the
+// manager-level semantic timeout still bounds the call, and the parent's
+// cancellation and values (an ApplyFence) reach the providers.
+func (m *Manager) EnrichFilesWithin(parent context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx := parent
 	if m.config.TimeoutSeconds > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(m.config.TimeoutSeconds)*time.Second)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, time.Duration(m.config.TimeoutSeconds)*time.Second)
 		defer cancel()
 	}
 	return m.EnrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths)
@@ -1566,23 +1582,31 @@ func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	}
 	sort.Strings(files)
 
+	// Entry points without a context cannot observe a withdrawn fence, so
+	// they run inside it and a withdrawal waits for them.
 	run := func(provider Provider) (*EnrichResult, error) {
 		if batch, ok := provider.(ContextFileBatchEnricher); ok {
 			return batch.EnrichFilesContext(ctx, g, repoPrefix, repoRoot, files)
 		}
 		if batch, ok := provider.(FileBatchEnricher); ok {
-			return batch.EnrichFiles(g, repoPrefix, repoRoot, files)
+			return admitLegacyEnrich(ctx, func() (*EnrichResult, error) {
+				return batch.EnrichFiles(g, repoPrefix, repoRoot, files)
+			})
 		}
 		if len(files) == 1 {
-			return provider.EnrichFile(g, repoRoot, files[0])
+			return admitLegacyEnrich(ctx, func() (*EnrichResult, error) {
+				return provider.EnrichFile(g, repoRoot, files[0])
+			})
 		}
 		if contextual, ok := provider.(ContextEnricher); ok {
 			return contextual.EnrichRepoContext(ctx, g, repoPrefix, repoRoot, nil)
 		}
-		if scoped, ok := provider.(RepoScopedProvider); ok {
-			return scoped.EnrichRepo(g, repoPrefix, repoRoot)
-		}
-		return provider.Enrich(g, repoRoot)
+		return admitLegacyEnrich(ctx, func() (*EnrichResult, error) {
+			if scoped, ok := provider.(RepoScopedProvider); ok {
+				return scoped.EnrichRepo(g, repoPrefix, repoRoot)
+			}
+			return provider.Enrich(g, repoRoot)
+		})
 	}
 
 	langProviders := m.selectProviders()

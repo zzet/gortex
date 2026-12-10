@@ -617,6 +617,12 @@ type Indexer struct {
 	// FinishTailResult.
 	deferredApplyGate <-chan struct{}
 
+	// enrichFence lets a repository teardown withdraw this indexer's deferred
+	// semantic enrichment, which runs outside the repository lane. See
+	// withdrawDeferredEnrichment.
+	enrichFenceMu sync.Mutex
+	enrichFence   *semantic.ApplyFence
+
 	// deferredEnrichFiles holds a deduplicated, repo-scoped Go frontier for
 	// one deferred batch. Providers receive the whole set at once, so multiple
 	// edits become one compiler load rather than N loads or a ./... fallback.
@@ -1461,7 +1467,7 @@ func (idx *Indexer) runDeferredEnrich() {
 // pass failed or stopped partial. Such a pass leaves its pending marker set for
 // a later retry, and the error lets the daemon warmup say it did not complete
 // instead of reporting enrichment done. Skipped (unchanged) repos return nil.
-func (idx *Indexer) runDeferredEnrichErr() error {
+func (idx *Indexer) runDeferredEnrichErr() (err error) {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
 		return nil
 	}
@@ -1481,6 +1487,29 @@ func (idx *Indexer) runDeferredEnrichErr() error {
 		idx.logger.Info("deferred enrichment forced despite no pending changes",
 			zap.String("repo", idx.repoPrefix))
 	}
+	// The pass runs outside the repository lane, so a teardown withdraws it
+	// through this fence instead of waiting for it: compute stops at its next
+	// cancellation check and every later write, including the bookkeeping
+	// below, is refused. A withdrawn repository has nothing left to report.
+	fence := idx.deferredEnrichFence()
+	if fence.Withdrawn() {
+		idx.logger.Info("deferred enrichment skipped",
+			zap.String("repo", idx.repoPrefix),
+			zap.String("reason", "repository withdrawn"))
+		return nil
+	}
+	defer func() {
+		// Only a teardown that still holds the fence removes the repository.
+		// One whose purge did not commit reopened it with a fresh fence: the
+		// repository is still tracked and this pass did not finish, so its
+		// error stands and its pending marker stays set.
+		if err != nil && fence.Withdrawn() && idx.deferredEnrichFence() == fence {
+			idx.logger.Info("deferred enrichment withdrawn",
+				zap.String("repo", idx.repoPrefix), zap.Error(err))
+			err = nil
+		}
+	}()
+	enrichCtx := fence.Context()
 	pendingFiles, fullScope, pendingGeneration := idx.deferredEnrichScope()
 	if forced {
 		pendingFiles = nil
@@ -1507,8 +1536,8 @@ func (idx *Indexer) runDeferredEnrichErr() error {
 		sort.Strings(languages)
 		for _, language := range languages {
 			files := byLanguage[language]
-			result, err := idx.semanticMgr.EnrichFiles(
-				idx.graph, idx.repoPrefix, idx.rootPath, language, files,
+			result, err := idx.semanticMgr.EnrichFilesWithin(
+				enrichCtx, idx.graph, idx.repoPrefix, idx.rootPath, language, files,
 			)
 			if err != nil {
 				idx.logger.Warn("file-scoped deferred semantic enrichment failed",
@@ -1536,15 +1565,17 @@ func (idx *Indexer) runDeferredEnrichErr() error {
 		// A file frontier proves only that the affected language/file batches
 		// were refreshed. It must never publish the whole-repository completion
 		// marker: files and packages outside this exact frontier did not run.
-		if idx.clearPendingEnrich(pendingGeneration) {
-			// The whole dispatched frontier is discharged, not just the paths a
-			// provider claimed: a file whose language no provider covers still
-			// had its deferred pass run, and leaving it marked would re-arm it
-			// on every restart forever. A newer generation (the watcher queued
-			// work mid-pass) keeps its own markers — clearPendingEnrich already
-			// declined, so this does not run.
-			idx.dischargePendingEnrichFrontier(pendingFiles)
-		}
+		semantic.AdmitApply(enrichCtx, func() {
+			if idx.clearPendingEnrich(pendingGeneration) {
+				// The whole dispatched frontier is discharged, not just the paths a
+				// provider claimed: a file whose language no provider covers still
+				// had its deferred pass run, and leaving it marked would re-arm it
+				// on every restart forever. A newer generation (the watcher queued
+				// work mid-pass) keeps its own markers — clearPendingEnrich already
+				// declined, so this does not run.
+				idx.dischargePendingEnrichFrontier(pendingFiles)
+			}
+		})
 		return nil
 	}
 	// A re-parse this run evicted the persisted hover edges of the re-parsed
@@ -1579,6 +1610,7 @@ func (idx *Indexer) runDeferredEnrichErr() error {
 		},
 		MinLanguageNodes: semantic.EnrichmentAdmissionFloor(),
 		ApplyGate:        idx.deferredApplyGate,
+		Context:          enrichCtx,
 	}
 	results, partialRepos, err := idx.semanticMgr.EnrichAll(idx.graph, roots, opts)
 	if err != nil {
@@ -1600,19 +1632,24 @@ func (idx *Indexer) runDeferredEnrichErr() error {
 	// finished non-partial. A partial / abandoned / failed pass leaves it set
 	// so a later deferred pass (or the next restart, once the repo changes
 	// again) retries the enrichment rather than trusting an incomplete graph.
-	if !partialRepos[idx.repoPrefix] && idx.clearPendingEnrich(pendingGeneration) {
-		// A whole-repo pass covers every file, so it discharges the durable
-		// per-file ledger outright. This is the only place a non-git or dirty
-		// repo can ever retire those markers — RecordRepoEnrichmentComplete
-		// below no-ops for it — and it is what keeps find_usages from riding a
-		// re-verification-pending flag on files whose enrichment did complete.
-		idx.dischargePendingEnrichFrontier(idx.pendingEnrichFrontier())
-		// Persist a whole-repo completion marker at this HEAD so the next warm
-		// restart can tell, with one lookup, that this repo's enrichment finished
-		// and MaybeSeedPendingEnrich need not resume it. A partial / abandoned
-		// pass takes the other branch and writes no marker, so the absent marker
-		// re-arms the pass on the next start. No-op on a dirty tree / empty sha.
-		idx.semanticMgr.RecordRepoEnrichmentComplete(idx.graph, idx.repoPrefix, sha, dirty)
+	if !partialRepos[idx.repoPrefix] {
+		semantic.AdmitApply(enrichCtx, func() {
+			if !idx.clearPendingEnrich(pendingGeneration) {
+				return
+			}
+			// A whole-repo pass covers every file, so it discharges the durable
+			// per-file ledger outright. This is the only place a non-git or dirty
+			// repo can ever retire those markers — RecordRepoEnrichmentComplete
+			// below no-ops for it — and it is what keeps find_usages from riding a
+			// re-verification-pending flag on files whose enrichment did complete.
+			idx.dischargePendingEnrichFrontier(idx.pendingEnrichFrontier())
+			// Persist a whole-repo completion marker at this HEAD so the next warm
+			// restart can tell, with one lookup, that this repo's enrichment finished
+			// and MaybeSeedPendingEnrich need not resume it. A partial / abandoned
+			// pass takes the other branch and writes no marker, so the absent marker
+			// re-arms the pass on the next start. No-op on a dirty tree / empty sha.
+			idx.semanticMgr.RecordRepoEnrichmentComplete(idx.graph, idx.repoPrefix, sha, dirty)
+		})
 	}
 	if partialRepos[idx.repoPrefix] {
 		return fmt.Errorf("%s: enrichment stopped partial", idx.repoPrefix)
