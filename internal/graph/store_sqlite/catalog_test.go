@@ -3315,3 +3315,41 @@ func TestFindReusableViewGenerationsBoundsAndPrefersTheNewest(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogFailViewGenerationRecordsError(t *testing.T) {
+	store := openCatalogStore(t)
+	ctx := context.Background()
+	catalog := store.Catalog()
+
+	id, err := catalog.CreateViewGeneration(ctx, ViewGeneration{
+		OwnerKind: "dedicated_graph", GraphID: "graph-1", LayerID: "dirty-wt",
+		CheckoutID: "wt", GenerationKind: "dirty",
+		LowerViewFingerprint: "fp-1", TreeOID: "tree-a",
+		ConfigHash: "cfg", ExtractorVersions: "ex", ResolverVersion: "rv",
+		DependencyRevision: "dep", State: ViewGenerationBuilding, CreatedAt: 100,
+	})
+	if err != nil {
+		t.Fatalf("CreateViewGeneration: %v", err)
+	}
+	if err := catalog.FailViewGeneration(ctx, 0, "invalid"); !errors.Is(err, ErrCatalogInvalidValue) {
+		t.Fatalf("FailViewGeneration(0) = %v, want ErrCatalogInvalidValue", err)
+	}
+	if err := catalog.FailViewGeneration(ctx, id, "  checkout changed during build  ", ViewGenerationBuilding); err != nil {
+		t.Fatalf("FailViewGeneration: %v", err)
+	}
+	row, found, err := catalog.GetViewGeneration(ctx, id)
+	if err != nil || !found {
+		t.Fatalf("GetViewGeneration(%d): found=%t err=%v", id, found, err)
+	}
+	if row.State != ViewGenerationFailed || row.Error != "checkout changed during build" {
+		t.Fatalf("row = (%q, %q), want (failed, %q)", row.State, row.Error, "checkout changed during build")
+	}
+	// Compare-and-set guard refuses a second failure transition without overwriting the cause.
+	if err := catalog.FailViewGeneration(ctx, id, "overwritten", ViewGenerationBuilding); !errors.Is(err, ErrCatalogStaleGuard) {
+		t.Fatalf("second FailViewGeneration = %v, want ErrCatalogStaleGuard", err)
+	}
+	row, found, err = catalog.GetViewGeneration(ctx, id)
+	if err != nil || !found || row.Error != "checkout changed during build" {
+		t.Fatalf("row after refused CAS = (found=%t, err=%v, error=%q), want original cause preserved", found, err, row.Error)
+	}
+}

@@ -2119,6 +2119,29 @@ func (c *Catalog) SetViewGenerationState(ctx context.Context, generationID int64
 	return c.execGuarded(ctx, fmt.Sprintf("view generation %d cannot become %s", generationID, next), query, args...)
 }
 
+// FailViewGeneration marks a generation failed and records why it did not
+// reach ready in view_generations.error. The expected states are the
+// compare-and-set guard; passing none accepts whatever the row currently holds.
+func (c *Catalog) FailViewGeneration(ctx context.Context, generationID int64, reason string, expected ...ViewGenerationState) error {
+	if generationID <= 0 {
+		return fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
+	}
+	query := `UPDATE view_generations SET state = ?, error = ? WHERE generation_id = ?`
+	args := []any{string(ViewGenerationFailed), strings.TrimSpace(reason), generationID}
+	if len(expected) > 0 {
+		placeholders := make([]string, len(expected))
+		for i, state := range expected {
+			if err := requireCatalogValue("expected_state", state, viewGenerationStates); err != nil {
+				return err
+			}
+			placeholders[i] = "?"
+			args = append(args, string(state))
+		}
+		query += ` AND state IN (` + strings.Join(placeholders, ", ") + `)`
+	}
+	return c.execGuarded(ctx, fmt.Sprintf("view generation %d cannot become %s", generationID, ViewGenerationFailed), query, args...)
+}
+
 // UpdateViewGenerationRollup records the payload measurements taken just
 // before a publish. It is guarded on the building state for the same reason
 // PublishViewGeneration is: a published generation's row is immutable.
