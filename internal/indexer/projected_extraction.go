@@ -3,6 +3,7 @@ package indexer
 import (
 	"bytes"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -37,6 +38,22 @@ const (
 // projectedHandoffs is the process-wide handoff set, shared by every Indexer
 // so the memory bound does not grow with the number of repositories.
 var projectedHandoffs projectedHandoffSet
+
+// projectedHandoffsSuspended counts the callers of SuspendProjectedHandoffs
+// still holding it. While it is above zero no write hands its extraction off,
+// so every patch parses its file.
+var projectedHandoffsSuspended atomic.Int32
+
+// SuspendProjectedHandoffs makes every graph patch parse its file until the
+// returned resume is called, as it does when no handoff is waiting. Tests
+// that hold the patch's parser to observe an in-flight publication use it;
+// with a handoff the patch would never enter that parser. It nests and is
+// safe for concurrent tests; resume is idempotent.
+func SuspendProjectedHandoffs() (resume func()) {
+	projectedHandoffsSuspended.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { projectedHandoffsSuspended.Add(-1) }) }
+}
 
 type projectedHandoffSet struct {
 	mu     sync.Mutex
@@ -85,7 +102,7 @@ func (p *projectedExtraction) release() {
 // kept, and result is returned as it is. result must not have the
 // repository prefix applied yet.
 func (idx *Indexer) offerProjectedExtraction(absPath, relPath, lang string, ext parser.Extractor, opts *parser.ExtractionOptions, isolated bool, src []byte, result *parser.ExtractionResult) *parser.ExtractionResult {
-	if int64(len(src)) > projectedHandoffMaxBytes {
+	if int64(len(src)) > projectedHandoffMaxBytes || projectedHandoffsSuspended.Load() > 0 {
 		return result
 	}
 	projectionCopy := &parser.ExtractionResult{
