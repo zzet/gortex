@@ -12,9 +12,8 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
-// One request split into workspace groups is one admission unit: all of
-// its groups are admitted past QueueCapacity, and past the registry bound,
-// while the split takes one queue place, so other new actors still are.
+// A split takes one queue place even when it contains more groups than
+// QueueCapacity. Unrelated new actors still meet the queue limit.
 func TestContractSchedulerAdmitsEverySiblingAsOneUnit(t *testing.T) {
 	p := newSchedulerProbe(t, func(options *ContractAnalysisCoordinatorOptions) { options.QueueCapacity = 8 })
 	schedule := func(actor ContractActor, siblings []ContractActor) error {
@@ -25,7 +24,7 @@ func TestContractSchedulerAdmitsEverySiblingAsOneUnit(t *testing.T) {
 		return err
 	}
 	var actors []ContractActor
-	for i := range contractSchedulerMaxActors + 6 {
+	for i := range 12 {
 		actors = append(actors, NewContractActor("", []string{fmt.Sprintf("g%02d", i)}))
 	}
 	for i, actor := range actors {
@@ -42,6 +41,50 @@ func TestContractSchedulerAdmitsEverySiblingAsOneUnit(t *testing.T) {
 	p.c.mu.Unlock()
 	require.Equal(t, 8, load.active)
 	require.True(t, load.joinsActive)
+}
+
+func TestContractSchedulerOversizedSplitRespectsRegistryCap(t *testing.T) {
+	p := newSchedulerProbe(t, nil)
+	actors := make([]ContractActor, contractSchedulerMaxActors+1)
+	for i := range actors {
+		actors[i] = NewContractActor("", []string{fmt.Sprintf("split-%02d", i)})
+	}
+	schedule := func(actor ContractActor) (ContractScheduleResult, error) {
+		repo := actor.Repos()[0]
+		p.hold(repo + "/@key")
+		return p.c.Schedule(t.Context(), ContractScheduleRequest{
+			Actor: actor, Key: graph.ContractAttachmentKey{RepoPrefix: repo},
+			Inputs: schedulerInputs([]string{repo}, "key"), Epoch: p.c.InputEpoch(), Siblings: actors,
+		})
+	}
+	first, err := schedule(actors[0])
+	require.NoError(t, err)
+	p.waitStarts(1)
+	for _, actor := range actors[1:contractSchedulerMaxActors] {
+		_, err := schedule(actor)
+		require.NoError(t, err)
+	}
+	overflow := actors[contractSchedulerMaxActors]
+	_, err = schedule(overflow)
+	require.ErrorIs(t, err, ErrContractQueueFull)
+	p.release(actors[0].Repos()[0] + "/@key")
+	require.Equal(t, ContractActorPublished, p.wait(first).Result)
+
+	// Simulate only the finished group's interest expiring. The other
+	// siblings are still wanted and cannot be removed as a whole.
+	p.c.mu.Lock()
+	p.c.actors[actors[0]].interestUntil = time.Time{}
+	p.c.mu.Unlock()
+	last, err := schedule(overflow)
+	require.NoError(t, err)
+	p.c.mu.Lock()
+	count := len(p.c.actors)
+	p.c.mu.Unlock()
+	require.Equal(t, contractSchedulerMaxActors, count)
+	for _, actor := range actors[1:] {
+		p.release(actor.Repos()[0] + "/@key")
+	}
+	require.Equal(t, ContractActorPublished, p.wait(last).Result)
 }
 
 // The actors of one split are evicted only together, and only once none has
@@ -63,7 +106,7 @@ func TestContractSchedulerRegistryEvictsSplitsWhole(t *testing.T) {
 			a.interestUntil = now.Add(time.Minute)
 		}
 	}
-	for i := range contractSchedulerMaxActors - 1 {
+	for i := range contractSchedulerMaxActors - len(groups) {
 		c.registerLocked(NewContractActor(fmt.Sprintf("checkout-%d", i), []string{"r"}), "", now.Add(time.Duration(i)*time.Millisecond))
 	}
 	c.registerLocked(NewContractActor("new", []string{"r"}), "", now)
@@ -74,7 +117,7 @@ func TestContractSchedulerRegistryEvictsSplitsWhole(t *testing.T) {
 	require.NotContains(t, c.actors, NewContractActor("checkout-0", []string{"r"}), "the least recent idle unit is evicted instead")
 	groups = append(groups, NewContractActor("joiner", []string{"r"}))
 	c.registerLocked(groups[3], split, now)
-	require.Len(t, c.actors, contractSchedulerMaxActors+3, "a sibling joins its split's place")
+	require.Len(t, c.actors, contractSchedulerMaxActors, "a joining sibling still needs a registry entry")
 
 	c.actors[groups[0]].interestUntil = now.Add(-time.Second)
 	for _, id := range groups {
@@ -84,7 +127,7 @@ func TestContractSchedulerRegistryEvictsSplitsWhole(t *testing.T) {
 	for _, id := range groups {
 		require.NotContains(t, c.actors, id, "an unwanted split is evicted whole")
 	}
-	require.Len(t, c.actors, contractSchedulerMaxActors)
+	require.Len(t, c.actors, contractSchedulerMaxActors-len(groups)+1)
 }
 
 // An idle actor a request still has interest in keeps its custody, and its
@@ -100,18 +143,16 @@ func TestContractSchedulerRegistryNeverEvictsAnInterestedActor(t *testing.T) {
 		a.lastCohort = &ContractPublishedCohort{}
 	}
 	newID := NewContractActor("new", []string{"r"})
-	c.registerLocked(newID, "", now).interestUntil = now.Add(time.Minute)
-	require.Len(t, c.actors, contractSchedulerMaxActors+1, "no interested actor is evicted")
+	require.Nil(t, c.registerLocked(newID, "", now), "no interested actor is evicted")
+	require.Len(t, c.actors, contractSchedulerMaxActors)
 	for id, a := range c.actors {
-		if id != newID {
-			require.NotNil(t, a.lastCohort)
-		}
+		require.NotNil(t, a.lastCohort, id)
 	}
 	expired := NewContractActor("checkout-3", []string{"r"})
 	c.actors[expired].interestUntil = now.Add(-time.Second)
 	c.registerLocked(NewContractActor("later", []string{"r"}), "", now)
 	require.NotContains(t, c.actors, expired, "an actor whose interest ran out is evicted")
-	require.Len(t, c.actors, contractSchedulerMaxActors+1)
+	require.Len(t, c.actors, contractSchedulerMaxActors)
 }
 
 // Workspace groups are separate actors: newer inputs of one supersede only
