@@ -405,6 +405,8 @@ views:
                                  # selection of the view serving it (default 7 days)
   max_cached_generations: 32     # per-graph cap on cached ref-view generations
   max_bytes_per_graph: 5368709120  # per-graph payload budget in bytes (default 5 GiB)
+  superseded_chain_retention: 2    # replaced base chains kept per graph so a revert
+                                   # re-adopts instead of rebuilding (-1 keeps none)
   lazy_worktree_activation: false  # keep a runtime-discovered worktree dormant
                                    # until it is selected, too (default: eager on
                                    # discovery; startup inventory is always dormant)
@@ -412,8 +414,13 @@ views:
 
 Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it
-was published. Language-server enrichment of a routed checkout has its own
-bounds — see [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
+was published. `superseded_chain_retention` is not a ref-view bound: it
+counts the replaced committed-base chains each graph keeps, so a branch that
+moves back to a recent commit re-adopts its base instead of rebuilding it. A
+negative value keeps none, which lets the store shrink sooner at the cost of
+that rebuild; a larger value keeps more of them on disk. Language-server
+enrichment of a routed checkout has its own bounds — see
+[`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
 
 **A view and a checkout at the same commit build separately.** That is by
 design, not a missed cache hit: a checkout's commit layer is keyed per checkout
