@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -129,9 +130,14 @@ func (s *Store) FindNodesByResolverNameScopes(scopes []graph.ResolverNameScope) 
 		}
 		if len(scope.ExcludeKinds) > 0 && !scope.AllRepos {
 			// A repository scope that leaves kinds out is matched on the
-			// name index first (FindNodesByNamesInRepoLanguagesExcludingKinds),
-			// then ordered as the correlated query orders its rows.
-			hits := s.FindNodesByNamesInRepoLanguagesExcludingKinds(names, scope.RepoPrefix, uniqueStrings(scope.Languages), scope.ExcludeKinds)
+			// name index first, then ordered as the correlated query orders
+			// its rows. Its error is returned like the correlated query's:
+			// the public form's fallback read would turn a failure into
+			// misses the resolver caches as authoritative.
+			hits, err := s.findNodesByNamesInRepoLanguagesExcludingKinds(context.Background(), names, scope.RepoPrefix, uniqueStrings(scope.Languages), scope.ExcludeKinds)
+			if err != nil {
+				return nil, fmt.Errorf("resolver name scope %d: %w", i, err)
+			}
 			for _, nodes := range hits {
 				sortResolverScopeNodes(nodes, len(scope.Languages) > 0)
 			}

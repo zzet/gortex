@@ -132,7 +132,12 @@ func goBareNameKindsFixture(t *testing.T, g graph.Store) {
 		}
 	}
 	edges = append(edges,
+		// A bare read of `next` on either side of the method call puts
+		// the name in one page needed both ways; the method call keeps
+		// the parameter.
+		&graph.Edge{From: "app/d/a.go::Run", To: "unresolved::next", Kind: graph.EdgeReads, FilePath: "app/d/a.go", Line: line - 1},
 		&graph.Edge{From: "app/d/a.go::Run", To: "unresolved::*.next", Kind: graph.EdgeCalls, FilePath: "app/d/a.go", Line: line},
+		&graph.Edge{From: "app/d/a.go::Run", To: "unresolved::next", Kind: graph.EdgeWrites, FilePath: "app/d/a.go", Line: line + 2},
 		&graph.Edge{From: "app/d/a.go::Run", To: "unresolved::Token", Kind: graph.EdgeProvides, FilePath: "app/d/a.go", Line: line + 1},
 		&graph.Edge{From: "app/cs/P.cs::P.Run", To: "unresolved::Foo", Kind: graph.EdgeCalls, FilePath: "app/cs/P.cs", Line: 3, Meta: map[string]any{"arg_count": 1}},
 	)
@@ -277,4 +282,55 @@ func TestGoBareNameReadsStayApartInCaches(t *testing.T) {
 		require.NotContains(t, goBareNameIgnoredKinds, n.Kind)
 	}
 	require.NotEmpty(t, r.nodesByRepoLanguageName[scope]["err"], "the filtered whole read kept the other kinds")
+}
+
+// A name one page needs both bare and in full is read with every kind,
+// whichever edge comes first: the method call's lookup keeps the parameter.
+func TestGoBareNameMixedPageKeepsEveryKind(t *testing.T) {
+	base, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, base.Close()) })
+	goBareNameKindsFixture(t, base)
+	source := base.GetNode("app/d/a.go::Run")
+	bare := &graph.Edge{From: source.ID, To: "unresolved::next", Kind: graph.EdgeReads, FilePath: "app/d/a.go"}
+	method := &graph.Edge{From: source.ID, To: "unresolved::*.next", Kind: graph.EdgeCalls, FilePath: "app/d/a.go"}
+	for _, page := range [][]*graph.Edge{{method, bare}, {bare, method}} {
+		r := New(base)
+		r.nodeByID = map[string]*graph.Node{source.ID: source}
+		r.hotCache = newResolveHotCache(resolveHotCacheBudgetBytes(), 2)
+		scope, _ := r.resolverNameScopeForEdge(bare, "app")
+		_, _, err := r.warmRepoLanguageNameCache(page)
+		require.NoError(t, err)
+		var ids []string
+		for _, n := range r.nodesByRepoLanguageName[scope]["next"] {
+			ids = append(ids, n.ID)
+		}
+		require.Contains(t, ids, "app/d/a.go::Other#param:next", "page %s, %s", page[0].To, page[1].To)
+		require.Contains(t, ids, "app/e/b.go::T.next")
+		require.NotEmpty(t, r.nodesByRepoName["app"]["next"], "a name read in full enters the repository view")
+	}
+}
+
+// A failed read is an error, never misses: neither the warmed scope nor the
+// hot cache keeps an entry for a name whose read failed.
+func TestGoBareNameFailedReadCachesNoNegative(t *testing.T) {
+	base, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	goBareNameKindsFixture(t, base)
+	source := base.GetNode("app/d/a.go::Run")
+	require.NoError(t, base.Close())
+	bare := &graph.Edge{From: source.ID, To: "unresolved::err", Kind: graph.EdgeReads, FilePath: "app/d/a.go"}
+
+	r := New(base)
+	r.nodeByID = map[string]*graph.Node{source.ID: source}
+	r.hotCache = newResolveHotCache(resolveHotCacheBudgetBytes(), 2)
+	scope, _ := r.resolverNameScopeForEdge(bare, "app")
+	_, _, err = r.warmRepoLanguageNameCache([]*graph.Edge{bare})
+	require.Error(t, err, "a bare-name read on a closed store reported success")
+	_, warmed := r.nodesByRepoLanguageName[scope]["err"]
+	require.False(t, warmed, "a failed bare-name read was kept as a miss")
+	_, cached := r.hotCache.getNames(hotBareNameKey(scope.repo, scope.languageKey, "err"))
+	require.False(t, cached, "a failed bare-name read was hot-cached as a miss")
+	_, cached = r.hotCache.getNames(hotNameKey(scope.repo, scope.languageKey, "err"))
+	require.False(t, cached)
 }
