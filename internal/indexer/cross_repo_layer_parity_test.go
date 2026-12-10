@@ -50,8 +50,8 @@ func crossRepoLayer(t *testing.T, g graph.Store) (got, want []string) {
 // Every cross-repository relationship is materialised by the scoped passes
 // (repository frontier on track, file frontier on each edit) exactly as a plain
 // walk of the base edges predicts, on the SQLite store whose candidate queries
-// drop same-repository edges inside their arms. Run with -v to log the layer
-// at each step.
+// skip single-repository generations and drive a dominant repository's frontier
+// from the other repositories. Run with -v to log the layer at each step.
 func TestCrossRepoLayerMatchesBaseEdgesAcrossScopedPasses(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	library, caller, third := t.TempDir(), t.TempDir(), t.TempDir()
