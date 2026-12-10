@@ -348,7 +348,10 @@ func goDefinitionKindRanks(obj types.Object, context goDefinitionContext) map[gr
 			ranks[graph.KindFunction] = 0
 		}
 	case *types.Const:
+		// A const in an iota block is a KindEnumMember node. It is
+		// compatible, but a plain constant node ranks first.
 		ranks[graph.KindConstant] = 0
+		ranks[graph.KindEnumMember] = 1
 	case *types.TypeName:
 		if context.role == goDefinitionGenericParam {
 			ranks[graph.KindGenericParam] = 0

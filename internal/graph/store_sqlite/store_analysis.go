@@ -521,14 +521,16 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 	// The projection is the authoritative generation filter: both endpoint
 	// joins pair with the edge's generation and the edge itself is bound, so
 	// a candidate id the frontier CTE produced for another generation cannot
-	// survive here. The CTE arms pair their own node joins for the same
-	// reason, which costs no extra bind.
+	// survive here. CROSS JOIN keeps the edges as the outer loop and the
+	// endpoints pin the (id, view_gen) primary key: with repaired statistics
+	// the planner otherwise read an endpoint through nodes_by_generation on
+	// view_gen alone.
 	const projection = `SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
        e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
        nf.repo_prefix, nt.repo_prefix
 FROM %s
-JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
+CROSS JOIN nodes nf INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nf.id = e.from_id AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 	WHERE nf.repo_prefix <> '' AND nt.repo_prefix <> ''
   AND nf.repo_prefix <> nt.repo_prefix
   AND e.view_gen = ?`
@@ -546,23 +548,31 @@ JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 		if !ok {
 			return "", nil, false
 		}
+		// Both arms start at the repositories' nodes of the selected
+		// generation (nodes_by_repo on repo_prefix and view_gen) and seek
+		// their incident edges; CROSS JOIN pins that order. Without the
+		// generation bound and the pin, the planner walked edges_by_kind over
+		// every generation and probed nodes per edge: 47-51 s for a repository
+		// with no nodes on a large store, 3.6 ms driven from its nodes.
 		q = `WITH candidate_edges(id) AS (
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
   UNION
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
 )
-` + fmt.Sprintf(projection, `candidate_edges ce JOIN edges e ON e.id = ce.id`)
-		args = append(args, scopeJSON)
+` + fmt.Sprintf(projection, `candidate_edges ce CROSS JOIN edges e ON e.id = ce.id`)
+		args = append(args, scopeJSON, s.viewGen)
 		args = appendKinds(args)
-		args = append(args, scopeJSON)
+		args = append(args, scopeJSON, s.viewGen)
 		args = appendKinds(args)
 		args = append(args, s.viewGen)
 	} else if len(edgeSourceFiles) > 0 || len(incidentNodeFiles) > 0 {

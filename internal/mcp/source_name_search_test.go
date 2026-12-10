@@ -79,6 +79,32 @@ func TestSourceNameSearchQualifiedNamePrefilter(t *testing.T) {
 	require.Contains(t, viewResultText(t, res), "client.go::Client.Send")
 }
 
+func TestSourceNameSearchListsBindingsAfterDeclarations(t *testing.T) {
+	srv, root := setupTestServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.go"), []byte("package main\nfunc first(idx int) int {\n\tidx2 := idx\n\treturn idx2\n}\nfunc second(idx int) int { return idx }\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "z.go"), []byte("package main\nfunc idx() {}\nvar idxCount int\n"), 0644))
+	view := &requestView{sourceScope: "declarations", viewRoot: root}
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"query": "idx", "max_per_file": 10}
+	res, err := srv.handleSourceSearchSymbols(withRequestView(t.Context(), view), req, view, "idx", fieldQuery{}, ResolvedScope{})
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	var answer struct {
+		Results []map[string]any `json:"results"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(viewResultText(t, res)), &answer))
+	var kinds []string
+	for _, result := range answer.Results {
+		kinds = append(kinds, fmt.Sprint(result["kind"], ":", result["id"]))
+	}
+	require.GreaterOrEqual(t, len(kinds), 3, kinds)
+	require.Equal(t, "function:z.go::idx", kinds[0], "the exact declaration leads")
+	require.Equal(t, "variable:z.go::idxCount", kinds[1], "a partial declaration still precedes the bindings")
+	for _, k := range kinds[2:] {
+		require.Regexp(t, `^(param|local):a\.go::`, k, kinds)
+	}
+}
+
 func TestSourceNameSearchUTF16Declarations(t *testing.T) {
 	srv, root := setupTestServer(t)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "current.go"), utf16LEWithBOM(t, "package main\nfunc DecodedDeclaration() {}\n"), 0644))
