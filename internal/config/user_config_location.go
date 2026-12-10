@@ -16,10 +16,10 @@ import (
 // settings that let Gortex run more code (lsp.build_trust, mcp.allow_embedded)
 // are not read from it.
 
-// accountHomeDir is the home directory the account database records for the
-// current user, which an environment variable does not change; swappable in
-// tests.
-var accountHomeDir = func() string {
+// AccountHomeDir returns the home directory the account database records
+// for the current user. Without an entry there the lookup falls back to $HOME,
+// so it is used only to exempt the working directory. Swappable in tests.
+var AccountHomeDir = func() string {
 	u, err := user.Current()
 	if err != nil {
 		return ""
@@ -57,7 +57,7 @@ func UserConfigInsideRoot(path string, roots ...string) string {
 	if err != nil {
 		return ""
 	}
-	if home := accountHomeDir(); home != "" && pathInside(home, wd) {
+	if home := AccountHomeDir(); home != "" && pathInside(home, wd) {
 		return ""
 	}
 	if pathInside(path, wd) {

@@ -24,9 +24,9 @@ func TestUserConfigInsideRoot(t *testing.T) {
 	inRepo := filepath.Join(repo, ".cfg", "gortex", "config.yaml")
 	require.NoError(t, os.WriteFile(inRepo, []byte("mcp:\n  allow_embedded: true\n"), 0o600))
 
-	prevHome := accountHomeDir
-	accountHomeDir = func() string { return filepath.Join(base, "home") }
-	t.Cleanup(func() { accountHomeDir = prevHome })
+	prevHome := AccountHomeDir
+	AccountHomeDir = func() string { return filepath.Join(base, "home") }
+	t.Cleanup(func() { AccountHomeDir = prevHome })
 
 	assert.Equal(t, repo, UserConfigInsideRoot(inRepo, repo), "directly under the root")
 	assert.Empty(t, UserConfigInsideRoot(filepath.Join(outside, "config.yaml"), repo), "outside the root")
@@ -69,9 +69,9 @@ func TestUserConfigInsideServedRootIgnoresHome(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(inRepo), 0o755))
 	require.NoError(t, os.WriteFile(inRepo, []byte("mcp:\n  allow_embedded: true\n"), 0o600))
 
-	prevHome := accountHomeDir
-	accountHomeDir = func() string { return repo }
-	t.Cleanup(func() { accountHomeDir = prevHome })
+	prevHome := AccountHomeDir
+	AccountHomeDir = func() string { return repo }
+	t.Cleanup(func() { AccountHomeDir = prevHome })
 
 	assert.Equal(t, repo, UserConfigInsideRoot(inRepo, repo), "a served root that is home")
 	assert.Equal(t, filepath.Dir(repo), UserConfigInsideRoot(inRepo, filepath.Dir(repo)), "a served root above home")

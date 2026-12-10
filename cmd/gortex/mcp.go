@@ -255,8 +255,8 @@ func loadEmbeddedMCPGlobalConfig(path string, roots ...string) (*config.GlobalCo
 func embeddedConfigInRepository(path string, roots ...string) error {
 	if inside := config.UserConfigInsideRoot(path, roots...); inside != "" {
 		return fmt.Errorf(
-			"gortex daemon is unavailable and embedded MCP mode stays disabled: the config %q lies inside %q, and a config inside a repository is not used to enable it; run `gortex daemon start`",
-			path, inside,
+			"gortex daemon is unavailable and embedded MCP mode stays disabled: the config %q lies inside %q, and a config inside a repository is not used to enable it; run `%s`",
+			path, inside, daemonStartCommand(),
 		)
 	}
 	return nil
@@ -273,8 +273,8 @@ type embeddedMCPStart struct {
 // prepareEmbeddedMCP is the embedded server's startup preamble: it checks the
 // user config permits embedded mode, settles the index root (an explicit
 // flagIndex, or one inferred from the launch directory), refuses a user
-// config that lies inside any of those roots, and makes the process ignore
-// the build trust variables.
+// config that lies inside that root (or the worktree a bare root maps to),
+// and makes the process ignore the build trust variables.
 //
 // We only reach here when no daemon is available (or autostart is off). A
 // bare `gortex mcp` with no --index used to serve an EMPTY embedded graph —
@@ -295,10 +295,12 @@ func prepareEmbeddedMCP(ctx context.Context, configPath, flagIndex string, logge
 		launchCWD = ""
 	}
 	plan := resolveEmbeddedIndex(flagIndex, launchCWD, global)
-	// The launch directory can come from $PWD or an editor workspace
-	// variable rather than the process's working directory, so it and the
-	// chosen root are checked as served roots.
-	if err := embeddedConfigInRepository(configPath, plan.Index, launchCWD); err != nil {
+	// The chosen root is checked as a served root, and so is the worktree a
+	// bare root maps to. The launch directory counts only when it is that
+	// root (an inferred index): a refused one serves nothing, and a host that
+	// launches from "/" or home would otherwise contain every user config.
+	named := plan.Index
+	if err := embeddedConfigInRepository(configPath, named); err != nil {
 		return embeddedMCPStart{}, err
 	}
 	// A bare repository root holds no source: index the worktree on its HEAD
@@ -311,6 +313,8 @@ func prepareEmbeddedMCP(ctx context.Context, configPath, flagIndex string, logge
 				plan.Index = mapped
 			}
 		}
+	}
+	if plan.Index != named {
 		if err := embeddedConfigInRepository(configPath, plan.Index); err != nil {
 			return embeddedMCPStart{}, err
 		}
