@@ -628,14 +628,14 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	if opts.Partition == darwinRacePartition && (runtime.GOOS != "darwin" || opts.Windows) {
 		return report, fmt.Errorf("indexer-race requires native macOS")
 	}
-	splitGOOS := policy.restCLIBenchGOOS(opts.Target)
+	splitGOOS := policy.targetGOOS(opts.Target)
 	split := opts.SelectionFile != "" && splitGOOS != ""
 	if split && (opts.Partition == "rest" || opts.Partition == restCLIBenchPartition) &&
-		(runtime.GOOS != splitGOOS || opts.Windows) {
+		(runtime.GOOS != splitGOOS || opts.Windows != (splitGOOS == "windows")) {
 		return report, fmt.Errorf("selected %s rest job requires native %s", opts.Target, splitGOOS)
 	}
 	if opts.Partition == restCLIBenchPartition && !split {
-		return report, fmt.Errorf("%s requires a native Linux or macOS selection", restCLIBenchPartition)
+		return report, fmt.Errorf("%s requires a selection for a known target", restCLIBenchPartition)
 	}
 	planner := NewPlanner(opts.Root)
 	planner.Env = baseEnv(opts.Env)

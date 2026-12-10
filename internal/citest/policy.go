@@ -16,8 +16,9 @@ var policyJSON []byte
 
 const (
 	darwinRacePartition = "indexer-race"
-	// Linux and macOS give the CLI and bench packages a separate budget
-	// from the rest of the repository.
+	// Every target gives the CLI and bench packages a separate budget from
+	// the rest of the repository: on Windows, cmd/gortex alone takes about
+	// seven minutes, which a shared rest budget cannot absorb after a rerun.
 	restCLIBenchPartition = "rest-cli-bench"
 	cliPackageSuffix      = "/cmd/gortex"
 	benchPackagePrefix    = "/bench/"
@@ -94,23 +95,13 @@ func (p Policy) targetGOOS(runner string) string {
 	}
 	return ""
 }
-func (p Policy) restCLIBenchGOOS(runner string) string {
-	for _, target := range p.Targets {
-		if target.Runner == runner && (target.GOOS == "linux" || target.GOOS == "darwin") {
-			return target.GOOS
-		}
-	}
-	return ""
-}
 func (p Policy) FullMatrix() Matrix {
 	m := Matrix{Include: []MatrixRow{}}
 	for _, t := range p.Targets {
 		for _, part := range p.Partitions {
 			m.Include = append(m.Include, MatrixRow{t.Runner, part})
 		}
-		if p.restCLIBenchGOOS(t.Runner) != "" {
-			m.Include = append(m.Include, MatrixRow{t.Runner, restCLIBenchPartition})
-		}
+		m.Include = append(m.Include, MatrixRow{t.Runner, restCLIBenchPartition})
 		if t.GOOS == "darwin" {
 			m.Include = append(m.Include, MatrixRow{t.Runner, darwinRacePartition})
 		}
@@ -146,9 +137,8 @@ func (p Policy) SelectedMatrix(module string, byTarget map[string][]string) Matr
 				groups.add(g)
 			}
 		}
-		split := p.restCLIBenchGOOS(t.Runner) != ""
 		for _, name := range byTarget[t.Runner] {
-			if split && restCLIBenchOwns(module, name) {
+			if restCLIBenchOwns(module, name) {
 				groups.add(restCLIBenchPartition)
 			} else if !large.has(name) {
 				groups.add("rest")
@@ -228,7 +218,7 @@ func CheckLayout(rows []MatrixRow, p Policy) error {
 		} else if len(groups[darwinRacePartition]) != 0 {
 			return fmt.Errorf("%s cannot own the macOS race group", os)
 		}
-		if p.restCLIBenchGOOS(os) != "" {
+		if p.targetGOOS(os) != "" {
 			expected++
 		} else if len(groups[restCLIBenchPartition]) != 0 {
 			return fmt.Errorf("%s cannot own the CLI and bench group", os)
