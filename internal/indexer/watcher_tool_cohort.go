@@ -13,14 +13,30 @@ const (
 	toolPublicationQueueLimit = 64
 )
 
-type queuedToolPublication struct {
-	path       string
-	generation uint64
+type awaitedToolPublicationKey struct{}
+
+// WithAwaitedToolPublication lets a full-ACK point tool write share an executor
+// with other writes. An unmarked tool admission keeps the ordinary point path.
+func WithAwaitedToolPublication(ctx context.Context) context.Context {
+	return context.WithValue(ctx, awaitedToolPublicationKey{}, true)
 }
 
-// Guarded by Watcher.mu. At most one drain is waiting to take the queue at
-// lane admission. A running publication does not own the queue while calling
-// out to subscribers: a callback can itself submit and wait for an edit.
+type queuedToolPublication struct {
+	path        string
+	generation  uint64
+	observation *canonicalPointTimer
+}
+
+func (p queuedToolPublication) backgroundUnavailable(reason string) {
+	if p.observation != nil && p.observation.background != nil {
+		p.observation.background.invalidate(reason)
+		p.observation.background.publishUnavailable()
+	}
+}
+
+// Guarded by Watcher.mu. At most one cohort drain waits on the lane. Running
+// counts publication work, not callbacks: a subscriber can submit and wait
+// for another edit after the lane is released.
 type toolPublicationQueue struct {
 	waiting   []queuedToolPublication
 	running   int
@@ -42,6 +58,9 @@ func (w *Watcher) admitToolPublication(point queuedToolPublication) (leader, que
 		return false, false // Preserve the existing point admission under overflow.
 	}
 	q.waiting = append(q.waiting, point)
+	if record := w.mutationWaiters[point.path][point.generation].publication; record != nil {
+		record.Mark(PublicationToolCohortQueued)
+	}
 	w.startToolPublicationDrainLocked()
 	return false, true
 }
@@ -51,15 +70,36 @@ func (w *Watcher) startToolPublicationDrainLocked() {
 	if w.stopping || q.scheduled || len(q.waiting) == 0 {
 		return
 	}
+	if len(q.waiting) == 1 {
+		if q.running != 0 {
+			return // A second waiting edit can still turn this into a cohort.
+		}
+		point := q.waiting[0]
+		q.waiting = nil
+		q.running++
+		w.asyncWork.Add(1)
+		go func() {
+			defer w.asyncWork.Done()
+			w.runTimedPointMutation(point.path, ChangeModified, point.generation, 0, point.observation, true)
+		}()
+		return
+	}
 	q.scheduled = true
 	q.running++
 	w.asyncWork.Add(1)
 	go w.drainToolPublications()
 }
 
-func (w *Watcher) finishToolPublication() {
+// The active flag is owned by one executor. Releasing it before callbacks
+// lets a queued singleton use the point lane once, even during reentrant edits.
+func (w *Watcher) finishToolPublication(active *bool) {
+	if active == nil || !*active {
+		return
+	}
+	*active = false
 	w.mu.Lock()
 	w.toolPublications.running--
+	w.startToolPublicationDrainLocked()
 	w.mu.Unlock()
 }
 
@@ -98,10 +138,11 @@ type toolPublicationResult struct {
 
 func (w *Watcher) drainToolPublications() {
 	defer w.asyncWork.Done()
-	defer w.finishToolPublication()
+	active := true
+	defer w.finishToolPublication(&active)
 	ctx, cancel := w.mutationLaneContext()
 	defer cancel()
-	w.publishQueuedToolPublications(ctx)
+	w.publishQueuedToolPublications(ctx, &active)
 }
 
 // The queue stays open until the repository lane becomes available. Check
@@ -148,7 +189,7 @@ func (w *Watcher) toolPublicationCandidate(idx *Indexer, point queuedToolPublica
 	return idx.prefixPath(idx.relKey(point.path)), true
 }
 
-func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
+func (w *Watcher) publishQueuedToolPublications(ctx context.Context, active *bool) {
 	attempt := newMutationSetPublicationAttempt(time.Now(), 0)
 	ctx = context.WithValue(ctx, publicationStampsKey{}, attempt.stamps)
 
@@ -167,24 +208,30 @@ func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 		return err
 	})
 	points := preparation.points
+	if !executed && err != nil && !preparation.taken {
+		points = w.takeToolPublications()
+	}
+	defer clear(points)
+	w.finishToolPublication(active)
 	if !executed && err != nil {
-		if !preparation.taken {
-			points = w.takeToolPublications()
-		}
 		retry := retryableMutationError(err)
 		for _, point := range points {
 			if retry {
 				// No executor ran. If the rearm loses ownership, the
 				// successor generation or Stop owns this receipt.
-				w.schedulePointMutationRetry(point.path, ChangeModified, point.generation, 1)
+				if !w.schedulePointMutationRetry(point.path, ChangeModified, point.generation, 1) {
+					point.backgroundUnavailable("serving_attempt_unavailable")
+				}
 			} else {
+				point.backgroundUnavailable("serving_attempt_unavailable")
 				w.completeMutationWaitersIfCurrent(point.path, point.generation, err)
 			}
 		}
-		clear(points)
 		return
 	}
-	defer clear(points)
+	for _, member := range result.members {
+		member.point.backgroundUnavailable("coalesced_tool_publication")
+	}
 	if err == nil && len(result.landed) != 0 {
 		w.finishMutationSetPublication(attempt, result.result, nil, time.Now())
 	}
@@ -197,11 +244,16 @@ func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 	}
 	fallbacks := points[:0]
 	for _, point := range points {
-		if result.landed[point.path] == point.generation || !w.generationCurrent(point.path, point.generation) {
+		if result.landed[point.path] == point.generation {
 			continue // Landed members have their own completion or retry above.
+		}
+		if !w.generationCurrent(point.path, point.generation) {
+			point.backgroundUnavailable("serving_attempt_unavailable")
+			continue
 		}
 		if result.attempted[point.path] == point.generation && retryableMutationError(err) {
 			if !w.schedulePointMutationRetry(point.path, ChangeModified, point.generation, 1) {
+				point.backgroundUnavailable("serving_attempt_unavailable")
 				w.completeMutationWaitersIfCurrent(point.path, point.generation, err)
 			}
 			continue
@@ -219,13 +271,13 @@ func (w *Watcher) publishQueuedToolPublications(ctx context.Context) {
 		for _, point := range fallbacks[1:] {
 			go func() {
 				defer work.Done()
-				w.runPointMutation(point.path, ChangeModified, point.generation, 0)
+				w.runTimedPointMutation(point.path, ChangeModified, point.generation, 0, point.observation, false)
 			}()
 		}
 		defer work.Wait()
 	}
 	point := fallbacks[0]
-	w.runPointMutation(point.path, ChangeModified, point.generation, 0)
+	w.runTimedPointMutation(point.path, ChangeModified, point.generation, 0, point.observation, false)
 }
 
 func (w *Watcher) dispatchToolPublicationMembers(result toolPublicationResult, err error) *sync.WaitGroup {

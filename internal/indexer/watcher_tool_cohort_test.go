@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +67,7 @@ func enqueueCohortEdit(t *testing.T, w *Watcher, owner *PublicationPhaseRecorder
 	t.Helper()
 	writeTestFile(t, path, content)
 	record := owner.Begin("", key, PublicationSourceMCPEdit, time.Now())
-	ticket, err := w.EnqueueToolMutation(WithPublicationRecord(context.Background(), record), path)
+	ticket, err := w.EnqueueToolMutation(WithAwaitedToolPublication(WithPublicationRecord(t.Context(), record)), path)
 	require.NoError(t, err)
 	require.NotNil(t, ticket)
 	require.Same(t, record, ticket.PublicationRecord)
@@ -390,7 +391,7 @@ func TestToolPublicationCohortDoesNotAcknowledgeRejectedContractAcceptance(t *te
 	b := enqueueCohortEdit(t, w, owner, filepath.Join(f.root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
 	awaitCohortBacklog(t, w, 2)
 	release()
-	w.publishQueuedToolPublications(ctx)
+	w.publishQueuedToolPublications(ctx, nil)
 	require.NoError(t, awaitMutationSetTicket(t, lead).Err)
 	for _, ticket := range []*MutationTicket{a, b} {
 		result := awaitMutationSetTicket(t, ticket)
@@ -415,12 +416,18 @@ func TestToolPublicationCohortIneligibleQueueDoesNotOpenOutputMutation(t *testin
 		{name: "singleton_with_queued_duplicate", duplicate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, idx, w, _ := toolCohortFixture(t, map[string]string{
+			root, idx, w, stop := toolCohortFixture(t, map[string]string{
 				"lead.go": "package pair\nfunc Lead() {}\n",
 				"a.go":    "package pair\nfunc A() {}\n",
 				"b.go":    "package pair\nfunc B() {}\n",
 			})
+			var laneAdmissions atomic.Int64
+			idx.primaryWatcherWriteIntent = func() func() {
+				laneAdmissions.Add(1)
+				return func() {}
+			}
 			release := holdToolCohortLane(t, idx)
+			before := laneAdmissions.Load()
 			authority := idx.outputGenerationAuthority()
 			issued := authority.Stats().Issued
 			owner := NewPublicationPhaseRecorder(16, 2)
@@ -434,7 +441,7 @@ func TestToolPublicationCohortIneligibleQueueDoesNotOpenOutputMutation(t *testin
 			a := enqueueCohortEdit(t, w, owner, filepath.Join(root, "a.go"), "a", "package pair\nfunc NextA() {}\n")
 			tickets := []*MutationTicket{lead, a}
 			if tc.duplicate {
-				b, err := w.EnqueueToolMutation(t.Context(), filepath.Join(root, "b.go"))
+				b, err := w.EnqueueToolMutation(WithAwaitedToolPublication(t.Context()), filepath.Join(root, "b.go"))
 				require.NoError(t, err)
 				require.NotNil(t, b)
 				tickets = append(tickets, b)
@@ -444,10 +451,58 @@ func TestToolPublicationCohortIneligibleQueueDoesNotOpenOutputMutation(t *testin
 			for _, ticket := range tickets {
 				require.NoError(t, awaitMutationSetTicket(t, ticket).Err)
 			}
+			require.NoError(t, stop())
 			require.EqualValues(t, len(tickets), authority.Stats().Issued-issued,
 				"declining a cohort must not consume an extra output admission")
+			if !tc.duplicate {
+				require.EqualValues(t, 2, laneAdmissions.Load()-before, "a singleton must not wait on the lane twice")
+			}
+			window := a.PublicationRecord.Snapshot().EditTimings().Window
+			require.NotNil(t, window.PatchAccounting, "the point fallback retains per-edit accounting")
+			require.Nil(t, window.SharedSetExecution)
 			require.NotEmpty(t, idx.graph.FindNodesByName("NextA"))
 		})
+	}
+}
+
+func TestToolPublicationCohortExcludesUnwaitedToolWrites(t *testing.T) {
+	root, idx, w, stop := toolCohortFixture(t, map[string]string{
+		"lead.go":  "package pair\nfunc Lead() {}\n",
+		"local.go": "package pair\nfunc Local() {}\n",
+		"a.go":     "package pair\nfunc A() {}\n",
+		"b.go":     "package pair\nfunc B() {}\n",
+	})
+	release := holdToolCohortLane(t, idx)
+	owner := NewPublicationPhaseRecorder(16, 2)
+	defer runtime.KeepAlive(owner)
+	lead := enqueueCohortEdit(t, w, owner, filepath.Join(root, "lead.go"), "lead", "package pair\nfunc First() {}\n")
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.toolPublications.running == 1
+	}, 5*time.Second, time.Millisecond)
+
+	localPath := filepath.Join(root, "local.go")
+	writeTestFile(t, localPath, "package pair\nfunc LocalNext() {}\n")
+	localRecord := owner.Begin("", "local", PublicationSourceMCPEdit, time.Now())
+	local, err := w.EnqueueToolMutation(WithPublicationRecord(t.Context(), localRecord), localPath)
+	require.NoError(t, err)
+	require.NotNil(t, local)
+	a := enqueueCohortEdit(t, w, owner, filepath.Join(root, "a.go"), "a", "package pair\nfunc NextA() {}\n")
+	b := enqueueCohortEdit(t, w, owner, filepath.Join(root, "b.go"), "b", "package pair\nfunc NextB() {}\n")
+	awaitCohortBacklog(t, w, 2)
+	release()
+	for _, ticket := range []*MutationTicket{lead, local, a, b} {
+		require.NoError(t, awaitMutationSetTicket(t, ticket).Err)
+	}
+	require.NoError(t, stop())
+	window := localRecord.Snapshot().EditTimings().Window
+	require.NotNil(t, window.PatchAccounting)
+	require.Nil(t, window.SharedSetExecution, "the unwaited write ran as a point")
+	for _, ticket := range []*MutationTicket{a, b} {
+		shared := ticket.PublicationRecord.Snapshot().SharedSetExecution()
+		require.NotNil(t, shared)
+		require.Equal(t, 2, shared.ExecutorFiles)
 	}
 }
 
@@ -479,7 +534,7 @@ func TestToolPublicationCohortRetriesCurrentEditsAfterLaneTimeout(t *testing.T) 
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
-	w.publishQueuedToolPublications(ctx)
+	w.publishQueuedToolPublications(ctx, nil)
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 	release()
 

@@ -231,9 +231,8 @@ func cohortParityPayload(t *testing.T, result *mcplib.CallToolResult) map[string
 	return payload
 }
 
-// waitQueued is the cohort admission witness itself: the member's own retained
-// publication must report the exact "coalesced_tool_publication" refusal, which
-// the watcher stamps only on the queued branch of admitToolPublication.
+// waitQueued witnesses the timer handing off this receipt, without claiming
+// that the edit has already run in a shared executor.
 func (f *cohortParityFixture) waitQueued(t *testing.T, path string) *mutationReceipt {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -247,19 +246,20 @@ func (f *cohortParityFixture) waitQueued(t *testing.T, path string) *mutationRec
 			if filepath.Clean(receipt.path) != filepath.Clean(path) {
 				return true
 			}
-			_, unavailable := receipt.ticket.PublicationRecord.CoalescedPublicationEvidence()
-			if unavailable == nil || unavailable.Reason != "coalesced_tool_publication" {
-				return true
+			for _, phase := range receipt.ticket.PublicationRecord.Snapshot().Phases {
+				if phase.Phase == indexer.PublicationToolCohortQueued {
+					found = receipt
+					return false
+				}
 			}
-			found = receipt
-			return false
+			return true
 		})
 		if found != nil {
 			return found
 		}
 		time.Sleep(time.Millisecond)
 	}
-	t.Fatalf("edit %q never entered the accepted tool-publication cohort", filepath.Base(path))
+	t.Fatalf("edit %q never queued for tool publication", filepath.Base(path))
 	return nil
 }
 
@@ -343,7 +343,7 @@ func TestEditFileFullACKCohortReceiptParity(t *testing.T) {
 	gatePath := filepath.Join(cohort.root, "gate.go")
 	require.NoError(t, os.WriteFile(gatePath, []byte(cohortParityGateAfter), 0o600))
 	cohort.gate.active.Store(true)
-	gateTicket, err := cohort.watcher.EnqueueToolMutation(cohort.ctx, gatePath)
+	gateTicket, err := cohort.watcher.EnqueueToolMutation(indexer.WithAwaitedToolPublication(cohort.ctx), gatePath)
 	require.NoError(t, err)
 	require.NotNil(t, gateTicket)
 	select {
@@ -447,7 +447,7 @@ func TestEditFileFullACKCohortReceiptParity(t *testing.T) {
 		require.Equal(t, phases.Ticket, window.SharedSetExecution.MemberGeneration)
 		memberGenerations = append(memberGenerations, window.SharedSetExecution.MemberGeneration)
 		unavailable := cohortParityTyped[indexer.RequestedBackgroundUnavailable](t, cohortStatus, "requested_background_unavailable")
-		require.Equal(t, "coalesced_tool_publication", unavailable.Reason, "cohort %s must retain the queue refusal", edit.file)
+		require.Equal(t, "coalesced_tool_publication", unavailable.Reason, "cohort %s must describe its executed shared work", edit.file)
 
 		// The same caller-visible status in the point control is a real
 		// per-point observation, not a copied shared span.

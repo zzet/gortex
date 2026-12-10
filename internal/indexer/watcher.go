@@ -74,10 +74,20 @@ type MutationTicket struct {
 // mutationWaiter owns only outstanding ticket state. Publication metadata is
 // released with the same completion/stop paths as its existing result channel;
 // it is not a separate tracing registry or completed-history collection.
+type pointMutationOrigin uint8
+
+const (
+	pointMutationFile pointMutationOrigin = iota
+	pointMutationNative
+	pointMutationTool
+	pointMutationAwaitedTool
+)
+
 type mutationWaiter struct {
 	sharedInvocation   *sharedSetInvocation
 	ticket             *MutationTicket
 	tool               bool
+	cohortEligible     bool
 	done               chan MutationResult
 	publication        *PublicationPhaseRecord
 	schedulingEntered  time.Time
@@ -1282,8 +1292,12 @@ func (w *Watcher) Stop() error {
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
 	w.heldNative = nil
+	queued := w.toolPublications.waiting
 	w.toolPublications.waiting = nil
 	w.mu.Unlock()
+	for _, point := range queued {
+		point.backgroundUnavailable("watcher_stopped")
+	}
 	if w.stopAdmissionClosed != nil {
 		w.stopAdmissionClosed()
 	}
@@ -1900,7 +1914,7 @@ func (w *Watcher) scheduleNativeEvent(path string, kind ChangeKind) {
 		return
 	}
 
-	w.scheduleMutationEnteredEvent(path, kind, nil, time.Time{}, false, true)
+	w.scheduleMutationEnteredEvent(path, kind, nil, time.Time{}, pointMutationNative)
 }
 
 // EnqueueFileMutation hands a committed filesystem mutation directly to the
@@ -1963,7 +1977,14 @@ func (w *Watcher) enqueueFileMutation(ctx context.Context, filePath string, tool
 	if w.mutationBeforeAdmission != nil {
 		w.mutationBeforeAdmission()
 	}
-	ticket := w.scheduleMutationEntered(absPath, ChangeModified, filePublicationRecordFrom(ctx, absPath), schedulingEntered, tool)
+	origin := pointMutationFile
+	if tool {
+		origin = pointMutationTool
+		if ctx.Value(awaitedToolPublicationKey{}) == true {
+			origin = pointMutationAwaitedTool
+		}
+	}
+	ticket := w.scheduleMutationEnteredEvent(absPath, ChangeModified, filePublicationRecordFrom(ctx, absPath), schedulingEntered, origin)
 	if ticket == nil {
 		return nil, errWatcherStopped
 	}
@@ -2113,16 +2134,13 @@ func (w *Watcher) scheduleFileMutationWithRecord(path string, kind ChangeKind, r
 }
 
 func (w *Watcher) scheduleFileMutationEntered(path string, kind ChangeKind, record *PublicationPhaseRecord, entered time.Time) *MutationTicket {
-	return w.scheduleMutationEntered(path, kind, record, entered, false)
+	return w.scheduleMutationEnteredEvent(path, kind, record, entered, pointMutationFile)
 }
 
-func (w *Watcher) scheduleMutationEntered(path string, kind ChangeKind, record *PublicationPhaseRecord, entered time.Time, tool bool) *MutationTicket {
-	return w.scheduleMutationEnteredEvent(path, kind, record, entered, tool, false)
-}
-
-func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, record *PublicationPhaseRecord, entered time.Time, tool, native bool) *MutationTicket {
+func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, record *PublicationPhaseRecord, entered time.Time, origin pointMutationOrigin) *MutationTicket {
+	tool := origin == pointMutationTool || origin == pointMutationAwaitedTool
 	w.mu.Lock()
-	if native && w.holdNativeForToolLocked(path, kind) {
+	if origin == pointMutationNative && w.holdNativeForToolLocked(path, kind) {
 		w.mu.Unlock()
 		return nil
 	}
@@ -2184,7 +2202,7 @@ func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, rec
 		}
 		w.observedMutationGeneration[path] = generation
 	}
-	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool}
+	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, cohortEligible: origin == pointMutationAwaitedTool}
 	delay := time.Duration(w.config.DebounceMs) * time.Millisecond
 	if tool {
 		delay = 0
@@ -2246,7 +2264,7 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 	if w.mutationTimerArmed != nil {
 		w.mutationTimerArmed(delay)
 	}
-	canCoalesce := retryAttempt == 0 && kind == ChangeModified && w.mutationWaiters[path][generation].tool &&
+	canCoalesce := retryAttempt == 0 && kind == ChangeModified && w.mutationWaiters[path][generation].cohortEligible &&
 		w.indexer != nil && w.pointReindexRaw == nil && w.pointMutationPatch == nil
 	callback := func() {
 		if observation != nil {
@@ -2268,32 +2286,15 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 			}
 			return
 		}
+		var leader bool
 		if canCoalesce {
-			leader, queued := w.admitToolPublication(queuedToolPublication{path: path, generation: generation})
+			var queued bool
+			leader, queued = w.admitToolPublication(queuedToolPublication{path: path, generation: generation, observation: observation})
 			if queued {
-				if observation != nil && observation.background != nil {
-					observation.background.invalidate("coalesced_tool_publication")
-					observation.background.publishUnavailable()
-				}
 				return
 			}
-			if leader {
-				defer w.finishToolPublication()
-			}
 		}
-		publication := w.runPointMutationObserved(path, kind, generation, retryAttempt, observation)
-		if publication != nil && observation != nil {
-			// The mutation returned after its existing completion and cohort-release
-			// defers. Timing publication does not move Done or resource ownership.
-			finished := time.Now()
-			publication.finishPhysicalAttempt(observation.entered, finished, retryAttempt, w.logger)
-			if observation.background != nil {
-				observation.background.finish(publication, observation.entered, finished, retryAttempt)
-			}
-		} else if observation != nil && observation.background != nil {
-			observation.background.invalidate("serving_attempt_unavailable")
-			observation.background.publishUnavailable()
-		}
+		w.runTimedPointMutation(path, kind, generation, retryAttempt, observation, leader)
 	}
 	if observation != nil {
 		armObservedMutationTimer(delay, callback, func(armed *time.Timer) {
@@ -2311,10 +2312,30 @@ func (w *Watcher) armPointMutationTimerLocked(path string, kind ChangeKind, gene
 }
 
 func (w *Watcher) runPointMutation(path string, kind ChangeKind, generation uint64, retryAttempt int) {
-	w.runPointMutationObserved(path, kind, generation, retryAttempt, nil)
+	w.runPointMutationObserved(path, kind, generation, retryAttempt, nil, nil)
 }
 
-func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generation uint64, retryAttempt int, observation *canonicalPointTimer) (publication *pointPublicationAttempt) {
+func (w *Watcher) runTimedPointMutation(path string, kind ChangeKind, generation uint64, retryAttempt int, observation *canonicalPointTimer, active bool) {
+	var toolWork *bool
+	if active {
+		toolWork = &active
+		defer w.finishToolPublication(toolWork)
+	}
+	publication := w.runPointMutationObserved(path, kind, generation, retryAttempt, observation, toolWork)
+	if publication != nil && observation != nil {
+		// Finish the observation after Done and the existing point cleanup.
+		finished := time.Now()
+		publication.finishPhysicalAttempt(observation.entered, finished, retryAttempt, w.logger)
+		if observation.background != nil {
+			observation.background.finish(publication, observation.entered, finished, retryAttempt)
+		}
+	} else if observation != nil && observation.background != nil {
+		observation.background.invalidate("serving_attempt_unavailable")
+		observation.background.publishUnavailable()
+	}
+}
+
+func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generation uint64, retryAttempt int, observation *canonicalPointTimer, toolWork *bool) (publication *pointPublicationAttempt) {
 	publication = w.beginPointPublicationObserved(path, generation, retryAttempt, observation)
 	var writer *store_sqlite.WriterAttribution
 	if publication != nil && observation != nil {
@@ -2325,12 +2346,12 @@ func (w *Watcher) runPointMutationObserved(path string, kind ChangeKind, generat
 	// The observed attempt runs inside its writer attribution: the SQLite
 	// writes its own goroutine makes are this attempt's (writer_write).
 	store_sqlite.AttributeWriterWrites(writer, func() {
-		w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication)
+		w.runPointMutationAttempt(path, kind, generation, retryAttempt, publication, toolWork)
 	})
 	return publication
 }
 
-func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt) {
+func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generation uint64, retryAttempt int, publication *pointPublicationAttempt, toolWork *bool) {
 	if w.pointMutationClaimed != nil {
 		w.pointMutationClaimed(path)
 	}
@@ -2418,7 +2439,7 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		// a prior attempt that failed after persisting file_meta/fileMtimes
 		// (e.g. ErrReindexWriteRefused during resolution) still needs re-resolution.
 		// The receipt itself is unchecked, so point preparation stays available.
-		patchErr = w.patchGraphPointAttempt(path, kind, generation, false, retryAttempt > 0, &fanout, publication)
+		patchErr = w.patchGraphPointAttempt(path, kind, generation, false, retryAttempt > 0, &fanout, publication, toolWork)
 	}
 	var storageErr *store_sqlite.StorageError
 	if errors.As(patchErr, &storageErr) {
@@ -3223,7 +3244,7 @@ func (w *Watcher) patchGraphWithReceiptStateObserved(
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
 ) error {
-	return w.patchGraphPointAttempt(path, kind, generation, receiptChecked, false, fanout, publication)
+	return w.patchGraphPointAttempt(path, kind, generation, receiptChecked, false, fanout, publication, nil)
 }
 
 // patchGraphPointAttempt runs one point mutation. retry marks a watcher retry
@@ -3238,6 +3259,7 @@ func (w *Watcher) patchGraphPointAttempt(
 	retry bool,
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
+	toolWork *bool,
 ) error {
 	if !w.generationCurrent(path, generation) {
 		return errMutationSuperseded
@@ -3258,6 +3280,7 @@ func (w *Watcher) patchGraphPointAttempt(
 		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation, publication)
 	})
 	cancelLane()
+	w.finishToolPublication(toolWork)
 	// User callbacks are deliberately outside the repository lane. Their
 	// payload was copied while the graph mutation still owned the lane.
 	pending.dispatch()

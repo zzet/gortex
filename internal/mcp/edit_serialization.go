@@ -622,7 +622,8 @@ type sourceMutationAdmission struct {
 // admitSourceMutations captures publication ownership before another writer
 // can commit this path. It never waits for a queued watcher publication.
 func (s *Server) admitSourceMutations(ctx context.Context, absPath string) (admission sourceMutationAdmission) {
-	defer func() { admission.policy = s.sourceAckPolicy(ctx) }()
+	policy := s.sourceAckPolicy(ctx)
+	defer func() { admission.policy = policy }()
 	if state := checkoutMutationFromContext(ctx); state != nil {
 		if _, queued := state.mutation.(checkoutMutationScheduler); queued {
 			return sourceMutationAdmission{immediate: s.refreshCheckoutMutation(ctx, absPath, state)}
@@ -633,7 +634,11 @@ func (s *Server) admitSourceMutations(ctx context.Context, absPath string) (admi
 		pin := handoffRequestView(ctx, viewmetrics.HandoffFileMutation)
 		publication := s.committedPublicationRecord(ctx, absPath)
 		admissionLap := s.beginAcknowledgementLap(ctx, editAckTicketAdmission)
-		ticket, err := scheduler.EnqueueToolMutation(indexer.WithPublicationRecord(context.WithoutCancel(ctx), publication), absPath)
+		admissionCtx := indexer.WithPublicationRecord(context.WithoutCancel(ctx), publication)
+		if !policy.local() && !policy.freshness.requireFresh {
+			admissionCtx = indexer.WithAwaitedToolPublication(admissionCtx)
+		}
+		ticket, err := scheduler.EnqueueToolMutation(admissionCtx, absPath)
 		admissionLap.finish()
 		if err != nil {
 			failMutationPhases(publication)
