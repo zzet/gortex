@@ -292,6 +292,9 @@ func releaseMemoryToOS(logger *zap.Logger, reason string) {
 	// MCP calls and daemon background work share one process, activity gate,
 	// quiet window, cooldown, and scheduler. Scheduling here avoids a
 	// stop-the-world GC on the warmup/janitor goroutine and guarantees that a
-	// new tool call or another background job postpones reclamation.
+	// new tool call or another background job postpones reclamation. The C
+	// trim is immediate and cheap, so it runs now: the glibc arenas hold
+	// freed tree-sitter/SQLite chunks that the Go side cannot see.
+	trimCMalloc()
 	gortexmcp.ScheduleMemoryReleaseAfterBurst(logger, reason)
 }
