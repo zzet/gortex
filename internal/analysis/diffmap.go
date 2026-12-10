@@ -521,13 +521,13 @@ func GitDiffArgs(scope, baseRef string, unified int) []string {
 }
 
 func buildDiffArgs(scope, baseRef string) []string {
-	return GitDiffArgs(scope, baseRef, 0)
+	return append(GitDiffArgs(scope, baseRef, 0), "--relative")
 }
 
 // buildDiffArgsWithContext mirrors buildDiffArgs but emits a context window so
 // the new-side line text survives into the hunk body for snippet grounding.
 func buildDiffArgsWithContext(scope, baseRef string) []string {
-	return GitDiffArgs(scope, baseRef, 3)
+	return append(GitDiffArgs(scope, baseRef, 3), "--relative")
 }
 
 // HunkLine is a single new-side line carried out of a unified diff: added lines
