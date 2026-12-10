@@ -12,6 +12,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -149,5 +150,105 @@ func TestRegisteredNativeSearchSelectsCheckedOwnerAfterReadAdmission(t *testing.
 				}
 			})
 		}
+	}
+}
+
+func TestRegisteredSearchRebindsOnlyCheckedRetirementBeforeSeal(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		checked    bool
+		otherStore bool
+		sameHash   bool
+		localAck   bool
+	}{
+		{name: "unretained_checked", file: "z.go", checked: true},
+		{name: "retained_checked", file: "a.go", checked: true},
+		{name: "unretained_unchecked", file: "z.go"},
+		{name: "retained_unchecked", file: "a.go"},
+		{name: "unretained_checked_elsewhere", file: "z.go", checked: true, otherStore: true},
+		{name: "retained_checked_elsewhere", file: "a.go", checked: true, otherStore: true},
+		{name: "unretained_hash_matches_but_nodes_missing", file: "z.go", checked: true, otherStore: true, sameHash: true},
+		{name: "retained_hash_matches_but_nodes_missing", file: "a.go", checked: true, otherStore: true, sameHash: true},
+		{name: "local_ack_keeps_single_pass", file: "z.go", checked: true, localAck: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, backend, base, path, _ := snapshotFacadeFixture(t)
+			peerPath := filepath.Join(filepath.Dir(path), tc.file)
+			ack := snapshotRegisteredCall(t, s, base, 12, "edit", map[string]any{
+				"operation": "write", "target": map[string]any{"file": peerPath},
+				"content": "package probe\n\nfunc Sibling() int { return 3 }\n",
+				"output":  map[string]any{"format": "json"},
+			})
+			require.False(t, ack.IsError, resultText(ack))
+			entry := liveEntry(pendingFileProjections, peerPath)
+			require.NotNil(t, entry)
+			symbol := tc.file + "::Sibling"
+			var retirementStore projectionStore = backend
+			if tc.otherStore {
+				other := graph.New()
+				idx := newProjectionTestIndexer(t, other)
+				_, err := idx.Index(filepath.Dir(path))
+				require.NoError(t, err)
+				require.NotNil(t, other.GetNode(symbol))
+				if tc.sameHash {
+					rows, err := other.FileMetasByPaths(entry.repoPrefix, []string{entry.graphPath})
+					require.NoError(t, err)
+					row := rows[entry.graphPath]
+					require.Equal(t, entry.hash, row.ContentHash)
+					require.NoError(t, backend.SetFileMetas(entry.repoPrefix, []graph.FileMetaRow{row}))
+				}
+				require.Nil(t, backend.GetNode(symbol), "canonical symbol rows have not caught up")
+				retirementStore = other
+			} else if tc.checked {
+				require.NoError(t, s.indexer.IndexFile(peerPath))
+				require.NotNil(t, backend.GetNode(symbol), "actual canonical rows must hold the sibling before checked retirement")
+				require.Same(t, entry, liveEntry(pendingFileProjections, peerPath), "hold the retirement until initial search binding")
+			}
+
+			old, err := s.bindPendingSearch(base)
+			require.NoError(t, err)
+			require.NoError(t, validateRequestProjections(old))
+			previous, ok := s.currentWatcher().(mutationTestWatcher)
+			require.True(t, ok)
+			watcher := &searchBindAdmissionWatcher{mutationTestWatcher: previous}
+			var retired bool
+			var calls int
+			watcher.observe = func(_ context.Context, admittedPath string) {
+				calls++
+				if admittedPath != path {
+					return
+				}
+				if tc.checked {
+					pendingFileProjections.retireSelected(retirementStore, map[string]struct{}{entry.key: {}})
+				} else {
+					pendingFileProjections.drop(entry)
+				}
+				retired = entry.checkedRetired.Load()
+			}
+			s.SetWatcher(watcher)
+			watcher.armed.Store(true)
+			pendingFileProjections.markSuspect(path)
+			if !tc.localAck {
+				s.editAckMode = config.EditAckFull
+			}
+			args := snapshotSearchArgs()
+			args["query"] = "name:Sibling"
+			result, callErr := externalVersionRegisteredCall(s, base, 20, "search", args)
+			require.NoError(t, callErr)
+			require.Equal(t, 1, calls, "retirement must happen inside the initial bind")
+			require.Equal(t, tc.checked, retired)
+			require.Nil(t, liveEntry(pendingFileProjections, peerPath))
+			require.ErrorIs(t, validateRequestProjections(old), projectionSuperseded, "a retry must never revive another read's facts")
+			if !tc.checked || tc.otherStore || tc.localAck {
+				require.True(t, result.IsError, resultText(result))
+				require.Contains(t, resultText(result), ErrCodeProjectionSuperseded)
+				return
+			}
+			require.False(t, result.IsError, resultText(result))
+			rows, ok := extractTextResult(t, result)["results"].([]any)
+			require.True(t, ok)
+			require.Len(t, rows, 1)
+			require.Equal(t, symbol, rows[0].(map[string]any)["id"], "the new bind sees the checked canonical sibling exactly once")
+		})
 	}
 }
