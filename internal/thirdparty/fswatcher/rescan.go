@@ -102,12 +102,14 @@ func (s *rescanScheduler) collapsePendingLocked() {
 		if s.watchedRoot != nil {
 			root = s.watchedRoot(p)
 		}
-		if root != "" && p == root {
+		// A path outside every watched root has no bound to stop at, so it
+		// is kept as is rather than climbing toward the filesystem root.
+		if root == "" || p == root {
 			lifted = append(lifted, p)
 			continue
 		}
 		parent := filepath.Dir(p)
-		if parent == p || (root != "" && parent != root && !isSubpath(root, parent)) {
+		if parent == p || (parent != root && !isSubpath(root, parent)) {
 			lifted = append(lifted, p)
 			continue
 		}

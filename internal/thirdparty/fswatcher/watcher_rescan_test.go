@@ -318,3 +318,56 @@ func TestAsyncEventDispatcherNonBlockingAndOverflowDegradesToRescan(t *testing.T
 		t.Fatalf("overflow rescan dirs = %v, want %v", overflowed, wantOverflow)
 	}
 }
+
+func TestRescanSchedulerDoesNotLiftPathsOutsideWatchedRoots(t *testing.T) {
+	base := filepath.Clean(t.TempDir())
+	gate := filepath.Join(base, "gate")
+	outside := filepath.Join(base, "outside")
+	sentinel := filepath.Join(base, "sentinel")
+
+	gateStarted := make(chan struct{})
+	releaseGate := make(chan struct{})
+	sentinelDone := make(chan struct{})
+
+	var (
+		mu    sync.Mutex
+		scans []string
+	)
+	s := newRescanScheduler(context.Background(), func(path string) {
+		mu.Lock()
+		scans = append(scans, path)
+		mu.Unlock()
+		switch path {
+		case gate:
+			close(gateStarted)
+			<-releaseGate
+		case sentinel:
+			close(sentinelDone)
+		}
+	}, func(string) string { return "" })
+	defer s.stop()
+
+	s.enqueue(gate)
+	<-gateStarted
+
+	// No watched root bounds these paths, so collapsing must not climb them
+	// toward the filesystem root.
+	enqueued := make(map[string]bool)
+	for i := range maxPendingRescans + 16 {
+		p := filepath.Join(outside, fmt.Sprintf("d%03d", i), "leaf")
+		enqueued[p] = true
+		s.enqueue(p)
+	}
+	s.enqueue(sentinel)
+	close(releaseGate)
+	<-sentinelDone
+	s.stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range scans {
+		if p != gate && p != sentinel && !enqueued[p] {
+			t.Fatalf("rescan climbed to %s, above every reported path; scans = %v", p, scans)
+		}
+	}
+}
