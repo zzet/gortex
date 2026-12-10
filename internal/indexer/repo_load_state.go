@@ -53,8 +53,9 @@ func (s RepoLoadState) Loading() bool {
 // Ready reports a registered repository.
 func (s RepoLoadState) Ready() bool { return s == RepoLoadReady }
 
-// Unavailable reports a terminal state that will not become ready without
-// intervention.
+// Unavailable reports a state that waiting on the current load will not
+// resolve. The daemon retries a failed or missing load in the background
+// (prefix collisions excepted), so it can still become ready later.
 func (s RepoLoadState) Unavailable() bool {
 	return s == RepoLoadFailed || s == RepoLoadMissing
 }
@@ -452,6 +453,53 @@ func (mi *MultiIndexer) FinishRepoLoad(path string, jobErr error) {
 		rec.State, rec.Reason, rec.Since = state, reason, time.Now()
 		return true
 	})
+}
+
+// RestartRepoLoad moves a failed or missing repository back to running so a
+// background retry can load it, and reports whether it did. The retry ends the
+// record with FinishRepoLoad, exactly like a warmup job. A prefix collision is
+// not restarted: loading again cannot resolve it. The previous diagnosis stays
+// in Reason until the retry ends.
+func (mi *MultiIndexer) RestartRepoLoad(path string) bool {
+	if mi == nil || path == "" {
+		return false
+	}
+	restarted := false
+	mi.setRepoLoad(absRepoRoot(path), func(rec *RepoLoad) bool {
+		if !rec.State.Unavailable() || rec.ErrorCode == "prefix_collision" {
+			return false
+		}
+		rec.State, rec.Since = RepoLoadRunning, time.Now()
+		rec.Reason = "retrying after: " + rec.Reason
+		rec.ErrorCode, rec.OwnerPath, rec.OwnerState = "", "", ""
+		restarted = true
+		return true
+	})
+	return restarted
+}
+
+// RestartableLoadRoot finds the failed or missing record a resolved load entry
+// would end: the record at entryPath itself, or a configured bare root that
+// is loaded through the worktree at entryPath. A prefix collision is never
+// restartable.
+func (mi *MultiIndexer) RestartableLoadRoot(entryPath string) (string, bool) {
+	if mi == nil || entryPath == "" {
+		return "", false
+	}
+	entryRoot := absRepoRoot(entryPath)
+	for _, rec := range mi.repoLoads.load().records {
+		if !rec.State.Unavailable() || rec.ErrorCode == "prefix_collision" {
+			continue
+		}
+		if pathkey.EqualPaths(rec.Root, entryRoot) {
+			return rec.Root, true
+		}
+		if outcome, mapped := mi.bareRootOutcomeFor(rec.Root); mapped && outcome.worktree != "" &&
+			pathkey.EqualPaths(absRepoRoot(outcome.worktree), entryRoot) {
+			return rec.Root, true
+		}
+	}
+	return "", false
 }
 
 // repoLoadFailureReason states why a warmup job ended without registering.

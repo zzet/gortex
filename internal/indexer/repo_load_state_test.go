@@ -185,6 +185,47 @@ func TestPendingRepoForPath(t *testing.T) {
 	})
 }
 
+func TestRestartRepoLoadClearsTheFailedAttempt(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	root := t.TempDir()
+	mi.ExpectRepos([]config.RepoEntry{{Path: root}})
+	mi.StartRepoLoad(root)
+	mi.FinishRepoLoad(root, errors.New("boom"))
+	failed, ok := mi.RepoLoadFor(root)
+	require.True(t, ok)
+	require.Equal(t, RepoLoadFailed, failed.State)
+
+	loadRoot, restartable := mi.RestartableLoadRoot(root)
+	require.True(t, restartable)
+	require.Equal(t, absRepoRoot(root), loadRoot)
+	require.True(t, mi.RestartRepoLoad(root))
+	rec, _ := mi.RepoLoadFor(root)
+	assert.Equal(t, RepoLoadRunning, rec.State)
+	assert.Contains(t, rec.Reason, "boom", "the previous failure stays visible while the retry runs")
+	assert.Empty(t, rec.ErrorCode)
+	assert.Empty(t, rec.OwnerPath)
+	assert.False(t, rec.Since.Before(failed.Since))
+
+	assert.False(t, mi.RestartRepoLoad(root), "a running load is not restarted")
+}
+
+func TestRestartRepoLoadLeavesPrefixCollisionsAlone(t *testing.T) {
+	owner, loser := filepath.Join(t.TempDir(), "src"), filepath.Join(t.TempDir(), "src")
+	for _, root := range []string{owner, loser} {
+		require.NoError(t, os.MkdirAll(root, 0o755))
+	}
+	mi := newRepoLoadTestMulti(t)
+	mi.ExpectRepos([]config.RepoEntry{{Path: owner}, {Path: loser}})
+	mi.markRepoRegistered("src", owner)
+	rec, ok := mi.RepoLoadFor(loser)
+	require.True(t, ok)
+	require.Equal(t, "prefix_collision", rec.ErrorCode)
+
+	_, restartable := mi.RestartableLoadRoot(loser)
+	assert.False(t, restartable, "a collision only resolves through configuration")
+	assert.False(t, mi.RestartRepoLoad(loser))
+}
+
 // The admission gate and the probe read the load state on every frame; it
 // must answer while a topology mutation holds the registry lock.
 func TestRepoLoadReadsDoNotTakeRegistryLock(t *testing.T) {

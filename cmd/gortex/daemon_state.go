@@ -636,12 +636,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// above, which can drop a second spelling of one directory the boot-time
 	// announcement still held.
 	state.multiIndexer.ExpectRepos(configuredRepos)
-	repos := state.multiIndexer.ResolveConfiguredRepos(ctx, configuredRepos)
-	if len(protected) != 0 {
-		repos = slices.DeleteFunc(repos, func(entry config.RepoEntry) bool {
-			return protected[indexer.EffectiveRepoPrefix(state.configManager, entry)]
-		})
-	}
+	repos := resolveLoadableRepos(ctx, state, configuredRepos, protected)
 
 	// Purge orphaned repo prefixes BEFORE the warmup loop re-registers the
 	// tracked repos, while the store still reflects the prior run's state. A
@@ -1906,4 +1901,18 @@ func warmupKnownPrefixes(cm *config.ConfigManager, mi *indexer.MultiIndexer, con
 		add(entry)
 	}
 	return known
+}
+
+// resolveLoadableRepos is the set of configured entries a load may run for:
+// one root per prefix, bare roots mapped to their HEAD worktree, and prefixes
+// still held by a pending bare-root owner left out. Warmup and the background
+// retry of failed repositories both load from it.
+func resolveLoadableRepos(ctx context.Context, state *daemonState, configured []config.RepoEntry, protected map[string]bool) []config.RepoEntry {
+	repos := state.multiIndexer.ResolveConfiguredRepos(ctx, configured)
+	if len(protected) != 0 {
+		repos = slices.DeleteFunc(repos, func(entry config.RepoEntry) bool {
+			return protected[indexer.EffectiveRepoPrefix(state.configManager, entry)]
+		})
+	}
+	return repos
 }

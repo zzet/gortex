@@ -1,0 +1,124 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
+	"github.com/zzet/gortex/internal/query"
+)
+
+// A startup reconcile refused by WAL pressure on both warmup attempts ends
+// failed. The background retry loop then retries until the pressure clears
+// and the repository ends ready, serving graph reads in place.
+func TestFailedRepoRetryRecoversAfterWALPressure(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	var mu sync.Mutex
+	calls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		mu.Lock()
+		calls = call
+		mu.Unlock()
+		if call <= 3 {
+			return "reconcile", walRefusal(entry)
+		}
+		return real(ctx)
+	})
+
+	runWarmup(t, context.Background(), f)
+
+	repoPath := f.repos["repo"]
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadFailed, load.State)
+	require.Contains(t, load.Reason, store_sqlite.ErrWarmupWALPressure.Error())
+
+	ctrl := &realController{
+		graph:         f.g,
+		multiIndexer:  f.mi,
+		configManager: f.state.configManager,
+		logger:        zap.NewNop(),
+	}
+	srv := gortexmcp.NewServer(query.NewEngine(f.g), f.g, nil, nil, zap.NewNop(), nil, gortexmcp.MultiRepoOptions{
+		MultiIndexer: f.mi, ConfigManager: f.state.configManager,
+	})
+	disp := newMCPDispatcher(srv, f.mi, zap.NewNop())
+	sess := &daemon.Session{ID: "failed-retry-test", CWD: repoPath}
+	frame, err := buildToolCallFrame(1, "read", map[string]any{
+		"operation": "file",
+		"target":    map[string]any{"file": filepath.Join(repoPath, "main.go")},
+	})
+	require.NoError(t, err)
+	reply := dispatchJSON(t, disp, sess, string(frame))
+	assert.Contains(t, reply, "error", "a failed repository must not serve graph reads")
+
+	// Background retry runs with short test delays: attempt 3 fails again (staying
+	// failed), attempt 4 succeeds and transitions the repo to ready.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond, 5 * time.Millisecond})
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	assert.Equal(t, 4, gotCalls, "warmup tried twice, background loop failed once more, then succeeded")
+
+	load, ok = f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadReady, load.State, "reason: %s", load.Reason)
+	assert.NotNil(t, f.mi.GetMetadata("repo"))
+
+	// Now graph reads succeed in place.
+	reply = dispatchJSON(t, disp, sess, string(frame))
+	assert.NotContains(t, reply, "error", "recovered repo must serve graph reads")
+	assert.Contains(t, toolResultText(t, reply), "package a")
+}
+
+// A background retry that panics must not take the daemon down. The load ends
+// failed with the panic as its reason and the loop stops retrying it, so a
+// deterministic crash is not repeated every minute for the process lifetime.
+func TestFailedRepoRetryRecoversPanicAndStopsRetrying(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	var mu sync.Mutex
+	calls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		mu.Lock()
+		calls = call
+		mu.Unlock()
+		if call <= 2 {
+			return "reconcile", walRefusal(entry)
+		}
+		panic("injected load crash")
+	})
+
+	runWarmup(t, context.Background(), f)
+	repoPath := f.repos["repo"]
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadFailed, load.State)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, nil, zap.NewNop(), []time.Duration{time.Millisecond})
+	require.NoError(t, ctx.Err(), "the loop must return once the only failed load crashed")
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	assert.Equal(t, 3, gotCalls, "two warmup attempts, then one retry that crashed")
+	load, ok = f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadFailed, load.State)
+	assert.Contains(t, load.Reason, "injected load crash")
+}
