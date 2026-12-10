@@ -32,6 +32,7 @@ func runPhase(ctx context.Context, o runOptions, scenario string, corpora []Corp
 		}
 	}
 	var gateWallStart time.Time
+	var roleOfCheckout map[string]string // worktree cells: session CWD -> checkout role
 	if o.EditGateModes {
 		gateWallStart = time.Now()
 	}
@@ -62,6 +63,7 @@ func runPhase(ctx context.Context, o runOptions, scenario string, corpora []Corp
 		}
 		phase.Tools = summarize(phase.Attempts, phase.DurationSec, "workload")
 		phase.Probes = summarize(phase.Attempts, phase.DurationSec, "probe")
+		phase.ToolsByCheckoutRole = summarizeByCheckoutRole(phase.Attempts, phase.DurationSec, roleOfCheckout)
 		for tool, row := range phase.Tools {
 			errors := row.ProductExpired
 			for _, count := range row.Errors {
@@ -344,6 +346,9 @@ func runPhase(ctx context.Context, o runOptions, scenario string, corpora []Corp
 		return phase, nil, artifacts, crashes, "", err
 	} else if observed != nil {
 		phase.Gate["resumed_catalog"] = observed
+	}
+	if worktreeViews {
+		roleOfCheckout = checkoutRoles(p.Repos)
 	}
 	var clients []*socketClient
 	defer func() {

@@ -173,6 +173,10 @@ type Phase struct {
 
 	// The contract-freshness scenario's witness edits.
 	ContractFreshness *contractFreshnessReport `json:"contract_freshness,omitempty"`
+
+	// Worktree cells only: the workload tools again, per checkout role
+	// (primary, worktree), from each attempt's session CWD.
+	ToolsByCheckoutRole map[string]map[string]ToolMetrics `json:"tools_by_checkout_role,omitempty"`
 }
 
 type Report struct {
