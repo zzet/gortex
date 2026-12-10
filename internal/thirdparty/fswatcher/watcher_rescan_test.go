@@ -39,11 +39,11 @@ func TestRescanSchedulerCoalescesDuplicateAndDescendantDrops(t *testing.T) {
 		scans = append(scans, path)
 		mu.Unlock()
 
-		n := callNum.Add(1)
-		if n == 1 {
+		switch callNum.Add(1) {
+		case 1:
 			close(firstStarted)
 			<-releaseFirst
-		} else if n == 2 {
+		case 2:
 			close(secondDone)
 		}
 	}, func(string) string { return root })
