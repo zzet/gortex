@@ -85,6 +85,12 @@ and native paired edit scenarios). This adds no hidden reader population.
 `--agents 4 --edit-agents 4` is the separate four-pure-reader/four-editor tail
 workload. The counts remain explicit in the report and workload hash.
 
+A workload `get_file_summary` success whose node list is present and empty (or
+null), as a busy store can answer under heavy write load, is marked
+`read_summary_empty` on its attempt. The `read.summary` tool row counts them in
+`empty_summaries`: zero when summaries were read and none was empty, absent for
+other tools and older reports. The mark never changes the RPC outcome or retries.
+
 The PR smoke entry uses a versioned offered-window/drain profile. Read drains
 retain version 1. Explicit edit drains (`--pr-smoke-drain-version 2`, with
 `--pr-smoke-drain 2m`) offer work for 20 seconds, then stop new logical edits and

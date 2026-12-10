@@ -389,6 +389,9 @@
                       "read_metadata_state": {
                         "type": "string"
                       },
+                      "read_summary_empty": {
+                        "type": "boolean"
+                      },
                       "redial_ns": {
                         "type": "integer"
                       },
@@ -6907,6 +6910,16 @@
                       "busy_refusals": {
                         "type": "integer"
                       },
+                      "empty_summaries": {
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "errors": {
                         "additionalProperties": {
                           "type": "integer"
@@ -7125,6 +7138,16 @@
                     "properties": {
                       "busy_refusals": {
                         "type": "integer"
+                      },
+                      "empty_summaries": {
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "errors": {
                         "additionalProperties": {
