@@ -526,21 +526,32 @@ happened at all. A call abandoned before its response returns no evidence block
 
 ### Source mutation acknowledgement policy
 
-Set the daemon's startup configuration to choose when source edits acknowledge:
+The daemon's startup configuration chooses when source edits acknowledge.
+`local` is the default. It returns after the disk commit, exact file projection
+when available, and watcher admission, typically within a few hundred
+milliseconds. Cross-file relations (callers, usages, impact) for the edited
+symbols publish in the background and can lag the reply by a few seconds.
+
+`full` waits for the complete admitted patch, for up to the existing
+three-second publication budget. Select it to restore the behaviour of releases
+before v0.64.14:
 
 ```yaml
 edit:
   ack: full
 ```
 
-`full` is the default. It waits for the complete admitted patch, for up to the
-existing three-second publication budget. `local` returns after the disk commit,
-exact file projection when available, and watcher admission. Both policies
-release source path locks before waiting; a graph failure never reverses a disk
-commit. Invalid modes are rejected. This is daemon configuration, not a tool
-argument, and the response's `ack_mode` records the policy used for the operation.
-Existing `require_fresh`, `freshness_scope`, and `wait_deadline` metadata can
-request a specific tier under either policy.
+Both policies release source path locks before waiting; a graph failure never
+reverses a disk commit. Invalid modes are rejected. This is daemon
+configuration, not a tool argument, and the response's `ack_mode` records the
+policy used for the operation.
+
+To wait for fresh relations on a single call without changing the daemon
+policy, send the existing request metadata `require_fresh:true` with
+`freshness_scope:"relations"` (or `"file"` / `"derived"`) and an absolute
+RFC3339 `wait_deadline`. The reply then returns once that tier is fresh or the
+deadline passes, under either policy. Reads can do the same, or check
+`graph_freshness` first (see [Publication tiers and freshness](#publication-tiers-and-freshness)).
 
 Each committed source-file response adds `commit_seq`, the actual raw-byte
 `content_sha256` when known, `readback_exact`, and `graph_status_hint`.
@@ -560,7 +571,7 @@ invalidation can make a replay's file view unavailable or historical. Replays
 and `mutation_status` refresh live receipt evidence without parsing or writing
 again. Transactional batches retain journal authority and report per-file
 `file_views`; restarting does not reconstruct an original process-local
-projection sequence from the journal. Report full/default and explicit-local
+projection sequence from the journal. Report default-local and explicit-full
 measurements separately; changing the mode does not establish a latency target.
 
 ### Publication tiers and freshness
