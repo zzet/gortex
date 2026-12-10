@@ -20,8 +20,10 @@ import (
 )
 
 // A startup reconcile refused by WAL pressure on both warmup attempts ends
-// failed. The background retry loop then retries until the pressure clears
-// and the repository ends ready, serving graph reads in place.
+// failed. While failed, a graph call reports non-retryable repo_unavailable
+// (never discovery_pending) and FileCoverage reports failed so the hook allows
+// native reads. The background retry loop then retries until the pressure
+// clears and the repository ends ready, serving graph reads in place.
 func TestFailedRepoRetryRecoversAfterWALPressure(t *testing.T) {
 	f := newWarmupWALRetryFixture(t, "repo")
 	var mu sync.Mutex
@@ -44,12 +46,19 @@ func TestFailedRepoRetryRecoversAfterWALPressure(t *testing.T) {
 	require.Equal(t, indexer.RepoLoadFailed, load.State)
 	require.Contains(t, load.Reason, store_sqlite.ErrWarmupWALPressure.Error())
 
+	// While failed, FileCoverage reports RepoState=failed and Covered=false so
+	// native reads are allowed, and MCP reports non-retryable repo_unavailable.
 	ctrl := &realController{
 		graph:         f.g,
 		multiIndexer:  f.mi,
 		configManager: f.state.configManager,
 		logger:        zap.NewNop(),
 	}
+	cov, err := ctrl.FileCoverage(t.Context(), daemon.FileCoverageParams{Path: filepath.Join(repoPath, "main.go")})
+	require.NoError(t, err)
+	assert.Equal(t, daemon.RepoStateFailed, cov.RepoState)
+	assert.False(t, cov.Covered)
+
 	srv := gortexmcp.NewServer(query.NewEngine(f.g), f.g, nil, nil, zap.NewNop(), nil, gortexmcp.MultiRepoOptions{
 		MultiIndexer: f.mi, ConfigManager: f.state.configManager,
 	})
@@ -61,7 +70,10 @@ func TestFailedRepoRetryRecoversAfterWALPressure(t *testing.T) {
 	})
 	require.NoError(t, err)
 	reply := dispatchJSON(t, disp, sess, string(frame))
-	assert.Contains(t, reply, "error", "a failed repository must not serve graph reads")
+	data := errorData(t, reply)
+	assert.Equal(t, "repo_unavailable", data["error_code"])
+	assert.Equal(t, false, data["retryable"])
+	assert.Equal(t, "failed", data["state"])
 
 	// Background retry runs with short test delays: attempt 3 fails again (staying
 	// failed), attempt 4 succeeds and transitions the repo to ready.

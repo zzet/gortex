@@ -122,9 +122,12 @@ type repoLoadSnapshot struct {
 	records []RepoLoad
 	// index maps both identity keys of every record to its position.
 	index map[string]int
-	// loading counts records in a non-terminal state, so the worktree arm
-	// can skip its filesystem walk once warmup has settled.
+	// loading counts records in a non-terminal state, and unavailable counts
+	// failed/missing records, so the worktree arm still attributes linked
+	// worktrees of failed or missing primaries without walking the filesystem
+	// once every configured repository is ready.
 	loading         int
+	unavailable     int
 	identityPending bool
 	readyByPrefix   map[string]int
 }
@@ -141,6 +144,9 @@ func newRepoLoadSnapshot(records []RepoLoad) *repoLoadSnapshot {
 		}
 		if rec.State.Loading() {
 			snap.loading++
+		}
+		if rec.State.Unavailable() {
+			snap.unavailable++
 		}
 		if rec.State.Ready() && rec.Prefix != "" {
 			snap.readyByPrefix[rec.Prefix] = i
@@ -326,6 +332,9 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 			return rec, err
 		}
 		rec.State, rec.Reason = RepoLoadMissing, "the configured path does not exist"
+		if resolvedRoot := pathkey.CanonicalPath(rec.Root); resolvedRoot != "" {
+			rec.commonDir = filepath.Join(pathkey.NormalizeVolume(resolvedRoot), ".git")
+		}
 	} else {
 		st, statErr := os.Stat(canonical)
 		if statErr != nil {
@@ -333,6 +342,9 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 		}
 		if !st.IsDir() {
 			rec.State, rec.Reason = RepoLoadMissing, "the configured path is not a directory"
+			norm := pathkey.NormalizeVolume(canonical)
+			rec.canonicalKey = pathkey.IdentityKey(norm)
+			rec.commonDir = filepath.Join(norm, ".git")
 		} else {
 			rec.canonicalKey = pathkey.IdentityKey(pathkey.NormalizeVolume(canonical))
 			info, resolveErr := resolveWorktreeChecked(canonical)
@@ -753,27 +765,41 @@ func (snap *repoLoadSnapshot) matchForPath(path string, includeReady bool) (Repo
 	if rec, ok := snap.contained(abs, includeReady); ok {
 		return rec, true
 	}
-	if snap.loading == 0 && !includeReady {
+	if snap.loading == 0 && snap.unavailable == 0 && !includeReady {
 		return RepoLoad{}, false
 	}
 	commonDir := enclosingWorktreeCommonDir(abs)
 	if commonDir == "" {
 		return RepoLoad{}, false
 	}
-	var ready RepoLoad
-	hasReady := false
+	// A worktree of a family with a ready member is served through that
+	// member, so an unavailable sibling (say, a separately tracked worktree
+	// whose load failed) only answers for a family with no ready member.
+	canonicalCommonDir := pathkey.CanonicalPath(commonDir)
+	var unavailable, ready RepoLoad
+	hasUnavailable, hasReady := false, false
 	for _, rec := range snap.records {
-		if rec.commonDir == "" || !pathkey.EqualPaths(rec.commonDir, commonDir) {
+		if rec.commonDir == "" {
+			continue
+		}
+		if !pathkey.EqualPaths(rec.commonDir, commonDir) &&
+			!pathkey.EqualPaths(pathkey.CanonicalPath(rec.commonDir), canonicalCommonDir) {
 			continue
 		}
 		if rec.State.Loading() {
 			return rec, true
 		}
-		if includeReady && rec.State.Ready() && !hasReady {
+		if rec.State.Unavailable() && !hasUnavailable {
+			unavailable, hasUnavailable = rec, true
+		}
+		if rec.State.Ready() && !hasReady {
 			ready, hasReady = rec, true
 		}
 	}
-	return ready, hasReady
+	if hasReady {
+		return ready, includeReady
+	}
+	return unavailable, hasUnavailable
 }
 
 // enclosing finds the nearest recorded root at or above path.
@@ -824,7 +850,7 @@ func enclosingWorktreeCommonDir(path string) string {
 		if err == nil {
 			info, resolveErr := resolveWorktreeChecked(dir)
 			if resolveErr != nil {
-				return ""
+				return missingWorktreeCommonDir(dir)
 			}
 			if info.GitCommonDir == "" {
 				return ""
@@ -840,4 +866,27 @@ func enclosingWorktreeCommonDir(path string) string {
 		}
 		dir = parent
 	}
+}
+
+// missingWorktreeCommonDir parses a linked worktree's `.git` gitdir pointer
+// when its primary repository (and thus the target gitdir) has been deleted.
+func missingWorktreeCommonDir(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".git"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	wtGitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if wtGitDir == "" || wtGitDir == line {
+		return ""
+	}
+	if !filepath.IsAbs(wtGitDir) {
+		wtGitDir = filepath.Join(dir, wtGitDir)
+	}
+	wtGitDir = filepath.Clean(wtGitDir)
+	worktreesDir := filepath.Dir(wtGitDir)
+	if filepath.Base(worktreesDir) != "worktrees" {
+		return ""
+	}
+	return pathkey.NormalizeVolume(filepath.Dir(worktreesDir))
 }

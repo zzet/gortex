@@ -174,15 +174,44 @@ func TestPendingRepoForPath(t *testing.T) {
 		_, pending := mi.PendingRepoForPath(t.TempDir())
 		assert.False(t, pending)
 	})
-	t.Run("worktree of a primary that finished loading is not pending", func(t *testing.T) {
+	t.Run("worktree of a primary whose load failed reports the failure", func(t *testing.T) {
 		mi.StartRepoLoad(main)
 		mi.FinishRepoLoad(main, errors.New("boom"))
-		_, pending := mi.PendingRepoForPath(worktree)
-		assert.False(t, pending, "only a loading primary claims its worktrees")
-		rec, pending := mi.PendingRepoForPath(main)
+		rec, pending := mi.PendingRepoForPath(worktree)
+		require.True(t, pending, "a worktree of a failed primary has no graph to fall back to")
+		assert.Equal(t, RepoLoadFailed, rec.State)
+		assert.Equal(t, absRepoRoot(main), rec.Root)
+		rec, pending = mi.PendingRepoForPath(main)
 		require.True(t, pending, "the failed root itself still reports its state")
 		assert.Equal(t, RepoLoadFailed, rec.State)
 	})
+}
+
+// A worktree of a family with a ready member is served through that member,
+// so a separately configured sibling whose load failed must not claim it.
+func TestPendingRepoForPathPrefersReadyFamilyMember(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	main, worktree := linkedWorktreeLayout(t)
+	writeRepoLoadSource(t, main)
+	// A second linked worktree of the same family, configured on its own.
+	sibling := filepath.Join(filepath.Dir(main), "sibling")
+	admin := filepath.Join(main, ".git", "worktrees", "sibling")
+	require.NoError(t, os.MkdirAll(admin, 0o755))
+	require.NoError(t, os.MkdirAll(sibling, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(admin, "commondir"), []byte("../..\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(sibling, ".git"), []byte("gitdir: "+admin+"\n"), 0o644))
+
+	mi.ExpectRepos([]config.RepoEntry{{Path: main}, {Path: sibling}})
+	mi.StartRepoLoad(sibling)
+	mi.FinishRepoLoad(sibling, errors.New("boom"))
+	_, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: main})
+	require.NoError(t, err)
+
+	_, pending := mi.PendingRepoForPath(filepath.Join(worktree, "pkg"))
+	assert.False(t, pending, "the ready primary serves the worktree; the failed sibling must not refuse it")
+	rec, pending := mi.PendingRepoForPath(sibling)
+	require.True(t, pending, "the failed sibling itself still reports its state")
+	assert.Equal(t, RepoLoadFailed, rec.State)
 }
 
 func TestRestartRepoLoadClearsTheFailedAttempt(t *testing.T) {

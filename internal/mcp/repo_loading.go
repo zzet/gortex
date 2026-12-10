@@ -64,12 +64,13 @@ func ServerInstructionsUnavailable(repo, reason string) string {
 	if strings.TrimSpace(repo) == "" {
 		repo = "this repository"
 	}
-	repoArg := textsafe.ShellArg(repo, "<path>")
 	repo, reason = instructionLabel(repo), instructionLabel(reason)
 	return fmt.Sprintf("Gortex is connected but could not load %s after the restart: %s.\n\n"+
-		"Graph tools return repo_unavailable for it. To repair, run `gortex track %s` to index it again, "+
-		"or `gortex doctor` to diagnose. Until then fall back to your own file reads and text search.",
-		repo, reason, repoArg)
+		"Graph tools return repo_unavailable (not retryable) until the daemon's background retry loads it "+
+		"(a missing path is retried once it exists again); "+
+		"native file reads and text search are allowed until then. Do not run `gortex track` — the repository is already configured. "+
+		"Inspect `gortex repos explain-view` or `gortex doctor` for details.",
+		repo, reason)
 }
 
 // RepoLoadingSuggestion is the remedy text a repo_loading refusal carries. It
@@ -89,9 +90,9 @@ func RepoUnavailableSuggestion(rec indexer.RepoLoad) string {
 	arg := textsafe.ShellArg(rec.Root, "<path>")
 	rec.Root, rec.OwnerPath = instructionLabel(rec.Root), instructionLabel(rec.OwnerPath)
 	if rec.State == indexer.RepoLoadMissing {
-		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`.", rec.Root, arg)
+		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`. Native file reads remain allowed.", rec.Root, arg)
 	}
-	return fmt.Sprintf("Gortex could not load %s after the restart. Run `gortex track %s` to index it again, or `gortex doctor` to diagnose.", rec.Root, arg)
+	return fmt.Sprintf("Gortex could not load %s after the restart (%s). The daemon will retry loading it in the background; native file reads remain allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.", rec.Root, instructionLabel(rec.Reason))
 }
 
 // PrefixCollisionSuggestion uses only the captured owner evidence. Missing

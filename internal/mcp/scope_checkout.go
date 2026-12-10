@@ -23,6 +23,7 @@ type cwdScope struct {
 type automaticCheckoutScope struct {
 	cwdScope
 	registered bool
+	routeReady bool
 }
 
 type UnsafeCWDAdmissionError struct {
@@ -106,6 +107,11 @@ func (s *Server) scopeForRegisteredCheckout(ctx context.Context, checkout store_
 	if root, known := s.multiIndexer.RepoRoot(prefix); known {
 		scope.cwdScope = s.trackedScopeForCWD(root)
 	}
+	if scope.registered && s.materializer != nil && s.materializer.Catalog != nil {
+		if route, routed, routeErr := s.materializer.Catalog.GetCheckoutRoute(ctx, checkout.CheckoutID); routeErr == nil && routed && graphview.RouteReady(route) {
+			scope.routeReady = true
+		}
+	}
 	return scope, nil
 }
 
@@ -175,6 +181,16 @@ func ServerInstructionsCheckoutLoading(cwd, code string) string {
 		"Graph tools return %s (retryable) until checkout discovery completes; a checkout of a tracked repository "+
 		"then works in place, no reconnect is needed. Until then, retry shortly or continue with work that does not need the graph. "+
 		"Do not change tracking configuration to resolve this.", cwd, code, code)
+}
+
+// ServerInstructionsCheckoutBuilding is the guidance for a registered
+// checkout whose own graph is not routed yet: reads still answer, edits wait
+// for the route.
+func ServerInstructionsCheckoutBuilding(cwd string) string {
+	return fmt.Sprintf("Gortex is BUILDING the graph for checkout %s. "+
+		"Until it is ready, read tools still answer and their freshness metadata names any capability that is not current yet; "+
+		"edit tools return view_building (retryable). The checkout becomes fully served in place, no reconnect is needed. "+
+		"Do not change tracking configuration to resolve this.", cwd)
 }
 
 // CheckoutAdmissionInstructionsFor is CheckoutAdmissionInstructions on the

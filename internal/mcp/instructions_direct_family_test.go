@@ -39,15 +39,18 @@ func TestStateAwareInstructionsDirectConfiguredFamilyPrimary(t *testing.T) {
 			text := srv.stateAwareInstructions(primary)
 			require.NotContains(t, text, "gortex track "+primary)
 			require.NotContains(t, strings.ReplaceAll(text, "no reconnect is needed", ""), "reconnect")
-			if state == "loading" {
+			switch state {
+			case "loading":
 				require.Contains(t, text, "repo_loading")
 				require.NotContains(t, text, "discovery is pending")
-			} else {
+			case "failed":
+				require.Contains(t, text, "Gortex is connected but could not load")
+				require.Contains(t, text, "repo_unavailable")
+				require.NotContains(t, text, "discovery is pending")
+				require.Contains(t, text, "fixture registration failed")
+			default:
 				require.Contains(t, text, "view_building")
 				require.Contains(t, text, "discovery is pending")
-			}
-			if state == "failed" {
-				require.Contains(t, text, "fixture registration failed")
 			}
 		})
 	}
