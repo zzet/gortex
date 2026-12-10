@@ -79,6 +79,11 @@ func TestCommittedSourceReconcileAdmitsAfterPhysicalCommitCancellation(t *testin
 	require.NoError(t, os.WriteFile(independent, []byte(structuralBody("independent")), 0o644))
 	_, err := srv.multiIndexer.IncrementalReindexRepo(first, []string{independent})
 	require.NoError(t, err)
+	// The fixture registers its repos through a parallel batch, which leaves
+	// startup relations pending. Complete them, as the daemon does after its
+	// startup resolve, so the unrelated read below tests this receipt and not
+	// the global startup refusal.
+	srv.multiIndexer.CompleteStartupRelations()
 	watcher, err := indexer.NewMultiWatcher(srv.multiIndexer,
 		map[string]config.WatchConfig{first: {Enabled: true}}, zap.NewNop())
 	require.NoError(t, err)
