@@ -49,7 +49,7 @@ func preparedWorktreeBatch(t *testing.T) (*realCheckoutMutationFixture, batchTra
 	return f, receipt, withCheckoutControl(ctx, control)
 }
 
-func TestWorktreeBatchPreparedRecoveryAndConcurrentStatus(t *testing.T) {
+func TestWorktreeBatchPreparedRecoveryAndConcurrentPublication(t *testing.T) {
 	f, receipt, ctx := preparedWorktreeBatch(t)
 	// Reconstruct the precise lock ordering window: recovery owns the cycle
 	// lease and has proven all after-images, but has not admitted publication.
@@ -62,7 +62,7 @@ func TestWorktreeBatchPreparedRecoveryAndConcurrentStatus(t *testing.T) {
 	f.srv.batchTransactions.Store(receipt.TransactionID, state)
 	statusReached := make(chan struct{})
 	permitAdmission := make(chan struct{})
-	statusDone := make(chan error, 1)
+	statusDone := make(chan struct{})
 	admissionDone := make(chan struct{})
 	var reachedOnce, permitOnce, releaseOnce sync.Once
 	closePermit := func() { permitOnce.Do(func() { close(permitAdmission) }) }
@@ -88,8 +88,7 @@ func TestWorktreeBatchPreparedRecoveryAndConcurrentStatus(t *testing.T) {
 	})
 	go func() {
 		defer close(statusDone)
-		_, err := f.srv.batchTransactionStatus(withCheckoutControl(context.Background(), checkoutControlFromContext(ctx)), receipt.TransactionID)
-		statusDone <- err
+		f.srv.refreshBatchGraph(withCheckoutControl(context.Background(), checkoutControlFromContext(ctx)), state)
 	}()
 	select {
 	case <-statusReached:
@@ -109,8 +108,7 @@ func TestWorktreeBatchPreparedRecoveryAndConcurrentStatus(t *testing.T) {
 		t.Fatal("recovery publication deadlocked with status")
 	}
 	select {
-	case err := <-statusDone:
-		require.NoError(t, err)
+	case <-statusDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("status deadlocked behind recovery")
 	}
@@ -121,9 +119,11 @@ func TestWorktreeBatchPreparedRecoveryAndConcurrentStatus(t *testing.T) {
 	require.Equal(t, f.checkoutID, result.CheckoutID)
 }
 
-func TestWorktreeBatchPreparedJournalRecoversThroughPublicStatus(t *testing.T) {
+func TestWorktreeBatchPreparedJournalRecoversThroughReplay(t *testing.T) {
 	f, _, _ := preparedWorktreeBatch(t)
-	result := worktreeBatchStatus(t, f, f.worktree, f.worktree, "prepared-recovery")
+	status := worktreeBatchStatus(t, f, f.worktree, f.worktree, "prepared-recovery")
+	require.Equal(t, "unknown", status["disk_status"])
+	result := replayPreparedWorktreeBatch(t, f, "prepared-recovery")
 	require.Equal(t, "committed", result["disk_status"])
 	require.Equal(t, true, result["recovered"])
 	require.Eventually(t, func() bool {
@@ -179,11 +179,11 @@ func TestWorktreeBatchPreparedRecoveryRetriesAfterUnavailableCoordinator(t *test
 	f, _, _ := preparedWorktreeBatch(t)
 	lifecycle := f.srv.lifecycle
 	f.srv.lifecycle = nil
-	first := worktreeBatchStatus(t, f, f.worktree, f.worktree, "prepared-recovery")
+	first := replayPreparedWorktreeBatch(t, f, "prepared-recovery")
 	require.Equal(t, "prepared", first["status"])
 	require.Contains(t, first["error"], "checkout coordinator")
 	f.srv.lifecycle = lifecycle
-	retried := worktreeBatchStatus(t, f, f.worktree, f.worktree, "prepared-recovery")
+	retried := replayPreparedWorktreeBatch(t, f, "prepared-recovery")
 	require.Equal(t, "committed", retried["disk_status"])
 }
 
@@ -196,11 +196,16 @@ func TestWorktreeBatchPreWriteJournalRecoversWithoutChangingDisk(t *testing.T) {
 	}
 	receipt.HeadRef, receipt.HeadCommit, receipt.HeadTree = "", "", ""
 	require.NoError(t, f.srv.persistBatchManifest(receipt))
-	restored := worktreeBatchStatus(t, f, f.worktree, f.worktree, receipt.TransactionID)
+	restored := replayPreparedWorktreeBatch(t, f, receipt.TransactionID)
 	require.Equal(t, "aborted", restored["status"])
 	require.Equal(t, "unchanged", restored["disk_status"])
 	requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
 	requireWorktreeBatchFile(t, f.worktree, "caller.go", "package repo\n\nfunc CallerNew() { New() }\n", 0o640)
+}
+
+func replayPreparedWorktreeBatch(t *testing.T, f *realCheckoutMutationFixture, id string) map[string]any {
+	t.Helper()
+	return lifecycleResultPayload(t, f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), id)))
 }
 
 func worktreeBatchSibling(t *testing.T, f *realCheckoutMutationFixture) string {
