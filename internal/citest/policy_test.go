@@ -35,7 +35,7 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 				if len(parts) != 1 || row.Partition != part.Group {
 					t.Errorf("%s: %s shares its job budget in %q", row.OS, part.Group, row.Partition)
 				}
-				batches, err := planBatches(census, part.Shard, part.Count, 24)
+				batches, err := planBatches(census, part.Shard, part.Count, 24, testWeights{fallback: 1000})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -197,7 +197,7 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := p.FullMatrix().Include
-	if len(full) != 18 {
+	if len(full) != 19 {
 		t.Fatal(full)
 	}
 	if err := CheckLayout(full, p); err != nil {

@@ -16,12 +16,28 @@ var policyJSON []byte
 
 const (
 	darwinRacePartition = "indexer-race"
-	// Linux and macOS give the CLI and bench packages a separate budget
-	// from the rest of the repository.
+	// Every target gives the CLI and bench packages a separate budget from
+	// the rest of the repository: on Windows, cmd/gortex alone takes about
+	// seven minutes, which a shared rest budget cannot absorb after a rerun.
 	restCLIBenchPartition = "rest-cli-bench"
 	cliPackageSuffix      = "/cmd/gortex"
 	benchPackagePrefix    = "/bench/"
 )
+
+// planJobPackages are tested by the plan job on Linux before any test job
+// starts, so the Linux rest job does not run them a second time.
+var planJobPackages = []string{"/internal/citest", "/scripts/ci-result"}
+
+// benchHarnessPackage reports whether pkg is a bench harness package. A plain
+// push to main leaves these to the deep runs (nightly, manual, ci:full).
+func benchHarnessPackage(module, pkg string) bool {
+	return strings.HasPrefix(pkg, module+benchPackagePrefix)
+}
+
+// planJobPackage reports whether pkg already ran in the plan job.
+func planJobPackage(module, pkg string) bool {
+	return slices.ContainsFunc(planJobPackages, func(suffix string) bool { return pkg == module+suffix })
+}
 
 // restCLIBenchOwns reports whether pkg belongs to the CLI and bench partition.
 func restCLIBenchOwns(module, pkg string) bool {
@@ -71,9 +87,9 @@ func LoadPolicy() (Policy, error) {
 	}
 	return p, nil
 }
-func (p Policy) restCLIBenchGOOS(runner string) string {
+func (p Policy) targetGOOS(runner string) string {
 	for _, target := range p.Targets {
-		if target.Runner == runner && (target.GOOS == "linux" || target.GOOS == "darwin") {
+		if target.Runner == runner {
 			return target.GOOS
 		}
 	}
@@ -85,14 +101,29 @@ func (p Policy) FullMatrix() Matrix {
 		for _, part := range p.Partitions {
 			m.Include = append(m.Include, MatrixRow{t.Runner, part})
 		}
-		if p.restCLIBenchGOOS(t.Runner) != "" {
-			m.Include = append(m.Include, MatrixRow{t.Runner, restCLIBenchPartition})
-		}
+		m.Include = append(m.Include, MatrixRow{t.Runner, restCLIBenchPartition})
 		if t.GOOS == "darwin" {
 			m.Include = append(m.Include, MatrixRow{t.Runner, darwinRacePartition})
 		}
 	}
 	return m
+}
+
+// fullMatrixFor is the full-suite layout. A deep plan runs every job. A plain
+// push to main leaves out the macOS watcher race job, whose tests already run
+// natively on macOS and under the race detector on Linux; deep runs keep it.
+func (p Policy) fullMatrixFor(deep bool) Matrix {
+	full := p.FullMatrix()
+	if deep {
+		return full
+	}
+	out := Matrix{Include: []MatrixRow{}}
+	for _, row := range full.Include {
+		if row.Partition != darwinRacePartition {
+			out.Include = append(out.Include, row)
+		}
+	}
+	return out
 }
 func (p Policy) SelectedMatrix(module string, byTarget map[string][]string) Matrix {
 	m := Matrix{Include: []MatrixRow{}}
@@ -106,9 +137,8 @@ func (p Policy) SelectedMatrix(module string, byTarget map[string][]string) Matr
 				groups.add(g)
 			}
 		}
-		split := p.restCLIBenchGOOS(t.Runner) != ""
 		for _, name := range byTarget[t.Runner] {
-			if split && restCLIBenchOwns(module, name) {
+			if restCLIBenchOwns(module, name) {
 				groups.add(restCLIBenchPartition)
 			} else if !large.has(name) {
 				groups.add("rest")
@@ -188,7 +218,7 @@ func CheckLayout(rows []MatrixRow, p Policy) error {
 		} else if len(groups[darwinRacePartition]) != 0 {
 			return fmt.Errorf("%s cannot own the macOS race group", os)
 		}
-		if p.restCLIBenchGOOS(os) != "" {
+		if p.targetGOOS(os) != "" {
 			expected++
 		} else if len(groups[restCLIBenchPartition]) != 0 {
 			return fmt.Errorf("%s cannot own the CLI and bench group", os)

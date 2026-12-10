@@ -67,6 +67,27 @@ func findEOLMatches(hay, needle string) eolMatches {
 	return eolMatches{count: len(spans), spans: spans, normalized: true}
 }
 
+// replace builds the after-image from already validated matches. An edit that
+// does not replace all matches must have exactly one to reach this point.
+func (m eolMatches) replace(hay, replacement string) []byte {
+	if m.normalized {
+		return []byte(spliceSpansEOL(hay, m.spans, replacement, -1))
+	}
+	if len(m.spans) == 0 {
+		// An empty needle has a count but no byte spans.
+		return []byte(strings.ReplaceAll(hay, "", replacement))
+	}
+	width := m.spans[0].end - m.spans[0].start
+	out := make([]byte, 0, len(hay)+len(m.spans)*(len(replacement)-width))
+	last := 0
+	for _, span := range m.spans {
+		out = append(out, hay[last:span.start]...)
+		out = append(out, replacement...)
+		last = span.end
+	}
+	return append(out, hay[last:]...)
+}
+
 // exactSpans returns every non-overlapping byte-exact match of needle in
 // hay, scanning left to right (strings.Count semantics, non-empty needle).
 func exactSpans(hay, needle string) []eolSpan {

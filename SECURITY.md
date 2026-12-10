@@ -543,21 +543,28 @@ The defaults keep that off:
   proc-macro expansion and check-on-save off; jdtls without Maven / Gradle
   import or autobuild; phpactor without including the project's Composer
   autoloader. Settings a server pulls back from Gortex later carry the same
-  values.
+  values. Note that even with build scripts and proc macros off,
+  `rust-analyzer` still runs `cargo metadata`, which can fetch git and registry
+  dependencies named in a `Cargo.toml` — network access from the daemon outside
+  an agent's sandbox (set `GORTEX_LSP_DISABLE=rust-analyzer` in the daemon's
+  environment to turn `rust-analyzer` off for every repository if that network
+  access is unwanted).
 - Servers that run no project code (gopls, clangd without `--query-driver`,
   pyright, tsgo, …) are unaffected. pyright runs a Python interpreter to read
   its search paths: the one on the daemon's `PATH`, not one a repository
   names.
 
 **Turning them on** is your decision and is read only from places an agent
-session cannot write: your user config (`~/.gortex/config.yaml`,
-`lsp.build_trust`, globally or for a list of project roots and servers) or the
-daemon's environment (`GORTEX_LSP_<SERVER>_TRUST_BUILD` per server, or
-`GORTEX_LSP_TRUST_BUILD` for all). `gortex init` asks when such a server is
-installed (`--lsp-build-trust off|project|global` without the wizard), and
-`gortex config lsp-build-trust` changes it later. A repository's own
-`.gortex.yaml` cannot turn them on, and agent sessions cannot write your
-Gortex config directory. The per-server files and variables are listed in
+session cannot write: your user config (`~/.gortex/config.yaml`, or
+`$XDG_CONFIG_HOME/gortex/config.yaml`, `lsp.build_trust`, globally or for a
+list of project roots and servers) or the daemon's environment
+(`GORTEX_LSP_<SERVER>_TRUST_BUILD` per server, or `GORTEX_LSP_TRUST_BUILD` for
+all). `gortex init` asks when such a server is installed (`--lsp-build-trust
+off|project|global` without the wizard), and `gortex config lsp-build-trust`
+changes it later (`status` prints the user config file it reads). Neither a
+repository's own `.gortex.yaml` nor a server config file passed via `--config`
+grants trust, and agent sessions cannot write your Gortex config directory. The
+per-server files and variables are listed in
 [docs/lsp.md](docs/lsp.md#servers-that-run-the-projects-build).
 
 **Once on, a second check applies:** a server with build files is not started,

@@ -27,6 +27,11 @@ serialization and join semantics.
 - Let manual rescans prune excluded subtrees through an optional directory
   filter, while preserving routes to nested watches and event-only filters.
 - Add deterministic manual-rescan regression tests.
+- Serialize and coalesce macOS FSEvents drop-triggered rescans onto a single
+  bounded worker joined on shutdown, and offload per-path event filtering from
+  the FSEvents CGo callback onto a bounded async dispatcher that degrades
+  queue overflow to coalesced directory rescans. Removals and renames, which
+  a rescan cannot recover, wait for queue space instead.
 - Remove one unused logging helper and annotate cross-platform helpers so the
   vendored package satisfies Gortex's host-platform lint configuration.
 

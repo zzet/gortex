@@ -170,19 +170,26 @@ func (idx *Indexer) prepareFileDeltaWithPointAdmissionObserved(filePath string, 
 	}
 	src = idx.transforms.run(relPath, src)
 
-	var pool *crashpool.Pool
-	var quarantine *crashpool.Quarantine
-	if idx.crashIsolationEnabled() {
-		pool, quarantine = idx.sharedParsePool()
-	}
+	isolated := idx.crashIsolationEnabled()
 	started = time.Now()
-	result, skipped, err = idx.extractFileWithRawLease(
-		parseLease, pool, quarantine, absPath, relPath, lang, ext, src,
-	)
-	probe.extract = time.Since(started)
-	if quarantine != nil && quarantine.Len() > 0 {
-		_ = quarantine.Save()
+	// A write tool's projection of these exact bytes has already run the
+	// extraction and coverage pass below; take it instead of parsing again.
+	result = idx.takeProjectedExtraction(absPath, relPath, lang, ext, isolated, src)
+	projected := result != nil
+	if !projected {
+		var pool *crashpool.Pool
+		var quarantine *crashpool.Quarantine
+		if isolated {
+			pool, quarantine = idx.sharedParsePool()
+		}
+		result, skipped, err = idx.extractFileWithRawLease(
+			parseLease, pool, quarantine, absPath, relPath, lang, ext, src,
+		)
+		if quarantine != nil && quarantine.Len() > 0 {
+			_ = quarantine.Save()
+		}
 	}
+	probe.extract = time.Since(started)
 	// Ownership of the result's tree-sitter tree, source bytes, and shared
 	// admission lease passes to idx.prepared only on the success path below.
 	// The defer releases all three resources on every rejected probe.
@@ -190,7 +197,7 @@ func (idx *Indexer) prepareFileDeltaWithPointAdmissionObserved(filePath string, 
 		return probe, false, false
 	}
 
-	if !extractionDispositionFor(result).omitSecondarySourceScans() {
+	if !projected && !extractionDispositionFor(result).omitSecondarySourceScans() {
 		started = time.Now()
 		idx.applyCoverageDomains(relPath, lang, src, result)
 		probe.coverage = time.Since(started)

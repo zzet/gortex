@@ -61,8 +61,13 @@ func (l *CheckoutLifecycle) ApplyConfirmedUntrack(ctx context.Context, preview U
 		return out, fmt.Errorf("%w: repository now has a checkout identity; preview the untrack again", ErrUntrackBlocked)
 	}
 
+	// Deferred semantic enrichment runs outside the drained lane. Withdraw it
+	// before the purge so it cannot write the repository back; a purge that
+	// does not commit leaves the repository tracked, so it enriches again.
+	a.indexer.withdrawDeferredEnrichment()
 	payload, committed, err := l.mi.commitConfirmedUntrackPayload(precommit, store, a)
 	if !committed {
+		a.indexer.reopenDeferredEnrichment()
 		return out, err
 	}
 	// The transaction may have committed even if connection release failed.

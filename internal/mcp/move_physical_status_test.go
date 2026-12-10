@@ -177,6 +177,9 @@ func (e *movePhysicalStatusExtractor) Extract(path string, raw []byte) (*parser.
 }
 
 func TestMovePhysicalStatusTracksRealQueuedPointPublicationWithoutReparse(t *testing.T) {
+	// The write would hand its parse to the patch, which then never enters
+	// the held parser; make the patch parse as it does without a handoff.
+	t.Cleanup(indexer.SuspendProjectedHandoffs())
 	extractor := &movePhysicalStatusExtractor{Extractor: languages.NewGoExtractor(), entered: make(chan struct{}, 16), release: make(chan struct{})}
 	registry := parser.NewRegistry()
 	registry.Register(extractor)

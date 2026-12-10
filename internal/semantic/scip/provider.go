@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -104,8 +105,12 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		return scipPartialResult(p, start, ctxErr), nil
 	}
 
-	// Build symbol map and enrich the graph.
-	result := p.enrichFromIndexScoped(g, index, repoPrefix, repoRoot)
+	// Build symbol map and enrich the graph. The graph phase runs inside the
+	// pass's apply fence: a repository withdrawn for removal is not written.
+	var result *semantic.EnrichResult
+	if !semantic.AdmitApply(ctx, func() { result = p.enrichFromIndexScoped(g, index, repoPrefix, repoRoot) }) {
+		return scipPartialResult(p, start, semantic.ErrApplyWithdrawn), nil
+	}
 	result.Provider = p.Name()
 	result.Language = p.languages[0]
 	result.DurationMs = time.Since(start).Milliseconds()
@@ -880,13 +885,46 @@ type SCIPRelationship struct {
 	IsTypeDefinition bool   `json:"is_type_definition"`
 }
 
+// maxSCIPIndexBytes caps the size of a SCIP index ParseSCIPFile will read.
+// A large real-world index is on the order of a hundred MB (docs/lsp.md cites
+// a 121 MB index for an Unreal Engine project); 1 GiB leaves ample headroom
+// while keeping a corrupt or runaway index from exhausting the daemon's memory.
+const maxSCIPIndexBytes int64 = 1 << 30
+
 // ParseSCIPFile reads and parses a SCIP index file.
 // SCIP uses Protocol Buffers, but we support JSON-encoded SCIP for simplicity.
 // For production use with protobuf, this would use the scip protobuf schema.
 func ParseSCIPFile(path string) (*SCIPIndex, error) {
-	data, err := os.ReadFile(path)
+	return parseSCIPFileWithin(path, maxSCIPIndexBytes)
+}
+
+// parseSCIPFileWithin is ParseSCIPFile with an explicit size cap. It checks
+// the file size before reading so an oversized index is rejected without
+// allocating its contents, and bounds the read as well in case the file grows
+// between the stat and the read.
+func parseSCIPFileWithin(path string, maxBytes int64) (*SCIPIndex, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("SCIP index %q is too large: %d bytes (limit %d)", path, info.Size(), maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Size the buffer from the stat, as os.ReadFile does: io.ReadAll would
+	// read in growing chunks and copy them into a final slice, more than
+	// doubling the allocation for a large index.
+	buf := bytes.NewBuffer(make([]byte, 0, info.Size()+bytes.MinRead))
+	if _, err := buf.ReadFrom(io.LimitReader(f, maxBytes+1)); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("SCIP index %q is too large: more than %d bytes", path, maxBytes)
 	}
 
 	// Try JSON first (for testing and compatibility).

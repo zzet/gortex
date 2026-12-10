@@ -316,7 +316,9 @@ from a graph that stopped advancing. The daemon reports it in three places:
   names the first reason.
 - **Health push.** Subscribers receive a `degraded` readiness phase carrying
   `watch_degraded`, both for a watcher that never started and for one that
-  degraded later.
+  degraded later. The phase keeps the warmup state already reached
+  (`warmup_phase`, `enriched`), so a degradation after warmup does not defer
+  whole-graph analyses again.
 - **Read tools.** `read_file`, `get_symbol_source` and friends attach
   `index_frozen` with the reason, so an agent sees it without polling.
 
