@@ -214,6 +214,7 @@ func (c *repositoryMutationCoordinator) drain() {
 			batchMutationGate.RLock()
 		}
 		c.noteLaneWait(-1, 1)
+		waitingSince := time.Now()
 		<-c.lane
 
 		c.mu.Lock()
@@ -237,7 +238,7 @@ func (c *repositoryMutationCoordinator) drain() {
 		readRepairExecutor := c.readRepairExecutor
 		outputGeneration := c.outputGeneration
 		authorityRequired := c.authorityRequired
-		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, true)
+		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, waitingSince)
 		c.laneTelemetry.tenant.batch = &repositoryLaneBatch{requests: len(waiters), paths: len(paths), full: paths == nil}
 		c.mu.Unlock()
 
@@ -474,6 +475,7 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	}
 
 	c.noteLaneWait(-1, 1)
+	waitingSince := time.Now()
 	laneTiming := beginCanonicalLaneWait(ctx)
 	select {
 	case <-ctx.Done():
@@ -482,7 +484,7 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	case <-c.lane:
 		laneTiming.canonicalLaneAcquired()
 	}
-	c.beginLaneTenure(holder, true)
+	c.beginLaneTenure(holder, waitingSince)
 	defer func() {
 		c.endLaneTenure()
 		c.lane <- struct{}{}
@@ -807,7 +809,7 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		c.finishWork()
 		return nil, false
 	}
-	c.beginLaneTenure(holder, false)
+	c.beginLaneTenure(holder, time.Time{})
 	return func() {
 		c.endLaneTenure()
 		c.lane <- struct{}{}
