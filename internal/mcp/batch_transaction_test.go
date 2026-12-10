@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
@@ -138,6 +139,7 @@ func TestBatchTransactionDefaultIDsAreUnique(t *testing.T) {
 func TestAtomicBatchSameFileIsSequentialAndIdempotent(t *testing.T) {
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+	s.editAckMode = config.EditAckFull
 	dir := t.TempDir()
 	path := writeAtomicBatchFixture(t, dir, "same.txt", "alpha beta\n")
 	edits := []batchEditItem{
@@ -182,7 +184,7 @@ func TestAtomicBatchSameFileIsSequentialAndIdempotent(t *testing.T) {
 	}
 
 	// Idempotency is durable, not just daemon-local.
-	restarted := &Server{watcher: mutationTestWatcher{}, session: newSessionState()}
+	restarted := &Server{editAckMode: config.EditAckFull, watcher: mutationTestWatcher{}, session: newSessionState()}
 	restarted.batchWriteOverride = func(string, []byte, os.FileMode) error {
 		t.Fatal("durable retry attempted a write")
 		return nil
@@ -196,6 +198,7 @@ func TestAtomicBatchSameFileIsSequentialAndIdempotent(t *testing.T) {
 func TestAtomicBatchConcurrentIdempotencyWritesOnce(t *testing.T) {
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+	s.editAckMode = config.EditAckFull
 	path := writeAtomicBatchFixture(t, t.TempDir(), "concurrent.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	var writes atomic.Int64
@@ -280,6 +283,7 @@ func TestBatchTransactionPublishCopiesReceiptStorage(t *testing.T) {
 
 func TestAtomicBatchSnapshotIsolatedFromCommitInProgress(t *testing.T) {
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	s.editAckMode = config.EditAckFull
 	path := writeAtomicBatchFixture(t, t.TempDir(), "isolated.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	fingerprint := batchEditFingerprint(edits)
@@ -438,6 +442,7 @@ func TestAtomicBatchCancellationBoundaries(t *testing.T) {
 	t.Run("before-commit", func(t *testing.T) {
 		var scheduled atomic.Int64
 		s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+		s.editAckMode = config.EditAckFull
 		path := writeAtomicBatchFixture(t, t.TempDir(), "cancel.txt", "before\n")
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -456,6 +461,7 @@ func TestAtomicBatchCancellationBoundaries(t *testing.T) {
 	t.Run("after-first-commit", func(t *testing.T) {
 		var scheduled atomic.Int64
 		s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+		s.editAckMode = config.EditAckFull
 		dir := t.TempDir()
 		a := writeAtomicBatchFixture(t, dir, "a.txt", "a0\n")
 		b := writeAtomicBatchFixture(t, dir, "b.txt", "b0\n")
@@ -492,6 +498,7 @@ func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *tes
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled, done: done, generation: 7})
+	s.editAckMode = config.EditAckFull
 	s.mutationReindexWait = 5 * time.Millisecond
 	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}

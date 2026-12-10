@@ -162,7 +162,7 @@ func TestUntrackWithdrawsInFlightDeferredEnrichment(t *testing.T) {
 			}
 
 			poolA := make(chan error, 1)
-			go func() { poolA <- f.mi.runDeferredEnrichPoolErr([]*Indexer{idxA}) }()
+			go func() { poolA <- f.mi.runDeferredEnrichPoolErr(ctx, []*Indexer{idxA}) }()
 			select {
 			case <-provider.computing:
 			case <-ctx.Done():
@@ -171,7 +171,7 @@ func TestUntrackWithdrawsInFlightDeferredEnrichment(t *testing.T) {
 			// b enriches while a is still computing, and finishes before the
 			// untrack starts: the purge refuses when any payload input moved
 			// since it planned, so b's write must not land in that window.
-			require.NoError(t, f.mi.runDeferredEnrichPoolErr([]*Indexer{idxB}))
+			require.NoError(t, f.mi.runDeferredEnrichPoolErr(ctx, []*Indexer{idxB}))
 			require.True(t, provider.didApply("b"))
 
 			type untrackOutcome struct {
@@ -256,7 +256,7 @@ func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
 
 			passErr := make(chan error, 1)
 			if !tc.queued {
-				go func() { passErr <- idx.runDeferredEnrichErr() }()
+				go func() { passErr <- idx.runDeferredEnrichErr(context.Background(), false) }()
 				<-provider.computing
 			}
 			// The teardown acts on the indexer registered for the repository.
@@ -274,7 +274,7 @@ func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
 				current.reopenDeferredEnrichment()
 			}
 			if tc.queued {
-				passErr <- idx.runDeferredEnrichErr()
+				passErr <- idx.runDeferredEnrichErr(context.Background(), false)
 			} else {
 				close(provider.release)
 			}
@@ -326,7 +326,7 @@ func TestUntrackReTrackReindexFencesStaleEnrichment(t *testing.T) {
 		require.NotNil(t, idx, step)
 		idx.SetSemanticManager(mgr)
 		idx.pendingEnrich.Store(true)
-		require.NoError(t, f.mi.runDeferredEnrichPoolErr([]*Indexer{idx}), step)
+		require.NoError(t, f.mi.runDeferredEnrichPoolErr(ctx, []*Indexer{idx}), step)
 		require.True(t, provider.didApply("a"), "%s: enrichment was blocked", step)
 		require.NotNil(t, f.store.GetNode(enrichedNode("a").ID), "%s: enrichment node missing", step)
 	}
@@ -339,7 +339,7 @@ func TestUntrackReTrackReindexFencesStaleEnrichment(t *testing.T) {
 	original.SetSemanticManager(staleMgr)
 	original.pendingEnrich.Store(true)
 	stalePass := make(chan error, 1)
-	go func() { stalePass <- f.mi.runDeferredEnrichPoolErr([]*Indexer{original}) }()
+	go func() { stalePass <- f.mi.runDeferredEnrichPoolErr(ctx, []*Indexer{original}) }()
 	select {
 	case <-stale.computing:
 	case <-ctx.Done():
