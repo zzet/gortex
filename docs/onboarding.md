@@ -249,6 +249,13 @@ repo's own `.gortex.yaml`, so an edit to a repo's `exclude:`, `include:`,
 refreshed exclude list is pushed into each repo's live indexer, so the next
 walk — full or incremental — honours it.
 
+The CLI and the daemon can both write the global config. Each save takes a
+lock file next to it (`config.yaml.lock`) and merges in what another process
+wrote since this one read the file, so neither drops the other's settings. A
+running daemon picks up `lsp.build_trust` changes on its own; tracked repos and
+excludes apply on `reload`; daemon startup settings such as `daemon.http_addr`
+apply on restart.
+
 ### Auto-start at login (optional)
 
 Let the OS supervise the daemon so it starts at login and restarts on crash. No sudo required — the unit lives under `$HOME`.
