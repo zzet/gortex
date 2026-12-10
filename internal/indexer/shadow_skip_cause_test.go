@@ -1,0 +1,110 @@
+package indexer
+
+import (
+	"context"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+)
+
+const (
+	shadowDecisionMessage = "indexer: shadow-swap decision"
+	shadowSkipMessage     = "indexer: skipping in-memory shadow; building against disk store (bounded RAM)"
+)
+
+// writeShadowFixtureRepo writes a small Go repository whose symbols carry tag,
+// so two repositories indexed into one store stay distinguishable.
+func writeShadowFixtureRepo(t *testing.T, tag string, files int) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i := 0; i < files; i++ {
+		n := strconv.Itoa(i)
+		writeFile(t, filepath.Join(dir, "f"+n+".go"),
+			"package p\n\nfunc "+tag+"Func"+n+"() int { return "+n+" }\n")
+	}
+	return dir
+}
+
+// newShadowDecisionIndexer builds an indexer over target with a repository
+// prefix and an observed logger. setup may adjust it before the first pass.
+func newShadowDecisionIndexer(
+	t *testing.T,
+	target *store_sqlite.Store,
+	prefix string,
+	setup func(*Indexer),
+) (*Indexer, *observer.ObservedLogs) {
+	t.Helper()
+	core, logs := observer.New(zapcore.InfoLevel)
+	idx := newContentSourceIndexer(t, target)
+	idx.logger = zap.New(core)
+	idx.SetRepoPrefix(prefix)
+	idx.SetWorkspaceID(prefix)
+	idx.SetProjectID(prefix)
+	if setup != nil {
+		setup(idx)
+	}
+	t.Cleanup(idx.Close)
+	return idx, logs
+}
+
+// indexForShadowDecision runs one full index of dir into target and returns
+// the observed logs.
+func indexForShadowDecision(t *testing.T, target *store_sqlite.Store, prefix, dir string) *observer.ObservedLogs {
+	t.Helper()
+	idx, logs := newShadowDecisionIndexer(t, target, prefix, nil)
+	_, err := idx.IndexCtx(context.Background(), dir)
+	require.NoError(t, err)
+	return logs
+}
+
+func lastLogFields(t *testing.T, logs *observer.ObservedLogs, message string) map[string]any {
+	t.Helper()
+	entries := logs.FilterMessage(message).All()
+	require.NotEmpty(t, entries, "%q must be logged", message)
+	return entries[len(entries)-1].ContextMap()
+}
+
+// TestSmallFirstIndexPopulatedStoreTakesShadow characterizes today's route for
+// the plain case behind the small-first-index report: a few-file repository
+// indexed for the first time into a store that already holds another
+// repository is shadow-eligible and takes the in-memory shadow. The sibling's
+// rows survive the drain, and the new repository's rows land.
+func TestSmallFirstIndexPopulatedStoreTakesShadow(t *testing.T) {
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "1000000")
+	t.Setenv("GORTEX_SHADOW_MAX_BYTES", "1073741824")
+
+	store := builderOpenStore(t, "populated-small-first-index")
+	indexForShadowDecision(t, store, "bigrepo", writeShadowFixtureRepo(t, "Big", 40))
+	siblingNodes := store.NodeCount()
+	require.Positive(t, siblingNodes, "the sibling repository must populate the store")
+
+	logs := indexForShadowDecision(t, store, "smallrepo", writeShadowFixtureRepo(t, "Small", 4))
+	decision := lastLogFields(t, logs, shadowDecisionMessage)
+	require.Equal(t, true, decision["first_index"], "decision: %#v", decision)
+	require.Equal(t, true, decision["below_shadow_max"], "decision: %#v", decision)
+	require.Equal(t, true, decision["below_shadow_bytes"], "decision: %#v", decision)
+	require.Equal(t, true, decision["shadow_taken"],
+		"a small first index into a populated store takes the shadow: %#v", decision)
+	require.Empty(t, logs.FilterMessage(shadowSkipMessage).All(), "no bounded-RAM skip on the shadow route")
+
+	var bigSeen, smallSeen bool
+	for _, n := range store.AllNodes() {
+		switch {
+		case strings.Contains(n.ID, "BigFunc"):
+			bigSeen = true
+		case strings.Contains(n.ID, "SmallFunc"):
+			smallSeen = true
+		}
+	}
+	require.True(t, bigSeen, "the sibling repository's rows survive the shadow drain")
+	require.True(t, smallSeen, "the small repository's rows land")
+	require.Greater(t, store.NodeCount(), siblingNodes, "the small repository adds rows")
+}
