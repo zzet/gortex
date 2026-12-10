@@ -316,11 +316,8 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 				fields := strings.Fields(name)
 				seen.add(fields[len(fields)-1])
 			}
-			// Ubuntu and macOS give the CLI and bench packages a separate budget.
+			// Every target gives the CLI and bench packages a separate budget.
 			splitJob := row.Partition == "rest-cli-bench"
-			if target == "windows-latest" {
-				splitJob = row.Partition == "rest"
-			}
 			for _, owned := range []string{"rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"} {
 				if _, ran := report.Durations[owned]; ran != splitJob {
 					t.Fatalf("%s %s: %s has the wrong owner: %v", manifest.Mode, row.Partition, owned, report.Durations)
@@ -357,7 +354,7 @@ func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	m.Packages[target] = []string{}
 	path := writeManifest(t, f, m)
 	var out bytes.Buffer
-	report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: "rest", SelectionFile: path, Target: target, Workers: 2, Env: fixtureEnv(), Output: &out})
+	report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: "rest", SelectionFile: path, Target: target, Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: &out})
 	if err == nil || !strings.Contains(err.Error(), "integrity") || report.Scratch != "" || strings.Contains(out.String(), "partition rest:") {
 		t.Fatalf("corrupt manifest reached execution: %v %s", err, &out)
 	}
@@ -467,7 +464,7 @@ func TestRunnerWorkflowRowsSupportDynamicAndLegacyLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
+	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: rest-cli-bench}, {os: windows-latest, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
 		rows, err := WorkflowRows(text, p)
 		if err != nil {
 			t.Fatal(err)

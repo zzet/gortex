@@ -118,6 +118,26 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("dotenv_template_files_follow_dotenv_version", func(t *testing.T) {
+		// .env.example and other .env.* files take their extension from the
+		// suffix, yet they are dotenv files: a dotenv bump must re-extract
+		// them like .env and prod.env.
+		want := merkleSaltFor("svc/.env")
+		for _, path := range []string{"svc/.env", "svc/.env.example", "svc/.env.local", "deploy/prod.env"} {
+			if got := ExtractorLangForFile(path); got != "dotenv" {
+				t.Errorf("ExtractorLangForFile(%s) = %q, want dotenv", path, got)
+			}
+			if got := merkleSaltFor(path); got != want {
+				t.Errorf("merkleSaltFor(%s) = %q, want %q", path, got, want)
+			}
+		}
+		for _, path := range []string{"config.yaml.example", "docs/env.example"} {
+			if got := ExtractorLangForFile(path); got == "dotenv" {
+				t.Errorf("ExtractorLangForFile(%s) = dotenv, want no dotenv tracking", path)
+			}
+		}
+	})
+
 	t.Run("orgmode_relative_file_link_upgrade", func(t *testing.T) {
 		if got := ExtractorLangForFile("notes/plan.org"); got != "orgmode" {
 			t.Fatalf("ExtractorLangForFile(notes/plan.org) = %q, want orgmode", got)
@@ -312,7 +332,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
-		for path, want := range map[string]string{"model.js": policySalt + "|javascript@5", "model.ts": policySalt + "|typescript@10", "model.py": policySalt + "|python@3", "index.htm": policySalt + "|html@2"} {
+		for path, want := range map[string]string{"model.js": policySalt + "|javascript@6", "model.ts": policySalt + "|typescript@11", "model.py": policySalt + "|python@4", "index.htm": policySalt + "|html@2"} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}

@@ -16,7 +16,7 @@ import (
 
 // The files in testdata/linked-full-ack are wire shapes, re-indented only:
 //   - smoke-linked-ack.json: a linked checkout's edit.file ACK under the
-//     default full ACK policy, from a live linked-worktree run. It returned
+//     full ACK policy (the default when it was captured), from a live linked-worktree run. It returned
 //     before the checkout's queued publication (reindex_pending, graph_status
 //     pending) and names the checkout in its freshness view.
 //   - smoke-linked-receipt.json: that edit's first receipt that read fresh.

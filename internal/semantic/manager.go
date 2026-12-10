@@ -42,6 +42,12 @@ type LSPRouter interface {
 	// over higher). Pure metadata read — no spawn.
 	SpecPriority(name string) int
 
+	// SpecBuildTrustOff reports whether the named spec runs the project's
+	// build and the user has not turned it on for workspace, so the router
+	// would refuse to start it there. Pure read, no spawn. EnrichAll
+	// arbitration gives the language to the next spec instead.
+	SpecBuildTrustOff(name, workspace string) bool
+
 	// ProviderForSpec lazy-spawns and returns the LSP provider for
 	// the given spec name as a semantic.Provider. Returns an error
 	// if the spec is not enabled or its command is not on PATH.
@@ -137,6 +143,12 @@ type Manager struct {
 	closeOnce       sync.Once
 	closeDone       chan struct{}
 	closeErr        error
+
+	// startupExportSlot admits one startup export preparation at a time,
+	// across every repository. It is separate from any provider's compiler
+	// admission, so watcher and edit loads never queue behind a cold compile.
+	startupExportOnce sync.Once
+	startupExportSlot chan struct{}
 }
 
 // NewManager creates a Manager from configuration.
@@ -520,8 +532,8 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 	// demand.
 	if m.config.EagerLSP && m.lspRouter != nil && !opts.CommittedTreeOnly {
 		// Pre-pass: pure metadata, no spawn.
-		bestSpec := make(map[string]string) // language → winning spec name
-		bestPrio := make(map[string]int)
+		candidates := make(map[string][]string) // language → spec names, winner first
+		prios := make(map[string]int)
 		for _, name := range m.lspRouter.EnabledSpecNames() {
 			if !m.lspRouter.SpecAvailable(name) {
 				continue
@@ -530,6 +542,7 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 			if cfgPrio, ok := m.configPriorityFor(name); ok {
 				prio = cfgPrio
 			}
+			prios[name] = prio
 			for _, lang := range m.lspRouter.SpecLanguages(name) {
 				if _, eagerCovered := langProviders[lang]; eagerCovered {
 					continue
@@ -541,22 +554,41 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 				if gateOnPresence && !present[lang] {
 					continue
 				}
-				cur, exists := bestSpec[lang]
-				if !exists || prio < bestPrio[lang] || (prio == bestPrio[lang] && name < cur) {
-					bestSpec[lang] = name
-					bestPrio[lang] = prio
-				}
+				candidates[lang] = append(candidates[lang], name)
 			}
 		}
-		// One spec may win multiple languages — dedup so Enrich runs
-		// once per spec, not once per (spec, language) pair.
-		runOrder := make([]string, 0)
-		seenSpec := make(map[string]bool)
-		for _, name := range bestSpec {
-			if seenSpec[name] {
-				continue
+		for _, names := range candidates {
+			sort.Slice(names, func(i, j int) bool {
+				if prios[names[i]] != prios[names[j]] {
+					return prios[names[i]] < prios[names[j]]
+				}
+				return names[i] < names[j]
+			})
+		}
+		// Each repo takes, per language, the first candidate the build trust
+		// gate lets start in that repo: a server the user has not turned on
+		// there would be refused, which left the language with no server. When
+		// every candidate is refused the winner stays, so its refusal is
+		// reported. One spec may win multiple languages; the per-spec repo
+		// set dedups so Enrich runs once per (spec, repo), not per language.
+		reposBySpec := make(map[string]map[string]bool)
+		for repoName, repoRoot := range roots {
+			for _, names := range candidates {
+				name := names[0]
+				for _, candidate := range names {
+					if !m.lspRouter.SpecBuildTrustOff(candidate, repoRoot) {
+						name = candidate
+						break
+					}
+				}
+				if reposBySpec[name] == nil {
+					reposBySpec[name] = make(map[string]bool)
+				}
+				reposBySpec[name][repoName] = true
 			}
-			seenSpec[name] = true
+		}
+		runOrder := make([]string, 0, len(reposBySpec))
+		for name := range reposBySpec {
 			runOrder = append(runOrder, name)
 		}
 		sort.Strings(runOrder)
@@ -565,6 +597,9 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 			// one shared default-workspace provider, so concurrent cross-repo
 			// enrichment never shares a single LSP connection or document cache.
 			for _, repoName := range sortedRootNames(roots, nodeCounts) {
+				if !reposBySpec[name][repoName] {
+					continue
+				}
 				repoRoot := roots[repoName]
 				provider, err := m.lspRouter.ProviderForSpecWorkspace(name, repoRoot)
 				if err != nil {
@@ -1552,6 +1587,28 @@ func (m *Manager) EnrichFilesWithin(parent context.Context, g graph.Store, repoP
 // callers that already own a tighter deadline can pass it here without it
 // being replaced by a Background root.
 func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
+	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, false)
+}
+
+// startupFileExportTimeout bounds the export-preparation stage of a startup
+// file pass. A cold build cache compiles the whole dependency closure of the
+// changed packages there, which can take minutes on a large repository.
+const startupFileExportTimeout = 480 * time.Second
+
+// EnrichStartupFilesContext is the daemon-startup form of EnrichFiles. When the
+// primary provider implements FileBatchExportPreparer it first prepares the
+// file batch's compiled exports (one repository at a time, each with its own
+// startupFileExportTimeout once its turn comes), and only then starts the
+// semantic.timeout_seconds deadline for the binding pass. Without that split,
+// the binding deadline also had to cover a cold `go list -export` compile, and
+// the startup pass stopped partial. ctx bounds the whole pass, including the
+// wait for a preparation turn; it should carry no binding deadline of its own:
+// this method adds it.
+func (m *Manager) EnrichStartupFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
+	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, true)
+}
+
+func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string, startup bool) (*EnrichResult, error) {
 	if !m.config.Enabled || language == "" || len(filePaths) == 0 {
 		return nil, nil
 	}
@@ -1582,6 +1639,21 @@ func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	}
 	sort.Strings(files)
 
+	var primaryProvider Provider
+	if provider, ok := m.selectProviders()[language]; ok && provider.Available() {
+		primaryProvider = provider
+	}
+	if startup {
+		if err := m.prepareStartupFileExports(ctx, primaryProvider, repoPrefix, repoRoot, language, files); err != nil {
+			return nil, err
+		}
+		if m.config.TimeoutSeconds > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(m.config.TimeoutSeconds)*time.Second)
+			defer cancel()
+		}
+	}
+
 	// Entry points without a context cannot observe a withdrawn fence, so
 	// they run inside it and a withdrawal waits for them.
 	run := func(provider Provider) (*EnrichResult, error) {
@@ -1609,11 +1681,10 @@ func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPre
 		})
 	}
 
-	langProviders := m.selectProviders()
 	var primary *EnrichResult
 	var primaryErr error
-	if provider, ok := langProviders[language]; ok && provider.Available() {
-		primary, primaryErr = run(provider)
+	if primaryProvider != nil {
+		primary, primaryErr = run(primaryProvider)
 	}
 
 	// Supplemental providers preserve EnrichAll parity. Each receives one
@@ -1648,6 +1719,54 @@ func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	}
 
 	return primary, primaryErr
+}
+
+// prepareStartupFileExports runs the export-preparation stage of a startup file
+// pass. It waits for the manager's startup export slot under ctx alone, so a
+// repository queued behind another one's cold compile keeps its full
+// preparation window, then prepares under startupFileExportTimeout. It takes no
+// provider compiler admission: the binding stage takes that afterwards, as any
+// file pass does. A provider without the capability is a no-op.
+func (m *Manager) prepareStartupFileExports(ctx context.Context, provider Provider, repoPrefix, repoRoot, language string, files []string) error {
+	preparer, ok := provider.(FileBatchExportPreparer)
+	if !ok {
+		return nil
+	}
+	slot := m.startupExportGate()
+	queued := time.Now()
+	select {
+	case slot <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("prepare file exports: %w", ctx.Err())
+	}
+	defer func() { <-slot }()
+	wait := time.Since(queued)
+
+	prepareCtx, cancel := context.WithTimeout(ctx, startupFileExportTimeout)
+	defer cancel()
+	started := time.Now()
+	err := preparer.PrepareFileExportsContext(prepareCtx, repoPrefix, repoRoot, files)
+	if err == nil {
+		// A preparer that returns nil after its deadline did not finish.
+		err = prepareCtx.Err()
+	}
+	m.logger.Info("semantic startup export preparation",
+		zap.String("provider", provider.Name()),
+		zap.String("language", language),
+		zap.Int("files", len(files)),
+		zap.Duration("slot_wait", wait),
+		zap.Duration("elapsed", time.Since(started)),
+		zap.Error(err),
+	)
+	if err != nil {
+		return fmt.Errorf("prepare file exports: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) startupExportGate() chan struct{} {
+	m.startupExportOnce.Do(func() { m.startupExportSlot = make(chan struct{}, 1) })
+	return m.startupExportSlot
 }
 
 // selectProviders returns the highest-priority available provider per language.

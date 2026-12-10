@@ -19,7 +19,7 @@ push to `main`, which leaves out two pieces:
 - the macOS `indexer-race` job. Its watcher tests still run natively on macOS
   in the indexer shards, and under the race detector on Linux;
 - the bench harness packages under `bench/`. `cmd/gortex` still runs in
-  `rest-cli-bench` (Ubuntu, macOS) or `rest` (Windows).
+  `rest-cli-bench`.
 
 These run in the **nightly** scheduled run (03:17 UTC on `main`), in manual
 `workflow_dispatch` runs, on PRs labelled **`ci:full`**, and whenever
@@ -178,11 +178,13 @@ The default is a 35-minute internal test budget inside a 45-minute job limit.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
 internally and 65 minutes overall. Cold compilation can exhaust the default
 budget before watcher test discovery or leave too little time for MCP retries.
-On Ubuntu and macOS, `rest-cli-bench` gives `cmd/gortex` and every package
-under `bench/` a budget separate from `rest`. Windows runs them in `rest`.
+On every target, `rest-cli-bench` gives `cmd/gortex` and every package under
+`bench/` a budget separate from `rest`. On Windows, `cmd/gortex` alone takes
+about seven minutes and the rest of `rest` about 26, so sharing one budget left
+almost no room for a rerun.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
-layout is 18 test jobs; a plain push to `main` runs 17 (no `indexer-race`),
-and a pull request that leaves macOS out runs at most 11.
+layout is 19 test jobs; a plain push to `main` runs 18 (no `indexer-race`),
+and a pull request that leaves macOS out runs at most 12.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
