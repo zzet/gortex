@@ -354,7 +354,7 @@ func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	m.Packages[target] = []string{}
 	path := writeManifest(t, f, m)
 	var out bytes.Buffer
-	report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: "rest", SelectionFile: path, Target: target, Workers: 2, Env: fixtureEnv(), Output: &out})
+	report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: "rest", SelectionFile: path, Target: target, Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: &out})
 	if err == nil || !strings.Contains(err.Error(), "integrity") || report.Scratch != "" || strings.Contains(out.String(), "partition rest:") {
 		t.Fatalf("corrupt manifest reached execution: %v %s", err, &out)
 	}

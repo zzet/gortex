@@ -154,9 +154,6 @@ func TestRunnerPushSkipsTheBenchHarnessAndDeepRunsRunIt(t *testing.T) {
 	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
 	head := f.commit()
 	partition := restCLIBenchPartition
-	if runtime.GOOS == "windows" {
-		partition = "rest"
-	}
 	const cliTest, benchTest = "rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"
 	for _, tc := range []struct {
 		event string
