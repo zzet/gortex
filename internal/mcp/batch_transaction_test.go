@@ -687,6 +687,26 @@ func TestBatchGeneratedIDSurvivesDeadline(t *testing.T) {
 	}
 }
 
+func TestAtomicBatchPendingSettlerJoinsBackgroundDrain(t *testing.T) {
+	done := make(chan indexer.MutationResult, 1)
+	s := newAtomicBatchTestServer(t, mutationTestWatcher{done: done, generation: 7})
+	s.mutationReindexWait = 5 * time.Millisecond
+	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
+	receipt, err := s.runBatchTransaction(t.Context(), []batchEditItem{atomicFileEdit(path, "old", "new")}, "drained-settler")
+	require.NoError(t, err)
+	require.Equal(t, "pending", receipt.GraphStatus)
+	value, ok := s.batchTransactions.Load("drained-settler")
+	require.True(t, ok)
+	state := value.(*batchTransactionState)
+	require.True(t, state.ownsPublication(), "a live settler owns the pending ticket")
+
+	// Shutdown joins the settler, so no journal write can follow it. The
+	// journal stays pending and a replay with the same ID re-admits it.
+	s.DrainBackground()
+	require.False(t, state.ownsPublication(), "the settler outlived DrainBackground")
+	close(done)
+}
+
 func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *testing.T) {
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
