@@ -293,8 +293,6 @@ func releaseMemoryToOS(logger *zap.Logger, reason string) {
 	// quiet window, cooldown, and scheduler. Scheduling here avoids a
 	// stop-the-world GC on the warmup/janitor goroutine and guarantees that a
 	// new tool call or another background job postpones reclamation. The C
-	// trim is immediate and cheap, so it runs now: the glibc arenas hold
-	// freed tree-sitter/SQLite chunks that the Go side cannot see.
-	trimCMalloc()
+	// heap trim (malloc_trim_linux.go) runs in that same quiet window.
 	gortexmcp.ScheduleMemoryReleaseAfterBurst(logger, reason)
 }
