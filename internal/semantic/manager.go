@@ -42,6 +42,12 @@ type LSPRouter interface {
 	// over higher). Pure metadata read — no spawn.
 	SpecPriority(name string) int
 
+	// SpecBuildTrustOff reports whether the named spec runs the project's
+	// build and the user has not turned it on for workspace, so the router
+	// would refuse to start it there. Pure read, no spawn. EnrichAll
+	// arbitration gives the language to the next spec instead.
+	SpecBuildTrustOff(name, workspace string) bool
+
 	// ProviderForSpec lazy-spawns and returns the LSP provider for
 	// the given spec name as a semantic.Provider. Returns an error
 	// if the spec is not enabled or its command is not on PATH.
@@ -526,8 +532,8 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 	// demand.
 	if m.config.EagerLSP && m.lspRouter != nil && !opts.CommittedTreeOnly {
 		// Pre-pass: pure metadata, no spawn.
-		bestSpec := make(map[string]string) // language → winning spec name
-		bestPrio := make(map[string]int)
+		candidates := make(map[string][]string) // language → spec names, winner first
+		prios := make(map[string]int)
 		for _, name := range m.lspRouter.EnabledSpecNames() {
 			if !m.lspRouter.SpecAvailable(name) {
 				continue
@@ -536,6 +542,7 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 			if cfgPrio, ok := m.configPriorityFor(name); ok {
 				prio = cfgPrio
 			}
+			prios[name] = prio
 			for _, lang := range m.lspRouter.SpecLanguages(name) {
 				if _, eagerCovered := langProviders[lang]; eagerCovered {
 					continue
@@ -547,22 +554,41 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 				if gateOnPresence && !present[lang] {
 					continue
 				}
-				cur, exists := bestSpec[lang]
-				if !exists || prio < bestPrio[lang] || (prio == bestPrio[lang] && name < cur) {
-					bestSpec[lang] = name
-					bestPrio[lang] = prio
-				}
+				candidates[lang] = append(candidates[lang], name)
 			}
 		}
-		// One spec may win multiple languages — dedup so Enrich runs
-		// once per spec, not once per (spec, language) pair.
-		runOrder := make([]string, 0)
-		seenSpec := make(map[string]bool)
-		for _, name := range bestSpec {
-			if seenSpec[name] {
-				continue
+		for _, names := range candidates {
+			sort.Slice(names, func(i, j int) bool {
+				if prios[names[i]] != prios[names[j]] {
+					return prios[names[i]] < prios[names[j]]
+				}
+				return names[i] < names[j]
+			})
+		}
+		// Each repo takes, per language, the first candidate the build trust
+		// gate lets start in that repo: a server the user has not turned on
+		// there would be refused, which left the language with no server. When
+		// every candidate is refused the winner stays, so its refusal is
+		// reported. One spec may win multiple languages; the per-spec repo
+		// set dedups so Enrich runs once per (spec, repo), not per language.
+		reposBySpec := make(map[string]map[string]bool)
+		for repoName, repoRoot := range roots {
+			for _, names := range candidates {
+				name := names[0]
+				for _, candidate := range names {
+					if !m.lspRouter.SpecBuildTrustOff(candidate, repoRoot) {
+						name = candidate
+						break
+					}
+				}
+				if reposBySpec[name] == nil {
+					reposBySpec[name] = make(map[string]bool)
+				}
+				reposBySpec[name][repoName] = true
 			}
-			seenSpec[name] = true
+		}
+		runOrder := make([]string, 0, len(reposBySpec))
+		for name := range reposBySpec {
 			runOrder = append(runOrder, name)
 		}
 		sort.Strings(runOrder)
@@ -571,6 +597,9 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 			// one shared default-workspace provider, so concurrent cross-repo
 			// enrichment never shares a single LSP connection or document cache.
 			for _, repoName := range sortedRootNames(roots, nodeCounts) {
+				if !reposBySpec[name][repoName] {
+					continue
+				}
 				repoRoot := roots[repoName]
 				provider, err := m.lspRouter.ProviderForSpecWorkspace(name, repoRoot)
 				if err != nil {
