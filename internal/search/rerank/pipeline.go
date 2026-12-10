@@ -148,7 +148,7 @@ func (p *Pipeline) Rerank(query string, cands []*Candidate, ctx *Context) []*Can
 		// additive signal sum: a test file that out-scores the real
 		// implementation on shared vocabulary is pushed below it rather
 		// than merely nudged. 1.0 (no-op) for every non-test candidate.
-		c.Score = total * supportFileDemotion(c, ctx)
+		c.Score = total * supportFileDemotion(c, ctx) * bindingDemotion(query, c)
 	}
 
 	sort.SliceStable(cands, func(i, j int) bool {

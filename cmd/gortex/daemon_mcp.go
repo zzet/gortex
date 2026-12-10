@@ -400,7 +400,7 @@ func (d *mcpDispatcher) SessionStarted(sess *daemon.Session, write func([]byte) 
 		return
 	}
 	if err := d.srv.ConnectSession(sess.ID, write); err != nil {
-		d.logger.Debug("daemon: notification session unavailable",
+		d.logger.Warn("daemon: notification session unavailable",
 			zap.String("session_id", sess.ID), zap.Error(err))
 	}
 }
@@ -478,6 +478,11 @@ func checkoutAdmissionError(cwd string, inbound []byte, err error) []byte {
 		if pending.Root != "" {
 			data["path"] = pending.Root
 		}
+	}
+	var unsafeCWD *gortexmcp.UnsafeCWDAdmissionError
+	if errors.As(err, &unsafeCWD) {
+		data["reason"] = unsafeCWD.Reason
+		data["remedy"] = "start the session in a repository or a workspace folder"
 	}
 	out, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -580,6 +585,12 @@ func (d *mcpDispatcher) cwdReachableChecked(ctx context.Context, cwd string) (bo
 					reachable, err := probe(ctx, cwd)
 					if err != nil || reachable {
 						return err == nil && reachable, err
+					}
+				}
+				if reason := indexer.UnsafeIndexRootReason(cwd); reason != "" {
+					return false, &gortexmcp.UnsafeCWDAdmissionError{
+						Path:   cwd,
+						Reason: reason,
 					}
 				}
 				if instructions, known := gortexmcp.PendingAutomaticCheckoutInstructions(cwd, d.familyRoots()...); known {

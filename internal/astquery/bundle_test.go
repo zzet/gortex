@@ -1180,3 +1180,77 @@ func TestRunBundle_BoundaryConditions(t *testing.T) {
 		assert.Equal(t, 1, res[2].Result.Total)
 	})
 }
+
+func TestRunBundle_InMemorySourceParseErrorsAndUncappedErrorPaths(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("single_parse_in_memory_and_non_nil_empty_source", func(t *testing.T) {
+		reviewDets := DetectorsByCategory(CategoryReview)
+		names := make([]string, len(reviewDets))
+		for i, d := range reviewDets {
+			names[i] = d.Name
+		}
+		src := []byte("package p\n\nfunc F(v any) string {\n\ts := v.(string)\n\treturn s\n}\n")
+		before := parser.ParseCount()
+		res, err := RunBundle(ctx, BundleOptions{
+			Detectors: names,
+			Targets: []Target{
+				{
+					AbsPath:   "/inmem/a.go",
+					GraphPath: "\x00t:0",
+					Language:  "go",
+					Source:    src,
+				},
+				{
+					AbsPath:   "/inmem/empty.go",
+					GraphPath: "\x00t:1",
+					Language:  "go",
+					Source:    []byte{},
+				},
+			},
+			ExcludeTests: true,
+			Concurrency:  1,
+		})
+		after := parser.ParseCount()
+		require.NoError(t, err)
+		assert.Equal(t, uint64(2), after-before, "each Go in-memory target parses exactly once across all review detectors")
+
+		var found bool
+		for _, dr := range res {
+			require.NoError(t, dr.Err)
+			assert.Empty(t, dr.Result.ErrorPaths)
+			assert.Empty(t, dr.Result.ParseErrors)
+			for _, m := range dr.Result.Matches {
+				if m.Detector == "go-unchecked-type-assertion" && m.File == "\x00t:0" {
+					found = true
+				}
+			}
+		}
+		assert.True(t, found)
+	})
+
+	t.Run("uncapped_error_paths_and_parse_errors_with_capped_errors", func(t *testing.T) {
+		broken := []byte("package p\nfunc F(v any) {\n\ts := v.(string)\n\tfunc ???\n}\n")
+		targets := []Target{
+			{AbsPath: "/e4.go", GraphPath: "e4.go", Language: "go", Source: []byte{0, 1}},
+			{AbsPath: "/e1.go", GraphPath: "e1.go", Language: "go", Source: []byte{0, 2}},
+			{AbsPath: "/e3.go", GraphPath: "e3.go", Language: "go", Source: []byte{0, 3}},
+			{AbsPath: "/e2.go", GraphPath: "e2.go", Language: "go", Source: []byte{0, 4}},
+			{AbsPath: "/broken.go", GraphPath: "broken.go", Language: "go", Source: broken},
+		}
+		res, err := RunBundle(ctx, BundleOptions{
+			Detectors:   []string{"go-unchecked-type-assertion", "go-inverted-err-check"},
+			Targets:     targets,
+			Concurrency: 2,
+		})
+		require.NoError(t, err)
+		require.Len(t, res, 2)
+		for _, dr := range res {
+			require.NoError(t, dr.Err)
+			assert.Len(t, dr.Result.Errors, 2, "Errors must remain capped at Concurrency")
+			assert.Equal(t, []string{"e1.go", "e2.go", "e3.go", "e4.go"}, dr.Result.ErrorPaths, "ErrorPaths must be uncapped and sorted")
+			assert.Equal(t, []string{"broken.go"}, dr.Result.ParseErrors, "ParseErrors must record syntax-broken targets")
+		}
+		assert.NotEmpty(t, res[0].Result.Matches, "recovered matches on syntax-broken target must still surface")
+	})
+}

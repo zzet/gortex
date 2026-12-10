@@ -160,6 +160,8 @@ type checkoutHeadIdentity struct {
 	commit string
 }
 type CheckoutLifecycle struct {
+	bareOwnerFences      bareOwnerFences
+	bareOwnerRecoveryMu  sync.Mutex
 	mutationRefusalMu    sync.Mutex
 	mutationRefusals     map[string]*checkoutMutationRefusalSlot
 	mutationRefusalEpoch uint64
@@ -181,6 +183,7 @@ type CheckoutLifecycle struct {
 	// Owner registration and closure share this lock; serving acquisition is
 	// registry-only and always precedes the reader's catalog snapshot.
 	repositoryAdmissionMu       sync.Mutex
+	bareOwnerAdmissions         map[string]*bareOwnerFence
 	repositoryOwners            map[string]graphview.RepositoryOwner
 	repositoryClosing           map[string]*graphview.RepositoryDrain
 	repositoryAdmissionsClosed  bool
@@ -197,6 +200,9 @@ type CheckoutLifecycle struct {
 	buildingRecoveryCutoff int64
 	// idle records checkout use for the idle release (checkout_idle_release.go).
 	idle idleCheckoutState
+	// retainedSweep tracks the throttling state for evictRetainedCoordinatorLayers
+	// (checkout_retained_budget.go).
+	retainedSweep retainedLayerSweepState
 
 	// observationMu bounds and coalesces first-request metadata work. Jobs
 	// belong to this lifecycle, not whichever request first waits for them.
@@ -223,6 +229,12 @@ type CheckoutLifecycle struct {
 	// familyRetryBarrier runs after a fired retry is admitted and counted.
 	// It is a deterministic shutdown test seam; nil in production.
 	familyRetryBarrier func()
+	// bareOwnerRetry re-runs owner transfer recovery after a failure an operator need not fix.
+	bareOwnerRetry       *time.Timer
+	bareOwnerRetryStep   int
+	bareOwnerRetryArm    uint64
+	bareOwnerRetryDelays []time.Duration // test seam; nil means defaultBareOwnerRetryDelays
+	bareOwnerRebuilt     func()          // test seam between the rebuild and its recheck; nil in production
 
 	// prewarmDeferral holds back first pre-warms while the startup
 	// correction is pending (edit_delta_stack_prewarm.go).
@@ -523,6 +535,16 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 		return l, nil
 	}
 	l.catalog = provider.Catalog()
+	if l.catalog != nil {
+		records, err := l.catalog.ListPendingBareOwnerTransitions(context.Background())
+		if err != nil {
+			cancelTransitions()
+			return nil, fmt.Errorf("restore bare-root admission fences: %w", err)
+		}
+		for _, record := range records {
+			l.setBareOwnerTransition(record)
+		}
+	}
 	// The coordinators build, publish, route and retire payload generations,
 	// all of which are store operations rather than catalog ones. A backend
 	// that answers with a catalog but is not the SQLite store keeps every
@@ -584,6 +606,23 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 func (l *CheckoutLifecycle) dedicatedBaseAdopted(event store_sqlite.DedicatedBaseAdoptionEvent) {
 	if l == nil || !event.Advanced() {
 		return
+	}
+	// The family's own committed base is now published: admit its builds even
+	// while the global warmup latch is closed. This fires the admission channel
+	// any deferred coordinator in the family is waiting on, so a worktree whose
+	// base just landed is served without waiting for unrelated families.
+	//
+	// Only the family's CURRENT primary base makes its base servable. A
+	// secondary graph can adopt first (a configured secondary checkout queued
+	// ahead of its unpublished primary); marking the whole family ready on that
+	// event would let a worktree compose over the primary's generation-zero
+	// fallback and serve another checkout's uncommitted content. Gate the mark
+	// on the adopted graph being the primary base, matching the catalog seed.
+	// The epoch is read before the catalog: if SetPrimary replaces the primary
+	// after this read, its reset bumps the epoch and the stale mark is refused.
+	epoch := l.buildGate().FamilyReadinessEpoch(event.FamilyID)
+	if graph, found, err := l.catalog.GetDedicatedGraph(context.Background(), event.GraphID); err == nil && found && graph.IsPrimaryBase {
+		l.buildGate().MarkFamilyReady(event.FamilyID, epoch)
 	}
 	reason := fmt.Sprintf("committed base of %s advanced to generation %d",
 		event.GraphID, event.Adoption.GenerationID)
@@ -1704,6 +1743,8 @@ type ReloadResult struct {
 	// Refreshed is the number of tracked repositories whose per-repo config
 	// was re-read.
 	Refreshed int
+	// Errors lists registration and owner-transfer failures that did not abort the reload.
+	Errors []string
 }
 
 // ApplyReload brings the tracked set in line with the configuration file.
@@ -1742,9 +1783,24 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		}
 	}
 
-	wanted := map[string]bool{}
+	wanted, migrationErr := l.RecoverPublishedBareOwners(ctx)
+	if wanted == nil {
+		return out, migrationErr
+	}
+	var reloadErrs []error
+	if migrationErr != nil {
+		reloadErrs = append(reloadErrs, migrationErr)
+	}
+	pending := make(map[string]bool, len(wanted))
+	for prefix := range wanted {
+		pending[prefix] = true
+		out.Pending++
+	}
 	configured := l.cfgMgr.Global().ReposSnapshot()
 	for i, entry := range configured {
+		if pending[config.ResolvePrefix(entry)] {
+			continue
+		}
 		// A configured bare repository root is tracked as its HEAD worktree
 		// under the bare entry's prefix — the same mapping warmup and
 		// registration apply. One that cannot be mapped right now keeps the
@@ -1767,16 +1823,18 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			wanted[prefix] = true
 			continue
 		}
+		wanted[config.ResolvePrefix(entry)] = true
 		res, err := l.Register(ctx, entry, TrackSourceConfig)
-		if err != nil {
+		if res.Prefix != "" {
+			wanted[res.Prefix] = true
+		}
+		if err = errors.Join(err, res.CatalogErr); err != nil {
+			reloadErrs = append(reloadErrs, err)
 			l.logger.Warn("reload: track failed",
 				zap.String("path", entry.Path), zap.Error(err))
 			continue
 		}
 		out.Added++
-		if res.Prefix != "" {
-			wanted[res.Prefix] = true
-		}
 	}
 
 	for prefix, meta := range l.mi.AllMetadata() {
@@ -1835,6 +1893,9 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		default:
 			out.Removed++
 		}
+	}
+	for _, err := range reloadErrs {
+		out.Errors = append(out.Errors, err.Error())
 	}
 	return out, nil
 }
@@ -2838,6 +2899,7 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		Logger:           l.logger,
 		Gate:             l.buildGate(),
 		ContractAnalysis: l.contractAnalysis.Load(),
+		now:              l.clock,
 		// The on-demand half of the committed-base consumer gate. This
 		// coordinator IS a consumer — it is built for a ready automatic
 		// checkout, which is what dedicatedBaseConsumers counts — so the
@@ -3385,6 +3447,9 @@ func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
 	}
 	added := make([]int64, 0, len(generations))
 	l.coordMu.Lock()
+	if l.owed == nil {
+		l.owed = make(map[int64]struct{}, len(generations))
+	}
 	for _, generationID := range generations {
 		if generationID <= 0 {
 			continue
@@ -3500,6 +3565,7 @@ func (l *CheckoutLifecycle) Cancel() {
 			retry.timer.Stop()
 			delete(l.familyRetries, familyID)
 		}
+		l.stopBareOwnerRetryLocked()
 		l.retryMu.Unlock()
 		l.coordMu.Lock()
 		l.coordinatorClosing = true
@@ -3554,6 +3620,7 @@ func (l *CheckoutLifecycle) Close() error {
 		retry.timer.Stop()
 		delete(l.familyRetries, familyID)
 	}
+	l.stopBareOwnerRetryLocked()
 	l.retryMu.Unlock()
 	l.retryWG.Wait()
 
@@ -4425,6 +4492,14 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 		return nil
 	}
 	var errs []error
+	pending, migrationErr := l.RecoverPublishedBareOwners(ctx)
+	if migrationErr != nil {
+		if pending == nil {
+			seedErr = migrationErr
+			return seedErr
+		}
+		errs = append(errs, migrationErr)
+	}
 	started := stageStarted("restore_repository_admissions")
 	if err := l.restoreRepositoryAdmissions(ctx); err != nil {
 		stageCompleted("restore_repository_admissions", started, err)
@@ -4470,7 +4545,7 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 				abs = entry.Path
 			}
 			prefix := entry.Name
-			if prefix == "" {
+			if prefix == "" || pending[prefix] {
 				continue
 			}
 			if l.RepositoryAdmissionClosed(prefix) {
@@ -4578,7 +4653,7 @@ func (h cleanupHooks) PurgeCheckoutLayers(ctx context.Context, checkoutID, _ str
 	if prefix == "" {
 		return nil
 	}
-	h.l.detachWatcherContext(ctx, prefix)
+	_ = h.l.detachWatcherContext(ctx, prefix)
 	return nil
 }
 
@@ -4677,7 +4752,7 @@ func (l *CheckoutLifecycle) evictRepoChecked(
 	// workspace is unreadable, and the siblings that just lost a cohort member
 	// would then never be told.
 	workspaceID := l.workspaceForPrefix(prefix)
-	l.detachWatcherContext(ctx, prefix)
+	_ = l.detachWatcherContext(ctx, prefix)
 	finalize := l.repositoryConfigFinalizer(rootPath, cause)
 	nodesRemoved, edgesRemoved, err = l.mi.purgeRepoChecked(ctx, prefix, finalize)
 	l.notifyRepositoryEvicted(prefix, workspaceID)
@@ -4703,7 +4778,7 @@ func (l *CheckoutLifecycle) finishCommittedRepositoryUntrack(
 	ctx = context.WithoutCancel(ctx)
 	prefix := a.expected.prefix
 	workspaceID := l.workspaceForPrefix(prefix)
-	stopWatcher := func() { l.detachWatcherContext(ctx, prefix) }
+	stopWatcher := func() { _ = l.detachWatcherContext(ctx, prefix) }
 	finalize := l.repositoryConfigFinalizer(a.expected.root, reconcile.CauseUntrack)
 	nodes, edges, err := l.mi.untrackRepoWithOwner(ctx, prefix, true, finalize, false, &a.expected, stopWatcher, &payload)
 	l.notifyRepositoryEvicted(prefix, workspaceID)
@@ -4780,13 +4855,13 @@ func (l *CheckoutLifecycle) attachWatcherContext(ctx context.Context, prefix str
 // is not an error worth reporting: every teardown path calls it, and the
 // second call is the idempotent one.
 func (l *CheckoutLifecycle) detachWatcher(prefix string) {
-	l.detachWatcherContext(context.Background(), prefix)
+	_ = l.detachWatcherContext(context.Background(), prefix)
 }
 
-func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix string) {
+func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix string) error {
 	watcher := l.watcher()
 	if watcher == nil || prefix == "" {
-		return
+		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -4801,6 +4876,7 @@ func (l *CheckoutLifecycle) detachWatcherContext(ctx context.Context, prefix str
 		l.logger.Debug("checkout lifecycle: detach watcher",
 			zap.String("prefix", prefix), zap.Error(err))
 	}
+	return err
 }
 
 // saveConfig is the best-effort flush used by background maintenance.

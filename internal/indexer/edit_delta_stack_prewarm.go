@@ -136,31 +136,54 @@ func prewarmScanRow(scan, repoPrefix string) bool {
 
 // editDeltaInflight single-flights the whole-repository reads the pre-warm
 // and a delta may both start: the second waits for the first's answer.
-var editDeltaInflight sync.Map // key -> chan struct{}
+var editDeltaInflight sync.Map // key -> *inflightCall
 
-// singleFlight runs load unless another caller is running it for key, in
-// which case it waits for that one; ready reports whether the answer is
-// already kept (then nothing runs).
-func singleFlight(key string, ready func() bool, load func()) {
+type inflightCall struct {
+	done   chan struct{}
+	val    any
+	hasVal bool
+}
+
+// singleFlightValue runs load unless another caller is running it for key, in
+// which case it waits and receives the leader's value directly (even when
+// caching is disabled or full). If the leader panics before publishing a value,
+// waiters retry cleanly.
+func singleFlightValue[T any](key string, get func() (T, bool), load func() T) T {
 	for {
-		if ready() {
-			return
+		if v, ok := get(); ok {
+			return v
 		}
-		done := make(chan struct{})
-		if other, running := editDeltaInflight.LoadOrStore(key, done); running {
-			<-other.(chan struct{})
-			continue
+		call := &inflightCall{done: make(chan struct{})}
+		if existing, running := editDeltaInflight.LoadOrStore(key, call); running {
+			other := existing.(*inflightCall)
+			<-other.done
+			if !other.hasVal {
+				continue
+			}
+			if other.val == nil {
+				var zero T
+				return zero
+			}
+			return other.val.(T)
 		}
+		var res T
 		func() {
 			defer func() {
 				editDeltaInflight.Delete(key)
-				close(done)
+				close(call.done)
 			}()
-			if !ready() {
-				load()
+			if v, ok := get(); ok {
+				call.val = v
+				call.hasVal = true
+				res = v
+				return
 			}
+			v := load()
+			call.val = v
+			call.hasVal = true
+			res = v
 		}()
-		return
+		return res
 	}
 }
 
@@ -169,7 +192,7 @@ func singleFlight(key string, ready func() bool, load func()) {
 // The warm holds the generation's view (a lease on its ancestry) only for one
 // unit of work at a time, never across its steps or while it waits.
 func (c *CheckoutCoordinator) prewarmEditDeltaStackOnce(commitGeneration int64) {
-	if c == nil || c.builder == nil || c.builder.Store == nil || commitGeneration <= 0 {
+	if c == nil || c.builder == nil || c.builder.Store == nil || commitGeneration <= 0 || editDeltaBudget.Limit() <= 0 {
 		return
 	}
 	c.prewarmCommitGeneration.Store(commitGeneration)
@@ -224,7 +247,7 @@ func (c *CheckoutCoordinator) prewarmEditDeltaStackOnce(commitGeneration int64) 
 		// a new stack and is warmed again, and one it did not change keeps
 		// its warm caches.
 		marker := c.checkoutID + "\x00" + strconv.FormatInt(commitGeneration, 10) + "\x00" + stackKey
-		if _, already := editDeltaPrewarmed.LoadOrStore(marker, struct{}{}); already {
+		if !admitEditDeltaPrewarmMarker(marker, stackKey, c.builder.Store) {
 			return
 		}
 		head := prewarmHead{root: c.root, sha: gitHeadCommit(ctx, c.root)}
@@ -233,6 +256,26 @@ func (c *CheckoutCoordinator) prewarmEditDeltaStackOnce(commitGeneration int64) 
 			c.prewarmState.forget()
 		}
 	}()
+}
+
+// admitEditDeltaPrewarmMarker records a stack's prewarm marker; false when it
+// is already recorded, store has closed or the stack is invalidated. The
+// markers are a sync.Map with no lock to check under, so the check follows
+// the store: an invalidation recorded after the check ranges over the map
+// after the marker is in it, and one recorded before is seen by the check.
+func admitEditDeltaPrewarmMarker(marker, stackKey string, store any) bool {
+	if !editDeltaStoreLive(store) {
+		return false
+	}
+	meta := parseEditDeltaKeyMeta(stackKey)
+	if _, already := editDeltaPrewarmed.LoadOrStore(marker, meta); already {
+		return false
+	}
+	if editDeltaMetaInvalidated(meta) {
+		editDeltaPrewarmed.Delete(marker)
+		return false
+	}
+	return true
 }
 
 // prewarmState is what a coordinator's last pre-warm decision saw: the
@@ -369,10 +412,22 @@ type prewarmHead struct {
 	root, sha string
 }
 
+func prewarmBudgetExceeded(key string, cache *graph.BaseProjectionCache) bool {
+	limit := editDeltaBudget.Limit()
+	if limit <= 0 || cache == nil || cache.Detached() || cache.MaxBytes() <= 0 {
+		return true
+	}
+	maxB := cache.MaxBytes()
+	if editDeltaStackBytes(key) >= maxB-maxB/4 {
+		return true
+	}
+	return editDeltaBudget.Remaining() <= prewarmReserveBytes(limit)
+}
+
 // prewarmEditDeltaStack is PrewarmEditDeltaStack with the checkout's HEAD,
 // whose content the likely files' prior fingerprints are read from.
 func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, open func(context.Context) (LayerBase, func(), error), repoPrefix, workspaceID, projectID string, likely []string, head prewarmHead) bool {
-	if b == nil || open == nil || repoPrefix == "" {
+	if b == nil || open == nil || repoPrefix == "" || editDeltaBudget.Limit() <= 0 {
 		return false
 	}
 	defer registerEditCycleSource(b)()
@@ -382,9 +437,25 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 	// layerRows counts the rows the pre-warm's reads took from the stack's
 	// generation layers, logged per step (rows per warm-up).
 	var layerRows int
+	var goFiles, files, likelyFiles []string
+	budgetCapped := false
+	budgetStop := func() bool {
+		if budgetCapped || prewarmBudgetExceeded(key, cache) {
+			budgetCapped = true
+			return true
+		}
+		return false
+	}
 	// with runs fn over a freshly opened view of the stack and releases it.
 	lowPriority := false
 	with := func(fn func(v prewarmView)) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if key != "" && (budgetCapped || prewarmBudgetExceeded(key, cache)) {
+			budgetCapped = true
+			return false
+		}
 		yielded += prewarmYield(ctx, repoPrefix)
 		if lowPriority && editDeltaPrewarmLowPriorityPause > 0 {
 			select {
@@ -393,6 +464,10 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 			}
 		}
 		if ctx.Err() != nil {
+			return false
+		}
+		if key != "" && (budgetCapped || prewarmBudgetExceeded(key, cache)) {
+			budgetCapped = true
 			return false
 		}
 		base, release, err := open(ctx)
@@ -405,10 +480,16 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 			return false
 		}
 		if key == "" {
-			key, cache = k, editDeltaBaseCache(k)
+			c, admitted := editDeltaBaseCacheForPrewarm(k, b.Store, prewarmReserveBytes(editDeltaBudget.Limit()))
+			if !admitted {
+				budgetCapped = true
+				return false
+			}
+			key, cache = k, c
 		}
 		dw := graph.NewDeltaWriter(base, nil)
 		dw.SetBaseProjectionCache(cache)
+		dw.SetSpeculativeCacheFill(true)
 		idx := New(dw, b.Registry, b.Config, b.Logger)
 		defer idx.Close()
 		idx.SetRepoPrefix(repoPrefix)
@@ -431,34 +512,75 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 		}
 		last = time.Now()
 	}
+	finish := func() bool {
+		fields := append([]zap.Field{
+			zap.String("repo", repoPrefix),
+			zap.Int("files", len(files)),
+			zap.Int("go_files", len(goFiles)),
+			zap.Int("likely_files", len(likelyFiles)),
+			zap.Bool("complete", ctx.Err() == nil && !budgetCapped),
+			zap.Bool("budget_capped", budgetCapped),
+			zap.Int64("cache_bytes", editDeltaStackBytes(key)),
+			zap.Int64("ms", time.Since(started).Milliseconds()),
+			zap.Int64("yielded_ms", yielded.Milliseconds()),
+		}, laps...)
+		if b.Logger != nil {
+			b.Logger.Info("edit delta: stack pre-warmed", fields...)
+		}
+		if hook := editDeltaPrewarmDone; hook != nil {
+			hook(key)
+		}
+		return true
+	}
 	if !with(func(prewarmView) {}) {
+		if budgetCapped {
+			return finish()
+		}
 		return false
 	}
 	step("start")
+	if budgetStop() {
+		return finish()
+	}
 
 	// 1. The small whole-repository reads every delta makes.
-	var goFiles, files []string
 	with(func(v prewarmView) {
 		if contractKey, ok := editDeltaContractCacheKey(v.base, b.Store, repoPrefix, workspaceID, projectID); ok {
-			seedEditDeltaContractRegistry(v.idx, contractKey)
+			seedEditDeltaContractRegistryFor(v.idx, contractKey, key, false)
 		}
 	})
+	if budgetCapped {
+		return finish()
+	}
 	step("contract_registry")
+	if budgetStop() {
+		return finish()
+	}
 	with(func(v prewarmView) {
 		invKey, ok := editDeltaContractCacheKey(v.base, b.Store, repoPrefix, "", "")
 		if !ok {
 			return
 		}
-		singleFlight("inventory\x00"+invKey, func() bool { _, ok := cachedEditDeltaGoInventory(invKey); return ok }, func() {
-			storeEditDeltaGoInventory(invKey, goInventoryOf(graph.NodesInScopeSeq(v.dw, []string{repoPrefix}, nil, graph.KindFile)))
-		})
-		goFiles, _ = cachedEditDeltaGoInventory(invKey)
+		goFiles = singleFlightValue("inventory\x00"+invKey,
+			func() ([]string, bool) { return cachedEditDeltaGoInventory(invKey) },
+			func() []string {
+				loaded := goInventoryOf(graph.NodesInScopeSeq(v.dw, []string{repoPrefix}, nil, graph.KindFile))
+				storeEditDeltaGoInventoryWithEvict(invKey, loaded, false)
+				return loaded
+			},
+		)
 	})
+	if budgetCapped {
+		return finish()
+	}
 	step("go_inventory")
+	if budgetStop() {
+		return finish()
+	}
 	for {
 		stoodDown := false
 		files = files[:0]
-		with(func(v prewarmView) {
+		if !with(func(v prewarmView) {
 			for row := range v.dw.FileNodeIdentitiesSeq([]string{repoPrefix}) {
 				if prewarmScanRow("directory_index", repoPrefix) {
 					stoodDown = true
@@ -466,20 +588,42 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 				}
 				files = append(files, row.FilePath)
 			}
-		})
+		}) {
+			if budgetCapped {
+				return finish()
+			}
+			break
+		}
 		if !stoodDown || ctx.Err() != nil {
 			break
 		}
 	}
+	if budgetCapped {
+		return finish()
+	}
 	sort.Strings(files)
 	step("directory_index")
+	if budgetStop() {
+		return finish()
+	}
 	depKey := key + "\x00" + repoPrefix
 	with(func(v prewarmView) {
-		singleFlight("deps\x00"+depKey, func() bool { _, ok := cachedEditDeltaDeps(depKey); return ok }, func() {
-			storeEditDeltaDeps(depKey, depContractRows(v.dw, repoPrefix))
-		})
+		singleFlightValue("deps\x00"+depKey,
+			func() ([]graph.RepoNodeIdentity, bool) { return cachedEditDeltaDeps(key, repoPrefix) },
+			func() []graph.RepoNodeIdentity {
+				loaded := depContractRows(v.dw, repoPrefix)
+				storeEditDeltaDepsWithEvict(key, repoPrefix, loaded, false)
+				return loaded
+			},
+		)
 	})
+	if budgetCapped {
+		return finish()
+	}
 	step("dep_contracts")
+	if budgetStop() {
+		return finish()
+	}
 
 	// 2. The likely-edited files' packages: their imports and targets, their
 	// type index, their prior adjacency and their callees' parameters.
@@ -497,7 +641,7 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 		}
 		return repoPrefix + "/" + rel
 	}
-	var likelyFiles, likelyDirs []string
+	var likelyDirs []string
 	dirSeen := make(map[string]struct{})
 	for _, rel := range likely {
 		p := prefixed(rel)
@@ -513,7 +657,7 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 		}
 	}
 	const chunk = 256
-	params := newEditDeltaParamIndex(key, nil)
+	params := newEditDeltaParamIndexWithEvict(key, nil, false)
 	kinds := []graph.NodeKind{graph.KindType, graph.KindInterface}
 	warmPackages := func(dirs []string) {
 		var pkgFiles []string
@@ -521,6 +665,9 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 			pkgFiles = append(pkgFiles, byDir[dir]...)
 		}
 		prewarmImports(pkgFiles, chunk, with)
+		if ctx.Err() != nil || budgetStop() {
+			return
+		}
 		for _, dir := range dirs {
 			var goInDir []string
 			for _, p := range byDir[dir] {
@@ -535,6 +682,9 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 	}
 	warmPackages(likelyDirs)
 	for _, file := range likelyFiles {
+		if budgetCapped {
+			break
+		}
 		if !with(func(v prewarmView) {
 			var ids []string
 			for _, n := range v.dw.GetFileNodes(file) {
@@ -543,34 +693,60 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 				}
 			}
 			if len(ids) > 0 {
-				editDeltaPriorEdges(v.dw, key)(ids)
+				editDeltaPriorEdgesWithEvict(v.dw, key, false)(ids)
+			}
+			if budgetStop() {
+				return
 			}
 			// The payload's rows below at the file (edit_delta_below_rows.go):
 			// its rows recorded there include dataflow rows keyed from
 			// unresolved placeholders, which no node of the file is an
 			// endpoint of, so the prior view above cannot stand in for them.
-			editDeltaBelowRowsSource{key: key, base: v.base}.BelowFileRows(file)
+			editDeltaBelowRowsSource{key: key, base: v.base, noEvict: true}.BelowFileRows(file)
 		}) {
 			break
 		}
 	}
+	if budgetCapped {
+		return finish()
+	}
 	step("likely_packages")
+	if budgetStop() {
+		return finish()
+	}
 	warmCallees(likelyFiles, chunk, params, with)
+	if budgetCapped {
+		return finish()
+	}
 	step("likely_callee_params")
+	if budgetStop() {
+		return finish()
+	}
 
 	// 3. The provides scan, then the rest of the repository.
 	with(func(v prewarmView) {
-		singleFlight("provides\x00"+key, func() bool { _, ok := cachedEditDeltaProvides(key); return ok }, func() {
-			storeEditDeltaProvides(key, scanProvidesRows(v.dw))
-		})
+		singleFlightValue("provides\x00"+key,
+			func() (providesStack, bool) { return cachedEditDeltaProvides(key) },
+			func() providesStack {
+				loaded := newProvidesStack(scanProvidesEdges(v.dw))
+				storeEditDeltaProvidesStack(key, loaded, false)
+				return loaded
+			},
+		)
 	})
+	if budgetCapped {
+		return finish()
+	}
 	step("provides")
+	if budgetStop() {
+		return finish()
+	}
 	// The likely files' names, within a budget: an edit reads its own file's
 	// names, most likely first; the budget keeps a long likely set from
 	// holding the warm (and the store's read path) for minutes.
 	namesDeadline := time.Now().Add(editDeltaPrewarmNamesBudget)
 	for _, file := range likelyFiles {
-		if time.Now().After(namesDeadline) {
+		if budgetCapped || time.Now().After(namesDeadline) {
 			break
 		}
 		fileDeadline := time.Now().Add(editDeltaPrewarmNamesPerFile)
@@ -578,14 +754,26 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 			fileDeadline = namesDeadline
 		}
 		if !with(func(v prewarmView) {
-			warmLikelyNames(v.dw, repoPrefix, file, fileDeadline)
-			warmLikelyReferrers(v.dw, repoPrefix, file, fileDeadline, params)
+			warmLikelyNamesUntil(v.dw, repoPrefix, file, fileDeadline, budgetStop)
+			if budgetStop() {
+				return
+			}
+			warmLikelyReferrersUntil(v.dw, repoPrefix, file, fileDeadline, params, budgetStop)
+			if budgetStop() {
+				return
+			}
 			warmLikelyPriorFingerprints(v.idx, v.base, b.Store, repoPrefix, file, v.dw.GetFileNodes(file), head)
 		}) {
 			break
 		}
 	}
+	if budgetCapped {
+		return finish()
+	}
 	step("likely_names")
+	if budgetStop() {
+		return finish()
+	}
 	var restDirs []string
 	for dir := range byDir {
 		if _, done := dirSeen[dir]; !done {
@@ -596,37 +784,33 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 	// The rest is not needed by an edit of a likely file: it runs at low
 	// priority, pausing between packages so it never holds the store's read
 	// path for long.
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && !budgetCapped {
 		lowPriority = true
 		warmPackages(restDirs)
-		step("repository_packages")
+		if ctx.Err() == nil && !budgetStop() {
+			step("repository_packages")
+		}
 	}
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !budgetCapped {
 		stoodDown := false
-		with(func(v prewarmView) {
+		if !with(func(v prewarmView) {
 			for range v.dw.FileNodeIdentitiesSeq(nil) {
 				if prewarmScanRow("directory_index_all", repoPrefix) {
 					stoodDown = true
 					return
 				}
 			}
-		})
+		}) {
+			break
+		}
 		if !stoodDown {
-			step("directory_index_all")
+			if ctx.Err() == nil && !budgetStop() {
+				step("directory_index_all")
+			}
 			break
 		}
 	}
-
-	fields := append([]zap.Field{zap.String("repo", repoPrefix), zap.Int("files", len(files)), zap.Int("go_files", len(goFiles)),
-		zap.Int("likely_files", len(likelyFiles)), zap.Bool("complete", ctx.Err() == nil),
-		zap.Int64("ms", time.Since(started).Milliseconds()), zap.Int64("yielded_ms", yielded.Milliseconds())}, laps...)
-	if b.Logger != nil {
-		b.Logger.Info("edit delta: stack pre-warmed", fields...)
-	}
-	if hook := editDeltaPrewarmDone; hook != nil {
-		hook(key)
-	}
-	return true
+	return finish()
 }
 
 // prewarmImports warms files' import adjacency and their targets' placements,
@@ -720,7 +904,16 @@ var editDeltaPrewarmLowPriorityPause = 50 * time.Millisecond
 // references of the files that reference the file's declarations. Past
 // deadline (when set) it stops between reads.
 func warmLikelyNames(dw *graph.DeltaWriter, repoPrefix, file string, deadline time.Time) {
-	past := func() bool { return prewarmStandDown(repoPrefix) || (!deadline.IsZero() && time.Now().After(deadline)) }
+	warmLikelyNamesUntil(dw, repoPrefix, file, deadline, nil)
+}
+
+func warmLikelyNamesUntil(dw *graph.DeltaWriter, repoPrefix, file string, deadline time.Time, stop func() bool) {
+	past := func() bool {
+		return (stop != nil && stop()) || prewarmStandDown(repoPrefix) || (!deadline.IsZero() && time.Now().After(deadline))
+	}
+	if past() {
+		return
+	}
 	nodes := dw.GetFileNodes(file)
 	ids := make([]string, 0, len(nodes))
 	declared := make(map[string]struct{})
@@ -772,6 +965,9 @@ func warmLikelyNames(dw *graph.DeltaWriter, repoPrefix, file string, deadline ti
 	// The referrers' pending references (affected-by), and the file's own
 	// declared names as they would be restubbed there.
 	if facts, err := dw.LoadRefFactsByTargets(repoPrefix, ids); err == nil {
+		if past() {
+			return
+		}
 		var referrers []string
 		for referrer := range facts {
 			if referrer != file {
@@ -796,7 +992,10 @@ func warmLikelyNames(dw *graph.DeltaWriter, repoPrefix, file string, deadline ti
 			}
 		}
 	}
-	_, _ = resolver.WarmPendingNamesUntil(dw, pending, deadline)
+	if past() {
+		return
+	}
+	_, _ = resolver.WarmPendingNamesWhile(dw, pending, deadline, past)
 }
 
 // editDeltaPrewarmReferrerChunk is how many referrer files one read of the
@@ -813,7 +1012,13 @@ const editDeltaPrewarmReferrerChunk = 16
 //   - the parameter tables of those files' callees (the dataflow pass
 //     re-derives the referrers' argument edges), when params is set.
 func warmLikelyReferrers(dw *graph.DeltaWriter, repoPrefix, file string, deadline time.Time, params *editDeltaParamIndex) {
-	past := func() bool { return prewarmStandDown(repoPrefix) || (!deadline.IsZero() && time.Now().After(deadline)) }
+	warmLikelyReferrersUntil(dw, repoPrefix, file, deadline, params, nil)
+}
+
+func warmLikelyReferrersUntil(dw *graph.DeltaWriter, repoPrefix, file string, deadline time.Time, params *editDeltaParamIndex, stop func() bool) {
+	past := func() bool {
+		return (stop != nil && stop()) || prewarmStandDown(repoPrefix) || (!deadline.IsZero() && time.Now().After(deadline))
+	}
 	if past() {
 		return
 	}
@@ -847,6 +1052,9 @@ func warmLikelyReferrers(dw *graph.DeltaWriter, repoPrefix, file string, deadlin
 	if err != nil {
 		return
 	}
+	if past() {
+		return
+	}
 	var referrers []string
 	for referrer := range facts {
 		if referrer != file && referrer != "" {
@@ -867,6 +1075,9 @@ func warmLikelyReferrers(dw *graph.DeltaWriter, repoPrefix, file string, deadlin
 				}
 			}
 		}
+		if past() {
+			return
+		}
 		var pending []*graph.Edge
 		callees := make(map[string]struct{})
 		for _, edges := range dw.GetOutEdgesByNodeIDs(nodeIDs) {
@@ -884,7 +1095,13 @@ func warmLikelyReferrers(dw *graph.DeltaWriter, repoPrefix, file string, deadlin
 				}
 			}
 		}
-		if complete, _ := resolver.WarmPendingNamesUntil(dw, pending, deadline); !complete {
+		if past() {
+			return
+		}
+		if complete, _ := resolver.WarmPendingNamesWhile(dw, pending, deadline, past); !complete {
+			return
+		}
+		if past() {
 			return
 		}
 		if params != nil && len(callees) > 0 {

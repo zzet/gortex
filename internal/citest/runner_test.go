@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -38,10 +41,106 @@ func fakeJob(t *testing.T, runs []processResult) (*job, *[][]string) {
 	})
 	return j, &calls
 }
-func TestRunnerBatchRetriesWholeBatchAloneAndKeepsFirstFailure(t *testing.T) {
-	first := processResult{1, "--- PASS: TestA (0.10s)\n--- FAIL: TestB (0.20s)\n"}
+
+// runPatterns returns the -test.run pattern of each scripted execution.
+func runPatterns(t *testing.T, calls [][]string) []*regexp.Regexp {
+	t.Helper()
+	out := []*regexp.Regexp{}
+	for _, cmd := range calls {
+		i := slices.Index(cmd, "-test.run")
+		if i < 0 {
+			t.Fatal(cmd)
+		}
+		out = append(out, regexp.MustCompile(cmd[i+1]))
+	}
+	return out
+}
+
+// A batch whose failures are all named tests reruns just those tests, each
+// alone, once. The rest of the batch already passed and does not run again.
+func TestRunnerBatchRerunsOnlyTheFailedTestsEachAlone(t *testing.T) {
+	names := []string{"TestA", "TestB", "TestC", "TestD"}
+	first := processResult{1, "--- PASS: TestA (0.10s)\n--- FAIL: TestB (0.20s)\n--- PASS: TestC (0.10s)\n--- FAIL: TestD (0.20s)\n"}
+	for _, tc := range []struct {
+		reruns      []processResult
+		flaky, fail []string
+	}{
+		{[]processResult{{0, "--- PASS: TestB (0.1s)\n"}, {0, "--- PASS: TestD (0.1s)\n"}}, []string{"indexer:1/1 TestB TestD"}, nil},
+		{[]processResult{{0, "--- PASS: TestB (0.1s)\n"}, {1, "--- FAIL: TestD (0.1s)\n"}}, []string{"indexer:1/1 TestB"}, []string{"indexer:1/1 TestD"}},
+		{[]processResult{{1, "--- FAIL: TestB (0.1s)\n"}, {0, raceReport + "\n--- PASS: TestD (0.1s)\n"}}, nil, []string{"indexer:1/1 TestB", "indexer:1/1 [b-rerun-1]: exit 0 outside any test"}},
+	} {
+		j, calls := fakeJob(t, append([]processResult{first}, tc.reruns...))
+		retry, err := j.runBatch("indexer:1/1", "fixture.test", ".", names, 0, "b")
+		if err != nil || retry == nil {
+			t.Fatalf("missing retry: %v", err)
+		}
+		if err := j.rerunBatches("indexer:1/1", "fixture.test", ".", []*retryBatch{retry}); err != nil {
+			t.Fatal(err)
+		}
+		patterns := runPatterns(t, *calls)
+		for i, want := range [][]string{names, {"TestB"}, {"TestD"}} {
+			for _, name := range names {
+				if patterns[i].MatchString(name) != slices.Contains(want, name) {
+					t.Fatalf("execution %d: pattern %s, want exactly %v", i, patterns[i], want)
+				}
+			}
+		}
+		var flaky, failed []string
+		for _, e := range j.flaky {
+			flaky = append(flaky, e.Title)
+			if e.Output != first.output {
+				t.Fatalf("flaky evidence is not the first attempt: %q", e.Output)
+			}
+		}
+		for _, e := range j.failures {
+			failed = append(failed, e.Title)
+		}
+		if !slices.Equal(flaky, tc.flaky) || len(failed) != len(tc.fail) {
+			t.Fatalf("flaky %v failed %v, want %v %v", flaky, failed, tc.flaky, tc.fail)
+		}
+		for i, prefix := range tc.fail {
+			if !strings.HasPrefix(failed[i], prefix) {
+				t.Fatalf("failed %v, want %v", failed, tc.fail)
+			}
+		}
+	}
+}
+
+// More failed tests than maxSoloReruns in one batch point at a broken change:
+// the whole batch reruns once instead of one process per failed test.
+func TestRunnerManyFailuresRerunTheWholeBatchOnce(t *testing.T) {
+	names := []string{}
+	var first, rerun strings.Builder
+	for i := 0; i <= maxSoloReruns; i++ {
+		name := fmt.Sprintf("TestFail%d", i)
+		names = append(names, name)
+		fmt.Fprintf(&first, "--- FAIL: %s (0.10s)\n", name)
+		fmt.Fprintf(&rerun, "--- PASS: %s (0.10s)\n", name)
+	}
+	j, calls := fakeJob(t, []processResult{{1, first.String()}, {0, rerun.String()}})
+	retry, err := j.runBatch("indexer:1/1", "fixture.test", ".", names, 0, "b")
+	if err != nil || retry == nil {
+		t.Fatalf("missing retry: %v", err)
+	}
+	if err := j.rerunBatches("indexer:1/1", "fixture.test", ".", []*retryBatch{retry}); err != nil {
+		t.Fatal(err)
+	}
+	patterns := runPatterns(t, *calls)
+	if len(patterns) != 2 {
+		t.Fatalf("executions = %d, want the batch and one whole-batch rerun", len(patterns))
+	}
+	for _, name := range names {
+		if !patterns[1].MatchString(name) {
+			t.Fatalf("rerun pattern %s misses %s", patterns[1], name)
+		}
+	}
+}
+
+// A failure that no named test accounts for (a missing result, or a nonzero
+// exit with every test passing) still reruns the whole batch alone.
+func TestRunnerUnattributedBatchFailureRerunsWholeBatch(t *testing.T) {
 	passed := processResult{0, "--- PASS: TestA (0.1s)\n--- PASS: TestB (0.1s)\n"}
-	for _, initial := range []processResult{first, {1, "--- FAIL: TestA (0.10s)\nexit status 1\n"}} {
+	for _, initial := range []processResult{{1, "--- FAIL: TestA (0.10s)\nexit status 1\n"}, {1, "--- PASS: TestA (0.10s)\n--- PASS: TestB (0.10s)\nFAIL\n"}} {
 		j, calls := fakeJob(t, []processResult{initial, passed})
 		names := []string{"TestA", "TestB"}
 		retry, err := j.runBatch("indexer:1/1", "fixture.test", ".", names, 0, "b")
@@ -54,12 +153,7 @@ func TestRunnerBatchRetriesWholeBatchAloneAndKeepsFirstFailure(t *testing.T) {
 		if len(j.failures) != 0 || len(j.flaky) != 1 || j.flaky[0].Output != initial.output {
 			t.Fatalf("lost first attempt: %+v %+v", j.failures, j.flaky)
 		}
-		for _, cmd := range *calls {
-			i := slices.Index(cmd, "-test.run")
-			if i < 0 {
-				t.Fatal(cmd)
-			}
-			pattern := regexp.MustCompile(cmd[i+1])
+		for _, pattern := range runPatterns(t, *calls) {
 			for _, name := range names {
 				if !pattern.MatchString(name) {
 					t.Fatal("rerun did not include complete original batch")
@@ -192,6 +286,7 @@ func writeManifest(t *testing.T, f *fixture, m Manifest) string {
 	return path
 }
 func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
+	target := nativeTarget(t)
 	f := newFixture(t)
 	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLIFixture")
 	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
@@ -203,7 +298,6 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := nativeTarget(t)
 	executed := map[string]set{}
 	for _, manifest := range []Manifest{affected, full} {
 		selection := writeManifest(t, f, manifest)
@@ -222,12 +316,8 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 				fields := strings.Fields(name)
 				seen.add(fields[len(fields)-1])
 			}
-			// Ubuntu gives the CLI and bench packages their own job budget;
-			// every other target keeps them in its rest job.
+			// Every target gives the CLI and bench packages a separate budget.
 			splitJob := row.Partition == "rest-cli-bench"
-			if target != "ubuntu-24.04" {
-				splitJob = row.Partition == "rest"
-			}
 			for _, owned := range []string{"rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"} {
 				if _, ran := report.Durations[owned]; ran != splitJob {
 					t.Fatalf("%s %s: %s has the wrong owner: %v", manifest.Mode, row.Partition, owned, report.Durations)
@@ -260,10 +350,11 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("leaf/value.go"))
-	m.Packages[nativeTarget(t)] = []string{}
+	target := nativeTarget(t)
+	m.Packages[target] = []string{}
 	path := writeManifest(t, f, m)
 	var out bytes.Buffer
-	report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: "rest", SelectionFile: path, Target: nativeTarget(t), Workers: 2, Env: fixtureEnv(), Output: &out})
+	report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: "rest", SelectionFile: path, Target: target, Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: &out})
 	if err == nil || !strings.Contains(err.Error(), "integrity") || report.Scratch != "" || strings.Contains(out.String(), "partition rest:") {
 		t.Fatalf("corrupt manifest reached execution: %v %s", err, &out)
 	}
@@ -287,8 +378,7 @@ func TestRunnerCancellationReapsOwnedGoTestChildAndRetainsLogs(t *testing.T) {
 	f := newFixture(t)
 	f.pkg("hang", "func Value()int{return 42}", "TestValue")
 	f.write("hang/heartbeat_test.go", "package hang\nimport(\"os\";\"testing\";\"time\")\nfunc TestHeartbeat(t *testing.T){for { _=os.WriteFile(os.Getenv(\"CI_HEARTBEAT\"),[]byte(time.Now().Format(time.RFC3339Nano)),0600);time.Sleep(10*time.Millisecond)}}\n")
-	m := f.planWith(f.commit(), macOSLabel) // runs on a macOS host too
-	requireAffected(t, m)
+	// Cancellation is independent of affected selection and its policy targets.
 	heartbeat := filepath.Join(f.root, "heartbeat")
 	env := withEnv(fixtureEnv(), map[string]string{"CI_HEARTBEAT": heartbeat})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -298,10 +388,8 @@ func TestRunnerCancellationReapsOwnedGoTestChildAndRetainsLogs(t *testing.T) {
 		err    error
 	}
 	done := make(chan outcome, 1)
-	manifestPath := writeManifest(t, f, m)
-	target := nativeTarget(t)
 	go func() {
-		report, err := RunPartition(ctx, RunOptions{Root: f.root, Partition: "rest", SelectionFile: manifestPath, Target: target, Workers: 1, Windows: runtime.GOOS == "windows", Env: env, Output: io.Discard, Budget: 3 * time.Minute})
+		report, err := RunPartition(ctx, RunOptions{Root: f.root, Partition: "rest", Workers: 1, Windows: runtime.GOOS == "windows", Env: env, Output: io.Discard, Budget: 3 * time.Minute})
 		done <- outcome{report, err}
 	}()
 	deadline := time.NewTimer(90 * time.Second)
@@ -376,7 +464,7 @@ func TestRunnerWorkflowRowsSupportDynamicAndLegacyLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
+	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: rest-cli-bench}, {os: windows-latest, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
 		rows, err := WorkflowRows(text, p)
 		if err != nil {
 			t.Fatal(err)
@@ -444,5 +532,51 @@ func TestRunnerRestMixedPackagesKeepHardFailureAttributionAndOrdinaryRetry(t *te
 	}
 	if len(j.failures) != 1 || j.failures[0].Title != "rest unattributed hard failure" {
 		t.Fatalf("unattributed panic was hidden or spread: %+v", j.failures)
+	}
+}
+
+// The two indexer shards, each planning from the same census and the
+// checked-in duration table, run every compiled test exactly once.
+func TestRunnerIndexerShardsRunEachCensusTestOnce(t *testing.T) {
+	w, err := weightsFor("indexer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	census := slices.Sorted(maps.Keys(w.ms))
+	census = append(census[:min(len(census), 300)], "TestAddedSinceTheTableWasMade", "ExampleNotInTheTable")
+	var mu sync.Mutex // fakeJob runs two workers
+	seen := map[string]int{}
+	for shard := 0; shard < 2; shard++ {
+		j, _ := fakeJob(t, nil)
+		j.runOverride = func(args []string, _ int, _, _ string) (processResult, error) {
+			if slices.Contains(args, "-c") {
+				return processResult{0, ""}, nil
+			}
+			if slices.Contains(args, "-test.list") {
+				return processResult{0, strings.Join(census, "\n") + "\n"}, nil
+			}
+			re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+			var out strings.Builder
+			for _, name := range census {
+				if re.MatchString(name) {
+					mu.Lock()
+					seen[name]++
+					mu.Unlock()
+					fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+				}
+			}
+			return processResult{0, out.String()}, nil
+		}
+		if err := j.runPackage("indexer", "example.org/gortex/internal/indexer", Partition{Group: "indexer", Shard: shard, Count: 2}, ".", false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(j.failures) != 0 {
+			t.Fatalf("shard %d failed: %+v", shard, j.failures)
+		}
+	}
+	for _, name := range census {
+		if seen[name] != 1 {
+			t.Fatalf("%s ran %d times across the two shards", name, seen[name])
+		}
 	}
 }

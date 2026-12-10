@@ -135,7 +135,7 @@ func TestExternalModuleLinkRepairsPartialSQLiteStateAndRerunIsIdempotent(t *test
 	typesPkg := types.NewPackage(importPath, "pkg")
 	obj := types.NewFunc(token.NoPos, typesPkg, "Use", types.NewSignatureType(nil, nil, nil, nil, nil, false))
 	moduleID := goModuleNodeID(pkg.Module.Path, pkg.Module.Version)
-	nodeID := externalNodeID(importPath, obj)
+	nodeID := (&externalsAttribution{}).externalNodeID(importPath, obj)
 	store.AddBatch([]*graph.Node{
 		{ID: moduleID, Kind: graph.KindModule},
 		{ID: nodeID, Kind: graph.KindFunction},

@@ -237,7 +237,10 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Released on handler return, and joined by every worker the handler
 		// leaves running behind it (handoffRequestView below), so the owner
 		// cannot finalize under a detached reader either.
-		scope := s.acquireServingRepositoryScope()
+		scope, bareFences, admissionErr := s.acquireBareOwnerReadScope(ctx)
+		if admissionErr != nil {
+			return mcp.NewToolResultError(admissionErr.Error()), nil
+		}
 		ctx = withRequestRepositoryScope(ctx, scope)
 		defer scope.Release()
 		// Which view answers this request: the selector the caller named, the
@@ -266,6 +269,13 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// read that must stay reachable while publication is pending, and the
 		// tools that must not be hostage to the binding they exist to fix.
 		viewless := plainFacadeCatalog || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
+		if !plainFacadeCatalog && controlOperation != "mutation_status" && legacyName != "explain_view" {
+			excluded, err := s.checkBareOwnerSelection(ctx, selector, req, bareFences)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			ctx = withBareOwnerExclusions(ctx, excluded)
+		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
 		if byteRefusal != nil {
@@ -294,6 +304,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 		}
 		if view != nil {
+			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}
@@ -410,7 +421,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
 			if err := contractCoreReadError(ctx); err != nil {
-				res = mcp.NewToolResultError(err.Error())
+				res = s.metadataReadError(ctx, req, err)
 			}
 		}
 		if status := contractConsumerStatusFromContext(ctx); status != nil && hErr == nil && res != nil &&
@@ -420,7 +431,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			// was read (or exact policy failed), its checked failure cannot be hidden.
 			if binding != nil && (status.mode == contractConsumerRequired || len(binding.views) > 0 || binding.lazyErr != nil) {
 				if err := binding.validate(ctx); err != nil {
-					res = mcp.NewToolResultError(err.Error())
+					res = s.metadataReadError(ctx, req, err)
 				}
 			}
 		}
@@ -524,6 +535,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// These nonpaginated reads commit their existing bookkeeping buffer
 		// only after the last ownership check, including decorator-time I/O.
 		if auditedProjectionRead && hErr == nil && res != nil && !res.IsError {
+			if view != nil && view.linkedSymbolSource != nil && !s.validateLinkedSymbolSource(ctx, view) {
+				return linkedSymbolSourcePending(), nil
+			}
 			if err := validateRequestProjections(ctx); err != nil {
 				if !requireExactView {
 					if pending, pendingErr := terminalPending(ctx, req, err); pending != nil || pendingErr != nil {
@@ -545,6 +559,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exists for: a drifted file mid-edit carrying both riders.
 		if hErr == nil {
 			res = s.attachPendingArgGuardRider(ctx, res)
+			res = attachBareOwnerExclusionNote(ctx, res)
 		}
 		// Capture large successful responses into the session ring so
 		// the post-filter tools can re-cut them without re-querying.

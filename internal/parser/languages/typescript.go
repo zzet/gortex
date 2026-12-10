@@ -237,6 +237,9 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// post-pass can disambiguate generic pub/sub method names and infer
 	// the broker transport.
 	var importPaths []string
+	// namedImports maps local named-import bindings to their module path
+	// so bare static receivers (`Buffer.from`) can carry import evidence.
+	namedImports := map[string]string{}
 	// classCarries accumulates (class_declaration node, classID) pairs
 	// as they're matched, so the post-pass can run a single
 	// walkClassMembers per class — covering @Inject consumer edges,
@@ -288,7 +291,11 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, src, result, imports)
 			if p := m.Captures["import.path"]; p != nil {
-				importPaths = append(importPaths, strings.Trim(p.Text, "\"'`"))
+				importPath := strings.Trim(p.Text, "\"'`")
+				importPaths = append(importPaths, importPath)
+				if def := m.Captures["import.def"]; def != nil && def.Node != nil {
+					jsCollectNamedImportLocals(def.Node, importPath, src, namedImports)
+				}
 			}
 
 		case m.Captures["reexport.def"] != nil:
@@ -467,6 +474,8 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	for _, c := range calls {
 		if !c.isMember {
 			scopes.noteCall(c.name)
+		} else if jsBareStaticReceiver(c.receiver) {
+			scopes.noteCall(c.receiver)
 		}
 	}
 	for _, c := range calls {
@@ -568,6 +577,9 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			edge.Meta = map[string]any{"receiver_type": recvType}
 		} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+		} else if jsBareStaticReceiver(c.receiver) {
+			// Known constructors encode into To; ordinary receivers keep *.
+			stampJSBareStaticReceiver(edge, c.receiver, c.method, &scopes, c.expr, src, namedImports)
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		result.Edges = append(result.Edges, edge)
@@ -1480,7 +1492,7 @@ func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, 
 	// Each decorator also produces an EdgeAnnotated → annotation node so
 	// agents can query "find all @<X>" without re-deriving the dispatch
 	// rules every time.
-	for sib := def.Node.PrevSibling(); sib != nil && sib.Type() == "decorator"; sib = sib.PrevSibling() {
+	for _, sib := range tsPrecedingDecorators(def.Node) {
 		emitDispatchFromDecorator(sib, src, methodID, filePath, result)
 		emitTSAnnotationEdges([]*sitter.Node{sib}, methodID, filePath, src, result, annotationSeen)
 	}
@@ -1599,7 +1611,7 @@ func (e *TypeScriptExtractor) emitClassProperty(m parser.QueryResult, filePath s
 	// grammar version: as previous siblings in the class body, or as
 	// direct children of the public_field_definition node. Try both
 	// locations.
-	for sib := def.Node.PrevSibling(); sib != nil && sib.Type() == "decorator"; sib = sib.PrevSibling() {
+	for _, sib := range tsPrecedingDecorators(def.Node) {
 		emitTSAnnotationEdges([]*sitter.Node{sib}, id, filePath, src, result, annotationSeen)
 	}
 	for i, _nc := 0, int(def.Node.ChildCount()); i < _nc; i++ {
@@ -2005,6 +2017,24 @@ func tsDecoratorNameAndArgs(dec *sitter.Node, src []byte) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// tsPrecedingDecorators returns the decorators that precede a class member
+// as siblings in the class body, nearest first. Comments between them and
+// the member (`@Get(':id')`, `// note`, `findOne() {}`) are skipped; any
+// other sibling ends the run.
+func tsPrecedingDecorators(member *sitter.Node) []*sitter.Node {
+	var decs []*sitter.Node
+	for sib := member.PrevSibling(); sib != nil; sib = sib.PrevSibling() {
+		switch sib.Type() {
+		case "decorator":
+			decs = append(decs, sib)
+		case "comment":
+		default:
+			return decs
+		}
+	}
+	return decs
 }
 
 // emitTSAnnotationEdges walks a slice of decorator AST nodes and emits

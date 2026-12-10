@@ -322,7 +322,8 @@ func TestEveryProductionMutationEntryPointIsRegistered(t *testing.T) {
 	// same function still names an entry.
 	required := []mutationDoor{
 		{file: "contract_baseline_reconcile.go", fn: "reconcilePrimaryContractBaseline", door: "withRepositoryMutationLanesFor", entries: []string{"OutputEntryContractBaseline"}},
-		{file: "multi.go", fn: "IndexRepo", door: "runExclusiveFor", entries: []string{"OutputEntryIndexRepo"}},
+		// IndexRepo delegates to IndexRepoCtx, which holds the lane.
+		{file: "multi.go", fn: "IndexRepoCtx", door: "runExclusiveFor", entries: []string{"OutputEntryIndexRepo"}},
 		{file: "multi.go", fn: "incrementalDiscoverRepo", door: "runExclusiveFor", entries: []string{"OutputEntryIncrementalDiscoverRepo"}},
 		{file: "repository_topology_batch.go", fn: "coordinateRepositoryTopologyMutation", door: "runExclusiveLaneOnlyFor", entries: []string{"OutputEntryRepositoryTopology"}},
 		{file: "repository_topology_batch.go", fn: "coordinateRepositoryTopologyMutation", door: "coordinateRepositoryMutation", entries: []string{"OutputEntryRepositoryTopology"}},

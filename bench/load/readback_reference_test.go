@@ -85,7 +85,7 @@ func TestReadbackReferenceOfferedDenominatorNeverDropsRefusalOrCensor(t *testing
 }
 func TestReadbackReferenceCellCoverageIsFiniteAndCannotDiluteFailures(t *testing.T) {
 	for _, agents := range []int{1, 4, 8, 16, 32} {
-		for _, mode := range []string{"", "local"} {
+		for _, mode := range []string{"", "full"} {
 			for kind, tools := range readbackReferenceTools {
 				for _, tool := range tools {
 					require.NoError(t, (readbackReferenceCell{Agents: agents, ACKMode: mode, Kind: kind, Tool: tool, Offers: 100}).validate())

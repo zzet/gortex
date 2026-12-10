@@ -131,9 +131,9 @@ func TestActiveProjectName_WorkspaceRootBindingHidesServerDefault(t *testing.T) 
 	s, root := newWorkspaceRootBoundServer(t)
 	s.activeProject = "elsewhere"
 
-	require.Empty(t, s.activeProjectName(root),
+	require.Empty(t, s.activeProjectName(s.boundScopeForCWD(root)),
 		"a bound-empty project must not advertise the server-wide default")
 
 	// An uncovered cwd keeps the pre-existing fallback.
-	require.Equal(t, "elsewhere", s.activeProjectName(filepath.Join(t.TempDir(), "nowhere")))
+	require.Equal(t, "elsewhere", s.activeProjectName(cwdScope{}))
 }

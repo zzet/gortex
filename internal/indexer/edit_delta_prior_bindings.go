@@ -19,7 +19,7 @@ import (
 //     declaration's start (an edit elsewhere in the file shifts both alike);
 //   - the prior reference had the same kind and named the same symbol: its
 //     target's name is the fresh reference's bare name, and exactly one prior
-//     target matches;
+//     target with the same receiver and qualification evidence matches;
 //   - the target survives: a target in a reparsed file keeps its identity and
 //     its declaration (not among the changed names);
 //   - nothing in the batch can change the candidates: no declaration of the
@@ -165,11 +165,23 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				}
 			}
 		}
+		seen := make(map[string]struct{})
 		for _, edge := range stage.result.Edges {
-			if edge == nil || !graph.IsUnresolvedTarget(edge.To) || edge.Meta[graph.JSLexicalBindingMeta] != nil || edge.Meta[graph.JSAmbientShadowMeta] != nil {
+			if edge == nil || !graph.IsUnresolvedTarget(edge.To) {
 				continue
 			}
 			if _, ok := priorBindingKinds[edge.Kind]; !ok {
+				continue
+			}
+			key := resolver.PriorBindingKey(edge.From, edge.Kind, edge.Line, edge.To)
+			if _, duplicate := seen[key]; duplicate {
+				// The resolver's carry key has no column or receiver. If
+				// two fresh references share it, neither can safely carry.
+				delete(out, key)
+				continue
+			}
+			seen[key] = struct{}{}
+			if edge.Meta[graph.JSLexicalBindingMeta] != nil || edge.Meta[graph.JSAmbientShadowMeta] != nil {
 				continue
 			}
 			from := fresh[edge.From]
@@ -195,8 +207,12 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 			}
 			var chosen *priorRef
 			ambiguous := false
-			for j := range prior[refKey{from: edge.From, kind: edge.Kind, rel: edge.Line - from.StartLine}] {
-				candidate := &prior[refKey{from: edge.From, kind: edge.Kind, rel: edge.Line - from.StartLine}][j]
+			recv, qualifier := edgeReceiverType(edge), edgeBindingQualifier(edge)
+			for j := range prior[rk] {
+				candidate := &prior[rk][j]
+				if edgeReceiverType(candidate.edge) != recv || edgeBindingQualifier(candidate.edge) != qualifier {
+					continue
+				}
 				target := targets[candidate.target]
 				if target == nil || target.Name != name {
 					continue
@@ -215,11 +231,12 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 			if ambiguous || chosen == nil {
 				continue
 			}
-			out[resolver.PriorBindingKey(edge.From, edge.Kind, edge.Line, edge.To)] = resolver.PriorBinding{
-				To:         chosen.target,
-				Origin:     chosen.edge.Origin,
-				Confidence: chosen.edge.Confidence,
-				Meta:       resolutionMetaAdded(chosen.edge.Meta, edge.Meta),
+			out[key] = resolver.PriorBinding{
+				To:              chosen.target,
+				Origin:          chosen.edge.Origin,
+				Confidence:      chosen.edge.Confidence,
+				ConfidenceLabel: chosen.edge.ConfidenceLabel,
+				Meta:            resolutionMetaAdded(chosen.edge.Meta, edge.Meta),
 			}
 		}
 	}

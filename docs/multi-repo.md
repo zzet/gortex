@@ -200,6 +200,8 @@ projects:
         ref: opensource
 ```
 
+Gortex adds a `config_id:` line when it creates this file. It lets a running daemon tell a deleted and recreated file from one another command edited, so its tracked repositories survive the recreation; leave it as it is.
+
 The embedded MCP fallback is a machine-level, default-off policy. Enable `mcp.allow_embedded` only in the user-level config; see [Daemon availability and embedded fallback](mcp.md#daemon-availability-and-embedded-fallback). The embedded server is an agent session: its paths stay confined to the indexed repository, and out-of-repository writes or force-tracking need the `gortex` CLI against a daemon.
 
 `synthesize_external_calls: true` (opt-in, default off — set in `.gortex.yaml` or the global config) makes the resolver synthesize placeholder nodes for calls into un-indexed external packages or sibling services, so call-chains keep the external hop instead of terminating at the indexed boundary.
@@ -263,8 +265,30 @@ watch:
   storm_quiet_period_ms: 500
 ```
 
+An edit re-resolves the files that depend on what changed, and a sparse
+generation build also reads files whose declarations the change relies on.
+The two sets are capped separately:
+
+```yaml
+# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+index:
+  affected_by_reresolve_max: 0   # cap on dependent files re-resolved per change
+                                 # (0 = built-in default, 200)
+  declared_context_max: 0        # cap on read-only declared-context files of a
+                                 # sparse build (0 = default 1024; at most 4096)
+```
+
+`affected_by_reresolve_max` caps only the dependents; it no longer bounds the
+declared context too. When `declared_context_max` is unset and
+`affected_by_reresolve_max` is set to 1024 or less, the declared-context cap
+follows it. A positive `declared_context_max` overrides that and is clamped to
+4096; a negative value is rejected when the config loads. The declared-context
+cap is never lower than the build's dependent cap, and a truncated set is
+logged with the number of files dropped.
+
 Environment variables:
 
+- `GORTEX_ONNX_TELEMETRY=1` — permit telemetry from the optional `embeddings_onnx` backend (off by default). Set it in the daemon's environment before starting it. An asserted `DO_NOT_TRACK` still forces off; `GORTEX_TELEMETRY` controls a separate rollup. See [ONNX Runtime telemetry](telemetry.md#onnx-runtime-telemetry).
 - `GORTEX_RECONCILE_INTERVAL` — janitor tick that walks every tracked repo and runs the full-tree `IncrementalReindexPaths` pipeline against disk. Insurance against fsnotify gaps on NFS/SMB mounts, inotify watch-limit exhaustion, or daemon downtime where edits happened offline. Default `1h`; `"0"` or `"off"` disables; otherwise any Go duration string (e.g., `15m`).
 - The daemon also watches each tracked repo's `.git/HEAD`, so branch switches and rebases reconcile incrementally (via `git diff --name-status`) rather than by re-indexing every changed file individually — no configuration needed.
 - `GORTEX_WARMUP_FULL_RETRACK=1` — force every repo through a whole-repo re-track (evict + re-parse every file) on the next warm restart instead of the default scoped reconcile. An escape hatch for when the on-disk change census itself is suspect.
@@ -272,8 +296,10 @@ Environment variables:
 - `GORTEX_WARMUP_FORCE_ENRICH=1` — bypass the persisted per-repo enrichment-completion markers and re-run semantic enrichment for every repo on warm restart, even ones whose marker already matches HEAD on a clean tree. An in-process type pass (`typescript-types`, `csharp-types`, …) cut by its deadline normally resumes after its last committed page on the next start; with this set it starts again from the first page, so unset it again once the forced pass has run — while it stays set, a pass cut by its deadline repeats the same first pages on every start and never completes.
 - `GORTEX_DAEMON_HTTP_ADDR` — TCP listen address for the daemon HTTP surface (`/mcp` + `/v1`), e.g. `127.0.0.1:7411`. Overrides the `daemon.http_addr` global config value; a non-empty `--http-addr` flag wins over both. Resolved at startup only. Unset in all three leaves HTTP disabled. Non-loopback binds require `--http-auth-token` or `GORTEX_DAEMON_HTTP_TOKEN`.
 - `GORTEX_DAEMON_MEMLIMIT` — standing soft memory limit installed at daemon boot, as a human size (`4GiB`, `2048MiB`, `2G`) or `off` / `0` to disable. The daemon is a long-lived background service; a soft limit makes the GC pace against a ceiling and resist heap balloon growth rather than letting the high-water climb toward machine RAM. Overrides the `daemon.memory_limit` config value; an explicit `GOMEMLIMIT` overrides both (the runtime already honors it). Unset applies the default policy: a quarter of host RAM, clamped to `[1GiB, 8GiB]`. The cold-index window temporarily raises this to a larger budget and restores it afterward.
+- `GORTEX_SHADOW_BUDGET_BYTES` — process-wide byte ceiling for the daemon's in-memory shadow admission gate. Unset applies the host-memory-aware daemon policy: 25% of the active indexing memory limit (`12.5%` of host/cgroup RAM under the default policy, or `25%` of an explicit `GOMEMLIMIT` / `GORTEX_DAEMON_MEMLIMIT` / `daemon.memory_limit`), clamped to `[1GiB, 2GiB]`. Setting an explicit non-negative integer byte count overrides the ceiling verbatim (`0` disables in-memory shadows).
 - `GORTEX_POTION=0` — pin the rerank semantic-cosine channel to the small baked GloVe word vectors instead of the bundled `potion-code-16M-v2` code model, saving roughly 31 MiB of resident heap at the cost of natural-language rerank quality. For symbol search, natural-language and other nonliteral queries can initialize the model; symbol, path, and signature queries only reuse an already loaded provider. The effective `query_class` override controls this choice. Other reranking consumers retain their existing initialization behavior. This is independent of the `embedding:` section (that drives vector indexing; this drives rerank scoring), and the provider is dropped after 30 minutes with no rerank traffic. The supported config form is `search.rerank_embedder: false`, which disables the channel entirely.
 - `GORTEX_TRIGRAM_MAX_MB` — ceiling on the summed estimated heap of every live trigram searcher (default `256`; `0` disables the byte ceiling). The trigram index is the in-memory literal-search structure behind `search_text` / `find_declaration`, built lazily per repo on first use. A count cap alone does not bound it — three indexes of an arbitrarily large repo is still arbitrarily large — so this is the rule that makes the worst case a number. `gortex daemon status` prints a `trigram` line with the live count, current heap and the active budget.
+- `GORTEX_EDIT_DELTA_CACHE_MAX_MB` — total byte ceiling across all edit-delta per-stack caches (projection, prior-view, below-rows, provides, callee parameter index, dependency contracts, contract registry, and Go file inventory; default `512` MiB). Each stack's `BaseProjectionCache` ceiling is uniformly half the total budget (`limit / 2`) across all positive values so sibling caches and at least two active worktrees stay warm concurrently without ping-pong eviction. Interactive edits evict the stack's own least-recently-used entries when a per-stack or edge sub-cap is reached, while speculative background pre-warming never evicts cached entries. When positive, `ChainLayerRows` retains its independent 64-layer / 300k-row (~150 MiB/store) cap; setting `GORTEX_EDIT_DELTA_CACHE_MAX_MB <= 0` disables all edit-delta stack caching including `ChainLayerRows`, prior-fingerprint, and Go ownership lookup caches, as well as background stack pre-warming.
 - `GORTEX_TRIGRAM_MAX_LIVE` — how many repos may hold a built trigram index at once (default `3`). `0` means never build one: every text search then streams over the repo's known file list, holding no index state at the cost of scan latency. Binary files are excluded from the index and from literal search regardless of these settings.
 - `GORTEX_TRIGRAM_IDLE_TTL` — how long an unused trigram index is kept before it is dropped (default `10m`, any Go duration string). A repo being actively grepped re-touches its entry on every query, so the TTL only reclaims repos that have gone quiet.
 - `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT` — how long a macOS watcher waits at startup for FSEvents to hand back its own handshake marker, proving the stream is live and its replay has been ordered. Default `5s`; any Go duration string. Raise it if `daemon: some repositories are not being watched` appears on a very large tree or a busy machine. Exceeding it no longer stops the repo from being watched — the watcher continues in a degraded state, backed by the adaptive poller, and reports the reason.
@@ -292,7 +318,9 @@ from a graph that stopped advancing. The daemon reports it in three places:
   names the first reason.
 - **Health push.** Subscribers receive a `degraded` readiness phase carrying
   `watch_degraded`, both for a watcher that never started and for one that
-  degraded later.
+  degraded later. The phase keeps the warmup state already reached
+  (`warmup_phase`, `enriched`), so a degradation after warmup does not defer
+  whole-graph analyses again.
 - **Read tools.** `read_file`, `get_symbol_source` and friends attach
   `index_frozen` with the reason, so an agent sees it without polling.
 

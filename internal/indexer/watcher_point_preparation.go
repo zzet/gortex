@@ -53,7 +53,10 @@ func capturePointPreparationPolicy(idx *Indexer, path string) (pointPreparationP
 	}
 	if idx.transforms != nil {
 		for _, transform := range idx.transforms.prePass {
-			if _, ok := transform.(csharpPreprocBlankTransform); !ok {
+			switch transform.(type) {
+			case csharpPreprocBlankTransform, cppIgnoreMacrosTransform:
+				// Neither matches a .go file.
+			default:
 				return pointPreparationPolicy{}, nil, false
 			}
 		}

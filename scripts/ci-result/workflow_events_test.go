@@ -61,7 +61,7 @@ func TestMainPushRunsShareOneGroupAndFinishOnceStarted(t *testing.T) {
 	// ci.yml puts the unrelated-label group in front of the same
 	// pull-request-or-branch fallback (see TestUnrelatedLabelsDoNoCIWork...).
 	for name, want := range map[string]string{
-		"ci.yml":       "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.ref }}",
+		"ci.yml":       "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('nightly-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}",
 		"security.yml": "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
 	} {
 		workflow := readWorkflowEvents(t, name)
@@ -158,7 +158,7 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 	}
 	// An unrelated label runs in a group of its own: it neither cancels the
 	// PR's running CI nor replaces its pending run.
-	wantGroup := "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.ref }}"
+	wantGroup := "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('nightly-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}"
 	if workflow.Concurrency.Group != wantGroup {
 		t.Errorf("concurrency group = %q, want %q", workflow.Concurrency.Group, wantGroup)
 	}
@@ -188,5 +188,27 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 		if step.If != ciLabelGate {
 			t.Errorf("gate step %d runs for unrelated labels: if=%q", i+1, step.If)
 		}
+	}
+}
+
+// The nightly run is the deep run a plain push leaves to later: the macOS
+// watcher race job and the bench harness tests.
+func TestCINightlyDeepRunIsScheduled(t *testing.T) {
+	workflow := readWorkflowEvents(t, "ci.yml")
+	event, ok := workflow.On["schedule"]
+	if !ok {
+		t.Fatal("ci.yml has no nightly schedule")
+	}
+	var crons []struct {
+		Cron string `yaml:"cron"`
+	}
+	if err := event.Decode(&crons); err != nil {
+		t.Fatal(err)
+	}
+	if len(crons) != 1 || len(strings.Fields(crons[0].Cron)) != 5 {
+		t.Fatalf("want one five-field cron, got %+v", crons)
+	}
+	if _, ok := workflow.On["workflow_dispatch"]; !ok {
+		t.Fatal("manual deep runs are not available")
 	}
 }

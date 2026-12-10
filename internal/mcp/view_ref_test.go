@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
@@ -287,6 +288,34 @@ func (r *refStack) call(
 func (r *refStack) readFile(t *testing.T, view map[string]any, path string) (*mcplib.CallToolResult, error) {
 	t.Helper()
 	return r.call(t, "read_file", view, map[string]any{"path": path}, r.srv.handleReadFile)
+}
+
+// awaitRefViewReady polls EnsureRefView until the committed view has published
+// a generation, preventing cold-build grace expiry (view_building) from racing
+// assertions about a ready view.
+func (r *refStack) awaitRefViewReady(t *testing.T, kind graphview.SelectorKind, value string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		res, err := r.lifecycle.EnsureRefView(context.Background(), indexer.RefViewSelection{
+			GraphID:       r.graphID,
+			SelectorKind:  refSelectorKind(kind),
+			SelectorValue: value,
+		})
+		if err != nil {
+			t.Fatalf("await ref view %s %q: %v", kind, value, err)
+		}
+		if res.State == store_sqlite.RefViewReady && res.GenerationID > 0 {
+			return
+		}
+		if res.State == store_sqlite.RefViewFailed {
+			t.Fatalf("ref view %s %q failed to build", kind, value)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ref view %s %q did not become ready (state=%s)", kind, value, res.State)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func refResultObject(t *testing.T, res *mcplib.CallToolResult) map[string]any {

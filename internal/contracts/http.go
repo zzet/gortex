@@ -1032,16 +1032,13 @@ func filterFileNodes(filePath string, nodes []*graph.Node) []*graph.Node {
 	return out
 }
 
-// findEnclosingSymbol returns the ID of the nearest function/method that
-// encloses the given line number.  Falls back to "" if none found.
-//
-// Strict containment (StartLine ≤ line ≤ EndLine) is preferred, but some
-// language extractors (notably Dart's tree-sitter path) report EndLine as
-// the signature line rather than the closing brace, so a call on the very
-// next line wouldn't match. When strict containment fails, fall back to
-// the closest-preceding symbol whose EndLine ≥ (line - closeProximity) —
-// the call is most likely inside its body. "" still means nothing's even
-// near enough.
+// findEnclosingSymbol returns the ID of the innermost function/method whose
+// range contains the given line, or "" when none does. A function's range
+// runs from its first decorator or attribute (graph.MetaDecoratedFromLine,
+// when the extractor's StartLine is the def/fn line) to EndLine, so a route
+// declared on a decorator line belongs to the function it decorates. Code
+// outside every function — class-level fields, module-level statements —
+// stays unattributed rather than landing on the closest function above it.
 func findEnclosingSymbol(sortedNodes []*graph.Node, line int) string {
 	best := ""
 	bestStart := 0
@@ -1049,29 +1046,16 @@ func findEnclosingSymbol(sortedNodes []*graph.Node, line int) string {
 		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
 			continue
 		}
-		if n.StartLine <= line && n.EndLine >= line && n.StartLine >= bestStart {
+		start := n.StartLine
+		if d := graph.DecoratedFromLine(n); d > 0 && d < start {
+			start = d
+		}
+		if start <= line && n.EndLine >= line && start >= bestStart {
 			best = n.ID
-			bestStart = n.StartLine
+			bestStart = start
 		}
 	}
-	if best != "" {
-		return best
-	}
-	// Fallback: the closest function/method whose declaration precedes
-	// the line — tolerates off-by-N EndLine reports from extractors that
-	// don't compute the closing brace.
-	fallback := ""
-	fallbackStart := 0
-	for _, n := range sortedNodes {
-		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
-			continue
-		}
-		if n.StartLine <= line && n.StartLine > fallbackStart {
-			fallback = n.ID
-			fallbackStart = n.StartLine
-		}
-	}
-	return fallback
+	return best
 }
 
 // findFunctionByName returns the ID of a function or method declared in the

@@ -261,6 +261,11 @@ type Watcher struct {
 	pointMutationClaimed     func(string)
 	stopAdmissionClosed      func()
 	startFailureBeforeSignal func()
+	// newBackend and backendReadyTimeout let tests drive Start's readiness
+	// wait with a backend that never signals ready. nil / zero in
+	// production, meaning fswatcher.New and backendReadyTimeoutDefault.
+	newBackend          func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
+	backendReadyTimeout time.Duration
 
 	// Storm-mode state. Guarded by stormMu so the hot per-file
 	// debounce path (mu) doesn't contend with rate-tracking.
@@ -644,22 +649,38 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		opts = append(opts, fswatcher.WithPath(backendWatchPath(absPath),
 			fswatcher.WithPathFilter(&watcherExcludeFilter{w: w})))
 	}
-	fsw, err := fswatcher.New(opts...)
+	newBackend := fswatcher.New
+	if w.newBackend != nil {
+		newBackend = w.newBackend
+	}
+	fsw, err := newBackend(opts...)
 	if err != nil {
 		return err
 	}
 	w.fsw = fsw
+	readyTimeout := backendReadyTimeoutDefault
+	if w.backendReadyTimeout > 0 {
+		readyTimeout = w.backendReadyTimeout
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	w.fsCancel = cancel
 	watchErr := make(chan error, 1)
+	// Watch may return while Start is deciding how to finish startup.
+	// Only an accepted native backend can report a runtime failure.
+	startupAccepted := make(chan bool, 1)
+	nativeAccepted := false
+	defer func() { startupAccepted <- nativeAccepted }()
 	go func() {
 		err := fsw.Watch(ctx)
 		watchErr <- err
 		if err == nil || errors.Is(err, context.Canceled) {
 			return
 		}
-		// The backend died after Start had already succeeded. We own the
+		if accepted := <-startupAccepted; !accepted {
+			return
+		}
+		// The accepted native backend is no longer running. We own the
 		// event channels precisely so the library never closes them, which
 		// means loop() cannot notice — it just parks in its select and the
 		// watcher stays alive and deaf. Nothing else observes this, so
@@ -690,19 +711,23 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		// here would leave a busy machine with no daemon at all.
 		if isInotifyExhausted(err) || isFDExhausted(err) {
 			w.noteWatchDegraded(err)
-			w.degradedNoFsnotify = true
-			if w.fsw != nil {
-				w.fsw.Close()
-				w.fsw = nil
-			}
-			w.poller = newPoller(w, w.indexer, w.logger)
-			w.poller.Start()
+			w.startPollerWithoutFsnotify()
 			return nil
 		}
 		return err
-	case <-time.After(5 * time.Second):
+	case <-time.After(readyTimeout):
+		// A backend that cannot become ready is one whose events we cannot
+		// rely on — typically a network or virtualised mount slowWatchMount
+		// does not recognise. Failing Start here would leave the repo with
+		// no fsnotify and no poller; degrade to the poller like the
+		// exhaustion arm instead.
+		w.markDegraded(
+			"the native file watcher did not become ready within "+readyTimeout.String()+" — live edits reach the graph only through the adaptive poller",
+			"watcher: backend did not become ready in time — falling back to the adaptive poller",
+		)
 		cancel()
-		return errors.New("watcher: backend did not become ready within 5s")
+		w.startPollerWithoutFsnotify()
+		return nil
 	}
 	// FSEvents reports its stream as "started" before its startup replay has
 	// drained. Synthetic exists events and genuine writes are indistinguishable,
@@ -769,7 +794,25 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		w.poller = newPoller(w, w.indexer, w.logger)
 		w.poller.Start()
 	}
+	nativeAccepted = true
 	return nil
+}
+
+// backendReadyTimeoutDefault bounds Start's wait for the fsnotify backend to
+// report ready before it falls back to the adaptive poller.
+const backendReadyTimeoutDefault = 5 * time.Second
+
+// startPollerWithoutFsnotify tears down a backend that failed to come up and
+// leaves the adaptive poller as the repo's only update mechanism. Callers
+// record the degraded reason first so the mode stays visible to operators.
+func (w *Watcher) startPollerWithoutFsnotify() {
+	w.degradedNoFsnotify = true
+	if w.fsw != nil {
+		w.fsw.Close()
+		w.fsw = nil
+	}
+	w.poller = newPoller(w, w.indexer, w.logger)
+	w.poller.Start()
 }
 
 // confirmWatchActive writes sentinel files under root in a polling loop
@@ -3316,21 +3359,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		}
 	}
 
-	relPath := idx.relKey(path)
-	callbackPath := idx.RelKey(path)
-	graphKey := idx.prefixPath(relPath)
-	priorNodes := idx.graph.GetFileNodes(graphKey)
-	priorFingerprint := storedExtractionGraphFingerprints(priorNodes)
-	priorEdges := w.countFileEdges(priorNodes)
-	priorResolved := 0
-	var priorIncoming map[string]int
-	if kind == ChangeModified {
-		priorResolved = w.countResolvedFileEdges(priorNodes)
-		priorIncoming = w.resolvedIncomingByNode(priorNodes)
-	}
-	// Freeze the before-image while the lane still owns the pre-mutation graph.
-	// Metadata-only refreshes may reuse and mutate the graph-owned node objects.
-	oldSymbols := cloneSymbolChangeNodes(callbackSymbols(priorNodes))
+	before := capturePointFileBefore(idx, path, kind)
 
 	// Opened immediately around the executor so the window spans every bounded
 	// derived pass this mutation runs — the affected-by re-resolution inside
@@ -3399,76 +3428,16 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		return nil
 	}
 
-	freshNodes := idx.graph.GetFileNodes(graphKey)
-	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
-	classification := pointMutationClassification(kind, result.DerivedInvalidation, priorFingerprint, freshFingerprint)
-	freshEdges := w.countFileEdges(freshNodes)
-
-	ev := GraphChangeEvent{
-		FilePath: path,
-		// The per-repo Indexer's prefix IS the key this watcher is
-		// registered under in MultiWatcher, so stamping it here is what
-		// makes a merged history row attributable to its repository.
-		RepoPrefix:     idx.RepoPrefix(),
-		Kind:           kind,
-		Classification: classification,
-		Timestamp:      time.Now(),
-		DurationMs:     time.Since(start).Milliseconds(),
-	}
-	switch kind {
-	case ChangeCreated:
-		ev.NodesAdded = len(freshNodes)
-		ev.EdgesAdded = freshEdges
-		w.captureSymbolChange(pending, callbackPath, nil, callbackSymbols(freshNodes))
-	case ChangeModified:
-		if classification == "structural" || classification == "artifact_only" {
-			ev.NodesRemoved = len(priorNodes)
-			ev.NodesAdded = len(freshNodes)
-			if freshEdges >= priorEdges {
-				ev.EdgesAdded = freshEdges - priorEdges
-			} else {
-				ev.EdgesRemoved = priorEdges - freshEdges
-			}
-			incomingBefore, incomingAfter := w.incomingRegressionForSurvivors(priorIncoming, freshNodes)
-			w.guardResolvedEdgeRegression(
-				path,
-				len(priorNodes),
-				len(freshNodes),
-				priorResolved,
-				w.countResolvedFileEdges(freshNodes),
-				incomingBefore,
-				incomingAfter,
-			)
-		}
-		if classification == "inert" {
-			w.captureSymbolChange(pending, callbackPath, oldSymbols, oldSymbols)
-		} else {
-			w.captureSymbolChange(pending, callbackPath, oldSymbols, callbackSymbols(freshNodes))
-		}
-	case ChangeDeleted, ChangeRenamed:
-		ev.NodesRemoved = len(priorNodes)
-		ev.EdgesRemoved = priorEdges
-		w.captureSymbolChange(pending, callbackPath, oldSymbols, nil)
-	}
-
-	w.historyMu.Lock()
-	w.history = append(w.history, ev)
-	if len(w.history) > maxHistory {
-		w.history = w.history[len(w.history)-maxHistory:]
-	}
-	w.historyMu.Unlock()
-	select {
-	case w.events <- ev:
-	default:
-	}
+	ev := w.capturePointFileChange(idx, path, kind, before, result.DerivedInvalidation, start, pending)
+	w.publishGraphChange(ev)
 	if w.logger != nil {
 		if laps, observed := PublicationStampsFrom(ctx).snapshotPatchLog(); observed {
 			w.logger.Info("graph patch complete",
 				zap.String("file", path),
 				zap.String("kind", string(kind)),
-				zap.String("delta_class", classification),
+				zap.String("delta_class", ev.Classification),
 				zap.Int64("ms", ev.DurationMs),
-				zap.Int("incident_edges", priorEdges),
+				zap.Int("incident_edges", before.edges.incident),
 				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}),
 				zap.Inline(laps))
 		} else {
@@ -3477,9 +3446,9 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 			w.logger.Info("graph patch complete",
 				zap.String("file", path),
 				zap.String("kind", string(kind)),
-				zap.String("delta_class", classification),
+				zap.String("delta_class", ev.Classification),
 				zap.Int64("ms", ev.DurationMs),
-				zap.Int("incident_edges", priorEdges),
+				zap.Int("incident_edges", before.edges.incident),
 				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}))
 		}
 	}
@@ -3499,65 +3468,155 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	return nil
 }
 
-// countFileEdges counts the edges incident to the given file nodes:
-// every out-edge plus the in-edges that originate outside the file
-// (an intra-file edge is already counted on its From side). Batched
-// so a disk backend pays two bulk lookups instead of 2N point queries.
-func (w *Watcher) countFileEdges(nodes []*graph.Node) int {
-	idx := w.currentMutationIndexer()
-	if idx == nil || len(nodes) == 0 {
-		return 0
+type pointFileBefore struct {
+	graphKey, callbackPath string
+	fingerprint            fileDeltaFingerprints
+	symbols                []*graph.Node
+	nodes                  int
+	edges                  pointFileEdges
+}
+
+func capturePointFileBefore(idx *Indexer, path string, kind ChangeKind) pointFileBefore {
+	graphKey := idx.prefixPath(idx.relKey(path))
+	nodes := idx.graph.GetFileNodes(graphKey)
+	// Metadata commits can mutate graph-owned nodes in place.
+	return pointFileBefore{
+		graphKey:     graphKey,
+		callbackPath: idx.RelKey(path),
+		fingerprint:  storedExtractionGraphFingerprints(nodes),
+		symbols:      cloneSymbolChangeNodes(callbackSymbols(nodes)),
+		nodes:        len(nodes),
+		edges:        countPointFileEdges(idx.graph, nodes, kind == ChangeModified),
+	}
+}
+
+func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification) GraphChangeEvent {
+	freshNodes := idx.graph.GetFileNodes(before.graphKey)
+	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
+	classification := pointMutationClassification(kind, plan, before.fingerprint, freshFingerprint)
+	structuralModify := kind == ChangeModified && (classification == "structural" || classification == "artifact_only")
+	var freshEdges pointFileEdges
+	if kind == ChangeCreated || structuralModify {
+		freshEdges = countPointFileEdges(idx.graph, freshNodes, structuralModify)
+	}
+
+	ev := GraphChangeEvent{
+		FilePath: path,
+		// The per-repo Indexer's prefix IS the key this watcher is
+		// registered under in MultiWatcher, so stamping it here is what
+		// makes a merged history row attributable to its repository.
+		RepoPrefix:     idx.RepoPrefix(),
+		Kind:           kind,
+		Classification: classification,
+		Timestamp:      time.Now(),
+		DurationMs:     time.Since(start).Milliseconds(),
+	}
+	switch kind {
+	case ChangeCreated:
+		ev.NodesAdded = len(freshNodes)
+		ev.EdgesAdded = freshEdges.incident
+		w.captureSymbolChange(pending, before.callbackPath, nil, callbackSymbols(freshNodes))
+	case ChangeModified:
+		if structuralModify {
+			ev.NodesRemoved = before.nodes
+			ev.NodesAdded = len(freshNodes)
+			if freshEdges.incident >= before.edges.incident {
+				ev.EdgesAdded = freshEdges.incident - before.edges.incident
+			} else {
+				ev.EdgesRemoved = before.edges.incident - freshEdges.incident
+			}
+			incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, freshEdges.incoming, freshNodes)
+			w.guardResolvedEdgeRegression(
+				path,
+				before.nodes,
+				len(freshNodes),
+				before.edges.resolvedOutgoing,
+				freshEdges.resolvedOutgoing,
+				incomingBefore,
+				incomingAfter,
+			)
+		}
+		if classification == "inert" {
+			w.captureSymbolChange(pending, before.callbackPath, before.symbols, before.symbols)
+		} else {
+			w.captureSymbolChange(pending, before.callbackPath, before.symbols, callbackSymbols(freshNodes))
+		}
+	case ChangeDeleted, ChangeRenamed:
+		ev.NodesRemoved = before.nodes
+		ev.EdgesRemoved = before.edges.incident
+		w.captureSymbolChange(pending, before.callbackPath, before.symbols, nil)
+	}
+	return ev
+}
+
+func (w *Watcher) publishGraphChange(ev GraphChangeEvent) {
+	w.historyMu.Lock()
+	w.history = append(w.history, ev)
+	if len(w.history) > maxHistory {
+		w.history = w.history[len(w.history)-maxHistory:]
+	}
+	w.historyMu.Unlock()
+	select {
+	case w.events <- ev:
+	default:
+	}
+}
+
+type pointFileEdges struct {
+	incident         int
+	resolvedOutgoing int
+	incoming         map[string]int
+}
+
+// Event counts and the regression guard share the same two batched reads.
+// Count intra-file edges once in the incident total, but include them in the
+// incoming reference count for surviving definitions.
+func countPointFileEdges(reader graph.Reader, nodes []*graph.Node, resolutions bool) pointFileEdges {
+	var counts pointFileEdges
+	if len(nodes) == 0 {
+		return counts
 	}
 	ids := make([]string, 0, len(nodes))
-	inFile := make(map[string]struct{}, len(nodes))
+	inFile := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
 		ids = append(ids, n.ID)
-		inFile[n.ID] = struct{}{}
+		inFile[n.ID] = resolutions && graph.IsReferenceableSymbol(n.Kind)
 	}
-	total := 0
-	for _, edges := range idx.graph.GetOutEdgesByNodeIDs(ids) {
-		total += len(edges)
-	}
-	for _, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
-		for _, e := range edges {
-			if _, ok := inFile[e.From]; !ok {
-				total++
+	for _, edges := range reader.GetOutEdgesByNodeIDs(ids) {
+		counts.incident += len(edges)
+		if resolutions {
+			for _, edge := range edges {
+				if edge != nil && !graph.IsUnresolvedTarget(edge.To) {
+					counts.resolvedOutgoing++
+				}
 			}
 		}
 	}
-	return total
+	for id, edges := range reader.GetInEdgesByNodeIDs(ids) {
+		countReferences := inFile[id]
+		incoming := 0
+		for _, edge := range edges {
+			if _, present := inFile[edge.From]; !present {
+				counts.incident++
+			}
+			if countReferences && graph.IsResolvableRefEdge(edge.Kind) {
+				incoming++
+			}
+		}
+		if incoming > 0 {
+			if counts.incoming == nil {
+				counts.incoming = make(map[string]int)
+			}
+			counts.incoming[id] = incoming
+		}
+	}
+	return counts
 }
 
 // resolvedEdgeRegressionFloor is the minimum pre-patch resolved-edge count
 // below which the shape-degradation guard stays quiet — a 1→0 or 3→1 file is
 // noise, not a resolution collapse worth self-healing.
 const resolvedEdgeRegressionFloor = 4
-
-// countResolvedFileEdges counts this file's OUTGOING edges whose target is a
-// concrete (resolved) node — an edge pointing at an `unresolved::` stub does
-// not count. Restricted to out-edges: an incoming edge's resolution state is
-// owned by the OTHER file, not this one. This is the signal countFileEdges
-// cannot give: an edge demoted from a resolved target to a stub keeps the total
-// incident-edge count identical while losing a resolution.
-func (w *Watcher) countResolvedFileEdges(nodes []*graph.Node) int {
-	idx := w.currentMutationIndexer()
-	if idx == nil || len(nodes) == 0 {
-		return 0
-	}
-	ids := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		ids = append(ids, n.ID)
-	}
-	total := 0
-	for _, edges := range idx.graph.GetOutEdgesByNodeIDs(ids) {
-		for _, e := range edges {
-			if e != nil && !graph.IsUnresolvedTarget(e.To) {
-				total++
-			}
-		}
-	}
-	return total
-}
 
 // guardResolvedEdgeRegression fires when a modify patch lost most of its
 // resolved edges on either side of the graph: the file's own out-edges dropped
@@ -3602,54 +3661,17 @@ func (w *Watcher) guardResolvedEdgeRegression(path string, nodesBefore, nodesAft
 	w.enqueueReresolve(path)
 }
 
-// resolvedIncomingByNode returns, per referenceable definition node in `nodes`,
-// the count of resolvable reference edges currently bound INTO it (callers,
-// type/field references, …). countResolvedFileEdges is out-edge-only and so is
-// structurally blind to a definition losing its incoming callers on a re-parse
-// — this is the signal that catches an external revert zeroing a surviving
-// symbol's usages.
-func (w *Watcher) resolvedIncomingByNode(nodes []*graph.Node) map[string]int {
-	idx := w.currentMutationIndexer()
-	if idx == nil || len(nodes) == 0 {
-		return nil
-	}
-	ids := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		if n != nil && graph.IsReferenceableSymbol(n.Kind) {
-			ids = append(ids, n.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	byNode := make(map[string]int, len(ids))
-	for id, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
-		c := 0
-		for _, e := range edges {
-			if e != nil && graph.IsResolvableRefEdge(e.Kind) {
-				c++
-			}
-		}
-		if c > 0 {
-			byNode[id] = c
-		}
-	}
-	return byNode
-}
-
 // incomingRegressionForSurvivors sums the incoming resolved-edge counts, before
 // and after the re-parse, over only the definitions that SURVIVED it (present
 // in both snapshots by node ID). Restricting to survivors keeps a genuinely
 // deleted symbol's lost callers from reading as a regression, so the guard's
 // incoming arm fires only when a symbol that is still defined lost the callers
-// bound into it. `before` is the resolvedIncomingByNode snapshot captured on
-// the pre-re-parse nodes; `after` is the file's fresh node set.
-func (w *Watcher) incomingRegressionForSurvivors(before map[string]int, after []*graph.Node) (sumBefore, sumAfter int) {
-	if len(before) == 0 || len(after) == 0 {
+// bound into it.
+func incomingRegressionForSurvivors(before, after map[string]int, survivors []*graph.Node) (sumBefore, sumAfter int) {
+	if len(before) == 0 {
 		return 0, 0
 	}
-	afterByID := w.resolvedIncomingByNode(after)
-	for _, n := range after {
+	for _, n := range survivors {
 		if n == nil {
 			continue
 		}
@@ -3658,7 +3680,7 @@ func (w *Watcher) incomingRegressionForSurvivors(before map[string]int, after []
 			continue
 		}
 		sumBefore += b
-		sumAfter += afterByID[n.ID]
+		sumAfter += after[n.ID]
 	}
 	return sumBefore, sumAfter
 }

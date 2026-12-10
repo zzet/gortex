@@ -26,6 +26,8 @@ The core registry (`internal/semantic/lsp/registry.go`):
 | `tsgo`                       | `tsgo --lsp`                     | typescript, javascript      | 5                |
 | `typescript-language-server` | `typescript-language-server`     | typescript, javascript      | 6                |
 | `pyright`                    | `pyright-langserver`             | python                      | 5                |
+| `pyrefly`                    | `pyrefly lsp`                    | python                      | 6                |
+| `ty`                         | `ty server`                      | python                      | 7                |
 | `rust-analyzer`              | `rust-analyzer`                  | rust                        | 5                |
 | `clangd`                     | `clangd --background-index`      | c, c++, objc, objc++        | 5                |
 | `jdtls`                      | `jdtls`                          | java                        | 6                |
@@ -59,7 +61,71 @@ native-Go TypeScript compiler's LSP mode — is the default TS/JS winner
 when its binary is on `PATH` (one native process instead of a
 node + tsserver + typingsInstaller tree); `typescript-language-server`
 serves wherever `tsgo` is missing or fails to spawn. The same rule
-gives `.py` a `pyrefly` fallback when `pyright` is not installed.
+gives `.py` a `pyrefly` fallback when `pyright` is not installed, and a
+`ty` fallback after that. `ty` (Astral's Python type checker) is ranked
+last so installing it never changes routing for a machine that already
+has `pyright` or a trusted `pyrefly`. The `pyright` spec counts as
+installed when only one of its alternates (`jedi-language-server`,
+`pylsp`) is on `PATH`, so those still win over `ty`.
+
+A server that is off for the repository is passed over the same way as
+a missing one: a server disabled with `GORTEX_LSP_DISABLE` or
+`enabled: false`, and a server that runs the project's build and that
+you have not turned on for that repository (see
+[Servers that run the project's build](#servers-that-run-the-projects-build)).
+The next installed server for the extension serves instead, at index
+time and for queries alike. Turned on, a build-running server keeps its
+place in the order.
+
+`ty` runs no project code: it reads the virtual environment from its
+layout and never starts an interpreter, so, like `pyright`, it is on
+without a build trust opt-in. `pyrefly` is off until you trust its
+build, so with `pyrefly` and `ty` installed and `pyright` absent, `ty`
+serves Python until you trust `pyrefly` for the repository, and
+`pyrefly` serves from then on.
+
+To make `ty` the Python server while `pyright` is also installed, disable
+`pyright` (`GORTEX_LSP_DISABLE=pyright`, or `enabled: false` under its
+`semantic.providers` entry). Raising `ty`'s `priority` in `.gortex.yaml`
+moves only the index-time enrichment pass to `ty`; query-time requests
+can still start `pyright`, because extension routing follows the
+built-in order above.
+
+`ty` and other servers built on incremental query engines cancel every
+in-flight request when an open document changes and answer it with
+`ContentModified` (`-32801`). Gortex resends read-only requests
+(`textDocument/*`, call and type hierarchy, `workspace/symbol`) up to
+three times when that happens. A reference-confirmation request that is
+still cancelled after that is asked again once the concurrent part of the
+pass has stopped opening and closing documents. A request that never gets
+an answer marks the pass `partial`, with the count in `abort_reason` and
+`bound_reason: content_modified`: `index_health` reports the enrichment as
+incomplete and advises re-running it (a longer
+`GORTEX_LSP_ENRICH_TIMEOUT` does not help, since the pass finished in
+time), no completion marker is written, and the deferred enrichment path
+keeps the repository pending so a later pass asks again. A pass that is
+also cut by its deadline reports `bound_reason: budget`. `ty` keeps the `didOpen` / `didClose`
+document lifecycle: it does not notice on-disk edits to a file that was
+never opened, so `GORTEX_LSP_OPEN_DOCS=off` would let it answer from
+stale text.
+
+`ty` searches only its configured roots, so a script that imports a file
+beside it by bare name (`from common import read`, with `common.py` in the
+script's own directory, which Python puts on `sys.path`) resolves under
+`pyright` but not under `ty`. The enrichment pass finds those directories
+in the graph (a per-name import edge that landed on a definition next to
+the importing file) and passes them to `ty` as `environment.extra-paths`
+in its `initializationOptions`. Nothing is written into the repository.
+`ty` merges them after the project's own `ty.toml` / `[tool.ty]` list,
+which keeps its entries and wins on a module name both define. Extra
+paths apply to the whole workspace and are searched before the standard
+library and installed packages, so a directory is left out when it holds
+a module some file imports under a name that is also a standard-library
+module, a top-level module of the repository root or `src/`, or a module
+of another such directory, or a module that a file outside the directory
+imports as a third-party package (a script folder with its own `yaml.py`
+next to `import yaml` elsewhere). `ty` reads its options only at initialize, so the first pass
+that finds a different set restarts the server once.
 
 `clangd` is the one server that needs a compilation database for full
 enrichment. Point it at a `compile_commands.json` (or a `compile_flags.txt`
@@ -123,6 +189,7 @@ rustup component add rust-analyzer
 
 # Python (pick one)
 npm install -g pyright            # recommended
+uv tool install ty                # alt (ty server)
 pip install jedi-language-server  # alt
 pip install python-lsp-server     # alt (pylsp)
 
@@ -229,6 +296,15 @@ semantic:
       languages: [python]
       priority: 1
       enabled: true
+    - name: scip-cpp
+      command: scip-clang
+      args:
+        - --compdb-path=/abs/path/to/compile_commands.json
+        - --index-output-path={output}
+        - --jobs=8
+      languages: [cpp, c]
+      priority: 1
+      enabled: true
 ```
 
 How an entry is read:
@@ -244,6 +320,10 @@ How an entry is read:
   appended to `args`, and sets `SCIP_OUTPUT` to the same path. A tool
   that ignores both and writes `index.scip` or `dump.scip` in the
   repository root is picked up from there.
+- A tool whose output flag has another name takes the path through the
+  `{output}` placeholder: an argument containing `{output}` gets the
+  path in its place, and `--output` is then not appended. scip-clang
+  needs this (`--index-output-path={output}`); it rejects `--output`.
 - `mode: definitions` imports definitions only and skips the reference
   edges.
 - The entries are read from the daemon's own configuration, for example
@@ -259,14 +339,46 @@ What to expect:
   nothing changed, start the daemon once with
   `GORTEX_WARMUP_FORCE_ENRICH=1`. It is a whole-repository run each time:
   an edit is not reflected in the imported edges until the next run.
-- An entry that lists two languages runs the tool once for each.
+- An entry that lists two languages runs the tool once per repository,
+  not once per language.
 - The run shares the per-repository enrichment time limit: ten minutes
   plus 40 ms per symbol node, capped at ninety minutes, or exactly
   `GORTEX_LSP_ENRICH_TIMEOUT` when that is set. A tool still running at
   the limit is stopped and nothing is imported.
+- An index larger than 1 GiB, or one that cannot be decoded, is not
+  imported, and the daemon log records the reason.
 - The tool has to be able to compile the repository. Restore or install
   its dependencies first (`dotnet restore`, `npm install`, a Python
   environment); a project the tool cannot load contributes no edges.
+
+C and C++ indexes (scip-clang) are read with a few rules of their own:
+
+- A class lists its whole ancestry in the index. Gortex records `extends`
+  edges to its direct bases only, and an overriding method gets an
+  `overrides` edge to the method it overrides, so `relations` with
+  `hierarchy` and `overrides` answer from them.
+- A class or function the index uses but does not define, because its
+  body is in a file outside the compilation database (an engine or SDK
+  tracked as a second repository), is bound to the one node of a tracked
+  repository with the same owner, name and kind. An overloaded name, a
+  class seen only through forward declarations, a method of a class name
+  that two libraries define, and a free function whose only namesake is in
+  another namespace bind to nothing.
+- That binding needs the other repository in the store when the pass
+  runs. The first index of a repository under 50,000 files is built in
+  memory (`GORTEX_SHADOW_MAX_FILES`), and its pass sees only that
+  repository. Track the engine or SDK first, then the game, then restart
+  the daemon once with `GORTEX_WARMUP_FORCE_ENRICH=1`. That pass runs the
+  tool again, against the store, and adds the edges into the other
+  repository.
+- scip-clang indexes the files under the directory it runs in, the
+  repository root; headers outside it are not imported.
+- A provider entry has no per-repository setting: it runs in every
+  tracked repository with C or C++ files, with the same arguments. With a
+  game and its engine tracked, a `--compdb-path` that names the game's
+  database would also be run from the engine's root. Point `command` at a
+  wrapper that runs the tool only in the game's root and elsewhere writes
+  an empty file to the output path, which imports nothing.
 
 Tools the import has been run against:
 
@@ -275,6 +387,7 @@ Tools the import has been run against:
 | C#                      | `scip-dotnet` 0.2.16             | Run on a 19,900-file repository with several solutions. `index` with no path uses the solution in the repository root; list the solutions after `index` when there are several or they live in subdirectories. |
 | Rust                    | `rust-analyzer scip` (1.95.0)    | Small sample only. Calls through a trait object and a generic resolve. |
 | TypeScript / JavaScript | `scip-typescript` 0.5.2          | Small sample only. Needs a `tsconfig.json` in the repository root, or add `--infer-tsconfig`. Calls through an interface method were not attributed in that run, which predates the TypeScript extractor emitting a node for each interface method signature. |
+| C / C++                 | `scip-clang` 0.4.3               | An Unreal Engine 5 game: 1,619 translation units from its `compile_commands.json`, 3,248 files in the index. 16 minutes with `--jobs=10` on a 32-thread machine that was busy with other builds, peak memory of the tool's processes 9-11 GB, a 121 MB index, imported in 3 seconds: 34,048 edges confirmed, 37,867 added, among them 1,041 method overrides and 873 base classes. Pass `--compdb-path` with an absolute path and `--index-output-path={output}`. Unreal writes each command into a `@file.rsp` response file that ends with `-MD -MF <file>`; that run used a copy of the database with the response files expanded and those flags removed, so nothing was written next to the sources. With the engine (88,000 files) tracked as a second repository, a second pass bound 15,948 calls, 1,370 overrides and 582 base classes into it; its import took 12 seconds after the tool run. |
 | Python                  | `scip-python` 0.6.8              | Two repositories of about 300 Python files each, in under 30 seconds. It reads every Python file under the repository root, tracked or not, so a local virtual environment or generated output inside the checkout multiplies its work: one such checkout had not finished after 46 minutes, and its tracked files alone took four. It also needs git, or `--project-version`, to name the project. On Windows this release stops at start-up with an invalid regular expression error (it builds a pattern from the path separator), so it needs a fixed build there. |
 
 ## Lifecycle
@@ -530,6 +643,12 @@ demand-first, so a declaration whose incoming calls are skipped at a deadline
 cut still loses no reachable edge. The count of declined round trips rides on
 the pass-complete log as `incoming_calls_skipped`.
 
+A server whose outgoing side omits property reads (`ty`: its outgoing calls
+leave out `item.value` for a `@property def value`, while incoming calls on the
+getter list every reader) is also asked for the incoming calls of every
+property getter the sweep visits, one request per getter. The readers land as
+`lsp_resolved` call edges at the read, as an outgoing hop would have put them.
+
 ### Compile-database preflight (clangd)
 
 Before enriching a repository with a server that needs a compilation database
@@ -709,6 +828,102 @@ environment only; no repository or user config file can set it. The check runs
 on every server start, so after setting it restart the daemon; re-index the
 repository if you want the skipped enrichment pass to run at the same commit.
 
+### Servers that run the project's build
+
+Several servers compile or evaluate project files to answer queries. Any
+agent with access to Gortex can write those files and then, with an ordinary
+read, make such a server run them as you. Gortex therefore keeps every
+build-running server **off by default**, and runs the ones that can work
+without build code in a build-free mode.
+
+| Server | Default | Trust variable |
+| --- | --- | --- |
+| `rust-analyzer` | on, with build scripts, proc-macros and check-on-save off (`cargo.buildScripts.enable`, `procMacro.enable`, `checkOnSave` sent as `false`) | `GORTEX_LSP_RUST_TRUST_BUILD` restores them |
+| `jdtls` | on, with Maven / Gradle import and autobuild off (above) | `GORTEX_LSP_JDTLS_TRUST_BUILD` |
+| `phpactor` | on, without including the project's Composer autoloader (`composer.enable: false`); its indexer still locates classes. intelephense runs no project code | `GORTEX_LSP_PHP_TRUST_BUILD` |
+| `sourcekit-lsp` | **off**; when on, gated on `Package.swift`, `Package@swift-*.swift`, `Package.resolved`, `.sourcekit-lsp/config.json` | `GORTEX_LSP_SWIFT_TRUST_BUILD` |
+| `kotlin-language-server` | **off**; when on, gated on Gradle and Maven build files (`*.gradle(.kts)`, `gradle.properties`, the wrappers, `gradle/wrapper/*`, version catalogs, `buildSrc/`, `pom.xml`, `.mvn/`) | `GORTEX_LSP_KOTLIN_TRUST_BUILD` |
+| `omnisharp` / `csharp-ls` (and the C# pre-restore) | **off**; when on, gated on MSBuild files (`*.csproj`, `*.fsproj`, `*.vbproj`, `*.proj`, solutions, `*.props`, `*.targets`, `*.rsp`, `global.json`, `nuget.config`, `omnisharp.json`) | `GORTEX_LSP_CSHARP_TRUST_BUILD` |
+| `ruby-lsp` / `solargraph` | **off**; when on, gated on `Gemfile` / `gems.rb`, their lockfiles, `*.gemspec`, `.bundle/config`, `.rubocop.yml`, `.solargraph.yml`, `ruby_lsp/` add-ons | `GORTEX_LSP_RUBY_TRUST_BUILD` |
+| `zls` | **off**; when on, gated on `build.zig`, `build.zig.zon`, `zls.json` | `GORTEX_LSP_ZIG_TRUST_BUILD` |
+| `ocamllsp` | **off**; when on, gated on `dune`, `dune-project`, `dune-workspace`, `.merlin` | `GORTEX_LSP_OCAML_TRUST_BUILD` |
+| `lua-language-server` | **off**; when on, gated on `.luarc.json` / `.luarc.jsonc` | `GORTEX_LSP_LUA_TRUST_BUILD` |
+| `haskell-language-server` | **off**: type checking runs Template Haskell, which any source file can enable | `GORTEX_LSP_HASKELL_TRUST_BUILD` |
+| `elixir-ls` | **off**: loading the project compiles it, which runs module bodies and macros from every source file | `GORTEX_LSP_ELIXIR_TRUST_BUILD` |
+| `pyrefly` | **off**: it runs the interpreter, or interpreter-finding command, the project's `pyrefly.toml` / `pyproject.toml` names, or a venv it finds in the project. pyright (the default Python server) and ty stay on | `GORTEX_LSP_PYREFLY_TRUST_BUILD` |
+
+> **Note on `rust-analyzer`:** even in its default build-free mode (build
+> scripts, proc-macros, and check-on-save off), `rust-analyzer` still runs
+> `cargo metadata` to load the workspace graph. That can fetch git and registry
+> dependencies declared in `Cargo.toml` over the network from the daemon
+> process — outside an agent's sandbox. Set `GORTEX_LSP_DISABLE=rust-analyzer`
+> in the daemon's environment to turn `rust-analyzer` off for every repository
+> if you want to prevent that network access.
+
+**Turning them on.** Pick one of:
+
+- `gortex init` asks when any of these servers is installed (off, this
+  project, or every project), and `gortex init --lsp-build-trust
+  off|project|global` sets it without the wizard;
+- `gortex config lsp-build-trust project [path]` / `global` / `off` changes it
+  later, and `gortex config lsp-build-trust status [path]` shows it. Each
+  change leaves exactly the setting asked for: `project` also clears the
+  global setting, and `off` also removes a parent project entry that covered
+  the path (it says which). Both print the setting now in effect, and warn
+  when a trust variable is set in the environment;
+- edit your user config by hand:
+
+  ```yaml
+  # ~/.gortex/config.yaml (or $XDG_CONFIG_HOME/gortex/config.yaml)
+  lsp:
+    build_trust:
+      global: []            # servers trusted everywhere: names, languages, or "all"
+      projects:
+        - root: /home/me/src/app
+          servers: [swift]  # empty or omitted: every server
+  ```
+
+- or set the server's variable (or `GORTEX_LSP_TRUST_BUILD=1` for all of them)
+  in the daemon's environment.
+
+The setting is read only from your user config (`~/.gortex/config.yaml`, or
+`$XDG_CONFIG_HOME/gortex/config.yaml`) and the daemon's environment: neither a
+repository's `.gortex.yaml` nor a server config file passed via `--config`
+grants trust, and agent sessions cannot write your config directory. Run
+`gortex config lsp-build-trust status` to see which config file is read.
+Turning servers on applies the next time Gortex uses them, with no
+restart. Turning them off stops new files reaching them at once; a server
+already running keeps running until the daemon restarts (`gortex daemon
+restart`). Deleting the user config resets build trust: a running daemon
+writes its tracked repositories back to it, but not `lsp.build_trust`.
+
+**The build-file gate (second layer).** Once a server with build files is on,
+it is still not started in a workspace, and no file is opened in it, while one
+of its build files is untracked, staged but not committed, or differs from
+`HEAD` — in the opened file's directory or any directory above it up to the
+workspace root (checked on every open), or elsewhere in the work tree as `git
+ls-files` lists it (refreshed at most every 30 seconds, and on every server
+start). The gate always checks against the workspace the server serves, not a
+directory a tool passes in. It compares each file's bytes with the blob `HEAD`
+records (a checkout with CRLF line endings matches; a committed symbolic link
+must keep its committed target text, and its target must be committed and
+unchanged too), and caches its verdict by the file's identity, size and
+modification time. It is a second layer, not a boundary: see the risks you
+accept by turning a server on in
+[SECURITY.md](../SECURITY.md#language-servers-and-repository-build-code).
+
+A refused workspace or document is reported like the build server case above:
+the enrichment pass is skipped with the reason, on-demand tools return it, and
+the daemon logs one warning per server and workspace.
+
+Agent sessions cannot write the files that pick what these servers run,
+whatever their contents — `.sourcekit-lsp/`, `buildServer.json`, `.bsp/`,
+`.swiftpm/`, `.build/`, `rust-analyzer.toml`, `rust-project.json`,
+`.cargo/config(.toml)`, `rust-toolchain(.toml)`, `.phpactor.json` /
+`.phpactor.yml`, `*.pth`, `pyvenv.cfg`, `.venv/`, `venv/`, `site-packages/`,
+`node_modules/`, `.ruby-lsp/` and `.terraform/` — at any depth (see
+[SECURITY.md](../SECURITY.md#language-servers-and-repository-build-code)).
+
 ### Java — heap cap (`jdtls`)
 
 Gortex starts `jdtls` with a 2 GiB maximum heap (`--jvm-arg=-Xmx2G`). Without
@@ -754,6 +969,16 @@ not understand `--jvm-arg`; if jdtls fails to start or ignores the cap, set
   boot but the subprocess failed to initialise (commonly a missing
   dependency such as `node` for `pyright`, or a workspace-config
   mismatch). The error surfaces the LSP server's stderr.
+- **`semantic enrichment complete` logged at warn, `unresponsive: true`
+  in `index_health`:** the server started but answered none of the
+  requests the pass sent (every one timed out or failed), so the pass
+  produced nothing for that language and `semantic_enrichment_ok` is
+  false. `degraded_reason` gives the request count. A server that is
+  still warming up, for example on its first index of a workspace, can
+  also time out every request of a small pass (30 s each by default;
+  `GORTEX_LSP_CALL_TIMEOUT` changes it); the flag clears on the next
+  pass once it answers. If it persists, run the server by hand against the
+  repository, or try a newer release of it.
 - **`workspace ... is not usable as a working directory` error:** the
   caller supplied a workspace root that names no directory. The router
   refuses it rather than spawning the server there, because that value

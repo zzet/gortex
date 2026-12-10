@@ -11,13 +11,14 @@ import (
 	"time"
 )
 
-func TestServeMCPEightClientsInitializeThenFirstToolAtDefaultCapacity(t *testing.T) {
-	slots := newMCPDispatchSlots(defaultMaxConcurrentMCPDispatches)
+func TestServeMCPClientsInitializeThenFirstToolAtDefaultCapacity(t *testing.T) {
+	limit := mcpDispatchLimit("")
+	slots := newMCPDispatchSlots(limit)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unpark := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(unpark)
-	started := make(chan struct{}, defaultMaxConcurrentMCPDispatches)
+	started := make(chan struct{}, limit)
 	var tools atomic.Int32
 	dispatch := func(ctx context.Context, frame []byte) ([]byte, error) {
 		var envelope mcpRequestEnvelope
@@ -39,7 +40,7 @@ func TestServeMCPEightClientsInitializeThenFirstToolAtDefaultCapacity(t *testing
 	}
 	var conns []net.Conn
 	var readers []*bufio.Reader
-	for range defaultMaxConcurrentMCPDispatches {
+	for range limit {
 		conn, reader, _ := startMCPConnectionWithHooksTest(t, time.Second, dispatch, &mcpConnectionHooks{dispatchSlots: slots})
 		conns = append(conns, conn)
 		readers = append(readers, reader)
@@ -51,8 +52,8 @@ func TestServeMCPEightClientsInitializeThenFirstToolAtDefaultCapacity(t *testing
 		writeMCPTestFrame(t, conn, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 		awaitMCPTestSignal(t, started, "initialized handler did not acquire its slot")
 	}
-	if len(slots) != defaultMaxConcurrentMCPDispatches {
-		t.Fatalf("held initialized slots = %d, want %d", len(slots), defaultMaxConcurrentMCPDispatches)
+	if len(slots) != limit {
+		t.Fatalf("held initialized slots = %d, want %d", len(slots), limit)
 	}
 	for _, conn := range conns {
 		writeMCPTestFrame(t, conn, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read"}}`)
@@ -71,8 +72,8 @@ func TestServeMCPEightClientsInitializeThenFirstToolAtDefaultCapacity(t *testing
 			t.Fatalf("client %d first tool response = %#v", i, response)
 		}
 	}
-	if got := tools.Load(); got != defaultMaxConcurrentMCPDispatches {
-		t.Fatalf("tool dispatches = %d, want %d", got, defaultMaxConcurrentMCPDispatches)
+	if got := int(tools.Load()); got != limit {
+		t.Fatalf("tool dispatches = %d, want %d", got, limit)
 	}
 }
 

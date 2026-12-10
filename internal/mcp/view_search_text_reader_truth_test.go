@@ -127,6 +127,7 @@ func TestCommittedTopViewRefusesTextSearchAsACapability(t *testing.T) {
 // now has that it did not have before.
 func TestCommittedTreeRefusalExplainsItself(t *testing.T) {
 	stack := newRefStack(t)
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
 
 	res, err := stack.call(t, "search_text", refSelector("git_ref", "refs/heads/feature"),
 		map[string]any{"query": "func Keeper"}, stack.srv.handleSearchText)

@@ -234,6 +234,7 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 	nodesByRepoLanguageName := make(map[resolverNameLookupScope]map[string][]*graph.Node, len(groups))
 	nodesByRepoName := make(map[string]map[string][]*graph.Node)
 	nodesByExternLanguageName := make(map[string]map[string][]*graph.Node, len(externGroups))
+	mergeSeen := make(map[string]struct{})
 	for i, scope := range ordered {
 		hits := results[i]
 		if hits == nil {
@@ -258,7 +259,7 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 			nodesByRepoName[scope.repo] = repoHits
 		}
 		for name, nodes := range hits {
-			repoHits[name] = appendUniqueResolverNodes(repoHits[name], nodes)
+			repoHits[name] = appendUniqueResolverNodes(repoHits[name], nodes, mergeSeen)
 		}
 	}
 	for i, languageKey := range externKeys {
@@ -283,11 +284,34 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 	return groupCount, queriedNames, nil
 }
 
-func appendUniqueResolverNodes(dst, src []*graph.Node) []*graph.Node {
+// appendUniqueResolverNodes preserves the first candidate for each ID. seen
+// is page-local scratch; no cache entry keeps a reference to it.
+func appendUniqueResolverNodes(dst, src []*graph.Node, seen map[string]struct{}) []*graph.Node {
 	if len(src) == 0 {
 		return dst
 	}
-	seen := make(map[string]struct{}, len(dst)+len(src))
+	// Tiny buckets are cheaper to scan than to clear and fill the map.
+	if len(dst)+len(src) <= 8 {
+	next:
+		for _, node := range src {
+			if node == nil {
+				continue
+			}
+			for _, existing := range dst {
+				if existing != nil && existing.ID == node.ID {
+					continue next
+				}
+			}
+			dst = append(dst, node)
+		}
+		return dst
+	}
+	// Do not retain an exceptionally large bucket in the page scratch.
+	if len(dst)+len(src) > 1024 {
+		seen = make(map[string]struct{}, len(dst)+len(src))
+	} else {
+		clear(seen)
+	}
 	for _, node := range dst {
 		if node != nil {
 			seen[node.ID] = struct{}{}

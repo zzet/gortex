@@ -1459,8 +1459,11 @@ func (s *Server) handleIndexRepository(ctx context.Context, req mcp.CallToolRequ
 				"path %q is not a tracked repository; use track_repository to add it",
 				path)), nil
 		}
-		result, err := s.multiIndexer.IndexRepo(prefix)
+		result, err := s.multiIndexer.IndexRepoCtx(s.progressCtx(ctx, req), prefix)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+				return nil, ctxErr
+			}
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		s.startBackgroundAnalysis("index")
@@ -1727,7 +1730,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 			if errors.Is(err, errProjectedSourceMoved) {
 				return nil, err
 			}
-			return searchRefusalToolResult(err), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
 
@@ -1735,7 +1738,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 	if node == nil {
 		removed, err := s.removedByPendingProjection(ctx, req, id)
 		if err != nil {
-			return searchRefusalToolResult(err), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 		if removed {
 			return removedProjectedSymbolGuidance(id, false), nil
@@ -1846,7 +1849,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	ctx, err = s.bindPendingSearch(ctx)
 	if err != nil {
 		if errors.Is(err, projectionSuperseded) {
-			return searchRefusalToolResult(err), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 		return nil, err
 	}
@@ -2111,7 +2114,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		nodes, nameMore, err = nameOnlySymbolCandidates(graph.WithSymbolSearchRead(ctx), s.readerFor(ctx), fq.Name, fetchLimit, candidateScope)
 		if err != nil {
 			if errors.Is(err, projectionSuperseded) {
-				return searchRefusalToolResult(annotateSearchRefusal(ctx, searchRefusalNameCandidates, err)), nil
+				return s.metadataReadError(ctx, req, annotateSearchRefusal(ctx, searchRefusalNameCandidates, err)), nil
 			}
 			return symbolSearchRetrievalFailure(ctx, err)
 		}
@@ -2850,6 +2853,8 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 				// projection window. The request proved its bytes equal the
 				// index, so the file's own published rows answer, still pending.
 				sg = published
+			} else if definitions := s.summaryDefinitionsAfterMetadataTimeout(ctx, fp, canonical); definitions != nil {
+				sg = definitions
 			}
 		}
 	} else if storeErr != nil {
@@ -3034,7 +3039,7 @@ func (s *Server) handleGetCallChain(ctx context.Context, req mcp.CallToolRequest
 	var bindErr error
 	ctx, bindErr = s.bindPendingRelationReads(ctx)
 	if bindErr != nil {
-		return mcp.NewToolResultError(bindErr.Error()), nil
+		return s.metadataReadError(ctx, req, bindErr), nil
 	}
 	id, err := s.symbolIDArg(ctx, req)
 	if err != nil {
@@ -3077,7 +3082,7 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		if errors.Is(bindErr, errProjectedSourceMoved) {
 			return nil, bindErr
 		}
-		return mcp.NewToolResultError(bindErr.Error()), nil
+		return s.metadataReadError(ctx, req, bindErr), nil
 	}
 	target, err := req.RequireString("id")
 	if err != nil {

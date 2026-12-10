@@ -214,6 +214,8 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 | `get_repo_outline` | Narrative single-call repo overview — top languages, communities, hotspots, most-imported files, entry points |
 | `plan_turn` | Opening-move router — returns ranked next calls with pre-filled args for a task description (~200 tokens) |
 
+Under full ACK, `search_symbols` can retry once before ranking when the serving store proves an equivalent retirement of the superseded projection. It still returns the typed, retriable `projection_superseded` refusal when that proof is missing or the retry budget expires. Local ACK and pinned or editor-overlay searches do not take this retry.
+
 ## Graph traversal
 
 | Tool | Description |
@@ -331,7 +333,7 @@ call as *unknown* and re-read before assuming it did or did not land.
 |---|---|---|
 | Tool call / resource read / prompt fetch (all transports) | 60 s | `GORTEX_MCP_TOOL_TIMEOUT` (Go duration; `off` disables) |
 | Daemon socket, per JSON-RPC request | 60 s, terminal `-32001` | — |
-| Daemon socket and HTTP `/mcp`, shared concurrent dispatches | 8 | `GORTEX_MCP_MAX_CONCURRENT_DISPATCHES` (max 64) |
+| Daemon socket and HTTP `/mcp`, shared concurrent dispatches | Twice the visible CPU count, at least 8 and at most 16 | `GORTEX_MCP_MAX_CONCURRENT_DISPATCHES` (max 64) |
 | Daemon socket and HTTP `/mcp`, tool dispatch queue wait | Up to 5 s, clamped to the request deadline minus 100 ms; terminal `-32002` includes `queue_wait_ms` and `retry_after_ms` | `GORTEX_MCP_DISPATCH_QUEUE_WAIT` (Go duration, max 30 s; `0`/`off` restores the instant refusal) |
 | Control RPC (`daemon status` / `search_symbols` / `proxy`) | 30 s, terminal `timeout` | — |
 | Control RPC (`shutdown`) | unbounded on the daemon — the store flush precedes the ack. `gortex daemon stop` bounds its own wait at 30 s, then watches the process for up to 2 min and force-kills | — |
@@ -342,8 +344,9 @@ lanes. REST `/v1/tools/<name>` calls run their handlers directly and are not
 admitted through these lanes. Mutating calls have two reserved slots and can
 also use free shared slots. A dry-run rename (`rename_symbol` or `refactor`
 `rename` with `dry_run: true`) writes nothing and is admitted as a fast read;
-a rename that writes stays mutating. Slow calls (`outline`, `dead_code`
-and analysis) hold at most two slots; other calls use the fast lane. Free slots
+a rename that writes stays mutating. Slow calls (`outline`, `dead_code`,
+analysis, and the `ask` research agent, which makes up to 16 model calls)
+hold at most two slots; other calls use the fast lane. Free slots
 serve queued mutating calls first, then fast, then slow, with one bound: while
 a queued slow call has room in the slow lane, at most four grants in a row go
 to the other lanes before the slow lane takes the next one. That turn never
@@ -403,13 +406,13 @@ over a very large tree, or `ask` against a slow local model.
 | `get_symbol_source` | Source code of a single symbol (80% fewer tokens than Read). Returns `tokens_saved` per call. `compress_bodies` stubs bodies (with an optional `keep` subset); `max_lines` salience-truncates to a control-flow skeleton |
 | `batch_symbols` | Multiple symbols with source and a capped 1-hop callers/callees sample (`callers_truncated` / `callees_truncated` mark a cut; full neighbourhood is `get_callers` / `get_call_chain`) |
 | `find_import_path` | Correct import path for a symbol |
-| `explain_change_impact` | Risk-tiered blast radius with affected processes. A zero-edge target carries the same per-symbol `likely_unused` / `possible_extraction_gap` / `coverage_incomplete` caveat as `get_callers` |
+| `explain_change_impact` | Risk-tiered blast radius with affected processes. Impact entries can have kind `file`: a file whose module-level code calls into the blast radius. A zero-edge target carries the same per-symbol `likely_unused` / `possible_extraction_gap` / `coverage_incomplete` caveat as `get_callers` |
 | `get_recent_changes` | Files/symbols changed since timestamp. Rows are clamped to the session workspace and narrowed further by `repo`/`project`/`scope`; each multi-repo row names its `repo` |
 | `edit_symbol` | Edit a symbol's source directly by ID — no Read needed. Line-ending tolerant: an LF-authored `old_source` matches a CRLF file (and vice versa) and the replacement adopts the file's endings (`eol_normalized: true` rides on the response). Optional `base_sha` content-hash guard refuses the write when the on-disk SHA has drifted; every success carries `new_sha` so the next edit can pipeline without re-reading |
 | `edit_file` | Edit any file (markdown, config, spec, template, source) by exact string replacement — accepts absolute paths or repo-rooted paths. Line-ending tolerant: an LF-authored `old_string` matches a CRLF file (and vice versa) and the replacement is written with the file's own endings (`eol_normalized: true` rides on the response). Same `base_sha` / `new_sha` drift guard. Kills Read-before-Edit for files not in the graph |
 | `write_file` | Create or overwrite any file — atomic temp+rename, re-indexes on write. Same `base_sha` / `new_sha` drift guard |
 | `mutation_status` | What a file mutation actually did, after the fact. Reports `disk_status` (`committed` / `not_applied` / `failed` / `in_flight`) separately from `graph_status` (`fresh` / `pending` / `stale` / `failed`), selected by `receipt`, `mutation_id`, or `path`. Use it instead of retrying when an edit call was abandoned at its deadline |
-| `rename_symbol` | Coordinated multi-file rename with all references — definition, graph usages, receiver lines, and test names that embed the old identifier. Replacement is whole-identifier, so renaming `Get` leaves `GetUser` intact. Every target line is re-verified against disk and every affected file is parse-gated before anything is written, so the rename lands completely or is refused; `dry_run: true` returns the identical edit list without writing. Successful responses carry `status` (`applied` / `would_apply` / `no_edits`) plus per-file `bytes_written` / `new_sha` / `reindexed`. An existing unindexed target returns a structured `symbol_not_indexed` error only when the configured extractor anchors the requested declaration. Its `safe_fallback.request` is a guarded exact edit of that declaration line (`scope: declaration_only`); same-file and cross-file references remain explicitly unproven, and the refusal itself writes no bytes |
+| `rename_symbol` | Coordinated multi-file rename with all references — definition, graph usages, receiver lines, and test names that embed the old identifier. A C++ method also gets its in-class declaration (not a graph node), and a virtual method its whole override family; a C++ rename that cannot cover all of that (base method outside the graph, overloaded declaration, class not in the graph, a non-virtual method linked as an override of its namesake, a declaration or family site in a file still being reindexed) is refused. An out-of-line method of a lower-case class (`void my_class::run()`) is indexed as a free function, so its declaration is not renamed. Replacement is whole-identifier, so renaming `Get` leaves `GetUser` intact. Every target line is re-verified against disk and every affected file is parse-gated before anything is written, so the rename lands completely or is refused; `dry_run: true` returns the identical edit list without writing. Successful responses carry `status` (`applied` / `would_apply` / `no_edits`) plus per-file `bytes_written` / `new_sha` / `reindexed`. An existing unindexed target returns a structured `symbol_not_indexed` error only when the configured extractor anchors the requested declaration. Its `safe_fallback.request` is a guarded exact edit of that declaration line (`scope: declaration_only`); same-file and cross-file references remain explicitly unproven, and the refusal itself writes no bytes |
 | `move_symbol` | Relocate a function / method / type / variable / const to another file. Cross-package moves rewrite every qualified reference, drop the source import, add the target import, synthesise the target file if missing. Go for now |
 | `inline_symbol` | Replace every callsite of a trivial single-statement / single-expression callee with the body — refuses cleanly on defer, spawn, close-over-scope, multi-return, or side-effecting arg. `delete_after: true` removes the declaration. Go for now |
 | `safe_delete_symbol` | Atomic dead-code removal with a graph-aware safety gate. A `cascade` parameter (`off` / `preview` / `apply`) drives a fixed-point orphan-propagation pass; cross-workspace and out-of-closure callers (and, by default, test-only callers) disqualify a candidate |
@@ -419,6 +422,12 @@ over a very large tree, or `ask` against a slow local model.
 ### Symbol refactors versus whole-file lifecycle
 
 `move_symbol` and `safe_delete_symbol` (the facade's `refactor move` / `refactor delete`) relocate or remove **one symbol**, selected by symbol ID. `move_symbol` is Go-only — a non-Go symbol is refused with an explicit unsupported-language error — and a cross-package move rewrites every qualified reference and fixes the imports on both sides, while a same-package move leaves callers untouched. `safe_delete_symbol` works for any indexed language: it computes the referencing edges first and refuses the delete while any remain unless `force` is set, and `propagate` turns that refusal into a per-caller delete-and-patch plan.
+
+A real `safe_delete_symbol` (`dry_run:false`) does not count references while a re-index could be hiding one. Every refusal below is the retriable `file_view_pending` error and writes nothing, so a retry is safe; a dry run answers from the graph as before.
+
+- **Whole-repository re-index.** While any repository is being rebuilt, the delete refuses at once with `reason:"reindex_in_flight"` and `repositories` naming the ones in flight.
+- **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The delete takes its final reference count only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes during that count — refuses with `reason:"reindex_in_flight"`.
+- **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, or to a cascade member, is still parked, the delete refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. Only references that were bound to that symbol count: an unresolved call that merely shares its name does not block the delete. The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` overrides this check.
 
 `batch_edit`'s `move_file` and `delete_file` operate on a **whole file** of any language and rewrite nothing: no callers, no imports, no symbol analysis. They take a path selector, and source and destination must both resolve inside an indexed repository. A destination is never overwritten — an existing destination fails the transaction — and a symlink source or a destination path with any symlink component below the repository root is refused, so a lifecycle write cannot escape the repository. Optional `expected_sha256` pins the complete source bytes and fails the transaction on drift. The receipt records before/after digests per touched path, and a commit failure rolls every touched file back. Two batch paths that name one file are refused rather than given independent futures — a hard link, a case alias on a case-insensitive filesystem (which is what a case-only rename is), or a symlink and the file it points at. Two destinations that do not exist yet and whose names differ only by case or by Unicode normalisation (NFC versus NFD) — or that are the same name spelled through two paths to one directory — are refused on the same grounds, on every filesystem and even under a directory the batch would create: nothing on disk distinguishes them, so the batch cannot say which file was meant.
 
@@ -520,21 +529,32 @@ happened at all. A call abandoned before its response returns no evidence block
 
 ### Source mutation acknowledgement policy
 
-Set the daemon's startup configuration to choose when source edits acknowledge:
+The daemon's startup configuration chooses when source edits acknowledge.
+`local` is the default. It returns after the disk commit, exact file projection
+when available, and watcher admission, typically within a few hundred
+milliseconds. Cross-file relations (callers, usages, impact) for the edited
+symbols publish in the background and can lag the reply by a few seconds.
+
+`full` waits for the complete admitted patch, for up to the existing
+three-second publication budget. Select it to restore the behaviour of releases
+before v0.64.14:
 
 ```yaml
 edit:
   ack: full
 ```
 
-`full` is the default. It waits for the complete admitted patch, for up to the
-existing three-second publication budget. `local` returns after the disk commit,
-exact file projection when available, and watcher admission. Both policies
-release source path locks before waiting; a graph failure never reverses a disk
-commit. Invalid modes are rejected. This is daemon configuration, not a tool
-argument, and the response's `ack_mode` records the policy used for the operation.
-Existing `require_fresh`, `freshness_scope`, and `wait_deadline` metadata can
-request a specific tier under either policy.
+Both policies release source path locks before waiting; a graph failure never
+reverses a disk commit. Invalid modes are rejected. This is daemon
+configuration, not a tool argument, and the response's `ack_mode` records the
+policy used for the operation.
+
+To wait for fresh relations on a single call without changing the daemon
+policy, send the existing request metadata `require_fresh:true` with
+`freshness_scope:"relations"` (or `"file"` / `"derived"`) and an absolute
+RFC3339 `wait_deadline`. The reply then returns once that tier is fresh or the
+deadline passes, under either policy. Reads can do the same, or check
+`graph_freshness` first (see [Publication tiers and freshness](#publication-tiers-and-freshness)).
 
 Each committed source-file response adds `commit_seq`, the actual raw-byte
 `content_sha256` when known, `readback_exact`, and `graph_status_hint`.
@@ -554,7 +574,7 @@ invalidation can make a replay's file view unavailable or historical. Replays
 and `mutation_status` refresh live receipt evidence without parsing or writing
 again. Transactional batches retain journal authority and report per-file
 `file_views`; restarting does not reconstruct an original process-local
-projection sequence from the journal. Report full/default and explicit-local
+projection sequence from the journal. Report default-local and explicit-full
 measurements separately; changing the mode does not establish a latency target.
 
 ### Publication tiers and freshness
@@ -663,7 +683,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `get_communities` | Functional clusters (Louvain). Without `id`: list all. With `id`: members and cohesion for one community. Members and files are clamped to the session workspace; the partition is global, so a `repo`/`project`/`scope` narrowing is widened to the workspace and the response discloses it |
 | `get_processes` | Discovered execution flows. Without `id`: list all. With `id`: step-by-step trace. Clamped to the session workspace and narrowed further by `repo`/`project`/`scope` — out-of-scope steps are excised by subtree so the surviving chain keeps its real call shape |
-| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Untracked and ignored files are not observed — every scope reads `git diff`. |
+| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Untracked and ignored files are not observed — every scope reads `git diff`. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
 | `index_repository` | Index or re-index a repository path |
 | `reindex_repository` | Incrementally re-index a tracked repository — whole-root, or scoped to an optional `paths` subset. Multi-repo aware |
 | `contracts` | API contracts. `action: "list"` (default): detected HTTP/gRPC/GraphQL/topics/WebSocket/env/OpenAPI. `action: "check"`: orphan providers/consumers |
@@ -691,6 +711,8 @@ Gortex captures every large tool response into a bounded per-session ring; these
 | `get_symbol_history` | Symbols modified this session with counts; flags churning (3+ edits) |
 The `analyze` dispatcher also accepts a set of **facade-aliased kinds** that route to the captured legacy handler instead of the dispatcher switch: `processes` → `get_processes`, `communities` → `get_communities`, `contracts` → `contracts`, `architecture` → `get_architecture`, `clones` → `find_clones`, `health` → `audit_health`, `inspections` → `run_inspections`, `recent_changes` → `get_recent_changes`, and the other entries of the facade analyze migration table (see `mcp-facade-v1.md`). These aliases are **surface-independent**: they work for client (facade-v1), explicitly legacy-preset, and session-less HTTP callers alike, with no `tools_search` promotion — the HTTP dashboard endpoints depend on this under the `core`/`defer` default.
 
+
+When a WAL checkpoint needs readers to finish, Gortex interrupts the ownership audit and omits `repo_ownership` from that `index_health` response. A later health request can run the audit again.
 
 The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` language coverage) have an offline, whole-corpus counterpart for regression testing: the `gortex eval parity` CLI benchmarks per-language *resolved cross-file-dependent* coverage against a frozen baseline and is CI-fenced three ways — a per-language coverage floor, a frozen at-or-beyond-parity language count, and per-feature extraction goldens. See [features.md](features.md#coverage-churn-ownership).
 
@@ -727,6 +749,24 @@ A graph-grounded pull-request review surface. The forge-data tools self-serve PR
 | `suppress_finding` | Durably silence a review finding as a false positive (or `list` / `remove`) for the current repo — keyed over rule / category / symbol / file / source text so it survives the finding shifting lines. A permanent per-repo never-flag-again list (sidecar-backed) |
 
 `analyze` also takes `kind: "review"` — the idiomatic/correctness rulepack (NPE / thread-safety check-then-act / N+1 / logic-error, Go + Python) with the same graph-grounded false-positive-reduction post-pass that backs the `review` tool.
+
+When graph impact sets a HIGH or CRITICAL file tier, `risk_driver` in
+`file_risk` identifies the changed symbol that accounts for the tier and shows
+its direct and second-hop reach. The row's `affected` value is the widest total
+reach in the file and can come from a different symbol. A `lower_bound` or
+`truncated` driver describes incomplete reach. For these tiers,
+`uncovered_by_kind` partitions the existing `uncovered` count, including
+non-callable graph nodes. It is omitted if there is no uncovered evidence.
+
+GCX appends optional `<tool>.risk_driver` and `<tool>.uncovered_by_kind` sections
+keyed by file. The kind section has one row per kind. A response budget can omit
+these sections to keep room for the review tables.
+
+```bash
+gortex review --base main --format json |
+  jq '.file_risk[] | select(.risk_driver != null) |
+      {file, risk, affected, risk_driver, uncovered_by_kind}'
+```
 
 ## Multi-repo management
 
@@ -872,7 +912,7 @@ A read that answers off the graph never joins them, however convenient it would 
 
 | Tool | Description |
 |------|-------------|
-| `list_checkouts` | List the checkout families this daemon tracks — per family the primary corpus and epoch, its dedicated graphs, every registered working copy (mode, state, both reconciler clocks with their deadlines, path evidence, route, whether a build coordinator is live) and the views rooted in its graphs. `family` narrows by family id / graph id / repo prefix / a path inside a tracked repo. Reads the catalog only |
+| `list_checkouts` | List the checkout families this daemon tracks — per family the primary corpus and epoch, its dedicated graphs, every registered working copy (mode, state, both reconciler clocks with their deadlines, path evidence, route, whether a build coordinator is live) and the views rooted in its graphs. `family` narrows by family id / graph id / repo prefix / a path inside a tracked repo; `checkout_id` or `path` narrows to one checkout with its route and newest view build. Reads the catalog only |
 | `set_primary_checkout` | Make one corpus (`graph`: a graph id, repo prefix, or path) the base every automatic checkout of its family composes over. Previews the incumbent, the epoch, whether the move is accepted, and every checkout that must rebuild its layers; `confirm: true` runs it |
 | `forget_checkout` | Remove one checkout (`path`: a path or repo prefix), its corpus and everything rooted in it. Unlike `untrack_repository` it never demotes the checkout into the family's automatic lane. Previews the closure; `confirm: true` runs it |
 | `reconcile_checkouts` | Reconcile families against git and the filesystem now instead of waiting for the janitor — identities confirmed or allocated, the availability and removal clocks moved, build coordinators brought in line. `family` scopes it; omit for every family |
@@ -942,6 +982,13 @@ Read-only, URI-addressable, no args. Clients that speak resources can `resources
 | `gortex://surprises` | Cycles + dead code + cross-community call hubs |
 | `gortex://audit` | `audit_agent_config` with discovery defaults |
 | `gortex://questions` | TODO / FIXME / XXX / HACK / QUESTION rollup grouped by tag and assignee |
+
+The hotspot resources, `get_architecture`, `get_repo_outline`, `gortex_wakeup`, and
+`analyze kind=hotspots` start graph analysis on demand. A cold response includes
+`status: analysis_pending`, a message, and `retry_after_seconds`. Composite
+reports also list the `pending_fields` so the graph size, languages, and other
+available sections can be used immediately. The report uses `null` for counts
+that have not been computed. The Markdown wakeup digest puts the retry hint first, including for short token budgets.
 
 ## MCP prompts (3)
 

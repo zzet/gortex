@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zeebo/blake3"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -27,6 +28,14 @@ var errSymbolRemoved = errors.New("symbol was removed from the file since it was
 // and declarations sharing that ID were added or removed since the file was
 // indexed, so the current bytes cannot say which of them it is.
 var errSymbolAmbiguous = errors.New("symbol cannot be told apart from same-named declarations added or removed since the file was indexed")
+
+// symbolProjectionAmbiguity retains the exact projection used by the resolver.
+type symbolProjectionAmbiguity struct {
+	error
+	entry *projectionEntry
+}
+
+func (e *symbolProjectionAmbiguity) Unwrap() error { return e.error }
 
 // nodeLinesIn returns node's 1-based line range within content, the bytes
 // the caller read for node's file. The stored range is used only while the
@@ -172,7 +181,13 @@ func (s *Server) readNodeSource(ctx context.Context, node *graph.Node, absPath s
 		return nodeSource{}, err
 	}
 	var entry *projectionEntry
-	if facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
+	if view := requestViewFromContext(ctx); view != nil && view.linkedSymbolSource != nil {
+		selected := view.linkedSymbolSource
+		if node.ID != selected.node.ID || key != selected.entry.key {
+			return nodeSource{}, errProjectedSourceMoved
+		}
+		entry = selected.entry
+	} else if facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
 		facts.mu.RLock()
 		entry = facts.entries[key]
 		facts.mu.RUnlock()
@@ -207,9 +222,150 @@ func (s *Server) symbolLinesUnderLock(ctx context.Context, node *graph.Node, abs
 	entry := pendingFileProjections.snap.Load().entries[key]
 	if entry != nil && !entry.tombstone && entry.graphPath == node.FilePath && entry.rawHash == blake3.Sum256(content) {
 		start, end, err := s.declarationLinesIn(ctx, node, entry.layer.FileNodes(node.FilePath))
+		if err != nil && errors.Is(err, errSymbolAmbiguous) {
+			// An ID the graph has no row for, while the projection of exactly
+			// these bytes declares it, names that declaration. This is the
+			// answer the graph gives once the pending edit publishes.
+			if projected := entry.layer.NodeByID(node.ID); projected != nil && s.readerFor(ctx).GetNode(node.ID) == nil {
+				start, end, err = projected.StartLine, projected.EndLine, nil
+			}
+		}
 		if pendingFileProjections.snap.Load().entries[key] == entry {
+			if err != nil && errors.Is(err, errSymbolAmbiguous) {
+				return 0, 0, &symbolProjectionAmbiguity{error: err, entry: entry}
+			}
 			return start, end, err
 		}
 	}
 	return s.nodeLinesIn(ctx, node, content)
+}
+
+// pendingSymbolEditReceipt ties the exact projection to its own publication.
+// A receipt for another commit, even on the same path, cannot explain the
+// ambiguity this resolver found.
+func (s *Server) pendingSymbolEditReceipt(ctx context.Context, node *graph.Node, entry *projectionEntry) string {
+	if ctx.Err() != nil || entry.repoPrefix != node.RepoPrefix || !s.nodeInSessionScope(ctx, node) {
+		return ""
+	}
+	receipt := s.pendingRecordReceipt(ctx, s.mutationCommits.physicalProjectionRecord(entry), entry.repoPrefix, entry.graphPath, entry.key)
+	if receipt == "" || pendingFileProjections.snap.Load().entries[entry.key] != entry {
+		return ""
+	}
+	return receipt
+}
+
+// pendingPathReceipt returns the receipt of the latest tool write to the file
+// while that write's graph publication is still pending. It explains a lookup
+// that found no projection to read the file's current bytes from.
+func (s *Server) pendingPathReceipt(ctx context.Context, node *graph.Node, absPath string) string {
+	if ctx.Err() != nil || !s.nodeInSessionScope(ctx, node) {
+		return ""
+	}
+	record, ok := s.mutationCommits.recentForPath(node.FilePath)
+	if !ok {
+		return ""
+	}
+	return s.pendingRecordReceipt(ctx, record, node.RepoPrefix, node.FilePath, pathkey.MutationKey(absPath))
+}
+
+// pendingRecordReceipt returns record's publication receipt while it is owned
+// by this server, belongs to the caller's checkout, names exactly this file
+// and has not completed.
+func (s *Server) pendingRecordReceipt(ctx context.Context, record *mutationCommitRecord, repo, graphPath, key string) string {
+	if record == nil {
+		return ""
+	}
+	checkoutID, incarnation := mutationCheckoutScope(ctx)
+	record.mu.RLock()
+	receiptID, generation := record.publicationReceipt, record.reindexGeneration
+	owned := record.owner == s && record.relPath == graphPath && record.graph == mutationGraphPending &&
+		mutationCheckoutScopeMatches(checkoutID, incarnation, record.checkoutID, record.checkoutIncarnation)
+	record.mu.RUnlock()
+	if !owned || receiptID == "" || generation == 0 {
+		return ""
+	}
+	value, _ := s.mutationReceipts.Load(receiptID)
+	receipt, ok := value.(*mutationReceipt)
+	if !ok || receipt.id != receiptID || receipt.generation != generation || receipt.repo != repo ||
+		pathkey.MutationKey(receipt.path) != key ||
+		!mutationCheckoutScopeMatches(checkoutID, incarnation, receipt.checkoutID, receipt.checkoutIncarnation) {
+		return ""
+	}
+	receipt.mu.RLock()
+	pending := !receipt.completed
+	receipt.mu.RUnlock()
+	if !pending || ctx.Err() != nil {
+		return ""
+	}
+	return receipt.id
+}
+
+// pendingSymbolTarget resolves a symbol-targeted edit's id that the graph has
+// no row for. It runs only after the graph lookup missed, so an edit whose
+// target the graph holds never waits here. It first takes the file's edit
+// order, as the text-matching edit tools do, so an earlier edit of the file
+// that has written but not yet returned is complete before the lookup.
+//
+// The projection of the file's latest tool-written bytes then answers: a
+// declaration it holds is returned, and one it does not hold is missing. With
+// no projection, a pending publication of the file is returned as receipt so
+// the caller can refuse with a typed, retryable error. Otherwise both results
+// are empty and the symbol is not found.
+func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *graph.Node, receipt string) {
+	graphPath, local, ok := strings.Cut(id, "::")
+	if !ok || graphPath == "" || local == "" {
+		return nil, ""
+	}
+	absPath, err := s.resolveGraphPath(ctx, graphPath)
+	if err != nil {
+		return nil, ""
+	}
+	lockCtx, release, err := acquireMutationPath(ctx, absPath)
+	if err != nil {
+		return nil, ""
+	}
+	defer release()
+	if live := s.engineFor(ctx).GetSymbol(id); live != nil {
+		return live, ""
+	}
+	key := pathkey.MutationKey(absPath)
+	if entry := pendingFileProjections.snap.Load().entries[key]; entry != nil {
+		if entry.tombstone || entry.graphPath != graphPath {
+			return nil, ""
+		}
+		projected := entry.layer.NodeByID(id)
+		if projected == nil {
+			return nil, ""
+		}
+		resolved := *projected
+		if resolved.RepoPrefix == "" {
+			resolved.RepoPrefix = entry.repoPrefix
+		}
+		if resolved.FilePath != graphPath || resolved.RepoPrefix != entry.repoPrefix || !s.nodeInSessionScope(lockCtx, &resolved) {
+			return nil, ""
+		}
+		return &resolved, ""
+	}
+	owner, _ := s.indexerForRel(graphPath)
+	if owner == nil {
+		return nil, ""
+	}
+	return nil, s.pendingPathReceipt(lockCtx, &graph.Node{ID: id, FilePath: graphPath, RepoPrefix: owner.RepoPrefix()}, absPath)
+}
+
+// symbolEditPendingResult is the typed, retryable refusal for a symbol edit
+// whose target cannot be resolved while an earlier edit of the same file is
+// still publishing. Nothing was written.
+func symbolEditPendingResult(id, receipt string) *mcp.CallToolResult {
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeSymbolEditPending,
+		Message:   "Wait for the earlier edit of this file to publish, then retry resolving the symbol.",
+		Retriable: true,
+		Data: map[string]any{
+			"symbol":           id,
+			"reindex_receipt":  receipt,
+			"disk_status":      mutationDiskNotApplied,
+			"delivery_unknown": false,
+		},
+	})
 }

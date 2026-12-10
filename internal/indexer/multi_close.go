@@ -76,6 +76,15 @@ func (mi *MultiIndexer) Close(ctx context.Context) error {
 	for _, idx := range indexers {
 		idx.Close()
 	}
+	// An interrupted transfer restores its fence from the journal in the next stack.
+	for _, lane := range coordinators {
+		lane.mu.Lock()
+		fence := lane.bareOwner
+		lane.mu.Unlock()
+		if fence != nil {
+			mi.outputGenerationAuthority().releaseBareOwnerWriters(fence.writers)
+		}
+	}
 	mi.lifecycleComplete = true
 	return nil
 }

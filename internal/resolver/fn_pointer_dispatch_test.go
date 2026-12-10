@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,4 +86,27 @@ func TestResolveFnPointerDispatch_UnregisteredSlotStaysPlaceholder(t *testing.T)
 	fnPtrDispatch(g, "x.c::run", "x.c", "S", "other")
 
 	assert.Equal(t, 0, ResolveFnPointerDispatch(g))
+}
+
+// TestResolveFnPointerDispatch_LongCopyChainIgnoresOrder: copies are visited in
+// stream order, so a chain recorded last hop first advances one hop per pass.
+// The fixpoint must still carry the function to the end of the chain.
+func TestResolveFnPointerDispatch_LongCopyChainIgnoresOrder(t *testing.T) {
+	// Given op_x registered to S.f0, copies S.f1 = S.f0 ... S.f40 = S.f39
+	// recorded last hop first, and a dispatch on S.f40.
+	const hops = 40
+	g := graph.New()
+	fnDef(g, "ops.c::op_x", "ops.c", "op_x")
+	fnPtrReg(g, "ops.c", "S", "f0", "op_x")
+	for i := hops; i >= 1; i-- {
+		fnPtrCopy(g, "ops.c", "S", fmt.Sprintf("f%d", i), "S", fmt.Sprintf("f%d", i-1))
+	}
+	fnPtrDispatch(g, "ops.c::run", "ops.c", "S", fmt.Sprintf("f%d", hops))
+
+	// When the dispatch pass runs.
+	n := ResolveFnPointerDispatch(g)
+
+	// Then the dispatch reaches op_x through all copies.
+	require.Equal(t, 1, n)
+	assert.NotNil(t, synthFnPtrEdge(g, "ops.c::run", "ops.c::op_x"))
 }

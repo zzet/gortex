@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -63,6 +64,9 @@ type FixAllOptions struct {
 	// edit naming any refused file is not applied and the run stops with
 	// that error.
 	PathGuard func(absPath string) error
+	// Context, when set, ends each diagnostics wait early once it is
+	// done, so a cancelled caller stops waiting on the server.
+	Context context.Context
 }
 
 // FixAllResult summarises a fix-all run.
@@ -103,6 +107,9 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 	if opts.MaxActionsPerIter <= 0 {
 		opts.MaxActionsPerIter = 50
 	}
+	if opts.Context == nil {
+		opts.Context = context.Background()
+	}
 	if opts.DiagnosticTimeout <= 0 {
 		opts.DiagnosticTimeout = 5 * time.Second
 	}
@@ -115,7 +122,7 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 	}
 
 	// Open if needed.
-	repoRoot := r0(p.spec, opts.AbsPath)
+	repoRoot := p.trustRoot(opts.AbsPath)
 	if err := p.openDocument(repoRoot, relForOpen(repoRoot, opts.AbsPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		// Already-open is a no-op; only abort on non-trivial errors.
 		return nil, fmt.Errorf("open document: %w", err)
@@ -196,7 +203,7 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 		// Wait for the server to refresh diagnostics so the next
 		// iteration sees the new state. Best-effort; if no waiter
 		// fires we move on with the cached snapshot.
-		_ = p.WaitForDiagnostics(opts.AbsPath, opts.DiagnosticTimeout)
+		_ = p.WaitForDiagnostics(opts.Context, opts.AbsPath, opts.DiagnosticTimeout)
 	}
 	if d, ok := p.LastDiagnostics(opts.AbsPath); ok {
 		result.FinalDiagnostics = d
@@ -516,16 +523,6 @@ func sortActions(actions []CodeActionOrCommand) {
 		}
 		return a.Title < b.Title
 	})
-}
-
-// r0 picks a sensible workspace root for an opened document — for
-// most LSP servers the workspace root in the initialize call is the
-// truth, but FixAllInFile may be called against a path under that
-// root. We don't have access to the original workspaceRoot here, so
-// fall back to the directory containing the file.
-func r0(spec *ServerSpec, abs string) string {
-	_ = spec
-	return filepath.Dir(abs)
 }
 
 // relForOpen returns abs minus the leading repoRoot — so openDocument

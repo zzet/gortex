@@ -726,6 +726,20 @@ func generationReadProbes() []genProbe {
 			}
 			return out
 		}},
+		{name: "FindNodesByNameBindingCapped", run: func(t *testing.T, s *Store) []string {
+			var out []string
+			for _, name := range genReadProbeNames() {
+				nodes, _, err := s.FindNodesByNameBindingCapped(context.Background(), name, graph.NodeScope{}, graph.NameBindingFilter{}, 8)
+				if err != nil {
+					t.Fatalf("FindNodesByNameBindingCapped: %v", err)
+				}
+				out = append(out, nodeTokens(nodes)...)
+			}
+			return out
+		}},
+		{name: "FindNodesByNamesExcludingKinds", run: func(t *testing.T, s *Store) []string {
+			return nodeSliceMapTokens(s.FindNodesByNamesExcludingKinds(genReadProbeNames(), []graph.NodeKind{graph.KindParam, graph.KindLocal}))
+		}},
 		{name: "FindFileNodesBounded", run: func(t *testing.T, s *Store) []string {
 			got, err := s.FindFileNodesBounded(context.Background(), genReadFileA, graph.LocalizationNodeScope{}, 32)
 			if err != nil {
@@ -2212,6 +2226,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.BlameEnrichmentWriter)(nil), skip: skipSidecar},
 		{iface: (*graph.BoundedEdgeExistenceReader)(nil), probe: "FindExistingEdgeEndpoints"},
 		{iface: (*graph.BoundedExactNameReader)(nil), probe: "FindNodesByNameBounded"},
+		{iface: (*graph.BindingCappedNameReader)(nil), probe: "FindNodesByNameBindingCapped"},
 		{iface: (*graph.BoundedFileNodeReader)(nil), probe: "FindFileNodesBounded"},
 		{iface: (*graph.BoundedIncomingEdgeIdentityReader)(nil), probe: "FindIncomingEdgeIdentitiesBounded"},
 		{iface: (*graph.BoundedIncomingSourceCandidateReader)(nil), probe: "ReadIncomingSourceCandidates"},
@@ -2335,6 +2350,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.MutationReceiptStore)(nil), skip: skipInMemory},
 		{iface: (*graph.MutationScopedCrossRepoCandidates)(nil), probe: "CrossRepoCandidatesForMutation"},
 		{iface: (*graph.NamedLanguageNodeSequencer)(nil), probe: "NodesInScopeSeq"},
+		{iface: (*graph.NamesExcludingKindsFinder)(nil), probe: "FindNodesByNamesExcludingKinds"},
 		{iface: (*graph.NodeDegreeAggregator)(nil), probe: "NodeDegreeCounts"},
 		{iface: (*graph.NodeDegreeByKinds)(nil), probe: "NodeDegreeByKinds"},
 		{iface: (*graph.NodeFanAggregator)(nil), probe: "NodeFanCounts"},

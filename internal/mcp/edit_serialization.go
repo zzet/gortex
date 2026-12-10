@@ -669,6 +669,9 @@ func (s *Server) admitSourceMutationsWithReconcile(ctx context.Context, absPath 
 // awaitSourceMutations performs only the admitted publication wait for a live
 // watcher. Embedded adapters retain their synchronous refresh after unlocking.
 func (s *Server) awaitSourceMutations(ctx context.Context, admission sourceMutationAdmission) mutationReindexOutcome {
+	checkoutID, _ := mutationCheckoutScope(ctx)
+	finishWait := indexer.BeginPublicationWait(ctx, checkoutID, "graph_refresh")
+	defer finishWait()
 	if admission.receipt == nil {
 		if admission.checkout != nil {
 			return s.refreshCheckoutMutation(ctx, admission.inlinePath, admission.checkout)

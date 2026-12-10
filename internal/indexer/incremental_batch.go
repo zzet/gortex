@@ -230,6 +230,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			idx.deletionReparsePaths[idx.prefixPath(idx.relKey(path))] = struct{}{}
 		}
 		defer func() { idx.deletionReparsePaths = nil }()
+		// A delete-then-add rename evicts the old path here and re-adds its
+		// rows under the new path later in this pass: mark that gap
+		// (structural_replace_gate.go).
+		endReplace := idx.structuralReplace.begin()
+		defer endReplace()
 	}
 	deleteTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "graph_delete",
 		zap.Int("deleted_files", len(deletedFiles)))
@@ -1386,6 +1391,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	if _, fold := idx.foldsResolutionFence(markerBatch); fold && slices.ContainsFunc(stages, func(s *incrementalBatchStage) bool { return closureJSTSPath(s.graphPath) }) {
 		fenceBeforeWrite = func() error { return idx.ensureResolutionFenced(markerBatch) }
 	}
+	// From the restub below, which parks incoming references and records
+	// them (parked_references.go), through the eviction to the AddBatch that
+	// re-adds these files, a reader can see them half replaced. The gate
+	// marks that window (structural_replace_gate.go).
+	endReplace := idx.structuralReplace.begin()
+	defer endReplace()
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {
 		idx.bindingWriteErr = err
@@ -1421,7 +1432,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.applyLap("capability_prior")
 	// Canonical FTS lifetime follows the backend's atomic owner decision.
 	// Retained contracts keep existing rows; actual orphans are deleted there.
-	idx.deleteSymbolFTS(oldFTSNodeIDs)
+	idx.deleteStaleSymbolFTS(oldFTSNodeIDs, nodes)
 	idx.applyLap("fts_delete")
 	evictBatch := markerBatch
 	var keep []*graph.Edge
@@ -1430,10 +1441,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	} else {
 		keep = keptCarriedEdges(carried, view, nodes)
 	}
+	idx.noteStdlibStubCandidates(&view, append(append([]string(nil), paths...), legacyPaths...)...)
 	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
 		idx.bindingWriteErr = err
 		return
 	}
+	inStructuralReplaceWindow("structuralBatch", paths)
 	idx.applyLap("evict")
 	// The carried in-edges ride the same AddBatch as the fresh payload: the
 	// eviction above deletes every edge incident to a doomed node, including
@@ -1450,6 +1463,8 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		}
 	}
 	idx.addIncrementalNodes(nodes, append(edges, carried...), markerBatch)
+	endReplace()
+	inStructuralReplaceWindow("structuralBatchAdded", paths)
 	idx.restateUnchangedContracts(stages)
 	idx.applyLap("add_batch")
 	idx.relinkImportNodesToModules(nodes)
@@ -1707,6 +1722,22 @@ func restubFrontierForStage(
 	return restubFrontier{survivingIDs: survivingIDs, changedNames: changedNames}
 }
 
+// parkMarkdownPathLinks moves Markdown path links into a removed file to the external stub a whole index gives a missing target.
+func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[string]struct{}, moves []graph.EdgeReindex) []graph.EdgeReindex {
+	for _, e := range edges {
+		if e == nil || e.To != fileID {
+			continue
+		}
+		target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string)
+		if _, gone := evicted[e.From]; gone || target == "" {
+			continue
+		}
+		moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: e.To})
+		e.To = "external::" + target
+	}
+	return moves
+}
+
 func restubStubForEdge(edge *graph.Edge, nodeName, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
@@ -1740,6 +1771,49 @@ func carriedJSImport(frontier restubFrontier, fileID string, node *graph.Node, e
 	moved.To = fileID
 	moved.Meta = maps.Clone(edge.Meta)
 	return &moved
+}
+
+// carriedPythonImport decides a Python importer's per-name import of node
+// (`from mod import name`, an imports edge from the importer's file node), a
+// definition in a re-parsed module, and reports whether to re-state the row
+// as is.
+//
+// Like a JS/TS per-binding import, the row is recorded in the importer, which
+// this save does not re-parse, so the eviction of node deletes it and no pass
+// re-derives it. The resolver binds the edge to a module-level function or
+// class by its module and name only (resolvePythonModuleExtern), so a body or
+// signature change never matters: while node's ID survives the reparse with a
+// kind that binding accepts, a whole index of the edited tree holds this row.
+func carriedPythonImport(frontier restubFrontier, freshKinds map[string]graph.NodeKind, node *graph.Node, edge *graph.Edge) bool {
+	if edge.To != node.ID || frontier.survivingIDs == nil || !pythonSourcePath(edge.FilePath) {
+		return false
+	}
+	switch freshKinds[node.ID] {
+	case graph.KindFunction, graph.KindType:
+		return true
+	}
+	return false
+}
+
+// pythonSourcePath reports whether p is a Python source or stub file.
+func pythonSourcePath(p string) bool {
+	return strings.HasSuffix(p, ".py") || strings.HasSuffix(p, ".pyi")
+}
+
+// pythonFreshKinds is the kind of every node the stage's fresh extraction
+// holds, by ID, or nil when the stage re-parses no Python file.
+func pythonFreshKinds(stage *incrementalBatchStage) map[string]graph.NodeKind {
+	if stage == nil || stage.result == nil || !pythonSourcePath(stage.graphPath) {
+		return nil
+	}
+	nodes := extractionNodes(stage.result)
+	out := make(map[string]graph.NodeKind, len(nodes))
+	for _, n := range nodes {
+		if n != nil && n.ID != "" {
+			out[n.ID] = n.Kind
+		}
+	}
+	return out
 }
 
 func repointReExportToFile(edge *graph.Edge, fileID, origName string) *graph.Edge {
@@ -2062,6 +2136,7 @@ func restubIncomingRefsFromViewWithFence(
 			}
 		}
 		_, fileSurvives := frontier.survivingIDs[stage.graphPath]
+		pyFreshKinds := pythonFreshKinds(stage)
 		var fresh jsFreshImportIndex
 		if jsModule && fileSurvives {
 			// Deletion stages carry no result; nothing is carried then.
@@ -2091,6 +2166,8 @@ func restubIncomingRefsFromViewWithFence(
 							carried = append(carried, edge)
 						}
 					}
+				} else {
+					reindexes = parkMarkdownPathLinks(view.inByNode[node.ID], node.ID, evicted, reindexes)
 				}
 				continue
 			}
@@ -2194,6 +2271,13 @@ func restubIncomingRefsFromViewWithFence(
 					if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
 						continue
 					}
+					if carriedPythonImport(frontier, pyFreshKinds, node, edge) {
+						if _, duplicate := carriedSeen[edge]; !duplicate {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
+						}
+						continue
+					}
 					switch kept := carriedJSImport(frontier, stage.graphPath, node, edge); {
 					case kept == nil:
 					case kept != edge:
@@ -2289,6 +2373,7 @@ func restubIncomingRefsFromViewWithFence(
 		}
 	}
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, reindexes))
+	recordParkedReferences(g, reindexes)
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
@@ -2441,6 +2526,35 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 	return graph.RemoveEdgesExact(g, doomed)
 }
 
+// deleteStaleSymbolFTS leaves surviving documents for the upsert to compare
+// with their final tokens. Only exact, still-searchable IDs in the accepted
+// replacement can keep a prior document.
+func (idx *Indexer) deleteStaleSymbolFTS(priorIDs []string, freshNodes []*graph.Node) {
+	if len(priorIDs) == 0 {
+		return
+	}
+	if _, ok := idx.graph.(graph.SymbolFTSBatchDeleter); !ok {
+		return
+	}
+	if _, ok := idx.graph.(graph.SymbolFTSBatchUpserter); !ok || len(freshNodes) == 0 {
+		idx.deleteSymbolFTS(priorIDs)
+		return
+	}
+	survivors := make(map[string]struct{}, len(freshNodes))
+	for _, node := range freshNodes {
+		if node != nil && idx.shouldIndexForSearch(node) {
+			survivors[node.ID] = struct{}{}
+		}
+	}
+	stale := priorIDs[:0]
+	for _, id := range priorIDs {
+		if _, retained := survivors[id]; !retained {
+			stale = append(stale, id)
+		}
+	}
+	idx.deleteSymbolFTS(stale)
+}
+
 func (idx *Indexer) deleteSymbolFTS(nodeIDs []string) {
 	if deleter, ok := idx.graph.(graph.SymbolFTSBatchDeleter); ok {
 		if err := deleter.BatchDeleteSymbolFTS(nodeIDs); err != nil {
@@ -2483,8 +2597,8 @@ func (idx *Indexer) replaceIncrementalContentBatch(stages []*incrementalBatchSta
 			Items:    collectContentItems(stage.result.Nodes),
 		})
 	}
-	if replacer, ok := searcher.(graph.ContentFTSBatchReplacer); ok {
-		if err := replacer.ReplaceContentFiles(idx.repoPrefix, replacements); err != nil {
+	if writeFiles := incrementalContentFileWriter(searcher); writeFiles != nil {
+		if err := writeFiles(idx.repoPrefix, replacements); err != nil {
 			idx.logger.Warn("indexer: batched incremental content replacement failed; retaining full text",
 				zap.Int("files", len(replacements)), zap.Error(err))
 			return
@@ -3430,6 +3544,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		idx.deleteSymbolFTS(ftsNodeIDs)
 		idx.deleteRefFactsForFiles(idx.repoPrefix, graphPaths)
 		idx.clearIncrementalContent(graphPaths)
+		idx.noteStdlibStubCandidates(&view, graphPaths...)
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {

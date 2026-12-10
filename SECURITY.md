@@ -40,6 +40,10 @@ every exemption in this document:
 - The **agent channel** — MCP tool calls — is confined, because its arguments
   can be steered by content Gortex indexed. Path arguments are checked against
   the tracked roots, and the operations that would widen those roots are refused.
+  An operator can also configure an [individual file grant](docs/cli.md#read-selected-files-outside-a-repository)
+  for a particular repository. Its permitted session can discover the original
+  filename, search its text, and read the file while its resolved target and
+  physical identity match. The grant adds no directory or mutation authority.
 
 ### How a session is classified
 
@@ -154,6 +158,7 @@ choices, and the risk is yours once made.
 | Configure a hosted or subprocess **LLM provider** | Prompts derived from your source leave the machine | No provider is configured by default |
 | Enable **federation / proxy** | Graph queries go to the daemons you configure | Off unless configured; read-only by default |
 | Index a repository you do not trust | Its content reaches the agent's context, widening the prompt-injection surface | This is the threat the confinement boundaries exist for |
+| Turn on a build-running language server (`gortex init --lsp-build-trust`, `gortex config lsp-build-trust`, `lsp.build_trust` in your user config, `GORTEX_LSP_<SERVER>_TRUST_BUILD`, `GORTEX_LSP_TRUST_BUILD`, `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`) | **Every agent session can run code as you** through that server in the repositories it covers: an agent writes build code, then an ordinary read query makes the server run it | Off by default (sourcekit-lsp, C#, Kotlin, Ruby, Zig, OCaml, Lua, Haskell, Elixir, pyrefly); rust-analyzer, jdtls and phpactor run without build code unless trusted. A committed-build-file check narrows it but is not a boundary. See [Language servers and repository build code](#language-servers-and-repository-build-code) |
 
 ## What Gortex does not protect you from
 
@@ -218,8 +223,8 @@ presence of one:
   `Makefile`, and are yours to review. Only the repository's own config is
   read: a `core.hooksPath` set in your global or system git config is not
   consulted.
-- **Agent and editor configuration that runs commands, adds tools or
-  instructs agents is not writable from the agent channel:**
+- **Agent and editor configuration that runs commands or adds tools is not
+  writable from the agent channel:**
   `.claude/settings.json`, `.claude/settings.local.json`, anything under
   `.claude/hooks/`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json`,
   `.cursor/environment.json`, `.cursor/cli.json`, `.vscode/tasks.json`,
@@ -231,7 +236,6 @@ presence of one:
   `opencode.jsonc`, anything under `.opencode/`, `.roo/mcp.json`,
   `.amazonq/mcp.json`, `.windsurf/hooks.json`, `.aider.conf.yml`,
   `.github/hooks/*.json`, anything under `.idea/runConfigurations/`,
-  `.sourcekit-lsp/config.json`,
   `.codex/config.toml`, `.gemini/settings.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
@@ -239,12 +243,26 @@ presence of one:
   symlinks are resolved. Agent configuration in a subdirectory with no project
   manifest, or under an `examples/`, `templates/`, `testdata/` or `fixtures/`
   tree, stays writable and is your responsibility to review. Anything under
-  `.claude/commands/`, `.claude/agents/` or `.claude/skills/`, and any
-  `buildServer.json` or file under `.bsp/`, is refused at any depth outside
-  such a fixture, example or template tree, since Claude Code and
-  sourcekit-lsp discover nested ones (for an agent, `generate_skill` stages its skill
-  in `.gortex/generated-skills/<name>/` instead, for you to review and move
-  into place). Gortex's own `.gortex.yaml` — and a bare `.gortex` or
+  `.claude/commands/`, `.claude/agents/`, `.claude/skills/`,
+  `.agents/skills/`, `.github/skills/` or `.gemini/commands/` is refused at
+  any depth outside such a fixture, example or template tree, since the
+  agents that load them discover nested ones (for an agent, `generate_skill`
+  stages its skill in `.gortex/generated-skills/<name>/` instead, for you to
+  review and move into place). Files that decide what a language server
+  Gortex starts will run are refused at every depth, fixture, example and
+  template trees included, because Gortex opens files there too:
+  `buildServer.json`, anything under `.bsp/`, `.sourcekit-lsp/`, `.swiftpm/`
+  or `.build/`, `rust-analyzer.toml`, `rust-project.json`, `.cargo/config`
+  and `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml`,
+  `.phpactor.json` and `.phpactor.yml`, `*.pth`, `pyvenv.cfg`, anything under `.venv/`,
+  `venv/` or `site-packages/`, and anything under `node_modules/`,
+  `.ruby-lsp/` or `.terraform/`. Your Gortex config directory
+  (`~/.gortex`, or `$XDG_CONFIG_HOME/gortex`) is refused too, even when a
+  tracked root contains it (a dotfiles repository it links into): it is
+  matched as spelled, symlink-resolved, case-insensitively on macOS and
+  Windows, and by file identity (see
+  [Language servers and repository build code](#language-servers-and-repository-build-code)).
+  Gortex's own `.gortex.yaml` — and a bare `.gortex` or
   `.gortex.<ext>` for any extension the config loader has accepted — is
   refused in every directory, fixtures included: the daemon reads the
   workspace a session is routed to from the nearest `.gortex.yaml` above the
@@ -253,12 +271,17 @@ presence of one:
   suffix (`::$DATA`) on these names are refused like the plain name. Other files that influence what runs remain
   writable and are your responsibility to review like any agent-authored
   change: `.envrc`, `.pre-commit-config.yaml`,
-  `.github/workflows/`, `Makefile` and other build files, `AGENTS.md` /
-  `CLAUDE.md`.
-- These agent-channel checks apply to sessions that carry a working directory.
-  A client that sends none — the embedded stdio fallback
-  (`mcp.allow_embedded`), or a Streamable HTTP request without `X-Gortex-Cwd` —
-  gets the operator posture, and the checks above do not apply to it.
+  `.github/workflows/`, `Makefile` and other build files (build-running
+  language servers are off unless you turn them on; see
+  [Language servers and repository build code](#language-servers-and-repository-build-code)),
+  and instruction files such as `AGENTS.md` / `CLAUDE.md`, which tell an
+  agent what to do but run nothing themselves.
+- These agent-channel checks apply to every agent session. One that sends no
+  working directory — the embedded stdio fallback (`mcp.allow_embedded`), or a
+  Streamable HTTP request without `X-Gortex-Cwd` — is still an agent session:
+  the checks anchor on the tracked root that holds the target (see
+  [How a session is classified](#how-a-session-is-classified)). Only the
+  operator role lifts them.
 - Gortex does not require, and does not request, access to files outside the
   repositories you index.
 - One deliberate exception: the read-only source of an external dependency
@@ -342,10 +365,21 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
 
 ### Network access
 
-- **No telemetry.** Gortex sends no usage data, analytics, or crash reports, and
-  performs no update or "phone-home" checks. With no LLM provider, federation, or
-  forge tooling configured, Gortex makes **no outbound network requests.**
+- **Telemetry is opt-in.** Gortex's anonymous rollup and the optional ONNX
+  Runtime backend's usage telemetry are off by default. Gortex performs no update
+  checks. With none of the outbound features below enabled, Gortex makes
+  **no outbound network requests.**
 - Outbound network access happens only through these **opt-in** features:
+  - **Anonymous usage rollup**: requires consent and a configured
+    `GORTEX_TELEMETRY_ENDPOINT`; no endpoint is built in. See
+    [Telemetry & privacy](docs/telemetry.md).
+  - **ONNX Runtime telemetry** (`embeddings_onnx` backend only): requires
+    `GORTEX_ONNX_TELEMETRY=1` in the daemon's environment. An asserted
+    `DO_NOT_TRACK` still forces it off, and an inherited
+    `ORT_DISABLE_TELEMETRY=1` still wins. Runtime may send a hashed device ID,
+    process launch path, CPU/OS information, and model names to Microsoft.
+    `GORTEX_TELEMETRY=0` and `gortex telemetry off` do not control it; see
+    [ONNX Runtime telemetry](docs/telemetry.md#onnx-runtime-telemetry).
   - **LLM providers** (`llm.provider`): the `ask` agent and `search_symbols`
     assist modes can call an LLM. The default provider is `local` (in-process,
     no network). When configured for a hosted provider (Anthropic, OpenAI, Azure
@@ -489,34 +523,101 @@ Residual risk and visible effects:
 When semantic enrichment is on (`semantic.enabled`, the default), Gortex starts
 a language server for each language it finds whose server binary is on your
 `PATH`. Several language servers execute code from the repository they open,
-as you: rust-analyzer runs build scripts and proc-macros, Gradle- and
-Maven-based Java/Kotlin servers run the build, the C# server runs MSBuild /
-`dotnet restore`, Ruby servers run Bundler, and SwiftPM, mix, cabal / stack,
-dune, `zig build`, Terraform providers and `tsserver` plugins from the
-workspace's `node_modules` behave similarly. Indexing a repository can
-therefore run its build code. Track and index only repositories you trust, and
-review cloned code before indexing it. For untrusted code, turn language
-servers off: `GORTEX_LSP_DISABLE=all` in the daemon's environment skips them
-all (or name individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
+as you: Swift's SwiftPM manifests, MSBuild projects, Gradle and Maven builds,
+Bundler's Gemfiles, `zig build`, dune, Template Haskell, Elixir compilation,
+a Python interpreter a project names, Rust build scripts and proc-macros, and
+Composer autoloaders. Any agent with access to Gortex can write such files
+into a tracked repository and then, with an ordinary read (`find_usages`,
+hover, diagnostics), make the server run them. **Giving an agent MCP access
+while a build-running language server is turned on means you accept that the
+agent can run code as you through it.**
+
+The defaults keep that off:
+
+- **Off unless you turn them on:** sourcekit-lsp, the C# servers (OmniSharp,
+  csharp-ls, and Gortex's own `dotnet restore` before them),
+  kotlin-language-server, ruby-lsp / solargraph, zls, ocamllsp,
+  lua-language-server, haskell-language-server, elixir-ls and pyrefly are not
+  started, and no file is opened in them.
+- **On, in a build-free mode:** rust-analyzer starts with build scripts,
+  proc-macro expansion and check-on-save off; jdtls without Maven / Gradle
+  import or autobuild; phpactor without including the project's Composer
+  autoloader. Settings a server pulls back from Gortex later carry the same
+  values. Note that even with build scripts and proc macros off,
+  `rust-analyzer` still runs `cargo metadata`, which can fetch git and registry
+  dependencies named in a `Cargo.toml` — network access from the daemon outside
+  an agent's sandbox (set `GORTEX_LSP_DISABLE=rust-analyzer` in the daemon's
+  environment to turn `rust-analyzer` off for every repository if that network
+  access is unwanted).
+- Servers that run no project code (gopls, clangd without `--query-driver`,
+  pyright, tsgo, …) are unaffected. pyright runs a Python interpreter to read
+  its search paths: the one on the daemon's `PATH`, not one a repository
+  names.
+
+**Turning them on** is your decision and is read only from places an agent
+session cannot write: your user config (`~/.gortex/config.yaml`, or
+`$XDG_CONFIG_HOME/gortex/config.yaml`, `lsp.build_trust`, globally or for a
+list of project roots and servers) or the daemon's environment
+(`GORTEX_LSP_<SERVER>_TRUST_BUILD` per server, or `GORTEX_LSP_TRUST_BUILD` for
+all). `gortex init` asks when such a server is installed (`--lsp-build-trust
+off|project|global` without the wizard), and `gortex config lsp-build-trust`
+changes it later (`status` prints the user config file it reads). Neither a
+repository's own `.gortex.yaml` nor a server config file passed via `--config`
+grants trust, and agent sessions cannot write your Gortex config directory.
+Deleting the user config resets build trust: a running daemon writes its
+tracked repositories back to it, but not `lsp.build_trust`. The
+per-server files and variables are listed in
+[docs/lsp.md](docs/lsp.md#servers-that-run-the-projects-build).
+
+**Once on, a second check applies:** a server with build files is not started,
+and no file is opened in it, while one of those files in the opened file's
+directory or any directory above it up to the workspace root is not the
+committed version, or while `git ls-files` lists one elsewhere in the work
+tree that is untracked, staged but not committed, or differs from `HEAD`.
+Committed, unchanged build code runs, as building the repository would. This
+check narrows the exposure; it is not a boundary. By turning a server on you
+also accept:
+
+- **Committed build code is trusted.** Anything committed — by you, or by an
+  agent that has its own shell and can run `git commit` — runs.
+- **Build code the check does not see:** files git ignores outside the opened
+  file's directory chain (for example an MSBuild `obj/*.targets` file, or a
+  directory an agent added to `.gitignore`), and files in nested repositories
+  or submodules other than on that chain.
+- **Code that runs from source rather than build files:** Swift macro and
+  build-tool plugin targets during sourcekit-lsp's background indexing,
+  Roslyn analyzers and source generators in the repository, Gradle convention
+  plugins in an included build, files a `build.zig` imports, Ruby code a
+  gemspec requires or that ruby-lsp add-ons (such as a Rails add-on) load,
+  Template Haskell, Elixir compilation.
+- **A server that is already running** may reload changed project files
+  through its own file watcher (OmniSharp's design-time builds, sourcekit-lsp's
+  background preparation) before the next start or open is checked.
+- **Outside a git work tree, or when git cannot list the work tree,** only the
+  opened file's directory chain is checked.
+
+`sourcekit-lsp` also launches the command a repository's Build Server Protocol
+config (`buildServer.json`, or any file in `.bsp/`) names, so even when it is
+on Gortex does not start it beside such a config at a workspace root, and does
+not open a Swift file under a directory that has one, committed or not, unless
+`GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
+(environment only; no config file can set it). See [docs/lsp.md](docs/lsp.md).
+
+Agent sessions cannot write the files that choose what these servers run,
+whatever their contents and at any depth: build server configs,
+`.sourcekit-lsp/`, SwiftPM's `.swiftpm/` and `.build/`, `rust-analyzer.toml`
+(it overrides the build settings above) and `rust-project.json`, cargo's
+`.cargo/config(.toml)`, `rust-toolchain(.toml)`, phpactor's
+`.phpactor.json` / `.phpactor.yml`, the Python environment an interpreter
+loads (`*.pth`, `pyvenv.cfg`, `.venv/`, `venv/`, `site-packages/`), and the installed
+dependency trees servers load as code (`node_modules/`, `.ruby-lsp/`,
+`.terraform/`).
+
+For untrusted code, you can also turn language servers off entirely:
+`GORTEX_LSP_DISABLE=all` in the daemon's environment skips them all (or name
+individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
 `semantic.enabled: false` in your config turns semantic enrichment off, and
 `gortex mcp --no-semantic` does the same for the embedded server.
-
-One case is refused by default: `sourcekit-lsp` launches the command a
-repository's Build Server Protocol config (`buildServer.json`, or any file in
-`.bsp/`) names, so Gortex does not start it beside such a config at a workspace
-root, and does not open a Swift file under a directory that has one, unless
-`GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
-(environment only; no config file can set it). Swift enrichment for that
-workspace, or that subtree, is reported as skipped. See
-[docs/lsp.md](docs/lsp.md).
-
-Other Swift build code is not gated, on the same terms as MSBuild or Gradle
-above: on Linux, `sourcekit-lsp` builds a `Package.swift` manifest without a
-sandbox when a Swift file under it is opened, which runs that manifest's code,
-and a repository's `.sourcekit-lsp/config.json` can change the server's
-initialization options. Agent sessions cannot write `buildServer.json` or
-`.bsp/` outside fixture trees, nor `.sourcekit-lsp/config.json` at a project
-root (see the agent configuration list above).
 
 ### Secrets in served content
 
@@ -525,7 +626,8 @@ root (see the agent configuration list above).
   `suggest_pattern`, `diff_context`, `prefetch_context`, `search_text` and
   `search_symbols` content matches, `get_artifact`, and the source the
   search-assist verifier sends to an LLM — withhold credential values from
-  config files: `.env` variants, YAML / TOML / INI / properties / HCL, and
+  config files: `.env` variants, YAML / TOML / INI / properties / HCL
+  (Terraform `.tf` included, recognised by extension in every lane), and
   files named like credential stores (key material, `.npmrc`, `.netrc`,
   `.pgpass`, `.htpasswd`, docker / kube / aws / vault / terraform config and
   state, cloud-credential JSON). Values under credential-named keys, URL

@@ -54,6 +54,9 @@ func (w *guardedRenameSetWatcher) EnqueueToolMutation(ctx context.Context, path 
 // composition or the separate point-publication MOVE control. Shared executor
 // evidence stays nonadditive and never becomes an independent per-file P/B.
 func TestGuardedRenameOriginalOwnersThroughRealSetPublication(t *testing.T) {
+	// The write would hand its parse to the patch, which then never enters
+	// the held parser; make the patch parse as it does without a handoff.
+	t.Cleanup(indexer.SuspendProjectedHandoffs())
 	previous := pendingFileProjections
 	pendingFileProjections = newPendingProjections()
 	t.Cleanup(func() { pendingFileProjections = previous })
@@ -220,16 +223,24 @@ func TestGuardedRenameOriginalOwnersThroughRealSetPublication(t *testing.T) {
 	unblockParser()
 	completed := make([]indexer.PublicationPhaseSnapshot, len(paths))
 	for i, record := range records {
+		var status map[string]any
 		require.Eventually(t, func() bool {
-			status := s.mutationStatusPayload(record)
 			// The timer publishes executor completion before its owner-proof
-			// finalizer returns. Capture the purity baseline after both finish;
-			// status reads must not change either completed observation.
+			// finalizer returns. Take the baseline after proof finalization and
+			// wait for the publication snapshot itself to be terminal.
 			proofState, _ := publications[i].SharedOwnerProofAvailability()
-			proofFinished := proofState == "frozen" || proofState == "unavailable"
-			return status["graph_status"] == mutationGraphFresh && status["phase_timing"].(indexer.EditTimingWindow).SharedSetExecution != nil && proofFinished
+			if proofState != "frozen" && proofState != "unavailable" {
+				return false
+			}
+			candidate := s.mutationStatusPayload(record)
+			if candidate["graph_status"] != mutationGraphFresh ||
+				candidate["phase_timing"].(indexer.EditTimingWindow).SharedSetExecution == nil ||
+				!candidate["publication_phases"].(indexer.PublicationPhaseSnapshot).Terminal {
+				return false
+			}
+			status = candidate
+			return true
 		}, 5*time.Second, time.Millisecond)
-		status := s.mutationStatusPayload(record)
 		completed[i] = status["publication_phases"].(indexer.PublicationPhaseSnapshot)
 		require.True(t, completed[i].Terminal)
 		require.Equal(t, pending[i].Key, completed[i].Key)

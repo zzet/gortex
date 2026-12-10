@@ -1,6 +1,6 @@
 # Supported Languages
 
-Gortex currently indexes **257 languages**. Each language has an extractor that
+Gortex currently indexes **258 languages**. Each language has an extractor that
 walks the source, emits symbols (functions, methods, types, interfaces,
 variables) into the graph, and records `imports` / `calls` edges.
 
@@ -41,7 +41,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 | JVM, .NET, systems | 10 | Scala, Swift, PHP, Ruby, Groovy, F#, D, Zig, Vala, Objective-C |
 | Scripting & shell | 10 | Bash, PowerShell, Batch, Perl, Raku, Lua, Tcl, VimScript, AutoHotkey, CoffeeScript |
 | Functional | 8 | Haskell, OCaml, Elixir, Clojure, Erlang, Racket, Gleam, Emacs Lisp |
-| Systems / emerging | 8 | Nim, Crystal, Mojo, Odin, V, Hare, Carbon, ReScript |
+| Systems / emerging | 9 | Nim, Crystal, Mojo, Odin, V, Hare, Carbon, ReScript, CeeSafe |
 | Scientific & enterprise | 12 | Julia, R, MATLAB, Mathematica, SAS, Stata, Fortran, COBOL, Ada, Pascal, ABAP, Apex |
 | Mobile & game | 4 | Dart, GDScript, Verse, ActionScript |
 | Blockchain / smart contracts | 6 | Solidity, Move, Cairo, Noir, Tact, Ballerina |
@@ -57,7 +57,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 | Forest — DB / query | 8 | SPARQL, SurrealQL, PromQL, Kusto, SOQL, SOSL, PRQL, Turtle |
 | Forest — data / lockfiles / shells / configs | ~28 | TSV, PSV, textproto, .po, PGN, todo.txt, go.mod / go.sum / go.work, Fish, Nushell, jq, Awk, Elvish, gitconfig / gitattributes / gitcommit / gitignore, Hyprlang, nftables, passwd, PEM, PoE filter, Puppet, ssh_config, sxhkdrc, tmux |
 | Forest — misc | ~14 | DOT, gnuplot, GPG, Strace, VRL, Zeek, Ziggy + Schema, Starlark, SourcePawn, SCSS, RBS, OCamllex, DataWeave, USD, WIT |
-| **Total** | **257** | |
+| **Total** | **258** | |
 
 ## Core programming — deep extraction
 
@@ -109,6 +109,45 @@ exports (`#[no_mangle]`, `#[wasm_bindgen]`, pyo3, napi). Declarations inside an
 language, so a missing definition is not a missing implementation.
 
 Recent extraction refinements (each covered by a per-feature CI golden): Java `@interface` annotation types index as interfaces and participate in implementation matching; Java `new T(){…}` and C# `new { … }` anonymous classes/types become synthetic type nodes with an `extends` edge (to the instantiated type, or to `object` for C#); JS/TS arrow-valued class fields (`x = () => {…}`) are emitted as callable methods; JS/TS named imports emit one `imports` edge per binding (alias-aware via `Edge.Alias`) and barrel re-exports emit `re_exports` edges; JS/TS cross-file imports resolve onto the target file/symbol for relative specifiers (`./x`, `../x`) and for `tsconfig.json` / `jsconfig.json` `compilerOptions.paths` / `baseUrl` path aliases (`@/lib/x`), so callers / usages / blast-radius span aliased imports the same as relative ones; chained / factory-call receivers (`New().Build()`) carry an inferred `receiver_type`. See [features.md](features.md) and [architecture.md](architecture.md) for the edge semantics.
+
+### C++ macros and Unreal Engine
+
+C and C++ are parsed without the build's preprocessor, so a macro that expands
+to nothing still looks like code to the grammar. Two passes blank such macros
+to spaces before the parse; byte offsets and line numbers do not move.
+
+- Unreal Engine code is recognised by its reflection markers (`UCLASS(`,
+  `GENERATED_BODY`, a `.generated.h` include, `DECLARE_DYNAMIC_*` and so on).
+  In such a file `UCLASS`/`USTRUCT`/`UENUM`/`UINTERFACE`/`UFUNCTION`/
+  `UPROPERTY`/`UPARAM`/`UMETA`/`UDELEGATE`, `GENERATED_*BODY`,
+  `UE_DEPRECATED`, `PURE_VIRTUAL`, `FORCEINLINE`, `P_NATIVE_BEGIN`/`END`
+  and every `MODULE_API`
+  export macro in a declaration head are blanked with their argument lists,
+  and each `DECLARE_*DELEGATE*` / `DECLARE_*EVENT*` declares a type node with
+  `type_flavor: delegate`. A `.h` header with these markers is parsed as C++.
+- In other files, an all-caps export macro (a `*_API` name, or one containing
+  `EXPORT` such as `MYLIB_EXPORT` or `Q_CORE_EXPORT`) is blanked in a class,
+  struct or `enum class` head that goes on with a base clause, `final`, or a
+  `{` that ends its line
+  (`class MYLIB_API Widget : public Base, public IFoo`).
+- Project macros go in `index.cpp_ignore_macros`: each listed macro is read
+  as if it expanded to nothing. An entry is a macro name, with at most one
+  leading or trailing `*` wildcard; the argument list after a use is dropped
+  with it. A change to the list applies to a file when it is next extracted,
+  that is when the file changes or the repository is reindexed:
+
+```yaml
+index:
+  cpp_ignore_macros: [MYLIB_VISIBLE, "MYLIB_ATTR*", "*_DEPRECATED"]
+```
+
+A class defined after a forward declaration in the same file keeps the
+definition's node, span and members. A head that still cannot be read gives no
+type node rather than one named after the macro; add the macro to
+`index.cpp_ignore_macros`.
+
+A `.h` file that an older index stored as C stays C until the file changes or
+the repository is reindexed, even though this version would parse it as C++.
 
 ### TypeScript path aliases
 
@@ -395,6 +434,7 @@ What is **not** covered:
 
 | Language | Extensions | What it extracts |
 |----------|------------|------------------|
+| CeeSafe | `.cee` | `struct` / `union` / `enum` / `interface`, `fn` (free functions; methods in struct / interface bodies and `impl … for …` blocks as `method` nodes with a `member_of` edge), `import` |
 | Mojo | `.mojo`, `.🔥` | `fn` / `def`, `struct` / `trait`, `from … import` / `import` |
 | Odin | `.odin` | `name :: proc`, `name :: struct` / `enum` / `union`, `import "X"` / `foreign import` |
 | V | `.v`, `.vsh` | `fn`, `struct` / `interface` / `enum` / `type`, `import`, `module` |

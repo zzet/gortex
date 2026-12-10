@@ -285,3 +285,57 @@ func TestContractCoreFileNodesContextKeepsDeadline(t *testing.T) {
 	plain := newContractCoreEdges(memory, t.Context(), nil).(fileNodesContext)
 	require.Equal(t, ids(memory.GetFileNodes("repo/a.go")), ids(plain.GetFileNodesContext(canceled, "repo/a.go")), "without the lookup the wrapper answers as GetFileNodes")
 }
+
+// fullNameCountingStore counts the uncapped exact-name reads behind the wrapper.
+type fullNameCountingStore struct {
+	*store_sqlite.Store
+	fullReads int
+}
+
+func (s *fullNameCountingStore) FindNodesByName(name string) []*graph.Node {
+	s.fullReads++
+	return s.Store.FindNodesByName(name)
+}
+
+func (s *fullNameCountingStore) FindNodesByNameContext(ctx context.Context, name string) ([]*graph.Node, error) {
+	s.fullReads++
+	return s.Store.FindNodesByNameContext(ctx, name)
+}
+
+func (s *fullNameCountingStore) OutlineNodesByName(scope graph.NodeScope, name string) ([]*graph.Node, error) {
+	s.fullReads++
+	return s.Store.OutlineNodesByName(scope, name)
+}
+
+// The search splice's capped exact-name read crosses the contract-core
+// wrapper to the selected store, so a daemon request reads only the capped
+// rows, and the request's node filter still drops contract kinds first.
+func TestContractCoreForwardsBindingCappedNameRead(t *testing.T) {
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "capped.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	nodes := []*graph.Node{
+		{ID: "repo/a.go::cfg", Name: "cfg", Kind: graph.KindFunction, FilePath: "repo/a.go", RepoPrefix: "repo"},
+		{ID: "repo/c.yaml::cfg", Name: "cfg", Kind: graph.KindContract, FilePath: "repo/c.yaml", RepoPrefix: "repo"},
+	}
+	for i := range 5 {
+		file := fmt.Sprintf("repo/f%d.go", i)
+		nodes = append(nodes, &graph.Node{ID: file + "::F#param:cfg", Name: "cfg", Kind: graph.KindParam, FilePath: file, RepoPrefix: "repo"})
+	}
+	store.AddBatch(nodes, nil)
+	spy := &fullNameCountingStore{Store: store}
+	wrapped := newContractCoreEdges(spy, t.Context(), nil)
+	_, ok := graph.BindReadContext(wrapped, t.Context()).(graph.BindingCappedNameReader)
+	require.True(t, ok, "the bound wrapper keeps the capped read")
+
+	notContract := graph.NameBindingFilter{Accept: func(n *graph.Node) bool { return n.Kind != graph.KindContract }}
+	got, truncated, err := graph.FindNodesByNameBindingCappedContext(t.Context(), wrapped, "cfg", graph.NodeScope{}, notContract, 2)
+	require.NoError(t, err)
+	var ids []string
+	for _, n := range got {
+		ids = append(ids, n.ID)
+	}
+	require.Equal(t, []string{"repo/a.go::cfg", "repo/f0.go::F#param:cfg", "repo/f1.go::F#param:cfg"}, ids)
+	require.True(t, truncated)
+	require.Zero(t, spy.fullReads, "no uncapped exact-name read behind the wrapper")
+}

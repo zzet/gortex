@@ -80,28 +80,42 @@ func contentHashForSource(src []byte) string {
 // one primary-key metadata lookup and one source read/hash. Missing capability,
 // metadata, or a concurrent file change falls through to normal reindexing.
 func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
+	candidate, ok := idx.statReceiptCandidate(filePath)
+	return ok && idx.indexedReceiptContentMatches(candidate)
+}
+
+// A candidate records the version for the later read/hash check; it does not
+// prove that the bytes match the index.
+type indexedReceiptCandidate struct {
+	absPath, relPath string
+	info             os.FileInfo
+}
+
+func (idx *Indexer) statReceiptCandidate(filePath string) (indexedReceiptCandidate, bool) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
-		return false
+		return indexedReceiptCandidate{}, false
 	}
-	before, err := os.Stat(absPath)
-	if err != nil || before.IsDir() {
-		return false
+	info, err := os.Stat(absPath)
+	if err != nil || info.IsDir() {
+		return indexedReceiptCandidate{}, false
 	}
-	mtimeKey := idx.relKey(absPath)
+	relPath := idx.relKey(absPath)
 	idx.mtimeMu.RLock()
-	recordedMtime, tracked := idx.fileMtimes[mtimeKey]
+	recordedMtime, tracked := idx.fileMtimes[relPath]
 	idx.mtimeMu.RUnlock()
-	if !tracked || recordedMtime != before.ModTime().UnixNano() {
-		return false
+	if !tracked || recordedMtime != info.ModTime().UnixNano() {
+		return indexedReceiptCandidate{}, false
 	}
+	return indexedReceiptCandidate{absPath: absPath, relPath: relPath, info: info}, true
+}
 
+func (idx *Indexer) indexedReceiptContentMatches(candidate indexedReceiptCandidate) bool {
 	reader, ok := idx.graph.(graph.FileMetaPathReader)
 	if !ok {
 		return false
 	}
-	relPath := idx.relKey(absPath)
-	graphPath := idx.prefixPath(relPath)
+	graphPath := idx.prefixPath(candidate.relPath)
 	rows, err := reader.FileMetasByPaths(idx.repoPrefix, []string{graphPath})
 	if err != nil {
 		return false
@@ -111,15 +125,15 @@ func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
 		return false
 	}
 
-	src, err := readFileWithinRoot(idx.rootPath, absPath)
+	src, err := readFileWithinRoot(idx.rootPath, candidate.absPath)
 	if err != nil {
 		return false
 	}
-	after, err := os.Stat(absPath)
-	if err != nil || !sameFileVersion(before, after) {
+	after, err := os.Stat(candidate.absPath)
+	if err != nil || !sameFileVersion(candidate.info, after) {
 		return false
 	}
-	src = idx.transforms.run(relPath, src)
+	src = idx.transforms.run(candidate.relPath, src)
 	return len(src) == row.Size && contentHashForSource(src) == row.ContentHash
 }
 
@@ -127,9 +141,10 @@ func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
 // name, equal mtime alone never returns true — indexedFileReceiptMatches also
 // confirms the persisted content identity.
 func (idx *Indexer) fileMtimeMatches(filePath string) bool {
-	if !idx.indexedFileReceiptMatches(filePath) {
-		return false
-	}
+	return idx.indexedFileReceiptMatches(filePath) && idx.pointResolutionInputsUnchanged(filePath)
+}
+
+func (idx *Indexer) pointResolutionInputsUnchanged(filePath string) bool {
 	return !closureJSTSPath(filePath) || idx.manifestTree().sourced() ||
 		idx.appliedResolution.Load().unchangedForPoints(idx.RootPath(), []string{filePath}, nil)
 }
