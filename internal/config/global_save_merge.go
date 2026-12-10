@@ -101,6 +101,41 @@ func sameConfigPath(a, b string) bool {
 	return pathkey.SamePathIdentity(normalizePath(a), normalizePath(b))
 }
 
+// buildTrustAfterFileDeleted returns the build trust to write when config.yaml
+// is missing at save time. The deletion counts as removing the lsp.build_trust
+// entries this instance loaded (base), so it is a 3-way merge with an empty
+// file: entries unchanged since the load are dropped, entries added or changed
+// since are kept.
+func buildTrustAfterFileDeleted(base map[string]any, current LSPBuildTrust) (LSPBuildTrust, error) {
+	if len(current.Global) == 0 && len(current.Projects) == 0 {
+		return current, nil
+	}
+	baseTrust := map[string]any{}
+	if lsp, ok := base["lsp"].(map[string]any); ok {
+		if bt, ok := lsp["build_trust"].(map[string]any); ok {
+			baseTrust = bt
+		}
+	}
+	data, err := yaml.Marshal(current)
+	if err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("marshaling lsp build trust: %w", err)
+	}
+	ours, err := unmarshalYAMLMap(data)
+	if err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("decoding lsp build trust: %w", err)
+	}
+	merged := mergeYAMLMaps([]string{"lsp", "build_trust"}, baseTrust, map[string]any{}, ours)
+	data, err = yaml.Marshal(merged)
+	if err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("marshaling lsp build trust: %w", err)
+	}
+	var out LSPBuildTrust
+	if err := yaml.Unmarshal(data, &out); err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("decoding lsp build trust: %w", err)
+	}
+	return out, nil
+}
+
 func (gc *GlobalConfig) applyMergedFieldsLocked(merged *GlobalConfig) {
 	gc.Edit = merged.Edit
 	gc.Projects = merged.Projects
