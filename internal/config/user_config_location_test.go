@@ -55,6 +55,28 @@ func TestUserConfigInsideRoot(t *testing.T) {
 	t.Chdir(base)
 	assert.Empty(t, UserConfigInsideRoot(filepath.Join(outside, "config.yaml")),
 		"the working directory is an ancestor of the home directory")
-	assert.Empty(t, UserConfigInsideRoot(filepath.Join(outside, "config.yaml"), filepath.Join(base, "home")),
-		"the home directory itself")
+}
+
+// TestUserConfigInsideServedRootIgnoresHome: the home directory exemption
+// covers only the working directory. A served or tracked root that contains
+// the config counts even when it is, or lies under, what the account lookup
+// reports as home — which, without an account database entry, comes from
+// $HOME.
+func TestUserConfigInsideServedRootIgnoresHome(t *testing.T) {
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	inRepo := filepath.Join(repo, ".gortex", "config.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(inRepo), 0o755))
+	require.NoError(t, os.WriteFile(inRepo, []byte("mcp:\n  allow_embedded: true\n"), 0o600))
+
+	prevHome := accountHomeDir
+	accountHomeDir = func() string { return repo }
+	t.Cleanup(func() { accountHomeDir = prevHome })
+
+	assert.Equal(t, repo, UserConfigInsideRoot(inRepo, repo), "a served root that is home")
+	assert.Equal(t, filepath.Dir(repo), UserConfigInsideRoot(inRepo, filepath.Dir(repo)), "a served root above home")
+
+	t.Chdir(repo)
+	assert.Empty(t, UserConfigInsideRoot(inRepo), "the working directory at home is not counted")
+	assert.Equal(t, repo, UserConfigInsideRoot(inRepo, repo), "the served root still is")
 }

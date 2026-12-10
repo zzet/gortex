@@ -1148,8 +1148,12 @@ func detachedDaemonCommand(exe string, args []string, automatic bool, warn io.Wr
 // historical one-line "[gortex daemon] detached (pid X, log: Y)" message so
 // existing parsers don't break.
 func spawnDetachedDaemon(childArgs []string) error {
-	return spawnDetachedDaemonFor(childArgs, false)
+	return spawnDetachedDaemonFn(childArgs, false)
 }
+
+// spawnDetachedDaemonFn is spawnDetachedDaemonFor; swappable in tests, which
+// check which spawns are marked automatic.
+var spawnDetachedDaemonFn = spawnDetachedDaemonFor
 
 // spawnDetachedDaemonFor is spawnDetachedDaemon; automatic marks a daemon
 // Gortex starts on its own (autostart), whose environment loses the build

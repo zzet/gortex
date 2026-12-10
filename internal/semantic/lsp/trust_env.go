@@ -29,6 +29,10 @@ func IgnoreTrustEnvironment(ignore bool) []string {
 	return set
 }
 
+// TrustEnvironmentIgnored reports whether this process ignores the build
+// trust variables (IgnoreTrustEnvironment).
+func TrustEnvironmentIgnored() bool { return trustEnvIgnored.Load() }
+
 // trustEnv reports whether the build trust variable name is set to a truthy
 // value and this process reads build trust from its environment.
 func trustEnv(name string) bool {

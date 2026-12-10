@@ -67,3 +67,24 @@ func TestTrustEnvChildHelper(t *testing.T) {
 	}
 	require.NoError(t, os.WriteFile(report, []byte(strings.Join(seen, "\n")), 0o600))
 }
+
+// TestAutostartSpawnIsMarkedAutomatic: the daemon autostart starts brings up
+// is spawned as an automatic start (so without the build trust variables),
+// and `gortex daemon start --detach` as a user start.
+func TestAutostartSpawnIsMarkedAutomatic(t *testing.T) {
+	isolateSpawnLock(t)
+	defer restoreSeams()
+	prev := spawnDetachedDaemonFn
+	t.Cleanup(func() { spawnDetachedDaemonFn = prev })
+	var calls []bool
+	spawnDetachedDaemonFn = func(_ []string, automatic bool) error {
+		calls = append(calls, automatic)
+		return nil
+	}
+	isDaemonRunning = func() bool { return false }
+	stopIntentActive = func() bool { return false }
+
+	require.Equal(t, daemonAutostarted, ensureDaemonReady(true))
+	require.NoError(t, spawnDetachedDaemon(nil))
+	assert.Equal(t, []bool{true, false}, calls)
+}

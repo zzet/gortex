@@ -31,29 +31,37 @@ var accountHomeDir = func() string {
 // working directory, that contains the user config at path, or "" when none
 // does. Both are compared as spelled and with symbolic links resolved, case-
 // insensitively where the filesystem is, and by file identity, so a
-// differently-spelled or linked path to the same place still counts. The
-// account's home directory and its ancestors (such as "/", a service's
-// working directory) are not counted: the user's own config lives under them.
+// differently-spelled or linked path to the same place still counts.
+//
+// The working directory is not counted when it is the account's home
+// directory or one of its ancestors (such as "/", a service's working
+// directory), where the user's own config lives. roots — the served and
+// tracked repositories — get no such exemption: the account lookup falls back
+// to $HOME when the account database has no entry, so "home" can be whatever
+// the launching process chose.
 func UserConfigInsideRoot(path string, roots ...string) string {
 	if strings.TrimSpace(path) == "" {
 		return ""
 	}
-	if wd, err := os.Getwd(); err == nil {
-		roots = append(roots[:len(roots):len(roots)], wd)
-	}
-	home := accountHomeDir()
 	for _, root := range roots {
 		root = strings.TrimSpace(root)
 		if root == "" {
 			continue
 		}
 		root = expandHome(root)
-		if home != "" && pathInside(home, root) {
-			continue
-		}
 		if pathInside(path, root) {
 			return root
 		}
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	if home := accountHomeDir(); home != "" && pathInside(home, wd) {
+		return ""
+	}
+	if pathInside(path, wd) {
+		return wd
 	}
 	return ""
 }

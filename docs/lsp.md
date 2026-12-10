@@ -873,22 +873,22 @@ The setting is read only from your own config and the daemon's environment: a
 repository's `.gortex.yaml` cannot set it, and agent sessions cannot write your
 config.
 
-- **The trust variables apply to the daemon's environment only,** and only to
-  a daemon you start yourself (`gortex daemon start`, or the installed
-  service), not to one Gortex starts automatically; that start drops them and
-  warns. An embedded
-  `gortex mcp` (enabled by `mcp.allow_embedded`) runs with the environment its
-  MCP client gives it, so it ignores `GORTEX_LSP_<SERVER>_TRUST_BUILD`,
-  `GORTEX_LSP_TRUST_BUILD` and `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`, logs one
-  warning naming the ones it ignored, and reads build trust from your user
-  config alone.
-- **A Gortex config inside a repository is never used** for build trust or for
+- **The trust variables are read from a daemon you start yourself**
+  (`gortex daemon start`, or the installed service). Variables set by an MCP
+  client's configuration are not used by an embedded `gortex mcp` (enabled by
+  `mcp.allow_embedded`), which ignores `GORTEX_LSP_<SERVER>_TRUST_BUILD`,
+  `GORTEX_LSP_TRUST_BUILD` and `GORTEX_ALLOW_LOCAL_BUILD_SERVERS` and logs one
+  warning naming them, or by a daemon Gortex starts automatically, which is
+  started without them and warns that it was.
+- **A Gortex config inside a repository is not used** for build trust or for
   `mcp.allow_embedded`. When the user config path (after `XDG_CONFIG_HOME`,
   `HOME` and symbolic links are resolved) lies inside a served or tracked
   repository, or inside the working directory, nothing is trusted from it, and
-  `gortex config lsp-build-trust status` says the config is not used. Your
-  home directory and its parent directories do not count.
- Turning servers on applies the next time Gortex uses them, with no
+  `gortex config lsp-build-trust status` says the config is not used. A
+  working directory that is your home directory or one of its parents does not
+  count.
+
+Turning servers on applies the next time Gortex uses them, with no
 restart. Turning them off stops new files reaching them at once; a server
 already running keeps running until the daemon restarts (`gortex daemon
 restart`).
