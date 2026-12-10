@@ -337,6 +337,8 @@ What to expect:
   plus 40 ms per symbol node, capped at ninety minutes, or exactly
   `GORTEX_LSP_ENRICH_TIMEOUT` when that is set. A tool still running at
   the limit is stopped and nothing is imported.
+- An index larger than 1 GiB, or one that cannot be decoded, is not
+  imported, and the daemon log records the reason.
 - The tool has to be able to compile the repository. Restore or install
   its dependencies first (`dotnet restore`, `npm install`, a Python
   environment); a project the tool cannot load contributes no edges.
