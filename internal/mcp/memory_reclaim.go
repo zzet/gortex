@@ -114,6 +114,21 @@ func releaseIdleMCPHeap(logger *zap.Logger, reason string) (done bool, retryAfte
 // release that takes a known time.
 var freeOSMemory = debug.FreeOSMemory
 
+// cHeapTrimmer returns memory the C allocator holds after a burst (cgo
+// allocations such as tree-sitter's parse buffers) to the OS. The Go
+// scavenger cannot see it. Nil, the default, means no trim.
+var cHeapTrimmer atomic.Pointer[func()]
+
+// SetCHeapTrimmer installs the C heap trim that runs in the same quiet window
+// as the Go release. nil removes it.
+func SetCHeapTrimmer(trim func()) {
+	if trim == nil {
+		cHeapTrimmer.Store(nil)
+		return
+	}
+	cHeapTrimmer.Store(&trim)
+}
+
 // releaseIdleHeapAfterQuiet performs one adaptive release attempt.
 //
 // The decision is taken under the process-wide tracker's exclusive gate: no
@@ -181,6 +196,11 @@ func releaseIdleHeapAfterQuiet(logger *zap.Logger, reason string, quiet time.Dur
 	}
 	if attemptRetry > 0 {
 		return false, attemptRetry
+	}
+	// Like the Go release, the trim runs after the gate, beside any call
+	// that starts meanwhile, and only once a quiet window has passed.
+	if trim := cHeapTrimmer.Load(); trim != nil {
+		(*trim)()
 	}
 	return attemptDone, 0
 }
