@@ -348,3 +348,29 @@ func TestGlobalConfigSave_MergedReposInvalidateCachedLookups(t *testing.T) {
 
 	assert.NotEmpty(t, cm.RepoTrackSnapshot().RootCandidates(repoB))
 }
+
+// An empty server list on a project entry trusts every server, so merging two
+// narrowed lists must never produce an empty one.
+func TestGlobalConfigSave_ConcurrentServerNarrowingNeverTrustsEveryServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	root := t.TempDir()
+	seed, err := LoadGlobal(path)
+	require.NoError(t, err)
+	seed.LSP.BuildTrust.Projects = []LSPBuildTrustProject{{Root: root, Servers: []string{"gopls", "pyright"}}}
+	require.NoError(t, seed.Save())
+
+	a, err := LoadGlobal(path)
+	require.NoError(t, err)
+	b, err := LoadGlobal(path)
+	require.NoError(t, err)
+	b.LSP.BuildTrust.Projects[0].Servers = []string{"pyright"}
+	require.NoError(t, b.Save())
+	a.LSP.BuildTrust.Projects[0].Servers = []string{"gopls"}
+	require.NoError(t, a.Save())
+
+	reloaded, err := LoadGlobal(path)
+	require.NoError(t, err)
+	require.Len(t, reloaded.LSP.BuildTrust.Projects, 1)
+	assert.NotEmpty(t, reloaded.LSP.BuildTrust.Projects[0].Servers)
+	assert.NotEqual(t, LSPBuildTrustModeProject, reloaded.LSPBuildTrustMode(root))
+}

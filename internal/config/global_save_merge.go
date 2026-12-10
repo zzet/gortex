@@ -271,7 +271,10 @@ func isStringListPath(p []string) bool {
 		return false
 	}
 	last := p[len(p)-1]
-	if last == "exclude" || last == "servers" || last == "modules" {
+	// lsp.build_trust.projects[].servers is left out on purpose: an empty list
+	// there trusts every server, so a set merge of two narrowed lists could
+	// widen trust. Both sides changing it falls back to this writer's list.
+	if last == "exclude" || last == "modules" {
 		return true
 	}
 	if len(p) == 3 && p[0] == "lsp" && p[1] == "build_trust" && p[2] == "global" {
