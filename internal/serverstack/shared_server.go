@@ -767,6 +767,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 				MaxCachedGenerations: conf.Views.MaxCachedGenerations,
 				MaxBytesPerGraph:     conf.Views.MaxBytesPerGraph,
 			},
+			SupersededChainRetention: conf.Views.SupersededChainRetention,
 		})
 		if lerr != nil {
 			return nil, fmt.Errorf("build checkout lifecycle: %w", lerr)
