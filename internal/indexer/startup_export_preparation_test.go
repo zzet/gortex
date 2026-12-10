@@ -191,6 +191,32 @@ func TestStartupDeferredEnrichStopsOnWarmupCancel(t *testing.T) {
 	assert.Equal(t, 1, provider.prepares)
 }
 
+// Given a startup deferred pass compiling exports for a cold build cache, when
+// the repository is untracked (its enrichment fence withdrawn), then the
+// preparation stops at once instead of running out its own deadline, nothing
+// binds, and the withdrawn pass reports no error: the startup form runs under
+// the fence's context as well as the warmup's.
+func TestStartupDeferredEnrichExportPreparationStopsOnWithdraw(t *testing.T) {
+	provider := &coldExportProvider{blockPrepare: true, entered: make(chan struct{})}
+	idx, _ := newColdExportIndexer(t, provider)
+
+	passErr := make(chan error, 1)
+	go func() { passErr <- idx.runDeferredEnrichErr(t.Context(), true) }()
+	select {
+	case <-provider.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("export preparation never started")
+	}
+	idx.withdrawDeferredEnrichment()
+	select {
+	case err := <-passErr:
+		require.NoError(t, err, "a withdrawn repository has no enrichment left to report")
+	case <-time.After(10 * time.Second):
+		t.Fatal("export preparation kept running after the repository's enrichment was withdrawn")
+	}
+	assert.Zero(t, provider.binds, "a withdrawn preparation does not bind")
+}
+
 // The watcher's deferred pass keeps the plain file entry point: its build
 // cache is warm after startup, so it never pays for a separate export stage.
 func TestWatcherDeferredEnrichDoesNotPrepareExports(t *testing.T) {
