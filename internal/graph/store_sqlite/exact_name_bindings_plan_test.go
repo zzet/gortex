@@ -4,11 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -162,22 +160,21 @@ func TestBindingCappedNameIDStepsStayOnNameIndex(t *testing.T) {
 	}
 }
 
-// cappedNameBenchStore is a multi-workspace store with a large binding
+// benchCappedStore builds a multi-workspace store with a large binding
 // fan-out on one name: eight repositories in four workspaces of two, each
 // with benchBindingsPerRepo bindings named err, a few declarations of that
 // name, and unrelated nodes around them. Repository rN sorts before rN+1, so
 // the last workspace's bindings have the highest IDs: a scoped capped read
-// for it walks every other workspace's bindings first.
-var cappedNameBenchStore = sync.OnceValues(func() (*Store, error) {
-	// Shared by every -count round, so it outlives a single b.TempDir.
-	dir, err := os.MkdirTemp("", "gortex-capped-name-bench-")
+// for it walks every other workspace's bindings first. The store lives in
+// the benchmark's temporary directory and is closed when the benchmark ends.
+func benchCappedStore(b *testing.B) *Store {
+	b.Helper()
+	s, err := Open(filepath.Join(b.TempDir(), "bench.sqlite"))
 	if err != nil {
-		return nil, err
+		b.Fatal(err)
 	}
-	s, err := Open(filepath.Join(dir, "bench.sqlite"))
-	if err != nil {
-		return nil, err
-	}
+	// Registered after TempDir's cleanup, so it runs first.
+	b.Cleanup(func() { _ = s.Close() })
 	for r := range benchRepos {
 		repo := fmt.Sprintf("r%d", r)
 		ws := fmt.Sprintf("ws%d", r/2)
@@ -199,25 +196,16 @@ var cappedNameBenchStore = sync.OnceValues(func() (*Store, error) {
 			add(&graph.Node{ID: file + "::err", Kind: graph.KindVariable, Name: "err", FilePath: file, StartLine: 3, EndLine: 3})
 		}
 		if err := s.AddBatchChecked(nodes, nil); err != nil {
-			return nil, err
+			b.Fatal(err)
 		}
 	}
-	return s, nil
-})
+	return s
+}
 
 const (
 	benchRepos           = 8
 	benchBindingsPerRepo = 6000
 )
-
-func benchCappedStore(b *testing.B) *Store {
-	b.Helper()
-	s, err := cappedNameBenchStore()
-	if err != nil {
-		b.Fatal(err)
-	}
-	return s
-}
 
 var cappedNameBenchScopes = []struct {
 	name  string
