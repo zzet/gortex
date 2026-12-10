@@ -1099,7 +1099,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Replay before reading the file: a landed edit has already consumed
 	// old_string, so an un-replayed retry would fail the match check with a
 	// confusing "not found" instead of returning the original result.
-	fingerprint := mutationFingerprint("edit_file", absPath, oldString, newString, strconv.FormatBool(replaceAll))
+	fingerprint := mutationFingerprint(mutationID, "edit_file", absPath, oldString, newString, strconv.FormatBool(replaceAll))
 	if replay, conflict, matched := s.replayMutationAfterPathRelease(ctx, mutationID, fingerprint, releaseMutation); matched {
 		if conflict != "" {
 			return mcp.NewToolResultError(conflict), nil
@@ -1150,33 +1150,11 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 			"old_string matches %d locations%s. Provide a larger fragment for uniqueness or pass replace_all=true.", count, hint)), nil
 	}
 
-	var newContent string
-	var replacements int
-	switch {
-	case matches.normalized:
-		// The CRLF<->LF fallback matched: splice the real byte spans and
-		// write new_string with each region's own line terminators so the
-		// edit never introduces mixed endings.
-		limit := 1
-		replacements = 1
-		if replaceAll {
-			limit = -1
-			replacements = count
-		}
-		newContent = spliceSpansEOL(fileStr, matches.spans, newString, limit)
-		if newContent == fileStr {
-			return mcp.NewToolResultError(
-				"old_string and new_string are identical after line-ending normalization"), nil
-		}
-	case replaceAll:
-		newContent = strings.ReplaceAll(fileStr, oldString, newString)
-		replacements = count
-	default:
-		newContent = strings.Replace(fileStr, oldString, newString, 1)
-		replacements = 1
+	newContentBytes := matches.replace(fileStr, newString)
+	if matches.normalized && string(newContentBytes) == fileStr {
+		return mcp.NewToolResultError(
+			"old_string and new_string are identical after line-ending normalization"), nil
 	}
-
-	newContentBytes := []byte(newContent)
 	newSHA := gitBlobSHA(newContentBytes)
 
 	allowParseErrors := req.GetBool("allow_parse_errors", false)
@@ -1198,10 +1176,10 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 			"path":          relPath,
 			"status":        "would_apply",
 			"dry_run":       true,
-			"replacements":  replacements,
+			"replacements":  count,
 			"bytes_written": len(newContentBytes),
 			"reindexed":     false,
-			"diff":          unifiedDiff(relPath, fileStr, newContent),
+			"diff":          unifiedDiff(relPath, fileStr, string(newContentBytes)),
 			"new_sha":       newSHA,
 		}
 		if matches.normalized {
@@ -1240,7 +1218,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	resp := map[string]any{
 		"path":          relPath,
 		"status":        "applied",
-		"replacements":  replacements,
+		"replacements":  count,
 		"bytes_written": len(newContentBytes),
 		"new_sha":       newSHA,
 	}
@@ -1298,7 +1276,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	// Idempotency runs under the path lock so a retry that races the original
 	// call waits for it and then sees a terminal record, rather than both
 	// deciding independently that they are the first.
-	fingerprint := mutationFingerprint("write_file", absPath, content)
+	fingerprint := mutationFingerprint(mutationID, "write_file", absPath, content)
 	if replay, conflict, matched := s.replayMutationAfterPathRelease(ctx, mutationID, fingerprint, releaseMutation); matched {
 		if conflict != "" {
 			return mcp.NewToolResultError(conflict), nil

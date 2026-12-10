@@ -125,6 +125,9 @@ func (f *dispatchFakeRouter) EnabledSpecNames() []string      { return f.enabled
 func (f *dispatchFakeRouter) SpecAvailable(name string) bool  { return f.available[name] }
 func (f *dispatchFakeRouter) SpecLanguages(n string) []string { return f.languages[n] }
 func (f *dispatchFakeRouter) SpecPriority(string) int         { return 0 }
+func (f *dispatchFakeRouter) SpecBuildTrustOff(string, string) bool {
+	return false
+}
 func (f *dispatchFakeRouter) ProviderForSpec(string) (semantic.Provider, error) {
 	return nil, nil
 }

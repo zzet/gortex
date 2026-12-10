@@ -558,19 +558,42 @@ func frameworkFileFrontierNodes(g graph.Store, prefixes, filePaths []string, kin
 			seen[file] = struct{}{}
 			files = append(files, file)
 		}
-		byFile := g.GetFileNodesByPaths(files)
 		byID := make(map[string]*graph.Node)
-		for _, file := range files {
-			for _, node := range byFile[file] {
-				if node == nil || node.ID == "" {
-					continue
+		add := func(node *graph.Node) {
+			if node == nil || node.ID == "" {
+				return
+			}
+			if len(wantRepo) > 0 {
+				if _, ok := wantRepo[node.RepoPrefix]; !ok {
+					return
 				}
-				if len(wantRepo) > 0 {
-					if _, ok := wantRepo[node.RepoPrefix]; !ok {
-						continue
-					}
+			}
+			byID[node.ID] = node
+		}
+		var wantKinds []graph.NodeKind
+		for _, kind := range kinds {
+			if kind != "" {
+				wantKinds = append(wantKinds, kind)
+			}
+		}
+		streamer, _ := g.(graph.NodesInFilesByKindStreamer)
+		switch {
+		case len(kinds) > 0 && len(wantKinds) == 0:
+			return
+		case len(wantKinds) > 0 && streamer != nil:
+			// Only the selected kinds' rows are read, not every node of
+			// every frontier file.
+			for _, nodes := range streamer.NodesInFilesByKindSeq(files, wantKinds) {
+				for _, node := range nodes {
+					add(node)
 				}
-				byID[node.ID] = node
+			}
+		default:
+			byFile := g.GetFileNodesByPaths(files)
+			for _, file := range files {
+				for _, node := range byFile[file] {
+					add(node)
+				}
 			}
 		}
 		ids := make([]string, 0, len(byID))
