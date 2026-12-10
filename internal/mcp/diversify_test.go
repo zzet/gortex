@@ -104,3 +104,45 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+// TestDiversifyByFile_DeclarationsStayAboveBindings pins that a file's
+// capped declarations are demoted below the other declarations but not
+// below the parameters and locals the rerank placed after them. Before,
+// a fourth Config* declaration in config.go fell below every `config`
+// binding in the result set.
+func TestDiversifyByFile_DeclarationsStayAboveBindings(t *testing.T) {
+	binding := func(id, file string, kind graph.NodeKind) *graph.Node {
+		return &graph.Node{ID: id, Name: "config", Kind: kind, FilePath: file}
+	}
+	nodes := []*graph.Node{
+		divNode("Config", "config.go"),
+		divNode("LoadConfig", "config.go"),
+		divNode("ConfigPath", "config.go"),
+		divNode("ConfigDir", "config.go"),
+		divNode("parseConfig", "parse.go"),
+		binding("a.go::A#param:config", "a.go", graph.KindParam),
+		binding("b.go::B#local:config@+1", "b.go", graph.KindLocal),
+		binding("b.go::C#param:config", "b.go", graph.KindParam),
+	}
+	got, _ := diversifyByFile(nodes, nil, 3)
+	want := []string{"Config", "LoadConfig", "ConfigPath", "parseConfig", "ConfigDir",
+		"a.go::A#param:config", "b.go::B#local:config@+1", "b.go::C#param:config"}
+	if ids := divIDs(got); !equalStrings(ids, want) {
+		t.Errorf("diversifyByFile = %v, want %v", ids, want)
+	}
+
+	// A query that spells a binding ID can rank bindings first. The capped
+	// a.go declaration still drops only to the end of its declarations,
+	// while the capped second a.go parameter goes to the very end.
+	nodes = []*graph.Node{
+		binding("a.go::A#param:config", "a.go", graph.KindParam),
+		binding("a.go::B#param:config", "a.go", graph.KindParam),
+		divNode("Config", "a.go"),
+		divNode("LoadConfig", "b.go"),
+	}
+	got, _ = diversifyByFile(nodes, nil, 1)
+	want = []string{"a.go::A#param:config", "LoadConfig", "Config", "a.go::B#param:config"}
+	if ids := divIDs(got); !equalStrings(ids, want) {
+		t.Errorf("binding-first list: diversifyByFile = %v, want %v", ids, want)
+	}
+}
