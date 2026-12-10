@@ -1500,10 +1500,11 @@ func (idx *Indexer) runDeferredEnrichErr() (err error) {
 	}
 	defer func() {
 		// Only a teardown that still holds the fence removes the repository.
-		// One whose purge did not commit reopened it with a fresh fence: the
+		// One whose purge did not commit superseded it with a fresh fence: the
 		// repository is still tracked and this pass did not finish, so its
-		// error stands and its pending marker stays set.
-		if err != nil && fence.Withdrawn() && idx.deferredEnrichFence() == fence {
+		// error stands and its pending marker stays set. The mark is on the
+		// fence, so it also reaches a pass of an indexer a re-index replaced.
+		if err != nil && fence.Withdrawn() && !fence.Superseded() {
 			idx.logger.Info("deferred enrichment withdrawn",
 				zap.String("repo", idx.repoPrefix), zap.Error(err))
 			err = nil
