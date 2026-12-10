@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/search/trigram"
@@ -22,7 +24,35 @@ func TestCheckoutSearcherRefreshesUnchangedAliasAfterTargetCommit(t *testing.T) 
 		if err := os.Symlink(target, filepath.Join(root, alias)); err != nil {
 			t.Fatalf("link the in-checkout alias: %v", err)
 		}
+		// Git for Windows defaults core.symlinks to false when no system
+		// config is read, and then checks the link out in the linked worktree
+		// as a plain file holding the target name. Linked worktrees share the
+		// repository config, so one setting covers both checkouts.
+		builderGit(t, root, "config", "core.symlinks", "true")
 	}, builderIndex)
+
+	// Establish the fixture's committed link and both materializations before
+	// asking the checkout searcher to admit or refresh the alias.
+	failAliasFixture := func(format string, args ...any) {
+		t.Helper()
+		config := builderGit(t, f.primary, "config", "--local", "--default", "(unset)", "--get", "core.symlinks")
+		t.Fatalf(format+"; repo-local core.symlinks=%q", append(args, config)...)
+	}
+	treeEntry := builderGit(t, f.primary, "ls-tree", "HEAD", "--", alias)
+	fields := strings.Fields(treeEntry)
+	if len(fields) != 4 || fields[0] != "120000" || fields[1] != "blob" || fields[3] != alias {
+		failAliasFixture("initial committed alias must be a Git symlink: entry=%q", treeEntry)
+	}
+	blob := "HEAD:" + alias
+	if size, content := builderGit(t, f.primary, "cat-file", "-s", blob), builderGit(t, f.primary, "cat-file", "blob", blob); size != strconv.Itoa(len(target)) || content != target {
+		failAliasFixture("initial committed alias must encode %q: bytes=%s content=%q", target, size, content)
+	}
+	for _, checkout := range []struct{ name, root string }{{"primary", f.primary}, {"linked", f.worktree}} {
+		if link, err := os.Readlink(filepath.Join(checkout.root, alias)); err != nil || link != target {
+			failAliasFixture("%s checkout must materialize the Git symlink to %q: link=%q err=%v", checkout.name, target, link, err)
+		}
+	}
+
 	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	ctx := t.Context()
 	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
