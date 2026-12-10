@@ -116,6 +116,9 @@ func buildStaleIndexHint(cwd string) string {
 		if collision := prefixCollisionCoverage(abs, status.TrackedRepos); collision != "" {
 			return "[Gortex] " + collision
 		}
+		if unavailable := unavailableRepoCoverage(abs, status.TrackedRepos); unavailable != "" {
+			return "[Gortex] " + unavailable
+		}
 	}
 	if !status.Ready {
 		return fmt.Sprintf("[Gortex] daemon is warming up (%s elapsed); graph answers may be partial until it is ready.", formatDuration(status.WarmupSeconds))

@@ -1430,7 +1430,12 @@ type TrackedRepoStatus struct {
 	// Loading is true when the repo is configured and its path exists, but
 	// the daemon has not finished warmup, so its index is not loaded yet.
 	// Unloaded remains true so older clients keep their existing behaviour.
-	Loading    bool   `json:"loading,omitempty"`
+	Loading bool `json:"loading,omitempty"`
+	// LoadState is RepoStateFailed or RepoStateMissing when the repo's load
+	// ended without registering it, with LoadReason saying why. The daemon
+	// retries such a load in the background. Empty otherwise.
+	LoadState  string `json:"load_state,omitempty"`
+	LoadReason string `json:"load_reason,omitempty"`
 	ErrorCode  string `json:"error_code,omitempty"`
 	OwnerPath  string `json:"owner_path,omitempty"`
 	OwnerState string `json:"owner_state,omitempty"`

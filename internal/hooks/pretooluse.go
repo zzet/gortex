@@ -594,6 +594,9 @@ func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 	if st.Loading {
 		return enrichResult{context: repoLoadingNativeAllowance(st.LoadingRepo)}
 	}
+	if st.Unavailable {
+		return enrichResult{context: repoUnavailableNativeAllowance(st.LoadingRepo, st.UnavailableState)}
+	}
 	// A file in a linked worktree the session is not working in is served by
 	// that worktree's view, not the one graph tools default to (#820).
 	wtRoot := foreignWorktreeRoot(cwd, filePath)
@@ -778,8 +781,9 @@ func hookSearchScope(cwd string, toolInput map[string]any) searchScopeVerdict {
 		}
 		st := queryFileIndexScope(cwd, scope)
 		switch {
-		case st.Loading:
-			// Its repository is loading: the graph cannot answer this search.
+		case st.Loading || st.Unavailable:
+			// Its repository is loading or failed to load: the graph cannot
+			// answer this search.
 			return searchScopeNonSource
 		case st.Indexed:
 			return searchScopeIndexed
@@ -1195,11 +1199,13 @@ type fileIndexStatus struct {
 	// a loading repository is never denied a native tool, whatever its
 	// persisted rows say, or the agent has no read path at all. The deny
 	// resumes once the repository is ready. LoadingRepo names it.
-	Loading        bool
-	LoadingRepo    string
-	ReadOnly       bool
-	MutationKnown  bool
-	MutationReason string
+	Loading          bool
+	LoadingRepo      string
+	Unavailable      bool
+	UnavailableState string
+	ReadOnly         bool
+	MutationKnown    bool
+	MutationReason   string
 }
 
 func readOnlyNativeAllowance(writing bool) enrichResult {
@@ -1220,6 +1226,13 @@ func repoLoadingNativeAllowance(repo string) string {
 		"Native reads are allowed until then.\n", hookLabel(repo))
 }
 
+func repoUnavailableNativeAllowance(repo, state string) string {
+	if repo == "" {
+		return fmt.Sprintf("[Gortex] This repository could not be loaded (%s); graph tools return repo_unavailable. Native reads are allowed until the daemon recovers it.\n", hookLabel(state))
+	}
+	return fmt.Sprintf("[Gortex] %s could not be loaded (%s); graph tools return repo_unavailable. Native reads are allowed until the daemon recovers it.\n", hookLabel(repo), hookLabel(state))
+}
+
 // noGraphAnswer reports whether a redirect to graph tools has nothing true to
 // say. READ-shaped doors only (Read, Bash cat/head/tail) — they redirect to
 // symbol lookups; the search doors answer for symbol-free files too.
@@ -1227,7 +1240,7 @@ func (st fileIndexStatus) noGraphAnswer() bool {
 	switch {
 	case st.ReadOnly:
 		return true
-	case st.Loading:
+	case st.Loading || st.Unavailable:
 		// The graph has an answer, but not for this session yet: a redirect
 		// to tools that refuse with repo_loading says nothing true.
 		return true
@@ -1327,6 +1340,15 @@ func fileIndexStatusFromCoverage(result daemon.FileCoverageResult) fileIndexStat
 		// Coverage read from a loading repository's persisted rows is not a
 		// reason to deny: report it as loading, never as indexed.
 		st.ProbeOK, st.Loading, st.LoadingRepo = true, true, result.Repo
+		return st
+	}
+	if result.RepoState == daemon.RepoStateFailed || result.RepoState == daemon.RepoStateMissing || result.RepoState == daemon.RepoStatePrefixCollision {
+		// Persisted rows from a repository whose startup load failed or whose
+		// path is missing must never deny native reads while graph tools refuse.
+		st.ProbeOK, st.Unavailable, st.LoadingRepo, st.UnavailableState = true, true, result.Repo, result.RepoState
+		return st
+	}
+	if result.View != nil && result.View.Kind == daemon.ProbeViewUnrouted {
 		return st
 	}
 	if !st.ProbeOK {
@@ -1730,9 +1752,12 @@ var dirCoverageFn = dirCoverageViaDaemon
 // Only a completed walk that claimed nothing proves a scope holds no source.
 // From the graph alone a scope mid-walk looks exactly like an excluded one.
 func scopeTrackedFromCoverage(result daemon.DirCoverageResult) (hasSource, probeOK bool) {
-	if result.RepoState == daemon.RepoStateLoading || result.RepoState == daemon.RepoStateIdentityPending {
-		// A loading repository's scope holds nothing the graph will answer
-		// for yet, whatever its persisted rows say (see fileIndexStatus).
+	switch result.RepoState {
+	case daemon.RepoStateLoading, daemon.RepoStateIdentityPending,
+		daemon.RepoStateFailed, daemon.RepoStateMissing, daemon.RepoStatePrefixCollision:
+		// A loading or unavailable repository's scope holds nothing the graph
+		// will answer for, whatever its persisted rows say (see
+		// fileIndexStatus).
 		return false, true
 	}
 	if !result.Answered {
