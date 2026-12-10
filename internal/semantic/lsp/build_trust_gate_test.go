@@ -37,7 +37,7 @@ func clearBuildTrustEnv(t *testing.T) string {
 		swiftTrustEnvName, rustTrustEnvName, kotlinTrustEnvName, elixirTrustEnvName, allTrustEnvName,
 		"GORTEX_LSP_RUBY_TRUST_BUILD", "GORTEX_LSP_CSHARP_TRUST_BUILD", "GORTEX_LSP_ZIG_TRUST_BUILD",
 		"GORTEX_LSP_OCAML_TRUST_BUILD", "GORTEX_LSP_LUA_TRUST_BUILD", "GORTEX_LSP_HASKELL_TRUST_BUILD",
-		"GORTEX_LSP_PHP_TRUST_BUILD", buildServerOptInEnv,
+		"GORTEX_LSP_PHP_TRUST_BUILD", PyreflyTrustBuildEnv, buildServerOptInEnv,
 	} {
 		t.Setenv(name, "")
 	}
