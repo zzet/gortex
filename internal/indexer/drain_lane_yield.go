@@ -96,7 +96,8 @@ func drainYieldable(ctx context.Context) bool {
 // drainAddBatch writes one drain chunk to target. A lane-yieldable or initial
 // claimed drain uses sub-batches and stops on context cancellation. The initial
 // claimed drain also stands down, boundedly, for interactive demand before each
-// slice; ordinary and foreground drains keep their single-batch behavior.
+// slice. Both background drains also wait for WAL headroom between slices;
+// ordinary and foreground drains keep their single-batch behavior.
 //
 // A cooperative stop returns the context's own error; anything else is the
 // store refusing a write (see drainWrite). drainBatchError tells them apart.
@@ -105,6 +106,7 @@ func drainAddBatch(ctx context.Context, target graph.Store, nodes []*graph.Node,
 	if !drainYieldable(ctx) && wanted == nil {
 		return drainWrite(ctx, target, nodes, edges)
 	}
+	wal, _ := target.(interface{ AwaitWarmupWAL(context.Context) error })
 	step := drainYieldRows
 	if step <= 0 {
 		step = 1024
@@ -116,6 +118,11 @@ func drainAddBatch(ctx context.Context, target graph.Store, nodes []*graph.Node,
 		// The preceding slice has committed and released the store's writer.
 		if err := awaitInitialDrainTurn(ctx, wanted); err != nil {
 			return err
+		}
+		if wal != nil {
+			if err := wal.AwaitWarmupWAL(ctx); err != nil {
+				return err
+			}
 		}
 		if drainSubBatchHook != nil {
 			drainSubBatchHook()

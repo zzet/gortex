@@ -129,6 +129,34 @@ func TestWarmupWALWaitReclaimsLargeRetainedAllocation(t *testing.T) {
 	require.Equal(t, "large-retained-allocation", payload)
 }
 
+func TestWarmupWALWaitReclaimsInsideGenerationWindow(t *testing.T) {
+	s, _ := warmupWALFixture(t)
+	require.NoError(t, s.CheckpointWAL())
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
+	const generation = 77
+	engaged, err := s.BeginGenerationBulkLoad(generation)
+	require.NoError(t, err)
+	require.True(t, engaged)
+	defer func() { require.NoError(t, s.EndGenerationBulkLoadFor(generation)) }()
+	for k := range 3 {
+		_, err := boundChurnWrite(s, k)
+		require.NoError(t, err)
+	}
+	require.Greater(t, s.retirementLogBytes(), int64(1<<20))
+	require.Less(t, s.retirementLogBytes(), int64(32<<20))
+	startWarmupFixtureReclaimer(t, s, "32")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, s.AwaitWarmupWAL(ctx), "the next chunk must not wait for the bulk window to end")
+	require.Less(t, s.retirementLogBytes(), int64(1<<20))
+	gotGeneration, active := s.InGenerationBulkLoad()
+	require.True(t, active)
+	require.EqualValues(t, generation, gotGeneration)
+	_, err = boundChurnWrite(s, 3)
+	require.NoError(t, err)
+}
+
 // This is a producer boundary: no next chunk is allocated while an older
 // reader prevents progress. Cancellation refuses it; a real reader release
 // plus checkpoint admits the next actual bounded write.

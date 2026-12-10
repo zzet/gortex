@@ -139,9 +139,10 @@ func (s *Store) awaitWALUnderCeiling(ctx context.Context, generationID int64, ep
 	return nil
 }
 
-// AwaitWarmupWAL is the producer boundary for bounded startup-restage chunks.
-// It holds no writer or reader while the existing reclaim makes progress.
-// Unlike retirement's best-effort wait, refusal stops the next warmup chunk.
+// AwaitWarmupWAL guards bounded startup-restage and background generation
+// chunks. It holds no store lock while reclaim runs, even if the generation
+// keeps its bulk lease. Unlike retirement's best-effort wait, refusal stops
+// the next chunk.
 // A reset allocation below half the ceiling remains reusable; a logical reset
 // alone cannot admit a physical file that has consumed that chunk headroom.
 // This early pressure boundary is not an arbitrary-transaction byte quota.
