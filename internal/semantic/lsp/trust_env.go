@@ -21,7 +21,7 @@ func IgnoreTrustEnvironment(ignore bool) []string {
 		return nil
 	}
 	var set []string
-	for _, name := range trustEnvNames() {
+	for _, name := range TrustEnvNames() {
 		if envTruthy(name) {
 			set = append(set, name)
 		}
@@ -35,8 +35,9 @@ func trustEnv(name string) bool {
 	return !trustEnvIgnored.Load() && envTruthy(name)
 }
 
-// trustEnvNames lists every build trust variable, sorted.
-func trustEnvNames() []string {
+// TrustEnvNames lists every build trust variable — each registry server's
+// trust variable, TrustAllBuildsEnv and AllowLocalBuildServersEnv — sorted.
+func TrustEnvNames() []string {
 	names := []string{TrustAllBuildsEnv, AllowLocalBuildServersEnv}
 	for i := range Servers {
 		if Servers[i].TrustBuildEnv != "" {

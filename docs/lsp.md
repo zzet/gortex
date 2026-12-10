@@ -873,7 +873,10 @@ The setting is read only from your own config and the daemon's environment: a
 repository's `.gortex.yaml` cannot set it, and agent sessions cannot write your
 config.
 
-- **The trust variables apply to the daemon's environment only.** An embedded
+- **The trust variables apply to the daemon's environment only,** and only to
+  a daemon you start yourself (`gortex daemon start`, or the installed
+  service), not to one Gortex starts automatically; that start drops them and
+  warns. An embedded
   `gortex mcp` (enabled by `mcp.allow_embedded`) runs with the environment its
   MCP client gives it, so it ignores `GORTEX_LSP_<SERVER>_TRUST_BUILD`,
   `GORTEX_LSP_TRUST_BUILD` and `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`, logs one

@@ -562,7 +562,9 @@ Gortex config directory. The per-server files and variables are listed in
 
 The trust variables (`GORTEX_LSP_<SERVER>_TRUST_BUILD`,
 `GORTEX_LSP_TRUST_BUILD`, `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`) apply to the
-daemon's environment only. An embedded `gortex mcp` runs with the environment
+daemon's environment only, and only to a daemon you start yourself
+(`gortex daemon start`, or the installed service), not to one Gortex starts
+automatically. An embedded `gortex mcp` runs with the environment
 its MCP client gives it, so it ignores them, logs one warning naming those it
 ignored, and reads build trust from your user config alone. A Gortex config
 located inside a repository — a served or tracked repository, or the working
