@@ -540,9 +540,11 @@ var Servers = []ServerSpec{
 	{
 		// ty is Astral's Rust-based Python type checker; `ty server`
 		// speaks LSP over stdio. It sits behind pyright and pyrefly so
-		// routing is unchanged for anyone who already has either one; it
-		// serves Python when neither is installed (a pyright alternate,
-		// jedi-language-server or pylsp, still wins). To prefer ty while
+		// routing is unchanged for anyone who already has pyright or a
+		// trusted pyrefly; it serves Python when neither is installed (a
+		// pyright alternate, jedi-language-server or pylsp, still wins),
+		// and in a repository where an installed pyrefly is off because
+		// its build is not trusted (PreferredSpec). To prefer ty while
 		// pyright is installed, disable pyright (GORTEX_LSP_DISABLE or
 		// `enabled: false`): a raised .gortex.yaml priority moves only
 		// the eager enrichment pass, and queries can still start
@@ -1065,21 +1067,59 @@ func CheckoutWorkspaceWeights() map[string]int {
 // extension (tsgo / typescript-language-server, pyright / pyrefly) the
 // lower Priority number wins among the installed ones — `.ts` routes
 // to tsgo when its binary is on PATH and falls back to
-// typescript-language-server otherwise. When none of the covering
-// servers is installed the priority winner is returned unchanged, so
-// the spawn path reports the missing binary as before. Returns nil
-// when no spec covers the extension.
+// typescript-language-server otherwise. An installed server that runs
+// the project's build and that the user has not turned on is passed
+// over like a missing one (see PreferredSpec). When none of the
+// covering servers is installed the priority winner is returned
+// unchanged, so the spawn path reports the missing binary as before.
+// Returns nil when no spec covers the extension.
+//
+// It knows no workspace, so only trust given by the environment or the
+// user config's global list counts; a caller that has the workspace
+// root uses Router.SpecForExtensionWorkspace.
 func SpecForExtension(ext string) *ServerSpec {
-	specs := SpecsForExtension(ext)
+	return PreferredSpec(SpecsForExtension(ext), "", specCommandAvailable)
+}
+
+// PreferredSpec walks specs in order and returns the first one that
+// installed reports present and that may start in root. A server that
+// runs the project's build and that the user has not turned on for root
+// (BuildTrustOff) would be refused at start, so it is skipped like a
+// missing one and the next installed server serves the language. The
+// walk depends only on the order of specs, not on which entry is gated.
+//
+// When every installed spec is refused, the first installed one is
+// returned so the caller reports why that server is off; when none is
+// installed, specs[0] is returned so the caller reports the missing
+// binary. Returns nil for an empty list.
+func PreferredSpec(specs []*ServerSpec, root string, installed func(*ServerSpec) bool) *ServerSpec {
 	if len(specs) == 0 {
 		return nil
 	}
+	var refused *ServerSpec
 	for _, s := range specs {
-		if specCommandAvailable(s) {
+		if !installed(s) {
+			continue
+		}
+		if !BuildTrustOff(s, root) {
 			return s
 		}
+		if refused == nil {
+			refused = s
+		}
+	}
+	if refused != nil {
+		return refused
 	}
 	return specs[0]
+}
+
+// BuildTrustOff reports whether spec runs the project's build and the
+// user has not turned it on for root, the first check buildTrustRefusal
+// makes before the server may start there. root may be empty, in which
+// case only the environment and the user config's global list count.
+func BuildTrustOff(spec *ServerSpec, root string) bool {
+	return gatesBuild(spec) && !trustsBuild(spec, root)
 }
 
 // SpecsForExtension returns every ServerSpec covering the extension in

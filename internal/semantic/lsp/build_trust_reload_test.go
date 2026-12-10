@@ -44,3 +44,18 @@ func TestUserBuildTrustSeesSameSizeRewrite(t *testing.T) {
 	require.True(t, trustFor(b).Trusts(b, "zls"), "the rewritten config trusts b")
 	require.False(t, trustFor(a).Trusts(a, "zls"), "the rewritten config no longer trusts a")
 }
+
+// TestUserBuildTrustHonorsXDGConfigHome verifies that loadUserBuildTrust reads
+// config.yaml from XDG_CONFIG_HOME/gortex when set.
+func TestUserBuildTrustHonorsXDGConfigHome(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	cfgDir := filepath.Join(xdg, "gortex")
+	require.NoError(t, os.MkdirAll(cfgDir, 0o700))
+
+	repo := filepath.Join(t.TempDir(), "repo")
+	cfg := filepath.Join(cfgDir, "config.yaml")
+	require.NoError(t, os.WriteFile(cfg, []byte("lsp:\n  build_trust:\n    projects:\n      - root: "+repo+"\n"), 0o600))
+
+	require.True(t, loadUserBuildTrust().Trusts(repo, "zls"))
+}

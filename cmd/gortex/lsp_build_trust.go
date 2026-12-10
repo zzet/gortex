@@ -147,9 +147,10 @@ Turning servers on applies the next time Gortex uses them. Turning them off
 stops new files reaching them at once; a server already running keeps running
 until the daemon restarts.
 
-The setting lives in your own config (~/.gortex/config.yaml, lsp.build_trust),
-which a repository's .gortex.yaml cannot change and agent sessions cannot
-write. A config that lies inside a repository (reached through
+The setting lives in your own config (~/.gortex/config.yaml, or
+$XDG_CONFIG_HOME/gortex/config.yaml, lsp.build_trust), which neither a
+repository's .gortex.yaml nor a --config server file can change and agent
+sessions cannot write. A config that lies inside a repository (reached through
 XDG_CONFIG_HOME, HOME or a symbolic link) is not used. Each server's
 GORTEX_LSP_<SERVER>_TRUST_BUILD variable, or GORTEX_LSP_TRUST_BUILD for all of
 them, in the daemon's environment turns it on as well; an embedded
@@ -170,6 +171,7 @@ them, in the daemon's environment turns it on as well; an embedded
 		}
 		if mode == "status" {
 			reportLSPBuildTrust(cmd.OutOrStdout(), abs, currentLSPBuildTrust(abs))
+			fmt.Fprintf(cmd.OutOrStdout(), "  config: %s\n", config.DefaultGlobalConfigPath())
 			if servers := lspBuildServersOnPath(); len(servers) > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "  installed: %s\n", strings.Join(servers, ", "))
 			}

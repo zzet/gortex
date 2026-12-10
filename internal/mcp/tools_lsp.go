@@ -533,20 +533,28 @@ func (s *Server) lspProviderStartForPath(path string) (func() (*lsp.Provider, fu
 	if spec == nil {
 		return nil, abs, fmt.Errorf("no LSP server registered for %s", filepath.Ext(abs))
 	}
-	if r := s.lspRouter(); r != nil && r.SpecAvailable(spec.Name) {
+	if r := s.lspRouter(); r != nil {
 		// Keep the per-file workspace in the captured router cache key. A
 		// default-workspace provider would hover a different repository's tree.
-		root, err := s.workspaceRootFor(abs)
-		if err != nil {
-			return nil, abs, err
+		root, rootErr := s.workspaceRootFor(abs)
+		if rootErr == nil {
+			// The router knows which servers are disabled and whose build the
+			// user trusts in this workspace, so a server it would not start
+			// hands the file to the next one for its extension.
+			spec = r.SpecForExtensionWorkspace(filepath.Ext(abs), root)
 		}
-		return func() (*lsp.Provider, func(), error) {
-			provider, release, err := r.AcquireSpecWorkspace(spec, root)
-			if err != nil {
-				return nil, nil, fmt.Errorf("router spawn %s: %w", spec.Name, err)
+		if r.SpecAvailable(spec.Name) {
+			if rootErr != nil {
+				return nil, abs, rootErr
 			}
-			return provider, release, nil
-		}, abs, nil
+			return func() (*lsp.Provider, func(), error) {
+				provider, release, err := r.AcquireSpecWorkspace(spec, root)
+				if err != nil {
+					return nil, nil, fmt.Errorf("router spawn %s: %w", spec.Name, err)
+				}
+				return provider, release, nil
+			}, abs, nil
+		}
 	}
 	// A router-unavailable spec can still have a legacy custom daemon.
 	for _, p := range s.semanticMgr.AllProviders() {
