@@ -258,11 +258,15 @@ func logDaemonStartConflict(path, reason string, err error) {
 		return
 	}
 	defer f.Close()
-	logger := zap.New(newDaemonLogCore(zapcore.AddSync(f)))
-	logger.Error("daemon: start aborted because another daemon already holds the socket or store",
+	fields := []zap.Field{
 		zap.String("reason", reason),
 		zap.Int("pid", os.Getpid()),
 		zap.Error(err),
-	)
+	}
+	if owner, ok := daemon.RunningPID(); ok {
+		fields = append(fields, zap.Int("owner_pid", owner))
+	}
+	logger := zap.New(newDaemonLogCore(zapcore.AddSync(f)))
+	logger.Error("daemon: start aborted because another daemon already holds the socket or store", fields...)
 	_ = logger.Sync()
 }

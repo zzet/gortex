@@ -193,6 +193,11 @@ func TestRunDaemonStart_LogsConflictWhenPIDHeld(t *testing.T) {
 	if reason, _ := entry["reason"].(string); !strings.Contains(reason, "pid") {
 		t.Fatalf("expected conflict log reason to mention pid, got: %q", reason)
 	}
+	// The entry names the process that holds the PID file, not only the
+	// one that gave up.
+	if owner, _ := entry["owner_pid"].(float64); int(owner) != os.Getpid() {
+		t.Fatalf("expected conflict log owner_pid %d, got: %v", os.Getpid(), entry["owner_pid"])
+	}
 }
 
 // A stopped service-managed daemon must not send an MCP client to
