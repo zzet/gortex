@@ -894,7 +894,8 @@ grants trust, and agent sessions cannot write your config directory. Run
 Turning servers on applies the next time Gortex uses them, with no
 restart. Turning them off stops new files reaching them at once; a server
 already running keeps running until the daemon restarts (`gortex daemon
-restart`).
+restart`). Deleting the user config resets build trust: a running daemon
+writes its tracked repositories back to it, but not `lsp.build_trust`.
 
 **The build-file gate (second layer).** Once a server with build files is on,
 it is still not started in a workspace, and no file is opened in it, while one

@@ -53,8 +53,9 @@ func (s *Server) confineCallerPaths(ctx context.Context) bool {
 
 func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	// reader serves the node / edge snapshot the cypher and graphml writers
-	// emit, so an overlay-active caller exports its own buffers.
-	reader := s.readerFor(ctx)
+	// emit, so an overlay-active caller exports its own buffers. Bound to
+	// ctx so a cancelled call stops reading instead of finishing the scan.
+	reader := graph.BindReadContext(s.readerFor(ctx), ctx)
 	// The mermaid scopes run community detection and process discovery, which
 	// build their own indexes over a graph.Store, so those diagrams are
 	// rendered from the base corpus even when the request carries an overlay
@@ -112,10 +113,16 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 			if err := s.guardAgentOutputFile(ctx, p); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			var scopeBuf bytes.Buffer
 			st, werr := exporter.WriteMermaid(&scopeBuf, g, scopeOpts)
 			if werr != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("write mermaid %s: %v", sc, werr)), nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			if err := s.writeOutputFile(ctx, p, scopeBuf.Bytes()); err != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("write %q: %v", p, err)), nil
@@ -137,6 +144,11 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 	st, err := exportByFormat(&buf, reader, g, format, opts, mermaidOpts)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	// A read cut short by cancellation leaves a partial export; never
+	// write or return it as if it were complete.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if outputPath != "" {
 		if err := s.writeOutputFile(ctx, outputPath, buf.Bytes()); err != nil {
