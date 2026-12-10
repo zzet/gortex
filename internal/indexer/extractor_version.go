@@ -65,6 +65,7 @@ var extractorVersions = map[string]int{
 	"astro":      2,
 	"html":       2,
 	"markdown":   4, // link syntax inside a code span is literal and emits no edge; a link around an image keeps its own target, so badge links reach the page they point to (was: relative path links are marked so the resolver binds them to the linked file)
+	"orgmode":    2, // an explicit relative file: link is marked so the resolver binds it to the linked file (was: unversioned, the implicit baseline 1)
 	// Config files: node metadata (signatures, search signatures) now has
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
@@ -158,6 +159,7 @@ var extractorSaltExtLang = map[string]string{
 	".sql":    "sql",
 	".md":     "markdown",
 	".mdx":    "markdown",
+	".org":    "orgmode",
 	// Config formats, so a redaction-policy bump re-extracts only them.
 	".yaml":       "yaml",
 	".yml":        "yaml",

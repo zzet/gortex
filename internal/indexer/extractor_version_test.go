@@ -118,6 +118,19 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("orgmode_relative_file_link_upgrade", func(t *testing.T) {
+		if got := ExtractorLangForFile("notes/plan.org"); got != "orgmode" {
+			t.Fatalf("ExtractorLangForFile(notes/plan.org) = %q, want orgmode", got)
+		}
+		// Stores indexed before Org was versioned carry no orgmode key, so
+		// their Org files re-extract once and pick up resolved file links.
+		previous := extractorVersionsSnapshot()
+		delete(previous, "orgmode")
+		if got := staleLangsBetween(previous, extractorVersionsSnapshot()); !reflect.DeepEqual(got, []string{"orgmode"}) {
+			t.Fatalf("staleLangsBetween = %v, want only orgmode", got)
+		}
+	})
+
 	t.Run("newly_tracked_language_is_stale", func(t *testing.T) {
 		// A language whose extension mapping ships in the SAME change that
 		// raises its version cannot appear in the previous release's
