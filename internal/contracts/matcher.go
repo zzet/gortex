@@ -107,16 +107,34 @@ func Match(reg *Registry) MatchResult {
 		if _, ok := seen[key]; ok {
 			continue
 		}
-		// No provider in this bucket — every consumer is orphaned.
+		// No provider in this bucket — every consumer is orphaned, unless it
+		// targets an external third-party host.
 		// Orphan, never pair across the boundary even when an
 		// ID-equivalent exists in a sibling workspace.
-		result.OrphanConsumers = append(result.OrphanConsumers, cons...)
+		for _, c := range cons {
+			if isExternalConsumer(c) {
+				continue
+			}
+			result.OrphanConsumers = append(result.OrphanConsumers, c)
+		}
 	}
 
 	joinRPCCanonical(&result)
 	joinTRPCCanonical(&result)
 
 	return result
+}
+
+// isExternalConsumer reports whether a consumer targets a third-party external
+// host (`meta["external"] == true`). External consumers still pair when a
+// workspace provider matches them and stay visible in Registry listings
+// (`contracts list`), but are omitted from orphan-consumer reports.
+func isExternalConsumer(c Contract) bool {
+	if c.Meta == nil {
+		return false
+	}
+	ext, _ := c.Meta["external"].(bool)
+	return ext
 }
 
 // isRPCFamily reports whether a contract belongs to the RPC IDL

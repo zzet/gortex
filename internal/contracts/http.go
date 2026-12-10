@@ -653,6 +653,7 @@ func (h *HTTPExtractor) extract(
 	})
 
 	var out []Contract
+	fileConsts := extractSameFileURLConsts(text)
 
 	// C# ASP.NET attribute routing needs class context: a controller's
 	// class-level [Route("api/[controller]")] prefix and its verb-less
@@ -715,9 +716,18 @@ func (h *HTTPExtractor) extract(
 			// rooted "/..." literals are gated; relative and
 			// template-interpolated client calls keep their existing
 			// behaviour so legitimate dynamic consumers are not lost.
-			if pat.role == RoleConsumer && strings.HasPrefix(path, "/") &&
-				(!IsLikelyHTTPRouteLiteral(path, "") || IsStaticAssetPath(path)) {
-				continue
+			var consumerHost string
+			var unresolvedBase bool
+			if pat.role == RoleConsumer {
+				path, unresolvedBase = resolveLeadingTemplateURL(path, fileConsts)
+				if strings.HasPrefix(path, "/") &&
+					(!IsLikelyHTTPRouteLiteral(path, "") || IsStaticAssetPath(path)) {
+					continue
+				}
+				consumerHost = extractHTTPURLHost(path)
+				if hasUnresolvedURLHost(path) {
+					unresolvedBase = true
+				}
 			}
 
 			// Go's net/http stdlib mux treats a trailing slash as a
@@ -742,6 +752,9 @@ func (h *HTTPExtractor) extract(
 				path = csharpJoinControllerRoute(path, csControllers, lineNum, csharpActionName(fileNodes, lineNum))
 			}
 			normPath, origNames := NormalizeHTTPPathWithParams(path)
+			if pat.role == RoleConsumer && shouldDropUnresolvedDynamicConsumer(consumerHost, normPath, unresolvedBase) {
+				continue
+			}
 			contractID := fmt.Sprintf("http::%s::%s", method, normPath)
 
 			symbolID := findEnclosingSymbol(fileNodes, lineNum)
@@ -818,6 +831,9 @@ func (h *HTTPExtractor) extract(
 				"method":    method,
 				"path":      normPath,
 				"framework": pat.framework,
+			}
+			if pat.role == RoleConsumer {
+				stampHTTPClientHost(meta, consumerHost)
 			}
 			// Preserve the developer-written parameter names alongside
 			// the positional path (e.g. "/v1/sessions/{id}" exposes
