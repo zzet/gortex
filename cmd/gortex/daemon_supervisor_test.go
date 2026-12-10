@@ -14,6 +14,7 @@ import (
 
 func restoreServiceSeams() {
 	serviceActive = defaultServiceActive
+	serviceConfigured = defaultServiceConfigured
 	serviceStop = defaultServiceStop
 	serviceRestart = defaultServiceRestart
 }
@@ -63,6 +64,37 @@ func TestDefaultServiceActive_NoUnitFileIsInactive(t *testing.T) {
 	testenv.Sandbox(t)
 	if defaultServiceActive() {
 		t.Fatal("no installed unit file => service must be reported inactive")
+	}
+	if defaultServiceConfigured() {
+		t.Fatal("no installed unit file => service must be reported not configured")
+	}
+}
+
+func TestSystemdUnitConfigured(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"enabled", "enabled\n", true},
+		{"enabled-runtime", "enabled-runtime\n", true},
+		{"static", "static\n", true},
+		{"indirect", "indirect\n", true},
+		{"disabled", "disabled\n", false},
+		{"masked", "masked\n", false},
+		{"masked-runtime", "masked-runtime\n", false},
+		{"not-found", "not-found\n", false},
+		{"unreachable dbus keeps file-present unit configured", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := systemdUnitConfigured(func(string) (string, error) {
+				return tc.out, nil
+			})
+			if got != tc.want {
+				t.Fatalf("systemdUnitConfigured(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
 	}
 }
 

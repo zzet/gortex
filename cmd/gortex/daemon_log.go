@@ -234,3 +234,35 @@ func refreshDaemonStderrLogger(logger *zap.Logger, previous, current *os.File) *
 		zap.ErrorOutput(output),
 	)
 }
+
+// logDaemonStartConflict appends a structured error entry to daemon.log when
+// foreground `daemon start` (such as a systemd/launchd unit) aborts before the
+// main logger is configured because another daemon already holds the socket or
+// PID file. Best-effort: failures to open or write the log never mask the
+// primary start error.
+func logDaemonStartConflict(path, reason string, err error) {
+	if path == "" {
+		return
+	}
+	if dirErr := daemon.EnsureParentDir(path); dirErr != nil {
+		return
+	}
+	// Refuse non-regular files (such as FIFOs or directories) before opening.
+	if info, statErr := os.Stat(path); statErr == nil && !info.Mode().IsRegular() {
+		return
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		return
+	}
+	f, openErr := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if openErr != nil {
+		return
+	}
+	defer f.Close()
+	logger := zap.New(newDaemonLogCore(zapcore.AddSync(f)))
+	logger.Error("daemon: start aborted because another daemon already holds the socket or store",
+		zap.String("reason", reason),
+		zap.Int("pid", os.Getpid()),
+		zap.Error(err),
+	)
+	_ = logger.Sync()
+}

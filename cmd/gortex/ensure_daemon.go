@@ -256,6 +256,13 @@ func ensureDaemonReadyWithError(autostart bool) (daemonDecision, daemonIdentity,
 	if stopIntentActive() {
 		return daemonUnavailable, daemonIdentity{}, nil
 	}
+	// When a user-level OS service unit (systemd --user / launchd) is configured
+	// to own the daemon, never auto-spawn an unsupervised detached daemon behind
+	// its back: if the unit is briefly down or restarting, a detached process
+	// grabs the socket/store and makes the supervisor crash-loop.
+	if serviceConfigured() {
+		return daemonUnavailable, daemonIdentity{}, nil
+	}
 
 	lockPath := daemon.SpawnLockPath()
 	_ = os.MkdirAll(filepath.Dir(lockPath), 0o700)

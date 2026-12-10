@@ -24,13 +24,83 @@ import (
 // daemon from the unit (the unit reads inactive while a hand-started process
 // holds the socket), so restart must route through the supervisor too.
 //
-// The three entry points are function vars so the routing in runDaemonStop /
-// runDaemonRestart is testable without a real systemd / launchd.
+// The entry points are function vars so the routing in runDaemonStop /
+// runDaemonRestart / ensureDaemonReady is testable without a real systemd /
+// launchd.
 var (
-	serviceActive  = defaultServiceActive
-	serviceStop    = defaultServiceStop
-	serviceRestart = defaultServiceRestart
+	serviceActive     = defaultServiceActive
+	serviceConfigured = defaultServiceConfigured
+	serviceStop       = defaultServiceStop
+	serviceRestart    = defaultServiceRestart
 )
+
+// defaultServiceConfigured reports whether a user-level OS service unit
+// (systemd --user on Linux, launchd LaunchAgent on macOS) is installed and
+// configured to own the daemon — even if the unit is currently stopped or
+// restarting. Callers such as `ensureDaemonReady` consult this before
+// auto-spawning an unsupervised detached daemon so CLI commands never race a
+// service supervisor over the socket or store.
+//
+// Like defaultServiceActive, it short-circuits on a missing unit file so the
+// common unsupervised case never shells out.
+func defaultServiceConfigured() bool {
+	switch runtime.GOOS {
+	case "linux":
+		path, err := systemdUnitPath()
+		if err != nil {
+			return false
+		}
+		if _, err := os.Stat(path); err != nil {
+			return false
+		}
+		return systemdUnitConfigured(systemdIsEnabled)
+	case "darwin":
+		path, err := launchdPlistPath()
+		if err != nil {
+			return false
+		}
+		_, err = os.Stat(path)
+		return err == nil
+	default:
+		return false
+	}
+}
+
+func systemdIsEnabled(unit string) (string, error) {
+	out, err := exec.Command("systemctl", "--user", "is-enabled", unit).Output()
+	return string(out), err
+}
+
+// systemdUnitConfigured interprets `systemctl --user is-enabled` once the
+// unit file has been confirmed on disk. Only explicit disabled/masked/absent
+// states release the unit; an unreachable D-Bus session (e.g. headless SSH)
+// keeps the installed unit treated as configured so CLI commands never spawn
+// a rogue detached daemon behind it.
+func systemdUnitConfigured(probe func(string) (string, error)) bool {
+	out, _ := probe(daemonServiceName)
+	switch strings.TrimSpace(out) {
+	case "disabled", "masked", "masked-runtime", "not-found":
+		return false
+	default:
+		return true
+	}
+}
+
+// serviceStartHint returns the OS-appropriate command to start a configured
+// service-managed daemon.
+func serviceStartHint() string {
+	switch runtime.GOOS {
+	case "linux":
+		return fmt.Sprintf("systemctl --user start %s", daemonServiceName)
+	case "darwin":
+		if path, err := launchdPlistPath(); err == nil {
+			return fmt.Sprintf("launchctl load -w %s", path)
+		}
+		return "gortex daemon install-service"
+	default:
+		return "gortex daemon start --detach"
+	}
+}
 
 // defaultServiceActive reports whether an installed service unit currently owns
 // the daemon (unit file present AND the supervisor reports it active/loaded).
