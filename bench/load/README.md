@@ -85,6 +85,19 @@ and native paired edit scenarios). This adds no hidden reader population.
 `--agents 4 --edit-agents 4` is the separate four-pure-reader/four-editor tail
 workload. The counts remain explicit in the report and workload hash.
 
+A workload `get_file_summary` success whose node list is present and empty (or
+null), as a busy store can answer under heavy write load, is marked
+`read_summary_empty` on its attempt. The `read.summary` tool row counts them in
+`empty_summaries`: zero when summaries were read and none was empty, absent for
+other tools and older reports. The mark never changes the RPC outcome or retries.
+
+Worktree cells (`worktrees`, and `edit-and-probe` with `--worktrees`) also split
+their latency by checkout role. `tools_by_checkout_role.primary` and
+`.worktree` repeat the workload tool rows for attempts whose session CWD is the
+primary checkout or a linked worktree. A routed linked-worktree edit-and-probe
+report adds `summary_by_checkout_role` with the same two keys: the edit summary
+for the primary route's records and for the linked routes' records.
+
 The PR smoke entry uses a versioned offered-window/drain profile. Read drains
 retain version 1. Explicit edit drains (`--pr-smoke-drain-version 2`, with
 `--pr-smoke-drain 2m`) offer work for 20 seconds, then stop new logical edits and
@@ -1310,7 +1323,8 @@ than printing an unqualified verdict. It lists every comparable timing metric
 more than 15% slower, without introducing budgets or CI pass/fail lanes.
 
 `--cpu-profile 60s` records an owned loopback pprof capture during an eligible
-8-reader or primary-plus-4-linked-worktree phase (duration must fit the phase).
+8-reader, or primary-plus-4 or primary-plus-8-linked-worktree, phase (duration
+must fit the phase).
 Inspect artifacts with `go tool pprof -top -nodecount=30 profile.cpu.pprof` and
 retain the exact run JSON alongside them. Real reference/floor baselines,
 repeatability, throughput scaling, and CPU-cause attribution require measured

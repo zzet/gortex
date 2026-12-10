@@ -787,7 +787,7 @@ func (mi *MultiIndexer) BeginDeferredPasses(ctx context.Context, applyGate <-cha
 
 // The lanes-held route receives only completed cold indexers already covered
 // by the caller's mutation lanes; the public route coordinates each indexer.
-func (mi *MultiIndexer) beginDeferredPasses(_ context.Context, applyGate <-chan struct{}, indexers []*Indexer, lanesHeld bool) *DeferredPassesRun {
+func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-chan struct{}, indexers []*Indexer, lanesHeld bool) *DeferredPassesRun {
 	indexers = append([]*Indexer(nil), indexers...)
 	sort.Slice(indexers, func(i, j int) bool {
 		return indexers[i].repoPrefix < indexers[j].repoPrefix
@@ -868,7 +868,9 @@ func (mi *MultiIndexer) beginDeferredPasses(_ context.Context, applyGate <-chan 
 	go func() {
 		defer close(run.poolDone)
 		// Written before poolDone closes; FinishTailResult reads it after Wait.
-		run.enrichErr = mi.runDeferredEnrichPoolErr(run.workIndexers)
+		// ctx (the daemon warmup's) bounds only the enrichment work, so a
+		// shutdown during a cold startup compile cancels it promptly.
+		run.enrichErr = mi.runDeferredEnrichPoolErr(ctx, run.workIndexers)
 	}()
 	return run
 }
@@ -2517,12 +2519,12 @@ func (mi *MultiIndexer) RunDeferredGoModAll() {
 // Everything else — LSP sweeps, tree-sitter type providers, the other
 // languages of the same repo — flows through the pool lanes.
 func (mi *MultiIndexer) runDeferredEnrichPool(indexers []*Indexer) {
-	_ = mi.runDeferredEnrichPoolErr(indexers)
+	_ = mi.runDeferredEnrichPoolErr(context.Background(), indexers)
 }
 
 // runDeferredEnrichPoolErr is runDeferredEnrichPool returning every repo's
 // failed or partial required pass, joined.
-func (mi *MultiIndexer) runDeferredEnrichPoolErr(indexers []*Indexer) error {
+func (mi *MultiIndexer) runDeferredEnrichPoolErr(ctx context.Context, indexers []*Indexer) error {
 	if len(indexers) == 0 {
 		return nil
 	}
@@ -2587,7 +2589,9 @@ func (mi *MultiIndexer) runDeferredEnrichPoolErr(indexers []*Indexer) error {
 		laneMu.Lock()
 		lanes[lane] = laneWork{repo: idx.repoPrefix, since: time.Now()}
 		laneMu.Unlock()
-		err := idx.runDeferredEnrichErr()
+		// The pool runs only for the daemon warmup's deferred passes, so a
+		// file frontier takes the startup form (exports prepared first).
+		err := idx.runDeferredEnrichErr(ctx, true)
 		laneMu.Lock()
 		delete(lanes, lane)
 		if err != nil {
@@ -3437,6 +3441,26 @@ func readGoModModule(repoPath string) string {
 
 // IndexRepo re-indexes a single repo by prefix. Evicts existing data first.
 func (mi *MultiIndexer) IndexRepo(repoPrefix string) (*IndexResult, error) {
+	return mi.IndexRepoCtx(context.Background(), repoPrefix)
+}
+
+// IndexRepoCtx is IndexRepo for a caller with a request context.
+//
+// ctx can cancel the call only until the re-index starts replacing the
+// repository: on entry, and once the repository lane is held, so a call
+// that was cancelled while it queued behind another mutation never starts
+// a full re-index nobody is waiting for. From the eviction on, the work
+// runs to completion whatever ctx does — stopping between the eviction and
+// the rebuild would leave the repository with no rows. A progress.Reporter
+// on ctx receives the re-index's progress.
+func (mi *MultiIndexer) IndexRepoCtx(ctx context.Context, repoPrefix string) (*IndexResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reporter := progress.FromContext(ctx)
 	mi.mu.RLock()
 	_, ok := mi.repos[repoPrefix]
 	mi.mu.RUnlock()
@@ -3450,6 +3474,11 @@ func (mi *MultiIndexer) IndexRepo(repoPrefix string) (*IndexResult, error) {
 	// generation through the same authority, inside the lane.
 	target := legacyOutputTargetFor(outputStoreIdentity(mi.graph), repoPrefix, mi.repoRootPath(repoPrefix), "prefix:"+repoPrefix)
 	err := mi.repositoryMutationCoordinator(repoPrefix).runExclusiveFor(context.Background(), OutputEntryIndexRepo, func() error {
+		// Last point at which cancelling is safe: nothing has been
+		// replaced yet.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		receipt, receiptErr := mi.outputGenerationAuthority().Begin(
 			context.Background(), OutputEntryIndexRepo, target)
 		if receiptErr != nil {
@@ -3458,7 +3487,7 @@ func (mi *MultiIndexer) IndexRepo(repoPrefix string) (*IndexResult, error) {
 		if err := runUnderOutputReceipt(receipt, func() error {
 			finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 			defer finishTopologyMutation(true)
-			result, indexErr = mi.indexRepoRaw(repoPrefix)
+			result, indexErr = mi.indexRepoRaw(repoPrefix, reporter)
 			return indexErr
 		}); err != nil {
 			return err
@@ -3488,7 +3517,8 @@ func (mi *MultiIndexer) repoRootPath(repoPrefix string) string {
 }
 
 // indexRepoRaw replaces one live Indexer while its stable repository lane is held.
-func (mi *MultiIndexer) indexRepoRaw(repoPrefix string) (*IndexResult, error) {
+// reporter receives the re-index's progress; it never carries cancellation.
+func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Reporter) (*IndexResult, error) {
 	mi.mu.RLock()
 	meta, ok := mi.repos[repoPrefix]
 	oldIdx := mi.indexers[repoPrefix]
@@ -3544,7 +3574,11 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string) (*IndexResult, error) {
 		return nil, err
 	}
 	inStructuralReplaceWindow("repository", []string{repoPrefix})
-	result, err := idx.indexCtxRaw(WithIndexOrigin(context.Background(), "index_repo"), meta.RootPath)
+	indexCtx := context.Background()
+	if reporter != nil {
+		indexCtx = progress.WithReporter(indexCtx, reporter)
+	}
+	result, err := idx.indexCtxRaw(WithIndexOrigin(indexCtx, "index_repo"), meta.RootPath)
 	if err != nil {
 		return nil, fmt.Errorf("indexing %s: %w", meta.RootPath, err)
 	}

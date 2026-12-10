@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -88,7 +89,7 @@ func TestMutationReindexStateReturnsTheDispatchSlotOnceItOnlyWaits(t *testing.T)
 				if exit == "timer" {
 					wait = 10 * time.Millisecond
 				}
-				s := &Server{watcher: w, mutationReindexWait: wait}
+				s := &Server{editAckMode: config.EditAckFull, watcher: w, mutationReindexWait: wait}
 				recorder := recordSlotReleases(s, soleMutationReceipt(s))
 				if marked {
 					ctx = withoutDispatchSlotRelease(ctx)
@@ -275,7 +276,7 @@ func TestMutationReindexStateStopsQueueingOncePublished(t *testing.T) {
 	ctx, cancel, intent, w, _, complete := primaryPublicationIntentFixture(t, nil, path)
 	defer cancel()
 	defer func() { complete(); intent.close() }()
-	s := &Server{watcher: w, mutationReindexWait: time.Minute}
+	s := &Server{editAckMode: config.EditAckFull, watcher: w, mutationReindexWait: time.Minute}
 	queued := make(chan struct{})
 	// Stands in for a slow-lane admission that stays queued for the whole
 	// budget unless the wait it is for ends first.
@@ -318,6 +319,7 @@ func TestRenameReturnsTheDispatchSlotOnlyAtItsLastFile(t *testing.T) {
 		})
 	}
 	s := newMutationServer()
+	s.editAckMode = config.EditAckFull
 	s.watcher = mutationTestWatcher{}
 	var lastWritten []bool
 	s.releaseDispatchSlot = func(context.Context, <-chan struct{}) bool {

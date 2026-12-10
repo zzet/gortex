@@ -64,17 +64,25 @@ serves wherever `tsgo` is missing or fails to spawn. The same rule
 gives `.py` a `pyrefly` fallback when `pyright` is not installed, and a
 `ty` fallback after that. `ty` (Astral's Python type checker) is ranked
 last so installing it never changes routing for a machine that already
-has `pyright` or `pyrefly`. The `pyright` spec counts as installed when
-only one of its alternates (`jedi-language-server`, `pylsp`) is on
-`PATH`, so those still win over `ty`.
+has `pyright` or a trusted `pyrefly`. The `pyright` spec counts as
+installed when only one of its alternates (`jedi-language-server`,
+`pylsp`) is on `PATH`, so those still win over `ty`.
+
+A server that is off for the repository is passed over the same way as
+a missing one: a server disabled with `GORTEX_LSP_DISABLE` or
+`enabled: false`, and a server that runs the project's build and that
+you have not turned on for that repository (see
+[Servers that run the project's build](#servers-that-run-the-projects-build)).
+The next installed server for the extension serves instead, at index
+time and for queries alike. Turned on, a build-running server keeps its
+place in the order.
 
 `ty` runs no project code: it reads the virtual environment from its
 layout and never starts an interpreter, so, like `pyright`, it is on
-without a build trust opt-in. `pyrefly` is off until you trust its build
-(see [Servers that run the project's build](#servers-that-run-the-projects-build)),
-but routing still picks an installed `pyrefly` over `ty` and then leaves
-Python without a server. To have `ty` serve on a machine with `pyrefly`
-installed and not trusted, disable `pyrefly` (`GORTEX_LSP_DISABLE=pyrefly`).
+without a build trust opt-in. `pyrefly` is off until you trust its
+build, so with `pyrefly` and `ty` installed and `pyright` absent, `ty`
+serves Python until you trust `pyrefly` for the repository, and
+`pyrefly` serves from then on.
 
 To make `ty` the Python server while `pyright` is also installed, disable
 `pyright` (`GORTEX_LSP_DISABLE=pyright`, or `enabled: false` under its
@@ -337,6 +345,8 @@ What to expect:
   plus 40 ms per symbol node, capped at ninety minutes, or exactly
   `GORTEX_LSP_ENRICH_TIMEOUT` when that is set. A tool still running at
   the limit is stopped and nothing is imported.
+- An index larger than 1 GiB, or one that cannot be decoded, is not
+  imported, and the daemon log records the reason.
 - The tool has to be able to compile the repository. Restore or install
   its dependencies first (`dotnet restore`, `npm install`, a Python
   environment); a project the tool cannot load contributes no edges.
@@ -884,7 +894,8 @@ grants trust, and agent sessions cannot write your config directory. Run
 Turning servers on applies the next time Gortex uses them, with no
 restart. Turning them off stops new files reaching them at once; a server
 already running keeps running until the daemon restarts (`gortex daemon
-restart`).
+restart`). Deleting the user config resets build trust: a running daemon
+writes its tracked repositories back to it, but not `lsp.build_trust`.
 
 **The build-file gate (second layer).** Once a server with build files is on,
 it is still not started in a workspace, and no file is opened in it, while one

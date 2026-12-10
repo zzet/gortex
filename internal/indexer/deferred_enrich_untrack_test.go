@@ -162,7 +162,7 @@ func TestUntrackWithdrawsInFlightDeferredEnrichment(t *testing.T) {
 			}
 
 			poolA := make(chan error, 1)
-			go func() { poolA <- f.mi.runDeferredEnrichPoolErr([]*Indexer{idxA}) }()
+			go func() { poolA <- f.mi.runDeferredEnrichPoolErr(ctx, []*Indexer{idxA}) }()
 			select {
 			case <-provider.computing:
 			case <-ctx.Done():
@@ -171,7 +171,7 @@ func TestUntrackWithdrawsInFlightDeferredEnrichment(t *testing.T) {
 			// b enriches while a is still computing, and finishes before the
 			// untrack starts: the purge refuses when any payload input moved
 			// since it planned, so b's write must not land in that window.
-			require.NoError(t, f.mi.runDeferredEnrichPoolErr([]*Indexer{idxB}))
+			require.NoError(t, f.mi.runDeferredEnrichPoolErr(ctx, []*Indexer{idxB}))
 			require.True(t, provider.didApply("b"))
 
 			type untrackOutcome struct {
@@ -235,7 +235,7 @@ func TestReopenedDeferredEnrichmentKeepsWithdrawnPassPending(t *testing.T) {
 		idx.pendingEnrich.Store(true)
 
 		passErr := make(chan error, 1)
-		go func() { passErr <- idx.runDeferredEnrichErr() }()
+		go func() { passErr <- idx.runDeferredEnrichErr(context.Background(), false) }()
 		<-provider.computing
 		idx.withdrawDeferredEnrichment()
 		if reopen {

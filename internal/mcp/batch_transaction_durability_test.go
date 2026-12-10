@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -27,6 +28,7 @@ func durabilityEventIndex(events []string, prefix string, after int) int {
 func TestAtomicBatchDurabilityOrderAndDirectoryDeduplication(t *testing.T) {
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+	s.editAckMode = config.EditAckFull
 	targetDir := t.TempDir()
 	paths := []string{
 		writeAtomicBatchFixture(t, targetDir, "a.txt", "a0\n"),

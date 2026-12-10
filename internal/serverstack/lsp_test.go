@@ -52,6 +52,40 @@ func TestPreferredSpecName(t *testing.T) {
 	}
 }
 
+// TestResolverLSPHelperForRepoSkipsRefusedPythonServer pins the Python
+// resolve-time helper's choice: an installed pyrefly that the build trust
+// gate refuses, or that GORTEX_LSP_DISABLE leaves out, gives the repo to ty.
+func TestResolverLSPHelperForRepoSkipsRefusedPythonServer(t *testing.T) {
+	bin := t.TempDir()
+	for _, name := range []string{"pyrefly", "ty"} {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte{}, 0o755))
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv(lsp.PyreflyTrustBuildEnv, "")
+	t.Setenv(lsp.TrustAllBuildsEnv, "")
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "pyproject.toml"), []byte("[project]\n"), 0o600))
+
+	specsFor := func(disabled map[string]bool) []string {
+		t.Helper()
+		router := lsp.NewRouter(root, nil)
+		t.Cleanup(func() { require.NoError(t, router.Close()) })
+		router.RegisterAvailable(disabled)
+		_, specs := BuildResolverLSPHelperForRepo(router, root, 1, nil)
+		require.Empty(t, router.Stats(), "building the helper must not start a server")
+		return specs
+	}
+
+	assert.Equal(t, []string{"ty"}, specsFor(nil), "untrusted pyrefly falls through to ty")
+	t.Setenv(lsp.PyreflyTrustBuildEnv, "1")
+	assert.Equal(t, []string{"pyrefly"}, specsFor(nil), "trusted pyrefly keeps outranking ty")
+	assert.Equal(t, []string{"ty"}, specsFor(map[string]bool{"pyrefly": true}), "a disabled pyrefly is skipped")
+}
+
 type pythonOnlyLSPHelper struct{}
 
 func (pythonOnlyLSPHelper) SupportsPath(path string) bool { return filepath.Ext(path) == ".py" }
