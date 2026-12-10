@@ -33,6 +33,10 @@ type contractCoreEdges struct {
 	exclusions *contractCoreExclusionCache
 }
 
+func (r *contractCoreEdges) readReviewFileVersions(ctx context.Context, keys []graph.ConstantFileKey) (map[graph.ConstantFileKey]graph.FileMetaRow, bool) {
+	return readSelectedReviewFileVersions(ctx, r.Reader, keys)
+}
+
 // SearchMutationRevision forwards the selected reader's invalidation token.
 // Filtering adjacency changes no node identity, so the inner revision stays
 // authoritative; a reader without one stays unknown.

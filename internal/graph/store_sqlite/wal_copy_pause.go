@@ -39,10 +39,12 @@ import (
 // and moves nBackfill. The wait is inside the VFS write, below SQLite: the
 // statement is not interrupted and nothing it did is lost.
 //
-// What a paused pass holds, and why nothing waits on it:
+// What a paused pass holds:
 //   - the WAL checkpointer lock (WAL_CKPT_LOCK). Only another checkpoint
 //     takes it; the store runs one background checkpoint at a time, and the
-//     writer never checkpoints (wal_autocheckpoint is 0).
+//     writer never checkpoints (wal_autocheckpoint is 0). The one checkpoint
+//     that waits for a pass is a bulk window's final durability TRUNCATE; it
+//     reserves first, and a reserved pass neither pauses nor waits for budget.
 //   - read-mark 0, exclusively, while it copies. A reader takes mark 0 only
 //     when the log is completely backfilled, which it is not while a pass
 //     runs (nBackfill moves at the pass's end); readers use marks 1..4. A
@@ -64,8 +66,9 @@ import (
 //   - between edits, while the checkout is being edited (the lane was busy
 //     within walCopyEditSession), the copy is limited to walCopyBudget bytes
 //     written to the database file per minute; idle, it runs at full speed;
-//   - shutdown and a bulk window end any pause at once (the statement is
-//     then interrupted as before; the copy loop stops at its next page).
+//   - shutdown and a generation bulk window end any pause at once (the
+//     statement is then interrupted as before; the copy loop stops at its
+//     next page); a bulk durability reservation ends it without interrupting.
 //
 // The pacer is found by the libc TLS of the connection that runs the
 // statement: modernc passes the connection's TLS down to every VFS call, so
@@ -238,13 +241,30 @@ func (p *walCopyPacer) resumeForRequest() {
 	log.Printf("store_sqlite: wal reclaim copy resumed despite the lane at a reclaim request wal_bytes=%d", walFileSize(p.walPath))
 }
 
+// Avoid wal-index reads on the per-page path until the physical file reaches
+// the mark. An unshrunk tail alone does not justify resuming inside an edit.
+func (p *walCopyPacer) pauseMarkBytes() int64 {
+	size := walFileSize(p.walPath)
+	if size < p.hardCapBytes {
+		return 0
+	}
+	p.store.noteObservedWALBytes(size)
+	return p.store.walReclaimPolicyBytesFor(size)
+}
+
+// durabilityWaiting reports a reserved bulk durability checkpoint, which
+// waits for this pass to finish (reserveForegroundCheckpoint).
+func (p *walCopyPacer) durabilityWaiting() bool {
+	return p.store.backgroundCheckpoint.foregroundReserved.Load()
+}
+
 // beforeWrite runs before each page write of the pass. The lane is checked
 // once per page, so an edit that begins between the check and the write lets
 // that one page through; every later page waits.
 func (p *walCopyPacer) beforeWrite(n int64) {
 	st := p.store
 	busy := st.buildLaneBusy()
-	if busy && p.hardCapBytes > 0 && !p.overran && walFileSize(p.walPath) >= p.hardCapBytes {
+	if busy && !p.overran && p.hardCapBytes > 0 && p.pauseMarkBytes() >= p.hardCapBytes {
 		// Already over the mark: the pass does not pause at all.
 		p.overran = true
 	}
@@ -252,21 +272,29 @@ func (p *walCopyPacer) beforeWrite(n int64) {
 		// A request is pending: the pass does not pause at all.
 		p.resumeForRequest()
 	}
-	if busy && !p.noPause && !p.overran && !p.stopped() && !walCopyInterruptInsteadOfPause {
+	// A reserved bulk durability checkpoint waits for this pass, and the
+	// announced writer may itself be waiting for that durability: neither the
+	// pause nor the copy budget may delay the pass while it is reserved.
+	if busy && !p.noPause && !p.overran && !p.durabilityWaiting() && !p.stopped() && !walCopyInterruptInsteadOfPause {
 		start := time.Now()
 		p.pauses++
 		for polls := 0; st.buildLaneBusy() && !p.stopped(); polls++ {
+			if p.durabilityWaiting() {
+				break
+			}
 			if p.pauseNs+time.Since(start) >= walCopyPauseMax {
 				p.overran = true
 				st.walCopy.overruns.Add(1)
 				log.Printf("store_sqlite: wal reclaim copy resumed despite the lane after pausing %s (pause cap)", walCopyPauseMax)
 				break
 			}
-			if p.hardCapBytes > 0 && polls%25 == 0 && walFileSize(p.walPath) >= p.hardCapBytes {
-				p.overran = true
-				st.walCopy.overruns.Add(1)
-				log.Printf("store_sqlite: wal reclaim copy resumed despite the lane at the pressure mark wal_bytes=%d mark=%d", walFileSize(p.walPath), p.hardCapBytes)
-				break
+			if p.hardCapBytes > 0 && polls%25 == 0 {
+				if size := p.pauseMarkBytes(); size >= p.hardCapBytes {
+					p.overran = true
+					st.walCopy.overruns.Add(1)
+					log.Printf("store_sqlite: wal reclaim copy resumed despite the lane at the pressure mark wal_bytes=%d mark=%d", size, p.hardCapBytes)
+					break
+				}
 			}
 			if st.walReclaimRequestPending(time.Now()) {
 				p.resumeForRequest()
@@ -294,10 +322,10 @@ func (p *walCopyPacer) beforeWrite(n int64) {
 	// consume the background editing allowance before it can make progress.
 	// Recheck actual writer demand for every page and inside an existing wait.
 	warmupWaiting := st.warmupWALWaiters.Load() > 0 && !st.writeWanted()
-	if p.rate > 0 && !p.overPacingMark && !warmupWaiting && st.walCopy.editing(now) && !p.stopped() {
+	if p.rate > 0 && !p.overPacingMark && !warmupWaiting && !p.durabilityWaiting() && st.walCopy.editing(now) && !p.stopped() {
 		if wait := st.walCopy.take(now, n, p.rate); wait > 0 {
 			deadline := now.Add(wait)
-			for time.Now().Before(deadline) && !p.stopped() {
+			for time.Now().Before(deadline) && !p.stopped() && !p.durabilityWaiting() {
 				if st.warmupWALWaiters.Load() > 0 && !st.writeWanted() {
 					break
 				}

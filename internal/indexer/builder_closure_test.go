@@ -1141,11 +1141,16 @@ func Compute(o Options, again Options) Result {
 	if err != nil {
 		t.Fatalf("BuildCommitLayer: %v", err)
 	}
-	if !report.ClosureTruncated {
-		t.Fatalf("the closure was not truncated at a cap of 1: closure=%v", report.ClosurePaths)
+	if !report.ClosureTruncated || !report.ClosureDeclaredTruncated || report.ClosureDependentsTruncated {
+		t.Fatalf("the closure was not declared-truncated at a cap of 1: truncated=%v dep=%v decl=%v closure=%v",
+			report.ClosureTruncated, report.ClosureDependentsTruncated, report.ClosureDeclaredTruncated, report.ClosurePaths)
 	}
 	if report.ClosureCap != 1 {
 		t.Errorf("ClosureCap = %d, want 1", report.ClosureCap)
+	}
+	if report.ClosureDeclaredCap != 1 || report.ClosureDeclaredCapSource != declaredCapSourceOperatorInherited {
+		t.Errorf("ClosureDeclaredCap = (%d, %q), want (1, %q)",
+			report.ClosureDeclaredCap, report.ClosureDeclaredCapSource, declaredCapSourceOperatorInherited)
 	}
 	if len(report.ClosurePaths) != 1 {
 		t.Errorf("the closure carries %v, want one path", report.ClosurePaths)
@@ -1154,8 +1159,10 @@ func Compute(o Options, again Options) Result {
 		string(graphview.CapResolutionLocal),
 		string(graphview.CapIncomingEdges),
 	} {
-		// The reason has to name the cap the walk hit, or a reader is told the
-		// generation is thin without being told how thin.
+		// The reason has to name the cap and class the walk hit, or a reader
+		// is told the generation is thin without being told how thin.
 		assertProducerState(t, report, producer, store_sqlite.ProducerStateIncomplete, "1")
+		assertProducerState(t, report, producer, store_sqlite.ProducerStateIncomplete, "declared context")
+		assertProducerState(t, report, producer, store_sqlite.ProducerStateIncomplete, "index.affected_by_reresolve_max")
 	}
 }

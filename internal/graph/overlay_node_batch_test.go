@@ -129,3 +129,46 @@ func TestImmutableNodeBatchPreservesContextAndBaseRefusals(t *testing.T) {
 	require.Nil(t, rows)
 	require.Equal(t, 1, base.kinds)
 }
+
+type checkedOwnedSearchLayer struct {
+	*OverlayLayer
+	fault      error
+	checkedIDs []string
+}
+
+func (l *checkedOwnedSearchLayer) NodeByIDContext(_ context.Context, id string) (*Node, error) {
+	l.checkedIDs = append(l.checkedIDs, id)
+	if l.fault != nil {
+		return nil, l.fault
+	}
+	return l.NodeByID(id), nil
+}
+
+func TestCheckedSearchReadsSelectedOverlayOwnedIDs(t *testing.T) {
+	const own = "repo/changed.go::Own"
+	const unchanged = "repo/unchanged.go::Other"
+	base := New()
+	base.AddNode(&Node{ID: unchanged, FilePath: "repo/unchanged.go", Kind: KindFunction})
+	layer := &checkedOwnedSearchLayer{OverlayLayer: NewOverlayLayer(), fault: errors.New("injected owned point read fault")}
+	layer.MarkFile("repo/changed.go", false)
+	layer.AddNode("repo/changed.go", &Node{ID: own, FilePath: "repo/changed.go", Kind: KindFunction})
+	view := NewOverlaidViewWithLayer(base, layer)
+
+	ids := []string{unchanged, own}
+	legacy, err := view.GetNodesByIDsContext(t.Context(), ids)
+	require.NoError(t, err)
+	require.Len(t, legacy, 2)
+	require.Empty(t, layer.checkedIDs)
+
+	ctx := WithSymbolSearchRead(t.Context())
+	nodes, err := view.GetNodesByIDsContext(ctx, ids)
+	require.ErrorIs(t, err, layer.fault)
+	require.Empty(t, nodes)
+	require.Equal(t, []string{own}, layer.checkedIDs)
+	layer.fault = nil
+	nodes, err = view.GetNodesByIDsContext(ctx, ids)
+	require.NoError(t, err)
+	require.Len(t, nodes, 2)
+	require.Contains(t, nodes, own)
+	require.Contains(t, nodes, unchanged)
+}

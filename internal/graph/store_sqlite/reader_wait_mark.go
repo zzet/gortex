@@ -74,6 +74,11 @@ func (s *Store) ReaderWaitMark() ReaderWaitMark {
 		m.PoolNanos = int64(st.WaitDuration)
 		m.PoolWaits = st.WaitCount
 	}
+	if s.backgroundDB != nil && s.backgroundDB != s.db && s.backgroundDB != s.writerDB {
+		st := s.backgroundDB.Stats()
+		m.PoolNanos += int64(st.WaitDuration)
+		m.PoolWaits += st.WaitCount
+	}
 	if s.writerDB != nil && s.writerDB != s.db {
 		st := s.writerDB.Stats()
 		m.WriterPoolNanos = int64(st.WaitDuration)

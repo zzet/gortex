@@ -153,10 +153,12 @@ func TestWatcherPointSourceDoesNotInferUnchangedFromResult(t *testing.T) {
 				}
 			}
 			observed := false
+			publication := &pointPublicationAttempt{}
 			err := watcher.patchGraphWithReceiptStateRawSource(t.Context(), idx, filepath.Join(root, "main.go"), ChangeModified, 0, true, nil, nil,
-				func(*OutputSourceContent) { observed = true }, nil)
+				func(*OutputSourceContent) { observed = true }, nil, publication)
 			require.True(t, entered)
 			require.False(t, observed, "absence of reported work is not a positive unchanged-source proof")
+			require.False(t, publication.publishedChange)
 			if name == "zero_counts" {
 				require.NoError(t, err)
 			} else {

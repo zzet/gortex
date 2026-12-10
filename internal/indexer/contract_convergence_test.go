@@ -2188,6 +2188,31 @@ func (w *contractLinkedWorktree) route(t *testing.T, commit, dirty int64) {
 	require.NoError(t, w.f.store.Catalog().UpsertCheckoutRoute(t.Context(), next))
 }
 
+// publishCleanDirty gives linked capture fixtures a real ready route without
+// changing the commit's inputs or adding work to their existing scenarios.
+func (w *contractLinkedWorktree) publishCleanDirty(t *testing.T, commit int64) int64 {
+	t.Helper()
+	ctx := t.Context()
+	parent := w.generationView(t, commit)
+	defer parent.Close()
+	dirty := w.build(t, DirtyLayerGenerationKind, commit, parent)
+	w.route(t, commit, dirty)
+	route, found, err := w.f.store.Catalog().GetCheckoutRoute(ctx, contractLinkedCheckout)
+	require.NoError(t, err)
+	require.True(t, found && graphview.RouteReady(route))
+	require.Equal(t, commit, route.CommitGenerationID)
+	require.Equal(t, dirty, route.DirtyGenerationID)
+	return dirty
+}
+
+func (w *contractLinkedWorktree) generationView(t *testing.T, generation int64) *graphview.RepoView {
+	t.Helper()
+	view, err := w.f.options.Materializer.MaterializeRefView(t.Context(), w.graphID, generation)
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	return view
+}
+
 func (w *contractLinkedWorktree) view(t *testing.T) *graphview.RepoView {
 	t.Helper()
 	view, err := w.f.options.Materializer.MaterializeCheckout(t.Context(), contractLinkedCheckout)

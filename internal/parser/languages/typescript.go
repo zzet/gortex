@@ -25,6 +25,9 @@ const tsQAll = `
   (function_declaration
     name: (identifier) @func.name) @func.def
 
+  (ambient_declaration
+    (function_signature name: (identifier) @func.name) @func.def)
+
   (function_expression
     name: (identifier) @fnexpr.name) @fnexpr.def
 
@@ -199,8 +202,8 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	}
 	fileID := fileNode.ID
 	result.Nodes = append(result.Nodes, fileNode)
+	recordJSExports(root, src, fileNode)
 	var scopes jsScopeCache
-	localExports := jsLocalExportClauseNames(root, src)
 
 	imports := map[string]string{}
 	arrowNames := map[string]bool{}
@@ -234,6 +237,9 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// post-pass can disambiguate generic pub/sub method names and infer
 	// the broker transport.
 	var importPaths []string
+	// namedImports maps local named-import bindings to their module path
+	// so bare static receivers (`Buffer.from`) can carry import evidence.
+	namedImports := map[string]string{}
 	// classCarries accumulates (class_declaration node, classID) pairs
 	// as they're matched, so the post-pass can run a single
 	// walkClassMembers per class — covering @Inject consumer edges,
@@ -250,14 +256,15 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 
 	parser.EachMatch(qAll, root, src, func(m parser.QueryResult) {
 		switch {
+
 		case m.Captures["func.def"] != nil:
-			e.emitFunction(m, filePath, fileID, src, result, seenIDs, localExports)
+			e.emitFunction(m, filePath, fileID, src, result, seenIDs)
 
 		case m.Captures["fnexpr.def"] != nil:
-			e.emitFunctionExpression(m, filePath, fileID, src, result, seenIDs, localExports)
+			e.emitFunctionExpression(m, filePath, fileID, src, result, seenIDs)
 
 		case m.Captures["arrow.def"] != nil:
-			if name := e.emitArrow(m, filePath, fileID, src, result, seenIDs, localExports); name != "" {
+			if name := e.emitArrow(m, filePath, fileID, src, result, seenIDs); name != "" {
 				arrowNames[name] = true
 			}
 
@@ -284,7 +291,11 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, src, result, imports)
 			if p := m.Captures["import.path"]; p != nil {
-				importPaths = append(importPaths, strings.Trim(p.Text, "\"'`"))
+				importPath := strings.Trim(p.Text, "\"'`")
+				importPaths = append(importPaths, importPath)
+				if def := m.Captures["import.def"]; def != nil && def.Node != nil {
+					jsCollectNamedImportLocals(def.Node, importPath, src, namedImports)
+				}
 			}
 
 		case m.Captures["reexport.def"] != nil:
@@ -463,6 +474,8 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	for _, c := range calls {
 		if !c.isMember {
 			scopes.noteCall(c.name)
+		} else if jsBareStaticReceiver(c.receiver) {
+			scopes.noteCall(c.receiver)
 		}
 	}
 	for _, c := range calls {
@@ -564,6 +577,9 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			edge.Meta = map[string]any{"receiver_type": recvType}
 		} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+		} else if jsBareStaticReceiver(c.receiver) {
+			// Known constructors encode into To; ordinary receivers keep *.
+			stampJSBareStaticReceiver(edge, c.receiver, c.method, &scopes, c.expr, src, namedImports)
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		result.Edges = append(result.Edges, edge)
@@ -600,7 +616,6 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 				}
 			}
 		}
-		node.Meta = jsNamedExportMeta(v.defNode, v.name, localExports, node.Meta)
 		result.Nodes = append(result.Nodes, node)
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileID, To: id, Kind: graph.EdgeDefines,
@@ -691,8 +706,8 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 
 // --- per-match emit helpers ------------------------------------------
 
-func (e *TypeScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool, localExports map[string]bool) {
-	e.emitNamedFunction(m.Captures["func.name"], m.Captures["func.def"], filePath, fileID, src, result, seenIDs, localExports)
+func (e *TypeScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
+	e.emitNamedFunction(m.Captures["func.name"], m.Captures["func.def"], filePath, fileID, src, result, seenIDs)
 }
 
 // emitFunctionExpression emits a *named* function expression — the
@@ -703,11 +718,11 @@ func (e *TypeScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileI
 // as a declaration, so it emits through the same path. Anonymous
 // function expressions carry no name field and never match the query
 // pattern.
-func (e *TypeScriptExtractor) emitFunctionExpression(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool, localExports map[string]bool) {
-	e.emitNamedFunction(m.Captures["fnexpr.name"], m.Captures["fnexpr.def"], filePath, fileID, src, result, seenIDs, localExports)
+func (e *TypeScriptExtractor) emitFunctionExpression(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
+	e.emitNamedFunction(m.Captures["fnexpr.name"], m.Captures["fnexpr.def"], filePath, fileID, src, result, seenIDs)
 }
 
-func (e *TypeScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool, localExports map[string]bool) {
+func (e *TypeScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
 	if nameCap == nil || def == nil {
 		return
 	}
@@ -733,7 +748,7 @@ func (e *TypeScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
 		Language: "typescript",
-		Meta:     jsNamedExportMeta(def.Node, name, localExports, meta),
+		Meta:     meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines,
@@ -769,7 +784,7 @@ func tsFunctionBody(decl *sitter.Node) *sitter.Node {
 	return nil
 }
 
-func (e *TypeScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool, localExports map[string]bool) string {
+func (e *TypeScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) string {
 	name := m.Captures["arrow.name"].Text
 	def := m.Captures["arrow.def"]
 	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
@@ -786,7 +801,7 @@ func (e *TypeScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID s
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
 		Language: "typescript",
-		Meta:     jsNamedExportMeta(def.Node, name, localExports, meta),
+		Meta:     meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines,
@@ -1374,18 +1389,16 @@ func (e *TypeScriptExtractor) emitImport(m parser.QueryResult, filePath, fileID 
 		From: fileID, To: importNodeID,
 		Kind: graph.EdgeContains, FilePath: filePath, Line: line,
 	})
-	result.Edges = append(result.Edges, &graph.Edge{
-		From: fileID, To: "unresolved::import::" + importPath,
-		Kind: graph.EdgeImports, FilePath: filePath, Line: line,
-	})
-	defCap, ok := m.Captures["import.def"]
-	if !ok || defCap.Node == nil {
+	var importNode *sitter.Node
+	if def := m.Captures["import.def"]; def != nil {
+		importNode = def.Node
+	}
+	emitJSImports(importNode, importPath, fileID, filePath, line, src, result)
+	if importNode == nil {
 		return
 	}
-	// Per-binding edges (`import { a, b as c }`) on top of the module edge.
-	emitJSPerBindingImports(defCap.Node, importPath, fileID, filePath, src, result)
-	for i, _nc := 0, int(defCap.Node.NamedChildCount()); i < _nc; i++ {
-		child := defCap.Node.NamedChild(i)
+	for i, _nc := 0, int(importNode.NamedChildCount()); i < _nc; i++ {
+		child := importNode.NamedChild(i)
 		if child.Type() != "import_clause" {
 			continue
 		}
@@ -1479,7 +1492,7 @@ func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, 
 	// Each decorator also produces an EdgeAnnotated → annotation node so
 	// agents can query "find all @<X>" without re-deriving the dispatch
 	// rules every time.
-	for sib := def.Node.PrevSibling(); sib != nil && sib.Type() == "decorator"; sib = sib.PrevSibling() {
+	for _, sib := range tsPrecedingDecorators(def.Node) {
 		emitDispatchFromDecorator(sib, src, methodID, filePath, result)
 		emitTSAnnotationEdges([]*sitter.Node{sib}, methodID, filePath, src, result, annotationSeen)
 	}
@@ -1598,7 +1611,7 @@ func (e *TypeScriptExtractor) emitClassProperty(m parser.QueryResult, filePath s
 	// grammar version: as previous siblings in the class body, or as
 	// direct children of the public_field_definition node. Try both
 	// locations.
-	for sib := def.Node.PrevSibling(); sib != nil && sib.Type() == "decorator"; sib = sib.PrevSibling() {
+	for _, sib := range tsPrecedingDecorators(def.Node) {
 		emitTSAnnotationEdges([]*sitter.Node{sib}, id, filePath, src, result, annotationSeen)
 	}
 	for i, _nc := 0, int(def.Node.ChildCount()); i < _nc; i++ {
@@ -2006,6 +2019,24 @@ func tsDecoratorNameAndArgs(dec *sitter.Node, src []byte) (string, string) {
 	return "", ""
 }
 
+// tsPrecedingDecorators returns the decorators that precede a class member
+// as siblings in the class body, nearest first. Comments between them and
+// the member (`@Get(':id')`, `// note`, `findOne() {}`) are skipped; any
+// other sibling ends the run.
+func tsPrecedingDecorators(member *sitter.Node) []*sitter.Node {
+	var decs []*sitter.Node
+	for sib := member.PrevSibling(); sib != nil; sib = sib.PrevSibling() {
+		switch sib.Type() {
+		case "decorator":
+			decs = append(decs, sib)
+		case "comment":
+		default:
+			return decs
+		}
+	}
+	return decs
+}
+
 // emitTSAnnotationEdges walks a slice of decorator AST nodes and emits
 // an EdgeAnnotated edge from `fromID` for each one, sharing one
 // synthetic annotation node per (lang, decorator-name) pair via `seen`.
@@ -2293,6 +2324,9 @@ func tsDocStartRow(def *parser.CapturedNode) (int, bool) {
 		return 0, false
 	}
 	parent := def.Node.Parent()
+	if parent != nil && parent.Type() == "ambient_declaration" {
+		parent = parent.Parent()
+	}
 	if parent != nil && parent.Type() == "export_statement" {
 		return int(parent.StartPoint().Row), true
 	}

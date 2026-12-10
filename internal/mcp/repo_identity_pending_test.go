@@ -75,7 +75,7 @@ func TestStateAwareInstructions_PublicationDuringCheckoutLookup(t *testing.T) {
 			entries := []config.RepoEntry{{Path: configured}, {Path: alias, Name: "published"}}
 			mi.DeclareRepos(entries)
 			calls := 0
-			instructions := srv.stateAwareInstructionsWithCheckout(t.Context(), physical, serverInstructions, func(ctx context.Context, path string) (bool, error) {
+			instructions := srv.stateAwareInstructionsWithCheckout(t.Context(), physical, serverInstructions, func(ctx context.Context, path string) (automaticCheckoutScope, error) {
 				calls++
 				require.Equal(t, physical, path)
 				mi.ExpectRepos(entries)
@@ -83,7 +83,7 @@ func TestStateAwareInstructions_PublicationDuringCheckoutLookup(t *testing.T) {
 					_, err := mi.TrackRepoCtx(ctx, config.RepoEntry{Path: physical, Name: "published"})
 					require.NoError(t, err)
 				}
-				return false, nil
+				return automaticCheckoutScope{}, nil
 			})
 			require.Equal(t, 1, calls)
 			require.NotContains(t, instructions, "INACTIVE")
@@ -105,13 +105,13 @@ func TestStateAwareInstructions_ReadyFamilyWithoutScopeStillRetries(t *testing.T
 	require.NoError(t, os.WriteFile(filepath.Join(admin, "commondir"), []byte("../.."), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(linked, ".git"), []byte("gitdir: "+admin), 0644))
 	calls := 0
-	instructions := srv.stateAwareInstructionsWithCheckout(t.Context(), linked, serverInstructions, func(ctx context.Context, path string) (bool, error) {
+	instructions := srv.stateAwareInstructionsWithCheckout(t.Context(), linked, serverInstructions, func(ctx context.Context, path string) (automaticCheckoutScope, error) {
 		calls++
 		if calls == 1 {
 			_, err := mi.TrackRepoCtx(ctx, config.RepoEntry{Path: primary, Name: "repo-l"})
 			require.NoError(t, err)
 		}
-		return false, nil
+		return automaticCheckoutScope{}, nil
 	})
 	require.Equal(t, 2, calls)
 	require.Contains(t, instructions, "view_building")

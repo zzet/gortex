@@ -93,6 +93,7 @@ WHERE nodes.kind IS NOT excluded.kind OR nodes.name IS NOT excluded.name OR
       nodes.meta IS NOT excluded.meta`
 
 type sqliteAddBatchStats struct {
+	targetNodeChanged      bool
 	nodeStatements         int
 	edgeStatements         int
 	nodeRowsChanged        int
@@ -249,6 +250,58 @@ func multiValues(rows, params int) string {
 	return values.String()
 }
 
+// sqliteTargetNodeChanges collects only statement-accepted rows for an
+// observed point write. Ordinary writers keep their existing projections.
+type sqliteTargetNodeChanges struct {
+	path   string
+	target map[string]bool
+	other  map[string]bool
+}
+
+func (o *sqliteTargetNodeChanges) scan(rows *sql.Rows, id *string) error {
+	if o == nil {
+		return rows.Scan(id)
+	}
+	var path string
+	if err := rows.Scan(id, &path); err != nil {
+		return err
+	}
+	if path == o.path {
+		o.target[*id] = true
+	} else {
+		o.other[*id] = true
+	}
+	return nil
+}
+
+// SQLite does not promise RETURNING row order. For an identity changed by
+// both paths, read its final owner in the same writer transaction.
+func (o *sqliteTargetNodeChanges) ownsFinalRow(ctx context.Context, tx *sql.Tx, viewGen int64) bool {
+	if o == nil {
+		return false
+	}
+	var mixed []string
+	for id := range o.target {
+		if !o.other[id] {
+			return true
+		}
+		mixed = append(mixed, id)
+	}
+	if len(mixed) == 0 {
+		return false
+	}
+	current, err := mutationNodeIdentitiesTxContext(ctx, tx, viewGen, mixed)
+	if err != nil {
+		return false
+	}
+	for _, identity := range current {
+		if identity.filePath == o.path {
+			return true
+		}
+	}
+	return false
+}
+
 func insertNodeChunksTx(tx *sql.Tx, viewGen int64, nodes []*graph.Node, returnChanged bool) (rowsChanged, statements int, changedIDs map[string]int, err error) {
 	variableLimit := sqliteFallbackVariableLimit
 	return insertNodeChunksTxLimited(tx, viewGen, nodes, returnChanged, &variableLimit)
@@ -261,10 +314,10 @@ func insertNodeChunksTxLimited(tx *sql.Tx, viewGen int64, nodes []*graph.Node, r
 // Generated fallback sentinels use DO NOTHING rather than the real-node upsert:
 // materialization must never replace an explicit or already stored node.
 func insertNodeChunksTxWithConflict(tx *sql.Tx, viewGen int64, nodes []*graph.Node, returnChanged bool, variableLimit *int, conflict string) (rowsChanged, statements int, changedIDs map[string]int, err error) {
-	return insertNodeChunksTxWithConflictContext(context.Background(), tx, viewGen, nodes, returnChanged, variableLimit, conflict)
+	return insertNodeChunksTxWithConflictContext(context.Background(), tx, viewGen, nodes, returnChanged, variableLimit, conflict, nil)
 }
 
-func insertNodeChunksTxWithConflictContext(ctx context.Context, tx *sql.Tx, viewGen int64, nodes []*graph.Node, returnChanged bool, variableLimit *int, conflict string) (rowsChanged, statements int, changedIDs map[string]int, err error) {
+func insertNodeChunksTxWithConflictContext(ctx context.Context, tx *sql.Tx, viewGen int64, nodes []*graph.Node, returnChanged bool, variableLimit *int, conflict string, observed *sqliteTargetNodeChanges) (rowsChanged, statements int, changedIDs map[string]int, err error) {
 	if returnChanged {
 		changedIDs = make(map[string]int)
 	}
@@ -318,6 +371,9 @@ func insertNodeChunksTxWithConflictContext(ctx context.Context, tx *sql.Tx, view
 		query := `INSERT INTO nodes (` + nodeInsertColumns + `) VALUES ` + multiValues(len(chunk), nodeInsertParams) + conflict
 		if returnChanged {
 			query += ` RETURNING id`
+			if observed != nil {
+				query += `, file_path`
+			}
 		}
 		statements++
 
@@ -364,7 +420,7 @@ func insertNodeChunksTxWithConflictContext(ctx context.Context, tx *sql.Tx, view
 			}
 			for rows.Next() {
 				var id string
-				if scanErr := rows.Scan(&id); scanErr != nil {
+				if scanErr := observed.scan(rows, &id); scanErr != nil {
 					_ = rows.Close()
 					return rowsChanged, statements, changedIDs, scanErr
 				}
@@ -572,10 +628,10 @@ func (s *Store) runBatchWriteHook(nodeRows, edgeRows int) error {
 }
 
 func (s *Store) addBatchSetOriented(nodes []*graph.Node, edges []*graph.Edge) (sqliteAddBatchStats, error) {
-	return s.addBatchSetOrientedContext(context.Background(), nodes, edges)
+	return s.addBatchSetOrientedContext(context.Background(), nodes, edges, "")
 }
 
-func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.Node, edges []*graph.Edge) (stats sqliteAddBatchStats, err error) {
+func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.Node, edges []*graph.Edge, targetPath string) (stats sqliteAddBatchStats, err error) {
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
@@ -781,16 +837,21 @@ func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.N
 		}()
 	}
 	var changedNodeIDs map[string]int
+	var observed *sqliteTargetNodeChanges
+	if targetPath != "" {
+		observed = &sqliteTargetNodeChanges{path: targetPath, target: make(map[string]bool), other: make(map[string]bool)}
+	}
+	collectChangedNodes := receiptDelta != nil || observed != nil
 	if useJSONB {
-		stats.nodeRowsChanged, stats.nodeStatements, changedNodeIDs, err = insertNodeChunksJSONBTxWithBuffersContext(ctx, tx, s.viewGen, realNodes, receiptDelta != nil, &s.jsonbIngestBuffers)
+		stats.nodeRowsChanged, stats.nodeStatements, changedNodeIDs, err = insertNodeChunksJSONBTxWithBuffersContext(ctx, tx, s.viewGen, realNodes, collectChangedNodes, &s.jsonbIngestBuffers, observed)
 	} else {
-		stats.nodeRowsChanged, stats.nodeStatements, changedNodeIDs, err = insertNodeChunksTxWithConflictContext(ctx, tx, s.viewGen, realNodes, receiptDelta != nil, &variableLimit, nodeUpsertClause)
+		stats.nodeRowsChanged, stats.nodeStatements, changedNodeIDs, err = insertNodeChunksTxWithConflictContext(ctx, tx, s.viewGen, realNodes, collectChangedNodes, &variableLimit, nodeUpsertClause, observed)
 	}
 	if err != nil {
 		return stats, err
 	}
 	if len(fallbackBuiltins) > 0 {
-		inserted, statements, ids, insertErr := insertNodeChunksTxWithConflictContext(ctx, tx, s.viewGen, fallbackBuiltins, receiptDelta != nil, &variableLimit, ` ON CONFLICT(id, view_gen) DO NOTHING`)
+		inserted, statements, ids, insertErr := insertNodeChunksTxWithConflictContext(ctx, tx, s.viewGen, fallbackBuiltins, receiptDelta != nil, &variableLimit, ` ON CONFLICT(id, view_gen) DO NOTHING`, nil)
 		if insertErr != nil {
 			return stats, insertErr
 		}
@@ -883,10 +944,12 @@ func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.N
 		}
 	}
 
+	targetChanged := observed.ownsFinalRow(ctx, tx, s.viewGen)
 	if err := owner.commit(ctx); err != nil {
 		return stats, err
 	}
 	builtinKeysCommitted = true
+	stats.targetNodeChanged = targetChanged
 	changed := stats.nodeRowsChanged > 0 || stats.edgeRowsInserted > 0
 	s.finishAnalysisMutationLocked(changed)
 	if changed {

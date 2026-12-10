@@ -842,10 +842,32 @@ type IndexConfig struct {
 	// their edges and persisted reference facts track the new shape; a
 	// symbol with thousands of callers must not turn one save into a
 	// near-whole-graph resolve, so the affected set is truncated at this
-	// bound (truncation is logged with the dropped count). Zero (the
-	// default) uses the built-in cap of 200 files. Configured under
-	// `index.affected_by_reresolve_max` in .gortex.yaml.
+	// bound (truncation is logged with the dropped count). On sparse
+	// generation builds, it bounds the dependent class (see
+	// builderClosureCap); when it is the only explicit knob, values
+	// <= 1024 are inherited as the declared ceiling while raised values
+	// > 1024 stay at max(1024, dependentCap) — it is no longer a total
+	// ceiling promise across both classes (both classes can fill up to
+	// 2N). Zero (the default) uses the built-in cap of 200 files.
+	// Configured under `index.affected_by_reresolve_max` in .gortex.yaml.
 	AffectedByReresolveMax int `mapstructure:"affected_by_reresolve_max" yaml:"affected_by_reresolve_max,omitempty"`
+	// DeclaredContextMax caps the read-only declared-context half of a sparse
+	// build's affected closure. It does not change the dependent cap. Zero uses
+	// the built-in default (1024), unless index.affected_by_reresolve_max is
+	// explicitly set to a value <= 1024, in which case the declared ceiling
+	// inherits that per-class bound (values > 1024 keep max(1024, dependentCap) so
+	// raising the incremental knob never downgrades committed-base deltas to 200;
+	// the old total bound is not preserved: both classes can fill up to 2N). A
+	// positive value overrides both; it is clamped to the hard input ceiling
+	// (4096). The effective cap is floored at the dependent class capacity the
+	// build used to share (so a large-change build cannot be tightened, even above
+	// 4096) and at the existing non-seed root manifest count. Negative values are
+	// rejected at repo-overlay parse, global Load validation, and snapshot intake
+	// before fingerprinting. Configured under `index.declared_context_max` in
+	// .gortex.yaml. Excluded from generation/dependency identity via
+	// contractExtractionSettings; json:",omitempty" keeps serialized defaults
+	// unchanged when unset.
+	DeclaredContextMax int `mapstructure:"declared_context_max" yaml:"declared_context_max,omitempty" json:"declared_context_max,omitempty"`
 	// DirtyChain holds the remaining knobs of an automatic checkout's
 	// working-tree build (DirtyChainConfig). Configured under
 	// `index.dirty_chain` in .gortex.yaml; nil takes every default. It is
@@ -885,6 +907,19 @@ type IndexConfig struct {
 	// path-shaped string literal. Empty by default. Configured under
 	// `index.http_client_aliases` in .gortex.yaml.
 	HTTPClientAliases []string `mapstructure:"http_client_aliases" yaml:"http_client_aliases,omitempty"`
+	// CppIgnoreMacros names C and C++ macros the parser should read as if
+	// they expanded to nothing. Gortex parses without the build's
+	// preprocessor, so an export or attribute macro in a declaration head
+	// (class MYLIB_EXPORT Widget, MYLIB_INLINE int f()) otherwise reads as
+	// a type name and can cost the declaration.
+	// An entry is a macro name, optionally with one leading or trailing `*`
+	// wildcard (`*_EXPORT`, `MYLIB_*`); the argument list after a use is
+	// dropped with it. Unreal Engine reflection and export macros are
+	// handled without configuration. A change to the list applies to a
+	// file when it is next extracted (when it changes or on a reindex).
+	// Empty by default. Configured under `index.cpp_ignore_macros` in
+	// .gortex.yaml.
+	CppIgnoreMacros []string `mapstructure:"cpp_ignore_macros" yaml:"cpp_ignore_macros,omitempty" json:",omitempty"`
 	// ExtractorPlugins registers external post-parse extractor passes —
 	// the "add a custom extractor without forking Gortex" entry point.
 	// Each spec names a language + file extensions and an external
@@ -2183,6 +2218,9 @@ func (c *Config) validateWorkspaceSchema() error {
 	var errs []string
 	if _, err := c.Edit.AckMode(); err != nil {
 		errs = append(errs, err.Error())
+	}
+	if c.Index.DeclaredContextMax < 0 {
+		errs = append(errs, fmt.Sprintf("config: index.declared_context_max must be non-negative (got %d)", c.Index.DeclaredContextMax))
 	}
 	if c.Project != "" && len(c.Projects) > 0 {
 		errs = append(errs, "config: 'project' and 'projects' are mutually exclusive — pick one")

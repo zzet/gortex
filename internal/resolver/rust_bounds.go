@@ -10,6 +10,35 @@ import (
 
 const rustTraitSuperDepthLimit = 16
 
+// rustTypeParamPresent includes unconstrained parameters, which have no trait bounds.
+func rustTypeParamPresent(value any, param string) bool {
+	if param == "" {
+		return false
+	}
+	switch entries := value.(type) {
+	case []map[string]string:
+		for _, entry := range entries {
+			if entry["name"] == param {
+				return true
+			}
+		}
+	case []any:
+		for _, raw := range entries {
+			switch entry := raw.(type) {
+			case map[string]any:
+				if entry["name"] == param {
+					return true
+				}
+			case map[string]string:
+				if entry["name"] == param {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func rustTypeParamTraitNames(value any, param string) []string {
 	param = strings.TrimSpace(param)
 	if param == "" {

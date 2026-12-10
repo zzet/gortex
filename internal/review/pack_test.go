@@ -113,6 +113,38 @@ func TestBuildReviewPack_Tiers(t *testing.T) {
 	require.False(t, pack.Truncated, "an unbounded pack is never truncated")
 }
 
+// TestBuildReviewPack_ModuleLevelCallerIsOutline proves a depth-1 caller that is
+// a whole file (code at module level) is listed as an outline entry: its graph
+// span is the entire file, so rendering it as caller source would spend the
+// budget on the whole module.
+func TestBuildReviewPack_ModuleLevelCallerIsOutline(t *testing.T) {
+	g, view, diff, impact, repoRoot := newPackFixture(t)
+	script := "package main\n\nvar _ = svc.Handle\n\nfunc init() { svc.Handle() }\n"
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "app/script.go"), []byte(script), 0o644))
+	g.AddNode(&graph.Node{
+		ID: "app/script.go", Kind: graph.KindFile, Name: "script.go",
+		FilePath: "app/script.go", Language: "go", StartLine: 1, EndLine: 5,
+	})
+	impact.ByDepth[1] = append(impact.ByDepth[1], analysis.ImpactEntry{
+		ID: "app/script.go", Name: "script.go", Kind: string(graph.KindFile), FilePath: "app/script.go", Line: 1,
+	})
+
+	pack := BuildReviewPack(g, view, diff, impact, 0)
+
+	require.Len(t, pack.Callers, 1)
+	require.Equal(t, "app/svc.go::Caller", pack.Callers[0].ID)
+	require.Len(t, pack.Outline, 2)
+	var file PackEntry
+	for _, e := range pack.Outline {
+		if e.ID == "app/script.go" {
+			file = e
+		}
+	}
+	require.Equal(t, TierOutline, file.Tier, "a module-level caller is listed in the outline tier")
+	require.Equal(t, "script.go", file.Signature)
+	require.Empty(t, file.Source, "the whole file is never rendered as caller source")
+}
+
 // TestBuildReviewPack_BudgetDemotesOutlineFirst proves the budget fills tier 1,
 // then tier 2, then tier 3 — and demotes tier 3 before tier 2 when tight.
 func TestBuildReviewPack_BudgetDemotesOutlineFirst(t *testing.T) {
@@ -232,4 +264,217 @@ func TestBuildReviewPack_FallbackHunkWhenNoView(t *testing.T) {
 	require.Len(t, pack.Changed, 1)
 	require.NotEmpty(t, pack.Changed[0].Diff, "fallback must still produce hunk text")
 	require.Contains(t, pack.Changed[0].Diff, "+func Handle()", "fallback renders the new source as additions")
+}
+
+func TestLineMap_MapSpanAndOldToNewSortLine(t *testing.T) {
+	// Patch:
+	//  - insert 3 lines at top (after old line 0 -> new 1..3)
+	//  - insert 2 lines inside [10, 15] after old line 12 (new 16..17)
+	//  - delete old lines 20..22 completely (no replacement)
+	//  - replace old lines 30..31 with 3 new lines
+	diff := strings.Join([]string{
+		"diff --git a/a.go b/a.go",
+		"--- a/a.go",
+		"+++ b/a.go",
+		"@@ -0,0 +1,3 @@",
+		"+// hdr1",
+		"+// hdr2",
+		"+// hdr3",
+		"@@ -12,2 +15,4 @@",
+		" line12",
+		"+ins1",
+		"+ins2",
+		" line13",
+		"@@ -20,3 +24,0 @@",
+		"-del20",
+		"-del21",
+		"-del22",
+		"@@ -30,2 +32,3 @@",
+		"-old30",
+		"-old31",
+		"+new32",
+		"+new33",
+		"+new34",
+		"",
+	}, "\n")
+	parsed := analysis.ParseUnifiedDiff(diff)
+	require.Len(t, parsed, 1)
+	lm := NewLineMap(parsed[0].Hunks)
+	require.NotNil(t, lm)
+
+	// Pure insertion before [5, 8]: shifts both by +3.
+	ns, ne, ok := lm.MapSpan(5, 8)
+	require.True(t, ok)
+	require.Equal(t, 8, ns)
+	require.Equal(t, 11, ne)
+
+	// Pure insertion strictly inside [10, 15]: start shifts by +3, end expands by +5.
+	ns, ne, ok = lm.MapSpan(10, 15)
+	require.True(t, ok)
+	require.Equal(t, 13, ns)
+	require.Equal(t, 20, ne)
+
+	// Pure insertion right AFTER [10, 12] must NOT expand newEnd!
+	ns, ne, ok = lm.MapSpan(10, 12)
+	require.True(t, ok)
+	require.Equal(t, 13, ns)
+	require.Equal(t, 15, ne)
+
+	// Deleted span [20, 22] returns ok=false.
+	_, _, ok = lm.MapSpan(20, 22)
+	require.False(t, ok)
+
+	// Overlapping replacement on [28, 30]: spans surviving 28..29 (+2 => 30..31) plus replacement 32..34 => [30, 34].
+	ns, ne, ok = lm.MapSpan(28, 30)
+	require.True(t, ok)
+	require.Equal(t, 30, ns)
+	require.Equal(t, 34, ne)
+
+	// OldToNewSortLine maps deleted old line 30 onto replacement new line 32.
+	require.Equal(t, 32, lm.OldToNewSortLine(30))
+	require.Equal(t, 8, lm.OldToNewSortLine(5))
+}
+
+func TestPack_PrefixCrossRepoSourcesLineMapDeletedAndReadCache(t *testing.T) {
+	t.Run("multi_repo_prefix_cross_repo_guard_and_read_cache", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{
+			ID: "repo-a/pkg/a.go::Target", Kind: graph.KindFunction, Name: "Target",
+			FilePath: "repo-a/pkg/a.go", RepoPrefix: "repo-a", StartLine: 3, EndLine: 5,
+		})
+		g.AddNode(&graph.Node{
+			ID: "repo-a/pkg/caller.go::C1", Kind: graph.KindFunction, Name: "C1",
+			FilePath: "repo-a/pkg/caller.go", RepoPrefix: "repo-a", StartLine: 1, EndLine: 2,
+		})
+		g.AddNode(&graph.Node{
+			ID: "repo-a/pkg/caller.go::C2", Kind: graph.KindFunction, Name: "C2",
+			FilePath: "repo-a/pkg/caller.go", RepoPrefix: "repo-a", StartLine: 3, EndLine: 4,
+		})
+		// Cross-repo callers: one with RepoPrefix="repo-b", one with empty RepoPrefix and "repo-b/..." path.
+		g.AddNode(&graph.Node{
+			ID: "repo-b/pkg/caller.go::Other1", Kind: graph.KindFunction, Name: "Other1",
+			FilePath: "repo-b/pkg/caller.go", RepoPrefix: "repo-b", StartLine: 1, EndLine: 2,
+		})
+		g.AddNode(&graph.Node{
+			ID: "repo-b/pkg/caller.go::Other2", Kind: graph.KindFunction, Name: "Other2",
+			FilePath: "repo-b/pkg/caller.go", RepoPrefix: "", StartLine: 1, EndLine: 2,
+		})
+
+		diffText := "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n@@ -3,3 +3,3 @@\n func Target() {\n-\told()\n+\tnewFix()\n }\n"
+		view := ChangeViewFromParsed("", "repo-a", analysis.ParseUnifiedDiff(diffText))
+		reads := 0
+		view.ReadFile = func(relPath string) ([]byte, bool) {
+			reads++
+			if relPath == "pkg/caller.go" {
+				return []byte("func C1() {}\n// c1\nfunc C2() {}\n// c2\n"), true
+			}
+			return nil, false
+		}
+
+		diff := &analysis.DiffResult{
+			ChangedSymbols: []analysis.ChangedSymbol{
+				{ID: "repo-a/pkg/a.go::Target", Name: "Target", Kind: "function", FilePath: "repo-a/pkg/a.go", Line: 3},
+			},
+			ChangedFiles: []string{"pkg/a.go"},
+		}
+		impact := &analysis.ImpactResult{
+			ByDepth: map[int][]analysis.ImpactEntry{
+				1: {
+					{ID: "repo-a/pkg/caller.go::C1", Name: "C1", FilePath: "repo-a/pkg/caller.go", Line: 1},
+					{ID: "repo-a/pkg/caller.go::C2", Name: "C2", FilePath: "repo-a/pkg/caller.go", Line: 3},
+					{ID: "repo-b/pkg/caller.go::Other1", Name: "Other1", FilePath: "repo-b/pkg/caller.go", Line: 1},
+					{ID: "repo-b/pkg/caller.go::Other2", Name: "Other2", FilePath: "repo-b/pkg/caller.go", Line: 1},
+				},
+			},
+		}
+
+		pack := BuildReviewPack(g, view, diff, impact, 0)
+		require.Len(t, pack.Changed, 1)
+		require.Contains(t, pack.Changed[0].Diff, "+\tnewFix()")
+		require.Equal(t, 1, reads, "two callers in same file must share a single ReadFile call")
+
+		byID := map[string]PackEntry{}
+		for _, e := range pack.Callers {
+			byID[e.ID] = e
+		}
+		require.Contains(t, byID["repo-a/pkg/caller.go::C1"].Source, "func C1()")
+		require.Contains(t, byID["repo-a/pkg/caller.go::C2"].Source, "func C2()")
+		require.Empty(t, byID["repo-b/pkg/caller.go::Other1"].Source, "cross-repo caller with RepoPrefix must be blocked")
+		require.Empty(t, byID["repo-b/pkg/caller.go::Other2"].Source, "cross-repo caller without RepoPrefix must be blocked")
+	})
+
+	t.Run("deleted_tier2a_symbol_and_unknown_span_and_deleted_file_oldlines", func(t *testing.T) {
+		// Unapplied diff deleting lines 1..3 (old sym Gone) and adding lines elsewhere.
+		diffText := strings.Join([]string{
+			"diff --git a/pkg/a.go b/pkg/a.go",
+			"--- a/pkg/a.go",
+			"+++ b/pkg/a.go",
+			"@@ -1,4 +1,2 @@",
+			"-func Gone() {",
+			"-\tdoGone()",
+			"-}",
+			" func Keep() {}",
+			"+func Added() {}",
+			"",
+		}, "\n")
+		parsed := analysis.ParseUnifiedDiff(diffText)
+		view := ChangeViewFromParsed("", "", parsed)
+		view.LineMaps = map[string]*LineMap{"pkg/a.go": NewLineMap(parsed[0].Hunks)}
+		view.Sources = map[string][]byte{"pkg/a.go": []byte("func Keep() {}\nfunc Added() {}\n")}
+
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Gone", Kind: graph.KindFunction, Name: "Gone", FilePath: "pkg/a.go", StartLine: 1, EndLine: 3})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Unknown", Kind: graph.KindFunction, Name: "Unknown", FilePath: "pkg/a.go", StartLine: 0, EndLine: 0})
+
+		// Deleted Tier 2a symbol: must render ONLY its '-' lines, NOT fc.Lines via inSpan(line, 0, 0).
+		goneHunk := SymbolHunk(g, view, analysis.ChangedSymbol{ID: "pkg/a.go::Gone", FilePath: "pkg/a.go", Line: 1})
+		require.Contains(t, goneHunk, "-func Gone() {")
+		require.NotContains(t, goneHunk, "+func Added()", "deleted Tier 2a symbol must not leak new-side lines")
+		require.Empty(t, symbolSource(g, view, "pkg/a.go::Gone", 1, 3), "deleted Tier 2a symbol must have empty symbolSource")
+
+		// Unknown (0, 0) span with LineMap preserves wildcard fallback.
+		unkHunk := SymbolHunk(g, view, analysis.ChangedSymbol{ID: "pkg/a.go::Unknown", FilePath: "pkg/a.go", Line: 0})
+		require.Contains(t, unkHunk, "+func Added()")
+
+		// Deleted file populates OldLines in ChangeViewFromParsed.
+		delDiff := "diff --git a/pkg/del.go b/pkg/del.go\ndeleted file mode 100644\n--- a/pkg/del.go\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-package del\n-func Bye() {}\n"
+		delView := ChangeViewFromParsed("", "", analysis.ParseUnifiedDiff(delDiff))
+		require.NotNil(t, delView.ByFile["pkg/del.go"])
+		require.Len(t, delView.ByFile["pkg/del.go"].OldLines, 2)
+		delHunk := SymbolHunk(nil, delView, analysis.ChangedSymbol{ID: "pkg/del.go::Bye", FilePath: "pkg/del.go", Line: 2})
+		require.Contains(t, delHunk, "-func Bye() {}")
+	})
+
+	t.Run("line_shifted_tier2a_symbol_source_and_hunk", func(t *testing.T) {
+		diffText := strings.Join([]string{
+			"diff --git a/pkg/s.go b/pkg/s.go",
+			"--- a/pkg/s.go",
+			"+++ b/pkg/s.go",
+			"@@ -1,1 +1,3 @@",
+			" package s",
+			"+// line2",
+			"+// line3",
+			"@@ -5,3 +7,3 @@",
+			" func Target() {",
+			"-\toldCall()",
+			"+\tnewCall()",
+			" }",
+			"",
+		}, "\n")
+		parsed := analysis.ParseUnifiedDiff(diffText)
+		view := ChangeViewFromParsed("", "", parsed)
+		view.LineMaps = map[string]*LineMap{"pkg/s.go": NewLineMap(parsed[0].Hunks)}
+		view.Sources = map[string][]byte{
+			"pkg/s.go": []byte("package s\n// line2\n// line3\n\n\n\nfunc Target() {\n\tnewCall()\n}\n"),
+		}
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/s.go::Target", Kind: graph.KindFunction, Name: "Target", FilePath: "pkg/s.go", StartLine: 5, EndLine: 7})
+
+		hunk := SymbolHunk(g, view, analysis.ChangedSymbol{ID: "pkg/s.go::Target", FilePath: "pkg/s.go", Line: 5})
+		require.Contains(t, hunk, "-\toldCall()")
+		require.Contains(t, hunk, "+\tnewCall()")
+
+		src := symbolSource(g, view, "pkg/s.go::Target", 5, 7)
+		require.Equal(t, "func Target() {\n\tnewCall()\n}", src)
+	})
 }

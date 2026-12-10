@@ -11,6 +11,33 @@ import (
 	"github.com/zzet/gortex/internal/search/rerank"
 )
 
+// ContextSearchErrorBackend keeps a failed text retrieval distinct from a miss.
+type ContextSearchErrorBackend interface {
+	SearchContextErr(context.Context, string, int) ([]SearchResult, error)
+}
+
+// ContextCountErrorBackend reports failures before the first positive corpus count.
+type ContextCountErrorBackend interface {
+	CountContextErr(context.Context) (int, error)
+}
+
+// ContextBundleSearchErrorBackend preserves failures from the available bundle lanes.
+type ContextBundleSearchErrorBackend interface {
+	SearchSymbolBundlesContextErr(context.Context, string, int) ([]SymbolBundle, error)
+	SearchSymbolBundlesScopedContextErr(context.Context, string, []string, int) ([]SymbolBundle, error)
+	SearchSymbolBundlesPathScopedContextErr(context.Context, string, []string, []string, int) ([]SymbolBundle, bool, error)
+}
+
+// ContextTimedChannelSearchErrorBackend protects the text part of channel fusion.
+type ContextTimedChannelSearchErrorBackend interface {
+	SearchChannelsTimedContextErr(context.Context, string, int) ([]SearchResult, []string, ChannelTimings, error)
+}
+
+// ContextViewBatchSearchErrorBackend reports failures in a handled generation batch.
+type ContextViewBatchSearchErrorBackend interface {
+	SearchViewBatchContextErr(context.Context, string, []Backend, int) ([][]SearchResult, bool, error)
+}
+
 // ContextBackend is the request-aware form of Backend search. Callers should
 // prefer it whenever a request context is available and fall back to Backend
 // only while that context is still live.
@@ -114,51 +141,73 @@ func emptyViewBatch(peers []Backend) [][]SearchResult {
 // Duplicate generations receive independent slices so later composition or
 // refill cannot mutate another position through shared storage.
 func (b *SymbolSearcherBackend) SearchViewBatchContext(ctx context.Context, query string, peers []Backend, limit int) ([][]SearchResult, bool) {
+	results, handled, err := b.SearchViewBatchContextErr(ctx, query, peers, limit)
+	if err != nil {
+		return emptyViewBatch(peers), handled
+	}
+	return results, handled
+}
+
+func (b *SymbolSearcherBackend) SearchViewBatchContextErr(ctx context.Context, query string, peers []Backend, limit int) ([][]SearchResult, bool, error) {
 	ctx = liveSearchContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
 	if b == nil || b.s == nil || len(peers) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	first, ok := peers[0].(*SymbolSearcherBackend)
 	if !ok || first != b {
-		return nil, false
+		return nil, false, nil
 	}
 	batcher, ok := b.s.(contextViewGenerationSymbolSearcher)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	viewGens := make([]int64, len(peers))
 	for i, peer := range peers {
 		adapter, ok := peer.(*SymbolSearcherBackend)
 		if !ok || adapter == nil || adapter.s == nil {
-			return nil, false
+			return nil, false, nil
 		}
 		view, ok := adapter.s.(contextViewGenerationSymbolSearcher)
 		if !ok || !batcher.SharesSymbolSearchCore(adapter.s) {
-			return nil, false
+			return nil, false, nil
 		}
 		viewGens[i] = view.SymbolSearchViewGeneration()
 	}
 	empty := emptyViewBatch(peers)
-	if strings.TrimSpace(query) == "" || limit <= 0 || ctx.Err() != nil {
-		return empty, true
+	if strings.TrimSpace(query) == "" || limit <= 0 {
+		return empty, true, nil
 	}
 	hitsByGeneration, err := searchViewGenerations(ctx, batcher, query, viewGens, limit)
-	if err != nil || ctx.Err() != nil {
-		return empty, true
+	if ctx.Err() != nil {
+		return nil, true, ctx.Err()
+	}
+	if err != nil {
+		return nil, true, err
 	}
 	out := make([][]SearchResult, len(peers))
 	for i, viewGen := range viewGens {
 		out[i] = append([]SearchResult(nil), symbolHitsToSearchResults(hitsByGeneration[viewGen])...)
 	}
-	return out, true
+	return out, true, nil
 }
 
 // SearchContext forwards a live request context to a capable graph searcher.
 // A canceled request never enters the legacy background-context fallback.
 func (b *SymbolSearcherBackend) SearchContext(ctx context.Context, query string, limit int) []SearchResult {
+	results, _ := b.SearchContextErr(ctx, query, limit)
+	return results
+}
+
+func (b *SymbolSearcherBackend) SearchContextErr(ctx context.Context, query string, limit int) ([]SearchResult, error) {
 	ctx = liveSearchContext(ctx)
-	if b == nil || b.s == nil || strings.TrimSpace(query) == "" || ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b == nil || b.s == nil || strings.TrimSpace(query) == "" {
+		return nil, nil
 	}
 	var (
 		hits []graph.SymbolHit
@@ -169,106 +218,154 @@ func (b *SymbolSearcherBackend) SearchContext(ctx context.Context, query string,
 	} else {
 		hits, err = b.s.SearchSymbols(query, limit)
 	}
-	if err != nil || ctx.Err() != nil {
-		return nil
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return symbolHitsToSearchResults(hits)
+	if err != nil {
+		return nil, err
+	}
+	return symbolHitsToSearchResults(hits), nil
 }
 
 // SearchSymbolBundlesContext forwards a live request context through the
 // bundled graph-search capability. Context-aware errors are authoritative and
 // never trigger a second legacy query here.
 func (b *SymbolSearcherBackend) SearchSymbolBundlesContext(ctx context.Context, query string, limit int) []SymbolBundle {
+	results, _ := b.SearchSymbolBundlesContextErr(ctx, query, limit)
+	return results
+}
+
+func (b *SymbolSearcherBackend) SearchSymbolBundlesContextErr(ctx context.Context, query string, limit int) ([]SymbolBundle, error) {
 	ctx = liveSearchContext(ctx)
-	if b == nil || b.s == nil || strings.TrimSpace(query) == "" || ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b == nil || b.s == nil || strings.TrimSpace(query) == "" {
+		return nil, nil
 	}
 	if searcher, ok := b.s.(contextSymbolBundleSearcher); ok {
 		bundles, err := searcher.SearchSymbolBundlesContext(ctx, query, limit)
-		if err != nil || ctx.Err() != nil {
-			return nil
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		return bundles
+		if err != nil {
+			return nil, err
+		}
+		return bundles, nil
 	}
-	return b.SearchSymbolBundles(query, limit)
+	bundles, err := b.searchSymbolBundles(query, limit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return bundles, err
 }
 
 // SearchSymbolBundlesScopedContext forwards the repository scope inside the
 // context-aware store query. A non-nil empty slice means the scoped path
 // answered successfully with no matches, matching the legacy adapter.
 func (b *SymbolSearcherBackend) SearchSymbolBundlesScopedContext(ctx context.Context, query string, repoAllow []string, limit int) []SymbolBundle {
+	results, _ := b.SearchSymbolBundlesScopedContextErr(ctx, query, repoAllow, limit)
+	return results
+}
+
+func (b *SymbolSearcherBackend) SearchSymbolBundlesScopedContextErr(ctx context.Context, query string, repoAllow []string, limit int) ([]SymbolBundle, error) {
 	ctx = liveSearchContext(ctx)
-	if b == nil || b.s == nil || strings.TrimSpace(query) == "" || ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b == nil || b.s == nil || strings.TrimSpace(query) == "" {
+		return nil, nil
 	}
 	if searcher, ok := b.s.(scopedContextSymbolBundleSearcher); ok {
 		bundles, err := searcher.SearchSymbolBundlesRepoScopedContext(ctx, query, repoAllow, limit)
-		if err != nil || ctx.Err() != nil {
-			return nil
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
 		}
 		if bundles == nil {
-			return []SymbolBundle{}
+			return []SymbolBundle{}, nil
 		}
-		return bundles
+		return bundles, nil
 	}
-	return b.SearchSymbolBundlesScoped(query, repoAllow, limit)
+	bundles, err := b.searchSymbolBundlesScoped(query, repoAllow, limit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return bundles, err
 }
 
 // SearchContext preserves HybridBackend's adaptive text/vector fusion while
 // threading the caller's context through both channels.
 func (h *HybridBackend) SearchContext(ctx context.Context, query string, limit int) []SearchResult {
+	results, _ := h.SearchContextErr(ctx, query, limit)
+	return results
+}
+
+func (h *HybridBackend) SearchContextErr(ctx context.Context, query string, limit int) ([]SearchResult, error) {
 	ctx = liveSearchContext(ctx)
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
-	textResults, vectorIDs, _ := h.searchChannelsContext(ctx, query, limit)
+	textResults, vectorIDs, _, err := h.SearchChannelsTimedContextErr(ctx, query, limit)
+	if err != nil {
+		return nil, err
+	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	if len(vectorIDs) == 0 {
 		if len(textResults) > limit {
-			return textResults[:limit]
+			return textResults[:limit], nil
 		}
-		return textResults
+		return textResults, nil
 	}
-	return alphaFuse(textResults, vectorIDs, rerank.AlphaFor(query), h.k, limit)
+	return alphaFuse(textResults, vectorIDs, rerank.AlphaFor(query), h.k, limit), nil
 }
 
 // SearchChannelsContext is the context-aware raw channel path.
 func (h *HybridBackend) SearchChannelsContext(ctx context.Context, query string, limit int) ([]SearchResult, []string) {
-	text, vector, _ := h.searchChannelsContext(ctx, query, limit)
+	text, vector, _, _ := h.SearchChannelsTimedContextErr(ctx, query, limit)
 	return text, vector
 }
 
 // SearchChannelsTimedContext is SearchChannelsContext with phase timings.
 func (h *HybridBackend) SearchChannelsTimedContext(ctx context.Context, query string, limit int) ([]SearchResult, []string, ChannelTimings) {
-	return h.searchChannelsContext(ctx, query, limit)
+	text, vector, timings, _ := h.SearchChannelsTimedContextErr(ctx, query, limit)
+	return text, vector, timings
 }
 
-func (h *HybridBackend) searchChannelsContext(ctx context.Context, query string, limit int) ([]SearchResult, []string, ChannelTimings) {
+func (h *HybridBackend) SearchChannelsTimedContextErr(ctx context.Context, query string, limit int) ([]SearchResult, []string, ChannelTimings, error) {
 	var stats ChannelTimings
 	ctx = liveSearchContext(ctx)
 	if h == nil || h.text == nil || ctx.Err() != nil {
-		return nil, nil, stats
+		return nil, nil, stats, ctx.Err()
 	}
 	textStart := time.Now()
 	var textResults []SearchResult
-	if searcher, ok := h.text.(ContextBackend); ok {
+	if searcher, ok := h.text.(ContextSearchErrorBackend); ok {
+		var err error
+		textResults, err = searcher.SearchContextErr(ctx, query, limit*2)
+		if err != nil {
+			return nil, nil, stats, err
+		}
+	} else if searcher, ok := h.text.(ContextBackend); ok {
 		textResults = searcher.SearchContext(ctx, query, limit*2)
 	} else {
 		textResults = h.text.Search(query, limit*2)
 	}
 	stats.TextMS = time.Since(textStart).Milliseconds()
 	if ctx.Err() != nil {
-		return nil, nil, stats
+		return nil, nil, stats, ctx.Err()
 	}
 	vectorIDs, vectorStats := h.VectorChannelOnlyContext(ctx, query, limit)
 	stats.EmbedMS = vectorStats.EmbedMS
 	stats.VectorSearchMS = vectorStats.VectorSearchMS
 	if ctx.Err() != nil {
-		return nil, nil, stats
+		return nil, nil, stats, ctx.Err()
 	}
-	return textResults, vectorIDs, stats
+	return textResults, vectorIDs, stats, nil
 }
 
 // VectorChannelOnlyContext derives the existing five-second embedding budget
@@ -304,44 +401,74 @@ func (h *HybridBackend) VectorChannelOnlyContext(ctx context.Context, query stri
 // SearchSymbolBundlesContext forwards the context-aware text bundle path; the
 // vector channel remains independently available through VectorChannelOnlyContext.
 func (h *HybridBackend) SearchSymbolBundlesContext(ctx context.Context, query string, limit int) []SymbolBundle {
+	results, _ := h.SearchSymbolBundlesContextErr(ctx, query, limit)
+	return results
+}
+
+func (h *HybridBackend) SearchSymbolBundlesContextErr(ctx context.Context, query string, limit int) ([]SymbolBundle, error) {
 	ctx = liveSearchContext(ctx)
-	if h == nil || h.text == nil || ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if h == nil || h.text == nil {
+		return nil, nil
+	}
+	if searcher, ok := h.text.(ContextBundleSearchErrorBackend); ok {
+		return searcher.SearchSymbolBundlesContextErr(ctx, query, limit)
 	}
 	if searcher, ok := h.text.(ContextSymbolBundleSearcherBackend); ok {
-		return searcher.SearchSymbolBundlesContext(ctx, query, limit)
+		return searcher.SearchSymbolBundlesContext(ctx, query, limit), ctx.Err()
 	}
-	return h.SearchSymbolBundles(query, limit)
+	return h.SearchSymbolBundles(query, limit), ctx.Err()
 }
 
 // SearchSymbolBundlesScopedContext forwards the context-aware scoped text
 // bundle path without involving the vector channel.
 func (h *HybridBackend) SearchSymbolBundlesScopedContext(ctx context.Context, query string, repoAllow []string, limit int) []SymbolBundle {
+	results, _ := h.SearchSymbolBundlesScopedContextErr(ctx, query, repoAllow, limit)
+	return results
+}
+
+func (h *HybridBackend) SearchSymbolBundlesScopedContextErr(ctx context.Context, query string, repoAllow []string, limit int) ([]SymbolBundle, error) {
 	ctx = liveSearchContext(ctx)
-	if h == nil || h.text == nil || ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if h == nil || h.text == nil {
+		return nil, nil
+	}
+	if searcher, ok := h.text.(ContextBundleSearchErrorBackend); ok {
+		return searcher.SearchSymbolBundlesScopedContextErr(ctx, query, repoAllow, limit)
 	}
 	if searcher, ok := h.text.(ScopedContextSymbolBundleSearcherBackend); ok {
-		return searcher.SearchSymbolBundlesScopedContext(ctx, query, repoAllow, limit)
+		return searcher.SearchSymbolBundlesScopedContext(ctx, query, repoAllow, limit), ctx.Err()
 	}
-	return h.SearchSymbolBundlesScoped(query, repoAllow, limit)
+	return h.SearchSymbolBundlesScoped(query, repoAllow, limit), ctx.Err()
 }
 
 // SearchContext pins the active backend for the complete request-aware call.
 func (s *Swappable) SearchContext(ctx context.Context, query string, limit int) []SearchResult {
+	results, _ := s.SearchContextErr(ctx, query, limit)
+	return results
+}
+
+func (s *Swappable) SearchContextErr(ctx context.Context, query string, limit int) ([]SearchResult, error) {
 	ctx = liveSearchContext(ctx)
-	if ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if searcher, ok := s.inner.(ContextSearchErrorBackend); ok {
+		return searcher.SearchContextErr(ctx, query, limit)
+	}
 	if searcher, ok := s.inner.(ContextBackend); ok {
-		return searcher.SearchContext(ctx, query, limit)
+		return searcher.SearchContext(ctx, query, limit), ctx.Err()
 	}
-	if ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return s.inner.Search(query, limit)
+	return s.inner.Search(query, limit), ctx.Err()
 }
 
 // SearchChannelsContext pins and forwards the context-aware channel path.
@@ -366,74 +493,104 @@ func (s *Swappable) SearchChannelsContext(ctx context.Context, query string, lim
 
 // SearchChannelsTimedContext pins and forwards the timed context-aware path.
 func (s *Swappable) SearchChannelsTimedContext(ctx context.Context, query string, limit int) ([]SearchResult, []string, ChannelTimings) {
+	text, vector, timings, _ := s.SearchChannelsTimedContextErr(ctx, query, limit)
+	return text, vector, timings
+}
+
+func (s *Swappable) SearchChannelsTimedContextErr(ctx context.Context, query string, limit int) ([]SearchResult, []string, ChannelTimings, error) {
 	ctx = liveSearchContext(ctx)
 	if ctx.Err() != nil {
-		return nil, nil, ChannelTimings{}
+		return nil, nil, ChannelTimings{}, ctx.Err()
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if searcher, ok := s.inner.(ContextTimedChannelSearchErrorBackend); ok {
+		return searcher.SearchChannelsTimedContextErr(ctx, query, limit)
+	}
 	if searcher, ok := s.inner.(ContextTimedChannelSearcher); ok {
-		return searcher.SearchChannelsTimedContext(ctx, query, limit)
+		text, vector, timings := searcher.SearchChannelsTimedContext(ctx, query, limit)
+		return text, vector, timings, ctx.Err()
 	}
 	if ctx.Err() != nil {
-		return nil, nil, ChannelTimings{}
+		return nil, nil, ChannelTimings{}, ctx.Err()
 	}
 	if searcher, ok := s.inner.(ContextChannelSearcher); ok {
 		text, vector := searcher.SearchChannelsContext(ctx, query, limit)
-		return text, vector, ChannelTimings{}
+		return text, vector, ChannelTimings{}, ctx.Err()
 	}
 	type timer interface {
 		SearchChannelsTimed(query string, limit int) ([]SearchResult, []string, ChannelTimings)
 	}
 	if searcher, ok := s.inner.(timer); ok {
-		return searcher.SearchChannelsTimed(query, limit)
+		text, vector, timings := searcher.SearchChannelsTimed(query, limit)
+		return text, vector, timings, ctx.Err()
 	}
 	if searcher, ok := s.inner.(ChannelSearcher); ok {
 		text, vector := searcher.SearchChannels(query, limit)
-		return text, vector, ChannelTimings{}
+		return text, vector, ChannelTimings{}, ctx.Err()
 	}
-	return s.inner.Search(query, limit), nil, ChannelTimings{}
+	if searcher, ok := s.inner.(ContextSearchErrorBackend); ok {
+		text, err := searcher.SearchContextErr(ctx, query, limit)
+		return text, nil, ChannelTimings{}, err
+	}
+	return s.inner.Search(query, limit), nil, ChannelTimings{}, ctx.Err()
 }
 
 // SearchSymbolBundlesContext pins and forwards the context-aware bundle path.
 func (s *Swappable) SearchSymbolBundlesContext(ctx context.Context, query string, limit int) []SymbolBundle {
+	results, _ := s.SearchSymbolBundlesContextErr(ctx, query, limit)
+	return results
+}
+
+func (s *Swappable) SearchSymbolBundlesContextErr(ctx context.Context, query string, limit int) ([]SymbolBundle, error) {
 	ctx = liveSearchContext(ctx)
-	if ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if searcher, ok := s.inner.(ContextBundleSearchErrorBackend); ok {
+		return searcher.SearchSymbolBundlesContextErr(ctx, query, limit)
 	}
 	if searcher, ok := s.inner.(ContextSymbolBundleSearcherBackend); ok {
-		return searcher.SearchSymbolBundlesContext(ctx, query, limit)
+		return searcher.SearchSymbolBundlesContext(ctx, query, limit), ctx.Err()
 	}
 	if searcher, ok := s.inner.(SymbolBundleSearcherBackend); ok {
-		return searcher.SearchSymbolBundles(query, limit)
+		return searcher.SearchSymbolBundles(query, limit), ctx.Err()
 	}
-	return nil
+	return nil, nil
 }
 
 // SearchSymbolBundlesScopedContext pins and forwards the scoped context-aware
 // bundle path.
 func (s *Swappable) SearchSymbolBundlesScopedContext(ctx context.Context, query string, repoAllow []string, limit int) []SymbolBundle {
+	results, _ := s.SearchSymbolBundlesScopedContextErr(ctx, query, repoAllow, limit)
+	return results
+}
+
+func (s *Swappable) SearchSymbolBundlesScopedContextErr(ctx context.Context, query string, repoAllow []string, limit int) ([]SymbolBundle, error) {
 	ctx = liveSearchContext(ctx)
-	if ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if ctx.Err() != nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if searcher, ok := s.inner.(ContextBundleSearchErrorBackend); ok {
+		return searcher.SearchSymbolBundlesScopedContextErr(ctx, query, repoAllow, limit)
 	}
 	if searcher, ok := s.inner.(ScopedContextSymbolBundleSearcherBackend); ok {
-		return searcher.SearchSymbolBundlesScopedContext(ctx, query, repoAllow, limit)
+		return searcher.SearchSymbolBundlesScopedContext(ctx, query, repoAllow, limit), ctx.Err()
 	}
 	if searcher, ok := s.inner.(ScopedSymbolBundleSearcherBackend); ok {
-		return searcher.SearchSymbolBundlesScoped(query, repoAllow, limit)
+		return searcher.SearchSymbolBundlesScoped(query, repoAllow, limit), ctx.Err()
 	}
-	return nil
+	return nil, nil
 }
 
 // VectorChannelOnlyContext pins and forwards the request-aware vector path.
@@ -577,14 +734,14 @@ func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSym
 	}
 	hits, rest, err := src.SymbolExactHitsViewGenerations(ctx, query, nil, viewGens, limit)
 	if err != nil {
-		return nil, err
+		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
 	}
 	if hits == nil {
 		hits = make(map[int64][]graph.SymbolHit, len(viewGens))
 	}
 	ranked, declined, err := ranker.RankGenerations(ctx, rest, query, nil, limit)
 	if err != nil {
-		return nil, err
+		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
 	}
 	for generation, generationHits := range ranked {
 		ftsRankedGenerations.Add(1)
@@ -607,48 +764,164 @@ func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSym
 	return hits, nil
 }
 
+// The optimized ranker's storage reads are raw. The FTS5 fallback above
+// goes through its classified Store entry point and must not be counted again.
+func classifyOptimizedSymbolRead(ctx context.Context, backend contextViewGenerationSymbolSearcher, err error) error {
+	if classifier, ok := backend.(interface {
+		ClassifySymbolSearchReadError(context.Context, error) error
+	}); ok {
+		return classifier.ClassifySymbolSearchReadError(ctx, err)
+	}
+	return err
+}
+
 func (b *SymbolSearcherBackend) SearchSymbolBundlesPathScopedContext(ctx context.Context, query string, repos, paths []string, limit int) ([]SymbolBundle, bool) {
+	results, handled, _ := b.SearchSymbolBundlesPathScopedContextErr(ctx, query, repos, paths, limit)
+	return results, handled
+}
+
+func (b *SymbolSearcherBackend) SearchSymbolBundlesPathScopedContextErr(ctx context.Context, query string, repos, paths []string, limit int) ([]SymbolBundle, bool, error) {
 	ctx = liveSearchContext(ctx)
-	if b == nil || b.s == nil || ctx.Err() != nil {
-		return nil, true
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	if b == nil || b.s == nil {
+		return nil, true, nil
 	}
 	source, ok := b.s.(pathScopedContextSymbolBundleSearcher)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	bundles, err := source.SearchSymbolBundlesPathScopedContext(ctx, query, repos, paths, limit)
-	if err != nil || ctx.Err() != nil {
-		return nil, true
+	if ctx.Err() != nil {
+		return nil, true, ctx.Err()
+	}
+	if err != nil {
+		return nil, true, err
 	}
 	if bundles == nil {
-		return []SymbolBundle{}, true
+		return []SymbolBundle{}, true, nil
 	}
-	return bundles, true
+	return bundles, true, nil
 }
 
 func (h *HybridBackend) SearchSymbolBundlesPathScopedContext(ctx context.Context, query string, repos, paths []string, limit int) ([]SymbolBundle, bool) {
+	results, handled, _ := h.SearchSymbolBundlesPathScopedContextErr(ctx, query, repos, paths, limit)
+	return results, handled
+}
+
+func (h *HybridBackend) SearchSymbolBundlesPathScopedContextErr(ctx context.Context, query string, repos, paths []string, limit int) ([]SymbolBundle, bool, error) {
 	ctx = liveSearchContext(ctx)
-	if h == nil || h.text == nil || ctx.Err() != nil {
-		return nil, true
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	if h == nil || h.text == nil {
+		return nil, true, nil
+	}
+	if source, ok := h.text.(ContextBundleSearchErrorBackend); ok {
+		return source.SearchSymbolBundlesPathScopedContextErr(ctx, query, repos, paths, limit)
 	}
 	if source, ok := h.text.(PathScopedContextSymbolBundleSearcherBackend); ok {
-		return source.SearchSymbolBundlesPathScopedContext(ctx, query, repos, paths, limit)
+		results, handled := source.SearchSymbolBundlesPathScopedContext(ctx, query, repos, paths, limit)
+		return results, handled, ctx.Err()
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 func (s *Swappable) SearchSymbolBundlesPathScopedContext(ctx context.Context, query string, repos, paths []string, limit int) ([]SymbolBundle, bool) {
+	results, handled, _ := s.SearchSymbolBundlesPathScopedContextErr(ctx, query, repos, paths, limit)
+	return results, handled
+}
+
+func (s *Swappable) SearchSymbolBundlesPathScopedContextErr(ctx context.Context, query string, repos, paths []string, limit int) ([]SymbolBundle, bool, error) {
 	ctx = liveSearchContext(ctx)
-	if ctx.Err() != nil {
-		return nil, true
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if ctx.Err() != nil {
-		return nil, true
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	if source, ok := s.inner.(ContextBundleSearchErrorBackend); ok {
+		return source.SearchSymbolBundlesPathScopedContextErr(ctx, query, repos, paths, limit)
 	}
 	if source, ok := s.inner.(PathScopedContextSymbolBundleSearcherBackend); ok {
-		return source.SearchSymbolBundlesPathScopedContext(ctx, query, repos, paths, limit)
+		results, handled := source.SearchSymbolBundlesPathScopedContext(ctx, query, repos, paths, limit)
+		return results, handled, ctx.Err()
 	}
-	return nil, false
+	return nil, false, nil
+}
+
+func (b *SymbolSearcherBackend) CountContextErr(ctx context.Context) (int, error) {
+	ctx = liveSearchContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if b == nil || b.s == nil {
+		return 0, nil
+	}
+	if source, ok := b.s.(interface {
+		SymbolFTSCountContext(context.Context) (int, error)
+	}); ok {
+		return source.SymbolFTSCountContext(ctx)
+	}
+	if source, ok := b.s.(graph.SymbolFTSCounter); ok {
+		count, err := source.SymbolFTSCount()
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return count, err
+	}
+	return 0, nil
+}
+
+func (h *HybridBackend) CountContextErr(ctx context.Context) (int, error) {
+	ctx = liveSearchContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if h == nil {
+		return 0, nil
+	}
+	if h.text != nil {
+		count, err := CountContextErr(ctx, h.text)
+		if err != nil || count > 0 {
+			return count, err
+		}
+	}
+	if h.vector != nil {
+		return h.vector.Count(), ctx.Err()
+	}
+	return 0, ctx.Err()
+}
+
+func (s *Swappable) CountContextErr(ctx context.Context) (int, error) {
+	ctx = liveSearchContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return CountContextErr(ctx, s.inner)
+}
+
+// CountContextErr checks the current corpus while preserving retrieval failures.
+func CountContextErr(ctx context.Context, backend Backend) (int, error) {
+	ctx = liveSearchContext(ctx)
+	if backend == nil || ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if counted, ok := backend.(ContextCountErrorBackend); ok {
+		return counted.CountContextErr(ctx)
+	}
+	count := backend.Count()
+	if count <= 0 {
+		if counter, ok := backend.(DocCounter); ok {
+			if docs, known := counter.DocCount(); known {
+				count = docs
+			}
+		}
+	}
+	return count, ctx.Err()
 }

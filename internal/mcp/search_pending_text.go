@@ -111,7 +111,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 	return files, nil
 }
 
-func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFile, query string, expression *regexp.Regexp, limit int) (matches []enrichedTextMatch, excluded map[string]map[string]struct{}, err error) {
+func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFile, query string, expression *regexp.Regexp, limit int, usage *sourceTextUsage) (matches []enrichedTextMatch, excluded map[string]map[string]struct{}, err error) {
 	matches = make([]enrichedTextMatch, 0)
 	excluded = make(map[string]map[string]struct{})
 	var active *pendingTextRoot
@@ -123,7 +123,6 @@ func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFi
 			}
 		}
 	}()
-	total := 0
 	verificationBuffer := make([]byte, 32<<10)
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
@@ -148,10 +147,11 @@ func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFi
 			excluded[prefix] = make(map[string]struct{})
 		}
 		excluded[prefix][file.relative] = struct{}{}
-		budget := min(int64(64<<20), int64(sourceSearchMaxBytes-total))
-		if budget <= 0 {
-			return nil, nil, fmt.Errorf("%w: pending byte bound", indexer.ErrSourceSearchBudget)
+		budget, err := usage.nextReadLimit()
+		if err != nil {
+			return nil, nil, err
 		}
+		usage.files++
 		raw, evidence, err := active.read(ctx, file.relative, nil, budget, verificationBuffer)
 		if errors.Is(err, os.ErrNotExist) && pendingTextPathAbsent(file.abs, file.indexer.RootPath()) {
 			continue
@@ -162,7 +162,7 @@ func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFi
 		if !(viewPathRoot{root: file.indexer.RootPath()}).contains(evidence.resolvedPath) {
 			return nil, nil, fmt.Errorf("current pending text escapes owning repository")
 		}
-		total += len(raw)
+		usage.bytes += int64(len(raw))
 		// Verify every owned file even after the output page fills. A later file's
 		// read refusal must not silently turn into a complete old-corpus answer.
 		if len(matches) < limit {

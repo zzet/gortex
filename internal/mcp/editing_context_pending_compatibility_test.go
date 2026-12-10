@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,8 +86,8 @@ func TestRegisteredCanonicalContextDeadlineKeepsPartialPendingWire(t *testing.T)
 	wrapped.join = holders.Wait
 	var holderErrors []error
 	var errorsMu sync.Mutex
+	count := sqliteInteractivePoolCapacity()
 	wrapped.hold = func(ctx context.Context) error {
-		count := min(runtime.NumCPU(), 4)
 		entered := make(chan struct{}, count)
 		for range count {
 			holders.Add(1)
@@ -132,7 +131,7 @@ func TestRegisteredCanonicalContextDeadlineKeepsPartialPendingWire(t *testing.T)
 	require.Positive(t, wrapped.budget)
 	require.LessOrEqual(t, wrapped.budget, 30*time.Millisecond)
 	require.Positive(t, wrapped.waits, "the selected request actually waited for the physical SQL pool")
-	require.Len(t, holderErrors, min(runtime.NumCPU(), 4))
+	require.Len(t, holderErrors, count)
 	for _, held := range holderErrors {
 		require.ErrorContains(t, held, "owned reader released")
 	}
@@ -194,7 +193,7 @@ func TestRegisteredDeferredEmptyRefusalKeepsTypedReason(t *testing.T) {
 	case <-caller.Done():
 		t.Fatal("new-file projection did not reach the real metadata query")
 	}
-	entered := make(chan struct{}, min(runtime.NumCPU(), 4))
+	entered := make(chan struct{}, sqliteInteractivePoolCapacity())
 	holderErrors := make(chan error, cap(entered))
 	for range cap(entered) {
 		holders.Add(1)

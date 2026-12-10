@@ -80,28 +80,42 @@ func contentHashForSource(src []byte) string {
 // one primary-key metadata lookup and one source read/hash. Missing capability,
 // metadata, or a concurrent file change falls through to normal reindexing.
 func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
+	candidate, ok := idx.statReceiptCandidate(filePath)
+	return ok && idx.indexedReceiptContentMatches(candidate)
+}
+
+// A candidate records the version for the later read/hash check; it does not
+// prove that the bytes match the index.
+type indexedReceiptCandidate struct {
+	absPath, relPath string
+	info             os.FileInfo
+}
+
+func (idx *Indexer) statReceiptCandidate(filePath string) (indexedReceiptCandidate, bool) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
-		return false
+		return indexedReceiptCandidate{}, false
 	}
-	before, err := os.Stat(absPath)
-	if err != nil || before.IsDir() {
-		return false
+	info, err := os.Stat(absPath)
+	if err != nil || info.IsDir() {
+		return indexedReceiptCandidate{}, false
 	}
-	mtimeKey := idx.relKey(absPath)
+	relPath := idx.relKey(absPath)
 	idx.mtimeMu.RLock()
-	recordedMtime, tracked := idx.fileMtimes[mtimeKey]
+	recordedMtime, tracked := idx.fileMtimes[relPath]
 	idx.mtimeMu.RUnlock()
-	if !tracked || recordedMtime != before.ModTime().UnixNano() {
-		return false
+	if !tracked || recordedMtime != info.ModTime().UnixNano() {
+		return indexedReceiptCandidate{}, false
 	}
+	return indexedReceiptCandidate{absPath: absPath, relPath: relPath, info: info}, true
+}
 
+func (idx *Indexer) indexedReceiptContentMatches(candidate indexedReceiptCandidate) bool {
 	reader, ok := idx.graph.(graph.FileMetaPathReader)
 	if !ok {
 		return false
 	}
-	relPath := idx.relKey(absPath)
-	graphPath := idx.prefixPath(relPath)
+	graphPath := idx.prefixPath(candidate.relPath)
 	rows, err := reader.FileMetasByPaths(idx.repoPrefix, []string{graphPath})
 	if err != nil {
 		return false
@@ -111,15 +125,15 @@ func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
 		return false
 	}
 
-	src, err := readFileWithinRoot(idx.rootPath, absPath)
+	src, err := readFileWithinRoot(idx.rootPath, candidate.absPath)
 	if err != nil {
 		return false
 	}
-	after, err := os.Stat(absPath)
-	if err != nil || !sameFileVersion(before, after) {
+	after, err := os.Stat(candidate.absPath)
+	if err != nil || !sameFileVersion(candidate.info, after) {
 		return false
 	}
-	src = idx.transforms.run(relPath, src)
+	src = idx.transforms.run(candidate.relPath, src)
 	return len(src) == row.Size && contentHashForSource(src) == row.ContentHash
 }
 
@@ -127,7 +141,12 @@ func (idx *Indexer) indexedFileReceiptMatches(filePath string) bool {
 // name, equal mtime alone never returns true — indexedFileReceiptMatches also
 // confirms the persisted content identity.
 func (idx *Indexer) fileMtimeMatches(filePath string) bool {
-	return idx.indexedFileReceiptMatches(filePath)
+	return idx.indexedFileReceiptMatches(filePath) && idx.pointResolutionInputsUnchanged(filePath)
+}
+
+func (idx *Indexer) pointResolutionInputsUnchanged(filePath string) bool {
+	return !closureJSTSPath(filePath) || idx.manifestTree().sourced() ||
+		idx.appliedResolution.Load().unchangedForPoints(idx.RootPath(), []string{filePath}, nil)
 }
 
 // persistFileMeta records one file's per-file metadata row — the BLAKE3
@@ -200,7 +219,38 @@ func persistFileMetaRows(target graph.Store, repoPrefix string, rows []graph.Fil
 // tier is configured.
 const reparsePendingEnrichmentBatchSize = 256
 
+func (b *reparsePendingEnrichmentBatch) recordDropped(files []string) {
+	if len(files) != 0 && b != nil {
+		b.resolution.dropped = append(b.resolution.dropped, files...)
+	}
+}
+
+func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.ResolveStats) {
+	if stats == nil || b == nil {
+		return
+	}
+	if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
+		b.resolution.retryResolveFiles = append(b.resolution.retryResolveFiles, stats.DroppedFiles...)
+		if b.resolution.catchupErr == nil {
+			b.resolution.catchupErr = fmt.Errorf("%w: binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+		}
+	}
+}
+
+func (b *reparsePendingEnrichmentBatch) resolutionWriteRefused() bool {
+	return b != nil && (len(b.resolution.dropped) > 0 || len(b.resolution.retryResolveFiles) > 0 || errors.Is(b.resolution.catchupErr, resolver.ErrReindexWriteRefused))
+}
+
+func (b *reparsePendingEnrichmentBatch) recordCatchupErr(err error) {
+	if err != nil && b != nil && b.resolution.catchupErr == nil {
+		b.resolution.catchupErr = err
+	}
+}
+
 type reparsePendingEnrichmentBatch struct {
+	pointPublicationTarget    string
+	pointPublicationCommitted bool
+
 	pointPreparation   *watcherPointPreparation
 	publication        *PublicationStamps // optional local canonical attempt; never a live record
 	readRepair         *ReadRepairObservation
@@ -210,6 +260,12 @@ type reparsePendingEnrichmentBatch struct {
 	requestedFullRoot  bool
 	// npmConsumerFiles are unchanged importers parked by this mutation.
 	npmConsumerFiles []string
+	bindingCallers   []string
+	resolution       resolutionCompletion
+	// resolutionFenced records that this mutation already cleared the stored
+	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
+	// binding writers of the same mutation need not fence again.
+	resolutionFenced bool
 	// renamedRequireCallers are unchanged files whose renamed/aliased
 	// JSLexicalRequire call edges were restubbed to their local name and need
 	// outgoing re-resolution plus dataflow/ref-facts refresh.
@@ -228,6 +284,12 @@ type reparsePendingEnrichmentBatch struct {
 	// deferredPriorBindings are the forward leg's carried bindings
 	// (edit_delta_prior_bindings.go); dropped when the batch deletes files.
 	deferredPriorBindings map[string]resolver.PriorBinding
+	// priorJSForwarders are forwarding edges (re-exports, forwarded CommonJS
+	// imports) of JS/TS modules evicted earlier in this deferred mutation,
+	// keyed by the module they forwarded. Their fresh copies are not bound
+	// until the catch-up, so a later export delta in another chunk or a
+	// fallback reaches the dependents through these. Dropped after reparse.
+	priorJSForwarders map[string][]*graph.Edge
 }
 
 func (b *reparsePendingEnrichmentBatch) add(graphPath string, pending bool) bool {

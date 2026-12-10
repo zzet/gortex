@@ -8,6 +8,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/indexer"
 )
 
 func TestEditAcknowledgementSnapshotFirstWinsAndOwnedValues(t *testing.T) {
@@ -174,21 +176,26 @@ func waitPastAcknowledgementReply(t *testing.T, record *editAcknowledgement) {
 }
 
 func TestEditAcknowledgementReadsKeepBaselineAllocationsAndNoIdentity(t *testing.T) {
-	s := &Server{ToolCallTimeout: -1}
+	s := &Server{ToolCallTimeout: -1, facades: newFacadeRegistry()}
 	ctx, req := t.Context(), editOperationRequest("read_file", "")
 	result := mcp.NewToolResultText("read")
+	var gotPublicationStamps bool
 	noop := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if editAcknowledgementFrom(ctx, s) != nil {
 			t.Error("read acquired a mutation acknowledgement")
 		}
+		gotPublicationStamps = gotPublicationStamps || indexer.PublicationStampsFrom(ctx) != nil
 		return result, nil
 	}
 	baseline := s.preAcknowledgementBoundToolHandler(noop)
 	observed := s.boundToolHandler(noop)
 	before := editAcknowledgementSequence.Load()
+	beforeDeadlineID := deadlineRequestSequence.Load()
 	plain := testing.AllocsPerRun(100, func() { _, _ = baseline(ctx, req) })
 	wrapped := testing.AllocsPerRun(100, func() { _, _ = observed(ctx, req) })
 	t.Logf("allocations/read: pre-feature wrapper=%g, acknowledgement wrapper=%g", plain, wrapped)
 	require.LessOrEqual(t, wrapped, plain, "read wrapper must add no allocation versus the complete pre-feature wrapper")
 	require.Equal(t, before, editAcknowledgementSequence.Load(), "read never creates an acknowledgement identity")
+	require.False(t, gotPublicationStamps, "read never creates a mutation publication collector")
+	require.Equal(t, beforeDeadlineID, deadlineRequestSequence.Load(), "successful read never creates a deadline identity")
 }

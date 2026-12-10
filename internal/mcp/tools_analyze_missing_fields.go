@@ -131,6 +131,11 @@ func (s *Server) handleAnalyzeConstructorsMissingFields(ctx context.Context, req
 				if target == nil || target.Kind != graph.KindField {
 					continue
 				}
+				// A dependency's field (go-types external node) is never a
+				// member of an in-repo type, whatever its name.
+				if strings.HasPrefix(target.FilePath, "external::") {
+					continue
+				}
 				if _, isFieldOfT := fields[target.Name]; !isFieldOfT {
 					continue
 				}

@@ -333,7 +333,12 @@ func runTrack(cmd *cobra.Command, args []string) error {
 					return werr
 				}
 			}
-			emitTrackSummary(w, absPath, trackResult{viaDaemon: true, prefix: prefix, alreadyTracked: already})
+			emitTrackSummary(w, absPath, trackResult{
+				viaDaemon:      true,
+				autostarted:    decision == daemonAutostarted,
+				prefix:         prefix,
+				alreadyTracked: already,
+			})
 			return nil
 		}
 		var configErr *trackConfigPersistenceError
@@ -341,6 +346,10 @@ func runTrack(cmd *cobra.Command, args []string) error {
 			// The daemon indexed the repository. Keep the entry this CLI
 			// already wrote so the daemon can use it again after restart.
 			return notifyErr
+		}
+		var spaceErr *trackStoreSpaceError
+		if errors.As(notifyErr, &spaceErr) {
+			return fmt.Errorf("%w (repository remains tracked in config)", notifyErr)
 		}
 		var collision *trackPrefixCollisionError
 		var loading *repoLoadingError
@@ -358,13 +367,23 @@ func runTrack(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("--wait: daemon did not accept the repo (it remains tracked in config): %w", notifyErr)
 		}
 	} else if trackWait {
+		if serviceConfigured() {
+			return fmt.Errorf("--wait requires a running daemon, but the configured service-managed daemon is stopped; the repository remains tracked in config — start it with `%s`", serviceStartHint())
+		}
 		return fmt.Errorf("--wait requires a running daemon, but none is available; the repository remains tracked in config — start it with `gortex daemon start --detach`")
 	}
 
-	// 3. Daemon unavailable (autostart off, spawn failed/timed out, or
-	//    the control hop failed). The repo is tracked on disk; tell the
-	//    user the daemon will pick it up later — success, not error.
-	emitTrackSummary(w, absPath, trackResult{configOnly: true, repoCount: len(gc.Repos), prefix: prefix, alreadyTracked: already})
+	// 3. Daemon unavailable (autostart off, service-managed daemon stopped,
+	//    spawn failed/timed out, or the control hop failed). The repo is
+	//    tracked on disk; tell the user the daemon will pick it up later —
+	//    success, not error.
+	emitTrackSummary(w, absPath, trackResult{
+		configOnly:     true,
+		serviceManaged: serviceConfigured(),
+		repoCount:      len(gc.Repos),
+		prefix:         prefix,
+		alreadyTracked: already,
+	})
 	return nil
 }
 
@@ -504,7 +523,9 @@ func waitForRepoIndexedUntil(w io.Writer, absPath string, deadline time.Time, ti
 // right summary card variant without re-deriving facts from the call sites.
 type trackResult struct {
 	viaDaemon      bool
+	autostarted    bool
 	configOnly     bool
+	serviceManaged bool
 	alreadyTracked bool
 	repoCount      int    // tracked repo count *after* this call (configOnly path)
 	prefix         string // the prefix the repo was registered under (may differ from basename for worktree instances)
@@ -518,6 +539,10 @@ func (e *trackPrefixCollisionError) Error() string { return "track rejected: " +
 type trackConfigPersistenceError struct{ message string }
 
 func (e *trackConfigPersistenceError) Error() string { return e.message }
+
+type trackStoreSpaceError struct{ message string }
+
+func (e *trackStoreSpaceError) Error() string { return e.message }
 
 // removeAddedRepoEntry drops only the top-level entry this command added,
 // matched by its exact path. Other spellings of the same directory and
@@ -584,6 +609,9 @@ func notifyDaemonTrack(absPath, name string, deadline time.Time) error {
 		if resp.ErrorCode == daemon.ErrTrackConfigPersistence {
 			return &trackConfigPersistenceError{message: resp.ErrorMsg}
 		}
+		if resp.ErrorCode == daemon.ErrTrackStoreSpace {
+			return &trackStoreSpaceError{message: resp.ErrorMsg}
+		}
 		return fmt.Errorf("track rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
 	return nil
@@ -621,10 +649,17 @@ func emitTrackSummary(w io.Writer, absPath string, r trackResult) {
 		switch {
 		case r.viaDaemon:
 			fmt.Fprintf(w, "[gortex] tracked %s%s (via daemon)\n", absPath, suffix)
+			if r.autostarted {
+				fmt.Fprintln(w, "[gortex] started detached daemon (unsupervised — no service supervisor configured)")
+			}
 		case r.alreadyTracked:
 			fmt.Fprintf(w, "[gortex] already tracked: %s\n", absPath)
 		case r.configOnly:
-			fmt.Fprintf(w, "[gortex] tracked %s%s (config only — start daemon to index)\n", absPath, suffix)
+			if r.serviceManaged {
+				fmt.Fprintf(w, "[gortex] tracked %s%s (config only — service-managed daemon is stopped; start it with `%s`)\n", absPath, suffix, serviceStartHint())
+			} else {
+				fmt.Fprintf(w, "[gortex] tracked %s%s (config only — start daemon to index)\n", absPath, suffix)
+			}
 		}
 		return
 	}
@@ -636,6 +671,9 @@ func emitTrackSummary(w io.Writer, absPath string, r trackResult) {
 	switch {
 	case r.viaDaemon:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
+		if r.autostarted {
+			stats = append(stats, progress.Stat("daemon", "started detached", progress.StatWarn))
+		}
 		stats = append(stats, progress.Stat("indexing", "live", progress.StatGood))
 	case r.alreadyTracked:
 		stats = append(stats, progress.Stat("already", "tracked", progress.StatNeutral))
@@ -644,7 +682,11 @@ func emitTrackSummary(w io.Writer, absPath string, r trackResult) {
 		}
 	case r.configOnly:
 		stats = append(stats, progress.Stat("written to", "global config", progress.StatGood))
-		stats = append(stats, progress.Stat("daemon", "offline — start to index", progress.StatWarn))
+		if r.serviceManaged {
+			stats = append(stats, progress.Stat("daemon", "service stopped — not auto-started", progress.StatWarn))
+		} else {
+			stats = append(stats, progress.Stat("daemon", "offline — start to index", progress.StatWarn))
+		}
 	}
 
 	fmt.Fprintln(w, "  "+progress.StyleOK.Render("✓")+"  "+progress.StyleStrong.Render(absPath))
@@ -654,7 +696,11 @@ func emitTrackSummary(w io.Writer, absPath string, r trackResult) {
 	case r.viaDaemon:
 		fmt.Fprintln(w, "\n     "+progress.Caption("watch progress: `gortex daemon status --watch`"))
 	case r.configOnly:
-		fmt.Fprintln(w, "\n     "+progress.Caption("next: `gortex daemon start --detach` to index this repo"))
+		if r.serviceManaged {
+			fmt.Fprintln(w, "\n     "+progress.Caption(fmt.Sprintf("next: `%s` to index this repo", serviceStartHint())))
+		} else {
+			fmt.Fprintln(w, "\n     "+progress.Caption("next: `gortex daemon start --detach` to index this repo"))
+		}
 	}
 	fmt.Fprintln(w)
 }

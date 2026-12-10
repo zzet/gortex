@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // A save that shifts every later line of the file keeps the file's unchanged
@@ -52,14 +53,26 @@ func TestPriorBindingsCarryUnchangedReferencesAcrossAReparse(t *testing.T) {
 		var out []string
 		for _, e := range g.AllEdges() {
 			if e.FilePath == builderRepoPrefix+"/p/a.go" {
-				out = append(out, fmt.Sprintf("%s -%s-> %s @%d o=%s c=%.2f", e.From, e.Kind, e.To, e.Line, e.Origin, e.Confidence))
+				out = append(out, fmt.Sprintf("%s -%s-> %s @%d o=%s c=%.2f l=%s", e.From, e.Kind, e.To, e.Line, e.Origin, e.Confidence, e.ConfidenceLabel))
 			}
 		}
 		sort.Strings(out)
 		return out
 	}
+	// A semantic pass confirmed First's call to q.Helper (origin, confidence
+	// and label together); the carry must keep all three.
+	confirm := func(g *graph.Graph) {
+		for _, e := range g.AllEdges() {
+			if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.From, "/p/a.go::First") && strings.HasSuffix(e.To, "/q/q.go::Helper") {
+				semantic.ConfirmEdge(e, "go-types")
+				return
+			}
+		}
+		t.Fatal("no call from First to q.Helper")
+	}
 	core, logs := observer.New(zap.InfoLevel)
 	g, idx := index(zap.New(core))
+	confirm(g)
 	logs.TakeAll()
 
 	// A declaration inserted above First shifts every later line; Gone is
@@ -78,6 +91,7 @@ func TestPriorBindingsCarryUnchangedReferencesAcrossAReparse(t *testing.T) {
 	require.Positive(t, carried, "no reference carried its prior binding across the reparse")
 	// Later, unresolved before, is declared by the edit and must bind.
 	fresh, _ := index(nil)
+	confirm(fresh)
 	require.Equal(t, rows(fresh), rows(g), "the carried rows must equal a whole index of the edited tree")
 	require.Contains(t, strings.Join(rows(g), "\n"), "-calls-> "+builderRepoPrefix+"/p/a.go::Later", "the reference the edit made resolvable is bound")
 }

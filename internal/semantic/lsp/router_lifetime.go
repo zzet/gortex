@@ -7,6 +7,18 @@ var errRouterClosed = errors.New("LSP router is closed")
 type routerCloseOwner struct {
 	provider                *Provider
 	spec, workspace, reason string
+	done                    chan struct{} // idle retirement has joined the old provider
+}
+
+// idleCloseDoneLocked reports a detached idle owner that still holds this key.
+// The caller must drop mu before waiting for that owner to finish.
+func (r *Router) idleCloseDoneLocked(key providerKey) <-chan struct{} {
+	for _, owner := range r.closeOwners {
+		if owner.spec == key.specName && owner.workspace == key.workspace && owner.done != nil {
+			return owner.done
+		}
+	}
+	return nil
 }
 
 // registerCloseLocked retains an owner after it leaves providers. Add is
@@ -19,6 +31,9 @@ func (r *Router) registerCloseLocked(p *Provider, spec, workspace, reason string
 		r.closeOwners = make(map[*Provider]routerCloseOwner)
 	}
 	owner := routerCloseOwner{provider: p, spec: spec, workspace: workspace, reason: reason}
+	if reason == "idle" {
+		owner.done = make(chan struct{})
+	}
 	r.closeOwners[p] = owner
 	r.closeWorkers.Add(1)
 	return owner, true
@@ -29,6 +44,9 @@ func (r *Router) finishClose(owner routerCloseOwner) {
 	err := r.closeTimedProvider(owner.provider, owner.spec, owner.workspace, owner.reason)
 	r.mu.Lock()
 	delete(r.closeOwners, owner.provider)
+	if owner.done != nil {
+		close(owner.done)
+	}
 	if r.closed && err != nil {
 		if r.closeErrors == nil {
 			r.closeErrors = make(map[*Provider]error)
@@ -45,6 +63,9 @@ func (r *Router) BeginClose() <-chan struct{} {
 	r.closeOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
+		if r.closeStarted != nil {
+			close(r.closeStarted)
+		}
 		r.closeDone = make(chan struct{})
 		if r.stopReaper != nil {
 			close(r.stopReaper)

@@ -936,12 +936,28 @@ type pendingSavings struct {
 	fullFile int64
 }
 
+// savingsToolKey carries the tool name a delegating handler wants its
+// delegate's observations booked under.
+type savingsToolKey struct{}
+
+// withSavingsTool names the ledger tool for observations booked through
+// recordPendingSavings on ctx, so a handler that delegates its retrieval
+// (export_context -> smart_context) is credited under the tool the caller
+// invoked rather than the delegate's.
+func withSavingsTool(ctx context.Context, tool string) context.Context {
+	return context.WithValue(ctx, savingsToolKey{}, tool)
+}
+
 func (s *Server) recordPendingSavings(ctx context.Context, pending []pendingSavings) {
 	if len(pending) == 0 {
 		return
 	}
 	stats := s.tokenStatsFor(ctx)
+	override, _ := ctx.Value(savingsToolKey{}).(string)
 	for _, obs := range pending {
+		if override != "" {
+			obs.tool = override
+		}
 		stats.creditFile(obs.absPath)
 		stats.record(s.savingsAttributionNode(obs.node), obs.tool, obs.returned, obs.fullFile)
 	}
@@ -1083,7 +1099,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Replay before reading the file: a landed edit has already consumed
 	// old_string, so an un-replayed retry would fail the match check with a
 	// confusing "not found" instead of returning the original result.
-	fingerprint := mutationFingerprint("edit_file", absPath, oldString, newString, strconv.FormatBool(replaceAll))
+	fingerprint := mutationFingerprint(mutationID, "edit_file", absPath, oldString, newString, strconv.FormatBool(replaceAll))
 	if replay, conflict, matched := s.replayMutationAfterPathRelease(ctx, mutationID, fingerprint, releaseMutation); matched {
 		if conflict != "" {
 			return mcp.NewToolResultError(conflict), nil
@@ -1134,33 +1150,11 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 			"old_string matches %d locations%s. Provide a larger fragment for uniqueness or pass replace_all=true.", count, hint)), nil
 	}
 
-	var newContent string
-	var replacements int
-	switch {
-	case matches.normalized:
-		// The CRLF<->LF fallback matched: splice the real byte spans and
-		// write new_string with each region's own line terminators so the
-		// edit never introduces mixed endings.
-		limit := 1
-		replacements = 1
-		if replaceAll {
-			limit = -1
-			replacements = count
-		}
-		newContent = spliceSpansEOL(fileStr, matches.spans, newString, limit)
-		if newContent == fileStr {
-			return mcp.NewToolResultError(
-				"old_string and new_string are identical after line-ending normalization"), nil
-		}
-	case replaceAll:
-		newContent = strings.ReplaceAll(fileStr, oldString, newString)
-		replacements = count
-	default:
-		newContent = strings.Replace(fileStr, oldString, newString, 1)
-		replacements = 1
+	newContentBytes := matches.replace(fileStr, newString)
+	if matches.normalized && string(newContentBytes) == fileStr {
+		return mcp.NewToolResultError(
+			"old_string and new_string are identical after line-ending normalization"), nil
 	}
-
-	newContentBytes := []byte(newContent)
 	newSHA := gitBlobSHA(newContentBytes)
 
 	allowParseErrors := req.GetBool("allow_parse_errors", false)
@@ -1182,10 +1176,10 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 			"path":          relPath,
 			"status":        "would_apply",
 			"dry_run":       true,
-			"replacements":  replacements,
+			"replacements":  count,
 			"bytes_written": len(newContentBytes),
 			"reindexed":     false,
-			"diff":          unifiedDiff(relPath, fileStr, newContent),
+			"diff":          unifiedDiff(relPath, fileStr, string(newContentBytes)),
 			"new_sha":       newSHA,
 		}
 		if matches.normalized {
@@ -1224,7 +1218,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	resp := map[string]any{
 		"path":          relPath,
 		"status":        "applied",
-		"replacements":  replacements,
+		"replacements":  count,
 		"bytes_written": len(newContentBytes),
 		"new_sha":       newSHA,
 	}
@@ -1282,7 +1276,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	// Idempotency runs under the path lock so a retry that races the original
 	// call waits for it and then sees a terminal record, rather than both
 	// deciding independently that they are the first.
-	fingerprint := mutationFingerprint("write_file", absPath, content)
+	fingerprint := mutationFingerprint(mutationID, "write_file", absPath, content)
 	if replay, conflict, matched := s.replayMutationAfterPathRelease(ctx, mutationID, fingerprint, releaseMutation); matched {
 		if conflict != "" {
 			return mcp.NewToolResultError(conflict), nil
@@ -1753,6 +1747,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		utf16Decoded      bool
 	)
 
+	grant, granted := s.fileGrant(ctx, req, rawPath)
 	if files := refViewFilesFor(ctx); files != nil {
 		// The view is a committed tree, so there is no file on disk to stat,
 		// hash or confine — the bytes come out of the object store and the
@@ -1773,6 +1768,18 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		// The URI stands in for the absolute path in the language probe: it
 		// carries the extension, and nothing can open it.
 		absPath = viewURI
+	} else if granted {
+		absPath, relPath = grant.Path, grant.node.FilePath
+		diskContent, physicalEvidence, err = grant.read(0)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		content, err = grant.currentContent(diskContent)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		servedFromOverlay = grant.overlay != nil
+		content, utf16Decoded = decodedSourceForRead(content)
 	} else if installedSkillPath(rawPath) {
 		// Gortex installs its own skills outside repository roots. Read those
 		// exact files without widening the resolver shared by mutation tools.
@@ -1875,6 +1882,24 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	releaseInteractiveRead = func() {}
 	originalBytes := len(content)
 	sourceHead := content[:min(512, len(content))]
+	allowSecrets := req.GetBool("allow_secrets", false)
+	secretsRedacted := false
+	grantConfigRedacted := false
+	if granted {
+		var red string
+		red, grantConfigRedacted = grant.redact(s, content, allowSecrets)
+		if physicalEvidenceRequested && servedFromOverlay && !allowSecrets {
+			disk, _ := decodedSourceForRead(diskContent)
+			_, grantConfigRedacted = grant.redact(s, disk, false)
+		}
+		if grantConfigRedacted && physicalEvidenceRequested {
+			return mcp.NewToolResultError("physical_evidence for redacted content requires allow_secrets=true"), nil
+		}
+		if red != string(content) {
+			content = []byte(red)
+			secretsRedacted = true
+		}
+	}
 
 	// Line-window: when offset/limit are given, return only that slice of
 	// the file's lines. This is the bounded-read path for large files — the
@@ -1893,17 +1918,17 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	var compressionSymbols []*graph.Node
 	var keptSymbols []string
 	var language string
-	if sourceRequestView(ctx) != nil {
+	if granted || sourceRequestView(ctx) != nil {
 		language = s.detectLanguageForContent(absPath, sourceHead)
 	} else {
 		language = s.detectLanguageForPath(ctx, absPath, relPath)
 	}
 	// Graph-dependent compression must use the same current file as its
 	// source bytes. Ordinary raw reads and unsupported eliders stay untouched.
-	if req.GetBool("compress_bodies", false) && req.GetString("keep", "") != "" && elide.IsSupported(language) && sourceRequestView(ctx) == nil && refViewFilesFor(ctx) == nil && !installedSkillPath(rawPath) {
+	if req.GetBool("compress_bodies", false) && req.GetString("keep", "") != "" && elide.IsSupported(language) && sourceRequestView(ctx) == nil && refViewFilesFor(ctx) == nil && !granted && !installedSkillPath(rawPath) {
 		ctx, err = s.ensureProjected(ctx, []string{relPath})
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 		if !servedFromOverlay {
 			var entry *projectionEntry
@@ -1975,9 +2000,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Withhold secret-shaped values from config / data-leaf files unless the
 	// caller explicitly opts out. Keys stay readable; only secret-shaped values
 	// are replaced.
-	secretsRedacted := false
-	allowSecrets := req.GetBool("allow_secrets", false)
-	if !isBinary {
+	if !granted && !isBinary {
 		if red, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(content)); did {
 			content = []byte(red)
 			secretsRedacted = true
@@ -1992,7 +2015,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// matters. An overlay buffer carrying secrets the file on disk does not is
 	// now allowed through, which is correct: the digest describes disk, and the
 	// overlay bytes are still redacted in the response.
-	if physicalEvidenceRequested && !allowSecrets {
+	if !granted && physicalEvidenceRequested && !allowSecrets {
 		if s.configLeafWouldRedact(language, relPath, string(diskContent)) {
 			return mcp.NewToolResultError("physical_evidence for redacted content requires allow_secrets=true"), nil
 		}
@@ -2114,7 +2137,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 	if secretsRedacted {
 		detail := "secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"
-		if !isConfigLeafContent(language, relPath, string(diskContent)) {
+		if !grantConfigRedacted && !isConfigLeafContent(language, relPath, string(diskContent)) {
 			detail = "credential-shaped values (private keys, provider tokens) in this file were withheld; pass allow_secrets:true to read them"
 		}
 		omissions = append(omissions, omission("secrets_withheld", detail))

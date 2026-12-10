@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -37,9 +38,71 @@ func writeCounterFields(prefix string, d store_sqlite.VFSIOSplit) []zap.Field {
 	return fields
 }
 
-type patchWriteLog struct{ split store_sqlite.VFSIOSplit }
+type derivedPatchWAL struct {
+	owned, interval int64
+	unavailable     string
+}
+
+func (mode incrementalPathMode) runDerivedPatchLap(g graph.Store, run func()) *derivedPatchWAL {
+	lap := mode.publication.beginDerivedPatchLap()
+	var result *derivedPatchWAL
+	if mode.traceDerivedWAL {
+		result = mode.measureDerivedPatchWAL(g, run)
+	} else {
+		run()
+	}
+	lap.endDerived()
+	return result
+}
+
+func (mode incrementalPathMode) measureDerivedPatchWAL(g graph.Store, run func()) *derivedPatchWAL {
+	// Reuse an observed edit's owner so a nested attribution cannot take its writes.
+	var owner, newOwner *store_sqlite.WriterAttribution
+	if stamps := mode.publication; stamps != nil {
+		stamps.mu.Lock()
+		if stamps.patchLaps != nil {
+			owner = stamps.patchLaps.writer.attribution
+		}
+		stamps.mu.Unlock()
+	}
+	if owner == nil {
+		store, _ := g.(*store_sqlite.Store)
+		newOwner = &store_sqlite.WriterAttribution{}
+		newOwner.BindStore(store)
+		owner = newOwner
+	}
+	before := owner.Snapshot()
+	if !before.Available {
+		run()
+		return &derivedPatchWAL{unavailable: before.Reason}
+	}
+	interval := store_sqlite.WriteMark()
+	store_sqlite.AttributeWriterWrites(newOwner, run)
+	writes := store_sqlite.WriteMark().Since(interval)
+	after := owner.Snapshot()
+	if !after.Available {
+		return &derivedPatchWAL{unavailable: after.Reason}
+	}
+	if before.OpenHolds != 0 || after.OpenHolds != 0 {
+		return &derivedPatchWAL{unavailable: "owned_hold_crosses_derived_boundary"}
+	}
+	return &derivedPatchWAL{owned: after.WALWriteBytes - before.WALWriteBytes, interval: writes.WALBytes()}
+}
+
+type patchWriteLog struct {
+	split   store_sqlite.VFSIOSplit
+	derived *derivedPatchWAL
+}
 
 func (m patchWriteLog) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	if d := m.derived; d != nil {
+		if d.unavailable == "" {
+			enc.AddInt64("derived_writer_wal_bytes", d.owned)
+			enc.AddInt64("derived_interval_wal_bytes", d.interval)
+		} else {
+			enc.AddString("derived_writer_wal_unavailable", d.unavailable)
+		}
+	}
 	for _, f := range writeCounterFields("", m.split) {
 		f.AddTo(enc)
 	}

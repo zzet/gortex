@@ -27,13 +27,15 @@ import (
 // resolve and cleared.
 
 // PriorBinding is the resolution a reference held before the save: the target
-// and the provenance the resolver stamped, plus the Meta entries resolution
-// added to the edge.
+// and the provenance stamped on it (origin, confidence and label, which a
+// semantic confirmation sets together), plus the Meta entries resolution added
+// to the edge.
 type PriorBinding struct {
-	To         string
-	Origin     string
-	Confidence float64
-	Meta       map[string]any
+	To              string
+	Origin          string
+	Confidence      float64
+	ConfidenceLabel string
+	Meta            map[string]any
 }
 
 // PriorBindingKey identifies a fresh unresolved edge: its source, kind, line
@@ -79,6 +81,7 @@ func (r *Resolver) carryPriorBindingsLocked(frontier *incrementalFileFrontier, s
 		edge.To = binding.To
 		edge.Origin = binding.Origin
 		edge.Confidence = binding.Confidence
+		edge.ConfidenceLabel = binding.ConfidenceLabel
 		if len(binding.Meta) > 0 {
 			if edge.Meta == nil {
 				edge.Meta = make(map[string]any, len(binding.Meta))
@@ -118,7 +121,7 @@ func (r *Resolver) takeCarriedReindexes() ([]graph.EdgeReindex, []reindexJob) {
 
 func (r *Resolver) priorBindingFor(edge *graph.Edge) (PriorBinding, bool) {
 	// An edit can add a shadow while the call keeps its line and spelling.
-	if edge == nil || !graph.IsUnresolvedTarget(edge.To) || edge.Meta[graph.JSLexicalBindingMeta] != nil || r.incrementalSkipped(edge) {
+	if edge == nil || !graph.IsUnresolvedTarget(edge.To) || jsCallHasScopeEvidence(edge) || r.incrementalSkipped(edge) {
 		return PriorBinding{}, false
 	}
 	binding, ok := r.priorBindings[PriorBindingKey(edge.From, edge.Kind, edge.Line, edge.To)]

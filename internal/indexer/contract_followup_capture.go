@@ -420,7 +420,7 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 		if closeErr != nil {
 			return nil, closeErr
 		}
-		return newTransformPipeline(configs[file.RepoPrefix].Transforms, options.Registry, options.Logger).run(rel, raw), ctx.Err()
+		return newTransformPipeline(configs[file.RepoPrefix].Transforms, options.Registry, options.Logger).withCppIgnoreMacros(configs[file.RepoPrefix].CppIgnoreMacros).run(rel, raw), ctx.Err()
 	}
 	read := func(ctx context.Context, file ContractFollowupFile) (ContractAcceptedSource, error) {
 		accepted, err := readDisk(ctx, file)
@@ -871,6 +871,13 @@ func readContractFollowupSeeds(ctx context.Context, reader graph.Reader, handles
 	if reader == nil || nativeReader && native == nil {
 		return nil, nil, false, graph.ErrContractProjectionUnsupported
 	}
+	// The physical seed-node transaction scans candidate metadata before
+	// hydration. Give it background capacity while retaining the selected
+	// reader for DI edges and the final visibility check.
+	nodeReadCtx := ctx
+	if ctx != nil {
+		nodeReadCtx = graph.WithBackgroundReadPool(ctx)
+	}
 	// Witness handles include positive namespace absence for companions whose
 	// selected core is still primary. Only the selected reader certifies that
 	// no composition masks or checked wrapper fence must be applied.
@@ -879,7 +886,7 @@ func readContractFollowupSeeds(ctx context.Context, reader graph.Reader, handles
 		if err != nil {
 			return nil, nil, false, err
 		}
-		nodes, err := native.ContractSeedNodesContext(ctx, repo)
+		nodes, err := native.WithReadContext(nodeReadCtx).ContractSeedNodesContext(ctx, repo)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -907,7 +914,7 @@ func readContractFollowupSeeds(ctx context.Context, reader graph.Reader, handles
 	}
 	ids := make(map[string]bool)
 	for _, handle := range handles {
-		nodes, e := handle.ContractSeedNodesContext(ctx, repo)
+		nodes, e := handle.WithReadContext(nodeReadCtx).ContractSeedNodesContext(ctx, repo)
 		if e != nil {
 			return nil, nil, false, e
 		}

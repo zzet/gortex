@@ -126,6 +126,8 @@ const (
 	ErrTimeout = "timeout"
 	// ErrTrackConfigPersistence means the live track could not be saved to disk.
 	ErrTrackConfigPersistence = "track_config_persistence"
+	// ErrTrackStoreSpace means the database volume was exhausted before indexing.
+	ErrTrackStoreSpace = "track_store_space"
 )
 
 // ControlRequest is the envelope for every message sent in ModeControl.
@@ -325,6 +327,16 @@ type ProbeResponse struct {
 	// deciding whether to trust a graph answer wants Ready.
 	Ready    bool `json:"ready"`
 	Enriched bool `json:"enriched"`
+	// WarmupIncomplete reports a warmup whose startup resolve failed: Ready,
+	// but references may be incomplete until a retry of the failed catch-up
+	// succeeds (Enriched then follows). WarmupIncompleteReason is the short
+	// client-facing reason, retry state included.
+	WarmupIncomplete       bool   `json:"warmup_incomplete,omitempty"`
+	WarmupIncompleteReason string `json:"warmup_incomplete_reason,omitempty"`
+	// EnrichmentPartial, when set, says why an enriched warmup's semantic
+	// enrichment did not cover every repository (for example a provider that
+	// hit its time budget). References are complete; the pass reruns later.
+	EnrichmentPartial string `json:"enrichment_partial,omitempty"`
 	// TrackedRepos carries identity only — path, prefix, and the workspace
 	// grouping. No counts, no byte estimates, and no on-disk liveness stat:
 	// each of those is a scan, and identity is what a scope decision needs.
@@ -447,6 +459,17 @@ type StatusResponse struct {
 	// still false. EnrichSeconds records the full warmup duration.
 	EnrichmentComplete bool  `json:"enrichment_complete"`
 	EnrichSeconds      int64 `json:"enrich_seconds,omitempty"`
+	// WarmupIncomplete is true when a startup resolve pass failed. The daemon
+	// stays Ready, but references may be incomplete; the failed catch-up is
+	// retried with backoff, and EnrichmentComplete flips when a retry
+	// succeeds. WarmupIncompleteReason is the short client-facing reason,
+	// retry state included; the daemon log names the failure.
+	WarmupIncomplete       bool   `json:"warmup_incomplete,omitempty"`
+	WarmupIncompleteReason string `json:"warmup_incomplete_reason,omitempty"`
+	// EnrichmentPartial, when set, says why an enriched warmup's semantic
+	// enrichment did not cover every repository (for example a provider that
+	// hit its time budget). References are complete; the pass reruns later.
+	EnrichmentPartial string `json:"enrichment_partial,omitempty"`
 
 	// Enrichment reports live semantic-enrichment progress (repos
 	// finished vs total, and the in-flight pass) so a client sees a
@@ -588,6 +611,16 @@ type StorageStatus struct {
 	// whether NodeCount/EdgeCount read them, and — on an exact status only —
 	// the drift check against a recount.
 	RowCounters *RowCounterStatus `json:"row_counters,omitempty"`
+
+	// SymbolSearchErrors reports cumulative failures for the shared search store.
+	SymbolSearchErrors *SymbolSearchErrorStatus `json:"symbol_search_errors,omitempty"`
+}
+
+// SymbolSearchErrorStatus separates request cancellation from storage faults.
+type SymbolSearchErrorStatus struct {
+	Busy      uint64 `json:"busy"`
+	Fatal     uint64 `json:"fatal"`
+	Cancelled uint64 `json:"cancelled"`
 }
 
 // RowCounterStatus reports the per-generation row counters. Checked is set
@@ -1083,6 +1116,9 @@ type SearchSymbolsResult struct {
 const (
 	// ProbeViewBase is the indexed corpus: the answer for a dedicated
 	// checkout, for the family primary, and for any path no checkout owns.
+	// A dedicated checkout is indexed into its own corpus under its own
+	// repo prefix, so an exact base answer for it reads that checkout's
+	// tree (see ProbeView.Exact).
 	ProbeViewBase = "base"
 	// ProbeViewWorktree is an automatic checkout's composed view — the
 	// primary's corpus with that working copy's routed generations on top.
@@ -1108,6 +1144,17 @@ const (
 // Exact is the honesty bit: false says the answer came from somewhere other
 // than the path's own view, and FallbackReason says why. A consumer must
 // never present a fallback answer as if the path's own graph produced it.
+//
+// Exact=true says the answer came from the corpus that is the path's own.
+// For a dedicated checkout that is the checkout's own corpus, which holds
+// its uncommitted edits once its watcher has indexed them. Exact does not
+// promise freshness: edits that are not indexed yet are not in the answer.
+//
+// An exact base answer with an empty RepoPrefix names no corpus. It is the
+// answer for a path no tracked repo claims, and for a ready dedicated
+// checkout whose graph has no row yet. No other view is more the path's own,
+// so the answer is exact, but there is no repo to clamp a search to, and a
+// path-scoped symbol probe returns no hits for it.
 type ProbeView struct {
 	Kind       string `json:"kind"`
 	CheckoutID string `json:"checkout_id,omitempty"`

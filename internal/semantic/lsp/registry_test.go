@@ -208,6 +208,62 @@ func TestPyreflyAndTsgoSpecs(t *testing.T) {
 	}
 }
 
+// TestTySpec verifies Astral's ty is registered as a Python server
+// started with `ty server`, contributed to the default provider list, and
+// ranked behind pyright and pyrefly so existing routing is unchanged.
+func TestTySpec(t *testing.T) {
+	ty := SpecByName("ty")
+	if ty == nil {
+		t.Fatal("ty spec not registered")
+	}
+	if ty.Command != "ty" || len(ty.Args) != 1 || ty.Args[0] != "server" {
+		t.Errorf("ty invocation: %s %v, want ty [server]", ty.Command, ty.Args)
+	}
+	if len(ty.Languages) != 1 || ty.Languages[0] != "python" {
+		t.Errorf("ty should cover python only, got %v", ty.Languages)
+	}
+	for _, ext := range []string{".py", ".pyi"} {
+		if ty.LanguageIDs[ext] != "python" {
+			t.Errorf("ty languageId for %s = %q, want python", ext, ty.LanguageIDs[ext])
+		}
+	}
+	// ty runs no project code, so it is on without a build trust opt-in,
+	// as pyright is; pyrefly, which runs the project's interpreter, is not.
+	if gatesBuild(ty) || ty.TrustBuildEnv != "" {
+		t.Errorf("ty must not be build gated: TrustBuildEnv %q, gated %v", ty.TrustBuildEnv, gatesBuild(ty))
+	}
+	if reason, refused := NewProviderFromSpec(ty, nil).buildTrustRefusal(t.TempDir(), ""); refused {
+		t.Errorf("ty refused without an opt-in: %s", reason)
+	}
+	for _, other := range []string{"pyright", "pyrefly"} {
+		s := SpecByName(other)
+		if s == nil || s.Priority >= ty.Priority {
+			t.Errorf("%s (%v) must outrank ty (prio %d)", other, s, ty.Priority)
+		}
+	}
+	found := false
+	for _, s := range SpecsForExtension(".py") {
+		if s.Name == "ty" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("ty missing from the .py candidates")
+	}
+	have := false
+	for _, p := range semantic.DefaultConfig().Providers {
+		if p.Name == "ty" {
+			have = true
+			if p.Command != "ty" || p.Priority != ty.Priority {
+				t.Errorf("ty default provider: command %q prio %d", p.Command, p.Priority)
+			}
+		}
+	}
+	if !have {
+		t.Error("ty missing from DefaultConfig providers")
+	}
+}
+
 // TestSpecForExtensionPrefersInstalledPriorityWinner pins the
 // multi-spec extension ladder: the highest-priority spec whose binary
 // is installed wins, and the priority winner is reported when none is.
@@ -246,6 +302,126 @@ func TestSpecForExtensionPrefersInstalledPriorityWinner(t *testing.T) {
 		stubInstalledCommands(t, "pyrefly")
 		if s := SpecForExtension(".py"); s == nil || s.Name != "pyrefly" {
 			t.Errorf(".py with only pyrefly: got %v, want pyrefly", s)
+		}
+	})
+	t.Run("python default unchanged when ty is also installed", func(t *testing.T) {
+		stubInstalledCommands(t, "pyright-langserver", "pyrefly", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyright" {
+			t.Errorf(".py with all three installed: got %v, want pyright", s)
+		}
+	})
+	t.Run("trusted pyrefly keeps outranking ty", func(t *testing.T) {
+		clearBuildTrustEnv(t)
+		t.Setenv(PyreflyTrustBuildEnv, "1")
+		stubInstalledCommands(t, "pyrefly", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyrefly" {
+			t.Errorf(".py with trusted pyrefly and ty: got %v, want pyrefly", s)
+		}
+	})
+	t.Run("pyrefly trusted for every build keeps outranking ty", func(t *testing.T) {
+		clearBuildTrustEnv(t)
+		t.Setenv(TrustAllBuildsEnv, "1")
+		stubInstalledCommands(t, "pyrefly", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyrefly" {
+			t.Errorf(".py with pyrefly trusted by %s and ty: got %v, want pyrefly", TrustAllBuildsEnv, s)
+		}
+	})
+	t.Run("pyrefly trusted in the user config keeps outranking ty", func(t *testing.T) {
+		trustInUserConfig(t, clearBuildTrustEnv(t), "    global: [pyrefly]\n")
+		stubInstalledCommands(t, "pyrefly", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyrefly" {
+			t.Errorf(".py with pyrefly trusted globally and ty: got %v, want pyrefly", s)
+		}
+	})
+	t.Run("untrusted pyrefly falls through to ty", func(t *testing.T) {
+		clearBuildTrustEnv(t)
+		stubInstalledCommands(t, "pyrefly", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "ty" {
+			t.Errorf(".py with untrusted pyrefly and ty: got %v, want ty", s)
+		}
+	})
+	t.Run("untrusted pyrefly alone is still reported", func(t *testing.T) {
+		clearBuildTrustEnv(t)
+		stubInstalledCommands(t, "pyrefly")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyrefly" {
+			t.Errorf(".py with only untrusted pyrefly: got %v, want pyrefly, whose start reports why it is off", s)
+		}
+	})
+	t.Run("python falls back to ty when pyright and pyrefly missing", func(t *testing.T) {
+		stubInstalledCommands(t, "ty")
+		if s := SpecForExtension(".pyi"); s == nil || s.Name != "ty" {
+			t.Errorf(".pyi with only ty: got %v, want ty", s)
+		}
+	})
+	t.Run("pyright alternates still outrank ty", func(t *testing.T) {
+		stubInstalledCommands(t, "jedi-language-server", "ty")
+		if s := SpecForExtension(".py"); s == nil || s.Name != "pyright" {
+			t.Errorf(".py with jedi-language-server and ty: got %v, want pyright (via its alternate)", s)
+		}
+	})
+}
+
+// TestPreferredSpecSkipsRefusedServerInAnyOrder pins that the walk
+// depends only on the ladder order: an untrusted build-running server is
+// passed over wherever it sits, and trusted it keeps its place.
+func TestPreferredSpecSkipsRefusedServerInAnyOrder(t *testing.T) {
+	pyright, pyrefly, ty := SpecByName("pyright"), SpecByName("pyrefly"), SpecByName("ty")
+	all := func(*ServerSpec) bool { return true }
+	names := func(specs ...*ServerSpec) []string {
+		out := make([]string, len(specs))
+		for i, s := range specs {
+			out[i] = s.Name
+		}
+		return out
+	}
+	ladders := []struct {
+		specs     []*ServerSpec
+		untrusted string
+		trusted   string
+	}{
+		{[]*ServerSpec{pyright, pyrefly, ty}, "pyright", "pyright"},
+		{[]*ServerSpec{pyrefly, ty, pyright}, "ty", "pyrefly"},
+		{[]*ServerSpec{ty, pyrefly, pyright}, "ty", "ty"},
+		{[]*ServerSpec{pyrefly, pyright, ty}, "pyright", "pyrefly"},
+	}
+	for _, l := range ladders {
+		t.Run(strings.Join(names(l.specs...), ","), func(t *testing.T) {
+			clearBuildTrustEnv(t)
+			if got := PreferredSpec(l.specs, "", all); got.Name != l.untrusted {
+				t.Errorf("untrusted pyrefly: got %s, want %s", got.Name, l.untrusted)
+			}
+			t.Setenv(PyreflyTrustBuildEnv, "1")
+			if got := PreferredSpec(l.specs, "", all); got.Name != l.trusted {
+				t.Errorf("trusted pyrefly: got %s, want %s", got.Name, l.trusted)
+			}
+		})
+	}
+
+	t.Run("project trust counts only under its root", func(t *testing.T) {
+		cfg := clearBuildTrustEnv(t)
+		trusted, other := t.TempDir(), t.TempDir()
+		trustInUserConfig(t, cfg, "    projects:\n      - root: "+trusted+"\n        servers: [pyrefly]\n")
+		ladder := []*ServerSpec{pyrefly, ty}
+		if got := PreferredSpec(ladder, trusted, all); got.Name != "pyrefly" {
+			t.Errorf("trusted project: got %s, want pyrefly", got.Name)
+		}
+		if got := PreferredSpec(ladder, other, all); got.Name != "ty" {
+			t.Errorf("other project: got %s, want ty", got.Name)
+		}
+	})
+
+	t.Run("missing and refused fall back in order", func(t *testing.T) {
+		clearBuildTrustEnv(t)
+		none := func(*ServerSpec) bool { return false }
+		if got := PreferredSpec([]*ServerSpec{pyright, pyrefly, ty}, "", none); got.Name != "pyright" {
+			t.Errorf("nothing installed: got %s, want the priority winner pyright", got.Name)
+		}
+		onlyPyrefly := func(s *ServerSpec) bool { return s == pyrefly }
+		if got := PreferredSpec([]*ServerSpec{pyright, pyrefly, ty}, "", onlyPyrefly); got.Name != "pyrefly" {
+			t.Errorf("only refused pyrefly installed: got %s, want pyrefly", got.Name)
+		}
+		if PreferredSpec(nil, "", all) != nil {
+			t.Error("empty ladder must return nil")
 		}
 	})
 }

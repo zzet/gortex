@@ -2504,7 +2504,10 @@ func (s *Server) handleFindDeadCode(ctx context.Context, req mcp.CallToolRequest
 			return nil, err
 		}
 	}
-	entries := analysis.FindDeadCode(graph.BindReadContext(reader, ctx), processes, nil, opts)
+	// Give the paged candidate walk its own reader class. The selected view
+	// and request deadline still belong to this request.
+	walkCtx := graph.WithBackgroundReadPool(ctx)
+	entries := analysis.FindDeadCode(graph.BindReadContext(reader, walkCtx), processes, nil, opts)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2664,18 +2667,12 @@ func (s *Server) handleFindHotspots(ctx context.Context, req mcp.CallToolRequest
 	// which rows are VISIBLE to the session; it does not change which corpus
 	// they were computed over.
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
+	// Explicit thresholds also need the community partition to score crossings.
+	if pending := s.ensureAnalysis(); !pending.Ready {
+		return s.respondJSONOrTOON(ctx, req, analysisPendingPayload(pending, "hotspots"))
+	}
 	var entries []analysis.HotspotEntry
 	if threshold == 0 {
-		// getHotspots serves the cached ranking, which does not exist
-		// until the first RunAnalysis pass lands (analysisEpoch == 0
-		// until then, and ensureHotspots fails closed with nil). Gating
-		// on the on-demand pass keeps this handler aligned with the
-		// sibling communities/processes handlers: before the pass the
-		// caller gets analysis_pending with a retry hint instead of an
-		// empty ranking indistinguishable from "no hotspots".
-		if pending := s.ensureAnalysis(); !pending.Ready {
-			return s.respondJSONOrTOON(ctx, req, analysisPendingPayload(pending, "hotspots"))
-		}
 		entries = s.getHotspots()
 	} else {
 		entries = analysis.FindHotspots(graph.BindReadContext(s.graph, ctx), s.getCommunities(), threshold)
@@ -3568,15 +3565,24 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	if s.semanticMgr != nil {
 		enrichStatuses = s.semanticMgr.EnrichmentStatuses()
 	}
-	enrichmentIncomplete := false
+	// A pass partial only because its server kept cancelling requests with
+	// ContentModified (bound_reason content_modified) finished inside its
+	// deadline, so the timeout advice is given only when some incomplete
+	// pass was cut, abandoned or failed for another reason.
+	enrichmentIncomplete, timeoutMayHelp := false, false
 	for _, st := range enrichStatuses {
 		if st.State == semantic.EnrichStatePartial || st.State == semantic.EnrichStateAbandoned || st.State == semantic.EnrichStateFailed {
 			enrichmentIncomplete = true
-			break
+			if st.BoundReason != semantic.EnrichBoundContentModified {
+				timeoutMayHelp = true
+			}
 		}
 	}
 	if enrichmentIncomplete {
 		msg := "Semantic enrichment did not complete for at least one repo/provider (see semantic_enrichment) — LSP-tier edges may be missing and tier-filtered queries (e.g. find_usages min_tier=lsp_resolved) may under-report. Re-run enrichment (reindex_repository) or raise GORTEX_LSP_ENRICH_TIMEOUT."
+		if !timeoutMayHelp {
+			msg = "Semantic enrichment did not complete for at least one repo/provider (see semantic_enrichment): the language server cancelled some requests with ContentModified and never answered them (bound_reason content_modified), so LSP-tier edges may be missing and tier-filtered queries (e.g. find_usages min_tier=lsp_resolved) may under-report. The pass finished inside its deadline, so raising GORTEX_LSP_ENRICH_TIMEOUT does not help; re-run enrichment (reindex_repository)."
+		}
 		if recommendation == "" {
 			recommendation = msg
 		} else {
@@ -3586,10 +3592,11 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 
 	// Degraded providers split by whether the pass still landed work.
 	//
-	// REDUCED is the shape this concept was written for: a clangd pass with no
-	// compile_commands.json runs reference confirmation only. Edges still land,
-	// so it is a genuine partial success — semantic_enrichment_ok stays true
-	// and the remediation points at the compilation database.
+	// REDUCED is a pass that still landed edges, a genuine partial success:
+	// semantic_enrichment_ok stays true. For lsp-clangd with no
+	// compile_commands.json (reference confirmation only) the remediation
+	// points at the compilation database; any other provider (go-types with
+	// packages that failed to load) reports its own reason.
 	//
 	// INERT is different in kind: the provider degraded and landed nothing at
 	// all — no edges, no nodes, no symbols. For that language the semantic tier
@@ -3598,7 +3605,7 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	// is full of. It counts as incomplete, and it reports the provider's own
 	// reason rather than a canned compilation-database remediation that may not
 	// even name the right toolchain.
-	var reducedProviders, inertProviders, inertReasons []string
+	var reducedProviders, reducedReasons, inertProviders, inertReasons []string
 	for _, st := range enrichStatuses {
 		if !st.Degraded {
 			continue
@@ -3610,14 +3617,31 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 		// module gate exists to skip cheaply. Only a language actually present
 		// in the graph can be under-enriched, so only that can lower health.
 		presentInGraph := st.Language != "" && stats.ByLanguage[st.Language] > 0
-		if landed == 0 && presentInGraph {
+		// An unresponsive server landed nothing whatever the counters say:
+		// SymbolsCovered is pre-seeded with symbols an earlier pass stamped.
+		if (landed == 0 || st.Unresponsive) && presentInGraph {
 			inertProviders = append(inertProviders, label)
 			if st.DegradedReason != "" {
 				inertReasons = append(inertReasons, label+": "+st.DegradedReason)
 			}
 			continue
 		}
+		if landed == 0 {
+			continue // a language the graph does not hold: nothing to report
+		}
+		if st.Provider != "lsp-clangd" {
+			reducedReasons = append(reducedReasons, label+": "+cmp.Or(st.DegradedReason, "no reason reported"))
+			continue
+		}
 		reducedProviders = append(reducedProviders, label)
+	}
+	if len(reducedReasons) > 0 {
+		msg := "Semantic enrichment ran degraded but still landed edges — reported reason — " + strings.Join(reducedReasons, "; ") + "."
+		if recommendation == "" {
+			recommendation = msg
+		} else {
+			recommendation = msg + " " + recommendation
+		}
 	}
 	if len(reducedProviders) > 0 {
 		msg := "Semantic enrichment ran in degraded (reference-confirmation-only) mode for " + strings.Join(reducedProviders, ", ") + " because no compilation database was found — hover types and call/type-hierarchy edges were skipped. Generate compile_commands.json (cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON, bear -- make, or meson) at the repo root, then reindex_repository."
@@ -4976,7 +5000,8 @@ func (s *Server) handleExportContext(ctx context.Context, req mcp.CallToolReques
 	innerArgs["format"] = "json"
 	smartReq.Params.Arguments = innerArgs
 
-	smartResult, err := s.handleSmartContext(ctx, smartReq)
+	// Book the delegate's savings under export_context, the tool the caller invoked.
+	smartResult, err := s.handleSmartContext(withSavingsTool(ctx, "export_context"), smartReq)
 	if err != nil {
 		return nil, err
 	}

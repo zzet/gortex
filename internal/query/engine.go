@@ -606,11 +606,16 @@ func (e *Engine) GatherSymbolCandidates(query string, limit int, opts QueryOptio
 // A canceled request never starts another backend, vector, refill, or fallback
 // operation. Legacy callers retain the background-context behavior above.
 func (e *Engine) GatherSymbolCandidatesContext(ctx context.Context, query string, limit int, opts QueryOptions, rctx *rerank.Context) []*rerank.Candidate {
+	candidates, _ := e.gatherSymbolCandidatesContextErr(ctx, query, limit, opts, rctx, false)
+	return candidates
+}
+
+func (e *Engine) gatherSymbolCandidatesContextErr(ctx context.Context, query string, limit int, opts QueryOptions, rctx *rerank.Context, strictReadErrors bool) ([]*rerank.Candidate, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	if limit <= 0 {
 		limit = 20
@@ -623,18 +628,35 @@ func (e *Engine) GatherSymbolCandidatesContext(ctx context.Context, query string
 	}
 
 	var cands []*rerank.Candidate
-	if s := e.getSearch(); s != nil && e.backendHasCorpus(s) {
+	backend := e.getSearch()
+	hasCorpus, err := e.backendHasCorpus(ctx, backend)
+	if err != nil {
+		return nil, err
+	}
+	if hasCorpus {
 		// The backend lanes size themselves: a lane that applies the scope in
 		// its own query needs no post-filter slack.
-		cands = e.gatherBackendCandidates(ctx, query, limit, opts, gatherCtx)
+		cands, err = e.gatherBackendCandidatesErr(ctx, query, limit, opts, gatherCtx, strictReadErrors)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		start := time.Now()
-		nodes := e.searchSubstringScoped(ctx, query, fetchLimit, opts)
+		var nodes []*graph.Node
+		if strictReadErrors {
+			var err error
+			nodes, err = e.searchSubstringScopedErr(graph.WithSymbolSearchRead(ctx), query, fetchLimit, opts)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			nodes = e.searchSubstringScoped(ctx, query, fetchLimit, opts)
+		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if opts.SearchTimings != nil {
 			opts.SearchTimings.FallbackMS += time.Since(start).Milliseconds()
@@ -657,7 +679,7 @@ func (e *Engine) GatherSymbolCandidatesContext(ctx context.Context, query string
 	}
 
 	crossRepoRerank(cands)
-	return cands
+	return cands, nil
 }
 
 // scopeFetchLimit over-fetches a lane whose results are filtered to the
@@ -690,21 +712,34 @@ func (e *Engine) SearchSymbolsRanked(query string, limit int, opts QueryOptions,
 // SearchSymbolsRankedContext is SearchSymbolsRanked with request cancellation
 // propagated through candidate gathering and each post-gather ranking stage.
 func (e *Engine) SearchSymbolsRankedContext(ctx context.Context, query string, limit int, opts QueryOptions, rctx *rerank.Context) []*rerank.Candidate {
+	candidates, _ := e.searchSymbolsRankedContext(ctx, query, limit, opts, rctx, false)
+	return candidates
+}
+
+// SearchSymbolsRankedContextErr returns retrieval failures before publishing candidates.
+func (e *Engine) SearchSymbolsRankedContextErr(ctx context.Context, query string, limit int, opts QueryOptions, rctx *rerank.Context) ([]*rerank.Candidate, error) {
+	return e.searchSymbolsRankedContext(ctx, query, limit, opts, rctx, true)
+}
+
+func (e *Engine) searchSymbolsRankedContext(ctx context.Context, query string, limit int, opts QueryOptions, rctx *rerank.Context, strictReadErrors bool) ([]*rerank.Candidate, error) {
 	ctx = liveRequestContext(ctx)
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	if limit <= 0 {
 		limit = 20
 	}
-	cands := e.GatherSymbolCandidatesContext(ctx, query, limit, opts, rctx)
+	cands, err := e.gatherSymbolCandidatesContextErr(ctx, query, limit, opts, rctx, strictReadErrors)
+	if err != nil {
+		return nil, err
+	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 
 	if e.rerank != nil && !opts.SkipInnerRerank {
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		rerankCtx := rctx
 		if rerankCtx == nil {
@@ -731,7 +766,7 @@ func (e *Engine) SearchSymbolsRankedContext(ctx context.Context, query string, l
 		rerankStart := time.Now()
 		e.rerank.Rerank(query, cands, rerankCtx)
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if opts.SearchTimings != nil {
 			opts.SearchTimings.EngineRerankMS += time.Since(rerankStart).Milliseconds()
@@ -746,22 +781,22 @@ func (e *Engine) SearchSymbolsRankedContext(ctx context.Context, query string, l
 		// channel is inactive, so a text-only search is unaffected.
 		if opts.CosineRerank {
 			if ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 			cands = e.RefineByCosine(query, cands, opts.CosineTopN)
 			if ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 		}
 	}
 
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	if len(cands) > limit {
 		cands = cands[:limit]
 	}
-	return cands
+	return cands, nil
 }
 
 // RefineByCosine runs the post-rerank cosine refinement against the
@@ -818,22 +853,22 @@ func (e *Engine) SearchSymbolsScoped(query string, limit int, opts QueryOptions)
 // authoritative disk corpus size rides DocCount when the backend
 // exposes it (the SymbolSearcherBackend chain does); a positive
 // answer is memoised — see Engine.corpusSeen.
-func (e *Engine) backendHasCorpus(s search.Backend) bool {
+func (e *Engine) backendHasCorpus(ctx context.Context, backend search.Backend) (bool, error) {
+	if backend == nil {
+		return false, nil
+	}
 	if e.corpusSeen != nil && e.corpusSeen.Load() {
-		return true
+		return true, nil
 	}
-	has := false
-	if s.Count() > 0 {
-		has = true
-	} else if dc, ok := s.(search.DocCounter); ok {
-		if n, known := dc.DocCount(); known && n > 0 {
-			has = true
-		}
+	count, err := search.CountContextErr(ctx, backend)
+	if err != nil {
+		return false, err
 	}
+	has := count > 0
 	if has && e.corpusSeen != nil {
 		e.corpusSeen.Store(true)
 	}
-	return has
+	return has, nil
 }
 
 // repoAllowList flattens a RepoAllow set into a sorted slice for the
@@ -871,14 +906,23 @@ func repoAllowList(allow map[string]bool) []string {
 // engine→rerank boundary crossings; the GetNodesByIDs cost goes
 // away entirely for the BM25 hits.
 func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limit int, opts QueryOptions, rctx *rerank.Context) []*rerank.Candidate {
+	candidates, _ := e.gatherBackendCandidatesErr(ctx, query, limit, opts, rctx, false)
+	return candidates
+}
+
+func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, limit int, opts QueryOptions, rctx *rerank.Context, strictReadErrors bool) ([]*rerank.Candidate, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	backend := e.getSearch()
 	timings := opts.SearchTimings
+	readCtx := ctx
+	if strictReadErrors {
+		readCtx = graph.WithSymbolSearchRead(ctx)
+	}
 
 	// A composed view is answered corpus by corpus: the backend below
 	// covers the indexed corpus, and viewTextCandidates queries each
@@ -933,6 +977,9 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 	if _, ok := backend.(search.ContextSymbolBundleSearcherBackend); ok {
 		bundleCapable = true
 	}
+	if _, ok := backend.(search.ContextBundleSearchErrorBackend); ok {
+		bundleCapable = true
+	}
 	// A stack that does not compose the indexed corpus is enumerated from its
 	// own generations alone: skip every base-corpus lane (bundles, channels,
 	// the base refill below).
@@ -963,8 +1010,11 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 		bundles := answer.bundles
 		scopedAnswered := answer.authoritative && len(repoAllowList(opts.RepoAllow)) > 0
 		bundleHandled = answer.authoritative
+		if answer.err != nil {
+			return nil, answer.err
+		}
 		if answer.failed || ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if timings != nil {
 			timings.BundleMS += time.Since(bundleStart).Milliseconds()
@@ -1021,7 +1071,7 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 			var stats search.ChannelTimings
 			vectorIDs, stats = requestVectorChannel(ctx, backend, query, fetchLimit*2)
 			if ctx.Err() != nil {
-				return nil
+				return nil, ctx.Err()
 			}
 			if timings != nil {
 				timings.EmbedMS += stats.EmbedMS
@@ -1034,13 +1084,21 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 		switch {
 		case skipVectorChannel:
 			textStart := time.Now()
-			textResults = requestTextSearch(ctx, backend, query, fetchLimit*2)
+			var err error
+			textResults, err = requestTextSearchErr(ctx, backend, query, fetchLimit*2)
+			if err != nil {
+				return nil, err
+			}
 			if timings != nil {
 				timings.TextBackendMS += time.Since(textStart).Milliseconds()
 			}
 		default:
 			var stats search.ChannelTimings
-			textResults, vectorIDs, stats = requestSearchChannels(ctx, backend, query, fetchLimit*2)
+			var err error
+			textResults, vectorIDs, stats, err = requestSearchChannelsErr(ctx, backend, query, fetchLimit*2)
+			if err != nil {
+				return nil, err
+			}
 			if timings != nil {
 				timings.TextBackendMS += stats.TextMS
 				timings.EmbedMS += stats.EmbedMS
@@ -1048,7 +1106,7 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 			}
 		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 	}
 
@@ -1058,19 +1116,23 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 	// where every surviving candidate is resolved through the composed
 	// reader and anything the view hides falls out.
 	if viewLayered {
-		refillBase := viewBaseTextRefillContext(ctx, backend, query, repoAllowList(opts.RepoAllow))
+		refillBase := viewBaseTextRefillContextErr(ctx, backend, query, repoAllowList(opts.RepoAllow))
 		if skipBase {
 			refillBase = nil
 		}
-		textResults = e.viewTextCandidatesContext(
+		var err error
+		textResults, err = e.viewTextCandidatesContextErr(
 			ctx,
 			query,
 			fetchLimit*2,
 			textResults,
 			refillBase,
 		)
+		if err != nil {
+			return nil, err
+		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 	}
 
@@ -1100,12 +1162,15 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 		}
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	getNodesStart := time.Now()
-	nodeByID := e.g.GetNodesByIDs(idBatch)
+	nodeByID, err := e.searchNodesByIDs(readCtx, idBatch)
+	if err != nil {
+		return nil, err
+	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	if timings != nil {
 		timings.GetNodesMS += time.Since(getNodesStart).Milliseconds()
@@ -1159,7 +1224,7 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 	// requested width; the supplementary tiers below are a fill, not a
 	// boost.
 	if len(cands) >= laneLimit*2 {
-		return cands
+		return cands, nil
 	}
 
 	// Exact-name matches that BM25 might rank low — splice them in at
@@ -1168,14 +1233,31 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 	// match a literal Name (the combined-OR fan-out's concatenated bag
 	// of expansion terms, for example) — saves the query round-trip
 	// that would unconditionally return zero rows.
+	//
+	// Every declaration of the name is spliced, but only enough bindings
+	// (parameters, receivers, locals) to fill the lane: a common name such
+	// as err matches thousands of them, and loading and reranking them all
+	// cost hundreds of milliseconds for a list that keeps 60. A capped
+	// splice means the lane already has more exact matches than it can
+	// show, so the substring fallback below must not fire.
+	bindingsCapped := false
 	if !opts.SkipExactNameSplice {
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		findNameStart := time.Now()
-		nameMatches, err := graph.FindNodesByNameScopedContext(ctx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow})
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil
+		bindingLimit := max(minSplicedBindings, laneLimit-len(cands))
+		// The cap counts only bindings the lane can show: path and node
+		// filters run before it, or out-of-scope bindings fill the cap and
+		// suppress the fallback while the scoped list stays short.
+		filter := graph.NameBindingFilter{PathPrefixes: opts.SearchPathPrefixes, Accept: opts.SearchNodeFilter}
+		nameMatches, capped, err := graph.FindNodesByNameBindingCappedContext(readCtx, e.g, query, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow}, filter, bindingLimit)
+		bindingsCapped = capped
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil && (strictReadErrors || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return nil, err
 		}
 		for _, n := range nameMatches {
 			if n.Kind == graph.KindFile || n.Kind == graph.KindImport || !opts.searchAllows(n) {
@@ -1188,7 +1270,7 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 			cands = append(cands, &rerank.Candidate{Node: n, TextRank: len(textResults), VectorRank: -1})
 		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if timings != nil {
 			timings.FindNameMS += time.Since(findNameStart).Milliseconds()
@@ -1204,26 +1286,29 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 	// (10M+ symbols, hundreds of MB of nodes per query). We over-fetch
 	// by a small slack factor so dedup against existing cands still
 	// leaves room to fill `laneLimit`.
-	if len(cands) < laneLimit {
+	if len(cands) < laneLimit && !bindingsCapped {
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		fallbackStart := time.Now()
 		fetch := (laneLimit - len(cands)) * 2
 		if fetch < laneLimit {
 			fetch = laneLimit
 		}
-		subMatches, err := graph.FindNodesByNameContainingFilteredContext(ctx, e.g, query, fetch, graph.NameSearchFilter{
+		subMatches, err := graph.FindNodesByNameContainingFilteredContext(readCtx, e.g, query, fetch, graph.NameSearchFilter{
 			RepoAllow: opts.RepoAllow,
 			Accept: func(n *graph.Node) bool {
 				return n.Kind != graph.KindFile && n.Kind != graph.KindImport && opts.searchAllows(n)
 			},
 		})
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil && (strictReadErrors || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return nil, err
 		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		// Stable ordering — backends may return in catalog order, which
 		// is not a meaningful relevance signal here.
@@ -1242,17 +1327,22 @@ func (e *Engine) gatherBackendCandidates(ctx context.Context, query string, limi
 			}
 		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if timings != nil {
 			timings.FallbackMS += time.Since(fallbackStart).Milliseconds()
 		}
 	}
 
-	return cands
+	return cands, nil
 }
 
 const substringSearchPageSize = 256
+
+// minSplicedBindings is the fewest same-named bindings the exact-name splice
+// keeps when the lane is already full, so a name declared nowhere still
+// lists some of its parameters and locals next to the text hits.
+const minSplicedBindings = 10
 
 type substringCandidate struct {
 	id      string
@@ -1371,12 +1461,23 @@ func (e *Engine) scanSubstringCandidatesScoped(ctx context.Context, query, lower
 	return top, nil
 }
 
-func (e *Engine) hydrateSubstringCandidatesScoped(candidates []substringCandidate, query, lower string, limit int, opts QueryOptions) []*graph.Node {
+func (e *Engine) searchNodesByIDs(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
+	if graph.IsSymbolSearchRead(ctx) && len(ids) != 0 {
+		return graph.GetNodesByIDsContext(ctx, e.g, ids)
+	}
+	nodes := e.g.GetNodesByIDs(ids)
+	return nodes, ctx.Err()
+}
+
+func (e *Engine) hydrateSubstringCandidatesScoped(ctx context.Context, candidates []substringCandidate, query, lower string, limit int, opts QueryOptions) ([]*graph.Node, error) {
 	ids := make([]string, len(candidates))
 	for i := range candidates {
 		ids[i] = candidates[i].id
 	}
-	nodeByID := e.g.GetNodesByIDs(ids)
+	nodeByID, err := e.searchNodesByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
 
 	type hydratedCandidate struct {
 		node  *graph.Node
@@ -1410,7 +1511,7 @@ func (e *Engine) hydrateSubstringCandidatesScoped(candidates []substringCandidat
 	for i := range hydrated {
 		out[i] = hydrated[i].node
 	}
-	return out
+	return out, nil
 }
 
 func (e *Engine) searchSubstring(query string, limit int) []*graph.Node {
@@ -1418,35 +1519,43 @@ func (e *Engine) searchSubstring(query string, limit int) []*graph.Node {
 }
 
 func (e *Engine) searchSubstringScoped(ctx context.Context, query string, limit int, opts QueryOptions) []*graph.Node {
+	nodes, err := e.searchSubstringScopedErr(ctx, query, limit, opts)
+	if err != nil && ctx.Err() == nil {
+		panic(err)
+	}
+	return nodes
+}
+
+func (e *Engine) searchSubstringScopedErr(ctx context.Context, query string, limit int, opts QueryOptions) ([]*graph.Node, error) {
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
 	lower := strings.ToLower(query)
 	for attempt := 0; attempt < 2; attempt++ {
 		before, revisionKnown := nodeMutationRevision(e.g)
 		candidates, err := e.scanSubstringCandidatesScoped(ctx, query, lower, limit, opts)
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if err != nil {
-			// SearchSymbols cannot return an error. Preserve the Reader contract:
-			// unexpected storage failures must remain visible, not look like an
-			// ordinary empty result.
-			panic(err)
+			return nil, err
 		}
 		if attempt == 0 && nodeMutationChanged(e.g, before, revisionKnown) {
 			continue
 		}
-		out := e.hydrateSubstringCandidatesScoped(candidates, query, lower, limit, opts)
+		out, err := e.hydrateSubstringCandidatesScoped(ctx, candidates, query, lower, limit, opts)
+		if err != nil {
+			return nil, err
+		}
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
 		if attempt == 0 && nodeMutationChanged(e.g, before, revisionKnown) {
 			continue
 		}
-		return out
+		return out, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // SearchSymbolsInRepo performs full-text search filtered to a specific repository.

@@ -105,9 +105,23 @@ func TestWakeup_HotspotsHonoredWhenPresent(t *testing.T) {
 		sessions:   newSessionMap(),
 		toolScopes: newScopeRegistry(),
 	}
+	s.RunAnalysis()
 	text, _ := callWakeupHandler(t, s, map[string]any{})
 	assert.Contains(t, text, "**Load-bearing symbols.**")
 	assert.Contains(t, text, "hub")
+}
+
+func TestWakeupPendingRetrySurvivesTokenBudget(t *testing.T) {
+	for _, tokens := range []int{1, 35} {
+		s := newWakeupTestServer(t)
+		t.Cleanup(s.DrainBackground)
+		s.graph.AddNode(&graph.Node{ID: "new", Name: "New", Kind: graph.KindFunction, FilePath: "new.go"})
+		text, _ := callWakeupHandler(t, s, map[string]any{"max_tokens": float64(tokens)})
+		require.Contains(t, text, "Retry in 30s.")
+		if tokens == 35 {
+			require.Contains(t, text, "**Scale.**")
+		}
+	}
 }
 
 func TestWakeup_EntryPointsSurface(t *testing.T) {

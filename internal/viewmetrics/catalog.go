@@ -21,6 +21,13 @@ const (
 	GitWaitSeconds      = "gitcmd_wait_seconds"
 	GitWaitBucketsTotal = "gitcmd_wait_buckets_total"
 
+	// StoreReaderInUse is the current number of checked-out readers in a
+	// physical SQLite pool.
+	StoreReaderInUse = "store_reader_inuse"
+	// StoreReaderWaitSeconds records the count and total time of SQLite
+	// reader-pool capacity waits as sampled from database/sql.
+	StoreReaderWaitSeconds = "store_reader_wait_seconds"
+
 	// Dispatcher admission series have a fixed three-lane vocabulary. Queue
 	// bucket counters are disjoint upper bounds in milliseconds, not cumulative.
 	MCPDispatchInFlight                = "views_mcp_dispatch_in_flight"
@@ -67,6 +74,27 @@ const (
 	ViewBuildQueue = "views_build_queue"
 	// ViewBuildWaitSeconds is how long a queued caller waited for admission or cancellation.
 	ViewBuildWaitSeconds = "views_build_wait_seconds"
+	// ViewBuildWaitBucketsTotal is ViewBuildWaitSeconds' histogram, by
+	// priority: the status payload's build-wait p95 is read off it.
+	ViewBuildWaitBucketsTotal = "views_build_wait_buckets_total"
+
+	// MutationRouteWaitTotal counts source mutations that entered the wait
+	// for a rebuilding worktree route, by how the wait ended. Its sum is the
+	// number of edits that had to wait for their route at all.
+	MutationRouteWaitTotal = "views_mutation_route_wait_total"
+	// MutationRouteWaitSeconds is how long that wait lasted, and
+	// MutationRouteWaitBucketsTotal its histogram.
+	MutationRouteWaitSeconds      = "views_mutation_route_wait_seconds"
+	MutationRouteWaitBucketsTotal = "views_mutation_route_wait_buckets_total"
+
+	// RepositoryLaneWaitSeconds is how long a blocking admission waited for a
+	// repository's mutation lane, and RepositoryLaneHoldSeconds how long each
+	// tenant then held it, both by lane class. Their _buckets_total series are
+	// the histograms the status payload reads each p95 off.
+	RepositoryLaneWaitSeconds      = "views_repository_lane_wait_seconds"
+	RepositoryLaneWaitBucketsTotal = "views_repository_lane_wait_buckets_total"
+	RepositoryLaneHoldSeconds      = "views_repository_lane_hold_seconds"
+	RepositoryLaneHoldBucketsTotal = "views_repository_lane_hold_buckets_total"
 	// Coordinators is how many checkout coordinators the registry holds. A
 	// coordinator a transition is driving a rebuild with is running and not
 	// registered; the administrative surfaces count those, this level does not.
@@ -127,9 +155,9 @@ const (
 	// commit takes).
 	DedicatedBaseClaimTotal = "views_dedicated_base_claim_total"
 	// DedicatedBaseClosureTruncatedTotal counts published committed-base
-	// generations whose affected-by closure hit its cap and was cut. Such a
-	// generation is knowingly incomplete, so this is a correctness level
-	// rather than a cost one: it must stay at zero.
+	// generations whose affected closure hit its dependent or declared cap and
+	// was cut. Such a generation is knowingly incomplete, so this is a
+	// correctness level rather than a cost one: it must stay at zero.
 	DedicatedBaseClosureTruncatedTotal = "views_dedicated_base_closure_truncated_total"
 	// DedicatedBasePublicationTotal counts queued publication outcomes — both
 	// the ones a daemon start scheduled and the ones a live HEAD movement
@@ -277,6 +305,7 @@ const (
 	LabelMode     = "mode"
 	LabelResult   = "result"
 	LabelPolicy   = "policy"
+	LabelClass    = "class"
 )
 
 // Contract analysis job modes: a whole-cohort rebuild, a cache fill that
@@ -522,6 +551,24 @@ const (
 	BuildAdmissionCanceled   = "canceled"
 )
 
+// Route-wait outcomes: the route came back, the wait ran out of its share of
+// the request's deadline, the request was cancelled, or re-selection failed
+// with something other than the route still being built.
+const (
+	RouteWaitRouted    = "routed"
+	RouteWaitTimedOut  = "timed_out"
+	RouteWaitCancelled = "cancelled"
+	RouteWaitError     = "error"
+)
+
+// Repository lane classes. Interactive is the point patch every primary edit
+// takes; background is every other tenant — coalesced reconciles, deferred
+// passes, topology, enrichment and janitors.
+const (
+	LaneClassInteractive = "interactive"
+	LaneClassBackground  = "background"
+)
+
 // Build slots.
 const (
 	SlotCommit = "commit"
@@ -687,7 +734,10 @@ func FallbackReasonCode(reason string) string {
 // records nothing.
 var dispatchLaneLabel = labelSpec{name: "lane", values: []string{"mutating", "fast", "slow"}}
 var gitClassLabel = labelSpec{name: "class", values: []string{"interactive", "background"}}
+var storeReaderPoolLabel = labelSpec{name: "pool", values: []string{"interactive", "background"}}
 var dispatchWaitOutcomeLabel = labelSpec{name: "outcome", values: []string{"admitted", "refused", "cancelled"}}
+var buildPriorityLabel = labelSpec{name: LabelPriority, values: []string{BuildPriorityInteractive, BuildPriorityBackground}}
+var laneClassLabel = labelSpec{name: LabelClass, values: []string{LaneClassInteractive, LaneClassBackground}}
 
 var catalog = map[string]spec{
 	MCPDispatchInFlight:                {kind: kindGauge, labels: []labelSpec{dispatchLaneLabel}},
@@ -702,6 +752,9 @@ var catalog = map[string]spec{
 	GitWaitSeconds:                     {kind: kindDuration, labels: []labelSpec{gitClassLabel}},
 	GitWaitBucketsTotal:                {kind: kindCounter, labels: []labelSpec{gitClassLabel, {name: "bucket_ms", values: gitWaitBucketLabels()}}},
 	MCPDispatchQueueWaitBucketsTotal:   {kind: kindCounter, labels: []labelSpec{dispatchLaneLabel, dispatchWaitOutcomeLabel, {name: "bucket_ms", values: []string{"1ms", "5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1000ms", "2500ms", "5000ms", "10000ms", "30000ms", "inf"}}}},
+
+	StoreReaderInUse:       {kind: kindGauge, labels: []labelSpec{storeReaderPoolLabel}},
+	StoreReaderWaitSeconds: {kind: kindDuration, labels: []labelSpec{storeReaderPoolLabel}},
 
 	SearchRerankAnalysisSkippedBusyTotal: {kind: kindCounter},
 	FamilyInventorySeconds: {kind: kindDuration, labels: []labelSpec{
@@ -740,9 +793,20 @@ var catalog = map[string]spec{
 	ViewBuildQueue: {kind: kindGauge, labels: []labelSpec{
 		{name: LabelPriority, values: []string{BuildPriorityInteractive, BuildPriorityBackground}},
 	}},
-	ViewBuildWaitSeconds: {kind: kindDuration, labels: []labelSpec{
-		{name: LabelPriority, values: []string{BuildPriorityInteractive, BuildPriorityBackground}},
+	ViewBuildWaitSeconds:      {kind: kindDuration, labels: []labelSpec{buildPriorityLabel}, histogram: ViewBuildWaitBucketsTotal},
+	ViewBuildWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{buildPriorityLabel, waitBucketLabel}},
+
+	MutationRouteWaitTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{RouteWaitRouted, RouteWaitTimedOut, RouteWaitCancelled, RouteWaitError}},
 	}},
+	MutationRouteWaitSeconds:      {kind: kindDuration, histogram: MutationRouteWaitBucketsTotal},
+	MutationRouteWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{waitBucketLabel}},
+
+	RepositoryLaneWaitSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneWaitBucketsTotal},
+	RepositoryLaneWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
+	RepositoryLaneHoldSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneHoldBucketsTotal},
+	RepositoryLaneHoldBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
+
 	Coordinators:                {kind: kindGauge},
 	CheckoutSearcherParkedBytes: {kind: kindGauge},
 

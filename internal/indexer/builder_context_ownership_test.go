@@ -319,7 +319,7 @@ func TestContextSeparationIsInertWithoutAClosure(t *testing.T) {
 	plan := buildPlan{indexed: []string{"core.go"}}
 	separation, err := builder.separateContextPayload(
 		context.Background(), BuildRequest{RepoPrefix: builderRepoPrefix, Base: store},
-		plan, store.AtGeneration(1))
+		plan, store.AtGeneration(1), nil)
 	if err != nil || separation.withheld != nil {
 		t.Fatalf("separateContextPayload on a contextless plan = %v, %v", separation.withheld, err)
 	}
@@ -503,7 +503,7 @@ func TestContextFileWithAContentSectionIsNeverWithdrawn(t *testing.T) {
 	separation, err := builderNewBuilder(store).separateContextPayload(
 		context.Background(),
 		BuildRequest{RepoPrefix: builderRepoPrefix, Base: store},
-		plan, handle)
+		plan, handle, nil)
 	if err != nil {
 		t.Fatalf("separateContextPayload: %v", err)
 	}

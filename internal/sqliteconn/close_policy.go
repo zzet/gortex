@@ -112,6 +112,21 @@ func NoCloseCheckpointMode(conn driver.Conn, onoff int32) (int32, error) {
 
 // DriverConnHandles is the single checked seam for the pinned modernc
 // connection's sqlite3 handle and libc TLS. It never guesses struct offsets.
+// dc must be the driver's own connection; a wrapper such as the store's read
+// gate is reached through its Unwrap method first.
+//
+// The handles belong to the connection, and the caller must own it:
+//   - Use them only on the goroutine that owns the connection, and only while
+//     it does: inside the sql.Conn.Raw callback that passed dc, or in a
+//     connector's Connect before the connection is returned. database/sql
+//     runs no other call on the connection meanwhile, and the driver opens
+//     connections without SQLite's own mutex, so nothing else serializes
+//     calls on the handle.
+//   - The TLS is the connection's own and is not safe for concurrent use.
+//   - Neither may be used once that ownership ends: the pool can close the
+//     connection at any time after, which frees both. A value kept beyond it
+//     may only serve as an identity key and must never be passed to SQLite
+//     or libc again.
 func DriverConnHandles(dc any) (db uintptr, tls *libc.TLS, ok bool) {
 	rv := reflect.ValueOf(dc)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {

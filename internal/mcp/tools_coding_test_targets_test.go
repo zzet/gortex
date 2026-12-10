@@ -173,3 +173,47 @@ func TestGetTestTargets_JSONShapeUnchanged(t *testing.T) {
 	require.Equal(t, []string{"TestAlpha", "TestZeta"}, payload.TestTargets[0].Functions)
 	require.NotEmpty(t, payload.RunCommands)
 }
+
+func TestGetTestTargetsIndirectRustTests(t *testing.T) {
+	s := newTestTargetsServer(t)
+	const seed = "repro/src/lib.rs::Service.cleanup"
+	const wrapper = "repro/src/lib.rs::Service.recover"
+	const integration = "repro/tests/controls.rs::integration_calls_cleanup"
+	const inline = "repro/src/lib.rs::inline_calls_cleanup"
+	s.graph.AddNode(&graph.Node{ID: seed, Kind: graph.KindMethod, Name: "cleanup", FilePath: "repro/src/lib.rs", Language: "rust"})
+	s.graph.AddNode(&graph.Node{ID: wrapper, Kind: graph.KindMethod, Name: "recover", FilePath: "repro/src/lib.rs", Language: "rust"})
+	s.graph.AddNode(&graph.Node{ID: integration, Kind: graph.KindFunction, Name: "integration_calls_cleanup", FilePath: "repro/tests/controls.rs", Language: "rust"})
+	s.graph.AddNode(&graph.Node{ID: inline, Kind: graph.KindFunction, Name: "inline_calls_cleanup", FilePath: "repro/src/lib.rs", Language: "rust", Meta: map[string]any{"is_test": true}})
+	s.graph.AddEdge(&graph.Edge{From: wrapper, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
+	for _, from := range []string{integration, inline} {
+		s.graph.AddEdge(&graph.Edge{From: from, To: wrapper, Kind: graph.EdgeCalls, Confidence: 1})
+	}
+
+	out := testTargetsText(t, s, map[string]any{"ids": seed, "depth": 8})
+	require.Contains(t, out, "1/1 changed symbols have test coverage")
+	require.Contains(t, out, "repro/tests/controls.rs")
+	require.Contains(t, out, "integration_calls_cleanup")
+	require.Contains(t, out, "inline_calls_cleanup")
+}
+
+func TestGetTestTargetsDirectAndIndirectTests(t *testing.T) {
+	s := newTestTargetsServer(t)
+	const helper = "pkg/s.go::Helper"
+	const wrapper = "pkg/app.go::Greet"
+	const direct = "pkg/s_test.go::TestHelper"
+	const indirect = "pkg/app_test.go::TestGreet"
+	s.graph.AddNode(&graph.Node{ID: helper, Kind: graph.KindFunction, Name: "Helper", FilePath: "pkg/s.go"})
+	s.graph.AddNode(&graph.Node{ID: wrapper, Kind: graph.KindFunction, Name: "Greet", FilePath: "pkg/app.go"})
+	s.graph.AddNode(&graph.Node{ID: direct, Kind: graph.KindFunction, Name: "TestHelper", FilePath: "pkg/s_test.go"})
+	s.graph.AddNode(&graph.Node{ID: indirect, Kind: graph.KindFunction, Name: "TestGreet", FilePath: "pkg/app_test.go"})
+	s.graph.AddEdge(&graph.Edge{From: direct, To: helper, Kind: graph.EdgeCalls, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: direct, To: helper, Kind: graph.EdgeTests})
+	s.graph.AddEdge(&graph.Edge{From: wrapper, To: helper, Kind: graph.EdgeCalls, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: indirect, To: wrapper, Kind: graph.EdgeCalls, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: indirect, To: wrapper, Kind: graph.EdgeTests})
+
+	out := testTargetsText(t, s, map[string]any{"ids": helper})
+	require.Contains(t, out, "pkg/s_test.go")
+	require.Contains(t, out, "pkg/app_test.go")
+	require.Contains(t, out, "TestGreet")
+}

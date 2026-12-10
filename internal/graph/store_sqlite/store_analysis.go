@@ -126,12 +126,17 @@ func deadCodeVerdictPageSQL(allowedEdgeKinds int) string {
 }
 
 func deadCodeIncomingProbeSQL(allowedEdgeKinds int) string {
-	probe := `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.view_gen = n.view_gen)`
+	probe := `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	if allowedEdgeKinds > 0 {
-		probe = `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen)`
+		probe = `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	}
 	return probe
 }
+
+// deadCodeNotOwnBindingSQL keeps a member_of edge from one of a function's or
+// method's own bindings ("<id>#...") out of its usage probe, as
+// graph.IsOwnBindingMemberOf does. It reads e.from_id only for such edges.
+const deadCodeNotOwnBindingSQL = ` AND NOT (e.kind = '` + string(graph.EdgeMemberOf) + `' AND n.kind IN ('` + string(graph.KindFunction) + `', '` + string(graph.KindMethod) + `') AND substr(e.from_id, 1, length(n.id) + 1) = n.id || '#')`
 
 // deadCodeVerdictPage runs one verdict page: the dead ids (in id order), how
 // many ids it examined, and the last one.
@@ -143,7 +148,7 @@ func (s *Store) deadCodeVerdictPage(ctx context.Context, q string, args ...any) 
 }
 
 func (s *Store) scanDeadCodeVerdictPage(ctx context.Context, q string, args ...any) ([]string, int, string, error) {
-	rows, err := outlineRows(ctx, s.db, outlineQuery{sql: q, args: args})
+	rows, err := outlineRows(ctx, s.readPool(), outlineQuery{sql: q, args: args})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 0, "", ctx.Err()
@@ -201,7 +206,7 @@ func (s *Store) nodesByIDsOrdered(ctx context.Context, ids []string) ([]*graph.N
 		end := minInt(i+lookupChunkSize, len(ids))
 		chunk := ids[i:end]
 		q := `SELECT ` + lookupNodeCols + ` FROM ` + nodesByIDSource + ` WHERE id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ? ORDER BY id`
-		page, _, _, err := s.scanNodePage(ctx, q, append(toAnyArgs(chunk), s.viewGen)...)
+		page, _, _, err := scanNodePage(ctx, s.readPool(), q, append(toAnyArgs(chunk), s.viewGen)...)
 		out = append(out, page...)
 		if err != nil {
 			return out, err
@@ -516,14 +521,16 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 	// The projection is the authoritative generation filter: both endpoint
 	// joins pair with the edge's generation and the edge itself is bound, so
 	// a candidate id the frontier CTE produced for another generation cannot
-	// survive here. The CTE arms pair their own node joins for the same
-	// reason, which costs no extra bind.
+	// survive here. CROSS JOIN keeps the edges as the outer loop and the
+	// endpoints pin the (id, view_gen) primary key: with repaired statistics
+	// the planner otherwise read an endpoint through nodes_by_generation on
+	// view_gen alone.
 	const projection = `SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
        e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
        nf.repo_prefix, nt.repo_prefix
 FROM %s
-JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
+CROSS JOIN nodes nf INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nf.id = e.from_id AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 	WHERE nf.repo_prefix <> '' AND nt.repo_prefix <> ''
   AND nf.repo_prefix <> nt.repo_prefix
   AND e.view_gen = ?`
@@ -541,23 +548,31 @@ JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 		if !ok {
 			return "", nil, false
 		}
+		// Both arms start at the repositories' nodes of the selected
+		// generation (nodes_by_repo on repo_prefix and view_gen) and seek
+		// their incident edges; CROSS JOIN pins that order. Without the
+		// generation bound and the pin, the planner walked edges_by_kind over
+		// every generation and probed nodes per edge: 47-51 s for a repository
+		// with no nodes on a large store, 3.6 ms driven from its nodes.
 		q = `WITH candidate_edges(id) AS (
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
   UNION
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
 )
-` + fmt.Sprintf(projection, `candidate_edges ce JOIN edges e ON e.id = ce.id`)
-		args = append(args, scopeJSON)
+` + fmt.Sprintf(projection, `candidate_edges ce CROSS JOIN edges e ON e.id = ce.id`)
+		args = append(args, scopeJSON, s.viewGen)
 		args = appendKinds(args)
-		args = append(args, scopeJSON)
+		args = append(args, scopeJSON, s.viewGen)
 		args = appendKinds(args)
 		args = append(args, s.viewGen)
 	} else if len(edgeSourceFiles) > 0 || len(incidentNodeFiles) > 0 {

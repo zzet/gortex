@@ -3,9 +3,12 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestConnectionPoolBoundsPerConnectionMemory(t *testing.T) {
@@ -24,8 +27,8 @@ func TestConnectionPoolBoundsPerConnectionMemory(t *testing.T) {
 	}
 
 	// Hold every allowed connection concurrently, then return them together.
-	// database/sql must close all but one immediately; otherwise each retained
-	// modernc connection keeps its own mmap and page cache alive while idle.
+	// The interactive pool retains its full configured ceiling while warm.
+	stopStoreBackgroundReaders(store)
 	ctx := context.Background()
 	conns := make([]*sql.Conn, 0, expectedMax)
 	for range expectedMax {
@@ -42,13 +45,37 @@ func TestConnectionPoolBoundsPerConnectionMemory(t *testing.T) {
 	}
 
 	stats := store.db.Stats()
-	if stats.Idle > sqliteMaxIdleConns {
-		t.Fatalf("idle connections = %d, want <= %d", stats.Idle, sqliteMaxIdleConns)
+	if stats.Idle != expectedMax {
+		t.Fatalf("idle connections = %d, want %d", stats.Idle, expectedMax)
 	}
-	// The store's own background reads (the planner-statistics check after
-	// open) may hold one connection at this instant; they return it within
-	// moments, and then no more than the idle bound stays open.
-	waitForCondition(t, "the pool shrinks to its idle bound", func() bool {
-		return store.db.Stats().OpenConnections <= sqliteMaxIdleConns
+}
+
+func TestOpenClosesInteractiveReadPoolWhenBackgroundOpenFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "failed-reader.sqlite")
+	backgroundErr := errors.New("injected background reader open failure")
+	var interactive *sql.DB
+	var firstGate *sqliteReadGate
+	t.Setenv("GORTEX_SQLITE_READ_GATE", "on")
+	store, err := Open(path, func(opts *openOptions) {
+		opts.openReadPool = func(path string, gate *sqliteReadGate, maxOpen int) (*sql.DB, error) {
+			if interactive != nil {
+				require.Same(t, firstGate, gate)
+				require.Equal(t, sqliteBackgroundMaxOpenConns, maxOpen)
+				return nil, backgroundErr
+			}
+			require.NotNil(t, gate)
+			firstGate = gate
+			var err error
+			interactive, err = openSQLiteReadPool(path, gate, maxOpen)
+			return interactive, err
+		}
 	})
+	require.ErrorIs(t, err, backgroundErr)
+	require.Nil(t, store)
+	require.NotNil(t, interactive)
+	require.Error(t, interactive.PingContext(t.Context()), "partially opened pool must have closed")
+
+	reopened, err := Open(path)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Close())
 }

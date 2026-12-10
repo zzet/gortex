@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
@@ -105,4 +107,86 @@ func TestFreshnessRider_ExtractorStalenessIsScopedToTheFilesLanguage(t *testing.
 	require.NotNil(t, jlRider, "a file of the stale language must still be flagged")
 	require.Equal(t, []string{"julia"}, jlRider["extractor_stale_langs"])
 	require.NotEmpty(t, jlRider["extractor_stale_hint"])
+}
+
+func TestFreshnessRider_IndexedHeaderLanguageAcrossReconcile(t *testing.T) {
+	for _, merkle := range []string{"0", "1"} {
+		t.Run("merkle="+merkle, func(t *testing.T) {
+			t.Setenv("GORTEX_MERKLE", merkle)
+			root := t.TempDir()
+			for name, source := range map[string]string{
+				"api.h":    "class Widget { public: int value(); };\n",
+				"api.hpp":  "class Other { public: int value(); };\n",
+				"plain.h":  "int value(void);\n",
+				"object.h": "@interface Thing\n@end\n",
+			} {
+				require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(source), 0o644))
+			}
+			store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "index.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			reg := parser.NewRegistry()
+			reg.Register(languages.NewCExtractor())
+			reg.Register(languages.NewCppExtractor())
+			reg.Register(languages.NewObjCExtractor())
+			idx := indexer.New(store, reg, config.IndexConfig{Workers: 1}, zap.NewNop())
+			idx.SetRepoPrefix("headers")
+			_, err = idx.Index(root)
+			require.NoError(t, err)
+
+			state, found, err := store.GetRepoIndexState("headers")
+			require.NoError(t, err)
+			require.True(t, found)
+			var current map[string]int
+			require.NoError(t, json.Unmarshal([]byte(state.ExtractorVersions), &current))
+			setStale := func(langs ...string) {
+				t.Helper()
+				previous := maps.Clone(current)
+				for _, lang := range langs {
+					require.Greater(t, previous[lang], 1)
+					previous[lang]--
+				}
+				encoded, err := json.Marshal(previous)
+				require.NoError(t, err)
+				state.ExtractorVersions = string(encoded)
+				require.NoError(t, store.SetRepoIndexState(state))
+			}
+
+			srv := NewServer(query.NewEngine(store), store, idx, nil, zap.NewNop(), nil)
+			stale := func(path string) []string {
+				rider := srv.freshnessRiderFor("read_file", freshReq(map[string]any{"path": path}))
+				langs, _ := rider["extractor_stale_langs"].([]string)
+				return langs
+			}
+			setStale("c", "cpp")
+			require.Equal(t, []string{"c", "cpp"}, stale("headers/unknown.h"), "an absent file node cannot rule out either language")
+			setStale("c")
+			require.Equal(t, []string{"c"}, stale("headers/plain.h"))
+			require.Empty(t, stale("headers/api.h"))
+			setStale("cpp")
+			for name, lang := range map[string]string{"api.h": "cpp", "api.hpp": "cpp", "plain.h": "c", "object.h": "objc"} {
+				node := store.GetNode("headers/" + name)
+				require.NotNil(t, node)
+				require.Equal(t, lang, node.Language, name)
+				if lang == "cpp" {
+					require.Equal(t, []string{"cpp"}, stale("headers/"+name), name)
+				} else {
+					require.Empty(t, stale("headers/"+name), name)
+				}
+			}
+			require.Equal(t, []string{"cpp"}, stale("api.h"), "single-repo reads can omit the prefix")
+			require.Equal(t, []string{"cpp"}, stale("headers/unknown.h"), "a missing file node cannot rule out C++")
+
+			require.Empty(t, stale(filepath.Join(root, "plain.h")), "absolute reads must use the same file node")
+			_, err = idx.IncrementalReindexPaths(root, []string{"plain.h"})
+			require.NoError(t, err)
+			require.Equal(t, []string{"cpp"}, stale("headers/api.hpp"), "a scoped pass cannot certify the whole repository")
+
+			_, err = idx.IncrementalReindexPaths(root, nil)
+			require.NoError(t, err)
+			for _, name := range []string{"api.h", "api.hpp", "plain.h", "object.h"} {
+				require.Empty(t, stale("headers/"+name), name)
+			}
+		})
+	}
 }

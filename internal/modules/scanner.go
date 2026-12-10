@@ -744,6 +744,34 @@ func ParseCargoToml(source []byte) []Spec {
 	return specs
 }
 
+// CargoLibraryName returns the name a Rust integration test uses to import
+// the package's library: an explicit [lib] name, otherwise the [package] name
+// with dashes turned into underscores. It returns "" when the manifest names
+// no package or the result is not a plain Rust identifier.
+func CargoLibraryName(source []byte) string {
+	var manifest struct {
+		Package struct {
+			Name string `toml:"name"`
+		} `toml:"package"`
+		Lib struct {
+			Name string `toml:"name"`
+		} `toml:"lib"`
+	}
+	if err := toml.Unmarshal(source, &manifest); err != nil {
+		return ""
+	}
+	name := manifest.Lib.Name
+	if name == "" {
+		name = strings.ReplaceAll(manifest.Package.Name, "-", "_")
+	}
+	for _, c := range name {
+		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return ""
+		}
+	}
+	return name
+}
+
 func cargoBlock(deps map[string]any, kind string) []Spec {
 	if len(deps) == 0 {
 		return nil
