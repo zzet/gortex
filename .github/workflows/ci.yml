@@ -89,8 +89,8 @@ jobs:
     if: needs.plan.outputs.has_tests == 'true'
     runs-on: ${{ matrix.os }}
     # Whole selected packages retain the existing census, batching, failure
-    # evidence and platform behavior. Full mode gives Ubuntu and macOS
-    # independent CLI-and-bench rows; deep full runs (nightly, manual, ci:full)
+    # evidence and platform behavior. Full mode gives every target an
+    # independent CLI-and-bench row; deep full runs (nightly, manual, ci:full)
     # also give macOS its own watcher race row and run the bench harness tests.
     # Cold builds and retries can exhaust the default budget on native macOS indexer and MCP jobs.
     timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}
