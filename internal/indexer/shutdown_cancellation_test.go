@@ -12,13 +12,19 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/testenv"
 	"go.uber.org/zap"
 )
 
-// These are production loops over fifty distinct real Git checkouts/catalog
-// identities. Git construction and start-time index healing are excluded from
-// the close budget; no timer or fake done channel stands in for a live actor.
-func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing.T) {
+// These are production loops over distinct real Git checkouts/catalog
+// identities: ten by default, fifty on a deep run. Git construction and
+// start-time index healing are excluded from the close budget; no timer or
+// fake done channel stands in for a live actor.
+func TestCheckoutLifecycleCloseJoinsManyLiveCoordinatorsWithinBudget(t *testing.T) {
+	live := 10
+	if testenv.Deep(t) {
+		live = 50
+	}
 	f := newCoordinatorFixture(t)
 	original, found, err := f.catalog.GetCheckout(t.Context(), f.checkoutID)
 	require.NoError(t, err)
@@ -28,8 +34,8 @@ func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing
 		started: make(map[string][]*CheckoutCoordinator),
 	}
 	t.Cleanup(func() { require.NoError(t, l.Close()) })
-	actors := make([]*CheckoutCoordinator, 0, 50)
-	for i := range 50 {
+	actors := make([]*CheckoutCoordinator, 0, live)
+	for i := range live {
 		fixture := *f
 		if i > 0 {
 			name := fmt.Sprintf("shutdown-%02d", i)
@@ -51,7 +57,7 @@ func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing
 			l.coordinators[fixture.checkoutID] = actor
 		}
 	}
-	require.Equal(t, 50, l.LiveCoordinators(""))
+	require.Equal(t, live, l.LiveCoordinators(""))
 	started := time.Now()
 	done := make(chan error, 1)
 	go func() { done <- l.Close() }()
@@ -59,9 +65,9 @@ func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("fifty live coordinator loops did not join within three seconds")
+		t.Fatalf("%d live coordinator loops did not join within three seconds", live)
 	}
-	t.Logf("joined fifty live coordinator loops in %s (construction excluded)", time.Since(started))
+	t.Logf("joined %d live coordinator loops in %s (construction excluded)", live, time.Since(started))
 	for _, actor := range actors {
 		require.False(t, actor.Running(), actor.checkoutID)
 		if actor.admitSourceMutation() {

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 func TestBFSAdmissionPreservesPointPayloadsOrderAndGeneration(t *testing.T) {
@@ -567,6 +568,33 @@ func TestBFSAdmissionSnapshotMatchesPreviousStatement(t *testing.T) {
 		graph.DirectionForward:  {graph.EdgeCalls, graph.EdgeMatches, graph.EdgeImplements},
 		graph.DirectionBackward: {graph.EdgeCalls, graph.EdgeMatches, graph.EdgeReferences},
 	}
+	directions := []graph.Direction{graph.DirectionForward, graph.DirectionBackward}
+	limits, depths := []int{1, 2, 3, 5, 20, 50}, []int{1, 2, 4}
+	type requestShape struct {
+		dir          graph.Direction
+		filter       graph.OutlineEdgeFilter
+		limit, depth int
+	}
+	var shapes []requestShape
+	deep := testenv.Deep(t)
+	for li, limit := range limits {
+		for di, depth := range depths {
+			if deep {
+				for _, dir := range directions {
+					for _, filter := range filters {
+						shapes = append(shapes, requestShape{dir, filter, limit, depth})
+					}
+				}
+				continue
+			}
+			// Pairwise: every limit x depth pair once, with the filter and
+			// direction picked by (li+di) mod 3 and mod 2. That covers every
+			// pair of values of any two of the four factors; filter x direction
+			// is covered because li+di takes every value in 0..5.
+			k := li + di
+			shapes = append(shapes, requestShape{directions[k%2], filters[k%3], limit, depth})
+		}
+	}
 	compared := 0
 	workspaceGate := map[string]bool{}
 	for _, s := range []*Store{base, derived} {
@@ -580,32 +608,30 @@ func TestBFSAdmissionSnapshotMatchesPreviousStatement(t *testing.T) {
 				if !scope.Allows(seedNode) {
 					continue // the engine never walks from a seed outside its scope
 				}
-				for dir, kinds := range kindsByDirection {
-					for _, filter := range filters {
-						for _, limit := range []int{1, 2, 3, 5, 20, 50} {
-							for _, depth := range []int{1, 2, 4} {
-								request := graph.BFSAdmissionRequest{Seed: seed, Direction: dir, Kinds: kinds, Depth: depth, Limit: limit, Scope: scope}
-								got, _ := requireBFSAdmissionMatchesPrevious(t, s, request, filter)
-								compared++
-								if scope.WorkspaceID == "" || len(scope.RepoAllow) > 0 || seedNode == nil {
-									continue
-								}
-								for _, node := range got.Nodes {
-									if !scope.Allows(node) {
-										workspaceGate["past the scope"] = true
-									}
-									if node.RepoPrefix != seedNode.RepoPrefix {
-										workspaceGate["across repositories"] = true
-									}
-								}
-							}
+				for _, shape := range shapes {
+					request := graph.BFSAdmissionRequest{Seed: seed, Direction: shape.dir, Kinds: kindsByDirection[shape.dir],
+						Depth: shape.depth, Limit: shape.limit, Scope: scope}
+					got, _ := requireBFSAdmissionMatchesPrevious(t, s, request, shape.filter)
+					compared++
+					if scope.WorkspaceID == "" || len(scope.RepoAllow) > 0 || seedNode == nil {
+						continue
+					}
+					for _, node := range got.Nodes {
+						if !scope.Allows(node) {
+							workspaceGate["past the scope"] = true
+						}
+						if node.RepoPrefix != seedNode.RepoPrefix {
+							workspaceGate["across repositories"] = true
 						}
 					}
 				}
 			}
 		}
 	}
-	require.Greater(t, compared, 1000)
+	// The same floor at either scale: over a thousand comparisons for the
+	// whole sweep is at least ten seed x scope cells walked.
+	full := len(directions) * len(filters) * len(limits) * len(depths)
+	require.Greater(t, compared, 1000*len(shapes)/full)
 	require.Equal(t, map[string]bool{"past the scope": true, "across repositories": true}, workspaceGate,
 		"a workspace gate without a repository narrow walks both shapes")
 }
