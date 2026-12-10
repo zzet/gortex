@@ -220,20 +220,17 @@ func (s *Store) FindNodesByNamesInRepoLanguages(names []string, repoPrefix strin
 		return s.FindNodesByNamesInRepo(uniqNames, repoPrefix)
 	}
 
-	// lookupChunkSize stays well below SQLite's variable limit. Reserve one
-	// binding for repo_prefix, one for the generation, and one for every
-	// compatible language; bound values do not expand the SQL text, so the
-	// placeholder string stays small.
+	// The names and languages are bound as one JSON list each, so the
+	// statement text does not grow with them.
 	out := make(map[string][]*graph.Node, len(uniqNames))
-	namesJSON, okNames := projectionJSON(uniqNames)
-	languagesJSON, okLanguages := projectionJSON(uniqLanguages)
-	if !okNames || !okLanguages {
+	q, args, ok := s.repoLanguageNamesQuery(uniqNames, repoPrefix, uniqLanguages)
+	if !ok {
 		return out
 	}
 	if observe := nameLookupSQLObserver; observe != nil {
-		observe(repoLanguageNamesSeekSQL)
+		observe(q)
 	}
-	for _, node := range s.queryNodesSQL(repoLanguageNamesSeekSQL, languagesJSON, namesJSON, repoPrefix, s.viewGen) {
+	for _, node := range s.queryNodesSQL(q, args...) {
 		if node != nil {
 			out[node.Name] = append(out[node.Name], node)
 		}

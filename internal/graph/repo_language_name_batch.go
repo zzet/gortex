@@ -39,6 +39,14 @@ func FindNodesByResolverNameScopes(store Store, scopes []ResolverNameScope) ([]m
 // resolverNameScopesFromNames answers the scopes from one unscoped batched
 // name lookup, filtering each scope in Go.
 func resolverNameScopesFromNames(store batchedNamesReader, scopes []ResolverNameScope) ([]map[string][]*Node, error) {
+	return resolverNameScopesFromRead(func(names []string) (map[string][]*Node, error) {
+		return store.FindNodesByNames(names), nil
+	}, scopes)
+}
+
+// resolverNameScopesFromRead answers the scopes from one unscoped batched
+// name read, filtering each scope in Go. A failed read fails every scope.
+func resolverNameScopesFromRead(read func([]string) (map[string][]*Node, error), scopes []ResolverNameScope) ([]map[string][]*Node, error) {
 	nameSet := make(map[string]struct{})
 	for _, scope := range scopes {
 		for _, name := range scope.Names {
@@ -52,7 +60,10 @@ func resolverNameScopesFromNames(store batchedNamesReader, scopes []ResolverName
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	globalHits := store.FindNodesByNames(names)
+	globalHits, err := read(names)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]map[string][]*Node, len(scopes))
 	for i, scope := range scopes {
