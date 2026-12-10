@@ -558,19 +558,42 @@ func frameworkFileFrontierNodes(g graph.Store, prefixes, filePaths []string, kin
 			seen[file] = struct{}{}
 			files = append(files, file)
 		}
-		byFile := g.GetFileNodesByPaths(files)
 		byID := make(map[string]*graph.Node)
-		for _, file := range files {
-			for _, node := range byFile[file] {
-				if node == nil || node.ID == "" {
-					continue
+		add := func(node *graph.Node) {
+			if node == nil || node.ID == "" {
+				return
+			}
+			if len(wantRepo) > 0 {
+				if _, ok := wantRepo[node.RepoPrefix]; !ok {
+					return
 				}
-				if len(wantRepo) > 0 {
-					if _, ok := wantRepo[node.RepoPrefix]; !ok {
-						continue
-					}
+			}
+			byID[node.ID] = node
+		}
+		var wantKinds []graph.NodeKind
+		for _, kind := range kinds {
+			if kind != "" {
+				wantKinds = append(wantKinds, kind)
+			}
+		}
+		streamer, _ := g.(graph.NodesInFilesByKindStreamer)
+		switch {
+		case len(kinds) > 0 && len(wantKinds) == 0:
+			return
+		case len(wantKinds) > 0 && streamer != nil:
+			// Only the selected kinds' rows are read, not every node of
+			// every frontier file.
+			for _, nodes := range streamer.NodesInFilesByKindSeq(files, wantKinds) {
+				for _, node := range nodes {
+					add(node)
 				}
-				byID[node.ID] = node
+			}
+		default:
+			byFile := g.GetFileNodesByPaths(files)
+			for _, file := range files {
+				for _, node := range byFile[file] {
+					add(node)
+				}
 			}
 		}
 		ids := make([]string, 0, len(byID))
@@ -1290,9 +1313,10 @@ type FrameworkSynthReport struct {
 	// synthesizers, owned the pass. It must never be silent again.
 	CensusMillis int64 `json:"census_ms,omitempty"`
 	// ScopeMillis times the scoped seed's reads: the changed files' nodes and
-	// every declared part the passes loaded (each once per run). ScopeRows
-	// counts the rows those reads returned; ScopeBytes the bounded legacy
-	// seed's retained bytes when a legacy pass built it. Each SynthCount
+	// cached declared parts, plus streamed gate and name-extraction reads.
+	// Source-owned incoming rows are counted but not cached. ScopeRows counts
+	// rows consumed by these reads, including repeated streams; ScopeBytes is
+	// the bounded legacy seed's retained bytes when a legacy pass built it. Each SynthCount
 	// reports its own view plus its private expansion.
 	ScopeMillis int64 `json:"scope_ms,omitempty"`
 	ScopeRows   int   `json:"scope_rows,omitempty"`
@@ -1456,8 +1480,8 @@ func runFrameworkSynthesizersScoped(
 	var fullReadCache *frameworkFullReadCache
 	if executionScope != nil {
 		// Each pass reads the parts of the change its declaration names,
-		// loaded once on first use (framework_seed_declarations.go); the
-		// seed's time and rows are reported after the loop.
+		// cached on first use or streamed (framework_seed_declarations.go).
+		// The seed's time and consumed rows are reported after the loop.
 		genericSeed = newFrameworkDeclaredSeed(g, executionScope, filePaths)
 	} else {
 		// Node declarations are immutable throughout the framework registry.

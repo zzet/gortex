@@ -24,27 +24,27 @@ import (
 func TestRenameSymbol_PythonFromImportLine(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
-		"scripts/common.py": `def region_at(x: float) -> str:
-    return "Zone_%02d" % int(x)
+		"scripts/common.py": `def rate_at(x: float) -> str:
+    return "Rate_%02d" % int(x)
 
 
-def ea_zones() -> set[str]:
-    return {region_at(0.0)}
+def all_rates() -> set[str]:
+    return {rate_at(0.0)}
 `,
-		"scripts/bestiary.py": `from common import ea_zones, region_at
+		"scripts/billing.py": `from common import all_rates, rate_at
 
-EA_ZONES = ea_zones()  # module-level use
+ALL_RATES = all_rates()  # module-level use
 
 
 def nearest(x: float) -> str:
-    return region_at(x)
+    return rate_at(x)
 
 
-print(nearest(1.0), EA_ZONES)
+print(nearest(1.0), ALL_RATES)
 `,
-		"scripts/housing.py": `from common import ea_zones
+		"scripts/history.py": `from common import all_rates
 
-EA_ZONES = ea_zones()  # module-level use only
+ALL_RATES = all_rates()  # module-level use only
 `,
 	}
 	for name, src := range files {
@@ -80,11 +80,11 @@ EA_ZONES = ea_zones()  # module-level use only
 		return out
 	}
 
-	got := sites("scripts/common.py::region_at")
-	assert.True(t, got["scripts/bestiary.py:1"], "the import line: %v", got)
-	assert.True(t, got["scripts/bestiary.py:7"], "the call: %v", got)
+	got := sites("scripts/common.py::rate_at")
+	assert.True(t, got["scripts/billing.py:1"], "the import line: %v", got)
+	assert.True(t, got["scripts/billing.py:7"], "the call: %v", got)
 
-	got = sites("scripts/common.py::ea_zones")
-	assert.True(t, got["scripts/bestiary.py:1"], "the import line: %v", got)
-	assert.True(t, got["scripts/housing.py:1"], "the import line: %v", got)
+	got = sites("scripts/common.py::all_rates")
+	assert.True(t, got["scripts/billing.py:1"], "the import line: %v", got)
+	assert.True(t, got["scripts/history.py:1"], "the import line: %v", got)
 }

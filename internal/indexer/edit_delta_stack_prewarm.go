@@ -726,10 +726,10 @@ func (b *SparseGenerationBuilder) prewarmEditDeltaStack(ctx context.Context, ope
 	// 3. The provides scan, then the rest of the repository.
 	with(func(v prewarmView) {
 		singleFlightValue("provides\x00"+key,
-			func() ([]providesRow, bool) { return cachedEditDeltaProvides(key) },
-			func() []providesRow {
-				loaded := scanProvidesRows(v.dw)
-				storeEditDeltaProvidesWithEvict(key, loaded, false)
+			func() (providesStack, bool) { return cachedEditDeltaProvides(key) },
+			func() providesStack {
+				loaded := newProvidesStack(scanProvidesEdges(v.dw))
+				storeEditDeltaProvidesStack(key, loaded, false)
 				return loaded
 			},
 		)

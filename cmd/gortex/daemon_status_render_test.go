@@ -193,6 +193,46 @@ func TestRenderDaemonHeader_EnrichmentProgress_NoSummary(t *testing.T) {
 	assert.Contains(t, buf.String(), "enrichment in progress")
 }
 
+// A warmup that ended incomplete must not keep reading as enrichment in
+// progress: it says why (references may be incomplete), with the daemon's
+// reason when it sent one. An enriched warmup shows its partial detail.
+func TestRenderDaemonHeader_WarmupIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reason string
+		want   string
+	}{
+		{name: "reason", reason: warmupIncompleteRetrying, want: "warmup incomplete: " + warmupIncompleteRetrying},
+		{name: "older_daemon", want: "references may be incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := sampleStatus()
+			st.Ready = true
+			st.EnrichmentComplete = false
+			st.WarmupIncomplete = true
+			st.WarmupIncompleteReason = tc.reason
+			st.Enrichment = &daemon.EnrichmentProgress{ReposTotal: 2, ReposDone: 2}
+			var buf bytes.Buffer
+			renderDaemonHeader(&buf, st)
+			out := buf.String()
+			assert.Contains(t, out, tc.want)
+			assert.NotContains(t, out, "semantic enrichment did not finish")
+			assert.NotContains(t, out, "enrichment in progress")
+			assert.NotContains(t, out, "enriching")
+		})
+	}
+	t.Run("enrichment_partial", func(t *testing.T) {
+		st := sampleStatus()
+		st.Ready = true
+		st.EnrichmentComplete = true
+		st.EnrichmentPartial = enrichmentPartialDetail
+		var buf bytes.Buffer
+		renderDaemonHeader(&buf, st)
+		assert.Contains(t, buf.String(), "ready (warmup ")
+		assert.Contains(t, buf.String(), enrichmentPartialDetail)
+	})
+}
+
 func TestRenderDaemonHeader_EnrichmentProgress_WithCurrent(t *testing.T) {
 	st := sampleStatus()
 	st.Ready = true

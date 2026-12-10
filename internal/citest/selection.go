@@ -36,6 +36,7 @@ type Manifest struct {
 	Head      string              `json:"head"`
 	Base      string              `json:"base"`
 	Mode      string              `json:"mode"`
+	Deep      bool                `json:"deep"`
 	Reason    string              `json:"reason"`
 	EmptyOK   bool                `json:"empty_ok"`
 	Toolchain string              `json:"toolchain"`
@@ -60,7 +61,7 @@ func DecodeManifest(data []byte) (Manifest, error) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return m, err
 	}
-	keys := []string{"schema", "head", "base", "mode", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "sha256"}
+	keys := []string{"schema", "head", "base", "mode", "deep", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "sha256"}
 	if len(fields) != len(keys) {
 		return m, fmt.Errorf("incomplete test selection manifest")
 	}
@@ -457,11 +458,17 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
-	m := Manifest{Schema: 1, Head: event.Head, Base: event.Base, Mode: "full", Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
+	// Every full plan is deep except a plain push to main, which leaves the
+	// deep-only work (the macOS watcher race job and the bench harness
+	// packages) to nightly, manual and ci:full runs.
+	m := Manifest{Schema: 1, Head: event.Head, Base: event.Base, Mode: "full", Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
 	var changes []Change
 	var comparisonBase string
 	changesKnown := false
 	switch {
+	case event.Name == "push" && !event.Full:
+		m.Deep = false
+		m.Reason = "full suite for push; the macOS watcher race job and bench harness tests run nightly, on manual runs and under ci:full"
 	case event.Name != "pull_request":
 		m.Reason = "full suite for " + event.Name
 	case event.Full || slices.Contains(event.Labels, "ci:full"):
@@ -522,6 +529,11 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 			m.Reason = err.Error()
 		}
 	}
+	if m.Mode == "affected" {
+		m.Deep = false
+	} else {
+		m.Matrix = policy.fullMatrixFor(m.Deep)
+	}
 	m.MacOS = p.planMacOS(ctx, event, comparisonBase, changes, changesKnown)
 	planned := m.Matrix
 	m.Matrix = policy.planMatrix(planned, m.MacOS.Selected)
@@ -546,7 +558,7 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	if m.SHA256 != m.Seal() {
 		return nil, fmt.Errorf("test selection integrity check failed")
 	}
-	if m.Schema != 1 || (m.Mode != "full" && m.Mode != "affected") || m.Reason == "" || m.MacOS.Reason == "" {
+	if m.Schema != 1 || (m.Mode != "full" && m.Mode != "affected") || (m.Mode == "affected" && m.Deep) || m.Reason == "" || m.MacOS.Reason == "" {
 		return nil, fmt.Errorf("invalid test selection manifest")
 	}
 	if !slices.Equal(m.Targets, policy.Targets) {
@@ -560,7 +572,7 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 		return nil, fmt.Errorf("stale test selection revision")
 	}
 	if m.Mode == "full" {
-		if m.EmptyOK || len(m.Packages) != 0 || len(m.Census) != 0 || m.Module != "" || m.Toolchain != "" || !slices.Equal(m.Matrix.Include, policy.planMatrix(policy.FullMatrix(), m.MacOS.Selected).Include) {
+		if m.EmptyOK || len(m.Packages) != 0 || len(m.Census) != 0 || m.Module != "" || m.Toolchain != "" || !slices.Equal(m.Matrix.Include, policy.planMatrix(policy.fullMatrixFor(m.Deep), m.MacOS.Selected).Include) {
 			return nil, fmt.Errorf("incomplete full-suite manifest")
 		}
 		return nil, nil
@@ -632,6 +644,13 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 func (m Manifest) Summary() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Test selection\n\nMode: **%s**\n\n%s\n\nTest jobs: **%d**\n\n", m.Mode, m.Reason, len(m.Matrix.Include))
+	if m.Mode == "full" {
+		deep := "included"
+		if !m.Deep {
+			deep = "omitted (run nightly, manually or with ci:full)"
+		}
+		fmt.Fprintf(&b, "Deep-only work (macOS watcher race job, bench harness tests): **%s**\n\n", deep)
+	}
 	keys := make([]string, 0, len(m.Packages))
 	for key := range m.Packages {
 		keys = append(keys, key)

@@ -517,7 +517,11 @@ func GitDiffArgs(scope, baseRef string, unified int) []string {
 		args = append(args, baseRef+"...HEAD")
 	default: // unstaged — bare `git diff`
 	}
-	return append(args, fmt.Sprintf("--unified=%d", unified))
+	// --relative scopes output and paths to the directory git runs in (the
+	// indexed root, via -C), so a root that is a subfolder of a larger
+	// repository sees only its own changes, with root-relative paths. At the
+	// repository top level it changes nothing.
+	return append(args, fmt.Sprintf("--unified=%d", unified), "--relative")
 }
 
 func buildDiffArgs(scope, baseRef string) []string {

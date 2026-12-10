@@ -165,6 +165,11 @@ func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictSco
 	}
 
 	ctx := context.Background()
+	if scope == evictAllGenerations {
+		if err := rejectBareOwnerPrefixRemoval(ctx, tx, arg); err != nil {
+			return 0, 0, err
+		}
+	}
 	// The fence goes first, ahead of the no-candidate early commit below, so a
 	// batch of only new files clears the certificate as durably as one that
 	// replaces rows.
@@ -470,6 +475,17 @@ SELECT to_id FROM edges WHERE from_id IN (SELECT id FROM nodes WHERE ` + scoped 
 WHERE view_gen = ? AND kind = ? AND id IN (` + affected + `)`
 }
 
+// contractFileEvictionClosureSQL reads the provides/consumes/handles_route
+// targets of a chunk of newly doomed contract owners. CROSS JOIN pins the
+// doomed ids as the outer loop, so each one seeks its own outgoing edges. With
+// the ids in an IN subquery the planner drove from edges_by_to on view_gen
+// alone, reading every edge of the generation once per chunk (1.9 s cold on a
+// large store, under 1 ms driven from the ids). The rows carry duplicates when
+// several owners name one target; the caller's discovered set drops them.
+const contractFileEvictionClosureSQL = `SELECT e.to_id FROM json_each(?) AS doomed
+CROSS JOIN edges AS e ON e.from_id = CAST(doomed.value AS TEXT)
+WHERE e.view_gen = ? AND e.kind IN (?, ?, ?)`
+
 func (s *Store) planContractFileEvictionTx(tx *sql.Tx, predicate string, arg any, scoped string, scopeArgs []any, extraIDsJSON string) (contractFileEvictionPlan, error) {
 	var plan contractFileEvictionPlan
 	if predicate != evictFilePredicate && predicate != evictFilesPredicate {
@@ -649,9 +665,7 @@ WHERE owner.to_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
 			chunkJSON, _ := projectionJSON(newlyDoomed[start:min(start+128, len(newlyDoomed))])
 			// Discover target IDs first so a high-fan-in canonical is not
 			// repeatedly decoded when many doomed owners name it.
-			rows, err = tx.Query(`SELECT DISTINCT to_id FROM edges
-WHERE from_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-  AND view_gen = ? AND kind IN (?, ?, ?)`, chunkJSON, s.viewGen,
+			rows, err = tx.Query(contractFileEvictionClosureSQL, chunkJSON, s.viewGen,
 				string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute))
 			if err != nil {
 				return plan, err

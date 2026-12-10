@@ -256,3 +256,56 @@ func TestMarkdownExtractor_EmptyLabelNeedsImageMarker(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, edgesOfKind(result.Edges, graph.EdgeImports))
 }
+
+func TestMarkdownExtractor_CodeSpansDoNotEmitLinks(t *testing.T) {
+	src := []byte("# Docs\n\nWrite `[label](fake/path.md)` and `[[Fake Page]]`.\n\nReal [path](real/path.md) and [[Real Page]] stay.\n\nA link next to `[ignored](ignored/path.md)` is [adjacent](adjacent/path.md).\n\n| Syntax | Page |\n| ------ | ---- |\n| `[x](table/fake.md)` | [cell](table/real.md) |\n")
+	result, err := NewMarkdownExtractor().Extract("docs/doc.md", src)
+	require.NoError(t, err)
+
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	targets := make([]string, 0, len(imports))
+	for _, edge := range imports {
+		targets = append(targets, edge.To)
+	}
+	assert.ElementsMatch(t, []string{
+		"unresolved::import::real/path.md",
+		"unresolved::import::Real Page",
+		"unresolved::import::adjacent/path.md",
+		"unresolved::import::table/real.md",
+	}, targets)
+}
+
+// A link around an image keeps both targets: the badge and the page it links to.
+func TestMarkdownExtractor_LinkAroundImageKeepsBothTargets(t *testing.T) {
+	src := []byte(`# Doc
+
+[![build](badge.svg)](docs/ci.md) and [![](img/logo.png "Logo") docs](guide.md#top).
+
+![plain](img/plain.png)
+`)
+	result, err := NewMarkdownExtractor().Extract("README.md", src)
+	require.NoError(t, err)
+
+	marked := map[string]string{}
+	for _, ed := range edgesOfKind(result.Edges, graph.EdgeImports) {
+		v, _ := ed.Meta[graph.MarkdownPathLinkMeta].(string)
+		marked[ed.To] = v
+	}
+	assert.Equal(t, map[string]string{
+		"unresolved::import::badge.svg":     "badge.svg",
+		"unresolved::import::docs/ci.md":    "docs/ci.md",
+		"unresolved::import::img/logo.png":  "img/logo.png",
+		"unresolved::import::guide.md":      "guide.md",
+		"unresolved::import::img/plain.png": "img/plain.png",
+	}, marked)
+}
+
+// A badge inside a link to a URL still yields the badge image when it is a path.
+func TestMarkdownExtractor_LinkAroundImageSkipsURLTargets(t *testing.T) {
+	src := []byte("# Doc\n\n[![build](badge.svg)](https://ci.example.com/run)\n")
+	result, err := NewMarkdownExtractor().Extract("README.md", src)
+	require.NoError(t, err)
+	imports := edgesOfKind(result.Edges, graph.EdgeImports)
+	require.Len(t, imports, 1)
+	assert.Equal(t, "unresolved::import::badge.svg", imports[0].To)
+}

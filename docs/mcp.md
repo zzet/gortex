@@ -214,6 +214,8 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 | `get_repo_outline` | Narrative single-call repo overview — top languages, communities, hotspots, most-imported files, entry points |
 | `plan_turn` | Opening-move router — returns ranked next calls with pre-filled args for a task description (~200 tokens) |
 
+Under full ACK, `search_symbols` can retry once before ranking when the serving store proves an equivalent retirement of the superseded projection. It still returns the typed, retriable `projection_superseded` refusal when that proof is missing or the retry budget expires. Local ACK and pinned or editor-overlay searches do not take this retry.
+
 ## Graph traversal
 
 | Tool | Description |
@@ -420,6 +422,12 @@ over a very large tree, or `ask` against a slow local model.
 
 `move_symbol` and `safe_delete_symbol` (the facade's `refactor move` / `refactor delete`) relocate or remove **one symbol**, selected by symbol ID. `move_symbol` is Go-only — a non-Go symbol is refused with an explicit unsupported-language error — and a cross-package move rewrites every qualified reference and fixes the imports on both sides, while a same-package move leaves callers untouched. `safe_delete_symbol` works for any indexed language: it computes the referencing edges first and refuses the delete while any remain unless `force` is set, and `propagate` turns that refusal into a per-caller delete-and-patch plan.
 
+A real `safe_delete_symbol` (`dry_run:false`) does not count references while a re-index could be hiding one. Every refusal below is the retriable `file_view_pending` error and writes nothing, so a retry is safe; a dry run answers from the graph as before.
+
+- **Whole-repository re-index.** While any repository is being rebuilt, the delete refuses at once with `reason:"reindex_in_flight"` and `repositories` naming the ones in flight.
+- **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The delete takes its final reference count only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes during that count — refuses with `reason:"reindex_in_flight"`.
+- **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, or to a cascade member, is still parked, the delete refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. Only references that were bound to that symbol count: an unresolved call that merely shares its name does not block the delete. The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` overrides this check.
+
 `batch_edit`'s `move_file` and `delete_file` operate on a **whole file** of any language and rewrite nothing: no callers, no imports, no symbol analysis. They take a path selector, and source and destination must both resolve inside an indexed repository. A destination is never overwritten — an existing destination fails the transaction — and a symlink source or a destination path with any symlink component below the repository root is refused, so a lifecycle write cannot escape the repository. Optional `expected_sha256` pins the complete source bytes and fails the transaction on drift. The receipt records before/after digests per touched path, and a commit failure rolls every touched file back. Two batch paths that name one file are refused rather than given independent futures — a hard link, a case alias on a case-insensitive filesystem (which is what a case-only rename is), or a symlink and the file it points at. Two destinations that do not exist yet and whose names differ only by case or by Unicode normalisation (NFC versus NFD) — or that are the same name spelled through two paths to one directory — are refused on the same grounds, on every filesystem and even under a directory the batch would create: nothing on disk distinguishes them, so the batch cannot say which file was meant.
 
 `dry_run: true` writes nothing and returns the resolved plan. A lifecycle entry carries `resolved_path` and `source_state`; a `move_file` entry adds `resolved_destination` and `destination_state`. A path state is `{exists, kind, git, ignored}` plus `sha256` on a source that is a regular file — a destination never carries a digest. `git` is `tracked` / `untracked` / `ignored` / `absent` / `unknown` (git unavailable, not a repository, timed out, or a path git refuses to answer for, such as one that crosses a symlinked directory). A content edit is reported only when its path aliases another path in the batch, and then carries `resolved_path` and its status and nothing else. A lifecycle precondition, the destination guard, or the aliasing rule reports `status: "conflict: …"` spelled exactly like the abort it predicts; an argument failure reports `status: "failed: …"` — including an `edit_symbol` item whose file cannot be located because the request has no resolvable root or reads a committed tree, which the real run would refuse the same way; and the top-level `conflicts` counts both. Content edits are not checked against disk until the locked commit, so an absent path, a directory, or an `old_string` that is not there still reports `planned`.
@@ -520,21 +528,32 @@ happened at all. A call abandoned before its response returns no evidence block
 
 ### Source mutation acknowledgement policy
 
-Set the daemon's startup configuration to choose when source edits acknowledge:
+The daemon's startup configuration chooses when source edits acknowledge.
+`local` is the default. It returns after the disk commit, exact file projection
+when available, and watcher admission, typically within a few hundred
+milliseconds. Cross-file relations (callers, usages, impact) for the edited
+symbols publish in the background and can lag the reply by a few seconds.
+
+`full` waits for the complete admitted patch, for up to the existing
+three-second publication budget. Select it to restore the behaviour of releases
+before v0.64.14:
 
 ```yaml
 edit:
   ack: full
 ```
 
-`full` is the default. It waits for the complete admitted patch, for up to the
-existing three-second publication budget. `local` returns after the disk commit,
-exact file projection when available, and watcher admission. Both policies
-release source path locks before waiting; a graph failure never reverses a disk
-commit. Invalid modes are rejected. This is daemon configuration, not a tool
-argument, and the response's `ack_mode` records the policy used for the operation.
-Existing `require_fresh`, `freshness_scope`, and `wait_deadline` metadata can
-request a specific tier under either policy.
+Both policies release source path locks before waiting; a graph failure never
+reverses a disk commit. Invalid modes are rejected. This is daemon
+configuration, not a tool argument, and the response's `ack_mode` records the
+policy used for the operation.
+
+To wait for fresh relations on a single call without changing the daemon
+policy, send the existing request metadata `require_fresh:true` with
+`freshness_scope:"relations"` (or `"file"` / `"derived"`) and an absolute
+RFC3339 `wait_deadline`. The reply then returns once that tier is fresh or the
+deadline passes, under either policy. Reads can do the same, or check
+`graph_freshness` first (see [Publication tiers and freshness](#publication-tiers-and-freshness)).
 
 Each committed source-file response adds `commit_seq`, the actual raw-byte
 `content_sha256` when known, `readback_exact`, and `graph_status_hint`.
@@ -554,7 +573,7 @@ invalidation can make a replay's file view unavailable or historical. Replays
 and `mutation_status` refresh live receipt evidence without parsing or writing
 again. Transactional batches retain journal authority and report per-file
 `file_views`; restarting does not reconstruct an original process-local
-projection sequence from the journal. Report full/default and explicit-local
+projection sequence from the journal. Report default-local and explicit-full
 measurements separately; changing the mode does not establish a latency target.
 
 ### Publication tiers and freshness

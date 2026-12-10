@@ -8,18 +8,7 @@ import (
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-// This diagnostic records the actual compiled Store method set, rather than
-// interpreting incomplete symbol-search results as absence. The semantic test
-// below remains required if an optional bulk implementation is added later.
-func TestGoPackageOwnershipActualStoreBulkCapability(t *testing.T) {
-	var store *store_sqlite.Store
-	_, full := any(store).(graph.BackendResolver)
-	scoped, hasScoped := reflect.TypeOf(store).MethodByName("ResolveAllBulkScoped")
-	t.Logf("actual Store backend full=%v scoped=%v scoped_type=%v", full, hasScoped, scoped.Type)
-}
 
 // This is the retained sensitive real cold/sparse fixture, strengthened to
 // require BOTH the package import and call targets. The independent oracle is

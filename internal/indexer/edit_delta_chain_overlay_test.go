@@ -739,7 +739,20 @@ func (r *chainOverlayRun) checkReads(t *testing.T, label string, d chainOverlayD
 		for _, row := range scanProvidesRows(p.plain) {
 			want[row.repo] = append(want[row.repo], row.edge)
 		}
-		chainOverlaySame(t, "provides", render(o.rows()), render(want))
+		// Over a chain the rows come from edge scans: no adjacency read
+		// for the chain's paths.
+		cache := editDeltaBaseCache(p.key)
+		adjacency := func() int {
+			bh, bm := cache.StackBaseAdjacencyStats()
+			lh, lm := cache.StackLayerAdjacencyStats()
+			return bh + bm + lh + lm
+		}
+		before := adjacency()
+		got := o.rows()
+		if reads := adjacency() - before; d.depth > 0 && reads != 0 {
+			t.Errorf("provides over a chain of depth %d requested %d adjacency reads, want 0", d.depth, reads)
+		}
+		chainOverlaySame(t, "provides", render(got), render(want))
 	})
 	t.Run(label+"/param_index", func(t *testing.T) {
 		changed := []string{builderRepoPrefix + "/app/caller.go"}

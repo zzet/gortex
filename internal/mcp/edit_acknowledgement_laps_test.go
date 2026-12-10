@@ -11,6 +11,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -138,6 +139,7 @@ func TestEditAcknowledgementRealParseGatePreservesVerdictsAndApplicability(t *te
 func TestEditAcknowledgementRealDiskAndCanonicalTicketBoundaries(t *testing.T) {
 	for _, scheduleErr := range []error{nil, errors.New("fixture refused enqueue")} {
 		s := newMutationServer()
+		s.editAckMode = config.EditAckFull
 		s.watcher = &canonicalPublicationWatcher{mutationTestWatcher: mutationTestWatcher{scheduleErr: scheduleErr}}
 		path := filepath.Join(t.TempDir(), "written.go")
 		var record *mutationCommitRecord
@@ -193,6 +195,7 @@ func TestEditAcknowledgementActualWaitTimerAndCancellation(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "timer", true: "caller cancellation"}[cancelled], func(t *testing.T) {
 			s := newMutationServer()
+			s.editAckMode = config.EditAckFull
 			s.mutationReindexWait = 5 * time.Millisecond // exercise the existing timer, not a latency assertion
 			done := make(chan indexer.MutationResult, 1)
 			ctx, cancel := context.WithCancel(canonicalTimingContext())

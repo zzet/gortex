@@ -69,6 +69,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("api-route preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(route))
 	}
 
+	atl := Config{Provider: "atlara"}
+	cp, ok = atl.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.atlara.ai/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "ATLARA_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(atl) != ProfileFrontier {
+		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
+	}
+
 	inf := Config{Provider: "infer"}
 	cp, ok = inf.ActiveCustom()
 	if !ok || cp.BaseURL != "https://infer.flow7.org/v1" || cp.Model != "infer/gpt-6.1-terra:low-cost" || cp.APIKeyEnv != "INFER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(inf) != ProfileFrontier {

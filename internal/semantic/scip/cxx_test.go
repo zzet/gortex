@@ -16,19 +16,19 @@ func TestParseCxxSymbol(t *testing.T) {
 		want   cxxSymbol
 		ok     bool
 	}{
-		{"cxx . . $ ABH1CharacterBase#", cxxSymbol{name: "ABH1CharacterBase", suffix: '#'}, true},
-		{"cxx . . $ ABH1CharacterBase#OnDeathStarted(a0d34a269893e286).",
-			cxxSymbol{owner: "ABH1CharacterBase", name: "OnDeathStarted", suffix: '('}, true},
+		{"cxx . . $ AMyCharacterBase#", cxxSymbol{name: "AMyCharacterBase", suffix: '#'}, true},
+		{"cxx . . $ AMyCharacterBase#OnDeathStarted(a0d34a269893e286).",
+			cxxSymbol{owner: "AMyCharacterBase", name: "OnDeathStarted", suffix: '('}, true},
 		{"cxx . . $ UE/Math/TVector#Size(49f6e7a06ebc5aa8).",
 			cxxSymbol{namespace: "UE::Math", owner: "TVector", name: "Size", suffix: '('}, true},
-		{"cxx . . $ ABH1CharacterBase#`operator new`(d3ae1967ce9cc5c7).",
-			cxxSymbol{owner: "ABH1CharacterBase", name: "operator new", suffix: '('}, true},
-		{"cxx . . $ ABH1CharacterBase#HealthComponent.", cxxSymbol{owner: "ABH1CharacterBase", name: "HealthComponent", suffix: '.'}, true},
-		{"cxx . . $ LogBH1Character.", cxxSymbol{name: "LogBH1Character", suffix: '.'}, true},
+		{"cxx . . $ AMyCharacterBase#`operator new`(d3ae1967ce9cc5c7).",
+			cxxSymbol{owner: "AMyCharacterBase", name: "operator new", suffix: '('}, true},
+		{"cxx . . $ AMyCharacterBase#HealthComponent.", cxxSymbol{owner: "AMyCharacterBase", name: "HealthComponent", suffix: '.'}, true},
+		{"cxx . . $ LogMyCharacter.", cxxSymbol{name: "LogMyCharacter", suffix: '.'}, true},
 		{"cxx . . $ `unrealengine/Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h:779:9`!",
 			cxxSymbol{name: "unrealengine/Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h:779:9", suffix: '!'}, true},
 		// A file, a local, a member of a function: nothing the graph names.
-		{"cxx . . $ `<file>/bh1/Source/BountyHunter/Character/BH1CharacterBase.h`/", cxxSymbol{}, false},
+		{"cxx . . $ `<file>/MyGame/Source/MyGame/Character/MyCharacterBase.h`/", cxxSymbol{}, false},
 		{"local 17", cxxSymbol{}, false},
 		{"cxx . . $ F#run(1a).Local#", cxxSymbol{}, false},
 		{"cxx . . $ F#run(1a).(x)", cxxSymbol{}, false},
@@ -258,4 +258,43 @@ func TestResolveCxxExternalSymbolsNamesakes(t *testing.T) {
 		"TArray is defined twice, so its Num binds to nothing; a namespaced function does not bind to a global "+
 			"namesake or one in another namespace, nor a global one to a namespaced namesake; a namespaced and a "+
 			"global function each bind to their own")
+}
+
+// TestResolveCxxExternalTypeNamespaces covers how a type symbol's namespace
+// meets a node's scope_ns: a global symbol refuses a namespaced namesake,
+// which no longer makes the global node ambiguous, and a namespaced symbol
+// still binds to a node that records no namespace, as every struct node does.
+func TestResolveCxxExternalTypeNamespaces(t *testing.T) {
+	const (
+		pluginClient = "engine/Plugins/Anim/ViewportClient.h::FViewportClient"
+		globalName   = "engine/CoreUObject/PackageName.h::FPackageName"
+		pluginName   = "engine/Plugins/Tool/PackageName.h::FPackageName"
+		logData      = "engine/Core/LogMacros.h::FStaticBasicLogDynamicData"
+
+		clientSym  = "cxx . . $ FViewportClient#"
+		nameSym    = "cxx . . $ FPackageName#"
+		logDataSym = "cxx . . $ UE/Logging/Private/FStaticBasicLogDynamicData#"
+	)
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		// The global FViewportClient has no node; only a plugin's namesake does.
+		{ID: pluginClient, Kind: graph.KindType, Name: "FViewportClient", FilePath: "engine/Plugins/Anim/ViewportClient.h", StartLine: 18, EndLine: 61, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "class", "scope_ns": "UE::Anim::Editor"}},
+		{ID: globalName, Kind: graph.KindType, Name: "FPackageName", FilePath: "engine/CoreUObject/PackageName.h", StartLine: 40, EndLine: 900, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "class"}},
+		{ID: pluginName, Kind: graph.KindType, Name: "FPackageName", FilePath: "engine/Plugins/Tool/PackageName.h", StartLine: 10, EndLine: 30, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "class", "scope_ns": "UE::Tool"}},
+		// A struct node never records its namespace.
+		{ID: logData, Kind: graph.KindType, Name: "FStaticBasicLogDynamicData", FilePath: "engine/Core/LogMacros.h", StartLine: 123, EndLine: 128, Language: "cpp", RepoPrefix: "engine",
+			Meta: map[string]any{"type_flavor": "struct"}},
+	}, nil)
+
+	got := resolveCxxExternalSymbols(g, []string{clientSym, nameSym, logDataSym})
+	ids := make(map[string]string, len(got))
+	for symbol, n := range got {
+		ids[symbol] = n.ID
+	}
+	assert.Equal(t, map[string]string{nameSym: globalName, logDataSym: logData}, ids,
+		"a global type does not bind to a namespaced namesake, and so binds to the one global node; "+
+			"a namespaced type binds to a node with no recorded namespace")
 }

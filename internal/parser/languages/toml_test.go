@@ -47,3 +47,16 @@ func TestTOMLExtractor_FileNode(t *testing.T) {
 	assert.Equal(t, 1, len(files))
 	assert.Equal(t, "test.toml", files[0].Name)
 }
+
+func TestTOMLExtractor_CargoLibraryName(t *testing.T) {
+	for _, tc := range []struct{ file, src, want string }{
+		{"Cargo.toml", "[package]\nname = \"some-app\"\n", "some_app"},
+		{"crates/app/Cargo.toml", "[package]\nname = \"some-app\"\n[lib]\nname = \"other_name\"\n", "other_name"},
+		{"settings.toml", "[package]\nname = \"some-app\"\n", ""},
+	} {
+		result, err := NewTOMLExtractor().Extract(tc.file, []byte(tc.src))
+		require.NoError(t, err)
+		name, _ := result.Nodes[0].Meta["cargo_library_name"].(string)
+		require.Equal(t, tc.want, name)
+	}
+}

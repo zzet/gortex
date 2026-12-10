@@ -2,7 +2,6 @@ package analysis
 
 import (
 	"iter"
-	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -93,7 +92,7 @@ func deadCodeMethodEvidence(g graph.Reader, candidates []*graph.Node, incoming m
 		}
 		used := false
 		for _, edge := range incoming[n.ID] {
-			if edge != nil && slices.Contains(usage, edge.Kind) {
+			if countsAsUse(edge, n, usage) {
 				used = true
 				break
 			}
