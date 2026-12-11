@@ -17,8 +17,9 @@ import (
 // carries a Build Server Protocol config (buildServer.json, or a file in a
 // .bsp directory). OFF by default: sourcekit-lsp launches the argv such a
 // file names as soon as it initializes, so the file is code execution from
-// the indexed repository. It is read from the process environment only —
-// never from repository or user config files — and only for repositories you
+// the indexed repository. It is read from the daemon's environment only —
+// never from repository or user config files, and not by an embedded
+// `gortex mcp` (see IgnoreTrustEnvironment) — and only for repositories you
 // trust.
 const AllowLocalBuildServersEnv = "GORTEX_ALLOW_LOCAL_BUILD_SERVERS"
 
@@ -108,7 +109,7 @@ func rootBuildServerConfig(root string) string {
 // allowed. It is evaluated on every spawn so a config that appears after the
 // daemon started is still caught on the next start or restart.
 func localBuildServerRefusal(specName, command string, args []string, root string) (string, bool) {
-	if !isSourceKitServer(specName, command, args) || envTruthy(AllowLocalBuildServersEnv) {
+	if !isSourceKitServer(specName, command, args) || trustEnv(AllowLocalBuildServersEnv) {
 		return "", false
 	}
 	cfg := rootBuildServerConfig(root)
@@ -190,7 +191,7 @@ func (p *Provider) specName() string {
 // server gate: it launches sourcekit-lsp, or it serves Swift (whose servers
 // read the same configs) through any launcher.
 func (p *Provider) gatesBuildServers() bool {
-	if envTruthy(AllowLocalBuildServersEnv) {
+	if trustEnv(AllowLocalBuildServersEnv) {
 		return false
 	}
 	return isSourceKitServer(p.specName(), p.command, p.args) || slices.Contains(p.languages, "swift")
