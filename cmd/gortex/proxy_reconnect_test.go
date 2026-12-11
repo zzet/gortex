@@ -206,7 +206,7 @@ func TestRelayResetRestoresPlanningMode(t *testing.T) {
 		t.Fatalf("second restore frame = %s, want notifications/initialized", got)
 	}
 	planning := daemonB.next(t)
-	if tool, toggle := proxyToolCallInfo(planning); tool != "session" || !toggle || testFrameHasID(planning, "2") {
+	if replayed, ok := pendingRequest(planning); !ok || replayed.tool != "session" || !replayed.planningToggle || testFrameHasID(planning, "2") {
 		t.Fatalf("third restore frame = %s, want the planning toggle under a restore id", planning)
 	}
 	if !bytes.Contains(planning, []byte(`"mode":"planning"`)) {
