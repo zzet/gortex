@@ -684,6 +684,10 @@ type CheckoutCoordinator struct {
 	routedHintSeq uint64
 	// backlog holds generations a retire refused. The janitor retries them.
 	backlog map[int64]struct{}
+	// kept is the one unpublished generation this coordinator retains: a
+	// build reservation left building for its retry to adopt
+	// (checkout_scratch_generation.go). Guarded by mu.
+	kept keptReservation
 	// publication is the run of cycles that published nothing
 	// (checkout_publication_stall.go).
 	publication checkoutPublicationStallRun
@@ -3359,6 +3363,7 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 		ProjectID:     c.projectID,
 	})
 	viewmetrics.Observe(viewmetrics.CoordinatorBuildSeconds, time.Since(started), viewmetrics.SlotCommit)
+	c.noteReservation(ctx, identity.LayerID, generationID, report, err)
 	if err != nil {
 		return 0, false, err
 	}
@@ -3920,6 +3925,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			return id, report, motion.buildError(ctx, id, c.root, err)
 		}()
 		viewmetrics.Observe(viewmetrics.CoordinatorBuildSeconds, time.Since(started), viewmetrics.SlotDirty)
+		c.noteReservation(ctx, identity.LayerID, generationID, report, err)
 		if report.Work != nil {
 			work = report.Work
 		}
@@ -4912,11 +4918,17 @@ func (c *CheckoutCoordinator) DrainRetirements() []int64 {
 		return nil
 	}
 	c.closeByteAnchor()
+	// The retained reservation goes too, failed first: no coordinator of this
+	// checkout is left to adopt it.
+	kept := c.releaseKeptForOwing()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]int64, 0, len(c.backlog)+len(c.retained)+len(c.retainedDirty)+1)
+	out := make([]int64, 0, len(c.backlog)+len(c.retained)+len(c.retainedDirty)+2)
 	for generationID := range c.backlog {
 		out = append(out, generationID)
+	}
+	if kept > 0 {
+		out = append(out, kept)
 	}
 	for _, entry := range c.retained {
 		out = append(out, entry.generationID)

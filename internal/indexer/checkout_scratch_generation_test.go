@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,34 +11,46 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// unpublishedDirtyGeneration reserves a working-tree generation the way an
-// interactive build of c does and fails it the way abandon does. withPayload
-// writes one node first, as a build cancelled after its first batch has.
-func unpublishedDirtyGeneration(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator, attempt string, withPayload bool) int64 {
+// reserveDirtyGeneration reserves a generation on layer (c's working-tree
+// layer when empty) the way an interactive build of c does, created at
+// createdAt. withPayload writes one node, as a build stopped after its first
+// batch has.
+func reserveDirtyGeneration(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator, layer, attempt string, createdAt time.Time, withPayload bool) int64 {
 	t.Helper()
 	ctx := context.Background()
 	route := f.route()
 	identity := c.dirtyIdentity(route.GraphID, route.CommitGenerationID)
+	if layer == "" {
+		layer = identity.LayerID
+	}
 	generationID, handle, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
-		OwnerKind: identity.OwnerKind, GraphID: identity.GraphID, LayerID: identity.LayerID,
+		OwnerKind: identity.OwnerKind, GraphID: identity.GraphID, LayerID: layer,
 		CheckoutID: identity.CheckoutID, GenerationKind: identity.GenerationKind,
 		BaseGenerationID:     route.CommitGenerationID,
-		LowerViewFingerprint: "cancelled-" + attempt, TreeOID: f.treeA,
+		LowerViewFingerprint: "attempt-" + attempt, TreeOID: f.treeA,
 		ConfigHash: identity.ConfigHash, ExtractorVersions: identity.ExtractorVersions,
 		ResolverVersion: identity.ResolverVersion, DependencyRevision: identity.DependencyRevision,
-		CreatedAt: time.Now().Unix(),
+		CreatedAt: createdAt.Unix(),
 	})
 	if err != nil {
-		t.Fatalf("reserve working-tree generation %s: %v", attempt, err)
+		t.Fatalf("reserve generation %s: %v", attempt, err)
 	}
 	if withPayload {
-		file := builderRepoPrefix + "::cancelled_" + attempt + ".go"
+		file := builderRepoPrefix + "::attempt_" + attempt + ".go"
 		handle.AddBatch([]*graph.Node{{
-			ID: file + "::Cancelled", Kind: graph.KindFunction, Name: "Cancelled",
+			ID: file + "::Attempt", Kind: graph.KindFunction, Name: "Attempt",
 			FilePath: file, RepoPrefix: builderRepoPrefix, Language: "go",
 		}}, nil)
 	}
-	if err := f.catalog.FailViewGeneration(ctx, generationID, "a newer save superseded the build", store_sqlite.ViewGenerationBuilding); err != nil {
+	return generationID
+}
+
+// unpublishedDirtyGeneration is a working-tree reservation failed the way
+// abandon fails it.
+func unpublishedDirtyGeneration(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator, attempt string, withPayload bool) int64 {
+	t.Helper()
+	generationID := reserveDirtyGeneration(t, f, c, "", attempt, time.Now(), withPayload)
+	if err := f.catalog.FailViewGeneration(context.Background(), generationID, "a newer save superseded the build", store_sqlite.ViewGenerationBuilding); err != nil {
 		t.Fatalf("fail working-tree generation %d: %v", generationID, err)
 	}
 	return generationID
@@ -166,5 +179,118 @@ func TestBackToBackFailuresOweNonEmptyRows(t *testing.T) {
 	}
 	if backlog.BytesEstimate <= 0 {
 		t.Fatalf("backlog bytes_estimate = %d with two unpublished generations holding payload", backlog.BytesEstimate)
+	}
+}
+
+// walRefusal is the error a build the WAL headroom refused returns.
+var walRefusal = fmt.Errorf("%w: drain paused", store_sqlite.ErrWarmupWALPressure)
+
+func discovered(t *testing.T, l *CheckoutLifecycle, generationID int64) bool {
+	t.Helper()
+	found, err := l.discoverDeferredRetirementsFor(context.Background(), nil, nil, l.coordinatorRetainedSet(l.registeredCoordinators()))
+	if err != nil {
+		t.Fatalf("discover deferred retirements: %v", err)
+	}
+	return slices.Contains(found, generationID)
+}
+
+// A reservation the WAL headroom refused stays building for its retry. Its
+// coordinator retains it — the one unpublished generation it may — so the
+// orphan discovery leaves it alone however old it is, while an unretained
+// one of the same age is collected. Failures beside it are not retained;
+// an attempt on its layer with another identity fails it and owes it.
+func TestWALRefusedKeptReservationIsTheScratch(t *testing.T) {
+	ctx := context.Background()
+	f := newCoordinatorFixture(t)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	started := time.Now()
+	old := started.Add(-2 * time.Minute)
+	layer := dirtyLayerID(f.checkoutID)
+
+	kept := reserveDirtyGeneration(t, f, c, "", "kept", old, true)
+	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, walRefusal)
+	if got := c.keptReservationID(); got != kept {
+		t.Fatalf("retained reservation = %d, want the WAL-refused %d", got, kept)
+	}
+	orphan := reserveDirtyGeneration(t, f, c, "orphan-layer", "orphan", old, false)
+
+	l := newGenerationRetirementLifecycle(f.store, started)
+	l.coordinators = map[string]*CheckoutCoordinator{f.checkoutID: c}
+	if !discovered(t, l, orphan) {
+		t.Fatalf("an unretained building generation %d past the grace was not discovered", orphan)
+	}
+	if discovered(t, l, kept) {
+		t.Fatalf("discovery swept the retained reservation %d", kept)
+	}
+	if !c.retirementInUseContext(ctx, kept) {
+		t.Fatalf("the retained reservation %d is not in use for retirement", kept)
+	}
+	if got := len(l.keptReservationSet()); got != 1 {
+		t.Fatalf("retained reservations = %d, want 1", got)
+	}
+
+	// A failure on another layer is owed, not retained.
+	other := reserveDirtyGeneration(t, f, c, "other-layer", "other", started, true)
+	if err := f.catalog.FailViewGeneration(ctx, other, "cancelled", store_sqlite.ViewGenerationBuilding); err != nil {
+		t.Fatalf("fail generation %d: %v", other, err)
+	}
+	c.noteReservation(ctx, "other-layer", other, BuildReport{GenerationID: other}, context.Canceled)
+	if got := c.disposeUnpublished(ctx, other, false, "failed working-tree build"); got != unpublishedDeferred {
+		t.Fatalf("a failure beside the reservation settled as %q, want %q", got, unpublishedDeferred)
+	}
+	if got := c.keptReservationID(); got != kept {
+		t.Fatalf("retained reservation after an unrelated failure = %d, want %d", got, kept)
+	}
+
+	// An attempt on the reservation's layer with another identity releases it.
+	next := reserveDirtyGeneration(t, f, c, "", "next", started, false)
+	c.noteReservation(ctx, layer, next, BuildReport{GenerationID: next}, nil)
+	if got := c.keptReservationID(); got != 0 {
+		t.Fatalf("retained reservation after another identity built = %d, want none", got)
+	}
+	row, found := f.generation(kept)
+	if !found || row.State != store_sqlite.ViewGenerationFailed {
+		t.Fatalf("released reservation %d: found=%v state=%q, want failed", kept, found, row.State)
+	}
+	if !coordinatorOwes(c, kept) {
+		t.Fatalf("released reservation %d holding payload is not owed", kept)
+	}
+}
+
+// A coordinator going away retains nothing: its reservation is failed and
+// handed over with the rest of what it owes. A coordinator that vanished
+// without that hand-over (a restart) holds nothing either, and discovery
+// collects what it left.
+func TestParkOwesScratchRow(t *testing.T) {
+	ctx := context.Background()
+	f := newCoordinatorFixture(t)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	started := time.Now()
+	old := started.Add(-2 * time.Minute)
+	layer := dirtyLayerID(f.checkoutID)
+
+	kept := reserveDirtyGeneration(t, f, c, "", "kept", old, true)
+	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, walRefusal)
+	owed := c.DrainRetirements()
+	if !slices.Contains(owed, kept) {
+		t.Fatalf("drained retirements %v omit the retained reservation %d", owed, kept)
+	}
+	if got := c.keptReservationID(); got != 0 {
+		t.Fatalf("retained reservation after the drain = %d, want none", got)
+	}
+	if row, found := f.generation(kept); !found || row.State != store_sqlite.ViewGenerationFailed {
+		t.Fatalf("drained reservation %d: found=%v state=%q, want failed", kept, found, row.State)
+	}
+
+	// A reservation whose coordinator never handed it over.
+	stranded := reserveDirtyGeneration(t, f, c, "", "stranded", old, true)
+	c.noteReservation(ctx, layer, stranded, BuildReport{GenerationID: stranded}, walRefusal)
+	restarted := newGenerationRetirementLifecycle(f.store, started)
+	for _, generationID := range []int64{kept, stranded} {
+		if !discovered(t, restarted, generationID) {
+			t.Fatalf("after a restart, discovery did not collect generation %d", generationID)
+		}
 	}
 }

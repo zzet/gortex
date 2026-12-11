@@ -535,6 +535,7 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
 
 	const abandonedBuildingGrace = time.Minute
 	abandonedBefore := l.clock().Add(-abandonedBuildingGrace).Unix()
+	kept := l.keptReservationSet()
 	scanState := func(state store_sqlite.ViewGenerationState, label string) error {
 		var cursor int64
 		for {
@@ -544,6 +545,11 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
 				Limit:              pageSize,
 			})
 			for _, row := range rows {
+				// A live coordinator's retained build reservation is not an
+				// orphan, however old (checkout_scratch_generation.go).
+				if _, held := kept[row.GenerationID]; held {
+					continue
+				}
 				if state == store_sqlite.ViewGenerationBuilding &&
 					row.CreatedAt >= l.buildingRecoveryCutoff &&
 					row.CreatedAt > abandonedBefore {

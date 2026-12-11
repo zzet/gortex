@@ -33,6 +33,10 @@ func (c *CheckoutCoordinator) retirementInUseContext(ctx context.Context, genera
 	if leased := c.inUse(); leased != nil && leased(generationID) {
 		return true
 	}
+	// A retained build reservation waits for its retry, not for the sweep.
+	if c.keptReservationID() == generationID {
+		return true
+	}
 	if !c.holdsRetainedOrRouted(generationID) {
 		return false
 	}

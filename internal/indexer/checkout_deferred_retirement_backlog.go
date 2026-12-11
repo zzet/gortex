@@ -33,7 +33,8 @@ type RetirementBacklog struct {
 	// BytesEstimate is the stored payload size the owed generations recorded
 	// at publication. A generation that never published recorded none; it is
 	// estimated from its node and edge counters instead (at least one byte
-	// each), and counts zero only while the counters are not seeded.
+	// each), and counts zero only while the counters are not seeded. The
+	// coordinators' retained build reservations are estimated the same way.
 	BytesEstimate int64 `json:"bytes_estimate"`
 	// DebtAgeSeconds is how long eligible debt has been waiting without the
 	// backlog emptying (0 when none is).
@@ -79,16 +80,21 @@ func (l *CheckoutLifecycle) retirementBacklogFromContext(ctx context.Context, ro
 	owed := l.owedRetirementSet()
 	out.Generations = len(owed)
 	out.Parked = l.pruneRetirementParked(owed)
+	// A coordinator's retained build reservation holds payload on disk as
+	// surely as owed debt does (checkout_scratch_generation.go).
+	kept := l.keptReservationSet()
 	var unpublished []int64
 	for _, row := range rows {
 		if row.State == store_sqlite.ViewGenerationRetiring {
 			out.Retiring++
 		}
-		if _, ok := owed[row.GenerationID]; ok {
+		_, isOwed := owed[row.GenerationID]
+		_, isKept := kept[row.GenerationID]
+		if isOwed {
 			out.BytesEstimate += row.StorageBytes
-			if row.StorageBytes == 0 && row.PublishedAt == 0 {
-				unpublished = append(unpublished, row.GenerationID)
-			}
+		}
+		if (isOwed || isKept) && row.StorageBytes == 0 && row.PublishedAt == 0 {
+			unpublished = append(unpublished, row.GenerationID)
 		}
 	}
 	out.BytesEstimate += l.unpublishedBytesEstimate(ctx, unpublished)
