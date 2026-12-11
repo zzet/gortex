@@ -93,12 +93,17 @@ func TestBatchWaitApplicabilityPreservesFullAndRequireFreshWaits(t *testing.T) {
 			if requireFresh {
 				s.editAckMode = config.EditAckLocal
 			}
-			s.mutationReindexWait = time.Second
 			w := &batchAckWaitTierWatcher{watchedTierFixture: watchedTierFixture{paths: make(map[string]indexer.MutationTierState)}, done: make(map[string]chan indexer.MutationResult)}
 			s.SetWatcher(w)
-			waiting := make(chan struct{})
+			waiting := make(chan time.Time, 1)
 			var waitOnce sync.Once
-			s.releaseDispatchSlot = func(context.Context, <-chan struct{}) bool { waitOnce.Do(func() { close(waiting) }); return true }
+			s.releaseDispatchSlot = func(waitCtx context.Context, _ <-chan struct{}) bool {
+				waitOnce.Do(func() {
+					deadline, _ := waitCtx.Deadline()
+					waiting <- deadline
+				})
+				return true
+			}
 			paths := []string{filepath.Join(root, "full-a.go"), filepath.Join(root, "full-b.go")}
 			for _, path := range paths {
 				require.NoError(t, os.WriteFile(path, []byte("package main\nfunc BeforeFull() {}\n"), 0600))
@@ -108,10 +113,12 @@ func TestBatchWaitApplicabilityPreservesFullAndRequireFreshWaits(t *testing.T) {
 				map[string]any{"op": "edit_file", "path": paths[0], "old_string": "BeforeFull", "new_string": "AfterFull"},
 				map[string]any{"op": "edit_file", "path": paths[1], "old_string": "BeforeFull", "new_string": "AfterFull"},
 			}}
+			var requestedDeadline time.Time
 			if requireFresh {
+				requestedDeadline = time.Now().Add(8 * time.Second)
 				req.Params.Arguments.(map[string]any)["require_fresh"] = true
 				req.Params.Arguments.(map[string]any)["freshness_scope"] = "relations"
-				req.Params.Arguments.(map[string]any)["wait_deadline"] = time.Now().Add(time.Second).Format(time.RFC3339Nano)
+				req.Params.Arguments.(map[string]any)["wait_deadline"] = requestedDeadline.Format(time.RFC3339Nano)
 			}
 			ctx, ack, _ := s.withEditAcknowledgement(canonicalTimingContext())
 			joined := make(chan struct{})
@@ -149,7 +156,10 @@ func TestBatchWaitApplicabilityPreservesFullAndRequireFreshWaits(t *testing.T) {
 				s.indexer.Close()
 			}()
 			select {
-			case <-waiting:
+			case deadline := <-waiting:
+				if requireFresh {
+					require.WithinDuration(t, requestedDeadline, deadline, 0, "explicit deadline must not be capped at the plain ACK budget")
+				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("required wait never entered its real passive-wait branch")
 			}

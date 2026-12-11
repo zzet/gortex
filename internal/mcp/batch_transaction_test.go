@@ -743,8 +743,7 @@ func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *tes
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled, done: done, generation: 7})
-	s.editAckMode = config.EditAckFull
-	s.mutationReindexWait = 5 * time.Millisecond
+	s.editAckMode = config.EditAckLocal
 	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	receipt, err := s.runBatchTransaction(context.Background(), edits, "pending-graph")

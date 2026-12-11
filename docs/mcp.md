@@ -536,6 +536,13 @@ publication is still tracked and can finish on its own. A `failed` publication
 is terminal for that transaction; repair it separately with
 `workspace_admin` operation `reindex`.
 
+Once a batch commits, it can return `disk_status=committed` and
+`graph_status=pending` even during daemon startup, before the watcher is ready.
+For canonical batches, full ACK gives graph admission and publication a shared
+wait budget, and local ACK does not wait for publication. Checkout batches
+return after ticket admission without waiting for publication. Check the same
+transaction ID for the final verdict; do not resend to make a pending batch finish.
+
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write
 happened at all. A call abandoned before its response returns no evidence block

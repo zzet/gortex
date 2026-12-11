@@ -159,22 +159,30 @@ func (s *Server) awaitConsumerFreshness(ctx context.Context, req mcp.CallToolReq
 // laggingMutationReceipts returns the request's mutation receipts whose edit
 // the graph has not published: still pending, or terminally failed.
 func (s *Server) laggingMutationReceipts(ctx context.Context) []*mutationReceipt {
-	var lagging []*mutationReceipt
-	if paths, watched := s.canonicalTierPaths(ctx); watched {
-		for path, tiers := range paths {
-			if !tiers.Failed && !tiers.RelationsAt.IsZero() {
-				continue
-			}
-			receipt := &mutationReceipt{path: path, generation: tiers.Generation}
-			if tiers.Failed {
-				receipt.completed = true
-				receipt.result.Err = errors.New("file publication failed")
-			}
-			lagging = append(lagging, receipt)
+	paths, watched := s.canonicalTierPaths(ctx)
+	lagging := s.laggingTrackedMutationReceipts(ctx, watched)
+	for path, tiers := range paths {
+		if !tiers.Failed && !tiers.RelationsAt.IsZero() {
+			continue
 		}
-		return lagging
+		receipt := &mutationReceipt{path: path, generation: tiers.Generation}
+		if tiers.Failed {
+			receipt.completed = true
+			receipt.result.Err = errors.New("file publication failed")
+		}
+		lagging = append(lagging, receipt)
 	}
+	return lagging
+}
+
+func (s *Server) laggingTrackedMutationReceipts(ctx context.Context, watched bool) []*mutationReceipt {
+	var lagging []*mutationReceipt
 	for _, receipt := range s.mutationReceiptsForRepos(ctx) {
+		// Watcher tiers subsume watcher receipts, not reconciliation tickets
+		// admitted before the watcher could own this frontier.
+		if watched && (receipt.generation != 0 || receipt.checkoutScoped) {
+			continue
+		}
 		if outcome := receipt.outcome(true); outcome.Pending || outcome.Err != nil || !outcome.Reindexed {
 			lagging = append(lagging, receipt)
 		}

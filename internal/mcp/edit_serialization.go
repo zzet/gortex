@@ -86,6 +86,7 @@ type mutationReceipt struct {
 	checkoutID                 string
 	checkoutIncarnation        string
 	barrierRecoveredGeneration uint64
+	reconciled                 bool // a later publication repaired this generationless failure
 	// viewPin is the requesting call's hold on the view the admitted work was
 	// admitted against. Publication runs on a coordinator or watcher loop the
 	// request does not wait for, so the request's own lease is long gone by
@@ -327,7 +328,7 @@ func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo,
 		receipt.completed = true
 		receipt.mu.Unlock()
 		completeCanonicalPublication(publication, result)
-		if result.Err == nil && result.Reindexed && !receipt.checkoutScoped {
+		if result.Err == nil && result.Reindexed && !receipt.checkoutScoped && receipt.generation != 0 {
 			s.resolveSupersededFailedReceipts(receipt.path, receipt.generation, result)
 		}
 		if result.Err == nil && result.Reindexed && result.AppliedGeneration > 0 && receipt.checkoutScoped {
@@ -421,7 +422,7 @@ func (s *Server) resolveSupersededFailedReceipts(succeededPath string, succeeded
 		if !ok || other.checkoutScoped {
 			return true
 		}
-		if other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
+		if other.generation == 0 || other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
 			return true
 		}
 		other.mu.RLock()
@@ -440,7 +441,7 @@ func (s *Server) resolveSupersededFailedReceipts(succeededPath string, succeeded
 			continue
 		}
 		other, ok := value.(*mutationReceipt)
-		if !ok || other.checkoutScoped || other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
+		if !ok || other.checkoutScoped || other.generation == 0 || other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
 			continue
 		}
 		other.mu.Lock()
@@ -522,6 +523,13 @@ func (s *Server) resolveReindexedPathReceipts(reindexedPath string, eligible map
 		}
 		receipt.mu.Lock()
 		if receipt.completed && (receipt.result.Err != nil || !receipt.result.Reindexed) {
+			if receipt.generation == 0 {
+				// A batch member's terminal outcome is historical, not a
+				// verdict on the path repaired by this reindex.
+				receipt.reconciled = true
+				receipt.mu.Unlock()
+				return true
+			}
 			// The repaired result deliberately carries no DerivedFanout: the
 			// pass that repaired this path was a different mutation, and its
 			// bounded-derived verdict is not this receipt's to publish. The
@@ -796,7 +804,7 @@ func (s *Server) mutationReceiptsForRepos(ctx context.Context, repos ...string) 
 		// never marks an original result fresh; exact route readiness remains
 		// the authority for the current view.
 		receipt.mu.RLock()
-		historical := receipt.checkoutScoped && receipt.completed && (errors.Is(receipt.result.Err, indexer.ErrCheckoutRefreshSuperseded) || receipt.barrierRecoveredGeneration > 0)
+		historical := receipt.reconciled || receipt.checkoutScoped && receipt.completed && (errors.Is(receipt.result.Err, indexer.ErrCheckoutRefreshSuperseded) || receipt.barrierRecoveredGeneration > 0)
 		receipt.mu.RUnlock()
 		if historical {
 			return true

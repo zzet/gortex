@@ -44,7 +44,6 @@ func TestBatchPhysicalMembersRetainOriginalPublicationThroughRealSet(t *testing.
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 	s, root := setupTestServer(t)
 	s.editAckMode = config.EditAckLocal
-	s.mutationReindexWait = time.Nanosecond
 	paths := []string{filepath.Join(root, "batch-first.go"), filepath.Join(root, "batch-second.go")}
 	before := "package main\nfunc BatchBefore() {}\n"
 	after := "package main\nfunc BatchAfter() {}\n"

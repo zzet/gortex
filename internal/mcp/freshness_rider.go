@@ -605,10 +605,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	paths, watched := s.canonicalTierPaths(ctx)
-	var receipts []*mutationReceipt
-	if !watched {
-		receipts = s.laggingMutationReceipts(ctx)
-	}
+	receipts := s.laggingTrackedMutationReceipts(ctx, watched)
 	startup := s.multiIndexer != nil && s.multiIndexer.RelationsPending()
 	var snapshot toolFreshnessSnapshot
 	if len(snapshots) > 0 {
@@ -722,22 +719,19 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 			put(receipt.path, state, receipt.generation)
 		}
 	}
-	if watched {
-		for path, tiers := range paths {
-			putTiers(path, tiers)
+	for path, tiers := range paths {
+		putTiers(path, tiers)
+	}
+	for _, receipt := range receipts {
+		outcome := receipt.outcome(true)
+		if !outcome.Pending && outcome.Err == nil && outcome.Reindexed {
+			continue // a receipt can finish between selection and this read
 		}
-	} else {
-		for _, receipt := range receipts {
-			outcome := receipt.outcome(true)
-			if !outcome.Pending && outcome.Err == nil && outcome.Reindexed {
-				continue // a receipt can finish between selection and this read
-			}
-			state := "failed"
-			if outcome.Pending {
-				state = "pending"
-			}
-			put(receipt.path, state, receipt.generation)
+		state := "failed"
+		if outcome.Pending {
+			state = "pending"
 		}
+		put(receipt.path, state, receipt.generation)
 	}
 	for path, state := range states {
 		label.files = append(label.files, path)
