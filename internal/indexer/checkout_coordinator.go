@@ -631,6 +631,12 @@ type CheckoutCoordinator struct {
 	watcherStartWG       sync.WaitGroup
 	watcherStartsDrained chan struct{}
 
+	// withdrawn is the working tree the last checkout mutation took off the
+	// route (checkout_withdrawn_view.go). It is not guarded by cycleMu: a
+	// mutation lease holds that lock until Close, and readers must not wait
+	// for it.
+	withdrawn atomic.Pointer[WithdrawnWorkingTree]
+
 	// cycleMu serializes the loop's own cycles against a caller-driven
 	// transition. Both move this checkout's route, and a transition that
 	// builds off-route only keeps its promise if the loop cannot flip the
