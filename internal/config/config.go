@@ -2101,6 +2101,19 @@ func workingDirConfigFile() string {
 	return abs
 }
 
+// OperatorToolPolicy returns the machine-level MCP tool policy: the defaults,
+// the mcp.tools block of the user's global config.yaml, and the
+// GORTEX_MCP_TOOLS_* environment. It reads no .gortex.yaml. The stdio proxy
+// uses it to answer tools/list before the daemon connects; once connected,
+// the daemon's own answer, which also honours a platform .gortex.yaml and its
+// --tools flag, replaces it.
+func OperatorToolPolicy() MCPToolsConfig {
+	t := Default().MCP.Tools
+	layerGlobalToolPolicy(&t, func(string) bool { return false })
+	applyToolPolicyEnv(&t)
+	return t
+}
+
 // layerGlobalToolPolicy puts the mcp.tools block of the user's global
 // config.yaml under t, an operator-level tool policy: each preset / mode /
 // allow field applies unless isSet reports the .gortex.yaml (or env) set it,
