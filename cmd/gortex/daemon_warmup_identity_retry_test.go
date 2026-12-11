@@ -170,3 +170,62 @@ func TestWarmupSerialRetryOutlastsDefaultIdentityBudget(t *testing.T) {
 		})
 	}
 }
+
+// The serial retry pass has a total deadline. With three deferred roots whose
+// retry each takes longer than it, only the first is retried; the other two end
+// failed with their identity-pending refusal and the pass-deadline note, at
+// about the deadline rather than after three retries. A repository the
+// parallel burst loaded is already ready while the pass runs.
+func TestWarmupRetryPassStopsAtItsDeadline(t *testing.T) {
+	const retryTime = 500 * time.Millisecond
+	prev := warmupRetryPassTimeout
+	warmupRetryPassTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { warmupRetryPassTimeout = prev })
+
+	f := newWarmupWALRetryFixture(t, "a", "b", "c", "ok")
+	var mu sync.Mutex
+	var retried []string
+	var passStart time.Time
+	var healthyDuringPass indexer.RepoLoad
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		if entry.Path == f.repos["ok"] {
+			return real(ctx)
+		}
+		if call == 1 {
+			return "reconcile", identityPending(entry)
+		}
+		mu.Lock()
+		if passStart.IsZero() {
+			passStart = time.Now()
+		}
+		retried = append(retried, entry.Path)
+		healthyDuringPass, _ = f.mi.RepoLoadFor(f.repos["ok"])
+		mu.Unlock()
+		time.Sleep(retryTime) // a stuck root, within its own bounds
+		return "reconcile", identityPending(entry)
+	})
+
+	runWarmup(t, context.Background(), f)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, retried, 1, "the pass starts no retry after its deadline")
+	assert.Equal(t, indexer.RepoLoadReady, healthyDuringPass.State,
+		"a repository the parallel burst loaded is ready before the pass ends")
+	for _, name := range []string{"a", "b", "c"} {
+		load, ok := f.mi.RepoLoadFor(f.repos[name])
+		require.True(t, ok)
+		assert.Equal(t, indexer.RepoLoadFailed, load.State, "%s: %s", name, load.Reason)
+		assert.Contains(t, load.Reason, indexer.ErrRepoIdentityPending.Error(), name)
+		if f.repos[name] == retried[0] {
+			assert.NotContains(t, load.Reason, errWarmupRetryPassExpired.Error(), "the retried root fails with its own refusal")
+			continue
+		}
+		assert.Contains(t, load.Reason, errWarmupRetryPassExpired.Error(), name)
+		assert.Less(t, load.Since.Sub(passStart), 2*retryTime,
+			"%s ends at about the deadline plus the retry in flight, not after three retries", name)
+	}
+	load, ok := f.mi.RepoLoadFor(f.repos["ok"])
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadReady, load.State, "reason: %s", load.Reason)
+}

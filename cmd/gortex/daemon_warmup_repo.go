@@ -183,6 +183,23 @@ func warmupRetryable(batchCtx context.Context, err error) bool {
 // retry, and so the warmup, within a bounded time.
 const warmupRetryIdentityBudget = 10 * time.Second
 
+// warmupRetryPassBudget bounds the whole serial retry pass. Each retry has its
+// own bounds, but the pass runs inside the warmup, ahead of resolution and the
+// daemon's readiness, so a list of stuck roots retried one by one would hold
+// up every repository for that many per-repository budgets. Sixty seconds is
+// room for several large worktree families. Once it has passed, the pass
+// starts no further retry: each repository it did not reach ends failed with
+// its deferral reason, like any other failed warmup load.
+const warmupRetryPassBudget = 60 * time.Second
+
+// warmupRetryPassTimeout is warmupRetryPassBudget as a variable only so the
+// in-package cases can shorten it; production never assigns it.
+var warmupRetryPassTimeout = warmupRetryPassBudget
+
+// errWarmupRetryPassExpired is in the failure reason of a deferred repository
+// the serial retry pass did not reach before its deadline.
+var errWarmupRetryPassExpired = errors.New("the serial warmup retry pass ran out of time")
+
 // warmupWALRetries collects repositories to retry after the parallel phase,
 // each with the refusal that deferred it.
 type warmupWALRetries struct {
@@ -202,17 +219,26 @@ func (r *warmupWALRetries) add(entry config.RepoEntry, refusal error) {
 }
 
 // run retries each collected repository once, serially, so no other warmup
-// load competes with it for the WAL. Once the warmup is cancelled, each
-// repository not yet retried is passed to skip with its refusal instead, so
-// its load state says why it never loaded.
+// load competes with it for the WAL. Once the warmup is cancelled, or the pass
+// has run for warmupRetryPassTimeout, each repository not yet retried is passed
+// to skip with its refusal instead, so its load state says why it never loaded.
+// The pass deadline only stops new retries: it never cancels ctx, so a retry in
+// flight when it passes runs to its own bounds, and the warmup steps after the
+// pass keep ctx.
 func (r *warmupWALRetries) run(ctx context.Context, retry func(config.RepoEntry), skip func(config.RepoEntry, error)) {
 	r.mu.Lock()
 	entries := r.entries
 	r.entries = nil
 	r.mu.Unlock()
+	pass, cancelPass := context.WithTimeout(ctx, warmupRetryPassTimeout)
+	defer cancelPass()
 	for _, e := range entries {
 		if ctx.Err() != nil {
 			skip(e.entry, fmt.Errorf("deferred warmup retry skipped, warmup ended: %w", e.refusal))
+			continue
+		}
+		if pass.Err() != nil {
+			skip(e.entry, fmt.Errorf("deferred warmup retry skipped: %w: %w", errWarmupRetryPassExpired, e.refusal))
 			continue
 		}
 		retry(e.entry)

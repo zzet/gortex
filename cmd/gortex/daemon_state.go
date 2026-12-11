@@ -917,7 +917,8 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			logger.Info("daemon: retrying warmup repository after a transient refusal",
 				zap.String("path", entry.Path))
 			// Only this serial attempt gets the longer identity budget; the
-			// parallel burst and every other track keep the default.
+			// parallel burst and every other track keep the default. It runs
+			// under batchCtx: run's pass deadline only stops new retries.
 			runRepoJob(indexer.WithIdentityBudget(batchCtx, warmupRetryIdentityBudget), entry, false)
 		}, func(entry config.RepoEntry, reason error) {
 			state.multiIndexer.FinishRepoLoad(entry.Path, reason)
