@@ -99,6 +99,11 @@ const (
 	// coordinator a transition is driving a rebuild with is running and not
 	// registered; the administrative surfaces count those, this level does not.
 	Coordinators = "views_coordinators"
+	// CoordinatorCap is the live-coordinator cap the lifecycle resolved from
+	// views.max_live_coordinators or the coordinator memory budget. Read
+	// against Coordinators it is the overshoot: admission never waits for
+	// room, so a level above the cap means nothing was parkable.
+	CoordinatorCap = "views_coordinator_cap"
 
 	// GenerationPublishedTotal, GenerationSupersededTotal and
 	// GenerationRetiredTotal are the payload generation lifecycle, by who
@@ -223,6 +228,11 @@ const (
 	// tree, and how often a moved working tree made the cached one miss.
 	CheckoutSearcherBuiltTotal       = "views_checkout_searcher_built_total"
 	CheckoutSearcherInvalidatedTotal = "views_checkout_searcher_invalidated_total"
+	// CheckoutSearchers is how many per-checkout trigram indexes the process
+	// holds, and CheckoutSearcherReleasesTotal how many were dropped by the
+	// idle limit or the searcher cap, by which one.
+	CheckoutSearchers             = "views_checkout_searchers"
+	CheckoutSearcherReleasesTotal = "views_checkout_searcher_releases_total"
 
 	// LSPWorkspaceTotal counts admissions to the per-checkout language-server
 	// workspace cap, by what the admission did.
@@ -681,6 +691,13 @@ const (
 	WorkspaceStarved  = "starved"
 )
 
+// Checkout searcher release reasons: unused past the idle limit, or the least
+// recently used one past the searcher cap.
+const (
+	SearcherReleaseIdle = "idle"
+	SearcherReleaseCap  = "cap"
+)
+
 // ViewErrorCodes is the fallback-reason vocabulary: the stable wire codes
 // graphview produces. It is restated here rather than imported because the
 // packages that emit these counters are the ones graphview itself is built
@@ -793,7 +810,8 @@ var catalog = map[string]spec{
 	RepositoryLaneHoldSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneHoldBucketsTotal},
 	RepositoryLaneHoldBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
 
-	Coordinators: {kind: kindGauge},
+	Coordinators:   {kind: kindGauge},
+	CoordinatorCap: {kind: kindGauge},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},
@@ -892,6 +910,10 @@ var catalog = map[string]spec{
 
 	CheckoutSearcherBuiltTotal:       {kind: kindCounter},
 	CheckoutSearcherInvalidatedTotal: {kind: kindCounter},
+	CheckoutSearchers:                {kind: kindGauge},
+	CheckoutSearcherReleasesTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{SearcherReleaseIdle, SearcherReleaseCap}},
+	}},
 
 	LSPWorkspaceTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelEvent, values: []string{

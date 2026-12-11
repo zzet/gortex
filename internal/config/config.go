@@ -584,6 +584,33 @@ type ViewsConfig struct {
 	// worktree add` after the daemon is up builds its view eagerly on
 	// discovery. The GORTEX_WORKTREE_LAZY_ACTIVATION env var overrides it.
 	LazyWorktreeActivation bool `mapstructure:"lazy_worktree_activation" yaml:"lazy_worktree_activation,omitempty"`
+	// MaxLiveCoordinators caps how many linked-worktree coordinators stay
+	// live at once; past it the least recently used idle one is parked.
+	// Zero derives the cap from CoordinatorMemoryBudget.
+	MaxLiveCoordinators int `mapstructure:"max_live_coordinators" yaml:"max_live_coordinators,omitempty"`
+	// CoordinatorMemoryBudget is the memory, in bytes, the live coordinators
+	// may use together; the cap is this divided by one coordinator's
+	// estimated cost. Zero derives it from the daemon's memory limit.
+	CoordinatorMemoryBudget int64 `mapstructure:"coordinator_memory_budget" yaml:"coordinator_memory_budget,omitempty"`
+	// CoordinatorParking is "on" (the default when empty) or "off". Off keeps
+	// every coordinator and every checkout text index live, as before the cap
+	// existed.
+	CoordinatorParking string `mapstructure:"coordinator_parking" yaml:"coordinator_parking,omitempty"`
+}
+
+// CoordinatorParkingSetting parses CoordinatorParking. Empty, on, true, yes
+// and 1 enable parking; off, false, no and 0 disable it (a YAML boolean false
+// decodes to "0" through the config loader's weak typing). Any other value
+// keeps parking on and reports recognized=false so the caller can warn.
+func (v ViewsConfig) CoordinatorParkingSetting() (enabled, recognized bool) {
+	switch strings.ToLower(strings.TrimSpace(v.CoordinatorParking)) {
+	case "", "on", "true", "yes", "1":
+		return true, true
+	case "off", "false", "no", "0":
+		return false, true
+	default:
+		return true, false
+	}
 }
 
 // RetainInactiveDuration parses RetainInactive. An empty or malformed value
