@@ -3355,6 +3355,17 @@ func (s *Server) handleGetClassHierarchy(ctx context.Context, req mcp.CallToolRe
 }
 
 func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	// A usage added or removed by an acknowledged edit lives in the edited
+	// file, not the target's. Bind every pending file of this checkout first,
+	// as get_callers does, so the query, the on-demand reference check and
+	// the caveat reader below all read the same overlay. No audited replay
+	// owns a moved projection here, so every bind failure is answered as a
+	// metadata read error, as get_call_chain answers it.
+	var bindErr error
+	ctx, bindErr = s.bindPendingRelationReads(ctx)
+	if bindErr != nil {
+		return s.metadataReadError(ctx, req, bindErr), nil
+	}
 	id, err := s.symbolIDArg(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil

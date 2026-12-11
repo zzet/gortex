@@ -32,6 +32,7 @@ var linkedPendingReadTools = map[string]bool{
 	"search_symbols":      true,
 	"get_callers":         true,
 	"get_call_chain":      true,
+	"find_usages":         true,
 }
 
 // linkedPendingReadKey carries the legacy tool name of a request whose view
