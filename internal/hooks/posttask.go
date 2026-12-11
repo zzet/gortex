@@ -69,7 +69,11 @@ func codexStopBriefing(briefing string) HookOutput {
 // runPostTaskWith is runPostTask with a host-specific envelope for the
 // diagnostics briefing. The claim-check block (decision/reason) is valid
 // on every host, so it does not go through wrap.
+//
+// The whole invocation, the repeat gate and the output included, runs inside
+// stopHookBudget from here: one absolute deadline covers every daemon call.
 func runPostTaskWith(data []byte, port int, wrap func(briefing string) HookOutput) {
+	defer beginStopDeadline(time.Now())()
 	var input PostTaskInput
 	if err := json.Unmarshal(data, &input); err != nil {
 		return
@@ -125,6 +129,8 @@ func stopBriefing(port int, scope sessionScope) string {
 	if stopDiagnosticsDisabled() {
 		return ""
 	}
+	// Hosts that reach this without runPostTaskWith start the clock here.
+	defer beginStopDeadline(time.Now())()
 	return gateStopReport(scope.SessionID, buildPostTaskReport(port, scope))
 }
 
@@ -381,7 +387,6 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 
 	attr := attributeChanges(scope, changes)
 	symbols := changes.ChangedSymbols
-	risk := changes.Risk
 	if attr.Attributed {
 		if len(attr.OwnedSymbols) == 0 {
 			// Every dirty file belongs to somebody else. Say nothing: Stop
@@ -390,12 +395,20 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 			return stopReport{}
 		}
 		symbols = attr.OwnedSymbols
-		risk = ownedRisk(port, changedSymbolIDs(symbols), changes.Risk,
-			len(attr.OwnedSymbols) == len(changes.ChangedSymbols))
 	}
 
 	ids := changedSymbolIDs(symbols)
 	idsCSV := strings.Join(ids, ",")
+
+	// Test targets and guards are asked for first: they are what the briefing
+	// is for, so when the hook deadline runs short, the risk tier and the
+	// optional sections below are the ones skipped.
+	tests := renderTestTargets(port, idsCSV)
+	guards := renderGuardViolations(port, idsCSV)
+	risk := changes.Risk
+	if attr.Attributed {
+		risk = ownedRisk(port, ids, changes.Risk, len(attr.OwnedSymbols) == len(changes.ChangedSymbols))
+	}
 
 	var sb strings.Builder
 	if attr.Attributed {
@@ -416,14 +429,14 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	}
 
 	// Test targets — what covers the changed symbols.
-	if tests := renderTestTargets(port, idsCSV); tests != "" {
+	if tests != "" {
 		sb.WriteString("### Tests Covering These Symbols\n\n")
 		sb.WriteString(tests)
 		sb.WriteString("\n")
 	}
 
 	// Guard rule violations.
-	if guards := renderGuardViolations(port, idsCSV); guards != "" {
+	if guards != "" {
 		sb.WriteString("### Guard Violations\n\n")
 		sb.WriteString(guards)
 		sb.WriteString("\n")
@@ -475,6 +488,12 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		report.Footer = "_For information: this covers the whole working tree, so some entries may not be your " +
 			"edits. Only the ones that match changes you made this session concern you; leave changes you did not " +
 			"make alone. No reply is needed. This report repeats only when the tree or its findings change._\n"
+	}
+	// In the footer, which the repeat gate does not key on: whether time ran
+	// out varies from turn to turn, and must not by itself repeat a report.
+	if hookDeadlineWasCut() {
+		report.Footer += fmt.Sprintf("_Some checks were skipped to finish within the hook's %v budget, "+
+			"so a missing section above is not a clean result._\n", stopHookBudget)
 	}
 	return report
 }
