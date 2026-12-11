@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"go.uber.org/zap"
@@ -42,9 +43,18 @@ func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, works
 	if !ok {
 		return
 	}
+	st := idx.repoIndexStateFor(rootAbs, workspaceFP, nodes, edges)
+	if err := w.SetRepoIndexState(st); err != nil {
+		idx.logger.Warn("persist repo index state failed",
+			zap.String("repo", idx.repoPrefix), zap.Error(err))
+	}
+}
+
+// repoIndexStateFor builds the freshness row a pass over rootAbs records.
+func (idx *Indexer) repoIndexStateFor(rootAbs, workspaceFP string, nodes, edges int) graph.RepoIndexState {
 	sha, dirty := idx.headAndDirty(rootAbs)
 	vers, _ := json.Marshal(extractorVersionsSnapshot())
-	st := graph.RepoIndexState{
+	return graph.RepoIndexState{
 		RepoPrefix:        idx.repoPrefix,
 		IndexedSHA:        sha,
 		Dirty:             dirty,
@@ -54,10 +64,31 @@ func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, works
 		EdgeCount:         edges,
 		ExtractorVersions: string(vers),
 	}
-	if err := w.SetRepoIndexState(st); err != nil {
-		idx.logger.Warn("persist repo index state failed",
-			zap.String("repo", idx.repoPrefix), zap.Error(err))
+}
+
+// publishFullIndexState is the freshness write at the end of a
+// whole-repository index. On a store that keeps work-outstanding records it
+// publishes in one transaction with them: the re-track record ends and the
+// passes a batch index deferred are recorded (work_outstanding.go). Unlike
+// persistRepoIndexState it returns a write that keeps failing after its
+// retries, because the record it leaves would make the next start re-track a
+// repository that indexed fine. Stores without the records, and derived
+// generations, keep the plain freshness write.
+func (idx *Indexer) publishFullIndexState(ctx context.Context, diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, deferred []string) error {
+	target := idx.indexStateTarget(diskTarget)
+	ws := idx.repoWorkStoreFor(target)
+	if ws == nil {
+		idx.persistRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges)
+		return nil
 	}
+	st := idx.repoIndexStateFor(rootAbs, workspaceFP, nodes, edges)
+	if err := publishRepoIndexStateRetrying(ctx, ws, st, deferred); err != nil {
+		return fmt.Errorf("indexer: publish index state for %s: %w", idx.repoPrefix, err)
+	}
+	// TODO(killpoint): the crash-recovery test seam's "published" phase goes
+	// here, once that package lands: after the publish commits, before the
+	// post-publication steps listed in work_outstanding.go run.
+	return nil
 }
 
 // persistExtractorVersion advances one extraction-policy key without

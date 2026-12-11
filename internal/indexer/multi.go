@@ -2302,7 +2302,14 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 	if err := mi.runCrossRepoResolveContext(ctx, false); err != nil {
 		return err
 	}
-	return finishWarmResolutions(pending)
+	if err := finishWarmResolutions(pending); err != nil {
+		return err
+	}
+	// The resolve a batch index deferred has now run for every repository
+	// in scope (all of them for a whole-graph scope). The exact-frontier
+	// form below resolves only changed files and clears nothing.
+	mi.clearDeferredPassFor(scope, graph.DeferredPassResolve)
+	return nil
 }
 
 // RunPreEnrichResolveFiles preserves an exact warm-reconcile frontier through
@@ -3569,10 +3576,18 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// must not act on it.
 	endReplace := mi.repositoryReindex.begin(repoPrefix)
 	defer endReplace()
+	// The replacement starts here: record it before the restub and the
+	// eviction below, so a kill before the rebuild publishes is found by the
+	// next start instead of serving an empty repository as fresh.
+	if err := idx.beginRepoReplacement(withReplacementIndex(context.Background()), mi.graph); err != nil {
+		return nil, err
+	}
 	restubGoModuleRepoIncoming(mi.graph, repoPrefix)
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {
 		return nil, err
 	}
+	// TODO(killpoint): the crash-recovery test seam's "indexrepo_evicted"
+	// phase goes here, once that package lands.
 	inStructuralReplaceWindow("repository", []string{repoPrefix})
 	indexCtx := context.Background()
 	if reporter != nil {
