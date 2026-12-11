@@ -1,6 +1,7 @@
 package secretredact
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -84,6 +85,62 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 				t.Fatalf("secret %q survived: hits=%d out=%q", c.secret, hits, out)
 			}
 		})
+	}
+}
+
+// TestConfigLeafManyPairsOnOneLine: a line with more than 32 chained pairs
+// is scanned in one pass (#2143): a credential anywhere on it is withheld,
+// and non-credential text past the 32nd pair stays readable.
+func TestConfigLeafManyPairsOnOneLine(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("{")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&b, `"max_tokens": %d, `, i)
+	}
+	b.WriteString(`"password": "hunter2Secret9", "region": "us-east-1", "api_key": "ApiKeySecret1234567890"}`)
+	line := b.String() + "\n"
+	out, _ := ConfigLeaf("config.json", line)
+	for _, secret := range []string{"hunter2Secret9", "ApiKeySecret1234567890"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("credential past the 32nd pair survived: %q in\n%s", secret, out)
+		}
+	}
+	for _, kept := range []string{`"max_tokens": 0`, `"max_tokens": 39`, `"region": "us-east-1"`} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("non-credential text past the 32nd pair was withheld: want %q in\n%s", kept, out)
+		}
+	}
+	if got := strings.Count(out, "max_tokens"); got != 40 {
+		t.Errorf("max_tokens pairs kept = %d, want 40:\n%s", got, out)
+	}
+
+	// Same shape in dotenv form: the credential is the last pair, unquoted.
+	var d strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&d, "token_count=%d ", i)
+	}
+	d.WriteString("password=hunter2Secret9\n")
+	out, _ = ConfigLeaf(".env", d.String())
+	if strings.Contains(out, "hunter2Secret9") {
+		t.Errorf("credential past the 32nd pair survived: %q", out)
+	}
+	if !strings.Contains(out, "token_count=39") {
+		t.Errorf("non-credential text past the 32nd pair was withheld: %q", out)
+	}
+}
+
+// BenchmarkConfigLeafOneMBLine pins the #2143 worst case: a ~1 MB line of
+// repeated pairs must redact in about the time of a single scan, not one
+// re-scan per pair.
+func BenchmarkConfigLeafOneMBLine(b *testing.B) {
+	var sb strings.Builder
+	for i := 0; i < 60000; i++ {
+		sb.WriteString(`"max_tokens": 1, `)
+	}
+	line := sb.String() + "\n"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ConfigLeaf("config.json", line)
 	}
 }
 
