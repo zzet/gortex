@@ -74,6 +74,23 @@ type MemoryStore struct {
 	replaySkippedStale   bool
 	replayEpochStale     bool
 
+	// Torn-suffix repair state (PR #901 review S1). Same lifecycle as the
+	// diagnostics above: written by ReplayJournal (which resets all four),
+	// consumed by OpenJournal, not journaled, not persisted.
+	// replayValidOffset is the byte boundary of the records consumed so
+	// far; replayTornTail says replay stopped on a record a crash cut
+	// short (undecodable); replayNeedsTerminator says the last record's
+	// JSON landed but its '\n' did not — durable, never truncated, but the
+	// file needs a terminator before the next append; journalTruncated
+	// records what OpenJournal then removed from the file so new appends
+	// cannot land behind an unreplayable record. OpenJournal clears the
+	// three replay* fields once consumed, so a second open can neither
+	// re-truncate nor re-terminate at a stale boundary.
+	replayValidOffset     int64
+	replayTornTail        bool
+	replayNeedsTerminator bool
+	journalTruncated      int64
+
 	// epoch is the snapshot generation this store's state belongs to (issue
 	// davalillo/gortex#23): 0 on a fresh store, set from the epoch sidecar
 	// at load, bumped by every journal reset that follows a successful
@@ -226,12 +243,53 @@ func (c *countWriter) Write(p []byte) (int, error) {
 func (m *MemoryStore) OpenJournal(path string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Mid-file corruption is not a torn tail: valid records sit BEHIND the
+	// corrupt line, so truncating to the replay boundary would destroy them
+	// and appending would bury the damage. Refuse and leave the file
+	// untouched — the caller rotates the journal or investigates (PR #901
+	// review S1).
+	if m.replayCorruptMidFile {
+		return fmt.Errorf("memory journal: %s: mid-file corruption at line %d: refusing to append behind an unreplayable record", path, m.replayCorruptLine)
+	}
+	// A torn tail (crash between flushes) is repaired instead: cut the
+	// partial record off at the replay boundary so appends land where the
+	// next replay can reach them (PR #901 review S1). A second crash after
+	// an unrepaired append would otherwise stop replay at the original
+	// damaged record forever, hiding every acknowledged write behind it.
+	if m.replayTornTail {
+		fi, serr := os.Stat(path)
+		if serr != nil {
+			return fmt.Errorf("memory journal: stat torn tail: %w", serr)
+		}
+		boundary := m.replayValidOffset
+		if boundary > fi.Size() {
+			boundary = fi.Size()
+		}
+		m.replayValidOffset = boundary
+		if boundary < fi.Size() {
+			if terr := os.Truncate(path, boundary); terr != nil {
+				return fmt.Errorf("memory journal: truncate torn tail: %w", terr)
+			}
+			m.journalTruncated = fi.Size() - boundary
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("memory journal: create directory: %w", err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("memory journal: open: %w", err)
+	}
+	// A replayed last record whose JSON landed but whose '\n' did not is
+	// durable (PR #901 review S1): never truncate it — terminate it instead,
+	// before anything else is written, so the next append starts a new line
+	// instead of merging onto the record's own (a merged line decodes as
+	// garbage on the next replay and the torn-tail repair would cut the
+	// durable record with it).
+	if m.replayNeedsTerminator {
+		if _, werr := f.WriteString("\n"); werr != nil {
+			return fmt.Errorf("memory journal: terminate unterminated last record: %w", werr)
+		}
 	}
 	m.journalPath = path
 	m.journalFile = f
@@ -245,6 +303,13 @@ func (m *MemoryStore) OpenJournal(path string) error {
 	if fi, serr := f.Stat(); serr == nil && fi.Size() == 0 {
 		m.writeJournalHeaderLocked()
 	}
+	// The repair state is consumed (PR #901 review S1): clear it so a
+	// second OpenJournal on this store can neither re-truncate a suffix
+	// that new appends now extend nor re-insert a terminator at a stale
+	// boundary. journalTruncated stays readable for the accessor.
+	m.replayTornTail = false
+	m.replayValidOffset = 0
+	m.replayNeedsTerminator = false
 	return nil
 }
 
@@ -333,6 +398,17 @@ func (m *MemoryStore) JournalBytes() int64 {
 	return m.journalCW.n
 }
 
+// JournalTruncatedBytes reports what the last OpenJournal removed from a
+// torn suffix: the bytes between the last fully decoded replay boundary and
+// the end of the journal file, cut so new appends cannot land behind an
+// unreplayable record (PR #901 review S1). Zero means no torn suffix was
+// repaired — or no journal was attached since the last replay.
+func (m *MemoryStore) JournalTruncatedBytes() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.journalTruncated
+}
+
 // journaled runs one mutation with journal-append and delegate-apply inside
 // the same critical section: the journal order is, by construction, the
 // apply order (issue davalillo/gortex#20).
@@ -400,12 +476,24 @@ func (m *MemoryStore) AddBatch(nodes []*Node, edges []*Edge) {
 	// Journal only the batch's effective members (issue davalillo/gortex#22):
 	// inert re-adds are applied exactly as before but not journaled. The
 	// old bare "add_batch" marker line carried no data and was silently
-	// ignored by replay — dropped.
+	// ignored by replay — dropped. Inertness is judged against identities
+	// already seen IN THIS BATCH too (PR #901 review S3): the journal has to
+	// reproduce the applied sequence, not the pre-batch state, so an entry
+	// that repeats an identity an earlier batch entry wrote must be journaled
+	// even when it is inert against the pre-batch graph. The first entry for
+	// an identity can still be judged against the pre-batch graph: no earlier
+	// batch entry could have changed the stored state it is inert against.
+	seenNodes := make(map[string]struct{}, len(nodes))
 	for start := 0; start < len(nodes); start += journalAddBatchChunk {
 		end := min(start+journalAddBatchChunk, len(nodes))
 		chunk := make([]journalNode, 0, end-start)
 		for _, n := range nodes[start:end] {
-			if n == nil || nodeInert(m.existingNode(n.ID), n) {
+			if n == nil {
+				continue
+			}
+			_, seen := seenNodes[n.ID]
+			seenNodes[n.ID] = struct{}{}
+			if !seen && nodeInert(m.existingNode(n.ID), n) {
 				continue
 			}
 			chunk = append(chunk, *journalNodeOf(n))
@@ -414,11 +502,18 @@ func (m *MemoryStore) AddBatch(nodes []*Node, edges []*Edge) {
 			m.record(&journalOp{Op: "add_batch_nodes", Nodes: chunk})
 		}
 	}
+	seenEdges := make(map[edgeHash]struct{}, len(edges))
 	for start := 0; start < len(edges); start += journalAddBatchChunk {
 		end := min(start+journalAddBatchChunk, len(edges))
 		chunk := make([]journalEdge, 0, end-start)
 		for _, e := range edges[start:end] {
-			if e == nil || edgeInert(m.existingEdge(e), e) {
+			if e == nil {
+				continue
+			}
+			h := hashEdgeKey(keyOf(e))
+			_, seen := seenEdges[h]
+			seenEdges[h] = struct{}{}
+			if !seen && edgeInert(m.existingEdge(e), e) {
 				continue
 			}
 			chunk = append(chunk, *journalEdgeOf(e))
@@ -475,14 +570,25 @@ func (m *MemoryStore) SetEdgeProvenanceBatch(batch []EdgeProvenanceUpdate) (chan
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 	// Journal only the effective updates (issue davalillo/gortex#22); the
-	// full batch still applies unchanged.
+	// full batch still applies unchanged. Inertness is judged against
+	// identities already seen IN THIS BATCH too (PR #901 review S3): the
+	// journal has to reproduce the applied sequence, not the pre-batch
+	// state, so an update that repeats an identity an earlier entry in this
+	// batch updated must be journaled even when its NewOrigin matches the
+	// pre-batch Origin. The first entry for an identity can still be judged
+	// against the pre-batch graph: no earlier batch entry could have changed
+	// the stored Origin it is inert against.
+	seenEdges := make(map[edgeHash]struct{}, len(batch))
 	jp := make([]journalProvenance, 0, len(batch))
 	for _, u := range batch {
 		if u.Edge == nil {
 			continue
 		}
+		h := hashEdgeKey(keyOf(u.Edge))
+		_, seen := seenEdges[h]
+		seenEdges[h] = struct{}{}
 		old := m.existingEdge(u.Edge)
-		if old == nil || old.Origin == u.NewOrigin {
+		if !seen && (old == nil || old.Origin == u.NewOrigin) {
 			continue
 		}
 		jp = append(jp, journalProvenance{Edge: journalEdgeOf(u.Edge), NewOrigin: u.NewOrigin})
@@ -536,10 +642,40 @@ func (m *MemoryStore) EvictRepo(repoPrefix string) (nodesRemoved, edgesRemoved i
 
 // --- Replay -----------------------------------------------------------------
 
+// journalChunkLimit bounds one replay chunk: an unterminated read that
+// exceeds it is treated as mid-file corruption (appends refused), never as
+// a torn tail a repair could truncate over valid records — and replay must
+// not buffer a pathological line without bound. Matches the 64 MiB line
+// cap the replaced scanner carried.
+const journalChunkLimit = 64 * 1024 * 1024
+
+// readJournalChunk reads one journal chunk: the bytes up to and including
+// the next '\n', or to EOF when the file ends without one, so the chunk
+// the caller decodes carries its own terminator (the scanner it replaced
+// stripped it, which made a final unterminated record indistinguishable
+// from a terminated one and let appends merge onto its line). The read is
+// bounded: a chunk still growing past journalChunkLimit without a
+// terminator comes back with overLimit set instead of buffering without
+// bound.
+func readJournalChunk(r *bufio.Reader) (chunk []byte, overLimit bool, err error) {
+	buf := make([]byte, 0, 4096)
+	for {
+		frag, ferr := r.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if ferr == bufio.ErrBufferFull {
+			if len(buf) > journalChunkLimit {
+				return buf, true, nil
+			}
+			continue
+		}
+		return buf, false, ferr
+	}
+}
+
 // ReplayJournal applies a journal file into the current in-memory state. A
-// torn tail (crash between the flush and the next record) ends replay at the
-// last complete line — derived-cache semantics, the next snapshot makes it
-// moot. Returns the number of operations applied.
+// torn tail (crash between the flush and the next record) ends replay at
+// the last complete line — derived-cache semantics, the next snapshot
+// makes it moot. Returns the number of operations applied.
 func (m *MemoryStore) ReplayJournal(path string) (int, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -549,8 +685,7 @@ func (m *MemoryStore) ReplayJournal(path string) (int, error) {
 		return 0, fmt.Errorf("memory journal: open for replay: %w", err)
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1024*1024), 64*1024*1024)
+	r := bufio.NewReaderSize(f, 1024*1024)
 	// Replay mutates the graph without the journal attached; hold applyMu so
 	// the loop cannot interleave with any writer. Nothing inside calls back
 	// into the journaled wrappers, so the lock is non-reentrant-safe.
@@ -561,31 +696,112 @@ func (m *MemoryStore) ReplayJournal(path string) (int, error) {
 	m.replayCorruptLine = 0
 	m.replaySkippedStale = false
 	m.replayEpochStale = false
+	m.replayValidOffset = 0
+	m.replayTornTail = false
+	m.replayNeedsTerminator = false
+	m.journalTruncated = 0
 	ops := 0
 	lineNo := 0
 	firstRecord := true
-	for sc.Scan() {
+	// offset tracks the byte boundary of the records consumed so far, so the
+	// corruption path below can hand OpenJournal the point a torn tail must
+	// be cut back to (PR #901 review S1). Every chunk carries its own
+	// terminator, so the advance is the chunk's exact length — no +1
+	// arithmetic — and a last record whose '\n' never landed is counted as
+	// durable at the end of the file instead of being handed a phantom
+	// terminator byte (the pre-fix bug: OpenJournal then appended the next
+	// record onto its line, the merged line decoded as garbage on the next
+	// replay, and the torn-tail repair cut the durable record with it).
+	var offset int64
+	for {
+		chunk, overLimit, rerr := readJournalChunk(r)
+		if overLimit {
+			// One unterminated read past the cap: no journal record is this
+			// big, so this is corruption mid-file, not the tail a crash
+			// cuts — refuse appends rather than truncating valid records
+			// behind it (PR #901 review S1).
+			lineNo++
+			m.replayCorruptLine = lineNo
+			m.replayCorruptMidFile = true
+			m.replayValidOffset = offset
+			return ops, nil
+		}
+		if len(chunk) == 0 {
+			// Clean end of file at a record boundary: every chunk so far
+			// carried its terminator.
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return ops, fmt.Errorf("memory journal: replay read: %w", rerr)
+		}
 		lineNo++
-		line := sc.Bytes()
-		if len(line) == 0 {
+		terminated := chunk[len(chunk)-1] == '\n'
+		content := chunk
+		if terminated {
+			content = chunk[:len(chunk)-1]
+		} else if rerr != nil && !errors.Is(rerr, io.EOF) {
+			// A partial chunk followed by a real read error: surface the
+			// error like the replaced scanner did instead of replaying a
+			// fragment.
+			return ops, fmt.Errorf("memory journal: replay read: %w", rerr)
+		}
+		if len(content) == 0 {
+			// A chunk that is only "\n" still counts: it is a consumed
+			// record boundary.
+			offset += int64(len(chunk))
 			continue
 		}
 		var op journalOp
-		if err := json.Unmarshal(line, &op); err != nil {
+		if err := json.Unmarshal(content, &op); err != nil {
 			// Keep what applied so far — derived-cache semantics. But name
-			// the failure shape (issue davalillo/gortex#25 A2): a corrupt
-			// line with more non-empty lines after it is mid-file corruption
-			// (a journal this process cannot have written), not the torn
-			// tail a crash between flushes produces. Look ahead without
-			// applying anything.
+			// the failure shape (issue davalillo/gortex#25 A2). An
+			// unterminated chunk is by construction the file's last bytes:
+			// the ordinary torn tail a crash between flushes produces. A
+			// terminated chunk needs the same look-ahead as before: a
+			// non-empty line after it is mid-file corruption (a journal
+			// this process cannot have written), not a torn tail.
 			m.replayCorruptLine = lineNo
-			for sc.Scan() {
-				if len(sc.Bytes()) > 0 {
+			if !terminated {
+				// offset still points at the torn chunk's first byte:
+				// OpenJournal repairs the tail there, or refuses to append
+				// behind mid-file corruption (PR #901 review S1).
+				m.replayValidOffset = offset
+				m.replayTornTail = true
+				return ops, nil
+			}
+			for {
+				lchunk, lover, lerr := readJournalChunk(r)
+				lcontent := lchunk
+				if len(lcontent) > 0 && lcontent[len(lcontent)-1] == '\n' {
+					lcontent = lcontent[:len(lcontent)-1]
+				}
+				if lover || len(lcontent) > 0 {
 					m.replayCorruptMidFile = true
 					break
 				}
+				if len(lchunk) == 0 || lerr != nil {
+					// End of file (or a read error the replaced scanner
+					// also swallowed at this point): nothing non-empty
+					// follows the corrupt line — torn tail.
+					break
+				}
 			}
+			// offset still points at the corrupt line's first byte: OpenJournal
+			// repairs a torn tail there, or refuses to append behind mid-file
+			// corruption (PR #901 review S1).
+			m.replayValidOffset = offset
+			m.replayTornTail = !m.replayCorruptMidFile
 			return ops, nil
+		}
+		if terminated {
+			offset += int64(len(chunk))
+		} else {
+			// The record landed, its terminator did not: durable but
+			// unterminated. The boundary is the end of the file — never a
+			// truncation point — and the next append must start a new line
+			// (OpenJournal inserts the missing '\n').
+			offset += int64(len(chunk))
+			m.replayNeedsTerminator = true
 		}
 		if firstRecord {
 			firstRecord = false
@@ -616,7 +832,7 @@ func (m *MemoryStore) ReplayJournal(path string) (int, error) {
 			ops++
 		}
 	}
-	return ops, sc.Err()
+	return ops, nil
 }
 
 // ReplayAnomalies reports what the last ReplayJournal saw beyond ordinary

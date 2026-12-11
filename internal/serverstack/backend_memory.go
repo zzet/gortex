@@ -117,10 +117,19 @@ func openMemoryBackend(snapshotPath string, logger *zap.Logger, observers ...sto
 			zap.Bool("epoch_sidecar_lagged", epochLagged))
 	}
 
-	// 3. Attach the journal for this session.
-	if err := mstore.OpenJournal(journalPath); err != nil {
-		err = fmt.Errorf("memory backend: open journal: %w", err)
-		return nil, nil, err
+	// 3. Attach the journal for this session. A failure degrades to the
+	// snapshot's durability (LOCAL-001: the store is a derived cache, and
+	// the next successful snapshot re-anchors the journal) — refusing to
+	// boot the backend for a derived cache's append log is worse than
+	// serving in-memory (PR #901 review S1).
+	if jerr := mstore.OpenJournal(journalPath); jerr != nil {
+		if logger != nil {
+			logger.Error("memory backend: journal not attached",
+				zap.String("journal", journalPath), zap.Error(jerr))
+		}
+	} else if truncated := mstore.JournalTruncatedBytes(); truncated > 0 && logger != nil {
+		logger.Warn("memory backend: torn journal suffix truncated",
+			zap.String("journal", journalPath), zap.Int64("truncated_bytes", truncated))
 	}
 	// A replay skipped as stale leaves the old journal attached with a
 	// header from a superseded generation — start it fresh so new mutations
