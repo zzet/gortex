@@ -33,8 +33,8 @@ const (
 
 	localizationHookContinuation   = `For diagnosis or changes, call mcp__gortex__explore with task as the operation, the same request as the task, and options:{continue_task:true}.`
 	localizationTerminalContext    = "[Gortex] Localization for this task is complete. For a location-only request, answer from completion.final_response and do not call another tool. Name the files and symbols you rely on. " + localizationHookContinuation
-	localizationTerminalDenyReason = "[Gortex] Localization for this task is complete and this tool call was blocked. For a location-only request, answer from the retained evidence. " + localizationHookContinuation
-	localizationAdvisoryDenyReason = "[Gortex] Localization for this task is complete and this navigation call was blocked. For a location-only request, answer from the retained evidence. " + localizationHookContinuation
+	localizationTerminalDenyReason = "[Gortex] Localization for this task is complete and this tool call was blocked. For a location-only request, answer from the retained evidence, naming what you rely on. " + localizationHookContinuation
+	localizationAdvisoryDenyReason = "[Gortex] Localization for this task is complete and this navigation call was blocked. For a location-only request, answer from the retained evidence, naming what you rely on. " + localizationHookContinuation
 	gortexPluginMCPToolPrefix      = "mcp__plugin_gortex_gortex__"
 	gortexCodexMCPToolPrefix       = "gortex__"
 	localizationHostMetaKey        = "gortex/localization"
