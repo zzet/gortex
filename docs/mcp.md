@@ -3,6 +3,7 @@
 Gortex exposes a knowledge-graph query surface over the [Model Context Protocol](https://modelcontextprotocol.io): **100+ tools, 18 resources, 3 prompts**. Agents call the same surface from stdio, the daemon Unix socket, or the MCP 2026 Streamable HTTP endpoint.
 
 - [Daemon availability and embedded fallback](#daemon-availability-and-embedded-fallback)
+- [When the daemon is down or restarts](#when-the-daemon-is-down-or-restarts)
 - [Compact MCP surface](#compact-mcp-surface)
 - [Tool discovery (lazy mode)](#tool-discovery-lazy-mode)
 - [Restricting the tool surface (presets)](#restricting-the-tool-surface-presets)
@@ -44,6 +45,89 @@ Repository-local `.gortex.yaml` files cannot enable this machine-level permissio
 With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch.
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
+
+## When the daemon is down or restarts
+
+Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio connection open when the daemon exits, restarts, or is replaced by an incompatible version. It reconnects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once a frame has waited 5 s to be written.
+
+### While no daemon is connected
+
+| Request | Answer |
+|---|---|
+| `ping` | `{}` |
+| `initialize`, `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` | Answered by the proxy from a catalogue built the way the daemon builds its own, with real schemas: the session's surface from `GORTEX_TOOLS` / `--tools`, over the global config's `mcp.tools` and `GORTEX_MCP_TOOLS_*`. The instructions end with a line saying the daemon is unavailable or starting. Results of 2026-07-28 requests carry `ttlMs: 0`. |
+| `subscriptions/listen` | Acknowledged by the proxy, see [2026-07-28 sessions](#2026-07-28-sessions). |
+| `tools/call` and any other request | `-32098` at once, `retryable: true`. The request also triggers an immediate reconnect attempt. |
+| Notifications, and replies to daemon requests | Dropped. Stderr gets one line per kind per minute. |
+
+The proxy cannot see a platform `.gortex.yaml` or the daemon's own `--tools`, so a cold list can differ from the daemon's. The host is told to read the list again once the daemon is back.
+
+### `-32098`: daemon unavailable
+
+| Situation | `retryable` | `delivery_unknown` |
+|---|---|---|
+| The request arrived while no daemon was connected | `true` | `false` |
+| A mutating request was in flight when the connection dropped | `false` | `true`: the daemon may have applied it. Do not retry automatically; check the state first. It is never re-sent. |
+| A request was in flight, but none of its bytes reached the daemon | `true` | `false` |
+| A read was in flight and no daemon came back within 5 s | `true` | `true` |
+| Any request while the daemon is incompatible | `false` | `false` (`true` for a read that was in flight) |
+
+`data` carries:
+
+| Field | Meaning |
+|---|---|
+| `retryable`, `delivery_unknown` | As in the table above. |
+| `daemon_state` | `starting` (no connect attempt has failed yet), `stopped` (nothing listens on the daemon socket), `unreachable` (a daemon is there, but connecting or restoring the session failed), `incompatible` (see below). |
+| `cause` | The error behind the outage, or `version_mismatch`. |
+
+When the reachable daemon speaks an incompatible protocol, waiting does not help, and every request (except `ping`) gets the non-retryable form, with these extra fields:
+
+| Field | Meaning |
+|---|---|
+| `required_action` | `restart_mcp_host` when the daemon is newer than this binary: restart the MCP host so it starts the upgraded `gortex`. `restart_daemon` otherwise: run `gortex daemon restart`. The protocol number decides; the release decides only when the protocols are equal or the daemon's is unknown, and a development build on either side then gets `restart_daemon`. |
+| `daemon_version`, `daemon_protocol` | The daemon's release and protocol number (`null` when unknown). |
+| `proxy_version`, `proxy_protocol` | This binary's release and protocol number. |
+
+The message text names the same action. The proxy writes one stderr line when it finds the mismatch, checks again every 30 s, and returns to normal once a compatible daemon answers.
+
+### `-32097`: session reset
+
+`data` carries `retryable: true`, `session_reset: true` and `required_action: "reorient_then_retry"`. It answers:
+
+- a read that was in flight when the connection dropped, when a new daemon instance took over: the read did not run there, and the session it ran in is gone;
+- the first mutating `tools/call` after a new daemon instance took over a session whose state could not be carried over (the write fence). `data.lost` then lists that state. The call was not executed; re-orient, then retry it, and the retry is forwarded.
+
+### Reads in flight
+
+A request in flight is replayed only if it is a read: `initialize`, `server/discover`, `ping`, the list methods, or a `tools/call` of `capabilities`, `explore`, `search`, `read`, `relations`, `trace`, `workspace` or `recall`. It waits up to 5 s for the next connection. On the same daemon instance it is sent again once; the daemon answers a request it already ran from its response cache. On a new instance it gets `-32097`, and when the wait runs out it gets `-32098` with `delivery_unknown: true`.
+
+### After a reconnect
+
+On the **same daemon instance** (it kept the session), the proxy re-opens the host's `subscriptions/listen`, sends the host nothing, and replays waiting reads.
+
+On a **new daemon instance**, the proxy restores the session before it forwards anything: it sends the host's `initialize` and `notifications/initialized` (or its `server/discover`), then the last planning-mode toggle that succeeded, then re-opens the host's `subscriptions/listen`. The host does not initialize again. Then:
+
+- An initialize-era host gets `notifications/message` with `data.code: "gortex_session_reset"` (and `previous_daemon_instance`, `daemon_instance`, `logical_session_id`), then `notifications/tools/list_changed`. A 2026-07-28 host gets only what its listen opted in to. Several restarts within 2 s are reported by one set of notifications.
+- The first forwarded `tools/call` result carries one more text item: "Gortex daemon restarted; session state was reset (lost: …; restored: planning mode). Re-orient before relying on earlier context."
+- If state was lost, the write fence refuses the first mutating call once with `-32097`. Reads are always forwarded.
+
+| Session state | After a new daemon instance takes over |
+|---|---|
+| `initialize` / `server/discover` | Restored. |
+| Planning mode | Restored from the last toggle that succeeded. If the new daemon rejects it, planning mode is listed as lost and the write fence is armed. |
+| An open `subscriptions/listen` | Re-opened under the host's own id. |
+| `tools_search` promotions and `subscribe_*` subscriptions | Not restored and not fenced: the host re-reads the list after `tools/list_changed`. |
+| Anything else a successful call left in the daemon's session (for example overlays, or the effects of an editing call), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |
+
+### 2026-07-28 sessions
+
+A host on MCP 2026-07-28 (one that sends `server/discover`, `subscriptions/listen`, or requests whose `_meta` name that protocol) receives no notification it did not opt in to.
+
+- **Listen while no daemon is connected.** The proxy acknowledges it with `notifications/subscriptions/acknowledged`: the requested filter, narrowed to what the server supports (`toolsListChanged` and `resourceSubscriptions`), tagged with the listen's id as `io.modelcontextprotocol/subscriptionId`. A filter that establishes nothing is closed at once, as the daemon closes it.
+- **Re-open.** The daemon drops a listen when the connection closes, so the proxy re-opens it on every connect, under the host's own id, so the daemon's notifications carry the id the host already holds. The daemon's acknowledgement of the re-open is not forwarded when the host already has one; if the daemon establishes fewer notification types, stderr says so once.
+- **After a restart.** With `toolsListChanged`, the host gets one `notifications/tools/list_changed` tagged with its subscription id. Without a listen, or without that opt-in, it gets nothing, and the note in the next result is the only signal.
+- **Cancel.** A `notifications/cancelled` for the listen's id forgets it, even while no daemon is connected, so it is never re-opened.
+- **End.** The listen ends once, under its id: with the non-retryable `-32098` when the daemon is incompatible, or with the daemon's own response when it rejects or closes the re-opened listen.
 
 ## Compact MCP surface
 
