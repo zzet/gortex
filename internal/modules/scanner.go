@@ -749,27 +749,40 @@ func ParseCargoToml(source []byte) []Spec {
 // with dashes turned into underscores. It returns "" when the manifest names
 // no package or the result is not a plain Rust identifier.
 func CargoLibraryName(source []byte) string {
+	name, _ := CargoLibraryLayout(source)
+	return name
+}
+
+// CargoLibraryLayout also reports whether Cargo uses the conventional src/lib.rs.
+// The resolver still requires that file and its module declaration to exist.
+func CargoLibraryLayout(source []byte) (name string, defaultRoot bool) {
 	var manifest struct {
 		Package struct {
-			Name string `toml:"name"`
+			Name    string `toml:"name"`
+			Autolib *bool  `toml:"autolib"`
 		} `toml:"package"`
-		Lib struct {
-			Name string `toml:"name"`
+		Lib *struct {
+			Name string  `toml:"name"`
+			Path *string `toml:"path"`
 		} `toml:"lib"`
 	}
 	if err := toml.Unmarshal(source, &manifest); err != nil {
-		return ""
+		return "", false
 	}
-	name := manifest.Lib.Name
+	defaultRoot = manifest.Package.Autolib == nil || *manifest.Package.Autolib
+	if manifest.Lib != nil {
+		name = manifest.Lib.Name
+		defaultRoot = manifest.Lib.Path == nil || *manifest.Lib.Path == "src/lib.rs"
+	}
 	if name == "" {
 		name = strings.ReplaceAll(manifest.Package.Name, "-", "_")
 	}
 	for _, c := range name {
 		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
-			return ""
+			return "", false
 		}
 	}
-	return name
+	return name, defaultRoot && manifest.Package.Name != ""
 }
 
 func cargoBlock(deps map[string]any, kind string) []Spec {

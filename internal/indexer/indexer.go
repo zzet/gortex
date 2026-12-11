@@ -10830,8 +10830,11 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	// The TOML extractor stamps the same name on its own node for this file.
 	// This node replaces it, so carry the name the Rust resolver reads.
 	if filepath.Base(relPath) == "Cargo.toml" {
-		if name := modules.CargoLibraryName(src); name != "" {
+		if name, defaultRoot := modules.CargoLibraryLayout(src); name != "" {
 			manifestNode.Meta = map[string]any{"cargo_library_name": name}
+			if defaultRoot {
+				manifestNode.Meta["cargo_default_library_root"] = true
+			}
 		}
 	}
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)

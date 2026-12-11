@@ -62,9 +62,7 @@ func rustArcInnerMethod(g graph.Store, aliases *rustTypeAliasIndex, caller *grap
 	// Arc's inherent API is associated functions, but trait dispatch can
 	// stop at Arc before autoderef. Never guess its common std/blanket
 	// trait methods, or any name with a competing in-repo method.
-	switch name {
-	case "as_ref", "borrow", "borrow_mut", "cause", "clamp", "clone", "clone_from", "clone_into", "cmp", "deref", "description", "eq", "fmt", "ge", "gt", "hash",
-		"into", "le", "lt", "max", "min", "ne", "partial_cmp", "poll", "poll_next", "source", "to_owned", "to_string", "try_into", "type_id":
+	if rustMayDispatchViaStandardTrait(name) {
 		return nil
 	}
 	if !rustArcImportsIndexed(g, aliases, caller) {
@@ -88,6 +86,17 @@ func rustArcInnerMethod(g graph.Store, aliases *rustTypeAliasIndex, caller *grap
 		}
 	}
 	return method
+}
+
+// Names that can select a standard or blanket trait method before a
+// receiver proof reaches an inherent method.
+func rustMayDispatchViaStandardTrait(name string) bool {
+	switch name {
+	case "as_ref", "borrow", "borrow_mut", "cause", "clamp", "clone", "clone_from", "clone_into", "cmp", "deref", "description", "eq", "fmt", "ge", "gt", "hash",
+		"into", "le", "lt", "max", "min", "ne", "partial_cmp", "poll", "poll_next", "source", "to_owned", "to_string", "try_into", "type_id":
+		return true
+	}
+	return false
 }
 
 // A trait imported from a crate outside the repository can have a blanket

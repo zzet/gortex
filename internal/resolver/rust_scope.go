@@ -69,6 +69,10 @@ func ResolveRustScopeCalls(g graph.Store) int {
 // sweeps. The module-import, trait-override, alias, and field scans keep
 // their own streams — their kinds are not part of the shared walks.
 func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
+	return resolveRustScopeCallsWithLibrary(g, cands, true)
+}
+
+func resolveRustScopeCallsWithLibrary(g graph.Store, cands *frameworkPassCandidates, includeLibrary bool) int {
 	if g == nil {
 		return 0
 	}
@@ -78,6 +82,9 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// graph has no unresolved Rust call edges.
 	bound := resolveRustModuleImports(g) + resolveRustAssertedFields(g, cands)
 	bound += resolveRustAssertedArc(g, cands)
+	if includeLibrary {
+		bound += resolveRustLibraryResultReceivers(g, cands)
+	}
 
 	var snap *frameworkNodeSnapshot
 	if cands != nil {

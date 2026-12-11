@@ -1546,6 +1546,11 @@ func runFrameworkSynthesizersScoped(
 					n = runLegacyFrameworkSynth(passScope, func(store graph.Store) int {
 						return resolveFactoryChainsWithPrior(store, prior)
 					})
+				case sf.name == SynthRustScope && len(filePaths) != 0:
+					passScope = genericSeed.passStore(sf.name)
+					n = runLegacyFrameworkSynth(passScope, func(store graph.Store) int {
+						return resolveRustScopeCallsWithLibrary(store, nil, false)
+					})
 				default:
 					passScope = genericSeed.passStore(sf.name)
 					n = runLegacyFrameworkSynth(passScope, sf.fn)
@@ -1559,6 +1564,11 @@ func runFrameworkSynthesizersScoped(
 			} else {
 				panic("framework partial run has an unscoped synthesizer: " + s.Name())
 			}
+		}
+		// A Cargo-only frontier can legitimately gate the Rust scope pass,
+		// but its integration-test receiver proofs still depend on that edit.
+		if s.Name() == SynthRustScope && executionScope != nil && len(filePaths) != 0 {
+			n += resolveRustLibraryResultsForChanges(g, executionScope, filePaths)
 		}
 		count := SynthCount{Name: s.Name(), Edges: n, Millis: time.Since(start).Milliseconds(), Faults: processMajorFaults() - startFaults}
 		if passScope != nil {

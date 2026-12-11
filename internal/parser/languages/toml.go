@@ -39,8 +39,11 @@ func (e *TOMLExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		Language: "toml",
 	}
 	if filepath.Base(filePath) == "Cargo.toml" {
-		if name := modules.CargoLibraryName(src); name != "" {
+		if name, defaultRoot := modules.CargoLibraryLayout(src); name != "" {
 			fileNode.Meta = map[string]any{"cargo_library_name": name}
+			if defaultRoot {
+				fileNode.Meta["cargo_default_library_root"] = true
+			}
 		}
 	}
 	result.Nodes = append(result.Nodes, fileNode)
