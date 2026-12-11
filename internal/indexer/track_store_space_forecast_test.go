@@ -40,11 +40,12 @@ func TestTrackRepoForecastRefusesAnIndexThatWouldExhaustTheVolume(t *testing.T) 
 	store := openTrackSpaceTestStore(t, filepath.Join(t.TempDir(), "graph.sqlite"))
 	mi := newTrackSpaceTestIndexer(t, store)
 	entry := config.RepoEntry{Path: setupRepoDir(t, "large"), Name: "large"}
-	// About 3 MiB of admitted source. With 2 GiB free the forecast refuses
-	// from (2 GiB - 1 GiB reserve) / 400, about 2.6 MiB of source.
-	writeForecastSource(t, entry.Path, 12, 256<<10)
+	// 5 MiB of admitted source, forecast at 320 MiB. With 1.25 GiB free the
+	// forecast refuses from (1.25 GiB - 1 GiB reserve) / 64, about 4 MiB of
+	// source.
+	writeForecastSource(t, entry.Path, 20, 256<<10)
 
-	available := uint64(2) << 30
+	available := uint64(1)<<30 + uint64(256)<<20
 	mi.trackDiskAvail = func(string) (uint64, error) { return available, nil }
 
 	result, err := mi.TrackRepoCtx(t.Context(), entry)
@@ -70,22 +71,23 @@ func TestTrackRepoForecastCountsOnlyAdmittedSource(t *testing.T) {
 	store := openTrackSpaceTestStore(t, filepath.Join(t.TempDir(), "graph.sqlite"))
 	mi := newTrackSpaceTestIndexer(t, store)
 	entry := config.RepoEntry{Path: setupRepoDir(t, "blobs"), Name: "blobs"}
-	require.NoError(t, os.WriteFile(filepath.Join(entry.Path, "blob.bin"), make([]byte, 4<<20), 0o644))
-	mi.trackDiskAvail = func(string) (uint64, error) { return uint64(2) << 30, nil }
+	require.NoError(t, os.WriteFile(filepath.Join(entry.Path, "blob.bin"), make([]byte, 8<<20), 0o644))
+	// About 4 MiB of admitted source would be refused at this free space.
+	mi.trackDiskAvail = func(string) (uint64, error) { return uint64(1)<<30 + uint64(256)<<20, nil }
 
 	result, err := mi.TrackRepoCtx(t.Context(), entry)
-	require.NoError(t, err, "a 4 MiB blob no extractor reads is not forecast source")
+	require.NoError(t, err, "an 8 MiB blob no extractor reads is not forecast source")
 	require.NotNil(t, result)
 }
 
 // The refusal size: a forecast must reach the minimum, and the forecast plus
 // the reserve must exceed what is free.
 func TestTrackForecastRefusalSourceBytes(t *testing.T) {
-	minimum := (trackForecastMinimum + trackForecastPeakBytesPerSourceByte - 1) / trackForecastPeakBytesPerSourceByte
+	minimum := (trackForecastMinimum + trackForecastBytesPerSourceByte - 1) / trackForecastBytesPerSourceByte
 	assert.Equal(t, minimum, trackForecastRefusalSourceBytes(1), "an almost full volume still needs a forecast above the minimum")
 	assert.Equal(t, minimum, trackForecastRefusalSourceBytes(trackForecastReserve))
 	free := uint64(64) << 30
-	assert.Equal(t, (free-trackForecastReserve)/trackForecastPeakBytesPerSourceByte+1, trackForecastRefusalSourceBytes(free))
+	assert.Equal(t, (free-trackForecastReserve)/trackForecastBytesPerSourceByte+1, trackForecastRefusalSourceBytes(free))
 	assert.Equal(t, "1.5 GiB", forecastBytes(uint64(3)<<29))
 	assert.Equal(t, "512 B", forecastBytes(512))
 }
