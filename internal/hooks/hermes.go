@@ -252,23 +252,14 @@ func isHermesGortexTool(name string) bool {
 // to Claude's enrichResult flow; the posture logic is identical.
 func hermesAdaptiveNudge(input hermesPreToolInput, isGortexTool bool, result enrichResult) enrichResult {
 	if isGortexTool || !result.deny {
-		st := loadSessionState(input.SessionID)
-		if st.NonSymbolicStreak != 0 {
-			st.NonSymbolicStreak = 0
-			saveSessionState(input.SessionID, st)
-		}
+		resetNonSymbolicStreak(input.SessionID)
 		return enrichResult{}
 	}
 
-	st := loadSessionState(input.SessionID)
-	st.NonSymbolicStreak++
-	if st.NonSymbolicStreak >= nudgeThreshold {
-		st.NonSymbolicStreak = 0
-		saveSessionState(input.SessionID, st)
+	if extendNonSymbolicStreak(input.SessionID) {
 		logHookDecision(input.ToolName, "", DecisionNudged, 0, 0)
 		return enrichResult{deny: true, reason: nudgeReason(downgradeReason(result))}
 	}
-	saveSessionState(input.SessionID, st)
 	return enrichResult{}
 }
 
