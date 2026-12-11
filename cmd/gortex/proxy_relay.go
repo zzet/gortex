@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+
 	"github.com/zzet/gortex/internal/daemon"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	semver "github.com/zzet/gortex/internal/version"
@@ -135,6 +137,27 @@ type proxyRelayState struct {
 	initialize  []byte
 	initialized []byte
 	planning    []byte
+
+	// modern is set once the host speaks MCP 2026-07-28: it sent
+	// server/discover or subscriptions/listen, or a request whose _meta
+	// names a 2026-07-28 protocol version. Such a host gets only the
+	// notifications its listen opted in to.
+	modern bool
+	// listen is the host's open subscriptions/listen request, re-opened
+	// under the host's own id on every connect. listenID and listenKey are
+	// its id and the id's canonical key.
+	listen    []byte
+	listenID  json.RawMessage
+	listenKey string
+	// listenFilter is the filter last established for the listen, by the
+	// daemon or by the proxy's own acknowledgement. listenAcked is set once
+	// the host holds an acknowledgement, so the daemon's acknowledgement of
+	// a re-open is not forwarded again.
+	listenFilter mcpgo.SubscriptionFilter
+	listenAcked  bool
+	// listenNarrowLogged limits the stderr line about a re-opened listen
+	// that the daemon established with fewer notification types to one.
+	listenNarrowLogged bool
 
 	// sessionWrites names the tools whose successful calls left session
 	// state on the current daemon instance that a new instance cannot get
@@ -372,6 +395,12 @@ func (s *proxyRelayState) handleHostFrame(frame []byte) error {
 	}
 	frame = stampClientCWD(frame, liveClientCWD(s.clientCWD))
 	s.noteProtocolFrame(frame)
+	s.noteListenCancel(frame)
+	if peekFrameMethod(frame) == "subscriptions/listen" {
+		if handled, err := s.openListen(frame); handled || err != nil {
+			return err
+		}
+	}
 	pending, hasID := pendingRequest(frame)
 	if s.client == nil {
 		return s.answerDisconnected(frame, pending, hasID)
@@ -481,6 +510,14 @@ func (s *proxyRelayState) handleDaemonEvent(event proxyDaemonEvent) error {
 		if pending, found := s.pending[key]; found {
 			delete(s.pending, key)
 			out = s.completeRequest(pending, event.frame)
+		} else if s.listen != nil && key == s.listenKey {
+			// The daemon closed or rejected the listen: the stream ends.
+			s.clearListen()
+		}
+	} else if s.listen != nil {
+		if key, isAck := proxyListenAckKey(event.frame); isAck && key == s.listenKey {
+			s.listenAcked = true
+			s.listenFilter = proxyListenAckFilter(event.frame)
 		}
 	}
 	if s.surface != nil && s.surface.Active() {
@@ -555,14 +592,17 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 			return err
 		}
 	}
+	if err := s.applyListenReopen(result); err != nil {
+		return err
+	}
 	if result.preserved {
 		return s.replayParked()
 	}
 	if firstConnect {
 		// A host that read the cold-start list or handshake reads the
 		// daemon's list again.
-		if s.coldAnswered && !s.modernSession() {
-			if err := s.writeHost([]byte(proxyToolsListChangedFrame)); err != nil {
+		if s.coldAnswered {
+			if err := s.writeListChanged(); err != nil {
 				return err
 			}
 		}
@@ -605,6 +645,7 @@ func (s *proxyRelayState) requestConnect() {
 		initialize:       s.initialize,
 		initialized:      s.initialized,
 		planning:         s.planning,
+		listen:           s.listen,
 		previousInstance: s.daemonInstance,
 	}
 	select {
@@ -805,16 +846,15 @@ func (s *proxyRelayState) resetNoteText() string {
 // server/discover (MCP 2026-07-28). Such a host receives only the
 // notifications its subscriptions/listen opted in to.
 func (s *proxyRelayState) modernSession() bool {
-	return peekFrameMethod(s.initialize) == "server/discover"
+	return s.modern || peekFrameMethod(s.initialize) == "server/discover"
 }
 
-// notifyReset tells an initialize-era host that the daemon restarted. Sets of
-// notifications are at least resetCoalesce apart; a restart inside the gap is
-// reported by one trailing set when the gap ends.
+// notifyReset tells the host that the daemon restarted: an initialize-era
+// host gets the reset message and tools/list_changed, a 2026-07-28 host only
+// what its listen opted in to. Sets of notifications are at least
+// resetCoalesce apart; a restart inside the gap is reported by one trailing
+// set when the gap ends.
 func (s *proxyRelayState) notifyReset(previous string) error {
-	if s.modernSession() {
-		return nil
-	}
 	if !s.resetPending {
 		s.resetFrom = previous
 	}
@@ -844,6 +884,9 @@ func (s *proxyRelayState) flushReset() error {
 }
 
 func (s *proxyRelayState) noteProtocolFrame(frame []byte) {
+	if !s.modern && proxyModernFrame(frame) {
+		s.modern = true
+	}
 	switch peekFrameMethod(frame) {
 	case "initialize", "server/discover":
 		s.initialize = append([]byte(nil), frame...)
@@ -859,6 +902,9 @@ func (s *proxyRelayState) noteProtocolFrame(frame []byte) {
 }
 
 func (s *proxyRelayState) writeResetNotifications(previous, current string) error {
+	if s.modernSession() {
+		return s.writeListChanged()
+	}
 	message := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "notifications/message",
@@ -912,6 +958,165 @@ func (s *proxyRelayState) writeSessionReset(id json.RawMessage, lost []string) e
 		return err
 	}
 	return s.writeHost(append(reply, '\n'))
+}
+
+// openListen records the host's subscriptions/listen. With a daemon
+// connected it is forwarded and the daemon acknowledges it. Without one the
+// proxy acknowledges it with the filter the daemon's capabilities allow, and
+// the dialer opens it on the daemon at the next connect. In the mismatch
+// sub-state it is answered with the mismatch error. handled is false for a
+// listen without a usable id, which takes the ordinary request path.
+func (s *proxyRelayState) openListen(frame []byte) (handled bool, err error) {
+	id, key, ok := proxyRequestID(frame)
+	if !ok {
+		return false, nil
+	}
+	s.modern = true
+	if s.client == nil && s.mismatch != nil {
+		return true, s.writeMismatch(id, false)
+	}
+	s.listen = append([]byte(nil), frame...)
+	s.listenID, s.listenKey = id, key
+	s.listenFilter = mcpgo.SubscriptionFilter{}
+	s.listenAcked = false
+	s.stateGen++
+	if s.client != nil {
+		if _, err := s.writeDaemon(frame); err != nil {
+			// The dialer re-opens the listen; the host has no
+			// acknowledgement yet, so the daemon's is forwarded then.
+			return true, s.lose(err)
+		}
+		return true, nil
+	}
+	allowed := gortexmcp.ColdStartSubscriptions(proxyFrameSubscriptionFilter(frame))
+	if err := s.writeListenAck(id, allowed); err != nil {
+		return true, err
+	}
+	if allowed.IsEmpty() {
+		// Nothing to deliver: the stream ends at once, as on the daemon.
+		s.clearListen()
+		return true, s.writeListenClosed(id)
+	}
+	s.listenAcked = true
+	s.listenFilter = allowed
+	s.requestConnect()
+	return true, nil
+}
+
+// noteListenCancel clears the open listen when the host cancels it, with or
+// without a daemon, so a cancelled stream is never re-opened.
+func (s *proxyRelayState) noteListenCancel(frame []byte) {
+	if s.listen == nil || peekFrameMethod(frame) != "notifications/cancelled" {
+		return
+	}
+	var envelope struct {
+		Params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(frame, &envelope) != nil {
+		return
+	}
+	if key, ok := canonicalJSONRPCID(envelope.Params.RequestID); ok && key == s.listenKey {
+		s.clearListen()
+	}
+}
+
+// clearListen forgets the open listen. A waiting dialer gets the new state
+// before its next attempt, and a restore already under way for the old state
+// is discarded by its generation. In the mismatch sub-state the dialer keeps
+// its slower re-check.
+func (s *proxyRelayState) clearListen() {
+	s.listen, s.listenID, s.listenKey = nil, nil, ""
+	s.listenFilter = mcpgo.SubscriptionFilter{}
+	s.listenAcked = false
+	s.stateGen++
+	if s.client == nil && s.mismatch == nil {
+		s.requestConnect()
+	}
+}
+
+// applyListenReopen settles the listen the dialer re-opened. A rejection or
+// close ends the host's stream with the daemon's response. An
+// acknowledgement updates the established filter and reaches the host only
+// when the host has none yet.
+func (s *proxyRelayState) applyListenReopen(result proxyDialResult) error {
+	if s.listen == nil {
+		return nil
+	}
+	switch {
+	case result.listenEnded != nil:
+		s.clearListen()
+		return s.writeHost(result.listenEnded)
+	case result.listenAck != nil:
+		established := proxyFrameSubscriptionFilter(result.listenAck)
+		if s.listenAcked && proxyFilterNarrower(established, s.listenFilter) && !s.listenNarrowLogged && s.stderr != nil {
+			s.listenNarrowLogged = true
+			fmt.Fprintln(s.stderr, "[gortex mcp] the daemon re-opened subscriptions/listen with fewer notification types than the host was acknowledged")
+		}
+		s.listenFilter = established
+		if s.listenAcked {
+			return nil
+		}
+		s.listenAcked = true
+		return s.writeHost(result.listenAck)
+	}
+	return nil
+}
+
+// writeListChanged tells the host to read tools/list again. An
+// initialize-era host always gets it. A 2026-07-28 host gets it only when
+// its open listen opted in, tagged with the listen's subscription id.
+func (s *proxyRelayState) writeListChanged() error {
+	if !s.modernSession() {
+		return s.writeHost([]byte(proxyToolsListChangedFrame))
+	}
+	if s.listen == nil || !s.listenFilter.ToolsListChanged {
+		return nil
+	}
+	frame, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/tools/list_changed",
+		"params": map[string]any{
+			"_meta": map[string]json.RawMessage{mcpgo.MetaKeySubscriptionID: s.listenID},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.writeHost(append(frame, '\n'))
+}
+
+// writeListenAck acknowledges a listen the way the daemon does: the
+// established filter, tagged with the listen's id.
+func (s *proxyRelayState) writeListenAck(id json.RawMessage, filter mcpgo.SubscriptionFilter) error {
+	frame, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/subscriptions/acknowledged",
+		"params": map[string]any{
+			"_meta":         map[string]json.RawMessage{mcpgo.MetaKeySubscriptionID: id},
+			"notifications": filter,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.writeHost(append(frame, '\n'))
+}
+
+// writeListenClosed ends a listen stream with the result the daemon sends.
+func (s *proxyRelayState) writeListenClosed(id json.RawMessage) error {
+	frame, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result": map[string]any{
+			"_meta": map[string]json.RawMessage{mcpgo.MetaKeySubscriptionID: id},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.writeHost(append(frame, '\n'))
 }
 
 // outageCause is the error that describes the current outage.
@@ -988,6 +1193,14 @@ func (s *proxyRelayState) enterMismatch(identity daemonIdentity) error {
 		}
 	}
 	s.armParkTimer()
+	if s.listen != nil {
+		// No compatible daemon will re-open the listen: end the stream.
+		id := s.listenID
+		s.clearListen()
+		if err := s.writeMismatch(id, false); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1147,6 +1360,101 @@ func proxyToolCallInfo(frame []byte) (tool string, planningToggle bool) {
 		}
 	}
 	return tool, false
+}
+
+// proxyRequestID returns a request's id and the id's canonical key.
+func proxyRequestID(frame []byte) (json.RawMessage, string, bool) {
+	var envelope struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if json.Unmarshal(frame, &envelope) != nil || missingJSONRPCID(envelope.ID) {
+		return nil, "", false
+	}
+	key, ok := canonicalJSONRPCID(envelope.ID)
+	if !ok {
+		return nil, "", false
+	}
+	return append(json.RawMessage(nil), envelope.ID...), key, true
+}
+
+func proxyRequestIDKey(frame []byte) (string, bool) {
+	_, key, ok := proxyRequestID(frame)
+	return key, ok
+}
+
+// proxyListenAckKey returns the canonical key of the subscription id a
+// notifications/subscriptions/acknowledged frame is tagged with.
+func proxyListenAckKey(frame []byte) (string, bool) {
+	var envelope struct {
+		Method string `json:"method"`
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(frame, &envelope) != nil || envelope.Method != "notifications/subscriptions/acknowledged" {
+		return "", false
+	}
+	raw, has := envelope.Params.Meta[mcpgo.MetaKeySubscriptionID]
+	if !has {
+		return "", false
+	}
+	return canonicalJSONRPCID(raw)
+}
+
+// proxyFrameSubscriptionFilter returns params.notifications of a
+// subscriptions/listen request or of its acknowledgement.
+func proxyFrameSubscriptionFilter(frame []byte) mcpgo.SubscriptionFilter {
+	var envelope struct {
+		Params struct {
+			Notifications mcpgo.SubscriptionFilter `json:"notifications"`
+		} `json:"params"`
+	}
+	_ = json.Unmarshal(frame, &envelope)
+	return envelope.Params.Notifications
+}
+
+// proxyFilterNarrower reports whether established lacks a notification type
+// that previous had.
+func proxyFilterNarrower(established, previous mcpgo.SubscriptionFilter) bool {
+	if (previous.ToolsListChanged && !established.ToolsListChanged) ||
+		(previous.PromptsListChanged && !established.PromptsListChanged) ||
+		(previous.ResourcesListChanged && !established.ResourcesListChanged) {
+		return true
+	}
+	kept := make(map[string]bool, len(established.ResourceSubscriptions))
+	for _, uri := range established.ResourceSubscriptions {
+		kept[uri] = true
+	}
+	for _, uri := range previous.ResourceSubscriptions {
+		if !kept[uri] {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyProtocolVersionKey is the _meta key a 2026-07-28 request names its
+// protocol version under.
+var proxyProtocolVersionKey = []byte(mcpgo.MetaKeyProtocolVersion)
+
+// proxyModernFrame reports whether a host request names a 2026-07-28
+// protocol version in its _meta. A byte search keeps the check off the parse
+// path of every other frame.
+func proxyModernFrame(frame []byte) bool {
+	if !bytes.Contains(frame, proxyProtocolVersionKey) {
+		return false
+	}
+	var envelope struct {
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(frame, &envelope) != nil {
+		return false
+	}
+	var version string
+	raw, has := envelope.Params.Meta[mcpgo.MetaKeyProtocolVersion]
+	return has && json.Unmarshal(raw, &version) == nil && mcpgo.IsModernProtocol(version)
 }
 
 func pendingRequest(frame []byte) (*proxyPendingRequest, bool) {

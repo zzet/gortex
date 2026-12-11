@@ -141,3 +141,36 @@ func TestColdStartInitializeMatchesDaemonCapabilities(t *testing.T) {
 		})
 	}
 }
+
+// modernTestMeta is the _meta every 2026-07-28 request carries.
+const modernTestMeta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test-host","version":"1.0"}}`
+
+// A 2026-07-28 host that discovers the server before the daemon connects
+// gets what a live server sends: the same supported versions and
+// capabilities, the session's guidance plus the cold-start line, and ttlMs 0
+// so it discovers again once the daemon is back. Its cold tools/list is
+// marked stale the same way.
+func TestColdStartDiscoverMatchesDaemon(t *testing.T) {
+	clearClientToolEnv(t)
+	stubActiveProfilePreset(t, "")
+	global := ToolPolicyConfig{Preset: "core", Mode: "defer", ProvenanceKnown: true}
+	discover := `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + modernTestMeta + `}}`
+
+	live := newLiveSession(t, setupPresetServer(t, global), "sess_live", "", "")
+	want := live.result(t, discover)
+	catalog := NewColdStartCatalog("", "", global)
+	got := coldStartAnswer(t, catalog, discover)
+
+	for _, field := range []string{"supportedVersions", "capabilities"} {
+		require.JSONEq(t, string(want[field]), string(got[field]), field)
+	}
+	var instructions string
+	require.NoError(t, json.Unmarshal(got["instructions"], &instructions))
+	base := instructionsBase(live.srv.effectiveSessionPolicy(live.context()))
+	require.Equal(t, base+"\n\n"+ColdStartInstructionsSuffix, instructions)
+	require.JSONEq(t, "0", string(got["ttlMs"]))
+
+	list := coldStartAnswer(t, catalog, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{`+modernTestMeta+`}}`)
+	require.JSONEq(t, "0", string(list["ttlMs"]))
+	require.NotEmpty(t, list["tools"])
+}

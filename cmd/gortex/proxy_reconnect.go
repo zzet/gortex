@@ -95,6 +95,10 @@ type proxyRestoreSnapshot struct {
 	initialized []byte
 	// planning is the host's last successful planning-mode toggle.
 	planning []byte
+	// listen is the host's open subscriptions/listen request. The daemon
+	// drops a listen with its socket, so every connect re-opens it under the
+	// host's own id.
+	listen []byte
 	// previousInstance is the daemon instance the session last used; a
 	// connection to the same instance keeps the daemon-side session.
 	previousInstance string
@@ -111,7 +115,12 @@ type proxyDialResult struct {
 	// prelude holds daemon frames that arrived during the restore, in order.
 	prelude          [][]byte
 	planningRestored bool
-	err              error
+	// listenAck is the daemon's acknowledgement of the re-opened listen;
+	// listenEnded is its response to the listen when it rejected or closed
+	// it instead.
+	listenAck   []byte
+	listenEnded []byte
+	err         error
 }
 
 // proxyDialer owns dialing and protocol restore, off the relay goroutine. The
@@ -244,8 +253,56 @@ func (d *proxyDialer) attempt(snapshot proxyRestoreSnapshot) proxyDialResult {
 		result.prelude = prelude
 		result.planningRestored = planningRestored
 	}
+	if len(snapshot.listen) > 0 {
+		ack, ended, frames, err := reopenProxyListen(client, snapshot.listen, d.timings.replayHold)
+		result.prelude = append(result.prelude, frames...)
+		if err != nil {
+			_ = client.Close()
+			result.prelude = nil
+			result.err = fmt.Errorf("re-open subscriptions/listen: %w", err)
+			return result
+		}
+		result.listenAck, result.listenEnded = ack, ended
+	}
 	result.client = client
 	return result
+}
+
+// reopenProxyListen sends the host's subscriptions/listen, with the host's
+// own id, and reads until the daemon acknowledges it or answers it. A
+// response means the daemon rejected or closed the listen. Other frames are
+// returned in order. The exchange is bounded by deadline.
+func reopenProxyListen(client *daemon.Client, listen []byte, deadline time.Duration) (ack, ended []byte, prelude [][]byte, err error) {
+	key, ok := proxyRequestIDKey(listen)
+	if !ok {
+		return nil, nil, nil, errors.New("listen request has no usable id")
+	}
+	if client.Conn != nil {
+		if deadlineErr := client.Conn.SetDeadline(time.Now().Add(deadline)); deadlineErr != nil {
+			return nil, nil, nil, fmt.Errorf("set listen re-open deadline: %w", deadlineErr)
+		}
+		defer func() {
+			if clearErr := client.Conn.SetDeadline(time.Time{}); clearErr != nil && err == nil {
+				err = fmt.Errorf("clear listen re-open deadline: %w", clearErr)
+			}
+		}()
+	}
+	if err := client.WriteMCPFrame(bytes.TrimSpace(listen)); err != nil {
+		return nil, nil, nil, err
+	}
+	for {
+		frame, readErr := client.ReadMCPFrame()
+		if readErr != nil {
+			return nil, nil, prelude, readErr
+		}
+		if gotKey, isResponse := responseIDKey(frame); isResponse && gotKey == key {
+			return nil, frame, prelude, nil
+		}
+		if gotKey, isAck := proxyListenAckKey(frame); isAck && gotKey == key {
+			return frame, nil, prelude, nil
+		}
+		prelude = append(prelude, frame)
+	}
 }
 
 // proxySessionPreserved reports whether client reached the daemon instance the
