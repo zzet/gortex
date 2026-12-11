@@ -166,6 +166,10 @@ type RepoView struct {
 
 	generations []int64
 	sources     []GenerationSource
+	// withdrawnTop is the working-tree generation a checkout mutation took off
+	// the route, when MaterializeWithdrawnCheckout composed this view; zero
+	// for every other view.
+	withdrawnTop int64
 	// contractStore is used only by lazy contract consumers, never by ordinary
 	// view materialization. It derives the inherited mutable-corpus handle.
 	contractStore *store_sqlite.Store
@@ -189,6 +193,15 @@ func (v *RepoView) CheckoutMutationRoute() (store_sqlite.CheckoutRoute, bool) {
 // and hand-assembled handles carry no route and report false.
 func (v *RepoView) ServesReadyRoute() bool {
 	return v != nil && RouteReady(v.checkoutRoute)
+}
+
+// ServesWithdrawnRoute reports whether this view composes the working tree a
+// checkout mutation withdrew (MaterializeWithdrawnCheckout) over the pending
+// route that withdrawal left. Such a view is the last published state of the
+// checkout, not a ready route, so ServesReadyRoute stays false for it.
+func (v *RepoView) ServesWithdrawnRoute() bool {
+	return v != nil && v.withdrawnTop > 0 && v.checkoutRoute.State == store_sqlite.RoutePending &&
+		v.checkoutRoute.CommitGenerationID > 0 && v.checkoutRoute.DirtyGenerationID == 0
 }
 
 // Generations lists every payload generation this view holds a lease on,
@@ -421,6 +434,87 @@ func (m *Materializer) MaterializeCheckout(ctx context.Context, checkoutID strin
 	}
 	return nil, NewViewError(CodeViewBuilding,
 		fmt.Sprintf("the route of checkout %q kept changing while materializing", checkoutID))
+}
+
+// MaterializeWithdrawnCheckout composes the working tree a checkout mutation
+// took off the route: the routed commit generation with the withdrawn
+// working-tree generation stacked on it.
+//
+// MaterializeCheckout cannot serve this window. The route is pending and names
+// the commit generation alone, and a commit-only stack would hide every other
+// uncommitted change of the checkout, which lives only in the withdrawn
+// generation. The withdrawn generation is the last working tree the route
+// published, so a reader composing its own projection of the edit over it sees
+// what the route will publish next.
+//
+// route is the pending route the withdrawal left, as the caller read it. It
+// must name a commit generation and no working tree. The pin re-reads the
+// route after leasing, and a route that moved is refused rather than retried:
+// it has either published the edit or changed in some other way, and this
+// stack is no longer the one to serve. generationAncestry checks that the
+// withdrawn generation stands on the commit generation and that every member
+// is still servable, so an evicted or retired generation is refused too.
+func (m *Materializer) MaterializeWithdrawnCheckout(
+	ctx context.Context,
+	checkoutID string,
+	route store_sqlite.CheckoutRoute,
+	dirtyGenerationID int64,
+) (view *RepoView, err error) {
+	var generations []int64
+	defer func() {
+		m.recordMaterialization(viewmetrics.ViewWorktree, route.GraphID, checkoutID, view, generations, err)
+	}()
+
+	if err = m.validate(); err != nil {
+		return nil, err
+	}
+	switch {
+	case ctx == nil:
+		return nil, NewViewError(CodeInvalidViewSelector, "materialization needs a context")
+	case checkoutID == "" || route.CheckoutID != checkoutID:
+		return nil, NewViewError(CodeInvalidViewSelector, "materialization needs the route of the checkout it names")
+	case route.State != store_sqlite.RoutePending || route.CommitGenerationID <= 0 || route.DirtyGenerationID != 0:
+		return nil, NewViewError(CodeViewBuilding,
+			fmt.Sprintf("the route of checkout %q has no withdrawn working tree", checkoutID))
+	case dirtyGenerationID <= 0 || dirtyGenerationID == route.CommitGenerationID:
+		return nil, NewViewError(CodeViewBuilding,
+			fmt.Sprintf("checkout %q names no withdrawn working-tree generation", checkoutID))
+	}
+
+	generations = []int64{route.CommitGenerationID, dirtyGenerationID}
+	lease, moved, err := m.pinCheckoutRoute(ctx, checkoutID, route, generations)
+	if err != nil {
+		return nil, err
+	}
+	if moved {
+		return nil, NewViewError(CodeViewBuilding,
+			fmt.Sprintf("the route of checkout %q moved before its withdrawn working tree was pinned", checkoutID))
+	}
+	// A generation sitting directly on the commit generation passes the
+	// ancestry walk without an identity check, so ownership is checked here.
+	top, err := m.servableGeneration(ctx, dirtyGenerationID)
+	if err == nil && (top.GenerationKind != dirtyGenerationKind || top.CheckoutID != checkoutID) {
+		err = NewViewError(CodeViewBuilding,
+			fmt.Sprintf("generation %d is not a working tree of checkout %q", dirtyGenerationID, checkoutID))
+	}
+	if err != nil {
+		lease.Release()
+		return nil, err
+	}
+	repoPrefix, err := m.repoPrefix(ctx, route.GraphID)
+	if err != nil {
+		lease.Release()
+		return nil, err
+	}
+	view, err = m.assemble(ctx, route.GraphID, repoPrefix, generations, lease)
+	if err != nil {
+		lease.Release()
+		return nil, err
+	}
+	view.CheckoutRouteEpoch = route.RouteEpoch
+	view.checkoutRoute = route
+	view.withdrawnTop = dirtyGenerationID
+	return view, nil
 }
 
 // pinCheckoutRoute closes the gap between reading a route and leasing its
