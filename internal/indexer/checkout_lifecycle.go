@@ -1222,7 +1222,11 @@ func (l *CheckoutLifecycle) releaseUnconfiguredBinding(ctx context.Context, bind
 
 // bindDedicatedGraph binds a checkout to the repo prefix its nodes live
 // under. Only the first graph ever admitted to an empty family becomes its
-// primary automatically. A family that still owns independent dedicated
+// primary automatically; batch admissions put default-branch checkouts first
+// (orderDefaultBranchFirst) so that graph is the default branch's when they
+// can. A later graph never takes the role over, whatever its branch: the
+// families listing flags a primary off the default branch and points to
+// set-primary instead. A family that still owns independent dedicated
 // graphs after primary retirement deliberately stays without a primary until
 // an explicit primary selection moves that role.
 func (l *CheckoutLifecycle) bindDedicatedGraph(
@@ -1801,7 +1805,9 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		pending[prefix] = true
 		out.Pending++
 	}
-	configured := l.cfgMgr.Global().ReposSnapshot()
+	// A new family's first registration takes its primary, so the checkouts
+	// on the default branch register first.
+	configured := orderDefaultBranchFirst(l.cfgMgr.Global().ReposSnapshot())
 	for i, entry := range configured {
 		if pending[config.ResolvePrefix(entry)] {
 			continue
@@ -4544,7 +4550,9 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	var recordErrs []error
 	seeded := map[string]string{}
 	if l.cfgMgr != nil {
-		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
+		// Prefixes are settled in configuration order first; only the order
+		// the checkouts are recorded in prefers the default branch.
+		for _, entry := range orderDefaultBranchFirst(l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot())) {
 			abs, err := filepath.Abs(entry.Path)
 			if err != nil {
 				abs = entry.Path
