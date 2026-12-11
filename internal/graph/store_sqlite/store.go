@@ -2170,6 +2170,17 @@ WHERE view_gen > 0 AND view_gen = ?`
 	generationNodesByKindSQL = `SELECT ` + lookupNodeCols + `
 FROM nodes INDEXED BY nodes_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+	// baseEdgesByKindSQL reads one kind of the base generation. "+view_gen"
+	// keeps view_gen out of index selection so the read drives from
+	// edges_by_kind: with view_gen usable the planner seeks the generation's
+	// view_gen prefix (edges_by_generation or edges_by_to) and reads every
+	// edge of the generation to find one kind — seconds for a rare kind such
+	// as provides on a large store, and no faster for a common one.
+	baseEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
+FROM edges WHERE kind = ? AND +view_gen = ?`
+	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
+FROM edges INDEXED BY edges_by_generation
+WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
 	// repoPrefixesSQL lists one generation's non-empty repository prefixes.
 	// nodes_by_repo_kind is always live and covers (repo_prefix, kind, id,
 	// view_gen), so no read loads a node payload. view_gen is the key's last
@@ -4024,12 +4035,33 @@ func isStoreClosedErr(err error) bool {
 
 // EdgesByKind uses the kind index for the base corpus and the generation index
 // for derived views, where scanning a tiny layer is cheaper than scanning every
-// edge of the requested kind in generation zero and filtering afterward. It
-// reads page by page (edgeKindPages), so a large kind holds no read snapshot
-// for the whole read.
+// edge of the requested kind in generation zero and filtering afterward. Default
+// handles keep a single-statement snapshot; a handle bound through
+// BindAnalysisPages reads page by page (edgeKindPages) so no read snapshot is
+// held across a whole kind.
 func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	if s.analysisPaged {
+		return func(yield func(*graph.Edge) bool) {
+			s.yieldEdgesOfKind(kind, false, yield)
+		}
+	}
 	return func(yield func(*graph.Edge) bool) {
-		s.yieldEdgesOfKind(kind, false, yield)
+		query := baseEdgesByKindSQL
+		args := []any{string(kind), s.viewGen}
+		if s.viewGen > baseViewGeneration {
+			if s.edgeGenerationIndexPresent() {
+				query = generationEdgesByKindSQL
+			} else {
+				query = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+			}
+			args = []any{s.viewGen, string(kind)}
+		}
+		out := s.queryEdgesSQL(query, args...)
+		for _, e := range out {
+			if !yield(e) {
+				return
+			}
+		}
 	}
 }
 

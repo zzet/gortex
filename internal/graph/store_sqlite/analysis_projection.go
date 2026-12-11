@@ -125,20 +125,36 @@ func nodesLightPage(ctx context.Context, db *sql.DB, query string, args ...any) 
 	return page, rows.Close()
 }
 
-// EdgesLightSeq reads kind by kind, page by page (edgeKindPages), so no read
-// snapshot is held across a whole kind or while the caller works on the rows.
-// A revision-validated analysis that binds bounded page reads instead walks
-// the generation's edges once for all kinds.
+// EdgesLightSeq retains its single-statement, kind-indexed snapshot unless
+// a revision-validated analysis explicitly binds bounded page reads.
 func (s *Store) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
 	if s.analysisPaged {
 		return s.edgesLightSeqPages(kinds...)
 	}
-	uniq, _ := aggDedupeEdgeKinds(kinds)
+	_, args := aggDedupeEdgeKinds(kinds)
 	return func(yield func(*graph.Edge) bool) {
-		for _, kind := range uniq {
-			if !s.yieldLightEdgesOfKind(kind, yield) {
+		if len(args) == 0 {
+			return
+		}
+		query := edgesLightSnapshotSQL(len(args), s.viewGen)
+		rows, err := s.db.Query(query, append(args, s.viewGen)...)
+		if err != nil {
+			panicOnFatal(err)
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			edge, scanErr := s.scanEdgeLight(rows)
+			if scanErr != nil {
+				panicOnFatal(scanErr)
 				return
 			}
+			if edge != nil && !yield(edge) {
+				return
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			panicOnFatal(rowsErr)
 		}
 	}
 }
@@ -182,6 +198,11 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			args = append(args, kindsArgs...)
 			args = append(args, analysisProjectionPageSize)
 			page, scanned, last, err := s.edgesLightPage(ctx, db, query, args...)
+			if isNoSuchIndexErr(err) && indexed {
+				indexed = false
+				query = edgesLightPageSQL(false, len(kindsArgs))
+				page, scanned, last, err = s.edgesLightPage(ctx, db, query, args...)
+			}
 			if err != nil {
 				analysisProjectionReadError(ctx, err)
 				return

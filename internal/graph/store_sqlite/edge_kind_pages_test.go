@@ -85,11 +85,11 @@ func edgeKindPagesWant(h *Store) []string {
 	return want
 }
 
-// Every paged reader closes its page's cursor before yielding, reads every
-// row of the kind and nothing of another kind or generation.
+// Every analysis-paged reader closes its page's cursor before yielding, reads
+// every row of the kind and nothing of another kind or generation.
 func TestEdgeKindReadersReleaseReadConnectionBeforeYield(t *testing.T) {
 	s := edgeKindPagesFixture(t)
-	for _, h := range []*Store{s, s.AtGeneration(edgeKindPagesDerived)} {
+	for _, h := range []*Store{s.BindAnalysisPages().(*Store), s.AtGeneration(edgeKindPagesDerived).BindAnalysisPages().(*Store)} {
 		for _, reader := range edgeKindReaders() {
 			t.Run(fmt.Sprintf("gen%d/%s", h.viewGen, reader.name), func(t *testing.T) {
 				var got []string
@@ -102,6 +102,40 @@ func TestEdgeKindReadersReleaseReadConnectionBeforeYield(t *testing.T) {
 				require.Equal(t, edgeKindPagesWant(h), got, "rows in id order")
 			})
 		}
+	}
+}
+
+// Default (non-BindAnalysisPages) readers keep single-statement snapshot
+// semantics: deleting and re-inserting an unread edge during iteration does
+// not drop it from the caller's view.
+func TestDefaultEdgeKindReadersKeepSingleSnapshot(t *testing.T) {
+	for _, reader := range edgeKindReaders() {
+		if reader.name != "EdgesLightSeq" && reader.name != "FrameworkCensusEdgesSeq" {
+			continue
+		}
+		t.Run(reader.name, func(t *testing.T) {
+			s := edgeKindPagesFixture(t)
+			var got []string
+			reader.read(s, func(from string) {
+				if len(got) == 0 {
+					var wg sync.WaitGroup
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						// Rewrite a later edge (f19) while the default cursor is open.
+						for _, edge := range s.GetOutEdges("repo/a.go::f19") {
+							if edge.Kind == graph.EdgeCalls {
+								s.RemoveEdge(edge.From, edge.To, edge.Kind)
+								s.AddEdge(edge)
+							}
+						}
+					}()
+					wg.Wait()
+				}
+				got = append(got, from)
+			})
+			require.Equal(t, edgeKindPagesWant(s), got, "default reader lost a row rewritten mid-scan")
+		})
 	}
 }
 
@@ -121,9 +155,19 @@ func TestEdgeKindReadersSurviveAMissingIndex(t *testing.T) {
 	}
 	for _, index := range []string{edgesByKindIndexName, edgesByGenerationIndexName} {
 		for _, when := range []string{"before_the_call", "between_pages"} {
-			for _, h := range []*Store{s, s.AtGeneration(edgeKindPagesDerived)} {
+			for _, h := range []*Store{
+				s, s.AtGeneration(edgeKindPagesDerived),
+				s.BindAnalysisPages().(*Store), s.AtGeneration(edgeKindPagesDerived).BindAnalysisPages().(*Store),
+			} {
 				for _, reader := range edgeKindReaders() {
-					t.Run(fmt.Sprintf("%s/%s/gen%d/%s", index, when, h.viewGen, reader.name), func(t *testing.T) {
+					mode := "default"
+					if h.analysisPaged {
+						mode = "paged"
+					}
+					if when == "between_pages" && !h.analysisPaged {
+						continue
+					}
+					t.Run(fmt.Sprintf("%s/%s/%s/gen%d/%s", index, when, mode, h.viewGen, reader.name), func(t *testing.T) {
 						t.Cleanup(func() {
 							_, err := s.writerDB.Exec(restore[index])
 							require.NoError(t, err)
@@ -189,7 +233,8 @@ func TestEdgeKindPageRereadsUnhintedWhenItsIndexIsGone(t *testing.T) {
 }
 
 // An edge rewritten by delete and insert after it was yielded comes back with
-// a larger id; the call's high-water mark keeps it from being yielded twice.
+// a larger id; on a BindAnalysisPages handle the call's high-water mark keeps
+// it from being yielded twice.
 func TestEdgeKindReadersYieldARewrittenEdgeOnce(t *testing.T) {
 	for _, reader := range edgeKindReaders() {
 		if reader.name == "AllEdgesLight" {
@@ -197,8 +242,9 @@ func TestEdgeKindReadersYieldARewrittenEdgeOnce(t *testing.T) {
 		}
 		t.Run(reader.name, func(t *testing.T) {
 			s := edgeKindPagesFixture(t)
+			paged := s.BindAnalysisPages().(*Store)
 			var got []string
-			reader.read(s, func(from string) {
+			reader.read(paged, func(from string) {
 				if len(got) == 0 {
 					var wg sync.WaitGroup
 					wg.Add(1)
@@ -250,8 +296,13 @@ func TestEdgeKindReaderPlansLocked(t *testing.T) {
 	}) {
 		t.Run(state.name, func(t *testing.T) {
 			state.apply(t, s)
-			for _, h := range []*Store{s, s.AtGeneration(edgeKindPagesDerived)} {
+			for _, h := range []*Store{s.BindAnalysisPages().(*Store), s.AtGeneration(edgeKindPagesDerived).BindAnalysisPages().(*Store)} {
 				for _, reader := range edgeKindReaders() {
+					if reader.name == "EdgesLightSeq" {
+						// BindAnalysisPages routes EdgesLightSeq through edgesLightSeqPages
+						// (covered by analysis_projection_pages_test.go).
+						continue
+					}
 					want := "USING INDEX edges_by_kind (kind=? AND rowid>? AND rowid<?)"
 					if h.viewGen != baseViewGeneration && reader.name != "EdgesByKindKindFirst" && reader.name != "FrameworkCensusEdgesSeq" {
 						want = "USING INDEX edges_by_generation (view_gen=? AND id>? AND id<?)"

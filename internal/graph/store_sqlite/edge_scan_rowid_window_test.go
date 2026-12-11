@@ -75,6 +75,23 @@ func TestBatchedEdgeScansDoNotHoldWriterGateWhileReading(t *testing.T) {
 	defer mu.Unlock()
 	require.NotZero(t, reads, "the scans must read on the read pool")
 	require.Zero(t, heldReads, "a scan statement ran while holding the writer gate")
+
+	// Even while a non-bulk writer holds writeMu, queryReadOrActiveBulk skips
+	// the lock when bulkWindowOpen is false so batched scans do not queue behind
+	// ordinary writers.
+	s.writeMu.Lock()
+	done := make(chan int, 1)
+	go func() {
+		n := 0
+		s.ScanEdgesByKindsBatched([]graph.EdgeKind{graph.EdgeCalls}, 7, func(batch []*graph.Edge) bool {
+			n += len(batch)
+			return true
+		})
+		done <- n
+	}()
+	n := <-done
+	s.writeMu.Unlock()
+	require.Equal(t, 20, n)
 }
 
 // One page statement reads at most edgeRowIDScanWindow row ids: two matching

@@ -2,14 +2,16 @@ package store_sqlite
 
 import "github.com/zzet/gortex/internal/graph"
 
-// edgeKindPages pages one kind's edges of the handle's generation by edge id.
-// Each page is its own statement and its cursor closes before any row is
-// yielded, so no read snapshot is held across a large kind or while the
-// caller works on the rows. The high-water mark is read once per call: an
-// edge inserted (or rewritten by delete and insert) after the call starts has
-// a larger id and is not yielded, so no edge is yielded twice. A row deleted
-// before its page is read is not yielded either, which a single statement's
-// snapshot would still have returned.
+// edgeKindPages pages one kind's edges of a BindAnalysisPages handle's
+// generation by edge id. Each page is its own statement and its cursor closes
+// before any row is yielded, so no read snapshot is held across a large kind
+// or while the caller works on the rows. Default handles keep single-statement
+// snapshot reads; only callers that opt into BindAnalysisPages (and check for
+// an analysis revision change) use edgeKindPages. The high-water mark is read
+// once per call: an edge inserted (or rewritten by delete and insert) after
+// the call starts has a larger id and is not yielded, so no edge is yielded
+// twice. A row deleted before its page is read is not yielded either, which a
+// single statement's snapshot would still have returned.
 //
 // Each read keeps the access path its single statement had. The base
 // generation, and any call that asks for it kind first, reads edges_by_kind
@@ -140,14 +142,6 @@ func pageEdgesOfKind[T any](
 func (s *Store) yieldEdgesOfKind(kind graph.EdgeKind, kindFirst bool, yield func(*graph.Edge) bool) bool {
 	return pageEdgesOfKind(s, kind, kindFirst, lookupEdgeCols, func(row *analysisEdgePageScanner) (*graph.Edge, bool, error) {
 		edge, err := s.scanEdgeCursor(row)
-		return edge, edge != nil, err
-	}, yield)
-}
-
-// yieldLightEdgesOfKind pages meta-less edge rows of one kind.
-func (s *Store) yieldLightEdgesOfKind(kind graph.EdgeKind, yield func(*graph.Edge) bool) bool {
-	return pageEdgesOfKind(s, kind, false, edgeColsLight, func(row *analysisEdgePageScanner) (*graph.Edge, bool, error) {
-		edge, err := s.scanEdgeLight(row)
 		return edge, edge != nil, err
 	}, yield)
 }

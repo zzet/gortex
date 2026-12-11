@@ -367,16 +367,18 @@ func (s *Store) queryActiveWriteLocked(ctx context.Context, query string, args .
 // read runs there without holding writeMu: a long scan no longer stalls every
 // writer behind it.
 func (s *Store) queryReadOrActiveBulk(ctx context.Context, query string, args ...any) (*sql.Rows, func(), error) {
-	s.writeMu.Lock()
-	if s.bulkConn != nil {
-		rows, err := s.bulkConn.QueryContext(ctx, query, args...)
-		if err != nil {
-			s.writeMu.Unlock()
-			return nil, func() {}, err
+	if s.bulkWindowOpen.Load() {
+		s.writeMu.Lock()
+		if s.bulkConn != nil {
+			rows, err := s.bulkConn.QueryContext(ctx, query, args...)
+			if err != nil {
+				s.writeMu.Unlock()
+				return nil, func() {}, err
+			}
+			return rows, s.writeMu.Unlock, nil
 		}
-		return rows, s.writeMu.Unlock, nil
+		s.writeMu.Unlock()
 	}
-	s.writeMu.Unlock()
 	rows, err := s.readPool().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, func() {}, err

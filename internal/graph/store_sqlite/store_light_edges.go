@@ -20,17 +20,23 @@ const edgeColsLight = `from_id, to_id, kind, file_path, line, confidence, confid
 
 // AllEdgesLight implements graph.LightEdgeScanner: a kind-scoped edge scan that
 // never decodes the meta blob. An empty kinds list scans every edge; supplying
-// only empty-string kinds matches nothing (parity with the aggregators). Kinds
-// are read page by page (edgeKindPages) and returned in edge id order. Meta is
-// left nil; only the promoted fields (origin/tier/confidence/confidence_label/
-// cross_repo/line) are hydrated.
+// only empty-string kinds matches nothing (parity with the aggregators). Default
+// handles read in one statement to preserve snapshot consistency; a handle bound
+// through BindAnalysisPages reads page by page (edgeKindPages) and returns rows
+// in edge id order. Meta is left nil; only the promoted fields
+// (origin/tier/confidence/confidence_label/cross_repo/line) are hydrated.
 func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
-	uniq, _ := aggDedupeEdgeKinds(kinds)
+	uniq, args := aggDedupeEdgeKinds(kinds)
 	if len(uniq) == 0 {
 		if len(kinds) > 0 {
 			return nil // caller passed only empty kinds — nothing matches
 		}
 		return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? ORDER BY id`, s.viewGen)
+	}
+	if !s.analysisPaged {
+		q := `SELECT ` + edgeColsLight + ` FROM edges WHERE kind IN (` +
+			inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
+		return s.queryEdgesLightSQL(q, append(args, s.viewGen)...)
 	}
 	type idEdge struct {
 		id   int64
