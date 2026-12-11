@@ -1,12 +1,14 @@
 package indexer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // Pathless identities the layer below already serves.
@@ -30,7 +32,7 @@ import (
 // drops the node's edge-source marker, since the generation no longer carries
 // the node). A pathless node that is new, or differs from its layer-below
 // copy, or has an out-edge at no file the layer below lacks, stays as before.
-func pruneRedundantPathless(corpus contextCorpus, base LayerBase) (nodesRemoved, edgesRemoved int, pruned []string, err error) {
+func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base LayerBase) (nodesRemoved, edgesRemoved int, pruned []string, err error) {
 	if base == nil {
 		return 0, 0, nil, fmt.Errorf("indexer: pruning redundant pathless identities needs the layer below")
 	}
@@ -60,13 +62,12 @@ func pruneRedundantPathless(corpus contextCorpus, base LayerBase) (nodesRemoved,
 		return 0, 0, nil, nil
 	}
 
-	var corpusEdges []*graph.Edge
+	corpusEdges := corpus.AllEdges()
 	unpathedOut := make(map[string][]*graph.Edge)
-	for _, edge := range corpus.AllEdges() {
+	for _, edge := range corpusEdges {
 		if edge == nil {
 			continue
 		}
-		corpusEdges = append(corpusEdges, edge)
 		if _, isPathless := pathless[edge.From]; isPathless && edge.FilePath == "" {
 			unpathedOut[edge.From] = append(unpathedOut[edge.From], edge)
 		}
@@ -105,10 +106,23 @@ func pruneRedundantPathless(corpus contextCorpus, base LayerBase) (nodesRemoved,
 	if len(pruned) == 0 {
 		return 0, 0, nil, nil
 	}
+	if handle, ok := corpus.(*store_sqlite.Store); ok {
+		// A recorded edge would be restored; leave it in place. Only the
+		// unpathed outgoing rows proven identical below are redundant.
+		var remove []*graph.Edge
+		for _, id := range pruned {
+			remove = append(remove, unpathedOut[id]...)
+		}
+		err := handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{NodeIDs: pruned, Edges: remove})
+		return len(pruned), len(remove), pruned, err
+	}
 	// Every edge touching a pruned node leaves with it; the ones recorded at
 	// a path (the edited file's own) are put back.
 	var restore []*graph.Edge
 	for _, edge := range corpusEdges {
+		if edge == nil {
+			continue
+		}
 		_, fromPruned := redundant[edge.From]
 		_, toPruned := redundant[edge.To]
 		if !fromPruned && !toPruned {

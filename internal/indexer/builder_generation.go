@@ -1668,11 +1668,8 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	carried := newBuilderPathPayload(carriedNodes, corpus.AllEdges(), candidates)
 	carried.survivors = builderChangeSurvivors(carriedNodes, changedPaths)
 	carried.rederived = rederived
-	// File eviction preserves canonical contracts when another owner survives,
-	// including their original FilePath. Context withdrawal requires the whole
-	// path's payload to disappear. Until the corpus offers a separate exact
-	// payload eviction, keep contract-bearing paths as explicit output rather
-	// than partially evicting them and claiming they are read-only context.
+	// Withhold a canonical only when declared context has a lower-layer
+	// copy that survives the new masks. Otherwise keep its entire file.
 	contractPaths := make(map[string]struct{})
 	contractIDsAt := make(map[string][]string)
 	for _, node := range carriedNodes {
@@ -1795,11 +1792,10 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	}
 	sort.Strings(withheldPaths)
 	sort.Strings(out.retainedPaths)
-	// Applied last on every route: the withdrawal below evicts every edge that
-	// touches a withheld symbol — the retained files' calls into withheld
-	// context included — and restores the pass's own spelling of them.
+	// Apply provider changes after the pass's own incoming edges have survived
+	// separation (in place on disk, restored in the in-memory graph).
 	carry := func() error {
-		return carrySemanticIntoRetained(corpus, carried, out.retainedPaths, baseNodes, baseEdges, baseInEdges, changedPaths)
+		return carrySemanticIntoRetained(ctx, corpus, carried, out.retainedPaths, baseNodes, baseEdges, baseInEdges, changedPaths)
 	}
 	if len(withheldPaths) == 0 {
 		if err := carry(); err != nil {
@@ -1808,37 +1804,53 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		return out, nil
 	}
 
-	// The eviction removes every edge touching a withheld node, including the
-	// re-derived calls the CHANGED files make into one. Those belong to the
-	// change set's own payload — the generation claims their file — so they are
-	// captured first and restored after. Edges LEAVING a withheld node are not:
-	// they are the context file's own adjacency, which the layer below serves
-	// again the moment the path is unclaimed.
-	restore := carried.edgesIntoWithdrawn(withheld)
-	nodes, edges := corpus.EvictFiles(withheldPaths)
-	if len(withheldContracts) > 0 {
-		evicter := corpus.(graph.ContractNodeBatchEvicter) // required: requireContextCorpus
-		sort.Strings(withheldContracts)
-		contractNodes, contractEdges := evicter.EvictContractNodesByIDs(withheldContracts)
-		nodes += contractNodes
-		edges += contractEdges
-	}
-	// The eviction reaches the edges touching a withheld path's symbols. An
-	// edge RECORDED at a withheld path between two identities that live
-	// elsewhere (a synthesised stub pair, say) survives it; the layer below
-	// holds its own copy at the unclaimed path, so the generation's is
-	// dropped too. Compared paths never reach here with such an edge — the
-	// comparison refuses them — so only declared context is affected.
-	if stray := carried.edgesRecordedAt(withheld); len(stray) > 0 {
-		remover := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int }) // required
-		edges += remover.RemoveEdgesExact(stray)
-	}
-	if len(restore) > 0 {
-		corpus.AddBatch(nil, restore)
+	var nodes, edges, kept int
+	handle, onDisk := corpus.(*store_sqlite.Store)
+	if onDisk {
+		ids, remove, surviving, err := carried.withdrawalKeys(ctx, carriedNodes, withheld, len(contractPaths) > 0)
+		if err != nil {
+			return contextSeparation{}, err
+		}
+		w := store_sqlite.PayloadWithdrawal{RepoPrefix: req.RepoPrefix, Files: withheldPaths, NodeIDs: ids, Edges: remove}
+		if err := handle.WithdrawPayload(ctx, &w); err != nil {
+			return contextSeparation{}, err
+		}
+		nodes, edges, kept = len(ids), len(remove), surviving
+	} else {
+		// The eviction removes every edge touching a withheld node, including the
+		// re-derived calls the CHANGED files make into one. Those belong to the
+		// change set's own payload — the generation claims their file — so they are
+		// captured first and restored after. Edges LEAVING a withheld node are not:
+		// they are the context file's own adjacency, which the layer below serves
+		// again the moment the path is unclaimed.
+		restore := carried.edgesIntoWithdrawn(withheld)
+		nodes, edges = corpus.EvictFiles(withheldPaths)
+		if len(withheldContracts) > 0 {
+			evicter := corpus.(graph.ContractNodeBatchEvicter) // required: requireContextCorpus
+			sort.Strings(withheldContracts)
+			contractNodes, contractEdges := evicter.EvictContractNodesByIDs(withheldContracts)
+			nodes += contractNodes
+			edges += contractEdges
+		}
+		// The eviction reaches the edges touching a withheld path's symbols. An
+		// edge RECORDED at a withheld path between two identities that live
+		// elsewhere (a synthesised stub pair, say) survives it; the layer below
+		// holds its own copy at the unclaimed path, so the generation's is
+		// dropped too. Compared paths never reach here with such an edge — the
+		// comparison refuses them — so only declared context is affected.
+		if stray := carried.edgesRecordedAt(withheld); len(stray) > 0 {
+			remover := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int }) // required
+			edges += remover.RemoveEdgesExact(stray)
+		}
+		if len(restore) > 0 {
+			corpus.AddBatch(nil, restore)
+			kept = len(restore)
+			edges -= kept
+		}
 	}
 	var phantomIDs []string
 	if declaredWithheld {
-		prunedNodes, prunedEdges, ids, err := pruneUnanchoredPathless(req.RepoPrefix, corpus, withheld)
+		prunedNodes, prunedEdges, ids, err := pruneUnanchoredPathless(ctx, req.RepoPrefix, corpus, withheld)
 		if err != nil {
 			return contextSeparation{}, err
 		}
@@ -1846,27 +1858,26 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		edges += prunedEdges
 		phantomIDs = ids
 	}
-	if err := corpus.DeleteFileMetasByFiles(req.RepoPrefix, withheldPaths); err != nil {
-		return contextSeparation{}, fmt.Errorf("indexer: withhold generation file inventory: %w", err)
-	}
-	// Constant values are keyed by file and survive a node eviction, so they
-	// are removed by path.
-	constants := corpus.(interface {
-		DeleteConstantValuesByFiles(repoPrefix string, files []string) error
-	}) // required: requireContextCorpus
-	if err := constants.DeleteConstantValuesByFiles(req.RepoPrefix, withheldPaths); err != nil {
-		return contextSeparation{}, fmt.Errorf("indexer: withhold generation constant values: %w", err)
-	}
-	if bindings, ok := corpus.(graph.SemanticBindingTypeWriter); ok {
-		if err := bindings.DeleteSemanticBindingTypesByFiles(req.RepoPrefix, withheldPaths); err != nil {
-			return contextSeparation{}, fmt.Errorf("indexer: withhold generation semantic bindings: %w", err)
+	if !onDisk {
+		if err := corpus.DeleteFileMetasByFiles(req.RepoPrefix, withheldPaths); err != nil {
+			return contextSeparation{}, fmt.Errorf("indexer: withhold generation file inventory: %w", err)
 		}
-	}
-	// Symbol FTS (a store corpus; the in-memory corpus derives it at the
-	// drain) and clone shingles are keyed by identity and survive the node
-	// eviction, so the withheld and pruned identities' rows go by id.
-	if err := purgeIdentitySidecars(corpus, append(carried.nodeIDsAt(withheld), phantomIDs...)); err != nil {
-		return contextSeparation{}, err
+		// Constant values are keyed by file and survive a node eviction, so they
+		// are removed by path.
+		constants := corpus.(interface {
+			DeleteConstantValuesByFiles(repoPrefix string, files []string) error
+		}) // required: requireContextCorpus
+		if err := constants.DeleteConstantValuesByFiles(req.RepoPrefix, withheldPaths); err != nil {
+			return contextSeparation{}, fmt.Errorf("indexer: withhold generation constant values: %w", err)
+		}
+		if bindings, ok := corpus.(graph.SemanticBindingTypeWriter); ok {
+			if err := bindings.DeleteSemanticBindingTypesByFiles(req.RepoPrefix, withheldPaths); err != nil {
+				return contextSeparation{}, fmt.Errorf("indexer: withhold generation semantic bindings: %w", err)
+			}
+		}
+		if err := purgeIdentitySidecars(corpus, append(carried.nodeIDsAt(withheld), phantomIDs...)); err != nil {
+			return contextSeparation{}, err
+		}
 	}
 	if err := carry(); err != nil {
 		return contextSeparation{}, err
@@ -1874,14 +1885,14 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	out.withheld = withheld
 	out.withheldPaths = withheldPaths
 	out.nodes = nodes
-	out.edges = edges - len(restore)
+	out.edges = edges
 	b.Logger.Debug("indexer: withheld read-only context payload",
 		zap.String("repo", req.RepoPrefix),
 		zap.Int("context_files", len(plan.context)),
 		zap.Int("withheld_files", len(withheldPaths)),
 		zap.Int("retained_files", len(out.retainedPaths)),
 		zap.Int("withheld_nodes", nodes),
-		zap.Int("restored_edges", len(restore)))
+		zap.Int("preserved_edges", kept))
 	return out, nil
 }
 
@@ -1889,6 +1900,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 // context path the comparison read the layer below for, writing the result
 // into the corpus the generation is built from.
 func carrySemanticIntoRetained(
+	ctx context.Context,
 	corpus contextCorpus, carried *builderPathPayload, retained []string,
 	baseNodes map[string][]*graph.Node, baseOutEdges, baseInEdges map[string][]*graph.Edge,
 	changed map[string]struct{},
@@ -1908,13 +1920,7 @@ func carrySemanticIntoRetained(
 	if len(replaced) == 0 && len(added) == 0 && len(annotated) == 0 {
 		return nil
 	}
-	if len(replaced) > 0 {
-		remover, ok := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int })
-		if !ok {
-			return fmt.Errorf("indexer: context corpus %T cannot replace an edge", corpus)
-		}
-		remover.RemoveEdgesExact(replaced)
-	}
+
 	// A provider annotates a node in place; the generation's own row keeps its
 	// reader-dependent fields (its root) and takes the layer below's metadata.
 	nodes := make([]*graph.Node, 0, len(annotated))
@@ -1946,6 +1952,16 @@ func carrySemanticIntoRetained(
 	for _, below := range added {
 		row := *below
 		edges = append(edges, &row)
+	}
+	if handle, ok := corpus.(*store_sqlite.Store); ok {
+		return handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{Edges: replaced, AddNodes: nodes, AddEdges: edges})
+	}
+	if len(replaced) > 0 {
+		remover, ok := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int })
+		if !ok {
+			return fmt.Errorf("indexer: context corpus %T cannot replace an edge", corpus)
+		}
+		remover.RemoveEdgesExact(replaced)
 	}
 	corpus.AddBatch(nodes, edges)
 	return nil
@@ -1999,12 +2015,14 @@ func (b *SparseGenerationBuilder) separateAndPrune(
 	if err != nil {
 		return contextSeparation{}, err
 	}
-	_, _, pruned, err := pruneRedundantPathless(corpus, req.Base)
+	_, _, pruned, err := pruneRedundantPathless(ctx, corpus, req.Base)
 	if err != nil {
 		return contextSeparation{}, err
 	}
-	if err := purgeIdentitySidecars(corpus, pruned); err != nil {
-		return contextSeparation{}, err
+	if _, onDisk := corpus.(*store_sqlite.Store); !onDisk {
+		if err := purgeIdentitySidecars(corpus, pruned); err != nil {
+			return contextSeparation{}, err
+		}
 	}
 	return separation, nil
 }
@@ -2588,6 +2606,48 @@ func (p *builderPathPayload) edgesIntoWithdrawn(withdrawn map[string]struct{}) [
 	return out
 }
 
+// withdrawalKeys reduces file eviction + exact contract eviction + removal
+// by recording file + restoration to their net effect. Every node at these
+// paths goes (including base-backed declared contracts). Edges recorded
+// elsewhere touching those nodes would be restored verbatim; leaving them
+// in place also handles arbitrary fan-in without a second write frontier.
+// Only off-file orphans lose the rest of their incident adjacency.
+func (p *builderPathPayload) withdrawalKeys(ctx context.Context, nodes []*graph.Node, paths map[string]struct{}, hasContracts bool) ([]string, []*graph.Edge, int, error) {
+	var orphans map[string]*graph.Node
+	if hasContracts {
+		orphans = graph.OffFileContractOrphans(nodes, p.edges, paths)
+	}
+	ids := make([]string, 0, len(p.nodeIDs)+len(orphans))
+	for _, node := range nodes {
+		if _, gone := paths[node.FilePath]; gone || orphans[node.ID] != nil {
+			ids = append(ids, node.ID)
+		}
+	}
+	var remove []*graph.Edge
+	kept := 0
+	for i, e := range p.edges {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, 0, err
+			}
+		}
+		if _, gone := paths[e.FilePath]; gone {
+			remove = append(remove, e)
+			continue
+		}
+		_, from := paths[p.nodeIDs[e.From]]
+		_, to := paths[p.nodeIDs[e.To]]
+		if from || to {
+			kept++
+			continue
+		}
+		if orphans[e.From] != nil || orphans[e.To] != nil {
+			remove = append(remove, e)
+		}
+	}
+	return ids, remove, kept, nil
+}
+
 // pruneUnanchoredPathless removes the identities that live at no source file
 // and that only withheld context reached.
 //
@@ -2603,6 +2663,7 @@ func (p *builderPathPayload) edgesIntoWithdrawn(withdrawn map[string]struct{}) [
 // identities only. The rest was minted for withheld context alone and leaves
 // with it.
 func pruneUnanchoredPathless(
+	ctx context.Context,
 	repoPrefix string,
 	corpus contextCorpus,
 	withheld map[string]struct{},
@@ -2654,7 +2715,8 @@ func pruneUnanchoredPathless(
 		reached[id] = struct{}{}
 		queue = append(queue, id)
 	}
-	for _, edge := range corpus.AllEdges() {
+	corpusEdges := corpus.AllEdges()
+	for _, edge := range corpusEdges {
 		if edge == nil {
 			continue
 		}
@@ -2693,6 +2755,21 @@ func pruneUnanchoredPathless(
 		return 0, 0, nil, nil
 	}
 	sort.Strings(pruned)
+	if handle, ok := corpus.(*store_sqlite.Store); ok {
+		for id := range reached {
+			delete(pathless, id)
+		}
+		var remove []*graph.Edge
+		for _, e := range corpusEdges {
+			_, from := pathless[e.From]
+			_, to := pathless[e.To]
+			if from || to {
+				remove = append(remove, e)
+			}
+		}
+		err := handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{NodeIDs: pruned, Edges: remove})
+		return len(pruned), len(remove), pruned, err
+	}
 	evicter, ok := corpus.(graph.PathlessNodeBatchEvicter)
 	if !ok {
 		return 0, 0, nil, fmt.Errorf(

@@ -588,7 +588,7 @@ func TestProviderAnnotatedNodeIgnoresCloneTransportKeys(t *testing.T) {
 	corpus := graph.New()
 	corpus.AddBatch([]*graph.Node{carried}, nil)
 	payload := newBuilderPathPayload(corpus.AllNodes(), nil, map[string]struct{}{path: {}})
-	err := carrySemanticIntoRetained(corpus, payload, []string{path},
+	err := carrySemanticIntoRetained(t.Context(), corpus, payload, []string{path},
 		map[string][]*graph.Node{path: {below}}, nil, nil, map[string]struct{}{})
 	if err != nil {
 		t.Fatalf("carrySemanticIntoRetained: %v", err)

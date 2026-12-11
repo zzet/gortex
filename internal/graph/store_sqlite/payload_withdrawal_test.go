@@ -1,0 +1,274 @@
+package store_sqlite
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// One file, one hub. Counts of IDs and of files both understate the work.
+func withdrawalFixture(t testing.TB, h *Store, fan int) (PayloadWithdrawal, []*graph.Edge) {
+	t.Helper()
+	var remove, keep []*graph.Edge
+	for i := 1; i <= fan; i++ {
+		remove = append(remove, &graph.Edge{From: payloadRemoved, To: payloadKept, Kind: graph.EdgeCalls, FilePath: payloadRemovedFile, Line: i})
+		keep = append(keep, &graph.Edge{From: payloadKept, To: payloadRemoved, Kind: graph.EdgeCalls, FilePath: payloadKeptFile, Line: i})
+	}
+	require.NoError(t, h.AddBatchChecked([]*graph.Node{
+		{ID: payloadRemoved, Kind: graph.KindFunction, Name: "Removed", RepoPrefix: payloadRepo, FilePath: payloadRemovedFile},
+		{ID: payloadKept, Kind: graph.KindFunction, Name: "Kept", RepoPrefix: payloadRepo, FilePath: payloadKeptFile},
+	}, append(keep, remove...)))
+	require.NoError(t, h.SetFileMetas(payloadRepo, []graph.FileMetaRow{{FilePath: payloadRemovedFile, ContentHash: "removed"}, {FilePath: payloadKeptFile, ContentHash: "kept"}}))
+	require.NoError(t, h.BatchUpsertSymbolFTS([]graph.SymbolFTSItem{{NodeID: payloadRemoved, Tokens: "removed"}, {NodeID: payloadKept, Tokens: "kept"}}))
+	require.NoError(t, h.BulkSetCloneShingles(payloadRepo, map[string][]uint64{payloadRemoved: {1, 2}, payloadKept: {3, 4}}))
+	return PayloadWithdrawal{RepoPrefix: payloadRepo, Files: []string{payloadRemovedFile}, NodeIDs: []string{payloadRemoved}, Edges: remove}, keep
+}
+
+func TestPayloadWithdrawalCommittedFrontiers(t *testing.T) {
+	s := openPayloadStore(t)
+	seedPayloadBase(t, s)
+	seedPayloadControlPlane(t, s)
+	ctx := t.Context()
+	id, h, err := s.BeginPayloadGeneration(ctx, payloadRequest())
+	require.NoError(t, err)
+	const budget = 8
+	w, keep := withdrawalFixture(t, h, 25)
+	var values []graph.ConstantValueRow
+	var bindings []graph.SemanticBindingType
+	for i := 1; i <= 21; i++ {
+		values = append(values, graph.ConstantValueRow{NodeID: fmt.Sprint(i), FilePath: payloadRemovedFile, Value: "v"})
+		bindings = append(bindings, graph.SemanticBindingType{Site: graph.SemanticBindingSite{RepoPrefix: payloadRepo, FilePath: payloadRemovedFile, Line: i, Name: "x"}, TypeName: "string"})
+	}
+	require.NoError(t, h.BulkSetConstantValues(payloadRepo, values))
+	require.NoError(t, h.ReplaceSemanticBindingTypes(payloadRepo, bindings))
+	w.AddEdges = []*graph.Edge{{From: payloadKept, To: payloadAdded, Kind: graph.EdgeCalls, FilePath: payloadKeptFile, Line: 100}}
+	require.ErrorIs(t, s.WithdrawPayload(ctx, &w), ErrCatalogInvalidValue)
+	require.ErrorIs(t, s.AtGeneration(id).WithdrawPayload(ctx, &w), ErrCatalogInvalidValue)
+	// Abort after the edge DELETE but before the node DELETE can commit.
+	_, err = s.writerDB.Exec(`CREATE TRIGGER stop_withdraw BEFORE DELETE ON nodes BEGIN SELECT RAISE(ABORT,'stop withdrawal'); END`)
+	require.NoError(t, err)
+	before := w
+	require.ErrorContains(t, h.withdrawPayloadSlice(ctx, &w, 32), "stop withdrawal")
+	require.Equal(t, before, w)
+	require.Len(t, h.GetOutEdges(payloadRemoved), 25)
+	_, err = s.writerDB.Exec(`DROP TRIGGER stop_withdraw`)
+	require.NoError(t, err)
+
+	rows := func() int {
+		total := 0
+		for _, table := range []string{"nodes", "edges", "files", "semantic_binding_types", "constant_values", "symbol_fts_rowid", "clone_shingles"} {
+			total += countAtGeneration(t, s, table, id)
+		}
+		return total + countTableRows(t, s, "symbol_fts")
+	}
+	var peakFrames int64
+	var peakHold time.Duration
+	for !w.done() {
+		beforeRows := rows()
+		beforeMark := s.WALWriteMark()
+		var a WriterAttribution
+		a.BindStore(s)
+		AttributeWriterWrites(&a, func() { err = h.withdrawPayloadSlice(ctx, &w, budget) })
+		require.NoError(t, err)
+		snapshot := a.Snapshot()
+		if snapshot.Available {
+			require.EqualValues(t, 1, snapshot.Holds)
+			peakHold = max(peakHold, snapshot.HoldTime)
+		}
+		delta := WALWrittenBetween(beforeMark, s.WALWriteMark())
+		require.True(t, delta.Valid)
+		peakFrames = max(peakFrames, delta.Frames)
+		change := beforeRows - rows()
+		require.LessOrEqual(t, change, budget)
+		require.True(t, change > 0 || (w.done() && change == -1), "committed no progress: %d", change)
+		require.Len(t, h.GetInEdges(payloadRemoved), len(keep))
+		// The public route still serves the old view at every boundary.
+		route, found, err := s.Catalog().GetCheckoutRoute(ctx, payloadCheckoutID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Zero(t, route.DirtyGenerationID)
+		require.NotNil(t, s.GetNode(payloadRemoved))
+		if !w.done() {
+			saved := w
+			stopped, cancel := context.WithCancel(ctx)
+			cancel()
+			require.ErrorIs(t, h.WithdrawPayload(stopped, &w), context.Canceled)
+			require.Equal(t, saved, w)
+		}
+	}
+	t.Logf("budget=%d peak frames/commit=%d peak writer hold=%s", budget, peakFrames, peakHold)
+	require.Positive(t, peakFrames)
+	require.Nil(t, h.GetNode(payloadRemoved))
+	require.NotNil(t, h.GetNode(payloadKept))
+	require.Empty(t, h.GetOutEdges(payloadRemoved))
+	require.Len(t, h.GetOutEdges(payloadKept), len(keep)+1)
+	for _, table := range []string{"semantic_binding_types", "constant_values"} {
+		require.Zero(t, countAtGeneration(t, s, table, id), table)
+	}
+	for _, table := range []string{"files", "symbol_fts_rowid", "clone_shingles"} {
+		require.Equal(t, 1, countAtGeneration(t, s, table, id), table)
+	}
+	require.Equal(t, 4, countTableRows(t, s, "symbol_fts"))
+}
+
+func TestPayloadWithdrawalPressureAndAbandon(t *testing.T) {
+	for _, fan := range []int{2, 33} {
+		t.Run(fmt.Sprint(fan), func(t *testing.T) {
+			s := openPayloadStore(t)
+			stopStoreBackgroundReaders(s)
+			seedPayloadControlPlane(t, s)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			id, h, err := s.BeginPayloadGeneration(ctx, payloadRequest())
+			require.NoError(t, err)
+			w, _ := withdrawalFixture(t, h, fan)
+			_, err = s.checkpointWALOnce(ctx, "TRUNCATE")
+			require.NoError(t, err)
+			pin, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			require.NoError(t, err)
+			defer func() { _ = pin.Rollback() }()
+			var count int
+			require.NoError(t, pin.QueryRowContext(ctx, `SELECT count(*) FROM edges WHERE view_gen=?`, id).Scan(&count))
+			require.Equal(t, 2*fan, count)
+			const ceiling = 4096
+			s.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = ceiling })
+			before := s.WALWriteMark()
+			require.NoError(t, h.withdrawPayloadSlice(ctx, &w, 1))
+			d := WALWrittenBetween(before, s.WALWriteMark())
+			require.True(t, d.Valid)
+			require.Greater(t, d.Bytes, int64(ceiling))
+			t.Logf("first commit: %d frames, %d bytes above scaled ceiling", d.Frames, d.Bytes-ceiling)
+			// A pinned reader prevents a reset. Cancellation while waiting must not
+			// commit, hold either lock, or advance the frontier.
+			saved := w
+			blocked, stop := context.WithCancel(ctx)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- h.withdrawPayloadSlice(blocked, &w, 4) }()
+			require.Eventually(t, func() bool { return s.walReclaimRequestedAt.Load() != 0 }, time.Second, time.Millisecond)
+			require.NoError(t, s.AddBatchCheckedContext(ctx, []*graph.Node{{ID: payloadKept, Kind: graph.KindFunction, Name: "foreground"}}, nil))
+			stop()
+			require.ErrorIs(t, <-done, context.Canceled)
+			require.Equal(t, saved, w)
+			require.NoError(t, pin.QueryRowContext(ctx, `SELECT count(*) FROM edges WHERE view_gen=?`, id).Scan(&count))
+			require.Equal(t, 2*fan, count)
+			require.NoError(t, pin.Rollback())
+			_, err = s.checkpointWALOnce(ctx, "TRUNCATE")
+			require.NoError(t, err)
+			require.Zero(t, s.WALWriteMark().MxFrame)
+			require.NoError(t, h.withdrawPayloadSlice(ctx, &w, 4))
+			require.NoError(t, s.Catalog().FailViewGeneration(ctx, id, "cancelled", ViewGenerationBuilding))
+			_, err = s.checkpointWALOnce(ctx, "TRUNCATE")
+			require.NoError(t, err)
+			require.ErrorIs(t, h.WithdrawPayload(ctx, &w), ErrPayloadGenerationSealed)
+			route, ok, err := s.Catalog().GetCheckoutRoute(ctx, payloadCheckoutID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Zero(t, route.DirtyGenerationID)
+			require.NoError(t, s.AddBatchCheckedContext(ctx, []*graph.Node{{ID: payloadAdded, Kind: graph.KindFunction, Name: "next"}}, nil))
+			require.NotNil(t, s.GetNode(payloadAdded))
+		})
+	}
+}
+
+func TestPayloadWithdrawalInteractiveBulkAdmission(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_CHECKPOINT_CYCLE_DEFER_MS", "100")
+	s := openPayloadStore(t)
+	stopStoreBackgroundReaders(s)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	id, h, err := s.BeginPayloadGeneration(ctx, payloadRequest())
+	require.NoError(t, err)
+	opened, err := h.BeginGenerationBulkLoad(id)
+	require.NoError(t, err)
+	require.True(t, opened)
+	defer func() { s.SetBuildLaneBusy(nil); require.NoError(t, h.EndGenerationBulkLoadFor(id)) }()
+	w, keep := withdrawalFixture(t, h, 25)
+	s.SetBuildLaneBusy(func() bool { return true })
+	s.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = 4096; s.walReclaim.bulkEditMark = 1 << 30 })
+	require.Greater(t, s.walReclaimPolicyBytes(s.dbPath+"-wal"), int64(4096))
+	require.NoError(t, h.withdrawPayloadSlice(ctx, &w, 8))
+	require.Len(t, h.GetOutEdges(payloadRemoved), 17)
+	require.Len(t, h.GetInEdges(payloadRemoved), len(keep))
+	// The hard cap still stops the next transaction with both gates held.
+	s.walReclaim.update(func(*WALReclaimStats) { s.walReclaim.bulkEditMark = 4096 })
+	deadline, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	require.ErrorIs(t, h.withdrawPayloadSlice(deadline, &w, 8), context.DeadlineExceeded)
+	require.Len(t, h.GetOutEdges(payloadRemoved), 17)
+}
+
+// BenchmarkPayloadWithdrawal times the ready-to-publish tail over the same
+// already indexed snapshot. The reference does the former incident deletion,
+// exact cleanup and restore. Neither run times fixture creation or seeding.
+func BenchmarkPayloadWithdrawal(b *testing.B) {
+	for _, fan := range []int{4, 1536} {
+		for _, sliced := range []bool{false, true} {
+			b.Run(fmt.Sprintf("fan=%d/sliced=%t", fan, sliced), func(b *testing.B) {
+				s, req := payloadLifecycleRaceStore(b, "withdraw")
+				stopStoreBackgroundReaders(s)
+				b.ReportAllocs()
+				var commits, walBytes, peakFrames int64
+				var peakHold time.Duration
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					req.LayerID = fmt.Sprint("layer-", i)
+					id, h, err := s.BeginPayloadGeneration(b.Context(), req)
+					require.NoError(b, err)
+					w, keep := withdrawalFixture(b, h, fan)
+					require.NoError(b, h.SetFileMasks([]FileMask{{RepoPrefix: payloadRepo, FilePath: payloadRemovedFile, Mode: OwnershipContext}, {RepoPrefix: payloadRepo, FilePath: payloadKeptFile, Mode: OwnershipReplace}}))
+					require.NoError(b, h.SetProducerState(ProducerCompleteness{Producer: "extractor", State: ProducerStateComplete}))
+					_, err = s.checkpointWALOnce(b.Context(), "TRUNCATE")
+					require.NoError(b, err)
+					start := writeTransactionsBegun.Load()
+					measure := func(fn func()) {
+						var a WriterAttribution
+						a.BindStore(s)
+						before := s.WALWriteMark()
+						AttributeWriterWrites(&a, fn)
+						d := WALWrittenBetween(before, s.WALWriteMark())
+						require.True(b, d.Valid)
+						walBytes += d.Bytes
+						peakFrames = max(peakFrames, d.Frames)
+						if snap := a.Snapshot(); snap.Available {
+							peakHold = max(peakHold, snap.HoldTime)
+						}
+					}
+					b.StartTimer()
+					if sliced {
+						for !w.done() {
+							measure(func() { err = h.withdrawPayloadSlice(b.Context(), &w, withdrawalBudget) })
+							require.NoError(b, err)
+						}
+					} else {
+						measure(func() { h.EvictFiles(w.Files) })
+						measure(func() { h.RemoveEdgesExact(w.Edges) })
+						measure(func() { h.AddBatch(nil, keep) })
+						measure(func() { require.NoError(b, h.DeleteFileMetasByFiles(payloadRepo, w.Files)) })
+						measure(func() { require.NoError(b, h.DeleteConstantValuesByFiles(payloadRepo, w.Files)) })
+						measure(func() { require.NoError(b, h.DeleteSemanticBindingTypesByFiles(payloadRepo, w.Files)) })
+						measure(func() { require.NoError(b, h.BatchDeleteSymbolFTS(w.NodeIDs)) })
+						measure(func() { require.NoError(b, h.DeleteCloneShingles(w.NodeIDs)) })
+					}
+					commits += int64(writeTransactionsBegun.Load() - start)
+					require.NoError(b, s.PublishPayloadGeneration(b.Context(), id, 1))
+					b.StopTimer()
+					require.Len(b, h.GetInEdges(payloadRemoved), fan)
+					require.Nil(b, h.GetNode(payloadRemoved))
+				}
+				b.ReportMetric(float64(commits)/float64(b.N), "withdraw-tx/op")
+				b.ReportMetric(float64(walBytes)/float64(b.N), "withdraw-WAL-B/op")
+				b.ReportMetric(float64(peakFrames), "peak-frames/tx")
+				if peakHold > 0 {
+					b.ReportMetric(float64(peakHold.Microseconds()), "peak-hold-us")
+				}
+			})
+		}
+	}
+}
