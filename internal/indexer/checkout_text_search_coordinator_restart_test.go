@@ -64,10 +64,12 @@ func TestCheckoutTextSearchSurvivesCoordinatorRestartUntilUntrack(t *testing.T) 
 	afterStop, found := f.routeOf(id)
 	require.True(t, found)
 	require.Equal(t, ready, afterStop, "the stop must preserve the exact route")
+	// The stopped checkout is routed with no coordinator, so a search starts
+	// its replacement and answers off the same route.
 	matches, served, err := f.lc.GrepCheckout(ctx, query)
 	require.NoError(t, err)
-	require.False(t, served)
-	require.Empty(t, matches)
+	require.True(t, served)
+	require.Equal(t, want, matches)
 
 	f.activateAndWait(id)
 	replacement := lifecycleCoordinator(t, f.lc, id)

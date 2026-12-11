@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"runtime/debug"
 	"sort"
@@ -11,6 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/runtimeactivity"
@@ -52,8 +54,9 @@ const (
 	// coordinatorParkProtect is how long after its last call a checkout
 	// cannot be parked.
 	coordinatorParkProtect = 120 * time.Second
-	// unparkSearchWait bounds how long a search of a parked checkout waits
-	// for the reactivated coordinator's first sample.
+	// unparkSearchWait bounds how long a search of a parked checkout, or of
+	// a routed one with no coordinator, waits for the started coordinator's
+	// first sample.
 	unparkSearchWait = 5 * time.Second
 	unparkSearchPoll = 25 * time.Millisecond
 	// coordinatorCapPassEvery is how often the park loop runs the cap rule
@@ -203,10 +206,15 @@ type coordinatorCapState struct {
 	// routeReady replaces the catalog route read (test seam; nil reads the
 	// catalog).
 	routeReady func(ctx context.Context, checkoutID string) bool
+	// searchActivatable replaces the catalog reads that decide whether a
+	// search may start a coordinator for a checkout with none (test seam;
+	// nil reads the catalog).
+	searchActivatable func(ctx context.Context, checkoutID string) bool
 }
 
-// activateParkedCheckout is how parking asks for a coordinator back; a
-// variable so a test can observe the request without building one.
+// activateParkedCheckout is how a search asks for a coordinator back, for a
+// parked checkout or a routed one with none; a variable so a test can observe
+// the request without building one.
 var activateParkedCheckout = (*CheckoutLifecycle).ActivateCheckout
 
 // wakeParker asks the park loop for a pass. It never blocks, and does
@@ -409,18 +417,46 @@ func (c *CheckoutCoordinator) capBusy() string {
 	return ""
 }
 
-// awaitParkedSearchCoordinator reactivates a parked checkout for a search
-// and waits, bounded by unparkSearchWait and ctx, until its coordinator is
-// registered and has recorded its first sample. With an unchanged tree that
-// sample keys the searcher to the same tree it served before. It returns nil
-// when the checkout is not parked, the lifecycle is closing, or the wait
-// ran out; the search then answers as for a checkout nothing indexes.
-func (l *CheckoutLifecycle) awaitParkedSearchCoordinator(ctx context.Context, checkoutID string) *CheckoutCoordinator {
-	if l == nil || !l.checkoutParked(checkoutID) {
-		return nil
+// Why a search of a checkout with no coordinator went unserved, as clauses a
+// refusal appends to "nothing indexes its working copy for text search".
+const (
+	searchUnservedClosing  = "the daemon is shutting down"
+	searchUnservedStopped  = "its coordinator stopped before it sampled the working copy"
+	searchUnservedDeadline = "the request's deadline ended the wait for its coordinator"
+	searchUnservedNotUp    = "its coordinator did not start"
+)
+
+// awaitSearchCoordinator brings up the coordinator a search needs for a
+// checkout that has none, and waits, bounded by unparkSearchWait and ctx,
+// until it is registered and has recorded its first sample. With an
+// unchanged tree that sample keys the searcher to the tree a parked or
+// stopped coordinator served before, so nothing is rebuilt.
+//
+// Two checkouts qualify. A parked one, which a use resumes. And a routed one
+// with no coordinator at all: ready, automatic and with a route that serves
+// both slots, but left dormant at startup or stopped with its route kept
+// (searchActivatable). Graph reads of the second already work off the route;
+// only its text search needs a live coordinator, so this is where it gets
+// one. Anything else returns (nil, "") without starting anything, and the
+// search answers as for a checkout nothing indexes.
+//
+// The live-coordinator cap never refuses this activation: the park loop
+// makes room by parking an idle checkout, or the daemon runs over the cap
+// (checkout_coordinator_cap.go). What can stop it is a lifecycle that is
+// closing, a start that fails, or the bound; each returns nil with the reason.
+func (l *CheckoutLifecycle) awaitSearchCoordinator(ctx context.Context, checkoutID string) (*CheckoutCoordinator, string) {
+	if l == nil || checkoutID == "" {
+		return nil, ""
 	}
-	if !activateParkedCheckout(l, checkoutID, "search of a parked checkout") {
-		return nil
+	reason := "search of a parked checkout"
+	if !l.checkoutParked(checkoutID) {
+		if !l.searchActivatable(ctx, checkoutID) {
+			return nil, ""
+		}
+		reason = "search of a routed checkout with no coordinator"
+	}
+	if !activateParkedCheckout(l, checkoutID, reason) {
+		return nil, searchUnservedClosing
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, unparkSearchWait)
 	defer cancel()
@@ -429,24 +465,91 @@ func (l *CheckoutLifecycle) awaitParkedSearchCoordinator(ctx context.Context, ch
 	for {
 		l.coordMu.Lock()
 		coordinator, closing := l.coordinators[checkoutID], l.coordinatorClosing
+		pending := coordinator == nil && l.searchActivationPendingLocked(checkoutID)
 		l.coordMu.Unlock()
 		if closing {
-			return nil
+			return nil, searchUnservedClosing
 		}
 		if coordinator != nil {
 			select {
 			case <-coordinator.sampled():
-				return coordinator
+				return coordinator, ""
 			case <-coordinator.lifetimeContext().Done():
-				return nil
+				return nil, searchUnservedStopped
 			case <-waitCtx.Done():
-				return nil
+				return nil, searchWaitExpired(ctx)
 			}
+		}
+		if !pending {
+			// The activation finished without installing a coordinator: the
+			// checkout stopped qualifying, or its build failed. Waiting out
+			// the bound would not change that.
+			return nil, l.searchStartFailure(checkoutID)
 		}
 		select {
 		case <-waitCtx.Done():
-			return nil
+			return nil, searchWaitExpired(ctx)
 		case <-ticker.C:
 		}
 	}
+}
+
+// searchActivatable reports whether a search may start a coordinator for a
+// checkout that has none: the checkout is ready and served automatically,
+// and its route serves both slots, which is the route the search would read.
+// A checkout without that route is not started here; the selection path
+// already activates one that is still being built.
+func (l *CheckoutLifecycle) searchActivatable(ctx context.Context, checkoutID string) bool {
+	if probe := l.capState.searchActivatable; probe != nil {
+		return probe(ctx, checkoutID)
+	}
+	if l.catalog == nil {
+		return false
+	}
+	checkout, found, err := l.catalog.GetCheckout(ctx, checkoutID)
+	if err != nil || !found ||
+		checkout.State != store_sqlite.CheckoutStateReady ||
+		checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
+		return false
+	}
+	route, found, err := l.catalog.GetCheckoutRoute(ctx, checkoutID)
+	return err == nil && found && graphview.RouteReady(route)
+}
+
+// searchActivationPendingLocked reports whether a coordinator for checkoutID
+// may still arrive: an activation is building it, a park of it will resume
+// it, it is parked, or a transition owns a loop for it. Callers hold coordMu.
+func (l *CheckoutLifecycle) searchActivationPendingLocked(checkoutID string) bool {
+	if _, activating := l.coordinatorActivating[checkoutID]; activating {
+		return true
+	}
+	if _, parking := l.parking[checkoutID]; parking {
+		return true
+	}
+	if _, parked := l.parked[checkoutID]; parked {
+		return true
+	}
+	return l.runningLocked(checkoutID)
+}
+
+// searchStartFailure says why an activation a search asked for left no
+// coordinator, with the recorded start failure when there is one.
+func (l *CheckoutLifecycle) searchStartFailure(checkoutID string) string {
+	l.coordinatorStartMu.Lock()
+	failure, found := l.coordinatorStartFailures[checkoutID]
+	l.coordinatorStartMu.Unlock()
+	if found && failure.Reason != "" {
+		return searchUnservedNotUp + ": " + failure.Reason
+	}
+	return searchUnservedNotUp
+}
+
+// searchWaitExpired says which bound ended a wait: the caller's deadline, or
+// unparkSearchWait.
+func searchWaitExpired(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return searchUnservedDeadline
+	}
+	return fmt.Sprintf("its coordinator was started for this search but had not sampled "+
+		"the working copy after %s; retry shortly", unparkSearchWait)
 }

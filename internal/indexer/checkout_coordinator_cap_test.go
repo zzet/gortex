@@ -386,12 +386,14 @@ func TestParkedCheckoutSearchReactivatesWithoutRebuild(t *testing.T) {
 		"an unchanged tree reuses the parked searcher")
 	assert.Equal(t, built, viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal])
 
+	// A coordinator stopped with its route kept leaves a routed checkout
+	// with no coordinator, which a search starts too.
 	f.lc.dropCoordinator(id)
 	require.False(t, f.lc.checkoutParked(id))
 	matches, served, err = f.lc.GrepCheckout(ctx, query)
 	require.NoError(t, err)
-	assert.False(t, served, "a dropped checkout that is not parked keeps today's answer")
-	assert.Empty(t, matches)
+	assert.True(t, served, "a dropped checkout that kept its route is started by the search")
+	assert.Equal(t, first, matches)
 }
 
 func TestParkedCheckoutSearchGivesUpAfterTheWait(t *testing.T) {
@@ -436,7 +438,10 @@ func TestParkedCheckoutSearchWaitsForTheFirstSample(t *testing.T) {
 	t.Cleanup(func() { activateParkedCheckout = saved })
 
 	got := make(chan *CheckoutCoordinator, 1)
-	go func() { got <- tl.awaitParkedSearchCoordinator(context.Background(), "p") }()
+	go func() {
+		coordinator, _ := tl.awaitSearchCoordinator(context.Background(), "p")
+		got <- coordinator
+	}()
 	select {
 	case <-got:
 		t.Fatal("returned before the reactivated coordinator sampled the working copy")

@@ -61,14 +61,38 @@ type CheckoutTextQuery struct {
 	Limit int
 }
 
+// CheckoutTextAnswer is one text search over a routed checkout.
+type CheckoutTextAnswer struct {
+	// Matches are the lines found; empty when the search was not served.
+	Matches []trigram.Match
+	// Served reports whether a searcher over the checkout's working copy
+	// answered (GrepCheckout's served).
+	Served bool
+	// Unserved, when the search was not served, says why in a clause a
+	// refusal can append to "nothing indexes its working copy for text
+	// search". It is empty when there is nothing to add: the checkout is not
+	// one a search starts a coordinator for, or its route names no
+	// working-tree layer.
+	Unserved string
+}
+
 // GrepCheckout runs a text search over one routed checkout's working tree and
-// reports whether anything served it.
+// reports whether anything served it. It is SearchCheckoutText without the
+// reason an unserved search carries.
+func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuery) ([]trigram.Match, bool, error) {
+	answer, err := l.SearchCheckoutText(ctx, q)
+	return answer.Matches, answer.Served, err
+}
+
+// SearchCheckoutText runs a text search over one routed checkout's working
+// tree.
 //
-// served is false in two cases, and neither is a reason to look elsewhere:
+// Served is false in these cases, and none is a reason to look elsewhere:
 // nothing else in the daemon indexes that working copy, and the canonical
 // checkout's bytes describe a different tree.
 //
-//   - No coordinator holds the checkout, so no searcher exists for it.
+//   - No coordinator holds the checkout, so no searcher exists for it, and
+//     none could be brought up within the wait below.
 //   - The checkout is routed, and its route names no working-tree layer. The
 //     view a caller reads in that window is the committed tree alone, and this
 //     root is free to hold edits that tree does not contain; answering would
@@ -76,44 +100,50 @@ type CheckoutTextQuery struct {
 //   - The checkout has no route at all, so nothing has published a view of it
 //     and no layer vouches for what is on the root.
 //
-// A parked checkout is the one case where a missing coordinator is waited
-// for: the search reactivates it and waits, bounded, for its first sample
-// (awaitParkedSearchCoordinator), so an idle worktree that was parked to make
-// room answers instead of reporting that nothing indexes it.
-func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuery) ([]trigram.Match, bool, error) {
+// A missing coordinator is waited for when the search can bring one up: a
+// parked checkout, or a routed one left dormant at startup or stopped with
+// its route kept. The search starts it and waits, bounded, for its first
+// sample (awaitSearchCoordinator), so an idle or dormant worktree answers
+// instead of reporting that nothing indexes it. When the wait cannot end in a
+// coordinator, Unserved says why.
+func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTextQuery) (CheckoutTextAnswer, error) {
 	if l == nil || q.CheckoutID == "" || q.Query == "" {
-		return nil, false, nil
+		return CheckoutTextAnswer{}, nil
 	}
 	l.coordMu.Lock()
 	coordinator := l.coordinators[q.CheckoutID]
 	l.coordMu.Unlock()
 	if coordinator == nil {
-		coordinator = l.awaitParkedSearchCoordinator(ctx, q.CheckoutID)
-	}
-	if coordinator == nil {
-		return nil, false, nil
+		var unserved string
+		coordinator, unserved = l.awaitSearchCoordinator(ctx, q.CheckoutID)
+		if coordinator == nil {
+			return CheckoutTextAnswer{Unserved: unserved}, nil
+		}
 	}
 	describes, err := coordinator.routeDescribesTheWorkingCopy(ctx)
 	if err != nil {
-		return nil, true, err
+		return CheckoutTextAnswer{Served: true}, err
 	}
 	if !describes {
-		return nil, false, nil
+		return CheckoutTextAnswer{}, nil
 	}
 	// Stamped before the searcher is prepared, so the searcher limits never
 	// take a just-built index for an unused one.
 	coordinator.noteTextUse(l.clock())
 	searcher, err := coordinator.textSearcher(ctx)
 	if err == errCheckoutTextUnavailable {
-		return nil, false, nil
+		return CheckoutTextAnswer{}, nil
 	}
 	if err != nil {
-		return nil, true, err
+		return CheckoutTextAnswer{Served: true}, err
 	}
 	if q.Regexp != nil {
-		return searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit), true, nil
+		return CheckoutTextAnswer{
+			Matches: searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
+			Served:  true,
+		}, nil
 	}
-	return searcher.Grep(q.Query, q.Limit), true, nil
+	return CheckoutTextAnswer{Matches: searcher.Grep(q.Query, q.Limit), Served: true}, nil
 }
 
 // routeDescribesTheWorkingCopy reports whether some routed layer of this
