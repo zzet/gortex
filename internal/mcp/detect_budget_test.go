@@ -87,6 +87,7 @@ func newBudgetDetectFixture(t *testing.T) *budgetDetectFixture {
 	require.NoError(t, metrics.cacheSaveErr)
 	require.True(t, server.releaseTransientAnalysisIfIdle())
 	server.session = newSessionState()
+	server.engine = query.NewEngine(store)
 	diff, err := analysis.MapGitDiffContext(context.Background(), nil, dir, "", "compare", "base-ref")
 	require.NoError(t, err)
 	stubDetectGitDiff(t, diff)
