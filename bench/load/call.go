@@ -114,15 +114,29 @@ func callToolPolicy(ctx context.Context, client toolCaller, r request, args map[
 		start := time.Now()
 		seed, delayNS, err := delayNightlySearch(callCtx, r.name(), role)
 		recorder, wire := readSourceFailureCapture(callCtx, r, args)
+		bodies := responseBodiesFrom(callCtx)
 		var data json.RawMessage
+		var wireID int64
 		if err == nil {
 			params := map[string]any{"name": r.Tool, "arguments": args}
-			if wire == nil {
+			if wire == nil && bodies != nil {
+				// Retained bodies carry the JSON-RPC id for log correlation.
+				if identified, ok := client.(interface {
+					callWithIdentity(context.Context, string, any) (json.RawMessage, wireCallIdentity, error)
+				}); ok {
+					var identity wireCallIdentity
+					data, identity, err = identified.callWithIdentity(callCtx, "tools/call", params)
+					wireID = identity.ID
+				} else {
+					data, err = client.call(callCtx, "tools/call", params)
+				}
+			} else if wire == nil {
 				data, err = client.call(callCtx, "tools/call", params)
 			} else if observed, ok := client.(interface {
 				callWithFailureCapture(context.Context, string, any, *failureWireCapture) (json.RawMessage, error)
 			}); ok {
 				data, err = observed.callWithFailureCapture(callCtx, "tools/call", params, wire)
+				wireID = wire.id
 			} else {
 				wire.unsupported = true
 				data, err = client.call(callCtx, "tools/call", params)
@@ -209,6 +223,9 @@ func callToolPolicy(ctx context.Context, client toolCaller, r request, args map[
 				a.FailureRPC = recorder.failure(wire)
 			}
 		}
+		// After the return time and outcome are fixed, so the record never
+		// changes what the attempt measured.
+		a.ResponseBodySeq = bodies.record(a, wireID, args, data, err)
 		attempts = append(attempts, a)
 		if a.Outcome != "busy" && a.Outcome != "retryable" {
 			return data, attempts, err
