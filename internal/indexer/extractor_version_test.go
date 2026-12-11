@@ -258,10 +258,10 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 		// A language MISSING from the snapshot but sitting at the
 		// baseline is not stale: only a version raised above the
-		// baseline is a bump. Java is the exemplar because its extractor
+		// baseline is a bump. Bash is the exemplar because its extractor
 		// has never been bumped, which keeps the check from being
 		// tautological.
-		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "java")); len(got) != 0 {
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "bash")); len(got) != 0 {
 			t.Errorf("absent baseline language = %v, want empty", got)
 		}
 		if got := ExtractorVersionStaleLangs(
@@ -316,7 +316,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		policySalt := "_post_extraction_policy@2"
-		for _, path := range []string{"Model.java", "tool.bash"} {
+		for _, path := range []string{"script.lua", "tool.bash"} {
 			if got := merkleSaltFor(path); got != policySalt {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
@@ -324,7 +324,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@2"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@2"; got != want {
+		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@3"; got != want {
 			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
 		}
 		// Previous JS/TS rows lack evidence of directly named exports.
@@ -332,25 +332,35 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
-		for path, want := range map[string]string{"model.js": policySalt + "|javascript@6", "model.ts": policySalt + "|typescript@12", "model.py": policySalt + "|python@5", "index.htm": policySalt + "|html@2"} {
+		for path, want := range map[string]string{
+			"model.js":     policySalt + "|javascript@7",
+			"model.ts":     policySalt + "|typescript@13",
+			"model.py":     policySalt + "|python@6",
+			"Model.java":   policySalt + "|java@2",
+			"Client.kt":    policySalt + "|kotlin@3",
+			"app.dart":     policySalt + "|dart@3",
+			"Client.swift": policySalt + "|swift@3",
+			"Client.scala": policySalt + "|scala@3",
+			"index.htm":    policySalt + "|html@2",
+		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("model.go"), policySalt+"|go@10"; got != want {
+		if got, want := merkleSaltFor("model.go"), policySalt+"|go@11"; got != want {
 			t.Errorf("Go extractor salt = %q, want %q", got, want)
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@26"
+			want := policySalt + "|csharp@27"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@4"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@5"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@11"; got != want {
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@12"; got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
