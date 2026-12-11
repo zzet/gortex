@@ -1055,7 +1055,17 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// passes.
 	globalWork := newWarmupGlobalWork(state.graph, logger)
 	defer globalWork.settle(ctx)
+	// Owed passes are kept for every configured repository, loaded or not:
+	// one that failed to load this startup still owes them, and begin below
+	// rewrites the record from this set.
+	configuredPrefixes := make(map[string]struct{}, len(repos))
+	for _, prefix := range warmupKnownPrefixes(state.configManager, state.multiIndexer, configuredRepos, repos) {
+		configuredPrefixes[prefix] = struct{}{}
+	}
 	resumedRepos, resumedWhole, resumedGlobal := globalWork.resume(func(prefix string) bool {
+		if _, ok := configuredPrefixes[prefix]; ok {
+			return true
+		}
 		return state.multiIndexer.GetIndexer(prefix) != nil
 	})
 	if resumedGlobal && !resumedWhole && len(resumedRepos) == 0 {
