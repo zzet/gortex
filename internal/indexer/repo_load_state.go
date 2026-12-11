@@ -88,13 +88,12 @@ type RepoLoad struct {
 	key          string
 	canonicalKey string
 	// commonDir is the shared git directory resolved off the serving path.
-	// canonicalCommonDir is its symlink-resolved spelling, computed once when
-	// the record is resolved so matchForPath never walks symlinks per frame.
-	// A declaration uses only root/.git as a loading-only candidate until
-	// warmup resolves identity; a request must independently resolve its own
-	// linked-worktree marker before this can produce a pending refusal.
-	commonDir          string
-	canonicalCommonDir string
+	// Once identity is resolved, it is stored in canonical spelling so
+	// matchForPath never walks symlinks per record. A declaration uses only
+	// root/.git as a loading-only candidate until warmup resolves identity; a
+	// request must independently resolve its own linked-worktree marker before
+	// this can produce a pending refusal.
+	commonDir string
 	// identityPending distinguishes a lexical boot declaration from the
 	// filesystem identity warmup fills in. It grants no graph admission.
 	identityPending bool
@@ -125,6 +124,27 @@ type repoLoadTable struct {
 	listeners []func(RepoLoad) // guarded by mu
 }
 
+const (
+	// worktreeLookupCacheTTL bounds how long one snapshot caches a path's
+	// enclosing git common directory so repeated frames from the same session
+	// working directory do not walk the filesystem while a configured repo
+	// stays failed or missing.
+	worktreeLookupCacheTTL = 5 * time.Second
+	worktreeLookupCacheMax = 512
+)
+
+// Test seams for deterministic cache verification; production never swaps them.
+var (
+	lookupWorktreeCommonDir = enclosingWorktreeCommonDir
+	worktreeLookupNow       = time.Now
+)
+
+type worktreeLookupCacheEntry struct {
+	commonDir          string
+	canonicalCommonDir string
+	expiresAt          time.Time
+}
+
 type repoLoadSnapshot struct {
 	records []RepoLoad
 	// index maps both identity keys of every record to its position.
@@ -137,6 +157,9 @@ type repoLoadSnapshot struct {
 	unavailable     int
 	identityPending bool
 	readyByPrefix   map[string]int
+
+	worktreeCacheMu sync.RWMutex
+	worktreeCache   map[string]worktreeLookupCacheEntry
 }
 
 func newRepoLoadSnapshot(records []RepoLoad) *repoLoadSnapshot {
@@ -341,7 +364,6 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 		rec.State, rec.Reason = RepoLoadMissing, "the configured path does not exist"
 		if resolvedRoot := pathkey.CanonicalPath(rec.Root); resolvedRoot != "" {
 			rec.commonDir = filepath.Join(pathkey.NormalizeVolume(resolvedRoot), ".git")
-			rec.canonicalCommonDir = rec.commonDir
 		}
 	} else {
 		st, statErr := os.Stat(canonical)
@@ -353,7 +375,6 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 			norm := pathkey.NormalizeVolume(canonical)
 			rec.canonicalKey = pathkey.IdentityKey(norm)
 			rec.commonDir = filepath.Join(norm, ".git")
-			rec.canonicalCommonDir = rec.commonDir
 		} else {
 			rec.canonicalKey = pathkey.IdentityKey(pathkey.NormalizeVolume(canonical))
 			info, resolveErr := resolveWorktreeChecked(canonical)
@@ -362,14 +383,12 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 			}
 			rec.plainRoot = !info.IsWorktree
 			rec.commonDir = ""
-			rec.canonicalCommonDir = ""
 			if info.GitCommonDir != "" {
 				common, commonErr := filepath.EvalSymlinks(info.GitCommonDir)
 				if commonErr != nil {
 					return rec, commonErr
 				}
 				rec.commonDir = pathkey.NormalizeVolume(common)
-				rec.canonicalCommonDir = rec.commonDir
 			}
 		}
 	}
@@ -384,7 +403,7 @@ func (mi *MultiIndexer) publishRepoLoadIdentity(before, resolved RepoLoad) {
 			return records, false
 		}
 		rec := &records[i]
-		rec.canonicalKey, rec.commonDir, rec.canonicalCommonDir, rec.identityPending = resolved.canonicalKey, resolved.commonDir, resolved.canonicalCommonDir, false
+		rec.canonicalKey, rec.commonDir, rec.identityPending = resolved.canonicalKey, resolved.commonDir, false
 		rec.plainRoot = resolved.plainRoot
 		if strings.HasPrefix(rec.Reason, "identity resolution pending: ") {
 			rec.Reason = ""
@@ -627,7 +646,6 @@ func (mi *MultiIndexer) markRepoRegistered(prefix, root string) {
 				records[i].canonicalKey = registered.canonicalKey
 			}
 			records[i].commonDir = registered.commonDir
-			records[i].canonicalCommonDir = registered.canonicalCommonDir
 			records[i].identityPending = registered.identityPending
 			records[i].identityToken = registered.identityToken
 			records[i].prefixPinned, records[i].plainRoot = true, registered.plainRoot
@@ -651,6 +669,55 @@ func (mi *MultiIndexer) markRepoRegistered(prefix, root string) {
 			fn(announced)
 		}
 	}()
+}
+
+// ForgetRepoLoad drops root's load record once the repository leaves
+// configuration, so sessions in that root no longer see repo_unavailable.
+func (mi *MultiIndexer) ForgetRepoLoad(root string) {
+	mi.forgetRepoLoad(root)
+}
+
+// PruneUnconfiguredRepoLoads drops any unavailable (failed or missing) load
+// record whose root is no longer present in entries. Ready and actively
+// loading records are left to their own lifecycle paths. It reports whether
+// any record was removed.
+func (mi *MultiIndexer) PruneUnconfiguredRepoLoads(entries []config.RepoEntry) bool {
+	if mi == nil {
+		return false
+	}
+	configured := make(map[string]struct{}, 2*len(entries))
+	for _, entry := range entries {
+		abs := absRepoRoot(entry.Path)
+		if abs == "" {
+			continue
+		}
+		configured[pathkey.IdentityKey(abs)] = struct{}{}
+		if canonical := pathkey.CanonicalPath(abs); canonical != "" && canonical != abs {
+			configured[pathkey.IdentityKey(canonical)] = struct{}{}
+		}
+	}
+	pruned := false
+	mi.repoLoads.update(func(records []RepoLoad) ([]RepoLoad, bool) {
+		kept := records[:0]
+		changed := false
+		for _, rec := range records {
+			if rec.State.Unavailable() {
+				_, matchKey := configured[rec.key]
+				_, matchCanonical := configured[rec.canonicalKey]
+				if !matchKey && (rec.canonicalKey == "" || !matchCanonical) {
+					changed = true
+					continue
+				}
+			}
+			kept = append(kept, rec)
+		}
+		if !changed {
+			return records, false
+		}
+		pruned = true
+		return kept, true
+	})
+	return pruned
 }
 
 // forgetRepoLoad drops root's record once the repository leaves the registry
@@ -798,26 +865,21 @@ func (snap *repoLoadSnapshot) matchForPath(path string, includeReady bool) (Repo
 	if snap.loading == 0 && snap.unavailable == 0 && !includeReady {
 		return RepoLoad{}, false
 	}
-	commonDir := enclosingWorktreeCommonDir(abs)
+	commonDir, canonicalCommonDir := snap.cachedWorktreeCommonDir(abs)
 	if commonDir == "" {
 		return RepoLoad{}, false
 	}
 	// A worktree of a family with a ready member is served through that
 	// member, so an unavailable sibling (say, a separately tracked worktree
 	// whose load failed) only answers for a family with no ready member.
-	canonicalCommonDir := pathkey.CanonicalPath(commonDir)
 	var unavailable, ready RepoLoad
 	hasUnavailable, hasReady := false, false
 	for _, rec := range snap.records {
 		if rec.commonDir == "" {
 			continue
 		}
-		recCanonical := rec.canonicalCommonDir
-		if recCanonical == "" {
-			recCanonical = rec.commonDir
-		}
 		if !pathkey.EqualPaths(rec.commonDir, commonDir) &&
-			!pathkey.EqualPaths(recCanonical, canonicalCommonDir) {
+			!pathkey.EqualPaths(rec.commonDir, canonicalCommonDir) {
 			continue
 		}
 		if rec.State.Loading() {
@@ -834,6 +896,34 @@ func (snap *repoLoadSnapshot) matchForPath(path string, includeReady bool) (Repo
 		return ready, includeReady
 	}
 	return unavailable, hasUnavailable
+}
+
+func (s *repoLoadSnapshot) cachedWorktreeCommonDir(abs string) (commonDir, canonicalCommonDir string) {
+	now := worktreeLookupNow()
+	s.worktreeCacheMu.RLock()
+	if s.worktreeCache != nil {
+		if entry, ok := s.worktreeCache[abs]; ok && now.Before(entry.expiresAt) {
+			s.worktreeCacheMu.RUnlock()
+			return entry.commonDir, entry.canonicalCommonDir
+		}
+	}
+	s.worktreeCacheMu.RUnlock()
+
+	commonDir = lookupWorktreeCommonDir(abs)
+	if commonDir != "" {
+		canonicalCommonDir = pathkey.CanonicalPath(commonDir)
+	}
+	s.worktreeCacheMu.Lock()
+	if s.worktreeCache == nil || len(s.worktreeCache) >= worktreeLookupCacheMax {
+		s.worktreeCache = make(map[string]worktreeLookupCacheEntry)
+	}
+	s.worktreeCache[abs] = worktreeLookupCacheEntry{
+		commonDir:          commonDir,
+		canonicalCommonDir: canonicalCommonDir,
+		expiresAt:          now.Add(worktreeLookupCacheTTL),
+	}
+	s.worktreeCacheMu.Unlock()
+	return commonDir, canonicalCommonDir
 }
 
 // enclosing finds the nearest recorded root at or above path.

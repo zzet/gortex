@@ -471,3 +471,82 @@ func TestRepoRegistration_FileSaveDoesNotAnnounceAgain(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestMatchForPathCachesWorktreeLookupWhileRepoUnavailable(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+
+	// One failed repository stays in the load table so snap.unavailable > 0,
+	// forcing unmatched paths into the worktree-common-dir lookup branch.
+	failedRoot := t.TempDir()
+	mi.ExpectRepos([]config.RepoEntry{{Path: failedRoot, Name: "failed"}})
+	mi.StartRepoLoad(failedRoot)
+	mi.FinishRepoLoad(failedRoot, errors.New("boom"))
+
+	unrelatedDir := t.TempDir()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	var lookups int
+	prevLookup, prevNow := lookupWorktreeCommonDir, worktreeLookupNow
+	lookupWorktreeCommonDir = func(path string) string {
+		lookups++
+		return prevLookup(path)
+	}
+	worktreeLookupNow = func() time.Time { return now }
+	t.Cleanup(func() {
+		lookupWorktreeCommonDir = prevLookup
+		worktreeLookupNow = prevNow
+	})
+
+	for i := 0; i < 20; i++ {
+		if _, pending := mi.PendingRepoForPath(unrelatedDir); pending {
+			t.Fatalf("unrelated directory unexpectedly matched a pending repo")
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("expected 1 filesystem walk for repeated unmatched lookups, got %d", lookups)
+	}
+
+	// Advancing past the TTL refreshes once, then caches again.
+	now = now.Add(worktreeLookupCacheTTL + time.Second)
+	for i := 0; i < 5; i++ {
+		_, _ = mi.PendingRepoForPath(unrelatedDir)
+	}
+	if lookups != 2 {
+		t.Fatalf("expected 2 filesystem walks after TTL expiry, got %d", lookups)
+	}
+
+	// Dropping the unavailable record leaves no loading/unavailable entries, so
+	// unmatched paths skip the worktree lookup entirely.
+	mi.ForgetRepoLoad(failedRoot)
+	now = now.Add(worktreeLookupCacheTTL + time.Second)
+	_, _ = mi.PendingRepoForPath(unrelatedDir)
+	if lookups != 2 {
+		t.Fatalf("expected no filesystem walk after forgetting unavailable repo, got %d", lookups)
+	}
+}
+
+func TestPruneUnconfiguredRepoLoadsDropsRemovedUnavailableRecords(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	keptRoot := t.TempDir()
+	removedRoot := t.TempDir()
+	missingRoot := filepath.Join(t.TempDir(), "gone")
+
+	mi.ExpectRepos([]config.RepoEntry{
+		{Path: keptRoot, Name: "kept"},
+		{Path: removedRoot, Name: "removed"},
+		{Path: missingRoot, Name: "missing"},
+	})
+	mi.StartRepoLoad(keptRoot)
+	mi.FinishRepoLoad(keptRoot, errors.New("still failing"))
+	mi.StartRepoLoad(removedRoot)
+	mi.FinishRepoLoad(removedRoot, errors.New("removed later"))
+
+	require.True(t, mi.PruneUnconfiguredRepoLoads([]config.RepoEntry{{Path: keptRoot, Name: "kept"}}))
+	_, ok := mi.RepoLoadFor(keptRoot)
+	assert.True(t, ok, "still-configured failed root must keep its record")
+	_, ok = mi.RepoLoadFor(removedRoot)
+	assert.False(t, ok, "removed failed root must be forgotten")
+	_, ok = mi.RepoLoadFor(missingRoot)
+	assert.False(t, ok, "removed missing root must be forgotten")
+	assert.False(t, mi.PruneUnconfiguredRepoLoads([]config.RepoEntry{{Path: keptRoot, Name: "kept"}}),
+		"second prune with same config should be a no-op")
+}

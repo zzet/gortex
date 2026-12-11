@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +15,6 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // unavailableRepoRetryDelays backs off background retries of configured
@@ -73,37 +71,19 @@ func restartableRepoLoads(ctx context.Context, state *daemonState, logger *zap.L
 		if !ok || skip[root] {
 			continue
 		}
-		if load, ok := state.multiIndexer.RepoLoadFor(root); ok && load.State == indexer.RepoLoadMissing {
-			if st, err := os.Stat(root); err != nil || !st.IsDir() {
+		if load, ok := state.multiIndexer.RepoLoadFor(root); ok {
+			if load.Prefix != "" && state.lifecycle != nil && state.lifecycle.RepositoryAdmissionClosed(load.Prefix) {
 				continue
+			}
+			if load.State == indexer.RepoLoadMissing {
+				if st, err := os.Stat(root); err != nil || !st.IsDir() {
+					continue
+				}
 			}
 		}
 		out = append(out, unavailableRepoLoad{entry: entry, root: root})
 	}
 	return out
-}
-
-// configuredRepoRootKeys returns the set of normalized identity keys for roots
-// currently present in the global configuration.
-func configuredRepoRootKeys(state *daemonState) map[string]bool {
-	if state == nil || state.configManager == nil || state.configManager.Global() == nil {
-		return nil
-	}
-	entries := state.configManager.Global().ReposSnapshot()
-	keys := make(map[string]bool, len(entries))
-	for _, entry := range entries {
-		p := strings.TrimSpace(entry.Path)
-		if p == "" {
-			continue
-		}
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
-		} else {
-			p = filepath.Clean(p)
-		}
-		keys[pathkey.IdentityKey(pathkey.NormalizeVolume(p))] = true
-	}
-	return keys
 }
 
 // isTransientUnavailableLoad reports whether a failed or missing load may clear
@@ -121,17 +101,18 @@ func isTransientUnavailableLoad(rec indexer.RepoLoad, err error) bool {
 
 // hasUnavailableRepoLoads reports whether a still-configured repository outside
 // skip ended its load failed or missing (prefix collisions excepted), so the
-// retry loop still has something to do.
+// retry loop still has something to do. Any unavailable record whose root has
+// left configuration is forgotten so sessions in that root stop seeing
+// repo_unavailable.
 func hasUnavailableRepoLoads(state *daemonState, skip map[string]bool) bool {
 	if state == nil || state.multiIndexer == nil {
 		return false
 	}
-	configured := configuredRepoRootKeys(state)
+	if state.configManager != nil && state.configManager.Global() != nil {
+		state.multiIndexer.PruneUnconfiguredRepoLoads(state.configManager.Global().ReposSnapshot())
+	}
 	for _, load := range state.multiIndexer.RepoLoads() {
 		if !load.State.Unavailable() || load.ErrorCode == "prefix_collision" || skip[load.Root] {
-			continue
-		}
-		if configured != nil && !configured[pathkey.IdentityKey(load.Root)] {
 			continue
 		}
 		return true

@@ -194,6 +194,10 @@ func TestFailedRepoRetryStopsAfterUntrackRemovesConfigEntry(t *testing.T) {
 	require.True(t, removed)
 	assert.False(t, hasUnavailableRepoLoads(f.state, nil),
 		"an unconfigured root must not keep the retry loop alive")
+	_, found := f.mi.RepoLoadFor(repoPath)
+	assert.False(t, found, "removing the root from configuration must drop its stale load record")
+	_, pending := f.mi.PendingRepoForPath(repoPath)
+	assert.False(t, pending, "sessions in an untracked root must no longer see repo_unavailable")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
