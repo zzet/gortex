@@ -264,7 +264,7 @@ func hasLiteralPathSegment(normPath string) bool {
 
 // shouldDropUnresolvedDynamicConsumer reports whether an HTTP consumer URL has
 // an unresolved leading host/base placeholder and no concrete path segments
-// (e.g. `f"{server}/{topic}"` or `` `${url}` ``), carrying too little route
+// (e.g. `f"{server}/{topic}"` or a template literal `${url}`), carrying too little route
 // identity to report as a missing provider route.
 func shouldDropUnresolvedDynamicConsumer(host, normPath string, unresolvedBase bool) bool {
 	return host == "" && unresolvedBase && !hasLiteralPathSegment(normPath)
