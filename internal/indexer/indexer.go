@@ -5661,7 +5661,11 @@ func (idx *Indexer) indexFile(
 	defer func() { endReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
 		endReplace()
-		endReplace = idx.structuralReplace.begin()
+		replaced := []string{graphPath}
+		if legacyPath != "" {
+			replaced = append(replaced, legacyPath)
+		}
+		endReplace = idx.structuralReplace.begin(replaced...)
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -21,9 +23,11 @@ import (
 // a window can open after the wait (a new edit admitted between the wait and
 // the read), and a re-index with no watcher ticket is never pending there.
 //
-// So a fresh relation read observes the indexers' replace windows around the
-// handler, as safe_delete_symbol does: it reads only once none is open, and
-// a window that opened or closed during the read voids the answer. The voided
+// So a fresh relation read observes the replace windows over the files its
+// answer depends on (the targets' files and their callers' files, before and
+// after the read): it reads only once none of those is open, and a window
+// over one of them that opened or closed during the read voids the answer.
+// Windows over other files neither delay nor void it. The voided
 // attempt is replayed once; a second overlap answers with a typed retriable
 // pending refusal, never the half-replaced read. Windows never wait on
 // readers: edit latency is unchanged.
@@ -67,11 +71,76 @@ func freshReadReplaceGuarded(ctx context.Context, name string, req mcp.CallToolR
 	return scope != "" && scope != "file"
 }
 
-// awaitQuietReplace returns the replace sequences once no window and no
-// whole-repository re-index is in flight, waiting until deadline. A nil
-// snapshot with a refusal means the wait expired; with neither, nothing is
-// guarded (no indexer).
-func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time) (*reindexSnapshot, *mcp.CallToolResult, error) {
+// freshReadGuard is what a fresh read observed before its handler: each
+// indexer's replace sequence and each whole-repository re-index sequence,
+// taken while no window was open over the files the read depends on.
+type freshReadGuard struct {
+	files map[*indexer.Indexer]uint64
+	repos map[repositoryReindexer]uint64
+	paths []string
+}
+
+// freshReadDependencyFiles is the graph files a relation answer about ids
+// and files depends on, as the store holds them now: each target's own file
+// and the files recording its incoming edges. A caller file whose rows were
+// already evicted is not among them; the check after the read catches it once
+// its rows are back.
+func (s *Server) freshReadDependencyFiles(ctx context.Context, ids, files []string) []string {
+	seen := make(map[string]struct{}, len(ids)+len(files))
+	var out []string
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, dup := seen[path]; !dup {
+			seen[path] = struct{}{}
+			out = append(out, path)
+		}
+	}
+	for _, file := range files {
+		add(s.graphRelPath(ctx, file))
+	}
+	reader := s.readerFor(ctx)
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		add(graph.IDFile(id))
+		if node := reader.GetNode(id); node != nil {
+			add(node.FilePath)
+		}
+		for _, edge := range reader.GetInEdges(id) {
+			if edge.FilePath != "" {
+				add(edge.FilePath)
+			} else {
+				add(graph.IDFile(edge.From))
+			}
+		}
+	}
+	return out
+}
+
+// repoCoversAny reports whether a whole-repository re-index of repo can
+// touch any of paths. An unprefixed repository holds every path.
+func repoCoversAny(repo string, paths []string) bool {
+	if repo == "" || len(paths) == 0 {
+		return true
+	}
+	for _, path := range paths {
+		if strings.HasPrefix(path, repo+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// awaitQuietReplace returns what the read observed once no window over paths
+// (every file when paths is empty) and no whole-repository re-index of their
+// repositories is in flight, waiting until deadline. Windows over other files
+// do not delay it. A nil guard with a refusal means the wait expired; with
+// neither, nothing is guarded (no indexer).
+func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, paths []string) (*freshReadGuard, *mcp.CallToolResult, error) {
 	indexers, repoReindexers := s.reindexSources()
 	if len(indexers) == 0 && len(repoReindexers) == 0 {
 		return nil, nil, nil
@@ -86,26 +155,39 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time) (*re
 		}
 	}()
 	for {
-		snapshot := reindexSnapshot{
+		guard := &freshReadGuard{
 			files: make(map[*indexer.Indexer]uint64, len(indexers)),
 			repos: make(map[repositoryReindexer]uint64, len(repoReindexers)),
+			paths: paths,
 		}
 		repoBusy := false
 		for _, r := range repoReindexers {
 			seq, inFlight := r.RepositoryReindexState()
-			snapshot.repos[r] = seq
-			repoBusy = repoBusy || len(inFlight) > 0
+			guard.repos[r] = seq
+			for _, repo := range inFlight {
+				repoBusy = repoBusy || repoCoversAny(repo, paths)
+			}
 		}
 		var busy <-chan struct{}
 		for _, idx := range indexers {
-			seq, idle := idx.StructuralReplaceState()
-			snapshot.files[idx] = seq
+			var seq uint64
+			var wake <-chan struct{}
+			if len(paths) == 0 {
+				seq, wake = idx.StructuralReplaceState()
+			} else {
+				var open bool
+				seq, open, wake = idx.StructuralReplaceOpenFor(paths)
+				if !open {
+					wake = nil
+				}
+			}
+			guard.files[idx] = seq
 			if busy == nil {
-				busy = idle
+				busy = wake
 			}
 		}
 		if !repoBusy && busy == nil {
-			return &snapshot, nil, nil
+			return guard, nil, nil
 		}
 		if hook := freshReadReplaceWaitHook; hook != nil {
 			hook()
@@ -127,6 +209,39 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time) (*re
 			return nil, nil, ctx.Err()
 		}
 	}
+}
+
+// overlapped reports whether a window over any of the guarded files, or over
+// paths (the files the answer depends on after the read), began or ended
+// since the guard was taken, or a whole-repository re-index of them did.
+func (g *freshReadGuard) overlapped(paths []string) bool {
+	all := append(append([]string(nil), g.paths...), paths...)
+	for idx, seq := range g.files {
+		if len(g.paths) == 0 {
+			if now, _ := idx.StructuralReplaceState(); now != seq {
+				return true
+			}
+			continue
+		}
+		if idx.StructuralReplaceTouchedSince(seq, all) {
+			return true
+		}
+	}
+	for r, seq := range g.repos {
+		if now, inFlight := r.RepositoryReindexState(); now != seq {
+			for _, repo := range inFlight {
+				if repoCoversAny(repo, all) {
+					return true
+				}
+			}
+			// A re-index that began and ended in between is gone from
+			// inFlight; its sequence moved by two or more.
+			if now-seq > 1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // freshReadReplacePending answers a fresh relation read that found indexed

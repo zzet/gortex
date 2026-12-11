@@ -421,22 +421,25 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// A fresh relation read reads only while no indexed file is half
 		// replaced, and is voided if a replacement began or ended during it
 		// (fresh_read_replace_guard.go).
-		var replaceGuard *reindexSnapshot
+		var replaceGuard *freshReadGuard
+		var replaceIDs, replaceFiles []string
 		if freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
-			snapshot, pending, waitErr := s.awaitQuietReplace(ctx, freshness.effectiveDeadline(time.Now(), ctx))
+			_, replaceIDs, replaceFiles = freshnessTargets(legacyName, req)
+			guard, pending, waitErr := s.awaitQuietReplace(ctx, freshness.effectiveDeadline(time.Now(), ctx),
+				s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles))
 			if waitErr != nil {
 				return nil, waitErr
 			}
 			if pending != nil {
 				return pending, nil
 			}
-			replaceGuard = snapshot
+			replaceGuard = guard
 			if probe := freshReadReplaceProbe; probe != nil && replaceGuard != nil {
 				probe()
 			}
 		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
-		if replaceGuard != nil && hErr == nil && !replaceGuard.unchanged() {
+		if replaceGuard != nil && hErr == nil && replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
 			// Audited reads replay through their own allowance, which also
 			// discards the voided attempt's accepted projections.
 			if _, allowed := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); auditedProjectionRead && allowed {
