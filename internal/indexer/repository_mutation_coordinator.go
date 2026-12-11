@@ -214,6 +214,7 @@ func (c *repositoryMutationCoordinator) drain() {
 			batchMutationGate.RLock()
 		}
 		c.noteLaneWait(-1, 1)
+		waitingSince := time.Now()
 		<-c.lane
 
 		c.mu.Lock()
@@ -237,7 +238,7 @@ func (c *repositoryMutationCoordinator) drain() {
 		readRepairExecutor := c.readRepairExecutor
 		outputGeneration := c.outputGeneration
 		authorityRequired := c.authorityRequired
-		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, true)
+		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, waitingSince)
 		c.laneTelemetry.tenant.batch = &repositoryLaneBatch{requests: len(waiters), paths: len(paths), full: paths == nil}
 		c.mu.Unlock()
 
@@ -474,6 +475,7 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	}
 
 	c.noteLaneWait(-1, 1)
+	waitingSince := time.Now()
 	laneTiming := beginCanonicalLaneWait(ctx)
 	select {
 	case <-ctx.Done():
@@ -482,7 +484,7 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	case <-c.lane:
 		laneTiming.canonicalLaneAcquired()
 	}
-	c.beginLaneTenure(holder, true)
+	c.beginLaneTenure(holder, waitingSince)
 	defer func() {
 		c.endLaneTenure()
 		c.lane <- struct{}{}
@@ -807,7 +809,7 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		c.finishWork()
 		return nil, false
 	}
-	c.beginLaneTenure(holder, false)
+	c.beginLaneTenure(holder, time.Time{})
 	return func() {
 		c.endLaneTenure()
 		c.lane <- struct{}{}
@@ -2307,17 +2309,17 @@ func (idx *Indexer) withOutputGenerationSource(
 // Complete; that residual case is the reporting half, and its caller gets the
 // refusal so the work is retried rather than reported as fulfilled.
 func runUnderOutputReceipt(receipt *OutputMutationReceipt, fn func() error) error {
+	// Release the source gate even when the caller recovers a storage panic.
+	// Abandon is a no-op after Complete settles the receipt.
+	defer receipt.Abandon()
 	if fn == nil {
-		receipt.Abandon()
 		return nil
 	}
 	if receipt.Superseded() {
-		receipt.Abandon()
 		return fmt.Errorf("%w: entry %q owner %q generation %d was taken over before its payload started",
 			ErrOutputMutationReceiptSuperseded, receipt.Entry(), receipt.Target().OwnerKey, receipt.Target().Generation)
 	}
 	if err := fn(); err != nil {
-		receipt.Abandon()
 		return err
 	}
 	return receipt.Complete()

@@ -183,6 +183,10 @@ func (s *Server) handleAnalyzeHealthScore(ctx context.Context, req mcp.CallToolR
 		kindList = append(kindList, k)
 	}
 	scoped := s.scopedNodesByKinds(ctx, kindList)
+	poll := newCancelPoll(ctx)
+	if poll.now() {
+		return nil, poll.err()
+	}
 	candidateIDs := make([]string, 0, len(scoped))
 	for _, n := range scoped {
 		if n == nil {
@@ -199,9 +203,15 @@ func (s *Server) handleAnalyzeHealthScore(ctx context.Context, req mcp.CallToolR
 		[]graph.EdgeKind{graph.EdgeCalls},
 	)
 
+	if poll.now() {
+		return nil, poll.err()
+	}
 	crossings := map[string]int{}
 	for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences} {
 		for e := range reader.EdgesByKind(kind) {
+			if poll.stop() {
+				return nil, poll.err()
+			}
 			if e == nil {
 				continue
 			}
@@ -224,6 +234,9 @@ func (s *Server) handleAnalyzeHealthScore(ctx context.Context, req mcp.CallToolR
 	blame := blameRowsByID(reader)
 	rows := make([]healthScoreRow, 0, 128)
 	for _, n := range scoped {
+		if poll.stop() {
+			return nil, poll.err()
+		}
 		if n == nil {
 			continue
 		}
