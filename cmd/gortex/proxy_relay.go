@@ -655,19 +655,25 @@ func (s *proxyRelayState) handleDaemonEvent(event proxyDaemonEvent) error {
 	if event.err != nil {
 		return s.lose(event.err)
 	}
-	out := event.frame
-	if key, ok := responseIDKey(event.frame); ok {
+	return s.forwardDaemonFrame(event.frame)
+}
+
+// forwardDaemonFrame completes the request a daemon frame answers, tracks the
+// listen, and writes the frame to the host.
+func (s *proxyRelayState) forwardDaemonFrame(frame []byte) error {
+	out := frame
+	if key, ok := responseIDKey(frame); ok {
 		if pending, found := s.pending[key]; found {
 			delete(s.pending, key)
-			out = s.completeRequest(pending, event.frame)
+			out = s.completeRequest(pending, frame)
 		} else if s.listen != nil && key == s.listenKey {
 			// The daemon closed or rejected the listen: the stream ends.
 			s.clearListen()
 		}
-	} else if s.listen != nil && bytes.Contains(event.frame, proxyListenAckMethod) {
-		if key, isAck := proxyListenAckKey(event.frame); isAck && key == s.listenKey {
+	} else if s.listen != nil && bytes.Contains(frame, proxyListenAckMethod) {
+		if key, isAck := proxyListenAckKey(frame); isAck && key == s.listenKey {
 			s.listenAcked = true
-			s.listenFilter = proxyFrameSubscriptionFilter(event.frame)
+			s.listenFilter = proxyFrameSubscriptionFilter(frame)
 		}
 	}
 	if s.surface != nil && s.surface.Active() {
@@ -859,6 +865,9 @@ func (s *proxyRelayState) writeHost(frame []byte) error {
 // parked until the next handoff or the replay hold. The dialer reconnects in
 // the background.
 func (s *proxyRelayState) lose(cause error) error {
+	if err := s.deliverBufferedFrames(); err != nil {
+		return err
+	}
 	s.closeClient()
 	s.lastErr = cause
 	if s.stderr != nil {
@@ -883,6 +892,30 @@ func (s *proxyRelayState) lose(cause error) error {
 	s.armParkTimer()
 	s.requestConnect()
 	return nil
+}
+
+// deliverBufferedFrames forwards the frames the current connection's reader
+// has already buffered, before the connection is dropped. A loss found on the
+// write side, such as a write deadline, can leave replies there: the result
+// of an edit sent earlier is the host's real answer, not a delivery-unknown
+// error.
+func (s *proxyRelayState) deliverBufferedFrames() error {
+	if s.client == nil {
+		return nil
+	}
+	for {
+		select {
+		case event := <-s.events:
+			if event.gen != s.connGen || event.err != nil {
+				continue
+			}
+			if err := s.forwardDaemonFrame(event.frame); err != nil {
+				return err
+			}
+		default:
+			return nil
+		}
+	}
 }
 
 // rearmNote keeps the restart note for the next call when the call that was
