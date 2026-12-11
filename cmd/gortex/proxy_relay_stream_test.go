@@ -239,7 +239,8 @@ func testFrameHasID(frame []byte, want string) bool {
 func waitTestRelayStopped(t *testing.T, done <-chan error) {
 	t.Helper()
 	select {
-	case <-done:
+	case err := <-done:
+		_ = err
 	case <-time.After(2 * time.Second):
 		t.Error("relay did not stop after cancellation")
 	}

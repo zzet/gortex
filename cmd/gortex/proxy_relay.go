@@ -1401,13 +1401,19 @@ func (s *proxyRelayState) writeListenAck(id json.RawMessage, filter mcpgo.Subscr
 	return s.writeHost(append(frame, '\n'))
 }
 
-// writeListenClosed ends a listen stream with the result the daemon sends.
+// writeListenClosed ends a listen stream with the result the daemon sends,
+// including the result type and server identity the daemon's MCP layer
+// stamps on every 2026-07-28 result.
 func (s *proxyRelayState) writeListenClosed(id json.RawMessage) error {
 	frame, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"result": map[string]any{
-			"_meta": map[string]json.RawMessage{mcpgo.MetaKeySubscriptionID: id},
+			"_meta": map[string]any{
+				mcpgo.MetaKeySubscriptionID: id,
+				mcpgo.MetaKeyServerInfo:     map[string]string{"name": "gortex", "version": gortexmcp.Version},
+			},
+			"resultType": mcpgo.ResultTypeComplete,
 		},
 	})
 	if err != nil {

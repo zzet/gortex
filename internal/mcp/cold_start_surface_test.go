@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -67,6 +68,10 @@ func clearClientToolEnv(t *testing.T) {
 // The cold tools/list is the list a live server sends the same session: the
 // compact surface by default, a forwarded preset, and a machine profile's
 // preset, with identical schemas.
+// coldBudgetSize matches the repository-size clause a live server with a
+// graph adds to the exploration budget line (toolBudgetSuffix).
+var coldBudgetSize = regexp.MustCompile(`this repo indexes ~[0-9]+ nodes — `)
+
 func TestColdStartSurfaceMatchesLiveServer(t *testing.T) {
 	clearClientToolEnv(t)
 	shipped := ToolPolicyConfig{Preset: "core", Mode: "defer", ProvenanceKnown: true}
@@ -88,7 +93,10 @@ func TestColdStartSurfaceMatchesLiveServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stubActiveProfilePreset(t, tc.profile)
 			live := newLiveSession(t, setupPresetServer(t, tc.global), "sess_live", tc.spec, tc.mode)
-			want := live.result(t, list)["tools"]
+			// The cold catalogue has no graph, so its exploration budget
+			// line names no repository size; the daemon's list replaces it at
+			// handoff. Compare everything else.
+			want := json.RawMessage(coldBudgetSize.ReplaceAll(live.result(t, list)["tools"], nil))
 
 			got := coldStartAnswer(t, NewColdStartCatalog(tc.spec, tc.mode, tc.global), list)["tools"]
 			require.JSONEq(t, string(want), string(got))
