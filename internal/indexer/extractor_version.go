@@ -136,6 +136,7 @@ var extractorSaltExtLang = map[string]string{
 	".hpp":    "cpp",
 	".hh":     "cpp",
 	".hxx":    "cpp",
+	".metal":  "cpp",
 	".cs":     "csharp",
 	// Razor templates are extracted by the C# extractor over their
 	// embedded code blocks, so a C# extraction fix has to re-flag them
