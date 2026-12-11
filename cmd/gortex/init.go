@@ -538,16 +538,16 @@ func runInitHooksOnly(cmd *cobra.Command, absRoot string) error {
 		selectedAgents[a.Name()] = true
 	}
 
+	home, _ := os.UserHomeDir()
 	if selectedAgents[claudecode.Name] {
 		settingsPath := filepath.Join(absRoot, ".claude", "settings.local.json")
-		claudeAction, err := claudecode.InstallHookWithMode(cmd.ErrOrStderr(), settingsPath, initHookMode, opts)
+		claudeAction, err := claudecode.InstallProjectHookWithMode(cmd.ErrOrStderr(), home, settingsPath, initHookMode, opts)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintf(cmd.ErrOrStderr(), "[gortex init --hooks-only] %s %s\n", claudeAction.Action, claudeAction.Path)
 	}
 
-	home, _ := os.UserHomeDir()
 	if home == "" || !selectedAgents[codex.Name] {
 		return nil
 	}

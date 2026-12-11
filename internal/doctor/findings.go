@@ -265,19 +265,28 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 		}
 	}
 
-	// One event declared in two files of the same layer is not a cosmetic
+	// One event declared in two settings/hook files is not a cosmetic
 	// duplicate: harnesses that merge their hook files run each declaration,
 	// so that event's work happens twice and the user pays for it twice.
 	//
 	// Name the duplicated events so cleanup preserves distinct hooks.
 	if len(agent.DuplicateHookEvents) > 0 && len(agent.DuplicateHookSources) > 1 {
 		events := strings.Join(agent.DuplicateHookEvents, " and ")
-		remedy := fmt.Sprintf("consolidate user-layer hook declarations into one file, keep one Gortex declaration of %s, and review moved hooks in `/hooks`", events)
-		add(SeverityWarn, remedy,
-			"%s declares %s in both %s — it merges hook files in the same layer, so each of those runs once per declaration.",
-			agent.Agent,
-			events,
-			strings.Join(agent.DuplicateHookSources, " and "))
+		if agent.RequiresTrust {
+			remedy := fmt.Sprintf("consolidate user-layer hook declarations into one file, keep one Gortex declaration of %s, and review moved hooks in `/hooks`", events)
+			add(SeverityWarn, remedy,
+				"%s declares %s in both %s — it merges hook files in the same layer, so each of those runs once per declaration.",
+				agent.Agent,
+				events,
+				strings.Join(agent.DuplicateHookSources, " and "))
+		} else {
+			remedy := fmt.Sprintf("keep one Gortex declaration of %s by removing the duplicate entry from one settings file", events)
+			add(SeverityWarn, remedy,
+				"%s declares %s in both %s — the host merges settings files, so each of those runs once per declaration.",
+				agent.Agent,
+				events,
+				strings.Join(agent.DuplicateHookSources, " and "))
+		}
 	}
 
 	if agent.InstructionsShadowed != "" {

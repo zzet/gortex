@@ -184,7 +184,7 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 		reports = append(reports, inspectAdapter(a, env))
 	}
 
-	runtime := collectRuntime(home, doctorDays)
+	runtime := collectRuntimeWithRoot(home, root, doctorDays)
 	generated := doctorGeneratedFiles()
 	legacy := collectLegacyState(home)
 

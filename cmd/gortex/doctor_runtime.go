@@ -103,6 +103,10 @@ type doctorDimTotal struct {
 }
 
 func collectRuntime(home string, days int) doctorRuntime {
+	return collectRuntimeWithRoot(home, "", days)
+}
+
+func collectRuntimeWithRoot(home, projectRoot string, days int) doctorRuntime {
 	if days < 1 {
 		days = 1
 	}
@@ -123,7 +127,7 @@ func collectRuntime(home string, days int) doctorRuntime {
 		Hooks:    activity,
 		Savings:  collectSavings(since),
 	}
-	for _, probe := range doctorAgentProbes(home) {
+	for _, probe := range doctorAgentProbesForRoot(home, projectRoot) {
 		out.Agents = append(out.Agents, probe.run(since, activity, now))
 	}
 	if doctorRedact {
@@ -155,6 +159,10 @@ type agentProbe struct {
 // the adapter's own Name constant — the same value the adapters bake into
 // their hook command lines.
 func doctorAgentProbes(home string) []agentProbe {
+	return doctorAgentProbesForRoot(home, "")
+}
+
+func doctorAgentProbesForRoot(home, projectRoot string) []agentProbe {
 	return []agentProbe{
 		{agent: codex.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := codex.Inspect(home)
@@ -177,13 +185,13 @@ func doctorAgentProbes(home string) []agentProbe {
 			}, activity, now)
 		}},
 		{agent: hooks.AgentClaudeCode, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
-			state := claudecode.Inspect(home)
+			state := claudecode.InspectWithProject(home, projectRoot)
 			return buildAgentRuntime(agentRuntimeInput{
 				agent:      hooks.AgentClaudeCode,
 				hookEvents: claudecode.HookEvents,
 				install: doctorAgentInstall{
 					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
-					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					MCPServer: state.MCPServer, Hooks: state.Hooks, HookSources: claudeHookSources(state),
 					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
 				},
 				// Deny-posture installs never expect PostToolUse context
@@ -292,6 +300,16 @@ func codexHookSources(state codex.InstallState) []doctorHookSource {
 	return out
 }
 
+// claudeHookSources lowers Claude Code's per-file hook breakdown (user and
+// project settings) into the renderer's shape.
+func claudeHookSources(state claudecode.InstallState) []doctorHookSource {
+	out := make([]doctorHookSource, 0, len(state.HookSources))
+	for _, src := range state.HookSources {
+		out = append(out, doctorHookSource{Path: src.Path, Hooks: src.Hooks, Total: src.Total})
+	}
+	return out
+}
+
 // duplicateHookDeclarations reports the lifecycle events declared in more than
 // one hook file, and the files that declare them.
 //
@@ -308,9 +326,11 @@ func duplicateHookDeclarations(sources []doctorHookSource) (events, files []stri
 			}
 		}
 	}
+	dupSet := map[string]bool{}
 	for event, declaringFiles := range perEvent {
 		if declaringFiles > 1 {
 			events = append(events, event)
+			dupSet[event] = true
 		}
 	}
 	if len(events) == 0 {
@@ -318,8 +338,11 @@ func duplicateHookDeclarations(sources []doctorHookSource) (events, files []stri
 	}
 	sort.Strings(events)
 	for _, src := range sources {
-		if src.Total > 0 {
-			files = append(files, src.Path)
+		for event, n := range src.Hooks {
+			if n > 0 && dupSet[event] {
+				files = append(files, src.Path)
+				break
+			}
 		}
 	}
 	return events, files

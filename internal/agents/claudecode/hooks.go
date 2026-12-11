@@ -672,6 +672,65 @@ func hasGortexHookEntry(hooks map[string]any, event string) bool {
 	return false
 }
 
+// settingsFileHasGortexHook reports whether settingsPath already declares a
+// Gortex hook entry for event. Missing or unreadable files return false.
+func settingsFileHasGortexHook(settingsPath, event string) bool {
+	if settingsPath == "" {
+		return false
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		return false
+	}
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil {
+		return false
+	}
+	hooks, ok := root["hooks"].(map[string]any)
+	if !ok {
+		return false
+	}
+	return hasGortexHookEntry(hooks, event)
+}
+
+// sameSettingsFile reports whether two settings paths refer to the same file.
+func sameSettingsFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ia, errA := os.Stat(ca)
+	ib, errB := os.Stat(cb)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
+}
+
+// projectSettingsStopHookPath returns the first project-level Claude Code
+// settings file under root (excluding excludePath) that already declares a
+// Gortex Stop hook.
+func projectSettingsStopHookPath(root, excludePath string) (string, bool) {
+	if root == "" {
+		return "", false
+	}
+	for _, rel := range []string{"settings.local.json", "settings.json"} {
+		candidate := filepath.Join(root, ".claude", rel)
+		if sameSettingsFile(candidate, excludePath) {
+			continue
+		}
+		if settingsFileHasGortexHook(candidate, "Stop") {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+type hookInstallOptions struct {
+	skipStop     bool
+	otherStopRef string
+}
+
 // InstallHook is the top-level "make settings.local.json hooks
 // match the current Gortex config" operation. It reads the file,
 // heals stale commands, upgrades old matchers, dedupes repeat
@@ -696,6 +755,28 @@ func InstallHook(w io.Writer, settingsPath string, opts agents.ApplyOpts) (agent
 // read-shaped tools for graph augmentation. Switching modes rewrites only
 // installer-owned groups in place.
 func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	return installHookWithOptions(w, settingsPath, mode, opts, hookInstallOptions{})
+}
+
+// InstallProjectHookWithMode installs project-level Claude Code hooks into
+// settingsPath. When the user-level settings file already declares a Gortex
+// Stop hook and opts.Force is false, the project Stop hook is skipped so
+// Claude Code runs Stop once per turn rather than emitting duplicate reports.
+func InstallProjectHookWithMode(w io.Writer, home, settingsPath, mode string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	var hOpts hookInstallOptions
+	if home != "" {
+		userPath := userSettingsPath(home)
+		if !sameSettingsFile(userPath, settingsPath) && settingsFileHasGortexHook(userPath, "Stop") {
+			hOpts.otherStopRef = userPath
+			if !opts.Force {
+				hOpts.skipStop = true
+			}
+		}
+	}
+	return installHookWithOptions(w, settingsPath, mode, opts, hOpts)
+}
+
+func installHookWithOptions(w io.Writer, settingsPath string, mode string, opts agents.ApplyOpts, hookOpts hookInstallOptions) (agents.FileAction, error) {
 	mode = normalizeHookMode(mode)
 	var settings map[string]any
 	existed := false
@@ -762,7 +843,19 @@ func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts age
 			},
 		})
 	}
-	if !stopInstalled {
+	stopAdded := false
+	switch {
+	case stopInstalled && hookOpts.otherStopRef != "":
+		if w != nil {
+			fmt.Fprintf(w, "[gortex init] warning: Gortex Stop hook is installed in both %s and %s — Claude Code will run it twice per turn; remove one Stop entry to avoid duplicate reports\n",
+				hookOpts.otherStopRef, settingsPath)
+		}
+	case !stopInstalled && hookOpts.skipStop:
+		if w != nil {
+			fmt.Fprintf(w, "[gortex init] Gortex Stop hook is already installed in %s; skipping Stop hook in %s to avoid duplicate reports\n",
+				hookOpts.otherStopRef, settingsPath)
+		}
+	case !stopInstalled:
 		appendHookEntry(hooks, "Stop", map[string]any{
 			"hooks": []any{
 				map[string]any{
@@ -773,6 +866,11 @@ func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts age
 				},
 			},
 		})
+		stopAdded = true
+		if hookOpts.otherStopRef != "" && w != nil {
+			fmt.Fprintf(w, "[gortex init] warning: Gortex Stop hook is installed in both %s and %s — Claude Code will run it twice per turn; remove one Stop entry to avoid duplicate reports\n",
+				hookOpts.otherStopRef, settingsPath)
+		}
 	}
 	if !sessionStartInstalled {
 		// SessionStart fires at the start of a new or resumed session
@@ -850,12 +948,13 @@ func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts age
 		postToolUseAdded = true
 	}
 
-	allPresent := preToolUseInstalled && stopInstalled && sessionStartInstalled &&
+	stopSatisfied := stopInstalled || hookOpts.skipStop
+	allPresent := preToolUseInstalled && stopSatisfied && sessionStartInstalled &&
 		userPromptSubmitInstalled && subagentStartInstalled && subagentStopInstalled && postToolUseInstalled
 	noChanges := allPresent && !matcherUpgraded && dedupedCount == 0 && healedCount == 0 &&
 		retiredCount == 0 && modeRewriteCount == 0 && statusRewriteCount == 0 && timeoutRewriteCount == 0 &&
 		preToolMatcherRewriteCount == 0 &&
-		postToolMatcherRewriteCount == 0 && postToolStatusRewriteCount == 0 && !postToolUseAdded
+		postToolMatcherRewriteCount == 0 && postToolStatusRewriteCount == 0 && !postToolUseAdded && !stopAdded
 	if noChanges {
 		if w != nil {
 			fmt.Fprintf(w, "[gortex init] all hooks already present in %s\n", settingsPath)
@@ -909,7 +1008,7 @@ func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts age
 	if !preToolUseInstalled {
 		changes = append(changes, "installed PreToolUse")
 	}
-	if !stopInstalled {
+	if stopAdded {
 		changes = append(changes, "installed Stop")
 	}
 	if !sessionStartInstalled {

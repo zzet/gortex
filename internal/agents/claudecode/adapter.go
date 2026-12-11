@@ -165,7 +165,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 
 	// 3. Hooks in .claude/settings.local.json — merge with healing.
 	if env.InstallHooks {
-		hookAction, err := InstallHookWithMode(w, filepath.Join(env.Root, ".claude", "settings.local.json"), env.HookMode, opts)
+		hookAction, err := InstallProjectHookWithMode(w, env.Home, filepath.Join(env.Root, ".claude", "settings.local.json"), env.HookMode, opts)
 		if err != nil {
 			logWarn(w, "could not install hook: %v", err)
 		}
@@ -256,11 +256,19 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	// loads settings.local.json as a project file, so user-scope hooks
 	// must live in settings.json to run.
 	if env.InstallHooks {
-		hookAction, err := InstallHookWithMode(w, userSettingsPath(env.Home), env.HookMode, opts)
+		userPath := userSettingsPath(env.Home)
+		var projectStopPath string
+		if env.Root != "" {
+			projectStopPath, _ = projectSettingsStopHookPath(env.Root, userPath)
+		}
+		hookAction, err := InstallHookWithMode(w, userPath, env.HookMode, opts)
 		if err != nil {
 			return fmt.Errorf("global hooks: %w", err)
 		}
 		res.Files = append(res.Files, hookAction)
+		if projectStopPath != "" {
+			logWarn(w, "Gortex Stop hook is also installed in project settings (%s) alongside user settings (%s); Claude Code will run it twice per turn — remove the project Stop entry to avoid duplicate reports (run `gortex doctor` to verify).", projectStopPath, userPath)
+		}
 
 		// Installs that predate #840 left hooks in settings.local.json.
 		// Claude Code reads that file as project settings, so in a
