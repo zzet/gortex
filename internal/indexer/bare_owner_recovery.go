@@ -56,15 +56,30 @@ func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map
 			}
 			owner = bareRuntimeOwner(record, record.Target)
 		}
-		if err := l.openBareOwner(ctx, owner); err != nil {
-			pending[prefix] = true
-			attempted[prefix] = true
-			failures = append(failures, err)
-			continue
+		// A completed transfer whose watcher handoff failed already reopened its owner.
+		if !found || !l.bareOwnerOpened(owner) {
+			if err := l.openBareOwner(ctx, owner); err != nil {
+				pending[prefix] = true
+				attempted[prefix] = true
+				failures = append(failures, err)
+				continue
+			}
+		}
+		if found {
+			if err := l.handOffBareOwner(ctx, record); err != nil {
+				pending[prefix] = true
+				attempted[prefix] = true
+				failures = append(failures, fmt.Errorf("recover configured bare repository %s: %w", prefix, err))
+				continue
+			}
 		}
 		local.Phase = store_sqlite.BareOwnerComplete
 		l.setBareOwnerTransition(local)
-		l.attachWatcherContext(ctx, prefix)
+		if found {
+			l.invalidateDependencyCohortsForPrefix(prefix, "published bare repository owner recovered")
+		} else {
+			l.attachWatcherContext(ctx, prefix)
+		}
 		l.PrimaryRegistered(prefix)
 		l.notifyTrackedSetChanged()
 	}
@@ -535,12 +550,66 @@ func (l *CheckoutLifecycle) resumeBareOwner(ctx context.Context, m store_sqlite.
 	if err := l.openBareOwner(ctx, target); err != nil {
 		return err
 	}
+	// Readers stay pending until the replacement watcher runs and the target still holds the rebuilt source.
+	if err := l.handOffBareOwner(ctx, m); err != nil {
+		return err
+	}
 	l.setBareOwnerTransition(m)
-	l.attachWatcherContext(ctx, m.Graph.RepoPrefix)
 	l.PrimaryRegistered(m.Graph.RepoPrefix)
 	l.invalidateDependencyCohortsForPrefix(m.Graph.RepoPrefix, "published bare repository owner recovered")
 	l.notifyTrackedSetChanged()
 	return l.reconcileFamilyNow(ctx, m.Graph.FamilyID, m.TargetRoot)
+}
+
+// handOffBareOwner starts the replacement watcher for a completed transfer and confirms that the
+// target still holds the rebuilt source and HEAD. Both watcher backends, native and polling, take
+// their baseline when they start, so neither sees a change made before that; the sample taken after
+// the start does. On failure the watcher is stopped again and readers stay pending.
+func (l *CheckoutLifecycle) handOffBareOwner(ctx context.Context, m store_sqlite.BareOwnerTransition) (err error) {
+	prefix := m.Graph.RepoPrefix
+	defer func() {
+		if err != nil {
+			_ = l.detachWatcherContext(context.WithoutCancel(ctx), prefix)
+		}
+	}()
+	if watcher := l.watcher(); watcher != nil && l.cfgMgr != nil {
+		cfg := l.cfgMgr.GetRepoConfig(prefix).Watch
+		if contextWatcher, ok := watcher.(contextRepoWatcher); ok {
+			err = contextWatcher.AddRepoContext(ctx, prefix, cfg)
+		} else {
+			err = watcher.AddRepo(prefix, cfg)
+		}
+		if err != nil {
+			return fmt.Errorf("start the replacement watcher for %s: %w", prefix, err)
+		}
+	}
+	sample, err := gitstate.SampleDirty(ctx, m.TargetRoot)
+	if err != nil {
+		return err
+	}
+	if sample.HeadRef != m.HeadRef {
+		return fmt.Errorf("target HEAD left %s during the watcher handoff", m.HeadRef)
+	}
+	if sample.Fingerprint != "" && strings.HasPrefix(m.MutableReceipt, sample.HeadCommit+"/"+sample.Fingerprint+"/") {
+		return nil
+	}
+	// The target moved before the watcher started, so the watcher missed it. Reconcile the tree once
+	// with the watcher running, and require the target to hold still across the reconcile.
+	res, err := l.mi.IncrementalReindexRepo(prefix, nil)
+	if err != nil {
+		return fmt.Errorf("reconcile %s after the watcher handoff: %w", prefix, err)
+	}
+	if res != nil && len(res.Errors) > 0 {
+		return fmt.Errorf("reconcile %s after the watcher handoff reported %d indexing errors: %s", prefix, len(res.Errors), res.Errors[0].Error)
+	}
+	again, err := gitstate.SampleDirty(ctx, m.TargetRoot)
+	if err != nil {
+		return err
+	}
+	if again.HeadRef != sample.HeadRef || again.HeadCommit != sample.HeadCommit || again.Fingerprint != sample.Fingerprint {
+		return errors.New("target changed during the watcher handoff; retry with its latest files")
+	}
+	return nil
 }
 
 func (l *CheckoutLifecycle) rebuildBareOwnerMutable(ctx context.Context, m *store_sqlite.BareOwnerTransition, entry config.RepoEntry) error {

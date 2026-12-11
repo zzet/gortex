@@ -284,12 +284,12 @@ func TestBareOwnerTargetEditedDuringRebuildCompletesWithoutReload(t *testing.T) 
 			} else {
 				require.ErrorContains(t, err, "target changed during the bare repository rebuild")
 			}
+			// Readers are admitted after the catalog completes, once the replacement watcher runs.
 			require.Eventually(t, func() bool {
 				m, found, err := f.catalog.BareOwnerTransition(ctx, f.graphID)
-				return err == nil && found && m.Phase == store_sqlite.BareOwnerComplete
+				return err == nil && found && m.Phase == store_sqlite.BareOwnerComplete && len(f.lc.PendingBareOwnerTransitions()) == 0
 			}, time.Minute, 10*time.Millisecond)
 			require.NotEmpty(t, f.store.FindNodesByName(fmt.Sprintf("Dirty%d", tc.edits)))
-			require.Empty(t, f.lc.PendingBareOwnerTransitions())
 		})
 	}
 }
