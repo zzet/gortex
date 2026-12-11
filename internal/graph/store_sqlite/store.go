@@ -2181,6 +2181,28 @@ FROM edges WHERE kind = ? AND +view_gen = ?`
 	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
 FROM edges INDEXED BY edges_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+	// repoPrefixesSQL lists one generation's non-empty repository prefixes.
+	// nodes_by_repo_kind is always live and covers (repo_prefix, kind, id,
+	// view_gen), so no read loads a node payload. view_gen is the key's last
+	// column, so a DISTINCT over the generation's entries read every entry of
+	// every generation. The recursive arm instead seeks from one distinct
+	// prefix to the next (a loose index scan), and the EXISTS probe reads a
+	// prefix's entries only until it meets one of this generation. Only a
+	// prefix the generation lacks is read to its end, which the DISTINCT did
+	// for every prefix, so the read is never longer than before.
+	repoPrefixesSQL = `WITH RECURSIVE next_prefix(p) AS (
+    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
+    UNION ALL
+    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
+    FROM next_prefix
+    WHERE next_prefix.p IS NOT NULL
+)
+SELECT p FROM next_prefix
+WHERE p IS NOT NULL
+  AND EXISTS (
+    SELECT 1 FROM nodes INDEXED BY nodes_by_repo_kind
+    WHERE repo_prefix = p AND view_gen = ?
+  )`
 )
 
 func (s *Store) prepare() error {
@@ -2261,10 +2283,7 @@ func (s *Store) prepare() error {
 	prep(&s.stmtNodeCount,
 		`SELECT COUNT(*) FROM nodes WHERE view_gen = ?`)
 	prep(&s.stmtGenerationNodeCount, generationNodeCountSQL)
-	// This always-live index covers the complete prefix/generation projection.
-	// A generation-index lookup loads wide node payloads merely to read prefixes.
-	prep(&s.stmtRepoPrefixes,
-		`SELECT DISTINCT repo_prefix FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix <> '' AND view_gen = ?`)
+	prep(&s.stmtRepoPrefixes, repoPrefixesSQL)
 
 	prep(&s.stmtRepoStatsNodes,
 		`SELECT repo_prefix, kind, language, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix, kind, language`)
