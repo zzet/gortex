@@ -27,6 +27,11 @@ const (
 // proxyToolsListChangedFrame tells the host to re-read tools/list.
 const proxyToolsListChangedFrame = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n"
 
+// proxyDropLogKindsMax bounds the kinds of dropped host frames the relay
+// remembers for its rate-limited stderr line. The kind is the method the host
+// chose, so past the bound every new kind is logged as "other".
+const proxyDropLogKindsMax = 32
+
 // proxyPlanningModeLost names planning mode in the lost-state list when a new
 // daemon instance rejected the replayed planning-mode toggle.
 const proxyPlanningModeLost = "planning mode"
@@ -66,6 +71,9 @@ type proxyPendingRequest struct {
 	// parkedUntil is set while a replayable read waits for a handoff after
 	// the connection that carried it dropped.
 	parkedUntil time.Time
+	// seq orders requests by arrival, so the relay answers and replays them
+	// in the order the host sent them.
+	seq uint64
 }
 
 // proxyRelayConfig is everything one relay session needs. dial and timings
@@ -148,6 +156,7 @@ type proxyRelayState struct {
 	mismatch *daemonIdentity
 
 	pending        map[string]*proxyPendingRequest
+	pendingSeq     uint64
 	daemonInstance string
 
 	// stateGen counts changes to the protocol state below; a restored client
@@ -477,6 +486,8 @@ func (s *proxyRelayState) handleHostFrame(frame []byte) error {
 			pending.resetNote = true
 			s.noteArmed = false
 		}
+		s.pendingSeq++
+		pending.seq = s.pendingSeq
 		s.pending[pending.key] = pending
 	}
 	n, err := s.writeDaemon(frame)
@@ -637,6 +648,9 @@ func (s *proxyRelayState) logDropped(method string) {
 	}
 	if len(kind) > 64 {
 		kind = kind[:64]
+	}
+	if _, known := s.dropLogged[kind]; !known && len(s.dropLogged) >= proxyDropLogKindsMax {
+		kind = "other"
 	}
 	now := time.Now()
 	if last, ok := s.dropLogged[kind]; ok && now.Sub(last) < s.timings.dropLogInterval {
@@ -874,7 +888,7 @@ func (s *proxyRelayState) lose(cause error) error {
 		fmt.Fprintf(s.stderr, "[gortex mcp] daemon connection lost (%v); keeping MCP stdio active and reconnecting\n", cause)
 	}
 	now := time.Now()
-	for key, pending := range s.pending {
+	for _, pending := range s.pendingInOrder() {
 		if pending.idempotent && !pending.replayed {
 			if pending.parkedUntil.IsZero() {
 				pending.parkedUntil = now.Add(s.timings.replayHold)
@@ -883,7 +897,7 @@ func (s *proxyRelayState) lose(cause error) error {
 		}
 		retryable := pending.idempotent || pending.definitelyNotDelivered
 		deliveryUnknown := !pending.definitelyNotDelivered
-		delete(s.pending, key)
+		delete(s.pending, pending.key)
 		s.rearmNote(pending)
 		if err := s.writeUnavailable(pending.id, cause, retryable, deliveryUnknown); err != nil {
 			return err
@@ -926,9 +940,21 @@ func (s *proxyRelayState) rearmNote(pending *proxyPendingRequest) {
 	}
 }
 
+// pendingInOrder returns the requests in flight in the order the host sent
+// them.
+func (s *proxyRelayState) pendingInOrder() []*proxyPendingRequest {
+	out := make([]*proxyPendingRequest, 0, len(s.pending))
+	for _, pending := range s.pending {
+		out = append(out, pending)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
+	return out
+}
+
+// parked returns the parked reads in the order the host sent them.
 func (s *proxyRelayState) parked() []*proxyPendingRequest {
 	var out []*proxyPendingRequest
-	for _, pending := range s.pending {
+	for _, pending := range s.pendingInOrder() {
 		if !pending.parkedUntil.IsZero() {
 			out = append(out, pending)
 		}
