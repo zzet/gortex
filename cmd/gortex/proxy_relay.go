@@ -98,6 +98,8 @@ type proxyRelayConfig struct {
 	// as a daemon start. It runs off the relay goroutine, and the first
 	// connect attempt waits for it. Nil connects at once.
 	ensure func() proxyEnsureOutcome
+	// events records the session's episodes for doctor. Nil records none.
+	events *proxyEventLog
 }
 
 // proxyRelayState is owned by the relay goroutine. It never dials and never
@@ -234,6 +236,12 @@ type proxyRelayState struct {
 	resetTimer   *time.Timer
 
 	dropLogged map[string]time.Time
+
+	// eventLog records exits, disconnects, mismatches and failed daemon
+	// starts, once per episode.
+	eventLog *proxyEventLog
+	// exitCause names why the relay is returning, for the exit event.
+	exitCause string
 }
 
 func relayProxySession(
@@ -261,7 +269,21 @@ func relayProxySessionWithClientCWD(
 	orphan <-chan struct{},
 	clientCWD clientCWDProbe,
 ) error {
-	return relayProxySessionWithConfig(ctx, proxyRelayConfig{
+	return relayProxySessionWithConfig(ctx, proxyRelayConfigFor(h, initial, stdin, stdout, stderr, surface, orphan, clientCWD))
+}
+
+// proxyRelayConfigFor is the relay configuration of a session that starts
+// with a connected daemon client.
+func proxyRelayConfigFor(
+	h daemon.Handshake,
+	initial *daemon.Client,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+	surface *gortexmcp.ToolSurface,
+	orphan <-chan struct{},
+	clientCWD clientCWDProbe,
+) proxyRelayConfig {
+	return proxyRelayConfig{
 		handshake: h,
 		initial:   initial,
 		stdin:     stdin,
@@ -273,13 +295,13 @@ func relayProxySessionWithClientCWD(
 		dial:      dialDaemon,
 		timings:   defaultProxyTimings(),
 		coldStart: proxyColdStartCatalog(h),
-	})
+	}
 }
 
 // relayProxySessionWithConfig relays one MCP stdio session to the daemon. It
 // returns only on stdin EOF, orphan detection, context cancellation, or a
 // stdout write error; a lost daemon is reconnected in the background.
-func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) error {
+func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) (err error) {
 	relayCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -305,10 +327,19 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 		pending:       make(map[string]*proxyPendingRequest),
 		sessionWrites: make(map[string]bool),
 		dropLogged:    make(map[string]time.Time),
+		eventLog:      cfg.events,
 	}
 	go state.dialer.run(relayCtx)
 	defer state.stopTimers()
 	defer state.closeClient()
+	defer func() {
+		cause := state.exitCause
+		if cause == "" {
+			// Every other return is a failed write to the host's stdout.
+			cause = "stdout_error"
+		}
+		state.recordEvent(proxyEventExit, cause, "")
+	}()
 
 	if cfg.initial != nil {
 		state.install(cfg.initial)
@@ -330,12 +361,15 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 		select {
 		case event, ok := <-inbound:
 			if !ok {
+				state.exitCause = "stdin_eof"
 				return nil
 			}
 			if event.err != nil {
 				if errors.Is(event.err, io.EOF) {
+					state.exitCause = "stdin_eof"
 					return nil
 				}
+				state.exitCause = "stdin_error"
 				return event.err
 			}
 			if state.holding() {
@@ -399,8 +433,10 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 			}
 
 		case <-cfg.orphan:
+			state.exitCause = "orphaned"
 			return nil
 		case <-ctx.Done():
+			state.exitCause = "ctx_cancelled"
 			return nil
 		}
 	}
@@ -985,6 +1021,7 @@ func (s *proxyRelayState) lose(cause error) error {
 	if err := s.deliverBufferedFrames(); err != nil {
 		return err
 	}
+	s.recordEvent(proxyEventDisconnect, proxyEventCause(cause, "read_error"), "")
 	s.closeClient()
 	s.lastErr = cause
 	if s.stderr != nil {
@@ -1535,6 +1572,7 @@ func (s *proxyRelayState) enterMismatch(identity daemonIdentity) error {
 	if !entering {
 		return nil
 	}
+	s.recordEvent(proxyEventMismatch, "version_mismatch", daemonVersionLabel(identity.version))
 	if s.stderr != nil {
 		fmt.Fprintf(s.stderr, "[gortex mcp] daemon %s (protocol %s) is incompatible with this binary %s (protocol %d); %s\n",
 			daemonVersionLabel(identity.version), identity.protocolLabel(), daemonVersionLabel(binaryVersion()),
@@ -1559,12 +1597,39 @@ func (s *proxyRelayState) enterMismatch(identity daemonIdentity) error {
 	return nil
 }
 
+// recordEvent writes one episode to the event log, with the session's client
+// and the current or last daemon. daemonVersion overrides the connected
+// daemon's version, for an incompatible daemon the relay never connected to.
+func (s *proxyRelayState) recordEvent(kind, cause, daemonVersion string) {
+	if s.eventLog == nil {
+		return
+	}
+	event := proxyEvent{
+		At:             time.Now().UTC(),
+		Event:          kind,
+		Cause:          cause,
+		PID:            s.handshake.PID,
+		ProxyVersion:   daemonVersionLabel(binaryVersion()),
+		DaemonVersion:  daemonVersion,
+		DaemonInstance: s.daemonInstance,
+		Generation:     s.connGen,
+	}
+	event.ClientName, event.ClientVersion = proxyEventClientInfo(s.initialize)
+	if event.DaemonVersion == "" && s.client != nil {
+		event.DaemonVersion = s.client.Ack.DaemonVersion
+	}
+	s.eventLog.record(event)
+}
+
 // applyEnsure takes the outcome of the startup daemon check: an incompatible
 // daemon enters the mismatch sub-state at once, and the first connect attempt
 // starts now.
 func (s *proxyRelayState) applyEnsure(outcome proxyEnsureOutcome) error {
 	s.ensurePending = false
 	s.startNeeded = outcome.startNeeded
+	if outcome.spawnFailed {
+		s.recordEvent(proxyEventEnsureFailed, "spawn_failed", "")
+	}
 	if outcome.mismatch != nil {
 		if err := s.enterMismatch(*outcome.mismatch); err != nil {
 			return err

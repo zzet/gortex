@@ -94,6 +94,8 @@ type proxyEnsureOutcome struct {
 	// startNeeded is set when no daemon runs and none will be started for
 	// this session: autostart is off, or the user stopped the daemon.
 	startNeeded bool
+	// spawnFailed is set when autostart was allowed but no daemon came up.
+	spawnFailed bool
 }
 
 // proxyRestoreSnapshot is the host protocol state a new daemon instance must

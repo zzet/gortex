@@ -129,7 +129,9 @@ func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, er
 	orphanCh, cancelWatch := watchProxyParent(ctx, stderr)
 	defer cancelWatch()
 
-	if err := relayProxySessionWithClientCWD(ctx, h, client, stdin, stdout, stderr, surface, orphanCh, parentProcessCWD); err != nil {
+	cfg := proxyRelayConfigFor(h, client, stdin, stdout, stderr, surface, orphanCh, parentProcessCWD)
+	cfg.events = newProxyEventLog(defaultProxyEventLogPath())
+	if err := relayProxySessionWithConfig(ctx, cfg); err != nil {
 		return true, fmt.Errorf("proxy relay: %w", err)
 	}
 	return true, nil
@@ -162,6 +164,7 @@ func runColdProxy(ctx context.Context, surface *gortexmcp.ToolSurface, ensure fu
 		timings:   defaultProxyTimings(),
 		coldStart: proxyColdStartCatalog(h),
 		ensure:    ensure,
+		events:    newProxyEventLog(defaultProxyEventLogPath()),
 	})
 	if err != nil {
 		return fmt.Errorf("proxy relay: %w", err)

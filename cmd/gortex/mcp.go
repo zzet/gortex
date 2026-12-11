@@ -391,8 +391,13 @@ func mcpStartupEnsure(availabilityErr error, autostart bool) func() proxyEnsureO
 			identity := daemonIdentityFromMismatch(availabilityErr)
 			outcome.mismatch = &identity
 		}
-		if outcome.mismatch == nil && decision == daemonUnavailable && (!autostart || stopIntentActive()) {
-			outcome.startNeeded = true
+		if outcome.mismatch == nil && decision == daemonUnavailable {
+			switch {
+			case !autostart || stopIntentActive():
+				outcome.startNeeded = true
+			case !serviceConfigured():
+				outcome.spawnFailed = true
+			}
 		}
 		return outcome
 	}
