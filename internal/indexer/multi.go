@@ -110,7 +110,7 @@ type MultiIndexer struct {
 	remoteHostsWorkspace func(string) bool // a workspace name hosted by a configured remote (operator-owned); guarded by remoteHostsMu
 	slugRec              slugReconciler    // coalesces name re-evaluation after tracking changes
 	slugEntries          sync.Map          // repoPrefix → config.RepoEntry the repo was tracked with (operator names when not in the global config)
-	contractWorkspaces   sync.Map          // repoPrefix → contract workspace (empty for default); readable without re-entering mi.mu
+	contractWorkspaces   sync.Map          // repoPrefix → contractWorkspaceState; readable without re-entering mi.mu
 	configMgr            *config.ConfigManager
 	logger               *zap.Logger
 	loggedCollisions     sync.Map
@@ -3561,7 +3561,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// purely additive.
 	idx.SetRepoPrefix(repoPrefix)
 	entry := mi.configMgr.RepoPathLookup()(meta.RootPath)
-	idx.applyRepoSlugGrant(mi.resolveRepoSlugGrant(entry, cfg, repoPrefix, meta.RootPath))
+	mi.applyRepoSlugGrants(idx, entry, cfg, repoPrefix, meta.RootPath)
 
 	if _, err := idx.beginInstalledContractCoreInputs(context.Background()); err != nil {
 		return nil, err
@@ -3614,7 +3614,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// new one shares its fence, so a later untrack withdraws both passes.
 	idx.inheritDeferredEnrichFence(oldIdx)
 	mi.indexers[repoPrefix] = idx
-	mi.contractWorkspaces.Store(repoPrefix, idx.contractWorkspace)
+	mi.setLiveContractWorkspace(repoPrefix, idx.contractWorkspace)
 	mi.mu.Unlock()
 	installed = true
 	if oldIdx != nil && oldIdx != idx {
@@ -4330,7 +4330,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	// WorkspaceID-keyed contract registry and the boundary-enforced
 	// matcher both consume the result.
 	entryCopy := entry
-	idx.applyRepoSlugGrant(mi.resolveRepoSlugGrant(&entryCopy, cfg, prefix, absPath))
+	mi.applyRepoSlugGrants(idx, &entryCopy, cfg, prefix, absPath)
 
 	var result *IndexResult
 	installed := false
@@ -4390,7 +4390,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
-		mi.contractWorkspaces.Store(prefix, idx.contractWorkspace)
+		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
 		// The exists check above holds the stable lane, so this is the
@@ -4521,7 +4521,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	idx := mi.newPerRepoIndexerForMutation(ctx, cfg.Index)
 	idx.SetRepoPrefix(prefix)
 	entryCopy := entry
-	idx.applyRepoSlugGrant(mi.resolveRepoSlugGrant(&entryCopy, cfg, prefix, absPath))
+	mi.applyRepoSlugGrants(idx, &entryCopy, cfg, prefix, absPath)
 	idx.SetRootPath(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {
@@ -4691,7 +4691,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
-		mi.contractWorkspaces.Store(prefix, idx.contractWorkspace)
+		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
 		mi.markRepoRegistered(prefix, absPath)

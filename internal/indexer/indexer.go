@@ -8764,12 +8764,11 @@ func (idx *Indexer) contractTypeInWorkspace(node *graph.Node) bool {
 		return true
 	}
 	if idx.contractWorkspaceSet {
-		ws, known := idx.contractRepoWorkspaces[node.RepoPrefix]
 		if idx.repositoryMutationOwner != nil {
-			if live, ok := idx.repositoryMutationOwner.contractWorkspaces.Load(node.RepoPrefix); ok {
-				ws, known = live.(string), true
-			}
+			ws, known := idx.repositoryMutationOwner.contractWorkspaceOf(node.RepoPrefix)
+			return known && ws == idx.contractWorkspace
 		}
+		ws, known := idx.contractRepoWorkspaces[node.RepoPrefix]
 		return known && ws == idx.contractWorkspace
 	}
 	want := idx.workspaceID

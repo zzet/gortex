@@ -220,9 +220,9 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		if meta != nil {
 			delete(mi.repos, repoPrefix)
 			delete(mi.indexers, repoPrefix)
-			mi.contractWorkspaces.Delete(repoPrefix)
 			topologyChanged = true
 		}
+		mi.markRemovedContractWorkspace(repoPrefix)
 	}
 	mi.mu.Unlock()
 	if committed != nil {

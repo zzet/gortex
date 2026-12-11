@@ -41,11 +41,76 @@ func (p slugPair) contractWorkspace() string {
 	return ""
 }
 
+type contractWorkspaceState struct {
+	workspace string
+	live      bool
+	removed   bool
+}
+
 func (idx *Indexer) applyRepoSlugGrant(grant slugPair) {
 	idx.SetWorkspaceID(grant.ws)
 	idx.SetProjectID(grant.proj)
 	idx.contractWorkspace = grant.contractWorkspace()
 	idx.contractWorkspaceSet = true
+}
+
+func (mi *MultiIndexer) applyRepoSlugGrants(idx *Indexer, entry *config.RepoEntry, cfg *config.Config, prefix, root string) {
+	grant, peers := mi.resolveRepoSlugGrants(entry, cfg, prefix, root)
+	idx.applyRepoSlugGrant(grant)
+	for peer, peerGrant := range peers {
+		if peer != prefix {
+			mi.seedWarmContractWorkspace(peer, peerGrant.contractWorkspace())
+		}
+	}
+}
+
+func (mi *MultiIndexer) setLiveContractWorkspace(prefix, ws string) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	mi.contractWorkspaces.Store(prefix, contractWorkspaceState{workspace: ws, live: true})
+}
+
+func (mi *MultiIndexer) markRemovedContractWorkspace(prefix string) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	mi.contractWorkspaces.Store(prefix, contractWorkspaceState{removed: true})
+}
+
+func (mi *MultiIndexer) seedWarmContractWorkspace(prefix, ws string) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	next := contractWorkspaceState{workspace: ws}
+	for {
+		cur, loaded := mi.contractWorkspaces.LoadOrStore(prefix, next)
+		if !loaded {
+			return
+		}
+		state := cur.(contractWorkspaceState)
+		if state.live || state.removed || state.workspace == ws {
+			return
+		}
+		if mi.contractWorkspaces.CompareAndSwap(prefix, cur, next) {
+			return
+		}
+	}
+}
+
+func (mi *MultiIndexer) contractWorkspaceOf(prefix string) (string, bool) {
+	if mi == nil {
+		return "", false
+	}
+	v, ok := mi.contractWorkspaces.Load(prefix)
+	if !ok {
+		return "", false
+	}
+	state := v.(contractWorkspaceState)
+	if state.removed {
+		return "", false
+	}
+	return state.workspace, true
 }
 
 // resolveRepoSlugGrant returns the workspace and project names for the repo with
@@ -60,11 +125,17 @@ func (idx *Indexer) applyRepoSlugGrant(grant slugPair) {
 // one warning is logged. Linked worktrees of one git repository share their
 // canonical checkout's claim. Nothing is persisted.
 func (mi *MultiIndexer) resolveRepoSlugGrant(entry *config.RepoEntry, cfg *config.Config, prefix, root string) slugPair {
+	grant, _ := mi.resolveRepoSlugGrants(entry, cfg, prefix, root)
+	return grant
+}
+
+func (mi *MultiIndexer) resolveRepoSlugGrants(entry *config.RepoEntry, cfg *config.Config, prefix, root string) (slugPair, map[string]slugPair) {
 	if mi == nil || mi.configMgr == nil {
-		return slugPair{
+		grant := slugPair{
 			ws: resolveWorkspaceID(entry, cfg, prefix), proj: resolveProjectID(entry, cfg, prefix),
 			workspaceConfigured: resolveWorkspaceID(entry, cfg, "") != "",
 		}
+		return grant, nil
 	}
 	self := &slugCandidate{prefix: prefix, root: root, entry: entry, cfg: cfg}
 	if entry != nil && (entry.Workspace != "" || entry.Project != "") {
@@ -81,7 +152,8 @@ func (mi *MultiIndexer) resolveRepoSlugGrant(entry *config.RepoEntry, cfg *confi
 	}
 	_, selfLive := mi.repos[prefix]
 	mi.mu.RUnlock()
-	return mi.assignSlugs(self, roots, selfLive)[prefix]
+	grants := mi.assignSlugs(self, roots, selfLive)
+	return grants[prefix], grants
 }
 
 // liveRepoSlugs resolves every live repo's names in one pass.
