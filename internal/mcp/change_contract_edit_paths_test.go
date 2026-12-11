@@ -76,7 +76,7 @@ func TestLowerEditSourceNativeSeparatorCanonicalizesAbsoluteAndFileURI(t *testin
 			}))
 			require.Equal(t, []verificationFile{{path: "target.go"}}, p.verificationFiles)
 
-			cmd, err := buildVerificationCommand(p)
+			cmd, err := buildVerificationCommand(p, nil)
 			require.NoError(t, err)
 			require.Equal(t, "go build ./... && go test -race ./...", cmd)
 			require.NotContains(t, filepath.ToSlash(cmd), filepath.ToSlash(filepath.Dir(targetFile)))
@@ -125,7 +125,7 @@ func TestLowerEditSourceCanonicalizesBrandNewGraphQualifiedFile(t *testing.T) {
 	}))
 	require.Equal(t, []verificationFile{{repoPrefix: "api", path: "newpkg/foo.go"}}, p.verificationFiles)
 
-	cmd, err := buildVerificationCommand(p)
+	cmd, err := buildVerificationCommand(p, nil)
 	require.NoError(t, err)
 	require.Equal(t, "go build ./newpkg/... && go test -race ./newpkg/...", cmd)
 }
