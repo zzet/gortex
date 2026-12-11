@@ -4,6 +4,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // structuralReplaceGate marks the window in which an incremental re-index has
@@ -179,6 +181,52 @@ func (g *structuralReplaceGate) touchedSince(seq uint64, paths []string) bool {
 		}
 	}
 	return false
+}
+
+// outgoingEndpointFiles is the files of the nodes that edges out of a
+// replaced file point at. The eviction deletes those edges with their source
+// nodes, so inside the window a reader of an endpoint (a callee of the
+// replaced file) sees its callers change: the window covers the endpoint's
+// file too. nodesByID resolves endpoint ids whose file the id does not spell.
+func outgoingEndpointFiles(out map[string][]*graph.Edge, nodesByID map[string]*graph.Node) []string {
+	seen := make(map[string]struct{})
+	var files []string
+	for _, edges := range out {
+		for _, edge := range edges {
+			if edge == nil {
+				continue
+			}
+			file := graph.IDFile(edge.To)
+			if node := nodesByID[edge.To]; node != nil && node.FilePath != "" {
+				file = node.FilePath
+			}
+			if file == "" {
+				continue
+			}
+			if _, dup := seen[file]; !dup {
+				seen[file] = struct{}{}
+				files = append(files, file)
+			}
+		}
+	}
+	return files
+}
+
+// outgoingEndpointFilesOf loads the outgoing edges of the nodes in graphPaths
+// and returns their endpoint files, for window sites that hold no prior view.
+func outgoingEndpointFilesOf(g graph.Store, graphPaths []string) []string {
+	var ids []string
+	for _, path := range graphPaths {
+		for _, node := range g.GetFileNodes(path) {
+			if node != nil && node.ID != "" {
+				ids = append(ids, node.ID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return outgoingEndpointFiles(g.GetOutEdgesByNodeIDs(ids), nil)
 }
 
 var structuralReplaceHook atomic.Pointer[func(writer string, graphPaths []string)]

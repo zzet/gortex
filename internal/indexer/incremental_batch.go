@@ -200,6 +200,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		for _, path := range append(append([]string(nil), deletedFiles...), staleFiles...) {
 			replaced = append(replaced, idx.prefixPath(idx.relKey(path)))
 		}
+		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, replaced)...)
 		endReplace := idx.structuralReplace.begin(replaced...)
 		defer endReplace()
 	}
@@ -1355,7 +1356,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	// them (parked_references.go), through the eviction to the AddBatch that
 	// re-adds these files, a reader can see them half replaced. The gate
 	// marks that window (structural_replace_gate.go).
-	endReplace := idx.structuralReplace.begin(append(append([]string(nil), paths...), legacyPaths...)...)
+	replaced := append(append([]string(nil), paths...), legacyPaths...)
+	replaced = append(replaced, outgoingEndpointFiles(view.outByNode, view.nodesByID)...)
+	endReplace := idx.structuralReplace.begin(replaced...)
 	defer endReplace()
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {

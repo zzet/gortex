@@ -60,6 +60,7 @@ func newFreshReplaceFixture(t *testing.T) *freshReplaceFixture {
 	f.hold.Store("main.go")
 	require.NoError(t, os.WriteFile(f.path, []byte("package main\n\nfunc Target() {}\n\nfunc Caller() { Target() }\n"), 0o600))
 	require.NoError(t, os.WriteFile(f.other, []byte("package main\n\nfunc Other() {}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "remote.go"), []byte("package main\n\nfunc Remote() { Target() }\n"), 0o600))
 	f.store, err = store_sqlite.Open(filepath.Join(t.TempDir(), "fresh.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, f.store.Close()) })
@@ -233,6 +234,31 @@ func TestFreshCallersIgnoreWindowsOverUnrelatedFiles(t *testing.T) {
 	require.Contains(t, resultText(res), "main.go::Caller")
 	require.Zero(t, waits, "a window over other.go does not delay the read")
 	require.Equal(t, 1, probes, "a window over other.go does not void the read")
+}
+
+// Given a re-index of remote.go, a caller of Target in another file, held
+// between eviction and re-add, when callers of Target are read fresh, then
+// the read waits: evicting a caller deletes its outgoing edges, so the window
+// covers the endpoint's file, main.go, and the answer keeps remote.go's call.
+func TestFreshCallersWaitForAnEvictedCallerFile(t *testing.T) {
+	f := newFreshReplaceFixture(t)
+	remote := filepath.Join(filepath.Dir(f.path), "remote.go")
+	done, err := f.replaceFileHeld(remote, "package main\n\nfunc Remote() { Target() }\n\nfunc Extra() {}\n")
+	require.NoError(t, err)
+	require.Nil(t, f.store.GetNode("remote.go::Remote"), "precondition: remote.go is evicted while the re-index is held")
+	var waits int
+	freshReadReplaceWaitHook = func() { waits++ }
+	t.Cleanup(func() { freshReadReplaceWaitHook = nil })
+	timer := time.AfterFunc(freshReplaceHoldFor, f.open)
+	defer timer.Stop()
+
+	res := f.callers(t)
+	f.open()
+	awaitGap(t, done, "the held re-index of remote.go")
+	assertNoFreshTornRead(t, res)
+	require.False(t, res.IsError, resultText(res))
+	require.NotZero(t, waits, "the window over the evicted caller covers Target's file")
+	require.Contains(t, resultText(res), "remote.go::Remote", "the evicted caller's call is not missing from the answer")
 }
 
 // A window that stays open past the deadline answers typed and retriable.

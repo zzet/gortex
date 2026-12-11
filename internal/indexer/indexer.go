@@ -5665,6 +5665,7 @@ func (idx *Indexer) indexFile(
 		if legacyPath != "" {
 			replaced = append(replaced, legacyPath)
 		}
+		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, replaced)...)
 		endReplace = idx.structuralReplace.begin(replaced...)
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string

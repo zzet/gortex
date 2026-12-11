@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 func TestStructuralReplaceGateIsPerFile(t *testing.T) {
@@ -55,4 +57,17 @@ func TestStructuralReplaceGateIsPerFile(t *testing.T) {
 	end()
 	_, idle = g.state()
 	require.Nil(t, idle)
+}
+
+func TestOutgoingEndpointFilesNameCallees(t *testing.T) {
+	out := map[string][]*graph.Edge{
+		"caller.go::Remote": {
+			{From: "caller.go::Remote", To: "main.go::Target", Kind: graph.EdgeCalls},
+			{From: "caller.go::Remote", To: "stub-target", Kind: graph.EdgeCalls},
+			nil,
+		},
+	}
+	files := outgoingEndpointFiles(out, map[string]*graph.Node{"stub-target": {ID: "stub-target", FilePath: "lib.go"}})
+	require.ElementsMatch(t, []string{"main.go", "lib.go"}, files)
+	require.Empty(t, outgoingEndpointFiles(nil, nil))
 }
