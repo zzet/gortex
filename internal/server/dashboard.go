@@ -1603,8 +1603,11 @@ func mapToOrderedKV(m map[string]int) []kvEntry {
 func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// The hero numbers come straight off the store; the caveats and
 	// processes sections come from tools, which resolve their own view
-	// through the seam. Pin the base corpus for the direct half so the
-	// counters and the repo table describe one generation.
+	// through the seam. Pin the base corpus for the direct half so a
+	// collection that runs for this request reads one generation. The
+	// counters (30 s) and the repo table (5 s) are separate snapshots and
+	// can come from different collections; snapshot_age_ms reports the
+	// age of the older one.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
 	// Both halves are whole-corpus aggregates, so they come from the shared
