@@ -3,16 +3,16 @@ package indexer
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
 
 const repositoryMutationAdmissionTestTimeout = 2 * time.Second
 
-func waitForRepositoryMutationLaneTokens(
+func waitForRepositoryMutationLaneBusy(
 	t *testing.T,
 	coordinator *repositoryMutationCoordinator,
-	want int,
 ) {
 	t.Helper()
 	deadline := time.NewTimer(repositoryMutationAdmissionTestTimeout)
@@ -20,12 +20,12 @@ func waitForRepositoryMutationLaneTokens(
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if got := len(coordinator.lane); got == want {
+		if coordinator.laneHeld() {
 			return
 		}
 		select {
 		case <-deadline.C:
-			t.Fatalf("repository mutation lane token count = %d, want %d", len(coordinator.lane), want)
+			t.Fatal("repository mutation lane did not become busy")
 		case <-ticker.C:
 		}
 	}
@@ -39,13 +39,12 @@ func TestWithRepositoryMutationLanesCancellationUnwindsSortedLanes(t *testing.T)
 	// Hold the later lane. Passing the prefixes in reverse order proves that
 	// withRepositoryMutationLanes sorts before acquisition: it must take "a"
 	// before blocking on "z".
-	<-later.lane
-	laterHeld := true
-	t.Cleanup(func() {
-		if laterHeld {
-			later.lane <- struct{}{}
-		}
-	})
+	releaseLater, held := later.tryExclusive(OutputEntryDeferredPasses)
+	if !held {
+		t.Fatal("could not hold the later repository lane")
+	}
+	releaseLater = sync.OnceFunc(releaseLater)
+	t.Cleanup(releaseLater)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -58,7 +57,7 @@ func TestWithRepositoryMutationLanesCancellationUnwindsSortedLanes(t *testing.T)
 		})
 	}()
 
-	waitForRepositoryMutationLaneTokens(t, earlier, 0)
+	waitForRepositoryMutationLaneBusy(t, earlier)
 	cancel()
 	select {
 	case err := <-done:
@@ -73,12 +72,11 @@ func TestWithRepositoryMutationLanesCancellationUnwindsSortedLanes(t *testing.T)
 		t.Fatal("multi-lane callback ran without acquiring the held later lane")
 	default:
 	}
-	if got := len(earlier.lane); got != 1 {
-		t.Fatalf("earlier lane token count after cancellation = %d, want 1", got)
+	if earlier.laneHeld() {
+		t.Fatal("earlier repository lane remained busy after cancellation")
 	}
 
-	later.lane <- struct{}{}
-	laterHeld = false
+	releaseLater()
 	callbackRan := false
 	if err := mi.withRepositoryMutationLanes(
 		context.Background(),

@@ -1058,6 +1058,19 @@ func (w *Watcher) reindexMutationPaths(paths []string, force bool, frontier map[
 	return w.reindexMutationPathsObserved(paths, force, frontier, nil)
 }
 
+// mutationSetHasCurrentToolTicket reports whether an MCP edit ticket waits on
+// any generation of frontier that is still its path's current one.
+func (w *Watcher) mutationSetHasCurrentToolTicket(frontier map[string]uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for path, generation := range frontier {
+		if generation != 0 && w.pendingGeneration[path] == generation && w.mutationWaiters[path][generation].tool {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, frontier map[string]uint64, stamps *PublicationStamps) (*IndexResult, DerivedFanoutCompleteness, error) {
 	var result *IndexResult
 	var fanout DerivedFanoutCompleteness
@@ -1066,6 +1079,11 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 	if stamps != nil {
 		stamps.markDirectSharedOwnerEntry()
 		ctx = context.WithValue(ctx, publicationStampsKey{}, stamps)
+	}
+	if force && w.mutationSetHasCurrentToolTicket(frontier) {
+		// An edit waits on this explicit set: it queues for the repository
+		// lane ahead of background work.
+		ctx = withInteractiveRepositoryLane(ctx)
 	}
 	err := w.indexer.coordinateRepositoryMutation(ctx, OutputEntryWatcherPatchGraph, func() error {
 		idx := w.currentMutationIndexer()

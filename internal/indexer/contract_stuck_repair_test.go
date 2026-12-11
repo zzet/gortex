@@ -1082,7 +1082,7 @@ func TestContractReceiptWindowsOpenOnlyUnderTheRepositoryLane(t *testing.T) {
 		}
 		opened.Add(1)
 		lane := owner.existingRepositoryMutationCoordinator(repo)
-		if lane == nil || len(lane.lane) != 0 {
+		if lane == nil || !lane.laneHeld() {
 			unheld.Add(1)
 			t.Errorf("a core-write window of %s opened without its repository lane", path)
 		}

@@ -3147,6 +3147,21 @@ func (w *Watcher) generationCurrent(path string, generation uint64) bool {
 	return w.pendingGeneration[path] == generation
 }
 
+// generationToolTicket reports whether generation is still path's current
+// one and, if so, whether an MCP edit ticket waits on it. Generation zero is
+// an unticketed patch: current, with no edit waiting.
+func (w *Watcher) generationToolTicket(path string, generation uint64) (current, tool bool) {
+	if generation == 0 {
+		return true, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pendingGeneration[path] != generation {
+		return false, false
+	}
+	return true, w.mutationWaiters[path][generation].tool
+}
+
 func (w *Watcher) finishGeneration(path string, generation uint64) {
 	if generation == 0 {
 		return
@@ -3222,7 +3237,8 @@ func (w *Watcher) patchGraphPointAttempt(
 	fanout *DerivedFanoutCompleteness,
 	publication *pointPublicationAttempt,
 ) error {
-	if !w.generationCurrent(path, generation) {
+	current, tool := w.generationToolTicket(path, generation)
+	if !current {
 		return errMutationSuperseded
 	}
 	var pending symbolChangeNotification
@@ -3232,6 +3248,11 @@ func (w *Watcher) patchGraphPointAttempt(
 	// the raw patch.
 	laneCtx, cancelLane := w.mutationLaneContext()
 	laneCtx = publication.withContext(laneCtx)
+	if tool {
+		// An MCP edit waits on this generation: the patch queues for the
+		// repository lane ahead of background work.
+		laneCtx = withInteractiveRepositoryLane(laneCtx)
+	}
 	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
 	err := w.indexer.coordinateRepositoryMutationPreparedSource(laneCtx, OutputEntryWatcherPatchGraph, preparation, func(observe func(*OutputSourceContent)) error {
 		idx := w.currentMutationIndexer()

@@ -96,7 +96,16 @@ type repositoryMutationWaiter struct {
 type repositoryMutationCoordinator struct {
 	mu sync.Mutex
 
-	lane             chan struct{}
+	// laneBusy is true while the lane has an owner, including a waiter it
+	// was handed to that has not woken yet. Waiters queue by admission class
+	// (repository_lane_queue.go); laneAgedGrant records that the previous
+	// grant was the one aged background exception. drainLaneWaiter is the
+	// reconcile drain while it is queued, so a joining source edit can
+	// promote it. All are guarded by mu.
+	laneBusy         bool
+	laneQueues       [repositoryLanePriorities]repositoryLaneFIFO
+	laneAgedGrant    bool
+	drainLaneWaiter  *repositoryLaneWaiter
 	workCount        int
 	workDrained      chan struct{}
 	closeDrain       <-chan struct{}
@@ -139,9 +148,7 @@ type repositoryMutationCoordinator struct {
 }
 
 func newRepositoryMutationCoordinator(executor repositoryMutationExecutor) *repositoryMutationCoordinator {
-	lane := make(chan struct{}, 1)
-	lane <- struct{}{}
-	return &repositoryMutationCoordinator{lane: lane, executor: executor}
+	return &repositoryMutationCoordinator{executor: executor}
 }
 
 func (c *repositoryMutationCoordinator) reconcile(
@@ -202,6 +209,11 @@ func (c *repositoryMutationCoordinator) enqueueReconcile(ctx context.Context, pa
 	c.waiters = append(c.waiters, waiter)
 	c.readRepairPending = c.readRepairPending || waiter.readRepair != nil
 	c.sourceEditPending = c.sourceEditPending || waiter.sourceEdit != nil
+	if waiter.sourceEdit != nil {
+		// An edit is waiting on this batch now: a drain already queued for
+		// the lane moves to the interactive queue.
+		c.promoteDrainLocked()
+	}
 	if !c.running {
 		c.running = true
 		c.workCount++
@@ -224,16 +236,34 @@ func (c *repositoryMutationCoordinator) drain() {
 		if batchMutationGate != nil {
 			batchMutationGate.RLock()
 		}
-		c.noteLaneWait(-1, 1)
+		// The drain queues as interactive while a source edit waits on its
+		// batch, background otherwise. Its wait is not cancellable: admission
+		// is durable even if every submitting caller stops waiting.
+		c.mu.Lock()
+		c.laneTelemetry.batchWaiting--
+		c.laneTelemetry.laneWaiting++
 		waitingSince := time.Now()
-		<-c.lane
+		priority := repositoryLaneBackground
+		if c.sourceEditPending {
+			priority = repositoryLaneInteractive
+		}
+		laneWaiter := c.enqueueLaneLocked(priority)
+		c.drainLaneWaiter = laneWaiter
+		c.mu.Unlock()
+		if laneWaiter != nil {
+			<-laneWaiter.ready
+		}
 
 		c.mu.Lock()
+		c.drainLaneWaiter = nil
+		if laneWaiter != nil {
+			priority = laneWaiter.priority
+		}
 		if len(c.waiters) == 0 {
 			c.laneTelemetry.laneWaiting--
 			c.running = false
+			c.handoffLaneLocked()
 			c.mu.Unlock()
-			c.lane <- struct{}{}
 			if batchMutationGate != nil {
 				batchMutationGate.RUnlock()
 			}
@@ -251,7 +281,7 @@ func (c *repositoryMutationCoordinator) drain() {
 		observedExecutor := c.observedExecutor
 		outputGeneration := c.outputGeneration
 		authorityRequired := c.authorityRequired
-		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, waitingSince)
+		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, priority, waitingSince)
 		c.laneTelemetry.tenant.batch = &repositoryLaneBatch{requests: len(waiters), paths: len(paths), full: paths == nil}
 		c.mu.Unlock()
 
@@ -285,8 +315,7 @@ func (c *repositoryMutationCoordinator) drain() {
 				observation.acceptedBlobSHA = ""
 			}
 		}
-		c.endLaneTenure()
-		c.lane <- struct{}{}
+		c.releaseLane()
 		if batchMutationGate != nil {
 			batchMutationGate.RUnlock()
 		}
@@ -499,18 +528,13 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	c.noteLaneWait(-1, 1)
 	waitingSince := time.Now()
 	laneTiming := beginCanonicalLaneWait(ctx)
-	select {
-	case <-ctx.Done():
-		c.noteLaneWait(0, -1)
-		return ctx.Err()
-	case <-c.lane:
-		laneTiming.canonicalLaneAcquired()
+	priority := repositoryLanePriorityFor(ctx, holder)
+	if err := c.acquireLane(ctx, priority); err != nil {
+		return err
 	}
-	c.beginLaneTenure(holder, waitingSince)
-	defer func() {
-		c.endLaneTenure()
-		c.lane <- struct{}{}
-	}()
+	laneTiming.canonicalLaneAcquired()
+	c.beginLaneTenure(holder, priority, waitingSince)
+	defer c.releaseLane()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -809,8 +833,10 @@ func (mi *MultiIndexer) TryRepositoryMutationLanesFor(holder OutputMutationEntry
 }
 
 // tryExclusive is runExclusiveMode's admission without waiting: the batch
-// gate's read side, then the lane, each only if free. holder is recorded as
-// the lane's tenant until the release.
+// gate's read side, then the lane, each only if free. The lane is free only
+// when it is idle with nobody queued, so a try never passes a queued caller.
+// holder is recorded as the lane's tenant, in the background class, until the
+// release.
 func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry) (func(), bool) {
 	c.mu.Lock()
 	if c.closed || c.bareOwner != nil || c.untrackAdmission != nil {
@@ -824,19 +850,19 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		c.finishWork()
 		return nil, false
 	}
-	select {
-	case <-c.lane:
-	default:
+	c.mu.Lock()
+	if !c.tryTakeLaneLocked() {
+		c.mu.Unlock()
 		if gate != nil {
 			gate.RUnlock()
 		}
 		c.finishWork()
 		return nil, false
 	}
-	c.beginLaneTenure(holder, time.Time{})
+	c.beginLaneTenureLocked(holder, repositoryLaneBackground, time.Time{})
+	c.mu.Unlock()
 	return func() {
-		c.endLaneTenure()
-		c.lane <- struct{}{}
+		c.releaseLane()
 		if gate != nil {
 			gate.RUnlock()
 		}

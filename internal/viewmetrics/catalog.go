@@ -89,12 +89,18 @@ const (
 
 	// RepositoryLaneWaitSeconds is how long a blocking admission waited for a
 	// repository's mutation lane, and RepositoryLaneHoldSeconds how long each
-	// tenant then held it, both by lane class. Their _buckets_total series are
-	// the histograms the status payload reads each p95 off.
+	// tenant then held it, both by lane class: the class the tenant was
+	// admitted at, not its holder name. Their _buckets_total series are the
+	// histograms the status payload reads each p95 off.
 	RepositoryLaneWaitSeconds      = "views_repository_lane_wait_seconds"
 	RepositoryLaneWaitBucketsTotal = "views_repository_lane_wait_buckets_total"
 	RepositoryLaneHoldSeconds      = "views_repository_lane_hold_seconds"
 	RepositoryLaneHoldBucketsTotal = "views_repository_lane_hold_buckets_total"
+	// RepositoryLanePriorityTotal counts lane grants the priority rule
+	// decided: bypass, an interactive waiter granted ahead of at least one
+	// queued background waiter; aged, the one grant a background waiter gets
+	// after waiting past the aging bound while interactive waiters queue.
+	RepositoryLanePriorityTotal = "views_repository_lane_priority_total"
 	// Coordinators is how many checkout coordinators the registry holds. A
 	// coordinator a transition is driving a rebuild with is running and not
 	// registered; the administrative surfaces count those, this level does not.
@@ -556,12 +562,21 @@ const (
 	RouteWaitError     = "error"
 )
 
-// Repository lane classes. Interactive is the point patch every primary edit
-// takes; background is every other tenant — coalesced reconciles, deferred
-// passes, topology, enrichment and janitors.
+// Repository lane classes: the class a tenant was admitted at. Interactive
+// is work an edit waits on — the point patch, or the coalesced set, of a
+// generation an MCP edit ticket owns, and a reconcile pass carrying a source
+// edit. Background is every other tenant: external file events, directory
+// scans, coalesced reconciles, deferred passes, Git finalize, contract
+// baseline and repair, topology, enrichment and janitors.
 const (
 	LaneClassInteractive = "interactive"
 	LaneClassBackground  = "background"
+)
+
+// Repository lane priority outcomes (RepositoryLanePriorityTotal).
+const (
+	LanePriorityBypass = "bypass"
+	LanePriorityAged   = "aged"
 )
 
 // Build slots.
@@ -792,6 +807,9 @@ var catalog = map[string]spec{
 	RepositoryLaneWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
 	RepositoryLaneHoldSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneHoldBucketsTotal},
 	RepositoryLaneHoldBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
+	RepositoryLanePriorityTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{LanePriorityBypass, LanePriorityAged}},
+	}},
 
 	Coordinators: {kind: kindGauge},
 
