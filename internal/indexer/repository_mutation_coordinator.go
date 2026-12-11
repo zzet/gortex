@@ -23,6 +23,44 @@ const repositoryMutationPathCap = 2048
 
 var errRepositoryMutationCoordinatorClosed = errors.New("repository mutation coordinator is closed")
 
+// IsPreMutationLoadError reports that a TrackRepoCtx or ReconcileRepoCtx was
+// refused because its repository mutation lane was closed, as it is while an
+// untrack cleanup of that prefix is pending. The lane returns that refusal at
+// admission, before the load's mutation body runs, and neither load writes
+// graph rows before admission, so the refused load wrote nothing. The lane's
+// other admission refusals (an untrack in progress, a bare-root owner) also
+// write nothing but are deliberately not matched; every other failure may
+// follow partial writes and is not matched either, including one joined with
+// the refusal: errors.Is alone would match that join.
+func IsPreMutationLoadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !IsPreMutationLoadError(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return IsPreMutationLoadError(wrapped.Unwrap())
+	}
+	return err == errRepositoryMutationCoordinatorClosed
+}
+
+// CloseRepositoryMutationAdmissionForTest closes the mutation lane of
+// repoPrefix as a pending untrack cleanup does, so a later load of that prefix
+// is refused at admission.
+func (mi *MultiIndexer) CloseRepositoryMutationAdmissionForTest(repoPrefix string) {
+	mi.repositoryMutationCoordinator(repoPrefix).closeAdmission()
+}
+
 type repositoryMutationExecutor func(paths []string) (*IndexResult, error)
 
 type repositoryMutationScope struct {

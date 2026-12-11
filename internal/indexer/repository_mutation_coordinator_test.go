@@ -817,3 +817,42 @@ func TestConcurrentUntrackRepoLeavesFreshRetrackLaneOpen(t *testing.T) {
 		t.Fatalf("fresh retrack lane rejected mutation: %v", err)
 	}
 }
+
+// IsPreMutationLoadError matches the closed lane's admission refusal however
+// it is wrapped, and nothing that may follow a partial write: not another
+// failure, not the cleanup-pending error the untrack saga returns after
+// retiring payload, and not a refusal joined with another failure. The
+// lane's other admission refusals are left out on purpose.
+func TestIsPreMutationLoadErrorMatchesOnlyAClosedLaneRefusal(t *testing.T) {
+	lane := newRepositoryMutationCoordinator(func([]string) (*IndexResult, error) { return nil, nil })
+	lane.closeAdmission()
+	refusal := lane.runExclusive(context.Background(), func() error {
+		t.Fatal("a closed lane ran its mutation body")
+		return nil
+	})
+	if refusal == nil {
+		t.Fatal("a closed lane admitted a mutation")
+	}
+	other := errors.New("disk full")
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"closed lane refusal", refusal, true},
+		{"wrapped refusal", fmt.Errorf("track a: %w", refusal), true},
+		{"twice-wrapped refusal", fmt.Errorf("warmup: %w", fmt.Errorf("track a: %w", refusal)), true},
+		{"join of refusals", errors.Join(refusal, fmt.Errorf("track b: %w", refusal)), true},
+		{"nil", nil, false},
+		{"unrelated failure", other, false},
+		{"refusal joined with another failure", errors.Join(refusal, other), false},
+		{"refusal and failure in one wrap", fmt.Errorf("%w: %w", refusal, other), false},
+		{"cleanup pending", fmt.Errorf("%w: graph g", ErrRepositoryCleanupPending), false},
+		{"untrack in progress, deliberately not matched", errRepositoryUntrackInProgress, false},
+		{"refusal text without the error", errors.New(refusal.Error()), false},
+	} {
+		if got := IsPreMutationLoadError(tc.err); got != tc.want {
+			t.Errorf("%s: IsPreMutationLoadError(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
