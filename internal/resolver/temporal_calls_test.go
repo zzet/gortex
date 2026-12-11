@@ -933,3 +933,34 @@ func TestBuildConstDerefMap_AliasesFollowTheAmbiguityRule(t *testing.T) {
 		assert.Equal(t, "a", got["X"])
 	})
 }
+
+// TestBuildConstDerefMap_JavaConstantsFollowTheAmbiguityRule: two Java
+// `static final String` constants sharing a name give the name no value when
+// their literals differ, whatever order the store yields them in, and keep it
+// when they agree.
+func TestBuildConstDerefMap_JavaConstantsFollowTheAmbiguityRule(t *testing.T) {
+	javaConst := func(file, val string) *graph.Node {
+		return &graph.Node{
+			ID: file + "::WF", Kind: graph.KindField, Name: "WF",
+			FilePath: file, Language: "java", Meta: map[string]any{"value": val},
+		}
+	}
+	build := func(nodes ...*graph.Node) graph.Store {
+		g := graph.New()
+		for _, n := range nodes {
+			g.AddNode(n)
+		}
+		return g
+	}
+
+	t.Run("different values drop the name in either order", func(t *testing.T) {
+		a, b := javaConst("A.java", "a"), javaConst("B.java", "b")
+		assert.NotContains(t, buildConstDerefMap(build(a, b), []string{"WF"}), "WF")
+		assert.NotContains(t, buildConstDerefMap(build(b, a), []string{"WF"}), "WF")
+	})
+
+	t.Run("same value twice still dereferences", func(t *testing.T) {
+		got := buildConstDerefMap(build(javaConst("A.java", "a"), javaConst("B.java", "a")), []string{"WF"})
+		assert.Equal(t, "a", got["WF"])
+	})
+}
