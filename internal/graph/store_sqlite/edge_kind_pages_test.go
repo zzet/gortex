@@ -272,7 +272,7 @@ func TestEdgeKindReadersFallBackWhenTheKindGenerationIndexIsGone(t *testing.T) {
 						})
 					})
 					require.Equal(t, edgeKindPagesWant(h), got)
-					if (when == "before_the_call" && !(h.analysisPaged && reader.name == "EdgesLightSeq")) || (when == "between_pages" && reader.name != "AllEdgesLight") {
+					if (when == "before_the_call" && (!h.analysisPaged || reader.name != "EdgesLightSeq")) || (when == "between_pages" && reader.name != "AllEdgesLight") {
 						require.Equal(t, lazyIndexUnknown, s.kindGenerationIndex.Load(), "the reader did not forget the dropped index")
 					}
 					s.forgetKindGenerationIndex()
