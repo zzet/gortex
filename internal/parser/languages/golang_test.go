@@ -1221,3 +1221,36 @@ func (*Indexed[K, V]) Reset() {}
 	}
 	assert.True(t, typeNames["cache.go::Indexed"], "type node is minted bare")
 }
+
+// A type inside a grouped `type ( ... )` block spans its own spec, not the
+// whole block, and a single declaration keeps its own lines.
+func TestGoExtractor_GroupedTypeSpecLines(t *testing.T) {
+	src := []byte("package api\n" + // 1
+		"\n" + // 2
+		"type (\n" + // 3
+		"\tStatus string\n" + // 4
+		"\t// Req is a request.\n" + // 5
+		"\tReq struct {\n" + // 6
+		"\t\tA int `json:\"a\"`\n" + // 7
+		"\t}\n" + // 8
+		"\tAlias = Req\n" + // 9
+		"\tResp struct {\n" + // 10
+		"\t\tB int `json:\"b\"`\n" + // 11
+		"\t}\n" + // 12
+		")\n" + // 13
+		"\n" + // 14
+		"type Single struct {\n" + // 15
+		"\tC int\n" + // 16
+		"}\n") // 17
+	result, err := NewGoExtractor().Extract("api/x.go", src)
+	require.NoError(t, err)
+
+	for name, want := range map[string][2]int{
+		"Status": {4, 4}, "Req": {6, 8}, "Alias": {9, 9}, "Resp": {10, 12}, "Single": {15, 17},
+	} {
+		n := nodeByName(result.Nodes, name)
+		require.NotNil(t, n, name)
+		assert.Equal(t, want, [2]int{n.StartLine, n.EndLine}, name)
+	}
+	assert.Equal(t, "Req is a request.", nodeByName(result.Nodes, "Req").Meta["doc"])
+}

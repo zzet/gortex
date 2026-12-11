@@ -1651,13 +1651,46 @@ func parseLastReturnTypeForError(result string) string {
 // emitTypeDecl handles the generic `type X <body>` form. The body node
 // discriminates struct vs interface vs named primitive — interfaces
 // carry their method-signature set in Meta for structural inference.
+// goTypeSpecDef returns the node a type's lines and doc comment come from.
+// A single `type X ...` declaration uses the declaration itself. In a
+// grouped `type ( ... )` block it is the type's own spec (the parent of the
+// name), so each type spans only its own lines instead of the whole block.
+func goTypeSpecDef(decl, name *parser.CapturedNode) *parser.CapturedNode {
+	if decl == nil || decl.Node == nil || name == nil || name.Node == nil {
+		return decl
+	}
+	spec := name.Node.Parent()
+	if spec == nil || spec.Parent() == nil || spec.Type() == "type_declaration" {
+		return decl
+	}
+	grouped := false
+	list := spec.Parent()
+	for i := 0; i < int(list.ChildCount()); i++ {
+		if list.Child(i).Type() == "(" {
+			grouped = true
+			break
+		}
+	}
+	if !grouped {
+		return decl
+	}
+	return &parser.CapturedNode{
+		Text:      decl.Text,
+		StartLine: int(spec.StartPoint().Row),
+		EndLine:   int(spec.EndPoint().Row),
+		StartCol:  int(spec.StartPoint().Column),
+		EndCol:    int(spec.EndPoint().Column),
+		Node:      spec,
+	}
+}
+
 func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	name := m.Captures["typedef.name"].Text
 	if seen[name] {
 		return
 	}
 	seen[name] = true
-	def := m.Captures["typedef.def"]
+	def := goTypeSpecDef(m.Captures["typedef.def"], m.Captures["typedef.name"])
 	body := m.Captures["typedef.body"]
 	id := filePath + "::" + name
 
@@ -1908,7 +1941,7 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 		return
 	}
 	seen[name] = true
-	def := m.Captures["alias.def"]
+	def := goTypeSpecDef(m.Captures["alias.def"], m.Captures["alias.name"])
 	id := filePath + "::" + name
 	node := &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
