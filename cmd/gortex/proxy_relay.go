@@ -712,7 +712,13 @@ func (s *proxyRelayState) completeRequest(pending *proxyPendingRequest, response
 	switch {
 	case pending.planningToggle:
 		if proxyToolCallSucceeded(response) {
-			s.planning = append([]byte(nil), pending.frame...)
+			if proxyPlanningToggleEditing(pending.frame) {
+				// A new daemon instance starts in editing mode: there is
+				// nothing to replay and nothing a restart can lose.
+				s.planning = nil
+			} else {
+				s.planning = append([]byte(nil), pending.frame...)
+			}
 			s.stateGen++
 		}
 	case proxySessionStateTool(pending.effectTool):
@@ -1598,6 +1604,31 @@ func appendProxyResetNote(response []byte, note string) ([]byte, bool) {
 		return nil, false
 	}
 	return append(out, '\n'), true
+}
+
+// proxyPlanningToggleEditing reports whether a planning-mode toggle switches
+// to editing mode. The mode is read where the daemon reads it: the call's
+// mode argument, or for the session facade the nested arguments object.
+func proxyPlanningToggleEditing(frame []byte) bool {
+	var envelope struct {
+		Params struct {
+			Arguments struct {
+				Mode      string `json:"mode"`
+				Arguments struct {
+					Mode string `json:"mode"`
+				} `json:"arguments"`
+			} `json:"arguments"`
+		} `json:"params"`
+	}
+	// A field of an unexpected type is left empty; an unknown mode keeps the
+	// toggle, which the daemon then judges.
+	_ = json.Unmarshal(frame, &envelope)
+	mode := envelope.Params.Arguments.Mode
+	if mode == "" {
+		mode = envelope.Params.Arguments.Arguments.Mode
+	}
+	planning, known := gortexmcp.ParsePlanningMode(mode)
+	return known && !planning
 }
 
 // proxyRequestID returns a request's id and the id's canonical key.

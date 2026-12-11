@@ -814,3 +814,53 @@ func TestRelayDisconnectedRequestsKickTheDialerOncePerBackoff(t *testing.T) {
 		t.Fatalf("dials = %d, want 2: the first attempt and one kick", got)
 	}
 }
+
+// A host whose last planning-mode toggle switched to editing has nothing to
+// restore: a new daemon instance starts in editing mode. The toggle is not
+// replayed, planning mode is not reported lost, and the first write is not
+// fenced.
+func TestRelayEditingToggleIsNotReplayed(t *testing.T) {
+	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+	restarted, daemonB := newTestProxyDaemon(t, "daemon-b")
+	queue := &testDialQueue{}
+	relay := startTestRelay(t, initial, queue.dial, testProxyTimings())
+
+	relay.send(t, testInitializeFrame)
+	daemonA.reply(t, daemonA.next(t), `{"protocolVersion":"2025-06-18"}`)
+	requireTestResult(t, relay.next(t), "1")
+	relay.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	daemonA.next(t)
+	for i, mode := range []string{"planning", "editing"} {
+		id := strconv.Itoa(i + 2)
+		relay.send(t, `{"jsonrpc":"2.0","id":`+id+`,"method":"tools/call","params":{"name":"set_planning_mode","arguments":{"mode":"`+mode+`"}}}`)
+		daemonA.reply(t, daemonA.next(t), `{"content":[]}`)
+		requireTestResult(t, relay.next(t), id)
+	}
+
+	queue.push(restarted)
+	daemonA.stop()
+	restore := daemonB.next(t)
+	daemonB.reply(t, restore, `{"protocolVersion":"2025-06-18"}`)
+	if got := daemonB.next(t); !jsonFrameMethod(got, "notifications/initialized") {
+		t.Fatalf("second restore frame = %s, want notifications/initialized", got)
+	}
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/message") {
+		t.Fatalf("expected the reset message, got %s", got)
+	}
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/tools/list_changed") {
+		t.Fatalf("expected tools/list_changed, got %s", got)
+	}
+
+	relay.send(t, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"edit","arguments":{"operation":"file"}}}`)
+	request := daemonB.next(t)
+	if !testFrameHasID(request, "4") {
+		t.Fatalf("frame after the restore = %s, want the write; no toggle replay and no fence", request)
+	}
+	daemonB.reply(t, request, `{"content":[]}`)
+	response := relay.next(t)
+	requireTestResult(t, response, "4")
+	texts := testResultTexts(t, response)
+	if len(texts) == 0 || strings.Contains(texts[len(texts)-1], "lost:") || strings.Contains(texts[len(texts)-1], "restored:") {
+		t.Fatalf("restart note = %q, want neither lost nor restored state", texts)
+	}
+}
