@@ -379,6 +379,16 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 	}
 	defer finishWrites()
+	// The reads below decide the delete. A re-index in flight can hide a
+	// reference from them (safe_delete_reindex_gate.go): take them with none
+	// in flight, and write nothing if one began or ended while they ran.
+	quiet, refusal, err := s.quietReindexSnapshot(ctx, relationWaitDeadline(ctx, takeRequestFreshness(&req)))
+	if err != nil {
+		return nil, err
+	}
+	if refusal != nil {
+		return refusal, nil
+	}
 	currentNode := g.GetNode(id)
 	if currentNode == nil || currentNode.FilePath != node.FilePath {
 		return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "the selected declaration changed while acquiring the complete source frontier; request a new plan"})
@@ -403,6 +413,21 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			}
 		}
 	}
+	// A reference a re-index parked off the target or a cascade member is
+	// not an incoming edge of it until resolution binds it again. force
+	// overrides it like any other reference.
+	if !force {
+		deleting := []*graph.Node{currentNode}
+		for _, item := range pending[1:] {
+			deleting = append(deleting, item.node)
+		}
+		if parked := s.parkedReferences(deleting); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
+	}
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
 	if len(propagationPlan) > 0 {
 		// Original provisional rows stay manual. Compare exact graph-derived
 		// occurrences and accepted source identities before the first write.
@@ -415,6 +440,10 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 		if !reflect.DeepEqual(originalGraphPlan, currentPlan) {
 			return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "caller occurrences or accepted bytes changed while acquiring the complete source frontier; request a new plan"})
+		}
+		// The plan read the caller files' occurrences too.
+		if !quiet.unchanged() {
+			return reindexInFlightRefusal(), nil
 		}
 		var callerWrites []committedSourceMutation
 		var propagationErr error

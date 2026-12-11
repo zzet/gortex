@@ -102,6 +102,9 @@ func Validate(reg *Registry, lookup ShapeLookup) []ContractIssue {
 		// Orphan cases — easy.
 		if len(providers) == 0 {
 			for _, c := range consumers {
+				if isOptionalConsumer(c) {
+					continue
+				}
 				out = append(out, ContractIssue{
 					ContractID: id,
 					Kind:       IssueOrphanConsumer,
@@ -114,6 +117,9 @@ func Validate(reg *Registry, lookup ShapeLookup) []ContractIssue {
 		}
 		if len(consumers) == 0 {
 			for _, c := range providers {
+				if isOptionalProvider(c) {
+					continue
+				}
 				out = append(out, ContractIssue{
 					ContractID: id,
 					Kind:       IssueOrphanProvider,

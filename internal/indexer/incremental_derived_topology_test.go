@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -161,4 +162,39 @@ func TestRunIncrementalDerivedPassesCanceledWhileQueuedSkipsTopologyAndGlobalWor
 	}
 	require.Equal(t, before, reach.BuildCounter(), "canceled queued work entered the topology transaction")
 	require.Zero(t, store.checkpoints.Load(), "canceled queued work entered global passes")
+}
+
+// A startup resolve retry runs after the watchers start, so it queues behind
+// an admitted mutation batch exactly as the incremental derived wrapper does.
+func TestRetryStartupResolveTakesBatchWriteGate(t *testing.T) {
+	for _, master := range []bool{false, true} {
+		t.Run(fmt.Sprintf("master=%v", master), func(t *testing.T) {
+			mi := newIncrementalDerivedTestMultiIndexer(graph.New())
+			mi.batchMutationGate.RLock()
+			gateHeld := true
+			defer func() {
+				if gateHeld {
+					mi.batchMutationGate.RUnlock()
+				}
+			}()
+
+			done := make(chan error, 1)
+			go func() { done <- mi.RetryStartupResolve(context.Background(), master) }()
+			waitForIncrementalDerivedBatchWriter(t, mi)
+			select {
+			case <-done:
+				t.Fatal("startup resolve retry bypassed the batch write gate")
+			default:
+			}
+
+			mi.batchMutationGate.RUnlock()
+			gateHeld = false
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("startup resolve retry did not resume after the batch gate was released")
+			}
+		})
+	}
 }

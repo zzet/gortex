@@ -24,6 +24,8 @@ contracts {action: "check"}      # find mismatches and orphans
 
 Contracts are normalized to canonical IDs (e.g., `http::GET::/api/users/{id}`) and matched across repos to detect orphan providers/consumers and mismatches.
 
+An env-var read with an inline default (`os.getenv("X", d)`, `os.environ.get("X", d)`, `process.env.X ?? d`, `process.env.X || d`) carries `has_default`, and a commented `# X=value` line in a `.env.example`-style template (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `example.env`, ...) declares an optional provider. Both still pair and show in `contracts list`, but `contracts check` does not report them as orphans when unmatched.
+
 ## Temporal edge taxonomy
 
 The Go and Java extractors tag Temporal call sites with a `via` Meta value on the `EdgeCalls` edge (plus `temporal_kind` and `temporal_name`); `ResolveTemporalCalls` rewrites the resolvable ones (`temporal.stub` / `temporal.start`) to the registered handler / workflow node. Because they are ordinary `EdgeCalls`, `find_usages` / `get_callers` / `explain_change_impact` traverse them with no temporal-specific code.

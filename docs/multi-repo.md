@@ -200,6 +200,8 @@ projects:
         ref: opensource
 ```
 
+Gortex adds a `config_id:` line when it creates this file. It lets a running daemon tell a deleted and recreated file from one another command edited, so its tracked repositories survive the recreation; leave it as it is.
+
 The embedded MCP fallback is a machine-level, default-off policy. Enable `mcp.allow_embedded` only in the user-level config; see [Daemon availability and embedded fallback](mcp.md#daemon-availability-and-embedded-fallback). The embedded server is an agent session: its paths stay confined to the indexed repository, and out-of-repository writes or force-tracking need the `gortex` CLI against a daemon.
 
 `synthesize_external_calls: true` (opt-in, default off — set in `.gortex.yaml` or the global config) makes the resolver synthesize placeholder nodes for calls into un-indexed external packages or sibling services, so call-chains keep the external hop instead of terminating at the indexed boundary.
@@ -286,6 +288,7 @@ logged with the number of files dropped.
 
 Environment variables:
 
+- `GORTEX_ONNX_TELEMETRY=1` — permit telemetry from the optional `embeddings_onnx` backend (off by default). Set it in the daemon's environment before starting it. An asserted `DO_NOT_TRACK` still forces off; `GORTEX_TELEMETRY` controls a separate rollup. See [ONNX Runtime telemetry](telemetry.md#onnx-runtime-telemetry).
 - `GORTEX_RECONCILE_INTERVAL` — janitor tick that walks every tracked repo and runs the full-tree `IncrementalReindexPaths` pipeline against disk. Insurance against fsnotify gaps on NFS/SMB mounts, inotify watch-limit exhaustion, or daemon downtime where edits happened offline. Default `1h`; `"0"` or `"off"` disables; otherwise any Go duration string (e.g., `15m`).
 - The daemon also watches each tracked repo's `.git/HEAD`, so branch switches and rebases reconcile incrementally (via `git diff --name-status`) rather than by re-indexing every changed file individually — no configuration needed.
 - `GORTEX_WARMUP_FULL_RETRACK=1` — force every repo through a whole-repo re-track (evict + re-parse every file) on the next warm restart instead of the default scoped reconcile. An escape hatch for when the on-disk change census itself is suspect.
@@ -301,7 +304,7 @@ Environment variables:
 - `GORTEX_TRIGRAM_IDLE_TTL` — how long an unused trigram index is kept before it is dropped (default `10m`, any Go duration string). A repo being actively grepped re-touches its entry on every query, so the TTL only reclaims repos that have gone quiet.
 - `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT` — how long a macOS watcher waits at startup for FSEvents to hand back its own handshake marker, proving the stream is live and its replay has been ordered. Default `5s`; any Go duration string. Raise it if `daemon: some repositories are not being watched` appears on a very large tree or a busy machine. Exceeding it no longer stops the repo from being watched — the watcher continues in a degraded state, backed by the adaptive poller, and reports the reason.
 - `GORTEX_CONTRACT_LINKED_POLICY` — when the daemon spends CPU on contract analysis for linked git worktrees: `idle` (default), `throttled` or `eager`. Overrides `contract_analysis.linked_policy`; see [Contract analysis in linked worktrees](#contract-analysis-in-linked-worktrees).
-- `GORTEX_DAEMON_MEMRELEASE=0` — disable the post-burst heap-to-OS release. By default the daemon calls `debug.FreeOSMemory()` at allocation-burst boundaries (warmup completion, a reconcile-janitor tick that reindexed something, the close of a cold-index window, and a whole-graph analysis pass) so a burst's high-water footprint is returned to the OS promptly instead of pinning resident memory at the peak. It only ever fires at those boundaries, never on a timer.
+- `GORTEX_DAEMON_MEMRELEASE=0` — disable the post-burst heap-to-OS release. By default the daemon calls `debug.FreeOSMemory()` at allocation-burst boundaries (warmup completion, a reconcile-janitor tick that reindexed something, the close of a cold-index window, and a whole-graph analysis pass) so a burst's high-water footprint is returned to the OS promptly instead of pinning resident memory at the peak. It only ever fires at those boundaries, never on a timer. On Linux builds against glibc the same quiet window also runs `malloc_trim(0)`, which returns memory freed by the C side of the process (tree-sitter parse buffers) to the OS; the setting disables that too.
 
 ### When a repository stops being watched
 
@@ -315,7 +318,9 @@ from a graph that stopped advancing. The daemon reports it in three places:
   names the first reason.
 - **Health push.** Subscribers receive a `degraded` readiness phase carrying
   `watch_degraded`, both for a watcher that never started and for one that
-  degraded later.
+  degraded later. The phase keeps the warmup state already reached
+  (`warmup_phase`, `enriched`), so a degradation after warmup does not defer
+  whole-graph analyses again.
 - **Read tools.** `read_file`, `get_symbol_source` and friends attach
   `index_frozen` with the reason, so an agent sees it without polling.
 
@@ -402,6 +407,8 @@ views:
                                  # selection of the view serving it (default 7 days)
   max_cached_generations: 32     # per-graph cap on cached ref-view generations
   max_bytes_per_graph: 5368709120  # per-graph payload budget in bytes (default 5 GiB)
+  superseded_chain_retention: 2    # replaced base chains kept per graph so a revert
+                                   # re-adopts instead of rebuilding (-1 keeps none)
   lazy_worktree_activation: false  # keep a runtime-discovered worktree dormant
                                    # until it is selected, too (default: eager on
                                    # discovery; startup inventory is always dormant)
@@ -409,8 +416,13 @@ views:
 
 Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it
-was published. Language-server enrichment of a routed checkout has its own
-bounds — see [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
+was published. `superseded_chain_retention` is not a ref-view bound: it
+counts the replaced committed-base chains each graph keeps, so a branch that
+moves back to a recent commit re-adopts its base instead of rebuilding it. A
+negative value keeps none, which lets the store shrink sooner at the cost of
+that rebuild; a larger value keeps more of them on disk. Language-server
+enrichment of a routed checkout has its own bounds — see
+[`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
 
 **A view and a checkout at the same commit build separately.** That is by
 design, not a missed cache hit: a checkout's commit layer is keyed per checkout

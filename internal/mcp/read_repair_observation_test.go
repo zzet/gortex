@@ -237,6 +237,7 @@ func TestReadRepairCompletionOnlyFillsPreviouslyMissingIdentity(t *testing.T) {
 
 func TestReadRepairSeesCommittedAdmissionBeforeACKAndSurvivesSuccessClear(t *testing.T) {
 	s := newMutationServer()
+	s.editAckMode = config.EditAckFull
 	s.mutationReindexWait = 30 * time.Second
 	w := &readRepairHeldWatcher{canonicalPublicationWatcher: canonicalPublicationWatcher{hold: true}, enqueued: make(chan struct{})}
 	s.watcher = w

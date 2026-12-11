@@ -219,7 +219,7 @@ func TestGitMetadataTarget(t *testing.T) {
 		"wt/main.go":            false,
 		"commonmetax/config":    false,
 	} {
-		_, got := gitMetadataTarget(filepath.Join(real, filepath.FromSlash(rel)), filepath.Join(real, "wt"))
+		_, got := gitMetadataTarget(resolveWriteGuardPath(filepath.Join(real, filepath.FromSlash(rel))), filepath.Join(real, "wt"))
 		require.Equal(t, want, got, rel)
 	}
 }
@@ -298,7 +298,7 @@ func TestGitDirectoryNeedsARealHEAD(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "HEAD"), []byte(head), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "config"), []byte("[core]\n"), 0o644))
-		_, ok := gitMetadataTarget(filepath.Join(dir, "x"))
+		_, ok := gitMetadataTarget(resolveWriteGuardPath(filepath.Join(dir, "x")))
 		require.True(t, ok, "HEAD %q makes a Git directory", head)
 	}
 }

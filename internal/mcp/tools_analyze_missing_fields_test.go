@@ -125,6 +125,27 @@ func TestMissingFields_NullableFieldSkipped(t *testing.T) {
 	assert.ElementsMatch(t, []string{"B"}, got, "nullable field C not flagged")
 }
 
+// Given an in-repo type T with field Header and a function that builds T
+// and reads a dependency's field Header (go-types external node), when the
+// tool runs, then T.Header is still missing: the external field is not T's.
+func TestMissingFields_ExternalSameNamedFieldDoesNotCount(t *testing.T) {
+	s := seedMissingFieldsFixture(t)
+	s.graph.AddNode(&graph.Node{ID: "pkg.T", Name: "T", Kind: graph.KindType, FilePath: "pkg/t.go"})
+	s.graph.AddNode(&graph.Node{ID: "pkg.T.Header", Name: "Header", Kind: graph.KindField, FilePath: "pkg/t.go"})
+	s.graph.AddEdge(&graph.Edge{From: "pkg.T.Header", To: "pkg.T", Kind: graph.EdgeMemberOf})
+	s.graph.AddNode(&graph.Node{ID: "ext::go:net/http::Request.Header", Name: "Header", Kind: graph.KindField, FilePath: "external::go:net/http"})
+	s.graph.AddNode(&graph.Node{ID: "pkg.build", Name: "build", Kind: graph.KindFunction, FilePath: "pkg/build.go", StartLine: 3})
+	s.graph.AddEdge(&graph.Edge{From: "pkg.build", To: "pkg.T", Kind: graph.EdgeInstantiates})
+	s.graph.AddEdge(&graph.Edge{From: "pkg.build", To: "ext::go:net/http::Request.Header", Kind: graph.EdgeReferences})
+
+	out := callMissingFields(t, s, map[string]any{"type_id": "pkg.T"})
+	sites, _ := out["sites"].([]any)
+	require.Len(t, sites, 1)
+	row := sites[0].(map[string]any)
+	assert.Equal(t, "pkg.build", row["function_id"])
+	assert.Equal(t, []any{"Header"}, row["missing_fields"])
+}
+
 func TestMissingFields_OmitemptyTagSkipped(t *testing.T) {
 	s := seedMissingFieldsFixture(t)
 	nodeC := s.graph.GetNode("pkg.Foo.C")

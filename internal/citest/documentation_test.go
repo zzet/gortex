@@ -22,7 +22,7 @@ func TestDocumentationMixedChangeRetainsGoClosure(t *testing.T) {
 	}
 	mixed.EmptyOK = true
 	mixed.SHA256 = mixed.Seal()
-	target := nativeTarget(t)
+	target := f.useLinuxValidationTarget()
 	if _, err := f.planner.Validate(t.Context(), mixed, target, mixed.Census[target]); err == nil {
 		t.Fatal("nonempty package selection accepted an empty-selection flag")
 	}
@@ -41,7 +41,7 @@ func TestDocumentationOnlySelectionIsExplicitSealedAndValidated(t *testing.T) {
 			t.Fatalf("%s not explicitly empty: %v", target, names)
 		}
 	}
-	target := nativeTarget(t)
+	target := f.useLinuxValidationTarget()
 	if selected, err := f.planner.Validate(t.Context(), m, target, m.Census[target]); err != nil || len(selected) != 0 {
 		t.Fatalf("verified empty selection refused: %v %v", selected, err)
 	}
@@ -136,7 +136,13 @@ func TestDocumentationOverridesAndUnsafeStatusesRemainFull(t *testing.T) {
 			e.Author = "dependabot[bot]"
 		}
 		m, err := f.planner.Plan(t.Context(), e)
-		if err != nil || m.Mode != "full" || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, true) {
+		// A plain push to main is full but not deep: it leaves out only the
+		// macOS watcher race job. Every other override is deep.
+		want := fullRows(t, true)
+		if name == "main" {
+			want--
+		}
+		if err != nil || m.Mode != "full" || m.EmptyOK || m.Deep != (name != "main") || len(m.Matrix.Include) != want {
 			t.Fatalf("%s override ignored: %+v %v", name, m, err)
 		}
 	}
@@ -162,7 +168,7 @@ func TestDocumentationCLIEmitsExplicitEmptyResultGateInputs(t *testing.T) {
 		t.Fatalf("selection CLI: %v: %s", err, &stderr)
 	}
 	data, err := os.ReadFile(output)
-	if err != nil || !strings.Contains(string(data), "mode=affected\nhas_tests=false\nempty_ok=true\nmacos=false\n") {
+	if err != nil || !strings.Contains(string(data), "mode=affected\ndeep=false\nhas_tests=false\nempty_ok=true\nmacos=false\n") {
 		t.Fatalf("result gate did not receive explicit validated empty outputs: %q %v", data, err)
 	}
 }

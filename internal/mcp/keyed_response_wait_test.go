@@ -11,6 +11,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 )
@@ -32,6 +33,7 @@ func keyedReplayResponseHandoff(t *testing.T, mode string) {
 	path := filepath.Join(t.TempDir(), "keyed.txt")
 	require.NoError(t, os.WriteFile(path, []byte("x\n"), 0600))
 	s := newMutationServer()
+	s.editAckMode = config.EditAckFull
 	publication := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
 	s.SetWatcher(mutationTestWatcher{done: publication, generation: 1, scheduled: &scheduled})

@@ -234,7 +234,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		daemon.ClearStopIntent()
 	}
 	if isDaemonRunning() {
-		return fmt.Errorf("daemon already running (socket: %s)", daemon.SocketPath())
+		err := fmt.Errorf("daemon already running (socket: %s)", daemon.SocketPath())
+		if pid, ok := daemon.RunningPID(); ok {
+			err = fmt.Errorf("daemon already running (socket: %s, pid %d) — stop it with `gortex daemon stop`, or use `gortex daemon restart`", daemon.SocketPath(), pid)
+		}
+		if !daemonDetach {
+			logDaemonStartConflict(daemon.LogFilePath(), "socket already held by another daemon", err)
+		}
+		return err
 	}
 	// IsRunning only probes the socket. A daemon that is mid-shutdown — or
 	// one whose socket wedged — still owns the PID file and, crucially, still
@@ -245,7 +252,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// yet (that happens in the serve loop), so this can't false-positive on
 	// the daemon we're in the middle of starting.
 	if pid, ok := daemon.RunningPID(); ok {
-		return fmt.Errorf("daemon already running (pid %d) — stop it with `gortex daemon stop`, or use `gortex daemon restart`", pid)
+		err := fmt.Errorf("daemon already running (pid %d) — stop it with `gortex daemon stop`, or use `gortex daemon restart`", pid)
+		if !daemonDetach {
+			logDaemonStartConflict(daemon.LogFilePath(), "pid file held by another daemon", err)
+		}
+		return err
 	}
 	if daemonDetach && os.Getenv("GORTEX_DAEMON_CHILD") != "1" {
 		return spawnDetachedDaemon(detachedDaemonArgs(cmd.Flags(), daemonStartAcceptedFlags()))
@@ -326,6 +337,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		srv.HTTPAddr, srv.HTTPHandler = httpAddr, httpHandoff
 	}
 	if err := srv.Listen(); err != nil {
+		logger.Error("daemon: failed to bind control socket (another daemon may already hold it)",
+			zap.String("socket", daemon.SocketPath()),
+			zap.Error(err),
+		)
 		startupReporter.Fail(err)
 		return err
 	}
@@ -336,6 +351,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 
 	state, err := buildDaemonStateForStart(logger, startupReporter.ObserveMigration)
 	if err != nil {
+		logger.Error("daemon: startup failed", zap.Error(err))
 		startupReporter.Fail(err)
 		return fmt.Errorf("build daemon state: %w", err)
 	}
@@ -405,6 +421,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer warmupTask.cancel()
 	compactionTask := newDaemonWarmup(cmd.Context())
 	defer compactionTask.cancel()
+	// catchupTask retries a failed startup resolve. It is separate from the
+	// warmup task so the boot compaction, which waits on the warmup, does not
+	// wait on the retry backoff; shutdown cancels and joins it.
+	catchupTask := newDaemonWarmup(cmd.Context())
+	defer catchupTask.cancel()
 	// compactionGate orders the boot compaction before the incremental
 	// reclamation the retirement worker runs after each retirement burst.
 	compactionGate := &daemonCompactionGate{}
@@ -456,6 +477,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		startupReporter.Cancel()
 		warmupTask.cancel()
 		compactionTask.cancel()
+		catchupTask.cancel()
 		contractAnalysis.Cancel()
 		state.shared.BeginSemanticClose()
 		state.shared.BeginBackgroundClose()
@@ -471,6 +493,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// Revoke startup before any join. The completion boundary is also
 		// the watcher handoff barrier: startup cannot attach/publish another
 		// watcher after StopWatcher has finished.
+		// The retry holds the mutation admission gate, so join it before the
+		// watcher stop waits for batches parked behind that gate. It is
+		// already canceled, and a warmup still running cannot start it.
+		joinDaemonTask(catchupTask, "warmup_catchup_retry", logger)
 		stopDaemonWarmup(warmupTask, controller, logger)
 		joinDaemonCompaction(compactionTask, logger)
 		if stopJanitor != nil {
@@ -862,22 +888,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		if ctx.Err() != nil {
 			return
 		}
-		elapsed := time.Since(start)
-		controller.MarkEnriched(elapsed)
-		// The warmup tail is done, so the view builds that were competing with
-		// it are admitted. Every coordinator holding a cycle and every ref-view
-		// build parked on a claim starts here, without being asked again.
-		if ctx.Err() != nil {
-			return
-		}
-		viewBuilds.Open()
-		logger.Info("daemon: enrichment complete", zap.Duration("warmup", elapsed))
-		publishReadinessPhase(state, "enrichment_complete", true, map[string]any{
-			"enriched":       true,
-			"warmup_seconds": int64(elapsed.Seconds()),
-			"warmup_ms":      elapsed.Milliseconds(),
-		})
-		logWarmupSummary(logger, warmup, queryableElapsed, elapsed)
+		publishWarmupCompletion(ctx, state, controller, logger, viewBuilds, warmup, queryableElapsed, time.Since(start))
 		// Audit repo ownership once the graph has settled. Runs here, after
 		// every reconcile and derived pass, so it observes the state the
 		// daemon will actually serve rather than a mid-warmup transient.
@@ -900,6 +911,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			migrationStep()
 		}
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
+		if warmup != nil && warmup.resolveErr != nil {
+			catchupTask.start(func(ctx context.Context) {
+				retryWarmupCatchup(ctx, state, controller, logger, warmup, start, warmupCatchupRetryDelays)
+			})
+		}
 	})
 
 	// Serve returns directly on the signal path. Register this last so startup
@@ -907,6 +923,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// once-guarded backend teardown is reached.
 	defer warmupTask.cancel()
 	defer compactionTask.cancel()
+	defer catchupTask.cancel()
 	<-serveDone
 	// Record a real error before deferred cleanup can complete both receipts.
 	// The watchdog must preserve normal error exit codes if an outer finalizer
@@ -1115,6 +1132,27 @@ func detachedDaemonArgs(changed, accepted *pflag.FlagSet) []string {
 	return out
 }
 
+// detachedDaemonCommand builds the command that starts a detached daemon:
+// exe with args and this process's environment, adjusted for the child. The
+// child re-parses the forwarded flags itself, so nothing has to travel by env
+// except the child marker and SQLite's process-start temp directory, resolved
+// with the stack's own store-path rules. Inherited GORTEX_* overrides keep the
+// precedence they have on a foreground start rather than being re-injected
+// from a flag here — except that an automatic start drops the build trust
+// variables, warning on warn when it does (autostartDaemonEnv).
+func detachedDaemonCommand(exe string, args []string, automatic bool, warn io.Writer) (*exec.Cmd, error) {
+	env, err := detachedDaemonEnv(os.Environ(), daemonBackendPath)
+	if err != nil {
+		return nil, err
+	}
+	if automatic {
+		env = autostartDaemonEnv(env, warn)
+	}
+	child := exec.Command(exe, args...)
+	child.Env = env
+	return child, nil
+}
+
 // spawnDetachedDaemon re-invokes the binary with GORTEX_DAEMON_CHILD=1
 // set, the log redirected to the daemon log file, and the child
 // parented to init. Parent exits as soon as the child has the socket up.
@@ -1126,6 +1164,17 @@ func detachedDaemonArgs(changed, accepted *pflag.FlagSet) []string {
 // historical one-line "[gortex daemon] detached (pid X, log: Y)" message so
 // existing parsers don't break.
 func spawnDetachedDaemon(childArgs []string) error {
+	return spawnDetachedDaemonFn(childArgs, false)
+}
+
+// spawnDetachedDaemonFn is spawnDetachedDaemonFor; swappable in tests, which
+// check which spawns are marked automatic.
+var spawnDetachedDaemonFn = spawnDetachedDaemonFor
+
+// spawnDetachedDaemonFor is spawnDetachedDaemon; automatic marks a daemon
+// Gortex starts on its own (autostart), whose environment loses the build
+// trust variables (autostartDaemonEnv).
+func spawnDetachedDaemonFor(childArgs []string, automatic bool) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
@@ -1138,13 +1187,7 @@ func spawnDetachedDaemon(childArgs []string) error {
 	if err != nil {
 		return fmt.Errorf("open log file: %w", err)
 	}
-	child := exec.Command(exe, append([]string{"daemon", "start"}, childArgs...)...)
-	// The child re-parses the forwarded flags itself, so nothing has to
-	// travel by env except the child marker and SQLite's process-start temp
-	// directory. Resolve that with the stack's own store-path rules.
-	// Inherited GORTEX_* overrides keep the precedence they have on a
-	// foreground start rather than being re-injected from a flag here.
-	child.Env, err = detachedDaemonEnv(os.Environ(), daemonBackendPath)
+	child, err := detachedDaemonCommand(exe, append([]string{"daemon", "start"}, childArgs...), automatic, os.Stderr)
 	if err != nil {
 		_ = logFile.Close()
 		return err
@@ -1942,9 +1985,16 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	case st.Ready && st.IndexDegraded:
 		t.AppendRow(table.Row{"state", fmt.Sprintf("degraded — %d failed files (%d unreadable); queryable", st.FailedFiles, st.UnreadableFiles)})
 	case st.Ready && st.EnrichmentComplete:
+		state := fmt.Sprintf("ready (warmup %s)", formatDuration(time.Duration(st.EnrichSeconds)*time.Second))
+		if st.EnrichmentPartial != "" {
+			state += "; " + st.EnrichmentPartial
+		}
+		t.AppendRow(table.Row{"state", state})
+	case st.Ready && st.WarmupIncomplete:
 		t.AppendRow(table.Row{
 			"state",
-			fmt.Sprintf("ready (warmup %s)", formatDuration(time.Duration(st.EnrichSeconds)*time.Second)),
+			fmt.Sprintf("ready — queryable (warmup %s); warmup incomplete: %s (see the daemon log)",
+				formatDuration(time.Duration(st.WarmupSeconds)*time.Second), warmupIncompleteText(st.WarmupIncompleteReason)),
 		})
 	case st.Ready:
 		t.AppendRow(table.Row{

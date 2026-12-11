@@ -1,0 +1,194 @@
+package mcp
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"sort"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
+)
+
+// A real safe_delete_symbol takes its decisive reads only where a re-index in
+// flight cannot hide a reference:
+//
+//   - no whole-repository re-index is running anywhere, since the caller may
+//     live in that repository (refused at once, naming the repositories);
+//   - no indexer has files half replaced, from the restub that parks their
+//     incoming references to the AddBatch that re-adds them (waited for up
+//     to the relation wait, then refused); and no such window opens or closes
+//     during the reads;
+//   - no reference that was bound to the target or a cascade member is still
+//     parked on an unresolved placeholder waiting for the incoming resolution
+//     to bind it again (refused until it is rebound).
+//
+// Every refusal is retriable and writes nothing.
+
+// reindexIndexers is the server's indexers: the multi-repository indexer's
+// per-repository ones, or the single indexer.
+func (s *Server) reindexIndexers() []*indexer.Indexer {
+	var out []*indexer.Indexer
+	if s.multiIndexer != nil {
+		for _, prefix := range s.multiIndexer.RepoPrefixes() {
+			if idx := s.multiIndexer.GetIndexer(prefix); idx != nil {
+				out = append(out, idx)
+			}
+		}
+	}
+	if s.indexer != nil {
+		out = append(out, s.indexer)
+	}
+	return out
+}
+
+// reindexSnapshot is the sequences of every indexer's windows and of every
+// whole-repository re-index, observed while none was in flight.
+type reindexSnapshot struct {
+	files map[*indexer.Indexer]uint64
+	repos map[repositoryReindexer]uint64
+}
+
+type repositoryReindexer interface {
+	RepositoryReindexState() (uint64, []string)
+}
+
+// unchanged reports whether no window and no whole-repository re-index began
+// or ended since the snapshot.
+func (snapshot reindexSnapshot) unchanged() bool {
+	for idx, seq := range snapshot.files {
+		if now, _ := idx.StructuralReplaceState(); now != seq {
+			return false
+		}
+	}
+	for r, seq := range snapshot.repos {
+		if now, _ := r.RepositoryReindexState(); now != seq {
+			return false
+		}
+	}
+	return true
+}
+
+// safeDeleteReindexWaitHook runs when a delete waits on an open window.
+// Tests use it to end the window at that point.
+var safeDeleteReindexWaitHook func()
+
+// quietReindexSnapshot returns the sequences once nothing is in flight. A
+// whole-repository re-index refuses at once; an open window is waited for
+// until deadline, then refused.
+func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (reindexSnapshot, *mcp.CallToolResult, error) {
+	indexers := s.reindexIndexers()
+	var repoReindexers []repositoryReindexer
+	if s.multiIndexer != nil {
+		repoReindexers = append(repoReindexers, s.multiIndexer)
+	}
+	for _, idx := range indexers {
+		repoReindexers = append(repoReindexers, idx)
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for {
+		snapshot := reindexSnapshot{
+			files: make(map[*indexer.Indexer]uint64, len(indexers)),
+			repos: make(map[repositoryReindexer]uint64, len(repoReindexers)),
+		}
+		var repos []string
+		for _, r := range repoReindexers {
+			seq, inFlight := r.RepositoryReindexState()
+			snapshot.repos[r] = seq
+			repos = append(repos, inFlight...)
+		}
+		if len(repos) > 0 {
+			return snapshot, repositoryReindexRefusal(repos), nil
+		}
+		var busy <-chan struct{}
+		for _, idx := range indexers {
+			seq, idle := idx.StructuralReplaceState()
+			snapshot.files[idx] = seq
+			if busy == nil {
+				busy = idle
+			}
+		}
+		if busy == nil {
+			return snapshot, nil, nil
+		}
+		if hook := safeDeleteReindexWaitHook; hook != nil {
+			hook()
+		}
+		select {
+		case <-busy:
+		case <-timer.C:
+			return snapshot, reindexInFlightRefusal(), nil
+		case <-ctx.Done():
+			return snapshot, nil, ctx.Err()
+		}
+	}
+}
+
+func reindexInFlightRefusal() *mcp.CallToolResult {
+	return metadataTransientResult(ErrCodeFileViewPending,
+		"a file is being re-indexed; references cannot be counted until it is re-added", "reindex_in_flight")
+}
+
+func repositoryReindexRefusal(repos []string) *mcp.CallToolResult {
+	sort.Strings(repos)
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileViewPending,
+		Message:   fmt.Sprintf("repository re-index in flight (%v); references cannot be counted until it finishes", repos),
+		Retriable: true,
+		Data: map[string]any{
+			"reason": "reindex_in_flight", "repositories": repos,
+			"retry_scope": "read_only", "delivery_unknown": false,
+		},
+	})
+}
+
+// maxReportedParked bounds the parked references a refusal lists.
+const maxReportedParked = 20
+
+// parkedReferences returns the references a re-index parked off any of
+// nodes that still wait to be bound again, from every store the server's
+// indexers write: the in-memory ledger, and on a miss the restub stash the
+// edges carry, which also covers a re-index a restart interrupted.
+func (s *Server) parkedReferences(nodes []*graph.Node) []indexer.ParkedReference {
+	stores := []graph.Store{s.graph}
+	for _, idx := range s.reindexIndexers() {
+		stores = append(stores, idx.Graph())
+	}
+	seen := make(map[graph.Store]bool, len(stores))
+	var out []indexer.ParkedReference
+	for _, store := range stores {
+		// Only a pointer store can key the ledger (indexer.ParkedReferences).
+		if store == nil || reflect.TypeOf(store).Kind() != reflect.Pointer || seen[store] {
+			continue
+		}
+		seen[store] = true
+		for _, n := range nodes {
+			parked := indexer.ParkedReferences(store, n.ID)
+			if len(parked) == 0 {
+				parked = indexer.PersistedParkedReferences(store, n, s.multiIndexer.GoModulePath(n.RepoPrefix))
+			}
+			out = append(out, parked...)
+		}
+	}
+	return out
+}
+
+func pendingRebindRefusal(parked []indexer.ParkedReference) *mcp.CallToolResult {
+	sites := make([]map[string]any, 0, min(len(parked), maxReportedParked))
+	for _, ref := range parked[:min(len(parked), maxReportedParked)] {
+		sites = append(sites, map[string]any{"from_id": ref.FromID, "kind": string(ref.Kind), "file_path": ref.FilePath, "line": ref.Line})
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileViewPending,
+		Message:   fmt.Sprintf("%d reference(s) a re-index parked are not bound again yet; retry once resolution catches up", len(parked)),
+		Retriable: true,
+		Data: map[string]any{
+			"reason": "references_pending_rebind", "parked_count": len(parked), "parked": sites,
+			"retry_scope": "read_only", "delivery_unknown": false,
+		},
+	})
+}

@@ -99,9 +99,11 @@ func (b *parseSidecarBatch) persist(payload compactSidecarPayload) {
 // resetShadowCloneCorpus runs before the first node-drain write. SQLite's
 // AddBatch extracts pending raw clone rows from those nodes; resetting after
 // that drain would delete them when the shadow deferred clone finalization.
+// The reset also clears the initialization marker; markShadowCloneCorpus
+// restores it once the drain has succeeded.
 func resetShadowCloneCorpus(disk graph.Store, repoPrefix string) error {
 	if writer, ok := disk.(graph.CloneCorpusRepoReplacer); ok {
-		if err := writer.ReplaceCloneCorpus(repoPrefix, nil); err != nil {
+		if err := writer.ResetCloneCorpus(repoPrefix); err != nil {
 			return fmt.Errorf("reset clone corpus: %w", err)
 		}
 	}
@@ -127,7 +129,21 @@ func persistShadowCompactSidecars(
 			return fmt.Errorf("reset constant values: %w", err)
 		}
 	}
-	return appendShadowCompactSidecars(shadow, disk, repoPrefix)
+	if err := appendShadowCompactSidecars(shadow, disk, repoPrefix); err != nil {
+		return err
+	}
+	return markShadowCloneCorpus(disk, repoPrefix)
+}
+
+// markShadowCloneCorpus records that a full drain after resetShadowCloneCorpus
+// completed, so clone detection may trust the corpus even when it is empty.
+func markShadowCloneCorpus(disk graph.Store, repoPrefix string) error {
+	if state, ok := disk.(graph.CloneCorpusInitialization); ok {
+		if err := state.MarkCloneCorpusInitialized(repoPrefix); err != nil {
+			return fmt.Errorf("mark clone corpus initialized: %w", err)
+		}
+	}
+	return nil
 }
 
 // persistShadowCompactSidecarChunk appends one bounded streaming shadow to the

@@ -13,6 +13,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
@@ -107,7 +108,7 @@ func TestPrimaryMutationReceiptWaitSuspendsWriteIntent(t *testing.T) {
 			permit := make(chan struct{})
 			unpark := sync.OnceFunc(func() { close(permit) })
 			ctx, cancel, intent, w, released, complete := primaryPublicationIntentFixture(t, permit, path)
-			s := &Server{watcher: w, mutationReindexWait: 500 * time.Millisecond}
+			s := &Server{editAckMode: config.EditAckFull, watcher: w, mutationReindexWait: 500 * time.Millisecond}
 			done := make(chan struct{})
 			var outcome mutationReindexOutcome
 			go func() {

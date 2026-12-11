@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,11 +24,11 @@ import (
 //     target name — so the pass's node enumeration sees them;
 //   - every node the changed nodes share an edge with (endpoints).
 //
-// Each synthesizer declares which of them it needs, and the run's seed loads
-// each part once, on the first pass that asks for it, with no row cap: a
-// part is exactly the rows its declaration names, so a change touching a
-// widely-referenced file pays for the incoming rows only when a pass that
-// re-decides them runs, and for no name or endpoint read a pass does not use.
+// Each synthesizer declares which of them it needs. The run's seed caches
+// incoming rows from outside the changed nodes, endpoints and named nodes on
+// first use, with no row cap. Source-owned edges stream from the file projection
+// for candidate gates and name extraction; only their join tokens survive name
+// extraction. A change pays for no name or endpoint read a pass does not use.
 // A pass sees only its own declared parts plus the files' own nodes, so one
 // pass's declaration never widens another pass's candidates.
 //
@@ -39,9 +40,11 @@ import (
 
 // frameworkSeedDeclaration is what one synthesizer needs from the change.
 type frameworkSeedDeclaration struct {
+	// name is the pass the declaration belongs to, set by frameworkSynthSeedDeclarationFor.
+	name string
 	// legacy selects the bounded shared seed (see above).
 	legacy bool
-	// incoming lists the edge kinds of rows recorded outside the changed
+	// incoming lists the edge kinds of rows sourced outside the changed
 	// files that point at one of their nodes and that the pass enumerates as
 	// candidates.
 	incoming []graph.EdgeKind
@@ -241,6 +244,7 @@ func frameworkSynthSeedDeclarationFor(name string) frameworkSeedDeclaration {
 	if !ok {
 		panic("framework synthesizer has no seed declaration: " + name)
 	}
+	decl.name = name
 	return decl
 }
 
@@ -274,7 +278,7 @@ func (d frameworkSeedDeclaration) needsNodes() bool {
 }
 
 // frameworkDeclaredSeed is one scoped run's seed: the changed files' nodes,
-// read at construction, and the declared parts, each read once on first use.
+// read at construction, and the cached incoming, endpoint and named-node parts.
 // Views handed to passes share its outputs overlay.
 type frameworkDeclaredSeed struct {
 	store   graph.Store
@@ -287,7 +291,10 @@ type frameworkDeclaredSeed struct {
 	incomingRead bool
 	incoming     map[graph.EdgeKind][]*graph.Edge
 
-	fileEdges map[graph.EdgeKind][]*graph.Edge
+	// fused holds, per pass, the join tokens its candidate gate already
+	// extracted from a streamed kind, so name extraction need not stream it again.
+	fused map[string]map[graph.EdgeKind]map[string]struct{}
+	gates map[graph.EdgeKind]frameworkGateKind
 
 	endpointsRead bool
 	endpoints     map[string]*graph.Node
@@ -311,7 +318,6 @@ func newFrameworkDeclaredSeed(store graph.Store, repos map[string]bool, filePath
 			removed: make(map[graph.EdgeIdentity]struct{}),
 		},
 		fileNodes: make(map[string]*graph.Node),
-		fileEdges: make(map[graph.EdgeKind][]*graph.Edge),
 		names:     make(map[string][]*graph.Node),
 	}
 	if store != nil && len(d.scope.filePaths) > 0 {
@@ -395,15 +401,15 @@ func (d *frameworkDeclaredSeed) legacySeed() *frameworkScopedSeed {
 	return d.legacy
 }
 
-// incomingOf returns the rows recorded outside the changed files that point
+// incomingOf returns the rows sourced outside the changed files that point
 // at one of their nodes, of one kind. The incident read runs once per run.
 func (d *frameworkDeclaredSeed) incomingOf(kind graph.EdgeKind) []*graph.Edge {
 	d.readIncoming()
 	return d.incoming[kind]
 }
 
-// readIncoming runs the incident read: every row into a changed node, by
-// kind.
+// readIncoming reads every kind into the changed nodes once, retaining only
+// outside-source rows. The source-owned file projection serves the rest.
 func (d *frameworkDeclaredSeed) readIncoming() {
 	if !d.incomingRead {
 		d.incomingRead = true
@@ -416,37 +422,16 @@ func (d *frameworkDeclaredSeed) readIncoming() {
 					if edge == nil {
 						continue
 					}
-					d.incoming[edge.Kind] = append(d.incoming[edge.Kind], edge)
 					d.rows++
+					if _, own := d.fileNodes[edge.From]; own {
+						continue // already served by the source-owned file projection
+					}
+					d.incoming[edge.Kind] = append(d.incoming[edge.Kind], edge)
 				}
 			}
 		}
 		d.elapsed += time.Since(started)
 	}
-}
-
-// fileEdgesOf returns the edges out of the changed nodes of one kind, as the
-// scoped projection the pass itself reads serves them.
-func (d *frameworkDeclaredSeed) fileEdgesOf(kind graph.EdgeKind) []*graph.Edge {
-	if edges, ok := d.fileEdges[kind]; ok {
-		return edges
-	}
-	started := time.Now()
-	var edges []*graph.Edge
-	if d.store != nil && len(d.fileIDs) > 0 {
-		for row := range graph.EdgesInScopeSeq(d.store, d.scope.repoPrefixes, d.scope.filePaths, kind) {
-			if row.Edge != nil {
-				edges = append(edges, row.Edge)
-			}
-		}
-	}
-	if edges == nil {
-		edges = []*graph.Edge{}
-	}
-	d.fileEdges[kind] = edges
-	d.rows += len(edges)
-	d.elapsed += time.Since(started)
-	return edges
 }
 
 // endpointNodes returns every node a changed node shares an edge with.
@@ -516,28 +501,25 @@ func (d *frameworkDeclaredSeed) declaredNames(decl frameworkSeedDeclaration) []s
 		}
 	}
 	if decl.nameEdge != nil {
+		note := func(edge *graph.Edge) { decl.noteNameEdge(tokens, edge) }
 		for _, kind := range decl.nameKinds {
-			candidates := d.fileEdgesOf(kind)
-			if decl.declaresIncoming(kind) {
-				candidates = append(append([]*graph.Edge(nil), candidates...), d.incomingOf(kind)...)
+			if got, ok := d.fused[decl.name][kind]; ok {
+				for token := range got {
+					tokens[token] = struct{}{}
+				}
+			} else if d.store != nil && len(d.fileIDs) > 0 {
+				started := time.Now()
+				for row := range graph.EdgesInScopeSeq(d.store, d.scope.repoPrefixes, d.scope.filePaths, kind) {
+					if row.Edge != nil {
+						d.rows++
+						note(row.Edge)
+					}
+				}
+				d.elapsed += time.Since(started)
 			}
-			for _, edge := range candidates {
-				if edge == nil || edge.Meta == nil || !decl.nameEdge(edge) {
-					continue
-				}
-				if graph.IsUnresolvedTarget(edge.To) {
-					addDeclaredFrameworkToken(tokens, graph.UnresolvedName(edge.To))
-				}
-				if decl.nameKeys == nil {
-					for _, value := range edge.Meta {
-						addDeclaredFrameworkToken(tokens, value)
-					}
-					continue
-				}
-				for _, key := range decl.nameKeys {
-					if value, ok := edge.Meta[key]; ok {
-						addDeclaredFrameworkToken(tokens, value)
-					}
+			if decl.declaresIncoming(kind) {
+				for _, edge := range d.incomingOf(kind) {
+					note(edge)
 				}
 			}
 		}
@@ -548,6 +530,27 @@ func (d *frameworkDeclaredSeed) declaredNames(decl frameworkSeedDeclaration) []s
 	}
 	sort.Strings(names)
 	return names
+}
+
+// noteNameEdge adds the join tokens of one edge the declaration names.
+func (decl frameworkSeedDeclaration) noteNameEdge(tokens map[string]struct{}, edge *graph.Edge) {
+	if edge == nil || edge.Meta == nil || !decl.nameEdge(edge) {
+		return
+	}
+	if graph.IsUnresolvedTarget(edge.To) {
+		addDeclaredFrameworkToken(tokens, graph.UnresolvedName(edge.To))
+	}
+	if decl.nameKeys == nil {
+		for _, value := range edge.Meta {
+			addDeclaredFrameworkToken(tokens, value)
+		}
+		return
+	}
+	for _, key := range decl.nameKeys {
+		if value, ok := edge.Meta[key]; ok {
+			addDeclaredFrameworkToken(tokens, value)
+		}
+	}
 }
 
 // namedNodes returns every node carrying one of names, read once per name
@@ -704,9 +707,19 @@ func (d *frameworkDeclaredSeed) passCandidate(name string) (bool, *graph.Edge) {
 		return false, nil
 	}
 	for _, kind := range kinds {
-		for _, edge := range d.fileEdgesOf(kind) {
-			if edge != nil && edge.Meta != nil && selects(edge) {
-				return true, edge
+		if d.store != nil && len(d.fileIDs) > 0 {
+			res := d.gateKind(kind)[name]
+			if res.tokens != nil {
+				if d.fused == nil {
+					d.fused = make(map[string]map[graph.EdgeKind]map[string]struct{})
+				}
+				if d.fused[name] == nil {
+					d.fused[name] = make(map[graph.EdgeKind]map[string]struct{})
+				}
+				d.fused[name][kind] = res.tokens
+			}
+			if res.witness != nil {
+				return true, res.witness
 			}
 		}
 		if decl.declaresIncoming(kind) {
@@ -718,4 +731,81 @@ func (d *frameworkDeclaredSeed) passCandidate(name string) (bool, *graph.Edge) {
 		}
 	}
 	return false, nil
+}
+
+type frameworkGateResult struct {
+	witness *graph.Edge
+	tokens  map[string]struct{}
+}
+
+type frameworkGateKind struct {
+	writes  uint64
+	results map[string]frameworkGateResult
+}
+
+func (o *frameworkScopedOutputs) writeMark() uint64 {
+	if o == nil {
+		return 0
+	}
+	return o.writes
+}
+
+// gateKind streams one kind once for every candidate-gated pass that reads
+// it, keeping only each pass's witness and name tokens. A write through any
+// pass view since the stream invalidates it.
+func (d *frameworkDeclaredSeed) gateKind(kind graph.EdgeKind) map[string]frameworkGateResult {
+	mark := d.outputs.writeMark()
+	if cached, ok := d.gates[kind]; ok && cached.writes == mark {
+		return cached.results
+	}
+	type reader struct {
+		name    string
+		decl    frameworkSeedDeclaration
+		selects func(*graph.Edge) bool
+	}
+	var readers []reader
+	results := make(map[string]frameworkGateResult)
+	for name := range frameworkCandidateGatedPasses {
+		decl := frameworkSynthSeedDeclarationFor(name)
+		selects, kinds := decl.nameEdge, decl.nameKinds
+		if decl.candidateEdge != nil {
+			selects = decl.candidateEdge
+		}
+		if len(decl.candidateKinds) > 0 {
+			kinds = decl.candidateKinds
+		}
+		if decl.legacy || selects == nil || !slices.Contains(kinds, kind) {
+			continue
+		}
+		res := frameworkGateResult{}
+		if decl.nameEdge != nil && slices.Contains(decl.nameKinds, kind) {
+			res.tokens = make(map[string]struct{})
+		}
+		results[name] = res
+		readers = append(readers, reader{name, decl, selects})
+	}
+	started := time.Now()
+	for row := range graph.EdgesInScopeSeq(d.store, d.scope.repoPrefixes, d.scope.filePaths, kind) {
+		edge := row.Edge
+		if edge == nil {
+			continue
+		}
+		d.rows++
+		for _, r := range readers {
+			res := results[r.name]
+			if res.tokens != nil {
+				r.decl.noteNameEdge(res.tokens, edge)
+			}
+			if res.witness == nil && edge.Meta != nil && r.selects(edge) {
+				res.witness = edge
+				results[r.name] = res
+			}
+		}
+	}
+	d.elapsed += time.Since(started)
+	if d.gates == nil {
+		d.gates = make(map[graph.EdgeKind]frameworkGateKind)
+	}
+	d.gates[kind] = frameworkGateKind{writes: mark, results: results}
+	return results
 }

@@ -95,7 +95,7 @@ func TestApplyLSPBuildTrust(t *testing.T) {
 
 // TestConfigLSPBuildTrustCommand drives `gortex config lsp-build-trust`.
 func TestConfigLSPBuildTrustCommand(t *testing.T) {
-	isolateUserConfig(t)
+	cfg := isolateUserConfig(t)
 	repo, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	run := func(args ...string) string {
@@ -105,11 +105,52 @@ func TestConfigLSPBuildTrustCommand(t *testing.T) {
 		require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, args))
 		return out.String()
 	}
-	assert.Contains(t, run("status", repo), ": off")
+	status := run("status", repo)
+	assert.Contains(t, status, ": off")
+	assert.Contains(t, status, cfg, "status prints the user config file it reads")
 	run("project", repo)
 	assert.Contains(t, run("status", repo), ": project")
 	run("off", repo)
 	assert.Contains(t, run("status", repo), ": off")
+}
+
+// TestConfigLSPBuildTrustCommand_IgnoresDaemonConfigFlag verifies that a
+// lsp.build_trust block in a --config server file does not grant trust, that
+// `status` reports the user config path it actually reads, and that modifying
+// trust writes the user config without rewriting the --config file.
+func TestConfigLSPBuildTrustCommand_IgnoresDaemonConfigFlag(t *testing.T) {
+	defaultCfg := isolateUserConfig(t)
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	customCfg := filepath.Join(t.TempDir(), "daemon.yaml")
+	customBody := []byte("index:\n  batch_size: 42\nlsp:\n  build_trust:\n    global: [all]\n    projects:\n      - root: " + repo + "\n")
+	require.NoError(t, os.WriteFile(customCfg, customBody, 0o600))
+
+	prevCfgFile := cfgFile
+	cfgFile = customCfg
+	t.Cleanup(func() { cfgFile = prevCfgFile })
+
+	var out bytes.Buffer
+	configLSPBuildTrustCmd.SetOut(&out)
+	require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, []string{"status", repo}))
+	assert.Contains(t, out.String(), ": off", "trust block in --config file must not count")
+	assert.Contains(t, out.String(), defaultCfg, "status must report the user config file it reads")
+	assert.NotContains(t, out.String(), customCfg)
+
+	out.Reset()
+	configLSPBuildTrustCmd.SetOut(&out)
+	require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, []string{"project", repo}))
+	assert.Contains(t, out.String(), defaultCfg)
+	assert.FileExists(t, defaultCfg)
+
+	afterCustom, err := os.ReadFile(customCfg)
+	require.NoError(t, err)
+	assert.Equal(t, customBody, afterCustom, "--config file must not be rewritten")
+
+	gc, err := config.LoadGlobal(defaultCfg)
+	require.NoError(t, err)
+	assert.Equal(t, config.LSPBuildTrustModeProject, gc.LSPBuildTrustMode(repo))
 }
 
 // TestInitRejectsUnknownLSPBuildTrust: the flag accepts only the three modes.
@@ -171,4 +212,43 @@ func TestInitWizard_UntouchedNarrowSettingIsKept(t *testing.T) {
 	m = pressSpecial(m, tea.KeyEnter)
 	require.True(t, m.confirmed)
 	assert.Empty(t, m.lspTrustPicked, "an untouched pick must not rewrite the setting")
+}
+
+// TestConfigLSPBuildTrustCommand_AfterConfigDeleted: deleting the user config
+// resets build trust even though the daemon's next save writes its roster
+// back, and the command still records trust when the file is missing.
+func TestConfigLSPBuildTrustCommand_AfterConfigDeleted(t *testing.T) {
+	cfg := isolateUserConfig(t)
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	run := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		configLSPBuildTrustCmd.SetOut(&out)
+		require.NoError(t, configLSPBuildTrustCmd.RunE(configLSPBuildTrustCmd, args))
+		return out.String()
+	}
+	run("project", repo)
+	daemon, err := config.LoadGlobal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, daemon.AddRepo(config.RepoEntry{Path: repo}))
+
+	require.NoError(t, os.Remove(cfg))
+	require.NoError(t, daemon.Save())
+	assert.Contains(t, run("status", repo), ": off", "deleting the config turned trust off")
+	gc, err := config.LoadGlobal(cfg)
+	require.NoError(t, err)
+	assert.NotNil(t, gc.FindRepoByPath(repo), "the roster was written back")
+
+	require.NoError(t, os.Remove(cfg))
+	run("project", repo)
+	assert.Contains(t, run("status", repo), ": project", "the command writes trust into a missing file")
+
+	// The daemon's next save keeps its roster in the file the command
+	// recreated, and the trust as the command wrote it.
+	require.NoError(t, daemon.Save())
+	assert.Contains(t, run("status", repo), ": project")
+	gc, err = config.LoadGlobal(cfg)
+	require.NoError(t, err)
+	assert.NotNil(t, gc.FindRepoByPath(repo), "the roster survives the recreated file")
 }

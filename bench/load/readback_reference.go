@@ -31,7 +31,7 @@ var readbackReferenceTools = map[string][]string{
 type readbackReferenceCell struct {
 	Language string `json:"language,omitempty"`
 	Agents   int    `json:"agents"`
-	ACKMode  string `json:"ack_mode"` // "" preserves the production default full.
+	ACKMode  string `json:"ack_mode"` // "" keeps the product default, local.
 	Kind     string `json:"kind"`
 	Tool     string `json:"tool"`
 	Offers   int    `json:"offers"`
@@ -47,8 +47,8 @@ func (c readbackReferenceCell) validate() error {
 	if c.Agents != 1 && c.Agents != 4 && c.Agents != 8 && c.Agents != 16 && c.Agents != 32 {
 		return errors.New("readback reference agents must be 1/4/8/16/32")
 	}
-	if c.ACKMode != "" && c.ACKMode != "local" {
-		return errors.New("reference cells select omitted/default full or explicit local")
+	if c.ACKMode != "" && c.ACKMode != "full" {
+		return errors.New("reference cells select the omitted product default (local) or explicit full")
 	}
 	if c.Offers != readbackReferenceSamples {
 		return errors.New("reference cell fixes exactly 100 offers; never enlarge samples after a failure")

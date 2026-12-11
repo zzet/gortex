@@ -10,6 +10,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/indexer"
 )
 
 func durabilityEventIndex(events []string, prefix string, after int) int {
@@ -24,6 +28,7 @@ func durabilityEventIndex(events []string, prefix string, after int) int {
 func TestAtomicBatchDurabilityOrderAndDirectoryDeduplication(t *testing.T) {
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled})
+	s.editAckMode = config.EditAckFull
 	targetDir := t.TempDir()
 	paths := []string{
 		writeAtomicBatchFixture(t, targetDir, "a.txt", "a0\n"),
@@ -217,6 +222,51 @@ func TestAtomicBatchTerminalManifestFailureRetainsRecoveryBackups(t *testing.T) 
 	}
 }
 
+func TestAtomicBatchCommitJournalWarningSurvivesPublication(t *testing.T) {
+	// Hold the graph ticket open so the reply is pending on every platform;
+	// a pre-completed ticket races its own resolution under a local ACK.
+	done := make(chan indexer.MutationResult, 1)
+	s := newAtomicBatchTestServer(t, mutationTestWatcher{done: done})
+	path := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "old\n")
+	const id = "first-commit-manifest-fails"
+	var injected atomic.Bool
+	s.batchDurabilityOverride = &batchDurabilityOps{writeFile: func(path string, data []byte, mode os.FileMode) error {
+		// Fail only the committed write, the first journal entry after the disk commit.
+		if path == batchManifestPath(id) && strings.Contains(string(data), `"status": "committed"`) && injected.CompareAndSwap(false, true) {
+			return errors.New("injected post-commit journal failure")
+		}
+		return durableAtomicWriteFile(path, data, mode)
+	}}
+	receipt, err := s.runBatchTransaction(t.Context(), []batchEditItem{atomicFileEdit(path, "old", "new")}, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !injected.Load() {
+		t.Fatal("the committed journal write was never attempted")
+	}
+	const warning = "disk committed; terminal journal update failed: injected post-commit journal failure"
+	if receipt.DiskStatus != "committed" || receipt.GraphStatus != "pending" || receipt.Error != warning {
+		t.Fatalf("reply lost the post-commit warning: %+v", receipt)
+	}
+	done <- indexer.MutationResult{RequestedGeneration: 1, AppliedGeneration: 1, Reindexed: true}
+	close(done)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stored, found, err := readBatchManifest(id)
+		if err == nil && found && stored.GraphStatus == "fresh" {
+			if stored.Error != warning {
+				t.Fatalf("final journal lost the warning: %+v", stored)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("final journal never settled: %+v, found=%v, err=%v", stored, found, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.DrainBackground()
+}
+
 func TestAtomicBatchRecoveryConflictRetainsBackup(t *testing.T) {
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
 	path := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "old\n")
@@ -227,7 +277,7 @@ func TestAtomicBatchRecoveryConflictRetainsBackup(t *testing.T) {
 	}
 
 	restarted := &Server{watcher: mutationTestWatcher{}, session: newSessionState()}
-	receipt, err := restarted.batchTransactionStatus(context.Background(), transactionID)
+	receipt, err := restarted.runBatchTransaction(context.Background(), []batchEditItem{atomicFileEdit(path, "old\n", "new\n")}, transactionID)
 	if err != nil {
 		t.Fatal(err)
 	}

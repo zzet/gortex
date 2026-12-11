@@ -37,7 +37,23 @@ const (
 	helperExitClean      = "exit-clean"
 	helperTranscriptEnv  = "GORTEX_LSP_SUBPROCESS_TRANSCRIPT"
 	helperReadyEnv       = "GORTEX_LSP_SUBPROCESS_READY"
+	// helperInitOptionsEnv names a file the LSP helper modes append each
+	// initialize request's initializationOptions to, one JSON value a line.
+	helperInitOptionsEnv = "GORTEX_LSP_SUBPROCESS_INIT_OPTIONS"
 )
+
+// appendLine appends line and a newline to the file at path.
+func appendLine(path, line string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := fmt.Fprintln(f, line)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
+}
 
 // helperArgs is the argv that re-runs this binary as the helper process.
 // The trailing "--" keeps any further arguments away from the test flags.

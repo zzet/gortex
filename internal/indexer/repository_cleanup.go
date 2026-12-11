@@ -294,7 +294,7 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 			return err
 		}
 	}
-	l.detachWatcherContext(ctx, state.identity.RepoPrefix)
+	_ = l.detachWatcherContext(ctx, state.identity.RepoPrefix)
 	finalize := l.repositoryConfigFinalizer(state.identity.RootPath, state.cause)
 	_, _, err = l.mi.purgeRepoForCleanup(ctx, state.identity.RepoPrefix, finalize)
 	if l.mi.GetMetadata(state.identity.RepoPrefix) == nil {
