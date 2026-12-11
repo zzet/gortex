@@ -2608,6 +2608,16 @@ func (mi *MultiIndexer) runDeferredEnrichPoolErr(ctx context.Context, indexers [
 	}()
 	var failures []error
 	runOne := func(lane int, idx *Indexer) {
+		// A repository reached after the warmup was cancelled does not
+		// start: its pass is reported as stopped, and its pending marker
+		// stays set for the next warmup.
+		if ctx != nil && ctx.Err() != nil {
+			laneMu.Lock()
+			failures = append(failures, fmt.Errorf("%s: deferred enrichment not started: %w", idx.repoPrefix, ctx.Err()))
+			laneMu.Unlock()
+			completed.Add(1)
+			return
+		}
 		laneMu.Lock()
 		lanes[lane] = laneWork{repo: idx.repoPrefix, since: time.Now()}
 		laneMu.Unlock()
