@@ -3579,6 +3579,9 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// The replacement starts here: record it before the restub and the
 	// eviction below, so a kill before the rebuild publishes is found by the
 	// next start instead of serving an empty repository as fresh.
+	// IndexRepo is an explicit request, never an automatic recovery: the
+	// recovery bound starts over.
+	idx.resetRecoveryAttempts(mi.graph)
 	if err := idx.beginRepoReplacement(withReplacementIndex(context.Background()), mi.graph); err != nil {
 		return nil, err
 	}

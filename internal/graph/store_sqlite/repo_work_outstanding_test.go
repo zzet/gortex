@@ -429,3 +429,44 @@ func TestMigrateSchemaAddsRepoWorkOutstanding(t *testing.T) {
 		t.Fatalf("write to the migrated table: %v", err)
 	}
 }
+
+// A recovery is itself a full index that ends in PublishRepoIndexState. The
+// deferred-passes record it writes must keep the recovery count, or a
+// repository whose deferred passes kill the process restarts its count on
+// every boot and never reaches the bound. An explicit index starts it over.
+func TestPublishCarriesRecoveryCount(t *testing.T) {
+	s, _ := openWorkStore(t)
+	deferred := []string{graph.DeferredPassContracts, graph.DeferredPassResolve}
+	if err := s.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkDeferredPasses,
+		Passes: deferred}); err != nil {
+		t.Fatalf("seed deferred row: %v", err)
+	}
+	if err := s.SetRepoWorkAttempts("repo", graph.RepoWorkDeferredPasses, 2); err != nil {
+		t.Fatalf("SetRepoWorkAttempts: %v", err)
+	}
+	if err := s.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
+		Phase: graph.RetrackPhaseReplace}); err != nil {
+		t.Fatalf("BeginRepoWork: %v", err)
+	}
+	if err := s.SetRepoWorkAttempts("repo", graph.RepoWorkRetrack, 1); err != nil {
+		t.Fatalf("SetRepoWorkAttempts: %v", err)
+	}
+	if err := s.PublishRepoIndexState(sampleIndexState("repo"), deferred); err != nil {
+		t.Fatalf("PublishRepoIndexState: %v", err)
+	}
+	row, ok := workRow(t, s, "repo", graph.RepoWorkDeferredPasses)
+	if !ok || row.Attempts != 2 {
+		t.Fatalf("deferred row after publish = %+v (found %v), want the larger count 2 carried", row, ok)
+	}
+	if err := s.ResetRepoWorkAttempts("repo"); err != nil {
+		t.Fatalf("ResetRepoWorkAttempts: %v", err)
+	}
+	row, _ = workRow(t, s, "repo", graph.RepoWorkDeferredPasses)
+	if row.Attempts != 0 {
+		t.Fatalf("attempts after an explicit reset = %d, want 0", row.Attempts)
+	}
+	var stored int
+	if err := s.db.QueryRow(`SELECT attempts FROM repo_work_outstanding WHERE repo_prefix = 'repo'`).Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("table attempts = %d (err %v), want 0", stored, err)
+	}
+}

@@ -356,6 +356,13 @@ UPDATE repo_work_outstanding SET attempts = ? WHERE view_gen = ? AND repo_prefix
 // deferred-passes record is dropped either way, because the content that owed
 // those passes has just been replaced.
 //
+// The new deferred-passes record inherits the larger recovery count of the two
+// records it replaces. A recovery is itself a full index that ends here; if
+// the count restarted at zero, a repository whose deferred passes kill the
+// process would be re-parsed and killed again on every start without ever
+// reaching the bound. An explicit index resets the counts when it starts
+// (ResetRepoWorkAttempts), so a successful explicit index starts clean.
+//
 // A derived handle has no records; it writes only its freshness row.
 func (s *Store) PublishRepoIndexState(st graph.RepoIndexState, deferredPasses []string) error {
 	if s.viewGen != baseViewGeneration || st.RepoPrefix == "" {
@@ -365,6 +372,15 @@ func (s *Store) PublishRepoIndexState(st graph.RepoIndexState, deferredPasses []
 	ctx := context.Background()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// Every write to the table holds writeMu and updates the mirror after its
+	// commit, so under writeMu the mirror is exactly the table.
+	carried := 0
+	if prev, ok := s.repoWorkGet(st.RepoPrefix, graph.RepoWorkRetrack); ok {
+		carried = prev.Attempts
+	}
+	if prev, ok := s.repoWorkGet(st.RepoPrefix, graph.RepoWorkDeferredPasses); ok && prev.Attempts > carried {
+		carried = prev.Attempts
+	}
 	tx, err := s.beginWriteContext(ctx)
 	if err != nil {
 		return fmt.Errorf("store_sqlite: publish index state for %q: %w", st.RepoPrefix, err)
@@ -408,13 +424,14 @@ DELETE FROM repo_work_outstanding WHERE view_gen = ? AND repo_prefix = ? AND kin
 		Kind:       graph.RepoWorkDeferredPasses,
 		Passes:     passes,
 		StartedAt:  time.Now().Unix(),
+		Attempts:   carried,
 	}
 	if record {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO repo_work_outstanding (view_gen, repo_prefix, kind, phase, passes, started_at, attempts)
-VALUES (?, ?, ?, '', ?, ?, 0)`,
+VALUES (?, ?, ?, '', ?, ?, ?)`,
 			baseViewGeneration, st.RepoPrefix, string(graph.RepoWorkDeferredPasses),
-			encodeRepoWorkPasses(passes), deferred.StartedAt); err != nil {
+			encodeRepoWorkPasses(passes), deferred.StartedAt, deferred.Attempts); err != nil {
 			return fmt.Errorf("store_sqlite: record deferred passes of %q: %w", st.RepoPrefix, err)
 		}
 	}
@@ -426,6 +443,41 @@ VALUES (?, ?, ?, '', ?, ?, 0)`,
 	s.repoWorkDelete(st.RepoPrefix, graph.RepoWorkDeferredPasses)
 	if record {
 		s.repoWorkPut(deferred)
+	}
+	return nil
+}
+
+// ResetRepoWorkAttempts zeroes the recovery count of every record of one
+// repository. An explicit index request calls it as it starts: the operator
+// asked for this index, so the automatic-recovery bound starts over.
+func (s *Store) ResetRepoWorkAttempts(repoPrefix string) error {
+	if s.viewGen != baseViewGeneration {
+		return s.atBase().ResetRepoWorkAttempts(repoPrefix)
+	}
+	if repoPrefix == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var counted []graph.RepoWork
+	s.repoWorkMu.Lock()
+	for key, w := range s.repoWork {
+		if key.prefix == repoPrefix && w.Attempts != 0 {
+			counted = append(counted, w)
+		}
+	}
+	s.repoWorkMu.Unlock()
+	if len(counted) == 0 {
+		return nil
+	}
+	if _, err := s.execActiveWriteLocked(context.Background(), `
+UPDATE repo_work_outstanding SET attempts = 0 WHERE view_gen = ? AND repo_prefix = ?`,
+		baseViewGeneration, repoPrefix); err != nil {
+		return fmt.Errorf("store_sqlite: reset recovery attempts of %q: %w", repoPrefix, err)
+	}
+	for _, w := range counted {
+		w.Attempts = 0
+		s.repoWorkPut(w)
 	}
 	return nil
 }

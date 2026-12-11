@@ -126,6 +126,20 @@ func (idx *Indexer) beginRepoReplacement(ctx context.Context, target graph.Store
 	return nil
 }
 
+// resetRecoveryAttempts starts the automatic-recovery bound over for this
+// repository. Called when an explicit request (index_repository, or a track
+// the daemon did not start on its own) begins a full index.
+func (idx *Indexer) resetRecoveryAttempts(target graph.Store) {
+	ws := idx.repoWorkStoreFor(target)
+	if ws == nil {
+		return
+	}
+	if err := ws.ResetRepoWorkAttempts(idx.repoPrefix); err != nil {
+		idx.logger.Warn("indexer: reset recovery attempts failed",
+			zap.String("repo", idx.repoPrefix), zap.Error(err))
+	}
+}
+
 // semanticEnrichmentConfigured reports whether a deferred enrichment pass
 // would do anything for this repository. An enrich bit for a repository
 // without providers would never be cleared.
@@ -251,8 +265,11 @@ func (idx *Indexer) outstandingDeferredPasses() (graph.RepoWork, bool) {
 // returns the function that settles it. Only a kill or a failure leaves the
 // count raised: an attempt that stopped because its context was cancelled (a
 // graceful shutdown) is put back, so ordinary restarts during a long
-// recovery do not use up the bound. A successful recovery publishes, which
-// removes the record and its count with it.
+// recovery do not use up the bound. A recovery's publish carries the count
+// into the deferred-passes record it writes, so a repository that dies in its
+// deferred passes after every recovery still reaches the bound; the record,
+// and its count, go only when the last deferred pass completes or an explicit
+// index starts the bound over.
 func beginMarkerRecovery(ws graph.RepoWorkStore, row graph.RepoWork, logger *zap.Logger) func(ctx context.Context, err error) {
 	if ws == nil || row.Kind == "" {
 		return func(context.Context, error) {}
@@ -443,11 +460,18 @@ var ErrAutomaticRecoveryStopped = errors.New("automatic recovery stopped")
 // one that was killed comes back through a cold track instead of
 // ReconcileRepoCtx; without this, a repository whose index kills the daemon
 // would loop on every start. It returns the settle function, and an error
-// when an automatic track is past the bound.
+// when an automatic track is past the bound. A track nobody started
+// automatically is an explicit request and resets the count instead.
 func (idx *Indexer) trackRecoveryStart(ctx context.Context) (func(context.Context, error), error) {
 	noop := func(context.Context, error) {}
 	ws := idx.repoWorkStoreFor(idx.graph)
 	if ws == nil {
+		return noop, nil
+	}
+	if !isAutomaticRecovery(ctx) {
+		// An explicit request runs whatever the count says and starts the
+		// bound over; only automatic recoveries are counted.
+		idx.resetRecoveryAttempts(idx.graph)
 		return noop, nil
 	}
 	row, ok := graph.FindRepoWork(ws.RepoWork(idx.repoPrefix), graph.RepoWorkRetrack)
@@ -455,10 +479,6 @@ func (idx *Indexer) trackRecoveryStart(ctx context.Context) (func(context.Contex
 		return noop, nil
 	}
 	if row.RecoveryExhausted() {
-		if !isAutomaticRecovery(ctx) {
-			// An explicit request runs; its publish removes the record.
-			return noop, nil
-		}
 		idx.logMarkerRoute(markerRoute{row: row, exhausted: true})
 		return noop, fmt.Errorf("%w for %s after %d interrupted attempts; run index_repository",
 			ErrAutomaticRecoveryStopped, idx.repoPrefix, row.Attempts)

@@ -532,3 +532,55 @@ func TestColdTrackRecoveryBounded(t *testing.T) {
 		assert.Empty(t, store.RepoWork("repo"), "an explicit track runs past the bound and resets the record")
 	})
 }
+
+// batchRestartReconcile is one warmup-shaped start: a batch-mode reconcile
+// whose deferred passes never run, because the process dies in them.
+func batchRestartReconcile(t *testing.T, store *store_sqlite.Store, cm *config.ConfigManager, entry config.RepoEntry, prior map[string]int64) (*observer.ObservedLogs, map[string]int64) {
+	t.Helper()
+	core, logs := observer.New(zap.InfoLevel)
+	mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.New(core))
+	mi.BeginParallelBatch()
+	_, err := mi.ReconcileRepoCtx(t.Context(), entry, prior)
+	require.NoError(t, err)
+	next := prior
+	if idx := mi.GetIndexer("repo"); idx != nil {
+		next = idx.FileMtimes()
+	}
+	return logs, next
+}
+
+// The crash loop the bound exists for: a repository whose deferred passes
+// kill the daemon. Each start re-parses it (deferred_contracts), publishes,
+// and dies again in the passes. The count must survive each recovery's own
+// publish, so the fourth start stops instead of looping forever.
+func TestDeferredPassCrashLoopReachesTheBound(t *testing.T) {
+	entry, cm := workTestRepo(t)
+	store := openTestSqlite(t)
+	cold := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	cold.BeginParallelBatch()
+	_, err := cold.TrackRepoCtx(t.Context(), entry)
+	require.NoError(t, err)
+	prior := cold.GetIndexer("repo").FileMtimes()
+	// Killed in the deferred passes.
+
+	for boot := 1; boot <= graph.RepoWorkRecoveryLimit; boot++ {
+		var logs *observer.ObservedLogs
+		logs, prior = batchRestartReconcile(t, store, cm, entry, prior)
+		route, reason := reconcileRoute(t, logs)
+		require.Equal(t, "full_retrack", route, "start %d", boot)
+		require.Equal(t, "deferred_contracts", reason, "start %d", boot)
+		row, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+		require.True(t, ok, "start %d: the re-parse published no deferred passes", boot)
+		require.Equal(t, boot, row.Attempts, "start %d: the recovery's own publish reset the count", boot)
+		// Killed in the deferred passes again.
+	}
+
+	logs, _ := batchRestartReconcile(t, store, cm, entry, prior)
+	route, reason := reconcileRoute(t, logs)
+	assert.NotEqual(t, "full_retrack", route, "the loop went past the bound")
+	assert.Empty(t, reason)
+	assert.NotEmpty(t, logs.FilterMessage("indexer: automatic recovery stopped").All())
+	row, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+	require.True(t, ok)
+	assert.True(t, row.RecoveryExhausted())
+}

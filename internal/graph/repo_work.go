@@ -172,6 +172,9 @@ type RepoWorkStore interface {
 	// SetRepoWorkAttempts records the recovery count of an existing record.
 	// It never creates one.
 	SetRepoWorkAttempts(repoPrefix string, kind RepoWorkKind, attempts int) error
+	// ResetRepoWorkAttempts zeroes the recovery count of every record of one
+	// repository; an explicit index request calls it as it starts.
+	ResetRepoWorkAttempts(repoPrefix string) error
 	// PublishRepoIndexState writes the freshness row and, in the same
 	// transaction, ends the repository's re-track record and replaces its
 	// deferred-passes record with deferredPasses. It never creates a
