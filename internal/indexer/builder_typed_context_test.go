@@ -81,7 +81,7 @@ func admissionBindingSite() graph.SemanticBindingSite {
 // The signature change pulls unchanged callers into the dependent closure.
 // Changed calls back into that context, while Use's source stays the same
 // but its local binding changes type. Only the latter needs a replacement.
-func committedAdmissionFixture(t testing.TB, callers int, typedBase bool) (*SparseGenerationBuilder, CommitLayerRequest) {
+func committedAdmissionFixture(t testing.TB, callers int) (*SparseGenerationBuilder, CommitLayerRequest) {
 	t.Helper()
 	builderIsolateGit(t)
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
@@ -107,12 +107,8 @@ func committedAdmissionFixture(t testing.TB, callers int, typedBase bool) (*Spar
 	base := commit("base")
 	store := builderOpenStore(t, "admission")
 	b := builderNewBuilder(store)
-	if typedBase {
-		b.Semantic = goTypesManager(t)
-		builderIndexSemantic(b.Semantic)(t, store, repo)
-	} else {
-		builderIndex(t, store, repo)
-	}
+	b.Semantic = goTypesManager(t)
+	builderIndexSemantic(b.Semantic)(t, store, repo)
 	t.Setenv("GORTEX_SHADOW_MAX_FILES", "10000")
 	tree["core.go"] = strings.NewReplacer(
 		"First { return First{}", "Second { return Second{}",
@@ -186,7 +182,7 @@ func checkIncompleteAdmission(t *testing.T, b *SparseGenerationBuilder, shadow, 
 
 func TestCommitLayerStarvedCompilerWithholdsOnlyMatchingContext(t *testing.T) {
 	const callers = 24
-	b, req := committedAdmissionFixture(t, callers, true)
+	b, req := committedAdmissionFixture(t, callers)
 	site := admissionBindingSite()
 	binding := func(reader graph.SemanticBindingTypeReader) string {
 		rows, err := reader.SemanticBindingTypes([]graph.SemanticBindingSite{site})
@@ -224,7 +220,7 @@ func TestCommitLayerStarvedCompilerWithholdsOnlyMatchingContext(t *testing.T) {
 func BenchmarkCommitLayerAdmission(b *testing.B) {
 	for _, mode := range []string{"admitted", "denied", "denied-then-admitted"} {
 		b.Run(mode, func(b *testing.B) {
-			builder, req := committedAdmissionFixture(b, 64, true)
+			builder, req := committedAdmissionFixture(b, 64)
 			var nodes, edges, wal int64
 			var i int
 			for b.Loop() {

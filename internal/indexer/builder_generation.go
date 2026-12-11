@@ -859,9 +859,10 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 				return err
 			}
 		}
-		// A shadow decides the committed stage once, even on refusal. The
-		// drained subset is neither a second admission nor a compiler input.
-		if !report.CommittedTypecheck.Requested {
+		// Only preemption leaves the full shadow for a second attempt. An
+		// initial refusal is final: the drain already omitted read-only files.
+		retryPreempted := report.CommittedTypecheck.Preempted
+		if !report.CommittedTypecheck.Requested || retryPreempted {
 			b.runEnrichment(ctx, req, handle, &report)
 		}
 		if err := ctx.Err(); err != nil {
@@ -875,8 +876,14 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// saw the withheld half. Otherwise it runs here, against the
 		// generation the pass wrote, and withdraws the same set.
 		if !separation.applied {
+			rederived := providerRederivedLanguages(&report)
+			if retryPreempted {
+				// The report describes the last attempt. Even if that attempt was
+				// refused, the first may already have rebound calls or local types.
+				rederived["go"] = struct{}{}
+			}
 			var err error
-			if separation, err = b.separateContextPayload(ctx, req, plan, handle, providerRederivedLanguages(&report)); err != nil {
+			if separation, err = b.separateContextPayload(ctx, req, plan, handle, rederived); err != nil {
 				return err
 			}
 		}
@@ -1212,9 +1219,8 @@ func (b *SparseGenerationBuilder) runPass(
 				return err
 			}
 		}
-		// Use the full shadow, including its binding sidecar, for every
-		// outcome. Refusal leaves the projection empty (not equal to old
-		// bindings); preemption may already have changed it.
+		// Compare the binding sidecar even on refusal: an empty projection
+		// cannot stand in for nonempty bindings in the base.
 		if req.Identity.GenerationKind == CommitLayerGenerationKind && req.committedTypecheck != nil && req.Enrich == nil && b.Semantic != nil && plan.hasGoOutputCandidates() {
 			compiled = &committedBindingCorpus{Graph: corpus}
 			b.runCommittedTypecheck(ctx, req, compiled, report)
@@ -1223,13 +1229,16 @@ func (b *SparseGenerationBuilder) runPass(
 			}
 			payload = compiled
 		}
-		var err error
-		separation, err = b.separateAndPrune(ctx, req, plan, payload, providerRederivedLanguages(report))
-		if err != nil {
-			return err
+		// A preempted compiler gets one retry on disk. Keep all its inputs
+		// until then, including any bindings already staged in compiled.
+		if !report.CommittedTypecheck.Preempted {
+			var err error
+			separation, err = b.separateAndPrune(ctx, req, plan, payload, providerRederivedLanguages(report))
+			if err != nil {
+				return err
+			}
 		}
-		// Base comparison can itself take time. Recheck immediately before
-		// allowing the pass to drain, including a move during comparison.
+		// Recheck immediately before the drain, including after preemption.
 		if req.checkNeeded != nil {
 			if err := req.checkNeeded(ctx); err != nil {
 				return err
