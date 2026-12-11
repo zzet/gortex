@@ -494,3 +494,41 @@ func TestClaimedBaseCopyRefusesOutstandingWork(t *testing.T) {
 	assert.False(t, take)
 	assert.Equal(t, "generation zero has outstanding work", reason)
 }
+
+// A cold track over a re-track record is a recovery too: a killed shadow first
+// index records no mtimes, so its restart comes back through TrackRepoCtx.
+// Past the bound the automatic (startup) track is refused; an explicit track
+// still runs and its publish removes the record.
+func TestColdTrackRecoveryBounded(t *testing.T) {
+	t.Run("below_the_bound_counts_and_publishes", func(t *testing.T) {
+		entry, cm := workTestRepo(t)
+		store := openTestSqlite(t)
+		require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
+			Phase: graph.RetrackPhaseFirstIndex}))
+		mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+		_, err := mi.TrackRepoCtx(WithAutomaticRecovery(t.Context()), entry)
+		require.NoError(t, err)
+		assert.Empty(t, store.RepoWork("repo"), "the recovered track published and owes nothing")
+	})
+
+	t.Run("at_the_bound_refuses_the_automatic_track", func(t *testing.T) {
+		entry, cm := workTestRepo(t)
+		store := openTestSqlite(t)
+		require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
+			Phase: graph.RetrackPhaseFirstIndex}))
+		require.NoError(t, store.SetRepoWorkAttempts("repo", graph.RepoWorkRetrack, graph.RepoWorkRecoveryLimit))
+		core, logs := observer.New(zap.InfoLevel)
+		mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.New(core))
+		_, err := mi.TrackRepoCtx(WithAutomaticRecovery(t.Context()), entry)
+		require.ErrorIs(t, err, ErrAutomaticRecoveryStopped)
+		assert.NotEmpty(t, logs.FilterMessage("indexer: automatic recovery stopped").All())
+		row, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+		require.True(t, ok)
+		assert.Equal(t, graph.RepoWorkRecoveryLimit, row.Attempts, "a refused track is not an attempt")
+
+		explicit := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+		_, err = explicit.TrackRepoCtx(t.Context(), entry)
+		require.NoError(t, err)
+		assert.Empty(t, store.RepoWork("repo"), "an explicit track runs past the bound and resets the record")
+	})
+}

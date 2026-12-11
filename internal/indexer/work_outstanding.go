@@ -411,3 +411,61 @@ func (idx *Indexer) finishFirstIndexResume(ctx context.Context, rootAbs string, 
 	}
 	return graph.NormalizeRepoWorkPasses(passes), nil
 }
+
+type automaticRecoveryKey struct{}
+
+// WithAutomaticRecovery marks ctx as a load the daemon started on its own
+// (startup warmup) rather than one a user asked for. Past the recovery bound,
+// an automatic cold track of a repository whose earlier attempts were cut
+// short is refused, so an index that kills the process does not repeat on
+// every start; an explicit request still runs.
+func WithAutomaticRecovery(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, automaticRecoveryKey{}, true)
+}
+
+func isAutomaticRecovery(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(automaticRecoveryKey{}).(bool)
+	return marked
+}
+
+// ErrAutomaticRecoveryStopped is returned for an automatic cold track of a
+// repository whose recovery reached the attempt bound.
+var ErrAutomaticRecoveryStopped = errors.New("automatic recovery stopped")
+
+// trackRecoveryStart counts a cold track over an existing re-track record as
+// a recovery. A shadow first index records no mtimes, so the restart after
+// one that was killed comes back through a cold track instead of
+// ReconcileRepoCtx; without this, a repository whose index kills the daemon
+// would loop on every start. It returns the settle function, and an error
+// when an automatic track is past the bound.
+func (idx *Indexer) trackRecoveryStart(ctx context.Context) (func(context.Context, error), error) {
+	noop := func(context.Context, error) {}
+	ws := idx.repoWorkStoreFor(idx.graph)
+	if ws == nil {
+		return noop, nil
+	}
+	row, ok := graph.FindRepoWork(ws.RepoWork(idx.repoPrefix), graph.RepoWorkRetrack)
+	if !ok {
+		return noop, nil
+	}
+	if row.RecoveryExhausted() {
+		if !isAutomaticRecovery(ctx) {
+			// An explicit request runs; its publish removes the record.
+			return noop, nil
+		}
+		idx.logMarkerRoute(markerRoute{row: row, exhausted: true})
+		return noop, fmt.Errorf("%w for %s after %d interrupted attempts; run index_repository",
+			ErrAutomaticRecoveryStopped, idx.repoPrefix, row.Attempts)
+	}
+	idx.logger.Info("indexer: recovering interrupted repository work",
+		zap.String("repo", idx.repoPrefix),
+		zap.String("reason", "interrupted_cold_track"),
+		zap.Int("attempt", row.Attempts+1))
+	return beginMarkerRecovery(ws, row, idx.logger), nil
+}

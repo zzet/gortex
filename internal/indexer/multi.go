@@ -4365,10 +4365,15 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		if err := mi.checkTrackStoreSpace(ctx); err != nil {
 			return err
 		}
+		finishRecovery, recoveryErr := idx.trackRecoveryStart(ctx)
+		if recoveryErr != nil {
+			return recoveryErr
+		}
 		topologyChanged = true
 
 		var indexErr error
 		result, indexErr = idx.indexCtxRaw(ctx, absPath)
+		finishRecovery(ctx, indexErr)
 		if indexErr != nil {
 			return fmt.Errorf("indexing %s: %w", absPath, indexErr)
 		}
