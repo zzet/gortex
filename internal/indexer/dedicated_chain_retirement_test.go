@@ -464,3 +464,26 @@ func TestDedicatedChainRetirementCapsOneSweepsBacklog(t *testing.T) {
 		}
 	}
 }
+
+// TestNewCheckoutLifecycleCarriesSupersededChainRetention pins the config
+// wiring: the window a caller configures is the one the sweep uses. Zero takes
+// the shipped default and a negative value retains no replaced chain.
+func TestNewCheckoutLifecycleCarriesSupersededChainRetention(t *testing.T) {
+	for _, tc := range []struct{ configured, want int }{
+		{0, defaultSupersededDedicatedChainRetention},
+		{5, 5},
+		{-1, 0},
+	} {
+		lifecycle, err := NewCheckoutLifecycle(CheckoutLifecycleConfig{
+			MultiIndexer:             &MultiIndexer{},
+			SupersededChainRetention: tc.configured,
+		})
+		if err != nil {
+			t.Fatalf("NewCheckoutLifecycle(%d): %v", tc.configured, err)
+		}
+		lifecycle.Cancel()
+		if got := lifecycle.supersededChainRetentionWindow(); got != tc.want {
+			t.Fatalf("configured %d: retention window = %d, want %d", tc.configured, got, tc.want)
+		}
+	}
+}
