@@ -291,6 +291,7 @@ jobs:
         with:
           version: v2.14.0
           args: --timeout=15m
+          only-new-issues: true
 
       # goreleaser used to run `go mod tidy` as a release before-hook, which
       # meant an untidy go.mod was silently rewritten inside the release
