@@ -38,6 +38,9 @@ type contractCohortQueue struct {
 	busy    int
 	wake    chan struct{}
 	idle    *sync.Cond
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
 	running bool
 	closed  bool
 }
@@ -79,7 +82,7 @@ func (s *Store) FlushContractPublishedCohorts(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
-		return nil
+		return ctx.Err()
 	case <-ctx.Done():
 		q.mu.Lock()
 		q.idle.Broadcast()
@@ -108,6 +111,7 @@ func (q *contractCohortQueue) enqueue(s *Store, key string, op cohortOp) {
 	q.pending[key] = op
 	if !q.running {
 		q.running = true
+		q.done = make(chan struct{})
 		go q.run(s)
 	}
 	select {
@@ -121,10 +125,12 @@ func (q *contractCohortQueue) initLocked() {
 		q.pending = make(map[string]cohortOp)
 		q.wake = make(chan struct{}, 1)
 		q.idle = sync.NewCond(&q.mu)
+		q.ctx, q.cancel = context.WithCancel(context.Background())
 	}
 }
 
 func (q *contractCohortQueue) run(s *Store) {
+	defer close(q.done)
 	for {
 		q.mu.Lock()
 		for len(q.pending) == 0 && !q.closed {
@@ -145,7 +151,10 @@ func (q *contractCohortQueue) run(s *Store) {
 
 		saved := false
 		for _, op := range batch {
-			ctx, cancel := context.WithTimeout(context.Background(), contractCohortWriteTimeout)
+			if q.ctx.Err() != nil {
+				break
+			}
+			ctx, cancel := context.WithTimeout(q.ctx, contractCohortWriteTimeout)
 			var err error
 			switch {
 			case op.save != nil:
@@ -159,8 +168,8 @@ func (q *contractCohortQueue) run(s *Store) {
 				log.Printf("store_sqlite: contract cohort write failed: %v", err)
 			}
 		}
-		if saved {
-			ctx, cancel := context.WithTimeout(context.Background(), contractCohortWriteTimeout)
+		if saved && q.ctx.Err() == nil {
+			ctx, cancel := context.WithTimeout(q.ctx, contractCohortWriteTimeout)
 			if err := s.trimContractPublishedCohorts(ctx, contractPublishedCohortCap); err != nil {
 				log.Printf("store_sqlite: contract cohort trim failed: %v", err)
 			}
@@ -179,13 +188,13 @@ func (q *contractCohortQueue) run(s *Store) {
 func (q *contractCohortQueue) close(s *Store) {
 	ctx, cancel := context.WithTimeout(context.Background(), contractCohortCloseFlush)
 	defer cancel()
-	if err := s.FlushContractPublishedCohorts(ctx); err != nil {
-		log.Printf("store_sqlite: contract cohort flush at close: %v", err)
-	}
+	q.closeWithFlush(ctx, s)
+}
+
+func (q *contractCohortQueue) closeWithFlush(ctx context.Context, s *Store) {
 	q.mu.Lock()
 	q.closed = true
-	// Whatever the bounded flush did not reach is dropped: the pools close next.
-	clear(q.pending)
+	done := q.done
 	if q.wake != nil {
 		select {
 		case q.wake <- struct{}{}:
@@ -193,4 +202,17 @@ func (q *contractCohortQueue) close(s *Store) {
 		}
 	}
 	q.mu.Unlock()
+	if done == nil {
+		return
+	}
+	if err := s.FlushContractPublishedCohorts(ctx); err != nil {
+		log.Printf("store_sqlite: contract cohort flush at close: %v", err)
+	}
+	// Cancel an in-flight write before closing the pools. Joining the worker
+	// also covers a trim that had already started before cancellation.
+	q.cancel()
+	q.mu.Lock()
+	clear(q.pending)
+	q.mu.Unlock()
+	<-done
 }

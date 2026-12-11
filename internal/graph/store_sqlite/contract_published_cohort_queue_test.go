@@ -1,10 +1,12 @@
 package store_sqlite
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -92,6 +94,40 @@ func TestContractCohortQueueFlushesAtClose(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	require.Equal(t, "at-close", row.Witnesses[0].State.InputFingerprint)
+}
+
+func TestContractCohortQueueCloseCancelsBlockedWriter(t *testing.T) {
+	s := openCatalogStore(t)
+	release, err := s.HoldWriteGate(t.Context())
+	require.NoError(t, err)
+	defer release()
+
+	key := graph.ContractCohortPersistKey("", []string{"repo"})
+	s.QueueContractPublishedCohort(queuedCohort(key, 1, "blocked"))
+	q := &s.cohortQueue
+	require.Eventually(t, func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return q.busy == 1
+	}, 5*time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	closed := make(chan struct{})
+	go func() {
+		q.closeWithFlush(ctx, s)
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not cancel the write blocked on the gate")
+	}
+	q.mu.Lock()
+	running, busy := q.running, q.busy
+	q.mu.Unlock()
+	require.False(t, running)
+	require.Zero(t, busy)
 }
 
 // The stored format names its fields explicitly instead of inheriting the Go
