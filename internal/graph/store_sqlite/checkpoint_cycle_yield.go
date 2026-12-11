@@ -23,8 +23,8 @@ import (
 //
 //   - ordinary checkpoint attempts do not start while the lane is held and
 //     yield when a cycle starts (cause errWALCheckpointYieldedToCycle);
-//   - after a bounded deferral, the periodic PASSIVE can run above its
-//     threshold without yielding;
+//   - periodic PASSIVE waits for an idle lane; reclaim handles sustained
+//     WAL pressure;
 //   - reclaim can run through a busy lane under its pressure or hard-cap
 //     policy. Inside a generation bulk window it must also qualify to override
 //     the checkpoint lease.
@@ -46,10 +46,9 @@ var (
 	// walCheckpointCycleYieldPoll is how often a running background attempt
 	// checks the build lane.
 	walCheckpointCycleYieldPoll = 20 * time.Millisecond
-	// defaultWALCheckpointMaxCycleDeferral bounds how long the PASSIVE loop
-	// may be kept off a busy lane before one attempt runs anyway (when the
-	// WAL is above its threshold). Override with
-	// GORTEX_SQLITE_WAL_CHECKPOINT_CYCLE_DEFER_MS (0 disables the yield).
+	// defaultWALCheckpointMaxCycleDeferral enables cycle yielding by default.
+	// GORTEX_SQLITE_WAL_CHECKPOINT_CYCLE_DEFER_MS=0 disables it; a positive
+	// value does not force a periodic PASSIVE through a busy lane.
 	defaultWALCheckpointMaxCycleDeferral = 2 * time.Minute
 )
 
@@ -191,12 +190,8 @@ type cycleDeferral struct {
 	logged bool      // the episode's deferral line was written
 }
 
-// decide reports whether the loop's due attempt may run now and, if so,
-// whether it is the forced one. overThreshold is consulted only once the bound
-// has passed.
-// While a cycle holds the lane nothing runs, however long the deferral: a
-// background PASSIVE's CPU would come out of the edit. A lane that never goes
-// idle is bounded by the reclaim's hard cap instead (wal_reclaim.go).
+// decide admits a periodic PASSIVE only while the lane is idle. It never
+// forces a checkpoint during a busy lane; reclaim handles sustained pressure.
 func (d *cycleDeferral) decide(now time.Time, busy bool, maxDeferral time.Duration, overThreshold func() bool) (run, forced bool) {
 	if !busy {
 		return true, false

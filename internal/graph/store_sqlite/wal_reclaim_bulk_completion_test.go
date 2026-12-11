@@ -148,7 +148,7 @@ func TestWALBulkPressureWhileBuildLaneBusy(t *testing.T) {
 			path := s.dbPath + "-wal"
 			size := s.walReclaimPolicyBytes(path)
 			require.Positive(t, size)
-			cfg := walReclaimConfig{thresholdBytes: 1, ceilingBytes: size}
+			cfg := walReclaimConfig{thresholdBytes: 1, ceilingBytes: size, hardCapBytes: 64 << 20}
 			if scenario == "below_ceiling" {
 				cfg.ceilingBytes++
 			}
@@ -167,16 +167,23 @@ func TestWALBulkPressureWhileBuildLaneBusy(t *testing.T) {
 				require.True(t, res.deferredInteractiveRead, res.reason)
 				require.Zero(t, res.writerHold)
 				require.False(t, walLogIsReset(s.dbPath, path))
+				require.True(t, s.leaseOverrideDue(time.Now()), "a refusal before writer admission must not spend spacing")
 			case "at_ceiling":
 				require.Equal(t, walReclaimReset, res.outcome, res.reason)
 				require.EqualValues(t, 1, s.WALCopyStats().PressureLaneResets)
 				require.True(t, res.leaseOverride)
 				require.False(t, res.bulkCompletion, "must not borrow the bulk completion hold")
 				require.True(t, walLogIsReset(s.dbPath, path))
-				require.NoError(t, f2WritePayload(t.Context(), s, "after reclaim"))
+				const chunk = "after reclaim "
+				next := strings.Repeat(chunk, 1+int(size)/len(chunk))
+				require.NoError(t, f2WritePayload(t.Context(), s, next))
+				require.GreaterOrEqual(t, s.walReclaimPolicyBytes(path), cfg.ceilingBytes)
+				repeat := s.reclaimWALAttempt(cfg, ckpt, path)
+				require.Equal(t, walReclaimSkipped, repeat.outcome, repeat.reason)
+				require.Equal(t, "checkpoint_lease", repeat.reason, "the first reset spent the lease override cooldown")
 				var payload string
 				require.NoError(t, s.db.QueryRow(`SELECT payload FROM wal_churn WHERE id = 1`).Scan(&payload))
-				require.Equal(t, "after reclaim", payload)
+				require.Equal(t, next, payload)
 			}
 		})
 	}
