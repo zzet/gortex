@@ -66,7 +66,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
-			mcp.WithString("answer_deadline", mcp.Description("Opt-in. An absolute RFC3339 time to answer by: if the full answer is not ready then, detect_changes answers with the repo_root being diffed, graph_status:pending, complete:false and files_pending:true, and cancels the full run. A missing, malformed or past value is ignored and the call answers as usual. Set it later than wait_deadline so a labelled partial can still arrive first.")),
+			mcp.WithString("answer_deadline", mcp.Description("Opt-in RFC3339 deadline: past it, return a partial (complete:false, files_pending:true) and cancel. Set after wait_deadline.")),
 		),
 		s.handleDetectChanges,
 	)
