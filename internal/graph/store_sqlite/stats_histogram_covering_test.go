@@ -11,6 +11,45 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+func TestRepoStatsHistogramUpgradeAndFallback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "repos.sqlite")
+	s, err := Open(path)
+	require.NoError(t, err)
+	_, err = s.writerDB.Exec(`INSERT INTO nodes(id, view_gen, repo_prefix, kind, language, name, file_path) VALUES
+		('x',0,'a','function','go','X','x'), ('y',0,'a','','','Y','y'),
+		('z',0,'b','function','go','Z','z'), ('g',0,'','function','go','G','g'),
+		('x',1,'other','type','rust','X','x');
+		DROP INDEX nodes_stats_histogram;
+		CREATE INDEX nodes_stats_histogram ON nodes(view_gen,kind,language);
+		PRAGMA user_version=47`)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	s, err = Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	plan := sqliteExplainPlan(t, s.db, `SELECT repo_prefix, kind, language, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix, kind, language`, 0)
+	require.Contains(t, plan, "COVERING INDEX nodes_stats_histogram")
+	require.NotContains(t, plan, "TEMP B-TREE")
+	check := func() {
+		t.Helper()
+		stats, err := s.RepoStatsContext(t.Context())
+		require.NoError(t, err)
+		require.Len(t, stats, 2)
+		require.Equal(t, 2, stats["a"].TotalNodes)
+		require.Equal(t, 1, stats["a"].ByKind[""])
+		require.Equal(t, 1, stats["a"].ByLanguage[""])
+		require.Equal(t, 1, stats["b"].ByLanguage["go"])
+		other, err := s.AtGeneration(1).RepoStatsContext(t.Context())
+		require.NoError(t, err)
+		require.Len(t, other, 1)
+		require.Equal(t, 1, other["other"].ByKind["type"])
+	}
+	check()
+	_, err = s.writerDB.Exec("DROP INDEX nodes_stats_histogram")
+	require.NoError(t, err)
+	check()
+}
+
 func TestStatsHistogramCoveringPlan(t *testing.T) {
 	s := openPayloadStore(t)
 	for _, column := range []string{"kind", "language"} {
