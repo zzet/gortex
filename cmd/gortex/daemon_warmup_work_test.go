@@ -36,7 +36,10 @@ func TestReconcileResultChangedCountsRearmedPasses(t *testing.T) {
 	assert.True(t, reconcileResultChanged(&indexer.IndexResult{RepoPrefix: "r", StaleFileCount: 1}))
 	assert.True(t, reconcileResultChanged(&indexer.IndexResult{RepoPrefix: "r", FullRetrack: true}))
 	assert.True(t, reconcileResultChanged(&indexer.IndexResult{RepoPrefix: "r",
-		RearmedDeferredPasses: []string{graph.DeferredPassResolve}}))
+		RearmedDeferredPasses: []string{graph.DeferredPassEnrich, graph.DeferredPassResolve}}))
+	assert.False(t, reconcileResultChanged(&indexer.IndexResult{RepoPrefix: "r",
+		RearmedDeferredPasses: []string{graph.DeferredPassEnrich}}),
+		"re-armed enrichment runs through the pending count, not the changed path")
 }
 
 // The workspace record lives from the moment warmup knows what changed until

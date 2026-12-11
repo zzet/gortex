@@ -843,9 +843,11 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	case state.ExtractorVersions != extractorVersions && !b.claimedContractCopyPolicy(ctx, state, extractorVersions):
 		return false, none, "generation zero was indexed by different extractor versions"
 	}
-	// A cut-short replacement or a deferred pass that never ran leaves a
-	// freshness row that does not describe generation zero's graph.
-	if len(b.Store.RepoWork(repoPrefix)) > 0 {
+	// A cut-short replacement, or a resolve or contract pass that never
+	// ran, leaves a freshness row that does not describe generation zero's
+	// graph. Owed enrichment alone does not: the copy is the same graph,
+	// enriched later like generation zero.
+	if generationZeroOwesStructure(b.Store.RepoWork(repoPrefix)) {
 		return false, none, "generation zero has outstanding work"
 	}
 	head, clean, proved := claimedBaseWorkingTreeState(ctx, rootPath)
@@ -1113,3 +1115,20 @@ func (s copiedGenerationSource) Walk(context.Context, func(source.FileMeta) erro
 func (s copiedGenerationSource) Identity() string { return s.identity }
 
 func (s copiedGenerationSource) Close() error { return nil }
+
+// generationZeroOwesStructure reports whether a repository's records say its
+// generation-zero graph is incomplete: a re-track record, or a deferred
+// resolve or contract pass.
+func generationZeroOwesStructure(rows []graph.RepoWork) bool {
+	for _, row := range rows {
+		switch row.Kind {
+		case graph.RepoWorkRetrack:
+			return true
+		case graph.RepoWorkDeferredPasses:
+			if row.HasPass(graph.DeferredPassResolve) || row.HasPass(graph.DeferredPassContracts) {
+				return true
+			}
+		}
+	}
+	return false
+}

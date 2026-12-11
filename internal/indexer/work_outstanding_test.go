@@ -491,10 +491,15 @@ func TestClaimedBaseCopyRefusesOutstandingWork(t *testing.T) {
 
 	require.NoError(t, builder.Store.EndRepoWork(request.RepoPrefix, graph.RepoWorkRetrack))
 	require.NoError(t, builder.Store.BeginRepoWork(graph.RepoWork{RepoPrefix: request.RepoPrefix,
-		Kind: graph.RepoWorkDeferredPasses, Passes: []string{graph.DeferredPassEnrich}}))
+		Kind: graph.RepoWorkDeferredPasses, Passes: []string{graph.DeferredPassEnrich, graph.DeferredPassResolve}}))
 	take, reason = plan()
 	assert.False(t, take)
 	assert.Equal(t, "generation zero has outstanding work", reason)
+
+	// Owed enrichment alone leaves the graph structure the row describes.
+	require.NoError(t, builder.Store.ClearRepoWorkPasses(request.RepoPrefix, graph.RepoWorkDeferredPasses, graph.DeferredPassResolve))
+	take, reason = plan()
+	assert.True(t, take, "owed enrichment alone refused the copy (%s)", reason)
 }
 
 // A cold track over a re-track record is a recovery too: a killed shadow first

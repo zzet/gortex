@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"go.uber.org/zap"
@@ -124,8 +126,12 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 // workspace passes: files re-indexed or deleted, failures, a whole-repository
 // re-track, or deferred passes an interrupted start still owed.
 func reconcileResultChanged(res *indexer.IndexResult) bool {
+	// Only a re-armed resolve needs the changed path. Re-armed enrichment
+	// runs through the pending-enrichment count (SeedPendingEnrichAll reads
+	// the record), and counting it here would invalidate the exact frontier
+	// and add a resolve for nothing.
 	return res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 ||
-		res.FullRetrack || len(res.RearmedDeferredPasses) > 0)
+		res.FullRetrack || slices.Contains(res.RearmedDeferredPasses, graph.DeferredPassResolve))
 }
 
 // warmupLoadRepo is the per-repository warmup load. A package variable only so
