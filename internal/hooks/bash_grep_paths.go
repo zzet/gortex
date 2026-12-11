@@ -193,16 +193,19 @@ func joinShellPath(dir, p string) string {
 }
 
 // bashSearchOutsideTrackedRepos reports whether every path a Bash search
-// names is provably disjoint from every tracked repo: not inside one, and —
-// since grep -r / rg descend — not a parent of one either. A glob operand is
+// names is provably disjoint from the configured repo roots: not inside one,
+// and — since grep -r / rg descend — not a parent of one either. A glob operand is
 // judged by its literal directory prefix, which contains everything the glob
 // can expand to.
+//
+// Bash still probes symbols in the caller's view. Keep this check tied to
+// configured roots until Bash can select the view of a family-fallback target.
 //
 // Like hookCallTargetsTrackedRepo it answers true only on proof. No paths
 // (stdin, cwd recursion), an unknown tracked-repo list, or a relative operand
 // with no absolute cwd all return false and leave the policy as it was.
-func bashSearchOutsideTrackedRepos(paths []string, cwd string) bool {
-	repos := hookTrackedReposFn()
+func (lookup *hookRepoLookup) bashSearchOutsideTrackedRepos(paths []string, cwd string) bool {
+	repos := lookup.repos
 	if len(paths) == 0 || len(repos) == 0 {
 		return false
 	}
@@ -211,7 +214,7 @@ func bashSearchOutsideTrackedRepos(paths []string, cwd string) bool {
 		if !ok {
 			return false
 		}
-		if _, tracked := trackedRepoForPath(abs); tracked {
+		if repo := configuredTrackedRepoForPath(abs, repos); repo.Path != "" {
 			return false
 		}
 		parent := abs

@@ -161,6 +161,7 @@ func postGrep(input postHookInput) string {
 	}
 
 	const maxLookup = 5
+	lookup := newHookRepoLookup()
 	// Cache summaries (including misses, cached as nil) so repeated hits
 	// in the same file don't re-dial the daemon.
 	cache := make(map[string]*hookFileSummary)
@@ -171,7 +172,8 @@ func postGrep(input postHookInput) string {
 		}
 		summary, seen := cache[h.path]
 		if !seen {
-			summary, _ = fileSummaryFn(input.CWD, h.path)
+			query := lookup.fileSummaryQuery(input.CWD, h.path, "")
+			summary, _ = fileSummaryFn(input.CWD, h.path, &query)
 			cache[h.path] = summary
 		}
 		if summary == nil {
@@ -219,10 +221,12 @@ func postGlob(input postHookInput) string {
 		symbols int
 	}
 	const maxFiles = 8
+	lookup := newHookRepoLookup()
 	indexed := make([]fileSummary, 0, maxFiles)
 	unindexed := 0
 	for _, p := range paths {
-		summary, ok := fileSummaryFn(input.CWD, p)
+		query := lookup.fileSummaryQuery(input.CWD, p, "")
+		summary, ok := fileSummaryFn(input.CWD, p, &query)
 		if !ok || summary == nil || len(summary.Symbols) == 0 {
 			unindexed++
 			continue
@@ -260,7 +264,7 @@ func postRead(input postHookInput) string {
 	if filePath == "" {
 		return ""
 	}
-	summary, ok := fileSummaryFn(input.CWD, filePath)
+	summary, ok := fileSummaryFn(input.CWD, filePath, nil)
 	if !ok || summary == nil || len(summary.Symbols) == 0 {
 		return ""
 	}
@@ -382,10 +386,13 @@ var fileSummaryFn = fileSummaryViaDaemon
 
 // fileSummaryViaDaemon fetches get_file_summary for filePath over the
 // daemon socket and parses out the definition symbols + importer count.
-// Shares daemonFileSummaryRaw (dial + path resolution + frame exchange)
-// with the PreToolUse file-indexed probe so both stay on one transport.
-func fileSummaryViaDaemon(cwd, filePath string) (*hookFileSummary, bool) {
-	resp, ok := daemonFileSummaryRaw(cwd, filePath)
+// PreToolUse and multi-file PostToolUse calls supply their event's query.
+func fileSummaryViaDaemon(cwd, filePath string, query *hookFileQuery) (*hookFileSummary, bool) {
+	if query == nil {
+		resolved := newHookRepoLookup().fileSummaryQuery(cwd, filePath, "")
+		query = &resolved
+	}
+	resp, ok := daemonFileSummaryRaw(*query)
 	if !ok {
 		return nil, false
 	}

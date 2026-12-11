@@ -49,6 +49,68 @@ func familyDirsSameDirectory(t testing.TB, actual, expected string) {
 	}
 }
 
+func TestReadLinkedCheckoutMarker(t *testing.T) {
+	primary, linked := familyDirsFixture(t)
+	common := filepath.Join(primary, ".git")
+	t.Run("reciprocal", func(t *testing.T) {
+		got, candidate := ReadLinkedCheckoutMarker(linked)
+		if !candidate {
+			t.Fatal("reciprocal marker is missing linked checkout evidence")
+		}
+		familyDirsSameDirectory(t, got, common)
+		familyDirsSameDirectory(t, LinkedCheckoutMain(linked), primary)
+	})
+	t.Run("copied marker", func(t *testing.T) {
+		copied := t.TempDir()
+		marker, err := os.ReadFile(filepath.Join(linked, ".git"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(copied, ".git"), marker, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, candidate := ReadLinkedCheckoutMarker(copied); got != "" || !candidate {
+			t.Fatalf("copied marker = (%q, %t), want a candidate without a common dir", got, candidate)
+		}
+		if main := LinkedCheckoutMain(copied); main != "" {
+			t.Fatalf("copied marker reported main checkout %q", main)
+		}
+	})
+	t.Run("symlinked worktrees directory", func(t *testing.T) {
+		primary, linked := familyDirsFixture(t)
+		common := filepath.Join(primary, ".git")
+		worktrees := filepath.Join(common, "worktrees")
+		moved := worktrees + "-real"
+		if err := os.Rename(worktrees, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(moved, worktrees); err != nil {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		got, candidate := ReadLinkedCheckoutMarker(linked)
+		if !candidate {
+			t.Fatal("marker through the admin symlink is missing linked checkout evidence")
+		}
+		familyDirsSameDirectory(t, got, common)
+		familyDirsSameDirectory(t, LinkedCheckoutMain(linked), primary)
+	})
+	t.Run("bare repository named dotgit", func(t *testing.T) {
+		base := t.TempDir()
+		bare := filepath.Join(base, ".git")
+		linked := filepath.Join(base, "linked")
+		familyDirsGit(t, base, "clone", "--bare", primary, bare)
+		familyDirsGit(t, bare, "worktree", "add", "--detach", linked, "HEAD")
+		got, candidate := ReadLinkedCheckoutMarker(linked)
+		if !candidate {
+			t.Fatal("bare family marker is missing linked checkout evidence")
+		}
+		familyDirsSameDirectory(t, got, bare)
+		if main := LinkedCheckoutMain(linked); main != "" {
+			t.Fatalf("bare family reported main checkout %q", main)
+		}
+	})
+}
+
 func TestResolveFamilyDirsMatchesMainLinkedAndSubdirectory(t *testing.T) {
 	primary, linked := familyDirsFixture(t)
 	// CI may keep the repository on D: and temporary directories on C:.

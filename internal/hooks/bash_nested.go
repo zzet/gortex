@@ -115,7 +115,7 @@ func nestedCommands(shells []inlineScript, scripts []analyzedScript, dirs comman
 // otherwise outer stands, or the first nested answer when outer is empty.
 // The commands share the outer command's deadline, and those past the bound
 // or the deadline are not examined.
-func enrichNestedCommands(outer enrichResult, nested []nestedCommand, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
+func (lookup *hookRepoLookup) enrichNestedCommands(outer enrichResult, nested []nestedCommand, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
 	answer := outer
 	for i, n := range nested {
 		if i >= maxNestedCommands || !time.Now().Before(deadline) {
@@ -124,7 +124,7 @@ func enrichNestedCommands(outer enrichResult, nested []nestedCommand, probe file
 		if len(n.cmd) > maxNestedCommand {
 			continue
 		}
-		r := enrichBashCommand(n.cmd, n.cwd, probe, depth+1, deadline)
+		r := lookup.enrichBashCommand(n.cmd, n.cwd, probe, depth+1, deadline)
 		if r.deny {
 			return r
 		}

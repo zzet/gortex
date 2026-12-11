@@ -139,8 +139,9 @@ func TestOutsideConfigRecoveryOtherAdaptersPreserveTheirWireContracts(t *testing
 
 func TestOutsideConfigRecoveryHermesRetainsItsRawCoverageContract(t *testing.T) {
 	f := newOutsideConfigFixture(t)
+	tracked := hookTrackedReposFn()[0].Path
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
-	for _, root := range []string{f.primary, f.target} {
+	for _, root := range []string{tracked, f.target} {
 		t.Run(root, func(t *testing.T) {
 			// Another adapter's compatible legacy marker must not introduce a
 			// new session-fallback policy into Hermes' existing raw probe path.
@@ -151,7 +152,7 @@ func TestOutsideConfigRecoveryHermesRetainsItsRawCoverageContract(t *testing.T) 
 				return fileIndexStatus{Indexed: true, Count: 2, Tracked: true, ProbeOK: true}
 			})
 			result := hermesEnrich(hermesPreToolInput{ToolName: hermesReadFileTool, ToolInput: map[string]any{"path": "a.go"}, CWD: root, SessionID: "same-id"}, 0)
-			require.Equal(t, root == f.primary, result.deny)
+			require.Equal(t, root == tracked, result.deny)
 			require.False(t, result.readOnlyAllowance)
 			require.Equal(t, 1, calls)
 		})

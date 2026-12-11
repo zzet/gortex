@@ -1,11 +1,14 @@
 package hooks
 
 import (
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // sessionScope is the caller identity a briefing builder needs in order to
@@ -197,23 +200,148 @@ func recordSessionWriteTargets(input HookInput) {
 	saveSessionState(input.SessionID, st)
 }
 
-// trackedRepoForPath returns the tracked repo containing abs, preferring the
-// longest matching root. Strictly containment-based: a path outside every
-// tracked repo matches nothing.
+// trackedRepoForPath returns the tracked repo for abs. The longest configured
+// root wins, with a linked checkout's Git family used as a fallback.
 func trackedRepoForPath(abs string) (daemon.TrackedRepoStatus, bool) {
-	var best daemon.TrackedRepoStatus
-	found := false
-	for _, r := range hookTrackedReposFn() {
-		if r.Path == "" {
+	repo, root := newHookRepoLookup().resolve(abs)
+	return repo, root != ""
+}
+
+// hookRepoLookup shares local Git evidence within one hook event. Its entries
+// expire with the event so a later hook sees moved or removed worktrees.
+type hookRepoLookup struct {
+	repos         []daemon.TrackedRepoStatus
+	checkoutRoots map[string]string
+	checkouts     map[string]hookLinkedCheckout
+	families      map[string]daemon.TrackedRepoStatus
+}
+
+type hookLinkedCheckout struct {
+	root         string
+	commonDir    string
+	physicalPath string
+	candidate    bool
+}
+
+func newHookRepoLookup() *hookRepoLookup {
+	return &hookRepoLookup{repos: hookTrackedReposFn()}
+}
+
+func (lookup *hookRepoLookup) linkedCheckout(abs string) hookLinkedCheckout {
+	if checkout, ok := lookup.checkouts[abs]; ok {
+		return checkout
+	}
+	physicalPath := pathkey.CanonicalPath(abs)
+	dir := physicalPath
+	if info, err := os.Stat(physicalPath); os.IsNotExist(err) || (err == nil && !info.IsDir()) {
+		dir = filepath.Dir(physicalPath)
+	}
+	root, ok := lookup.checkoutRoots[dir]
+	if !ok {
+		root, _ = gitstate.CheckoutMarkerRoot(dir)
+		if lookup.checkoutRoots == nil {
+			lookup.checkoutRoots = make(map[string]string)
+		}
+		// Cache misses too so a Glob or Grep batch walks each directory once.
+		lookup.checkoutRoots[dir] = root
+	}
+	checkout, ok := lookup.checkouts[root]
+	if !ok && root != "" {
+		common, candidate := gitstate.ReadLinkedCheckoutMarker(root)
+		checkout = hookLinkedCheckout{root: root, commonDir: common, physicalPath: root, candidate: candidate}
+	}
+	if lookup.checkouts == nil {
+		lookup.checkouts = make(map[string]hookLinkedCheckout)
+	}
+	// Paths in the same checkout share its marker, even when Bash names
+	// more than one operand or the caller spells one through a symlink.
+	if root != "" {
+		lookup.checkouts[root] = checkout
+	}
+	checkout.physicalPath = physicalPath
+	lookup.checkouts[abs] = checkout
+	return checkout
+}
+
+// resolve returns both the tracked entry and the root for
+// relative file queries. An external checkout uses its own root for queries
+// so the daemon can select the view that holds the file.
+func (lookup *hookRepoLookup) resolve(abs string) (daemon.TrackedRepoStatus, string) {
+	if repo := configuredTrackedRepoForPath(abs, lookup.repos); repo.Path != "" {
+		return repo, repo.Path
+	}
+	if len(lookup.repos) == 0 || !filepath.IsAbs(abs) {
+		return daemon.TrackedRepoStatus{}, ""
+	}
+	checkout := lookup.linkedCheckout(abs)
+	if checkout.commonDir == "" {
+		return daemon.TrackedRepoStatus{}, ""
+	}
+	repo, ok := lookup.families[checkout.commonDir]
+	if !ok {
+		repo = trackedRepoForCommonDir(checkout.commonDir, lookup.repos)
+		if lookup.families == nil {
+			lookup.families = make(map[string]daemon.TrackedRepoStatus)
+		}
+		lookup.families[checkout.commonDir] = repo
+	}
+	if repo.Path == "" {
+		return repo, ""
+	}
+	return repo, checkout.root
+}
+
+func trackedRepoForCommonDir(common string, repos []daemon.TrackedRepoStatus) daemon.TrackedRepoStatus {
+	info, err := os.Stat(common)
+	if err != nil {
+		return daemon.TrackedRepoStatus{}
+	}
+	bare := gitstate.IsBareGitDir(common)
+	for _, repo := range repos {
+		if repo.Path == "" {
 			continue
 		}
-		if abs == r.Path || strings.HasPrefix(abs, r.Path+string(filepath.Separator)) {
-			if !found || len(r.Path) > len(best.Path) {
-				best, found = r, true
+		if bare && sameCommonDir(repo.Path, common, info) {
+			return repo
+		}
+		// A configured directory inside a checkout only tracks that subtree.
+		// Inspect only that directory's marker, without a parent walk.
+		repoCommon := gitstate.CheckoutCommonDir(repo.Path)
+		if repoCommon == "" {
+			// A primary checkout can also have a .git symlink directly to
+			// the family's common directory. Compare the directory it names.
+			marker := filepath.Join(repo.Path, ".git")
+			if _, err := os.Readlink(marker); err != nil {
+				continue
 			}
+			repoCommon = marker
+		}
+		if sameCommonDir(repoCommon, common, info) {
+			return repo
 		}
 	}
-	return best, found
+	return daemon.TrackedRepoStatus{}
+}
+
+func sameCommonDir(path, common string, commonInfo os.FileInfo) bool {
+	if path == "" {
+		return false
+	}
+	if path == common {
+		return true
+	}
+	info, err := os.Stat(path)
+	return err == nil && os.SameFile(info, commonInfo)
+}
+
+func configuredTrackedRepoForPath(abs string, repos []daemon.TrackedRepoStatus) daemon.TrackedRepoStatus {
+	var best daemon.TrackedRepoStatus
+	for _, repo := range repos {
+		if len(repo.Path) > len(best.Path) && (abs == repo.Path || strings.HasPrefix(abs, repo.Path+string(filepath.Separator))) {
+			best = repo
+		}
+	}
+	return best
 }
 
 // hookRepoScope resolves the working tree and graph repo prefix the Stop-time
@@ -221,9 +349,8 @@ func trackedRepoForPath(abs string) (daemon.TrackedRepoStatus, bool) {
 // when the cwd belongs to no tracked repo or the daemon is unreachable —
 // callers then fall back to an explicitly-labeled whole-tree briefing.
 //
-// Deliberately symlink-naive, matching repoRootForFile: a symlinked worktree
-// resolves to no repo and degrades to the labeled fallback, which is safer
-// than guessing an attribution.
+// The configured path match mirrors the Stop-time diff fallback. Only a
+// root echoed by the daemon proves it diffed a separate checkout.
 func hookRepoScope(cwd string) (repoRoot, repoPrefix string) {
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {
@@ -233,13 +360,14 @@ func hookRepoScope(cwd string) (repoRoot, repoPrefix string) {
 	if err != nil {
 		return "", ""
 	}
-	if repo, ok := trackedRepoForPath(filepath.Clean(abs)); ok {
+	repos := hookTrackedReposFn()
+	if repo := configuredTrackedRepoForPath(filepath.Clean(abs), repos); repo.Path != "" {
 		return repo.Path, repo.Prefix
 	}
 	// The server's diffRepoScope prefers the lone tracked repo over the
 	// session cwd, so when exactly one repo is tracked that is the tree it
 	// diffed — match it, or the hook attributes against the wrong tree.
-	if repos := hookTrackedReposFn(); len(repos) == 1 && repos[0].Path != "" {
+	if len(repos) == 1 && repos[0].Path != "" {
 		return repos[0].Path, repos[0].Prefix
 	}
 	return "", ""

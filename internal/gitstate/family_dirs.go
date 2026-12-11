@@ -48,7 +48,7 @@ func MarkerCommonDir(dir string) (root, commonDir string, ok bool) {
 	if !ok {
 		return "", "", false
 	}
-	if _, commonDir = resolveGitDirsFromDotGit(root); commonDir == "" {
+	if commonDir = CheckoutCommonDir(root); commonDir == "" {
 		return root, "", false
 	}
 	// Git reports the common directory with its symlinks resolved.
@@ -59,47 +59,93 @@ func MarkerCommonDir(dir string) (root, commonDir string, ok bool) {
 	return root, commonDir, true
 }
 
+// CheckoutCommonDir reads the .git marker at exactly root. The result is
+// absolute but keeps any symlink spelling in the marker.
+func CheckoutCommonDir(root string) string {
+	_, common := resolveGitDirsFromDotGit(root)
+	return common
+}
+
 // LinkedCheckoutMain reads the linked checkout's reciprocal Git markers.
-// A copied .git file does not name a member unless the family's admin
-// entry points back to that exact checkout. Bare families have no main.
+// Bare families have no main checkout.
 func LinkedCheckoutMain(dir string) string {
-	root, ok := checkoutMarkerRoot(dir)
-	if !ok {
-		return ""
-	}
-	marker := filepath.Join(root, ".git")
-	target, ok := strings.CutPrefix(readWorktreeMarker(marker), "gitdir: ")
-	if !ok || target == "" {
-		return ""
-	}
-	admin, err := filepath.EvalSymlinks(resolveAgainst(root, target))
-	if err != nil {
-		return ""
-	}
-	commonMarker := readWorktreeMarker(filepath.Join(admin, "commondir"))
-	if commonMarker == "" {
-		return ""
-	}
-	common, err := filepath.EvalSymlinks(resolveAgainst(admin, commonMarker))
+	_, common := LinkedCheckoutCommonDir(dir)
 	// A bare repository named `.git` (`git clone --bare <url> repo/.git`) is
 	// still bare: `repo/` beside it is nobody's working copy.
-	if err != nil || filepath.Base(common) != ".git" || IsBareGitDir(common) ||
-		!pathkey.SamePathIdentity(filepath.Dir(admin), filepath.Join(common, "worktrees")) {
-		return ""
-	}
-	backlink := readWorktreeMarker(filepath.Join(admin, "gitdir"))
-	if backlink == "" {
-		return ""
-	}
-	back, err := filepath.EvalSymlinks(resolveAgainst(admin, backlink))
-	if err != nil || filepath.Base(back) != ".git" {
-		return ""
-	}
-	physicalRoot, err := filepath.EvalSymlinks(root)
-	if err != nil || !pathkey.SamePathIdentity(filepath.Dir(back), physicalRoot) {
+	if common == "" || filepath.Base(common) != ".git" || IsBareGitDir(common) {
 		return ""
 	}
 	return filepath.Dir(common)
+}
+
+// LinkedCheckoutCommonDir returns the linked checkout root holding path and
+// its shared Git directory. The family's admin entry must point back to the
+// checkout's .git marker. A copied marker alone does not establish membership.
+func LinkedCheckoutCommonDir(path string) (string, string) {
+	if strings.TrimSpace(path) == "" {
+		return "", ""
+	}
+	root, _ := checkoutMarkerRoot(pathkey.CanonicalPath(path))
+	common, _ := ReadLinkedCheckoutMarker(root)
+	if common == "" {
+		return "", ""
+	}
+	return root, common
+}
+
+// ReadLinkedCheckoutMarker checks a physical checkout root found by
+// CheckoutMarkerRoot. A pointer shaped like a worktree marker can be a
+// candidate for a separate daemon probe even when reciprocity fails.
+func ReadLinkedCheckoutMarker(root string) (commonDir string, candidate bool) {
+	if root == "" {
+		return "", false
+	}
+	marker := readWorktreeMarker(filepath.Join(root, ".git"))
+	firstLine, _, _ := strings.Cut(marker, "\n")
+	pointer, pointerOK := strings.CutPrefix(strings.TrimSpace(firstLine), "gitdir:")
+	candidate = pointerOK && strings.Contains(filepath.ToSlash(pointer), "/worktrees/")
+	target, ok := strings.CutPrefix(marker, "gitdir: ")
+	if !ok || target == "" {
+		return "", candidate
+	}
+	admin, err := filepath.EvalSymlinks(resolveAgainst(root, target))
+	if err != nil {
+		return "", candidate
+	}
+	commonMarker := readWorktreeMarker(filepath.Join(admin, "commondir"))
+	if commonMarker == "" {
+		return "", candidate
+	}
+	common, err := filepath.EvalSymlinks(resolveAgainst(admin, commonMarker))
+	if err != nil || !sameMarkerDirectory(filepath.Dir(admin), filepath.Join(common, "worktrees")) {
+		return "", candidate
+	}
+	backlink := readWorktreeMarker(filepath.Join(admin, "gitdir"))
+	if backlink == "" {
+		return "", candidate
+	}
+	back := resolveAgainst(admin, backlink)
+	if filepath.Base(back) != ".git" || !sameMarkerDirectory(filepath.Dir(back), root) {
+		return "", candidate
+	}
+	return common, true
+}
+
+// Git can reach the same directory through a symlink (including
+// common/worktrees itself) or different casing on a case-insensitive volume.
+func sameMarkerDirectory(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	return aerr == nil && berr == nil && os.SameFile(ai, bi)
+}
+
+// CheckoutMarkerRoot finds the nearest .git marker, including inaccessible
+// markers that keep the enclosing checkout from owning the path.
+func CheckoutMarkerRoot(dir string) (string, bool) {
+	return checkoutMarkerRoot(dir)
 }
 
 func checkoutMarkerRoot(dir string) (string, bool) {

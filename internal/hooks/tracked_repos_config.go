@@ -81,9 +81,7 @@ func loadTrackedReposFromPath(path string) ([]daemon.TrackedRepoStatus, bool) {
 		if p == "" {
 			return
 		}
-		// Deliberately symlink-naive, matching repoRootForFile and
-		// hookRepoScope: a symlinked worktree resolves to no repo and
-		// degrades to the labeled fallback rather than a guessed attribution.
+		// Keep the configured spelling for direct containment and attribution.
 		if !filepath.IsAbs(p) {
 			abs, absErr := filepath.Abs(p)
 			if absErr != nil {
