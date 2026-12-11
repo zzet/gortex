@@ -78,7 +78,7 @@ func TestGetTestTargets_CompactIsText(t *testing.T) {
 		"pkg/a_test.go TestAlpha TestZeta", // one line per file, functions sorted
 		"pkg/b_test.go TestBeta",
 		"run: go test -run 'TestAlpha|TestZeta' ./pkg/",
-		"uncovered: pkg/u.go::Uncovered",
+		"without static links: pkg/u.go::Uncovered",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("compact output missing %q\n---\n%s", want, out)
@@ -110,12 +110,11 @@ func TestGetTestTargets_CompactNoTargets(t *testing.T) {
 		"ids":     "pkg/u.go::Uncovered",
 		"compact": true,
 	})
-	if !strings.HasPrefix(out, "no test targets found\n") {
+	if !strings.HasPrefix(out, "no statically linked tests found\n") {
 		t.Errorf("expected the no-targets sentinel to lead the output, got:\n%s", out)
 	}
-	// The uncovered list still rides along — "nothing covers your change" is
-	// the actionable signal, not a reason to say nothing.
-	if !strings.Contains(out, "uncovered: pkg/u.go::Uncovered") {
+	// Keep the IDs with no static link visible alongside the sentinel.
+	if !strings.Contains(out, "without static links: pkg/u.go::Uncovered") {
 		t.Errorf("expected the uncovered list alongside the sentinel:\n%s", out)
 	}
 }
@@ -190,7 +189,7 @@ func TestGetTestTargetsIndirectRustTests(t *testing.T) {
 	}
 
 	out := testTargetsText(t, s, map[string]any{"ids": seed, "depth": 8})
-	require.Contains(t, out, "1/1 changed symbols have test coverage")
+	require.Contains(t, out, "1/1 changed symbols have statically linked tests")
 	require.Contains(t, out, "repro/tests/controls.rs")
 	require.Contains(t, out, "integration_calls_cleanup")
 	require.Contains(t, out, "inline_calls_cleanup")

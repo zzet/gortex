@@ -60,7 +60,7 @@ func ccImpactTier(lineCount, fanOut int) string {
 
 // buildEditStrategy derives a named refactoring technique for the dominant
 // changed symbol, or nil when the change is small enough not to warrant one.
-func (s *Server) buildEditStrategy(ctx context.Context, p *prediction) *editStrategy {
+func (s *Server) buildEditStrategy(ctx context.Context, p *prediction, linkedFiles int) *editStrategy {
 	node := s.dominantSymbol(p.nodes)
 	if node == nil {
 		return nil
@@ -100,10 +100,10 @@ func (s *Server) buildEditStrategy(ctx context.Context, p *prediction) *editStra
 	}
 
 	var safety []string
-	if p.impact != nil && len(p.impact.TestFiles) > 0 {
-		safety = append(safety, fmt.Sprintf("%d covering test file(s) exercise the changed set", len(p.impact.TestFiles)))
+	if linkedFiles > 0 {
+		safety = append(safety, fmt.Sprintf("%d test file(s) statically linked to the changed set", linkedFiles))
 	} else {
-		safety = append(safety, "no covering tests found — add one before refactoring")
+		safety = append(safety, noStaticTests)
 	}
 	safety = append(safety, fmt.Sprintf("%d caller(s) are graph-tracked; use rename_symbol / change_contract source=edit to verify them", callers))
 	if p.step != nil && len(p.step.brokenCallers) == 0 {
