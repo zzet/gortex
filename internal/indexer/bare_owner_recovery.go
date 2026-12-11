@@ -178,6 +178,15 @@ type bareOwnerMapping struct {
 
 var errBareOwnerMapping = errors.New("restore the recorded bare repository configuration and HEAD worktree")
 
+// bareOwnerObservationError classifies a failed Git observation. An interrupted one says nothing
+// about the mapping, so it stays retryable instead of waiting for the operator.
+func bareOwnerObservationError(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("bare repository observation interrupted: %w", err)
+	}
+	return fmt.Errorf("%w: %w", errBareOwnerMapping, err)
+}
+
 func (l *CheckoutLifecycle) bareOwnerMapping(ctx context.Context, bare, prefix string) (bareOwnerMapping, error) {
 	var out bareOwnerMapping
 	entries := l.cfgMgr.Global().ReposSnapshot()
@@ -196,14 +205,28 @@ func (l *CheckoutLifecycle) bareOwnerMapping(ctx context.Context, bare, prefix s
 	}
 	m, err := ResolveBareRootWorktree(ctx, bare)
 	if err != nil {
-		return out, fmt.Errorf("%w: %w", errBareOwnerMapping, err)
+		return out, bareOwnerObservationError(ctx, err)
+	}
+	// The selector ignores a failed HEAD read, so an interrupted one looks like a detached HEAD.
+	if err := ctx.Err(); err != nil {
+		return out, fmt.Errorf("bare repository observation interrupted: %w", err)
 	}
 	if m == nil || !m.MatchedHEAD || !strings.HasPrefix(m.HEADRef, "refs/heads/") || configuredElsewhere(entries, self, m.Worktree) {
 		return out, fmt.Errorf("%w: require one unclaimed worktree on the bare HEAD branch", errBareOwnerMapping)
 	}
 	inv, err := gitstate.Inventory(ctx, m.Worktree)
 	if err != nil {
-		return out, fmt.Errorf("%w: cannot inventory %s: %w", errBareOwnerMapping, m.Worktree, err)
+		return out, bareOwnerObservationError(ctx, fmt.Errorf("cannot inventory %s: %w", m.Worktree, err))
+	}
+	// The selector takes the first match; a forced second checkout of the branch leaves the target ambiguous.
+	matches := 0
+	for _, record := range inv.Records {
+		if !record.Bare && record.RootAccessible && !record.Prunable && record.HEADRef == m.HEADRef {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return out, fmt.Errorf("%w: several worktrees have the bare HEAD branch %s checked out", errBareOwnerMapping, m.HEADRef)
 	}
 	r := recordForRoot(inv, m.Worktree)
 	if !samePathOrDirectory(inv.CommonDir, m.GitDir) || r == nil || r.IsMain || r.Bare || !r.RootAccessible || r.Prunable || r.AdminName == "" || r.HEADRef != m.HEADRef ||
