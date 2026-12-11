@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -72,9 +74,9 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 	require.Len(t, h.Files, 2)
 	for _, file := range h.Files {
 		require.Equal(t, f.worktree, filepath.Dir(file.Path))
-		require.NotNil(t, file.Before)
-		require.Contains(t, *file.Before, "New()")
-		require.Equal(t, digestBatchBytes([]byte(*file.Before)), file.Pre)
+		require.Len(t, file.Replacements, 1)
+		change := changes[file.Replacements[0].EditIndex].(map[string]any)
+		require.Equal(t, testSHA256("package repo\n\n"+change["old_string"].(string)+"\n"), file.Pre)
 		after, err := os.ReadFile(file.Path)
 		require.NoError(t, err)
 		require.Equal(t, digestBatchBytes(after), file.Post)
@@ -85,7 +87,7 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 	require.NotContains(t, viewResultText(t, result), "package repo")
 	absent(call("written", nil, true, false))
 	absent(call("written", changes, true, false))
-	// No opt-in: the regular receipt alone must not disclose a preimage.
+	// No opt-in: ordinary responses omit the evidence envelope.
 	awaitWorktreeBatch(t, f, f.primary, f.worktree, f.facade(t, f.primary, "edit", map[string]any{
 		"operation": "batch", "options": map[string]any{"transaction_id": "written"},
 		"view": map[string]any{"kind": "worktree", "path": f.worktree},
@@ -95,22 +97,112 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 	absent(ordinary)
 }
 
-func TestBatchHandoffLifecycleAndLimits(t *testing.T) {
-	ctx, slot := requestBatchHandoff(context.Background(), mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: map[string]any{"commit_evidence": "v1"}}})
-	r := batchTransactionReceipt{DiskStatus: "committed", Files: []batchTransactionFile{
-		{Path: "created", BeforeAbsent: true, AfterSHA256: digestBatchBytes(nil)},
-		{Path: "deleted", BeforeSHA256: digestBatchBytes(nil), AfterAbsent: true},
-		{Path: "binary", BeforeSHA256: digestBatchBytes([]byte{0})},
-		{Path: "large", AfterSHA256: "large"},
-	}}
-	captureBatchHandoff(ctx, r, map[string]*batchFileBuffer{"created": {}, "deleted": {}, "binary": {original: []byte{0}}, "large": {content: make([]byte, batchHandoffImageLimit+1)}})
-	h := slot.attach(mcplib.NewToolResultText("ok")).Meta.AdditionalFields[batchHandoffMeta].(*batchHandoff)
-	require.Equal(t, 2, h.Omitted)
-	require.Len(t, h.Files, 2)
-	require.Nil(t, h.Files[0].Before)
-	require.Equal(t, "", h.Files[0].Pre)
-	require.Equal(t, digestBatchBytes(nil), h.Files[0].Post)
-	require.NotNil(t, h.Files[1].Before)
-	require.Equal(t, "", *h.Files[1].Before)
-	require.Equal(t, "", h.Files[1].Post)
+func TestBatchEvidenceUnsetNoAllocations(t *testing.T) {
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"edits": []batchEditItem{atomicFileEdit("f", "old", "new")}}
+	ctx := context.Background()
+	result := mcplib.NewToolResultText("committed")
+	receipt := batchTransactionReceipt{Files: []batchTransactionFile{{Path: "f", BeforeSHA256: "old", AfterSHA256: "new"}}}
+	allocs := testing.AllocsPerRun(1000, func() {
+		call, slot := requestBatchHandoff(ctx, req)
+		capture, _ := call.Value(batchHandoffKey{}).(*batchHandoffSlot)
+		captureBatchHandoff(capture, receipt, nil)
+		if slot != nil || slot.attach(result) != result {
+			t.Fatal("an ordinary batch opted into evidence")
+		}
+	})
+	require.Zero(t, allocs, "evidence overhead on an ordinary batch")
+}
+
+func TestBatchEvidenceCRLFExecutionOrder(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	file := writeCRLFGoFixture(t, srv, dir)
+	before := readAtomicBatchFixture(t, file)
+	// The symbol edit runs first. Both occurrences then expand by two bytes;
+	// the last item replaces a fragment created by the symbol edit.
+	edits := []batchEditItem{
+		{Op: "edit_file", Path: file, OldString: "_ = ", NewString: "_   = ", ReplaceAll: true},
+		{Op: "edit_symbol", SymbolID: "crlf.go::CrlfTarget", OldSource: "a := 1\r\n", NewSource: "a := 123\r\n"},
+		atomicFileEdit(file, "123", "9"),
+	}
+	res := callBatchEdit(t, srv, map[string]any{"edits": edits, "commit_evidence": "v1"})
+	require.False(t, res.IsError, "%v", res.Content)
+	h := res.Meta.AdditionalFields["gortex/commit_evidence"].(*batchHandoff)
+	require.Len(t, h.Files, 1)
+	e := h.Files[0]
+	require.Empty(t, e.Reason)
+	require.Equal(t, []int{1, 0, 0, 0, 2}, replacementIndices(e.Replacements))
+	after := readAtomicBatchFixture(t, file)
+	require.Equal(t, testSHA256(after), e.Post)
+	require.Equal(t, testSHA256(before), e.Pre)
+	for i := len(e.Replacements) - 1; i >= 0; i-- {
+		r := e.Replacements[i]
+		item := edits[r.EditIndex]
+		old, inserted := item.OldString, item.NewString
+		if item.Op == "edit_symbol" {
+			old, inserted = item.OldSource, item.NewSource
+		}
+		end := r.Offset + r.InsertedBytes
+		require.Equal(t, inserted, after[r.Offset:end])
+		after = after[:r.Offset] + old + after[end:]
+	}
+	require.Equal(t, before, after)
+	wire, err := json.Marshal(h)
+	require.NoError(t, err)
+	require.NotContains(t, string(wire), "CrlfTarget")
+	require.NotContains(t, string(wire), "a :=")
+}
+
+func replacementIndices(changes []batchReplacement) []int {
+	indices := make([]int, len(changes))
+	for i, change := range changes {
+		indices[i] = change.EditIndex
+	}
+	return indices
+}
+
+func TestBatchEvidenceExactLimitAndUTF8Insertions(t *testing.T) {
+	srv := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	t.Cleanup(srv.DrainBackground)
+	dir := t.TempDir()
+	file := writeAtomicBatchFixture(t, dir, "unicode.txt", strings.Repeat("π", batchReplacementLimit-1))
+	res := callBatchEdit(t, srv, map[string]any{"commit_evidence": "v1", "compact": true, "edits": []any{
+		map[string]any{"op": "edit_file", "path": file, "old_string": "", "new_string": "!", "replace_all": true},
+	}})
+	require.Contains(t, viewResultText(t, res), "disk=committed")
+	h := res.Meta.AdditionalFields[batchHandoffMeta].(*batchHandoff)
+	require.Len(t, h.Files, 1)
+	require.Empty(t, h.Files[0].Reason)
+	require.Len(t, h.Files[0].Replacements, batchReplacementLimit)
+	after := readAtomicBatchFixture(t, file)
+	for i, r := range h.Files[0].Replacements {
+		require.Equal(t, i*len("!π"), r.Offset)
+		require.Equal(t, "!", after[r.Offset:r.Offset+r.InsertedBytes])
+	}
+}
+
+func TestBatchEvidenceExplicitOmissions(t *testing.T) {
+	srv := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	t.Cleanup(srv.DrainBackground)
+	dir := t.TempDir()
+	mixed := writeAtomicBatchFixture(t, dir, "a.txt", "abc\r\ndef\r\n")
+	moved := writeAtomicBatchFixture(t, dir, "b.txt", "move")
+	dest := filepath.Join(dir, "c.txt")
+	deleted := writeAtomicBatchFixture(t, dir, "d.txt", "delete")
+	many := writeAtomicBatchFixture(t, dir, "e.txt", strings.Repeat("a", batchReplacementLimit+1))
+	res := callBatchEdit(t, srv, map[string]any{"commit_evidence": "v1", "compact": true, "edits": []batchEditItem{
+		atomicFileEdit(mixed, "abc", "xyz"), atomicFileEdit(mixed, "xyz\ndef", "one\ntwo"),
+		atomicFileMove(moved, dest, ""), atomicFileDelete(deleted, ""),
+		{Op: "edit_file", Path: many, OldString: "a", NewString: "bb", ReplaceAll: true},
+	}})
+	require.Contains(t, viewResultText(t, res), "disk=committed")
+	h := res.Meta.AdditionalFields[batchHandoffMeta].(*batchHandoff)
+	got := make(map[string]string)
+	for _, file := range h.Files {
+		got[file.Path] = file.Reason
+		require.Empty(t, file.Replacements, "no partial reconstruction for %s", file.Path)
+	}
+	require.Equal(t, map[string]string{mixed: "eol_normalized", moved: "whole_file", dest: "whole_file", deleted: "whole_file", many: "replacement_limit"}, got)
+	require.Equal(t, "one\r\ntwo\r\n", readAtomicBatchFixture(t, mixed))
+	require.Equal(t, strings.Repeat("bb", batchReplacementLimit+1), readAtomicBatchFixture(t, many))
 }

@@ -586,16 +586,16 @@ func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	}
 	options := map[string]any{"transaction_id": "lost-reply"}
 	change := map[string]any{"op": "edit_file", "path": path, "old_string": "before", "new_string": "after"}
-	args := map[string]any{"operation": "batch", "options": options, "changes": []any{change}}
+	args := map[string]any{"operation": "batch", "options": options, "changes": []any{change}, "commit_evidence": "v1"}
 	req := mcpgo.CallToolRequest{}
 	req.Params.Name, req.Params.Arguments = "edit", args
-	completed, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	completed, release, exited := make(chan *mcpgo.CallToolResult, 1), make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	result, err := s.runBoundToolHandler(t.Context(), req, func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		defer close(exited)
 		reply, err := s.handleFacade(ctx, "edit", req)
-		close(completed)
+		completed <- reply
 		<-release
 		return reply, err
 	})
@@ -603,7 +603,12 @@ func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	require.True(t, result.IsError)
 	require.Contains(t, toolResultText(result), `batch_transaction={"transaction_id":"lost-reply"}`)
 	select {
-	case <-completed:
+	case original := <-completed:
+		require.NotNil(t, original.Meta)
+		require.Contains(t, original.Meta.AdditionalFields, batchHandoffMeta)
+		if result.Meta != nil {
+			require.NotContains(t, result.Meta.AdditionalFields, batchHandoffMeta)
+		}
 	default:
 		t.Fatal("completion did not precede the lost reply")
 	}
@@ -617,7 +622,9 @@ func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	status := unmarshalResult(t, call(1, "change", map[string]any{"operation": "receipt", "options": options}))
 	require.Equal(t, "committed", status["disk_status"])
 	require.Equal(t, "fresh", status["graph_status"])
-	replay := unmarshalResult(t, call(2, "edit", args))
+	retried := call(2, "edit", args)
+	require.NotContains(t, retried.Meta.AdditionalFields, batchHandoffMeta)
+	replay := unmarshalResult(t, retried)
 	require.Equal(t, status["completed_at"], replay["completed_at"])
 	require.Equal(t, status["fingerprint"], replay["fingerprint"])
 	change["new_string"] = "different"

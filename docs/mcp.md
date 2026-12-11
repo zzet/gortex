@@ -527,18 +527,30 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
-Clients such as IDEs and selective-commit harnesses can request an exact edit
-interval by setting the **tool argument** `commit_evidence: "v1"` on `edit.batch`
-or `batch_edit`. Check the tool’s advertised enum before opting in. Only the
-original committing call receives `result._meta["io.github.zzet.gortex/commit-evidence"]`
-with `version: "v1"`, even while graph publication is pending.
-It names the transaction, disk status, linked checkout (if any),
-and each changed file’s absolute path, original UTF-8 text (`before`, null for
-a creation), and before/after SHA-256 (empty for absence). Verify the original
-and the current disk bytes before recording the edit. Symlinks, non-text and
-oversized images (4 MiB each, 8 MiB total original text) are counted in
-`omitted`. Keep preimages out of tool displays and transcripts. Ordinary
-receipts, previews, failures, recovery, status and retries carry no preimages.
+Clients can opt in with the tool argument `commit_evidence: "v1"` on `edit.batch`
+or `batch_edit`. Check the advertised enum first. Only the original committing
+invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
+publication is pending. **A deadline response carries no evidence**, even if
+the transaction subsequently commits. Previews, failures, rollback, status,
+retries, replay, recovery and graph refresh never supply it.
+
+The envelope shares `version`, `transaction_id`, `disk_status` and, for linked
+worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
+`files`. Each changed file has its resolved absolute `path`, `before_sha256` and
+`after_sha256` (empty for absence). No source text is returned in evidence.
+
+- `replacements` lists actual execution order, one entry per occurrence, including
+  `replace_all`. `edit_index` indexes the original request array from zero. `offset`
+  is the zero-based byte position in the file at that step, after all preceding
+  replacements; `inserted_bytes` is the replacement length in bytes.
+- To reconstruct the original, verify the current disk digest, then walk each
+  file's replacements backwards in memory. Check the inserted bytes against
+  that request item's new text and substitute its old text. Verify the resulting
+  before digest before attributing anything.
+- A file that cannot be replayed gets a `reason` instead of partial replacements:
+  `eol_normalized`, `whole_file` (including both sides of a move), `non_regular_file`,
+  or `replacement_limit` (1,024 occurrences per batch). Skip these files unless
+  you already have both verified images.
 
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup

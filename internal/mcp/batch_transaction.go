@@ -898,7 +898,8 @@ func batchAliasedPathPairs(paths []string, followed func(string) os.FileInfo) []
 	return pairs
 }
 
-func applyBatchFileToContent(edit batchEditItem, content []byte) ([]byte, bool, error) {
+func applyBatchFileToContent(plan *plannedBatchEdit, content []byte, evidence *batchHandoffSlot) ([]byte, bool, error) {
+	edit := &plan.edit
 	// Same UTF-16 refusal as edit_file: the match below would fail with
 	// a misleading "not found" against NUL-interleaved bytes (#846).
 	if indexer.LooksUTF16Source(content) {
@@ -916,10 +917,14 @@ func applyBatchFileToContent(edit batchEditItem, content []byte) ([]byte, bool, 
 	if string(newContent) == fileStr {
 		return nil, matches.normalized, fmt.Errorf("old_string and new_string are identical after line-ending normalization")
 	}
+	if evidence != nil {
+		evidence.record(plan, matches, 0, len(edit.NewString), fileStr)
+	}
 	return newContent, matches.normalized, nil
 }
 
-func applyBatchSymbolToContent(edit batchEditItem, node *graph.Node, content []byte) ([]byte, bool, error) {
+func applyBatchSymbolToContent(plan *plannedBatchEdit, content []byte, evidence *batchHandoffSlot) ([]byte, bool, error) {
+	edit, node := &plan.edit, plan.node
 	// A UTF-16 file's text is NUL-interleaved, so the match would fail
 	// with a misleading "old_source not found"; the batch refuses with
 	// the same message the single edit tools use (#846).
@@ -982,12 +987,16 @@ func applyBatchSymbolToContent(edit batchEditItem, node *graph.Node, content []b
 	if newContent == fileStr {
 		return nil, regionMatches.normalized, fmt.Errorf("old_source and new_source are identical after line-ending normalization")
 	}
+	if evidence != nil {
+		evidence.record(plan, regionMatches, symbolStart, len(effectiveNew), fileStr)
+	}
 	return []byte(newContent), regionMatches.normalized, nil
 }
 
-func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuffer) ([]batchEditResult, int, error) {
+func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuffer, evidence *batchHandoffSlot) ([]batchEditResult, int, error) {
 	results := make([]batchEditResult, 0, len(plans))
-	for i, plan := range plans {
+	for i := range plans {
+		plan := &plans[i]
 		buffer := buffers[plan.absPath]
 		result := batchEditResult{
 			Op: plan.op, SymbolID: plan.edit.SymbolID, FilePath: plan.file,
@@ -1004,7 +1013,7 @@ func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuff
 				err = fmt.Errorf("file does not exist")
 				break
 			}
-			content, normalized, err = applyBatchFileToContent(plan.edit, buffer.content)
+			content, normalized, err = applyBatchFileToContent(plan, buffer.content, evidence)
 			if err == nil {
 				buffer.content = content
 			}
@@ -1029,7 +1038,7 @@ func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuff
 				err = fmt.Errorf("symbol file does not exist")
 				break
 			}
-			content, normalized, err = applyBatchSymbolToContent(plan.edit, plan.node, buffer.content)
+			content, normalized, err = applyBatchSymbolToContent(plan, buffer.content, evidence)
 			if err == nil {
 				buffer.content = content
 			}
@@ -1146,7 +1155,8 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		receipt.Summary = batchSummary(receipt.Results)
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
 	}
-	results, _, applyErr := applyBatchPlans(plans, buffers)
+	evidence, _ := ctx.Value(batchHandoffKey{}).(*batchHandoffSlot)
+	results, _, applyErr := applyBatchPlans(plans, buffers, evidence)
 	receipt.Results = results
 	receipt.Summary = batchSummary(results)
 	if applyErr != nil {
@@ -1277,7 +1287,7 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			session.recordSymbol(plan.edit.SymbolID)
 		}
 	}
-	captureBatchHandoff(ctx, receipt, buffers)
+	captureBatchHandoff(evidence, receipt, buffers)
 	s.refreshBatchGraphReleasing(ctx, state, release)
 	return state.snapshot(), nil
 }
