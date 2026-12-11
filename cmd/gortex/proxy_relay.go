@@ -116,8 +116,9 @@ type proxyRelayState struct {
 	// lands, metadata requests are answered without the catalogue.
 	catalogWait bool
 	catalogSkip bool
-	// coldAnswered is set once the host has a list or handshake answer from
-	// the catalogue, so the first connect tells it to read the list again.
+	// coldAnswered is set when the host got a list or handshake answer from
+	// the catalogue since the last connect, so the next connect, to the
+	// same daemon instance or a new one, tells it to read the list again.
 	coldAnswered bool
 
 	// startupHolding is set from a cold start until the first connect
@@ -744,6 +745,8 @@ func (s *proxyRelayState) handleDialResult(result proxyDialResult) error {
 func (s *proxyRelayState) handoff(result proxyDialResult) error {
 	previous := s.daemonInstance
 	firstConnect := !s.everConnected
+	coldAnswered := s.coldAnswered
+	s.coldAnswered = false
 	s.install(result.client)
 	s.daemonInstance = result.client.Ack.DaemonInstance
 	logProxyConnection(s.stderr, result.client, !firstConnect)
@@ -756,12 +759,20 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 		return err
 	}
 	if result.preserved {
+		// The session survived, but a host that read the cold-start list
+		// meanwhile holds a list without the daemon's promotions, repo
+		// tools and planning filter: it reads the list again.
+		if coldAnswered {
+			if err := s.writeListChanged(); err != nil {
+				return err
+			}
+		}
 		return s.replayParked()
 	}
 	if firstConnect {
 		// A host that read the cold-start list or handshake reads the
 		// daemon's list again.
-		if s.coldAnswered {
+		if coldAnswered {
 			if err := s.writeListChanged(); err != nil {
 				return err
 			}

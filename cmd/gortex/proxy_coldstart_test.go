@@ -256,3 +256,30 @@ func TestRelayDaemonArrivingDuringCatalogBuildGetsHeldFrames(t *testing.T) {
 		t.Fatalf("initialize result = %v, want the daemon's own", result)
 	}
 }
+
+// A reconnect to the same daemon instance keeps the session, but a host that
+// read the cold-start list during the outage holds a list without the
+// daemon's promotions, repo tools and planning filter. It is told to read the
+// list again, and the session is not restored.
+func TestRelaySameInstanceReconnectAfterColdListSendsListChanged(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "")
+	t.Setenv("GORTEX_TOOLS_MODE", "")
+	initial, daemonA := newTestProxyDaemon(t, testDaemonInstance)
+	restarted, daemonB := newTestProxyDaemon(t, testDaemonInstance)
+	queue := &testDialQueue{}
+	relay := startTestRelayWith(t, initial, queue.dial, testProxyTimings(), withTestColdStart)
+
+	daemonA.stop()
+	waitForLockedBuffer(t, relay.stderr, "daemon connection lost")
+	relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	testResultObject(t, relay.next(t), "1")
+
+	queue.push(restarted)
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/tools/list_changed") {
+		t.Fatalf("first host frame after the reconnect = %s, want tools/list_changed", got)
+	}
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
+	if got := daemonB.next(t); !testFrameHasID(got, "2") {
+		t.Fatalf("first frame on the kept session = %s, want the next call with nothing restored", got)
+	}
+}

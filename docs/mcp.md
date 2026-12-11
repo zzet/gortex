@@ -60,7 +60,9 @@ Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio conne
 | `tools/call` and any other request | `-32098` at once, `retryable: true`. The request also triggers an immediate reconnect attempt. |
 | Notifications, and replies to daemon requests | Dropped. Stderr gets one line per kind per minute. |
 
-The proxy cannot see a platform `.gortex.yaml` or the daemon's own `--tools`, so a cold list can differ from the daemon's. The host is told to read the list again once the daemon is back.
+The proxy cannot see a platform `.gortex.yaml` or the daemon's own `--tools`, so a cold list can differ from the daemon's. The host is told to read the list again once a daemon is connected, whether it is the same instance or a new one.
+
+The catalogue is built off the relay the first time it is needed. Until it is ready, that request and every frame after it wait in arrival order; a daemon that connects first answers them itself. If the build fails, stderr says why and these requests get `-32098` like any other.
 
 ### `-32098`: daemon unavailable
 
@@ -103,7 +105,7 @@ A request in flight is replayed only if it is a read: `initialize`, `server/disc
 
 ### After a reconnect
 
-On the **same daemon instance** (it kept the session), the proxy re-opens the host's `subscriptions/listen`, sends the host nothing, and replays waiting reads.
+On the **same daemon instance** (it kept the session), the proxy re-opens the host's `subscriptions/listen` and replays waiting reads. If the host read a list or handshake from the proxy's catalogue during the outage, it first gets `notifications/tools/list_changed` (a 2026-07-28 host only when its listen opted in); otherwise it is sent nothing.
 
 On a **new daemon instance**, the proxy restores the session before it forwards anything: it sends the host's `initialize` and `notifications/initialized` (or its `server/discover`), then the last planning-mode toggle that succeeded, then re-opens the host's `subscriptions/listen`. The host does not initialize again. Then:
 
